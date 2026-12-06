@@ -27,6 +27,8 @@ pub(crate) enum Topic {
     Pipelines,
     /// The picture's size and how it is brought to the output.
     Picture,
+    /// The sharpening of DLSS's picture.
+    Sharpening,
     /// Where the picture is shown.
     Display,
     /// How often frames come and how the display shows them.
@@ -58,6 +60,7 @@ impl Topic {
             Setting::Preset | Setting::Upscaling | Setting::DlssModel | Setting::Output => {
                 Some(Self::Picture)
             }
+            Setting::Sharpening => Some(Self::Sharpening),
             Setting::FrameGeneration => Some(Self::Frames),
             Setting::RayTracing => Some(Self::Rays),
             Setting::FrameRate => Some(Self::Pace),
@@ -146,10 +149,10 @@ fn fetch(extra: Extra) -> Plan {
 }
 
 /// What starting the game with `screen`'s settings does, after another
-/// plan when `then`: the saves backed up, the pipelines, the picture, the
-/// display, the pace, the memory, this window, then frame generation, the
-/// card's memory, ray tracing, the light of dark areas and how the game is
-/// closed.
+/// plan when `then`: the saves backed up, the pipelines, the picture and
+/// its sharpening, the display, the pace, the memory, this window, then
+/// frame generation, the card's memory, ray tracing, the light of dark
+/// areas and how the game is closed.
 pub(crate) fn start(screen: &Screen, then: bool) -> Plan {
     let config = &screen.config;
     let pipelines = if config.warm {
@@ -157,33 +160,35 @@ pub(crate) fn start(screen: &Screen, then: bool) -> Plan {
     } else {
         "the pipelines are built during play"
     };
+    let steps = vec![
+        saves(screen),
+        Step::of(Topic::Pipelines, pipelines),
+        Step::of(Topic::Picture, picture(screen)),
+        Step::of(Topic::Sharpening, sharpening(screen)),
+        Step::of(Topic::Display, display(screen)),
+        Step::of(Topic::Pace, pace(screen)),
+        Step::of(
+            Topic::Memory,
+            format!(
+                "{} GiB of memory, as on a {}",
+                choices::console_gib(config.console),
+                config.console.name().trim_start_matches("Xbox ")
+            ),
+        ),
+        Step::of(Topic::Window, "this window becomes the game's panel"),
+        Step::of(Topic::Frames, frames(screen)),
+        Step::of(Topic::CardMemory, card_memory(screen)),
+        Step::of(Topic::Rays, rays(screen)),
+        Step::of(Topic::DarkAreas, dark_areas(screen)),
+        Step::of(
+            Topic::Closing,
+            "Ctrl+C in the panel closes the game and saves",
+        ),
+    ];
     Plan {
         then,
         does: String::from("starts the game"),
-        steps: vec![
-            saves(screen),
-            Step::of(Topic::Pipelines, pipelines),
-            Step::of(Topic::Picture, picture(screen)),
-            Step::of(Topic::Display, display(screen)),
-            Step::of(Topic::Pace, pace(screen)),
-            Step::of(
-                Topic::Memory,
-                format!(
-                    "{} GiB of memory, as on a {}",
-                    choices::console_gib(config.console),
-                    config.console.name().trim_start_matches("Xbox ")
-                ),
-            ),
-            Step::of(Topic::Window, "this window becomes the game's panel"),
-            Step::of(Topic::Frames, frames(screen)),
-            Step::of(Topic::CardMemory, card_memory(screen)),
-            Step::of(Topic::Rays, rays(screen)),
-            Step::of(Topic::DarkAreas, dark_areas(screen)),
-            Step::of(
-                Topic::Closing,
-                "Ctrl+C in the panel closes the game and saves",
-            ),
-        ],
+        steps,
     }
 }
 
@@ -267,6 +272,25 @@ fn picture(screen: &Screen) -> String {
             Some((width, height)) => format!("DLSS rebuilds {width}x{height} to {size}{model}"),
             None => format!("DLSS rebuilds the picture to {size}{model}"),
         },
+    }
+}
+
+/// The sharpening's step: where DLSS makes the picture, NVIDIA's NIS
+/// sharpening it at the strength set or Ravana's choice, or not at all
+/// where it was turned off; none without DLSS, whose picture it sharpens.
+fn sharpening(screen: &Screen) -> String {
+    let graphics = &screen.config.graphics;
+    let dlss = screen.kept.contains(&Extra::Dlss);
+    let series = screen.pc.series();
+    if !dlss || !matches!(graphics.upscaling_runs(series, dlss), Upscaling::Dlss(_)) {
+        return String::from("no sharpening without DLSS");
+    }
+    match graphics.sharpening_runs(series, dlss) {
+        strength if strength > 0.0 => format!(
+            "NIS sharpens DLSS's picture at {}",
+            choices::strength_words(strength)
+        ),
+        _ => String::from("DLSS's picture is not sharpened"),
     }
 }
 
@@ -475,7 +499,9 @@ pub(crate) fn log_page(opening: Opening) -> Vec<Plan> {
 #[cfg(test)]
 mod tests {
     use ravana_core::display::{DisplayMode, FrameRate, Vrr};
-    use ravana_core::graphics::{DlssMode, FrameGeneration, RayTracing, Upscaling, VramLimit};
+    use ravana_core::graphics::{
+        DlssMode, FrameGeneration, RayTracing, Sharpening, Upscaling, VramLimit,
+    };
     use ravana_core::panel::Tone;
 
     use super::{Topic, settings, start};
@@ -491,10 +517,10 @@ mod tests {
     /// A start's steps come in their order, each telling what a start with
     /// the settings shown does on the laptop: no saves yet, pipelines before
     /// play, the game's own upscaler making the 1440p output until D gets
-    /// DLSS for the RTX card, fullscreen, each of 30 frames shown 8 times on
-    /// the 240 Hz panel, a Series X's memory, the window, no generated
-    /// frames, the card's own memory, the game's light without rays, the
-    /// default light in shaded places, and Ctrl+C.
+    /// DLSS for the RTX card, so no sharpening, fullscreen, each of 30
+    /// frames shown 8 times on the 240 Hz panel, a Series X's memory, the
+    /// window, no generated frames, the card's own memory, the game's light
+    /// without rays, the default light in shaded places, and Ctrl+C.
     #[test]
     fn a_start_says_what_it_does() {
         let plan = start(&screen(), false);
@@ -505,6 +531,7 @@ mod tests {
                 "no saves to back up yet",
                 "the pipelines are built before play",
                 "the game's own upscaler makes 2560x1440 until D gets DLSS",
+                "no sharpening without DLSS",
                 "fullscreen on the 2560x1600 display",
                 "30 frames a second, each shown 8 times",
                 "13.5 GiB of memory, as on a Series X",
@@ -518,7 +545,7 @@ mod tests {
         );
         let topics: Vec<Option<Topic>> = plan.steps.iter().map(|step| step.topic).collect();
         assert_eq!(topics[0], Some(Topic::Saves));
-        assert_eq!(topics[11], Some(Topic::Closing));
+        assert_eq!(topics[12], Some(Topic::Closing));
         assert!(
             Row::ALL
                 .iter()
@@ -528,10 +555,12 @@ mod tests {
 
     /// A start's steps follow the settings: DLSS rebuilding its smaller
     /// picture once its files are here and the game's own until D gets
-    /// them, a window, faster rates shown each for whole refreshes or at a
-    /// variable refresh, DLSS's generated frames, a limit on the card's
-    /// memory, the game's rays on the shader cores, the game's own light
-    /// alone; and a screen without the game warns that the start stops.
+    /// them, NIS sharpening DLSS's picture at 0.5 left to Ravana, at the
+    /// strength saved or not at all once turned off, a window, faster rates
+    /// shown each for whole refreshes or at a variable refresh, DLSS's
+    /// generated frames, a limit on the card's memory, the game's rays on
+    /// the shader cores, the game's own light alone; and a screen without
+    /// the game warns that the start stops.
     #[test]
     fn a_start_follows_the_settings() {
         let mut chosen = screen();
@@ -547,33 +576,45 @@ mod tests {
             steps[2].text,
             "the game's own upscaler makes 2560x1440 until D gets DLSS"
         );
-        assert_eq!(steps[7].text, "no frames generated without DLSS's files");
+        assert_eq!(steps[3].text, "no sharpening without DLSS");
+        assert_eq!(steps[8].text, "no frames generated without DLSS's files");
         chosen.kept = vec![Extra::Dlss];
         let steps = start(&chosen, false).steps;
         assert_eq!(
             steps[2].text,
             "DLSS rebuilds 1484x835 to 2560x1440 with model M"
         );
-        assert_eq!(steps[3].text, "in a window on the 2560x1600 display");
-        assert_eq!(steps[4].text, "60 frames a second, each shown 4 times");
-        assert_eq!(steps[7].text, "DLSS shows 3 frames for each drawn");
-        assert_eq!(steps[8].text, "Ravana plans for 6 GB of the card");
+        assert_eq!(steps[3].text, "NIS sharpens DLSS's picture at 0.5");
+        assert_eq!(steps[4].text, "in a window on the 2560x1600 display");
+        assert_eq!(steps[5].text, "60 frames a second, each shown 4 times");
+        assert_eq!(steps[8].text, "DLSS shows 3 frames for each drawn");
+        assert_eq!(steps[9].text, "Ravana plans for 6 GB of the card");
         assert_eq!(
-            steps[9].text,
+            steps[10].text,
             "the game's rays run on the shader cores, slowly"
         );
         assert_eq!(
-            steps[10].text,
+            steps[11].text,
             "shaded places get the game's own light alone"
+        );
+        chosen.config.graphics.sharpening = Sharpening::Strength(0.75);
+        assert_eq!(
+            start(&chosen, false).steps[3].text,
+            "NIS sharpens DLSS's picture at 0.75"
+        );
+        chosen.config.graphics.sharpening = Sharpening::Strength(0.0);
+        assert_eq!(
+            start(&chosen, false).steps[3].text,
+            "DLSS's picture is not sharpened"
         );
         chosen.config.frame_rate = FrameRate::Ninety;
         assert_eq!(
-            start(&chosen, false).steps[4].text,
+            start(&chosen, false).steps[5].text,
             "90 frames a second at a variable refresh"
         );
         chosen.config.vrr = Vrr::Off;
         assert_eq!(
-            start(&chosen, false).steps[4].text,
+            start(&chosen, false).steps[5].text,
             "90 frames a second, each waiting for a refresh"
         );
         let mut lost = screen();

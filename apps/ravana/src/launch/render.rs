@@ -1986,28 +1986,28 @@ mod tests {
 ├───────────────────────────────────────────────────────────────────────────────────────────────────────────────────┤
 │ graphics  NVIDIA GeForce RTX 5070 Laptop GPU         display   2560x1600 · 240 Hz                                 │
 │           8 GB · driver 591.44                       saves     4 saves · last written yesterday 23:12             │
+│ game      D:\\Games\\MyDump                            backups   6 backups · last made today 13:50                  │
+│ settings  %LOCALAPPDATA%\\Ravana\\ravana.toml          logs      last start today 14:02 · 2 warnings                │
 ├────────────────────────────────────────────────────┬──────────────────────────────────────────────────────────────┤
 │   preset              balanced · DLSS Balanced     │ upscaling                                    auto by default │
-│ » upscaling         < auto > · DLSS Balanced       │ ● auto                    DLSS Balanced · 1484x835           │
-│   DLSS model          auto · M                     │   the game's own          as the console                     │
-│   frame generation    off                          │   DLAA                    2560x1440 · every pixel            │
-│   ray tracing         off · no rays                │   DLSS Quality            1706x960 · 44% of the pixels       │
-│   frame rate          30 a second · as the console │   DLSS Balanced           1484x835 · 34% of the pixels       │
-│   display             fullscreen                   │   DLSS Performance        1280x720 · 25% of the pixels       │
-│   output              auto · 2560x1440             │   DLSS Ultra Performance  853x480 · 11% of the pixels        │
-│   textures            auto · on demand             │ Enter starts the game                                        │
-│   card memory         auto · 8 GB on this card     │ · the 4 saves are backed up first                            │
-│   dark areas          0.8 · Ravana's default       │ · the pipelines are built before play                        │
-│   console             Xbox Series X                │ · DLSS rebuilds 1484x835 to 2560x1440 with model M           │
-│   pipelines           built before play            │ · fullscreen on the 2560x1600 display                        │
-├────────────────────────────────────────────────────┤ · 30 frames a second, each shown 8 times                     │
-│   get DLSS            ready · Streamline v2.14.16  │ · 13.5 GiB of memory, as on a Series X                       │
-│   get FSR             ready · AMD FSR SDK v2.4.0   │ · this window becomes the game's panel                       │
-│   get D3D12           ready · Agility SDK 1.614.1  │ · no frames generated between the game's                     │
+│ » upscaling         < auto > · DLSS Balanced       │ DLSS draws the scene smaller and NVIDIA's model rebuilds the │
+│   DLSS model          auto · M                     │ detail at the output's size; the game's own upscaler is the  │
+│   sharpening          auto · 0.5 with DLSS         │ one the console uses.                                        │
+│   frame generation    off                          │ ● auto                    DLSS Balanced · 1484x835           │
+│   ray tracing         off · no rays                │   the game's own          as the console                     │
+│   frame rate          30 a second · as the console │   DLAA                    2560x1440 · every pixel            │
+│   display             fullscreen                   │   DLSS Quality            1706x960 · 44% of the pixels       │
+│   output              auto · 2560x1440             │   DLSS Balanced           1484x835 · 34% of the pixels       │
+│   textures            auto · on demand             │   DLSS Performance        1280x720 · 25% of the pixels       │
+│   card memory         auto · 8 GB on this card     │   DLSS Ultra Performance  853x480 · 11% of the pixels        │
+│   dark areas          0.8 · Ravana's default       │ Enter starts the game                                        │
+│   console             Xbox Series X                │ · the 4 saves are backed up first                            │
+│   pipelines           built before play            │ · the pipelines are built before play                        │
+├────────────────────────────────────────────────────┤ · DLSS rebuilds 1484x835 to 2560x1440 with model M           │
+│   get DLSS            ready · Streamline v2.14.16  │ · NIS sharpens DLSS's picture at 0.5                         │
+│   get FSR             ready · AMD FSR SDK v2.4.0   │ · fullscreen on the 2560x1600 display                        │
+│   get D3D12           ready · Agility SDK 1.614.1  │ · 30 frames a second, each shown 8 times                     │
 ├────────────────────────────────────────────────────┴──────────────────────────────────────────────────────────────┤
-│ DLSS draws the scene smaller and NVIDIA's model rebuilds the detail at the output's size; the game's own upscaler │
-│ is the one the console uses.                                                                                      │
-├───────────────────────────────────────────────────────────────────────────────────────────────────────────────────┤
 │ Enter play · Esc quit · G game · S saves · L log · R reset                               arrows choose and change │
 ├───────────────────────────────────────────────────────────────────────────────────────────────────────────────────┤
 │ Released under GPL-3.0 license                                                           Made with ♥ in Sri Lanka │
@@ -2022,20 +2022,20 @@ mod tests {
 │   preset              balanced · DLSS Balanced     │ upscaling              auto by default │
 │ » upscaling         < auto > · DLSS Balanced       │ DLSS draws the scene smaller and       │
 │   DLSS model          auto · M                     │ NVIDIA's model rebuilds the detail at  │
-│   frame generation    off                          │ the output's size; the game's own      │
-│   ray tracing         off · no rays                │ upscaler is the one the console uses.  │
-│   frame rate          30 a second · as the console │ ● auto                                 │
-│   display             fullscreen                   │   the game's own                       │
-│   output              auto · 2560x1440             │   DLAA                    2560x1440    │
-│   textures            auto · on demand             │   DLSS Quality            1706x960     │
-│   card memory         auto · 8 GB on this card     │   DLSS Balanced           1484x835     │
-│   dark areas          0.8 · Ravana's default       │   DLSS Performance        1280x720     │
-│   console             Xbox Series X                │   DLSS Ultra Performance  853x480      │
-│   pipelines           built before play            │ Enter starts the game                  │
-├────────────────────────────────────────────────────┤ · the 4 saves are backed up first      │
-│   get DLSS            ready · Streamline v2.14.16  │ · the pipelines are built before play  │
-│   get FSR             ready · AMD FSR SDK v2.4.0   │ · DLSS rebuilds 1484x835 to 2560x1440  │
-│   get D3D12           ready · Agility SDK 1.614.1  │   with model M                         │
+│   sharpening          auto · 0.5 with DLSS         │ the output's size; the game's own      │
+│   frame generation    off                          │ upscaler is the one the console uses.  │
+│   ray tracing         off · no rays                │ ● auto                                 │
+│   frame rate          30 a second · as the console │   the game's own                       │
+│   display             fullscreen                   │   DLAA                    2560x1440    │
+│   output              auto · 2560x1440             │   DLSS Quality            1706x960     │
+│   textures            auto · on demand             │   DLSS Balanced           1484x835     │
+│   card memory         auto · 8 GB on this card     │   DLSS Performance        1280x720     │
+│   dark areas          0.8 · Ravana's default       │   DLSS Ultra Performance  853x480      │
+│   console             Xbox Series X                │ Enter starts the game                  │
+│   pipelines           built before play            │ · the 4 saves are backed up first      │
+├────────────────────────────────────────────────────┤ · the pipelines are built before play  │
+│   get DLSS            ready · Streamline v2.14.16  │ · DLSS rebuilds 1484x835 to 2560x1440  │
+│   and 2 more                                       │   with model M                         │
 ├────────────────────────────────────────────────────┴────────────────────────────────────────┤
 │ Enter play · Esc quit · G game · S saves · L log · R reset         arrows choose and change │
 ├─────────────────────────────────────────────────────────────────────────────────────────────┤
@@ -2043,9 +2043,10 @@ mod tests {
 ╰─────────────────────────────────────────────────────────────────────────────────────────────╯";
 
     /// The screen the design draws comes out as its two mockups: 118
-    /// columns by 32 rows with every fact and the band of what the row
-    /// does, and 96 by 26 with one line of facts and what the row does in
-    /// the right pane.
+    /// columns by 32 rows with every fact, the whole list and what the row
+    /// does in the right pane, and 96 by 26 with no facts, the list
+    /// scrolled around the row chosen and what the row does in the right
+    /// pane.
     #[test]
     fn draws_the_design() {
         let screen = designed();
@@ -2180,11 +2181,11 @@ mod tests {
         let (row, rays) = (at("dark areas"), at("ray tracing"));
         assert_eq!(
             lines[row],
-            "│   dark areas          0.8 · not with ray tracing   │ · the pipelines are built before play                        │"
+            "│   dark areas          0.8 · not with ray tracing   │ Enter starts the game                                        │"
         );
         assert_eq!(
             lines[rays],
-            "│   ray tracing         hardware · not yet           │   DLSS Quality            1706x960 · 44% of the pixels       │"
+            "│   ray tracing         hardware · not yet           │   the game's own          as the console                     │"
         );
         for (index, line) in lines
             .iter()
@@ -2284,11 +2285,11 @@ mod tests {
     }
 
     /// At 118 columns the frame takes the console's rows as the design packs
-    /// them: the panes and the keys from 25 lines, the one line of facts in
-    /// the title's section at 26, then with a rule of its own, a line of
-    /// facts more for each line to 30, what the row does in its band from 31
-    /// with two lines of facts, three at 32 and all four at 33, what it is
-    /// by default on a line of its own under that from 34, then the newest
+    /// them: the panes and the keys from 26 lines, the one line of facts in
+    /// the title's section at 27, then with a rule of its own, a line of
+    /// facts more for each line to 31, what the row does in its band from 32
+    /// with two lines of facts, three at 33 and all four at 34, what it is
+    /// by default on a line of its own under that from 35, then the newest
     /// saves a line each, after which the frame ends at its last row. On a
     /// lower console the list scrolls around the row chosen, the keys stay,
     /// and the credits go only below nine lines.
@@ -2306,18 +2307,18 @@ mod tests {
             let shows = |text: &str| lines.iter().any(|line| line.starts_with(text));
             let has = |text: &str| lines.iter().any(|line| line.contains(text));
             let height = match room {
-                35 => 34,
-                40.. => 39,
+                36 => 35,
+                41.. => 40,
                 _ => room,
             };
             assert_eq!(lines.len(), height, "{room}: {lines:#?}");
             let (expected, band, saves) = match room {
-                ..=25 => (0, false, 0),
-                26 | 27 => (1, false, 0),
-                28..=30 => (room - 26, false, 0),
-                31 | 32 => (room - 29, true, 0),
-                33..=35 => (4, true, 0),
-                36..=39 => (4, true, room - 35),
+                ..=26 => (0, false, 0),
+                27 | 28 => (1, false, 0),
+                29..=31 => (room - 27, false, 0),
+                32 | 33 => (room - 30, true, 0),
+                34..=36 => (4, true, 0),
+                37..=40 => (4, true, room - 36),
                 _ => (4, true, 4),
             };
             let seen = facts.iter().filter(|fact| shows(fact)).count();
@@ -2329,7 +2330,7 @@ mod tests {
             );
             assert_eq!(
                 shows("│ Auto by default.  "),
-                room >= 34,
+                room >= 35,
                 "{room}: {lines:#?}"
             );
             let listed = lines
@@ -2337,7 +2338,7 @@ mod tests {
                 .filter(|line| line.contains(" · written "))
                 .count();
             assert_eq!(listed, saves, "{room}: {lines:#?}");
-            if room == 26 {
+            if room == 27 {
                 assert!(lines[2].starts_with("│ graphics"), "{lines:#?}");
             }
             if room >= 7 {
@@ -2402,12 +2403,12 @@ mod tests {
         let mut settings = designed();
         settings.row = row_of(choices::Setting::Preset);
         assert_eq!(
-            band_of(&render(&settings, 118, 32, &PLAIN)),
+            band_of(&render(&settings, 118, 33, &PLAIN)),
             [choices::Setting::Preset.about(), "Balanced by default."]
         );
         settings.row = row_of(choices::Setting::Output);
         assert_eq!(
-            band_of(&render(&settings, 118, 32, &PLAIN)),
+            band_of(&render(&settings, 118, 33, &PLAIN)),
             [choices::Setting::Output.about(), "Auto by default."]
         );
         settings.row = row_of(choices::Setting::Upscaling);
@@ -2415,7 +2416,7 @@ mod tests {
             "DLSS draws the scene smaller and NVIDIA's model rebuilds the detail at the output's size; the game's own upscaler",
             "is the one the console uses.",
         ];
-        assert_eq!(band_of(&render(&settings, 118, 32, &PLAIN)), upscaling);
+        assert_eq!(band_of(&render(&settings, 118, 33, &PLAIN)), upscaling);
         let mut taller = upscaling.to_vec();
         taller.push("Auto by default.");
         assert_eq!(band_of(&render(&settings, 118, 40, &PLAIN)), taller);
@@ -2614,10 +2615,11 @@ mod tests {
     }
 
     /// The README shows the launch screen exactly as the design draws it,
-    /// 96 columns by 26 rows, without colour, so it fits a page.
+    /// 96 columns by 27 rows, without colour, so it fits a page with the
+    /// whole list.
     #[test]
     fn readme_shows_the_launch_screen() {
-        let block = render(&designed(), 96, 26, &PLAIN).join("\n");
+        let block = render(&designed(), 96, 27, &PLAIN).join("\n");
         let readme = include_str!("../../../../README.md").replace("\r\n", "\n");
         assert!(
             readme.contains(&block),
@@ -2682,28 +2684,28 @@ mod tests {
 ├───────────────────────────────────────────────────────────────────────────────────────────────────────────────────┤
 │ graphics  NVIDIA GeForce RTX 5070 Laptop GPU         display   2560x1600 · 240 Hz                                 │
 │           8 GB · driver 591.44                       saves     4 saves · last written yesterday 23:12             │
+│ game      D:\\Games\\MyDump                            backups   6 backups · last made today 13:50                  │
+│ settings  %LOCALAPPDATA%\\Ravana\\ravana.toml          logs      last start today 14:02 · 2 warnings                │
 ├────────────────────────────────────────────────────┬──────────────────────────────────────────────────────────────┤
 │   preset              balanced · DLSS Balanced     │ get FSR                                   AMD FSR SDK v2.4.0 │
-│   upscaling           auto · DLSS Balanced         │ Enter fetches FSR                                            │
-│   DLSS model          auto · M                     │ · about 83 MB from AMD's GitHub                              │
-│   frame generation    off                          │ · every file checked by AMD's signature                      │
-│   ray tracing         off · no rays                │ · kept in Ravana's data folder                               │
-│   frame rate          30 a second · as the console │ · then back here saying what was kept                        │
-│   display             fullscreen                   │ then Enter starts the game                                   │
-│   output              auto · 2560x1440             │ · the 4 saves are backed up first                            │
-│   textures            auto · on demand             │ · the pipelines are built before play                        │
-│   card memory         auto · 8 GB on this card     │ · DLSS rebuilds 1484x835 to 2560x1440 with model M           │
-│   dark areas          0.8 · Ravana's default       │ · fullscreen on the 2560x1600 display                        │
-│   console             Xbox Series X                │ · 30 frames a second, each shown 8 times                     │
-│   pipelines           built before play            │ · 13.5 GiB of memory, as on a Series X                       │
-├────────────────────────────────────────────────────┤ · this window becomes the game's panel                       │
-│   get DLSS            ready · Streamline v2.14.16  │ · no frames generated between the game's                     │
-│ » get FSR             not here · about 83 MB       │ · Ravana plans for the card's 8 GB                           │
-│   get D3D12           not here · about 3 MB        │ · the game's light is drawn without rays                     │
+│   upscaling           auto · DLSS Balanced         │ AMD FSR Upscaling and Frame Generation for any card,         │
+│   DLSS model          auto · M                     │ machine-learned on recent Radeon cards, checked by AMD's     │
+│   sharpening          auto · 0.5 with DLSS         │ signature. Nothing uses it yet.                              │
+│   frame generation    off                          │ Enter fetches FSR                                            │
+│   ray tracing         off · no rays                │ · about 83 MB from AMD's GitHub                              │
+│   frame rate          30 a second · as the console │ · every file checked by AMD's signature                      │
+│   display             fullscreen                   │ · kept in Ravana's data folder                               │
+│   output              auto · 2560x1440             │ · then back here saying what was kept                        │
+│   textures            auto · on demand             │ then Enter starts the game                                   │
+│   card memory         auto · 8 GB on this card     │ · the 4 saves are backed up first                            │
+│   dark areas          0.8 · Ravana's default       │ · the pipelines are built before play                        │
+│   console             Xbox Series X                │ · DLSS rebuilds 1484x835 to 2560x1440 with model M           │
+│   pipelines           built before play            │ · NIS sharpens DLSS's picture at 0.5                         │
+├────────────────────────────────────────────────────┤ · fullscreen on the 2560x1600 display                        │
+│   get DLSS            ready · Streamline v2.14.16  │ · 30 frames a second, each shown 8 times                     │
+│ » get FSR             not here · about 83 MB       │ · 13.5 GiB of memory, as on a Series X                       │
+│   get D3D12           not here · about 3 MB        │ · this window becomes the game's panel                       │
 ├────────────────────────────────────────────────────┴──────────────────────────────────────────────────────────────┤
-│ AMD FSR Upscaling and Frame Generation for any card, machine-learned on recent Radeon cards, checked by AMD's     │
-│ signature. Nothing uses it yet.                                                                                   │
-├───────────────────────────────────────────────────────────────────────────────────────────────────────────────────┤
 │ Enter fetch · Esc quit · G game · S saves · L log · R reset                                         arrows choose │
 ├───────────────────────────────────────────────────────────────────────────────────────────────────────────────────┤
 │ Released under GPL-3.0 license                                                           Made with ♥ in Sri Lanka │
@@ -2727,14 +2729,14 @@ mod tests {
 │   Long shadows                            off · console      │ · the 4 saves are backed up first                  │
 │   Particle shadows                        on · console       │ · the pipelines are built before play              │
 │   Soft shadows                            high · console     │ · DLSS rebuilds 1484x835 to 2560x1440 with model M │
-│   Height-map shadows                      0 · console        │ · fullscreen on the 2560x1600 display              │
-│ Lighting                                                     │ · 30 frames a second, each shown 8 times           │
-│   Gamma                                   17                 │ · 13.5 GiB of memory, as on a Series X             │
-│   Lighting                                medium · console   │ · this window becomes the game's panel             │
-│   Fog and light shafts                    max · console      │ · no frames generated between the game's           │
-│   Light through thin surfaces             high · console     │ · Ravana plans for the card's 8 GB                 │
-│   Lighting of fog                         medium · console   │ · the game's light is drawn without rays           │
-│   and 69 more                                                │ · shaded places get 0.8 of the bounced light       │
+│   Height-map shadows                      0 · console        │ · NIS sharpens DLSS's picture at 0.5               │
+│ Lighting                                                     │ · fullscreen on the 2560x1600 display              │
+│   Gamma                                   17                 │ · 30 frames a second, each shown 8 times           │
+│   Lighting                                medium · console   │ · 13.5 GiB of memory, as on a Series X             │
+│   Fog and light shafts                    max · console      │ · this window becomes the game's panel             │
+│   Light through thin surfaces             high · console     │ · no frames generated between the game's           │
+│   Lighting of fog                         medium · console   │ · Ravana plans for the card's 8 GB                 │
+│   and 69 more                                                │ · the game's light is drawn without rays           │
 ├──────────────────────────────────────────────────────────────┴────────────────────────────────────────────────────┤
 │ Detail and reach of the shadows the sun casts.                                                                    │
 │ A change takes effect when the game next resets its picture, a short pause.                                       │
@@ -2763,7 +2765,7 @@ mod tests {
 │   Particle shadows                on · console       │ · the 4 saves are backed up first    │
 │   Soft shadows                    high · console     │ · the pipelines are built before     │
 │   Height-map shadows              0 · console        │   play                               │
-│   and 75 more                                        │ · Ravana plans for the card's 8 GB   │
+│   and 75 more                                        │ · NIS sharpens DLSS's picture at 0.5 │
 ├──────────────────────────────────────────────────────┴──────────────────────────────────────┤
 │ Detail and reach of the shadows the sun casts.                                              │
 │ A change takes effect when the game next resets its picture, a short pause.                 │

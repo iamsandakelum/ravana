@@ -2,9 +2,11 @@
 //! memory Ravana plans for, how much texture detail lives on the card, how
 //! much of the estimate of indirect light dark areas get while ray tracing
 //! is off, and spec 15's three: how the game's ray tracing is made, how the
-//! picture is brought to the output's size, and the frames made between
-//! the game's own. The game's process takes them as environment variables,
-//! which a variable already set in Ravana's own environment overrides.
+//! picture is brought to the output's size, with the model DLSS rebuilds it
+//! with and how much NVIDIA's NIS sharpens the picture DLSS makes, and the
+//! frames made between the game's own, held to what the card makes. The
+//! game's process takes them as environment variables, which a variable
+//! already set in Ravana's own environment overrides.
 
 use std::fmt;
 use std::str::FromStr;
@@ -23,6 +25,10 @@ pub(crate) const DARK_AREAS_MOST: f32 = 4.0;
 /// The share of the indirect-light estimate dark areas get when
 /// [`Graphics::dark_areas`] is not set.
 pub const DARK_AREAS_UNSET: f32 = 0.8;
+
+/// The strength [`Sharpening::Auto`] comes to while the upscaling that runs
+/// is DLSS: NVIDIA's middle one.
+pub(crate) const SHARPENING_AUTO: f32 = 0.5;
 
 /// The card memory from which [`TextureDetail::Auto`] keeps every texture
 /// whole, in bytes.
@@ -115,6 +121,77 @@ impl fmt::Display for VramLimit {
             Self::Auto => formatter.write_str("auto"),
             Self::Gigabytes(gigabytes) => write!(formatter, "{gigabytes} GB"),
         }
+    }
+}
+
+/// How much NVIDIA's NIS sharpens the picture DLSS makes.
+#[derive(Debug, Clone, Copy, PartialEq, Default, Deserialize)]
+#[serde(try_from = "SharpeningText")]
+pub enum Sharpening {
+    /// Ravana's choice: 0.5, `SHARPENING_AUTO`, while the upscaling that runs
+    /// is DLSS, in any mode, and none with any other.
+    #[default]
+    Auto,
+    /// This strength, from 0, none, which `off` writes, to 1, whatever the
+    /// upscaling.
+    Strength(f32),
+}
+
+/// A sharpening as `ravana.toml` writes it: `"auto"`, `"off"` or a
+/// strength.
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum SharpeningText {
+    /// A strength.
+    Number(f64),
+    /// `"auto"`, `"off"`, or a strength written as text.
+    Text(String),
+}
+
+impl TryFrom<SharpeningText> for Sharpening {
+    type Error = String;
+
+    /// The sharpening `text` names.
+    fn try_from(text: SharpeningText) -> Result<Self, Self::Error> {
+        match text {
+            SharpeningText::Number(strength) => Self::of_strength(strength),
+            SharpeningText::Text(text) => text.parse(),
+        }
+    }
+}
+
+impl Sharpening {
+    /// The sharpening of `strength`, if it lies from 0 to 1.
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "a strength from 0 to 1 keeps its value as a float of 32 bits"
+    )]
+    fn of_strength(strength: f64) -> Result<Self, String> {
+        if (0.0..=1.0).contains(&strength) {
+            Ok(Self::Strength(strength as f32))
+        } else {
+            Err(format!(
+                "a sharpening of {strength}: use auto, off or 0 to 1"
+            ))
+        }
+    }
+}
+
+impl FromStr for Sharpening {
+    type Err = String;
+
+    /// Parses `auto`, `off` or a strength from 0 to 1.
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        let text = text.trim();
+        if text.eq_ignore_ascii_case("auto") {
+            return Ok(Self::Auto);
+        }
+        if text.eq_ignore_ascii_case("off") {
+            return Ok(Self::Strength(0.0));
+        }
+        text.parse::<f64>()
+            .map_err(|_| format!("unknown sharpening `{text}`: use auto, off or 0 to 1"))
+            .and_then(Self::of_strength)
     }
 }
 
@@ -793,6 +870,10 @@ pub struct Graphics {
     /// written `auto`, leaves it to Ravana, see [`Graphics::model_runs`].
     #[serde(default, deserialize_with = "dlss_preset_set")]
     pub dlss_preset: Option<DlssModel>,
+    /// How much NVIDIA's NIS sharpens the picture DLSS makes, see
+    /// [`Graphics::sharpening_runs`].
+    #[serde(default)]
+    pub sharpening: Sharpening,
     /// The frames made between the game's own.
     #[serde(default)]
     pub frame_generation: FrameGeneration,
@@ -844,7 +925,8 @@ fn upscaling_set<'de, D: serde::Deserializer<'de>>(
 }
 
 /// Settings compare as equal only to themselves: the share of
-/// [`Graphics::dark_areas`] is never NaN, which reading refuses.
+/// [`Graphics::dark_areas`] and the strength of [`Graphics::sharpening`]
+/// are never NaN, which reading refuses.
 impl Eq for Graphics {}
 
 /// Reads [`Graphics::dark_areas`], refusing a share out of range.
@@ -880,6 +962,21 @@ impl Graphics {
         }
     }
 
+    /// The strength NVIDIA's NIS sharpens DLSS's picture at with these
+    /// settings: the strength set, 0 when off; else Ravana's choice, 0.5,
+    /// `SHARPENING_AUTO`, while the upscaling a start runs, as
+    /// [`Graphics::upscaling_runs`] gives it for a card of `series` and
+    /// `dlss`, is DLSS in any mode, and none with the game's own or FSR.
+    pub const fn sharpening_runs(&self, series: RtxSeries, dlss: bool) -> f32 {
+        match self.sharpening {
+            Sharpening::Strength(strength) => strength,
+            Sharpening::Auto => match self.upscaling_runs(series, dlss) {
+                Upscaling::Dlss(_) => SHARPENING_AUTO,
+                Upscaling::Game | Upscaling::Fsr(_) => 0.0,
+            },
+        }
+    }
+
     /// The frame generation a start runs with these settings on a card of
     /// `series`: the one set, held to what the card makes, as
     /// [`RtxSeries::caps`] holds it.
@@ -889,10 +986,10 @@ impl Graphics {
 
     /// The environment variables the game's process takes for these
     /// settings, with their values: the card's memory when it is limited,
-    /// and spec 15's three and the dark areas' share always, so the game
-    /// never falls back on a default of its own, the upscaling, DLSS's model
-    /// and frame generation as a card of `series` with DLSS's files here or
-    /// not, `dlss`, runs them.
+    /// and spec 15's three, the sharpening and the dark areas' share always,
+    /// so the game never falls back on a default of its own, the upscaling,
+    /// DLSS's model, the sharpening and frame generation as a card of
+    /// `series` with DLSS's files here or not, `dlss`, runs them.
     pub fn environment(&self, series: RtxSeries, dlss: bool) -> Vec<(&'static str, String)> {
         let mut variables: Vec<(&'static str, String)> = self
             .vram_limit
@@ -905,6 +1002,10 @@ impl Graphics {
             (
                 "RAVANA_UPSCALING",
                 self.upscaling_runs(series, dlss).key().to_owned(),
+            ),
+            (
+                "RAVANA_SHARPENING",
+                self.sharpening_runs(series, dlss).to_string(),
             ),
             (
                 "RAVANA_FRAME_GENERATION",
@@ -937,7 +1038,7 @@ impl Graphics {
 mod tests {
     use super::{
         DlssMode, DlssModel, FrameGeneration, FrameKind, FsrMode, Graphics, RayTracing, RtxSeries,
-        TextureDetail, Upscaling, VramLimit, auto_upscaling,
+        Sharpening, TextureDetail, Upscaling, VramLimit, auto_upscaling,
     };
 
     /// Limits parse from `auto` and numbers of gigabytes in range only.
@@ -984,6 +1085,85 @@ mod tests {
         assert!(read("vram_limit = 64").is_err());
         assert!(read("dark_areas = 9.0").is_err());
         assert!(read("sharpness = 1").is_err());
+    }
+
+    /// The sharpening reads `auto`, `off` and strengths from 0 to 1,
+    /// numbers and text alike, and refuses any other.
+    #[test]
+    fn reads_the_sharpening() {
+        let read = |text: &str| {
+            toml::from_str::<Graphics>(text)
+                .ok()
+                .map(|read| read.sharpening)
+        };
+        assert_eq!(Graphics::default().sharpening, Sharpening::Auto);
+        assert_eq!(read("sharpening = \" Auto \""), Some(Sharpening::Auto));
+        assert_eq!(
+            read("sharpening = \"off\""),
+            Some(Sharpening::Strength(0.0))
+        );
+        assert_eq!(read("sharpening = 0"), Some(Sharpening::Strength(0.0)));
+        assert_eq!(read("sharpening = 0.75"), Some(Sharpening::Strength(0.75)));
+        assert_eq!(read("sharpening = 1"), Some(Sharpening::Strength(1.0)));
+        assert_eq!(
+            read("sharpening = \"0.25\""),
+            Some(Sharpening::Strength(0.25))
+        );
+        assert!(read("sharpening = 1.5").is_none());
+        assert!(read("sharpening = -0.25").is_none());
+        assert!(read("sharpening = \"crisp\"").is_none());
+    }
+
+    /// Left to Ravana, the sharpening is 0.5 whenever the upscaling that
+    /// runs is DLSS, every mode and DLAA, on an RTX 20 or 30 as on an RTX
+    /// 40 or 50, and none with the game's own or FSR; one saved wins on
+    /// every upscaling, off staying off with DLSS, and the game's process
+    /// is told the strength that runs.
+    #[test]
+    fn sharpening_left_to_ravana() {
+        let with = |upscaling: Option<Upscaling>, sharpening: Sharpening| Graphics {
+            upscaling,
+            sharpening,
+            ..Graphics::default()
+        };
+        for mode in [
+            DlssMode::Dlaa,
+            DlssMode::Quality,
+            DlssMode::Balanced,
+            DlssMode::Performance,
+            DlssMode::UltraPerformance,
+        ] {
+            let left = with(Some(Upscaling::Dlss(mode)), Sharpening::Auto);
+            assert!((left.sharpening_runs(RtxSeries::Forty, true) - 0.5).abs() < f32::EPSILON);
+            let off = with(Some(Upscaling::Dlss(mode)), Sharpening::Strength(0.0));
+            assert!(off.sharpening_runs(RtxSeries::Forty, true).abs() < f32::EPSILON);
+        }
+        let auto = Graphics::default();
+        assert!((auto.sharpening_runs(RtxSeries::Forty, true) - 0.5).abs() < f32::EPSILON);
+        assert!(auto.sharpening_runs(RtxSeries::Forty, false).abs() < f32::EPSILON);
+        assert!((auto.sharpening_runs(RtxSeries::Older, true) - 0.5).abs() < f32::EPSILON);
+        assert!(auto.sharpening_runs(RtxSeries::None, true).abs() < f32::EPSILON);
+        let game = with(Some(Upscaling::Game), Sharpening::Auto);
+        assert!(game.sharpening_runs(RtxSeries::Forty, true).abs() < f32::EPSILON);
+        let fsr = with(Some(Upscaling::Fsr(FsrMode::Quality)), Sharpening::Auto);
+        assert!(fsr.sharpening_runs(RtxSeries::Forty, true).abs() < f32::EPSILON);
+        let saved = with(Some(Upscaling::Game), Sharpening::Strength(0.75));
+        assert!((saved.sharpening_runs(RtxSeries::None, false) - 0.75).abs() < f32::EPSILON);
+        let told = |graphics: &Graphics, series: RtxSeries, dlss: bool| {
+            graphics
+                .environment(series, dlss)
+                .into_iter()
+                .find(|(variable, _)| *variable == "RAVANA_SHARPENING")
+                .map(|(_, value)| value)
+        };
+        assert_eq!(told(&auto, RtxSeries::Fifty, true).as_deref(), Some("0.5"));
+        assert_eq!(told(&auto, RtxSeries::Fifty, false).as_deref(), Some("0"));
+        assert_eq!(
+            told(&saved, RtxSeries::Fifty, true).as_deref(),
+            Some("0.75")
+        );
+        let off = with(None, Sharpening::Strength(0.0));
+        assert_eq!(told(&off, RtxSeries::Fifty, true).as_deref(), Some("0"));
     }
 
     /// Case 1 of spec 15 and the keys: `upscaling = "auto"` leaves it to
@@ -1330,9 +1510,9 @@ mod tests {
     }
 
     /// The game's process is told the card's memory when it is limited, and
-    /// the ray tracing, upscaling, frame generation and dark areas' share
-    /// asked, their defaults too: a share of 0 turns the light estimate
-    /// off, and none set gives 0.8.
+    /// the ray tracing, upscaling, sharpening, frame generation and dark
+    /// areas' share asked, their defaults too: a share of 0 turns the light
+    /// estimate off, and none set gives 0.8.
     #[test]
     fn tells_the_game() {
         let graphics = Graphics {
@@ -1342,6 +1522,7 @@ mod tests {
             ray_tracing: RayTracing::Hardware,
             upscaling: Some(Upscaling::Dlss(DlssMode::Quality)),
             dlss_preset: None,
+            sharpening: Sharpening::Strength(0.25),
             frame_generation: FrameGeneration::Dlss2x,
         };
         assert_eq!(
@@ -1350,6 +1531,7 @@ mod tests {
                 ("RAVANA_VRAM_BUDGET_MB", String::from("6144")),
                 ("RAVANA_RAY_TRACING", String::from("hardware")),
                 ("RAVANA_UPSCALING", String::from("dlss-quality")),
+                ("RAVANA_SHARPENING", String::from("0.25")),
                 ("RAVANA_FRAME_GENERATION", String::from("dlss-2x")),
                 ("RAVANA_DLSS_PRESET", String::from("m")),
                 ("RAVANA_TEXTURE_DETAIL", String::from("all")),
@@ -1361,6 +1543,7 @@ mod tests {
             vec![
                 ("RAVANA_RAY_TRACING", String::from("off")),
                 ("RAVANA_UPSCALING", String::from("game")),
+                ("RAVANA_SHARPENING", String::from("0")),
                 ("RAVANA_FRAME_GENERATION", String::from("off")),
                 ("RAVANA_DLSS_PRESET", String::from("default")),
                 ("RAVANA_TEXTURE_DETAIL", String::from("auto")),

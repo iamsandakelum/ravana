@@ -13,8 +13,15 @@
 //! levels, a wait for every unordered access before and after each. An
 //! update of a structure built for updates updates it, in place when the
 //! title updates in place; any other is a full build, as a rehydrate is,
-//! from its descriptions. A copy clones the source's structure, for a
-//! compaction too. A build's scratch is Ravana's own.
+//! from its descriptions. A copy clones the source's structure; a copy
+//! the title asks to compact, of a structure built to be compacted, takes
+//! the compacted size the card wrote as its build ended (`posted`) and
+//! compacts it into a range of that size, else clones it. A bottom level
+//! the title builds neither for updates nor to be compacted is built to
+//! be compacted, and once the card wrote its compacted size Ravana copies
+//! it compacted into a range of that size at the start of a later call,
+//! where its entry in the book then lies, unless
+//! `RAVANA_RT_OWN_COMPACTION=0`. A build's scratch is Ravana's own.
 //!
 //! A structure lies in Ravana's own memory, in the book of
 //! structures under the title address it was built at, with the bytes the
@@ -35,6 +42,7 @@ mod decode;
 mod instances;
 mod nameless;
 mod positions;
+mod posted;
 mod slabs;
 mod top;
 
@@ -54,6 +62,9 @@ use windows::Win32::Graphics::Direct3D12::{
     D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_0, D3D12_ELEMENTS_LAYOUT_ARRAY,
     D3D12_GPU_VIRTUAL_ADDRESS_AND_STRIDE, D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS,
     D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_CLONE,
+    D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_COMPACT,
+    D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE,
+    D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC,
     D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO,
     D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL,
     D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL, D3D12_RAYTRACING_GEOMETRY_DESC,
@@ -78,11 +89,37 @@ pub use top::{array, binds, bound, pool};
 /// `RAVANA_HOST_STRUCTURES=1`.
 static STRUCTURES: Flag = Flag::new("RAVANA_HOST_STRUCTURES", Rule::OnlyIfOne);
 
+/// Whether bottom levels the title builds neither for updates nor to be
+/// compacted are built to be compacted and compacted on Ravana's own once
+/// their compacted sizes are written: `RAVANA_RT_OWN_COMPACTION`, on
+/// unless 0.
+static OWN_COMPACTION: Flag = Flag::new("RAVANA_RT_OWN_COMPACTION", Rule::OnUnlessZero);
+
+#[cfg(test)]
+thread_local! {
+    /// Whether a test on this thread compacts on Ravana's own, as the
+    /// switch says; off for every other test.
+    static OWN_TESTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The bottom levels Ravana compacts on its own once the card writes their
+/// compacted sizes, each by title address with the range it was built in.
+static PENDING: Mutex<Vec<(u64, std::sync::Weak<Range>)>> = Mutex::new(Vec::new());
+
+/// The most compactions of its own a call records.
+const OWN_A_CALL: usize = 64;
+
 /// The update flag of a build, the console's and the host's.
 const UPDATE: u32 = 0x20;
 
 /// The build flag that lets a structure take updates.
 const ALLOW_UPDATE: u32 = 0x1;
+
+/// The build flag that lets a structure be compacted.
+const ALLOW_COMPACTION: u32 = 0x2;
+
+/// The console's copy mode that compacts, the host's.
+const COMPACT: u32 = 1;
 
 /// The bytes the upload memory gives a transform or an instance.
 const PIECE: u64 = 64;
@@ -101,6 +138,9 @@ const CUT: u64 = 256;
 
 /// What a list keeps alive.
 type Kept = Arc<dyn std::any::Any + Send + Sync>;
+
+/// The name structure work is stamped under on the card's clock.
+const STAMPED: &str = "ray-tracing structures";
 
 /// The buffer the passes before a call's builds write into, the
 /// console's bytes unpacked and the host instances made, with each unpack
@@ -231,6 +271,9 @@ struct Structure {
     copy: Option<Arc<positions::Piece>>,
     /// A top level's bottom levels' copies, which its array may name.
     copies: Arc<Vec<Arc<positions::Piece>>>,
+    /// Where the card writes its compacted size, for a structure built to
+    /// be compacted and not compacted yet.
+    compacted: Option<Arc<posted::Slot>>,
 }
 
 /// The host structures by the title address they were built at.
@@ -238,9 +281,12 @@ static BOOK: Mutex<BTreeMap<u64, Structure>> = Mutex::new(BTreeMap::new());
 
 /// Builds, updates, rehydrates, copies, top levels whose instances the
 /// processor read, calls on no list of Ravana's, geometries whose indices
-/// and whose positions were unpacked, and structures ended as the title
-/// gave their memory back, since the start.
-static COUNTS: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
+/// and whose positions were unpacked, structures ended as the title gave
+/// their memory back, compactions, the bytes compacted from and to,
+/// compactions asked of structures with no compacted size written, and
+/// compactions of Ravana's own with the bytes they took from and to, since
+/// the start.
+static COUNTS: [AtomicU64; 16] = [const { AtomicU64::new(0) }; 16];
 
 /// Where [`COUNTS`] counts builds.
 const BUILDS: usize = 0;
@@ -269,6 +315,28 @@ const UNPACKED_POSITIONS: usize = 7;
 
 /// Where it counts structures ended as the title gave their memory back.
 const GIVEN_BACK: usize = 8;
+
+/// Where it counts compactions.
+const COMPACTED: usize = 9;
+
+/// Where it counts the bytes of the ranges compacted from.
+const COMPACTED_FROM: usize = 10;
+
+/// Where it counts the bytes of the ranges compacted into.
+const COMPACTED_TO: usize = 11;
+
+/// Where it counts compactions asked of structures with no compacted size
+/// written, made as clones.
+const UNCOMPACTED: usize = 12;
+
+/// Where it counts compactions of Ravana's own.
+const OWN_COMPACTED: usize = 13;
+
+/// Where it counts the bytes of the ranges compacted from on Ravana's own.
+const OWN_FROM: usize = 14;
+
+/// Where it counts the bytes of the ranges compacted into on Ravana's own.
+const OWN_TO: usize = 15;
 
 /// The blocks of structure memory the title was given, by address, with
 /// their bytes.
@@ -357,14 +425,15 @@ pub fn build(list: usize, jobs: Vec<Job>, rehydrate: bool) {
 }
 
 /// Records at this place of the title's `list` a copy of the structure at
-/// title address `from` to `to`, a clone; nothing without host
-/// structures.
-pub fn copy(list: usize, to: u64, from: u64) {
+/// title address `from` to `to` in the console's copy `mode`: a
+/// compaction where it asks one and the structure's compacted size was
+/// written, else a clone; nothing without host structures.
+pub fn copy(list: usize, to: u64, from: u64, mode: u32) {
     if to == 0 || from == 0 || to == from || !on() {
         return;
     }
     at_place(list, move |host, current| {
-        record_copy(host, current, to, from);
+        record_copy(host, current, (to, from), mode == COMPACT);
     });
 }
 
@@ -498,9 +567,11 @@ fn write(upload: &Buffer, at: u64, bytes: &[u8]) {
     unsafe { into.copy_from_nonoverlapping(bytes.as_ptr(), bytes.len()) };
 }
 
-/// Records `jobs` on `list` of `host`, rehydrates when `rehydrate`: the
+/// Records `jobs` on `list` of `host`, rehydrates when `rehydrate`: first
+/// the compactions of Ravana's own whose sizes the card wrote, then the
 /// bottom levels, then the top levels, which may name them.
 fn record_jobs(host: &Host, list: &mut HostList, jobs: &[Job], rehydrate: bool) {
+    compact_own(host, list);
     let top = |job: &&Job| matches!(job.inputs, Ok(Inputs::Top(_)));
     let bottoms: Vec<&Job> = jobs.iter().filter(|job| !top(job)).collect();
     let tops: Vec<&Job> = jobs.iter().filter(top).collect();
@@ -513,11 +584,12 @@ fn record_jobs(host: &Host, list: &mut HostList, jobs: &[Job], rehydrate: bool) 
 
 /// Records `jobs`, all of one level, on `list` of `host`, rehydrates when
 /// `rehydrate`: the console's bytes unpacked and the host instances made
-/// first, then the builds.
+/// first, then the builds, stamped on the card's clock as [`STAMPED`].
 fn record_level(host: &Host, list: &mut HostList, jobs: &[&Job], rehydrate: bool) {
     let (Some(device), Some(newest)) = (crate::rays::dxr_1_1(), list.newest().cloned()) else {
         return;
     };
+    list.time_work(host, crate::output::card_times::Program::Own(STAMPED));
     let mut ready: Vec<(&Job, Ready)> = Vec::new();
     for job in jobs {
         let made = job
@@ -580,8 +652,17 @@ fn record_level(host: &Host, list: &mut HostList, jobs: &[&Job], rehydrate: bool
         if let Some(copy) = &one.copy {
             list.keep_alive(Arc::clone(copy) as Kept);
         }
+        if let Some(slot) = &one.compacted {
+            list.keep_alive(Arc::clone(slot) as Kept);
+        }
         list.keep_alive(Arc::clone(&one.copies) as Kept);
         put(one.destination, one.structure());
+        if one.own && one.compacted.is_some() {
+            PENDING
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push((one.destination, Arc::downgrade(&one.range)));
+        }
     }
 }
 
@@ -645,7 +726,22 @@ fn built(
             SourceAccelerationStructureData: one.from.as_ref().map_or(0, |from| from.gpu()),
             ScratchAccelerationStructureData: scratch.gpu + at,
         };
-        unsafe { newest.BuildRaytracingAccelerationStructure(&raw const description, None) };
+        let posted = one
+            .compacted
+            .as_ref()
+            .and_then(|slot| slot.gpu())
+            .map(
+                |at| D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC {
+                    DestBuffer: at,
+                    InfoType: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE,
+                },
+            );
+        unsafe {
+            newest.BuildRaytracingAccelerationStructure(
+                &raw const description,
+                posted.as_ref().map(std::slice::from_ref),
+            );
+        };
         at += one.scratch;
     }
     unsafe { newest.ResourceBarrier(std::slice::from_ref(&wait)) };
@@ -791,6 +887,12 @@ struct Placed {
     copy: Option<Arc<positions::Piece>>,
     /// A top level's bottom levels' copies.
     copies: Arc<Vec<Arc<positions::Piece>>>,
+    /// Where the card writes its compacted size as its build ends, for a
+    /// structure built to be compacted.
+    compacted: Option<Arc<posted::Slot>>,
+    /// Whether Ravana built it to be compacted and compacts it on its own
+    /// once that size is written.
+    own: bool,
 }
 
 impl Placed {
@@ -804,6 +906,7 @@ impl Placed {
             holds: Arc::clone(&self.holds),
             copy: self.copy.clone(),
             copies: Arc::clone(&self.copies),
+            compacted: self.compacted.clone(),
         }
     }
 }
@@ -822,12 +925,17 @@ fn placed(
 ) -> Option<Placed> {
     let top = made.top;
     let flags = crate::rays::host_flags(job.flags) & !UPDATE;
+    let own = !top
+        && (rehydrate || job.flags & UPDATE == 0)
+        && flags & (ALLOW_UPDATE | ALLOW_COMPACTION) == 0
+        && own_compaction();
+    let built = if own { flags | ALLOW_COMPACTION } else { flags };
     let count = if top {
         made.instances
     } else {
         u32::try_from(made.geometries.len()).ok()?
     };
-    let mut inputs = inputs_of(top, flags, count, made);
+    let mut inputs = inputs_of(top, built, count, made);
     let mut info = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
     unsafe {
         device.GetRaytracingAccelerationStructurePrebuildInfo(&raw const inputs, &raw mut info);
@@ -859,6 +967,9 @@ fn placed(
         into: made.instances_at,
         array: copy.as_deref().and_then(positions::gpu),
     });
+    let compacted = (built & ALLOW_COMPACTION != 0)
+        .then(|| posted::take(host))
+        .flatten();
     Some(Placed {
         destination: job.destination,
         top,
@@ -873,6 +984,8 @@ fn placed(
         making,
         copy,
         copies: Arc::clone(&made.copies),
+        compacted,
+        own,
     })
 }
 
@@ -1233,13 +1346,125 @@ fn room(host: &Host, destination: u64, len: u64) -> Option<Arc<Range>> {
     range
 }
 
-/// Records on `list` of `host` a copy of the structure at title address
-/// `from` to `to`: a clone in a range of its size, which takes the
-/// source's level, flags, span and bottom levels.
-fn record_copy(host: &Host, list: &mut HostList, to: u64, from: u64) {
+/// The compacted size the card wrote for `source` as its build ended, on
+/// the host's alignment, where it was built to be compacted, the card
+/// wrote it, and it fits the range the structure lies in.
+fn compacted_len(source: &Structure) -> Option<u64> {
+    let size = source.compacted.as_ref()?.read();
+    let len = size.div_ceil(slabs::ALIGNMENT) * slabs::ALIGNMENT;
+    (size > 0 && len <= source.range.len()).then_some(len)
+}
+
+/// Whether bottom levels are compacted on Ravana's own: the switch, and in
+/// a test only on the thread that asks for it.
+fn own_compaction() -> bool {
+    #[cfg(test)]
+    if !OWN_TESTED.get() {
+        return false;
+    }
+    OWN_COMPACTION.on()
+}
+
+/// The bottom levels waiting to be compacted on Ravana's own whose
+/// compacted sizes the card wrote, at most [`OWN_A_CALL`] of them, each by
+/// title address with the range it lies in and the length it compacts
+/// into, taken off the queue; one gone from the book or built again
+/// meanwhile is forgotten, and one whose size is not written yet waits.
+fn own_ready() -> Vec<(u64, Arc<Range>, u64)> {
+    let mut pending = PENDING.lock().unwrap_or_else(PoisonError::into_inner);
+    if pending.is_empty() {
+        return Vec::new();
+    }
+    let book = BOOK.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut ready = Vec::new();
+    pending.retain(|(at, built)| {
+        let Some(structure) = built.upgrade().and_then(|range| {
+            book.get(at)
+                .filter(|structure| Arc::ptr_eq(&structure.range, &range))
+        }) else {
+            return false;
+        };
+        if ready.len() >= OWN_A_CALL {
+            return true;
+        }
+        match compacted_len(structure) {
+            Some(len) => {
+                ready.push((*at, Arc::clone(&structure.range), len));
+                false
+            }
+            None => structure
+                .compacted
+                .as_ref()
+                .is_some_and(|slot| slot.read() == 0),
+        }
+    });
+    ready
+}
+
+/// Records on `list` of `host` the compactions of Ravana's own whose sizes
+/// the card wrote: each bottom level copied compacted into a range of its
+/// compacted size, which its entry in the book then takes, so the top
+/// levels built after name it there; one built again while it was copied
+/// keeps its new range.
+fn compact_own(host: &Host, list: &mut HostList) {
+    let ready = own_ready();
+    if ready.is_empty() {
+        return;
+    }
     let Some(newest) = list.newest().cloned() else {
         return;
     };
+    list.time_work(host, crate::output::card_times::Program::Own(STAMPED));
+    let list4: &ID3D12GraphicsCommandList4 = &newest;
+    let wait = [crate::list::barrier::every_access()];
+    unsafe { list4.ResourceBarrier(&wait) };
+    for (at, built, len) in ready {
+        let Some(range) = slabs::take(host, len) else {
+            continue;
+        };
+        let mode = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_COMPACT;
+        unsafe { list4.CopyRaytracingAccelerationStructure(range.gpu(), built.gpu(), mode) };
+        list.keep_alive(Arc::clone(&built) as Kept);
+        list.keep_alive(Arc::clone(&range) as Kept);
+        if swap_compacted(at, &built, range) {
+            COUNTS[OWN_COMPACTED].fetch_add(1, Ordering::Relaxed);
+            COUNTS[OWN_FROM].fetch_add(built.len(), Ordering::Relaxed);
+            COUNTS[OWN_TO].fetch_add(len, Ordering::Relaxed);
+        }
+    }
+    unsafe { list4.ResourceBarrier(&wait) };
+}
+
+/// Gives the bottom level at title address `at`, while it still lies in
+/// `built`, the range `compacted` its compacted copy lies in, compacted
+/// for good, and notes the change for the instances' table; whether it
+/// still lay there.
+fn swap_compacted(at: u64, built: &Arc<Range>, compacted: Arc<Range>) -> bool {
+    let mut book = BOOK.lock().unwrap_or_else(PoisonError::into_inner);
+    let Some(structure) = book
+        .get_mut(&at)
+        .filter(|structure| Arc::ptr_eq(&structure.range, built))
+    else {
+        return false;
+    };
+    structure.range = compacted;
+    structure.compacted = None;
+    instances::changed();
+    true
+}
+
+/// Records on `list` of `host` a copy of the structure at title address
+/// `from` to `to`: where `compact` asks it and the card wrote the
+/// structure's compacted size as its build ended, a compaction into a
+/// range of that size, which takes updates as its source did and is not
+/// compacted again; else a clone in a range of its size, which keeps where
+/// its source's compacted size is written. Either takes the source's
+/// level, flags, span and bottom levels.
+fn record_copy(host: &Host, list: &mut HostList, (to, from): (u64, u64), compact: bool) {
+    let Some(newest) = list.newest().cloned() else {
+        return;
+    };
+    list.time_work(host, crate::output::card_times::Program::Own(STAMPED));
     let source = BOOK
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
@@ -1252,17 +1477,26 @@ fn record_copy(host: &Host, list: &mut HostList, to: u64, from: u64) {
             holds: Arc::clone(&structure.holds),
             copy: structure.copy.clone(),
             copies: Arc::clone(&structure.copies),
+            compacted: structure.compacted.clone(),
         });
     let Some(source) = source else {
         refuse(to, Refusal::NoSource);
         return;
     };
-    let Some(range) = room(host, to, source.range.len()) else {
+    let compacted = compact.then(|| compacted_len(&source)).flatten();
+    if compact && compacted.is_none() {
+        COUNTS[UNCOMPACTED].fetch_add(1, Ordering::Relaxed);
+    }
+    let Some(range) = room(host, to, compacted.unwrap_or(source.range.len())) else {
         return;
     };
     let list4: &ID3D12GraphicsCommandList4 = &newest;
     let wait = [crate::list::barrier::every_access()];
-    let mode = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_CLONE;
+    let mode = if compacted.is_some() {
+        D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_COMPACT
+    } else {
+        D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_CLONE
+    };
     unsafe { list4.ResourceBarrier(&wait) };
     unsafe { list4.CopyRaytracingAccelerationStructure(range.gpu(), source.range.gpu(), mode) };
     let copy = source.copy.as_ref().and_then(|from| {
@@ -1274,15 +1508,26 @@ fn record_copy(host: &Host, list: &mut HostList, to: u64, from: u64) {
     });
     unsafe { list4.ResourceBarrier(&wait) };
     COUNTS[COPIES].fetch_add(1, Ordering::Relaxed);
+    if compacted.is_some() {
+        COUNTS[COMPACTED].fetch_add(1, Ordering::Relaxed);
+        COUNTS[COMPACTED_FROM].fetch_add(source.range.len(), Ordering::Relaxed);
+        COUNTS[COMPACTED_TO].fetch_add(range.len(), Ordering::Relaxed);
+    }
     list.keep_alive(Arc::clone(&source.range) as Kept);
     list.keep_alive(Arc::clone(&range) as Kept);
     list.keep_alive(Arc::clone(&source.holds) as Kept);
     list.keep_alive(Arc::clone(&source.copies) as Kept);
+    let kept = if compacted.is_some() {
+        None
+    } else {
+        source.compacted.clone()
+    };
     put(
         to,
         Structure {
             range,
             copy,
+            compacted: kept,
             ..source
         },
     );
@@ -1348,7 +1593,10 @@ pub fn overlapping<T>(
 /// structure the card counted, the top levels whose instances the
 /// processor read, the calls on no list of Ravana's, the geometries whose
 /// indices or positions were unpacked, the structures ended as the title
-/// gave their memory back, those not built by why, those in the book, and
+/// gave their memory back, the compactions with the bytes they took the
+/// ranges from and to and those made as clones for want of a compacted
+/// size, the compactions of Ravana's own with their bytes, those not
+/// built by why, those in the book, and
 /// the buffers they lie in; then the card's sample of the addresses
 /// instances naming none named, sorted by why.
 fn speak(_frames: u64, long: bool) {
@@ -1381,6 +1629,14 @@ fn speak(_frames: u64, long: bool) {
         unpacked_indices = counts[UNPACKED_INDICES],
         unpacked_positions = counts[UNPACKED_POSITIONS],
         given_back = counts[GIVEN_BACK],
+        compacted = counts[COMPACTED],
+        compacted_from_mib = counts[COMPACTED_FROM] >> 20,
+        compacted_to_mib = counts[COMPACTED_TO] >> 20,
+        uncompacted = counts[UNCOMPACTED],
+        compacted_sizes_full = posted::full(),
+        own_compacted = counts[OWN_COMPACTED],
+        own_compacted_from_mib = counts[OWN_FROM] >> 20,
+        own_compacted_to_mib = counts[OWN_TO] >> 20,
         refused_boxes = refused[0],
         refused_empty = refused[1],
         refused_unreadable = refused[2],

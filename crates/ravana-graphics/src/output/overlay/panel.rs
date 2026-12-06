@@ -7,7 +7,8 @@
 //! rule running on from it; a history strip is a filled area across the
 //! panel under a short underlined label; a stacked bar carries the names of
 //! its parts inside them; a row of tabs stands over a rule, the open tab
-//! framed and joined to what lies under it. The colours are Ravana's own,
+//! framed and joined to what lies under it; the foot carries Ravana's name
+//! and, where it has room, where Ravana is made. The colours are Ravana's own,
 //! gold and sapphire on the warm ground, and carry meaning only: the frame
 //! rate and the sections' titles in gold, frame generation's rate in
 //! sapphire, a figure near its line in ember and past it in crimson, and
@@ -164,6 +165,29 @@ pub(super) enum Line {
     /// A row of tabs over a rule across the panel, the rule broken under
     /// the open tab, which opens into what lies under it.
     Tabs(Vec<Tab>),
+    /// The foot: `left` from the left edge and, where the line has room
+    /// for both [`CREDIT_GAP`] letters apart, `credit` ending at the right
+    /// edge; the credit never widens the panel and goes before anything
+    /// else when the panel is narrow.
+    Foot {
+        /// What starts at the left, Ravana's name.
+        left: Vec<Span>,
+        /// What ends at the right where it fits.
+        credit: Vec<Span>,
+    },
+}
+
+/// The fewest letters between the foot's left and its credit.
+pub(super) const CREDIT_GAP: u32 = 2;
+
+/// Where Ravana is made, as the foot credits it: the heart in crimson,
+/// the words dim.
+pub(super) fn credit() -> Vec<Span> {
+    vec![
+        span("MADE WITH ", DIM),
+        span("♥", CRIMSON),
+        span(" IN SRI LANKA", DIM),
+    ]
 }
 
 /// A panel: its lines top down, at least `columns` letters wide, every
@@ -270,6 +294,15 @@ impl Panel {
         self.lines.push(Line::Text {
             left: vec![span(text, colour)],
             right: Vec::new(),
+        });
+    }
+
+    /// Adds the foot: Ravana's name and version in sand at the left, and
+    /// where it fits the credit at the right, [`credit`].
+    pub(super) fn foot(&mut self) {
+        self.lines.push(Line::Foot {
+            left: vec![span(ravana_core::panel::BRAND, SAND)],
+            credit: credit(),
         });
     }
 

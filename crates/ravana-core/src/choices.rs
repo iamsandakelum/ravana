@@ -14,8 +14,8 @@
 use crate::display::{DisplayMode, FrameRate};
 use crate::graphics::{
     DARK_AREAS_MOST, DARK_AREAS_UNSET, DlssMode, DlssModel, FrameGeneration, FrameKind, RayTracing,
-    RtxSeries, TextureDetail, Upscaling, VRAM_LIMIT_LEAST, VRAM_LIMIT_MOST, VramLimit, auto_model,
-    auto_upscaling,
+    RtxSeries, SHARPENING_AUTO, Sharpening, TextureDetail, Upscaling, VRAM_LIMIT_LEAST,
+    VRAM_LIMIT_MOST, VramLimit, auto_model, auto_upscaling,
 };
 use crate::panel;
 use crate::settings::{Change, quoted};
@@ -48,6 +48,17 @@ const CONSOLE: &str = "console";
 /// How far one step moves the dark areas' share.
 const DARK_AREAS_STEP: f32 = 0.1;
 
+/// The sharpenings offered, in the order the arrows step through them:
+/// Ravana's choice, off, then four strengths to NVIDIA's strongest.
+const SHARPENINGS: [Sharpening; 6] = [
+    Sharpening::Auto,
+    Sharpening::Strength(0.0),
+    Sharpening::Strength(0.25),
+    Sharpening::Strength(0.5),
+    Sharpening::Strength(0.75),
+    Sharpening::Strength(1.0),
+];
+
 /// The values listed of a setting that offers many, around the one set.
 const WINDOW: usize = 6;
 
@@ -60,6 +71,8 @@ pub enum Setting {
     Upscaling,
     /// The model DLSS rebuilds the picture with.
     DlssModel,
+    /// How much NVIDIA's NIS sharpens the picture DLSS makes.
+    Sharpening,
     /// Frames DLSS makes between the game's.
     FrameGeneration,
     /// How the game's traced light, reflections and shadows are made.
@@ -84,10 +97,11 @@ pub enum Setting {
 
 impl Setting {
     /// Every setting, top to bottom.
-    pub const ALL: [Self; 13] = [
+    pub const ALL: [Self; 14] = [
         Self::Preset,
         Self::Upscaling,
         Self::DlssModel,
+        Self::Sharpening,
         Self::FrameGeneration,
         Self::RayTracing,
         Self::FrameRate,
@@ -106,6 +120,7 @@ impl Setting {
             Self::Preset => "preset",
             Self::Upscaling => "upscaling",
             Self::DlssModel => "DLSS model",
+            Self::Sharpening => "sharpening",
             Self::FrameGeneration => "frame generation",
             Self::RayTracing => "ray tracing",
             Self::FrameRate => "frame rate",
@@ -130,6 +145,9 @@ impl Setting {
             }
             Self::DlssModel => {
                 "The model DLSS rebuilds the picture with. M, the sharpest, is cheap on RTX 40 and 50 cards; auto keeps DLSS's own on RTX 20 and 30, where M costs more."
+            }
+            Self::Sharpening => {
+                "NVIDIA Image Scaling sharpens DLSS's picture; higher brings out more detail. Auto turns it on with DLSS and off with any other upscaler."
             }
             Self::FrameGeneration => {
                 "DLSS shows extra frames between the ones the game draws: smoother motion, slightly later response. The window must have focus."
@@ -165,15 +183,16 @@ impl Setting {
     }
 
     /// Whether a start honours the setting: the runtime takes DLSS
-    /// upscaling with its model and DLSS's frame generation with it, ray
-    /// tracing off or on the shader cores, the textures' setting through
-    /// the game's band choice of streamed textures, and the presets through
-    /// the three settings each sets; dark areas get the share of the light
-    /// estimate asked for, and pipelines are built before play from the
-    /// book of those the game made.
+    /// upscaling with its model, NIS's sharpening of its picture and DLSS's
+    /// frame generation with it, ray tracing off or on the shader cores, the
+    /// textures' setting through the game's band choice of streamed
+    /// textures, and the presets through the three settings each sets; dark
+    /// areas get the share of the light estimate asked for, and pipelines
+    /// are built before play from the book of those the game made.
     pub const fn honoured(self) -> bool {
         match self {
             Self::Preset
+            | Self::Sharpening
             | Self::Textures
             | Self::FrameGeneration
             | Self::RayTracing
@@ -495,6 +514,7 @@ pub fn applies(setting: Setting, config: &Config, context: Context) -> bool {
         Setting::Preset
         | Setting::Upscaling
         | Setting::DlssModel
+        | Setting::Sharpening
         | Setting::FrameGeneration
         | Setting::RayTracing
         | Setting::FrameRate
@@ -586,6 +606,7 @@ fn offered(list: Lister<'_>) -> Vec<Choice> {
         Setting::DlssModel => list.of(&model_choices(), graphics.dlss_preset, |copy, value| {
             copy.graphics.dlss_preset = value;
         }),
+        Setting::Sharpening => sharpening_choices(list),
         Setting::FrameGeneration => list.listed(
             &frames_listed(list.context.series),
             list.context.series.frames(),
@@ -697,6 +718,85 @@ impl Lister<'_> {
                 }
             })
             .collect()
+    }
+}
+
+/// The sharpenings offered, each read as [`choices`] reads it: the value
+/// set among them, or added at the end, every strength from 0 to 1 being
+/// one a start honours.
+fn sharpening_choices(list: Lister<'_>) -> Vec<Choice> {
+    let now = list.config.graphics.sharpening;
+    let mut values = SHARPENINGS.to_vec();
+    if !values.contains(&now) {
+        values.push(now);
+    }
+    values
+        .into_iter()
+        .map(|sharpening| {
+            let mut copy = list.config.clone();
+            copy.graphics.sharpening = sharpening;
+            Choice {
+                shown: value(list.setting, &copy, list.context),
+                current: sharpening == now,
+                honoured: true,
+            }
+        })
+        .collect()
+}
+
+/// The sharpening after `now` among those offered, or before it when
+/// `back`: a strength not offered steps to the nearest offered past it,
+/// Ravana's choice lying before off; none past either end.
+fn sharpening_stepped(now: Sharpening, back: bool) -> Option<Sharpening> {
+    let Sharpening::Strength(strength) = now else {
+        return stepped(&SHARPENINGS, now, back);
+    };
+    if SHARPENINGS.contains(&now) {
+        return stepped(&SHARPENINGS, now, back);
+    }
+    let beyond = |offered: &&Sharpening| match **offered {
+        Sharpening::Strength(value) if back => value < strength,
+        Sharpening::Strength(value) => value > strength,
+        Sharpening::Auto => back,
+    };
+    if back {
+        SHARPENINGS.iter().rev().find(beyond).copied()
+    } else {
+        SHARPENINGS.iter().find(beyond).copied()
+    }
+}
+
+/// A strength of sharpening in words: off at 0, else the number, as short
+/// as it reads, such as 0.25 or 1.
+pub fn strength_words(strength: f32) -> String {
+    if strength <= 0.0 {
+        String::from("off")
+    } else {
+        format!("{strength}")
+    }
+}
+
+/// How the sharpening reads with `config` against `context`: Ravana's
+/// choice as auto with what it comes to, 0.5 with DLSS or off with the
+/// game's own upscaler, as the upscaling that runs has it; a strength set
+/// as it is, noted as working only with DLSS while another upscaler runs.
+fn sharpening_shown(config: &Config, context: Context) -> Shown {
+    let dlss = matches!(
+        config.graphics.upscaling_runs(context.series, context.dlss),
+        Upscaling::Dlss(_)
+    );
+    let auto = strength_words(SHARPENING_AUTO);
+    match config.graphics.sharpening {
+        Sharpening::Auto if dlss => {
+            Shown::parts("auto", &[&format!("{auto} with DLSS")], auto.as_str())
+        }
+        Sharpening::Auto => Shown::parts("auto", &["off with the game's own"], "off without DLSS"),
+        Sharpening::Strength(strength) if strength <= 0.0 || dlss => {
+            Shown::new(strength_words(strength), "")
+        }
+        Sharpening::Strength(strength) => {
+            Shown::parts(strength_words(strength), &["only with DLSS"], "DLSS only")
+        }
     }
 }
 
@@ -859,6 +959,7 @@ pub fn value(setting: Setting, config: &Config, context: Context) -> Shown {
             None => auto_shown(config, context),
             Some(upscaling) => upscaling_shown(upscaling, config, context),
         },
+        Setting::Sharpening => sharpening_shown(config, context),
         Setting::FrameGeneration => frames_shown(config, context),
         Setting::RayTracing => match graphics.ray_tracing {
             RayTracing::Off => Shown::parts("off", &["no rays", "dark areas filled in"], ""),
@@ -1064,6 +1165,9 @@ pub fn step(setting: Setting, config: &mut Config, context: Context, back: bool)
         Setting::Upscaling => stepped(&upscaling_choices(), graphics.upscaling, back)
             .map(|next| graphics.upscaling = next)
             .is_some(),
+        Setting::Sharpening => sharpening_stepped(graphics.sharpening, back)
+            .map(|next| graphics.sharpening = next)
+            .is_some(),
         Setting::RayTracing => stepped(&ray_choices(), graphics.ray_tracing, back)
             .map(|next| graphics.ray_tracing = next)
             .is_some(),
@@ -1162,6 +1266,7 @@ pub fn reset(config: &mut Config) -> Vec<Change> {
             }
             Setting::Upscaling => config.graphics.upscaling = None,
             Setting::DlssModel => config.graphics.dlss_preset = None,
+            Setting::Sharpening => config.graphics.sharpening = Sharpening::Auto,
             Setting::RayTracing => config.graphics.ray_tracing = RayTracing::default(),
             Setting::FrameRate => config.frame_rate = FrameRate::default(),
             Setting::Display => config.display = DisplayMode::default(),
@@ -1193,6 +1298,15 @@ pub fn writes(setting: Setting, config: &Config) -> Vec<Change> {
         Setting::Upscaling => match graphics.upscaling {
             None => Change::clear("graphics", "upscaling"),
             Some(upscaling) => Change::set("graphics", "upscaling", quoted(upscaling.key())),
+        },
+        Setting::Sharpening => match graphics.sharpening {
+            Sharpening::Auto => Change::clear("graphics", "sharpening"),
+            Sharpening::Strength(strength) if strength <= 0.0 => {
+                Change::set("graphics", "sharpening", quoted("off"))
+            }
+            Sharpening::Strength(strength) => {
+                Change::set("graphics", "sharpening", format!("{strength}"))
+            }
         },
         Setting::FrameGeneration => match graphics.frame_generation {
             FrameGeneration::Off => Change::clear("graphics", "frame_generation"),
@@ -1360,7 +1474,7 @@ mod tests {
 
     use crate::display::{DisplayMode, FrameRate, Vrr};
     use crate::graphics::{
-        DlssMode, DlssModel, FrameGeneration, FsrMode, Graphics, RayTracing, RtxSeries,
+        DlssMode, DlssModel, FrameGeneration, FsrMode, Graphics, RayTracing, RtxSeries, Sharpening,
         TextureDetail, Upscaling, VramLimit,
     };
     use crate::settings::Change;
@@ -1369,7 +1483,7 @@ mod tests {
     use super::{
         CONSOLE, Choice, Context, GAME_OWN, Handed, NOT_KNOWN, NOT_YET, NOT_YET_BRIEF, Preset,
         RAYS_ONLY, Setting, State, applies, card_gigabytes, choices, default_words, honoured,
-        reset, shown, step, value, why_not, writes,
+        reset, shown, step, strength_words, value, why_not, writes,
     };
 
     /// No change to write.
@@ -1930,13 +2044,17 @@ mod tests {
         config.graphics.ray_tracing = RayTracing::Software;
         config.graphics.texture_detail = TextureDetail::All;
         config.graphics.dark_areas = Some(1.2);
+        config.graphics.sharpening = Sharpening::Strength(0.75);
+        config.graphics.dlss_preset = Some(DlssModel::K);
         config.frame_rate = FrameRate::Sixty;
         config.console = Console::SeriesS;
         config.warm = false;
         let cleared = reset(&mut config);
         assert!(cleared.iter().all(|change| change.value.is_none()));
-        assert_eq!(cleared.len(), 12);
+        assert_eq!(cleared.len(), 13);
         assert_eq!(config.graphics.dark_areas, None);
+        assert_eq!(config.graphics.sharpening, Sharpening::Auto);
+        assert_eq!(config.graphics.dlss_preset, None);
         assert_eq!(config.graphics.upscaling, None);
         assert_eq!(config.graphics.frame_generation, FrameGeneration::Off);
         assert_eq!(config.graphics.ray_tracing, RayTracing::Off);
@@ -1968,6 +2086,8 @@ mod tests {
             (Setting::FrameRate, false),
             (Setting::FrameRate, false),
             (Setting::Warm, false),
+            (Setting::Sharpening, false),
+            (Setting::Sharpening, false),
         ];
         for (setting, back) in steps {
             let changes = step(setting, &mut config, laptop(), back);
@@ -2000,6 +2120,87 @@ mod tests {
         assert!(!text.contains("frame_rate"), "{text}");
         assert!(!text.contains("vram_limit"), "{text}");
         assert!(!text.contains("ray_tracing"), "{text}");
+        assert!(!text.contains("sharpening"), "{text}");
+    }
+
+    /// The sharpening left to Ravana reads 0.5 with DLSS, set or Ravana's
+    /// choice with DLSS's files on the RTX card, and off with the game's
+    /// own upscaler or without the files; a strength set reads as it is,
+    /// noted as working only with DLSS under another upscaler. It steps
+    /// from auto through off and the four strengths and stops at either
+    /// end, a strength not offered stepping to the nearest past it; auto
+    /// takes the key out, off is written as a word and a strength as a
+    /// number.
+    #[test]
+    fn sharpening_reads_and_steps() {
+        let at = laptop();
+        let fetched = Context { dlss: true, ..at };
+        let mut config = config(PathBuf::from("home"));
+        let read = |config: &Config, context: Context| {
+            let read = shown(Setting::Sharpening, config, context);
+            format!("{} | {}", read.value, read.note_text())
+        };
+        assert_eq!(read(&config, at), "auto | off with the game's own");
+        assert_eq!(read(&config, fetched), "auto | 0.5 with DLSS");
+        config.graphics.upscaling = Some(Upscaling::Dlss(DlssMode::Dlaa));
+        assert_eq!(read(&config, at), "auto | 0.5 with DLSS");
+        config.graphics.upscaling = Some(Upscaling::Game);
+        assert_eq!(read(&config, fetched), "auto | off with the game's own");
+        config.graphics.sharpening = Sharpening::Strength(0.75);
+        assert_eq!(read(&config, fetched), "0.75 | only with DLSS");
+        config.graphics.upscaling = None;
+        assert_eq!(read(&config, fetched), "0.75 | ");
+        config.graphics.sharpening = Sharpening::Strength(0.0);
+        assert_eq!(read(&config, fetched), "off | ");
+        assert_eq!(
+            read_out(&choices(Setting::Sharpening, &config, fetched)),
+            [
+                "auto | 0.5 with DLSS",
+                "*off | ",
+                "0.25 | ",
+                "0.5 | ",
+                "0.75 | ",
+                "1 | "
+            ]
+        );
+        assert_eq!(
+            default_words(Setting::Sharpening, &config, at),
+            "auto by default"
+        );
+        config.graphics.sharpening = Sharpening::Auto;
+        let mut written = Vec::new();
+        for _ in 0..5 {
+            let changes = step(Setting::Sharpening, &mut config, at, false);
+            written.push(changes[0].value.clone());
+        }
+        assert_eq!(
+            written,
+            [
+                Some(String::from("\"off\"")),
+                Some(String::from("0.25")),
+                Some(String::from("0.5")),
+                Some(String::from("0.75")),
+                Some(String::from("1")),
+            ]
+        );
+        assert_eq!(step(Setting::Sharpening, &mut config, at, false), NONE);
+        config.graphics.sharpening = Sharpening::Auto;
+        assert_eq!(step(Setting::Sharpening, &mut config, at, true), NONE);
+        config.graphics.sharpening = Sharpening::Strength(0.0);
+        let changes = step(Setting::Sharpening, &mut config, at, true);
+        assert_eq!(
+            (changes[0].key, changes[0].value.as_deref()),
+            ("sharpening", None)
+        );
+        config.graphics.sharpening = Sharpening::Strength(0.3);
+        step(Setting::Sharpening, &mut config, at, false);
+        assert_eq!(config.graphics.sharpening, Sharpening::Strength(0.5));
+        config.graphics.sharpening = Sharpening::Strength(0.3);
+        step(Setting::Sharpening, &mut config, at, true);
+        assert_eq!(config.graphics.sharpening, Sharpening::Strength(0.25));
+        assert_eq!(strength_words(0.0), "off");
+        assert_eq!(strength_words(0.25), "0.25");
+        assert_eq!(strength_words(1.0), "1");
     }
 
     /// A card's memory reads in whole gigabytes, rounded up as cards are
