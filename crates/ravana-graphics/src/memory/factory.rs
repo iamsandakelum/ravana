@@ -25,8 +25,8 @@ use std::sync::{Mutex, PoisonError};
 use ravana_core::switches::{Flag, Rule};
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_CPU_PAGE_PROPERTY_WRITE_BACK, D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES,
-    D3D12_HEAP_TYPE, D3D12_HEAP_TYPE_CUSTOM, D3D12_HEAP_TYPE_DEFAULT, D3D12_HEAP_TYPE_READBACK,
-    D3D12_HEAP_TYPE_UPLOAD, D3D12_MEMORY_POOL_L0, D3D12_RESOURCE_DESC,
+    D3D12_HEAP_TYPE, D3D12_HEAP_TYPE_CUSTOM, D3D12_HEAP_TYPE_DEFAULT, D3D12_HEAP_TYPE_GPU_UPLOAD,
+    D3D12_HEAP_TYPE_READBACK, D3D12_HEAP_TYPE_UPLOAD, D3D12_MEMORY_POOL_L0, D3D12_RESOURCE_DESC,
     D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
     D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_FLAGS, D3D12_RESOURCE_STATE_COMMON,
     D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_GENERIC_READ, D3D12_RESOURCE_STATES,
@@ -52,6 +52,10 @@ pub enum Kind {
     Unordered,
     /// Memory the card writes and the processor reads.
     ReadBack,
+    /// The card's own memory, which the processor maps and writes through
+    /// its write-combining and shaders read and write at the card's speed:
+    /// a GPU upload heap, where the card has them.
+    CardMapped,
 }
 
 /// A PC buffer.
@@ -112,6 +116,11 @@ impl Kind {
                 D3D12_RESOURCE_FLAG_NONE,
                 D3D12_RESOURCE_STATE_COPY_DEST,
             ),
+            Self::CardMapped => (
+                plain(D3D12_HEAP_TYPE_GPU_UPLOAD),
+                D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                D3D12_RESOURCE_STATE_COMMON,
+            ),
         }
     }
 
@@ -120,13 +129,15 @@ impl Kind {
         !matches!(self, Self::Unordered)
     }
 
-    /// The memory of the kept heaps a buffer of this kind is cut from.
-    const fn place(self) -> heaps::Place {
+    /// The memory of the kept heaps a buffer of this kind is cut from;
+    /// none for the card's mapped memory, never cut from them.
+    const fn place(self) -> Option<heaps::Place> {
         match self {
-            Self::Upload => heaps::Place::Upload,
-            Self::ReadBack => heaps::Place::ReadBack,
-            Self::WriteBack | Self::Shared => heaps::Place::WriteBack,
-            Self::Unordered => heaps::Place::Card,
+            Self::Upload => Some(heaps::Place::Upload),
+            Self::ReadBack => Some(heaps::Place::ReadBack),
+            Self::WriteBack | Self::Shared => Some(heaps::Place::WriteBack),
+            Self::Unordered => Some(heaps::Place::Card),
+            Self::CardMapped => None,
         }
     }
 }
@@ -206,7 +217,7 @@ pub fn make_for_lists(host: &Host, kind: Kind, size: u64) -> Option<Buffer> {
 /// made; its caller then makes it committed.
 pub fn cut(host: &Host, kind: Kind, size: u64) -> Option<Buffer> {
     let size = size.max(1);
-    let (cut, heap) = heaps::take(host, kind.place(), size)?;
+    let (cut, heap) = heaps::take(host, kind.place()?, size)?;
     let (_, flags, state) = kind.shape();
     let description = description(size, flags);
     let mut made: Option<ID3D12Resource> = None;

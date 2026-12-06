@@ -21,6 +21,7 @@ pub mod feed;
 pub mod fetch;
 pub mod finals;
 pub mod heaps;
+pub mod mapped;
 pub mod meter;
 pub mod own;
 pub mod pieces;
