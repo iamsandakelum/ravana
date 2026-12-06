@@ -16,7 +16,7 @@
 //! placements, the chunks made final and their bytes, the releases and the
 //! fills.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use ravana_core::switches::{Flag, Rule};
 
@@ -31,6 +31,29 @@ static ARENA_FINALS: Flag = Flag::new("RAVANA_STREAMED_FINALS", Rule::OnUnlessZe
 
 /// Whether Ravana's arena is in the streaming pager's place.
 static ARENA: AtomicBool = AtomicBool::new(false);
+
+/// Ravana's arena's first address and the address past its end, once
+/// reserved; none before.
+static SPAN: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
+
+/// Ravana's arena `[base, base + length)` was reserved in the streaming
+/// pager's place: the census tells the windows over it from the rest.
+pub fn arena_span(base: usize, length: usize) {
+    SPAN[0].store(base, Ordering::Release);
+    SPAN[1].store(base.saturating_add(length), Ordering::Release);
+}
+
+/// Whether `at` lies in Ravana's arena.
+pub fn in_arena(at: u64) -> bool {
+    let Ok(at) = usize::try_from(at) else {
+        return false;
+    };
+    let (start, end) = (
+        SPAN[0].load(Ordering::Acquire),
+        SPAN[1].load(Ordering::Acquire),
+    );
+    start <= at && at < end
+}
 
 /// What [`COUNTS`] counts, in order.
 #[derive(Debug, Clone, Copy)]

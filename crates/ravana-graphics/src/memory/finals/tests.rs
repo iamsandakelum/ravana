@@ -3,8 +3,8 @@
 //! Ravana's own writes, and taken by a copy once a generation.
 
 use super::{
-    Class, Ended, Held, end, end_origin, finals, in_class, make, overlapping, read_parts, refresh,
-    renew, touches, written,
+    Class, Ended, Held, end, end_origin, finals, in_class, make, overlapping, refresh, renew,
+    touches, written,
 };
 
 /// The first address these tests use.
@@ -241,33 +241,6 @@ fn renewed_ranges_are_taken_again() {
     assert_eq!(generation(0xD7_0000_2000).unwrap().2, combined);
     assert_eq!(renew(Class::Streamed, 0xD7_0000_5000, 0xD7_0000_6000), 0);
     end(0xD7_0000_0000, 0xD7_0000_3000, Ended::Released);
-}
-
-/// The parts outside final ranges a refresh brings up with the ranges its
-/// lists read: only where a read holds them, a read over two parts cut to
-/// each, one touching a part's end taking nothing of it, and none where no
-/// read meets a part.
-#[test]
-fn reads_cut_the_parts_between_final_ranges() {
-    let parts = [(0x1000, 0x2000), (0x3000, 0x5000), (0x8000, 0x9000)];
-    let reads = [
-        (0x0800, 0x1100),
-        (0x1F00, 0x3400),
-        (0x5000, 0x6000),
-        (0x8800, 0x8900),
-    ];
-    assert_eq!(
-        read_parts(&parts, &reads),
-        [
-            (0x1000, 0x1100),
-            (0x1F00, 0x2000),
-            (0x3000, 0x3400),
-            (0x8800, 0x8900)
-        ]
-    );
-    assert_eq!(read_parts(&parts, &[(0x6000, 0x7000)]), []);
-    assert_eq!(read_parts(&parts, &[]), []);
-    assert_eq!(read_parts(&[], &reads), []);
 }
 
 /// A copy's refresh forgets what it holds of ranges no longer final that

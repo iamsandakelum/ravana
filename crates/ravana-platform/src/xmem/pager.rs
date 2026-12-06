@@ -47,7 +47,7 @@
 //! does not match is refused and logged.
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 
 use arena::{Arena, Calls, SLOT, SLOTS, Side};
@@ -125,6 +125,19 @@ fn released(at: usize, size: u64) {
 
 /// The arena, from [`open`].
 static ARENA: Mutex<Option<Arena>> = Mutex::new(None);
+
+/// The arena's first address and the address past its end, read without
+/// its lock; none before [`open`].
+static SPAN: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
+
+/// Whether all of `[at, at + length)` lies in the arena.
+pub fn holds(at: usize, length: usize) -> bool {
+    let (start, end) = (
+        SPAN[0].load(Ordering::Acquire),
+        SPAN[1].load(Ordering::Acquire),
+    );
+    at >= start && at.saturating_add(length.max(1)) <= end && end != 0
+}
 
 /// Whether the line was given to the meter.
 static SPEAKING: AtomicBool = AtomicBool::new(false);
@@ -398,6 +411,8 @@ pub fn open(base: usize, len: usize, pool: u64) {
         tracing::info!(target: "xmem", pool_mib = pool >> 20, capacity_mib = capacity >> 20, "the arena hands out no more than the pool the game asked for");
     }
     *arena() = Some(arena_now);
+    SPAN[0].store(base, Ordering::Release);
+    SPAN[1].store(base.saturating_add(pages * arena::PAGE), Ordering::Release);
     if !SPEAKING.swap(true, Ordering::Relaxed) {
         ravana_graphics::output::meter::add_speaker(speak);
     }

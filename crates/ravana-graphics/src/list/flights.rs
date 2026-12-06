@@ -335,9 +335,9 @@ static LANDER_PENDING: AtomicU64 = AtomicU64::new(0);
 
 /// Whether the rest of a landing, its lists recycled and what it holds let
 /// go, is left to the lander once the signals behind it are set, rather
-/// than done before the next item of the line: `RAVANA_LANDER`, only with
-/// 1, until a run has shown it.
-static LANDER: Flag = Flag::new("RAVANA_LANDER", Rule::OnlyIfOne);
+/// than done before the next item of the line: `RAVANA_LANDER`, on unless
+/// 0.
+static LANDER: Flag = Flag::new("RAVANA_LANDER", Rule::OnUnlessZero);
 
 /// A test's word on the lander, for the relay it cannot reach otherwise: 0
 /// as `RAVANA_LANDER` says, 1 off, 2 on.

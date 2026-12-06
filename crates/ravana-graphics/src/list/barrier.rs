@@ -7,23 +7,33 @@
 //! transition ends in as the copy can take it, and an unordered-access
 //! barrier naming a texture with a copy waits for every unordered access.
 //! Pipeline syncs and enhanced barrier groups wait for every unordered
-//! access; the groups are not read. Records run as made, where the device
-//! takes enhanced barriers, are ordered after earlier work by one global
-//! barrier to the argument fetch.
+//! access; the groups are not read. With `RAVANA_TITLE_BARRIERS=1`, where
+//! the device takes enhanced barriers, the groups are read and passed with
+//! their own scopes instead, [`scopes`], a pipeline sync's cache action
+//! records nothing, as the PC's barriers make memory seen, and its wait
+//! for earlier work one global barrier from all work to all work. Records
+//! run as made, where the device takes enhanced barriers, are ordered
+//! after earlier work by one global barrier to the argument fetch.
+
+pub mod laid;
+pub mod layouts;
+pub mod scopes;
 
 use std::ffi::c_void;
 use std::mem::ManuallyDrop;
 use std::sync::OnceLock;
 
 use windows::Win32::Graphics::Direct3D12::{
-    D3D12_BARRIER_ACCESS_COMMON, D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT,
-    D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, D3D12_BARRIER_GROUP, D3D12_BARRIER_GROUP_0,
-    D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_SYNC_EXECUTE_INDIRECT, D3D12_BARRIER_TYPE_GLOBAL,
-    D3D12_FEATURE_D3D12_OPTIONS12, D3D12_FEATURE_DATA_D3D12_OPTIONS12, D3D12_GLOBAL_BARRIER,
-    D3D12_RESOURCE_ALIASING_BARRIER, D3D12_RESOURCE_BARRIER, D3D12_RESOURCE_BARRIER_0,
-    D3D12_RESOURCE_BARRIER_FLAG_NONE, D3D12_RESOURCE_BARRIER_TYPE_ALIASING,
-    D3D12_RESOURCE_BARRIER_TYPE_UAV, D3D12_RESOURCE_UAV_BARRIER, ID3D12Device,
-    ID3D12GraphicsCommandList, ID3D12GraphicsCommandList7,
+    D3D12_BARRIER_ACCESS, D3D12_BARRIER_ACCESS_COMMON, D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT,
+    D3D12_BARRIER_ACCESS_SHADER_RESOURCE, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+    D3D12_BARRIER_GROUP, D3D12_BARRIER_GROUP_0, D3D12_BARRIER_SYNC, D3D12_BARRIER_SYNC_ALL,
+    D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_EXECUTE_INDIRECT,
+    D3D12_BARRIER_TYPE_GLOBAL, D3D12_FEATURE_D3D12_OPTIONS12, D3D12_FEATURE_DATA_D3D12_OPTIONS12,
+    D3D12_GLOBAL_BARRIER, D3D12_RESOURCE_ALIASING_BARRIER, D3D12_RESOURCE_BARRIER,
+    D3D12_RESOURCE_BARRIER_0, D3D12_RESOURCE_BARRIER_FLAG_NONE,
+    D3D12_RESOURCE_BARRIER_TYPE_ALIASING, D3D12_RESOURCE_BARRIER_TYPE_UAV,
+    D3D12_RESOURCE_UAV_BARRIER, ID3D12Device, ID3D12Device10, ID3D12GraphicsCommandList,
+    ID3D12GraphicsCommandList7,
 };
 use windows::core::Interface;
 
@@ -203,6 +213,71 @@ pub fn everything(device: &ID3D12Device, list: &ID3D12GraphicsCommandList) {
 /// after. Whether it was recorded; not without enhanced barriers, where
 /// executions read their records clamped instead.
 pub fn arguments_after_writes(device: &ID3D12Device, list: &ID3D12GraphicsCommandList) -> bool {
+    global(
+        device,
+        list,
+        (
+            D3D12_BARRIER_SYNC_ALL,
+            D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+        ),
+        (
+            D3D12_BARRIER_SYNC_EXECUTE_INDIRECT,
+            D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT,
+        ),
+    )
+}
+
+/// Records on `list` that what shaders wrote before it is read, and what
+/// they wrote written again, by the compute work after it, where `device`
+/// takes enhanced barriers: one global barrier from the unordered accesses
+/// of all work to the shader reads and unordered accesses of compute, as
+/// a pass of clamps reads the records the title's work wrote and charges
+/// the budget passes before it charged. Whether it was recorded.
+pub fn clamps_after_writes(device: &ID3D12Device, list: &ID3D12GraphicsCommandList) -> bool {
+    global(
+        device,
+        list,
+        (
+            D3D12_BARRIER_SYNC_ALL,
+            D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+        ),
+        (
+            D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+            D3D12_BARRIER_ACCESS_UNORDERED_ACCESS | D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
+        ),
+    )
+}
+
+/// Records on `list` that what compute wrote before it is read as
+/// indirect arguments after it, where `device` takes enhanced barriers:
+/// one global barrier from compute's unordered accesses to the argument
+/// fetches, as executions read what a pass of clamps wrote, the places it
+/// wrote being its own, which no fetch before it read. Whether it was
+/// recorded.
+pub fn arguments_after_clamps(device: &ID3D12Device, list: &ID3D12GraphicsCommandList) -> bool {
+    global(
+        device,
+        list,
+        (
+            D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+            D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+        ),
+        (
+            D3D12_BARRIER_SYNC_EXECUTE_INDIRECT,
+            D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT,
+        ),
+    )
+}
+
+/// Records on `list` one global barrier from the work and accesses
+/// `before` names to those `after` names, where `device` takes enhanced
+/// barriers. Whether it was recorded.
+fn global(
+    device: &ID3D12Device,
+    list: &ID3D12GraphicsCommandList,
+    (sync_before, access_before): (D3D12_BARRIER_SYNC, D3D12_BARRIER_ACCESS),
+    (sync_after, access_after): (D3D12_BARRIER_SYNC, D3D12_BARRIER_ACCESS),
+) -> bool {
     let enhanced = *ENHANCED.get_or_init(|| takes_enhanced(device));
     let Some(newer) = enhanced
         .then(|| list.cast::<ID3D12GraphicsCommandList7>().ok())
@@ -210,25 +285,35 @@ pub fn arguments_after_writes(device: &ID3D12Device, list: &ID3D12GraphicsComman
     else {
         return false;
     };
-    let fetch = [D3D12_GLOBAL_BARRIER {
-        SyncBefore: D3D12_BARRIER_SYNC_ALL,
-        SyncAfter: D3D12_BARRIER_SYNC_EXECUTE_INDIRECT,
-        AccessBefore: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
-        AccessAfter: D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT,
+    let barrier = [D3D12_GLOBAL_BARRIER {
+        SyncBefore: sync_before,
+        SyncAfter: sync_after,
+        AccessBefore: access_before,
+        AccessAfter: access_after,
     }];
     let group = D3D12_BARRIER_GROUP {
         Type: D3D12_BARRIER_TYPE_GLOBAL,
         NumBarriers: 1,
         Anonymous: D3D12_BARRIER_GROUP_0 {
-            pGlobalBarriers: fetch.as_ptr(),
+            pGlobalBarriers: barrier.as_ptr(),
         },
     };
     unsafe { newer.Barrier(&[group]) };
     true
 }
 
-/// Records what `plan` comes to on `host` in one call, if anything.
-fn record(host: &HostList, plan: Plan) {
+/// Whether `device` takes enhanced barriers, asked once.
+pub(crate) fn enhanced(device: &ID3D12Device) -> bool {
+    *ENHANCED.get_or_init(|| takes_enhanced(device))
+}
+
+/// Records what `plan` comes to on `host` in one call, if anything; a
+/// wait for every unordered access told to the list's indirect state, as
+/// what wrote records before it is there for the passes of clamps after.
+fn record(host: &mut HostList, plan: Plan) {
+    if plan.every_access {
+        host.indirect.all_waited();
+    }
     let barriers = match (plan.any_aliasing, plan.every_access) {
         (true, true) => vec![any_aliasing(), every_access()],
         (true, false) => vec![any_aliasing()],
@@ -290,18 +375,21 @@ pub unsafe extern "system" fn resource_barrier(
     }
     let length = usize::try_from(count).unwrap_or(0);
     let given = unsafe { std::slice::from_raw_parts(barriers, length) };
-    let placed = |this, given: &[TitleBarrier]| unsafe { barriers_now(this, given) };
+    let laid = with_layouts();
+    let placed = move |this, given: &[TitleBarrier]| unsafe { barriers_now(this, given, laid) };
     unsafe { super::thin::write_copied(this, given, placed) };
     0
 }
 
 /// [`resource_barrier`] applied on the list at `this` with the barriers it
-/// was given, copied at the call.
+/// was given, copied at the call: with the title's barriers passed with
+/// their layouts when `laid`, its transitions of textures as
+/// [`laid::transitions`] has them.
 ///
 /// # Safety
 ///
 /// `this` is a live list; every resource `given` names is 0 or live.
-unsafe fn barriers_now(this: *mut c_void, given: &[TitleBarrier]) {
+unsafe fn barriers_now(this: *mut c_void, given: &[TitleBarrier], laid: bool) {
     let list = unsafe { Object::<List>::state(this) };
     let mut fields = list.lock();
     let Some(host) = fields.host.as_mut() else {
@@ -311,7 +399,12 @@ unsafe fn barriers_now(this: *mut c_void, given: &[TitleBarrier]) {
     host.indirect.waited();
     host.targets.waited();
     let mut plan = plan(given, |resource| unsafe { named(resource) });
-    if plan.texture && unsafe { move_copies(host, given) } {
+    if plan.texture && laid {
+        unsafe { laid::transitions(host, given) };
+        plan.every_access |= given.iter().any(|barrier| {
+            barrier.kind == UNORDERED && unsafe { named(barrier.resource) } == Named::Texture
+        });
+    } else if plan.texture && unsafe { move_copies(host, given) } {
         plan.every_access = true;
     }
     record(host, plan);
@@ -346,37 +439,147 @@ unsafe fn move_copies(host: &mut HostList, barriers: &[TitleBarrier]) -> bool {
     access
 }
 
-/// `SyncTopOfPipeX` and `SyncBottomOfPipeX(flags, control, address,
-/// size)`: 0; with a PC list, a wait for every unordered access, as what
-/// shaders wrote is waited for here.
+/// Whether the title's barriers are passed with their own scopes: asked
+/// for, [`scopes::wanted`], on a device that takes enhanced barriers.
+fn with_scopes() -> bool {
+    scopes::wanted()
+        && crate::host::host()
+            .is_some_and(|host| *ENHANCED.get_or_init(|| takes_enhanced(host.device())))
+}
+
+/// Whether the host's device makes resources in a layout, asked once.
+static LAID: OnceLock<bool> = OnceLock::new();
+
+/// Whether the title's barriers are passed with their textures' layouts
+/// too: asked for, [`layouts::wanted`], on a device that takes enhanced
+/// barriers and makes resources in a layout, `ID3D12Device10`.
+pub fn with_layouts() -> bool {
+    layouts::wanted()
+        && with_scopes()
+        && crate::host::host().is_some_and(|host| {
+            *LAID.get_or_init(|| host.device().cast::<ID3D12Device10>().is_ok())
+        })
+}
+
+/// `SyncTopOfPipeX(flags, control, address, size)`, a cache action: 0;
+/// with a PC list, a wait for every unordered access, or nothing with the
+/// title's scopes, as the PC's barriers make memory seen.
 ///
 /// # Safety
 ///
 /// `this` is a live list.
-pub unsafe extern "system" fn sync(
+pub unsafe extern "system" fn sync_cache(
     this: *mut c_void,
     _flags: u32,
     _control: u32,
     _address: u64,
     _size: u64,
 ) -> u32 {
+    if with_scopes() {
+        scopes::synced(false);
+        return 0;
+    }
     unsafe { wait_for_every_access(this) };
     0
 }
 
-/// `Barrier(group count, groups)`, the enhanced barriers: with groups and
-/// a PC list, a wait for every unordered access; the groups are not read,
-/// as every PC use of a texture moves its copy to the state it needs.
+/// `SyncBottomOfPipeX(flags, control, address, size)`, a wait for earlier
+/// work: 0; with a PC list, a wait for every unordered access, or with the
+/// title's scopes one global barrier from all work to all work.
 ///
 /// # Safety
 ///
 /// `this` is a live list.
+pub unsafe extern "system" fn sync_wait(
+    this: *mut c_void,
+    _flags: u32,
+    _control: u32,
+    _address: u64,
+    _size: u64,
+) -> u32 {
+    if !with_scopes() {
+        unsafe { wait_for_every_access(this) };
+        return 0;
+    }
+    let waited = |this| unsafe { scopes_now(this, &[scopes::FULL]) };
+    unsafe { super::thin::write(this, waited) };
+    scopes::synced(true);
+    0
+}
+
+/// `Barrier(group count, groups)`, the enhanced barriers: with groups and
+/// a PC list, a wait for every unordered access, as every PC use of a
+/// texture moves its copy to the state it needs; with the title's scopes,
+/// the groups read at the call and passed as global barriers of their own
+/// syncs and accesses, [`scopes`].
+///
+/// # Safety
+///
+/// `this` is a live list; `groups` is null or `count` groups of the
+/// title's, each holding its records.
 pub unsafe extern "system" fn barrier_groups(
     this: *mut c_void,
     count: u32,
-    _groups: *const c_void,
+    groups: *const scopes::TitleGroup,
 ) {
-    if count > 0 {
+    if count == 0 {
+        return;
+    }
+    if !with_scopes() {
         unsafe { wait_for_every_access(this) };
+        return;
+    }
+    if with_layouts() {
+        let (read, entries) = unsafe { scopes::read_whole(count, groups) };
+        scopes::counted(&read);
+        let kept = read.kept;
+        let passed = move |this| unsafe { laid_now(this, &kept, &entries) };
+        unsafe { super::thin::write(this, passed) };
+        return;
+    }
+    let read = unsafe { scopes::read(count, groups) };
+    scopes::counted(&read);
+    let passed = |this, kept: &[scopes::Scope]| unsafe { scopes_now(this, kept) };
+    unsafe { super::thin::write_copied(this, &read.kept, passed) };
+}
+
+/// A call of the title's, the scopes `kept` of its buffer entries and its
+/// texture entries `entries`, recorded on the PC list of the list at
+/// `this` as [`laid::record`] has it, the title's wait noted by the clamp
+/// and the targets as any of its barriers is.
+///
+/// # Safety
+///
+/// `this` is a live list; every resource `entries` names is 0 or live.
+unsafe fn laid_now(this: *mut c_void, kept: &[scopes::Scope], entries: &[scopes::TitleTexture]) {
+    let list = unsafe { Object::<List>::state(this) };
+    let mut fields = list.lock();
+    let Some(host) = fields.host.as_mut() else {
+        return;
+    };
+    host.title_call();
+    host.indirect.waited();
+    host.targets.waited();
+    unsafe { laid::record(host, kept, entries) };
+}
+
+/// The scopes `kept` of the title's barriers recorded on the PC list of the
+/// list at `this` as one call of global barriers, the title's wait noted
+/// by the clamp and the targets as any of its barriers is.
+///
+/// # Safety
+///
+/// `this` is a live list.
+unsafe fn scopes_now(this: *mut c_void, kept: &[scopes::Scope]) {
+    let list = unsafe { Object::<List>::state(this) };
+    let mut fields = list.lock();
+    let Some(host) = fields.host.as_mut() else {
+        return;
+    };
+    host.title_call();
+    host.indirect.waited();
+    host.targets.waited();
+    if let Ok(newer) = host.list().cast::<ID3D12GraphicsCommandList7>() {
+        scopes::record(&newer, kept);
     }
 }

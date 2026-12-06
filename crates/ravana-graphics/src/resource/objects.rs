@@ -20,6 +20,7 @@ use windows::core::{GUID, Interface};
 use super::HeapProperties;
 use super::copies::PcSide;
 use super::formats::{BUFFER, ResourceDescription, footprint};
+use crate::list::barrier::layouts::of_state;
 use crate::object::{self, Answers, E_INVALIDARG, Kind, Object, S_OK, Table, unwritten_slots};
 
 /// `E_OUTOFMEMORY`.
@@ -202,6 +203,8 @@ pub struct Resource {
     backing: Backing,
     /// The state it was made in.
     creation_state: u32,
+    /// The layout it was made in, or the one its state stands for.
+    creation_layout: u32,
     /// Its clear value: format then four words.
     clear: [u32; 5],
     /// A texture's PC side: its copy on the card, made at first use;
@@ -223,6 +226,13 @@ impl Resource {
     /// The state it was made in, which its PC copy starts in.
     pub fn creation_state(&self) -> u32 {
         self.creation_state
+    }
+
+    /// The layout it was made in, or the one its state stands for, which
+    /// its PC copy starts in with the title's barriers passed with their
+    /// layouts.
+    pub fn creation_layout(&self) -> u32 {
+        self.creation_layout
     }
 
     /// Its clear value, format then four words, which its PC copy is made
@@ -285,7 +295,8 @@ impl Resource {
 
 impl Drop for Resource {
     /// Lets the views naming it go, a buffer's entry in the copies' table
-    /// and a texture's place among the writers alias copies read from, then
+    /// and a texture's read-back buffer and place among the writers alias
+    /// copies read from, then
     /// gives its memory back: a committed block to the title's allocator
     /// with the same attributes, a placed resource's reference to its heap.
     fn drop(&mut self) {
@@ -296,6 +307,7 @@ impl Drop for Resource {
             crate::memory::table::unregister(address, object);
         }
         if !self.is_buffer() {
+            super::read_backs::forget(object);
             super::alias::forget_writer(object, self.address());
             super::locks::forget_filled(object, self.address());
         }
@@ -513,7 +525,7 @@ unsafe fn clear_value(clear: *const [u32; 5]) -> [u32; 5] {
 }
 
 /// A committed resource of `description` in a heap of `properties` and
-/// `flags`, made in `state`: its footprint's bytes from the title's
+/// `flags`, made in `state` and `layout`: its footprint's bytes from the title's
 /// allocator, zeroed; no size is invalid with a warning, and memory
 /// refused is out of memory.
 ///
@@ -525,7 +537,7 @@ unsafe fn committed(
     properties: HeapProperties,
     flags: u32,
     description: ResourceDescription,
-    state: u32,
+    (state, layout): (u32, u32),
     clear: *const [u32; 5],
     iid: *const GUID,
     out: *mut *mut c_void,
@@ -551,6 +563,7 @@ unsafe fn committed(
             attributes,
         },
         creation_state: state,
+        creation_layout: layout,
         clear: unsafe { clear_value(clear) },
         pc: PcSide::default(),
     };
@@ -578,13 +591,14 @@ pub unsafe extern "system" fn create_committed(
     }
     let properties = unsafe { properties.read_unaligned() };
     let description = unsafe { description.read_unaligned() };
-    unsafe { committed(properties, flags, description, state, clear, iid, out) }
+    let made_in = (state, of_state(state));
+    unsafe { committed(properties, flags, description, made_in, clear, iid, out) }
 }
 
 /// `CreateCommittedResource3(properties, flags, description, layout, clear,
 /// protected session, castable count, castable formats, iid, out)`, device
 /// slot 127: as `CreateCommittedResource`, from the newer description's
-/// plain start, made in the common state.
+/// plain start, made in the common state and keeping `layout`.
 ///
 /// # Safety
 ///
@@ -594,7 +608,7 @@ pub unsafe extern "system" fn create_committed_3(
     properties: *const HeapProperties,
     flags: u32,
     description: *const ResourceDescription,
-    _layout: u32,
+    layout: u32,
     clear: *const [u32; 5],
     _session: *mut c_void,
     _castable_count: u32,
@@ -607,7 +621,17 @@ pub unsafe extern "system" fn create_committed_3(
     }
     let properties = unsafe { properties.read_unaligned() };
     let description = unsafe { description.read_unaligned() };
-    unsafe { committed(properties, flags, description, COMMON, clear, iid, out) }
+    unsafe {
+        committed(
+            properties,
+            flags,
+            description,
+            (COMMON, layout),
+            clear,
+            iid,
+            out,
+        )
+    }
 }
 
 /// `CreatePlacedResource(heap, offset, description, state, clear, iid,
@@ -650,6 +674,7 @@ pub unsafe extern "system" fn create_placed(
             offset,
         },
         creation_state: state,
+        creation_layout: of_state(state),
         clear: unsafe { clear_value(clear) },
         pc: PcSide::default(),
     };
@@ -670,7 +695,10 @@ const WRITING_LAYOUTS: [u32; 9] = [2, 3, 4, 8, 10, 20, 23, 26, 29];
 /// it leaves the pick to the library, said when made in a layout that
 /// writes, and the token living while it does. A texture the title makes
 /// through its device, at no token, is noted as its own object at that
-/// address, which the placed views of its memory are left to.
+/// address, which the placed views of its memory are left to. Made while
+/// the game makes a streamed buffer with an allotment, at the arena
+/// address of its bytes, it lies at the allotment
+/// (`crate::memory::allotted::making`).
 ///
 /// # Safety
 ///
@@ -697,6 +725,7 @@ pub unsafe extern "system" fn create_at(
         }
         return S_OK;
     }
+    let address = crate::memory::allotted::named(address);
     let token = address;
     let Ok(address) = usize::try_from(address) else {
         return E_INVALIDARG;
@@ -725,6 +754,7 @@ pub unsafe extern "system" fn create_at(
         heap_flags: 0,
         backing: Backing::At { address },
         creation_state: COMMON,
+        creation_layout: layout,
         clear: unsafe { clear_value(clear) },
         pc: PcSide::default(),
     };
@@ -745,9 +775,12 @@ pub unsafe extern "system" fn create_at(
 }
 
 /// `Map(subresource, range, out)`: the memory is always mapped; its
-/// address is written to `out` when there is one, and the Map noted for the
-/// title's lock events, as [`super::locks::mapped`] says. An object at a
-/// loaded token has no memory the processor may reach: refused, and said.
+/// address is written to `out` when there is one, at an allotment the
+/// arena memory its bytes were made from, and the Map noted for the
+/// title's lock events, as [`super::locks::mapped`] says; a texture's
+/// read-back buffer in its place where [`super::read_backs::read_map`]
+/// answers with one. An object at a loaded token has no memory the
+/// processor may reach: refused, and said.
 ///
 /// # Safety
 ///
@@ -755,7 +788,7 @@ pub unsafe extern "system" fn create_at(
 unsafe extern "system" fn map(
     this: *mut c_void,
     _subresource: u32,
-    _range: *const c_void,
+    range: *const c_void,
     out: *mut *mut c_void,
 ) -> i32 {
     let resource = unsafe { Object::<Resource>::state(this) };
@@ -767,7 +800,12 @@ unsafe extern "system" fn map(
         return E_INVALIDARG;
     }
     if !out.is_null() {
-        let address = usize::try_from(resource.address()).unwrap_or(0);
+        let answered = (!resource.is_buffer())
+            .then(|| unsafe { super::read_backs::read_map(this.addr(), range, out) })
+            .flatten();
+        let address = answered
+            .or_else(|| crate::memory::allotted::system(resource.address()))
+            .unwrap_or_else(|| usize::try_from(resource.address()).unwrap_or(0));
         unsafe { out.write(std::ptr::with_exposed_provenance_mut(address)) };
     }
     super::locks::mapped(this.expose_provenance());

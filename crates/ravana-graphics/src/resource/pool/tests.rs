@@ -1,6 +1,8 @@
 //! The pool's free ranges and kept blocks, with values of its own.
 
-use super::{PACKED_KEPT, PC_KEPT, Ranges, SPARE, SPARE_KEPT, kept_for, order, pc_grows};
+use super::{
+    PACKED_KEPT, PC_KEPT, Ranges, SPARE, SPARE_KEPT, block_fits, chosen, kept_for, order, pc_grows,
+};
 
 /// Ranges are cut at their alignment where least is left over, an exact
 /// fit first, counted, and join their neighbours again as they come back,
@@ -34,6 +36,44 @@ fn the_tightest_range_is_taken() {
     assert_eq!(ranges.take(100, 4), Some(500));
     ranges.give(500, 100);
     assert_eq!(ranges.take(120, 4), Some(500));
+}
+
+/// With the pool's budget a card block is made only while the card's use
+/// with it stays at or under its line, or with no line known; without the
+/// budget whatever the use.
+#[test]
+fn card_blocks_stay_under_the_line() {
+    let mib = 1_u64 << 20;
+    let block = 64 * mib;
+    assert!(block_fits(true, (6_000 * mib, 6_410 * mib), block));
+    assert!(block_fits(true, (6_346 * mib, 6_410 * mib), block));
+    assert!(!block_fits(true, (6_347 * mib, 6_410 * mib), block));
+    assert!(!block_fits(true, (9_000 * mib, 6_410 * mib), block));
+    assert!(block_fits(true, (9_000 * mib, 0), block));
+    assert!(block_fits(false, (9_000 * mib, 6_410 * mib), block));
+}
+
+/// The blocks given back are those holding something whose every held
+/// byte an idle copy holds, emptiest first and no more than asked; a block
+/// a copy still in use shares is kept.
+#[test]
+fn emptiest_idle_blocks_are_given_back() {
+    let held = [
+        ((0, 0), 40),
+        ((0, 1), 10),
+        ((0, 2), 30),
+        ((1, 0), 5),
+        ((0, 3), 0),
+    ];
+    let idle = std::collections::HashMap::from([
+        ((0, 0), 40),
+        ((0, 1), 10),
+        ((0, 2), 20),
+        ((1, 0), 5),
+        ((0, 3), 0),
+    ]);
+    assert_eq!(chosen(&held, &idle, 2), [(1, 0), (0, 1)]);
+    assert_eq!(chosen(&held, &idle, 9), [(1, 0), (0, 1), (0, 0)]);
 }
 
 /// The PC's pool makes blocks up to 64, a GiB, and none while the PC is

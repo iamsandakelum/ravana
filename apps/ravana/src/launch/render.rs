@@ -1224,8 +1224,8 @@ fn context(screen: &Screen) -> String {
 
 /// The keys at the foot: those that do the most first, and how to move
 /// quietly on the right. On the settings page Enter fetches the download
-/// chosen when its files are not here, and the arrows change no
-/// download.
+/// chosen when its files are not here, D fetches DLSS's files where the RTX
+/// card lacks them, and the arrows change no download.
 fn keys(screen: &Screen) -> Row {
     let key = |name: &str, does: &str, last: bool| {
         [
@@ -1241,29 +1241,31 @@ fn keys(screen: &Screen) -> Row {
         ]
     };
     match screen.page {
-        Page::Settings => Row::line(
-            [
-                key(
-                    "Enter",
-                    if screen.fetches().is_some() {
-                        "fetch"
-                    } else {
-                        "play"
-                    },
-                    false,
-                ),
-                key("Esc", "quit", false),
-                key("G", "game", false),
-                key("S", "saves", false),
-                key("L", "log", false),
-                key("R", "reset", true),
-            ]
-            .concat(),
-            match Item::ALL.get(screen.row) {
-                Some(Item::Get(_)) => "arrows choose",
-                _ => "arrows choose and change",
-            },
-        ),
+        Page::Settings => {
+            let enter = if screen.fetches().is_some() {
+                "fetch"
+            } else {
+                "play"
+            };
+            let dlss = screen.wants_dlss().then(|| key("D", "get DLSS", false));
+            Row::line(
+                std::iter::once(key("Enter", enter, false))
+                    .chain(dlss)
+                    .chain([
+                        key("Esc", "quit", false),
+                        key("G", "game", false),
+                        key("S", "saves", false),
+                        key("L", "log", false),
+                        key("R", "reset", true),
+                    ])
+                    .flatten()
+                    .collect(),
+                match Item::ALL.get(screen.row) {
+                    Some(Item::Get(_)) => "arrows choose",
+                    _ => "arrows choose and change",
+                },
+            )
+        }
         Page::Saves => Row::line(
             [key("Enter", "do", false), key("Esc", "back", true)].concat(),
             "arrows choose",
@@ -1866,7 +1868,7 @@ mod tests {
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
     use ravana_core::choices;
-    use ravana_core::graphics::{DlssMode, RayTracing, Upscaling};
+    use ravana_core::graphics::RayTracing;
     use ravana_core::panel::{
         COLOURED, Glyphs, NARROWEST, PLAIN, Tone, square_glyph, stray_glyphs, visible_width,
     };
@@ -1919,17 +1921,17 @@ mod tests {
         (now, if days < 0 { at - shift } else { at + shift })
     }
 
-    /// The screen the design draws: DLSS Balanced set and its row chosen,
-    /// every download here, four saves the newest written yesterday at
-    /// 23:12 and changed since the six backups, the newest made today at
-    /// 13:50, and the log of the last start, today at 14:02, holding two
-    /// warnings; Ravana's home shown where it is on any PC.
+    /// The screen the design draws: the upscaling left to Ravana, DLSS
+    /// Balanced on the laptop's RTX card, and its row chosen, every
+    /// download here, four saves the newest written yesterday at 23:12 and
+    /// changed since the six backups, the newest made today at 13:50, and
+    /// the log of the last start, today at 14:02, holding two warnings;
+    /// Ravana's home shown where it is on any PC.
     fn designed() -> Screen {
         let mut screen = screen();
         let home = PathBuf::from(r"%LOCALAPPDATA%\Ravana");
         screen.config.home = home.clone();
         screen.file = Some(home.join("ravana.toml"));
-        screen.config.graphics.upscaling = Upscaling::Dlss(DlssMode::Balanced);
         screen.row = row_of(choices::Setting::Upscaling);
         screen.kept = Extra::ALL.to_vec();
         let (today, newest) = clock_at(-1, 23, 12);
@@ -1986,22 +1988,22 @@ mod tests {
 │           8 GB · driver 591.44                       saves     4 saves · last written yesterday 23:12             │
 │ game      D:\\Games\\MyDump                            backups   6 backups · last made today 13:50                  │
 ├────────────────────────────────────────────────────┬──────────────────────────────────────────────────────────────┤
-│   preset              balanced · DLSS Balanced     │ upscaling                          the game's own by default │
-│ » upscaling         < DLSS Balanced > · 1484x835   │   the game's own          as the console                     │
-│   frame generation    off                          │   DLAA                    2560x1440 · every pixel            │
-│   ray tracing         off · no rays                │   DLSS Quality            1706x960 · 44% of the pixels       │
-│   frame rate          30 a second · as the console │ ● DLSS Balanced           1484x835 · 34% of the pixels       │
-│   display             fullscreen                   │   DLSS Performance        1280x720 · 25% of the pixels       │
-│   output              auto · 2560x1440             │   DLSS Ultra Performance  853x480 · 11% of the pixels        │
-│   textures            auto · on demand             │ Enter starts the game                                        │
-│   card memory         auto · 8 GB on this card     │ · the 4 saves are backed up first                            │
-│   dark areas          0.8 · Ravana's default       │ · the pipelines are built before play                        │
-│   console             Xbox Series X                │ · DLSS rebuilds 1484x835 to 2560x1440                        │
-│   pipelines           built before play            │ · fullscreen on the 2560x1600 display                        │
-├────────────────────────────────────────────────────┤ · 30 frames a second, each shown 8 times                     │
-│   get DLSS            ready · Streamline v2.14.16  │ · 13.5 GiB of memory, as on a Series X                       │
-│   get FSR             ready · AMD FSR SDK v2.4.0   │ · this window becomes the game's panel                       │
-│   get D3D12           ready · Agility SDK 1.614.1  │ · no frames generated between the game's                     │
+│   preset              balanced · DLSS Balanced     │ upscaling                                    auto by default │
+│ » upscaling         < auto > · DLSS Balanced       │ ● auto                    DLSS Balanced · 1484x835           │
+│   frame generation    off                          │   the game's own          as the console                     │
+│   ray tracing         off · no rays                │   DLAA                    2560x1440 · every pixel            │
+│   frame rate          30 a second · as the console │   DLSS Quality            1706x960 · 44% of the pixels       │
+│   display             fullscreen                   │   DLSS Balanced           1484x835 · 34% of the pixels       │
+│   output              auto · 2560x1440             │   DLSS Performance        1280x720 · 25% of the pixels       │
+│   textures            auto · on demand             │   DLSS Ultra Performance  853x480 · 11% of the pixels        │
+│   card memory         auto · 8 GB on this card     │ Enter starts the game                                        │
+│   dark areas          0.8 · Ravana's default       │ · the 4 saves are backed up first                            │
+│   console             Xbox Series X                │ · the pipelines are built before play                        │
+│   pipelines           built before play            │ · DLSS rebuilds 1484x835 to 2560x1440                        │
+├────────────────────────────────────────────────────┤ · fullscreen on the 2560x1600 display                        │
+│   get DLSS            ready · Streamline v2.14.16  │ · 30 frames a second, each shown 8 times                     │
+│   get FSR             ready · AMD FSR SDK v2.4.0   │ · 13.5 GiB of memory, as on a Series X                       │
+│   get D3D12           ready · Agility SDK 1.614.1  │ · this window becomes the game's panel                       │
 ├────────────────────────────────────────────────────┴──────────────────────────────────────────────────────────────┤
 │ DLSS draws the scene smaller and NVIDIA's model rebuilds the detail at the output's size; the game's own upscaler │
 │ is the one the console uses.                                                                                      │
@@ -2018,22 +2020,22 @@ mod tests {
 │ RAVANA 1.0.0 · ready to play                                        1.0.2.1 · Xbox Series X │
 │ graphics  NVIDIA GeForce RTX 5070 Laptop GPU         display   2560x1600 · 240 Hz           │
 ├────────────────────────────────────────────────────┬────────────────────────────────────────┤
-│   preset              balanced · DLSS Balanced     │ upscaling    the game's own by default │
-│ » upscaling         < DLSS Balanced > · 1484x835   │ DLSS draws the scene smaller and       │
+│   preset              balanced · DLSS Balanced     │ upscaling              auto by default │
+│ » upscaling         < auto > · DLSS Balanced       │ DLSS draws the scene smaller and       │
 │   frame generation    off                          │ NVIDIA's model rebuilds the detail at  │
 │   ray tracing         off · no rays                │ the output's size; the game's own      │
 │   frame rate          30 a second · as the console │ upscaler is the one the console uses.  │
-│   display             fullscreen                   │   the game's own                       │
-│   output              auto · 2560x1440             │   DLAA                    2560x1440    │
-│   textures            auto · on demand             │   DLSS Quality            1706x960     │
-│   card memory         auto · 8 GB on this card     │ ● DLSS Balanced           1484x835     │
-│   dark areas          0.8 · Ravana's default       │   DLSS Performance        1280x720     │
-│   console             Xbox Series X                │   DLSS Ultra Performance  853x480      │
-│   pipelines           built before play            │ Enter starts the game                  │
-├────────────────────────────────────────────────────┤ · the 4 saves are backed up first      │
-│   get DLSS            ready · Streamline v2.14.16  │ · the pipelines are built before play  │
-│   get FSR             ready · AMD FSR SDK v2.4.0   │ · DLSS rebuilds 1484x835 to 2560x1440  │
-│   get D3D12           ready · Agility SDK 1.614.1  │ · fullscreen on the 2560x1600 display  │
+│   display             fullscreen                   │ ● auto                                 │
+│   output              auto · 2560x1440             │   the game's own                       │
+│   textures            auto · on demand             │   DLAA                    2560x1440    │
+│   card memory         auto · 8 GB on this card     │   DLSS Quality            1706x960     │
+│   dark areas          0.8 · Ravana's default       │   DLSS Balanced           1484x835     │
+│   console             Xbox Series X                │   DLSS Performance        1280x720     │
+│   pipelines           built before play            │   DLSS Ultra Performance  853x480      │
+├────────────────────────────────────────────────────┤ Enter starts the game                  │
+│   get DLSS            ready · Streamline v2.14.16  │ · the 4 saves are backed up first      │
+│   get FSR             ready · AMD FSR SDK v2.4.0   │ · the pipelines are built before play  │
+│   get D3D12           ready · Agility SDK 1.614.1  │ · DLSS rebuilds 1484x835 to 2560x1440  │
 ├────────────────────────────────────────────────────┴────────────────────────────────────────┤
 │ Enter play · Esc quit · G game · S saves · L log · R reset         arrows choose and change │
 ├─────────────────────────────────────────────────────────────────────────────────────────────┤
@@ -2178,11 +2180,11 @@ mod tests {
         let (row, rays) = (at("dark areas"), at("ray tracing"));
         assert_eq!(
             lines[row],
-            "│   dark areas          0.8 · not with ray tracing   │ · the pipelines are built before play                        │"
+            "│   dark areas          0.8 · not with ray tracing   │ · the 4 saves are backed up first                            │"
         );
         assert_eq!(
             lines[rays],
-            "│   ray tracing         hardware · not yet           │   DLSS Quality            1706x960 · 44% of the pixels       │"
+            "│   ray tracing         hardware · not yet           │   DLAA                    2560x1440 · every pixel            │"
         );
         for (index, line) in lines
             .iter()
@@ -2326,7 +2328,7 @@ mod tests {
                 "{room}"
             );
             assert_eq!(
-                shows("│ The game's own by default.  "),
+                shows("│ Auto by default.  "),
                 room >= 33,
                 "{room}: {lines:#?}"
             );
@@ -2401,10 +2403,7 @@ mod tests {
         settings.row = row_of(choices::Setting::Preset);
         assert_eq!(
             band_of(&render(&settings, 118, 32, &PLAIN)),
-            [
-                choices::Setting::Preset.about(),
-                "As the console by default."
-            ]
+            [choices::Setting::Preset.about(), "Balanced by default."]
         );
         settings.row = row_of(choices::Setting::Output);
         assert_eq!(
@@ -2418,7 +2417,7 @@ mod tests {
         ];
         assert_eq!(band_of(&render(&settings, 118, 32, &PLAIN)), upscaling);
         let mut taller = upscaling.to_vec();
-        taller.push("The game's own by default.");
+        taller.push("Auto by default.");
         assert_eq!(band_of(&render(&settings, 118, 40, &PLAIN)), taller);
         let mut game = game_page(designed());
         game.game_row = game
@@ -2686,7 +2685,7 @@ mod tests {
 │ game      D:\\Games\\MyDump                            backups   6 backups · last made today 13:50                  │
 ├────────────────────────────────────────────────────┬──────────────────────────────────────────────────────────────┤
 │   preset              balanced · DLSS Balanced     │ get FSR                                   AMD FSR SDK v2.4.0 │
-│   upscaling           DLSS Balanced · 1484x835     │ Enter fetches FSR                                            │
+│   upscaling           auto · DLSS Balanced         │ Enter fetches FSR                                            │
 │   frame generation    off                          │ · about 83 MB from AMD's GitHub                              │
 │   ray tracing         off · no rays                │ · every file checked by AMD's signature                      │
 │   frame rate          30 a second · as the console │ · kept in Ravana's data folder                               │

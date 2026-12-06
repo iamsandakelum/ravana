@@ -84,15 +84,205 @@ type Overlay = (
     u64,
 );
 
+/// Since its line last spoke, the microseconds each part of clearing the
+/// way took: the staging room and the levels settled, the refreshes looked
+/// at against the card's copies with the flights waited for there, the
+/// reach worked out, what flights or the card alone hold looked at, and
+/// the steps on the card planned and recorded.
+static CLEARING: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+/// Whether the clearing's line was given to the meter.
+static CLEARING_SPEAKING: AtomicBool = AtomicBool::new(false);
+
+/// Adds the times of the parts of a submission's clearing, in
+/// [`CLEARING`]'s order.
+fn clearing_spent(parts: [std::time::Duration; 5]) {
+    if !CLEARING_SPEAKING.swap(true, Ordering::Relaxed) {
+        crate::output::meter::add_speaker(speak_clearing);
+    }
+    for (total, part) in CLEARING.iter().zip(parts) {
+        total.fetch_add(
+            u64::try_from(part.as_micros()).unwrap_or(u64::MAX),
+            Ordering::Relaxed,
+        );
+    }
+}
+
+/// Tells once a meter second, a frame of `frames`, the milliseconds each
+/// part of clearing the way took, waits for flights within them included,
+/// when any did.
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "a second's microseconds are far below 2^52"
+)]
+fn speak_clearing(frames: u64, _long: bool) {
+    let spent: [u64; 5] = std::array::from_fn(|at| CLEARING[at].swap(0, Ordering::Relaxed));
+    if spent.iter().all(|&micros| micros == 0) {
+        return;
+    }
+    let ms = |at: usize| format!("{:.1}", spent[at] as f64 / frames.max(1) as f64 / 1000.0);
+    tracing::info!(target: "host", room_and_levels_ms = ms(0), card_copies_ms = ms(1), reach_ms = ms(2), touches_ms = ms(3), steps_ms = ms(4), "clearing the way, a frame, waits for flights within included: the staging room and the levels settled, the refreshes against the card's copies, the reach, what flights or the card alone hold, and the steps on the card planned and recorded");
+}
+
+/// Since its line last spoke: the microseconds the lead-ins spent staging
+/// their uploads and recording their lists, the lead-in lists made, and
+/// the lists that might have had one.
+static LEAD_INS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// Whether the lead-ins' line was given to the meter.
+static LEAD_INS_SPEAKING: AtomicBool = AtomicBool::new(false);
+
+/// Adds a submission's lead-ins: the time `(staging, recording)` took and
+/// `(made, lists)`, the lead-in lists made of the lists.
+fn lead_ins_spent(
+    (staging, recording): (std::time::Duration, std::time::Duration),
+    (made, lists): (usize, usize),
+) {
+    if !LEAD_INS_SPEAKING.swap(true, Ordering::Relaxed) {
+        crate::output::meter::add_speaker(speak_lead_ins);
+    }
+    let micros = |spent: std::time::Duration| u64::try_from(spent.as_micros()).unwrap_or(u64::MAX);
+    LEAD_INS[0].fetch_add(micros(staging), Ordering::Relaxed);
+    LEAD_INS[1].fetch_add(micros(recording), Ordering::Relaxed);
+    LEAD_INS[2].fetch_add(u64::try_from(made).unwrap_or(0), Ordering::Relaxed);
+    LEAD_INS[3].fetch_add(u64::try_from(lists).unwrap_or(0), Ordering::Relaxed);
+}
+
+/// Tells once a meter second, a frame of `frames`, the milliseconds the
+/// lead-ins spent staging and recording, and the lead-in lists made of the
+/// lists that might have had one, when there were any.
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "a second's counts are far below 2^52"
+)]
+fn speak_lead_ins(frames: u64, _long: bool) {
+    let counts: [u64; 4] = std::array::from_fn(|at| LEAD_INS[at].swap(0, Ordering::Relaxed));
+    if counts[3] == 0 {
+        return;
+    }
+    let frames = frames.max(1) as f64;
+    let ms = |at: usize| format!("{:.1}", counts[at] as f64 / frames / 1000.0);
+    let per = |at: usize| format!("{:.1}", counts[at] as f64 / frames);
+    tracing::info!(target: "host", staging_ms = ms(0), recording_ms = ms(1), made = per(2), lists = per(3), "the lead-ins, a frame: staging their uploads, recording their lists, and the lead-in lists made of the lists that might have had one");
+}
+
+/// Since its line last spoke, the microseconds the rest of the landings
+/// took: the lead-ins recycled, the steps done on the card and the lists
+/// spent, the upload memory given back, and the lists recycled.
+static REST: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// Whether the rest's line was given to the meter.
+static REST_SPEAKING: AtomicBool = AtomicBool::new(false);
+
+/// Adds the times of the parts of a landing's rest, in [`REST`]'s order.
+fn rest_spent(parts: [std::time::Duration; 4]) {
+    if !REST_SPEAKING.swap(true, Ordering::Relaxed) {
+        crate::output::meter::add_speaker(speak_rest);
+    }
+    for (total, part) in REST.iter().zip(parts) {
+        total.fetch_add(
+            u64::try_from(part.as_micros()).unwrap_or(u64::MAX),
+            Ordering::Relaxed,
+        );
+    }
+}
+
+/// Tells once a meter second, a frame of `frames`, the milliseconds each
+/// part of the landings' rest took, when any did.
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "a second's microseconds are far below 2^52"
+)]
+fn speak_rest(frames: u64, _long: bool) {
+    let spent: [u64; 4] = std::array::from_fn(|at| REST[at].swap(0, Ordering::Relaxed));
+    if spent.iter().all(|&micros| micros == 0) {
+        return;
+    }
+    let ms = |at: usize| format!("{:.1}", spent[at] as f64 / frames.max(1) as f64 / 1000.0);
+    tracing::info!(target: "host", leads_ms = ms(0), steps_and_spent_ms = ms(1), uploads_ms = ms(2), lists_ms = ms(3), "the rest of the landings, a frame: the lead-ins recycled, the steps done on the card and the lists spent, the upload memory given back, and the lists recycled");
+}
+
+/// The pieces of what goes ahead of a submission's lists, timed for their
+/// line, in its order.
+#[derive(Debug, Clone, Copy)]
+enum Ahead {
+    /// Each list's budget of clamps.
+    Clamps = 0,
+    /// The buffer objects its lists used under open locks taken.
+    OpenUses = 1,
+    /// The buffer objects' uploads sent.
+    Objects = 2,
+    /// The fed heap's copies sent.
+    Feed = 3,
+    /// The streamed buffers' allotments' bytes sent.
+    Allotments = 4,
+    /// The texture registry's drain.
+    Registry = 5,
+    /// The streamed levels' tokens' drain.
+    Tokens = 6,
+}
+
+/// How many pieces [`AHEAD`] times.
+const AHEADS: usize = 7;
+
+/// Since its line last spoke, the microseconds each piece of what goes
+/// ahead of a submission's lists took.
+static AHEAD: [AtomicU64; AHEADS] = [const { AtomicU64::new(0) }; AHEADS];
+
+/// Whether the line was given to the meter.
+static AHEAD_SPEAKING: AtomicBool = AtomicBool::new(false);
+
+/// Runs `work`, its time counted as `piece` of what goes ahead of a
+/// submission's lists; what it gives.
+fn timed_ahead<T>(piece: Ahead, work: impl FnOnce() -> T) -> T {
+    if !AHEAD_SPEAKING.swap(true, Ordering::Relaxed) {
+        crate::output::meter::add_speaker(speak_ahead);
+    }
+    let started = Instant::now();
+    let result = work();
+    AHEAD[piece as usize].fetch_add(
+        u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX),
+        Ordering::Relaxed,
+    );
+    result
+}
+
+/// Tells once a meter second, a frame of `frames`, the milliseconds each
+/// piece of what goes ahead of a submission's lists took, when any did.
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "a second's microseconds are far below 2^52"
+)]
+fn speak_ahead(frames: u64, _long: bool) {
+    let spent: [u64; AHEADS] = std::array::from_fn(|at| AHEAD[at].swap(0, Ordering::Relaxed));
+    if spent.iter().all(|&micros| micros == 0) {
+        return;
+    }
+    let ms = |piece: Ahead| {
+        format!(
+            "{:.1}",
+            spent[piece as usize] as f64 / frames.max(1) as f64 / 1000.0
+        )
+    };
+    tracing::info!(target: "host", clamps_ms = ms(Ahead::Clamps), open_uses_ms = ms(Ahead::OpenUses), objects_ms = ms(Ahead::Objects), feed_ms = ms(Ahead::Feed), allotments_ms = ms(Ahead::Allotments), registry_ms = ms(Ahead::Registry), tokens_ms = ms(Ahead::Tokens), "what goes ahead of a submission's lists, a frame: the clamps' budgets, the buffer objects used under open locks taken, the objects' uploads, the fed heap's copies and the allotments' bytes sent, the texture registry's and the streamed levels' drains");
+}
+
 /// Sends what goes up ahead of a submission's lead-ins on `host`: the buffer
-/// objects' uploads, the fed heap's copies, the texture registry's drain
-/// and the tokens' drain; the registry's drain list, when it copies
-/// anything, and the tokens' drain.
+/// objects' uploads, the fed heap's copies, the streamed buffers'
+/// allotments' bytes, the texture registry's drain
+/// and the tokens' drain, each timed for its line; the registry's drain
+/// list, when it copies anything, and the tokens' drain.
 fn send_ahead(host: &Host) -> (Option<HostList>, Option<crate::resource::tokens::Drained>) {
-    crate::memory::uploaded::send(host);
-    crate::memory::feed::send(host);
-    let registry = crate::resource::events::placing::drain(host);
-    (registry, crate::resource::tokens::send(host))
+    timed_ahead(Ahead::Objects, || crate::memory::uploaded::send(host));
+    timed_ahead(Ahead::Feed, || crate::memory::feed::send(host));
+    timed_ahead(Ahead::Allotments, || crate::memory::allotted::send(host));
+    let registry = timed_ahead(Ahead::Registry, || {
+        crate::resource::events::placing::drain(host)
+    });
+    (
+        registry,
+        timed_ahead(Ahead::Tokens, || crate::resource::tokens::send(host)),
+    )
 }
 
 #[cfg(test)]
@@ -305,7 +495,7 @@ impl Run {
             early = after_waiting(early);
         }
         let round = self.round_for(host, early);
-        let (plan, readbacks) =
+        let (plan, spans) =
             costs::timed_outer(Part::Plans, || self.plans(host, steps.as_mut(), handed));
         let (registry, drained) = costs::timed_outer(Part::Ahead, || self.ahead(host));
         let LeadIns {
@@ -320,6 +510,7 @@ impl Run {
             }
             put_ahead(registry, &mut leads, &mut lists, &mut cuts);
         });
+        let readbacks = costs::timed_outer(Part::Plans, || self.read_back(host, &spans));
         if apart {
             costs::add(Cost::Preparing, started.elapsed(), 0);
             drop(awake);
@@ -377,25 +568,32 @@ impl Run {
     /// open locks, and the registry's and the streamed levels' sends, as
     /// [`send_ahead`] gives them.
     fn ahead(&self, host: &Host) -> (Option<HostList>, Option<crate::resource::tokens::Drained>) {
-        for side in &self.sides {
-            crate::draw::clamped::budget(side.host.submitting());
-        }
-        for side in &self.sides {
-            crate::memory::uploaded::submitting(side.host.open_uses());
-        }
+        timed_ahead(Ahead::Clamps, || {
+            for side in &self.sides {
+                crate::draw::clamped::budget(side.host.submitting());
+            }
+        });
+        timed_ahead(Ahead::OpenUses, || {
+            for side in &self.sides {
+                crate::memory::uploaded::submitting(side.host.open_uses());
+            }
+        });
         send_ahead(host)
     }
 
     /// What its lists' shaders, and the title copies `steps` did on the
     /// card in front of them, are declared to write, planned on `host` for
-    /// the compare after the lists with the bytes `handed` on; and the list
-    /// copying behind them what they declared written in read-back objects.
+    /// the compare after the lists with the bytes `handed` on; and the spans
+    /// they declared written in read-back objects.
     fn plans(
         &self,
         host: &Host,
         steps: Option<&mut super::card_steps::Done>,
         handed: Vec<crate::memory::back::Handed>,
-    ) -> (crate::memory::back::Plan, Option<Behind>) {
+    ) -> (
+        crate::memory::back::Plan,
+        Vec<crate::memory::readbacks::Span>,
+    ) {
         let mut declared: Vec<crate::memory::back::Declared> = self
             .sides
             .iter()
@@ -411,7 +609,17 @@ impl Run {
             .iter()
             .flat_map(|side| side.host.read_back().iter().cloned())
             .collect();
-        (plan, crate::memory::readbacks::behind(host, &spans))
+        (plan, spans)
+    }
+
+    /// The list on `host` copying behind its lists `spans` of read-back
+    /// objects and the textures its lists wrote that the game reads on the
+    /// processor, as their lead-ins leave them, and the copies to land once
+    /// it has run.
+    fn read_back(&self, host: &Host, spans: &[crate::memory::readbacks::Span]) -> Option<Behind> {
+        let lists: Vec<&HostList> = self.sides.iter().map(|side| &side.host).collect();
+        let textures = crate::resource::read_backs::written(&lists);
+        crate::memory::readbacks::behind(host, spans, textures)
     }
 
     /// Brings what the card wrote into buffers taken as the card's into the
@@ -502,7 +710,10 @@ impl Run {
             .filter_map(|(position, &index)| Some((position, &self.sides.get(index)?.host)))
             .collect();
         let running: Vec<&HostList> = placed.iter().map(|&(_, side)| side).collect();
+        let staging = Instant::now();
         let staged = stage_once(host, copies::carried(), &running);
+        let recording = Instant::now();
+        let mut leads = 0;
         for (&(position, side), staged) in placed.iter().zip(staged) {
             if parts.contains(&position) {
                 made.cuts.push(made.lists.len());
@@ -511,12 +722,17 @@ impl Run {
                 Lead::Made(lead) => {
                     made.lists.push(lead.command_list());
                     made.leads.push(*lead);
+                    leads += 1;
                 }
                 Lead::Unneeded => {}
                 Lead::LeftOut => continue,
             }
             made.lists.push(side.command_list());
         }
+        lead_ins_spent(
+            (recording - staging, recording.elapsed()),
+            (leads, placed.len()),
+        );
         made
     }
 
@@ -574,25 +790,43 @@ impl Run {
         if !flying {
             return (false, None, false);
         }
+        let started = Instant::now();
         let made_room = self.make_room_to_stage();
         if super::flights::take_levels_due() {
             let calm = crate::descriptor::aside::hold_off();
             crate::resource::levels::settle(host);
             drop(calm);
         }
+        let levels = started.elapsed();
         let refreshes = self.refreshes();
         let crossed = wait_for_flights(Why::Read, || {
             super::flights::refreshes_meet_card_copies(&refreshes)
         }) || made_room;
+        let crossing = started.elapsed();
         let reach = self.reach();
         let ranges: Vec<(u64, u64)> = reach.iter().map(|&(_, range)| range).collect();
+        let reaching = started.elapsed();
         if !super::flights::touches(&ranges) && !self.reaches_card_only() {
+            clearing_spent([
+                levels,
+                crossing.saturating_sub(levels),
+                reaching.saturating_sub(crossing),
+                started.elapsed().saturating_sub(reaching),
+                std::time::Duration::ZERO,
+            ]);
             return (crossed, None, false);
         }
+        let touched = started.elapsed();
         let late = late_read_wait();
-        if let Some(steps) =
-            super::card_steps::take(host, &mut self.sides, &self.order, &reach, late)
-        {
+        let taken = super::card_steps::take(host, &mut self.sides, &self.order, &reach, late);
+        clearing_spent([
+            levels,
+            crossing.saturating_sub(levels),
+            reaching.saturating_sub(crossing),
+            touched.saturating_sub(reaching),
+            started.elapsed().saturating_sub(touched),
+        ]);
+        if let Some(steps) = taken {
             let left = steps.left() > 0;
             return (made_room, Some(steps), left);
         }
@@ -943,7 +1177,7 @@ fn queue_stamped(
     if from < lists.len() {
         host.queue_lists(&lists[from..]);
     }
-    if let Some((list, _)) = &landing.readbacks {
+    if let Some((list, _, _)) = &landing.readbacks {
         host.queue_lists(&[list.command_list()]);
     }
     for side in &landing.sides {
@@ -966,12 +1200,14 @@ fn written_by(list: &HostList) -> impl Iterator<Item = (u64, u64)> + '_ {
 /// waited for textures copied since, those of streamed levels' tokens
 /// whose newest texture is ahead of every reader now, those showing
 /// stand-ins whose copies are filled now and those made on the copies of
-/// buffer objects that left their class.
+/// buffer objects and of buffers taken as the card's that left their
+/// class.
 pub(super) fn remake_slots(host: &Host) {
     crate::resource::tokens::settle(host);
     crate::descriptor::waits::release();
     crate::descriptor::standin::swap(host);
-    let left = crate::memory::uploaded::take_left();
+    let mut left = crate::memory::uploaded::take_left();
+    left.extend(crate::memory::taken::take_left());
     if !left.is_empty() {
         crate::descriptor::pc::remake_holding_memory(host, |copy| {
             left.iter().any(|gone| Arc::ptr_eq(gone, copy))
@@ -1023,7 +1259,11 @@ struct Landing {
 /// A list copying what a submission's lists declared written in read-back
 /// objects behind them, and the copies to land once it has run,
 /// `crate::memory::readbacks`.
-type Behind = (HostList, Vec<crate::memory::readbacks::Landing>);
+type Behind = (
+    HostList,
+    Vec<crate::memory::readbacks::Landing>,
+    Vec<crate::resource::read_backs::Behind>,
+);
 
 impl super::flights::Lands for Landing {
     /// The plan of what its shaders wrote, taken out for the relay's batch.
@@ -1107,7 +1347,7 @@ impl Landing {
         if let Some(tokens) = self.tokens.as_mut() {
             tokens.sent_under(value);
         }
-        if let Some((list, _)) = self.readbacks.as_mut() {
+        if let Some((list, _, _)) = self.readbacks.as_mut() {
             list.sent_under(value);
         }
         if let Some(plan) = self.plan.as_mut() {
@@ -1190,7 +1430,7 @@ impl Landing {
         if let Some(tokens) = self.tokens.take() {
             tokens.landed(host);
         }
-        if let Some((list, landings)) = self.readbacks.take() {
+        if let Some((list, landings, _textures)) = self.readbacks.take() {
             crate::memory::readbacks::land(landings);
             self.spent.push(list);
         }
@@ -1210,23 +1450,36 @@ impl Landing {
     /// The rest of the submission's landing, once what it shows has landed:
     /// the lead-ins, the steps done on the card and the lists spent
     /// recycled, its lists' upload memory given back and the lists to the
-    /// pool.
+    /// pool, each part timed for its line.
     fn land_rest(self) {
+        let started = Instant::now();
         for lead in self.leads {
             lead.recycle();
         }
+        let leads = started.elapsed();
         if let Some(steps) = self.steps {
             steps.landed();
         }
         for list in self.spent {
             list.recycle();
         }
+        let spent = started.elapsed();
+        let mut uploads = std::time::Duration::ZERO;
         for side in self.sides {
+            let giving = Instant::now();
             for blocks in side.uploads {
                 upload::give_back(blocks);
             }
+            uploads += giving.elapsed();
             side.host.recycle();
         }
+        let all = started.elapsed();
+        rest_spent([
+            leads,
+            spent.saturating_sub(leads),
+            uploads,
+            all.saturating_sub(spent).saturating_sub(uploads),
+        ]);
     }
 }
 
@@ -1418,10 +1671,10 @@ fn put_ahead(
 pub(crate) type ListUpload = (usize, copies::Upload);
 
 /// Whether uploads that may wait are staged a round at a time on the wide
-/// helpers: `RAVANA_STAGING_WIDE`, only with 1, until a run has shown it.
+/// helpers: `RAVANA_STAGING_WIDE`, on unless 0.
 static STAGING_WIDE: ravana_core::switches::Flag = ravana_core::switches::Flag::new(
     "RAVANA_STAGING_WIDE",
-    ravana_core::switches::Rule::OnlyIfOne,
+    ravana_core::switches::Rule::OnUnlessZero,
 );
 
 #[cfg(test)]
@@ -1532,17 +1785,23 @@ fn lead_in(
     let moving = noted.iter().any(|noted| noted.copy.state() != noted.start);
     if staged.is_empty() && brought.is_empty() && !moving {
         settle(noted);
+        side.lay_submitted();
         return Lead::Unneeded;
     }
     let mut uploaded: Vec<copies::Before> = Vec::new();
     let mut moved: Vec<(Arc<PcTexture>, u32)> = Vec::new();
     let mut first = Vec::new();
     let made = HostList::fresh(host).ok().and_then(|mut lead| {
+        let mut common = false;
         for (upload, staged) in staged {
             if !upload.copy.filled() {
                 first.push(Arc::clone(&upload.copy));
             }
+            common |= upload.copy.by_title() && upload.copy.laid().is_none();
             uploaded.push(copies::record_staged(&mut lead, &upload.copy, staged));
+        }
+        if common {
+            crate::list::barrier::laid::copies_seen(lead.list());
         }
         for (depth, into_twins) in &brought {
             moved.extend(lead.bring_twins(depth, *into_twins));
@@ -1553,6 +1812,7 @@ fn lead_in(
     if let Some(lead) = made {
         firsts.extend(first);
         settle(noted);
+        side.lay_submitted();
         return Lead::Made(Box::new(lead));
     }
     for (texture, state) in moved.into_iter().rev() {
@@ -1572,6 +1832,7 @@ fn lead_in(
         tracing::warn!(target: "d3d12", "a lead-in list could not be made: its uploads and twins are left for a later submission");
     }
     settle(noted);
+    side.lay_submitted();
     Lead::Unneeded
 }
 

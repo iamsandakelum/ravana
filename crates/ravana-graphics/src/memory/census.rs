@@ -2,13 +2,15 @@
 //! cover, to order the per-frame work by what it costs for each: the
 //! title's graphics heap, its alias pool, the streaming pager's pool, its
 //! write-combined heap, its coherent heaps, the windows over memory
-//! outside buffers, and the rest. A copy's class is worked out once, as it
-//! is made, from the reservation holding all of it, as the title asked for
-//! it; the work done for each class is counted, and one line a second gives
-//! it a frame: refreshes and the megabytes they took, ranges asked of the
-//! write log and ranges guarded at submission, ranges declared written,
-//! megabytes sent to card sides, pieces compared on the card, pieces fetched
-//! back and snapshot megabytes. `RAVANA_CLASS_COUNTS=0` counts nothing.
+//! outside buffers, the rest, and the windows over Ravana's arena of
+//! streamed memory apart from the other windows. A copy's class is worked
+//! out once, as it is made, from the reservation holding all of it, as the
+//! title asked for it; the work done for each class is counted, and one
+//! line a second gives it a frame: refreshes and the megabytes they took,
+//! ranges asked of the write log and ranges guarded at submission, ranges
+//! declared written, megabytes sent to card sides, pieces compared on the
+//! card, pieces fetched back and snapshot megabytes.
+//! `RAVANA_CLASS_COUNTS=0` counts nothing.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
@@ -51,10 +53,12 @@ pub enum Class {
     Window = 5,
     /// Anything else, or a range no one reservation holds.
     Other = 6,
+    /// A window over Ravana's arena of streamed memory.
+    ArenaWindow = 7,
 }
 
 /// How many classes there are.
-const CLASSES: usize = 7;
+const CLASSES: usize = 8;
 
 /// The names of the classes on the line, in their order.
 const NAMES: [&str; CLASSES] = [
@@ -65,6 +69,7 @@ const NAMES: [&str; CLASSES] = [
     "coherent",
     "window",
     "other",
+    "arena_window",
 ];
 
 /// The work counted for each class.
@@ -100,11 +105,16 @@ static COUNTS: [[AtomicU64; WORKS]; CLASSES] =
 /// Whether the line was given to the meter.
 static SPEAKING: AtomicBool = AtomicBool::new(false);
 
-/// The class of `[start, start + length)`, a window when `window`: by the
-/// reservation holding all of it.
+/// The class of `[start, start + length)`, a window when `window`, one
+/// over Ravana's arena when it starts there: by the reservation holding
+/// all of it.
 pub fn of(start: u64, length: u64, window: bool) -> Class {
     if window {
-        return Class::Window;
+        return if super::streamed::in_arena(start) {
+            Class::ArenaWindow
+        } else {
+            Class::Window
+        };
     }
     let (Ok(at), Ok(bytes)) = (usize::try_from(start), usize::try_from(length.max(1))) else {
         return Class::Other;

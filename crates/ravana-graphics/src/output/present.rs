@@ -476,6 +476,8 @@ impl Presenter {
         {
             return false;
         }
+        let (into_common, laid_back) = laid_around(&kept);
+        crate::list::barrier::laid::record_textures(&list, &into_common);
         let interface = picture
             .overlay
             .as_ref()
@@ -519,6 +521,7 @@ impl Presenter {
         } else {
             Vec::new()
         };
+        crate::list::barrier::laid::record_textures(&list, &laid_back);
         draw::finish(&list, target);
         if unsafe { list.Close() }.is_err() {
             return false;
@@ -941,6 +944,28 @@ fn plane(address: usize) -> Option<(Arc<PcTexture>, Shown, u32, Option<u32>)> {
         size: (u32::try_from(description.Width).ok()?, description.Height),
     };
     Some((copy, shown, format, view))
+}
+
+/// The barriers taking each of `kept`, the copies a present reads, from
+/// the layouts the title's barriers left them in to the common layout,
+/// where the present's legacy states find them, and those taking them
+/// back: none for a copy in the common layout or one those barriers do
+/// not lay out.
+fn laid_around(
+    kept: &[Arc<PcTexture>],
+) -> (
+    Vec<crate::list::barrier::scopes::TitleTexture>,
+    Vec<crate::list::barrier::scopes::TitleTexture>,
+) {
+    let mut there = Vec::new();
+    let mut back = Vec::new();
+    for copy in kept {
+        let (to, from) =
+            crate::list::barrier::laid::bracket(copy, crate::list::barrier::laid::ACCESS_ANY);
+        there.extend(to);
+        back.extend(from);
+    }
+    (there, back)
 }
 
 /// Shows the title's present `present`, as platform's `PresentX` hook gives

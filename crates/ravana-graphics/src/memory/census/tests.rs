@@ -8,7 +8,7 @@ use super::{COUNTS, Class, Work, class_of, count, of};
 /// heap by its flags, the alias pool and the pager's pool by flags and
 /// protection, the write-combined heap, a coherent heap by its label, and
 /// anything else, or memory no one reservation holds, in the rest; a
-/// window is a window whatever holds it.
+/// window is a window whatever holds it, Ravana's arena apart.
 #[test]
 fn reservations_fall_in_their_class() {
     assert_eq!(class_of(Some((0x27, 0x404))), Class::Heap);
@@ -20,6 +20,15 @@ fn reservations_fall_in_their_class() {
     assert_eq!(class_of(None), Class::Other);
     assert_eq!(of(0x7C_0000_0000, 64, true), Class::Window);
     assert_eq!(of(0x10, 64, false), Class::Other);
+}
+
+/// A window starting in Ravana's arena is told apart from other windows.
+#[test]
+fn windows_over_the_arena_are_their_own_class() {
+    crate::memory::streamed::arena_span(0x7D_0000_0000, 0x1000_0000);
+    assert_eq!(of(0x7D_0040_0000, 64, true), Class::ArenaWindow);
+    assert_eq!(of(0x7D_1000_0000, 64, true), Class::Window);
+    assert_eq!(of(0x7D_0040_0000, 64, false), Class::Other);
 }
 
 /// Work counted for a class adds to that class alone.

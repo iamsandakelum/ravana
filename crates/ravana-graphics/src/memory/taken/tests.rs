@@ -123,8 +123,10 @@ fn the_rule_takes_buffers_the_card_writes() {
 /// inside the making, and nothing else is made of it, one on part of a
 /// page as well; a ring member no maker of card-written rings makes is not
 /// taken. A write lock's close
-/// before its copy marks its bytes to go up, a read lock is counted, a
-/// making over a take whose release was not heard gives the old one back,
+/// before its copy marks its bytes to go up, a read lock is counted and
+/// takes the buffer out of the class, its close then no longer the
+/// class's, a making over a take whose release was not heard gives the old
+/// one back,
 /// counted as stale, a making that took a buffer and failed gives it back,
 /// counted as failed, and its release gives the range back. A read of
 /// title memory a take holds is counted by its reader.
@@ -156,8 +158,12 @@ fn takes_are_made_as_buffers_are_made() {
     assert!(unlocking(&lock(first, 2)));
     assert!(counted(Counted::ClosesBeforeUse as usize) > before_use);
     let read_locks = counted(Counted::ReadLocks as usize);
-    assert!(locked(&lock(first, 1)));
+    let untaken = counted(Counted::Untaken as usize);
+    assert!(locked(&lock(card_member, 1)));
     assert!(counted(Counted::ReadLocks as usize) > read_locks);
+    assert!(counted(Counted::Untaken as usize) > untaken);
+    assert!(!meets(at + 0x2_0000, 16));
+    assert!(!unlocking(&lock(card_member, 1)));
     let fills = counted(READ + Reader::Fill as usize);
     note_read(Reader::Fill, at + 8, 8);
     note_read(Reader::Fill, at + 0x1_0000, 8);

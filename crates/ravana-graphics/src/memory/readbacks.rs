@@ -270,6 +270,7 @@ pub fn registering(asked: Creating, start: usize, length: usize) -> bool {
         over.len()
     };
     ANY.store(true, Ordering::Release);
+    super::table::answers_moved();
     tally(Counted::Stale, u64::try_from(stale).unwrap_or(0));
     tally(Counted::Made, 1);
     tally(Counted::MadeBytes, u64::try_from(length).unwrap_or(0));
@@ -296,6 +297,7 @@ pub fn let_go_over(start: usize, length: usize) {
         }
     }
     drop(map);
+    super::table::answers_moved();
     tally(Counted::Stale, u64::try_from(over.len()).unwrap_or(0));
 }
 
@@ -309,6 +311,7 @@ fn take_out(memory: usize) -> bool {
         return false;
     };
     object.alive.store(false, Ordering::Release);
+    super::table::answers_moved();
     true
 }
 
@@ -535,12 +538,23 @@ fn free(object: &Object, buffer: &Buffer) {
 }
 
 /// The list on `host` that copies `spans` into read-back buffers, each
-/// object's joined from its lowest declared byte to its highest, after a
-/// barrier on every write of unordered access, for a queue call of its own
-/// behind a submission's lists, and the copies to land once it has run;
-/// none when nothing was declared or no list can be had.
-pub fn behind(host: &Host, spans: &[Span]) -> Option<(HostList, Vec<Landing>)> {
-    if spans.is_empty() {
+/// object's joined from its lowest declared byte to its highest, and the
+/// first level of each of `textures` into its own
+/// (`crate::resource::read_backs`), after a barrier on every write of
+/// unordered access, for a queue call of its own behind a submission's
+/// lists, and the copies to land once it has run with the textures,
+/// held until then; none when there is nothing to copy or no list can be
+/// had.
+pub fn behind(
+    host: &Host,
+    spans: &[Span],
+    textures: Vec<crate::resource::read_backs::Behind>,
+) -> Option<(
+    HostList,
+    Vec<Landing>,
+    Vec<crate::resource::read_backs::Behind>,
+)> {
+    if spans.is_empty() && textures.is_empty() {
         return None;
     }
     let mut joined: Vec<Span> = Vec::new();
@@ -586,7 +600,8 @@ pub fn behind(host: &Host, spans: &[Span]) -> Option<(HostList, Vec<Landing>)> {
             to: span.to,
         });
     }
-    if landings.is_empty() || list.close().is_err() {
+    crate::resource::read_backs::record(list.list(), &textures);
+    if (landings.is_empty() && textures.is_empty()) || list.close().is_err() {
         for landing in &landings {
             free(&landing.object, &landing.buffer);
         }
@@ -602,7 +617,7 @@ pub fn behind(host: &Host, spans: &[Span]) -> Option<(HostList, Vec<Landing>)> {
         tally(Counted::Copies, 1);
         tally(Counted::CopyBytes, landing.to - landing.from);
     }
-    Some((list, landings))
+    Some((list, landings, textures))
 }
 
 /// Lands `landings` once their submission has run: each object still

@@ -9,7 +9,9 @@
 // budget. A dispatch of kind FOLDED is folded past WIDEST along X as the
 // clamp of one execution folds it and written as four words, the groups
 // asked along X, 0 for one not folded, then the groups the card runs.
-// Threads past the table's count do nothing. WIDEST comes as a define.
+// Threads past the table's count do nothing. WIDEST comes as a define. A
+// console mesh dispatch is one-dimensional: its record's Y and Z are not
+// read, and the card runs its X groups by one by one.
 
 #ifndef WIDEST
 #define WIDEST 65535
@@ -138,16 +140,14 @@ void main(uint3 block : SV_GroupID, uint lane : SV_GroupIndex)
             if (record[0] > MOST_SIDE)
             {
                 record[0] = 0;
-                record[1] = 0;
-                record[2] = 0;
             }
             else
             {
                 asked = record[0];
             }
-            record[1] = min(record[1], 1u);
-            record[2] = min(record[2], 1u);
-            cost = record[0] * record[1] * record[2] * 128;
+            record[1] = 1u;
+            record[2] = 1u;
+            cost = record[0] * 128;
         }
         cost *= job.x >> 16;
     }

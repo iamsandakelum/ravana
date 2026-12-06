@@ -456,6 +456,285 @@ fn coarse_copies_grow_with_room() {
     drop(title);
 }
 
+/// A copy made small for want of room starts at the first level whose
+/// levels take 256 KiB or fewer of the console's layout: a 2048 by 2048
+/// texture of four bytes a texel and twelve levels at a level whose bytes
+/// from it on fit, the level before not fitting, and at its base when that
+/// is coarser; a texture that fits whole, or of one level, starts where it
+/// would.
+#[test]
+fn small_copies_fit_a_quarter_mebibyte() {
+    use crate::resource::levels::{SMALL_MOST, small_base};
+    let large = texture(2048, 2048, 12, 28, 9, 0);
+    let small = small_base(&large, 0);
+    let texture_layout = layout(&large).unwrap();
+    let plane = &texture_layout.planes[0].layout;
+    assert!(small > 0);
+    assert!(plane.bytes_from(read_from(plane, small)) <= SMALL_MOST);
+    assert!(plane.bytes_from(read_from(plane, small - 1)) > SMALL_MOST);
+    assert_eq!(small_base(&large, small + 1), small + 1);
+    assert_eq!(small_base(&texture(128, 128, 8, 28, 9, 0), 0), 0);
+    assert_eq!(small_base(&texture(2048, 2048, 1, 28, 9, 0), 0), 0);
+}
+
+/// On the card, with textures shown never held back: the texture pass
+/// takes the slot of a texture placed in title memory while neither the
+/// card nor the PC's memory has room and makes it at once, the copy
+/// holding the levels from the first whose levels fit 256 KiB and its
+/// upload asked of the pass's list, so the slot shows those levels once
+/// that submission has run, never the null; once the card has room the
+/// sweep's growing makes the slot again with a copy of every level.
+#[test]
+fn shown_textures_come_small_when_full() {
+    use crate::descriptor::write::view_at;
+    use crate::draw::heap_pass::{Budget, forget_heap, slot_made, texture_pass};
+    use crate::resource::levels::{MOST_GROWN, grow_coarse, small_base};
+    use crate::resource::room::{SHOWN_TESTED, has_room, read};
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    ravana_sys::probe::install();
+    let views = view_heap(4);
+    let Some(card) = (unsafe { heap_of(views.expose_provenance()) }) else {
+        release(views);
+        return;
+    };
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let description = texture(2048, 2048, 12, 28, 9, 0);
+    let (title, out) = placed(&description);
+    let resource = out.expose_provenance();
+    let state = unsafe { Object::<DescriptorHeap>::state(views) };
+    let heap: &DescriptorHeap = state;
+    forget_heap(heap);
+    let from_first: [u32; 10] = [28, 4, 0x1688, 0, 0, u32::MAX, 0, 0, 0, 0];
+    let handle = state.handle(0).unwrap();
+    unsafe { shader_resource(std::ptr::null_mut(), out, &raw const from_first, handle) };
+    slot_made(heap, 0, unsafe { view_at(handle) }.as_ref(), false);
+    let full = (100_u64 << 30, 1_u64 << 30);
+    read(full, full, true);
+    assert!(!has_room());
+    SHOWN_TESTED.store(true, Ordering::Relaxed);
+    let mut list = HostList::fresh(host).unwrap();
+    let budget = Budget {
+        milliseconds: 1_000,
+        bytes: 1 << 30,
+        bake: false,
+        frame: false,
+    };
+    let served = unsafe { texture_pass(host, &mut list, views.expose_provenance(), budget, None) };
+    SHOWN_TESTED.store(false, Ordering::Relaxed);
+    assert!(served.bytes > 0);
+    let (small, _) = unsafe { copy_of(resource, Ask::Peek) }.unwrap();
+    assert_eq!(small.base(), small_base(&description, 0));
+    assert!(small.base() >= 3);
+    assert_eq!(card.holding(|copy| Arc::ptr_eq(copy, &small)), [0]);
+    assert!(list.close().is_ok());
+    submit(host, list);
+    assert!(small.filled());
+    read((0, 0), (0, 0), false);
+    assert!(has_room());
+    assert!(grow_coarse(host, MOST_GROWN) >= 1);
+    let (grown, _) = unsafe { copy_of(resource, Ask::Peek) }.unwrap();
+    assert_eq!(grown.base(), 0);
+    drop((small, grown, card));
+    forget_heap(heap);
+    release(out);
+    release(views);
+    drop(title);
+}
+
+/// On the card, with the pool's blocks kept under the card's line and
+/// full: a draw's copy the blocks cannot take, neither a free piece nor
+/// another block, is made from the levels that fit 256 KiB, apart from the
+/// blocks, and shown by its slot; once the blocks may take it, the sweep's
+/// growing makes the slot again with a copy of every level cut from them.
+#[test]
+fn budget_copies_come_small_when_blocks_cannot_grow() {
+    use crate::resource::levels::{MOST_GROWN, grow_coarse, small_base};
+    use crate::resource::pool::{BUDGET_TESTED, FULL_TESTED, pooled};
+    use crate::resource::room::{has_room, read};
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    ravana_sys::probe::install();
+    let views = view_heap(4);
+    let Some(card) = (unsafe { heap_of(views.expose_provenance()) }) else {
+        release(views);
+        return;
+    };
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let description = texture(2048, 2048, 12, 28, 9, 0);
+    let (title, out) = placed(&description);
+    let resource = out.expose_provenance();
+    let state = unsafe { Object::<DescriptorHeap>::state(views) };
+    let heap: &DescriptorHeap = state;
+    let from_first: [u32; 10] = [28, 4, 0x1688, 0, 0, u32::MAX, 0, 0, 0, 0];
+    let null = std::ptr::null_mut();
+    unsafe { shader_resource(null, out, &raw const from_first, state.handle(0).unwrap()) };
+    read((0, 0), (0, 0), false);
+    assert!(has_room());
+    BUDGET_TESTED.store(true, Ordering::Relaxed);
+    FULL_TESTED.store(true, Ordering::Relaxed);
+    rebuild_slot(host, &card, heap, 0, true);
+    FULL_TESTED.store(false, Ordering::Relaxed);
+    let (small, _) = unsafe { copy_of(resource, Ask::Peek) }.unwrap();
+    assert_eq!(small.base(), small_base(&description, 0));
+    assert!(small.base() >= 3);
+    assert!(!pooled(small.texture()));
+    assert_eq!(card.holding(|copy| Arc::ptr_eq(copy, &small)), [0]);
+    assert!(grow_coarse(host, MOST_GROWN) >= 1);
+    BUDGET_TESTED.store(false, Ordering::Relaxed);
+    let (grown, _) = unsafe { copy_of(resource, Ask::Peek) }.unwrap();
+    assert_eq!(grown.base(), 0);
+    assert!(pooled(grown.texture()));
+    drop((small, grown, card));
+    release(out);
+    release(views);
+    drop(title);
+}
+
+/// On the card, with textures shown never held back, the room kept for
+/// buffer copies stays as it is without the switch, and a texture shown
+/// while the card's use with that room stands at its line comes small,
+/// from the levels that fit 256 KiB, rather than taking the room.
+#[test]
+fn shown_textures_leave_the_buffers_room() {
+    use crate::memory::card::room_kept;
+    use crate::resource::levels::small_base;
+    use crate::resource::room::{SHOWN_TESTED, has_room, keep, read};
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    ravana_sys::probe::install();
+    let views = view_heap(4);
+    let Some(card) = (unsafe { heap_of(views.expose_provenance()) }) else {
+        release(views);
+        return;
+    };
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let gib = 1_u64 << 30;
+    let budget = 7 * gib;
+    let kept = room_kept(Some(budget));
+    SHOWN_TESTED.store(true, Ordering::Relaxed);
+    assert_eq!(room_kept(Some(budget)), kept);
+    let description = texture(2048, 2048, 12, 28, 9, 0);
+    let (title, out) = placed(&description);
+    let resource = out.expose_provenance();
+    let state = unsafe { Object::<DescriptorHeap>::state(views) };
+    let heap: &DescriptorHeap = state;
+    let from_first: [u32; 10] = [28, 4, 0x1688, 0, 0, u32::MAX, 0, 0, 0, 0];
+    let null = std::ptr::null_mut();
+    unsafe { shader_resource(null, out, &raw const from_first, state.handle(0).unwrap()) };
+    read((100 * gib, 6 * gib), (100 * gib, gib), true);
+    keep(budget, 4 * gib, gib, 0);
+    assert!(!has_room());
+    rebuild_slot(host, &card, heap, 0, true);
+    SHOWN_TESTED.store(false, Ordering::Relaxed);
+    let (small, _) = unsafe { copy_of(resource, Ask::Peek) }.unwrap();
+    assert_eq!(small.base(), small_base(&description, 0));
+    assert!(small.base() >= 3);
+    read((0, 0), (0, 0), false);
+    drop((small, card));
+    release(out);
+    release(views);
+    drop(title);
+}
+
+/// On the card, the card's account counts the texture pool's blocks, not
+/// the copies cut from them: a pooled copy takes from it nothing but the
+/// bytes of any block made for it, a copy made apart its own bytes; the
+/// totals tell the copies made apart and the card-level textures.
+#[test]
+fn card_account_counts_blocks() {
+    use crate::resource::copies::{card_levels, totals};
+    use crate::resource::room::{accounts, read};
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    ravana_sys::probe::install();
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let gib = 1_u64 << 30;
+    read((gib, 100 * gib), (0, 0), false);
+    let (pooled_title, pooled) = placed(&texture(256, 256, 9, 28, 9, 0));
+    let (copy, _) = unsafe { copy_of(pooled.expose_provenance(), Ask::Make) }.unwrap();
+    let grew = accounts()[0].0 - gib;
+    assert!(crate::resource::pool::pooled(copy.texture()));
+    assert_eq!(grew % (64 << 20), 0);
+    let before = totals();
+    let (apart_title, apart) = placed(&texture(256, 256, 1, 28, 9, RENDER_TARGET));
+    let in_use = accounts()[0].0;
+    let (written, _) = unsafe { copy_of(apart.expose_provenance(), Ask::Make) }.unwrap();
+    assert_eq!(accounts()[0].0 - in_use, written.bytes());
+    assert_eq!(totals().apart.0, before.apart.0 + 1);
+    let level = card_levels(host, &texture(256, 256, 9, 28, 9, 0), 2).unwrap();
+    assert_eq!(totals().card_levels.0, before.card_levels.0 + 1);
+    read((0, 0), (0, 0), false);
+    drop((copy, written, level));
+    release(pooled);
+    release(apart);
+    drop((pooled_title, apart_title));
+}
+
+/// On the card, with blocks given back past the card's line: a block only
+/// an idle copy holds comes back, its copy let go so its texture is made
+/// again at its next use, while a copy a slot shows is never let go and its
+/// block stays.
+#[test]
+fn idle_blocks_come_back_past_the_line() {
+    use crate::resource::pool::{FRESH_TESTED, GIVE_BACK_TESTED, given_back, sweep};
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    ravana_sys::probe::install();
+    let views = view_heap(4);
+    let Some(card) = (unsafe { heap_of(views.expose_provenance()) }) else {
+        release(views);
+        return;
+    };
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let description = texture(256, 256, 9, 28, 9, 0);
+    let (idle_title, idle) = placed(&description);
+    let (shown_title, shown) = placed(&description);
+    let state = unsafe { Object::<DescriptorHeap>::state(views) };
+    let heap: &DescriptorHeap = state;
+    let from_first: [u32; 10] = [28, 4, 0x1688, 0, 0, u32::MAX, 0, 0, 0, 0];
+    let null = std::ptr::null_mut();
+    unsafe { shader_resource(null, shown, &raw const from_first, state.handle(0).unwrap()) };
+    FRESH_TESTED.store(true, Ordering::Relaxed);
+    let (copy, _) = unsafe { copy_of(idle.expose_provenance(), Ask::Make) }.unwrap();
+    rebuild_slot(host, &card, heap, 0, true);
+    FRESH_TESTED.store(false, Ordering::Relaxed);
+    drop(copy);
+    let (copy, _) = unsafe { copy_of(shown.expose_provenance(), Ask::Peek) }.unwrap();
+    let shown_copy = Arc::downgrade(&copy);
+    drop(copy);
+    let before = given_back();
+    GIVE_BACK_TESTED.store(true, Ordering::Relaxed);
+    let gib = 1_u64 << 30;
+    sweep(Some((100 * gib, 7 * gib)), false);
+    GIVE_BACK_TESTED.store(false, Ordering::Relaxed);
+    assert!(unsafe { copy_of(idle.expose_provenance(), Ask::Peek) }.is_none());
+    let after = given_back();
+    assert!(after.0 > before.0 && after.1 > before.1);
+    let kept = shown_copy.upgrade().unwrap();
+    assert_eq!(card.holding(|copy| Arc::ptr_eq(copy, &kept)), [0]);
+    drop((kept, card));
+    release(idle);
+    release(shown);
+    release(views);
+    drop((idle_title, shown_title));
+}
+
 /// On the card, spec 07 3.5 as the spec keeps what the card wrote: a copy
 /// holding the levels from the third that the card wrote is not grown for
 /// a view from the first level, as the copy made in its place would be

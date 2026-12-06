@@ -34,14 +34,30 @@ const LATELY: u32 = 240;
 /// The frames a write of a table's slot lately waits in the backlog.
 const GRACE: u64 = 8;
 
-/// Changes on a write that changed nothing.
-static NOT_TAKEN: AtomicU64 = AtomicU64::new(0);
+/// Changes on a write that changed nothing, writes held back by the
+/// grace, and slots taken out as a table read them, then of those on a
+/// reread, by [`NOT_TAKEN`], [`GRACED`] and [`TAKEN_OUT`].
+static COUNTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
-/// Writes held back by the grace.
-static GRACED: AtomicU64 = AtomicU64::new(0);
+/// The place in [`COUNTS`] of changes on a write that changed nothing.
+const NOT_TAKEN: usize = 0;
 
-/// Slots taken out as a table read them, and of those on a reread.
-static TAKEN_OUT: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+/// The place in [`COUNTS`] of writes held back by the grace.
+const GRACED: usize = 1;
+
+/// The place in [`COUNTS`] of slots taken out as a table read them; the
+/// next, of those on a reread.
+const TAKEN_OUT: usize = 2;
+
+thread_local! {
+    /// This thread's counts not yet added to [`COUNTS`].
+    static HELD: crate::output::tally::Held<4> = const { std::cell::Cell::new(([0; 4], 0)) };
+}
+
+/// Counts one at `which` of [`COUNTS`], held on this thread a while.
+fn count(which: usize) {
+    crate::output::tally::add(&HELD, &COUNTS, which);
+}
 
 /// The switches the stamps follow.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -108,6 +124,41 @@ impl Stamps {
         }
     }
 
+    /// [`Stamps::table`] with the slot's way out of the backlog held in
+    /// `batch`, applied with the others under one lock: taken out only
+    /// while still at the write it was found queued at, so one written
+    /// again since stays queued.
+    pub fn table_held(
+        &self,
+        (slot, frame, read): (u32, u64, bool),
+        (shadow, batch): (&Shadow, &mut Batch<'_>),
+        switches: Switches,
+    ) {
+        let current = now(frame);
+        let stamp = self.of(slot);
+        if !read {
+            if stamp & !READ != current {
+                self.set(slot, current);
+            }
+            return;
+        }
+        let first = stamp != current | READ;
+        if first {
+            self.set(slot, current | READ);
+        }
+        if switches.kept || (!first && !switches.reread) {
+            return;
+        }
+        match shadow.write(slot) {
+            Some(0) => count(NOT_TAKEN),
+            Some(write) => {
+                batch.remove_if(slot, write);
+                count(TAKEN_OUT + usize::from(!first));
+            }
+            None => batch.remove(slot),
+        }
+    }
+
     /// Whether `slot` is a table's lately in `frame`: tabled slots are
     /// taken out and a table made or read it within 240 frames.
     pub fn lately(&self, slot: u32, frame: u64, switches: Switches) -> bool {
@@ -141,7 +192,7 @@ impl Stamps {
             return;
         }
         if shadow.write(slot) == Some(0) {
-            NOT_TAKEN.fetch_add(1, Ordering::Relaxed);
+            count(NOT_TAKEN);
             return;
         }
         let taken = queue
@@ -149,7 +200,7 @@ impl Stamps {
             .unwrap_or_else(PoisonError::into_inner)
             .remove(slot);
         if taken {
-            TAKEN_OUT[usize::from(!first)].fetch_add(1, Ordering::Relaxed);
+            count(TAKEN_OUT + usize::from(!first));
         }
     }
 
@@ -175,11 +226,11 @@ impl Stamps {
         if (keeps && seen && queued.is_some_and(|write| write != 0))
             || (!keeps && queued == Some(0))
         {
-            NOT_TAKEN.fetch_add(1, Ordering::Relaxed);
+            count(NOT_TAKEN);
             return;
         }
         let due = if keeps && !seen && within(stamp, current) {
-            GRACED.fetch_add(1, Ordering::Relaxed);
+            count(GRACED);
             frame + GRACE
         } else {
             0
@@ -207,12 +258,7 @@ impl Stamps {
 /// the grace, slots taken out as tables read them and of those on a
 /// reread.
 pub fn counts() -> [u64; 4] {
-    [
-        NOT_TAKEN.load(Ordering::Relaxed),
-        GRACED.load(Ordering::Relaxed),
-        TAKEN_OUT[0].load(Ordering::Relaxed),
-        TAKEN_OUT[1].load(Ordering::Relaxed),
-    ]
+    COUNTS.each_ref().map(|count| count.load(Ordering::Relaxed))
 }
 
 #[cfg(test)]

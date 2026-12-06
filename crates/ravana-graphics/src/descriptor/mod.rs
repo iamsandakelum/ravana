@@ -13,6 +13,7 @@ pub mod fit;
 pub mod freed;
 pub mod heap;
 pub mod helpers;
+pub mod kept;
 pub mod kin;
 pub mod pc;
 pub mod record;

@@ -275,6 +275,17 @@ impl DescriptorHeap {
         self.card.get().cloned().flatten()
     }
 
+    /// Its card side, made now if it has none, as [`DescriptorHeap::card_side`]
+    /// makes it, borrowed: the threads binding at once take no count of
+    /// it, whose line they would meet on at every call.
+    pub fn card_ref(&self) -> Option<&PcHeap> {
+        if let Some(made) = self.card.get() {
+            return made.as_deref();
+        }
+        self.card_side()?;
+        self.card.get()?.as_deref()
+    }
+
     /// What rounds keep of it, locked.
     pub fn seen(&self) -> MutexGuard<'_, Seen> {
         self.seen.lock().unwrap_or_else(PoisonError::into_inner)

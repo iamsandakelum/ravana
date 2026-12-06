@@ -4,7 +4,7 @@
 //! 59 on two further, and three methods of its own. Recording methods come
 //! with the host lists they record into; until then they stay unwritten.
 
-use super::barrier::{barrier_groups, resource_barrier, sync};
+use super::barrier::{barrier_groups, resource_barrier, sync_cache, sync_wait};
 use super::copy::{
     copy_buffer_region, copy_memory, copy_resource, copy_resource_x, copy_texture_region,
     copy_texture_region_x,
@@ -251,8 +251,8 @@ const fn list(newer: bool) -> [*const (); SLOTS] {
     slots[in_layout(slot::DEPTH_FORCE_Z_ORDER, newer)] = nothing as *const ();
     slots[in_layout(slot::DRIVER_HINT, newer)] = driver_hint as *const ();
     slots[in_layout(slot::SHADING_RATE, newer)] = nothing as *const ();
-    slots[in_layout(slot::SYNC_TOP, newer)] = sync as *const ();
-    slots[in_layout(slot::SYNC_BOTTOM, newer)] = sync as *const ();
+    slots[in_layout(slot::SYNC_TOP, newer)] = sync_cache as *const ();
+    slots[in_layout(slot::SYNC_BOTTOM, newer)] = sync_wait as *const ();
     slots[in_layout(slot::RESET_X, newer)] = reset as *const ();
     slots[in_layout(slot::WRITE_32, newer)] = write_32 as *const ();
     slots[in_layout(slot::WRITE_64, newer)] = write_64 as *const ();

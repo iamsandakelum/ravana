@@ -67,12 +67,13 @@ const TWIN_WRITES: u32 = UNORDERED_ACCESS | COPY_DEST;
 /// depends on changes.
 static EPOCHS: AtomicU64 = AtomicU64::new(1);
 
-/// A hasher for the keys a list looks its copies up by, their addresses
-/// and serials: one multiplication and a shift spread them, where the
-/// standard hasher's rounds would cost more than the look they serve,
-/// asked for each texture of each call.
+/// A hasher for small keys looked up at every call: the addresses and
+/// serials a list looks its copies up by, asked for each texture of each
+/// call, and the slots of a view heap's pick backlog. One multiplication
+/// and a shift spread them, where the standard hasher's rounds would cost
+/// more than the look they serve.
 #[derive(Debug, Default, Clone, Copy)]
-struct Spread(u64);
+pub(crate) struct Spread(u64);
 
 impl std::hash::Hasher for Spread {
     fn finish(&self) -> u64 {
@@ -87,6 +88,10 @@ impl std::hash::Hasher for Spread {
 
     fn write_u64(&mut self, value: u64) {
         self.0 = (self.0 ^ value).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    }
+
+    fn write_u32(&mut self, value: u32) {
+        self.write_u64(u64::from(value));
     }
 
     fn write_usize(&mut self, value: usize) {
@@ -202,6 +207,24 @@ struct FillUses {
     copies: HashSet<usize>,
 }
 
+/// The scratch slots a list takes of a heap at a time, which its tables
+/// are carved from.
+pub const SLOT_BLOCK: u32 = 64;
+
+/// Scratch slots a list took of a PC heap in a row: the heap, the first
+/// slot, how many it took and how many of them its commands read so far.
+#[derive(Debug)]
+struct Taken {
+    /// The heap.
+    heap: Arc<PcHeap>,
+    /// The first slot.
+    first: u32,
+    /// How many it took.
+    count: u32,
+    /// How many of them its commands read so far, from the first.
+    used: u32,
+}
+
 /// A PC list.
 #[derive(Debug)]
 pub struct HostList {
@@ -243,9 +266,9 @@ pub struct HostList {
     states: Vec<Noted>,
     /// The place of each copy among `states`, by the copy's address.
     state_places: Places<usize>,
-    /// Scratch descriptor slots its commands read, as (heap, first slot,
-    /// count), given back once it has run.
-    slots: Vec<(Arc<PcHeap>, u32, u32)>,
+    /// Scratch descriptor slots its commands read, taken in blocks it
+    /// carves its tables from, given back once it has run.
+    slots: Vec<Taken>,
     /// What its indirect executions' clamps keep: budget and scratch
     /// (spec 06 2.6).
     pub indirect: crate::draw::clamp::ListIndirect,
@@ -255,6 +278,20 @@ pub struct HostList {
     /// The tables its draws made afresh in scratch slots, until it is
     /// reset (spec 06 3.6.2).
     pub tables: crate::draw::tables::FreshTables,
+    /// The copies of title memory its binds found by address, kept until
+    /// it is reset or the table's answers move, `RAVANA_FIND_MEMO`.
+    found: crate::list::found::Found,
+    /// The changes its binds' table reads make to the pick backlog of the
+    /// view heap they read, applied together when many are held and when
+    /// it closes.
+    backlog: Option<crate::draw::heap_pass::HeldBatch>,
+    /// The records whose views its binds made readable, while nothing
+    /// they rest on moved, `RAVANA_READY_ONCE`.
+    readied: crate::draw::tables::Readied,
+    /// Moved whenever it moves a copy to another state or wants one
+    /// written, as a view made readable before may need its copy wanted
+    /// again.
+    moves: u64,
     /// What it asks of title memory at submission, in order.
     steps: Vec<Step>,
     /// Where the refresh of each copy asked since the last title copy lies
@@ -302,6 +339,30 @@ pub struct HostList {
     /// The targets it bound last, which its draws take back to the states
     /// they render in.
     pub targets: crate::draw::targets::TargetStates,
+    /// The layouts the title's barriers leave laid copies in, in the order
+    /// they were recorded, for its submission, `RAVANA_TITLE_BARRIERS=2`.
+    laid: Vec<Lay>,
+    /// A pass drew a depth plane from its twin at a barrier of the title's:
+    /// the list holds the pass's state until a draw or dispatch sets the
+    /// title's again.
+    pass_left: bool,
+    /// The laid copies Ravana's own work in the list took to layouts of its
+    /// own, each with the barrier taking it back.
+    handed: Vec<(Arc<PcTexture>, crate::list::barrier::scopes::TitleTexture)>,
+}
+
+/// A layout the title's barriers in a list leave subresources of a laid
+/// copy in, as the PC has it, with the one they found them in.
+#[derive(Debug)]
+pub struct Lay {
+    /// The copy.
+    pub copy: Arc<PcTexture>,
+    /// The subresources, a barrier's range.
+    pub range: [u32; 6],
+    /// The layout before and after.
+    pub layout: [u32; 2],
+    /// Whether the title writes the copy in the layout after.
+    pub written: bool,
 }
 
 /// What a list does with a depth copy that has twins, spec 03 3.6 and
@@ -355,6 +416,9 @@ pub struct Noted {
     pub start: u32,
     /// The state the list leaves it in.
     pub end: u32,
+    /// Whether the list writes it: it took it in a state shaders, targets,
+    /// copies or resolves write.
+    pub written: bool,
 }
 
 /// Whether the title copy `next`, its destination, source and bytes, goes
@@ -440,6 +504,49 @@ fn speak_early(_frames: u64, _long: bool) {
     }
 }
 
+/// The parts of a list a refresh changes: the buffer objects its commands
+/// read with a write lock open, the step of each copy it brings up to
+/// date, and its steps.
+type Refreshing<'a> = (
+    &'a mut Vec<Arc<memory::uploaded::Object>>,
+    &'a mut HashMap<u64, usize>,
+    &'a mut Vec<Step>,
+);
+
+/// [`HostList::refresh`] over the parts of a list it changes: `length`
+/// bytes of `copy` from `address` asked to be brought up to date at
+/// submission, a reference of the copy taken only by a new step.
+fn refresh_in(
+    (open_uses, refreshing, steps): Refreshing<'_>,
+    copy: &Arc<memory::copy::Copy>,
+    (address, length): (u64, u64),
+) {
+    if copy.is_fed() {
+        if let Some(object) = copy.object().filter(|object| object.lock_open())
+            && !open_uses.iter().any(|known| Arc::ptr_eq(known, &object))
+        {
+            memory::uploaded::used_open();
+            open_uses.push(object);
+        }
+        return;
+    }
+    let end = address.saturating_add(length);
+    if let Some(&index) = refreshing.get(&copy.serial())
+        && let Some(Step::Refresh { from, to, .. }) = steps.get_mut(index)
+    {
+        *from = (*from).min(address);
+        *to = (*to).max(end);
+        return;
+    }
+    memory::owned::note_read(memory::taken::Reader::Refresh, address, length);
+    refreshing.insert(copy.serial(), steps.len());
+    steps.push(Step::Refresh {
+        copy: Arc::clone(copy),
+        from: address,
+        to: end,
+    });
+}
+
 impl HostList {
     /// A new list on `host`'s device, open.
     ///
@@ -479,6 +586,10 @@ impl HostList {
             indirect: crate::draw::clamp::ListIndirect::default(),
             scratch: crate::draw::scratch::Scratch::default(),
             tables: crate::draw::tables::FreshTables::default(),
+            found: crate::list::found::Found::default(),
+            backlog: None,
+            readied: crate::draw::tables::Readied::default(),
+            moves: 0,
             steps: Vec::new(),
             refreshing: HashMap::new(),
             declared: Vec::new(),
@@ -496,6 +607,9 @@ impl HostList {
             twins: Vec::new(),
             one_views: HashMap::new(),
             targets: crate::draw::targets::TargetStates::default(),
+            laid: Vec::new(),
+            pass_left: false,
+            handed: Vec::new(),
         })
     }
 
@@ -557,15 +671,35 @@ impl HostList {
         }
     }
 
+    /// Keeps the PC heap `heap` as [`HostList::keep_heap`] does, the
+    /// count `keep` gives taken only where the list keeps it not yet.
+    pub fn keep_card(&mut self, heap: &PcHeap, keep: impl FnOnce() -> Option<Arc<PcHeap>>) {
+        if self
+            .kept
+            .iter()
+            .any(|known| std::ptr::eq(Arc::as_ptr(known), heap))
+        {
+            return;
+        }
+        if let Some(kept) = keep() {
+            self.kept.push(kept);
+        }
+    }
+
     /// Moves `copy` to `wanted` in this list, the bits its flags forbid
     /// dropped as spec 03 3.6 drops them: its first use notes the state
     /// the list takes it in, which the lead-in list brings it to at
     /// submission, and records nothing; a later one records the move from
     /// the state the list left it in, when that differs. A copy wanted to
-    /// be written in a frame kept with its textures is noted for that.
+    /// be written in a frame kept with its textures is noted for that. A
+    /// copy the title's barriers keep, `RAVANA_TITLE_BARRIERS=2`, is not
+    /// moved: the layout the title states holds its use.
     pub fn want(&mut self, copy: &Arc<PcTexture>, wanted: u32) {
         crate::output::capture::targets::note(copy, wanted, self.number);
         crate::output::capture::at::seen(copy);
+        if copy.by_title() {
+            return;
+        }
         let wanted = copy.legal(wanted);
         self.keep_in_step(copy, wanted);
         self.want_plain(copy, wanted);
@@ -584,6 +718,9 @@ impl HostList {
     /// which no copy moves, is drawn into the plane before the list's next
     /// draw or dispatch, [`HostList::give_twins_back`], or at its close.
     fn keep_in_step(&mut self, copy: &Arc<PcTexture>, wanted: u32) {
+        if crate::list::barrier::with_layouts() {
+            return;
+        }
         let (depth, side, write) = if copy.twin().is_some() {
             (Arc::clone(copy), 0, wanted & DEPTH_WRITES != 0)
         } else if let Some(depth) = copy.depth_of() {
@@ -591,6 +728,9 @@ impl HostList {
         } else {
             return;
         };
+        if write {
+            self.moves = self.moves.wrapping_add(1);
+        }
         let Some(used) = self.twin_use(&depth) else {
             return;
         };
@@ -641,7 +781,39 @@ impl HostList {
         for used in self.twins.iter_mut().filter(|used| used.writing) {
             used.writing = false;
             used.behind[0] = Some(true);
+            self.moves = self.moves.wrapping_add(1);
         }
+    }
+
+    /// Whether the view of record `key`, read by a stage that `stores` or
+    /// not, was made readable by this list's binds since anything it rests
+    /// on moved, with `RAVANA_READY_ONCE=1`: the list's copies' states and
+    /// writes of title memory, the table's answers and slots made again by
+    /// events; noted so when not. Always false for a record of 0 or with
+    /// the switch off.
+    pub fn readied(&mut self, key: u64, stores: bool) -> bool {
+        if key == 0 {
+            return false;
+        }
+        let Some(stamp) = self.ready_stamp() else {
+            return false;
+        };
+        self.readied.again(stamp, (key, stores))
+    }
+
+    /// The stamp of what the views this list's binds made readable rest
+    /// on, with `RAVANA_READY_ONCE=1`: the list's copies' states and
+    /// writes of title memory, the table's answers and slots made again
+    /// by events; none with the switch off.
+    pub fn ready_stamp(&self) -> Option<[u64; 4]> {
+        crate::draw::tables::ready_once().then(|| {
+            [
+                self.moves,
+                self.scratch.written(),
+                memory::table::answers(),
+                crate::descriptor::pc::views_moves(),
+            ]
+        })
     }
 
     /// At this list's submission, in submission order, spec 03 3.6: the
@@ -746,11 +918,14 @@ impl HostList {
 
     /// Whether a depth copy waits for this list to give its twins back:
     /// its twins written by the list since, or its 24-bit plane's pass
-    /// still to come.
+    /// still to come; or a pass at a barrier of the title's left the list
+    /// its own state.
     pub fn twins_pending(&self) -> bool {
-        self.twins
-            .iter()
-            .any(|used| used.behind[0] == Some(true) || used.late)
+        self.pass_left
+            || self
+                .twins
+                .iter()
+                .any(|used| used.behind[0] == Some(true) || used.late)
     }
 
     /// Before a draw or dispatch, spec 03 3.6 as the console sees it, where
@@ -763,7 +938,172 @@ impl HostList {
     /// signature, pipeline, depth target, viewport, scissor and topology,
     /// which the caller sets again for the title.
     pub fn give_twins_back(&mut self) -> bool {
-        self.given_back(false).1
+        let left = std::mem::take(&mut self.pass_left);
+        self.given_back(false).1 || left
+    }
+
+    /// With the title's barriers passed with their layouts: the copy of one
+    /// side of the depth copy `depth` into the other at a barrier of the
+    /// title's taking the texture into unordered access, the twins given the
+    /// depth side's texels when `into_twins`, or out of it, the depth side
+    /// the twins'. The depth copy is in the common layout there, which holds
+    /// both copies; each twin is moved to its copy state and back to
+    /// unordered access, where the title's shaders find it. A 24-bit depth
+    /// plane, which no copy reaches, is drawn from its twin, the depth copy
+    /// taken to the depth-write layout for the pass and back, which leaves
+    /// the list the pass's state for the next draw or dispatch to replace.
+    pub fn twins_at_entry(&mut self, depth: &Arc<PcTexture>, into_twins: bool) {
+        let (from, to) = sides(depth, into_twins);
+        for texture in from.iter().filter(|texture| !texture.by_title()) {
+            self.want_plain(texture, COPY_SOURCE);
+        }
+        for texture in to.iter().filter(|texture| !texture.by_title()) {
+            self.want_plain(texture, COPY_DEST);
+        }
+        let pass = record_copies(&self.list, depth, into_twins);
+        for texture in from.iter().chain(&to).filter(|texture| !texture.by_title()) {
+            self.want_plain(texture, UNORDERED_ACCESS);
+        }
+        self.worked = true;
+        let Some(plane) = depth.plane().cloned().filter(|_| pass) else {
+            return;
+        };
+        let Some(host) = crate::host::made() else {
+            return;
+        };
+        let [write, back] = crate::list::barrier::laid::depth_written(depth);
+        crate::list::barrier::laid::record_textures(&self.list, &[write]);
+        self.want_plain(&plane, PIXEL_SHADER_RESOURCE);
+        let drawn =
+            super::twins::draw_plane(host.device(), &self.list, depth.texture(), plane.texture());
+        self.want_plain(&plane, UNORDERED_ACCESS);
+        crate::list::barrier::laid::record_textures(&self.list, &[back]);
+        if drawn {
+            super::twins::count(super::twins::Counted::DrawnBeforeCall);
+            self.pass_left = true;
+        }
+    }
+
+    /// Notes that a barrier of the title's just recorded leaves the
+    /// subresources `range` of the laid copy `copy` in `layout[1]`, from
+    /// `layout[0]`, for the list's submission; the copy is marked written by
+    /// the card where the title writes it in that layout.
+    pub fn lay(&mut self, copy: Arc<PcTexture>, range: [u32; 6], layout: [u32; 2], written: bool) {
+        if written {
+            copy.mark_written();
+        }
+        self.worked = true;
+        self.laid.push(Lay {
+            copy,
+            range,
+            layout,
+            written,
+        });
+    }
+
+    /// The layouts the title's barriers in the list leave laid copies in,
+    /// in the order they were recorded.
+    pub fn laid(&self) -> &[Lay] {
+        &self.laid
+    }
+
+    /// With the title's barriers passed with their layouts: takes the laid
+    /// copy `copy`, where the list has got to, to a layout holding Ravana's
+    /// own `access` for work of its own in the list, as
+    /// [`crate::list::barrier::laid::around`] has it, until
+    /// [`HostList::hand_back`]. Its layout there is the one the list's
+    /// barriers last left the whole copy in, else the one the lists
+    /// submitted so far leave it in, a guess its submission checks, as both
+    /// moves are kept with the list's barriers. Nothing for a copy the
+    /// title's barriers do not lay out, one the list holds already, or a
+    /// layout that holds the access.
+    pub fn use_laid(&mut self, copy: &Arc<PcTexture>, access: u32) {
+        if copy.laid().is_none() || self.handed.iter().any(|(held, _)| Arc::ptr_eq(held, copy)) {
+            return;
+        }
+        let now = self.layout_now(copy);
+        let whole = crate::list::barrier::layouts::WHOLE;
+        let Some([there, back]) = crate::list::barrier::laid::around(copy, whole, now, access)
+        else {
+            return;
+        };
+        crate::list::barrier::laid::record_textures(&self.list, &[there]);
+        crate::list::barrier::laid::tally(crate::list::barrier::laid::Counted::Brackets, 1);
+        self.worked = true;
+        self.laid.push(Lay {
+            copy: Arc::clone(copy),
+            range: whole,
+            layout: there.layout,
+            written: false,
+        });
+        self.handed.push((Arc::clone(copy), back));
+    }
+
+    /// Takes every laid copy [`HostList::use_laid`] moved back to its
+    /// layout, in one call.
+    pub fn hand_back(&mut self) {
+        let handed = std::mem::take(&mut self.handed);
+        if handed.is_empty() {
+            return;
+        }
+        let barriers: Vec<_> = handed.iter().map(|(_, back)| *back).collect();
+        crate::list::barrier::laid::record_textures(&self.list, &barriers);
+        for (copy, back) in handed {
+            self.laid.push(Lay {
+                copy,
+                range: back.range,
+                layout: back.layout,
+                written: false,
+            });
+        }
+    }
+
+    /// The layout the whole of the laid copy `copy` has where the list has
+    /// got to: the one its barriers last left it in, else the one the lists
+    /// submitted so far leave it in, the common layout where its
+    /// subresources differ.
+    fn layout_now(&self, copy: &Arc<PcTexture>) -> u32 {
+        let whole = crate::list::barrier::layouts::WHOLE;
+        if let Some(lay) = self
+            .laid
+            .iter()
+            .rev()
+            .find(|lay| Arc::ptr_eq(&lay.copy, copy))
+            && lay.range == whole
+        {
+            return lay.layout[1];
+        }
+        copy.laid()
+            .and_then(|kept| {
+                kept.lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .layout_of(whole)
+            })
+            .unwrap_or(crate::list::barrier::layouts::COMMON)
+    }
+
+    /// The list goes to the queue in the title's order: each laid copy's
+    /// subresources take the layouts its barriers leave them in, an entry
+    /// whose layout before is not the one its subresources were in counted.
+    pub fn lay_submitted(&self) {
+        let mut disagreed = 0;
+        for lay in &self.laid {
+            let Some(kept) = lay.copy.laid() else {
+                continue;
+            };
+            let mut kept = kept.lock().unwrap_or_else(PoisonError::into_inner);
+            let before = lay.layout[0];
+            if before != crate::list::barrier::layouts::UNDEFINED
+                && kept.layout_of(lay.range).is_some_and(|was| was != before)
+            {
+                disagreed += 1;
+            }
+            kept.stated(lay.range, lay.layout[1]);
+        }
+        crate::list::barrier::laid::tally(
+            crate::list::barrier::laid::Counted::Disagreed,
+            disagreed,
+        );
     }
 
     /// Gives back each depth copy whose twins this list wrote or whose
@@ -809,6 +1149,7 @@ impl HostList {
     /// Moves `copy` to `wanted` as [`HostList::want`] says, its twin left
     /// as it is.
     fn want_plain(&mut self, copy: &Arc<PcTexture>, wanted: u32) {
+        let writes = wanted & crate::resource::read_backs::WRITE_STATES != 0;
         let key = Arc::as_ptr(copy).addr();
         if let Some(noted) = self
             .state_places
@@ -818,7 +1159,9 @@ impl HostList {
             if noted.end != wanted {
                 transition(&self.list, copy.texture(), noted.end, wanted);
                 noted.end = wanted;
+                self.moves = self.moves.wrapping_add(1);
             }
+            noted.written |= writes;
             return;
         }
         self.worked = true;
@@ -827,6 +1170,7 @@ impl HostList {
             copy: Arc::clone(copy),
             start: wanted,
             end: wanted,
+            written: writes,
         });
     }
 
@@ -849,9 +1193,48 @@ impl HostList {
     /// go, when its commands have run; the first slot, none when the heap
     /// has no such run free.
     pub fn take_slots(&mut self, heap: &Arc<PcHeap>, count: u32) -> Option<u32> {
-        let first = heap.take(count)?;
+        self.take_from(heap, count, || Some(Arc::clone(heap)))
+    }
+
+    /// Takes `count` scratch slots of `heap` in a row for this list's
+    /// commands as [`HostList::take_slots`] does, carved from the block of
+    /// [`SLOT_BLOCK`] the list took of the heap last while it has room,
+    /// so the threads recording lists rarely meet on the heap's ring: a
+    /// new block of the heap the list keeps, or else `keep` gives, when it
+    /// has none, or exactly `count` where no block is free. None when the
+    /// heap has no such run free.
+    pub fn take_from(
+        &mut self,
+        heap: &PcHeap,
+        count: u32,
+        keep: impl FnOnce() -> Option<Arc<PcHeap>>,
+    ) -> Option<u32> {
         self.worked = true;
-        self.slots.push((Arc::clone(heap), first, count));
+        if let Some(taken) = self.slots.last_mut()
+            && std::ptr::eq(Arc::as_ptr(&taken.heap), heap)
+            && taken.count - taken.used >= count
+        {
+            let first = taken.first + taken.used;
+            taken.used += count;
+            return Some(first);
+        }
+        let kept = self
+            .kept
+            .iter()
+            .find(|kept| std::ptr::eq(Arc::as_ptr(kept), heap))
+            .cloned();
+        let heap = kept.or_else(keep)?;
+        let block = count.max(SLOT_BLOCK);
+        let (first, size) = match heap.take_quietly(block) {
+            Some(first) => (first, block),
+            None => (heap.take(count)?, count),
+        };
+        self.slots.push(Taken {
+            heap,
+            first,
+            count: size,
+            used: count,
+        });
         Some(first)
     }
 
@@ -878,27 +1261,11 @@ impl HostList {
     /// taken as the card's is not: the refresh leaves the take's bytes alone
     /// and the submission copies them in from the take's copy.
     pub fn refresh(&mut self, copy: &Arc<memory::copy::Copy>, address: u64, length: u64) {
-        if copy.is_fed() {
-            if let Some(object) = copy.object().filter(|object| object.lock_open()) {
-                self.note_open_use(object);
-            }
-            return;
-        }
-        let end = address.saturating_add(length);
-        if let Some(&index) = self.refreshing.get(&copy.serial())
-            && let Some(Step::Refresh { from, to, .. }) = self.steps.get_mut(index)
-        {
-            *from = (*from).min(address);
-            *to = (*to).max(end);
-            return;
-        }
-        memory::owned::note_read(memory::taken::Reader::Refresh, address, length);
-        self.refreshing.insert(copy.serial(), self.steps.len());
-        self.steps.push(Step::Refresh {
-            copy: Arc::clone(copy),
-            from: address,
-            to: end,
-        });
+        refresh_in(
+            (&mut self.open_uses, &mut self.refreshing, &mut self.steps),
+            copy,
+            (address, length),
+        );
     }
 
     /// Declares `[address, address + length)` of `copy` written by its
@@ -1014,13 +1381,95 @@ impl HostList {
     /// to the copy's end for a length of 0, are asked to be brought up to
     /// date at submission. None when no copy holds it or can be made.
     pub fn find(&mut self, host: &Host, address: u64, length: u64) -> Option<(u64, u64)> {
-        let copy = memory::table::find(host, address, length)?;
+        let copy = self.found.answer(host, address, length)?;
         let gpu = copy.gpu_at(address)?;
         let (start, bytes) = copy.range();
         let rest = (start + bytes).checked_sub(address)?;
         let asked = if length == 0 { rest } else { length.min(rest) };
-        self.refresh(&copy, address, asked);
+        refresh_in(
+            (&mut self.open_uses, &mut self.refreshing, &mut self.steps),
+            &copy,
+            (address, asked),
+        );
         Some((gpu, rest))
+    }
+
+    /// The card address of title `address` in the copy of title memory
+    /// holding it on `host`, with the bytes from there to the copy's end
+    /// and to its shader buffer's end, the copy the list keeps borrowed;
+    /// nothing asked to be brought up to date. None when no copy holds it.
+    pub fn held_at(&mut self, host: &Host, address: u64) -> Option<(u64, u64, u64)> {
+        let copy = self.found.answer(host, address, 1)?;
+        let gpu = copy.gpu_at(address)?;
+        let (start, bytes) = copy.range();
+        let buffer = copy.shader_buffer();
+        Some((
+            gpu,
+            (start + bytes).checked_sub(address)?,
+            (buffer.gpu + buffer.size).checked_sub(gpu)?,
+        ))
+    }
+
+    /// The shader buffer of the copy of title memory holding `address` on
+    /// `host`, as a root view over it reads it: the address of its
+    /// interface, whether shaders may write it, and the byte of `address`
+    /// in it with the bytes from there to the copy's end, all of which are
+    /// asked to be brought up to date at submission; the copy the list
+    /// keeps borrowed. None when no copy holds it.
+    pub fn raw_at(&mut self, host: &Host, address: u64) -> Option<(usize, bool, u64, u64)> {
+        let copy = self.found.answer(host, address, 0)?;
+        let gpu = copy.gpu_at(address)?;
+        let (start, bytes) = copy.range();
+        let rest = (start + bytes).checked_sub(address)?;
+        refresh_in(
+            (&mut self.open_uses, &mut self.refreshing, &mut self.steps),
+            &copy,
+            (address, rest),
+        );
+        let buffer = copy.shader_buffer();
+        let offset = gpu.checked_sub(buffer.gpu)?;
+        let flags = unsafe { buffer.resource.GetDesc() }.Flags;
+        let writable = (flags
+            & windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
+            .0
+            != 0;
+        Some((buffer.resource.as_raw().addr(), writable, offset, rest))
+    }
+
+    /// The copy of title memory holding `length` bytes from `address` on
+    /// `host`, as [`memory::table::find`] gives it, kept for this list's
+    /// later binds with `RAVANA_FIND_MEMO=1` while the table's answers
+    /// stand.
+    pub fn copy_at(
+        &mut self,
+        host: &Host,
+        address: u64,
+        length: u64,
+    ) -> Option<Arc<memory::copy::Copy>> {
+        self.found.find(host, address, length)
+    }
+
+    /// The batch of changes this list's binds make to the pick backlog of
+    /// the title view heap `heap`, applying the held ones of another heap
+    /// first; none for a heap of another kind.
+    pub fn backlog_batch(
+        &mut self,
+        heap: &crate::descriptor::heap::DescriptorHeap,
+    ) -> Option<&mut crate::draw::backlog::Batch<'static>> {
+        if self.backlog.as_ref().is_none_or(|held| !held.is_for(heap)) {
+            self.backlog = None;
+            self.backlog = crate::draw::heap_pass::backlog_batch(heap);
+        }
+        self.backlog
+            .as_mut()
+            .map(crate::draw::heap_pass::HeldBatch::batch)
+    }
+
+    /// Applies the pick backlog changes its binds hold now.
+    pub fn apply_backlog(&mut self) {
+        if let Some(held) = self.backlog.as_mut() {
+            held.batch().flush();
+        }
     }
 
     /// Asks for rectangles of title vertices to be expanded at submission,
@@ -1215,8 +1664,10 @@ impl HostList {
 
     /// Gives back every scratch slot the list took.
     fn give_back_slots(&mut self) {
-        for (heap, first, count) in self.slots.drain(..) {
-            heap.give_back(first, count);
+        for taken in self.slots.drain(..) {
+            taken
+                .heap
+                .give_back_taken(taken.first, (taken.used, taken.count));
         }
     }
 
@@ -1335,6 +1786,8 @@ impl HostList {
     ///
     /// [`GraphicsError::Call`] when a command recorded into it was invalid.
     pub fn close(&mut self) -> Result<(), GraphicsError> {
+        self.hand_back();
+        self.backlog = None;
         self.planes_given_back();
         self.left_open = (0, 0);
         self.indirect.close(&self.list);
@@ -1378,6 +1831,9 @@ impl HostList {
         self.held.clear();
         self.scratch.reset();
         self.tables.reset();
+        self.found.clear();
+        self.readied.clear();
+        self.moves = self.moves.wrapping_add(1);
         self.states.clear();
         self.state_places.clear();
         self.steps.clear();
@@ -1395,6 +1851,9 @@ impl HostList {
         self.twins.clear();
         self.one_views.clear();
         self.targets = crate::draw::targets::TargetStates::default();
+        self.laid.clear();
+        self.pass_left = false;
+        self.handed.clear();
         self.give_back_pooled();
         self.give_back_slots();
         self.worked = false;

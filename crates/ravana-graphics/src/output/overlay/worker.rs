@@ -14,9 +14,9 @@
 //! and the panels shrink together to fit the output, never below ten
 //! points; on an output too small even then, what does not fit is cut off
 //! at the bottom and the right. While the settings menu shows, each press
-//! wakes the thread, which does it and draws the menu again in the middle
-//! of the output when it changed, trying again soon while the place it
-//! goes into is still read.
+//! wakes the thread, which does it and draws the menu again with the
+//! panels' letters, at the top in the middle of the output, when it
+//! changed, trying again soon while the place it goes into is still read.
 
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, OnceLock};
@@ -379,7 +379,7 @@ impl Worker {
                 Some(blender)
             }
             Err(error) => {
-                tracing::warn!(target: "host", %error, format = output.format, "the covered panels' program was not made; the counter and the menu do not show");
+                tracing::warn!(target: "host", %error, format = output.format, "the covered panels' program was not made; the counter does not show");
                 self.blender = Some(Err(output.format));
                 None
             }
@@ -387,34 +387,37 @@ impl Worker {
     }
 
     /// Where the menu's picture goes in `output` when it `shows`: painted
-    /// again when it changed, in the middle; none when it does not show or
-    /// does not fit.
-    fn menu_corner(&mut self, shows: bool, output: Output) -> Option<(u32, u32)> {
+    /// again with the panels' letters when it changed, `at` from the top
+    /// and in the middle across, cut to what fits; none when it does not
+    /// show or no letters are drawn.
+    fn menu_corner(&mut self, shows: bool, output: Output, at: u32) -> Option<(u32, u32)> {
         if !shows {
             return None;
         }
-        let (width, height) = self
-            .menu
-            .paint(
-                output,
-                (super::dpi(), super::panel_size()),
-                &mut self.pictures[3],
-            )
-            .filter(|size| size.0 <= output.width && size.1 <= output.height)?;
-        let corner = ((output.width - width) / 2, (output.height - height) / 2);
+        let (_, letters) = self.letters.as_ref()?;
+        let look = Look::of(letters);
+        let picture = &mut self.pictures[3];
+        let (width, _) = self.menu.paint(output, (letters, &look), at, picture);
+        let corner = (output.width.saturating_sub(width) / 2, at);
+        picture.crop(
+            output.width.saturating_sub(corner.0),
+            output.height.saturating_sub(at),
+        );
+        if picture.width == 0 || picture.height == 0 {
+            return None;
+        }
         self.menu.placed(corner);
         Some(corner)
     }
 
     /// Draws the panels of `showing` for `output` on `host` at `now`, the
     /// full panel under the counter and the extended figures beside it,
-    /// made smaller together when they do not fit, the menu in the middle
-    /// over them, and hands them over once the card is past the place they
-    /// go into.
+    /// made smaller together when they do not fit, the menu at the top in
+    /// the middle over them, and hands them over once the card is past the
+    /// place they go into.
     fn draw(&mut self, host: &Host, showing: u32, output: Output, now: Instant) {
         let (counter, panels) = self.panels(host, showing, output);
-        let laid = counter.is_some() || showing & MENU != 0;
-        let blender = if laid {
+        let blender = if counter.is_some() {
             self.blender(host, output)
         } else {
             None
@@ -464,7 +467,7 @@ impl Worker {
         let at = inset(height);
         let (mut corners, _) = arrange(sizes, at);
         cut_to(output, at, &mut corners, &mut self.pictures);
-        let menu = self.menu_corner(showing & MENU != 0 && blender.is_some(), output);
+        let menu = self.menu_corner(showing & MENU != 0, output, at);
         let corners = [corners[0], corners[1], corners[2], menu];
         let slot = self.writer.place();
         if slot.read_until > host.finished() {
