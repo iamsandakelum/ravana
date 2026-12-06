@@ -179,7 +179,10 @@ static ROOM_REAL: Flag = Flag::new("RAVANA_ROOM_REAL", Rule::OnUnlessZero);
 /// taking it: `RAVANA_SHOWN_ALWAYS`, on unless 0.
 #[cfg_attr(
     test,
-    expect(dead_code, reason = "tests take shown textures as never held back only when a test has it")
+    expect(
+        dead_code,
+        reason = "tests take shown textures as never held back only when a test has it"
+    )
 )]
 static SHOWN_ALWAYS: Flag = Flag::new("RAVANA_SHOWN_ALWAYS", Rule::OnUnlessZero);
 

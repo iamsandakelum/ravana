@@ -135,7 +135,10 @@ fn made_by(switch: Option<&str>, kind: u32) -> bool {
 /// `RAVANA_CLAMP_QUIET`, on unless 0.
 #[cfg_attr(
     test,
-    expect(dead_code, reason = "tests take the quiet passes only as each test says")
+    expect(
+        dead_code,
+        reason = "tests take the quiet passes only as each test says"
+    )
 )]
 static QUIET: Flag = Flag::new("RAVANA_CLAMP_QUIET", Rule::OnUnlessZero);
 
