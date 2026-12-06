@@ -3145,6 +3145,90 @@ fn fills_over_takes_read_their_copies() {
     let _ = unsafe { ravana_sys::vm::free(memory, 0, 0x8000) };
 }
 
+/// On the card, with buffers taken as the card's: a read lock on a take
+/// takes it out of the class for good, what a list wrote into its copy
+/// coming into its title memory before the lock returns and the bytes
+/// beside it staying as they were; the take is gone, its close is no
+/// longer the class's, and its copy waits for its slots to be made again.
+#[test]
+fn read_locks_bring_takes_bytes_back_and_take_them_out() {
+    use crate::list::flights;
+    use crate::list::host::HostList;
+    use crate::memory::finals::{Buffer as Made, Lock};
+    use crate::memory::taken;
+    use crate::memory::uploaded::{Creating, create_ended, created, creating, registering};
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    ravana_sys::probe::install();
+    ravana_sys::safe::install();
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let size = 64 << 10;
+    let placement = ravana_sys::vm::Placement {
+        lowest: 0x1E_E000_0000,
+        highest: (1 << 37) - 1,
+        alignment: 64 << 10,
+        top_down: false,
+    };
+    let Ok(memory) = ravana_sys::vm::allocate(None, size, 0x3000, 0x04, placement) else {
+        return;
+    };
+    ravana_watch::notices::reserved(memory, size, (0x283, 0x2404));
+    assert!(ravana_sys::safe::write(memory, &vec![0x51; size]));
+    taken::TESTED.set(true);
+    creating(Creating {
+        bind: 0x80,
+        flags: 0,
+        allocates: true,
+        initial_data: true,
+        ring: false,
+        object_ring: false,
+        taken_ring: false,
+    });
+    let at = u64::try_from(memory).unwrap();
+    registering(at, 0x1_0000);
+    let buffer = Made {
+        flags: 4,
+        memory,
+        length: 0x1_0000,
+    };
+    let took = created(buffer);
+    create_ended();
+    let copy = taken::copy_for(host, at, 0x2000);
+    if let (true, Some(copy)) = (took, copy) {
+        crate::memory::uploaded::send(host);
+        let list = HostList::fresh(host).unwrap();
+        let upload = written_by_card(&list, &copy.shader_buffer().resource, 0x100, 0x3C);
+        submit_alone(host, list);
+        flights::drain();
+        drop(upload);
+        let lock = Lock {
+            pointer: memory,
+            size: 0x1_0000,
+            mode: 1,
+            buffer: Some(buffer),
+        };
+        assert!(taken::locked(&lock));
+        let mut title = vec![0; 0x120];
+        assert!(ravana_sys::safe::read(memory + 0x80, &mut title));
+        assert!(title[..0x80].iter().all(|&byte| byte == 0x51), "{title:?}");
+        assert_eq!(title[0x80..0x90], [0x3C; 16]);
+        assert!(title[0x90..].iter().all(|&byte| byte == 0x51), "{title:?}");
+        assert!(taken::copy_holding(at, 0x10).is_none());
+        assert!(!taken::unlocking(&lock));
+        assert!(
+            taken::take_left()
+                .iter()
+                .any(|left| std::sync::Arc::ptr_eq(left, &copy))
+        );
+    }
+    taken::released(memory);
+    taken::TESTED.set(false);
+    let _ = unsafe { ravana_sys::vm::free(memory, 0, 0x8000) };
+}
+
 /// On the card, with flights at stage 2 for this thread and the alias
 /// pool the card's: a fill of a table slot over a buffer in the pool,
 /// after a list wrote into its copy what title memory never holds, is done
