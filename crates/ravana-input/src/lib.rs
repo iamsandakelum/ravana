@@ -22,6 +22,7 @@ pub mod layout;
 pub mod mapper;
 pub mod motion;
 pub mod pad;
+pub mod panels;
 pub mod press;
 pub mod settings;
 pub mod trace;
@@ -31,8 +32,17 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::SystemTime;
 
-pub use capture::{release as release_cursor, window_message};
+pub use capture::release as release_cursor;
 pub use pad::Pad;
+pub use panels::on_panel_key;
+
+/// Handles a message of the game's window, on its thread: Ravana's panel
+/// keys first, then the mouse's capture; the answer when the message is
+/// handled here.
+pub fn window_message(window: usize, message: u32, wparam: usize, lparam: isize) -> Option<isize> {
+    panels::window_message(message, wparam, lparam)
+        .or_else(|| capture::window_message(window, message, wparam, lparam))
+}
 
 use crate::bindings::Table;
 use crate::game::Live;

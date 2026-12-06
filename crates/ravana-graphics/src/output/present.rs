@@ -11,9 +11,11 @@
 //! otherwise, the display looked at now and then. A minimised window is
 //! shown nothing until it is restored, and on a first start frames are
 //! held while the pipelines it asks for are made. Ravana's logo is drawn
-//! over the start screen's picture while it shows, and the frames asked
-//! for are kept. The frame meter counts each present the title makes,
-//! shown or not, and the launcher's live panel is told of it.
+//! over the start screen's picture while it shows, Ravana's panels over
+//! any picture while one shows (`super::overlay`, which keeps to its own
+//! rules of cost), and the frames asked for are kept. The frame meter
+//! counts each present the title makes, shown or not, and the launcher's
+//! live panel is told of it.
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -50,6 +52,7 @@ use super::formats::{self, Plane};
 use super::hold::{self, Hold};
 use super::logo::Splash;
 use super::meter;
+use super::overlay::{self, Output, Recorded, Shown as Panels};
 use super::plan::{self, Given, Overlay, Path, Plan, plan};
 use super::route::{Route, Showing};
 use super::vrr::{self, Refresh};
@@ -86,6 +89,11 @@ static NO_COPY_SAID: AtomicBool = AtomicBool::new(false);
 pub fn use_window(window: usize) {
     WINDOW.store(window, Ordering::Release);
     super::caption::name(window);
+}
+
+/// The title's window as an address, 0 before the runtime gives it.
+pub(crate) fn window() -> usize {
+    WINDOW.load(Ordering::Acquire)
 }
 
 /// Whether frames may go out between refreshes.
@@ -213,6 +221,8 @@ struct Presenter {
     unseen: bool,
     /// The first-start hold.
     hold: Hold,
+    /// Ravana's panels over the picture.
+    panels: Panels,
 }
 
 /// The swap chain of `description` for the window `handle`, made from
@@ -371,6 +381,7 @@ impl Presenter {
             route: Route::default(),
             unseen: false,
             hold: Hold::default(),
+            panels: Panels::default(),
         };
         presenter.make_views(host)?;
         tracing::info!(target: "host", width = size.0, height = size.1, format, "the swap chain is made");
@@ -503,6 +514,7 @@ impl Presenter {
             }
         }
         self.record_logo(&list, index, &back, planned.place);
+        let panels = self.record_panels(&list, &back);
         let copies = if capture::wanted(number) {
             let mut copies = self.record_copies(host, &list, picture, planned.path, &back);
             copies.extend(capture::targets::record(host.device(), &list, number));
@@ -518,13 +530,8 @@ impl Presenter {
         let Ok(command) = list.cast() else {
             return false;
         };
-        if let Some(at) = ahead {
-            self.send_ahead(host, at, command, kept);
-        } else {
-            if host.run_now(&[Some(command)]).is_err() {
-                return false;
-            }
-            capture::keep(number, copies);
+        if !self.send(host, (ahead, command, kept), (number, copies), panels) {
+            return false;
         }
         self.choose_pacing(host);
         if !self.hold.keeps(hold::waiting(), Instant::now()) {
@@ -533,11 +540,58 @@ impl Presenter {
                 number,
                 [self.size.0, self.size.1],
                 [place.top, place.left, place.width, place.height],
+                self.panels.layer(),
             );
             self.present();
             crate::upscale::generation::present_ends(presenting.as_ref());
         }
         self.note_draws(number);
+        true
+    }
+
+    /// Records into `list` Ravana's panels over `back`, the swap chain's
+    /// buffer, while one shows.
+    fn record_panels(
+        &mut self,
+        list: &ID3D12GraphicsCommandList,
+        back: &ID3D12Resource,
+    ) -> Option<Recorded> {
+        let output = Output {
+            width: self.size.0,
+            height: self.size.1,
+            format: self.format,
+        };
+        self.panels.record(list, back, output)
+    }
+
+    /// Sends `command`, the present's list: on slot `ahead` of the ring
+    /// without a wait, the slot keeping `kept`, or run and waited for, frame
+    /// `number`'s `copies` kept then; the panels it recorded, `panels`, are
+    /// told the submit fence's value behind it. Whether it was sent.
+    fn send(
+        &mut self,
+        host: &Host,
+        (ahead, command, kept): (
+            Option<usize>,
+            windows::Win32::Graphics::Direct3D12::ID3D12CommandList,
+            Vec<Arc<PcTexture>>,
+        ),
+        (number, copies): (u64, Vec<Copy>),
+        panels: Option<Recorded>,
+    ) -> bool {
+        let value = if let Some(at) = ahead {
+            Some(self.send_ahead(host, at, command, kept))
+        } else {
+            if host.run_now(&[Some(command)]).is_err() {
+                return false;
+            }
+            capture::keep(number, copies);
+            None
+        };
+        if let Some(panels) = panels {
+            self.panels
+                .sent(panels, value.unwrap_or_else(|| host.finished()));
+        }
         true
     }
 
@@ -569,20 +623,21 @@ impl Presenter {
     /// Sends `command`, the list of slot `at`, to the card without a wait,
     /// the submit fence signalled behind it, the slot keeping `kept` until
     /// the card is past it; a slot whose signal is refused is never used
-    /// again.
+    /// again. The fence's value behind the list.
     fn send_ahead(
         &mut self,
         host: &Host,
         at: usize,
         command: windows::Win32::Graphics::Direct3D12::ID3D12CommandList,
         kept: Vec<Arc<PcTexture>>,
-    ) {
+    ) -> u64 {
         host.queue_lists(&[Some(command)]);
         let value = host.signal_next().unwrap_or(u64::MAX);
         if let Some(slot) = self.ahead.get_mut(at) {
             slot.value = value;
             slot.kept = kept;
         }
+        value
     }
 
     /// Records into `list` copies of what the frame shows, to
@@ -892,7 +947,8 @@ fn plane(address: usize) -> Option<(Arc<PcTexture>, Shown, u32, Option<u32>)> {
 }
 
 /// Shows the title's present `present`, as platform's `PresentX` hook gives
-/// it (spec 04 3.11.1), counting it in the frame meter first, shown or not:
+/// it (spec 04 3.11.1), counting it in the frame meter first, shown or not,
+/// and noting its moment for the panels while one shows:
 /// its base's PC copy, with its interface plane's when it has one, each
 /// read in the state its tracking gives and left in it, the copies kept
 /// until the card is past the present's list. A base without a PC copy shows
@@ -900,7 +956,9 @@ fn plane(address: usize) -> Option<(Arc<PcTexture>, Shown, u32, Option<u32>)> {
 /// base's width, height and format and whether an interface plane came
 /// with it.
 pub fn show_present(present: &Present) -> bool {
-    meter::count(Instant::now(), WINDOW.load(Ordering::Acquire));
+    let now = Instant::now();
+    meter::count(now, WINDOW.load(Ordering::Acquire));
+    overlay::presented(now);
     let Some((base, shown, format, view)) = present.base.and_then(plane) else {
         if !NO_COPY_SAID.swap(true, Ordering::Relaxed) {
             let base = present

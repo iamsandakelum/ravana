@@ -260,6 +260,30 @@ pub struct PcHeap {
 /// The shards a heap's held copies and gates are kept in.
 const HELD_SHARDS: u32 = 64;
 
+/// The card memory the PC heaps alive take, their slots by their slots'
+/// bytes.
+static HEAP_BYTES: AtomicU64 = AtomicU64::new(0);
+
+/// The card memory the PC heaps alive take, for Ravana's panels.
+pub fn heap_bytes() -> u64 {
+    HEAP_BYTES.load(Ordering::Relaxed)
+}
+
+/// The card memory a heap of `slots` slots `increment` bytes apart takes.
+fn heap_size(slots: u32, increment: u32) -> u64 {
+    u64::from(slots) * u64::from(increment)
+}
+
+impl Drop for PcHeap {
+    /// Takes its slots out of the heaps' bytes.
+    fn drop(&mut self) {
+        HEAP_BYTES.fetch_sub(
+            heap_size(self.sizing.slots, self.increment),
+            Ordering::Relaxed,
+        );
+    }
+}
+
 /// A view made in a staging slot, with the copy it shows, which its slot
 /// keeps alive; none for a sampler.
 #[derive(Debug)]
@@ -518,6 +542,7 @@ pub fn make_heap(host: &Host, kind: u32, count: u32) -> Option<PcHeap> {
     let gpu_start = unsafe { heap.GetGPUDescriptorHandleForHeapStart() }.ptr;
     let twins = if views { limit.twin_base() } else { 0 };
     fill_nulls(device, host_kind, cpu_start, increment, sizing.slots, twins)?;
+    HEAP_BYTES.fetch_add(heap_size(sizing.slots, increment), Ordering::Relaxed);
     let built = (0..sizing.mirrored).map(|_| AtomicU64::new(0)).collect();
     Some(PcHeap {
         heap,

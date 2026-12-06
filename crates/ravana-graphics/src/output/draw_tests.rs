@@ -31,7 +31,7 @@ use super::plan::{self, Given, Overlay, Path, plan};
 use crate::host::Host;
 
 /// One drawing test at a time on a card.
-static CARD: Mutex<()> = Mutex::new(());
+pub(super) static CARD: Mutex<()> = Mutex::new(());
 
 /// Opaque black, as read back.
 const BLACK_READ: [u8; 4] = [0, 0, 0, 255];
@@ -44,7 +44,7 @@ fn base_pixel(column: u32, row: u32) -> [u8; 4] {
 }
 
 /// Windows' software adapter.
-fn warp() -> IDXGIAdapter1 {
+pub(super) fn warp() -> IDXGIAdapter1 {
     let factory: IDXGIFactory4 =
         unsafe { CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)) }.unwrap();
     unsafe { factory.EnumWarpAdapter() }.unwrap()
@@ -78,7 +78,7 @@ fn committed(
 
 /// A texture of `size` in bytes, in `state`, a render target when
 /// `target`.
-fn texture(
+pub(super) fn texture(
     host: &Host,
     size: (u32, u32),
     state: D3D12_RESOURCE_STATES,
@@ -179,7 +179,7 @@ fn release(mut location: D3D12_TEXTURE_COPY_LOCATION) {
 }
 
 /// An open direct list of `host`, with its allocator.
-fn open_list(host: &Host) -> (ID3D12CommandAllocator, ID3D12GraphicsCommandList) {
+pub(super) fn open_list(host: &Host) -> (ID3D12CommandAllocator, ID3D12GraphicsCommandList) {
     let allocator: ID3D12CommandAllocator = unsafe {
         host.device()
             .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)
@@ -194,7 +194,7 @@ fn open_list(host: &Host) -> (ID3D12CommandAllocator, ID3D12GraphicsCommandList)
 }
 
 /// Closes `list`, runs it on `host` and waits.
-fn run(host: &Host, list: &ID3D12GraphicsCommandList) {
+pub(super) fn run(host: &Host, list: &ID3D12GraphicsCommandList) {
     unsafe { list.Close() }.unwrap();
     host.run_now(&[Some(list.cast().unwrap())]).unwrap();
 }
@@ -244,7 +244,7 @@ fn filled(host: &Host, size: (u32, u32), pixel: fn(u32, u32) -> [u8; 4]) -> ID3D
 }
 
 /// The pixels of `target`, in the present state, row by row.
-fn pixels(host: &Host, target: &ID3D12Resource) -> Vec<Vec<[u8; 4]>> {
+pub(super) fn pixels(host: &Host, target: &ID3D12Resource) -> Vec<Vec<[u8; 4]>> {
     let description = unsafe { target.GetDesc() };
     let (layout, total) = footprint(host, target);
     let readback = buffer(

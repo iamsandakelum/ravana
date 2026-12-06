@@ -10,7 +10,8 @@ use std::mem::ManuallyDrop;
 
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D12::{
-    D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_DESCRIPTOR_HEAP_DESC, D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+    D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+    D3D12_DESCRIPTOR_HEAP_DESC, D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
     D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
     D3D12_GPU_DESCRIPTOR_HANDLE, D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES,
     D3D12_HEAP_TYPE_DEFAULT, D3D12_PLACED_SUBRESOURCE_FOOTPRINT, D3D12_RESOURCE_BARRIER,
@@ -20,15 +21,16 @@ use windows::Win32::Graphics::Direct3D12::{
     D3D12_RESOURCE_DIMENSION_TEXTURE3D, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
     D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
     D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATES,
-    D3D12_RESOURCE_TRANSITION_BARRIER, D3D12_RESOURCE_UAV_BARRIER, D3D12_SUBRESOURCE_FOOTPRINT,
-    D3D12_TEXTURE_COPY_LOCATION, D3D12_TEXTURE_COPY_LOCATION_0,
+    D3D12_RESOURCE_TRANSITION_BARRIER, D3D12_RESOURCE_UAV_BARRIER, D3D12_SHADER_RESOURCE_VIEW_DESC,
+    D3D12_SHADER_RESOURCE_VIEW_DESC_0, D3D12_SRV_DIMENSION_TEXTURE2D, D3D12_SUBRESOURCE_FOOTPRINT,
+    D3D12_TEX2D_SRV, D3D12_TEXTURE_COPY_LOCATION, D3D12_TEXTURE_COPY_LOCATION_0,
     D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
     D3D12_TEXTURE_LAYOUT_UNKNOWN, ID3D12DescriptorHeap, ID3D12Device, ID3D12GraphicsCommandList,
     ID3D12Resource,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
-    DXGI_FORMAT, DXGI_FORMAT_R11G11B10_FLOAT, DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R32_UINT,
-    DXGI_SAMPLE_DESC,
+    DXGI_FORMAT, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R11G11B10_FLOAT, DXGI_FORMAT_R32_FLOAT,
+    DXGI_FORMAT_R32_UINT, DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter1, IDXGIFactory4,
@@ -208,13 +210,34 @@ impl Views {
             unsafe { device.CreateDescriptorHeap::<ID3D12DescriptorHeap>(&raw const description) }
                 .unwrap()
         };
-        Self {
+        let views = Self {
             seen: heap(D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE),
             plain: heap(D3D12_DESCRIPTOR_HEAP_FLAG_NONE),
             step: unsafe {
                 device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
             },
+        };
+        let null = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Texture2D: D3D12_TEX2D_SRV {
+                    MostDetailedMip: 0,
+                    MipLevels: 1,
+                    PlaneSlice: 0,
+                    ResourceMinLODClamp: 0.0,
+                },
+            },
+        };
+        unsafe {
+            device.CreateShaderResourceView(
+                None,
+                Some(&raw const null),
+                views.cpu(&views.seen, NULL_VIEW),
+            );
         }
+        views
     }
 
     /// The processor handle of view `at` of `heap`.
@@ -375,6 +398,10 @@ const EMITTED: u32 = 2;
 /// The view of the image a test's program wrote.
 const IMAGE: u32 = 3;
 
+/// The slot of the null 2D shader view, which stands for the depth after a
+/// program the passes read no depth for.
+const NULL_VIEW: u32 = 7;
+
 impl Room {
     /// The room on `host`.
     fn new(host: &Host) -> Self {
@@ -411,7 +438,7 @@ impl Room {
         unsafe { list.ResourceBarrier(&barriers) };
         let kept = Targets {
             image: self.views.gpu(EMITTED),
-            depth: self.views.gpu(EMITTED),
+            depth: self.views.gpu(NULL_VIEW),
             size: HALF,
             layers: 1,
             depth_size: HALF,
@@ -562,7 +589,7 @@ fn caps_the_haze() {
         room.follow(&pc, Program::Diffuse, &lifted, &settings);
         let capped = Targets {
             image: room.views.gpu(IMAGE + 1),
-            depth: room.views.gpu(IMAGE + 1),
+            depth: room.views.gpu(NULL_VIEW),
             size: volume,
             layers: u32::from(slices),
             depth_size: volume,

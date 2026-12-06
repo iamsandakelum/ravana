@@ -351,6 +351,16 @@ impl Pool {
 /// The card's pool.
 static CARD: Mutex<Pool> = Mutex::new(Pool::new(0));
 
+/// The bytes of the card pool's blocks no texture holds, lying free or
+/// resting, at the last sweep that held the pool.
+static CARD_FREE: AtomicU64 = AtomicU64::new(0);
+
+/// The bytes of the card pool's blocks no texture holds at the last sweep
+/// that held the pool, for Ravana's panels.
+pub fn card_free() -> u64 {
+    CARD_FREE.load(Ordering::Relaxed)
+}
+
 /// Whether the PC's pool may make another block with `blocks` made, the PC
 /// `short` of memory or not and upload buffers `refused` or not: under its
 /// most blocks, the PC not short and no upload buffer refused.
@@ -694,8 +704,8 @@ pub fn texture_pc(
 /// Sets the empty blocks each pool keeps from the card's `use` and
 /// `budget`, when read, and whether the PC is `short` of memory, and frees
 /// the rested pieces and lets go of the empty blocks past those kept, as a
-/// sweep does once a second; a pool another thread holds is left for the
-/// next.
+/// sweep does once a second, noting what lies free in the card's blocks; a
+/// pool another thread holds is left for the next.
 pub fn sweep(card: Option<(u64, u64)>, short: bool) {
     let (kept, pc_kept) = kept_for(card, short, super::room::critical());
     SPARES.store(kept, Ordering::Relaxed);
@@ -703,6 +713,8 @@ pub fn sweep(card: Option<(u64, u64)>, short: bool) {
     let now = now_ms();
     if let Ok(mut pool) = CARD.try_lock() {
         pool.reclaim(now, kept, true);
+        let (_, free, _, resting) = pool.figures();
+        CARD_FREE.store(free + resting, Ordering::Relaxed);
     }
     if let Ok(mut pool) = PC.try_lock() {
         pool.reclaim(now, pc_kept, true);

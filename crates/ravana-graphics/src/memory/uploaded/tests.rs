@@ -6,9 +6,9 @@ use std::sync::PoisonError;
 use std::sync::atomic::Ordering;
 
 use super::{
-    Creating, Heap, Leave, Out, TESTED, buffer_released, copy_for, create_ended, created, creating,
-    decide, destination, hear_borrowed_releases, holding, locked, opened, our_write, registering,
-    released, send, take_left, unlocking,
+    CHECK_TESTED, COUNTS, Counted, Creating, Heap, Leave, Out, TESTED, buffer_released, copy_for,
+    create_ended, created, creating, decide, destination, hear_borrowed_releases, holding, locked,
+    opened, our_write, registering, released, send, sweep_from, take_left, unlocking,
 };
 use crate::memory::finals::{Buffer, Lock};
 
@@ -224,4 +224,47 @@ fn read_back(
     let length = usize::try_from(bytes).unwrap();
     unsafe { std::slice::from_raw_parts(std::ptr::with_exposed_provenance::<u8>(back.cpu), length) }
         .to_vec()
+}
+
+/// With the check: an object's bytes digested at its registration are
+/// swept again; unchanged they count nothing, changed with no lock or
+/// upload between they count once as a write outside the locks and are
+/// known from then on, and a write under an open lock is not judged, its
+/// close before the first use digesting the bytes again.
+#[test]
+fn the_sweep_finds_writes_with_no_event() {
+    TESTED.store(true, Ordering::Relaxed);
+    CHECK_TESTED.store(true, Ordering::Relaxed);
+    let size = 64 << 10;
+    let placement = ravana_sys::vm::Placement {
+        lowest: 0x1F_0000_0000,
+        highest: (1 << 37) - 1,
+        alignment: 64 << 10,
+        top_down: false,
+    };
+    let Ok(memory) = ravana_sys::vm::allocate(None, size, 0x3000, 0x04, placement) else {
+        return;
+    };
+    ravana_watch::notices::reserved(memory, size, COMBINED);
+    assert!(ravana_sys::safe::write(memory, &vec![0x21; size]));
+    let made = buffer(memory, 0x1000);
+    assert!(make(asked(8, false, false), made, true));
+    let unseen = || COUNTS[Counted::ChangedUnseen as usize].load(Ordering::Relaxed);
+    let before = unseen();
+    let _ = sweep_from(memory);
+    assert_eq!(unseen(), before);
+    assert!(ravana_sys::safe::write(memory + 0x40, &[0x22; 0x10]));
+    let _ = sweep_from(memory);
+    let found = unseen();
+    assert!(found > before);
+    let _ = sweep_from(memory);
+    assert_eq!(unseen(), found);
+    assert!(locked(&lock(made, 2)));
+    assert!(ravana_sys::safe::write(memory + 0x80, &[0x23; 0x10]));
+    let _ = sweep_from(memory);
+    assert!(unlocking(&lock(made, 2)));
+    let _ = sweep_from(memory);
+    assert_eq!(unseen(), found);
+    released(memory);
+    let _ = unsafe { ravana_sys::vm::free(memory, 0, 0x8000) };
 }

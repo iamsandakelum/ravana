@@ -256,6 +256,12 @@ pub fn on() -> bool {
     wanted() && crate::rays::dxr_1_1().is_some()
 }
 
+/// The card memory the buffers of host structures take, read without
+/// their lock, for Ravana's panels.
+pub fn card_bytes() -> u64 {
+    slabs::bytes()
+}
+
 /// Notes the block of structure memory of `size` bytes the title was given
 /// at `memory`.
 pub fn block_made(memory: u64, size: u64) {

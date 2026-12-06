@@ -11,6 +11,7 @@ pub mod address;
 pub mod arena;
 pub mod back;
 pub mod card;
+pub mod census;
 pub mod compare;
 pub mod copy;
 pub mod copy_queue;

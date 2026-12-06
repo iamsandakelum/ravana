@@ -382,7 +382,8 @@ pub fn asked(lists: &[&HostList]) -> Vec<(usize, usize)> {
     pending
         .spans
         .iter()
-        .filter_map(|(_, from, to)| {
+        .filter_map(|(copy, from, to)| {
+            memory::census::count(copy.class(), memory::census::Work::Asked, 1);
             Some((usize::try_from(*from).ok()?, usize::try_from(*to).ok()?))
         })
         .collect()
@@ -396,6 +397,7 @@ pub fn guarded(lists: &[&HostList]) -> Vec<(usize, usize)> {
         .flat_map(|list| list.steps())
         .filter_map(|step| match step {
             Step::Refresh { copy, from, to } if copy.on_views() => {
+                memory::census::count(copy.class(), memory::census::Work::Guarded, 1);
                 Some((usize::try_from(*from).ok()?, usize::try_from(*to).ok()?))
             }
             _ => None,
