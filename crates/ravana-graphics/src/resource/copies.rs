@@ -165,6 +165,10 @@ pub struct PcTexture {
     /// Whether it holds a token's levels, which no title memory stands
     /// behind: never asked, digested, uploaded from title memory or swept.
     card_held: bool,
+    /// Whether it was taken out of its texture's slot: a copy made in its
+    /// place for other levels, taken out unfilled for coarser levels, or
+    /// let go; a view kept of it stands no longer.
+    taken_out: AtomicBool,
 }
 
 /// How long a copy counts as made a moment ago, for the stand-ins of the
@@ -337,6 +341,18 @@ impl PcTexture {
     /// Whether it was made within the last second.
     pub fn fresh(&self) -> bool {
         self.made.elapsed() < FRESH
+    }
+
+    /// Whether it was taken out of its texture's slot, as
+    /// [`PcTexture::take_out`] notes.
+    pub fn is_taken_out(&self) -> bool {
+        self.taken_out.load(Ordering::Acquire)
+    }
+
+    /// Notes it taken out of its texture's slot: a copy made in its place
+    /// for other levels, taken out unfilled for coarser levels, or let go.
+    pub(crate) fn take_out(&self) {
+        self.taken_out.store(true, Ordering::Release);
     }
 
     /// The level the next copy of its texture starts at, a read having
@@ -692,6 +708,7 @@ pub unsafe fn let_go(resource: usize, copy: Arc<PcTexture>) -> bool {
     let taken = slot.take();
     side.wanted.store(u32::MAX, Ordering::Release);
     drop(slot);
+    copy.take_out();
     super::release::elsewhere((taken, copy));
     true
 }
@@ -786,6 +803,7 @@ pub unsafe fn copy_of(resource: usize, ask: Ask) -> Option<Copies> {
             coarse_for_room: coarse,
             made: Instant::now(),
             card_held: false,
+            taken_out: AtomicBool::new(false),
         };
         let made = MADE.fetch_add(1, Ordering::Relaxed) + 1;
         if made.is_power_of_two() {
@@ -825,7 +843,11 @@ fn coarsened(slot: &mut Option<Copies>, side: &PcSide) -> Option<Copies> {
         side.grown.store(true, Ordering::Release);
     }
     COARSENED.fetch_add(1, Ordering::Relaxed);
-    slot.take()
+    let taken = slot.take();
+    if let Some((copy, _)) = taken.as_ref() {
+        copy.take_out();
+    }
+    taken
 }
 
 /// Copies taken out unfilled for coarser ones since the start.
@@ -1151,6 +1173,7 @@ pub unsafe fn want_level(resource: usize, first: u32) -> Option<Arc<PcTexture>> 
         shrunk(state, side, copy, needed)?
     };
     let (old, _) = slot.take()?;
+    old.take_out();
     side.wanted.store(first, Ordering::Release);
     side.grown.store(true, Ordering::Release);
     *side.replaced.lock().unwrap_or_else(PoisonError::into_inner) = Some(Arc::clone(&old));
@@ -1512,6 +1535,7 @@ fn twin_of(host: &Host, description: &ResourceDescription, format: u32) -> Optio
         coarse_for_room: false,
         made: Instant::now(),
         card_held: false,
+        taken_out: AtomicBool::new(false),
     }))
 }
 
@@ -1569,6 +1593,7 @@ pub fn card_levels(
         stuck_told: AtomicBool::new(true),
         coarse_for_room: false,
         card_held: true,
+        taken_out: AtomicBool::new(false),
     }))
 }
 

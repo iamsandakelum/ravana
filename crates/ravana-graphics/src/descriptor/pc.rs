@@ -2456,7 +2456,7 @@ mod tests {
     use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM;
     use windows::core::Interface;
 
-    use super::{make_heap, make_view, null_slot, shard, staging_slot};
+    use super::{Held, make_heap, make_view, null_slot, shard, staging_slot};
     use crate::descriptor::VIEWS;
     use crate::descriptor::view::TitleView;
     use crate::object::S_OK;
@@ -2538,9 +2538,10 @@ mod tests {
     /// On the card: a buffer's and a texture's views kept per record are
     /// the views made from their records, byte for byte, the kept one
     /// given at the second asking with what it shows; a record let go, or
-    /// a view of a texture's copy that gives way, is made again. The keys
-    /// are of a generation no record of the suite reaches, so the records
-    /// other tests let go meanwhile take none of them.
+    /// a view of a texture's copy that gives way, is made again, and so is
+    /// a view of a copy taken out of its texture's slot. The keys are of a
+    /// generation no record of the suite reaches, so the records other
+    /// tests let go meanwhile take none of them.
     #[test]
     fn kept_views_are_the_views_made() {
         let _turn = crate::tests::host::CARD
@@ -2610,6 +2611,13 @@ mod tests {
                 first.as_ref().map(|shows| shows.held.is_some()),
                 second.as_ref().map(|shows| shows.held.is_some())
             );
+            if let Some(Held::Texture(copy)) = second.as_ref().and_then(|shows| shows.held.as_ref())
+            {
+                copy.take_out();
+                let past = crate::descriptor::kept::make(host, staging, key, |_| None);
+                assert!(past.is_none(), "{view:?} kept past its copy's taking out");
+                continue;
+            }
             crate::descriptor::kept::forget(key);
             assert!(crate::descriptor::kept::make(host, staging, key, |_| None).is_none());
         }
