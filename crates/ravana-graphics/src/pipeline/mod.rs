@@ -30,6 +30,7 @@ pub mod record;
 pub mod replace;
 pub mod root;
 pub mod samplers;
+pub mod shipped;
 pub mod state;
 pub mod translation;
 pub mod warm;

@@ -10,10 +10,20 @@
 //! the book's records, one after another, and tells of each on its output.
 //! A process that crashes or stops answering costs only the record it was
 //! at, which is set aside until the translator, the driver, the card or the
-//! game changes.
+//! game changes. With `RAVANA_WARM_SHIPPED=1` the pipelines the game ships
+//! are built too, with no earlier run, from books a process of the image
+//! writes of the game's files, see [`shipped`]: every compute pipeline of
+//! its shader archive and executable, and the graphics pipelines of its
+//! pipeline pack, before play only those earlier play asked for. Last,
+//! every pipeline built and not yet in the pipeline library goes into it,
+//! see [`keep`].
+
+mod keep;
+mod shipped;
 
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::fmt::Write as _;
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead as _, BufReader, Write as _};
 use std::os::windows::process::CommandExt as _;
@@ -60,6 +70,17 @@ const EMPTY: &str = "the book is empty";
 
 /// The name of the warm's stage that translates the shaders.
 pub(crate) const SHADERS: &str = "shaders";
+
+/// The name of the warm's stage that builds the game's compute pipelines.
+pub(crate) const COMPUTE: &str = "compute";
+
+/// The name of the warm's stage that builds the graphics pipelines of the
+/// game's pipeline pack.
+pub(crate) const GRAPHICS: &str = "graphics";
+
+/// The name of the warm's stage that keeps what was built in the pipeline
+/// library.
+pub(crate) const LIBRARY: &str = "library";
 
 /// The name of the warm's stage that records the book by starting the
 /// game, when the book is empty.
@@ -110,6 +131,57 @@ const STAGES: [Spec; 4] = [
         waits: "after the book",
     },
 ];
+
+/// The stage keeping what was built in the pipeline library, last when
+/// the warm keeps it.
+const LIBRARY_STAGE: Spec = Spec {
+    name: LIBRARY,
+    unit: Unit::Items,
+    did: "kept",
+    waits: "after the pipelines",
+};
+
+/// The warm's stages, with the stages of the books the game's files give,
+/// `shipped`, after the shaders', and the library's last when `kept`.
+fn stages(shipped: &[Spec], kept: bool) -> Vec<Spec> {
+    let mut stages = STAGES.to_vec();
+    for (place, &stage) in (1..).zip(shipped) {
+        stages.insert(place, stage);
+    }
+    if kept {
+        stages.push(LIBRARY_STAGE);
+    }
+    stages
+}
+
+/// Where the warm's stages stand on its panel, past the shaders' first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Places {
+    /// The books the game's files give, whose stages follow the shaders',
+    /// the first of them at 1.
+    shipped: usize,
+    /// The book recorded.
+    record: usize,
+    /// The book read.
+    book: usize,
+    /// The book's pipelines built.
+    pipelines: usize,
+    /// What was built kept in the library, when the warm keeps it.
+    library: Option<usize>,
+}
+
+impl Places {
+    /// The places of [`stages`] of `shipped` books and `kept`.
+    const fn of(shipped: usize, kept: bool) -> Self {
+        Self {
+            shipped,
+            record: 1 + shipped,
+            book: 2 + shipped,
+            pipelines: 3 + shipped,
+            library: if kept { Some(4 + shipped) } else { None },
+        }
+    }
+}
 
 /// Records a process builds before another takes its place, so that the
 /// compiler's memory goes with it now and then.
@@ -211,8 +283,11 @@ pub(crate) struct Options {
     /// Builds every record of the book, not only those earlier play asked
     /// for.
     pub(crate) all: bool,
-    /// Records an empty book by starting the game, as `ravana warm` does;
-    /// a warm before play does not, as the game is about to start anyway.
+    /// Records an empty book by starting the game, and builds every
+    /// pipeline of the books the game's files give, as `ravana warm` does;
+    /// a warm before play does neither, as the game is about to start
+    /// anyway: of the game's pipeline pack it builds only those earlier
+    /// play asked for, so a start never waits for all.
     pub(crate) record: bool,
 }
 
@@ -238,6 +313,9 @@ struct Outcome {
     /// The physical memory builds took at their most, in whole MiB rounded
     /// down, sorted; a share is told as under the MiB above its value.
     memory: Vec<u32>,
+    /// What became of the books the game's files give, when the warm
+    /// builds them.
+    shipped: Vec<shipped::Built>,
 }
 
 impl Outcome {
@@ -260,10 +338,18 @@ impl Outcome {
         } else {
             self.nothing_row()
         };
-        std::iter::once(first)
+        self.shipped_rows()
+            .into_iter()
+            .chain(std::iter::once(first))
             .chain(self.aside_row())
             .chain(self.memory_row())
             .collect()
+    }
+
+    /// The rows of the books the game's files give, when the warm builds
+    /// them.
+    fn shipped_rows(&self) -> Vec<Row> {
+        self.shipped.iter().map(shipped::Built::row).collect()
     }
 
     /// The panel's ending after a warm ran: what it did and what the next
@@ -273,12 +359,8 @@ impl Outcome {
         if self.started {
             Ending::new(self.rows()).hint(NEXT)
         } else {
-            Ending::new(vec![Row::status(
-                Mark::Info,
-                "ready",
-                vec![quiet(EMPTY_BOOK)],
-            )])
-            .hint(PLAY_FIRST)
+            let empty = Row::status(Mark::Info, "ready", vec![quiet(EMPTY_BOOK)]);
+            Ending::new(self.shipped_rows().into_iter().chain([empty]).collect()).hint(PLAY_FIRST)
         }
     }
 
@@ -629,6 +711,9 @@ struct Shared<'a> {
     config: &'a Config,
     /// The pipelines folder holding the book.
     folder: &'a Path,
+    /// The book the game's files give that is built, by its folder's name
+    /// under the pipelines folder; none for the book of created pipelines.
+    book: Option<&'static str>,
     /// Runs of records not yet given to a process, in the order to build
     /// them.
     queue: Mutex<VecDeque<Vec<usize>>>,
@@ -763,6 +848,7 @@ impl Shared<'_> {
             set_aside: self.set_aside.load(Ordering::Relaxed),
             earlier,
             memory,
+            shipped: Vec::new(),
         }
     }
 
@@ -848,28 +934,43 @@ fn warm(config: &Config, game: &Prepared, options: Options, shows: Shows<'_>) ->
     let total = book_records(&folder.join(BOOK_PIPELINES)).unwrap_or(0);
     let built = (0..total).all(|record| done.contains(&record) || bad.contains(&record));
     let records = total == 0 && options.record;
-    if built && !records && crate::shaders::all_kept(&config.cache_dir(), gpu.as_ref()) {
+    let shipped = plans(&folder, (game, &archive), (&translator, &card), options);
+    let asked = Order::read(&folder).asked;
+    let kept = keep::wanted();
+    let books = kept_books(&fingerprint, &marks, &shipped);
+    if built
+        && !records
+        && shipped.iter().all(|plan| {
+            plan.current && pending_of(plan, scope_of(plan, options, &asked)).is_empty()
+        })
+        && (!kept || keep::unkept(&folder, &books).is_empty())
+        && crate::shaders::all_kept(&config.cache_dir(), gpu.as_ref())
+    {
         let outcome = Outcome {
             total: total as u64,
             before: (0..total).filter(|record| done.contains(record)).count() as u64,
             earlier: (0..total)
                 .filter(|record| !done.contains(record) && bad.contains(record))
                 .count() as u64,
+            shipped: shipped.iter().map(shipped::Plan::found).collect(),
             ..Outcome::default()
         };
         return Ok(Warmed::Nothing(outcome, face));
     }
+    let places = Places::of(shipped.len(), kept);
+    let specs: Vec<Spec> = shipped.iter().map(|plan| plan.source.stage).collect();
+    let stages = stages(&specs, kept);
     let (console, alone) = match &shows {
         Shows::Panel { surface, alone } => (matches!(surface, Surface::Console { .. }), *alone),
         Shows::Watched(_) => (false, false),
     };
     let progress = match shows {
         Shows::Panel { surface, .. } => {
-            Progress::start(WORDS, &face.context, face.header(), &STAGES, 2, surface)
+            Progress::start(WORDS, &face.context, face.header(), &stages, 2, surface)
         }
         Shows::Watched(hand) => {
             let (progress, watch) =
-                Progress::silent(WORDS, &face.context, face.header(), &STAGES, 2);
+                Progress::silent(WORDS, &face.context, face.header(), &stages, 2);
             hand(watch);
             progress
         }
@@ -889,6 +990,9 @@ fn warm(config: &Config, game: &Prepared, options: Options, shows: Shows<'_>) ->
         bad,
         jobs,
         options,
+        shipped,
+        asked,
+        places,
     };
     match work.build(&progress, &lines) {
         Ok(outcome) => {
@@ -934,6 +1038,12 @@ struct Work<'a> {
     jobs: usize,
     /// What was asked.
     options: Options,
+    /// The books the game's files give, when the warm builds them.
+    shipped: Vec<shipped::Plan>,
+    /// The keys of the pipelines earlier play asked for, in hex.
+    asked: HashSet<String>,
+    /// Where its stages stand on its panel.
+    places: Places,
 }
 
 impl Work<'_> {
@@ -948,21 +1058,52 @@ impl Work<'_> {
     /// written, or the image cannot build pipelines.
     fn build(&self, progress: &Progress, lines: &[Arc<Line>; 2]) -> Result<Outcome> {
         crate::shaders::keep_all(&self.archive, &self.config.cache_dir(), &progress.stage(0))?;
-        let recorded = progress.stage(1);
+        let mut shipped = Vec::new();
+        for (place, plan) in (1..).zip(&self.shipped) {
+            shipped.extend(self.ship(plan, &progress.stage(place), progress, lines)?);
+        }
+        let mut outcome = self.book(progress, lines)?;
+        outcome.shipped = shipped;
+        if let Some(place) = self.places.library {
+            let books = kept_books(&self.fingerprint, &self.marks, &self.shipped);
+            let pipelines = keep::unkept(&self.folder, &books);
+            let group =
+                ravana_sys::process::Group::new().context("grouping the build processes")?;
+            keep::keep(
+                &self.folder,
+                (&books, &pipelines),
+                &progress.stage(place),
+                |request| start_request(self.game, self.config, &group, request),
+            )?;
+        }
+        Ok(outcome)
+    }
+
+    /// Records the book when it is empty and the warm records it, reads it,
+    /// and builds its records on `progress`, keeping its `lines` up to date
+    /// while the workers build; what it did. An empty book builds nothing,
+    /// and no builder starts, as a builder has no book to read.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the game cannot be started to record the book,
+    /// a mark cannot be written, or the image cannot build pipelines.
+    fn book(&self, progress: &Progress, lines: &[Arc<Line>; 2]) -> Result<Outcome> {
+        let recorded = progress.stage(self.places.record);
         let known = book_records(&self.folder.join(BOOK_PIPELINES)).unwrap_or(0);
         if known == 0 && self.options.record {
             record_book(self.config, self.game, &self.folder, &recorded)?;
         } else {
             recorded.kept(known as u64);
         }
-        let reading = progress.stage(2);
+        let reading = progress.stage(self.places.book);
         let bytes = book_bytes(&self.folder);
         reading.begin(bytes);
         let total = book_records(&self.folder.join(BOOK_PIPELINES)).unwrap_or(0);
         reading.reach(bytes);
         reading.finish();
         if total == 0 {
-            progress.stage(3).short(EMPTY);
+            progress.stage(self.places.pipelines).short(EMPTY);
             return Ok(Outcome::default());
         }
         let pending: Vec<usize> = (0..total)
@@ -978,39 +1119,16 @@ impl Work<'_> {
         } else {
             0
         };
-        let stage = progress.stage(3);
+        let stage = progress.stage(self.places.pipelines);
         stage.tell_tenths();
         stage.begin(total as u64);
         stage.reach((total - pending.len()) as u64);
-        let (marks, bad) = &self.marks;
-        let shared = Shared {
-            game: self.game,
-            config: self.config,
-            folder: &self.folder,
-            queue: Mutex::new(VecDeque::new()),
-            slots: Mutex::new(vec![Slot::Idle; self.jobs]),
-            running: AtomicUsize::new(0),
-            built: AtomicU64::new(0),
-            refused: AtomicU64::new(0),
-            set_aside: AtomicU64::new(0),
-            left: AtomicU64::new(pending.len() as u64),
-            memory: Mutex::new(Vec::new()),
-            fingerprint: self.fingerprint.clone(),
-            marks: Mutex::new(append(marks, self.options.again)?),
-            bad: Mutex::new(append(bad, self.options.again)?),
-            slow: Mutex::new(append(&self.folder.join(SLOW_FILE), false)?),
-            keys: OnceLock::new(),
-            heavy: OnceLock::new(),
-            reserved: AtomicU64::new(0),
-            stage: Arc::clone(&stage),
-            panel: progress,
-            group: ravana_sys::process::Group::new().context("grouping the build processes")?,
-            fruitless: AtomicUsize::new(0),
-            failed: Mutex::new(None),
-            handed: AtomicUsize::new(0),
-            most: self.options.most.unwrap_or(usize::MAX),
-            until: self.options.limit.map(|limit| Instant::now() + limit),
-        };
+        let shared = self.shared(
+            progress,
+            &stage,
+            (None, &self.fingerprint, &self.marks),
+            pending.len(),
+        )?;
         let keys = greet(&shared, total)?;
         let shown = line_up(&shared, pending, &keys, (before, total), self.options.all);
         run_workers(&shared, lines, self.jobs);
@@ -1028,6 +1146,137 @@ impl Work<'_> {
             stage.finish();
         }
         Ok(outcome)
+    }
+
+    /// What the workers of a book share, shown on `stage` of `progress`: a
+    /// book the game's files give by its folder's name, or the book of
+    /// created pipelines, its records' marks for `fingerprint` going in the
+    /// `marks` files, with `left` records to build.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when a marks file cannot be opened or the
+    /// processes cannot be grouped.
+    fn shared<'s>(
+        &'s self,
+        progress: &'s Progress,
+        stage: &Arc<Stage>,
+        (book, fingerprint, marks): (Option<&'static str>, &str, &(PathBuf, PathBuf)),
+        left: usize,
+    ) -> Result<Shared<'s>> {
+        let (done, bad) = marks;
+        Ok(Shared {
+            game: self.game,
+            config: self.config,
+            folder: &self.folder,
+            book,
+            queue: Mutex::new(VecDeque::new()),
+            slots: Mutex::new(vec![Slot::Idle; self.jobs]),
+            running: AtomicUsize::new(0),
+            built: AtomicU64::new(0),
+            refused: AtomicU64::new(0),
+            set_aside: AtomicU64::new(0),
+            left: AtomicU64::new(left as u64),
+            memory: Mutex::new(Vec::new()),
+            fingerprint: fingerprint.to_owned(),
+            marks: Mutex::new(append(done, self.options.again)?),
+            bad: Mutex::new(append(bad, self.options.again)?),
+            slow: Mutex::new(append(&self.folder.join(SLOW_FILE), false)?),
+            keys: OnceLock::new(),
+            heavy: OnceLock::new(),
+            reserved: AtomicU64::new(0),
+            stage: Arc::clone(stage),
+            panel: progress,
+            group: ravana_sys::process::Group::new().context("grouping the build processes")?,
+            fruitless: AtomicUsize::new(0),
+            failed: Mutex::new(None),
+            handed: AtomicUsize::new(0),
+            most: self.options.most.unwrap_or(usize::MAX),
+            until: self.options.limit.map(|limit| Instant::now() + limit),
+        })
+    }
+
+    /// Has the image write the book the game's files give, `plan`, when
+    /// the game's files changed since it was written, then builds its
+    /// records not built or set aside before, every one, or before play
+    /// only those of a book built so that earlier play asked for, on
+    /// `stage` of `progress`, keeping its `lines` up to date while the
+    /// workers build; what became of them, none when the book could not be
+    /// written, which the stage says.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when a mark cannot be written or the image cannot
+    /// build pipelines.
+    fn ship(
+        &self,
+        plan: &shipped::Plan,
+        stage: &Arc<Stage>,
+        progress: &Progress,
+        lines: &[Arc<Line>; 2],
+    ) -> Result<Option<shipped::Built>> {
+        if !plan.current {
+            stage.open();
+            stage.begin(0);
+            let group =
+                ravana_sys::process::Group::new().context("grouping the build processes")?;
+            if let Err(why) =
+                plan.write(|request| start_request(self.game, self.config, &group, request))
+            {
+                stage.close();
+                stage.short(&format!("not written: {why}"));
+                return Ok(None);
+            }
+            plan.mark_written()?;
+            stage.close();
+        }
+        let total = plan.total();
+        let scope = scope_of(plan, self.options, &self.asked);
+        let pending = pending_of(plan, scope);
+        let (done, bad) = (&plan.done, &plan.bad);
+        let before = (0..total).filter(|record| done.contains(record)).count() as u64;
+        let earlier = (0..total)
+            .filter(|record| !done.contains(record) && bad.contains(record))
+            .count() as u64;
+        let built = shipped::Built {
+            label: plan.source.stage.name,
+            ready: before,
+            total: total as u64,
+            set_aside: earlier,
+        };
+        stage.tell_tenths();
+        stage.begin(before + earlier + pending.len() as u64);
+        stage.reach(before + earlier);
+        if pending.is_empty() {
+            stage.finish();
+            return Ok(Some(built));
+        }
+        let shared = self.shared(
+            progress,
+            stage,
+            (Some(plan.source.folder), &plan.fingerprint, &plan.marks),
+            pending.len(),
+        )?;
+        let keys = greet(&shared, total)?;
+        let shown = line_up(&shared, pending, &keys, (before, total), true);
+        run_workers(&shared, lines, self.jobs);
+        if let Some(why) = lock(&shared.failed).take() {
+            bail!(why);
+        }
+        let outcome = shared.outcome(shown, before, earlier);
+        if outcome.set_aside > 0 {
+            stage.short(&format!(
+                "{} set aside",
+                progress::grouped(outcome.set_aside)
+            ));
+        } else {
+            stage.finish();
+        }
+        Ok(Some(shipped::Built {
+            ready: outcome.ready(),
+            set_aside: outcome.set_aside + earlier,
+            ..built
+        }))
     }
 }
 
@@ -1183,12 +1432,43 @@ fn book_records(path: &Path) -> Option<usize> {
     Some(records)
 }
 
+/// The key of each whole record of the book's pipelines file at `path`,
+/// in hex, in order, up to a torn last one; none when it cannot be read.
+fn book_keys(path: &Path) -> Option<Vec<String>> {
+    let bytes = std::fs::read(path).ok()?;
+    let mut keys = Vec::new();
+    let mut at = 0_usize;
+    while let Some(head) = bytes.get(at..at + 4) {
+        let length = u32::from_le_bytes([head[0], head[1], head[2], head[3]]);
+        let end = usize::try_from(length)
+            .ok()
+            .and_then(|length| (at + 4).checked_add(length))?;
+        let Some(entry) = bytes.get(at + 4..end) else {
+            break;
+        };
+        let key = entry.get(..16).unwrap_or_default();
+        keys.push(key.iter().fold(String::new(), |mut text, byte| {
+            let _ = write!(text, "{byte:02x}");
+            text
+        }));
+        at = end;
+    }
+    Some(keys)
+}
+
 /// Where a warm of the book in `folder` says its records come from, for
 /// its fingerprint: the book and, while the runtime makes its static
 /// samplers in one order, `ordered`, their list as it stands, as a
 /// pipeline the driver keeps holds its samplers' places in that order.
 fn book_source(folder: &Path, ordered: bool) -> String {
-    let mut source = String::from("book");
+    samplers_source("book", folder, ordered)
+}
+
+/// Where records come from for a warm's fingerprint, `start`, and, while
+/// the runtime makes its static samplers in one order, `ordered`, their
+/// list in the pipelines folder `folder` as it stands.
+fn samplers_source(start: &str, folder: &Path, ordered: bool) -> String {
+    let mut source = String::from(start);
     if ordered {
         source.push_str("\nstatic samplers in one order\n");
         source.push_str(&std::fs::read_to_string(folder.join(BOOK_SAMPLERS)).unwrap_or_default());
@@ -1416,18 +1696,113 @@ fn start(shared: &Shared<'_>, records: &[usize]) -> Result<Child> {
             .collect::<Vec<_>>()
             .join(",")
     };
-    let mut command = Command::new(&shared.game.image);
-    match &shared.config.source {
+    let request = match shared.book {
+        Some(book) => format!("{book}:{request}"),
+        None => request,
+    };
+    start_request(shared.game, shared.config, &shared.group, &request)
+}
+
+/// The books the game's files give under the runtime's pipelines folder
+/// `folder` for `game`, whose shader archive is at `archive`, built on
+/// `card` by the translator of fingerprint `translator`, as `options` ask;
+/// none without `RAVANA_WARM_SHIPPED=1`.
+fn plans(
+    folder: &Path,
+    (game, archive): (&Prepared, &Path),
+    (translator, card): (&str, &Card),
+    options: Options,
+) -> Vec<shipped::Plan> {
+    if !shipped::wanted() {
+        return Vec::new();
+    }
+    shipped::SOURCES
+        .iter()
+        .map(|&source| {
+            shipped::Plan::of(
+                (source, folder),
+                (game, archive),
+                (translator, card),
+                (SAMPLER_ORDER.on(), options.again),
+            )
+        })
+        .collect()
+}
+
+/// The books whose built pipelines the warm keeps in the library: the book
+/// of created pipelines, whose marks for `fingerprint` go in the first of
+/// `marks`, and the books the game's files give, `shipped`, that the warm
+/// builds.
+fn kept_books(
+    fingerprint: &str,
+    marks: &(PathBuf, PathBuf),
+    shipped: &[shipped::Plan],
+) -> Vec<keep::Book> {
+    let own = keep::Book {
+        name: keep::OWN_BOOK,
+        fingerprint: fingerprint.to_owned(),
+        marks: marks.0.clone(),
+    };
+    std::iter::once(own)
+        .chain(shipped.iter().map(|plan| keep::Book {
+            name: plan.source.folder,
+            fingerprint: plan.fingerprint.clone(),
+            marks: plan.marks.0.clone(),
+        }))
+        .collect()
+}
+
+/// The keys of the pipelines `plan`'s book is built for: those earlier
+/// play asked for, `asked`, before play for a book built so, as `options`
+/// say of it; none, every one, otherwise.
+fn scope_of<'a>(
+    plan: &shipped::Plan,
+    options: Options,
+    asked: &'a HashSet<String>,
+) -> Option<&'a HashSet<String>> {
+    (plan.source.asked_before_play && !options.record && !options.all).then_some(asked)
+}
+
+/// The records of `plan`'s book not built or set aside before, in order,
+/// only those whose keys `scope` holds when it is given.
+fn pending_of(plan: &shipped::Plan, scope: Option<&HashSet<String>>) -> Vec<usize> {
+    let total = plan.total();
+    let keys = scope.map(|_| book_keys(&plan.folder.join(BOOK_PIPELINES)).unwrap_or_default());
+    (0..total)
+        .filter(|record| !plan.done.contains(record) && !plan.bad.contains(record))
+        .filter(|&record| match (scope, &keys) {
+            (Some(scope), Some(keys)) => keys.get(record).is_some_and(|key| scope.contains(key)),
+            _ => true,
+        })
+        .collect()
+}
+
+/// A process of `game`'s image asked `request`, told where Ravana's home,
+/// its settings file in `config` and the game are, and given the
+/// `[graphics]` settings' variables, [`warm_environment`], where Ravana's
+/// own environment does not set them, in `group`.
+///
+/// # Errors
+///
+/// Returns an error when it cannot be started.
+fn start_request(
+    game: &Prepared,
+    config: &Config,
+    group: &ravana_sys::process::Group,
+    request: &str,
+) -> Result<Child> {
+    let mut command = Command::new(&game.image);
+    match &config.source {
         Some(source) => command.env("RAVANA_CONFIG", source),
         None => command.env_remove("RAVANA_CONFIG"),
     };
     let child = command
-        .current_dir(&shared.game.game_dir)
+        .current_dir(&game.game_dir)
         .env("RAVANA_WARM", request)
-        .env("RAVANA_HOME", &shared.config.home)
-        .env("RAVANA_GAME_DIR", &shared.game.game_dir)
-        .env("RAVANA_CONSOLE", shared.config.console.key())
-        .envs(warm_environment(shared.config, |variable| {
+        .env("RAVANA_HOME", &config.home)
+        .env("RAVANA_GAME_DIR", &game.game_dir)
+        .env("RAVANA_CONSOLE", config.console.key())
+        .envs(warm_environment(config, |variable| {
             std::env::var_os(variable).is_some()
         }))
         .env_remove("RAVANA_LOG_FILE")
@@ -1437,8 +1812,8 @@ fn start(shared: &Shared<'_>, records: &[usize]) -> Result<Child> {
         .stderr(Stdio::null())
         .creation_flags(IDLE_PRIORITY_CLASS | CREATE_NO_WINDOW)
         .spawn()
-        .with_context(|| format!("starting {}", shared.game.image.display()))?;
-    let _ = shared.group.add(&child);
+        .with_context(|| format!("starting {}", game.image.display()))?;
+    let _ = group.add(&child);
     Ok(child)
 }
 
@@ -1807,12 +2182,14 @@ pub(crate) mod tests {
     use std::time::Instant;
 
     use ravana_core::panel::{COLOURED, NARROWEST, PLAIN, Piece, visible_width};
+    use ravana_core::progress::Spec;
     use ravana_core::sheet::{Row, Sheet};
 
     use super::{
         BOOK_EARLY, BOOK_PIPELINES, BOOK_SAMPLERS, BOOK_SHADERS, CHUNK, Face, Order, Outcome,
-        SLOW_FILE, Slot, Tally, book_bytes, book_records, book_source, crashed, fits,
-        nothing_sheet, runs, slow_of, tally_rows, warm_environment,
+        Places, SLOW_FILE, Slot, Tally, book_bytes, book_keys, book_records, book_source, crashed,
+        fits, nothing_sheet, runs, samplers_source, shipped, slow_of, stages, tally_rows,
+        warm_environment,
     };
     use crate::guard::WIDEST;
 
@@ -1929,6 +2306,28 @@ pub(crate) mod tests {
         assert_eq!(book_bytes(folder.path()), 45);
     }
 
+    /// Each whole record's key is its entry's first 16 bytes in hex, in
+    /// order, a torn last record left out; a book not there has none.
+    #[test]
+    fn reads_the_books_keys() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join(BOOK_PIPELINES);
+        assert_eq!(book_keys(&path), None);
+        let mut bytes = Vec::new();
+        for byte in [0xAB_u8, 0x01] {
+            bytes.extend(20_u32.to_le_bytes());
+            bytes.extend([byte; 16]);
+            bytes.extend([0; 4]);
+        }
+        bytes.extend(20_u32.to_le_bytes());
+        bytes.extend([0xCD; 10]);
+        std::fs::write(&path, &bytes).unwrap();
+        assert_eq!(
+            book_keys(&path),
+            Some(vec!["ab".repeat(16), "01".repeat(16)])
+        );
+    }
+
     /// A warm of the book holds for the static samplers' list as it stands
     /// while the samplers are made in one order: a sampler more is another
     /// fingerprint; with the order off only the book counts.
@@ -1942,6 +2341,73 @@ pub(crate) mod tests {
         assert_ne!(empty, one);
         assert!(one.ends_with(list));
         assert_eq!(book_source(folder.path(), false), "book");
+        let shipped = samplers_source("shipped 1 abc 10 20", folder.path(), true);
+        assert!(shipped.starts_with("shipped 1 abc 10 20\n"));
+        assert!(shipped.ends_with(list));
+    }
+
+    /// The stages of the books the game's files give come after the
+    /// shaders' when the warm builds them, the compute pipelines' first,
+    /// the others after them, and the library's last when the warm keeps
+    /// what it built there; without them the stages stand as before.
+    #[test]
+    fn the_compute_stage_follows_the_shaders() {
+        let compute = [shipped::COMPUTE.stage];
+        let both = [shipped::COMPUTE.stage, shipped::PACK.stage];
+        let names = |shipped: &[Spec], kept| {
+            stages(shipped, kept)
+                .iter()
+                .map(|stage| stage.name)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            names(&[], false),
+            ["shaders", "record", "book", "pipelines"]
+        );
+        assert_eq!(
+            names(&compute, true),
+            [
+                "shaders",
+                "compute",
+                "record",
+                "book",
+                "pipelines",
+                "library"
+            ]
+        );
+        assert_eq!(
+            names(&both, true),
+            [
+                "shaders",
+                "compute",
+                "graphics",
+                "record",
+                "book",
+                "pipelines",
+                "library"
+            ]
+        );
+        assert_eq!(
+            Places::of(2, true),
+            Places {
+                shipped: 2,
+                record: 3,
+                book: 4,
+                pipelines: 5,
+                library: Some(6),
+            }
+        );
+        assert_eq!(
+            Places::of(0, true),
+            Places {
+                shipped: 0,
+                record: 1,
+                book: 2,
+                pipelines: 3,
+                library: Some(4),
+            }
+        );
+        assert_eq!(Places::of(1, false).library, None);
     }
 
     /// The runtime's early list orders a warm of its book, blank lines left

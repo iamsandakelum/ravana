@@ -11,15 +11,19 @@
 //! sampler's ten words in lowercase hex, unpadded, with single spaces: its
 //! filter, its three address modes, its level of detail bias, its most
 //! anisotropy, its comparison, its border and its finest and coarsest
-//! levels. `RAVANA_SAMPLER_ORDER=0` turns it off.
+//! levels. `RAVANA_SAMPLER_ORDER=0` turns it off. The samplers made as the
+//! device is made hold their lines' places in every process, so a pipeline
+//! all of whose samplers they are may be kept in the pipeline library with
+//! those places in its name, [`primed_places`]; one first met later in a
+//! run holds whatever place came next in that process.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::fs::{File, OpenOptions};
 use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
 use std::os::windows::fs::OpenOptionsExt as _;
 use std::path::Path;
-use std::sync::{Mutex, PoisonError, RwLock};
+use std::sync::{Mutex, OnceLock, PoisonError, RwLock};
 use std::time::{Duration, Instant};
 
 use ravana_core::switches::{Flag, Rule};
@@ -62,6 +66,9 @@ struct Made {
     words: HashSet<Words>,
     /// The root signatures keeping them, kept for the process's life.
     kept: Vec<ID3D12RootSignature>,
+    /// The samplers made, in the order made, each at its place in the
+    /// driver's table.
+    placed: Vec<Words>,
 }
 
 /// The samplers this process made, under the lock syncs take.
@@ -69,6 +76,10 @@ static MADE: Mutex<Option<Made>> = Mutex::new(None);
 
 /// The samplers made, read without the syncs' lock.
 static SEEN: RwLock<Option<HashSet<Words>>> = RwLock::new(None);
+
+/// The places in the driver's table of the samplers made as the device was
+/// made, by their words.
+static PRIMED: OnceLock<HashMap<Words, u32>> = OnceLock::new();
 
 /// The words of `sampler`.
 pub fn words(sampler: &StaticSampler) -> Words {
@@ -231,6 +242,7 @@ pub(crate) fn sync(device: &ID3D12Device, folder: Option<&Path>, mine: &[Words])
     for words in &queued {
         if let Some(kept) = keeper(device, words) {
             made.kept.push(kept);
+            made.placed.push(*words);
             count += 1;
         } else {
             tracing::warn!(target: "pipelines", sampler = line(words), "the card refuses a static sampler of the list");
@@ -266,7 +278,42 @@ pub fn prime(device: &ID3D12Device) {
         return;
     }
     let made = sync(device, folder().as_deref(), &[]);
+    let placed = MADE
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .as_ref()
+        .map_or_else(HashMap::new, |made| places_of(&made.placed));
+    let _ = PRIMED.set(placed);
     tracing::info!(target: "pipelines", made, "the static samplers of the list are made in its order");
+}
+
+/// Each of `placed`, samplers in the order made, by its place in the
+/// driver's table.
+fn places_of(placed: &[Words]) -> HashMap<Words, u32> {
+    placed
+        .iter()
+        .zip(0_u32..)
+        .map(|(words, place)| (*words, place))
+        .collect()
+}
+
+/// The places in the driver's table of `samplers` when [`prime`] made every
+/// one of them, so each holds its line's place in every process; none when
+/// one was not, as one first met in this run, or the order is off.
+pub fn primed_places<'a>(
+    samplers: impl IntoIterator<Item = &'a StaticSampler>,
+) -> Option<Vec<u32>> {
+    let primed = PRIMED.get()?;
+    places_in(primed, samplers.into_iter().map(words))
+}
+
+/// The places `primed` gives each of `samplers`; none when it gives one
+/// none.
+fn places_in(
+    primed: &HashMap<Words, u32>,
+    samplers: impl Iterator<Item = Words>,
+) -> Option<Vec<u32>> {
+    samplers.map(|words| primed.get(&words).copied()).collect()
 }
 
 /// Makes the static samplers of `samplers` this process has not, in the
