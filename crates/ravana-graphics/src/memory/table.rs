@@ -230,7 +230,9 @@ pub const fn window_of(address: u64, end: u64) -> (u64, u64) {
 
 /// The copy for `[address, address + length)`, asked for the same way
 /// every time: a length of 0 or 1 reads from the address to the end of
-/// its copy. In the title's graphics heap while it is fed, its one copy,
+/// its copy. At a streamed buffer's allotment, the copy of the buffer
+/// holding it (`super::allotted`). In the title's graphics heap while it
+/// is fed, its one copy,
 /// made and filled when there is none; inside a buffer object, a buffer
 /// taken as the card's or a read-back object, its copy, made when it has
 /// none, one in the alias pool with a copy on the card alone
@@ -238,6 +240,9 @@ pub const fn window_of(address: u64, end: u64) -> (u64, u64) {
 /// there is none.
 /// `None` when the range overflows or no buffer can be made.
 pub fn find(host: &Host, address: u64, length: u64) -> Option<Arc<Copy>> {
+    if let Some(allotted) = super::allotted::answer(address, length.max(1)) {
+        return Some(allotted);
+    }
     if let Some(fed) = super::feed::fed_for(host, address, length.max(1)) {
         return Some(fed);
     }

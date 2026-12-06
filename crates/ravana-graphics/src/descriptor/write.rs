@@ -52,8 +52,9 @@ unsafe fn given<const N: usize>(words: *const [u32; N]) -> Option<[u32; N]> {
 }
 
 /// `CreateConstantBufferView(description, handle)`, device slot 0x88: a
-/// whole constant view of the address and size the description gives;
-/// nothing without one.
+/// whole constant view of the address and size the description gives, at
+/// the allotment while the game makes a streamed buffer with one at that
+/// address (`crate::memory::allotted::making`); nothing without one.
 ///
 /// # Safety
 ///
@@ -67,7 +68,7 @@ pub unsafe extern "system" fn constant(
         return;
     };
     let view = TitleView::Constant {
-        address: u64::from(words[1]) << 32 | u64::from(words[0]),
+        address: crate::memory::allotted::named(u64::from(words[1]) << 32 | u64::from(words[0])),
         size: words[2],
     };
     unsafe { put(handle, view) };

@@ -5,6 +5,7 @@
 
 use crate::identity;
 
+mod allotments;
 mod combined;
 mod constants;
 mod copy_back;
@@ -25,6 +26,7 @@ mod unbuilt;
 mod video;
 mod waits;
 
+pub use allotments::{AllotmentSites, Rewrite};
 pub use combined::{BufferLayout, WriteCombinedWrites};
 pub use constants::{ALIGN_16, ALIGN_256, ConstantUploads};
 pub use copy_back::{CallSite, CopyBack, CopyBackCalls, CopyBackGlobals};
@@ -216,6 +218,8 @@ pub struct Hooks {
     pub movie_cards: MovieCards,
     /// The processor's views of textures the card writes.
     pub copy_back: CopyBack,
+    /// The game's code a streamed buffer's allotment needs changed.
+    pub allotment_sites: AllotmentSites,
 }
 
 /// Four pushes: r15, r14, r13 and r12.
@@ -325,6 +329,7 @@ const HOOKS_1_0_2_1: Hooks = Hooks {
     passes: passes::PASSES_1_0_2_1,
     movie_cards: movies::MOVIE_CARDS_1_0_2_1,
     copy_back: copy_back::COPY_BACK_1_0_2_1,
+    allotment_sites: allotments::ALLOTMENT_SITES_1_0_2_1,
 };
 
 /// The functions and globals of the build whose executable hashes to
