@@ -9,11 +9,15 @@
 //! and calls a frame and its share of the card time measured. Besides the
 //! title's programs and Ravana's passes, a list stamps its start, the
 //! clamps ahead of its indirect executions and the upscaler's evaluation,
-//! so the card's time between calls is told too. Off, a call of work
-//! costs one load of the switch.
+//! so the card's time between calls is told too; a lead-in list stamps
+//! itself as such, apart from the start of the title's lists, and the
+//! title's barriers before a list's first work stand as a stretch of their
+//! own, so a list's start tells only what is left. The line counts the
+//! lists started and the lead-ins a frame. Off, a call of work costs one
+//! load of the switch.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use ravana_core::switches::{Flag, Rule};
@@ -65,14 +69,31 @@ pub enum Program {
     Title(Arc<HostPipeline>),
     /// A pass of Ravana's own, by name.
     Own(&'static str),
+    /// What a list records before its first work, by name: a stretch of
+    /// its own while nothing but the list's start ran before it, nothing
+    /// once the list's work began.
+    Leading(&'static str),
 }
+
+/// The stretch a list's start runs, from its reset to what it records
+/// first.
+pub const LIST_START: &str = "list start";
+
+/// The stretch a lead-in list runs: its uploads and the moves of the
+/// copies its list names.
+pub const LEAD_IN: &str = "lead-in";
+
+/// The stretch of the title's barriers before a list's first work.
+pub const FIRST_BARRIERS: &str = "title barriers before work";
 
 impl Program {
     /// Whether it is `other`.
     fn same(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::Title(this), Self::Title(that)) => Arc::ptr_eq(this, that),
-            (Self::Own(this), Self::Own(that)) => this == that,
+            (Self::Own(this), Self::Own(that)) | (Self::Leading(this), Self::Leading(that)) => {
+                this == that
+            }
             _ => false,
         }
     }
@@ -82,10 +103,13 @@ impl Program {
     fn name(&self) -> String {
         match self {
             Self::Title(pipeline) => pipeline.name.clone(),
-            Self::Own(name) => (*name).to_owned(),
+            Self::Own(name) | Self::Leading(name) => (*name).to_owned(),
         }
     }
 }
+
+/// Lists started and lead-ins stamped since the line last spoke.
+static STARTS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 /// A list's stamps: its slab, the stamps taken so far and, for each
 /// stretch from one stamp to the next, the program that ran in it and its
@@ -147,9 +171,20 @@ fn slab(host: &Host) -> Option<Slab> {
     (back.cpu != 0).then_some(Slab { heap: heap?, back })
 }
 
+/// Whether `program` is stamped, the list's running stretch being
+/// `running`: anything that is not [`Program::Leading`]; that while the
+/// list's start or the same program runs, or nothing does.
+fn leads(running: Option<&Program>, program: &Program) -> bool {
+    if !matches!(program, Program::Leading(_)) {
+        return true;
+    }
+    running.is_none_or(|running| running.same(&Program::Own(LIST_START)) || running.same(program))
+}
+
 /// Before a piece of work of `program` recorded into `list` on `host`, the
 /// list's stamps `stamps`: a stamp taken when the program changes, else
-/// the call counted with the stretch running.
+/// the call counted with the stretch running; a [`Program::Leading`] past
+/// the list's first work left out. A lead-in's stamp is counted.
 pub fn work(
     host: &Host,
     list: &ID3D12GraphicsCommandList,
@@ -158,6 +193,16 @@ pub fn work(
 ) {
     if !on() {
         return;
+    }
+    let running = stamps
+        .as_ref()
+        .and_then(|stamps| stamps.stretches.last())
+        .map(|(running, _)| running);
+    if !leads(running, &program) {
+        return;
+    }
+    if program.same(&Program::Own(LEAD_IN)) {
+        STARTS[1].fetch_add(1, Ordering::Relaxed);
     }
     if stamps.is_none() {
         let Some(slab) = slab(host) else {
@@ -192,10 +237,15 @@ pub fn work(
 }
 
 /// As `list`, on `host`, opens for recording, its stamps `stamps`: the
-/// start stamped as Ravana's own "list start", so the card's time from the
-/// list's start to its first call is told; nothing with card times off.
+/// start stamped as Ravana's own [`LIST_START`], so the card's time from
+/// the list's start to its first call is told, and counted; nothing with
+/// card times off.
 pub fn begun(host: &Host, list: &ID3D12GraphicsCommandList, stamps: &mut Option<Stamps>) {
-    work(host, list, stamps, Program::Own("list start"));
+    if !on() {
+        return;
+    }
+    STARTS[0].fetch_add(1, Ordering::Relaxed);
+    work(host, list, stamps, Program::Own(LIST_START));
 }
 
 /// As `list` closes, its stamps `stamps`: a last stamp ending the last
@@ -300,12 +350,16 @@ pub fn top<S: std::hash::BuildHasher>(
 
 /// Says, a frame over the second's `frames`, the forty programs the card
 /// spent longest on with their milliseconds, calls and share of the card
-/// time measured; nothing in a second with none.
+/// time measured, and the lists started and lead-ins stamped; nothing in a
+/// second with none.
 #[expect(
     clippy::cast_precision_loss,
     reason = "a second's ticks, calls and frames are far below 2^52"
 )]
 fn speak(frames: u64, _long: bool) {
+    let counted = STARTS
+        .each_ref()
+        .map(|count| count.swap(0, Ordering::Relaxed));
     let Some(totals) = TOTALS.lock().unwrap_or_else(PoisonError::into_inner).take() else {
         return;
     };
@@ -315,6 +369,7 @@ fn speak(frames: u64, _long: bool) {
     }
     let ticks_in_a_ms = ticks_in_a_ms();
     let frames = frames.max(1) as f64;
+    let [starts, lead_ins] = counted.map(|count| count as f64 / frames);
     let rows: Vec<String> = top(&totals, TOLD)
         .into_iter()
         .map(|(name, ticks, calls)| {
@@ -326,7 +381,7 @@ fn speak(frames: u64, _long: bool) {
             )
         })
         .collect();
-    tracing::info!(target: "d3d12", card_ms = format_args!("{:.1}", all as f64 / ticks_in_a_ms / frames), programs = totals.len(), top = %rows.join("; "), "the card's time by program, a frame (RAVANA_CARD_TIMES)");
+    tracing::info!(target: "d3d12", card_ms = format_args!("{:.1}", all as f64 / ticks_in_a_ms / frames), programs = totals.len(), starts = format_args!("{starts:.1}"), lead_ins = format_args!("{lead_ins:.1}"), top = %rows.join("; "), "the card's time by program, a frame (RAVANA_CARD_TIMES)");
 }
 
 /// The card's clock ticks in a millisecond, read from the host's queue
