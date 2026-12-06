@@ -44,9 +44,16 @@ use super::finals::Lock;
 use super::uploaded::Creating;
 use crate::host::Host;
 
-/// Whether card-written buffers are taken: `RAVANA_TAKEN_BUFFERS`, only
-/// with 1, until refreshes of windows over a take read its copy too.
-static TAKEN_BUFFERS: Flag = Flag::new("RAVANA_TAKEN_BUFFERS", Rule::OnlyIfOne);
+/// Whether card-written buffers are taken: `RAVANA_TAKEN_BUFFERS`, on
+/// unless 0.
+#[cfg_attr(
+    test,
+    expect(
+        dead_code,
+        reason = "tests take buffers only where a test turns it on"
+    )
+)]
+static TAKEN_BUFFERS: Flag = Flag::new("RAVANA_TAKEN_BUFFERS", Rule::OnUnlessZero);
 
 #[cfg(test)]
 thread_local! {
@@ -212,14 +219,17 @@ fn taken_mut() -> std::sync::RwLockWriteGuard<'static, BTreeMap<usize, Arc<Taken
     TAKEN.write().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Whether card-written buffers are taken: `RAVANA_TAKEN_BUFFERS`, or a
-/// test that turned them on.
+/// Whether card-written buffers are taken: `RAVANA_TAKEN_BUFFERS`, on
+/// unless 0; in tests only where a test turned them on.
 pub fn wanted() -> bool {
     #[cfg(test)]
-    if TESTED.get() {
-        return true;
+    {
+        TESTED.get()
     }
-    TAKEN_BUFFERS.on()
+    #[cfg(not(test))]
+    {
+        TAKEN_BUFFERS.on()
+    }
 }
 
 /// The takes sharing a byte with `[at, end)`.
@@ -378,7 +388,7 @@ fn lock_take(lock: &Lock) -> Option<Arc<Taken>> {
 }
 
 /// The game opened `lock`: on a take, a read lock is counted and takes it
-/// out of the class, as [`untake`] does, and any other is noted open.
+/// out of the class, as `untake` does, and any other is noted open.
 /// Whether the lock was on a take, so nothing else is made of it.
 pub fn locked(lock: &Lock) -> bool {
     let Some(take) = lock_take(lock) else {
