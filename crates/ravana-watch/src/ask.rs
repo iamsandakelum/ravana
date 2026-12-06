@@ -407,6 +407,34 @@ pub fn query(start: usize, end: usize, guards: bool, out: &mut Vec<(u64, u64)>) 
     Some(stamp)
 }
 
+/// What was written in `[start, end)` since tracking began, as [`query`]
+/// answers it without guards, the kernel asked even where a submission
+/// query covers the range: for a reader that must see every write made so
+/// far, such as an upload taken at the close of one of the game's write
+/// locks, which the coverage of a query standing since before the lock
+/// would miss. Pages found while a query stands move its coverage up to
+/// their stamp, as Ravana's own writes do, so its answers stay at least
+/// every stamp they list. `None` for memory the kernel does not watch.
+pub fn query_now(start: usize, end: usize, out: &mut Vec<(u64, u64)>) -> Option<u64> {
+    out.clear();
+    let (first, last) = pages_of(start, end);
+    let _hold = hold(vec![(first, last)]);
+    let mut found = Vec::new();
+    if !kernel_pages(first, last, &mut found) {
+        return None;
+    }
+    tally(Tally::Kernel, 1);
+    let stamp = note_found(&found, first, last, out);
+    if !found.is_empty() && LOG.standing() {
+        let mut log = LOG.write();
+        if log.standing() && log.coverage_stamp() < stamp {
+            let spans = log.coverage().to_vec();
+            log.cover(spans, stamp);
+        }
+    }
+    Some(stamp)
+}
+
 /// Notes the pages found under a new stamp (no write lock when there are
 /// none) and reads the entries of `[first, last)` into `out`; the stamp.
 fn note_found(found: &[(u64, u16)], first: u64, last: u64, out: &mut Vec<(u64, u64)>) -> u64 {
