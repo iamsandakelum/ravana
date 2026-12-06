@@ -166,8 +166,9 @@ fn write_ops(number: u64) {
 
 /// Records into `list`, on `device`, copies of the textures noted for
 /// frame `number` as it is presented, each left in the state the lists
-/// left it in, those noted for earlier frames let go; the copies, each
-/// named by its order, format and size.
+/// left it in, a copy the title's barriers lay out taken to the common
+/// layout and back around its copy, those noted for earlier frames let
+/// go; the copies, each named by its order, format and size.
 pub fn record(device: &ID3D12Device, list: &ID3D12GraphicsCommandList, number: u64) -> Vec<Copy> {
     let taken: Vec<Noted> = {
         let mut noted = NOTED.lock().unwrap_or_else(PoisonError::into_inner);
@@ -183,8 +184,12 @@ pub fn record(device: &ID3D12Device, list: &ID3D12GraphicsCommandList, number: u
     for (order, (_, copy, first, writer)) in taken.iter().enumerate() {
         let state = D3D12_RESOURCE_STATES(copy.state().cast_signed());
         let format = copy.format();
-        let Some(mut made) = Copy::record(device, list, (copy.texture(), state), format, false)
-        else {
+        let (there, back) =
+            crate::list::barrier::laid::bracket(copy, crate::list::barrier::laid::ACCESS_ANY);
+        crate::list::barrier::laid::record_textures(list, &there);
+        let made = Copy::record(device, list, (copy.texture(), state), format, false);
+        crate::list::barrier::laid::record_textures(list, &back);
+        let Some(mut made) = made else {
             continue;
         };
         let shape = unsafe { copy.texture().GetDesc() };

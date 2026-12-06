@@ -403,3 +403,59 @@ fn filled_textures_stay_common() {
     drop(copy);
     release_last(filled);
 }
+
+/// On the card with the title's barriers passed with their layouts:
+/// Ravana's own work in a title list takes a laid copy from the layout it
+/// has there to one holding its use and back: bytes uploaded into a render
+/// target's copy through copy-dest from the render-target layout the lists
+/// before left it in, then, after the title's entry to shader resource,
+/// copied out from the common layout taken from generic read, the layout
+/// the list's own entry left; the bytes come out as they went in, the copy
+/// ends in generic read and the debug layer, when it is on, says nothing.
+#[test]
+fn own_work_takes_laid_copies_and_gives_them_back() {
+    let _turn = crate::tests::host::CARD
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    ravana_sys::probe::install();
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    if !crate::list::barrier::takes_enhanced(host.device()) {
+        return;
+    }
+    TESTED.store(LAYOUTS, Ordering::Relaxed);
+    let target = title_texture(0x7721_0030_0000, 28, 0x1, RENDER_TARGET);
+    let (copy, _) = unsafe { copy_of(target.expose_provenance(), Ask::Make) }.unwrap();
+    let bytes: Vec<u8> = (0..256 * 32_u32)
+        .map(|at| u8::try_from(at % 239).unwrap() ^ 0x5A)
+        .collect();
+    let upload = make(host, Kind::Upload, 256 * 32).unwrap();
+    assert!(ravana_sys::safe::write(upload.cpu, &bytes));
+    let back = make(host, Kind::ReadBack, 256 * 32).unwrap();
+    let mut list = HostList::fresh(host).unwrap();
+    list.use_laid(&copy, ACCESS_COPY_DEST);
+    copy_between(
+        &list,
+        first_of(copy.texture()),
+        rows_of(&upload.resource, 28),
+    );
+    list.hand_back();
+    let read = entry(
+        target.expose_provenance(),
+        [0x40, 0x10],
+        [0x8, 0x80],
+        [RENDER_TARGET, SHADER_RESOURCE],
+    );
+    unsafe { record(&mut list, &[], &[read]) };
+    list.use_laid(&copy, super::ACCESS_ANY);
+    copy_between(&list, rows_of(&back.resource, 28), first_of(copy.texture()));
+    list.hand_back();
+    run_alone(host, list);
+    assert_eq!(landed(&back), bytes);
+    assert_eq!(kept_layout(&copy), Some(GENERIC_READ));
+    assert_eq!(crate::removal::layer_messages(host.device()), None);
+    TESTED.store(0, Ordering::Relaxed);
+    drop(copy);
+    release_last(target);
+}

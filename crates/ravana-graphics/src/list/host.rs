@@ -337,6 +337,9 @@ pub struct HostList {
     /// the list holds the pass's state until a draw or dispatch sets the
     /// title's again.
     pass_left: bool,
+    /// The laid copies Ravana's own work in the list took to layouts of its
+    /// own, each with the barrier taking it back.
+    handed: Vec<(Arc<PcTexture>, crate::list::barrier::scopes::TitleTexture)>,
 }
 
 /// A layout the title's barriers in a list leave subresources of a laid
@@ -553,6 +556,7 @@ impl HostList {
             targets: crate::draw::targets::TargetStates::default(),
             laid: Vec::new(),
             pass_left: false,
+            handed: Vec::new(),
         })
     }
 
@@ -936,6 +940,81 @@ impl HostList {
     /// in the order they were recorded.
     pub fn laid(&self) -> &[Lay] {
         &self.laid
+    }
+
+    /// With the title's barriers passed with their layouts: takes the laid
+    /// copy `copy`, where the list has got to, to a layout holding Ravana's
+    /// own `access` for work of its own in the list, as
+    /// [`crate::list::barrier::laid::around`] has it, until
+    /// [`HostList::hand_back`]. Its layout there is the one the list's
+    /// barriers last left the whole copy in, else the one the lists
+    /// submitted so far leave it in, a guess its submission checks, as both
+    /// moves are kept with the list's barriers. Nothing for a copy the
+    /// title's barriers do not lay out, one the list holds already, or a
+    /// layout that holds the access.
+    pub fn use_laid(&mut self, copy: &Arc<PcTexture>, access: u32) {
+        if copy.laid().is_none() || self.handed.iter().any(|(held, _)| Arc::ptr_eq(held, copy)) {
+            return;
+        }
+        let now = self.layout_now(copy);
+        let whole = crate::list::barrier::layouts::WHOLE;
+        let Some([there, back]) = crate::list::barrier::laid::around(copy, whole, now, access)
+        else {
+            return;
+        };
+        crate::list::barrier::laid::record_textures(&self.list, &[there]);
+        crate::list::barrier::laid::tally(crate::list::barrier::laid::Counted::Brackets, 1);
+        self.worked = true;
+        self.laid.push(Lay {
+            copy: Arc::clone(copy),
+            range: whole,
+            layout: there.layout,
+            written: false,
+        });
+        self.handed.push((Arc::clone(copy), back));
+    }
+
+    /// Takes every laid copy [`HostList::use_laid`] moved back to its
+    /// layout, in one call.
+    pub fn hand_back(&mut self) {
+        let handed = std::mem::take(&mut self.handed);
+        if handed.is_empty() {
+            return;
+        }
+        let barriers: Vec<_> = handed.iter().map(|(_, back)| *back).collect();
+        crate::list::barrier::laid::record_textures(&self.list, &barriers);
+        for (copy, back) in handed {
+            self.laid.push(Lay {
+                copy,
+                range: back.range,
+                layout: back.layout,
+                written: false,
+            });
+        }
+    }
+
+    /// The layout the whole of the laid copy `copy` has where the list has
+    /// got to: the one its barriers last left it in, else the one the lists
+    /// submitted so far leave it in, the common layout where its
+    /// subresources differ.
+    fn layout_now(&self, copy: &Arc<PcTexture>) -> u32 {
+        let whole = crate::list::barrier::layouts::WHOLE;
+        if let Some(lay) = self
+            .laid
+            .iter()
+            .rev()
+            .find(|lay| Arc::ptr_eq(&lay.copy, copy))
+            && lay.range == whole
+        {
+            return lay.layout[1];
+        }
+        copy.laid()
+            .and_then(|kept| {
+                kept.lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .layout_of(whole)
+            })
+            .unwrap_or(crate::list::barrier::layouts::COMMON)
     }
 
     /// The list goes to the queue in the title's order: each laid copy's
@@ -1589,6 +1668,7 @@ impl HostList {
     ///
     /// [`GraphicsError::Call`] when a command recorded into it was invalid.
     pub fn close(&mut self) -> Result<(), GraphicsError> {
+        self.hand_back();
         self.planes_given_back();
         self.left_open = (0, 0);
         self.indirect.close(&self.list);
@@ -1654,6 +1734,7 @@ impl HostList {
         self.targets = crate::draw::targets::TargetStates::default();
         self.laid.clear();
         self.pass_left = false;
+        self.handed.clear();
         self.give_back_pooled();
         self.give_back_slots();
         self.worked = false;

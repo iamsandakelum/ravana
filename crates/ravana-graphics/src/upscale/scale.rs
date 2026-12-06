@@ -159,6 +159,8 @@ pub fn record(host: &Host, list: &mut HostList, request: &Request) -> bool {
     output.mark_written();
     list.want(&colour, 0xC0);
     list.want(&output, 0x8);
+    list.use_laid(&colour, crate::list::barrier::laid::ACCESS_SHADER_RESOURCE);
+    list.use_laid(&output, crate::list::barrier::laid::ACCESS_UNORDERED);
     let pair = NEXT.fetch_add(1, Ordering::Relaxed) % PAIRS;
     let cpu = unsafe { kit.heap.GetCPUDescriptorHandleForHeapStart() };
     let gpu = unsafe { kit.heap.GetGPUDescriptorHandleForHeapStart() };
@@ -222,5 +224,6 @@ pub fn record(host: &Host, list: &mut HostList, request: &Request) -> bool {
     unsafe { pc.SetComputeRoot32BitConstants(0, 6, constants.as_ptr().cast(), 0) };
     unsafe { pc.SetComputeRootDescriptorTable(1, table) };
     unsafe { pc.Dispatch(view.output[0].div_ceil(8), view.output[1].div_ceil(8), 1) };
+    list.hand_back();
     true
 }

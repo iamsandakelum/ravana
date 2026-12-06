@@ -252,6 +252,10 @@ pub fn written(lists: &[&HostList]) -> Vec<Behind> {
             list.noted()
                 .iter()
                 .any(|noted| noted.written && Arc::ptr_eq(&noted.copy, &copy))
+                || list
+                    .laid()
+                    .iter()
+                    .any(|lay| lay.written && Arc::ptr_eq(&lay.copy, &copy))
         });
         if wrote || kept.pending.swap(false, Ordering::AcqRel) {
             behind.push(Behind { copy, kept });
@@ -299,12 +303,17 @@ fn location(
 
 /// Records into `list` the copy of each of `behind`'s level into its
 /// buffer, the texture moved from the state the submission's lists leave
-/// it in to copy source and back around it.
+/// it in to copy source and back around it; a copy the title's barriers
+/// lay out taken from their layouts to one holding the copy's read and
+/// back, one in the common layout left there.
 pub fn record(list: &ID3D12GraphicsCommandList, behind: &[Behind]) {
+    use crate::list::barrier::laid;
     for texture in behind {
         let (copy, kept) = (&texture.copy, &texture.kept);
+        let (there, back) = laid::bracket(copy, laid::ACCESS_COPY_SOURCE);
         let state = copy.state();
-        let moves = state != COPY_SOURCE;
+        let moves = !copy.by_title() && state != COPY_SOURCE;
+        laid::record_textures(list, &there);
         if moves {
             copies::transition(list, copy.texture(), state, COPY_SOURCE);
         }
@@ -314,6 +323,7 @@ pub fn record(list: &ID3D12GraphicsCommandList, behind: &[Behind]) {
         if moves {
             copies::transition(list, copy.texture(), COPY_SOURCE, state);
         }
+        laid::record_textures(list, &back);
         tally(Counted::Copies, 1);
         tally(Counted::Bytes, kept.buffer.size);
     }

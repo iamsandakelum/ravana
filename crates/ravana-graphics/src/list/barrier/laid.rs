@@ -188,6 +188,10 @@ pub unsafe fn transitions(host: &mut HostList, barriers: &[TitleBarrier]) {
     }
 }
 
+/// Any access, in the common layout, where Ravana's own work that moves
+/// textures by legacy states finds a laid copy.
+pub const ACCESS_ANY: u32 = 0;
+
 /// Copies' writes, an access of Ravana's own on a laid copy.
 pub const ACCESS_COPY_DEST: u32 = 0x400;
 
@@ -217,6 +221,7 @@ const ACCESS_NO_ACCESS: u32 = 0x8000_0000;
 /// change of layout.
 pub const fn holds(layout: u32, access: u32) -> bool {
     match access {
+        ACCESS_ANY => layout == layouts::COMMON,
         ACCESS_UNORDERED => matches!(layout, 3 | 18 | 20),
         access => layouts::holds(layout, access),
     }
@@ -236,6 +241,7 @@ pub fn around(
         return None;
     }
     let (to, used) = match access {
+        ACCESS_ANY => (layouts::COMMON, scopes::SYNC_ALL),
         ACCESS_COPY_DEST => (layouts::COPY_DEST, SYNC_COPY),
         ACCESS_SHADER_RESOURCE => (layouts::SHADER_RESOURCE, SYNC_ALL_SHADING),
         ACCESS_UNORDERED => (UNORDERED_ACCESS, SYNC_ALL_SHADING),
