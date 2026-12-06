@@ -347,7 +347,8 @@ nothing was:
 │   pipelines           built before play            │   AMD FSR Quality            1706x960  │
 ├────────────────────────────────────────────────────┤   AMD FSR Balanced           1505x847  │
 │   get DLSS            ready · Streamline v2.14.16  │   AMD FSR Performance        1280x720  │
-│   and 2 more                                       │   AMD FSR Ultra Performance  853x480   │
+│   get FSR             ready · AMD FSR SDK v2.4.0   │   AMD FSR Ultra Performance  853x480   │
+│   get D3D12           ready · Agility SDK 1.614.1  │ Enter starts the game                  │
 ├────────────────────────────────────────────────────┴────────────────────────────────────────┤
 │ Enter play · Esc quit · G game · S saves · L log · R reset         arrows choose and change │
 ├─────────────────────────────────────────────────────────────────────────────────────────────┤
