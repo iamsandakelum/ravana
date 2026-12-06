@@ -44,8 +44,15 @@ use super::factory::{self, Buffer};
 use crate::host::Host;
 
 /// Whether buffers placed in streamed memory are read by the card from
-/// allotments: `RAVANA_STREAMED_BUFFERS`, only with 1, until runs show it.
-static STREAMED_BUFFERS: Flag = Flag::new("RAVANA_STREAMED_BUFFERS", Rule::OnlyIfOne);
+/// allotments: `RAVANA_STREAMED_BUFFERS`, on unless 0.
+#[cfg_attr(
+    test,
+    expect(
+        dead_code,
+        reason = "tests read allotments only where a test turns them on"
+    )
+)]
+static STREAMED_BUFFERS: Flag = Flag::new("RAVANA_STREAMED_BUFFERS", Rule::OnUnlessZero);
 
 /// Whether the tests make allotments whatever the switch says.
 #[cfg(test)]
@@ -268,13 +275,17 @@ fn state() -> MutexGuard<'static, Option<State>> {
 }
 
 /// Whether buffers placed in streamed memory are read from allotments:
-/// `RAVANA_STREAMED_BUFFERS=1`, or a test that turned them on.
+/// `RAVANA_STREAMED_BUFFERS`, on unless 0; in tests only where a test
+/// turned them on.
 pub fn wanted() -> bool {
     #[cfg(test)]
-    if TESTED.load(Ordering::Relaxed) {
-        return true;
+    {
+        TESTED.load(Ordering::Relaxed)
     }
-    STREAMED_BUFFERS.on()
+    #[cfg(not(test))]
+    {
+        STREAMED_BUFFERS.on()
+    }
 }
 
 /// The address range `[base, base + length)` was reserved for allotments,
