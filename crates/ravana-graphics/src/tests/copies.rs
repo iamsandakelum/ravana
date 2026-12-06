@@ -1545,6 +1545,7 @@ fn rereads_are_taken_only_while_memory_holds_them() {
     let Some(host) = crate::host::host() else {
         return;
     };
+    crate::resource::ahead::REREAD_TESTED.store(true, std::sync::atomic::Ordering::Relaxed);
     let (mut memory, texture) = title_texture(&pattern(51));
     let resource = texture.expose_provenance();
     let start = memory.as_ptr().expose_provenance();
@@ -1586,6 +1587,7 @@ fn rereads_are_taken_only_while_memory_holds_them() {
     run_alone(host, list);
     assert!(reread_totals()[2] > taken[2]);
     assert_eq!(read_back(host, &copy), pattern(53));
+    crate::resource::ahead::REREAD_TESTED.store(false, std::sync::atomic::Ordering::Relaxed);
     drop(copy);
     assert_eq!(super::copy_slots::release(texture), 0);
 }

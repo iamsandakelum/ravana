@@ -25,12 +25,12 @@
 //! records zeros into its copy, and once 120 frames have passed since it
 //! first landed so its stand-ins show its copy whatever it holds.
 //!
-//! A re-upload the pass finds, the memory of a filled copy changed, is read
-//! ahead too (`RAVANA_REUPLOAD_AHEAD`, on unless 0): a thread of its own
-//! reads and detiles it as a lead-in would while the lists are recorded,
-//! up to 64 MiB, and the lead-in of the submission that asked it takes
-//! that staging rather than read the texture itself, but only while the
-//! write log tells no write to its memory since the read and the
+//! With `RAVANA_REUPLOAD_AHEAD=1`, off otherwise, a re-upload the pass
+//! finds, the memory of a filled copy changed, is read ahead too: a thread
+//! of its own reads and detiles it as a lead-in would while the lists are
+//! recorded, up to 64 MiB, and the lead-in of the submission that asked it
+//! takes that staging rather than read the texture itself, but only while
+//! the write log tells no write to its memory since the read and the
 //! memory's fingerprint is still that of the bytes read; else it reads the
 //! texture as before. The copy is still made in the lead-in, on the
 //! lists' own queue, so no list ever reads the copy while it is written or
@@ -133,8 +133,23 @@ struct Parked {
 static PARKED: Mutex<Vec<Parked>> = Mutex::new(Vec::new());
 
 /// Whether re-uploads the pass finds are read ahead of the lists:
-/// `RAVANA_REUPLOAD_AHEAD`, on unless 0.
-static REUPLOAD_AHEAD: Flag = Flag::new("RAVANA_REUPLOAD_AHEAD", Rule::OnUnlessZero);
+/// `RAVANA_REUPLOAD_AHEAD`, only when set to 1.
+static REUPLOAD_AHEAD: Flag = Flag::new("RAVANA_REUPLOAD_AHEAD", Rule::OnlyIfOne);
+
+/// Whether a test has re-uploads read ahead whatever the switch says.
+#[cfg(test)]
+pub(crate) static REREAD_TESTED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Whether re-uploads are read ahead, as `RAVANA_REUPLOAD_AHEAD` says or a
+/// test has them.
+fn rereads_on() -> bool {
+    #[cfg(test)]
+    if REREAD_TESTED.load(Ordering::Relaxed) {
+        return true;
+    }
+    REUPLOAD_AHEAD.on()
+}
 
 /// The most bytes of re-uploads waiting to be read, being read, or read
 /// and not taken.
@@ -197,7 +212,7 @@ pub fn reread_totals() -> [u64; 3] {
 /// waits or was read already, or 64 MiB are.
 pub fn reread(upload: &Upload) {
     let copy = &upload.copy;
-    if !REUPLOAD_AHEAD.on() || upload.now || !copy.filled() || copy.is_written() {
+    if !rereads_on() || upload.now || !copy.filled() || copy.is_written() {
         return;
     }
     let Some((from, to)) = copies::upload_span(upload) else {
