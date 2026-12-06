@@ -88,6 +88,8 @@ pub(super) struct Arena {
     /// The bytes handed out by its own count: blocks by their chunks' bytes
     /// rounded to 64 KiB, small pages by 64 KiB each.
     counted: u64,
+    /// The most it hands out by that count: the pool the game asked for.
+    capacity: u64,
     /// What it asks of the system.
     calls: Calls,
 }
@@ -104,8 +106,25 @@ impl Arena {
             runs: std::array::from_fn(|_| std::array::from_fn(|_| BTreeSet::new())),
             resting: Vec::new(),
             counted: 0,
+            capacity: u64::MAX,
             calls,
         }
+    }
+
+    /// Hands out no more than `bytes` by its own count from now on, as the
+    /// game's pool held no more pages.
+    pub(super) fn cap(&mut self, bytes: u64) {
+        self.capacity = bytes;
+    }
+
+    /// Whether `bytes` more fit under the capacity; counted when they do
+    /// not.
+    fn fits(&self, bytes: u64) -> bool {
+        let fits = self.counted.saturating_add(bytes) <= self.capacity;
+        if !fits {
+            add(Count::RefusedCapacity, 1);
+        }
+        fits
     }
 
     /// The bytes handed out by its own count, and the blocks resting.
@@ -212,11 +231,14 @@ impl Arena {
     }
 
     /// A block holding `bytes`, a multiple of 64 KiB, handed out for
-    /// `side`: its address, counting `bytes`; `None` when no block is free
-    /// or its pages could not be committed.
+    /// `side`: its address, counting `bytes`; `None` when they pass the
+    /// capacity, no block is free or its pages could not be committed.
     pub(super) fn block(&mut self, bytes: u64, side: Side) -> Option<usize> {
         let order = order_for(bytes);
         self.settle();
+        if !self.fits(round_page(bytes)) {
+            return None;
+        }
         let Some(page) = self.buddy.take(order) else {
             add(Count::RefusedRoom, 1);
             return None;
@@ -312,6 +334,9 @@ impl Arena {
             return None;
         }
         self.settle();
+        if !self.fits(PAGE_BYTES) {
+            return None;
+        }
         let Some(page) = self.buddy.take(0) else {
             add(Count::RefusedRoom, 1);
             return None;

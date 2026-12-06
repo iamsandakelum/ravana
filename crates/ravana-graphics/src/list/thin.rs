@@ -280,8 +280,10 @@ pub struct Stream {
     /// How many times calls of no submitted recording were dropped, which
     /// a chunk of such calls being applied stops at.
     cuts: AtomicU64,
-    /// How many submissions were written down, each keeping the chunk
+    /// How many submissions were handed over, each keeping the chunk
     /// being applied, which comes before it, from a drop made after it.
+    /// Counted under the pending lock once the submission's chunk is in
+    /// line, where the threads read it with the chunks kept.
     submits: AtomicU64,
 }
 
@@ -324,9 +326,13 @@ impl Stream {
 
     /// As [`Stream::defer`], for the last call of a submitted recording,
     /// handed over at once: it and every call before it are applied
-    /// whatever the list does after.
+    /// whatever the list does after. The submission is counted as its
+    /// chunk goes in line, not before: counted first, a thread that took
+    /// the list's last chunk in between found it neither kept nor safe
+    /// from a drop, and the list's reset or release then dropped the rest
+    /// of it, its labels and its close with it, so the list went to the
+    /// queue open and the card was removed (combined-14, -22, -23, -24).
     pub fn defer_submitted(self: &Arc<Self>, call: impl FnOnce() + Send + 'static) {
-        self.submits.fetch_add(1, Ordering::Release);
         let mut front = locked(&self.front);
         front.push(call);
         self.send_front(&mut front, true);
@@ -339,7 +345,8 @@ impl Stream {
     }
 
     /// Hands the calls of `front` over, the last of a submitted recording
-    /// when `submitted`, and the stream to a thread when none has it.
+    /// when `submitted`, counted then, and the stream to a thread when
+    /// none has it.
     fn send_front(self: &Arc<Self>, front: &mut Chunk, submitted: bool) {
         if front.is_empty() {
             return;
@@ -350,6 +357,7 @@ impl Stream {
         pending.written += 1;
         if submitted {
             pending.submitted = pending.chunks.len();
+            self.submits.fetch_add(1, Ordering::Release);
         }
         if !pending.busy {
             pending.busy = true;

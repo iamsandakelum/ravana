@@ -1692,7 +1692,7 @@ pub unsafe fn ask_upload(list: &mut HostList, resource: usize) -> bool {
 /// ahead of the lists when it may, `super::ahead`, and else waits for the
 /// staging window, carried to a later submission while it is spent; one
 /// of a copy that holds a picture is asked only when `looked_in_pass`
-/// finds it due; whether it was asked.
+/// finds it due, unless `RAVANA_PASS_LOOKS` is 0; whether it was asked.
 ///
 /// # Safety
 ///
@@ -1754,9 +1754,11 @@ unsafe fn ask(
         if super::ahead::take(&upload) {
             return true;
         }
-        match looked_in_pass(&upload) {
-            Some(changed) => upload.changed = changed,
-            None => return false,
+        if pass_looks() {
+            match looked_in_pass(&upload) {
+                Some(changed) => upload.changed = changed,
+                None => return false,
+            }
         }
     }
     list.ask_upload(upload);
@@ -1875,6 +1877,32 @@ static TEXTURE_HOT: ravana_core::switches::Flag = ravana_core::switches::Flag::n
     ravana_core::switches::Rule::OnUnlessZero,
 );
 
+/// Whether the pass over textures picked by index looks at a copy that
+/// holds a picture as it asks its upload, a submission's lead-ins join one
+/// copy's asks and send first uploads that may wait ahead of the lists,
+/// and an upload the write log called for notes its digest:
+/// `RAVANA_PASS_LOOKS`, on unless 0, which asks every such upload of the
+/// list, lets the first ask of a copy stand and decides at submission, as
+/// before.
+static PASS_LOOKS: ravana_core::switches::Flag = ravana_core::switches::Flag::new(
+    "RAVANA_PASS_LOOKS",
+    ravana_core::switches::Rule::OnUnlessZero,
+);
+
+/// Whether the tests hold the pass's looks off whatever the switch says.
+#[cfg(test)]
+pub(crate) static LOOKS_HELD_OFF: AtomicBool = AtomicBool::new(false);
+
+/// Whether the pass looks at the copies it asks uploads of, as
+/// `RAVANA_PASS_LOOKS` says, unless a test holds the looks off.
+pub fn pass_looks() -> bool {
+    #[cfg(test)]
+    if LOOKS_HELD_OFF.load(Ordering::Relaxed) {
+        return false;
+    }
+    PASS_LOOKS.on()
+}
+
 /// How an upload found due is checked before it is staged, spec 07 3.8.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Check {
@@ -1968,7 +1996,9 @@ impl Unwatched {
 /// from the last upload's makes it due. One the pass found changed is
 /// due unread, its digest taken then. The digest of the bytes staged is
 /// noted with every upload but a video's taken unread, so that the pass
-/// can tell whether the copy still holds what memory holds. Memory found
+/// can tell whether the copy still holds what memory holds; with
+/// `RAVANA_PASS_LOOKS` at 0 none is noted for an upload the write log
+/// called for, as before. Memory found
 /// partly readable is read once every 30 frames, unless asked to go now,
 /// and a read of it
 /// that finds only zeros is not uploaded, the copy left as it was, so a
@@ -2042,7 +2072,9 @@ pub fn staged(host: &Host, upload: &Upload) -> Option<Staged> {
         super::unread::note(Why::Zeros, (from, size), description, base);
         return None;
     }
-    let digest = if look == Look::Changing {
+    let digest = if check == Check::Written && !pass_looks() {
+        0
+    } else if look == Look::Changing {
         count_upload(UNREAD);
         0
     } else {
@@ -2190,13 +2222,54 @@ pub fn carried_spans() -> Vec<(u64, u64)> {
         .collect()
 }
 
+/// What a copy held and the state it was tracked in as a lead-in recorded
+/// an upload into it, to put back should that lead-in never go to the
+/// queue: nothing of the upload then reaches the card.
+#[derive(Debug)]
+pub struct Before {
+    /// The copy.
+    copy: Arc<PcTexture>,
+    /// Its tracked state.
+    state: u32,
+    /// The write log's stamp it held.
+    taken: u64,
+    /// The digest of the bytes it held.
+    digest: u64,
+    /// Its uploads.
+    uploads: u32,
+}
+
+impl Before {
+    /// What `copy` holds and how it stands now.
+    fn of(copy: &Arc<PcTexture>) -> Self {
+        Self {
+            copy: Arc::clone(copy),
+            state: copy.state(),
+            taken: copy.taken.load(Ordering::Acquire),
+            digest: copy.digest.load(Ordering::Acquire),
+            uploads: copy.uploads.load(Ordering::Relaxed),
+        }
+    }
+
+    /// Puts it all back, so the copy is asked again as though the upload
+    /// had never been recorded.
+    pub fn put_back(self) {
+        self.copy.swap_state(self.state);
+        self.copy.taken.store(self.taken, Ordering::Release);
+        self.copy.digest.store(self.digest, Ordering::Release);
+        self.copy.uploads.store(self.uploads, Ordering::Relaxed);
+    }
+}
+
 /// Records into `list` the upload `staged` into `copy`: a first upload of a
 /// copy cut from a block of the card's memory after the aliasing barrier
 /// its piece takes, as the reference records one; the copy moved from its
 /// tracked state to copy-dest, which it is then, every subresource copied
 /// from the staging buffer, which the list holds, and what the copy holds
-/// noted.
-pub fn record_staged(list: &mut HostList, copy: &PcTexture, staged: Staged) {
+/// noted. What it held and how it stood before, to put back should the
+/// list never go to the queue.
+pub fn record_staged(list: &mut HostList, copy: &Arc<PcTexture>, staged: Staged) -> Before {
+    let before = Before::of(copy);
     if copy.taken.load(Ordering::Acquire) == 0 && super::pool::in_card_block(copy.texture()) {
         super::pool::begin_use(list.list(), copy.texture());
     }
@@ -2216,6 +2289,7 @@ pub fn record_staged(list: &mut HostList, copy: &PcTexture, staged: Staged) {
     copy.digest.store(staged.digest, Ordering::Release);
     copy.uploads.fetch_add(1, Ordering::Relaxed);
     list.hold_pooled(staged.buffer);
+    before
 }
 
 /// Records into the copy queue's `list` the upload `staged` into `copy`,
