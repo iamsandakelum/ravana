@@ -15,19 +15,17 @@ use ravana_programs::archive::{self, Record as Packed};
 use ravana_programs::pack::states::Named;
 use ravana_programs::pack::{self, Pack, effects, stream};
 
-use super::book::{PIPELINES, SHADERS, pipeline_record, shader_record, stage_number};
+use super::book::{self, PIPELINES, SHADERS, pipeline_record, shader_record, stage_number};
 use super::record::Record;
-use super::{library, translation, walk};
+use super::shipped::ARCHIVE;
+use super::walk;
 
-/// The game's shader archive, in its folder.
-const ARCHIVE: &str = "shaders.rpf";
-
-/// The pack's folder under the pipeline library's.
+/// The pack's folder under the book's.
 pub const FOLDER: &str = "pack";
 
-/// The pack's folder: the cache's pipeline library's, then [`FOLDER`].
+/// The pack's folder: the book's, then [`FOLDER`].
 pub fn folder() -> Option<PathBuf> {
-    translation::cache_root().map(|root| root.join(library::FOLDER).join(FOLDER))
+    book::folder().map(|folder| folder.join(FOLDER))
 }
 
 /// The container a digest names, unpacked; none where the archive has
@@ -133,31 +131,6 @@ fn put(path: &Path, bytes: &[u8]) -> Result<(), String> {
         .map_err(|error| format!("{}: {error}", beside.display()))?;
     drop(out);
     std::fs::rename(&beside, path).map_err(|error| format!("{}: {error}", path.display()))
-}
-
-/// The request a warm process answers by writing the pack's book.
-pub const REQUEST: &str = "pack";
-
-/// The exit code of a request whose game or pack could not be read.
-const UNREAD: u32 = 4;
-
-/// Answers a warm process's `pack` request: writes the book of the pack in
-/// the game folder `RAVANA_GAME_DIR` names and tells standard output
-/// `pack <count>`, or `pack refused <why>`; the process's exit code.
-pub fn request() -> u32 {
-    let made = std::env::var_os("RAVANA_GAME_DIR")
-        .map(PathBuf::from)
-        .ok_or_else(|| String::from("RAVANA_GAME_DIR names no game folder"))
-        .and_then(|game| write(&game));
-    let mut out = std::io::stdout().lock();
-    let line = match &made {
-        Ok(count) => format!("pack {count}"),
-        Err(why) => format!("pack refused {why}"),
-    };
-    if writeln!(out, "{line}").and_then(|()| out.flush()).is_err() {
-        return 1;
-    }
-    if made.is_ok() { 0 } else { UNREAD }
 }
 
 #[cfg(test)]
