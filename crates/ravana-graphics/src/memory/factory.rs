@@ -4,7 +4,7 @@
 //! write-back too, that shaders also write; buffers in the card's own
 //! memory that shaders write; read-back buffers. Each is committed, but a
 //! buffer for lists alone is placed in a kept heap with
-//! `RAVANA_PLACED_BUFFERS=1` where it can be. Buffers the processor
+//! `RAVANA_PLACED_BUFFERS` unless 0, where it can be. Buffers the processor
 //! reaches are mapped once, for good. New memory is made not resident,
 //! then resident and mapped before anything names it, where the residency
 //! rule asks. A buffer that cannot be made is warned of with its size, and
@@ -193,7 +193,7 @@ pub fn make(host: &Host, kind: Kind, size: u64) -> Option<Buffer> {
 }
 
 /// A buffer as [`make`] makes it for lists sent after it alone, never
-/// named in a descriptor heap: with `RAVANA_PLACED_BUFFERS=1` cut from a
+/// named in a descriptor heap: unless `RAVANA_PLACED_BUFFERS=0` cut from a
 /// kept heap where it can be, as [`cut`] cuts it, else committed and
 /// resident, its mapping not waited for, as the lists sent after a mapping
 /// wait for it themselves. Its callers write its bytes before anything
