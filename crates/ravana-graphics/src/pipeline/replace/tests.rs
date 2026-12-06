@@ -227,7 +227,7 @@ fn replacements_take_the_code_alone() {
     assert_eq!(undeclared(&program, &replacement), None);
     let replaced = swapped(program.clone(), &replacement);
     assert_eq!(replaced.finished.container, bytes);
-    assert!(replaced.finished.inexact.is_empty());
+    assert_eq!(replaced.finished.inexact, [] as [&str; 0]);
     let mut expected = program;
     expected.finished.container = bytes;
     expected.finished.inexact.clear();

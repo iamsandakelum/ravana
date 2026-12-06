@@ -166,8 +166,7 @@ fn folder() -> &'static Found {
     READ.get_or_init(|| {
         FOLDER
             .get()
-            .map(|folder| read_folder(Path::new(folder)))
-            .unwrap_or_default()
+            .map_or_default(|folder| read_folder(Path::new(folder)))
     })
 }
 
@@ -253,8 +252,7 @@ pub fn read(
     let container = Container::parse(&bytes).map_err(|error| format!("no container: {error}"))?;
     let size = bytes
         .get(24..28)
-        .map(|size| u32::from_le_bytes([size[0], size[1], size[2], size[3]]))
-        .unwrap_or_default();
+        .map_or_default(|size| u32::from_le_bytes([size[0], size[1], size[2], size[3]]));
     if usize::try_from(size).ok() != Some(bytes.len()) || bytes.len() < HEADER {
         return Err(format!("{} bytes, its container {size}", bytes.len()));
     }
