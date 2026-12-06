@@ -7,19 +7,23 @@ use std::sync::Arc;
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_PLACED_SUBRESOURCE_FOOTPRINT, D3D12_SUBRESOURCE_FOOTPRINT, D3D12_TEXTURE_COPY_LOCATION,
     D3D12_TEXTURE_COPY_LOCATION_0, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-    D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+    D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, ID3D12Resource,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
+use windows::core::Interface;
 
 use super::descriptor::heap;
 use crate::descriptor::heap::{DescriptorHeap, heap_of};
 use crate::descriptor::pc::rebuild_slot;
-use crate::descriptor::write::placed_resource;
+use crate::descriptor::record::{self, Named, VIEW_TAG};
+use crate::descriptor::write::{placed_resource, shader_resource};
 use crate::host::Host;
 use crate::list::host::HostList;
 use crate::memory::factory::{Kind, make};
 use crate::object::{Object, S_OK};
-use crate::resource::copies::{PcTexture, transition};
+use crate::resource::copies::{Ask, PcTexture, copy_of, transition};
+use crate::resource::objects::{create_at, token_of};
+use crate::resource::placed::description_of;
 use crate::resource::tokens::{self, Layer, RESTING, Range, TOKEN_BIT, send_from, shape};
 
 /// The copy-source state.
@@ -277,4 +281,84 @@ fn token_slots_show_their_texture_once_sent() {
     let release: unsafe extern "system" fn(*mut std::ffi::c_void) -> u32 =
         unsafe { super::method(views, 0x10) };
     assert_eq!(unsafe { release(views) }, 0);
+}
+
+/// On the card: a loaded token's texture, detiled at its hand-out, is sent
+/// by the next drain; its level images then come back from the card, each
+/// the texels its level was tiled from, the reader waiting for them.
+#[test]
+fn loaded_level_images_come_back_from_the_card() {
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    ravana_sys::probe::install();
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let tokens: &'static Layer = Box::leak(Box::new(Layer::new(false)));
+    let whole = image();
+    let token = tokens
+        .hand_out_loaded(&range(tokens::Kind::Loaded, 0), whole.as_ptr().addr())
+        .unwrap();
+    drain(tokens, host);
+    for level in [0, 2] {
+        let side = 64_usize >> level;
+        let image = tokens.level_image(token, level, 0).unwrap();
+        assert_eq!(&*image.bytes, &texels(level, side * side * 4)[..]);
+    }
+    assert_eq!(tokens.count(tokens::Count::ImagesRead), 2);
+    tokens.field_names(token, false);
+}
+
+/// On the card: the device's object at a loaded token stands for the
+/// token's texture with no copy of its own, and mapping it is refused; a
+/// shader view the title writes of it is a record of the token's view, the
+/// token where the address goes; and the token goes once both the memory
+/// field and the object let go of it.
+#[test]
+fn objects_at_loaded_tokens_stand_for_their_texture() {
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    ravana_sys::probe::install();
+    if crate::host::host().is_none() {
+        return;
+    }
+    let layer = tokens::layer();
+    let whole = image();
+    let token = layer
+        .hand_out_loaded(&range(tokens::Kind::Loaded, 0), whole.as_ptr().addr())
+        .unwrap();
+    let described = description_of(&description());
+    let mut object = std::ptr::null_mut();
+    let made = unsafe {
+        create_at(
+            std::ptr::null_mut(),
+            token,
+            &raw const described,
+            0,
+            std::ptr::null(),
+            &ID3D12Resource::IID,
+            &raw mut object,
+        )
+    };
+    assert_eq!(made, S_OK);
+    let at = object.expose_provenance();
+    assert_eq!(unsafe { token_of(at) }, Some(token));
+    assert!(unsafe { copy_of(at, Ask::Make) }.is_none());
+    let resource = unsafe { ID3D12Resource::from_raw(object) };
+    let mut mapped = std::ptr::null_mut();
+    assert!(unsafe { resource.Map(0, None, Some(&raw mut mapped)) }.is_err());
+    let mut slot = [0_u32; 8];
+    let handle = slot.as_mut_ptr().expose_provenance();
+    unsafe { shader_resource(std::ptr::null_mut(), object, std::ptr::null(), handle) };
+    let (i, g) = unsafe { record::read(handle, VIEW_TAG) }.unwrap();
+    let Named::Token { bits, .. } = record::named(i, g) else {
+        panic!("not a token's record");
+    };
+    assert_eq!(tokens::from_record(bits), token);
+    layer.field_names(token, false);
+    assert!(layer.is_loaded(token));
+    drop(resource);
+    assert!(!layer.is_loaded(token));
 }

@@ -13,6 +13,7 @@
 
 mod card;
 mod game;
+mod loaded;
 mod reader;
 mod residency;
 mod swap;
@@ -286,6 +287,12 @@ pub(crate) fn count_swap(texinfo: u64, entry: u64) {
     }
 }
 
+/// Whether the pages loaded textures were placed in are given up at each
+/// placement's end.
+pub(crate) fn loaded_pages_given_up() -> bool {
+    loaded::pages_given_up()
+}
+
 /// Whether the calling thread is making the one readback's own item,
 /// whose sizing reads the texture's token as the reader means it to.
 pub(crate) fn reading_back() -> bool {
@@ -386,6 +393,9 @@ pub(crate) fn install(base: usize, build: Option<&str>) {
         None
     };
     let carded = card::asked() && known.is_some_and(|hooks| card::install(base, hooks));
+    if carded && let Some(hooks) = known {
+        loaded::install(base, hooks);
+    }
     let Some(hooks) = watched else {
         return;
     };
