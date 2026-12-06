@@ -276,7 +276,8 @@ impl Run {
         let apart = flying && super::send::begin(host);
         let begun = flying
             .then(|| ravana_watch::ask::begin_submission(super::pending::asked(&self.lists())));
-        let (drained, mut steps, late) = self.clear_the_way(host, flying);
+        let (drained, mut steps, late) =
+            costs::timed_outer(Part::Clearing, || self.clear_the_way(host, flying));
         let mut early = if drained { after_waiting(early) } else { early };
         let lists = self.lists();
         let awake = crate::memory::wide::hot();
@@ -304,24 +305,21 @@ impl Run {
             early = after_waiting(early);
         }
         let round = self.round_for(host, early);
-        let (plan, readbacks) = self.plans(host, steps.as_mut(), handed);
-        for side in &self.sides {
-            crate::draw::clamped::budget(side.host.submitting());
-        }
-        for side in &self.sides {
-            crate::memory::uploaded::submitting(side.host.open_uses());
-        }
-        let (registry, drained) = send_ahead(host);
+        let (plan, readbacks) =
+            costs::timed_outer(Part::Plans, || self.plans(host, steps.as_mut(), handed));
+        let (registry, drained) = costs::timed_outer(Part::Ahead, || self.ahead(host));
         let LeadIns {
             mut leads,
             mut lists,
             mut cuts,
             firsts,
         } = costs::timed(Part::LeadIns, || self.lead_ins(host, parts));
-        if let Some(overlay) = self.overlay_takes(host) {
-            leads.push(overlay);
-        }
-        put_ahead(registry, &mut leads, &mut lists, &mut cuts);
+        costs::timed_outer(Part::Ahead, || {
+            if let Some(overlay) = self.overlay_takes(host) {
+                leads.push(overlay);
+            }
+            put_ahead(registry, &mut leads, &mut lists, &mut cuts);
+        });
         if apart {
             costs::add(Cost::Preparing, started.elapsed(), 0);
             drop(awake);
@@ -336,8 +334,10 @@ impl Run {
                 readbacks,
                 spent: Vec::new(),
             };
-            queue_stamped(host, &mut lists, &cuts, &mut landing);
-            landing.publish(host, round);
+            costs::timed_outer(Part::Queueing, || {
+                queue_stamped(host, &mut lists, &cuts, &mut landing);
+                landing.publish(host, round);
+            });
             return;
         }
         costs::timed(Part::RoundWait, || round.wait());
@@ -358,9 +358,11 @@ impl Run {
             spent: Vec::new(),
         };
         let running = Instant::now();
-        queue_stamped(host, &mut lists, &cuts, &mut landing);
+        costs::timed_outer(Part::Queueing, || {
+            queue_stamped(host, &mut lists, &cuts, &mut landing);
+        });
         if flying {
-            landing.fly(host);
+            costs::timed_outer(Part::Queueing, || landing.fly(host));
             return;
         }
         if let Err(error) = host.run_now(&[]) {
@@ -368,6 +370,20 @@ impl Run {
         }
         costs::add(Cost::Card, running.elapsed(), 0);
         landing.land(host);
+    }
+
+    /// What goes ahead of its lists on `host` before their lead-ins: each
+    /// list's budget of clamps, the buffer objects its lists used under
+    /// open locks, and the registry's and the streamed levels' sends, as
+    /// [`send_ahead`] gives them.
+    fn ahead(&self, host: &Host) -> (Option<HostList>, Option<crate::resource::tokens::Drained>) {
+        for side in &self.sides {
+            crate::draw::clamped::budget(side.host.submitting());
+        }
+        for side in &self.sides {
+            crate::memory::uploaded::submitting(side.host.open_uses());
+        }
+        send_ahead(host)
     }
 
     /// What its lists' shaders, and the title copies `steps` did on the
