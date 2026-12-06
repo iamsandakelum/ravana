@@ -67,9 +67,10 @@ unsafe fn poke<T>(at: usize, value: T) {
 
 /// In the place of the pager's `init(window_size, pool_size)`: the arena,
 /// of the window's size or of the window the boot reserved, given as both
-/// windows; no pool, no pool view, no copy queue. 0 when the windows are
-/// set already or the arena cannot be reserved.
-unsafe extern "system" fn init(window_size: u64, _pool_size: u64) -> u64 {
+/// windows, holding no more than the pool asked for; no pool, no pool view,
+/// no copy queue. 0 when the windows are set already or the arena cannot
+/// be reserved.
+unsafe extern "system" fn init(window_size: u64, pool_size: u64) -> u64 {
     let Some(game) = GAME.get() else {
         return 0;
     };
@@ -88,7 +89,7 @@ unsafe extern "system" fn init(window_size: u64, _pool_size: u64) -> u64 {
         tracing::error!(target: "xmem", size, "the arena of streamed memory could not be reserved; the streaming pager's windows stay unset");
         return 0;
     };
-    pager::open(arena, bytes);
+    pager::open(arena, bytes, pool_size);
     let at = u64::try_from(arena).unwrap_or(0);
     unsafe { poke(game.window_size, size) };
     unsafe { poke(game.window_b, at) };

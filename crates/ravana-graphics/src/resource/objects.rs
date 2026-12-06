@@ -439,8 +439,9 @@ pub unsafe extern "system" fn create_heap(
 }
 
 /// A new resource handed to the title as `iid`, a buffer registered with
-/// the copies of title memory and a texture the card writes noted as the
-/// writer at its address for alias copies.
+/// the copies of title memory, and told to the buffer objects, which
+/// decide a buffer the title is making there now, and a texture the card
+/// writes noted as the writer at its address for alias copies.
 ///
 /// # Safety
 ///
@@ -450,6 +451,7 @@ unsafe fn make(resource: Resource, iid: *const GUID, out: *mut *mut c_void) -> i
     let state = unsafe { Object::<Resource>::state(made) };
     if let Some((address, width)) = state.buffer_memory() {
         crate::memory::table::register(address, width, made.expose_provenance());
+        crate::memory::uploaded::registering(address, width);
     }
     super::alias::note_writer(
         made.expose_provenance(),

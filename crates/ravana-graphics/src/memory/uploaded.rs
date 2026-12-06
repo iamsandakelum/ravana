@@ -1,0 +1,1176 @@
+//! Buffer objects of the game's write-combined and coherent heaps that its
+//! processor writes and the card only reads. Which buffers are such
+//! objects is decided as the game makes them, at the moment the making
+//! asks the device for a resource at the buffer's memory, so whatever the
+//! making itself sets up there already finds the object, or at the
+//! making's return when it asked for none: the making allocated the
+//! object's memory, or was handed memory no other buffer holds, all of it
+//! in the write-combined heap or in a reservation labelled coherent; it is
+//! bound for no write of the card's (unordered access, or a copy's
+//! destination; a member of the ring of buffer objects is judged without
+//! its copy-destination bit); and it is not marked as read back by the
+//! processor. An object's copy is made in the card's memory at its first
+//! use, the whole object then taken from title memory and queued before the
+//! copy can be found, and taken again at every close of a write lock on it;
+//! the uploads go up on the copy queue ahead of the next submission, and
+//! nothing asks the write log about the object, brings it up, compares it
+//! or brings it back. A list that reads it while a write lock on it is
+//! open is noted, and its bytes as they are then go up ahead of that
+//! list's submission. A read lock on it, shader writes declared on its
+//! copy, a title copy into it, or a write of Ravana's into its title memory
+//! take it out of the class for good: the slots made on its copy are made
+//! again at their next use, and from then on it is copied as any other
+//! buffer. A copy or upload memory that cannot be had takes it out too,
+//! so no copy is ever read before its bytes are there. Its release takes
+//! it out of the registry; lists holding its copy keep it.
+//! `RAVANA_BUFFER_OBJECTS=1` turns the class on, and with
+//! `RAVANA_BUFFER_OBJECTS_COUNT=1` objects are registered and counted only,
+//! their buffers copied as before. With `RAVANA_BUFFER_OBJECTS_CHECK=1`
+//! each object's bytes are digested at its registration, at every upload
+//! and at a close before its first use, and a sweep digests up to 16 MiB of
+//! objects with no lock open each frame: one whose bytes changed with no
+//! event between is a write of the title's outside its locks, counted and
+//! told.
+
+use std::cell::RefCell;
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, PoisonError, RwLock, Weak};
+
+use ravana_core::switches::{Flag, Rule};
+
+use super::arena::{Arenas, Made, Piece};
+use super::copy::Copy;
+use super::copy_queue::{self, Up};
+use super::factory::{self, Kind};
+use super::finals::{Buffer, Lock};
+use crate::host::Host;
+
+/// Whether buffer objects are registered: `RAVANA_BUFFER_OBJECTS`, only
+/// with 1.
+static BUFFER_OBJECTS: Flag = Flag::new("RAVANA_BUFFER_OBJECTS", Rule::OnlyIfOne);
+
+/// Whether objects are registered and counted only, their buffers copied
+/// as before: `RAVANA_BUFFER_OBJECTS_COUNT`, only with 1.
+static COUNT_ONLY: Flag = Flag::new("RAVANA_BUFFER_OBJECTS_COUNT", Rule::OnlyIfOne);
+
+/// Whether the tests register objects whatever the switch says.
+#[cfg(test)]
+pub(crate) static TESTED: AtomicBool = AtomicBool::new(false);
+
+/// Whether objects are swept for writes with no event:
+/// `RAVANA_BUFFER_OBJECTS_CHECK`, only with 1.
+static CHECK: Flag = Flag::new("RAVANA_BUFFER_OBJECTS_CHECK", Rule::OnlyIfOne);
+
+/// Whether the tests sweep objects whatever the switch says.
+#[cfg(test)]
+pub(crate) static CHECK_TESTED: AtomicBool = AtomicBool::new(false);
+
+/// The bytes of objects the sweep digests in a frame, at most.
+const SWEEP_BYTES: usize = 16 << 20;
+
+/// One past the frame the sweep last ran in.
+static SWEPT: AtomicU64 = AtomicU64::new(0);
+
+/// Where the sweep goes on from: past the last object it digested.
+static CURSOR: AtomicUsize = AtomicUsize::new(0);
+
+/// The XMem flags and protection of the game's write-combined heap.
+const WRITE_COMBINED_HEAP: (u64, u32) = (0x283, 0x2404);
+
+/// The label in a reservation's protection of memory the card reads
+/// coherently.
+const COHERENT: u32 = 0x2_0000;
+
+/// The step a copy's bytes are made on.
+const COPY_STEP: u64 = 64 << 10;
+
+/// The bit of a buffer's memory flags its making sets when it allocated
+/// the memory.
+const ALLOCATED: u16 = 4;
+
+/// The heap an object lies in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Heap {
+    /// The write-combined heap.
+    WriteCombined = 0,
+    /// A reservation labelled coherent.
+    Coherent = 1,
+}
+
+/// Why a buffer the game made is not an object of the class.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Out {
+    /// Bound for a write of the card's.
+    CardWrites = 0,
+    /// Marked as read back by the processor.
+    ReadBack = 1,
+    /// Its memory lies outside both heaps, or partly.
+    Elsewhere = 2,
+    /// Its memory was handed to it and another buffer holds part of it.
+    Over = 3,
+    /// Its memory was handed to it and the device made a resource there
+    /// as it was made.
+    Api = 4,
+    /// The card writes it and the processor reads it back: another class.
+    ReadBackObject = 5,
+}
+
+/// Why an object left the class.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Leave {
+    /// A read lock on it: the processor reads there.
+    ReadLock = 1,
+    /// A list declared shader writes on its copy.
+    ShaderWrites = 2,
+    /// A title copy, a resolve or a write of the card's into title memory
+    /// wrote into it.
+    CopyDestination = 3,
+    /// Ravana wrote its title memory.
+    OurWrite = 4,
+    /// Its copy or upload memory could not be had.
+    NoMemory = 5,
+}
+
+/// What the game asks of a buffer as it starts making it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "four answers the game's making gives apart"
+)]
+pub struct Creating {
+    /// Its bind flags.
+    pub bind: u16,
+    /// Its memory flags as they stand before the making.
+    pub flags: u16,
+    /// Whether the making allocates its memory.
+    pub allocates: bool,
+    /// Whether the making is given initial data.
+    pub initial_data: bool,
+    /// Whether it is made by a ring's fill.
+    pub ring: bool,
+    /// Whether that ring is the ring of buffer objects.
+    pub object_ring: bool,
+}
+
+impl Creating {
+    /// The bind flags the class judges it by: a member of the ring of
+    /// buffer objects without its copy-destination bit, where unordered
+    /// access is not bound.
+    const fn class_bind(self) -> u16 {
+        if self.object_ring && self.bind & 0x80 == 0 {
+            self.bind & !0x100
+        } else {
+            self.bind
+        }
+    }
+
+    /// Whether it is a texture.
+    const fn texture(self) -> bool {
+        self.flags & 0x1F80 == 0x980
+    }
+}
+
+/// A making under way on a thread: what it asked, the first resource the
+/// device made inside it, the object registered then and what was decided.
+#[derive(Debug)]
+struct Making {
+    /// What it asked.
+    asked: Creating,
+    /// The first range the device made a buffer resource over inside it.
+    registered: Option<(usize, usize)>,
+    /// The object registered then.
+    object: Option<Arc<Object>>,
+    /// Why it was left out, when it was.
+    out: Option<Out>,
+}
+
+thread_local! {
+    /// The making under way on this thread.
+    static MAKING: RefCell<Option<Making>> = const { RefCell::new(None) };
+}
+
+/// A buffer object of the class, or one that left it.
+#[derive(Debug)]
+pub struct Object {
+    /// Its first byte.
+    start: usize,
+    /// Its bytes.
+    length: usize,
+    /// The heap it lies in.
+    heap: Heap,
+    /// Whether its memory was handed to its making.
+    borrowed: bool,
+    /// 0 while in the class, else the [`Leave`] it left by.
+    left: AtomicU8,
+    /// The write locks open on it now.
+    open: AtomicU32,
+    /// Its opens, closes and uploads so far.
+    events: AtomicU64,
+    /// With the check, the digest of the bytes its copy holds, or of its
+    /// title memory before its first use; 0 when not known.
+    hash: AtomicU64,
+    /// Its copy, once made.
+    copy: Mutex<Option<Arc<Copy>>>,
+}
+
+impl Object {
+    /// Its title range, start and bytes.
+    pub fn range(&self) -> (usize, usize) {
+        (self.start, self.length)
+    }
+
+    /// Whether it is in the class still.
+    pub fn in_class(&self) -> bool {
+        self.left.load(Ordering::Acquire) == 0
+    }
+
+    /// Whether a write lock on it is open now.
+    pub fn lock_open(&self) -> bool {
+        self.open.load(Ordering::Acquire) > 0
+    }
+
+    /// Its opens, closes and uploads so far.
+    pub fn events(&self) -> u64 {
+        self.events.load(Ordering::Acquire)
+    }
+
+    /// It leaves the class for `why`, the first reason alone counted; the
+    /// slots made on its copy are made again at their next use.
+    pub fn leave(&self, why: Leave) {
+        if self
+            .left
+            .compare_exchange(0, why as u8, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        count(LEFT + why as usize - 1, 1);
+        if let Some(copy) = self.copy() {
+            LEFT_COPIES
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(Arc::downgrade(&copy));
+        }
+    }
+
+    /// Its copy, once made.
+    fn copy(&self) -> Option<Arc<Copy>> {
+        self.copy
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+}
+
+/// The objects by start; they never overlap.
+static OBJECTS: RwLock<BTreeMap<usize, Arc<Object>>> = RwLock::new(BTreeMap::new());
+
+/// Whether any object was registered, asked first on the busy paths.
+static ANY: AtomicBool = AtomicBool::new(false);
+
+/// The write locks opened on objects of the class since the start.
+static OPENED: AtomicU64 = AtomicU64::new(0);
+
+/// Whether the release of buffers on memory handed to them is heard, which
+/// objects on such memory need.
+static BORROWED_RELEASES: AtomicBool = AtomicBool::new(false);
+
+/// The copies of objects that left the class, whose slots are to be made
+/// again.
+static LEFT_COPIES: Mutex<Vec<Weak<Copy>>> = Mutex::new(Vec::new());
+
+/// What [`COUNTS`] counts, in order.
+#[derive(Debug, Clone, Copy)]
+enum Counted {
+    /// Objects registered, in the write-combined heap.
+    Registered = 0,
+    /// Objects registered in a coherent reservation.
+    RegisteredCoherent = 1,
+    /// Their bytes.
+    RegisteredBytes = 2,
+    /// Objects registered as the device made their resource.
+    ByDevice = 3,
+    /// Objects registered at their making's return.
+    AtReturn = 4,
+    /// Objects on memory handed to their making.
+    Borrowed = 5,
+    /// Objects let go at a making over them.
+    Stale = 6,
+    /// Objects released.
+    Released = 7,
+    /// Write locks opened.
+    Opened = 8,
+    /// Closes of a write lock seen open.
+    Closes = 9,
+    /// Closes of a write lock not seen open.
+    ClosesUnseen = 10,
+    /// Closes before the object's first use, which reads title memory.
+    ClosesBeforeUse = 11,
+    /// Uploads at first use.
+    FirstUploads = 12,
+    /// Uploads at a close.
+    CloseUploads = 13,
+    /// Uploads ahead of a submission that read the object under an open
+    /// lock.
+    OpenUploads = 14,
+    /// The uploads' bytes.
+    UploadBytes = 15,
+    /// Uses under an open lock.
+    OpenUses = 16,
+    /// Objects submitted with a lock open still.
+    SubmittedOpen = 17,
+    /// Copies of title memory made over the two heaps by the windows.
+    Windows = 18,
+    /// Objects the sweep digested.
+    Swept = 19,
+    /// Their bytes.
+    SweptBytes = 20,
+    /// Objects the sweep found changed with no event.
+    ChangedUnseen = 21,
+    /// Objects left, by [`Leave`], from here.
+    Left = 22,
+    /// Buffers left out, by [`Out`], from here.
+    Out = 27,
+}
+
+/// Where [`COUNTS`] counts objects left, by [`Leave`].
+const LEFT: usize = Counted::Left as usize;
+
+/// Where [`COUNTS`] counts buffers left out, by [`Out`].
+const OUT: usize = Counted::Out as usize;
+
+/// How many kinds [`COUNTS`] counts.
+const COUNTED: usize = OUT + 6;
+
+/// What was counted since the meter last spoke, in the order of
+/// [`Counted`].
+static COUNTS: [AtomicU64; COUNTED] = [const { AtomicU64::new(0) }; COUNTED];
+
+/// Whether the line was given to the meter.
+static SPEAKING: AtomicBool = AtomicBool::new(false);
+
+/// Counts `amount` at `at` of [`COUNTS`].
+fn count(at: usize, amount: u64) {
+    COUNTS[at].fetch_add(amount, Ordering::Relaxed);
+}
+
+/// Counts `amount` of `what`.
+fn tally(what: Counted, amount: u64) {
+    count(what as usize, amount);
+}
+
+/// The objects, read.
+fn objects() -> std::sync::RwLockReadGuard<'static, BTreeMap<usize, Arc<Object>>> {
+    OBJECTS.read().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The objects, to change.
+fn objects_mut() -> std::sync::RwLockWriteGuard<'static, BTreeMap<usize, Arc<Object>>> {
+    OBJECTS.write().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Whether buffer objects are registered at all: `RAVANA_BUFFER_OBJECTS`,
+/// or a test that turned them on.
+pub fn wanted() -> bool {
+    #[cfg(test)]
+    if TESTED.load(Ordering::Relaxed) {
+        return true;
+    }
+    BUFFER_OBJECTS.on()
+}
+
+/// Whether objects' copies answer for their memory, as they do unless
+/// they are counted only.
+fn copies_on() -> bool {
+    wanted() && !COUNT_ONLY.on()
+}
+
+/// Whether objects are swept for writes with no event:
+/// `RAVANA_BUFFER_OBJECTS_CHECK`, or a test that turned the sweep on.
+fn checking() -> bool {
+    #[cfg(test)]
+    if CHECK_TESTED.load(Ordering::Relaxed) {
+        return true;
+    }
+    CHECK.on()
+}
+
+/// The digest of title memory `[start, start + length)` now, never 0; 0
+/// where it cannot be read in place.
+fn digest_now(start: usize, length: usize) -> u64 {
+    crate::resource::copies::digest_in_place(start, length).map_or(0, |digest| digest.max(1))
+}
+
+/// Once a frame, with the check: up to 16 MiB of objects of the class
+/// with no lock open digested, in address order from where the last sweep
+/// stopped.
+fn sweep() {
+    if !checking() || !ANY.load(Ordering::Acquire) {
+        return;
+    }
+    let frame = crate::queue::presents();
+    if SWEPT.swap(frame + 1, Ordering::AcqRel) == frame + 1 {
+        return;
+    }
+    let next = sweep_from(CURSOR.load(Ordering::Relaxed));
+    CURSOR.store(next, Ordering::Relaxed);
+}
+
+/// Digests up to 16 MiB of objects of the class with no lock open, in
+/// address order from `cursor` and round from the lowest: one whose bytes
+/// differ from those it was last known to hold, with no event since, is a
+/// write of the title's outside its locks, counted, told the first 16
+/// times and then at powers of two, and known to hold them from then on;
+/// one an event or a lock met while it was digested is left for the next
+/// sweep. Where the next sweep goes on from.
+fn sweep_from(cursor: usize) -> usize {
+    let picked: Vec<Arc<Object>> = {
+        let map = objects();
+        let mut bytes = 0;
+        let mut picked = Vec::new();
+        for (_, object) in map.range(cursor..).chain(map.range(..cursor)) {
+            if bytes >= SWEEP_BYTES {
+                break;
+            }
+            if object.in_class() && !object.lock_open() {
+                bytes += object.length;
+                picked.push(Arc::clone(object));
+            }
+        }
+        picked
+    };
+    let mut next = cursor;
+    for object in &picked {
+        next = object.start + object.length;
+        let events = object.events();
+        let now = digest_now(object.start, object.length);
+        if now == 0 || object.events() != events || object.lock_open() {
+            continue;
+        }
+        tally(Counted::Swept, 1);
+        tally(
+            Counted::SweptBytes,
+            u64::try_from(object.length).unwrap_or(0),
+        );
+        let before = object.hash.swap(now, Ordering::AcqRel);
+        if before != 0 && before != now {
+            static TOLD: AtomicU64 = AtomicU64::new(0);
+            tally(Counted::ChangedUnseen, 1);
+            let told = TOLD.fetch_add(1, Ordering::Relaxed) + 1;
+            if told <= 16 || told.is_power_of_two() {
+                tracing::warn!(target: "d3d12", told, start = format_args!("{:#x}", object.start), bytes = object.length, heap = ?object.heap, used = object.copy().is_some(), "a buffer object's bytes changed with no lock or upload between: the title wrote it outside its locks");
+            }
+        }
+    }
+    next
+}
+
+/// The release of buffers on memory handed to them is heard from now on,
+/// so objects may be registered on such memory.
+pub fn hear_borrowed_releases() {
+    BORROWED_RELEASES.store(true, Ordering::Release);
+}
+
+/// The objects of `map` sharing a byte with `[at, end)`.
+fn meeting(
+    map: &BTreeMap<usize, Arc<Object>>,
+    (at, end): (usize, usize),
+) -> impl Iterator<Item = &Arc<Object>> {
+    map.range(..end)
+        .rev()
+        .take_while(move |(_, object)| object.start + object.length > at)
+        .map(|(_, object)| object)
+}
+
+/// The heap `[start, start + length)` lies in, all of it, when one holds it.
+fn heap_of(start: usize, length: usize) -> Option<Heap> {
+    let (flags, protect) = ravana_watch::reservations::holding(start, length)?;
+    if (flags, protect) == WRITE_COMBINED_HEAP {
+        Some(Heap::WriteCombined)
+    } else if protect & COHERENT != 0 {
+        Some(Heap::Coherent)
+    } else {
+        None
+    }
+}
+
+/// The class's rule for a buffer bound `bind`, of memory flags `flags`,
+/// over `[start, start + length)`: the heap it lies in, or why it is left
+/// out.
+///
+/// # Errors
+///
+/// Why it is not of the class.
+pub fn decide(bind: u16, flags: u16, (start, length): (usize, usize)) -> Result<Heap, Out> {
+    if bind & 0x80 != 0 || bind == 0x104 || bind == 0x108 {
+        return Err(Out::CardWrites);
+    }
+    if (flags >> 3) & 2 != 0 {
+        return Err(Out::ReadBack);
+    }
+    heap_of(start, length).ok_or(Out::Elsewhere)
+}
+
+/// Registers an object over `[start, start + length)` in `heap`, borrowed
+/// when its memory was handed to its making, in place of every object
+/// sharing a byte with it, whose release was not seen and whose copies
+/// lists keep: the object.
+fn register(start: usize, length: usize, heap: Heap, borrowed: bool) -> Arc<Object> {
+    let object = Arc::new(Object {
+        start,
+        length,
+        heap,
+        borrowed,
+        left: AtomicU8::new(0),
+        open: AtomicU32::new(0),
+        events: AtomicU64::new(0),
+        hash: AtomicU64::new(if checking() {
+            digest_now(start, length)
+        } else {
+            0
+        }),
+        copy: Mutex::new(None),
+    });
+    let stale = {
+        let mut map = objects_mut();
+        let over: Vec<usize> = meeting(&map, (start, start + length))
+            .map(|known| known.start)
+            .collect();
+        for gone in &over {
+            map.remove(gone);
+        }
+        map.insert(start, Arc::clone(&object));
+        over.len()
+    };
+    ANY.store(true, Ordering::Release);
+    tally(Counted::Stale, u64::try_from(stale).unwrap_or(0));
+    tally(
+        match heap {
+            Heap::WriteCombined => Counted::Registered,
+            Heap::Coherent => Counted::RegisteredCoherent,
+        },
+        1,
+    );
+    tally(Counted::RegisteredBytes, u64::try_from(length).unwrap_or(0));
+    if borrowed {
+        tally(Counted::Borrowed, 1);
+    }
+    if !SPEAKING.swap(true, Ordering::Relaxed) {
+        crate::output::meter::add_speaker(speak);
+    }
+    object
+}
+
+/// Lets go of the objects sharing a byte with `[start, start + length)`, a
+/// making over them whose memory they held: counted as stale.
+fn let_go_over(start: usize, length: usize) {
+    if length == 0 || !ANY.load(Ordering::Acquire) {
+        return;
+    }
+    let mut map = objects_mut();
+    let over: Vec<usize> = meeting(&map, (start, start + length))
+        .map(|known| known.start)
+        .collect();
+    for gone in &over {
+        map.remove(gone);
+    }
+    drop(map);
+    tally(Counted::Stale, u64::try_from(over.len()).unwrap_or(0));
+}
+
+/// The game starts making a buffer as `asked` says: this thread's making
+/// under way, until [`create_ended`].
+pub fn creating(asked: Creating) {
+    if !wanted() {
+        return;
+    }
+    MAKING.with(|making| {
+        *making.borrow_mut() = Some(Making {
+            asked,
+            registered: None,
+            object: None,
+            out: None,
+        });
+    });
+}
+
+/// The device makes a buffer resource over `[start, start + width)`: when
+/// it is the first one inside a making under way on this thread that
+/// allocates the memory, the making is decided now, so whatever it sets up
+/// there already finds the object. A buffer the card writes and the
+/// processor reads back is another class's.
+pub fn registering(start: u64, width: u64) {
+    let (Ok(start), Ok(length)) = (usize::try_from(start), usize::try_from(width)) else {
+        return;
+    };
+    MAKING.with(|making| {
+        let mut making = making.borrow_mut();
+        let Some(making) = making.as_mut() else {
+            return;
+        };
+        if making.registered.is_some() {
+            return;
+        }
+        making.registered = Some((start, length));
+        let asked = making.asked;
+        if !asked.allocates || length == 0 || asked.texture() {
+            return;
+        }
+        if asked.bind & 0x80 != 0 && (asked.flags >> 3) & 2 != 0 && heap_of(start, 1).is_some() {
+            making.out = Some(Out::ReadBackObject);
+            return;
+        }
+        match decide(asked.class_bind(), asked.flags, (start, length)) {
+            Ok(heap) => {
+                making.object = Some(register(start, length, heap, false));
+                tally(Counted::ByDevice, 1);
+            }
+            Err(why) => making.out = Some(why),
+        }
+    });
+}
+
+/// The making under way on this thread returned, having made `made`: an
+/// object registered inside it stands; else one that allocated its memory
+/// and asked the device for no resource is decided now, over its count of
+/// elements times their stride, and one on memory handed to it is
+/// registered when nothing holds that memory and the device made no
+/// resource there, its release heard. A making that allocated and made no
+/// object lets go of the objects over its memory. Whether an object holds
+/// the buffer, so nothing else is made of it.
+pub fn created(made: Buffer) -> bool {
+    let Some(making) = MAKING.with(|making| making.borrow_mut().take()) else {
+        return false;
+    };
+    if made.memory == 0 || made.length == 0 || making.asked.texture() {
+        return false;
+    }
+    let allocated = made.flags & ALLOCATED != 0;
+    if let Some(object) = making.object {
+        if object.start != made.memory {
+            static SAID: AtomicBool = AtomicBool::new(false);
+            if !SAID.swap(true, Ordering::Relaxed) {
+                tracing::warn!(target: "d3d12", resource = format_args!("{:#x}", object.start), memory = format_args!("{:#x}", made.memory), "a buffer object's resource does not start at its memory");
+            }
+        }
+        return true;
+    }
+    let decided = if allocated {
+        match (making.out, making.registered) {
+            (Some(why), _) => Some(Err(why)),
+            (None, Some(_)) => None,
+            (None, None) => Some(decide(
+                making.asked.class_bind(),
+                made.flags,
+                (made.memory, made.length),
+            )),
+        }
+    } else {
+        if !BORROWED_RELEASES.load(Ordering::Acquire) || heap_of(made.memory, 1).is_none() {
+            return false;
+        }
+        Some(if making.registered.is_some() {
+            Err(Out::Api)
+        } else {
+            decide(
+                making.asked.class_bind(),
+                made.flags,
+                (made.memory, made.length),
+            )
+            .and_then(|heap| held_elsewhere(made.memory, made.length).map_or(Ok(heap), Err))
+        })
+    };
+    match decided {
+        Some(Ok(heap)) => {
+            register(made.memory, made.length, heap, !allocated);
+            if allocated {
+                tally(Counted::AtReturn, 1);
+            }
+            true
+        }
+        Some(Err(why)) => {
+            count(OUT + why as usize, 1);
+            if allocated {
+                let_go_over(made.memory, made.length);
+            }
+            false
+        }
+        None => {
+            let_go_over(made.memory, made.length);
+            false
+        }
+    }
+}
+
+/// Why memory `[start, start + length)` handed to a making cannot be an
+/// object's: another object, or a buffer the device made a resource for,
+/// holds part of it.
+fn held_elsewhere(start: usize, length: usize) -> Option<Out> {
+    let end = start + length;
+    let object = ANY.load(Ordering::Acquire) && meeting(&objects(), (start, end)).next().is_some();
+    let resource = super::table::meets_buffer(u64::try_from(start).ok()?, u64::try_from(end).ok()?);
+    (object || resource).then_some(Out::Over)
+}
+
+/// The making under way on this thread is over, made or not.
+pub fn create_ended() {
+    MAKING.with(|making| making.borrow_mut().take());
+}
+
+/// The game gives back the memory at `memory` it allocated for a buffer:
+/// the object there, unless on memory handed to its making, leaves the
+/// registry.
+pub fn released(memory: usize) {
+    if memory == 0 || !ANY.load(Ordering::Acquire) {
+        return;
+    }
+    let mut map = objects_mut();
+    if map.get(&memory).is_some_and(|object| !object.borrowed) {
+        map.remove(&memory);
+        drop(map);
+        tally(Counted::Released, 1);
+    }
+}
+
+/// The game lets go of `buffer`: when its memory was handed to it, the
+/// object there on such memory leaves the registry.
+pub fn buffer_released(buffer: Buffer) {
+    if buffer.memory == 0 || buffer.flags & ALLOCATED != 0 || !ANY.load(Ordering::Acquire) {
+        return;
+    }
+    let mut map = objects_mut();
+    if map
+        .get(&buffer.memory)
+        .is_some_and(|object| object.borrowed)
+    {
+        map.remove(&buffer.memory);
+        drop(map);
+        tally(Counted::Released, 1);
+    }
+}
+
+/// The object `lock` is on: the one at its buffer's memory, else the one
+/// holding its pointer.
+fn lock_object(lock: &Lock) -> Option<Arc<Object>> {
+    if !ANY.load(Ordering::Acquire) || lock.pointer == 0 || lock.size == 0 {
+        return None;
+    }
+    let map = objects();
+    lock.buffer
+        .and_then(|buffer| map.get(&buffer.memory).cloned())
+        .or_else(|| {
+            map.range(..=lock.pointer)
+                .next_back()
+                .map(|(_, object)| object)
+                .filter(|object| lock.pointer < object.start + object.length)
+                .cloned()
+        })
+}
+
+/// The game opened `lock`: on an object of the class, a read lock takes it
+/// out of the class and any other is noted open on it. Whether the lock
+/// was on an object of the class, so nothing else is made of it.
+pub fn locked(lock: &Lock) -> bool {
+    let Some(object) = lock_object(lock).filter(|object| object.in_class()) else {
+        return false;
+    };
+    if lock.mode == 1 {
+        object.leave(Leave::ReadLock);
+    } else {
+        object.open.fetch_add(1, Ordering::AcqRel);
+        object.events.fetch_add(1, Ordering::AcqRel);
+        OPENED.fetch_add(1, Ordering::Release);
+        tally(Counted::Opened, 1);
+    }
+    true
+}
+
+/// The game is about to close `lock`: on an object of the class, a write
+/// lock's close, seen opened or not, takes the whole object from title
+/// memory now for its copy when it has one, as its first use reads title
+/// memory otherwise. Whether the lock was on an object of the class.
+pub fn unlocking(lock: &Lock) -> bool {
+    if lock.mode == 1 {
+        return false;
+    }
+    let Some(object) = lock_object(lock).filter(|object| object.in_class()) else {
+        return false;
+    };
+    let mut open = object.open.load(Ordering::Acquire);
+    loop {
+        if open == 0 {
+            tally(Counted::ClosesUnseen, 1);
+            break;
+        }
+        match object
+            .open
+            .compare_exchange_weak(open, open - 1, Ordering::AcqRel, Ordering::Acquire)
+        {
+            Ok(_) => {
+                tally(Counted::Closes, 1);
+                break;
+            }
+            Err(now) => open = now,
+        }
+    }
+    object.events.fetch_add(1, Ordering::AcqRel);
+    let held = object.copy.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(copy) = held.as_ref() {
+        if !queue_whole(&object, copy, Counted::CloseUploads) {
+            drop(held);
+            object.leave(Leave::NoMemory);
+        }
+        return true;
+    }
+    tally(Counted::ClosesBeforeUse, 1);
+    if checking() {
+        object
+            .hash
+            .store(digest_now(object.start, object.length), Ordering::Release);
+    }
+    true
+}
+
+/// The object of the class holding all of `[at, at + length)`, if any.
+fn holding(at: usize, length: usize) -> Option<Arc<Object>> {
+    if !ANY.load(Ordering::Acquire) {
+        return None;
+    }
+    let map = objects();
+    map.range(..=at)
+        .next_back()
+        .map(|(_, object)| object)
+        .filter(|object| object.in_class() && at + length.max(1) <= object.start + object.length)
+        .cloned()
+}
+
+/// The copy of the object of the class holding title memory `[at, at +
+/// length)`, when it was made and objects' copies answer for their memory.
+pub fn copy_holding(at: u64, length: u64) -> Option<Arc<Copy>> {
+    if !copies_on() {
+        return None;
+    }
+    let (at, length) = (usize::try_from(at).ok()?, usize::try_from(length).ok()?);
+    holding(at, length)?.copy()
+}
+
+/// The copy of the object of the class holding title memory `[at, at +
+/// length)`, made on `host` when it has none: the whole object is taken
+/// from title memory and queued for the next submission before the copy
+/// can be found, so no list reads it before its bytes are there, and a
+/// close on another thread queues behind it. None where no object holds
+/// the range, objects are counted only, or the card gives no buffer or no
+/// upload memory, when the object leaves the class.
+pub fn copy_for(host: &Host, at: u64, length: u64) -> Option<Arc<Copy>> {
+    if !ANY.load(Ordering::Acquire) || !copies_on() {
+        return None;
+    }
+    let (start, bytes) = (usize::try_from(at).ok()?, usize::try_from(length).ok()?);
+    let object = holding(start, bytes)?;
+    let mut held = object.copy.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(copy) = held.as_ref() {
+        return Some(Arc::clone(copy));
+    }
+    let size = u64::try_from(object.length)
+        .ok()?
+        .next_multiple_of(COPY_STEP);
+    let Some(buffer) = factory::make(host, Kind::Unordered, size) else {
+        drop(held);
+        object.leave(Leave::NoMemory);
+        return None;
+    };
+    crate::removal::name(&buffer.resource, || {
+        format!(
+            "the copy of the buffer object at {:#x}, {} bytes",
+            object.start, object.length
+        )
+    });
+    let base = u64::try_from(object.start).ok()?;
+    let length = u64::try_from(object.length).ok()?;
+    let weak = Arc::downgrade(&object);
+    let copy = Arc::new_cyclic(|myself| Copy::uploaded(base, length, buffer, weak, myself.clone()));
+    if !queue_whole(&object, &copy, Counted::FirstUploads) {
+        drop(held);
+        object.leave(Leave::NoMemory);
+        return None;
+    }
+    *held = Some(Arc::clone(&copy));
+    drop(held);
+    Some(copy)
+}
+
+/// The objects of the class sharing a byte with `[at, at + length)` leave
+/// it for `why`.
+pub fn leave_over(at: usize, length: usize, why: Leave) {
+    if length == 0 || !ANY.load(Ordering::Acquire) {
+        return;
+    }
+    let hit: Vec<Arc<Object>> = meeting(&objects(), (at, at.saturating_add(length)))
+        .filter(|object| object.in_class())
+        .cloned()
+        .collect();
+    for object in hit {
+        object.leave(why);
+    }
+}
+
+/// Ravana writes title memory `[at, at + length)` itself: the objects of
+/// the class there leave it.
+pub fn our_write(at: usize, length: usize) {
+    leave_over(at, length, Leave::OurWrite);
+}
+
+/// A title copy, a resolve or another write of the card's into title
+/// memory writes `[at, at + length)`: the objects of the class there leave
+/// it before the copy finds a copy of it.
+pub fn destination(at: u64, length: u64) {
+    if let (Ok(at), Ok(length)) = (usize::try_from(at), usize::try_from(length)) {
+        leave_over(at, length, Leave::CopyDestination);
+    }
+}
+
+/// A list used an object while a write lock on it was open: counted.
+pub fn used_open() {
+    tally(Counted::OpenUses, 1);
+}
+
+/// The write locks opened on objects of the class since the start: a list
+/// that saw the same value has noted every object open since.
+pub fn opened() -> u64 {
+    OPENED.load(Ordering::Acquire)
+}
+
+/// The objects a list used under an open lock are being submitted: each
+/// still in the class takes its bytes as they are now from title memory,
+/// to go up ahead of the list.
+pub fn submitting(used: &[Arc<Object>]) {
+    for object in used.iter().filter(|object| object.in_class()) {
+        if object.lock_open() {
+            tally(Counted::SubmittedOpen, 1);
+        }
+        object.events.fetch_add(1, Ordering::AcqRel);
+        let held = object.copy.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(copy) = held.as_ref()
+            && !queue_whole(object, copy, Counted::OpenUploads)
+        {
+            drop(held);
+            object.leave(Leave::NoMemory);
+        }
+    }
+}
+
+/// The copies of objects that left the class since this was last asked,
+/// whose slots are to be made again.
+pub fn take_left() -> Vec<Arc<Copy>> {
+    let mut left = LEFT_COPIES.lock().unwrap_or_else(PoisonError::into_inner);
+    if left.is_empty() {
+        return Vec::new();
+    }
+    left.drain(..).filter_map(|copy| copy.upgrade()).collect()
+}
+
+/// A window, a copy of title memory over `[start, end)` for asks that
+/// found no buffer, was made: counted when it lies in either heap, as such
+/// asks need no window once the buffers there are objects.
+pub fn window_made(start: u64, end: u64) {
+    if !wanted() {
+        return;
+    }
+    let (Ok(start), Ok(end)) = (usize::try_from(start), usize::try_from(end)) else {
+        return;
+    };
+    if end > start && heap_of(start, 1).is_some() {
+        tally(Counted::Windows, 1);
+    }
+}
+
+/// An upload waiting for a submission: `length` bytes of `piece` to `at`
+/// of `to`.
+#[derive(Debug)]
+struct Waiting {
+    /// The upload memory its bytes lie in.
+    piece: Piece,
+    /// The copy's buffer.
+    to: windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+    /// Where in it.
+    at: u64,
+    /// How many bytes.
+    length: u64,
+}
+
+/// The uploads waiting and the upload memory they are taken into.
+#[derive(Debug)]
+struct Sends {
+    /// The uploads waiting, in the order their bytes were taken.
+    waiting: Vec<Waiting>,
+    /// The upload memory.
+    arenas: Arenas,
+}
+
+/// The uploads.
+static SENDS: Mutex<Sends> = Mutex::new(Sends {
+    waiting: Vec::new(),
+    arenas: Arenas::new(),
+});
+
+/// Whether uploads wait for a submission.
+static QUEUED: AtomicBool = AtomicBool::new(false);
+
+/// The whole of `object` taken from title memory now, unreadable pages as
+/// zeros, and its copy into `copy` queued ahead of the next submission,
+/// counted as `kind`; where it needs upload memory not made yet, the lock
+/// is let go while it is made. Whether it was queued: not without a host
+/// or upload memory.
+fn queue_whole(object: &Object, copy: &Copy, kind: Counted) -> bool {
+    let length = u64::try_from(object.length).unwrap_or(0);
+    let to = copy.shader_buffer().resource.clone();
+    let mut made: Option<Made> = None;
+    loop {
+        let mut sends = SENDS.lock().unwrap_or_else(PoisonError::into_inner);
+        match sends
+            .arenas
+            .cut_from(length, &mut made, copy_queue::finished())
+        {
+            Ok(piece) => {
+                let into = std::ptr::with_exposed_provenance_mut::<u8>(piece.cpu());
+                let place = unsafe { std::slice::from_raw_parts_mut(into, object.length) };
+                super::copy::read_title(object.start, place);
+                if checking() {
+                    let digest = crate::resource::copies::digest_of(place).max(1);
+                    object.hash.store(digest, Ordering::Release);
+                }
+                sends.waiting.push(Waiting {
+                    piece,
+                    to,
+                    at: 0,
+                    length,
+                });
+                QUEUED.store(true, Ordering::Release);
+                drop(sends);
+                object.events.fetch_add(1, Ordering::AcqRel);
+                tally(kind, 1);
+                tally(Counted::UploadBytes, length);
+                return true;
+            }
+            Err(want) => {
+                drop(sends);
+                drop(made.take());
+                let Some(host) = crate::host::made() else {
+                    return false;
+                };
+                let Some(fresh) = want.make(host) else {
+                    return false;
+                };
+                made = Some(fresh);
+            }
+        }
+    }
+}
+
+/// Ahead of a submission's lists on `host`: the frame's sweep, with the
+/// check; then every upload waiting goes to the copy queue in the order
+/// taken, the host's queue behind them, the pieces of arenas noted taken
+/// by that send and buffers of their own kept until it has run.
+pub fn send(host: &Host) {
+    sweep();
+    if !QUEUED.swap(false, Ordering::AcqRel) {
+        return;
+    }
+    let waiting = std::mem::take(&mut SENDS.lock().unwrap_or_else(PoisonError::into_inner).waiting);
+    let ups: Vec<Up> = waiting
+        .iter()
+        .map(|upload| Up {
+            to: upload.to.clone(),
+            at: upload.at,
+            from: upload.piece.buffer.resource.clone(),
+            offset: upload.piece.offset,
+            length: upload.length,
+        })
+        .collect();
+    let own: Vec<factory::Buffer> = waiting
+        .iter()
+        .filter(|upload| upload.piece.arena.is_none())
+        .map(|upload| upload.piece.buffer.clone())
+        .collect();
+    let value = copy_queue::send(host, &ups, own).unwrap_or(u64::MAX);
+    let mut sends = SENDS.lock().unwrap_or_else(PoisonError::into_inner);
+    for upload in &waiting {
+        sends.arenas.taken(upload.piece.arena, value);
+    }
+}
+
+/// Tells the buffer objects of the last second when there are any: the
+/// objects in the class by heap with their kibibytes, those that left, the
+/// copies made and their kibibytes, and what was counted, by
+/// [`Counted`].
+fn speak(_frames: u64, _long: bool) {
+    let counts: [u64; COUNTED] = std::array::from_fn(|at| COUNTS[at].swap(0, Ordering::Relaxed));
+    let mut alive = [0_u64; 2];
+    let mut alive_bytes = [0_u64; 2];
+    let (mut left, mut copies, mut copy_bytes) = (0_u64, 0_u64, 0_u64);
+    for object in objects().values() {
+        let length = u64::try_from(object.length).unwrap_or(0);
+        if !object.in_class() {
+            left += 1;
+            continue;
+        }
+        alive[object.heap as usize] += 1;
+        alive_bytes[object.heap as usize] += length;
+        if object.copy().is_some() {
+            copies += 1;
+            copy_bytes += length.next_multiple_of(COPY_STEP);
+        }
+    }
+    if alive.iter().sum::<u64>() + left == 0 && counts.iter().all(|&amount| amount == 0) {
+        return;
+    }
+    let at = |what: Counted| counts[what as usize];
+    tracing::info!(
+        target: "d3d12",
+        combined = alive[0],
+        combined_kib = alive_bytes[0] >> 10,
+        coherent = alive[1],
+        coherent_kib = alive_bytes[1] >> 10,
+        left,
+        copies,
+        copy_kib = copy_bytes >> 10,
+        registered = at(Counted::Registered),
+        registered_coherent = at(Counted::RegisteredCoherent),
+        registered_kib = at(Counted::RegisteredBytes) >> 10,
+        by_device = at(Counted::ByDevice),
+        at_return = at(Counted::AtReturn),
+        borrowed = at(Counted::Borrowed),
+        released = at(Counted::Released),
+        stale = at(Counted::Stale),
+        opened = at(Counted::Opened),
+        closes = at(Counted::Closes),
+        closes_unseen = at(Counted::ClosesUnseen),
+        closes_before_use = at(Counted::ClosesBeforeUse),
+        first_uploads = at(Counted::FirstUploads),
+        close_uploads = at(Counted::CloseUploads),
+        open_uploads = at(Counted::OpenUploads),
+        upload_kib = at(Counted::UploadBytes) >> 10,
+        open_uses = at(Counted::OpenUses),
+        submitted_open = at(Counted::SubmittedOpen),
+        windows = at(Counted::Windows),
+        swept = at(Counted::Swept),
+        swept_kib = at(Counted::SweptBytes) >> 10,
+        changed_unseen = at(Counted::ChangedUnseen),
+        left_read_lock = counts[LEFT],
+        left_shader_writes = counts[LEFT + 1],
+        left_copy_destination = counts[LEFT + 2],
+        left_our_write = counts[LEFT + 3],
+        left_no_memory = counts[LEFT + 4],
+        out_card_writes = counts[OUT],
+        out_read_back = counts[OUT + 1],
+        out_elsewhere = counts[OUT + 2],
+        out_over = counts[OUT + 3],
+        out_device = counts[OUT + 4],
+        out_read_back_object = counts[OUT + 5],
+        "buffer objects in the last second"
+    );
+}
+
+#[cfg(test)]
+mod tests;

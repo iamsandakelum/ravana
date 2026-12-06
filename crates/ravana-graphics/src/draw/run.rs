@@ -506,6 +506,9 @@ impl Heaps for CardHeaps<'_> {
         if sweep && heap_pass::buffer_pass(self.host, self.list, heap) {
             unsafe { bake::frame_pass(self.host, self.list, self.title[0]) };
         }
+        if sweep {
+            heap_pass::note_open_objects(self.list, heap);
+        }
         pc.strides()
     }
 
@@ -671,6 +674,9 @@ fn bind_call(
 /// while the builder does not run or the pipeline has no host pipeline.
 fn asked(pipeline: &Pipeline) -> Option<(Arc<HostPipeline>, bool)> {
     let builds = pipeline.record().builds();
+    if builds {
+        builder::dispatched();
+    }
     if builds && !builder::runs(crate::frames_begun()) {
         dropped(Why::Builder);
         return None;

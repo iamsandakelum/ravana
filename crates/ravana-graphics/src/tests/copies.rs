@@ -809,7 +809,9 @@ fn uploads_ahead_that_stage_nothing_record_zeros() {
 /// not asked again by the pass while the write log sees no write to it,
 /// nor when the bytes written are those its copy holds, nor after, its
 /// copy noted as holding them; with new rows written it is asked, staged
-/// at submission and read back as those rows, and then not asked again.
+/// at submission and read back as those rows, and then not asked again;
+/// with the looks held off, as `RAVANA_PASS_LOOKS=0` holds them, it is
+/// asked again and its submission finds nothing to upload.
 #[test]
 fn the_pass_asks_only_changed_textures() {
     let _turn = super::host::CARD
@@ -875,8 +877,12 @@ fn the_pass_asks_only_changed_textures() {
     assert_eq!(pass_round(host, resource), None);
     assert_eq!(pass_round(host, resource), None);
     let fresh = write_rows(6);
-    assert_eq!(pass_round(host, resource), Some((fresh, 2)));
+    assert_eq!(pass_round(host, resource), Some((fresh.clone(), 2)));
     assert_eq!(pass_round(host, resource), None);
+    crate::resource::copies::LOOKS_HELD_OFF.store(true, std::sync::atomic::Ordering::Relaxed);
+    let asked = pass_round(host, resource);
+    crate::resource::copies::LOOKS_HELD_OFF.store(false, std::sync::atomic::Ordering::Relaxed);
+    assert_eq!(asked, Some((fresh, 2)));
     let release: unsafe extern "system" fn(*mut c_void) -> u32 = unsafe { method(out, 0x10) };
     assert_eq!(unsafe { release(out) }, 0);
     let _ = unsafe { ravana_sys::vm::free(memory, 0, 0x8000) };

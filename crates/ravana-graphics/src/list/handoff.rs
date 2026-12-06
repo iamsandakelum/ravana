@@ -13,7 +13,7 @@
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::Instant;
 
@@ -266,6 +266,10 @@ impl Run {
         for side in &self.sides {
             crate::draw::clamped::budget(side.host.submitting());
         }
+        for side in &self.sides {
+            crate::memory::uploaded::submitting(side.host.open_uses());
+        }
+        crate::memory::uploaded::send(host);
         crate::memory::feed::send(host);
         let LeadIns {
             leads,
@@ -333,9 +337,13 @@ impl Run {
             if parts.contains(&position) {
                 made.cuts.push(made.lists.len());
             }
-            if let Some(lead) = lead_in(host, side, staged, &mut made.firsts) {
-                made.lists.push(lead.command_list());
-                made.leads.push(lead);
+            match lead_in(host, side, staged, &mut made.firsts) {
+                Lead::Made(lead) => {
+                    made.lists.push(lead.command_list());
+                    made.leads.push(*lead);
+                }
+                Lead::Unneeded => {}
+                Lead::LeftOut => continue,
             }
             made.lists.push(side.command_list());
         }
@@ -681,11 +689,18 @@ fn written_by(list: &HostList) -> impl Iterator<Item = (u64, u64)> + '_ {
 }
 
 /// Makes again on `host`, before a submission's lists run, the slots that
-/// waited for textures copied since and those showing stand-ins whose
-/// copies are filled now.
+/// waited for textures copied since, those showing stand-ins whose copies
+/// are filled now and those made on the copies of buffer objects that left
+/// their class.
 pub(super) fn remake_slots(host: &Host) {
     crate::descriptor::waits::release();
     crate::descriptor::standin::swap(host);
+    let left = crate::memory::uploaded::take_left();
+    if !left.is_empty() {
+        crate::descriptor::pc::remake_holding_memory(host, |copy| {
+            left.iter().any(|gone| Arc::ptr_eq(gone, copy))
+        });
+    }
 }
 
 /// A submission's lead-ins and lists as [`Run::lead_ins`] makes them.
@@ -773,12 +788,30 @@ impl Landing {
     /// the sender with the value of the submit fence taken for it; then its
     /// flight goes into the line behind that value, so the next submission
     /// finds it in the air.
-    fn publish(self, host: &Host, round: Ticket) {
+    fn publish(mut self, host: &Host, round: Ticket) {
         let collected = super::send::finish();
         let written = self.written();
         let lists = self.leads.len() + self.order.len();
         let value = host.publish(|value| super::send::Sending::new(value, round, collected));
+        self.sent_under(value);
         super::flights::fly(value, &written, lists, Box::new(self));
+    }
+
+    /// Notes on every list it puts on the queue the value of the submit
+    /// fence its submission was given, for their resets.
+    fn sent_under(&mut self, value: u64) {
+        for side in &mut self.sides {
+            side.host.sent_under(value);
+        }
+        for lead in &mut self.leads {
+            lead.sent_under(value);
+        }
+        if let Some(steps) = self.steps.as_mut() {
+            steps.sent_under(value);
+        }
+        if let Some(plan) = self.plan.as_mut() {
+            plan.sent_under(value);
+        }
     }
 
     /// Sends the submission, its lists on the queue, into the flights'
@@ -786,9 +819,10 @@ impl Landing {
     /// once the card has run it, the slots of grown copies left due for
     /// the submitting side; landed at once when the queue refuses the
     /// signal.
-    fn fly(self, host: &Host) {
+    fn fly(mut self, host: &Host) {
         match host.signal_next() {
             Ok(value) => {
+                self.sent_under(value);
                 let written = self.written();
                 let lists = self.leads.len() + self.order.len();
                 super::flights::fly(value, &written, lists, Box::new(self));
@@ -888,13 +922,15 @@ pub fn may_wait(upload: &copies::Upload) -> bool {
 /// lists of `sides`, in running order, name, once, for the first list
 /// that names it, as the lists behind it find the copy filled, its asks
 /// joined as [`copies::Upload::join`] joins them, none whose upload is on
-/// its way ahead of the lists; those that may not wait for the staging
+/// its way ahead of the lists but those [`landed_unfilled`] stages; those
+/// that may not wait for the staging
 /// budget staged on the wide helpers together; a first upload that may
 /// wait sent ahead of the lists on the copy queue when it may go, as the
 /// spec sends first uploads, its stand-ins then waiting for it to land,
 /// and else staged while the budget allows, the rest carried to the next
-/// submission, as all are when there is no list. Per list, its uploads
-/// with what was staged.
+/// submission, as all are when there is no list. With `RAVANA_PASS_LOOKS`
+/// at 0 a copy's first ask stands and nothing goes ahead from here, as
+/// before. Per list, its uploads with what was staged.
 fn stage_once(
     host: &Host,
     carried: Vec<copies::Upload>,
@@ -907,6 +943,7 @@ fn stage_once(
         return Vec::new();
     }
     let staging = Instant::now();
+    let looks = copies::pass_looks();
     let mut named: Vec<ListUpload> = Vec::new();
     let mut places: HashMap<usize, usize> = HashMap::new();
     let firsts = carried.into_iter().map(|upload| (0, upload));
@@ -918,8 +955,10 @@ fn stage_once(
     for (index, upload) in firsts.chain(rest) {
         let key = Arc::as_ptr(&upload.copy).addr();
         if let Some((_, known)) = places.get(&key).and_then(|&place| named.get_mut(place)) {
-            known.join(&upload);
-        } else if !crate::resource::ahead::on_way(&upload.copy) {
+            if looks {
+                known.join(&upload);
+            }
+        } else if !crate::resource::ahead::on_way(&upload.copy) || landed_unfilled(&upload) {
             places.insert(key, named.len());
             named.push((index, upload));
         }
@@ -928,7 +967,7 @@ fn stage_once(
         named.into_iter().partition(|(_, upload)| may_wait(upload));
     let waiting: Vec<ListUpload> = waiting
         .into_iter()
-        .filter(|(_, upload)| !went_ahead(upload))
+        .filter(|(_, upload)| !(looks && went_ahead(upload)))
         .collect();
     let mut staged: Vec<Vec<(copies::Upload, Staged)>> =
         std::iter::repeat_with(Vec::new).take(sides.len()).collect();
@@ -961,6 +1000,20 @@ fn stage_once(
 
 /// A list's place in its submission and an upload for it.
 type ListUpload = (usize, copies::Upload);
+
+/// Whether `upload`, whose copy's first upload is on its way ahead of the
+/// lists, is staged in its own submission all the same: one a draw or a
+/// title copy reads there, or work done once, waits for that upload to
+/// land, a second at most, as its list would otherwise read the copy
+/// unfilled, black or another texture's bytes, and is staged when it
+/// landed without filling the copy; one that may wait never is.
+fn landed_unfilled(upload: &copies::Upload) -> bool {
+    if !upload.kept && !upload.now {
+        return false;
+    }
+    crate::resource::ahead::wait_for(&upload.copy);
+    !crate::resource::ahead::on_way(&upload.copy) && !upload.copy.filled()
+}
 
 /// Whether `upload`, a first upload that may wait, went ahead of the lists
 /// on the copy queue, `crate::resource::ahead`, its stand-ins then waiting
@@ -1007,53 +1060,97 @@ fn stage_wide(named: Vec<ListUpload>) -> Vec<(ListUpload, Option<Staged>)> {
         .collect()
 }
 
+/// What a list's lead-in came to.
+enum Lead {
+    /// Nothing to upload, bring up or move: the list goes alone.
+    Unneeded,
+    /// The lead-in, closed, to go in front of the list.
+    Made(Box<HostList>),
+    /// The lead-in that would move the list's copies to the states it takes
+    /// them in could not be made or closed: the list stays out of the
+    /// submission, as its barriers start from states the copies are not in.
+    LeftOut,
+}
+
+/// Lists left out of their submissions since the start, as their lead-ins
+/// could not be made.
+static LEFT_OUT: AtomicU64 = AtomicU64::new(0);
+
 /// The lead-in list of the PC list `side`, spec 03 and spec 07 3.8: a
 /// fresh PC list, closed, recording first the uploads `staged` for it,
 /// each copy moved to copy-dest for it; then the sides of depth copies with
 /// twins that `side` takes as it finds them and the lists submitted
 /// before it left behind, each given the other side's texels, spec 03
 /// 3.6; then moving each copy `side` names from the state the lists
-/// submitted before it leave it in to the state `side` takes it in. None
-/// when nothing is uploaded, brought up or moved, or, said once, when no
-/// list could be made. Each named copy's tracked state is then the state
-/// `side` leaves it in, and the copies whose first upload it records join
-/// `firsts`.
+/// submitted before it leave it in to the state `side` takes it in. Once
+/// it is made and closed, or none is needed, each named copy's tracked
+/// state is the state `side` leaves it in and the copies whose first
+/// upload it records join `firsts`. When it cannot be made or closed what
+/// its recording noted is put back, the twins' states and the uploaded
+/// copies' states, stamps, digests and uploads, as it never goes to the
+/// queue and the copies are asked again; said once when the list still
+/// goes, its uploads and twins left for later, and told as an error, the
+/// list left out, when its copies needed moving.
 fn lead_in(
     host: &Host,
     side: &HostList,
     staged: Vec<(copies::Upload, Staged)>,
     firsts: &mut Vec<Arc<PcTexture>>,
-) -> Option<HostList> {
+) -> Lead {
     let noted = side.noted();
     let brought = side.twins_at_submission();
-    let lead = if staged.is_empty()
-        && brought.is_empty()
-        && noted.iter().all(|noted| noted.copy.state() == noted.start)
-    {
-        None
-    } else {
-        let made = HostList::fresh(host).ok().and_then(|mut lead| {
-            for (upload, staged) in staged {
-                if !upload.copy.filled() {
-                    firsts.push(Arc::clone(&upload.copy));
-                }
-                copies::record_staged(&mut lead, &upload.copy, staged);
+    let moving = noted.iter().any(|noted| noted.copy.state() != noted.start);
+    if staged.is_empty() && brought.is_empty() && !moving {
+        settle(noted);
+        return Lead::Unneeded;
+    }
+    let mut uploaded: Vec<copies::Before> = Vec::new();
+    let mut moved: Vec<(Arc<PcTexture>, u32)> = Vec::new();
+    let mut first = Vec::new();
+    let made = HostList::fresh(host).ok().and_then(|mut lead| {
+        for (upload, staged) in staged {
+            if !upload.copy.filled() {
+                first.push(Arc::clone(&upload.copy));
             }
-            for (depth, into_twins) in &brought {
-                lead.bring_twins(depth, *into_twins);
-            }
-            moves(&lead, noted);
-            lead.close().ok().map(|()| lead)
-        });
-        if made.is_none() && !LEAD_REFUSED_SAID.swap(true, Ordering::Relaxed) {
-            tracing::warn!(target: "d3d12", "a lead-in list could not be made: copies are left where the lists before left them");
+            uploaded.push(copies::record_staged(&mut lead, &upload.copy, staged));
         }
-        made
-    };
+        for (depth, into_twins) in &brought {
+            moved.extend(lead.bring_twins(depth, *into_twins));
+        }
+        moves(&lead, noted);
+        lead.close().ok().map(|()| lead)
+    });
+    if let Some(lead) = made {
+        firsts.extend(first);
+        settle(noted);
+        return Lead::Made(Box::new(lead));
+    }
+    for (texture, state) in moved.into_iter().rev() {
+        texture.swap_state(state);
+    }
+    for before in uploaded.into_iter().rev() {
+        before.put_back();
+    }
+    if moving {
+        let count = LEFT_OUT.fetch_add(1, Ordering::Relaxed) + 1;
+        if count <= 16 || count.is_power_of_two() {
+            tracing::error!(target: "d3d12", count, list = side.number(), "a list is left out of its submission: the lead-in that moves its copies to the states it takes them in could not be made");
+        }
+        return Lead::LeftOut;
+    }
+    if !LEAD_REFUSED_SAID.swap(true, Ordering::Relaxed) {
+        tracing::warn!(target: "d3d12", "a lead-in list could not be made: its uploads and twins are left for a later submission");
+    }
+    settle(noted);
+    Lead::Unneeded
+}
+
+/// Notes each `noted` copy's tracked state as the state its list leaves it
+/// in, as the list goes to the queue.
+fn settle(noted: &[Noted]) {
     for noted in noted {
         noted.copy.swap_state(noted.end);
     }
-    lead
 }
 
 /// Records into `lead` the move of each `noted` copy from its tracked
@@ -1067,16 +1164,16 @@ fn moves(lead: &HostList, noted: &[Noted]) {
     }
 }
 
-/// Swaps a fresh PC list, left open, for the list's current one, closing
-/// the current one when it was left open itself (a list submitted again
-/// without a reset): the current one, or `None` without a PC list or a
-/// fresh one.
-fn swap_out(current: &mut Option<HostList>, host: &Host) -> Option<HostList> {
+/// Swaps a fresh PC list, left open, for the list's current one, taken
+/// as `what`, closing the current one when it is open, left so itself (a
+/// list submitted again without a reset) or still recorded: the current
+/// one, or `None` without a PC list or a fresh one.
+fn swap_out(current: &mut Option<HostList>, host: &Host, what: &str) -> Option<HostList> {
     let held = current.as_mut()?;
     let mut fresh = HostList::fresh(host).ok()?;
     fresh.leave_open().ok()?;
     let mut taken = std::mem::replace(held, fresh);
-    if taken.is_left_open() && taken.close().is_err() {
+    if taken.close_for_submission(what).is_err() {
         return None;
     }
     Some(taken)
@@ -1093,7 +1190,7 @@ pub fn is_cut(list: &List) -> bool {
 /// one put in its place; `None` when it has no PC list or none is fresh.
 pub fn detach(list: &List, host: &Host) -> Option<Side> {
     let mut state = list.lock();
-    let taken = swap_out(&mut state.host, host)?;
+    let taken = swap_out(&mut state.host, host, "a title list taken whole")?;
     let uploads = std::mem::take(&mut state.uploads);
     Some(Side {
         host: taken,
@@ -1119,7 +1216,7 @@ pub fn detach_parts(list: &List, host: &Host) -> Vec<(Vec<ValueWait>, Side)> {
         .collect();
     let gate = std::mem::take(&mut state.gate);
     let uploads = std::mem::take(&mut state.uploads);
-    if let Some(taken) = swap_out(&mut state.host, host) {
+    if let Some(taken) = swap_out(&mut state.host, host, "a title list's last part") {
         parts.push((
             gate,
             Side {

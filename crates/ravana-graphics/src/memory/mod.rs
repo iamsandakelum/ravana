@@ -11,6 +11,7 @@ pub mod address;
 pub mod arena;
 pub mod back;
 pub mod card;
+pub mod census;
 pub mod compare;
 pub mod copy;
 pub mod copy_queue;
@@ -23,6 +24,7 @@ pub mod meter;
 pub mod own;
 pub mod pieces;
 pub mod table;
+pub mod uploaded;
 pub mod wide;
 
 /// The seconds between card-memory lines.

@@ -150,6 +150,7 @@ impl Passes {
             if root.is_none() {
                 let made: ID3D12RootSignature = unsafe { device.CreateRootSignature(0, &code) }
                     .map_err(|error| error.message())?;
+                crate::removal::name(&made, || String::from("the fill light's root signature"));
                 root = Some(made);
             }
             let Some(signature) = root.as_ref() else {

@@ -11,7 +11,9 @@
 //! as the room's account says; otherwise it waits and is made at a later
 //! ask. Every change of the buffer table moves a change counter. A range
 //! in the title's graphics heap fed on the card is the heap's one copy,
-//! `super::feed`, whatever buffer objects lie there.
+//! `super::feed`, whatever buffer objects lie there, and one in a buffer
+//! object the processor writes and the card reads is that object's copy,
+//! `super::uploaded`.
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -123,6 +125,17 @@ fn holder(buffers: &Buffers, address: u64, end: u64) -> Option<(u64, usize)> {
         .map(|(&key, _)| key)
 }
 
+/// Whether a buffer object the device made a resource for shares a byte
+/// with `[start, end)`, looking back at 64 entries at most.
+pub fn meets_buffer(start: u64, end: u64) -> bool {
+    let buffers = BUFFERS.read().unwrap_or_else(PoisonError::into_inner);
+    buffers
+        .range(..(end, 0))
+        .rev()
+        .take(LOOK_BACK)
+        .any(|(&(at, _), entry)| at < end && entry.end > start)
+}
+
 /// The buffer object holding `[address, address + length)`, as its start,
 /// end and object, without making a copy.
 pub fn containing(address: u64, length: u64) -> Option<(u64, u64, usize)> {
@@ -138,6 +151,9 @@ pub fn peek(address: u64, length: u64) -> Option<Arc<Copy>> {
     if let Some(fed) = super::feed::copy_holding(address, length.max(1)) {
         return Some(Arc::clone(fed));
     }
+    if let Some(object) = super::uploaded::copy_holding(address, length.max(1)) {
+        return Some(object);
+    }
     let end = address.checked_add(length.max(1))?;
     let buffers = BUFFERS.read().unwrap_or_else(PoisonError::into_inner);
     let key = holder(&buffers, address, end)?;
@@ -150,6 +166,9 @@ pub fn peek(address: u64, length: u64) -> Option<Arc<Copy>> {
 pub fn existing(address: u64, length: u64) -> Option<Arc<Copy>> {
     if let Some(fed) = super::feed::copy_holding(address, length.max(1)) {
         return Some(Arc::clone(fed));
+    }
+    if let Some(object) = super::uploaded::copy_holding(address, length.max(1)) {
+        return Some(object);
     }
     let end = address.checked_add(length.max(1))?;
     {
@@ -182,6 +201,9 @@ pub const fn window_of(address: u64, end: u64) -> (u64, u64) {
 pub fn find(host: &Host, address: u64, length: u64) -> Option<Arc<Copy>> {
     if let Some(fed) = super::feed::fed_for(host, address, length.max(1)) {
         return Some(fed);
+    }
+    if let Some(object) = super::uploaded::copy_for(host, address, length.max(1)) {
+        return Some(object);
     }
     let end = address.checked_add(length.max(1))?;
     let found = {
@@ -271,6 +293,8 @@ fn window_copy(host: &Host, key: (u64, u64)) -> Option<Arc<Copy>> {
     });
     let copy = made(host, key.0, key.1, buffer, true);
     windows.insert(key, Arc::clone(&copy));
+    drop(windows);
+    super::uploaded::window_made(key.0, key.0.saturating_add(key.1));
     Some(copy)
 }
 

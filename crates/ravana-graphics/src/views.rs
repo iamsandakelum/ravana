@@ -5,14 +5,17 @@
 //! shader-visible view heap of 2^22 views, with 2^21 views and the twins
 //! from 2^21; else 2^21 views where the card makes a heap of that many;
 //! else the 1,000,000 binding tiers 1 and 2 allow, where NVIDIA's cards
-//! stop. Translated programs clamp every view index to the last view, the
-//! null slot: an index past a heap's end hung one card and removed
-//! another's device.
+//! stop. A card whose options of release 19 give the largest view heap it
+//! makes is taken at its word; only one that does not say is asked by
+//! making heaps of those sizes. Translated programs clamp every view index
+//! to the last view, the null slot: an index past a heap's end hung one
+//! card and removed another's device.
 
 use ravana_core::switches::{Flag, Rule};
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_DESCRIPTOR_HEAP_DESC, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
-    D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, ID3D12DescriptorHeap, ID3D12Device,
+    D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, D3D12_FEATURE_D3D12_OPTIONS19,
+    D3D12_FEATURE_DATA_D3D12_OPTIONS19, ID3D12DescriptorHeap, ID3D12Device,
 };
 
 /// Whether raw twins are wanted.
@@ -81,9 +84,32 @@ fn makes_heap(device: &ID3D12Device, count: u32) -> bool {
     unsafe { device.CreateDescriptorHeap::<ID3D12DescriptorHeap>(&raw const description) }.is_ok()
 }
 
-/// The limit of `device`, logged.
+/// The most views a shader-visible view heap of `device` may hold, as its
+/// options of release 19 give it; none where the card does not say.
+fn most_views(device: &ID3D12Device) -> Option<u32> {
+    let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS19::default();
+    let size = u32::try_from(size_of::<D3D12_FEATURE_DATA_D3D12_OPTIONS19>()).ok()?;
+    let asked = unsafe {
+        device.CheckFeatureSupport(
+            D3D12_FEATURE_D3D12_OPTIONS19,
+            (&raw mut options).cast(),
+            size,
+        )
+    };
+    asked
+        .ok()
+        .filter(|()| options.MaxViewDescriptorHeapSize > 0)
+        .map(|()| options.MaxViewDescriptorHeapSize)
+}
+
+/// The limit of `device`, logged: from the most views its options give,
+/// else by making heaps of the sizes asked.
 pub fn probe(device: &ID3D12Device) -> ViewLimit {
-    let found = limit(RAW_VIEWS.on(), |count| makes_heap(device, count));
-    tracing::info!(target: "d3d12", views = found.views, null_slot = found.null_slot(), twins = found.twins, "the card's view limit");
+    let most = most_views(device);
+    let found = match most {
+        Some(most) => limit(RAW_VIEWS.on(), |count| count <= most),
+        None => limit(RAW_VIEWS.on(), |count| makes_heap(device, count)),
+    };
+    tracing::info!(target: "d3d12", views = found.views, null_slot = found.null_slot(), twins = found.twins, told = most.is_some(), "the card's view limit");
     found
 }

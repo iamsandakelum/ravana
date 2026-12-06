@@ -7,10 +7,14 @@ use crate::identity;
 
 mod combined;
 mod heap;
+mod levels;
+mod settings;
 mod structures;
 
 pub use combined::{BufferLayout, WriteCombinedWrites};
 pub use heap::{FrameHeaps, HeapEvents, MaterialInstances, RecordPool, TransientPages, ViewItems};
+pub use levels::MipLevels;
+pub use settings::{BLOCK_SIZE, LOWEST_QUALITY, LightGates, RayFields, SettingsManager};
 pub use structures::StructureMemory;
 
 /// A function of the game's that Ravana's code takes the place of.
@@ -140,8 +144,12 @@ pub struct Hooks {
     pub heap_events: HeapEvents,
     /// The writes into the write-combined heap.
     pub write_combined: WriteCombinedWrites,
+    /// The settings manager and the ray tracing fields of its blocks.
+    pub settings: SettingsManager,
     /// The memory of the ray-tracing structures.
     pub structure_memory: StructureMemory,
+    /// The mip streaming.
+    pub mip_levels: MipLevels,
 }
 
 /// Four pushes: r15, r14, r13 and r12.
@@ -235,7 +243,9 @@ const HOOKS_1_0_2_1: Hooks = Hooks {
     },
     heap_events: heap::HEAP_EVENTS_1_0_2_1,
     write_combined: combined::WRITE_COMBINED_1_0_2_1,
+    settings: settings::SETTINGS_1_0_2_1,
     structure_memory: structures::STRUCTURE_MEMORY_1_0_2_1,
+    mip_levels: levels::MIP_LEVELS_1_0_2_1,
 };
 
 /// The functions and globals of the build whose executable hashes to
@@ -390,6 +400,38 @@ mod tests {
         );
     }
 
+    /// The settings manager's functions lie in the code with starts a jump
+    /// fits in, its gates in the data and its ray tracing fields inside a
+    /// block; its check names a differing function.
+    #[test]
+    fn the_settings_managers_entries_lie_where_they_belong() {
+        let settings = &HOOKS_1_0_2_1.settings;
+        for (_, function) in settings.functions() {
+            assert!(function.offset < CODE_END);
+            assert!((5..=19).contains(&function.start.len()));
+        }
+        let gates = settings.gates;
+        assert!(
+            [gates.probes, gates.probe_word, gates.state]
+                .iter()
+                .all(|&at| at >= DATA_START)
+        );
+        assert!(
+            settings
+                .fields
+                .all()
+                .iter()
+                .all(|&(at, width)| at + width <= super::BLOCK_SIZE)
+        );
+        let base = 0x1_4000_0000;
+        assert_eq!(settings.verify(base, |_, _| true), None);
+        let apply = base + settings.apply.offset;
+        assert_eq!(
+            settings.verify(base, |address, _| address != apply),
+            Some(settings.apply.offset)
+        );
+    }
+
     /// The structure memory's two functions lie in the code with a start a
     /// jump fits in, nothing in it moved, and its check names the first
     /// whose start differs.
@@ -407,6 +449,29 @@ mod tests {
         assert_eq!(
             memory.verify(base, |address, _| address != given_back),
             Some(memory.given_back.offset)
+        );
+    }
+
+    /// The mip streaming's functions lie in the code with starts a jump fits
+    /// in, its globals in the data, and its check names a differing function.
+    #[test]
+    fn the_mip_streaming_entries_lie_where_they_belong() {
+        let levels = &HOOKS_1_0_2_1.mip_levels;
+        for (_, function) in levels.functions() {
+            assert!(function.offset < CODE_END);
+            assert!((5..=19).contains(&function.start.len()));
+        }
+        assert!(
+            [levels.pressure, levels.slots, levels.classes]
+                .iter()
+                .all(|&at| at >= DATA_START)
+        );
+        let base = 0x1_4000_0000;
+        assert_eq!(levels.verify(base, |_, _| true), None);
+        let swap = base + levels.swap_in.offset;
+        assert_eq!(
+            levels.verify(base, |address, _| address != swap),
+            Some(levels.swap_in.offset)
         );
     }
 

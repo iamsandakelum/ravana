@@ -1,8 +1,10 @@
-//! Title copies joined end to end, with values of our own.
+//! Title copies joined end to end, and resets ahead of the card, with
+//! values of our own.
 
 use std::sync::PoisonError;
+use std::sync::atomic::Ordering;
 
-use super::{HostList, Step, goes_on};
+use super::{EARLY_EVER, HostList, Step, UNFINISHED, UNSENT, WAITED, goes_on};
 
 /// A copy goes on from the one before only when both its ends do and the
 /// two as one read none of the bytes they write.
@@ -46,5 +48,51 @@ fn copies_that_go_on_are_joined() {
     assert_eq!(
         copies,
         [(0x10_0000, 0x50_0000, 48), (0x10_0030, 0x50_0030, 16)]
+    );
+}
+
+/// On the card: a list whose submission's value is not on the queue yet
+/// is reset at once, counted as reset ahead of its sending, and one whose
+/// value the card has passed is reset with nothing counted; a list taken
+/// for a submission while still recorded is closed and counted, one left
+/// open for the title's next reset is closed uncounted and a closed one is
+/// left as it is.
+#[test]
+fn resets_wait_only_for_submissions_on_the_queue() {
+    let _turn = crate::tests::host::CARD
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let unsent = || EARLY_EVER[UNSENT].load(Ordering::Relaxed);
+    let waited = || EARLY_EVER[WAITED].load(Ordering::Relaxed);
+    let mut ahead = HostList::fresh(host).unwrap();
+    assert!(ahead.close().is_ok());
+    ahead.sent_under(crate::host::signalled() + 1_000_000);
+    let before = (unsent(), waited());
+    assert!(ahead.reset().is_ok());
+    assert_eq!((unsent(), waited()), (before.0 + 1, before.1));
+    let mut run = HostList::fresh(host).unwrap();
+    assert!(run.close().is_ok());
+    assert!(host.run_now(&[run.command_list()]).is_ok());
+    run.sent_under(host.finished());
+    let before = (unsent(), waited());
+    assert!(run.reset().is_ok());
+    assert_eq!((unsent(), waited()), before);
+    let unfinished = || EARLY_EVER[UNFINISHED].load(Ordering::Relaxed);
+    let mut recorded = HostList::fresh(host).unwrap();
+    let before = unfinished();
+    assert!(recorded.close_for_submission("a test's list").is_ok());
+    assert_eq!(unfinished(), before + 1);
+    assert!(recorded.close_for_submission("a test's list").is_ok());
+    assert_eq!(unfinished(), before + 1);
+    let mut left = HostList::fresh(host).unwrap();
+    assert!(left.leave_open().is_ok());
+    assert!(left.close_for_submission("a test's list").is_ok());
+    assert_eq!(unfinished(), before + 1);
+    assert!(
+        host.run_now(&[recorded.command_list(), left.command_list()])
+            .is_ok()
     );
 }

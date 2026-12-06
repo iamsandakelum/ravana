@@ -448,6 +448,9 @@ struct BufferSlots {
     passes: u32,
     /// The frame of the last pass.
     frame: Option<u64>,
+    /// The buffer objects of the class those slots show, as the last pass
+    /// found them.
+    objects: Vec<Arc<crate::memory::uploaded::Object>>,
 }
 
 /// What the passes keep for one title view heap.
@@ -926,6 +929,15 @@ pub fn buffer_pass(host: &Host, list: &mut HostList, heap: &DescriptorHeap) -> b
             buffers.ranges.remove(&slot);
         }
     }
+    let mut objects: Vec<Arc<crate::memory::uploaded::Object>> = Vec::new();
+    for (copy, _, _) in buffers.ranges.values() {
+        if let Some(object) = copy.object().filter(|object| object.in_class())
+            && !objects.iter().any(|known| Arc::ptr_eq(known, &object))
+        {
+            objects.push(object);
+        }
+    }
+    buffers.objects = objects;
     let mut spans: HashMap<u64, Range> = HashMap::new();
     for (copy, address, bytes) in buffers.ranges.values() {
         let (start, length) = copy.range();
@@ -970,6 +982,33 @@ pub fn table_slot(heap: &DescriptorHeap, slot: u32, read: bool) {
             state.queue(),
             Switches::chosen(),
         );
+    }
+}
+
+/// Notes on `list` the buffer objects the buffer slots of `heap` show whose
+/// write lock is open now, when a write lock opened on an object since the
+/// list last looked: what a program picking buffers by index reads under
+/// an open lock goes up ahead of the list's submission, though the buffer
+/// pass looks at the heap's slots once a frame. One load of a counter
+/// when nothing opened.
+pub fn note_open_objects(list: &mut HostList, heap: &DescriptorHeap) {
+    if !list.opened_moved() {
+        return;
+    }
+    let Some(state) = state_of(heap) else {
+        return;
+    };
+    let open: Vec<Arc<crate::memory::uploaded::Object>> = state
+        .buffers
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .objects
+        .iter()
+        .filter(|object| object.in_class() && object.lock_open())
+        .cloned()
+        .collect();
+    for object in open {
+        list.note_open_use(object);
     }
 }
 

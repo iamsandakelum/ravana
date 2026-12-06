@@ -13,7 +13,7 @@
 //! pipelines the title makes, and the first call of it dropped while it is
 //! off, are said.
 
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use ravana_core::switches::{Flag, Rule};
@@ -39,6 +39,19 @@ static OFF_SAID: AtomicBool = AtomicBool::new(false);
 
 /// The rests said at most.
 const RESTS_TOLD: u32 = 20;
+
+/// The builder's dispatches the title recorded, run or dropped.
+static DISPATCHES: AtomicU64 = AtomicU64::new(0);
+
+/// Counts a dispatch of the builder the title recorded.
+pub fn dispatched() {
+    DISPATCHES.fetch_add(1, Ordering::Relaxed);
+}
+
+/// The builder's dispatches the title recorded so far, run or dropped.
+pub fn dispatches() -> u64 {
+    DISPATCHES.load(Ordering::Relaxed)
+}
 
 /// The builder's pipelines and whether it runs.
 #[derive(Debug, Default)]

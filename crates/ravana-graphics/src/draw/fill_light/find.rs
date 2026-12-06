@@ -515,8 +515,11 @@ fn readied(
 
 /// The targets of the passes over `image` and `depth`, found in the
 /// tables of `roots` with the title `heaps` bound, readied on `pc` of
-/// `host`: the image for writing and the depth for reading, once when the
-/// image stands for it; none when either slot does not show its view.
+/// `host`: the image for writing and the depth for reading; where the
+/// image stands for the depth, which the passes then read nothing of, the
+/// view heap's null 2D shader view in the depth's place, as a shader view
+/// of the image's unordered view is no view the depth's table takes. None
+/// when either slot does not show its view.
 pub fn bound(
     host: &Host,
     pc: &mut HostList,
@@ -531,7 +534,7 @@ pub fn bound(
     };
     let image_slot = readied(&mut card, roots, view_heap, image.place, true)?;
     let depth_slot = if depth.place == image.place {
-        image_slot
+        view_heap.card_side()?.gpu(host.views().null_slot())
     } else {
         readied(&mut card, roots, view_heap, depth.place, false)?
     };
