@@ -22,7 +22,7 @@ use windows::Win32::System::Threading::{
     SuspendThread, THREAD_GET_CONTEXT, THREAD_QUERY_INFORMATION, THREAD_SUSPEND_RESUME,
 };
 
-use crate::crash::{FRAMES, place, walk};
+use crate::crash::{FRAMES, Registers, place, walk};
 use crate::notices::start_routine_of;
 
 /// `CONTEXT_FULL` for x64: control, integer and floating-point registers.
@@ -143,7 +143,8 @@ fn stack_of(teb: usize) -> Option<(usize, usize)> {
 }
 
 /// The frames of `thread`, whose stack is `stack`, frozen while they are
-/// copied.
+/// copied, its registers read into a record on sixteen bytes, as Windows
+/// reads them in ([`Registers`]).
 pub(crate) fn frames_of(
     thread: HANDLE,
     stack: (usize, usize),
@@ -152,12 +153,12 @@ pub(crate) fn frames_of(
     if unsafe { SuspendThread(thread) } == u32::MAX {
         return 0;
     }
-    let mut context = CONTEXT {
+    let mut context = Registers(CONTEXT {
         ContextFlags: CONTEXT_FLAGS(CONTEXT_FULL),
         ..CONTEXT::default()
-    };
-    let count = if unsafe { GetThreadContext(thread, &raw mut context) }.is_ok() {
-        walk(context, stack, frames)
+    });
+    let count = if unsafe { GetThreadContext(thread, &raw mut context.0) }.is_ok() {
+        walk(&context.0, stack, frames)
     } else {
         0
     };
@@ -217,4 +218,51 @@ fn report() {
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, mpsc};
+
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::{
+        GetCurrentThreadId, OpenThread, THREAD_GET_CONTEXT, THREAD_QUERY_INFORMATION,
+        THREAD_SUSPEND_RESUME,
+    };
+
+    use super::{basic, frames_of, stack_of};
+    use crate::crash::{FRAMES, Registers};
+
+    /// A thread's registers are read into a record on sixteen bytes, and a
+    /// busy thread frozen twenty times gives its frames every time, its
+    /// instruction pointer first.
+    #[test]
+    fn frozen_threads_give_their_frames() {
+        assert_eq!(align_of::<Registers>(), 16);
+        let running = Arc::new(AtomicBool::new(true));
+        let (send, given) = mpsc::channel();
+        let spinning = Arc::clone(&running);
+        let spinner = std::thread::spawn(move || {
+            send.send(unsafe { GetCurrentThreadId() }).unwrap();
+            let mut turns = 0_u64;
+            while spinning.load(Ordering::Relaxed) {
+                turns = std::hint::black_box(turns.wrapping_add(1));
+            }
+        });
+        let id = given.recv().unwrap();
+        let access = THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION;
+        let thread = unsafe { OpenThread(access, false, id) }.unwrap();
+        let stack = basic(thread)
+            .and_then(|information| stack_of(information.teb))
+            .unwrap();
+        let mut frames = [0_u64; FRAMES];
+        for _ in 0..20 {
+            assert!(frames_of(thread, stack, &mut frames) > 0);
+            assert_ne!(frames[0], 0);
+        }
+        running.store(false, Ordering::Relaxed);
+        spinner.join().unwrap();
+        let _ = unsafe { CloseHandle(thread) };
+    }
 }

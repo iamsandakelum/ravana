@@ -50,6 +50,8 @@ use windows::Win32::System::Threading::{
 };
 use windows::core::{PCSTR, s, w};
 
+use crate::crash::Registers;
+
 /// `RAVANA_GAME_SPLIT`, only with 1.
 static GAME_SPLIT: Flag = Flag::new("RAVANA_GAME_SPLIT", Rule::OnlyIfOne);
 
@@ -410,11 +412,6 @@ struct Sampler {
     /// When it last read every thread.
     read_at: Instant,
 }
-
-/// A thread's registers on sixteen bytes, as Windows reads them in: its
-/// record alone is laid out on eight.
-#[repr(C, align(16))]
-struct Registers(CONTEXT);
 
 /// The words of the stack within `stack` from the stack pointer `rsp`,
 /// into `words`, as many as lie below the stack's end: how many.
