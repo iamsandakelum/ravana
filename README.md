@@ -628,7 +628,7 @@ the console's, given in the last column.
 | `lens_flare_shift` | Halvings of the screen lens flares are drawn at; more is softer | `0` to `4` | `2` |
 | `motion_blur` | Blur of what moves fast across the picture | `off`, `on` | `on` |
 | `motion_blur_limit` | Longest streak motion blur draws | `4`, `8`, `12`, `16`, `24`, `32` | `16` |
-| `motion_blur_scale` | Strength of motion blur; 1 is the game's own | `0.25`, `0.5`, `0.75`, `1`, `1.5`, `2` | `1` |
+| `motion_blur_scale` | Strength of motion blur; 1 is the game's own. With `RAVANA_GENERATION_BLUR=1`, the game is given it divided by the frames shown for each one drawn while DLSS Frame Generation runs | `0.25`, `0.5`, `0.75`, `1`, `1.5`, `2` | `1` |
 | `parallax` | Depth of bumpy surfaces such as brick and cobbles | `low`, `medium`, `high`, `ultra` | `medium` |
 | `variable_rate` | Shades parts of the picture at lower rates where detail goes unseen | `off`, `on` | `off` |
 
@@ -751,7 +751,8 @@ setting in `ravana.toml` that does the same thing.
 | `RAVANA_DLSS_JITTER` | `x,y`, two numbers | `1,1` | Multiplies the jitter DLSS is given each way, to try the other sign when the picture shimmers |
 | `RAVANA_DLSS_MV` | `x,y`, two numbers | `1,1` | Multiplies the motion vectors' scale DLSS is given each way, to try the other sign when moving things smear |
 | `RAVANA_DLSS_REACTIVE` | `0` | on | `0` leaves the game's reactive mask out of what DLSS reads |
-| `RAVANA_FRAME_GENERATION` | `off`, `dlss-2x`, `dlss-3x`, `dlss-4x`, `dlss-5x`, `dlss-6x`, `dlss-dynamic`, `fsr-2x` | `[graphics] frame_generation`, else `off` | Frames made between the game's own, and how many are shown for each it draws. The launcher sets it from the file, held to what the card's series makes (two on RTX 40, none on older cards), and the runtime takes it once frame generation runs |
+| `RAVANA_FRAME_GENERATION` | `off`, `dlss-2x`, `dlss-3x`, `dlss-4x`, `dlss-5x`, `dlss-6x`, `dlss-dynamic`, `fsr-2x` | `[graphics] frame_generation`, else `off` | Frames made between the game's own, and how many are shown for each it draws. The launcher sets it from the file, held to what the card's series makes (two on RTX 40, none on older cards), and the runtime takes it once frame generation runs. DLSS's is given copies of the depth and motion vectors the upscaling read, the picture without the game's interface where Ravana has it, and the interface itself, which it lays back over the frames it makes, so text and the map stay sharp |
+| `RAVANA_GENERATION_BLUR` | `1` | off | While DLSS Frame Generation runs, gives the game its motion blur strength divided by the frames shown for each one drawn, as NVIDIA asks, so frames made between the game's own carry less blur. Off by default: the game keeps its settings where it saves them, so saving its settings while generation runs could keep the divided strength as yours |
 | `RAVANA_LOGO` | `0` | on | `0` leaves Ravana's logo off the start screen |
 | `RAVANA_VRAM_BUDGET_MB` | MiB, 2048 or more | what Windows grants, or `[graphics] vram_limit` | Caps the card memory Ravana plans for, to leave room for other programs or to try a smaller card |
 | `RAVANA_HELD_LEVELS` | `0` | on | A streamed texture's copy on the card holds only the detail levels from the first one its views show. `0` keeps every level, which takes more card memory |

@@ -26,6 +26,7 @@ pub mod overlay;
 pub mod plan;
 pub mod present;
 pub mod route;
+pub mod scene;
 pub mod tally;
 pub mod vrr;
 

@@ -15,6 +15,8 @@ pub mod generation;
 
 pub mod abi;
 pub mod fidelityfx;
+pub mod hudless;
+pub(crate) mod kept;
 pub mod library;
 pub mod plan;
 pub mod record;

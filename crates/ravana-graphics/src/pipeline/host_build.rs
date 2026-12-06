@@ -111,6 +111,10 @@ pub struct Input {
 
 /// A host pipeline and what draws need of it.
 #[derive(Debug)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each is a fact of its own that draws read apart"
+)]
 pub struct HostPipeline {
     /// Whether it is a compute pipeline.
     pub compute: bool,
@@ -129,6 +133,9 @@ pub struct HostPipeline {
     pub inputs: Vec<Input>,
     /// Whether a geometry stage completes the console's rectangles.
     pub rectangles: bool,
+    /// Whether it is the game's interface composite, before whose draw
+    /// frame generation copies the frame without the interface.
+    pub composite: bool,
     /// Its shaders, by stage and short hash.
     pub name: String,
     /// The host pipeline's own hash, as the library names it: its kind,
@@ -505,6 +512,12 @@ fn assemble(
         .collect::<Vec<_>>()
         .join(", ");
     let _ = unsafe { pipeline.SetName(&HSTRING::from(name.as_str())) };
+    let shorts: Vec<&str> = assembly
+        .stages
+        .iter()
+        .map(|(shader, _)| shader.short.as_str())
+        .collect();
+    let composite = crate::upscale::hudless::composite(&shorts);
     let inputs = state.as_ref().map_or_else(Vec::new, inputs);
     let vertex_slots = inputs
         .iter()
@@ -528,6 +541,7 @@ fn assemble(
         vertex_slots,
         inputs,
         rectangles,
+        composite,
         name,
         key,
         summary: state.as_ref().map_or_else(String::new, summary),
