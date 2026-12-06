@@ -57,6 +57,7 @@ use crate::descriptor::write::view_at;
 use crate::host::Host;
 use crate::list::host::HostList;
 use crate::memory::copy::Copy as TitleCopy;
+use crate::memory::table::Kept;
 use crate::object::Object;
 use crate::resource::copies::{
     self, Ask, DEPTH_STENCIL, PcTexture, RENDER_TARGET, UNORDERED, host_flags,
@@ -542,10 +543,32 @@ fn count_time(began: Instant, baking: bool) {
 /// A range of title memory and the copy holding it.
 type Range = (Arc<TitleCopy>, u64, u64);
 
-/// A slot the buffer pass looked at: its number, its record words, what
-/// its range rests on when it may be kept, whether the check found it
-/// again, and the range found.
-type Seen = (u32, u64, Option<u64>, bool, Option<Range>);
+/// Why a kept slot is found again: for the keep's check, and for the
+/// check of answers kept by their regions alone.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Again {
+    /// For the keep's check.
+    keep: bool,
+    /// For the check of answers kept by their regions alone.
+    region: bool,
+}
+
+/// A slot the buffer pass looked at.
+#[derive(Debug)]
+struct Seen {
+    /// Its number.
+    slot: u32,
+    /// Its record words.
+    record: u64,
+    /// What its range was found from, when it may be kept.
+    looked: Option<keep::Looked>,
+    /// Why it was found again when kept.
+    again: Again,
+    /// The title memory its view looks up.
+    memory: Option<(u64, u64)>,
+    /// The range found.
+    range: Option<Range>,
+}
 
 /// What the buffer pass of a view heap learnt, its own: the slots showing
 /// buffer views are kept beside it, a bit each, as every slot made changes
@@ -561,9 +584,8 @@ struct BufferSlots {
     /// The buffer objects of the class those slots show, as the last pass
     /// found them.
     objects: Vec<Arc<crate::memory::uploaded::Object>>,
-    /// While ranges are kept, the record each slot's range was found from
-    /// and what the lookup rested on, [`keep::rests_of`].
-    looked: HashMap<u32, (u64, u64)>,
+    /// While ranges are kept, what each slot's range was found from.
+    looked: HashMap<u32, keep::Looked>,
     /// While ranges are kept, the ranges joined by copy.
     joined: Option<keep::Joined>,
 }
@@ -571,7 +593,7 @@ struct BufferSlots {
 impl BufferSlots {
     /// Notes that slot `slot` reads `range`, from the record and rest
     /// `looked` when it may be kept, the joined ranges kept in step.
-    fn put(&mut self, slot: u32, range: Option<Range>, looked: Option<(u64, u64)>) {
+    fn put(&mut self, slot: u32, range: Option<Range>, looked: Option<keep::Looked>) {
         let old = match range {
             Some(range) => self.ranges.insert(slot, range),
             None => self.ranges.remove(&slot),
@@ -1114,10 +1136,10 @@ pub fn buffer_pass(host: &Host, list: &mut HostList, heap: &DescriptorHeap) -> b
     look.dedup();
     let keeps = keep::keeps();
     let answers = crate::memory::table::answers();
-    let todo = to_find(state, heap, look, (keeps, answers));
+    let todo = to_find(state, heap, look, keeps);
     let found: Vec<Seen> = todo
         .into_iter()
-        .map(|(slot, record, sample)| {
+        .map(|(slot, record, again)| {
             let view = match (keeps, record) {
                 (false, _) => heap
                     .handle(slot)
@@ -1125,25 +1147,47 @@ pub fn buffer_pass(host: &Host, list: &mut HostList, heap: &DescriptorHeap) -> b
                 (true, 0) => None,
                 (true, _) => keep::view_of(record),
             };
-            let rests = view
-                .as_ref()
-                .and_then(buffer_memory)
-                .and_then(|memory| keep::rests_of(memory, answers));
+            let memory = view.as_ref().and_then(buffer_memory);
+            let rests = memory.and_then(|memory| keep::rests_of(memory, answers));
             let shown = view.as_ref().and_then(|view| shown_range(host, view));
-            let rests = rests.filter(|_| shown.as_ref().is_some_and(|(_, settled)| *settled));
-            (slot, record, rests, sample, shown.map(|(range, _)| range))
+            let settled = shown.as_ref().is_some_and(|(_, settled)| *settled);
+            let looked = rests
+                .zip(memory)
+                .filter(|_| keeps && record != 0 && settled)
+                .map(|(rests, memory)| keep::Looked {
+                    record,
+                    rests,
+                    memory,
+                });
+            Seen {
+                slot,
+                record,
+                looked,
+                again,
+                memory,
+                range: shown.map(|(range, _)| range),
+            }
         })
         .collect();
     let mut buffers = state.buffers.lock().unwrap_or_else(PoisonError::into_inner);
-    for (slot, record, rests, sample, range) in found {
-        let range = range.filter(|_| state.buffer_slots.is_marked(slot));
-        if sample && !keep::same_range(buffers.ranges.get(&slot), range.as_ref()) {
-            keep::differed(slot, record, rests);
+    for seen in found {
+        let range = seen
+            .range
+            .filter(|_| state.buffer_slots.is_marked(seen.slot));
+        let checked = seen.again != Again::default();
+        let differs = checked && !keep::same_range(buffers.ranges.get(&seen.slot), range.as_ref());
+        if seen.again.keep && differs {
+            keep::differed(
+                seen.slot,
+                seen.record,
+                seen.looked.map(|looked| looked.rests),
+            );
         }
-        let looked = rests
-            .filter(|_| keeps && record != 0 && range.is_some())
-            .map(|rests| (record, rests));
-        buffers.put(slot, range, looked);
+        if seen.again.region {
+            crate::memory::table::region_checked(!differs, seen.memory.unwrap_or((0, 0)));
+        }
+        let looked = seen.looked.filter(|_| range.is_some());
+        buffers.put(seen.slot, range, looked);
     }
     let spans = buffers.spans(keeps);
     let mut objects: Vec<Arc<crate::memory::uploaded::Object>> = Vec::new();
@@ -1167,19 +1211,23 @@ pub fn buffer_pass(host: &Host, list: &mut HostList, heap: &DescriptorHeap) -> b
 
 /// The slots of `look` the buffer pass over `heap` finds the ranges of
 /// again, each with its record words, read once so the view found is the
-/// one they name, and whether it is a kept one found again for the check:
-/// with `keeps`, a slot still marked whose record is the one its range was
-/// found from, still naming a view, and whose lookup's rest stands with
-/// the memory table's `answers` keeps it, counted, the first of every
-/// [`keep::CHECKED_ONE_IN`] kept with the check; every slot otherwise.
+/// one they name, and why a kept one is found again: with `keeps`, a slot
+/// still marked whose record is the one its range was found from, still
+/// naming a view, and whose lookup's rest stands ([`keep::standing`])
+/// keeps it, counted, the first of every [`keep::CHECKED_ONE_IN`] kept
+/// found again for the keep's check and, with that check of answers, every
+/// one kept by its regions alone; every slot otherwise.
 fn to_find(
     state: &HeapState,
     heap: &DescriptorHeap,
     look: Vec<u32>,
-    (keeps, answers): (bool, u64),
-) -> Vec<(u32, u64, bool)> {
+    keeps: bool,
+) -> Vec<(u32, u64, Again)> {
     if !keeps {
-        return look.into_iter().map(|slot| (slot, 0, false)).collect();
+        return look
+            .into_iter()
+            .map(|slot| (slot, 0, Again::default()))
+            .collect();
     }
     keep::speak_once();
     let checks = keep::checks();
@@ -1191,21 +1239,31 @@ fn to_find(
             .handle(slot)
             .and_then(|handle| unsafe { record::read(handle, VIEW_TAG) })
             .map_or(0, |(i, g)| u64::from(g) << 32 | u64::from(i));
+        let standing = buffers
+            .looked
+            .get(&slot)
+            .filter(|looked| looked.record == record)
+            .map_or(Kept::Moved, keep::standing);
         let stands = record != 0
+            && standing != Kept::Moved
             && state.buffer_slots.is_marked(slot)
-            && buffers
-                .looked
-                .get(&slot)
-                .is_some_and(|&(was, rests)| was == record && keep::stands(rests, answers))
             && keep::names_view(record);
         if !stands {
             found += 1;
-            todo.push((slot, record, false));
+            todo.push((slot, record, Again::default()));
             continue;
         }
         kept += 1;
-        if checks && kept % keep::CHECKED_ONE_IN == 1 {
-            todo.push((slot, record, true));
+        let by_region = standing == Kept::ByRegion;
+        if by_region {
+            crate::memory::table::region_used();
+        }
+        let again = Again {
+            keep: checks && kept % keep::CHECKED_ONE_IN == 1,
+            region: by_region && crate::memory::table::checks_by_region(),
+        };
+        if again != Again::default() {
+            todo.push((slot, record, again));
         }
     }
     drop(buffers);
