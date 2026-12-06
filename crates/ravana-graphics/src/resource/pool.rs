@@ -94,7 +94,7 @@ static COUNTS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 /// The free ranges of a block, by start, no two touching, and their bytes.
 #[derive(Debug)]
-struct Ranges {
+pub(crate) struct Ranges {
     /// Each free range's length by its start.
     free: BTreeMap<u64, u64>,
     /// The bytes free.
@@ -103,7 +103,7 @@ struct Ranges {
 
 impl Ranges {
     /// The ranges of a block of `size` bytes, all free.
-    fn new(size: u64) -> Self {
+    pub(crate) fn new(size: u64) -> Self {
         Self {
             free: BTreeMap::from([(0, size)]),
             bytes: size,
@@ -134,7 +134,7 @@ impl Ranges {
 
     /// Takes the tightest place for `len` bytes at a multiple of `align`:
     /// its start.
-    fn take(&mut self, len: u64, align: u64) -> Option<u64> {
+    pub(crate) fn take(&mut self, len: u64, align: u64) -> Option<u64> {
         let (start, size, at) = self.place(len, align)?;
         self.bytes -= len;
         self.free.remove(&start);
@@ -149,7 +149,7 @@ impl Ranges {
 
     /// Gives back the `len` bytes at `start`, joined to the free ranges
     /// they touch.
-    fn give(&mut self, start: u64, len: u64) {
+    pub(crate) fn give(&mut self, start: u64, len: u64) {
         self.bytes += len;
         let (mut start, mut len) = (start, len);
         if let Some((&before, &size)) = self.free.range(..start).next_back()
@@ -165,8 +165,13 @@ impl Ranges {
     }
 
     /// Whether the whole block of `size` bytes is free.
-    fn whole(&self, size: u64) -> bool {
+    pub(crate) fn whole(&self, size: u64) -> bool {
         self.free.get(&0) == Some(&size)
+    }
+
+    /// The bytes free.
+    pub(crate) const fn bytes(&self) -> u64 {
+        self.bytes
     }
 }
 

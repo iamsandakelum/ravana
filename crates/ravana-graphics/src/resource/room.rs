@@ -795,8 +795,9 @@ fn tell(now: u64, short: bool) {
 /// the PC's free memory allows go, spec 01 3.18, and the exact copies'
 /// pool is trimmed, step 1, drained while the PC is short, and with
 /// `RAVANA_UPLOAD_TRIM=1` the pool of upload buffers trimmed to 16 MiB
-/// then. A line told when any went, and where memory goes every five
-/// seconds.
+/// then; the kept heaps buffers are cut from take back the pieces the card
+/// is done with and let go of empty heaps past one. A line told when any
+/// went, and where memory goes every five seconds.
 pub fn sweep(host: &Host) {
     let now = now_ms();
     let last = LAST.load(Ordering::Relaxed);
@@ -887,6 +888,7 @@ pub fn sweep(host: &Host) {
             tracing::info!(target: "d3d12", mib = freed >> 20, kept_mib = floor >> 20, "the pool of upload buffers trimmed while the PC is short of memory");
         }
     }
+    crate::memory::heaps::sweep(host);
     tell(now, short);
 }
 
