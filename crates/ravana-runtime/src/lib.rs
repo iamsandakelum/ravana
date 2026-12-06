@@ -290,10 +290,11 @@ fn panel_key(number: u8) {
 }
 
 /// Gives Ravana's panels and menu their keys and the input's presses, the
-/// panels the size the settings file sets, and the menu the book of
-/// Ravana's own settings.
+/// panels the size the settings file sets, the menu the book of Ravana's
+/// own settings, and the frames kept in a burst the presses' clock.
 fn wire_panels() {
     ravana_input::on_panel_key(panel_key);
+    ravana_graphics::output::capture::time_bursts_by(ravana_input::press::since_opened);
     let known = BUILD
         .get()
         .and_then(ravana_title::identity::identify)

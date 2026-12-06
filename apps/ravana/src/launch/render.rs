@@ -1993,20 +1993,20 @@ mod tests {
 │ » upscaling         < auto > · DLSS Balanced       │ DLSS draws the scene smaller and NVIDIA's model rebuilds the │
 │   DLSS model          auto · M                     │ detail at the output's size; the game's own upscaler is the  │
 │   sharpening          auto · 0.5 with DLSS         │ one the console uses.                                        │
-│   frame generation    off                          │ ● auto                       DLSS Balanced · 1484x835        │
+│   frame generation    off                          │ ● auto                       DLSS Balanced · 1472x832        │
 │   ray tracing         off · no rays                │   the game's own             as the console                  │
 │   frame rate          30 a second · as the console │   DLAA                       2560x1440 · every pixel         │
-│   display             fullscreen                   │   DLSS Quality               1706x960 · 44% of the pixels    │
-│   output              auto · 2560x1440             │   DLSS Balanced              1484x835 · 34% of the pixels    │
+│   display             fullscreen                   │   DLSS Quality               1696x960 · 44% of the pixels    │
+│   output              auto · 2560x1440             │   DLSS Balanced              1472x832 · 33% of the pixels    │
 │   textures            auto · on demand             │   DLSS Performance           1280x720 · 25% of the pixels    │
 │   card memory         auto · 8 GB on this card     │   DLSS Ultra Performance     853x480 · 11% of the pixels     │
 │   dark areas          0.8 · Ravana's default       │   AMD FSR Native AA          2560x1440 · every pixel         │
-│   console             Xbox Series X                │   AMD FSR Quality            1706x960 · 44% of the pixels    │
-│   pipelines           built before play            │   AMD FSR Balanced           1505x847 · 35% of the pixels    │
+│   console             Xbox Series X                │   AMD FSR Quality            1696x960 · 44% of the pixels    │
+│   pipelines           built before play            │   AMD FSR Balanced           1504x832 · 34% of the pixels    │
 ├────────────────────────────────────────────────────┤   AMD FSR Performance        1280x720 · 25% of the pixels    │
-│   get DLSS            ready · Streamline v2.14.16  │   AMD FSR Ultra Performance  853x480 · 11% of the pixels     │
+│   get DLSS            ready · Streamline v2.14.16  │   AMD FSR Ultra Performance  848x480 · 11% of the pixels     │
 │   get FSR             ready · AMD FSR SDK v2.4.0   │ Enter starts the game                                        │
-│   get D3D12           ready · Agility SDK 1.614.1  │ · DLSS rebuilds 1484x835 to 2560x1440 with model M           │
+│   get D3D12           ready · Agility SDK 1.614.1  │ · DLSS rebuilds 1472x832 to 2560x1440 with model M           │
 ├────────────────────────────────────────────────────┴──────────────────────────────────────────────────────────────┤
 │ Enter play · Esc quit · G game · S saves · L log · R reset                               arrows choose and change │
 ├───────────────────────────────────────────────────────────────────────────────────────────────────────────────────┤
@@ -2027,15 +2027,15 @@ mod tests {
 │   ray tracing         off · no rays                │ ● auto                                 │
 │   frame rate          30 a second · as the console │   the game's own                       │
 │   display             fullscreen                   │   DLAA                       2560x1440 │
-│   output              auto · 2560x1440             │   DLSS Quality               1706x960  │
-│   textures            auto · on demand             │   DLSS Balanced              1484x835  │
+│   output              auto · 2560x1440             │   DLSS Quality               1696x960  │
+│   textures            auto · on demand             │   DLSS Balanced              1472x832  │
 │   card memory         auto · 8 GB on this card     │   DLSS Performance           1280x720  │
 │   dark areas          0.8 · Ravana's default       │   DLSS Ultra Performance     853x480   │
 │   console             Xbox Series X                │   AMD FSR Native AA          2560x1440 │
-│   pipelines           built before play            │   AMD FSR Quality            1706x960  │
-├────────────────────────────────────────────────────┤   AMD FSR Balanced           1505x847  │
+│   pipelines           built before play            │   AMD FSR Quality            1696x960  │
+├────────────────────────────────────────────────────┤   AMD FSR Balanced           1504x832  │
 │   get DLSS            ready · Streamline v2.14.16  │   AMD FSR Performance        1280x720  │
-│   and 2 more                                       │   AMD FSR Ultra Performance  853x480   │
+│   and 2 more                                       │   AMD FSR Ultra Performance  848x480   │
 ├────────────────────────────────────────────────────┴────────────────────────────────────────┤
 │ Enter play · Esc quit · G game · S saves · L log · R reset         arrows choose and change │
 ├─────────────────────────────────────────────────────────────────────────────────────────────┤
@@ -2699,7 +2699,7 @@ mod tests {
 │   textures            auto · on demand             │ then Enter starts the game                                   │
 │   card memory         auto · 8 GB on this card     │ · the 4 saves are backed up first                            │
 │   dark areas          0.8 · Ravana's default       │ · the pipelines are built before play                        │
-│   console             Xbox Series X                │ · DLSS rebuilds 1484x835 to 2560x1440 with model M           │
+│   console             Xbox Series X                │ · DLSS rebuilds 1472x832 to 2560x1440 with model M           │
 │   pipelines           built before play            │ · NIS sharpens DLSS's picture at 0.5                         │
 ├────────────────────────────────────────────────────┤ · fullscreen on the 2560x1600 display                        │
 │   get DLSS            ready · Streamline v2.14.16  │ · 30 frames a second, each shown 8 times                     │
@@ -2728,7 +2728,7 @@ mod tests {
 │   Grass shadows                           medium · console   │ · the game is handed 2 of its settings as set here │
 │   Long shadows                            off · console      │ · the 4 saves are backed up first                  │
 │   Particle shadows                        on · console       │ · the pipelines are built before play              │
-│   Soft shadows                            high · console     │ · DLSS rebuilds 1484x835 to 2560x1440 with model M │
+│   Soft shadows                            high · console     │ · DLSS rebuilds 1472x832 to 2560x1440 with model M │
 │   Height-map shadows                      0 · console        │ · NIS sharpens DLSS's picture at 0.5               │
 │ Lighting                                                     │ · fullscreen on the 2560x1600 display              │
 │   Gamma                                   17                 │ · 30 frames a second, each shown 8 times           │

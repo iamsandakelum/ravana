@@ -158,7 +158,7 @@ fn run(publish: &dyn Fn(Pad) -> Option<u64>) {
     let mut input = Input {
         window: window(),
         schedule: Schedule::asked(),
-        started: Instant::now(),
+        started: crate::press::open(),
         slots: [Slot::default(); SLOTS],
         mapper: Mapper::default(),
         context: context::Tracker::new(START),

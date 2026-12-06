@@ -13,6 +13,33 @@ use std::str::FromStr;
 
 use serde::Deserialize;
 
+use crate::switches::{Flag, Rule};
+
+/// The lines the scene's size is put on for DLSS and FSR, in pixels each
+/// way: on them the game's targets of a half, a quarter and a sixteenth of
+/// the scene come out whole and all of one size.
+pub const GRID: u32 = 16;
+
+/// `RAVANA_RENDER_GRID`, on unless 0: the scene DLSS and FSR take is drawn
+/// at a size on [`GRID`]'s lines.
+static RENDER_GRID: Flag = Flag::new("RAVANA_RENDER_GRID", Rule::OnUnlessZero);
+
+/// Whether the scene DLSS and FSR take is drawn at a size on [`GRID`]'s
+/// lines: unless `RAVANA_RENDER_GRID=0`.
+pub fn render_grid() -> bool {
+    RENDER_GRID.on()
+}
+
+/// `side` down to the last line of [`GRID`] at or below it; a side shorter
+/// than the grid as it is.
+const fn on_grid(side: u32) -> u32 {
+    if side >= GRID {
+        side / GRID * GRID
+    } else {
+        side
+    }
+}
+
 /// The fewest gigabytes [`VramLimit::Gigabytes`] takes.
 pub(crate) const VRAM_LIMIT_LEAST: u32 = 6;
 
@@ -468,10 +495,38 @@ impl Upscaling {
         }
     }
 
+    /// Whether the scene the mode draws is put on [`GRID`]'s lines: every
+    /// FSR mode below native, as AMD's context is made at the size the game
+    /// asks, and DLSS Quality and Balanced, which DLSS takes at any size
+    /// from Performance's up to the mode's own. DLSS Performance and Ultra
+    /// Performance are taken at their own size alone, and DLAA and native
+    /// draw the output's.
+    pub const fn on_grid_lines(self) -> bool {
+        matches!(
+            self,
+            Self::Dlss(DlssMode::Quality | DlssMode::Balanced)
+                | Self::Fsr(
+                    FsrMode::Quality
+                        | FsrMode::Balanced
+                        | FsrMode::Performance
+                        | FsrMode::UltraPerformance
+                )
+        )
+    }
+
     /// The size the game draws its scene at for an output of `output`
-    /// pixels, spec 15 3.6.2: each side times the mode's scale in 32-bit
-    /// floats, truncated, as the game works it out; none for the game's
-    /// own. DLSS's own answer for a mode rounds instead, 1707x960 for
+    /// pixels, spec 15 3.6.2, as [`Upscaling::render_size_on`] makes it, on
+    /// [`GRID`]'s lines unless `RAVANA_RENDER_GRID=0`.
+    pub fn render_size(self, output: (u32, u32)) -> Option<(u32, u32)> {
+        self.render_size_on(output, render_grid())
+    }
+
+    /// The size the game draws its scene at for an output of `output`
+    /// pixels: each side times the mode's scale in 32-bit floats,
+    /// truncated, as the game works it out, then, with `grid` and a mode
+    /// [`Upscaling::on_grid_lines`] names, down to [`GRID`]'s last line at
+    /// or below it, which keeps it within the mode's own size; none for the
+    /// game's own. DLSS's own answer for a mode rounds instead, 1707x960 for
     /// Quality at 2560x1440, and its context takes any size within the
     /// range it answers.
     #[expect(
@@ -479,11 +534,13 @@ impl Upscaling {
         clippy::cast_sign_loss,
         reason = "a side times a scale of at most 1 truncates to a side no longer"
     )]
-    pub fn render_size(self, output: (u32, u32)) -> Option<(u32, u32)> {
+    pub fn render_size_on(self, output: (u32, u32), grid: bool) -> Option<(u32, u32)> {
         let scale = self.scale()?;
+        let lined = grid && self.on_grid_lines();
         let side = |length: u32| {
             let length = f32::from(u16::try_from(length).unwrap_or(u16::MAX));
-            (length * scale) as u32
+            let drawn = (length * scale) as u32;
+            if lined { on_grid(drawn) } else { drawn }
         };
         Some((side(output.0), side(output.1)))
     }
@@ -1038,7 +1095,7 @@ impl Graphics {
 mod tests {
     use super::{
         DlssMode, DlssModel, FrameGeneration, FrameKind, FsrMode, Graphics, RayTracing, RtxSeries,
-        Sharpening, TextureDetail, Upscaling, VramLimit, auto_upscaling,
+        Sharpening, TextureDetail, Upscaling, VramLimit, auto_upscaling, on_grid,
     };
 
     /// Limits parse from `auto` and numbers of gigabytes in range only.
@@ -1454,7 +1511,7 @@ mod tests {
         let at = (2560, 1440);
         let sizes: Vec<Option<(u32, u32)>> = Upscaling::ALL
             .iter()
-            .map(|setting| setting.render_size(at))
+            .map(|setting| setting.render_size_on(at, false))
             .collect();
         assert_eq!(
             sizes,
@@ -1473,13 +1530,64 @@ mod tests {
             ]
         );
         assert_eq!(
-            Upscaling::Fsr(FsrMode::Balanced).render_size((1920, 1080)),
+            Upscaling::Fsr(FsrMode::Balanced).render_size_on((1920, 1080), false),
             Some((1129, 635))
         );
         assert_eq!(
-            Upscaling::Dlss(DlssMode::Balanced).render_size((3840, 2160)),
+            Upscaling::Dlss(DlssMode::Balanced).render_size_on((3840, 2160), false),
             Some((2227, 1252))
         );
+    }
+
+    /// The scene on the grid's lines: DLSS Quality and Balanced and FSR's
+    /// modes below native come down to 16-pixel lines, so Balanced's
+    /// 1484x835 at 2560x1440, whose odd rows gave the game's half-size
+    /// targets two heights, is 1472x832; DLSS Performance and Ultra
+    /// Performance keep the one size DLSS takes for them, and DLAA and
+    /// native the output's, at 1920x1080 too.
+    #[test]
+    fn render_sizes_on_the_grid() {
+        let at = (2560, 1440);
+        let sizes: Vec<Option<(u32, u32)>> = Upscaling::ALL
+            .iter()
+            .map(|setting| setting.render_size_on(at, true))
+            .collect();
+        assert_eq!(
+            sizes,
+            [
+                None,
+                Some((2560, 1440)),
+                Some((1696, 960)),
+                Some((1472, 832)),
+                Some((1280, 720)),
+                Some((853, 480)),
+                Some((2560, 1440)),
+                Some((1696, 960)),
+                Some((1504, 832)),
+                Some((1280, 720)),
+                Some((848, 480)),
+            ]
+        );
+        let at = (1920, 1080);
+        assert_eq!(
+            Upscaling::Dlss(DlssMode::Performance).render_size_on(at, true),
+            Some((960, 540))
+        );
+        assert_eq!(
+            Upscaling::Dlss(DlssMode::Balanced).render_size_on(at, true),
+            Some((1104, 624))
+        );
+        assert_eq!(
+            Upscaling::Fsr(FsrMode::Performance).render_size_on(at, true),
+            Some((960, 528))
+        );
+        assert_eq!(
+            Upscaling::Dlss(DlssMode::Dlaa).render_size_on(at, true),
+            Some((1920, 1080))
+        );
+        assert_eq!(on_grid(835), 832);
+        assert_eq!(on_grid(848), 848);
+        assert_eq!(on_grid(9), 9);
     }
 
     /// Spec 15 3.6.2's quality modes: DLAA and FSR's native anti-aliasing

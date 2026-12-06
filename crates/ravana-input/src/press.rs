@@ -6,7 +6,8 @@
 //! mouse motion go through the keys as if pressed: `key:Enter@46`,
 //! `mouse:Left@52+0.5`, `wheel:Down*3@67`, `move:+300,0@46+0.5`.
 
-use std::time::Duration;
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
 
 use crate::action::{Control, Stick};
 use crate::key::Key;
@@ -14,6 +15,22 @@ use crate::pad::{self, Pad};
 
 /// How long a press holds unless it says.
 pub const HOLD: Duration = Duration::from_millis(200);
+
+/// When the game opened its input: the clock the presses, and whatever
+/// else is timed by them, count from.
+static OPENED: OnceLock<Instant> = OnceLock::new();
+
+/// Notes that the game opens its input, the first time: the instant the
+/// presses count from.
+pub(crate) fn open() -> Instant {
+    *OPENED.get_or_init(Instant::now)
+}
+
+/// The time since the game opened its input, the clock `RAVANA_PRESS`
+/// counts from; none before it did.
+pub fn since_opened() -> Option<Duration> {
+    OPENED.get().map(Instant::elapsed)
+}
 
 /// What a press does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -338,7 +355,7 @@ impl Schedule {
 mod tests {
     use std::time::Duration;
 
-    use super::{HOLD, Press, Schedule, What, parse};
+    use super::{HOLD, Press, Schedule, What, open, parse, since_opened};
     use crate::action::Control;
     use crate::key::Key;
     use crate::pad::{self, Pad};
@@ -448,5 +465,15 @@ mod tests {
         let rest = schedule.motion(Duration::from_secs(5));
         assert_eq!((half.0 + rest.0, half.1 + rest.1), (107, -40));
         assert_eq!(schedule.motion(Duration::from_secs(6)), (0, 0));
+    }
+
+    /// The clock opens once: every later opening gives the first instant,
+    /// and the time since it counts on.
+    #[test]
+    fn the_clock_opens_once() {
+        let first = open();
+        assert_eq!(open(), first);
+        let since = since_opened().unwrap();
+        assert!(since <= first.elapsed());
     }
 }
