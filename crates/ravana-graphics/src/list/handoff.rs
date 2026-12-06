@@ -1218,6 +1218,9 @@ fn queue_stamped(
         if let Some(number) = side.host.upscale() {
             crate::upscale::generation::submitted(number);
         }
+        if let Some(number) = side.host.hudless() {
+            crate::upscale::hudless::submitted(number);
+        }
     }
     crate::output::keepalive::submitted();
 }

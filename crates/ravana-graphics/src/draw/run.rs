@@ -1711,6 +1711,7 @@ unsafe fn draw_instanced_now(
             let drawn = (vertices, instances, first_vertex, first_instance);
             return expand_rectangles(pc, state, made, drawn);
         }
+        crate::upscale::hudless::before_draw(pc, made.composite, (vertices, instances));
         unsafe {
             pc.list()
                 .DrawInstanced(vertices, instances, first_vertex, first_instance);

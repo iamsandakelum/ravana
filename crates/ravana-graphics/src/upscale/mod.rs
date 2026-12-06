@@ -20,6 +20,8 @@ pub mod abi;
 pub mod ffx;
 pub mod fidelityfx;
 pub mod fsr;
+pub mod hudless;
+pub(crate) mod kept;
 pub mod library;
 pub mod plan;
 pub mod record;

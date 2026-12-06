@@ -520,8 +520,9 @@ fn evaluate(host: &Host, list: &mut HostList, request: &Request) -> Result<(), F
     if constants.offsets[0] != [0.0, 0.0] {
         JITTERED.fetch_add(1, Ordering::Relaxed);
     }
-    if let (Some((depth, _)), Some((motion, _))) = (&textures[DEPTH], &textures[MOTION])
-        && let Some(number) = super::generation::note(depth, motion, view)
+    if super::generation::running()
+        && let (Some(depth), Some(motion)) = (&textures[DEPTH], &textures[MOTION])
+        && let Some(number) = super::generation::note(inputs(list, depth, motion), view)
     {
         list.mark_upscale(number);
     }
@@ -546,6 +547,27 @@ fn evaluate(host: &Host, list: &mut HostList, request: &Request) -> Result<(), F
         );
     }
     Ok(())
+}
+
+/// Frame generation's depth and motion vectors after an upscaling read
+/// `depth` and `motion`, each with the state it was told: Ravana's copies
+/// of them recorded into `list` now, as the game may write them again
+/// before its present, or the game's own where no copy could be made.
+fn inputs(
+    list: &mut HostList,
+    (depth, depth_told): &(Arc<PcTexture>, u32),
+    (motion, motion_told): &(Arc<PcTexture>, u32),
+) -> [super::generation::Input; 2] {
+    use super::generation::Input;
+    super::kept::copy_inputs(list, [(depth, *depth_told), (motion, *motion_told)]).map_or_else(
+        || {
+            [
+                Input::Live(Arc::clone(depth)),
+                Input::Live(Arc::clone(motion)),
+            ]
+        },
+        |[depth, motion]| [Input::Kept(depth), Input::Kept(motion)],
+    )
 }
 
 /// Sets DLSS's options on `viewport` for `request`: `mode` at its output,
