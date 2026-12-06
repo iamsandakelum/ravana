@@ -1,15 +1,18 @@
 //! Spec 06 3.20's heap buffer pass on the card: a view heap's buffer
 //! slots, as the slots made tell them, have their copies' ranges asked of
-//! the list once a frame.
+//! the list once a frame, kept with `RAVANA_BUFFER_KEEP=1` while what they
+//! rest on stands; and a bench of the pass over many slots.
 
 use std::ffi::c_void;
+use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::{ID3D12DescriptorHeap, ID3D12Resource};
 use windows::core::Interface;
 
 use crate::descriptor::heap::{DescriptorHeap, create};
 use crate::descriptor::write::{shader_resource, view_at};
-use crate::draw::heap_pass::{buffer_pass, forget_heap, slot_made};
+use crate::draw::heap_pass::{KEEP_TESTED, buffer_pass, forget_heap, kept_counted, slot_made};
+use crate::host::Host;
 use crate::list::host::{HostList, Step};
 use crate::object::{Object, S_OK, release};
 use crate::resource::formats::ResourceDescription;
@@ -100,4 +103,224 @@ fn sweeps_buffer_slots() {
     assert_eq!(unsafe { release::<Resource>(buffer) }, 0);
     assert_eq!(unsafe { release::<DescriptorHeap>(views) }, 0);
     drop(title);
+}
+
+/// Writes a view of the whole of `buffer` into slot `slot` of `heap` and
+/// tells it made, as the title would.
+fn show(heap: &DescriptorHeap, slot: u32, buffer: *mut c_void) {
+    let handle = heap.handle(slot).unwrap();
+    unsafe { shader_resource(std::ptr::null_mut(), buffer, std::ptr::null(), handle) };
+    let view = unsafe { view_at(handle) };
+    slot_made(heap, slot, view.as_ref(), false);
+}
+
+/// The ranges a list asks to be brought up to date, in order.
+fn refreshed(list: &HostList) -> Vec<(u64, u64)> {
+    let mut asked: Vec<(u64, u64)> = list
+        .steps()
+        .iter()
+        .filter_map(|step| match *step {
+            Step::Refresh { from, to, .. } => Some((from, to)),
+            _ => None,
+        })
+        .collect();
+    asked.sort_unstable();
+    asked
+}
+
+/// One frame's buffer pass over `heap` on a fresh list, the slots `slots`
+/// told made again first, as the title would when it writes them again,
+/// so the pass looks at each: the ranges it asks.
+fn pass_over(host: &Host, heap: &DescriptorHeap, slots: &[u32]) -> Vec<(u64, u64)> {
+    for &slot in slots {
+        let view = unsafe { view_at(heap.handle(slot).unwrap()) };
+        slot_made(heap, slot, view.as_ref(), false);
+    }
+    crate::frame_begun();
+    let mut list = HostList::fresh(host).unwrap();
+    assert!(buffer_pass(host, &mut list, heap));
+    let asked = refreshed(&list);
+    drop(list);
+    asked
+}
+
+/// With ranges kept: buffer slots looked at again keep their ranges while
+/// their records and the memory table's answers stand, the pass asking
+/// what it asked when it found them; a check finding a kept range again
+/// finds no difference; once the answers move they are found again; a
+/// slot made over another buffer moves its range, the joined ranges
+/// following it, a copy no slot reads any longer asked no more; and
+/// joined afresh with ranges not kept the pass asks the same.
+#[test]
+fn kept_buffer_ranges_stand_while_their_rest_stands() {
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let views = view_heap(16);
+    let Some(host) = crate::host::host() else {
+        assert_eq!(unsafe { release::<DescriptorHeap>(views) }, 0);
+        return;
+    };
+    let heap = unsafe { Object::<DescriptorHeap>::state(views) };
+    let title = vec![0_u8; 16384];
+    let start = title.as_ptr().expose_provenance() as u64;
+    let (one, two) = (buffer_at(start, 8192), buffer_at(start + 8192, 8192));
+    show(heap, 2, one);
+    show(heap, 3, one);
+    show(heap, 4, two);
+    let slots = [2, 3, 4];
+    let both = [(start, start + 8192), (start + 8192, start + 16384)];
+    KEEP_TESTED.set((true, false));
+    let before = kept_counted();
+    assert_eq!(pass_over(host, heap, &slots), both);
+    let mut kept = false;
+    for _ in 0..64 {
+        assert_eq!(pass_over(host, heap, &slots), both);
+        if kept_counted()[0] >= before[0] + 3 {
+            kept = true;
+            break;
+        }
+    }
+    assert!(kept, "no pass kept the three ranges: {:?}", kept_counted());
+    KEEP_TESTED.set((true, true));
+    assert_eq!(pass_over(host, heap, &slots), both);
+    crate::memory::table::answers_moved();
+    let found = kept_counted()[1];
+    assert_eq!(pass_over(host, heap, &slots), both);
+    assert_eq!(kept_counted()[1], found + 3);
+    show(heap, 4, one);
+    assert_eq!(pass_over(host, heap, &slots), [(start, start + 8192)]);
+    show(heap, 2, two);
+    assert_eq!(pass_over(host, heap, &slots), both);
+    KEEP_TESTED.set((false, false));
+    assert_eq!(pass_over(host, heap, &slots), both);
+    assert_eq!(kept_counted()[2], before[2]);
+    forget_heap(heap);
+    assert_eq!(unsafe { release::<Resource>(one) }, 0);
+    assert_eq!(unsafe { release::<Resource>(two) }, 0);
+    assert_eq!(unsafe { release::<DescriptorHeap>(views) }, 0);
+    drop(title);
+}
+
+/// Buffer slots in the bench's view heaps.
+const BENCH_SLOTS: u32 = 1 << 18;
+
+/// Buffers the bench's slots show.
+const BENCH_BUFFERS: u32 = 4096;
+
+/// The bytes of each of them.
+const BENCH_BYTES: u64 = 4096;
+
+/// Slots made over another buffer ahead of each pass.
+const BENCH_CHANGED: u32 = 2048;
+
+/// Passes timed after the first.
+const BENCH_PASSES: u32 = 48;
+
+/// The bench's cases over `kind`, buffers laid one after another from
+/// `base`: as before, with ranges kept, and with ranges kept and the
+/// memory table's answers moved ahead of each pass; each on a heap of its
+/// own, its slots showing the buffers in turn, said on one line each.
+#[expect(clippy::print_stdout, reason = "a bench tells its numbers")]
+fn bench_cases(host: &Host, kind: &str, base: u64) {
+    let buffers: Vec<*mut c_void> = (0..BENCH_BUFFERS)
+        .map(|n| buffer_at(base + u64::from(n) * BENCH_BYTES, BENCH_BYTES))
+        .collect();
+    let of = |n: u32| buffers[usize::try_from(n % BENCH_BUFFERS).unwrap()];
+    for (keeps, moves) in [(false, false), (true, false), (true, true)] {
+        let views = view_heap(BENCH_SLOTS);
+        let heap = unsafe { Object::<DescriptorHeap>::state(views) };
+        for slot in 0..BENCH_SLOTS {
+            show(heap, slot, of(slot));
+        }
+        KEEP_TESTED.set((keeps, false));
+        let before = kept_counted();
+        crate::frame_begun();
+        let mut list = HostList::fresh(host).unwrap();
+        let at = Instant::now();
+        assert!(buffer_pass(host, &mut list, heap));
+        let first = at.elapsed();
+        drop(list);
+        let mut times: Vec<Duration> = Vec::new();
+        for pass in 0..BENCH_PASSES {
+            for n in 0..BENCH_CHANGED {
+                let slot = (pass * BENCH_CHANGED + n * 127) % BENCH_SLOTS;
+                show(heap, slot, of(slot + pass + 1));
+            }
+            if moves {
+                crate::memory::table::answers_moved();
+            }
+            crate::frame_begun();
+            let mut list = HostList::fresh(host).unwrap();
+            let at = Instant::now();
+            assert!(buffer_pass(host, &mut list, heap));
+            times.push(at.elapsed());
+            drop(list);
+        }
+        let after = kept_counted();
+        KEEP_TESTED.set((false, false));
+        times.sort_unstable();
+        let mean = times.iter().sum::<Duration>() / BENCH_PASSES;
+        let passes = u64::from(BENCH_PASSES) + 1;
+        println!(
+            "{kind}, {}: first pass {:.2} ms, then median {:.2} ms, mean {:.2} ms, slowest {:.2} ms; kept {} and found {} a pass",
+            match (keeps, moves) {
+                (false, _) => "as before",
+                (true, false) => "ranges kept",
+                (true, true) => "ranges kept, answers moved each pass",
+            },
+            first.as_secs_f64() * 1e3,
+            times[times.len() / 2].as_secs_f64() * 1e3,
+            mean.as_secs_f64() * 1e3,
+            times[times.len() - 1].as_secs_f64() * 1e3,
+            (after[0] - before[0]) / passes,
+            (after[1] - before[1]) / passes,
+        );
+        forget_heap(heap);
+        assert_eq!(unsafe { release::<DescriptorHeap>(views) }, 0);
+    }
+    for buffer in buffers {
+        assert_eq!(unsafe { release::<Resource>(buffer) }, 0);
+    }
+}
+
+/// Bench, run alone in release: the heap buffer pass over 262,144 buffer
+/// slots showing 4,096 buffers of 4 KiB, 2,048 slots made over another
+/// buffer ahead of each pass, as before and with ranges kept, the memory
+/// table's answers still or moved ahead of each pass, first over buffer
+/// objects in title memory and then over the fed heap, which this bench
+/// makes for the rest of its process: the first pass's time, the median,
+/// mean and slowest of 48 more, and the slots kept and found a pass.
+#[test]
+#[ignore = "bench: cargo test --release -p ravana-graphics buffer_passes_of_many_slots -- --ignored --nocapture"]
+fn buffer_passes_of_many_slots() {
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    ravana_sys::probe::install();
+    ravana_sys::safe::install();
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let bytes = usize::try_from(u64::from(BENCH_BUFFERS) * BENCH_BYTES).unwrap();
+    let title = vec![0_u8; bytes];
+    bench_cases(
+        host,
+        "buffer objects",
+        title.as_ptr().expose_provenance() as u64,
+    );
+    drop(title);
+    let placement = ravana_sys::vm::Placement {
+        lowest: 0x1E_0000_0000,
+        highest: (1 << 37) - 1,
+        alignment: 64 << 10,
+        top_down: false,
+    };
+    let Ok(memory) = ravana_sys::vm::allocate(None, bytes, 0x3000, 0x04, placement) else {
+        return;
+    };
+    ravana_watch::notices::reserved(memory, bytes, (crate::memory::feed::HEAP_FLAGS, 0x04));
+    crate::memory::feed::TESTED.store(true, std::sync::atomic::Ordering::Relaxed);
+    crate::memory::feed::hooked();
+    bench_cases(host, "the fed heap", u64::try_from(memory).unwrap());
 }

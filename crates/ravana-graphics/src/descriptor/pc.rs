@@ -1518,29 +1518,36 @@ fn view_bytes(
     }
 }
 
+/// A copy of title memory, the first address a view covers in it and the
+/// bytes it covers.
+pub(crate) type CopyRange = (Arc<crate::memory::copy::Copy>, u64, u64);
+
 /// The copy a buffer view of the `width` bytes of title memory at
 /// `address`, described by `description`, reads, `unordered` or not, as
 /// its slot shows it, and the bytes it covers there: from its first
 /// element over its elements, in the copy holding the buffer or, where the
 /// view starts on no element of that copy, an exact copy of its own bytes,
 /// as [`buffer_source`] finds; the copy holding the buffer over its whole
-/// width for a view of no buffer description.
+/// width for a view of no buffer description. Beside it, whether it is
+/// settled: not where a buffer view found no copy and fell back to the
+/// copy holding its buffer, which a later ask may answer otherwise.
 pub(crate) fn shown_copy(
     host: &Host,
     (address, width): (u64, u64),
     description: Option<&[u32; 10]>,
     unordered: bool,
-) -> Option<(Arc<crate::memory::copy::Copy>, u64, u64)> {
+) -> Option<(CopyRange, bool)> {
     let (from, length) = view_bytes((address, width), description, unordered);
-    let shown = description
-        .filter(|words| words[1] == 1)
+    let described = description.filter(|words| words[1] == 1);
+    let shown = described
         .and_then(|words| buffer_source(host, address, width, words, unordered))
         .map(|(copy, _)| copy);
+    let settled = described.is_none() || shown.is_some();
     let copy = match shown {
         Some(copy) => copy,
         None => crate::memory::table::find(host, address, width)?,
     };
-    Some((copy, from, length))
+    Some(((copy, from, length), settled))
 }
 
 /// The copy [`shown_copy`] gives, the copy holding the bytes found through

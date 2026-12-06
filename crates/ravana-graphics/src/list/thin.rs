@@ -94,7 +94,8 @@ impl<'a, const N: usize> Laps<'a, N> {
         }
     }
 
-    /// Counts the time since the last lap, or the beginning, as `part`.
+    /// Counts the time since the last lap, or the beginning, as `part`;
+    /// a `part` past the last lets that time go uncounted.
     pub fn lap(&mut self, part: usize) {
         let Some(at) = self.at.as_mut() else {
             return;

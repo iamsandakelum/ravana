@@ -476,7 +476,9 @@ fn sweep_where(
         });
         gone
     };
-    answers_moved();
+    if !gone.is_empty() {
+        answers_moved();
+    }
     let bytes = gone.iter().map(|copy| copy.range().1).sum();
     let count = u64::try_from(gone.len()).unwrap_or(u64::MAX);
     super::mapped::let_go(&gone);

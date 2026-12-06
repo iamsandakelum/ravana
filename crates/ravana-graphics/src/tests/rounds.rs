@@ -176,6 +176,8 @@ fn marks_slots_without_a_lock() {
     marked.mark_one(u32::MAX);
     assert!(marked.is_marked(130) && !marked.is_marked(129));
     assert_eq!(marked.marked(|slot| slot % 2 == 1), [131]);
+    assert_eq!(marked.marked_in(0xAAAA_AAAA_AAAA_AAAA), [131]);
+    assert_eq!(marked.marked_in(u64::MAX), [130, 131]);
     assert!(marked.unmark(130) && !marked.unmark(130) && !marked.unmark(u32::MAX));
     assert_eq!(marked.marked(|_| true), [131]);
 }
