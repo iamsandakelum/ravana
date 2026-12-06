@@ -40,6 +40,7 @@ use crate::host::Host;
 use crate::list::host::HostList;
 use crate::memory::factory;
 use crate::resource::copies::transition;
+use crate::resource::locks::{ObjectAt, object_at};
 
 /// How placed views are taken as the registry's events:
 /// `RAVANA_TEXTURE_REGISTRY`, 1 in shadow and 2 serving their slots from
@@ -84,13 +85,22 @@ static QUEUE: Mutex<Vec<Arc<Late>>> = Mutex::new(Vec::new());
 /// Events since the meter last spoke, by kind as [`Kind`] orders them,
 /// then views of address 0, descriptions with no shape, textures with no
 /// footprints, uploads the drains let go in shadow with their bytes, drain
-/// lists recorded with the textures they filled, and the game's releases
-/// with the entries they took out, and slots made null once a released
-/// texture's linger was over.
-static COUNTS: [AtomicU64; 14] = [const { AtomicU64::new(0) }; 14];
+/// lists recorded with the textures they filled, the game's releases with
+/// the entries they took out, slots made null once a released texture's
+/// linger was over, and views left to a texture the card writes or to a
+/// texture object the title made at their address.
+static COUNTS: [AtomicU64; 16] = [const { AtomicU64::new(0) }; 16];
 
 /// Where it counts slots made null after a released texture's linger.
 const NULLED: usize = 13;
+
+/// Where it counts views left to a texture the card writes at their
+/// address.
+const LEFT_WRITTEN: usize = 14;
+
+/// Where it counts views left to a texture object the title made at their
+/// address.
+const LEFT_MADE: usize = 15;
 
 /// The frames a slot keeps showing a released texture: the title's own
 /// wait between a range's last view and its free.
@@ -176,11 +186,13 @@ const fn address_of(view: &[u32; 16]) -> u64 {
 /// The title wrote `view`, inside its call and before the record is
 /// written: an event of the registry when it takes events and the view is
 /// a shader view of a placed texture. A view of address 0, a texture with
-/// no memory yet, is counted; a description with no shape, or a texture
-/// with no footprints, takes any entry at the address out. Else the entry
-/// at the address is put in or refreshed, its host texture described, or
-/// the entry's own for the same description and first level, and the
-/// upload queued and handed to the texture thread. Whether it was taken.
+/// no memory yet, is counted, as is one of memory where a texture the card
+/// writes or a texture object the title made lies, left to that texture as
+/// the reference leaves it; a description with no shape, or a texture with
+/// no footprints, takes any entry at the address out. Else the entry at the
+/// address is put in or refreshed, its host texture described, or the
+/// entry's own for the same description and first level, and the upload
+/// queued and handed to the texture thread. Whether it was taken.
 pub fn event(view: &TitleView) -> bool {
     let TitleView::Placed {
         unordered: false,
@@ -197,6 +209,14 @@ pub fn event(view: &TitleView) -> bool {
     let address = address_of(view);
     if address == 0 {
         COUNTS[NO_ADDRESS].fetch_add(1, Ordering::Relaxed);
+        return false;
+    }
+    if let Some(at) = object_at(address) {
+        let left = match at {
+            ObjectAt::Written => LEFT_WRITTEN,
+            ObjectAt::Made => LEFT_MADE,
+        };
+        COUNTS[left].fetch_add(1, Ordering::Relaxed);
         return false;
     }
     let (_, key) = crate::resource::placed::key_of(address, resource);
@@ -499,12 +519,17 @@ fn let_go(taken: Vec<Arc<Late>>) {
 /// filled by a drain every submission sent before which has finished, so
 /// no list that may read the slot runs before the copy, the view's levels
 /// moved to the texture's and clamped to those filled, the entry noted
-/// used; none otherwise.
+/// used; none otherwise, nor where a texture the card writes or a texture
+/// object the title made lies at the view's address, as [`event`] leaves
+/// such views.
 pub fn lookup(resource: &[u32; 14], view: &[u32; 16]) -> Option<(Arc<Hosted>, [u32; 10])> {
     if !serving() || resource[0] == BUFFER {
         return None;
     }
     let address = address_of(view);
+    if object_at(address).is_some() {
+        return None;
+    }
     let (_, key) = crate::resource::placed::key_of(address, resource);
     let baking = crate::resource::copies::baking();
     let waiting = if baking {
@@ -566,12 +591,15 @@ fn copied_next(hosted: &Arc<Hosted>) -> bool {
 /// its description key whose host texture the card did not refuse, when it
 /// serves slots; one the card had no room for is served from title memory
 /// as before, so a slot of it never shows nothing for want of the card's
-/// memory.
+/// memory; never one at an address [`event`] leaves.
 pub fn takes(resource: &[u32; 14], view: &[u32; 16]) -> bool {
     if !serving() || resource[0] == BUFFER {
         return false;
     }
     let address = address_of(view);
+    if object_at(address).is_some() {
+        return false;
+    }
     let (_, key) = crate::resource::placed::key_of(address, resource);
     registry()
         .get(address)
@@ -625,9 +653,11 @@ fn tell() {
 /// that found pages not there, reads with no upload memory;
 /// uploads let go in shadow and their megabytes; drain lists recorded
 /// and the textures they filled; the game's releases and the entries
-/// they took out; the entries now.
+/// they took out; slots made null after a released texture's linger;
+/// views left to a texture the card writes or a texture object the title
+/// made at their address; the entries now.
 fn speak(_frames: u64, _long: bool) {
-    let events: [u64; 14] = std::array::from_fn(|at| COUNTS[at].swap(0, Ordering::Relaxed));
+    let events: [u64; 16] = std::array::from_fn(|at| COUNTS[at].swap(0, Ordering::Relaxed));
     let read = reads::take_counts();
     if events.iter().chain(&read).all(|&count| count == 0) {
         return;
@@ -654,6 +684,8 @@ fn speak(_frames: u64, _long: bool) {
         releases = events[RELEASES],
         released = events[RELEASED],
         nulled = events[NULLED],
+        left_written = events[LEFT_WRITTEN],
+        left_made = events[LEFT_MADE],
         serving = serving(),
         entries = entries(),
         "texture registry events in the last second"
