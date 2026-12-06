@@ -31,7 +31,7 @@ game's own code on your PC.
 <sub><b>ON THE WAY</b></sub><br>
 <img alt="A steady 30 frames per second in the story, in progress" src="https://img.shields.io/badge/30%20fps%20in%20the%20story-in%20progress-D29922?style=flat-square">
 <img alt="Hardware ray tracing, in progress" src="https://img.shields.io/badge/hardware%20ray%20tracing-in%20progress-D29922?style=flat-square">
-<img alt="The in-game menu on F4, in progress" src="https://img.shields.io/badge/in--game%20menu%20%28F4%29-in%20progress-D29922?style=flat-square">
+<img alt="The in-game menu on F4, every page built, being checked in play" src="https://img.shields.io/badge/in--game%20menu%20%28F4%29-checking%20in%20play-D29922?style=flat-square">
 <img alt="Key prompts that show your keys, in progress" src="https://img.shields.io/badge/key%20prompts-in%20progress-D29922?style=flat-square">
 <img alt="DLSS Frame Generation 2x to 6x, 3x and up on RTX 50, being checked in play" src="https://img.shields.io/badge/DLSS%20Frame%20Generation-2%C3%97%20to%206%C3%97-D29922?style=flat-square&logo=nvidia&logoColor=white">
 <img alt="NVIDIA Reflex, planned" src="https://img.shields.io/badge/NVIDIA%20Reflex-planned-6E7681?style=flat-square&logo=nvidia&logoColor=white">
@@ -152,7 +152,7 @@ being comfortably playable:
 | **Gaming laptops** | Run in a window, so the laptop keeps routing every frame through its slower built-in graphics | **Real fullscreen on the NVIDIA card**, so the laptop switches its display straight to it |
 | **Processor** | A fixed 8 to 16 worker threads, with one thread doing most of the work | **Every core used:** frame work on performance cores, background work on efficiency cores |
 | **Keyboard and mouse** | Mouse movement turned into a pretend thumbstick | **The mouse will aim the camera one-to-one**; for now it turns the camera through the game's stick. In menus the mouse clicks and scrolls, and on-screen prompts show *your* keys |
-| **Settings** | Dozens to hundreds of hidden switches | One short settings file now, and a full in-game menu planned |
+| **Settings** | Dozens to hundreds of hidden switches | One short settings file, and an in-game menu on <kbd>F4</kbd> |
 | **Your game folder** | Some write their own files into it | **Never written to**, even when `ravana.exe` sits in it; two separate safeguards block it |
 | **Going online** | Varies | **Never.** Ravana downloads something only when you ask, and only from the maker of the file |
 
@@ -1352,7 +1352,7 @@ full panel.
 | <kbd>F1</kbd> | Shows or hides the counter, a small pill in the top left corner: `30 FPS`, the frame rate the game draws, and only while frame generation makes frames `, 61 FG (x2)`, the rate it shows and the frames it shows for each one drawn; its dot is gold at 30 or more, ember below and crimson below 20 |
 | <kbd>F2</kbd> | Shows or hides the full panel |
 | <kbd>F3</kbd> | Shows or hides the extended figures, beside the full panel: where the frame's preparing goes, as a bar of its parts and a row for each, the submission line, what goes up to the card and comes back with the reading from disk, what held a frame, and the draws and any left out |
-| <kbd>F4</kbd> | Opens or closes the settings menu in the middle of the picture; on a controller, press both sticks together. While it is open the game gets no keys, mouse or controller |
+| <kbd>F4</kbd> | Opens or closes the settings menu, a panel like the others at the top in the middle of the picture; on a controller, press both sticks together. While it is open the game gets no keys, mouse or controller |
 
 The full panel stands in the top left corner, about half as wide as it is
 tall, a row for each fact with its title in full at the left and its value at
@@ -1499,32 +1499,34 @@ a check is deleted, never used.
 | <kbd>F1</kbd> to <kbd>F3</kbd> | The counter, the full panel and the extended figures (see [Ravana's own keys](#ravanas-own-keys)) |
 | <kbd>F4</kbd> | The settings menu; on a controller, both sticks pressed together |
 
-The menu is a warm translucent sheet in the middle of the picture: its pages
-down the left, the rows of the page chosen beside them, each a setting with
-its value and a badge saying when a change takes hold (**LIVE** at once,
-**AT RESET** at the game's next frame reset, **NEXT START**, **FIXED** when a
-switch sets it, **NOT YET** when this build cannot honour it yet), and at the
-foot what the chosen row does. **Display**, **Graphics**, **Lighting** and
-**Performance** hold the settings the launch screen offers, read the same way
-for your PC; a change is saved to `ravana.toml` at once and takes hold at the
-next start; the dark areas' light says when it takes hold only with ray tracing
-off. **Game** holds the game's own settings under a gold heading for each
-group, as the launch screen's game settings page groups them, the console's
-value marked; a change is saved to `[game]` at once and takes hold at the next
-start. With `RAVANA_LIVE_SETTINGS=1` the game takes them while you play: a row
-reads **LIVE** where the game reads the setting at once and **AT RESET** where
-it rebuilds its renderer for it at the frame reset it then asks for, and the
-line the change leaves says which took place.
+The menu is a panel like the full panel, in its letters and colours, at the
+top in the middle of the picture: its pages in tabs across the top, the open
+one joined to the page, with the keys that turn the page at either end (Q and
+E, or LB and RB on a controller); the search under them, then the rows of the
+page. Each row is a setting with its value at the right and, after it, when a
+change takes hold: **LIVE** at once, **AT RESET** at the game's next frame
+reset, **NEXT START**, **FIXED** when a switch sets it, **NOT YET** when this
+build cannot honour it yet. The chosen row is marked `»`, its value in gold
+between arrows; under the rows stand what it does and its note, or what the
+last change did, and at the foot the keys. **Display**, **Graphics**,
+**Lighting** and **Performance** hold the settings the launch screen offers, read the same way for your PC; a change is saved to
+`ravana.toml` at once and takes hold at the next start; the dark areas' light
+says when it takes hold only with ray tracing off. **Game** holds the game's
+own settings in groups under gold titles, as the launch screen's game settings
+page groups them, the console's value marked `console`; a change is saved to
+`[game]` at once and the game takes it while you play, **LIVE** where it reads
+the setting at once and **AT RESET** where it rebuilds its renderer for it at
+the frame reset it then asks for, and the line the change leaves says which
+took place. With `RAVANA_LIVE_SETTINGS=0` they wait for the next start.
 **Stats** shows or hides the three panels and sets their size, at once and
 saved too; **About** tells Ravana's version, the console, the game's build, the
-card, the processor and the memory. The menu is sized from the display's scale,
-as the panels are.
+card, the processor and the memory.
 
 | | Keyboard | Mouse | Controller |
 |---|---|---|---|
 | Choose a row | <kbd>↑</kbd> <kbd>↓</kbd>, <kbd>Page Up</kbd> <kbd>Page Down</kbd>, <kbd>Home</kbd> <kbd>End</kbd> | Click it; the wheel scrolls | D-pad or left stick |
 | Change its value | <kbd>←</kbd> <kbd>→</kbd> or <kbd>Enter</kbd> | Click the arrows by the value | D-pad or left stick left and right, or A |
-| Turn the page | <kbd>Tab</kbd>, with <kbd>Shift</kbd> back | Click the page | LB and RB |
+| Turn the page | <kbd>Q</kbd> <kbd>E</kbd> while nothing is typed, or <kbd>Tab</kbd>, with <kbd>Shift</kbd> back | Click its tab or a key at either end; the wheel over the tabs | LB and RB |
 | Search every page | Type; <kbd>Backspace</kbd> takes a letter off | | |
 | Close | <kbd>Esc</kbd> (first leaves a search) or <kbd>F4</kbd> | | B, Menu, or both sticks |
 
@@ -1725,7 +1727,7 @@ the extra lines go to the log file and the panel stays as it is.
 - [ ] One-to-one mouse aim, and every key and prompt checked in play
 - [ ] Every shader and pipeline prepared before first play
 - [ ] Ray tracing decision and visual comparison with the console
-- [ ] The in-game menu (<kbd>F4</kbd>): pages, search, keyboard, mouse and controller built, with Ravana's own settings, the game's own (taking hold while you play with `RAVANA_LIVE_SETTINGS=1`), Stats and About; checking in play next
+- [ ] The in-game menu (<kbd>F4</kbd>): pages, search, keyboard, mouse and controller built, with Ravana's own settings, the game's own (taking hold while you play), Stats and About; checking in play next
 
 ## Measured on the reference laptop
 
