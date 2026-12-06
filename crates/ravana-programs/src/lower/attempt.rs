@@ -22,7 +22,7 @@ use crate::dxil::container::Kind;
 use crate::dxil::op::Operation;
 use crate::dxil::signature::{Element, Interpolation as Mode};
 use crate::dxil::{self, Binary, Block, Predicate};
-use crate::emit::binding::UserWord;
+use crate::emit::binding::{FIRST_STRUCTURE, StructureView, UserWord};
 use crate::emit::console_signature::ConsoleElement;
 use crate::emit::early_depth::EarlyDepth;
 use crate::emit::program::{Program as Builder, Shape};
@@ -36,6 +36,7 @@ use crate::isa::fields::EXEC;
 use crate::lanes::bdd::Node;
 use crate::lanes::form::LaneForm;
 use crate::lanes::regions::Regions;
+use crate::lift::query::QueryOp;
 use crate::native::{self, ResourceKind, Stage, StageIo};
 use crate::prepare::Prepared;
 use crate::stage_io::Io;
@@ -285,6 +286,13 @@ pub(super) struct Attempt<'a> {
     /// The console's group id worked out of a folded dispatch, once a read
     /// of the group's id asks.
     pub(super) folded: Option<super::fold::Folded>,
+    /// The open query of each walk with a body, by the walk's ordinal,
+    /// once its trace is made.
+    pub(super) queries: FastMap<u32, super::query::OpenQuery>,
+    /// Where the title's view of each structure the queries trace lies, by
+    /// its structure register's place from the first: its table's root
+    /// parameter and the dword its descriptor starts at.
+    pub(super) structures: BTreeMap<u32, (u32, u32)>,
 }
 
 /// The values a program of `stage` reads as lane masks its host wave's
@@ -386,6 +394,8 @@ impl<'a> Attempt<'a> {
             coherent: Vec::new(),
             choices: Vec::new(),
             folded: None,
+            queries: FastMap::default(),
+            structures: BTreeMap::new(),
             ordered: if native.stage == Stage::Ps {
                 super::ordered::ordered_section(ir)
             } else {
@@ -453,9 +463,19 @@ impl<'a> Attempt<'a> {
         {
             return (Err(refused(0, reason)), self.needs);
         }
+        let structures = self
+            .structures
+            .iter()
+            .map(|(&view, &(slot, dword))| StructureView {
+                register: FIRST_STRUCTURE + view,
+                slot,
+                dword,
+            })
+            .collect();
         let output = LowerOutput {
             user_data: self.user_data.into_values().collect(),
             samplers: self.sampler_slots.iter().map(|&(words, _)| words).collect(),
+            structures,
             finished: self.out.finish(self.switches.optimisation.passes()),
         };
         (Ok(output), self.needs)
@@ -627,6 +647,9 @@ impl<'a> Attempt<'a> {
     /// buffer memory; flat memory other than global, refused; anything
     /// else refused by its name.
     fn dispatch(&mut self, op: &'a Op) -> Result<(), &'static str> {
+        if let Some(query) = QueryOp::of(op) {
+            return self.query_step(op, query);
+        }
         match op.machine.encoding {
             Encoding::Sop1 | Encoding::Sop2 | Encoding::Sopc | Encoding::Sopk => self.scalar(op),
             Encoding::Sopp if op.machine.name() == "s_barrier" => {
@@ -1055,10 +1078,13 @@ fn shape(native: &native::Program, input: &LowerInput<'_>) -> Result<Shape, &'st
 
 /// Whether `op` has an effect, so that the program fails when it does:
 /// an export, a global or flat access other than a global load, a store
-/// or atomic of any kind, a barrier, or a local data share access other
-/// than a read, a swizzle or a permute.
+/// or atomic of any kind, a barrier, a local data share access other than
+/// a read, a swizzle or a permute, or a step of a lifted walk's query.
 pub(super) fn has_effect(op: &Op) -> bool {
     let name = op.machine.name();
+    if QueryOp::of(op).is_some() {
+        return true;
+    }
     match op.machine.encoding {
         Encoding::Exp => true,
         Encoding::Global | Encoding::Flat | Encoding::Scratch => !name.starts_with("global_load_"),

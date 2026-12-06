@@ -40,7 +40,11 @@
 //! the dispatches it left as the title made them. It runs with ray
 //! tracing off as well: the game still lights rooms and reflections
 //! through its traced passes then, which find nothing with no structures
-//! built.
+//! built. Where host structures are built (ray tracing `hardware`, or
+//! `software` with `RAVANA_HOST_STRUCTURES=1`, on a card with DXR 1.1) it
+//! stays off whatever the switches say, light for dark areas, for missed
+//! reflections and the haze ceiling alike: the game's traced light then
+//! finds what it stands in for.
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock, PoisonError};
@@ -324,7 +328,8 @@ pub struct Settings {
 }
 
 impl Settings {
-    /// The settings the switches give.
+    /// The settings the switches give, under host structures where this
+    /// run builds them.
     fn read() -> Self {
         Self {
             amount: AMOUNT.get().map_or(Amount::Off, read_amount),
@@ -333,6 +338,23 @@ impl Settings {
             creases: CREASES.get().map_or(CREASES_UNSET, read_creases),
             own_only: OWN_ONLY.on(),
             alpha_too: ALPHA_LAYER.get().is_none_or(|text| text.trim() != "0"),
+        }
+        .under(crate::structures::on())
+    }
+
+    /// These settings where host structures are `built`: no light for dark
+    /// areas, none for reflections and no haze ceiling, as the game's own
+    /// traced light then finds what the fill light makes up for.
+    #[must_use]
+    pub fn under(self, built: bool) -> Self {
+        if !built {
+            return self;
+        }
+        Self {
+            amount: Amount::Off,
+            reflected: None,
+            haze: 0.0,
+            ..self
         }
     }
 

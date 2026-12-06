@@ -16,6 +16,7 @@ pub mod front;
 mod hash;
 pub mod isa;
 pub mod lanes;
+pub mod lift;
 pub mod lower;
 pub mod native;
 #[cfg(test)]
