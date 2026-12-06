@@ -67,6 +67,7 @@ fn size_row() -> Row {
         label: String::from("Panel size"),
         value: size_name(super::super::panel_size()).to_owned(),
         note: String::from("medium follows the display's scale"),
+        mark: String::new(),
         about: String::from(
             "How large the panels' and this menu's text is. Medium is the size of text at the display's own scale in Windows; small and large a little smaller and larger.",
         ),
@@ -133,6 +134,7 @@ fn fact(key: &str, label: &str, value: String, about: &str) -> Row {
         label: label.to_owned(),
         value,
         note: String::new(),
+        mark: String::new(),
         about: about.to_owned(),
         applies: Applies::Fact,
     }
@@ -221,6 +223,7 @@ impl Book for Own {
                     "Hidden"
                 }),
                 note: String::new(),
+                mark: String::new(),
                 about: about.to_owned(),
                 applies: Applies::Now,
             })

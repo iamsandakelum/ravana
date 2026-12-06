@@ -1,19 +1,34 @@
 //! The settings the in-game menu shows from the runtime: Ravana's own, as
 //! the launch screen offers them, on pages of the display, the graphics,
-//! the light and performance, read from the settings file the game was
-//! started with and each change written back to it at once, taking hold
-//! at the next start; a setting this build cannot honour yet shows as the
-//! file holds it and does not change. Names and values start with a
-//! capital, as the menu's other rows do. The file, the main display and the
+//! the light and performance, and on a page of their own the game's own
+//! settings from hooks' table, handed to the launcher's model as rows,
+//! grouped as the table groups them, the console's value marked. Each is
+//! read from the settings file the game was started with and each change
+//! written back to it at once, taking hold at the next start; a setting
+//! this build cannot honour yet shows as the file holds it and does not
+//! change, and one that takes hold only with ray tracing off says so while
+//! the game's structures are built. Names and values start with a capital,
+//! as the menu's other rows do. The file, the main display and the
 //! card are read the first time the menu opens, on the overlay's thread,
 //! so a game that never opens it pays nothing.
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-use ravana_core::choices::{self, Context, Setting};
+use ravana_core::choices::{self, Context, Handed, Setting, State};
 use ravana_core::config::{Config, ConfigOverrides};
 use ravana_core::settings;
 use ravana_graphics::output::overlay::menu::{Applies, Book, Outcome, Page, Row};
+use ravana_title::hooks::{Group, Takes, offered};
+
+/// The game's own settings' page's title.
+const GAME_PAGE: &str = "Game";
+
+/// What a row of the game's own settings' names starts with.
+const GAME_KEY: &str = "game.";
+
+/// The quiet word before a value that is the console's.
+const CONSOLE_MARK: &str = "console";
 
 /// The pages Ravana's own settings are listed on, each with its settings in
 /// order.
@@ -52,9 +67,35 @@ fn named(key: &str) -> Option<Setting> {
         .find(|setting| setting.label() == key)
 }
 
+/// The game's own settings Ravana offers, as rows handed to the launcher's
+/// model: grouped in the table's order of groups, in the table's order
+/// within each, each with what it changes, its values, the value the game
+/// gives it as a Series X where known, and whether a change takes effect
+/// at once.
+fn game_settings() -> Vec<Handed> {
+    Group::ALL
+        .into_iter()
+        .flat_map(|group| {
+            offered()
+                .iter()
+                .filter(move |setting| setting.group == group)
+        })
+        .map(|setting| Handed {
+            key: setting.key,
+            label: setting.label,
+            about: setting.about,
+            group: setting.group.name(),
+            values: setting.choices.iter().map(|choice| choice.text).collect(),
+            console: setting.default_choice().map(|choice| choice.text),
+            at_once: setting.takes == Takes::Now,
+        })
+        .collect()
+}
+
 /// What the settings' values are read against in the game's process: the
 /// main display and its refresh, the card's memory, whether Ravana knows
-/// the build, `known`, and whether DLSS started.
+/// the build, `known`, whether the game's ray-tracing structures are built
+/// and whether DLSS started.
 fn context(known: bool) -> Context {
     let card = ravana_d3d::probe::preferred_card().ok();
     let output = ravana_d3d::probe::main_output();
@@ -67,6 +108,7 @@ fn context(known: bool) -> Context {
         refresh,
         card_memory: card.map_or(0, |card| card.memory),
         known,
+        structures: ravana_graphics::structures::on(),
         dlss: ravana_graphics::upscale::started().is_ok(),
     }
 }
@@ -80,6 +122,10 @@ struct Read {
     context: Context,
     /// The file changes are written to; none when Ravana may write none.
     file: Option<PathBuf>,
+    /// The game's own settings offered.
+    game: Vec<Handed>,
+    /// The values the file holds for them, by key.
+    game_values: BTreeMap<String, String>,
 }
 
 /// Ravana's own settings, for the menu.
@@ -105,10 +151,17 @@ impl Settings {
             match Config::load(&ConfigOverrides::default()) {
                 Ok(config) => {
                     let file = settings::file_for(&config);
+                    let game_values = config
+                        .source
+                        .as_deref()
+                        .and_then(|source| ravana_core::config::game_settings(source).ok())
+                        .unwrap_or_default();
                     self.read = Some(Read {
                         context: context(self.known),
                         config,
                         file,
+                        game: game_settings(),
+                        game_values,
                     });
                 }
                 Err(error) => {
@@ -121,14 +174,19 @@ impl Settings {
 }
 
 impl Read {
-    /// `setting`'s row.
+    /// `setting`'s row: a setting a start honours that takes hold only
+    /// with ray tracing off says so before its value.
     fn row(&self, setting: Setting) -> Row {
         let shown = choices::shown(setting, &self.config, self.context);
+        let why = choices::why_not(setting, &self.config, self.context);
         Row {
             key: setting.label().to_owned(),
             label: titled(setting.label()),
             value: titled(&shown.value),
             note: shown.note_text(),
+            mark: why
+                .filter(|_| setting.honoured())
+                .map_or_else(String::new, str::to_owned),
             about: setting.about().to_owned(),
             applies: if setting.honoured() {
                 Applies::NextStart
@@ -137,6 +195,73 @@ impl Read {
             },
         }
     }
+
+    /// The row of the game's own setting `handed`: its group at the foot,
+    /// the console's value marked, taking hold at the next start.
+    fn game_row(&self, handed: &Handed) -> Row {
+        let set = self.game_values.get(handed.key).map(String::as_str);
+        let shown = handed.shown(set);
+        let console = handed.console == Some(shown.value.as_str());
+        Row {
+            key: format!("{GAME_KEY}{}", handed.key),
+            label: titled(handed.label),
+            value: titled(&shown.value),
+            note: [handed.group.to_owned(), shown.note_text()]
+                .into_iter()
+                .filter(|part| !part.is_empty())
+                .collect::<Vec<_>>()
+                .join(" · "),
+            mark: if console {
+                CONSOLE_MARK.to_owned()
+            } else {
+                String::new()
+            },
+            about: handed.about.to_owned(),
+            applies: Applies::NextStart,
+        }
+    }
+
+    /// Writes `changes` to the file read, `label` now reading `value`.
+    fn save(&self, changes: &[settings::Change], label: &str, value: &str) -> Outcome {
+        let Some(file) = self.file.as_ref() else {
+            return Outcome::Refused(format!(
+                "{label}: {value} for now, but Ravana may not write the settings file it read."
+            ));
+        };
+        match settings::save(file, changes, self.config.game_dir.as_deref()) {
+            Ok(()) => Outcome::Changed(format!(
+                "{label}: {value}, from the next start. Saved to ravana.toml."
+            )),
+            Err(error) => Outcome::Refused(format!("{label} was not saved: {error}.")),
+        }
+    }
+
+    /// Moves the game's own setting named `key` one value on, or back when
+    /// `back`, and writes it.
+    fn step_game(&mut self, key: &str, back: bool) -> Outcome {
+        let Some(handed) = self.game.iter().find(|handed| handed.key == key).cloned() else {
+            return Outcome::Same;
+        };
+        let set = self.game_values.get(handed.key).map(String::as_str);
+        let Some(state) = handed.step(set, back) else {
+            return Outcome::Same;
+        };
+        match state {
+            State::Set(value) if handed.console != Some(value) => {
+                self.game_values
+                    .insert(handed.key.to_owned(), value.to_owned());
+            }
+            State::Set(_) | State::Own => {
+                self.game_values.remove(handed.key);
+            }
+        }
+        let value = titled(
+            &handed
+                .shown(self.game_values.get(handed.key).map(String::as_str))
+                .value,
+        );
+        self.save(&[handed.writes(state)], &titled(handed.label), &value)
+    }
 }
 
 impl Book for Settings {
@@ -144,39 +269,42 @@ impl Book for Settings {
         let Some(read) = self.read() else {
             return Vec::new();
         };
-        PAGES
+        let mut pages: Vec<Page> = PAGES
             .iter()
             .map(|&(title, list)| Page {
                 title: title.to_owned(),
                 rows: list.iter().map(|&setting| read.row(setting)).collect(),
             })
-            .collect()
+            .collect();
+        if !read.game.is_empty() {
+            pages.push(Page {
+                title: GAME_PAGE.to_owned(),
+                rows: read
+                    .game
+                    .iter()
+                    .map(|handed| read.game_row(handed))
+                    .collect(),
+            });
+        }
+        pages
     }
 
     fn step(&mut self, key: &str, back: bool) -> Outcome {
-        let Some(setting) = named(key) else {
-            return Outcome::Same;
-        };
         let Some(read) = self.read() else {
             return Outcome::Refused(String::from("The settings could not be read."));
         };
-        let label = titled(setting.label());
+        if let Some(game) = key.strip_prefix(GAME_KEY) {
+            return read.step_game(game, back);
+        }
+        let Some(setting) = named(key) else {
+            return Outcome::Same;
+        };
         let changes = choices::step(setting, &mut read.config, read.context, back);
         if changes.is_empty() {
             return Outcome::Same;
         }
         let value = titled(&choices::shown(setting, &read.config, read.context).value);
-        let Some(file) = read.file.as_ref() else {
-            return Outcome::Refused(format!(
-                "{label}: {value} for now, but Ravana may not write the settings file it read."
-            ));
-        };
-        match settings::save(file, &changes, read.config.game_dir.as_deref()) {
-            Ok(()) => Outcome::Changed(format!(
-                "{label}: {value}, from the next start. Saved to ravana.toml."
-            )),
-            Err(error) => Outcome::Refused(format!("{label} was not saved: {error}.")),
-        }
+        read.save(&changes, &titled(setting.label()), &value)
     }
 }
 
@@ -184,7 +312,7 @@ impl Book for Settings {
 mod tests {
     use ravana_core::choices::Setting;
 
-    use super::{PAGES, named, titled};
+    use super::{PAGES, game_settings, named, titled};
 
     /// Every setting the launch screen offers is on one page and only one,
     /// named by its label, its first letter a capital.
@@ -207,5 +335,33 @@ mod tests {
         assert_eq!(titled("DLSS Quality"), "DLSS Quality");
         assert_eq!(titled(""), "");
         assert_eq!(named("nothing"), None);
+    }
+
+    /// The game's own settings come from hooks' table in its groups'
+    /// order, every one offered once, each with its values and, where the
+    /// table knows it, the console's among them.
+    #[test]
+    fn hands_in_the_games_own_settings() {
+        let game = game_settings();
+        assert_eq!(game.len(), ravana_title::hooks::offered().len());
+        let mut keys: Vec<&str> = game.iter().map(|handed| handed.key).collect();
+        keys.sort_unstable();
+        keys.dedup();
+        assert_eq!(keys.len(), game.len());
+        let groups: Vec<&str> = game.iter().map(|handed| handed.group).collect();
+        let order: Vec<&str> = ravana_title::hooks::Group::ALL
+            .iter()
+            .map(|group| group.name())
+            .filter(|name| groups.contains(name))
+            .collect();
+        let mut seen: Vec<&str> = groups.clone();
+        seen.dedup();
+        assert_eq!(seen, order, "grouped in the table's order");
+        for handed in &game {
+            assert!(!handed.values.is_empty(), "{}", handed.key);
+            if let Some(console) = handed.console {
+                assert!(handed.values.contains(&console), "{}", handed.key);
+            }
+        }
     }
 }

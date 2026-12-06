@@ -204,6 +204,8 @@ struct Letters {
 struct Value<'a> {
     /// The value's text.
     text: &'a str,
+    /// The quiet word before it; empty for none.
+    mark: &'a str,
     /// The row's place in the list.
     index: usize,
     /// Where the row's name ends.
@@ -636,6 +638,7 @@ impl Look {
             layout,
             &Value {
                 text: &row.value,
+                mark: &row.mark,
                 index,
                 from: label_end,
                 right: value_right,
@@ -675,10 +678,11 @@ impl Look {
             colour,
             end,
         );
+        let before = left.saturating_sub(pointer);
+        self.quiet(picture, value, if value.arrows { before } else { left });
         if !value.arrows {
             return;
         }
-        let before = left - pointer;
         let lit = |back: bool| {
             if menu.hover() == Some(Spot::Arrow(value.index, back)) {
                 VALUE
@@ -708,6 +712,25 @@ impl Look {
             [before.saturating_sub(self.px(8)), top, left, bottom],
             [left + wide, top, value.right + self.px(8), bottom],
         ));
+    }
+
+    /// The quiet word of `value` in the dim colour, ending a little before
+    /// `right`; left out where it would reach the row's name.
+    fn quiet(&self, picture: &mut Picture, value: &Value<'_>, right: u32) {
+        if value.mark.is_empty() {
+            return;
+        }
+        let face = &self.letters.small;
+        let end = right.saturating_sub(self.px(16));
+        let Some(start) = end.checked_sub(face.width(value.mark)) else {
+            return;
+        };
+        if start < value.from + self.px(20) {
+            return;
+        }
+        let (top, bottom) = value.band;
+        let y = face.set_in(top, bottom - top);
+        brush::text(picture, &face.glyphs, value.mark, (start, y), DIM, end);
     }
 
     /// The badge saying when a change of a row that applies as `applies`
@@ -856,6 +879,7 @@ mod tests {
             label: label.to_owned(),
             value: value.to_owned(),
             note: String::from("A quiet note"),
+            mark: String::new(),
             about: String::from("What the setting does, in a sentence or two."),
             applies,
         };
@@ -931,5 +955,40 @@ mod tests {
         menu.press(Press::Letter('z'), false, None, now);
         let empty = look.paint(&menu, &mut picture);
         assert_eq!(empty.rows.len(), 0);
+    }
+
+    /// A row's quiet mark is drawn before its value, between the row's
+    /// name and the value, and nowhere else.
+    #[test]
+    fn marks_a_value() {
+        let laptop = output(2_560, 1_600);
+        let look = Look::new(laptop, 120, PanelSize::Medium).unwrap();
+        let plain = menu();
+        let mut marked = menu();
+        let mut pages = marked.pages().to_vec();
+        pages[0].0.rows[1].mark = String::from("console");
+        marked.set_pages(pages);
+        let (mut before, mut after) = (Picture::default(), Picture::default());
+        let layout = look.paint(&plain, &mut before);
+        look.paint(&marked, &mut after);
+        let rect = layout.rows[1].1;
+        let width = usize::try_from(before.width).unwrap();
+        let changed: Vec<(usize, usize)> = (0..before.pixels.len())
+            .filter(|&at| before.pixels[at] != after.pixels[at])
+            .map(|at| (at % width, at / width))
+            .collect();
+        assert_ne!(changed, Vec::new());
+        let left = usize::try_from(rect[0]).unwrap() + 100;
+        let right = usize::try_from(rect[2]).unwrap();
+        let (top, bottom) = (
+            usize::try_from(rect[1]).unwrap(),
+            usize::try_from(rect[3]).unwrap(),
+        );
+        assert!(
+            changed
+                .iter()
+                .all(|&(x, y)| x > left && x < right && y >= top && y < bottom),
+            "only inside the row, after its name"
+        );
     }
 }

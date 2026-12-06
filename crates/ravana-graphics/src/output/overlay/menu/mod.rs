@@ -100,8 +100,12 @@ pub struct Row {
     pub label: String,
     /// Its value.
     pub value: String,
-    /// A quiet note on the value, such as what it comes to on this PC.
+    /// A quiet note on the value, such as what it comes to on this PC,
+    /// shown at the foot while the row is chosen.
     pub note: String,
+    /// A quiet word shown before the value, such as that it is the
+    /// console's; empty for none.
+    pub mark: String,
     /// What it does, in a sentence or two.
     pub about: String,
     /// When a change takes hold.

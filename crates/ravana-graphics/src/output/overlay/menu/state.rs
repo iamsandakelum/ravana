@@ -401,6 +401,7 @@ mod tests {
             label: label.to_owned(),
             value: String::from("on"),
             note: String::new(),
+            mark: String::new(),
             about: format!("What {label} does."),
             applies,
         }
