@@ -4099,3 +4099,33 @@ fn streamed_chunks_filled_after_their_placement_are_taken_again() {
     released(memory, 0x8000);
     let _ = unsafe { ravana_sys::vm::free(memory, 0, 0x8000) };
 }
+
+/// Fresh runs on a page a refresh holds only part of, which the notes
+/// cannot mark taken, are counted at the range's first and last page alone,
+/// and only where the page's part in the copy lies outside the range: a
+/// range inside one page counts its fresh run, a range of whole pages none,
+/// and runs the copy held before none.
+#[test]
+fn fresh_runs_on_partly_held_pages_are_counted() {
+    use crate::memory::copy::{PAGE, Run, fresh_on_partial_pages};
+    let start = 0x40_0000_u64;
+    let bounds = (start, start + 4 * PAGE);
+    let run = |from: u64, to: u64, known: bool| Run { from, to, known };
+    let inside = (start + 0x100, start + 0x900);
+    assert_eq!(
+        fresh_on_partial_pages(&[run(inside.0, inside.1, false)], bounds, inside),
+        0x800
+    );
+    let whole = (start, start + 2 * PAGE);
+    assert_eq!(
+        fresh_on_partial_pages(&[run(whole.0, whole.1, false)], bounds, whole),
+        0
+    );
+    let across = (start + PAGE - 0x100, start + 2 * PAGE + 0x200);
+    let runs = [
+        run(across.0, start + PAGE, false),
+        run(start + PAGE, start + 2 * PAGE, false),
+        run(start + 2 * PAGE, across.1, true),
+    ];
+    assert_eq!(fresh_on_partial_pages(&runs, bounds, across), 0x100);
+}

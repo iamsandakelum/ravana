@@ -60,8 +60,47 @@ pub fn changes_tally() -> [u64; 5] {
 
 /// Since the last counts line: refreshes of memory the write log cannot
 /// answer for and the bytes they took whole, then the bytes of stale runs
-/// of pages the copy held and of pages it never held.
-static TAKEN: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+/// of pages the copy held and of pages it never held, and of those last
+/// the bytes on a page the refresh held only part of, which the copy's
+/// notes cannot mark taken, so it takes them again at its next refresh.
+static TAKEN: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+/// The bytes of the runs among `runs` the copy never held that lie on a
+/// page of the copy of bounds `(start, end)` whose part in it `[from,
+/// to)` does not hold whole: only the first and the last page of the
+/// range can be such.
+pub(crate) fn fresh_on_partial_pages(
+    runs: &[Run],
+    (start, end): (u64, u64),
+    (from, to): (u64, u64),
+) -> u64 {
+    if from >= to {
+        return 0;
+    }
+    let partial = |page: u64| {
+        let (low, high) = ((page * PAGE).max(start), ((page + 1) * PAGE).min(end));
+        !(from <= low && high <= to)
+    };
+    let (first, last) = (from / PAGE, (to - 1) / PAGE);
+    let edges: &[u64] = if first == last {
+        &[first]
+    } else {
+        &[first, last]
+    };
+    runs.iter()
+        .filter(|run| !run.known)
+        .map(|run| {
+            edges
+                .iter()
+                .filter(|&&page| partial(page))
+                .map(|&page| {
+                    let (low, high) = (run.from.max(page * PAGE), run.to.min((page + 1) * PAGE));
+                    high.saturating_sub(low)
+                })
+                .sum::<u64>()
+        })
+        .sum()
+}
 
 /// Since the last counts line, summed over the threads that refreshed:
 /// microseconds of asking the write log and planning the stale runs,
@@ -117,8 +156,9 @@ fn count_time(kind: usize, since: std::time::Instant) {
 
 /// What the refreshes took since the last call, the counts starting
 /// again: refreshes of memory not watched and their bytes, then bytes of
-/// stale runs held before and never held.
-pub fn taken_tally() -> [u64; 4] {
+/// stale runs held before and never held, and of those last the bytes on
+/// pages a refresh held only part of.
+pub fn taken_tally() -> [u64; 5] {
     TAKEN
         .each_ref()
         .map(|count| count.swap(0, Ordering::Relaxed))
@@ -1996,6 +2036,10 @@ impl Copy {
                     let mut notes = self.notes.lock().unwrap_or_else(PoisonError::into_inner);
                     let bounds = (self.start, self.start + self.length);
                     let runs = notes.stale(bounds, (from, to), &written, now, LIGHT_REFRESH.on());
+                    TAKEN[4].fetch_add(
+                        fresh_on_partial_pages(&runs, bounds, (from, to)),
+                        Ordering::Relaxed,
+                    );
                     (runs, std::mem::take(&mut notes.again))
                 };
                 let runs = if again.is_empty() {

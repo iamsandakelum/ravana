@@ -102,8 +102,9 @@ fn per_frame(count: u64, frames: u64) -> f64 {
 /// changes only the megabytes compared, found unchanged and taken, with
 /// their runs; the megabytes of landed pages left and taken; the
 /// refreshes of memory not watched and what they took whole, the stale
-/// runs of pages held before and never held, and the milliseconds,
-/// summed over the threads, of
+/// runs of pages held before and never held, and of these last those on
+/// pages a refresh held only part of, which it takes again at the next,
+/// and the milliseconds, summed over the threads, of
 /// the filter, the submission's question and its guards, the refreshes'
 /// asking and planning, their taking, their questions alone and their
 /// looks whether nothing is new, with the refreshes that asked and the
@@ -119,7 +120,7 @@ pub fn tell_counts(frames: u64) {
         .map(|count| count.swap(0, Ordering::Relaxed));
     let [parts, compared, unchanged, taken, runs] = memory::copy::changes_tally();
     let [echoed, landed_taken] = memory::copy::echo_tally();
-    let [unwatched, whole, held, fresh] = memory::copy::taken_tally();
+    let [unwatched, whole, held, fresh, fresh_partial] = memory::copy::taken_tally();
     let [asking, taking, alone, looks] = memory::copy::time_tally();
     let [asked_spans, asked_pages] = memory::copy::asked_tally();
     let learnt = memory::copy::learnt_tally();
@@ -133,7 +134,7 @@ pub fn tell_counts(frames: u64) {
     let per = |count: u64| format!("{:.1}", per_frame(count, frames));
     let megabytes =
         |bytes: u64| format!("{:.2}", per_frame(bytes, frames) / f64::from(1_u32 << 20));
-    tracing::info!(target: "host", flushes = per(flushes), refreshes = per(spans), known_nothing_new = per(known), spread = per(spread), parts = per(parts), changes_compared_mb = megabytes(compared), changes_unchanged_mb = megabytes(unchanged), changes_taken_mb = megabytes(taken), changes_runs = per(runs), landed_left_mb = megabytes(echoed), landed_taken_mb = megabytes(landed_taken), unwatched = per(unwatched), unwatched_mb = megabytes(whole), held_runs_mb = megabytes(held), fresh_runs_mb = megabytes(fresh), filter_ms = millis(filter), question_ms = millis(question), guards_ms = millis(guards), asking_ms = millis(asking), taking_ms = millis(taking), question_alone_ms = millis(alone), looks_ms = millis(looks), asked_spans = per(asked_spans), asked_pages = per(asked_pages), learnt_views = per(learnt), "refreshes per frame, beside their part");
+    tracing::info!(target: "host", flushes = per(flushes), refreshes = per(spans), known_nothing_new = per(known), spread = per(spread), parts = per(parts), changes_compared_mb = megabytes(compared), changes_unchanged_mb = megabytes(unchanged), changes_taken_mb = megabytes(taken), changes_runs = per(runs), landed_left_mb = megabytes(echoed), landed_taken_mb = megabytes(landed_taken), unwatched = per(unwatched), unwatched_mb = megabytes(whole), held_runs_mb = megabytes(held), fresh_runs_mb = megabytes(fresh), fresh_partial_mb = megabytes(fresh_partial), filter_ms = millis(filter), question_ms = millis(question), guards_ms = millis(guards), asking_ms = millis(asking), taking_ms = millis(taking), question_alone_ms = millis(alone), looks_ms = millis(looks), asked_spans = per(asked_spans), asked_pages = per(asked_pages), learnt_views = per(learnt), "refreshes per frame, beside their part");
 }
 
 /// Tells, for a meter second of `frames` frames, what the submissions'
@@ -146,8 +147,9 @@ pub fn tell_counts(frames: u64) {
 /// those of the queries in all; then every other thread's kernel calls
 /// and their milliseconds; then the ranges asked one by one, answered
 /// from a standing query's coverage, as quiet, by the kernel and by guards
-/// put on there and then with their milliseconds; and the times a thread
-/// found the log's lock taken.
+/// put on there and then with their milliseconds; the times a thread
+/// found the log's lock taken; and the slowest kernel calls outside the
+/// queries, each with its range and milliseconds.
 #[expect(
     clippy::cast_precision_loss,
     reason = "a second's nanoseconds are far below 2^52"
@@ -156,6 +158,7 @@ fn tell_questions(frames: u64) {
     use ravana_watch::ask::Tally;
     static LOG_WAITS: AtomicU64 = AtomicU64::new(0);
     let (tally, longest) = ravana_watch::ask::take_tally();
+    let slowest = ravana_watch::ask::take_slowest_other();
     let waits = ravana_watch::log_waits();
     let log_waits = waits.saturating_sub(LOG_WAITS.swap(waits, Ordering::Relaxed));
     if tally.iter().all(|&count| count == 0) {
@@ -189,6 +192,11 @@ fn tell_questions(frames: u64) {
         ranges_guarded = per(Tally::Guarded),
         ranges_guarded_ms = millis(Tally::GuardedNs),
         log_lock_waits = format!("{:.1}", per_frame(log_waits, frames)),
+        other_slowest = %slowest
+            .iter()
+            .map(|&(start, size, nanos)| format!("{start:#x}+{}KiB {:.2}ms", size >> 10, nanos as f64 / 1e6))
+            .collect::<Vec<_>>()
+            .join(", "),
         "the write log's questions per frame: the submitting thread's queries, then every other kernel call, then the ranges asked one by one"
     );
 }
