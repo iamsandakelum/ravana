@@ -701,6 +701,42 @@ pub(crate) mod tests {
         assert_eq!(kept.len(), given.len() - 1);
     }
 
+    /// The game is told the sharpening as a strength, the one left to
+    /// Ravana resolved by the upscaling that runs: 0.5 with DLSS, Ravana's
+    /// choice on an RTX card with DLSS's files or DLAA set, and 0 with the
+    /// game's own upscaler, FSR or no files; one saved wins, off staying
+    /// off with DLSS.
+    #[test]
+    fn tells_the_game_the_sharpening() {
+        let folder = tempfile::tempdir().unwrap();
+        let told = |text: &str, rtx: bool, dlss: bool| {
+            let file = folder.path().join("ravana.toml");
+            std::fs::write(&file, text).unwrap();
+            let config = ravana_core::Config::load(&ravana_core::ConfigOverrides {
+                config_file: Some(file),
+                home: Some(folder.path().to_path_buf()),
+                ..ravana_core::ConfigOverrides::default()
+            })
+            .unwrap();
+            settings_environment(&config, rtx, dlss)
+                .into_iter()
+                .find(|(variable, _)| *variable == "RAVANA_SHARPENING")
+                .map(|(_, value)| value)
+        };
+        assert_eq!(told("", true, true).as_deref(), Some("0.5"));
+        assert_eq!(told("", true, false).as_deref(), Some("0"));
+        let dlaa = "[graphics]\nupscaling = \"dlaa\"\n";
+        assert_eq!(told(dlaa, false, false).as_deref(), Some("0.5"));
+        let game = "[graphics]\nupscaling = \"game\"\n";
+        assert_eq!(told(game, true, true).as_deref(), Some("0"));
+        let fsr = "[graphics]\nupscaling = \"fsr-quality\"\n";
+        assert_eq!(told(fsr, true, true).as_deref(), Some("0"));
+        let off = "[graphics]\nupscaling = \"dlss-quality\"\nsharpening = \"off\"\n";
+        assert_eq!(told(off, true, true).as_deref(), Some("0"));
+        let saved = "[graphics]\nupscaling = \"game\"\nsharpening = 0.75\n";
+        assert_eq!(told(saved, true, true).as_deref(), Some("0.75"));
+    }
+
     /// Each rate of the frame-rate ladder from `ravana.toml` to the game's
     /// own frame-rate reads: 30 gives the game no interval and keeps its
     /// own pace, the start's variables as they were; 40, 60, 90 and 120

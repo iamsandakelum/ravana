@@ -5,7 +5,9 @@
 //! under a heading for each of the table's groups in its order, the
 //! console's value marked. Each is
 //! read from the settings file the game was started with and each change
-//! written back to it at once, taking hold at the next start, the game's
+//! written back to it at once, taking hold at the next start, the
+//! sharpening of DLSS's picture handed to its pass too, taking hold at
+//! once, the game's
 //! own handed to its settings writer too while it takes changes as the
 //! game runs, at once or at the frame reset the game asks for; a setting
 //! this build cannot honour yet shows as the file holds it and does not
@@ -50,6 +52,7 @@ const PAGES: [(&str, &[Setting]); 4] = [
         &[
             Setting::Preset,
             Setting::Upscaling,
+            Setting::Sharpening,
             Setting::FrameGeneration,
             Setting::Textures,
             Setting::CardMemory,
@@ -208,6 +211,19 @@ impl Settings {
 }
 
 impl Read {
+    /// When a change of `setting` takes hold: the sharpening of DLSS's
+    /// picture at once while DLSS runs, as its pass takes a new strength
+    /// each frame; any other a start honours at the next start.
+    fn applies(&self, setting: Setting) -> Applies {
+        if !setting.honoured() {
+            Applies::NotYet
+        } else if live(setting) && self.context.dlss {
+            Applies::Now
+        } else {
+            Applies::NextStart
+        }
+    }
+
     /// `setting`'s row: a setting a start honours that takes hold only
     /// with ray tracing off says so before its value.
     fn row(&self, setting: Setting) -> Row {
@@ -222,11 +238,7 @@ impl Read {
                 .filter(|_| setting.honoured())
                 .map_or_else(String::new, str::to_owned),
             about: setting.about().to_owned(),
-            applies: if setting.honoured() {
-                Applies::NextStart
-            } else {
-                Applies::NotYet
-            },
+            applies: self.applies(setting),
         }
     }
 
@@ -275,16 +287,18 @@ impl Read {
         rows
     }
 
-    /// Writes `changes` to the file read, `label` now reading `value`.
-    fn save(&self, changes: &[settings::Change], label: &str, value: &str) -> Outcome {
+    /// Writes `changes` to the file read, `label` now reading `value`,
+    /// taking hold at once when `now`, else at the next start.
+    fn save(&self, changes: &[settings::Change], label: &str, value: &str, now: bool) -> Outcome {
         let Some(file) = self.file.as_ref() else {
             return Outcome::Refused(format!(
                 "{label}: {value} for now, but Ravana may not write the settings file it read."
             ));
         };
+        let when = if now { "at once" } else { "from the next start" };
         match settings::save(file, changes, self.config.game_dir.as_deref()) {
             Ok(()) => Outcome::Changed(format!(
-                "{label}: {value}, from the next start. Saved to ravana.toml."
+                "{label}: {value}, {when}. Saved to ravana.toml."
             )),
             Err(error) => Outcome::Refused(format!("{label} was not saved: {error}.")),
         }
@@ -320,7 +334,7 @@ impl Read {
                 .value,
         );
         let label = titled(handed.label);
-        match self.save(&[handed.writes(state)], &label, &value) {
+        match self.save(&[handed.writes(state)], &label, &value, false) {
             Outcome::Changed(_) => Outcome::Changed(took_line(&label, &value, took)),
             other => other,
         }
@@ -362,9 +376,22 @@ impl Book for Settings {
         if changes.is_empty() {
             return Outcome::Same;
         }
+        let now = live(setting) && read.context.dlss;
+        if now {
+            let graphics = &read.config.graphics;
+            let strength = graphics.sharpening_runs(read.context.rtx, read.context.dlss);
+            ravana_graphics::upscale::sharpen::set(strength);
+        }
         let value = titled(&choices::shown(setting, &read.config, read.context).value);
-        read.save(&changes, &titled(setting.label()), &value)
+        read.save(&changes, &titled(setting.label()), &value, now)
     }
+}
+
+/// Whether a change of `setting` takes hold as the game runs: the
+/// sharpening of DLSS's picture, whose pass takes a new strength each
+/// frame.
+fn live(setting: Setting) -> bool {
+    setting == Setting::Sharpening
 }
 
 #[cfg(test)]
@@ -374,7 +401,7 @@ mod tests {
     use ravana_graphics::output::overlay::menu::Applies;
     use ravana_title::hooks::Takes;
 
-    use super::{PAGES, game_applies, game_settings, named, titled, took_line};
+    use super::{PAGES, game_applies, game_settings, live, named, titled, took_line};
 
     /// Every setting the launch screen offers is on one page and only one,
     /// named by its label, its first letter a capital.
@@ -451,6 +478,43 @@ mod tests {
             took_line("Fur", "Ultra", None),
             "Fur: Ultra, from the next start. Saved to ravana.toml."
         );
+    }
+
+    /// The sharpening of DLSS's picture is listed on the Graphics page
+    /// under the upscaling and takes hold at once while DLSS runs, else at
+    /// the next start, every other setting of Ravana's own at the next
+    /// start; left to Ravana it reads 0.5 with DLSS, even one chosen here
+    /// for the next start, and off with the game's own.
+    #[test]
+    fn sharpening_takes_hold_at_once() {
+        use ravana_core::graphics::{DlssMode, Upscaling};
+        let graphics = PAGES
+            .iter()
+            .find(|(title, _)| *title == "Graphics")
+            .unwrap()
+            .1;
+        let at = graphics
+            .iter()
+            .position(|&setting| setting == Setting::Sharpening);
+        let upscaling = graphics
+            .iter()
+            .position(|&setting| setting == Setting::Upscaling);
+        assert_eq!(at, upscaling.map(|place| place + 1));
+        assert!(live(Setting::Sharpening));
+        let lively = Setting::ALL.into_iter().filter(|&setting| live(setting));
+        assert_eq!(lively.count(), 1);
+        let mut read = read();
+        let row = read.row(Setting::Sharpening);
+        assert_eq!((row.value.as_str(), row.note.as_str()), ("Auto", "off with the game's own"));
+        assert_eq!(row.applies, Applies::NextStart);
+        read.config.graphics.upscaling = Some(Upscaling::Dlss(DlssMode::Quality));
+        let row = read.row(Setting::Sharpening);
+        assert_eq!((row.note.as_str(), row.mark.as_str()), ("0.5 with DLSS", ""));
+        assert_eq!(row.applies, Applies::NextStart);
+        read.context.dlss = true;
+        read.context.rtx = true;
+        assert_eq!(read.row(Setting::Sharpening).applies, Applies::Now);
+        assert_eq!(read.row(Setting::Upscaling).applies, Applies::NextStart);
     }
 
     /// Settings read with nothing chosen, against a PC nobody looked at.
