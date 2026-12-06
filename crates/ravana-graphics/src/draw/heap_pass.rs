@@ -27,7 +27,11 @@
 //! memory is away keeps what it shows until its wait has passed, spec 05
 //! 3.21. While neither the card nor the PC's memory it reads has room for
 //! more copies, the pass refreshes only textures that have their copies
-//! and holds the other slots back until room comes back, spec 06 3.20.
+//! and holds the other slots back until room comes back, spec 06 3.20;
+//! with `RAVANA_SHOWN_ALWAYS=1` it holds none back, as the reference never
+//! refuses a texture the title shows: their copies are made from the levels
+//! that fit 256 KiB, 512 a pass, and grow once there is room, and a cut's
+//! burst of due slots takes three times the pass's time and bytes.
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
@@ -114,6 +118,14 @@ static FULL_CARD_PASS: Flag = Flag::new("RAVANA_FULL_CARD_PASS", Rule::OnUnlessZ
 /// those left due.
 const MOST_REFUSED: (usize, usize) = (1024, 256);
 
+/// The slots a pass makes at most with copies made small for want of room,
+/// the rest left due for the next.
+const SMALL_PER_PASS: usize = 512;
+
+/// The slots due from which a pass whose textures are never held back takes
+/// a cut's burst at three times its time and bytes.
+const BURST_DUE: usize = 256;
+
 /// The bytes asked for between two looks at the card's room.
 const ROOM_EVERY: u64 = 32 << 20;
 
@@ -171,21 +183,36 @@ fn hold_back(since: u64) -> u64 {
     (4_000 / since.max(1)).clamp(16, 256)
 }
 
+/// Where a pass makes a slot's copy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Admitted {
+    /// On the card.
+    Card,
+    /// In the PC's memory the card reads.
+    Pc,
+    /// On the card from the levels that fit 256 KiB, for want of room.
+    Small,
+}
+
 /// Whether a pass makes a slot whose texture `has_copy` already or not,
-/// and whether its copy goes to the PC's memory, with the card's `room`
-/// and the PC's `pc_room` as last read, as the reference's pass decides:
-/// made, on the card, while the card has room or, a copy refreshed anyway
-/// when `reupload_when_full`, for a texture with its copy; else made in
-/// the PC's memory while it has room; none, the slot held back, else.
+/// and where, with the card's `room` and the PC's `pc_room` as last read,
+/// as the reference's pass decides: on the card while the card has room or,
+/// a copy refreshed anyway when `reupload_when_full`, for a texture with
+/// its copy; else in the PC's memory while it has room; else small on the
+/// card when textures shown are never held back (`shown`); none, the slot
+/// held back, else.
 const fn admission(
     (room, pc_room): (bool, bool),
     has_copy: bool,
     reupload_when_full: bool,
-) -> Option<bool> {
+    shown: bool,
+) -> Option<Admitted> {
     if room || (has_copy && reupload_when_full) {
-        Some(false)
+        Some(Admitted::Card)
     } else if pc_room {
-        Some(true)
+        Some(Admitted::Pc)
+    } else if shown {
+        Some(Admitted::Small)
     } else {
         None
     }
@@ -251,7 +278,7 @@ fn pass_span(
     }
     let line = crate::resource::room::accounts()[0].1;
     let short = crate::resource::room::short();
-    let cap = if catching_up && room && !short {
+    let cap = if catching_up && ((room && !short) || crate::resource::room::shown_always()) {
         passes.saturating_mul(3).min(MOST_PASSES_MS)
     } else {
         frame_cap(passes, line, room, short)
@@ -262,8 +289,12 @@ fn pass_span(
 /// A pass of `budget` as it catches up on a long backlog, as the
 /// reference's pass does with its catch-up on: with
 /// `RAVANA_TEXTURE_CATCHUP=1`, as [`caught_up`] says with the PC's
-/// memory short or not.
+/// memory short or not; and a cut's burst whatever the room, as
+/// [`bursts`] says, while textures shown are never held back.
 fn catch_up(budget: Budget, due: usize, baking: bool, room: bool) -> (Budget, bool) {
+    if bursts(due, baking, crate::resource::room::shown_always()) {
+        return (tripled(budget), true);
+    }
     caught_up(
         budget,
         (CATCH_UP.on(), crate::resource::room::short()),
@@ -285,12 +316,24 @@ fn caught_up(
     if !on || baking || due < CATCH_UP_DUE || !room || short {
         return (budget, false);
     }
-    let caught = Budget {
+    (tripled(budget), true)
+}
+
+/// Whether a pass not for a bake (`baking`), with `due` slots, takes a
+/// cut's burst at three times its time and bytes whatever the room or the
+/// PC's memory: with textures shown never held back (`shown`), whose
+/// copies are small while there is no room, and 256 or more slots due.
+pub const fn bursts(due: usize, baking: bool, shown: bool) -> bool {
+    shown && !baking && due >= BURST_DUE
+}
+
+/// `budget` with three times its milliseconds and bytes.
+const fn tripled(budget: Budget) -> Budget {
+    Budget {
         milliseconds: budget.milliseconds.saturating_mul(3),
         bytes: budget.bytes.saturating_mul(3),
         ..budget
-    };
-    (caught, true)
+    }
 }
 
 /// The bytes the frame's passes may have asked when a pass of `budget`
@@ -398,6 +441,48 @@ unsafe fn ask_upload(list: &mut HostList, resource: usize, baking: bool) -> u64 
         standin::ahead(&copy);
     }
     bytes
+}
+
+/// The bytes a pass asked of `list` on `host` for the slot it made showing
+/// `view`, of the title texture at `resource`, for a bake when `baking`:
+/// none for a texture filled from the one the card writes at its address,
+/// else those of the upload asked, counted as the bytes the card gave its
+/// copy for one made `small` for want of room.
+///
+/// # Safety
+///
+/// `resource` is a live object.
+unsafe fn upload_bytes(
+    host: &Host,
+    list: &mut HostList,
+    view: Option<&TitleView>,
+    resource: usize,
+    (baking, small): (bool, bool),
+) -> u64 {
+    if unsafe { filled_from_writer(host, list, view, resource) } {
+        return 0;
+    }
+    let asked = unsafe { ask_upload(list, resource, baking) };
+    if !small || asked == 0 {
+        return asked;
+    }
+    unsafe { copies::copy_of(resource, Ask::Peek) }.map_or(asked, |(copy, _)| copy.bytes())
+}
+
+/// The PC side of the title view heap at `heap`, the heap and the pass
+/// state kept on it; none for no heap, no PC side or no state.
+///
+/// # Safety
+///
+/// `heap` is 0 or a live title descriptor heap that outlives `'a`.
+unsafe fn pass_heaps<'a>(heap: usize) -> Option<(Arc<PcHeap>, &'a DescriptorHeap, &'a HeapState)> {
+    if heap == 0 {
+        return None;
+    }
+    let pc = unsafe { heap_of(heap) }?;
+    let object = std::ptr::with_exposed_provenance::<c_void>(heap);
+    let title = unsafe { Object::<DescriptorHeap>::state(object) };
+    Some((pc, title, state_of(title)?))
 }
 
 /// Whether the placed texture `view` shows, the object at `resource`, is
@@ -542,13 +627,15 @@ static STATES: Mutex<Vec<Arc<HeapState>>> = Mutex::new(Vec::new());
 static TELLING: AtomicBool = AtomicBool::new(false);
 
 /// The slots the texture passes made, the uploads they asked and those
-/// uploads' bytes, since the backlogs' line last spoke.
-static PASSED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+/// uploads' bytes, and the slots made with copies small for want of room,
+/// since the backlogs' line last spoke.
+static PASSED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
 /// Counts a slot a texture pass made, which asked an upload of `bytes`
 /// when they are not 0.
-fn count_made(bytes: u64) {
+fn count_made(bytes: u64, small: bool) {
     PASSED[0].fetch_add(1, Ordering::Relaxed);
+    PASSED[3].fetch_add(u64::from(small), Ordering::Relaxed);
     if bytes != 0 {
         PASSED[1].fetch_add(1, Ordering::Relaxed);
         PASSED[2].fetch_add(bytes, Ordering::Relaxed);
@@ -591,8 +678,9 @@ fn every_state() -> Vec<Arc<HeapState>> {
 /// oldest not uploaded has waited since its write, those waiting for their
 /// memory, those uploaded in part and those uploaded whole and waiting to
 /// be looked at again; with the slots the texture passes made since the
-/// line before, the uploads they asked and those uploads' MiB; nothing
-/// while the backlogs hold none and the passes made none.
+/// line before, those of them made small for want of room, the uploads
+/// they asked and those uploads' MiB; nothing while the backlogs hold none
+/// and the passes made none.
 #[expect(
     clippy::cast_precision_loss,
     reason = "MiB told to a tenth, far below 2^52"
@@ -601,7 +689,7 @@ fn speak_backlogs(_frames: u64, long: bool) {
     if !long {
         return;
     }
-    let [made, asked, bytes] = PASSED
+    let [made, asked, bytes, small] = PASSED
         .each_ref()
         .map(|count| count.swap(0, Ordering::Relaxed));
     let frame = crate::frames_begun();
@@ -631,6 +719,7 @@ fn speak_backlogs(_frames: u64, long: bool) {
         in_part = all.partly,
         whole = all.fingerprinted,
         made,
+        small,
         asked,
         asked_mib = format_args!("{:.1}", bytes as f64 / f64::from(1_u32 << 20)),
         "textures picked by index waiting for the texture pass"
@@ -1218,8 +1307,10 @@ fn looked(print: Option<Print>, frame: u64) -> Verdict {
 /// once, its texture theirs. The pass alone asks for room, as the reference's does:
 /// while the card has none, a slot whose texture has its copy is still
 /// refreshed, the others are made with their copies in the PC's memory
-/// while it has room and is not short of memory, and else held back,
-/// 4,000 frames over the
+/// while it has room and is not short of memory, else, with
+/// `RAVANA_SHOWN_ALWAYS=1`, made with copies small, from the levels that
+/// fit 256 KiB, 512 a pass with the rest left due, their bytes counted as
+/// the small copies', and else held back, 4,000 frames over the
 /// milliseconds since the last pass, from 16 to 256, the pass stopping
 /// after 1,024 of them; slots held back are due at once when the card has
 /// room again, and the room is looked at again every 32 MiB asked for. A slot
@@ -1239,15 +1330,7 @@ pub unsafe fn texture_pass(
     budget: Budget,
     _publish: Option<&mut Publish>,
 ) -> Served {
-    if heap == 0 {
-        return Served::default();
-    }
-    let Some(pc) = (unsafe { heap_of(heap) }) else {
-        return Served::default();
-    };
-    let object = std::ptr::with_exposed_provenance::<c_void>(heap);
-    let title = unsafe { Object::<DescriptorHeap>::state(object) };
-    let Some(state) = state_of(title) else {
+    let Some((pc, title, state)) = (unsafe { pass_heaps(heap) }) else {
         return Served::default();
     };
     let frame = crate::frames_begun();
@@ -1273,6 +1356,8 @@ pub unsafe fn texture_pass(
     };
     let mut told = Vec::with_capacity(due.len());
     let mut refusals = 0;
+    let mut smalls = 0;
+    let shown = crate::resource::room::shown_always();
     let mut next_look = ROOM_EVERY;
     let (held_back, most_refused) = refusal_rule();
     for slot in &due {
@@ -1303,31 +1388,31 @@ pub unsafe fn texture_pass(
             continue;
         }
         let copied = !rooms.0 && unsafe { has_copy(resource) };
-        let Some(in_pc) = admission(rooms, copied, REUPLOAD_WHEN_FULL.on()) else {
+        let Some(admitted) = admission(rooms, copied, REUPLOAD_WHEN_FULL.on(), shown) else {
             refusals += 1;
             if held_back {
                 told.push((slot.slot, slot.write, Verdict::NoRoom { due: frame + hold }));
             }
             continue;
         };
-        if !make_admitted(
-            host,
-            (&pc, title),
-            slot.slot,
-            (baking, in_pc),
-            list.number(),
-        ) {
+        let small = admitted == Admitted::Small;
+        if (small && smalls >= SMALL_PER_PASS)
+            || !make_admitted(
+                host,
+                (&pc, title),
+                slot.slot,
+                (baking, admitted == Admitted::Pc),
+                list.number(),
+            )
+        {
             served.complete = false;
             break;
         }
-        let bytes = if unsafe { filled_from_writer(host, list, view.as_ref(), resource) } {
-            0
-        } else {
-            unsafe { ask_upload(list, resource, baking) }
-        };
+        smalls += usize::from(small);
+        let bytes = unsafe { upload_bytes(host, list, view.as_ref(), resource, (baking, small)) };
         served.bytes += bytes;
         SPENT_BYTES.fetch_add(bytes, Ordering::Relaxed);
-        count_made(bytes);
+        count_made(bytes, small);
         told.push((slot.slot, slot.write, looked(slot.print, frame)));
     }
     state
