@@ -27,6 +27,7 @@ pub mod memory;
 pub mod object;
 pub mod output;
 pub mod pacing;
+pub mod phase;
 pub mod pipeline;
 pub mod queue;
 pub mod rays;

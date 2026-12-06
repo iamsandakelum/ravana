@@ -12,6 +12,8 @@ mod game_settings;
 mod heap;
 mod levels;
 mod loaded;
+mod movies;
+mod passes;
 mod phases;
 mod releases;
 mod settings;
@@ -32,6 +34,11 @@ pub use game_settings::{
 pub use heap::{FrameHeaps, HeapEvents, MaterialInstances, RecordPool, TransientPages, ViewItems};
 pub use levels::{LevelCalls, LevelGlobals, MipLevels, READ_BACK_HASH};
 pub use loaded::{LoadedCalls, LoadedGlobals, LoadedTextures};
+pub use movies::{
+    MovieCards, NOT_CARDS, PLAYER_FRAME, PLAYER_FRAMES, PLAYER_STATE as CARD_STATE,
+    PLAYING as CARD_PLAYING, SLOT_HASH, SLOT_PLAYER, SLOT_TYPE,
+};
+pub use passes::{Passes, RECORD_NUMBER, RECORD_OBJECT};
 pub use phases::RenderPhases;
 pub use releases::{MAP_CHUNK_BYTES, MAP_CHUNKS, PagerReleases};
 pub use settings::{
@@ -203,6 +210,10 @@ pub struct Hooks {
     pub slot_free: SlotFree,
     /// The video player's write-back of a decoded set of planes.
     pub video_planes: VideoPlanes,
+    /// The render phases' records as the game runs them.
+    pub passes: Passes,
+    /// The movie slots' update and the timelines' clock.
+    pub movie_cards: MovieCards,
     /// The processor's views of textures the card writes.
     pub copy_back: CopyBack,
 }
@@ -311,6 +322,8 @@ const HOOKS_1_0_2_1: Hooks = Hooks {
     unbuilt_work: unbuilt::UNBUILT_WORK_1_0_2_1,
     slot_free: slots::SLOT_FREE_1_0_2_1,
     video_planes: video::VIDEO_PLANES_1_0_2_1,
+    passes: passes::PASSES_1_0_2_1,
+    movie_cards: movies::MOVIE_CARDS_1_0_2_1,
     copy_back: copy_back::COPY_BACK_1_0_2_1,
 };
 

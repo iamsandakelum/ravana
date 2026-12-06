@@ -3,9 +3,13 @@
 //! read it are taken over whole, all or none, every start checked first:
 //! the residency update, the release after a swap, the two questions
 //! before a release and a drop, the swap, a slot's memory freed, the one
-//! readback and the view rewrite; and the address getter is watched for a
-//! token, which no caller of it should meet. Streamed levels then live
-//! under tokens on the card and never in the game's memory.
+//! readback and the view rewrite; and the address getter, which gives a
+//! texture's card address, is watched, the tokens it hands out counted:
+//! its callers make descriptors and resource objects at that address,
+//! which take tokens, free owned memory, which holds none, or copy memory
+//! on the card, where a token reads as zeros and the title copies say so.
+//! Streamed levels then live under tokens on the card and never in the
+//! game's memory.
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};

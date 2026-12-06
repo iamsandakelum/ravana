@@ -41,6 +41,7 @@ use crate::descriptor::write::{target_record, view_at};
 use crate::host::Host;
 use crate::list::host::HostList;
 use crate::list::state::{DrawState, Root};
+use crate::list::thin::Laps;
 use crate::object::Object;
 use crate::pipeline::Pipeline;
 use crate::pipeline::host_build::HostPipeline;
@@ -154,6 +155,23 @@ static FRAME_PASSES: AtomicU64 = AtomicU64::new(0);
 
 /// The bytes the passes ahead of draws asked uploads of.
 static PASS_BYTES: AtomicU64 = AtomicU64::new(0);
+
+/// How many kinds of pass the parts line times.
+pub const PASSES: usize = 3;
+
+/// The kinds of pass on the parts line, in their order: the early pass,
+/// the frame's own pass and the passes ahead of bakes.
+pub const PASS_NAMES: [&str; PASSES] = ["early", "frame", "bake"];
+
+/// Since the parts line, with `RAVANA_THIN_COSTS=1`: the nanoseconds each
+/// kind of pass took.
+static PASS_SPENT: [AtomicU64; PASSES] = [const { AtomicU64::new(0) }; PASSES];
+
+/// The nanoseconds each kind of pass took since the last ask, by
+/// [`PASS_NAMES`], each counted from zero again.
+pub fn take_passes() -> [u64; PASSES] {
+    crate::list::thin::take_laps(&PASS_SPENT)
+}
 
 /// A switch's budget in milliseconds, `default` when it is unset; 0 off.
 fn budget(switch: &Number, default: i64) -> u64 {
@@ -537,15 +555,16 @@ fn tell_missing_views(heap: &DescriptorHeap, slots: &[u32]) {
 }
 
 /// The words of each constant buffer of the bake draw `ahead`'s last stage
-/// that names decoration records, the material's own: all of them, and
-/// those at 0x20 and 0x40, the slots of the base textures it starts its
-/// targets from.
-fn material_words(ahead: &Ahead<'_>) -> (Vec<u32>, Vec<u32>) {
+/// that names decoration records, the material's own: all of them, the one
+/// at 0x20, the slot of the base texture it starts its colour target from,
+/// and those at 0x40 and 0x60, the slots of the bases of its material and
+/// specular targets.
+fn material_words(ahead: &Ahead<'_>) -> (Vec<u32>, Vec<u32>, Vec<u32>) {
     let roots = &ahead.state.graphics;
     let Some(stage) = ahead.pipeline.stages.last() else {
-        return (Vec::new(), Vec::new());
+        return (Vec::new(), Vec::new(), Vec::new());
     };
-    let (mut words, mut bases) = (Vec::new(), Vec::new());
+    let (mut words, mut bases, mut matte) = (Vec::new(), Vec::new(), Vec::new());
     for binding in stage
         .translation
         .resources
@@ -564,18 +583,20 @@ fn material_words(ahead: &Ahead<'_>) -> (Vec<u32>, Vec<u32>) {
         if let Some(TitleView::Constant { address, size }) = unsafe { view_at(handle) } {
             let read = words_at(address, u64::from(size));
             if record_range(&read).is_some() {
-                bases.extend([0x20, 0x40].iter().filter_map(|&at| read.get(at).copied()));
+                bases.extend(read.get(0x20).copied());
+                matte.extend([0x40, 0x60].iter().filter_map(|&at| read.get(at).copied()));
                 words.extend(read);
             }
         }
     }
-    (words, bases)
+    (words, bases, matte)
 }
 
 /// Notes the textures of the bake draw `ahead`'s `sources` that its
 /// material's constants name, and those that are its base textures, as
-/// [`material_words`] names them, so a base, or a data map where asked,
-/// that reads as nothing takes the neutral blank rather than black.
+/// [`material_words`] names them, so a colour target's base that reads as
+/// nothing takes the neutral blank rather than black, and the base of a
+/// material or specular target zeros, never the neutral grey.
 fn note_bases(ahead: &Ahead<'_>, sources: &[u32]) {
     if ahead.view_heap == 0 {
         return;
@@ -585,14 +606,16 @@ fn note_bases(ahead: &Ahead<'_>, sources: &[u32]) {
             ahead.view_heap,
         ))
     };
-    let (words, bases) = material_words(ahead);
+    let (words, bases, matte) = material_words(ahead);
     for slot in sources.iter().copied().filter(|slot| words.contains(slot)) {
         let Some(texture) = texture_in(heap, slot) else {
             continue;
         };
         if let Some((address, _)) = unsafe { copies::held_span(texture) } {
             crate::resource::sources::note_material(address as u64);
-            if bases.contains(&slot) {
+            if matte.contains(&slot) {
+                crate::resource::sources::note_matte(address as u64);
+            } else if bases.contains(&slot) {
                 crate::resource::sources::note_base(address as u64);
             }
         }
@@ -644,12 +667,13 @@ fn count(passes: &AtomicU64, served: Served, bake: bool) {
 /// The early pass, spec 06 3.19 step 7: the texture events waiting served
 /// for `early` milliseconds at most, then the heap texture pass over the
 /// title view heap at `view_heap` on `list` with `early` milliseconds and
-/// 64 MiB, its uploads landing in the list's lead-in.
+/// 64 MiB, its uploads landing in the list's lead-in; timed for the parts line.
 ///
 /// # Safety
 ///
 /// `view_heap` is 0 or a live title descriptor heap.
 pub unsafe fn early_pass(host: &Host, list: &mut HostList, view_heap: usize, early: u64) -> Served {
+    let mut laps = Laps::begin(&PASS_SPENT);
     let budget = Budget {
         milliseconds: millis(early.saturating_mul(1_000)),
         bytes: EARLY_BYTES,
@@ -661,6 +685,7 @@ pub unsafe fn early_pass(host: &Host, list: &mut HostList, view_heap: usize, ear
     if served.ran {
         count(&EARLY_PASSES, served, false);
     }
+    laps.lap(0);
     served
 }
 
@@ -677,7 +702,8 @@ fn drain_events(host: &Host, list: &mut HostList, milliseconds: u32) {
 /// of the title view heap at `view_heap`, as the buffer pass over it runs:
 /// the texture events waiting served for its milliseconds at most, then
 /// the heap texture pass on `list` with `RAVANA_FRAME_TEXTURES_MS` and the
-/// frame's staging bytes, what the frame's other passes asked counted in.
+/// frame's staging bytes, what the frame's other passes asked counted in;
+/// timed for the parts line.
 ///
 /// # Safety
 ///
@@ -687,6 +713,7 @@ pub unsafe fn frame_pass(host: &Host, list: &mut HostList, view_heap: usize) -> 
     if milliseconds == 0 {
         return Served::default();
     }
+    let mut laps = Laps::begin(&PASS_SPENT);
     let budget = Budget {
         milliseconds: millis(milliseconds.saturating_mul(1_000)),
         bytes: copies::window_bytes(),
@@ -698,6 +725,7 @@ pub unsafe fn frame_pass(host: &Host, list: &mut HostList, view_heap: usize) -> 
     if served.ran {
         count(&FRAME_PASSES, served, false);
     }
+    laps.lap(1);
     served
 }
 
@@ -728,6 +756,7 @@ pub unsafe fn bake_pass(
     sources: &[u32],
 ) -> Served {
     let started = Instant::now();
+    let mut laps = Laps::begin(&PASS_SPENT);
     crate::resource::events::drain(host, list, None, true);
     let exact = EXACT.on();
     if exact {
@@ -762,6 +791,7 @@ pub unsafe fn bake_pass(
     }
     let brought = bring_up(host, list, view_heap, sources) as u64;
     heap_pass::set_baking(false);
+    laps.lap(2);
     let spent = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
     BAKE_SPENT.fetch_add(spent, Ordering::Relaxed);
     let bakes = BAKES.fetch_add(1, Ordering::Relaxed) + 1;

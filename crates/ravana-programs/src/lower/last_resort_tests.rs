@@ -91,6 +91,7 @@ fn laddered(native: &native::Program) -> (Result<HostProgram, Refusal>, Rung) {
         signatures: &ConsoleSignatures::default(),
         options: &options,
         digest: [0; 16],
+        key: 0,
         accc_only: false,
         modes: LowerModes::default(),
     }

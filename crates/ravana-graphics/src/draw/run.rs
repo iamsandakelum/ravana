@@ -61,6 +61,7 @@ use crate::list::host::{HostList, OneView};
 use crate::list::object::{List, ListState};
 use crate::list::record::{RECTANGLE_LIST, Recorded};
 use crate::list::state::DrawState;
+use crate::list::thin::{Laps, take_laps};
 use crate::memory::address::{self, Ready, ReadyInputs};
 use crate::memory::copy::read_title;
 use crate::memory::table;
@@ -525,10 +526,13 @@ impl Heaps for CardHeaps<'_> {
 
     fn strides(&mut self, sweep: bool) -> Option<u64> {
         let (heap, pc) = self.view_heap()?;
-        if sweep && heap_pass::buffer_pass(self.host, self.list, heap) {
-            unsafe { bake::frame_pass(self.host, self.list, self.title[0]) };
-        }
         if sweep {
+            let mut laps = Laps::begin(&SWEEP_SPENT);
+            let passed = heap_pass::buffer_pass(self.host, self.list, heap);
+            laps.lap(0);
+            if passed {
+                unsafe { bake::frame_pass(self.host, self.list, self.title[0]) };
+            }
             heap_pass::note_open_objects(self.list, heap);
         }
         pc.strides()
@@ -650,7 +654,7 @@ fn bind_call(
     (call, indexed, threads, fold): (Call, bool, u32, u32),
 ) -> bool {
     let compute = call == Call::Dispatch;
-    let mut timing = BindTimed::begin();
+    let mut timing = Laps::begin(&BIND_SPENT);
     pc.tables.begin_bind();
     let inputs = Inputs {
         roots: if compute {
@@ -678,7 +682,7 @@ fn bind_call(
     if !compute {
         pc.targets.begin();
     }
-    timing.part(BindPart::Ahead);
+    timing.lap(BindPart::Ahead as usize);
     let mut recorder = CardRecorder {
         list: pc.list().clone(),
     };
@@ -694,11 +698,11 @@ fn bind_call(
         title: heaps,
     };
     let bound = binder::bind(made, &inputs, (&mut card, &words), &mut recorder);
-    timing.part(BindPart::Binder);
+    timing.lap(BindPart::Binder as usize);
     let bound = bound
         && (call != Call::Draw
             || binder::prepare_draw(made.vertex_slots, state, indexed, &mut card, &mut recorder));
-    timing.part(BindPart::Buffers);
+    timing.lap(BindPart::Buffers as usize);
     if bound {
         card.list.twins_written();
         if !compute {
@@ -730,34 +734,10 @@ const BIND_PART_NAMES: [&str; BIND_PARTS] = ["ahead", "binder", "buffers"];
 /// Since the parts line: the nanoseconds of each part of binding.
 static BIND_SPENT: [AtomicU64; BIND_PARTS] = [const { AtomicU64::new(0) }; BIND_PARTS];
 
-/// A binding's parts timed as it goes, with `RAVANA_THIN_COSTS=1`: when
-/// the part being timed began; nothing timed without the switch.
-struct BindTimed {
-    /// When the part being timed began.
-    at: Option<Instant>,
-}
-
-impl BindTimed {
-    /// Begins timing a binding when the switch is on.
-    fn begin() -> Self {
-        Self {
-            at: crate::list::thin::costs_on().then(Instant::now),
-        }
-    }
-
-    /// Counts the time since the last part, or the beginning, as `part`.
-    fn part(&mut self, part: BindPart) {
-        let Some(at) = self.at.as_mut() else {
-            return;
-        };
-        let now = Instant::now();
-        let nanos = u64::try_from(now.duration_since(*at).as_nanos()).unwrap_or(u64::MAX);
-        if let Some(spent) = BIND_SPENT.get(part as usize) {
-            spent.fetch_add(nanos, Ordering::Relaxed);
-        }
-        *at = now;
-    }
-}
+/// Since the parts line, with `RAVANA_THIN_COSTS=1`: the nanoseconds the
+/// buffer passes over view heaps took, at the first binds of their stride
+/// tables in a frame.
+static SWEEP_SPENT: [AtomicU64; 1] = [const { AtomicU64::new(0) }; 1];
 
 /// The parts of running a draw, a dispatch or an indirect execution the
 /// parts line times, with `RAVANA_THIN_COSTS=1`.
@@ -866,7 +846,9 @@ impl Timed {
 
 /// The parts line each meter second, with `RAVANA_THIN_COSTS=1`: for each
 /// kind of call run on Ravana's threads, its calls a frame and the
-/// milliseconds a frame each part of running them took.
+/// milliseconds a frame each part of running them took; then the
+/// milliseconds a frame of binding's parts, of the binder's, and of the
+/// texture passes ahead of draws and the buffer passes over view heaps.
 #[expect(
     clippy::cast_precision_loss,
     reason = "a second's counts and nanoseconds are far below 2^52"
@@ -897,18 +879,26 @@ fn speak_parts(frames: u64, _long: bool) {
             ))
         })
         .collect();
-    let binding: Vec<String> = BIND_SPENT
-        .iter()
-        .zip(BIND_PART_NAMES)
-        .map(|(spent, part)| {
-            let nanos = spent.swap(0, Ordering::Relaxed);
-            format!("{part} {:.2}", nanos as f64 / 1e6 / frames)
-        })
-        .collect();
+    let told = |names: &[&str], nanos: &[u64]| -> String {
+        names
+            .iter()
+            .zip(nanos)
+            .map(|(part, &nanos)| format!("{part} {:.2}", nanos as f64 / 1e6 / frames))
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    let binding = told(&BIND_PART_NAMES, &take_laps(&BIND_SPENT));
+    let binder = told(&binder::PART_NAMES, &binder::take_parts());
+    let [buffers] = take_laps(&SWEEP_SPENT);
+    let passes = format!(
+        "{} buffers {:.2}",
+        told(&bake::PASS_NAMES, &bake::take_passes()),
+        buffers as f64 / 1e6 / frames
+    );
     if kinds.is_empty() {
         return;
     }
-    tracing::info!(target: "host", parts = %kinds.join("; "), binding_ms = %binding.join(" "), "the parts of running the game's draws and dispatches on Ravana's threads, a frame (RAVANA_THIN_COSTS)");
+    tracing::info!(target: "host", parts = %kinds.join("; "), binding_ms = %binding, binder_ms = %binder, passes_ms = %passes, "the parts of running the game's draws and dispatches on Ravana's threads, a frame (RAVANA_THIN_COSTS)");
 }
 
 /// The host pipeline of `pipeline` for a call, and whether it is the
@@ -1017,6 +1007,7 @@ unsafe fn run(
     if recorded_call {
         pc.note_work();
         RAN.fetch_add(1, Ordering::Relaxed);
+        crate::phase::ran(call == Call::Dispatch);
         if call == Call::Dispatch {
             fill_light::after_dispatch(host, pc, (state, *heaps), &made, false);
         }
@@ -1189,6 +1180,95 @@ fn clamped(
         offset: 0,
         most: records.most,
         count: Some((scratch, super::clamp::count_place(records))),
+    })
+}
+
+/// Stamps the card's clock on `pc` of `host` for the program `program`
+/// names, with card times on; one load of the switch with them off.
+fn stamp(
+    host: &Host,
+    pc: &mut HostList,
+    program: impl FnOnce() -> crate::output::card_times::Program,
+) {
+    if crate::output::card_times::on() {
+        pc.time_work(host, program());
+    }
+}
+
+/// Where the indirect execution numbered `number` of `most` records of
+/// `kind`, `stride` bytes apart, at title `arguments`, at card address
+/// `source` in its copy, with the card address `counted` of its count when
+/// it has one and the place of a folded dispatch's word where its program
+/// takes one, reads its records on `recording`: from the record as made
+/// where it runs one record with no count and `RAVANA_CLAMP_MADE` lets
+/// it for its kind, as [`as_made`] says; else clamped by the list's pass of many when it
+/// runs one record with no count, else alone, the card's clock stamped for
+/// the clamp first. None, recording nothing more, when neither can clamp
+/// them.
+fn clamped_reading(
+    host: &Host,
+    pc: &mut HostList,
+    recording: &ID3D12GraphicsCommandList,
+    (kind, stride, most, number): (u32, u32, u32, u64),
+    (arguments, source, counted, place): (u64, u64, Option<u64>, Option<(u32, u32)>),
+) -> Option<Reading> {
+    if most == 1
+        && counted.is_none()
+        && place.is_none()
+        && super::clamp::made_for(kind)
+        && let Some(reading) = as_made(host, pc, recording, (arguments, source, kind))
+    {
+        return Some(reading);
+    }
+    stamp(host, pc, || {
+        crate::output::card_times::Program::Own("indirect clamp")
+    });
+    let job = if place.is_some() { fold::FOLDED } else { kind };
+    let batched = (most == 1 && counted.is_none() && super::batch::TOGETHER.on())
+        .then(|| batched(host, pc, recording, (arguments, source, job)))
+        .flatten();
+    let records = Records {
+        kind,
+        stride,
+        most,
+        source,
+        offset: 0,
+        count: counted.map(|gpu| (gpu, 0)),
+        ahead: false,
+        trail: trail::trail(host).map(|gpu| (gpu, trail::mark_of(number))),
+        fold: place.is_some(),
+    };
+    batched.or_else(|| clamped(host, pc, recording, &records))
+}
+
+/// Where the execution of the one record of `kind` at title `arguments`,
+/// at card address `source` in its copy, reads it as the title made it,
+/// as `RAVANA_CLAMP_MADE` lets it: in the copy itself, the list ordered after
+/// what may have written the record (`ListIndirect::made`); none, the
+/// record then clamped as before, where the copy's buffer cannot be had,
+/// the record lies off four bytes, which an execution cannot read, or
+/// the host takes no enhanced barriers.
+fn as_made(
+    host: &Host,
+    pc: &mut HostList,
+    recording: &ID3D12GraphicsCommandList,
+    (arguments, source, kind): (u64, u64, u32),
+) -> Option<Reading> {
+    let buffer = table::find(host, arguments, 1)?.shader_buffer().clone();
+    let offset = source
+        .checked_sub(buffer.gpu)
+        .filter(|offset| offset.is_multiple_of(4))?;
+    let writes = if super::batch::ON_CALLS.on() {
+        pc.title_calls()
+    } else {
+        pc.title_writes()
+    };
+    pc.indirect.made(host, recording, (kind, writes))?;
+    Some(Reading {
+        arguments: buffer.resource,
+        offset,
+        most: 1,
+        count: None,
     })
 }
 
@@ -1641,22 +1721,13 @@ unsafe fn run_indirect(
     if kind != DISPATCH && most == 1 && count.is_none() {
         pc.targets.waited();
     }
-    let job = if place.is_some() { fold::FOLDED } else { kind };
-    let batched = (most == 1 && count.is_none() && super::batch::TOGETHER.on())
-        .then(|| batched(host, pc, &recording, (arguments, source, job)))
-        .flatten();
-    let records = Records {
-        kind,
-        stride,
-        most,
-        source,
-        offset: 0,
-        count: counted.map(|gpu| (gpu, 0)),
-        ahead: false,
-        trail: trail::trail(host).map(|gpu| (gpu, trail::mark_of(number))),
-        fold: place.is_some(),
-    };
-    let Some(reading) = batched.or_else(|| clamped(host, pc, &recording, &records)) else {
+    let Some(reading) = clamped_reading(
+        host,
+        pc,
+        &recording,
+        (kind, stride, most, number),
+        (arguments, source, counted, place),
+    ) else {
         dropped(Why::Unclamped);
         return;
     };
@@ -1681,6 +1752,9 @@ unsafe fn run_indirect(
     timed.part(Part::Bound);
     note_call(pc, pipeline, || format!("indirect {call:?} most {most}"));
     snap(host, pc, &watched, "before");
+    stamp(host, pc, || {
+        crate::output::card_times::Program::Title(Arc::clone(&made))
+    });
     execute(pc, made_signature, &reading);
     timed.part(Part::Recorded);
     snap(host, pc, &watched, "after");
@@ -1775,6 +1849,7 @@ fn after_indirect(
     pc.indirect.keep(Arc::clone(made));
     RAN.fetch_add(1, Ordering::Relaxed);
     INDIRECT.fetch_add(1, Ordering::Relaxed);
+    crate::phase::ran(kind == DISPATCH);
     if kind == DISPATCH {
         fill_light::after_dispatch(host, pc, (state, heaps), made, true);
     }

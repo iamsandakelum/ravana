@@ -5,9 +5,12 @@
 //! buffer of its own; once the card has run the list and it is reset, a
 //! frame or two later, each stretch between two stamps is counted for
 //! the program that ran in it, with its calls. A line a second tells the
-//! twenty programs the card spent longest on, each with its milliseconds
-//! and calls a frame and its share of the card time measured. Off, a call
-//! of work costs one load of the switch.
+//! forty programs the card spent longest on, each with its milliseconds
+//! and calls a frame and its share of the card time measured. Besides the
+//! title's programs and Ravana's passes, a list stamps its start, the
+//! clamps ahead of its indirect executions and the upscaler's evaluation,
+//! so the card's time between calls is told too. Off, a call of work
+//! costs one load of the switch.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -27,6 +30,13 @@ use crate::pipeline::host_build::HostPipeline;
 /// only when 1.
 static TIMES: Flag = Flag::new("RAVANA_CARD_TIMES", Rule::OnlyIfOne);
 
+#[cfg(test)]
+thread_local! {
+    /// Whether a test on this thread stamps the card's clock whatever the
+    /// switch says.
+    pub(crate) static TESTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// The stamps a list takes at most; work past them counts with the last
 /// stretch.
 const MOST: u32 = 4096;
@@ -35,7 +45,7 @@ const MOST: u32 = 4096;
 const STAMP: u64 = 8;
 
 /// The programs the line tells.
-const TOLD: usize = 20;
+const TOLD: usize = 40;
 
 /// A query heap and the read-back buffer its stamps are resolved into,
 /// kept for the lists to come once one is done with them.
@@ -88,6 +98,9 @@ pub struct Stamps {
     taken: u32,
     /// The stretches, the program of each and its calls.
     stretches: Vec<(Program, u64)>,
+    /// The game's render phase of each stretch, `crate::phase::NONE` while
+    /// phases are not told apart.
+    phases: Vec<u16>,
     /// Whether the stamps were resolved as the list closed.
     resolved: bool,
 }
@@ -106,6 +119,10 @@ static TELLING: AtomicBool = AtomicBool::new(false);
 
 /// Whether lists stamp the card's clock by program.
 pub fn on() -> bool {
+    #[cfg(test)]
+    if TESTED.get() {
+        return true;
+    }
     TIMES.on()
 }
 
@@ -150,6 +167,7 @@ pub fn work(
             slab,
             taken: 0,
             stretches: Vec::new(),
+            phases: Vec::new(),
             resolved: false,
         });
         if !TELLING.swap(true, Ordering::Relaxed) {
@@ -159,8 +177,10 @@ pub fn work(
     let Some(stamps) = stamps.as_mut() else {
         return;
     };
+    let phase = stamp_phase();
+    let same_phase = stamps.phases.last().is_none_or(|&last| last == phase);
     if let Some((running, calls)) = stamps.stretches.last_mut()
-        && (running.same(&program) || stamps.taken + 1 >= MOST)
+        && ((running.same(&program) && same_phase) || stamps.taken + 1 >= MOST)
     {
         *calls += 1;
         return;
@@ -168,6 +188,14 @@ pub fn work(
     unsafe { list.EndQuery(&stamps.slab.heap, D3D12_QUERY_TYPE_TIMESTAMP, stamps.taken) };
     stamps.taken += 1;
     stamps.stretches.push((program, 1));
+    stamps.phases.push(phase);
+}
+
+/// As `list`, on `host`, opens for recording, its stamps `stamps`: the
+/// start stamped as Ravana's own "list start", so the card's time from the
+/// list's start to its first call is told; nothing with card times off.
+pub fn begun(host: &Host, list: &ID3D12GraphicsCommandList, stamps: &mut Option<Stamps>) {
+    work(host, list, stamps, Program::Own("list start"));
 }
 
 /// As `list` closes, its stamps `stamps`: a last stamp ending the last
@@ -228,6 +256,7 @@ pub fn landed(stamps: Stamps) {
             total.0 += spent;
             total.1 += calls;
         }
+        phase_ticks(&ticks, &stamps.phases);
     }
     let mut slabs = SLABS.lock().unwrap_or_else(PoisonError::into_inner);
     slabs.push(stamps.slab);
@@ -247,7 +276,7 @@ pub fn top<S: std::hash::BuildHasher>(
     all
 }
 
-/// Says, a frame over the second's `frames`, the twenty programs the card
+/// Says, a frame over the second's `frames`, the forty programs the card
 /// spent longest on with their milliseconds, calls and share of the card
 /// time measured; nothing in a second with none.
 #[expect(
@@ -262,11 +291,7 @@ fn speak(frames: u64, _long: bool) {
     if all == 0 {
         return;
     }
-    let ticks_in_a_ms = *TICKS.get_or_init(|| {
-        crate::host::made()
-            .and_then(|host| unsafe { host.queue().GetTimestampFrequency() }.ok())
-            .map_or(1.0, |frequency| frequency as f64 / 1_000.0)
-    });
+    let ticks_in_a_ms = ticks_in_a_ms();
     let frames = frames.max(1) as f64;
     let rows: Vec<String> = top(&totals, TOLD)
         .into_iter()
@@ -280,6 +305,46 @@ fn speak(frames: u64, _long: bool) {
         })
         .collect();
     tracing::info!(target: "d3d12", card_ms = format_args!("{:.1}", all as f64 / ticks_in_a_ms / frames), programs = totals.len(), top = %rows.join("; "), "the card's time by program, a frame (RAVANA_CARD_TIMES)");
+}
+
+/// The card's clock ticks in a millisecond, read from the host's queue
+/// once it answers; 1, kept for no later asking, while there is no host to
+/// ask or it does not answer.
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "a clock's frequency is far below 2^52"
+)]
+pub fn ticks_in_a_ms() -> f64 {
+    if let Some(&ticks) = TICKS.get() {
+        return ticks;
+    }
+    let Some(frequency) =
+        crate::host::made().and_then(|host| unsafe { host.queue().GetTimestampFrequency() }.ok())
+    else {
+        return 1.0;
+    };
+    *TICKS.get_or_init(|| frequency as f64 / 1_000.0)
+}
+
+/// The phase a stamp taken now belongs to: that of the call this thread
+/// applies while phases are told apart, else none.
+fn stamp_phase() -> u16 {
+    if crate::phase::on() {
+        crate::phase::applied()
+    } else {
+        crate::phase::NONE
+    }
+}
+
+/// Adds each stretch's ticks between the stamps `ticks` to the phase
+/// `phases` names for it; a stretch whose stamps were never written or
+/// run backwards adds nothing.
+fn phase_ticks(ticks: &[u64], phases: &[u16]) {
+    for (pair, &phase) in ticks.windows(2).zip(phases) {
+        if pair[0] != 0 && pair[1] >= pair[0] {
+            crate::phase::card(phase, pair[1] - pair[0]);
+        }
+    }
 }
 
 #[cfg(test)]

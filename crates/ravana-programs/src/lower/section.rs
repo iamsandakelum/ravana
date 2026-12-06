@@ -1453,17 +1453,22 @@ impl Attempt<'_> {
 
     /// The values of `written` that an instruction outside the range
     /// `inside` of `block`'s instructions reads, or a join something reads
-    /// takes: a join nothing reads takes no value out of the section.
+    /// takes: a join nothing reads takes no value out of the section, unless
+    /// `RAVANA_SECTION_JOINS=0` counts every join.
     fn leaving(
         &self,
         block: usize,
         inside: std::ops::Range<usize>,
         written: &FastSet<Value>,
     ) -> FastSet<Value> {
-        let joins = self.joins_read();
+        let joins = self.switches.section_joins.then(|| self.joins_read());
         let mut found = FastSet::default();
         for (at, here) in self.ir.blocks.iter().enumerate() {
-            for phi in here.phis.iter().filter(|phi| joins.contains(&phi.value)) {
+            for phi in here
+                .phis
+                .iter()
+                .filter(|phi| joins.is_none_or(|joins| joins.contains(&phi.value)))
+            {
                 found.extend(
                     phi.arguments
                         .iter()

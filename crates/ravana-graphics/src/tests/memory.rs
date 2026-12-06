@@ -3044,6 +3044,91 @@ fn fills_over_the_owned_pool_read_its_copies() {
     let _ = unsafe { ravana_sys::vm::free(memory, 0, 0x8000) };
 }
 
+/// On the card, with buffers taken as the card's: a window over the page
+/// of a take smaller than a page, refreshed by a list after another list
+/// wrote into the take's copy, leaves the take's bytes alone and takes
+/// them from the take's copy ahead of the list, so the list reads the
+/// card's bytes in the window where they were written and the title's
+/// around them.
+#[test]
+fn windows_over_takes_take_their_copies_bytes() {
+    use crate::list::host::HostList;
+    use crate::memory::finals::Buffer as Made;
+    use crate::memory::uploaded::{Creating, create_ended, created, creating, registering};
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    ravana_sys::probe::install();
+    ravana_sys::safe::install();
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let size = 64 << 10;
+    let placement = ravana_sys::vm::Placement {
+        lowest: 0x1F_2000_0000,
+        highest: (1 << 37) - 1,
+        alignment: 64 << 10,
+        top_down: false,
+    };
+    let Ok(memory) = ravana_sys::vm::allocate(None, size, 0x3000, 0x04, placement) else {
+        return;
+    };
+    ravana_watch::notices::reserved(memory, size, (0x283, 0x2404));
+    assert!(ravana_sys::safe::write(memory, &vec![0x51; size]));
+    crate::memory::taken::TESTED.set(true);
+    creating(Creating {
+        bind: 0x80,
+        flags: 0,
+        allocates: true,
+        initial_data: true,
+        ring: false,
+        object_ring: false,
+        taken_ring: false,
+    });
+    let at = u64::try_from(memory).unwrap();
+    registering(at + 0x1000, 0x2000);
+    let took = created(Made {
+        flags: 4,
+        memory: memory + 0x1000,
+        length: 0x2000,
+    });
+    create_ended();
+    let take = crate::memory::taken::copy_for(host, at + 0x1000, 0x2000);
+    let window = crate::memory::table::find(host, at, 64 << 10);
+    if let (true, Some(take), Some(window)) = (took, take, window.filter(|copy| !copy.is_fed())) {
+        crate::memory::uploaded::send(host);
+        let list = HostList::fresh(host).unwrap();
+        let upload = written_by_card(&list, &take.shader_buffer().resource, 0x100, 0x3C);
+        submit_alone(host, list);
+        crate::list::flights::drain();
+        let back =
+            crate::memory::factory::make(host, crate::memory::factory::Kind::ReadBack, 64).unwrap();
+        let mut list = HostList::fresh(host).unwrap();
+        list.refresh(&window, at, 0x4000);
+        let offset = at + 0x10F8 - window.range().0;
+        unsafe {
+            list.list().CopyBufferRegion(
+                &back.resource,
+                0,
+                &window.shader_buffer().resource,
+                offset,
+                64,
+            );
+        }
+        submit_alone(host, list);
+        crate::list::flights::drain();
+        drop(upload);
+        let read = std::ptr::with_exposed_provenance::<u8>(back.cpu);
+        let read = unsafe { std::slice::from_raw_parts(read, 64) }.to_vec();
+        assert_eq!(read[..8], [0x51; 8], "{read:?}");
+        assert_eq!(read[8..24], [0x3C; 16], "{read:?}");
+        assert!(read[24..].iter().all(|&byte| byte == 0x51), "{read:?}");
+    }
+    crate::memory::taken::released(memory + 0x1000);
+    crate::memory::taken::TESTED.set(false);
+    let _ = unsafe { ravana_sys::vm::free(memory, 0, 0x8000) };
+}
+
 /// Records into `list` a copy of 16 bytes of `byte` to `at` in `card`, as a
 /// shader of the list would write them: the upload buffer they come from,
 /// held until the list has run.

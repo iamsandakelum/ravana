@@ -121,13 +121,20 @@ impl Registry {
     /// Takes out the entries starting in `[start, end)`, each leaving its
     /// host texture; how many.
     pub fn let_go_range(&mut self, start: u64, end: u64) -> usize {
+        self.take_range(start, end).len()
+    }
+
+    /// Takes out the entries starting in `[start, end)`, each leaving its
+    /// host texture: those textures.
+    pub fn take_range(&mut self, start: u64, end: u64) -> Vec<Arc<Hosted>> {
         let gone: Vec<u64> = self.entries.range(start..end).map(|(&at, _)| at).collect();
-        for at in &gone {
-            if let Some(entry) = self.entries.remove(at) {
+        gone.iter()
+            .filter_map(|at| self.entries.remove(at))
+            .map(|entry| {
                 entry.hosted.leave();
-            }
-        }
-        gone.len()
+                entry.hosted
+            })
+            .collect()
     }
 
     /// Takes out the entries `gone` picks, each leaving its host texture;

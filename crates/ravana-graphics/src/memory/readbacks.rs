@@ -279,6 +279,26 @@ pub fn registering(asked: Creating, start: usize, length: usize) -> bool {
     true
 }
 
+/// Lets go of the objects sharing a byte with `[start, start + length)`,
+/// a making of another class over their memory: their copies in the air
+/// land nowhere, counted as stale.
+pub fn let_go_over(start: usize, length: usize) {
+    if length == 0 || !ANY.load(Ordering::Acquire) {
+        return;
+    }
+    let mut map = objects_mut();
+    let over: Vec<usize> = meeting(&map, (start, start + length))
+        .map(|known| known.start)
+        .collect();
+    for gone in &over {
+        if let Some(old) = map.remove(gone) {
+            old.alive.store(false, Ordering::Release);
+        }
+    }
+    drop(map);
+    tally(Counted::Stale, u64::try_from(over.len()).unwrap_or(0));
+}
+
 /// Takes the object at `memory` out, its copies in the air landing
 /// nowhere; whether one was there.
 fn take_out(memory: usize) -> bool {

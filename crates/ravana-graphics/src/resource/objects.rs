@@ -670,14 +670,16 @@ const WRITING_LAYOUTS: [u32; 9] = [2, 3, 4, 8, 10, 20, 23, 26, 29];
 /// token it is an object standing for the token's texture, which no copy
 /// is made of, its layout field taken from the token's description where
 /// it leaves the pick to the library, said when made in a layout that
-/// writes, and the token living while it does.
+/// writes, and the token living while it does. A texture the title makes
+/// through its device, at no token, is noted as its own object at that
+/// address, which the placed views of its memory are left to.
 ///
 /// # Safety
 ///
 /// `description` is null or a newer resource description; the rest the
 /// title's arguments.
 pub unsafe extern "system" fn create_at(
-    _device: *mut c_void,
+    device: *mut c_void,
     address: u64,
     description: *const ResourceDescription,
     layout: u32,
@@ -731,6 +733,15 @@ pub unsafe extern "system" fn create_at(
     let made = unsafe { make(resource, iid, out) };
     if loaded && made == S_OK {
         tokens.object_made(token);
+    }
+    if made == S_OK
+        && !loaded
+        && !device.is_null()
+        && !out.is_null()
+        && description.dimension != BUFFER
+    {
+        let object = unsafe { out.read() }.expose_provenance();
+        super::locks::note_addressed(object, token);
     }
     made
 }

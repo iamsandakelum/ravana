@@ -122,18 +122,23 @@ const AHEAD: usize = 9;
 /// waited, since the start.
 static COUNTS: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
 
-/// The title addresses of the textures bakes start their targets from, the
-/// slots at words 0x20 and 0x40 of their material constants.
+/// The title addresses of the textures bakes start their colour targets
+/// from, the slots at word 0x20 of their material constants.
 static BASE_TEXTURES: LazyLock<Mutex<HashSet<u64>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
+
+/// The title addresses of the textures bakes start their material and
+/// specular targets from, the slots at words 0x40 and 0x60 of their
+/// material constants.
+static MATTE_TEXTURES: LazyLock<Mutex<HashSet<u64>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
 
 /// The most bases remembered, the set emptied when it would grow past
 /// them.
 const MOST_BASES: usize = 4_096;
 
 /// Whether a bake's data map, a source in BC7 unorm the material's own
-/// constants name rather than its decoration records, takes the neutral
-/// blank when it reads as nothing, a middling roughness rather than none:
-/// `RAVANA_BAKE_DATA_GREY`, only when set to 1.
+/// constants name rather than its decoration records, takes the specular
+/// colour of skin when it reads as nothing, [`BC7_SKIN`], rather than
+/// none: `RAVANA_BAKE_DATA_GREY`, only when set to 1.
 static DATA_GREY: ravana_core::switches::Flag = ravana_core::switches::Flag::new(
     "RAVANA_BAKE_DATA_GREY",
     ravana_core::switches::Rule::OnlyIfOne,
@@ -153,6 +158,21 @@ static MATERIAL_TEXTURES: LazyLock<Mutex<HashSet<u64>>> =
 /// The host format of a data map: BC7 unorm.
 const DATA_MAP: u32 = 98;
 
+/// A BC7 block of the specular colour of skin, 30 of 255 in each colour,
+/// which the title's ped pass reads as a fresnel of 0.028, with alpha just
+/// under a half: mode 6, both endpoints alike with their low bits clear,
+/// every texel the first.
+pub(crate) const BC7_SKIN: [u8; 16] = (1_u128 << 6
+    | 0x0F << 7
+    | 0x0F << 14
+    | 0x0F << 21
+    | 0x0F << 28
+    | 0x0F << 35
+    | 0x0F << 42
+    | 0x3F << 49
+    | 0x3F << 56)
+    .to_le_bytes();
+
 /// Notes the texture whose memory starts at `address` as one the material
 /// constants of a bake name.
 pub fn note_material(address: u64) {
@@ -166,11 +186,21 @@ pub fn note_material(address: u64) {
 }
 
 /// The blank a bake's source of host format `format` whose memory starts at
-/// `address` reads when nothing of its memory is there: the neutral blank
-/// for a base, and with `RAVANA_BAKE_DATA_GREY` for a data map the
+/// `address` reads when nothing of its memory is there, chosen by the word
+/// of the material's constants that names it: zeros for the base of a
+/// material or specular target, no specular colour, as the neutral grey
+/// reads as a fresnel of 0.44, sixteen times skin's, a lacquered surface;
+/// the neutral blank for the base of a colour target; with
+/// `RAVANA_BAKE_DATA_GREY` the specular colour of skin for a data map the
 /// material's constants name; else the bake's own, zeros but for a flat
-/// normal, as decoration layers keep.
+/// normal, as decoration layers and the normal base keep.
 pub fn blank_for(address: u64, format: u32) -> &'static [u8] {
+    if is_matte(address) {
+        return &[0];
+    }
+    if is_base(address) {
+        return super::copies::blank_of(format);
+    }
     let data_grey = {
         #[cfg(test)]
         let tested = DATA_GREY_TESTED.load(Ordering::Relaxed);
@@ -184,15 +214,36 @@ pub fn blank_for(address: u64, format: u32) -> &'static [u8] {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .contains(&address);
-    if data || is_base(address) {
-        super::copies::blank_of(format)
+    if data {
+        &BC7_SKIN
     } else {
         super::copies::bake_blank_of(format)
     }
 }
 
 /// Notes the texture whose memory starts at `address` as one a bake starts
-/// its targets from.
+/// a material or specular target from.
+pub fn note_matte(address: u64) {
+    let mut matte = MATTE_TEXTURES
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    if matte.len() >= MOST_BASES {
+        matte.clear();
+    }
+    matte.insert(address);
+}
+
+/// Whether the texture whose memory starts at `address` is one a bake
+/// starts a material or specular target from.
+fn is_matte(address: u64) -> bool {
+    MATTE_TEXTURES
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .contains(&address)
+}
+
+/// Notes the texture whose memory starts at `address` as one a bake starts
+/// a colour target from.
 pub fn note_base(address: u64) {
     let mut bases = BASE_TEXTURES.lock().unwrap_or_else(PoisonError::into_inner);
     if bases.len() >= MOST_BASES {
@@ -202,8 +253,9 @@ pub fn note_base(address: u64) {
 }
 
 /// Whether the texture whose memory starts at `address` is one a bake
-/// starts its targets from: one that reads as nothing takes the neutral
-/// blank, not black, so a skin baked over it is grey until it is right.
+/// starts a colour target from: one that reads as nothing takes the
+/// neutral blank, not black, so a skin baked over it is grey until it is
+/// right.
 pub fn is_base(address: u64) -> bool {
     BASE_TEXTURES
         .lock()
