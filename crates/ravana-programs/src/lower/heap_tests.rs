@@ -9,7 +9,9 @@
 //! constant and computed bytes. A view picked from the heap is read by
 //! index in the stride the host's table gives its slot, and 16-bit typed
 //! loads and stores move halves two a dword. A `glc` load through a table
-//! entry for writing makes that entry's view globally coherent.
+//! entry for writing makes that entry's view globally coherent. A scalar
+//! load of eight dwords at a computed byte through a picked descriptor
+//! reads the same with wide loads and with constant rows.
 
 use ravana_d3d::{BufferView, TexelFormat};
 
@@ -18,6 +20,7 @@ use super::card::{
     lanes_ran_in_heap, lanes_ran_with_strides, lowered, table_program, validated_with, viewing,
 };
 use super::options::{HostFacts, LowerSwitches};
+use crate::emit::switches::lower_switches;
 use crate::encode::{int, mubuf, smem, smem_offset, sop1, vgpr, vop1, vop2};
 use crate::native::ResourceKind;
 
@@ -546,6 +549,72 @@ fn scalar_buffers_picked_from_the_heap() {
             );
             for got in ran {
                 assert_eq!(got.as_slice(), &dwords[4..8], "slot {slot}");
+            }
+        }
+    }
+}
+
+/// A scalar buffer load of eight dwords at the byte root constant 2 gives,
+/// a dword past a row's start, through a descriptor picked from the heap
+/// at the slot root constant 1 names: a buffer view's raw dwords and a
+/// constant buffer's, read by default a dword a call and a row a dword,
+/// with wide loads four dwords a call and with constant rows each row once
+/// a load.
+#[test]
+fn scalar_buffers_picked_from_the_heap_at_a_computed_byte() {
+    let raw: Vec<u32> = (0..64).map(|dword| 0xA100_0000 | dword).collect();
+    let rows: Vec<u32> = (0..64).map(|dword| 0xB100_0000 | dword).collect();
+    let views = [
+        HeapView {
+            slot: 5,
+            writable: false,
+            held: Held::Buffer(BufferView::Raw, &raw),
+        },
+        HeapView {
+            slot: 6,
+            writable: false,
+            held: Held::Buffer(BufferView::Constant, &rows),
+        },
+    ];
+    let mut strides = vec![0; 64];
+    strides[5] = 16;
+    let body = [
+        vec![
+            sop1("s_mov_b32", ADDRESS, 6),
+            sop1("s_mov_b32", ADDRESS + 1, int(0)),
+        ],
+        smem_offset("s_load_dwordx4", LOADED_DESCRIPTORS, ADDRESS, 0, 1).to_vec(),
+        smem_offset(
+            "s_buffer_load_dwordx8",
+            LOADED_DESCRIPTORS + 4,
+            LOADED_DESCRIPTORS,
+            0,
+            2,
+        )
+        .to_vec(),
+        (0..8)
+            .map(|dword| vop1("v_mov_b32", STORED + dword, LOADED_DESCRIPTORS + 4 + dword))
+            .collect(),
+    ]
+    .concat();
+    let words = lane_program(&body, &[STORED, STORED + 4], None);
+    let native = table_program(&words, &[], true);
+    let lanes = lanes();
+    for name in ["", "RAVANA_WIDE_LOADS", "RAVANA_CONSTANT_ROWS"] {
+        let switches = lower_switches(|asked| (asked == name).then(|| String::from("1")));
+        let output = validated_with(&native, HostFacts::default(), switches);
+        for mut gpu in gpus() {
+            for (slot, dwords) in [(5, &raw), (6, &rows)] {
+                let ran = lanes_ran_with_strides(
+                    &mut gpu,
+                    &output,
+                    &[0, slot * 32, 0x24],
+                    (&lanes, 2),
+                    (&views, &strides),
+                );
+                for got in ran {
+                    assert_eq!(got.as_slice(), &dwords[9..17], "slot {slot}, {name}");
+                }
             }
         }
     }
