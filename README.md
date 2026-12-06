@@ -335,8 +335,8 @@ chosen for your PC the first time; Esc closes, G opens the game's own settings,
 S the saves page and L the log page. Each change is saved to `ravana.toml` as
 you make it. The game settings page lists every one of the game's own settings
 Ravana can set, under the groups of [the tables below](#settings), each with
-its value and `console` beside the one the game uses on a Series X where that
-is known; on the right are what the setting changes, when a change takes
+its value and `console` beside the one the game uses on a Series X; on the
+right are what the setting changes, when a change takes
 effect, and every value it takes. A change there goes to `[game]`, and R gives
 the game back all its own values. Under the
 settings, the rows get DLSS, get FSR and get D3D12 say whether each
@@ -541,21 +541,21 @@ size = "medium"                   # or "small", "large": the in-game panels' tex
 Beside its own keys, `[game]` takes every one of the game's own settings in
 the tables below, each set to one of its values, written as text or as a
 number. A setting left out keeps the game's own value, which on a Series X is
-the console's, given in the last column where it is known.
+the console's, given in the last column.
 
 **Shadows**
 
 | Key | What it changes on screen | Values | Series X |
 |---|---|---|---|
-| `sun_shadows` | Detail and reach of the shadows the sun casts | `low`, `medium`, `high`, `ultra` | not known yet |
-| `local_shadows` | Detail of the shadows lamps, headlights and other near lights cast | `low`, `medium`, `high`, `ultra` | not known yet |
+| `sun_shadows` | Detail and reach of the shadows the sun casts | `low`, `medium`, `high`, `ultra` | `high` |
+| `local_shadows` | Detail of the shadows lamps, headlights and other near lights cast | `low`, `medium`, `high`, `ultra` | `high` |
 | `screen_sun_shadows` | Fine contact shadows of the sun, worked out from the picture itself | `0`, `1`, `2`, `3` | `0` |
-| `see_through_shadows` | Shadows cast through glass, fences, leaves and other surfaces with gaps | `low`, `medium`, `high`, `ultra` | not known yet |
+| `see_through_shadows` | Shadows cast through glass, fences, leaves and other surfaces with gaps | `low`, `medium`, `high`, `ultra` | `medium` |
 | `tinted_shadows` | Coloured shadows behind tinted glass and other see-through surfaces | `off`, `on` | `on` |
-| `grass_shadows` | Shadows grass casts on the ground and on itself | `low`, `medium`, `high`, `ultra` | not known yet |
+| `grass_shadows` | Shadows grass casts on the ground and on itself | `low`, `medium`, `high`, `ultra` | `medium` |
 | `long_shadows` | Shadows that stretch further when the sun is low | `off`, `on` | `off` |
 | `particle_shadows` | Shadows of smoke, dust and other particles | `off`, `on` | `on` |
-| `soft_shadows` | How softly shadow edges fade away from what casts them | `low`, `medium`, `high`, `ultra` | not known yet |
+| `soft_shadows` | How softly shadow edges fade away from what casts them | `low`, `medium`, `high`, `ultra` | `high` |
 | `height_shadows` | Shadows hills and buildings cast far away, from the world's height map | `0`, `1`, `2`, `3` | `0` |
 
 **Lighting**
@@ -563,32 +563,32 @@ the console's, given in the last column where it is known.
 | Key | What it changes on screen | Values | Series X |
 |---|---|---|---|
 | `gamma` | Brightness of the picture's middle tones; 15 is the game's own 2.4 | `0` to `30` | `15` |
-| `lighting` | Quality of the world's lighting | `low`, `medium`, `high`, `ultra` | not known yet |
-| `volumetrics` | Quality of fog, haze and the shafts of light through them | `low`, `medium`, `high`, `ultra` | not known yet |
-| `thin_surfaces` | Light that shines through leaves, cloth and other thin surfaces | `low`, `medium`, `high`, `ultra` | not known yet |
-| `volumetric_lighting` | How finely lights colour fog and haze | `low`, `medium`, `high`, `ultra` | not known yet |
+| `lighting` | Quality of the world's lighting | `low`, `medium`, `high`, `ultra` | `medium` |
+| `volumetrics` | Quality of fog, haze and the shafts of light through them; max, one past ultra, is the game's own | `low`, `medium`, `high`, `ultra`, `max` | `max` |
+| `thin_surfaces` | Light that shines through leaves, cloth and other thin surfaces | `low`, `medium`, `high`, `ultra` | `high` |
+| `volumetric_lighting` | How finely lights colour fog and haze | `low`, `medium`, `high`, `ultra` | `medium` |
 | `volumetric_full` | Fog and light shafts worked out at full resolution instead of a capped one | `off`, `on` | `off` |
-| `time_of_day` | Quality of the sky, the sun and the light that changes through the day | `low`, `medium`, `high`, `ultra` | not known yet |
+| `time_of_day` | Quality of the sky, the sun and the light that changes through the day | `low`, `medium`, `high`, `ultra` | `medium` |
 
 **Reflections**
 
 | Key | What it changes on screen | Values | Series X |
 |---|---|---|---|
-| `mirrors` | Detail of what mirrors show | `low`, `medium`, `high`, `ultra` | not known yet |
+| `mirrors` | Detail of what mirrors show | `low`, `medium`, `high`, `ultra` | `high` |
 | `screen_samples` | Rays a pixel for the reflections and shading worked out from the picture | `1`, `2`, `4`, `8` | `2` |
 
 **Water**
 
 | Key | What it changes on screen | Values | Series X |
 |---|---|---|---|
-| `water` | Quality of the water's surface | `low`, `medium`, `high`, `ultra` | not known yet |
-| `water_lighting` | How finely light falls on and under water | `low`, `medium`, `high`, `ultra` | not known yet |
+| `water` | Quality of the water's surface; max, one past ultra, is the game's own | `low`, `medium`, `high`, `ultra`, `max` | `max` |
+| `water_lighting` | How finely light falls on and under water | `low`, `medium`, `high`, `ultra` | `high` |
 | `water_reflection_width` | Width of the picture water reflects | `256`, `512`, `1024`, `2048` | `512` |
 | `water_reflection_height` | Height of the picture water reflects | `128`, `256`, `512`, `1024` | `256` |
 | `water_screen_reflection` | Sharper reflections in water of what the picture shows | `off`, `on` | `on` |
-| `water_simulation` | Detail of the waves and wakes the water works out | `low`, `medium`, `high`, `ultra` | not known yet |
-| `water_waves` | Detail of the small waves on the water's surface | `low`, `medium`, `high`, `ultra` | not known yet |
-| `water_tessellation` | How finely the water's surface near the camera is shaped | `low`, `medium`, `high`, `ultra` | not known yet |
+| `water_simulation` | Detail of the waves and wakes the water works out | `low`, `medium`, `high`, `ultra` | `high` |
+| `water_waves` | Detail of the small waves on the water's surface | `low`, `medium`, `high`, `ultra` | `high` |
+| `water_tessellation` | How finely the water's surface near the camera is shaped | `low`, `medium`, `high`, `ultra` | `low` |
 
 **Textures**
 
@@ -596,9 +596,9 @@ the console's, given in the last column where it is known.
 |---|---|---|---|
 | `decoration_shift` | Halvings of the size of decoration textures; 0 is full size | `0`, `1`, `2`, `3` | `0` |
 | `texture_upgrades` | Textures that may sharpen in one frame; more brings detail in sooner | `1`, `2`, `5`, `10`, `20`, `40` | `5` |
-| `texture_streaming` | How eagerly detailed textures are loaded as the camera moves | `low`, `medium`, `high`, `ultra` | not known yet |
-| `vehicle_textures` | Highest texture quality of vehicles | `low`, `medium`, `high`, `ultra` | not known yet |
-| `weapon_textures` | Highest texture quality of weapons | `low`, `medium`, `high`, `ultra` | not known yet |
+| `texture_streaming` | How eagerly detailed textures are loaded as the camera moves | `low`, `medium`, `high`, `ultra` | `medium` |
+| `vehicle_textures` | Highest texture quality of vehicles | `low`, `medium`, `high`, `ultra` | `ultra` |
+| `weapon_textures` | Highest texture quality of weapons | `low`, `medium`, `high`, `ultra` | `medium` |
 | `level_bias` | Below 0 textures look sharper, above 0 softer | `-2`, `-1`, `-0.5`, `0`, `0.5`, `1` | `0` |
 
 **Detail distances**
@@ -621,9 +621,9 @@ the console's, given in the last column where it is known.
 | `texture_distance_far3` | How far away the third level of far scenery keeps its texture detail | `4`, `8`, `12`, `16`, `24`, `32`, `64` | `16` |
 | `texture_distance_far4` | How far away the farthest scenery keeps its texture detail | `8`, `16`, `24`, `32`, `48`, `64`, `128` | `32` |
 | `small_cull` | Size below which small distant objects are not drawn | `0`, `0.5`, `1`, `2`, `4` | `1` |
-| `trees` | Quality of trees and bushes | `low`, `medium`, `high`, `ultra` | not known yet |
+| `trees` | Quality of trees and bushes | `low`, `medium`, `high`, `ultra` | `medium` |
 | `tree_tessellation` | Finer shapes of trees near the camera | `off`, `on` | `off` |
-| `stand_ins` | Quality of the flat stand-ins drawn for far objects | `low`, `medium`, `high`, `ultra` | not known yet |
+| `stand_ins` | Quality of the flat stand-ins drawn for far objects | `low`, `medium`, `high`, `ultra` | `medium` |
 | `vehicle_bias` | Below 0 vehicles keep detailed models further away, above 0 they lose them sooner | `-1`, `-0.5`, `0`, `0.5`, `1` | `0` |
 | `detailed_vehicles` | Vehicles shown in full detail at once | `0`, `1`, `2`, `3`, `4`, `6`, `8` | `2` |
 
@@ -631,41 +631,41 @@ the console's, given in the last column where it is known.
 
 | Key | What it changes on screen | Values | Series X |
 |---|---|---|---|
-| `particles` | Quality of smoke, sparks, dust and other particles | `low`, `medium`, `high`, `ultra` | not known yet |
-| `tessellation` | How finely surfaces near the camera are shaped | `low`, `medium`, `high`, `ultra` | not known yet |
+| `particles` | Quality of smoke, sparks, dust and other particles | `low`, `medium`, `high`, `ultra` | `medium` |
+| `tessellation` | How finely surfaces near the camera are shaped | `low`, `medium`, `high`, `ultra` | `high` |
 | `damage_models` | Dents and breakage on vehicles and objects | `off`, `on` | `on` |
-| `decals` | Quality of marks, dirt and damage drawn onto surfaces | `low`, `medium`, `high`, `ultra` | not known yet |
-| `deep_surfaces` | Detail of snow, mud and sand that wheels and feet press into | `low`, `medium`, `high`, `ultra` | not known yet |
+| `decals` | Quality of marks, dirt and damage drawn onto surfaces | `low`, `medium`, `high`, `ultra` | `high` |
+| `deep_surfaces` | Detail of snow, mud and sand that wheels and feet press into | `low`, `medium`, `high`, `ultra` | `high` |
 | `lens_flare_shift` | Halvings of the screen lens flares are drawn at; more is softer | `0` to `4` | `2` |
 | `motion_blur` | Blur of what moves fast across the picture | `off`, `on` | `on` |
 | `motion_blur_limit` | Longest streak motion blur draws | `4`, `8`, `12`, `16`, `24`, `32` | `16` |
 | `motion_blur_scale` | Strength of motion blur; 1 is the game's own | `0.25`, `0.5`, `0.75`, `1`, `1.5`, `2` | `1` |
-| `parallax` | Depth of bumpy surfaces such as brick and cobbles | `low`, `medium`, `high`, `ultra` | not known yet |
+| `parallax` | Depth of bumpy surfaces such as brick and cobbles | `low`, `medium`, `high`, `ultra` | `medium` |
 | `variable_rate` | Shades parts of the picture at lower rates where detail goes unseen | `off`, `on` | `off` |
 
 **Hair and fur**
 
 | Key | What it changes on screen | Values | Series X |
 |---|---|---|---|
-| `fur` | Quality of animals' fur | `low`, `medium`, `high`, `ultra` | not known yet |
-| `hair_memory` | Card memory hair may take; more keeps more hair in full detail | `low`, `medium`, `high`, `ultra` | not known yet |
-| `hair_simulation` | How finely hair moves and settles | `low`, `medium`, `high`, `ultra` | not known yet |
+| `fur` | Quality of animals' fur | `low`, `medium`, `high`, `ultra` | `medium` |
+| `hair_memory` | Card memory hair may take; more keeps more hair in full detail | `low`, `medium`, `high`, `ultra` | `high` |
+| `hair_simulation` | How finely hair moves and settles | `low`, `medium`, `high`, `ultra` | `high` |
 
 **People**
 
 | Key | What it changes on screen | Values | Series X |
 |---|---|---|---|
-| `subsurface` | How light spreads under skin and other soft surfaces | `low`, `medium`, `high`, `ultra` | not known yet |
-| `people_textures` | Highest texture quality of people | `low`, `medium`, `high`, `ultra` | not known yet |
-| `prop_textures` | Highest texture quality of the hats, glasses and other props people wear | `low`, `medium`, `high`, `ultra` | not known yet |
+| `subsurface` | How light spreads under skin and other soft surfaces | `low`, `medium`, `high`, `ultra` | `medium` |
+| `people_textures` | Highest texture quality of people | `low`, `medium`, `high`, `ultra` | `ultra` |
+| `prop_textures` | Highest texture quality of the hats, glasses and other props people wear | `low`, `medium`, `high`, `ultra` | `ultra` |
 
 **Other**
 
 | Key | What it changes on screen | Values | Series X |
 |---|---|---|---|
-| `temporal_aa` | Smoothing of edges over frames; 0 turns it off | `0`, `1`, `2` | not known yet |
+| `temporal_aa` | Smoothing of edges over frames; 0 turns it off | `0`, `1`, `2` | `2` |
 | `async_compute` | Lets the game run work on the card's second queue beside its drawing | `off`, `on` | `on` |
-| `render_scale` | Part of the output size the game draws its scene at before scaling it up | `1/1`, `1/2`, `2/3`, `3/4`, `4/5`, `5/6`, `7/8`, `9/10`, `11/12`, `14/15`, `29/30` | not known yet |
+| `render_scale` | Part of the output size the game draws its scene at before scaling it up | `1/1`, `1/2`, `2/3`, `3/4`, `4/5`, `5/6`, `7/8`, `9/10`, `11/12`, `14/15`, `29/30` | `1/1` |
 | `transfer_queues` | Lets the game move data on the card's copy queues | `off`, `on` | `on` |
 | `map_multisampling` | Smoothed edges on the map | `off`, `on` | `off` |
 
