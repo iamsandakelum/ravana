@@ -12,7 +12,9 @@
 //! copy of title memory or a constant view let it go at its next use. The
 //! heap is a ring: a run handed out takes the tables lying there out of
 //! the map first, under their shard's lock, so no list is copying from it
-//! while it is written.
+//! while it is written, and while its table is made, until it is kept or
+//! given up, no other run is handed out over its slots, however far the
+//! ring goes round meanwhile.
 
 use std::collections::HashMap;
 use std::hash::BuildHasherDefault;
@@ -88,8 +90,8 @@ struct Table {
     rests: Box<[Rest]>,
 }
 
-/// The ring's next slot, each slot's table by key and number, and the
-/// numbers given out.
+/// The ring's next slot, each slot's table by key and number, the numbers
+/// given out and the runs whose tables are being made.
 #[derive(Debug)]
 struct Ring {
     /// The next slot handed out.
@@ -98,6 +100,32 @@ struct Ring {
     owners: Box<[(Key, u64)]>,
     /// The last number given out.
     numbers: u64,
+    /// The runs handed out whose tables are being made: first slot, slots
+    /// and number.
+    making: Vec<(u32, u32, u64)>,
+}
+
+impl Ring {
+    /// The first slot of `count` free of the runs being made, from the
+    /// next on and round again past each such run met; none when they
+    /// leave no room.
+    fn free_run(&mut self, count: u32) -> Option<u32> {
+        for _ in 0..=self.making.len() + 1 {
+            if self.next + count > SLOTS {
+                self.next = 0;
+            }
+            let (first, end) = (self.next, self.next + count);
+            match self
+                .making
+                .iter()
+                .find(|&&(at, slots, _)| at < end && first < at + slots)
+            {
+                Some(&(at, slots, _)) => self.next = at + slots,
+                None => return Some(first),
+            }
+        }
+        None
+    }
 }
 
 /// Kept tables by key, hashed through [`Spread`].
@@ -160,6 +188,7 @@ fn kept(host: &Host) -> Option<&'static Kept> {
                 next: 0,
                 owners: vec![none; usize::try_from(SLOTS).unwrap_or(0)].into_boxed_slice(),
                 numbers: 0,
+                making: Vec::new(),
             }),
             shards: (0..SHARDS)
                 .map(|_| Mutex::new(HashMap::default()))
@@ -238,9 +267,11 @@ impl Run {
     }
 }
 
-/// Hands out on `host` a run for the table of `key`, the tables lying
-/// there taken out of the map first; none for a table longer than the
-/// heap or no heap.
+/// Hands out on `host` a run for the table of `key`, clear of the runs
+/// whose tables are being made, the tables lying there taken out of the
+/// map first; none for a table longer than the heap, no room clear of the
+/// runs being made, or no heap. The run is [`publish`]ed or given up with
+/// [`abandon`].
 pub fn reserve(host: &Host, key: Key) -> Option<Run> {
     let kept = kept(host)?;
     let count = key.1;
@@ -249,13 +280,11 @@ pub fn reserve(host: &Host, key: Key) -> Option<Run> {
     }
     let (run, lying) = {
         let mut ring = kept.ring.lock().unwrap_or_else(PoisonError::into_inner);
-        if ring.next + count > SLOTS {
-            ring.next = 0;
-        }
-        let first = ring.next;
-        ring.next += count;
+        let first = ring.free_run(count)?;
+        ring.next = first + count;
         ring.numbers += 1;
         let number = ring.numbers;
+        ring.making.push((first, count, number));
         let from = usize::try_from(first).ok()?;
         let to = usize::try_from(first + count).ok()?;
         let mut lying: Vec<(Key, u64)> = Vec::new();
@@ -283,26 +312,44 @@ pub fn reserve(host: &Host, key: Key) -> Option<Run> {
 }
 
 /// Keeps on `host` the table whose views were made into `run`, each
-/// entry's rest among `rests`, for lists making the same records.
+/// entry's rest among `rests`, for lists making the same records; then
+/// the run is made no longer, so later runs may take its slots, which
+/// take the table out first.
 pub fn publish(host: &Host, run: Run, rests: Vec<Rest>) {
     let Some(kept) = kept(host) else {
         return;
     };
-    if u32::try_from(rests.len()).ok() != Some(run.key.1) {
-        return;
+    if u32::try_from(rests.len()).ok() == Some(run.key.1) {
+        kept.shard(run.key)
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(
+                run.key,
+                Table {
+                    number: run.number,
+                    first: run.first,
+                    rests: rests.into_boxed_slice(),
+                },
+            );
     }
-    let mut shard = kept
-        .shard(run.key)
+    made(kept, run);
+}
+
+/// Gives up on `host` the table being made into `run`, which is not
+/// kept: its slots are free for later runs.
+pub fn abandon(host: &Host, run: Run) {
+    if let Some(kept) = kept(host) {
+        made(kept, run);
+    }
+}
+
+/// The table of `run` is no longer being made.
+fn made(kept: &Kept, run: Run) {
+    kept.ring
         .lock()
-        .unwrap_or_else(PoisonError::into_inner);
-    shard.insert(
-        run.key,
-        Table {
-            number: run.number,
-            first: run.first,
-            rests: rests.into_boxed_slice(),
-        },
-    );
+        .unwrap_or_else(PoisonError::into_inner)
+        .making
+        .retain(|&(_, _, number)| number != run.number);
 }
 
 #[cfg(test)]

@@ -408,8 +408,10 @@ impl CardHeaps<'_> {
                 _ => whole = false,
             }
         }
-        if let Some(run) = run.filter(|_| whole) {
-            super::kept_tables::publish(self.host, run, rests);
+        match run {
+            Some(run) if whole => super::kept_tables::publish(self.host, run, rests),
+            Some(run) => super::kept_tables::abandon(self.host, run),
+            None => {}
         }
     }
 
