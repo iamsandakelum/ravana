@@ -496,7 +496,7 @@ pub fn bring_up(host: &Host, list: &mut HostList, view_heap: usize, slots: &[u32
             if !registry_serves(heap, slot)
                 && let Some(texture) = texture_in(heap, slot)
             {
-                unsafe { copies::ask_upload_now(list, texture) };
+                unsafe { copies::ask_bake_source(list, texture) };
             }
         }
     });

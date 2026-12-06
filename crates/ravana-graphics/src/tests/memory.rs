@@ -4031,3 +4031,133 @@ fn pages_read_through_their_waiting_mappings() {
     unsafe { VirtualFree(shown, 0, MEM_RELEASE) }.unwrap();
     unsafe { VirtualFree(pool, 0, MEM_RELEASE) }.unwrap();
 }
+
+/// Records into `list` a copy of `bytes` bytes of `copy`'s card buffer at
+/// title address `at` into a read-back buffer of their own, held until the
+/// list has run.
+fn copied_out(
+    host: &crate::host::Host,
+    list: &crate::list::host::HostList,
+    copy: &crate::memory::copy::Copy,
+    (at, bytes): (u64, u64),
+) -> crate::memory::factory::Buffer {
+    use crate::memory::factory::{Kind, make};
+    let back = make(host, Kind::ReadBack, bytes).unwrap();
+    unsafe {
+        list.list().CopyBufferRegion(
+            &back.resource,
+            0,
+            &copy.shader_buffer().resource,
+            at - copy.range().0,
+            bytes,
+        );
+    }
+    back
+}
+
+/// The bytes of read-back buffer `back`, `bytes` of them.
+fn read_out(back: &crate::memory::factory::Buffer, bytes: usize) -> Vec<u8> {
+    let read = std::ptr::with_exposed_provenance::<u8>(back.cpu);
+    unsafe { std::slice::from_raw_parts(read, bytes) }.to_vec()
+}
+
+/// On the card, with the ranges pending spans read kept: a window over
+/// write-watched memory holding two placed streamed chunks, its span over
+/// both brought up, takes each chunk once and neither asks about nor takes
+/// the gap between them that no list reads, the tail of a page and a whole
+/// page; brought up again, it takes nothing. A list reading into the gap
+/// after the game wrote there takes what it reads, so it reads the game's
+/// new bytes.
+#[test]
+fn read_spans_leave_the_gaps_between_final_chunks_alone() {
+    use crate::list::host::HostList;
+    use crate::list::pending::{Pending, force_read_spans};
+    use crate::memory::streamed::{placed, released};
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    ravana_sys::probe::install();
+    ravana_sys::safe::install();
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let Some(memory) = title_block(0x1F_A000_0000, 0x4_0000) else {
+        return;
+    };
+    let at = u64::try_from(memory).unwrap();
+    let chunks = [(memory, 0xC000), (memory + 0x2_0000, 0x1_0000)];
+    placed(&chunks);
+    force_read_spans(Some(true));
+    let window = crate::memory::table::find(host, at, 0x4_0000);
+    if let Some(window) = window.filter(|copy| !copy.is_fed()) {
+        let both = || {
+            let mut pending = Pending::default();
+            pending.join(&window, at, at + 0xC000);
+            pending.join(&window, at + 0x2_0000, at + 0x3_0000);
+            pending.bring_up()
+        };
+        assert_eq!(both(), 0xC000 + 0x1_0000);
+        assert_eq!(both(), 0);
+        assert!(ravana_sys::safe::write(memory + 0x1_0100, &[0x77; 0x40]));
+        let mut list = HostList::fresh(host).unwrap();
+        list.refresh(&window, at + 0x1_0100, 0x40);
+        let back = copied_out(host, &list, &window, (at + 0x1_0100, 0x40));
+        submit_alone(host, list);
+        crate::list::flights::drain();
+        assert_eq!(read_out(&back, 0x40), [0x77; 0x40]);
+    }
+    force_read_spans(None);
+    for (start, bytes) in chunks {
+        released(start, bytes);
+    }
+    let _ = unsafe { ravana_sys::vm::free(memory, 0, 0x8000) };
+}
+
+/// On the card, streamed chunks final from their placement, with the
+/// ranges pending spans read kept and without: a list reading a placed
+/// chunk through its window reads the chunk's bytes; the game's bytes
+/// written over it afterwards and told as a fill of a vertex copy are
+/// taken again, so the next list reading it reads them, not the bytes the
+/// window took at the placement.
+#[test]
+fn streamed_chunks_filled_after_their_placement_are_taken_again() {
+    use crate::list::host::HostList;
+    use crate::list::pending::force_read_spans;
+    use crate::memory::streamed::{filled, placed, released};
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    ravana_sys::probe::install();
+    ravana_sys::safe::install();
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let Some(memory) = title_block(0x1F_B000_0000, 0x2_0000) else {
+        return;
+    };
+    let at = u64::try_from(memory).unwrap();
+    for (round, kept) in [false, true].into_iter().enumerate() {
+        let chunk = memory + round * 0x1_0000;
+        let start = u64::try_from(chunk).unwrap();
+        placed(&[(chunk, 0x8000)]);
+        force_read_spans(Some(kept));
+        let window = crate::memory::table::find(host, at, 0x2_0000);
+        if let Some(window) = window.filter(|copy| !copy.is_fed()) {
+            let read = || {
+                let mut list = HostList::fresh(host).unwrap();
+                list.refresh(&window, start, 0x8000);
+                let back = copied_out(host, &list, &window, (start + 0x100, 0x40));
+                submit_alone(host, list);
+                crate::list::flights::drain();
+                read_out(&back, 0x40)
+            };
+            assert_eq!(read(), [0x5A; 0x40], "kept: {kept}");
+            assert!(ravana_sys::safe::write(chunk + 0x100, &[0x66; 0x40]));
+            filled(chunk + 0x100, 0x40);
+            assert_eq!(read(), [0x66; 0x40], "kept: {kept}");
+        }
+        force_read_spans(None);
+        released(chunk, 0x8000);
+    }
+    let _ = unsafe { ravana_sys::vm::free(memory, 0, 0x8000) };
+}

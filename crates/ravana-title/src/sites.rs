@@ -1,8 +1,9 @@
-//! Where a known build keeps the state the input system reads, and where
-//! it draws its button prompts: offsets from the image's base, and the
-//! name hashes of the screens the input system looks up. The input sites
-//! are the game's own data, only read; the prompt sites are the few
-//! places Ravana changes, each checked byte for byte first.
+//! Where a known build keeps the state the input system reads, where it
+//! draws its button prompts and how it tells which of its inputs a prompt
+//! is for: offsets from the image's base, and the name hashes of the
+//! screens the input system looks up. The input sites are the game's own
+//! data, only read; the prompt sites are the few places Ravana changes,
+//! each checked byte for byte first.
 
 use crate::identity;
 
@@ -163,6 +164,70 @@ pub struct PromptSites {
     /// The "controls changed" flag: while it is 1 for a frame, the game
     /// rebuilds its prompts.
     pub controls_changed: usize,
+    /// Where the build tells which of its inputs a prompt is for.
+    pub named: NamedSites,
+}
+
+/// Where a known build tells which of its inputs a prompt is for, as
+/// offsets from the image's base: the call that reads a prompt's text
+/// token into its icons, the calls that give a widget the icon of an
+/// input, and the tables naming the inputs, each checked before use.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NamedSites {
+    /// The call, in the function drawing a prompt's icons from its text,
+    /// of the function that reads the text's token into the icons.
+    pub token: Branch,
+    /// The first bytes of that function.
+    pub token_start: &'static [u8],
+    /// The calls, one for each of a widget's two slots, of the function
+    /// giving the icon of the inputs a list of input-system keys names.
+    pub by_key: [Branch; 2],
+    /// The first bytes of that function.
+    pub by_key_start: &'static [u8],
+    /// The calls of the function giving the icon of the input a name's
+    /// hash names.
+    pub by_name: [Branch; 2],
+    /// The first bytes of that function.
+    pub by_name_start: &'static [u8],
+    /// The calls of the function giving the icon of the input of a number.
+    pub by_number: [Branch; 2],
+    /// The first bytes of that function.
+    pub by_number_start: &'static [u8],
+    /// The table of the hashes of the inputs' names, four bytes each, by
+    /// input number.
+    pub names: usize,
+    /// How many inputs that table holds.
+    pub inputs: usize,
+    /// The input system's key of each input, four bytes each by input
+    /// number: a halfword index and an owner byte.
+    pub keys: usize,
+}
+
+/// Inputs whose names' hashes the name table of a known build holds, by
+/// number: checked before the table is used.
+const NAMED_CHECKS: [(usize, &str); 4] = [
+    (48, "INPUT_SPRINT"),
+    (50, "INPUT_ENTER"),
+    (169, "INPUT_VEH_EXIT"),
+    (396, "INPUT_FRONTEND_ACCEPT"),
+];
+
+/// The hash the game names its inputs and screens by: one-at-a-time over
+/// the name in lower case.
+#[must_use]
+pub const fn name_hash(name: &str) -> u32 {
+    let bytes = name.as_bytes();
+    let mut value: u32 = 0;
+    let mut at = 0;
+    while at < bytes.len() {
+        value = value.wrapping_add(bytes[at].to_ascii_lowercase() as u32);
+        value = value.wrapping_add(value << 10);
+        value ^= value >> 6;
+        at += 1;
+    }
+    value = value.wrapping_add(value << 3);
+    value ^= value >> 11;
+    value.wrapping_add(value << 15)
 }
 
 /// The prompt sites of build 1.0.2.1.
@@ -216,6 +281,68 @@ const PROMPTS_1_0_2_1: PromptSites = PromptSites {
     },
     refresh_start: &[0xC6, 0x05, 0xCA, 0x84, 0x94, 0x08, 0x00, 0xC3],
     controls_changed: 0xAB7_B151,
+    named: NamedSites {
+        token: Branch {
+            site: 0x1BE_3E06,
+            bytes: [0xE8, 0xF5, 0x8A, 0xF8, 0x03],
+            target: 0x5B6_C900,
+        },
+        token_start: &[
+            0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x81,
+            0xEC, 0x48, 0x01, 0x00, 0x00,
+        ],
+        by_key: [
+            Branch {
+                site: 0x572_71D0,
+                bytes: [0xE8, 0xDB, 0xAA, 0xB4, 0xFC],
+                target: 0x227_1CB0,
+            },
+            Branch {
+                site: 0x572_71F8,
+                bytes: [0xE8, 0xB3, 0xAA, 0xB4, 0xFC],
+                target: 0x227_1CB0,
+            },
+        ],
+        by_key_start: &[
+            0x56, 0x57, 0x48, 0x81, 0xEC, 0xD8, 0x00, 0x00, 0x00, 0x8B, 0x79, 0x18, 0x48, 0x89,
+            0xCE,
+        ],
+        by_name: [
+            Branch {
+                site: 0x572_7205,
+                bytes: [0xE8, 0x06, 0xAB, 0xB4, 0xFC],
+                target: 0x227_1D10,
+            },
+            Branch {
+                site: 0x572_7232,
+                bytes: [0xE8, 0xD9, 0xAA, 0xB4, 0xFC],
+                target: 0x227_1D10,
+            },
+        ],
+        by_name_start: &[
+            0x56, 0x57, 0x48, 0x81, 0xEC, 0xD8, 0x00, 0x00, 0x00, 0x48, 0x8D, 0x7C, 0x24, 0x28,
+            0x89, 0xCE,
+        ],
+        by_number: [
+            Branch {
+                site: 0x572_721F,
+                bytes: [0xE8, 0x6C, 0xAB, 0xB4, 0xFC],
+                target: 0x227_1D90,
+            },
+            Branch {
+                site: 0x572_724C,
+                bytes: [0xE8, 0x3F, 0xAB, 0xB4, 0xFC],
+                target: 0x227_1D90,
+            },
+        ],
+        by_number_start: &[
+            0x56, 0x57, 0x48, 0x81, 0xEC, 0xD8, 0x00, 0x00, 0x00, 0x48, 0x8D, 0x7C, 0x24, 0x28,
+            0x89, 0xCE,
+        ],
+        names: 0x619_1240,
+        inputs: 858,
+        keys: 0xAB7_A320,
+    },
 };
 
 /// The prompt sites of the build whose executable hashes to `blake3`, any
@@ -272,6 +399,45 @@ impl PromptSites {
     }
 }
 
+impl NamedSites {
+    /// Every branch, the function it goes to and that function's first
+    /// bytes.
+    fn branches(&self) -> [(&Branch, &'static [u8]); 7] {
+        [
+            (&self.token, self.token_start),
+            (&self.by_key[0], self.by_key_start),
+            (&self.by_key[1], self.by_key_start),
+            (&self.by_name[0], self.by_name_start),
+            (&self.by_name[1], self.by_name_start),
+            (&self.by_number[0], self.by_number_start),
+            (&self.by_number[1], self.by_number_start),
+        ]
+    }
+
+    /// Checks every site of the image at `base` with `holds`, as
+    /// [`PromptSites::verify`] does, and the name table's known entries:
+    /// the first difference found, as its offset from the base, or `None`
+    /// when all are as expected.
+    pub fn verify(&self, base: usize, holds: impl Fn(usize, &[u8]) -> bool) -> Option<usize> {
+        for (branch, start) in self.branches() {
+            if branch.target != branch_target(branch) {
+                return Some(branch.site);
+            }
+            if !holds(base + branch.site, &branch.bytes) {
+                return Some(branch.site);
+            }
+            if !holds(base + branch.target, start) {
+                return Some(branch.target);
+            }
+        }
+        NAMED_CHECKS
+            .iter()
+            .map(|(number, name)| (self.names + 4 * number, name_hash(name)))
+            .find(|(offset, hash)| !holds(base + offset, &hash.to_le_bytes()))
+            .map(|(offset, _)| offset)
+    }
+}
+
 /// Where a branch's bytes lead, as an offset from the base.
 fn branch_target(branch: &Branch) -> usize {
     let [_, a, b, c, d] = branch.bytes;
@@ -291,7 +457,7 @@ pub fn input(blake3: &str) -> Option<&'static InputSites> {
 
 #[cfg(test)]
 mod tests {
-    use super::{PROMPTS_1_0_2_1, SCREENS, input, prompts};
+    use super::{PROMPTS_1_0_2_1, SCREENS, input, name_hash, prompts};
     use crate::identity::KNOWN_BUILDS;
 
     /// Every known build has its sites, and an unknown hash none.
@@ -322,23 +488,56 @@ mod tests {
     /// The screen hashes are the game's lowercase name hashes.
     #[test]
     fn screen_hashes() {
-        let hash = |name: &str| {
-            let mut value: u32 = 0;
-            for byte in name.to_ascii_lowercase().bytes() {
-                value = value.wrapping_add(u32::from(byte));
-                value = value.wrapping_add(value << 10);
-                value ^= value >> 6;
-            }
-            value = value.wrapping_add(value << 3);
-            value ^= value >> 11;
-            value.wrapping_add(value << 15)
-        };
-        assert_eq!(hash("hud_quick_select"), SCREENS.quick_select);
-        assert_eq!(hash("pause_menu"), SCREENS.pause_menu);
-        assert_eq!(hash("shop_menu"), SCREENS.shop_menu);
-        assert_eq!(hash("MAP"), SCREENS.map);
-        assert_eq!(hash("CELLPHONE"), SCREENS.cellphone);
-        assert_eq!(hash("HOME_MENU"), SCREENS.home_menu);
-        assert_eq!(hash("CREDITS"), SCREENS.credits);
+        assert_eq!(name_hash("hud_quick_select"), SCREENS.quick_select);
+        assert_eq!(name_hash("pause_menu"), SCREENS.pause_menu);
+        assert_eq!(name_hash("shop_menu"), SCREENS.shop_menu);
+        assert_eq!(name_hash("MAP"), SCREENS.map);
+        assert_eq!(name_hash("CELLPHONE"), SCREENS.cellphone);
+        assert_eq!(name_hash("HOME_MENU"), SCREENS.home_menu);
+        assert_eq!(name_hash("CREDITS"), SCREENS.credits);
+    }
+
+    /// Input names hash as the game's table holds them, case aside.
+    #[test]
+    fn input_name_hashes() {
+        assert_eq!(name_hash("INPUT_SPRINT"), 0x8FFC_75D6);
+        assert_eq!(name_hash("INPUT_ENTER"), 0xCEFD_9220);
+        assert_eq!(name_hash("input_enter"), name_hash("INPUT_ENTER"));
+        assert_eq!(name_hash("INPUT_VEH_EXIT"), 0xFEFA_B9B4);
+        assert_eq!(name_hash("INPUT_FRONTEND_ACCEPT"), 0xC7B5_340A);
+    }
+
+    /// The named sites' branches lead to their functions; a call, a
+    /// function or a name of the table that holds other bytes is named by
+    /// the check.
+    #[test]
+    fn named_sites_check() {
+        let base = 0x1_4000_0000;
+        let named = &PROMPTS_1_0_2_1.named;
+        assert_eq!(named.verify(base, |_, _| true), None);
+        let token = base + named.token.site;
+        assert_eq!(
+            named.verify(base, |address, _| address != token),
+            Some(named.token.site)
+        );
+        let target = base + named.by_number[1].target;
+        assert_eq!(
+            named.verify(base, |address, _| address != target),
+            Some(named.by_number[1].target)
+        );
+        let enter = base + named.names + 4 * 50;
+        assert_eq!(
+            named.verify(base, |address, bytes| address != enter
+                || bytes == 0xCEFD_9220_u32.to_le_bytes()),
+            None
+        );
+        assert_eq!(
+            named.verify(base, |address, _| address != enter),
+            Some(named.names + 4 * 50)
+        );
+        for branch in named.by_key.iter().chain(&named.by_name) {
+            assert_eq!(super::branch_target(branch), branch.target);
+        }
+        assert!(named.inputs > 396 && named.keys > named.names);
     }
 }

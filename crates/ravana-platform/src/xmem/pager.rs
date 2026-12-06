@@ -178,10 +178,12 @@ enum Count {
     LevelBlocks,
     /// Blocks for texture levels given back.
     GivenLevelBlocks,
+    /// Blocks for texture levels handed out past the capacity.
+    PastCapacity,
 }
 
 /// How many counts there are.
-const COUNTS: usize = 23;
+const COUNTS: usize = 24;
 
 /// The counts of the second.
 static SECOND: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
@@ -538,9 +540,10 @@ pub unsafe fn give_up_pages(map: *mut u8, ranges: &[(usize, usize)]) -> (u64, u6
 }
 
 /// In the place of the pager's `alloc_block(size)`: a block of the arena
-/// holding `size` bytes, its pages committed, at its address, or 0 when
-/// none is free; the pool's count is its caller's, as the pager's block
-/// leaves it.
+/// holding `size` bytes, its pages committed, at its address, past the
+/// arena's capacity too, or 0 when none is free or the system refused its
+/// commit, said, as the game makes its texture at what it gets; the
+/// pool's count is its caller's, as the pager's block leaves it.
 pub fn alloc_block(size: u64) -> usize {
     let Some(&title) = TITLE.get() else {
         return 0;
@@ -569,13 +572,17 @@ pub fn busy(address: usize, size: u64) -> bool {
     crate::dstorage::scheduler::writes(address, usize::try_from(size).unwrap_or(usize::MAX))
 }
 
-/// A block of `arena` for texture levels holding `size` bytes, or 0.
+/// A block of `arena` for texture levels holding `size` bytes, or 0, a
+/// refusal said with the arena's figures: the game makes a texture at
+/// address 0 next, which the device refuses.
 fn block_out(arena: &mut Arena, size: u64) -> usize {
-    let at = arena.block(round_page(size.max(1)), Side::Card);
-    if at.is_some() {
-        add(Count::LevelBlocks, 1);
-    }
-    at.unwrap_or(0)
+    let Some(at) = arena.level_block(round_page(size.max(1))) else {
+        let (held, resting) = arena.held();
+        tracing::warn!(target: "xmem", size, held_mib = held >> 20, capacity_mib = arena.capacity() >> 20, free_mib = (arena.free_pages() * arena::PAGE) >> 20, resting, "the arena has no block for texture levels; the game makes their texture at address 0");
+        return 0;
+    };
+    add(Count::LevelBlocks, 1);
+    at
 }
 
 /// Gives back to `arena` the block for texture levels at `address`, of
@@ -811,6 +818,7 @@ fn speak(_frames: u64, _long: bool) {
         trims = count(Count::Trims),
         level_blocks = count(Count::LevelBlocks),
         given_level_blocks = count(Count::GivenLevelBlocks),
+        level_blocks_past_capacity = count(Count::PastCapacity),
         refused_budget = count(Count::RefusedBudget),
         refused_maps = count(Count::RefusedMaps),
         refused_room = count(Count::RefusedRoom),

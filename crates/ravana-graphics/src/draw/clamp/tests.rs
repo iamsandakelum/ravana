@@ -611,15 +611,16 @@ fn runs_records_as_made() {
     }
 }
 
-/// `RAVANA_CLAMP_MADE` runs every kind as made with 1, only dispatches
-/// with `dispatches`, and none unset or with any other text.
+/// `RAVANA_CLAMP_MADE` runs every kind as made unset or with 1, only
+/// dispatches with `dispatches`, and none with `0` or any other text.
 #[test]
 fn reads_which_kinds_run_as_made() {
     let kinds = [DRAW, INDEXED, DISPATCH, MESH];
     let made = |switch: Option<&str>| kinds.map(|kind| made_by(switch, kind));
     assert_eq!(made(Some("1")), [true; 4]);
+    assert_eq!(made(None), [true; 4]);
     assert_eq!(made(Some("dispatches")), [false, false, true, false]);
-    for switch in [None, Some("0"), Some(""), Some("2"), Some("Dispatches")] {
+    for switch in [Some("0"), Some(""), Some("2"), Some("Dispatches")] {
         assert_eq!(made(switch), [false; 4], "{switch:?}");
     }
 }
