@@ -151,8 +151,13 @@ const CUT: u64 = 256;
 /// What a list keeps alive.
 type Kept = Arc<dyn std::any::Any + Send + Sync>;
 
-/// The name structure work is stamped under on the card's clock.
+/// The name structure work is stamped under on the card's clock: the
+/// bottom levels, the compactions and the copies.
 const STAMPED: &str = "ray-tracing structures";
+
+/// The name the top levels' work is stamped under on the card's clock:
+/// their instances made and their builds.
+const STAMPED_TOPS: &str = "ray-tracing top levels";
 
 /// The console's format of positions of three 32-bit floats.
 const FLOATS: u32 = 6;
@@ -333,9 +338,11 @@ static BOOK: Mutex<BTreeMap<u64, Structure>> = Mutex::new(BTreeMap::new());
 /// and whose positions were unpacked, structures ended as the title gave
 /// their memory back, compactions, the bytes compacted from and to,
 /// compactions asked of structures with no compacted size written, and
-/// compactions of Ravana's own with the bytes they took from and to, since
-/// the start.
-static COUNTS: [AtomicU64; 16] = [const { AtomicU64::new(0) }; 16];
+/// compactions of Ravana's own with the bytes they took from and to, the
+/// top levels built, updated, built over one alike and built for
+/// updates, with their instances, and the levels recorded, since the
+/// start.
+static COUNTS: [AtomicU64; 22] = [const { AtomicU64::new(0) }; 22];
 
 /// Where [`COUNTS`] counts builds.
 const BUILDS: usize = 0;
@@ -386,6 +393,27 @@ const OWN_FROM: usize = 14;
 
 /// Where it counts the bytes of the ranges compacted into on Ravana's own.
 const OWN_TO: usize = 15;
+
+/// Where it counts top levels built whole.
+const TOP_BUILDS: usize = 16;
+
+/// Where it counts top levels updated.
+const TOP_UPDATES: usize = 17;
+
+/// Where it counts top levels built whole over one standing at their
+/// address with as many instances and the same flags, which an update
+/// could have made had that one been built for updates.
+const TOP_ALIKE: usize = 18;
+
+/// Where it counts top levels built whole for updates.
+const TOP_UPDATABLE: usize = 19;
+
+/// Where it counts the instances of the top levels built and updated.
+const TOP_INSTANCES: usize = 20;
+
+/// Where it counts the levels recorded: one call's structures of one
+/// level, with the waits for every unordered access around them.
+const LEVELS: usize = 21;
 
 /// The blocks of structure memory the title was given, by address, with
 /// their bytes.
@@ -668,7 +696,12 @@ fn record_level(host: &Host, list: &mut HostList, jobs: &[&Job], rehydrate: bool
     let (Some(device), Some(newest)) = (crate::rays::dxr_1_1(), list.newest().cloned()) else {
         return;
     };
-    list.time_work(host, crate::output::card_times::Program::Own(STAMPED));
+    let tops = jobs
+        .first()
+        .is_some_and(|job| matches!(job.inputs, Ok(Inputs::Top(_))));
+    let stamped = if tops { STAMPED_TOPS } else { STAMPED };
+    list.time_work(host, crate::output::card_times::Program::Own(stamped));
+    COUNTS[LEVELS].fetch_add(1, Ordering::Relaxed);
     let mut ready: Vec<(&Job, Ready)> = Vec::new();
     for job in jobs {
         let made = job
@@ -723,6 +756,9 @@ fn record_level(host: &Host, list: &mut HostList, jobs: &[&Job], rehydrate: bool
     for one in placed {
         let kind = if one.from.is_some() { UPDATES } else { counted };
         COUNTS[kind].fetch_add(1, Ordering::Relaxed);
+        if one.top {
+            count_top(&one);
+        }
         list.keep_alive(Arc::clone(&one.range) as Kept);
         list.keep_alive(Arc::clone(&one.holds) as Kept);
         if let Some(from) = &one.from {
@@ -949,6 +985,11 @@ struct Placed {
     top: bool,
     /// The host build flags, the update flag left out.
     flags: u32,
+    /// A top level's instances, a bottom level's geometries.
+    count: u32,
+    /// Whether it is a top level built whole over one alike standing at
+    /// its address, as [`TOP_ALIKE`] counts.
+    alike: bool,
     /// What an update of it must find alike ([`Ready::shape`]).
     shape: u64,
     /// The bytes the title gave it.
@@ -1030,6 +1071,7 @@ fn placed(
     let standing = (!rehydrate && job.flags & UPDATE != 0)
         .then(|| updatable(job.source, top, flags, shape))
         .flatten();
+    let alike = top && standing.is_none() && over_alike(job.destination, flags, shape);
     let (range, from, scratch) = match standing {
         Some(source) => {
             inputs.Flags =
@@ -1061,6 +1103,8 @@ fn placed(
         destination: job.destination,
         top,
         flags,
+        count,
+        alike,
         shape,
         span: job.span,
         range,
@@ -1525,6 +1569,34 @@ fn updatable(source: u64, top: bool, flags: u32, shape: u64) -> Option<Arc<Range
         .map(|structure| Arc::clone(&structure.range))
 }
 
+/// Whether a top level of the host's `flags` and `shape`, built whole
+/// at title address `destination`, is built over one standing there
+/// alike: a top level of the same flags and shape, which an update could
+/// start from had it been built for updates.
+fn over_alike(destination: u64, flags: u32, shape: u64) -> bool {
+    BOOK.lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(&destination)
+        .is_some_and(|structure| {
+            structure.top && structure.flags == flags && structure.shape == shape
+        })
+}
+
+/// Counts the top level `one` among [`TOP_BUILDS`] or [`TOP_UPDATES`],
+/// [`TOP_ALIKE`], [`TOP_UPDATABLE`] and [`TOP_INSTANCES`].
+fn count_top(one: &Placed) {
+    let updated = one.from.is_some();
+    let kind = if updated { TOP_UPDATES } else { TOP_BUILDS };
+    COUNTS[kind].fetch_add(1, Ordering::Relaxed);
+    if one.alike {
+        COUNTS[TOP_ALIKE].fetch_add(1, Ordering::Relaxed);
+    }
+    if !updated && one.flags & ALLOW_UPDATE != 0 {
+        COUNTS[TOP_UPDATABLE].fetch_add(1, Ordering::Relaxed);
+    }
+    COUNTS[TOP_INSTANCES].fetch_add(u64::from(one.count), Ordering::Relaxed);
+}
+
 /// The range a structure of `len` bytes at title address `destination`
 /// lies in on `host`: the one standing there when it fits, else a new one;
 /// none, refused, when no room is left.
@@ -1785,6 +1857,37 @@ pub fn overlapping<T>(
     before.into_iter().chain(inside).collect()
 }
 
+/// The report's lines past the structures' own, of `counts` as
+/// [`COUNTS`] holds them: the levels recorded, each with its waits, with
+/// the top levels built whole, updated, built over one alike and built for
+/// updates and their instances; and what the builds were given, the
+/// geometries passing their count, those widened and the copies made.
+fn speak_levels_and_given(counts: &[u64; 22]) {
+    if counts[LEVELS] > 0 {
+        tracing::info!(
+            target: "d3d12",
+            levels = counts[LEVELS],
+            tops_built = counts[TOP_BUILDS],
+            tops_updated = counts[TOP_UPDATES],
+            tops_alike = counts[TOP_ALIKE],
+            tops_for_updates = counts[TOP_UPDATABLE],
+            top_instances = counts[TOP_INSTANCES],
+            "host structures' levels recorded since the start, each with its waits, and their top levels: built whole, updated, built whole over one alike, built whole for updates, and their instances"
+        );
+    }
+    let given = GIVEN.each_ref().map(|count| count.load(Ordering::Relaxed));
+    if given.iter().any(|&count| count > 0) {
+        tracing::info!(
+            target: "d3d12",
+            past = given[PAST],
+            widened = given[WIDENED],
+            indices_copied = given[COPIED_INDICES],
+            floats_copied = given[COPIED_FLOATS],
+            "what host builds were given since the start: geometries whose indices name a vertex past their count as the processor read them, those built with the vertices to the furthest, indices copied with triangles past the count made empty, and float positions copied with those not finite or past 1e10 made NaN"
+        );
+    }
+}
+
 /// Tells, on the meter's longer lines, the builds, updates, rehydrates and
 /// copies recorded since the start, the instances naming no host
 /// structure the card counted, the top levels whose instances the
@@ -1795,8 +1898,9 @@ pub fn overlapping<T>(
 /// size, the compactions of Ravana's own with their bytes, those not
 /// built by why, those in the book, the buffers they lie in, the
 /// scratch made and kept and the title's blocks of structure memory;
-/// then the card's sample of the addresses
-/// instances naming none named, sorted by why.
+/// then the levels recorded with the top levels' counts and what the
+/// builds were given ([`speak_levels_and_given`]); then the card's sample
+/// of the addresses instances naming none named, sorted by why.
 fn speak(_frames: u64, long: bool) {
     if !long {
         return;
@@ -1859,17 +1963,7 @@ fn speak(_frames: u64, long: bool) {
         title_blocks_mib = blocks_bytes >> 20,
         "ray-tracing structures built on the host since the start"
     );
-    let given = GIVEN.each_ref().map(|count| count.load(Ordering::Relaxed));
-    if given.iter().any(|&count| count > 0) {
-        tracing::info!(
-            target: "d3d12",
-            past = given[PAST],
-            widened = given[WIDENED],
-            indices_copied = given[COPIED_INDICES],
-            floats_copied = given[COPIED_FLOATS],
-            "what host builds were given since the start: geometries whose indices name a vertex past their count as the processor read them, those built with the vertices to the furthest, indices copied with triangles past the count made empty, and float positions copied with those not finite or past 1e10 made NaN"
-        );
-    }
+    speak_levels_and_given(&counts);
     let (whys, last) = nameless::figures();
     if whys.iter().any(|&count| count > 0) {
         tracing::info!(

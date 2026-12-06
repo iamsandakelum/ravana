@@ -20,9 +20,9 @@ use super::nameless::Why;
 use super::slabs::{Need, beyond, fitting, give_range, let_go, scratch_size, take_range};
 use super::{
     ALLOW_COMPACTION, ALLOW_UPDATE, BLOCKS, BOOK, BUILDS, COMPACTED, COPIED_FLOATS, COPIED_INDICES,
-    COUNTS, GIVEN, Inputs, Instances, Job, PAST, Refusal, Triangles, UNCOMPACTED, UNPACKED_INDICES,
-    UNPACKED_POSITIONS, UPDATE, UPDATES, at, block_made, bounded_transform, given_back,
-    overlapping, record_copy, record_jobs, shape_of,
+    COUNTS, GIVEN, Inputs, Instances, Job, PAST, Refusal, TOP_ALIKE, TOP_BUILDS, TOP_INSTANCES,
+    Triangles, UNCOMPACTED, UNPACKED_INDICES, UNPACKED_POSITIONS, UPDATE, UPDATES, at, block_made,
+    bounded_transform, given_back, overlapping, record_copy, record_jobs, shape_of,
 };
 use crate::list::host::HostList;
 use crate::memory::factory::{Kind, make};
@@ -296,7 +296,9 @@ fn sizes_on_the_card(host: &crate::host::Host, mut list: HostList, built: &[u64]
 /// the card once the list ran; an update in place keeps the bottom level's
 /// range, one asked of a structure of another shape is built whole, a copy
 /// clones it into another, and the card gives each a size within its range.
-/// A structure refused takes out what stood at its address.
+/// A structure refused takes out what stood at its address. The top level
+/// is counted with its instances, and counted again as built over one
+/// alike when built there again.
 #[test]
 fn structures_are_built_on_the_card() {
     let _turn = crate::tests::host::CARD
@@ -314,6 +316,9 @@ fn structures_are_built_on_the_card() {
     let (bottom, top, copied) = (0x7E00_0000_0000_u64, 0x7E00_0010_0000, 0x7E00_0020_0000);
     let (nameless, _) = super::instances::missed();
     let updates = COUNTS[UPDATES].load(Ordering::Relaxed);
+    let tops = COUNTS[TOP_BUILDS].load(Ordering::Relaxed);
+    let alike = COUNTS[TOP_ALIKE].load(Ordering::Relaxed);
+    let named = COUNTS[TOP_INSTANCES].load(Ordering::Relaxed);
     let instances = [instance(bottom), instance(0x7D00_0000)];
     let mut list = HostList::fresh(host).unwrap();
     let jobs = [
@@ -321,6 +326,9 @@ fn structures_are_built_on_the_card() {
         job(bottom, ALLOW_UPDATE, 0, Inputs::Bottom(vec![triangles])),
     ];
     record_jobs(host, &mut list, &jobs, false);
+    assert_eq!(COUNTS[TOP_BUILDS].load(Ordering::Relaxed), tops + 1);
+    assert_eq!(COUNTS[TOP_INSTANCES].load(Ordering::Relaxed), named + 2);
+    assert_eq!(COUNTS[TOP_ALIKE].load(Ordering::Relaxed), alike);
     let (bottom_gpu, bottom_top) = at(bottom).unwrap();
     assert!(!bottom_top && at(top).unwrap().1);
     {
@@ -375,6 +383,12 @@ fn structures_are_built_on_the_card() {
     };
     record_jobs(host, &mut list, &[refused], false);
     assert_eq!(at(copied), None);
+    record_jobs(host, &mut list, &[job(top, 0, 0, laid(&instances))], false);
+    assert_eq!(COUNTS[TOP_BUILDS].load(Ordering::Relaxed), tops + 2);
+    assert_eq!(COUNTS[TOP_ALIKE].load(Ordering::Relaxed), alike + 1);
+    assert!(list.close().is_ok());
+    assert!(host.run_now(&[list.command_list()]).is_ok());
+    list.recycle();
     assert_eq!(crate::removal::layer_messages(host.device()), None);
 }
 

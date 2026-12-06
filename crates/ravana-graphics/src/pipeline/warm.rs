@@ -29,7 +29,9 @@
 //! kept <book> <n> built|refused      one of the list made through the library
 //! library <added> <mib>              the library saved, with what it gained
 //! warm <pipelines>                   the book's pipelines, first of all
-//! key <n> <key>                      each one's key, when asked
+//! key <n> <key> [rays]               each one's key, when asked; rays when its
+//!                                    compute program resolves traced hits or is
+//!                                    listed for the lift
 //! host <n> <hash>                    a host pipeline's own hash, when asked
 //! host <n> refused <why>             the PC has no pipeline for it
 //! at <n>                             building it now
@@ -56,7 +58,7 @@ use std::time::{Duration, Instant};
 use ravana_core::switches::{Flag, Rule};
 
 use super::book::{self, Entry, ShaderIndex};
-use super::{host_build, library, shipped};
+use super::{host_build, left_out, library, shipped};
 
 /// Keeps what the process makes in the pipeline library and saves it at
 /// the end: `RAVANA_WARM_LIBRARY=1`.
@@ -178,15 +180,41 @@ fn say(out: &mut impl Write, line: std::fmt::Arguments<'_>) -> bool {
     writeln!(out, "{line}").and_then(|()| out.flush()).is_ok()
 }
 
-/// Tells `out` the key of each of `entries` by its number; false when
-/// whoever listens went away.
-fn tell_keys(entries: &[Entry], out: &mut impl Write) -> bool {
+/// Tells `out` the key of each of the entries of the book in `folder` by
+/// its number, with `rays` after it, where the game keeps host structures,
+/// for one whose compute program resolves traced rays' hits or is listed
+/// for the lift, which such a game makes as no other does, its container
+/// read through the `shaders` index; false when whoever listens went away.
+fn tell_keys(
+    (folder, entries, shaders): (&Path, &[Entry], &ShaderIndex),
+    out: &mut impl Write,
+) -> bool {
+    let mut file = crate::structures::wanted()
+        .then(|| std::fs::File::open(folder.join(book::SHADERS)).ok())
+        .flatten();
     for (number, entry) in entries.iter().enumerate() {
-        if writeln!(out, "key {number} {}", hex(&entry.key)).is_err() {
+        let rays = file.as_mut().is_some_and(|file| {
+            entry.stages.iter().any(|(stage, hash)| {
+                book::stage_name(*stage) == Some("compute")
+                    && book::container(file, shaders, hash)
+                        .is_some_and(|container| of_rays(&container, left_out::HIT_RESOLVE))
+            })
+        });
+        let mark = if rays { " rays" } else { "" };
+        if writeln!(out, "key {number} {}{mark}", hex(&entry.key)).is_err() {
             return false;
         }
     }
     out.flush().is_ok()
+}
+
+/// Whether the compute program of `container` makes another pipeline
+/// where host structures are kept: it resolves traced rays' hits, as
+/// `resolve` names that program, which is left out without them, or it is
+/// listed for the lift, its walks then host ray queries.
+fn of_rays(container: &[u8], resolve: left_out::Named) -> bool {
+    left_out::names(container, resolve)
+        || ravana_programs::lift::listed(ravana_programs::lift::key(container))
 }
 
 /// The physical memory the process holds now.
@@ -461,7 +489,10 @@ pub fn run(spec: &str) -> u32 {
         return UNHEARD;
     }
     let numbers = match request {
-        Request::Keys => return u32::from(!tell_keys(&entries, &mut stdout.lock())),
+        Request::Keys => {
+            let book = (folder.as_path(), entries.as_slice(), &shaders);
+            return u32::from(!tell_keys(book, &mut stdout.lock()));
+        }
         Request::Hosts(numbers) => {
             let book = (folder.as_path(), entries.as_slice(), &shaders);
             return u32::from(!tell_hosts(book, &numbers, &mut stdout.lock()));

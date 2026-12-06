@@ -37,6 +37,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use ravana_core::Config;
+use ravana_core::graphics::RayTracing;
 use ravana_core::panel::{Mark, Piece, Surface};
 use ravana_core::progress::{self, Ending, Line, Progress, Spec, Stage, Tone, Unit, Watch};
 use ravana_core::sheet::{Row, Sheet};
@@ -974,6 +975,8 @@ fn warm(config: &Config, game: &Prepared, options: Options, shows: Shows<'_>) ->
     let folder = config.cache_dir().join(BOOK_FOLDER);
     let gpu = ravana_d3d::Gpu::new().ok();
     let translator = crate::translation::fingerprint_on(gpu.as_ref());
+    let kept = structures_kept(config.graphics.ray_tracing, |name| std::env::var(name).ok());
+    let translator = with_structures(translator, kept);
     let fingerprint = fingerprint(
         game,
         &translator,
@@ -1043,6 +1046,7 @@ fn warm(config: &Config, game: &Prepared, options: Options, shows: Shows<'_>) ->
         options,
         shipped,
         asked,
+        structures: kept,
         places,
         quiet: None,
     };
@@ -1094,6 +1098,9 @@ struct Work<'a> {
     shipped: Vec<shipped::Plan>,
     /// The keys of the pipelines earlier play asked for, in hex.
     asked: HashSet<String>,
+    /// Whether the game it warms for keeps host structures, so its
+    /// book's ray programs are built with earlier play's.
+    structures: bool,
     /// Where its stages stand on its panel.
     places: Places,
     /// What a warm while the game plays shares with its workers; none for
@@ -1184,11 +1191,11 @@ impl Work<'_> {
             (None, &self.fingerprint, &self.marks),
             pending.len(),
         )?;
-        let keys = greet(&shared, total)?;
+        let (keys, rays) = greet(&shared, total)?;
         let shown = line_up(
             &shared,
             pending,
-            (&keys, None),
+            (&keys, None, self.structures.then_some(&rays)),
             (before, total),
             self.options.all,
         );
@@ -1320,13 +1327,13 @@ impl Work<'_> {
             (Some(plan.source.folder), &plan.fingerprint, &plan.marks),
             pending.len(),
         )?;
-        let keys = greet(&shared, total)?;
+        let (keys, _) = greet(&shared, total)?;
         let tiers = book_entries(&plan.folder.join(BOOK_PIPELINES))
             .map(|entries| play_tiers(&entries, &self.asked));
         let shown = line_up(
             &shared,
             pending,
-            (&keys, tiers.as_deref()),
+            (&keys, tiers.as_deref(), None),
             (before, total),
             true,
         );
@@ -1351,20 +1358,32 @@ impl Work<'_> {
     }
 }
 
+/// A book's records' keys, by record, play's tiers of each when given, and the
+/// records that count as earlier play's besides, when given.
+type Keyed<'a> = (
+    &'a [Option<String>],
+    Option<&'a [u8]>,
+    Option<&'a HashSet<usize>>,
+);
+
 /// Puts `pending` in the queue of `shared` in the order earlier play and
 /// earlier warms say, or play's `tiers` of each record when given, the slow
 /// ones each in a run of its own; the book's records have the keys in
-/// `keys`. The count the panel shows, as
+/// `keys`, and the records of `rays`, when given, count as earlier
+/// play's. The count the panel shows, as
 /// [`scope`] gives it, `before` of `total` built before, every record when
 /// `all` is asked.
 fn line_up(
     shared: &Shared<'_>,
     pending: Vec<usize>,
-    (keys, tiers): (&[Option<String>], Option<&[u8]>),
+    (keys, tiers, rays): Keyed<'_>,
     (before, total): (u64, usize),
     all: bool,
 ) -> u64 {
-    let earlier = Order::read(shared.folder);
+    let mut earlier = Order::read(shared.folder);
+    if let Some(rays) = rays {
+        with_rays(&mut earlier.asked, rays, keys);
+    }
     let _ = shared.keys.set(keys.to_vec());
     let (mut order, asked) = earlier.sorted(pending, keys, tiers);
     let shown = scope(&mut order, asked, (before, total), all, shared);
@@ -1602,6 +1621,33 @@ fn book_bytes(folder: &Path) -> u64 {
         .iter()
         .map(|name| std::fs::metadata(folder.join(name)).map_or(0, |meta| meta.len()))
         .sum()
+}
+
+/// Whether the game a warm builds for keeps host structures, so lifts the
+/// listed programs' walks and keeps the hit resolves: ray tracing asked
+/// on the card's hardware, by `RAVANA_RAY_TRACING` where Ravana's own
+/// environment, as `variable` reads it, sets it, else by the settings'
+/// `configured`, or `RAVANA_HOST_STRUCTURES=1` with ray tracing not off,
+/// as the game's own rule takes them.
+fn structures_kept(configured: RayTracing, variable: impl Fn(&str) -> Option<String>) -> bool {
+    let asked = variable("RAVANA_RAY_TRACING")
+        .and_then(|text| text.parse::<RayTracing>().ok())
+        .unwrap_or(configured);
+    let host = variable("RAVANA_HOST_STRUCTURES").as_deref() == Some("1");
+    asked == RayTracing::Hardware || host && asked != RayTracing::Off
+}
+
+/// The `translator`'s fingerprint as a warm's marks take it: with host
+/// structures `kept`, marked so, since the lifted programs and the hit
+/// resolves make other pipelines, so each mode keeps marks of its own and
+/// the first start in a mode builds its early pipelines before play;
+/// without, as it is, so the marks kept before stand.
+fn with_structures(translator: String, kept: bool) -> String {
+    if kept {
+        translator + "\nhost structures"
+    } else {
+        translator
+    }
 }
 
 /// What the marks of records built on `card` for `game` hold for: the
@@ -1968,7 +2014,7 @@ fn start_request(
 /// # Errors
 ///
 /// Returns an error when the image does not answer as a pipeline builder.
-fn greet(shared: &Shared<'_>, total: usize) -> Result<Vec<Option<String>>> {
+fn greet(shared: &Shared<'_>, total: usize) -> Result<(Vec<Option<String>>, HashSet<usize>)> {
     let mut child = start(shared, &[])?;
     let stdout = child
         .stdout
@@ -1998,25 +2044,45 @@ fn greet(shared: &Shared<'_>, total: usize) -> Result<Vec<Option<String>>> {
     };
     match counted {
         Some(_) if status.is_some_and(|status| status.success()) => {
-            let mut keys = vec![None; total];
-            for line in told.unwrap_or_default().lines() {
-                let mut words = line.split(' ');
-                if let (Some("key"), Some(Ok(record)), Some(key)) = (
-                    words.next(),
-                    words.next().map(str::parse::<usize>),
-                    words.next(),
-                ) && let Some(slot) = keys.get_mut(record)
-                {
-                    *slot = Some(key.to_owned());
-                }
-            }
-            Ok(keys)
+            Ok(keys_of(&told.unwrap_or_default(), total))
         }
         _ => bail!(
             "the game image did not answer as a pipeline builder; its runtime may be older than \
              this launcher"
         ),
     }
+}
+
+/// The keys a builder `told`, by record, of the `total` counted here, and
+/// the records it marked as its ray programs: lines of `key <n> <key>`,
+/// with `rays` after for those, records past `total` left out.
+fn keys_of(told: &str, total: usize) -> (Vec<Option<String>>, HashSet<usize>) {
+    let mut keys = vec![None; total];
+    let mut rays = HashSet::new();
+    for line in told.lines() {
+        let mut words = line.split(' ');
+        if let (Some("key"), Some(Ok(record)), Some(key)) = (
+            words.next(),
+            words.next().map(str::parse::<usize>),
+            words.next(),
+        ) && let Some(slot) = keys.get_mut(record)
+        {
+            *slot = Some(key.to_owned());
+            if words.next() == Some("rays") {
+                rays.insert(record);
+            }
+        }
+    }
+    (keys, rays)
+}
+
+/// Adds to `asked`, the keys earlier play asked for, those of the records
+/// of `rays` as `keys` gives them, so they are built with earlier play's.
+fn with_rays(asked: &mut HashSet<String>, rays: &HashSet<usize>, keys: &[Option<String>]) {
+    asked.extend(
+        rays.iter()
+            .filter_map(|&record| keys.get(record).cloned().flatten()),
+    );
 }
 
 /// How a process ended.
@@ -2334,10 +2400,59 @@ pub(crate) mod tests {
     use super::{
         BOOK_EARLY, BOOK_PIPELINES, BOOK_SAMPLERS, BOOK_SHADERS, CHUNK, Face, Order, Outcome,
         Places, SLOW_FILE, Slot, Tally, book_bytes, book_entries, book_keys, book_records,
-        book_source, crashed, fits, nothing_sheet, play_tiers, runs, samplers_source, shipped,
-        slow_of, stages, tally_rows, time_left, warm_environment,
+        book_source, crashed, fits, keys_of, nothing_sheet, play_tiers, runs, samplers_source,
+        shipped, slow_of, stages, structures_kept, tally_rows, time_left, warm_environment,
+        with_rays, with_structures,
     };
     use crate::guard::WIDEST;
+
+    /// The game a warm builds for keeps host structures with ray tracing on
+    /// the card's hardware, Ravana's own environment asking over the
+    /// settings, or with `RAVANA_HOST_STRUCTURES=1` and ray tracing not
+    /// off; its marks are then kept under a fingerprint of their own, so
+    /// the first start in that mode builds its pipelines before play, and
+    /// without, under the fingerprint they had.
+    #[test]
+    fn marks_are_kept_per_ray_tracing_mode() {
+        use ravana_core::graphics::RayTracing;
+
+        let none = |_: &str| None;
+        assert!(structures_kept(RayTracing::Hardware, none));
+        assert!(!structures_kept(RayTracing::Off, none));
+        assert!(!structures_kept(RayTracing::Software, none));
+        let asked = |text: &'static str| {
+            move |name: &str| (name == "RAVANA_RAY_TRACING").then(|| text.to_owned())
+        };
+        assert!(structures_kept(RayTracing::Off, asked("hardware")));
+        assert!(!structures_kept(RayTracing::Hardware, asked("off")));
+        assert!(structures_kept(RayTracing::Hardware, asked("wrong")));
+        let host = |name: &str| (name == "RAVANA_HOST_STRUCTURES").then(|| String::from("1"));
+        assert!(structures_kept(RayTracing::Software, host));
+        assert!(!structures_kept(RayTracing::Off, host));
+        let translator = String::from("build card switches");
+        assert_eq!(with_structures(translator.clone(), false), translator);
+        assert_ne!(with_structures(translator.clone(), true), translator);
+    }
+
+    /// A builder's keys are read by record with the ray programs it marks,
+    /// records past the count left out, and where host structures are
+    /// kept the ray programs' keys join earlier play's.
+    #[test]
+    fn ray_programs_join_earlier_play() {
+        let told = "warm 3\nkey 0 aa\nkey 1 bb rays\nkey 2 cc\nkey 5 ff rays\nother";
+        let (keys, rays) = keys_of(told, 3);
+        assert_eq!(
+            keys,
+            [Some("aa"), Some("bb"), Some("cc")].map(|key| key.map(str::to_owned))
+        );
+        assert_eq!(rays, HashSet::from([1]));
+        let mut asked = HashSet::from([String::from("aa")]);
+        with_rays(&mut asked, &rays, &keys);
+        assert_eq!(
+            asked,
+            HashSet::from([String::from("aa"), String::from("bb")])
+        );
+    }
 
     /// Case 77 of spec 15, the environment's part: a warm's process takes
     /// the `[graphics]` settings' variables as the game does, ray tracing
