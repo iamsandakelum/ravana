@@ -143,6 +143,13 @@ pub const JITTER_CANCELLED: u32 = 1 << 2;
 /// The flag of depth that is 1 near and 0 far.
 pub const INVERTED_DEPTH: u32 = 1 << 3;
 
+/// The flag of a far plane at infinity.
+pub const INFINITE_DEPTH: u32 = 1 << 4;
+
+/// The value Streamline's constants give motion vectors that are not
+/// valid: the largest float, the header's own.
+pub const INVALID_MOTION: f32 = f32::MAX;
+
 /// The flag of an exposure the upscaler works out itself.
 pub const OWN_EXPOSURE: u32 = 1 << 5;
 
@@ -252,16 +259,22 @@ impl View {
 
     /// The frame's constants: the camera stands at the origin looking
     /// down +z with the projection the field of view, aspect and depth
-    /// range make, and its motion lies in the motion vectors, so the
-    /// matrices between frames stay the identity; the planes as the game
-    /// names them; `jitter_by` and `motion_by` multiply each side.
+    /// range make, the far plane at infinity where the game's flags say
+    /// so, and its motion lies in the motion vectors, so the matrices
+    /// between frames stay the identity; the planes as the game names
+    /// them; `jitter_by` and `motion_by` multiply each side.
     #[expect(
         clippy::cast_precision_loss,
         reason = "a side of a texture is exact in a float"
     )]
     pub fn constants(&self, jitter_by: [f32; 2], motion_by: [f32; 2]) -> abi::Constants {
         let aspect = self.render[0].max(1) as f32 / self.render[1].max(1) as f32;
-        let lens = Lens::of(self.near, self.far, self.fov_y, aspect, self.inverted());
+        let far = if self.flags & INFINITE_DEPTH == 0 {
+            self.far
+        } else {
+            f32::INFINITY
+        };
+        let lens = Lens::of(self.near, far, self.fov_y, aspect, self.inverted());
         abi::Constants {
             head: abi::Head::of(abi::KIND_CONSTANTS, 2),
             matrices: [
@@ -277,7 +290,7 @@ impl View {
                 [0.0; 2],
             ],
             axes: [[0.0; 3], [0.0, 1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]],
-            planes: [self.near, self.far, self.fov_y, aspect, 0.0],
+            planes: [self.near, self.far, self.fov_y, aspect, INVALID_MOTION],
             switches: [
                 abi::flag(self.inverted()),
                 abi::YES,

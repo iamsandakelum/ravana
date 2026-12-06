@@ -580,3 +580,85 @@ fn packs_the_sizes_the_panels_read() {
     assert_eq!(super::record::unpacked(wide), Some(([0xFFFF, 1], [2, 3])));
     assert_eq!(super::record::unpacked(0), None);
 }
+
+/// A present tags the frame without the interface wherever it has one; the
+/// game's interface with it only where no panel of Ravana's shows, as the
+/// two must make the picture, and the interface is then put back over
+/// generated frames; without it, the panels' layer while they show.
+#[test]
+fn a_present_tags_what_makes_its_picture() {
+    use super::generation::{InterfaceTag, Parts};
+    let cases = [
+        ((true, true, false), true, InterfaceTag::Game, true),
+        ((true, true, true), true, InterfaceTag::Untagged, false),
+        ((true, false, false), true, InterfaceTag::Untagged, false),
+        ((true, false, true), true, InterfaceTag::Untagged, false),
+        ((false, true, false), false, InterfaceTag::Untagged, false),
+        ((false, false, true), false, InterfaceTag::Panels, false),
+        ((false, true, true), false, InterfaceTag::Panels, false),
+        ((false, false, false), false, InterfaceTag::Untagged, false),
+    ];
+    for ((hudless, interface, panels), tagged, laid, recompose) in cases {
+        let parts = Parts::of(hudless, interface, panels);
+        assert_eq!(
+            (parts.hudless, parts.interface, parts.recompose()),
+            (tagged, laid, recompose),
+            "{hudless} {interface} {panels}"
+        );
+    }
+}
+
+/// The history starts again at a present where the upscaling says so,
+/// where upscalings between were never presented, and where generation
+/// switches on; an upscaling no present took passes its reset on to the
+/// one taking its place, one presented does not.
+#[test]
+fn history_starts_again_where_frames_were_lost() {
+    use super::generation::{carried_reset, starts_again};
+    assert!(!starts_again(6, 5, true, false));
+    assert!(starts_again(6, 5, true, true));
+    assert!(
+        starts_again(7, 5, true, false),
+        "upscaling 6 never presented"
+    );
+    assert!(starts_again(6, 5, false, false), "generation switches on");
+    assert!(carried_reset(6, 5, true));
+    assert!(!carried_reset(5, 5, true), "presented already");
+    assert!(!carried_reset(6, 5, false));
+    assert_eq!(
+        super::generation::shown_each(),
+        1,
+        "one frame while it does not run"
+    );
+}
+
+/// The constants mark motion vectors that are not valid with the largest
+/// float, as Streamline's header has it, and a far plane at infinity where
+/// the game's flags say so makes the lens of an endless depth range.
+#[test]
+fn constants_mark_invalid_motion_and_endless_depth() {
+    let camera = View {
+        render: [1485, 835],
+        output: [2560, 1440],
+        near: 0.15,
+        far: 10_000.0,
+        flags: plan::INVERTED_DEPTH | plan::INFINITE_DEPTH,
+        ..view(0)
+    };
+    let constants = camera.constants([1.0; 2], [1.0; 2]);
+    assert_eq!(constants.planes[4], f32::MAX);
+    assert_eq!(
+        constants.planes[1], 10_000.0,
+        "the far plane as the game names it"
+    );
+    let endless = Lens::of(0.15, f32::INFINITY, camera.fov_y, 1485.0 / 835.0, true).unwrap();
+    assert_eq!(constants.matrices[0], endless.matrix());
+    let bounded = View {
+        flags: plan::INVERTED_DEPTH,
+        ..camera
+    };
+    assert_ne!(
+        bounded.constants([1.0; 2], [1.0; 2]).matrices[0],
+        endless.matrix()
+    );
+}
