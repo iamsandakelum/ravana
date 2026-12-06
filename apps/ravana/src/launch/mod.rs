@@ -198,10 +198,10 @@ impl Screen {
     }
 
     /// Writes `changes`, made already to the settings shown, to the file,
-    /// which is then the settings file read once it is on the disk; on
-    /// failure the settings go back to `before` and the news says why.
-    /// Without a file Ravana may write, they last for this start and the
-    /// news says so.
+    /// which is then the settings file read once it is on the disk, the
+    /// game's own settings it would hold checked first; on failure the
+    /// settings go back to `before` and the news says why. Without a file
+    /// Ravana may write, they last for this start and the news says so.
     fn write(&mut self, changes: &[Change], before: Config) {
         if changes.is_empty() {
             return;
@@ -220,7 +220,10 @@ impl Screen {
             ));
             return;
         };
-        match settings::save(file, changes, self.config.game_dir.as_deref()) {
+        let game_dir = self.config.game_dir.as_deref();
+        match settings::save_checked(file, changes, game_dir, |game| {
+            ravana_title::hooks::check_settings(game)
+        }) {
             Ok(()) => {
                 if file.is_file() {
                     self.config.source.get_or_insert_with(|| file.clone());
