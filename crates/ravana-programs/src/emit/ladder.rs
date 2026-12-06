@@ -72,7 +72,7 @@ const SCENE_KERNELS: [[u8; 16]; 10] = [
 /// as blocks aligned to the screen; so the ladder widens each as it was
 /// built, its skips kept, before any other rung, whatever its switch
 /// says but `never`.
-pub(crate) const WHOLE_WAVE: [[u8; 16]; 10] = [
+pub(crate) const WHOLE_WAVE: [[u8; 16]; 13] = [
     digest(b"dd607f0436e0f39e27c6adf6fe0cbf34"),
     digest(b"919fa8da66a6eee03bbca04385f0fc36"),
     digest(b"92328756091f4dd762494dc07e8d80ac"),
@@ -83,6 +83,9 @@ pub(crate) const WHOLE_WAVE: [[u8; 16]; 10] = [
     digest(b"489fa6032f235d7fa7a24ae56321ed52"),
     digest(b"0fc5f6c655904e0863975f9e388090d7"),
     digest(b"ee48bcb1aac85b7a51a61c237a4e104b"),
+    digest(b"aaae5257e0f784e51f3fb8c73439f192"),
+    digest(b"cba79ed7e1b4e5273fa4895a502cef0a"),
+    digest(b"89a7c0c9801f34103ade39dfec004736"),
 ];
 
 /// The digest of the scene kernel in groups of 128 threads the ladder
