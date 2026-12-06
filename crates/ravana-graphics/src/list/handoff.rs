@@ -300,6 +300,7 @@ impl Run {
         }
         crate::memory::uploaded::send(host);
         crate::memory::feed::send(host);
+        crate::resource::events::placing::drain_in_shadow();
         let LeadIns {
             leads,
             mut lists,
