@@ -171,8 +171,8 @@ static TARGETS_SETTLE: Number = Number::new("RAVANA_CARD_ROOM_FOR_TARGETS_SETTLE
 /// `RAVANA_ROOM_REAL`, on unless 0.
 static ROOM_REAL: Flag = Flag::new("RAVANA_ROOM_REAL", Rule::OnUnlessZero);
 
-/// Whether a texture the title shows is never held back for room, as the
-/// reference never refuses one: with no room on the card or in the PC's
+/// Whether a texture the title shows is never held back for room: with no
+/// room on the card or in the PC's
 /// memory its copy is made from the levels that fit 256 KiB and grows once
 /// there is room, the room kept for buffer copies and render targets left
 /// to them, so a texture with no room outside it is made small rather than
@@ -858,7 +858,10 @@ const TELL_EVERY_MS: u64 = 5_000;
 /// process's memory goes: its working set, its private bytes and its peak;
 /// the accounts and whether the PC is short; and the copies: textures on
 /// the card and in the PC's memory, those waiting for room, buffer copies,
-/// windows, card sides, exact copies and the exact copies' pool.
+/// windows, card sides, exact copies and the exact copies' pool; with the
+/// texture pool's blocks on the card and their bytes no texture holds, the
+/// card-level textures cut from them, and the copies on the card made
+/// apart from them, so its parts sum to the card's use.
 fn tell(now: u64, short: bool) {
     let last = TOLD.load(Ordering::Relaxed);
     if now < last + TELL_EVERY_MS
@@ -876,8 +879,11 @@ fn tell(now: u64, short: bool) {
     let exact = crate::memory::exact::totals();
     let pooled = crate::memory::exact::pooled();
     let (sides, window_sides, _, _) = crate::memory::card::totals();
+    let blocks = super::pool::card_blocks();
+    let blocks_bytes: u64 = blocks.iter().map(|pool| pool.0).sum();
+    let blocks_free: u64 = blocks.iter().map(|pool| pool.2 + pool.3).sum();
     let mib = |bytes: u64| bytes >> 20;
-    tracing::info!(target: "d3d12", working_set_mib = mib(process.working_set), private_mib = mib(process.private), peak_set_mib = mib(process.peak_working_set), card_mib = mib(card.0), card_line_mib = mib(card.1), kept_for_buffers_mib = mib(ROOM_KEPT[0].load(Ordering::Relaxed)), kept_for_targets_mib = mib(ROOM_KEPT[1].load(Ordering::Relaxed)), filled_mib = mib(textures.filled), written_mib = mib(textures.written), pc_mib = mib(pc.0), pc_line_mib = mib(pc.1), short, card_textures = textures.card.0, card_textures_mib = mib(textures.card.1), pc_textures = textures.pc.0, pc_textures_mib = mib(textures.pc.1), over_line_textures = textures.over_line, registry_textures = registry.0, registry_textures_mib = mib(registry.1), buffer_copies = buffers[0].0, buffer_copies_mib = mib(buffers[0].1), windows = buffers[1].0, windows_mib = mib(buffers[1].1), card_sides_mib = mib(sides + window_sides), exact_copies = exact.0, exact_mib = mib(exact.1), exact_pool_mib = mib(pooled.2), "where memory goes");
+    tracing::info!(target: "d3d12", working_set_mib = mib(process.working_set), private_mib = mib(process.private), peak_set_mib = mib(process.peak_working_set), card_mib = mib(card.0), card_line_mib = mib(card.1), kept_for_buffers_mib = mib(ROOM_KEPT[0].load(Ordering::Relaxed)), kept_for_targets_mib = mib(ROOM_KEPT[1].load(Ordering::Relaxed)), filled_mib = mib(textures.filled), written_mib = mib(textures.written), pc_mib = mib(pc.0), pc_line_mib = mib(pc.1), short, card_textures = textures.card.0, card_textures_mib = mib(textures.card.1), pc_textures = textures.pc.0, pc_textures_mib = mib(textures.pc.1), over_line_textures = textures.over_line, registry_textures = registry.0, registry_textures_mib = mib(registry.1), buffer_copies = buffers[0].0, buffer_copies_mib = mib(buffers[0].1), windows = buffers[1].0, windows_mib = mib(buffers[1].1), card_sides_mib = mib(sides + window_sides), exact_copies = exact.0, exact_mib = mib(exact.1), exact_pool_mib = mib(pooled.2), blocks_mib = mib(blocks_bytes), blocks_free_mib = mib(blocks_free), card_levels_mib = mib(textures.card_levels.1), apart_textures_mib = mib(textures.apart.1), "where memory goes");
 }
 
 /// Sweeps the copies as a submission starts, at most once a second: the

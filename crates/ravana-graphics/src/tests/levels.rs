@@ -646,6 +646,95 @@ fn shown_textures_leave_the_buffers_room() {
     drop(title);
 }
 
+/// On the card, the card's account counts the texture pool's blocks, not
+/// the copies cut from them: a pooled copy takes from it nothing but the
+/// bytes of any block made for it, a copy made apart its own bytes; the
+/// totals tell the copies made apart and the card-level textures.
+#[test]
+fn card_account_counts_blocks() {
+    use crate::resource::copies::{card_levels, totals};
+    use crate::resource::room::{accounts, read};
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    ravana_sys::probe::install();
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let gib = 1_u64 << 30;
+    read((gib, 100 * gib), (0, 0), false);
+    let (pooled_title, pooled) = placed(&texture(256, 256, 9, 28, 9, 0));
+    let (copy, _) = unsafe { copy_of(pooled.expose_provenance(), Ask::Make) }.unwrap();
+    let grew = accounts()[0].0 - gib;
+    assert!(crate::resource::pool::pooled(copy.texture()));
+    assert_eq!(grew % (64 << 20), 0);
+    let before = totals();
+    let (apart_title, apart) = placed(&texture(256, 256, 1, 28, 9, RENDER_TARGET));
+    let in_use = accounts()[0].0;
+    let (written, _) = unsafe { copy_of(apart.expose_provenance(), Ask::Make) }.unwrap();
+    assert_eq!(accounts()[0].0 - in_use, written.bytes());
+    assert_eq!(totals().apart.0, before.apart.0 + 1);
+    let level = card_levels(host, &texture(256, 256, 9, 28, 9, 0), 2).unwrap();
+    assert_eq!(totals().card_levels.0, before.card_levels.0 + 1);
+    read((0, 0), (0, 0), false);
+    drop((copy, written, level));
+    release(pooled);
+    release(apart);
+    drop((pooled_title, apart_title));
+}
+
+/// On the card, with blocks given back past the card's line: a block only
+/// an idle copy holds comes back, its copy let go so its texture is made
+/// again at its next use, while a copy a slot shows is never let go and its
+/// block stays.
+#[test]
+fn idle_blocks_come_back_past_the_line() {
+    use crate::resource::pool::{FRESH_TESTED, GIVE_BACK_TESTED, given_back, sweep};
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    ravana_sys::probe::install();
+    let views = view_heap(4);
+    let Some(card) = (unsafe { heap_of(views.expose_provenance()) }) else {
+        release(views);
+        return;
+    };
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let description = texture(256, 256, 9, 28, 9, 0);
+    let (idle_title, idle) = placed(&description);
+    let (shown_title, shown) = placed(&description);
+    let state = unsafe { Object::<DescriptorHeap>::state(views) };
+    let heap: &DescriptorHeap = state;
+    let from_first: [u32; 10] = [28, 4, 0x1688, 0, 0, u32::MAX, 0, 0, 0, 0];
+    let null = std::ptr::null_mut();
+    unsafe { shader_resource(null, shown, &raw const from_first, state.handle(0).unwrap()) };
+    FRESH_TESTED.store(true, Ordering::Relaxed);
+    let (copy, _) = unsafe { copy_of(idle.expose_provenance(), Ask::Make) }.unwrap();
+    rebuild_slot(host, &card, heap, 0, true);
+    FRESH_TESTED.store(false, Ordering::Relaxed);
+    drop(copy);
+    let (copy, _) = unsafe { copy_of(shown.expose_provenance(), Ask::Peek) }.unwrap();
+    let shown_copy = Arc::downgrade(&copy);
+    drop(copy);
+    let before = given_back();
+    GIVE_BACK_TESTED.store(true, Ordering::Relaxed);
+    let gib = 1_u64 << 30;
+    sweep(Some((100 * gib, 7 * gib)), false);
+    GIVE_BACK_TESTED.store(false, Ordering::Relaxed);
+    assert!(unsafe { copy_of(idle.expose_provenance(), Ask::Peek) }.is_none());
+    let after = given_back();
+    assert!(after.0 > before.0 && after.1 > before.1);
+    let kept = shown_copy.upgrade().unwrap();
+    assert_eq!(card.holding(|copy| Arc::ptr_eq(copy, &kept)), [0]);
+    drop((kept, card));
+    release(idle);
+    release(shown);
+    release(views);
+    drop((idle_title, shown_title));
+}
+
 /// On the card, spec 07 3.5 as the spec keeps what the card wrote: a copy
 /// holding the levels from the third that the card wrote is not grown for
 /// a view from the first level, as the copy made in its place would be
