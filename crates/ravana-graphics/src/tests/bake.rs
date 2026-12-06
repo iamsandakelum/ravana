@@ -518,3 +518,30 @@ fn bake_bases_read_neutral_when_missing() {
     );
     assert!(shown[1].iter().all(|&byte| byte == 0));
 }
+
+/// A bake's source that reads as nothing takes the neutral blank when it is
+/// a base, or, with data maps asked grey, a BC7 unorm texture its material
+/// names; other sources, and data maps without the switch, take the bake's
+/// blank.
+#[test]
+fn data_maps_read_neutral_where_asked() {
+    use crate::resource::copies::{bake_blank_of, blank_of};
+    use crate::resource::sources::{DATA_GREY_TESTED, blank_for, note_base, note_material};
+    use std::sync::atomic::Ordering;
+    let (map, other, base) = (
+        0x7A10_0000_0000_u64,
+        0x7A10_0001_0000_u64,
+        0x7A10_0002_0000_u64,
+    );
+    note_material(map);
+    note_material(base);
+    note_base(base);
+    assert_ne!(blank_of(98), bake_blank_of(98));
+    assert_eq!(blank_for(map, 98), bake_blank_of(98));
+    DATA_GREY_TESTED.store(true, Ordering::Relaxed);
+    assert_eq!(blank_for(map, 98), blank_of(98));
+    assert_eq!(blank_for(map, 71), bake_blank_of(71));
+    assert_eq!(blank_for(other, 98), bake_blank_of(98));
+    assert_eq!(blank_for(base, 71), blank_of(71));
+    DATA_GREY_TESTED.store(false, Ordering::Relaxed);
+}

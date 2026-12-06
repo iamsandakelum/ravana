@@ -536,15 +536,16 @@ fn tell_missing_views(heap: &DescriptorHeap, slots: &[u32]) {
     }
 }
 
-/// The words at 0x20 and 0x40 of each constant buffer of the bake draw
-/// `ahead`'s last stage that names decoration records: the slots of the
-/// base textures it starts its targets from.
-fn base_words(ahead: &Ahead<'_>) -> Vec<u32> {
+/// The words of each constant buffer of the bake draw `ahead`'s last stage
+/// that names decoration records, the material's own: all of them, and
+/// those at 0x20 and 0x40, the slots of the base textures it starts its
+/// targets from.
+fn material_words(ahead: &Ahead<'_>) -> (Vec<u32>, Vec<u32>) {
     let roots = &ahead.state.graphics;
     let Some(stage) = ahead.pipeline.stages.last() else {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     };
-    let mut bases = Vec::new();
+    let (mut words, mut bases) = (Vec::new(), Vec::new());
     for binding in stage
         .translation
         .resources
@@ -564,15 +565,17 @@ fn base_words(ahead: &Ahead<'_>) -> Vec<u32> {
             let read = words_at(address, u64::from(size));
             if record_range(&read).is_some() {
                 bases.extend([0x20, 0x40].iter().filter_map(|&at| read.get(at).copied()));
+                words.extend(read);
             }
         }
     }
-    bases
+    (words, bases)
 }
 
-/// Notes the textures of the bake draw `ahead`'s `sources` that are its base
-/// textures, as [`base_words`] names them, so one that reads as nothing
-/// takes the neutral blank rather than black.
+/// Notes the textures of the bake draw `ahead`'s `sources` that its
+/// material's constants name, and those that are its base textures, as
+/// [`material_words`] names them, so a base, or a data map where asked,
+/// that reads as nothing takes the neutral blank rather than black.
 fn note_bases(ahead: &Ahead<'_>, sources: &[u32]) {
     if ahead.view_heap == 0 {
         return;
@@ -582,15 +585,16 @@ fn note_bases(ahead: &Ahead<'_>, sources: &[u32]) {
             ahead.view_heap,
         ))
     };
-    for slot in base_words(ahead)
-        .into_iter()
-        .filter(|slot| sources.contains(slot))
-    {
+    let (words, bases) = material_words(ahead);
+    for slot in sources.iter().copied().filter(|slot| words.contains(slot)) {
         let Some(texture) = texture_in(heap, slot) else {
             continue;
         };
         if let Some((address, _)) = unsafe { copies::held_span(texture) } {
-            crate::resource::sources::note_base(address as u64);
+            crate::resource::sources::note_material(address as u64);
+            if bases.contains(&slot) {
+                crate::resource::sources::note_base(address as u64);
+            }
         }
     }
 }

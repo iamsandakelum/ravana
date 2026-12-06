@@ -130,6 +130,67 @@ static BASE_TEXTURES: LazyLock<Mutex<HashSet<u64>>> = LazyLock::new(|| Mutex::ne
 /// them.
 const MOST_BASES: usize = 4_096;
 
+/// Whether a bake's data map, a source in BC7 unorm the material's own
+/// constants name rather than its decoration records, takes the neutral
+/// blank when it reads as nothing, a middling roughness rather than none:
+/// `RAVANA_BAKE_DATA_GREY`, only when set to 1.
+static DATA_GREY: ravana_core::switches::Flag = ravana_core::switches::Flag::new(
+    "RAVANA_BAKE_DATA_GREY",
+    ravana_core::switches::Rule::OnlyIfOne,
+);
+
+/// Whether a test has data maps take the neutral blank whatever the switch
+/// says.
+#[cfg(test)]
+pub(crate) static DATA_GREY_TESTED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// The title addresses of the textures the material constants of bakes
+/// name, their data maps and bases among them.
+static MATERIAL_TEXTURES: LazyLock<Mutex<HashSet<u64>>> =
+    LazyLock::new(|| Mutex::new(HashSet::new()));
+
+/// The host format of a data map: BC7 unorm.
+const DATA_MAP: u32 = 98;
+
+/// Notes the texture whose memory starts at `address` as one the material
+/// constants of a bake name.
+pub fn note_material(address: u64) {
+    let mut material = MATERIAL_TEXTURES
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    if material.len() >= MOST_BASES {
+        material.clear();
+    }
+    material.insert(address);
+}
+
+/// The blank a bake's source of host format `format` whose memory starts at
+/// `address` reads when nothing of its memory is there: the neutral blank
+/// for a base, and with `RAVANA_BAKE_DATA_GREY` for a data map the
+/// material's constants name; else the bake's own, zeros but for a flat
+/// normal, as decoration layers keep.
+pub fn blank_for(address: u64, format: u32) -> &'static [u8] {
+    let data_grey = {
+        #[cfg(test)]
+        let tested = DATA_GREY_TESTED.load(Ordering::Relaxed);
+        #[cfg(not(test))]
+        let tested = false;
+        tested || DATA_GREY.on()
+    };
+    let data = format == DATA_MAP
+        && data_grey
+        && MATERIAL_TEXTURES
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains(&address);
+    if data || is_base(address) {
+        super::copies::blank_of(format)
+    } else {
+        super::copies::bake_blank_of(format)
+    }
+}
+
 /// Notes the texture whose memory starts at `address` as one a bake starts
 /// its targets from.
 pub fn note_base(address: u64) {
