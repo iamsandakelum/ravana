@@ -1184,6 +1184,99 @@ pub fn sweep(card: Option<(u64, u64)>, short: bool) {
     give_back(card);
 }
 
+/// What one card pool's blocks hold, for the ledger of allocations.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Held {
+    /// The live blocks.
+    pub blocks: u64,
+    /// Blocks by the share of their bytes pieces hold: under a tenth, a
+    /// quarter, a half, three quarters, and the rest.
+    pub filled: [u64; 5],
+    /// The largest free range of any block, and the largest free ranges
+    /// of all summed.
+    pub largest: (u64, u64),
+    /// Blocks holding a piece of a copy in use, of levels only the card
+    /// holds, only pieces of idle copies, and pieces nothing counted holds.
+    pub kinds: [u64; 4],
+    /// The bytes of the pieces idle copies, copies in use and levels hold,
+    /// and those nothing counted holds.
+    pub bytes: [u64; 4],
+}
+
+/// The share bounds of [`Held::filled`], in hundredths.
+const FILLED_BOUNDS: [u64; 4] = [10, 25, 50, 75];
+
+/// What the card's own pool's blocks and those of textures placed on
+/// 4 KiB hold, each a [`Held`], with the textures holding their pieces
+/// `holders`; and the bytes of levels only the card holds in each pool's
+/// blocks and elsewhere.
+pub fn held_by(
+    holders: &[(Arc<super::copies::PcTexture>, super::copies::Holder)],
+) -> ([Held; 2], [u64; 3]) {
+    use super::copies::Holder;
+    let mut owned: HashMap<(usize, usize), [u64; 3]> = HashMap::new();
+    let mut levels = [0_u64; 3];
+    for (copy, holder) in holders {
+        let found = piece_of(copy.texture());
+        if *holder == Holder::CardLevels {
+            let at = found.as_ref().map_or(2, |&(pool, _)| pool);
+            levels[at] += copy.bytes();
+        }
+        let Some((pool, piece)) = found else {
+            continue;
+        };
+        let column = match holder {
+            Holder::IdleCopy => 0,
+            Holder::BusyCopy => 1,
+            Holder::CardLevels => 2,
+        };
+        owned.entry((pool, piece.block)).or_default()[column] += piece.len;
+    }
+    let pools = [&CARD, &SMALL_POOL];
+    let held = std::array::from_fn(|index| {
+        let pool = lock(pools[index]);
+        let size = pool.block_size();
+        let by_block: HashMap<usize, u64> = pool.held_by_block().into_iter().collect();
+        let mut held = Held::default();
+        for (at, block) in pool.blocks.iter().enumerate() {
+            let Some(block) = block else {
+                continue;
+            };
+            held.blocks += 1;
+            let bytes = by_block.get(&at).copied().unwrap_or(0);
+            let share = bytes.saturating_mul(100) / size.max(1);
+            let bin = FILLED_BOUNDS
+                .iter()
+                .position(|&bound| share < bound)
+                .unwrap_or(FILLED_BOUNDS.len());
+            held.filled[bin] += 1;
+            let largest = block.free.free.values().copied().max().unwrap_or(0);
+            held.largest.0 = held.largest.0.max(largest);
+            held.largest.1 += largest;
+            let [idle, busy, level] = owned.get(&(index, at)).copied().unwrap_or_default();
+            let counted = idle + busy + level;
+            held.bytes[0] += idle;
+            held.bytes[1] += busy;
+            held.bytes[2] += level;
+            held.bytes[3] += bytes.saturating_sub(counted);
+            let kind = if busy > 0 {
+                0
+            } else if level > 0 {
+                1
+            } else if idle > 0 && idle >= bytes {
+                2
+            } else if bytes > counted {
+                3
+            } else {
+                continue;
+            };
+            held.kinds[kind] += 1;
+        }
+        held
+    });
+    (held, levels)
+}
+
 /// The empty blocks the card's pool and the PC's keep, by the card's use
 /// and budget when read, whether the PC is `short` of memory, whether its
 /// commit is `critical` and whether the card's blocks are packed: the

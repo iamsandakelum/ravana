@@ -758,6 +758,46 @@ pub fn totals() -> Totals {
     totals
 }
 
+/// What holds a texture's memory, for the ledger of allocations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Holder {
+    /// A copy the idle sweep would find idle.
+    IdleCopy,
+    /// A copy in use, or one the card writes.
+    BusyCopy,
+    /// Levels only the card holds, a token's.
+    CardLevels,
+}
+
+/// Every live texture on the card that may hold a piece of the pool's
+/// blocks, with what holds it: the copies, idle as the idle sweep finds
+/// them when last asked for at or before `before` milliseconds and frame
+/// `frame`, then the card-level textures; for the ledger of allocations.
+pub fn holders(before: u64, frame: u64) -> Vec<(Arc<PcTexture>, Holder)> {
+    let mut found: Vec<(Arc<PcTexture>, Holder)> = idle(before, frame)
+        .into_iter()
+        .map(|(_, copy)| (copy, Holder::IdleCopy))
+        .collect();
+    let idle: std::collections::HashSet<u64> = found.iter().map(|(copy, _)| copy.serial).collect();
+    let live = LIVE.lock().unwrap_or_else(PoisonError::into_inner);
+    found.extend(
+        live.iter()
+            .filter_map(|(_, copy)| copy.upgrade())
+            .filter(|copy| !copy.in_pc && !idle.contains(&copy.serial))
+            .map(|copy| (copy, Holder::BusyCopy)),
+    );
+    drop(live);
+    let levels = CARD_LEVELS.lock().unwrap_or_else(PoisonError::into_inner);
+    found.extend(
+        levels
+            .iter()
+            .filter_map(Weak::upgrade)
+            .filter(|copy| !copy.in_pc)
+            .map(|copy| (copy, Holder::CardLevels)),
+    );
+    found
+}
+
 /// The live copies of game-filled textures nothing the card wrote is in,
 /// last asked for at or before `before` milliseconds and frame `frame`,
 /// with their title textures' addresses; the copies that went are
@@ -1587,6 +1627,7 @@ fn through_of(host: &Host, texture: &ID3D12Resource) -> Option<Buffer> {
 /// alone, made in that state on the card, resident, its mapping waited
 /// for and named; none when the card refuses it, warned of with the
 /// card's error and the run ended for a lost device.
+#[track_caller]
 fn twin_of(host: &Host, description: &ResourceDescription, format: u32) -> Option<Arc<PcTexture>> {
     let shape = D3D12_RESOURCE_DESC {
         Dimension: D3D12_RESOURCE_DIMENSION(description.dimension.cast_signed()),
@@ -1644,6 +1685,7 @@ fn twin_of(host: &Host, description: &ResourceDescription, format: u32) -> Optio
     let bytes =
         unsafe { device.GetResourceAllocationInfo(0, std::slice::from_ref(&shape)) }.SizeInBytes;
     super::room::count_card(bytes);
+    crate::memory::ledger::hold(&texture, "twin of a depth texture", true, bytes);
     let made = TWINS.fetch_add(1, Ordering::Relaxed) + 1;
     if made.is_power_of_two() {
         tracing::info!(target: "d3d12", made, "colour twins of depth textures made");
@@ -1945,6 +1987,7 @@ fn heap_for(in_pc: bool) -> D3D12_HEAP_PROPERTIES {
 /// it there, else in the card's own memory, made resident and mapped
 /// before it is named. None, warned of with the host's error, when the
 /// host refuses, and the run ended when it refused for a lost device.
+#[track_caller]
 fn make_texture(
     host: &Host,
     description: &ResourceDescription,
@@ -2024,6 +2067,12 @@ fn make_texture(
     } else {
         super::room::count_card(bytes);
     }
+    crate::memory::ledger::hold(
+        &texture,
+        apart_kind(flags, description.samples, laid.is_some()),
+        !in_pc,
+        bytes,
+    );
     let resident = texture.cast::<ID3D12Pageable>().is_ok_and(|pageable| {
         residency::make_resident(device, &pageable, residency::Maker::Texture).is_ok()
     });
@@ -2038,6 +2087,26 @@ fn make_texture(
         bytes,
         in_pc,
     })
+}
+
+/// What a texture made apart from the pool's blocks is, as the ledger of
+/// allocations tells it, by the first of its host `flags` for depth, a
+/// target or unordered access, its `samples`, a barrier layout it is made
+/// in when `laid`, and else a game-filled texture the pool did not take.
+const fn apart_kind(flags: u32, samples: u32, laid: bool) -> &'static str {
+    if flags & DEPTH_STENCIL != 0 {
+        "texture apart, depth"
+    } else if flags & RENDER_TARGET != 0 {
+        "texture apart, target"
+    } else if flags & UNORDERED != 0 {
+        "texture apart, unordered"
+    } else if samples > 1 {
+        "texture apart, samples"
+    } else if laid {
+        "texture apart, laid"
+    } else {
+        "texture apart, filled"
+    }
 }
 
 /// Makes on `device` a committed texture of `shape` in the card's memory,
