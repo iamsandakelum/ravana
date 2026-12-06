@@ -616,6 +616,52 @@ fn idle_windows_go() {
     drop(memory);
 }
 
+/// On the card, eight threads asking at once for a window not made yet all
+/// get the one copy, made by one of them while the others waited for it
+/// alone, and the table holds it.
+#[test]
+fn a_window_asked_for_at_once_is_made_once() {
+    use crate::memory::table::{find, has_window, sweep_windows};
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    ravana_sys::probe::install();
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let size = 4 << 20;
+    let placement = ravana_sys::vm::Placement {
+        lowest: 0x1F_0000_0000,
+        highest: (1 << 37) - 1,
+        alignment: 4 << 20,
+        top_down: false,
+    };
+    let Ok(memory) = ravana_sys::vm::allocate(None, size, 0x20_3000, 0x04, placement) else {
+        return;
+    };
+    let address = u64::try_from(memory).unwrap() + 0x1000;
+    assert!(!has_window(address));
+    let copies: Vec<std::sync::Arc<crate::memory::copy::Copy>> = std::thread::scope(|scope| {
+        let asking: Vec<_> = (0..8)
+            .map(|_| scope.spawn(|| find(host, address, 64)))
+            .collect();
+        asking
+            .into_iter()
+            .filter_map(|ask| ask.join().ok().flatten())
+            .collect()
+    });
+    assert_eq!(copies.len(), 8);
+    assert!(
+        copies
+            .windows(2)
+            .all(|pair| std::sync::Arc::ptr_eq(&pair[0], &pair[1]))
+    );
+    assert!(has_window(address));
+    drop(copies);
+    sweep_windows(crate::resource::room::now_ms() + 1_000_000, 1_000, 1_000);
+    let _ = unsafe { ravana_sys::vm::free(memory, 0, 0x8000) };
+}
+
 /// On the card, spec 01 3.18 at the clock's start: a window last asked
 /// for at the clock's first millisecond has not stood idle ten seconds
 /// while the clock reads less, so a sweep then lets it stay, and one at
