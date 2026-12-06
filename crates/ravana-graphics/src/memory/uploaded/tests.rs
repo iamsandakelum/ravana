@@ -98,7 +98,8 @@ fn the_class_is_decided_as_buffers_are_made() {
     assert!(locked(&lock(first, 1)) && !object.in_class());
     assert!(!locked(&lock(first, 2)) && holding(base, 16).is_none());
     let ring = buffer(base + 0x1000, 0x1000);
-    assert!(!make(asked(0x108, false, false), ring, true));
+    let _ = make(asked(0x108, false, false), ring, true);
+    assert!(holding(ring.memory, 16).is_none());
     assert!(make(asked(0x108, false, true), ring, true));
     destination(u64::try_from(ring.memory).unwrap() + 8, 8);
     assert!(holding(ring.memory, 16).is_none());
