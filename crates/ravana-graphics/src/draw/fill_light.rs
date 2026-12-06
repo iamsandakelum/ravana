@@ -365,8 +365,9 @@ impl Settings {
     }
 
     /// These settings where host structures are `built`: no light for dark
-    /// areas, none for reflections and no haze ceiling, as the game's own
-    /// traced light then finds what the fill light makes up for.
+    /// areas, no floor of it, none for reflections and no haze ceiling, as
+    /// the game's own traced light then finds what the fill light makes up
+    /// for.
     #[must_use]
     pub fn under(self, built: bool) -> Self {
         if !built {
@@ -376,6 +377,7 @@ impl Settings {
             amount: Amount::Off,
             reflected: None,
             haze: 0.0,
+            floor: 0.0,
             ..self
         }
     }
@@ -384,16 +386,6 @@ impl Settings {
     /// a floor of it, or light for reflections.
     pub fn asked(&self) -> bool {
         self.amount != Amount::Off || self.reflected.is_some() || self.floor > 0.0
-    }
-
-    /// The settings with the floor kept only while the title's structures
-    /// are not built on the host, `structures` saying whether they are.
-    #[must_use]
-    pub const fn with_structures(self, structures: bool) -> Self {
-        Self {
-            floor: if structures { 0.0 } else { self.floor },
-            ..self
-        }
     }
 
     /// Whether the fill light follows reflection rays of `layer`: the
@@ -513,7 +505,7 @@ pub(crate) fn after_dispatch(
     let Some(program) = first_stage.shader.fill_light else {
         return;
     };
-    let settings = &settings().with_structures(crate::structures::on());
+    let settings = settings();
     if (indirect && program != Program::Reflections) || !settings.asked() || builder_runs() {
         return;
     }

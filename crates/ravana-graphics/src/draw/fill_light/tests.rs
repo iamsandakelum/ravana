@@ -236,10 +236,10 @@ fn plans_the_floor() {
         plan(Program::Haze, &under_estimate, false),
         Err(Left::Early)
     );
-    let built = floor_only.with_structures(true);
+    let built = floor_only.under(true);
     assert!(built.floor.abs() < 1e-6);
     assert!(!built.asked());
-    assert!((floor_only.with_structures(false).floor - 0.2).abs() < 1e-6);
+    assert!((floor_only.under(false).floor - 0.2).abs() < 1e-6);
 }
 
 /// A reflections' dispatch is of the layer its first root constants'
@@ -504,8 +504,9 @@ fn own_light_only_is_one_bounce() {
 }
 
 /// With host structures built the fill light gives no light to dark areas,
-/// none to reflections and no haze ceiling, whatever its switches ask, and
-/// follows none of the four programs; without them, all as asked.
+/// no floor, none to reflections and no haze ceiling, whatever its
+/// switches ask, and follows none of the four programs; without them, all
+/// as asked.
 #[test]
 fn host_structures_keep_the_fill_light_off() {
     let asked = Settings {
@@ -516,12 +517,14 @@ fn host_structures_keep_the_fill_light_off() {
         }),
         haze: 1.5,
         creases: [1.0, 0.6],
+        floor: 0.2,
         own_only: false,
         alpha_too: true,
     };
     let built = asked.under(true);
     assert_eq!(built.amount, Amount::Off);
     assert_eq!(built.reflected, None);
+    assert!(built.floor.abs() < 1e-6);
     assert!(!built.asked());
     assert_eq!((built.haze, built.creases), (0.0, [1.0, 0.6]));
     for program in Program::ALL {
