@@ -22,7 +22,9 @@ use ravana_core::sheet::{self, Fact, Row, Sheet};
 use ravana_sys::clock::Local;
 
 use super::logs::{Count, Log};
-use super::model::{self, Choice, NOT_YET, Row as Setting, Shown};
+use ravana_core::choices::{self, Choice, NOT_YET, Shown};
+
+use super::model::{self, Row as Item};
 use super::plan::{self, Plan, Step, Topic};
 use super::saves::{self, Backup};
 use super::{Action, Build, Opening, Page, Screen};
@@ -649,8 +651,8 @@ fn note(shown: &Shown, room: usize, tone: Tone) -> Vec<Piece> {
 /// right after it. A chosen setting's value sits between marks that say
 /// the arrows change it; a chosen download's is bold, as Enter acts on it
 /// and the arrows do not; what this build cannot honour yet is quiet.
-fn setting_row(row: Setting, chosen: bool, shown: &Shown, width: usize) -> Row {
-    let get = matches!(row, Setting::Get(_));
+fn setting_row(row: Item, chosen: bool, shown: &Shown, width: usize) -> Row {
+    let get = matches!(row, Item::Get(_));
     let (name_tone, value_tone, value) = match (chosen, row.honoured(), get) {
         (true, true, false) => (Tone::Bold, Tone::Accent, format!("< {} >", shown.value)),
         (true, true, true) => (Tone::Bold, Tone::Bold, format!("  {}", shown.value)),
@@ -778,9 +780,8 @@ fn settings_view(screen: &Screen, left: usize, right: usize) -> View {
     let here = screen.here();
     let mut list = Vec::new();
     let mut chosen = 0;
-    for (index, &row) in Setting::ALL.iter().enumerate() {
-        if matches!(row, Setting::Get(_)) && !list.iter().any(|entry| matches!(entry, Entry::Rule))
-        {
+    for (index, &row) in Item::ALL.iter().enumerate() {
+        if matches!(row, Item::Get(_)) && !list.iter().any(|entry| matches!(entry, Entry::Rule)) {
             list.push(Entry::Rule);
         }
         if index == screen.row {
@@ -794,10 +795,10 @@ fn settings_view(screen: &Screen, left: usize, right: usize) -> View {
             left,
         )));
     }
-    let row = Setting::ALL
+    let row = Item::ALL
         .get(screen.row)
         .copied()
-        .unwrap_or(Setting::Upscaling);
+        .unwrap_or(Item::Setting(choices::Setting::Upscaling));
     View {
         words: "ready to play",
         context: context(screen),
@@ -807,10 +808,7 @@ fn settings_view(screen: &Screen, left: usize, right: usize) -> View {
         chosen,
         pane: settings_pane(screen, row, right),
         about: about_of(screen, row.about().to_owned()),
-        abouts: Setting::ALL
-            .iter()
-            .map(|row| row.about().to_owned())
-            .collect(),
+        abouts: Item::ALL.iter().map(|row| row.about().to_owned()).collect(),
         keys: keys(screen),
         topic: Topic::of(row),
     }
@@ -820,12 +818,12 @@ fn settings_view(screen: &Screen, left: usize, right: usize) -> View {
 /// what it is by default, not in this build yet, or for a download the
 /// release; every choice with what it comes to; and what Enter does. A
 /// download that is here says where it is kept and what uses it.
-fn settings_pane(screen: &Screen, row: Setting, width: usize) -> Pane {
+fn settings_pane(screen: &Screen, row: Item, width: usize) -> Pane {
     let here = screen.here();
     let detail = match row {
-        Setting::Get(extra) => extra.release(),
+        Item::Get(extra) => extra.release(),
         _ if !row.honoured() => NOT_YET.to_owned(),
-        _ => model::default_words(row, &screen.config, here).unwrap_or_default(),
+        Item::Setting(_) => model::default_words(row, &screen.config, here).unwrap_or_default(),
     };
     let heading = Row::line(vec![piece(Tone::Bold, row.label())], &detail);
     let listed = model::choices(row, &screen.config, here);
@@ -839,7 +837,7 @@ fn settings_pane(screen: &Screen, row: Setting, width: usize) -> Pane {
         .iter()
         .map(|choice| choice_row(choice, column, width))
         .collect();
-    if let Setting::Get(extra) = row
+    if let Item::Get(extra) = row
         && screen.kept.contains(&extra)
     {
         choices.extend(text_rows(
@@ -1087,8 +1085,8 @@ fn keys(screen: &Screen) -> Row {
                 key("R", "reset", true),
             ]
             .concat(),
-            match Setting::ALL.get(screen.row) {
-                Some(Setting::Get(_)) => "arrows choose",
+            match Item::ALL.get(screen.row) {
+                Some(Item::Get(_)) => "arrows choose",
                 _ => "arrows choose and change",
             },
         ),
@@ -1499,7 +1497,7 @@ mod tests {
     use crate::get::Extra;
     use crate::guard::widths;
     use crate::launch::logs::{Count, Log, Logs};
-    use crate::launch::model::Row as Setting;
+    use crate::launch::model::Row as Item;
     use crate::launch::saves::{AUTOMATIC, Backup, Places, Save, Shelf};
     use crate::launch::tests::screen;
     use crate::launch::{Build, Page, Screen};
@@ -1705,9 +1703,9 @@ mod tests {
     /// `screen` with DLSS fetched and the row that fetches FSR chosen.
     fn fetching(mut screen: Screen) -> Screen {
         screen.kept = vec![Extra::Dlss];
-        screen.row = Setting::ALL
+        screen.row = Item::ALL
             .iter()
-            .position(|row| *row == Setting::Get(Extra::Fsr))
+            .position(|row| *row == Item::Get(Extra::Fsr))
             .unwrap();
         screen
     }
@@ -1868,9 +1866,9 @@ mod tests {
     #[test]
     fn never_cuts() {
         let mut screen = designed();
-        for row in 0..Setting::ALL.len() {
+        for row in 0..Item::ALL.len() {
             screen.row = row;
-            let setting = Setting::ALL[row];
+            let setting = Item::ALL[row];
             let shown = crate::launch::model::shown(setting, &screen.config, screen.here());
             let words: Vec<&str> = setting
                 .about()
@@ -1935,9 +1933,9 @@ mod tests {
         for extra in Extra::ALL {
             let mut chosen = designed();
             chosen.kept = Vec::new();
-            chosen.row = Setting::ALL
+            chosen.row = Item::ALL
                 .iter()
-                .position(|row| *row == Setting::Get(extra))
+                .position(|row| *row == Item::Get(extra))
                 .unwrap();
             aligned(&chosen);
         }

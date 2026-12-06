@@ -12,13 +12,13 @@ use std::str::FromStr;
 use serde::Deserialize;
 
 /// The fewest gigabytes [`VramLimit::Gigabytes`] takes.
-pub const VRAM_LIMIT_LEAST: u32 = 6;
+pub(crate) const VRAM_LIMIT_LEAST: u32 = 6;
 
 /// The most gigabytes [`VramLimit::Gigabytes`] takes.
-pub const VRAM_LIMIT_MOST: u32 = 24;
+pub(crate) const VRAM_LIMIT_MOST: u32 = 24;
 
 /// The most of the indirect-light estimate [`Graphics::dark_areas`] takes.
-pub const DARK_AREAS_MOST: f32 = 4.0;
+pub(crate) const DARK_AREAS_MOST: f32 = 4.0;
 
 /// The share of the indirect-light estimate dark areas get when
 /// [`Graphics::dark_areas`] is not set.
@@ -35,7 +35,7 @@ pub enum VramLimit {
     /// What Windows reports for the card.
     #[default]
     Auto,
-    /// This many gigabytes, from [`VRAM_LIMIT_LEAST`] to [`VRAM_LIMIT_MOST`],
+    /// This many gigabytes, from `VRAM_LIMIT_LEAST` to `VRAM_LIMIT_MOST`,
     /// or less when Windows grants less.
     Gigabytes(u32),
 }
@@ -151,7 +151,7 @@ impl TextureDetail {
 
     /// Whether textures wait for room on the card with this setting, on a
     /// card with `card_bytes` of memory of its own.
-    pub const fn on_demand(self, card_bytes: u64) -> bool {
+    pub(crate) const fn on_demand(self, card_bytes: u64) -> bool {
         match self {
             Self::Auto => card_bytes < ALL_DETAIL_FROM,
             Self::All => false,
@@ -616,7 +616,7 @@ pub struct Graphics {
     #[serde(default)]
     pub texture_detail: TextureDetail,
     /// How much of the estimate of indirect light dark areas get, from 0
-    /// (the game's own light alone) to [`DARK_AREAS_MOST`]; `None` keeps
+    /// (the game's own light alone) to `DARK_AREAS_MOST`; `None` keeps
     /// Ravana's default.
     #[serde(default, deserialize_with = "dark_share")]
     pub dark_areas: Option<f32>,
