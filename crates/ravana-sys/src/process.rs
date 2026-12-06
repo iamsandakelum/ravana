@@ -1,7 +1,8 @@
 //! Settings of the whole process: its priority class, whether Windows may
 //! slow it down, and how fine its timers are; groups of the processes it
-//! starts, which end with it; what a process has read and written; and
-//! pipes handed down to the processes it starts.
+//! starts, which end with it; what a process has read and written; pipes
+//! handed down to the processes it starts; and a thread's static storage
+//! block of an image.
 
 use std::fs::File;
 use std::os::windows::io::{AsRawHandle as _, BorrowedHandle, FromRawHandle as _, OwnedHandle};
@@ -182,6 +183,18 @@ pub fn io_of(process: BorrowedHandle<'_>) -> Option<Io> {
     })
 }
 
+/// What this process has read and written so far; `None` when Windows
+/// does not say.
+pub fn own_io() -> Option<Io> {
+    let mut counters = IO_COUNTERS::default();
+    let process = unsafe { GetCurrentProcess() };
+    unsafe { GetProcessIoCounters(process, &raw mut counters) }.ok()?;
+    Some(Io {
+        read: counters.ReadTransferCount,
+        written: counters.WriteTransferCount,
+    })
+}
+
 /// A copy of `handle` that the processes started from now on inherit,
 /// under the same number in them.
 ///
@@ -216,12 +229,42 @@ pub fn inherited_pipe(value: usize) -> Option<File> {
     Some(unsafe { File::from_raw_handle(raw) })
 }
 
+/// The calling thread's static storage block of the image whose storage
+/// index is `index`: its thread's table of static storage, the thread
+/// block's pointer at +0x58, at that index; 0 where the thread has none.
+pub fn static_storage(index: u32) -> usize {
+    let table: usize;
+    unsafe {
+        std::arch::asm!("mov {}, gs:[0x58]", out(reg) table, options(nostack, readonly, preserves_flags));
+    }
+    if table == 0 {
+        return 0;
+    }
+    let mut block = [0_u8; 8];
+    let at = table.saturating_add(8 * usize::try_from(index).unwrap_or(usize::MAX));
+    if !crate::safe::read(at, &mut block) {
+        return 0;
+    }
+    usize::from_le_bytes(block)
+}
+
 #[cfg(test)]
 mod tests {
     use std::io::{Read as _, Write as _};
     use std::os::windows::io::{AsHandle as _, AsRawHandle as _};
 
-    use super::{inheritable, inherited_pipe, io_of};
+    use super::{inheritable, inherited_pipe, io_of, own_io};
+
+    /// This process's reads are counted, and grow with a file read.
+    #[test]
+    fn counts_its_own_reads() {
+        let before = own_io().unwrap();
+        let mut file = std::fs::File::open(std::env::current_exe().unwrap()).unwrap();
+        let mut bytes = vec![0_u8; 4096];
+        file.read_exact(&mut bytes).unwrap();
+        let after = own_io().unwrap();
+        assert!(after.read >= before.read + 4096);
+    }
 
     /// The test program holds its own code, and nothing holds address 16.
     #[test]

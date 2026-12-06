@@ -29,6 +29,7 @@ mod change;
 mod detile;
 mod drain;
 mod kept;
+mod line;
 mod ops;
 mod record;
 mod views;
@@ -37,10 +38,13 @@ use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
 
+use ravana_core::switches::{Flag, Rule};
+
 pub use buffers::{Destination, Hold};
 pub use detile::{Image, Levels, Shape, Staging, shape, shifted};
 pub use drain::{Drained, RESTING, send, send_from, settle};
 pub use kept::Figures;
+pub use line::speak;
 pub use ops::{Op, Showing, ahead_of_readers};
 pub use record::{Content, Kind, Range};
 pub use views::moved_view;
@@ -50,6 +54,14 @@ use detile::{Detile, Detiled, Read};
 use kept::Store;
 use ops::Queue;
 use record::Record;
+
+/// `RAVANA_KEPT_LEVELS`: `0` lets a token's texture go as soon as nothing
+/// shows it; else complete textures are kept while the card has room.
+static KEPT_LEVELS: Flag = Flag::new("RAVANA_KEPT_LEVELS", Rule::OnUnlessZero);
+
+/// `RAVANA_KEPT_CHECK`: `1` still reads and detiles the levels a kept
+/// texture answered, comparing them with it piece by piece.
+static KEPT_CHECK: Flag = Flag::new("RAVANA_KEPT_CHECK", Rule::OnlyIfOne);
 
 /// The bit every token has set and no canonical address has.
 pub const TOKEN_BIT: u64 = 1 << 62;
@@ -186,10 +198,14 @@ pub enum Count {
     Remade,
     /// Resource objects asked for at a token, none made.
     ObjectsAsked,
+    /// Pieces read again for a texture the store answered that matched it.
+    KeptSame,
+    /// Pieces read again for a texture the store answered that did not.
+    KeptDifferent,
 }
 
 /// How many counts there are.
-const COUNTS: usize = Count::ObjectsAsked as usize + 1;
+const COUNTS: usize = Count::KeptDifferent as usize + 1;
 
 /// What the design takes from the title and could be wrong, counted and
 /// said once each.
@@ -221,10 +237,12 @@ pub enum Premise {
     NoBudget,
     /// A processor read of a texture whose memory is a token.
     ProcessorRead,
+    /// Pieces read again for a texture the store answered differ from it.
+    KeptDiffers,
 }
 
 /// How many premises there are.
-const PREMISES: usize = Premise::ProcessorRead as usize + 1;
+const PREMISES: usize = Premise::KeptDiffers as usize + 1;
 
 /// Whether each premise was said.
 static SAID: [AtomicBool; PREMISES] = [const { AtomicBool::new(false) }; PREMISES];
@@ -271,6 +289,9 @@ struct Reach<'a> {
     pub(super) counts: &'a Counts,
     /// Whether textures are kept.
     pub(super) keep: bool,
+    /// Whether the levels a texture of the store answered are still read
+    /// and compared with it.
+    pub(super) check: bool,
 }
 
 impl Reach<'_> {
@@ -322,6 +343,9 @@ struct Work {
     offset: u64,
     /// Its bytes.
     memory: Arc<Memory>,
+    /// Whether the store answered its change: its pieces are compared with
+    /// the store's texture, never uploaded.
+    found: bool,
 }
 
 /// The record of `token` in `slots`, or the premise its use breaks.
@@ -357,6 +381,9 @@ pub struct Layer {
     counts: Counts,
     /// Whether complete textures are kept in the store.
     keep: bool,
+    /// Whether the levels a texture of the store answered are still read,
+    /// detiled and compared with it.
+    check: bool,
 }
 
 impl Layer {
@@ -369,7 +396,21 @@ impl Layer {
             live: AtomicU64::new(0),
             counts: Counts::new(),
             keep,
+            check: false,
         }
+    }
+
+    /// The layer, the levels a texture of the store answered still read,
+    /// detiled and compared with it piece by piece when `check`.
+    #[must_use]
+    pub fn checking(mut self, check: bool) -> Self {
+        self.check = check;
+        self
+    }
+
+    /// Whether complete textures are kept.
+    pub fn keeps(&self) -> bool {
+        self.keep
     }
 
     /// The state, locked.
@@ -389,6 +430,7 @@ impl Layer {
             queue: &self.queue,
             counts: &self.counts,
             keep: self.keep,
+            check: self.check,
         }
     }
 
@@ -490,10 +532,13 @@ impl Layer {
     pub fn wants_reads(&self, token: u64) -> bool {
         let mut state = self.state();
         match record_in(&mut state.slots, token) {
-            Ok(record) => !record
-                .changes
-                .back()
-                .is_some_and(|change| !change.issued && change.found),
+            Ok(record) => {
+                self.check
+                    || !record
+                        .changes
+                        .back()
+                        .is_some_and(|change| !change.issued && change.found)
+            }
             Err(_) => true,
         }
     }
@@ -551,7 +596,7 @@ impl Layer {
             });
         }
         match record.changes.back_mut().filter(|change| !change.issued) {
-            Some(change) if change.found => {
+            Some(change) if change.found && !self.check => {
                 self.counts.premise(Premise::KeptRead, || {
                     format!("a read into {token:#x} for a change the store answered")
                 });
@@ -786,6 +831,7 @@ impl Layer {
                 image,
                 offset: buffer.offset,
                 memory: buffer.memory,
+                found: change.found,
             });
         }
         change.open = change.open.saturating_sub(1);
@@ -821,7 +867,10 @@ impl Layer {
                     .as_ref()
                     .map(|(shape, first)| (shape.layout(), *first)),
                 cpu: work.cpu,
+                check: self.check,
             };
+            let plain: &dyn Fn(u64) -> Option<Staging> = &Staging::plain;
+            let staging = if work.found { plain } else { staging };
             detile::detile(work.levels.shape(), &read, staging)
         };
         match outcome {
@@ -848,6 +897,7 @@ impl Layer {
             levels,
             offset,
             memory,
+            found,
             ..
         } = work;
         if detiled.misplaced {
@@ -862,7 +912,7 @@ impl Layer {
         let Ok(record) = record_in(slots, token) else {
             return;
         };
-        if let Some((staging, copies)) = detiled.upload {
+        if !found && let Some((staging, copies)) = detiled.upload {
             self.queue().push(Op::Upload {
                 into: Arc::clone(&levels),
                 staging,
@@ -877,6 +927,7 @@ impl Layer {
             return;
         };
         open.done.extend(detiled.done);
+        open.hashes.extend(detiled.hashes);
         open.open = open.open.saturating_sub(1);
         change::advance(token, record, &mut self.reach(store));
     }
@@ -1014,6 +1065,22 @@ impl Layer {
         state.store.trim(figures, frame, &self.counts);
     }
 
+    /// Trims the store at most once in frame `frame`, against what
+    /// `figures` gives, asked with no lock held and only when a texture is
+    /// kept and the store was not looked at in that frame.
+    pub fn trim_with(&self, frame: u64, figures: impl FnOnce() -> Option<Figures>) {
+        if !self.state().store.due(frame) {
+            return;
+        }
+        let figures = figures();
+        self.trim(figures.as_ref(), frame);
+    }
+
+    /// The figures the store was last trimmed by; none before.
+    pub fn figures(&self) -> Option<Figures> {
+        self.state().store.figures()
+    }
+
     /// What `count` reached since the start.
     pub fn count(&self, count: Count) -> u64 {
         self.counts.counts[count as usize].load(Ordering::Relaxed)
@@ -1069,8 +1136,12 @@ pub struct Gauges {
     pub kept_bytes: u64,
 }
 
-/// The run's layer; nothing hands out a token yet.
-static LAYER: LazyLock<Layer> = LazyLock::new(|| Layer::new(false));
+/// The run's layer, keeping complete textures unless
+/// `RAVANA_KEPT_LEVELS=0` and comparing the levels a kept texture answered
+/// with it at `RAVANA_KEPT_CHECK=1`; tokens are handed out only with the
+/// card levels.
+static LAYER: LazyLock<Layer> =
+    LazyLock::new(|| Layer::new(KEPT_LEVELS.on()).checking(KEPT_CHECK.on()));
 
 /// The run's layer.
 pub fn layer() -> &'static Layer {

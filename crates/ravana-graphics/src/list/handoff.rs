@@ -73,8 +73,6 @@ static LATE_READ_WAIT: ravana_core::switches::Flag = ravana_core::switches::Flag
     ravana_core::switches::Rule::OnlyIfOne,
 );
 
-/// Whether the tests leave read waits to the lists whatever the switch
-/// says.
 /// Sends what goes up ahead of a submission's lead-ins on `host`: the buffer
 /// objects' uploads, the fed heap's copies, the texture registry's drain
 /// and the tokens' drain; the registry's drain list, when it copies
@@ -87,6 +85,8 @@ fn send_ahead(host: &Host) -> (Option<HostList>, Option<crate::resource::tokens:
 }
 
 #[cfg(test)]
+/// Whether the tests leave read waits to the lists whatever the switch
+/// says.
 pub(crate) static LATE_TESTED: AtomicBool = AtomicBool::new(false);
 
 /// Whether read waits are left to the lists: `RAVANA_LATE_READ_WAIT`, or

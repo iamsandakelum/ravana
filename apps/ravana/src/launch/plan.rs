@@ -1,0 +1,535 @@
+//! What Enter will do from the launch screen, step by step, in the order it
+//! happens, as the screen's right pane lists it: on the settings page,
+//! starting the game with the settings shown, or fetching the download
+//! chosen and then starting it; on the saves page, the action chosen; on
+//! the log page, opening what is chosen. Each step of a start tells of one
+//! thing, so the pane can keep the step of the setting chosen when it has
+//! room for only some.
+
+use ravana_core::display::{DisplayMode, Vrr};
+use ravana_core::graphics::{DARK_AREAS_UNSET, DlssMode, FrameKind, Upscaling, VramLimit};
+use ravana_core::panel::Tone;
+use ravana_core::{Console, Output};
+
+use super::model::{self, Row};
+use super::{Action, Opening, Screen};
+use crate::get::Extra;
+
+/// What a step of a start tells of.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Topic {
+    /// The saves' backup.
+    Saves,
+    /// The pipelines built before play or during it.
+    Pipelines,
+    /// The picture's size and how it is brought to the output.
+    Picture,
+    /// Where the picture is shown.
+    Display,
+    /// How often frames come and how the display shows them.
+    Pace,
+    /// The memory the game is given.
+    Memory,
+    /// This window.
+    Window,
+    /// Frames made between the game's.
+    Frames,
+    /// The card's memory Ravana plans for.
+    CardMemory,
+    /// The light shaded places get.
+    DarkAreas,
+    /// How the game is closed.
+    Closing,
+}
+
+impl Topic {
+    /// The topic of the step that tells of `row`; none for a row no step
+    /// tells of.
+    pub(crate) const fn of(row: Row) -> Option<Self> {
+        match row {
+            Row::Preset | Row::Upscaling | Row::Output => Some(Self::Picture),
+            Row::FrameGeneration => Some(Self::Frames),
+            Row::FrameRate => Some(Self::Pace),
+            Row::Display => Some(Self::Display),
+            Row::CardMemory => Some(Self::CardMemory),
+            Row::DarkAreas => Some(Self::DarkAreas),
+            Row::Console => Some(Self::Memory),
+            Row::Warm => Some(Self::Pipelines),
+            Row::Textures | Row::Get(_) => None,
+        }
+    }
+}
+
+/// A step of what Enter does.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Step {
+    /// What happens.
+    pub(crate) text: String,
+    /// Its tone.
+    pub(crate) tone: Tone,
+    /// What it tells of, for a step of a start.
+    pub(crate) topic: Option<Topic>,
+}
+
+impl Step {
+    /// A plain step telling of `topic`.
+    fn of(topic: Topic, text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            tone: Tone::Plain,
+            topic: Some(topic),
+        }
+    }
+
+    /// A plain step of no topic.
+    fn plain(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            tone: Tone::Plain,
+            topic: None,
+        }
+    }
+}
+
+/// What a press of Enter does: its heading and its steps.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Plan {
+    /// Whether it comes after another plan, its heading saying then.
+    pub(crate) then: bool,
+    /// What Enter does, in the heading after the key.
+    pub(crate) does: String,
+    /// The steps, in the order they happen.
+    pub(crate) steps: Vec<Step>,
+}
+
+/// What Enter does on the settings page: fetching the download chosen when
+/// its files are not here, after which Enter starts the game; else
+/// starting the game.
+pub(crate) fn settings(screen: &Screen) -> Vec<Plan> {
+    match screen.fetches() {
+        Some(extra) => vec![fetch(extra), start(screen, true)],
+        None => vec![start(screen, false)],
+    }
+}
+
+/// What fetching `extra` does: how much from where, the checks, where its
+/// files are kept, and coming back here.
+fn fetch(extra: Extra) -> Plan {
+    Plan {
+        then: false,
+        does: format!("fetches {}", extra.name()),
+        steps: vec![
+            Step::plain(format!(
+                "about {} MB from {}",
+                extra.megabytes(),
+                extra.origin()
+            )),
+            Step::plain(format!(
+                "every file checked by {}'s signature",
+                extra.maker()
+            )),
+            Step::plain("kept in Ravana's data folder"),
+            Step::plain("then back here saying what was kept"),
+        ],
+    }
+}
+
+/// What starting the game with `screen`'s settings does, after another
+/// plan when `then`: the saves backed up, the pipelines, the picture, the
+/// display, the pace, the memory, this window, then frame generation, the
+/// card's memory, the light of dark areas and how the game is closed.
+pub(crate) fn start(screen: &Screen, then: bool) -> Plan {
+    let config = &screen.config;
+    let pipelines = if config.warm {
+        "the pipelines are built before play"
+    } else {
+        "the pipelines are built during play"
+    };
+    Plan {
+        then,
+        does: String::from("starts the game"),
+        steps: vec![
+            saves(screen),
+            Step::of(Topic::Pipelines, pipelines),
+            Step::of(Topic::Picture, picture(screen)),
+            Step::of(Topic::Display, display(screen)),
+            Step::of(Topic::Pace, pace(screen)),
+            Step::of(
+                Topic::Memory,
+                format!(
+                    "{} GiB of memory, as on a {}",
+                    model::console_gib(config.console),
+                    config.console.name().trim_start_matches("Xbox ")
+                ),
+            ),
+            Step::of(Topic::Window, "this window becomes the game's panel"),
+            Step::of(Topic::Frames, frames(screen)),
+            Step::of(Topic::CardMemory, card_memory(screen)),
+            Step::of(Topic::DarkAreas, dark_areas(screen)),
+            Step::of(
+                Topic::Closing,
+                "Ctrl+C in the panel closes the game and saves",
+            ),
+        ],
+    }
+}
+
+/// The saves' step: backed up first when they changed since the newest
+/// backup, already backed up when not, none yet; or no game at all, and
+/// the start stopping.
+fn saves(screen: &Screen) -> Step {
+    let count = screen.shelf.saves.len();
+    let text = match (screen.game.is_some(), count, screen.shelf.changed) {
+        (false, _, _) => {
+            return Step {
+                text: String::from("no game was found: Ravana says why and stops"),
+                tone: Tone::Warning,
+                topic: Some(Topic::Saves),
+            };
+        }
+        (true, 0, _) => String::from("no saves to back up yet"),
+        (true, 1, true) => String::from("the save is backed up first"),
+        (true, 1, false) => String::from("the save is already backed up"),
+        (true, count, true) => format!("the {count} saves are backed up first"),
+        (true, count, false) => format!("the {count} saves are already backed up"),
+    };
+    Step::of(Topic::Saves, text)
+}
+
+/// The output's size a start makes: the Series S's own, the game's own for
+/// a build Ravana does not know, else the output setting for this display.
+fn output_size(screen: &Screen) -> (u32, u32) {
+    let config = &screen.config;
+    let own = Output::P2160.size().unwrap_or((3840, 2160));
+    if config.console == Console::SeriesS {
+        return Output::P1080.size().unwrap_or((1920, 1080));
+    }
+    if !screen.here().known {
+        return own;
+    }
+    config
+        .output
+        .resolve(screen.pc.display)
+        .size()
+        .unwrap_or(own)
+}
+
+/// The picture's step: which upscaler makes the output, and from what
+/// size; the game's own where DLSS's files are not here or AMD FSR is
+/// asked for, as a start then runs it.
+fn picture(screen: &Screen) -> String {
+    let config = &screen.config;
+    let output = output_size(screen);
+    let size = format!("{}x{}", output.0, output.1);
+    let upscaling = config.graphics.upscaling;
+    match upscaling {
+        Upscaling::Game => format!("the game's own upscaler makes {size}"),
+        Upscaling::Fsr(_) => format!("the game's own upscaler makes {size}, not AMD FSR"),
+        Upscaling::Dlss(_) if !screen.kept.contains(&Extra::Dlss) => {
+            format!("the game's own upscaler makes {size}, not DLSS")
+        }
+        Upscaling::Dlss(_) if config.console == Console::SeriesS => {
+            String::from("DLSS works at the Series S's own sizes")
+        }
+        Upscaling::Dlss(DlssMode::Dlaa) => format!("DLAA smooths all of {size}"),
+        Upscaling::Dlss(_) => match upscaling.render_size(output) {
+            Some((width, height)) => format!("DLSS rebuilds {width}x{height} to {size}"),
+            None => format!("DLSS rebuilds the picture to {size}"),
+        },
+    }
+}
+
+/// The display's step: fullscreen or a window, on the main display.
+fn display(screen: &Screen) -> String {
+    let on = screen.pc.display.map_or_else(
+        || String::from("the main display"),
+        |(width, height)| format!("the {width}x{height} display"),
+    );
+    match screen.config.display {
+        DisplayMode::Windowed => format!("in a window on {on}"),
+        DisplayMode::Fullscreen | DisplayMode::Borderless => format!("fullscreen on {on}"),
+    }
+}
+
+/// The pace's step: how many frames a second, and how the display shows
+/// them: each for a whole number of refreshes, or at a variable refresh
+/// where they do not divide its rate, as `vrr` asks.
+fn pace(screen: &Screen) -> String {
+    let config = &screen.config;
+    let refresh = screen.pc.refresh;
+    let Some(frames) = config.frame_rate.per_second() else {
+        return match config.vrr {
+            Vrr::Off => String::from("unlimited frames, each waiting for a refresh"),
+            Vrr::Auto | Vrr::On => String::from("unlimited frames, at a variable refresh"),
+        };
+    };
+    let rate = format!("{frames} frames a second");
+    let uneven = model::uneven(frames, refresh);
+    let variable = match config.vrr {
+        Vrr::On => true,
+        Vrr::Auto => uneven,
+        Vrr::Off => false,
+    };
+    if variable {
+        return format!("{rate} at a variable refresh");
+    }
+    match refresh {
+        Some(_) if uneven => format!("{rate}, each waiting for a refresh"),
+        Some(hertz) => {
+            let times = (hertz / f64::from(frames)).round();
+            if times <= 1.0 {
+                format!("{rate}, one each refresh")
+            } else {
+                format!("{rate}, each shown {times:.0} times")
+            }
+        }
+        None => rate,
+    }
+}
+
+/// Frame generation's step: none, DLSS's frames for each drawn, or none
+/// where DLSS's files are not here or this build does not make the
+/// frames asked for.
+fn frames(screen: &Screen) -> String {
+    let asked = screen.config.graphics.frame_generation;
+    match asked.kind() {
+        None => String::from("no frames generated between the game's"),
+        Some(FrameKind::Fsr) => String::from("no frames generated: AMD FSR is not in yet"),
+        Some(FrameKind::Dlss) if !screen.kept.contains(&Extra::Dlss) => {
+            String::from("no frames generated without DLSS's files")
+        }
+        Some(FrameKind::Dlss) if asked.dynamic() => {
+            String::from("no frames generated: not in this build yet")
+        }
+        Some(FrameKind::Dlss) => format!("DLSS shows {} frames for each drawn", asked.count()),
+    }
+}
+
+/// The card memory's step: what Ravana plans for, the card's own or the
+/// limit set.
+fn card_memory(screen: &Screen) -> String {
+    match (
+        screen.config.graphics.vram_limit,
+        screen.pc.card_gigabytes(),
+    ) {
+        (VramLimit::Auto, Some(gigabytes)) => {
+            format!("Ravana plans for the card's {gigabytes} GB")
+        }
+        (VramLimit::Auto, None) => String::from("Ravana plans for what Windows reports"),
+        (VramLimit::Gigabytes(gigabytes), _) => {
+            format!("Ravana plans for {gigabytes} GB of the card")
+        }
+    }
+}
+
+/// The dark areas' step: the share of the bounced light shaded places get,
+/// or the game's own light alone.
+fn dark_areas(screen: &Screen) -> String {
+    match screen.config.graphics.dark_areas {
+        None => format!("shaded places get {DARK_AREAS_UNSET:.1} of the bounced light"),
+        Some(share) if share <= 0.0 => String::from("shaded places get the game's own light alone"),
+        Some(share) => format!("shaded places get {share:.1} of the bounced light"),
+    }
+}
+
+/// What Enter does on the saves page with `action` chosen, once `armed`
+/// for a backup waiting for a second Enter.
+pub(crate) fn saves_page(screen: &Screen, action: Action) -> Vec<Plan> {
+    let plan = match action {
+        Action::BackUp => Plan {
+            then: false,
+            does: String::from("backs the saves up"),
+            steps: vec![
+                Step::plain("a new dated backup of the saves and storage"),
+                Step::plain("in the backups folder"),
+                Step::plain("nothing is removed"),
+            ],
+        },
+        Action::BringBack(at) => {
+            let saves = screen.shelf.copies.get(at).map_or(0, |backup| backup.saves);
+            let count = u64::try_from(saves).unwrap_or(u64::MAX);
+            let held = format!(
+                "then its {} and settings take their place",
+                ravana_core::panel::counted(count, "save", "saves")
+            );
+            if screen.armed == Some(at) {
+                Plan {
+                    then: false,
+                    does: String::from("again brings this backup back"),
+                    steps: vec![
+                        Step::plain("the saves there now are backed up first"),
+                        Step::plain(held),
+                    ],
+                }
+            } else {
+                Plan {
+                    then: false,
+                    does: String::from("brings this backup back"),
+                    steps: vec![
+                        Step::plain("a second Enter is asked first"),
+                        Step::plain("the saves there now are backed up first"),
+                        Step::plain(held),
+                    ],
+                }
+            }
+        }
+        Action::Open => Plan {
+            then: false,
+            does: String::from("opens the saves folder"),
+            steps: vec![Step::plain("in File Explorer")],
+        },
+    };
+    vec![plan]
+}
+
+/// What Enter does on the log page with `opening` chosen.
+pub(crate) fn log_page(opening: Opening) -> Vec<Plan> {
+    let plan = match opening {
+        Opening::Log(_) => Plan {
+            then: false,
+            does: String::from("opens it in Notepad"),
+            steps: vec![Step::plain("Notepad shows every line of it")],
+        },
+        Opening::Folder => Plan {
+            then: false,
+            does: String::from("opens the logs folder"),
+            steps: vec![Step::plain("in File Explorer")],
+        },
+    };
+    vec![plan]
+}
+
+#[cfg(test)]
+mod tests {
+    use ravana_core::display::{DisplayMode, FrameRate, Vrr};
+    use ravana_core::graphics::{DlssMode, FrameGeneration, Upscaling, VramLimit};
+    use ravana_core::panel::Tone;
+
+    use super::{Topic, settings, start};
+    use crate::get::Extra;
+    use crate::launch::model::Row;
+    use crate::launch::tests::screen;
+
+    /// The words of each step of `steps`.
+    fn texts(steps: &[super::Step]) -> Vec<&str> {
+        steps.iter().map(|step| step.text.as_str()).collect()
+    }
+
+    /// A start's steps come in their order, each telling what a start with
+    /// the settings shown does on the laptop: no saves yet, pipelines before
+    /// play, the game's own upscaler making the 1440p output, fullscreen,
+    /// each of 30 frames shown 8 times on the 240 Hz panel, a Series X's
+    /// memory, the window, no generated frames, the card's own memory, the
+    /// default light in shaded places, and Ctrl+C.
+    #[test]
+    fn a_start_says_what_it_does() {
+        let plan = start(&screen(), false);
+        assert_eq!(plan.does, "starts the game");
+        assert_eq!(
+            texts(&plan.steps),
+            [
+                "no saves to back up yet",
+                "the pipelines are built before play",
+                "the game's own upscaler makes 2560x1440",
+                "fullscreen on the 2560x1600 display",
+                "30 frames a second, each shown 8 times",
+                "13.5 GiB of memory, as on a Series X",
+                "this window becomes the game's panel",
+                "no frames generated between the game's",
+                "Ravana plans for the card's 8 GB",
+                "shaded places get 0.8 of the bounced light",
+                "Ctrl+C in the panel closes the game and saves",
+            ]
+        );
+        let topics: Vec<Option<Topic>> = plan.steps.iter().map(|step| step.topic).collect();
+        assert_eq!(topics[0], Some(Topic::Saves));
+        assert_eq!(topics[10], Some(Topic::Closing));
+        assert!(
+            Row::ALL
+                .iter()
+                .all(|row| Topic::of(*row).is_none_or(|topic| topics.contains(&Some(topic))))
+        );
+    }
+
+    /// A start's steps follow the settings: DLSS rebuilding its smaller
+    /// picture once its files are here and the game's own without them,
+    /// a window, faster rates shown each for whole refreshes or at a
+    /// variable refresh, DLSS's generated frames, a limit on the card's
+    /// memory, the game's own light alone; and a screen without the game
+    /// warns that the start stops.
+    #[test]
+    fn a_start_follows_the_settings() {
+        let mut chosen = screen();
+        chosen.config.graphics.upscaling = Upscaling::Dlss(DlssMode::Balanced);
+        chosen.config.graphics.frame_generation = FrameGeneration::Dlss3x;
+        chosen.config.display = DisplayMode::Windowed;
+        chosen.config.frame_rate = FrameRate::Sixty;
+        chosen.config.graphics.vram_limit = VramLimit::Gigabytes(6);
+        chosen.config.graphics.dark_areas = Some(0.0);
+        let steps = start(&chosen, false).steps;
+        assert_eq!(
+            steps[2].text,
+            "the game's own upscaler makes 2560x1440, not DLSS"
+        );
+        assert_eq!(steps[7].text, "no frames generated without DLSS's files");
+        chosen.kept = vec![Extra::Dlss];
+        let steps = start(&chosen, false).steps;
+        assert_eq!(steps[2].text, "DLSS rebuilds 1484x835 to 2560x1440");
+        assert_eq!(steps[3].text, "in a window on the 2560x1600 display");
+        assert_eq!(steps[4].text, "60 frames a second, each shown 4 times");
+        assert_eq!(steps[7].text, "DLSS shows 3 frames for each drawn");
+        assert_eq!(steps[8].text, "Ravana plans for 6 GB of the card");
+        assert_eq!(
+            steps[9].text,
+            "shaded places get the game's own light alone"
+        );
+        chosen.config.frame_rate = FrameRate::Ninety;
+        assert_eq!(
+            start(&chosen, false).steps[4].text,
+            "90 frames a second at a variable refresh"
+        );
+        chosen.config.vrr = Vrr::Off;
+        assert_eq!(
+            start(&chosen, false).steps[4].text,
+            "90 frames a second, each waiting for a refresh"
+        );
+        let mut lost = screen();
+        lost.game = None;
+        let first = &start(&lost, false).steps[0];
+        assert_eq!(first.tone, Tone::Warning);
+        assert!(
+            first.text.starts_with("no game was found"),
+            "{}",
+            first.text
+        );
+    }
+
+    /// On a download whose files are not here, Enter fetches it, saying how
+    /// much from where, its checks and where it is kept, and then starts
+    /// the game; on one that is here it starts the game.
+    #[test]
+    fn a_fetch_comes_first() {
+        let mut chosen = screen();
+        chosen.row = Row::ALL
+            .iter()
+            .position(|row| *row == Row::Get(Extra::Fsr))
+            .unwrap();
+        let plans = settings(&chosen);
+        assert_eq!(plans.len(), 2);
+        assert_eq!(plans[0].does, "fetches FSR");
+        assert_eq!(
+            texts(&plans[0].steps),
+            [
+                "about 83 MB from AMD's GitHub",
+                "every file checked by AMD's signature",
+                "kept in Ravana's data folder",
+                "then back here saying what was kept",
+            ]
+        );
+        assert!(plans[1].then && plans[1].does == "starts the game");
+        chosen.kept = vec![Extra::Fsr];
+        let plans = settings(&chosen);
+        assert_eq!(plans.len(), 1);
+        assert!(!plans[0].then);
+    }
+}
