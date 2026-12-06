@@ -443,3 +443,27 @@ fn own_light_only_is_one_bounce() {
     }
     assert_eq!(steady_light(0.7, 0.5, &[1.0, 1.0], true), [1.0, 1.0]);
 }
+
+/// With host structures built the fill light gives no light to dark areas
+/// and none to reflections, whatever its switches ask, its other settings
+/// as they were; without them, all as asked.
+#[test]
+fn host_structures_keep_the_fill_light_off() {
+    let asked = Settings {
+        amount: Amount::Estimate(0.8),
+        reflected: Some(Reflected {
+            share: 1.0,
+            sky: 0.25,
+        }),
+        haze: 1.5,
+        creases: [1.0, 0.6],
+        own_only: false,
+        alpha_too: true,
+    };
+    let built = asked.under(true);
+    assert_eq!(built.amount, Amount::Off);
+    assert_eq!(built.reflected, None);
+    assert!(!built.asked());
+    assert_eq!((built.haze, built.creases), (1.5, [1.0, 0.6]));
+    assert_eq!(asked.under(false), asked);
+}

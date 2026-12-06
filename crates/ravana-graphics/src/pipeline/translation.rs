@@ -15,12 +15,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use ravana_core::config::{Config, ConfigOverrides};
-use ravana_core::switches::Text;
+use ravana_core::switches::{Flag, Rule, Text};
 use ravana_programs::cache::Cache;
 use ravana_programs::container::{Container, Tag};
 use ravana_programs::emit::switches::{ladder_switches, lower_switches};
-use ravana_programs::emit::translate::{HostProgram, Options, translate};
+use ravana_programs::emit::translate::{HostProgram, Options, translate_lifted};
 use ravana_programs::fingerprint::fingerprint;
+use ravana_programs::lift::{Lift, Lifted};
 use ravana_programs::lower::options::HostFacts;
 use ravana_programs::native::{self, Binding, Stage, StageIo};
 use ravana_programs::picked::{Stores, container_stores};
@@ -29,6 +30,10 @@ use super::Shader;
 
 /// The folder each container and its translation is written to.
 static SAVE: Text = Text::new("RAVANA_SHADER_SAVE");
+
+/// Lifts the listed programs' walks while host structures are built: on
+/// unless `0`.
+static RAY_LIFT: Flag = Flag::new("RAVANA_RAY_LIFT", Rule::OnUnlessZero);
 
 /// Why a shader is not translated when there is no host device.
 const NO_HOST: &str = "no host graphics device";
@@ -207,13 +212,19 @@ impl Translator {
     ///
     /// Returns why the container is refused, kept or found now.
     pub fn translate(&self, stage: &str, short: &str, data: &[u8]) -> Translated {
+        let lift = lift_mode();
         let (made, kept) = match &self.cache {
-            Some(cache) => cache.translate(data, &self.options),
+            Some(cache) => cache.translate_with(data, &self.options, lift),
             None => (
-                translate(data, &self.options).map_err(|error| error.to_string()),
+                translate_lifted(data, &self.options, lift)
+                    .0
+                    .map_err(|error| error.to_string()),
                 false,
             ),
         };
+        if let Ok(program) = &made {
+            tell_lift(short, program.lift.as_ref());
+        }
         if let Some(folder) = &self.save {
             save(folder, stage, short, data, made.as_ref().ok());
         }
@@ -237,6 +248,30 @@ impl Translator {
                 Err(Arc::from(reason))
             }
         }
+    }
+}
+
+/// Whether translations lift the listed programs' walks: with host
+/// structures built, as ray tracing on the card's hardware builds them,
+/// unless `RAVANA_RAY_LIFT=0` keeps every walk, the structures still built.
+fn lift_mode() -> Lift {
+    if crate::structures::on() && RAY_LIFT.on() {
+        Lift::On
+    } else {
+        Lift::Off
+    }
+}
+
+/// Says what the lift did to the program whose short hash is `short`.
+fn tell_lift(short: &str, lift: Option<&Lifted>) {
+    match lift {
+        Some(Lifted::Walks(walks)) => {
+            tracing::info!(target: "pipelines", hash = short, walks, "a shader's walks of the game's structures are host ray queries");
+        }
+        Some(Lifted::Kept(reason)) => {
+            tracing::warn!(target: "pipelines", hash = short, %reason, "a shader listed for the lift keeps its walks of the game's structures");
+        }
+        None => {}
     }
 }
 

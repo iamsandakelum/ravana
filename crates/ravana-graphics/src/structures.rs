@@ -1,6 +1,7 @@
 //! Host ray-tracing structures in place of the console builder's, spec 15
-//! 3.3, with `RAVANA_HOST_STRUCTURES=1` on a card that answers DXR 1.1
-//! and ray tracing not set off; otherwise nothing here runs. A build the
+//! 3.3, with ray tracing on the card's hardware, or with
+//! `RAVANA_HOST_STRUCTURES=1` and ray tracing not set off, on a card that
+//! answers DXR 1.1; otherwise nothing here runs. A build the
 //! title asks of the builder, read at its call, is recorded at that place
 //! of the title's list as host DXR work: a bottom level from its triangles,
 //! its vertices and indices read through their copies on the card and each
@@ -246,10 +247,12 @@ static REFUSED: [AtomicU64; 11] = [const { AtomicU64::new(0) }; 11];
 /// Whether the structures' line was given to the meter.
 static TELLING: AtomicBool = AtomicBool::new(false);
 
-/// Whether host structures are asked for: `RAVANA_HOST_STRUCTURES=1` and
-/// ray tracing not set off, whatever the card answers.
+/// Whether host structures are asked for: ray tracing on the card's
+/// hardware, or `RAVANA_HOST_STRUCTURES=1` and ray tracing not set off,
+/// whatever the card answers.
 pub fn wanted() -> bool {
-    STRUCTURES.on() && crate::effective::asked().0 != RayTracing::Off
+    let asked = crate::effective::asked().0;
+    asked == RayTracing::Hardware || STRUCTURES.on() && asked != RayTracing::Off
 }
 
 /// Whether the title's structures are built on the host: asked for, on a

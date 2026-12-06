@@ -89,14 +89,13 @@ impl Effective {
     }
 }
 
-/// Ray tracing's arm: the game's own tracing on the shader cores, and off
-/// as asked, the game told through its own settings to leave its traced
-/// shadows off; hardware not yet, which runs on the shader cores.
+/// Ray tracing's arm: as asked. Off tells the game through its own
+/// settings to leave its traced shadows off; software runs its tracing on
+/// the shader cores; hardware builds host structures in place of its own
+/// and lifts its listed walks to ray queries on the card's ray-tracing
+/// hardware, where the card answers DXR 1.1 once the device is made.
 const fn rays(asked: RayTracing) -> Outcome<RayTracing> {
-    match asked {
-        RayTracing::Software | RayTracing::Off => Outcome::as_asked(asked),
-        RayTracing::Hardware => Outcome::instead(asked, RayTracing::Software, NOT_BUILT),
-    }
+    Outcome::as_asked(asked)
 }
 
 /// Upscaling's arm: the game's own as asked, DLSS when it started, else
@@ -261,13 +260,20 @@ fn lines(effective: &Effective) -> Vec<Line> {
             why,
         ),
     }];
-    if effective.ray_tracing.runs == RayTracing::Off {
-        lines.insert(
+    match effective.ray_tracing.runs {
+        RayTracing::Off => lines.insert(
             0,
             Line::tells(
                 "ray tracing: off, the game's own lighting with its traced shadows off in its settings",
             ),
-        );
+        ),
+        RayTracing::Hardware => lines.insert(
+            0,
+            Line::tells(
+                "ray tracing: on the card's ray-tracing hardware, host structures and the game's listed walks as ray queries",
+            ),
+        ),
+        RayTracing::Software => {}
     }
     let frames = effective.frame_generation;
     if let Some(why) = frames.why {
@@ -306,11 +312,11 @@ mod tests {
     /// Why DLSS did not start in these tests.
     const NOT_FETCHED: &str = "its files are not fetched (ravana get dlss)";
 
-    /// Case 78 of spec 15: hardware asked for before its way is built runs
-    /// as the build does, with no line; DLSS Quality where DLSS did not
-    /// start runs the game's own, refused with the reason; DLSS 2x runs off
-    /// with the same reason; each line warns and names whose way was asked
-    /// for; ray tracing off runs as asked, told first without a warning.
+    /// Case 78 of spec 15: hardware runs as asked, told first without a
+    /// warning; DLSS Quality where DLSS did not start runs the game's own,
+    /// refused with the reason; DLSS 2x runs off with the same reason; each
+    /// such line warns and names whose way was asked for; ray tracing off
+    /// runs as asked, told first without a warning.
     #[test]
     fn unbuilt_ways_run_as_the_build_does() {
         let effective = Effective::of(
@@ -324,14 +330,14 @@ mod tests {
             effective.ray_tracing,
             Outcome {
                 asked: RayTracing::Hardware,
-                runs: RayTracing::Software,
-                why: Some(NOT_BUILT),
+                runs: RayTracing::Hardware,
+                why: None,
             }
         );
         assert_eq!(effective.upscaling.runs, Upscaling::Game);
         assert_eq!(effective.frame_generation.runs, FrameGeneration::Off);
         assert_eq!(
-            lines(&effective),
+            lines(&effective)[1..],
             [
                 Line {
                     warns: true,
