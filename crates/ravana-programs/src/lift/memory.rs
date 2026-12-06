@@ -33,6 +33,9 @@ use crate::isa::effects::Register;
 use crate::isa::fields::Field;
 use crate::lanes::bdd::Node;
 
+/// The steps a reason's trail names at most.
+const TRAIL: usize = 32;
+
 /// A listed load: of a structure's root, or of a field of the committed
 /// hit after X or of the candidate inside a body.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -585,8 +588,9 @@ fn unlisted_accesses(
                 | Encoding::Ds
         );
         if memory && !at.contains_key(&op.machine.offset) {
+            let trail = trail(kept, lanes, &tainted, &seeds, (block, place));
             return Err(format!(
-                "an unlisted access at {:#x} ({}) through an address from a structure view or a node pointer",
+                "an unlisted access at {:#x} ({}) through an address from a structure view or a node pointer: {trail}",
                 op.machine.offset,
                 op.machine.name()
             ));
@@ -599,6 +603,91 @@ fn unlisted_accesses(
         }
     }
     Ok(())
+}
+
+/// The way a value `of` follows came to an operand of the instruction at
+/// place `op` of block `block`, back to the view or pointer it began at:
+/// each step the instruction or join that passed it on, for the reason a
+/// program keeps its walks.
+fn trail(
+    kept: &Kept<'_>,
+    lanes: &mut Lanes<'_>,
+    of: &FastMap<Value, Node>,
+    seeds: &FastSet<Value>,
+    (block, op): (usize, usize),
+) -> String {
+    let program = kept.program;
+    let carries = |value: &Value| of.get(value).is_some_and(|&node| node != Node::FALSE);
+    let held = &program.blocks[block].ops[op];
+    let operands = operand_reads(program, held);
+    let Some(&(register, first)) = held
+        .reads
+        .iter()
+        .find(|(register, value)| operands.contains(register) && carries(value))
+    else {
+        return String::new();
+    };
+    let mut steps = vec![super::live::named(register)];
+    let (mut value, mut seen) = (first, FastSet::default());
+    while seen.insert(value) && steps.len() < TRAIL {
+        if seeds.contains(&value) {
+            steps.push(String::from("a view or pointer"));
+            break;
+        }
+        let Some(&at) = lanes.defs.get(&value) else {
+            break;
+        };
+        let block = &program.blocks[at];
+        if let Some(phi) = block.phis.iter().find(|phi| phi.value == value) {
+            let mut next = None;
+            for (nth, argument) in phi.arguments.iter().enumerate() {
+                let Some(&carried) = of.get(argument) else {
+                    continue;
+                };
+                let defined = lanes.defs.get(argument).copied();
+                if lanes.carry_forward(carried, at, nth, defined) != Node::FALSE {
+                    next = Some(*argument);
+                    break;
+                }
+            }
+            steps.push(format!("join {:#x}", block.offset));
+            match next {
+                Some(argument) => value = argument,
+                None => break,
+            }
+            continue;
+        }
+        let Some(writer) = block
+            .ops
+            .iter()
+            .find(|op| op.writes.iter().any(|&(_, written)| written == value))
+        else {
+            break;
+        };
+        let data = data_sources(writer).unwrap_or_default();
+        let source = writer
+            .reads
+            .iter()
+            .find(|(register, read)| data.contains(register) && carries(read))
+            .map(|&(_, read)| read);
+        let old = writer
+            .writes
+            .iter()
+            .find(|&&(_, written)| written == value)
+            .and_then(|&(register, _)| writer.read(register))
+            .filter(|read| carries(read));
+        let (how, next) = match (source, old) {
+            (Some(read), _) => ("", Some(read)),
+            (None, Some(read)) => (" kept", Some(read)),
+            (None, None) => (" walked", None),
+        };
+        steps.push(format!("{:#x}{how}", writer.machine.offset));
+        match next {
+            Some(read) => value = read,
+            None => break,
+        }
+    }
+    steps.join(" < ")
 }
 
 /// Each listed load takes its address from its own walk: a root from its

@@ -16,7 +16,7 @@ use crate::front::ir::{Exit, Op, Phi, Program, Value};
 use crate::hash::{FastMap, FastSet};
 use crate::isa::Encoding;
 use crate::isa::effects::Register;
-use crate::isa::fields::EXEC;
+use crate::isa::fields::{EXEC, Field};
 use crate::lanes::bdd::{Atom, MeetCache, Node, Store};
 use crate::lanes::form::LaneExit;
 use crate::prepare::Prepared;
@@ -69,8 +69,9 @@ pub(super) struct Lanes<'a> {
     /// The block defining each value.
     pub(super) defs: FastMap<Value, usize>,
     /// The first-lane reads that give each lane its own value: those of
-    /// the proven per-lane resource loops, and those of descriptor words
-    /// every lane holds alike.
+    /// the proven per-lane resource loops, and of the loops that keep the
+    /// lanes still to serve in an SGPR, and those of descriptor words every
+    /// lane holds alike.
     pub(super) own: FastSet<Value>,
     /// Per block: the walk holding it.
     pub(super) walk_of: Vec<Option<usize>>,
@@ -80,8 +81,10 @@ pub(super) struct Lanes<'a> {
 
 impl<'a> Lanes<'a> {
     /// The conditions of `prepared`, the compares of the per-lane resource
-    /// loops its trace proved taken as true in every lane, as the lowering
-    /// takes them: each lane entering such a loop runs its body once.
+    /// loops its trace proved, and of the console compiler's loops that
+    /// keep the lanes still to serve in an SGPR, taken as true in every
+    /// lane: each lane entering such a loop runs its body once, with its
+    /// own descriptor.
     ///
     /// # Errors
     ///
@@ -90,11 +93,13 @@ impl<'a> Lanes<'a> {
         let program = &prepared.program;
         let form = &prepared.lanes;
         let mut store = form.store.clone();
-        let proven = proven_atoms(prepared, &mut store);
+        let (order, index) = reverse_postorder(program);
+        let served = served(program, &order);
+        let decided = decided(prepared, &served, &mut store);
         let lowered = |store: &mut Store, node: Node| {
-            proven
+            decided
                 .iter()
-                .fold(node, |node, &atom| store.compose(node, atom, Node::TRUE))
+                .fold(node, |node, &(atom, by)| store.compose(node, atom, by))
         };
         let guards = form
             .guards
@@ -130,8 +135,9 @@ impl<'a> Lanes<'a> {
                     .map(|&(_, value)| (value, block)),
             );
         }
+        let gone: FastSet<Value> = served.iter().flat_map(|served| served.joins).collect();
         let mut joins = vec![Vec::new(); count];
-        for (id, brought) in &form.joins {
+        for (id, brought) in form.joins.iter().filter(|(id, _)| !gone.contains(id)) {
             if let (Some(&block), Some(atom)) = (defs.get(id), store.existing(Atom::Join(*id))) {
                 let brought = brought
                     .iter()
@@ -140,7 +146,6 @@ impl<'a> Lanes<'a> {
                 joins[block].push((atom, brought));
             }
         }
-        let (order, index) = reverse_postorder(program);
         let mut incoming = vec![Vec::new(); count];
         for (from, held) in program.blocks.iter().enumerate() {
             for (place, next) in held.exit.successors().enumerate() {
@@ -173,6 +178,7 @@ impl<'a> Lanes<'a> {
                 .reads
                 .iter()
                 .chain(&prepared.trace.kept_reads)
+                .chain(served.iter().flat_map(|served| &served.reads))
                 .copied()
                 .collect(),
             walk_of: vec![None; count],
@@ -543,6 +549,175 @@ fn proven_atoms(prepared: &Prepared, store: &mut Store) -> Vec<Node> {
         }
     }
     proven
+}
+
+/// The atoms of `store` whose value the checks know, each with what it is:
+/// the compares of the per-lane resource loops `prepared`'s trace proved
+/// and of the `served` loops, true in every lane, and the joins at each
+/// served loop's head, which then hold what the edge from before brings,
+/// as nothing comes round again.
+fn decided(prepared: &Prepared, served: &[Served], store: &mut Store) -> Vec<(Node, Node)> {
+    let mut decided: Vec<(Node, Node)> = proven_atoms(prepared, store)
+        .into_iter()
+        .map(|atom| (atom, Node::TRUE))
+        .collect();
+    for &mask in served.iter().flat_map(|served| &served.compares) {
+        if let Some(atom) = store.existing(Atom::Lane(mask)) {
+            decided.push((atom, Node::TRUE));
+        }
+    }
+    for served in served {
+        let Some(&entry) = prepared
+            .lanes
+            .joins
+            .get(&served.joins[0])
+            .and_then(|brought| brought.get(served.entry))
+        else {
+            continue;
+        };
+        let entry = decided
+            .iter()
+            .fold(entry, |node, &(atom, by)| store.compose(node, atom, by));
+        for id in served.joins {
+            if let Some(atom) = store.existing(Atom::Join(id)) {
+                decided.push((atom, entry));
+            }
+        }
+    }
+    decided
+}
+
+/// A loop of the console compiler's that serves one descriptor a pass and
+/// keeps the lanes still to serve in an SGPR set before it: one block of a
+/// wave of 32 lanes, closing in `s_andn2_wrexec_b32` of that SGPR into
+/// itself and `s_cbranch_execnz` back to itself, its EXEC narrowed only by
+/// equality compares of first-lane reads with the VGPRs they read. Each
+/// lane entering it runs it once, in the pass of its own descriptor, as in
+/// the loops the trace proves; the SGPR joined at its head is EXEC joined
+/// there.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Served {
+    /// The lane masks its compares write.
+    compares: Vec<Value>,
+    /// Its first-lane reads.
+    reads: Vec<Value>,
+    /// The joins of EXEC and of the SGPR at its head.
+    joins: [Value; 2],
+    /// The place, among its predecessors, of the edge from before it.
+    entry: usize,
+}
+
+/// The loops of `program` of [`Served`]'s form, by block in reverse
+/// postorder `order`.
+fn served(program: &Program, order: &[usize]) -> Vec<Served> {
+    if program.wave64 {
+        return Vec::new();
+    }
+    order
+        .iter()
+        .filter_map(|&block| served_at(program, block))
+        .collect()
+}
+
+/// Block `block` of `program` as a loop of [`Served`]'s form, if it is one.
+fn served_at(program: &Program, block: usize) -> Option<Served> {
+    let exec = Register::scalar(u16::from(EXEC));
+    let held = &program.blocks[block];
+    let Exit::Branch { taken, not_taken } = held.exit else {
+        return None;
+    };
+    let [ops @ .., wrexec, closing] = held.ops.as_slice() else {
+        return None;
+    };
+    if taken != block
+        || not_taken == block
+        || held.predecessors.len() != 2
+        || closing.machine.name() != "s_cbranch_execnz"
+        || wrexec.machine.name() != "s_andn2_wrexec_b32"
+    {
+        return None;
+    }
+    let (Some(Field::Scalar { code, .. }), Some(Field::Scalar { code: source, .. })) =
+        (wrexec.fields.destination, wrexec.fields.sources[0])
+    else {
+        return None;
+    };
+    if code != source || code == EXEC {
+        return None;
+    }
+    let carried = Register::scalar(u16::from(code));
+    let left = written(wrexec, carried)?;
+    let narrowed = written(wrexec, exec)?;
+    let entry = held.predecessors.iter().position(|&from| from != block)?;
+    let back = 1 - entry;
+    let exec_join = held.phis.iter().find(|phi| phi.register == exec)?;
+    let carried_join = held.phis.iter().find(|phi| phi.register == carried)?;
+    if exec_join.arguments.get(back) != Some(&narrowed)
+        || carried_join.arguments.get(back) != Some(&left)
+    {
+        return None;
+    }
+    let copied = *carried_join.arguments.get(entry)?;
+    let copy = program
+        .blocks
+        .iter()
+        .flat_map(|block| block.ops.iter())
+        .find(|op| op.writes.iter().any(|&(_, value)| value == copied))?;
+    if copy.machine.name() != "s_mov_b32"
+        || copy.read(exec) != exec_join.arguments.get(entry).copied()
+    {
+        return None;
+    }
+    let (compares, reads) = narrowing(ops, exec, carried)?;
+    Some(Served {
+        compares,
+        reads,
+        joins: [exec_join.value, carried_join.value],
+        entry,
+    })
+}
+
+/// The lane masks and first-lane reads of `ops`, a [`Served`] loop's
+/// instructions before its close, where EXEC is written only by equality
+/// compares of a first-lane read with the VGPR it read and `carried` not
+/// at all.
+fn narrowing(ops: &[Op], exec: Register, carried: Register) -> Option<(Vec<Value>, Vec<Value>)> {
+    let mut firsts: FastMap<Value, Value> = FastMap::default();
+    let (mut compares, mut reads) = (Vec::new(), Vec::new());
+    for op in ops {
+        let name = op.machine.name();
+        if op.writes.iter().any(|&(register, _)| register == carried) {
+            return None;
+        }
+        if name == "v_readfirstlane_b32" {
+            let (Some(Field::Vector { register, .. }), Some(&(_, value))) =
+                (op.fields.sources[0], op.writes.first())
+            else {
+                return None;
+            };
+            firsts.insert(value, op.read(Register::vector(u16::from(register)))?);
+            continue;
+        }
+        let Some(mask) = written(op, exec) else {
+            continue;
+        };
+        if !matches!(name, "v_cmpx_eq_u32" | "v_cmpx_eq_i32") || op.fields.has_modifiers() {
+            return None;
+        }
+        let (Some(Field::Scalar { code, .. }), Some(Field::Vector { register, .. })) =
+            (op.fields.sources[0], op.fields.sources[1])
+        else {
+            return None;
+        };
+        let first = op.read(Register::scalar(u16::from(code)))?;
+        let lane = op.read(Register::vector(u16::from(register)))?;
+        if firsts.get(&first) != Some(&lane) {
+            return None;
+        }
+        compares.push(mask);
+        reads.push(first);
+    }
+    (!compares.is_empty()).then_some((compares, reads))
 }
 
 /// Per block, by `index`, its place in reverse postorder: the headers of

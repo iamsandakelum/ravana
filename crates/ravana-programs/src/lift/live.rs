@@ -432,7 +432,7 @@ fn entry_guarded(program: &Program, guards: &[Vec<Option<Node>>], e: usize) -> b
 }
 
 /// `register` as the listings name it: `v<n>`, `s<n>` or SCC.
-fn named(register: Register) -> String {
+pub(super) fn named(register: Register) -> String {
     match super::vgpr_of(register) {
         Some(vgpr) => format!("v{vgpr}"),
         None if register == Register::SCC => String::from("SCC"),
