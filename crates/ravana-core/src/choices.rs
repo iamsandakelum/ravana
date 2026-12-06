@@ -301,6 +301,10 @@ impl Preset {
 /// What the settings' values are read against: the PC's main display and
 /// card, the card's RTX series, the game's build, whether its ray-tracing
 /// structures are built and whether DLSS's and AMD FSR's files are here.
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent facts about the PC, the build and the files here"
+)]
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct Context {
     /// The main display's size in pixels, when known.
