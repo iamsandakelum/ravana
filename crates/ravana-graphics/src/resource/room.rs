@@ -161,8 +161,9 @@ static ROOM_REAL: Flag = Flag::new("RAVANA_ROOM_REAL", Rule::OnUnlessZero);
 /// Whether a texture the title shows is never held back for room, as the
 /// reference never refuses one: with no room on the card or in the PC's
 /// memory its copy is made from the levels that fit 256 KiB and grows once
-/// there is room, and buffer copies give the card up before such textures
-/// do: `RAVANA_SHOWN_ALWAYS`, only when set to 1.
+/// there is room, the room kept for buffer copies and render targets left
+/// to them, so a texture with no room outside it is made small rather than
+/// taking it: `RAVANA_SHOWN_ALWAYS`, only when set to 1.
 static SHOWN_ALWAYS: Flag = Flag::new("RAVANA_SHOWN_ALWAYS", Rule::OnlyIfOne);
 
 /// Whether a test has shown textures never held back whatever the switch

@@ -597,6 +597,55 @@ fn budget_copies_come_small_when_blocks_cannot_grow() {
     drop(title);
 }
 
+/// On the card, with textures shown never held back, the room kept for
+/// buffer copies stays as it is without the switch, and a texture shown
+/// while the card's use with that room stands at its line comes small,
+/// from the levels that fit 256 KiB, rather than taking the room.
+#[test]
+fn shown_textures_leave_the_buffers_room() {
+    use crate::memory::card::room_kept;
+    use crate::resource::levels::small_base;
+    use crate::resource::room::{SHOWN_TESTED, has_room, keep, read};
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    ravana_sys::probe::install();
+    let views = view_heap(4);
+    let Some(card) = (unsafe { heap_of(views.expose_provenance()) }) else {
+        release(views);
+        return;
+    };
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let gib = 1_u64 << 30;
+    let budget = 7 * gib;
+    let kept = room_kept(Some(budget));
+    SHOWN_TESTED.store(true, Ordering::Relaxed);
+    assert_eq!(room_kept(Some(budget)), kept);
+    let description = texture(2048, 2048, 12, 28, 9, 0);
+    let (title, out) = placed(&description);
+    let resource = out.expose_provenance();
+    let state = unsafe { Object::<DescriptorHeap>::state(views) };
+    let heap: &DescriptorHeap = state;
+    let from_first: [u32; 10] = [28, 4, 0x1688, 0, 0, u32::MAX, 0, 0, 0, 0];
+    let null = std::ptr::null_mut();
+    unsafe { shader_resource(null, out, &raw const from_first, state.handle(0).unwrap()) };
+    read((100 * gib, 6 * gib), (100 * gib, gib), true);
+    keep(budget, 4 * gib, gib, 0);
+    assert!(!has_room());
+    rebuild_slot(host, &card, heap, 0, true);
+    SHOWN_TESTED.store(false, Ordering::Relaxed);
+    let (small, _) = unsafe { copy_of(resource, Ask::Peek) }.unwrap();
+    assert_eq!(small.base(), small_base(&description, 0));
+    assert!(small.base() >= 3);
+    read((0, 0), (0, 0), false);
+    drop((small, card));
+    release(out);
+    release(views);
+    drop(title);
+}
+
 /// On the card, spec 07 3.5 as the spec keeps what the card wrote: a copy
 /// holding the levels from the third that the card wrote is not grown for
 /// a view from the first level, as the copy made in its place would be
