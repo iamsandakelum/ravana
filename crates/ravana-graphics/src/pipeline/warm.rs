@@ -221,8 +221,12 @@ fn tell_hosts(
 }
 
 /// Builds the pipelines of the book `spec` names, telling standard output
-/// of each, or tells their keys; the process's exit code.
+/// of each, or tells their keys, or for `pack` writes the pipeline pack's
+/// book; the process's exit code.
 pub fn run(spec: &str) -> u32 {
+    if spec == super::pack::REQUEST {
+        return super::pack::request();
+    }
     let Some(request) = parse(spec) else {
         return UNREAD_REQUEST;
     };
