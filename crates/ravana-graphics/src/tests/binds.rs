@@ -8,12 +8,14 @@
 //! frame, with all three tables, with the mirrored one alone, with the
 //! fresh ones alone and with none, on one thread and on eight at once,
 //! each with its own list and its own part of the ring, as the title's
-//! lists are bound; first as before, then with one more way of binding on
-//! at each step: records decoded with no lock, tables made afresh found
-//! again by their records, copies of title memory kept by their lists,
-//! views kept per record, views made readable once a list. With
-//! `RAVANA_THIN_COSTS=1` each case's line is followed by the binder's
-//! parts a call.
+//! lists are bound, every thread placed as the threads applying list
+//! calls are, on the fast cores of a processor mixing core kinds; first
+//! as before, then with one more way of binding on at each step: records
+//! decoded with no lock, tables made afresh found again by their records,
+//! copies of title memory kept by their lists, views kept per record,
+//! views made readable once a list. With `RAVANA_THIN_COSTS=1` each
+//! case's line is followed by the binder's parts and the parts of tables
+//! made afresh a call.
 
 use std::ffi::c_void;
 use std::sync::{Arc, OnceLock};
@@ -681,7 +683,12 @@ fn bind_frames(host: &Host, scene: &Scene, made: (&HostPipeline, Ways)) -> Vec<f
 fn bind_crowded(host: &Host, scene: &Scene, made: (&HostPipeline, Ways)) -> Vec<f64> {
     let parts: Vec<Vec<Duration>> = std::thread::scope(|scope| {
         let threads: Vec<_> = (0..THREADS)
-            .map(|part| scope.spawn(move || bind_part(host, scene, made, (part, THREADS))))
+            .map(|part| {
+                scope.spawn(move || {
+                    ravana_watch::place_helper();
+                    bind_part(host, scene, made, (part, THREADS))
+                })
+            })
             .collect();
         threads
             .into_iter()
@@ -744,6 +751,7 @@ fn binds_frames_of_dispatches() {
     let Some(host) = crate::host::host() else {
         return;
     };
+    ravana_watch::place_helper();
     let scene = scene();
     for ways in WAYS {
         for (name, read) in [

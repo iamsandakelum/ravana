@@ -56,7 +56,7 @@ struct Known {
 }
 
 /// The pairs of `map`, by key.
-fn sorted<T: Copy>(map: &HashMap<u32, T>) -> Vec<(u32, T)> {
+fn sorted<T: Copy, S>(map: &HashMap<u32, T, S>) -> Vec<(u32, T)> {
     let mut pairs: Vec<(u32, T)> = map.iter().map(|(&slot, &value)| (slot, value)).collect();
     pairs.sort_unstable_by_key(|&(slot, _)| slot);
     pairs

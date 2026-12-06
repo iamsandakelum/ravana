@@ -67,12 +67,13 @@ const TWIN_WRITES: u32 = UNORDERED_ACCESS | COPY_DEST;
 /// depends on changes.
 static EPOCHS: AtomicU64 = AtomicU64::new(1);
 
-/// A hasher for the keys a list looks its copies up by, their addresses
-/// and serials: one multiplication and a shift spread them, where the
-/// standard hasher's rounds would cost more than the look they serve,
-/// asked for each texture of each call.
+/// A hasher for small keys looked up at every call: the addresses and
+/// serials a list looks its copies up by, asked for each texture of each
+/// call, and the slots of a view heap's pick backlog. One multiplication
+/// and a shift spread them, where the standard hasher's rounds would cost
+/// more than the look they serve.
 #[derive(Debug, Default, Clone, Copy)]
-struct Spread(u64);
+pub(crate) struct Spread(u64);
 
 impl std::hash::Hasher for Spread {
     fn finish(&self) -> u64 {
@@ -87,6 +88,10 @@ impl std::hash::Hasher for Spread {
 
     fn write_u64(&mut self, value: u64) {
         self.0 = (self.0 ^ value).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    }
+
+    fn write_u32(&mut self, value: u32) {
+        self.write_u64(u64::from(value));
     }
 
     fn write_usize(&mut self, value: usize) {
@@ -1194,6 +1199,32 @@ impl HostList {
             (start + bytes).checked_sub(address)?,
             (buffer.gpu + buffer.size).checked_sub(gpu)?,
         ))
+    }
+
+    /// The shader buffer of the copy of title memory holding `address` on
+    /// `host`, as a root view over it reads it: the address of its
+    /// interface, whether shaders may write it, and the byte of `address`
+    /// in it with the bytes from there to the copy's end, all of which are
+    /// asked to be brought up to date at submission; the copy the list
+    /// keeps borrowed. None when no copy holds it.
+    pub fn raw_at(&mut self, host: &Host, address: u64) -> Option<(usize, bool, u64, u64)> {
+        let copy = self.found.answer(host, address, 0)?;
+        let gpu = copy.gpu_at(address)?;
+        let (start, bytes) = copy.range();
+        let rest = (start + bytes).checked_sub(address)?;
+        refresh_in(
+            (&mut self.open_uses, &mut self.refreshing, &mut self.steps),
+            &copy,
+            (address, rest),
+        );
+        let buffer = copy.shader_buffer();
+        let offset = gpu.checked_sub(buffer.gpu)?;
+        let flags = unsafe { buffer.resource.GetDesc() }.Flags;
+        let writable = (flags
+            & windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
+            .0
+            != 0;
+        Some((buffer.resource.as_raw().addr(), writable, offset, rest))
     }
 
     /// The copy of title memory holding `length` bytes from `address` on

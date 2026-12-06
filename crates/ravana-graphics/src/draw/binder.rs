@@ -115,6 +115,12 @@ pub const PART_NAMES: [&str; PARTS] = [
 /// Since the parts line: the nanoseconds of each part of the binder.
 static SPENT: [AtomicU64; PARTS] = [const { AtomicU64::new(0) }; PARTS];
 
+thread_local! {
+    /// This thread's laps of the binder's parts not yet in [`SPENT`].
+    static HELD: crate::list::thin::HeldLaps<PARTS> =
+        const { std::cell::Cell::new(([0; PARTS], 0)) };
+}
+
 /// The nanoseconds each part of the binder took since the last ask, by
 /// [`PART_NAMES`], each counted from zero again.
 pub fn take_parts() -> [u64; PARTS] {
@@ -717,7 +723,7 @@ pub fn bind(
     recorder: &mut dyn Recorder,
 ) -> bool {
     let (heaps, host) = sources;
-    let mut laps = Laps::begin(&SPENT);
+    let mut laps = Laps::begin(&SPENT, &HELD);
     let Some(pc) = heaps.pc_heaps(inputs.title_heaps) else {
         if !NO_HEAPS_SAID.swap(true, Ordering::Relaxed) {
             tracing::warn!(target: "d3d12", "a call that cannot have both descriptor heaps set before its root signature is dropped");
@@ -819,7 +825,7 @@ pub fn bind_stage(
     recorder: &mut dyn Recorder,
 ) -> bool {
     let (heaps, host) = sources;
-    let mut laps = Laps::begin(&SPENT);
+    let mut laps = Laps::begin(&SPENT, &HELD);
     let Some(fresh) = tables(stage, inputs, (bound, &mut *heaps), &mut laps) else {
         return false;
     };

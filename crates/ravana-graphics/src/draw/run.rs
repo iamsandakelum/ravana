@@ -23,8 +23,7 @@ use ravana_core::switches::Rule;
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_BUFFER_SRV, D3D12_BUFFER_SRV_FLAG_RAW, D3D12_BUFFER_UAV, D3D12_BUFFER_UAV_FLAG_RAW,
     D3D12_CONSTANT_BUFFER_VIEW_DESC, D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
-    D3D12_GPU_DESCRIPTOR_HANDLE, D3D12_INDEX_BUFFER_VIEW,
-    D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_SHADER_RESOURCE_VIEW_DESC,
+    D3D12_GPU_DESCRIPTOR_HANDLE, D3D12_INDEX_BUFFER_VIEW, D3D12_SHADER_RESOURCE_VIEW_DESC,
     D3D12_SHADER_RESOURCE_VIEW_DESC_0, D3D12_SRV_DIMENSION_BUFFER, D3D12_UAV_DIMENSION_BUFFER,
     D3D12_UNORDERED_ACCESS_VIEW_DESC, D3D12_UNORDERED_ACCESS_VIEW_DESC_0, D3D12_VERTEX_BUFFER_VIEW,
     ID3D12CommandSignature, ID3D12DescriptorHeap, ID3D12GraphicsCommandList, ID3D12PipelineState,
@@ -346,24 +345,16 @@ impl CardHeaps<'_> {
         );
     }
 
-    /// The PC copy holding title `address` for a raw view, unordered where
-    /// it `writes`, all of it from there asked to be brought up to date at
-    /// submission, with the byte offset and bytes of the view in the
-    /// copy's shader buffer as [`skewed`] places them; none when no copy
+    /// The shader buffer of the PC copy holding title `address` for a raw
+    /// view, unordered where it `writes`, all of the copy from there asked
+    /// to be brought up to date at submission: the address of the buffer's
+    /// interface, whether shaders may write it, and the byte offset and
+    /// bytes of the view in it as [`skewed`] places them; none when no copy
     /// holds it.
-    fn raw_range(
-        &mut self,
-        address: u64,
-        writes: bool,
-    ) -> Option<(Arc<crate::memory::copy::Copy>, u64, u64)> {
-        let copy = self.list.copy_at(self.host, address, 0)?;
-        let gpu = copy.gpu_at(address)?;
-        let (start, bytes) = copy.range();
-        let rest = (start + bytes).checked_sub(address)?;
-        self.list.refresh(&copy, address, rest);
-        let offset = gpu.checked_sub(copy.shader_buffer().gpu)?;
+    fn raw_range(&mut self, address: u64, writes: bool) -> Option<(usize, bool, u64, u64)> {
+        let (resource, writable, offset, rest) = self.list.raw_at(self.host, address)?;
         let (offset, rest) = skewed(offset, rest, writes)?;
-        Some((copy, offset, rest))
+        Some((resource, writable, offset, rest))
     }
 }
 
@@ -400,33 +391,47 @@ impl Heaps for CardHeaps<'_> {
         let (title, pc) = self.view_heap()?;
         let device = self.host.device();
         let range = address.and_then(|address| self.raw_range(address, writes));
-        let range = range.filter(|(copy, _, _)| {
-            let resource = &copy.shader_buffer().resource;
-            let writable = (unsafe { resource.GetDesc() }.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS).0 != 0;
+        let range = range.filter(|&(_, writable, _, _)| {
             if writes && !writable && !UNWRITABLE_SAID.swap(true, Ordering::Relaxed) {
                 tracing::warn!(target: "d3d12", "a root unordered-access view over a copy shaders cannot write binds nothing");
             }
             writable || !writes
         });
-        let (copy, first, elements) = range.map_or((None, 0, 0), |(copy, offset, rest)| {
+        let (shown, first, elements) = range.map_or((0, 0, 0), |(shown, _, offset, rest)| {
             (
-                Some(copy),
+                shown,
                 offset / 4,
                 u32::try_from(rest / 4).unwrap_or(u32::MAX),
             )
         });
-        let resource = copy.as_ref().map(|copy| &copy.shader_buffer().resource);
         let view = OneView {
             heap: std::ptr::from_ref(pc).addr(),
             address: address.unwrap_or(0),
             writes,
-            resource: resource.map_or(0, |resource| resource.as_raw().addr()),
+            resource: shown,
             first,
             elements,
         };
         if let Some(slot) = self.list.one_view(&view) {
             return Some(pc.gpu(slot));
         }
+        let resource = address
+            .filter(|_| shown != 0)
+            .and_then(|address| self.list.copy_at(self.host, address, 0))
+            .map(|copy| copy.shader_buffer().resource.clone())
+            .filter(|resource| resource.as_raw().addr() == shown);
+        let (view, first, elements) = if resource.is_none() && shown != 0 {
+            let none = OneView {
+                resource: 0,
+                first: 0,
+                elements: 0,
+                ..view
+            };
+            (none, 0, 0)
+        } else {
+            (view, first, elements)
+        };
+        let resource = resource.as_ref();
         let slot = self.list.take_from(pc, 1, || title.made_card_side())?;
         let at = pc.cpu(slot);
         if writes {
@@ -507,7 +512,7 @@ impl Heaps for CardHeaps<'_> {
     }
 
     fn fresh(&mut self, table: &Fresh<'_>) -> Option<u32> {
-        let mut laps = Laps::begin(&FRESH_SPENT);
+        let mut laps = Laps::begin(&FRESH_SPENT, &FRESH_HELD);
         let (heap, pc) = self.view_heap()?;
         let start = usize::try_from(table.handle).ok()?;
         let first_title = heap.slot(start)?;
@@ -591,7 +596,7 @@ impl Heaps for CardHeaps<'_> {
     fn strides(&mut self, sweep: bool) -> Option<u64> {
         let (heap, pc) = self.view_heap()?;
         if sweep {
-            let mut laps = Laps::begin(&SWEEP_SPENT);
+            let mut laps = Laps::begin(&SWEEP_SPENT, &SWEEP_HELD);
             let passed = heap_pass::buffer_pass(self.host, self.list, heap);
             laps.lap(0);
             if passed {
@@ -728,7 +733,7 @@ pub(crate) fn bind_call(
     (call, indexed, threads, fold): (Call, bool, u32, u32),
 ) -> bool {
     let compute = call == Call::Dispatch;
-    let mut timing = Laps::begin(&BIND_SPENT);
+    let mut timing = Laps::begin(&BIND_SPENT, &BIND_HELD);
     pc.tables.begin_bind();
     let inputs = Inputs {
         roots: if compute {
@@ -808,6 +813,12 @@ const BIND_PART_NAMES: [&str; BIND_PARTS] = ["ahead", "binder", "buffers"];
 /// Since the parts line: the nanoseconds of each part of binding.
 static BIND_SPENT: [AtomicU64; BIND_PARTS] = [const { AtomicU64::new(0) }; BIND_PARTS];
 
+thread_local! {
+    /// This thread's laps of binding's parts not yet in [`BIND_SPENT`].
+    static BIND_HELD: crate::list::thin::HeldLaps<BIND_PARTS> =
+        const { std::cell::Cell::new(([0; BIND_PARTS], 0)) };
+}
+
 /// The parts of a table made afresh the parts line times, with
 /// `RAVANA_THIN_COSTS=1`.
 #[derive(Debug, Clone, Copy)]
@@ -833,6 +844,13 @@ pub const FRESH_PART_NAMES: [&str; FRESH_PARTS] = ["found", "noted", "mirrored",
 /// afresh.
 static FRESH_SPENT: [AtomicU64; FRESH_PARTS] = [const { AtomicU64::new(0) }; FRESH_PARTS];
 
+thread_local! {
+    /// This thread's laps of the tables made afresh not yet in
+    /// [`FRESH_SPENT`].
+    static FRESH_HELD: crate::list::thin::HeldLaps<FRESH_PARTS> =
+        const { std::cell::Cell::new(([0; FRESH_PARTS], 0)) };
+}
+
 /// The nanoseconds each part of the tables made afresh took since the last
 /// ask, by [`FRESH_PART_NAMES`], each counted from zero again.
 pub fn take_fresh_parts() -> [u64; FRESH_PARTS] {
@@ -843,6 +861,11 @@ pub fn take_fresh_parts() -> [u64; FRESH_PARTS] {
 /// buffer passes over view heaps took, at the first binds of their stride
 /// tables in a frame.
 static SWEEP_SPENT: [AtomicU64; 1] = [const { AtomicU64::new(0) }; 1];
+
+thread_local! {
+    /// This thread's laps of the buffer passes not yet in [`SWEEP_SPENT`].
+    static SWEEP_HELD: crate::list::thin::HeldLaps<1> = const { std::cell::Cell::new(([0; 1], 0)) };
+}
 
 /// The parts of running a draw, a dispatch or an indirect execution the
 /// parts line times, with `RAVANA_THIN_COSTS=1`.
@@ -901,13 +924,27 @@ const fn run_kind(call: Call) -> usize {
     }
 }
 
+thread_local! {
+    /// This thread's calls run and parts' laps, by kind, not yet in
+    /// [`PART_SPENT`], and the calls it holds them for.
+    static PART_HELD: std::cell::Cell<([[u64; PARTS + 1]; RUN_KINDS], u32)> =
+        const { std::cell::Cell::new(([[0; PARTS + 1]; RUN_KINDS], 0)) };
+}
+
 /// A call's parts timed as it runs, with `RAVANA_THIN_COSTS=1`: its kind,
-/// and when the part being timed began; nothing timed without the switch.
+/// when the part being timed began, its laps and whether it was run;
+/// handed to the thread's held laps when it goes, which reach the totals
+/// every [`crate::output::tally::BATCH`]th call of the thread's; nothing
+/// timed without the switch.
 struct Timed {
     /// Its place among the kinds.
     kind: usize,
     /// When the part being timed began.
     at: Option<Instant>,
+    /// Whether the call was run, and so counted.
+    run: bool,
+    /// Its laps, by part.
+    laps: [u64; PARTS],
 }
 
 impl Timed {
@@ -916,6 +953,8 @@ impl Timed {
         Self {
             kind,
             at: crate::list::thin::costs_on().then(Instant::now),
+            run: false,
+            laps: [0; PARTS],
         }
     }
 
@@ -926,11 +965,8 @@ impl Timed {
         };
         let now = Instant::now();
         let nanos = u64::try_from(now.duration_since(*at).as_nanos()).unwrap_or(u64::MAX);
-        if let Some(spent) = PART_SPENT
-            .get(self.kind)
-            .and_then(|kind| kind.get(part as usize + 1))
-        {
-            spent.fetch_add(nanos, Ordering::Relaxed);
+        if let Some(lap) = self.laps.get_mut(part as usize) {
+            *lap += nanos;
         }
         *at = now;
     }
@@ -942,10 +978,42 @@ impl Timed {
         if self.at.is_none() {
             return;
         }
-        if let Some(calls) = PART_SPENT.get(self.kind).and_then(|kind| kind.first()) {
-            calls.fetch_add(1, Ordering::Relaxed);
-        }
+        self.run = true;
         PARTS_TELLING.call_once(|| crate::output::meter::add_speaker(speak_parts));
+    }
+}
+
+impl Drop for Timed {
+    /// Hands the call's laps, and the call when it was run, to the
+    /// thread's held ones, adding those to the totals at every
+    /// [`crate::output::tally::BATCH`]th call.
+    fn drop(&mut self) {
+        if self.at.is_none() {
+            return;
+        }
+        let (kind, run, laps) = (self.kind, self.run, self.laps);
+        PART_HELD.with(|cell| {
+            let (mut held, mut calls) = cell.get();
+            if let Some(kept) = held.get_mut(kind) {
+                kept[0] += u64::from(run);
+                for (part, lap) in kept.iter_mut().skip(1).zip(laps) {
+                    *part += lap;
+                }
+            }
+            calls += 1;
+            if calls >= crate::output::tally::BATCH {
+                for (totals, kept) in PART_SPENT.iter().zip(&mut held) {
+                    for (total, value) in totals.iter().zip(kept.iter_mut()) {
+                        if *value != 0 {
+                            total.fetch_add(*value, Ordering::Relaxed);
+                            *value = 0;
+                        }
+                    }
+                }
+                calls = 0;
+            }
+            cell.set((held, calls));
+        });
     }
 }
 

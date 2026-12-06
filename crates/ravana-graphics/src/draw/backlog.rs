@@ -16,6 +16,9 @@
 //! long backlog. Writes and removals may be batched, 64 to a lock.
 
 use std::collections::HashMap;
+use std::hash::BuildHasherDefault;
+
+use crate::list::host::Spread;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -224,20 +227,23 @@ impl Shadow {
     }
 }
 
+/// A map by a view heap's slot, hashed through [`Spread`].
+type BySlot<V> = HashMap<u32, V, BuildHasherDefault<Spread>>;
+
 /// The pick backlog of one view heap.
 #[derive(Debug)]
 pub struct Backlog {
     /// The slots queued, dense.
     entries: Vec<Entry>,
     /// Where each slot's entry is.
-    index: HashMap<u32, usize>,
+    index: BySlot<usize>,
     /// What was learnt of fingerprinted slots.
-    prints: HashMap<u32, Print>,
+    prints: BySlot<Print>,
     /// The bytes mapped at the last upload of partly uploaded slots, at
     /// least 1.
-    partly: HashMap<u32, u64>,
+    partly: BySlot<u64>,
     /// The write each slot held for room was held at.
-    held: HashMap<u32, u64>,
+    held: BySlot<u64>,
     /// The last write number given.
     counter: u64,
     /// What the PC heap reads without the lock.
@@ -255,10 +261,10 @@ impl Backlog {
     pub fn new(shadow: Arc<Shadow>) -> Self {
         Self {
             entries: Vec::new(),
-            index: HashMap::new(),
-            prints: HashMap::new(),
-            partly: HashMap::new(),
-            held: HashMap::new(),
+            index: BySlot::default(),
+            prints: BySlot::default(),
+            partly: BySlot::default(),
+            held: BySlot::default(),
             counter: 0,
             shadow,
             hints: [0; 2],
@@ -334,9 +340,15 @@ impl Backlog {
 
     /// Forgets what was learnt of `slot`.
     fn forget(&mut self, slot: u32) {
-        self.prints.remove(&slot);
-        self.partly.remove(&slot);
-        self.held.remove(&slot);
+        if !self.prints.is_empty() {
+            self.prints.remove(&slot);
+        }
+        if !self.partly.is_empty() {
+            self.partly.remove(&slot);
+        }
+        if !self.held.is_empty() {
+            self.held.remove(&slot);
+        }
     }
 
     /// Puts `entry` in its slot's place, or last when the slot is not
