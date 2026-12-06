@@ -160,18 +160,19 @@ pub const TAB: Key = Key::scan(0x0F, false);
 /// The space bar.
 pub const SPACE: Key = Key::scan(0x39, false);
 
-/// F4, which with Alt closes the window.
+/// F4, Ravana's settings menu, which with Alt closes the window.
 pub const F4: Key = Key::scan(0x3E, false);
 
 /// F9, Ravana's switch for the mouse's capture.
 pub const F9: Key = Key::scan(0x43, false);
 
-/// Keys Ravana keeps: F1 to F3 for its panels, F9, the Windows keys and
-/// Print Screen.
-const RESERVED: [Key; 7] = [
+/// Keys Ravana keeps: F1 to F4 for its panels and menu, F9, the Windows
+/// keys and Print Screen.
+const RESERVED: [Key; 8] = [
     Key::scan(0x3B, false),
     Key::scan(0x3C, false),
     Key::scan(0x3D, false),
+    F4,
     F9,
     Key::scan(0x5B, true),
     Key::scan(0x5C, true),
@@ -461,6 +462,7 @@ mod tests {
         assert!(!Key::WHEEL_UP.is_mouse_button() && Key::WHEEL_UP.is_wheel());
         assert_ne!(Key::mouse(1), Key::mouse(2));
         assert!(Key::named("F1").unwrap().is_reserved());
+        assert!(Key::named("F4").unwrap().is_reserved());
         assert!(Key::named("F9").unwrap().is_reserved());
         assert!(Key::named("LWin").unwrap().is_reserved());
         assert!(!Key::named("F5").unwrap().is_reserved());

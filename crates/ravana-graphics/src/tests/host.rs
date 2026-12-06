@@ -209,7 +209,7 @@ fn check_host(host: &Host) {
     assert_eq!(host.removed(), None);
     let buffer = new_buffer(host);
     let pageable: ID3D12Pageable = buffer.cast().unwrap();
-    residency::make_resident(host.device(), &pageable).unwrap();
+    residency::make_resident(host.device(), &pageable, residency::Maker::Named).unwrap();
     host.mapped().wait(host.device()).unwrap();
     host.mapped().wait(host.device()).unwrap();
     let fence: ID3D12Fence =
@@ -1081,6 +1081,34 @@ fn mapping_waits_share_runs() {
     let (asked, covered) = host.mapped().counts();
     assert!(asked >= 32 || !residency::wanted());
     assert_eq!(covered, asked);
+}
+
+/// On the card, new memory made resident is counted by what it was made
+/// for: an upload buffer for lists under uploads, a write-back one for
+/// lists under buffers for lists, and one descriptors may name under named.
+#[test]
+fn residency_is_counted_by_maker() {
+    use crate::memory::factory::{self, Kind};
+    use crate::residency::{Maker, made_by};
+    let _turn = CARD.lock().unwrap_or_else(PoisonError::into_inner);
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    if !residency::wanted() {
+        return;
+    }
+    let before = [Maker::Upload, Maker::ForLists, Maker::Named].map(made_by);
+    let made = [
+        factory::make_for_lists(host, Kind::Upload, 64 << 10),
+        factory::make_for_lists(host, Kind::WriteBack, 64 << 10),
+        factory::make(host, Kind::Shared, 64 << 10),
+    ];
+    assert!(made.iter().all(Option::is_some));
+    let after = [Maker::Upload, Maker::ForLists, Maker::Named].map(made_by);
+    assert!(
+        after.iter().zip(before).all(|(&now, then)| now > then),
+        "{before:?} {after:?}"
+    );
 }
 
 /// Spec 01 3.12 with flights' order, on the card: two submissions' compares

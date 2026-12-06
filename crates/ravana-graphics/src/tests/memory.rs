@@ -561,16 +561,23 @@ fn unread_blocks_of_reserved_memory() {
 }
 
 /// Spec 01 3.18's idle time for windows by the PC's free memory, with
-/// figures of our own: five minutes with 16 GiB free, ten seconds with 8,
-/// five with 3, two with 1.
+/// figures of our own, as `RAVANA_QUICK_IDLE=1` keeps it: five minutes
+/// with 16 GiB free, ten seconds with 8, five with 3, two with 1; and by
+/// default three times those under five minutes, thirty, fifteen and six
+/// seconds.
 #[test]
 fn window_idle_terms() {
     use crate::memory::table::idle_ms;
-    assert_eq!(idle_ms(16 << 30), 300_000);
-    assert_eq!(idle_ms(12 << 30), 300_000);
-    assert_eq!(idle_ms(8 << 30), 10_000);
-    assert_eq!(idle_ms(3 << 30), 5_000);
-    assert_eq!(idle_ms(1 << 30), 2_000);
+    for quick in [true, false] {
+        assert_eq!(idle_ms(16 << 30, quick), 300_000);
+        assert_eq!(idle_ms(12 << 30, quick), 300_000);
+    }
+    assert_eq!(idle_ms(8 << 30, true), 10_000);
+    assert_eq!(idle_ms(3 << 30, true), 5_000);
+    assert_eq!(idle_ms(1 << 30, true), 2_000);
+    assert_eq!(idle_ms(8 << 30, false), 30_000);
+    assert_eq!(idle_ms(3 << 30, false), 15_000);
+    assert_eq!(idle_ms(1 << 30, false), 6_000);
 }
 
 /// On the card, spec 01 3.18: a window stays while something besides the
@@ -2167,6 +2174,114 @@ fn fills_flights_write_are_done_on_the_card() {
         assert_eq!(read[..16], [0x3C; 16]);
         assert!(read[16..].iter().all(|&byte| byte == 0x5A), "{read:?}");
         drop((upload, slots));
+    }
+    drop(copy);
+    unregister(base, object);
+    let _ = unsafe { ravana_sys::vm::free(memory, 0, 0x8000) };
+}
+
+/// On the card, with flights at stage 2 for this thread, no steps done on
+/// the card and read waits left to the lists: a submission of two lists,
+/// the second filling from bytes a flight held on the card behind a fence
+/// still writes, waits for that flight before the second list's steps, and
+/// that fill takes the bytes the flight wrote once it landed, while the
+/// first list's fill of bytes no flight writes was done before the wait: it
+/// holds the title's bytes as they were, not those a thread writes there a
+/// quarter of a second in, before it signals the fence at half a second.
+#[test]
+fn read_waits_wait_before_their_own_list() {
+    use crate::list::handoff::{LATE_TESTED, Run, Side};
+    use crate::list::host::{HostList, Step};
+    use crate::list::{card_steps, flights};
+    use windows::Win32::Graphics::Direct3D12::{D3D12_FENCE_FLAG_NONE, ID3D12Fence};
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    ravana_sys::probe::install();
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let size = 256 << 10;
+    let placement = ravana_sys::vm::Placement {
+        lowest: 0x1D_8000_0000,
+        highest: (1 << 37) - 1,
+        alignment: 64 << 10,
+        top_down: false,
+    };
+    let Ok(memory) = ravana_sys::vm::allocate(None, size, 0x20_3000, 0x04, placement) else {
+        return;
+    };
+    assert!(ravana_sys::safe::write(memory, &vec![0x5A; size]));
+    let base = u64::try_from(memory).unwrap();
+    let length = u64::try_from(size).unwrap();
+    let object = 0x5150_00A0_usize;
+    register(base, length, object);
+    let copy = crate::memory::table::find(host, base, length).unwrap();
+    if let Some(card) = copy.card() {
+        flights::force_stage(2);
+        card_steps::force(Some(0));
+        LATE_TESTED.store(true, std::sync::atomic::Ordering::Relaxed);
+        copy.refresh(base, length);
+        let blocker: ID3D12Fence =
+            unsafe { host.device().CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap();
+        crate::list::send::wait_sent();
+        unsafe { host.queue().Wait(&blocker, 1) }.unwrap();
+        let unblock = Unblock(blocker.clone());
+        let (offset, place) = (64_u64 << 10, 0x300_u64);
+        let mut list = HostList::fresh(host).unwrap();
+        list.declare_written(&copy, base + offset, 64 << 10);
+        let upload = written_by_card(&list, &card.card.resource, offset + place, 0x3C);
+        submit_alone(host, list);
+        let early = memory + (128 << 10);
+        let watchdog = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(250));
+            assert!(ravana_sys::safe::write(early, &[0x77; 256]));
+            std::thread::sleep(Duration::from_millis(250));
+            let _ = unsafe { blocker.Signal(1) };
+        });
+        let filled_at = |list: &HostList| {
+            list.steps().iter().find_map(|step| match step {
+                Step::Fill { into, .. } => Some(*into),
+                _ => None,
+            })
+        };
+        let mut first = HostList::fresh(host).unwrap();
+        assert!(first.fill(host, base + (128 << 10), 256).is_some());
+        let mut second = HostList::fresh(host).unwrap();
+        assert!(second.fill(host, base + offset + place, 256).is_some());
+        let (first_into, second_into) = (filled_at(&first).unwrap(), filled_at(&second).unwrap());
+        assert!(first.close().is_ok() && second.close().is_ok());
+        let started = Instant::now();
+        let sides = [first, second].map(|host| Side {
+            host,
+            uploads: Vec::new(),
+        });
+        Run {
+            sides: Vec::from(sides),
+            order: vec![0, 1],
+        }
+        .run(host);
+        let took = started.elapsed();
+        let read = |at: usize| {
+            let mut bytes = vec![0_u8; 256];
+            assert!(ravana_sys::safe::read(at, &mut bytes));
+            bytes
+        };
+        let (first_bytes, second_bytes) = (read(first_into), read(second_into));
+        let _ = watchdog.join();
+        drop(unblock);
+        flights::drain();
+        LATE_TESTED.store(false, std::sync::atomic::Ordering::Relaxed);
+        card_steps::force(None);
+        flights::force(false);
+        assert!(
+            took >= Duration::from_millis(300),
+            "the submission did not wait for the flight: {took:?}"
+        );
+        assert!(first_bytes.iter().all(|&byte| byte == 0x5A));
+        assert_eq!(second_bytes[..16], [0x3C; 16]);
+        assert!(second_bytes[16..].iter().all(|&byte| byte == 0x5A));
+        drop(upload);
     }
     drop(copy);
     unregister(base, object);

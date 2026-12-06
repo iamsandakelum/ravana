@@ -1,8 +1,9 @@
-//! Ravana's panels over the game's picture, shown and hidden with Ravana's
-//! own keys. F2 steps the status panel from hidden to a small counter of
-//! the frame rate, with the rate frame generation presents at in brackets
-//! while it runs, to the full panel of frame times, the card's work and
-//! memory, and back to hidden. `RAVANA_OVERLAY=0` turns the panels off.
+//! Ravana's panels over the game's picture, each shown and hidden with a
+//! key of Ravana's own: F1 the small counter of the frame rate the game
+//! draws, with the rate frame generation shows in brackets only while it
+//! makes frames; F2 the full panel of frame times, the card's work and
+//! memory. Both may show at once, the counter in the corner and the panel
+//! under it. `RAVANA_OVERLAY=0` turns the panels off.
 //!
 //! The panels must never cost the game a frame. These rules keep it so,
 //! and every change here keeps to them:
@@ -122,41 +123,32 @@ const LONGEST: usize = 4;
 /// One of Ravana's keys for its panels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Key {
-    /// F1, the settings menu.
-    Menu,
-    /// F2, the status panel.
+    /// F1, the counter.
+    Counter,
+    /// F2, the full status panel.
     Status,
     /// F3, the extended figures.
     Extended,
+    /// F4, the settings menu.
+    Menu,
 }
 
-/// Takes a press of one of Ravana's panel keys: F2 steps the status panel
-/// from hidden to the counter, to the full panel, to hidden. Nothing while
+/// Takes a press of one of Ravana's panel keys: F1 shows or hides the
+/// counter, F2 the full panel, each on its own. Nothing while
 /// `RAVANA_OVERLAY=0`.
 pub fn pressed(key: Key) {
     if !OVERLAY.on() {
         return;
     }
     EPOCH.get_or_init(Instant::now);
-    if key == Key::Status {
-        let step = |showing: u32| {
-            let next = match showing & (COUNTER | STATUS) {
-                0 => COUNTER,
-                COUNTER => STATUS,
-                _ => 0,
-            };
-            Some((showing & !(COUNTER | STATUS)) | next)
-        };
-        let before = SHOWING
-            .try_update(Ordering::AcqRel, Ordering::Acquire, step)
-            .unwrap_or_else(|before| before);
-        let now = match before & (COUNTER | STATUS) {
-            0 => "the counter",
-            COUNTER => "the full panel",
-            _ => "hidden",
-        };
-        tracing::info!(target: "host", now, "F2: the status panel");
-    }
+    let (bit, name) = match key {
+        Key::Counter => (COUNTER, "F1: the counter"),
+        Key::Status => (STATUS, "F2: the full panel"),
+        Key::Extended | Key::Menu => return,
+    };
+    let before = SHOWING.fetch_xor(bit, Ordering::AcqRel);
+    let now = if before & bit == 0 { "shown" } else { "hidden" };
+    tracing::info!(target: "host", now, "{name}");
     worker::wake();
 }
 

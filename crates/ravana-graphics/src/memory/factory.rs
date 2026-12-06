@@ -9,15 +9,18 @@
 //! with its size, and there is none. Upload buffers for copies come from
 //! a pool by size, spec 03 3.6: each of 64 KiB to 16 MiB in powers of two
 //! goes back to the pool once its list is reset, while the pool holds
-//! less than 256 MiB, or 16 MiB while the PC is short of memory, when the
-//! sweep trims it to that and no further, so a frame's sends still find
-//! their buffers; larger ones are made at their size and never kept, and
-//! those let go are dropped on the releasing thread.
+//! less than 256 MiB, the PC short of memory or not, as a buffer let go
+//! saves at most what the pool holds and one made again costs the kernel
+//! an allocation and a residency call; with `RAVANA_UPLOAD_TRIM=1` the
+//! pool holds 16 MiB while the PC is short, the sweep trimming it to that
+//! and no further, as before. Larger ones are made at their size and
+//! never kept, and those let go are dropped on the releasing thread.
 
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError};
 
+use ravana_core::switches::{Flag, Rule};
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_CPU_PAGE_PROPERTY_WRITE_BACK, D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES,
     D3D12_HEAP_TYPE, D3D12_HEAP_TYPE_CUSTOM, D3D12_HEAP_TYPE_DEFAULT, D3D12_HEAP_TYPE_READBACK,
@@ -175,8 +178,13 @@ fn made(host: &Host, kind: Kind, size: u64, named: bool) -> Option<Buffer> {
     crate::removal::name(&resource, || {
         format!("Ravana's {kind:?} buffer of {size} bytes")
     });
+    let maker = match (named, kind) {
+        (true, _) => residency::Maker::Named,
+        (false, Kind::Upload) => residency::Maker::Upload,
+        (false, _) => residency::Maker::ForLists,
+    };
     let refused = match resource.cast::<ID3D12Pageable>() {
-        Ok(pageable) => residency::make_resident(device, &pageable)
+        Ok(pageable) => residency::make_resident(device, &pageable, maker)
             .err()
             .map(|error| error.to_string()),
         Err(error) => Some(error.message()),
@@ -220,9 +228,30 @@ const LARGEST: u64 = 16 << 20;
 /// The most bytes the pool keeps: 256 MiB.
 const POOL_MOST: u64 = 256 << 20;
 
-/// The most bytes the pool keeps while the PC is short of memory, and what
-/// the sweep trims it to then: 16 MiB.
+/// The most bytes the pool keeps while the PC is short of memory with
+/// `RAVANA_UPLOAD_TRIM=1`, and what the sweep trims it to then: 16 MiB.
 pub const POOL_SHORT: u64 = 16 << 20;
+
+/// Whether the pool is trimmed to [`POOL_SHORT`] while the PC is short of
+/// memory: `RAVANA_UPLOAD_TRIM`, only when 1.
+static TRIM: Flag = Flag::new("RAVANA_UPLOAD_TRIM", Rule::OnlyIfOne);
+
+/// Whether the pool of upload buffers is trimmed to 16 MiB while the PC is
+/// short of memory.
+pub fn trims_when_short() -> bool {
+    TRIM.on()
+}
+
+/// The most bytes the pool keeps with the PC `short` of memory or not and
+/// the pool trimmed while short or not: 16 MiB while short and trimmed,
+/// else 256 MiB.
+pub const fn pool_limit(short: bool, trims: bool) -> u64 {
+    if short && trims {
+        POOL_SHORT
+    } else {
+        POOL_MOST
+    }
+}
 
 /// Upload buffers given back, one row per size from 64 KiB up.
 static POOL: Mutex<[Vec<Buffer>; 9]> = Mutex::new([const { Vec::new() }; 9]);
@@ -271,8 +300,8 @@ pub fn upload(host: &Host, size: u64) -> Option<Buffer> {
 
 /// Lets go of upload buffers the pool keeps until it holds `floor` bytes
 /// or less, the largest first, as the sweep trims it to 16 MiB while the
-/// PC is short of memory, dropped on the releasing thread: the bytes let
-/// go.
+/// PC is short of memory with `RAVANA_UPLOAD_TRIM=1`, dropped on the
+/// releasing thread: the bytes let go.
 pub fn trim_uploads(floor: u64) -> u64 {
     let mut gone = Vec::new();
     {
@@ -296,23 +325,14 @@ pub fn trim_uploads(floor: u64) -> u64 {
     freed
 }
 
-/// The most bytes the pool keeps now: 16 MiB while the PC is short of
-/// memory, else 256 MiB.
-fn pool_most() -> u64 {
-    if crate::resource::room::short() {
-        POOL_SHORT
-    } else {
-        POOL_MOST
-    }
-}
-
 /// Gives the upload buffer `buffer`, its list done with it, back to the
 /// pool when it is of a bucket's size and the pool stays within 256 MiB,
-/// or 16 MiB while the PC is short of memory; else it goes, dropped on the
-/// releasing thread.
+/// or 16 MiB while the PC is short of memory with `RAVANA_UPLOAD_TRIM=1`;
+/// else it goes, dropped on the releasing thread.
 pub fn give_back(buffer: Buffer) {
+    let most = pool_limit(crate::resource::room::short(), trims_when_short());
     if bucket(buffer.size) != Some(buffer.size)
-        || POOLED.load(Ordering::Relaxed) + buffer.size > pool_most()
+        || POOLED.load(Ordering::Relaxed) + buffer.size > most
     {
         crate::resource::release::elsewhere(buffer);
         return;

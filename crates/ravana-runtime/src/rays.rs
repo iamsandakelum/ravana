@@ -2,10 +2,13 @@
 //! settings reaches the game through its settings manager's apply, and
 //! code put at that function's start writes into the block, before the
 //! game copies and applies it, its ray-traced sun and local lights'
-//! shadows at quality 0 and its ray-traced shadows of distant lights and
-//! moving objects off, so the game lights the world its own other ways.
-//! `RAVANA_RAY_TRACING_OFF_DEEP=1` also sets its ray-tracing structures',
-//! global illumination's and reflections' quality to its lowest level.
+//! shadows at quality 0, its ray-traced shadows of distant lights and
+//! moving objects off, and its ray-tracing structures', global
+//! illumination's and reflections' quality at its lowest level, so the game
+//! lights the world its own other ways: with the shadows alone off its
+//! global illumination and reflections still take their traced paths,
+//! which find nothing, dark interiors and skin as bright as the sky.
+//! `RAVANA_RAY_TRACING_OFF_DEEP=0` turns off the shadows alone.
 //! The block's ray tracing fields are logged before and after the first
 //! time. Whatever the mode, a line each second tells the probe lighting's
 //! gate, the word its passes test beside it, the startup state, and the
@@ -21,10 +24,10 @@ use ravana_graphics::pipeline::builder;
 use ravana_sys::patch::{self, detour};
 use ravana_title::hooks::{BLOCK_SIZE, LOWEST_QUALITY, LightGates, RayFields};
 
-/// `RAVANA_RAY_TRACING_OFF_DEEP`: `1` also sets the structures', global
-/// illumination's and reflections' quality to the game's lowest level
-/// while ray tracing is off.
-static DEEP: Flag = Flag::new("RAVANA_RAY_TRACING_OFF_DEEP", Rule::OnlyIfOne);
+/// `RAVANA_RAY_TRACING_OFF_DEEP`, on unless `0`: while ray tracing is
+/// off, the structures', global illumination's and reflections' quality
+/// are set to the game's lowest level too, as well as its traced shadows.
+static DEEP: Flag = Flag::new("RAVANA_RAY_TRACING_OFF_DEEP", Rule::OnUnlessZero);
 
 /// The settings manager's apply as it was.
 static APPLY: AtomicUsize = AtomicUsize::new(0);
@@ -178,7 +181,7 @@ pub(crate) fn install(base: usize, build: Option<&str>) {
     let hook = apply as *const () as usize;
     match unsafe { detour::detour(base + site.offset, site.start, site.moved, hook, &APPLY) } {
         Ok(()) => {
-            tracing::info!(target: "d3d12", deep, "ray tracing off: the game's settings carry its traced shadows off into every block it applies");
+            tracing::info!(target: "d3d12", deep, "ray tracing off: the game's settings carry its traced shadows off, and when deep its structures, global illumination and reflections at their lowest, into every block it applies");
         }
         Err(error) => {
             tracing::warn!(target: "d3d12", %error, "ray tracing off: the game's settings apply could not be taken over; its ray tracing settings stay its own");

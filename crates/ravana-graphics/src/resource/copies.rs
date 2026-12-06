@@ -162,6 +162,9 @@ pub struct PcTexture {
     coarse_for_room: bool,
     /// When it was made.
     made: Instant,
+    /// Whether it holds a token's levels, which no title memory stands
+    /// behind: never asked, digested, uploaded from title memory or swept.
+    card_held: bool,
 }
 
 /// How long a copy counts as made a moment ago, for the stand-ins of the
@@ -349,6 +352,12 @@ impl PcTexture {
     /// Whether it lies in the PC's memory.
     pub fn in_pc(&self) -> bool {
         self.in_pc
+    }
+
+    /// Whether it holds a token's levels, which no title memory stands
+    /// behind.
+    pub fn card_held(&self) -> bool {
+        self.card_held
     }
 }
 
@@ -770,6 +779,7 @@ pub unsafe fn copy_of(resource: usize, ask: Ask) -> Option<Copies> {
             stuck_told: AtomicBool::new(false),
             coarse_for_room: coarse,
             made: Instant::now(),
+            card_held: false,
         };
         let made = MADE.fetch_add(1, Ordering::Relaxed) + 1;
         if made.is_power_of_two() {
@@ -1363,9 +1373,9 @@ fn twin_of(host: &Host, description: &ResourceDescription, format: u32) -> Optio
         )
     };
     let resident = made.as_ref().is_some_and(|texture| {
-        texture
-            .cast::<ID3D12Pageable>()
-            .is_ok_and(|pageable| residency::make_resident(device, &pageable).is_ok())
+        texture.cast::<ID3D12Pageable>().is_ok_and(|pageable| {
+            residency::make_resident(device, &pageable, residency::Maker::Texture).is_ok()
+        })
     }) && host.mapped().wait(device).is_ok();
     let Some(texture) = made.filter(|_| created.is_ok() && resident) else {
         crate::failure::if_lost(|| {
@@ -1421,6 +1431,64 @@ fn twin_of(host: &Host, description: &ResourceDescription, format: u32) -> Optio
         stuck_told: AtomicBool::new(true),
         coarse_for_room: false,
         made: Instant::now(),
+        card_held: false,
+    }))
+}
+
+/// A copy for levels only the card holds, a token's: a texture of
+/// `description`, the title's cut to start at title level `base`, made
+/// where copies are made and in copy-dest, its first use a copy into it.
+/// No title memory stands behind it, so it is never asked, digested,
+/// uploaded from title memory or swept; none when the host refuses it.
+pub fn card_levels(
+    host: &Host,
+    description: &ResourceDescription,
+    base: u32,
+) -> Option<Arc<PcTexture>> {
+    let Made {
+        texture,
+        format,
+        initial,
+        bytes,
+        in_pc,
+    } = make_texture(host, description, COPY_DEST, [0; 5])?;
+    crate::removal::name(&texture, || {
+        format!(
+            "streamed levels from level {base}, {}x{}x{} in format {}",
+            description.width, description.height, description.depth_or_array, description.format
+        )
+    });
+    Some(Arc::new(PcTexture {
+        texture,
+        state: AtomicU32::new(initial),
+        base,
+        in_pc,
+        serial: SERIALS.fetch_add(1, Ordering::Relaxed),
+        format,
+        taken: AtomicU64::new(0),
+        digest: AtomicU64::new(0),
+        unwatched: Mutex::new(Unwatched::new()),
+        hot_until: AtomicU64::new(0),
+        partly_at: AtomicU64::new(0),
+        written: AtomicBool::new(false),
+        uploads: AtomicU32::new(0),
+        uploaded_in: AtomicU64::new(0),
+        flags: host_flags(description.flags),
+        used: AtomicU64::new(0),
+        used_frame: AtomicU64::new(0),
+        bytes,
+        twin: None,
+        plane: None,
+        through: None,
+        of: OnceLock::new(),
+        behind: AtomicU32::new(0),
+        grown: AtomicBool::new(false),
+        coarser: AtomicU32::new(0),
+        made: Instant::now(),
+        blanked: AtomicBool::new(true),
+        stuck_told: AtomicBool::new(true),
+        coarse_for_room: false,
+        card_held: true,
     }))
 }
 
@@ -1690,9 +1758,9 @@ fn make_texture(
             }
         },
     };
-    let resident = texture
-        .cast::<ID3D12Pageable>()
-        .is_ok_and(|pageable| residency::make_resident(device, &pageable).is_ok());
+    let resident = texture.cast::<ID3D12Pageable>().is_ok_and(|pageable| {
+        residency::make_resident(device, &pageable, residency::Maker::Texture).is_ok()
+    });
     if !resident || host.mapped().wait(device).is_err() {
         tracing::warn!(target: "d3d12", width = description.width, height = description.height, format, "a host texture could not be made resident");
         return None;
