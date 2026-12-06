@@ -4,7 +4,8 @@
 //! descriptor's own offset and the root view's skew add up to; loads and
 //! stores of bytes and halves read and write only their bytes, at every
 //! place in a dword; what the path does not take refuses a store and
-//! leaves a load's registers missing, by name.
+//! leaves a load's registers missing, by name. The mesh records patch
+//! makes the tessellation pass's record X by one by one.
 
 use ravana_d3d::Gpu;
 
@@ -13,7 +14,8 @@ use super::card::{
     Around, DESCRIPTOR, Reading, SLOT, descriptor, gpus, lowered, validated, viewing,
 };
 use crate::emit::binding::{HostWord, UserWord, WordKind};
-use crate::encode::{LITERAL, int, mubuf, sop1, sopp, vop2};
+use crate::emit::named::whole_mesh_records;
+use crate::encode::{LITERAL, int, mubuf, sop1, sopp, vop1, vop2};
 use crate::native::ResourceKind;
 
 /// The dwords of the buffer a card case runs on.
@@ -541,5 +543,57 @@ fn bytes_and_halves_by_index() {
         let native = viewing(&words, Some((ResourceKind::Uav, stride)), 1);
         let refusal = lowered(&native, false).unwrap_err();
         assert_eq!(refusal.reason, NARROW_INDEX, "stride {stride}");
+    }
+}
+
+/// The short key of the tessellation pass the mesh records patch knows.
+const TESSELLATION: u64 = 0x792A_F18F_4CA4_C474;
+
+/// The words of a program shaped as the tessellation pass where the mesh
+/// records patch looks: 768 bytes, the moves of 0 into a record's Y and Z
+/// at bytes 0x1C4 and 0x1C8 and into its fourth word after them, and the
+/// record, X 9, stored at byte 0 of the root view.
+fn mesh_record_words() -> Vec<u32> {
+    let mut words = vec![sopp("s_nop", 0); 192];
+    let head = [
+        descriptor(Around::Plain),
+        vec![vop1("v_mov_b32", 4, int(9)), vop1("v_mov_b32", 20, int(0))],
+    ]
+    .concat();
+    words[..head.len()].copy_from_slice(&head);
+    words[0x1C4 / 4] = vop1("v_mov_b32", 5, int(0));
+    words[0x1C8 / 4] = vop1("v_mov_b32", 6, int(0));
+    words[0x22C / 4] = vop1("v_mov_b32", 7, int(0));
+    let tail = [
+        mubuf("buffer_store_dwordx4", 4, 20, DESCRIPTOR, int(0), 0).to_vec(),
+        vec![sopp("s_endpgm", 0)],
+    ]
+    .concat();
+    let at = words.len() - tail.len();
+    words[at..].copy_from_slice(&tail);
+    words
+}
+
+/// The mesh records patch makes the tessellation pass's record X by one by
+/// one: a program shaped as it comes back, under its short key, with its
+/// two moves of 0 made moves of 1, and stores 9, 1, 1, 0 on WARP and on
+/// the card where it stored 9, 0, 0, 0, every other dword kept; under
+/// another key, or patched already, it is left as it is.
+#[test]
+fn mesh_records_made_whole() {
+    let native = viewing(&mesh_record_words(), Some((ResourceKind::Uav, 1)), 1);
+    let mut patched = native.clone();
+    assert!(!whole_mesh_records(TESSELLATION ^ 1, &mut patched));
+    assert_eq!(patched.code, native.code);
+    assert!(whole_mesh_records(TESSELLATION, &mut patched));
+    assert!(!whole_mesh_records(TESSELLATION, &mut patched.clone()));
+    let mut gpus = gpus();
+    for (program, record) in [(native, [9, 0, 0, 0]), (patched, [9, 1, 1, 0])] {
+        let output = validated(&program);
+        for gpu in &mut gpus {
+            let after = ran(gpu, &output, &[0; 8]);
+            assert_eq!(after[..4], record);
+            assert_eq!(after[4..], filled()[4..]);
+        }
     }
 }

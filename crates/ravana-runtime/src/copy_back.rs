@@ -11,9 +11,20 @@
 //! retargeted to the buffer; the readers stand as they are. Every start and
 //! the call site are checked first, all or none. A buffer that cannot be
 //! made ends the run, as nothing of the game's stands behind its address.
+//!
+//! A read-back item the game makes over a texture the card writes, which
+//! the stream arena's item making asks about ([`item_block`]), reads a
+//! block of Ravana's holding the item's level, rows at the item's pitch,
+//! through the layout of the item's own description in the plain layout.
+//! The item's copy and the freeing of its destination run through Ravana
+//! first: a block of Ravana's is copied into in the game's list and given
+//! back, anything else goes on to the game's own code as before. Without
+//! both in place no item takes a block.
 
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
+use ravana_graphics::resource::read_backs;
 use ravana_sys::patch::{self, detour};
 use ravana_title::hooks::CopyBack;
 
@@ -77,9 +88,8 @@ fn to_u64(value: usize) -> u64 {
 /// holds while it reads; the run ends when there is none, as the reader
 /// would read memory of no one's.
 fn buffer_of(resource: usize, what: &str) -> u64 {
-    let address = ravana_graphics::host::host().and_then(|host| unsafe {
-        ravana_graphics::resource::read_backs::buffer_of(host, resource)
-    });
+    let address = ravana_graphics::host::host()
+        .and_then(|host| unsafe { read_backs::buffer_of(host, resource) });
     if let Some(address) = address {
         return to_u64(address);
     }
@@ -291,6 +301,245 @@ extern "system" fn query_target(_memory: u64, resource: u64) -> u64 {
     buffer_of(to_usize(resource), "the water query's target")
 }
 
+/// In a read-back item of the game's: its description, fourteen bytes.
+const ITEM_DESCRIPTION_AT: usize = 8;
+
+/// In a read-back item: where the processor reads it.
+const ITEM_SOURCE_AT: usize = 0x18;
+
+/// In a read-back item: its bytes, four.
+const ITEM_SIZE_AT: usize = 0x24;
+
+/// In a read-back item: its level, then its slice, four bytes each.
+const ITEM_LEVEL_AT: usize = 0x40;
+
+/// In a read-back item: its kind, a byte.
+const ITEM_KIND_AT: usize = 0x48;
+
+/// In a read-back item: its copy's destination.
+const ITEM_DESTINATION_AT: usize = 0x50;
+
+/// In a read-back item: its row pitch, four bytes.
+const ITEM_PITCH_AT: usize = 0x58;
+
+/// In the game's texture: its bind flags, two bytes.
+const TEXTURE_BIND_AT: usize = 0xE;
+
+/// In the game's texture: its memory flags, a byte.
+const TEXTURE_MEMORY_AT: usize = 0x10;
+
+/// In a layout object's methods: `fn(layout, x, y, z, level) -> offset`
+/// of an element.
+const LAYOUT_OFFSET_SLOT: usize = 16;
+
+/// In a layout object's methods: `fn(layout) -> bytes` it lays out.
+const LAYOUT_SIZE_SLOT: usize = 56;
+
+/// The game's own copy of a read-back item, run for a destination of no
+/// block of Ravana's.
+static ITEM_COPY: AtomicUsize = AtomicUsize::new(0);
+
+/// The game's own freeing of a read-back item's destination, run for a
+/// destination of no block of Ravana's.
+static ITEM_FREE: AtomicUsize = AtomicUsize::new(0);
+
+/// Whether the item's copy and freeing run through Ravana, so an item may
+/// take a block.
+static ITEMS_ON: AtomicBool = AtomicBool::new(false);
+
+/// Whether an item's layout was said to place rows other than its pitch
+/// apart.
+static ROWS_SAID: AtomicBool = AtomicBool::new(false);
+
+/// Whether an item left with its texture's memory was said.
+static REFUSED_SAID: AtomicBool = AtomicBool::new(false);
+
+/// The key of the layout a read-back item over a texture the card writes
+/// reads its block through: the item's `description`, its first fourteen
+/// bytes, in the plain layout, its swizzle mode at byte 8 none and byte 0xC
+/// without 0x10, which would ask for a tiled mode; the texture's memory
+/// flags' low two bits at byte 0xE; its first level, all zeros from byte
+/// 0x10; the texture's bind flags from byte 0x18 and the item's kind at
+/// byte 0x1C.
+fn plain_key(description: [u8; 14], memory: u8, bind: u16, kind: u8) -> [u64; 4] {
+    let mut key = [0_u8; 32];
+    key[..14].copy_from_slice(&description);
+    key[8] = 0;
+    key[0xC] &= !0x10;
+    key[0xE] = memory & 3;
+    key[0x18..0x1C].copy_from_slice(&u32::from(bind).to_le_bytes());
+    key[0x1C] = kind;
+    std::array::from_fn(|word| {
+        let mut bytes = [0_u8; 8];
+        bytes.copy_from_slice(&key[word * 8..word * 8 + 8]);
+        u64::from_le_bytes(bytes)
+    })
+}
+
+/// For the stream arena's making of the read-back item at `item` over the
+/// game's texture at `texture`, whose `layout` and `set_layout` make and
+/// set the layout an item reads through: an item over a texture the card
+/// writes reads a block of Ravana's, as its copy's destination and its
+/// source, of its level and slice, rows at its pitch, as large as the
+/// layout of its own description in the plain layout says it is, which it
+/// reads through; that size, which the item takes. None, the item left to
+/// the arena's own steps, for any other texture, with items not run
+/// through Ravana, or where no layout or block could be made, said once.
+///
+/// # Safety
+///
+/// `item` is the game's read-back item in its making, its pitch and level
+/// bytes set; `texture` its texture; `layout` and `set_layout` the game's.
+pub(crate) unsafe fn item_block(
+    item: usize,
+    texture: usize,
+    layout: unsafe extern "system" fn(*const u64) -> usize,
+    set_layout: unsafe extern "system" fn(usize, usize),
+) -> Option<u64> {
+    if !ITEMS_ON.load(Ordering::Acquire) {
+        return None;
+    }
+    let resource = unsafe { resource_of(texture) };
+    if !unsafe { read_backs::card_written(resource) } {
+        return None;
+    }
+    let key = plain_key(
+        unsafe { peek::<[u8; 14]>(item + ITEM_DESCRIPTION_AT) },
+        unsafe { peek::<u8>(texture + TEXTURE_MEMORY_AT) },
+        unsafe { peek::<u16>(texture + TEXTURE_BIND_AT) },
+        unsafe { peek::<u8>(item + ITEM_KIND_AT) },
+    );
+    let made = unsafe { layout(key.as_ptr()) };
+    let block = ravana_graphics::host::host()
+        .filter(|_| made != 0)
+        .and_then(|host| unsafe { item_block_of(host, item, resource, made) });
+    let Some((block, size)) = block else {
+        if !REFUSED_SAID.swap(true, Ordering::Relaxed) {
+            tracing::warn!(target: "d3d12", texture = format_args!("{resource:#x}"), "a read-back item of a texture the card writes found no block; it reads the texture's memory as it stands");
+        }
+        return None;
+    };
+    unsafe { set_layout(item, made) };
+    unsafe { poke::<u64>(item + ITEM_DESTINATION_AT, to_u64(block)) };
+    unsafe { poke::<u64>(item + ITEM_SOURCE_AT, to_u64(block)) };
+    unsafe { poke::<u32>(item + ITEM_SIZE_AT, size) };
+    Some(u64::from(size))
+}
+
+/// The block of the item at `item` over the texture whose resource object
+/// is at `resource`, made on `host`, and the bytes the layout `made` lays
+/// out, which the block holds at least; rows the layout places other than
+/// the item's pitch apart are said once.
+///
+/// # Safety
+///
+/// As [`item_block`]; `made` is a layout object of the game's.
+unsafe fn item_block_of(
+    host: &ravana_graphics::host::Host,
+    item: usize,
+    resource: usize,
+    made: usize,
+) -> Option<(usize, u32)> {
+    let methods = unsafe { peek::<usize>(made) };
+    let size_slot = unsafe { peek::<usize>(methods + LAYOUT_SIZE_SLOT) };
+    let size_of: unsafe extern "system" fn(usize) -> u64 =
+        unsafe { std::mem::transmute_copy(&size_slot) };
+    let offset_slot = unsafe { peek::<usize>(methods + LAYOUT_OFFSET_SLOT) };
+    let offset_of: unsafe extern "system" fn(usize, u32, u32, u32, u32) -> u64 =
+        unsafe { std::mem::transmute_copy(&offset_slot) };
+    let pitch = unsafe { peek::<u32>(item + ITEM_PITCH_AT) };
+    let size = u32::try_from(unsafe { size_of(made) } & u64::from(u32::MAX)).unwrap_or(0);
+    let row = unsafe { offset_of(made, 0, 1, 0, 0) };
+    if row != u64::from(pitch) && !ROWS_SAID.swap(true, Ordering::Relaxed) {
+        tracing::warn!(target: "d3d12", row, pitch, "a read-back item's layout places its rows other than its pitch apart; its reader finds texels where the block does not hold them");
+    }
+    let level = unsafe { peek::<u32>(item + ITEM_LEVEL_AT) };
+    let slice = unsafe { peek::<u32>(item + ITEM_LEVEL_AT + 4) };
+    let bytes = unsafe { peek::<u32>(item + ITEM_SIZE_AT) };
+    let block =
+        unsafe { read_backs::item_block(host, resource, (level, slice), pitch, size.max(bytes)) }?;
+    Some((block, size))
+}
+
+/// The list of the game's graphics context at `context`, begun as the
+/// game begins it when there is none; 0 when it still has none.
+///
+/// # Safety
+///
+/// `context` is the game's graphics context.
+unsafe fn list_of(context: usize) -> usize {
+    let back = &at().back;
+    let list = unsafe { peek::<usize>(context + back.globals.list_at) };
+    if list != 0 {
+        return list;
+    }
+    let begin: extern "system" fn(u64) -> u64 = unsafe { function(back.calls.list_begin) };
+    let _ = begin(to_u64(context + back.globals.list_begin_at));
+    unsafe { peek::<usize>(context + back.globals.list_at) }
+}
+
+/// In front of the read-back item's copy, `(context, item)`: an item whose
+/// destination is a block of Ravana's has the copy of its texture's level
+/// recorded into the block in the context's list, begun first when there
+/// is none, where the game records its copy; any other goes on to the
+/// game's own.
+extern "system" fn item_copy(context: u64, item: u64) -> u64 {
+    let destination = to_usize(unsafe { peek::<u64>(to_usize(item) + ITEM_DESTINATION_AT) });
+    if destination != 0 && read_backs::is_item_block(destination) {
+        let list = unsafe { list_of(to_usize(context)) };
+        if list != 0 {
+            let list = std::ptr::with_exposed_provenance_mut(list);
+            let _ = unsafe { read_backs::item_copy(list, destination) };
+        }
+        return 0;
+    }
+    let game: extern "system" fn(u64, u64) -> u64 =
+        unsafe { std::mem::transmute_copy(&ITEM_COPY.load(Ordering::Acquire)) };
+    game(context, item)
+}
+
+/// In front of the freeing of a read-back item's destination, `(item)`: a
+/// block of Ravana's goes back and the destination is cleared; any other
+/// goes on to the game's own.
+extern "system" fn item_free(item: u64) -> u64 {
+    let at_item = to_usize(item);
+    let destination = to_usize(unsafe { peek::<u64>(at_item + ITEM_DESTINATION_AT) });
+    if destination != 0 && read_backs::item_free(destination) {
+        unsafe { poke::<u64>(at_item + ITEM_DESTINATION_AT, 0) };
+        return 0;
+    }
+    let game: extern "system" fn(u64) -> u64 =
+        unsafe { std::mem::transmute_copy(&ITEM_FREE.load(Ordering::Acquire)) };
+    game(item)
+}
+
+/// Places Ravana in front of the read-back item's copy and freeing in the
+/// image at `base`, both or neither in use: items take blocks only once
+/// both are placed, a failure said.
+fn place_items(back: &CopyBack, base: usize) {
+    let hooks = [
+        item_copy as *const () as usize,
+        item_free as *const () as usize,
+    ];
+    let originals = [&ITEM_COPY, &ITEM_FREE];
+    for (((name, function), hook), original) in back.items().into_iter().zip(hooks).zip(originals) {
+        let placed = unsafe {
+            detour::detour(
+                base + function.offset,
+                function.start,
+                function.moved,
+                hook,
+                original,
+            )
+        };
+        if let Err(error) = placed {
+            tracing::warn!(target: "d3d12", function = name, %error, "the read-back items could not be run through Ravana; those over textures the card writes read the texture's memory as it stands");
+            return;
+        }
+    }
+    ITEMS_ON.store(true, Ordering::Release);
+}
+
 /// The code a call is sent through to reach `hook`, anywhere: the hook's
 /// address loaded and jumped to, so its return comes back to the call.
 fn jump_to(hook: usize) -> Vec<u8> {
@@ -305,7 +554,7 @@ fn jump_to(hook: usize) -> Vec<u8> {
 /// all or none, every start and the call site checked first; said either
 /// way. Called before the game runs.
 pub(crate) fn install(base: usize, build: Option<&str>) {
-    if !ravana_graphics::resource::read_backs::wanted() {
+    if !read_backs::wanted() {
         return;
     }
     let Some(back) = build
@@ -326,13 +575,11 @@ pub(crate) fn install(base: usize, build: Option<&str>) {
         .and_then(ravana_title::hooks::hooks)
         .map(|hooks| hooks.write_combined.layout)
     {
-        ravana_graphics::resource::read_backs::read_maps(
-            ravana_graphics::resource::read_backs::LockLayout {
-                texture: layout.lock_buffer_at,
-                resource: TEXTURE_RESOURCE_AT,
-                mode: layout.lock_mode_at,
-            },
-        );
+        read_backs::read_maps(read_backs::LockLayout {
+            texture: layout.lock_buffer_at,
+            resource: TEXTURE_RESOURCE_AT,
+            mode: layout.lock_mode_at,
+        });
     }
     let site = back.query_read;
     let stub = jump_to(query_target as *const () as usize);
@@ -354,12 +601,37 @@ pub(crate) fn install(base: usize, build: Option<&str>) {
             std::process::abort();
         }
     }
+    place_items(&back, base);
     tracing::info!(target: "d3d12", "the game's views of the textures the card writes take their read-back buffers (RAVANA_TEXTURE_READBACKS)");
 }
 
 #[cfg(test)]
 mod tests {
-    use super::jump_to;
+    use super::{jump_to, plain_key};
+
+    /// An item's layout key is its description in the plain layout: the
+    /// swizzle mode none and the tiled ask taken from its flags byte, the
+    /// memory flags' low two bits, the first level, the bind flags and the
+    /// kind, the description's other bytes as given.
+    #[test]
+    fn items_read_through_their_description_s_plain_layout() {
+        let description = [
+            0x40, 0x00, 0x10, 0x00, 0x01, 0x00, 0x03, 0x1C, 0x0D, 0x00, 0x00, 0x00, 0x13, 0x00,
+        ];
+        let key = plain_key(description, 0xFE, 0x0128, 7);
+        let bytes: Vec<u8> = key.iter().flat_map(|word| word.to_le_bytes()).collect();
+        assert_eq!(&bytes[..8], &description[..8]);
+        assert_eq!(bytes[8], 0);
+        assert_eq!(&bytes[9..0xC], &[0, 0, 0]);
+        assert_eq!(bytes[0xC], 0x03);
+        assert_eq!(bytes[0xD], 0);
+        assert_eq!(bytes[0xE], 2);
+        assert_eq!(bytes[0xF], 0);
+        assert_eq!(&bytes[0x10..0x18], &[0; 8]);
+        assert_eq!(&bytes[0x18..0x1C], &[0x28, 0x01, 0, 0]);
+        assert_eq!(bytes[0x1C], 7);
+        assert_eq!(&bytes[0x1D..], &[0; 3]);
+    }
 
     /// A call goes through a load of the hook's address and a jump to it.
     #[test]

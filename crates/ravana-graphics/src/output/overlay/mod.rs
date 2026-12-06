@@ -64,13 +64,17 @@
 mod blend;
 mod extended;
 mod figures;
+mod fit;
 mod frames;
 mod handoff;
+mod limit;
 pub mod menu;
 mod paint;
 mod panel;
 mod pill;
 mod ring;
+#[cfg(test)]
+mod scenes;
 mod sheets;
 mod shown;
 mod status;
@@ -88,7 +92,7 @@ use std::time::{Duration, Instant};
 use ravana_core::overlay::PanelSize;
 use ravana_core::switches::{Flag, Rule, Text};
 
-pub use figures::{line_second, second};
+pub use figures::{line_second, lists_second, memory_told, second};
 pub(crate) use sheets::Output;
 pub(crate) use shown::{Recorded, Shown};
 
@@ -266,6 +270,12 @@ pub fn presented(now: Instant) {
 /// Whether the extended figures show.
 fn extended() -> bool {
     SHOWING.load(Ordering::Relaxed) & EXTENDED != 0
+}
+
+/// Whether the full panel or the extended figures show, either of which
+/// reads the figures published while one does.
+fn figures_shown() -> bool {
+    SHOWING.load(Ordering::Relaxed) & (STATUS | EXTENDED) != 0
 }
 
 /// Whether any panel shows.

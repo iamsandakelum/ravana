@@ -735,6 +735,45 @@ fn idle_blocks_come_back_past_the_line() {
     drop((idle_title, shown_title));
 }
 
+/// On the card, with the pool kept to the card's line and the card past
+/// it: a texture that finds no free piece, the card levels of a streamed
+/// texture or a copy made small for want of room, has a block made for it
+/// all the same and is cut from it, never made apart, each such block
+/// counted.
+#[test]
+fn past_line_textures_take_a_block_all_the_same() {
+    use crate::resource::copies::card_levels;
+    use crate::resource::levels::small_base;
+    use crate::resource::pool::{BUDGET_TESTED, FRESH_TESTED, made_past_line, pooled};
+    use crate::resource::room::read;
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    ravana_sys::probe::install();
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let gib = 1_u64 << 30;
+    read((100 * gib, gib), (0, 0), false);
+    let description = texture(2048, 2048, 12, 28, 9, 0);
+    let (title, out) = placed(&description);
+    BUDGET_TESTED.store(true, Ordering::Relaxed);
+    FRESH_TESTED.store(true, Ordering::Relaxed);
+    let before = made_past_line();
+    let level = card_levels(host, &texture(256, 256, 9, 28, 9, 0), 0).unwrap();
+    let (copy, _) = unsafe { copy_of(out.expose_provenance(), Ask::Make) }.unwrap();
+    FRESH_TESTED.store(false, Ordering::Relaxed);
+    BUDGET_TESTED.store(false, Ordering::Relaxed);
+    read((0, 0), (0, 0), false);
+    assert!(pooled(level.texture()));
+    assert!(made_past_line() >= before + 2);
+    assert_eq!(copy.base(), small_base(&description, 0));
+    assert!(pooled(copy.texture()));
+    drop((level, copy));
+    release(out);
+    drop(title);
+}
+
 /// On the card, spec 07 3.5 as the spec keeps what the card wrote: a copy
 /// holding the levels from the third that the card wrote is not grown for
 /// a view from the first level, as the copy made in its place would be

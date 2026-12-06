@@ -6,9 +6,11 @@
 //! The tile list's lanes reserve their slots one each instead of the first
 //! lane reserving the whole console wave's, whose hand-over across the two
 //! host waves went wrong; and its class test sends every tile to the plain
-//! list, as the list with local lights never ends its loops there. A
-//! program is known by its container's digest and checked by its code's
-//! length, a hash or the words a patch changes.
+//! list, as the list with local lights never ends its loops there. With
+//! the mesh records switch, on any host, the tessellation pass stores its
+//! mesh records as X by one by one, so the card can run them as made. A
+//! program is known by its container's digest or short key and checked by
+//! its code's length, a hash or the words a patch changes.
 
 use crate::ShaderError;
 use crate::native::{self, Stage};
@@ -305,6 +307,61 @@ fn append_each(code: &mut [u8]) -> Option<()> {
             .copy_from_slice(bytes.get(..end - start)?);
     }
     Some(())
+}
+
+/// A program the mesh records patch changes: its short key, its code's
+/// length, and the words changed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct MeshRecords {
+    /// Its container's short key.
+    key: u64,
+    /// The code's bytes.
+    length: usize,
+    /// The words changed.
+    words: [Word; 2],
+}
+
+/// The tessellation pass, which stores each batch's mesh record as X, 0,
+/// 0, 0 at 0x24c: its two moves of inline 0 into the record's Y and Z,
+/// made moves of inline 1.
+const MESH_RECORDS: MeshRecords = MeshRecords {
+    key: 0x792A_F18F_4CA4_C474,
+    length: 768,
+    words: [
+        Word {
+            at: 0x1C4,
+            expected: 0x7E0A_0280,
+            put: 0x7E0A_0281,
+        },
+        Word {
+            at: 0x1C8,
+            expected: 0x7E0C_0280,
+            put: 0x7E0C_0281,
+        },
+    ],
+};
+
+/// Whether `program`, of the console container whose short key is `key`,
+/// is the tessellation pass and was made to store its mesh records as X
+/// by one by one, which the console's mesh dispatch reads as it reads X
+/// with Y and Z 0, so the card can run them as made: its moves of 0 into
+/// each record's Y and Z made moves of 1. Any other program, or this one
+/// with other code, is left as it is.
+pub fn whole_mesh_records(key: u64, program: &mut native::Program) -> bool {
+    let patch = MESH_RECORDS;
+    let known = key == patch.key
+        && program.stage == Stage::Cs
+        && program.code.len() == patch.length
+        && patch
+            .words
+            .iter()
+            .all(|word| word_at(&program.code, word.at) == Some(word.expected));
+    if known {
+        for word in patch.words {
+            put_word(&mut program.code, word.at, word.put);
+        }
+    }
+    known
 }
 
 /// The little-endian word of `code` at byte `at`; none past its end.

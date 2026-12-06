@@ -1605,7 +1605,9 @@ impl Copy {
     /// with the rest of `landings` once the job is done; else at the
     /// game's address, its guards opened first and the write noted while a
     /// submission query stands. The pages put in are noted landed for the
-    /// echo take.
+    /// echo take. With `RAVANA_LAND_LATE=1` it is held back to the game's
+    /// first touch instead where [`super::late::defer`] takes it, `held`
+    /// taking the card's bytes now.
     fn land(
         &self,
         from: u64,
@@ -1618,6 +1620,9 @@ impl Copy {
             return;
         };
         let title = usize::try_from(self.start + from).unwrap_or(0);
+        if super::late::defer(self, title, fetched, held, parts) {
+            return;
+        }
         let frame = crate::queue::presents();
         let landed = ravana_watch::merge::land(
             title,

@@ -9,7 +9,9 @@
 //! it, the card memory each of Ravana's pools holds from its own counters,
 //! the pipelines left to make, and once, the machine: the console and the
 //! game's build, the processor's cores, clock and threads, the memory and
-//! its modules, and the card.
+//! its modules, and the card. While the full panel or the extended figures
+//! show, the lines that count them publish whole the meter's second, the
+//! list threads' second and where memory goes.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
@@ -70,6 +72,20 @@ static WHOLE_SECOND: Whole<WHOLE_FIGURES> = Whole::new();
 /// room, a frame each.
 static LINE: Whole<4> = Whole::new();
 
+/// The list threads' last second: the game's list calls they applied and
+/// their milliseconds applying them, a frame each.
+static LISTS: Whole<2> = Whole::new();
+
+/// The figures where memory goes is told in, in mebibytes: the copies'
+/// use of the card and their line there, of the PC's memory the card
+/// reads and their line there, the texture pool's blocks on the card and
+/// the room in them, the textures made apart from them, the card sides of
+/// buffer copies and windows, and the exact copies.
+pub(crate) const MEMORY_FIGURES: usize = 9;
+
+/// Where memory goes as last told.
+static MEMORY: Whole<MEMORY_FIGURES> = Whole::new();
+
 /// Takes the meter's figures of a second, `figures`, a frame each, the
 /// frame `milliseconds` long: a few stores on the meter's own
 /// once-a-second path, and the whole second while the extended figures
@@ -80,7 +96,7 @@ pub fn second(figures: &meter::Figures, milliseconds: f64) {
     for (slot, value) in SECOND.iter().zip(head.into_iter().chain(parts)) {
         slot.store(value.to_bits(), Ordering::Relaxed);
     }
-    if !super::extended() {
+    if !super::figures_shown() {
         return;
     }
     let head = [milliseconds, figures.preparing];
@@ -123,6 +139,96 @@ pub fn line_second(depth: f64, deepest: u64, working: f64, room: f64) {
     if super::extended() {
         LINE.write(&[depth, deepest as f64, working, room]);
     }
+}
+
+/// Takes the list threads' last second while the full panel or the
+/// extended figures show: the game's list calls they `applied` and their
+/// `applying` milliseconds, a frame each.
+pub fn lists_second(applied: f64, applying: f64) {
+    if super::figures_shown() {
+        LISTS.write(&[applied, applying]);
+    }
+}
+
+/// Takes where memory goes as told, `figures` as `MEMORY_FIGURES` lists
+/// them, while the full panel or the extended figures show.
+pub fn memory_told(figures: &[u64; MEMORY_FIGURES]) {
+    if super::figures_shown() {
+        MEMORY.write(&figures.map(|mib| f64::from(u32::try_from(mib).unwrap_or(u32::MAX))));
+    }
+}
+
+/// The list threads' last second; none before the first told while a
+/// panel of figures showed.
+pub(super) fn lists() -> Option<Lists> {
+    let [applied, applying] = LISTS.read()?;
+    Some(Lists { applied, applying })
+}
+
+/// Where memory goes as last told; none before the first told while a
+/// panel of figures showed.
+pub(super) fn memory() -> Option<Memory> {
+    let [
+        card,
+        card_line,
+        pc,
+        pc_line,
+        blocks,
+        blocks_free,
+        apart,
+        sides,
+        exact,
+    ] = MEMORY.read()?;
+    Some(Memory {
+        card,
+        card_line,
+        pc,
+        pc_line,
+        blocks,
+        blocks_free,
+        apart,
+        sides,
+        exact,
+    })
+}
+
+/// The list threads' second, a frame each.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub(super) struct Lists {
+    /// The game's list calls applied.
+    pub applied: f64,
+    /// The milliseconds applying them, on all the threads.
+    pub applying: f64,
+}
+
+impl Lists {
+    /// The milliseconds a call took; none without calls.
+    pub(super) fn per_call(&self) -> Option<f64> {
+        (self.applied > 0.0).then(|| self.applying / self.applied)
+    }
+}
+
+/// Where memory goes, in mebibytes.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub(super) struct Memory {
+    /// The copies' use of the card.
+    pub card: f64,
+    /// Their line on the card.
+    pub card_line: f64,
+    /// Their use of the PC's memory the card reads.
+    pub pc: f64,
+    /// Their line there.
+    pub pc_line: f64,
+    /// The texture pool's blocks on the card.
+    pub blocks: f64,
+    /// The room in those blocks no texture holds.
+    pub blocks_free: f64,
+    /// Textures made on the card apart from the blocks.
+    pub apart: f64,
+    /// The card sides of buffer copies and windows.
+    pub sides: f64,
+    /// Exact copies.
+    pub exact: f64,
 }
 
 /// The meter's last whole second as the extended figures read it; none
@@ -417,11 +523,6 @@ impl Preparing {
             flights: part(2),
             refresh: part(3),
         })
-    }
-
-    /// The milliseconds in none of the named parts.
-    pub(super) fn other(&self) -> f64 {
-        (self.all - self.watch - self.lead_ins - self.flights - self.refresh).max(0.0)
     }
 }
 

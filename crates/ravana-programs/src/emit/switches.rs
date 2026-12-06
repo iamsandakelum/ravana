@@ -19,24 +19,28 @@ const NVIDIA_FLOAT: u32 = 0x17;
 const RDNA_FLOAT: u32 = 15;
 
 /// What the emitter does beyond the plain translation: the clean-up passes
-/// in the low five bits, then the lowering's first-lane shortcut and wide
-/// loads.
+/// in the low five bits, then the lowering's first-lane shortcut, wide
+/// loads and constant rows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Optimisation(u32);
 
 impl Optimisation {
     /// Every pass and the first-lane shortcut; no wide loads, as the driver
-    /// joins neighbouring loads itself.
+    /// joins neighbouring loads itself, and no constant rows, each its own
+    /// switch until a run shows it.
     pub const DEFAULT: Self = Self(63);
 
     /// The bits that mean something.
-    const BITS: u32 = 127;
+    const BITS: u32 = 255;
 
     /// The first-lane shortcut's bit.
     const FIRST_LANE: u32 = 32;
 
     /// The wide loads' bit.
     const WIDE_LOADS: u32 = 64;
+
+    /// The constant rows' bit.
+    const CONSTANT_ROWS: u32 = 128;
 
     /// The setting `text` makes: the default when there is none or it is
     /// no number, bits that mean nothing dropped.
@@ -65,6 +69,24 @@ impl Optimisation {
     /// instead of one.
     pub const fn wide_loads(self) -> bool {
         self.0 & Self::WIDE_LOADS != 0
+    }
+
+    /// Whether a load of constants at a computed byte reads each row its
+    /// dwords lie in once, rather than a row a dword.
+    pub const fn constant_rows(self) -> bool {
+        self.0 & Self::CONSTANT_ROWS != 0
+    }
+
+    /// The same with wide loads.
+    #[must_use]
+    pub const fn with_wide_loads(self) -> Self {
+        Self(self.0 | Self::WIDE_LOADS)
+    }
+
+    /// The same with constant rows.
+    #[must_use]
+    pub const fn with_constant_rows(self) -> Self {
+        Self(self.0 | Self::CONSTANT_ROWS)
     }
 }
 
@@ -107,19 +129,28 @@ impl LoopLimit {
 }
 
 /// The lowering's switches as `read` gives each one's text by name:
-/// `RAVANA_SHADER_OPT` the optimisation; `RAVANA_STRICT_JOINS` and
-/// `RAVANA_MESH_OUTPUT_STRICT` on at any value; `RAVANA_F16_NEAREST`,
-/// `RAVANA_FILTER_3D` and `RAVANA_FIRSTLANE_OWN` on at `1`;
-/// `RAVANA_EARLY_DEPTH` on unless `0`; `RAVANA_GROUP_SYNC` how far barriers wait; the atomics of loops
-/// fenced unless `RAVANA_LDS_LOOP_ATOMICS` is `0`; group ids taken from
-/// folded dispatches unless `RAVANA_INDIRECT_FOLD` is `0`; LDS a group's
-/// first thread sets up stored by it wherever its lane is unless
-/// `RAVANA_LDS_FIRST_THREAD` is `0`. The loop limit keeps its default, as
-/// only a diagnostics build reads it.
+/// `RAVANA_SHADER_OPT` the optimisation, with wide loads where
+/// `RAVANA_WIDE_LOADS` is `1` and constant rows where `RAVANA_CONSTANT_ROWS`
+/// is; `RAVANA_STRICT_JOINS` and `RAVANA_MESH_OUTPUT_STRICT` on at any
+/// value; `RAVANA_F16_NEAREST`, `RAVANA_FILTER_3D`, `RAVANA_FIRSTLANE_OWN`,
+/// `RAVANA_FIRSTLANE_ALIKE` and `RAVANA_MESH_RECORDS` on at `1`;
+/// `RAVANA_EARLY_DEPTH` on unless `0`; `RAVANA_GROUP_SYNC` how far barriers
+/// wait; the atomics of loops fenced unless `RAVANA_LDS_LOOP_ATOMICS` is
+/// `0`; group ids taken from folded dispatches unless `RAVANA_INDIRECT_FOLD`
+/// is `0`; LDS a group's first thread sets up stored by it wherever its
+/// lane is unless `RAVANA_LDS_FIRST_THREAD` is `0`. The loop limit keeps
+/// its default, as only a diagnostics build reads it.
 pub fn lower_switches(read: impl Fn(&str) -> Option<String>) -> LowerSwitches {
     let one = |name: &str| read(name).as_deref() == Some("1");
+    let mut optimisation = Optimisation::parse(read("RAVANA_SHADER_OPT").as_deref());
+    if one("RAVANA_WIDE_LOADS") {
+        optimisation = optimisation.with_wide_loads();
+    }
+    if one("RAVANA_CONSTANT_ROWS") {
+        optimisation = optimisation.with_constant_rows();
+    }
     LowerSwitches {
-        optimisation: Optimisation::parse(read("RAVANA_SHADER_OPT").as_deref()),
+        optimisation,
         strict_joins: read("RAVANA_STRICT_JOINS").is_some(),
         f16_nearest: one("RAVANA_F16_NEAREST"),
         early_depth: early_depth_switch(read("RAVANA_EARLY_DEPTH").as_deref()),
@@ -128,6 +159,8 @@ pub fn lower_switches(read: impl Fn(&str) -> Option<String>) -> LowerSwitches {
         group_sync: GroupSync::parse(read("RAVANA_GROUP_SYNC").as_deref()),
         loop_atomics: read("RAVANA_LDS_LOOP_ATOMICS").as_deref() != Some("0"),
         firstlane_own: one("RAVANA_FIRSTLANE_OWN"),
+        firstlane_alike: one("RAVANA_FIRSTLANE_ALIKE"),
+        mesh_records: one("RAVANA_MESH_RECORDS"),
         fold_groups: read("RAVANA_INDIRECT_FOLD").as_deref() != Some("0"),
         first_thread_setup: read("RAVANA_LDS_FIRST_THREAD").as_deref() != Some("0"),
         start_masks: read("RAVANA_START_MASKS").as_deref() != Some("0"),
@@ -305,15 +338,21 @@ pub struct WaveForms {
     /// under the same guard, and for the programs whose group shares a
     /// counter in LDS a reservation there.
     pub idiom: bool,
+    /// The programs ruled to run two console lanes a host thread do so
+    /// before any other form, a host wave holding a whole console wave.
+    pub pairs: bool,
 }
 
 impl WaveForms {
     /// Every form.
-    pub const ALL: Self = Self { idiom: true };
+    pub const ALL: Self = Self {
+        idiom: true,
+        pairs: true,
+    };
 
     /// The setting `text` makes, spaces around each name ignored: `1` or
     /// `all` every form, else the forms of the names it holds, commas
-    /// between, of which `idiom` is one; none unset or for other names.
+    /// between, `idiom` and `pairs`; none unset or for other names.
     pub fn parse(text: Option<&str>) -> Self {
         let names: Vec<&str> = text.unwrap_or_default().split(',').map(str::trim).collect();
         if names.iter().any(|&name| matches!(name, "1" | "all")) {
@@ -321,6 +360,7 @@ impl WaveForms {
         }
         Self {
             idiom: names.contains(&"idiom"),
+            pairs: names.contains(&"pairs"),
         }
     }
 }
@@ -379,7 +419,7 @@ mod tests {
     use crate::dxil::container::Kind;
 
     /// The optimisation setting is trimmed, decimal or `0x` hexadecimal
-    /// and masked to 127; unset or unreadable, it is 63.
+    /// and masked to 255; unset or unreadable, it is 63.
     #[test]
     fn reads_the_optimisation() {
         let cases = [
@@ -388,7 +428,7 @@ mod tests {
             (Some(" 1 "), 1),
             (Some("0x1"), 1),
             (Some("127"), 127),
-            (Some("0xffffffff"), 127),
+            (Some("0xffffffff"), 255),
             (Some("on"), 63),
         ];
         for (text, bits) in cases {
@@ -396,14 +436,19 @@ mod tests {
         }
     }
 
-    /// The low five bits are the passes; 32 is the first-lane shortcut and
-    /// 64 wide loads, off by default.
+    /// The low five bits are the passes; 32 is the first-lane shortcut, 64
+    /// wide loads and 128 constant rows, the last two off by default and
+    /// each added alone.
     #[test]
     fn names_what_the_bits_turn_on() {
         let default = Optimisation::DEFAULT;
         assert_eq!(default.passes(), Passes::ALL);
         assert!(default.first_lane_shortcut() && !default.wide_loads());
         assert!(Optimisation::parse(Some("127")).wide_loads());
+        assert!(!default.constant_rows() && !Optimisation::parse(Some("127")).constant_rows());
+        assert!(Optimisation::parse(Some("255")).constant_rows());
+        assert_eq!(default.with_wide_loads().bits(), 127);
+        assert_eq!(default.with_constant_rows().bits(), 191);
         let some = Optimisation::parse(Some("0x12"));
         assert_eq!(some.passes(), Passes::LOADS | Passes::FOLD);
         assert!(!some.first_lane_shortcut());
@@ -458,9 +503,11 @@ mod tests {
     }
 
     /// The lowering's switches read by name: the optimisation's number,
+    /// with wide loads and constant rows where their own switches are 1,
     /// strict joins and strict mesh outputs at any value, the 16-bit
-    /// rounding, the hand filter and the host wave's own first lane only at
-    /// 1, the group sync as it reads, early depth, the atomics of loops,
+    /// rounding, the hand filter, the host wave's own first lane, the
+    /// first-lane reads of values alike in every lane and the mesh records
+    /// only at 1, the group sync as it reads, early depth, the atomics of loops,
     /// folded dispatches and the first thread's LDS set-up on but at 0;
     /// nothing set gives the defaults.
     #[test]
@@ -474,14 +521,20 @@ mod tests {
                 _ => "1",
             }))
         });
-        assert_eq!(set.optimisation.bits(), 3);
+        assert_eq!(set.optimisation.bits(), 3 | 64 | 128);
+        for (name, bits) in [("RAVANA_WIDE_LOADS", 127), ("RAVANA_CONSTANT_ROWS", 191)] {
+            let alone = lower_switches(|asked| (asked == name).then(|| String::from("1")));
+            assert_eq!(alone.optimisation.bits(), bits, "{name}");
+        }
         assert!(set.strict_joins && set.mesh_output_strict);
         assert!(set.f16_nearest && set.early_depth && set.filter_3d);
-        assert!(set.firstlane_own && set.loop_atomics);
+        assert!(set.firstlane_own && set.firstlane_alike && set.loop_atomics);
+        assert!(set.mesh_records);
         assert_eq!(set.group_sync, GroupSync::Partly);
         let other = lower_switches(|name| (name != "RAVANA_SHADER_OPT").then(|| String::from("2")));
         assert!(!other.f16_nearest && other.early_depth && !other.filter_3d);
         assert!(other.strict_joins && other.loop_atomics && !other.firstlane_own);
+        assert!(!other.firstlane_alike && !other.mesh_records);
         assert_eq!(other.group_sync, GroupSync::Every);
         assert!(set.fold_groups && set.first_thread_setup);
         let off = lower_switches(|_| Some(String::from("0")));
@@ -529,7 +582,17 @@ mod tests {
         assert_eq!(WaveForms::parse(Some(" all ")), WaveForms::ALL);
         assert_eq!(
             WaveForms::parse(Some("other, idiom ")),
-            WaveForms { idiom: true }
+            WaveForms {
+                idiom: true,
+                pairs: false
+            }
+        );
+        assert_eq!(
+            WaveForms::parse(Some("pairs")),
+            WaveForms {
+                idiom: false,
+                pairs: true
+            }
         );
     }
 

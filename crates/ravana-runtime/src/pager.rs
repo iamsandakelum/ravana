@@ -196,7 +196,10 @@ fn read_back_pitch(bits: u32, width: u32, shift: u32) -> u32 {
 /// stride at +0xC, its bind flags at +0xE, its memory flags at +0x10, its
 /// memory at +0x18, its resource at +0x20, its attributes at +0x30 and its
 /// description from +0x38, with flags at +0x44. A texture whose memory is
-/// a token, which no processor read may meet, is said. The item's size.
+/// a token, which no processor read may meet, is said. With
+/// `RAVANA_TEXTURE_READBACKS=1` an item over a texture the card writes,
+/// once sized, reads a block of Ravana's instead, as
+/// `crate::copy_back::item_block` says. The item's size.
 ///
 /// # Safety
 ///
@@ -250,6 +253,12 @@ unsafe extern "system" fn read_back(item: *mut u8) -> u64 {
     let level_bytes = depth.wrapping_mul(height).wrapping_mul(pitch >> shift);
     unsafe { poke(item + 0x24, level_bytes) };
     unsafe { poke(item + 0x50, 0_u64) };
+    if ravana_graphics::resource::read_backs::wanted()
+        && let Some(size) =
+            unsafe { crate::copy_back::item_block(item, texture, layout, set_layout) }
+    {
+        return size;
+    }
     let mut key = [0_u8; 32];
     key[..8].copy_from_slice(&unsafe { peek::<[u8; 8]>(texture + 0x38) });
     key[6..14].copy_from_slice(&unsafe { peek::<[u8; 8]>(texture + 0x3E) });
