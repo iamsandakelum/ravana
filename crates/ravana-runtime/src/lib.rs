@@ -14,6 +14,7 @@
 
 mod allocator;
 mod bind;
+mod book;
 mod changes;
 mod combined;
 mod cpu;
@@ -271,10 +272,16 @@ fn panel_key(number: u8) {
     pressed(key);
 }
 
-/// Gives Ravana's panels and menu their keys and the input's presses, and
-/// the panels the size the settings file sets.
+/// Gives Ravana's panels and menu their keys and the input's presses, the
+/// panels the size the settings file sets, and the menu the book of
+/// Ravana's own settings.
 fn wire_panels() {
     ravana_input::on_panel_key(panel_key);
+    let known = BUILD
+        .get()
+        .and_then(ravana_title::identity::identify)
+        .is_some();
+    ravana_graphics::output::overlay::menu::set_book(Box::new(book::Settings::new(known)));
     if let Some(size) = std::env::var_os("RAVANA_CONFIG")
         .and_then(|file| ravana_core::overlay::size_in(Path::new(&file)))
     {

@@ -1400,11 +1400,13 @@ down the left, the rows of the page chosen beside them, each a setting with
 its value and a badge saying when a change takes hold (**LIVE** at once,
 **AT RESET** at the game's next frame reset, **NEXT START**, **FIXED** when a
 switch sets it, **NOT YET** when this build cannot honour it yet), and at the
-foot what the chosen row does. Today it holds **Stats**, where the three
-panels can be shown or hidden, and **About**: Ravana's version, the console,
-the game's build, the card, the processor and the memory. The settings pages
-come next: display, graphics, lighting and performance from the same settings
-the launch screen offers, and the game's own settings.
+foot what the chosen row does. **Display**, **Graphics**, **Lighting** and
+**Performance** hold the settings the launch screen offers, read the same way
+for your PC; a change is saved to `ravana.toml` at once and takes hold at the
+next start. **Stats** shows or hides the three panels and sets their size, at
+once and saved too; **About** tells Ravana's version, the console, the game's
+build, the card, the processor and the memory. The game's own settings come
+next. The menu is sized from the display's scale, as the panels are.
 
 | | Keyboard | Mouse | Controller |
 |---|---|---|---|
@@ -1604,7 +1606,7 @@ the extra lines go to the log file and the panel stays as it is.
 - [ ] Every shader and pipeline prepared before first play
 - [ ] Ray tracing decision and visual comparison with the console
 - [ ] In-game counter (<kbd>F1</kbd>), full panel (<kbd>F2</kbd>) and extended figures (<kbd>F3</kbd>): built, being checked in play
-- [ ] The in-game menu (<kbd>F4</kbd>): its pages, search, keyboard, mouse and controller built, with Stats and About; the settings pages next
+- [ ] The in-game menu (<kbd>F4</kbd>): pages, search, keyboard, mouse and controller built, with Ravana's own settings, Stats and About; the game's own settings next
 
 ## Measured on the reference laptop
 
