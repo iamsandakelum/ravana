@@ -7,8 +7,8 @@
 //! moved from its source's; a top level's array, its count of instances,
 //! then for each instance in its order the pool offset of the copy of the
 //! bottom level it names or [`NONE`] and its object-to-world transform's
-//! twelve floats, is placed from upload memory as its build reads its
-//! instances. A piece of the pool is free again once nothing holds it: not
+//! twelve floats, is written by the pass making its host instances
+//! (`instances`). A piece of the pool is free again once nothing holds it: not
 //! the book of structures, no top level whose array names it and no list
 //! that wrote or bound it, until that list is reset. The pool's first
 //! piece, never given out, is an array of no instances, as the pool is
@@ -100,8 +100,6 @@ struct Pool {
     triangles: ID3D12PipelineState,
     /// The pass moving a copy.
     moves: ID3D12PipelineState,
-    /// The pass placing an array.
-    places: ID3D12PipelineState,
 }
 
 // SAFETY: D3D12 objects are free-threaded, and the free pieces are kept
@@ -147,8 +145,6 @@ fn made(host: &Host) -> Result<Pool, String> {
         .map_err(|error| format!("write_triangles: {error}"))?;
     let moves = ravana_d3d::compile_hlsl(SOURCE, "move_quads", "cs_5_1")
         .map_err(|error| format!("move_quads: {error}"))?;
-    let places = ravana_d3d::compile_hlsl(SOURCE, "place_words", "cs_5_1")
-        .map_err(|error| format!("place_words: {error}"))?;
     let root: ID3D12RootSignature =
         unsafe { device.CreateRootSignature(0, &triangles) }.map_err(|error| error.message())?;
     let size = pool_bytes();
@@ -163,13 +159,12 @@ fn made(host: &Host) -> Result<Pool, String> {
         used: AtomicU64::new(0),
         triangles: pipeline(device, &root, &triangles)?,
         moves: pipeline(device, &root, &moves)?,
-        places: pipeline(device, &root, &places)?,
         root,
     })
 }
 
 /// The compute pipeline of `code` over `root` on `device`.
-fn pipeline(
+pub(super) fn pipeline(
     device: &ID3D12Device,
     root: &ID3D12RootSignature,
     code: &[u8],
@@ -335,26 +330,6 @@ pub(super) fn record_move(host: &Host, list: &ID3D12GraphicsCommandList, from: &
     unsafe { list.Dispatch(groups, 1, 1) };
 }
 
-/// Records on `list` of `host` the placing into `to` of its bytes from
-/// upload memory at card address `from`.
-pub(super) fn record_place(host: &Host, list: &ID3D12GraphicsCommandList, from: u64, to: &Piece) {
-    let Some(pool) = pool(host) else {
-        return;
-    };
-    let quads = to.len / ALIGNMENT;
-    let (groups, threads) = spread(quads);
-    let mut constants = [0_u32; 16];
-    constants[0] = to.offset();
-    constants[13] = threads;
-    constants[15] = u32::try_from(quads).unwrap_or(0);
-    bind(pool, list, &pool.places);
-    unsafe { list.SetComputeRoot32BitConstants(0, 16, constants.as_ptr().cast(), 0) };
-    unsafe { list.SetComputeRootShaderResourceView(1, from) };
-    unsafe { list.SetComputeRootShaderResourceView(2, from) };
-    unsafe { list.SetComputeRootShaderResourceView(3, from) };
-    unsafe { list.Dispatch(groups, 1, 1) };
-}
-
 /// The words of `piece` as the card holds them, copied out on a list of
 /// `host` that is run and let go.
 #[cfg(test)]
@@ -383,11 +358,11 @@ pub(super) fn read_back(host: &Host, piece: &Piece) -> Vec<u32> {
 
 #[cfg(test)]
 mod tests {
-    /// The pool's three passes compile, with the compiler's words where one
-    /// does not: the pool is made only once they all do.
+    /// The pool's two passes compile, with the compiler's words where one
+    /// does not: the pool is made only once both do.
     #[test]
     fn passes_compile() {
-        for entry in ["write_triangles", "move_quads", "place_words"] {
+        for entry in ["write_triangles", "move_quads"] {
             let made = ravana_d3d::compile_hlsl(super::SOURCE, entry, "cs_5_1");
             assert!(made.is_ok(), "{entry}: {:?}", made.err());
         }

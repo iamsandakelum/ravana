@@ -1,12 +1,16 @@
 //! The builds the game asks of the builder read as host structures' jobs,
 //! at the call, as the game laid them out: a bottom level's triangles,
-//! each transform's bytes with them, or a top level's instances, and the
+//! each transform's bytes with them, or a top level's instances, where
+//! they lie one after another by their address, which the card reads as
+//! the list runs, and where they lie apart as their bytes, and the
 //! bytes the game gave the structure: the size the prebuild told for its
 //! shape, or for a rehydrate, whose structure was laid in streamed memory
 //! before the game ran, the least a structure takes.
 
 use ravana_graphics::rays;
-use ravana_graphics::structures::{Inputs as Read, Job, Refusal, Triangles as Described};
+use ravana_graphics::structures::{
+    Inputs as Read, Instances, Job, Refusal, Triangles as Described,
+};
 
 use super::answers;
 use super::layout::{ARRAY, Build, Geometry, Inputs, TOP_LEVEL, TRIANGLES};
@@ -43,7 +47,8 @@ pub unsafe fn job(build: &Build, rehydrate: bool) -> Job {
     }
 }
 
-/// What `inputs` builds from, read from the game's memory now.
+/// What `inputs` builds from, read from the game's memory now: of a top
+/// level's instances laid one after another, only where they lie.
 ///
 /// # Errors
 ///
@@ -54,26 +59,30 @@ pub fn read(inputs: &Inputs) -> Result<Read, Refusal> {
     let count = inputs.count.min(MOST);
     if count == 0 {
         return Ok(if inputs.kind == TOP_LEVEL {
-            Read::Top(Vec::new())
+            Read::Top(Instances::default())
         } else {
             Read::Bottom(Vec::new())
         });
     }
     if inputs.kind == TOP_LEVEL {
-        let mut instances = vec![[0_u8; 64]; usize::try_from(count).unwrap_or(0)];
         if inputs.layout == ARRAY {
-            if !bytes_at(inputs.descriptions, instances.as_flattened_mut()) {
+            if inputs.descriptions == 0 {
                 return Err(Refusal::Unreadable);
             }
-        } else {
-            for (index, instance) in (0..count).zip(instances.iter_mut()) {
-                let at = item_at(inputs, index, 64).ok_or(Refusal::Unreadable)?;
-                if !bytes_at(at, instance) {
-                    return Err(Refusal::Unreadable);
-                }
+            return Ok(Read::Top(Instances {
+                at: inputs.descriptions,
+                count,
+                read: Vec::new(),
+            }));
+        }
+        let mut read = vec![[0_u8; 64]; usize::try_from(count).unwrap_or(0)];
+        for (index, instance) in (0..count).zip(read.iter_mut()) {
+            let at = item_at(inputs, index, 64).ok_or(Refusal::Unreadable)?;
+            if !bytes_at(at, instance) {
+                return Err(Refusal::Unreadable);
             }
         }
-        return Ok(Read::Top(instances));
+        return Ok(Read::Top(Instances { at: 0, count, read }));
     }
     let geometry_bytes = u64::try_from(size_of::<Geometry>()).unwrap_or(0);
     (0..count)

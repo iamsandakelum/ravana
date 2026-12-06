@@ -588,9 +588,10 @@ fn decided(prepared: &Prepared, served: &[Served], store: &mut Store) -> Vec<(No
 }
 
 /// A loop of the console compiler's that serves one descriptor a pass and
-/// keeps the lanes still to serve in an SGPR set before it: one block of a
-/// wave of 32 lanes, closing in `s_andn2_wrexec_b32` of that SGPR into
-/// itself and `s_cbranch_execnz` back to itself, its EXEC narrowed only by
+/// keeps the lanes still to serve in an SGPR set before it, a pair in a
+/// wave of 64 lanes, named as masks are by its low dword: one block,
+/// closing in `s_andn2_wrexec` of that SGPR into itself and
+/// `s_cbranch_execnz` back to itself, its EXEC narrowed only by
 /// equality compares of first-lane reads with the VGPRs they read. Each
 /// lane entering it runs it once, in the pass of its own descriptor, as in
 /// the loops the trace proves; the SGPR joined at its head is EXEC joined
@@ -610,9 +611,6 @@ struct Served {
 /// The loops of `program` of [`Served`]'s form, by block in reverse
 /// postorder `order`.
 fn served(program: &Program, order: &[usize]) -> Vec<Served> {
-    if program.wave64 {
-        return Vec::new();
-    }
     order
         .iter()
         .filter_map(|&block| served_at(program, block))
@@ -622,6 +620,11 @@ fn served(program: &Program, order: &[usize]) -> Vec<Served> {
 /// Block `block` of `program` as a loop of [`Served`]'s form, if it is one.
 fn served_at(program: &Program, block: usize) -> Option<Served> {
     let exec = Register::scalar(u16::from(EXEC));
+    let (wrexec_name, copy_name) = if program.wave64 {
+        ("s_andn2_wrexec_b64", "s_mov_b64")
+    } else {
+        ("s_andn2_wrexec_b32", "s_mov_b32")
+    };
     let held = &program.blocks[block];
     let Exit::Branch { taken, not_taken } = held.exit else {
         return None;
@@ -633,7 +636,7 @@ fn served_at(program: &Program, block: usize) -> Option<Served> {
         || not_taken == block
         || held.predecessors.len() != 2
         || closing.machine.name() != "s_cbranch_execnz"
-        || wrexec.machine.name() != "s_andn2_wrexec_b32"
+        || wrexec.machine.name() != wrexec_name
     {
         return None;
     }
@@ -663,7 +666,7 @@ fn served_at(program: &Program, block: usize) -> Option<Served> {
         .iter()
         .flat_map(|block| block.ops.iter())
         .find(|op| op.writes.iter().any(|&(_, value)| value == copied))?;
-    if copy.machine.name() != "s_mov_b32"
+    if copy.machine.name() != copy_name
         || copy.read(exec) != exec_join.arguments.get(entry).copied()
     {
         return None;

@@ -91,6 +91,18 @@ pub fn made_for(kind: u32) -> bool {
     made_by(MADE.get(), kind)
 }
 
+/// The count of `pc` that tells whether what may write records came since
+/// a pass of clamps opened, or since records executed as made were last
+/// ordered: the title's calls with `RAVANA_CLAMP_PASS_CALLS=1`, else its
+/// copies and clears.
+pub fn epoch(pc: &crate::list::host::HostList) -> u64 {
+    if batch::ON_CALLS.on() {
+        pc.title_calls()
+    } else {
+        pc.title_writes()
+    }
+}
+
 /// Whether an indirect dispatch whose program takes the folded dispatch's
 /// word runs by the dispatch's own signature on a card that runs wide
 /// dispatches, its word 0 as the bind leaves it: one of one record with no
@@ -499,6 +511,9 @@ pub struct ListIndirect {
     /// written them, by one barrier; none since anything that may write
     /// records came after it.
     made: Option<u64>,
+    /// Whether the barrier standing for records executed as made is the
+    /// title's own, [`ListIndirect::title_ordered`], rather than Ravana's.
+    made_by_title: bool,
     /// With `RAVANA_CLAMP_QUIET`, the buffers quiet passes write their
     /// places to, [`QUIET_PASSES`] passes' each, kept across recordings,
     /// and the pass of this recording the next one is.
@@ -768,6 +783,7 @@ impl ListIndirect {
     pub fn close_batch(&mut self, why: Closed) {
         self.dispatched = false;
         self.made = None;
+        self.made_by_title = false;
         if why == Closed::Store {
             self.waited_all = false;
         }
@@ -797,13 +813,24 @@ impl ListIndirect {
         }
     }
 
+    /// The title's own barrier, just recorded on the list, orders what
+    /// shaders wrote before the argument fetches after it: it stands for
+    /// the barrier records executed as made would take, as one of Ravana's
+    /// does, until what may write records comes, the list's count of the
+    /// title's copies and clears being `epoch`, [`epoch`].
+    pub fn title_ordered(&mut self, epoch: u64) {
+        self.made = Some(epoch);
+        self.made_by_title = true;
+    }
+
     /// Orders on `list`, of `host`'s device, the execution of a record of
     /// `kind` read as made after what may have written it, the title's
     /// copies and clears counted being `writes`: an indirect draw counts as
     /// a wait of the title's, and one global barrier then stands for every
     /// such execution until what may write records comes, as a pass of
-    /// clamps stays open. Whether a barrier was recorded for it; none where
-    /// the host takes no enhanced barriers, the record then clamped.
+    /// clamps stays open; a barrier of the title's that orders the argument
+    /// fetch stands so too. Whether a barrier was recorded for it; none
+    /// where the host takes no enhanced barriers, the record then clamped.
     pub fn made(
         &mut self,
         host: &Host,
@@ -814,13 +841,18 @@ impl ListIndirect {
             self.waited();
         }
         if self.made == Some(writes) {
-            clamped::count(How::Made { ordered: false });
+            clamped::count(if self.made_by_title {
+                How::TitleOrdered
+            } else {
+                How::Made { ordered: false }
+            });
             return Some(false);
         }
         if !crate::list::barrier::arguments_after_writes(host.device(), list) {
             return None;
         }
         self.made = Some(writes);
+        self.made_by_title = false;
         clamped::count(How::Made { ordered: true });
         Some(true)
     }
@@ -873,6 +905,7 @@ impl ListIndirect {
         }
         self.batch = None;
         self.made = None;
+        self.made_by_title = false;
         self.dispatched = false;
         self.ended_by = Closed::Nothing;
         self.quiet.1 = 0;

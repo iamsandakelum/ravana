@@ -38,6 +38,7 @@ mod records;
 mod releases;
 mod settings;
 mod slots;
+mod split;
 mod stacks;
 mod streamed;
 mod structures;
@@ -421,6 +422,7 @@ fn bootstrap() -> Result<u32, String> {
     }
     lifecycle::wait_for_the_one_replaced();
     let (game, home) = folders()?;
+    ravana_graphics::aftermath::enable(&home, Some(&game));
     let console = console();
     ravana_platform::xmem::budget::set_console(console);
     ravana_graphics::set_console(console);

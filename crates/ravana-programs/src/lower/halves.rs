@@ -290,7 +290,7 @@ pub(super) fn decide(
 /// # Errors
 ///
 /// Refuses dwords past what the host gives a group.
-fn reserve(out: &mut Builder, dwords: u32) -> Result<u32, &'static str> {
+pub(super) fn reserve(out: &mut Builder, dwords: u32) -> Result<u32, &'static str> {
     let first = out.reserve_shared(dwords).ok_or(PAST_SHARED)?;
     if out.shared_dwords() > SHARED_DWORDS {
         return Err(PAST_SHARED);
@@ -515,8 +515,10 @@ impl Attempt<'_> {
         })
     }
 
-    /// A barrier of the mode bits `mode` in `block`.
+    /// A barrier of the mode bits `mode` in `block`, a meeting of the
+    /// region it stands in.
     pub(super) fn barrier_in(&mut self, block: Block, mode: u32) {
+        self.met(block);
         let int = self.out.types.int;
         let void = self.out.types.void;
         let function = self
@@ -867,7 +869,7 @@ impl Attempt<'_> {
 
     /// The wave operation `operation` of the bit `bit`, a bit, in the
     /// current block.
-    fn wave_bit(&mut self, operation: Operation, bit: dxil::Value) -> dxil::Value {
+    pub(super) fn wave_bit(&mut self, operation: Operation, bit: dxil::Value) -> dxil::Value {
         let types = self.out.types;
         let function = self
             .out
