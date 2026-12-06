@@ -59,6 +59,11 @@ use super::{host_build, library, shipped};
 /// the end: `RAVANA_WARM_LIBRARY=1`.
 static WARM_LIBRARY: Flag = Flag::new("RAVANA_WARM_LIBRARY", Rule::OnlyIfOne);
 
+/// Runs the process quietly, on the efficiency cores at their lowest
+/// clocks, as a warm going on while the game plays asks:
+/// `RAVANA_WARM_QUIET=1`.
+static WARM_QUIET: Flag = Flag::new("RAVANA_WARM_QUIET", Rule::OnlyIfOne);
+
 /// How often the process's memory is looked at while it builds.
 const LOOK_EVERY: Duration = Duration::from_millis(10);
 
@@ -400,6 +405,9 @@ fn keep() -> u32 {
 /// of each, or tells their keys, or writes the book of the game's compute
 /// pipelines; the process's exit code.
 pub fn run(spec: &str) -> u32 {
+    if WARM_QUIET.on() {
+        let _ = ravana_sys::process::run_quietly();
+    }
     let Some((named, request)) = parse(spec) else {
         return UNREAD_REQUEST;
     };

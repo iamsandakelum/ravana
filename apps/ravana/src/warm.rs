@@ -16,8 +16,10 @@
 //! its shader archive and executable, and the graphics pipelines of its
 //! pipeline pack, before play only those earlier play asked for. Last,
 //! every pipeline built and not yet in the pipeline library goes into it,
-//! see [`keep`].
+//! see [`keep`]. What the warm before play left of those books is built
+//! while the game plays, quietly, see [`during`].
 
+pub(crate) mod during;
 mod keep;
 mod shipped;
 
@@ -283,12 +285,25 @@ pub(crate) struct Options {
     /// Builds every record of the book, not only those earlier play asked
     /// for.
     pub(crate) all: bool,
-    /// Records an empty book by starting the game, and builds every
-    /// pipeline of the books the game's files give, as `ravana warm` does;
-    /// a warm before play does neither, as the game is about to start
-    /// anyway: of the game's pipeline pack it builds only those earlier
-    /// play asked for, so a start never waits for all.
-    pub(crate) record: bool,
+    /// Where it runs, which says how much it builds.
+    pub(crate) mode: Mode,
+}
+
+/// Where a warm runs, which says how much it builds.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum Mode {
+    /// Before play: of the game's pipeline pack it builds only those
+    /// earlier play asked for, so a start never waits for all, and it
+    /// records no empty book, as the game is about to start anyway.
+    #[default]
+    BeforePlay,
+    /// On its own, as `ravana warm`: it records an empty book by starting
+    /// the game, and builds every pipeline of the books the game's files
+    /// give.
+    Alone,
+    /// While the game plays: it builds what the warm before play left of
+    /// the books the game's files give, quietly, see [`during`].
+    During,
 }
 
 /// What a warm did, or found it had no need to do.
@@ -714,6 +729,10 @@ struct Shared<'a> {
     /// The book the game's files give that is built, by its folder's name
     /// under the pipelines folder; none for the book of created pipelines.
     book: Option<&'static str>,
+    /// What a warm while the game plays shares with its workers: a run is
+    /// given out only while the game's frames keep up, and none once it is
+    /// to end, whose processes are then ended; none for another warm.
+    quiet: Option<&'a during::Quiet>,
     /// Runs of records not yet given to a process, in the order to build
     /// them.
     queue: Mutex<VecDeque<Vec<usize>>>,
@@ -779,6 +798,9 @@ impl Shared<'_> {
     /// The next run of records, unless a worker stopped the warm or it is
     /// over its bounds.
     fn next(&self) -> Option<Vec<usize>> {
+        if self.quiet.is_some_and(|quiet| !quiet.wait_for_frames()) {
+            return None;
+        }
         if lock(&self.failed).is_some() || self.until.is_some_and(|until| Instant::now() >= until) {
             return None;
         }
@@ -962,7 +984,7 @@ fn warm(config: &Config, game: &Prepared, options: Options, shows: Shows<'_>) ->
     let (marks, (done, bad)) = marks_of(&folder, &fingerprint, options.again);
     let total = book_records(&folder.join(BOOK_PIPELINES)).unwrap_or(0);
     let built = (0..total).all(|record| done.contains(&record) || bad.contains(&record));
-    let records = total == 0 && options.record;
+    let records = total == 0 && options.mode == Mode::Alone;
     let shipped = plans(&folder, (game, &archive), (&translator, &card), options);
     let asked = Order::read(&folder).asked;
     let kept = keep::wanted();
@@ -1022,6 +1044,7 @@ fn warm(config: &Config, game: &Prepared, options: Options, shows: Shows<'_>) ->
         shipped,
         asked,
         places,
+        quiet: None,
     };
     match work.build(&progress, &lines) {
         Ok(outcome) => {
@@ -1073,6 +1096,9 @@ struct Work<'a> {
     asked: HashSet<String>,
     /// Where its stages stand on its panel.
     places: Places,
+    /// What a warm while the game plays shares with its workers; none for
+    /// another warm.
+    quiet: Option<during::Quiet>,
 }
 
 impl Work<'_> {
@@ -1102,7 +1128,7 @@ impl Work<'_> {
                 &self.folder,
                 (&books, &pipelines),
                 &progress.stage(place),
-                |request| start_request(self.game, self.config, &group, request),
+                |request| start_request(self.game, self.config, &group, (request, false)),
             )?;
         }
         Ok(outcome)
@@ -1120,7 +1146,7 @@ impl Work<'_> {
     fn book(&self, progress: &Progress, lines: &[Arc<Line>; 2]) -> Result<Outcome> {
         let recorded = progress.stage(self.places.record);
         let known = book_records(&self.folder.join(BOOK_PIPELINES)).unwrap_or(0);
-        if known == 0 && self.options.record {
+        if known == 0 && self.options.mode == Mode::Alone {
             record_book(self.config, self.game, &self.folder, &recorded)?;
         } else {
             recorded.kept(known as u64);
@@ -1205,6 +1231,7 @@ impl Work<'_> {
             config: self.config,
             folder: &self.folder,
             book,
+            quiet: self.quiet.as_ref(),
             queue: Mutex::new(VecDeque::new()),
             slots: Mutex::new(vec![Slot::Idle; self.jobs]),
             running: AtomicUsize::new(0),
@@ -1256,8 +1283,8 @@ impl Work<'_> {
             stage.begin(0);
             let group =
                 ravana_sys::process::Group::new().context("grouping the build processes")?;
-            if let Err(why) =
-                plan.write(|request| start_request(self.game, self.config, &group, request))
+            if let Err(why) = plan
+                .write(|request| start_request(self.game, self.config, &group, (request, false)))
             {
                 stage.close();
                 stage.short(&format!("not written: {why}"));
@@ -1342,7 +1369,11 @@ fn line_up(
     let (mut order, asked) = earlier.sorted(pending, keys, tiers);
     let shown = scope(&mut order, asked, (before, total), all, shared);
     let slow = earlier.slow_records(&order[..asked.min(order.len())], keys);
-    *lock(&shared.queue) = runs(&order, asked, &slow.keys().copied().collect());
+    *lock(&shared.queue) = if shared.quiet.is_some() {
+        order.chunks(FIRST_CHUNK).map(<[usize]>::to_vec).collect()
+    } else {
+        runs(&order, asked, &slow.keys().copied().collect())
+    };
     let _ = shared.heavy.set(slow);
     shown
 }
@@ -1798,7 +1829,12 @@ fn start(shared: &Shared<'_>, records: &[usize]) -> Result<Child> {
         Some(book) => format!("{book}:{request}"),
         None => request,
     };
-    start_request(shared.game, shared.config, &shared.group, &request)
+    start_request(
+        shared.game,
+        shared.config,
+        &shared.group,
+        (&request, shared.quiet.is_some()),
+    )
 }
 
 /// The books the game's files give under the runtime's pipelines folder
@@ -1858,7 +1894,8 @@ fn scope_of<'a>(
     options: Options,
     asked: &'a HashSet<String>,
 ) -> Option<&'a HashSet<String>> {
-    (plan.source.asked_before_play && !options.record && !options.all).then_some(asked)
+    (plan.source.asked_before_play && options.mode == Mode::BeforePlay && !options.all)
+        .then_some(asked)
 }
 
 /// The records of `plan`'s book not built or set aside before, in order,
@@ -1876,9 +1913,10 @@ fn pending_of(plan: &shipped::Plan, scope: Option<&HashSet<String>>) -> Vec<usiz
 }
 
 /// A process of `game`'s image asked `request`, told where Ravana's home,
-/// its settings file in `config` and the game are, and given the
-/// `[graphics]` settings' variables, [`warm_environment`], where Ravana's
-/// own environment does not set them, in `group`.
+/// its settings file in `config` and the game are, given the `[graphics]`
+/// settings' variables, [`warm_environment`], where Ravana's own
+/// environment does not set them, and told to run on the efficiency cores
+/// at their lowest clocks when `quiet`, in `group`.
 ///
 /// # Errors
 ///
@@ -1887,7 +1925,7 @@ fn start_request(
     game: &Prepared,
     config: &Config,
     group: &ravana_sys::process::Group,
-    request: &str,
+    (request, quiet): (&str, bool),
 ) -> Result<Child> {
     let mut command = Command::new(&game.image);
     match &config.source {
@@ -1897,6 +1935,7 @@ fn start_request(
     let child = command
         .current_dir(&game.game_dir)
         .env("RAVANA_WARM", request)
+        .env("RAVANA_WARM_QUIET", if quiet { "1" } else { "0" })
         .env("RAVANA_HOME", &config.home)
         .env("RAVANA_GAME_DIR", &game.game_dir)
         .env("RAVANA_CONSOLE", config.console.key())
@@ -2029,7 +2068,8 @@ fn build(shared: &Shared<'_>, index: usize, records: &[usize]) -> Result<Ended> 
                 std::thread::park_timeout(Duration::from_millis(500));
                 let silent = lock(&heard).elapsed() > HUSH;
                 let long = lock(&building).is_some_and(|since| since.elapsed() > LONGEST_BUILD);
-                let due = shared.until.is_some_and(|until| Instant::now() >= until);
+                let due = shared.until.is_some_and(|until| Instant::now() >= until)
+                    || shared.quiet.is_some_and(during::Quiet::stopped);
                 if silent || long || due {
                     hung.store(silent || long, Ordering::Release);
                     stuck.store(long, Ordering::Release);
