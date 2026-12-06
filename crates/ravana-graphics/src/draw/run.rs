@@ -634,6 +634,9 @@ impl Heaps for CardHeaps<'_> {
                     .list
                     .take_from(pc, table.count, || heap.made_card_side())?;
                 self.fresh_slots(pc, heap, (key.hash, table.count), (first_title, first));
+                if super::census::on() {
+                    super::census::table(heap, first_title, table.count);
+                }
                 self.list.tables.insert(key, (first, table.handle));
                 (first, true, false, None)
             };
