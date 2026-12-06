@@ -443,7 +443,7 @@ move on.
 
 | Command | What it does |
 |---|---|
-| `ravana run [--no-warm] [--verbose] [--plain]` | Starts the game with Ravana underneath, as `ravana` with no command does, with its live panel in the window and the full log saved to a file. First it translates the game's shaders and builds the pipelines earlier play asked for; `--no-warm` starts at once and leaves them to be built while the game plays. Nothing is printed above the panel: <kbd>L</kbd> switches to the log view and back, `--verbose` starts in it, `--plain` prints the log's lines instead of the panel |
+| `ravana run [--no-warm] [--verbose] [--plain]` | Starts the game with Ravana underneath, as `ravana` with no command does, with its live panel in the window and the full log saved to a file. First it translates the game's shaders and builds the pipelines earlier play asked for, on its panel, or in plain lines when its output goes to a file or another program; `--no-warm` starts at once and leaves them to be built while the game plays. Nothing is printed above the panel: <kbd>L</kbd> switches to the log view and back, `--verbose` starts in it, `--plain` prints the log's lines instead of the panel |
 | `ravana warm [--all] [--jobs <n>] [--for <seconds>] [--most <n>] [--again]` | Translates every shader the game ships and builds ahead of play the pipelines earlier play asked for, from the book of pipelines the runtime keeps, with a live panel, and picks up where an earlier one stopped. `--all` builds every pipeline in the book instead. `--jobs` sets how many build at once. `--for` and `--most` stop it after a time or a number of pipelines, to warm a little at a time; `--again` builds every one again |
 | `ravana doctor` | Checks your PC and your dump. Changes nothing |
 | `ravana paths` | Shows where Ravana reads the game, where it keeps its own files, and which settings file it read |
@@ -839,6 +839,7 @@ Ravana works out from the light the visible surfaces send out.
 | `RAVANA_LEVELS_BY_VIEWS` | `0` | on | A copy of a placed texture holds only the levels the game's views in its descriptor heaps show: made from their lowest level where another view asked for the whole texture, and made again from there when it holds levels below every level viewed, so levels whose memory the game never streamed are not uploaded as black. `0` keeps a copy whole once any view asked for level 0 |
 | `RAVANA_PARTIAL_UPLOADS` | `1` | off | A texture whose memory the game has not mapped all of yet is never uploaded with black where pages are missing: its copy holds the coarser levels whose memory is all there, shown blurred rather than black or patched, and grows to the finer levels within a few frames of their memory coming; a texture none of whose memory is there yet, as at a cut, reads a neutral grey (a flat normal for normal maps, a middling roughness, cover just under a half so hair and leaves stay unseen rather than grey sheets) until its smallest levels come. `1` uploads what can be read with black for the rest, fills an unfilled copy with black, and lets grey textures show whatever their copies hold once their wait is over, as before |
 | `RAVANA_TEXTURE_HOLDS` | `0` | on | A texture slot the game rewrites with the same texture, or one of its description placed elsewhere or in another size, keeps showing its old picture until the new texture's copy is filled, as at a cut or after the game streams a texture out and back, for 120 frames at most. `0` shows the new copy at once, grey or blank until it fills |
+| `RAVANA_TEXTURE_REGISTRY` | `1`, `2` | off | Placed textures taken at the game's own view writes, as the game says their levels are complete: at `1` in shadow, their levels read and detiled on a texture thread of their own and let go, counted on a line each second, nothing shown; at `2` their host textures are filled by one copy list ahead of each frame's lists and shown by their slots, with no uploads asked of the frame's lists, and bakes read them as filled |
 | `RAVANA_UPLOAD_STAGE_MS` | milliseconds, 1 or more | 8 | How long staging texture uploads may take in one window |
 
 **Draws, lists and queues**
@@ -954,7 +955,7 @@ alone.
 | `RAVANA_RELAUNCHED_FROM` | When the game asks to be started again, the old process, which the new one waits up to 30 seconds to end |
 | `RAVANA_EMBED_RUNTIME` | Set by `cargo xtask dist`: the runtime library it built, for `ravana.exe`'s build to carry inside it |
 | `RAVANA_RUNTIME_PATH` | The same library, handed to the compiler by `ravana.exe`'s build script |
-| `RAVANA_PROGRAMS_SOURCE`, `RAVANA_PROGRAMS_SWITCHES` | Made by the new translator's build: a hash of its sources and the switches its code reads, for the translation fingerprint |
+| `RAVANA_PROGRAMS_SOURCE`, `RAVANA_PROGRAMS_SWITCHES` | Made by the new translator's build: a hash of its code, its tests, comments and layout left out, and the switches its code reads, for the translation fingerprint; a build whose translator changed only in its tests or comments keeps the translations and the pipeline library already made |
 
 </details>
 

@@ -59,6 +59,8 @@ pub struct Entry {
     pub shape: Arc<Shape>,
     /// Its host texture.
     pub hosted: Arc<Hosted>,
+    /// The frame of its last event or of the last look up of a view of it.
+    pub used: u64,
 }
 
 /// The entries by start address.
@@ -98,13 +100,36 @@ impl Registry {
         self.entries.insert(address, entry)
     }
 
-    /// Notes event `serial` at `address` again for its entry, the same
-    /// description and first level filling its host texture again.
-    pub fn refresh(&mut self, address: u64, serial: u64) {
+    /// Notes event `serial` at `address` in frame `frame` again for its
+    /// entry, the same description and first level filling its host
+    /// texture again.
+    pub fn refresh(&mut self, address: u64, serial: u64, frame: u64) {
         if let Some(entry) = self.entries.get_mut(&address) {
             entry.serial = serial;
             entry.kind = Kind::Again;
+            entry.used = frame;
         }
+    }
+
+    /// Notes a view of the entry at `address` looked up in frame `frame`.
+    pub fn touch(&mut self, address: u64, frame: u64) {
+        if let Some(entry) = self.entries.get_mut(&address) {
+            entry.used = entry.used.max(frame);
+        }
+    }
+
+    /// Takes out the entries `gone` picks, each leaving its host texture;
+    /// how many.
+    pub fn let_go(&mut self, gone: impl Fn(&Entry) -> bool) -> usize {
+        let before = self.entries.len();
+        self.entries.retain(|_, entry| {
+            let keep = !gone(entry);
+            if !keep {
+                entry.hosted.leave();
+            }
+            keep
+        });
+        before - self.entries.len()
     }
 
     /// Takes the entry at `address` out.

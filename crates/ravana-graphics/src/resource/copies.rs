@@ -2657,11 +2657,14 @@ pub fn staged_blank(host: &Host, upload: &Upload, neutral: bool) -> Option<Stage
 }
 
 /// The blank of `upload`'s copy, staged once for it, when a list reads the
-/// copy in its own submission, a draw's, a title copy's or a bake's, and
-/// the upload staged nothing for a copy no upload has filled, its memory
-/// not there yet: the list then reads a neutral surface in place of black
-/// or another texture's bytes until the copy is filled; none otherwise, or
-/// with `RAVANA_PARTIAL_UPLOADS` set.
+/// copy in its own submission, a draw's or a title copy's, and the upload
+/// staged nothing for a copy no upload has filled, its memory not there
+/// yet: the list then reads a neutral surface in place of black or another
+/// texture's bytes until the copy is filled. A bake's, asked to go now,
+/// reads zeros instead, as the console reads memory not there, since a bake
+/// keeps what it makes for the run and a mask read as a half would lay its
+/// layer on at half strength for good. None otherwise, or with
+/// `RAVANA_PARTIAL_UPLOADS` set.
 pub fn staged_blank_for(host: &Host, upload: &Upload) -> Option<Staged> {
     let copy = &upload.copy;
     if !(upload.kept || upload.now) || partial_uploads() || copy.filled() || copy.uploads() != 0 {
@@ -2671,7 +2674,7 @@ pub fn staged_blank_for(host: &Host, upload: &Upload) -> Option<Staged> {
         return None;
     }
     BLANKED.fetch_add(1, Ordering::Relaxed);
-    staged_blank(host, upload, true)
+    staged_blank(host, upload, !upload.now)
 }
 
 /// Copies whose blank a list or an upload ahead recorded since the start.

@@ -75,6 +75,17 @@ static LATE_READ_WAIT: ravana_core::switches::Flag = ravana_core::switches::Flag
 
 /// Whether the tests leave read waits to the lists whatever the switch
 /// says.
+/// Sends what goes up ahead of a submission's lead-ins on `host`: the buffer
+/// objects' uploads, the fed heap's copies, the texture registry's drain
+/// and the tokens' drain; the registry's drain list, when it copies
+/// anything, and the tokens' drain.
+fn send_ahead(host: &Host) -> (Option<HostList>, Option<crate::resource::tokens::Drained>) {
+    crate::memory::uploaded::send(host);
+    crate::memory::feed::send(host);
+    let registry = crate::resource::events::placing::drain(host);
+    (registry, crate::resource::tokens::send(host))
+}
+
 #[cfg(test)]
 pub(crate) static LATE_TESTED: AtomicBool = AtomicBool::new(false);
 
@@ -298,13 +309,14 @@ impl Run {
         for side in &self.sides {
             crate::memory::uploaded::submitting(side.host.open_uses());
         }
-        let drained = send_ahead(host);
+        let (registry, drained) = send_ahead(host);
         let LeadIns {
-            leads,
+            mut leads,
             mut lists,
-            cuts,
+            mut cuts,
             firsts,
         } = costs::timed(Part::LeadIns, || self.lead_ins(host, parts));
+        put_ahead(registry, &mut leads, &mut lists, &mut cuts);
         if apart {
             costs::add(Cost::Preparing, started.elapsed(), 0);
             drop(awake);
@@ -758,18 +770,6 @@ fn written_by(list: &HostList) -> impl Iterator<Item = (u64, u64)> + '_ {
     })
 }
 
-/// Sends on `host` what goes ahead of a submission's lead-ins: the buffer
-/// objects' uploads, the fed heap's, the streamed levels' drain, which goes
-/// with the submission's lists and is given back, and the texture
-/// registry's drain in shadow.
-fn send_ahead(host: &Host) -> Option<crate::resource::tokens::Drained> {
-    crate::memory::uploaded::send(host);
-    crate::memory::feed::send(host);
-    let drained = crate::resource::tokens::send(host);
-    crate::resource::events::placing::drain_in_shadow();
-    drained
-}
-
 /// Makes again on `host`, before a submission's lists run, the slots that
 /// waited for textures copied since, those of streamed levels' tokens
 /// whose newest texture is ahead of every reader now, those showing
@@ -1093,6 +1093,26 @@ fn stage_once(
         .sum();
     costs::add(Cost::Textures, staging.elapsed(), bytes);
     staged
+}
+
+/// Puts the registry's drain list `drained`, when there is one, ahead of
+/// every list of the submission, `lists` in the order they run, the places
+/// where its parts begin `cuts` moved behind it, and among its lead-ins
+/// `leads`, recycled once the submission has run.
+fn put_ahead(
+    drained: Option<HostList>,
+    leads: &mut Vec<HostList>,
+    lists: &mut Vec<Option<ID3D12CommandList>>,
+    cuts: &mut [usize],
+) {
+    let Some(drain) = drained else {
+        return;
+    };
+    lists.insert(0, drain.command_list());
+    for cut in cuts {
+        *cut += 1;
+    }
+    leads.insert(0, drain);
 }
 
 /// A list's place in its submission and an upload for it.
