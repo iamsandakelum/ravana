@@ -1485,6 +1485,9 @@ pub fn card_levels(
         grown: AtomicBool::new(false),
         coarser: AtomicU32::new(0),
         made: Instant::now(),
+        blanked: AtomicBool::new(true),
+        stuck_told: AtomicBool::new(true),
+        coarse_for_room: false,
         card_held: true,
     }))
 }
