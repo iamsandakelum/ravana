@@ -3,10 +3,12 @@
 //! from its quad's derivatives, by its bias and up to its clamp. A compute
 //! program's takes it as the console does, from the quad of four lanes its
 //! lane is in: the coordinates of the quad's first lane, of the one beside
-//! it and of the one below, read across the host wave, whose quads of
-//! lanes are the console's, give its gradients, the same in the quad's four
+//! it and of the one below give its gradients, the same in the quad's four
 //! lanes, which the host samples along, scaled by two to the bias where
-//! there is one, up to its clamp. A program of another stage has no
+//! there is one, up to its clamp. A coordinate made of thread ids and
+//! values alike in every lane changes by a step worked out as it is
+//! lowered; any other is read across the host wave, whose quads of lanes
+//! are the console's. A program of another stage has no
 //! derivatives, so a sample there takes level 0, or its bias as the level,
 //! unless it names a level or gradients. The address dwords hold, in order,
 //! an offset word, a bias, a comparison's reference, the x and the y
@@ -18,12 +20,13 @@
 use super::attempt::Attempt;
 use super::descriptor::Samplers;
 use super::image::{DIMENSION, Shape};
+use super::steps::{Change, quad_change};
 use crate::dxil::op::{Operation, properties};
 use crate::dxil::{self, Binary, Cast, Predicate};
 use crate::emit::samplers::StaticSampler;
 use crate::front::ir::Op;
 use crate::isa::fields::Memory;
-use crate::native::Stage;
+use crate::native::{Stage, StageIo};
 use crate::trace::{Role, Source};
 
 /// Why sampling through a view for writing is refused.
@@ -880,11 +883,13 @@ impl Attempt<'_> {
     }
 
     /// The x and the y gradients of the first `axes` of `coordinates` across
-    /// the lane's quad of four lanes, in the current block: the coordinates
-    /// of the lane beside the quad's first, and of the lane below it, less
-    /// the first's, each read across the host wave, the same in the quad's
-    /// four lanes; undefined past them. A host wave's lanes are a run of 32
-    /// of the console wave's, so its quads of lanes are the console's.
+    /// the lane's quad of four lanes, in the current block: how each changes
+    /// from the quad's first lane to the lane beside it and to the lane below
+    /// it, the same in the quad's four lanes; undefined past them. Where a
+    /// coordinate is made of thread ids and values alike in every lane, its
+    /// steps are worked out as it is lowered; else the coordinates of those
+    /// lanes are read across the host wave, whose lanes are a run of 32 of
+    /// the console wave's, so its quads of lanes are the console's.
     fn lane_gradients(
         &mut self,
         coordinates: [dxil::Value; 4],
@@ -892,13 +897,41 @@ impl Attempt<'_> {
     ) -> [[dxil::Value; 3]; 2] {
         let undefined = self.out.module.undef(self.out.types.float);
         let mut gradients = [[undefined; 3]; 2];
-        let lane = self.lane_index();
-        let quad = self.masked(lane, !QUAD_LANES);
-        let one = self.int(1);
-        let two = self.int(2);
-        let beside = self.binary(Binary::Or, quad, one);
-        let below = self.binary(Binary::Or, quad, two);
+        let threads = match &self.native.io {
+            StageIo::Compute(dispatch) => Some(dispatch.threads),
+            _ => None,
+        };
+        let float = self.out.types.float;
+        let mut quads = None;
         for (axis, &coordinate) in coordinates.iter().enumerate().take(axes.min(3)) {
+            let stepped = threads.filter(|_| self.out.module.type_of(coordinate) == float);
+            let worked = stepped.and_then(|threads| {
+                let block = self.current;
+                let module = &mut self.out.module;
+                let across = quad_change(module, block, coordinate, (1, threads))?;
+                let down = quad_change(module, block, coordinate, (2, threads))?;
+                Some([across, down])
+            });
+            if let Some(steps) = worked {
+                for (gradient, change) in gradients.iter_mut().zip(steps) {
+                    gradient[axis] = match change {
+                        Change::Alike => self.float_constant(0),
+                        Change::By(by) => by,
+                    };
+                }
+                continue;
+            }
+            let [quad, beside, below] = *quads.get_or_insert_with(|| {
+                let lane = self.lane_index();
+                let quad = self.masked(lane, !QUAD_LANES);
+                let one = self.int(1);
+                let two = self.int(2);
+                [
+                    quad,
+                    self.binary(Binary::Or, quad, one),
+                    self.binary(Binary::Or, quad, two),
+                ]
+            });
             let bits = self.bits_of(coordinate);
             let [first, across, down] = [quad, beside, below].map(|at| {
                 let read = self.read_at(bits, at);

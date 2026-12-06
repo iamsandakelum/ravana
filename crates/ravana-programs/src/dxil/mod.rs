@@ -17,6 +17,7 @@ mod usage;
 mod write;
 
 pub use entry::{Bound, Entry, GeometryState, MeshOutputs, Signatures};
+pub(crate) use module::Op;
 pub use module::{
     Atomic, Attributes, Binary, Block, Cast, Metadata, Module, Predicate, Type, Value,
 };
