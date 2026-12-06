@@ -39,6 +39,7 @@ mod streamed;
 mod structures;
 mod stubs;
 mod tables;
+mod title_pace;
 mod unbuilt;
 mod upscaler;
 mod waits;
@@ -383,6 +384,7 @@ fn install_hooks(base: usize) -> Result<(), String> {
     waits::install(base, BUILD.get());
     unbuilt::install(base, BUILD.get());
     records::install(base, BUILD.get());
+    title_pace::install(base, BUILD.get());
     Ok(())
 }
 

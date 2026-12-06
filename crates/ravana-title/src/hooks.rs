@@ -11,6 +11,7 @@ mod game_settings;
 mod heap;
 mod levels;
 mod loaded;
+mod movies;
 mod passes;
 mod phases;
 mod releases;
@@ -29,6 +30,10 @@ pub use game_settings::{
 pub use heap::{FrameHeaps, HeapEvents, MaterialInstances, RecordPool, TransientPages, ViewItems};
 pub use levels::{LevelCalls, LevelGlobals, MipLevels, READ_BACK_HASH};
 pub use loaded::{LoadedCalls, LoadedGlobals, LoadedTextures};
+pub use movies::{
+    MovieCards, NOT_CARDS, PLAYER_FRAME, PLAYER_FRAMES, PLAYER_STATE, PLAYING, SLOT_HASH,
+    SLOT_PLAYER, SLOT_TYPE,
+};
 pub use passes::{Passes, RECORD_NUMBER, RECORD_OBJECT};
 pub use phases::RenderPhases;
 pub use releases::{MAP_CHUNK_BYTES, MAP_CHUNKS, PagerReleases};
@@ -194,6 +199,8 @@ pub struct Hooks {
     pub unbuilt_work: UnbuiltWork,
     /// The render phases' records as the game runs them.
     pub passes: Passes,
+    /// The movie slots' update and the timelines' clock.
+    pub movie_cards: MovieCards,
 }
 
 /// Four pushes: r15, r14, r13 and r12.
@@ -299,6 +306,7 @@ const HOOKS_1_0_2_1: Hooks = Hooks {
     waits: waits::WAITS_1_0_2_1,
     unbuilt_work: unbuilt::UNBUILT_WORK_1_0_2_1,
     passes: passes::PASSES_1_0_2_1,
+    movie_cards: movies::MOVIE_CARDS_1_0_2_1,
 };
 
 /// The functions and globals of the build whose executable hashes to
