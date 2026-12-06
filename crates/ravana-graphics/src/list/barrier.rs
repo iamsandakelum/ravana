@@ -7,9 +7,16 @@
 //! transition ends in as the copy can take it, and an unordered-access
 //! barrier naming a texture with a copy waits for every unordered access.
 //! Pipeline syncs and enhanced barrier groups wait for every unordered
-//! access; the groups are not read. Records run as made, where the device
-//! takes enhanced barriers, are ordered after earlier work by one global
-//! barrier to the argument fetch.
+//! access; the groups are not read. With `RAVANA_TITLE_BARRIERS=1`, where
+//! the device takes enhanced barriers, the groups are read and passed with
+//! their own scopes instead, [`scopes`], a pipeline sync's cache action
+//! records nothing, as the PC's barriers make memory seen, and its wait
+//! for earlier work one global barrier from all work to all work. Records
+//! run as made, where the device takes enhanced barriers, are ordered
+//! after earlier work by one global barrier to the argument fetch.
+
+pub mod layouts;
+pub mod scopes;
 
 use std::ffi::c_void;
 use std::mem::ManuallyDrop;
@@ -346,37 +353,105 @@ unsafe fn move_copies(host: &mut HostList, barriers: &[TitleBarrier]) -> bool {
     access
 }
 
-/// `SyncTopOfPipeX` and `SyncBottomOfPipeX(flags, control, address,
-/// size)`: 0; with a PC list, a wait for every unordered access, as what
-/// shaders wrote is waited for here.
+/// Whether the title's barriers are passed with their own scopes: asked
+/// for, [`scopes::wanted`], on a device that takes enhanced barriers.
+fn with_scopes() -> bool {
+    scopes::wanted()
+        && crate::host::host()
+            .is_some_and(|host| *ENHANCED.get_or_init(|| takes_enhanced(host.device())))
+}
+
+/// `SyncTopOfPipeX(flags, control, address, size)`, a cache action: 0;
+/// with a PC list, a wait for every unordered access, or nothing with the
+/// title's scopes, as the PC's barriers make memory seen.
 ///
 /// # Safety
 ///
 /// `this` is a live list.
-pub unsafe extern "system" fn sync(
+pub unsafe extern "system" fn sync_cache(
     this: *mut c_void,
     _flags: u32,
     _control: u32,
     _address: u64,
     _size: u64,
 ) -> u32 {
+    if with_scopes() {
+        scopes::synced(false);
+        return 0;
+    }
     unsafe { wait_for_every_access(this) };
     0
 }
 
-/// `Barrier(group count, groups)`, the enhanced barriers: with groups and
-/// a PC list, a wait for every unordered access; the groups are not read,
-/// as every PC use of a texture moves its copy to the state it needs.
+/// `SyncBottomOfPipeX(flags, control, address, size)`, a wait for earlier
+/// work: 0; with a PC list, a wait for every unordered access, or with the
+/// title's scopes one global barrier from all work to all work.
 ///
 /// # Safety
 ///
 /// `this` is a live list.
+pub unsafe extern "system" fn sync_wait(
+    this: *mut c_void,
+    _flags: u32,
+    _control: u32,
+    _address: u64,
+    _size: u64,
+) -> u32 {
+    if !with_scopes() {
+        unsafe { wait_for_every_access(this) };
+        return 0;
+    }
+    let waited = |this| unsafe { scopes_now(this, &[scopes::FULL]) };
+    unsafe { super::thin::write(this, waited) };
+    scopes::synced(true);
+    0
+}
+
+/// `Barrier(group count, groups)`, the enhanced barriers: with groups and
+/// a PC list, a wait for every unordered access, as every PC use of a
+/// texture moves its copy to the state it needs; with the title's scopes,
+/// the groups read at the call and passed as global barriers of their own
+/// syncs and accesses, [`scopes`].
+///
+/// # Safety
+///
+/// `this` is a live list; `groups` is null or `count` groups of the
+/// title's, each holding its records.
 pub unsafe extern "system" fn barrier_groups(
     this: *mut c_void,
     count: u32,
-    _groups: *const c_void,
+    groups: *const scopes::TitleGroup,
 ) {
-    if count > 0 {
+    if count == 0 {
+        return;
+    }
+    if !with_scopes() {
         unsafe { wait_for_every_access(this) };
+        return;
+    }
+    let read = unsafe { scopes::read(count, groups) };
+    scopes::counted(&read);
+    let passed = |this, kept: &[scopes::Scope]| unsafe { scopes_now(this, kept) };
+    unsafe { super::thin::write_copied(this, &read.kept, passed) };
+}
+
+/// The scopes `kept` of the title's barriers recorded on the PC list of the
+/// list at `this` as one call of global barriers, the title's wait noted
+/// by the clamp and the targets as any of its barriers is.
+///
+/// # Safety
+///
+/// `this` is a live list.
+unsafe fn scopes_now(this: *mut c_void, kept: &[scopes::Scope]) {
+    let list = unsafe { Object::<List>::state(this) };
+    let mut fields = list.lock();
+    let Some(host) = fields.host.as_mut() else {
+        return;
+    };
+    host.title_call();
+    host.indirect.waited();
+    host.targets.waited();
+    if let Ok(newer) = host.list().cast::<ID3D12GraphicsCommandList7>() {
+        scopes::record(&newer, kept);
     }
 }

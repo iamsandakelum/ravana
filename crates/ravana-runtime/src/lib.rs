@@ -18,6 +18,7 @@ mod book;
 mod changes;
 mod combined;
 mod constants;
+mod copy_back;
 mod cpu;
 mod crash;
 mod exit;
@@ -389,6 +390,7 @@ fn install_hooks(base: usize) -> Result<(), String> {
     video::install(base, BUILD.get());
     records::install(base, BUILD.get());
     title_pace::install(base, BUILD.get());
+    copy_back::install(base, BUILD.get());
     Ok(())
 }
 

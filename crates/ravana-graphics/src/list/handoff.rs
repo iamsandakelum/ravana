@@ -305,7 +305,7 @@ impl Run {
             early = after_waiting(early);
         }
         let round = self.round_for(host, early);
-        let (plan, readbacks) =
+        let (plan, spans) =
             costs::timed_outer(Part::Plans, || self.plans(host, steps.as_mut(), handed));
         let (registry, drained) = costs::timed_outer(Part::Ahead, || self.ahead(host));
         let LeadIns {
@@ -320,6 +320,7 @@ impl Run {
             }
             put_ahead(registry, &mut leads, &mut lists, &mut cuts);
         });
+        let readbacks = costs::timed_outer(Part::Plans, || self.read_back(host, &spans));
         if apart {
             costs::add(Cost::Preparing, started.elapsed(), 0);
             drop(awake);
@@ -388,14 +389,17 @@ impl Run {
 
     /// What its lists' shaders, and the title copies `steps` did on the
     /// card in front of them, are declared to write, planned on `host` for
-    /// the compare after the lists with the bytes `handed` on; and the list
-    /// copying behind them what they declared written in read-back objects.
+    /// the compare after the lists with the bytes `handed` on; and the spans
+    /// they declared written in read-back objects.
     fn plans(
         &self,
         host: &Host,
         steps: Option<&mut super::card_steps::Done>,
         handed: Vec<crate::memory::back::Handed>,
-    ) -> (crate::memory::back::Plan, Option<Behind>) {
+    ) -> (
+        crate::memory::back::Plan,
+        Vec<crate::memory::readbacks::Span>,
+    ) {
         let mut declared: Vec<crate::memory::back::Declared> = self
             .sides
             .iter()
@@ -411,7 +415,17 @@ impl Run {
             .iter()
             .flat_map(|side| side.host.read_back().iter().cloned())
             .collect();
-        (plan, crate::memory::readbacks::behind(host, &spans))
+        (plan, spans)
+    }
+
+    /// The list on `host` copying behind its lists `spans` of read-back
+    /// objects and the textures its lists wrote that the game reads on the
+    /// processor, as their lead-ins leave them, and the copies to land once
+    /// it has run.
+    fn read_back(&self, host: &Host, spans: &[crate::memory::readbacks::Span]) -> Option<Behind> {
+        let lists: Vec<&HostList> = self.sides.iter().map(|side| &side.host).collect();
+        let textures = crate::resource::read_backs::written(&lists);
+        crate::memory::readbacks::behind(host, spans, textures)
     }
 
     /// Brings what the card wrote into buffers taken as the card's into the
@@ -943,7 +957,7 @@ fn queue_stamped(
     if from < lists.len() {
         host.queue_lists(&lists[from..]);
     }
-    if let Some((list, _)) = &landing.readbacks {
+    if let Some((list, _, _)) = &landing.readbacks {
         host.queue_lists(&[list.command_list()]);
     }
     for side in &landing.sides {
@@ -1023,7 +1037,11 @@ struct Landing {
 /// A list copying what a submission's lists declared written in read-back
 /// objects behind them, and the copies to land once it has run,
 /// `crate::memory::readbacks`.
-type Behind = (HostList, Vec<crate::memory::readbacks::Landing>);
+type Behind = (
+    HostList,
+    Vec<crate::memory::readbacks::Landing>,
+    Vec<crate::resource::read_backs::Behind>,
+);
 
 impl super::flights::Lands for Landing {
     /// The plan of what its shaders wrote, taken out for the relay's batch.
@@ -1107,7 +1125,7 @@ impl Landing {
         if let Some(tokens) = self.tokens.as_mut() {
             tokens.sent_under(value);
         }
-        if let Some((list, _)) = self.readbacks.as_mut() {
+        if let Some((list, _, _)) = self.readbacks.as_mut() {
             list.sent_under(value);
         }
         if let Some(plan) = self.plan.as_mut() {
@@ -1190,7 +1208,7 @@ impl Landing {
         if let Some(tokens) = self.tokens.take() {
             tokens.landed(host);
         }
-        if let Some((list, landings)) = self.readbacks.take() {
+        if let Some((list, landings, _textures)) = self.readbacks.take() {
             crate::memory::readbacks::land(landings);
             self.spent.push(list);
         }

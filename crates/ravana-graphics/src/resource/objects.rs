@@ -285,7 +285,8 @@ impl Resource {
 
 impl Drop for Resource {
     /// Lets the views naming it go, a buffer's entry in the copies' table
-    /// and a texture's place among the writers alias copies read from, then
+    /// and a texture's read-back buffer and place among the writers alias
+    /// copies read from, then
     /// gives its memory back: a committed block to the title's allocator
     /// with the same attributes, a placed resource's reference to its heap.
     fn drop(&mut self) {
@@ -296,6 +297,7 @@ impl Drop for Resource {
             crate::memory::table::unregister(address, object);
         }
         if !self.is_buffer() {
+            super::read_backs::forget(object);
             super::alias::forget_writer(object, self.address());
             super::locks::forget_filled(object, self.address());
         }

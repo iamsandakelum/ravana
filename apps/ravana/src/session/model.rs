@@ -1510,6 +1510,7 @@ impl Model {
                 crate::warm::SHADERS => "translating shaders ahead of play",
                 crate::warm::RECORD => "recording the book of pipelines",
                 crate::warm::BOOK => "reading the book of pipelines",
+                crate::warm::LIBRARY => "keeping the pipelines built in the library",
                 _ => "building pipelines ahead of play",
             };
             let detail = if busy.total == 0 {
