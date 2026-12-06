@@ -6,6 +6,8 @@
 //! `[reference cache]`, or with the programs the exact forms work follows
 //! listed in a folder, `--exact <folder>`; `ravana-bench lift <game
 //! folder>`, the programs the lift lists translated with it and without;
+//! `ravana-bench pack <game folder>`, the graphics pipelines the pipeline
+//! pack ships, their states named and their containers found;
 //! `ravana-bench fuzz <game
 //! folder>`, damaged copies of them; and `ravana-bench probe <folder>`,
 //! every DXIL program there run on the card for what it stores or how long
@@ -36,6 +38,7 @@ mod lift;
 mod lowering;
 mod memory;
 mod outside;
+mod pack;
 mod picture;
 mod probe;
 mod rate;
@@ -62,6 +65,7 @@ fn main() -> ExitCode {
             Some(std::path::Path::new(&args[3])),
         ),
         Some("lift") if args.len() == 2 => lift::run(std::path::Path::new(&args[1])),
+        Some("pack") if args.len() == 2 => pack::run(std::path::Path::new(&args[1])),
         Some("fuzz") if args.len() == 2 => fuzz::run(std::path::Path::new(&args[1])),
         Some("probe") if args.len() == 2 => probe::run(std::path::Path::new(&args[1])),
         Some("shots") => shots::run(&args[1..]),

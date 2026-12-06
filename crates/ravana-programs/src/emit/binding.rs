@@ -32,6 +32,17 @@ pub const FIRST_STRUCTURE: u32 = 248;
 /// level bound at its own register from [`FIRST_STRUCTURE`].
 pub const STRUCTURE_VIEWS: u32 = 4;
 
+/// The root UAV register, in the root views' space, of the instance array
+/// of the host top level of a program's first structure view, each view's
+/// at its own register from it: for each instance, the pool offset of the
+/// host's copy of its bottom level's triangles.
+pub const FIRST_ARRAY: u32 = 240;
+
+/// The root UAV register, in the root views' space, of the pool of the
+/// host's copies of its bottom levels' triangles, which lifted programs
+/// read the committed hit's corners from.
+pub const COPIES_POOL: u32 = 244;
+
 /// The dwords of a strides table: one for each slot of the view heap.
 pub const STRIDES_DWORDS: u32 = 1 << 21;
 

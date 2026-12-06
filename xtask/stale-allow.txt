@@ -53,7 +53,6 @@ dead crates/ravana-input RIGHT_STICK
 dead crates/ravana-input RSHIFT
 dead crates/ravana-input SPACE
 dead crates/ravana-input STACKS
-dead crates/ravana-input VIEW
 dead crates/ravana-input WHEEL_DOWN
 dead crates/ravana-input WHEEL_LEFT
 dead crates/ravana-input WHEEL_RIGHT

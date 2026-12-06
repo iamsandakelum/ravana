@@ -16,7 +16,8 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use ravana_programs::emit::binding::{
-    DIRECTORY_SLOT, FAULTS_SLOT, HostWord, STRIDES_SLOT, TABLE_STRIDES_SLOT, WordKind,
+    COPIES_POOL, DIRECTORY_SLOT, FAULTS_SLOT, FIRST_ARRAY, FIRST_STRUCTURE, HostWord, STRIDES_SLOT,
+    TABLE_STRIDES_SLOT, WordKind,
 };
 use ravana_programs::trace::View;
 use windows::Win32::Graphics::Direct3D12::{
@@ -52,6 +53,10 @@ static NO_HEAPS_SAID: AtomicBool = AtomicBool::new(false);
 
 /// Whether a call dropped for a host structure it cannot have was said.
 static UNSTRUCTURED_SAID: AtomicBool = AtomicBool::new(false);
+
+/// Whether a call dropped for copies of the triangles it cannot have was
+/// said.
+static UNCOPIED_SAID: AtomicBool = AtomicBool::new(false);
 
 /// Ravana's own root view slots.
 const OWN_SLOTS: [u32; 4] = [
@@ -229,6 +234,14 @@ pub trait Heaps: Copies {
     /// which the list keeps alive, or of the empty top level where none
     /// was; none where host structures are not on.
     fn structure(&mut self, address: Option<u64>) -> Option<u64>;
+    /// The card address of the instance array of the host top level built
+    /// at title `address`, which the list keeps alive with the copies it
+    /// names, or of the array of no instances where it has none; none
+    /// without the pool of copies.
+    fn array(&mut self, address: Option<u64>) -> Option<u64>;
+    /// The card address of the pool of the host's copies of the triangles;
+    /// none without it.
+    fn pool(&mut self) -> Option<u64>;
 }
 
 /// What a bind binds from.
@@ -447,17 +460,7 @@ fn bind_structure(
     inputs: &Inputs<'_>,
     (heaps, host, recorder): (&mut dyn Heaps, &dyn HostWords, &mut dyn Recorder),
 ) -> bool {
-    let address = stage
-        .translation
-        .program
-        .structures
-        .iter()
-        .find(|traced| traced.register == view.slot)
-        .and_then(|traced| match root(inputs.roots, traced.slot) {
-            Root::Table(handle) => host.view_address(*handle, traced.dword),
-            _ => None,
-        });
-    let Some(gpu) = heaps.structure(address) else {
+    let Some(gpu) = heaps.structure(structure_address(stage, view.slot, inputs, host)) else {
         if !UNSTRUCTURED_SAID.swap(true, Ordering::Relaxed) {
             tracing::warn!(target: "d3d12", "a call of a program whose ray queries trace host structures, with none on, is dropped");
         }
@@ -468,6 +471,61 @@ fn bind_structure(
         Bind::View {
             parameter: view.parameter,
             kind: ViewKind::Srv,
+            gpu,
+        },
+    );
+    true
+}
+
+/// The title address of the structure view whose host top level the root
+/// SRV `register` of `stage` takes: the descriptor at its dword of the
+/// table its translation names, read through `host`; none where it names
+/// none.
+fn structure_address(
+    stage: &StageBinding,
+    register: u32,
+    inputs: &Inputs<'_>,
+    host: &dyn HostWords,
+) -> Option<u64> {
+    stage
+        .translation
+        .program
+        .structures
+        .iter()
+        .find(|traced| traced.register == register)
+        .and_then(|traced| match root(inputs.roots, traced.slot) {
+            Root::Table(handle) => host.view_address(*handle, traced.dword),
+            _ => None,
+        })
+}
+
+/// Binds the root UAV `view` of `stage` of the host's copies of the
+/// triangles: the pool, or the instance array of the top level its
+/// structure view binds. False, said once, without the pool, as the
+/// program's corners would be read from whatever the parameter held.
+fn bind_copies(
+    stage: &StageBinding,
+    view: &RootView,
+    inputs: &Inputs<'_>,
+    (heaps, host, recorder): (&mut dyn Heaps, &dyn HostWords, &mut dyn Recorder),
+) -> bool {
+    let gpu = if view.slot == COPIES_POOL {
+        heaps.pool()
+    } else {
+        let register = FIRST_STRUCTURE + view.slot.saturating_sub(FIRST_ARRAY);
+        heaps.array(structure_address(stage, register, inputs, host))
+    };
+    let Some(gpu) = gpu else {
+        if !UNCOPIED_SAID.swap(true, Ordering::Relaxed) {
+            tracing::warn!(target: "d3d12", "a call of a program reading the corners of its hits, with no copies of the triangles, is dropped");
+        }
+        return false;
+    };
+    recorder.bind(
+        inputs.compute,
+        Bind::View {
+            parameter: view.parameter,
+            kind: ViewKind::Uav,
             gpu,
         },
     );
@@ -775,6 +833,11 @@ pub fn bind_stage(
         .structures
         .iter()
         .all(|view| bind_structure(stage, view, inputs, (&mut *heaps, host, &mut *recorder)))
+        && stage
+            .roots
+            .copies
+            .iter()
+            .all(|view| bind_copies(stage, view, inputs, (&mut *heaps, host, &mut *recorder)))
 }
 
 #[cfg(test)]

@@ -15,7 +15,7 @@ use super::passes::{GRID_BYTES, Step, TILE_BYTES, constants, steps};
 use super::{
     Amount, FLOOR_MOST, Known, Left, Program, Reflected, Settings, Targets, counted, layer,
     layer_names, plan, program_among, read_amount, read_creases, read_floor, read_haze,
-    read_reflected,
+    read_reflected, under_fallback,
 };
 use crate::descriptor::view::TitleView;
 use crate::list::state::Root;
@@ -531,4 +531,15 @@ fn host_structures_keep_the_fill_light_off() {
         assert_eq!(plan(program, &built, true), Err(Left::Unasked));
     }
     assert_eq!(asked.under(false), asked);
+}
+
+/// The game's fallback light keeps the fill light off once it is taken,
+/// unless the fill light is kept beside it; untaken, or not yet settled
+/// before the card is known, the fill light runs as its switches ask.
+#[test]
+fn the_fallback_light_keeps_the_fill_light_off() {
+    assert!(under_fallback(Some(true), false));
+    assert!(!under_fallback(Some(true), true));
+    assert!(!under_fallback(Some(false), false));
+    assert!(!under_fallback(None, false));
 }

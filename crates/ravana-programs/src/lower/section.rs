@@ -1452,20 +1452,18 @@ impl Attempt<'_> {
     }
 
     /// The values of `written` that an instruction outside the range
-    /// `inside` of `block`'s instructions reads, or a join takes. A
-    /// register's old value an instruction writes over counts only where a
-    /// guard keeps it in some lanes or the instruction adds into it or keeps
-    /// a half of it.
+    /// `inside` of `block`'s instructions reads, or a join something reads
+    /// takes: a join nothing reads takes no value out of the section.
     fn leaving(
         &self,
         block: usize,
         inside: std::ops::Range<usize>,
         written: &FastSet<Value>,
     ) -> FastSet<Value> {
-        let ir = self.ir;
+        let joins = self.joins_read();
         let mut found = FastSet::default();
-        for (at, here) in ir.blocks.iter().enumerate() {
-            for phi in &here.phis {
+        for (at, here) in self.ir.blocks.iter().enumerate() {
+            for phi in here.phis.iter().filter(|phi| joins.contains(&phi.value)) {
                 found.extend(
                     phi.arguments
                         .iter()
@@ -1479,31 +1477,90 @@ impl Attempt<'_> {
                 if !op.reads.iter().any(|(_, value)| written.contains(value)) {
                     continue;
                 }
-                let genuine = effects(&op.machine, &op.fields, ir.wave64, ir.vgprs)
-                    .ok()
-                    .flatten()
-                    .map(|access| access.reads);
-                let guarded = self
-                    .lanes
-                    .guards
-                    .get(at)
-                    .and_then(|guards| guards.get(place))
-                    .copied()
-                    .flatten()
-                    .is_some_and(|node| node != Node::TRUE);
-                let keeps = guarded || keeps_old(op.machine.name());
-                for &(register, value) in &op.reads {
-                    let used = keeps
-                        || genuine
-                            .as_ref()
-                            .is_none_or(|reads| reads.contains(&register));
-                    if used && written.contains(&value) {
-                        found.insert(value);
-                    }
-                }
+                found.extend(
+                    self.genuine_reads(at, place, op)
+                        .filter(|value| written.contains(value)),
+                );
             }
         }
         found
+    }
+
+    /// The values `op`, instruction `place` of block `at`, reads: those of
+    /// the registers it reads, all it is given where its reads are not
+    /// known. A register's old value it writes over counts only where a
+    /// guard keeps it in some lanes or it adds into it or keeps a half of
+    /// it.
+    fn genuine_reads<'o>(
+        &self,
+        at: usize,
+        place: usize,
+        op: &'o Op,
+    ) -> impl Iterator<Item = Value> + use<'o> {
+        let ir = self.ir;
+        let genuine = effects(&op.machine, &op.fields, ir.wave64, ir.vgprs)
+            .ok()
+            .flatten()
+            .map(|access| access.reads);
+        let guarded = self
+            .lanes
+            .guards
+            .get(at)
+            .and_then(|guards| guards.get(place))
+            .copied()
+            .flatten()
+            .is_some_and(|node| node != Node::TRUE);
+        let keeps = guarded || keeps_old(op.machine.name());
+        op.reads
+            .iter()
+            .filter(move |(register, _)| {
+                keeps
+                    || genuine
+                        .as_ref()
+                        .is_none_or(|reads| reads.contains(register))
+            })
+            .map(|&(_, value)| value)
+    }
+
+    /// The values of the program's joins something reads: those an
+    /// instruction reads, as [`Attempt::genuine_reads`] counts them, and
+    /// those a join so read takes, found once an attempt.
+    fn joins_read(&self) -> &FastSet<Value> {
+        self.joins_read.get_or_init(|| {
+            let ir = self.ir;
+            let mut read = FastSet::default();
+            for (at, here) in ir.blocks.iter().enumerate() {
+                for (place, op) in here.ops.iter().enumerate() {
+                    read.extend(self.genuine_reads(at, place, op));
+                }
+            }
+            let joins: FastMap<Value, &[Value]> = ir
+                .blocks
+                .iter()
+                .flat_map(|here| &here.phis)
+                .map(|phi| (phi.value, phi.arguments.as_slice()))
+                .collect();
+            let mut pending: Vec<Value> = joins
+                .keys()
+                .copied()
+                .filter(|value| read.contains(value))
+                .collect();
+            let mut live = FastSet::default();
+            while let Some(value) = pending.pop() {
+                if !live.insert(value) {
+                    continue;
+                }
+                if let Some(arguments) = joins.get(&value) {
+                    pending.extend(
+                        arguments
+                            .iter()
+                            .copied()
+                            .filter(|argument| joins.contains_key(argument)),
+                    );
+                }
+            }
+            live
+        })
     }
 
     /// The dword the shape `shape` gives, in the current block, which is

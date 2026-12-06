@@ -53,7 +53,8 @@ pub(super) const MESH_ALIKE_TEST: &str = "a mesh program's test of whether a val
 
 /// Why a mask whose halves meet on their own to exchange it, written in a
 /// block lowered before, is refused: the meeting would start new blocks
-/// inside one already closed.
+/// inside one already closed. A mask an instruction of a later block reads
+/// is exchanged at the end of its own block instead, while that is open.
 const AFTER_BLOCK: &str =
     "a lane mask exchanged after its block, in a group of several console waves";
 
@@ -210,9 +211,11 @@ impl Attempt<'_> {
         let node = *self.lanes.masks.get(&low).ok_or(MASK_AS_DATA)?;
         let (written, block) = self.writing_place(low)?;
         let exchanging = !self.modes.local && self.halves.as_ref().is_some_and(Halves::exchanging);
-        if exchanging && self.meets_apart() && written != Some(self.site.block) {
-            return Err(AFTER_BLOCK);
-        }
+        let block = if exchanging && self.meets_apart() {
+            self.meeting_block(written, block)?
+        } else {
+            block
+        };
         let every = written.is_none_or(|written| self.every_lane(written));
         let whole = exchanging && every;
         if !(self.lanes.active.contains(&low) || whole) {
@@ -334,9 +337,11 @@ impl Attempt<'_> {
         let node = *self.lanes.some_lane.get(&value).ok_or(MASK_AS_DATA)?;
         let (written, block) = self.writing_place(value)?;
         let exchanging = self.halves.as_ref().is_some_and(Halves::exchanging);
-        if exchanging && self.meets_apart() && written != Some(self.site.block) {
-            return Err(AFTER_BLOCK);
-        }
+        let block = if exchanging && self.meets_apart() {
+            self.meeting_block(written, block)?
+        } else {
+            block
+        };
         if exchanging && !written.is_none_or(|written| self.every_lane(written)) {
             return Err(self.need(written.unwrap_or_default(), DIVERGENT));
         }
@@ -403,12 +408,103 @@ impl Attempt<'_> {
         Ok((Some(block), made))
     }
 
+    /// The block a mask's number, or the bit saying some lane of it is set,
+    /// is made in where each console wave's halves meet on their own and a
+    /// meeting starts new blocks: `block`, where it was made, for a mask
+    /// written in the block being lowered; for an input read in the
+    /// program's first block while every lane runs it, the current block,
+    /// as an input is the same wherever it is read and what that block
+    /// makes reaches every later one.
+    ///
+    /// # Errors
+    ///
+    /// Refuses a mask written in an earlier block, and an input read after
+    /// the first block or where not every lane runs it.
+    fn meeting_block(&self, written: Option<usize>, block: Block) -> Result<Block, &'static str> {
+        match written {
+            Some(written) if written == self.site.block => Ok(block),
+            None if self.site.block == 0 && self.every_lane(0) => Ok(self.current),
+            _ => Err(AFTER_BLOCK),
+        }
+    }
+
     /// Whether each console wave's halves meet on their own, so a meeting
     /// starts new blocks.
     fn meets_apart(&self) -> bool {
         self.halves
             .as_ref()
             .is_some_and(|halves| halves.pairs.is_some())
+    }
+
+    /// Makes, at the end of `block`, where each console wave's halves meet
+    /// on their own and a meeting starts new blocks, the numbers of the
+    /// masks it writes that instructions of later blocks read as numbers
+    /// and the bits of the SCCs saying some lane of such a mask is set, as
+    /// they would be made where the mask was written: left to their reading
+    /// they would need the block once it is closed. What fails here fails
+    /// again where the value is read, which reports it; the blocks needed
+    /// are kept as they were.
+    pub(super) fn numbers_at_end(&mut self, block: usize) {
+        if !self.meets_apart() || self.site.block != block {
+            return;
+        }
+        let values = self
+            .numbers_read_later()
+            .get(block)
+            .cloned()
+            .unwrap_or_default();
+        if values.is_empty() {
+            return;
+        }
+        let needs = self.needs.clone();
+        for value in values {
+            if self.lanes.some_lane.contains_key(&value) {
+                let _ = self.some_lane_of(value);
+            } else {
+                let _ = self.ballot_of(value);
+            }
+        }
+        self.needs = needs;
+    }
+
+    /// The lane masks and the SCCs saying some lane of one is set that
+    /// each block writes and instructions of other blocks read as numbers,
+    /// by block, in the order first read; an input's in the program's first
+    /// block, at whose end it is made.
+    fn numbers_read_later(&self) -> &Vec<Vec<Value>> {
+        self.read_later.get_or_init(|| {
+            let mut found = vec![Vec::new(); self.ir.blocks.len()];
+            for (block, body) in self.ir.blocks.iter().enumerate() {
+                for op in body
+                    .ops
+                    .iter()
+                    .filter(|op| reads_mask_number(op, self.lanes))
+                {
+                    for &(register, value) in &op.reads {
+                        let counted = if register == Register::SCC {
+                            self.lanes.some_lane.contains_key(&value)
+                        } else {
+                            self.lanes.masks.contains_key(&value)
+                                || self.lanes.highs.contains_key(&value)
+                        };
+                        let written = match self.defs.get(value.0 as usize) {
+                            Some(&Def::Op { site, .. }) => site.block,
+                            Some(&Def::Phi { block: joined, .. }) => joined,
+                            Some(Def::Input(_)) => 0,
+                            _ => continue,
+                        };
+                        if counted
+                            && written != block
+                            && let Some(list) = found.get_mut(written)
+                            && !list.contains(&value)
+                        {
+                            list.push(value);
+                        }
+                    }
+                }
+            }
+            found
+        })
     }
 
     /// Makes the numbers of the masks `op` reads as numbers, both dwords,

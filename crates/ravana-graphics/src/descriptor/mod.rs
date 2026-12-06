@@ -10,6 +10,7 @@ pub mod aside;
 pub mod copy;
 pub mod fills;
 pub mod fit;
+pub mod freed;
 pub mod heap;
 pub mod helpers;
 pub mod kin;

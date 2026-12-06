@@ -15,10 +15,12 @@
 //! still queued, at most every 3 minutes (`RAVANA_LIBRARY_SAVE_BUSY_S`), as
 //! a save holds every store up while it writes, and a burst of new
 //! pipelines is when stores come thickest; and at the run's end whatever
-//! the time. A thread making a pipeline
-//! whose root signature holds static samplers does not use the library, as
-//! the card's table of static samplers follows the order each process makes
-//! them in, and the driver's own cache keeps those.
+//! the time. A library past 256 MiB, as one `ravana warm` filled is, is
+//! saved only at the run's end, as each save serializes and writes it
+//! whole. A thread making a pipeline whose root signature holds static
+//! samplers the list does not place alike in every process does not use
+//! the library, as the card's table of static samplers follows the order
+//! each process makes them in, and the driver's own cache keeps those.
 
 use std::cell::Cell;
 use std::ffi::c_void;
@@ -58,6 +60,9 @@ const SAVE_EVERY_SHORT: Duration = Duration::from_secs(600);
 /// The time between saves from workers while pipelines are still queued,
 /// by default.
 const SAVE_BUSY: Duration = Duration::from_secs(180);
+
+/// The bytes past which a library is saved only at the run's end.
+const BIG: u64 = 256 << 20;
 
 /// Free physical memory and free commit, in bytes, at or under either of
 /// which the PC turns short of memory.
@@ -135,6 +140,12 @@ pub const fn short_of_memory(was_short: bool, free_ram: u64, free_commit: u64) -
     } else {
         free_ram <= SHORT_UNDER.0 || free_commit <= SHORT_UNDER.1
     }
+}
+
+/// Whether a save of a library of `bytes` waits for the run's end, unless
+/// it is that save, `now`: one past [`BIG`] does.
+pub const fn waits_for_the_end(now: bool, bytes: u64) -> bool {
+    !now && bytes > BIG
 }
 
 /// What the run's saves did.
@@ -480,9 +491,13 @@ impl Library {
     /// Saves the library when pipelines were added since the last save: at
     /// most once an interval, 20 s, or 10 minutes while the PC is short of
     /// memory, which a try past it starts again whether or not anything was
-    /// added, but at once when `now`; as the next numbered file, the one
-    /// this run saved before then removed. Whether a file was written.
+    /// added, but at once when `now`, the only save of a library past
+    /// 256 MiB; as the next numbered file, the one this run saved before
+    /// then removed. Whether a file was written.
     pub fn save(&self, now: bool) -> bool {
+        if waits_for_the_end(now, self.bytes.load(Ordering::Relaxed)) {
+            return false;
+        }
         let interval = self.save_interval();
         let mut saved = self.saved.lock().unwrap_or_else(PoisonError::into_inner);
         let started = Instant::now();
@@ -584,6 +599,7 @@ mod tests {
 
     use super::{
         FOLDER, Gate, MARK, marked, name, numbered, samplers_marked, short_of_memory, tidy,
+        waits_for_the_end,
     };
 
     /// Spec 09 3.15.4 and 3.15.5: a save gate lets its first try through
@@ -608,6 +624,15 @@ mod tests {
         assert!(busy.pass(at(183), queued, false));
         assert!(!busy.pass(at(300), queued, false));
         assert!(busy.pass(at(363), queued, false));
+    }
+
+    /// A library of 256 MiB is saved as any is; one past it only by the
+    /// run's last save.
+    #[test]
+    fn big_libraries_wait_for_the_end() {
+        assert!(!waits_for_the_end(false, 256 << 20));
+        assert!(waits_for_the_end(false, (256 << 20) + 1));
+        assert!(!waits_for_the_end(true, 2 << 30));
     }
 
     /// Spec 09 3.15.4's memory pressure: the PC turns short of memory with
