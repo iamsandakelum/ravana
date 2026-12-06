@@ -537,6 +537,14 @@ impl Heaps for CardHeaps<'_> {
     fn structure(&mut self, address: Option<u64>) -> Option<u64> {
         crate::structures::bound(self.host, self.list, address)
     }
+
+    fn array(&mut self, address: Option<u64>) -> Option<u64> {
+        crate::structures::array(self.list, address)
+    }
+
+    fn pool(&mut self) -> Option<u64> {
+        crate::structures::pool()
+    }
 }
 
 /// The byte offset and bytes of a raw view, which must start on 16 bytes,

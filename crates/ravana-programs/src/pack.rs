@@ -23,7 +23,12 @@
 
 use zlib_rs::{Inflate, InflateFlush, Status};
 
+pub mod city;
 pub mod derived;
+pub mod description;
+pub mod effects;
+pub mod states;
+pub mod stream;
 
 use crate::{ShaderError, native, span, u32_at, u64_at};
 

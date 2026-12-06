@@ -7,7 +7,9 @@
 //!   walk leaves, a candidate's node pointer or a loaded base is a listed
 //!   load, from its own walk's view or pointers;
 //! - a node pointer's value is read only by the status test, by address
-//!   arithmetic, and by compares whose results only choose between values;
+//!   arithmetic, by a compare of its three low bits, its node's kind, below
+//!   4 (a triangle, as every pointer a walk leaves and the query's values
+//!   are), and by compares whose results only choose between values;
 //! - a field load whose value has bits the query does not give is used only
 //!   by an AND with a constant, a right shift by a constant or a bit-field
 //!   extract of constants that drops them.
@@ -519,12 +521,12 @@ fn found_loads(
         let name = load.machine.name();
         let fits = match what {
             Loaded::Root => !inside(block) && matches!(name, "global_load_dword" | "s_load_dword"),
-            Loaded::Committed(_) => !inside(block) && name == "global_load_dword",
-            Loaded::Candidate(_) => {
+            Loaded::Committed(field) => !inside(block) && name == field.load(),
+            Loaded::Candidate(field) => {
                 ranges[walk]
                     .as_ref()
                     .is_some_and(|range| range.contains(block, place))
-                    && name == "global_load_dword"
+                    && name == field.load()
             }
         };
         if !fits {
@@ -532,19 +534,26 @@ fn found_loads(
                 Loaded::Root => format!(
                     "the root load at {offset:#x} is not a global_load_dword or s_load_dword outside the walk"
                 ),
-                Loaded::Committed(_) => format!(
-                    "the field load at {offset:#x} is not a global_load_dword outside the walks"
+                Loaded::Committed(field) => format!(
+                    "the field load at {offset:#x} is not a {} outside the walks",
+                    field.load()
                 ),
-                Loaded::Candidate(_) => format!(
-                    "the candidate's field load at {offset:#x} is not a global_load_dword in its body"
+                Loaded::Candidate(field) => format!(
+                    "the candidate's field load at {offset:#x} is not a {} in its body",
+                    field.load()
                 ),
             });
         }
-        if what != Loaded::Root
-            && !matches!(load.writes[..], [(register, _)] if register.is_vector())
+        if let Some(field) = what.field()
+            && (load.writes.len() != usize::from(field.dwords())
+                || load
+                    .writes
+                    .iter()
+                    .any(|&(register, _)| !register.is_vector()))
         {
             return Err(format!(
-                "the field load at {offset:#x} writes other than one VGPR"
+                "the field load at {offset:#x} writes other than its field's {} VGPRs",
+                field.dwords()
             ));
         }
         if at.insert(offset, (walk, what, block, place)).is_some() {
@@ -774,8 +783,8 @@ fn union(lanes: &mut Lanes<'_>, all: &[(Register, Node)]) -> Node {
 }
 
 /// What comes from the node pointers' values: each value made from one
-/// with its lanes, those of them that are not the pointer itself, and the
-/// compare results that only choose.
+/// with its lanes, those of them that are not the pointer itself, the
+/// compare results that only choose, and a pointer's kind.
 #[derive(Default)]
 struct Derived {
     /// Values made from a pointer.
@@ -784,6 +793,46 @@ struct Derived {
     inexact: FastMap<Value, Node>,
     /// Compare results of a pointer's value.
     chooser: FastMap<Value, Node>,
+    /// A pointer's three low bits, its node's kind: below 4, a triangle,
+    /// for every pointer a walk leaves and for the query's 1 and 0 alike.
+    kinds: FastMap<Value, Node>,
+}
+
+/// Whether `op` takes the three low bits of `register` alone.
+fn kind_bits(op: &Op, register: Register) -> bool {
+    let Some(vgpr) = super::vgpr_of(register) else {
+        return false;
+    };
+    let this = Some(Field::Vector {
+        register: vgpr,
+        dwords: 1,
+    });
+    let seven = Some(Field::Inline(135));
+    let sources = [op.fields.sources[0], op.fields.sources[1]];
+    op.machine.name() == "v_and_b32"
+        && is_vector_alu(op)
+        && plain(op)
+        && op.fields.sources[2].is_none()
+        && (sources == [seven, this] || sources == [this, seven])
+}
+
+/// Whether `op` compares `register` below 4: the kind test, a triangle.
+fn below_four(op: &Op, register: Register) -> bool {
+    let Some(vgpr) = super::vgpr_of(register) else {
+        return false;
+    };
+    let this = Some(Field::Vector {
+        register: vgpr,
+        dwords: 1,
+    });
+    let four = Some(Field::Inline(132));
+    let sources = [op.fields.sources[0], op.fields.sources[1]];
+    let ordered = match op.machine.name() {
+        "v_cmp_gt_u32" | "v_cmpx_gt_u32" => [four, this],
+        "v_cmp_lt_u32" | "v_cmpx_lt_u32" => [this, four],
+        _ => return false,
+    };
+    is_vector_alu(op) && plain(op) && op.fields.sources[2].is_none() && sources == ordered
 }
 
 /// The values made from `pointers`, followed until nothing changes.
@@ -808,6 +857,7 @@ fn follow_pointers(
             .map(|&value| (value, Node::TRUE))
             .collect(),
         chooser: FastMap::default(),
+        kinds: FastMap::default(),
     };
     let mut changed = true;
     while changed && !lanes.overflowed() {
@@ -816,7 +866,12 @@ fn follow_pointers(
             let held = &program.blocks[block];
             if kept.joins(block) {
                 for phi in &held.phis {
-                    for map in [&mut found.made, &mut found.inexact, &mut found.chooser] {
+                    for map in [
+                        &mut found.made,
+                        &mut found.inexact,
+                        &mut found.chooser,
+                        &mut found.kinds,
+                    ] {
                         let node = lanes.phi(map, block, phi);
                         changed |= raise(lanes, map, phi.value, node);
                     }
@@ -831,7 +886,12 @@ fn follow_pointers(
                 changed |= follow_op(program, lanes, &mut found, op, (block, place));
             }
         }
-        for map in [&mut found.made, &mut found.inexact, &mut found.chooser] {
+        for map in [
+            &mut found.made,
+            &mut found.inexact,
+            &mut found.chooser,
+            &mut found.kinds,
+        ] {
             for (value, node) in kept.through(lanes, map) {
                 changed |= raise(lanes, map, value, node);
             }
@@ -858,10 +918,27 @@ fn follow_op(
         .filter(|&(register, _)| select_condition(op, register))
         .collect();
     let chosen = union(lanes, &conditions);
+    let kinds = lanes.used(&found.kinds, op, block, &operands);
+    let tested = |register: Register, node: Node| {
+        status_test(op, register)
+            || below_four(op, register)
+                && kinds
+                    .iter()
+                    .any(|&(kind, held)| kind == register && held == node)
+    };
+    let not_pointers: Vec<Register> = lanes
+        .used(&found.inexact, op, block, &operands)
+        .into_iter()
+        .map(|(register, _)| register)
+        .collect();
+    let kind = read
+        .iter()
+        .find(|&&(register, _)| kind_bits(op, register) && !not_pointers.contains(&register))
+        .map(|&(_, node)| node);
     let (mut new_made, mut new_inexact) = (Node::FALSE, Node::FALSE);
     if !read.is_empty()
         && is_compare(op)
-        && !read.iter().all(|&(register, _)| status_test(op, register))
+        && !read.iter().all(|&(register, node)| tested(register, node))
     {
         let node = union(lanes, &read);
         let node = match lanes.guards[block][place] {
@@ -895,6 +972,9 @@ fn follow_op(
         changed |= raise(lanes, &mut found.made, value, node);
         let node = lanes.written(&found.inexact, op, (block, place), register, new_inexact);
         changed |= raise(lanes, &mut found.inexact, value, node);
+        let new_kind = kind.unwrap_or(Node::FALSE);
+        let node = lanes.written(&found.kinds, op, (block, place), register, new_kind);
+        changed |= raise(lanes, &mut found.kinds, value, node);
     }
     changed
 }
@@ -944,8 +1024,17 @@ fn pointer_uses(
                         .is_some_and(|&(_, what, _, _)| what != Loaded::Root)
             };
             if !fits {
+                let seeds: FastSet<Value> = pointers
+                    .committed
+                    .iter()
+                    .chain(&pointers.candidate)
+                    .flatten()
+                    .chain(&pointers.bases)
+                    .copied()
+                    .collect();
+                let trail = trail(kept, lanes, &found.made, &seeds, (block, place));
                 return Err(format!(
-                    "a node pointer's value is used other than by the status test or as a listed load's address: {register:?} at {offset:#x} ({})",
+                    "a node pointer's value is used other than by the status test or as a listed load's address: {register:?} at {offset:#x} ({}): {trail}",
                     op.machine.name()
                 ));
             }

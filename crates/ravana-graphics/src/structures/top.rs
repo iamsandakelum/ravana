@@ -3,7 +3,9 @@
 //! view names, kept alive with the bottom levels it names by the list that
 //! binds it, or, where none was built there, an empty top level of
 //! Ravana's own, built once on a list of its own and waited for before any
-//! bind can name it, so every ray misses there.
+//! bind can name it, so every ray misses there. A program reading its hits'
+//! corners also binds each top level's instance array, kept alive with the
+//! copies it names, or the pool's array of no instances, and the pool.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, PoisonError};
@@ -60,6 +62,36 @@ pub(super) fn bound_on(host: &Host, list: &mut HostList, address: Option<u64>) -
     let empty = EMPTY.get_or_init(|| made_empty(host)).as_ref()?;
     BINDS[1].fetch_add(1, Ordering::Relaxed);
     Some(empty.gpu())
+}
+
+/// The card address of the instance array of the top level a lifted
+/// program's structure view names, for a dispatch recorded on `list`: the
+/// array of the host top level built at title address `address`, which
+/// `list` keeps alive with the copies it names, else the pool's array of
+/// no instances; none without the pool.
+pub fn array(list: &mut HostList, address: Option<u64>) -> Option<u64> {
+    let pool = super::positions::address()?;
+    let held = address.and_then(|address| {
+        BOOK.lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&address)
+            .filter(|structure| structure.top)
+            .and_then(|structure| Some((structure.copy.clone()?, Arc::clone(&structure.copies))))
+    });
+    let Some((copy, copies)) = held else {
+        return Some(pool);
+    };
+    let gpu = super::positions::gpu(&copy)?;
+    list.keep_alive(copy as Kept);
+    list.keep_alive(copies as Kept);
+    Some(gpu)
+}
+
+/// The card address of the pool of the host's copies of the triangles,
+/// which lifted programs read their hits' corners from; none before it is
+/// made.
+pub fn pool() -> Option<u64> {
+    super::positions::address()
 }
 
 /// Binds of a host top level and of the empty one since the start.

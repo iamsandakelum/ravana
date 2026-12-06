@@ -122,7 +122,7 @@ enum Book {
 static BOOK: Mutex<Book> = Mutex::new(Book::Unopened);
 
 /// The number of the stage `name`.
-fn stage_number(name: &str) -> Option<u8> {
+pub(crate) fn stage_number(name: &str) -> Option<u8> {
     STAGES
         .iter()
         .position(|&(_, known)| known == name)
