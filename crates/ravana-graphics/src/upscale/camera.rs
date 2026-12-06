@@ -9,7 +9,7 @@
 //! projection, its place and axes, and the motion of its clip space from
 //! the camera of the last frame given one, worked out in f64 around this
 //! camera's place, so that large coordinates lose nothing; with none
-//! earlier the history starts again ([`reset_due`]). A camera not read or
+//! earlier the history starts again (`reset_due`). A camera not read or
 //! not taken leaves the stand-in camera at the origin, whose motion lies in
 //! the motion vectors, and is counted, the first not taken told.
 //! `RAVANA_DLSS_FG_CAMERA=0` keeps the stand-in throughout.
