@@ -31,9 +31,14 @@ use ramp::RampCalls;
 use rows::RowsCalls;
 use views::{Fill, Fills, Pick, Source};
 
-/// `RAVANA_LOADED_ON_CARD`: `1`, with the card levels, holds loaded
-/// textures on the card under tokens.
-static LOADED_ON_CARD: Flag = Flag::new("RAVANA_LOADED_ON_CARD", Rule::OnlyIfOne);
+/// `RAVANA_LOADED_ON_CARD`: on unless `0`, with the card levels, loaded
+/// textures held on the card under tokens.
+static LOADED_ON_CARD: Flag = Flag::new("RAVANA_LOADED_ON_CARD", Rule::OnUnlessZero);
+
+/// Whether loaded textures on the card are asked for.
+pub(super) fn asked() -> bool {
+    LOADED_ON_CARD.on()
+}
 
 /// `RAVANA_LOADED_PAGES`: `0` keeps the pages loaded textures were placed
 /// in with their contents.
@@ -157,7 +162,7 @@ fn loaded_of(base: usize, hooks: &Hooks, reading: &'static ReaderCalls) -> Loade
     }
 }
 
-/// With `RAVANA_LOADED_ON_CARD=1`, once the card levels are placed, takes
+/// Unless `RAVANA_LOADED_ON_CARD=0`, once the card levels are placed, takes
 /// over the loaded textures' functions in the image at `base` by `hooks`,
 /// all or none: nothing is placed when a start differs; a refusal after the
 /// first replacement ends the run, as a token would reach code that takes

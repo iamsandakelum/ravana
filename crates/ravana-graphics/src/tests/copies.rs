@@ -357,6 +357,7 @@ fn narrow_rows_are_staged() {
         address: base as u64,
         description,
         now: false,
+        source: false,
         kept: false,
         changed: false,
     };
@@ -1044,6 +1045,94 @@ fn copies_in_pc_memory_go_back_to_the_card() {
     drop(title);
 }
 
+/// On the card: uploads that may wait, first uploads of ten textures,
+/// staged a round at a time on the wide helpers, stage the same bytes as
+/// the same uploads of the same textures staged one at a time on this
+/// thread: as many, in the same order, each with the same digest and the
+/// same bytes in the footprints of its staging buffer.
+#[test]
+fn uploads_that_may_wait_stage_alike_on_the_helpers() {
+    use super::copy_slots::{pattern, title_image, title_texture};
+    use crate::list::handoff::{force_staging_wide, stage_waiting};
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    ravana_sys::probe::install();
+    ravana_sys::safe::install();
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let made = |seed: u8| {
+        let (memory, texture) = title_texture(&pattern(seed));
+        let base = memory
+            .as_ptr()
+            .expose_provenance()
+            .next_multiple_of(64 << 10);
+        let (copy, _) = unsafe { copy_of(texture.expose_provenance(), Ask::Make) }.unwrap();
+        let (description, _) = title_image(&pattern(seed));
+        let upload = Upload {
+            copy,
+            address: base as u64,
+            description,
+            now: false,
+            kept: false,
+            changed: false,
+            source: false,
+        };
+        (memory, texture, upload)
+    };
+    let mut staged = Vec::new();
+    let mut kept = Vec::new();
+    for wide in [false, true] {
+        let set: Vec<_> = (0..10_u8).map(|seed| made(70 + seed)).collect();
+        let waiting = set
+            .iter()
+            .map(|(_, _, upload)| (0, upload.clone()))
+            .collect();
+        let mut sides = vec![Vec::new()];
+        let mut bytes = 0;
+        force_staging_wide(Some(wide));
+        stage_waiting(host, waiting, &mut sides, &mut bytes);
+        force_staging_wide(None);
+        staged.push((sides.pop().unwrap(), bytes));
+        kept.push(set);
+    }
+    let read = |found: &crate::resource::copies::Staged| {
+        found
+            .placed
+            .iter()
+            .flat_map(|place| {
+                let footprint = place.Footprint;
+                let rows = u64::from(footprint.Height) * u64::from(footprint.Depth);
+                let length = u64::from(footprint.RowPitch) * rows;
+                let at = found.buffer.cpu + usize::try_from(place.Offset).unwrap();
+                let at = std::ptr::with_exposed_provenance::<u8>(at);
+                unsafe { std::slice::from_raw_parts(at, usize::try_from(length).unwrap()) }.to_vec()
+            })
+            .collect::<Vec<u8>>()
+    };
+    let (alone, wide) = (&staged[0], &staged[1]);
+    let same = alone.0.len() == wide.0.len()
+        && alone.0.iter().zip(&wide.0).all(|((_, one), (_, other))| {
+            one.digest() == other.digest() && read(one) == read(other)
+        });
+    let counts = (alone.0.len(), wide.0.len(), alone.1 == wide.1);
+    for (sides, _) in staged {
+        for (_, found) in sides {
+            crate::memory::factory::give_back(found.buffer);
+        }
+    }
+    for set in kept {
+        for (memory, texture, upload) in set {
+            drop(upload);
+            assert_eq!(super::copy_slots::release(texture), 0);
+            drop(memory);
+        }
+    }
+    assert_eq!(counts, (10, 10, true));
+    assert!(same, "the helpers staged other bytes");
+}
+
 /// A 64 by 16 texture with one level in format 28 and `flags`, placed in
 /// title memory of its own: that memory, which outlives it, and its object.
 fn placed_square(flags: u32) -> (Vec<u8>, *mut c_void) {
@@ -1379,7 +1468,7 @@ fn carried_uploads_run_next() {
 /// once a submission has finished rather than a stand-in for ever.
 #[test]
 fn urgent_and_given_up_uploads() {
-    use crate::resource::copies::{ask_upload_now, shown_yet};
+    use crate::resource::copies::{ask_bake_source, ask_upload_now, shown_yet};
     let _turn = super::host::CARD
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1400,7 +1489,10 @@ fn urgent_and_given_up_uploads() {
     assert!(unsafe { ask_upload_now(&mut list, resource) });
     assert!(unsafe { ask_upload(&mut list, resource) });
     assert_eq!(list.uploads().len(), 1);
-    assert!(list.uploads()[0].now);
+    assert!(list.uploads()[0].now && !list.uploads()[0].source);
+    assert!(unsafe { ask_bake_source(&mut list, resource) });
+    assert_eq!(list.uploads().len(), 1);
+    assert!(list.uploads()[0].now && list.uploads()[0].source);
     let mut upload = list.uploads()[0].clone();
     drop(list);
     assert_eq!(upload.copy.uploaded_in(), 0);
@@ -1665,6 +1757,7 @@ fn rereads_are_taken_only_while_memory_holds_them() {
         address: base as u64,
         description,
         now: false,
+        source: false,
         kept: false,
         changed: true,
     };

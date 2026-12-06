@@ -11,6 +11,7 @@
 //! name memory are taken over (`card`), and streamed levels are held on
 //! the card under tokens.
 
+mod bands;
 mod card;
 mod game;
 mod loaded;
@@ -379,6 +380,14 @@ fn watchable(
     Some(hooks)
 }
 
+/// Whether the card levels and the loaded textures on the card are both
+/// asked for: the arena takes the pager's place only beside them, as the
+/// arena with the game's own levels and textures stopped the game on an
+/// assertion of its own.
+pub(crate) fn whole_set_asked() -> bool {
+    card::asked() && loaded::asked()
+}
+
 /// With `RAVANA_LEVEL_COUNTS=1`, puts the counting code at the start of the
 /// mip streaming's decisions and swap in the image at `base`, whose
 /// executable hashes to `build`, each start checked first; left as it was,
@@ -387,6 +396,9 @@ fn watchable(
 /// the card levels in, the swap is counted by their own.
 pub(crate) fn install(base: usize, build: Option<&str>) {
     let known = build.and_then(ravana_title::hooks::hooks);
+    if let Some(hooks) = known {
+        bands::install(base, hooks);
+    }
     let watched = if LEVEL_COUNTS.on() {
         watchable(base, known)
     } else {

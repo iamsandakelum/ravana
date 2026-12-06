@@ -228,6 +228,77 @@ fn drains_upload_levels_and_copy_those_kept() {
     tokens.release(token);
 }
 
+/// On the card, as the texture detail has the game take a level off a
+/// streamed texture and give it back: after the drop the texture shown
+/// holds the levels from the next one on, copied on the card from the one
+/// before, each the texels its level was tiled from, and a view of the
+/// token from its finest level reads the coarser texture's first level,
+/// never one it lacks; brought back, the finest level is read again and
+/// every level holds its texels as before.
+#[test]
+fn levels_taken_off_and_given_back_keep_their_texels() {
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    ravana_sys::probe::install();
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let tokens: &'static Layer = Box::leak(Box::new(Layer::new(false)));
+    let whole = image();
+    let token = tokens.hand_out(&range(tokens::Kind::InPlace, 0));
+    read(tokens, token, 0, &whole);
+    tokens.issued(token);
+    drain(tokens, host);
+    let full = tokens.shown(token).unwrap();
+    assert_eq!(full.first, 0);
+    let texture = Arc::clone(full.levels.made().unwrap());
+    assert_eq!(
+        read_back(host, &texture, 0, (64, 64)),
+        texels(0, 64 * 64 * 4)
+    );
+    drop((texture, full));
+    tokens.set_levels(token, 1);
+    tokens.issued(token);
+    drain(tokens, host);
+    let fewer = tokens.shown(token).unwrap();
+    assert_eq!(fewer.first, 1);
+    let texture = Arc::clone(fewer.levels.made().unwrap());
+    assert_eq!(texture.state(), RESTING);
+    assert_eq!(
+        read_back(host, &texture, 0, (32, 32)),
+        texels(1, 32 * 32 * 4)
+    );
+    assert_eq!(
+        read_back(host, &texture, 1, (16, 16)),
+        texels(2, 16 * 16 * 4)
+    );
+    let held = shape(&description(), 1).unwrap();
+    let mut view = [0_u32; 10];
+    view[..2].copy_from_slice(&[28, 4]);
+    view[5] = u32::MAX;
+    let moved = tokens::moved_view(view, &held);
+    assert_eq!((moved[4], moved[5]), (0, u32::MAX));
+    drop((texture, fewer));
+    tokens.set_levels(token, 0);
+    let (start_0, end_0) = place(0);
+    read(tokens, token, start_0, &whole[start_0..end_0]);
+    tokens.issued(token);
+    drain(tokens, host);
+    let back = tokens.shown(token).unwrap();
+    assert_eq!(back.first, 0);
+    let texture = Arc::clone(back.levels.made().unwrap());
+    assert_eq!(
+        read_back(host, &texture, 0, (64, 64)),
+        texels(0, 64 * 64 * 4)
+    );
+    assert_eq!(
+        read_back(host, &texture, 1, (32, 32)),
+        texels(1, 32 * 32 * 4)
+    );
+    tokens.release(token);
+}
+
 /// On the card: a slot of a token's view shows nothing while the token has
 /// no texture, a stand-in for a draw while its texture's copies are not
 /// ahead of every reader, and the texture once a drain sent them and the

@@ -27,7 +27,7 @@
 //! cannot take the next record, as the spec's pass does. The state the
 //! title sets leaves the pass open. Each reads its record in the pass's
 //! places, which go back to common at the list's close as the scratch
-//! does. With `RAVANA_CLAMP_MADE=1` such executions run from the record
+//! does. Unless `RAVANA_CLAMP_MADE=0` such executions run from the record
 //! where it lies instead, unclamped, where the host takes enhanced
 //! barriers, and with `dispatches` only the dispatches among them: one
 //! barrier orders them after what may have written their records until
@@ -68,8 +68,8 @@ static WIDE: Text = Text::new("RAVANA_INDIRECT_WIDE");
 
 /// Which executions of one record with no count run from the record as
 /// made, unclamped, where the host takes enhanced barriers:
-/// `RAVANA_CLAMP_MADE`, 1 for every kind, `dispatches` for dispatches
-/// alone; none otherwise.
+/// `RAVANA_CLAMP_MADE`, every kind unless set, `dispatches` for dispatches
+/// alone, none with `0` or any other text.
 static MADE: Text = Text::new("RAVANA_CLAMP_MADE");
 
 /// Whether an execution of one record of `kind` with no count runs from
@@ -79,10 +79,11 @@ pub fn made_for(kind: u32) -> bool {
 }
 
 /// Whether the text `switch` of `RAVANA_CLAMP_MADE`, `None` when unset,
-/// runs an execution of `kind` from the record as made.
+/// runs an execution of `kind` from the record as made: in the prison's
+/// sunlit rooms the checks took 724-766 ms of the card's second a frame.
 fn made_by(switch: Option<&str>, kind: u32) -> bool {
     match switch {
-        Some("1") => true,
+        None | Some("1") => true,
         Some("dispatches") => kind == indirect::DISPATCH,
         _ => false,
     }
