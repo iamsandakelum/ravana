@@ -50,6 +50,12 @@ static COSTS_ON: Flag = Flag::new("RAVANA_THIN_COSTS", Rule::OnlyIfOne);
 /// The kinds of calls the costs line tells.
 const COSTS_TOLD: usize = 20;
 
+/// Whether the threads time the calls they apply, `RAVANA_THIN_COSTS=1`:
+/// for the parts of running draws too.
+pub fn costs_on() -> bool {
+    COSTS_ON.on()
+}
+
 /// The most threads.
 const MOST_THREADS: usize = 32;
 
