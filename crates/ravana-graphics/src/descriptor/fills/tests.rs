@@ -1,8 +1,9 @@
-//! The notes the game's table fills leave for the binds on their thread.
+//! The notes the game's table fills leave for the binds on their thread,
+//! and the tables told to the rounds.
 
 use std::sync::atomic::Ordering;
 
-use super::{COUNTS, Counted, filled, noted};
+use super::{COUNTS, Counted, MINE, cut, filled, noted, take_described};
 
 /// The count of `what` now.
 fn counted(what: Counted) -> u64 {
@@ -26,4 +27,35 @@ fn binds_take_their_threads_fill() {
     assert_eq!(std::thread::spawn(|| noted(0x3000)).join().unwrap(), None);
     assert_eq!(noted(0x3000), Some(0xC0));
     assert!(counted(Counted::Noted) >= noted_before + 2);
+}
+
+/// Written runs less the tables told: the parts before, between and after
+/// them, a table reaching past a run's end cut at it, tables in any order
+/// or overlapping taken together, and the bytes cut counted; with no
+/// tables the runs stay whole.
+#[test]
+fn rounds_cut_the_tables_out_of_their_runs() {
+    let runs = [(0x1000, 0x3000), (0x5000, 0x6000)];
+    let tables = [(0x2F00, 0x3100), (0x1800, 0x1900), (0x1880, 0x1A00)];
+    assert_eq!(
+        cut(&runs, &tables),
+        (
+            vec![(0x1000, 0x1800), (0x1A00, 0x2F00), (0x5000, 0x6000)],
+            0x200 + 0x100
+        )
+    );
+    assert_eq!(cut(&runs, &[]), (runs.to_vec(), 0));
+    assert_eq!(cut(&runs, &[(0x5000, 0x6000)]).0, vec![(0x1000, 0x3000)]);
+}
+
+/// The tables each thread tells are taken by the round together, once.
+#[test]
+fn the_round_takes_every_threads_tables() {
+    MINE.with(|mine| mine.lock().unwrap().push((0x7_0000, 4)));
+    std::thread::spawn(|| MINE.with(|mine| mine.lock().unwrap().push((0x8_0000, 2))))
+        .join()
+        .unwrap();
+    let taken = take_described();
+    assert!(taken.contains(&(0x7_0000, 4)) && taken.contains(&(0x8_0000, 2)));
+    assert!(!take_described().contains(&(0x7_0000, 4)));
 }

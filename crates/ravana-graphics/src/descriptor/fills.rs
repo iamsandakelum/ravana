@@ -4,12 +4,17 @@
 //! writes it after, so the runtime's code after each fill leaves a note on
 //! its thread, the table's address and its layout, which the bind of that
 //! very address takes. A bind with no note is a table bound again, or one
-//! of the game's persistent tables, written through calls Ravana hears. A
-//! line a frame counts the fills, the binds that took a note and those that
-//! found none.
+//! of the game's persistent tables, written through calls Ravana hears.
+//! With `RAVANA_TABLE_FILLS_ROUNDS=1` as well, each table a bind found its
+//! note for is told to the next round of the placed descriptor heaps, which
+//! leaves its slots to the draws that read it: they make each slot they
+//! read, and nothing writes the table again. A line a frame counts the
+//! fills, the binds that took a note and those that found none, and the
+//! tables and slots left to the draws.
 
 use std::cell::Cell;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use ravana_core::switches::{Flag, Rule};
 
@@ -17,10 +22,35 @@ use ravana_core::switches::{Flag, Rule};
 /// with 1.
 static TABLE_FILLS: Flag = Flag::new("RAVANA_TABLE_FILLS", Rule::OnlyIfOne);
 
+/// Whether rounds leave the slots of tables the fills told to the draws:
+/// `RAVANA_TABLE_FILLS_ROUNDS`, only with 1, with the fills heard.
+static ROUNDS: Flag = Flag::new("RAVANA_TABLE_FILLS_ROUNDS", Rule::OnlyIfOne);
+
+/// The offset in a layout of its slot count, two bytes, as the runtime
+/// gives it from the hook table.
+static COUNT_AT: AtomicUsize = AtomicUsize::new(8);
+
+/// The tables told since the last round, by address and slot count: each
+/// thread's own, so binds on different threads do not wait on each other.
+type Told = Arc<Mutex<Vec<(u64, u32)>>>;
+
+/// Every thread's [`Told`], drained by the rounds.
+static THREADS: Mutex<Vec<Told>> = Mutex::new(Vec::new());
+
 thread_local! {
     /// The thread's last fill no bind has taken: the table's address and
     /// its layout's; (0, 0) for none.
     static NOTE: Cell<(u64, u64)> = const { Cell::new((0, 0)) };
+
+    /// The tables this thread's binds told since the last round.
+    static MINE: Told = {
+        let mine = Told::default();
+        THREADS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(Arc::clone(&mine));
+        mine
+    };
 }
 
 /// What [`COUNTS`] counts, in order.
@@ -34,10 +64,14 @@ enum Counted {
     Unnoted = 2,
     /// Notes a later fill replaced before a bind took them.
     Replaced = 3,
+    /// Tables told to the rounds.
+    Told = 4,
+    /// Slots the rounds left to the draws.
+    Left = 5,
 }
 
 /// How many kinds [`COUNTS`] counts.
-const COUNTED: usize = 4;
+const COUNTED: usize = 6;
 
 /// What was counted since the meter last spoke.
 static COUNTS: [AtomicU64; COUNTED] = [const { AtomicU64::new(0) }; COUNTED];
@@ -45,12 +79,12 @@ static COUNTS: [AtomicU64; COUNTED] = [const { AtomicU64::new(0) }; COUNTED];
 /// Whether the line was given to the meter.
 static SPEAKING: AtomicBool = AtomicBool::new(false);
 
-/// Counts one of `what`.
-fn tally(what: Counted) {
+/// Counts `amount` of `what`.
+fn tally(what: Counted, amount: u64) {
     if !SPEAKING.swap(true, Ordering::Relaxed) {
         crate::output::meter::add_speaker(speak);
     }
-    COUNTS[what as usize].fetch_add(1, Ordering::Relaxed);
+    COUNTS[what as usize].fetch_add(amount, Ordering::Relaxed);
 }
 
 /// Whether the game's table fills are heard: `RAVANA_TABLE_FILLS`.
@@ -58,14 +92,101 @@ pub fn wanted() -> bool {
     TABLE_FILLS.on()
 }
 
+/// Whether rounds leave the slots of tables the fills told to the draws.
+pub fn rounds_leave() -> bool {
+    wanted() && ROUNDS.on()
+}
+
+/// Gives the offset in a layout of its slot count, from the hook table;
+/// called before the game runs.
+pub fn layouts(count_at: usize) {
+    COUNT_AT.store(count_at, Ordering::Relaxed);
+}
+
+/// Tells the next round of the table at `table` a bind found its fill's
+/// note for, its slot count read from its layout at `layout`.
+pub fn describe(table: u64, layout: u64) {
+    let Ok(at) = usize::try_from(layout) else {
+        return;
+    };
+    let mut count = [0_u8; 2];
+    if !ravana_sys::safe::read(at + COUNT_AT.load(Ordering::Relaxed), &mut count) {
+        return;
+    }
+    let count = u32::from(u16::from_le_bytes(count));
+    if count == 0 {
+        return;
+    }
+    MINE.with(|mine| {
+        mine.lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push((table, count));
+    });
+    tally(Counted::Told, 1);
+}
+
+/// Every table told since the last round, by address and slot count, the
+/// lists emptied.
+pub fn take_described() -> Vec<(u64, u32)> {
+    let threads = THREADS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone();
+    let mut tables = Vec::new();
+    for told in threads {
+        tables.append(&mut told.lock().unwrap_or_else(PoisonError::into_inner));
+    }
+    tables
+}
+
+/// `runs`, ranges of memory in address order, less the ranges `cut`, in
+/// any order: what is left, in address order, and the bytes taken out.
+pub fn cut(runs: &[(u64, u64)], cut: &[(u64, u64)]) -> (Vec<(u64, u64)>, u64) {
+    let mut taken: Vec<(u64, u64)> = cut
+        .iter()
+        .copied()
+        .filter(|&(from, to)| from < to)
+        .collect();
+    taken.sort_unstable();
+    let mut left = Vec::with_capacity(runs.len());
+    let mut bytes = 0;
+    for &(from, to) in runs {
+        let mut at = from;
+        for &(start, end) in &taken {
+            if end <= at || start >= to {
+                continue;
+            }
+            if start > at {
+                left.push((at, start));
+            }
+            bytes += end.min(to) - start.max(at);
+            at = at.max(end);
+            if at >= to {
+                break;
+            }
+        }
+        if at < to {
+            left.push((at, to));
+        }
+    }
+    (left, bytes)
+}
+
+/// Counts `slots` a round left to the draws.
+pub fn left(slots: u64) {
+    if slots > 0 {
+        tally(Counted::Left, slots);
+    }
+}
+
 /// The game filled the table at processor address `table` whole, as the
 /// layout at `layout` lays it out: the thread's note, replacing one no
 /// bind took. Called on the filling thread after the fill returned.
 pub fn filled(table: u64, layout: u64) {
-    tally(Counted::Fills);
+    tally(Counted::Fills, 1);
     let (left, _) = NOTE.replace((table, layout));
     if left != 0 {
-        tally(Counted::Replaced);
+        tally(Counted::Replaced, 1);
     }
 }
 
@@ -77,10 +198,10 @@ pub fn noted(table: u64) -> Option<u64> {
     let (at, layout) = NOTE.get();
     if at == table && layout != 0 {
         NOTE.set((0, 0));
-        tally(Counted::Noted);
+        tally(Counted::Noted, 1);
         Some(layout)
     } else {
-        tally(Counted::Unnoted);
+        tally(Counted::Unnoted, 1);
         None
     }
 }
@@ -104,6 +225,8 @@ fn speak(frames: u64, _long: bool) {
         binds_noted = %per(Counted::Noted),
         binds_unnoted = %per(Counted::Unnoted),
         replaced = %per(Counted::Replaced),
+        told = %per(Counted::Told),
+        left = %per(Counted::Left),
         "descriptor table fills per frame (RAVANA_TABLE_FILLS)"
     );
 }

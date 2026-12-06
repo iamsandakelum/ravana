@@ -58,6 +58,7 @@ pub(crate) fn install(base: usize, build: Option<&str>) {
         tracing::warn!(target: "d3d12", function = format_args!("{offset:#x}"), "a descriptor table fill differs from the known build's; the fills are not heard");
         return;
     }
+    ravana_graphics::descriptor::fills::layouts(fills.layout.count_at);
     let hooks = [
         (fills.graphics, graphics_filling as *const () as usize),
         (fills.compute, compute_filling as *const () as usize),
