@@ -46,6 +46,7 @@ mod structures;
 mod stubs;
 mod tables;
 mod title_pace;
+mod title_sync;
 mod unbuilt;
 mod upscaler;
 mod video;
@@ -399,6 +400,7 @@ fn install_hooks(base: usize) -> Result<(), String> {
     video::install(base, BUILD.get());
     records::install(base, BUILD.get());
     title_pace::install(base, BUILD.get());
+    title_sync::install(base, BUILD.get());
     copy_back::install(base, BUILD.get());
     camera::install(base, BUILD.get());
     views::install(base, BUILD.get());

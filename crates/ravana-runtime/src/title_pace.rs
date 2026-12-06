@@ -96,6 +96,54 @@ static CARDS: Mutex<Cards> = Mutex::new(Cards {
     told: Vec::new(),
 });
 
+/// The slots the movie thread updated, by address, and the movies told as
+/// updated, by hash; at most [`SEEN_KEPT`] of each.
+static SEEN: Mutex<(Vec<usize>, Vec<u32>)> = Mutex::new((Vec::new(), Vec::new()));
+
+/// The most slots and hashes [`SEEN`] keeps.
+const SEEN_KEPT: usize = 256;
+
+/// Whether the movie thread updated the slot at `slot`.
+pub(crate) fn updated(slot: usize) -> bool {
+    SEEN.lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .0
+        .contains(&slot)
+}
+
+/// Notes the slot at `slot` as one the movie thread updates, and tells its
+/// movie the first time it is seen: hash, type, its player's state and
+/// whether it counts as a card.
+fn seen(slot: usize) {
+    let mut seen = SEEN.lock().unwrap_or_else(PoisonError::into_inner);
+    if !seen.0.contains(&slot) && seen.0.len() < SEEN_KEPT {
+        seen.0.push(slot);
+    }
+    let Some(hash) = slot.checked_add(SLOT_HASH).and_then(word) else {
+        return;
+    };
+    if seen.1.contains(&hash) || seen.1.len() >= SEEN_KEPT {
+        return;
+    }
+    seen.1.push(hash);
+    drop(seen);
+    let kind = slot
+        .checked_add(SLOT_TYPE)
+        .and_then(bytes::<2>)
+        .map_or(0, u16::from_le_bytes);
+    let player = slot
+        .checked_add(SLOT_PLAYER)
+        .and_then(bytes::<8>)
+        .and_then(|raw| usize::try_from(u64::from_le_bytes(raw)).ok())
+        .unwrap_or(0);
+    let state = player
+        .checked_add(PLAYER_STATE)
+        .filter(|_| player != 0)
+        .and_then(bytes::<1>)
+        .map_or(0, |[state]| state);
+    tracing::info!(target: "host", hash = format_args!("{hash:#010x}"), kind, state, card = is_card(kind, state), "the movie thread updates a movie slot (RAVANA_TITLE_PACE)");
+}
+
 /// Whether a slot's movie of type `kind` whose player stands in `state` is
 /// a card playing.
 fn is_card(kind: u16, state: u8) -> bool {
@@ -164,7 +212,17 @@ fn note(slot: usize) {
     let mut cards = CARDS.lock().unwrap_or_else(PoisonError::into_inner);
     let at = cards.playing.iter().position(|&(held, _)| held == slot);
     match (card, at) {
-        (Some(card), Some(at)) => cards.playing[at].1 = card,
+        (Some(card), Some(at)) if cards.playing[at].1.hash == card.hash => {
+            cards.playing[at].1 = card;
+        }
+        (Some(card), Some(at)) => {
+            let last = std::mem::replace(&mut cards.playing[at].1, card);
+            tracing::info!(target: "host", hash = format_args!("{:#010x}", last.hash), kind = last.kind, frame = last.frame, frames = last.frames, "a movie card stopped, its slot taken by the next (RAVANA_TITLE_PACE)");
+            if !cards.told.contains(&(card.kind, card.hash)) {
+                cards.told.push((card.kind, card.hash));
+                tracing::info!(target: "host", hash = format_args!("{:#010x}", card.hash), kind = card.kind, frames = card.frames, "a movie card plays; timelines wait for it (RAVANA_TITLE_PACE)");
+            }
+        }
         (Some(card), None) => {
             if !cards.told.contains(&(card.kind, card.hash)) {
                 cards.told.push((card.kind, card.hash));
@@ -191,7 +249,9 @@ type Clock = extern "system" fn(u64, f32, u64, u64) -> f32;
 /// In front of the movie thread's slot update: the slot noted, then the
 /// update as it was.
 extern "system" fn slot_update(slot: u64, rdx: u64, r8: u64, r9: u64) -> u64 {
+    seen(usize::try_from(slot).unwrap_or(0));
     note(usize::try_from(slot).unwrap_or(0));
+    crate::title_sync::slot_seen(usize::try_from(slot).unwrap_or(0));
     let at = ORIGINALS[SLOT].load(Ordering::Acquire);
     let original = unsafe { std::mem::transmute::<usize, Four>(at) };
     original(slot, rdx, r8, r9)
