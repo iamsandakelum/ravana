@@ -83,7 +83,10 @@ static SELF_COPIES: AtomicU64 = AtomicU64::new(0);
 /// # Safety
 ///
 /// `this` is a live list.
-unsafe fn recording(this: *mut c_void, record: impl FnOnce(&mut HostList) + Send + 'static) {
+pub(crate) unsafe fn recording(
+    this: *mut c_void,
+    record: impl FnOnce(&mut HostList) + Send + 'static,
+) {
     let recorded = move |this: *mut c_void| {
         let list = unsafe { Object::<List>::state(this) };
         let mut fields = list.lock();

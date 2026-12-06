@@ -9,17 +9,21 @@ use std::sync::atomic::Ordering;
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_PLACED_SUBRESOURCE_FOOTPRINT, D3D12_SUBRESOURCE_FOOTPRINT, D3D12_TEXTURE_COPY_LOCATION,
     D3D12_TEXTURE_COPY_LOCATION_0, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-    D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, ID3D12Resource,
+    D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, ID3D12GraphicsCommandList, ID3D12Resource,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
 use windows::core::Interface;
 
-use super::{COUNTS, Counted, TESTED, buffer_of};
+use super::{
+    COUNTS, Counted, TESTED, buffer_of, card_written, is_item_block, item_block, item_copy,
+    item_free,
+};
 use crate::list::handoff::{Run, Side};
 use crate::list::host::HostList;
+use crate::list::object::{List, make_list};
 use crate::memory::factory::{Kind, make};
-use crate::object::S_OK;
-use crate::resource::copies::{Ask, copy_of};
+use crate::object::{Object, S_OK};
+use crate::resource::copies::{Ask, PcTexture, copy_of};
 use crate::resource::formats::{self, ResourceDescription};
 use crate::resource::objects::create_at;
 use crate::tests::method;
@@ -252,6 +256,115 @@ fn read_locks_of_card_written_textures_take_their_buffers() {
     assert_eq!(mapped(target, None, &mut other), target_at);
     let mut fills = lock_of(filled, 1, &mut object);
     assert_eq!(mapped(filled, None, &mut fills), filled_at);
+    TESTED.set(false);
+    for resource in [target, filled] {
+        let object = std::ptr::with_exposed_provenance_mut::<c_void>(resource);
+        let release: unsafe extern "system" fn(*mut c_void) -> u32 =
+            unsafe { method(object, 0x10) };
+        assert_eq!(unsafe { release(object) }, 0);
+    }
+}
+
+/// Writes `rows`, rows of [`ROW`] bytes, into the first level of `copy`
+/// on the card, as a submission of its own on `host`.
+fn fill_on_card(host: &crate::host::Host, copy: &std::sync::Arc<PcTexture>, rows: &[u8]) {
+    let upload = make(host, Kind::Upload, u64::try_from(rows.len()).unwrap()).unwrap();
+    assert!(ravana_sys::safe::write(upload.cpu, rows));
+    let mut list = HostList::fresh(host).unwrap();
+    list.want(copy, 0x400);
+    let target = D3D12_TEXTURE_COPY_LOCATION {
+        pResource: ManuallyDrop::new(Some(copy.texture().clone())),
+        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+            SubresourceIndex: 0,
+        },
+    };
+    let source = D3D12_TEXTURE_COPY_LOCATION {
+        pResource: ManuallyDrop::new(Some(upload.resource.clone())),
+        Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+            PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                Offset: 0,
+                Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                    Format: DXGI_FORMAT(28),
+                    Width: 64,
+                    Height: 16,
+                    Depth: 1,
+                    RowPitch: 256,
+                },
+            },
+        },
+    };
+    unsafe {
+        list.list()
+            .CopyTextureRegion(&raw const target, 0, 0, 0, &raw const source, None);
+    }
+    drop(ManuallyDrop::into_inner(target.pResource));
+    drop(ManuallyDrop::into_inner(source.pResource));
+    list.hold(upload);
+    assert!(list.close().is_ok());
+    submit(host, list);
+}
+
+/// On the card: an item over a texture the card writes gets a block of
+/// its level, rows at the item's pitch, here twice the card's; a level the
+/// texture has not gets none, nor does an item over a texture the game
+/// fills count as one the card writes. The item's copy, recorded through a
+/// list of the game's where the game records it, fills the block from the
+/// texture's copy, row by row at the item's pitch, once the list has run;
+/// the block goes with the item, once, and the game's own destinations are
+/// none of Ravana's.
+#[test]
+fn items_over_card_written_textures_copy_into_their_blocks() {
+    let _turn = crate::tests::host::CARD
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    ravana_sys::probe::install();
+    TESTED.set(true);
+    let Some(host) = crate::host::host() else {
+        TESTED.set(false);
+        return;
+    };
+    let (mut target_memory, mut filled_memory) = (Vec::new(), Vec::new());
+    let (target, _) = texture_with(0x1, &mut target_memory);
+    let (filled, _) = texture_with(0, &mut filled_memory);
+    assert!(unsafe { card_written(target) });
+    assert!(!unsafe { card_written(filled) });
+    assert_eq!(unsafe { item_block(host, target, (1, 0), 256, 0) }, None);
+    let pitch = 2 * ROW;
+    let wide = u32::try_from(pitch).unwrap();
+    let block = unsafe { item_block(host, target, (0, 0), wide, 0) }.unwrap();
+    assert!(is_item_block(block));
+    let rows: Vec<u8> = (0..ROW * ROWS)
+        .map(|at| u8::try_from((at * 5 + at / ROW * 3) % 241).unwrap())
+        .collect();
+    let (copy, _) = unsafe { copy_of(target, Ask::Peek) }.unwrap();
+    fill_on_card(host, &copy, &rows);
+    let mut list = std::ptr::null_mut();
+    let id = ID3D12GraphicsCommandList::IID;
+    assert_eq!(
+        unsafe { make_list(0, true, &raw const id, &raw mut list) },
+        S_OK
+    );
+    assert!(unsafe { item_copy(list, block) });
+    unsafe { crate::list::thin::settle(list) };
+    let recorded = unsafe { Object::<List>::state(list) }.lock().host.take();
+    let mut recorded = recorded.unwrap();
+    assert!(recorded.close().is_ok());
+    submit(host, recorded);
+    let held = unsafe {
+        std::slice::from_raw_parts(std::ptr::with_exposed_provenance::<u8>(block), pitch * ROWS)
+    };
+    for (number, row) in rows.chunks(ROW).enumerate() {
+        assert_eq!(&held[number * pitch..number * pitch + ROW], row);
+    }
+    assert!(item_free(block));
+    assert!(!item_free(block));
+    assert!(!is_item_block(block));
+    assert!(!unsafe { item_copy(list, block) });
+    let release: unsafe extern "system" fn(*mut c_void) -> u32 = unsafe { method(list, 0x10) };
+    let _ = unsafe { release(list) };
+    drop(copy);
     TESTED.set(false);
     for resource in [target, filled] {
         let object = std::ptr::with_exposed_provenance_mut::<c_void>(resource);
