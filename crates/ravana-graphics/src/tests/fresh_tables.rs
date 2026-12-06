@@ -180,7 +180,8 @@ fn makes_tables_afresh_on_the_card() {
 /// over both whose program reads only the first takes that one out, as
 /// the draw brings its texture up to date, and leaves the second for the
 /// texture pass, as another program may pick it by index; the same table
-/// with the second picked by a root constant takes it out too.
+/// with the second picked by a root constant takes it out too. Each time
+/// the list's held changes to the backlog are applied before it is read.
 #[test]
 fn tables_take_out_only_what_they_read() {
     let _turn = super::host::CARD
@@ -223,6 +224,7 @@ fn tables_take_out_only_what_they_read() {
         title: [views.expose_provenance(), 0],
     };
     assert!(card.fresh(&table).is_some());
+    card.list.apply_backlog();
     assert!(!queued(state, 4));
     assert!(queued(state, 5));
     let picked = Fresh {
@@ -230,6 +232,7 @@ fn tables_take_out_only_what_they_read() {
         ..table
     };
     assert!(card.fresh(&picked).is_some());
+    card.list.apply_backlog();
     assert!(!queued(state, 5));
     drop(list);
     forget_heap(state);
