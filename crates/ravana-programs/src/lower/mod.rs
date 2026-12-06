@@ -109,6 +109,7 @@ mod pixels;
 mod quad;
 #[cfg(test)]
 mod quad_tests;
+mod query;
 mod ray;
 #[cfg(test)]
 mod ray_tests;
@@ -149,7 +150,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use attempt::{Attempt, Failure};
 use options::{HostFacts, LowerModes, LowerSwitches};
 
-use crate::emit::binding::UserWord;
+use crate::emit::binding::{StructureView, UserWord};
 use crate::emit::console_signature::ConsoleSignatures;
 use crate::emit::program::Finished;
 use crate::native;
@@ -202,6 +203,8 @@ pub struct LowerOutput {
     /// The four words of each immediate sampler, by slot; which compare,
     /// the finished program says.
     pub samplers: Vec<[u32; 4]>,
+    /// The structure views its ray queries trace, by register.
+    pub structures: Vec<StructureView>,
 }
 
 /// Why a program cannot be lowered.

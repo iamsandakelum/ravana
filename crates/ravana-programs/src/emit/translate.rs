@@ -5,11 +5,13 @@
 //! stuck. A program that comes out needing waves of 64 lanes on a host
 //! whose waves have 32 is refused.
 
+use std::collections::BTreeSet;
+
 use crate::ShaderError;
 use crate::container::{Container, Tag};
 use crate::dxil::container::Kind;
 use crate::emit::EmitError;
-use crate::emit::binding::UserWord;
+use crate::emit::binding::{StructureView, UserWord};
 use crate::emit::console_signature::{self, ConsoleSignatures};
 use crate::emit::early_depth::{EARLY_DEPTH, EarlyDepth};
 use crate::emit::ladder::{Emitted, Ladder, Rung};
@@ -17,10 +19,11 @@ use crate::emit::program::Finished;
 use crate::emit::samplers::StaticSampler;
 use crate::emit::switches::LadderSwitches;
 use crate::front::FrontError;
+use crate::lift::{self, Lift, Lifted, Outcome};
 use crate::lower::options::{HostFacts, LowerModes, LowerSwitches};
 use crate::lower::{LowerInput, LowerOutput, Refusal, lower};
 use crate::native::{self, Stage};
-use crate::prepare::{Prepared, prepare};
+use crate::prepare::{Prepared, prepare, prepare_form};
 use crate::trace::View;
 
 /// Why a container whose program part holds no program of a stage the
@@ -63,6 +66,10 @@ pub struct HostProgram {
     /// The table descriptors a root constant indexes, whose heap index
     /// the host works out when it binds the draw.
     pub views: Vec<View>,
+    /// The structure views its ray queries trace, by register.
+    pub structures: Vec<StructureView>,
+    /// What the lift did to it, where it is listed and the lift was on.
+    pub lift: Option<Lifted>,
 }
 
 /// Why a container is not translated.
@@ -100,6 +107,18 @@ pub fn translate_ranked(
     data: &[u8],
     options: &Options,
 ) -> (Result<HostProgram, TranslateError>, Option<Rung>) {
+    translate_lifted(data, options, Lift::Off)
+}
+
+/// Translates the console container `data` as [`translate_ranked`] does,
+/// with `lift` deciding whether a listed program's walks become host ray
+/// queries. A listed program whose lifted form fails a check, its front or
+/// its lowering is translated with its walks, the reason noted.
+pub fn translate_lifted(
+    data: &[u8],
+    options: &Options,
+    lift: Lift,
+) -> (Result<HostProgram, TranslateError>, Option<Rung>) {
     match readied(data) {
         Ok((container, program, prepared, signatures)) => {
             let ladder = Ladder {
@@ -110,11 +129,55 @@ pub fn translate_ranked(
                 accc_only: container.part(Tag::DXIL).is_none(),
                 modes: LowerModes::default(),
             };
+            let mut kept = None;
+            if lift == Lift::On {
+                match lift::lifted(lift::key(data), &prepared) {
+                    Outcome::Unlisted => {}
+                    Outcome::Kept(why) => kept = Some(why),
+                    Outcome::Lifted(form, walks) => {
+                        match lifted_run(&ladder, &program, &prepared, form) {
+                            Ok((mut made, rung)) => {
+                                made.lift =
+                                    Some(Lifted::Walks(u32::try_from(walks).unwrap_or(u32::MAX)));
+                                return (Ok(made), Some(rung));
+                            }
+                            Err(why) => kept = Some(why),
+                        }
+                    }
+                }
+            }
             let (result, rung) = ladder.run(&prepared);
+            let result = result.map(|mut made| {
+                made.lift = kept.map(Lifted::Kept);
+                made
+            });
             (result.map_err(Into::into), Some(rung))
         }
         Err(error) => (Err(error), None),
     }
+}
+
+/// The ladder's program of `form`, the lifted form of `program` readied as
+/// `prepared`, with its rung; why not where its front, its proofs of
+/// per-lane resource loops or its lowering fail.
+fn lifted_run(
+    ladder: &Ladder<'_>,
+    program: &native::Program,
+    prepared: &Prepared,
+    form: crate::front::ir::Program,
+) -> Result<(HostProgram, Rung), String> {
+    let empty = BTreeSet::new();
+    let formed = prepare_form(program, form, &empty, &empty)
+        .map_err(|error| format!("the lifted form: {error}"))?;
+    if !lift::loops_kept(prepared, &formed) {
+        return Err(String::from(
+            "a per-lane resource loop proven with the walks is not proven with the queries",
+        ));
+    }
+    let (result, rung) = ladder.run(&formed);
+    result
+        .map(|made| (made, rung))
+        .map_err(|refusal| format!("the lowering: {refusal}"))
 }
 
 /// The container `data` holds, its program, the program readied by the
@@ -224,6 +287,8 @@ fn host_program(
         sampler_words: lowered.samplers,
         static_samplers,
         views: prepared.trace.views.clone(),
+        structures: lowered.structures,
+        lift: None,
     }
 }
 

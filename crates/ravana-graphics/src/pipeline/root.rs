@@ -482,6 +482,7 @@ mod tests {
                 root_cbvs: views[0].to_vec(),
                 root_srvs: views[1].to_vec(),
                 root_uavs: views[2].to_vec(),
+                structures: Vec::new(),
                 wave_size: None,
                 inexact: Vec::new(),
                 ordered: Vec::new(),
@@ -490,6 +491,8 @@ mod tests {
             sampler_words: Vec::new(),
             static_samplers: vec![sampler; samplers],
             views: Vec::new(),
+            structures: Vec::new(),
+            lift: None,
         }
     }
 

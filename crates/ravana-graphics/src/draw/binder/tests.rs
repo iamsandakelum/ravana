@@ -270,6 +270,7 @@ fn stage_storing(
             root_cbvs: Vec::new(),
             root_srvs: Vec::new(),
             root_uavs: Vec::new(),
+            structures: Vec::new(),
             wave_size: None,
             inexact: Vec::new(),
             ordered: Vec::new(),
@@ -278,6 +279,8 @@ fn stage_storing(
         sampler_words: Vec::new(),
         static_samplers: Vec::new(),
         views: picked,
+        structures: Vec::new(),
+        lift: None,
     };
     StageBinding {
         shader: intern("pixel", &[0xB1; 32]),

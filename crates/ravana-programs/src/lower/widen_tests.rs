@@ -298,6 +298,7 @@ fn stored_by(made: &HostProgram, threads: u32, s0: u32) -> Vec<Vec<[u32; 4]>> {
         finished: made.finished.clone(),
         user_data: made.user_words.clone(),
         samplers: made.sampler_words.clone(),
+        structures: made.structures.clone(),
     };
     let start = vec![0; 4 * threads as usize];
     let mut user_data = [0; 8];
@@ -825,6 +826,7 @@ fn widens_an_scc_set_in_a_branch() {
         finished: made.finished.clone(),
         user_data: made.user_words.clone(),
         samplers: made.sampler_words.clone(),
+        structures: made.structures.clone(),
     };
     for (below, value, expected) in [(0, 7, 1), (10, 7, 2), (10, 3, 1), (32, 3, 1), (32, 7, 2)] {
         let mut user_data = [0; 8];

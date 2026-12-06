@@ -20,8 +20,14 @@
 //!             constants, 1 table or a host word's code, dword each);
 //!             sampler words (u32 count, four words each); root-indexed
 //!             views (u32 count, table, constant, dword, offset and shift
-//!             each)
+//!             each); structure registers (u32 count, then each); traced
+//!             structure views (u32 count, register, slot and dword each);
+//!             the lift (u8 0 none, 1 walks lifted then u32 count, 2 kept
+//!             then u32 length and the reason)
 //! ```
+//!
+//! A listed program translated with the lift on is kept in a file of its
+//! own, `<digest>.lift.bin`, beside the one without.
 //!
 //! The static samplers are made again from the sampler words and the
 //! comparing slots, as the translation makes them.
@@ -31,11 +37,12 @@ use std::path::{Path, PathBuf};
 
 use crate::container::Container;
 use crate::dxil::container::Kind;
-use crate::emit::binding::{HostWord, OrderedTable, UserWord, WordKind};
+use crate::emit::binding::{HostWord, OrderedTable, StructureView, UserWord, WordKind};
 use crate::emit::program::Finished;
 use crate::emit::samplers::StaticSampler;
-use crate::emit::translate::{HostProgram, Options, translate};
+use crate::emit::translate::{HostProgram, Options, translate_lifted};
 use crate::fingerprint::Hash128;
+use crate::lift::{self, Lift, Lifted};
 use crate::lower::INEXACT;
 use crate::trace::View;
 
@@ -43,7 +50,7 @@ use crate::trace::View;
 const MAGIC: [u8; 4] = *b"RVPG";
 
 /// The layout version of the files.
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 
 /// The folder of the kept translations, under the cache.
 pub const FOLDER: &str = "shaders";
@@ -115,16 +122,33 @@ impl Cache {
 
     /// The file the translation of the container `data` is kept in.
     pub fn file(&self, data: &[u8]) -> PathBuf {
+        self.file_lifted(data, Lift::Off)
+    }
+
+    /// The file the translation of the container `data` with `lift` is
+    /// kept in: a listed program's lifted translation in one of its own.
+    pub fn file_lifted(&self, data: &[u8], lift: Lift) -> PathBuf {
         let digest = digest_of(data);
+        let mark = if lift == Lift::On && lift::listed(lift::key(data)) {
+            ".lift"
+        } else {
+            ""
+        };
         self.root
             .join(format!("{:02x}", digest[0]))
-            .join(format!("{}.bin", hex(&digest)))
+            .join(format!("{}{mark}.bin", hex(&digest)))
     }
 
     /// The kept translation of the container `data`, or its refusal; none
     /// when none is kept or the file does not read.
     pub fn load(&self, data: &[u8]) -> Option<Result<HostProgram, String>> {
-        decode(&std::fs::read(self.file(data)).ok()?)
+        self.load_lifted(data, Lift::Off)
+    }
+
+    /// The kept translation of the container `data` with `lift`, or its
+    /// refusal; none when none is kept or the file does not read.
+    pub fn load_lifted(&self, data: &[u8], lift: Lift) -> Option<Result<HostProgram, String>> {
+        decode(&std::fs::read(self.file_lifted(data, lift)).ok()?)
     }
 
     /// Keeps `result` as the translation of the container `data`, written
@@ -134,7 +158,22 @@ impl Cache {
     ///
     /// Returns the file system's error.
     pub fn store(&self, data: &[u8], result: &Result<HostProgram, String>) -> std::io::Result<()> {
-        let path = self.file(data);
+        self.store_lifted(data, Lift::Off, result)
+    }
+
+    /// Keeps `result` as the translation of the container `data` with
+    /// `lift`, written whole or not at all.
+    ///
+    /// # Errors
+    ///
+    /// Returns the file system's error.
+    pub fn store_lifted(
+        &self,
+        data: &[u8],
+        lift: Lift,
+        result: &Result<HostProgram, String>,
+    ) -> std::io::Result<()> {
+        let path = self.file_lifted(data, lift);
         if let Some(folder) = path.parent() {
             std::fs::create_dir_all(folder)?;
         }
@@ -155,11 +194,24 @@ impl Cache {
     /// refused: the kept one, or one made now and kept; and whether it was
     /// kept before. A translation that cannot be kept is still given.
     pub fn translate(&self, data: &[u8], options: &Options) -> (Result<HostProgram, String>, bool) {
-        if let Some(kept) = self.load(data) {
+        self.translate_with(data, options, Lift::Off)
+    }
+
+    /// The translation of the container `data` with `options` and `lift`,
+    /// or why it is refused, as [`Cache::translate`] gives it.
+    pub fn translate_with(
+        &self,
+        data: &[u8],
+        options: &Options,
+        lift: Lift,
+    ) -> (Result<HostProgram, String>, bool) {
+        if let Some(kept) = self.load_lifted(data, lift) {
             return (kept, true);
         }
-        let made = translate(data, options).map_err(|error| error.to_string());
-        let _ = self.store(data, &made);
+        let made = translate_lifted(data, options, lift)
+            .0
+            .map_err(|error| error.to_string());
+        let _ = self.store_lifted(data, lift, &made);
         (made, false)
     }
 }
@@ -334,6 +386,24 @@ pub fn encode(result: &Result<HostProgram, String>) -> Vec<u8> {
                     out.word(value);
                 }
             }
+            out.words(&finished.structures);
+            out.length(program.structures.len());
+            for view in &program.structures {
+                for value in [view.register, view.slot, view.dword] {
+                    out.word(value);
+                }
+            }
+            match &program.lift {
+                None => out.0.push(0),
+                Some(Lifted::Walks(walks)) => {
+                    out.0.push(1);
+                    out.word(*walks);
+                }
+                Some(Lifted::Kept(why)) => {
+                    out.0.push(2);
+                    out.list(why.as_bytes());
+                }
+            }
         }
     }
     out.0
@@ -406,6 +476,32 @@ pub fn decode(bytes: &[u8]) -> Option<Result<HostProgram, String>> {
     (reader.at == bytes.len()).then_some(result)
 }
 
+/// The structure registers, traced structure views and lift note `reader`
+/// holds next.
+fn traced_structures(
+    reader: &mut Reader<'_>,
+) -> Option<(Vec<u32>, Vec<StructureView>, Option<Lifted>)> {
+    let structures = reader.words()?;
+    let traced = (0..reader.count(12)?)
+        .map(|_| {
+            Some(StructureView {
+                register: reader.word()?,
+                slot: reader.word()?,
+                dword: reader.word()?,
+            })
+        })
+        .collect::<Option<Vec<_>>>()?;
+    let lift = match reader.byte()? {
+        0 => None,
+        1 => Some(Lifted::Walks(reader.word()?)),
+        2 => Some(Lifted::Kept(
+            String::from_utf8(reader.list()?.to_vec()).ok()?,
+        )),
+        _ => return None,
+    };
+    Some((structures, traced, lift))
+}
+
 /// The translation `reader` holds next.
 fn translated(reader: &mut Reader<'_>) -> Option<HostProgram> {
     let kind = kind_of(reader.byte()?)?;
@@ -465,6 +561,7 @@ fn translated(reader: &mut Reader<'_>) -> Option<HostProgram> {
             })
         })
         .collect::<Option<Vec<_>>>()?;
+    let (structures, traced, lift) = traced_structures(reader)?;
     let static_samplers = (0_u32..)
         .zip(&sampler_words)
         .map(|(slot, &words)| {
@@ -484,6 +581,7 @@ fn translated(reader: &mut Reader<'_>) -> Option<HostProgram> {
             root_cbvs,
             root_srvs,
             root_uavs,
+            structures,
             wave_size,
             inexact,
             ordered,
@@ -492,6 +590,8 @@ fn translated(reader: &mut Reader<'_>) -> Option<HostProgram> {
         sampler_words,
         static_samplers,
         views,
+        structures: traced,
+        lift,
     })
 }
 
@@ -499,10 +599,11 @@ fn translated(reader: &mut Reader<'_>) -> Option<HostProgram> {
 mod tests {
     use super::{Cache, FOLDER, MARK, decode, encode};
     use crate::dxil::container::Kind;
-    use crate::emit::binding::{HostWord, OrderedTable, UserWord, WordKind};
+    use crate::emit::binding::{HostWord, OrderedTable, StructureView, UserWord, WordKind};
     use crate::emit::program::Finished;
     use crate::emit::samplers::StaticSampler;
     use crate::emit::translate::HostProgram;
+    use crate::lift::Lifted;
     use crate::lower::INEXACT;
     use crate::trace::View;
 
@@ -520,6 +621,7 @@ mod tests {
                 root_cbvs: vec![1, 255],
                 root_srvs: vec![3],
                 root_uavs: vec![4, 253],
+                structures: vec![248, 249],
                 wave_size: Some(32),
                 inexact: INEXACT.to_vec(),
                 ordered: vec![OrderedTable {
@@ -561,6 +663,19 @@ mod tests {
                 offset: 32,
                 shift: 5,
             }],
+            structures: vec![
+                StructureView {
+                    register: 248,
+                    slot: 1,
+                    dword: 8,
+                },
+                StructureView {
+                    register: 249,
+                    slot: 1,
+                    dword: 24,
+                },
+            ],
+            lift: Some(Lifted::Kept(String::from("a reason"))),
         }
     }
 
