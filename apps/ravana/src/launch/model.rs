@@ -27,9 +27,10 @@ pub(crate) enum Row {
 
 impl Row {
     /// Every row, top to bottom: the settings, then the downloads.
-    pub(crate) const ALL: [Self; 15] = [
+    pub(crate) const ALL: [Self; 16] = [
         Self::Setting(Setting::Preset),
         Self::Setting(Setting::Upscaling),
+        Self::Setting(Setting::Sharpening),
         Self::Setting(Setting::FrameGeneration),
         Self::Setting(Setting::RayTracing),
         Self::Setting(Setting::FrameRate),
@@ -331,6 +332,6 @@ pub(crate) mod tests {
             assert_eq!(step(row, &mut config, at, true), NONE, "{row:?}");
         }
         assert_eq!(config, before);
-        assert_eq!(reset(&mut config).len(), 11);
+        assert_eq!(reset(&mut config).len(), 12);
     }
 }

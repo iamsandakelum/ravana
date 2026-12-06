@@ -347,8 +347,8 @@ pub fn take(request: &Request) -> Outcome {
         return Outcome::Refused(why);
     }
     let asked = *request;
-    let placed = at_place(request.list, move |_, list| {
-        let evaluated = evaluate(list, &asked);
+    let placed = at_place(request.list, move |host, list| {
+        let evaluated = evaluate(host, list, &asked);
         list.hand_back();
         match evaluated {
             Ok(()) => {
@@ -444,11 +444,12 @@ fn mode(
 /// by their places in a request.
 type Readied = [Option<(Arc<PcTexture>, u32)>; 7];
 
-/// Records DLSS for `request` into `list`, spec 09 3.24: the textures
-/// readied in the order colour, depth, motion vectors, exposure, reactive
-/// mask, output, then the mode, options, constants and tags, and the
-/// evaluation.
-fn evaluate(list: &mut HostList, request: &Request) -> Result<(), Failure> {
+/// Records DLSS for `request` into `list` on `host`, spec 09 3.24: the
+/// textures readied in the order colour, depth, motion vectors, exposure,
+/// reactive mask, output, then the mode, options, constants and tags, and
+/// the evaluation, which NIS's sharpening follows when it is asked,
+/// [`super::sharpen`].
+fn evaluate(host: &Host, list: &mut HostList, request: &Request) -> Result<(), Failure> {
     let (Some(library), Some(dlss)) = (library::library(), library::dlss()) else {
         return Err("Streamline is not ready".into());
     };
@@ -492,12 +493,13 @@ fn evaluate(list: &mut HostList, request: &Request) -> Result<(), Failure> {
         tracing::warn!(target: "d3d12", result = abi::result(code), "Streamline refused the frame's constants");
         return Err("Streamline refused the frame's constants".into());
     }
-    if crate::output::card_times::on()
-        && let Some(host) = crate::host::made()
-    {
+    if crate::output::card_times::on() {
         list.time_work(host, crate::output::card_times::Program::Own("dlss"));
     }
     run_tagged(library, list, token, &viewport, &textures, &view)?;
+    if let Some((output, state)) = &textures[OUTPUT] {
+        super::sharpen::after_dlss(host, list, output, *state, view.flags & plan::HDR != 0);
+    }
     if constants.offsets[0] != [0.0, 0.0] {
         JITTERED.fetch_add(1, Ordering::Relaxed);
     }
