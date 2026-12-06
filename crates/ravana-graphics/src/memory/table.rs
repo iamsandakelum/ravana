@@ -312,8 +312,10 @@ fn window_copy(host: &Host, key: (u64, u64)) -> Option<Arc<Copy>> {
 }
 
 /// The window `key` names, the one in the table when another thread put
-/// it there since it was looked for, else made and put there; none when
-/// the PC's memory has no room for it or no buffer can be made.
+/// it there since it was looked for, else made and put there: in the
+/// card's mapped memory where it goes there, `super::mapped`, else in the
+/// PC's; none when the PC's memory has no room for it or no buffer can be
+/// made.
 fn new_window(host: &Host, key: (u64, u64)) -> Option<Arc<Copy>> {
     if let Some(copy) = WINDOWS
         .read()
@@ -322,14 +324,18 @@ fn new_window(host: &Host, key: (u64, u64)) -> Option<Arc<Copy>> {
     {
         return Some(Arc::clone(copy));
     }
-    if !room_for(key.1) {
-        return None;
-    }
-    let buffer = factory::make(host, Kind::Shared, key.1)?;
-    crate::removal::name(&buffer.resource, || {
-        format!("window on title memory at {:#x}, {} bytes", key.0, key.1)
-    });
-    let copy = made(host, key.0, key.1, buffer, true);
+    let copy = if let Some(mapped) = super::mapped::window(host, key) {
+        mapped
+    } else {
+        if !room_for(key.1) {
+            return None;
+        }
+        let buffer = factory::make_for(host, Kind::Shared, key.1, crate::residency::Maker::Window)?;
+        crate::removal::name(&buffer.resource, || {
+            format!("window on title memory at {:#x}, {} bytes", key.0, key.1)
+        });
+        made(host, key.0, key.1, buffer, true)
+    };
     WINDOWS
         .write()
         .unwrap_or_else(PoisonError::into_inner)
@@ -393,6 +399,7 @@ pub fn sweep_windows(now: u64, frame: u64, idle: u64) -> (u64, u64) {
     };
     let bytes = gone.iter().map(|copy| copy.range().1).sum();
     let count = u64::try_from(gone.len()).unwrap_or(u64::MAX);
+    super::mapped::let_go(&gone);
     crate::resource::release::elsewhere(gone);
     (count, bytes)
 }

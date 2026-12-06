@@ -109,6 +109,11 @@ struct Asked {
 /// calls are not safe from several threads.
 static ASKED: Mutex<Option<Asked>> = Mutex::new(None);
 
+/// The render and output sizes DLSS was last asked to upscale between,
+/// each side in 16 bits, the render's width lowest; 0 for none. Stored only
+/// when they change, for Ravana's panels.
+static SIZES: AtomicU64 = AtomicU64::new(0);
+
 /// Upscalings DLSS recorded since the last line.
 static TAKEN: AtomicU64 = AtomicU64::new(0);
 
@@ -150,6 +155,31 @@ static SAID: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
 
 /// Whether the published sizes had to choose a mode, said once.
 static PUBLISHED_SAID: AtomicBool = AtomicBool::new(false);
+
+/// The render size and the output size DLSS was last asked to upscale
+/// between, as it was given them; none before it was asked and after the
+/// game let its upscaler go.
+pub fn sizes() -> Option<([u32; 2], [u32; 2])> {
+    unpacked(SIZES.load(Ordering::Relaxed))
+}
+
+/// The render and output sizes `packed` holds as [`SIZES`] does; none for
+/// 0.
+pub(super) fn unpacked(packed: u64) -> Option<([u32; 2], [u32; 2])> {
+    let side = |at: u32| u32::try_from((packed >> at) & 0xFFFF).unwrap_or(0);
+    (packed != 0).then(|| ([side(0), side(16)], [side(32), side(48)]))
+}
+
+/// `render` and `output` packed as [`SIZES`] holds them, each side kept to
+/// 16 bits.
+pub(super) fn packed(render: [u32; 2], output: [u32; 2]) -> u64 {
+    [render[0], render[1], output[0], output[1]]
+        .into_iter()
+        .zip([0_u32, 16, 32, 48])
+        .fold(0, |packed, (side, at)| {
+            packed | (u64::from(side.min(0xFFFF)) << at)
+        })
+}
 
 /// Upscalings recorded, failed, scaled plainly, recorded over the card's
 /// budget and recorded with the scene jittered since the last time asked.
@@ -435,6 +465,9 @@ fn evaluate(list: &mut HostList, request: &Request) -> Result<(), Failure> {
     asked.count += 1;
     let changed = asked.last != Some((mode, view.render, view.output));
     asked.last = Some((mode, view.render, view.output));
+    if changed {
+        SIZES.store(packed(view.render, view.output), Ordering::Relaxed);
+    }
     let frame = u32::try_from(asked.count & u64::from(u32::MAX)).unwrap_or(0);
     let mut token: *mut abi::Token = std::ptr::null_mut();
     let code = unsafe { (library.new_token)(&raw mut token, &raw const frame) };
@@ -612,5 +645,6 @@ pub fn upscaler_gone() {
     if let Some(asked) = asked.as_mut() {
         asked.last = None;
     }
+    SIZES.store(0, Ordering::Relaxed);
     tracing::info!(target: "d3d12", result = abi::result(code), "the game let go of its upscaler; DLSS let go of what it made");
 }

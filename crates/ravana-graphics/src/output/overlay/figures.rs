@@ -3,47 +3,162 @@
 //! busy thread takes: the meter's last second as it published it, the
 //! process's private memory and the PC's, the processor time the game and
 //! the PC spent, the card's memory as Windows budgets it, how busy the
-//! card's engines were from the kernel's statistics, the card memory each
-//! of Ravana's pools holds from its own counters, the pipelines made, and
-//! once, the machine's processor, memory and card.
+//! card's 3D engine was from the kernel's statistics, the compute and copy
+//! engines left out as Ravana's keep-awake work runs on a compute engine
+//! of its own and would show the card busy however idle the frames leave
+//! it, the card memory each of Ravana's pools holds from its own counters,
+//! the pipelines left to make, and once, the machine: the console and the
+//! game's build, the processor's cores, clock and threads, the memory and
+//! its modules, and the card.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use ravana_sys::cpu::Times;
+use ravana_sys::machine::Modules;
 use ravana_sys::memory::MemoryStatus;
 use windows::Win32::Graphics::Dxgi::IDXGIAdapter3;
 
-use super::panel::Colour;
+use super::extended::{Line, Second};
+use super::whole::Whole;
 use crate::host::Host;
+use crate::output::costs::{PARTS, Part};
 use crate::output::meter;
 use crate::video::VideoMemory;
 
-/// Where [`SECOND`] holds the megabytes of title memory a frame copied up
-/// and staged as textures.
-const COPIED: usize = 0;
-
-/// Where it holds the draws a frame.
-const DRAWS: usize = 1;
+/// Where [`SECOND`] holds the draws a frame.
+const DRAWS: usize = 0;
 
 /// Where it holds the draws a frame dropped without a pipeline.
-const DROPPED: usize = 2;
+const DROPPED: usize = 1;
+
+/// Where it holds the milliseconds a frame the submitting thread spent
+/// preparing.
+const PREPARING: usize = 2;
+
+/// Where it holds those of preparing's parts the panel names, in the
+/// order of [`NAMED`].
+const PARTS_FROM: usize = 3;
+
+/// The parts of preparing the panel names: asking the write log, the
+/// lead-ins, waiting for flights to land and refreshing copies.
+const NAMED: [Part; 4] = [
+    Part::WatchAsk,
+    Part::LeadIns,
+    Part::FlightWaits,
+    Part::Refresh,
+];
+
+/// The figures [`SECOND`] holds.
+const HELD: usize = PARTS_FROM + NAMED.len();
 
 /// The figures the meter publishes once a second, a frame each, as f64
 /// bits, NaN before the first.
-static SECOND: [AtomicU64; 3] = [const { AtomicU64::new(u64::MAX) }; 3];
+static SECOND: [AtomicU64; HELD] = [const { AtomicU64::new(u64::MAX) }; HELD];
 
-/// Takes the meter's figures of a second, `figures`, a frame each: a few
-/// stores on the meter's own once-a-second path.
-pub fn second(figures: &meter::Figures) {
-    let copied = figures.copies.1 + figures.textures.1;
-    for (at, value) in [
-        (COPIED, copied),
-        (DRAWS, figures.draws),
-        (DROPPED, figures.dropped.0),
-    ] {
-        SECOND[at].store(value.to_bits(), Ordering::Relaxed);
+/// The figures [`WHOLE_SECOND`] holds: the frame's milliseconds and
+/// preparing's, each part's and the time in none, then the copies', the
+/// textures', the card's, the bringing back's, the draws' and the holds'.
+const WHOLE_FIGURES: usize = 2 + PARTS + 1 + 2 + 2 + 1 + 2 + 4 + 3;
+
+/// The meter's whole second for the extended figures, written while they
+/// show.
+static WHOLE_SECOND: Whole<WHOLE_FIGURES> = Whole::new();
+
+/// The submission line's last second: its depth on average and at its
+/// most, its thread's working milliseconds and the milliseconds waited for
+/// room, a frame each.
+static LINE: Whole<4> = Whole::new();
+
+/// Takes the meter's figures of a second, `figures`, a frame each, the
+/// frame `milliseconds` long: a few stores on the meter's own
+/// once-a-second path, and the whole second while the extended figures
+/// show.
+pub fn second(figures: &meter::Figures, milliseconds: f64) {
+    let head = [figures.draws, figures.dropped.0, figures.preparing];
+    let parts = NAMED.map(|part| figures.part(part));
+    for (slot, value) in SECOND.iter().zip(head.into_iter().chain(parts)) {
+        slot.store(value.to_bits(), Ordering::Relaxed);
     }
+    if !super::extended() {
+        return;
+    }
+    let head = [milliseconds, figures.preparing];
+    let tail = [
+        figures.unparted(),
+        figures.copies.0,
+        figures.copies.1,
+        figures.textures.0,
+        figures.textures.1,
+        figures.card,
+        figures.copying_back.0,
+        figures.copying_back.1,
+        figures.draws,
+        figures.dropped.0,
+        figures.dropped.1,
+        figures.indirect,
+        figures.held.0,
+        figures.held.1,
+        figures.held.2,
+    ];
+    let mut whole = [0.0; WHOLE_FIGURES];
+    for (slot, value) in whole
+        .iter_mut()
+        .zip(head.into_iter().chain(figures.parts).chain(tail))
+    {
+        *slot = value;
+    }
+    WHOLE_SECOND.write(&whole);
+}
+
+/// Takes the submission line's last second while the extended figures
+/// show: its `depth` on average and at its `deepest`, its thread's
+/// `working` milliseconds and the milliseconds waited for `room`, a frame
+/// each.
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "the line's depth is far below 2^52"
+)]
+pub fn line_second(depth: f64, deepest: u64, working: f64, room: f64) {
+    if super::extended() {
+        LINE.write(&[depth, deepest as f64, working, room]);
+    }
+}
+
+/// The meter's last whole second as the extended figures read it; none
+/// before the first written while they showed.
+pub(super) fn extended_second() -> Option<Second> {
+    let whole = WHOLE_SECOND.read()?;
+    let at = |index: usize| whole.get(index).copied().unwrap_or(0.0);
+    let tail = 2 + PARTS + 1;
+    Some(Second {
+        frame: at(0),
+        preparing: at(1),
+        parts: std::array::from_fn(|index| at(2 + index)),
+        copies: (at(tail), at(tail + 1)),
+        textures: (at(tail + 2), at(tail + 3)),
+        card: at(tail + 4),
+        back: (at(tail + 5), at(tail + 6)),
+        draws: (at(tail + 7), at(tail + 8), at(tail + 9), at(tail + 10)),
+        held: (at(tail + 11), at(tail + 12), at(tail + 13)),
+    })
+}
+
+/// The submission line's last second as the extended figures read it;
+/// none before the first written while they showed.
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "the deepest the line went, written from a whole number"
+)]
+pub(super) fn extended_line() -> Option<Line> {
+    let [depth, deepest, working, room] = LINE.read()?;
+    Some(Line {
+        depth,
+        deepest: deepest.max(0.0) as u64,
+        working,
+        room,
+    })
 }
 
 /// The meter's figure at `at` of its last second; none before its first.
@@ -86,34 +201,6 @@ impl Pool {
         Self::Unnamed,
     ];
 
-    /// Its name on the panel.
-    pub(super) const fn name(self) -> &'static str {
-        match self {
-            Self::BlocksFree => "free in blocks",
-            Self::Textures => "texture copies",
-            Self::TitleCopies => "title memory copies",
-            Self::FedHeap => "fed graphics heap",
-            Self::RayTracing => "ray tracing",
-            Self::FrameGeneration => "frame generation",
-            Self::DescriptorHeaps => "descriptor heaps",
-            Self::Unnamed => "named by no pool",
-        }
-    }
-
-    /// Its colour, apart from the others' on the panel's ground.
-    pub(super) const fn colour(self) -> Colour {
-        match self {
-            Self::BlocksFree => [92, 112, 142],
-            Self::Textures => [242, 144, 82],
-            Self::TitleCopies => [118, 196, 112],
-            Self::FedHeap => [222, 196, 88],
-            Self::RayTracing => [234, 106, 132],
-            Self::FrameGeneration => [208, 126, 220],
-            Self::DescriptorHeaps => [96, 168, 236],
-            Self::Unnamed => [76, 84, 102],
-        }
-    }
-
     /// The bytes it holds on the card now, from its own counters; what
     /// none names is worked out by the caller.
     fn bytes(self) -> u64 {
@@ -133,18 +220,26 @@ impl Pool {
     }
 }
 
-/// What does not change while the game runs: the console it believes it
-/// runs on, the PC's processor and threads, its memory, and the card.
+/// What does not change while the game runs: the console the game
+/// believes it runs on and its build, the PC's processor, memory and card.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(super) struct Machine {
     /// The console's name.
     pub console: &'static str,
+    /// The game's build, when Ravana knows it.
+    pub build: Option<&'static str>,
     /// The processor's name, its maker's marks left out.
     pub processor: String,
-    /// The processor's threads.
+    /// The processor's physical cores; 0 when not known.
+    pub cores: usize,
+    /// Its base clock in megahertz, when known.
+    pub megahertz: Option<u32>,
+    /// Its logical processors.
     pub threads: usize,
-    /// The PC's memory in all, in bytes.
+    /// The PC's memory in all as Windows sees it, in bytes.
     pub memory: u64,
+    /// The memory modules fitted, when the firmware lists them.
+    pub modules: Option<Modules>,
     /// The card's name, its maker's names left out.
     pub card: String,
     /// The card's memory of its own, in bytes.
@@ -175,16 +270,17 @@ fn short_name(name: &str) -> String {
     short.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// The card the figures are of: its adapter, its engines and their running
-/// times at the last look, and the processor times then.
+/// The card the figures are of: its adapter, its 3D engines and their
+/// running times at the last look, and the processor times then.
 #[derive(Debug)]
 pub(super) struct Card {
     /// The adapter, for its memory budget.
     adapter: Option<IDXGIAdapter3>,
     /// Its locally unique id.
     luid: (u32, i32),
-    /// Its engines.
-    engines: u32,
+    /// Its 3D engines, by the number their running times are read under:
+    /// the engines the frames' draws and dispatches run on.
+    graphics: Vec<u32>,
     /// When the engines were last read and their running times then, in
     /// units of 100 nanoseconds.
     last: Option<(Instant, Vec<u64>)>,
@@ -207,9 +303,15 @@ impl Card {
                 described.AdapterLuid.HighPart,
             )
         });
-        let engines = described
-            .and_then(|_| ravana_sys::engines::engines(luid))
-            .unwrap_or(0);
+        let graphics = described
+            .and_then(|_| ravana_sys::engines::described(luid))
+            .map_or_else(Vec::new, |engines| {
+                (0_u32..)
+                    .zip(engines)
+                    .filter(|(_, engine)| engine.kind == ravana_sys::engines::Kind::Graphics)
+                    .map(|(at, _)| at)
+                    .collect()
+            });
         let card = described.map_or_else(String::new, |described| {
             let length = described
                 .Description
@@ -220,10 +322,14 @@ impl Card {
         });
         let machine = Machine {
             console: crate::console().name(),
+            build: crate::build(),
             processor: ravana_sys::cpu::brand()
                 .map_or_else(String::new, |brand| short_name(&brand)),
+            cores: ravana_sys::cpu::cores().unwrap_or(0),
+            megahertz: ravana_sys::cpu::base_megahertz(),
             threads: ravana_sys::cpu::core_layout().map_or(0, |layout| layout.logical),
             memory: ravana_sys::memory::status().map_or(0, |status| status.total_physical),
+            modules: ravana_sys::machine::memory_modules(),
             card,
             card_memory: described.map_or(0, |described| {
                 u64::try_from(described.DedicatedVideoMemory).unwrap_or(0)
@@ -232,18 +338,20 @@ impl Card {
         Self {
             adapter,
             luid,
-            engines,
+            graphics,
             last: None,
             times: None,
             machine,
         }
     }
 
-    /// How busy the busiest engine was since the last look, in percent;
+    /// How busy the busiest 3D engine was since the last look, in percent;
     /// none at the first look or when the kernel does not say.
     fn busy(&mut self, now: Instant) -> Option<f64> {
-        let times: Option<Vec<u64>> = (0..self.engines)
-            .map(|engine| ravana_sys::engines::running_time(self.luid, engine))
+        let times: Option<Vec<u64>> = self
+            .graphics
+            .iter()
+            .map(|&engine| ravana_sys::engines::running_time(self.luid, engine))
             .collect();
         let times = times.filter(|times| !times.is_empty())?;
         let last = self.last.replace((now, times.clone()));
@@ -282,15 +390,50 @@ fn share(part: u64, whole: u64) -> f64 {
     part as f64 / whole as f64
 }
 
+/// The milliseconds a frame the submitting thread spent preparing, in all
+/// and in the parts the panel names.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub(super) struct Preparing {
+    /// In all.
+    pub all: f64,
+    /// Asking the write log what the lists bring up to date.
+    pub watch: f64,
+    /// The lead-in lists, their uploads staged.
+    pub lead_ins: f64,
+    /// Waiting for flights in the air to land.
+    pub flights: f64,
+    /// Bringing copies up to date from title memory.
+    pub refresh: f64,
+}
+
+impl Preparing {
+    /// What the meter published last; none before its first second.
+    fn published() -> Option<Self> {
+        let part = |at: usize| published(PARTS_FROM + at).unwrap_or(0.0);
+        Some(Self {
+            all: published(PREPARING)?,
+            watch: part(0),
+            lead_ins: part(1),
+            flights: part(2),
+            refresh: part(3),
+        })
+    }
+
+    /// The milliseconds in none of the named parts.
+    pub(super) fn other(&self) -> f64 {
+        (self.all - self.watch - self.lead_ins - self.flights - self.refresh).max(0.0)
+    }
+}
+
 /// What the full panel shows besides the frames and the machine.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub(super) struct Figures {
-    /// How busy the card's busiest engine was, in percent.
+    /// How busy the card's 3D engine was, in percent.
     pub busy: Option<f64>,
-    /// The megabytes of title memory a frame copied.
-    pub copied: Option<f64>,
     /// The draws a frame and those dropped without a pipeline.
     pub draws: Option<(f64, f64)>,
+    /// The submitting thread's preparing a frame.
+    pub preparing: Option<Preparing>,
     /// The process's private bytes.
     pub ram: u64,
     /// The PC's memory.
@@ -301,8 +444,8 @@ pub(super) struct Figures {
     pub video: Option<VideoMemory>,
     /// The bytes each pool holds, what none names last.
     pub pools: Vec<(Pool, u64)>,
-    /// Pipelines made or loaded so far.
-    pub pipelines: u64,
+    /// Pipelines queued and not made yet.
+    pub left: u64,
 }
 
 /// The figures now of `card`.
@@ -315,24 +458,17 @@ pub(super) fn gather(card: &mut Card, now: Instant) -> Figures {
     let named: u64 = pools.iter().map(|&(_, bytes)| bytes).sum();
     let unnamed = video.map_or(0, |video| video.used.saturating_sub(named));
     pools.push((Pool::Unnamed, unnamed));
-    let pipelines = crate::pipeline::library::opened().map_or_else(
-        crate::pipeline::build_queue::made_so_far,
-        |library| {
-            let counts = library.counts();
-            counts.loaded + counts.made
-        },
-    );
     let draws = published(DRAWS).map(|draws| (draws, published(DROPPED).unwrap_or(0.0)));
     Figures {
         busy: card.busy(now),
-        copied: published(COPIED),
         draws,
+        preparing: Preparing::published(),
         ram: ravana_sys::memory::process().private,
         pc: ravana_sys::memory::status().ok(),
         processors: card.processors(),
         video,
         pools,
-        pipelines,
+        left: crate::pipeline::build_queue::left_to_make(),
     }
 }
 

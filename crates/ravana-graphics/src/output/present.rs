@@ -91,11 +91,6 @@ pub fn use_window(window: usize) {
     super::caption::name(window);
 }
 
-/// The title's window as an address, 0 before the runtime gives it.
-pub(crate) fn window() -> usize {
-    WINDOW.load(Ordering::Acquire)
-}
-
 /// Whether frames may go out between refreshes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Tearing {
@@ -514,7 +509,7 @@ impl Presenter {
             }
         }
         self.record_logo(&list, index, &back, planned.place);
-        let panels = self.record_panels(&list, &back);
+        let panels = self.record_panels(&list, (&back, index));
         let copies = if capture::wanted(number) {
             let mut copies = self.record_copies(host, &list, picture, planned.path, &back);
             copies.extend(capture::targets::record(host.device(), &list, number));
@@ -550,18 +545,19 @@ impl Presenter {
     }
 
     /// Records into `list` Ravana's panels over `back`, the swap chain's
-    /// buffer, while one shows.
+    /// buffer `index`, while one shows.
     fn record_panels(
         &mut self,
         list: &ID3D12GraphicsCommandList,
-        back: &ID3D12Resource,
+        (back, index): (&ID3D12Resource, u32),
     ) -> Option<Recorded> {
         let output = Output {
             width: self.size.0,
             height: self.size.1,
             format: self.format,
         };
-        self.panels.record(list, back, output)
+        let view = self.view(index);
+        self.panels.record(list, (back, view), output)
     }
 
     /// Sends `command`, the present's list: on slot `ahead` of the ring

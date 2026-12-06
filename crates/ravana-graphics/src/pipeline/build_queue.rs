@@ -255,6 +255,9 @@ pub struct Queue {
     work: Condvar,
     /// Whether screen passes have a list of their own.
     screen_waits: bool,
+    /// The records queued and not made, as last counted under the lock,
+    /// for Ravana's panels to read without taking it.
+    left: AtomicU64,
 }
 
 impl Queue {
@@ -265,6 +268,7 @@ impl Queue {
             lists: Mutex::new(Lists::default()),
             work: Condvar::new(),
             screen_waits,
+            left: AtomicU64::new(0),
         }
     }
 
@@ -296,6 +300,7 @@ impl Queue {
         if new {
             lists.queued += 1;
             lists.peak = lists.peak.max(lists.queued);
+            self.left.store(lists.queued, Ordering::Relaxed);
         }
         drop(lists);
         self.work.notify_all();
@@ -356,6 +361,7 @@ impl Queue {
             lists.slow_running = lists.slow_running.saturating_sub(1);
         }
         lists.queued = lists.queued.saturating_sub(1);
+        self.left.store(lists.queued, Ordering::Relaxed);
         let drained = (lists.queued == 0).then(|| std::mem::take(&mut lists.peak));
         drop(lists);
         if slow {
@@ -370,6 +376,11 @@ impl Queue {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .queued
+    }
+
+    /// Records queued and not made as last counted, read without the lock.
+    pub fn left(&self) -> u64 {
+        self.left.load(Ordering::Relaxed)
     }
 }
 
@@ -520,6 +531,13 @@ pub fn start(record: &Arc<Record>, priority: u8) {
 /// Records queued and not made now.
 pub fn queued() -> u64 {
     QUEUE.queued()
+}
+
+/// Records queued and not made, as last counted, read without the queue's
+/// lock: for Ravana's panels, whose thread must take no lock a busy thread
+/// takes.
+pub fn left_to_make() -> u64 {
+    QUEUE.left()
 }
 
 /// Host pipelines the workers made so far.
@@ -832,10 +850,12 @@ mod tests {
         assert!(same(queue.pop(false, 4).as_ref(), &a));
         assert!(queue.pop(false, 4).is_none());
         assert_eq!(queue.queued(), 3);
+        assert_eq!(queue.left(), 3);
         assert_eq!(queue.done(false), None);
         assert_eq!(queue.done(false), None);
         assert_eq!(queue.done(false), Some(3));
         assert_eq!(queue.queued(), 0);
+        assert_eq!(queue.left(), 0);
     }
 
     /// Spec 09 case 11: with a limit of one, one slow record is made at a

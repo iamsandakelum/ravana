@@ -8,8 +8,9 @@
 //! of its memory, made once, made resident once and its mappings waited
 //! for once. Pieces are whole 64 KiB and at most 32 MiB; a larger buffer
 //! stays committed. A piece is cut from the fullest heap with room for it,
-//! the tightest free range there; a heap is made with no lock held and put
-//! in its table after. A piece comes back when the runtime destroys its
+//! the tightest free range there; a heap is made with no lock of its table
+//! held and put there after, by one thread of each memory at a time, the
+//! others looking again once it is made. A piece comes back when the runtime destroys its
 //! buffer, a tag the buffer holds telling so, and is cut again once the
 //! card has finished every submission signalled by then. Each memory keeps
 //! one empty heap and lets the rest go. A memory whose heap the device
@@ -309,6 +310,9 @@ impl<H: Clone> Table<H> {
 /// Each memory's table.
 static TABLES: [Mutex<Table<ID3D12Heap>>; PLACES] = [const { Mutex::new(Table::new()) }; PLACES];
 
+/// Each memory's maker lock, held by the one thread making a heap of it.
+static MAKERS: [Mutex<()>; PLACES] = [const { Mutex::new(()) }; PLACES];
+
 /// Heaps made, heaps let go, and buffers the device refused to place.
 static COUNTS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
@@ -344,7 +348,12 @@ pub const fn piece_len(size: u64) -> Option<u64> {
 
 /// A piece for a buffer of `size` bytes in `place` on `host` and the heap
 /// it lies in: from the fullest heap with room, else from a heap made for
-/// it with no lock held; none past 32 MiB, in a refused memory, for a
+/// it with no lock of the table held, by one thread of each memory at a
+/// time: one finding no room takes its memory's maker lock and looks again
+/// once it holds it, as the thread before it may have made a heap with
+/// room, and makes one only when there is still none, so a burst makes the
+/// heaps it needs one after another rather than one on every thread that
+/// found the last one full. None past 32 MiB, in a refused memory, for a
 /// device other than the run's host, whose heaps the tables hold, or when
 /// no heap has room and none is made.
 pub fn take(host: &Host, place: Place, size: u64) -> Option<(Cut, ID3D12Heap)> {
@@ -365,6 +374,18 @@ pub fn take(host: &Host, place: Place, size: u64) -> Option<(Cut, ID3D12Heap)> {
     let_go(gone);
     if found.is_some() || !may_make {
         return found;
+    }
+    let _making = MAKERS[place as usize]
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    {
+        let mut table = lock(place);
+        if let Some(found) = table.cut(place, len) {
+            return Some(found);
+        }
+        if table.refused || now_ms() < table.retry_at {
+            return None;
+        }
     }
     let Some(heap) = make(host, place) else {
         lock(place).retry_at = now_ms() + RETRY_MS;

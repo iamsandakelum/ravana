@@ -365,9 +365,50 @@ fn cpu_sets() -> SysResult<Vec<(u32, u32)>> {
 ///
 /// Returns an error when Windows cannot report the CPU sets.
 fn cpu_sets_of_groups() -> SysResult<Vec<(u32, u32, u16)>> {
+    Ok(cpu_set_records()?
+        .iter()
+        .map(|record| {
+            (
+                id_of(record),
+                u32::from(efficiency_class_of(record)),
+                group_of(record),
+            )
+        })
+        .collect())
+}
+
+/// The processor's physical cores: the cores the logical processors' CPU
+/// sets name, each counted once however many logical processors it runs.
+///
+/// # Errors
+///
+/// Returns an error when Windows cannot report the CPU sets.
+pub fn cores() -> SysResult<usize> {
+    let mut cores: Vec<(u16, u8)> = cpu_set_records()?
+        .iter()
+        .map(|record| (group_of(record), core_of(record)))
+        .collect();
+    cores.sort_unstable();
+    cores.dedup();
+    Ok(cores.len())
+}
+
+/// The processor's base clock in megahertz, as Windows reads it from the
+/// first processor at start; none when it does not say.
+pub fn base_megahertz() -> Option<u32> {
+    crate::registry::read_dword(r"HARDWARE\DESCRIPTION\System\CentralProcessor\0", "~MHz")
+        .filter(|&megahertz| megahertz > 0)
+}
+
+/// Every logical processor's CPU set record.
+///
+/// # Errors
+///
+/// Returns an error when Windows cannot report the CPU sets.
+fn cpu_set_records() -> SysResult<Vec<SYSTEM_CPU_SET_INFORMATION>> {
     let buffer = cpu_set_buffer()?;
     let bytes: Vec<u8> = buffer.iter().flat_map(|word| word.to_le_bytes()).collect();
-    let mut classes = Vec::new();
+    let mut records = Vec::new();
     let mut offset = 0_usize;
     while let Some(entry) = bytes.get(offset..) {
         let Some(size) = entry
@@ -386,15 +427,11 @@ fn cpu_sets_of_groups() -> SysResult<Vec<(u32, u32, u16)>> {
         if let Some(record) = read_cpu_set(entry)
             && record.Type == CpuSetInformation
         {
-            classes.push((
-                id_of(&record),
-                u32::from(efficiency_class_of(&record)),
-                group_of(&record),
-            ));
+            records.push(record);
         }
         offset += size;
     }
-    Ok(classes)
+    Ok(records)
 }
 
 /// The raw CPU set information, in a buffer of 64-bit words so that every
@@ -442,12 +479,18 @@ fn id_of(record: &SYSTEM_CPU_SET_INFORMATION) -> u32 {
     unsafe { record.Anonymous.CpuSet.Id }
 }
 
+/// The core within its group of a CPU set record of type
+/// `CpuSetInformation`.
+fn core_of(record: &SYSTEM_CPU_SET_INFORMATION) -> u8 {
+    unsafe { record.Anonymous.CpuSet.CoreIndex }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        Extension, Priority, brand, core_layout, current_thread, efficiency_sets, fast_sets,
-        keep_current_thread_on, set_current_thread_eco, set_current_thread_level,
-        set_current_thread_priority, times,
+        Extension, Priority, base_megahertz, brand, core_layout, cores, current_thread,
+        efficiency_sets, fast_sets, keep_current_thread_on, set_current_thread_eco,
+        set_current_thread_level, set_current_thread_priority, times,
     };
 
     /// The processor times read, the PC's busy time within its total, and
@@ -486,6 +529,12 @@ mod tests {
         assert!(layout.performance > 0);
         assert_eq!(layout.performance + layout.efficiency, layout.logical);
         assert_eq!(efficiency_sets().unwrap().len(), layout.efficiency);
+        let cores = cores().unwrap();
+        assert!(cores > 0 && cores <= layout.logical, "{cores}");
+        assert!(cores >= layout.logical / 2, "{cores}");
+        if let Some(megahertz) = base_megahertz() {
+            assert!((400..=10_000).contains(&megahertz), "{megahertz}");
+        }
     }
 
     /// A thread can be kept on the efficiency cores at a lower priority and

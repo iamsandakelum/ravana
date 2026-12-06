@@ -4,11 +4,11 @@
 //! game copies and applies it, its ray-traced sun and local lights'
 //! shadows at quality 0, its ray-traced shadows of distant lights and
 //! moving objects off, and its ray-tracing structures', global
-//! illumination's and reflections' quality at its lowest level, so the game
-//! lights the world its own other ways: with the shadows alone off its
-//! global illumination and reflections still take their traced paths,
-//! which find nothing, dark interiors and skin as bright as the sky.
-//! `RAVANA_RAY_TRACING_OFF_DEEP=0` turns off the shadows alone.
+//! illumination's and reflections' quality at its lowest level. Its global
+//! illumination and reflections still take their traced paths at any
+//! quality, the technique being chosen once at load, and with no
+//! structures built those find nothing: Ravana's fill light makes up for
+//! them. `RAVANA_RAY_TRACING_OFF_DEEP=0` turns off the shadows alone.
 //! The block's ray tracing fields are logged before and after the first
 //! time. Whatever the mode, a line each second tells the probe lighting's
 //! gate, the word its passes test beside it, the startup state, and the

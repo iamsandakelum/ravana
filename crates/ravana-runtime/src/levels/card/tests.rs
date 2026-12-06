@@ -612,10 +612,14 @@ thread_local! {
     static THE_ITEM: RefCell<u64> = const { RefCell::new(0) };
     /// The thread's static storage block.
     static THE_BLOCK: RefCell<usize> = const { RefCell::new(0) };
+    /// Whether the item was made while the reader said it was reading back.
+    static MADE_READING: RefCell<bool> = const { RefCell::new(false) };
 }
 
-/// The readback item of this thread.
+/// The readback item of this thread, noting whether the reader said it was
+/// reading back while it was made.
 unsafe extern "system" fn item_of(_texture: u64) -> u64 {
+    MADE_READING.with(|made| *made.borrow_mut() = reader::reading());
     THE_ITEM.with(|item| *item.borrow())
 }
 
@@ -701,7 +705,9 @@ fn the_reader_waits_for_its_image() {
 /// The reader hands its image to the item in its plain-image mode, laid out
 /// at the item's row pitch, tells the game's context so, reads every texel
 /// through the item's reader, column by column, into the game's table, then
-/// lets the item go and is done.
+/// lets the item go and is done; the item is made while the reader says it
+/// is reading back, so the sizing's read of the token is no premise broken,
+/// and only then.
 #[test]
 fn the_reader_reads_its_image_through_the_item() {
     let mut globals = vec![0_u64; 0x40];
@@ -763,5 +769,7 @@ fn the_reader_reads_its_image_through_the_item() {
     assert_eq!(unsafe { peek::<u8>(item_at + 0x4A) }, 1);
     assert_eq!(globals[2], 0);
     assert_eq!(unsafe { peek::<u8>(readback + 4) }, 1);
+    assert!(MADE_READING.with(|made| *made.borrow()));
+    assert!(!reader::reading());
     drop((item, object, block));
 }
