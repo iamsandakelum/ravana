@@ -520,28 +520,45 @@ fn bake_bases_read_neutral_when_missing() {
 }
 
 /// A bake's source that reads as nothing takes the neutral blank when it is
-/// a base, or, with data maps asked grey, a BC7 unorm texture its material
-/// names; other sources, and data maps without the switch, take the bake's
-/// blank.
+/// a colour target's base, zeros in every format when it is the base of a
+/// material or specular target, even one also named as a colour base, and,
+/// with data maps asked for, the specular colour of skin when it is a BC7
+/// unorm texture its material names: 30 of 255 in each colour, alpha 126;
+/// other sources, and data maps without the switch, take the bake's blank.
 #[test]
-fn data_maps_read_neutral_where_asked() {
+fn bake_blanks_follow_the_material_word() {
     use crate::resource::copies::{bake_blank_of, blank_of};
-    use crate::resource::sources::{DATA_GREY_TESTED, blank_for, note_base, note_material};
+    use crate::resource::sources::{
+        BC7_SKIN, DATA_GREY_TESTED, blank_for, note_base, note_material, note_matte,
+    };
     use std::sync::atomic::Ordering;
-    let (map, other, base) = (
+    let (map, other, base, matte) = (
         0x7A10_0000_0000_u64,
         0x7A10_0001_0000_u64,
         0x7A10_0002_0000_u64,
+        0x7A10_0003_0000_u64,
     );
-    note_material(map);
-    note_material(base);
+    for address in [map, base, matte] {
+        note_material(address);
+    }
     note_base(base);
-    assert_ne!(blank_of(98), bake_blank_of(98));
+    note_base(matte);
+    note_matte(matte);
     assert_eq!(blank_for(map, 98), bake_blank_of(98));
     DATA_GREY_TESTED.store(true, Ordering::Relaxed);
-    assert_eq!(blank_for(map, 98), blank_of(98));
+    assert_eq!(blank_for(map, 98), BC7_SKIN);
     assert_eq!(blank_for(map, 71), bake_blank_of(71));
     assert_eq!(blank_for(other, 98), bake_blank_of(98));
     assert_eq!(blank_for(base, 71), blank_of(71));
+    for format in [71, 77, 83, 98, 28] {
+        assert_eq!(blank_for(matte, format), [0_u8]);
+    }
     DATA_GREY_TESTED.store(false, Ordering::Relaxed);
+    let block = u128::from_le_bytes(BC7_SKIN);
+    assert_eq!(block & 0x7F, 1 << 6);
+    let field = |at: u32| u8::try_from(block >> at & 0x7F).unwrap();
+    assert_eq!([7, 14, 21, 28, 35, 42].map(field), [15; 6]);
+    assert_eq!([49, 56].map(field), [63; 2]);
+    assert_eq!(block >> 63 & 3, 0);
+    assert_eq!(block >> 65, 0);
 }

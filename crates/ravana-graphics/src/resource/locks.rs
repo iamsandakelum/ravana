@@ -12,6 +12,13 @@
 //! through pointers it keeps with no lock, are filled again at the player's
 //! write-back of each decoded set, every texture object the title fills at
 //! a plane's address.
+//!
+//! The title's own texture objects at addresses, those it makes there
+//! through its device, own the placed views of their memory: the registry
+//! leaves those views, as it leaves views of a texture the card writes, so
+//! they show the textures standing for placed views there, and the event
+//! of such an object fills those textures again with its own, every
+//! texture the title fills at its address.
 
 use std::cell::Cell;
 use std::collections::HashMap;
@@ -21,6 +28,8 @@ use std::sync::{LazyLock, Mutex, PoisonError};
 use super::copies::{self, Ask, DEPTH_STENCIL, RENDER_TARGET, UNORDERED};
 use super::events::placing;
 use super::formats::{BUFFER, ResourceDescription};
+use super::objects::Resource;
+use crate::object::Object;
 
 /// A lock's mode that only reads.
 const READ: u8 = 1;
@@ -44,13 +53,27 @@ static OPEN: LazyLock<Mutex<HashMap<usize, Open>>> = LazyLock::new(|| Mutex::new
 /// The texture objects the title fills, by their memory's address.
 static AT: LazyLock<Mutex<HashMap<u64, Vec<usize>>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
 
+/// The texture objects the title made at addresses of its own, through its
+/// device, by address.
+static ADDRESSED: LazyLock<Mutex<HashMap<u64, Vec<usize>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
 /// Video write-backs that took a copy as never uploaded, since the start.
 static VIDEO: AtomicU64 = AtomicU64::new(0);
 
-/// Lock events that took a copy as never uploaded, since the start.
+/// Copies taken as never uploaded at lock events, since the start.
 static FILLED: AtomicU64 = AtomicU64::new(0);
 
-/// The lock events that took a copy as never uploaded, since the start.
+/// What texture lies at an address whose placed views the registry leaves.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ObjectAt {
+    /// A texture the card renders to, holds depth in or writes.
+    Written,
+    /// A texture object the title made there through its device.
+    Made,
+}
+
+/// The copies taken as never uploaded at lock events, since the start.
 pub fn filled() -> u64 {
     FILLED.load(Ordering::Relaxed)
 }
@@ -61,9 +84,9 @@ pub fn video() -> u64 {
     VIDEO.load(Ordering::Relaxed)
 }
 
-/// Notes the texture object `resource` of `description` at `address` among
-/// those the title fills, as the title makes it: neither a buffer nor one
-/// the card renders to, holds depth in or writes.
+/// Notes the texture object `resource` of `description` at `address`
+/// among those the title fills, as the title makes it: neither a buffer
+/// nor one the card renders to, holds depth in or writes.
 pub fn note_filled(resource: usize, address: u64, description: &ResourceDescription) {
     if description.dimension == BUFFER
         || description.flags & (RENDER_TARGET | DEPTH_STENCIL | UNORDERED) != 0
@@ -77,20 +100,49 @@ pub fn note_filled(resource: usize, address: u64, description: &ResourceDescript
         .push(resource);
 }
 
+/// Notes the texture object `resource` the title made at `address` through
+/// its device, its own object there rather than one standing for placed
+/// views of that memory.
+pub fn note_addressed(resource: usize, address: u64) {
+    ADDRESSED
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .entry(address)
+        .or_default()
+        .push(resource);
+}
+
 /// Lets the texture object `resource` at `address` go as the title frees
-/// it, its open Maps with it.
+/// it: its place among the textures the title fills and its own objects at
+/// addresses, and its open Maps.
 pub fn forget_filled(resource: usize, address: u64) {
-    let mut at = AT.lock().unwrap_or_else(PoisonError::into_inner);
-    if let Some(objects) = at.get_mut(&address) {
-        objects.retain(|&object| object != resource);
-        if objects.is_empty() {
-            at.remove(&address);
+    for table in [&AT, &ADDRESSED] {
+        let mut at = table.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(objects) = at.get_mut(&address) {
+            objects.retain(|&object| object != resource);
+            if objects.is_empty() {
+                at.remove(&address);
+            }
         }
     }
-    drop(at);
     OPEN.lock()
         .unwrap_or_else(PoisonError::into_inner)
         .remove(&resource);
+}
+
+/// What lies at `address` that owns the placed views of its memory, as the
+/// reference leaves those views to it: a texture the card writes made at
+/// that address, else a texture object the title made there through its
+/// device; none where neither does.
+pub fn object_at(address: u64) -> Option<ObjectAt> {
+    if super::alias::has_writer(address) {
+        return Some(ObjectAt::Written);
+    }
+    ADDRESSED
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .contains_key(&address)
+        .then_some(ObjectAt::Made)
 }
 
 /// The video player wrote back a plane whose memory starts at `address`:
@@ -100,17 +152,21 @@ pub fn video_written(address: u64) {
     if !placing::serving() {
         return;
     }
-    let objects = AT
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .get(&address)
-        .cloned()
-        .unwrap_or_default();
-    for object in objects {
-        if unsafe { refill(object) } {
-            VIDEO.fetch_add(1, Ordering::Relaxed);
-        }
-    }
+    VIDEO.fetch_add(refill_at(address), Ordering::Relaxed);
+}
+
+/// Takes as never uploaded the copy of every texture object the title
+/// fills at `address` that the card neither writes nor wrote, each held in
+/// the table while it is taken, as the title frees none there before it
+/// leaves the table; how many were.
+fn refill_at(address: u64) -> u64 {
+    let at = AT.lock().unwrap_or_else(PoisonError::into_inner);
+    let objects = at.get(&address).map_or(&[][..], Vec::as_slice);
+    let taken = objects
+        .iter()
+        .filter(|&&object| unsafe { refill(object) })
+        .count();
+    u64::try_from(taken).unwrap_or(u64::MAX)
 }
 
 /// Takes the copy of the texture object `resource` as never uploaded unless
@@ -153,7 +209,9 @@ pub fn mapped(resource: usize) {
 /// The title unmapped the texture object `resource`: at the last Unmap of
 /// the Maps open on it, or one whose Maps left open are older than two
 /// frames, after a lock that may have written, its copy is taken as never
-/// uploaded, as [`super::copies::PcTexture::refill`] says; while the
+/// uploaded, as [`super::copies::PcTexture::refill`] says, and for its own
+/// object at an address that of every texture the title fills there, the
+/// textures standing for placed views of its memory among them; while the
 /// registry serves slots.
 ///
 /// # Safety
@@ -183,7 +241,25 @@ pub unsafe fn unmapped(resource: usize) {
             }
         }
     };
-    if event && unsafe { refill(resource) } {
-        FILLED.fetch_add(1, Ordering::Relaxed);
+    if !event {
+        return;
     }
+    let object = std::ptr::with_exposed_provenance::<std::ffi::c_void>(resource);
+    let address = unsafe { Object::<Resource>::state(object) }.address();
+    let taken = if addressed(resource, address) {
+        refill_at(address)
+    } else {
+        u64::from(unsafe { refill(resource) })
+    };
+    FILLED.fetch_add(taken, Ordering::Relaxed);
+}
+
+/// Whether `resource` is a texture object the title made at `address`
+/// through its device.
+fn addressed(resource: usize, address: u64) -> bool {
+    ADDRESSED
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(&address)
+        .is_some_and(|objects| objects.contains(&resource))
 }

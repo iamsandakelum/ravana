@@ -537,15 +537,16 @@ fn tell_missing_views(heap: &DescriptorHeap, slots: &[u32]) {
 }
 
 /// The words of each constant buffer of the bake draw `ahead`'s last stage
-/// that names decoration records, the material's own: all of them, and
-/// those at 0x20 and 0x40, the slots of the base textures it starts its
-/// targets from.
-fn material_words(ahead: &Ahead<'_>) -> (Vec<u32>, Vec<u32>) {
+/// that names decoration records, the material's own: all of them, the one
+/// at 0x20, the slot of the base texture it starts its colour target from,
+/// and those at 0x40 and 0x60, the slots of the bases of its material and
+/// specular targets.
+fn material_words(ahead: &Ahead<'_>) -> (Vec<u32>, Vec<u32>, Vec<u32>) {
     let roots = &ahead.state.graphics;
     let Some(stage) = ahead.pipeline.stages.last() else {
-        return (Vec::new(), Vec::new());
+        return (Vec::new(), Vec::new(), Vec::new());
     };
-    let (mut words, mut bases) = (Vec::new(), Vec::new());
+    let (mut words, mut bases, mut matte) = (Vec::new(), Vec::new(), Vec::new());
     for binding in stage
         .translation
         .resources
@@ -564,18 +565,20 @@ fn material_words(ahead: &Ahead<'_>) -> (Vec<u32>, Vec<u32>) {
         if let Some(TitleView::Constant { address, size }) = unsafe { view_at(handle) } {
             let read = words_at(address, u64::from(size));
             if record_range(&read).is_some() {
-                bases.extend([0x20, 0x40].iter().filter_map(|&at| read.get(at).copied()));
+                bases.extend(read.get(0x20).copied());
+                matte.extend([0x40, 0x60].iter().filter_map(|&at| read.get(at).copied()));
                 words.extend(read);
             }
         }
     }
-    (words, bases)
+    (words, bases, matte)
 }
 
 /// Notes the textures of the bake draw `ahead`'s `sources` that its
 /// material's constants name, and those that are its base textures, as
-/// [`material_words`] names them, so a base, or a data map where asked,
-/// that reads as nothing takes the neutral blank rather than black.
+/// [`material_words`] names them, so a colour target's base that reads as
+/// nothing takes the neutral blank rather than black, and the base of a
+/// material or specular target zeros, never the neutral grey.
 fn note_bases(ahead: &Ahead<'_>, sources: &[u32]) {
     if ahead.view_heap == 0 {
         return;
@@ -585,14 +588,16 @@ fn note_bases(ahead: &Ahead<'_>, sources: &[u32]) {
             ahead.view_heap,
         ))
     };
-    let (words, bases) = material_words(ahead);
+    let (words, bases, matte) = material_words(ahead);
     for slot in sources.iter().copied().filter(|slot| words.contains(slot)) {
         let Some(texture) = texture_in(heap, slot) else {
             continue;
         };
         if let Some((address, _)) = unsafe { copies::held_span(texture) } {
             crate::resource::sources::note_material(address as u64);
-            if bases.contains(&slot) {
+            if matte.contains(&slot) {
+                crate::resource::sources::note_matte(address as u64);
+            } else if bases.contains(&slot) {
                 crate::resource::sources::note_base(address as u64);
             }
         }
