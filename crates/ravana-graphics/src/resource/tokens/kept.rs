@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::Arc;
 
 use super::detile::Levels;
-use super::record::Name;
+use super::record::{Hashes, Name};
 use super::{Count, Counts, Premise};
 
 /// Frames after a drop during which its bytes count as free space: the
@@ -39,6 +39,8 @@ struct Stored {
     since: u64,
     /// Its bytes while kept.
     bytes: u64,
+    /// With the store's check, the hashes of its pieces.
+    hashes: Arc<Hashes>,
 }
 
 /// Bytes dropped that the card may count still.
@@ -99,6 +101,8 @@ pub(super) struct Store {
     going: VecDeque<Going>,
     /// The frame of the last look at the card's memory, plus one; 0 before.
     looked: u64,
+    /// The figures of the last look; none before, or when there were none.
+    figures: Option<Figures>,
 }
 
 impl Store {
@@ -144,12 +148,13 @@ impl Store {
     /// shows from now on, made by a change not found: the store's with that
     /// token its user, unless a texture of the name has users already, when
     /// it is shown but not indexed. A kept one of the name gives way to it.
-    /// Whether it is the store's.
+    /// With the check, `hashes` are its pieces'. Whether it is the store's.
     pub(super) fn enter(
         &mut self,
         name: Name,
         key: [u32; 14],
         levels: &Arc<Levels>,
+        hashes: Arc<Hashes>,
         counts: &Counts,
     ) -> bool {
         if let Some(stored) = self.by_name.get(&name) {
@@ -169,9 +174,29 @@ impl Store {
                 users: 1,
                 since: 0,
                 bytes: 0,
+                hashes,
             },
         );
         true
+    }
+
+    /// The hashes of the pieces of the store's texture of `name`; none
+    /// when it has none of that name.
+    pub(super) fn hashes(&self, name: Name) -> Option<Arc<Hashes>> {
+        self.by_name
+            .get(&name)
+            .map(|stored| Arc::clone(&stored.hashes))
+    }
+
+    /// Whether a trim in frame `frame` would look at the card's memory: a
+    /// texture is kept and the store was not looked at in that frame.
+    pub(super) fn due(&self, frame: u64) -> bool {
+        !self.kept.is_empty() && self.looked != frame + 1
+    }
+
+    /// The figures of the last look at the card's memory.
+    pub(super) const fn figures(&self) -> Option<Figures> {
+        self.figures
     }
 
     /// One user of `name`'s texture `levels` lets it go. With none left it
@@ -207,10 +232,11 @@ impl Store {
     /// textures may not have gone yet counted as free. Looked at once a
     /// frame; with no figures, nothing is kept (said).
     pub(super) fn trim(&mut self, figures: Option<&Figures>, frame: u64, counts: &Counts) {
-        if self.kept.is_empty() || self.looked == frame + 1 {
+        if !self.due(frame) {
             return;
         }
         self.looked = frame + 1;
+        self.figures = figures.copied();
         let Some(figures) = figures else {
             counts.premise(Premise::NoBudget, || {
                 String::from("no budget is known for the card's memory: nothing is kept")

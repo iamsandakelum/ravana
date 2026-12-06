@@ -6,6 +6,7 @@
 //! whole.
 
 use std::collections::{BTreeSet, HashMap};
+use std::hash::{DefaultHasher, Hasher};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock, PoisonError};
 
@@ -262,6 +263,13 @@ impl Levels {
     pub(super) fn note_bytes(&self, bytes: u64) {
         self.bytes.store(bytes.max(1), Ordering::Release);
     }
+
+    /// Notes that the host had no memory for it, as a host refusing it
+    /// would.
+    #[cfg(test)]
+    pub(super) fn note_unmade(&self) {
+        let _ = self.texture.set(None);
+    }
 }
 
 /// Upload memory detiled pieces wait in for their copy: a host upload
@@ -399,6 +407,8 @@ pub(super) struct Read<'a> {
     pub(super) image: Option<(&'a Layout, u32)>,
     /// Whether level 0 is kept as a plain image.
     pub(super) cpu: bool,
+    /// Whether each piece detiled is hashed, for the store's check.
+    pub(super) check: bool,
 }
 
 /// What detiling a buffer made.
@@ -417,6 +427,8 @@ pub(super) struct Detiled {
     pub(super) bytes: u64,
     /// Level 0's slices as plain images, by slice.
     pub(super) cpu: Vec<(u32, Vec<u8>)>,
+    /// With the check, each piece's hash, by title level and slice.
+    pub(super) hashes: Vec<((u32, u32), u64)>,
 }
 
 /// What came of detiling a buffer.
@@ -442,6 +454,8 @@ struct Part {
     placed: Placed,
     /// Its rows of blocks.
     rows: u32,
+    /// The bytes of each of its rows.
+    row_size: u64,
 }
 
 /// The bytes a footprint of `rows` rows takes in upload memory.
@@ -521,6 +535,7 @@ pub(super) fn detile(
             index,
             placed,
             rows: footprint.rows,
+            row_size: footprint.row_size,
         });
     }
     if parts.is_empty() {
@@ -571,6 +586,11 @@ fn fill(
         };
         for part in &these {
             if detile_part(source, (read.bytes, at), part, shift, data) {
+                if read.check {
+                    detiled
+                        .hashes
+                        .push(((part.level, part.slice), piece_hash(data, part)));
+                }
                 detiled.done.push((part.level, part.slice));
                 detiled.bytes += footprint_bytes(&part.placed, part.rows);
                 copies.push((part.index, part.placed));
@@ -612,6 +632,27 @@ fn detile_part(
     layout
         .detile(bytes, part.level - shift, at, linear, pitch, pitch * rows)
         .is_ok()
+}
+
+/// The hash of `part`'s rows as detiled into `data`: the bytes of each
+/// row, not the padding its pitch leaves.
+fn piece_hash(data: &[u8], part: &Part) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    let (Ok(start), Ok(pitch), Ok(row)) = (
+        usize::try_from(part.placed.offset),
+        usize::try_from(part.placed.pitch),
+        usize::try_from(part.row_size),
+    ) else {
+        return hasher.finish();
+    };
+    let rows = u64::from(part.rows) * u64::from(part.placed.depth.max(1));
+    for index in 0..usize::try_from(rows).unwrap_or(0) {
+        let at = start.saturating_add(index.saturating_mul(pitch));
+        if let Some(bytes) = data.get(at..at.saturating_add(row)) {
+            hasher.write(bytes);
+        }
+    }
+    hasher.finish()
 }
 
 /// Level 0 of slice `slice` of `bytes`, laid out as `layout`, as a plain
