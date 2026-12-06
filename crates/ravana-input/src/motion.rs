@@ -26,6 +26,9 @@ const FLOOR: f32 = 0.24;
 /// A trigger pulled at least this far aims.
 const AIM_PULL: f32 = 0.5;
 
+/// Degrees of turn a count at sensitivity 1, as most PC games count it.
+const DEGREES_PER_COUNT: f32 = 0.022;
+
 /// The wheel pointer's dead zone.
 const WHEEL_DEAD: f32 = 0.28;
 
@@ -103,6 +106,13 @@ impl Look {
             scale: mouse.sensitivity * factor,
             invert_y: mouse.invert_y,
         }
+    }
+
+    /// The camera's turn for a count of motion, in radians: at the
+    /// default sensitivity 4, 0.088 degrees, a whole turn in 4091 counts.
+    #[must_use]
+    pub(crate) fn radians_per_count(self) -> f32 {
+        (self.scale * DEGREES_PER_COUNT).to_radians()
     }
 
     /// The motion `(dx, dy)`, right and down, as right and up, up being
@@ -374,8 +384,9 @@ mod tests {
     }
 
     /// The vehicles' factor counts in every seat of a vehicle, the aiming
-    /// factor while aiming on foot or as the game says; up is up unless
-    /// inverted; the trigger aims past halfway.
+    /// factor while aiming on foot or as the game says; a count turns 0.022
+    /// degrees at sensitivity 1; up is up unless inverted; the trigger aims
+    /// past halfway.
     #[test]
     fn looks_follow_the_situation() {
         let mouse = Mouse {
@@ -394,6 +405,7 @@ mod tests {
             scale: 1.0,
             invert_y: false,
         };
+        assert!((one.radians_per_count() - 0.022_f32.to_radians()).abs() < 1e-9);
         assert_eq!(one.upright((2.0, 3.0)), (2.0, -3.0));
         let inverted = Look {
             invert_y: true,
