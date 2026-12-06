@@ -7,11 +7,11 @@ use super::{TESTED, drain, event, hosted_at};
 use crate::descriptor::view::TitleView;
 use crate::resource::events::reads::take_counts;
 
-/// A placed shader view of a 256 by 256 RGBA texture of nine levels at
+/// A placed shader view of a 256 by 128 RGBA texture of nine levels at
 /// `address` from level `first`.
 fn placed(address: u64, first: u32) -> TitleView {
     let mut resource = [0_u32; 14];
-    resource[..12].copy_from_slice(&[3, 0, 0, 0, 256, 0, 256, 1 | 9 << 16, 28, 1, 0, 0x109]);
+    resource[..12].copy_from_slice(&[3, 0, 0, 0, 256, 0, 128, 1 | 9 << 16, 28, 1, 0, 0x109]);
     let mut view = [0_u32; 16];
     view[..6].copy_from_slice(&[28, 4, 0x1688, 0, first, u32::MAX]);
     view[10] = u32::try_from(address & 0xFFFF_FFFF).unwrap();
@@ -24,7 +24,7 @@ fn placed(address: u64, first: u32) -> TitleView {
 }
 
 /// On the card, in shadow: a placed view from its third level is a new
-/// entry whose host texture holds 64 by 64 with seven levels, its bytes
+/// entry whose host texture holds 64 by 32 with seven levels, its bytes
 /// read whole and let go at the next drain; the same view again fills the
 /// same host texture again; a view from the second level is a new host
 /// texture, the old one left by the registry; a view of address 0 makes no
@@ -51,7 +51,7 @@ fn events_read_their_levels_in_shadow() {
     let first = hosted_at(address).unwrap();
     assert_eq!(first.shape().held(), 2);
     let cut = first.shape().host();
-    assert_eq!((cut.width, cut.height, cut.mips), (64, 64, 7));
+    assert_eq!((cut.width, cut.height, cut.mips), (64, 32, 7));
     assert_eq!(first.queued(), 1);
     let host = crate::host::host().unwrap();
     assert!(drain(host).is_none());
@@ -177,4 +177,40 @@ fn registry_textures_count_while_alive() {
     assert!(more > bytes);
     drop(hosted);
     assert_eq!(alive(), (count, bytes));
+}
+
+/// On the card, in shadow: the game's release of a range takes out the
+/// entries starting in it and drops their queued uploads, leaving the one
+/// beside it.
+#[test]
+fn releases_take_entries_out() {
+    use super::released;
+    let _turn = crate::tests::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    ravana_sys::probe::install();
+    ravana_sys::safe::install();
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    TESTED.store(1, Ordering::Relaxed);
+    let title = vec![4_u8; (1 << 20) + (64 << 10)];
+    let first = title
+        .as_ptr()
+        .expose_provenance()
+        .next_multiple_of(64 << 10) as u64;
+    let second = first + (512 << 10);
+    event(&placed(first, 2));
+    event(&placed(second, 2));
+    let gone = hosted_at(first).unwrap();
+    released(first, 512 << 10);
+    assert!(hosted_at(first).is_none());
+    assert!(gone.has_left());
+    assert_eq!(gone.queued(), 0);
+    assert!(hosted_at(second).is_some());
+    assert!(drain(host).is_none());
+    released(second, 1);
+    assert!(hosted_at(second).is_none());
+    TESTED.store(0, Ordering::Relaxed);
+    drop(title);
 }
