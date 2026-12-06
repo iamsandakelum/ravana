@@ -88,7 +88,7 @@ fn now_micros() -> u64 {
         .saturating_add(1)
 }
 
-/// What [`COUNTS`] counts, in order.
+/// What `COUNTS` counts, in order.
 #[derive(Debug, Clone, Copy)]
 pub enum Counted {
     /// Ranges held.
@@ -106,7 +106,7 @@ pub enum Counted {
     Forgotten = 5,
 }
 
-/// How many kinds [`COUNTS`] counts.
+/// How many kinds `COUNTS` counts.
 pub const COUNTED: usize = 6;
 
 /// What was counted since the counts were last taken.
