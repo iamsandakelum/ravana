@@ -2468,7 +2468,12 @@ pub fn staged(host: &Host, upload: &Upload) -> Option<Staged> {
         return None;
     }
     let mut title = vec![0_u8; size];
-    if let Some(gap) = crate::memory::copy::read_gap(from, &mut title)
+    let gap = if upload.now {
+        crate::memory::copy::read_gap_ahead(from, &mut title)
+    } else {
+        crate::memory::copy::read_gap(from, &mut title)
+    };
+    if let Some(gap) = gap
         && left_partly(upload, (from, size), frame, (&texture, gap, &title))
     {
         count_upload(LEFT_OUT);

@@ -773,8 +773,9 @@ pub unsafe fn bake_pass(
             came,
             never,
             mapping,
+            ahead,
         ] = crate::resource::sources::counts();
-        tracing::info!(target: "d3d12", bakes, sources = total, all_there = there, waited, ran_missing = missing, kept_filled = kept, partly_read = partly, waited_ms, came_later = came, never_came = never, mapping_pending = mapping, "a bake draw's sources are brought up from title memory");
+        tracing::info!(target: "d3d12", bakes, sources = total, all_there = there, waited, ran_missing = missing, kept_filled = kept, partly_read = partly, waited_ms, came_later = came, never_came = never, mapping_pending = mapping, through_pending = ahead, "a bake draw's sources are brought up from title memory");
     }
     served
 }

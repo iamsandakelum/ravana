@@ -114,9 +114,13 @@ const NEVER: usize = 7;
 /// its memory, is counted.
 const MAPPING: usize = 8;
 
+/// Where a source read through the pool memory page mappings not made yet
+/// will show at its address is counted.
+const AHEAD: usize = 9;
+
 /// Bake sources by what came of their memory, and the milliseconds they
 /// waited, since the start.
-static COUNTS: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
+static COUNTS: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
 
 /// The title addresses of the textures bakes start their targets from, the
 /// slots at words 0x20 and 0x40 of their material constants.
@@ -164,17 +168,19 @@ const WATCH_FOR: Duration = Duration::from_secs(30);
 /// those filled and kept as they were while it was partly gone, those
 /// whose read found it there only in part, the milliseconds they all
 /// waited, of those staged missing, those whose memory came later and
-/// those whose memory had not come 30 seconds on, and those not waited for
-/// as a page mapping not made yet covered them.
-pub fn counts() -> [u64; 9] {
+/// those whose memory had not come 30 seconds on, those not waited for as
+/// a page mapping not made yet covered them, and those read through such
+/// mappings' pool memory.
+pub fn counts() -> [u64; 10] {
     COUNTS.each_ref().map(|count| count.load(Ordering::Relaxed))
 }
 
 /// Whether the upload of the bake source `upload`, whose copy holds the
 /// title memory `(from, size)`, reads that memory in frame `frame`: at
 /// once where it is all there; never for a copy an upload filled, kept as
-/// it is; else once its memory is there or its time has run out, as
-/// `wait` says.
+/// it is; at once where the pages with no view yet will be shown from pool
+/// memory that is there by page mappings not made yet, read through it;
+/// else once its memory is there or its time has run out, as `wait` says.
 pub fn ready(upload: &Upload, (from, size): (usize, usize), frame: Option<u64>) -> bool {
     if crate::memory::copy::whole_there(from, size) {
         COUNTS[THERE].fetch_add(1, Ordering::Relaxed);
@@ -183,6 +189,10 @@ pub fn ready(upload: &Upload, (from, size): (usize, usize), frame: Option<u64>) 
     if upload.copy.filled() {
         COUNTS[KEPT].fetch_add(1, Ordering::Relaxed);
         return false;
+    }
+    if crate::memory::copy::whole_there_ahead(from, size) {
+        COUNTS[AHEAD].fetch_add(1, Ordering::Relaxed);
+        return true;
     }
     if wait((from, size), frame) {
         COUNTS[WAITED].fetch_add(1, Ordering::Relaxed);

@@ -58,15 +58,16 @@ static MOVED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 /// Mappings whose pool pages moved since the start.
 static MOVED_SEEN: AtomicU64 = AtomicU64::new(0);
 
-/// The destinations of page mappings not made yet, each with its
-/// mapping's number and when it was asked.
-static PENDING: Mutex<Vec<(u64, u64, u64, Instant)>> = Mutex::new(Vec::new());
+/// The copies of page mappings not made yet: each one's mapping's number,
+/// its destination's start and end, the pool memory it shows there, 0 for
+/// an unmapping, and when it was asked.
+static PENDING: Mutex<Vec<(u64, u64, u64, u64, Instant)>> = Mutex::new(Vec::new());
 
 /// The number the next mapping noted as not made takes.
 static NEXT_PENDING: AtomicU64 = AtomicU64::new(1);
 
-/// The most destinations noted as not made; past them none are noted.
-const MOST_PENDING: usize = 4_096;
+/// The most copies noted as not made; past them none are noted.
+const MOST_PENDING: usize = 16_384;
 
 /// Notes the destinations of `copies` as not mapped yet: their mapping's
 /// number, 0 when too many are noted already.
@@ -80,9 +81,26 @@ fn note_pending(copies: &[(u64, u64, u64)]) -> u64 {
     pending.extend(
         copies
             .iter()
-            .map(|&(to, _, bytes)| (number, to, to.saturating_add(bytes), asked)),
+            .map(|&(to, from, bytes)| (number, to, to.saturating_add(bytes), from, asked)),
     );
     number
+}
+
+/// Notes `copies`, each (destination, pool memory, bytes), as page
+/// mappings not made yet, for a test: their number.
+#[cfg(test)]
+pub(crate) fn pending_for_test(copies: &[(u64, u64, u64)]) -> u64 {
+    note_pending(copies)
+}
+
+/// Takes the copies of the mapping numbered `number` off those not made
+/// yet, for a test.
+#[cfg(test)]
+pub(crate) fn made_for_test(number: u64) {
+    PENDING
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .retain(|&(noted, ..)| noted != number);
 }
 
 /// How long the oldest page mapping not made yet whose destination meets
@@ -94,9 +112,22 @@ pub fn pending_over(from: u64, len: u64) -> Option<Duration> {
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .iter()
-        .filter(|&&(_, to, until, _)| to < end && from < until)
-        .map(|&(_, _, _, asked)| asked.elapsed())
+        .filter(|&&(_, to, until, _, _)| to < end && from < until)
+        .map(|&(_, _, _, _, asked)| asked.elapsed())
         .max()
+}
+
+/// The pool memory the newest page mapping not made yet whose destination
+/// holds `at` will show there; none when none does, or when that one
+/// unmaps it.
+pub fn pending_source(at: u64) -> Option<u64> {
+    PENDING
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .iter()
+        .filter(|&&(_, to, until, _, _)| (to..until).contains(&at))
+        .max_by_key(|&&(number, ..)| number)
+        .and_then(|&(_, to, _, from, _)| (from != 0).then(|| from + (at - to)))
 }
 
 /// The 64 KiB pages of title memory `[from, from + len)` a view of the
