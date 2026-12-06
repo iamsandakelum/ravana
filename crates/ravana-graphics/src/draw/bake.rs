@@ -482,7 +482,58 @@ pub fn bring_up(host: &Host, list: &mut HostList, view_heap: usize, slots: &[u32
             }
         }
     });
+    tell_missing_views(heap, slots);
     slots.len()
+}
+
+/// Bake sources found with their memory not all there as their bake was
+/// recorded, told by their view, since the start.
+static RECORD_TOLD: AtomicU64 = AtomicU64::new(0);
+
+/// The first level, level count and clamp on the level of detail a 2D
+/// shader view of a texture asks, from its description's words; none for
+/// another view.
+fn view_levels(view: &TitleView) -> Option<(u32, u32, f32)> {
+    let words: &[u32] = match view {
+        TitleView::Resource {
+            description: Some(words),
+            ..
+        } => words,
+        TitleView::Placed {
+            unordered: false,
+            view,
+            ..
+        } => view,
+        _ => return None,
+    };
+    (words.get(1) == Some(&4)).then(|| (words[4], words[5], f32::from_bits(words[7])))
+}
+
+/// Tells, among the first 32, the sources in `slots` of the title view
+/// heap `heap` whose memory is not all there as the bake is recorded: the
+/// slot, the memory its copy's levels take, and the first level, level
+/// count and clamp on the level of detail its view asks.
+fn tell_missing_views(heap: &DescriptorHeap, slots: &[u32]) {
+    for &slot in slots {
+        if RECORD_TOLD.load(Ordering::Relaxed) >= 32 {
+            return;
+        }
+        let Some(texture) = texture_in(heap, slot) else {
+            continue;
+        };
+        let Some((address, size)) = (unsafe { copies::held_span(texture) }) else {
+            continue;
+        };
+        if crate::memory::copy::whole_there(address, size) {
+            continue;
+        }
+        let view = heap
+            .handle(slot)
+            .and_then(|handle| unsafe { view_at(handle) });
+        let (first, levels, clamp) = view.as_ref().and_then(view_levels).unwrap_or((0, 0, 0.0));
+        let told = RECORD_TOLD.fetch_add(1, Ordering::Relaxed) + 1;
+        tracing::warn!(target: "d3d12", told, slot, address = format_args!("{address:#x}"), size, first, levels, clamp, "a bake's source is not all there as its bake is recorded");
+    }
 }
 
 /// The sources of the bake draw `ahead` drawing into the texture objects
@@ -653,8 +704,9 @@ pub unsafe fn bake_pass(
     let bakes = BAKES.fetch_add(1, Ordering::Relaxed) + 1;
     let total = SOURCES.fetch_add(brought, Ordering::Relaxed) + brought;
     if bakes.is_power_of_two() {
-        let [there, waited, missing, kept, partly, waited_ms] = crate::resource::sources::counts();
-        tracing::info!(target: "d3d12", bakes, sources = total, all_there = there, waited, ran_missing = missing, kept_filled = kept, partly_read = partly, waited_ms, "a bake draw's sources are brought up from title memory");
+        let [there, waited, missing, kept, partly, waited_ms, came, never] =
+            crate::resource::sources::counts();
+        tracing::info!(target: "d3d12", bakes, sources = total, all_there = there, waited, ran_missing = missing, kept_filled = kept, partly_read = partly, waited_ms, came_later = came, never_came = never, "a bake draw's sources are brought up from title memory");
     }
     served
 }
@@ -674,6 +726,7 @@ pub fn ahead(ahead: &mut Ahead<'_>) -> bool {
     let first = FRAME.swap(frame, Ordering::Relaxed) != frame;
     if first {
         BAKE_SPENT.store(0, Ordering::Relaxed);
+        crate::resource::sources::look_again();
     }
     let shaders = ahead
         .pipeline

@@ -907,6 +907,24 @@ fn whole_base(state: &Resource, base: u32) -> u32 {
     .unwrap_or_else(|| super::levels::coarsest(description).max(base))
 }
 
+/// The title memory the copy of the live title texture at `resource`
+/// holds, its start and bytes, from its base level on; none without a copy
+/// or a console layout.
+///
+/// # Safety
+///
+/// `resource` is 0, a live object, or memory that is no object of
+/// Ravana's.
+pub unsafe fn held_span(resource: usize) -> Option<(usize, usize)> {
+    let (copy, _) = unsafe { copy_of(resource, Ask::Peek) }?;
+    let description = unsafe { description_at(resource) }?;
+    let texture = layout(&description)?;
+    let size = usize::try_from(held_bytes(&texture, copy.base())).ok()?;
+    let object = std::ptr::with_exposed_provenance::<c_void>(resource);
+    let address = usize::try_from(unsafe { Object::<Resource>::state(object) }.address()).ok()?;
+    Some((address, size))
+}
+
 /// Whether the live title texture at `resource` names `copy` as its copy
 /// now, without counting a use of it.
 ///
