@@ -33,6 +33,7 @@ use windows::Win32::Graphics::Direct3D12::{
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_TYPELESS;
 use windows::core::Interface;
 
+use super::backlog::Batch;
 use super::bake::{self, Ahead};
 use super::binder::{self, Bind, Call, DESCRIPTOR_BYTES, Fresh, Heaps, Inputs, Recorder};
 use super::buffers::{Copies, Held};
@@ -537,16 +538,17 @@ impl Heaps for CardHeaps<'_> {
             self.list.tables.insert(key, (first, table.handle));
             (first, true, false)
         };
+        let mut batch = heap_pass::backlog_batch(heap);
         if made || moved {
             for number in (0..table.count).filter(|&number| !table.reads(number)) {
-                heap_pass::table_slot(heap, first_title + number, false);
+                table_slot(heap, first_title + number, false, batch.as_mut());
             }
         }
         constants::table(made);
         self.list.tables.took(table.plan.slot, first, table.count);
         for number in (0..table.count).filter(|&number| table.reads(number)) {
             let slot = first_title + number;
-            heap_pass::table_slot(heap, slot, true);
+            table_slot(heap, slot, true, batch.as_mut());
             if made || moved {
                 heap_pass::mirror_tabled(self.host, self.list, (pc, heap), slot);
             }
@@ -596,6 +598,16 @@ impl Heaps for CardHeaps<'_> {
 
     fn pool(&mut self) -> Option<u64> {
         crate::structures::pool()
+    }
+}
+
+/// Notes a table's making of slot `slot` of the title view heap `heap`,
+/// or its read when `read`, as [`heap_pass::table_slot`] does, the slot's
+/// way out of the pick backlog held in `batch` when there is one.
+fn table_slot(heap: &DescriptorHeap, slot: u32, read: bool, batch: Option<&mut Batch<'_>>) {
+    match batch {
+        Some(batch) => heap_pass::table_slot_held(heap, slot, read, batch),
+        None => heap_pass::table_slot(heap, slot, read),
     }
 }
 

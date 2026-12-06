@@ -37,7 +37,7 @@ use std::time::{Duration, Instant};
 
 use ravana_core::switches::{Flag, Number, Rule};
 
-use super::backlog::{Backlog, Census, Due, Print, Shadow, Verdict, serve};
+use super::backlog::{Backlog, Batch, Census, Due, Print, Shadow, Verdict, serve};
 use super::footprints::{Footprints, Levels, Rule as Staleness};
 use super::stamps::{Stamps, Switches};
 use super::{away, notices};
@@ -1006,6 +1006,26 @@ pub fn table_slot(heap: &DescriptorHeap, slot: u32, read: bool) {
             Switches::chosen(),
         );
     }
+}
+
+/// [`table_slot`] with the slot's way out of the pick backlog held in
+/// `batch`, a batch of the backlog of `heap`, applied with the table's
+/// others under one lock.
+pub fn table_slot_held(heap: &DescriptorHeap, slot: u32, read: bool, batch: &mut Batch<'_>) {
+    if let Some(state) = state_of(heap) {
+        state.stamps.table_held(
+            (slot, crate::frames_begun(), read),
+            (&state.shadow, batch),
+            Switches::chosen(),
+        );
+    }
+}
+
+/// A batch of changes to the pick backlog of the title view heap `heap`,
+/// for the reads of one table, applied under one lock when it goes; none
+/// for a heap of another kind.
+pub fn backlog_batch(heap: &DescriptorHeap) -> Option<Batch<'_>> {
+    state_of(heap).map(|state| Batch::new(&state.backlog))
 }
 
 /// Notes on `list` the buffer objects the buffer slots of `heap` show whose

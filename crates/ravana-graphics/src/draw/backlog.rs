@@ -617,13 +617,18 @@ enum Change {
         /// The write it must still be at.
         write: u64,
     },
+    /// [`Backlog::remove`].
+    Remove {
+        /// The slot.
+        slot: u32,
+    },
 }
 
 impl Change {
     /// The slot it changes.
     const fn slot(&self) -> u32 {
         match *self {
-            Self::Write { slot, .. } | Self::RemoveIf { slot, .. } => slot,
+            Self::Write { slot, .. } | Self::RemoveIf { slot, .. } | Self::Remove { slot } => slot,
         }
     }
 }
@@ -685,6 +690,11 @@ impl<'a> Batch<'a> {
         self.hold(Change::RemoveIf { slot, write });
     }
 
+    /// [`Backlog::remove`], held.
+    pub fn remove(&mut self, slot: u32) {
+        self.hold(Change::Remove { slot });
+    }
+
     /// Applies the changes held, in order, under one lock.
     pub fn flush(&mut self) {
         if self.changes.is_empty() {
@@ -701,6 +711,9 @@ impl<'a> Batch<'a> {
                 } => backlog.write(slot, frame, due, seen),
                 Change::RemoveIf { slot, write } => {
                     backlog.remove_if(slot, write);
+                }
+                Change::Remove { slot } => {
+                    backlog.remove(slot);
                 }
             }
         }
