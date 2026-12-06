@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 
-use super::{Request, build, one_line, parse, tell_keys};
+use super::{Request, build, keep_list, one_line, parse, tell_keys};
 use crate::pipeline::book::Entry;
 
 /// Requests read as keys, hosts of numbers, a first pipeline and a count,
@@ -45,6 +45,8 @@ fn reads_requests_of_the_games_books() {
         Some((Some("shipped"), Request::Hosts(vec![1, 2])))
     );
     assert_eq!(parse(" ship\n"), Some((None, Request::Ship)));
+    assert_eq!(parse("library"), Some((None, Request::Keep)));
+    assert_eq!(parse("shipped:library"), None);
     assert_eq!(parse("shipped:ship"), None);
     assert_eq!(parse("other:keys"), None);
 }
@@ -88,5 +90,22 @@ fn refuses_what_does_not_read() {
     assert_eq!(
         build(&folder, Some(&entry), &shaders),
         Err(String::from("its entry in the book does not read"))
+    );
+}
+
+/// The keep list names each pipeline by its book and number, the book of
+/// created pipelines as `book`; a line of a book no one knows, or one that
+/// does not read, is passed over.
+#[test]
+fn reads_the_keep_list() {
+    let text = "book 12\nshipped 0\n\npack 7\nother 3\nshipped x\nbook\n book 5 \n";
+    assert_eq!(
+        keep_list(text),
+        vec![
+            (None, 12),
+            (Some("shipped"), 0),
+            (Some("pack"), 7),
+            (None, 5),
+        ]
     );
 }

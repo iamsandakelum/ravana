@@ -13,10 +13,17 @@
 //! `shipped:` or `pack:`, it is of that book instead, in its folder under
 //! the book's own. `ship` writes the book of the compute pipelines the game
 //! ships, [`super::shipped`], of the archive in `RAVANA_GAME_DIR` and of
-//! this process's image.
+//! this process's image. `library` makes, on every core and through the
+//! pipeline library, every pipeline the list [`KEEP_LIST`] in the
+//! pipelines folder names, so the library keeps each, and saves it once
+//! at the end: the warm's builds before it leave each in the driver's own
+//! cache, so making it again takes little.
 //!
 //! ```text
 //! shipped <pipelines>                that book written, when asked to ship
+//! keep <pipelines>                   the list read, when asked to keep
+//! kept <book> <n> built|refused      one of the list made through the library
+//! library <added> <mib>              the library saved, with what it gained
 //! warm <pipelines>                   the book's pipelines, first of all
 //! key <n> <key>                      each one's key, when asked
 //! host <n> <hash>                    a host pipeline's own hash, when asked
@@ -34,11 +41,12 @@
 //! when the book does not, and 4 when the game's files do not read or the
 //! book of its compute pipelines cannot be written.
 
+use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use ravana_core::switches::{Flag, Rule};
@@ -71,6 +79,15 @@ const UNREAD_BOOK: u32 = 3;
 /// pipelines that cannot be written.
 const UNREAD_FILES: u32 = 4;
 
+/// The list in the pipelines folder of the pipelines a process asked
+/// `library` keeps in the pipeline library: a line each, the name of the
+/// book holding it, `book` for the book of created pipelines, and its
+/// number there.
+pub const KEEP_LIST: &str = "library-keep.txt";
+
+/// The name the keep list gives the book of created pipelines.
+const OWN_BOOK: &str = "book";
+
 /// What the launcher asks of a process.
 #[derive(Debug, PartialEq, Eq)]
 enum Request {
@@ -82,6 +99,8 @@ enum Request {
     Build(Vec<usize>),
     /// Write the book of the compute pipelines the game ships.
     Ship,
+    /// Keep the pipelines of the keep list in the pipeline library.
+    Keep,
 }
 
 /// The book `spec` asks of, by its folder under the book's own, none for
@@ -92,6 +111,9 @@ fn parse(spec: &str) -> Option<(Option<&'static str>, Request)> {
     let spec = spec.trim();
     if spec == "ship" {
         return Some((None, Request::Ship));
+    }
+    if spec == "library" {
+        return Some((None, Request::Keep));
     }
     let (named, spec) = shipped::BOOKS
         .iter()
@@ -274,6 +296,104 @@ fn ship() -> u32 {
     }
 }
 
+/// The pipelines the keep list's `text` names, in its order: each one's
+/// book, by its folder's name under the book's own, none for the book of
+/// created pipelines, and its number; lines that do not read are passed
+/// over.
+fn keep_list(text: &str) -> Vec<(Option<&'static str>, usize)> {
+    text.lines()
+        .filter_map(|line| {
+            let (name, number) = line.trim().split_once(' ')?;
+            let named = if name == OWN_BOOK {
+                None
+            } else {
+                Some(*shipped::BOOKS.iter().find(|&&known| known == name)?)
+            };
+            Some((named, number.trim().parse().ok()?))
+        })
+        .collect()
+}
+
+/// A book read: its folder, its pipelines and its shaders' index.
+type Read = (PathBuf, Vec<Entry>, ShaderIndex);
+
+/// The books in `folder` that `wanted` names, each read once, by name;
+/// none when one does not read.
+fn books_of(
+    folder: &Path,
+    wanted: &[(Option<&'static str>, usize)],
+) -> Option<HashMap<Option<&'static str>, Read>> {
+    let mut books = HashMap::new();
+    for &(named, _) in wanted {
+        if books.contains_key(&named) {
+            continue;
+        }
+        let place = named.map_or_else(|| folder.to_path_buf(), |name| folder.join(name));
+        let (entries, shaders) = book::read_book(&place).ok()?;
+        books.insert(named, (place, entries, shaders));
+    }
+    Some(books)
+}
+
+/// Makes every pipeline of the keep list through the pipeline library, on
+/// half the processor's threads, telling standard output of each, then
+/// saves the library and tells what it gained; the process's exit code.
+fn keep() -> u32 {
+    let Some(folder) = book::folder() else {
+        return UNREAD_BOOK;
+    };
+    let Ok(text) = std::fs::read_to_string(folder.join(KEEP_LIST)) else {
+        return UNREAD_REQUEST;
+    };
+    let wanted = keep_list(&text);
+    let Some(books) = books_of(&folder, &wanted) else {
+        return UNREAD_BOOK;
+    };
+    let stdout = std::io::stdout();
+    if !say(&mut stdout.lock(), format_args!("keep {}", wanted.len())) {
+        return UNHEARD;
+    }
+    let next = AtomicUsize::new(0);
+    let heard = AtomicBool::new(true);
+    let threads = (std::thread::available_parallelism().map_or(2, usize::from) / 2).max(1);
+    std::thread::scope(|scope| {
+        for _ in 0..threads.min(wanted.len()) {
+            scope.spawn(|| {
+                while heard.load(Ordering::Relaxed) {
+                    let Some(&(named, number)) = wanted.get(next.fetch_add(1, Ordering::Relaxed))
+                    else {
+                        break;
+                    };
+                    let Some((place, entries, shaders)) = books.get(&named) else {
+                        continue;
+                    };
+                    let outcome = match build(place, entries.get(number), shaders) {
+                        Ok(_) => "built",
+                        Err(_) => "refused",
+                    };
+                    let name = named.unwrap_or(OWN_BOOK);
+                    if !say(
+                        &mut stdout.lock(),
+                        format_args!("kept {name} {number} {outcome}"),
+                    ) {
+                        heard.store(false, Ordering::Relaxed);
+                    }
+                }
+            });
+        }
+    });
+    if !heard.load(Ordering::Relaxed) {
+        return UNHEARD;
+    }
+    host_build::save(true);
+    let counts = library::opened().map_or_else(library::Counts::default, library::Library::counts);
+    let told = say(
+        &mut stdout.lock(),
+        format_args!("library {} {}", counts.added, counts.bytes >> 20),
+    );
+    if told { 0 } else { UNHEARD }
+}
+
 /// Builds the pipelines of the book `spec` names, telling standard output
 /// of each, or tells their keys, or writes the book of the game's compute
 /// pipelines; the process's exit code.
@@ -283,6 +403,9 @@ pub fn run(spec: &str) -> u32 {
     };
     if request == Request::Ship {
         return ship();
+    }
+    if request == Request::Keep {
+        return keep();
     }
     let Some((folder, (entries, shaders))) = book::folder()
         .map(|folder| named.map_or_else(|| folder.clone(), |name| folder.join(name)))
@@ -301,7 +424,7 @@ pub fn run(spec: &str) -> u32 {
             return u32::from(!tell_hosts(book, &numbers, &mut stdout.lock()));
         }
         Request::Build(numbers) => numbers,
-        Request::Ship => return UNREAD_REQUEST,
+        Request::Ship | Request::Keep => return UNREAD_REQUEST,
     };
     let into_library = WARM_LIBRARY.on();
     if !into_library {

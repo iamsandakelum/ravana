@@ -13,8 +13,10 @@
 //! game changes. With `RAVANA_WARM_SHIPPED=1` the game's compute pipelines
 //! are built too, every one, with no earlier run, from a book a process of
 //! the image writes of the game's shader archive and executable, see
-//! [`shipped`].
+//! [`shipped`]. Last, every pipeline built and not yet in the pipeline
+//! library goes into it, see [`keep`].
 
+mod keep;
 mod shipped;
 
 use std::cmp::Reverse;
@@ -68,6 +70,10 @@ pub(crate) const SHADERS: &str = "shaders";
 
 /// The name of the warm's stage that builds the game's compute pipelines.
 pub(crate) const COMPUTE: &str = "compute";
+
+/// The name of the warm's stage that keeps what was built in the pipeline
+/// library.
+pub(crate) const LIBRARY: &str = "library";
 
 /// The name of the warm's stage that records the book by starting the
 /// game, when the book is empty.
@@ -128,12 +134,24 @@ const COMPUTE_STAGE: Spec = Spec {
     waits: "after the shaders",
 };
 
+/// The stage keeping what was built in the pipeline library, last when
+/// the warm keeps it.
+const LIBRARY_STAGE: Spec = Spec {
+    name: LIBRARY,
+    unit: Unit::Items,
+    did: "kept",
+    waits: "after the pipelines",
+};
+
 /// The warm's stages, with the stage of the game's compute pipelines after
-/// the shaders' when `compute`.
-fn stages(compute: bool) -> Vec<Spec> {
+/// the shaders' when `compute`, and the library's last when `kept`.
+fn stages(compute: bool, kept: bool) -> Vec<Spec> {
     let mut stages = STAGES.to_vec();
     if compute {
         stages.insert(1, COMPUTE_STAGE);
+    }
+    if kept {
+        stages.push(LIBRARY_STAGE);
     }
     stages
 }
@@ -149,17 +167,20 @@ struct Places {
     book: usize,
     /// The book's pipelines built.
     pipelines: usize,
+    /// What was built kept in the library, when the warm keeps it.
+    library: Option<usize>,
 }
 
 impl Places {
-    /// The places of [`stages`] of `compute`.
-    fn of(compute: bool) -> Self {
+    /// The places of [`stages`] of `compute` and `kept`.
+    fn of(compute: bool, kept: bool) -> Self {
         let past = usize::from(compute);
         Self {
             compute: compute.then_some(1),
             record: 1 + past,
             book: 2 + past,
             pipelines: 3 + past,
+            library: kept.then_some(4 + past),
         }
     }
 }
@@ -919,9 +940,12 @@ fn warm(config: &Config, game: &Prepared, options: Options, shows: Shows<'_>) ->
             (SAMPLER_ORDER.on(), options.again),
         )
     });
+    let kept = keep::wanted();
+    let books = kept_books(&fingerprint, &marks, shipped.as_ref());
     if built
         && !records
         && shipped.as_ref().is_none_or(shipped::Plan::built)
+        && (!kept || keep::unkept(&folder, &books).is_empty())
         && crate::shaders::all_kept(&config.cache_dir(), gpu.as_ref())
     {
         let outcome = Outcome {
@@ -935,8 +959,8 @@ fn warm(config: &Config, game: &Prepared, options: Options, shows: Shows<'_>) ->
         };
         return Ok(Warmed::Nothing(outcome, face));
     }
-    let places = Places::of(shipped.is_some());
-    let stages = stages(shipped.is_some());
+    let places = Places::of(shipped.is_some(), kept);
+    let stages = stages(shipped.is_some(), kept);
     let (console, alone) = match &shows {
         Shows::Panel { surface, alone } => (matches!(surface, Surface::Console { .. }), *alone),
         Shows::Watched(_) => (false, false),
@@ -1038,6 +1062,33 @@ impl Work<'_> {
             }
             _ => None,
         };
+        let mut outcome = self.book(progress, lines)?;
+        outcome.compute = compute;
+        if let Some(place) = self.places.library {
+            let books = kept_books(&self.fingerprint, &self.marks, self.shipped.as_ref());
+            let pipelines = keep::unkept(&self.folder, &books);
+            let group =
+                ravana_sys::process::Group::new().context("grouping the build processes")?;
+            keep::keep(
+                &self.folder,
+                (&books, &pipelines),
+                &progress.stage(place),
+                |request| start_request(self.game, self.config, &group, request),
+            )?;
+        }
+        Ok(outcome)
+    }
+
+    /// Records the book when it is empty and the warm records it, reads it,
+    /// and builds its records on `progress`, keeping its `lines` up to date
+    /// while the workers build; what it did. An empty book builds nothing,
+    /// and no builder starts, as a builder has no book to read.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the game cannot be started to record the book,
+    /// a mark cannot be written, or the image cannot build pipelines.
+    fn book(&self, progress: &Progress, lines: &[Arc<Line>; 2]) -> Result<Outcome> {
         let recorded = progress.stage(self.places.record);
         let known = book_records(&self.folder.join(BOOK_PIPELINES)).unwrap_or(0);
         if known == 0 && self.options.record {
@@ -1053,10 +1104,7 @@ impl Work<'_> {
         reading.finish();
         if total == 0 {
             progress.stage(self.places.pipelines).short(EMPTY);
-            return Ok(Outcome {
-                compute,
-                ..Outcome::default()
-            });
+            return Ok(Outcome::default());
         }
         let pending: Vec<usize> = (0..total)
             .filter(|record| !self.done.contains(record) && !self.bad.contains(record))
@@ -1087,8 +1135,7 @@ impl Work<'_> {
         if let Some(why) = lock(&shared.failed).take() {
             bail!(why);
         }
-        let mut outcome = shared.outcome(shown, before, earlier);
-        outcome.compute = compute;
+        let outcome = shared.outcome(shown, before, earlier);
         stage.reach(outcome.built);
         if outcome.set_aside > 0 {
             stage.short(&format!(
@@ -1622,6 +1669,29 @@ fn start(shared: &Shared<'_>, records: &[usize]) -> Result<Child> {
         None => request,
     };
     start_request(shared.game, shared.config, &shared.group, &request)
+}
+
+/// The books whose built pipelines the warm keeps in the library: the book
+/// of created pipelines, whose marks for `fingerprint` go in the first of
+/// `marks`, and the book of the game's compute pipelines, `shipped`, when
+/// the warm builds it.
+fn kept_books(
+    fingerprint: &str,
+    marks: &(PathBuf, PathBuf),
+    shipped: Option<&shipped::Plan>,
+) -> Vec<keep::Book> {
+    let own = keep::Book {
+        name: keep::OWN_BOOK,
+        fingerprint: fingerprint.to_owned(),
+        marks: marks.0.clone(),
+    };
+    std::iter::once(own)
+        .chain(shipped.map(|plan| keep::Book {
+            name: shipped::FOLDER,
+            fingerprint: plan.fingerprint.clone(),
+            marks: plan.marks.0.clone(),
+        }))
+        .collect()
 }
 
 /// A process of `game`'s image asked `request`, told where Ravana's home,
@@ -2170,39 +2240,53 @@ pub(crate) mod tests {
     }
 
     /// The stage of the game's compute pipelines comes after the shaders'
-    /// when the warm builds them, the others after it; without it they
-    /// stand as before.
+    /// when the warm builds them, the others after it, and the library's
+    /// last when the warm keeps what it built there; without them the
+    /// stages stand as before.
     #[test]
     fn the_compute_stage_follows_the_shaders() {
-        let names = |compute| {
-            stages(compute)
+        let names = |compute, kept| {
+            stages(compute, kept)
                 .iter()
                 .map(|stage| stage.name)
                 .collect::<Vec<_>>()
         };
-        assert_eq!(names(false), ["shaders", "record", "book", "pipelines"]);
         assert_eq!(
-            names(true),
-            ["shaders", "compute", "record", "book", "pipelines"]
+            names(false, false),
+            ["shaders", "record", "book", "pipelines"]
         );
         assert_eq!(
-            Places::of(true),
+            names(true, true),
+            [
+                "shaders",
+                "compute",
+                "record",
+                "book",
+                "pipelines",
+                "library"
+            ]
+        );
+        assert_eq!(
+            Places::of(true, true),
             Places {
                 compute: Some(1),
                 record: 2,
                 book: 3,
                 pipelines: 4,
+                library: Some(5),
             }
         );
         assert_eq!(
-            Places::of(false),
+            Places::of(false, true),
             Places {
                 compute: None,
                 record: 1,
                 book: 2,
                 pipelines: 3,
+                library: Some(4),
             }
         );
+        assert_eq!(Places::of(true, false).library, None);
     }
 
     /// The runtime's early list orders a warm of its book, blank lines left
