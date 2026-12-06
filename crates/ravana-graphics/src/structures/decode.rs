@@ -1,9 +1,15 @@
-//! The console's geometry formats the host builds from none of, written
-//! out on the card before a build in formats it does, from `decode.hlsl`:
-//! packed indices as 16-bit indices, three a triangle, and quantised
-//! positions as three 32-bit floats a vertex. Each geometry's bytes are
-//! read through the copy on the card holding them, its unpacked bytes
-//! written into a buffer of the card's own the call's builds share.
+//! What the host's builds read, written out on the card before them from
+//! `decode.hlsl`: the console's geometry formats the host builds from none
+//! of, packed indices as 16-bit indices, three a triangle, and quantised
+//! positions as three 32-bit floats a vertex, and the title's own 16 and
+//! 32-bit indices and float positions, copied. A triangle naming a vertex
+//! at or past the geometry's count is written 0 0 0 and a vertex with a
+//! component not finite or past 1e10 as three NaNs, an inactive triangle,
+//! so no build is given an index past its vertices nor a position it
+//! cannot bound, either of which can keep the card's builder from ever
+//! ending. Each geometry's bytes are read through the copy on the card
+//! holding them, what is written put into a buffer of the card's own the
+//! call's builds share.
 
 use std::mem::ManuallyDrop;
 use std::sync::OnceLock;
@@ -45,19 +51,41 @@ const MOST_BLOCKS: u64 = 0x1_FFFF;
 /// The passes on the host device.
 #[derive(Debug)]
 struct Passes {
-    /// The root signature both declare.
+    /// The root signature they all declare.
     root: ID3D12RootSignature,
-    /// The pass that unpacks indices.
-    indices: ID3D12PipelineState,
-    /// The pass that unpacks positions.
-    positions: ID3D12PipelineState,
+    /// The passes, as [`Pass`] orders them.
+    pipelines: [ID3D12PipelineState; 5],
 }
 
-/// A geometry's bytes to unpack.
+/// The passes' entry points, as [`Pass`] orders them.
+const ENTRIES: [&str; 5] = [
+    "unpack_indices",
+    "unpack_positions",
+    "copy_indices16",
+    "copy_indices32",
+    "copy_positions",
+];
+
+/// What a pass reads and writes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Pass {
+    /// The console's packed indices, written as 16-bit indices.
+    Packed,
+    /// The console's quantised positions, written as three floats a vertex.
+    Quantised,
+    /// 16-bit indices, copied.
+    Indices16,
+    /// 32-bit indices, copied.
+    Indices32,
+    /// Three 32-bit floats a vertex, copied.
+    Floats,
+}
+
+/// A geometry's bytes to write out before its build.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct Unpack {
-    /// Whether they are positions; else indices.
-    pub(super) positions: bool,
+    /// The pass that writes them.
+    pub(super) pass: Pass,
     /// The card address of a place on 16 bytes at or before them.
     pub(super) source: u64,
     /// The bytes from there to them.
@@ -67,52 +95,77 @@ pub(super) struct Unpack {
     /// Whether corners 0 and 2 swap, or the bytes from one vertex to the
     /// next.
     pub(super) step: u32,
+    /// The geometry's vertices, which no index written reaches.
+    pub(super) limit: u32,
 }
 
 impl Unpack {
     /// Indices of `triangles` triangles packed at card address `at`, their
-    /// corners 0 and 2 swapped when `swap`.
-    pub(super) fn indices(at: u64, triangles: u32, swap: bool) -> Self {
-        Self {
-            positions: false,
-            source: at & !15,
-            bias: u32::try_from(at & 15).unwrap_or(0),
-            count: triangles,
-            step: u32::from(swap),
-        }
+    /// corners 0 and 2 swapped when `swap`, under `vertices`.
+    pub(super) fn indices(at: u64, triangles: u32, swap: bool, vertices: u32) -> Self {
+        Self::of(Pass::Packed, at, triangles, u32::from(swap), vertices)
     }
 
     /// `vertices` quantised positions `stride` bytes apart behind their
     /// head at card address `at`.
     pub(super) fn positions(at: u64, vertices: u32, stride: u32) -> Self {
+        Self::of(Pass::Quantised, at, vertices, stride, 0)
+    }
+
+    /// The indices of `triangles` triangles of `bytes` bytes each at card
+    /// address `at`, copied under `vertices`.
+    pub(super) fn copied_indices(at: u64, triangles: u32, bytes: u64, vertices: u32) -> Self {
+        let pass = if bytes == 4 {
+            Pass::Indices32
+        } else {
+            Pass::Indices16
+        };
+        Self::of(pass, at, triangles, 0, vertices)
+    }
+
+    /// `vertices` positions of three floats `stride` bytes apart at card
+    /// address `at`, copied.
+    pub(super) fn copied_floats(at: u64, vertices: u32, stride: u32) -> Self {
+        Self::of(Pass::Floats, at, vertices, stride, 0)
+    }
+
+    /// What `pass` writes of `count` triangles or vertices at card address
+    /// `at`, with `step` and `limit` as the pass takes them.
+    fn of(pass: Pass, at: u64, count: u32, step: u32, limit: u32) -> Self {
         Self {
-            positions: true,
+            pass,
             source: at & !15,
             bias: u32::try_from(at & 15).unwrap_or(0),
-            count: vertices,
-            step: stride,
+            count,
+            step,
+            limit,
         }
     }
 
-    /// The bytes it writes, on 256: twelve a vertex, or twelve a pair of
-    /// triangles.
+    /// Whether it writes positions; else indices.
+    pub(super) const fn writes_positions(&self) -> bool {
+        matches!(self.pass, Pass::Quantised | Pass::Floats)
+    }
+
+    /// Its threads: a vertex each, a triangle each of 32-bit indices, a
+    /// pair of triangles each of 16-bit ones.
+    const fn threads(&self) -> u32 {
+        match self.pass {
+            Pass::Packed | Pass::Indices16 => self.count.div_ceil(2),
+            Pass::Quantised | Pass::Indices32 | Pass::Floats => self.count,
+        }
+    }
+
+    /// The bytes it writes, on 256: twelve a thread.
     pub(super) fn bytes(&self) -> u64 {
-        let count = if self.positions {
-            self.count
-        } else {
-            self.count.div_ceil(2)
-        };
-        (u64::from(count) * 12).max(1).next_multiple_of(256)
+        (u64::from(self.threads()) * 12)
+            .max(1)
+            .next_multiple_of(256)
     }
 
     /// The groups its dispatch runs; none past what one dispatch runs.
     pub(super) fn groups(&self) -> Option<u32> {
-        let threads = if self.positions {
-            self.count
-        } else {
-            self.count.div_ceil(2)
-        };
-        Some(threads.div_ceil(GROUP).max(1)).filter(|&groups| groups <= MOST_GROUPS)
+        Some(self.threads().div_ceil(GROUP).max(1)).filter(|&groups| groups <= MOST_GROUPS)
     }
 }
 
@@ -183,30 +236,49 @@ impl Passes {
     /// Returns the compiler's or the device's refusal.
     fn new(host: &Host) -> Result<Self, String> {
         let device = host.device();
-        let indices = ravana_d3d::compile_hlsl(SOURCE, "unpack_indices", "cs_5_1")
-            .map_err(|error| format!("unpack_indices: {error}"))?;
-        let positions = ravana_d3d::compile_hlsl(SOURCE, "unpack_positions", "cs_5_1")
-            .map_err(|error| format!("unpack_positions: {error}"))?;
+        let codes = ENTRIES
+            .iter()
+            .map(|entry| {
+                ravana_d3d::compile_hlsl(SOURCE, entry, "cs_5_1")
+                    .map_err(|error| format!("{entry}: {error}"))
+            })
+            .collect::<Result<Vec<_>, String>>()?;
         let root: ID3D12RootSignature =
-            unsafe { device.CreateRootSignature(0, &indices) }.map_err(|error| error.message())?;
-        Ok(Self {
-            indices: pipeline(device, &root, &indices)?,
-            positions: pipeline(device, &root, &positions)?,
-            root,
-        })
+            unsafe { device.CreateRootSignature(0, &codes[0]) }.map_err(|error| error.message())?;
+        let pipelines = codes
+            .iter()
+            .map(|code| pipeline(device, &root, code))
+            .collect::<Result<Vec<_>, String>>()?;
+        let pipelines = pipelines
+            .try_into()
+            .map_err(|_| String::from("not every pass was made"))?;
+        Ok(Self { root, pipelines })
+    }
+}
+
+impl Pass {
+    /// Its place in [`ENTRIES`].
+    const fn place(self) -> usize {
+        match self {
+            Self::Packed => 0,
+            Self::Quantised => 1,
+            Self::Indices16 => 2,
+            Self::Indices32 => 3,
+            Self::Floats => 4,
+        }
     }
 }
 
 /// The run's passes, made the first time on `host`'s device; none, said
-/// once, when they cannot be, and geometries in the console's formats are
-/// then not built.
+/// once, when they cannot be, and geometries with indices or with the
+/// console's or float positions are then not built.
 fn passes(host: &Host) -> Option<&'static Passes> {
     static PASSES: OnceLock<Option<Passes>> = OnceLock::new();
     PASSES
         .get_or_init(|| {
             Passes::new(host)
                 .inspect_err(|error| {
-                    tracing::warn!(target: "d3d12", %error, "the passes that unpack the console's geometry formats cannot be made: structures holding them are not built");
+                    tracing::warn!(target: "d3d12", %error, "the passes that write out what host builds read cannot be made: structures with indices or with the console's or float positions are not built");
                 })
                 .ok()
         })
@@ -225,21 +297,16 @@ pub(super) fn record(host: &Host, list: &ID3D12GraphicsCommandList, unpacks: &[(
         return;
     };
     unsafe { list.SetComputeRootSignature(&passes.root) };
-    let mut bound: Option<bool> = None;
+    let mut bound: Option<Pass> = None;
     for (unpack, into) in unpacks {
         let Some(groups) = unpack.groups() else {
             continue;
         };
-        if bound != Some(unpack.positions) {
-            let pipeline = if unpack.positions {
-                &passes.positions
-            } else {
-                &passes.indices
-            };
-            unsafe { list.SetPipelineState(pipeline) };
-            bound = Some(unpack.positions);
+        if bound != Some(unpack.pass) {
+            unsafe { list.SetPipelineState(&passes.pipelines[unpack.pass.place()]) };
+            bound = Some(unpack.pass);
         }
-        let constants = [unpack.count, unpack.step, unpack.bias, 0];
+        let constants = [unpack.count, unpack.step, unpack.bias, unpack.limit];
         unsafe { list.SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0) };
         unsafe { list.SetComputeRootShaderResourceView(1, unpack.source) };
         unsafe { list.SetComputeRootUnorderedAccessView(2, *into) };
