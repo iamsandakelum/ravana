@@ -14,10 +14,12 @@ use super::bdd::{Atom, Node, Store};
 use crate::front::FrontError;
 use crate::front::graph::{dominates, dominators, reverse_postorder};
 use crate::front::ir::{Block, Exit, Op, Program, Value};
+use crate::front::marks::{Left, left};
 use crate::hash::{FastMap, FastSet};
 use crate::isa::Encoding;
 use crate::isa::effects::Register;
 use crate::isa::fields::{EXEC, Field, NULL, VCC};
+use crate::lower::section::section_end_in;
 
 /// The rounds the paths may take to settle.
 const PATH_ROUNDS: usize = 256;
@@ -94,6 +96,20 @@ pub struct LaneForm {
     /// The SCC values set when some lane of a mask result is, with that
     /// lane boolean.
     pub some_lane: BTreeMap<Value, Node>,
+    /// Each block a stripped form keeps a branch it left out in as a mark.
+    pub marks: BTreeMap<usize, Mark>,
+}
+
+/// A branch a stripped form left out, kept as the last instruction of its
+/// block.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Mark {
+    /// EXEC at the branch: the lanes the console's wave had left there.
+    pub exec: Node,
+    /// Whether the branch's region may run a lane that was out of EXEC at
+    /// the branch, outside a whole-wave section, or hand one on: a wave the
+    /// console takes through the region would then run lanes it does not.
+    pub wakes: bool,
 }
 
 impl LaneForm {
@@ -1463,6 +1479,7 @@ impl<'a> Pass<'a> {
             guards.push(self.guards(block));
             exits.push(self.exit(block));
         }
+        let kept = self.marks();
         if self.store.overflowed() {
             return Err(too_large());
         }
@@ -1509,8 +1526,169 @@ impl<'a> Pass<'a> {
                 .map(|(&scc, &node)| (scc, node))
                 .collect(),
             reach: self.paths,
+            marks: kept,
             store: self.store,
         })
+    }
+
+    /// Each reached block a stripped form kept a branch it left out in as
+    /// its mark, with EXEC at the branch and whether the branch's region
+    /// wakes lanes.
+    fn marks(&mut self) -> BTreeMap<usize, Mark> {
+        let shape = self.shape;
+        let mut found = BTreeMap::new();
+        for site in left(shape.program) {
+            let ops = &shape.program.blocks[site.block].ops;
+            let Some(last) = ops.len().checked_sub(1) else {
+                continue;
+            };
+            let Some(exec) = self.exec_at[site.block][last] else {
+                continue;
+            };
+            let known = self.tame(&site, exec);
+            let wakes = self.revives(&site, exec, known) || self.hands_on(&site, exec, known);
+            found.insert(site.block, Mark { exec, wakes });
+        }
+        found
+    }
+
+    /// What holds of the masks joined inside `site`'s region: such a join
+    /// holds only lanes of `stayed` where every edge brings only such
+    /// lanes, taking the same of the other joins, for the largest set of
+    /// joins for which that holds, found by dropping those that fail.
+    fn tame(&mut self, site: &Left, stayed: Node) -> Node {
+        let mut tame: Vec<Join> = self
+            .phis
+            .iter()
+            .copied()
+            .filter(|join| site.region[join.block])
+            .collect();
+        loop {
+            let mut known = Node::TRUE;
+            for join in &tame {
+                let atom = self
+                    .store
+                    .atom(Atom::Join(join.id), self.shape.rank(join.block));
+                let not = self.store.not(atom);
+                let within = self.store.or(not, stayed);
+                known = self.store.and(known, within);
+            }
+            let before = tame.len();
+            let mut kept = Vec::with_capacity(before);
+            for join in tame {
+                if self.brings_only(join, stayed, known) {
+                    kept.push(join);
+                }
+            }
+            tame = kept;
+            if tame.len() == before {
+                return known;
+            }
+        }
+    }
+
+    /// Whether every edge into `join` brings only lanes of `stayed`, as far
+    /// as a lane coming that way can tell and `known` says.
+    fn brings_only(&mut self, join: Join, stayed: Node, known: Node) -> bool {
+        let shape = self.shape;
+        for (edge, &(from, taken)) in shape.incoming[join.block].iter().enumerate() {
+            let mask = self.mask(shape.argument(join.key, join.block, edge));
+            let knowledge = self.edge(self.paths[from], from, taken);
+            let brought = self.store.and(mask, knowledge);
+            let brought = self.store.and(brought, known);
+            if !self.store.implies(brought, stayed) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Whether an instruction of `site`'s region outside a whole-wave
+    /// section may run a lane out of `stayed`, as far as entering its
+    /// block and `known` tell.
+    fn revives(&mut self, site: &Left, stayed: Node, known: Node) -> bool {
+        let shape = self.shape;
+        for block in 0..shape.program.blocks.len() {
+            if !site.region[block] || shape.place[block] == usize::MAX {
+                continue;
+            }
+            let ops = &shape.program.blocks[block].ops;
+            let mut place = 0;
+            while place < ops.len() {
+                if let Some(end) = section_end_in(ops, place) {
+                    place = end;
+                    continue;
+                }
+                if let Some(exec) = self.exec_at[block][place] {
+                    let runs = self.store.and(exec, self.paths[block]);
+                    let runs = self.store.and(runs, known);
+                    if !self.store.implies(runs, stayed) {
+                        return true;
+                    }
+                }
+                place += 1;
+            }
+        }
+        false
+    }
+
+    /// Whether `site`'s region may hand on an EXEC with lanes out of
+    /// `stayed`: joined after the region from one of its blocks, or written
+    /// in it and read after it, as far as `known` tells.
+    fn hands_on(&mut self, site: &Left, stayed: Node, known: Node) -> bool {
+        let shape = self.shape;
+        let program = shape.program;
+        let mut handed: Vec<(Key, Node)> = Vec::new();
+        for (target, block) in program.blocks.iter().enumerate() {
+            if site.region[target] || shape.place[target] == usize::MAX {
+                continue;
+            }
+            let joined = |register: Register, edge: usize| {
+                block
+                    .phis
+                    .iter()
+                    .find(|phi| phi.register == register)
+                    .and_then(|phi| phi.arguments.get(edge).copied())
+            };
+            for (edge, &(from, taken)) in shape.incoming[target].iter().enumerate() {
+                if !site.region[from] {
+                    continue;
+                }
+                let Some(low) = joined(EXEC_LOW, edge) else {
+                    continue;
+                };
+                let high = if shape.wave64 {
+                    joined(EXEC_HIGH, edge).unwrap_or(low)
+                } else {
+                    low
+                };
+                let knowledge = self.edge(self.paths[from], from, taken);
+                handed.push(((low, high), knowledge));
+            }
+            for op in &block.ops {
+                let Some(key) = shape.read_key(op, EXEC) else {
+                    continue;
+                };
+                let made = match shape.site(key.0) {
+                    Site::Op { block, .. } | Site::Phi { block, .. } => Some(block),
+                    Site::Input | Site::Unknown => None,
+                };
+                if made.is_some_and(|at| site.region[at]) {
+                    handed.push((key, Node::TRUE));
+                }
+            }
+        }
+        for (key, edge) in handed {
+            let Some(mask) = self.cached(key) else {
+                continue;
+            };
+            let lanes = self.store.and(mask, edge);
+            let lanes = self.store.and(lanes, known);
+            if !self.store.implies(lanes, stayed) {
+                return true;
+            }
+        }
+        false
     }
 
     /// What a phi atom's join brings over each edge, as far as a lane

@@ -270,8 +270,9 @@ impl Attempt<'_> {
     }
 
     /// The guard of the instruction being lowered, as a bit in the current
-    /// block, and the lanes a shuffle lets write; none where every lane
-    /// entering its block runs it.
+    /// block, and the lanes a shuffle lets write, and behind a mark the
+    /// lanes that were in EXEC there; none where every lane entering its
+    /// block runs it.
     ///
     /// # Errors
     ///
@@ -289,10 +290,11 @@ impl Attempt<'_> {
             Some(node) if node != Node::TRUE => Some(self.lane(node)?),
             _ => None,
         };
-        Ok(match (guard, self.enable) {
+        let guard = match (guard, self.enable) {
             (Some(guard), Some(enable)) => Some(self.binary(Binary::And, guard, enable)),
             (guard, enable) => guard.or(enable),
-        })
+        };
+        self.guard_behind_marks(site.block, guard)
     }
 
     /// Records `made` as what `op` writes to the VGPR `register` in the

@@ -8,7 +8,10 @@
 //! program's blocks: blocks no longer reached dropped, phis cleared, edges
 //! relinked, loops split again and every value renamed from scratch. Every
 //! decision is taken on the input program, so skips are judged
-//! independently of one another.
+//! independently of one another. A marked form keeps each branch it leaves
+//! out as a mark ([`super::marks`]), puts back those that must stay
+//! branches, and leaves out a skip whose loops a wave with no lane left
+//! would go round, as such a wave leaves them by their ways.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::hash::{Hash, Hasher};
@@ -16,6 +19,7 @@ use std::hash::{Hash, Hasher};
 use super::FrontError;
 use super::graph::reverse_postorder;
 use super::ir::{Block, Exit, Op, Program, Value};
+use super::marks::unfit;
 use crate::isa::Encoding;
 use crate::isa::effects::Register;
 use crate::isa::fields::EXEC;
@@ -32,13 +36,23 @@ const SCALARS: usize = 256;
 /// block jumping to the not-taken one. None when there is no such branch
 /// or the flow cannot be made reducible again.
 pub fn without_early_outs(program: &Program) -> Option<Program> {
+    early_outs_dropped(program, false)
+}
+
+/// The program without its early-outs as [`without_early_outs`] makes it,
+/// each branch left out kept as a mark and those that must stay branches
+/// put back; none when none is left out.
+pub fn without_early_outs_marked(program: &Program) -> Option<Program> {
+    early_outs_dropped(program, true)
+}
+
+/// The program without its early-outs, each kept as a mark where `marked`;
+/// none when there is none or the flow cannot be made reducible again.
+fn early_outs_dropped(program: &Program, marked: bool) -> Option<Program> {
     let dropped: Vec<usize> = (0..program.blocks.len())
         .filter(|&block| early_out(program, block))
         .collect();
-    if dropped.is_empty() {
-        return None;
-    }
-    rebuild(program, &dropped).ok()
+    stripped(program, dropped, marked)
 }
 
 /// The program without skips: each `s_cbranch_execz` jumping over a region
@@ -50,6 +64,22 @@ pub fn without_early_outs(program: &Program) -> Option<Program> {
 /// reducible again, and the offsets of the skips kept because a loop
 /// behind them would not end, each the lower of its two targets'.
 pub fn without_skips(program: &Program, deep: bool) -> (Option<Program>, Vec<u32>) {
+    skips_dropped(program, deep, false)
+}
+
+/// The program without skips as [`without_skips`] makes it, each branch
+/// left out kept as a mark and those that must stay branches put back: a
+/// skip whose region a wave with no lane left would go round is left out
+/// too, as such a wave leaves its loops by their ways. None when nothing
+/// changes.
+pub fn without_skips_marked(program: &Program, deep: bool) -> Option<Program> {
+    skips_dropped(program, deep, true).0
+}
+
+/// The program without skips, each kept as a mark where `marked`, and the
+/// offsets of the skips kept for loops that would not end, which only an
+/// unmarked form keeps.
+fn skips_dropped(program: &Program, deep: bool, marked: bool) -> (Option<Program>, Vec<u32>) {
     let live = live_values(program);
     let copies = copies(program);
     let mut simulation = None;
@@ -66,7 +96,8 @@ pub fn without_skips(program: &Program, deep: bool) -> (Option<Program>, Vec<u32
         if !joins_unchanged(program, block, taken, &region, deep, &live, &copies) {
             continue;
         }
-        if cyclic(program, &region)
+        if !marked
+            && cyclic(program, &region)
             && simulation
                 .get_or_insert_with(|| Simulation::new(program))
                 .stalls(block, taken, not_taken, &region)
@@ -80,12 +111,37 @@ pub fn without_skips(program: &Program, deep: bool) -> (Option<Program>, Vec<u32
         }
         dropped.push(block);
     }
-    let form = if dropped.is_empty() {
-        None
-    } else {
-        rebuild(program, &dropped).ok()
-    };
-    (form, stalled)
+    (stripped(program, dropped, marked), stalled)
+}
+
+/// `program` rebuilt with the branches closing `dropped` left out; where
+/// `marked`, each kept as a mark and those [`unfit`] names put back, until
+/// none is. None when none is left out or the flow cannot be made
+/// reducible again.
+fn stripped(program: &Program, mut dropped: Vec<usize>, marked: bool) -> Option<Program> {
+    loop {
+        if dropped.is_empty() {
+            return None;
+        }
+        let form = rebuild(program, &dropped, marked).ok()?;
+        if !marked {
+            return Some(form);
+        }
+        let bad = unfit(&form);
+        if bad.is_empty() {
+            return Some(form);
+        }
+        let before = dropped.len();
+        dropped.retain(|&block| {
+            program.blocks[block]
+                .ops
+                .last()
+                .is_none_or(|op| !bad.contains(&op.machine.offset))
+        });
+        if dropped.len() == before {
+            return None;
+        }
+    }
 }
 
 /// Whether `block` closes with an `s_cbranch_execz` whose taken block ends
@@ -776,21 +832,24 @@ fn exec_reads(op: &Op) -> impl Iterator<Item = Value> + '_ {
         .map(|(_, value)| *value)
 }
 
-/// `program` with the branches closing the blocks `dropped` removed, each
-/// block jumping to its not-taken block, rebuilt: blocks no longer reached
-/// dropped, phis cleared, edges relinked, loops split again and values
-/// renamed from scratch.
+/// `program` with the branches closing the blocks `dropped` left out, each
+/// block jumping to its not-taken block, the branch kept as its last
+/// instruction where `marked`, rebuilt: blocks no longer reached dropped,
+/// phis cleared, edges relinked, loops split again and values renamed from
+/// scratch.
 ///
 /// # Errors
 ///
 /// Returns the loop split's refusal when the flow cannot be made reducible.
-fn rebuild(program: &Program, dropped: &[usize]) -> Result<Program, FrontError> {
+fn rebuild(program: &Program, dropped: &[usize], marked: bool) -> Result<Program, FrontError> {
     let mut form = program.clone();
     for &index in dropped {
         if let Some(block) = form.blocks.get_mut(index)
             && let Exit::Branch { not_taken, .. } = block.exit
         {
-            block.ops.pop();
+            if !marked {
+                block.ops.pop();
+            }
             block.exit = Exit::Jump(not_taken);
         }
     }
