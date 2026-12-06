@@ -4,25 +4,27 @@
 //! Streamline's proxies (`super::library`); each upscaling DLSS records
 //! copies its depth and motion vectors into textures of Ravana's right
 //! after it (`super::kept`), as the game may write them again before its
-//! present, and notes them with the camera, the list that recorded it
-//! carrying its number; once that list is submitted the present after it
-//! sets the frame's latency markers and constants, the history started
-//! again where an upscaling's reset was not presented, where upscalings
-//! were skipped and where generation switches on, tags those inputs and
-//! the part of the back buffer the picture fills, and switches generation
-//! on, with as many frames generated for each drawn as asked and the card
-//! answers; a present with no upscaling since the last switches it off.
-//! What the area outside the picture holds is copied to generated frames
-//! unchanged. The frame without the game's interface is tagged where a
-//! present has it, the scene plane of two or the copy taken before the
-//! game's own interface composite (`super::hudless`), each the size of the
-//! picture's place; with it, the game's interface plane, where no panel of
-//! Ravana's shows, so the two make the picture, and the interface is then
-//! put back over generated frames. Without it, while Ravana's panels show,
-//! their layer is tagged as the interface at the picture's place, and
-//! tagged no more if the library refuses it. Frames shown, the
-//! generation's status and its memory are read after each present, and
-//! told once a second.
+//! present, and notes them with the camera, the game's own where it is
+//! read (`super::camera`), the list that recorded it carrying its number;
+//! once that list is submitted the present after it sets the frame's
+//! constants and the latency markers the game's frame loop did not set
+//! (`super::markers`), the history started again where an upscaling's
+//! reset was not presented, where upscalings were skipped, where
+//! generation switches on and where the game's camera has none before it,
+//! tags those inputs and the part of the back buffer the picture fills,
+//! and switches generation on, with as many frames generated for each drawn
+//! as asked and the card answers; a present with no upscaling since the
+//! last switches it off. What the area outside the picture holds is copied
+//! to generated frames unchanged. The frame without the game's interface
+//! is tagged where a present has it, the scene plane of two or the copy
+//! taken before the game's own interface composite (`super::hudless`),
+//! each the size of the picture's place; with it, the game's interface
+//! plane, where no panel of Ravana's shows, so the two make the picture,
+//! and the interface is then put back over generated frames. Without it,
+//! while Ravana's panels show, their layer is tagged as the interface at
+//! the picture's place, and tagged no more if the library refuses it.
+//! Frames shown, the generation's status and its memory are read after
+//! each present, and told once a second.
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -32,6 +34,7 @@ use windows::Win32::Graphics::Dxgi::IDXGIFactory2;
 use windows::core::Interface;
 
 use super::abi;
+use super::camera::Camera;
 use super::library::{self, Generation, Library};
 use super::plan::View;
 use crate::resource::copies::PcTexture;
@@ -89,6 +92,8 @@ struct Noted {
     motion: Input,
     /// The camera and how to read the inputs.
     view: View,
+    /// The game's camera, read as its dispatch was recorded.
+    camera: Option<Camera>,
 }
 
 /// Upscalings noted in lists not submitted yet.
@@ -102,8 +107,6 @@ static SUBMITTED: Mutex<Option<Noted>> = Mutex::new(None);
 struct Switched {
     /// Whether generation is on.
     on: bool,
-    /// The frame whose simulation's start was marked after a present.
-    simulating: Option<u32>,
     /// Frames generated for each drawn, as last asked.
     generated: u32,
     /// Presents to pass before generation is switched on again after the
@@ -117,7 +120,6 @@ struct Switched {
 /// The state between presents.
 static SWITCHED: Mutex<Switched> = Mutex::new(Switched {
     on: false,
-    simulating: None,
     generated: 0,
     held: 0,
     recompose: false,
@@ -244,10 +246,10 @@ pub fn shown_each() -> u32 {
 }
 
 /// Notes the inputs of an upscaling DLSS records, its depth and motion
-/// vectors `inputs` with `view`, for the present after its list's
-/// submission; its number, for the list to carry, while frame generation
-/// runs.
-pub(crate) fn note(inputs: [Input; 2], view: View) -> Option<u64> {
+/// vectors `inputs` with `view` and the game's `camera` read as its
+/// dispatch was recorded, for the present after its list's submission; its
+/// number, for the list to carry, while frame generation runs.
+pub(crate) fn note(inputs: [Input; 2], view: View, camera: Option<Camera>) -> Option<u64> {
     if !running() {
         return None;
     }
@@ -260,6 +262,7 @@ pub(crate) fn note(inputs: [Input; 2], view: View) -> Option<u64> {
         depth,
         motion,
         view,
+        camera,
     });
     Some(number)
 }
@@ -386,17 +389,13 @@ fn token(library: &Library, frame: u32) -> Option<*mut abi::Token> {
     (code == 0 && !token.is_null()).then_some(token)
 }
 
-/// Sets latency marker `marker` for the frame of `token`.
-fn mark(generation: Generation, marker: u32, token: *mut abi::Token) {
-    unsafe { (generation.marker)(marker, token) };
-}
-
 /// Before the swap chain's Present of frame `frame`, showing `shows`: the
-/// frame's latency markers, and, when an upscaling was submitted since the
+/// frame's latency markers the game's frame loop did not set
+/// ([`super::markers`]), and, when an upscaling was submitted since the
 /// last present, its constants and tags, generation switched on, with the
 /// interface put back over generated frames where its tags allow; with
-/// none, switched off. What the present's end needs, while frame
-/// generation runs.
+/// none, switched off; then its present start. What the present's end
+/// needs, while frame generation runs.
 pub(crate) fn present_begins(frame: u64, shows: &Shows<'_>) -> Option<Presenting> {
     if !running() {
         return None;
@@ -406,17 +405,7 @@ pub(crate) fn present_begins(frame: u64, shows: &Shows<'_>) -> Option<Presenting
     let frame = u32::try_from(frame & u64::from(u32::MAX)).unwrap_or(0);
     let token = token(library, frame)?;
     let mut switched = SWITCHED.lock().unwrap_or_else(PoisonError::into_inner);
-    if switched.simulating != Some(frame) {
-        mark(generation, abi::SIMULATION_START, token);
-    }
-    switched.simulating = None;
-    for marker in [
-        abi::SIMULATION_END,
-        abi::RENDER_SUBMIT_START,
-        abi::RENDER_SUBMIT_END,
-    ] {
-        mark(generation, marker, token);
-    }
+    super::markers::present_begins(u64::from(frame));
     let viewport = abi::Viewport::numbered(VIEWPORT);
     let fresh = SUBMITTED
         .lock()
@@ -432,7 +421,8 @@ pub(crate) fn present_begins(frame: u64, shows: &Shows<'_>) -> Option<Presenting
     let mut tagged = None;
     let on = fresh.is_some_and(|mut noted| {
         let presented = PRESENTED.swap(noted.number, Ordering::Relaxed);
-        noted.view.reset = starts_again(noted.number, presented, switched.on, noted.view.reset);
+        let anew = noted.view.reset || super::camera::reset_due(noted.camera.as_ref(), &noted.view);
+        noted.view.reset = starts_again(noted.number, presented, switched.on, anew);
         tagged = tag(library, token, &viewport, &noted, (shows, parts));
         tagged.is_some()
     });
@@ -451,7 +441,7 @@ pub(crate) fn present_begins(frame: u64, shows: &Shows<'_>) -> Option<Presenting
     let counted = if switched.on { ON } else { OFF };
     COUNTS[counted].fetch_add(1, Ordering::Relaxed);
     drop(switched);
-    mark(generation, abi::PRESENT_START, token);
+    super::markers::present_starts(u64::from(frame));
     Some(Presenting { frame })
 }
 
@@ -473,14 +463,15 @@ fn room_for_generation(switched: &mut Switched) -> bool {
     false
 }
 
-/// Sets `noted`'s constants for the frame of `token` on `viewport` and
-/// tags its depth and motion vectors, the back buffer's part the picture
-/// fills and of what `shows` holds the parts `parts` asks: the frame
-/// without the interface and the game's interface each over the whole of
-/// itself, the size of the place, and Ravana's panels' layer at the place.
-/// The parts that took, none when the inputs did not: a refused interface
-/// is said and the tags set again without it, the panels' layer tagged no
-/// more once refused.
+/// Sets `noted`'s constants for the frame of `token` on `viewport`, with
+/// the game's camera where it is taken and the history started again when
+/// it has none before it, and tags its depth and motion vectors, the back
+/// buffer's part the picture fills and of what `shows` holds the parts
+/// `parts` asks: the frame without the interface and the game's interface
+/// each over the whole of itself, the size of the place, and Ravana's
+/// panels' layer at the place. The parts that took, none when the inputs
+/// did not: a refused interface is said and the tags set again without it,
+/// the panels' layer tagged no more once refused.
 fn tag(
     library: &Library,
     token: *mut abi::Token,
@@ -490,7 +481,8 @@ fn tag(
 ) -> Option<Parts> {
     let view = noted.view.planes_in_order();
     let (jitter_by, motion_by) = super::record::multipliers();
-    let constants = view.constants(jitter_by, motion_by);
+    let mut constants = view.constants(jitter_by, motion_by);
+    super::camera::fill(&mut constants, noted.camera.as_ref(), &view);
     let set = unsafe { (library.set_constants)(&raw const constants, token, viewport) };
     let mut depth = noted.depth.resource();
     let mut motion = noted.motion.resource();
@@ -625,26 +617,19 @@ unsafe extern "C" fn present_failed(error: *const i32) {
     tracing::warn!(target: "d3d12", result = format_args!("{code:#x}"), "a present with DLSS Frame Generation failed");
 }
 
-/// After the swap chain's Present `presenting` began: the frame's last
-/// marker and the next frame's first, and what the generation tells of the
-/// frames it presented and its status, the frames it is asked to generate
-/// raised later where it makes more than it said at first.
+/// After the swap chain's Present `presenting` began: the frame's present
+/// end ([`super::markers`]), and what the generation tells of the frames it
+/// presented and its status, the frames it is asked to generate raised
+/// later where it makes more than it said at first.
 pub(crate) fn present_ends(presenting: Option<&Presenting>) {
     let Some(&Presenting { frame }) = presenting else {
         return;
     };
-    let (Some(library), Some(generation)) = (library::library(), library::generation()) else {
+    let Some(generation) = library::generation() else {
         return;
     };
-    if let Some(token) = token(library, frame) {
-        mark(generation, abi::PRESENT_END, token);
-    }
-    let mut switched = SWITCHED.lock().unwrap_or_else(PoisonError::into_inner);
-    let next = frame.wrapping_add(1);
-    if let Some(following) = token(library, next) {
-        mark(generation, abi::SIMULATION_START, following);
-        switched.simulating = Some(next);
-    }
+    super::markers::present_ends(u64::from(frame));
+    let switched = SWITCHED.lock().unwrap_or_else(PoisonError::into_inner);
     if !switched.on {
         return;
     }
@@ -690,7 +675,10 @@ pub(crate) fn resizing() {
 /// Tells, over `frames` frames, the presents with generation on and off
 /// and the frames it presented for each, keeping the frames shown for each
 /// the title presented for Ravana's panels when generation made frames of
-/// its own; nothing while it does not run.
+/// its own; the frames given the game's camera and those whose camera was
+/// not read or not taken; the frames whose latency markers the game's
+/// frame loop set and those a present set, and the markers Streamline did
+/// not take; nothing while it does not run.
 #[expect(
     clippy::cast_precision_loss,
     reason = "counts of presents a few seconds long are exact in a float"
@@ -714,6 +702,8 @@ pub fn line(frames: u64) {
         (shown + off) as f64 / (on + off) as f64
     };
     PER_FRAME.store(per_frame.to_bits(), Ordering::Relaxed);
+    let [camera, unread, refused] = super::camera::counts_since();
+    let [by_game, by_present, not_taken] = super::markers::counts_since();
     let [copied, hudless, without] = super::hudless::counts_since();
     tracing::info!(
         target: "d3d12",
@@ -725,6 +715,12 @@ pub fn line(frames: u64) {
         interface_copies = copied,
         presents_with_copy = hudless,
         lone_presents_without = without,
+        game_camera = format_args!("{:.2}", per(camera)),
+        camera_unread = format_args!("{:.2}", per(unread)),
+        camera_refused = format_args!("{:.2}", per(refused)),
+        game_markers = format_args!("{:.2}", per(by_game)),
+        present_markers = format_args!("{:.2}", per(by_present)),
+        markers_refused = not_taken,
         "DLSS Frame Generation per frame"
     );
 }

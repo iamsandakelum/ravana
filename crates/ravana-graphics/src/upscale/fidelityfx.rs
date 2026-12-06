@@ -392,5 +392,6 @@ unsafe fn request_at(call: *const u64, upscaler: Made) -> Request {
         view,
         pre_exposure: unsafe { real(call, CALL_EXPOSURE) },
         frame_ms: unsafe { real(call, CALL_FRAME_MS) },
+        camera: super::camera::read(),
     }
 }
