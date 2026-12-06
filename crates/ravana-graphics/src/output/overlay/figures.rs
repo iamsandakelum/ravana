@@ -150,7 +150,7 @@ pub fn lists_second(applied: f64, applying: f64) {
     }
 }
 
-/// Takes where memory goes as told, `figures` as [`MEMORY_FIGURES`] lists
+/// Takes where memory goes as told, `figures` as `MEMORY_FIGURES` lists
 /// them, while the full panel or the extended figures show.
 pub fn memory_told(figures: &[u64; MEMORY_FIGURES]) {
     if super::figures_shown() {
