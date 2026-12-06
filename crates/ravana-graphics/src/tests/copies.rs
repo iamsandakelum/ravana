@@ -1183,6 +1183,19 @@ fn the_upload_pool_keeps_its_floor() {
     assert_eq!(trim_uploads(0), (4 << 20) + (64 << 10));
 }
 
+/// The pool of upload buffers keeps its 256 MiB while the PC is short of
+/// memory, as it does otherwise, since each buffer made again costs an
+/// allocation and a residency call; it keeps 16 MiB while short only with
+/// `RAVANA_UPLOAD_TRIM=1`.
+#[test]
+fn the_upload_pool_stays_while_short() {
+    use crate::memory::factory::pool_limit;
+    assert_eq!(pool_limit(false, false), 256 << 20);
+    assert_eq!(pool_limit(true, false), 256 << 20);
+    assert_eq!(pool_limit(false, true), 256 << 20);
+    assert_eq!(pool_limit(true, true), 16 << 20);
+}
+
 /// Spec 07 3.13's staging budget with values of our own: by the card's
 /// line, 96 MiB up to 6 GiB, 192 MiB to 12 GiB and when unknown, 256 MiB
 /// over 12 GiB and 384 MiB from 20 GiB, at most 128 MiB with limited host

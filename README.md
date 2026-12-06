@@ -728,6 +728,7 @@ Ravana works out from the light the visible surfaces send out.
 | `RAVANA_SCRATCH_POOL` | `0` | on | Command lists share their scratch memory through up to 128 MiB of spare chunks, given back when a list is reset. `0` lets each list keep its own, which takes more memory |
 | `RAVANA_SCRATCH_WB` | `0` | on | Scratch memory lies in write-back memory, written through the processor's cache. `0` uses the upload heap |
 | `RAVANA_UPLOAD_LOW` | `0` | on | Upload memory the game takes from its command allocators lies between 4 GiB and 128 GiB, where translated shaders read it by address: first in 512 MiB kept for it at start, then wherever that range has room, and past that higher up, said in the log, rather than failing the game. `0` lets it lie anywhere, and above 1 TiB it then reads as zeros. For diagnosis |
+| `RAVANA_UPLOAD_TRIM` | `1` | off | The pool of upload buffers Ravana sends textures and buffers through is trimmed to 16 MiB while the PC is short of memory, rather than keeping up to 256 MiB; each buffer made again then costs a kernel allocation and a residency call. For comparison |
 | `RAVANA_WAIT_RESIDENT` | `0` | on | New card memory is made resident, and its mapping waited for, before anything names it, which stops faults on fresh memory. `0` skips that, for diagnosis |
 
 **The game's memory**

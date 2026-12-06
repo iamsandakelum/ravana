@@ -736,9 +736,10 @@ fn tell(now: u64, short: bool) {
 /// line, idle copies in the PC's memory go too, to be made on the card at
 /// their next use, spec 07 3.14 step 7; and windows on title memory idle as long as
 /// the PC's free memory allows go, spec 01 3.18, and the exact copies'
-/// pool is trimmed, step 1, drained while the PC is short, as is the pool
-/// of upload buffers. A line told when any went, and where memory goes
-/// every five seconds.
+/// pool is trimmed, step 1, drained while the PC is short, and with
+/// `RAVANA_UPLOAD_TRIM=1` the pool of upload buffers trimmed to 16 MiB
+/// then. A line told when any went, and where memory goes every five
+/// seconds.
 pub fn sweep(host: &Host) {
     let now = now_ms();
     let last = LAST.load(Ordering::Relaxed);
@@ -812,7 +813,7 @@ pub fn sweep(host: &Host) {
         tracing::info!(target: "d3d12", count, kib = bytes >> 10, idle_ms = idle, windows, "idle windows on title memory let go");
     }
     crate::memory::exact::trim(host, short);
-    if short {
+    if short && crate::memory::factory::trims_when_short() {
         let floor = crate::memory::factory::POOL_SHORT;
         let freed = crate::memory::factory::trim_uploads(floor);
         if freed > 0 {
