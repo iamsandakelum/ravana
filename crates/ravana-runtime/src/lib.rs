@@ -39,6 +39,7 @@ mod structures;
 mod stubs;
 mod tables;
 mod upscaler;
+mod waits;
 mod watchdog;
 
 #[cfg(test)]
@@ -377,6 +378,7 @@ fn install_hooks(base: usize) -> Result<(), String> {
     releases::install(base, BUILD.get());
     streamed::install(base, BUILD.get());
     tables::install(base, BUILD.get());
+    waits::install(base, BUILD.get());
     Ok(())
 }
 
