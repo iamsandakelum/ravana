@@ -1,0 +1,150 @@
+//! The constant views of the tables a draw makes afresh, behind
+//! `RAVANA_CONSTANTS_ALIGNED=1`: the game's uploads of constant buffers ask
+//! its transient pool for blocks on 256 bytes, where the console needs 16
+//! (the runtime rewrites the six alignments before the game runs), and a
+//! table's constant view whose copy puts it on 256 bytes of the buffer
+//! shaders bind, with room there for the whole view, is bound where it
+//! lies, as a root constant view is: the draw reads the copy as the card
+//! leaves it, behind what earlier work wrote there, and nothing fills it
+//! into the list's scratch at submission or waits for flights to land
+//! before that fill. Any other is filled as before. A line a frame counts
+//! the views bound in place and those filled, by why, and the tables made
+//! afresh and found again.
+
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+use ravana_core::switches::{Flag, Rule};
+
+use super::buffers::{CONSTANT_ALIGNMENT, Held};
+
+/// Whether constants are on 256 bytes and bound in place:
+/// `RAVANA_CONSTANTS_ALIGNED`, only with 1.
+static CONSTANTS_ALIGNED: Flag = Flag::new("RAVANA_CONSTANTS_ALIGNED", Rule::OnlyIfOne);
+
+/// Where a table's constant view reads its constants.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Place {
+    /// Where the copy holds them, at this card address: bound in place.
+    InCopy(u64),
+    /// Filled into the list's scratch: the copy puts them off 256 bytes.
+    OffAlignment,
+    /// Filled: the copy's buffer ends before the view does.
+    NoRoom,
+    /// Filled: no copy holds them.
+    NoCopy,
+    /// Filled: constants are not bound in place.
+    Off,
+}
+
+/// What [`COUNTS`] counts, in order.
+#[derive(Debug, Clone, Copy)]
+enum Counted {
+    /// Views bound in place.
+    InPlace = 0,
+    /// Views filled, their copy putting them off 256 bytes.
+    OffAlignment = 1,
+    /// Views filled, their copy's buffer too short.
+    NoRoom = 2,
+    /// Views filled, no copy holding them.
+    NoCopy = 3,
+    /// Views filled with constants not bound in place.
+    Off = 4,
+    /// Tables made afresh.
+    TablesMade = 5,
+    /// Tables found again in the list.
+    TablesFound = 6,
+}
+
+/// How many kinds [`COUNTS`] counts.
+const COUNTED: usize = 7;
+
+/// What was counted since the meter last spoke.
+static COUNTS: [AtomicU64; COUNTED] = [const { AtomicU64::new(0) }; COUNTED];
+
+/// Whether the line was given to the meter.
+static SPEAKING: AtomicBool = AtomicBool::new(false);
+
+/// Counts one of `what`.
+fn tally(what: Counted) {
+    if !SPEAKING.swap(true, Ordering::Relaxed) {
+        crate::output::meter::add_speaker(speak);
+    }
+    COUNTS[what as usize].fetch_add(1, Ordering::Relaxed);
+}
+
+/// Whether constants are on 256 bytes and bound in place:
+/// `RAVANA_CONSTANTS_ALIGNED`.
+pub fn aligned() -> bool {
+    CONSTANTS_ALIGNED.on()
+}
+
+/// Where a table's constant view of `bytes` bytes, a multiple of 256, reads
+/// its constants when the copy holding its first byte holds it as `held`
+/// says: in place where constants are bound so, the copy puts them on 256
+/// bytes and its buffer holds the whole view from there; else filled, by
+/// why.
+pub fn place(held: Option<Held>, bytes: u64, aligned: bool) -> Place {
+    let Some(held) = held else {
+        return Place::NoCopy;
+    };
+    if !aligned {
+        Place::Off
+    } else if !held.gpu.is_multiple_of(CONSTANT_ALIGNMENT) {
+        Place::OffAlignment
+    } else if held.room < bytes {
+        Place::NoRoom
+    } else {
+        Place::InCopy(held.gpu)
+    }
+}
+
+/// Counts where a table's constant view read its constants.
+pub fn counted(place: Place) {
+    tally(match place {
+        Place::InCopy(_) => Counted::InPlace,
+        Place::OffAlignment => Counted::OffAlignment,
+        Place::NoRoom => Counted::NoRoom,
+        Place::NoCopy => Counted::NoCopy,
+        Place::Off => Counted::Off,
+    });
+}
+
+/// Counts a table made afresh when `made`, else one found again.
+pub fn table(made: bool) {
+    tally(if made {
+        Counted::TablesMade
+    } else {
+        Counted::TablesFound
+    });
+}
+
+/// Tells, a frame over the second's `frames`, where tables' constant views
+/// read their constants and how many tables were made afresh, when any
+/// were.
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "a second's counts are far below 2^52"
+)]
+fn speak(frames: u64, _long: bool) {
+    let counts: [u64; COUNTED] = std::array::from_fn(|at| COUNTS[at].swap(0, Ordering::Relaxed));
+    if counts.iter().all(|&amount| amount == 0) {
+        return;
+    }
+    let frames = frames.max(1) as f64;
+    let per = |what: Counted| format!("{:.1}", counts[what as usize] as f64 / frames);
+    tracing::info!(
+        target: "host",
+        in_place = %per(Counted::InPlace),
+        off_256 = %per(Counted::OffAlignment),
+        no_room = %per(Counted::NoRoom),
+        no_copy = %per(Counted::NoCopy),
+        not_asked = %per(Counted::Off),
+        tables_made = %per(Counted::TablesMade),
+        tables_found = %per(Counted::TablesFound),
+        aligned = aligned(),
+        "tables' constant views per frame (RAVANA_CONSTANTS_ALIGNED)"
+    );
+}
+
+#[cfg(test)]
+mod tests;

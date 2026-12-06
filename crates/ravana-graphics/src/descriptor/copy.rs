@@ -1,11 +1,23 @@
 //! Descriptor copies: the records' bytes are copied, slot by slot, only
 //! where they differ (`RAVANA_SAME_RECORDS`, on unless 0), so copying a
 //! record onto itself writes nothing; then the card side of the
-//! destination follows. A copy of many ranges pours the source ranges in
-//! order into the destination ranges in order, in plain copies split at
-//! every range's end; a null range on either side is passed over.
+//! destination follows, made at once on the copying thread, or with
+//! `RAVANA_COPIES_TO_ROUNDS=1` left to the round before the next
+//! submission and to the draws that read the slots, as the title's own
+//! byte copies into its placed heaps are: the title's render threads copy
+//! a descriptor for every draw, and made at once each copy waited on the
+//! slots' gates and the heap state's lock behind Ravana's list threads and
+//! round helpers. A copy of many ranges pours the source ranges in order
+//! into the destination ranges in order, in plain copies split at every
+//! range's end; a null range on either side is passed over. A line a
+//! second tells the copies a frame, their slots, the microseconds the
+//! copying threads spent in them and the slots rounds made from copies
+//! into heaps in Ravana's own memory.
 
+use std::cell::Cell;
 use std::ffi::c_void;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::Instant;
 
 use ravana_core::switches::{Flag, Rule};
 
@@ -14,6 +26,99 @@ use super::{heap, increment};
 /// Whether only the slots that differ are written: `RAVANA_SAME_RECORDS`,
 /// on unless 0.
 static SAME_RECORDS: Flag = Flag::new("RAVANA_SAME_RECORDS", Rule::OnUnlessZero);
+
+/// Whether copies leave the card side to the rounds and the draws:
+/// `RAVANA_COPIES_TO_ROUNDS`, only with 1.
+static TO_ROUNDS: Flag = Flag::new("RAVANA_COPIES_TO_ROUNDS", Rule::OnlyIfOne);
+
+#[cfg(test)]
+thread_local! {
+    /// Whether a test on this thread leaves copies to the rounds whatever
+    /// the switch says.
+    pub(crate) static TESTED: Cell<bool> = const { Cell::new(false) };
+}
+
+thread_local! {
+    /// This thread's copies, their slots and the nanoseconds spent in
+    /// them, not yet added to [`COUNTS`].
+    static HELD: Cell<[u64; 3]> = const { Cell::new([0; 3]) };
+}
+
+/// The copies a thread holds before adding them to [`COUNTS`], so the
+/// copying threads do not all write the counts' line at every copy.
+const HELD_COPIES: u64 = 64;
+
+/// Copies, their slots and the nanoseconds spent in them since the meter
+/// last spoke.
+static COUNTS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// Whether the copies' line was given to the meter.
+static SPEAKING: AtomicBool = AtomicBool::new(false);
+
+/// Whether copies leave the card side to the rounds and the draws:
+/// `RAVANA_COPIES_TO_ROUNDS`, or a test on this thread that turned it on.
+pub fn to_rounds() -> bool {
+    #[cfg(test)]
+    if TESTED.get() {
+        return true;
+    }
+    TO_ROUNDS.on()
+}
+
+/// Counts a copy of `slots` slots begun at `began` among this thread's,
+/// adding them to [`COUNTS`] every 64 copies, the line given to the meter
+/// with the first.
+fn counted(slots: u32, began: Instant) {
+    let nanos = u64::try_from(began.elapsed().as_nanos()).unwrap_or(u64::MAX);
+    HELD.with(|held| {
+        let [copies, total, spent] = held.get();
+        let now = [
+            copies + 1,
+            total.saturating_add(u64::from(slots)),
+            spent.saturating_add(nanos),
+        ];
+        if now[0] < HELD_COPIES {
+            held.set(now);
+            return;
+        }
+        held.set([0; 3]);
+        if !SPEAKING.load(Ordering::Relaxed) && !SPEAKING.swap(true, Ordering::Relaxed) {
+            crate::output::meter::add_speaker(speak);
+        }
+        for (count, amount) in COUNTS.iter().zip(now) {
+            count.fetch_add(amount, Ordering::Relaxed);
+        }
+    });
+}
+
+/// Tells, a frame over the second's `frames`, the descriptor copies the
+/// title made, their slots, the microseconds its threads spent in them
+/// together, the slots rounds made from copies into heaps in Ravana's own
+/// memory and whether copies are left to the rounds, when any copy was
+/// counted.
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "a second's copies, slots and nanoseconds are far below 2^52"
+)]
+fn speak(frames: u64, _long: bool) {
+    let [copies, slots, nanos] = COUNTS
+        .each_ref()
+        .map(|count| count.swap(0, Ordering::Relaxed));
+    let made = heap::take_copied_made();
+    if copies == 0 && made == 0 {
+        return;
+    }
+    let frames = frames.max(1) as f64;
+    tracing::info!(
+        target: "d3d12",
+        copies = format_args!("{:.0}", copies as f64 / frames),
+        slots = format_args!("{:.0}", slots as f64 / frames),
+        copying_us = format_args!("{:.1}", nanos as f64 / 1_000.0 / frames),
+        made_by_rounds = format_args!("{:.1}", made as f64 / frames),
+        to_rounds = to_rounds(),
+        "descriptor copies a frame (RAVANA_COPIES_TO_ROUNDS)"
+    );
+}
 
 /// Copies `count` slots of `step` bytes from `source` to `destination`,
 /// writing only those that differ unless the ranges overlap or
@@ -46,7 +151,9 @@ unsafe fn put(destination: usize, source: usize, count: usize, step: usize) {
 
 /// `CopyDescriptorsSimple(count, destination, source, kind)`, device slot
 /// 0xc0: nothing for a kind there are no heaps of; the bytes copied when
-/// both handles are given; the destination's card side follows.
+/// both handles are given; the destination's card side follows, made at
+/// once, or left to the rounds and the draws with
+/// `RAVANA_COPIES_TO_ROUNDS=1`; the copy counted for the copies' line.
 ///
 /// # Safety
 ///
@@ -62,12 +169,18 @@ pub unsafe extern "system" fn simple(
     if step == 0 || count == 0 {
         return;
     }
+    let began = Instant::now();
     if destination != 0 && source != 0 {
         let slots = usize::try_from(count).unwrap_or(0);
         let bytes = usize::try_from(step).unwrap_or(0);
         unsafe { put(destination, source, slots, bytes) };
     }
-    heap::follow_range(destination, count, step);
+    if to_rounds() {
+        heap::copied_range(destination, count, step);
+    } else {
+        heap::follow_range(destination, count, step);
+    }
+    counted(count, began);
 }
 
 /// The ranges `count` starts at `starts` give, each `sizes`' count of

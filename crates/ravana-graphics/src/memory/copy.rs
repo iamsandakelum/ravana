@@ -610,6 +610,62 @@ pub fn read_gap(source: usize, out: &mut [u8]) -> Option<usize> {
     gap.or(plain_gap(source + done, &mut out[done..]).map(|at| done + at))
 }
 
+/// The bytes of a pool page that a page mapping shows whole.
+const POOL_PAGE: usize = 1 << 16;
+
+/// The pool memory `at` will show once the page mapping not made yet over
+/// it is made, and the bytes from `at` to the end of its 64 KiB page:
+/// none when none waits, or the pool memory is not there either.
+fn ahead_of(at: usize) -> Option<(usize, usize)> {
+    let pool = crate::queue::pages::pending_source(at as u64)?;
+    let pool = usize::try_from(pool).ok()?;
+    let left = POOL_PAGE - at % POOL_PAGE;
+    whole_there(pool, left).then_some((pool, left))
+}
+
+/// Whether every byte of title memory `[source, source + length)` is there,
+/// as [`whole_there`] says, or for the 64 KiB pages with no view at their
+/// address yet, will be shown from pool memory that is there by a page
+/// mapping not made yet: the pages the game's streaming wrote by number,
+/// whose mapping waits behind its queue's place.
+pub fn whole_there_ahead(source: usize, length: usize) -> bool {
+    let end = source.saturating_add(length);
+    let mut at = source;
+    while at < end {
+        let left = (POOL_PAGE - at % POOL_PAGE).min(end - at);
+        if !whole_there(at, left) && ahead_of(at).is_none() {
+            return false;
+        }
+        at += left;
+    }
+    true
+}
+
+/// Reads title memory at `source` into `out` as [`read_gap`] does, a 64 KiB
+/// page with no view at its address yet read from the pool memory a page
+/// mapping not made yet will show there; the offset in `out` of the first
+/// byte it could read neither way, none when it read every one.
+pub fn read_gap_ahead(source: usize, out: &mut [u8]) -> Option<usize> {
+    let gap = read_gap(source, out)?;
+    let first = source + gap;
+    let mut done = (first - first % POOL_PAGE).saturating_sub(source);
+    while done < out.len() {
+        let at = source + done;
+        let left = (POOL_PAGE - at % POOL_PAGE).min(out.len() - done);
+        let part = &mut out[done..done + left];
+        if let Some(missing) = read_gap(at, part) {
+            let Some((pool, _)) = ahead_of(at) else {
+                return Some(done + missing);
+            };
+            if let Some(short) = read_gap(pool, part) {
+                return Some(done + short);
+            }
+        }
+        done += left;
+    }
+    None
+}
+
 /// Whether the game has mapped every byte of title memory `[source,
 /// source + length)`, asked without reading it: what book views show is
 /// mapped, and the rest is asked of Windows, lazily mapped views made real
@@ -760,6 +816,7 @@ pub fn copy_title(to: u64, from: u64, length: u64) -> bool {
         return false;
     };
     super::taken::note_read(super::taken::Reader::TitleCopy, from as u64, length);
+    super::owned::note_read(super::taken::Reader::TitleCopy, from as u64, length);
     let mut held = vec![0_u8; bytes];
     if !read_whole(from, &mut held) {
         left_out(
@@ -1804,22 +1861,47 @@ impl Copy {
     /// title memory, spec 01 3.9: the bytes taken. Ranges shaders of
     /// submissions not done yet may be writing are left alone, and only the
     /// gaps between them brought up; a submission declares its own after its
-    /// refreshes, so these are the flights' alone. Nothing for the fed
-    /// heap, which the title's statements feed.
+    /// refreshes, so these are the flights' alone. Ranges a buffer taken as
+    /// the card's holds, its copy made, are left alone too, as their title
+    /// memory has none of the card's writes and the submission copies them
+    /// in from the take's copy. Nothing for the fed heap, which the title's
+    /// statements feed.
     pub fn refresh(&self, address: u64, length: u64) -> u64 {
-        self.refresh_with(address, length, false)
+        self.refresh_with(address, length, false, None)
     }
 
     /// [`Copy::refresh`] for a span whose flush has just looked whether the
     /// write log knows nothing new there and found it does not, so the look
     /// is not made again.
     pub fn refresh_checked(&self, address: u64, length: u64) -> u64 {
-        self.refresh_with(address, length, true)
+        self.refresh_with(address, length, true, None)
+    }
+
+    /// [`Copy::refresh`] of a pending span whose lists read only `reads`,
+    /// sorted and apart, the look whether the log knows nothing new left
+    /// out when `checked`: where final ranges meet the span, the parts
+    /// outside them are asked about and taken only where `reads` holds
+    /// them, the rest left as it is, as no list reads it.
+    pub fn refresh_reading(
+        &self,
+        address: u64,
+        length: u64,
+        checked: bool,
+        reads: &[(u64, u64)],
+    ) -> u64 {
+        self.refresh_with(address, length, checked, Some(reads))
     }
 
     /// [`Copy::refresh`], the look whether the log knows nothing new left
-    /// out when `checked`.
-    fn refresh_with(&self, address: u64, length: u64, checked: bool) -> u64 {
+    /// out when `checked`, the parts outside final ranges taken only where
+    /// `reads` holds them when given.
+    fn refresh_with(
+        &self,
+        address: u64,
+        length: u64,
+        checked: bool,
+        reads: Option<&[(u64, u64)]>,
+    ) -> u64 {
         if self.fed {
             return 0;
         }
@@ -1828,15 +1910,22 @@ impl Copy {
         if from >= to {
             return 0;
         }
-        let taken = self.refresh_between(from, to, checked);
+        let taken = self.refresh_between(from, to, checked, reads);
         super::census::count(self.class, super::census::Work::Refreshes, 1);
         super::census::count(self.class, super::census::Work::RefreshBytes, taken);
         taken
     }
 
     /// [`Copy::refresh_with`] over `[from, to)`, a range of the copy: the
-    /// gaps between the ranges flights may be writing brought up.
-    fn refresh_between(&self, from: u64, to: u64, checked: bool) -> u64 {
+    /// gaps between the ranges flights may be writing and those takes
+    /// hold brought up, with `reads` when given.
+    fn refresh_between(
+        &self,
+        from: u64,
+        to: u64,
+        checked: bool,
+        reads: Option<&[(u64, u64)]>,
+    ) -> u64 {
         let mut busy: Vec<(u64, u64)> = self
             .pending
             .lock()
@@ -1845,20 +1934,26 @@ impl Copy {
             .map(|writes| (self.start + writes.range.0, self.start + writes.range.1))
             .filter(|&(low, high)| low < to && from < high)
             .collect();
+        busy.extend(
+            super::taken::copies_meeting(from, to - from)
+                .into_iter()
+                .map(|(start, length, _)| (start, start + length))
+                .filter(|&(low, high)| low < to && from < high),
+        );
         if busy.is_empty() {
-            return self.refresh_free(from, to, checked);
+            return self.refresh_free(from, to, checked, reads);
         }
         busy.sort_unstable();
         let mut at = from;
         let mut taken = 0;
         for (low, high) in busy {
             if low > at {
-                taken += self.refresh_free(at, low, false);
+                taken += self.refresh_free(at, low, false, reads);
             }
             at = at.max(high);
         }
         if at < to {
-            taken += self.refresh_free(at, to, false);
+            taken += self.refresh_free(at, to, false, reads);
         }
         taken
     }
@@ -1871,7 +1966,9 @@ impl Copy {
     /// written there, looked at unless `checked`; otherwise the log is
     /// asked what was written and only stale runs are taken; memory it
     /// cannot answer for is marked not watched, for good, and taken whole.
-    fn refresh_free(&self, from: u64, to: u64, checked: bool) -> u64 {
+    /// Given `reads`, the parts outside the final ranges met are brought up
+    /// only where `reads` holds them, `super::finals::read_parts`.
+    fn refresh_free(&self, from: u64, to: u64, checked: bool, reads: Option<&[(u64, u64)]>) -> u64 {
         let (Ok(low), Ok(high)) = (usize::try_from(from), usize::try_from(to)) else {
             return self.refresh_plain(from, to, checked);
         };
@@ -1882,6 +1979,10 @@ impl Copy {
         });
         let Some((plain, taken)) = finals else {
             return self.refresh_plain(from, to, checked);
+        };
+        let plain = match reads {
+            Some(reads) => super::finals::read_parts_counted(&plain, reads),
+            None => plain,
         };
         taken
             + plain

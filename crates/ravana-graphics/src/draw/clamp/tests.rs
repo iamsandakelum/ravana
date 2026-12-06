@@ -4,8 +4,10 @@
 //! recording, and a scratch kept, grown and moved back to common; an
 //! execution that reads the scratch alone, the count the clamp wrote there
 //! bounded by the most records; the trail a clamp tells what it let run
-//! in; and, on a card that runs wide dispatches, an indirect dispatch of
-//! 100,000 groups run whole, as asked and through the clamp.
+//! in; on a card that runs wide dispatches, an indirect dispatch of
+//! 100,000 groups run whole, as asked and through the clamp; records a
+//! dispatch wrote run where they lie, as made, after one barrier; and
+//! which kinds the switch runs as made.
 
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter1, IDXGIFactory4,
@@ -14,12 +16,12 @@ use windows::Win32::Graphics::Dxgi::{
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_COMMAND_SIGNATURE_DESC, D3D12_COMPUTE_PIPELINE_STATE_DESC, D3D12_INDIRECT_ARGUMENT_DESC,
     D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH, D3D12_SHADER_BYTECODE, ID3D12CommandSignature,
-    ID3D12PipelineState, ID3D12RootSignature,
+    ID3D12PipelineState, ID3D12Resource, ID3D12RootSignature,
 };
 
-use super::{Clamp, ListIndirect, Records, count_place, record, widest};
+use super::{Clamp, ListIndirect, Records, count_place, made_by, record, widest};
 use crate::draw::batch::PLACE_BYTES;
-use crate::draw::indirect::{DISPATCH, DRAW, INDEXED};
+use crate::draw::indirect::{DISPATCH, DRAW, INDEXED, MESH};
 use crate::draw::scratch::Scratch;
 use crate::host::Host;
 use crate::list::host::HostList;
@@ -516,5 +518,109 @@ fn keeps_a_pass_open_past_dispatches_until_a_wait() {
         assert_eq!(place(&mut indirect, 64, DRAW), Some(0));
         assert_eq!(place(&mut indirect, 80, DISPATCH), Some(PLACE_BYTES.into()));
         indirect.close(list.list());
+    }
+}
+
+/// Writes a dispatch record of two groups at the start of its buffer.
+const WRITER: &str = r#"
+RWByteAddressBuffer records : register(u0);
+[RootSignature("UAV(u0)")]
+[numthreads(1, 1, 1)]
+void main() { records.Store3(0, uint3(2, 1, 1)); }
+"#;
+
+/// Records run as made, on each host that takes enhanced barriers, from a
+/// buffer in the card's memory as the title's copies lie and from one the
+/// processor reads too: a record a dispatch wrote is executed where it lies
+/// after one barrier and runs its two groups; a second execution before
+/// anything may write again takes no barrier of its own, and one after a
+/// dispatch and a wait, and one after a write of the title's, take one
+/// again; four executions run eight groups, and the record the processor
+/// reads holds what the dispatch wrote.
+#[test]
+fn runs_records_as_made() {
+    let mut ran_on = Vec::new();
+    for (index, (host, _)) in hosts().into_iter().enumerate() {
+        if !crate::list::barrier::takes_enhanced(host.device()) {
+            continue;
+        }
+        let (writer_root, writer) = program(&host, WRITER);
+        let (root, pipeline) = counter(&host);
+        let signature = dispatches(&host, 12);
+        for kind in [Kind::Unordered, Kind::Shared] {
+            let zeros: &[u32] = if kind == Kind::Unordered {
+                &[]
+            } else {
+                &[0, 0, 0]
+            };
+            let records = buffer(&host, kind, 256, 0, zeros);
+            let tally = buffer(&host, Kind::Shared, 256, 0, &[0]);
+            let mut list = HostList::make(&host).unwrap();
+            let mut indirect = ListIndirect::default();
+            let write = |list: &HostList| {
+                unsafe { list.list().SetComputeRootSignature(&writer_root) };
+                unsafe { list.list().SetPipelineState(&writer) };
+                unsafe {
+                    list.list()
+                        .SetComputeRootUnorderedAccessView(0, records.gpu);
+                }
+                unsafe { list.list().Dispatch(1, 1, 1) };
+            };
+            let execute = |list: &HostList| {
+                unsafe { list.list().SetComputeRootSignature(&root) };
+                unsafe { list.list().SetPipelineState(&pipeline) };
+                unsafe { list.list().SetComputeRootUnorderedAccessView(0, tally.gpu) };
+                let none = None::<&ID3D12Resource>;
+                unsafe {
+                    list.list()
+                        .ExecuteIndirect(&signature, 1, &records.resource, 0, none, 0);
+                }
+            };
+            write(&list);
+            indirect.dispatched();
+            let mut barriers = vec![indirect.made(&host, list.list(), (DISPATCH, 0))];
+            execute(&list);
+            barriers.push(indirect.made(&host, list.list(), (DISPATCH, 0)));
+            execute(&list);
+            write(&list);
+            indirect.dispatched();
+            indirect.waited();
+            barriers.push(indirect.made(&host, list.list(), (DISPATCH, 0)));
+            execute(&list);
+            barriers.push(indirect.made(&host, list.list(), (DISPATCH, 1)));
+            execute(&list);
+            ran(&host, &mut list);
+            let record = if records.cpu == 0 {
+                vec![2, 1, 1]
+            } else {
+                words(&records, 3)
+            };
+            ran_on.push((index, kind, barriers, record, words(&tally, 1)));
+        }
+    }
+    for (index, kind, barriers, record, tally) in &ran_on {
+        assert_eq!(
+            (barriers.as_slice(), record.as_slice(), tally.as_slice()),
+            (
+                [Some(true), Some(false), Some(true), Some(true)].as_slice(),
+                [2, 1, 1].as_slice(),
+                [8].as_slice()
+            ),
+            "host {index}, {kind:?}: {ran_on:?}"
+        );
+    }
+}
+
+/// `RAVANA_CLAMP_MADE` runs every kind as made unset or with 1, only
+/// dispatches with `dispatches`, and none with `0` or any other text.
+#[test]
+fn reads_which_kinds_run_as_made() {
+    let kinds = [DRAW, INDEXED, DISPATCH, MESH];
+    let made = |switch: Option<&str>| kinds.map(|kind| made_by(switch, kind));
+    assert_eq!(made(Some("1")), [true; 4]);
+    assert_eq!(made(None), [true; 4]);
+    assert_eq!(made(Some("dispatches")), [false, false, true, false]);
+    for switch in [Some("0"), Some(""), Some("2"), Some("Dispatches")] {
+        assert_eq!(made(switch), [false; 4], "{switch:?}");
     }
 }

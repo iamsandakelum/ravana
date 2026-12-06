@@ -665,6 +665,12 @@ pub fn sweep_due() -> bool {
     now_ms() >= LAST.load(Ordering::Relaxed).saturating_add(EVERY_MS)
 }
 
+/// The line copies are kept under on the card for its `budget` bytes, as
+/// the sweep reads it: [`line()`] with `RAVANA_TEXTURE_ROOM_PERCENT`.
+pub fn card_line(budget: u64) -> u64 {
+    line(budget, ROOM_PERCENT.get())
+}
+
 /// The line copies are kept under for `budget` bytes: with
 /// `RAVANA_TEXTURE_ROOM_PERCENT` that share of it, 50 to 97; otherwise the
 /// budget less the larger of 768 MiB and a twentieth, never under nine
@@ -725,7 +731,7 @@ fn read_figures(
         let line = if memory.budget == 0 {
             0
         } else {
-            line(memory.budget, ROOM_PERCENT.get())
+            card_line(memory.budget)
         };
         (
             (memory.used, line),
@@ -812,6 +818,10 @@ pub fn sweep(host: &Host) {
     let memory = host.adapter().and_then(crate::video::video_memory);
     let status = ravana_sys::memory::status().ok();
     let short = read_figures(memory, status);
+    if let Some(memory) = memory.filter(|memory| memory.budget != 0) {
+        let line = card_line(memory.budget);
+        super::detail::look(host, (memory.used, memory.budget, line), now);
+    }
     let frame = crate::queue::presents();
     let times = idle_times();
     let (idle, cap) = memory.map_or((times.unknown, None), |memory| {

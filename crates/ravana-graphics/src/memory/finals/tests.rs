@@ -2,7 +2,10 @@
 //! in place of those they overlap, ended by range, by origin and by
 //! Ravana's own writes, and taken by a copy once a generation.
 
-use super::{Class, Ended, Held, end, end_origin, in_class, make, refresh, touches, written};
+use super::{
+    Class, Ended, Held, end, end_origin, finals, in_class, make, overlapping, read_parts, refresh,
+    renew, touches, written,
+};
 
 /// The first address these tests use.
 const BASE: usize = 0x7E_0000_0000;
@@ -208,4 +211,83 @@ fn final_ranges_found_changed_end() {
     assert!(COUNTS[CHANGED].load(Ordering::Relaxed) > changed);
     assert!(!in_class(class, other));
     let _ = unsafe { ravana_sys::vm::free(memory, 0, 0x8000) };
+}
+
+/// A write the title's calls tell over final ranges gives those of its
+/// class a new generation, in place and with their bounds, so a copy takes
+/// their bytes again; a range of another class keeps its own, and a write
+/// over nothing final gives none.
+#[test]
+fn renewed_ranges_are_taken_again() {
+    let streamed = make(
+        Class::Streamed,
+        (0xD7_0000_0000, 0xD7_0000_1000),
+        0xD7_0000_0000,
+    );
+    let combined = make(
+        Class::WriteCombined,
+        (0xD7_0000_2000, 0xD7_0000_3000),
+        0xD7_0000_2000,
+    );
+    assert_eq!(renew(Class::Streamed, 0xD7_0000_0800, 0xD7_0000_2800), 1);
+    let generation = |at: usize| {
+        overlapping(&finals(), at, at + 1)
+            .first()
+            .map(|last| (last.start, last.end, last.generation))
+    };
+    let (start, stop, renewed) = generation(0xD7_0000_0000).unwrap();
+    assert_eq!((start, stop), (0xD7_0000_0000, 0xD7_0000_1000));
+    assert_ne!(renewed, streamed);
+    assert_eq!(generation(0xD7_0000_2000).unwrap().2, combined);
+    assert_eq!(renew(Class::Streamed, 0xD7_0000_5000, 0xD7_0000_6000), 0);
+    end(0xD7_0000_0000, 0xD7_0000_3000, Ended::Released);
+}
+
+/// The parts outside final ranges a refresh brings up with the ranges its
+/// lists read: only where a read holds them, a read over two parts cut to
+/// each, one touching a part's end taking nothing of it, and none where no
+/// read meets a part.
+#[test]
+fn reads_cut_the_parts_between_final_ranges() {
+    let parts = [(0x1000, 0x2000), (0x3000, 0x5000), (0x8000, 0x9000)];
+    let reads = [
+        (0x0800, 0x1100),
+        (0x1F00, 0x3400),
+        (0x5000, 0x6000),
+        (0x8800, 0x8900),
+    ];
+    assert_eq!(
+        read_parts(&parts, &reads),
+        [
+            (0x1000, 0x1100),
+            (0x1F00, 0x2000),
+            (0x3000, 0x3400),
+            (0x8800, 0x8900)
+        ]
+    );
+    assert_eq!(read_parts(&parts, &[(0x6000, 0x7000)]), []);
+    assert_eq!(read_parts(&parts, &[]), []);
+    assert_eq!(read_parts(&[], &reads), []);
+}
+
+/// A copy's refresh forgets what it holds of ranges no longer final that
+/// start inside the range it brings up, and keeps what it holds of the
+/// ranges still final there and of every range outside.
+#[test]
+fn refreshes_forget_what_ended_inside_them() {
+    let class = Class::WriteCombined;
+    let base = BASE + 0x20_0000;
+    make(class, (base, base + 0x100), base);
+    make(class, (base + 0x200, base + 0x300), base + 0x200);
+    make(class, (base + 0x400, base + 0x500), base + 0x400);
+    let held = Held::new();
+    let nothing = |_: usize, _: usize| 0;
+    assert!(refresh(&held, (base, base + 0x500), nothing).is_some());
+    assert_eq!(held.lock().len(), 3);
+    end(base, base + 0x100, Ended::Released);
+    end(base + 0x400, base + 0x500, Ended::Released);
+    assert!(refresh(&held, (base, base + 0x300), nothing).is_some());
+    let starts: Vec<usize> = held.lock().keys().copied().collect();
+    assert_eq!(starts, [base + 0x200, base + 0x400]);
+    end(base + 0x200, base + 0x300, Ended::Released);
 }

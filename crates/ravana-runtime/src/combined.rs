@@ -100,7 +100,7 @@ fn word(address: usize) -> u16 {
 }
 
 /// The game's buffer at `buffer` as `layout` places what it holds.
-fn buffer_at(layout: &BufferLayout, buffer: usize) -> Buffer {
+pub(crate) fn buffer_at(layout: &BufferLayout, buffer: usize) -> Buffer {
     let count = usize::try_from(dword(buffer + layout.count_at)).unwrap_or(0);
     let stride = usize::from(word(buffer + layout.stride_at) & 0xFFF);
     Buffer {
@@ -267,10 +267,13 @@ extern "system" fn object_ring_making(
 /// In place of the unlock: the end of the window told to read-back
 /// objects, taken buffers and buffer objects in turn with the lock as it
 /// stands, and to final ranges when it is on none of theirs, then the
-/// function.
+/// function, the lock's mode left meanwhile for the Unmap it makes
+/// (`ravana_graphics::resource::locks`).
 extern "system" fn unlocking(lock: usize) -> u64 {
+    let mut mode = None;
     if let Some((table, _)) = TABLE.get() {
         let held = lock_at(&table.layout, lock);
+        mode = Some(held.mode);
         if !readbacks::unlocking(&held)
             && !taken::unlocking(&held)
             && !uploaded::unlocking(&held)
@@ -279,7 +282,10 @@ extern "system" fn unlocking(lock: usize) -> u64 {
             finals::unlocking(held);
         }
     }
-    call1(UNLOCK, lock)
+    ravana_graphics::resource::locks::unlocking(mode);
+    let answer = call1(UNLOCK, lock);
+    ravana_graphics::resource::locks::unlocking(None);
+    answer
 }
 
 /// In place of the release of a buffer's memory: the memory told to

@@ -18,10 +18,16 @@
 //! card too. A submission is refused, and waits as before, when a texture
 //! upload or a snapshot reaches what the flights write or what a copy on
 //! the card writes, or the plan or the copies holding the bytes say no.
-//! With `RAVANA_CARD_STEP_EACH=1`, and its read waits left to its lists,
-//! a submission the plan would refuse whole has its steps taken group by
-//! group of those that clash, a group that cannot go staying with the
-//! processor, its lists waiting for the flights that stop it.
+//! A fill or a title copy that reads a buffer taken as the card's or the
+//! alias pool while the pool is the card's, or a title copy that writes
+//! either, is taken on the card whatever the flights write, reading or
+//! writing the card's copy there, as title memory there holds none of what
+//! the card wrote and the card reads none of what the processor writes
+//! there.
+//! With `RAVANA_CARD_STEP_EACH`, on unless 0, and its read waits left to
+//! its lists, a submission the plan would refuse whole has its steps taken
+//! group by group of those that clash, a group that cannot go staying with
+//! the processor, its lists waiting for the flights that stop it.
 
 mod plan;
 
@@ -52,13 +58,17 @@ static CARD_STEPS: Number = Number::new("RAVANA_CARD_STEPS");
 
 /// Whether a submission the plan would refuse whole has its steps taken
 /// group by group, where its read waits are left to its lists:
-/// `RAVANA_CARD_STEP_EACH`, only when 1.
-static EACH: Flag = Flag::new("RAVANA_CARD_STEP_EACH", Rule::OnlyIfOne);
+/// `RAVANA_CARD_STEP_EACH`, on unless 0.
+static EACH: Flag = Flag::new("RAVANA_CARD_STEP_EACH", Rule::OnUnlessZero);
 
 /// Whether a title copy at its place in a list is in the way only of steps
 /// on the card standing behind it, and fills behind it that read only what
-/// it writes read its source: `RAVANA_CARD_STEPS_ORDERED`, only when 1.
-static ORDERED: Flag = Flag::new("RAVANA_CARD_STEPS_ORDERED", Rule::OnlyIfOne);
+/// it writes read its source: `RAVANA_CARD_STEPS_ORDERED`, on unless 0.
+static ORDERED: Flag = Flag::new("RAVANA_CARD_STEPS_ORDERED", Rule::OnUnlessZero);
+
+/// Whether table fills are planned by the bytes the title's views read:
+/// `RAVANA_FILL_TRUE_SIZE`, only with 1, until a run has shown it.
+static TRUE_SIZE: Flag = Flag::new("RAVANA_FILL_TRUE_SIZE", Rule::OnlyIfOne);
 
 /// Refusals for a title copy at its place in the way so far.
 static CLASHES: AtomicU64 = AtomicU64::new(0);
@@ -121,6 +131,10 @@ thread_local! {
     /// A test's word, for its own thread alone, on copies at their place in
     /// order: none as `RAVANA_CARD_STEPS_ORDERED` says.
     static ORDERED_FORCED: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+
+    /// A test's word, for its own thread alone, on planning fills by the
+    /// bytes their views read: none as `RAVANA_FILL_TRUE_SIZE` says.
+    static TRUE_SIZE_FORCED: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 
     /// What the calling test's last submission done on the card made: its
     /// buffer, and each slot pointed there with its offset and bytes.
@@ -276,14 +290,17 @@ enum To {
     Slots,
 }
 
-/// A step done on the card: what it is, its bytes, its level, its place
-/// in the buffer and where it puts the bytes.
+/// A step done on the card: what it is, its bytes, the room its place
+/// takes, its level, its place in the buffer and where it puts the bytes.
 #[derive(Debug)]
 struct Op {
     /// The step.
     seen: Seen,
     /// The bytes.
     length: u64,
+    /// The bytes its place takes in the buffer: a fill's whole piece, whose
+    /// slots' views reach past the bytes the title's views read.
+    room: u64,
     /// Its level.
     level: u32,
     /// Its place among the buffer's places.
@@ -557,9 +574,62 @@ pub fn take(
     }
 }
 
+/// Where the buffer's bytes end with the room each of `ops` takes from its
+/// place among `places`, past `end`, the end of the bytes copied in.
+fn room_end(ops: &[Op], places: &[Place], end: u64) -> u64 {
+    ops.iter()
+        .filter_map(|op| places.get(op.place).map(|place| place.at + op.room))
+        .fold(end, u64::max)
+}
+
+/// The bytes the step `seen` of `sides` takes in a buffer: a fill's whole
+/// piece; 0 for any other step, which takes its bytes alone.
+fn room_of(sides: &[Side], seen: Seen) -> u64 {
+    sides
+        .get(seen.side)
+        .and_then(|side| side.host.steps().get(seen.step))
+        .map_or(0, |step| match step {
+            Step::Fill { length, .. } => *length,
+            _ => 0,
+        })
+}
+
+/// Whether table fills are planned by the bytes the title's views read,
+/// with `RAVANA_FILL_TRUE_SIZE=1`: a piece's bytes past those, there for
+/// the PC's 256, are left out of what the plan reads and of the copy into
+/// the steps' buffer, so a fill behind a title copy at its place that
+/// writes all the title's view reads goes to the card from the copy's
+/// source.
+pub fn true_size() -> bool {
+    #[cfg(test)]
+    if let Some(forced) = TRUE_SIZE_FORCED.get() {
+        return forced;
+    }
+    TRUE_SIZE.on()
+}
+
+/// Makes this thread's tests plan fills by the bytes their views read or
+/// not as `forced` says; none to follow the switch again.
+#[cfg(test)]
+pub fn force_true_size(forced: Option<bool>) {
+    TRUE_SIZE_FORCED.set(forced);
+}
+
+/// Whether title memory `[from, to)` holds bytes only the card has: a
+/// buffer taken as the card's holds some of it, or it lies in the alias
+/// pool while the pool is the card's; title memory there has none of the
+/// card's writes.
+pub fn card_only(from: u64, to: u64) -> bool {
+    let length = to.saturating_sub(from);
+    crate::memory::taken::meets(from, length)
+        || (crate::memory::owned::wanted() && crate::memory::owned::in_pool(from, length))
+}
+
 /// The steps of `sides`, run in `order`, as items the plan chooses from,
 /// each with which step it is, `writers` what flights write: a title copy
-/// done at its place in a list is never one they stop.
+/// done at its place in a list is never one they stop, and a step that
+/// reads or writes bytes only the card has, [`card_only`], is asked to go
+/// on the card whatever they write.
 fn items_of(sides: &[Side], order: &[usize], writers: &Writers) -> (Vec<Item>, Vec<Seen>) {
     let mut items = Vec::new();
     let mut seen = Vec::new();
@@ -581,7 +651,8 @@ fn items_of(sides: &[Side], order: &[usize], writers: &Writers) -> (Vec<Item>, V
                     } else {
                         plan::Kind::SharedFill
                     };
-                    (kind, (*from, from + length), (0, 0), *into)
+                    let read = held.host.fill_read(*into, *length);
+                    (kind, (*from, from + read), (0, 0), *into)
                 }
                 Step::Expand(expansion) => {
                     let bytes = (expansion.rectangles * 3 * expansion.stride) as u64;
@@ -601,7 +672,10 @@ fn items_of(sides: &[Side], order: &[usize], writers: &Writers) -> (Vec<Item>, V
                 Step::Refresh { .. } => continue,
             };
             let asked = kind != plan::Kind::CopyInList
-                && (writers.touches(read.0, read.1) || writers.touches(write.0, write.1));
+                && (writers.touches(read.0, read.1)
+                    || writers.touches(write.0, write.1)
+                    || card_only(read.0, read.1)
+                    || card_only(write.0, write.1));
             items.push(Item {
                 kind,
                 read,
@@ -685,6 +759,7 @@ fn take_steps(
         ops.push(Op {
             seen: seen[index],
             length,
+            room: room_of(sides, seen[index]).max(length),
             level,
             place,
             to,
@@ -695,6 +770,7 @@ fn take_steps(
     }
     let (mut spans, mut end) = lay_out(&mut places, JOIN);
     place_pieced(pieced, &mut ops, &mut places, (&mut spans, &mut end));
+    let end = room_end(&ops, &places, end);
     if end > BETWEEN {
         return Err("more than a submission's buffer holds");
     }

@@ -246,7 +246,7 @@ pub(crate) mod tests {
 │ RAVANA 1.0.0 · help                               ravana [options] [command] │
 ├──────────────────────────────────────────────────────────────────────────────┤
 │ » run         starts the game with Ravana underneath, building first the     │
-│               pipelines not yet built on this PC; ravana alone does the same │
+│               pipelines this PC lacks; ravana alone opens the launch screen  │
 │ » warm        builds the game's pipelines ahead of play, going on where an   │
 │               earlier warm stopped                                           │
 │ » doctor      checks this PC and the game dump; changes nothing              │
@@ -353,7 +353,7 @@ pub(crate) mod tests {
         assert_eq!(
             lines[2],
             "» run         starts the game with Ravana underneath, building first the pipelines \
-             not yet built on this PC; ravana alone does the same"
+             this PC lacks; ravana alone opens the launch screen"
         );
         assert_eq!(
             lines.last().map(String::as_str),

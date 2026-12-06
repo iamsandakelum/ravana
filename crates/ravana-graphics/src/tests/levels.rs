@@ -718,11 +718,13 @@ fn copies_start_at_the_level_the_heaps_view() {
 /// made from there even after another view asked for its first level;
 /// and a copy holding every level, older than a second, is made again
 /// from the third level once the slots view no lower one, the whole one
-/// kept beside it for the views that show it until then.
+/// kept beside it for the views that show it until then. Each step views
+/// the textures from a heap of its own, the one before let go with its
+/// views.
 #[test]
 fn copies_follow_the_levels_the_heaps_view() {
     use crate::descriptor::view::TitleView;
-    use crate::draw::heap_pass::{forget_heap, slot_made};
+    use crate::draw::heap_pass::slot_made;
     use crate::resource::copies::{replaced_of, want_level};
     use crate::resource::placed::placed_texture;
     let _turn = super::host::CARD
@@ -755,32 +757,35 @@ fn copies_follow_the_levels_the_heaps_view() {
             view,
         }
     };
-    let heap = unsafe { Object::<DescriptorHeap>::state(views) };
-    forget_heap(heap);
+    let viewed = |views: *mut c_void, slot: u32, view: &TitleView| {
+        let heap = unsafe { Object::<DescriptorHeap>::state(views) };
+        slot_made(heap, slot, Some(view), false);
+    };
     let at = base + apart;
     placed_gone(base, &resource);
     placed_gone(at, &resource);
-    slot_made(heap, 0, Some(&viewing(base, 2)), false);
+    viewed(views, 0, &viewing(base, 2));
     let object = placed_texture(base, &resource).unwrap();
     assert!(unsafe { want_level(object, 0) }.is_none());
     let (copy, _) = unsafe { copy_of(object, Ask::Make) }.unwrap();
     assert_eq!(copy.base(), 2);
     drop(copy);
-    forget_heap(heap);
-    slot_made(heap, 1, Some(&viewing(at, 0)), false);
+    release(views);
+    let views = view_heap(4);
+    viewed(views, 1, &viewing(at, 0));
     let object = placed_texture(at, &resource).unwrap();
     let (whole, _) = unsafe { copy_of(object, Ask::Make) }.unwrap();
     assert_eq!(whole.base(), 0);
     std::thread::sleep(Duration::from_millis(1100));
-    forget_heap(heap);
-    slot_made(heap, 2, Some(&viewing(at, 2)), false);
+    release(views);
+    let views = view_heap(4);
+    viewed(views, 2, &viewing(at, 2));
     let taken = unsafe { want_level(object, 2) }.unwrap();
     assert!(Arc::ptr_eq(&taken, &whole));
     assert!(unsafe { replaced_of(object) }.is_some_and(|kept| Arc::ptr_eq(&kept, &whole)));
     let (held, _) = unsafe { copy_of(object, Ask::Make) }.unwrap();
     assert_eq!(held.base(), 2);
     drop((held, taken, whole));
-    forget_heap(heap);
     release(views);
     placed_gone(base, &resource);
     placed_gone(at, &resource);
@@ -1233,5 +1238,54 @@ fn slots_hold_only_the_same_texture() {
     placed_gone(first, &resource);
     placed_gone(second, &resource);
     drop(title);
+    unsafe { VirtualFree(memory, 0, MEM_RELEASE) }.unwrap();
+}
+
+/// On the card, with bakes reading the coarser levels that are there: a
+/// texture of which only its smallest levels' memory is mapped gets, for a
+/// bake, a copy from the first level whose memory is all there rather than
+/// from its view's first level; once filled, a bake's view keeps that copy
+/// while the finer levels' memory is not there, rather than take it out for
+/// one it would fill with zeros, and takes it out once that memory comes.
+#[test]
+fn bakes_read_the_finest_levels_there() {
+    use crate::resource::copies::{COARSER_TESTED, exact_levels, held_bytes, want_level};
+    use crate::resource::levels::coarsest;
+    use windows::Win32::System::Memory::{
+        MEM_COMMIT, MEM_RELEASE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+    };
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    ravana_sys::probe::install();
+    ravana_sys::safe::install();
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let description = texture(256, 256, 9, 28, 9, 0);
+    let laid = layout(&description).unwrap();
+    let size = usize::try_from(laid.size).unwrap();
+    let coarse = coarsest(&description);
+    let tail = usize::try_from(held_bytes(&laid, coarse))
+        .unwrap()
+        .next_multiple_of(4096);
+    let (memory, out) = partly_mapped(&description, size, tail);
+    let resource = out.expose_provenance();
+    COARSER_TESTED.store(true, Ordering::Relaxed);
+    let made = exact_levels(|| unsafe { copy_of(resource, Ask::Make) });
+    let (held, _) = made.unwrap();
+    assert!(held.base() > 0 && held.base() <= coarse);
+    let mut list = HostList::fresh(host).unwrap();
+    assert!(unsafe { ask_upload(&mut list, resource) });
+    assert!(list.close().is_ok());
+    submit(host, list);
+    assert!(held.filled());
+    assert!(exact_levels(|| unsafe { want_level(resource, 0) }).is_none());
+    assert!(!unsafe { VirtualAlloc(Some(memory), size, MEM_COMMIT, PAGE_READWRITE) }.is_null());
+    let taken = exact_levels(|| unsafe { want_level(resource, 0) });
+    assert!(taken.is_some_and(|taken| Arc::ptr_eq(&taken, &held)));
+    COARSER_TESTED.store(false, Ordering::Relaxed);
+    drop(held);
+    release(out);
     unsafe { VirtualFree(memory, 0, MEM_RELEASE) }.unwrap();
 }

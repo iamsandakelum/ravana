@@ -17,6 +17,7 @@ mod bind;
 mod book;
 mod changes;
 mod combined;
+mod constants;
 mod cpu;
 mod crash;
 mod exit;
@@ -30,12 +31,20 @@ mod output;
 mod pager;
 mod phases;
 mod rays;
+mod records;
 mod releases;
 mod settings;
+mod slots;
 mod stacks;
+mod streamed;
 mod structures;
 mod stubs;
+mod tables;
+mod title_pace;
+mod unbuilt;
 mod upscaler;
+mod video;
+mod waits;
 mod watchdog;
 
 #[cfg(test)]
@@ -366,11 +375,20 @@ fn install_hooks(base: usize) -> Result<(), String> {
     levels::install(base, BUILD.get());
     heap::install(base, BUILD.get());
     combined::install(base, BUILD.get());
+    constants::install(base, BUILD.get());
     rays::install(base, BUILD.get());
     settings::install(base, BUILD.get());
     phases::install(base, BUILD.get());
     structures::install(base, BUILD.get());
     releases::install(base, BUILD.get());
+    streamed::install(base, BUILD.get());
+    tables::install(base, BUILD.get());
+    waits::install(base, BUILD.get());
+    unbuilt::install(base, BUILD.get());
+    slots::install(base, BUILD.get());
+    video::install(base, BUILD.get());
+    records::install(base, BUILD.get());
+    title_pace::install(base, BUILD.get());
     Ok(())
 }
 

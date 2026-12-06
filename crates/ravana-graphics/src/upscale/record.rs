@@ -481,6 +481,11 @@ fn evaluate(list: &mut HostList, request: &Request) -> Result<(), Failure> {
         tracing::warn!(target: "d3d12", result = abi::result(code), "Streamline refused the frame's constants");
         return Err("Streamline refused the frame's constants".into());
     }
+    if crate::output::card_times::on()
+        && let Some(host) = crate::host::made()
+    {
+        list.time_work(host, crate::output::card_times::Program::Own("dlss"));
+    }
     run_tagged(library, list, token, &viewport, &textures, &view)?;
     if constants.offsets[0] != [0.0, 0.0] {
         JITTERED.fetch_add(1, Ordering::Relaxed);
