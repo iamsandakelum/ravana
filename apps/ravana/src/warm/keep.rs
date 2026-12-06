@@ -162,7 +162,8 @@ pub(super) fn keep(
     start: impl FnOnce(&str) -> Result<std::process::Child>,
 ) -> Result<u64> {
     if pipelines.is_empty() {
-        stage.kept(0);
+        stage.begin(0);
+        stage.finish();
         return Ok(0);
     }
     let list = folder.join(LIST);
