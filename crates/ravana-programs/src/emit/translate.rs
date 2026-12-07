@@ -22,7 +22,7 @@ use crate::emit::samplers::StaticSampler;
 use crate::emit::switches::LadderSwitches;
 use crate::front::FrontError;
 use crate::lift::{self, Lift, Lifted, Outcome};
-use crate::lower::options::{HostFacts, LowerModes, LowerSwitches};
+use crate::lower::options::{HostFacts, LowerModes, LowerSwitches, NodeTests};
 use crate::lower::{LowerInput, LowerOutput, Refusal, lower};
 use crate::native::{self, Stage};
 use crate::prepare::{Prepared, prepare, prepare_form};
@@ -183,6 +183,7 @@ pub fn translate_lifted(
 ) -> (Result<HostProgram, TranslateError>, Option<Rung>) {
     match readied(data, options) {
         Ok((container, program, prepared, signatures)) => {
+            let options = &for_program(options, lift::key(data));
             let ladder = Ladder {
                 native: &program,
                 signatures: &signatures,
@@ -218,6 +219,17 @@ pub fn translate_lifted(
         }
         Err(error) => (Err(error), None),
     }
+}
+
+/// `options` for the program of key `key`: where node tests miss, as the
+/// title's structures are not built, a program of shadow rays meets the
+/// stand-in occluder instead.
+fn for_program(options: &Options, key: u64) -> Options {
+    let mut own = *options;
+    if own.switches.node_tests == NodeTests::Missed && crate::lower::shadow_rays(key) {
+        own.switches.node_tests = NodeTests::Occluded;
+    }
+    own
 }
 
 /// The ladder's program of `form`, the lifted form of `program` readied as
