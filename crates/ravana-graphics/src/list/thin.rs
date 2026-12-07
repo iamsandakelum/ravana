@@ -761,6 +761,7 @@ fn speak(frames: u64, _long: bool) {
     crate::output::overlay::lists_second(
         per_frame(calls, frames),
         per_frame(micros, frames) / 1000.0,
+        thread_count(),
     );
     let per = |count: u64| format!("{:.1}", per_frame(count, frames));
     let millis = |micros: u64| format!("{:.2}", per_frame(micros, frames) / 1000.0);
@@ -817,6 +818,16 @@ fn per_frame(count: u64, frames: u64) -> f64 {
     count as f64 / frames.max(1) as f64
 }
 
+/// How many threads apply the streams: `RAVANA_THIN_THREADS`, 8 unless
+/// set, from 1 to 32.
+fn thread_count() -> usize {
+    THREADS
+        .get()
+        .and_then(|set| usize::try_from(set).ok())
+        .unwrap_or(THREADS_DEFAULT)
+        .clamp(1, MOST_THREADS)
+}
+
 /// The threads, started the first time a stream needs them, and the
 /// streams' line.
 fn workers() -> &'static Workers {
@@ -827,12 +838,7 @@ fn workers() -> &'static Workers {
             crate::output::meter::add_speaker(speak_costs);
         }
         let workers: &'static Workers = Box::leak(Box::default());
-        let count = THREADS
-            .get()
-            .and_then(|set| usize::try_from(set).ok())
-            .unwrap_or(THREADS_DEFAULT)
-            .clamp(1, MOST_THREADS);
-        for index in 0..count {
+        for index in 0..thread_count() {
             let started = std::thread::Builder::new()
                 .name(format!("ravana-list-{index}"))
                 .spawn(move || workers.serve());
