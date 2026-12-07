@@ -591,13 +591,17 @@ impl Attempt<'_> {
     }
 
     /// The thread's console thread number for a program reading other
-    /// lanes, made in the entry block: in halves the number its host wave
-    /// claimed plus its host lane; else the wave's first flat id, rounded
-    /// down to the console wave, plus the host lane, so the host lane is
-    /// the console lane.
+    /// lanes, made in the entry block: in halves, or in waves of 32 lanes
+    /// in a group of more than 32 threads, the number its host wave claimed
+    /// plus its host lane; else the wave's first flat id, rounded down to
+    /// the console wave, plus the host lane, so the host lane is the
+    /// console lane, which a group of one host wave keeps.
     pub(super) fn console_number(&mut self) -> dxil::Value {
         if let Some(numbers) = self.numbers() {
             return numbers.thread;
+        }
+        if let Some(thread) = self.claimed_thread() {
+            return thread;
         }
         let entry = self.out.entry;
         let int = self.out.types.int;

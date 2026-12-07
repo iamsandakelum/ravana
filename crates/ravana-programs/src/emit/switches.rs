@@ -137,10 +137,12 @@ impl LoopLimit {
 /// `RAVANA_GROUP_SYNC` how far barriers wait; the atomics of loops fenced
 /// unless `RAVANA_LDS_LOOP_ATOMICS` is `0`; first-lane reads of values alike
 /// in every lane taken as each lane's own unless `RAVANA_FIRSTLANE_ALIKE` is
-/// `0`; group ids taken from folded dispatches unless `RAVANA_INDIRECT_FOLD`
-/// is `0`; LDS a group's first thread sets up stored by it wherever its
-/// lane is unless `RAVANA_LDS_FIRST_THREAD` is `0`. The loop limit keeps
-/// its default, as only a diagnostics build reads it.
+/// `0`; console thread numbers claimed from a counter in groups of more than
+/// 32 threads of waves of 32 lanes unless `RAVANA_WAVE_BASES` is `0`; group
+/// ids taken from folded dispatches unless `RAVANA_INDIRECT_FOLD` is `0`; LDS
+/// a group's first thread sets up stored by it wherever its lane is unless
+/// `RAVANA_LDS_FIRST_THREAD` is `0`. The loop limit keeps its default, as
+/// only a diagnostics build reads it.
 pub fn lower_switches(read: impl Fn(&str) -> Option<String>) -> LowerSwitches {
     let one = |name: &str| read(name).as_deref() == Some("1");
     let mut optimisation = Optimisation::parse(read("RAVANA_SHADER_OPT").as_deref());
@@ -161,6 +163,7 @@ pub fn lower_switches(read: impl Fn(&str) -> Option<String>) -> LowerSwitches {
         loop_atomics: read("RAVANA_LDS_LOOP_ATOMICS").as_deref() != Some("0"),
         firstlane_own: one("RAVANA_FIRSTLANE_OWN"),
         firstlane_alike: read("RAVANA_FIRSTLANE_ALIKE").as_deref() != Some("0"),
+        wave_bases: read("RAVANA_WAVE_BASES").as_deref() != Some("0"),
         mesh_records: one("RAVANA_MESH_RECORDS"),
         fold_groups: read("RAVANA_INDIRECT_FOLD").as_deref() != Some("0"),
         first_thread_setup: read("RAVANA_LDS_FIRST_THREAD").as_deref() != Some("0"),
@@ -516,8 +519,9 @@ mod tests {
     /// rounding, the hand filter, the host wave's own first lane and the
     /// mesh records only at 1, the group sync as it reads, early depth,
     /// the atomics of loops, the first-lane reads of values alike in every
-    /// lane, folded dispatches and the first thread's LDS set-up on but at
-    /// 0; nothing set gives the defaults.
+    /// lane, the claimed console thread numbers, folded dispatches and the
+    /// first thread's LDS set-up on but at 0; nothing set gives the
+    /// defaults.
     #[test]
     fn reads_the_lowering_switches() {
         let none = lower_switches(|_| None);
@@ -542,12 +546,12 @@ mod tests {
         let other = lower_switches(|name| (name != "RAVANA_SHADER_OPT").then(|| String::from("2")));
         assert!(!other.f16_nearest && other.early_depth && !other.filter_3d);
         assert!(other.strict_joins && other.loop_atomics && !other.firstlane_own);
-        assert!(other.firstlane_alike && !other.mesh_records);
+        assert!(other.firstlane_alike && other.wave_bases && !other.mesh_records);
         assert_eq!(other.group_sync, GroupSync::Every);
         assert!(set.fold_groups && set.first_thread_setup);
         let off = lower_switches(|_| Some(String::from("0")));
         assert!(!off.loop_atomics && !off.fold_groups && !off.first_thread_setup);
-        assert!(!off.early_depth && !off.firstlane_alike);
+        assert!(!off.early_depth && !off.firstlane_alike && !off.wave_bases);
         assert_eq!(off.group_sync, GroupSync::Fences);
     }
 
