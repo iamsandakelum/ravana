@@ -333,38 +333,39 @@ nothing was:
 ```text
 ╭─────────────────────────────────────────────────────────────────────────────────────────────╮
 │ RAVANA 0.1.0-beta1 · ready to play                                  1.0.2.1 · Xbox Series X │
+├─────────────────────────────────────────────────────────────────────────────────────────────┤
+│ graphics  NVIDIA GeForce RTX 5070 Laptop GPU         display   2560x1600 · 240 Hz           │
 ├────────────────────────────────────────────────────┬────────────────────────────────────────┤
 │   preset              balanced · DLSS Balanced     │ upscaling              auto by default │
-│ » upscaling         < auto > · DLSS Balanced       │ DLSS draws the scene smaller and       │
-│   DLSS model          auto · M                     │ NVIDIA's model rebuilds the detail at  │
-│   sharpening          auto · 0.5 with DLSS         │ the output's size; the game's own      │
-│   frame generation    off                          │ upscaler is the one the console uses.  │
-│   ray tracing         off · no rays                │ ● auto                                 │
-│   frame rate          30 a second · as the console │   the game's own                       │
-│   display             fullscreen                   │   DLAA                       2560x1440 │
-│   output              auto · 2560x1440             │   DLSS Quality               1696x960  │
-│   textures            auto · on demand             │   DLSS Balanced              1472x832  │
-│   card memory         auto · 8 GB on this card     │   DLSS Performance           1280x720  │
-│   dark areas          0.8 · Ravana's default       │   DLSS Ultra Performance     853x480   │
-│   console             Xbox Series X                │   AMD FSR Native AA          2560x1440 │
-│   pipelines           built before play            │   AMD FSR Quality            1696x960  │
-├────────────────────────────────────────────────────┤   AMD FSR Balanced           1504x832  │
-│   get DLSS            ready · Streamline v2.14.16  │   AMD FSR Performance        1280x720  │
-│   get FSR             ready · AMD FSR SDK v2.4.0   │   AMD FSR Ultra Performance  848x480   │
-│   get D3D12           ready · Agility SDK 1.614.1  │ Enter starts the game                  │
+│ » upscaling         < auto > · DLSS Balanced       │ ● auto                                 │
+│   DLSS model          auto · M                     │   the game's own                       │
+│   sharpening          auto · 0.5 with DLSS         │   DLAA                       2560x1440 │
+│   frame generation    off                          │   DLSS Quality               1696x960  │
+│   ray tracing         off · no rays                │   DLSS Balanced              1472x832  │
+│   frame rate          30 a second · as the console │   DLSS Performance           1280x720  │
+│   display             fullscreen                   │   DLSS Ultra Performance     853x480   │
+│   output              auto · 2560x1440             │   AMD FSR Native AA          2560x1440 │
+│   textures            auto · on demand             │   AMD FSR Quality            1696x960  │
+│   card memory         auto · 8 GB on this card     │   AMD FSR Balanced           1504x832  │
+│   and 6 more                                       │   and 2 more                           │
 ├────────────────────────────────────────────────────┴────────────────────────────────────────┤
+│ DLSS draws the scene smaller and NVIDIA's model rebuilds the detail at the output's size;   │
+│ the game's own upscaler is the one the console uses.                                        │
+│ Auto by default.                                                                            │
+├─────────────────────────────────────────────────────────────────────────────────────────────┤
 │ Enter play · Esc quit · G game · S saves · L log · R reset         arrows choose and change │
 ├─────────────────────────────────────────────────────────────────────────────────────────────┤
 │ Released under GPL-3.0 license                                     Made with ♥ in Sri Lanka │
 ╰─────────────────────────────────────────────────────────────────────────────────────────────╯
 ```
 
-The frame is as tall as what it shows and no taller: a larger window adds the
-rest of the facts on top, then a band under both sides for what the setting
-does, then its default on a line of its own, then your newest saves; a lower
-one first drops the facts, then scrolls
-the list around the setting you are on, and below 94 columns the right side
-folds under the list. `ravana run` starts the game at once:
+The frame is laid out by the window's size alone, so it stays still as you
+move through the list: a larger window adds the rest of the facts on top, a
+band under both sides for what the setting does and its default, then your
+newest saves; the list scrolls around the setting you are on, the right side
+shows what fits its height with a quiet "and N more" where it cuts, a lower
+window drops the facts first, and below 94 columns the right side folds under
+the list. `ravana run` starts the game at once:
 
 ```powershell
 .\ravana                                           # the launch screen

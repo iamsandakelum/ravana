@@ -143,6 +143,84 @@ struct View {
     keys: Row,
     /// What the step of the setting chosen tells of, kept among the steps.
     topic: Option<Topic>,
+    /// The right pane of each of the page's rows, for the panes' height,
+    /// which is the same whichever row is chosen.
+    held: Vec<Held>,
+    /// The keys as each of the page's rows has them, for their height.
+    every_keys: Vec<Row>,
+}
+
+/// The right pane of one row of a page, for a frame laid out the same
+/// whichever row is chosen.
+#[derive(Debug, Clone)]
+struct Held {
+    /// The row's right pane.
+    pane: Pane,
+    /// What the row does, in the right pane while the frame has no band.
+    about: (Tone, String),
+    /// What the row's step tells of.
+    topic: Option<Topic>,
+}
+
+impl Held {
+    /// The least and the most lines its right pane takes `width` columns
+    /// wide, with what the row does in it when `about`: a pane shown whole
+    /// takes all it has at the least.
+    fn lines(&self, width: usize, about: bool) -> (usize, usize) {
+        let about = if about {
+            about_rows(&self.about, width).len()
+        } else {
+            0
+        };
+        let full = right_full(&self.pane, about, width);
+        let least = if self.pane.whole {
+            full
+        } else {
+            right_least(&self.pane, about, width, self.topic)
+        };
+        (least, full)
+    }
+}
+
+/// The lines the right panes of `held`, every row of a page, take `width`
+/// columns wide, with what each row does in them when `about`: the most any
+/// row takes at the least, then the most any takes, a pane shown whole
+/// taking all it has at the least.
+fn every_row(held: &[Held], width: usize, about: bool) -> (usize, usize) {
+    held.iter()
+        .map(|held| held.lines(width, about))
+        .fold((0, 0), |(least, full), (row_least, row_full)| {
+            (least.max(row_least), full.max(row_full))
+        })
+}
+
+/// The lines the keys take `width` columns wide whichever row is chosen:
+/// the most any row's keys take.
+fn keys_height(view: &View, width: usize) -> usize {
+    view.every_keys
+        .iter()
+        .map(|keys| keys.height(width))
+        .chain(std::iter::once(view.keys.height(width)))
+        .max()
+        .unwrap_or(1)
+}
+
+/// `rows`, `width` columns wide, made `height` lines tall: rows past the
+/// height left out, and empty lines added under them where they take
+/// fewer, so a block keeps its height whichever row is chosen.
+fn held_to(rows: Vec<Row>, height: usize, width: usize) -> Vec<Row> {
+    let mut kept = Vec::with_capacity(height);
+    let mut lines = 0;
+    for row in rows {
+        let taken = row.height(width);
+        if lines + taken > height {
+            break;
+        }
+        lines += taken;
+        kept.push(row);
+    }
+    kept.extend((lines..height).map(|_| Row::text(Vec::new())));
+    kept
 }
 
 /// What the band under the panes says of a row: texts of their own, each
@@ -301,14 +379,17 @@ fn page_left(screen: &Screen, columns: usize, inner: usize) -> usize {
 }
 
 /// The screen as two panes in a frame `inner` columns wide inside, the left
-/// pane `left` of them, at most `room` lines tall: the layout that takes the
-/// most lines, the facts and what the row does added to the panes as they
-/// fit, its band as tall for every row of the page, its kept lines before
-/// the rest, ties going to more facts and a fuller band, the newest saves
-/// past them; or the panes shortened on a console too low for the least. A
-/// list longer than what the right pane fills takes the room the rest
-/// leaves, as much of it as the list fills, and scrolls in it, so the
-/// frame keeps its height as the choice moves.
+/// pane `left` of them, at most `room` lines tall, laid out by the console's
+/// size and the page alone, never by the row chosen: the layout that takes
+/// the most lines with the facts and the band its rows need, ties going to
+/// more facts and a fuller band, where the panes hold the least of every
+/// row's right pane, its band as tall for every row, the newest saves past
+/// them; or the panes shortened on a console too low for that. The panes
+/// are as tall as the list, or as the most any row's pane takes at the
+/// least where the list is shorter, a pane shown whole as all it has, and
+/// never taller than the room left; the list scrolls in them, and the row
+/// chosen's right pane, band and keys fit their fixed heights, cut where
+/// they are longer and padded where they are shorter.
 fn two_panes(screen: &Screen, inner: usize, left: usize, room: usize) -> Sheet {
     let right = inner - left - DIVIDER;
     let view = View::of(screen, left, right);
@@ -317,20 +398,19 @@ fn two_panes(screen: &Screen, inner: usize, left: usize, room: usize) -> Sheet {
         .iter()
         .map(|(first, second)| sheet::pair_height(first, second, left, inner))
         .collect();
-    let keys = view.keys.height(inner);
+    let keys = keys_height(&view, inner);
     let bands = band_choices(&view, inner);
     let in_pane = about_rows(&view.about, right);
-    let panes_for = |about: usize, others: usize| {
-        let full = right_full(&view.pane, about, right);
-        let least = right_least(&view.pane, about, right, view.topic);
-        if view.pane.whole {
-            Some(view.list.len().max(full))
-        } else if view.list.len() > full {
-            Some(view.list.len().min(room.saturating_sub(others)))
-                .filter(|&panes| panes >= least.max(1))
-        } else {
-            Some(view.list.len().max(least))
-        }
+    let whole = view.held.iter().any(|held| held.pane.whole);
+    let rows_need = [
+        every_row(&view.held, right, true),
+        every_row(&view.held, right, false),
+    ];
+    let panes_for = |about: bool, others: usize| {
+        let (least, full) = rows_need[usize::from(!about)];
+        let wanted = view.list.len().max(if whole { full } else { least });
+        let panes = wanted.min(room.checked_sub(others)?);
+        (panes >= least.max(1)).then_some(panes)
     };
     let mut best: Option<Layout> = None;
     for facts in 0..=pairs.len() {
@@ -344,8 +424,7 @@ fn two_panes(screen: &Screen, inner: usize, left: usize, room: usize) -> Sheet {
                     + pairs[..facts].iter().sum::<usize>()
                     + usize::from(facts > 0 && !joined)
                     + if band > 0 { lines + 1 } else { 0 };
-                let Some(panes) = panes_for(if band > 0 { 0 } else { in_pane.len() }, others)
-                else {
+                let Some(panes) = panes_for(band == 0, others) else {
                     continue;
                 };
                 let height = others + panes;
@@ -373,14 +452,6 @@ fn two_panes(screen: &Screen, inner: usize, left: usize, room: usize) -> Sheet {
             if layout.facts == pairs.len() && layout.band > 0 && spare > 1 {
                 layout.saves = (spare - 1).min(view.saves.len()).min(SAVES_BAND);
             }
-            let (lines, rows) = &bands[layout.band];
-            let unused = lines - rows.len();
-            let more = view
-                .list
-                .len()
-                .max(right_full(&view.pane, 0, right))
-                .saturating_sub(layout.panes);
-            layout.panes += unused.min(more);
             layout
         }
         None => shortened(room, keys),
@@ -396,28 +467,31 @@ fn two_panes(screen: &Screen, inner: usize, left: usize, room: usize) -> Sheet {
         sheet = sheet.block(view.saves[..layout.saves].to_vec());
     }
     let about: &[Row] = if layout.band > 0 { &[] } else { &in_pane };
+    let right_side = right_rows(&view.pane, about, layout.panes, right, view.topic);
     sheet = sheet.panes(
         left_blocks(&view.list, view.chosen, layout.panes),
-        right_rows(&view.pane, about, layout.panes, right, view.topic),
+        held_to(right_side, layout.panes, right),
         left,
     );
     if layout.band > 0 {
-        sheet = sheet.block(bands[layout.band].1.clone());
+        let (lines, rows) = &bands[layout.band];
+        sheet = sheet.block(held_to(rows.clone(), *lines, inner));
     }
-    sheet.block(vec![view.keys]).credits(layout.credits)
+    sheet
+        .block(held_to(vec![view.keys], keys, inner))
+        .credits(layout.credits)
 }
 
 /// The bands `view` can have under its panes, `inner` columns wide, each
-/// with the lines a layout gives it and its rows: none, its kept texts, and
-/// all its texts where they take more lines, each as tall for every row of
-/// the page, the row chosen's news taking more where it needs them.
+/// with the lines a layout gives it and the row chosen's rows: none, its
+/// kept texts, and all its texts where they take more lines, each as tall
+/// for every row of the page, the row chosen's news cut to those lines.
 fn band_choices(view: &View, inner: usize) -> Vec<(usize, Vec<Row>)> {
     let mut bands: Vec<(usize, Vec<Row>)> = vec![(0, Vec::new())];
     for all in [false, true] {
         let lines = band_height(&view.bands, inner, all);
         if lines > bands.last().map_or(0, |(lines, _)| *lines) {
-            let rows = view.band.rows(inner, lines);
-            bands.push((lines.max(rows.len()), rows));
+            bands.push((lines, view.band.rows(inner, lines)));
         }
     }
     bands
@@ -451,12 +525,9 @@ fn shortened(room: usize, keys: usize) -> Layout {
 /// shortens, then goes, then the list scrolls, then the credits go.
 fn folded(screen: &Screen, inner: usize, room: usize, framed: bool) -> Sheet {
     let mut view = View::of(screen, inner, inner);
-    if let Some(inline) = view.pane.inline.take() {
-        let lines = panel::wrap_pieces(&inline, inner, inner);
-        view.pane.current = lines
-            .iter()
-            .position(|line| line.iter().any(|(_, text)| text.contains('●')));
-        view.pane.choices = lines.into_iter().map(Row::text).collect();
+    inline_rows(&mut view.pane, inner);
+    for held in &mut view.held {
+        inline_rows(&mut held.pane, inner);
     }
     let facts: Vec<Fact> = view
         .facts
@@ -467,15 +538,10 @@ fn folded(screen: &Screen, inner: usize, room: usize, framed: bool) -> Sheet {
         .cloned()
         .collect();
     let heights: Vec<usize> = facts.iter().map(|fact| fact.height(inner)).collect();
-    let keys = view.keys.height(inner);
+    let keys = keys_height(&view, inner);
     let about = about_rows(&view.about, inner);
     let list = view.list.len();
-    let full = right_full(&view.pane, about.len(), inner);
-    let least = if view.pane.whole {
-        full
-    } else {
-        right_least(&view.pane, about.len(), inner, view.topic)
-    };
+    let (least, full) = every_row(&view.held, inner, true);
     let total = |facts: usize, list: usize, right: usize, credits: bool| {
         let sections = [1, facts, list, right, keys];
         let count = sections.iter().filter(|&&lines| lines > 0).count();
@@ -520,9 +586,24 @@ fn folded(screen: &Screen, inner: usize, room: usize, framed: bool) -> Sheet {
         sheet = sheet.block(block);
     }
     if right > 0 {
-        sheet = sheet.block(right_rows(&view.pane, &about, right, inner, view.topic));
+        let rows = right_rows(&view.pane, &about, right, inner, view.topic);
+        sheet = sheet.block(held_to(rows, right, inner));
     }
-    sheet.block(vec![view.keys]).credits(credits)
+    sheet
+        .block(held_to(vec![view.keys], keys, inner))
+        .credits(credits)
+}
+
+/// `pane`'s choices, when it has them on one line, wrapped `width` columns
+/// wide into rows of their own, the one set kept in view.
+fn inline_rows(pane: &mut Pane, width: usize) {
+    if let Some(inline) = pane.inline.take() {
+        let lines = panel::wrap_pieces(&inline, width, width);
+        pane.current = lines
+            .iter()
+            .position(|line| line.iter().any(|(_, text)| text.contains('●')));
+        pane.choices = lines.into_iter().map(Row::text).collect();
+    }
 }
 
 /// The least lines of the right pane `width` columns wide with `about`
@@ -587,16 +668,21 @@ fn right_rows(
     rows
 }
 
-/// `shown` rows of `rows` around the one at `current`, or from the first.
+/// `shown` rows of `rows` around the one at `current`, or from the first:
+/// all of them when they fit, else as the list scrolls, with a quiet row
+/// at each end cut saying how many are left out there.
 fn window(rows: &[Row], current: Option<usize>, shown: usize) -> Vec<Row> {
     if shown >= rows.len() {
         return rows.to_vec();
     }
-    let at = current.unwrap_or(0);
-    let start = at
-        .saturating_sub(shown.saturating_sub(1) / 2)
-        .min(rows.len() - shown);
-    rows[start..start + shown].to_vec()
+    let entries: Vec<Entry> = rows.iter().cloned().map(Entry::Row).collect();
+    scrolled(&entries, current.unwrap_or(0), shown)
+        .into_iter()
+        .filter_map(|entry| match entry {
+            Entry::Row(row) => Some(row),
+            Entry::Rule => None,
+        })
+        .collect()
 }
 
 /// The rows of `plans` in `budget` lines, `width` columns wide: each
@@ -945,6 +1031,17 @@ fn settings_view(screen: &Screen, left: usize, right: usize) -> View {
             .collect(),
         keys: keys(screen),
         topic: Topic::of(row),
+        held: Item::ALL
+            .iter()
+            .map(|&row| Held {
+                pane: settings_pane(screen, row, right),
+                about: (Tone::Quiet, row.about().to_owned()),
+                topic: Topic::of(row),
+            })
+            .collect(),
+        every_keys: (0..Item::ALL.len())
+            .map(|row| keys_at(screen, row))
+            .collect(),
     }
 }
 
@@ -1222,11 +1319,17 @@ fn context(screen: &Screen) -> String {
         .join(" · ")
 }
 
-/// The keys at the foot: those that do the most first, and how to move
-/// quietly on the right. On the settings page Enter fetches the download
-/// chosen when its files are not here, D fetches DLSS's files where the RTX
-/// card lacks them, and the arrows change no download.
+/// The keys at the foot for the row chosen: [`keys_at`] that row.
 fn keys(screen: &Screen) -> Row {
+    keys_at(screen, screen.row)
+}
+
+/// The keys at the foot with the settings page's row `row` chosen: those
+/// that do the most first, and how to move quietly on the right. On the
+/// settings page Enter fetches the download chosen when its files are not
+/// here, D fetches DLSS's files where the RTX card lacks them, and the
+/// arrows change no download.
+fn keys_at(screen: &Screen, row: usize) -> Row {
     let key = |name: &str, does: &str, last: bool| {
         [
             piece(Tone::Bold, name),
@@ -1242,7 +1345,7 @@ fn keys(screen: &Screen) -> Row {
     };
     match screen.page {
         Page::Settings => {
-            let enter = if screen.fetches().is_some() {
+            let enter = if screen.fetches_at(row).is_some() {
                 "fetch"
             } else {
                 "play"
@@ -1260,7 +1363,7 @@ fn keys(screen: &Screen) -> Row {
                     ])
                     .flatten()
                     .collect(),
-                match Item::ALL.get(screen.row) {
+                match Item::ALL.get(row) {
                     Some(Item::Get(_)) => "arrows choose",
                     _ => "arrows choose and change",
                 },
@@ -1342,6 +1445,15 @@ fn game_view(screen: &Screen, left: usize, right: usize) -> View {
         bands: settings.iter().map(game_band).collect(),
         keys: keys(screen),
         topic: None,
+        held: settings
+            .iter()
+            .map(|setting| Held {
+                pane: game_pane(screen, Some(setting), right),
+                about: (Tone::Quiet, game_about(setting)),
+                topic: None,
+            })
+            .collect(),
+        every_keys: Vec::new(),
     }
 }
 
@@ -1515,6 +1627,17 @@ fn saves_view(screen: &Screen, left: usize, right: usize) -> View {
         bands,
         keys: keys(screen),
         topic: None,
+        held: actions
+            .iter()
+            .flat_map(|&action| {
+                [false, true].map(|armed| Held {
+                    pane: saves_pane(screen, action, right),
+                    about: (Tone::Quiet, action_about(action, armed).to_owned()),
+                    topic: None,
+                })
+            })
+            .collect(),
+        every_keys: Vec::new(),
     }
 }
 
@@ -1723,6 +1846,15 @@ fn log_view(screen: &Screen, left: usize, right: usize) -> View {
             .collect(),
         keys: keys(screen),
         topic: None,
+        held: openings
+            .iter()
+            .map(|&opening| Held {
+                pane: log_pane(screen, opening, right),
+                about: (Tone::Quiet, opening_about(screen, opening)),
+                topic: None,
+            })
+            .collect(),
+        every_keys: Vec::new(),
     }
 }
 
@@ -1990,24 +2122,24 @@ mod tests {
 │ settings  %LOCALAPPDATA%\\Ravana\\ravana.toml          logs      last start today 14:02 · 2 warnings                │
 ├────────────────────────────────────────────────────┬──────────────────────────────────────────────────────────────┤
 │   preset              balanced · DLSS Balanced     │ upscaling                                    auto by default │
-│ » upscaling         < auto > · DLSS Balanced       │ DLSS draws the scene smaller and NVIDIA's model rebuilds the │
-│   DLSS model          auto · M                     │ detail at the output's size; the game's own upscaler is the  │
-│   sharpening          auto · 0.5 with DLSS         │ one the console uses.                                        │
-│   frame generation    off                          │ ● auto                       DLSS Balanced · 1472x832        │
-│   ray tracing         off · no rays                │   the game's own             as the console                  │
-│   frame rate          30 a second · as the console │   DLAA                       2560x1440 · every pixel         │
-│   display             fullscreen                   │   DLSS Quality               1696x960 · 44% of the pixels    │
-│   output              auto · 2560x1440             │   DLSS Balanced              1472x832 · 33% of the pixels    │
-│   textures            auto · on demand             │   DLSS Performance           1280x720 · 25% of the pixels    │
-│   card memory         auto · 8 GB on this card     │   DLSS Ultra Performance     853x480 · 11% of the pixels     │
-│   dark areas          0.8 · Ravana's default       │   AMD FSR Native AA          2560x1440 · every pixel         │
-│   console             Xbox Series X                │   AMD FSR Quality            1696x960 · 44% of the pixels    │
-│   pipelines           built before play            │   AMD FSR Balanced           1504x832 · 34% of the pixels    │
-├────────────────────────────────────────────────────┤   AMD FSR Performance        1280x720 · 25% of the pixels    │
-│   get DLSS            ready · Streamline v2.14.16  │   AMD FSR Ultra Performance  848x480 · 11% of the pixels     │
-│   get FSR             ready · AMD FSR SDK v2.4.0   │ Enter starts the game                                        │
-│   get D3D12           ready · Agility SDK 1.614.1  │ · DLSS rebuilds 1472x832 to 2560x1440 with model M           │
+│ » upscaling         < auto > · DLSS Balanced       │ ● auto                       DLSS Balanced · 1472x832        │
+│   DLSS model          auto · M                     │   the game's own             as the console                  │
+│   sharpening          auto · 0.5 with DLSS         │   DLAA                       2560x1440 · every pixel         │
+│   frame generation    off                          │   DLSS Quality               1696x960 · 44% of the pixels    │
+│   ray tracing         off · no rays                │   DLSS Balanced              1472x832 · 33% of the pixels    │
+│   frame rate          30 a second · as the console │   DLSS Performance           1280x720 · 25% of the pixels    │
+│   display             fullscreen                   │   DLSS Ultra Performance     853x480 · 11% of the pixels     │
+│   output              auto · 2560x1440             │   AMD FSR Native AA          2560x1440 · every pixel         │
+│   textures            auto · on demand             │   AMD FSR Quality            1696x960 · 44% of the pixels    │
+│   card memory         auto · 8 GB on this card     │   AMD FSR Balanced           1504x832 · 34% of the pixels    │
+│   dark areas          0.8 · Ravana's default       │   AMD FSR Performance        1280x720 · 25% of the pixels    │
+│   console             Xbox Series X                │   AMD FSR Ultra Performance  848x480 · 11% of the pixels     │
+│   and 4 more                                       │ Enter starts the game                                        │
 ├────────────────────────────────────────────────────┴──────────────────────────────────────────────────────────────┤
+│ DLSS draws the scene smaller and NVIDIA's model rebuilds the detail at the output's size; the game's own upscaler │
+│ is the one the console uses.                                                                                      │
+│ Auto by default.                                                                                                  │
+├───────────────────────────────────────────────────────────────────────────────────────────────────────────────────┤
 │ Enter play · Esc quit · G game · S saves · L log · R reset                               arrows choose and change │
 ├───────────────────────────────────────────────────────────────────────────────────────────────────────────────────┤
 │ Released under GPL-3.0 license                                                           Made with ♥ in Sri Lanka │
@@ -2018,25 +2150,25 @@ mod tests {
     const DESIGNED_NARROW: &str = "\
 ╭─────────────────────────────────────────────────────────────────────────────────────────────╮
 │ RAVANA 0.1.0-beta1 · ready to play                                  1.0.2.1 · Xbox Series X │
+│ graphics  NVIDIA GeForce RTX 5070 Laptop GPU         display   2560x1600 · 240 Hz           │
 ├────────────────────────────────────────────────────┬────────────────────────────────────────┤
 │   preset              balanced · DLSS Balanced     │ upscaling              auto by default │
-│ » upscaling         < auto > · DLSS Balanced       │ DLSS draws the scene smaller and       │
-│   DLSS model          auto · M                     │ NVIDIA's model rebuilds the detail at  │
-│   sharpening          auto · 0.5 with DLSS         │ the output's size; the game's own      │
-│   frame generation    off                          │ upscaler is the one the console uses.  │
-│   ray tracing         off · no rays                │ ● auto                                 │
-│   frame rate          30 a second · as the console │   the game's own                       │
-│   display             fullscreen                   │   DLAA                       2560x1440 │
-│   output              auto · 2560x1440             │   DLSS Quality               1696x960  │
-│   textures            auto · on demand             │   DLSS Balanced              1472x832  │
-│   card memory         auto · 8 GB on this card     │   DLSS Performance           1280x720  │
-│   dark areas          0.8 · Ravana's default       │   DLSS Ultra Performance     853x480   │
-│   console             Xbox Series X                │   AMD FSR Native AA          2560x1440 │
-│   pipelines           built before play            │   AMD FSR Quality            1696x960  │
-├────────────────────────────────────────────────────┤   AMD FSR Balanced           1504x832  │
-│   get DLSS            ready · Streamline v2.14.16  │   AMD FSR Performance        1280x720  │
-│   and 2 more                                       │   AMD FSR Ultra Performance  848x480   │
+│ » upscaling         < auto > · DLSS Balanced       │ ● auto                                 │
+│   DLSS model          auto · M                     │   the game's own                       │
+│   sharpening          auto · 0.5 with DLSS         │   DLAA                       2560x1440 │
+│   frame generation    off                          │   DLSS Quality               1696x960  │
+│   ray tracing         off · no rays                │   DLSS Balanced              1472x832  │
+│   frame rate          30 a second · as the console │   DLSS Performance           1280x720  │
+│   display             fullscreen                   │   DLSS Ultra Performance     853x480   │
+│   output              auto · 2560x1440             │   AMD FSR Native AA          2560x1440 │
+│   textures            auto · on demand             │   AMD FSR Quality            1696x960  │
+│   card memory         auto · 8 GB on this card     │   AMD FSR Balanced           1504x832  │
+│   and 6 more                                       │   and 2 more                           │
 ├────────────────────────────────────────────────────┴────────────────────────────────────────┤
+│ DLSS draws the scene smaller and NVIDIA's model rebuilds the detail at the output's size;   │
+│ the game's own upscaler is the one the console uses.                                        │
+│ Auto by default.                                                                            │
+├─────────────────────────────────────────────────────────────────────────────────────────────┤
 │ Enter play · Esc quit · G game · S saves · L log · R reset         arrows choose and change │
 ├─────────────────────────────────────────────────────────────────────────────────────────────┤
 │ Released under GPL-3.0 license                                     Made with ♥ in Sri Lanka │
@@ -2181,11 +2313,11 @@ mod tests {
         let (row, rays) = (at("dark areas"), at("ray tracing"));
         assert_eq!(
             lines[row],
-            "│   dark areas          0.8 · not with ray tracing   │   AMD FSR Native AA          2560x1440 · every pixel         │"
+            "│   dark areas          0.8 · not with ray tracing   │   AMD FSR Performance        1280x720 · 25% of the pixels    │"
         );
         assert_eq!(
             lines[rays],
-            "│   ray tracing         hardware · not yet           │   the game's own             as the console                  │"
+            "│   ray tracing         hardware · not yet           │   DLSS Balanced              1472x832 · 33% of the pixels    │"
         );
         for (index, line) in lines
             .iter()
@@ -2243,11 +2375,20 @@ mod tests {
                 .all(|&glyph| glyph == ' ' || glyph == '│')
     }
 
+    /// Whether `line`, drawn without colour, is a rule across the whole
+    /// frame, which opens, parts or closes its sections.
+    fn across(line: &str) -> bool {
+        visible(line)
+            .chars()
+            .all(|glyph| "╭╮╰╯├┤┬┴┼─".contains(glyph))
+    }
+
     /// At every height from 2 rows to 60 and every width [`widths`] gives,
-    /// no row between the frame's edges is empty, on every page, with a
-    /// download chosen, with long news and without the game's facts; no
-    /// frame takes the console's last row, and every line is the frame's
-    /// width.
+    /// no row between the frame's edges is empty but the lines a section
+    /// keeps its height with whichever row is chosen, which come after all
+    /// it shows, on every page, with a download chosen, with long news and
+    /// without the game's facts; no frame takes the console's last row, and
+    /// every line is the frame's width.
     #[test]
     fn no_row_is_empty() {
         let mut told = designed();
@@ -2275,24 +2416,37 @@ mod tests {
                 for rows in 2..=60 {
                     let lines = render(screen, width + 1, rows, &PLAIN);
                     assert!(lines.len() < rows.max(2), "{width}x{rows}: {lines:#?}");
+                    let mut padding = false;
+                    let mut first = true;
                     for line in &lines {
                         assert_eq!(visible_width(line), width, "{width}x{rows}: {line}");
-                        assert!(!empty(line), "{width}x{rows}: {lines:#?}");
+                        if across(line) {
+                            padding = false;
+                            first = true;
+                            continue;
+                        }
+                        let blank = empty(line);
+                        assert!(
+                            !(blank && first) && (blank || !padding),
+                            "{width}x{rows}: {lines:#?}"
+                        );
+                        padding |= blank;
+                        first = false;
                     }
                 }
             }
         }
     }
 
-    /// At 118 columns the frame takes the console's rows as the design packs
-    /// them: the panes and the keys from 26 lines, the one line of facts in
-    /// the title's section at 27, then with a rule of its own, a line of
-    /// facts more for each line to 31, what the row does in its band from 32
-    /// with two lines of facts, three at 33 and all four at 34, what it is
-    /// by default on a line of its own under that from 35, then the newest
-    /// saves a line each, after which the frame ends at its last row. On a
-    /// lower console the list scrolls around the row chosen, the keys stay,
-    /// and the credits go only below nine lines.
+    /// At 118 columns the frame takes the console's rows as the layout every
+    /// row of the page shares packs them: the panes and the keys to 21
+    /// lines, the band from 22, the one line of facts in the title's section
+    /// at 23 and 24, what the row is by default on the band's last line from
+    /// 24, then with a rule of their own two lines of facts at 25, three at
+    /// 26 and all four from 27, the default again from 28, the whole list from
+    /// 35, then the newest saves a line each, after which the frame ends at
+    /// its last row. On a lower console the list scrolls around the row
+    /// chosen, the keys stay, and the credits go only below nine lines.
     #[test]
     fn fits_the_console() {
         let screen = designed();
@@ -2312,14 +2466,16 @@ mod tests {
                 _ => room,
             };
             assert_eq!(lines.len(), height, "{room}: {lines:#?}");
-            let (expected, band, saves) = match room {
-                ..=26 => (0, false, 0),
-                27 | 28 => (1, false, 0),
-                29..=31 => (room - 27, false, 0),
-                32 | 33 => (room - 30, true, 0),
-                34..=36 => (4, true, 0),
-                37..=40 => (4, true, room - 36),
-                _ => (4, true, 4),
+            let (expected, band, default, saves) = match room {
+                ..=21 => (0, false, false, 0),
+                22 => (0, true, false, 0),
+                23 => (1, true, false, 0),
+                24 => (1, true, true, 0),
+                25 | 26 => (room - 23, true, false, 0),
+                27 => (4, true, false, 0),
+                28..=36 => (4, true, true, 0),
+                37..=40 => (4, true, true, room - 36),
+                _ => (4, true, true, 4),
             };
             let seen = facts.iter().filter(|fact| shows(fact)).count();
             assert_eq!(seen, expected, "{room}: {lines:#?}");
@@ -2328,17 +2484,13 @@ mod tests {
                 band,
                 "{room}"
             );
-            assert_eq!(
-                shows("│ Auto by default.  "),
-                room >= 35,
-                "{room}: {lines:#?}"
-            );
+            assert_eq!(shows("│ Auto by default.  "), default, "{room}: {lines:#?}");
             let listed = lines
                 .iter()
                 .filter(|line| line.contains(" · written "))
                 .count();
             assert_eq!(listed, saves, "{room}: {lines:#?}");
-            if room == 27 {
+            if room == 23 || room == 24 {
                 assert!(lines[2].starts_with("│ graphics"), "{lines:#?}");
             }
             if room >= 7 {
@@ -2348,10 +2500,9 @@ mod tests {
                 );
                 assert!(lines[lines.len() - 1].starts_with('╰'), "{room}");
                 assert_eq!(has("Released under"), room >= 9, "{room}");
-                let panes = if room >= 9 { room - 8 } else { room - 6 };
                 assert_eq!(
                     has(" more"),
-                    (2..Item::ALL.len() + 1).contains(&panes),
+                    room == 8 || (10..35).contains(&room),
                     "{room}: {lines:#?}"
                 );
             }
@@ -2367,7 +2518,8 @@ mod tests {
     }
 
     /// The text of the band under the panes of `lines`, a frame of two
-    /// panes, a line each; none when the frame has no band.
+    /// panes, a line each, the empty lines it keeps its height with left
+    /// out; none when the frame has no band.
     fn band_of(lines: &[String]) -> Vec<String> {
         let Some(start) = lines.iter().position(|line| line.contains('┴')) else {
             return Vec::new();
@@ -2385,10 +2537,15 @@ mod tests {
             })
             .collect();
         if section.iter().any(|line| line.contains(" · Esc ")) {
-            Vec::new()
-        } else {
-            section
+            return Vec::new();
         }
+        let said = section.len()
+            - section
+                .iter()
+                .rev()
+                .take_while(|line| line.is_empty())
+                .count();
+        section[..said].to_vec()
     }
 
     /// The band under the panes starts each of its texts on a line of its
@@ -2416,10 +2573,11 @@ mod tests {
             "DLSS draws the scene smaller and NVIDIA's model rebuilds the detail at the output's size; the game's own upscaler",
             "is the one the console uses.",
         ];
-        assert_eq!(band_of(&render(&settings, 118, 33, &PLAIN)), upscaling);
         let mut taller = upscaling.to_vec();
         taller.push("Auto by default.");
+        assert_eq!(band_of(&render(&settings, 118, 33, &PLAIN)), taller);
         assert_eq!(band_of(&render(&settings, 118, 40, &PLAIN)), taller);
+        assert_eq!(band_of(&render(&settings, 118, 28, &PLAIN)), upscaling);
         let mut game = game_page(designed());
         game.game_row = game
             .offered
@@ -2503,6 +2661,84 @@ mod tests {
                 heights.iter().all(|&height| height == heights[0]),
                 "{columns}x{rows}: {heights:?}"
             );
+        }
+    }
+
+    /// The shape of the frame of `lines`: how tall it is, and each line
+    /// that opens, parts or closes its sections across the whole frame,
+    /// with where it stands; the rule the list draws between its blocks
+    /// scrolls with the list and is not one of them.
+    fn shape(lines: &[String]) -> (usize, Vec<(usize, String)>) {
+        let rules = lines
+            .iter()
+            .enumerate()
+            .map(|(index, line)| (index, visible(line)))
+            .filter(|(_, line)| line.chars().all(|glyph| "╭╮╰╯├┤┬┴┼─".contains(glyph)))
+            .collect();
+        (lines.len(), rules)
+    }
+
+    /// The sizes the frame is checked at: the narrow and wide designs, a
+    /// line taller, a large console and the user's own.
+    const SIZES: [(usize, usize); 5] = [(96, 26), (118, 32), (118, 33), (162, 40), (119, 30)];
+
+    /// At each size the frame is laid out by the console alone: with every
+    /// row chosen in turn, on every page, the frame is as tall and the rules
+    /// between its sections stand on the same lines, so the facts, the
+    /// panes, the band and the keys keep their heights whichever row is
+    /// chosen; at the user's console the settings page shows all four lines
+    /// of facts and the band.
+    #[test]
+    fn the_frame_never_moves_with_the_row_chosen() {
+        let saves = on_page(designed(), Page::Saves);
+        let log = on_page(designed(), Page::Log);
+        let game = game_page(designed());
+        let pages: Vec<Vec<Screen>> = vec![
+            (0..Item::ALL.len())
+                .map(|row| Screen { row, ..designed() })
+                .collect(),
+            (0..game.offered.len())
+                .map(|game_row| Screen {
+                    game_row,
+                    ..game_page(designed())
+                })
+                .collect(),
+            (0..saves.actions().len())
+                .map(|action| Screen {
+                    action,
+                    ..on_page(designed(), Page::Saves)
+                })
+                .collect(),
+            (0..log.openings().len())
+                .map(|opening| Screen {
+                    opening,
+                    ..on_page(designed(), Page::Log)
+                })
+                .collect(),
+        ];
+        for screens in &pages {
+            for (columns, rows) in SIZES {
+                let first = shape(&render(&screens[0], columns, rows, &PLAIN));
+                for screen in &screens[1..] {
+                    let lines = render(screen, columns, rows, &PLAIN);
+                    assert_eq!(shape(&lines), first, "{columns}x{rows}: {lines:#?}");
+                }
+            }
+        }
+        for row in 0..Item::ALL.len() {
+            let lines = render(&Screen { row, ..designed() }, 119, 30, &PLAIN);
+            let facts = [
+                "│ graphics  ",
+                "│           8 GB",
+                "│ game      ",
+                "│ settings  ",
+            ];
+            let seen = facts
+                .iter()
+                .filter(|fact| lines.iter().any(|line| line.starts_with(*fact)))
+                .count();
+            assert_eq!(seen, 4, "{row}: {lines:#?}");
+            assert!(!band_of(&lines).is_empty(), "{row}: {lines:#?}");
         }
     }
 
@@ -2687,25 +2923,25 @@ mod tests {
 │ game      D:\\Games\\MyDump                            backups   6 backups · last made today 13:50                  │
 │ settings  %LOCALAPPDATA%\\Ravana\\ravana.toml          logs      last start today 14:02 · 2 warnings                │
 ├────────────────────────────────────────────────────┬──────────────────────────────────────────────────────────────┤
-│   preset              balanced · DLSS Balanced     │ get FSR                                   AMD FSR SDK v2.4.0 │
-│   upscaling           auto · DLSS Balanced         │ AMD FSR Upscaling and Frame Generation for any card,         │
-│   DLSS model          auto · M                     │ machine-learned on recent Radeon cards, checked by AMD's     │
-│   sharpening          auto · 0.5 with DLSS         │ signature. Both FSR settings use it.                         │
-│   frame generation    off                          │ Enter fetches FSR                                            │
-│   ray tracing         off · no rays                │ · about 83 MB from AMD's GitHub                              │
-│   frame rate          30 a second · as the console │ · every file checked by AMD's signature                      │
-│   display             fullscreen                   │ · kept in Ravana's data folder                               │
-│   output              auto · 2560x1440             │ · then back here saying what was kept                        │
-│   textures            auto · on demand             │ then Enter starts the game                                   │
-│   card memory         auto · 8 GB on this card     │ · the 4 saves are backed up first                            │
-│   dark areas          0.8 · Ravana's default       │ · the pipelines are built before play                        │
-│   console             Xbox Series X                │ · DLSS rebuilds 1472x832 to 2560x1440 with model M           │
-│   pipelines           built before play            │ · NIS sharpens DLSS's picture at 0.5                         │
-├────────────────────────────────────────────────────┤ · fullscreen on the 2560x1600 display                        │
-│   get DLSS            ready · Streamline v2.14.16  │ · 30 frames a second, each shown 8 times                     │
-│ » get FSR             not here · about 83 MB       │ · 13.5 GiB of memory, as on a Series X                       │
-│   get D3D12           not here · about 3 MB        │ · this window becomes the game's panel                       │
+│   and 5 more above                                 │ get FSR                                   AMD FSR SDK v2.4.0 │
+│   ray tracing         off · no rays                │ Enter fetches FSR                                            │
+│   frame rate          30 a second · as the console │ · about 83 MB from AMD's GitHub                              │
+│   display             fullscreen                   │ · every file checked by AMD's signature                      │
+│   output              auto · 2560x1440             │ · kept in Ravana's data folder                               │
+│   textures            auto · on demand             │ · then back here saying what was kept                        │
+│   card memory         auto · 8 GB on this card     │ then Enter starts the game                                   │
+│   dark areas          0.8 · Ravana's default       │ · the 4 saves are backed up first                            │
+│   console             Xbox Series X                │ · the pipelines are built before play                        │
+│   pipelines           built before play            │ · DLSS rebuilds 1472x832 to 2560x1440 with model M           │
+├────────────────────────────────────────────────────┤ · NIS sharpens DLSS's picture at 0.5                         │
+│   get DLSS            ready · Streamline v2.14.16  │ · fullscreen on the 2560x1600 display                        │
+│ » get FSR             not here · about 83 MB       │ · 30 frames a second, each shown 8 times                     │
+│   get D3D12           not here · about 3 MB        │ · 13.5 GiB of memory, as on a Series X                       │
 ├────────────────────────────────────────────────────┴──────────────────────────────────────────────────────────────┤
+│ AMD FSR Upscaling and Frame Generation for any card, machine-learned on recent Radeon cards, checked by AMD's     │
+│ signature. Both FSR settings use it.                                                                              │
+│ Not here: about 83 MB.                                                                                            │
+├───────────────────────────────────────────────────────────────────────────────────────────────────────────────────┤
 │ Enter fetch · Esc quit · G game · S saves · L log · R reset                                         arrows choose │
 ├───────────────────────────────────────────────────────────────────────────────────────────────────────────────────┤
 │ Released under GPL-3.0 license                                                           Made with ♥ in Sri Lanka │
@@ -2764,11 +3000,11 @@ mod tests {
 │   Long shadows                    off · console      │   settings as set here               │
 │   Particle shadows                on · console       │ · the 4 saves are backed up first    │
 │   Soft shadows                    high · console     │ · the pipelines are built before     │
-│   Height-map shadows              0 · console        │   play                               │
-│   and 75 more                                        │ · NIS sharpens DLSS's picture at 0.5 │
+│   and 76 more                                        │   play                               │
 ├──────────────────────────────────────────────────────┴──────────────────────────────────────┤
 │ Detail and reach of the shadows the sun casts.                                              │
 │ A change takes effect when the game next resets its picture, a short pause.                 │
+│                                                                                             │
 ├─────────────────────────────────────────────────────────────────────────────────────────────┤
 │ Enter play · Esc back · R reset all                                arrows choose and change │
 ├─────────────────────────────────────────────────────────────────────────────────────────────┤
