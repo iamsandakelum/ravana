@@ -7,6 +7,7 @@
 
 use super::attempt::{Attempt, Form};
 use super::operand::inline;
+use super::options::HostFacts;
 use super::reads::{self, IndexSource, PickedIndex, PickedRead, TableRead, ViewNeed};
 use crate::dxil::op::properties;
 use crate::dxil::{self, Binary, Cast, Predicate};
@@ -749,7 +750,9 @@ impl<'a> Attempt<'a> {
     /// from its dword `first`, in the current block: the byte its table
     /// starts at in the heap, 0 for a heap, with the load's address and
     /// the dwords before the descriptor, in console descriptors of 32
-    /// bytes a view and 16 a sampler.
+    /// bytes a view and 16 a sampler. A view index of a title slot past
+    /// those the host shows, as [`Attempt::past_title`] finds, is the null
+    /// slot's.
     ///
     /// # Errors
     ///
@@ -790,7 +793,50 @@ impl<'a> Attempt<'a> {
             byte = self.binary(Binary::Add, byte, computed);
         }
         let shift = self.int(if sampler { SAMPLER_SHIFT } else { VIEW_SHIFT });
-        Ok(self.binary(Binary::LShr, byte, shift))
+        let index = self.binary(Binary::LShr, byte, shift);
+        if sampler {
+            return Ok(index);
+        }
+        let Some(past) = self.past_title(kind, start, index) else {
+            return Ok(index);
+        };
+        let null = self.int(self.host.null_slot);
+        Ok(self.select(past, null, index))
+    }
+
+    /// Whether the view heap index `index`, of a parameter of `kind` whose
+    /// table starts at byte `start`, is a title slot past those the host
+    /// shows, `title_slots`: any index of the heap itself at or past them,
+    /// and one of a table starting below them, as a table among the
+    /// title's slots is; never one of a table starting at or past them, as
+    /// a table made afresh in the host's own slots reads its own there.
+    /// None where the host shows every title slot or has no null slot.
+    fn past_title(
+        &mut self,
+        kind: RootKind,
+        start: dxil::Value,
+        index: dxil::Value,
+    ) -> Option<dxil::Value> {
+        let HostFacts {
+            null_slot,
+            title_slots,
+            ..
+        } = self.host;
+        if null_slot == 0 || title_slots == 0 || title_slots >= null_slot {
+            return None;
+        }
+        let limit = self.int(title_slots);
+        let past = self.compare(Predicate::UGe, index, limit);
+        match kind {
+            RootKind::ResourceHeap => Some(past),
+            RootKind::Table => {
+                let shift = self.int(VIEW_SHIFT);
+                let base = self.binary(Binary::LShr, start, shift);
+                let among = self.compare(Predicate::ULt, base, limit);
+                Some(self.binary(Binary::And, past, among))
+            }
+            _ => None,
+        }
     }
 
     /// The stride the host's table gives the view a descriptor loaded by

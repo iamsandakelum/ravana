@@ -66,6 +66,35 @@ pub const FAULT_DWORDS: u32 = 4096;
 /// The last sampler heap index a program reaches.
 pub const LAST_SAMPLER: u32 = 2047;
 
+/// The fewest scratch slots a view heap keeps past the title's for the
+/// host's own: the tables it makes afresh for draws.
+pub const LEAST_SCRATCH: u32 = 262_144;
+
+/// The view limit at and above which a card is not capped.
+pub const UNCAPPED_VIEWS: u32 = 1_000_000;
+
+/// The scratch slots a view heap on a capped card whose null slot is
+/// `null_slot` keeps: `asked` where `RAVANA_DYNAMIC_SLOTS` gives them,
+/// between the least and half its views and even, else the least.
+pub fn capped_scratch(null_slot: u32, asked: Option<u32>) -> u32 {
+    let most = (null_slot / 2).max(LEAST_SCRATCH);
+    (asked.unwrap_or(LEAST_SCRATCH).clamp(LEAST_SCRATCH, most) & !1).min(null_slot)
+}
+
+/// The slots, from 0, a view heap whose null slot is `null_slot` keeps for
+/// the title's own on a capped card: all but its scratch, as
+/// [`capped_scratch`] gives it, which lies past them whatever the title's
+/// heap, so a title slot at or past them has no slot of its own and a
+/// program computing a view index of one reads the null slot instead; 0
+/// on a card that does not cap its heaps, where the title's heap is shown
+/// whole and the scratch follows it.
+pub fn title_slots(null_slot: u32, asked: Option<u32>) -> u32 {
+    if null_slot >= UNCAPPED_VIEWS {
+        return 0;
+    }
+    null_slot - capped_scratch(null_slot, asked)
+}
+
 /// The most immediate sampler slots a program has.
 pub const SAMPLER_SLOTS: u32 = 64;
 
