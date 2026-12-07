@@ -36,15 +36,6 @@ pub struct Group {
     pub demoted: [u64; PRIORITIES],
 }
 
-impl Group {
-    /// The bytes moved out of it, every priority's.
-    pub fn demoted_bytes(&self) -> u64 {
-        self.demoted
-            .iter()
-            .fold(0, |sum, &bytes| sum.saturating_add(bytes))
-    }
-}
-
 /// This process's figures of `card`'s own memory when `local`, else of the
 /// PC's memory the card reaches; none when the kernel does not say, as for
 /// a process that never made a device on the card.
@@ -87,18 +78,7 @@ mod tests {
     use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
     use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1};
 
-    use super::{Group, group};
-
-    /// Demoted bytes are summed over every priority.
-    #[test]
-    fn sums_what_was_demoted() {
-        let group = Group {
-            demoted: [1, 2, 3, 4, u64::MAX],
-            ..Group::default()
-        };
-        assert_eq!(group.demoted_bytes(), u64::MAX);
-        assert_eq!(Group::default().demoted_bytes(), 0);
-    }
+    use super::group;
 
     /// Once the process made a device on the first adapter's card, both of
     /// its groups have a budget, and a buffer of 64 MiB made in the card's
