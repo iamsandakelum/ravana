@@ -984,7 +984,9 @@ fn settings_view(screen: &Screen, left: usize, right: usize) -> View {
     let mut list = Vec::new();
     let mut chosen = 0;
     for (index, &row) in Item::ALL.iter().enumerate() {
-        if matches!(row, Item::Get(_)) && !list.iter().any(|entry| matches!(entry, Entry::Rule)) {
+        if matches!(row, Item::Get(_) | Item::Tables)
+            && !list.iter().any(|entry| matches!(entry, Entry::Rule))
+        {
             list.push(Entry::Rule);
         }
         if index == screen.row {
@@ -1117,6 +1119,17 @@ fn settings_pane(screen: &Screen, row: Item, width: usize) -> Pane {
             "the game's streamed textures use them",
         ],
         Item::Tables => &["not here: faces, bodies and much of the world draw black"],
+        Item::Get(Extra::D3d12) => match screen.here().d3d12_needless() {
+            Some(std::cmp::Ordering::Equal) => &[
+                "not needed: Windows has it, its own Direct3D 12 as new as the Agility runtime",
+                "Enter still fetches it",
+            ],
+            Some(_) => &[
+                "not needed: Windows has it, its own Direct3D 12 newer than the Agility runtime",
+                "Enter still fetches it",
+            ],
+            None => &[],
+        },
         _ => &[],
     };
     for text in said {
@@ -2941,10 +2954,10 @@ mod tests {
 │   console             Xbox Series X                │ then Enter starts the game                                   │
 │   pipelines           built before play            │ · the 4 saves are backed up first                            │
 ├────────────────────────────────────────────────────┤ · the pipelines are built before play                        │
-│   get DLSS            ready · Streamline v2.14.16  │ · DLSS rebuilds 1472x832 to 2560x1440 with model M           │
-│ » get FSR             not here · about 83 MB       │ · NIS sharpens DLSS's picture at 0.5                         │
-│   get D3D12           not here · about 3 MB        │ · fullscreen on the 2560x1600 display                        │
-│   get BCPack          ready · tables checked       │ · 30 frames a second, each shown 8 times                     │
+│   get BCPack          ready · tables checked       │ · DLSS rebuilds 1472x832 to 2560x1440 with model M           │
+│   get DLSS            ready · Streamline v2.14.16  │ · NIS sharpens DLSS's picture at 0.5                         │
+│ » get FSR             not here · about 83 MB       │ · fullscreen on the 2560x1600 display                        │
+│   get D3D12           not here · about 3 MB        │ · 30 frames a second, each shown 8 times                     │
 ├────────────────────────────────────────────────────┴──────────────────────────────────────────────────────────────┤
 │ AMD FSR Upscaling and Frame Generation for any card, machine-learned on recent Radeon cards, checked by AMD's     │
 │ signature. Both FSR settings use it.                                                                              │
