@@ -92,16 +92,22 @@ const fn cell(place: Place, tap: Option<&'static str>, hold: Option<&'static str
 /// The layouts the game offers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Layout {
-    /// The standard layout.
-    #[default]
+    /// The standard layout: sprint on A, jump on X, duck on the left
+    /// stick.
     Standard,
-    /// The experimental layout.
+    /// The experimental layout, the one a profile starts with: sprint on
+    /// the left stick, jump on A, duck on B.
+    #[default]
     Experimental,
     /// The experimental layout for the left-handed.
     LeftHanded,
 }
 
 impl Layout {
+    /// Every layout, in the order Ravana takes one when the game's prompts
+    /// fit more than one: the game's own first.
+    pub const ALL: [Self; 3] = [Self::Experimental, Self::Standard, Self::LeftHanded];
+
     /// The layout `name` names in `ravana.toml`.
     #[must_use]
     pub fn named(name: &str) -> Option<Self> {
@@ -110,6 +116,69 @@ impl Layout {
             "experimental" => Some(Self::Experimental),
             "experimental-left" => Some(Self::LeftHanded),
             _ => None,
+        }
+    }
+
+    /// Its name in `ravana.toml`.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Standard => "standard",
+            Self::Experimental => "experimental",
+            Self::LeftHanded => "experimental-left",
+        }
+    }
+
+    /// Its bit in a set of layouts.
+    #[must_use]
+    pub const fn bit(self) -> u8 {
+        match self {
+            Self::Standard => 1,
+            Self::Experimental => 2,
+            Self::LeftHanded => 4,
+        }
+    }
+}
+
+/// The halves of the game's controls it chooses a layout for apart: on
+/// foot, and in vehicles.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Family {
+    /// On foot, aiming, swimming, under a parachute and in a fist fight.
+    OnFoot,
+    /// Driving, riding a bicycle and flying.
+    Vehicle,
+}
+
+impl Family {
+    /// Both halves.
+    pub const ALL: [Self; 2] = [Self::OnFoot, Self::Vehicle];
+
+    /// The half `situation` belongs to.
+    #[must_use]
+    pub const fn of(situation: Situation) -> Self {
+        match situation {
+            Situation::Vehicle | Situation::Bicycle | Situation::Aircraft => Self::Vehicle,
+            Situation::OnFoot
+            | Situation::OnFootAim
+            | Situation::Melee
+            | Situation::Swimming
+            | Situation::Parachute => Self::OnFoot,
+        }
+    }
+
+    /// Its place among [`Family::ALL`].
+    #[must_use]
+    pub const fn index(self) -> usize {
+        self as usize
+    }
+
+    /// The half in words.
+    #[must_use]
+    pub const fn words(self) -> &'static str {
+        match self {
+            Self::OnFoot => "on foot",
+            Self::Vehicle => "in vehicles",
         }
     }
 }

@@ -148,7 +148,7 @@ impl Table {
         let mut problems = Vec::new();
         let actions: Vec<Vec<Action>> = LAYERS
             .iter()
-            .map(|layer| layer::actions(*layer, settings.layout, settings.view_button))
+            .map(|layer| layer::actions(*layer, settings.layout_for(*layer), settings.view_button))
             .collect();
         for change in &controls.changes {
             check_change(change, &actions[change.layer.index()], &mut problems);
@@ -180,7 +180,14 @@ impl Table {
                     &mut problems,
                 );
             }
-            let outputs = outputs_of(layer, own, &keys, settings.layout, controls, &mut problems);
+            let outputs = outputs_of(
+                layer,
+                own,
+                &keys,
+                settings.layout_for(layer),
+                controls,
+                &mut problems,
+            );
             let changed = own
                 .iter()
                 .map(|action| {

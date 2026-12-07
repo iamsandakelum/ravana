@@ -8,12 +8,16 @@
 //! action of another situation than the one the keys follow, or one the
 //! game's layout places on another button than the one the game draws,
 //! shows the key of the button in the situation in effect, as every prompt
-//! did before.
+//! did before. The button the game draws an input on also tells which of
+//! its layouts the game is in, so the keys follow it.
+
+use std::sync::OnceLock;
 
 use crate::action::{Control, Kind, Side, Target};
 use crate::bindings::Table;
 use crate::key::Key;
-use crate::layer::Layer;
+use crate::layer::{self, Layer, ViewButton};
+use crate::layout::{Family, Layout};
 
 /// The most actions one input stands for.
 pub const PLACES: usize = 3;
@@ -219,6 +223,66 @@ pub fn position(hash: u32) -> Option<usize> {
     INPUTS.iter().position(|input| input.hash == hash)
 }
 
+/// What the game drawing an input on a button says of its layout.
+struct Probe {
+    /// The half of the controls the input's actions belong to, when they
+    /// all belong to one.
+    family: Option<Family>,
+    /// The controls each layout of [`Layout::ALL`] presses the input's
+    /// actions on, in its order.
+    controls: [[Option<Control>; PLACES]; 3],
+}
+
+/// The probes of [`INPUTS`], in its order, made once.
+fn probes() -> &'static [Probe] {
+    static PROBES: OnceLock<Vec<Probe>> = OnceLock::new();
+    PROBES.get_or_init(|| INPUTS.iter().map(probe).collect())
+}
+
+/// The probe of `input`.
+fn probe(input: &Input) -> Probe {
+    let families: Vec<Option<Family>> = input
+        .places
+        .iter()
+        .map(|(layer, _)| layer.situation().map(Family::of))
+        .collect();
+    let family = families
+        .first()
+        .copied()
+        .flatten()
+        .filter(|first| families.iter().all(|other| *other == Some(*first)));
+    let mut controls = [[None; PLACES]; 3];
+    for (column, layout) in Layout::ALL.into_iter().enumerate() {
+        for (row, (layer, name)) in input.places.iter().enumerate().take(PLACES) {
+            controls[column][row] = layer::actions(*layer, layout, ViewButton::Camera)
+                .into_iter()
+                .find(|action| action.name == *name)
+                .and_then(|action| match action.target {
+                    Target::Press(control, _) | Target::Axis(control) => Some(control),
+                    Target::Walk | Target::Nothing => None,
+                });
+        }
+    }
+    Probe { family, controls }
+}
+
+/// The layouts under which the game draws the input named by `hash` on
+/// the pad's `control`, as bits of [`Layout::bit`], with the half of the
+/// controls they are chosen for: those placing one of its actions on that
+/// control. `None` for an input prompts do not know, or whose actions lie
+/// in both halves.
+#[must_use]
+pub fn drawn(hash: u32, control: Control) -> Option<(Family, u8)> {
+    let probe = probes().get(position(hash)?)?;
+    let family = probe.family?;
+    let layouts = Layout::ALL
+        .into_iter()
+        .zip(&probe.controls)
+        .filter(|(_, pressed)| pressed.contains(&Some(control)))
+        .fold(0, |layouts, (layout, _)| layouts | layout.bit());
+    Some((family, layouts))
+}
+
 /// The situation whose actions a layer's prompts look up: on foot for a
 /// passenger seat and a situation Ravana cannot read, whose actions are on
 /// foot's.
@@ -253,7 +317,7 @@ fn action_key(table: &Table, layer: Layer, name: &str) -> Option<(Control, Kind,
 /// Whether `layer` is a situation of the world, as against a menu, the
 /// map, typing or Ravana's own menu.
 const fn of_the_world(layer: Layer) -> bool {
-    matches!(layer.kind(), crate::layer::Kind::Base)
+    matches!(layer.kind(), layer::Kind::Base)
 }
 
 /// The actions `input` stands for while the keys follow `base`, each as

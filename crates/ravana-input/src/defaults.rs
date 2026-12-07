@@ -79,6 +79,7 @@ const DRIVING: &[(&str, &[&str])] = &[
     ("indicate_left", &["Left"]),
     ("indicate_right", &["Right"]),
     ("ilo", &["Up"]),
+    ("hud_navigate", &["Down"]),
 ];
 
 /// Riding a bicycle; what it shares with driving is inherited.

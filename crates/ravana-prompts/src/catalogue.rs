@@ -230,7 +230,7 @@ mod tests {
     /// situation in menus and the map. Entering a car shows F on foot and in
     /// menus alike, the handbrake Space in menus and nothing on foot, where
     /// its button's key is shown, ducking at the wheel X beside the
-    /// headlights' H on the same button.
+    /// headlights' H on the same button, B in the game's own layout.
     #[test]
     fn holds_the_inputs_actions() {
         let table = Table::build(&Controls::default()).unwrap();
@@ -270,11 +270,11 @@ mod tests {
         let driving = Stack::Base(Layer::Driving, None);
         assert_eq!(
             first(driving, "INPUT_VEH_DUCK"),
-            (Control::X, single("X"), Layer::Driving)
+            (Control::B, single("X"), Layer::Driving)
         );
         assert_eq!(
             first(driving, "INPUT_VEH_HEADLIGHT"),
-            (Control::X, single("H"), Layer::Driving)
+            (Control::B, single("H"), Layer::Driving)
         );
         let bicycle = Stack::Base(Layer::Bicycle, None);
         assert_eq!(

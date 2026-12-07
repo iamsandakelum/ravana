@@ -6,6 +6,7 @@ use crate::bindings::Table;
 use crate::context::{Context, Micros};
 use crate::key::Key;
 use crate::layer::{Layer, Stack};
+use crate::layout::Layout;
 use crate::pad::{self, Pad};
 use crate::settings::{Aim, Controls, parse};
 
@@ -45,11 +46,15 @@ impl Run {
         Self::with(stack, &Controls::default())
     }
 
-    /// A run with `controls` in `stack`.
+    /// A run with `controls` in `stack`, under the standard layout on foot
+    /// and in vehicles, which these tests read buttons against.
     fn with(stack: Stack, controls: &Controls) -> Self {
+        let mut controls = controls.clone();
+        controls.settings.layout = Layout::Standard;
+        controls.settings.vehicle_layout = Layout::Standard;
         let mut run = Self {
             mapper: Mapper::default(),
-            table: Table::build(controls).unwrap(),
+            table: Table::build(&controls).unwrap(),
             context: Context {
                 stack,
                 soft_menu: false,
