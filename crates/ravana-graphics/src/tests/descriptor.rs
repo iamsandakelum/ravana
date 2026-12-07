@@ -716,7 +716,8 @@ fn console(
 }
 
 /// Cases 8.70 to 8.72 with values of their own: filters, comparisons,
-/// levels of detail, address modes and bias.
+/// levels of detail, address modes and bias, the bias read from word 12,
+/// where the game's sampler builder puts it, and never from word 11.
 #[test]
 fn samplers() {
     let plain = pc_sampler(&console((1, 0, 2), 0, 3, (0.0, 640.0), 0));
@@ -749,15 +750,22 @@ fn samplers() {
             taken
         );
     }
-    let bias = |value: f32| {
+    let bias = |word: usize, value: f32| {
         let mut words = console((0, 0, 1), 0, 1, (0.0, 1.0), 0);
-        words[11] = value.to_bits();
+        words[word] = value.to_bits();
         f32::from_bits(pc_sampler(&words)[4])
     };
     assert_eq!(
-        (bias(30.0), bias(-30.0), bias(f32::NAN), bias(2.5)),
-        (15.99, -16.0, 0.0, 2.5)
+        (
+            bias(12, 30.0),
+            bias(12, -30.0),
+            bias(12, f32::NAN),
+            bias(12, 2.5),
+            bias(12, -1.75)
+        ),
+        (15.99, -16.0, 0.0, 2.5, -1.75)
     );
+    assert_eq!((bias(11, -1.75), bias(11, 2.5)), (0.0, 0.0));
     assert_eq!(pc_sampler(&console((0, 0, 1), 0, 1, (0.0, 1.0), 42))[6], 1);
 }
 

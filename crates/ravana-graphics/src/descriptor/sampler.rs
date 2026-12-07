@@ -3,9 +3,11 @@
 //! filters (point 0, bilinear 1, anisotropic point 2, anisotropic
 //! bilinear 3), 3 the mip filter (none 0, point 1, linear 2), 5 the
 //! reduction (plain 0, minimum 1, maximum 2), 6 to 8 the address modes,
-//! 9 and 10 the least and most level of detail, 11 the bias, 13 the
+//! 9 and 10 the least and most level of detail, 12 the bias, 13 the
 //! anisotropy, 16 the comparison and 17 to 20 the border colour; the rest
-//! tune the console's hardware and are not read.
+//! tune the console's hardware and are not read. The game's samplers carry
+//! their bias, or the one its upscaler sets for them all, in word 12 and
+//! leave word 11 zero.
 
 /// The PC's anisotropic filter.
 const ANISOTROPIC: u32 = 0x55;
@@ -21,6 +23,9 @@ const LEAST_BIAS: f32 = -16.0;
 
 /// The most bias.
 const MOST_BIAS: f32 = 15.99;
+
+/// The console's word that holds the bias.
+const BIAS: usize = 12;
 
 /// The PC reduction of a plain filter.
 const PLAIN: u32 = 0;
@@ -78,10 +83,10 @@ pub fn pc_sampler(words: &[u32; 27]) -> [u32; 13] {
             CLAMP
         }
     };
-    let bias = if float(11).is_nan() {
+    let bias = if float(BIAS).is_nan() {
         0.0
     } else {
-        float(11).clamp(LEAST_BIAS, MOST_BIAS)
+        float(BIAS).clamp(LEAST_BIAS, MOST_BIAS)
     };
     let anisotropy = if anisotropic {
         words[13].clamp(1, 16)
