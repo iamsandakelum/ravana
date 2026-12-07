@@ -3,8 +3,10 @@
 //! frames a second or more nothing does. Below that the PC's memory does
 //! when it is short, the card's memory when its use is over its budget, and
 //! otherwise the longest of the card's busy time, the submitting thread's
-//! preparing and the list threads' applying, a frame each; the card's taken
-//! where the submitting thread spent most of its preparing waiting for it.
+//! preparing and one list thread's applying, the list threads' time shared
+//! among them, a frame each, so that each is the time one worker had in the
+//! frame; the card's taken where the submitting thread spent most of its
+//! preparing waiting for it.
 
 use ravana_sys::memory::MemoryStatus;
 
@@ -175,22 +177,22 @@ pub(super) fn judge(inputs: &Inputs<'_>) -> Option<(Limit, Option<Cut>)> {
             });
         return Some((Limit::CardMemory, cut));
     }
-    let card = inputs.busy.map_or(0.0, |busy| busy / 100.0 * frame);
+    let card = inputs.busy.map(|busy| busy / 100.0 * frame);
     let longest = inputs.second.and_then(longest_part);
     let preparing = inputs.second.map_or(0.0, |second| second.preparing);
     let waiting = longest.is_some_and(|(short, _, _)| WAITS.contains(&short));
-    let applying = inputs.lists.map_or(0.0, |lists| lists.applying);
+    let applying = inputs.lists.map_or(0.0, |lists| lists.per_thread());
     let card_cut = || {
         let drawn = inputs
             .drawn
             .map(|[width, height]| format!("{width}X{height}"));
         Cut {
             name: String::from("RESOLUTION DRAWN"),
-            figure: drawn.unwrap_or_else(|| format!("{card:.1}")),
+            figure: drawn.unwrap_or_else(|| format!("{:.1}", card.unwrap_or(0.0))),
             unit: if inputs.drawn.is_some() { "" } else { " MS" },
         }
     };
-    if waiting || (card >= preparing && card >= applying) {
+    if waiting || card.is_some_and(|card| card >= preparing && card >= applying) {
         return Some((Limit::Card, Some(card_cut())));
     }
     if applying > preparing {
@@ -258,6 +260,7 @@ mod tests {
             lists: Some(Lists {
                 applied: 70.0,
                 applying: 10.0,
+                threads: 1.0,
             }),
             video: Some(VideoMemory {
                 budget: 7 << 30,
@@ -321,6 +324,7 @@ mod tests {
             lists: Some(Lists {
                 applied: 70.0,
                 applying: 35.0,
+                threads: 1.0,
             }),
             ..base
         };
@@ -329,5 +333,72 @@ mod tests {
             (limit, cut.unwrap().figure),
             (Limit::Lists, String::from("0.50"))
         );
+    }
+
+    /// A second of a frame of `frame` milliseconds whose preparing takes
+    /// `preparing`, sends its longest part.
+    fn preparing(frame: f64, preparing: f64) -> Second {
+        Second {
+            frame,
+            preparing,
+            ..second("SENDS")
+        }
+    }
+
+    /// Like with like, a frame each: the card's busy share of the frame,
+    /// the submitting thread's preparing, and one list thread's applying,
+    /// the threads' time shared among eight. Under the palms of the run at
+    /// 10.9 frames a second the card busy 74% of 91.7 ms is the limit,
+    /// though the threads spent 419 ms in all; in the low view at 17.0 the
+    /// card busy 85% of 58.9 ms is; with the card's busy time not read,
+    /// eight threads' 224 ms, 28 ms a thread, do not pass 28.5 ms of
+    /// preparing, while 419 ms, 52.4 a thread, pass 47.3; and one thread's
+    /// 35 ms passes 30 ms of preparing.
+    #[test]
+    fn judges_like_with_like() {
+        let pools = [];
+        let lists = |applying: f64, threads: f64| {
+            Some(Lists {
+                applied: 46_436.0,
+                applying,
+                threads,
+            })
+        };
+        let palms = preparing(91.7, 47.3);
+        let base = Inputs {
+            rate: Some((10.9, 91.7)),
+            busy: Some(74.0),
+            second: Some(&palms),
+            lists: lists(419.0, 8.0),
+            video: None,
+            pc: Some(pc(10 << 30)),
+            pools: &pools,
+            ram: 21 << 30,
+            drawn: Some([1280, 720]),
+        };
+        assert_eq!(judge(&base).unwrap().0, Limit::Card);
+        let low_second = preparing(58.9, 28.5);
+        let low = Inputs {
+            rate: Some((17.0, 58.9)),
+            busy: Some(85.0),
+            second: Some(&low_second),
+            lists: lists(224.0, 8.0),
+            ..base
+        };
+        assert_eq!(judge(&low).unwrap().0, Limit::Card);
+        let unread = Inputs { busy: None, ..low };
+        assert_eq!(judge(&unread).unwrap().0, Limit::Submitting);
+        let (limit, cut) = judge(&Inputs { busy: None, ..base }).unwrap();
+        assert_eq!(limit, Limit::Lists);
+        assert_eq!(cut.unwrap().figure, "0.01");
+        let one_second = preparing(50.0, 30.0);
+        let one = Inputs {
+            rate: Some((20.0, 50.0)),
+            busy: Some(40.0),
+            second: Some(&one_second),
+            lists: lists(35.0, 1.0),
+            ..base
+        };
+        assert_eq!(judge(&one).unwrap().0, Limit::Lists);
     }
 }

@@ -1413,14 +1413,16 @@ the screen's edge.
 |---|---|
 | <kbd>F1</kbd> | Shows or hides the counter, a small pill in the top left corner: `30 FPS`, the frame rate the game draws, and only while frame generation makes frames `, 61 FG (x2)`, the rate it shows and the frames it shows for each one drawn; its dot is gold at 30 or more, ember below and crimson below 20 |
 | <kbd>F2</kbd> | Shows or hides the full panel |
-| <kbd>F3</kbd> | Shows or hides the extended figures, beside the full panel: where the frame goes, as a bar of the submitting thread's preparing with its longest parts in rows, the list threads' time and a call's cost, and the card's busy time; where the card's memory goes, as a bar of textures, the room in their blocks, Ravana's buffers on the card, what was made apart and the rest against the budget, the card's memory Windows moved into the PC's memory for want of budget (spilled, which the card reads over the bus), Ravana's own memory in the PC's memory against all the card reads there, and the copies against Ravana's line on the card; the submission line, what goes up to the card and comes back with the reading from disk, what held a frame, and the draws and any left out |
+| <kbd>F3</kbd> | Shows or hides the extended figures, beside the full panel: where the frame goes, as a bar of the submitting thread's preparing with its longest parts in rows, a list thread's time, the list threads' shared among them, and a call's cost, and the card's busy time; where the card's memory goes, as a bar of textures, the room in their blocks, Ravana's buffers on the card, what was made apart and the rest against the budget, the card's memory Windows moved into the PC's memory for want of budget (spilled, which the card reads over the bus), Ravana's own memory in the PC's memory against all the card reads there, and the copies against Ravana's line on the card; the submission line, what goes up to the card and comes back with the reading from disk, what held a frame, and the draws and any left out |
 | <kbd>F4</kbd> | Opens or closes the settings menu, a panel like the others at the top in the middle of the picture, or beside the other panels when they show; on a controller, press both sticks together. While it is open the game gets no keys, mouse or controller |
 
 The full panel stands in the top left corner, about half as wide as it is
 tall, a row for each fact with its title in full at the left and its value at
 the right, in sections under gold titles: the frame rate, frame time and
 longest frame of the last second, what holds the frame rate down below 30 (the
-GPU, the submitting thread, the list threads, the card's memory or the PC's)
+GPU, the submitting thread, the list threads, the card's memory or the PC's;
+the card's busy time, the submitting thread's preparing and one list thread's
+share of the list threads' time, each the time one worker had in the frame)
 and the one thing to cut first in it, such as the submitting thread's longest
 part or the card's largest pool; the console and the game's build; the output,
 the upscaler, the resolution it draws at, frame generation and ray tracing;
