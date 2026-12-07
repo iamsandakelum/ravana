@@ -209,6 +209,47 @@ impl Tracker {
     }
 }
 
+/// The most times the phone's screen starting or stopping to show is told.
+pub(crate) const PHONE_TOLD: u32 = 8;
+
+/// The phone's screen as last read, for the log: whether it tracks the
+/// phone being up is not known yet, so the first few times it starts or
+/// stops showing are told, and the keys do not follow it.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct Phone {
+    /// Whether it showed at the last read; none before the first.
+    last: Option<bool>,
+    /// The changes told so far.
+    told: u32,
+}
+
+impl Phone {
+    /// Whether to tell that the screen now `shows`: when it changed since
+    /// the last read and fewer than [`PHONE_TOLD`] changes were told; the
+    /// first read only notes it.
+    pub(crate) fn change(&mut self, shows: bool) -> Option<bool> {
+        let before = self.last.replace(shows);
+        if before.is_none_or(|before| before == shows) || self.told >= PHONE_TOLD {
+            return None;
+        }
+        self.told += 1;
+        Some(shows)
+    }
+
+    /// The changes told so far.
+    pub(crate) const fn told(self) -> u32 {
+        self.told
+    }
+}
+
+/// `stack` in words: its base, and the layer over it or the menu it is.
+pub(crate) fn stack_words(stack: Stack) -> String {
+    match stack {
+        Stack::Base(base, Some(over)) => format!("{} with the {}", base.words(), over.words()),
+        Stack::Base(base, None) | Stack::Exclusive(base) => base.words().to_owned(),
+    }
+}
+
 /// The context in effect, packed: the stack's index, the soft-menu bit,
 /// and the count of changes.
 static WORD: AtomicU64 = AtomicU64::new(0);
@@ -250,7 +291,10 @@ pub fn current() -> (Context, u32) {
 
 #[cfg(test)]
 mod tests {
-    use super::{Context, Seat, Signals, Tracker, Vehicle, current, derive, publish};
+    use super::{
+        Context, PHONE_TOLD, Phone, Seat, Signals, Tracker, Vehicle, current, derive, publish,
+        stack_words,
+    };
     use crate::layer::{Layer, Stack};
 
     /// Signals in game: a player, nothing shown.
@@ -412,5 +456,38 @@ mod tests {
         };
         publish(wheel, 7);
         assert_eq!(current(), (wheel, 7));
+    }
+
+    /// The phone's screen is told each time it starts or stops showing,
+    /// not at the first read nor while it stays as it was, and only the
+    /// first few times.
+    #[test]
+    fn phone_screen_told_a_few_times() {
+        let mut phone = Phone::default();
+        assert_eq!(phone.change(false), None);
+        assert_eq!(phone.change(false), None);
+        assert_eq!(phone.change(true), Some(true));
+        assert_eq!(phone.change(true), None);
+        assert_eq!(phone.change(false), Some(false));
+        let mut told = 2;
+        for shows in [true, false].into_iter().cycle().take(20) {
+            told += u32::from(phone.change(shows).is_some());
+        }
+        assert_eq!(told, PHONE_TOLD);
+        assert_eq!(phone.told(), PHONE_TOLD);
+        let mut showing = Phone::default();
+        assert_eq!(showing.change(true), None);
+        assert_eq!(showing.change(false), Some(false));
+    }
+
+    /// A stack in words: its base, the layer over it, or the menu.
+    #[test]
+    fn stacks_in_words() {
+        assert_eq!(stack_words(Stack::Base(Layer::Driving, None)), "driving");
+        assert_eq!(
+            stack_words(Stack::Base(Layer::OnFoot, Some(Layer::Wheel))),
+            "on foot with the wheel"
+        );
+        assert_eq!(stack_words(Stack::Exclusive(Layer::Menu)), "menu");
     }
 }
