@@ -297,9 +297,12 @@ impl Work {
 }
 
 /// How many of one queue's submissions are prepared as one at most, and
-/// the most lists they hold: none joined unless flights are on.
+/// the most lists they hold: none joined unless flights are on, nor while
+/// a take of scratch descriptor slots waits for slots to come back, as
+/// each submission prepared then goes to the card on its own at once, its
+/// lists' slots with it.
 fn joins() -> (usize, usize) {
-    if !crate::list::flights::on() {
+    if !crate::list::flights::on() || crate::descriptor::scratch::starving() {
         return (1, 1);
     }
     let read = |number: &Number, unset: usize| {
@@ -617,6 +620,13 @@ pub(crate) fn wanted() -> bool {
 pub(crate) fn line() -> Option<&'static SubmitLine<LineJob>> {
     let line = LINE.get_or_init(|| SubmitLine::new(super::forces()));
     SERVED.get_or_init(|| start(line)).then_some(line)
+}
+
+/// Whether the line's thread runs and has work it can do without waiting
+/// for anything more, which sends submissions, their lists' scratch slots
+/// with them, to the card.
+pub fn line_busy() -> bool {
+    running().is_some_and(SubmitLine::busy)
 }
 
 /// The line, when its thread runs; never starts it.

@@ -1,6 +1,7 @@
 //! Spec 08 cases 8.16 to 8.20: the line's rules on a kind of work of the
 //! tests' own (waits on a fence, runs, a slow run behind a gate, signals,
-//! presents, groups that join up to three), with values of their own.
+//! presents, groups that join up to three), with values of their own; and
+//! when the line counts as busy, sending what scratch slots wait for.
 
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
@@ -473,4 +474,33 @@ fn taking_along_lets_the_line_be_put_to() {
     assert!(waited < TAKING / 2, "the put waited {waited:?}");
     look(&line);
     assert_eq!(record.ran(), ["lagging-a+lagging-b", "free"]);
+}
+
+/// The line is busy, so takes of scratch slots wait for what it sends,
+/// from a step that finds work until a look finds nothing more: while a
+/// slow run behind a gate is done, and neither once the look is over nor
+/// while all it holds stands at a fence that is not there.
+#[test]
+fn busy_from_free_work_until_none_is_left() {
+    let (line, record, fence) = parts();
+    let gate = Arc::new(Gate::default());
+    let slow = Fake::Slow(String::from("slow"), Arc::clone(&record), Arc::clone(&gate));
+    line.put(1, vec![slow]);
+    let idle_at_first = !line.busy();
+    let line = Arc::new(line);
+    let looking = {
+        let line = Arc::clone(&line);
+        std::thread::spawn(move || look(&line))
+    };
+    within_a_second(|| gate.state.lock().unwrap_or_else(PoisonError::into_inner).0);
+    let working = line.busy();
+    gate.state.lock().unwrap_or_else(PoisonError::into_inner).1 = true;
+    gate.opened.notify_all();
+    assert!(looking.join().is_ok());
+    let done = !line.busy();
+    line.put(1, vec![wait(&fence, 1, &record), run("held", &record)]);
+    look(&line);
+    let standing = !line.busy();
+    assert!(idle_at_first && working && done && standing);
+    assert_eq!(record.ran(), ["slow"]);
 }
