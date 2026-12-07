@@ -159,20 +159,18 @@ impl Ring {
     }
 
     /// Gives back `count` slots from `first`, the ones taken among them
-    /// counted free again: how many were.
+    /// counted free again, the run cleared in one step: how many were.
     pub(crate) fn give_back(&mut self, first: u32, count: u32) -> u32 {
-        let end = first.saturating_add(count);
-        let mut freed = 0;
-        for slot in first..end {
-            if let Some(flag) = self
-                .taken
-                .get_mut(usize::try_from(slot).unwrap_or(usize::MAX))
-                && *flag
-            {
-                *flag = false;
-                freed += 1;
-            }
-        }
+        let length = self.taken.len();
+        let start = usize::try_from(first).unwrap_or(length).min(length);
+        let end = usize::try_from(first.saturating_add(count))
+            .unwrap_or(length)
+            .min(length);
+        let Some(run) = self.taken.get_mut(start..end) else {
+            return 0;
+        };
+        let freed = u32::try_from(run.iter().filter(|&&taken| taken).count()).unwrap_or(0);
+        run.fill(false);
         self.free += freed;
         self.refused = u32::MAX;
         freed
@@ -275,17 +273,20 @@ impl Scratch {
         found
     }
 
-    /// Gives back `count` slots from `first`, held by a list sent to the
-    /// card when `flew`; the takers waiting are told.
-    pub(crate) fn give_back(&self, first: u32, count: u32, flew: bool) {
+    /// Gives back every run of `runs`, each its first slot and its count,
+    /// under one lock of the ring, `flew` of their slots held by lists sent
+    /// to the card; the takers waiting are told once.
+    pub(crate) fn give_back_runs(&self, runs: impl IntoIterator<Item = (u32, u32)>, flew: u32) {
         let mut ring = self.ring();
-        let freed = ring.give_back(first, count);
-        if flew {
-            let before = ring.flying();
-            ring.landed(count);
-            TALLY[FLYING].fetch_sub(u64::from(before - ring.flying()), Ordering::Relaxed);
-        }
+        let freed: u32 = runs
+            .into_iter()
+            .map(|(first, count)| ring.give_back(first, count))
+            .sum();
+        let before = ring.flying();
+        ring.landed(flew);
+        let landed = before - ring.flying();
         drop(ring);
+        TALLY[FLYING].fetch_sub(u64::from(landed), Ordering::Relaxed);
         TALLY[TAKEN].fetch_sub(u64::from(freed), Ordering::Relaxed);
         self.back.notify_all();
     }
