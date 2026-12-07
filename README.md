@@ -47,7 +47,6 @@ game's own code on your PC.
 <a href="#settings">Settings</a> ·
 <a href="#faq">FAQ</a> ·
 <a href="#troubleshooting">Troubleshooting</a> ·
-<a href="#status">Status</a> ·
 <a href="#for-developers">For developers</a> ·
 <a href="#forking">Forking</a>
 
@@ -61,7 +60,7 @@ game's own code on your PC.
 > with less memory and no stutter. Today it loads the story and draws it on the
 > graphics card, upscaled by DLSS, with sound, a controller or the keyboard and
 > mouse. The frame rate, still well short of 30, and the last faults in the
-> picture are what is being fixed now. [Status](#status) lists exactly what works.
+> picture are what is being fixed now. The badges above show what works today.
 
 > [!WARNING]
 > **Graphics card with 8 GB of memory or less? Use the Series S profile.** Pick
@@ -133,8 +132,7 @@ being comfortably playable:
 > [!NOTE]
 > Ravana's column describes how Ravana is built. The story loads and plays on
 > Ravana, but its frame rate is still short of 30, so that row is still a goal. Each goal rests
-> on the [measurements](#measured-on-the-reference-laptop) taken so far, and the
-> [status list](#status) shows what is done.
+> on the [measurements](#measured-on-the-reference-laptop) taken so far.
 
 ## What you need
 
@@ -1768,86 +1766,6 @@ NVIDIA card, run `ravana get aftermath` once, set `RAVANA_AFTERMATH` to a folder
 (`$env:RAVANA_AFTERMATH = "C:\dumps"`) and play to the loss again. Send the
 newest log with everything that folder then holds: the `.nv-gpudmp` dump, its
 `.json` and the `.nvdbg` files. Unset it afterwards, as it slows shader builds.
-
-## Status
-
-**What plays today**
-- [x] The game boots on Ravana, as its own process at its console address, with Ravana's runtime inside it
-- [x] The game runs through a five-minute test at its own 30 frames per second without a crash, with sound
-- [x] The game's menus and the intro video drawn on the graphics card
-- [x] Controllers, and the keyboard and mouse in menus and the first screens, every key changeable in `ravana.toml`
-- [x] Full screen on the NVIDIA card at the display's own resolution, with frames straight to the display
-- [x] Saves, kept safe in Ravana's data folder
-- [x] The opening's movie cards, the game's name card among them, play to their end at any frame rate (`RAVANA_TITLE_SYNC`)
-- [x] The keyboard and mouse in play, with prompts that show your keys in the game's own icon style
-- [x] The in-game menu (<kbd>F4</kbd>): Ravana's settings and the game's own, taking hold while you play, with search, Stats and About
-- [x] The story, loaded and drawn on the graphics card, upscaled by DLSS
-- [ ] **The story's picture and speed** ← the frame rate, still short of 30, is what is being fixed now; bright window, door and hair edges flickering under DLSS have their fixes in this release (the scene drawn on 16-pixel lines, NIS kept within its neighbours), being checked in play
-
-<details>
-<summary><b>In detail</b></summary>
-
-**Console services** *(done)*
-- [x] Memory, drives and files, DirectStorage, sound, the game runtime's services, the window and the network guard
-- [x] The game's own libraries, loaded and started by Ravana
-- [x] Network kept off: the game never reaches the internet, not even its crash uploader
-- [x] Input system: one controller that is your controllers, keyboard and mouse together
-- [x] The console's texture packing, BCPack, unpacked bit for bit for every format the game uses, once you import its tables
-- [x] The store's queries, answered as an offline console: the game is owned outright, with no add-ons
-- [x] The keyboard and mouse checked in play, with the prompts
-- [ ] One-to-one mouse aim as the default, and a controls page in a menu
-
-**Shader translator**
-- [ ] The console's 64-lane programs lowered to the PC's 32-lane waves
-  - [x] Every shader the game ships read and its console graphics code decoded, with nothing unknown (`ravana shaders`)
-  - [x] PC shader programs written entirely by Ravana (no Microsoft compiler needed)
-  - [x] 25,682 of the 25,694 programs it takes are translated
-  - [x] Every translated program passes Microsoft's validator, except 71 mesh programs whose output is larger than the validator's 32 KiB limit for mesh programs
-  - [ ] The last 12 programs (in progress)
-
-**Graphics** ← it draws the story; its picture and frame rate are being fixed
-- [x] Device, queues, fences and command lists
-- [x] The game's memory copied for the card, refreshed with only what the game wrote since
-- [x] Descriptor heaps on the card, with render-target, depth and buffer views
-- [x] Texture copies on the card, with the game's clears and barriers, kept within the card's and the PC's room
-- [x] Pipelines built by background workers, and ahead of play by `ravana warm` from the book of those the game made
-- [x] Screen output, with the frame rate, the time a frame takes and the draws a frame in the window's title
-- [x] Ray tracing off, the default, or the game's own rays on the shader cores, chosen on the launch screen and in the in-game menu (`[graphics] ray_tracing`)
-- [x] Light for the places ray tracing would reach while it is off, estimated from each frame (`[graphics] dark_areas`)
-- [x] DLSS Super Resolution and DLAA in place of the game's own upscaler, through NVIDIA Streamline, with model M by default on RTX 40 and 50 (`[graphics] dlss_preset`)
-- [x] NVIDIA Image Scaling's sharpening of DLSS's picture at the strength set, none by default, as on the console (`[graphics] sharpening`)
-- [x] DLSS Frame Generation: 2x on RTX 40, up to 6x on RTX 50, every generated frame taken by DLSS
-- [ ] Frame generation given the game's picture without its interface and the game's own camera, so the interface stays clean and turns warp less (in progress)
-- [ ] AMD FSR upscaling in place of the game's own, through AMD's FidelityFX (`[graphics] upscaling = "fsr-quality"` and the other FSR modes): built, being checked in play
-- [ ] AMD FSR frame generation, two frames for each drawn on any card, beside DLSS or FSR upscaling, presented by AMD's swap chain (`[graphics] frame_generation = "fsr-2x"`): built, being checked in play
-- [ ] DXR hardware-accelerated ray tracing (`RAVANA_RAY_TRACING=hardware`): the game's structures built on the card with DXR 1.1 and compacted, and the walks of every traced program (global illumination, reflections, shadows) run as ray queries on the RT cores; being checked in play; structures are built from checked copies of the game's triangles, so a triangle past its vertex count no longer stops the card
-- [ ] The game's draws on the card: draws, dispatches, copy commands and memory read by address are in; the passes that bind resources by index are being written (in progress)
-
-</details>
-
-**The program and its screens**
-- [x] PC and dump check (`ravana doctor`)
-- [x] Double-click `ravana.exe` in the dump's folder to play: it finds the game itself
-- [x] Live panel while the game runs: frame pacing, memory, pipelines, streaming and news in plain words, then a summary of the run
-- [x] Clear, coloured log with a start-up banner, in the window when run from a script
-- [x] Live progress panel for long work: a bar, counts, speed and time left for every stage
-- [x] Single-file build (`cargo xtask dist`)
-- [x] Optional downloads with signature and hash checks (`ravana get`, or their rows on the launch screen)
-- [x] Every screen of `ravana.exe` in the live panel's look
-  - [x] `ravana doctor`, `ravana paths`, `ravana controls`, `ravana get`, `ravana census`, `ravana shaders` and the error screens
-  - [x] The warm-up panel, and the run's log view: nothing above the panel, <kbd>L</kbd> switches to every line above a compact panel and back, and a line that repeats shows once with its count
-  - [x] The help: `ravana --help`, `ravana COMMAND --help` and `ravana help COMMAND`, built from the command line's own definition
-- [x] A launch screen when you double-click `ravana.exe` or type `ravana`: Ravana's settings, the game's own with the console's values, the optional downloads, your saves and your logs
-- [x] In-game counter (<kbd>F1</kbd>), full panel (<kbd>F2</kbd>) and extended figures (<kbd>F3</kbd>)
-- [x] NVIDIA Aftermath crash dumps of a lost graphics card, for bug reports (`RAVANA_AFTERMATH`, `ravana get aftermath`)
-- [x] In-game menu (<kbd>F4</kbd>): pages, search, keyboard, mouse and controller, with Ravana's own settings, the game's own (taking hold while you play), Stats and About
-
-**What comes after**
-- [ ] The start screen in full
-- [ ] The story at a steady 30 fps on the reference laptop
-- [ ] One-to-one mouse aim as the default
-- [ ] Every shader and pipeline prepared before first play
-- [ ] Ray tracing decision and visual comparison with the console
 
 ## Measured on the reference laptop
 
