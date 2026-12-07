@@ -1,21 +1,23 @@
 //! Textures: arrays of two-dimensional layers, a cube's six faces among
-//! them, of one level or more, volumes and arrays of rows, filled and read
-//! back through buffers.
+//! them, of one level or more, volumes and arrays of rows, and targets
+//! pixel programs draw into, filled and read back through buffers.
 
 use std::mem::ManuallyDrop;
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_DEFAULT,
     D3D12_PLACED_SUBRESOURCE_FOOTPRINT, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_TEXTURE1D,
     D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_DIMENSION_TEXTURE3D,
-    D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
-    D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COMMON, D3D12_TEXTURE_COPY_LOCATION,
-    D3D12_TEXTURE_COPY_LOCATION_0, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-    D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, D3D12_TEXTURE_LAYOUT_UNKNOWN, ID3D12Resource,
+    D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS,
+    D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_FLAGS,
+    D3D12_RESOURCE_STATE_COMMON, D3D12_TEXTURE_COPY_LOCATION, D3D12_TEXTURE_COPY_LOCATION_0,
+    D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+    D3D12_TEXTURE_LAYOUT_UNKNOWN, ID3D12Resource,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
-    DXGI_FORMAT, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R32_FLOAT,
-    DXGI_FORMAT_R32_SINT, DXGI_FORMAT_R32_UINT, DXGI_FORMAT_R32G32_UINT,
-    DXGI_FORMAT_R32G32B32A32_FLOAT, DXGI_SAMPLE_DESC,
+    DXGI_FORMAT, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R11G11B10_FLOAT,
+    DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R32_SINT,
+    DXGI_FORMAT_R32_UINT, DXGI_FORMAT_R32G32_UINT, DXGI_FORMAT_R32G32B32A32_FLOAT,
+    DXGI_SAMPLE_DESC,
 };
 
 use crate::error::check;
@@ -41,6 +43,9 @@ pub enum TexelFormat {
     Rgba16Float,
     /// Four 32-bit floats.
     Rgba32Float,
+    /// Red and green as 11-bit floats and blue as a 10-bit one, none
+    /// signed.
+    R11g11b10Float,
 }
 
 impl TexelFormat {
@@ -54,13 +59,18 @@ impl TexelFormat {
             Self::Rgba8Unorm => DXGI_FORMAT_R8G8B8A8_UNORM,
             Self::Rgba16Float => DXGI_FORMAT_R16G16B16A16_FLOAT,
             Self::Rgba32Float => DXGI_FORMAT_R32G32B32A32_FLOAT,
+            Self::R11g11b10Float => DXGI_FORMAT_R11G11B10_FLOAT,
         }
     }
 
     /// Bytes per texel.
     pub const fn bytes(self) -> u32 {
         match self {
-            Self::R32Float | Self::R32Uint | Self::R32Sint | Self::Rgba8Unorm => 4,
+            Self::R32Float
+            | Self::R32Uint
+            | Self::R32Sint
+            | Self::Rgba8Unorm
+            | Self::R11g11b10Float => 4,
             Self::Rg32Uint | Self::Rgba16Float => 8,
             Self::Rgba32Float => 16,
         }
@@ -123,7 +133,33 @@ impl Texture {
         levels: u32,
         unordered: bool,
     ) -> D3dResult<Self> {
-        Self::made(gpu, format, (size, levels), unordered, Layout::Planes)
+        Self::made(
+            gpu,
+            format,
+            (size, levels),
+            flags(unordered),
+            Layout::Planes,
+        )
+    }
+
+    /// A texture of one layer and one level of `width` by `height` texels,
+    /// which pixel programs draw into.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the runtime refuses the texture.
+    pub(crate) fn target(
+        gpu: &Gpu,
+        format: TexelFormat,
+        [width, height]: [u32; 2],
+    ) -> D3dResult<Self> {
+        Self::made(
+            gpu,
+            format,
+            ([width, height, 1], 1),
+            D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS | D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+            Layout::Planes,
+        )
     }
 
     /// A volume of `depth` slices of `width` by `height` texels and one
@@ -138,7 +174,7 @@ impl Texture {
         size: [u32; 3],
         unordered: bool,
     ) -> D3dResult<Self> {
-        Self::made(gpu, format, (size, 1), unordered, Layout::Volume)
+        Self::made(gpu, format, (size, 1), flags(unordered), Layout::Volume)
     }
 
     /// An array of `layers` rows of `width` texels each, one-dimensional,
@@ -158,14 +194,13 @@ impl Texture {
             gpu,
             format,
             ([width, 1, layers], 1),
-            unordered,
+            flags(unordered),
             Layout::Rows,
         )
     }
 
     /// A texture of `levels` levels whose first is `width` by `height`
-    /// texels by `layers` layers lying as `layout` says, which programs read
-    /// and, when `unordered`, write.
+    /// texels by `layers` layers lying as `layout` says, made with `flags`.
     ///
     /// # Errors
     ///
@@ -174,18 +209,12 @@ impl Texture {
         gpu: &Gpu,
         format: TexelFormat,
         ([width, height, layers], levels): ([u32; 3], u32),
-        unordered: bool,
+        flags: D3D12_RESOURCE_FLAGS,
         layout: Layout,
     ) -> D3dResult<Self> {
         let properties = D3D12_HEAP_PROPERTIES {
             Type: D3D12_HEAP_TYPE_DEFAULT,
             ..Default::default()
-        };
-        let flags = if unordered {
-            D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS
-                | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS
-        } else {
-            D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS | D3D12_RESOURCE_FLAG_NONE
         };
         let desc = D3D12_RESOURCE_DESC {
             Dimension: match layout {
@@ -373,6 +402,15 @@ impl Texture {
             }
         }
         Ok(texels)
+    }
+}
+
+/// The flags of a texture programs read and, when `unordered`, write.
+fn flags(unordered: bool) -> D3D12_RESOURCE_FLAGS {
+    if unordered {
+        D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS
+    } else {
+        D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS | D3D12_RESOURCE_FLAG_NONE
     }
 }
 

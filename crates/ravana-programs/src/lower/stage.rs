@@ -5,7 +5,10 @@
 //! channel it has in the output element its target names: the position,
 //! the clip and cull distances the next two positions carry, or the
 //! parameter row an output entry gives. A 16-bit row's channels hold
-//! halves, each stored widened in the element its layout gives.
+//! halves, each stored widened in the element its layout gives. A render
+//! target's export of 16-bit floats, which the console's driver picks for
+//! targets of 16 bits a channel or fewer, stores each half widened exactly
+//! to the float it holds.
 
 use super::attempt::{Attempt, Form};
 use super::half::LOW;
@@ -14,7 +17,7 @@ use crate::dxil::op::Operation;
 use crate::dxil::signature::{Component, Element, Interpolation, Semantic};
 use crate::dxil::{self, Binary, Cast};
 use crate::front::ir::Value;
-use crate::native::{Stage, StageIo};
+use crate::native::{ColourExport, Stage, StageIo};
 use crate::stage_io::Target;
 
 /// Why an attribute input no element holds is missing.
@@ -157,15 +160,18 @@ impl Attempt<'_> {
     /// Lowers the export being lowered: each channel it has, stored in the output
     /// element its target names, a render target's row, depth, stencil or
     /// coverage; a row's channels no element covers, which nothing reads,
-    /// are dropped. A pixel program's last export under a guard discards
-    /// the pixel in the lanes the guard leaves out.
+    /// are dropped. A render target's 16-bit floats, where that form is
+    /// chosen for its export, are each widened exactly to the float it
+    /// holds. A pixel program's last export under a guard discards the
+    /// pixel in the lanes the guard leaves out.
     ///
     /// # Errors
     ///
-    /// Refuses an export I/O raising did not see, a compressed or
-    /// conditional export, positions past the first, primitives, a dword
-    /// stored to an output the console holds in 16 bits, and an output no
-    /// element holds; returns why a value is missing.
+    /// Refuses an export I/O raising did not see, a compressed export but a
+    /// render target's of 16-bit floats, a conditional export, positions
+    /// past the first, primitives, a dword stored to an output the console
+    /// holds in 16 bits, and an output no element holds; returns why a
+    /// value is missing.
     pub(super) fn export(&mut self) -> Result<(), &'static str> {
         let record = self
             .io
@@ -173,7 +179,11 @@ impl Attempt<'_> {
             .iter()
             .find(|export| export.site == self.site)
             .ok_or(NO_RECORD)?;
-        if record.compressed {
+        let halves = record.compressed;
+        if halves
+            && !matches!(record.target, Target::Color(index)
+                if self.native.export_of(index) == ColourExport::Float16)
+        {
             return Err(COMPRESSED);
         }
         let done = record.done;
@@ -189,19 +199,7 @@ impl Attempt<'_> {
         }
         match target {
             Target::Null | Target::Unread => Ok(()),
-            Target::Color(index) => {
-                let row = self.target_row(index).ok_or(NO_OUTPUT)?;
-                for (channel, value) in (0..).zip(channels) {
-                    let (Some(value), Some((id, offset, column))) =
-                        (value, covering(&self.out.outputs, row, channel))
-                    else {
-                        continue;
-                    };
-                    let bits = self.number(value)?;
-                    self.store_output(id, offset, column, bits);
-                }
-                Ok(())
-            }
+            Target::Color(index) => self.colour_export(index, channels, halves),
             Target::Depth => {
                 for (channel, value) in channels.into_iter().enumerate() {
                     let Some(value) = value else {
@@ -262,6 +260,41 @@ impl Attempt<'_> {
             }
             Target::Primitive | Target::PrimitiveOutput(_) => Err(PRIMITIVE),
         }
+    }
+
+    /// Lowers colour export `index` of `channels`, each stored in the
+    /// element covering its channel of the render target's row, a channel
+    /// no element covers dropped; where its channels hold `halves`, 16-bit
+    /// floats, each widened exactly to the float it holds.
+    ///
+    /// # Errors
+    ///
+    /// Refuses a target the signature lacks; returns why a value is
+    /// missing.
+    fn colour_export(
+        &mut self,
+        index: u8,
+        channels: [Option<Value>; 4],
+        halves: bool,
+    ) -> Result<(), &'static str> {
+        let row = self.target_row(index).ok_or(NO_OUTPUT)?;
+        for (channel, value) in (0..).zip(channels) {
+            let (Some(value), Some((id, offset, column))) =
+                (value, covering(&self.out.outputs, row, channel))
+            else {
+                continue;
+            };
+            let dword = self.number(value)?;
+            let bits = if halves {
+                let half = self.half_of(dword, channel % 2 == 1);
+                let wide = self.widened(half);
+                self.bits_of(wide)
+            } else {
+                dword
+            };
+            self.store_output(id, offset, column, bits);
+        }
+        Ok(())
     }
 
     /// The row of the render target the colour export `index` writes: the

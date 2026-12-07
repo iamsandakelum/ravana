@@ -14,6 +14,7 @@ use crate::emit::EmitError;
 use crate::emit::binding::{StructureView, UserWord, WordKind};
 use crate::emit::console_signature::{self, ConsoleSignatures};
 use crate::emit::early_depth::{EARLY_DEPTH, EarlyDepth};
+use crate::emit::exports::by_export;
 use crate::emit::ladder::{Emitted, Ladder, Rung};
 use crate::emit::named::whole_mesh_records;
 use crate::emit::program::Finished;
@@ -245,9 +246,10 @@ fn lifted_run(
 
 /// The container `data` holds, its program, the program readied by the
 /// front end and its signatures; where `options` take mesh records whole,
-/// the tessellation pass stores them so, and where they ask for a pixel
-/// program's quad-mask form, its signature reads the position in the row
-/// they give where it reads none.
+/// the tessellation pass stores them so, a pixel program's exports take
+/// the forms `options` give the render targets they write, and where they
+/// ask for a pixel program's quad-mask form, its signature reads the
+/// position in the row they give where it reads none.
 ///
 /// # Errors
 ///
@@ -273,6 +275,13 @@ fn readied<'a>(
         })?;
     if options.switches.mesh_records {
         whole_mesh_records(lift::key(data), &mut program);
+    }
+    let exports = options.switches.colour_exports;
+    if program.stage == Stage::Ps
+        && !exports.full()
+        && let Ok(read) = signatures_of(&container, program.stage)
+    {
+        program.export_as(by_export(&read.outputs, exports));
     }
     let prepared = prepare(&program)?;
     let mut signatures = signatures_of(&container, program.stage)?;

@@ -1052,7 +1052,7 @@ mod tests {
     use crate::object::{Object, S_OK, release};
     use crate::pipeline::record::{EARLY, MAKING, NOT_QUEUED, REQUESTED, Record, SCENE_INPUTS};
     use crate::pipeline::state::GraphicsState;
-    use crate::pipeline::translation::{Masked, Slot};
+    use crate::pipeline::translation::{Forms, Slot};
     use crate::pipeline::{Bytecode, GraphicsHead, Pipeline, create_graphics, intern};
     use crate::pipeline::{Shader, host_build, left_out};
     use std::sync::atomic::AtomicU64;
@@ -1431,7 +1431,7 @@ mod tests {
             short: String::from("61e54e90adccaf6a"),
             bytes: vec![0x61; 24],
             translation: Slot::default(),
-            masked: Masked::default(),
+            forms: Forms::default(),
             fill_light: None,
         });
         let record = Arc::new(Record::new(vec![shader], None));
@@ -1451,7 +1451,7 @@ mod tests {
             short: String::from(left_out::DEFAULT[0]),
             bytes: vec![0x02; 24],
             translation: Slot::default(),
-            masked: Masked::default(),
+            forms: Forms::default(),
             fill_light: None,
         });
         let record = Arc::new(Record::new(vec![shader], None));

@@ -8,10 +8,12 @@
 //! ignores; a depth bounds test the card lacks is dropped, said. A vertex
 //! pipeline drawing the console's rectangle lists gets the translator's
 //! geometry stage completing each rectangle, and is made without it, said,
-//! where the stage is refused or the pipeline with it is. A quad-mask
-//! variant takes its pixel stage's quad-mask form, or Ravana's mask stage
-//! where it has none, each reading the position in the row its first
-//! stage writes it, and writes every sample. The host
+//! where the stage is refused or the pipeline with it is. A graphics
+//! pipeline's pixel stage hands its render targets their colour as the
+//! console's driver has it handed over for their formats (`exports`). A
+//! quad-mask variant takes its pixel stage's quad-mask form, or Ravana's
+//! mask stage where it has none, each reading the position in the row its
+//! first stage writes it, and writes every sample. The host
 //! pipeline keeps where each stage's bindings went, the vertex buffer
 //! slots its inputs read and their byte offsets, for draws.
 
@@ -48,12 +50,12 @@ use windows::Win32::Graphics::Direct3D12::{
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_SAMPLE_DESC};
 use windows::core::{BOOL, HSTRING, Interface};
 
-use super::Shader;
 use super::library::{self, Library};
 use super::record::{Made, Record};
 use super::root::{self, Layout, StageRoots, Visibility};
 use super::state::{GraphicsState, QUADS, RECTANGLES, TRIANGLES};
 use super::translation::{self, Translation};
+use super::{Shader, exports};
 use crate::draw::plan::TablePlan;
 use crate::resource::formats::element;
 
@@ -322,7 +324,8 @@ pub fn make(record: &Record) -> Made {
 }
 
 /// The stages `record` is made of, its first stage `first` and its pixel
-/// stage `pixel` where it has one, each with its translation: a quad-mask
+/// stage `pixel` where it has one, each with its translation, the pixel
+/// stage's for the colour exports of the record's targets: a quad-mask
 /// variant's pixel stage in its quad-mask form for the row its first stage
 /// writes its position in, or Ravana's mask stage for that row where it
 /// has none.
@@ -338,16 +341,20 @@ fn stages_of(
 ) -> Result<Stages, Arc<str>> {
     let first_made = translation::of(first).clone()?;
     let mut stages = vec![(Arc::clone(first), Arc::clone(&first_made))];
+    let exports = record.state().map_or_default(exports::of);
     if !record.quad_mask() {
         if let Some(pixel) = pixel {
-            stages.push((Arc::clone(pixel), translation::of(pixel).clone()?));
+            stages.push((Arc::clone(pixel), translation::exported_of(pixel, exports)?));
         }
         return Ok(stages);
     }
     let row = quad_mask::position_row(&first_made.program.finished.container)
         .ok_or_else(|| Arc::from(NO_POSITION_ROW))?;
     if let Some(pixel) = pixel {
-        stages.push((Arc::clone(pixel), translation::masked_of(pixel, row)?));
+        stages.push((
+            Arc::clone(pixel),
+            translation::masked_of(pixel, row, exports)?,
+        ));
     } else {
         let stage = translation::mask_stage(row);
         let made = translation::of(&stage).clone()?;

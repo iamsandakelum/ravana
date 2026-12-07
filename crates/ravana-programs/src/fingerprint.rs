@@ -101,6 +101,7 @@ mod tests {
     use super::source::outside_tests;
     use super::{Hash128, fingerprint_with, switch_names};
     use crate::emit::translate::Options;
+    use crate::native::ColourExport;
 
     /// The prefix of a switch's name.
     const SWITCH: &str = "RAVANA_";
@@ -195,6 +196,8 @@ mod tests {
         nearest.switches.f16_nearest = true;
         let mut quad = options;
         quad.switches.quad_mask = Some(0);
+        let mut exports = options;
+        exports.switches.colour_exports.0[0] = ColourExport::Float16;
         for (label, changed) in [
             ("widest wave", host),
             ("float forms", floats),
@@ -203,6 +206,7 @@ mod tests {
             ("early depth", early),
             ("f16 nearest", nearest),
             ("quad mask", quad),
+            ("colour exports", exports),
         ] {
             assert_ne!(fingerprint_with(&changed, unset), plain, "{label}");
         }

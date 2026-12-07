@@ -22,6 +22,7 @@ pub mod admission;
 pub mod book;
 pub mod build_queue;
 pub mod builder;
+pub mod exports;
 pub mod history;
 pub mod host_build;
 pub mod left_out;
@@ -73,8 +74,8 @@ pub struct Shader {
     pub bytes: Vec<u8>,
     /// Its translation, once made.
     pub translation: translation::Slot,
-    /// A pixel shader's quad-mask forms, once made.
-    pub masked: translation::Masked,
+    /// A pixel shader's forms for its pipelines, once made.
+    pub forms: translation::Forms,
     /// The title program it is, for a compute container the fill light
     /// follows.
     pub fill_light: Option<crate::draw::fill_light::Program>,
@@ -100,7 +101,7 @@ pub fn intern(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
             short,
             bytes: bytes.to_vec(),
             translation: translation::Slot::default(),
-            masked: translation::Masked::default(),
+            forms: translation::Forms::default(),
             fill_light,
         })
     });

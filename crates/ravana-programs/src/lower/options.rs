@@ -3,6 +3,7 @@
 //! the driver lowers a console wave of 64 lanes in.
 
 use crate::emit::switches::{GroupSync, LoopLimit, Optimisation};
+use crate::native::ColourExports;
 
 /// The float forms a host's own operations can stand for, one bit each.
 pub mod float_forms {
@@ -112,6 +113,12 @@ pub struct LowerSwitches {
     /// tested for depth before it runs, as a pixel it discards writes no
     /// depth. The host sets it for those draws alone; no switch reads it.
     pub quad_mask: Option<u32>,
+    /// How the console's driver has a pixel program hand each render
+    /// target's colour over for the pipeline it is translated for, by the
+    /// target's place in the pipeline, as it picks the form from the
+    /// target's format: four 32-bit values each unless the host sets it
+    /// for a pipeline; no switch reads it.
+    pub colour_exports: ColourExports,
 }
 
 impl Default for LowerSwitches {
@@ -135,6 +142,7 @@ impl Default for LowerSwitches {
             start_masks: true,
             section_joins: true,
             quad_mask: None,
+            colour_exports: ColourExports::default(),
         }
     }
 }
