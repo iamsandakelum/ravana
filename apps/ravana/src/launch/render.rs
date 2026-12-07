@@ -2132,7 +2132,7 @@ mod tests {
 │   preset              balanced · DLSS Balanced     │ upscaling                                    auto by default │
 │ » upscaling         < auto > · DLSS Balanced       │ ● auto                       DLSS Balanced · 1472x832        │
 │   DLSS model          auto · M                     │   the game's own             as the console                  │
-│   sharpening          auto · 0.5 with DLSS         │   DLAA                       2560x1440 · every pixel         │
+│   sharpening          auto · off · as the console  │   DLAA                       2560x1440 · every pixel         │
 │   frame generation    off                          │   DLSS Quality               1696x960 · 44% of the pixels    │
 │   ray tracing         off · no rays                │   DLSS Balanced              1472x832 · 33% of the pixels    │
 │   frame rate          30 a second · as the console │   DLSS Performance           1280x720 · 25% of the pixels    │
@@ -2163,7 +2163,7 @@ mod tests {
 │   preset              balanced · DLSS Balanced     │ upscaling              auto by default │
 │ » upscaling         < auto > · DLSS Balanced       │ ● auto                                 │
 │   DLSS model          auto · M                     │   the game's own                       │
-│   sharpening          auto · 0.5 with DLSS         │   DLAA                       2560x1440 │
+│   sharpening          auto · off · as the console  │   DLAA                       2560x1440 │
 │   frame generation    off                          │   DLSS Quality               1696x960  │
 │   ray tracing         off · no rays                │   DLSS Balanced              1472x832  │
 │   frame rate          30 a second · as the console │   DLSS Performance           1280x720  │
@@ -2942,7 +2942,7 @@ mod tests {
 │   pipelines           built before play            │ · the 4 saves are backed up first                            │
 ├────────────────────────────────────────────────────┤ · the pipelines are built before play                        │
 │   get DLSS            ready · Streamline v2.14.16  │ · DLSS rebuilds 1472x832 to 2560x1440 with model M           │
-│ » get FSR             not here · about 83 MB       │ · NIS sharpens DLSS's picture at 0.5                         │
+│ » get FSR             not here · about 83 MB       │ · DLSS's picture is not sharpened                            │
 │   get D3D12           not here · about 3 MB        │ · fullscreen on the 2560x1600 display                        │
 │   get BCPack          ready · tables checked       │ · 30 frames a second, each shown 8 times                     │
 ├────────────────────────────────────────────────────┴──────────────────────────────────────────────────────────────┤
@@ -2974,7 +2974,7 @@ mod tests {
 │   Long shadows                            off · console      │ · the 4 saves are backed up first                  │
 │   Particle shadows                        on · console       │ · the pipelines are built before play              │
 │   Soft shadows                            high · console     │ · DLSS rebuilds 1472x832 to 2560x1440 with model M │
-│   Height-map shadows                      0 · console        │ · NIS sharpens DLSS's picture at 0.5               │
+│   Height-map shadows                      0 · console        │ · DLSS's picture is not sharpened                  │
 │ Lighting                                                     │ · fullscreen on the 2560x1600 display              │
 │   Gamma                                   17                 │ · 30 frames a second, each shown 8 times           │
 │   Lighting                                medium · console   │ · 13.5 GiB of memory, as on a Series X             │

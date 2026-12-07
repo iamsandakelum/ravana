@@ -801,10 +801,10 @@ pub(crate) mod tests {
     }
 
     /// The game is told the sharpening as a strength, the one left to
-    /// Ravana resolved by the upscaling that runs: 0.5 with DLSS, Ravana's
-    /// choice on an RTX card with DLSS's files or DLAA set, and 0 with the
-    /// game's own upscaler, FSR or no files; one saved wins, off staying
-    /// off with DLSS.
+    /// Ravana 0 whatever the upscaling that runs, DLSS, Ravana's choice on
+    /// an RTX card with DLSS's files or DLAA set, as the game's own
+    /// upscaler, FSR or no files; one saved wins, off staying off with
+    /// DLSS.
     #[test]
     fn tells_the_game_the_sharpening() {
         let folder = tempfile::tempdir().unwrap();
@@ -822,10 +822,10 @@ pub(crate) mod tests {
                 .find(|(variable, _)| *variable == "RAVANA_SHARPENING")
                 .map(|(_, value)| value)
         };
-        assert_eq!(told("", RtxSeries::Fifty, true).as_deref(), Some("0.5"));
+        assert_eq!(told("", RtxSeries::Fifty, true).as_deref(), Some("0"));
         assert_eq!(told("", RtxSeries::Fifty, false).as_deref(), Some("0"));
         let dlaa = "[graphics]\nupscaling = \"dlaa\"\n";
-        assert_eq!(told(dlaa, RtxSeries::None, false).as_deref(), Some("0.5"));
+        assert_eq!(told(dlaa, RtxSeries::None, false).as_deref(), Some("0"));
         let game = "[graphics]\nupscaling = \"game\"\n";
         assert_eq!(told(game, RtxSeries::Fifty, true).as_deref(), Some("0"));
         let fsr = "[graphics]\nupscaling = \"fsr-quality\"\n";
