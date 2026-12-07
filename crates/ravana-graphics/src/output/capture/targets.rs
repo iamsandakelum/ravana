@@ -66,9 +66,10 @@ type Noted = (u64, Arc<PcTexture>, u32, u64);
 static NOTED: Mutex<Vec<Noted>> = Mutex::new(Vec::new());
 
 /// Whether textures a list wants are noted for the frame being built:
-/// the switch is on and `RAVANA_CAPTURE` keeps that frame.
+/// the switch is on and `RAVANA_CAPTURE` keeps that frame, or the frame
+/// watch keeps it whole.
 pub(super) fn noting(frame: u64) -> bool {
-    TARGETS.on() && super::wanted(frame)
+    TARGETS.on() && super::wanted(frame) || super::whole(frame)
 }
 
 /// Notes `copy`, which list number `list` wants in `state`, when that
@@ -197,6 +198,7 @@ pub fn record(device: &ID3D12Device, list: &ID3D12GraphicsCommandList, number: u
             "t{order:03}-f{format}-{}x{}",
             shape.Width, shape.Height
         ));
+        made.writer = Some(*writer);
         tracing::info!(target: "host", frame = number, order, format, width = shape.Width, height = shape.Height, first_state = format_args!("{first:#x}"), list = writer, "a texture the kept frame drew");
         copies.push(made);
     }

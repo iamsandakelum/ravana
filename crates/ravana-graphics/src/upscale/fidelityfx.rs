@@ -126,6 +126,18 @@ static QUERIES_SEEN: Mutex<Vec<u64>> = Mutex::new(Vec::new());
 /// Upscalings the game's own ran since the last line, DLSS refusing them.
 static LEFT: AtomicU64 = AtomicU64::new(0);
 
+/// The exposure the game's last upscale call said its colour was drawn
+/// with, its bits in the low half and the high half 1 once one was seen.
+static PRE_EXPOSURE: AtomicU64 = AtomicU64::new(0);
+
+/// The exposure the game's last upscale call said its colour was drawn
+/// with; none before the first.
+pub fn pre_exposure() -> Option<f32> {
+    let held = PRE_EXPOSURE.load(Ordering::Relaxed);
+    let bits = u32::try_from(held & u64::from(u32::MAX)).unwrap_or_default();
+    (held >> 32 != 0).then(|| f32::from_bits(bits))
+}
+
 /// `ffxCreateContext(context, description, memory)`.
 type Create = unsafe extern "C" fn(*mut *mut c_void, *mut u64, *const c_void) -> u32;
 
@@ -373,6 +385,10 @@ unsafe extern "C" fn dispatch(context: *mut *mut c_void, description: *mut u64) 
     let request = unsafe { request_at(description, upscaler) };
     let lens = request.view.planes_in_order();
     crate::draw::fill_light::passes::note_lens(lens.near, lens.fov_y);
+    PRE_EXPOSURE.store(
+        (1 << 32) | u64::from(request.pre_exposure.to_bits()),
+        Ordering::Relaxed,
+    );
     let outcome = if fsr_runs() {
         let call = unsafe { ffx::UpscaleCall::of_game(description) };
         let asked = (upscaler.flags, upscaler.render, upscaler.output);
