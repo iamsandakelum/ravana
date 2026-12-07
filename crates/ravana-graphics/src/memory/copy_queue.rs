@@ -17,12 +17,12 @@
 //! owners of the buffers written may let them go as soon as it is made.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock, PoisonError};
 
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_COMMAND_LIST_TYPE_COPY, D3D12_COMMAND_QUEUE_DESC, D3D12_FENCE_FLAG_NONE,
-    ID3D12CommandAllocator, ID3D12CommandList, ID3D12CommandQueue, ID3D12Fence,
+    ID3D12CommandAllocator, ID3D12CommandList, ID3D12CommandQueue, ID3D12Device, ID3D12Fence,
     ID3D12GraphicsCommandList, ID3D12Resource,
 };
 use windows::core::Interface;
@@ -57,6 +57,10 @@ struct Queue {
 
 /// The copy queue, made once; none where the device made none.
 static QUEUE: OnceLock<Option<Queue>> = OnceLock::new();
+
+/// The device the copy queue and its fence were made on, by address; 0
+/// before. Only a queue of that device can be told to wait for the fence.
+static DEVICE: AtomicUsize = AtomicUsize::new(0);
 
 /// The value of the fence signalled behind the last send.
 static SENT: AtomicU64 = AtomicU64::new(0);
@@ -102,6 +106,7 @@ fn queue(host: &Host) -> Option<&'static Queue> {
             crate::removal::name(&queue, || String::from("the copy queue of bytes sent up"));
             let fence: ID3D12Fence =
                 unsafe { device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.ok()?;
+            DEVICE.store(device.as_raw().addr(), Ordering::Release);
             Some(Queue { queue, fence })
         })
         .as_ref()
@@ -189,15 +194,23 @@ pub fn send(host: &Host, ups: &[Up], held: Vec<Buffer>) -> Option<u64> {
     Some(value)
 }
 
-/// Makes the host's queue `queue` run nothing put on it from now on
-/// before the copy queue has run every send so far: told to wait for the
-/// fence's value of the last send, unless it was told to wait for as much
-/// already or the fence has passed it. Called under the host's submission
-/// lock, as lists are put on its queue, so whatever goes there after it is
-/// behind the copies.
-pub fn behind(queue: &ID3D12CommandQueue) {
+/// Makes the host's queue `queue` of `device` run nothing put on it from
+/// now on before the copy queue has run every send so far: told to wait
+/// for the fence's value of the last send, unless it was told to wait for
+/// as much already or the fence has passed it. A queue of another device
+/// than the copy queue's, as a host made on WARP beside the card's is, is
+/// left as it is: its device would refuse the wait, and nothing sent up is
+/// in its memory. Called under the host's submission lock, as lists are
+/// put on its queue, so whatever goes there after it is behind the copies.
+pub fn behind(device: &ID3D12Device, queue: &ID3D12CommandQueue) {
     let value = SENT.load(Ordering::Acquire);
     if value == 0 {
+        return;
+    }
+    let Some(copies) = QUEUE.get().and_then(Option::as_ref) else {
+        return;
+    };
+    if DEVICE.load(Ordering::Acquire) != device.as_raw().addr() {
         return;
     }
     let mut waited = WAITED.lock().unwrap_or_else(PoisonError::into_inner);
@@ -205,9 +218,6 @@ pub fn behind(queue: &ID3D12CommandQueue) {
         return;
     }
     *waited = value;
-    let Some(copies) = QUEUE.get().and_then(Option::as_ref) else {
-        return;
-    };
     if unsafe { copies.fence.GetCompletedValue() } >= value {
         return;
     }
