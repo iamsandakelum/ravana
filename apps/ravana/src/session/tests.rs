@@ -579,7 +579,7 @@ fn readme_shows_the_panel() {
 /// any console taller.
 const STOPPED: &str = "\
 ╭──────────────────────────────────────────────────────────────────────────────╮
-│ RAVANA 0.1.0-beta1 · stopped                                         Xbox Series X │
+│ RAVANA 0.1.0-beta1 · stopped                                   Xbox Series X │
 ├──────────────────────────────────────────────────────────────────────────────┤
 │ graphics  NVIDIA GeForce RTX 5070 Laptop GPU · driver 591.44                 │
 │ display   known once the game opens its window                               │
@@ -1135,7 +1135,7 @@ fn keeps_nothing_above_the_panel() {
 /// lines that end it left to [`bottom`].
 const WARMING: &str = "\
 ╭──────────────────────────────────────────────────────────────────────────────╮
-│ RAVANA 0.1.0-beta1 · preparing                             1.0.2.1 · Xbox Series X │
+│ RAVANA 0.1.0-beta1 · preparing                       1.0.2.1 · Xbox Series X │
 ├──────────────────────────────────────────────────────────────────────────────┤
 │ graphics  NVIDIA GeForce RTX 5070 Laptop GPU · driver 591.44                 │
 │ display   known once the game opens its window · 1440p output                │
@@ -1340,7 +1340,10 @@ fn the_key_switches_the_view() {
     assert_eq!(model.lines, Some(LOG_VIEW));
     let compact = draw(&model, at(24.0), 81, 40, &PLAIN);
     assert_eq!(compact.len(), 3, "{compact:#?}");
-    assert_eq!(compact[0].trim_end(), "RAVANA 0.1.0-beta1 · start screen · 0:24");
+    assert_eq!(
+        compact[0].trim_end(),
+        "RAVANA 0.1.0-beta1 · start screen · 0:24"
+    );
     assert!(compact[1].starts_with("frames 30.0 fps"), "{compact:#?}");
     assert!(
         compact[2].starts_with("0:24 elapsed · 1 warning · the log · L shows the panel"),

@@ -243,7 +243,7 @@ pub(crate) mod tests {
     /// without colour, in the square set.
     const ALL: &str = "\
 ┌──────────────────────────────────────────────────────────────────────────────┐
-│ RAVANA 0.1.0-beta1 · help                               ravana [options] [command] │
+│ RAVANA 0.1.0-beta1 · help                         ravana [options] [command] │
 ├──────────────────────────────────────────────────────────────────────────────┤
 │ » run         starts the game with Ravana underneath, building first the     │
 │               pipelines this PC lacks; ravana alone opens the launch screen  │
@@ -274,7 +274,7 @@ pub(crate) mod tests {
     /// The help of ravana warm, as the mockup draws it.
     const WARM: &str = "\
 ┌──────────────────────────────────────────────────────────────────────────────┐
-│ RAVANA 0.1.0-beta1 · help warm                               ravana warm [options] │
+│ RAVANA 0.1.0-beta1 · help warm                         ravana warm [options] │
 ├──────────────────────────────────────────────────────────────────────────────┤
 │ » warm        builds the game's pipelines on this PC ahead of play, so the   │
 │               driver has them when the game asks; a warm stopped before goes │
@@ -349,7 +349,10 @@ pub(crate) mod tests {
             }
         }
         let lines = sheet(&line, None).lines();
-        assert_eq!(lines[0], "RAVANA 0.1.0-beta1 · help · ravana [options] [command]");
+        assert_eq!(
+            lines[0],
+            "RAVANA 0.1.0-beta1 · help · ravana [options] [command]"
+        );
         assert_eq!(
             lines[2],
             "» run         starts the game with Ravana underneath, building first the pipelines \

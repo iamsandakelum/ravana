@@ -23,8 +23,8 @@ use super::{BOOK_PIPELINES, Card, plain, quiet};
 use crate::run::Prepared;
 
 /// Builds the pipelines the game ships ahead of play:
-/// `RAVANA_WARM_SHIPPED=1`.
-static SHIPPED: Flag = Flag::new("RAVANA_WARM_SHIPPED", Rule::OnlyIfOne);
+/// `RAVANA_WARM_SHIPPED`, on unless 0.
+static SHIPPED: Flag = Flag::new("RAVANA_WARM_SHIPPED", Rule::OnUnlessZero);
 
 /// A book the game's files give, as the warm has the image write it and
 /// shows it.

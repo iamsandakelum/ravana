@@ -234,7 +234,7 @@ pub(crate) mod tests {
     /// no settings file, 80 columns wide and without colour.
     const DRAWN: &str = "\
 ╭──────────────────────────────────────────────────────────────────────────────╮
-│ RAVANA 0.1.0-beta1 · paths                                                         │
+│ RAVANA 0.1.0-beta1 · paths                                                   │
 ├──────────────────────────────────────────────────────────────────────────────┤
 │ home      C:\\Users\\you\\AppData\\Local\\Ravana                                  │
 │ cache     C:\\Users\\you\\AppData\\Local\\Ravana\\cache                            │

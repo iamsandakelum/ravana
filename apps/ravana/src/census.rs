@@ -258,7 +258,7 @@ pub(crate) mod tests {
     /// it: 80 columns wide, without colour, in the square set.
     const HEAD: &str = "\
 ┌──────────────────────────────────────────────────────────────────────────────┐
-│ RAVANA 0.1.0-beta1 · census                                                        │
+│ RAVANA 0.1.0-beta1 · census                                                  │
 ├──────────────────────────────────────────────────────────────────────────────┤
 │ game      D:\\Games\\MyDump · the folder ravana.exe is in                      │
 │ program   game_scarlett_master.exe and 16 libraries beside it                │

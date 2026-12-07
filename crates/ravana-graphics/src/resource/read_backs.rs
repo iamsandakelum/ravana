@@ -54,8 +54,12 @@ use crate::list::host::HostList;
 use crate::memory::factory::{self, Buffer, Kind};
 
 /// Whether textures the game reads on the processor are copied back into
-/// buffers of their own: `RAVANA_TEXTURE_READBACKS`, only with 1.
-static TEXTURE_READBACKS: Flag = Flag::new("RAVANA_TEXTURE_READBACKS", Rule::OnlyIfOne);
+/// buffers of their own: `RAVANA_TEXTURE_READBACKS`, on unless 0.
+#[cfg_attr(
+    test,
+    expect(dead_code, reason = "tests read textures back only as they set it")
+)]
+static TEXTURE_READBACKS: Flag = Flag::new("RAVANA_TEXTURE_READBACKS", Rule::OnUnlessZero);
 
 #[cfg(test)]
 thread_local! {
@@ -214,13 +218,17 @@ fn tally(what: Counted, amount: u64) {
 }
 
 /// Whether textures read on the processor are copied back:
-/// `RAVANA_TEXTURE_READBACKS`, or a test on this thread that turned it on.
+/// `RAVANA_TEXTURE_READBACKS`, on unless 0; in tests, only as the test on
+/// this thread set it.
 pub fn wanted() -> bool {
     #[cfg(test)]
-    if TESTED.get() {
-        return true;
+    {
+        TESTED.get()
     }
-    TEXTURE_READBACKS.on()
+    #[cfg(not(test))]
+    {
+        TEXTURE_READBACKS.on()
+    }
 }
 
 /// Lets the buffer of the texture whose resource object is at `resource`
