@@ -128,6 +128,8 @@ pub(super) struct Attempt<'a> {
     pub(super) switches: LowerSwitches,
     /// What the host is.
     pub(super) host: HostFacts,
+    /// The program's key, which its reports carry.
+    pub(super) program: u64,
     /// The joins declared missing, with why.
     pub(super) missing: &'a BTreeMap<Value, &'static str>,
     /// The program being built.
@@ -369,10 +371,7 @@ impl<'a> Attempt<'a> {
         let native = input.native;
         let refused = |reason| (Refusal { offset: 0, reason }, BTreeSet::new());
         let shape = shape(native, input).map_err(refused)?;
-        let mesh = match shape {
-            Shape::Mesh(outputs) => Some(outputs),
-            _ => None,
-        };
+        let mesh = shape.mesh();
         let mut out = Builder::new(shape, input.host.null_slot);
         let prepared = input.prepared;
         let ir = &prepared.program;
@@ -397,6 +396,7 @@ impl<'a> Attempt<'a> {
             io: &prepared.io,
             switches: input.switches,
             host: input.host,
+            program: input.program,
             missing,
             kind: out.kind(),
             current: out.entry,

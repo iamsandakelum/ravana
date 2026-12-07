@@ -465,7 +465,7 @@ impl Attempt<'_> {
 
     /// The low half of `dword`, or its high half when `high`, in a dword's
     /// low half.
-    fn half_of(&mut self, dword: dxil::Value, high: bool) -> dxil::Value {
+    pub(super) fn half_of(&mut self, dword: dxil::Value, high: bool) -> dxil::Value {
         let moved = if high {
             let sixteen = self.int(16);
             self.binary(Binary::LShr, dword, sixteen)

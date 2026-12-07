@@ -3,7 +3,9 @@
 //! it bound and at a processor handle in a heap of its own, both holding
 //! records of the same view. The record at the processor handle is read at
 //! the call, as D3D12 reads that descriptor there, the card handle's when
-//! the processor handle holds none. On the PC list the view is made in a
+//! the processor handle holds none, each through probed loads, which come
+//! back empty where the memory is not there instead of faulting, whatever
+//! fault handlers the process has. On the PC list the view is made in a
 //! processor-only slot and in a scratch slot of the card side of the view
 //! heap the title bound, or else of the heap holding its card handle, that
 //! heap bound with the sampler heap the title bound, and the clear names
@@ -72,25 +74,25 @@ unsafe fn given<'a>(rectangles: *const RECT, count: u32) -> &'a [RECT] {
     unsafe { std::slice::from_raw_parts(rectangles, length) }
 }
 
-/// The view the record at `handle` names, read without faulting; none
-/// for handle 0, memory that cannot be read or no view record.
+/// The view the record at `handle` names, its three words read by probed
+/// loads, each of which comes back empty where its memory is not there
+/// rather than faulting, with no fault handler of the process's needed;
+/// none for handle 0, memory that cannot be read, a process whose reads
+/// are not probed, or no view record.
 fn view_record(handle: usize) -> Option<TitleView> {
-    let mut bytes = [0_u8; 12];
-    if handle == 0 || !ravana_sys::safe::read(handle, &mut bytes) {
+    if handle == 0 {
         return None;
     }
-    let word = |at: usize| {
-        bytes
-            .get(at..at + 4)
-            .and_then(|word| word.first_chunk::<4>())
-            .map_or(0, |word| u32::from_le_bytes(*word))
-    };
-    (word(0) == VIEW_TAG).then(|| table::decode(word(4), word(8)))?
+    let word = |offset: usize| ravana_sys::probe::read_u32(handle.checked_add(offset)?);
+    if word(0)? != VIEW_TAG {
+        return None;
+    }
+    table::decode(word(4)?, word(8)?)
 }
 
 /// The view the record at `processor` names, else the one at `card`;
-/// none when neither holds a record.
-fn named(card: usize, processor: usize) -> Option<TitleView> {
+/// none when neither holds a record or neither can be read.
+pub(crate) fn named(card: usize, processor: usize) -> Option<TitleView> {
     view_record(processor).or_else(|| view_record(card))
 }
 

@@ -1,0 +1,148 @@
+//! A submission's lead-ins joined where the order lets them, on WARP or
+//! the card, with values of their own.
+
+use std::ffi::c_void;
+use std::mem::ManuallyDrop;
+use std::sync::Arc;
+
+use windows::Win32::Graphics::Direct3D12::{
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT, D3D12_SUBRESOURCE_FOOTPRINT, D3D12_TEXTURE_COPY_LOCATION,
+    D3D12_TEXTURE_COPY_LOCATION_0, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+    D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, ID3D12Resource,
+};
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
+
+use super::copy_slots::{pattern, title_texture};
+use super::method;
+use crate::list::handoff::{Run, Side, last_lead_ins};
+use crate::list::host::HostList;
+use crate::memory::factory::{Kind, make};
+use crate::resource::copies::{Ask, PcTexture, ask_upload, copy_of};
+
+/// The copy-source state.
+const COPY_SOURCE: u32 = 0x800;
+
+/// The copy-dest state.
+const COPY_DEST: u32 = 0x400;
+
+/// The bytes of a row of the test's textures, 64 texels of four bytes.
+const PITCH: u32 = 256;
+
+/// The rows of the test's textures.
+const ROWS: u32 = 16;
+
+/// Records on `list` the copy of the first level of `copy`, taken in
+/// copy-source, into the read-back buffer `back`.
+fn copy_out(list: &mut HostList, copy: &Arc<PcTexture>, back: &ID3D12Resource) {
+    list.want(copy, COPY_SOURCE);
+    let target = D3D12_TEXTURE_COPY_LOCATION {
+        pResource: ManuallyDrop::new(Some(back.clone())),
+        Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+            PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                Offset: 0,
+                Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                    Format: DXGI_FORMAT(28),
+                    Width: PITCH / 4,
+                    Height: ROWS,
+                    Depth: 1,
+                    RowPitch: PITCH,
+                },
+            },
+        },
+    };
+    let source = D3D12_TEXTURE_COPY_LOCATION {
+        pResource: ManuallyDrop::new(Some(copy.texture().clone())),
+        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+            SubresourceIndex: 0,
+        },
+    };
+    unsafe {
+        list.list()
+            .CopyTextureRegion(&raw const target, 0, 0, 0, &raw const source, None);
+    }
+    drop(ManuallyDrop::into_inner(target.pResource));
+    drop(ManuallyDrop::into_inner(source.pResource));
+    list.note_work();
+}
+
+/// Records on `list` the copy of `from`, taken in copy-source, over `to`,
+/// taken in copy-dest.
+fn copy_over(list: &mut HostList, from: &Arc<PcTexture>, to: &Arc<PcTexture>) {
+    list.want(from, COPY_SOURCE);
+    list.want(to, COPY_DEST);
+    unsafe { list.list().CopyResource(to.texture(), from.texture()) };
+    list.note_work();
+}
+
+/// Lets go of the title object at `object`; the references left.
+fn release(object: *mut c_void) -> u32 {
+    let call: unsafe extern "system" fn(*mut c_void) -> u32 = unsafe { method(object, 0x10) };
+    unsafe { call(object) }
+}
+
+/// On WARP or the card, a submission of four lists: the first reads one
+/// texture, the second another, the third copies the second over the first
+/// and the fourth reads the first again. The first two lists' lead-ins,
+/// each uploading a texture no list before it names and moving it to
+/// copy-source, go into one list in front of the submission; the third's
+/// and the fourth's move a texture a list before them names, so each stays
+/// in front of its own list: three lead-in lists for four lists, two
+/// joined. The first list reads its texture's rows, the second the
+/// other's, and the fourth the rows copied over.
+#[test]
+fn a_submission_shares_the_lead_ins_its_order_lets_it() {
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    ravana_sys::probe::install();
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    crate::list::flights::force(false);
+    let (first_rows, second_rows) = (pattern(3), pattern(90));
+    let (first_memory, first) = title_texture(&first_rows);
+    let (second_memory, second) = title_texture(&second_rows);
+    let bytes = u64::from(PITCH * ROWS);
+    let backs = [0; 3].map(|_| make(host, Kind::ReadBack, bytes).unwrap());
+    let mut lists: Vec<HostList> = (0..4).map(|_| HostList::fresh(host).unwrap()).collect();
+    assert!(unsafe { ask_upload(&mut lists[0], first.expose_provenance()) });
+    assert!(unsafe { ask_upload(&mut lists[1], second.expose_provenance()) });
+    let copy = |resource: *mut c_void| {
+        unsafe { copy_of(resource.expose_provenance(), Ask::Peek) }
+            .map(|(copy, _)| copy)
+            .unwrap()
+    };
+    let (one, two) = (copy(first), copy(second));
+    copy_out(&mut lists[0], &one, &backs[0].resource);
+    copy_out(&mut lists[1], &two, &backs[1].resource);
+    copy_over(&mut lists[2], &two, &one);
+    copy_out(&mut lists[3], &one, &backs[2].resource);
+    let sides = lists
+        .into_iter()
+        .map(|mut list| {
+            assert!(list.close().is_ok());
+            Side {
+                host: list,
+                uploads: Vec::new(),
+            }
+        })
+        .collect();
+    Run {
+        sides,
+        order: vec![0, 1, 2, 3],
+    }
+    .run(host);
+    assert_eq!(last_lead_ins(), (3, 4, 2));
+    let read = |at: usize| {
+        let from = std::ptr::with_exposed_provenance::<u8>(backs[at].cpu);
+        unsafe { std::slice::from_raw_parts(from, usize::try_from(bytes).unwrap()) }.to_vec()
+    };
+    assert_eq!(read(0), first_rows);
+    assert_eq!(read(1), second_rows);
+    assert_eq!(read(2), second_rows);
+    drop((one, two));
+    assert_eq!((release(first), release(second)), (0, 0));
+    drop((first_memory, second_memory));
+}

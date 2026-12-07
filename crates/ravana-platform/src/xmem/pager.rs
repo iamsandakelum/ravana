@@ -204,6 +204,11 @@ static SECOND: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 /// The arena's bytes committed now.
 static COMMITTED: AtomicU64 = AtomicU64::new(0);
 
+/// The arena's bytes committed now.
+pub fn committed() -> u64 {
+    COMMITTED.load(Ordering::Relaxed)
+}
+
 /// Broken invariants since the start.
 static BREACHES: AtomicU64 = AtomicU64::new(0);
 

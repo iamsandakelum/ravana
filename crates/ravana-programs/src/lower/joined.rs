@@ -10,7 +10,7 @@
 //! through a handle not the same in every lane.
 
 use super::attempt::{Attempt, Failure, Form, refused};
-use super::descriptor::{Need, ORDERED_KINDS};
+use super::descriptor::{Need, ORDERED_KINDS, Pick};
 use super::reads::{self, ViewNeed};
 use crate::dxil::{self, Predicate, op::properties};
 use crate::emit::program::HeapAccess;
@@ -197,7 +197,12 @@ impl<'a> Attempt<'a> {
     ) -> Result<dxil::Value, &'static str> {
         match source {
             Source::Loaded { load, first } | Source::Fetched { load, first } => {
-                self.heap_index(*load, *first, sampler)
+                let pick = if sampler {
+                    Pick::Sampler
+                } else {
+                    Pick::Unreported
+                };
+                self.heap_index(*load, *first, pick)
             }
             Source::Join { block, edges } if depth < DEPTH => {
                 Ok(self.index_join(*block, Edges::Wave(edges), (sampler, depth)))

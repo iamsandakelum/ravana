@@ -128,6 +128,7 @@ fn lowered(
         switches.optimisation = Optimisation::parse(Some("0"));
     }
     lower_program(&LowerInput {
+        program: 0,
         native,
         prepared: &prepared,
         signatures,
@@ -1244,6 +1245,7 @@ fn mesh_outputs_past_32_kib() {
     }
     let prepared = prepare(&past).unwrap();
     let refusal = lower_program(&LowerInput {
+        program: 0,
         native: &past,
         prepared: &prepared,
         signatures: &signatures,

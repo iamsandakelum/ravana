@@ -3313,7 +3313,7 @@ pub(crate) mod tests {
     /// The sheet of a warm with nothing to build, as the mockup has it.
     const NOTHING: &str = "\
 ╭──────────────────────────────────────────────────────────────────────────────╮
-│ RAVANA 0.1.0-beta2 · warming pipelines               1.0.2.1 · Xbox Series X │
+│ RAVANA 0.2.0-beta1 · warming pipelines               1.0.2.1 · Xbox Series X │
 ├──────────────────────────────────────────────────────────────────────────────┤
 │ graphics  NVIDIA GeForce RTX 5070 Laptop GPU · driver 591.44                 │
 ├──────────────────────────────────────────────────────────────────────────────┤

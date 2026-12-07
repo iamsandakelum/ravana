@@ -465,8 +465,8 @@ impl Attempt<'_> {
     }
 
     /// The constant table, made the first time: the code's words from the
-    /// least address the trace places in the code, rounded down to a dword,
-    /// to the code's end.
+    /// least byte an address the trace places in the code starts its reads
+    /// at, as [`table_start`] gives it, to the code's end.
     ///
     /// # Errors
     ///
@@ -492,14 +492,23 @@ impl Attempt<'_> {
             .accesses
             .values()
             .filter(|address| address.base == Base::Code)
-            .map(|address| address.offset);
+            .copied();
         let mut built = Vec::new();
         for descriptor in &trace.descriptors {
             code_addresses(&descriptor.source, &mut built);
         }
+        let end = self
+            .ir
+            .blocks
+            .iter()
+            .flat_map(|block| &block.ops)
+            .map(|op| op.machine.offset + 4 * u32::from(op.machine.len))
+            .max()
+            .unwrap_or(0);
+        let followed = usize::try_from(end).is_ok_and(|bytes| bytes < self.native.code.len());
         let first = loads
             .chain(built)
-            .map(|offset| offset & !3)
+            .map(|address| table_start(&address, followed.then_some(end)))
             .min()
             .ok_or(CODE_TABLE)?;
         let bytes = usize::try_from(first)
@@ -539,11 +548,27 @@ fn dwords(width: &str) -> Option<u8> {
     })
 }
 
-/// Adds to `found` the constant offset of every descriptor built around
-/// the code among the leaves of `source`.
-fn code_addresses(source: &Source, found: &mut Vec<u32>) {
+/// The first byte of the code the address `address` in it reads from,
+/// rounded down to a dword: its constant part, or the byte after the
+/// instructions, `instructions_end` where data follows them, for one with
+/// a computed part whose constant part lies among the instructions. Such a
+/// constant part is the `s_getpc_b64` base alone, or none where paths into
+/// tables in the code join, the table's own offset being computed; the
+/// compiler puts its tables after the instructions, and a table taking them
+/// in too would hold thousands of words in each thread.
+pub(super) fn table_start(address: &Address, instructions_end: Option<u32>) -> u32 {
+    let offset = address.offset & !3;
+    match instructions_end {
+        Some(end) if address.computed.is_some() && offset < end => end,
+        _ => offset,
+    }
+}
+
+/// Adds to `found` every address in the code a descriptor among the
+/// leaves of `source` is built around.
+fn code_addresses(source: &Source, found: &mut Vec<Address>) {
     match source {
-        Source::Built { address, .. } if address.base == Base::Code => found.push(address.offset),
+        Source::Built { address, .. } if address.base == Base::Code => found.push(*address),
         Source::Join { edges, .. } => {
             for edge in edges {
                 code_addresses(edge, found);

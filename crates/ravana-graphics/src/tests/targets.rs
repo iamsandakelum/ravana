@@ -726,6 +726,32 @@ fn room_for_targets_follows_the_render_size() {
     assert_eq!(scaled_for_targets(3_072 * mib, None), 3_072 * mib);
 }
 
+/// The room for render targets follows a DLSS mode's share on a Series X
+/// alone, where the game draws at it: a Series S keeps its own sizes
+/// whatever upscales them, so DLSS answering its upscaling keeps its whole
+/// profile, as FSR and the game's own do on either console.
+#[test]
+fn targets_follow_dlss_on_a_series_x_alone() {
+    use crate::resource::room::target_share;
+    use crate::upscale::abi::MODE_BALANCED;
+    use crate::upscale::plan::area_share;
+    use ravana_core::console::Console;
+    use ravana_core::graphics::{DlssMode, FsrMode, Upscaling};
+    assert_eq!(
+        target_share(Console::SeriesX, Upscaling::Dlss(DlssMode::Balanced)),
+        area_share(MODE_BALANCED)
+    );
+    assert_eq!(
+        target_share(Console::SeriesS, Upscaling::Dlss(DlssMode::Quality)),
+        None
+    );
+    assert_eq!(
+        target_share(Console::SeriesX, Upscaling::Fsr(FsrMode::Quality)),
+        None
+    );
+    assert_eq!(target_share(Console::SeriesS, Upscaling::Game), None);
+}
+
 /// Spec 07 3.13's room with what lies free in the pool's card blocks
 /// counted, as the reference counts it: a card at 6,300 MiB of a 6,410 MiB
 /// line with 300 MiB kept has no room, and has it with 256 MiB free in its

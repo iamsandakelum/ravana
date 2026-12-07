@@ -382,7 +382,8 @@ impl Tracer<'_> {
     }
 
     /// The `s_getpc_b64` whose low dword `term` adds to, at most
-    /// `additions` additions away.
+    /// `additions` additions away, a `v_readfirstlane_b32` of the sum a
+    /// lane holds counting as one.
     fn adds_to_code(&self, term: Origin, additions: u32) -> Option<Site> {
         let Origin::Value(value) = term else {
             return None;
@@ -393,6 +394,11 @@ impl Tracer<'_> {
         let name = op.machine.name();
         if name == "s_getpc_b64" {
             return self.site_of(value);
+        }
+        if name == "v_readfirstlane_b32" && additions > 0 {
+            return self
+                .lane_held(op)
+                .and_then(|held| self.adds_to_code(held, additions - 1));
         }
         let vector = addition(name)?;
         if additions == 0 {

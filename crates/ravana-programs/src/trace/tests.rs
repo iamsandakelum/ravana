@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use super::{Address, Base, Descriptor, Role, Source, Trace, View, Waterfall, trace};
 use crate::encode::{
     LITERAL, built, ds, find, global, input, int, mimg, mubuf, smem, smem_offset, sop1, sop2, sopc,
-    sopk, sopp, vgpr, vop1, vop2, vop3, vopc, written,
+    sopk, sopp, vgpr, vop1, vop2, vop3, vop3_carry, vopc, written,
 };
 use crate::front::FrontError;
 use crate::front::ir::Program;
@@ -285,6 +285,64 @@ fn follows_tables_in_the_code_through_joins() {
     .concat();
     let (program, found) = traced(&words, false, &[], Stage::Cs);
     let load = find(&program, "global_load_dword", 0);
+    let join = program.blocks[load.block]
+        .phis
+        .iter()
+        .find(|phi| phi.register == Register::scalar(4))
+        .unwrap()
+        .value;
+    assert_eq!(
+        found.unwrap().accesses.get(&load),
+        Some(&Address {
+            base: Base::Code,
+            offset: 0,
+            computed: Some(join)
+        })
+    );
+}
+
+/// Case 47: two paths into two tables in the code meeting before a scalar
+/// load: one doubles a lane's index, widens it to 64 bits by its sign,
+/// shifts it and adds the first `s_getpc_b64` pair with carry, all in
+/// VGPRs, and reads the sum through `v_readfirstlane_b32`; the other does
+/// the same to a scalar with the second pair. In the code at offset 0,
+/// computed by the join.
+#[test]
+fn follows_first_lane_reads_of_tables_in_the_code_through_joins() {
+    let words = [
+        &[
+            sop1("s_getpc_b64", 0, 0),
+            sop2("s_add_u32", 0, 0, LITERAL),
+            0x100,
+            sop2("s_addc_u32", 1, 1, int(0)),
+            sop1("s_getpc_b64", 2, 0),
+            sop2("s_add_u32", 2, 2, LITERAL),
+            0x200,
+            sop2("s_addc_u32", 3, 3, int(0)),
+            sopc("s_cmp_eq_u32", 8, int(0)),
+            sopp("s_cbranch_scc1", 11),
+            vop2("v_lshlrev_b32", 1, int(1), 0),
+            vop2("v_ashrrev_i32", 2, int(31), 1),
+        ][..],
+        &vop3("v_lshlrev_b64", 1, int(2), vgpr(1)),
+        &vop3_carry("v_add_co_u32", 1, 10, [vgpr(1), 0, 0]),
+        &vop3_carry("v_add_co_ci_u32", 2, 10, [1, vgpr(2), 10]),
+        &[
+            vop1("v_readfirstlane_b32", 4, vgpr(1)),
+            vop1("v_readfirstlane_b32", 5, vgpr(2)),
+            sopp("s_branch", 5),
+            sop2("s_lshl_b32", 4, 9, int(1)),
+            sop2("s_ashr_i32", 5, 4, int(31)),
+            sop2("s_lshl_b64", 4, 4, int(2)),
+            sop2("s_add_u32", 4, 4, 2),
+            sop2("s_addc_u32", 5, 5, 3),
+        ],
+        &smem("s_load_dwordx2", 6, 4, 0),
+        &[sopp("s_endpgm", 0)],
+    ]
+    .concat();
+    let (program, found) = traced(&words, false, &[], Stage::Cs);
+    let load = find(&program, "s_load_dwordx2", 0);
     let join = program.blocks[load.block]
         .phis
         .iter()

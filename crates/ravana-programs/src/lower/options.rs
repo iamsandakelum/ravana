@@ -3,6 +3,7 @@
 //! the driver lowers a console wave of 64 lanes in.
 
 use crate::emit::switches::{GroupSync, LoopLimit, Optimisation};
+use crate::native::ColourExports;
 
 /// The float forms a host's own operations can stand for, one bit each.
 pub mod float_forms {
@@ -51,6 +52,13 @@ pub struct HostFacts {
     /// host keeps there for itself; 0 for none, on a card that does not cap
     /// its heaps.
     pub title_slots: u32,
+    /// The first title slot whose reads a program reports, where the host
+    /// takes reports: the lanes of each wave that pick a view at or past
+    /// it, and those of them past `title_slots`, added at the program's
+    /// place in the raw view below the null slot; never in a pixel program
+    /// whose depth test does not come before it, nor in one lowered for
+    /// lane pairs. 0 for none.
+    pub report_from: u32,
     /// The float forms the host's own operations stand for, the bits of
     /// [`float_forms`]; 0 for none.
     pub float_forms: u32,
@@ -129,6 +137,11 @@ pub struct LowerSwitches {
     /// where something reads that join, rather than through every join
     /// taking it.
     pub section_joins: bool,
+    /// Whether a pixel program's float colours, and the floats any program
+    /// works out and stores to an image, are 0 where they are a NaN or an
+    /// infinity, so one such value does not spread through the game's
+    /// blurs, exposure and histories. Not what the console does.
+    pub nan_scrub: bool,
     /// A pixel program's quad-mask form, for the draws the console limits
     /// to some pixels of each 2 by 2 quad: the row of the position the
     /// stage before writes, which the program takes its own in where its
@@ -138,6 +151,12 @@ pub struct LowerSwitches {
     /// tested for depth before it runs, as a pixel it discards writes no
     /// depth. The host sets it for those draws alone; no switch reads it.
     pub quad_mask: Option<u32>,
+    /// How the console's driver has a pixel program hand each render
+    /// target's colour over for the pipeline it is translated for, by the
+    /// target's place in the pipeline, as it picks the form from the
+    /// target's format: four 32-bit values each unless the host sets it
+    /// for a pipeline; no switch reads it.
+    pub colour_exports: ColourExports,
     /// What the title's ray-tracing node tests find: missed while its
     /// structure builder does not run, as its structures are then never
     /// built, a program of shadow rays meeting a stand-in occluder.
@@ -164,7 +183,9 @@ impl Default for LowerSwitches {
             first_thread_setup: true,
             start_masks: true,
             section_joins: true,
+            nan_scrub: true,
             quad_mask: None,
+            colour_exports: ColourExports::default(),
             node_tests: NodeTests::Missed,
         }
     }

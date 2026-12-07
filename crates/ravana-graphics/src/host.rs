@@ -187,11 +187,13 @@ impl Host {
     /// What the translator is told of the card: its widest wave, the float
     /// forms its vendor's own operations stand for as the switches set
     /// them, the null slot, the slots its view heaps show of a title heap
-    /// too large for it and the raw twins' base.
+    /// too large for it, the first title slot whose reads programs report
+    /// with `RAVANA_PAST_READS=1`, and the raw twins' base.
     pub fn facts(&self) -> HostFacts {
         HostFacts {
             null_slot: self.views.null_slot(),
             title_slots: crate::descriptor::pc::title_slots(self.views),
+            report_from: crate::descriptor::pc::report_from(self.views),
             float_forms: float_forms(self.vendor, self.waves),
             raw_twins: self.views.twin_base(),
             widest_wave: self.waves.1,

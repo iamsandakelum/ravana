@@ -1,7 +1,8 @@
 //! Emission: the binding contract a translated program keeps with the
 //! host, the builder that makes a program's DXIL and container, the
 //! console's signatures as the PC program declares them, whether a pixel
-//! program is given the host's early depth test, the static samplers of
+//! program is given the host's early depth test, the forms a pixel
+//! program's exports take for its pipeline's targets, the static samplers of
 //! the samplers a program writes into its code, the geometry stage that
 //! draws rectangle lists, the switches the emitter reads, the patches of
 //! named programs, the programs that complete a pipeline of one
@@ -14,6 +15,7 @@ use crate::ShaderError;
 pub mod binding;
 pub mod console_signature;
 pub mod early_depth;
+pub mod exports;
 pub mod feeder;
 pub mod ladder;
 pub mod named;

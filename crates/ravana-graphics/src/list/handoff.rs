@@ -11,13 +11,13 @@
 //! what the submission gathers, which the line holds until they have.
 
 use std::cell::Cell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::Instant;
 
-use windows::Win32::Graphics::Direct3D12::ID3D12CommandList;
+use windows::Win32::Graphics::Direct3D12::{ID3D12CommandList, ID3D12Resource};
 
 use super::flights::{Reached, Why};
 use super::host::{HostList, Noted, Step};
@@ -30,7 +30,7 @@ use crate::host::Host;
 use crate::object::Object;
 use crate::output::card_times::Program;
 use crate::output::costs::{self, Cost, Part};
-use crate::resource::copies::{self, PcTexture, Staged, transition};
+use crate::resource::copies::{self, PcTexture, Staged};
 
 /// The turn of submissions: one runs at a time, from its lists' steps to
 /// the write-back after them, spec 03 3.7.
@@ -127,18 +127,20 @@ fn speak_clearing(frames: u64, _long: bool) {
 
 /// Since its line last spoke: the microseconds the lead-ins spent staging
 /// their uploads and recording their lists, the lead-in lists made, the
-/// lists that might have had one, the uploads to stage, and those one
-/// batched question to the write log answered for.
-static LEAD_INS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+/// lists that might have had one, the uploads to stage, those one batched
+/// question to the write log answered for, and the lists whose lead-in
+/// went into the one their part shares.
+static LEAD_INS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 
 /// Whether the lead-ins' line was given to the meter.
 static LEAD_INS_SPEAKING: AtomicBool = AtomicBool::new(false);
 
 /// Adds a submission's lead-ins: the time `(staging, recording)` took and
-/// `(made, lists)`, the lead-in lists made of the lists.
+/// `(made, lists, joined)`, the lead-in lists made of the lists and the
+/// lists whose lead-in went into the one their part shares.
 fn lead_ins_spent(
     (staging, recording): (std::time::Duration, std::time::Duration),
-    (made, lists): (usize, usize),
+    (made, lists, joined): (usize, usize, usize),
 ) {
     if !LEAD_INS_SPEAKING.swap(true, Ordering::Relaxed) {
         crate::output::meter::add_speaker(speak_lead_ins);
@@ -148,6 +150,24 @@ fn lead_ins_spent(
     LEAD_INS[1].fetch_add(micros(recording), Ordering::Relaxed);
     LEAD_INS[2].fetch_add(u64::try_from(made).unwrap_or(0), Ordering::Relaxed);
     LEAD_INS[3].fetch_add(u64::try_from(lists).unwrap_or(0), Ordering::Relaxed);
+    LEAD_INS[6].fetch_add(u64::try_from(joined).unwrap_or(0), Ordering::Relaxed);
+    #[cfg(test)]
+    LAST_LEAD_INS.with(|last| last.set((made, lists, joined)));
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The lead-ins of the last submission this thread ran, as
+    /// [`lead_ins_spent`] takes them.
+    static LAST_LEAD_INS: Cell<(usize, usize, usize)> = const { Cell::new((0, 0, 0)) };
+}
+
+/// The lead-in lists made, the lists that might have had one and those
+/// whose lead-in went into the one their part shares, of the last
+/// submission this thread ran.
+#[cfg(test)]
+pub(crate) fn last_lead_ins() -> (usize, usize, usize) {
+    LAST_LEAD_INS.with(Cell::get)
 }
 
 /// Adds a submission's `uploads` to stage and of them those whose title
@@ -159,21 +179,22 @@ fn staging_asked(uploads: usize, batched: usize) {
 
 /// Tells once a meter second, a frame of `frames`, the milliseconds the
 /// lead-ins spent staging and recording, the lead-in lists made of the
-/// lists that might have had one, and the uploads to stage with those one
-/// batched question answered for, when there were any.
+/// lists that might have had one, the uploads to stage with those one
+/// batched question answered for, and the lists whose lead-in went into
+/// the one their part shares, when there were any.
 #[expect(
     clippy::cast_precision_loss,
     reason = "a second's counts are far below 2^52"
 )]
 fn speak_lead_ins(frames: u64, _long: bool) {
-    let counts: [u64; 6] = std::array::from_fn(|at| LEAD_INS[at].swap(0, Ordering::Relaxed));
+    let counts: [u64; 7] = std::array::from_fn(|at| LEAD_INS[at].swap(0, Ordering::Relaxed));
     if counts[3] == 0 {
         return;
     }
     let frames = frames.max(1) as f64;
     let ms = |at: usize| format!("{:.1}", counts[at] as f64 / frames / 1000.0);
     let per = |at: usize| format!("{:.1}", counts[at] as f64 / frames);
-    tracing::info!(target: "host", staging_ms = ms(0), recording_ms = ms(1), made = per(2), lists = per(3), uploads = per(4), batched = per(5), "the lead-ins, a frame: staging their uploads, recording their lists, the lead-in lists made of the lists that might have had one, and the uploads with those one batched question to the write log answered for");
+    tracing::info!(target: "host", staging_ms = ms(0), recording_ms = ms(1), made = per(2), lists = per(3), uploads = per(4), batched = per(5), joined = per(6), "the lead-ins, a frame: staging their uploads, recording their lists, the lead-in lists made of the lists that might have had one, the uploads with those one batched question to the write log answered for, and the lists whose lead-in went into the one their part shares");
 }
 
 /// Since its line last spoke, the microseconds the rest of the landings
@@ -324,6 +345,14 @@ static DROPPED_SAID: AtomicBool = AtomicBool::new(false);
 
 /// Whether a lead-in list that could not be made was said.
 static LEAD_REFUSED_SAID: AtomicBool = AtomicBool::new(false);
+
+/// Whether the lead-ins of a part of a submission go into one list in
+/// front of the part where the order lets them: `RAVANA_JOIN_LEAD_INS`, on
+/// unless 0.
+static JOIN_LEAD_INS: ravana_core::switches::Flag = ravana_core::switches::Flag::new(
+    "RAVANA_JOIN_LEAD_INS",
+    ravana_core::switches::Rule::OnUnlessZero,
+);
 
 /// A list's PC side taken out for a submission: the PC list and the
 /// upload memory its commands read.
@@ -719,7 +748,9 @@ impl Run {
     /// Its lists' lead-ins on `host`, each submission's uploads staged once,
     /// and the lists in the order they run, each behind its lead-in, a part
     /// of submissions prepared together beginning at each place of `order`
-    /// in `parts`.
+    /// in `parts`. With `RAVANA_JOIN_LEAD_INS` a part's lead-ins go into
+    /// one list in front of its first list where the order lets them,
+    /// [`Shared`]; any other stays in front of its own list.
     fn lead_ins(&self, host: &Host, parts: &[usize]) -> LeadIns {
         let mut made = LeadIns::default();
         let placed: Vec<(usize, &HostList)> = self
@@ -732,25 +763,42 @@ impl Run {
         let staging = Instant::now();
         let staged = stage_once(host, copies::carried(), &running);
         let recording = Instant::now();
-        let mut leads = 0;
+        let joining = joins_lead_ins();
+        let mut shared = Shared::at(0);
+        let (mut leads, mut joined) = (0, 0);
         for (&(position, side), staged) in placed.iter().zip(staged) {
             if parts.contains(&position) {
+                let ended = std::mem::replace(&mut shared, Shared::at(0));
+                leads += ended.finish(&mut made);
+                shared.at = made.lists.len();
                 made.cuts.push(made.lists.len());
             }
-            match lead_in(host, side, staged, &mut made.firsts) {
+            let needs = Needs::of(side, staged);
+            let joins = joining && shared.takes(side, &needs);
+            if joining {
+                shared.name(side, &needs);
+            }
+            let lead = if joins {
+                shared.join(host, side, needs, &mut made.firsts)
+            } else {
+                lead_in(host, side, needs, &mut made.firsts)
+            };
+            match lead {
                 Lead::Made(lead) => {
                     made.lists.push(lead.command_list());
                     made.leads.push(*lead);
                     leads += 1;
                 }
+                Lead::Joined => joined += 1,
                 Lead::Unneeded => {}
                 Lead::LeftOut => continue,
             }
             made.lists.push(side.command_list());
         }
+        leads += shared.finish(&mut made);
         lead_ins_spent(
             (recording - staging, recording.elapsed()),
-            (leads, placed.len()),
+            (leads, placed.len(), joined),
         );
         made
     }
@@ -1857,10 +1905,234 @@ enum Lead {
     Unneeded,
     /// The lead-in, closed, to go in front of the list.
     Made(Box<HostList>),
+    /// The lead-in went into the one its part shares.
+    Joined,
     /// The lead-in that would move the list's copies to the states it takes
     /// them in could not be made or closed: the list stays out of the
     /// submission, as its barriers start from states the copies are not in.
     LeftOut,
+}
+
+/// What a list's lead-in does: the uploads staged for it, the sides of
+/// depth copies with twins it brings up, each with whether the twins are
+/// given the depth side's texels, and whether it moves a copy the list
+/// names.
+struct Needs {
+    /// The uploads staged for the list.
+    staged: Vec<(copies::Upload, Staged)>,
+    /// The depth copies whose sides it brings up.
+    brought: Vec<(Arc<PcTexture>, bool)>,
+    /// Whether a copy the list names is in another state than the list
+    /// takes it in.
+    moving: bool,
+}
+
+impl Needs {
+    /// The lead-in the PC list `side` needs with the uploads `staged` for
+    /// it, the sides of its depth copies to bring up worked out now, once,
+    /// as that notes where they stand.
+    fn of(side: &HostList, staged: Vec<(copies::Upload, Staged)>) -> Self {
+        let brought = side.twins_at_submission();
+        let moving = side
+            .noted()
+            .iter()
+            .any(|noted| noted.copy.state() != noted.start);
+        Self {
+            staged,
+            brought,
+            moving,
+        }
+    }
+
+    /// Whether it does nothing.
+    fn is_empty(&self) -> bool {
+        self.staged.is_empty() && self.brought.is_empty() && !self.moving
+    }
+
+    /// The families of the copies it uploads, brings up or moves for the
+    /// list `side`, [`family`].
+    fn touched<'a>(&'a self, side: &'a HostList) -> impl Iterator<Item = usize> + 'a {
+        let uploads = self.staged.iter().map(|(upload, _)| family(&upload.copy));
+        let brought = self.brought.iter().map(|(depth, _)| family(depth));
+        let moved = side
+            .noted()
+            .iter()
+            .filter(|noted| noted.copy.state() != noted.start)
+            .map(|noted| family(&noted.copy));
+        uploads.chain(brought).chain(moved)
+    }
+}
+
+/// A texture copy's family, by address: the depth copy a twin or plane
+/// belongs to, else the copy itself, as bringing up a depth copy's sides
+/// touches all of them.
+fn family(copy: &Arc<PcTexture>) -> usize {
+    copy.depth_of().map_or_else(
+        || Arc::as_ptr(copy).addr(),
+        |depth| Arc::as_ptr(&depth).addr(),
+    )
+}
+
+/// Whether a part's lead-ins go into one list where the order lets them:
+/// `RAVANA_JOIN_LEAD_INS`, unless the title's barriers are passed with
+/// their textures' layouts, whose copies the lists use without naming
+/// them.
+fn joins_lead_ins() -> bool {
+    JOIN_LEAD_INS.on() && !crate::list::barrier::with_layouts()
+}
+
+/// The lead-in a part of a submission shares, spec 03's lead-ins joined:
+/// one list in front of the part's first list, made at its first use,
+/// holding the lead-in of every list of the part none of whose uploaded,
+/// brought up or moved copies a list before it in the part names, as
+/// nothing between the two then reads or moves them; the families of the
+/// copies the part's lists name so far. The moves of its lists' copies go
+/// in one barrier call at its end, as no two of them move one copy.
+struct Shared {
+    /// Where the part begins among the lists.
+    at: usize,
+    /// The list, open, once a lead-in went into it.
+    list: Option<HostList>,
+    /// The families of the copies the part's lists so far name, uploaded
+    /// or brought up for them, [`family`].
+    named: HashSet<usize>,
+    /// The copies whose first upload went into it.
+    firsts: Vec<Arc<PcTexture>>,
+    /// The moves of its lists' copies, recorded as it closes.
+    pending: Vec<Move>,
+}
+
+impl Shared {
+    /// The shared lead-in of a part beginning at `at` among the lists.
+    fn at(at: usize) -> Self {
+        Self {
+            at,
+            list: None,
+            named: HashSet::new(),
+            firsts: Vec::new(),
+            pending: Vec::new(),
+        }
+    }
+
+    /// Whether the lead-in `needs` of the PC list `side` may go into it: a
+    /// list before it in the part names none of the copies it uploads,
+    /// brings up or moves.
+    fn takes(&self, side: &HostList, needs: &Needs) -> bool {
+        needs
+            .touched(side)
+            .all(|family| !self.named.contains(&family))
+    }
+
+    /// Notes the families of the copies `side` names and its lead-in
+    /// `needs` uploads or brings up for it.
+    fn name(&mut self, side: &HostList, needs: &Needs) {
+        let noted = side.noted().iter().map(|noted| family(&noted.copy));
+        self.named.extend(noted.chain(needs.touched(side)));
+    }
+
+    /// Records the lead-in `needs` of the PC list `side` into it, made on
+    /// `host` at its first use and stamped as a lead-in with
+    /// `RAVANA_CARD_TIMES=1`; each copy the list names then known in the
+    /// state the list leaves it in, as [`lead_in`] leaves it. As a lead-in
+    /// of its own, [`lead_in`], when it cannot be made.
+    fn join(
+        &mut self,
+        host: &Host,
+        side: &HostList,
+        needs: Needs,
+        firsts: &mut Vec<Arc<PcTexture>>,
+    ) -> Lead {
+        if needs.is_empty() {
+            settle(side.noted());
+            side.lay_submitted();
+            return Lead::Unneeded;
+        }
+        if self.list.is_none() {
+            let Ok(mut list) = HostList::fresh(host) else {
+                return lead_in(host, side, needs, firsts);
+            };
+            list.time_work(host, Program::Own(crate::output::card_times::LEAD_IN));
+            self.list = Some(list);
+        }
+        let Some(list) = self.list.as_mut() else {
+            return lead_in(host, side, needs, firsts);
+        };
+        let recorded = record_lead(list, side, needs, &mut self.pending);
+        self.firsts.extend(recorded.firsts);
+        settle(side.noted());
+        side.lay_submitted();
+        Lead::Joined
+    }
+
+    /// Records its lists' moves and closes it, when a lead-in went into it,
+    /// and puts it in front of the part's first list among `made`'s lists,
+    /// with the copies whose first upload it carries: the lead-in lists
+    /// made, 1 or 0. A list the card refuses to close ends the run, as the
+    /// copies it was to move are known in the states its lists take them
+    /// in.
+    fn finish(self, made: &mut LeadIns) -> usize {
+        let Some(mut list) = self.list else {
+            return 0;
+        };
+        record_moves(&list, &self.pending);
+        if let Err(error) = list.close() {
+            crate::failure::fail(&format!(
+                "a part's shared lead-in list was refused as it closed: {error}"
+            ));
+        }
+        made.lists.insert(self.at, list.command_list());
+        made.leads.push(list);
+        made.firsts.extend(self.firsts);
+        1
+    }
+}
+
+/// What recording a lead-in noted: each uploaded copy's state before, the
+/// textures the twins' bring-up moved with the states they were known in,
+/// and the copies whose first upload it carries.
+struct Recorded {
+    /// The uploaded copies' states before.
+    uploaded: Vec<copies::Before>,
+    /// The textures moved for the twins, with their states before.
+    moved: Vec<(Arc<PcTexture>, u32)>,
+    /// The copies whose first upload it carries.
+    firsts: Vec<Arc<PcTexture>>,
+}
+
+/// Records into `lead` the lead-in `needs` of the PC list `side`: the
+/// uploads staged for it, each copy moved to copy-dest for it; then the
+/// sides of depth copies with twins it brings up; and adds to `pending`
+/// the move of each copy it names from its tracked state to the state it
+/// takes it in, for [`record_moves`] to record after.
+fn record_lead(
+    lead: &mut HostList,
+    side: &HostList,
+    needs: Needs,
+    pending: &mut Vec<Move>,
+) -> Recorded {
+    let mut recorded = Recorded {
+        uploaded: Vec::new(),
+        moved: Vec::new(),
+        firsts: Vec::new(),
+    };
+    let mut common = false;
+    for (upload, staged) in needs.staged {
+        if !upload.copy.filled() {
+            recorded.firsts.push(Arc::clone(&upload.copy));
+        }
+        common |= upload.copy.by_title() && upload.copy.laid().is_none();
+        recorded
+            .uploaded
+            .push(copies::record_staged(lead, &upload.copy, staged));
+    }
+    if common {
+        crate::list::barrier::laid::copies_seen(lead.list());
+    }
+    for (depth, into_twins) in &needs.brought {
+        recorded.moved.extend(lead.bring_twins(depth, *into_twins));
+    }
+    moves(side.noted(), pending);
+    recorded
 }
 
 /// Lists left out of their submissions since the start, as their lead-ins
@@ -1882,55 +2154,44 @@ static LEFT_OUT: AtomicU64 = AtomicU64::new(0);
 /// queue and the copies are asked again; said once when the list still
 /// goes, its uploads and twins left for later, and told as an error, the
 /// list left out, when its copies needed moving. With `RAVANA_CARD_TIMES=1`
-/// it stamps itself as a lead-in first.
-fn lead_in(
-    host: &Host,
-    side: &HostList,
-    staged: Vec<(copies::Upload, Staged)>,
-    firsts: &mut Vec<Arc<PcTexture>>,
-) -> Lead {
+/// it stamps itself as a lead-in first. `needs` is what the lead-in does,
+/// [`Needs::of`].
+fn lead_in(host: &Host, side: &HostList, needs: Needs, firsts: &mut Vec<Arc<PcTexture>>) -> Lead {
     let noted = side.noted();
-    let brought = side.twins_at_submission();
-    let moving = noted.iter().any(|noted| noted.copy.state() != noted.start);
-    if staged.is_empty() && brought.is_empty() && !moving {
+    if needs.is_empty() {
         settle(noted);
         side.lay_submitted();
         return Lead::Unneeded;
     }
-    let mut uploaded: Vec<copies::Before> = Vec::new();
-    let mut moved: Vec<(Arc<PcTexture>, u32)> = Vec::new();
-    let mut first = Vec::new();
-    let made = HostList::fresh(host).ok().and_then(|mut lead| {
-        lead.time_work(host, Program::Own(crate::output::card_times::LEAD_IN));
-        let mut common = false;
-        for (upload, staged) in staged {
-            if !upload.copy.filled() {
-                first.push(Arc::clone(&upload.copy));
-            }
-            common |= upload.copy.by_title() && upload.copy.laid().is_none();
-            uploaded.push(copies::record_staged(&mut lead, &upload.copy, staged));
-        }
-        if common {
-            crate::list::barrier::laid::copies_seen(lead.list());
-        }
-        for (depth, into_twins) in &brought {
-            moved.extend(lead.bring_twins(depth, *into_twins));
-        }
-        moves(&lead, noted);
-        lead.close().ok().map(|()| lead)
-    });
-    if let Some(lead) = made {
-        firsts.extend(first);
+    let moving = needs.moving;
+    let Ok(mut lead) = HostList::fresh(host) else {
+        return refused(side, moving);
+    };
+    lead.time_work(host, Program::Own(crate::output::card_times::LEAD_IN));
+    let mut pending = Vec::new();
+    let recorded = record_lead(&mut lead, side, needs, &mut pending);
+    record_moves(&lead, &pending);
+    if lead.close().is_ok() {
+        firsts.extend(recorded.firsts);
         settle(noted);
         side.lay_submitted();
         return Lead::Made(Box::new(lead));
     }
-    for (texture, state) in moved.into_iter().rev() {
+    for (texture, state) in recorded.moved.into_iter().rev() {
         texture.swap_state(state);
     }
-    for before in uploaded.into_iter().rev() {
+    for before in recorded.uploaded.into_iter().rev() {
         before.put_back();
     }
+    refused(side, moving)
+}
+
+/// What a lead-in of the PC list `side` that could not be made or closed
+/// comes to, what its recording noted put back: told as an error, the list
+/// left out, when `moving`, as its copies needed moving; else said once,
+/// the list going on its own, its uploads and twins left for later, each
+/// copy it names known in the state it leaves it in.
+fn refused(side: &HostList, moving: bool) -> Lead {
     if moving {
         let count = LEFT_OUT.fetch_add(1, Ordering::Relaxed) + 1;
         if count <= 16 || count.is_power_of_two() {
@@ -1941,7 +2202,7 @@ fn lead_in(
     if !LEAD_REFUSED_SAID.swap(true, Ordering::Relaxed) {
         tracing::warn!(target: "d3d12", "a lead-in list could not be made: its uploads and twins are left for a later submission");
     }
-    settle(noted);
+    settle(side.noted());
     side.lay_submitted();
     Lead::Unneeded
 }
@@ -1954,15 +2215,30 @@ fn settle(noted: &[Noted]) {
     }
 }
 
-/// Records into `lead` the move of each `noted` copy from its tracked
-/// state to the state its list takes it in, where they differ.
-fn moves(lead: &HostList, noted: &[Noted]) {
-    for noted in noted {
+/// A copy's move a lead-in records: the copy, the state it is known in and
+/// the state its list takes it in.
+type Move = (Arc<PcTexture>, u32, u32);
+
+/// Adds to `pending` the move of each `noted` copy from its tracked state
+/// to the state its list takes it in, where they differ.
+fn moves(noted: &[Noted], pending: &mut Vec<Move>) {
+    pending.extend(noted.iter().filter_map(|noted| {
         let real = noted.copy.state();
-        if real != noted.start {
-            transition(lead.list(), noted.copy.texture(), real, noted.start);
-        }
+        (real != noted.start).then(|| (Arc::clone(&noted.copy), real, noted.start))
+    }));
+}
+
+/// Records into `lead` the `pending` moves in one barrier call; nothing
+/// when there are none.
+fn record_moves(lead: &HostList, pending: &[Move]) {
+    if pending.is_empty() {
+        return;
     }
+    let batch: Vec<(&ID3D12Resource, u32, u32)> = pending
+        .iter()
+        .map(|(copy, before, after)| (copy.texture(), *before, *after))
+        .collect();
+    copies::transitions(lead.list(), &batch);
 }
 
 /// Swaps a fresh PC list, left open, for the list's current one, taken

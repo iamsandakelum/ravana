@@ -259,15 +259,34 @@ fn upscaling(
     call
 }
 
-/// Where AMD's files are fetched and the card runs FSR: the loader starts,
-/// offers upscalers on the card, makes one from 1505x847 to 2560x1440 for
-/// high dynamic range colour, inverted depth and its own exposure, whose
-/// jitter sequence runs 8 times the scale squared, records three
-/// upscalings into one list, run on the card and waited for, with no error
-/// from AMD's runtime and the device still there, and lets it go.
-/// Elsewhere nothing runs.
+/// The whole path of [`fsr_child`], which [`fsr_upscales_where_it_can`]
+/// runs in a process of its own.
+const FSR_CHILD: &str = "upscale::ffx::tests::fsr_child";
+
+/// Where AMD's files are fetched, [`fsr_child`] in a process of its own:
+/// AMD's runtime loads its libraries into the whole process and works the
+/// device there, so the card tests running beside it in the shared process
+/// could be ended by it. It passes.
 #[test]
 fn fsr_upscales_where_it_can() {
+    if fetched().is_some() {
+        crate::tests::in_own_process(FSR_CHILD);
+    }
+}
+
+/// Run by [`fsr_upscales_where_it_can`] alone, where AMD's files are
+/// fetched and the card runs FSR: the loader starts, offers upscalers on
+/// the card, makes one from 1505x847 to 2560x1440 for high dynamic range
+/// colour, inverted depth and its own exposure, whose jitter sequence runs
+/// 8 times the scale squared, records three upscalings into one list, run
+/// on the card and waited for, with no error from AMD's runtime and the
+/// device still there, and lets it go. Elsewhere, and in any other run,
+/// nothing runs.
+#[test]
+fn fsr_child() {
+    if !crate::tests::own_process(FSR_CHILD) {
+        return;
+    }
     let Some(folder) = fetched() else {
         return;
     };

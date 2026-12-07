@@ -916,6 +916,25 @@ fn programs_are_told_the_title_slots_heaps_show() {
     assert_eq!(title_slots(999_999, Some(393_216)), 606_783);
 }
 
+/// Where programs report their reads, a capped card's view heap keeps its
+/// last scratch slot, the one below the null slot, for the view the
+/// reports land in: the scratch starts where it did and ends a slot short,
+/// the mirrored slots and the heap as they were.
+#[test]
+fn reports_take_the_slot_below_the_null_slot() {
+    use ravana_programs::emit::binding::report_slot;
+    for asked in [None, Some(393_216)] {
+        let laid = view_sizing(900_000, Some(999_999), false, asked);
+        let kept = laid.keeping_report();
+        assert_eq!(
+            (kept.slots, kept.mirrored, kept.cut, kept.ring),
+            (laid.slots, laid.mirrored, laid.cut, laid.ring)
+        );
+        assert_eq!(laid.ring + laid.scratch, 999_999);
+        assert_eq!(kept.ring + kept.scratch, report_slot(999_999));
+    }
+}
+
 /// A stride table holds a word for every index a program may read: 2^21
 /// for a capped heap of a million slots, every slot of a larger heap.
 #[test]
