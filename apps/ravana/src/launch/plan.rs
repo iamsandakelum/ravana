@@ -117,12 +117,32 @@ pub(crate) struct Plan {
 }
 
 /// What Enter does on the settings page: fetching the download chosen when
-/// its files are not here, after which Enter starts the game; else
+/// its files are not here, or looking for the BCPack tables when their row
+/// is chosen and they are not, after which Enter starts the game; else
 /// starting the game.
 pub(crate) fn settings(screen: &Screen) -> Vec<Plan> {
+    if screen.imports() {
+        return vec![import(), start(screen, true)];
+    }
     match screen.fetches() {
         Some(extra) => vec![fetch(extra), start(screen, true)],
         None => vec![start(screen, false)],
+    }
+}
+
+/// What looking for the BCPack tables does: where it looks and for what,
+/// the check, where they are kept, and coming back here.
+fn import() -> Plan {
+    Plan {
+        then: false,
+        does: String::from("imports the BCPack tables"),
+        steps: vec![
+            Step::plain("looks beside ravana.exe, in Downloads and on the Desktop"),
+            Step::plain("for bcpack-tables.bin, or a file with bcpack in its name"),
+            Step::plain("checked by its SHA-256"),
+            Step::plain("kept in Ravana's data folder"),
+            Step::plain("then back here saying where it was, or where to put it"),
+        ],
     }
 }
 
@@ -149,7 +169,8 @@ fn fetch(extra: Extra) -> Plan {
 }
 
 /// What starting the game with `screen`'s settings does, after another
-/// plan when `then`: the saves backed up, the pipelines, the picture and
+/// plan when `then`: the BCPack tables looked for while they are not here,
+/// the saves backed up, the pipelines, the picture and
 /// its sharpening, the display, the pace, the memory, this window, then
 /// frame generation, the card's memory, ray tracing, the light of dark
 /// areas and how the game is closed.
@@ -160,31 +181,36 @@ pub(crate) fn start(screen: &Screen, then: bool) -> Plan {
     } else {
         "the pipelines are built during play"
     };
-    let steps = vec![
-        saves(screen),
-        Step::of(Topic::Pipelines, pipelines),
-        Step::of(Topic::Picture, picture(screen)),
-        Step::of(Topic::Sharpening, sharpening(screen)),
-        Step::of(Topic::Display, display(screen)),
-        Step::of(Topic::Pace, pace(screen)),
-        Step::of(
-            Topic::Memory,
-            format!(
-                "{} GiB of memory, as on a {}",
-                choices::console_gib(config.console),
-                config.console.name().trim_start_matches("Xbox ")
+    let tables = (!screen.tables)
+        .then(|| Step::plain("the BCPack tables are looked for first: no start without them"));
+    let steps = tables
+        .into_iter()
+        .chain([
+            saves(screen),
+            Step::of(Topic::Pipelines, pipelines),
+            Step::of(Topic::Picture, picture(screen)),
+            Step::of(Topic::Sharpening, sharpening(screen)),
+            Step::of(Topic::Display, display(screen)),
+            Step::of(Topic::Pace, pace(screen)),
+            Step::of(
+                Topic::Memory,
+                format!(
+                    "{} GiB of memory, as on a {}",
+                    choices::console_gib(config.console),
+                    config.console.name().trim_start_matches("Xbox ")
+                ),
             ),
-        ),
-        Step::of(Topic::Window, "this window becomes the game's panel"),
-        Step::of(Topic::Frames, frames(screen)),
-        Step::of(Topic::CardMemory, card_memory(screen)),
-        Step::of(Topic::Rays, rays(screen)),
-        Step::of(Topic::DarkAreas, dark_areas(screen)),
-        Step::of(
-            Topic::Closing,
-            "Ctrl+C in the panel closes the game and saves",
-        ),
-    ];
+            Step::of(Topic::Window, "this window becomes the game's panel"),
+            Step::of(Topic::Frames, frames(screen)),
+            Step::of(Topic::CardMemory, card_memory(screen)),
+            Step::of(Topic::Rays, rays(screen)),
+            Step::of(Topic::DarkAreas, dark_areas(screen)),
+            Step::of(
+                Topic::Closing,
+                "Ctrl+C in the panel closes the game and saves",
+            ),
+        ])
+        .collect();
     Plan {
         then,
         does: String::from("starts the game"),

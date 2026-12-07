@@ -295,14 +295,20 @@ Anything that needs attention is marked.
 ### 3. Import the BCPack tables
 
 The game's streamed textures are packed with Microsoft's BCPack, and Ravana
-cannot ship its decoder tables. Import your own copy once:
+cannot ship its decoder tables; without them faces, bodies and much of the
+world draw black. Put your own copy, `bcpack-tables.bin`, beside
+`ravana.exe`, in your Downloads folder or on your Desktop: the launch
+screen's get BCPack row imports it on Enter, and every start, from the launch
+screen or `ravana run`, looks there too while the tables are missing and
+imports the first file whose SHA-256 matches. A start without them is
+refused and says what to do. From anywhere else, import it by hand:
 
 ```powershell
 .\ravana get bcpack D:\Files\bcpack-tables.bin
 ```
 
-[Optional extras](#optional-extras) says what the file is. `doctor` shows
-whether the tables are in place.
+[Optional extras](#optional-extras) says what the file is. The launch
+screen's get BCPack row and `doctor` show whether the tables are in place.
 
 ### 4. Run the game
 
@@ -328,12 +334,14 @@ settings, the rows get DLSS, get FSR and get D3D12 say whether each
 [optional extra](#optional-extras) is here, and which release; Enter on one
 that is not fetches it, on the same panel and with the same checks as
 `ravana get`, and the launch screen comes back saying what was kept, or why
-nothing was:
+nothing was. The row get BCPack says whether the BCPack tables are imported
+and checked; Enter on it while they are not looks for them beside
+`ravana.exe`, in Downloads and on the Desktop, and says where it found them
+or where to put them:
 
 ```text
 ╭─────────────────────────────────────────────────────────────────────────────────────────────╮
 │ RAVANA 0.1.0-beta1 · ready to play                                  1.0.2.1 · Xbox Series X │
-├─────────────────────────────────────────────────────────────────────────────────────────────┤
 │ graphics  NVIDIA GeForce RTX 5070 Laptop GPU         display   2560x1600 · 240 Hz           │
 ├────────────────────────────────────────────────────┬────────────────────────────────────────┤
 │   preset              balanced · DLSS Balanced     │ upscaling              auto by default │
@@ -347,11 +355,12 @@ nothing was:
 │   output              auto · 2560x1440             │   AMD FSR Native AA          2560x1440 │
 │   textures            auto · on demand             │   AMD FSR Quality            1696x960  │
 │   card memory         auto · 8 GB on this card     │   AMD FSR Balanced           1504x832  │
-│   and 6 more                                       │   and 2 more                           │
+│   and 7 more                                       │   and 2 more                           │
 ├────────────────────────────────────────────────────┴────────────────────────────────────────┤
 │ DLSS draws the scene smaller and NVIDIA's model rebuilds the detail at the output's size;   │
 │ the game's own upscaler is the one the console uses.                                        │
 │ Auto by default.                                                                            │
+│                                                                                             │
 ├─────────────────────────────────────────────────────────────────────────────────────────────┤
 │ Enter play · Esc quit · G game · S saves · L log · R reset         arrows choose and change │
 ├─────────────────────────────────────────────────────────────────────────────────────────────┤
@@ -1526,7 +1535,11 @@ needs them, and you import them from a file you have.
 The game streams textures packed as BCPack, the console's lossless texture
 packing. Its decoder tables are Microsoft's data, not part of Ravana, so you
 import your own copy once; Ravana keeps it only when its SHA-256 hash matches
-the one it knows. `ravana doctor` tells you whether the tables are in place.
+the one it knows. Enter on the launch screen's get BCPack row, and every
+start while the tables are missing, looks for it beside `ravana.exe`, in
+Downloads and on the Desktop, in a file named `bcpack-tables.bin` or with
+`bcpack` in its name. The launch screen's row and `ravana doctor` tell you
+whether the tables are in place.
 
 ```text
 > ravana get bcpack D:\Files\bcpack-tables.bin

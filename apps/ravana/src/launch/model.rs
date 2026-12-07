@@ -23,11 +23,14 @@ pub(crate) enum Row {
     /// A download's files: whether they are here, fetched on Enter when
     /// they are not.
     Get(Extra),
+    /// Microsoft's BCPack decoder tables: whether they are imported and
+    /// checked, looked for and imported on Enter when they are not.
+    Tables,
 }
 
 impl Row {
     /// Every row, top to bottom: the settings, then the downloads.
-    pub(crate) const ALL: [Self; 17] = [
+    pub(crate) const ALL: [Self; 18] = [
         Self::Setting(Setting::Preset),
         Self::Setting(Setting::Upscaling),
         Self::Setting(Setting::DlssModel),
@@ -45,6 +48,7 @@ impl Row {
         Self::Get(Extra::Dlss),
         Self::Get(Extra::Fsr),
         Self::Get(Extra::D3d12),
+        Self::Tables,
     ];
 
     /// The row's name on the screen.
@@ -54,6 +58,7 @@ impl Row {
             Self::Get(Extra::Dlss) => "get DLSS",
             Self::Get(Extra::Fsr) => "get FSR",
             Self::Get(Extra::D3d12) => "get D3D12",
+            Self::Tables => "get BCPack",
         }
     }
 
@@ -70,6 +75,9 @@ impl Row {
             Self::Get(Extra::D3d12) => {
                 "Microsoft's newer Direct3D 12 runtime, from nuget.org and checked by known hashes and Microsoft's signature. Windows 11 has a current one already."
             }
+            Self::Tables => {
+                "Microsoft's BCPack decoder tables, which the game's streamed textures need: without them faces, bodies and much of the world draw black. Enter looks for them beside ravana.exe, in Downloads and on the Desktop; ravana get bcpack FILE imports them from anywhere."
+            }
         }
     }
 
@@ -78,7 +86,7 @@ impl Row {
     pub(crate) const fn honoured(self) -> bool {
         match self {
             Self::Setting(setting) => setting.honoured(),
-            Self::Get(_) => true,
+            Self::Get(_) | Self::Tables => true,
         }
     }
 }
@@ -93,6 +101,8 @@ pub(crate) struct Here<'a> {
     pub(crate) known: bool,
     /// The downloads whose files are here.
     pub(crate) kept: &'a [Extra],
+    /// Whether the BCPack tables are imported and checked.
+    pub(crate) tables: bool,
 }
 
 impl Here<'_> {
@@ -113,22 +123,20 @@ impl Here<'_> {
 
 /// How `row` reads in the list with `config` where `here` says: a setting
 /// as [`choices::shown`] reads it, a download ready with its release or not
-/// here with its size.
+/// here with its size, and the BCPack tables ready, checked, or not here
+/// with what draws black without them.
 pub(crate) fn shown(row: Row, config: &Config, here: Here<'_>) -> Shown {
-    match row {
-        Row::Setting(setting) => choices::shown(setting, config, here.context()),
-        Row::Get(extra) => {
-            let (value, note) = if here.kept.contains(&extra) {
-                ("ready", extra.release())
-            } else {
-                ("not here", format!("about {} MB", extra.megabytes()))
-            };
-            Shown {
-                value: value.to_owned(),
-                note: vec![note.clone()],
-                brief: note,
-            }
-        }
+    let (value, note) = match row {
+        Row::Setting(setting) => return choices::shown(setting, config, here.context()),
+        Row::Get(extra) if here.kept.contains(&extra) => ("ready", extra.release()),
+        Row::Get(extra) => ("not here", format!("about {} MB", extra.megabytes())),
+        Row::Tables if here.tables => ("ready", String::from("tables checked")),
+        Row::Tables => ("not here", String::from("faces draw black")),
+    };
+    Shown {
+        value: value.to_owned(),
+        note: vec![note.clone()],
+        brief: note,
     }
 }
 
@@ -138,7 +146,7 @@ pub(crate) fn shown(row: Row, config: &Config, here: Here<'_>) -> Shown {
 pub(crate) fn honoured(row: Row, config: &Config, here: Here<'_>) -> bool {
     match row {
         Row::Setting(setting) => choices::honoured(setting, config, here.context()),
-        Row::Get(_) => true,
+        Row::Get(_) | Row::Tables => true,
     }
 }
 
@@ -147,7 +155,7 @@ pub(crate) fn honoured(row: Row, config: &Config, here: Here<'_>) -> bool {
 pub(crate) fn why_not(row: Row, config: &Config, here: Here<'_>) -> Option<&'static str> {
     match row {
         Row::Setting(setting) => choices::why_not(setting, config, here.context()),
-        Row::Get(_) => None,
+        Row::Get(_) | Row::Tables => None,
     }
 }
 
@@ -156,7 +164,7 @@ pub(crate) fn why_not(row: Row, config: &Config, here: Here<'_>) -> Option<&'sta
 pub(crate) fn default_words(row: Row, config: &Config, here: Here<'_>) -> Option<String> {
     match row {
         Row::Setting(setting) => Some(choices::default_words(setting, config, here.context())),
-        Row::Get(_) => None,
+        Row::Get(_) | Row::Tables => None,
     }
 }
 
@@ -165,7 +173,7 @@ pub(crate) fn default_words(row: Row, config: &Config, here: Here<'_>) -> Option
 pub(crate) fn choices(row: Row, config: &Config, here: Here<'_>) -> Vec<Choice> {
     match row {
         Row::Setting(setting) => choices::choices(setting, config, here.context()),
-        Row::Get(_) => Vec::new(),
+        Row::Get(_) | Row::Tables => Vec::new(),
     }
 }
 
@@ -175,7 +183,7 @@ pub(crate) fn choices(row: Row, config: &Config, here: Here<'_>) -> Vec<Choice> 
 pub(crate) fn step(row: Row, config: &mut Config, here: Here<'_>, back: bool) -> Vec<Change> {
     match row {
         Row::Setting(setting) => choices::step(setting, config, here.context(), back),
-        Row::Get(_) => Vec::new(),
+        Row::Get(_) | Row::Tables => Vec::new(),
     }
 }
 
@@ -262,20 +270,27 @@ pub(crate) mod tests {
             pc,
             known: true,
             kept: &[],
+            tables: false,
         }
     }
 
     /// The settings come first, as the shared list has them, then the
-    /// downloads in the order `ravana get` names them; the context a row is
+    /// downloads in the order `ravana get` names them, the BCPack tables
+    /// last; the context a row is
     /// read against is this PC's, DLSS counted as here once its files are.
     #[test]
     fn lists_the_settings_then_the_downloads() {
         let settings: Vec<Row> = Setting::ALL.into_iter().map(Row::Setting).collect();
         assert_eq!(Row::ALL[..Setting::ALL.len()], settings[..]);
+        let downloads: Vec<Row> = Extra::ALL
+            .map(Row::Get)
+            .into_iter()
+            .chain([Row::Tables])
+            .collect();
         assert_eq!(
             Row::ALL[Setting::ALL.len()..],
-            Extra::ALL.map(Row::Get),
-            "the downloads come last"
+            downloads[..],
+            "the downloads come last, the BCPack tables after them"
         );
         let pc = laptop();
         let context = here(&pc).context();
@@ -335,5 +350,40 @@ pub(crate) mod tests {
         }
         assert_eq!(config, before);
         assert_eq!(reset(&mut config).len(), 13);
+    }
+
+    /// The BCPack tables' row reads ready with what they are once they are
+    /// imported and checked, and not here with what needs them before; it
+    /// has no values, no default, nothing a start leaves, and the arrows
+    /// change nothing on it.
+    #[test]
+    fn the_tables_row_reads_whether_they_are_here() {
+        let pc = laptop();
+        let mut config = config(PathBuf::from("home"));
+        let missing = here(&pc);
+        let ready = Here {
+            tables: true,
+            ..here(&pc)
+        };
+        let read = |at: Here<'_>| {
+            let shown = shown(Row::Tables, &config, at);
+            (shown.value.clone(), shown.note_text())
+        };
+        assert_eq!(
+            read(missing),
+            (String::from("not here"), String::from("faces draw black"))
+        );
+        assert_eq!(
+            read(ready),
+            (String::from("ready"), String::from("tables checked"))
+        );
+        assert_eq!(Row::Tables.label(), "get BCPack");
+        assert!(Row::Tables.about().contains("Downloads"));
+        assert!(Row::Tables.honoured());
+        assert_eq!(choices(Row::Tables, &config, missing), Vec::<Choice>::new());
+        assert_eq!(default_words(Row::Tables, &config, missing), None);
+        let before = config.clone();
+        assert_eq!(step(Row::Tables, &mut config, missing, false), NONE);
+        assert_eq!(config, before);
     }
 }

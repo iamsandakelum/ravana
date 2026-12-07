@@ -126,15 +126,31 @@ pub(crate) struct Options {
 /// Prepares and starts the game as `options` ask, with the live panel on a
 /// console that takes one, waits for it, and reports how it ended; the
 /// panel stopped by an error is left to be read until a key is pressed when
-/// Ravana has its console to itself, `alone`.
+/// Ravana has its console to itself, `alone`. The BCPack tables are looked
+/// for first while they are not here, [`crate::tables::ensure`], and the
+/// start refused with what to do, on a sheet, while they still are not.
 ///
 /// # Errors
 ///
 /// Returns [`crate::controls::Mistakes`] when `[controls]` has mistakes;
+/// an error when the BCPack tables are not here, which is
+/// [`crate::stopped::Shown`] when its sheet showed it;
 /// an error when the game folder is not configured, the image cannot be
 /// prepared, the runtime library is missing, or the process cannot be
 /// started, which is [`crate::stopped::Shown`] when the panel showed it.
 pub(crate) fn run(config: &Config, options: Options, alone: bool) -> Result<ExitCode> {
+    if crate::tables::ensure(config) == crate::tables::Found::Missing {
+        let error = anyhow::anyhow!("{}", crate::tables::refused());
+        if matches!(
+            crate::terminal::surface(Stream::Error, options.plain),
+            Surface::Console { .. }
+        ) && crate::terminal::print(&crate::tables::refusal(alone), Stream::Error, options.plain)
+            .is_ok()
+        {
+            return Err(anyhow::Error::new(crate::stopped::Shown(error)));
+        }
+        return Err(error);
+    }
     let controls = crate::controls::summary(&crate::controls::table(config, false)?);
     match crate::terminal::surface(Stream::Error, options.plain) {
         surface @ Surface::Console { .. } => {

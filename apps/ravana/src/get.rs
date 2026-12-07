@@ -1081,14 +1081,9 @@ fn bcpack(config: &Config, file: Option<&Path>, plain: bool, alone: bool) -> Res
         }
         return Err(error);
     }
-    let folder = config.data_dir();
-    config.create_dir(&folder)?;
-    let target = folder.join(TABLES_FILE);
-    let partial = target.with_extension("part");
-    std::fs::write(&partial, &bytes).with_context(|| format!("writing {}", partial.display()))?;
-    std::fs::rename(&partial, &target).with_context(|| format!("keeping {}", target.display()))?;
+    crate::tables::keep(config, &bytes)?;
     terminal::print(
-        &imported(&shown_path(file), &shown_path(&folder), size),
+        &imported(&shown_path(file), &shown_path(&config.data_dir()), size),
         Stream::Output,
         plain,
     )?;
@@ -1203,7 +1198,7 @@ fn keep(path: &Path, bytes: &[u8], pinned: Option<&str>, maker: Maker) -> Result
 }
 
 /// The upper-case hex SHA-256 of `bytes`.
-fn sha256(bytes: &[u8]) -> String {
+pub(crate) fn sha256(bytes: &[u8]) -> String {
     Sha256::digest(bytes)
         .iter()
         .fold(String::with_capacity(64), |mut text, byte| {
