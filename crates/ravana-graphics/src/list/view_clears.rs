@@ -173,6 +173,7 @@ unsafe fn clear_now(
         return;
     };
     let Some(slot) = pc.take_from(card_side, 1, || title.made_card_side()) else {
+        crate::descriptor::scratch::note_if_refused("unordered view clears");
         return;
     };
     let Some((processor, resource)) = pc::clear_view(host, pc, view, (card_side, slot)) else {

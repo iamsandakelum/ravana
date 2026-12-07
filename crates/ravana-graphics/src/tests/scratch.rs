@@ -1,15 +1,19 @@
-//! Spec 05 3.25.2 to 3.25.4 with values of their own: the scratch slots
-//! lists on the card hold, counted as such until they come back; a take
-//! that finds no run free waiting for those, and only for those, for as
-//! long as it is let; a list giving back at once the slots of its blocks
-//! its commands did not read; and the runs of many lists given back in one
-//! step, the tables made in them forgotten only at their reset.
+//! Spec 05 3.25.2 to 3.25.4 with values of their own, widened so no call
+//! goes without its slots while room can come back: the scratch slots lists
+//! on the card hold, counted as such until they come back; a take that
+//! finds no run free waiting for those, and while the submission line
+//! sends lists, never for what cannot come back, for as long as it is let;
+//! the reserve work recorded ahead leaves to the work the line waits for; a
+//! list giving back at once the slots of its blocks its commands did not
+//! read; and the runs of many lists given back in one step, the tables made
+//! in them forgotten only at their reset.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::descriptor::heap::heap_of;
-use crate::descriptor::scratch::{Ring, Scratch};
+use crate::descriptor::scratch::{Patience, Ring, Scratch, starving};
 use crate::draw::tables::FreshKey;
 use crate::list::host::{HostList, SLOT_BLOCK, SlotReturns};
 use crate::object::S_OK;
@@ -38,7 +42,7 @@ fn rings_count_the_slots_on_the_card() {
 /// lists gives its slots back, long before its time is up.
 #[test]
 fn a_take_waits_for_slots_on_the_card() {
-    let scratch = Arc::new(Scratch::new(64));
+    let scratch = Arc::new(Scratch::new(64, 0));
     assert_eq!(scratch.take(64), Some(0));
     scratch.fly(64);
     let giver = Arc::clone(&scratch);
@@ -47,7 +51,7 @@ fn a_take_waits_for_slots_on_the_card() {
         giver.give_back_runs([(16, 16)], 16);
     });
     let started = Instant::now();
-    let taken = scratch.take_waiting(16, Duration::from_secs(5));
+    let taken = scratch.take_waiting(16, Patience::of_the_card(Duration::from_secs(5)));
     let waited = started.elapsed();
     giving.join().unwrap();
     assert_eq!(taken, Some(16));
@@ -61,14 +65,20 @@ fn a_take_waits_for_slots_on_the_card() {
 /// holds.
 #[test]
 fn a_take_waits_for_nothing_off_the_card() {
-    let scratch = Scratch::new(64);
+    let scratch = Scratch::new(64, 0);
     assert_eq!(scratch.take(64), Some(0));
     let started = Instant::now();
-    assert_eq!(scratch.take_waiting(8, Duration::from_secs(5)), None);
+    assert_eq!(
+        scratch.take_waiting(8, Patience::of_the_card(Duration::from_secs(5))),
+        None
+    );
     let off_the_card = started.elapsed();
     scratch.fly(64);
     let started = Instant::now();
-    assert_eq!(scratch.take_waiting(0, Duration::from_secs(5)), None);
+    assert_eq!(
+        scratch.take_waiting(0, Patience::of_the_card(Duration::from_secs(5))),
+        None
+    );
     let none_asked = started.elapsed();
     assert!(
         off_the_card < Duration::from_secs(4),
@@ -83,16 +93,22 @@ fn a_take_waits_for_nothing_off_the_card() {
 /// refused once its time is up, and a take let no time never waits.
 #[test]
 fn a_wait_for_slots_ends_in_its_time() {
-    let scratch = Scratch::new(64);
+    let scratch = Scratch::new(64, 0);
     assert_eq!(scratch.take(64), Some(0));
     scratch.fly(64);
     let started = Instant::now();
-    assert_eq!(scratch.take_waiting(8, Duration::from_millis(30)), None);
+    assert_eq!(
+        scratch.take_waiting(8, Patience::of_the_card(Duration::from_millis(30))),
+        None
+    );
     let waited = started.elapsed();
     assert!(waited >= Duration::from_millis(30), "waited {waited:?}");
     assert!(waited < Duration::from_secs(4), "waited {waited:?}");
     let started = Instant::now();
-    assert_eq!(scratch.take_waiting(8, Duration::ZERO), None);
+    assert_eq!(
+        scratch.take_waiting(8, Patience::of_the_card(Duration::ZERO)),
+        None
+    );
     assert!(started.elapsed() < Duration::from_secs(4));
 }
 
@@ -101,7 +117,7 @@ fn a_wait_for_slots_ends_in_its_time() {
 /// leave the take refused without waiting out its time.
 #[test]
 fn a_wait_ends_when_the_card_holds_too_few() {
-    let scratch = Arc::new(Scratch::new(64));
+    let scratch = Arc::new(Scratch::new(64, 0));
     for first in [0, 16, 32, 48] {
         assert_eq!(scratch.take(16), Some(first));
     }
@@ -112,7 +128,7 @@ fn a_wait_ends_when_the_card_holds_too_few() {
         giver.give_back_runs([(32, 16)], 16);
     });
     let started = Instant::now();
-    let taken = scratch.take_waiting(24, Duration::from_secs(5));
+    let taken = scratch.take_waiting(24, Patience::of_the_card(Duration::from_secs(5)));
     let waited = started.elapsed();
     giving.join().unwrap();
     assert_eq!(taken, None);
@@ -217,7 +233,7 @@ fn runs_go_back_as_slot_by_slot() {
 /// the card has its run from them, long before its time is up.
 #[test]
 fn runs_of_many_lists_come_back_in_one_step() {
-    let scratch = Arc::new(Scratch::new(256));
+    let scratch = Arc::new(Scratch::new(256, 0));
     for first in [0, 32, 64, 96, 128, 160, 192, 224] {
         assert_eq!(scratch.take(32), Some(first));
     }
@@ -228,7 +244,7 @@ fn runs_of_many_lists_come_back_in_one_step() {
         giver.give_back_runs([(0, 32), (64, 32), (32, 32), (96, 32)], 128);
     });
     let started = Instant::now();
-    let taken = scratch.take_waiting(128, Duration::from_secs(5));
+    let taken = scratch.take_waiting(128, Patience::of_the_card(Duration::from_secs(5)));
     let waited = started.elapsed();
     giving.join().unwrap();
     assert_eq!(taken, Some(0));
@@ -330,4 +346,188 @@ fn tables_stay_noted_until_the_reset() {
     assert_eq!(back, (0, 0));
     assert_eq!(noted, Some((first, 0x4000)));
     assert!(forgotten);
+}
+
+/// Polls `done` every millisecond for five seconds at most: whether it
+/// said so.
+fn within_seconds(done: impl Fn() -> bool) -> bool {
+    let until = Instant::now() + Duration::from_secs(5);
+    while !done() {
+        if Instant::now() >= until {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    true
+}
+
+/// No call goes without its slots while room can come back: a take that
+/// finds every slot held by lists not yet sent waits while the submission
+/// line is at work, as the line sends those lists to the card, and has its
+/// run once they come back, long before its time is up.
+#[test]
+fn a_take_waits_while_the_line_sends() {
+    let scratch = Arc::new(Scratch::new(64, 0));
+    assert_eq!(scratch.take(64), Some(0));
+    let line = Arc::clone(&scratch);
+    let sending = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(20));
+        line.fly(64);
+        std::thread::sleep(Duration::from_millis(20));
+        line.give_back_runs([(0, 32)], 32);
+    });
+    let at_work = || true;
+    let started = Instant::now();
+    let taken = scratch.take_waiting(
+        16,
+        Patience {
+            most: Duration::from_secs(5),
+            leave: 0,
+            coming: &at_work,
+        },
+    );
+    let waited = started.elapsed();
+    sending.join().unwrap();
+    assert_eq!(taken, Some(0));
+    assert!(waited >= Duration::from_millis(30), "waited {waited:?}");
+    assert!(waited < Duration::from_secs(4), "waited {waited:?}");
+    assert_eq!(scratch.held(), (48, 32));
+}
+
+/// No deadlock: with every slot held by lists not yet sent and nothing to
+/// send them, a take waits for nothing and is refused at once; one begun
+/// while the line was at work stops within a few looks of the line falling
+/// idle, long before its time is up.
+#[test]
+fn takes_never_wait_for_what_cannot_come_back() {
+    let scratch = Scratch::new(64, 0);
+    assert_eq!(scratch.take(64), Some(0));
+    let idle = || false;
+    let started = Instant::now();
+    let refused = scratch.take_waiting(
+        8,
+        Patience {
+            most: Duration::from_secs(5),
+            leave: 0,
+            coming: &idle,
+        },
+    );
+    let at_once = started.elapsed();
+    let working = Arc::new(AtomicBool::new(true));
+    let falling = {
+        let working = Arc::clone(&working);
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(30));
+            working.store(false, Ordering::SeqCst);
+        })
+    };
+    let at_work = {
+        let working = Arc::clone(&working);
+        move || working.load(Ordering::SeqCst)
+    };
+    let started = Instant::now();
+    let given_up = scratch.take_waiting(
+        8,
+        Patience {
+            most: Duration::from_secs(5),
+            leave: 0,
+            coming: &at_work,
+        },
+    );
+    let waited = started.elapsed();
+    falling.join().unwrap();
+    assert_eq!((refused, given_up), (None, None));
+    assert!(at_once < Duration::from_millis(500), "waited {at_once:?}");
+    assert!(waited >= Duration::from_millis(25), "waited {waited:?}");
+    assert!(waited < Duration::from_secs(4), "waited {waited:?}");
+}
+
+/// Work recorded ahead of its submission leaves the reserve to the work
+/// the line waits for, which takes it at once; while room can come back
+/// work ahead waits for it, taking reserve slots once its time is up, and
+/// at once when nothing can bring more; a run free in no part of the ring
+/// is refused.
+#[test]
+fn work_ahead_leaves_the_reserve() {
+    let scratch = Scratch::new(256, 64);
+    assert_eq!(scratch.take(156), Some(0));
+    let (idle, at_work) = (|| false, || true);
+    let due = scratch.take_waiting(
+        40,
+        Patience {
+            most: Duration::from_secs(5),
+            leave: 0,
+            coming: &at_work,
+        },
+    );
+    let started = Instant::now();
+    let ahead_waited = scratch.take_waiting(
+        20,
+        Patience {
+            most: Duration::from_millis(40),
+            leave: 64,
+            coming: &at_work,
+        },
+    );
+    let waited = started.elapsed();
+    let started = Instant::now();
+    let ahead_at_once = scratch.take_waiting(
+        20,
+        Patience {
+            most: Duration::from_secs(5),
+            leave: 64,
+            coming: &idle,
+        },
+    );
+    let at_once = started.elapsed();
+    let too_long = scratch.take_waiting(
+        30,
+        Patience {
+            most: Duration::from_secs(5),
+            leave: 64,
+            coming: &idle,
+        },
+    );
+    assert_eq!(due, Some(156));
+    assert_eq!(ahead_waited, Some(196));
+    assert!(waited >= Duration::from_millis(40), "waited {waited:?}");
+    assert_eq!(ahead_at_once, Some(216));
+    assert!(at_once < Duration::from_millis(500), "waited {at_once:?}");
+    assert_eq!(too_long, None);
+    assert_eq!(scratch.held(), (236, 0));
+}
+
+/// A take whose wait ran out its whole time holds back the takes of its
+/// ring after it for a moment: they are refused at once rather than each
+/// waiting out its time again.
+#[test]
+fn a_spent_wait_is_not_waited_again() {
+    let scratch = Scratch::new(64, 0);
+    assert_eq!(scratch.take(64), Some(0));
+    scratch.fly(64);
+    let spent = scratch.take_waiting(8, Patience::of_the_card(Duration::from_millis(30)));
+    let started = Instant::now();
+    let held_back = scratch.take_waiting(8, Patience::of_the_card(Duration::from_secs(5)));
+    let after = started.elapsed();
+    assert_eq!((spent, held_back), (None, None));
+    assert!(after < Duration::from_secs(2), "waited {after:?}");
+}
+
+/// While a take waits for slots to come back the scratch is starving, as
+/// the submission line asks before it prepares submissions together; the
+/// take has its run once slots come back.
+#[test]
+fn starving_while_a_take_waits() {
+    let scratch = Arc::new(Scratch::new(64, 0));
+    assert_eq!(scratch.take(64), Some(0));
+    scratch.fly(64);
+    let waiter = Arc::clone(&scratch);
+    let waiting = std::thread::spawn(move || {
+        waiter.take_waiting(8, Patience::of_the_card(Duration::from_secs(5)))
+    });
+    let seen = within_seconds(starving);
+    scratch.give_back_runs([(0, 8)], 8);
+    let taken = waiting.join().unwrap();
+    assert!(seen);
+    assert_eq!(taken, Some(0));
 }
