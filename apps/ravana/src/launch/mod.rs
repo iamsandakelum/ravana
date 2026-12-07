@@ -190,7 +190,13 @@ impl Screen {
     /// The download Enter fetches on the settings page: the one chosen,
     /// when its files are not here.
     pub(crate) fn fetches(&self) -> Option<Extra> {
-        match Row::ALL.get(self.row) {
+        self.fetches_at(self.row)
+    }
+
+    /// The download Enter would fetch on the settings page with its row
+    /// `row` chosen, when its files are not here.
+    pub(crate) fn fetches_at(&self, row: usize) -> Option<Extra> {
+        match Row::ALL.get(row) {
             Some(&Row::Get(extra)) if !self.kept.contains(&extra) => Some(extra),
             _ => None,
         }
