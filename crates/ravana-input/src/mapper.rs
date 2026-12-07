@@ -57,6 +57,10 @@ const OWED_MOST: u8 = 6;
 /// How long after a left click Alt never presses the d-pad's right.
 const AFTER_FIRE: Micros = 2_000_000;
 
+/// Both sticks pressed: a key held for each holds both down together, as
+/// the pad's both-sticks press, whatever each key does alone.
+const BOTH_STICKS: [Control; 2] = [Control::LeftStickPress, Control::RightStickPress];
+
 /// A change of a control that the game must read before the next.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Change {
@@ -315,6 +319,7 @@ impl Mapper {
         }
         self.arm(now, table.settings().hold_time);
         let mut held = [false; CONTROLS];
+        let mut reached = [false; CONTROLS];
         let mut sticks = [Pushes::default(); 2];
         let mut walk = false;
         for (index, state) in self.keys.iter().enumerate() {
@@ -331,6 +336,9 @@ impl Mapper {
             } else {
                 None
             };
+            if let Some(control) = output.and_then(Output::control) {
+                reached[control.index()] = true;
+            }
             match output {
                 Some(Output::Button(control) | Output::HoldOnly(control)) => {
                     held[control.index()] = true;
@@ -342,6 +350,11 @@ impl Mapper {
                 }
                 Some(Output::Walk) => walk = true,
                 _ => {}
+            }
+        }
+        if BOTH_STICKS.iter().all(|stick| reached[stick.index()]) {
+            for stick in BOTH_STICKS {
+                held[stick.index()] = true;
             }
         }
         if let Some(control) = self.aiming {

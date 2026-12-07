@@ -369,7 +369,9 @@ unsafe extern "system" fn build_url(
 
 /// The game's icon drawer, drawing each icon of `list` as the picture of
 /// its keys while they are in use: of the action of the game input the
-/// token read into `list` named, when it named one.
+/// token read into `list` named, when it named one; both sticks pressed
+/// for an input prompts do not know as one picture of both keys held
+/// together. The list is put back as the game made it once drawn.
 unsafe extern "system" fn draw_icons(
     manager: u64,
     list: *mut i32,
@@ -392,9 +394,10 @@ unsafe extern "system" fn draw_icons(
     });
     let mut kept = [0i32; MOST_ICONS];
     let mut count = 0;
+    let mut stated = 0;
     if !list.is_null() {
         let count_at = unsafe { list.add(COUNT_AT) };
-        let stated = unsafe { count_at.read() };
+        stated = unsafe { count_at.read() };
         count = usize::try_from(stated).unwrap_or(0).min(MOST_ICONS);
         let mut pictures = [0i32; MOST_ICONS];
         for (at, slot) in kept.iter_mut().enumerate().take(count) {
@@ -405,16 +408,25 @@ unsafe extern "system" fn draw_icons(
             trace::prompt(Path::Text, input, *slot, picture);
             pictures[at] = picture.number;
         }
-        trace::unknown(Path::Text, input, &kept[..count], &pictures[..count]);
-        for (at, number) in pictures.iter().enumerate().take(count) {
+        let drawn = remap::joined(&kept[..count], &pictures[..count], input);
+        trace::unknown(Path::Text, input, &kept[..count], &drawn);
+        for (at, number) in drawn.iter().enumerate() {
             let icon = unsafe { list.add(at) };
             unsafe { icon.write(*number) };
         }
+        if drawn.len() != count {
+            let fewer = i32::try_from(drawn.len()).unwrap_or(stated);
+            unsafe { count_at.write(fewer) };
+        }
     }
     let drawn = unsafe { (game.draw_icons)(manager, list, a3, a4, a5, a6, a7, a8, a9, a10, a11) };
-    for (at, &icon) in kept.iter().enumerate().take(count) {
-        let slot = unsafe { list.add(at) };
-        unsafe { slot.write(icon) };
+    if !list.is_null() {
+        for (at, &icon) in kept.iter().enumerate().take(count) {
+            let slot = unsafe { list.add(at) };
+            unsafe { slot.write(icon) };
+        }
+        let count_at = unsafe { list.add(COUNT_AT) };
+        unsafe { count_at.write(stated) };
     }
     drawn
 }

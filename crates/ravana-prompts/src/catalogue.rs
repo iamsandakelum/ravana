@@ -69,6 +69,9 @@ impl Catalogue {
                     catalogue.add(picture, draw);
                 }
             }
+            if let Some(picture) = both_sticks(table, stack) {
+                catalogue.add(picture, draw);
+            }
         }
         for key in Key::all() {
             let picture = Picture {
@@ -150,6 +153,21 @@ impl Catalogue {
             .collect()
     }
 
+    /// The number of the picture of both sticks' keys under `table` for
+    /// each situation, in the order of [`Stack::all`]: 0 where they have
+    /// none.
+    #[must_use]
+    pub(crate) fn pairs(&self, table: &Table) -> Vec<i32> {
+        Stack::all()
+            .into_iter()
+            .map(|stack| {
+                both_sticks(table, stack)
+                    .and_then(|picture| self.number(&picture))
+                    .unwrap_or(0)
+            })
+            .collect()
+    }
+
     /// The pictures of the game inputs' actions under `table`: for each
     /// situation, in the order of [`Stack::all`], and each input of
     /// [`INPUTS`], the picture of each action's key, as
@@ -182,6 +200,18 @@ impl Catalogue {
             })
             .collect()
     }
+}
+
+/// The picture of the keys that press both sticks in `stack`, side by
+/// side: the left stick's key, then the right's; none when either has no
+/// key.
+fn both_sticks(table: &Table, stack: Stack) -> Option<Picture> {
+    let left = table.keycap(stack, Control::LeftStickPress, Some(Kind::Tap))?;
+    let right = table.keycap(stack, Control::RightStickPress, Some(Kind::Tap))?;
+    Some(Picture {
+        form: Form::Level,
+        keys: vec![left, right],
+    })
 }
 
 #[cfg(test)]

@@ -489,3 +489,30 @@ fn focus_comes_back_clean() {
     run.step(&[Event::Down(key("D"))]);
     assert!(is(across(&run), 1.0));
 }
+
+/// Both sticks pressed, as the pad presses them together.
+const BOTH: u32 = pad::LEFT_STICK | pad::RIGHT_STICK;
+
+/// A key for each stick's press held together presses both sticks in the
+/// same reading and holds them for as long as both keys are held: E and C
+/// at the wheel, and on foot Ctrl and C, where Ctrl alone only taps the
+/// left stick.
+#[test]
+fn both_sticks_press_together() {
+    let mut run = Run::new(DRIVING);
+    let first = run.step(&[Event::Down(key("E")), Event::Down(key("C"))]);
+    assert_eq!(first.buttons & BOTH, BOTH);
+    run.wait(300_000);
+    assert_eq!(run.last.buttons & BOTH, BOTH);
+    run.step(&[Event::Up(key("E")), Event::Up(key("C"))]);
+    run.wait(300_000);
+    assert_eq!(run.last.buttons & BOTH, 0);
+    let mut on_foot = Run::new(ON_FOOT);
+    on_foot.step(&[Event::Down(key("LCtrl"))]);
+    on_foot.step(&[Event::Down(key("C"))]);
+    on_foot.wait(300_000);
+    assert_eq!(on_foot.last.buttons & BOTH, BOTH);
+    on_foot.step(&[Event::Up(key("C"))]);
+    on_foot.wait(300_000);
+    assert_eq!(on_foot.last.buttons & BOTH, 0);
+}
