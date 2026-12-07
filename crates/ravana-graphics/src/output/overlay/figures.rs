@@ -79,9 +79,10 @@ static LISTS: Whole<2> = Whole::new();
 /// The figures where memory goes is told in, in mebibytes: the copies'
 /// use of the card and their line there, of the PC's memory the card
 /// reads and their line there, the texture pool's blocks on the card and
-/// the room in them, the textures made apart from them, the card sides of
-/// buffer copies and windows, and the exact copies.
-pub(crate) const MEMORY_FIGURES: usize = 9;
+/// the room in them, the textures made apart from them, Ravana's buffers
+/// on the card, the card's memory spilled into the PC's, and Ravana's own
+/// memory in the PC's memory the card reads.
+pub(crate) const MEMORY_FIGURES: usize = 10;
 
 /// Where memory goes as last told.
 static MEMORY: Whole<MEMORY_FIGURES> = Whole::new();
@@ -176,8 +177,9 @@ pub(super) fn memory() -> Option<Memory> {
         blocks,
         blocks_free,
         apart,
-        sides,
-        exact,
+        buffers,
+        spilled,
+        pc_own,
     ] = MEMORY.read()?;
     Some(Memory {
         card,
@@ -187,8 +189,9 @@ pub(super) fn memory() -> Option<Memory> {
         blocks,
         blocks_free,
         apart,
-        sides,
-        exact,
+        buffers,
+        spilled,
+        pc_own,
     })
 }
 
@@ -225,10 +228,13 @@ pub(super) struct Memory {
     pub blocks_free: f64,
     /// Textures made on the card apart from the blocks.
     pub apart: f64,
-    /// The card sides of buffer copies and windows.
-    pub sides: f64,
-    /// Exact copies.
-    pub exact: f64,
+    /// Ravana's buffers on the card.
+    pub buffers: f64,
+    /// The card's memory the system moved to the PC's for want of
+    /// budget, which the card reads over the bus.
+    pub spilled: f64,
+    /// Ravana's own memory in the PC's memory the card reads.
+    pub pc_own: f64,
 }
 
 /// The meter's last whole second as the extended figures read it; none
