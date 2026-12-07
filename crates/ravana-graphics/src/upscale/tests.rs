@@ -297,6 +297,29 @@ fn the_console_s_field_of_view_rule() {
     assert!(!fov_jumped(f32::NAN, 0.87));
 }
 
+/// The DLSS line's spread over a second's upscalings: the resets counted,
+/// the jitter's least and most on each axis and the frame times' least and
+/// most kept, a NaN leaving them as they were; nothing before the first.
+#[test]
+fn the_dlss_line_spreads_resets_jitter_and_frame_times() {
+    use super::record::Spread;
+    let none = Spread::default();
+    assert_eq!(none.jitter_words(), "-");
+    assert_eq!(none.frame_ms_words(), "-");
+    let spread = none
+        .with(true, [0.25, -0.5], 33.5)
+        .with(false, [-0.375, 0.125], 98.5)
+        .with(true, [0.0, 0.0], f32::NAN);
+    assert_eq!(spread.resets, 2);
+    let bits = |pair: [f32; 2]| pair.map(f32::to_bits);
+    let [least, most] = spread.jitter.unwrap();
+    assert_eq!(bits(least), bits([-0.375, -0.5]));
+    assert_eq!(bits(most), bits([0.25, 0.125]));
+    assert_eq!(bits(spread.frame_ms.unwrap()), bits([33.5, 98.5]));
+    assert_eq!(spread.jitter_words(), "x -0.375..0.250 y -0.500..0.125");
+    assert_eq!(spread.frame_ms_words(), "33.5..98.5");
+}
+
 /// The import names DLSS wraps are the FidelityFX loader's five; any other
 /// name keeps its own.
 #[test]

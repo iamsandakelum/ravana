@@ -321,7 +321,15 @@ fn send_ahead(host: &Host) -> (Option<HostList>, Option<crate::resource::tokens:
     });
     (
         registry,
-        timed_ahead(Ahead::Tokens, || crate::resource::tokens::send(host)),
+        timed_ahead(Ahead::Tokens, || {
+            let started = Instant::now();
+            let sent = crate::resource::tokens::send(host);
+            crate::output::frame_records::add(
+                crate::output::frame_records::Event::Drain,
+                started.elapsed(),
+            );
+            sent
+        }),
     )
 }
 

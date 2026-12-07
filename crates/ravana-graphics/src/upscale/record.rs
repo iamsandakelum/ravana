@@ -134,6 +134,80 @@ static OVER_BUDGET: AtomicU64 = AtomicU64::new(0);
 /// line, as the game's own upscaler is given them.
 static JITTERED: AtomicU64 = AtomicU64::new(0);
 
+/// What the upscalings DLSS recorded since the last line were given beyond
+/// their count: those that started their history again, the jitter's
+/// least and most and the frame times' least and most.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct Spread {
+    /// Upscalings that started their history again, as the game asked or
+    /// as the console's field-of-view rule did.
+    pub resets: u64,
+    /// The jitter's least, x and y, then its most; none before the first.
+    pub jitter: Option<[[f32; 2]; 2]>,
+    /// The dispatches' frame times' least and most, in milliseconds; none
+    /// before the first.
+    pub frame_ms: Option<[f32; 2]>,
+}
+
+impl Spread {
+    /// `self` with one upscaling more, which started its history again when
+    /// `reset`, was jittered by `jitter` and told a frame of `frame_ms`;
+    /// a NaN leaves the least and most as they were.
+    #[must_use]
+    pub fn with(self, reset: bool, jitter: [f32; 2], frame_ms: f32) -> Self {
+        let jitter = Some(self.jitter.map_or([jitter, jitter], |[least, most]| {
+            [
+                [least[0].min(jitter[0]), least[1].min(jitter[1])],
+                [most[0].max(jitter[0]), most[1].max(jitter[1])],
+            ]
+        }));
+        let frame_ms = Some(self.frame_ms.map_or([frame_ms, frame_ms], |[least, most]| {
+            [least.min(frame_ms), most.max(frame_ms)]
+        }));
+        Self {
+            resets: self.resets + u64::from(reset),
+            jitter,
+            frame_ms,
+        }
+    }
+
+    /// The jitter's spread in words: each axis's least and most.
+    #[must_use]
+    pub fn jitter_words(&self) -> String {
+        self.jitter.map_or_else(
+            || String::from("-"),
+            |[least, most]| {
+                format!(
+                    "x {:.3}..{:.3} y {:.3}..{:.3}",
+                    least[0], most[0], least[1], most[1]
+                )
+            },
+        )
+    }
+
+    /// The frame times' spread in words.
+    #[must_use]
+    pub fn frame_ms_words(&self) -> String {
+        self.frame_ms.map_or_else(
+            || String::from("-"),
+            |[least, most]| format!("{least:.1}..{most:.1}"),
+        )
+    }
+}
+
+/// The spread of the upscalings DLSS recorded since the last line.
+static SPREAD: Mutex<Spread> = Mutex::new(Spread {
+    resets: 0,
+    jitter: None,
+    frame_ms: None,
+});
+
+/// The spread of the upscalings DLSS recorded since the last time asked,
+/// which starts again from nothing.
+pub fn spread_since() -> Spread {
+    std::mem::take(&mut *SPREAD.lock().unwrap_or_else(PoisonError::into_inner))
+}
+
 /// Why an upscaling was not recorded, and whether DLSS had set its own state
 /// on the PC list by then, which the list's must then replace.
 #[derive(Debug, Clone, Copy)]
@@ -522,6 +596,10 @@ fn evaluate(host: &Host, list: &mut HostList, request: &Request) -> Result<(), F
     }
     if constants.offsets[0] != [0.0, 0.0] {
         JITTERED.fetch_add(1, Ordering::Relaxed);
+    }
+    {
+        let mut spread = SPREAD.lock().unwrap_or_else(PoisonError::into_inner);
+        *spread = spread.with(view.reset, constants.offsets[0], request.frame_ms);
     }
     if super::generation::noting()
         && let (Some(depth), Some(motion)) = (&textures[DEPTH], &textures[MOTION])

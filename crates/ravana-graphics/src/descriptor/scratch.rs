@@ -261,6 +261,10 @@ impl Scratch {
             found = ring.take(count);
         }
         drop(ring);
+        crate::output::frame_records::add(
+            crate::output::frame_records::Event::Scratch,
+            started.elapsed(),
+        );
         TALLY[WAITED].fetch_add(1, Ordering::Relaxed);
         TALLY[WAITED_US].fetch_add(
             u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX),

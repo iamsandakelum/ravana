@@ -512,6 +512,10 @@ impl LineWork for LineJob {
         }
         note_done(queue, done);
         tally_since(Count::Working, began);
+        crate::output::frame_records::add(
+            crate::output::frame_records::Event::Line,
+            began.elapsed(),
+        );
     }
 }
 

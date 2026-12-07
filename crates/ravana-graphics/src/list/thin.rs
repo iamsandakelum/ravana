@@ -688,6 +688,10 @@ impl Stream {
         COUNTS[2].fetch_add(chunks, Ordering::Relaxed);
         COUNTS[3].fetch_add(1, Ordering::Relaxed);
         COUNTS[4].fetch_add(dropped, Ordering::Relaxed);
+        crate::output::frame_records::add(
+            crate::output::frame_records::Event::Apply,
+            began.elapsed(),
+        );
         if let Some(costs) = costs {
             merge(costs);
         }

@@ -321,7 +321,8 @@ pub fn shut_down() {
 /// Tells, over `frames` frames, the upscalings DLSS recorded, those of them
 /// with the scene jittered, with the card over its budget and sharpened by
 /// NIS, those it failed to record and scaled plainly, and those left to the
-/// game's own; with FSR, the upscalings AMD's recorded, failed, scaled
+/// game's own, with the second's resets, the jitter's least and most and the
+/// dispatches' frame times' least and most; with FSR, the upscalings AMD's recorded, failed, scaled
 /// plainly and left, and the errors AMD's runtime said; with either, the
 /// upscalings whose history the Series X console's field-of-view rule
 /// started again; then the presents of the frame generation that runs;
@@ -332,6 +333,7 @@ pub fn shut_down() {
 )]
 pub fn line(frames: u64) {
     let [taken, failed, scaled, over_budget, jittered] = record::counts_since();
+    let spread = record::spread_since();
     let sharpened = sharpen::sharpened_since();
     let left = fidelityfx::left_since();
     let fov_resets = fidelityfx::fov_resets_since();
@@ -364,7 +366,10 @@ pub fn line(frames: u64) {
             failed = format_args!("{:.2}", per(failed)),
             scaled = format_args!("{:.2}", per(scaled)),
             left_to_the_game = format_args!("{:.2}", per(left)),
+            resets = spread.resets,
             fov_resets,
+            jitter = %spread.jitter_words(),
+            frame_ms = %spread.frame_ms_words(),
             "DLSS upscalings per frame"
         );
     }
