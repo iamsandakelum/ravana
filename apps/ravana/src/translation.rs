@@ -9,6 +9,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
+use ravana_core::switches::{Flag, Rule};
 use ravana_d3d::probe::{Vendor, device_capabilities};
 use ravana_d3d::{
     ComputeProgram, DescriptorHeap, Gpu, GraphicsProgram, InputKind, RootParameter as Root,
@@ -25,6 +26,7 @@ use ravana_programs::emit::switches::{host_float, ladder_switches, lower_switche
 use ravana_programs::emit::translate::{HostProgram, Options, translate};
 use ravana_programs::fingerprint::fingerprint;
 use ravana_programs::lower::options::HostFacts;
+use ravana_programs::replace;
 
 /// The views of a trial heap that holds a raw twin of every slot.
 const TWINNED_VIEWS: u32 = 1 << 22;
@@ -40,6 +42,10 @@ const TWIN_BASE: u32 = 1 << 21;
 
 /// The waves an RDNA card runs: 32 lanes at the least, 64 at the most.
 const RDNA_WAVES: (u32, u32) = (32, 64);
+
+/// Whether the replacements built into Ravana take translations' place:
+/// on unless `0`, as the runtime reads it.
+static REPLACE: Flag = Flag::new("RAVANA_REPLACE", Rule::OnUnlessZero);
 
 /// The translator as the commands run it.
 #[derive(Debug)]
@@ -82,10 +88,22 @@ fn options(gpu: Option<&Gpu>) -> Options {
     }
 }
 
-/// The fingerprint the translations are kept under on this PC's card
-/// `gpu`, the runtime's own.
+/// The fingerprint a warm's marks are kept under on this PC's card `gpu`:
+/// the one the runtime keeps the translations under, and with the
+/// replacements built into Ravana taking translations' place on that card,
+/// as unless `RAVANA_REPLACE=0` they do on a card of their view heap,
+/// their digest, so pipelines a changed set gives are built again.
 pub(crate) fn fingerprint_on(gpu: Option<&Gpu>) -> String {
-    fingerprint(&options(gpu))
+    let options = options(gpu);
+    let translations = fingerprint(&options);
+    match REPLACE
+        .on()
+        .then(|| replace::digest(&options.host))
+        .flatten()
+    {
+        Some(digest) => format!("{translations}\nreplacements {digest}"),
+        None => translations,
+    }
 }
 
 /// What the translator is told of the card `gpu`: its widest wave; the

@@ -72,23 +72,23 @@ pub(super) const USER_WORDS: u32 = 16;
 
 /// The bytes of a heap view's buffer at least: a constant buffer view's
 /// smallest size.
-const VIEW_BYTES: usize = 256;
+pub(crate) const VIEW_BYTES: usize = 256;
 
 /// A view the host's heap holds for a program: its slot, whether it is
 /// for writing, and what it sees.
 #[derive(Debug, Clone, Copy)]
-pub(super) struct HeapView<'a> {
+pub(crate) struct HeapView<'a> {
     /// Its slot in the heap.
-    pub(super) slot: u32,
+    pub(crate) slot: u32,
     /// Whether it is for writing.
-    pub(super) writable: bool,
+    pub(crate) writable: bool,
     /// What it sees.
-    pub(super) held: Held<'a>,
+    pub(crate) held: Held<'a>,
 }
 
 /// What a heap view sees.
 #[derive(Debug, Clone, Copy)]
-pub(super) enum Held<'a> {
+pub(crate) enum Held<'a> {
     /// A buffer of these dwords, seen as the view says.
     Buffer(BufferView, &'a [u32]),
     /// A texture of this format and width, height and layers, its first
@@ -145,7 +145,7 @@ const STRIDES: u32 = 255;
 const TABLE_STRIDES: u32 = 252;
 
 /// What a heap view's resource is.
-enum Resource {
+pub(crate) enum Resource {
     /// A buffer.
     Buffer(Buffer),
     /// A texture.
@@ -418,13 +418,13 @@ pub(super) fn validated_with(
 }
 
 /// WARP, and the card when there is one.
-pub(super) fn gpus() -> Vec<Gpu> {
+pub(crate) fn gpus() -> Vec<Gpu> {
     [Gpu::warp(), Gpu::new()].into_iter().flatten().collect()
 }
 
 /// Those of WARP and the card whose waves can have `lanes` lanes: the card
 /// for 32, as WARP's waves have 4.
-pub(super) fn gpus_of_wave(lanes: u32) -> Vec<Gpu> {
+pub(crate) fn gpus_of_wave(lanes: u32) -> Vec<Gpu> {
     gpus()
         .into_iter()
         .filter(|gpu| {
@@ -536,7 +536,7 @@ const fn root_view(kind: ResourceKind) -> RootView {
 }
 
 /// A buffer holding `dwords`, at least `least` bytes, on `gpu`.
-pub(super) fn filled(gpu: &Gpu, dwords: &[u32], least: usize) -> Buffer {
+pub(crate) fn filled(gpu: &Gpu, dwords: &[u32], least: usize) -> Buffer {
     let mut bytes: Vec<u8> = dwords
         .iter()
         .flat_map(|dword| dword.to_le_bytes())
@@ -726,7 +726,7 @@ pub(super) fn groups_ran_reaching(
 }
 
 /// The resource `view` sees, made on `gpu` and filled.
-fn resource(gpu: &mut Gpu, view: &HeapView<'_>) -> Resource {
+pub(crate) fn resource(gpu: &mut Gpu, view: &HeapView<'_>) -> Resource {
     match view.held {
         Held::Buffer(_, dwords) => Resource::Buffer(filled(gpu, dwords, VIEW_BYTES)),
         Held::Texture(format, size, seen, texels) => {
@@ -750,7 +750,7 @@ fn resource(gpu: &mut Gpu, view: &HeapView<'_>) -> Resource {
 }
 
 /// The first `bytes` bytes of `buffer`, as dwords.
-pub(super) fn dwords_of(buffer: &Buffer, bytes: usize) -> Vec<u32> {
+pub(crate) fn dwords_of(buffer: &Buffer, bytes: usize) -> Vec<u32> {
     let mut after = vec![0; bytes];
     assert!(buffer.read(0, &mut after));
     after

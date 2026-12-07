@@ -305,7 +305,8 @@ impl Translator {
         if let Some(folder) = &self.save {
             save(folder, stage, short, data, made.as_ref().ok());
         }
-        let made = made.map(|program| super::replace::apply(stage, short, program));
+        let made =
+            made.map(|program| super::replace::apply(stage, short, program, &self.options.host));
         match made {
             Ok(program) => {
                 TRANSLATED.fetch_add(1, Ordering::Relaxed);
@@ -333,7 +334,7 @@ impl Translator {
     /// Returns why the form is refused, kept or found now, or that the
     /// program's code is replaced.
     pub fn translate_masked(&self, stage: &str, short: &str, data: &[u8], row: u32) -> Translated {
-        if super::replace::replaced(stage, short) {
+        if super::replace::replaced(stage, short, &self.options.host) {
             return Err(Arc::from(REPLACED_UNMASKED));
         }
         let mut options = self.options;

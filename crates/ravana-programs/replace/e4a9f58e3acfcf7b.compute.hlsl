@@ -11,6 +11,8 @@
 // Bindings as the translation declares them: user data 4 and 5 the tables, 8 the groups along X of a
 // folded dispatch; the immediate sampler s0; both heaps by index, a table's view at its byte offset over
 // 32 and a loaded descriptor word's at the word, clamped to the null slot of the card's heap.
+//
+// interface: user data b0 space0 9 dwords [4:table/0/0 5:table/1/0 8:DispatchFold/0/0]; constant buffers b space1 []; raw views t space1 []; raw views u space1 []; structures t space1 []; ordered views from u0 of spaces []; samplers s0 to s0 space0 [0:00000092/00c00000/14500000/00000000]
 
 cbuffer UserData : register(b0, space0) { uint4 user[3]; };
 

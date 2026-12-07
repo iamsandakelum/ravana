@@ -20,7 +20,7 @@ mod buffer;
 #[cfg(test)]
 mod buffer_tests;
 #[cfg(test)]
-mod card;
+pub(crate) mod card;
 #[cfg(test)]
 mod checks;
 #[cfg(test)]
