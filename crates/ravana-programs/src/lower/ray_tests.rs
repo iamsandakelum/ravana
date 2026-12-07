@@ -5,14 +5,16 @@
 //! the CPU statement's, dword for dword, boxes nearest first. Nodes in
 //! title memory, found through the memory directory from a descriptor of
 //! constants, answer the same, and boxes on a page with no copy miss.
+//! While the structures are not built, nodes of random words miss at
+//! once, or meet the stand-in occluder in a program of shadow rays.
 
 use ravana_d3d::BufferView;
 
 use super::card::{
     Around, DESCRIPTOR, HeapView, Held, LANES, LOADED, Reached, STORED, UAV_VIEW, descriptor, gpus,
-    lane_program, lanes_ran_reaching, ran, validated, validated_with, viewing,
+    lane_program, lanes_ran_reaching, ran, validated_with, viewing,
 };
-use super::options::{HostFacts, LowerSwitches};
+use super::options::{HostFacts, LowerSwitches, NodeTests};
 use crate::emit::binding::{HostWord, WordKind};
 use crate::encode::{LITERAL, Random, int, mimg, mubuf, sop1, sopp, vgpr, vop1, vop2};
 use crate::node_test::{Kind, MISS, NONE, Ray, answer};
@@ -44,6 +46,15 @@ const ANSWER: u32 = 42;
 /// The bit of an image instruction's first dword saying its resource is a
 /// 128-bit descriptor, as a node test's is.
 const R128: u32 = 1 << 15;
+
+/// The switches of a run whose structure builder runs, so that node
+/// tests read their nodes.
+fn reading() -> LowerSwitches {
+    LowerSwitches {
+        node_tests: NodeTests::Read,
+        ..LowerSwitches::default()
+    }
+}
 
 /// The node kinds the lanes take in turn.
 const KINDS: [Kind; 6] = [
@@ -218,7 +229,8 @@ fn node_tests_answer_as_the_statement() {
     let mut random = Random(0x5EED_0B7A_1C3D_4E5F);
     let mut hits = 0;
     for wide in [false, true] {
-        let output = validated(&viewing(&words(wide), UAV_VIEW, LANES));
+        let native = viewing(&words(wide), UAV_VIEW, LANES);
+        let output = validated_with(&native, HostFacts::default(), reading());
         for mut gpu in gpus() {
             for round in 0..8 {
                 let mut start = vec![0_u32; (ANSWERS_BYTE / 4 + 4 * LANES) as usize];
@@ -376,7 +388,7 @@ fn node_tests_in_title_memory() {
         body.extend((0..4).map(|dword| vop1("v_mov_b32", STORED + dword, vgpr(ANSWER + dword))));
         let words = lane_program(&body, &[STORED], None);
         let native = viewing(&words, UAV_VIEW, LANES);
-        let output = validated_with(&native, HostFacts::default(), LowerSwitches::default());
+        let output = validated_with(&native, HostFacts::default(), reading());
         let mut user_data = vec![0; 16];
         user_data[0] = STRUCTURE;
         user_data[host_index(&output, HostWord::CopiesBase)] = BASE;
@@ -399,4 +411,124 @@ fn node_tests_in_title_memory() {
             }
         }
     }
+}
+
+/// Every kind a node pointer names, instances and procedural nodes too.
+const EVERY_KIND: [Kind; 8] = [
+    Kind::Triangle(0),
+    Kind::Triangle(1),
+    Kind::Triangle(2),
+    Kind::Triangle(3),
+    Kind::Box16,
+    Kind::Box32,
+    Kind::Instance,
+    Kind::Procedural,
+];
+
+/// The bits of a third, each weight of the stand-in triangle's hit.
+const THIRD: u32 = 0x3EAA_AAAB;
+
+/// The answer of a test of a node of `kind` while the structures are not
+/// built, for a ray reaching `extent`: a box enters no child and anything
+/// else is the triangle's miss; where `occluded`, a box enters the
+/// stand-in triangle, pointer 8, alone, and a triangle is hit in its middle
+/// at 0.99 of the ray's reach over 1, the largest finite float for a ray
+/// reaching for ever.
+fn unbuilt_answer(kind: Kind, extent: f32, occluded: bool) -> [u32; 4] {
+    match (kind, occluded) {
+        (Kind::Box16 | Kind::Box32, false) => [NONE; 4],
+        (Kind::Box16 | Kind::Box32, true) => [8, NONE, NONE, NONE],
+        (Kind::Triangle(_), true) => {
+            let near = extent * f32::from_bits(0x3F7D_70A4);
+            let distance = if near < f32::MAX { near } else { f32::MAX };
+            [distance.to_bits(), 1.0_f32.to_bits(), THIRD, THIRD]
+        }
+        _ => MISS,
+    }
+}
+
+/// While the structures are not built, the memory a walk reads holds
+/// whatever was there: every lane's node slot holds random words, none of
+/// them 0, and its pointer names each kind in turn, by the 32-bit form and
+/// the 64-bit one. Missed, every test answers at once, a box entering no
+/// child and anything else the triangle's miss, so a walk ends at its first
+/// node; for a program of shadow rays, a box enters the stand-in triangle
+/// alone and every triangle is hit near the ray's end, so the ray is
+/// occluded, while instances and procedural nodes miss.
+#[test]
+fn node_tests_over_unbuilt_structures_miss_or_meet_the_stand_in() {
+    let mut random = Random(0x0DD5_EED5_2026_1207);
+    for occluded in [false, true] {
+        let node_tests = if occluded {
+            NodeTests::Occluded
+        } else {
+            NodeTests::Missed
+        };
+        let switches = LowerSwitches {
+            node_tests,
+            ..LowerSwitches::default()
+        };
+        for wide in [false, true] {
+            let native = viewing(&words(wide), UAV_VIEW, LANES);
+            let output = validated_with(&native, HostFacts::default(), switches);
+            for mut gpu in gpus() {
+                let mut start = vec![0_u32; (ANSWERS_BYTE / 4 + 4 * LANES) as usize];
+                let mut expected = Vec::with_capacity(LANES as usize);
+                for lane in 0..LANES {
+                    let kind = EVERY_KIND[(lane % 8) as usize];
+                    let first = (lane * NODE_BYTES / 4) as usize;
+                    for word in &mut start[first..first + (NODE_BYTES / 4) as usize] {
+                        *word = u32::try_from(random.next() >> 32).unwrap() | 1;
+                    }
+                    let ray = random_ray(&mut random);
+                    let code = lane % 8;
+                    let pointer = ((lane * NODE_BYTES / 64) << 3) | code;
+                    let mut operands = vec![pointer];
+                    if wide {
+                        operands.push(0);
+                    }
+                    operands.push(ray.extent.to_bits());
+                    for values in [ray.origin, ray.direction, ray.inverse] {
+                        operands.extend(values.map(f32::to_bits));
+                    }
+                    let at = ((OPERANDS_BYTE + lane * OPERAND_BYTES) / 4) as usize;
+                    start[at..at + operands.len()].copy_from_slice(&operands);
+                    expected.push(unbuilt_answer(kind, ray.extent, occluded));
+                }
+                let after = ran(&mut gpu, &output, &[0; 8], &start);
+                for (lane, wanted) in expected.iter().enumerate() {
+                    let at = (ANSWERS_BYTE / 4) as usize + 4 * lane;
+                    assert_eq!(
+                        after[at..at + 4],
+                        *wanted,
+                        "lane {lane}, occluded {occluded}, wide {wide}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// The program of shadow rays whose lanes walk by themselves meets the
+/// stand-in occluder; its form walked by the whole wave, the irradiance
+/// probes' shadow rays and the others do not.
+#[test]
+fn shadow_ray_programs_are_known_by_key() {
+    assert!(super::shadow_rays(0x0873_f80d_d84a_3c5c));
+    assert!(!super::shadow_rays(0x51ad_a146_938b_49a2));
+    assert!(!super::shadow_rays(0xf607_780a_a8e5_02d0));
+    assert!(!super::shadow_rays(0x32ed_072b_9f84_5048));
+}
+
+/// A listed walk's roots stay loads while node tests read their nodes;
+/// while the structures are not built they are 0, which skips the walk,
+/// or for the program of shadow rays a 128-byte box, which the stand-in
+/// answer leaves for the stand-in triangle.
+#[test]
+fn unbuilt_roots_skip_walks_or_start_them_at_a_box() {
+    assert_eq!(super::unbuilt_root(NodeTests::Read), None);
+    assert_eq!(super::unbuilt_root(NodeTests::Missed), Some(0));
+    let root = super::unbuilt_root(NodeTests::Occluded).map(u32::from);
+    assert_eq!(root.map(|pointer| pointer & 7), Some(5));
+    assert!(root.is_some_and(|pointer| pointer > 0 && pointer <= 64));
 }

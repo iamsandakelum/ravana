@@ -19,6 +19,24 @@ pub mod float_forms {
     pub const ZERO_SIGN: u32 = 16;
 }
 
+/// What the title's ray-tracing node tests find.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum NodeTests {
+    /// The title's structure builder runs, so the structures in its
+    /// memory are built: each test reads its node.
+    Read,
+    /// They are not built: every test misses at once and reads nothing,
+    /// a box entering no child and anything else the triangle's miss, so
+    /// a walk ends at its first node.
+    Missed,
+    /// They are not built, and the program's rays only ask whether
+    /// something lies on their way: a box enters one child, a stand-in
+    /// triangle that every triangle test hits near the ray's end, so a
+    /// ray is occluded as the built structures would mostly have it
+    /// where such rays are traced; nothing is read.
+    Occluded,
+}
+
 /// Facts about the host a program is lowered for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct HostFacts {
@@ -112,6 +130,10 @@ pub struct LowerSwitches {
     /// tested for depth before it runs, as a pixel it discards writes no
     /// depth. The host sets it for those draws alone; no switch reads it.
     pub quad_mask: Option<u32>,
+    /// What the title's ray-tracing node tests find: missed while its
+    /// structure builder does not run, as its structures are then never
+    /// built, a program of shadow rays meeting a stand-in occluder.
+    pub node_tests: NodeTests,
 }
 
 impl Default for LowerSwitches {
@@ -135,6 +157,7 @@ impl Default for LowerSwitches {
             start_masks: true,
             section_joins: true,
             quad_mask: None,
+            node_tests: NodeTests::Missed,
         }
     }
 }
