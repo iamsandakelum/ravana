@@ -44,6 +44,8 @@ mod exact;
 mod exchange;
 #[cfg(test)]
 mod exchange_tests;
+#[cfg(test)]
+mod exports_tests;
 mod float;
 #[cfg(test)]
 mod float_tests;
