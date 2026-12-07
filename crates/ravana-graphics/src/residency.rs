@@ -15,8 +15,11 @@
 //! own, the lists sent after it waiting for its memory themselves, and a
 //! buffer placed in a heap waited for already waits for nothing. Each
 //! meter second that made memory resident or waited for mappings says how
-//! often and for how long, by what the memory was made for.
+//! often and for how long, by what the memory was made for, and how much
+//! of it the memory keeper's thread did ahead of need (`crate::memory::
+//! keeper`).
 
+use std::cell::Cell;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError};
@@ -154,6 +157,30 @@ static SECOND_LONGEST: AtomicU64 = AtomicU64::new(0);
 /// Mapping waits and their microseconds since the last line a second.
 static SECOND_MAPPED: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
 
+/// Residency calls and mapping waits the memory keeper's thread made since
+/// the last line a second, ahead of need.
+static SECOND_AHEAD: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+
+thread_local! {
+    /// Whether this thread is the memory keeper's, whose residency calls and
+    /// mapping waits are made ahead of need.
+    static KEEPER_THREAD: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Marks the calling thread as the memory keeper's: its residency calls
+/// and mapping waits are told apart as made ahead.
+pub fn keeper_thread() {
+    KEEPER_THREAD.set(true);
+}
+
+/// Counts a residency call, `at` 0, or a mapping wait, `at` 1, when the
+/// calling thread is the memory keeper's.
+fn count_ahead(at: usize) {
+    if KEEPER_THREAD.get() {
+        SECOND_AHEAD[at].fetch_add(1, Ordering::Relaxed);
+    }
+}
+
 /// Gives the line a second to the meter, once.
 static TELLING: std::sync::Once = std::sync::Once::new();
 
@@ -175,6 +202,8 @@ fn speak(_frames: u64, _long: bool) {
     let longest = SECOND_LONGEST.swap(0, Ordering::Relaxed);
     let mapped = SECOND_MAPPED[0].swap(0, Ordering::Relaxed);
     let mapped_us = SECOND_MAPPED[1].swap(0, Ordering::Relaxed);
+    let ahead = SECOND_AHEAD[0].swap(0, Ordering::Relaxed);
+    let mapped_ahead = SECOND_AHEAD[1].swap(0, Ordering::Relaxed);
     let calls: u64 = taken.iter().map(|counts| counts[0]).sum();
     if calls == 0 && mapped == 0 {
         return;
@@ -187,7 +216,7 @@ fn speak(_frames: u64, _long: bool) {
         .map(|(counts, name)| format!("{name} {} ({} ms)", counts[0], counts[1] / 1000))
         .collect::<Vec<_>>()
         .join(", ");
-    tracing::info!(target: "d3d12", calls, ms = micros / 1000, longest_us = longest, mapped, mapped_ms = mapped_us / 1000, %makers, "memory made resident this second");
+    tracing::info!(target: "d3d12", calls, ms = micros / 1000, longest_us = longest, mapped, mapped_ms = mapped_us / 1000, ahead, mapped_ahead, %makers, "memory made resident this second");
 }
 
 /// How often something was done and how long it took, in microseconds.
@@ -276,6 +305,7 @@ pub fn make_resident(
     SECOND[maker as usize][0].fetch_add(1, Ordering::Relaxed);
     SECOND[maker as usize][1].fetch_add(micros, Ordering::Relaxed);
     SECOND_LONGEST.fetch_max(micros, Ordering::Relaxed);
+    count_ahead(0);
     if calls.is_multiple_of(RESIDENT_EVERY) {
         tracing::info!(target: "d3d12", calls, total_ms = total / 1000, longest_us = longest, "memory made resident before it is named");
     }
@@ -553,6 +583,7 @@ impl MappedWait {
         let micros = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
         SECOND_MAPPED[0].fetch_add(1, Ordering::Relaxed);
         SECOND_MAPPED[1].fetch_add(micros, Ordering::Relaxed);
+        count_ahead(1);
         let (calls, total, longest) = MAPPED.add(micros);
         if calls == 1 || calls.is_multiple_of(MAPPED_EVERY) {
             let shared = SHARED.load(Ordering::Relaxed);
