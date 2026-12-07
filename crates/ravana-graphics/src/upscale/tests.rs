@@ -276,6 +276,27 @@ fn the_budget_warning_is_named() {
     assert!((0..abi::WARN_OUT_OF_VRAM).all(|code| abi::result(code) != "eWarnOutOfVRAM"));
 }
 
+/// The Series X console's own temporal upscaler starts its history again
+/// when the vertical field of view moves more than 0.2 radians between two
+/// upscalings, either way: from the 0 an upscaler starts with any ordinary
+/// field of view does; exactly 0.2 does not, the next float above it does;
+/// a step within it does not; a move to or from NaN never does.
+#[test]
+fn the_console_s_field_of_view_rule() {
+    use super::fidelityfx::fov_jumped;
+    let jump = 0.2_f32;
+    let past = f32::from_bits(jump.to_bits() + 1);
+    assert!(fov_jumped(0.0, 0.87));
+    assert!(!fov_jumped(0.0, jump));
+    assert!(fov_jumped(0.0, past));
+    assert!(fov_jumped(past, 0.0));
+    assert!(!fov_jumped(0.87, 0.95));
+    assert!(fov_jumped(0.87, 1.2));
+    assert!(fov_jumped(1.2, 0.87));
+    assert!(!fov_jumped(0.87, f32::NAN));
+    assert!(!fov_jumped(f32::NAN, 0.87));
+}
+
 /// The import names DLSS wraps are the FidelityFX loader's five; any other
 /// name keeps its own.
 #[test]

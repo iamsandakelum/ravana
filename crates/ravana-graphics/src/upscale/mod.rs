@@ -322,9 +322,10 @@ pub fn shut_down() {
 /// with the scene jittered, with the card over its budget and sharpened by
 /// NIS, those it failed to record and scaled plainly, and those left to the
 /// game's own; with FSR, the upscalings AMD's recorded, failed, scaled
-/// plainly and left, and the errors AMD's runtime said; then the presents
-/// of the frame generation that runs; nothing while neither runs and none
-/// were left.
+/// plainly and left, and the errors AMD's runtime said; with either, the
+/// upscalings whose history the Series X console's field-of-view rule
+/// started again; then the presents of the frame generation that runs;
+/// nothing while neither runs and none were left.
 #[expect(
     clippy::cast_precision_loss,
     reason = "counts of upscalings a few seconds long are exact in a float"
@@ -333,6 +334,7 @@ pub fn line(frames: u64) {
     let [taken, failed, scaled, over_budget, jittered] = record::counts_since();
     let sharpened = sharpen::sharpened_since();
     let left = fidelityfx::left_since();
+    let fov_resets = fidelityfx::fov_resets_since();
     if started().is_err() && left == 0 {
         return;
     }
@@ -348,6 +350,7 @@ pub fn line(frames: u64) {
             failed = format_args!("{:.2}", per(fsr_failed + failed)),
             scaled = format_args!("{:.2}", per(scaled)),
             left_to_the_game = format_args!("{:.2}", per(left)),
+            fov_resets,
             amd_errors = ffx::errors_since(),
             "FSR upscalings per frame"
         );
@@ -361,6 +364,7 @@ pub fn line(frames: u64) {
             failed = format_args!("{:.2}", per(failed)),
             scaled = format_args!("{:.2}", per(scaled)),
             left_to_the_game = format_args!("{:.2}", per(left)),
+            fov_resets,
             "DLSS upscalings per frame"
         );
     }
