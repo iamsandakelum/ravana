@@ -1989,6 +1989,16 @@ its makers. Forks are not covered by any of this; see [Forking](#forking). Optio
 own licences, which are saved beside the files. Microsoft's BCPack decoder
 tables are not part of Ravana either: you import your own copy.
 
+**Use at your own risk.** Ravana is an interpreter, not a key. It is a
+compatibility layer, written from scratch, that lets software built for one
+machine run on another, and the few facts it holds about the build it supports
+are there only so that it can do that job. It ships no game, unlocks none and
+obtains none, so it cannot run anything you do not already have. What you run
+with it, and whether you may, is your decision and your responsibility. Ravana
+comes with no warranty of any kind, and its authors accept no liability for how
+anyone uses it, as sections 15 and 16 of the [licence](LICENSE) set out.
+Nothing in this README is legal advice.
+
 The GPU tiling tables in `crates/ravana-formats` come from AMD's open-source
 address library, under the MIT licence; its notice is kept in those files.
 
