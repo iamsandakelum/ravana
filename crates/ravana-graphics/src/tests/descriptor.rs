@@ -769,6 +769,57 @@ fn samplers() {
     assert_eq!(pc_sampler(&console((0, 0, 1), 0, 1, (0.0, 1.0), 42))[6], 1);
 }
 
+/// A console sampler description as the game's sampler builder writes one
+/// from a record's filter `flags` and `anisotropy`: bit 0 a linear mip
+/// filter, bit 2 linear magnification, bit 4 linear minification, 0x40
+/// anisotropic; magnification and minification bilinear 1 where linear,
+/// anisotropic bilinear 3 where anisotropic and anisotropic point 2 else,
+/// the mip filter linear 2 or point 1, the depth filter following
+/// magnification, wrap on every axis, levels 0 to 12 and no comparison.
+fn built(flags: u32, anisotropy: u32) -> [u32; 27] {
+    let mut words = [0_u32; 27];
+    let either = |bit: u32| {
+        if flags & 0x40 != 0 {
+            3
+        } else {
+            2 - (flags >> bit & 1)
+        }
+    };
+    words[1] = either(2);
+    words[2] = either(4);
+    words[3] = 1 + (flags & 1);
+    words[4] = 1 + (flags >> 2 & 1);
+    words[6..9].copy_from_slice(&[1; 3]);
+    words[10] = 12.0_f32.to_bits();
+    words[13] = anisotropy & 0x1F;
+    words[16] = 1;
+    words
+}
+
+/// The game's samplers as its builder writes them: point records, with
+/// no linear bit and an anisotropy of one, are point filters on every
+/// axis and level; linear ones trilinear, anisotropic ones anisotropic at
+/// their anisotropy; one linear only in minification blends only there;
+/// and anisotropic point past one sample stays anisotropic.
+#[test]
+fn the_games_point_samplers_stay_point() {
+    let point = pc_sampler(&built(0, 1));
+    assert_eq!((point[0], point[5]), (0x00, 1));
+    let none = pc_sampler(&built(0, 0));
+    assert_eq!((none[0], none[5]), (0x00, 1));
+    let trilinear = pc_sampler(&built(0x15, 1));
+    assert_eq!((trilinear[0], trilinear[5]), (0x15, 1));
+    let bilinear = pc_sampler(&built(0x14, 1));
+    assert_eq!(bilinear[0], 0x14);
+    let anisotropic = pc_sampler(&built(0x55, 8));
+    assert_eq!((anisotropic[0], anisotropic[5]), (0x55, 8));
+    let minified = pc_sampler(&built(0x11, 1));
+    assert_eq!(minified[0], 0x11);
+    let mut spread = built(0, 4);
+    spread[3] = 2;
+    assert_eq!(pc_sampler(&spread)[0..6], [0x55, 1, 1, 1, 0, 4]);
+}
+
 /// Pouring ranges: a source range split over two destination ranges, a
 /// null range on each side passed over, and the copy ending when the
 /// destinations run out.
