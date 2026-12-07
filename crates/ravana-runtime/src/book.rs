@@ -526,6 +526,60 @@ mod tests {
         assert_eq!(read.row(Setting::Upscaling).applies, Applies::NextStart);
     }
 
+    /// Ray tracing is on the Lighting page and steps from off to the
+    /// shader cores and on to the RT cores as the launch screen offers
+    /// them, each read with no mark, written to the file and taking hold
+    /// from the next start, as the line a change leaves says; on the RT
+    /// cores the dark areas say they take effect only with ray tracing off.
+    #[test]
+    fn ray_tracing_offers_the_rt_cores() {
+        use ravana_graphics::output::overlay::menu::{Book, Outcome};
+        let lighting = PAGES
+            .iter()
+            .find(|(title, _)| *title == "Lighting")
+            .unwrap()
+            .1;
+        assert!(lighting.contains(&Setting::RayTracing));
+        let folder = tempfile::tempdir().unwrap();
+        let file = folder.path().join("ravana.toml");
+        let mut read = read();
+        read.file = Some(file.clone());
+        let row = read.row(Setting::RayTracing);
+        assert_eq!((row.value.as_str(), row.mark.as_str()), ("Off", ""));
+        let mut settings = super::Settings {
+            known: true,
+            read: Some(read),
+        };
+        let line = |value: &str| {
+            Outcome::Changed(format!(
+                "Ray tracing: {value}, from the next start. Saved to ravana.toml."
+            ))
+        };
+        assert_eq!(
+            settings.step("ray tracing", false),
+            line("On the shader cores")
+        );
+        assert_eq!(settings.step("ray tracing", false), line("On the RT cores"));
+        assert_eq!(settings.step("ray tracing", false), Outcome::Same);
+        let written = std::fs::read_to_string(&file).unwrap();
+        assert!(written.contains("ray_tracing = \"hardware\""), "{written}");
+        let read = settings.read.as_ref().unwrap();
+        let row = read.row(Setting::RayTracing);
+        assert_eq!(
+            (row.value.as_str(), row.note.as_str(), row.mark.as_str()),
+            (
+                "On the RT cores",
+                "through DXR · the game's light, shadows and reflections",
+                ""
+            )
+        );
+        assert_eq!(row.applies, Applies::NextStart);
+        assert_eq!(
+            read.row(Setting::DarkAreas).mark,
+            "only with ray tracing off"
+        );
+    }
+
     /// Settings read with nothing chosen, against a PC nobody looked at.
     fn read() -> super::Read {
         use ravana_core::choices::Context;
