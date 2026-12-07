@@ -1342,27 +1342,32 @@ pub fn over(used: u64, budget: u64) -> bool {
 }
 
 /// Of `candidates`, the blocks to leave, the emptiest first: each taken
-/// while the bytes lying free in the card's blocks, `free` in all, less
-/// those lying in it and those its pieces hold, which move to the other
-/// blocks, still leave `reserve` free; `most` at most.
+/// while the bytes lying free in its pool's blocks, `free` by pool, less
+/// those lying in it and those its pieces hold, which move to that pool's
+/// other blocks, are none short, and the bytes lying free in both pools
+/// less the same still leave `reserve` free; `most` at most.
 pub fn to_leave(
     mut candidates: Vec<Candidate>,
-    mut free: u64,
+    mut free: [u64; 2],
     reserve: u64,
     most: usize,
 ) -> Vec<Spot> {
     candidates.sort_by_key(|&(spot, held, _)| (held, spot));
     let mut chosen = Vec::new();
-    for (spot, held, lying) in candidates {
+    for ((pool, at), held, lying) in candidates {
         if chosen.len() >= most {
             break;
         }
-        let after = free
+        let Some(own) = free.get(pool).copied() else {
+            continue;
+        };
+        let other = free.iter().sum::<u64>().saturating_sub(own);
+        let after = own
             .checked_sub(lying)
             .and_then(|left| left.checked_sub(held));
-        if let Some(after) = after.filter(|&after| after >= reserve) {
-            free = after;
-            chosen.push(spot);
+        if let Some(after) = after.filter(|&after| after.saturating_add(other) >= reserve) {
+            free[pool] = after;
+            chosen.push((pool, at));
         }
     }
     chosen
@@ -1453,11 +1458,11 @@ fn leave(card: Option<(u64, u64)>, now: u64) -> Vec<Spot> {
         && leaving < LEAVING_MOST
     {
         let mut candidates = Vec::new();
-        let mut free = 0_u64;
+        let mut free = [0_u64; 2];
         for (index, pool) in pools.iter().enumerate() {
             let (found, lying) = lock(pool).candidates(index, now);
             candidates.extend(found);
-            free = free.saturating_add(lying);
+            free[index] = lying;
         }
         let (target, reserve) = aims(budget);
         let chosen = to_leave(
@@ -1470,7 +1475,7 @@ fn leave(card: Option<(u64, u64)>, now: u64) -> Vec<Spot> {
             lock(pools[index]).mark(at, now);
         }
         if !chosen.is_empty() {
-            tracing::info!(target: "d3d12", chosen = chosen.len(), leaving = leaving + chosen.len(), used_mib = used >> 20, target_mib = target >> 20, free_mib = free >> 20, reserve_mib = reserve >> 20, "blocks of textures chosen to leave the card, their textures moved to the other blocks");
+            tracing::info!(target: "d3d12", chosen = chosen.len(), leaving = leaving + chosen.len(), used_mib = used >> 20, target_mib = target >> 20, free_mib = free[0] >> 20, small_free_mib = free[1] >> 20, reserve_mib = reserve >> 20, "blocks of textures chosen to leave the card, their textures moved to the other blocks");
         }
     }
     pools

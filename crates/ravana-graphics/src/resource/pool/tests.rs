@@ -130,10 +130,12 @@ fn blocks_kept_follow_the_cards_use() {
     assert!(!over(9_000 * MIB, 0));
 }
 
-/// Blocks leave the emptiest first, each while the free space in the
-/// card's blocks, less its own and what its pieces hold, still leaves the
-/// reserve free, a block that would cut into the reserve passed over and a
-/// later one that would not taken; never more than asked.
+/// Blocks leave the emptiest first, each while the free space in its
+/// pool's blocks, less its own and what its pieces hold, is none short and
+/// the free space of both pools so taken still leaves the reserve free, a
+/// block that would cut into the reserve passed over and a later one that
+/// would not taken; never more than asked; and a block of textures placed
+/// on 4 KiB never leaves on the other pool's room.
 #[test]
 fn the_emptiest_blocks_leave_while_the_room_lasts() {
     let candidates = vec![
@@ -144,20 +146,29 @@ fn the_emptiest_blocks_leave_while_the_room_lasts() {
         ((0, 7), 0, 60 * MIB),
     ];
     assert_eq!(
-        to_leave(candidates.clone(), 400 * MIB, 128 * MIB, 8),
+        to_leave(candidates.clone(), [320 * MIB, 80 * MIB], 128 * MIB, 8),
         [(0, 7), (0, 1), (1, 0), (0, 9), (0, 4)]
     );
     assert_eq!(
-        to_leave(candidates.clone(), 400 * MIB, 128 * MIB, 2),
+        to_leave(candidates.clone(), [320 * MIB, 80 * MIB], 128 * MIB, 2),
         [(0, 7), (0, 1)]
     );
     assert_eq!(
-        to_leave(candidates.clone(), 300 * MIB, 128 * MIB, 8),
+        to_leave(candidates.clone(), [240 * MIB, 60 * MIB], 128 * MIB, 8),
         [(0, 7), (0, 1), (0, 9)]
     );
     assert_eq!(
-        to_leave(candidates, 120 * MIB, 128 * MIB, 8),
+        to_leave(candidates, [100 * MIB, 20 * MIB], 128 * MIB, 8),
         Vec::<(usize, usize)>::new()
+    );
+    let small = vec![((1, 0), 20 * MIB, 40 * MIB)];
+    assert_eq!(
+        to_leave(small.clone(), [400 * MIB, 50 * MIB], 128 * MIB, 8),
+        Vec::<(usize, usize)>::new()
+    );
+    assert_eq!(
+        to_leave(small, [400 * MIB, 70 * MIB], 128 * MIB, 8),
+        [(1, 0)]
     );
 }
 
