@@ -181,7 +181,8 @@ fn record(
                 staging,
                 copies,
             } => {
-                let (Some(texture), Some(buffer)) = (into.texture(host), staging.buffer()) else {
+                let (Some(texture), Some(buffer)) = (made(tokens, host, into), staging.buffer())
+                else {
                     continue;
                 };
                 into_state(list, texture, COPY_DEST, &mut touched);
@@ -193,7 +194,7 @@ fn record(
                     .add(Count::Uploads, u64::try_from(copies.len()).unwrap_or(0));
             }
             Op::Copy { from, into, pairs } => {
-                let (Some(source), Some(target)) = (from.made(), into.texture(host)) else {
+                let (Some(source), Some(target)) = (from.made(), made(tokens, host, into)) else {
                     continue;
                 };
                 into_state(list, source, COPY_SOURCE, &mut touched);
@@ -212,6 +213,18 @@ fn record(
         }
     }
     touched
+}
+
+/// The texture of `levels` on `host`: the one made already, by the worker
+/// that detiled its levels or an earlier op; else made now, counted as the
+/// drain's; none when the host had no memory for it.
+fn made<'a>(tokens: &Layer, host: &Host, levels: &'a Levels) -> Option<&'a Arc<PcTexture>> {
+    if let Some(texture) = levels.made() {
+        return Some(texture);
+    }
+    let texture = levels.texture(host)?;
+    tokens.counts.add(Count::MadeByDrain, 1);
+    Some(texture)
 }
 
 /// Moves `texture` in `list` to `state` from the state the list left it in,

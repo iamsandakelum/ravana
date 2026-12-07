@@ -229,10 +229,16 @@ pub enum Kept {
 /// with `RAVANA_ANSWERS_BY_REGION=1`, while none came over its memory,
 /// but at an allotment's address, whose copy changes with no move; else
 /// moved.
-pub fn kept(at: u64, (start, length): (u64, u64)) -> Kept {
+pub fn kept(at: u64, memory: (u64, u64)) -> Kept {
+    kept_with(at, memory, by_region())
+}
+
+/// [`kept`] with the answers trusted by their regions or not as
+/// `by_region` says, read once by a caller that keeps many answers.
+pub fn kept_with(at: u64, (start, length): (u64, u64), by_region: bool) -> Kept {
     if answers() == at {
         Kept::Still
-    } else if by_region() && !super::allotted::holds(start) && answers_over(start, length) <= at {
+    } else if by_region && !super::allotted::holds(start) && answers_over(start, length) <= at {
         Kept::ByRegion
     } else {
         Kept::Moved

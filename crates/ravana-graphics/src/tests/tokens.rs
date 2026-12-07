@@ -24,7 +24,7 @@ use crate::object::{Object, S_OK};
 use crate::resource::copies::{Ask, PcTexture, copy_of, transition};
 use crate::resource::objects::{create_at, token_of};
 use crate::resource::placed::description_of;
-use crate::resource::tokens::{self, Layer, RESTING, Range, TOKEN_BIT, send_from, shape};
+use crate::resource::tokens::{self, Count, Layer, RESTING, Range, TOKEN_BIT, send_from, shape};
 
 /// The copy-source state.
 const COPY_SOURCE: u32 = 0x800;
@@ -226,6 +226,42 @@ fn drains_upload_levels_and_copy_those_kept() {
         texels(2, 16 * 16 * 4)
     );
     tokens.release(token);
+}
+
+/// On the card: with textures made ahead the worker that detiled a
+/// token's levels makes the texture they go into before any drain, so the
+/// drain makes none and only records the upload; without, the drain makes
+/// it; either way the texture holds the texels its levels were tiled from
+/// and rests in the shader-read states.
+#[test]
+fn textures_are_made_where_their_levels_were_detiled() {
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    ravana_sys::probe::install();
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    for ahead in [true, false] {
+        let tokens: &'static Layer = Box::leak(Box::new(Layer::new(false).making_ahead(ahead)));
+        let whole = image();
+        let token = tokens.hand_out(&range(tokens::Kind::InPlace, 2));
+        let (_, end_2) = place(2);
+        read(tokens, token, 0, &whole[..end_2]);
+        tokens.issued(token);
+        let shown = tokens.shown(token).unwrap();
+        assert_eq!(shown.levels.made().is_some(), ahead);
+        assert_eq!(tokens.count(Count::MadeAhead), u64::from(ahead));
+        drain(tokens, host);
+        assert_eq!(tokens.count(Count::MadeByDrain), u64::from(!ahead));
+        let texture = Arc::clone(shown.levels.made().unwrap());
+        assert_eq!(texture.state(), RESTING);
+        assert_eq!(
+            read_back(host, &texture, 0, (16, 16)),
+            texels(2, 16 * 16 * 4)
+        );
+        tokens.release(token);
+    }
 }
 
 /// On the card, as a block of the texture pool leaves the card: a token
@@ -439,7 +475,7 @@ fn loaded_level_images_come_back_from_the_card() {
         let image = tokens.level_image(token, level, 0).unwrap();
         assert_eq!(&*image.bytes, &texels(level, side * side * 4)[..]);
     }
-    assert_eq!(tokens.count(tokens::Count::ImagesRead), 2);
+    assert_eq!(tokens.count(Count::ImagesRead), 2);
     tokens.field_names(token, false);
 }
 

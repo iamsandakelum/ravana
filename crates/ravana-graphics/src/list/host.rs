@@ -465,6 +465,9 @@ pub struct HostList {
     /// The write locks opened on buffer objects as it last looked for the
     /// open ones its heaps show.
     opened_seen: u64,
+    /// The heap buffer passes begun at its binds that run as jobs, each
+    /// with the place among its steps where the ranges it finds are asked.
+    coming: Vec<(usize, crate::draw::heap_pass::Coming)>,
     /// The value of the submit fence its last submission was given; 0 when
     /// it has gone in none since its last reset.
     sent_under: u64,
@@ -674,13 +677,7 @@ fn refresh_in(
     copy: &Arc<memory::copy::Copy>,
     (address, length): (u64, u64),
 ) {
-    if copy.is_fed() {
-        if let Some(object) = copy.object().filter(|object| object.lock_open())
-            && !open_uses.iter().any(|known| Arc::ptr_eq(known, &object))
-        {
-            memory::uploaded::used_open();
-            open_uses.push(object);
-        }
+    if fed_use(open_uses, copy) {
         return;
     }
     let end = address.saturating_add(length);
@@ -691,13 +688,35 @@ fn refresh_in(
         *to = (*to).max(end);
         return;
     }
-    memory::owned::note_read(memory::taken::Reader::Refresh, address, length);
     refreshing.insert(copy.serial(), steps.len());
-    steps.push(Step::Refresh {
+    steps.push(refresh_step(copy, (address, length)));
+}
+
+/// Whether `copy` is the title's graphics heap fed on the card, which no
+/// refresh brings up: then the buffer object behind it, when a write lock
+/// on it is open, is noted among `open_uses`, once.
+fn fed_use(open_uses: &mut Vec<Arc<memory::uploaded::Object>>, copy: &memory::copy::Copy) -> bool {
+    if !copy.is_fed() {
+        return false;
+    }
+    if let Some(object) = copy.object().filter(|object| object.lock_open())
+        && !open_uses.iter().any(|known| Arc::ptr_eq(known, &object))
+    {
+        memory::uploaded::used_open();
+        open_uses.push(object);
+    }
+    true
+}
+
+/// A new step bringing `length` bytes of `copy` from `address` up to date,
+/// the read noted as a refresh's.
+fn refresh_step(copy: &Arc<memory::copy::Copy>, (address, length): (u64, u64)) -> Step {
+    memory::owned::note_read(memory::taken::Reader::Refresh, address, length);
+    Step::Refresh {
         copy: Arc::clone(copy),
         from: address,
-        to: end,
-    });
+        to: address.saturating_add(length),
+    }
 }
 
 impl HostList {
@@ -752,6 +771,7 @@ impl HostList {
             read_back: Vec::new(),
             open_uses: Vec::new(),
             opened_seen: 0,
+            coming: Vec::new(),
             sent_under: 0,
             uploads: Vec::new(),
             upload_places: Places::default(),
@@ -1510,6 +1530,51 @@ impl HostList {
         }
     }
 
+    /// Notes a heap buffer pass begun at this place among its calls that
+    /// runs as a job: the ranges it finds are asked at this place among its
+    /// steps once its submission is prepared, [`HostList::take_pass_finds`].
+    pub fn pass_coming(&mut self, coming: crate::draw::heap_pass::Coming) {
+        self.coming.push((self.steps.len(), coming));
+    }
+
+    /// Whether a heap buffer pass begun at its binds still runs as a job.
+    pub fn has_coming(&self) -> bool {
+        !self.coming.is_empty()
+    }
+
+    /// Asks what the heap buffer passes begun at its binds as jobs found,
+    /// each waited for only while its job runs, as its submission is
+    /// prepared and before anything reads its steps: the ranges asked at
+    /// the place among its steps where the pass began, as
+    /// [`HostList::refresh`] asks them, those of the fed heap noting their
+    /// open objects instead, and the open buffer objects behind them noted.
+    /// Refreshes asked after this join no step asked before. Nothing when no
+    /// pass was begun.
+    pub fn take_pass_finds(&mut self) {
+        if self.coming.is_empty() {
+            return;
+        }
+        let mut added = 0;
+        for (at, coming) in std::mem::take(&mut self.coming) {
+            let asked = coming.wait();
+            let mut found = Vec::with_capacity(asked.spans.len());
+            for (copy, from, to) in &asked.spans {
+                if to > from && !fed_use(&mut self.open_uses, copy) {
+                    found.push(refresh_step(copy, (*from, to - from)));
+                }
+            }
+            for object in asked.objects {
+                if object.in_class() && object.lock_open() {
+                    self.note_open_use(object);
+                }
+            }
+            let place = (at + added).min(self.steps.len());
+            added += found.len();
+            self.steps.splice(place..place, found);
+        }
+        self.refreshing.clear();
+    }
+
     /// Whether a write lock opened on a buffer object since it last asked,
     /// noted as seen: the open objects its heaps show are to be noted
     /// again.
@@ -2042,6 +2107,7 @@ impl HostList {
             && self.states.is_empty()
             && self.slots.is_empty()
             && self.steps.is_empty()
+            && self.coming.is_empty()
             && self.declared.is_empty()
             && self.read_back.is_empty()
             && self.uploads.is_empty()
@@ -2066,6 +2132,7 @@ impl HostList {
         self.read_back.clear();
         self.open_uses.clear();
         self.opened_seen = 0;
+        self.coming.clear();
         self.uploads.clear();
         self.upload_places.clear();
         self.kept.clear();

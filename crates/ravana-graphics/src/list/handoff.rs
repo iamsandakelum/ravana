@@ -260,6 +260,38 @@ const AHEADS: usize = 7;
 /// ahead of a submission's lists took.
 static AHEAD: [AtomicU64; AHEADS] = [const { AtomicU64::new(0) }; AHEADS];
 
+/// Whether the buffer objects the lists of a preparation used under open
+/// locks are taken once each for all of them: `RAVANA_OPEN_USES_ONCE`,
+/// on unless 0. Every list of a preparation goes to the card after what
+/// goes ahead of them all, so one take of an object's bytes serves each.
+static OPEN_USES_ONCE: ravana_core::switches::Flag = ravana_core::switches::Flag::new(
+    "RAVANA_OPEN_USES_ONCE",
+    ravana_core::switches::Rule::OnUnlessZero,
+);
+
+/// Since the ahead line last spoke: the uses of a buffer object under an
+/// open lock by a list of a preparation whose object another list of it
+/// used already.
+static OPEN_REPEATS: AtomicU64 = AtomicU64::new(0);
+
+/// What `uses` names, each once in the order first named, by the address
+/// it names, and how many namings repeat one before: the buffer objects a
+/// preparation's lists used under open locks, to be taken once each.
+pub(crate) fn once_each<'a, T: 'a>(
+    uses: impl IntoIterator<Item = &'a Arc<T>>,
+) -> (Vec<Arc<T>>, u64) {
+    let mut once: Vec<Arc<T>> = Vec::new();
+    let mut repeats = 0;
+    for used in uses {
+        if once.iter().any(|known| Arc::ptr_eq(known, used)) {
+            repeats += 1;
+        } else {
+            once.push(Arc::clone(used));
+        }
+    }
+    (once, repeats)
+}
+
 /// Whether the line was given to the meter.
 static AHEAD_SPEAKING: AtomicBool = AtomicBool::new(false);
 
@@ -281,8 +313,9 @@ fn timed_ahead<T>(piece: Ahead, work: impl FnOnce() -> T) -> T {
 /// Tells once a meter second, a frame of `frames`, the milliseconds each
 /// piece of what goes ahead of a submission's lists took, when any did,
 /// with the parts of the objects' and the fed heap's sends spent waiting
-/// for bytes other threads were still taking, and the sender's passes that
-/// sent anything in the second.
+/// for bytes other threads were still taking, the uses under open locks
+/// that repeated an object another list of the same preparation used, and
+/// the sender's passes that sent anything in the second.
 #[expect(
     clippy::cast_precision_loss,
     reason = "a second's microseconds are far below 2^52"
@@ -301,8 +334,12 @@ fn speak_ahead(frames: u64, _long: bool) {
     let waited = |micros: u64| format!("{:.1}", micros as f64 / frames.max(1) as f64 / 1000.0);
     let objects_waited = waited(crate::memory::uploaded::waited_micros());
     let feed_waited = waited(crate::memory::feed::waited_micros());
+    let open_repeats = format!(
+        "{:.1}",
+        OPEN_REPEATS.swap(0, Ordering::Relaxed) as f64 / frames.max(1) as f64
+    );
     let early_passes = crate::memory::sender::passes_taken();
-    tracing::info!(target: "host", clamps_ms = ms(Ahead::Clamps), open_uses_ms = ms(Ahead::OpenUses), objects_ms = ms(Ahead::Objects), objects_waited_ms = %objects_waited, feed_ms = ms(Ahead::Feed), feed_waited_ms = %feed_waited, allotments_ms = ms(Ahead::Allotments), registry_ms = ms(Ahead::Registry), tokens_ms = ms(Ahead::Tokens), early_passes, "what goes ahead of a submission's lists, a frame: the clamps' budgets, the buffer objects used under open locks taken, the objects' uploads and of them the wait for bytes other threads were taking, the fed heap's copies and of them the same wait, and the allotments' bytes sent, the texture registry's and the streamed levels' drains; and the sender's passes between submissions that sent anything, in the second");
+    tracing::info!(target: "host", clamps_ms = ms(Ahead::Clamps), open_uses_ms = ms(Ahead::OpenUses), open_repeats = %open_repeats, objects_ms = ms(Ahead::Objects), objects_waited_ms = %objects_waited, feed_ms = ms(Ahead::Feed), feed_waited_ms = %feed_waited, allotments_ms = ms(Ahead::Allotments), registry_ms = ms(Ahead::Registry), tokens_ms = ms(Ahead::Tokens), early_passes, "what goes ahead of a submission's lists, a frame: the clamps' budgets, the buffer objects used under open locks taken and of those uses the ones repeating an object another list of the same preparation used, the objects' uploads and of them the wait for bytes other threads were taking, the fed heap's copies and of them the same wait, and the allotments' bytes sent, the texture registry's and the streamed levels' drains; and the sender's passes between submissions that sent anything, in the second");
 }
 
 /// Sends what goes up ahead of a submission's lead-ins on `host`, the
@@ -379,7 +416,9 @@ impl Run {
         self.order.is_empty()
     }
 
-    /// Runs the lists in order on `host`'s queue and waits for them: a
+    /// Runs the lists in order on `host`'s queue and waits for them: what
+    /// heap buffer passes begun at their binds as jobs found is asked of
+    /// them first, each job waited for while it runs; a
     /// round over the title's own writes into its placed descriptor heaps
     /// is asked as the submission comes, and runs aside while it waits its
     /// turn; the write log is asked once about everything the lists bring
@@ -407,7 +446,8 @@ impl Run {
     /// `order` in `parts`, and each part's lists go to the queue in a call
     /// of their own, in order; the round waited for is the one the line's
     /// mark for them names, the highest of the parts'.
-    pub fn run_parts(self, host: &Host, parts: &[usize]) {
+    pub fn run_parts(mut self, host: &Host, parts: &[usize]) {
+        self.take_pass_finds();
         let mark = MARK.with(|mark| mark.replace(0));
         let early =
             crate::descriptor::aside::after(mark).or_else(crate::descriptor::aside::ask_early);
@@ -419,6 +459,15 @@ impl Run {
         INSIDE.with(|inside| inside.set(true));
         self.run_in_turn(host, early, parts);
         INSIDE.with(|inside| inside.set(false));
+    }
+
+    /// Asks of each of its lists what the heap buffer passes begun at their
+    /// binds as jobs found, [`HostList::take_pass_finds`], before anything of
+    /// its preparing reads their steps.
+    fn take_pass_finds(&mut self) {
+        for side in &mut self.sides {
+            side.host.take_pass_finds();
+        }
     }
 
     /// Joins `more`, the next submission of the same queue, behind its
@@ -613,8 +662,10 @@ impl Run {
 
     /// What goes ahead of its lists on `host` before their lead-ins: each
     /// list's budget of clamps, the buffer objects its lists used under
-    /// open locks, and the registry's and the streamed levels' sends, as
-    /// [`send_ahead`] gives them.
+    /// open locks, each taken once for all of them with
+    /// `RAVANA_OPEN_USES_ONCE=1`, else once for each list, the repeats
+    /// counted either way, and the registry's and the streamed levels'
+    /// sends, as [`send_ahead`] gives them.
     fn ahead(&self, host: &Host) -> (Option<HostList>, Option<crate::resource::tokens::Drained>) {
         timed_ahead(Ahead::Clamps, || {
             for side in &self.sides {
@@ -622,6 +673,13 @@ impl Run {
             }
         });
         timed_ahead(Ahead::OpenUses, || {
+            let (once, repeats) =
+                once_each(self.sides.iter().flat_map(|side| side.host.open_uses()));
+            OPEN_REPEATS.fetch_add(repeats, Ordering::Relaxed);
+            if OPEN_USES_ONCE.on() {
+                crate::memory::uploaded::submitting(&once);
+                return;
+            }
             for side in &self.sides {
                 crate::memory::uploaded::submitting(side.host.open_uses());
             }
@@ -2568,4 +2626,33 @@ pub unsafe fn gather(lists: &[usize], host: &'static Host) -> Gathering {
         unsafe { super::thin::write_submitted(list, given) };
     }
     Gathering { gathered, names }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::once_each;
+
+    /// The open uses of a preparation's lists, gathered across its lists,
+    /// name each object once in the order first used, by the object and not
+    /// by its value, and count every use repeating one before.
+    #[test]
+    fn open_uses_are_taken_once_each() {
+        let (one, two, twin) = (Arc::new(1_u32), Arc::new(2_u32), Arc::new(1_u32));
+        let lists = [
+            vec![Arc::clone(&two), Arc::clone(&one)],
+            vec![Arc::clone(&one), Arc::clone(&twin)],
+            vec![Arc::clone(&two), Arc::clone(&two)],
+        ];
+        let (taken, repeats) = once_each(lists.iter().flatten());
+        assert_eq!(taken.len(), 3);
+        assert!(Arc::ptr_eq(&taken[0], &two));
+        assert!(Arc::ptr_eq(&taken[1], &one));
+        assert!(Arc::ptr_eq(&taken[2], &twin));
+        assert_eq!(repeats, 3);
+        let (none, no_repeats) = once_each(std::iter::empty::<&Arc<u32>>());
+        assert_eq!(none.len(), 0);
+        assert_eq!(no_repeats, 0);
+    }
 }

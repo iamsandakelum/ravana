@@ -108,8 +108,9 @@ pub(super) struct Looked {
 
 /// How the range found as `looked` says stands: on the fed heap, still
 /// while it is fed; else as the memory table says of the memory looked up
-/// since its answers were what it rested on.
-pub(super) fn standing(looked: &Looked) -> Kept {
+/// since its answers were what it rested on, trusted by their regions when
+/// `by_region`.
+pub(super) fn standing(looked: &Looked, by_region: bool) -> Kept {
     if looked.rests == ON_THE_FEED {
         if crate::memory::feed::on() {
             Kept::Still
@@ -117,7 +118,7 @@ pub(super) fn standing(looked: &Looked) -> Kept {
             Kept::Moved
         }
     } else {
-        crate::memory::table::kept(looked.rests, looked.memory)
+        crate::memory::table::kept_with(looked.rests, looked.memory, by_region)
     }
 }
 
