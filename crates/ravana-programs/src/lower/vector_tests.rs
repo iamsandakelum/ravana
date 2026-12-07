@@ -1048,6 +1048,74 @@ fn dot_products() {
     check_all(&[shapes, long]);
 }
 
+/// The inline constant 2.0.
+const TWO: u32 = 244;
+
+/// The inline constant 1.
+const ONE: u32 = 129;
+
+/// `op_sel` and `op_sel_hi` swapping the halves of source 1 alone, as the
+/// console's compiler writes a dot product's constant whose low half is
+/// the high half of an inline constant.
+const SOURCE_1_SWAPPED: [u32; 3] = [0b010, 0b101, 0];
+
+/// The packed dot product's source 1 for the inline constant `constant`,
+/// 2.0, 1 or -1, under `selections`, as the console reads it: the dword
+/// the code stands for, 2.0 in single precision and the integers
+/// sign-extended, whose halves `op_sel` and `op_sel_hi` then pick.
+fn dot_constant(constant: u32, selections: [u32; 3]) -> u32 {
+    let dword = match constant {
+        TWO => 0x4000_0000,
+        ONE => 1,
+        _ => u32::MAX,
+    };
+    halves(dword, selections[0] & 2 != 0, selections[1] & 2 != 0)
+}
+
+/// The packed dot product reads an inline constant in source 1 as the
+/// console does: the dword its code stands for, an integer sign-extended
+/// or a float in single precision, never a half, with its halves picked
+/// as `op_sel` and `op_sel_hi` say. 2.0 with its halves swapped is 0x4000,
+/// the second byte by 64; 1 swapped is 0x10000, the third byte alone; -1
+/// is -1 in every byte however its halves are picked; 2.0 as it stands is
+/// the fourth byte by 64. Worked by hand for a lane whose bytes are 1,
+/// 127, 64 and -128 over 1000, and on WARP and the card in every lane.
+#[test]
+fn dot_products_of_inline_constants() {
+    let product = |to: u32, constant: u32, selections: [u32; 3]| {
+        vop3p(
+            "v_dot4_i32_i8",
+            to,
+            [vgpr(LOADED), constant, vgpr(LOADED + 2)],
+            selections,
+        )
+        .to_vec()
+    };
+    let read = [
+        (TWO, SOURCE_1_SWAPPED),
+        (ONE, SOURCE_1_SWAPPED),
+        (MINUS_ONE, SOURCE_1_SWAPPED),
+        (TWO, [0, 7, 0]),
+    ];
+    let body = (0..)
+        .zip(read)
+        .flat_map(|(slot, (constant, selections))| product(STORED + slot, constant, selections))
+        .collect();
+    let model = move |[a, _, c, _]: [u32; 4]| {
+        read.map(|(constant, selections)| {
+            dot(a, dot_constant(constant, selections)).wrapping_add(c)
+        })
+        .to_vec()
+    };
+    let worked = [9128, 1064, 936, (-7192_i32).cast_unsigned()];
+    assert_eq!(model([0x8040_7F01, 0, 1000, 0]), worked);
+    let case = Case {
+        folds: false,
+        ..Case::new("dot products of inline constants", body, model)
+    };
+    check_all(&[case]);
+}
+
 /// A scalar parked in a lane of a VGPR the program also uses otherwise,
 /// so that the lane moves stay, is the scalar when read back; the lane
 /// write makes it a program of 32-lane waves, run where the host's waves

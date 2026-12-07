@@ -46,6 +46,7 @@ mod tokens;
 mod twin_draws;
 mod twins;
 mod values;
+mod view_clears;
 mod waits;
 mod xg;
 

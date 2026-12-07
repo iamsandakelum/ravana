@@ -66,7 +66,7 @@ pub(super) fn release(this: *mut c_void) -> u32 {
 }
 
 /// A new direct list of the newer layout, open, and its allocator.
-fn open_list() -> (*mut c_void, *mut c_void) {
+pub(super) fn open_list() -> (*mut c_void, *mut c_void) {
     let mut allocator = std::ptr::null_mut();
     let id = ID3D12CommandAllocator::IID;
     let made =
@@ -80,13 +80,13 @@ fn open_list() -> (*mut c_void, *mut c_void) {
 }
 
 /// The method at newer slot `index` of the list at `list`.
-fn slot_of<F: Copy>(list: *mut c_void, index: usize) -> F {
+pub(super) fn slot_of<F: Copy>(list: *mut c_void, index: usize) -> F {
     unsafe { method(list, index * 8) }
 }
 
 /// Closes the title list at `list`, runs its PC side to the end on
 /// `host`, and lets it and its allocator go.
-fn close_and_run(host: &Host, (list, allocator): (*mut c_void, *mut c_void)) {
+pub(super) fn close_and_run(host: &Host, (list, allocator): (*mut c_void, *mut c_void)) {
     let close: Close = slot_of(list, slot::CLOSE);
     assert_eq!(unsafe { close(list) }, S_OK);
     unsafe { crate::list::thin::settle(list) };

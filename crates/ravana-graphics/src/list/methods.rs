@@ -24,6 +24,7 @@ use super::state::{
     set_graphics_constant, set_graphics_constants, set_graphics_table, set_graphics_view,
     set_index_buffer, set_pipeline, set_quad_mask, set_render_targets, set_vertex_buffers,
 };
+use super::view_clears::{clear_floats, clear_integers};
 use crate::object::{self, Kind, S_OK, SLOTS, Table, unwritten_slots};
 
 /// The first older slot the newer layout moves.
@@ -100,6 +101,13 @@ pub mod slot {
     pub const CLEAR_DEPTH: usize = 51;
     /// `ClearRenderTargetView`.
     pub const CLEAR_TARGET: usize = 52;
+    /// `ClearUnorderedAccessViewUint`.
+    pub const CLEAR_UNORDERED_INTEGERS: usize = 53;
+    /// `ClearUnorderedAccessViewFloat`.
+    pub const CLEAR_UNORDERED_FLOATS: usize = 54;
+    /// `DiscardResource`, which does nothing: what a discard leaves is
+    /// undefined, and what the resource held is as good as any.
+    pub const DISCARD_RESOURCE: usize = 55;
     /// `SetComputeRootSignature`.
     pub const SET_COMPUTE_ROOT_SIGNATURE: usize = 33;
     /// `SetGraphicsRootSignature`.
@@ -144,6 +152,9 @@ pub mod slot {
 
 /// The methods only the newer layout has, at their slots there.
 pub mod newer_only {
+    /// The event marker profilers read, which graphics libraries call
+    /// around their passes with the event's encoded words.
+    pub const EVENT_MARKER: usize = 59;
     /// The quad sample mask: sixteen sample bits for each pixel of a 2 by
     /// 2 quad, which the title's state flush sets before its draws.
     pub const QUAD_SAMPLE_MASK: usize = 142;
@@ -246,6 +257,9 @@ const fn list(newer: bool) -> [*const (); SLOTS] {
     slots[slot::SET_DESCRIPTOR_HEAPS] = set_heaps as *const ();
     slots[slot::CLEAR_DEPTH] = clear_depth as *const ();
     slots[slot::CLEAR_TARGET] = clear_target as *const ();
+    slots[slot::CLEAR_UNORDERED_INTEGERS] = clear_integers as *const ();
+    slots[slot::CLEAR_UNORDERED_FLOATS] = clear_floats as *const ();
+    slots[slot::DISCARD_RESOURCE] = nothing as *const ();
     slots[slot::SET_COMPUTE_ROOT_SIGNATURE] = nothing as *const ();
     slots[slot::SET_GRAPHICS_ROOT_SIGNATURE] = nothing as *const ();
     slots[in_layout(slot::DEPTH_BOUNDS, newer)] = set_depth_bounds as *const ();
@@ -260,6 +274,7 @@ const fn list(newer: bool) -> [*const (); SLOTS] {
     slots[in_layout(slot::WAIT_32, newer)] = wait_32 as *const ();
     slots[in_layout(slot::WAIT_64, newer)] = wait_64 as *const ();
     if newer {
+        slots[newer_only::EVENT_MARKER] = nothing as *const ();
         slots[newer_only::QUAD_SAMPLE_MASK] = set_quad_mask as *const ();
         slots[newer_only::BARRIER] = barrier_groups as *const ();
         slots[newer_only::ALLOCATE] = allocate as *const ();
