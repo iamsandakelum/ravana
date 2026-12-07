@@ -195,7 +195,10 @@ impl Attempt<'_> {
     /// Lowers the image store `op`, whose memory fields are `memory`: all
     /// four channels, halves widened for 16-bit data, at its integer
     /// coordinates, in the lanes the guard holds in; one channel to an
-    /// image the program counts in sets the counter.
+    /// image the program counts in sets the counter. A channel a float
+    /// operation worked out is stored as 0 where it is a NaN or an infinity
+    /// and the switches scrub them; one no float operation made, which may
+    /// hold an integer's bits for an integer view, is stored as it is.
     ///
     /// # Errors
     ///
@@ -226,6 +229,12 @@ impl Attempt<'_> {
                 self.widened(half)
             } else {
                 let bits = self.dword(op, data, channel)?;
+                let made = self.out.module.bits_taken(bits).is_some();
+                let bits = if made && self.switches.nan_scrub {
+                    self.scrubbed(bits)
+                } else {
+                    bits
+                };
                 self.float_of(bits)
             };
             values.push(value);
