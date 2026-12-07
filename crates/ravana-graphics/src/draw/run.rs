@@ -7,7 +7,9 @@
 //! until it has run. A call the binder refuses is dropped and counted. A
 //! dispatch counted in threads, by the console's flag, runs the groups
 //! covering its threads and tells the program how many threads along X
-//! run; mesh dispatches are one-dimensional, cut at 65,535 groups.
+//! run; mesh dispatches are one-dimensional, cut at 65,535 groups. A
+//! draw under the console's quad sample mask runs its pipeline's
+//! quad-mask variant, or none when it keeps no pixel (`quad_mask`).
 //! Indirect executions run through the clamp: the records are copied and
 //! bounded into the list's scratch first, then executed from there with
 //! the PC copy of the count, by a command signature of one argument.
@@ -768,6 +770,8 @@ struct DrawWords<'a> {
     /// The groups along X a folded dispatch asked for, 0 for one not
     /// folded.
     fold: u32,
+    /// The pixels of each quad a draw under the quad sample mask keeps.
+    quad: u32,
 }
 
 impl HostWords for DrawWords<'_> {
@@ -798,6 +802,10 @@ impl HostWords for DrawWords<'_> {
     fn dispatch_fold(&self) -> u32 {
         self.fold
     }
+
+    fn quad_mask(&self) -> u32 {
+        self.quad
+    }
 }
 
 /// Counts a call dropped for `why`.
@@ -821,15 +829,16 @@ fn twins_back(host: &Host, pc: &mut HostList, (state, recorded): (&DrawState, &R
 /// Binds `made` for `call` on `pc`, of `host`'s device, from the list's
 /// draw `state` and title `heaps`: the binder's root arguments and, for a
 /// draw, its buffers, `indexed` or not, the dispatch threads word holding
-/// `threads` and the folded dispatch's `fold`, the twins its views write
-/// then noted written, and a draw's targets taken back to the states it
-/// renders in; false when the binder refuses the call.
+/// `threads`, the folded dispatch's `fold` and the quad-mask word `quad`,
+/// the twins its views write then noted written, and a draw's targets
+/// taken back to the states it renders in; false when the binder refuses
+/// the call.
 pub(crate) fn bind_call(
     host: &Host,
     pc: &mut HostList,
     (state, heaps): (&DrawState, [usize; 2]),
     made: &HostPipeline,
-    (call, indexed, threads, fold): (Call, bool, u32, u32),
+    (call, indexed, threads, fold, quad): (Call, bool, u32, u32, u32),
 ) -> bool {
     let compute = call == Call::Dispatch;
     let mut timing = Laps::begin(&BIND_SPENT, &BIND_HELD);
@@ -869,6 +878,7 @@ pub(crate) fn bind_call(
         views: heaps[0],
         threads,
         fold,
+        quad,
     };
     let mut card = CardHeaps {
         host,
@@ -1194,14 +1204,32 @@ fn asked(pipeline: &Pipeline) -> Option<(Arc<HostPipeline>, bool)> {
     Some((made, builds))
 }
 
+/// The host pipeline a `call` of the title's `pipeline` runs with under
+/// the list `state`'s quad sample mask, its own host pipeline being
+/// `made`, and the quad-mask word it binds, as
+/// [`super::quad_mask::chosen`] says for a draw or mesh dispatch: none for
+/// one that leaves nothing. A dispatch takes `made` as it is.
+fn masked(
+    call: Call,
+    state: &DrawState,
+    pipeline: &Pipeline,
+    made: Arc<HostPipeline>,
+) -> Option<(Arc<HostPipeline>, u32)> {
+    if call == Call::Dispatch {
+        return Some((made, super::quad_mask::WHOLE));
+    }
+    super::quad_mask::chosen(state.quad_mask, pipeline, made)
+}
+
 /// Runs `call` on the list at `this`: the bound pipeline's host pipeline
 /// asked for, bound with the list's state, a draw's buffers bound for an
 /// `indexed` one or not, the call recorded by `record`, the dispatch
 /// threads word holding `threads` and the folded dispatch's word what
-/// `fold` gives for the host pipeline; dropped and counted when anything is
-/// missing, or when the pipeline is the ray-tracing structure builder's
-/// and the builder does not run, which a call of it that cannot be bound
-/// rests.
+/// `fold` gives for the host pipeline; a draw or mesh dispatch under a
+/// quad sample mask runs as [`masked`] says, left out when it leaves
+/// nothing; dropped and counted when anything is missing, or when the
+/// pipeline is the ray-tracing structure builder's and the builder does not
+/// run, which a call of it that cannot be bound rests.
 ///
 /// # Safety
 ///
@@ -1238,6 +1266,9 @@ unsafe fn run(
     let Some((made, builds)) = asked(pipeline) else {
         return;
     };
+    let Some((made, quad)) = masked(call, state, pipeline, made) else {
+        return;
+    };
     if !binder::fits(&made, call) {
         if !MISFIT_SAID.swap(true, Ordering::Relaxed) {
             tracing::warn!(target: "d3d12", ?call, compute = made.compute, mesh = made.mesh, "a call whose pipeline does not fit it is dropped");
@@ -1254,7 +1285,7 @@ unsafe fn run(
         pc,
         (state, *heaps),
         (&made, pipeline),
-        (call, indexed, threads, fold),
+        (call, indexed, threads, fold, quad),
     ) else {
         if builds {
             builder::rest(
@@ -1308,16 +1339,11 @@ fn bind_watched(
     pc: &mut HostList,
     (state, heaps): (&DrawState, [usize; 2]),
     (made, pipeline): (&HostPipeline, &Pipeline),
-    (call, indexed, threads, fold): (Call, bool, u32, u32),
+    words: (Call, bool, u32, u32, u32),
 ) -> Option<Watched> {
     let watch = crate::output::capture::at::watched(pipeline);
-    let bound = bind_call(
-        host,
-        pc,
-        (state, heaps),
-        made,
-        (call, indexed, threads, fold),
-    );
+    let call = words.0;
+    let bound = bind_call(host, pc, (state, heaps), made, words);
     let named = watched_copies(pc, watch.as_ref(), call == Call::Dispatch);
     bound.then_some((watch, named))
 }
@@ -1937,7 +1963,7 @@ unsafe fn title_address(resource: *mut c_void, offset: u64) -> Option<u64> {
 /// first, and its clamp writes what it let run in the trail, for the
 /// report of a lost device. One of the ray-tracing structure builder's is
 /// dropped while the builder does not run, and rests it when it cannot be
-/// bound.
+/// bound; draws under a quad sample mask run as [`masked`] says.
 ///
 /// # Safety
 ///
@@ -1975,6 +2001,9 @@ unsafe fn run_indirect(
     let Some((made, builds)) = asked(pipeline) else {
         return;
     };
+    let Some((made, quad)) = masked(call, state, pipeline, made) else {
+        return;
+    };
     timed.part(Part::Asked);
     twins_back(host, pc, (state, recorded));
     timed.part(Part::Twins);
@@ -2010,7 +2039,7 @@ unsafe fn run_indirect(
         pc,
         (state, *heaps),
         (&made, pipeline),
-        (call, kind == INDEXED, 0, 0),
+        (call, kind == INDEXED, 0, 0, quad),
     ) else {
         if builds {
             builder::rest(

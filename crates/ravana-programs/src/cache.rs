@@ -27,7 +27,9 @@
 //! ```
 //!
 //! A listed program translated with the lift on is kept in a file of its
-//! own, `<digest>.lift.bin`, beside the one without.
+//! own, `<digest>.lift.bin`, beside the one without; a pixel program's
+//! quad-mask form for a position in row `r` likewise, `<digest>.quad<r>.bin`,
+//! after `.lift` where both hold.
 //!
 //! The static samplers are made again from the sampler words and the
 //! comparing slots, as the translation makes them.
@@ -128,15 +130,24 @@ impl Cache {
     /// The file the translation of the container `data` with `lift` is
     /// kept in: a listed program's lifted translation in one of its own.
     pub fn file_lifted(&self, data: &[u8], lift: Lift) -> PathBuf {
+        self.file_of(data, lift, None)
+    }
+
+    /// The file the translation of the container `data` with `lift` is
+    /// kept in, as the quad-mask form for a position in row `quad` when
+    /// given: a listed program's lifted translation in one of its own, and
+    /// each quad-mask form in one of its own beside it.
+    pub fn file_of(&self, data: &[u8], lift: Lift, quad: Option<u32>) -> PathBuf {
         let digest = digest_of(data);
-        let mark = if lift == Lift::On && lift::listed(lift::key(data)) {
+        let lifted = if lift == Lift::On && lift::listed(lift::key(data)) {
             ".lift"
         } else {
             ""
         };
+        let quad = quad.map_or_else(String::new, |row| format!(".quad{row}"));
         self.root
             .join(format!("{:02x}", digest[0]))
-            .join(format!("{}{mark}.bin", hex(&digest)))
+            .join(format!("{}{lifted}{quad}.bin", hex(&digest)))
     }
 
     /// The kept translation of the container `data`, or its refusal; none
@@ -148,7 +159,7 @@ impl Cache {
     /// The kept translation of the container `data` with `lift`, or its
     /// refusal; none when none is kept or the file does not read.
     pub fn load_lifted(&self, data: &[u8], lift: Lift) -> Option<Result<HostProgram, String>> {
-        decode(&std::fs::read(self.file_lifted(data, lift)).ok()?)
+        load_from(&self.file_lifted(data, lift))
     }
 
     /// Keeps `result` as the translation of the container `data`, written
@@ -173,21 +184,7 @@ impl Cache {
         lift: Lift,
         result: &Result<HostProgram, String>,
     ) -> std::io::Result<()> {
-        let path = self.file_lifted(data, lift);
-        if let Some(folder) = path.parent() {
-            std::fs::create_dir_all(folder)?;
-        }
-        let temporary = path.with_extension(format!(
-            "{}-{:?}.part",
-            std::process::id(),
-            std::thread::current().id()
-        ));
-        let written = std::fs::write(&temporary, encode(result))
-            .and_then(|()| std::fs::rename(&temporary, &path));
-        if written.is_err() {
-            let _ = std::fs::remove_file(&temporary);
-        }
-        written
+        store_at(&self.file_lifted(data, lift), result)
     }
 
     /// The translation of the container `data` with `options`, or why it is
@@ -205,15 +202,45 @@ impl Cache {
         options: &Options,
         lift: Lift,
     ) -> (Result<HostProgram, String>, bool) {
-        if let Some(kept) = self.load_lifted(data, lift) {
+        let path = self.file_of(data, lift, options.switches.quad_mask);
+        if let Some(kept) = load_from(&path) {
             return (kept, true);
         }
         let made = translate_lifted(data, options, lift)
             .0
             .map_err(|error| error.to_string());
-        let _ = self.store_lifted(data, lift, &made);
+        let _ = store_at(&path, &made);
         (made, false)
     }
+}
+
+/// The translation or refusal kept at `path`; none when none is kept there
+/// or the file does not read.
+fn load_from(path: &Path) -> Option<Result<HostProgram, String>> {
+    decode(&std::fs::read(path).ok()?)
+}
+
+/// Keeps `result` at `path`, written whole beside it and then put in its
+/// place, or not at all.
+///
+/// # Errors
+///
+/// Returns the file system's error.
+fn store_at(path: &Path, result: &Result<HostProgram, String>) -> std::io::Result<()> {
+    if let Some(folder) = path.parent() {
+        std::fs::create_dir_all(folder)?;
+    }
+    let temporary = path.with_extension(format!(
+        "{}-{:?}.part",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    let written =
+        std::fs::write(&temporary, encode(result)).and_then(|()| std::fs::rename(&temporary, path));
+    if written.is_err() {
+        let _ = std::fs::remove_file(&temporary);
+    }
+    written
 }
 
 /// Deletes the folders `aside` on a thread of its own, when there are any.
@@ -605,8 +632,8 @@ mod tests {
     use crate::emit::binding::{HostWord, OrderedTable, StructureView, UserWord, WordKind};
     use crate::emit::program::Finished;
     use crate::emit::samplers::StaticSampler;
-    use crate::emit::translate::HostProgram;
-    use crate::lift::Lifted;
+    use crate::emit::translate::{HostProgram, Options};
+    use crate::lift::{Lift, Lifted};
     use crate::lower::INEXACT;
     use crate::trace::View;
 
@@ -735,6 +762,37 @@ mod tests {
         assert_eq!(renewed.load(&other), None);
         let mark = std::fs::read_to_string(folder.join(FOLDER).join(MARK)).unwrap();
         assert_eq!(mark, "second");
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    /// A pixel program's quad-mask form is kept in a file of its own for
+    /// each position row, so neither the plain translation nor another
+    /// row's form stands for it, and keeping it leaves the plain one as it
+    /// was.
+    #[test]
+    fn keeps_quad_mask_forms_apart() {
+        let folder =
+            std::env::temp_dir().join(format!("ravana-programs-quad-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        let data = b"no container either, kept by its bytes' hash".to_vec();
+        let cache = Cache::open(&folder, "first").unwrap();
+        let plain = cache.file_of(&data, Lift::Off, None);
+        let first = cache.file_of(&data, Lift::Off, Some(0));
+        let third = cache.file_of(&data, Lift::Off, Some(2));
+        assert_eq!(plain, cache.file(&data));
+        assert_ne!(first, plain);
+        assert_ne!(third, first);
+        assert!(first.to_string_lossy().ends_with(".quad0.bin"));
+        cache.store(&data, &Ok(program())).unwrap();
+        let mut options = Options::default();
+        options.switches.quad_mask = Some(0);
+        let (made, kept) = cache.translate_with(&data, &options, Lift::Off);
+        assert!(!kept && made.is_err());
+        let (again, kept) = cache.translate_with(&data, &options, Lift::Off);
+        assert!(kept);
+        assert_eq!(again, made);
+        assert!(first.is_file() && !third.exists());
+        assert_eq!(cache.load(&data), Some(Ok(program())));
         let _ = std::fs::remove_dir_all(&folder);
     }
 }

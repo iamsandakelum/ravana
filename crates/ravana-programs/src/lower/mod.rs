@@ -109,6 +109,9 @@ mod pixel;
 #[cfg(test)]
 mod pixels;
 mod quad;
+mod quad_mask;
+#[cfg(test)]
+mod quad_mask_tests;
 #[cfg(test)]
 mod quad_tests;
 mod query;

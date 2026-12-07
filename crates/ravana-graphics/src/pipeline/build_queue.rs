@@ -699,8 +699,9 @@ fn waiting() -> usize {
 /// Starts `record` at its creation where it should be, spec 09 3.16: a
 /// record making the first scene's inputs as asked for, so it goes to the
 /// screen list; one an earlier run asked for, or any with
-/// `RAVANA_EARLY_ALL=1`, as early. One without shaders or left out by
-/// choice is not started.
+/// `RAVANA_EARLY_ALL=1`, as early. Its quad-mask variant is started early
+/// too where an earlier run's draws asked for it. One without shaders or
+/// left out by choice is not started.
 pub fn created(record: &Arc<Record>) {
     if record.left_out().is_some() || record.stages().is_empty() {
         return;
@@ -712,6 +713,9 @@ pub fn created(record: &Arc<Record>) {
     } else if EARLY_ALL.on() || super::history::wanted_early(&record.key_hex()) {
         CREATED[1].fetch_add(1, Ordering::Relaxed);
         start(record, EARLY);
+    }
+    if crate::draw::quad_mask::on() && super::history::wanted_early(&record.masked_key_hex()) {
+        start(record.masked(), EARLY);
     }
 }
 
@@ -1048,7 +1052,7 @@ mod tests {
     use crate::object::{Object, S_OK, release};
     use crate::pipeline::record::{EARLY, MAKING, NOT_QUEUED, REQUESTED, Record, SCENE_INPUTS};
     use crate::pipeline::state::GraphicsState;
-    use crate::pipeline::translation::Slot;
+    use crate::pipeline::translation::{Masked, Slot};
     use crate::pipeline::{Bytecode, GraphicsHead, Pipeline, create_graphics, intern};
     use crate::pipeline::{Shader, host_build, left_out};
     use std::sync::atomic::AtomicU64;
@@ -1427,6 +1431,7 @@ mod tests {
             short: String::from("61e54e90adccaf6a"),
             bytes: vec![0x61; 24],
             translation: Slot::default(),
+            masked: Masked::default(),
             fill_light: None,
         });
         let record = Arc::new(Record::new(vec![shader], None));
@@ -1446,6 +1451,7 @@ mod tests {
             short: String::from(left_out::DEFAULT[0]),
             bytes: vec![0x02; 24],
             translation: Slot::default(),
+            masked: Masked::default(),
             fill_light: None,
         });
         let record = Arc::new(Record::new(vec![shader], None));

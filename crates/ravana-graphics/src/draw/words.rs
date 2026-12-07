@@ -8,7 +8,8 @@
 //! worked out: the memory copies' base slot, a buffer view's or a root
 //! view's title address, the bytes a raw view begins before its address,
 //! the threads of a dispatch counted in threads, a table's title address,
-//! the groups along X a dispatch folded into rows asked for.
+//! the groups along X a dispatch folded into rows asked for, the pixels
+//! of each quad a draw under the quad sample mask keeps.
 //! What the title did not bind gives 0, said once a kind.
 
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -65,6 +66,12 @@ pub trait HostWords {
     /// not folded.
     fn dispatch_fold(&self) -> u32 {
         0
+    }
+
+    /// The pixels of each 2 by 2 quad a draw under the console's quad
+    /// sample mask keeps, a bit each, every one for any other call.
+    fn quad_mask(&self) -> u32 {
+        crate::draw::quad_mask::WHOLE
     }
 }
 
@@ -150,6 +157,7 @@ fn host_word(
         }
         (HostWord::DispatchThreads, _) => host.dispatch_threads(),
         (HostWord::DispatchFold, _) => host.dispatch_fold(),
+        (HostWord::QuadMask, _) => host.quad_mask(),
         (HostWord::TableAddressLow | HostWord::TableAddressHigh, Root::Table(table)) => {
             let start = bound
                 .heaps
@@ -267,6 +275,7 @@ mod tests {
             word(10, 0, WordKind::Host(HostWord::DispatchThreads), 64),
             word(11, 1, WordKind::Host(HostWord::TableAddressLow), 0),
             word(12, 5, WordKind::Constants, 0),
+            word(13, 0, WordKind::Host(HostWord::QuadMask), 0),
             word(40, 0, WordKind::Constants, 0),
         ];
         let data = user_data(&words, 16, &bound, &Known);
@@ -275,7 +284,7 @@ mod tests {
         assert_eq!(data[5..8], [0x2345_6789, 1, 9]);
         assert_eq!(data[8], 0x5000_0000 + 7 * 32 + 0x20_0000);
         assert_eq!(data[9..12], [0x0020_0000, 74, 0x5000_0000 + 7 * 32]);
-        assert_eq!(data[12..], [0; 4]);
+        assert_eq!(data[12..], [0, 0b1111, 0, 0]);
         let unheld = Bound {
             roots: &[Root::Table(0x4000)],
             heaps: [None, None],

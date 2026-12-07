@@ -171,6 +171,13 @@ pub fn swapped(mut program: HostProgram, replacement: &Replacement) -> HostProgr
     program
 }
 
+/// Whether a replacement is found for the program of `stage` whose short
+/// hash is `short`, whether or not it binds only what the translation
+/// declares.
+pub fn replaced(stage: &str, short: &str) -> bool {
+    find(stage, short).is_some()
+}
+
 /// The replacement for the program of `stage` whose short hash is
 /// `short`: the folder's, else the built-in one.
 fn find(stage: &str, short: &str) -> Option<&'static Replacement> {

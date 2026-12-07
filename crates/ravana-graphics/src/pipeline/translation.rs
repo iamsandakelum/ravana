@@ -9,16 +9,21 @@
 //! by address, its compute thread-group size and the descriptors its
 //! program reads. `RAVANA_SHADER_SAVE` names a folder to write each
 //! container and its translation to, as the translation came; a
-//! replacement then takes the place of its code (`replace`).
+//! replacement then takes the place of its code (`replace`). A pixel
+//! program's quad-mask form, for the draws the console limits to some
+//! pixels of each quad, is made the same way when a draw first needs it,
+//! and kept apart; a pipeline without a pixel stage takes a stage of
+//! Ravana's own for such draws.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use ravana_core::config::{Config, ConfigOverrides};
 use ravana_core::switches::{Flag, Rule, Text};
 use ravana_programs::cache::Cache;
 use ravana_programs::container::{Container, Tag};
+use ravana_programs::emit::quad_mask;
 use ravana_programs::emit::switches::{ladder_switches, lower_switches};
 use ravana_programs::emit::translate::{HostProgram, Options, translate_lifted};
 use ravana_programs::fingerprint::fingerprint;
@@ -38,6 +43,14 @@ static RAY_LIFT: Flag = Flag::new("RAVANA_RAY_LIFT", Rule::OnUnlessZero);
 
 /// Why a shader is not translated when there is no host device.
 const NO_HOST: &str = "no host graphics device";
+
+/// Why a pixel program whose code a replacement takes has no quad-mask
+/// form.
+const REPLACED_UNMASKED: &str = "a replaced program has no quad-mask form";
+
+/// The bytes the pixel stage of pipelines without one is known by, before
+/// the row of its position: no container.
+const MASK_STAGE: &[u8] = b"quad-mask pixel stage, position row ";
 
 /// Containers translated this run, kept ones among them.
 static TRANSLATED: AtomicU64 = AtomicU64::new(0);
@@ -71,6 +84,25 @@ pub type Translated = Result<Arc<Translation>, Arc<str>>;
 #[derive(Debug, Default)]
 pub struct Slot(OnceLock<Translated>);
 
+/// A pixel shader's quad-mask forms, each for the row the stage before
+/// writes its position in, made the first time a thread needs one.
+#[derive(Debug, Default)]
+pub struct Masked(Mutex<Vec<(u32, Arc<Slot>)>>);
+
+impl Masked {
+    /// The slot of the form for a position in `row`, made empty the first
+    /// time.
+    fn slot(&self, row: u32) -> Arc<Slot> {
+        let mut forms = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some((_, slot)) = forms.iter().find(|(made_for, _)| *made_for == row) {
+            return Arc::clone(slot);
+        }
+        let slot = Arc::new(Slot::default());
+        forms.push((row, Arc::clone(&slot)));
+        slot
+    }
+}
+
 /// What every translation of a run is made with.
 #[derive(Debug)]
 pub struct Translator {
@@ -101,6 +133,58 @@ pub fn of(shader: &Shader) -> &Translated {
         Some(translator) => translator.translate(shader.stage, &shader.short, &shader.bytes),
         None => Err(Arc::from(NO_HOST)),
     })
+}
+
+/// The quad-mask form of `shader`'s pixel program, for draws the console
+/// limits to some pixels of each quad, its position in `row` where its
+/// signature has none, as the stage before writes it: made the first time
+/// on this thread, or waited for while another thread makes it.
+///
+/// # Errors
+///
+/// Returns why the form is refused, or that there is no host device.
+pub fn masked_of(shader: &Shader, row: u32) -> Translated {
+    shader
+        .masked
+        .slot(row)
+        .0
+        .get_or_init(|| match translator() {
+            Some(translator) => {
+                translator.translate_masked(shader.stage, &shader.short, &shader.bytes, row)
+            }
+            None => Err(Arc::from(NO_HOST)),
+        })
+        .clone()
+}
+
+/// The pixel stage of pipelines without one, for their draws the console
+/// limits to some pixels of each quad, reading the position the stage
+/// before writes in `row`: a shader of its own, its translation made at
+/// once, one for each row.
+pub fn mask_stage(row: u32) -> Arc<Shader> {
+    static STAGES: Mutex<Vec<(u32, Arc<Shader>)>> = Mutex::new(Vec::new());
+    let mut stages = STAGES.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some((_, shader)) = stages.iter().find(|(made_for, _)| *made_for == row) {
+        return Arc::clone(shader);
+    }
+    let mut bytes = MASK_STAGE.to_vec();
+    bytes.extend(row.to_le_bytes());
+    let translation = Arc::new(Translation {
+        program: quad_mask::mask_stage(row),
+        stores: Stores::default(),
+        group: [0; 3],
+        resources: Vec::new(),
+    });
+    let shader = Arc::new(Shader {
+        stage: "pixel",
+        short: blake3::hash(&bytes).to_hex()[..16].to_string(),
+        bytes,
+        translation: Slot(OnceLock::from(Ok(translation))),
+        masked: Masked::default(),
+        fill_light: None,
+    });
+    stages.push((row, Arc::clone(&shader)));
+    shader
 }
 
 /// The run's translator, made the first time: for the host device's card,
@@ -214,15 +298,7 @@ impl Translator {
     /// Returns why the container is refused, kept or found now.
     pub fn translate(&self, stage: &str, short: &str, data: &[u8]) -> Translated {
         let lift = lift_mode();
-        let (made, kept) = match &self.cache {
-            Some(cache) => cache.translate_with(data, &self.options, lift),
-            None => (
-                translate_lifted(data, &self.options, lift)
-                    .0
-                    .map_err(|error| error.to_string()),
-                false,
-            ),
-        };
+        let (made, kept) = self.made_with(data, &self.options, lift);
         if let Ok(program) = &made {
             tell_lift(short, program.lift.as_ref());
         }
@@ -236,13 +312,7 @@ impl Translator {
                 let bytes = program.finished.container.len() as u64;
                 PROGRAM_BYTES.fetch_add(bytes, Ordering::Relaxed);
                 tracing::info!(target: "pipelines", stage, hash = short, kept, user = program.finished.user_dwords, samplers = program.finished.samplers, "a shader is translated");
-                let (group, resources) = native_facts(data);
-                Ok(Arc::new(Translation {
-                    stores: container_stores(data),
-                    group,
-                    resources,
-                    program,
-                }))
+                Ok(translation_of(data, program))
             }
             Err(reason) => {
                 REFUSED.fetch_add(1, Ordering::Relaxed);
@@ -251,6 +321,67 @@ impl Translator {
             }
         }
     }
+
+    /// The quad-mask form of the pixel program in the container `data` of
+    /// a shader of `stage` whose short hash is `short`, its position in
+    /// `row` where its signature has none: the kept one or one made now,
+    /// with what draws ask of it. A program whose code a replacement takes
+    /// has none, as the replacement would not discard.
+    ///
+    /// # Errors
+    ///
+    /// Returns why the form is refused, kept or found now, or that the
+    /// program's code is replaced.
+    pub fn translate_masked(&self, stage: &str, short: &str, data: &[u8], row: u32) -> Translated {
+        if super::replace::replaced(stage, short) {
+            return Err(Arc::from(REPLACED_UNMASKED));
+        }
+        let mut options = self.options;
+        options.switches.quad_mask = Some(row);
+        let (made, kept) = self.made_with(data, &options, lift_mode());
+        match made {
+            Ok(program) => {
+                tracing::info!(target: "pipelines", stage, hash = short, kept, row, user = program.finished.user_dwords, "a shader's quad-mask form is translated");
+                Ok(translation_of(data, program))
+            }
+            Err(reason) => {
+                tracing::warn!(target: "pipelines", stage, hash = short, kept, row, %reason, "a shader has no quad-mask form: its draws under a quad sample mask are drawn whole");
+                Err(Arc::from(reason))
+            }
+        }
+    }
+
+    /// The translation of the container `data` with `options` and `lift`,
+    /// or why not: the kept one or one made now and kept, and whether it
+    /// was kept before.
+    fn made_with(
+        &self,
+        data: &[u8],
+        options: &Options,
+        lift: Lift,
+    ) -> (Result<HostProgram, String>, bool) {
+        match &self.cache {
+            Some(cache) => cache.translate_with(data, options, lift),
+            None => (
+                translate_lifted(data, options, lift)
+                    .0
+                    .map_err(|error| error.to_string()),
+                false,
+            ),
+        }
+    }
+}
+
+/// The translation of the container `data` as `program`, with what draws
+/// ask of it.
+fn translation_of(data: &[u8], program: HostProgram) -> Arc<Translation> {
+    let (group, resources) = native_facts(data);
+    Arc::new(Translation {
+        stores: container_stores(data),
+        group,
+        resources,
+        program,
+    })
 }
 
 /// Whether translations lift the listed programs' walks: with host

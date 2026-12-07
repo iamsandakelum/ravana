@@ -98,6 +98,15 @@ pub struct LowerSwitches {
     /// where something reads that join, rather than through every join
     /// taking it.
     pub section_joins: bool,
+    /// A pixel program's quad-mask form, for the draws the console limits
+    /// to some pixels of each 2 by 2 quad: the row of the position the
+    /// stage before writes, which the program takes its own in where its
+    /// signature has none; none for the plain form. The form discards
+    /// first each pixel whose place in its quad the host word
+    /// [`crate::emit::binding::HostWord::QuadMask`] leaves out, and is never
+    /// tested for depth before it runs, as a pixel it discards writes no
+    /// depth. The host sets it for those draws alone; no switch reads it.
+    pub quad_mask: Option<u32>,
 }
 
 impl Default for LowerSwitches {
@@ -119,6 +128,7 @@ impl Default for LowerSwitches {
             first_thread_setup: true,
             start_masks: true,
             section_joins: true,
+            quad_mask: None,
         }
     }
 }

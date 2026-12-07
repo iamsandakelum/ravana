@@ -670,7 +670,7 @@ fn bind_part(
                 &mut list,
                 (&state, heaps),
                 pipeline,
-                (Call::Dispatch, false, 0, 0),
+                (Call::Dispatch, false, 0, 0, crate::draw::quad_mask::WHOLE),
             );
             spent += began.elapsed();
             assert!(bound, "call {call} of frame {frame} was not bound");
