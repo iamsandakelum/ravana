@@ -170,6 +170,7 @@ fn refuses_halves_of_other_forms() {
             host: HostFacts::default(),
             switches: LowerSwitches::default(),
             modes: LowerModes::default(),
+            program: 0,
         })
         .unwrap_err();
         assert_eq!(refusal.reason, "a compressed export");
@@ -219,6 +220,7 @@ fn lowered_with(native: &native::Program, switches: LowerSwitches) -> LowerOutpu
         host: HostFacts::default(),
         switches,
         modes: LowerModes::default(),
+        program: 0,
     })
     .unwrap();
     assert_eq!(
