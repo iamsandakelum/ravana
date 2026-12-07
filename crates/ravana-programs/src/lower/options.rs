@@ -76,7 +76,7 @@ pub struct LowerSwitches {
     pub firstlane_own: bool,
     /// A first-lane read of a value alike in every lane, made of scalars,
     /// constants and loads from addresses made of them, does not make a
-    /// compute program take the console's lanes.
+    /// compute program take the console's lanes; on by default.
     pub firstlane_alike: bool,
     /// The tessellation pass stores its mesh records as X by one by one,
     /// for the card to run them as made.
@@ -113,7 +113,7 @@ impl Default for LowerSwitches {
             group_sync: GroupSync::DEFAULT,
             loop_atomics: true,
             firstlane_own: false,
-            firstlane_alike: false,
+            firstlane_alike: true,
             mesh_records: false,
             fold_groups: true,
             first_thread_setup: true,

@@ -7,9 +7,9 @@
 //! runs is refused with its block needed; a program whose halves nothing
 //! ties needs no wave size, and one whose LDS no meeting can order keeps
 //! waves of 64. A group of 8 by 6 threads, a host wave of 32 and one of
-//! 16, runs each of its console threads once; with the switch, a program
-//! whose only first-lane read reads a value made of scalars keeps its host
-//! lanes.
+//! 16, runs each of its console threads once; unless the switch is 0, a
+//! program whose only first-lane read reads a value made of scalars keeps
+//! its host lanes.
 
 use super::card::{
     Around, DESCRIPTOR, UAV_VIEW, descriptor, gpus, gpus_of_wave, lowered_for, ran, rows_ran,
@@ -844,11 +844,11 @@ fn alike_tile_words() -> Vec<u32> {
     .concat()
 }
 
-/// With the switch, a program in console waves of 64 lanes in a group of 8
-/// by 6 whose only read of other lanes is a first-lane read of a value
-/// made of a root constant keeps its host lanes: it needs no wave size and
-/// no counter, and each console thread of every group runs once, reading
-/// the value the constant makes. Without the switch it runs in halves.
+/// By default, a program in console waves of 64 lanes in a group of 8 by 6
+/// whose only read of other lanes is a first-lane read of a value made of a
+/// root constant keeps its host lanes: it needs no wave size and no
+/// counter, and each console thread of every group runs once, reading the
+/// value the constant makes. With the switch at 0 it runs in halves.
 #[test]
 fn first_lane_reads_of_values_made_of_scalars_keep_host_lanes() {
     let mut native = program(&alike_tile_words(), TILES[0] * TILES[1], 0);
@@ -856,11 +856,10 @@ fn first_lane_reads_of_values_made_of_scalars_keep_host_lanes() {
         rsrc2: (6 << 1) | (1 << 7) | (1 << 11),
         threads: TILES,
     });
-    let halves = validated_for(&native, host());
+    let off = lower_switches(|name| (name == "RAVANA_FIRSTLANE_ALIKE").then(|| String::from("0")));
+    let halves = validated_with(&native, host(), off);
     assert_eq!(halves.finished.wave_size, Some(32));
-    let switches =
-        lower_switches(|name| (name == "RAVANA_FIRSTLANE_ALIKE").then(|| String::from("1")));
-    let output = validated_with(&native, host(), switches);
+    let output = validated_for(&native, host());
     assert_eq!(output.finished.wave_size, None);
     let threads = TILES[0] * TILES[1];
     let start = vec![0; 4 * (threads * TILE_GROUPS) as usize];
