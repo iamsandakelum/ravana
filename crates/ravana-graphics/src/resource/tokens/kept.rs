@@ -9,6 +9,7 @@
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::Arc;
 
+use super::super::pool::Spot;
 use super::detile::Levels;
 use super::record::{Hashes, Name};
 use super::{Count, Counts, Premise};
@@ -289,5 +290,67 @@ impl Store {
     /// The textures kept and their bytes.
     pub(super) fn kept(&self) -> (usize, u64) {
         (self.kept.len(), self.kept_bytes)
+    }
+
+    /// The kept textures lying in `spots`, blocks leaving the card, leave
+    /// the store, their bytes going as of the submissions started and frame
+    /// `at`, counted: how many, and their bytes.
+    pub(super) fn drop_in(
+        &mut self,
+        spots: &[Spot],
+        (started, frame): (u64, u64),
+        counts: &Counts,
+    ) -> (u64, u64) {
+        let lying: Vec<u64> = self
+            .kept
+            .iter()
+            .filter(|(_, name)| {
+                self.by_name.get(name).is_some_and(|stored| {
+                    stored
+                        .levels
+                        .made()
+                        .and_then(|texture| texture.spot())
+                        .is_some_and(|spot| spots.contains(&spot))
+                })
+            })
+            .map(|(&since, _)| since)
+            .collect();
+        let mut dropped = (0, 0);
+        for since in lying {
+            let Some(name) = self.kept.remove(&since) else {
+                continue;
+            };
+            let Some(stored) = self.by_name.remove(&name) else {
+                continue;
+            };
+            self.kept_bytes = self.kept_bytes.saturating_sub(stored.bytes);
+            self.going.push_back(Going {
+                started,
+                frame,
+                bytes: stored.bytes,
+            });
+            dropped.0 += 1;
+            dropped.1 += stored.bytes;
+        }
+        counts.add(Count::KeptLeft, dropped.0);
+        counts.add(Count::KeptLeftBytes, dropped.1);
+        dropped
+    }
+
+    /// The users of the store's texture of `name`, 0 for none.
+    pub(super) fn users(&self, name: Name) -> u32 {
+        self.by_name.get(&name).map_or(0, |stored| stored.users)
+    }
+
+    /// The store's texture of `name` is `new` from now on where it was
+    /// `old`, moved out of a block leaving the card.
+    pub(super) fn moved(&mut self, name: Name, old: &Arc<Levels>, new: &Arc<Levels>) {
+        if let Some(stored) = self
+            .by_name
+            .get_mut(&name)
+            .filter(|stored| Arc::ptr_eq(&stored.levels, old))
+        {
+            stored.levels = Arc::clone(new);
+        }
     }
 }

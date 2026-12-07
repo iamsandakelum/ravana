@@ -3,8 +3,10 @@
 //! out an even 0.5, the keeper's sample and the resolve's lift give dark
 //! texels 0.8 of it, leave lit ones, drop the probes' magenta and hold
 //! stale brightness under four times the estimate; the haze is held under
-//! 1.5 times the light around; and reflection rays that found nothing take
-//! the estimate in place of the sky.
+//! 1.5 times the light around; reflection rays that found nothing take
+//! the estimate in place of the sky; and thin bars before a bright sky or a
+//! far wall at the far clamp take no light of either, while an open wall
+//! still takes its estimate.
 
 use std::mem::ManuallyDrop;
 
@@ -36,7 +38,7 @@ use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter1, IDXGIFactory4,
 };
 
-use crate::draw::fill_light::passes::{self, Passes};
+use crate::draw::fill_light::passes::{self, GAME_LENS, Lens, Passes};
 use crate::draw::fill_light::{Amount, Program, Reflected, Settings, Targets, plan};
 use crate::host::Host;
 use crate::list::host::HostList;
@@ -52,6 +54,13 @@ const HALF: [u32; 2] = [64, 36];
 
 /// The depth of a wall 10 metres away, reversed about a near plane of 0.1.
 const WALL_DEPTH: f32 = 0.01;
+
+/// The camera the room's depths are made for: a near plane of 0.1 metres
+/// and a tangent of half the vertical field of view of 0.45.
+const ROOM_LENS: Lens = Lens {
+    near: 0.1,
+    half_height: 0.45,
+};
 
 /// The light every surface of the room sends out.
 const ROOM: f32 = 0.5;
@@ -352,6 +361,18 @@ fn copy_out(
     (size, depth): ([u32; 2], u32),
     back: &Buffer,
 ) {
+    copy_out_pitched(list, (texture, format), (size, depth), (back, ROW_PITCH));
+}
+
+/// Records on `list` a copy of `texture`, of `format`, `size` texels and
+/// `depth` slices, into the read-back buffer `back` with rows `pitch`
+/// bytes apart.
+fn copy_out_pitched(
+    list: &ID3D12GraphicsCommandList,
+    (texture, format): (&ID3D12Resource, DXGI_FORMAT),
+    (size, depth): ([u32; 2], u32),
+    (back, pitch): (&Buffer, u32),
+) {
     let target = D3D12_TEXTURE_COPY_LOCATION {
         pResource: ManuallyDrop::new(Some(back.resource.clone())),
         Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
@@ -363,7 +384,7 @@ fn copy_out(
                     Width: size[0],
                     Height: size[1],
                     Depth: depth,
-                    RowPitch: ROW_PITCH,
+                    RowPitch: pitch,
                 },
             },
         },
@@ -382,7 +403,13 @@ fn copy_out(
 
 /// The word at `x`, `y` of slice `z` of `back`, `height` rows a slice.
 fn word_at(back: &Buffer, (x, y, z): (u32, u32, u32), height: u32) -> u32 {
-    let at = (z * height + y) * ROW_PITCH + x * 4;
+    word_at_pitched((back, ROW_PITCH), (x, y, z), height)
+}
+
+/// The word at `x`, `y` of slice `z` of `back`, whose rows lie `pitch`
+/// bytes apart, `height` rows a slice.
+fn word_at_pitched((back, pitch): (&Buffer, u32), (x, y, z): (u32, u32, u32), height: u32) -> u32 {
+    let at = (z * height + y) * pitch + x * 4;
     let place = std::ptr::with_exposed_provenance::<u32>(back.cpu + usize::try_from(at).unwrap());
     unsafe { place.read_volatile() }
 }
@@ -485,13 +512,26 @@ impl Room {
         targets: &Targets,
         settings: &Settings,
     ) {
-        let Ok((share, even)) = plan(program, settings, true) else {
-            return;
-        };
-        let constants = passes::constants((share, even), targets, settings);
-        let steps = passes::steps(program, targets, even > 0.0 || share <= 0.0);
-        passes::record(list, &self.passes, targets, &constants, &steps);
+        follow(list, &self.passes, (program, targets), settings, ROOM_LENS);
     }
+}
+
+/// Records on `list` the passes of `passes` after `program` over
+/// `targets`, the depth read by `lens`; none for a program nothing is
+/// asked of after.
+fn follow(
+    list: &ID3D12GraphicsCommandList,
+    passes: &Passes,
+    (program, targets): (Program, &Targets),
+    settings: &Settings,
+    lens: Lens,
+) {
+    let Ok((share, even)) = plan(program, settings, true) else {
+        return;
+    };
+    let constants = passes::constants((share, even), targets, settings, lens);
+    let steps = passes::steps(program, targets, even > 0.0 || share <= 0.0);
+    passes::record(list, passes, targets, &constants, &steps);
 }
 
 /// Closes `list` and runs it on `host`, waiting for it.
@@ -879,5 +919,289 @@ fn fills_reflections() {
             let now = packed_light(word_at(&back, (x, y, 0), HALF[1]));
             assert!(near(now, ROOM, PACKED_MARGIN), "{x},{y}: {now:?}");
         }
+    }
+}
+
+/// A picture of the size a grid point lies every 6 texels across, as one
+/// every 9.2 does at 1472 by 832, so a bar 1 to 3 texels wide holds none.
+const WIDE: [u32; 2] = [960, 540];
+
+/// Half of [`WIDE`], the emitted light's and the reflections' size.
+const WIDE_HALF: [u32; 2] = [480, 270];
+
+/// The bars before the sky and the far wall, each its first column and
+/// its width: one, two and three texels, none on a column of the grid's
+/// points.
+const BARS: [(u32, u32); 3] = [(616, 1), (700, 2), (814, 3)];
+
+/// `value`, a texel count, as an index into a rectangle.
+fn edge(value: u32) -> i32 {
+    i32::try_from(value).unwrap()
+}
+
+/// The depth stored for a surface `away` metres off with `lens`.
+fn stored(lens: Lens, away: f32) -> f32 {
+    lens.near / away
+}
+
+/// The sky edge's images on one host: the depth, the light surfaces send
+/// out, the resolve's light and the reflections.
+struct SkyEdge {
+    /// The depth, [`WIDE`].
+    depth: ID3D12Resource,
+    /// The light surfaces send out, [`WIDE_HALF`].
+    emitted: ID3D12Resource,
+    /// The resolve's light, [`WIDE`].
+    light: ID3D12Resource,
+    /// The reflections, [`WIDE_HALF`].
+    reflections: ID3D12Resource,
+}
+
+/// What the passes left at the sky edge, read back: the resolve's light
+/// and the reflections, each with its rows' pitch.
+struct SkyEdgeRead {
+    /// The resolve's light.
+    light: (Buffer, u32),
+    /// The reflections.
+    reflections: (Buffer, u32),
+}
+
+impl SkyEdgeRead {
+    /// The resolve's word at `x`, `y`.
+    fn word(&self, x: u32, y: u32) -> u32 {
+        word_at_pitched((&self.light.0, self.light.1), (x, y, 0), WIDE[1])
+    }
+
+    /// The reflections' light at `x`, `y`.
+    fn mirrored(&self, x: u32, y: u32) -> [f32; 3] {
+        let (back, pitch) = &self.reflections;
+        packed_light(word_at_pitched((back, *pitch), (x, y, 0), WIDE_HALF[1]))
+    }
+}
+
+impl SkyEdge {
+    /// The images on `host`, with their views among `views`.
+    fn new(host: &Host, views: &Views) -> Self {
+        let device = host.device();
+        let edge = Self {
+            depth: texture(host, DXGI_FORMAT_R32_FLOAT, WIDE, 1),
+            emitted: texture(host, DXGI_FORMAT_R11G11B10_FLOAT, WIDE_HALF, 1),
+            light: texture(host, DXGI_FORMAT_R32_UINT, WIDE, 1),
+            reflections: texture(host, DXGI_FORMAT_R11G11B10_FLOAT, WIDE_HALF, 1),
+        };
+        views.unordered(device, &edge.depth, DEPTH_WRITE);
+        views.shader(device, &edge.depth, DEPTH_READ);
+        views.unordered(device, &edge.emitted, EMITTED);
+        views.unordered(device, &edge.light, IMAGE);
+        views.unordered(device, &edge.reflections, IMAGE + 1);
+        edge
+    }
+
+    /// Records on `list` the scene with the depth made for `lens`: the
+    /// open wall 10 metres away over the left half; over the right half
+    /// the sky above and a wall 2 km away, past the far clamp, below; the
+    /// bars 30 metres away from top to bottom; the left half sending out
+    /// 0.5 and the right a bright 8; the resolve's light black and the
+    /// reflections the sky's 20; the depth then made readable.
+    fn draw(&self, list: &ID3D12GraphicsCommandList, views: &Views, lens: Lens) {
+        let [width, height] = WIDE;
+        let heaps = [Some(views.seen.clone())];
+        unsafe { list.SetDescriptorHeaps(&heaps) };
+        let sky_rect = RECT {
+            left: edge(width / 2),
+            top: 0,
+            right: edge(width),
+            bottom: edge(height / 2),
+        };
+        let far_rect = RECT {
+            top: edge(height / 2),
+            bottom: edge(height),
+            ..sky_rect
+        };
+        let depth = (&self.depth, DEPTH_WRITE);
+        views.clear_float(list, depth, stored(lens, 10.0));
+        unsafe { list.ResourceBarrier(&[written()]) };
+        views.clear_float_in(list, depth, 0.0, Some(sky_rect));
+        views.clear_float_in(list, depth, stored(lens, 2000.0), Some(far_rect));
+        unsafe { list.ResourceBarrier(&[written()]) };
+        for (left, across) in BARS {
+            let bar = RECT {
+                left: edge(left),
+                top: 0,
+                right: edge(left + across),
+                bottom: edge(height),
+            };
+            views.clear_float_in(list, depth, stored(lens, 30.0), Some(bar));
+        }
+        views.clear_float(list, (&self.emitted, EMITTED), ROOM);
+        unsafe { list.ResourceBarrier(&[written()]) };
+        let bright = RECT {
+            left: edge(WIDE_HALF[0] / 2),
+            top: 0,
+            right: edge(WIDE_HALF[0]),
+            bottom: edge(WIDE_HALF[1]),
+        };
+        views.clear_float_in(list, (&self.emitted, EMITTED), 8.0, Some(bright));
+        views.clear(list, (&self.light, IMAGE), [DARK; 4], None);
+        views.clear_float(list, (&self.reflections, IMAGE + 1), 20.0);
+        let barriers = [
+            written(),
+            moved(
+                &self.depth,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+            ),
+        ];
+        unsafe { list.ResourceBarrier(&barriers) };
+    }
+
+    /// Records on `list` the passes of `passes` with `settings` and `lens`
+    /// after the keeper, the diffuse resolve and the reflections, as a
+    /// frame has them.
+    fn follow(
+        list: &ID3D12GraphicsCommandList,
+        (passes, views): (&Passes, &Views),
+        settings: &Settings,
+        lens: Lens,
+    ) {
+        let kept = Targets {
+            image: views.gpu(EMITTED),
+            depth: views.gpu(NULL_VIEW),
+            size: WIDE_HALF,
+            layers: 1,
+            depth_size: WIDE_HALF,
+        };
+        follow(list, passes, (Program::Emitted, &kept), settings, lens);
+        let lifted = Targets {
+            image: views.gpu(IMAGE),
+            depth: views.gpu(DEPTH_READ),
+            size: WIDE,
+            layers: 1,
+            depth_size: WIDE,
+        };
+        follow(list, passes, (Program::Diffuse, &lifted), settings, lens);
+        let filled = Targets {
+            image: views.gpu(IMAGE + 1),
+            depth: views.gpu(DEPTH_READ),
+            size: WIDE_HALF,
+            layers: 1,
+            depth_size: WIDE,
+        };
+        follow(
+            list,
+            passes,
+            (Program::Reflections, &filled),
+            settings,
+            lens,
+        );
+    }
+
+    /// Records on `list` the copies out of the resolve's light and the
+    /// reflections, runs it on `host` and gives them back.
+    fn read(&self, host: &Host, list: &mut HostList) -> SkyEdgeRead {
+        let pc = list.list().clone();
+        let pitch = WIDE[0] * 4;
+        let half_pitch = (WIDE_HALF[0] * 4).next_multiple_of(256);
+        let back = factory::make(host, Kind::ReadBack, u64::from(pitch * WIDE[1])).unwrap();
+        let half_back =
+            factory::make(host, Kind::ReadBack, u64::from(half_pitch * WIDE_HALF[1])).unwrap();
+        let barriers = [&self.light, &self.reflections].map(|image| {
+            moved(
+                image,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+            )
+        });
+        unsafe { pc.ResourceBarrier(&barriers) };
+        let light = (&self.light, DXGI_FORMAT_R32_UINT);
+        copy_out_pitched(&pc, light, (WIDE, 1), (&back, pitch));
+        let reflections = (&self.reflections, DXGI_FORMAT_R11G11B10_FLOAT);
+        copy_out_pitched(&pc, reflections, (WIDE_HALF, 1), (&half_back, half_pitch));
+        ran(host, list);
+        SkyEdgeRead {
+            light: (back, pitch),
+            reflections: (half_back, half_pitch),
+        }
+    }
+}
+
+/// The black the resolve leaves at the sky edge, as R9G9B9E5.
+const DARK: u32 = 0;
+
+/// Spec 09 3.19's lift and reflections at a sky edge, with the game's own
+/// camera: over a picture of [`WIDE`] whose left half is an open wall 10
+/// metres away sending out 0.5 and whose right half is the sky above and a
+/// wall past the far clamp below, both sending out a bright 8, three dark
+/// bars 30 metres away, one, two and three texels wide, stand from top to
+/// bottom. The resolve left black everywhere: the bars stay black, over
+/// the sky and over the far wall alike, and the sky's texels too, while the
+/// open wall is lifted to its estimate; and half-size reflections of the
+/// sky, 20, are left on the sky alone, the bars' taking no sky and the open
+/// wall's the estimate.
+#[test]
+fn thin_bars_before_the_sky_take_none_of_its_light() {
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let [width, height] = WIDE;
+    let mirrors = Reflected {
+        share: 1.0,
+        sky: 0.0,
+    };
+    let settings = settings(0.8, Some(mirrors));
+    for host in hosts() {
+        let passes = Passes::new(&host).unwrap();
+        let views = Views::new(host.device());
+        let scene = SkyEdge::new(&host, &views);
+        let mut list = HostList::make(&host).unwrap();
+        let pc = list.list().clone();
+        scene.draw(&pc, &views, GAME_LENS);
+        SkyEdge::follow(&pc, (&passes, &views), &settings, GAME_LENS);
+        let read = scene.read(&host, &mut list);
+        let rows = [
+            height / 8,
+            height / 4,
+            height / 2 - 2,
+            height / 2 + 2,
+            height * 3 / 4,
+            height - 8,
+        ];
+        for (left, across) in BARS {
+            for x in left..left + across {
+                for y in rows {
+                    let word = read.word(x, y);
+                    assert_eq!(word, DARK, "bar at {x},{y}: {:?}", light_of(word));
+                }
+            }
+        }
+        for (x, y) in [
+            (width * 5 / 8, height / 4),
+            (width * 7 / 8, height / 8),
+            (width - 1, 0),
+        ] {
+            let word = read.word(x, y);
+            assert_eq!(word, DARK, "sky at {x},{y}: {:?}", light_of(word));
+        }
+        let open = light_of(read.word(width / 4, height / 2));
+        assert!(
+            open.iter().all(|part| *part > 0.2 && *part < 8.0),
+            "the open wall: {open:?}"
+        );
+        for (left, across) in BARS {
+            for x in left / 2..(left + across).div_ceil(2) {
+                let now = read.mirrored(x, WIDE_HALF[1] / 4);
+                assert!(
+                    near(now, 0.0, PACKED_MARGIN),
+                    "the bar's reflection at {x}: {now:?}"
+                );
+            }
+        }
+        let sky = read.mirrored(WIDE_HALF[0] * 15 / 16, WIDE_HALF[1] / 8);
+        assert!(near(sky, 20.0, 0.5), "the sky's reflection: {sky:?}");
+        let wall = read.mirrored(WIDE_HALF[0] / 4, WIDE_HALF[1] / 2);
+        assert!(
+            wall.iter().all(|part| *part > 0.2 && *part < 8.0),
+            "the open wall's reflection: {wall:?}"
+        );
     }
 }

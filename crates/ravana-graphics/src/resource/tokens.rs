@@ -35,7 +35,7 @@ mod ops;
 mod record;
 mod views;
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
 
@@ -55,7 +55,10 @@ use buffers::{Buffer, Memory, cover};
 use detile::{Detile, Detiled, Read};
 use kept::Store;
 use ops::Queue;
-use record::Record;
+use record::{Name, Record};
+
+use super::pool::Spot;
+use crate::host::Host;
 
 /// `RAVANA_KEPT_LEVELS`: `0` lets a token's texture go as soon as nothing
 /// shows it; else complete textures are kept while the card has room.
@@ -230,10 +233,20 @@ pub enum Count {
     PagesReset,
     /// Bytes of loaded textures' memory outside the arena, kept.
     PagesOutside,
+    /// Textures tokens show moved out of blocks leaving the card.
+    Moved,
+    /// Their bytes.
+    MovedBytes,
+    /// Textures to move that found no room in the blocks that stay.
+    MoveRefused,
+    /// Kept textures dropped as their blocks leave the card.
+    KeptLeft,
+    /// Their bytes.
+    KeptLeftBytes,
 }
 
 /// How many counts there are.
-const COUNTS: usize = Count::PagesOutside as usize + 1;
+const COUNTS: usize = Count::KeptLeftBytes as usize + 1;
 
 /// What the design takes from the title and could be wrong, counted and
 /// said once each.
@@ -1113,6 +1126,88 @@ impl Layer {
                 None
             }
         }
+    }
+
+    /// Moves the textures tokens show out of the card's blocks leaving,
+    /// `spots`, on `host`, `most` of them at most, and drops the kept
+    /// textures lying there: a texture moved is made again of its shape in
+    /// the free space of the blocks that stay, no block made for it, every
+    /// piece it holds copied into it on the card ahead of the submission
+    /// that follows, and each token showing it shows the new one once
+    /// those copies have run, its slots made again as a change's are; the
+    /// store's entry of its name follows it. A loaded token's texture
+    /// stays, as does one the store holds for a change not complete yet.
+    /// Counted; the textures moved, with their bytes.
+    pub fn leave(&self, host: &Host, spots: &[Spot], most: usize) -> (u64, u64) {
+        if spots.is_empty() {
+            return (0, 0);
+        }
+        let started = crate::host::signalled();
+        let frame = crate::queue::presents();
+        let mut state = self.state();
+        let State { slots, store, .. } = &mut *state;
+        store.drop_in(spots, (started, frame), &self.counts);
+        let mut groups: Vec<(Arc<Levels>, Option<Name>, Vec<u64>)> = Vec::new();
+        let mut found: HashMap<usize, usize> = HashMap::new();
+        for (index, slot) in slots.iter().enumerate() {
+            let Some(record) = slot
+                .record
+                .as_ref()
+                .filter(|record| record.loaded.is_none())
+            else {
+                continue;
+            };
+            let Some(shown) = record.shown.as_ref() else {
+                continue;
+            };
+            let leaving = shown
+                .levels
+                .made()
+                .and_then(|texture| texture.spot())
+                .is_some_and(|spot| spots.contains(&spot));
+            let Some(index) = u32::try_from(index).ok().filter(|_| leaving) else {
+                continue;
+            };
+            let token = token_of(index, slot.generation);
+            let key = Arc::as_ptr(&shown.levels).addr();
+            if let Some(&at) = found.get(&key) {
+                groups[at].2.push(token);
+            } else if groups.len() < most {
+                found.insert(key, groups.len());
+                groups.push((Arc::clone(&shown.levels), record.shown_name, vec![token]));
+            }
+        }
+        let reach = self.reach(store);
+        let mut moved = (0_u64, 0_u64);
+        for (old, name, tokens) in groups {
+            let shown_by = u32::try_from(tokens.len()).unwrap_or(u32::MAX);
+            if name.is_some_and(|name| reach.store.users(name) != shown_by) {
+                continue;
+            }
+            let levels = Levels::new(Arc::clone(old.shape()));
+            if super::copies::in_holes(|| levels.texture(host).is_none()) {
+                self.counts.add(Count::MoveRefused, 1);
+                continue;
+            }
+            let mut ops = vec![Op::Copy {
+                from: Arc::clone(&old),
+                into: Arc::clone(&levels),
+                pairs: change::every_piece(old.shape()),
+            }];
+            for token in tokens {
+                if let Ok(record) = record_in(slots, token) {
+                    change::show_moved(token, record, &reach, &levels, std::mem::take(&mut ops));
+                }
+            }
+            if let Some(name) = name {
+                reach.store.moved(name, &old, &levels);
+            }
+            moved.0 += 1;
+            moved.1 += levels.bytes().unwrap_or(0);
+        }
+        reach.counts.add(Count::Moved, moved.0);
+        reach.counts.add(Count::MovedBytes, moved.1);
+        moved
     }
 
     /// Trims the store against `figures`, at most once in frame `frame`.

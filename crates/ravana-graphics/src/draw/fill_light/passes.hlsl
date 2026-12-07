@@ -5,26 +5,34 @@
 //
 // The tiles, 64 by 36 over the picture: from 0 the light each sends out,
 // at TILE_COUNT the slow mean of all of them, from PLACES the point each
-// tile's centre shows with its squared distance, and from OWN_BASE, 25 to
-// a tile, how much of the light at each place the sampling reads was the
-// game's own, with whether the lift wrote it.
+// tile's centre shows with its squared distance, negative where the centre
+// shows the sky, from OWN_BASE, 25 to a tile, how much of the light at each
+// place the sampling reads was the game's own, with whether the lift wrote
+// it, and at SURFACES_MEAN the slow mean of the tiles that show surfaces.
 //
 // The grid, 160 by 90 points: three float4 a point, red, green and blue,
 // each the light around the point by direction less its mean's part, then
 // the mean.
 //
 // Depth is reversed and infinite: a point's distance is the near plane
-// over its depth, no further than FAR_AWAY metres.
+// over its depth, no further than FAR_AWAY metres; the sky, where nothing
+// was drawn, keeps a depth of 0. The sky lends no light to a surface
+// beside it on screen: no texel of it is lifted, no point of the grid on it
+// is read for a surface, and a tile of it lights a point no more than it
+// lights the eye, whatever the point's distance.
 
 #define TILES_X 64
 #define TILES_Y 36
 #define TILE_COUNT (TILES_X * TILES_Y)
 #define PLACES (TILE_COUNT + 1)
 #define OWN_BASE (2 * TILE_COUNT + 1)
+#define SURFACES_MEAN (OWN_BASE + 25 * TILE_COUNT)
 #define GRID_X 160
 #define GRID_Y 90
 #define FAR_AWAY 1000.0
 #define CREASE_POINTS 12
+#define SAME_SURFACE_METRES 3.0
+#define SAME_SURFACE_SHARE 0.05
 
 #define SIGNATURE "RootConstants(num32BitConstants = 13, b0), UAV(u1), UAV(u2), DescriptorTable(UAV(u0, flags = DESCRIPTORS_VOLATILE | DATA_VOLATILE)), DescriptorTable(SRV(t0, flags = DESCRIPTORS_VOLATILE | DATA_VOLATILE))"
 
@@ -50,35 +58,95 @@ RWStructuredBuffer<float4> grid : register(u2);
 
 static const float3 LUMINANCE = float3(0.2126, 0.7152, 0.0722);
 
-// The point a depth texel shows, in metres from the eye, x right, y up and
-// z away; the depth is read at the nearest texel inside the picture.
-float3 view_point(int2 texel)
+// The depth stored at `texel`, read at the nearest texel inside the
+// picture.
+float stored_at(int2 texel)
+{
+    int2 inside = clamp(texel, int2(0, 0), int2(depth_size) - 1);
+    return depth.Load(int3(inside, 0));
+}
+
+// Whether `stored` is the sky's depth: nothing drawn, 0, or no number.
+bool on_sky(float stored)
+{
+    return !(stored > 0.0);
+}
+
+// The point `away` metres off along the ray through `texel`, x right, y up
+// and z away.
+float3 point_at(int2 texel, float away)
 {
     float2 picture = float2(depth_size);
-    int2 inside = clamp(texel, int2(0, 0), int2(depth_size) - 1);
-    float stored = depth.Load(int3(inside, 0));
-    float away = min(near_plane / max(stored, 1e-7), FAR_AWAY);
     float2 across = (float2(texel) + 0.5) / picture * 2.0 - 1.0;
     return float3(across.x * half_height * picture.x / picture.y * away, -across.y * half_height * away, away);
 }
 
-// The normal of the surface a texel shows at `centre`, from the neighbour
-// nearer in depth on each axis, turned towards the eye.
+// The point a depth texel shows, in metres from the eye; the sky's at
+// FAR_AWAY.
+float3 view_point(int2 texel)
+{
+    return point_at(texel, min(near_plane / max(stored_at(texel), 1e-7), FAR_AWAY));
+}
+
+// The most two points may lie apart in depth, or off one surface, and
+// still count as on it: SAME_SURFACE_METRES, or SAME_SURFACE_SHARE of
+// `away` where that is more.
+float allowed_at(float away)
+{
+    return max(SAME_SURFACE_METRES, SAME_SURFACE_SHARE * away);
+}
+
+// Whether the neighbour at `texel` shows the surface at `centre`: not the
+// sky, and no further from it in depth than allowed.
+bool beside(int2 texel, float3 neighbour, float3 centre)
+{
+    return !on_sky(stored_at(texel)) && abs(neighbour.z - centre.z) <= allowed_at(centre.z);
+}
+
+// The surface's step along `step` at `centre`, which `texel` shows: to the
+// neighbour on that axis nearer in depth, one on the sky or across an edge
+// in depth left out, and across the picture at the centre's own distance
+// where both are, so a part a texel or two wide before the sky or a far
+// wall faces the eye.
+float3 along(int2 texel, int2 step, float3 centre)
+{
+    float3 before = view_point(texel - step);
+    float3 after = view_point(texel + step);
+    bool before_on = beside(texel - step, before, centre);
+    bool after_on = beside(texel + step, after, centre);
+    float3 stepped = point_at(texel + step, centre.z) - centre;
+    if (before_on && after_on)
+    {
+        stepped = abs(before.z - centre.z) < abs(after.z - centre.z) ? centre - before : after - centre;
+    }
+    else if (before_on)
+    {
+        stepped = centre - before;
+    }
+    else if (after_on)
+    {
+        stepped = after - centre;
+    }
+    return stepped;
+}
+
+// The normal of the surface a texel shows at `centre`, from its steps
+// along both axes, turned towards the eye.
 float3 facing_normal(int2 texel, float3 centre)
 {
-    float3 left = view_point(texel + int2(-1, 0));
-    float3 right = view_point(texel + int2(1, 0));
-    float3 above = view_point(texel + int2(0, -1));
-    float3 below = view_point(texel + int2(0, 1));
-    float3 along_x = abs(left.z - centre.z) < abs(right.z - centre.z) ? centre - left : right - centre;
-    float3 along_y = abs(above.z - centre.z) < abs(below.z - centre.z) ? centre - above : below - centre;
+    float3 along_x = along(texel, int2(1, 0), centre);
+    float3 along_y = along(texel, int2(0, 1), centre);
     float3 normal = normalize(cross(along_y, along_x) + float3(0, 0, -1e-9));
     return dot(normal, centre) > 0.0 ? -normal : normal;
 }
 
-// The grid's four points around `at`, in grid units: their float4 summed,
-// each weighted by how near it lies and by how close its depth comes to
-// `away`, with the weights' sum.
+// The grid's four points around `at`, in grid units, that show the
+// surface at `centre` facing `normal`: their float4 summed, each weighted
+// by how near it lies and by how little its point stands off that surface,
+// with the weights' sum. A point on the sky counts for nothing, nor one
+// standing off the surface by SAME_SURFACE_METRES or SAME_SURFACE_SHARE of
+// the distance, the more of the two: so a thin part before the sky or a
+// far wall takes none of their light, its sum's weight 0.
 struct Around
 {
     float4 red;
@@ -87,19 +155,26 @@ struct Around
     float weight;
 };
 
-Around around(float2 at, float away)
+Around around(float2 at, float3 centre, float3 normal)
 {
     Around sum = (Around)0;
     int2 corner = int2(floor(at));
     float2 part = at - float2(corner);
     float2 picture = float2(depth_size);
+    float allowed = allowed_at(centre.z);
     for (int k = 0; k < 4; k++)
     {
         int2 offset = int2(k & 1, k >> 1);
         int2 node = clamp(corner + offset, int2(0, 0), int2(GRID_X, GRID_Y) - 1);
-        float there = view_point(int2((float2(node) + 0.5) * picture / float2(GRID_X, GRID_Y))).z;
+        int2 shown = int2((float2(node) + 0.5) * picture / float2(GRID_X, GRID_Y));
+        if (on_sky(stored_at(shown)))
+        {
+            continue;
+        }
+        float off = abs(dot(view_point(shown) - centre, normal));
+        float same = saturate(1.0 - off / allowed);
         float2 closeness = float2(offset.x == 1 ? part.x : 1 - part.x, offset.y == 1 ? part.y : 1 - part.y);
-        float weight = (closeness.x * closeness.y + 1e-3) / (0.02 + abs(there - away) / away);
+        float weight = (closeness.x * closeness.y + 1e-3) * same * same;
         uint first = (node.y * GRID_X + node.x) * 3;
         sum.red += weight * grid[first];
         sum.green += weight * grid[first + 1];
@@ -111,13 +186,14 @@ Around around(float2 at, float away)
 
 // The light `sum` holds towards `direction`: its mean and `lean` times its
 // first moment along the direction, held between `least` and `most` times
-// the mean, then a fifth of the way to the slow mean of the tiles.
+// the mean, then a fifth of the way to the slow mean of the tiles that show
+// surfaces.
 float3 towards(Around sum, float3 direction, float lean, float least, float most)
 {
     float3 mean = float3(sum.red.w, sum.green.w, sum.blue.w) / sum.weight;
     float3 moment = float3(dot(sum.red.xyz, direction), dot(sum.green.xyz, direction), dot(sum.blue.xyz, direction));
     float3 light = clamp(mean + lean * moment / sum.weight, least * mean, most * mean);
-    return lerp(light, tiles[TILE_COUNT].rgb, 0.2);
+    return lerp(light, tiles[SURFACES_MEAN].rgb, 0.2);
 }
 
 #ifdef SAMPLE_PASS
@@ -152,43 +228,67 @@ void sample_tiles(uint3 tile : SV_DispatchThreadID)
 #endif
 
 #ifdef SETTLE_PASS
-// One thread: the mean of every tile, which the slow mean follows by
-// `settle_rate` a frame, or takes whole the first time.
+// One thread: the mean of every tile, and that of the tiles whose centres
+// showed surfaces when last found, each followed by its slow mean by
+// `settle_rate` a frame, or taken whole the first time; the surfaces' slow
+// mean is kept while no tile shows a surface.
 [RootSignature(SIGNATURE)]
 [numthreads(1, 1, 1)]
 void settle_mean()
 {
     float3 total = 0;
+    float3 surfaces = 0;
+    float count = 0;
     for (uint index = 0; index < TILE_COUNT; index++)
     {
-        total += tiles[index].rgb;
+        float3 sent = tiles[index].rgb;
+        total += sent;
+        if (tiles[PLACES + index].w >= 0.0)
+        {
+            surfaces += sent;
+            count += 1.0;
+        }
     }
     float4 kept = tiles[TILE_COUNT];
     float3 now = total / TILE_COUNT;
     tiles[TILE_COUNT] = float4(kept.a > 0.0 ? lerp(kept.rgb, now, settle_rate) : now, 1.0);
+    if (count > 0.0)
+    {
+        float4 kept_surfaces = tiles[SURFACES_MEAN];
+        float3 now_surfaces = surfaces / count;
+        tiles[SURFACES_MEAN] = float4(kept_surfaces.a > 0.0 ? lerp(kept_surfaces.rgb, now_surfaces, settle_rate) : now_surfaces, 1.0);
+    }
 }
 #endif
 
 #ifdef LOCATE_PASS
-// One thread a tile: the point its centre shows.
+// One thread a tile: the point its centre shows, with its squared
+// distance, made negative where the centre shows the sky.
 [RootSignature(SIGNATURE)]
 [numthreads(8, 4, 1)]
 void locate_tiles(uint3 tile : SV_DispatchThreadID)
 {
-    float3 shown = view_point(int2((float2(tile.xy) + 0.5) * float2(depth_size) / float2(TILES_X, TILES_Y)));
-    tiles[PLACES + tile.y * TILES_X + tile.x] = float4(shown, shown.z * shown.z);
+    int2 centre = int2((float2(tile.xy) + 0.5) * float2(depth_size) / float2(TILES_X, TILES_Y));
+    float3 shown = view_point(centre);
+    float squared = shown.z * shown.z;
+    tiles[PLACES + tile.y * TILES_X + tile.x] = float4(shown, on_sky(stored_at(centre)) ? -squared : squared);
 }
 #endif
 
 #ifdef SPREAD_PASS
 // One thread a grid point: every tile's light, weighted by its squared
 // distance from the eye over its squared distance from the point,
-// softened by a reach that grows with depth.
+// softened by a reach that grows with depth. A tile of the sky lights a
+// point on a surface from its direction, no more than it lights the eye:
+// near the far clamp the sky's tiles and a far surface's points would
+// otherwise lie side by side.
 [RootSignature(SIGNATURE)]
 [numthreads(8, 2, 1)]
 void spread_grid(uint3 node : SV_DispatchThreadID)
 {
-    float3 here = view_point(int2((float2(node.xy) + 0.5) * float2(depth_size) / float2(GRID_X, GRID_Y)));
+    int2 shown = int2((float2(node.xy) + 0.5) * float2(depth_size) / float2(GRID_X, GRID_Y));
+    float3 here = view_point(shown);
+    bool here_sky = on_sky(stored_at(shown));
     float soft = 0.25 + 0.0025 * here.z * here.z;
     float weights = 0;
     float3 heading = 0, light = 0, red = 0, green = 0, blue = 0;
@@ -198,8 +298,13 @@ void spread_grid(uint3 node : SV_DispatchThreadID)
         float3 sent = tiles[index].rgb;
         float3 apart = tile.xyz - here;
         float squared = dot(apart, apart);
-        float weight = tile.w / (squared + soft);
+        float weight = abs(tile.w) / (squared + soft);
         float3 toward = apart / sqrt(squared + 0.25 * soft);
+        if (tile.w < 0.0 && !here_sky)
+        {
+            weight = min(weight, 1.0);
+            toward = normalize(tile.xyz + float3(0, 0, 1e-6));
+        }
         weights += weight;
         heading += weight * toward;
         light += weight * sent;
@@ -254,7 +359,11 @@ RWTexture2D<float3> reflections : register(u0);
 // One thread a texel of the reflections, half the picture's size: `share`
 // of the light around taken along the reflected direction, as the lift
 // takes it along the normal, and of the sky's light the program left,
-// made no brighter than that, `even_level` kept. The sky reflects nothing.
+// made no brighter than that, `even_level` kept. The texel stands for the
+// nearest surface among the depth's texels it covers, up to three each
+// way; where they all show the sky it is left, as the sky reflects
+// nothing, and where no point of the grid shows its surface it gets no
+// light of others.
 [RootSignature(SIGNATURE)]
 [numthreads(8, 8, 1)]
 void fill_reflections(uint3 texel : SV_DispatchThreadID)
@@ -266,17 +375,34 @@ void fill_reflections(uint3 texel : SV_DispatchThreadID)
         return;
     }
     float2 picture = float2(depth_size);
-    int2 at = int2((float2(texel.xy) + 0.5) * picture / float2(size));
-    float3 centre = view_point(at);
-    if (centre.z >= FAR_AWAY - 1.0)
+    float2 scale = picture / float2(size);
+    int2 first = int2(float2(texel.xy) * scale);
+    int2 last = max(int2(ceil((float2(texel.xy) + 1.0) * scale)) - 1, first);
+    int2 at = int2(-1, -1);
+    float nearest = 0.0;
+    for (int y = 0; y < 3; y++)
+    {
+        for (int x = 0; x < 3; x++)
+        {
+            int2 covered = min(first + int2(x, y), last);
+            float stored = stored_at(covered);
+            if (!on_sky(stored) && stored > nearest)
+            {
+                nearest = stored;
+                at = covered;
+            }
+        }
+    }
+    if (at.x < 0)
     {
         return;
     }
+    float3 centre = view_point(at);
     float3 normal = facing_normal(at, centre);
     float3 eye = normalize(centre);
     float3 mirrored = eye - 2.0 * dot(eye, normal) * normal;
-    Around sum = around((float2(at) + 0.5) / picture * float2(GRID_X, GRID_Y) - 0.5, centre.z);
-    float3 found = towards(sum, mirrored, 2.0, 0.1, 3.0) * share;
+    Around sum = around((float2(at) + 0.5) / picture * float2(GRID_X, GRID_Y) - 0.5, centre, normal);
+    float3 found = sum.weight > 0.0 ? towards(sum, mirrored, 2.0, 0.1, 3.0) * share : 0.0;
     found = any(isnan(found)) || any(isinf(found)) ? 0.0 : max(found, 0.0);
     float3 sky = reflections[texel.xy];
     sky = any(isnan(sky)) || any(isinf(sky)) ? 0.0 : max(sky, 0.0);
@@ -312,10 +438,10 @@ uint encode_shared(float3 light)
 }
 
 // How open the surface at `texel` is: 1, less for each of twelve points
-// spread over a disc of `crease_reach` metres around it, turned by `noise`,
-// that stands out above its plane; 1 where the disc covers under one and a
-// half texels, past 400 metres or with no strength.
-float openness(int2 texel, float3 centre, float3 normal, float noise)
+// spread over a disc of `crease_reach` metres around it, the same spiral
+// at every texel, that stands out above its plane; 1 where the disc covers
+// under one and a half texels, past 400 metres or with no strength.
+float openness(int2 texel, float3 centre, float3 normal)
 {
     float reach = min(crease_reach * float(depth_size.y) / (2.0 * half_height * centre.z), 128.0);
     if (!(crease_strength > 0.0 && reach >= 1.5 && centre.z < 400.0))
@@ -325,7 +451,7 @@ float openness(int2 texel, float3 centre, float3 normal, float noise)
     float standing = 0.0;
     for (int i = 0; i < CREASE_POINTS; i++)
     {
-        float angle = i * 2.399963 + noise * 6.2831853;
+        float angle = i * 2.399963;
         float2 offset = float2(cos(angle), sin(angle)) * (sqrt((i + 0.5) / CREASE_POINTS) * reach);
         float3 apart = view_point(texel + int2(round(offset))) - centre;
         float squared = dot(apart, apart);
@@ -378,7 +504,12 @@ void mark_own(int2 texel, float3 left, float3 now)
 // so the sky's light stays outdoors and blocks of stale memory do not.
 // Either way `floor_level` of the same warm white, shaded in the same
 // creases, is added under it, so no place is left black; with no share
-// the floor alone lifts what the program left, and nothing is held.
+// the floor alone lifts what the program left, and nothing is held. A
+// texel of the sky is left as it is, and one no point of the grid shows the
+// surface of, a thin part or a far rim before the sky or a far wall, gets
+// no light of others and keeps what the program left, held by nothing.
+// The grid is read where the texel lies, with no noise that would move
+// with the scene's jitter from frame to frame.
 [RootSignature(SIGNATURE)]
 [numthreads(8, 8, 1)]
 void lift_diffuse(uint3 texel : SV_DispatchThreadID)
@@ -388,10 +519,13 @@ void lift_diffuse(uint3 texel : SV_DispatchThreadID)
         return;
     }
     int2 at = int2(texel.xy);
+    if (on_sky(stored_at(at)))
+    {
+        return;
+    }
     float3 centre = view_point(at);
     float3 normal = facing_normal(at, centre);
-    float noise = frac(52.9829189 * frac(dot(float2(at), float2(0.06711056, 0.00583715))));
-    float open = openness(at, centre, normal, noise);
+    float open = openness(at, centre, normal);
     float3 below = float3(1.0, 0.98, 0.94) * floor_level * open;
     if (even_level > 0.0)
     {
@@ -403,14 +537,17 @@ void lift_diffuse(uint3 texel : SV_DispatchThreadID)
     if (share > 0.0)
     {
         float2 picture = float2(depth_size);
-        Around sum = around((float2(at) + 0.5) / picture * float2(GRID_X, GRID_Y) - 0.5 + (noise - 0.5) * 0.5, centre.z);
-        found = towards(sum, normal, 1.2, 0.2, 2.5) * share * open;
-        if (any(isnan(found)) || any(isinf(found)) || any(found < 0.0))
+        Around sum = around((float2(at) + 0.5) / picture * float2(GRID_X, GRID_Y) - 0.5, centre, normal);
+        if (sum.weight > 0.0)
         {
-            found = 0.0;
+            found = towards(sum, normal, 1.2, 0.2, 2.5) * share * open;
+            if (any(isnan(found)) || any(isinf(found)) || any(found < 0.0))
+            {
+                found = 0.0;
+            }
+            float top = max(dot(found, LUMINANCE) * ceiling, 1e-6);
+            left *= min(1.0, top / max(dot(left, LUMINANCE), 1e-6));
         }
-        float top = max(dot(found, LUMINANCE) * ceiling, 1e-6);
-        left *= min(1.0, top / max(dot(left, LUMINANCE), 1e-6));
     }
     float3 now = max(left, found + below);
     diffuse[at] = encode_shared(now);

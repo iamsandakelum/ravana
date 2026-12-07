@@ -2,15 +2,20 @@
 //! group, the card's own memory, whose budget `RAVANA_VRAM_BUDGET_MB` caps
 //! (at 2048 MiB at the least) when set, and the non-local group, system
 //! memory the card reaches. A local budget that moved by 256 MiB or more
-//! since the last look is logged with both groups in full.
+//! since the last look is logged with both groups in full. Windows sets an
+//! event of Ravana's whenever the budget changes, so the room's sweep reads
+//! the new figures at once rather than at its next second.
 
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use ravana_core::switches::Number;
+use windows::Win32::Foundation::WAIT_OBJECT_0;
 use windows::Win32::Graphics::Dxgi::{
     DXGI_MEMORY_SEGMENT_GROUP, DXGI_MEMORY_SEGMENT_GROUP_LOCAL,
     DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, DXGI_QUERY_VIDEO_MEMORY_INFO, IDXGIAdapter3,
 };
+use windows::Win32::System::Threading::WaitForSingleObject;
 
 /// The most of the card's own memory used everywhere, in MiB.
 static CAP: Number = Number::new("RAVANA_VRAM_BUDGET_MB");
@@ -26,6 +31,38 @@ static LAST_BUDGET: AtomicU64 = AtomicU64::new(0);
 
 /// The use of the card's own memory at the last look.
 static LAST_USED: AtomicU64 = AtomicU64::new(0);
+
+/// The event Windows sets when the card's memory budget changes, with the
+/// cookie it was registered under; none where Windows took none.
+static CHANGES: OnceLock<Option<(crate::residency::Event, u32)>> = OnceLock::new();
+
+/// Budget changes Windows told since the start.
+static CHANGED: AtomicU64 = AtomicU64::new(0);
+
+/// Whether Windows told, since the last ask, that the budget of `adapter`'s
+/// memory changed: an event registered with the first adapter asked, then
+/// looked at without waiting, counted.
+pub fn budget_changed(adapter: &IDXGIAdapter3) -> bool {
+    let changes = CHANGES.get_or_init(|| {
+        let event = crate::residency::Event::new().ok()?;
+        let cookie =
+            unsafe { adapter.RegisterVideoMemoryBudgetChangeNotificationEvent(event.0) }.ok()?;
+        Some((event, cookie))
+    });
+    let Some((event, _)) = changes else {
+        return false;
+    };
+    let told = unsafe { WaitForSingleObject(event.0, 0) } == WAIT_OBJECT_0;
+    if told {
+        CHANGED.fetch_add(1, Ordering::Relaxed);
+    }
+    told
+}
+
+/// Budget changes Windows told since the start.
+pub fn budget_changes() -> u64 {
+    CHANGED.load(Ordering::Relaxed)
+}
 
 /// The card's memory, in bytes.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
