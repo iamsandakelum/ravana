@@ -17,6 +17,7 @@ use crate::emit::early_depth::{EARLY_DEPTH, EarlyDepth};
 use crate::emit::ladder::{Emitted, Ladder, Rung};
 use crate::emit::named::whole_mesh_records;
 use crate::emit::program::Finished;
+use crate::emit::quad_mask::give_position;
 use crate::emit::samplers::StaticSampler;
 use crate::emit::switches::LadderSwitches;
 use crate::front::FrontError;
@@ -244,12 +245,15 @@ fn lifted_run(
 
 /// The container `data` holds, its program, the program readied by the
 /// front end and its signatures; where `options` take mesh records whole,
-/// the tessellation pass stores them so.
+/// the tessellation pass stores them so, and where they ask for a pixel
+/// program's quad-mask form, its signature reads the position in the row
+/// they give where it reads none.
 ///
 /// # Errors
 ///
-/// Returns why the container cannot be read, the front end's error, or a
-/// signature the translation does not take.
+/// Returns why the container cannot be read, the front end's error, a
+/// signature the translation does not take, or a quad-mask form whose
+/// position row holds another input.
 fn readied<'a>(
     data: &'a [u8],
     options: &Options,
@@ -271,7 +275,12 @@ fn readied<'a>(
         whole_mesh_records(lift::key(data), &mut program);
     }
     let prepared = prepare(&program)?;
-    let signatures = signatures_of(&container, program.stage)?;
+    let mut signatures = signatures_of(&container, program.stage)?;
+    if let Some(row) = options.switches.quad_mask
+        && program.stage == Stage::Ps
+    {
+        give_position(&mut signatures, row).map_err(|reason| Refusal { offset: 0, reason })?;
+    }
     Ok((container, program, prepared, signatures))
 }
 
@@ -303,23 +312,28 @@ fn signatures_of(container: &Container<'_>, stage: Stage) -> Result<ConsoleSigna
 }
 
 /// One emission of `program`, readied as `prepared`, with `signatures`, in
-/// `modes`: the early test a pixel program is given decided, the lowering
-/// and its host program, the decision counted where the lowering
-/// succeeds, with the blocks where code needed every lane of a console
-/// wave and did not have them.
+/// `modes`: the early test a pixel program is given decided, never for a
+/// quad-mask form, the lowering and its host program, the decision counted
+/// where the lowering succeeds, with the blocks where code needed every
+/// lane of a console wave and did not have them.
 pub(super) fn emit(
     program: &native::Program,
     prepared: &Prepared,
     signatures: &ConsoleSignatures,
     (options, modes): (&Options, LowerModes),
 ) -> Emitted {
-    let early = EarlyDepth::of_program(program, &signatures.outputs, options.switches.early_depth);
+    let switches = options.switches;
+    let early = EarlyDepth::of_program(
+        program,
+        &signatures.outputs,
+        switches.early_depth && switches.quad_mask.is_none(),
+    );
     let lowered = lower(&LowerInput {
         native: program,
         prepared,
         signatures,
         host: options.host,
-        switches: options.switches,
+        switches,
         modes,
     });
     if lowered.outcome.is_ok() {

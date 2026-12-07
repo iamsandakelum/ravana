@@ -22,7 +22,7 @@ use super::record::{
 use super::state::{
     set_compute_constant, set_compute_constants, set_compute_table, set_compute_view,
     set_graphics_constant, set_graphics_constants, set_graphics_table, set_graphics_view,
-    set_index_buffer, set_pipeline, set_render_targets, set_vertex_buffers,
+    set_index_buffer, set_pipeline, set_quad_mask, set_render_targets, set_vertex_buffers,
 };
 use crate::object::{self, Kind, S_OK, SLOTS, Table, unwritten_slots};
 
@@ -144,8 +144,9 @@ pub mod slot {
 
 /// The methods only the newer layout has, at their slots there.
 pub mod newer_only {
-    /// A method the title's state flush calls, its result unused.
-    pub const STATE_FLUSH_HELPER: usize = 142;
+    /// The quad sample mask: sixteen sample bits for each pixel of a 2 by
+    /// 2 quad, which the title's state flush sets before its draws.
+    pub const QUAD_SAMPLE_MASK: usize = 142;
     /// `Barrier`, the enhanced barriers.
     pub const BARRIER: usize = 146;
     /// `AllocateFromCommandAllocatorX`.
@@ -259,7 +260,7 @@ const fn list(newer: bool) -> [*const (); SLOTS] {
     slots[in_layout(slot::WAIT_32, newer)] = wait_32 as *const ();
     slots[in_layout(slot::WAIT_64, newer)] = wait_64 as *const ();
     if newer {
-        slots[newer_only::STATE_FLUSH_HELPER] = nothing as *const ();
+        slots[newer_only::QUAD_SAMPLE_MASK] = set_quad_mask as *const ();
         slots[newer_only::BARRIER] = barrier_groups as *const ();
         slots[newer_only::ALLOCATE] = allocate as *const ();
     }

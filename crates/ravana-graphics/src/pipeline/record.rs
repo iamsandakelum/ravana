@@ -3,7 +3,10 @@
 //! queue, and its host pipeline once made or refused. A record waits on a
 //! condition of its own, so a pipeline made wakes only its own waiters,
 //! and the result is published under that condition's lock, so a waiter
-//! that found none never sleeps past it.
+//! that found none never sleeps past it. A record's quad-mask variant,
+//! made when a draw under the console's quad sample mask first needs it,
+//! is a record of its own beside it, of the same stages and state under a
+//! key of its own.
 
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
@@ -52,6 +55,10 @@ pub type Made = Result<Arc<HostPipeline>, Arc<str>>;
 
 /// A title pipeline's record.
 #[derive(Debug)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each is a fact of its own that the queue and draws read apart"
+)]
 pub struct Record {
     /// The first 16 bytes of the hash of its stages and state.
     key: [u8; 16],
@@ -88,6 +95,11 @@ pub struct Record {
     left_out_asks: AtomicU64,
     /// Whether a draw or dispatch asked for it while it is left out.
     left_out_asked: AtomicBool,
+    /// Whether it is another record's quad-mask variant: its pixel stage
+    /// discards the pixels a draw's quad sample mask leaves out.
+    quad_mask: bool,
+    /// Its quad-mask variant, made when a draw first needs it.
+    masked: OnceLock<Arc<Record>>,
 }
 
 /// The key of `stages` with `state`: each stage's name and short hash in
@@ -105,6 +117,24 @@ fn key_of(stages: &[Arc<Shader>], state: Option<&GraphicsState>) -> [u8; 16] {
     let mut key = [0; 16];
     key.copy_from_slice(&hash.as_bytes()[..16]);
     key
+}
+
+/// The key of the quad-mask variant of the record whose key is `key`.
+fn masked_key(key: [u8; 16]) -> [u8; 16] {
+    let mut bytes = key.to_vec();
+    bytes.extend(b"quad-mask variant");
+    let hash = blake3::hash(&bytes);
+    let mut masked = [0; 16];
+    masked.copy_from_slice(&hash.as_bytes()[..16]);
+    masked
+}
+
+/// `key` as 32 hex digits.
+fn hex(key: [u8; 16]) -> String {
+    key.iter().fold(String::new(), |mut text, byte| {
+        let _ = write!(text, "{byte:02x}");
+        text
+    })
 }
 
 impl Record {
@@ -135,7 +165,47 @@ impl Record {
             late: AtomicBool::new(false),
             left_out_asks: AtomicU64::new(0),
             left_out_asked: AtomicBool::new(false),
+            quad_mask: false,
+            masked: OnceLock::new(),
         }
+    }
+
+    /// Its quad-mask variant, made the first time: its stages and state,
+    /// a key of its own, not queued.
+    pub fn masked(&self) -> &Arc<Self> {
+        self.masked.get_or_init(|| {
+            Arc::new(Self {
+                key: masked_key(self.key),
+                stages: self.stages.clone(),
+                state: self.state.clone(),
+                screen: self.screen,
+                scene_input: self.scene_input,
+                left_out: self.left_out,
+                builds: self.builds,
+                queued: AtomicU8::new(NOT_QUEUED),
+                from_slow: AtomicBool::new(false),
+                result: OnceLock::new(),
+                done: Mutex::new(()),
+                ready: Condvar::new(),
+                asked: OnceLock::new(),
+                late: AtomicBool::new(false),
+                left_out_asks: AtomicU64::new(0),
+                left_out_asked: AtomicBool::new(false),
+                quad_mask: true,
+                masked: OnceLock::new(),
+            })
+        })
+    }
+
+    /// Its quad-mask variant's key as 32 hex digits, whether it is made
+    /// or not.
+    pub fn masked_key_hex(&self) -> String {
+        hex(masked_key(self.key))
+    }
+
+    /// Whether it is another record's quad-mask variant.
+    pub const fn quad_mask(&self) -> bool {
+        self.quad_mask
     }
 
     /// When a draw or dispatch first asked for it, now at the first ask.
@@ -192,10 +262,7 @@ impl Record {
 
     /// Its key as 32 hex digits.
     pub fn key_hex(&self) -> String {
-        self.key.iter().fold(String::new(), |mut text, byte| {
-            let _ = write!(text, "{byte:02x}");
-            text
-        })
+        hex(self.key)
     }
 
     /// Its stages' shaders.
@@ -301,7 +368,7 @@ mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::{Duration, Instant};
 
-    use super::{Record, SCENE_INPUTS};
+    use super::{NOT_QUEUED, Record, SCENE_INPUTS};
     use crate::pipeline::intern;
     use crate::pipeline::state::GraphicsState;
 
@@ -375,5 +442,25 @@ mod tests {
         let meshed = Record::new(vec![mesh, Arc::clone(&pixel)], Some(screen));
         assert!(!meshed.screen());
         assert_eq!(SCENE_INPUTS.len(), 14);
+    }
+
+    /// A record's quad-mask variant is made once, of the same stages and
+    /// state under a key of its own, which the record tells before it is
+    /// made; the variant stands unqueued.
+    #[test]
+    fn quad_mask_variants() {
+        let record = Record::new(
+            vec![intern("vertex", &[0xB1; 40]), intern("pixel", &[0xB2; 40])],
+            Some(GraphicsState::default()),
+        );
+        let told = record.masked_key_hex();
+        let masked = record.masked();
+        assert!(Arc::ptr_eq(masked, record.masked()));
+        assert!(masked.quad_mask() && !record.quad_mask());
+        assert_eq!(masked.key_hex(), told);
+        assert_ne!(masked.key(), record.key());
+        assert_eq!(masked.stages().len(), 2);
+        assert_eq!(masked.state(), record.state());
+        assert_eq!(masked.priority(), NOT_QUEUED);
     }
 }

@@ -193,6 +193,8 @@ mod tests {
         early.switches.early_depth = !options.switches.early_depth;
         let mut nearest = options;
         nearest.switches.f16_nearest = true;
+        let mut quad = options;
+        quad.switches.quad_mask = Some(0);
         for (label, changed) in [
             ("widest wave", host),
             ("float forms", floats),
@@ -200,6 +202,7 @@ mod tests {
             ("raw twins", twins),
             ("early depth", early),
             ("f16 nearest", nearest),
+            ("quad mask", quad),
         ] {
             assert_ne!(fingerprint_with(&changed, unset), plain, "{label}");
         }

@@ -17,8 +17,8 @@ use crate::dxil::container::{
 use crate::dxil::op::{Operation, properties};
 use crate::dxil::signature::{self, Component, Element, Interpolation, Semantic};
 use crate::dxil::{
-    Block, Bound, Counter, Entry, GeometryState, MeshOutputs, Metadata, Module, Need, Passes,
-    Signatures, Type, Usage, Value,
+    Binary, Block, Bound, Cast, Counter, Entry, GeometryState, MeshOutputs, Metadata, Module, Need,
+    Passes, Predicate, Signatures, Type, Usage, Value,
 };
 
 /// The address space of the memory a thread group shares.
@@ -346,6 +346,59 @@ impl Program {
         let word = self.module.extract(self.entry, row, index % 4);
         self.user_words.insert(index, word);
         word
+    }
+
+    /// Discards the pixel in `block` where `mask`, a quad-mask word
+    /// ([`super::binding::HostWord::QuadMask`]), leaves out its place in its
+    /// 2 by 2 quad: bit `(x & 1) | (y & 1) << 1` of the render-target column
+    /// x and row y its position, input element `position`, gives, both
+    /// marked read. A discarded pixel goes on as a helper of its quad,
+    /// writing no target, depth or view.
+    pub fn discard_outside_quad(&mut self, block: Block, position: u32, mask: Value) {
+        let Types {
+            void,
+            bit,
+            byte,
+            int,
+            float,
+            ..
+        } = self.types;
+        let load =
+            self.module
+                .operation(Operation::LoadInput, float, float, &[int, int, byte, int]);
+        let element = self.module.i32(position);
+        let first_row = self.module.i32(0);
+        let vertex = self.module.undef(int);
+        let one = self.module.i32(1);
+        let mut parities = [one; 2];
+        for (parity, column) in parities.iter_mut().zip(0_u8..) {
+            let channel = self.module.i8(column);
+            let loaded = self.module.call_operation(
+                block,
+                load,
+                Operation::LoadInput,
+                &[element, first_row, channel, vertex],
+            );
+            let whole = self.module.cast(block, Cast::FpToUi, loaded, int);
+            *parity = self.module.binary(block, Binary::And, whole, one);
+        }
+        if let Some(input) = usize::try_from(position)
+            .ok()
+            .and_then(|index| self.inputs.get_mut(index))
+        {
+            input.used |= 0b11;
+        }
+        let below = self.module.binary(block, Binary::Shl, parities[1], one);
+        let place = self.module.binary(block, Binary::Or, parities[0], below);
+        let shifted = self.module.binary(block, Binary::LShr, mask, place);
+        let kept = self.module.binary(block, Binary::And, shifted, one);
+        let zero = self.module.i32(0);
+        let left_out = self.module.compare(block, Predicate::Eq, kept, zero);
+        let discard = self
+            .module
+            .operation(Operation::Discard, void, void, &[bit]);
+        self.module
+            .call_operation(block, discard, Operation::Discard, &[left_out]);
     }
 
     /// Row `row` of the user data, read once, in the entry block.

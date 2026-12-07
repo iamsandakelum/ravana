@@ -705,6 +705,10 @@ impl HostWords for StageWords<'_> {
     fn dispatch_fold(&self) -> u32 {
         self.host.dispatch_fold()
     }
+
+    fn quad_mask(&self) -> u32 {
+        self.host.quad_mask()
+    }
 }
 
 /// What a bind asks of: descriptor heaps with the PC copies, and host

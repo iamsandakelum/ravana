@@ -1,6 +1,7 @@
 //! What a list binds for its draws and dispatches, spec 06 2.4 and 3.5:
 //! the pipeline, each root parameter of both kinds as a table, constants
-//! or a view, the vertex and index buffers and the targets. Binding calls
+//! or a view, the vertex and index buffers, the targets and the quad
+//! sample mask, which a pipeline set puts back to none. Binding calls
 //! change only this state and record nothing; without a PC list they do
 //! nothing. Draws and dispatches are counted as the title makes them; they
 //! are not run on the card yet, which the first says once.
@@ -62,6 +63,10 @@ pub struct DrawState {
     /// the title's call with `RAVANA_THIN`, as the title may write the
     /// slots again once it returns; none when they point at the slots.
     pub kept: Option<Arc<[TargetRecord]>>,
+    /// The quad sample mask the title set since it last set a pipeline,
+    /// [`crate::draw::quad_mask`]; none for all ones, or none set, when the
+    /// pipeline's own sample mask holds.
+    pub quad_mask: Option<u64>,
     /// Changes of the binding other than constants.
     pub rebinds: u64,
     /// Changes of root constants.
@@ -145,6 +150,27 @@ impl DrawState {
         let view = view.unwrap_or_default();
         if self.index_buffer != view {
             self.index_buffer = view;
+            self.rebinds += 1;
+        }
+    }
+
+    /// Takes `mask` as the quad sample mask, all ones as none; a change
+    /// counts as a rebind.
+    pub fn bind_quad_mask(&mut self, mask: u64) {
+        let mask = (mask != u64::MAX).then_some(mask);
+        if self.quad_mask != mask {
+            self.quad_mask = mask;
+            self.rebinds += 1;
+        }
+    }
+
+    /// Binds `pipeline`, a title pipeline's address, its quad sample mask
+    /// put back to none, as a pipeline set puts the pipeline's own sample
+    /// mask back on the console; a change of pipeline counts as a rebind.
+    pub fn bind_pipeline(&mut self, pipeline: usize) {
+        self.quad_mask = None;
+        if self.pipeline != pipeline {
+            self.pipeline = pipeline;
             self.rebinds += 1;
         }
     }
@@ -247,7 +273,8 @@ pub unsafe fn start_with(state: &mut DrawState, pipeline: *mut c_void) {
 }
 
 /// `SetPipelineState(pipeline)`: the pipeline bound, its first bind in the
-/// run telling each stage's container size and short hash.
+/// run telling each stage's container size and short hash; the quad sample
+/// mask goes back to none.
 ///
 /// # Safety
 ///
@@ -256,14 +283,21 @@ pub unsafe extern "system" fn set_pipeline(this: *mut c_void, pipeline: *mut c_v
     unsafe { tell_first_bind(pipeline) };
     unsafe { crate::list::thin::pipeline_set(this, pipeline) };
     let address = pipeline.expose_provenance();
-    unsafe {
-        binding(this, move |state| {
-            if state.pipeline != address {
-                state.pipeline = address;
-                state.rebinds += 1;
-            }
-        });
-    }
+    unsafe { binding(this, move |state| state.bind_pipeline(address)) };
+}
+
+/// The quad sample mask, slot 142 of the newer layout: sixteen sample bits
+/// for each pixel of a 2 by 2 quad, from the low bits up the pixel at even
+/// x and y, at odd x, at odd y, and at both odd, for the draws until the
+/// next pipeline is set. The title's state flush sets it before its draws,
+/// and again after each pipeline it sets while it is not all ones.
+///
+/// # Safety
+///
+/// `this` is a live list.
+pub unsafe extern "system" fn set_quad_mask(this: *mut c_void, mask: u64) {
+    crate::draw::quad_mask::set(mask);
+    unsafe { binding(this, move |state| state.bind_quad_mask(mask)) };
 }
 
 /// `SetComputeRootDescriptorTable(index, first)`: with the game's table
