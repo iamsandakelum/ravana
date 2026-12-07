@@ -243,7 +243,7 @@ pub(crate) mod tests {
     /// without colour, in the square set.
     const ALL: &str = "\
 ┌──────────────────────────────────────────────────────────────────────────────┐
-│ RAVANA 1.0.0 · help                               ravana [options] [command] │
+│ RAVANA 0.2.0-beta1 · help                         ravana [options] [command] │
 ├──────────────────────────────────────────────────────────────────────────────┤
 │ » run         starts the game with Ravana underneath, building first the     │
 │               pipelines this PC lacks; ravana alone opens the launch screen  │
@@ -252,8 +252,8 @@ pub(crate) mod tests {
 │ » doctor      checks this PC and the game dump; changes nothing              │
 │ » paths       shows where Ravana reads the game and keeps its own files      │
 │ » controls    lists every key of every situation and what it presses         │
-│ » get         downloads dlss, fsr or d3d12 from its maker, or imports bcpack │
-│               FILE                                                           │
+│ » get         downloads dlss, fsr, d3d12 or aftermath from its maker, or     │
+│               imports bcpack FILE                                            │
 │ » census      lists what the game's program and libraries ask of the system  │
 │ » shaders     decodes and translates every shader the game ships; changes    │
 │               nothing in the game's folder                                   │
@@ -274,7 +274,7 @@ pub(crate) mod tests {
     /// The help of ravana warm, as the mockup draws it.
     const WARM: &str = "\
 ┌──────────────────────────────────────────────────────────────────────────────┐
-│ RAVANA 1.0.0 · help warm                               ravana warm [options] │
+│ RAVANA 0.2.0-beta1 · help warm                         ravana warm [options] │
 ├──────────────────────────────────────────────────────────────────────────────┤
 │ » warm        builds the game's pipelines on this PC ahead of play, so the   │
 │               driver has them when the game asks; a warm stopped before goes │
@@ -349,7 +349,10 @@ pub(crate) mod tests {
             }
         }
         let lines = sheet(&line, None).lines();
-        assert_eq!(lines[0], "RAVANA 1.0.0 · help · ravana [options] [command]");
+        assert_eq!(
+            lines[0],
+            "RAVANA 0.2.0-beta1 · help · ravana [options] [command]"
+        );
         assert_eq!(
             lines[2],
             "» run         starts the game with Ravana underneath, building first the pipelines \
@@ -371,11 +374,13 @@ pub(crate) mod tests {
         let get = sheet(&line, Some("get")).lines();
         assert_eq!(
             get[0],
-            "RAVANA 1.0.0 · help get · ravana get [options] WHAT [FILE]"
+            "RAVANA 0.2.0-beta1 · help get · ravana get [options] WHAT [FILE]"
         );
         for said in [
             "» dlss        NVIDIA DLSS Super Resolution and Frame Generation, through Streamline",
             "» d3d12       Microsoft's Direct3D 12 Agility runtime, for older Windows builds",
+            "» aftermath   NVIDIA's Nsight Aftermath library, for the graphics driver's dumps of \
+             a lost card",
             "» bcpack      FILE: Microsoft's BCPack decoder tables, which the game's streamed \
              textures need, from a file you have, checked by their SHA-256 hash",
         ] {
@@ -409,7 +414,7 @@ pub(crate) mod tests {
         );
         assert!(warm.contains("\x1b[1m--jobs     \x1b[0m"), "{warm}");
         let all = sheet(&line, None).framed(81, &COLOURED).join("\n");
-        assert!(all.contains("or imports bcpack"), "{all}");
+        assert!(all.contains("imports bcpack"), "{all}");
         assert!(all.contains("\x1b[90mFILE\x1b[0m"), "{all}");
         assert!(
             all.contains("\x1b[90mFOLDER\x1b[0m: your game dump"),

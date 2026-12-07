@@ -13,9 +13,21 @@
 //!   scaled branch loads it from there;
 //! - the temporal pass's scene scale becomes the mode's too.
 //!
+//! The upscaler's sizing function itself, [`SIZING_FUNCTION`], is where
+//! Ravana's code follows the game's to put the scene's size on 16-pixel
+//! lines.
+//!
+//! With DLSS, on either console, [`dlss_bias`] makes the level-of-detail
+//! bias the FidelityFX path gives the game's samplers the log2 of the
+//! scene's width over the output's, as DLSS asks, where the game takes one
+//! more off it, as FSR asks; the game's texture streaming reads the same
+//! bias and follows it.
+//!
 //! The stock bytes of each place are kept as their BLAKE3 hash, so none of
 //! the game's bytes are in Ravana, and every place is checked before
 //! anything is written.
+
+use crate::hooks::{Function, PUSH_R14_RSI_RDI_RBX};
 
 /// What a place must hold before anything is written.
 #[derive(Debug, Clone, PartialEq)]
@@ -68,6 +80,24 @@ const SCENE_SCALE: u32 = 0x028F_1E7E;
 /// The FidelityFX quality mode whose scale the scaled branch loads as it
 /// is: Quality's two thirds.
 const QUALITY: u32 = 1;
+
+/// The add of one less to the upscaler's level-of-detail bias, the log2 of
+/// the scene's width over the output's: an eight-byte instruction whose one
+/// lies apart and is shared with other code.
+const BIAS_LESS_ONE: u32 = 0x028F_19E5;
+
+/// An eight-byte instruction that does nothing.
+const NOTHING_EIGHT: [u8; 8] = [0x0F, 0x1F, 0x84, 0, 0, 0, 0, 0];
+
+/// The upscaler's sizing function, `(upscaler, width, height, output
+/// width, output height) -> height`: it writes the size the scene is drawn
+/// at, each side of the output times the scale truncated, and returns the
+/// height. Its four pushes lie before the sizing's changed bytes.
+pub const SIZING_FUNCTION: Function = Function {
+    offset: 0x028E_F680,
+    start: PUSH_R14_RSI_RDI_RBX,
+    moved: &[],
+};
 
 /// The checks and writes that make the known build draw its scene at
 /// `scale` of the output through its upscaler, noting FidelityFX quality
@@ -138,6 +168,24 @@ pub fn changes(mode: u32, scale: f32) -> (Vec<Check>, Vec<Write>) {
     (checks, writes)
 }
 
+/// The check and the write that make the level-of-detail bias the
+/// FidelityFX path gives every sampler the log2 of the scene's width over
+/// the output's, as DLSS asks: the add of one less becomes an instruction
+/// that does nothing, the one it adds staying where other code reads it.
+pub fn dlss_bias() -> (Check, Write) {
+    (
+        Check {
+            rva: BIAS_LESS_ONE,
+            length: NOTHING_EIGHT.len(),
+            stock: Stock::Hash("53d3f82453f32c582ed91d7771e2a7a6a1aedd3ff546abedba5e19fd39183767"),
+        },
+        Write {
+            rva: BIAS_LESS_ONE,
+            bytes: NOTHING_EIGHT.to_vec(),
+        },
+    )
+}
+
 /// Whether `bytes` hold what `stock` asks.
 pub fn holds(bytes: &[u8], stock: &Stock) -> bool {
     match stock {
@@ -149,7 +197,19 @@ pub fn holds(bytes: &[u8], stock: &Stock) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{Stock, changes, holds};
+    use std::ops::Range;
+
+    use super::{SIZING, SIZING_FUNCTION, Stock, changes, dlss_bias, holds};
+
+    /// The sizing function's start, which a jump covers, ends before the
+    /// first byte the path change writes in it.
+    #[test]
+    fn the_sizing_function_starts_before_its_changes() {
+        let start_end = SIZING_FUNCTION.offset + SIZING_FUNCTION.start.len();
+        assert!(start_end <= usize::try_from(SIZING).unwrap());
+        assert_eq!(SIZING_FUNCTION.start.len(), 5);
+        assert_eq!(SIZING_FUNCTION.moved, &[] as &[usize]);
+    }
 
     /// Balanced writes its quality mode, its scale in place of the native
     /// branch's 1.0 with the scaled branch reaching it, and the scene
@@ -168,6 +228,50 @@ mod tests {
         let (_, quality) = changes(1, 2.0 / 3.0);
         assert_eq!(quality.len(), 3);
         assert_eq!(quality[1].bytes[1], 1);
+    }
+
+    /// The bias change checks the eight bytes of the add of one less
+    /// against a hash and writes over them an eight-byte instruction that
+    /// does nothing, which the check then refuses, so a changed image is
+    /// never changed again; it lies apart from every place the path change
+    /// checks or writes, in every FidelityFX quality mode.
+    #[test]
+    fn the_dlss_bias_drops_the_one() {
+        let (check, write) = dlss_bias();
+        assert_eq!((check.rva, check.length), (0x028F_19E5, 8));
+        assert_eq!(write.rva, check.rva);
+        assert_eq!(write.bytes, [0x0F, 0x1F, 0x84, 0, 0, 0, 0, 0]);
+        let Stock::Hash(hash) = &check.stock else {
+            panic!("the bias's place is checked by its hash");
+        };
+        assert_eq!(hash.len(), 64);
+        assert!(hash.bytes().all(|byte| byte.is_ascii_hexdigit()));
+        assert!(!holds(&write.bytes, &check.stock));
+        let span = |rva: u32, length: usize| -> Range<u64> {
+            let start = u64::from(rva);
+            start..start + u64::try_from(length).unwrap()
+        };
+        let bias = span(check.rva, check.length);
+        for (mode, scale) in [
+            (0, 1.0),
+            (1, 2.0 / 3.0),
+            (2, 0.58),
+            (3, 0.5),
+            (4, 1.0 / 3.0),
+        ] {
+            let (checks, writes) = changes(mode, scale);
+            let places = checks
+                .iter()
+                .map(|place| span(place.rva, place.length))
+                .chain(
+                    writes
+                        .iter()
+                        .map(|place| span(place.rva, place.bytes.len())),
+                );
+            for place in places {
+                assert!(place.end <= bias.start || bias.end <= place.start);
+            }
+        }
     }
 
     /// A scale reads against its allowed values; a hash against the bytes'.

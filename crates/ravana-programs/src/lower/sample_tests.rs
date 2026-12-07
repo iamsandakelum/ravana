@@ -5,7 +5,10 @@
 //! level 0, at a level operand and at a bias, at the corners where a linear
 //! filter blends four texels, with an offset, at 16-bit coordinates and as
 //! halves; comparisons, gathers at level 0 and at a level by hand, a cube's
-//! faces, samples along gradients, samples through the heap sampler a
+//! faces, samples along gradients, samples at the level a quad of four
+//! lanes gives, with and without a bias, and alike where the coordinates are
+//! made of thread ids, as a screen pass makes them, and where they are read
+//! from lanes, samples through the heap sampler a
 //! branch chose and through the immediate sampler a branch chose; and a
 //! volume sampled at level 0 through a sampler that
 //! filters linearly, by the host and by hand where the switch asks. What
@@ -19,11 +22,15 @@ use super::card::{
     parameter, table_program, validated_with,
 };
 use super::options::{HostFacts, LowerSwitches};
+use crate::container::{Container, Tag};
 use crate::encode::{LITERAL, int, mimg, smem, sop1, sopc, sopp, vgpr, vop1, vop2, vopc};
 use crate::native::{self, Dispatch, ResourceKind, RootKind, StageIo};
 
 /// The heap slot the table starts at.
 const TABLE: u32 = 2;
+
+/// The features part's flag for wave operations.
+const WAVE_FEATURE: u64 = 0x4000;
 
 /// The user data a program is given: the table's start in the heap, in
 /// bytes of console descriptors, at user dword 6.
@@ -974,7 +981,9 @@ fn samples_cube_faces() {
 }
 
 /// Samples of a 2D texture along gradients two texels long, at level 1;
-/// the same clamped at level 2; and at a bias of 1 taken as the level.
+/// the same clamped at level 2; and at a bias of 1 over the level its quad
+/// of lanes gives, whose lanes stand on one row a texel apart, so its x and
+/// y gradients are one and two texels long: level 1, and 2 with the bias.
 #[test]
 fn samples_along_gradients_and_biases() {
     let levels = levels();
@@ -1032,9 +1041,63 @@ fn samples_along_gradients_and_biases() {
         |[_, x, y, _]| {
             let mut stored = bits((0..4).map(|channel| texel(1, x / 2, y / 2, channel)));
             stored.extend(bits((0..4).map(|channel| texel(2, x / 4, y / 4, channel))));
-            stored.extend(bits((0..4).map(|channel| texel(1, x / 2, y / 2, channel))));
+            stored.extend(bits((0..4).map(|channel| texel(2, x / 4, y / 4, channel))));
             stored
         },
+    );
+}
+
+/// The lanes of the quad test: the lane, its texel's x and its y. The lanes
+/// of each quad of four stand on a square two texels across, the quad's
+/// first at the quad's place in rows of four.
+fn quad_lanes() -> Vec<[u32; 4]> {
+    (0..32)
+        .map(|lane| {
+            let (quad, place) = (lane / 4, lane % 4);
+            [
+                lane,
+                quad % 4 + 2 * (place & 1),
+                quad / 4 + 2 * (place >> 1),
+                0,
+            ]
+        })
+        .collect()
+}
+
+/// Samples of a 2D texture without a level, at the centre of each lane's
+/// texel: its quad of lanes stands on a square two texels across, so the
+/// console's level is 1, the level of the gradients across the quad, where
+/// level 0 would read each lane's own texel.
+#[test]
+fn samples_at_the_level_a_quad_of_lanes_gives() {
+    let levels = levels();
+    let views = [view(
+        TABLE,
+        TexelFormat::Rgba32Float,
+        [SIDE, 1],
+        TextureView::Single,
+        &levels,
+    )];
+    let body = [
+        loaded(1),
+        immediate(FIRST_SAMPLER, POINT),
+        centre(AT, X, SIDE),
+        centre(AT + 1, Y, SIDE),
+        sample(
+            "image_sample",
+            [STORED, AT, 0, FIRST_SAMPLER],
+            [FLAT, 0xF],
+            (false, false),
+        ),
+    ]
+    .concat();
+    let entries = [(ResourceKind::Srv, 0, 0)];
+    check(
+        &body,
+        (&entries, &views),
+        &[],
+        (&quad_lanes(), &[STORED]),
+        |[_, x, y, _]| bits((0..4).map(|channel| texel(1, x / 2, y / 2, channel))),
     );
 }
 
@@ -1239,4 +1302,65 @@ fn refuses_samples_it_cannot_take() {
         let refusal = lowered(&sampling_program(&words, entries), false).unwrap_err();
         assert_eq!(refusal.reason, reason);
     }
+}
+
+/// The words making in VGPR `register` the float (n + 0.5) / `side`, n the
+/// integer in VGPR `from`, and in the next VGPR the centre of the first row,
+/// a value alike in every lane.
+fn screen_coordinates(register: u32, from: u32, side: u32) -> Vec<u32> {
+    let mut words = centre(register, from, side);
+    words.extend(set(register + 1, (0.5 / small(side)).to_bits()));
+    words
+}
+
+/// A screen pass's samples without a level: each lane's x is its thread id,
+/// so its coordinate is made of thread ids and its gradients are worked out
+/// as it is lowered, with no wave operation, and the same coordinate made of
+/// each lane's own loaded x, whose gradients are read across the wave,
+/// sample the same level: in a row of 32 a quad's lanes stand a texel apart
+/// beside and two below, so level 1, where level 0 would read each lane's
+/// own texel.
+#[test]
+fn screen_samples_take_the_level_their_lanes_would() {
+    let levels = levels();
+    let views = [view(
+        TABLE,
+        TexelFormat::Rgba32Float,
+        [SIDE, 1],
+        TextureView::Single,
+        &levels,
+    )];
+    let lanes: Vec<[u32; 4]> = (0..32).map(|lane| [lane, lane, 0, 0]).collect();
+    let entries = [(ResourceKind::Srv, 0, 0)];
+    for (from, read) in [(0, false), (X, true)] {
+        let body = [
+            loaded(1),
+            immediate(FIRST_SAMPLER, POINT),
+            screen_coordinates(AT, from, SIDE),
+            sample(
+                "image_sample",
+                [STORED, AT, 0, FIRST_SAMPLER],
+                [FLAT, 0xF],
+                (false, false),
+            ),
+        ]
+        .concat();
+        let output = check(
+            &body,
+            (&entries, &views),
+            &[],
+            (&lanes, &[STORED]),
+            |[lane, _, _, _]| bits((0..4).map(|channel| texel(1, (lane / 2).min(3), 0, channel))),
+        );
+        assert_eq!(uses_waves(&output), read, "coordinates from v{from}");
+    }
+}
+
+/// Whether the finished program `output` uses wave operations, as its
+/// features part says.
+fn uses_waves(output: &LowerOutput) -> bool {
+    let container = Container::parse(&output.finished.container).unwrap();
+    let features = container.part(Tag::SFI0).unwrap();
+    let flags = u64::from_le_bytes(features[..8].try_into().unwrap());
+    flags & WAVE_FEATURE != 0
 }

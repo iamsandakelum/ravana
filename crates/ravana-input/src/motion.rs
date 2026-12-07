@@ -1,21 +1,33 @@
 //! The mouse's motion where the game reads a stick: until the mouse turns
-//! the camera itself, a stick pushed by the mouse's speed, and on the
-//! weapon and radio wheels a pointer whose direction picks the slot.
+//! the camera itself, a stick pushed by the mouse's speed over each frame
+//! the game reads, and on the weapon and radio wheels a pointer whose
+//! direction picks the slot.
 
 use crate::context::Micros;
+use crate::layer::Layer;
+use crate::settings::Mouse;
 
 /// The speed that pushes a stick fully at sensitivity 1, in counts a
-/// second.
-const FULL_SPEED: f32 = 3_700.0;
+/// second: at the default 4, 600 counts a second, a slow sweep.
+const FULL_SPEED: f32 = 2_400.0;
 
-/// How quickly the stick follows the mouse's speed, in seconds.
-const EASE: f32 = 0.020;
+/// The shortest time a speed is taken over, so the first report after the
+/// game reads the pad does not make it leap.
+const SHORTEST: Micros = 8_000;
 
-/// How long the mouse is still before the stick centres.
-const STILL: Micros = 40_000;
+/// The longest time a speed is taken over while the game reads nothing.
+const LONGEST: Micros = 250_000;
 
-/// The least the stick moves for any motion, past the game's dead zone.
+/// The least the stick moves for any motion: where the game's dead zone
+/// ends, so the slowest motion turns the camera slowly rather than not at
+/// all.
 const FLOOR: f32 = 0.24;
+
+/// A trigger pulled at least this far aims.
+const AIM_PULL: f32 = 0.5;
+
+/// Degrees of turn a count at sensitivity 1, as most PC games count it.
+const DEGREES_PER_COUNT: f32 = 0.022;
 
 /// The wheel pointer's dead zone.
 const WHEEL_DEAD: f32 = 0.28;
@@ -69,49 +81,111 @@ fn notches(rest: &mut i32, delta: i32) -> i32 {
     whole
 }
 
-/// A stick pushed by the mouse's speed.
+/// How the mouse turns the camera in the situation at hand.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Look {
+    /// The sensitivity, times the situation's factor.
+    pub scale: f32,
+    /// Whether moving the mouse up looks down.
+    pub invert_y: bool,
+}
+
+impl Look {
+    /// The look `mouse` gives on the base layer `layer`, `aiming` or not:
+    /// the vehicles' factor in any seat of a vehicle, the aiming factor
+    /// while aiming out of one.
+    #[must_use]
+    pub fn new(mouse: &Mouse, layer: Layer, aiming: bool) -> Self {
+        let factor = match layer {
+            Layer::Driving | Layer::Bicycle | Layer::Aircraft | Layer::Passenger => mouse.vehicles,
+            Layer::Aiming => mouse.aiming,
+            _ if aiming => mouse.aiming,
+            _ => 1.0,
+        };
+        Self {
+            scale: mouse.sensitivity * factor,
+            invert_y: mouse.invert_y,
+        }
+    }
+
+    /// The camera's turn for a count of motion, in radians: at the
+    /// default sensitivity 4, 0.088 degrees, a whole turn in 4091 counts.
+    #[must_use]
+    pub(crate) fn radians_per_count(self) -> f32 {
+        (self.scale * DEGREES_PER_COUNT).to_radians()
+    }
+
+    /// The motion `(dx, dy)`, right and down, as right and up, up being
+    /// down when inverted.
+    #[must_use]
+    pub(crate) fn upright(self, (dx, dy): (f32, f32)) -> (f32, f32) {
+        if self.invert_y { (dx, dy) } else { (dx, -dy) }
+    }
+}
+
+/// Whether a pad's left trigger, `left_trigger`, aims.
+#[must_use]
+pub(crate) fn aims(left_trigger: f32) -> bool {
+    left_trigger >= AIM_PULL
+}
+
+/// A stick pushed by the mouse's speed over the frame the game is in: the
+/// motion since the game last read the pad over the time since, so the
+/// game sees each frame's motion whole at any frame rate, a flick shorter
+/// than a frame included, and the stick centres once the game has read
+/// the last motion.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Speed {
-    /// The eased speed, right and up, in stick units.
-    velocity: (f32, f32),
-    /// When the mouse last moved.
-    moved: Option<Micros>,
-    /// When it was last stepped.
-    last: Option<Micros>,
+    /// The motion since the speed's span opened, right and down.
+    counts: (i32, i32),
+    /// When the span opened: when the game last read the pad, or later
+    /// when it reads nothing.
+    opened: Option<Micros>,
 }
 
 impl Speed {
-    /// Takes the motion `(dx, dy)`, right and down, at `now`, at
-    /// `sensitivity`; the stick, right and up.
-    pub fn step(&mut self, (dx, dy): (i32, i32), now: Micros, sensitivity: f32) -> (f32, f32) {
-        let elapsed = self
-            .last
-            .map_or(4_000, |last| now.saturating_sub(last).max(1));
-        self.last = Some(now);
-        if dx != 0 || dy != 0 {
-            self.moved = Some(now);
-        }
-        if self
-            .moved
-            .is_none_or(|moved| now.saturating_sub(moved) >= STILL)
-        {
-            *self = Self {
-                last: self.last,
-                ..Self::default()
-            };
+    /// Takes the motion `(dx, dy)`, right and down, at `now`, the game
+    /// having last read the pad at `read`, as `look` turns; the stick,
+    /// right and up.
+    pub fn step(
+        &mut self,
+        (dx, dy): (i32, i32),
+        now: Micros,
+        read: Micros,
+        look: Look,
+    ) -> (f32, f32) {
+        let opened = match self.opened {
+            Some(opened) if read <= opened && now.saturating_sub(opened) <= LONGEST => opened,
+            _ => {
+                self.counts = (0, 0);
+                let opened = if now.saturating_sub(read) <= LONGEST {
+                    read.min(now)
+                } else {
+                    now
+                };
+                self.opened = Some(opened);
+                opened
+            }
+        };
+        self.counts = (
+            self.counts.0.saturating_add(dx),
+            self.counts.1.saturating_add(dy),
+        );
+        if self.counts == (0, 0) {
             return (0.0, 0.0);
         }
-        let seconds = seconds(elapsed);
-        let weight = 1.0 - (-seconds / EASE).exp();
-        let target = |counts: i32| counts_f32(counts) * sensitivity / (FULL_SPEED * seconds);
-        self.velocity.0 += weight * (target(dx) - self.velocity.0);
-        self.velocity.1 += weight * (target(-dy) - self.velocity.1);
-        let length = self.velocity.0.hypot(self.velocity.1);
-        if length <= 0.001 {
+        let span = seconds(now.saturating_sub(opened).max(SHORTEST));
+        let scale = look.scale / (FULL_SPEED * span);
+        let (x, y) = look.upright((
+            counts_f32(self.counts.0) * scale,
+            counts_f32(self.counts.1) * scale,
+        ));
+        let length = x.hypot(y);
+        if length <= f32::EPSILON {
             return (0.0, 0.0);
         }
         let gain = (FLOOR + (1.0 - FLOOR) * length.min(1.0)) / length;
-        (self.velocity.0 * gain, self.velocity.1 * gain)
+        (x * gain, y * gain)
     }
 
     /// Centres the stick and forgets the motion.
@@ -166,7 +240,180 @@ fn counts_f32(counts: i32) -> f32 {
 
 #[cfg(test)]
 mod tests {
-    use super::{Pointer, Speed, Wheel};
+    use super::{Look, Pointer, Speed, Wheel, aims};
+    use crate::context::Micros;
+    use crate::layer::Layer;
+    use crate::settings::Mouse;
+
+    /// The input thread's step, 4 ms.
+    const STEP: Micros = 4_000;
+
+    /// The look at the default settings on foot.
+    fn on_foot() -> Look {
+        Look::new(&Mouse::default(), Layer::OnFoot, false)
+    }
+
+    /// Runs `frames` frames of `frame` microseconds, the game reading the
+    /// pad 2 ms into each, the input thread stepping every 4 ms with the
+    /// motion `motion` gives its step number; the stick each read took.
+    fn play(
+        speed: &mut Speed,
+        look: Look,
+        frame: Micros,
+        frames: u64,
+        motion: impl Fn(u64) -> (i32, i32),
+    ) -> Vec<(f32, f32)> {
+        let start: Micros = 10_000_000;
+        let reads: Vec<Micros> = (0..=frames).map(|n| start + n * frame + 2_000).collect();
+        let mut taken = Vec::new();
+        let mut stick = (0.0, 0.0);
+        let mut next = 1;
+        let mut step = 0;
+        while next < reads.len() {
+            let now = start + step * STEP;
+            while next < reads.len() && reads[next] < now {
+                taken.push(stick);
+                next += 1;
+            }
+            let read = reads
+                .iter()
+                .copied()
+                .filter(|&at| at <= now)
+                .max()
+                .unwrap_or(0);
+            stick = speed.step(motion(step), now, read, look);
+            step += 1;
+        }
+        taken
+    }
+
+    /// At 5 frames a second, a flick of 32 ms is read whole by the frame
+    /// it falls in, at the full stick, though the mouse was still for most
+    /// of the frame; the next frame's read finds the stick centred.
+    #[test]
+    fn a_flick_reaches_the_full_stick_at_a_low_frame_rate() {
+        let mut speed = Speed::default();
+        let flick = |step: u64| {
+            if (10..18).contains(&step) {
+                (30, 0)
+            } else {
+                (0, 0)
+            }
+        };
+        let taken = play(&mut speed, on_foot(), 200_000, 3, flick);
+        assert_eq!(taken.len(), 3);
+        assert!(
+            (taken[0].0 - 1.0).abs() < 1e-4 && taken[0].1.abs() < 1e-6,
+            "{taken:?}"
+        );
+        assert_eq!(taken[1], (0.0, 0.0));
+        assert_eq!(taken[2], (0.0, 0.0));
+    }
+
+    /// A slow drift turns slowly, just past the game's dead zone, and a
+    /// steadier one a little faster, each the same frame after frame.
+    #[test]
+    fn small_motions_stay_small() {
+        let mut speed = Speed::default();
+        let crawl = |step: u64| {
+            if step.is_multiple_of(10) {
+                (1, 0)
+            } else {
+                (0, 0)
+            }
+        };
+        let taken = play(&mut speed, on_foot(), 40_000, 8, crawl);
+        for stick in &taken[1..] {
+            assert!(stick.0 > 0.24 && stick.0 < 0.3, "{taken:?}");
+        }
+        let mut speed = Speed::default();
+        let drift = play(&mut speed, on_foot(), 40_000, 8, |_| (1, 0));
+        for stick in &drift[1..] {
+            assert!(stick.0 > 0.5 && stick.0 < 0.65, "{drift:?}");
+        }
+    }
+
+    /// The stick is the frame's average speed: half the full speed reads
+    /// as the stick halfway past the dead zone.
+    #[test]
+    fn the_stick_is_the_frames_average_speed() {
+        let mut speed = Speed::default();
+        let half = Look {
+            scale: 0.48,
+            invert_y: false,
+        };
+        let taken = play(&mut speed, half, 40_000, 6, |_| (10, 0));
+        for stick in &taken[1..] {
+            let expected = 0.24 + 0.76 * (100.0 / 0.038 * 0.48 / 2_400.0);
+            assert!((stick.0 - expected).abs() < 0.01, "{stick:?} {expected}");
+        }
+    }
+
+    /// Up is up, and down when inverted; the stick never passes the rim.
+    #[test]
+    fn up_is_up_unless_inverted() {
+        let mut speed = Speed::default();
+        let up = speed.step((0, -50), 1_000_000, 1_000_000, on_foot());
+        assert!(up.0.abs() < 1e-6 && (up.1 - 1.0).abs() < 1e-4, "{up:?}");
+        let inverted = Look {
+            invert_y: true,
+            ..on_foot()
+        };
+        let mut speed = Speed::default();
+        let down = speed.step((0, -50), 1_000_000, 1_000_000, inverted);
+        assert!((down.1 + 1.0).abs() < 1e-4, "{down:?}");
+        let mut speed = Speed::default();
+        let far = speed.step((5_000, 5_000), 1_000_000, 1_000_000, on_foot());
+        assert!((far.0.hypot(far.1) - 1.0).abs() < 1e-4, "{far:?}");
+    }
+
+    /// While the game reads nothing, motion older than a quarter second no
+    /// longer counts, and a reset forgets it all.
+    #[test]
+    fn a_stall_forgets_old_motion() {
+        let mut speed = Speed::default();
+        let look = on_foot();
+        let first = speed.step((40, 0), 1_000_000, 1_000_000, look);
+        assert!(first.0 > 0.9, "{first:?}");
+        let later = speed.step((0, 0), 1_300_000, 1_000_000, look);
+        assert_eq!(later, (0.0, 0.0));
+        let again = speed.step((1, 0), 1_304_000, 1_000_000, look);
+        assert!(again.0 > 0.24 && again.0 < 0.5, "{again:?}");
+        speed.reset();
+        assert_eq!(speed.step((0, 0), 1_308_000, 1_000_000, look), (0.0, 0.0));
+    }
+
+    /// The vehicles' factor counts in every seat of a vehicle, the aiming
+    /// factor while aiming on foot or as the game says; a count turns 0.022
+    /// degrees at sensitivity 1; up is up unless inverted; the trigger aims
+    /// past halfway.
+    #[test]
+    fn looks_follow_the_situation() {
+        let mouse = Mouse {
+            aiming: 0.5,
+            vehicles: 2.0,
+            ..Mouse::default()
+        };
+        let scale = |layer, aiming| Look::new(&mouse, layer, aiming).scale;
+        assert!((scale(Layer::OnFoot, false) - 4.0).abs() < 1e-6);
+        assert!((scale(Layer::OnFoot, true) - 2.0).abs() < 1e-6);
+        assert!((scale(Layer::Aiming, false) - 2.0).abs() < 1e-6);
+        assert!((scale(Layer::Driving, true) - 8.0).abs() < 1e-6);
+        assert!((scale(Layer::Passenger, false) - 8.0).abs() < 1e-6);
+        assert!((scale(Layer::Aircraft, false) - 8.0).abs() < 1e-6);
+        let one = Look {
+            scale: 1.0,
+            invert_y: false,
+        };
+        assert!((one.radians_per_count() - 0.022_f32.to_radians()).abs() < 1e-9);
+        assert_eq!(one.upright((2.0, 3.0)), (2.0, -3.0));
+        let inverted = Look {
+            invert_y: true,
+            ..one
+        };
+        assert_eq!(inverted.upright((2.0, 3.0)), (2.0, 3.0));
+        assert!(aims(0.5) && aims(1.0) && !aims(0.49));
+    }
 
     /// Whole notches count at once, parts of one add up, a smooth wheel's
     /// small steps make notches, and turning back drops what was left.
@@ -185,22 +432,6 @@ mod tests {
         assert_eq!(wheel.turn(0), 0);
         assert_eq!(wheel.tilt(-240), -2);
         assert_eq!(wheel.turn(0), 0);
-    }
-
-    /// Motion pushes the stick its way, up being up, at least past the
-    /// floor; stillness centres it.
-    #[test]
-    fn speed_pushes_and_centres() {
-        let mut speed = Speed::default();
-        let mut stick = (0.0, 0.0);
-        for step in 0..10 {
-            stick = speed.step((10, -2), 1_000_000 + step * 4_000, 4.0);
-        }
-        assert!(stick.0 > 0.24 && stick.1 > 0.0, "{stick:?}");
-        assert!(stick.0.hypot(stick.1) <= 1.0 + 1e-4);
-        let small = Speed::default().step((1, 0), 4_000, 4.0);
-        assert!(small.0 >= 0.24 - 1e-4, "{small:?}");
-        assert_eq!(speed.step((0, 0), 1_200_000, 4.0), (0.0, 0.0));
     }
 
     /// The pointer stays still in its dead zone and pushes far outside it,

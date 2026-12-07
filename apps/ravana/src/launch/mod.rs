@@ -18,7 +18,7 @@
 //! `ravana run` starts it.
 
 mod logs;
-mod model;
+pub(crate) mod model;
 mod plan;
 mod render;
 mod saves;
@@ -35,6 +35,7 @@ use ravana_core::Config;
 use ravana_core::choices::{Handed, State};
 use ravana_core::panel::{Mark, Redraw, Surface, Tone};
 use ravana_core::settings::{self, Change};
+use ravana_formats::bcpack::{TABLES_BYTES, TABLES_SHA256};
 use ravana_sys::clock::Local;
 use ravana_sys::console::Stream;
 use ravana_sys::keys::{Key, Keys};
@@ -42,6 +43,7 @@ use ravana_title::{dump, identity};
 
 use crate::get::Extra;
 use crate::pc::Pc;
+use crate::tables::Found;
 use logs::Logs;
 use model::{Here, Row};
 use saves::{Places, Shelf};
@@ -175,6 +177,15 @@ pub(crate) struct Screen {
     /// The settings file changes go to; `None` when Ravana may not write
     /// the one it read, so changes last for this start alone.
     file: Option<PathBuf>,
+    /// Whether the BCPack tables are imported and checked, read as the
+    /// screen opens and after each look for them.
+    pub(crate) tables: bool,
+    /// The D3D12 SDK version of this Windows' own runtime, read as the
+    /// screen opens; none where it does not read.
+    pub(crate) windows_d3d12: Option<u32>,
+    /// Whether ray tracing on the RT cores has had its pipelines built in
+    /// this home, read as the screen opens.
+    pub(crate) rt_cores_warmed: bool,
 }
 
 impl Screen {
@@ -184,16 +195,42 @@ impl Screen {
             pc: &self.pc,
             known: self.build.known(),
             kept: &self.kept,
+            tables: self.tables,
+            windows_d3d12: self.windows_d3d12,
         }
+    }
+
+    /// Whether Enter on the settings page looks for the BCPack tables: their
+    /// row is chosen and they are not here.
+    pub(crate) fn imports(&self) -> bool {
+        self.imports_at(self.row)
+    }
+
+    /// Whether Enter on the settings page would look for the BCPack tables
+    /// with its row `row` chosen.
+    pub(crate) fn imports_at(&self, row: usize) -> bool {
+        Row::ALL.get(row) == Some(&Row::Tables) && !self.tables
     }
 
     /// The download Enter fetches on the settings page: the one chosen,
     /// when its files are not here.
     pub(crate) fn fetches(&self) -> Option<Extra> {
-        match Row::ALL.get(self.row) {
+        self.fetches_at(self.row)
+    }
+
+    /// The download Enter would fetch on the settings page with its row
+    /// `row` chosen, when its files are not here.
+    pub(crate) fn fetches_at(&self, row: usize) -> Option<Extra> {
+        match Row::ALL.get(row) {
             Some(&Row::Get(extra)) if !self.kept.contains(&extra) => Some(extra),
             _ => None,
         }
+    }
+
+    /// Whether D fetches DLSS's files on the settings page: the card is an
+    /// NVIDIA RTX card, which would use them, and they are not here.
+    pub(crate) fn wants_dlss(&self) -> bool {
+        self.pc.rtx() && !self.kept.contains(&Extra::Dlss)
     }
 
     /// What the saves page offers, top to bottom.
@@ -354,6 +391,8 @@ enum Next {
     Stay,
     /// Fetch a download, then come back.
     Fetch(Extra),
+    /// Look for the BCPack tables and import them, then come back.
+    Import,
     /// Start the game.
     Play,
     /// Leave without starting it.
@@ -440,6 +479,7 @@ fn open(config: &Config) -> (Screen, Receiver<Build>) {
         Some((_, executable)) => (Build::Reading, read_build(executable.clone())),
         None => (Build::Unread, mpsc::channel().1),
     };
+    let tables = crate::tables::ready(config);
     let screen = Screen {
         config: config.clone(),
         pc: Pc::look(),
@@ -448,8 +488,11 @@ fn open(config: &Config) -> (Screen, Receiver<Build>) {
         shelf,
         logs: Logs::read(&config.logs_dir()),
         kept: crate::get::kept(config),
+        tables,
+        windows_d3d12: crate::get::windows_d3d12(),
+        rt_cores_warmed: crate::warm::rt_cores_warmed(config),
         page: Page::Settings,
-        row: first_row(),
+        row: opening_row(tables),
         offered: model::game_settings(),
         game_values: game_values(config),
         game_row: 0,
@@ -477,6 +520,17 @@ fn game_values(config: &Config) -> BTreeMap<String, String> {
 /// The first setting a start honours.
 fn first_row() -> usize {
     Row::ALL.iter().position(|row| row.honoured()).unwrap_or(0)
+}
+
+/// The row the screen opens on: the BCPack tables' while they are not here,
+/// `tables` false, as a start needs them, so the screen shows what is
+/// missing and Enter imports it; else the first setting a start honours.
+fn opening_row(tables: bool) -> usize {
+    Row::ALL
+        .iter()
+        .position(|row| *row == Row::Tables)
+        .filter(|_| !tables)
+        .unwrap_or_else(first_row)
 }
 
 /// The game `config` names or finds: its folder and id, and its
@@ -559,6 +613,8 @@ fn show(screen: &mut Screen, keys: &Keys, surface: &Surface, build: &Receiver<Bu
         }
         match answer(screen, key) {
             Next::Stay => {}
+            Next::Import => looked(screen, &crate::tables::places()),
+            Next::Play if !may_start(screen, &crate::tables::places()) => {}
             Next::Fetch(extra) => {
                 let _ = console.write_all(redraw.clear(columns).as_bytes());
                 fetched(screen, extra, crate::get::fetch);
@@ -585,6 +641,58 @@ fn fetched(screen: &mut Screen, extra: Extra, fetch: Fetch) {
         Err(error) => (Tone::Failed, format!("Not fetched: {error:#}")),
     });
     screen.kept = crate::get::kept(&screen.config);
+}
+
+/// Looks for the BCPack tables in `folders`, as Enter on their row asks,
+/// and imports the first file that is them; the news says where they came
+/// from, or where to put them.
+fn looked(screen: &mut Screen, folders: &[PathBuf]) {
+    let found =
+        crate::tables::find_or_import(&screen.config, folders, (TABLES_BYTES, TABLES_SHA256));
+    screen.news = Some(match found {
+        Ok(Found::Ready) => (Tone::Done, String::from("The BCPack tables are ready.")),
+        Ok(Found::Imported(from)) => (
+            Tone::Done,
+            format!(
+                "The BCPack tables are ready: imported from {}.",
+                crate::words::shown_path(&from)
+            ),
+        ),
+        Ok(Found::Missing) => (
+            Tone::Failed,
+            format!(
+                "No BCPack tables found. {}, then press Enter here again; {}.",
+                capitalised(crate::tables::PUT),
+                crate::tables::ANYWHERE
+            ),
+        ),
+        Err(error) => (Tone::Failed, format!("Not imported: {error:#}")),
+    });
+    screen.tables = crate::tables::ready(&screen.config);
+}
+
+/// `text` with its first letter a capital.
+fn capitalised(text: &str) -> String {
+    let mut letters = text.chars();
+    letters.next().map_or_else(String::new, |first| {
+        first.to_uppercase().chain(letters).collect()
+    })
+}
+
+/// Whether a start may go on: the BCPack tables imported and checked, or
+/// imported now, without a word, from the first file in `folders` that is
+/// them; else the news says why not and what to do, and the screen stays.
+fn may_start(screen: &mut Screen, folders: &[PathBuf]) -> bool {
+    let found =
+        crate::tables::find_or_import(&screen.config, folders, (TABLES_BYTES, TABLES_SHA256));
+    screen.tables = matches!(found, Ok(Found::Ready | Found::Imported(_)));
+    if !screen.tables {
+        screen.news = Some((
+            Tone::Failed,
+            format!("Not started. {}", crate::tables::refused()),
+        ));
+    }
+    screen.tables
 }
 
 /// Does what `key` asks on the page shown.
@@ -632,14 +740,18 @@ fn turn(screen: &mut Screen, page: Page) {
 }
 
 /// Does what `key` asks on the settings page: Enter fetches the download
-/// chosen when its files are not here, and starts the game otherwise.
+/// chosen when its files are not here, looks for the BCPack tables when
+/// their row is chosen and they are not here, and starts the game
+/// otherwise; D fetches DLSS's files where the RTX card lacks them.
 fn settings_key(screen: &mut Screen, key: Key) -> Next {
     if let Some(row) = moved(screen.row, Row::ALL.len() - 1, key) {
         screen.row = row;
         return Next::Stay;
     }
     match key {
+        Key::Enter if screen.imports() => return Next::Import,
         Key::Enter => return screen.fetches().map_or(Next::Play, Next::Fetch),
+        Key::Char('d' | 'D') if screen.wants_dlss() => return Next::Fetch(Extra::Dlss),
         Key::Escape | Key::Char('q' | 'Q') => return Next::Quit,
         Key::Left | Key::Right => change(screen, key == Key::Left),
         Key::Char('g' | 'G') | Key::Tab => turn(screen, Page::Game),
@@ -712,6 +824,8 @@ fn change(screen: &mut Screen, back: bool) {
         pc: &screen.pc,
         known: screen.build.known(),
         kept: &screen.kept,
+        tables: screen.tables,
+        windows_d3d12: screen.windows_d3d12,
     };
     let changes = model::step(row, &mut screen.config, here, back);
     screen.write(&changes, before);
@@ -886,8 +1000,8 @@ pub(crate) mod tests {
     use super::model::tests::{config, laptop};
     use super::saves::{Places, Shelf};
     use super::{
-        Build, Game, KEPT, Next, Opening, Page, RAYS_KEPT, Row, Screen, answer, fetched, first_row,
-        moved, wanted,
+        Build, Game, Next, Opening, Page, RAYS_KEPT, Row, Screen, answer, fetched, first_row,
+        looked, may_start, moved, wanted,
     };
     use crate::cli::{Cli, parse_from};
     use crate::get::Extra;
@@ -913,6 +1027,9 @@ pub(crate) mod tests {
             },
             logs: Logs::default(),
             kept: Vec::new(),
+            tables: true,
+            windows_d3d12: None,
+            rt_cores_warmed: false,
             page: Page::Settings,
             row: first_row(),
             offered: super::model::game_settings(),
@@ -950,6 +1067,27 @@ pub(crate) mod tests {
     fn refused(_: &Config, _: Extra) -> anyhow::Result<String> {
         Err(anyhow::anyhow!("the server answered 503 to a part request")
             .context("reading the release archive"))
+    }
+
+    /// D asks for DLSS's files from any row while the RTX card lacks them,
+    /// as Enter on their row does; once they are here, or on a card that is
+    /// not an RTX card, D does nothing and nothing is fetched.
+    #[test]
+    fn d_gets_dlss_where_the_rtx_card_lacks_it() {
+        let home = tempfile::tempdir().unwrap();
+        let mut screen = screen_in(home.path());
+        assert!(screen.wants_dlss());
+        assert_eq!(
+            answer(&mut screen, Key::Char('d')),
+            Next::Fetch(Extra::Dlss)
+        );
+        fetched(&mut screen, Extra::Dlss, placed);
+        assert!(!screen.wants_dlss());
+        assert_eq!(answer(&mut screen, Key::Char('D')), Next::Stay);
+        let mut other = screen_in(home.path());
+        other.pc.card = Some(String::from("AMD Radeon RX 7900 XTX"));
+        assert!(!other.wants_dlss());
+        assert_eq!(answer(&mut other, Key::Char('d')), Next::Stay);
     }
 
     /// Enter on a download whose files are not here asks for it, and the
@@ -1032,7 +1170,7 @@ pub(crate) mod tests {
     fn answers_keys() {
         let home = tempfile::tempdir().unwrap();
         let mut screen = screen_in(home.path());
-        assert_eq!(Row::ALL[screen.row], Row::Setting(Setting::Upscaling));
+        assert_eq!(Row::ALL[screen.row], Row::Setting(Setting::Preset));
         assert_eq!(answer(&mut screen, Key::Enter), Next::Play);
         assert_eq!(answer(&mut screen, Key::Escape), Next::Quit);
         assert_eq!(answer(&mut screen, Key::Char('q')), Next::Quit);
@@ -1241,10 +1379,10 @@ pub(crate) mod tests {
         assert!(!home.path().join("ravana.toml").exists());
     }
 
-    /// A change is written as it is made and reads back; a setting this
-    /// build lacks is kept and the news says so; a write Ravana refuses
-    /// puts the setting back and says why; reset keeps what this build
-    /// lacks.
+    /// A change is written as it is made and reads back, the textures'
+    /// setting among them; reset puts both back to their defaults, taking
+    /// their keys out of the file; a write Ravana refuses puts the setting
+    /// back and says why.
     #[test]
     fn writes_each_change() {
         let home = tempfile::tempdir().unwrap();
@@ -1264,25 +1402,32 @@ pub(crate) mod tests {
             .iter()
             .position(|row| *row == Row::Setting(Setting::Textures))
             .unwrap();
-        let before = screen.config.clone();
         answer(&mut screen, Key::Right);
-        assert_eq!(screen.config, before);
-        assert_eq!(screen.news, Some((Tone::Warning, String::from(KEPT))));
-        assert_eq!(std::fs::read_to_string(&file).unwrap(), text);
+        assert_eq!(screen.news, None);
+        assert_eq!(
+            screen.config.graphics.texture_detail,
+            TextureDetail::OnDemand
+        );
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert!(text.contains("texture_detail = \"on-demand\""), "{text}");
         answer(&mut screen, Key::Char('r'));
         assert_eq!(
             screen.news.as_ref().map(|(tone, _)| *tone),
             Some(Tone::Done)
         );
-        assert_eq!(
-            std::fs::read_to_string(&file).unwrap(),
-            "[graphics]\ntexture_detail = \"all\"\n\n[game]\n"
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert!(
+            !text.contains("texture_detail") && !text.contains("frame_rate"),
+            "{text}"
         );
         let game = home.path().join("game");
         std::fs::create_dir_all(&game).unwrap();
         screen.config.game_dir = Some(game.clone());
         screen.file = Some(game.join("ravana.toml"));
-        screen.row = 4;
+        screen.row = Row::ALL
+            .iter()
+            .position(|row| *row == Row::Setting(Setting::Display))
+            .unwrap();
         let before = screen.config.clone();
         answer(&mut screen, Key::Right);
         assert_eq!(screen.config, before);
@@ -1299,7 +1444,7 @@ pub(crate) mod tests {
         assert!(said.starts_with("Kept for this start only"), "{said}");
     }
 
-    /// With ray tracing on the card's ray-tracing hardware the arrows leave
+    /// With ray tracing on the card's RT cores the arrows leave
     /// the dark areas as they are, writing nothing, and the news says they
     /// take effect only with ray tracing off; with it off they change as
     /// before.
@@ -1394,5 +1539,40 @@ pub(crate) mod tests {
             far.news.as_ref().map(|(tone, _)| *tone),
             Some(Tone::Warning)
         );
+    }
+
+    /// Enter on the BCPack tables' row while they are not here looks for
+    /// them, and finding none in the folders looked in says where to put
+    /// them; a start without them is refused, the news saying why and what
+    /// to do, and the screen stays.
+    #[test]
+    fn a_start_without_the_tables_is_refused() {
+        let home = tempfile::tempdir().unwrap();
+        let mut screen = screen_in(home.path());
+        screen.tables = false;
+        screen.row = Row::ALL.iter().position(|row| *row == Row::Tables).unwrap();
+        assert!(screen.imports());
+        assert_eq!(answer(&mut screen, Key::Enter), Next::Import);
+        let empty = tempfile::tempdir().unwrap();
+        let folders = vec![empty.path().to_path_buf()];
+        looked(&mut screen, &folders);
+        let (tone, words) = screen.news.clone().unwrap();
+        assert_eq!(tone, Tone::Failed);
+        assert!(words.starts_with("No BCPack tables found."), "{words}");
+        assert!(
+            words.contains("beside ravana.exe, in Downloads or on the Desktop"),
+            "{words}"
+        );
+        assert!(!screen.tables);
+        assert!(!may_start(&mut screen, &folders));
+        let (tone, words) = screen.news.clone().unwrap();
+        assert_eq!(tone, Tone::Failed);
+        assert!(
+            words.starts_with("Not started. The BCPack tables are not here"),
+            "{words}"
+        );
+        assert!(words.contains("ravana get bcpack FILE"), "{words}");
+        screen.tables = true;
+        assert!(!screen.imports());
     }
 }

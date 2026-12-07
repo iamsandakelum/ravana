@@ -14,13 +14,16 @@ use crate::emit::EmitError;
 use crate::emit::binding::{StructureView, UserWord, WordKind};
 use crate::emit::console_signature::{self, ConsoleSignatures};
 use crate::emit::early_depth::{EARLY_DEPTH, EarlyDepth};
+use crate::emit::exports::by_export;
 use crate::emit::ladder::{Emitted, Ladder, Rung};
+use crate::emit::named::whole_mesh_records;
 use crate::emit::program::Finished;
+use crate::emit::quad_mask::give_position;
 use crate::emit::samplers::StaticSampler;
 use crate::emit::switches::LadderSwitches;
 use crate::front::FrontError;
 use crate::lift::{self, Lift, Lifted, Outcome};
-use crate::lower::options::{HostFacts, LowerModes, LowerSwitches};
+use crate::lower::options::{HostFacts, LowerModes, LowerSwitches, NodeTests};
 use crate::lower::{LowerInput, LowerOutput, Refusal, lower};
 use crate::native::{self, Stage};
 use crate::prepare::{Prepared, prepare, prepare_form};
@@ -173,19 +176,23 @@ pub fn translate_ranked(
 /// Translates the console container `data` as [`translate_ranked`] does,
 /// with `lift` deciding whether a listed program's walks become host ray
 /// queries. A listed program whose lifted form fails a check, its front or
-/// its lowering is translated with its walks, the reason noted.
+/// its lowering is translated with its walks, the reason noted; while the
+/// structures are not built, with its walks' roots the constant
+/// the lowering's `unbuilt_root` gives, where that form is made.
 pub fn translate_lifted(
     data: &[u8],
     options: &Options,
     lift: Lift,
 ) -> (Result<HostProgram, TranslateError>, Option<Rung>) {
-    match readied(data) {
+    match readied(data, options) {
         Ok((container, program, prepared, signatures)) => {
+            let options = &for_program(options, lift::key(data));
             let ladder = Ladder {
                 native: &program,
                 signatures: &signatures,
                 options,
                 digest: container.digest,
+                key: lift::key(data),
                 accc_only: container.part(Tag::DXIL).is_none(),
                 modes: LowerModes::default(),
             };
@@ -195,7 +202,7 @@ pub fn translate_lifted(
                     Outcome::Unlisted => {}
                     Outcome::Kept(why) => kept = Some(why),
                     Outcome::Lifted(form, walks) => {
-                        match lifted_run(&ladder, &program, &prepared, form) {
+                        match form_run(&ladder, &program, &prepared, form) {
                             Ok((mut made, rung)) => {
                                 made.lift =
                                     Some(Lifted::Walks(u32::try_from(walks).unwrap_or(u32::MAX)));
@@ -205,6 +212,13 @@ pub fn translate_lifted(
                         }
                     }
                 }
+            }
+            if let Some(root) = crate::lower::unbuilt_root(options.switches.node_tests)
+                && let Some(form) = lift::rooted(lift::key(data), &prepared, root)
+                && let Ok((mut made, rung)) = form_run(&ladder, &program, &prepared, form)
+            {
+                made.lift = kept.map(Lifted::Kept);
+                return (Ok(made), Some(rung));
             }
             let (result, rung) = ladder.run(&prepared);
             let result = result.map(|mut made| {
@@ -217,10 +231,22 @@ pub fn translate_lifted(
     }
 }
 
-/// The ladder's program of `form`, the lifted form of `program` readied as
-/// `prepared`, with its rung; why not where its front, its proofs of
-/// per-lane resource loops or its lowering fail.
-fn lifted_run(
+/// `options` for the program of key `key`: where node tests miss, as the
+/// title's structures are not built, a program of shadow rays meets the
+/// stand-in occluder instead.
+fn for_program(options: &Options, key: u64) -> Options {
+    let mut own = *options;
+    if own.switches.node_tests == NodeTests::Missed && crate::lower::shadow_rays(key) {
+        own.switches.node_tests = NodeTests::Occluded;
+    }
+    own
+}
+
+/// The ladder's program of `form`, an edited form of `program` readied as
+/// `prepared`, its walks lifted or their roots made constant, with its
+/// rung; why not where its front, its proofs of per-lane resource loops or
+/// its lowering fail.
+fn form_run(
     ladder: &Ladder<'_>,
     program: &native::Program,
     prepared: &Prepared,
@@ -241,30 +267,51 @@ fn lifted_run(
 }
 
 /// The container `data` holds, its program, the program readied by the
-/// front end and its signatures.
+/// front end and its signatures; where `options` take mesh records whole,
+/// the tessellation pass stores them so, a pixel program's exports take
+/// the forms `options` give the render targets they write, and where they
+/// ask for a pixel program's quad-mask form, its signature reads the
+/// position in the row they give where it reads none.
 ///
 /// # Errors
 ///
-/// Returns why the container cannot be read, the front end's error, or a
-/// signature the translation does not take.
-fn readied(
-    data: &[u8],
-) -> Result<(Container<'_>, native::Program, Prepared, ConsoleSignatures), TranslateError> {
+/// Returns why the container cannot be read, the front end's error, a
+/// signature the translation does not take, or a quad-mask form whose
+/// position row holds another input.
+fn readied<'a>(
+    data: &'a [u8],
+    options: &Options,
+) -> Result<(Container<'a>, native::Program, Prepared, ConsoleSignatures), TranslateError> {
     let container = Container::parse(data)?;
     let part = container
         .part(Tag::DXIL)
         .or_else(|| container.part(Tag::ACCC))
         .ok_or(ShaderError::Malformed(NO_PART))?;
     let programs = native::programs(part)?;
-    let program = programs
+    let mut program = programs
         .into_iter()
         .find(|program| kind_of(program.stage).is_some())
         .ok_or(Refusal {
             offset: 0,
             reason: NO_STAGE,
         })?;
+    if options.switches.mesh_records {
+        whole_mesh_records(lift::key(data), &mut program);
+    }
+    let exports = options.switches.colour_exports;
+    if program.stage == Stage::Ps
+        && !exports.full()
+        && let Ok(read) = signatures_of(&container, program.stage)
+    {
+        program.export_as(by_export(&read.outputs, exports));
+    }
     let prepared = prepare(&program)?;
-    let signatures = signatures_of(&container, program.stage)?;
+    let mut signatures = signatures_of(&container, program.stage)?;
+    if let Some(row) = options.switches.quad_mask
+        && program.stage == Stage::Ps
+    {
+        give_position(&mut signatures, row).map_err(|reason| Refusal { offset: 0, reason })?;
+    }
     Ok((container, program, prepared, signatures))
 }
 
@@ -296,23 +343,30 @@ fn signatures_of(container: &Container<'_>, stage: Stage) -> Result<ConsoleSigna
 }
 
 /// One emission of `program`, readied as `prepared`, with `signatures`, in
-/// `modes`: the early test a pixel program is given decided, the lowering
-/// and its host program, the decision counted where the lowering
-/// succeeds, with the blocks where code needed every lane of a console
-/// wave and did not have them.
+/// `modes`, its container's key `key`: the early test a pixel program is
+/// given decided, never for a quad-mask form, the lowering and its host
+/// program, the decision counted where the lowering succeeds, with the
+/// blocks where code needed every lane of a console wave and did not have
+/// them.
 pub(super) fn emit(
     program: &native::Program,
     prepared: &Prepared,
     signatures: &ConsoleSignatures,
-    (options, modes): (&Options, LowerModes),
+    (options, modes, key): (&Options, LowerModes, u64),
 ) -> Emitted {
-    let early = EarlyDepth::of_program(program, &signatures.outputs, options.switches.early_depth);
+    let switches = options.switches;
+    let early = EarlyDepth::of_program(
+        program,
+        &signatures.outputs,
+        switches.early_depth && switches.quad_mask.is_none(),
+    );
     let lowered = lower(&LowerInput {
+        program: key,
         native: program,
         prepared,
         signatures,
         host: options.host,
-        switches: options.switches,
+        switches,
         modes,
     });
     if lowered.outcome.is_ok() {

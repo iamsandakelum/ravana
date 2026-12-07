@@ -11,7 +11,7 @@ use windows::Win32::Graphics::Direct3D12::{
 };
 
 use super::find::{Shape, depth_32, depth_like, light_place, stencil_plane, suits, twice};
-use super::passes::{GRID_BYTES, Step, TILE_BYTES, constants, steps};
+use super::passes::{GAME_LENS, GRID_BYTES, Lens, Step, TILE_BYTES, constants, steps};
 use super::{
     Amount, FLOOR_MOST, Known, Left, Program, Reflected, Settings, Targets, counted, layer,
     layer_names, plan, program_among, read_amount, read_creases, read_floor, read_haze,
@@ -278,17 +278,17 @@ fn reflections_by_layer() {
 }
 
 /// Each program has its own place in the counts, and the line of what
-/// came after each tells every program's frames and dispatches followed
-/// and dispatches left, in that order.
+/// came after each tells every program's dispatches followed and
+/// dispatches left, in that order.
 #[test]
 fn counts_each_program() {
     for (at, program) in Program::ALL.into_iter().enumerate() {
         assert_eq!(program.index(), at);
     }
-    let counts = [[64, 64, 0], [64, 64, 1], [63, 126, 0], [0, 0, 5]];
+    let counts = [[64, 0], [64, 1], [126, 0], [0, 5]];
     assert_eq!(
         counted(&counts),
-        "Emitted 64, 64, 0; Diffuse 64, 64, 1; Reflections 63, 126, 0; Haze 0, 0, 5"
+        "Emitted 64, 0; Diffuse 64, 1; Reflections 126, 0; Haze 0, 5"
     );
 }
 
@@ -417,10 +417,27 @@ fn passes_and_groups() {
         steps(Program::Reflections, &targets, false)[2],
         (Step::Reflect, [161, 90, 1])
     );
-    assert_eq!((TILE_BYTES, GRID_BYTES), (995_344, 691_200));
+    assert_eq!((TILE_BYTES, GRID_BYTES), (1_032_224, 691_200));
 }
 
-/// The constants hold the depth's size, the share and level, the depth's
+/// A camera reads from a near plane above zero and a vertical field of
+/// view between a hundredth of a radian and a half turn, the passes taking
+/// the tangent of half of it; the game's own on a Series X, 0.15 metres
+/// and 0.6606 radians, is the one taken before its upscaler names one.
+#[test]
+fn lenses_read_the_games_camera() {
+    let lens = Lens::named(0.15, 0.6606).unwrap();
+    assert!((lens.near - 0.15).abs() < f32::EPSILON);
+    assert!((lens.half_height - 0.342_86).abs() < 1e-4);
+    assert!((GAME_LENS.half_height - lens.half_height).abs() < 1e-4);
+    assert!((GAME_LENS.near - lens.near).abs() < f32::EPSILON);
+    assert_eq!(Lens::named(0.0, 0.66), None);
+    assert_eq!(Lens::named(f32::INFINITY, 0.66), None);
+    assert_eq!(Lens::named(0.15, 0.0), None);
+    assert_eq!(Lens::named(0.15, 3.2), None);
+}
+
+/// The constants hold the depth's size, the share and level, the lens's
 /// near plane and field of view, the creases, the slow mean's rate, the
 /// ceiling, the haze's ceiling and the switch for the fill light's own
 /// light, in that order.
@@ -445,6 +462,10 @@ fn constants_in_order() {
             floor: 0.25,
             ..settings
         },
+        Lens {
+            near: 0.15,
+            half_height: 0.5,
+        },
     );
     let floats: Vec<f32> = words[2..]
         .iter()
@@ -453,7 +474,7 @@ fn constants_in_order() {
     assert_eq!(words[..2], [1920, 1080]);
     assert_eq!(
         floats,
-        [0.7, 0.0, 0.1, 0.45, 0.5, 2.0, 0.04, 4.0, 1.5, 1.0, 0.25]
+        [0.7, 0.0, 0.15, 0.5, 0.5, 2.0, 0.04, 4.0, 1.5, 1.0, 0.25]
     );
 }
 

@@ -258,7 +258,7 @@ pub(crate) mod tests {
     /// it: 80 columns wide, without colour, in the square set.
     const HEAD: &str = "\
 ┌──────────────────────────────────────────────────────────────────────────────┐
-│ RAVANA 1.0.0 · census                                                        │
+│ RAVANA 0.2.0-beta1 · census                                                  │
 ├──────────────────────────────────────────────────────────────────────────────┤
 │ game      D:\\Games\\MyDump · the folder ravana.exe is in                      │
 │ program   game_scarlett_master.exe and 16 libraries beside it                │
@@ -436,7 +436,7 @@ pub(crate) mod tests {
             }
         }
         let lines = layout(&census, false).lines();
-        assert_eq!(lines[0], "RAVANA 1.0.0 · census");
+        assert_eq!(lines[0], "RAVANA 0.2.0-beta1 · census");
         assert_eq!(
             lines[2],
             r"game      D:\Games\MyDump · the folder ravana.exe is in"

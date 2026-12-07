@@ -1,13 +1,15 @@
 //! The store of token textures: every complete one on the card by its name,
 //! with its users, the tokens that show it and the open changes that took
 //! it. One whose users are gone is kept while the card's budget leaves room
-//! for it, least recently kept first to go; a later change of the same name
+//! for it under the line copies of title memory are kept under, least
+//! recently kept first to go; a later change of the same name
 //! takes it back with no read, detile, upload or card copy. The title's
 //! pool count never holds a kept texture.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::Arc;
 
+use super::super::pool::Spot;
 use super::detile::Levels;
 use super::record::{Hashes, Name};
 use super::{Count, Counts, Premise};
@@ -61,6 +63,9 @@ pub struct Figures {
     pub used: u64,
     /// What it may use of it.
     pub budget: u64,
+    /// The line copies of title memory are kept under on the card; 0 for
+    /// none known.
+    pub line: u64,
     /// The bytes lying free in the blocks textures are cut from.
     pub free: u64,
     /// The submissions started so far.
@@ -73,10 +78,18 @@ pub struct Figures {
 
 impl Figures {
     /// The use the store keeps the card under: the budget less the larger
-    /// of a sixteenth of it and 256 MiB.
+    /// of a sixteenth of it and 256 MiB, and no higher than the line copies
+    /// of title memory are kept under, where they are refused the card's
+    /// room, so that textures no token shows never take it from them.
     pub fn target(&self) -> u64 {
-        self.budget
-            .saturating_sub((self.budget / 16).max(LEAST_RESERVE))
+        let target = self
+            .budget
+            .saturating_sub((self.budget / 16).max(LEAST_RESERVE));
+        if self.line == 0 {
+            target
+        } else {
+            target.min(self.line)
+        }
     }
 
     /// The room kept for the next textures: a sixteenth of the budget, held
@@ -277,5 +290,67 @@ impl Store {
     /// The textures kept and their bytes.
     pub(super) fn kept(&self) -> (usize, u64) {
         (self.kept.len(), self.kept_bytes)
+    }
+
+    /// The kept textures lying in `spots`, blocks leaving the card, leave
+    /// the store, their bytes going as of the submissions started and frame
+    /// `at`, counted: how many, and their bytes.
+    pub(super) fn drop_in(
+        &mut self,
+        spots: &[Spot],
+        (started, frame): (u64, u64),
+        counts: &Counts,
+    ) -> (u64, u64) {
+        let lying: Vec<u64> = self
+            .kept
+            .iter()
+            .filter(|(_, name)| {
+                self.by_name.get(name).is_some_and(|stored| {
+                    stored
+                        .levels
+                        .made()
+                        .and_then(|texture| texture.spot())
+                        .is_some_and(|spot| spots.contains(&spot))
+                })
+            })
+            .map(|(&since, _)| since)
+            .collect();
+        let mut dropped = (0, 0);
+        for since in lying {
+            let Some(name) = self.kept.remove(&since) else {
+                continue;
+            };
+            let Some(stored) = self.by_name.remove(&name) else {
+                continue;
+            };
+            self.kept_bytes = self.kept_bytes.saturating_sub(stored.bytes);
+            self.going.push_back(Going {
+                started,
+                frame,
+                bytes: stored.bytes,
+            });
+            dropped.0 += 1;
+            dropped.1 += stored.bytes;
+        }
+        counts.add(Count::KeptLeft, dropped.0);
+        counts.add(Count::KeptLeftBytes, dropped.1);
+        dropped
+    }
+
+    /// The users of the store's texture of `name`, 0 for none.
+    pub(super) fn users(&self, name: Name) -> u32 {
+        self.by_name.get(&name).map_or(0, |stored| stored.users)
+    }
+
+    /// The store's texture of `name` is `new` from now on where it was
+    /// `old`, moved out of a block leaving the card.
+    pub(super) fn moved(&mut self, name: Name, old: &Arc<Levels>, new: &Arc<Levels>) {
+        if let Some(stored) = self
+            .by_name
+            .get_mut(&name)
+            .filter(|stored| Arc::ptr_eq(&stored.levels, old))
+        {
+            stored.levels = Arc::clone(new);
+        }
     }
 }

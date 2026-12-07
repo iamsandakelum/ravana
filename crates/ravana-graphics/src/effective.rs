@@ -1,8 +1,8 @@
 //! What runs of the ray tracing, upscaling and frame generation asked for,
 //! spec 15 3.1.6: read once from the variables the launcher gives the
-//! game, the one answer every reader takes. A value this build has no way
-//! of running runs as the build does, with the reason, and the start lines
-//! under target `d3d12` say so once.
+//! game, the one answer every reader takes. A value that cannot run as
+//! asked runs as the build can, with the reason, and the start lines under
+//! target `d3d12` say so once.
 
 use std::fmt;
 use std::str::FromStr;
@@ -10,10 +10,6 @@ use std::sync::OnceLock;
 
 use ravana_core::graphics::{FrameGeneration, FrameKind, RayTracing, Upscaling};
 use ravana_core::switches::Text;
-
-/// Why a value runs other than as asked while this build has no way of
-/// running it.
-pub const NOT_BUILT: &str = "not in this build yet";
 
 /// The ray tracing asked for.
 static RAY_TRACING: Text = Text::new("RAVANA_RAY_TRACING");
@@ -71,21 +67,32 @@ pub struct Effective {
 
 impl Effective {
     /// What this build runs of `ray_tracing`, `upscaling` and
-    /// `frame_generation` asked for, one arm a setting, DLSS running when
-    /// `dlss` says it started and its frame generation when `generation`
-    /// does.
+    /// `frame_generation` asked for, one arm a setting, DLSS or FSR running
+    /// when `started` says the one asked started, and the frame generation
+    /// asked, DLSS's or FSR's, when `generation` does.
     pub const fn of(
         ray_tracing: RayTracing,
         upscaling: Upscaling,
         frame_generation: FrameGeneration,
-        dlss: Result<(), &'static str>,
+        started: Result<(), &'static str>,
         generation: Result<(), &'static str>,
     ) -> Self {
         Self {
             ray_tracing: rays(ray_tracing),
-            upscaling: upscaler(upscaling, dlss),
+            upscaling: upscaler(upscaling, started),
             frame_generation: frames(frame_generation, generation),
         }
+    }
+
+    /// `self` with the game's own upscaling, where it was asked, answered
+    /// by `answer`, AMD FSR or DLSS at the console's own sizes in place of
+    /// the console's network, when one does.
+    #[must_use]
+    pub const fn answered(mut self, answer: Option<Upscaling>) -> Self {
+        if let (Upscaling::Game, Some(runs)) = (self.upscaling.asked, answer) {
+            self.upscaling.runs = runs;
+        }
+        self
     }
 }
 
@@ -98,16 +105,16 @@ const fn rays(asked: RayTracing) -> Outcome<RayTracing> {
     Outcome::as_asked(asked)
 }
 
-/// Upscaling's arm: the game's own as asked, DLSS when it started, else
-/// the game's own with the reason it did not, and FSR not running yet.
-const fn upscaler(asked: Upscaling, dlss: Result<(), &'static str>) -> Outcome<Upscaling> {
+/// Upscaling's arm: the game's own as asked, DLSS or FSR when `started`
+/// says the one asked started, else the game's own with the reason it did
+/// not.
+const fn upscaler(asked: Upscaling, started: Result<(), &'static str>) -> Outcome<Upscaling> {
     match asked {
         Upscaling::Game => Outcome::as_asked(asked),
-        Upscaling::Dlss(_) => match dlss {
+        Upscaling::Dlss(_) | Upscaling::Fsr(_) => match started {
             Ok(()) => Outcome::as_asked(asked),
             Err(why) => Outcome::instead(asked, Upscaling::Game, why),
         },
-        Upscaling::Fsr(_) => Outcome::instead(asked, Upscaling::Game, NOT_BUILT),
     }
 }
 
@@ -117,8 +124,9 @@ pub const DYNAMIC_NOT_BUILT: &str =
 
 /// Frame generation's arm: DLSS's as asked once `generation` says it
 /// started, the frames shown capped at the first present by what the card
-/// answers, its own choice of them as two; else off with the reason; FSR's
-/// not made yet.
+/// answers, its own choice of them as two; FSR's as asked once it says
+/// AMD's libraries are loaded beside an upscaler that notes its inputs;
+/// else off with the reason.
 const fn frames(
     asked: FrameGeneration,
     generation: Result<(), &'static str>,
@@ -130,10 +138,10 @@ const fn frames(
             | FrameGeneration::Dlss3x
             | FrameGeneration::Dlss4x
             | FrameGeneration::Dlss5x
-            | FrameGeneration::Dlss6x,
+            | FrameGeneration::Dlss6x
+            | FrameGeneration::Fsr2x,
             Ok(()),
         ) => Outcome::as_asked(asked),
-        (FrameGeneration::Fsr2x, _) => Outcome::instead(asked, FrameGeneration::Off, NOT_BUILT),
         (FrameGeneration::DlssDynamic, Ok(())) => {
             Outcome::instead(asked, FrameGeneration::Dlss2x, DYNAMIC_NOT_BUILT)
         }
@@ -169,6 +177,7 @@ pub fn effective() -> &'static Effective {
             crate::upscale::started(),
             crate::upscale::generating(),
         )
+        .answered(crate::upscale::answered())
     })
 }
 
@@ -248,13 +257,23 @@ const fn frames_kind(frames: FrameGeneration) -> Option<&'static str> {
 /// asked for.
 fn lines(effective: &Effective) -> Vec<Line> {
     let upscaling = effective.upscaling;
-    let mut lines = vec![match (upscaling.why, upscaling.runs) {
-        (None, Upscaling::Dlss(mode)) => Line::tells(format!(
+    let mut lines = vec![match (upscaling.why, upscaling.asked, upscaling.runs) {
+        (None, Upscaling::Game, Upscaling::Dlss(_)) => Line::tells(
+            "upscaling: the game's own, its FidelityFX upscaling answered by DLSS at the Series S's own sizes, through NVIDIA Streamline",
+        ),
+        (None, Upscaling::Game, Upscaling::Fsr(_)) => Line::tells(
+            "upscaling: the game's own, its FidelityFX upscaling answered by AMD FSR at the Series S's own sizes, through AMD's FidelityFX",
+        ),
+        (None, _, Upscaling::Dlss(mode)) => Line::tells(format!(
             "upscaling: DLSS {}, through NVIDIA Streamline",
             mode.name()
         )),
-        (None, _) => Line::tells("upscaling: the game's own upscaler, as the console"),
-        (Some(why), _) => Line::warns(
+        (None, _, Upscaling::Fsr(mode)) => Line::tells(format!(
+            "upscaling: AMD FSR {}, through AMD's FidelityFX",
+            mode.name()
+        )),
+        (None, _, _) => Line::tells("upscaling: the game's own upscaler, as the console"),
+        (Some(why), _, _) => Line::warns(
             format!("upscaling: refused; asked {}: {why}", upscaling.asked.key()),
             upscaler_kind(upscaling.asked),
             why,
@@ -307,7 +326,7 @@ pub fn start() {
 mod tests {
     use ravana_core::graphics::{DlssMode, FrameGeneration, FsrMode, RayTracing, Upscaling};
 
-    use super::{DYNAMIC_NOT_BUILT, Effective, Line, NOT_BUILT, Outcome, lines, read};
+    use super::{DYNAMIC_NOT_BUILT, Effective, Line, Outcome, lines, read};
 
     /// Why DLSS did not start in these tests.
     const NOT_FETCHED: &str = "its files are not fetched (ravana get dlss)";
@@ -316,7 +335,9 @@ mod tests {
     /// warning; DLSS Quality where DLSS did not start runs the game's own,
     /// refused with the reason; DLSS 2x runs off with the same reason; each
     /// such line warns and names whose way was asked for; ray tracing off
-    /// runs as asked, told first without a warning.
+    /// runs as asked, told first without a warning, and FSR's upscaling and
+    /// frame generation as asked once they started, no line warning; FSR's
+    /// frame generation without an upscaler runs off, warning.
     #[test]
     fn unbuilt_ways_run_as_the_build_does() {
         let effective = Effective::of(
@@ -366,14 +387,26 @@ mod tests {
         );
         assert_eq!(off.ray_tracing.runs, RayTracing::Off);
         assert_eq!(off.ray_tracing.why, None);
+        assert_eq!(off.frame_generation.runs, FrameGeneration::Fsr2x);
         let told = lines(&off);
-        assert_eq!(told.len(), 3);
+        assert_eq!(told.len(), 2);
         assert!(!told[0].warns && told[0].message.starts_with("ray tracing: off"));
-        assert!(told[1..].iter().all(|line| line.kind == Some("AMD FSR")));
+        assert!(!told[1].warns && told[1].message.starts_with("upscaling: AMD FSR"));
+        let alone = Effective::of(
+            RayTracing::Off,
+            Upscaling::Game,
+            FrameGeneration::Fsr2x,
+            Err(crate::upscale::NOT_ASKED),
+            Err(crate::upscale::NEEDS_UPSCALER),
+        );
+        assert_eq!(alone.frame_generation.runs, FrameGeneration::Off);
+        let told = lines(&alone);
+        assert!(told[2].warns && told[2].kind == Some("AMD FSR"));
+        assert_eq!(told[2].reason, Some(crate::upscale::NEEDS_UPSCALER));
     }
 
-    /// The defaults run as asked for: one line, the game's own upscaler,
-    /// told without a warning.
+    /// The defaults run as asked for: ray tracing off, then the game's own
+    /// upscaler, each told without a warning.
     #[test]
     fn defaults_run_as_asked() {
         let effective = Effective::of(
@@ -383,22 +416,27 @@ mod tests {
             Err(NOT_FETCHED),
             Err(NOT_FETCHED),
         );
+        assert_eq!(effective.ray_tracing.runs, RayTracing::Off);
         assert_eq!(effective.ray_tracing.why, None);
         assert_eq!(effective.upscaling.why, None);
         assert_eq!(effective.frame_generation.why, None);
+        let told = lines(&effective);
+        assert_eq!(told.len(), 2);
+        assert!(!told[0].warns && told[0].message.starts_with("ray tracing: off"));
         assert_eq!(
-            lines(&effective),
-            [Line {
+            told[1],
+            Line {
                 warns: false,
                 message: String::from("upscaling: the game's own upscaler, as the console"),
                 kind: None,
                 reason: None,
-            }]
+            }
         );
     }
 
     /// DLSS runs as asked once it started, told in one line without a
-    /// warning; FSR still runs the game's own.
+    /// warning; FSR runs as asked once AMD's libraries started, said too,
+    /// and the game's own with the reason when they did not.
     #[test]
     fn dlss_runs_once_started() {
         let effective = Effective::of(
@@ -429,12 +467,29 @@ mod tests {
             Ok(()),
             Err(NOT_FETCHED),
         );
-        assert_eq!(fsr.upscaling.runs, Upscaling::Game);
-        assert_eq!(fsr.upscaling.why, Some(NOT_BUILT));
+        assert_eq!(fsr.upscaling.runs, Upscaling::Fsr(FsrMode::Quality));
+        assert_eq!(fsr.upscaling.why, None);
+        assert_eq!(
+            lines(&fsr)[0].message,
+            "upscaling: AMD FSR Quality, through AMD's FidelityFX"
+        );
+        let unfetched = Effective::of(
+            RayTracing::Software,
+            Upscaling::Fsr(FsrMode::Balanced),
+            FrameGeneration::Off,
+            Err(crate::upscale::ffx::NOT_FETCHED),
+            Err(NOT_FETCHED),
+        );
+        assert_eq!(unfetched.upscaling.runs, Upscaling::Game);
+        assert_eq!(
+            unfetched.upscaling.why,
+            Some(crate::upscale::ffx::NOT_FETCHED)
+        );
     }
 
     /// DLSS's frame generation runs as asked once it started, two to six
-    /// frames shown; DLSS choosing them runs two, said; FSR's is not made.
+    /// frames shown; DLSS choosing them runs two, said; FSR's runs beside
+    /// DLSS's upscaling as asked once AMD's libraries started.
     #[test]
     fn dlss_frames_run_once_started() {
         for asked in [
@@ -470,8 +525,64 @@ mod tests {
             Ok(()),
             Ok(()),
         );
-        assert_eq!(fsr.frame_generation.runs, FrameGeneration::Off);
-        assert_eq!(fsr.frame_generation.why, Some(NOT_BUILT));
+        assert_eq!(fsr.frame_generation.runs, FrameGeneration::Fsr2x);
+        assert_eq!(fsr.frame_generation.why, None);
+    }
+
+    /// The game's own upscaling answered on a Series S runs AMD FSR or
+    /// DLSS with no reason, its line saying what answers it at the
+    /// console's own sizes without a warning; with nothing answering it
+    /// runs as the console's, and an answer leaves a mode asked as it is.
+    #[test]
+    fn the_game_s_own_runs_its_answer() {
+        let game = |answer: Option<Upscaling>| {
+            Effective::of(
+                RayTracing::Software,
+                Upscaling::Game,
+                FrameGeneration::Off,
+                Ok(()),
+                Err(crate::upscale::NOT_ASKED_FRAMES),
+            )
+            .answered(answer)
+        };
+        let fsr = game(Some(Upscaling::Fsr(FsrMode::Quality)));
+        assert_eq!(
+            fsr.upscaling,
+            Outcome {
+                asked: Upscaling::Game,
+                runs: Upscaling::Fsr(FsrMode::Quality),
+                why: None,
+            }
+        );
+        assert_eq!(
+            lines(&fsr),
+            [Line::tells(
+                "upscaling: the game's own, its FidelityFX upscaling answered by AMD FSR at the Series S's own sizes, through AMD's FidelityFX"
+            )]
+        );
+        let dlss = game(Some(Upscaling::Dlss(DlssMode::Quality)));
+        assert_eq!(dlss.upscaling.runs, Upscaling::Dlss(DlssMode::Quality));
+        assert_eq!(
+            lines(&dlss)[0].message,
+            "upscaling: the game's own, its FidelityFX upscaling answered by DLSS at the Series S's own sizes, through NVIDIA Streamline"
+        );
+        let own = game(None);
+        assert_eq!(own.upscaling.runs, Upscaling::Game);
+        assert_eq!(
+            lines(&own),
+            [Line::tells(
+                "upscaling: the game's own upscaler, as the console"
+            )]
+        );
+        let asked = Effective::of(
+            RayTracing::Software,
+            Upscaling::Dlss(DlssMode::Balanced),
+            FrameGeneration::Off,
+            Ok(()),
+            Err(crate::upscale::NOT_ASKED_FRAMES),
+        )
+        .answered(Some(Upscaling::Fsr(FsrMode::Quality)));
+        assert_eq!(asked.upscaling.runs, Upscaling::Dlss(DlssMode::Balanced));
     }
 
     /// A variable reads as its setting's key; unset or unreadable, it asks
@@ -488,7 +599,7 @@ mod tests {
         );
         assert_eq!(
             read::<RayTracing>("RAVANA_RAY_TRACING", None),
-            RayTracing::Software
+            RayTracing::Off
         );
         assert_eq!(
             read::<Upscaling>("RAVANA_UPSCALING", Some("sharper")),

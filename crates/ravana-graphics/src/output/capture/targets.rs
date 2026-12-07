@@ -66,9 +66,10 @@ type Noted = (u64, Arc<PcTexture>, u32, u64);
 static NOTED: Mutex<Vec<Noted>> = Mutex::new(Vec::new());
 
 /// Whether textures a list wants are noted for the frame being built:
-/// the switch is on and `RAVANA_CAPTURE` keeps that frame.
+/// the switch is on and `RAVANA_CAPTURE` keeps that frame, or the frame
+/// watch keeps it whole.
 pub(super) fn noting(frame: u64) -> bool {
-    TARGETS.on() && super::wanted(frame)
+    TARGETS.on() && super::wanted(frame) || super::whole(frame)
 }
 
 /// Notes `copy`, which list number `list` wants in `state`, when that
@@ -166,8 +167,9 @@ fn write_ops(number: u64) {
 
 /// Records into `list`, on `device`, copies of the textures noted for
 /// frame `number` as it is presented, each left in the state the lists
-/// left it in, those noted for earlier frames let go; the copies, each
-/// named by its order, format and size.
+/// left it in, a copy the title's barriers lay out taken to the common
+/// layout and back around its copy, those noted for earlier frames let
+/// go; the copies, each named by its order, format and size.
 pub fn record(device: &ID3D12Device, list: &ID3D12GraphicsCommandList, number: u64) -> Vec<Copy> {
     let taken: Vec<Noted> = {
         let mut noted = NOTED.lock().unwrap_or_else(PoisonError::into_inner);
@@ -183,8 +185,12 @@ pub fn record(device: &ID3D12Device, list: &ID3D12GraphicsCommandList, number: u
     for (order, (_, copy, first, writer)) in taken.iter().enumerate() {
         let state = D3D12_RESOURCE_STATES(copy.state().cast_signed());
         let format = copy.format();
-        let Some(mut made) = Copy::record(device, list, (copy.texture(), state), format, false)
-        else {
+        let (there, back) =
+            crate::list::barrier::laid::bracket(copy, crate::list::barrier::laid::ACCESS_ANY);
+        crate::list::barrier::laid::record_textures(list, &there);
+        let made = Copy::record(device, list, (copy.texture(), state), format, false);
+        crate::list::barrier::laid::record_textures(list, &back);
+        let Some(mut made) = made else {
             continue;
         };
         let shape = unsafe { copy.texture().GetDesc() };
@@ -192,6 +198,7 @@ pub fn record(device: &ID3D12Device, list: &ID3D12GraphicsCommandList, number: u
             "t{order:03}-f{format}-{}x{}",
             shape.Width, shape.Height
         ));
+        made.writer = Some(*writer);
         tracing::info!(target: "host", frame = number, order, format, width = shape.Width, height = shape.Height, first_state = format_args!("{first:#x}"), list = writer, "a texture the kept frame drew");
         copies.push(made);
     }

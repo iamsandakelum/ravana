@@ -6,7 +6,10 @@
 //! each listed walk is replaced in the program form by query steps the
 //! lowering makes ray queries of; everything else is translated as before.
 //! A program not listed, the lift off, or a program whose code fails any
-//! check, translates with its walks.
+//! check, translates with its walks. While the title's structures are not
+//! built, a listed program translated with its walks has every listed
+//! load of a root made a constant (`rooted`), as has a program whose
+//! roots alone are known (`Rooted`).
 //!
 //! A walk, in the program's console code (byte offsets):
 //! - **E**, the block its loop is entered at from outside, and **X**, the
@@ -32,7 +35,9 @@
 //!
 //! Every one of these is checked against the code before anything is
 //! replaced, each check named in the reason a program keeps its walks. A
-//! walk without a body becomes one query at E; one with a body becomes a
+//! walk without a body becomes one query at E, which may split its
+//! non-opaque candidates by facing: one facing away commits, one facing the
+//! ray only lowers a distance the walk keeps; one with a body becomes a
 //! per-lane loop of query steps around the body, which stays as it is.
 
 mod checks;
@@ -71,7 +76,7 @@ pub use crate::emit::binding::{FIRST_STRUCTURE, STRUCTURE_VIEWS};
 
 /// The spare VGPRs a walk with a body takes, above every register the
 /// program names: the proceed flag, then the candidate's fields, then the
-/// committed hit's.
+/// committed hit's and the structure view of the walk that committed it.
 pub(crate) const SPARES: u8 = 16;
 
 /// The registers of a query's node fields, in [`NodeField::slot`] order.
@@ -121,6 +126,10 @@ pub(crate) enum Meaning {
     WeightI,
     /// The second weight, of vertex 2; committed, the value at E on a miss.
     WeightJ,
+    /// Of a walk without a body that splits its non-opaque candidates: the
+    /// least distance of one facing the ray, which does not commit, while
+    /// one facing away does; the value at E where none comes nearer.
+    FrontDistance,
 }
 
 impl Meaning {
@@ -128,7 +137,7 @@ impl Meaning {
     const fn reads_entry(self) -> bool {
         matches!(
             self,
-            Self::Distance | Self::HitKind | Self::WeightI | Self::WeightJ
+            Self::Distance | Self::HitKind | Self::WeightI | Self::WeightJ | Self::FrontDistance
         )
     }
 
@@ -158,10 +167,27 @@ pub(crate) enum NodeField {
     Geometry,
     /// Triangle +52 or +56 by the pointer's kind: the primitive's index.
     Primitive,
+    /// Instance +0, +16 or +32 by its row: four floats of the instance's
+    /// object-to-world transform, by a `global_load_dwordx4`, read from the
+    /// host's instance array of the top level by the instance's index.
+    Transform(u8),
+    /// One of the triangle's corners, three floats in its bottom level's
+    /// space, where the console reads them from the triangle's node by a
+    /// `global_load_dwordx3`: from the host's copy of the bottom level's
+    /// triangles by the instance's index, the geometry and the primitive, in
+    /// the order of the triangle's indices; zeros where there is none.
+    Corner(u8),
+    /// Triangle +60: the slots of its corners in its node; 0, as the host's
+    /// corners come in their index order.
+    Order,
+    /// The bottom level's +60: the scale of its quantised corners; 0, as the
+    /// host's copies hold floats in the bottom level's own frame.
+    Scale,
 }
 
 impl NodeField {
-    /// Its register among a query's field registers; none for a constant.
+    /// Its register among a query's field registers; none for a constant or
+    /// a field read from the host's copies.
     pub(crate) const fn slot(self) -> Option<u8> {
         match self {
             Self::InstanceId => Some(0),
@@ -169,7 +195,35 @@ impl NodeField {
             Self::InstanceIndex => Some(2),
             Self::Geometry => Some(3),
             Self::Primitive => Some(4),
-            Self::Base => None,
+            Self::Base | Self::Transform(_) | Self::Corner(_) | Self::Order | Self::Scale => None,
+        }
+    }
+
+    /// For a field read from the host's copies, its code in a field step:
+    /// a transform's row 0 to 2, or 3 and on for a corner.
+    pub(crate) const fn copied(self) -> Option<u8> {
+        match self {
+            Self::Transform(row) => Some(row),
+            Self::Corner(corner) => Some(3 + corner),
+            _ => None,
+        }
+    }
+
+    /// The dwords its load writes.
+    pub(crate) const fn dwords(self) -> u8 {
+        match self {
+            Self::Transform(_) => 4,
+            Self::Corner(_) => 3,
+            _ => 1,
+        }
+    }
+
+    /// Its load's instruction.
+    pub(crate) const fn load(self) -> &'static str {
+        match self {
+            Self::Transform(_) => "global_load_dwordx4",
+            Self::Corner(_) => "global_load_dwordx3",
+            _ => "global_load_dword",
         }
     }
 
@@ -178,7 +232,13 @@ impl NodeField {
         match self {
             Self::InstanceId | Self::Contribution => 0xFF00_0000,
             Self::Geometry => 1,
-            Self::Base | Self::InstanceIndex | Self::Primitive => 0,
+            Self::Base
+            | Self::InstanceIndex
+            | Self::Primitive
+            | Self::Transform(_)
+            | Self::Corner(_)
+            | Self::Order
+            | Self::Scale => 0,
         }
     }
 }
@@ -228,6 +288,16 @@ pub(crate) enum Minimum {
     },
 }
 
+/// The instance mask a query takes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Mask {
+    /// These bits.
+    Bits(u32),
+    /// The low eight bits of an SGPR the walk reads and does not write: its
+    /// value at E.
+    Register(u8),
+}
+
 /// One walk of a listed program.
 #[derive(Debug)]
 pub(crate) struct Walk {
@@ -251,7 +321,7 @@ pub(crate) struct Walk {
     /// The query's ray flags.
     pub(crate) flags: u32,
     /// The query's instance mask.
-    pub(crate) mask: u32,
+    pub(crate) mask: Mask,
     /// The query's least distance.
     pub(crate) minimum: Minimum,
     /// The registers the code after X reads of what W wrote.
@@ -298,12 +368,15 @@ impl Walk {
         }
     }
 
-    /// The registers the query's trace reads besides EXEC: the ray and the
-    /// least distance's register.
+    /// The registers the query's trace reads besides EXEC: the ray, the
+    /// least distance's register and the instance mask's.
     fn ray_inputs(&self) -> Vec<Register> {
         let mut registers: Vec<Register> = self.ray.iter().map(|&vgpr| vector(vgpr)).collect();
         if let Minimum::Register { register, .. } = self.minimum {
             registers.push(vector(register));
+        }
+        if let Mask::Register(sgpr) = self.mask {
+            registers.push(Register::scalar(u16::from(sgpr)));
         }
         unique(registers)
     }
@@ -322,6 +395,15 @@ impl Walk {
         self.outputs
             .iter()
             .any(|&(_, meaning)| meaning == Meaning::Distance)
+    }
+
+    /// The register keeping the least distance of a non-opaque candidate
+    /// facing the ray, for a walk that splits its candidates so.
+    pub(crate) fn front_distance(&self) -> Option<u8> {
+        self.outputs
+            .iter()
+            .find(|&&(_, meaning)| meaning == Meaning::FrontDistance)
+            .map(|&(output, _)| output)
     }
 
     /// The registers the query reads besides EXEC: the ray, the least
@@ -408,6 +490,23 @@ pub(crate) fn view_slot(ordinal: u32) -> Option<u32> {
     None
 }
 
+/// The structure view of the other walk of the pair the walk of ordinal
+/// `ordinal` is in, where that walk traces another view than this one.
+pub(crate) fn pair_view(ordinal: u32) -> Option<u32> {
+    let mut first = 0_u32;
+    for listed in table::TABLE {
+        let count = u32::try_from(listed.walks.len()).ok()?;
+        if ordinal < first + count {
+            let walk = listed.walks.get(usize::try_from(ordinal - first).ok()?)?;
+            let other = first + u32::try_from(walk.pair?).ok()?;
+            let (own, theirs) = (view_slot(ordinal)?, view_slot(other)?);
+            return (own != theirs).then_some(theirs);
+        }
+        first += count;
+    }
+    None
+}
+
 /// The distinct view loads of a program's walks, in table order.
 fn program_views(walks: &[Walk]) -> Vec<u32> {
     let mut views: Vec<u32> = Vec::new();
@@ -472,6 +571,39 @@ pub(crate) enum Outcome {
     Kept(String),
     /// Its walks are queries: the program form, and how many walks.
     Lifted(Program, usize),
+}
+
+/// A program not listed for the lift whose walks' loads of their roots
+/// are known, so that while the structures are not built each becomes a
+/// constant, as a listed program's do.
+#[derive(Debug)]
+pub(crate) struct Rooted {
+    /// Its key.
+    pub(crate) key: u64,
+    /// Its loads of a walk's root, the word at +48 of a structure's
+    /// header, in code order.
+    pub(crate) roots: &'static [u32],
+}
+
+/// The program of key `key`, readied as `prepared`, its walks kept and
+/// every load of a walk's root made the constant `root`: a listed
+/// program's when every check of the lift passes, a program whose roots
+/// alone are known when each is a load of a root; none otherwise.
+pub(crate) fn rooted(key: u64, prepared: &Prepared, root: u8) -> Option<Program> {
+    let program = &prepared.program;
+    if let Some(listed) = table::TABLE.iter().find(|listed| listed.key == key) {
+        let plan = checks::plan(listed, prepared).ok()?;
+        let roots: Vec<u32> = plan
+            .walks
+            .iter()
+            .flat_map(|planned| planned.walk.roots)
+            .copied()
+            .collect();
+        return edit::roots(&roots, program, root).ok();
+    }
+    let known = table::ROOTED.iter().find(|known| known.key == key)?;
+    checks::root_loads(program, known.roots).ok()?;
+    edit::roots(known.roots, program, root).ok()
 }
 
 /// The program of key `key`, readied as `prepared`, with its

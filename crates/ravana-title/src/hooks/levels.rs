@@ -49,6 +49,13 @@ pub struct MipLevels {
     /// `address(texture) -> address`: a texture's resource object's
     /// address, else its memory field.
     pub address: Function,
+    /// `band(d2, thresholds, n, scale) -> band`: a streamed texture's band
+    /// of levels, 3 its finest and one level a band, from its squared
+    /// distance `d2` against `n` thresholds four times apart scaled by
+    /// `scale`: 3 less the thresholds before the first over `d2 * scale`,
+    /// at least 0. Every request path asks it and caps the answer by the
+    /// view after.
+    pub band: Function,
     /// A byte, the streaming's pressure.
     pub pressure: usize,
     /// The pointer to the slots, 16 bytes each, a texinfo's +6 their index.
@@ -235,6 +242,11 @@ pub(super) const MIP_LEVELS_1_0_2_1: MipLevels = MipLevels {
     address: Function {
         offset: 0x4EC_C8F0,
         start: &[0x48, 0x83, 0xEC, 0x28, 0x48, 0x89, 0xC8],
+        moved: &[],
+    },
+    band: Function {
+        offset: 0x4F5_0520,
+        start: &[0x45, 0x85, 0xC0, 0x74, 0x2C],
         moved: &[],
     },
     pressure: 0x98C_C2A6,

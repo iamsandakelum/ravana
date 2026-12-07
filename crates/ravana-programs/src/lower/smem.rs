@@ -288,8 +288,9 @@ impl Attempt<'_> {
 
     /// The `count` dwords from `byte` on of the constant buffer `handle`:
     /// at a constant byte each row read once for the dwords in it; at a
-    /// computed byte each dword its row, its place in it picked.
-    fn constant_dwords(
+    /// computed byte each dword its row, its place in it picked, or with
+    /// constant rows each row the dwords lie in read once.
+    pub(super) fn constant_dwords(
         &mut self,
         handle: dxil::Value,
         byte: dxil::Value,
@@ -300,6 +301,9 @@ impl Attempt<'_> {
             .module
             .int_value(byte)
             .map(|value| u32::try_from(value & 0xFFFF_FFFF).unwrap_or(0));
+        if known.is_none() && self.switches.optimisation.constant_rows() {
+            return self.constant_rows(handle, byte, count);
+        }
         let mut rows = BTreeMap::new();
         (0..u32::from(count))
             .map(|dword| {
@@ -313,6 +317,62 @@ impl Attempt<'_> {
                 let skip = self.int(4 * dword);
                 let at = self.binary(Binary::Add, byte, skip);
                 self.constant_dword(handle, at)
+            })
+            .collect()
+    }
+
+    /// The `count` dwords from the computed byte `byte` on of the constant
+    /// buffer `handle`, each row they lie in read once: the first dword's
+    /// place in its row found once, and each dword picked from the four it
+    /// can be by three selects on that place. A row past the last one a
+    /// dword lies in is read as that last row again, so no row is read
+    /// that the dwords do not lie in, as a row a dword reads them.
+    fn constant_rows(
+        &mut self,
+        handle: dxil::Value,
+        byte: dxil::Value,
+        count: u8,
+    ) -> Vec<dxil::Value> {
+        let shift = self.int(ROW_SHIFT);
+        let first = self.binary(Binary::LShr, byte, shift);
+        let two = self.int(2);
+        let dwords = self.binary(Binary::LShr, byte, two);
+        let place = self.masked(dwords, 3);
+        let past = self.int(u32::from(count).saturating_sub(1));
+        let reached = self.binary(Binary::Add, place, past);
+        let last = self.binary(Binary::LShr, reached, two);
+        let most = (u32::from(count) + 2) >> 2;
+        let rows: Vec<dxil::Value> = (0..=most)
+            .map(|row| {
+                if row == 0 {
+                    return self.constant_row(handle, first);
+                }
+                let wanted = self.int(row);
+                let inside = self.compare(Predicate::ULt, wanted, last);
+                let step = self.select(inside, wanted, last);
+                let index = self.binary(Binary::Add, first, step);
+                self.constant_row(handle, index)
+            })
+            .collect();
+        let words: Vec<dxil::Value> = rows
+            .iter()
+            .flat_map(|&row| (0..4).map(move |field| (row, field)))
+            .take(usize::from(count) + 3)
+            .map(|(row, field)| self.out.module.extract(self.current, row, field))
+            .collect();
+        let here: Vec<dxil::Value> = (1..4)
+            .map(|wanted| {
+                let wanted = self.int(wanted);
+                self.compare(Predicate::Eq, place, wanted)
+            })
+            .collect();
+        (0..usize::from(count))
+            .map(|dword| {
+                let mut picked = words[dword];
+                for (ahead, &at) in (1..).zip(&here) {
+                    picked = self.select(at, words[dword + ahead], picked);
+                }
+                picked
             })
             .collect()
     }
@@ -405,8 +465,8 @@ impl Attempt<'_> {
     }
 
     /// The constant table, made the first time: the code's words from the
-    /// least address the trace places in the code, rounded down to a dword,
-    /// to the code's end.
+    /// least byte an address the trace places in the code starts its reads
+    /// at, as [`table_start`] gives it, to the code's end.
     ///
     /// # Errors
     ///
@@ -432,14 +492,23 @@ impl Attempt<'_> {
             .accesses
             .values()
             .filter(|address| address.base == Base::Code)
-            .map(|address| address.offset);
+            .copied();
         let mut built = Vec::new();
         for descriptor in &trace.descriptors {
             code_addresses(&descriptor.source, &mut built);
         }
+        let end = self
+            .ir
+            .blocks
+            .iter()
+            .flat_map(|block| &block.ops)
+            .map(|op| op.machine.offset + 4 * u32::from(op.machine.len))
+            .max()
+            .unwrap_or(0);
+        let followed = usize::try_from(end).is_ok_and(|bytes| bytes < self.native.code.len());
         let first = loads
             .chain(built)
-            .map(|offset| offset & !3)
+            .map(|address| table_start(&address, followed.then_some(end)))
             .min()
             .ok_or(CODE_TABLE)?;
         let bytes = usize::try_from(first)
@@ -479,11 +548,27 @@ fn dwords(width: &str) -> Option<u8> {
     })
 }
 
-/// Adds to `found` the constant offset of every descriptor built around
-/// the code among the leaves of `source`.
-fn code_addresses(source: &Source, found: &mut Vec<u32>) {
+/// The first byte of the code the address `address` in it reads from,
+/// rounded down to a dword: its constant part, or the byte after the
+/// instructions, `instructions_end` where data follows them, for one with
+/// a computed part whose constant part lies among the instructions. Such a
+/// constant part is the `s_getpc_b64` base alone, or none where paths into
+/// tables in the code join, the table's own offset being computed; the
+/// compiler puts its tables after the instructions, and a table taking them
+/// in too would hold thousands of words in each thread.
+pub(super) fn table_start(address: &Address, instructions_end: Option<u32>) -> u32 {
+    let offset = address.offset & !3;
+    match instructions_end {
+        Some(end) if address.computed.is_some() && offset < end => end,
+        _ => offset,
+    }
+}
+
+/// Adds to `found` every address in the code a descriptor among the
+/// leaves of `source` is built around.
+fn code_addresses(source: &Source, found: &mut Vec<Address>) {
     match source {
-        Source::Built { address, .. } if address.base == Base::Code => found.push(address.offset),
+        Source::Built { address, .. } if address.base == Base::Code => found.push(*address),
         Source::Join { edges, .. } => {
             for edge in edges {
                 code_addresses(edge, found);

@@ -54,6 +54,27 @@ pub fn signalled() -> u64 {
     SIGNALLED.load(std::sync::atomic::Ordering::Acquire)
 }
 
+/// The highest value of the submit fence handed out: to a submission
+/// published to be sent apart or a signal collected, whose signal may not
+/// be on the queue yet, or to one signalled at once.
+static NUMBERED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The highest value of the submit fence handed out so far, its signal on
+/// the queue or not yet: once the card has finished it, it has run every
+/// submission given a value before now, those published and not yet sent
+/// among them.
+pub fn numbered() -> u64 {
+    NUMBERED.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// The next value of the submit fence after `submitted`, the submission
+/// lock's count, taken and noted handed out.
+fn number(submitted: &mut u64) -> u64 {
+    *submitted += 1;
+    NUMBERED.fetch_max(*submitted, std::sync::atomic::Ordering::AcqRel);
+    *submitted
+}
+
 /// The exit code of a run whose card cannot run the translated programs.
 const UNFIT: u32 = 3;
 
@@ -165,10 +186,14 @@ impl Host {
 
     /// What the translator is told of the card: its widest wave, the float
     /// forms its vendor's own operations stand for as the switches set
-    /// them, the null slot and the raw twins' base.
+    /// them, the null slot, the slots its view heaps show of a title heap
+    /// too large for it, the first title slot whose reads programs report
+    /// with `RAVANA_PAST_READS=1`, and the raw twins' base.
     pub fn facts(&self) -> HostFacts {
         HostFacts {
             null_slot: self.views.null_slot(),
+            title_slots: crate::descriptor::pc::title_slots(self.views),
+            report_from: crate::descriptor::pc::report_from(self.views),
             float_forms: float_forms(self.vendor, self.waves),
             raw_twins: self.views.twin_base(),
             widest_wave: self.waves.1,
@@ -238,9 +263,22 @@ impl Host {
             .submitted
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        *submitted += 1;
-        let value = *submitted;
+        let value = number(&mut submitted);
         crate::list::send::push(sending(value));
+        value
+    }
+
+    /// The value of the submit fence the next submission will be given,
+    /// noted handed out ahead of it as a published submission's is before
+    /// its signal goes on the queue, for the tests.
+    #[cfg(test)]
+    pub(crate) fn number_ahead(&self) -> u64 {
+        let submitted = self
+            .submitted
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let value = *submitted + 1;
+        NUMBERED.fetch_max(value, std::sync::atomic::Ordering::AcqRel);
         value
     }
 
@@ -274,14 +312,12 @@ impl Host {
                 .submitted
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            *submitted += 1;
-            let value = *submitted;
+            let value = number(&mut submitted);
             crate::list::send::collect_signal(value);
             return Ok(value);
         }
         let mut submitted = self.turn();
-        *submitted += 1;
-        let value = *submitted;
+        let value = number(&mut submitted);
         check("Signal", unsafe {
             self.queue.Signal(&self.submit_fence, value)
         })?;
@@ -319,8 +355,7 @@ impl Host {
     pub fn run_now(&self, lists: &[Option<ID3D12CommandList>]) -> Result<(), GraphicsError> {
         let mut submitted = self.turn();
         let started = Instant::now();
-        *submitted += 1;
-        let value = *submitted;
+        let value = number(&mut submitted);
         crate::memory::copy_queue::behind(&self.queue);
         unsafe { self.queue.ExecuteCommandLists(lists) };
         self.sent(lists, "a host submission");
@@ -358,7 +393,9 @@ impl Host {
     }
 
     /// Makes the device on `adapter`, or on the default adapter when there
-    /// is none or it makes no device.
+    /// is none or it makes no device, asking it for NVIDIA Aftermath's
+    /// features before anything is made on it when the card driver's dumps
+    /// are on.
     ///
     /// # Errors
     ///
@@ -381,6 +418,7 @@ impl Host {
             Some(device) => device,
             None => device_on(None)?,
         };
+        crate::aftermath::initialize(&device);
         crate::removal::tell_kept(&device);
         let adapter = adapter_of(&device);
         let description = adapter

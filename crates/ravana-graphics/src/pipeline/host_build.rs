@@ -8,16 +8,23 @@
 //! ignores; a depth bounds test the card lacks is dropped, said. A vertex
 //! pipeline drawing the console's rectangle lists gets the translator's
 //! geometry stage completing each rectangle, and is made without it, said,
-//! where the stage is refused or the pipeline with it is. The host
+//! where the stage is refused or the pipeline with it is. A graphics
+//! pipeline's pixel stage hands its render targets their colour as the
+//! console's driver has it handed over for their formats (`exports`). A
+//! quad-mask variant takes its pixel stage's quad-mask form, or Ravana's
+//! mask stage where it has none, each reading the position in the row its
+//! first stage writes it, and writes every sample. The host
 //! pipeline keeps where each stage's bindings went, the vertex buffer
 //! slots its inputs read and their byte offsets, for draws.
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock, PoisonError};
 
-use ravana_core::switches::{Flag, Rule};
+use ravana_core::switches::Text;
+use ravana_programs::emit::quad_mask;
 use ravana_programs::emit::rectangles::rectangle_stage;
 use ravana_programs::emit::translate::HostProgram;
 use windows::Win32::Graphics::Direct3D12::{
@@ -43,17 +50,19 @@ use windows::Win32::Graphics::Direct3D12::{
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_SAMPLE_DESC};
 use windows::core::{BOOL, HSTRING, Interface};
 
-use super::Shader;
 use super::library::{self, Library};
 use super::record::{Made, Record};
 use super::root::{self, Layout, StageRoots, Visibility};
 use super::state::{GraphicsState, QUADS, RECTANGLES, TRIANGLES};
 use super::translation::{self, Translation};
+use super::{Shader, exports};
+use crate::draw::plan::TablePlan;
 use crate::resource::formats::element;
 
-/// Pipelines whose root signatures hold static samplers go through the
-/// library too at `1`.
-static LIBRARY_SAMPLERS: Flag = Flag::new("RAVANA_LIBRARY_STATIC_SAMPLERS", Rule::OnlyIfOne);
+/// Which pipelines whose root signatures hold static samplers go through
+/// the library: unset, those whose samplers the list places alike in every
+/// process; `1`, every one; `0`, none.
+static LIBRARY_SAMPLERS: Text = Text::new("RAVANA_LIBRARY_STATIC_SAMPLERS");
 
 /// D3D12's offset that appends an element after the one before it.
 const APPEND: u32 = u32::MAX;
@@ -71,20 +80,27 @@ pub const INTEGER_FORMATS: [u32; 21] = [
 /// The most depth bounds tests dropped that are said.
 const DEPTH_BOUNDS_SAID: u32 = 4;
 
+/// Why a quad-mask variant is not made when its first stage writes no
+/// position in a row, which its pixel stage must read its own in.
+const NO_POSITION_ROW: &str = "a quad-mask variant whose first stage writes no position in a row";
+
 /// Depth bounds tests dropped so far.
 static DEPTH_BOUNDS_DROPPED: AtomicU32 = AtomicU32::new(0);
 
 /// The refusals said once, by reason.
 static SAID: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
 
-/// A stage of a host pipeline: its shader, its translation and where its
-/// bindings went.
+/// A stage of a host pipeline: its shader, its translation, what its
+/// program reads of its tables and where its bindings went.
 #[derive(Debug)]
 pub struct StageBinding {
     /// The shader.
     pub shader: Arc<Shader>,
     /// Its translation.
     pub translation: Arc<Translation>,
+    /// What its program reads of its descriptor tables, worked out once
+    /// for every call that binds it.
+    pub plan: TablePlan,
     /// Where its user data and root views went.
     pub roots: StageRoots,
 }
@@ -106,6 +122,10 @@ pub struct Input {
 
 /// A host pipeline and what draws need of it.
 #[derive(Debug)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each is a fact of its own that draws read apart"
+)]
 pub struct HostPipeline {
     /// Whether it is a compute pipeline.
     pub compute: bool,
@@ -124,6 +144,9 @@ pub struct HostPipeline {
     pub inputs: Vec<Input>,
     /// Whether a geometry stage completes the console's rectangles.
     pub rectangles: bool,
+    /// Whether it is the game's interface composite, before whose draw
+    /// frame generation copies the frame without the interface.
+    pub composite: bool,
     /// Its shaders, by stage and short hash.
     pub name: String,
     /// The host pipeline's own hash, as the library names it: its kind,
@@ -223,6 +246,9 @@ enum Shape {
 /// A record's first stage and pixel stage, and the shape they take.
 type Shaped<'a> = (Shape, &'a Arc<Shader>, Option<&'a Arc<Shader>>);
 
+/// A pipeline's stages' shaders and translations, the first stage first.
+type Stages = Vec<(Arc<Shader>, Arc<Translation>)>;
+
 /// The shape of `stages` with the shaders of its first stage and pixel
 /// stage; why it is none.
 fn shape(stages: &[Arc<Shader>]) -> Result<Shaped<'_>, &'static str> {
@@ -252,7 +278,7 @@ struct Assembly<'a> {
     /// The shape its stages take.
     shape: Shape,
     /// Its stages' shaders and translations, the first stage first.
-    stages: Vec<(Arc<Shader>, Arc<Translation>)>,
+    stages: Stages,
     /// The state of a graphics pipeline.
     state: Option<&'a GraphicsState>,
 }
@@ -278,18 +304,15 @@ pub fn make(record: &Record) -> Made {
     if shape == Shape::Mesh && !meshes(host.device()) {
         return refused(record, "a mesh pipeline on a card without mesh shaders");
     }
-    let state = match (shape, record.state()) {
+    let made_with = state_of(record);
+    let state = match (shape, made_with.as_deref()) {
         (Shape::Compute, _) => None,
         (_, Some(state)) => Some(state),
         (_, None) => return refused(record, "a graphics pipeline made without its state"),
     };
-    let mut stages = Vec::new();
-    for shader in std::iter::once(first).chain(pixel) {
-        stages.push((Arc::clone(shader), translation::of(shader).clone()?));
-    }
     let assembly = Assembly {
         shape,
-        stages,
+        stages: stages_of(record, first, pixel)?,
         state,
     };
     assemble(&assembly, host.device(), host.depth_bounds(), library())
@@ -298,6 +321,61 @@ pub fn make(record: &Record) -> Made {
             tracing::warn!(target: "pipelines", %error, shaders = shaders(record), "{reason}: its draws are dropped");
             Arc::from(reason)
         })
+}
+
+/// The stages `record` is made of, its first stage `first` and its pixel
+/// stage `pixel` where it has one, each with its translation, the pixel
+/// stage's for the colour exports of the record's targets: a quad-mask
+/// variant's pixel stage in its quad-mask form for the row its first stage
+/// writes its position in, or Ravana's mask stage for that row where it
+/// has none.
+///
+/// # Errors
+///
+/// Returns why a stage has no translation, or that a quad-mask variant's
+/// first stage writes no position in a row.
+fn stages_of(
+    record: &Record,
+    first: &Arc<Shader>,
+    pixel: Option<&Arc<Shader>>,
+) -> Result<Stages, Arc<str>> {
+    let first_made = translation::of(first).clone()?;
+    let mut stages = vec![(Arc::clone(first), Arc::clone(&first_made))];
+    let exports = record.state().map_or_default(exports::of);
+    if !record.quad_mask() {
+        if let Some(pixel) = pixel {
+            stages.push((Arc::clone(pixel), translation::exported_of(pixel, exports)?));
+        }
+        return Ok(stages);
+    }
+    let row = quad_mask::position_row(&first_made.program.finished.container)
+        .ok_or_else(|| Arc::from(NO_POSITION_ROW))?;
+    if let Some(pixel) = pixel {
+        stages.push((
+            Arc::clone(pixel),
+            translation::masked_of(pixel, row, exports)?,
+        ));
+    } else {
+        let stage = translation::mask_stage(row);
+        let made = translation::of(&stage).clone()?;
+        stages.push((stage, made));
+    }
+    Ok(stages)
+}
+
+/// The graphics state `record`'s pipeline is made with: a quad-mask
+/// variant's with every sample written, as the quad sample mask takes the
+/// place of the pipeline's own; none for a record without one.
+fn state_of(record: &Record) -> Option<Cow<'_, GraphicsState>> {
+    let state = record.state()?;
+    Some(if record.quad_mask() {
+        Cow::Owned(GraphicsState {
+            sample_mask: u32::MAX,
+            ..state.clone()
+        })
+    } else {
+        Cow::Borrowed(state)
+    })
 }
 
 /// The root signature of `layout` made on `device`, with its serialized
@@ -339,6 +417,42 @@ fn layout_of(assembly: &Assembly<'_>, device: &ID3D12Device) -> Layout {
     )
 }
 
+/// The places in the driver's table of `layout`'s static samplers, where
+/// the list places them alike in every process; none without samplers or
+/// where it does not.
+fn sampler_places(layout: &Layout) -> Option<Vec<u32>> {
+    if !layout.has_samplers() {
+        return None;
+    }
+    super::samplers::primed_places(layout.samplers.iter().map(|sampler| &sampler.host))
+}
+
+/// Whether a pipeline whose static samplers hold `places` in the driver's
+/// table, none where the list does not place them alike in every process,
+/// goes around the library, as `RAVANA_LIBRARY_STATIC_SAMPLERS` says.
+fn around_library(places: Option<&[u32]>) -> bool {
+    match LIBRARY_SAMPLERS.get() {
+        Some("1") => false,
+        Some("0") => true,
+        _ => places.is_none(),
+    }
+}
+
+/// The serialized root signature `root` as a pipeline's name takes it:
+/// followed by `places`, its static samplers' places in the driver's
+/// table, which a pipeline built holds, so a pipeline kept is found again
+/// only where they match; as it is without.
+fn named_root(root: &[u8], places: Option<&[u32]>) -> Vec<u8> {
+    let mut named = root.to_vec();
+    if let Some(places) = places {
+        named.extend(b"static sampler places");
+        for place in places {
+            named.extend(place.to_le_bytes());
+        }
+    }
+    named
+}
+
 /// The host pipeline's own hash for `assembly`, as [`assemble`] names it on
 /// `device`, a card that tests depth bounds when `depth_bounds`, with no
 /// pipeline made: the kind, root signature, programs and state; why there
@@ -350,9 +464,13 @@ fn assembly_key(
     device: &ID3D12Device,
     depth_bounds: bool,
 ) -> Result<String, &'static str> {
-    let root = layout_of(assembly, device)
-        .serialize()
-        .map_err(|_| "a root signature the serializer refuses")?;
+    let layout = layout_of(assembly, device);
+    let root = named_root(
+        &layout
+            .serialize()
+            .map_err(|_| "a root signature the serializer refuses")?,
+        sampler_places(&layout).as_deref(),
+    );
     let first = assembly.stages[0].1.program.finished.container.as_slice();
     let pixel = assembly
         .stages
@@ -395,18 +513,15 @@ pub fn host_key(record: &Record) -> Result<String, Arc<str>> {
     let Some(host) = crate::host::host() else {
         return Err(Arc::from("no host graphics device"));
     };
-    let state = match (shape, record.state()) {
+    let made_with = state_of(record);
+    let state = match (shape, made_with.as_deref()) {
         (Shape::Compute, _) => None,
         (_, Some(state)) => Some(state),
         (_, None) => return Err(Arc::from("a graphics pipeline made without its state")),
     };
-    let mut stages = Vec::new();
-    for shader in std::iter::once(first).chain(pixel) {
-        stages.push((Arc::clone(shader), translation::of(shader).clone()?));
-    }
     let assembly = Assembly {
         shape,
-        stages,
+        stages: stages_of(record, first, pixel)?,
         state,
     };
     assembly_key(&assembly, host.device(), host.depth_bounds()).map_err(Arc::from)
@@ -427,13 +542,15 @@ fn assemble(
     let device: ID3D12Device2 = device
         .cast()
         .map_err(|error| (error.message(), "a device without pipeline streams"))?;
+    let places = sampler_places(&layout);
+    let named = named_root(&root_bytes, places.as_deref());
     let parts = Parts {
         device: &device,
         library,
         root: &root,
-        root_bytes: &root_bytes,
+        root_bytes: &named,
     };
-    let samplers = layout.has_samplers() && !LIBRARY_SAMPLERS.on();
+    let samplers = layout.has_samplers() && around_library(places.as_deref());
     let first = &assembly.stages[0].1;
     let pixel = assembly
         .stages
@@ -458,6 +575,12 @@ fn assemble(
         .collect::<Vec<_>>()
         .join(", ");
     let _ = unsafe { pipeline.SetName(&HSTRING::from(name.as_str())) };
+    let shorts: Vec<&str> = assembly
+        .stages
+        .iter()
+        .map(|(shader, _)| shader.short.as_str())
+        .collect();
+    let composite = crate::upscale::hudless::composite(&shorts);
     let inputs = state.as_ref().map_or_else(Vec::new, inputs);
     let vertex_slots = inputs
         .iter()
@@ -473,6 +596,7 @@ fn assemble(
             .zip(layout.stages)
             .map(|((shader, translation), roots)| StageBinding {
                 shader: Arc::clone(shader),
+                plan: TablePlan::of(&translation.resources, &translation.program.views),
                 translation: Arc::clone(translation),
                 roots,
             })
@@ -480,6 +604,7 @@ fn assemble(
         vertex_slots,
         inputs,
         rectangles,
+        composite,
         name,
         key,
         summary: state.as_ref().map_or_else(String::new, summary),
@@ -847,8 +972,9 @@ mod tests {
     use windows::Win32::Graphics::Direct3D12::{D3D12_BLEND_DESC, D3D12_BLEND_SRC_ALPHA};
     use windows::core::BOOL;
 
-    use super::{adjusted_blend, inputs, shape};
+    use super::{adjusted_blend, around_library, inputs, named_root, shape, state_of};
     use crate::pipeline::intern;
+    use crate::pipeline::record::Record;
     use crate::pipeline::state::{GraphicsState, InputElement};
 
     /// A state whose inputs are appended elements of `formats`, then one
@@ -955,5 +1081,48 @@ mod tests {
             Some("only vertex, mesh, pixel and compute are translated")
         );
         assert!(shape(&[compute.clone(), compute]).is_err());
+    }
+
+    /// A root signature without static samplers is named as it is; with
+    /// their places, the places follow it, so other places name another
+    /// pipeline.
+    #[test]
+    fn sampler_places_name_their_pipelines() {
+        let root = [1_u8, 2, 3];
+        assert_eq!(named_root(&root, None), root);
+        let placed = named_root(&root, Some(&[4, 0]));
+        assert!(placed.starts_with(&root));
+        assert!(placed.ends_with(&[4, 0, 0, 0, 0, 0, 0, 0]));
+        assert_ne!(placed, named_root(&root, Some(&[0, 4])));
+    }
+
+    /// By default a pipeline whose samplers the list places alike in every
+    /// process goes through the library and one it does not goes around.
+    #[test]
+    fn placed_samplers_go_through_the_library() {
+        assert!(!around_library(Some(&[0, 1])));
+        assert!(around_library(None));
+    }
+
+    /// A quad-mask variant's state writes every sample, as the quad sample
+    /// mask takes the pipeline's own mask's place, the rest kept; the plain
+    /// record keeps its own; a record without a state has none.
+    #[test]
+    fn variants_write_every_sample() {
+        let state = GraphicsState {
+            sample_mask: 0b0101,
+            topology: 3,
+            ..GraphicsState::default()
+        };
+        let record = Record::new(vec![intern("vertex", &[0xE1; 24])], Some(state.clone()));
+        assert_eq!(state_of(&record).as_deref(), Some(&state));
+        let masked = state_of(record.masked()).unwrap().into_owned();
+        assert_eq!(masked.sample_mask, u32::MAX);
+        let restored = GraphicsState {
+            sample_mask: state.sample_mask,
+            ..masked
+        };
+        assert_eq!(restored, state);
+        assert!(state_of(&Record::new(Vec::new(), None)).is_none());
     }
 }

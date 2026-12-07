@@ -5,8 +5,11 @@
 
 use crate::identity;
 
+mod allotments;
+mod camera;
 mod combined;
 mod constants;
+mod copy_back;
 mod game_settings;
 mod heap;
 mod levels;
@@ -16,14 +19,25 @@ mod passes;
 mod phases;
 mod releases;
 mod settings;
+mod slots;
 mod streamed;
 mod structures;
 mod tables;
 mod unbuilt;
+mod video;
+mod views;
 mod waits;
 
+pub use allotments::{AllotmentSites, Rewrite};
+pub use camera::{
+    HELD_AT as CAMERA_HELD_AT, LOOKING as CAMERA_LOOKING, LookInput, STRENGTH as CAMERA_STRENGTH,
+    SWING_ANGLES as CAMERA_SWING_ANGLES, SWING_COPY as CAMERA_SWING_COPY,
+    SWING_OUTPUT as CAMERA_SWING_OUTPUT, SWING_SHARE as CAMERA_SWING_SHARE,
+    SWING_SPRINGS as CAMERA_SWING_SPRINGS, TURN as CAMERA_TURN, ZOOM as CAMERA_ZOOM,
+};
 pub use combined::{BufferLayout, WriteCombinedWrites};
 pub use constants::{ALIGN_16, ALIGN_256, ConstantUploads};
+pub use copy_back::{CallSite, CopyBack, CopyBackCalls, CopyBackGlobals};
 pub use game_settings::{
     Choice, GameSetting, Group, Storage, Takes, check_settings, checked, offered,
 };
@@ -31,8 +45,10 @@ pub use heap::{FrameHeaps, HeapEvents, MaterialInstances, RecordPool, TransientP
 pub use levels::{LevelCalls, LevelGlobals, MipLevels, READ_BACK_HASH};
 pub use loaded::{LoadedCalls, LoadedGlobals, LoadedTextures};
 pub use movies::{
-    MovieCards, NOT_CARDS, PLAYER_FRAME, PLAYER_FRAMES, PLAYER_STATE, PLAYING, SLOT_HASH,
-    SLOT_PLAYER, SLOT_TYPE,
+    CLIP_HANDLE, CLIP_HASH, CLIP_PLAYER, MAKE_HASH, MAKE_KIND, MAKE_SOURCE, MovieCards, MovieClips,
+    NOT_CARDS, PLAYER_FRAME, PLAYER_FRAMES, PLAYER_RATE, PLAYER_STATE as CARD_STATE, PLAYER_SYNC,
+    PLAYING as CARD_PLAYING, SLOT_FLAGS, SLOT_HASH, SLOT_PLAYER, SLOT_SOURCE, SLOT_TYPE,
+    SLOT_USERS,
 };
 pub use passes::{GRAPH_LIST_BYTES, Passes, RECORD_NUMBER, RECORD_OBJECT};
 pub use phases::RenderPhases;
@@ -40,10 +56,16 @@ pub use releases::{MAP_CHUNK_BYTES, MAP_CHUNKS, PagerReleases};
 pub use settings::{
     BLOCK_SIZE, LOWEST_QUALITY, LightGates, LiveChanges, RayFields, SettingsManager,
 };
+pub use slots::SlotFree;
 pub use streamed::VertexCopyFills;
 pub use structures::StructureMemory;
 pub use tables::{TableFills, TableLayout};
 pub use unbuilt::UnbuiltWork;
+pub use video::{
+    PLANE_BYTES, PLANES, PLAYER_OWN_TEXTURES, PLAYER_PLANES, PLAYER_SET, PLAYER_STATE, PLAYING,
+    SET_BYTES, SETS, VideoPlanes,
+};
+pub use views::{MATRIX as VIEW_MATRIX, PLANES as VIEW_PLANES, ViewRecords};
 pub use waits::{
     DEVICE_LOST, FENCE_VALUE_METHOD, ID_VALUE_MASK, REACHED_BIT, RING_ONE_FREE, Waits,
 };
@@ -197,17 +219,34 @@ pub struct Hooks {
     pub waits: Waits,
     /// The ray-tracing work only the game's structures need.
     pub unbuilt_work: UnbuiltWork,
+    /// The view heap's pool of single views giving a slot back.
+    pub slot_free: SlotFree,
+    /// The video player's write-back of a decoded set of planes.
+    pub video_planes: VideoPlanes,
     /// The render phases' records as the game runs them.
     pub passes: Passes,
     /// The movie slots' update and the timelines' clock.
     pub movie_cards: MovieCards,
+    /// The timeline clips that show movies, and the movie system's calls by
+    /// handle.
+    pub movie_clips: MovieClips,
+    /// The processor's views of textures the card writes.
+    pub copy_back: CopyBack,
+    /// The look input both player cameras fill their turn from, and the
+    /// vehicles' cameras' swing back.
+    pub look_input: LookInput,
+    /// The game's code a streamed buffer's allotment needs changed.
+    pub allotment_sites: AllotmentSites,
+    /// The view records the game's post-processing takes the camera of
+    /// the frame it upscales from.
+    pub view_records: ViewRecords,
 }
 
 /// Four pushes: r15, r14, r13 and r12.
 const PUSH_R15_R14_R13_R12: &[u8] = &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54];
 
 /// Four pushes: r14, rsi, rdi and rbx.
-const PUSH_R14_RSI_RDI_RBX: &[u8] = &[0x41, 0x56, 0x56, 0x57, 0x53];
+pub(crate) const PUSH_R14_RSI_RDI_RBX: &[u8] = &[0x41, 0x56, 0x56, 0x57, 0x53];
 
 /// Three pushes: r15, r14 and r13.
 const PUSH_R15_R14_R13: &[u8] = &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55];
@@ -305,8 +344,15 @@ const HOOKS_1_0_2_1: Hooks = Hooks {
     table_fills: tables::TABLE_FILLS_1_0_2_1,
     waits: waits::WAITS_1_0_2_1,
     unbuilt_work: unbuilt::UNBUILT_WORK_1_0_2_1,
+    slot_free: slots::SLOT_FREE_1_0_2_1,
+    video_planes: video::VIDEO_PLANES_1_0_2_1,
     passes: passes::PASSES_1_0_2_1,
     movie_cards: movies::MOVIE_CARDS_1_0_2_1,
+    movie_clips: movies::MOVIE_CLIPS_1_0_2_1,
+    copy_back: copy_back::COPY_BACK_1_0_2_1,
+    look_input: camera::LOOK_INPUT_1_0_2_1,
+    allotment_sites: allotments::ALLOTMENT_SITES_1_0_2_1,
+    view_records: views::VIEW_RECORDS_1_0_2_1,
 };
 
 /// The functions and globals of the build whose executable hashes to
@@ -377,6 +423,8 @@ mod tests {
             .into_iter()
             .chain([("write-back", pager.write_back)])
             .chain(HOOKS_1_0_2_1.pager_releases.functions())
+            .chain(HOOKS_1_0_2_1.slot_free.functions())
+            .chain(HOOKS_1_0_2_1.video_planes.functions())
         {
             assert!(function.offset < CODE_END);
             assert!((5..=19).contains(&function.start.len()));
@@ -598,6 +646,74 @@ mod tests {
         );
     }
 
+    /// The copies back's functions lie in the code with starts a jump fits
+    /// in, their moved displacements inside them, nothing moved in the
+    /// read-back item's two, which run on to the game's own; the call site
+    /// and the functions they call in the code, their globals in the data,
+    /// and the context's list past what its beginning takes; the check
+    /// names the first function that differs, an item function when only
+    /// it does, and the call site when only it does.
+    #[test]
+    fn the_copies_back_lie_where_they_belong() {
+        let back = HOOKS_1_0_2_1.copy_back;
+        for (_, function) in back.functions().into_iter().chain(back.items()) {
+            assert!(function.offset < CODE_END);
+            assert!((5..=19).contains(&function.start.len()));
+            assert!(
+                function
+                    .moved
+                    .iter()
+                    .all(|&at| at + 4 <= function.start.len())
+            );
+        }
+        for (_, function) in back.items() {
+            assert_eq!(function.moved, &[] as &[usize]);
+        }
+        let calls = back.calls;
+        assert!(
+            [
+                calls.bits,
+                calls.thread_id,
+                calls.target_create,
+                calls.square_target_create,
+                calls.item_buffer,
+                calls.list_begin,
+                back.query_read.offset,
+            ]
+            .into_iter()
+            .chain(calls.view_fills)
+            .all(|offset| offset < CODE_END)
+        );
+        assert_eq!(back.query_read.bytes[0], 0xE8);
+        let globals = back.globals;
+        assert!(
+            [
+                globals.region_layout,
+                globals.query_sampler,
+                globals.query_scale,
+                globals.thread_index,
+            ]
+            .into_iter()
+            .chain(globals.views)
+            .all(|offset| offset >= DATA_START)
+        );
+        assert!(globals.list_begin_at < globals.list_at);
+        let base = 0x1_4000_0000;
+        assert_eq!(back.verify(base, |_, _| true), None);
+        let first = back.functions()[0].1.offset;
+        assert_eq!(back.verify(base, |_, _| false), Some(first));
+        let freeing = base + back.item_free.offset;
+        assert_eq!(
+            back.verify(base, |address, _| address != freeing),
+            Some(back.item_free.offset)
+        );
+        let site = base + back.query_read.offset;
+        assert_eq!(
+            back.verify(base, |address, _| address != site),
+            Some(back.query_read.offset)
+        );
+    }
+
     /// The render phases' making lies in the code with a start a jump fits
     /// in, nothing in it moved, and its check names it when its start
     /// differs.
@@ -735,6 +851,25 @@ mod tests {
             levels.verify(base, |address, _| address != swap),
             Some(levels.swap_in.offset)
         );
+    }
+
+    /// The band choice of streamed textures lies in the code apart from the
+    /// mip streaming's other functions, with a start a jump fits in and
+    /// nothing in it moved, as it is replaced whole.
+    #[test]
+    fn the_band_choice_lies_in_the_code() {
+        let levels = &HOOKS_1_0_2_1.mip_levels;
+        let band = levels.band;
+        assert!(band.offset < CODE_END);
+        assert!((5..=19).contains(&band.start.len()));
+        assert_eq!(band.moved, &[] as &[usize]);
+        assert!(
+            levels
+                .functions()
+                .iter()
+                .all(|(_, function)| function.offset != band.offset)
+        );
+        assert_ne!(levels.address.offset, band.offset);
     }
 
     /// The check names the first function whose start differs, and none

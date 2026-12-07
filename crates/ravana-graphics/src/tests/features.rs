@@ -83,7 +83,7 @@ fn feature_levels() {
 /// answers needs its own size and data.
 #[test]
 fn unknown_features_are_not_answered() {
-    for feature in [27, 41, 1000] {
+    for feature in [28, 41, 1000] {
         let result = unsafe { check(std::ptr::null_mut(), feature, std::ptr::null_mut(), 0) };
         assert_eq!(result, E_NOTIMPL);
     }
@@ -117,4 +117,41 @@ fn the_answered_features() {
     samples[1] = 6;
     assert_eq!(ask(4, &mut samples), S_OK);
     assert_eq!(samples[3], 0);
+}
+
+/// The features a graphics library on the console asks about its device,
+/// answered as the console's graphics answer them: shader model 6.6 at
+/// most, what is asked when lower; waves of 32 to 64 lanes with wave
+/// operations, 64 lanes for each compute unit of the console's graphics,
+/// 64-bit integer operations; native 16-bit operations; tiled resources of
+/// tier 3 for shader views and ray tracing tier 1.1. Each block of another
+/// size is invalid.
+#[test]
+fn the_shader_wave_and_ray_features() {
+    let mut model = [0x66_u32];
+    assert_eq!(ask(7, &mut model), S_OK);
+    assert_eq!(model, [0x66]);
+    let mut newer = [0x68_u32];
+    assert_eq!(ask(7, &mut newer), S_OK);
+    assert_eq!(newer, [0x66]);
+    let mut older = [0x62_u32];
+    assert_eq!(ask(7, &mut older), S_OK);
+    assert_eq!(older, [0x62]);
+    let mut waves = [0_u32; 6];
+    assert_eq!(ask(8, &mut waves), S_OK);
+    let units = match crate::console() {
+        ravana_core::Console::SeriesX => 52,
+        ravana_core::Console::SeriesS => 20,
+    };
+    assert_eq!(waves, [1, 32, 64, units * 64, 1, 1]);
+    let mut sixteen = [9_u32; 3];
+    assert_eq!(ask(23, &mut sixteen), S_OK);
+    assert_eq!(sixteen[2], 1);
+    let mut rays = [0_u32; 3];
+    assert_eq!(ask(27, &mut rays), S_OK);
+    assert_eq!(rays, [1, 0, 11]);
+    for (feature, words) in [(7, 2), (8, 5), (23, 4), (27, 2)] {
+        let mut wrong = vec![0_u32; words];
+        assert_eq!(ask(feature, &mut wrong), E_INVALIDARG, "feature {feature}");
+    }
 }

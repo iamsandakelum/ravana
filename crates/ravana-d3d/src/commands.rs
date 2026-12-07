@@ -11,7 +11,8 @@ use windows::Win32::Graphics::Direct3D12::{
 use windows::core::Interface;
 
 use crate::{
-    Buffer, ComputeProgram, DescriptorHeap, GraphicsProgram, SamplerHeap, Timestamps, TopLevel,
+    Buffer, ComputeProgram, DescriptorHeap, GraphicsProgram, RenderTarget, SamplerHeap, Timestamps,
+    TopLevel,
 };
 
 /// A command list being recorded by [`crate::Gpu::run`].
@@ -73,6 +74,22 @@ impl<'list> Commands<'list> {
     /// bound, so what the pixel programs write to views is all they leave.
     pub fn draw_triangles(&mut self, input: (&Buffer, u32, &[u32]), vertices: u32, area: [u32; 2]) {
         self.draw_instances(input, [vertices, 1], area);
+    }
+
+    /// Draws `vertices` vertices, reading no vertex buffer, as a list of
+    /// triangles over `width` by `height` pixels into `target`.
+    pub fn draw_triangles_into(&mut self, target: &RenderTarget, vertices: u32, area: [u32; 2]) {
+        unsafe {
+            self.list
+                .IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        }
+        self.set_area(area);
+        let view = target.view();
+        unsafe {
+            self.list
+                .OMSetRenderTargets(1, Some(&raw const view), false, None);
+        }
+        unsafe { self.list.DrawInstanced(vertices, 1, 0, 0) };
     }
 
     /// Draws `instances` instances of the first `vertices` vertices of
@@ -174,6 +191,14 @@ impl<'list> Commands<'list> {
         }
         drop(ManuallyDrop::into_inner(destination.pResource));
         drop(ManuallyDrop::into_inner(source.pResource));
+    }
+
+    /// Binds the table of one view at slot `slot` of `heap` at root
+    /// parameter `index`; nothing for a slot outside the heap.
+    pub fn root_table(&mut self, index: u32, heap: &DescriptorHeap, slot: u32) {
+        if let Some(start) = heap.gpu_slot(slot) {
+            unsafe { self.list.SetComputeRootDescriptorTable(index, start) };
+        }
     }
 
     /// Binds `buffer` as the root constant buffer view at `index`.

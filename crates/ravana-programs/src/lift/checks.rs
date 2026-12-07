@@ -13,7 +13,7 @@ use std::collections::BTreeSet;
 use super::lanes::Lanes;
 use super::query::{QueryOp, Step};
 use super::{
-    Body, COMMITTED_FIELDS, Commit, Listed, Meaning, Minimum, SPARES, STRUCTURE_VIEWS, Walk,
+    Body, COMMITTED_FIELDS, Commit, Listed, Mask, Meaning, Minimum, SPARES, STRUCTURE_VIEWS, Walk,
     first_ordinal, program_views, vector,
 };
 use crate::front::graph::reverse_postorder;
@@ -91,6 +91,7 @@ impl Planned {
             walk: self.ordinal,
             spare: self.spare,
             fields: self.fields,
+            target: 0,
         }
     }
 }
@@ -128,11 +129,6 @@ pub(super) struct End<'a> {
 /// the plan, or the first check that failed.
 pub(super) fn plan(listed: &Listed, prepared: &Prepared) -> Result<Plan, String> {
     let program = &prepared.program;
-    if program.wave64 {
-        return Err(String::from(
-            "a program of 64 lanes a wave, its walks read for 32",
-        ));
-    }
     let first = first_ordinal(listed.key);
     let mut spare = program
         .vgprs
@@ -238,20 +234,33 @@ pub(super) fn meanings(walk: &Walk) -> Result<(), String> {
             .outputs
             .iter()
             .find(|(_, meaning)| {
-                !matches!(meaning, Meaning::Hit | Meaning::Zero | Meaning::Distance)
+                !matches!(
+                    meaning,
+                    Meaning::Hit | Meaning::Zero | Meaning::Distance | Meaning::FrontDistance
+                )
             })
             .map(|&(_, meaning)| meaning),
         Some(body) => walk
             .outputs
             .iter()
-            .find(|&&(_, meaning)| meaning == Meaning::CandidateDistance)
+            .find(|&&(_, meaning)| {
+                matches!(meaning, Meaning::CandidateDistance | Meaning::FrontDistance)
+            })
             .or_else(|| {
-                body.candidates
-                    .iter()
-                    .find(|&&(_, meaning)| meaning == Meaning::Distance)
+                body.candidates.iter().find(|&&(_, meaning)| {
+                    matches!(meaning, Meaning::Distance | Meaning::FrontDistance)
+                })
             })
             .map(|&(_, meaning)| meaning),
     };
+    let fronts = walk
+        .outputs
+        .iter()
+        .filter(|&&(_, meaning)| meaning == Meaning::FrontDistance)
+        .count();
+    if fronts > 1 {
+        return Err(String::from("meanings: two front distances"));
+    }
     if let Some(meaning) = bad {
         return Err(format!(
             "meanings: {meaning:?} where this walk cannot give it"
@@ -300,6 +309,71 @@ pub(super) fn meanings(walk: &Walk) -> Result<(), String> {
     Ok(())
 }
 
+/// The source code of the inline constant 48, the byte of a structure's
+/// header that holds its root.
+const ROOT_BYTE: u16 = 128 + 48;
+
+/// How many copies a value of an address is followed back through to the
+/// OR that made it.
+const COPIES: usize = 4;
+
+/// The check of a program whose roots alone are known: each load in
+/// `roots` is the one instruction at its offset, a load of one dword,
+/// scalar or global, and a register of its address was made, through at
+/// most [`COPIES`] copies of their source, EXEC aside, by an OR with 48,
+/// the root's byte in a structure's header.
+pub(super) fn root_loads(program: &Program, roots: &[u32]) -> Result<(), String> {
+    let mut makers: Vec<Option<&Op>> = vec![None; program.values as usize];
+    for op in program.blocks.iter().flat_map(|block| block.ops.iter()) {
+        for &(_, value) in &op.writes {
+            if let Some(maker) = makers.get_mut(value.0 as usize) {
+                *maker = Some(op);
+            }
+        }
+    }
+    let ored = |value: Value| -> bool {
+        let mut value = value;
+        for _ in 0..=COPIES {
+            let Some(maker) = makers.get(value.0 as usize).copied().flatten() else {
+                return false;
+            };
+            match maker.machine.name() {
+                "s_or_b32" | "v_or_b32" => {
+                    return maker
+                        .fields
+                        .sources()
+                        .any(|field| field == Field::Inline(ROOT_BYTE));
+                }
+                "s_mov_b32" | "v_mov_b32" => {
+                    let exec = Register::scalar(u16::from(EXEC));
+                    match maker.reads.iter().find(|&&(register, _)| register != exec) {
+                        Some(&(_, read)) => value = read,
+                        None => return false,
+                    }
+                }
+                _ => return false,
+            }
+        }
+        false
+    };
+    for &offset in roots {
+        let (block, place) = unique_op(program, offset)
+            .ok_or_else(|| format!("no single instruction at the root load {offset:#x}"))?;
+        let load = &program.blocks[block].ops[place];
+        if !matches!(load.machine.name(), "global_load_dword" | "s_load_dword") {
+            return Err(format!(
+                "the root load at {offset:#x} is not a load of one dword"
+            ));
+        }
+        if !load.reads.iter().any(|&(_, value)| ored(value)) {
+            return Err(format!(
+                "the root load at {offset:#x} reads no header's root"
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// The block and place of the one instruction at `offset`; none where no
 /// instruction or more than one has it.
 pub(super) fn unique_op(program: &Program, offset: u32) -> Option<(usize, usize)> {
@@ -315,8 +389,8 @@ pub(super) fn unique_op(program: &Program, offset: u32) -> Option<(usize, usize)
 }
 
 /// A body's checks: from C to J it is entered only at C and left only to
-/// J, inside the walk; it holds no node test and no LDS access; it writes
-/// its decision register and no output. Its instructions.
+/// J, inside the walk; its instructions pass [`body_ops`]; it writes its
+/// decision register. Its instructions.
 fn check_body(
     walk: &Walk,
     body: &Body,
@@ -371,18 +445,34 @@ fn check_body(
         }
     }
     let range = Range { c, j, blocks };
-    for op in range_ops(program, &range) {
+    body_ops(walk, program, &range)?;
+    if !range_ops(program, &range).any(|op| written(op, vector(body.decision)).is_some()) {
+        return Err(String::from(
+            "body: it does not write its decision register",
+        ));
+    }
+    commit_check(body, program, &range)?;
+    Ok(range)
+}
+
+/// The instructions of the body `range` of `walk` in `program` checked:
+/// no node test, no LDS access, no output written and no cross-lane
+/// operation but a first-lane read. A first-lane read takes a running
+/// lane's value as the console's does: in a loop serving one descriptor a
+/// pass each lane's own; elsewhere, for a descriptor's index or a stride
+/// the console takes as one for the wave, a lane's the console might have
+/// read, as the lanes running the body together are others on the host.
+fn body_ops(walk: &Walk, program: &Program, range: &Range) -> Result<(), String> {
+    for op in range_ops(program, range) {
         let offset = op.machine.offset;
         let name = op.machine.name();
         if name.starts_with("image_bvh") {
             return Err(format!("body: a node test at {offset:#x}"));
         }
-        match op.machine.encoding {
-            Encoding::Ds => return Err(format!("body: an LDS access at {offset:#x}")),
-            Encoding::Smem => return Err(format!("body: a scalar load at {offset:#x}")),
-            _ => {}
+        if op.machine.encoding == Encoding::Ds {
+            return Err(format!("body: an LDS access at {offset:#x}"));
         }
-        if across_lanes(op) {
+        if across_lanes(op) && name != "v_readfirstlane_b32" {
             return Err(format!(
                 "body: a cross-lane operation at {offset:#x} ({name})"
             ));
@@ -397,13 +487,7 @@ fn check_body(
             ));
         }
     }
-    if !range_ops(program, &range).any(|op| written(op, vector(body.decision)).is_some()) {
-        return Err(String::from(
-            "body: it does not write its decision register",
-        ));
-    }
-    commit_check(body, program, &range)?;
-    Ok(range)
+    Ok(())
 }
 
 /// Whether `op` is a vector ALU instruction.
@@ -773,10 +857,17 @@ fn vcc_keeper(program: &Program, inside: &[bool], range: &Range) -> Result<Optio
         range_ops(program, range)
             .any(|op| op.read(register).is_some() || written(op, register).is_some())
     };
+    let free = |code: u8| {
+        let register = Register::scalar(u16::from(code));
+        by_walk(register) && !in_body(register)
+    };
     (0..VCC)
         .find(|&code| {
-            let register = Register::scalar(u16::from(code));
-            by_walk(register) && !in_body(register)
+            if program.wave64 {
+                code % 2 == 0 && free(code) && free(code + 1)
+            } else {
+                free(code)
+            }
         })
         .map(Some)
         .ok_or_else(|| {
@@ -1046,6 +1137,17 @@ fn node_tests(walk: &Walk, program: &Program, inside: &[bool]) -> Result<(), Str
             ));
         }
     }
+    if let Mask::Register(sgpr) = walk.mask {
+        let register = Register::scalar(u16::from(sgpr));
+        if walk_ops().any(|op| written(op, register).is_some()) {
+            return Err(String::from("instance mask: the walk writes its register"));
+        }
+        if !walk_ops().any(|op| op.read(register).is_some()) {
+            return Err(String::from(
+                "instance mask: the walk does not read its register",
+            ));
+        }
+    }
     Ok(())
 }
 
@@ -1096,18 +1198,30 @@ fn side_effects(program: &Program, inside: &[bool]) -> Result<(), String> {
 /// Whether EXEC at X is EXEC at E as the query leaves it: X's first
 /// instruction sets EXEC from a register without reading it, or every edge
 /// from the walk into X carries E's EXEC. The latter by a must-analysis
-/// over the walk of the registers holding E's EXEC: a copy carries it, a
-/// save of EXEC its old value, an AND or OR of two such registers is it
-/// again, and any other write ends it.
+/// over the walk of the registers holding E's EXEC, in a wave of 64 lanes
+/// the SGPR pairs by their low dwords: a copy carries it, a save of EXEC
+/// its old value, an AND or OR of two such registers is it again, and any
+/// other write, of either dword of a pair, ends it.
 fn exec_kept(program: &Program, inside: &[bool], e: usize, x: usize) -> bool {
     let exec = Register::scalar(u16::from(EXEC));
+    let width = if program.wave64 { "_b64" } else { "_b32" };
+    let (mov, and, or) = (
+        format!("s_mov{width}"),
+        format!("s_and{width}"),
+        format!("s_or{width}"),
+    );
     if let Some(first) = program.blocks[x].ops.first()
-        && first.machine.name() == "s_mov_b32"
+        && first.machine.name() == mov
         && written(first, exec).is_some()
         && first.read(exec).is_none()
     {
         return true;
     }
+    let low = |registers: &[Register]| match *registers {
+        [register] => Some(register),
+        [register, _] if program.wave64 => Some(register),
+        _ => None,
+    };
     let transfer = |held: &mut BTreeSet<Register>, op: &Op| {
         let name = op.machine.name();
         let before = held.clone();
@@ -1116,29 +1230,28 @@ fn exec_kept(program: &Program, inside: &[bool], e: usize, x: usize) -> bool {
         } else {
             Vec::new()
         };
-        let single = |place: usize| match sources.get(place).map(Vec::as_slice) {
-            Some(&[register]) => Some(register),
-            _ => None,
-        };
+        let single = |place: usize| sources.get(place).and_then(|registers| low(registers));
         let destination = if is_scalar_alu(op) {
-            match op.fields.destination.map(registers_of).as_deref() {
-                Some(&[register]) => Some(register),
-                _ => None,
-            }
+            op.fields
+                .destination
+                .map(registers_of)
+                .and_then(|registers| low(&registers))
         } else {
             None
         };
-        let carried = match name {
-            "s_mov_b32" => single(0).is_some_and(|source| before.contains(&source)),
-            "s_and_b32" | "s_or_b32" => {
-                single(0).is_some_and(|source| before.contains(&source))
-                    && single(1).is_some_and(|source| before.contains(&source))
-            }
-            _ if name.contains("saveexec") => before.contains(&exec),
-            _ => false,
+        let carried = if name == mov {
+            single(0).is_some_and(|source| before.contains(&source))
+        } else if name == and || name == or {
+            single(0).is_some_and(|source| before.contains(&source))
+                && single(1).is_some_and(|source| before.contains(&source))
+        } else {
+            name.contains("saveexec") && before.contains(&exec)
         };
         for (register, _) in &op.writes {
             held.remove(register);
+            if program.wave64 && !register.is_vector() && register.0 % 2 == 1 {
+                held.remove(&Register(register.0 - 1));
+            }
         }
         if carried && let Some(destination) = destination {
             held.insert(destination);

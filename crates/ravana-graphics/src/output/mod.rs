@@ -4,8 +4,8 @@
 //! what each present does,
 //! the presenter and its swap chain, the first-start hold, the composer
 //! drawing planes, Ravana's
-//! logo on the start screen, Ravana's panels over the picture, the frames
-//! kept for checks, the frame meter
+//! logo on the start screen, Ravana's panels over the picture, the watch
+//! on each picture shown, the frames kept for checks, the frame meter
 //! with what submissions cost and the window's caption that follows it.
 
 pub mod caption;
@@ -18,6 +18,7 @@ pub mod display;
 pub mod draw;
 pub mod fit;
 pub mod formats;
+pub mod frame_watch;
 pub mod hold;
 pub mod keepalive;
 mod logo;
@@ -26,6 +27,8 @@ pub mod overlay;
 pub mod plan;
 pub mod present;
 pub mod route;
+pub mod scene;
+pub mod tally;
 pub mod vrr;
 
 /// Tells the logo on the start screen that the title took a press of A,

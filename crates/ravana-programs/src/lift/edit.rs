@@ -7,10 +7,11 @@
 //! to the head, and where the query is done the head goes through the
 //! committed step to X. Every listed load of a root becomes the constant 1,
 //! and every listed field load a copy of its field's register. The form is
-//! then made again.
+//! then made again. Where the walks stay, as the structures are not built,
+//! only the listed loads of the roots change, each to one constant.
 
 use super::checks::{Plan, Planned, Range};
-use super::query::Step;
+use super::query::{LANE_VIEW, QueryOp, Step};
 use super::{CANDIDATE_FIELDS, PROCEED};
 use crate::front::ir::{Block, Exit, Op, Program, Value};
 use crate::front::rebuild::rebuilt;
@@ -23,6 +24,9 @@ const V_MOV: u32 = 0x7E00_0000 | (1 << 9);
 
 /// The SOP1 dword of `s_mov_b32` with no registers named.
 const S_MOV: u32 = 0xBE80_0000 | (3 << 8);
+
+/// The SOP1 dword of `s_mov_b64` with no registers named.
+const S_MOV_64: u32 = 0xBE80_0000 | (4 << 8);
 
 /// The VOPC dword of `v_cmp_ne_u32` with no registers named.
 const V_CMP_NE: u32 = 0x7C00_0000 | (0xC5 << 17);
@@ -47,6 +51,18 @@ enum Source {
 pub(super) fn apply(plan: &Plan, program: &Program) -> Result<Program, String> {
     let (wave64, vgprs) = (program.wave64, program.vgprs);
     rebuilt(program, |blocks| edit(plan, blocks, wave64, vgprs)).map_err(|error| error.to_string())
+}
+
+/// `program` with the loads of walks' roots at `offsets` made the
+/// constant `root`, 0 to 64, the walks kept, in the program form anew.
+pub(super) fn roots(offsets: &[u32], program: &Program, root: u8) -> Result<Program, String> {
+    let (wave64, vgprs) = (program.wave64, program.vgprs);
+    rebuilt(program, |blocks| {
+        offsets.iter().try_for_each(|&offset| {
+            replace_load(blocks, offset, Source::Constant(root), wave64, vgprs)
+        })
+    })
+    .map_err(|error| error.to_string())
 }
 
 /// The replacement on the blocks, their joins and values taken out.
@@ -181,7 +197,9 @@ fn replace_load(
 }
 
 /// The listed field loads of the walk `planned`, after X and in its body,
-/// each made a copy of its field's register, or 0 for a base.
+/// each made a copy of its field's register, 0 for a base and the other
+/// constants, or a field step for a field the host's copies hold; after X
+/// of a pair whose walks trace two views, one that reads the lane's view.
 fn field_loads(
     planned: &Planned,
     blocks: &mut [Block],
@@ -190,19 +208,61 @@ fn field_loads(
 ) -> Result<(), &'static str> {
     let walk = planned.walk;
     let candidate = planned.query(Step::Candidate);
-    for &(offset, field) in walk.loads {
-        let from = field.slot().map_or(Source::Constant(0), |slot| {
-            Source::Register(planned.fields + slot)
-        });
-        replace_load(blocks, offset, from, wave64, vgprs)?;
-    }
-    for &(offset, field) in walk.body.iter().flat_map(|body| body.loads) {
-        let from = field.slot().map_or(Source::Constant(0), |slot| {
-            Source::Register(candidate.spare + CANDIDATE_FIELDS + slot)
-        });
+    let first = candidate.spare + CANDIDATE_FIELDS;
+    let views = if super::pair_view(planned.ordinal).is_some() {
+        LANE_VIEW
+    } else {
+        0
+    };
+    let loads = walk
+        .loads
+        .iter()
+        .map(|&(offset, field)| (offset, field, planned.fields, views))
+        .chain(
+            walk.body
+                .iter()
+                .flat_map(|body| body.loads)
+                .map(|&(offset, field)| (offset, field, first, 0)),
+        );
+    for (offset, field, fields, views) in loads {
+        if let Some(code) = field.copied() {
+            let step = QueryOp::field(planned.ordinal, fields, code | views, 0);
+            field_step(blocks, offset, step, wave64)?;
+            continue;
+        }
+        let from = field
+            .slot()
+            .map_or(Source::Constant(0), |slot| Source::Register(fields + slot));
         replace_load(blocks, offset, from, wave64, vgprs)?;
     }
     Ok(())
+}
+
+/// The listed load at `offset`, in every block holding it, replaced by the
+/// field step `step` writing the VGPRs it wrote.
+fn field_step(
+    blocks: &mut [Block],
+    offset: u32,
+    step: QueryOp,
+    wave64: bool,
+) -> Result<(), &'static str> {
+    let mut found = false;
+    for block in blocks.iter_mut() {
+        for op in block
+            .ops
+            .iter_mut()
+            .filter(|op| op.machine.offset == offset)
+        {
+            let target = op
+                .writes
+                .first()
+                .and_then(|&(register, _)| super::vgpr_of(register))
+                .ok_or("a listed load's destination")?;
+            *op = QueryOp { target, ..step }.op(offset, wave64);
+            found = true;
+        }
+    }
+    if found { Ok(()) } else { Err("a listed load") }
 }
 
 /// The loop that replaces a walk with a body, as the module says.
@@ -251,18 +311,23 @@ fn body_loop(
         blocks[j.0].exit = Exit::Jump(commit);
     }
     let vcc = u32::from(VCC);
+    let (mov, name) = if wave64 {
+        (S_MOV_64, "s_mov_b64")
+    } else {
+        (S_MOV, "s_mov_b32")
+    };
     let (save, restore) = match planned.vcc {
         Some(keeper) => (
             vec![encoded(
-                S_MOV | (u32::from(keeper) << 16) | vcc,
-                "s_mov_b32",
+                mov | (u32::from(keeper) << 16) | vcc,
+                name,
                 walk.entry,
                 wave64,
                 vgprs,
             )?],
             vec![encoded(
-                S_MOV | (vcc << 16) | u32::from(keeper),
-                "s_mov_b32",
+                mov | (vcc << 16) | u32::from(keeper),
+                name,
                 walk.exit,
                 wave64,
                 vgprs,

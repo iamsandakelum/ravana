@@ -7,7 +7,9 @@
 //!   walk leaves, a candidate's node pointer or a loaded base is a listed
 //!   load, from its own walk's view or pointers;
 //! - a node pointer's value is read only by the status test, by address
-//!   arithmetic, and by compares whose results only choose between values;
+//!   arithmetic, by a compare of its three low bits, its node's kind, below
+//!   4 (a triangle, as every pointer a walk leaves and the query's values
+//!   are), and by compares whose results only choose between values;
 //! - a field load whose value has bits the query does not give is used only
 //!   by an AND with a constant, a right shift by a constant or a bit-field
 //!   extract of constants that drops them.
@@ -519,12 +521,12 @@ fn found_loads(
         let name = load.machine.name();
         let fits = match what {
             Loaded::Root => !inside(block) && matches!(name, "global_load_dword" | "s_load_dword"),
-            Loaded::Committed(_) => !inside(block) && name == "global_load_dword",
-            Loaded::Candidate(_) => {
+            Loaded::Committed(field) => !inside(block) && name == field.load(),
+            Loaded::Candidate(field) => {
                 ranges[walk]
                     .as_ref()
                     .is_some_and(|range| range.contains(block, place))
-                    && name == "global_load_dword"
+                    && name == field.load()
             }
         };
         if !fits {
@@ -532,19 +534,26 @@ fn found_loads(
                 Loaded::Root => format!(
                     "the root load at {offset:#x} is not a global_load_dword or s_load_dword outside the walk"
                 ),
-                Loaded::Committed(_) => format!(
-                    "the field load at {offset:#x} is not a global_load_dword outside the walks"
+                Loaded::Committed(field) => format!(
+                    "the field load at {offset:#x} is not a {} outside the walks",
+                    field.load()
                 ),
-                Loaded::Candidate(_) => format!(
-                    "the candidate's field load at {offset:#x} is not a global_load_dword in its body"
+                Loaded::Candidate(field) => format!(
+                    "the candidate's field load at {offset:#x} is not a {} in its body",
+                    field.load()
                 ),
             });
         }
-        if what != Loaded::Root
-            && !matches!(load.writes[..], [(register, _)] if register.is_vector())
+        if let Some(field) = what.field()
+            && (load.writes.len() != usize::from(field.dwords())
+                || load
+                    .writes
+                    .iter()
+                    .any(|&(register, _)| !register.is_vector()))
         {
             return Err(format!(
-                "the field load at {offset:#x} writes other than one VGPR"
+                "the field load at {offset:#x} writes other than its field's {} VGPRs",
+                field.dwords()
             ));
         }
         if at.insert(offset, (walk, what, block, place)).is_some() {
@@ -774,8 +783,8 @@ fn union(lanes: &mut Lanes<'_>, all: &[(Register, Node)]) -> Node {
 }
 
 /// What comes from the node pointers' values: each value made from one
-/// with its lanes, those of them that are not the pointer itself, and the
-/// compare results that only choose.
+/// with its lanes, those of them that are not the pointer itself, the
+/// compare results that only choose, and a pointer's kind.
 #[derive(Default)]
 struct Derived {
     /// Values made from a pointer.
@@ -784,6 +793,46 @@ struct Derived {
     inexact: FastMap<Value, Node>,
     /// Compare results of a pointer's value.
     chooser: FastMap<Value, Node>,
+    /// A pointer's three low bits, its node's kind: below 4, a triangle,
+    /// for every pointer a walk leaves and for the query's 1 and 0 alike.
+    kinds: FastMap<Value, Node>,
+}
+
+/// Whether `op` takes the three low bits of `register` alone.
+fn kind_bits(op: &Op, register: Register) -> bool {
+    let Some(vgpr) = super::vgpr_of(register) else {
+        return false;
+    };
+    let this = Some(Field::Vector {
+        register: vgpr,
+        dwords: 1,
+    });
+    let seven = Some(Field::Inline(135));
+    let sources = [op.fields.sources[0], op.fields.sources[1]];
+    op.machine.name() == "v_and_b32"
+        && is_vector_alu(op)
+        && plain(op)
+        && op.fields.sources[2].is_none()
+        && (sources == [seven, this] || sources == [this, seven])
+}
+
+/// Whether `op` compares `register` below 4: the kind test, a triangle.
+fn below_four(op: &Op, register: Register) -> bool {
+    let Some(vgpr) = super::vgpr_of(register) else {
+        return false;
+    };
+    let this = Some(Field::Vector {
+        register: vgpr,
+        dwords: 1,
+    });
+    let four = Some(Field::Inline(132));
+    let sources = [op.fields.sources[0], op.fields.sources[1]];
+    let ordered = match op.machine.name() {
+        "v_cmp_gt_u32" | "v_cmpx_gt_u32" => [four, this],
+        "v_cmp_lt_u32" | "v_cmpx_lt_u32" => [this, four],
+        _ => return false,
+    };
+    is_vector_alu(op) && plain(op) && op.fields.sources[2].is_none() && sources == ordered
 }
 
 /// The values made from `pointers`, followed until nothing changes.
@@ -808,6 +857,7 @@ fn follow_pointers(
             .map(|&value| (value, Node::TRUE))
             .collect(),
         chooser: FastMap::default(),
+        kinds: FastMap::default(),
     };
     let mut changed = true;
     while changed && !lanes.overflowed() {
@@ -816,7 +866,12 @@ fn follow_pointers(
             let held = &program.blocks[block];
             if kept.joins(block) {
                 for phi in &held.phis {
-                    for map in [&mut found.made, &mut found.inexact, &mut found.chooser] {
+                    for map in [
+                        &mut found.made,
+                        &mut found.inexact,
+                        &mut found.chooser,
+                        &mut found.kinds,
+                    ] {
                         let node = lanes.phi(map, block, phi);
                         changed |= raise(lanes, map, phi.value, node);
                     }
@@ -831,7 +886,12 @@ fn follow_pointers(
                 changed |= follow_op(program, lanes, &mut found, op, (block, place));
             }
         }
-        for map in [&mut found.made, &mut found.inexact, &mut found.chooser] {
+        for map in [
+            &mut found.made,
+            &mut found.inexact,
+            &mut found.chooser,
+            &mut found.kinds,
+        ] {
             for (value, node) in kept.through(lanes, map) {
                 changed |= raise(lanes, map, value, node);
             }
@@ -858,10 +918,27 @@ fn follow_op(
         .filter(|&(register, _)| select_condition(op, register))
         .collect();
     let chosen = union(lanes, &conditions);
+    let kinds = lanes.used(&found.kinds, op, block, &operands);
+    let tested = |register: Register, node: Node| {
+        status_test(op, register)
+            || below_four(op, register)
+                && kinds
+                    .iter()
+                    .any(|&(kind, held)| kind == register && held == node)
+    };
+    let not_pointers: Vec<Register> = lanes
+        .used(&found.inexact, op, block, &operands)
+        .into_iter()
+        .map(|(register, _)| register)
+        .collect();
+    let kind = read
+        .iter()
+        .find(|&&(register, _)| kind_bits(op, register) && !not_pointers.contains(&register))
+        .map(|&(_, node)| node);
     let (mut new_made, mut new_inexact) = (Node::FALSE, Node::FALSE);
     if !read.is_empty()
         && is_compare(op)
-        && !read.iter().all(|&(register, _)| status_test(op, register))
+        && !read.iter().all(|&(register, node)| tested(register, node))
     {
         let node = union(lanes, &read);
         let node = match lanes.guards[block][place] {
@@ -895,6 +972,9 @@ fn follow_op(
         changed |= raise(lanes, &mut found.made, value, node);
         let node = lanes.written(&found.inexact, op, (block, place), register, new_inexact);
         changed |= raise(lanes, &mut found.inexact, value, node);
+        let new_kind = kind.unwrap_or(Node::FALSE);
+        let node = lanes.written(&found.kinds, op, (block, place), register, new_kind);
+        changed |= raise(lanes, &mut found.kinds, value, node);
     }
     changed
 }
@@ -944,8 +1024,17 @@ fn pointer_uses(
                         .is_some_and(|&(_, what, _, _)| what != Loaded::Root)
             };
             if !fits {
+                let seeds: FastSet<Value> = pointers
+                    .committed
+                    .iter()
+                    .chain(&pointers.candidate)
+                    .flatten()
+                    .chain(&pointers.bases)
+                    .copied()
+                    .collect();
+                let trail = trail(kept, lanes, &found.made, &seeds, (block, place));
                 return Err(format!(
-                    "a node pointer's value is used other than by the status test or as a listed load's address: {register:?} at {offset:#x} ({})",
+                    "a node pointer's value is used other than by the status test or as a listed load's address: {register:?} at {offset:#x} ({}): {trail}",
                     op.machine.name()
                 ));
             }
@@ -957,14 +1046,14 @@ fn pointer_uses(
 /// No use of a field load keeps bits the query does not give: the loaded
 /// value is followed as it is, into joins and through guarded vector writes
 /// in the lanes outside the guard and through the walks, and every
-/// instruction computing from it is a use.
+/// instruction computing from it is a use, which must drop those bits or
+/// keep a part of them in a value whose own uses are followed the same way.
 fn unknown_bits(
     program: &Program,
     kept: &Kept<'_>,
     lanes: &mut Lanes<'_>,
     at: &BTreeMap<u32, Found>,
 ) -> Result<(), String> {
-    let ops = kept.ops();
     for (&offset, &(_, what, load_block, load_place)) in at {
         let Some(field) = what.field() else {
             continue;
@@ -973,71 +1062,115 @@ fn unknown_bits(
         if unknown == 0 {
             continue;
         }
-        let mut holds: FastMap<Value, Node> = FastMap::default();
-        let mut changed = true;
-        while changed && !lanes.overflowed() {
-            changed = false;
-            for &block in &kept.order {
-                let held = &program.blocks[block];
-                if kept.joins(block) {
-                    for phi in &held.phis {
-                        let node = lanes.phi(&holds, block, phi);
-                        changed |= raise(lanes, &mut holds, phi.value, node);
-                    }
-                }
-                for (place, op) in held
-                    .ops
-                    .iter()
-                    .enumerate()
-                    .filter(|(place, _)| kept.op(block, *place))
-                {
-                    let new = if (block, place) == (load_block, load_place) {
-                        Node::TRUE
-                    } else {
-                        Node::FALSE
-                    };
-                    for &(register, value) in &op.writes {
-                        let node = lanes.written(&holds, op, (block, place), register, new);
-                        changed |= raise(lanes, &mut holds, value, node);
-                    }
-                }
-            }
-            for (value, node) in kept.through(lanes, &holds) {
-                changed |= raise(lanes, &mut holds, value, node);
+        derived_uses(program, kept, lanes, ((load_block, load_place), unknown, 0)).map_err(
+            |refused| match refused {
+                Refused::TooLarge => String::from(TOO_LARGE),
+                Refused::Use(at, name) => format!(
+                    "the field load at {offset:#x} ({field:?}): its use at {at:#x} ({name}) may keep bits the query does not give"
+                ),
+            },
+        )?;
+    }
+    Ok(())
+}
+
+/// Why [`derived_uses`] refused.
+enum Refused {
+    /// The lane conditions outgrew their store.
+    TooLarge,
+    /// A use at this offset, of this instruction, may keep the bits.
+    Use(u32, &'static str),
+}
+
+/// The deepest chain of derived values [`derived_uses`] follows.
+const DERIVED: u8 = 4;
+
+/// Every use of what the instruction at `seed` writes, followed as
+/// [`held_from`] holds it, drops the bits of it `unknown` marks, or keeps a
+/// part of them in a value whose own uses do, `depth` values from the load
+/// and [`DERIVED`] at most.
+fn derived_uses(
+    program: &Program,
+    kept: &Kept<'_>,
+    lanes: &mut Lanes<'_>,
+    (seed, unknown, depth): ((usize, usize), u32, u8),
+) -> Result<(), Refused> {
+    let holds = held_from(program, kept, lanes, seed).ok_or(Refused::TooLarge)?;
+    for (block, place) in kept.ops() {
+        let op = &program.blocks[block].ops[place];
+        let operands = reads_of(program, op);
+        let mut read: BTreeSet<Register> = BTreeSet::new();
+        for (register, node) in lanes.used(&holds, op, block, &operands) {
+            if lanes.runs(block, place, node) {
+                read.insert(register);
             }
         }
-        if lanes.overflowed() {
-            return Err(String::from(TOO_LARGE));
-        }
-        for &(block, place) in &ops {
-            let op = &program.blocks[block].ops[place];
-            let operands = reads_of(program, op);
-            let mut read: BTreeSet<Register> = BTreeSet::new();
-            for (register, node) in lanes.used(&holds, op, block, &operands) {
-                if lanes.runs(block, place, node) {
-                    read.insert(register);
+        for register in read {
+            match kept_unknown(op, register, unknown) {
+                Some(0) => {}
+                Some(left) if depth < DERIVED => {
+                    derived_uses(program, kept, lanes, ((block, place), left, depth + 1))?;
                 }
-            }
-            for register in read {
-                if !drops_unknown(op, register, unknown) {
-                    return Err(format!(
-                        "the field load at {offset:#x} ({field:?}): its use at {:#x} ({}) may keep bits the query does not give",
-                        op.machine.offset,
-                        op.machine.name()
-                    ));
-                }
+                _ => return Err(Refused::Use(op.machine.offset, op.machine.name())),
             }
         }
     }
     Ok(())
 }
 
-/// Whether `op`, reading `register`, drops every bit of `unknown`: an AND
-/// with a constant clear of them, a right shift by a constant past them, or
-/// a bit-field extract of constants outside them.
-fn drops_unknown(op: &Op, register: Register, unknown: u32) -> bool {
+/// The lanes in which each value holds what the instruction at `seed`
+/// writes, followed into joins, through guarded vector writes in the lanes
+/// outside the guard and through the walks; none when the lane conditions
+/// outgrew their store.
+fn held_from(
+    program: &Program,
+    kept: &Kept<'_>,
+    lanes: &mut Lanes<'_>,
+    seed: (usize, usize),
+) -> Option<FastMap<Value, Node>> {
+    let mut holds: FastMap<Value, Node> = FastMap::default();
+    let mut changed = true;
+    while changed && !lanes.overflowed() {
+        changed = false;
+        for &block in &kept.order {
+            let held = &program.blocks[block];
+            if kept.joins(block) {
+                for phi in &held.phis {
+                    let node = lanes.phi(&holds, block, phi);
+                    changed |= raise(lanes, &mut holds, phi.value, node);
+                }
+            }
+            for (place, op) in held
+                .ops
+                .iter()
+                .enumerate()
+                .filter(|(place, _)| kept.op(block, *place))
+            {
+                let new = if (block, place) == seed {
+                    Node::TRUE
+                } else {
+                    Node::FALSE
+                };
+                for &(register, value) in &op.writes {
+                    let node = lanes.written(&holds, op, (block, place), register, new);
+                    changed |= raise(lanes, &mut holds, value, node);
+                }
+            }
+        }
+        for (value, node) in kept.through(lanes, &holds) {
+            changed |= raise(lanes, &mut holds, value, node);
+        }
+    }
+    (!lanes.overflowed()).then_some(holds)
+}
+
+/// The bits of `unknown` that `op`, reading `register`, keeps in what it
+/// writes: an AND with a constant those under it, a right shift by a
+/// constant those past it moved down, a bit-field extract of constants
+/// those inside it moved down; none for any other use.
+fn kept_unknown(op: &Op, register: Register, unknown: u32) -> Option<u32> {
     if !is_vector_alu(op) || !plain(op) {
-        return false;
+        return None;
     }
     let this = |field: Option<Field>| {
         field.and_then(|field| registers_of(field).first().copied()) == Some(register)
@@ -1045,17 +1178,17 @@ fn drops_unknown(op: &Op, register: Register, unknown: u32) -> bool {
     let sources = op.fields.sources;
     let value = |place: usize| sources.get(place).copied().flatten().and_then(constant);
     match op.machine.name() {
-        "v_and_b32" if this(sources[0]) => value(1).is_some_and(|mask| mask & unknown == 0),
-        "v_and_b32" if this(sources[1]) => value(0).is_some_and(|mask| mask & unknown == 0),
-        "v_lshrrev_b32" if this(sources[1]) => {
-            value(0).is_some_and(|shift| shift < 32 && unknown >> shift == 0)
-        }
+        "v_and_b32" if this(sources[0]) => value(1).map(|mask| mask & unknown),
+        "v_and_b32" if this(sources[1]) => value(0).map(|mask| mask & unknown),
+        "v_lshrrev_b32" if this(sources[1]) => value(0)
+            .filter(|&shift| shift < 32)
+            .map(|shift| unknown >> shift),
         "v_bfe_u32" if this(sources[0]) => match (value(1), value(2)) {
             (Some(offset), Some(width)) if offset < 32 && width < 32 => {
-                (unknown >> offset) & ((1_u32 << width) - 1) == 0
+                Some((unknown >> offset) & ((1_u32 << width) - 1))
             }
-            _ => false,
+            _ => None,
         },
-        _ => false,
+        _ => None,
     }
 }

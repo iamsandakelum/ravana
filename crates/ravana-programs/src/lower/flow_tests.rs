@@ -143,6 +143,7 @@ fn joins_after_a_branch_each_lane_takes_need_every_way_in() {
         let native = skipping(shape);
         let prepared = prepare(&native).unwrap();
         let lowered = lower(&LowerInput {
+            program: 0,
             native: &native,
             prepared: &prepared,
             signatures: &ConsoleSignatures::default(),
@@ -196,6 +197,7 @@ fn widens_the_skip_before_a_join_of_some_lane() {
                 signatures: &ConsoleSignatures::default(),
                 options: &options,
                 digest: [0; 16],
+                key: 0,
                 accc_only: false,
                 modes: LowerModes::default(),
             }

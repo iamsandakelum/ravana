@@ -1,6 +1,7 @@
 //! Graphics pipelines of DXIL programs: a vertex or mesh program and a pixel
-//! program drawing to one render target. Making one is how the driver
-//! checks the programs and the values passing between them.
+//! program drawing to one render target, of 8-bit channels unless one of
+//! another format is asked for. Making one is how the driver checks the
+//! programs and the values passing between them.
 
 use std::ffi::CString;
 use std::mem::ManuallyDrop;
@@ -36,7 +37,7 @@ use windows::core::{Interface, PCSTR};
 
 use crate::compute::{RootParameter, StaticSampler, serialize_root_signature};
 use crate::error::check;
-use crate::{D3dError, D3dResult, Gpu};
+use crate::{D3dError, D3dResult, Gpu, TexelFormat};
 
 /// The format of the render target the pipelines draw to.
 const TARGET: DXGI_FORMAT = DXGI_FORMAT_R8G8B8A8_UNORM;
@@ -137,11 +138,11 @@ fn format(kind: InputKind, columns: u8) -> DXGI_FORMAT {
         .unwrap_or(DXGI_FORMAT_UNKNOWN)
 }
 
-/// The render target formats: [`TARGET`] alone.
-fn targets() -> [DXGI_FORMAT; 8] {
+/// The render target formats: `target` alone.
+fn targets(target: DXGI_FORMAT) -> [DXGI_FORMAT; 8] {
     std::array::from_fn(|index| {
         if index == 0 {
-            TARGET
+            target
         } else {
             DXGI_FORMAT_UNKNOWN
         }
@@ -245,7 +246,29 @@ impl GraphicsProgram {
             [vertex, &[], pixel],
             inputs,
             (parameters, &[]),
-            heap_indexed,
+            (heap_indexed, TARGET),
+        )
+    }
+
+    /// Creates the pipeline of vertex program `vertex`, reading no inputs,
+    /// and pixel program `pixel`, DXIL containers, drawing into a render
+    /// target of `target`, under a root signature of `parameters`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the runtime or driver refuses the pipeline.
+    pub fn vertex_into(
+        gpu: &Gpu,
+        [vertex, pixel]: [&[u8]; 2],
+        parameters: &[RootParameter],
+        target: TexelFormat,
+    ) -> D3dResult<Self> {
+        Self::stages(
+            gpu,
+            [vertex, &[], pixel],
+            &[],
+            (parameters, &[]),
+            (false, target.dxgi()),
         )
     }
 
@@ -268,7 +291,7 @@ impl GraphicsProgram {
             [vertex, &[], pixel],
             inputs,
             (parameters, samplers),
-            heap_indexed,
+            (heap_indexed, TARGET),
         )
     }
 
@@ -291,12 +314,13 @@ impl GraphicsProgram {
             [vertex, geometry, pixel],
             inputs,
             (parameters, &[]),
-            heap_indexed,
+            (heap_indexed, TARGET),
         )
     }
 
     /// Creates the pipeline of the vertex, geometry and pixel programs
-    /// `programs`, an empty geometry program standing for none.
+    /// `programs`, an empty geometry program standing for none, drawing
+    /// into a render target of the format `target`.
     ///
     /// # Errors
     ///
@@ -306,7 +330,7 @@ impl GraphicsProgram {
         [vertex, geometry, pixel]: [&[u8]; 3],
         inputs: &[VertexInput],
         bound: (&[RootParameter], &[StaticSampler]),
-        heap_indexed: bool,
+        (heap_indexed, target): (bool, DXGI_FORMAT),
     ) -> D3dResult<Self> {
         let root_signature = root_signature(
             gpu,
@@ -349,7 +373,7 @@ impl GraphicsProgram {
             },
             PrimitiveTopologyType: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
             NumRenderTargets: 1,
-            RTVFormats: targets(),
+            RTVFormats: targets(target),
             SampleDesc: DXGI_SAMPLE_DESC {
                 Count: 1,
                 Quality: 0,
@@ -432,7 +456,7 @@ impl GraphicsProgram {
             targets: Subobject {
                 kind: D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS,
                 value: D3D12_RT_FORMAT_ARRAY {
-                    RTFormats: targets(),
+                    RTFormats: targets(TARGET),
                     NumRenderTargets: 1,
                 },
             },

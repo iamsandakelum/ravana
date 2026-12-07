@@ -6,8 +6,10 @@
 //! library. Every other pipeline made is kept, however quickly it was
 //! made, and saves keep their intervals, spec 09 3.15.4 and 3.15.5. A host
 //! pipeline's own hash worked out without making it is the one it is made
-//! under. The programs come from the PC's shader compiler; without one the
-//! tests check nothing.
+//! under. A quad-mask variant of a pipeline drawing depth alone takes
+//! Ravana's mask stage and is made under a name of its own. The programs
+//! come from the PC's shader compiler; without one the tests check
+//! nothing.
 
 use std::path::PathBuf;
 use std::process::Command;
@@ -15,7 +17,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use ravana_programs::dxil::container::Kind;
+use ravana_programs::emit::binding::{HostWord, WordKind};
 use ravana_programs::emit::program::Finished;
+use ravana_programs::emit::quad_mask::position_row;
 use ravana_programs::emit::samplers::StaticSampler;
 use ravana_programs::emit::translate::HostProgram;
 use ravana_programs::picked::Stores;
@@ -29,7 +33,7 @@ use crate::host::Host;
 use crate::pipeline::intern;
 use crate::pipeline::library::{Counts, Library, MARK};
 use crate::pipeline::state::GraphicsState;
-use crate::pipeline::translation::Translation;
+use crate::pipeline::translation::{Translation, mask_stage};
 
 /// A mesh program drawing one triangle over the whole target.
 const MESH: &str = r#"
@@ -102,6 +106,7 @@ fn translation(kind: Kind, container: Vec<u8>, samplers: usize) -> Arc<Translati
                 root_srvs: Vec::new(),
                 root_uavs: Vec::new(),
                 structures: Vec::new(),
+                copies: Vec::new(),
                 wave_size: None,
                 inexact: Vec::new(),
                 ordered: Vec::new(),
@@ -374,6 +379,60 @@ fn static_samplers_go_around_the_library() {
         let _ = made(&assembly, &host, &kept);
         let _ = made(&assembly, &host, &kept);
         assert_eq!(counted(&kept), (0, 2, 0));
+        drop(kept);
+        let _ = std::fs::remove_dir_all(&place);
+    }
+}
+
+/// A quad-mask variant of a pipeline drawing depth alone takes Ravana's
+/// mask stage for the row its vertex program writes its position in, 0
+/// here, with every sample written: on WARP and the card it is made as the
+/// plain pipeline is, under a name of its own, its pixel stage reading the
+/// quad-mask word.
+#[test]
+fn quad_mask_variants_take_the_mask_stage() {
+    let Some(vertex) = compiled(VERTEX, "vs_6_6") else {
+        return;
+    };
+    assert_eq!(position_row(&vertex), Some(0));
+    let mut plain_state = GraphicsState {
+        topology: 3,
+        depth_format: 40,
+        ..GraphicsState::default()
+    };
+    plain_state.sample_mask = 1;
+    let masked_state = GraphicsState {
+        sample_mask: u32::MAX,
+        ..plain_state.clone()
+    };
+    let first = (
+        intern("vertex", &[0x91; 32]),
+        translation(Kind::Vertex, vertex, 0),
+    );
+    let stage = mask_stage(0);
+    let stage_made = crate::pipeline::translation::of(&stage).clone().unwrap();
+    let plain = Assembly {
+        shape: Shape::Vertex,
+        stages: vec![first.clone()],
+        state: Some(&plain_state),
+    };
+    let masked = Assembly {
+        shape: Shape::Vertex,
+        stages: vec![first, (Arc::clone(&stage), stage_made)],
+        state: Some(&masked_state),
+    };
+    let hosts = hosts();
+    assert!(!hosts.is_empty());
+    for host in hosts {
+        let place = folder("masked");
+        let kept = library(&host, &place);
+        let plain_made = made(&plain, &host, &kept);
+        let masked_made = made(&masked, &host, &kept);
+        assert_ne!(plain_made.key, masked_made.key);
+        assert_eq!(masked_made.stages.len(), 2);
+        let words = &masked_made.stages[1].translation.program.user_words;
+        assert_eq!(words.len(), 1);
+        assert_eq!(words[0].kind, WordKind::Host(HostWord::QuadMask));
         drop(kept);
         let _ = std::fs::remove_dir_all(&place);
     }

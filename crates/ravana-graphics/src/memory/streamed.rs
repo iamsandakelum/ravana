@@ -10,11 +10,13 @@
 //! processor is the one write it makes there afterwards: the final ranges
 //! over its buffer take a new generation, so copies take its bytes again.
 //! The runtime tells this module what the game's calls say, with the
-//! pager's or Ravana's arena in its place. A line a frame counts the
+//! pager's or Ravana's arena in its place; with the arena the chunks are
+//! final unless `RAVANA_STREAMED_FINALS=0`, as its memory is plain memory
+//! the kernel's write watch would otherwise be asked about page by page. A line a frame counts the
 //! placements, the chunks made final and their bytes, the releases and the
 //! fills.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use ravana_core::switches::{Flag, Rule};
 
@@ -23,6 +25,35 @@ use super::finals::{self, Class, Ended};
 /// Whether streamed chunks are final: `RAVANA_STREAMED_FINALS`, only with
 /// 1, with final ranges kept at all.
 static STREAMED_FINALS: Flag = Flag::new("RAVANA_STREAMED_FINALS", Rule::OnlyIfOne);
+
+/// `RAVANA_STREAMED_FINALS` as Ravana's arena reads it: on unless 0.
+static ARENA_FINALS: Flag = Flag::new("RAVANA_STREAMED_FINALS", Rule::OnUnlessZero);
+
+/// Whether Ravana's arena is in the streaming pager's place.
+static ARENA: AtomicBool = AtomicBool::new(false);
+
+/// Ravana's arena's first address and the address past its end, once
+/// reserved; none before.
+static SPAN: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
+
+/// Ravana's arena `[base, base + length)` was reserved in the streaming
+/// pager's place: the census tells the windows over it from the rest.
+pub fn arena_span(base: usize, length: usize) {
+    SPAN[0].store(base, Ordering::Release);
+    SPAN[1].store(base.saturating_add(length), Ordering::Release);
+}
+
+/// Whether `at` lies in Ravana's arena.
+pub fn in_arena(at: u64) -> bool {
+    let Ok(at) = usize::try_from(at) else {
+        return false;
+    };
+    let (start, end) = (
+        SPAN[0].load(Ordering::Acquire),
+        SPAN[1].load(Ordering::Acquire),
+    );
+    start <= at && at < end
+}
 
 /// What [`COUNTS`] counts, in order.
 #[derive(Debug, Clone, Copy)]
@@ -56,10 +87,29 @@ fn tally(what: Counted, amount: u64) {
     COUNTS[what as usize].fetch_add(amount, Ordering::Relaxed);
 }
 
-/// Whether streamed chunks are final: `RAVANA_STREAMED_FINALS`, with final
-/// ranges kept.
+/// Whether streamed chunks are final: `RAVANA_STREAMED_FINALS`, or with
+/// Ravana's arena in the pager's place unless it is 0, with final ranges
+/// kept.
 pub fn wanted() -> bool {
-    STREAMED_FINALS.on() && finals::wanted()
+    finals_wanted(
+        finals::wanted(),
+        STREAMED_FINALS.on(),
+        ARENA.load(Ordering::Acquire) && ARENA_FINALS.on(),
+    )
+}
+
+/// Whether streamed chunks are final: with final ranges kept at all
+/// (`ranges`), asked for (`asked`) or, with the arena in the pager's
+/// place, not refused (`arena`).
+const fn finals_wanted(ranges: bool, asked: bool, arena: bool) -> bool {
+    ranges && (asked || arena)
+}
+
+/// Ravana's arena took the streaming pager's place: its streamed chunks are
+/// final from now on unless `RAVANA_STREAMED_FINALS=0`. Called before the
+/// game runs, ahead of the releases' and the chunks' code.
+pub fn arena_placed() {
+    ARENA.store(true, Ordering::Release);
 }
 
 /// The game placed a streamed resource whose physical chunks are `chunks`,

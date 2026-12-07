@@ -6,7 +6,10 @@
 //! and their console forms copy textures on the card between their PC
 //! copies, the source brought up to date from title memory first and the
 //! destination marked written by the card. A copy between a texture and
-//! a buffer is not done yet, said once.
+//! a buffer is not done yet, said once. The first 64 copies into a 2D
+//! texture of one level and one 32-bit channel, such as the far depth a
+//! frame keeps for the next, are told with their frame, so a play shows
+//! whether one lands every frame.
 
 use std::ffi::c_void;
 use std::mem::ManuallyDrop;
@@ -25,7 +28,7 @@ use super::host::HostList;
 use super::object::{List, ListState};
 use crate::object::Object;
 use crate::resource::copies::{self, Ask, PcTexture};
-use crate::resource::formats::{ResourceDescription, element, family};
+use crate::resource::formats::{ResourceDescription, TEXTURE_2D, element, family};
 use crate::resource::objects::{buffer_memory_at, description_at};
 
 /// The copy-destination state.
@@ -76,6 +79,52 @@ const PITCH: u32 = 256;
 /// Copies of a texture onto itself.
 static SELF_COPIES: AtomicU64 = AtomicU64::new(0);
 
+/// The copies told into a texture [`single_channel_plane`] names.
+static PLANE_COPIES: AtomicU64 = AtomicU64::new(0);
+
+/// How many copies into such a texture are told.
+const PLANE_COPIES_TOLD: u64 = 64;
+
+/// The typeless format of the family of one 32-bit channel.
+const SINGLE_CHANNEL: u32 = 39;
+
+/// Whether a texture of `description` is a 2D texture of one level, one
+/// slice and one 32-bit channel, depth or float or integer: what the
+/// title keeps a frame's far depth in for the next.
+pub fn single_channel_plane(description: &ResourceDescription) -> bool {
+    description.dimension == TEXTURE_2D
+        && description.mips == 1
+        && description.depth_or_array <= 1
+        && family(description.format) == SINGLE_CHANNEL
+}
+
+/// Tells the copy by `method` from the title texture at `source` into the
+/// one at `destination` where the destination is a texture
+/// [`single_channel_plane`] names, with the frame it is recorded in, both
+/// textures and the destination's size, the first
+/// [`PLANE_COPIES_TOLD`] of them.
+fn tell_plane_copy(method: &'static str, destination: usize, source: usize) {
+    let Some(description) = (unsafe { description_at(destination) }) else {
+        return;
+    };
+    if !single_channel_plane(&description)
+        || PLANE_COPIES.fetch_add(1, Ordering::Relaxed) >= PLANE_COPIES_TOLD
+    {
+        return;
+    }
+    tracing::info!(
+        target: "d3d12",
+        method,
+        frame = crate::queue::presents(),
+        to = format_args!("{destination:#x}"),
+        from = format_args!("{source:#x}"),
+        width = description.width,
+        height = description.height,
+        format = description.format,
+        "a texture copy into a one-level single-channel 32-bit texture"
+    );
+}
+
 /// Runs `record` with the PC list of the list at `this`, as a title call;
 /// nothing without a PC list; written down with `RAVANA_THIN`, what it
 /// reads taken at the call.
@@ -83,7 +132,10 @@ static SELF_COPIES: AtomicU64 = AtomicU64::new(0);
 /// # Safety
 ///
 /// `this` is a live list.
-unsafe fn recording(this: *mut c_void, record: impl FnOnce(&mut HostList) + Send + 'static) {
+pub(crate) unsafe fn recording(
+    this: *mut c_void,
+    record: impl FnOnce(&mut HostList) + Send + 'static,
+) {
     let recorded = move |this: *mut c_void| {
         let list = unsafe { Object::<List>::state(this) };
         let mut fields = list.lock();
@@ -258,6 +310,7 @@ pub unsafe extern "system" fn copy_resource(
             std::ptr::with_exposed_provenance_mut::<c_void>(named.0),
             std::ptr::with_exposed_provenance_mut::<c_void>(named.1),
         );
+        tell_plane_copy("CopyResource", named.0, named.1);
         let Some((to, from)) = texture_pair(pair.0, pair.1, false) else {
             return;
         };
@@ -370,6 +423,7 @@ pub unsafe extern "system" fn copy_texture_region(
             std::ptr::with_exposed_provenance_mut::<c_void>(to_at.resource),
             std::ptr::with_exposed_provenance_mut::<c_void>(from_at.resource),
         );
+        tell_plane_copy("CopyTextureRegion", to_at.resource, from_at.resource);
         let Some((to, from)) = texture_pair(pair.0, pair.1, true) else {
             return;
         };

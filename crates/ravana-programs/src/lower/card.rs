@@ -372,13 +372,25 @@ pub(super) fn lowered_with(
     native: &native::Program,
     untidied: bool,
     host: HostFacts,
-    mut switches: LowerSwitches,
+    switches: LowerSwitches,
+) -> Result<LowerOutput, Refusal> {
+    lowered_as(native, untidied, (host, switches), 0)
+}
+
+/// `native` lowered as the program of key `program` for the host facts
+/// and switches `told`, or with no clean-up pass when `untidied`.
+pub(super) fn lowered_as(
+    native: &native::Program,
+    untidied: bool,
+    (host, mut switches): (HostFacts, LowerSwitches),
+    program: u64,
 ) -> Result<LowerOutput, Refusal> {
     let prepared = prepare(native).unwrap();
     if untidied {
         switches.optimisation = Optimisation::parse(Some("0"));
     }
     lower_program(&LowerInput {
+        program,
         native,
         prepared: &prepared,
         signatures: &ConsoleSignatures::default(),
@@ -407,9 +419,20 @@ pub(super) fn validated_with(
     host: HostFacts,
     switches: LowerSwitches,
 ) -> LowerOutput {
-    let raw = lowered_with(native, true, host, switches).unwrap();
+    validated_as(native, (host, switches), 0)
+}
+
+/// `native` lowered as the program of key `program` for the host facts
+/// and switches `told`, tidied and untidied, each program as the validator
+/// takes it; the tidied one.
+pub(super) fn validated_as(
+    native: &native::Program,
+    told: (HostFacts, LowerSwitches),
+    program: u64,
+) -> LowerOutput {
+    let raw = lowered_as(native, true, told, program).unwrap();
     assert_eq!(signed(&raw.finished.container), raw.finished.container);
-    let tidied = lowered_with(native, false, host, switches).unwrap();
+    let tidied = lowered_as(native, false, told, program).unwrap();
     assert_eq!(
         signed(&tidied.finished.container),
         tidied.finished.container
@@ -731,7 +754,7 @@ fn resource(gpu: &mut Gpu, view: &HeapView<'_>) -> Resource {
         Held::Buffer(_, dwords) => Resource::Buffer(filled(gpu, dwords, VIEW_BYTES)),
         Held::Texture(format, size, seen, texels) => {
             let texture = if seen == TextureView::Volume {
-                Texture::volume(gpu, format, size).unwrap()
+                Texture::volume(gpu, format, size, view.writable).unwrap()
             } else {
                 Texture::new(gpu, format, size, view.writable).unwrap()
             };
@@ -906,6 +929,35 @@ pub(super) fn lanes_ran_reaching(
         })
         .collect();
     (stored, faults)
+}
+
+/// As [`lanes_ran_with_strides`] for one group of `lanes`, with the
+/// dwords of each of `views`' buffers after the run, empty for a texture.
+pub(super) fn lanes_ran_keeping(
+    gpu: &mut Gpu,
+    output: &LowerOutput,
+    user_data: &[u32],
+    lanes: &[[u32; 4]],
+    (views, strides): (&[HeapView<'_>], &[u32]),
+) -> (Vec<Vec<u32>>, Vec<Vec<u32>>) {
+    let bound = Bound {
+        views,
+        strides: Some(strides),
+        ..Bound::default()
+    };
+    let program = program_on(gpu, output, bound);
+    let mut start = vec![0; BLOCK_DWORDS * 2];
+    for (place, lane) in start.chunks_mut(4).zip(lanes) {
+        place.copy_from_slice(lane);
+    }
+    let (after, _, held) = run(gpu, &program, user_data, &start, bound);
+    let stored = (0..lanes.len())
+        .map(|index| {
+            let at = BLOCK_DWORDS + 4 * index;
+            after[at..at + 4].to_vec()
+        })
+        .collect();
+    (stored, held)
 }
 
 /// As [`lanes_ran_in_heap`], with the host's stride table of `strides`.

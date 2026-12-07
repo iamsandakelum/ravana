@@ -6,19 +6,27 @@
 //! the copy. The one call that draws a prompt's icons and the four places
 //! that hand a widget an icon by number are sent through here too, and
 //! swap each icon number for its picture's while the keyboard and mouse
-//! are in use. Nothing else about a request or a call changes.
+//! are in use. So are the call that reads a prompt's text token into its
+//! icons and the calls that give a widget the icon of one of the game's
+//! inputs, which tell which input a prompt is for, so that its picture is
+//! the key of that input's action. Nothing else about a request or a call
+//! changes.
 
+use std::cell::Cell;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock, PoisonError};
 
-use ravana_sys::{patch, vm};
+use ravana_input::device::{self, Device};
+use ravana_sys::{patch, probe, vm};
+use ravana_title::sites::{Branch, NamedSites, name_hash};
 
 use crate::art;
 use crate::catalogue::Catalogue;
 use crate::font::Font;
-use crate::remap::{self, remap};
+use crate::remap::{self, shown};
 use crate::splice::{self, Refusal};
+use crate::trace::{self, Path};
 
 /// The longest movie copied; the icon movie is about 28 KB.
 const LARGEST_MOVIE: usize = 256 << 10;
@@ -91,6 +99,50 @@ struct Game {
 /// The game's functions.
 static GAME: OnceLock<Game> = OnceLock::new();
 
+/// The game's function that reads a prompt's text token into its icons:
+/// a reader, the token's C text, then the icon list it fills; true when
+/// it read one.
+type ReadToken = unsafe extern "system" fn(u64, *const u8, *mut i32) -> u64;
+
+/// A game function that gives the icon of an input named one way, its
+/// first value naming it and two more passed through.
+type InputIcon = unsafe extern "system" fn(u64, u64, u64) -> u64;
+
+/// The game's functions and tables that tell which of its inputs a prompt
+/// is for, kept when every one of their sites is as known.
+struct Named {
+    /// Its token reader.
+    read_token: ReadToken,
+    /// Its icon of the inputs a list of input-system keys names.
+    by_key: InputIcon,
+    /// Its icon of the input a name's hash names.
+    by_name: InputIcon,
+    /// Its icon of the input of a number.
+    by_number: InputIcon,
+    /// Where the hashes of its inputs' names start, by input number.
+    names: usize,
+    /// How many inputs there are.
+    inputs: usize,
+    /// Where the input system's keys start, by input number.
+    keys: usize,
+}
+
+/// The game's functions and tables naming its inputs.
+static NAMED: OnceLock<Named> = OnceLock::new();
+
+/// Where a widget's list of input-system keys keeps its count.
+const KEYS_COUNT_AT: usize = 24;
+
+/// The longest token read.
+const LONGEST_TOKEN: usize = 128;
+
+thread_local! {
+    /// The icon list the last token this thread read went into, and the
+    /// hash of the game input it named, if any: the prompt drawn next on
+    /// the same thread from that list is that input's.
+    static TOKEN: Cell<(usize, Option<u32>)> = const { Cell::new((0, None)) };
+}
+
 /// A movie the store holds and the copy with keys added.
 struct Held {
     /// The store's tag for it.
@@ -115,9 +167,10 @@ static MISSED: AtomicBool = AtomicBool::new(false);
 /// The game's "controls changed" flag.
 static FLAG: AtomicUsize = AtomicUsize::new(0);
 
-/// The device and binding generations prompts were last rebuilt for:
-/// the device's in the high half, the bindings' in the low; `u64::MAX`
-/// before the first frame.
+/// The device and binding generations prompts were last rebuilt for, and
+/// the situation the keys followed while the keyboard and mouse were in
+/// use: the device's in the top sixteen bits, the situation's below them,
+/// the bindings' in the low half; `u64::MAX` before the first frame.
 static REFRESHED_FOR: AtomicU64 = AtomicU64::new(u64::MAX);
 
 /// When prompts were last rebuilt, in microseconds since the first frame.
@@ -315,7 +368,10 @@ unsafe extern "system" fn build_url(
 }
 
 /// The game's icon drawer, drawing each icon of `list` as the picture of
-/// its keys while they are in use.
+/// its keys while they are in use: of the action of the game input the
+/// token read into `list` named, when it named one; both sticks pressed
+/// for an input prompts do not know as one picture of both keys held
+/// together. The list is put back as the game made it once drawn.
 unsafe extern "system" fn draw_icons(
     manager: u64,
     list: *mut i32,
@@ -332,46 +388,221 @@ unsafe extern "system" fn draw_icons(
     let Some(game) = GAME.get() else {
         return 0;
     };
+    let input = TOKEN.with(|token| {
+        let (filled, input) = token.replace((0, None));
+        input.filter(|_| filled == list.addr())
+    });
     let mut kept = [0i32; MOST_ICONS];
     let mut count = 0;
+    let mut stated = 0;
     if !list.is_null() {
         let count_at = unsafe { list.add(COUNT_AT) };
-        let stated = unsafe { count_at.read() };
+        stated = unsafe { count_at.read() };
         count = usize::try_from(stated).unwrap_or(0).min(MOST_ICONS);
+        let mut pictures = [0i32; MOST_ICONS];
         for (at, slot) in kept.iter_mut().enumerate().take(count) {
             let icon = unsafe { list.add(at) };
             *slot = unsafe { icon.read() };
-            unsafe { icon.write(remap(*slot)) };
+            remap::tell_layout(*slot, input);
+            let picture = shown(*slot, input);
+            trace::prompt(Path::Text, input, *slot, picture);
+            pictures[at] = picture.number;
+        }
+        let drawn = remap::joined(&kept[..count], &pictures[..count], input);
+        trace::unknown(Path::Text, input, &kept[..count], &drawn);
+        for (at, number) in drawn.iter().enumerate() {
+            let icon = unsafe { list.add(at) };
+            unsafe { icon.write(*number) };
+        }
+        if drawn.len() != count {
+            let fewer = i32::try_from(drawn.len()).unwrap_or(stated);
+            unsafe { count_at.write(fewer) };
         }
     }
     let drawn = unsafe { (game.draw_icons)(manager, list, a3, a4, a5, a6, a7, a8, a9, a10, a11) };
-    for (at, &icon) in kept.iter().enumerate().take(count) {
-        let slot = unsafe { list.add(at) };
-        unsafe { slot.write(icon) };
+    if !list.is_null() {
+        for (at, &icon) in kept.iter().enumerate().take(count) {
+            let slot = unsafe { list.add(at) };
+            unsafe { slot.write(icon) };
+        }
+        let count_at = unsafe { list.add(COUNT_AT) };
+        unsafe { count_at.write(stated) };
     }
     drawn
 }
 
 /// The game's icon binder, handing the widget the picture of the keys
-/// while they are in use.
+/// while they are in use; an icon the input functions already swapped
+/// passes as it is.
 unsafe extern "system" fn bind_icon(widget: u64, slot: u64, icon: u64) -> u64 {
     let Some(game) = GAME.get() else {
         return 0;
     };
-    let low = u32::try_from(icon & 0xFFFF_FFFF).unwrap_or(0);
-    let shown = remap(low.cast_signed()).cast_unsigned();
-    let passed = (icon & !0xFFFF_FFFF) | u64::from(shown);
+    let low = u32::try_from(icon & 0xFFFF_FFFF).unwrap_or(0).cast_signed();
+    let picture = shown(low, None);
+    trace::prompt(Path::Widget, None, low, picture);
+    let passed = (icon & !0xFFFF_FFFF) | u64::from(picture.number.cast_unsigned());
     unsafe { (game.bind_icon)(widget, slot, passed) }
 }
 
-/// Whether the prompts should be rebuilt this frame: the device in use or
-/// the bindings changed since they last were, and the last rebuild is a
+/// The hash of the game input a prompt's text token names: `INPUT_` and a
+/// name, or `INPUTHC_` and the hash in hexadecimal, after any `~` and
+/// before any `|`, `~` or the text's end; `None` for any other token.
+pub(crate) fn token_input(token: &[u8]) -> Option<u32> {
+    let token = token.strip_prefix(b"~").unwrap_or(token);
+    let end = token
+        .iter()
+        .position(|&byte| matches!(byte, b'|' | b'~' | 0))
+        .unwrap_or(token.len());
+    let name = std::str::from_utf8(token.get(..end)?).ok()?;
+    if let Some(hex) = name.strip_prefix("INPUTHC_") {
+        return u32::from_str_radix(hex, 16).ok();
+    }
+    name.starts_with("INPUT_").then(|| name_hash(name))
+}
+
+/// The C text at `text`, at most [`LONGEST_TOKEN`] bytes of it, read only
+/// where readable; empty when nothing is.
+///
+/// # Safety
+///
+/// `text` is null or points at text no thread changes meanwhile.
+unsafe fn read_token(text: *const u8) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(32);
+    let start = text.addr();
+    if start == 0 {
+        return bytes;
+    }
+    for at in 0..LONGEST_TOKEN {
+        if (at == 0 || (start + at).is_multiple_of(4096)) && !vm::readable(start + at, 1) {
+            break;
+        }
+        let byte = unsafe { ((start + at) as *const u8).read() };
+        if byte == 0 {
+            break;
+        }
+        bytes.push(byte);
+    }
+    bytes
+}
+
+/// The game's token reader: reads the token, then notes the list it went
+/// into and the game input it named, for the drawing of that list.
+unsafe extern "system" fn read_token_into(reader: u64, token: *const u8, list: *mut i32) -> u64 {
+    let Some(named) = NAMED.get() else {
+        return 0;
+    };
+    let read = unsafe { (named.read_token)(reader, token, list) };
+    let input = if device::current() == Device::Keyboard {
+        token_input(&unsafe { read_token(token) })
+    } else {
+        None
+    };
+    TOKEN.with(|noted| noted.set((list.addr(), input)));
+    read
+}
+
+impl Named {
+    /// The hash of the name of input `number`, from the game's table.
+    fn name_of(&self, number: u32) -> Option<u32> {
+        let number = usize::try_from(number)
+            .ok()
+            .filter(|&at| at < self.inputs)?;
+        probe::read_u32(self.names + 4 * number).filter(|&hash| hash != 0)
+    }
+
+    /// The hash of the name of the one input the list of input-system keys
+    /// at `list` names: found by its key among the inputs'; `None` for a
+    /// list of more than one key, or a key no input holds.
+    fn name_of_keys(&self, list: u64) -> Option<u32> {
+        let list = usize::try_from(list).ok().filter(|&at| at >= 0x1_0000)?;
+        if probe::read_u32(list + KEYS_COUNT_AT)? != 1 {
+            return None;
+        }
+        let key = probe::read_u32(list)? & 0x00FF_FFFF;
+        if key == 0 {
+            return None;
+        }
+        let number = (0..self.inputs).find(|number| {
+            probe::read_u32(self.keys + 4 * number).is_some_and(|held| held & 0x00FF_FFFF == key)
+        })?;
+        self.name_of(u32::try_from(number).ok()?)
+    }
+}
+
+/// The icon `icon` a widget is given for the game input of hash `input`,
+/// swapped for the picture of that input's key while the keyboard and
+/// mouse are in use.
+fn widget_icon(icon: u64, input: Option<u32>) -> u64 {
+    let low = u32::try_from(icon & 0xFFFF_FFFF).unwrap_or(0).cast_signed();
+    remap::tell_layout(low, input);
+    let picture = shown(low, input);
+    trace::prompt(Path::Widget, input, low, picture);
+    trace::unknown(Path::Widget, input, &[low], &[picture.number]);
+    (icon & !0xFFFF_FFFF) | u64::from(picture.number.cast_unsigned())
+}
+
+/// Whether the keyboard and mouse are in use, so a widget's input is worth
+/// finding.
+fn keys_in_use() -> bool {
+    device::current() == Device::Keyboard
+}
+
+/// The game's icon of the inputs a list of input-system keys names, as the
+/// picture of the input's key when the list names one input.
+unsafe extern "system" fn icon_by_key(list: u64, a2: u64, a3: u64) -> u64 {
+    let Some(named) = NAMED.get() else {
+        return 0;
+    };
+    let icon = unsafe { (named.by_key)(list, a2, a3) };
+    let input = keys_in_use().then(|| named.name_of_keys(list)).flatten();
+    widget_icon(icon, input)
+}
+
+/// The game's icon of the input a name's hash names, as the picture of
+/// that input's key.
+unsafe extern "system" fn icon_by_name(hash: u64, a2: u64, a3: u64) -> u64 {
+    let Some(named) = NAMED.get() else {
+        return 0;
+    };
+    let icon = unsafe { (named.by_name)(hash, a2, a3) };
+    let input = u32::try_from(hash & 0xFFFF_FFFF)
+        .ok()
+        .filter(|&hash| hash != 0);
+    widget_icon(icon, input)
+}
+
+/// The game's icon of the input of a number, as the picture of that
+/// input's key.
+unsafe extern "system" fn icon_by_number(number: u64, a2: u64, a3: u64) -> u64 {
+    let Some(named) = NAMED.get() else {
+        return 0;
+    };
+    let icon = unsafe { (named.by_number)(number, a2, a3) };
+    let input = keys_in_use()
+        .then(|| {
+            u32::try_from(number & 0xFFFF_FFFF)
+                .ok()
+                .and_then(|number| named.name_of(number))
+        })
+        .flatten();
+    widget_icon(icon, input)
+}
+
+/// Whether the prompts should be rebuilt this frame: the device in use,
+/// the bindings or, while the keyboard and mouse are in use, the situation
+/// the keys follow changed since they last were, and the last rebuild is a
 /// quarter of a second old. A change inside that quarter is answered when
 /// it ends.
 fn refresh_due() -> bool {
-    let device = ravana_input::device::generation() & 0xFFFF_FFFF;
+    let device = device::generation() & 0xFFFF;
+    let situation = if keys_in_use() {
+        u64::try_from(ravana_input::context::stack_index()).unwrap_or(0) & 0xFFFF
+    } else {
+        0
+    };
     let bindings = ravana_input::bindings::current().generation() & 0xFFFF_FFFF;
-    let now_for = (device << 32) | bindings;
+    let now_for = (device << 48) | (situation << 32) | bindings;
     let before = REFRESHED_FOR.load(Ordering::Acquire);
     let elapsed = FIRST_FRAME.get_or_init(std::time::Instant::now).elapsed();
     let now = u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX);
@@ -390,8 +621,8 @@ fn refresh_due() -> bool {
 
 /// The game's clearing of its "controls changed" flag, first in its input
 /// update each frame: the flag is set instead when the prompts should be
-/// rebuilt for a new device or new bindings, as the game sets it after a
-/// remap of its controls.
+/// rebuilt for a new device, new bindings or a new situation, as the game
+/// sets it after a remap of its controls.
 unsafe extern "system" fn refresh() {
     let flag = FLAG.load(Ordering::Acquire);
     if flag == 0 {
@@ -402,9 +633,10 @@ unsafe extern "system" fn refresh() {
 }
 
 /// Leads the game's movie address function, its icon drawer and its icon
-/// binder here, for the image at `base` whose executable hashes to
-/// `build`; logged and left alone when the build is unknown or any of its
-/// prompt sites differ. Runs before any game thread does.
+/// binder here, and the calls that tell which of its inputs a prompt is
+/// for, for the image at `base` whose executable hashes to `build`; logged
+/// and left alone when the build is unknown or any of its prompt sites
+/// differ. Runs before any game thread does.
 pub fn install(base: usize, build: Option<&str>) {
     let Some(sites) = build.and_then(ravana_title::sites::prompts) else {
         tracing::info!(target: "prompts", "this build is unknown to Ravana; prompts stay the game's own");
@@ -443,7 +675,7 @@ pub fn install(base: usize, build: Option<&str>) {
     let draw: DrawIcons = draw_icons;
     let bind: BindIcon = bind_icon;
     let rebuild: unsafe extern "system" fn() = refresh;
-    let mut branches = vec![
+    let mut branches: Vec<(Branch, usize)> = vec![
         (sites.draw_icons, draw as usize),
         (sites.refresh, rebuild as usize),
     ];
@@ -453,10 +685,18 @@ pub fn install(base: usize, build: Option<&str>) {
             .iter()
             .map(|branch| (*branch, bind as usize)),
     );
+    retarget(base, &branches);
+    install_named(base, &sites.named);
+    tracing::info!(target: "prompts", "prompts follow the keys while they are in use");
+}
+
+/// Leads each of `branches` of the image at `base` to its replacement;
+/// one not taken is logged, and its prompts stay the game's own.
+fn retarget(base: usize, branches: &[(Branch, usize)]) {
     for (branch, replacement) in branches {
         let site = base + branch.site;
         let expected = base + branch.target;
-        if let Err(error) = unsafe { patch::retarget(site, expected, replacement) } {
+        if let Err(error) = unsafe { patch::retarget(site, expected, *replacement) } {
             tracing::warn!(
                 target: "prompts",
                 ?error,
@@ -465,12 +705,85 @@ pub fn install(base: usize, build: Option<&str>) {
             );
         }
     }
-    tracing::info!(target: "prompts", "prompts follow the keys while they are in use");
+}
+
+/// Leads the calls that tell which of the game's inputs a prompt is for
+/// here, for the image at `base`; logged and left alone when any of
+/// `named`'s sites differ, and prompts then show the keys of their
+/// buttons.
+fn install_named(base: usize, named: &NamedSites) {
+    if let Some(offset) = named.verify(base, patch::holds) {
+        tracing::warn!(
+            target: "prompts",
+            site = format_args!("{offset:#x}"),
+            "a site naming the game's inputs differs from the known build; prompts show the keys of their buttons"
+        );
+        return;
+    }
+    let found = Named {
+        read_token: unsafe { std::mem::transmute::<usize, ReadToken>(base + named.token.target) },
+        by_key: unsafe { std::mem::transmute::<usize, InputIcon>(base + named.by_key[0].target) },
+        by_name: unsafe { std::mem::transmute::<usize, InputIcon>(base + named.by_name[0].target) },
+        by_number: unsafe {
+            std::mem::transmute::<usize, InputIcon>(base + named.by_number[0].target)
+        },
+        names: base + named.names,
+        inputs: named.inputs,
+        keys: base + named.keys,
+    };
+    if NAMED.set(found).is_err() {
+        return;
+    }
+    let token: ReadToken = read_token_into;
+    let by_key: InputIcon = icon_by_key;
+    let by_name: InputIcon = icon_by_name;
+    let by_number: InputIcon = icon_by_number;
+    let mut branches = vec![(named.token, token as usize)];
+    branches.extend(named.by_key.iter().map(|branch| (*branch, by_key as usize)));
+    branches.extend(
+        named
+            .by_name
+            .iter()
+            .map(|branch| (*branch, by_name as usize)),
+    );
+    branches.extend(
+        named
+            .by_number
+            .iter()
+            .map(|branch| (*branch, by_number as usize)),
+    );
+    retarget(base, &branches);
+    tracing::info!(target: "prompts", "prompts show the keys of the game's own actions");
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{InMemory, address_text};
+    use super::{InMemory, address_text, token_input};
+    use ravana_title::sites::name_hash;
+
+    /// A token names a game input by its name or its hash in hexadecimal,
+    /// with or without a `~` before it and modifiers after it; any other
+    /// token names none.
+    #[test]
+    fn tokens_name_inputs() {
+        let enter = Some(name_hash("INPUT_ENTER"));
+        assert_eq!(token_input(b"INPUT_ENTER"), enter);
+        assert_eq!(token_input(b"~INPUT_ENTER~"), enter);
+        assert_eq!(token_input(b"~INPUT_ENTER|PromptStyle=2,Device=1~"), enter);
+        assert_eq!(token_input(b"INPUT_ENTER\0rest"), enter);
+        assert_eq!(token_input(b"INPUTHC_CEFD9220"), Some(0xCEFD_9220));
+        assert_eq!(token_input(b"~INPUTHC_cefd9220|Hint~"), Some(0xCEFD_9220));
+        for other in [
+            &b"BLIP_GARAGE"[..],
+            b"ACTION_ENTER",
+            b"~~",
+            b"",
+            b"INPUTHC_XYZ",
+            b"\xFF\xFE",
+        ] {
+            assert_eq!(token_input(other), None, "{other:?}");
+        }
+    }
 
     /// A movie in memory is read from its address text, and anything else
     /// or a movie of an unlikely length is not.

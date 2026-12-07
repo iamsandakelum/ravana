@@ -10,10 +10,15 @@
 //! through a handle not the same in every lane.
 
 use super::attempt::{Attempt, Failure, Form, refused};
-use super::descriptor::{Need, ORDERED_KINDS};
+use super::descriptor::{Need, ORDERED_KINDS, Pick};
+use super::reads::{self, ViewNeed};
 use crate::dxil::{self, Predicate, op::properties};
 use crate::emit::program::HeapAccess;
 use crate::trace::Source;
+
+/// Why a check on made-up views cannot give a program a view chosen from
+/// anything but loaded descriptors.
+const UNLOADED: &str = "a view chosen among others not loaded from a table";
 
 /// Why a descriptor chosen by control flow from anything but loads, or
 /// through more joins than followed, is refused.
@@ -82,6 +87,7 @@ impl<'a> Attempt<'a> {
         source: &'a Source,
         need: Need,
     ) -> Result<dxil::Value, &'static str> {
+        self.note_choices(source, ViewNeed::of(need), 0);
         let described = Self::described(need);
         let index = self.source_index(source, false, 0)?;
         let non_uniform = per_lane(source, &self.trace.waterfall.loads);
@@ -123,6 +129,7 @@ impl<'a> Attempt<'a> {
         source: &'a Source,
         comparison: bool,
     ) -> Result<dxil::Value, &'static str> {
+        self.note_choices(source, ViewNeed::Sampler { comparison }, 0);
         let kind = if comparison {
             properties::SAMPLER | properties::COMPARISON
         } else {
@@ -140,6 +147,33 @@ impl<'a> Attempt<'a> {
                 bounded: false,
             },
         ))
+    }
+
+    /// Notes, for a check that runs the program on made-up views, the view
+    /// each descriptor `source` may choose names, `depth` joins in, taken
+    /// as `need`: those loads give at the places they read, each as a
+    /// descriptor loaded alone would be noted.
+    fn note_choices(&self, source: &Source, need: ViewNeed, depth: usize) {
+        match source {
+            Source::Loaded { load, first } | Source::Fetched { load, first } => {
+                self.note_read(*load, *first, need);
+            }
+            Source::Join { edges, .. } if depth < DEPTH => {
+                for edge in edges {
+                    self.note_choices(edge, need, depth + 1);
+                }
+            }
+            Source::LaneJoin { edges, .. } if depth < DEPTH => {
+                for edge in edges.iter().flatten() {
+                    self.note_choices(edge, need, depth + 1);
+                }
+            }
+            Source::Select { set, clear, .. } | Source::Lanes { set, clear, .. } => {
+                self.note_choices(set, need, depth);
+                self.note_choices(clear, need, depth);
+            }
+            _ => reads::unseen(UNLOADED),
+        }
     }
 
     /// The heap index of the descriptor `source`, of a sampler where
@@ -163,7 +197,12 @@ impl<'a> Attempt<'a> {
     ) -> Result<dxil::Value, &'static str> {
         match source {
             Source::Loaded { load, first } | Source::Fetched { load, first } => {
-                self.heap_index(*load, *first, sampler)
+                let pick = if sampler {
+                    Pick::Sampler
+                } else {
+                    Pick::Unreported
+                };
+                self.heap_index(*load, *first, pick)
             }
             Source::Join { block, edges } if depth < DEPTH => {
                 Ok(self.index_join(*block, Edges::Wave(edges), (sampler, depth)))

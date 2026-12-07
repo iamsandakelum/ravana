@@ -8,7 +8,7 @@
 use std::time::Duration;
 
 use ravana_core::panel::{
-    COLOURED, Glyphs, LOWEST, NARROWEST, PLAIN, Palette, Surface, base, bottom, square_glyph,
+    COLOURED, Glyphs, LOWEST, NARROWEST, PLAIN, Palette, Surface, Tone, base, bottom, square_glyph,
     stray_glyphs, visible_width,
 };
 use ravana_core::progress::{Glance, Unit};
@@ -579,7 +579,7 @@ fn readme_shows_the_panel() {
 /// any console taller.
 const STOPPED: &str = "\
 ╭──────────────────────────────────────────────────────────────────────────────╮
-│ RAVANA 1.0.0 · stopped                                         Xbox Series X │
+│ RAVANA 0.2.0-beta1 · stopped                                   Xbox Series X │
 ├──────────────────────────────────────────────────────────────────────────────┤
 │ graphics  NVIDIA GeForce RTX 5070 Laptop GPU · driver 591.44                 │
 │ display   known once the game opens its window                               │
@@ -700,7 +700,7 @@ fn stops_before_the_game_starts() {
         .map(|line| line.trim_end().to_owned())
         .collect();
     assert_eq!(compact.len(), 3, "{compact:#?}");
-    assert_eq!(compact[0], "RAVANA 1.0.0 · stopped · 0:00");
+    assert_eq!(compact[0], "RAVANA 0.2.0-beta1 · stopped · 0:00");
     assert!(compact[1].starts_with("× no game found: "), "{compact:#?}");
     assert_eq!(compact[2], "log none: the game did not start");
 }
@@ -1135,7 +1135,7 @@ fn keeps_nothing_above_the_panel() {
 /// lines that end it left to [`bottom`].
 const WARMING: &str = "\
 ╭──────────────────────────────────────────────────────────────────────────────╮
-│ RAVANA 1.0.0 · preparing                             1.0.2.1 · Xbox Series X │
+│ RAVANA 0.2.0-beta1 · preparing                       1.0.2.1 · Xbox Series X │
 ├──────────────────────────────────────────────────────────────────────────────┤
 │ graphics  NVIDIA GeForce RTX 5070 Laptop GPU · driver 591.44                 │
 │ display   known once the game opens its window · 1440p output                │
@@ -1174,6 +1174,52 @@ fn glance(name: &'static str, mark: Mark, done: u64, total: u64, rate: Option<f6
         total,
         rate,
     }
+}
+
+/// While the warm before play builds, its lines sit under the pipelines
+/// row as `ravana warm` shows them: what it built, queued, refused and set
+/// aside, then its workers; once warmed they are gone.
+#[test]
+fn warm_lines_sit_under_the_pipelines_row() {
+    let mut model = Model::new(header(), Some(PANEL_VIEW));
+    model.happened(Step::Prepared(at(0.3)), at(0.3));
+    let building = [
+        glance("shaders", Mark::Done, 26_503, 26_503, None),
+        glance("pipelines", Mark::Busy, 143, 2_314, Some(5.8)),
+    ];
+    model.warming(&building, at(1.5));
+    model.warm_lines = vec![
+        vec![
+            (Tone::Quiet, String::from("built ")),
+            (Tone::Done, String::from("143")),
+            (Tone::Quiet, String::from(" · queued 2,171")),
+        ],
+        vec![
+            (Tone::Quiet, String::from("workers ")),
+            (Tone::Plain, String::from("3 of 16 building")),
+        ],
+    ];
+    let detailed = draw(&model, at(30.0), 81, 40, &PLAIN);
+    let row = detailed
+        .iter()
+        .position(|line| line.starts_with("│ ● pipelines "))
+        .unwrap();
+    let indent = " ".repeat(14);
+    assert!(
+        detailed[row + 1].starts_with(&format!("│ {indent}built 143 · queued 2,171 ")),
+        "{detailed:#?}"
+    );
+    assert!(
+        detailed[row + 2].starts_with(&format!("│ {indent}workers 3 of 16 building ")),
+        "{detailed:#?}"
+    );
+    model.happened(Step::Warmed(2_314, 2_314), at(60.0));
+    model.warming(&building, at(60.5));
+    let after = draw(&model, at(61.0), 81, 40, &PLAIN);
+    assert!(
+        !after.iter().any(|line| line.contains("3 of 16 building")),
+        "{after:#?}"
+    );
 }
 
 /// The warm before play draws in the run's panel: while the shaders are
@@ -1340,7 +1386,10 @@ fn the_key_switches_the_view() {
     assert_eq!(model.lines, Some(LOG_VIEW));
     let compact = draw(&model, at(24.0), 81, 40, &PLAIN);
     assert_eq!(compact.len(), 3, "{compact:#?}");
-    assert_eq!(compact[0].trim_end(), "RAVANA 1.0.0 · start screen · 0:24");
+    assert_eq!(
+        compact[0].trim_end(),
+        "RAVANA 0.2.0-beta1 · start screen · 0:24"
+    );
     assert!(compact[1].starts_with("frames 30.0 fps"), "{compact:#?}");
     assert!(
         compact[2].starts_with("0:24 elapsed · 1 warning · the log · L shows the panel"),

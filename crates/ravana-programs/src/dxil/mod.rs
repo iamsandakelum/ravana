@@ -10,15 +10,18 @@ mod fold;
 mod live;
 mod module;
 pub mod op;
+mod pairs;
 pub mod signature;
 mod tidy;
 mod usage;
 mod write;
 
 pub use entry::{Bound, Entry, GeometryState, MeshOutputs, Signatures};
+pub(crate) use module::Op;
 pub use module::{
     Atomic, Attributes, Binary, Block, Cast, Metadata, Module, Predicate, Type, Value,
 };
+pub(crate) use pairs::Counter;
 pub use tidy::Passes;
 pub use usage::{Need, Usage};
 

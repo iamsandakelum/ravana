@@ -168,3 +168,46 @@ fn stream_pipelines() {
 fn stages_short(bytes: &[u8]) -> String {
     blake3::hash(bytes).to_hex()[..16].to_string()
 }
+
+/// `(word, word, blob out)`, pipeline slot 11.
+type WaveScratch = unsafe extern "system" fn(*mut c_void, u32, u32, *mut *mut c_void) -> i32;
+
+/// A blob's `GetBufferPointer` or `GetBufferSize`, by its slot.
+type BlobRead<T> = unsafe extern "system" fn(*mut c_void) -> T;
+
+/// Pipeline slot 11 (0x58), as a caller sizing a scratch ring by it calls
+/// it after naming the pipeline: a blob of 64 bytes answering to the
+/// blob's id, whose first dword tells no scratch for a wave, the rest
+/// zeros, freed at its one release; no room is `E_POINTER`.
+#[test]
+fn pipelines_tell_no_wave_scratch() {
+    let container = [0x3C_u8; 40];
+    let head = ComputeHead {
+        root: 0x7072,
+        stage: code(&container),
+    };
+    let id = ID3D12PipelineState::IID;
+    let null = std::ptr::null_mut();
+    let mut pipeline = null;
+    let made = unsafe { create_compute(null, &raw const head, &raw const id, &raw mut pipeline) };
+    assert_eq!(made, S_OK);
+    let scratch: WaveScratch = unsafe { method(pipeline, 0x58) };
+    let mut blob = null;
+    assert_eq!(unsafe { scratch(pipeline, 0, 0, &raw mut blob) }, S_OK);
+    assert!(!blob.is_null());
+    let blob_id = windows::Win32::Graphics::Direct3D::ID3DBlob::IID;
+    assert_eq!(ask(blob, 0, &blob_id), (S_OK, blob));
+    assert_eq!(release(blob), 1);
+    let pointer: BlobRead<*const u32> = unsafe { method(blob, 0x18) };
+    let size: BlobRead<usize> = unsafe { method(blob, 0x20) };
+    let first = unsafe { pointer(blob) };
+    let words = unsafe { std::slice::from_raw_parts(first, 16) };
+    assert_eq!(words, [0; 16]);
+    assert_eq!(unsafe { size(blob) }, 64);
+    assert_eq!(release(blob), 0);
+    assert_eq!(
+        unsafe { scratch(pipeline, 0, 0, std::ptr::null_mut()) },
+        crate::object::E_POINTER
+    );
+    assert_eq!(release(pipeline), 0);
+}

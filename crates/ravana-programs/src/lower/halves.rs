@@ -6,7 +6,9 @@
 //! waves of 64 lanes. A host need not give a host wave consecutive thread
 //! ids, so the host waves claim console thread numbers 32 at a time from a
 //! counter the group shares, and a program reading other lanes has its
-//! thread ids taken from them. Where the halves exchange, each host wave
+//! thread ids taken from them; so do the host waves of a program in waves
+//! of 32 lanes reading other lanes whose group has more than 32 threads,
+//! which runs outside halves. Where the halves exchange, each host wave
 //! gives a value the same in its lanes, both store it in their console
 //! wave's pair of shared dwords, the group meets, both read the pair, and
 //! the group meets again so the pair can be used anew. Where the console
@@ -76,6 +78,14 @@ pub(super) const LOCAL_WRITE: &str = "a lane write in a half-wave";
 pub(crate) const HALF_FIRST_LANE: &str =
     "a first-lane read of a value that may differ between the halves of a console wave";
 
+/// What a program in waves of 32 lanes reading other lanes, its group past
+/// 32 threads, takes where the memory the host gives a group has no dword
+/// left for the counter its host waves would claim their numbers from:
+/// console thread numbers from the flat ids, right only where each host
+/// wave holds a run of 32 of them starting at a multiple of 32.
+pub(crate) const FLAT_NUMBERS: &str =
+    "console thread numbers from flat ids, no shared dword left for their counter";
+
 /// How a console wave of 64 lanes runs as two host waves of 32.
 #[derive(Debug, Clone)]
 pub(super) struct Halves {
@@ -99,6 +109,8 @@ pub(super) struct Halves {
     pub(super) every: Option<Vec<bool>>,
     /// The shared dword the host waves claim console thread numbers from.
     pub(super) counter: u32,
+    /// The threads of its group.
+    pub(super) group: u32,
     /// Whether the halves meet before LDS accesses: the group shares LDS
     /// and has more than 32 threads.
     pub(super) split: bool,
@@ -120,6 +132,21 @@ pub(super) struct Numbers {
     pub(super) wave: dxil::Value,
     /// Its half: 0 for the lower lanes, 1 for the upper.
     pub(super) half: dxil::Value,
+}
+
+/// Where the host waves of a program in waves of 32 lanes reading other
+/// lanes, outside halves, claim the bases of their console thread numbers:
+/// its group has more than 32 threads, and a host need not give a host wave
+/// a run of them starting at a multiple of 32.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct WaveBases {
+    /// The shared dword they claim from.
+    pub(super) counter: u32,
+    /// The threads of its group.
+    pub(super) group: u32,
+    /// The thread's console thread number, made in the entry block once
+    /// asked for.
+    pub(super) thread: Option<dxil::Value>,
 }
 
 /// Where the halves of each console wave of a group meet on their own: a
@@ -276,6 +303,7 @@ pub(super) fn decide(
         lone_first_lanes: weighed.first_lanes && !weighed.crosses,
         every,
         counter,
+        group: weighed.group,
         split,
         plan,
         numbers: None,
@@ -287,7 +315,7 @@ pub(super) fn decide(
 /// # Errors
 ///
 /// Refuses dwords past what the host gives a group.
-fn reserve(out: &mut Builder, dwords: u32) -> Result<u32, &'static str> {
+pub(super) fn reserve(out: &mut Builder, dwords: u32) -> Result<u32, &'static str> {
     let first = out.reserve_shared(dwords).ok_or(PAST_SHARED)?;
     if out.shared_dwords() > SHARED_DWORDS {
         return Err(PAST_SHARED);
@@ -295,16 +323,38 @@ fn reserve(out: &mut Builder, dwords: u32) -> Result<u32, &'static str> {
     Ok(first)
 }
 
+/// The counter the host waves of a program in waves of 32 lanes reading
+/// other lanes, outside halves, claim their bases from, reserved in `out`
+/// where its group of `group` threads has more than 32; none for a smaller
+/// group, one host wave whose flat ids are its console wave's. Where the
+/// memory the host gives a group has no dword left, none either, and the
+/// program is named inexact: its numbers come from its flat ids.
+pub(super) fn reserve_bases(out: &mut Builder, group: u32) -> Option<WaveBases> {
+    if group <= HALF {
+        return None;
+    }
+    if out.shared_dwords() >= SHARED_DWORDS {
+        out.inexact.insert(FLAT_NUMBERS);
+        return None;
+    }
+    let counter = out.reserve_shared(1)?;
+    Some(WaveBases {
+        counter,
+        group,
+        thread: None,
+    })
+}
+
 impl Attempt<'_> {
     /// The thread's place among the console's threads, made once in the
     /// entry block, which every thread runs and which branches nowhere:
     /// every thread zeroes the counter, and where the halves meet on their
     /// own the counter of the console wave its flat id names, the last
-    /// past them; the group meets, each host wave's lane 0 adds 32 to the
-    /// counter and the others 0, and the host wave's first lane's old value
-    /// is its base. Its console thread is the base plus its host lane; its
-    /// console wave and lane are that number over and modulo 64, its half
-    /// bit 5 of it. None where the program does not run in halves.
+    /// past them; the host wave claims its base from the counter as
+    /// [`Attempt::claimed_number`] says. Its console thread is the base
+    /// plus its host lane; its console wave and lane are that number over
+    /// and modulo 64, its half bit 5 of it. None where the program does not
+    /// run in halves.
     pub(super) fn numbers(&mut self) -> Option<Numbers> {
         let halves = self.halves.as_ref()?;
         if let Some(numbers) = halves.numbers {
@@ -312,13 +362,12 @@ impl Attempt<'_> {
         }
         let counter = halves.counter;
         let pairs = halves.pairs;
+        let group = halves.group;
         let entry = self.out.entry;
-        let shared = self.out.shared();
-        let zero = self.out.module.i32(0);
-        let at = self.out.module.i32(counter);
-        let pointer = self.out.module.element(entry, shared, &[zero, at]);
-        self.out.module.store(entry, pointer, zero);
+        let pointer = self.zeroed_counter(counter);
         if let Some(pairs) = pairs {
+            let shared = self.out.shared();
+            let zero = self.out.module.i32(0);
             let flat = self.flat_id();
             let last = self.out.module.i32(pairs.waves - 1);
             let past = self.out.module.compare(entry, Predicate::UGt, flat, last);
@@ -328,14 +377,7 @@ impl Attempt<'_> {
             let pointer = self.out.module.element(entry, shared, &[zero, at]);
             self.out.module.store(entry, pointer, zero);
         }
-        self.barrier_in(entry, self.meeting_mode());
-        let lane = self.wave_value_in(entry, Operation::WaveGetLaneIndex, &[]);
-        let first = self.out.module.compare(entry, Predicate::Eq, lane, zero);
-        let step = self.out.module.i32(HALF);
-        let added = self.out.module.select(entry, first, step, zero);
-        let old = self.out.module.atomic(entry, Atomic::Add, pointer, added);
-        let base = self.wave_value_in(entry, Operation::WaveReadLaneFirst, &[old]);
-        let thread = self.out.module.binary(entry, Binary::Add, base, lane);
+        let thread = self.claimed_number(pointer, group);
         let lanes = self.out.module.i32(WIDE - 1);
         let console_lane = self.out.module.binary(entry, Binary::And, thread, lanes);
         let six = self.out.module.i32(6);
@@ -354,6 +396,73 @@ impl Attempt<'_> {
             halves.numbers = Some(numbers);
         }
         Some(numbers)
+    }
+
+    /// The thread's console thread number where the host waves of a
+    /// program outside halves claim their bases, made once in the entry
+    /// block: every thread zeroes the counter and the host wave claims its
+    /// base from it as [`Attempt::claimed_number`] says. None where they do
+    /// not claim.
+    pub(super) fn claimed_thread(&mut self) -> Option<dxil::Value> {
+        let bases = self.bases?;
+        if let Some(thread) = bases.thread {
+            return Some(thread);
+        }
+        let pointer = self.zeroed_counter(bases.counter);
+        let thread = self.claimed_number(pointer, bases.group);
+        self.bases = Some(WaveBases {
+            thread: Some(thread),
+            ..bases
+        });
+        Some(thread)
+    }
+
+    /// The shared dword `counter` with every thread storing 0 in it, in the
+    /// entry block.
+    fn zeroed_counter(&mut self, counter: u32) -> dxil::Value {
+        let entry = self.out.entry;
+        let shared = self.out.shared();
+        let zero = self.out.module.i32(0);
+        let at = self.out.module.i32(counter);
+        let pointer = self.out.module.element(entry, shared, &[zero, at]);
+        self.out.module.store(entry, pointer, zero);
+        pointer
+    }
+
+    /// The thread's console thread number in a group of `group` threads,
+    /// its host wave's base claimed from the zeroed counter at `pointer`,
+    /// in the entry block: the group meets, each host wave's lane 0 adds 32
+    /// to the counter and the others 0, and the host wave's first lane's
+    /// old value is its base. In a group of more than 32 threads that are
+    /// not a whole number of 32, one host wave holds fewer than 32 lanes:
+    /// only a host wave whose lanes all run claims, and the partial one
+    /// takes the last numbers, from the group's threads rounded down to 32,
+    /// so no console thread is left out for a claim it could not fill. The
+    /// number is the base plus the host lane.
+    fn claimed_number(&mut self, pointer: dxil::Value, group: u32) -> dxil::Value {
+        let entry = self.out.entry;
+        let zero = self.out.module.i32(0);
+        self.barrier_in(entry, self.meeting_mode());
+        let lane = self.wave_value_in(entry, Operation::WaveGetLaneIndex, &[]);
+        let first = self.out.module.compare(entry, Predicate::Eq, lane, zero);
+        let partial = group > HALF && !group.is_multiple_of(HALF);
+        let whole = partial.then(|| self.whole_host_wave(entry));
+        let claims = match whole {
+            Some(whole) => self.out.module.binary(entry, Binary::And, first, whole),
+            None => first,
+        };
+        let step = self.out.module.i32(HALF);
+        let added = self.out.module.select(entry, claims, step, zero);
+        let old = self.out.module.atomic(entry, Atomic::Add, pointer, added);
+        let claimed = self.wave_value_in(entry, Operation::WaveReadLaneFirst, &[old]);
+        let base = match whole {
+            Some(whole) => {
+                let last = self.out.module.i32(group & !(HALF - 1));
+                self.out.module.select(entry, whole, claimed, last)
+            }
+            None => claimed,
+        };
+        self.out.module.binary(entry, Binary::Add, base, lane)
     }
 
     /// The barrier mode the halves meet with: the group waits and fences
@@ -493,8 +602,10 @@ impl Attempt<'_> {
         })
     }
 
-    /// A barrier of the mode bits `mode` in `block`.
+    /// A barrier of the mode bits `mode` in `block`, a meeting of the
+    /// region it stands in.
     pub(super) fn barrier_in(&mut self, block: Block, mode: u32) {
+        self.met(block);
         let int = self.out.types.int;
         let void = self.out.types.void;
         let function = self
@@ -521,6 +632,25 @@ impl Attempt<'_> {
         self.out
             .module
             .call_operation(block, function, operation, arguments)
+    }
+
+    /// Whether all 32 lanes of the host wave run, in `block`: its ballot of
+    /// every running lane holds each of them.
+    fn whole_host_wave(&mut self, block: Block) -> dxil::Value {
+        let types = self.out.types;
+        let four = self.out.module.four_type();
+        let function =
+            self.out
+                .module
+                .operation(Operation::WaveActiveBallot, types.void, four, &[types.bit]);
+        let every = self.out.module.bool(true);
+        let ballot =
+            self.out
+                .module
+                .call_operation(block, function, Operation::WaveActiveBallot, &[every]);
+        let running = self.out.module.extract(block, ballot, 0);
+        let all = self.out.module.i32(u32::MAX);
+        self.out.module.compare(block, Predicate::Eq, running, all)
     }
 
     /// The values the lower and the upper half give for `mine`, a dword the
@@ -736,7 +866,10 @@ impl Attempt<'_> {
 
     /// The value `value` holds in the host wave's first lane under
     /// `guard`, or in its first lane where the guard holds in none, and
-    /// whether it holds in some lane, in the current block.
+    /// whether it holds in some lane, in the current block. Where the guard
+    /// holds in none the read at a lane is not taken, so it reads the
+    /// lane's own; in lane pairs lane 0, which every thread holds, so that
+    /// the read is one value for the whole console wave.
     pub(super) fn first_under(
         &mut self,
         value: dxil::Value,
@@ -757,7 +890,11 @@ impl Attempt<'_> {
         let past = self.int(HALF);
         let highest = self.binary(Binary::Add, highest, past);
         let lowest = self.select(in_low, lowest, highest);
-        let own = self.lane_index();
+        let own = if self.modes.lane_pairs {
+            self.int(0)
+        } else {
+            self.lane_index()
+        };
         let lane = self.select(any, lowest, own);
         let read = self.read_at(value, lane);
         (self.select(any, read, first), any)
@@ -819,7 +956,7 @@ impl Attempt<'_> {
 
     /// The wave operation `operation` of the bit `bit`, a bit, in the
     /// current block.
-    fn wave_bit(&mut self, operation: Operation, bit: dxil::Value) -> dxil::Value {
+    pub(super) fn wave_bit(&mut self, operation: Operation, bit: dxil::Value) -> dxil::Value {
         let types = self.out.types;
         let function = self
             .out

@@ -422,6 +422,54 @@ fn wanted_states_lose_forbidden_bits() {
     }
 }
 
+/// On the card: a list moving many copies finds each one's state by the
+/// copy, the order it first moved them in kept and a copy moved again
+/// changing only its own end, and a list from the pool after a reset knows
+/// none of them.
+#[test]
+fn a_lists_states_are_found_by_copy() {
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    ravana_sys::probe::install();
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let made: Vec<*mut c_void> = (0..40_u64)
+        .map(|at| resource(0x7721_0000_0000 + at * 0x10_0000, 28, RENDER_TARGET, 3))
+        .collect();
+    let copies: Vec<_> = made
+        .iter()
+        .map(|&object| {
+            unsafe { copy_of(object.expose_provenance(), Ask::Make) }
+                .unwrap()
+                .0
+        })
+        .collect();
+    let mut list = HostList::fresh(host).unwrap();
+    for copy in &copies {
+        list.want(copy, 0xC0);
+    }
+    list.want(&copies[7], 0x4);
+    list.want(&copies[31], 0x4);
+    for (at, copy) in copies.iter().enumerate() {
+        let wanted = if at == 7 || at == 31 { 0x4 } else { 0xC0 };
+        assert_eq!(list.state_of(copy), Some(wanted));
+        assert!(std::sync::Arc::ptr_eq(&list.noted()[at].copy, copy));
+        assert_eq!(list.noted()[at].start, 0xC0);
+    }
+    list.recycle();
+    let again = HostList::fresh(host).unwrap();
+    assert!(copies.iter().all(|copy| again.state_of(copy).is_none()));
+    again.recycle();
+    drop(copies);
+    for object in made {
+        let release: unsafe extern "system" fn(*mut c_void) -> u32 =
+            unsafe { method(object, 0x10) };
+        assert_eq!(unsafe { release(object) }, 0);
+    }
+}
+
 /// The formats views read with: a depth format's depth through its own
 /// readable format, an sRGB format written through its linear one.
 #[test]
@@ -676,6 +724,32 @@ fn room_for_targets_follows_the_render_size() {
         3_072 * mib
     );
     assert_eq!(scaled_for_targets(3_072 * mib, None), 3_072 * mib);
+}
+
+/// The room for render targets follows a DLSS mode's share on a Series X
+/// alone, where the game draws at it: a Series S keeps its own sizes
+/// whatever upscales them, so DLSS answering its upscaling keeps its whole
+/// profile, as FSR and the game's own do on either console.
+#[test]
+fn targets_follow_dlss_on_a_series_x_alone() {
+    use crate::resource::room::target_share;
+    use crate::upscale::abi::MODE_BALANCED;
+    use crate::upscale::plan::area_share;
+    use ravana_core::console::Console;
+    use ravana_core::graphics::{DlssMode, FsrMode, Upscaling};
+    assert_eq!(
+        target_share(Console::SeriesX, Upscaling::Dlss(DlssMode::Balanced)),
+        area_share(MODE_BALANCED)
+    );
+    assert_eq!(
+        target_share(Console::SeriesS, Upscaling::Dlss(DlssMode::Quality)),
+        None
+    );
+    assert_eq!(
+        target_share(Console::SeriesX, Upscaling::Fsr(FsrMode::Quality)),
+        None
+    );
+    assert_eq!(target_share(Console::SeriesS, Upscaling::Game), None);
 }
 
 /// Spec 07 3.13's room with what lies free in the pool's card blocks

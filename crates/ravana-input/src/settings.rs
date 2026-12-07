@@ -10,7 +10,7 @@ use toml::de::{DeTable, DeValue};
 
 use crate::key::Key;
 use crate::layer::{Layer, ViewButton};
-use crate::layout::Layout;
+use crate::layout::{Family, Layout};
 
 /// Which device's buttons prompts show.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -103,8 +103,11 @@ pub struct Settings {
     pub menu_cursor: MenuCursor,
     /// What the game's View button does, as the game's settings say.
     pub view_button: ViewButton,
-    /// The pad layout chosen in the game's settings.
+    /// The pad layout on foot, as the game's settings choose it: the one
+    /// the keys start with, until the game's own prompts show it.
     pub layout: Layout,
+    /// The pad layout in vehicles, as [`Settings::layout`] is on foot.
+    pub vehicle_layout: Layout,
     /// How the aim key aims.
     pub aim: Aim,
     /// Seconds a key held for a long press keeps the button down at
@@ -121,11 +124,41 @@ impl Default for Settings {
             prompts: Prompts::Auto,
             menu_cursor: MenuCursor::Hidden,
             view_button: ViewButton::Camera,
-            layout: Layout::Standard,
+            layout: Layout::Experimental,
+            vehicle_layout: Layout::Experimental,
             aim: Aim::Hold,
             hold_time: 0.5,
             mouse: Mouse::default(),
         }
+    }
+}
+
+impl Settings {
+    /// The pad layout of `family`.
+    #[must_use]
+    pub(crate) const fn layout_of(&self, family: Family) -> Layout {
+        match family {
+            Family::OnFoot => self.layout,
+            Family::Vehicle => self.vehicle_layout,
+        }
+    }
+
+    /// Makes `layout` the pad layout of `family`.
+    pub(crate) const fn set_layout(&mut self, family: Family, layout: Layout) {
+        match family {
+            Family::OnFoot => self.layout = layout,
+            Family::Vehicle => self.vehicle_layout = layout,
+        }
+    }
+
+    /// The pad layout `layer`'s actions come from: that of the half of the
+    /// controls its situation belongs to, on foot's for a layer the game's
+    /// layouts do not cover.
+    #[must_use]
+    pub(crate) fn layout_for(&self, layer: Layer) -> Layout {
+        layer.situation().map_or(self.layout, |situation| {
+            self.layout_of(Family::of(situation))
+        })
     }
 }
 
@@ -285,7 +318,9 @@ fn read_setting(
             };
         }),
         "layout" => choice(&["standard", "experimental", "experimental-left"]).map(|text| {
-            settings.layout = Layout::named(&text).unwrap_or_default();
+            let layout = Layout::named(&text).unwrap_or_default();
+            settings.layout = layout;
+            settings.vehicle_layout = layout;
         }),
         "aim" => choice(&["hold", "toggle"]).map(|text| {
             settings.aim = if text == "toggle" {

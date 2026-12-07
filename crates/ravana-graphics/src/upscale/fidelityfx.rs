@@ -1,10 +1,12 @@
 //! The game's FidelityFX calls, spec 14 3.34 and spec 15 3.6.3: with DLSS
-//! running, the executable's imports of `ffxCreateContext`,
+//! or AMD FSR running, the executable's imports of `ffxCreateContext`,
 //! `ffxDestroyContext`, `ffxConfigure`, `ffxQuery` and `ffxDispatch` from
 //! `amd_fidelityfx_loader_xbox.dll` are bound to the functions here, which
-//! call the game's own for everything but an upscale dispatch DLSS takes:
-//! DLSS then records the upscaling at that place of the game's list, from
-//! the same textures into the same output. The API is chains of
+//! call the game's own for everything but an upscale dispatch the upscaler
+//! that runs takes: it then records the upscaling at that place of the
+//! game's list, from the same textures into the same output. With FSR,
+//! each upscaler the game makes gets one of AMD's on the PC, which also
+//! answers how long the jitter sequence runs. The API is chains of
 //! descriptions, each opening with a 64-bit type and the next one's
 //! address; the layouts are the FidelityFX SDK's.
 
@@ -13,8 +15,11 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, PoisonError};
 
+use ravana_core::graphics::Upscaling;
+
 use super::plan::View;
 use super::record::{self, Outcome, Request};
+use super::{ffx, fsr};
 
 /// The library the game imports the API from.
 pub const LOADER: &str = "amd_fidelityfx_loader_xbox.dll";
@@ -121,6 +126,18 @@ static QUERIES_SEEN: Mutex<Vec<u64>> = Mutex::new(Vec::new());
 /// Upscalings the game's own ran since the last line, DLSS refusing them.
 static LEFT: AtomicU64 = AtomicU64::new(0);
 
+/// The exposure the game's last upscale call said its colour was drawn
+/// with, its bits in the low half and the high half 1 once one was seen.
+static PRE_EXPOSURE: AtomicU64 = AtomicU64::new(0);
+
+/// The exposure the game's last upscale call said its colour was drawn
+/// with; none before the first.
+pub fn pre_exposure() -> Option<f32> {
+    let held = PRE_EXPOSURE.load(Ordering::Relaxed);
+    let bits = u32::try_from(held & u64::from(u32::MAX)).unwrap_or_default();
+    (held >> 32 != 0).then(|| f32::from_bits(bits))
+}
+
 /// `ffxCreateContext(context, description, memory)`.
 type Create = unsafe extern "C" fn(*mut *mut c_void, *mut u64, *const c_void) -> u32;
 
@@ -143,7 +160,7 @@ pub fn wrap(name: &str, theirs: usize) -> Option<usize> {
         query as Call as usize,
         dispatch as Call as usize,
     ];
-    tracing::info!(target: "d3d12", name, "the game's FidelityFX call goes through Ravana for DLSS");
+    tracing::info!(target: "d3d12", name, "the game's FidelityFX call goes through Ravana for its upscaler");
     ours.get(index).copied()
 }
 
@@ -164,6 +181,15 @@ fn made<T>(work: impl FnOnce(&mut HashMap<usize, Made>) -> T) -> T {
 /// Upscalings left to the game's own since the last time asked.
 pub fn left_since() -> u64 {
     LEFT.swap(0, Ordering::Relaxed)
+}
+
+/// Whether FSR is the upscaler that runs, whose own upscalers stand in for
+/// the game's.
+fn fsr_runs() -> bool {
+    matches!(
+        crate::effective::effective().upscaling.runs,
+        Upscaling::Fsr(_)
+    )
 }
 
 /// The `u32` at `offset` in the description at `at`.
@@ -231,9 +257,10 @@ unsafe fn put_words(at: *mut u64, offset: usize, value: [u32; 2]) {
 }
 
 /// The game's `ffxCreateContext`: an upscaler asked at sizes the shipped
-/// one refuses is made at its sizes while DLSS runs, so the game, which
-/// does not look at the answer, never upscales through a context that was
-/// not made, and DLSS upscales to the sizes asked.
+/// one refuses is made at its sizes while DLSS or FSR runs, so the game,
+/// which does not look at the answer, never upscales through a context
+/// that was not made, and Ravana's upscaler upscales to the sizes asked;
+/// with FSR, AMD's is made for it at the sizes asked.
 unsafe extern "C" fn create(
     context: *mut *mut c_void,
     description: *mut u64,
@@ -259,11 +286,14 @@ unsafe extern "C" fn create(
         unsafe { put_words(description, MAKE_RENDER, render) };
         unsafe { put_words(description, MAKE_OUTPUT, output) };
     }
-    tracing::info!(target: "d3d12", ?render, ?output, fitted, code, "the game made its upscaler; DLSS upscales to the sizes it asked");
+    tracing::info!(target: "d3d12", ?render, ?output, fitted, code, "the game made its upscaler; Ravana's upscales to the sizes it asked");
     if code != OK || context.is_null() {
         return code;
     }
     let handle = unsafe { context.read() }.addr();
+    if fsr_runs() {
+        fsr::upscaler_made(handle, (flags, render, output));
+    }
     made(|made| {
         made.insert(
             handle,
@@ -279,7 +309,7 @@ unsafe extern "C" fn create(
 }
 
 /// The game's `ffxDestroyContext`: an upscaler of its goes, and what DLSS
-/// made for it goes once the card is past its last upscaling.
+/// or FSR made for it goes once the card is past its last upscaling.
 unsafe extern "C" fn destroy(context: *mut *mut c_void, memory: *const c_void) -> u32 {
     let Some(theirs) = theirs(1) else {
         return BAD_PARAMETER;
@@ -288,7 +318,11 @@ unsafe extern "C" fn destroy(context: *mut *mut c_void, memory: *const c_void) -
     if !context.is_null() {
         let handle = unsafe { context.read() }.addr();
         if made(|made| made.remove(&handle)).is_some() {
-            record::upscaler_gone();
+            if fsr_runs() {
+                fsr::upscaler_gone(handle);
+            } else {
+                record::upscaler_gone();
+            }
         }
     }
     unsafe { theirs(context, memory) }
@@ -303,7 +337,9 @@ unsafe extern "C" fn configure(context: *mut *mut c_void, description: *mut u64)
     unsafe { theirs(context, description) }
 }
 
-/// The game's `ffxQuery`, as it is, each new kind of query said once.
+/// The game's `ffxQuery`, each new kind of query said once: with FSR, how
+/// long the jitter sequence runs answered by AMD's upscaler made for the
+/// game's, else as it is.
 unsafe extern "C" fn query(context: *mut *mut c_void, description: *mut u64) -> u32 {
     let Some(theirs) = theirs(3) else {
         return BAD_PARAMETER;
@@ -311,6 +347,12 @@ unsafe extern "C" fn query(context: *mut *mut c_void, description: *mut u64) -> 
     let theirs = unsafe { std::mem::transmute::<usize, Call>(theirs) };
     if !description.is_null() {
         let kind = unsafe { description.read_unaligned() };
+        if kind == ffx::JITTER_PHASES && !context.is_null() && fsr_runs() {
+            let handle = unsafe { context.read() }.addr();
+            if let Some(code) = unsafe { fsr::jitter_phases(handle, description) } {
+                return code;
+            }
+        }
         let mut seen = QUERIES_SEEN.lock().unwrap_or_else(PoisonError::into_inner);
         if seen.len() < 32 && !seen.contains(&kind) {
             seen.push(kind);
@@ -320,9 +362,9 @@ unsafe extern "C" fn query(context: *mut *mut c_void, description: *mut u64) -> 
     unsafe { theirs(context, description) }
 }
 
-/// The game's `ffxDispatch`: an upscale DLSS takes is recorded by it at
-/// this place of the game's list and the game's own does not run; one it
-/// refuses on an upscaler made at the shipped sizes is a plain scale
+/// The game's `ffxDispatch`: an upscale DLSS or FSR takes is recorded by
+/// it at this place of the game's list and the game's own does not run;
+/// one it refuses on an upscaler made at the shipped sizes is a plain scale
 /// instead, as the game's own cannot run at the sizes asked; any other
 /// runs the game's own.
 unsafe extern "C" fn dispatch(context: *mut *mut c_void, description: *mut u64) -> u32 {
@@ -341,7 +383,20 @@ unsafe extern "C" fn dispatch(context: *mut *mut c_void, description: *mut u64) 
         return unsafe { theirs(context, description) };
     };
     let request = unsafe { request_at(description, upscaler) };
-    match record::take(&request) {
+    let lens = request.view.planes_in_order();
+    crate::draw::fill_light::passes::note_lens(lens.near, lens.fov_y);
+    PRE_EXPOSURE.store(
+        (1 << 32) | u64::from(request.pre_exposure.to_bits()),
+        Ordering::Relaxed,
+    );
+    let outcome = if fsr_runs() {
+        let call = unsafe { ffx::UpscaleCall::of_game(description) };
+        let asked = (upscaler.flags, upscaler.render, upscaler.output);
+        fsr::take(&request, handle, asked, &call)
+    } else {
+        record::take(&request)
+    };
+    match outcome {
         Outcome::Taken => OK,
         Outcome::Refused(why) if upscaler.fitted => {
             record::scale_instead(&request, why);
@@ -392,5 +447,6 @@ unsafe fn request_at(call: *const u64, upscaler: Made) -> Request {
         view,
         pre_exposure: unsafe { real(call, CALL_EXPOSURE) },
         frame_ms: unsafe { real(call, CALL_FRAME_MS) },
+        camera: super::camera::read(),
     }
 }

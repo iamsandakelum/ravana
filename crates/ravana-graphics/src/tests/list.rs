@@ -527,3 +527,22 @@ fn one_view_tables_are_found_again() {
     assert!(list.reset().is_ok());
     assert_eq!(list.one_view(&view), None);
 }
+
+/// A discard does nothing in both layouts, its slot written; the newer
+/// layout's event marker, at the slot the older layout's indirect
+/// execution keeps, does nothing either.
+#[test]
+fn discards_and_event_markers() {
+    use crate::list::methods::list_table;
+    use crate::list::object::nothing;
+    let quiet = nothing as *const ();
+    for newer in [false, true] {
+        let table = &list_table(newer).0;
+        assert_eq!(table[slot::DISCARD_RESOURCE], quiet);
+    }
+    assert_eq!(list_table(true).0[newer_only::EVENT_MARKER], quiet);
+    assert_eq!(
+        list_table(false).0[newer_only::EVENT_MARKER],
+        crate::draw::run::execute_indirect as *const ()
+    );
+}

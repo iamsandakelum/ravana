@@ -242,6 +242,31 @@ pub fn drop_altgr_ctrl(strokes: &mut Vec<Stroke>) {
     }
 }
 
+/// The virtual key of the numeric keypad's number or point a key of scan
+/// code `code`, `E0`-prefixed when `extended`, is with Num Lock on: Windows
+/// names the key by its arrow or other key, as with Num Lock off.
+#[must_use]
+pub(crate) const fn keypad_number(code: u8, extended: bool) -> Option<u32> {
+    if extended {
+        return None;
+    }
+    let number = match code {
+        0x52 => 0x60,
+        0x4F => 0x61,
+        0x50 => 0x62,
+        0x51 => 0x63,
+        0x4B => 0x64,
+        0x4C => 0x65,
+        0x4D => 0x66,
+        0x47 => 0x67,
+        0x48 => 0x68,
+        0x49 => 0x69,
+        0x53 => 0x6E,
+        _ => return None,
+    };
+    Some(number)
+}
+
 /// Every named key and its US keycap name.
 const NAMES: &[(Key, &str)] = &[
     (Key::scan(0x01, false), "Esc"),
@@ -382,7 +407,21 @@ const ALIASES: &[(Key, &str)] = &[
 
 #[cfg(test)]
 mod tests {
-    use super::{ENTER, KEYS, Key, LALT, LCTRL, RALT, Stroke, drop_altgr_ctrl, stroke};
+    use super::{
+        ENTER, KEYS, Key, LALT, LCTRL, RALT, Stroke, drop_altgr_ctrl, keypad_number, stroke,
+    };
+
+    /// The keypad's keys have their numbers' virtual keys, its point too,
+    /// and the arrows and the other keys apart from the keypad none.
+    #[test]
+    fn keypad_numbers() {
+        assert_eq!(keypad_number(0x52, false), Some(0x60));
+        assert_eq!(keypad_number(0x48, false), Some(0x68));
+        assert_eq!(keypad_number(0x4B, false), Some(0x64));
+        assert_eq!(keypad_number(0x53, false), Some(0x6E));
+        assert_eq!(keypad_number(0x48, true), None);
+        assert_eq!(keypad_number(0x1E, false), None);
+    }
 
     /// Every name reads back to its key, any case, and names are unique;
     /// aliases read too.

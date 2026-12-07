@@ -11,11 +11,19 @@
 //! the title keeps for its screen traces: the frame before is sampled in 64
 //! by 36 tiles, with a slow mean of the last seconds so that turning into a
 //! dark corner is not black at once; each point of a 160 by 90 grid takes
-//! every tile, weighted by the share of its surroundings the tile covers,
-//! as a mean and a first moment by direction; and each texel takes the
-//! grid's four points around it by depth, along the normal the depth gives,
-//! shaded in creases. What lies off screen is taken to send out what is on
-//! it, and nothing occludes but the creases.
+//! every tile, weighted by the share of its surroundings the tile covers
+//! seen from the point, as a mean and a first moment by direction, so a
+//! surface's own plane and the far side of a figure lend it next to
+//! nothing, as rays leaving it would never reach them, and ground seen at a
+//! slant counts for all it covers; and each texel takes those of the
+//! grid's four points around it that show its own surface, along the
+//! normal the depth gives, shaded in creases. The sky, where nothing was
+//! drawn, is never raised and lends no light to what stands before it: a
+//! thin part or a far rim no point of the grid shows keeps the game's own
+//! light, and a tile of the sky lights a surface no more than it lights the
+//! eye. Depth is read with the near plane and field of view the game's
+//! upscale dispatches name. What lies off screen is taken to send out what
+//! is on it, and nothing occludes but the creases.
 //!
 //! It follows four programs of the title's, known by the length and FNV-1a
 //! 64 of names their containers hold: the diffuse resolve; the keeper of the
@@ -41,9 +49,10 @@
 //! `RAVANA_AMBIENT_ONCE=1` keeps the fill light's own light, sent back by
 //! the surfaces it lit, out of the next estimate, and
 //! `RAVANA_AMBIENT_SPECULAR_ALPHA=0` leaves the alpha layer's reflections
-//! as the title made them. Every ten seconds a line tells, for each of the
-//! four programs, the frames and dispatches the fill light ran after and
-//! the dispatches it left as the title made them. It runs with ray
+//! as the title made them. Every ten seconds a line tells the frames begun
+//! and the frames of the world, as the keeper's dispatches count them, and
+//! for each of the four programs the dispatches the fill light ran after
+//! and those it left as the title made them. It runs with ray
 //! tracing off as well: the game still lights rooms and reflections
 //! through its traced passes then, which find nothing with no structures
 //! built. Where host structures are built (ray tracing `hardware`, or
@@ -139,17 +148,22 @@ const UNFOUND_TOLD_MOST: usize = 16;
 const TALLY_SECONDS: f32 = 10.0;
 
 /// Since the last line of what came after each program, a program each in
-/// [`Program::ALL`]'s order: the dispatches the fill light ran after, the
-/// frames it ran in, and the dispatches it left as the title made them.
-static COUNTS: [[AtomicU64; 3]; 4] = [const { [const { AtomicU64::new(0) }; 3] }; 4];
+/// [`Program::ALL`]'s order: the dispatches the fill light ran after and
+/// those it left as the title made them.
+static COUNTS: [[AtomicU64; 2]; 4] = [const { [const { AtomicU64::new(0) }; 2] }; 4];
 
-/// The frame the fill light last ran after each program in, in
-/// [`Program::ALL`]'s order.
-static LAST_FRAMES: [AtomicU64; 4] = [const { AtomicU64::new(u64::MAX) }; 4];
+/// The keeper's dispatches met so far, followed or left: one a frame the
+/// title draws the world in. The frames begun outnumber them while it
+/// shows a screen without the world, and the dispatches of one frame,
+/// recorded while the next one begins, can fall on either side of a frame
+/// begun, so a program's frames can only be told by its dispatches against
+/// these.
+static WORLD_FRAMES: AtomicU64 = AtomicU64::new(0);
 
 /// When the last line of what came after each program was told, with the
-/// frames begun then; none before the first count.
-static COUNTS_TOLD: Mutex<Option<(Instant, u64)>> = Mutex::new(None);
+/// frames begun and the frames of the world then; none before the first
+/// count.
+static COUNTS_TOLD: Mutex<Option<(Instant, u64, u64)>> = Mutex::new(None);
 
 /// A title program the fill light follows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -596,7 +610,7 @@ fn follow(
     (share, even): (f32, f32),
     settings: &Settings,
 ) {
-    let constants = passes::constants((share, even), targets, settings);
+    let constants = passes::constants((share, even), targets, settings, passes::lens());
     let steps = passes::steps(program, targets, even > 0.0 || share <= 0.0);
     passes::record(list, passes, targets, &constants, &steps);
     count(program, true);
@@ -651,14 +665,10 @@ pub enum Outcome {
 struct Tally {
     /// Dispatches the fill light ran after.
     ran: AtomicU64,
-    /// Frames it ran in.
-    frames: AtomicU64,
     /// Dispatches of water or of a layer left out.
     water: AtomicU64,
     /// Dispatches before a frame's light, or with nothing to take.
     early: AtomicU64,
-    /// The frame of the last it ran after.
-    last_frame: AtomicU64,
     /// The layers it ran for: bit 0 opaque, 1 alpha, 2 water, 3 others.
     layers: AtomicU64,
 }
@@ -666,15 +676,14 @@ struct Tally {
 /// The reflections' tally.
 static TALLY: Tally = Tally {
     ran: AtomicU64::new(0),
-    frames: AtomicU64::new(0),
     water: AtomicU64::new(0),
     early: AtomicU64::new(0),
-    last_frame: AtomicU64::new(u64::MAX),
     layers: AtomicU64::new(0),
 };
 
-/// When the last tally line was told; none before the first count.
-static TALLY_TOLD: Mutex<Option<Instant>> = Mutex::new(None);
+/// When the last tally line was told, with the frames of the world then;
+/// none before the first count.
+static TALLY_TOLD: Mutex<Option<(Instant, u64)>> = Mutex::new(None);
 
 /// The layers bits `layers` names, opaque, alpha, water and others, as a
 /// list; `none` for none.
@@ -693,8 +702,8 @@ pub fn layer_names(layers: u64) -> String {
 
 /// Counts `outcome` while the reflections are asked for; once ten seconds
 /// have passed since the first count or the last line, an info line tells
-/// the counts, so a run shows the fill light ran after the reflections and
-/// for which layers.
+/// the counts beside the frames of the world, so a run shows the fill
+/// light ran after the reflections, twice a frame, and for which layers.
 fn tally(outcome: Outcome, settings: &Settings) {
     let Some(reflected) = settings.reflected else {
         return;
@@ -704,10 +713,6 @@ fn tally(outcome: Outcome, settings: &Settings) {
         Outcome::Ran(layer) => {
             counts.ran.fetch_add(1, Ordering::Relaxed);
             counts.layers.fetch_or(1 << layer.min(3), Ordering::Relaxed);
-            let frame = crate::frames_begun();
-            if counts.last_frame.swap(frame, Ordering::Relaxed) != frame {
-                counts.frames.fetch_add(1, Ordering::Relaxed);
-            }
         }
         Outcome::Water => {
             counts.water.fetch_add(1, Ordering::Relaxed);
@@ -716,25 +721,26 @@ fn tally(outcome: Outcome, settings: &Settings) {
             counts.early.fetch_add(1, Ordering::Relaxed);
         }
     }
+    let world = WORLD_FRAMES.load(Ordering::Relaxed);
     let now = Instant::now();
     let mut told = TALLY_TOLD.lock().unwrap_or_else(PoisonError::into_inner);
-    let Some(since) = *told else {
-        *told = Some(now);
+    let Some((since, from)) = *told else {
+        *told = Some((now, world));
         return;
     };
     let seconds = now.duration_since(since).as_secs_f32();
     if seconds < TALLY_SECONDS {
         return;
     }
-    *told = Some(now);
+    *told = Some((now, world));
     drop(told);
     tracing::info!(
         target: "d3d12",
         share = reflected.share,
         sky = reflected.sky,
-        "the fill light after the reflections in {seconds:.0} s: {} dispatches in {} frames, layers {}, each followed before the screen-space resolve; {} of water or a layer left out and {} early or without their views left as they were",
+        "the fill light after the reflections in {seconds:.0} s: {} dispatches in {} frames of the world, layers {}, each followed before the screen-space resolve; {} of water or a layer left out and {} early or without their views left as they were",
         counts.ran.swap(0, Ordering::Relaxed),
-        counts.frames.swap(0, Ordering::Relaxed),
+        world.saturating_sub(from),
         layer_names(counts.layers.swap(0, Ordering::Relaxed)),
         counts.water.swap(0, Ordering::Relaxed),
         counts.early.swap(0, Ordering::Relaxed),
@@ -742,54 +748,54 @@ fn tally(outcome: Outcome, settings: &Settings) {
 }
 
 /// Counts a dispatch of `program` the fill light ran after, when
-/// `followed`, else one it left as the title made it; once ten seconds
-/// have passed since the first count or the last line, an info line tells
-/// each program's frames and dispatches the fill light ran after and the
-/// dispatches it left, beside the frames begun, so a run shows whether
-/// each is followed every frame.
+/// `followed`, else one it left as the title made it, a keeper's among the
+/// frames of the world either way; once ten seconds have passed since the
+/// first count or the last line, an info line tells each program's
+/// dispatches the fill light ran after and those it left beside the
+/// frames begun and the frames of the world, so a run shows whether each
+/// is followed in every frame that draws the world: the keeper, the
+/// diffuse resolve and the haze pass once a frame, the reflections twice.
 fn count(program: Program, followed: bool) {
-    let kept = &COUNTS[program.index()];
-    let frame = crate::frames_begun();
-    if followed {
-        kept[0].fetch_add(1, Ordering::Relaxed);
-        if LAST_FRAMES[program.index()].swap(frame, Ordering::Relaxed) != frame {
-            kept[1].fetch_add(1, Ordering::Relaxed);
-        }
-    } else {
-        kept[2].fetch_add(1, Ordering::Relaxed);
+    if program == Program::Emitted {
+        WORLD_FRAMES.fetch_add(1, Ordering::Relaxed);
     }
+    COUNTS[program.index()][usize::from(!followed)].fetch_add(1, Ordering::Relaxed);
+    let frame = crate::frames_begun();
+    let world = WORLD_FRAMES.load(Ordering::Relaxed);
     let now = Instant::now();
     let mut told = COUNTS_TOLD.lock().unwrap_or_else(PoisonError::into_inner);
-    let Some((since, from)) = *told else {
-        *told = Some((now, frame));
+    let Some((since, from, world_from)) = *told else {
+        *told = Some((now, frame, world));
         return;
     };
     let seconds = now.duration_since(since).as_secs_f32();
     if seconds < TALLY_SECONDS {
         return;
     }
-    *told = Some((now, frame));
+    *told = Some((now, frame, world));
     drop(told);
     let counts = Program::ALL.map(|each| {
-        let kept = &COUNTS[each.index()];
-        [1, 0, 2].map(|which: usize| kept[which].swap(0, Ordering::Relaxed))
+        COUNTS[each.index()]
+            .each_ref()
+            .map(|kept| kept.swap(0, Ordering::Relaxed))
     });
     tracing::info!(
         target: "d3d12",
-        "the fill light in {seconds:.0} s of {} frames, each program's frames and dispatches it ran after and dispatches it left as the title made them: {}",
+        "the fill light in {seconds:.0} s: {} frames begun and {} frames of the world, as the keeper's dispatches count them; each program's dispatches it ran after and those it left as the title made them: {}",
         frame.saturating_sub(from),
+        world.saturating_sub(world_from),
         counted(&counts),
     );
 }
 
-/// Each program's counts `counts`, in [`Program::ALL`]'s order: the frames
-/// and dispatches the fill light ran after and the dispatches it left, as
-/// the line of what came after each program tells them.
-pub fn counted(counts: &[[u64; 3]; 4]) -> String {
+/// Each program's counts `counts`, in [`Program::ALL`]'s order: the
+/// dispatches the fill light ran after and those it left, as the line of
+/// what came after each program tells them.
+pub fn counted(counts: &[[u64; 2]; 4]) -> String {
     Program::ALL
         .iter()
         .zip(counts)
-        .map(|(program, [frames, ran, left])| format!("{program:?} {frames}, {ran}, {left}"))
+        .map(|(program, [ran, left])| format!("{program:?} {ran}, {left}"))
         .collect::<Vec<_>>()
         .join("; ")
 }

@@ -24,7 +24,7 @@ use super::{
     Bind, Fresh, Heaps, Inputs, Recorder, Table, bind_stage, ordered_tables, prepare_draw, table_of,
 };
 use crate::draw::buffers::{Copies, Held};
-use crate::draw::plan::{Entry, SlotPlan};
+use crate::draw::plan::{Entry, SlotPlan, TablePlan};
 use crate::draw::words::{BoundHeap, HostWords};
 use crate::list::state::{DrawState, Root};
 use crate::memory::address::{Ready, ReadyInputs, Use};
@@ -39,6 +39,13 @@ const ZEROS: u64 = 0x2E20_0000;
 /// The card address the tests' host top levels lie at, or'ed with the
 /// title address a structure view names.
 const STRUCTURE: u64 = 0x5000_0000_0000;
+
+/// What the double gives the instance array of the top level at an
+/// address: the address with this bit.
+const ARRAY: u64 = 0x6000_0000_0000;
+
+/// What the double gives the pool of copies.
+const POOL: u64 = 0x7000_0000_0000;
 
 /// The title view heap the stand-ins bind: its first descriptor's handle.
 const HEAP: u64 = 0x10_0000;
@@ -77,6 +84,8 @@ struct Slots {
     strides: Option<u64>,
     /// The addresses root unordered views were declared written from.
     declared: Vec<u64>,
+    /// The view heap's null slot; none without one.
+    null: Option<u32>,
 }
 
 /// What title memory by address was asked with.
@@ -97,8 +106,8 @@ struct Asked {
 }
 
 impl Heaps for Slots {
-    fn pc_heaps(&mut self, _title: [usize; 2]) -> Vec<ID3D12DescriptorHeap> {
-        Vec::new()
+    fn pc_heaps(&mut self, _title: [usize; 2]) -> Option<[&'static ID3D12DescriptorHeap; 2]> {
+        None
     }
 
     fn bound(&self, _title: usize) -> Option<BoundHeap> {
@@ -123,6 +132,10 @@ impl Heaps for Slots {
         self.mirrored
     }
 
+    fn null_slot(&self) -> Option<u32> {
+        self.null
+    }
+
     fn fresh(&mut self, table: &Fresh<'_>) -> Option<u32> {
         self.tables = self.tables.checked_sub(1)?;
         self.made.push((
@@ -144,6 +157,14 @@ impl Heaps for Slots {
 
     fn structure(&mut self, address: Option<u64>) -> Option<u64> {
         Some(address.unwrap_or(0) | STRUCTURE)
+    }
+
+    fn array(&mut self, address: Option<u64>) -> Option<u64> {
+        Some(address.unwrap_or(0) | ARRAY)
+    }
+
+    fn pool(&mut self) -> Option<u64> {
+        Some(POOL)
     }
 
     fn memory(&mut self, inputs: &ReadyInputs<'_>) -> Option<Ready> {
@@ -226,7 +247,7 @@ impl HostWords for Zero {
 struct Kept(Vec<(bool, Bind)>, Vec<u64>, Option<u64>);
 
 impl Recorder for Kept {
-    fn heaps(&mut self, _heaps: &[ID3D12DescriptorHeap]) {}
+    fn heaps(&mut self, _heaps: [&ID3D12DescriptorHeap; 2]) {}
 
     fn root_signature(&mut self, _compute: bool, _root: &ID3D12RootSignature) {}
 
@@ -279,6 +300,7 @@ fn stage_storing(
             root_srvs: Vec::new(),
             root_uavs: Vec::new(),
             structures: Vec::new(),
+            copies: Vec::new(),
             wave_size: None,
             inexact: Vec::new(),
             ordered: Vec::new(),
@@ -292,6 +314,7 @@ fn stage_storing(
     };
     StageBinding {
         shader: intern("pixel", &[0xB1; 32]),
+        plan: TablePlan::of(&resources, &program.views),
         translation: Arc::new(Translation {
             program,
             stores,
@@ -304,6 +327,7 @@ fn stage_storing(
             srvs,
             uavs,
             structures: Vec::new(),
+            copies: Vec::new(),
             ordered: None,
         },
     }
@@ -594,8 +618,9 @@ fn slot_plan(offsets: &[u32], cbv: bool, views: Vec<View>) -> SlotPlan {
 /// slots without constant buffers is mirrored; one holding a constant
 /// buffer, or reaching past the mirrored slots, is made afresh over as
 /// many descriptors as it reads, those a root constant picks among them;
-/// off a descriptor's boundary, or reaching past the heap, it is skipped;
-/// without a view heap holding it, mirrored.
+/// off a descriptor's boundary, or reaching past the heap, it is skipped,
+/// read as the null slot where it starts past the mirrored slots; without
+/// a view heap holding it, mirrored.
 #[test]
 fn decides_tables() {
     let roots = vec![Root::Constants(vec![0, 3])];
@@ -627,6 +652,14 @@ fn decides_tables() {
     );
     assert_eq!(
         table_of(&constants, at(999), &roots, Some(BOUND), mirrored),
+        Table::Null
+    );
+    assert_eq!(
+        table_of(&constants, at(150) + 4, &roots, Some(BOUND), mirrored),
+        Table::Null
+    );
+    assert_eq!(
+        table_of(&plain, at(99) + 4, &roots, Some(BOUND), mirrored),
         Table::Skipped
     );
     let picking = slot_plan(
@@ -718,6 +751,62 @@ fn makes_tables_afresh() {
         &mut kept
     ));
     assert_eq!(kept.0.len(), 0);
+}
+
+/// Title slots past the mirrored ones have no slot of their own: a table
+/// starting there that cannot be made afresh, off a descriptor's
+/// boundary, has its user word give the null slot, readying nothing,
+/// while one there that can be is made afresh and its word gives the
+/// place of its slots; without a null slot the first is read where it
+/// lies.
+#[test]
+fn reads_tables_past_the_mirrored_slots_as_the_null_slot() {
+    let stage = program_stage(
+        vec![
+            word(0, 1, WordKind::Table, 0),
+            word(1, 2, WordKind::Table, 0),
+        ],
+        vec![
+            entry(1, 0, ResourceKind::Srv),
+            entry(2, 0, ResourceKind::Srv),
+        ],
+        (Vec::new(), Vec::new(), Vec::new()),
+        Vec::new(),
+    );
+    let mut roots = vec![Root::None; 3];
+    roots[1] = Root::Table(HEAP + 32 * 150 + 16);
+    roots[2] = Root::Table(HEAP + 32 * 120);
+    let inputs = inputs(&roots);
+    let mut words = Vec::new();
+    for null in [Some(999), None] {
+        let mut heaps = Slots {
+            mirrored: Some(100),
+            tables: 1,
+            null,
+            ..Slots::default()
+        };
+        let mut kept = Kept::default();
+        assert!(bind_stage(
+            &stage,
+            &inputs,
+            [Some(BOUND), None],
+            (&mut heaps, &Zero),
+            &mut kept
+        ));
+        assert_eq!(heaps.made, [(HEAP + 32 * 120, 1, Vec::new(), false)]);
+        assert_eq!(heaps.readied, [] as [(u64, u32); 0]);
+        words.push(kept.0);
+    }
+    let constants = |first: u32| {
+        vec![(
+            false,
+            Bind::Constants {
+                parameter: 0,
+                words: vec![first, 0x80_0000, 0, 0],
+            },
+        )]
+    };
+    assert_eq!(words, [constants(999 * 32), constants(32 * 150 + 16)]);
 }
 
 /// A root view a draw binds at host `parameter`.
@@ -897,6 +986,60 @@ fn binds_host_top_levels() {
         [
             root_view(3, ViewKind::Srv, (HEAP << 8 | 8) | STRUCTURE),
             root_view(4, ViewKind::Srv, STRUCTURE),
+        ]
+    );
+}
+
+/// A stage reading its hits' corners binds, after its host top levels,
+/// the instance array of the top level each structure view binds, at its
+/// root UAV from 240, and the pool of copies at 244.
+#[test]
+fn binds_copies_of_the_triangles() {
+    let mut stage = stage(Vec::new(), Vec::new(), Vec::new());
+    let base = Arc::clone(&stage.translation);
+    let mut program = base.program.clone();
+    program.structures = vec![
+        StructureView {
+            register: 248,
+            slot: 1,
+            dword: 8,
+        },
+        StructureView {
+            register: 249,
+            slot: 6,
+            dword: 24,
+        },
+    ];
+    stage.translation = Arc::new(Translation {
+        program,
+        stores: base.stores,
+        group: base.group,
+        resources: base.resources.clone(),
+    });
+    stage.roots.structures = vec![view(248, 3, false), view(249, 4, false)];
+    stage.roots.copies = vec![
+        view(240, 5, false),
+        view(244, 6, false),
+        view(241, 7, false),
+    ];
+    let mut roots = roots();
+    roots[1] = Root::Table(HEAP);
+    let inputs = inputs(&roots);
+    let mut heaps = Slots::default();
+    let mut kept = Kept::default();
+    assert!(bind_stage(
+        &stage,
+        &inputs,
+        [None, None],
+        (&mut heaps, &Zero),
+        &mut kept
+    ));
+    assert_eq!(
+        kept.0[3..],
+        [
+            root_view(5, ViewKind::Uav, (HEAP << 8 | 8) | ARRAY),
+            root_view(6, ViewKind::Uav, POOL),
+            root_view(7, ViewKind::Uav, ARRAY),
         ]
     );
 }

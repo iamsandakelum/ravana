@@ -1,5 +1,5 @@
 //! The opening's movie cards given the time their movies take, with
-//! `RAVANA_TITLE_PACE=1`: a silent card's movie moves one frame a game
+//! `RAVANA_TITLE_PACE` (on unless 0): a silent card's movie moves one frame a game
 //! frame, but the timeline clip that shows it ends by the wall clock, so
 //! below 30 frames a second the clip closed before the movie reached the
 //! game's name. Code put in front of the movie thread's slot update notes
@@ -11,20 +11,71 @@
 //! paused timeline, stays nothing. A session paces 4,000 frames at most,
 //! then the pacing stops, said. Each second it paces, a line tells the
 //! frames paced, the largest step asked and the card with its frame; a
-//! card that stops is told with the frame it reached of its frames.
+//! card that stops is told with the frame it reached of its frames. With
+//! `RAVANA_HOLD=seconds,length` the picker gives every timeline a step of
+//! nothing for that length from that many seconds after the game opens its
+//! input, so a cutscene stands still while its frames are drawn, for
+//! measuring how the picture changes when nothing moves; its start and end
+//! are said.
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, PoisonError};
 
-use ravana_core::switches::{Flag, Rule};
+use ravana_core::switches::{Flag, Rule, Text};
 use ravana_sys::patch::{self, detour};
 use ravana_title::hooks::{
-    MovieCards, NOT_CARDS, PLAYER_FRAME, PLAYER_FRAMES, PLAYER_STATE, PLAYING, SLOT_HASH,
-    SLOT_PLAYER, SLOT_TYPE,
+    CARD_PLAYING as PLAYING, CARD_STATE as PLAYER_STATE, MovieCards, NOT_CARDS, PLAYER_FRAME,
+    PLAYER_FRAMES, SLOT_HASH, SLOT_PLAYER, SLOT_TYPE,
 };
 
-/// `RAVANA_TITLE_PACE`, only with 1: timelines wait for the movie cards.
-static TITLE_PACE: Flag = Flag::new("RAVANA_TITLE_PACE", Rule::OnlyIfOne);
+/// `RAVANA_TITLE_PACE`, on unless 0: timelines wait for the movie cards.
+static TITLE_PACE: Flag = Flag::new("RAVANA_TITLE_PACE", Rule::OnUnlessZero);
+
+/// `RAVANA_HOLD`: from when, in seconds after the game opens its input,
+/// and for how long every timeline stands still.
+static HOLD: Text = Text::new("RAVANA_HOLD");
+
+/// Whether the timelines stood still at the last step.
+static HOLDING: AtomicBool = AtomicBool::new(false);
+
+/// The start and the length, in seconds, `text` asks a hold for, as
+/// `seconds,length`; none for anything else or for no length.
+fn hold_of(text: &str) -> Option<(f64, f64)> {
+    let (from, length) = text.split_once(',')?;
+    let from = from.trim().parse::<f64>().ok()?;
+    let length = length.trim().parse::<f64>().ok()?;
+    (from.is_finite() && from >= 0.0 && length.is_finite() && length > 0.0)
+        .then_some((from, length))
+}
+
+/// The hold `RAVANA_HOLD` asks for.
+fn hold_asked() -> Option<(f64, f64)> {
+    static ASKED: std::sync::OnceLock<Option<(f64, f64)>> = std::sync::OnceLock::new();
+    *ASKED.get_or_init(|| HOLD.get().and_then(hold_of))
+}
+
+/// Whether `since`, in seconds after the game opened its input, lies in
+/// the hold of `from` and `length`.
+fn within(since: f64, (from, length): (f64, f64)) -> bool {
+    since >= from && since < from + length
+}
+
+/// Whether every timeline stands still now, its start and end said.
+fn held() -> bool {
+    let Some(hold) = hold_asked() else {
+        return false;
+    };
+    let now =
+        ravana_input::press::since_opened().is_some_and(|since| within(since.as_secs_f64(), hold));
+    if HOLDING.swap(now, Ordering::Relaxed) != now {
+        if now {
+            tracing::info!(target: "host", from = hold.0, seconds = hold.1, "every timeline stands still (RAVANA_HOLD)");
+        } else {
+            tracing::info!(target: "host", "the timelines move again (RAVANA_HOLD)");
+        }
+    }
+    now
+}
 
 /// The step a paced timeline moves, a thirtieth of a second.
 const STEP: f32 = 1.0 / 30.0;
@@ -96,6 +147,54 @@ static CARDS: Mutex<Cards> = Mutex::new(Cards {
     told: Vec::new(),
 });
 
+/// The slots the movie thread updated, by address, and the movies told as
+/// updated, by hash; at most [`SEEN_KEPT`] of each.
+static SEEN: Mutex<(Vec<usize>, Vec<u32>)> = Mutex::new((Vec::new(), Vec::new()));
+
+/// The most slots and hashes [`SEEN`] keeps.
+const SEEN_KEPT: usize = 256;
+
+/// Whether the movie thread updated the slot at `slot`.
+pub(crate) fn updated(slot: usize) -> bool {
+    SEEN.lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .0
+        .contains(&slot)
+}
+
+/// Notes the slot at `slot` as one the movie thread updates, and tells its
+/// movie the first time it is seen: hash, type, its player's state and
+/// whether it counts as a card.
+fn seen(slot: usize) {
+    let mut seen = SEEN.lock().unwrap_or_else(PoisonError::into_inner);
+    if !seen.0.contains(&slot) && seen.0.len() < SEEN_KEPT {
+        seen.0.push(slot);
+    }
+    let Some(hash) = slot.checked_add(SLOT_HASH).and_then(word) else {
+        return;
+    };
+    if seen.1.contains(&hash) || seen.1.len() >= SEEN_KEPT {
+        return;
+    }
+    seen.1.push(hash);
+    drop(seen);
+    let kind = slot
+        .checked_add(SLOT_TYPE)
+        .and_then(bytes::<2>)
+        .map_or(0, u16::from_le_bytes);
+    let player = slot
+        .checked_add(SLOT_PLAYER)
+        .and_then(bytes::<8>)
+        .and_then(|raw| usize::try_from(u64::from_le_bytes(raw)).ok())
+        .unwrap_or(0);
+    let state = player
+        .checked_add(PLAYER_STATE)
+        .filter(|_| player != 0)
+        .and_then(bytes::<1>)
+        .map_or(0, |[state]| state);
+    tracing::info!(target: "host", hash = format_args!("{hash:#010x}"), kind, state, card = is_card(kind, state), "the movie thread updates a movie slot (RAVANA_TITLE_PACE)");
+}
+
 /// Whether a slot's movie of type `kind` whose player stands in `state` is
 /// a card playing.
 fn is_card(kind: u16, state: u8) -> bool {
@@ -164,7 +263,17 @@ fn note(slot: usize) {
     let mut cards = CARDS.lock().unwrap_or_else(PoisonError::into_inner);
     let at = cards.playing.iter().position(|&(held, _)| held == slot);
     match (card, at) {
-        (Some(card), Some(at)) => cards.playing[at].1 = card,
+        (Some(card), Some(at)) if cards.playing[at].1.hash == card.hash => {
+            cards.playing[at].1 = card;
+        }
+        (Some(card), Some(at)) => {
+            let last = std::mem::replace(&mut cards.playing[at].1, card);
+            tracing::info!(target: "host", hash = format_args!("{:#010x}", last.hash), kind = last.kind, frame = last.frame, frames = last.frames, "a movie card stopped, its slot taken by the next (RAVANA_TITLE_PACE)");
+            if !cards.told.contains(&(card.kind, card.hash)) {
+                cards.told.push((card.kind, card.hash));
+                tracing::info!(target: "host", hash = format_args!("{:#010x}", card.hash), kind = card.kind, frames = card.frames, "a movie card plays; timelines wait for it (RAVANA_TITLE_PACE)");
+            }
+        }
         (Some(card), None) => {
             if !cards.told.contains(&(card.kind, card.hash)) {
                 cards.told.push((card.kind, card.hash));
@@ -188,13 +297,18 @@ type Four = extern "system" fn(u64, u64, u64, u64) -> u64;
 /// registers more.
 type Clock = extern "system" fn(u64, f32, u64, u64) -> f32;
 
-/// In front of the movie thread's slot update: the slot noted, then the
-/// update as it was.
+/// Around the movie thread's slot update: the slot noted, the update as it
+/// was, then the slot handed to the cards' tracker with the update's time.
 extern "system" fn slot_update(slot: u64, rdx: u64, r8: u64, r9: u64) -> u64 {
-    note(usize::try_from(slot).unwrap_or(0));
+    let held = usize::try_from(slot).unwrap_or(0);
+    seen(held);
+    note(held);
     let at = ORIGINALS[SLOT].load(Ordering::Acquire);
     let original = unsafe { std::mem::transmute::<usize, Four>(at) };
-    original(slot, rdx, r8, r9)
+    let began = std::time::Instant::now();
+    let result = original(slot, rdx, r8, r9);
+    crate::title_sync::slot_seen(held, began.elapsed());
+    result
 }
 
 /// Counts a frame paced at game frame `frame`, whose step asked was
@@ -210,12 +324,16 @@ fn count(frame: u64, asked: f32) {
     }
 }
 
-/// In place of the timelines' clock picker: its step, held to a thirtieth
-/// of a second while a card plays.
+/// In place of the timelines' clock picker: its step, nothing while
+/// `RAVANA_HOLD` holds every timeline still, else held to a thirtieth of a
+/// second while a card plays.
 extern "system" fn clock_step(kind: u64, custom: f32, r8: u64, r9: u64) -> f32 {
     let at = ORIGINALS[CLOCK].load(Ordering::Acquire);
     let original = unsafe { std::mem::transmute::<usize, Clock>(at) };
     let asked = original(kind, custom, r8, r9);
+    if held() {
+        return 0.0;
+    }
     let frame = frame_count().unwrap_or(0);
     let on = armed(
         frame,
@@ -327,7 +445,7 @@ pub(crate) fn install(base: usize, build: Option<&str>) {
 
 #[cfg(test)]
 mod tests {
-    use super::{NEVER, STEP, armed, is_card, paced_step};
+    use super::{NEVER, STEP, armed, hold_of, is_card, paced_step, within};
 
     /// A movie is a card while its player stands asked for through
     /// playing, unless it is a screen in the world or a texture kept in
@@ -362,5 +480,21 @@ mod tests {
         assert!((paced_step(0.02, true) - 0.02).abs() < f32::EPSILON);
         assert!(paced_step(0.0, true).abs() < f32::EPSILON);
         assert!((paced_step(0.1, false) - 0.1).abs() < f32::EPSILON);
+    }
+
+    /// A hold reads as a start and a length in seconds, and holds from its
+    /// start up to, not at, its end; nothing else reads.
+    #[test]
+    fn holds_read_and_hold_their_seconds() {
+        let hold = hold_of("98,6").unwrap();
+        assert_eq!(hold, (98.0, 6.0));
+        assert_eq!(hold_of(" 98.5 , 2 "), Some((98.5, 2.0)));
+        assert_eq!(hold_of("98"), None);
+        assert_eq!(hold_of("98,0"), None);
+        assert_eq!(hold_of("-1,3"), None);
+        assert!(!within(97.9, hold));
+        assert!(within(98.0, hold));
+        assert!(within(103.9, hold));
+        assert!(!within(104.0, hold));
     }
 }

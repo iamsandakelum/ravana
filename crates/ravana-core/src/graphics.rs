@@ -2,14 +2,43 @@
 //! memory Ravana plans for, how much texture detail lives on the card, how
 //! much of the estimate of indirect light dark areas get while ray tracing
 //! is off, and spec 15's three: how the game's ray tracing is made, how the
-//! picture is brought to the output's size, and the frames made between
-//! the game's own. The game's process takes them as environment variables,
-//! which a variable already set in Ravana's own environment overrides.
+//! picture is brought to the output's size, with the model DLSS rebuilds it
+//! with and how much NVIDIA's NIS sharpens the picture DLSS makes, and the
+//! frames made between the game's own, held to what the card makes. The
+//! game's process takes them as environment variables, which a variable
+//! already set in Ravana's own environment overrides.
 
 use std::fmt;
 use std::str::FromStr;
 
 use serde::Deserialize;
+
+use crate::switches::{Flag, Rule};
+
+/// The lines the scene's size is put on for DLSS and FSR, in pixels each
+/// way: on them the game's targets of a half, a quarter and a sixteenth of
+/// the scene come out whole and all of one size.
+pub const GRID: u32 = 16;
+
+/// `RAVANA_RENDER_GRID`, on unless 0: the scene DLSS and FSR take is drawn
+/// at a size on [`GRID`]'s lines.
+static RENDER_GRID: Flag = Flag::new("RAVANA_RENDER_GRID", Rule::OnUnlessZero);
+
+/// Whether the scene DLSS and FSR take is drawn at a size on [`GRID`]'s
+/// lines: unless `RAVANA_RENDER_GRID=0`.
+pub fn render_grid() -> bool {
+    RENDER_GRID.on()
+}
+
+/// `side` down to the last line of [`GRID`] at or below it; a side shorter
+/// than the grid as it is.
+const fn on_grid(side: u32) -> u32 {
+    if side >= GRID {
+        side / GRID * GRID
+    } else {
+        side
+    }
+}
 
 /// The fewest gigabytes [`VramLimit::Gigabytes`] takes.
 pub(crate) const VRAM_LIMIT_LEAST: u32 = 6;
@@ -23,6 +52,10 @@ pub(crate) const DARK_AREAS_MOST: f32 = 4.0;
 /// The share of the indirect-light estimate dark areas get when
 /// [`Graphics::dark_areas`] is not set.
 pub const DARK_AREAS_UNSET: f32 = 0.8;
+
+/// The strength [`Sharpening::Auto`] comes to whatever the upscaling: none,
+/// as the console's upscaler sharpens nothing.
+pub(crate) const SHARPENING_AUTO: f32 = 0.0;
 
 /// The card memory from which [`TextureDetail::Auto`] keeps every texture
 /// whole, in bytes.
@@ -118,6 +151,77 @@ impl fmt::Display for VramLimit {
     }
 }
 
+/// How much NVIDIA's NIS sharpens the picture DLSS makes.
+#[derive(Debug, Clone, Copy, PartialEq, Default, Deserialize)]
+#[serde(try_from = "SharpeningText")]
+pub enum Sharpening {
+    /// Ravana's choice, `SHARPENING_AUTO`: none, as the console's upscaler
+    /// sharpens nothing.
+    #[default]
+    Auto,
+    /// This strength, from 0, none, which `off` writes, to 1, whatever the
+    /// upscaling.
+    Strength(f32),
+}
+
+/// A sharpening as `ravana.toml` writes it: `"auto"`, `"off"` or a
+/// strength.
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum SharpeningText {
+    /// A strength.
+    Number(f64),
+    /// `"auto"`, `"off"`, or a strength written as text.
+    Text(String),
+}
+
+impl TryFrom<SharpeningText> for Sharpening {
+    type Error = String;
+
+    /// The sharpening `text` names.
+    fn try_from(text: SharpeningText) -> Result<Self, Self::Error> {
+        match text {
+            SharpeningText::Number(strength) => Self::of_strength(strength),
+            SharpeningText::Text(text) => text.parse(),
+        }
+    }
+}
+
+impl Sharpening {
+    /// The sharpening of `strength`, if it lies from 0 to 1.
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "a strength from 0 to 1 keeps its value as a float of 32 bits"
+    )]
+    fn of_strength(strength: f64) -> Result<Self, String> {
+        if (0.0..=1.0).contains(&strength) {
+            Ok(Self::Strength(strength as f32))
+        } else {
+            Err(format!(
+                "a sharpening of {strength}: use auto, off or 0 to 1"
+            ))
+        }
+    }
+}
+
+impl FromStr for Sharpening {
+    type Err = String;
+
+    /// Parses `auto`, `off` or a strength from 0 to 1.
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        let text = text.trim();
+        if text.eq_ignore_ascii_case("auto") {
+            return Ok(Self::Auto);
+        }
+        if text.eq_ignore_ascii_case("off") {
+            return Ok(Self::Strength(0.0));
+        }
+        text.parse::<f64>()
+            .map_err(|_| format!("unknown sharpening `{text}`: use auto, off or 0 to 1"))
+            .and_then(Self::of_strength)
+    }
+}
+
 /// How textures come onto the card.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
 pub enum TextureDetail {
@@ -151,7 +255,7 @@ impl TextureDetail {
 
     /// Whether textures wait for room on the card with this setting, on a
     /// card with `card_bytes` of memory of its own.
-    pub(crate) const fn on_demand(self, card_bytes: u64) -> bool {
+    pub const fn on_demand(self, card_bytes: u64) -> bool {
         match self {
             Self::Auto => card_bytes < ALL_DETAIL_FROM,
             Self::All => false,
@@ -184,14 +288,14 @@ impl fmt::Display for TextureDetail {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
 #[serde(try_from = "String")]
 pub enum RayTracing {
-    /// Not traced: the game told through its own settings to leave its
-    /// traced shadows off and its structures, global illumination and
-    /// reflections at their lowest quality, its structures not built, and
-    /// the fill light off.
+    /// Not traced, the default: the game told through its own settings to
+    /// leave its traced shadows off and its structures, global illumination
+    /// and reflections at their lowest quality, its structures not built,
+    /// the fill light lighting what its rays would have reached.
+    #[default]
     Off,
     /// The game's own tracing, wholly on the shader cores: its walks, and
     /// the node tests the console makes on its ray accelerators.
-    #[default]
     Software,
     /// The same rays on the card's ray-tracing hardware, through DXR 1.1.
     Hardware,
@@ -391,10 +495,38 @@ impl Upscaling {
         }
     }
 
+    /// Whether the scene the mode draws is put on [`GRID`]'s lines: every
+    /// FSR mode below native, as AMD's context is made at the size the game
+    /// asks, and DLSS Quality and Balanced, which DLSS takes at any size
+    /// from Performance's up to the mode's own. DLSS Performance and Ultra
+    /// Performance are taken at their own size alone, and DLAA and native
+    /// draw the output's.
+    pub const fn on_grid_lines(self) -> bool {
+        matches!(
+            self,
+            Self::Dlss(DlssMode::Quality | DlssMode::Balanced)
+                | Self::Fsr(
+                    FsrMode::Quality
+                        | FsrMode::Balanced
+                        | FsrMode::Performance
+                        | FsrMode::UltraPerformance
+                )
+        )
+    }
+
     /// The size the game draws its scene at for an output of `output`
-    /// pixels, spec 15 3.6.2: each side times the mode's scale in 32-bit
-    /// floats, truncated, as the game works it out; none for the game's
-    /// own. DLSS's own answer for a mode rounds instead, 1707x960 for
+    /// pixels, spec 15 3.6.2, as [`Upscaling::render_size_on`] makes it, on
+    /// [`GRID`]'s lines unless `RAVANA_RENDER_GRID=0`.
+    pub fn render_size(self, output: (u32, u32)) -> Option<(u32, u32)> {
+        self.render_size_on(output, render_grid())
+    }
+
+    /// The size the game draws its scene at for an output of `output`
+    /// pixels: each side times the mode's scale in 32-bit floats,
+    /// truncated, as the game works it out, then, with `grid` and a mode
+    /// [`Upscaling::on_grid_lines`] names, down to [`GRID`]'s last line at
+    /// or below it, which keeps it within the mode's own size; none for the
+    /// game's own. DLSS's own answer for a mode rounds instead, 1707x960 for
     /// Quality at 2560x1440, and its context takes any size within the
     /// range it answers.
     #[expect(
@@ -402,11 +534,13 @@ impl Upscaling {
         clippy::cast_sign_loss,
         reason = "a side times a scale of at most 1 truncates to a side no longer"
     )]
-    pub fn render_size(self, output: (u32, u32)) -> Option<(u32, u32)> {
+    pub fn render_size_on(self, output: (u32, u32), grid: bool) -> Option<(u32, u32)> {
         let scale = self.scale()?;
+        let lined = grid && self.on_grid_lines();
         let side = |length: u32| {
             let length = f32::from(u16::try_from(length).unwrap_or(u16::MAX));
-            (length * scale) as u32
+            let drawn = (length * scale) as u32;
+            if lined { on_grid(drawn) } else { drawn }
         };
         Some((side(output.0), side(output.1)))
     }
@@ -415,9 +549,9 @@ impl Upscaling {
 impl FromStr for Upscaling {
     type Err = String;
 
-    /// Parses an [`Upscaling::key`], trimmed and in any case; `auto`, the
-    /// default of the files written before the game's own was, reads as
-    /// the game's own.
+    /// Parses an [`Upscaling::key`], trimmed and in any case; `auto`, which
+    /// the settings file reads as Ravana's choice and a start resolves
+    /// before the game is told, reads here as the game's own.
     fn from_str(text: &str) -> Result<Self, Self::Err> {
         if text.trim().eq_ignore_ascii_case("auto") {
             return Ok(Self::Game);
@@ -605,6 +739,167 @@ impl fmt::Display for FrameGeneration {
     }
 }
 
+/// What a graphics card runs of DLSS, by the series its name tells: none
+/// on a card that is not an NVIDIA RTX card; upscaling alone on an RTX 20
+/// or 30, and on an RTX card whose series its name does not tell; frame
+/// generation's two frames as well on an RTX 40; and Multi Frame
+/// Generation, up to six frames, on an RTX 50.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RtxSeries {
+    /// Not an NVIDIA RTX card, or no card known.
+    #[default]
+    None,
+    /// An RTX 20 or 30, or an RTX card whose series its name does not
+    /// tell.
+    Older,
+    /// An RTX 40, Ada workstation cards among them.
+    Forty,
+    /// An RTX 50, Blackwell workstation cards among them.
+    Fifty,
+}
+
+impl RtxSeries {
+    /// The series `name`, a card's name as Windows gives it, tells: RTX
+    /// and the series in the number after it, 50xx or 40xx, laptop names
+    /// alike, or Blackwell or Ada in a workstation card's name; any other
+    /// RTX name, a Quadro's among them, as an older one; none without RTX.
+    pub fn of_name(name: &str) -> Self {
+        let name = name.to_ascii_uppercase();
+        let Some(at) = name.find("RTX") else {
+            return Self::None;
+        };
+        if name.contains("BLACKWELL") {
+            return Self::Fifty;
+        }
+        if name.contains(" ADA") {
+            return Self::Forty;
+        }
+        if name.contains("QUADRO") {
+            return Self::Older;
+        }
+        let number: String = name[at + 3..]
+            .trim_start()
+            .chars()
+            .take_while(char::is_ascii_digit)
+            .collect();
+        match (number.len(), number.get(..2)) {
+            (4, Some("50")) => Self::Fifty,
+            (4, Some("40")) => Self::Forty,
+            _ => Self::Older,
+        }
+    }
+
+    /// Whether the card is an NVIDIA RTX card, which DLSS needs.
+    pub const fn rtx(self) -> bool {
+        !matches!(self, Self::None)
+    }
+
+    /// The frame generation a start offers on the card: off, DLSS's two
+    /// frames on an RTX 40, and up to six on an RTX 50.
+    pub const fn frames(self) -> &'static [FrameGeneration] {
+        match self {
+            Self::None | Self::Older => &[FrameGeneration::Off],
+            Self::Forty => &[FrameGeneration::Off, FrameGeneration::Dlss2x],
+            Self::Fifty => &[
+                FrameGeneration::Off,
+                FrameGeneration::Dlss2x,
+                FrameGeneration::Dlss3x,
+                FrameGeneration::Dlss4x,
+                FrameGeneration::Dlss5x,
+                FrameGeneration::Dlss6x,
+            ],
+        }
+    }
+
+    /// `asked` as the card runs it: DLSS's frames held to two on an RTX 40
+    /// and off on a card that makes none; off and FSR's as they are.
+    pub const fn caps(self, asked: FrameGeneration) -> FrameGeneration {
+        match (asked.kind(), self) {
+            (Some(FrameKind::Dlss), Self::None | Self::Older) => FrameGeneration::Off,
+            (Some(FrameKind::Dlss), Self::Forty) => FrameGeneration::Dlss2x,
+            _ => asked,
+        }
+    }
+}
+
+/// The model DLSS rebuilds the picture with, one of NVIDIA's presets:
+/// DLSS's own choice for each mode, or one named by its letter. M, the
+/// second-generation transformer, is the sharpest; it is cheap on RTX 40
+/// and 50 cards and costs far more on RTX 20 and 30.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DlssModel {
+    /// DLSS picks its own for each mode.
+    Default,
+    /// Preset E.
+    E,
+    /// Preset F.
+    F,
+    /// Preset J.
+    J,
+    /// Preset K.
+    K,
+    /// Preset L.
+    L,
+    /// Preset M, the second-generation transformer.
+    M,
+}
+
+impl DlssModel {
+    /// Every model, in the order they are offered.
+    pub const ALL: [Self; 7] = [
+        Self::Default,
+        Self::E,
+        Self::F,
+        Self::J,
+        Self::K,
+        Self::L,
+        Self::M,
+    ];
+
+    /// The name used in `ravana.toml` and the game's environment.
+    pub const fn key(self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::E => "e",
+            Self::F => "f",
+            Self::J => "j",
+            Self::K => "k",
+            Self::L => "l",
+            Self::M => "m",
+        }
+    }
+
+    /// Its name on a screen: DLSS's own, or its letter.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Default => "DLSS's own",
+            Self::E => "E",
+            Self::F => "F",
+            Self::J => "J",
+            Self::K => "K",
+            Self::L => "L",
+            Self::M => "M",
+        }
+    }
+}
+
+impl FromStr for DlssModel {
+    type Err = String;
+
+    /// Parses a [`DlssModel::key`], trimmed and in any case.
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        Self::ALL
+            .into_iter()
+            .find(|model| model.key().eq_ignore_ascii_case(text.trim()))
+            .ok_or_else(|| {
+                format!(
+                    "unknown DLSS model `{text}`: use auto, {}",
+                    one_of(&Self::ALL.map(Self::key))
+                )
+            })
+    }
+}
+
 /// The `[graphics]` table of `ravana.toml`.
 #[derive(Debug, Clone, Copy, PartialEq, Default, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "snake_case")]
@@ -623,16 +918,83 @@ pub struct Graphics {
     /// How the game's traced light, reflections and shadows are made.
     #[serde(default)]
     pub ray_tracing: RayTracing,
-    /// How the picture is brought to the output's size.
+    /// How the picture is brought to the output's size; none, as by
+    /// default or written `auto`, leaves it to Ravana, see
+    /// [`Graphics::upscaling_runs`].
+    #[serde(default, deserialize_with = "upscaling_set")]
+    pub upscaling: Option<Upscaling>,
+    /// The model DLSS rebuilds the picture with; none, as by default or
+    /// written `auto`, leaves it to Ravana, see [`Graphics::model_runs`].
+    #[serde(default, deserialize_with = "dlss_preset_set")]
+    pub dlss_preset: Option<DlssModel>,
+    /// How much NVIDIA's NIS sharpens the picture DLSS makes, see
+    /// [`Graphics::sharpening_runs`].
     #[serde(default)]
-    pub upscaling: Upscaling,
+    pub sharpening: Sharpening,
     /// The frames made between the game's own.
     #[serde(default)]
     pub frame_generation: FrameGeneration,
 }
 
+/// The upscaling Ravana chooses where none is set: on an NVIDIA RTX card,
+/// `rtx`, whose DLSS files are here, `dlss`, DLSS Performance where the
+/// card has under 12 GB of its own, `card_bytes`, and DLSS Balanced from
+/// 12 GB on or where its memory is not known, 0; else the game's own.
+pub(crate) const fn auto_upscaling(rtx: bool, dlss: bool, card_bytes: u64) -> Upscaling {
+    if !(rtx && dlss) {
+        Upscaling::Game
+    } else if small_card(card_bytes) {
+        Upscaling::Dlss(DlssMode::Performance)
+    } else {
+        Upscaling::Dlss(DlssMode::Balanced)
+    }
+}
+
+/// Whether a card with `card_bytes` of its own has under 12 GB, the line
+/// from which [`TextureDetail::Auto`] keeps every texture whole, counted
+/// in whole gigabytes as cards are sold; not when its memory is not
+/// known, 0.
+const fn small_card(card_bytes: u64) -> bool {
+    card_bytes > 0 && card_bytes.div_ceil(1 << 30) < ALL_DETAIL_FROM >> 30
+}
+
+/// The model Ravana chooses for DLSS where none is set, by the card's
+/// `series`: M on an RTX 40 or 50, cheap there; DLSS's own on any other
+/// card, as M costs far more on an RTX 20 or 30.
+pub(crate) const fn auto_model(series: RtxSeries) -> DlssModel {
+    match series {
+        RtxSeries::Forty | RtxSeries::Fifty => DlssModel::M,
+        RtxSeries::None | RtxSeries::Older => DlssModel::Default,
+    }
+}
+
+/// Reads [`Graphics::dlss_preset`]: `auto` leaves it to Ravana, any other
+/// value is a [`DlssModel::key`].
+fn dlss_preset_set<'de, D: serde::Deserializer<'de>>(
+    reader: D,
+) -> Result<Option<DlssModel>, D::Error> {
+    let text = String::deserialize(reader)?;
+    if text.trim().eq_ignore_ascii_case("auto") {
+        return Ok(None);
+    }
+    text.parse().map(Some).map_err(serde::de::Error::custom)
+}
+
+/// Reads [`Graphics::upscaling`]: `auto` leaves it to Ravana, any other
+/// value is an [`Upscaling::key`].
+fn upscaling_set<'de, D: serde::Deserializer<'de>>(
+    reader: D,
+) -> Result<Option<Upscaling>, D::Error> {
+    let text = String::deserialize(reader)?;
+    if text.trim().eq_ignore_ascii_case("auto") {
+        return Ok(None);
+    }
+    text.parse().map(Some).map_err(serde::de::Error::custom)
+}
+
 /// Settings compare as equal only to themselves: the share of
-/// [`Graphics::dark_areas`] is never NaN, which reading refuses.
+/// [`Graphics::dark_areas`] and the strength of [`Graphics::sharpening`]
+/// are never NaN, which reading refuses.
 impl Eq for Graphics {}
 
 /// Reads [`Graphics::dark_areas`], refusing a share out of range.
@@ -647,11 +1009,63 @@ fn dark_share<'de, D: serde::Deserializer<'de>>(reader: D) -> Result<Option<f32>
 }
 
 impl Graphics {
+    /// The upscaling a start runs with these settings on a card of
+    /// `series` with `card_bytes` of its own, 0 when not known: the one
+    /// set, else Ravana's choice, on an NVIDIA RTX card whose DLSS files are
+    /// here, `dlss`, DLSS Performance under 12 GB and Balanced from 12 GB
+    /// on or with its memory not known, and the game's own otherwise.
+    pub const fn upscaling_runs(
+        &self,
+        series: RtxSeries,
+        dlss: bool,
+        card_bytes: u64,
+    ) -> Upscaling {
+        match self.upscaling {
+            Some(upscaling) => upscaling,
+            None => auto_upscaling(series.rtx(), dlss, card_bytes),
+        }
+    }
+
+    /// The DLSS model a start runs with these settings on a card of
+    /// `series`: the one set, else Ravana's choice, M on an RTX 40 or 50 and
+    /// DLSS's own on any other card.
+    pub const fn model_runs(&self, series: RtxSeries) -> DlssModel {
+        match self.dlss_preset {
+            Some(model) => model,
+            None => auto_model(series),
+        }
+    }
+
+    /// The strength NVIDIA's NIS sharpens DLSS's picture at with these
+    /// settings: the strength set, 0 when off; else Ravana's choice,
+    /// `SHARPENING_AUTO`, none, as the console's upscaler sharpens nothing.
+    pub const fn sharpening_runs(&self) -> f32 {
+        match self.sharpening {
+            Sharpening::Strength(strength) => strength,
+            Sharpening::Auto => SHARPENING_AUTO,
+        }
+    }
+
+    /// The frame generation a start runs with these settings on a card of
+    /// `series`: the one set, held to what the card makes, as
+    /// [`RtxSeries::caps`] holds it.
+    pub const fn frames_runs(&self, series: RtxSeries) -> FrameGeneration {
+        series.caps(self.frame_generation)
+    }
+
     /// The environment variables the game's process takes for these
     /// settings, with their values: the card's memory when it is limited,
-    /// and spec 15's three and the dark areas' share always, so the game
-    /// never falls back on a default of its own.
-    pub fn environment(&self) -> Vec<(&'static str, String)> {
+    /// and spec 15's three, the sharpening and the dark areas' share always,
+    /// so the game never falls back on a default of its own, the upscaling,
+    /// DLSS's model, the sharpening and frame generation as a card of
+    /// `series` with `card_bytes` of its own, 0 when not known, and with
+    /// DLSS's files here or not, `dlss`, runs them.
+    pub fn environment(
+        &self,
+        series: RtxSeries,
+        dlss: bool,
+        card_bytes: u64,
+    ) -> Vec<(&'static str, String)> {
         let mut variables: Vec<(&'static str, String)> = self
             .vram_limit
             .mebibytes()
@@ -660,10 +1074,24 @@ impl Graphics {
             .collect();
         variables.extend([
             ("RAVANA_RAY_TRACING", self.ray_tracing.key().to_owned()),
-            ("RAVANA_UPSCALING", self.upscaling.key().to_owned()),
+            (
+                "RAVANA_UPSCALING",
+                self.upscaling_runs(series, dlss, card_bytes)
+                    .key()
+                    .to_owned(),
+            ),
+            ("RAVANA_SHARPENING", self.sharpening_runs().to_string()),
             (
                 "RAVANA_FRAME_GENERATION",
-                self.frame_generation.key().to_owned(),
+                self.frames_runs(series).key().to_owned(),
+            ),
+            (
+                "RAVANA_DLSS_PRESET",
+                self.model_runs(series).key().to_owned(),
+            ),
+            (
+                "RAVANA_TEXTURE_DETAIL",
+                self.texture_detail.key().to_owned(),
             ),
             ("RAVANA_AMBIENT", self.dark_areas_value()),
         ]);
@@ -683,8 +1111,8 @@ impl Graphics {
 #[cfg(test)]
 mod tests {
     use super::{
-        DlssMode, FrameGeneration, FrameKind, FsrMode, Graphics, RayTracing, TextureDetail,
-        Upscaling, VramLimit,
+        DlssMode, DlssModel, FrameGeneration, FrameKind, FsrMode, Graphics, RayTracing, RtxSeries,
+        Sharpening, TextureDetail, Upscaling, VramLimit, auto_upscaling, on_grid, small_card,
     };
 
     /// Limits parse from `auto` and numbers of gigabytes in range only.
@@ -733,29 +1161,98 @@ mod tests {
         assert!(read("sharpness = 1").is_err());
     }
 
-    /// Case 1 of spec 15 and the keys: `upscaling = "auto"`, the default of
-    /// files written before, reads as the game's own, now the default, which
-    /// the game's process is told as `game`; every setting reads back from
-    /// its key, in any case and with spaces around it, and what is not one
-    /// refuses the file with the values named.
+    /// The sharpening reads `auto`, `off` and strengths from 0 to 1,
+    /// numbers and text alike, and refuses any other.
+    #[test]
+    fn reads_the_sharpening() {
+        let read = |text: &str| {
+            toml::from_str::<Graphics>(text)
+                .ok()
+                .map(|read| read.sharpening)
+        };
+        assert_eq!(Graphics::default().sharpening, Sharpening::Auto);
+        assert_eq!(read("sharpening = \" Auto \""), Some(Sharpening::Auto));
+        assert_eq!(
+            read("sharpening = \"off\""),
+            Some(Sharpening::Strength(0.0))
+        );
+        assert_eq!(read("sharpening = 0"), Some(Sharpening::Strength(0.0)));
+        assert_eq!(read("sharpening = 0.75"), Some(Sharpening::Strength(0.75)));
+        assert_eq!(read("sharpening = 1"), Some(Sharpening::Strength(1.0)));
+        assert_eq!(
+            read("sharpening = \"0.25\""),
+            Some(Sharpening::Strength(0.25))
+        );
+        assert!(read("sharpening = 1.5").is_none());
+        assert!(read("sharpening = -0.25").is_none());
+        assert!(read("sharpening = \"crisp\"").is_none());
+    }
+
+    /// Left to Ravana, the sharpening is none whatever the upscaling, DLSS
+    /// in every mode and DLAA as the game's own and FSR, on every card, as
+    /// the console's upscaler sharpens nothing; one saved wins on every
+    /// upscaling, and the game's process is told the strength that runs.
+    #[test]
+    fn sharpening_left_to_ravana() {
+        let with = |upscaling: Option<Upscaling>, sharpening: Sharpening| Graphics {
+            upscaling,
+            sharpening,
+            ..Graphics::default()
+        };
+        for upscaling in Upscaling::ALL.into_iter().map(Some).chain([None]) {
+            let left = with(upscaling, Sharpening::Auto);
+            assert!(left.sharpening_runs().abs() < f32::EPSILON);
+            let off = with(upscaling, Sharpening::Strength(0.0));
+            assert!(off.sharpening_runs().abs() < f32::EPSILON);
+            let kept = with(upscaling, Sharpening::Strength(0.25));
+            assert!((kept.sharpening_runs() - 0.25).abs() < f32::EPSILON);
+        }
+        let auto = Graphics::default();
+        let saved = with(Some(Upscaling::Game), Sharpening::Strength(0.75));
+        assert!((saved.sharpening_runs() - 0.75).abs() < f32::EPSILON);
+        let told = |graphics: &Graphics, series: RtxSeries, dlss: bool| {
+            graphics
+                .environment(series, dlss, 0)
+                .into_iter()
+                .find(|(variable, _)| *variable == "RAVANA_SHARPENING")
+                .map(|(_, value)| value)
+        };
+        for (series, dlss) in [
+            (RtxSeries::Fifty, true),
+            (RtxSeries::Fifty, false),
+            (RtxSeries::Older, true),
+            (RtxSeries::None, false),
+        ] {
+            assert_eq!(told(&auto, series, dlss).as_deref(), Some("0"));
+        }
+        assert_eq!(
+            told(&saved, RtxSeries::Fifty, true).as_deref(),
+            Some("0.75")
+        );
+        let off = with(None, Sharpening::Strength(0.0));
+        assert_eq!(told(&off, RtxSeries::Fifty, true).as_deref(), Some("0"));
+    }
+
+    /// Case 1 of spec 15 and the keys: `upscaling = "auto"` leaves it to
+    /// Ravana, as leaving it out does by default; every setting reads back
+    /// from its key, in any case and with spaces around it, and what is not
+    /// one refuses the file with the values named.
     #[test]
     fn upscaling_keys_parse() {
         let read = |text: &str| toml::from_str::<Graphics>(text);
-        let graphics = read("upscaling = \"auto\"\n").unwrap();
-        assert_eq!(graphics.upscaling, Upscaling::Game);
-        assert!(
-            graphics
-                .environment()
-                .contains(&("RAVANA_UPSCALING", String::from("game")))
-        );
-        assert_eq!(Graphics::default().upscaling, Upscaling::Game);
+        assert_eq!(read("upscaling = \" Auto \"\n").unwrap().upscaling, None);
+        assert_eq!(Graphics::default().upscaling, None);
         assert_eq!(
             read("upscaling = \" DLAA \"").unwrap().upscaling,
-            Upscaling::Dlss(DlssMode::Dlaa)
+            Some(Upscaling::Dlss(DlssMode::Dlaa))
         );
         assert_eq!(
             read("upscaling = \"fsr-balanced\"").unwrap().upscaling,
-            Upscaling::Fsr(FsrMode::Balanced)
+            Some(Upscaling::Fsr(FsrMode::Balanced))
+        );
+        assert_eq!(
+            read("upscaling = \"game\"").unwrap().upscaling,
+            Some(Upscaling::Game)
         );
         for setting in Upscaling::ALL {
             assert_eq!(setting.key().parse::<Upscaling>(), Ok(setting));
@@ -766,6 +1263,189 @@ mod tests {
         }
         assert_eq!(DlssMode::UltraPerformance.name(), "Ultra Performance");
         assert_eq!(FsrMode::Native.name(), "Native AA");
+    }
+
+    /// Left to Ravana, the upscaling on an NVIDIA RTX card whose DLSS files
+    /// are here is DLSS Performance on an 8 GB laptop card and an 11 GB one,
+    /// and DLSS Balanced on a 12 GB card, one whose memory reads a little
+    /// under 12 GB, a larger one or one whose memory is not known; the
+    /// game's own on one whose files are not, or on any other card; one set
+    /// wins on every card, and the game's process is told what runs.
+    #[test]
+    fn upscaling_left_to_ravana() {
+        let performance = Upscaling::Dlss(DlssMode::Performance);
+        let balanced = Upscaling::Dlss(DlssMode::Balanced);
+        assert_eq!(auto_upscaling(true, true, 8 << 30), performance);
+        assert_eq!(auto_upscaling(true, true, 11 << 30), performance);
+        assert_eq!(auto_upscaling(true, true, 12 << 30), balanced);
+        assert_eq!(auto_upscaling(true, true, (12 << 30) - (6 << 20)), balanced);
+        assert_eq!(auto_upscaling(true, true, 16 << 30), balanced);
+        assert_eq!(auto_upscaling(true, true, 0), balanced);
+        assert_eq!(auto_upscaling(true, false, 8 << 30), Upscaling::Game);
+        assert_eq!(auto_upscaling(false, true, 8 << 30), Upscaling::Game);
+        assert_eq!(auto_upscaling(false, false, 0), Upscaling::Game);
+        assert!(small_card(8 << 30) && !small_card(12 << 30) && !small_card(0));
+        let left = Graphics::default();
+        let told = |graphics: &Graphics, series: RtxSeries, dlss: bool, card_bytes: u64| {
+            graphics
+                .environment(series, dlss, card_bytes)
+                .into_iter()
+                .find(|(variable, _)| *variable == "RAVANA_UPSCALING")
+                .map(|(_, value)| value)
+        };
+        assert_eq!(
+            told(&left, RtxSeries::Fifty, true, 8 << 30).as_deref(),
+            Some("dlss-performance")
+        );
+        assert_eq!(
+            told(&left, RtxSeries::Older, true, 12 << 30).as_deref(),
+            Some("dlss-balanced")
+        );
+        assert_eq!(
+            told(&left, RtxSeries::Forty, true, 0).as_deref(),
+            Some("dlss-balanced")
+        );
+        assert_eq!(
+            told(&left, RtxSeries::Fifty, false, 8 << 30).as_deref(),
+            Some("game")
+        );
+        assert_eq!(
+            told(&left, RtxSeries::None, true, 8 << 30).as_deref(),
+            Some("game")
+        );
+        let game = Graphics {
+            upscaling: Some(Upscaling::Game),
+            ..Graphics::default()
+        };
+        assert_eq!(
+            game.upscaling_runs(RtxSeries::Fifty, true, 8 << 30),
+            Upscaling::Game
+        );
+        let quality = Graphics {
+            upscaling: Some(Upscaling::Dlss(DlssMode::Quality)),
+            ..Graphics::default()
+        };
+        assert_eq!(
+            told(&quality, RtxSeries::Fifty, true, 8 << 30).as_deref(),
+            Some("dlss-quality")
+        );
+        assert_eq!(
+            told(&quality, RtxSeries::None, false, 0).as_deref(),
+            Some("dlss-quality")
+        );
+    }
+
+    /// A card's name tells its series, desktop and laptop alike: RTX 50 and
+    /// 40 by the number after RTX, Blackwell and Ada workstation cards by
+    /// their names; RTX 20 and 30, a Quadro and an RTX name without a
+    /// series as an older one; any other card none.
+    #[test]
+    fn cards_tell_their_series() {
+        for (name, series) in [
+            ("NVIDIA GeForce RTX 5090", RtxSeries::Fifty),
+            ("NVIDIA GeForce RTX 5070 Laptop GPU", RtxSeries::Fifty),
+            ("nvidia geforce rtx 5060 ti", RtxSeries::Fifty),
+            (
+                "NVIDIA RTX PRO 6000 Blackwell Workstation Edition",
+                RtxSeries::Fifty,
+            ),
+            ("NVIDIA GeForce RTX 4090", RtxSeries::Forty),
+            ("NVIDIA GeForce RTX 4060 Laptop GPU", RtxSeries::Forty),
+            ("NVIDIA RTX 2000 Ada Generation", RtxSeries::Forty),
+            ("NVIDIA GeForce RTX 3080 Ti Laptop GPU", RtxSeries::Older),
+            ("NVIDIA GeForce RTX 2060", RtxSeries::Older),
+            ("Quadro RTX 4000", RtxSeries::Older),
+            ("NVIDIA RTX A4000", RtxSeries::Older),
+            ("NVIDIA GeForce GTX 1660 SUPER", RtxSeries::None),
+            ("AMD Radeon RX 7900 XTX", RtxSeries::None),
+        ] {
+            assert_eq!(RtxSeries::of_name(name), series, "{name}");
+        }
+        assert!(RtxSeries::Older.rtx() && !RtxSeries::None.rtx());
+    }
+
+    /// Left to Ravana, DLSS's model is M on an RTX 40 or 50 and DLSS's own
+    /// on an RTX 20 or 30 and any other card, and the game is told it; a
+    /// model set wins on every card; `auto` leaves it to Ravana, letters
+    /// read in any case, and any other value refuses the file with the
+    /// models named.
+    #[test]
+    fn dlss_model_follows_the_card() {
+        let read = |text: &str| toml::from_str::<Graphics>(text);
+        let left = Graphics::default();
+        assert_eq!(left.dlss_preset, None);
+        assert_eq!(left.model_runs(RtxSeries::Fifty), DlssModel::M);
+        assert_eq!(left.model_runs(RtxSeries::Forty), DlssModel::M);
+        assert_eq!(left.model_runs(RtxSeries::Older), DlssModel::Default);
+        assert_eq!(left.model_runs(RtxSeries::None), DlssModel::Default);
+        let told = |graphics: &Graphics, series: RtxSeries| {
+            graphics
+                .environment(series, true, 0)
+                .into_iter()
+                .find(|(variable, _)| *variable == "RAVANA_DLSS_PRESET")
+                .map(|(_, value)| value)
+        };
+        assert_eq!(told(&left, RtxSeries::Forty).as_deref(), Some("m"));
+        assert_eq!(told(&left, RtxSeries::Older).as_deref(), Some("default"));
+        let k = read("dlss_preset = \" K \"").unwrap();
+        assert_eq!(k.dlss_preset, Some(DlssModel::K));
+        assert_eq!(told(&k, RtxSeries::Fifty).as_deref(), Some("k"));
+        assert_eq!(told(&k, RtxSeries::Older).as_deref(), Some("k"));
+        assert_eq!(read("dlss_preset = \"auto\"").unwrap().dlss_preset, None);
+        let refused = read("dlss_preset = \"n\"").unwrap_err().to_string();
+        for model in DlssModel::ALL {
+            assert!(refused.contains(model.key()), "{refused}");
+        }
+        assert_eq!(DlssModel::Default.name(), "DLSS's own");
+        assert_eq!(DlssModel::M.name(), "M");
+    }
+
+    /// Each series offers its frames, off on every card, two on an RTX 40
+    /// and up to six on an RTX 50; a choice the card cannot make is held
+    /// to what it makes, and the game is told so: six on an RTX 40 as two,
+    /// two on an RTX 30 as off; off and FSR's stay as they are.
+    #[test]
+    fn frames_held_to_the_card() {
+        assert_eq!(RtxSeries::None.frames(), [FrameGeneration::Off]);
+        assert_eq!(RtxSeries::Older.frames(), [FrameGeneration::Off]);
+        assert_eq!(
+            RtxSeries::Forty.frames(),
+            [FrameGeneration::Off, FrameGeneration::Dlss2x]
+        );
+        assert_eq!(RtxSeries::Fifty.frames().len(), 6);
+        assert_eq!(
+            RtxSeries::Forty.caps(FrameGeneration::Dlss6x),
+            FrameGeneration::Dlss2x
+        );
+        assert_eq!(
+            RtxSeries::Forty.caps(FrameGeneration::DlssDynamic),
+            FrameGeneration::Dlss2x
+        );
+        assert_eq!(
+            RtxSeries::Older.caps(FrameGeneration::Dlss2x),
+            FrameGeneration::Off
+        );
+        assert_eq!(
+            RtxSeries::Fifty.caps(FrameGeneration::Dlss6x),
+            FrameGeneration::Dlss6x
+        );
+        assert_eq!(
+            RtxSeries::None.caps(FrameGeneration::Fsr2x),
+            FrameGeneration::Fsr2x
+        );
+        let six = Graphics {
+            frame_generation: FrameGeneration::Dlss6x,
+            ..Graphics::default()
+        };
+        let told = |series: RtxSeries| {
+            six.environment(series, true, 0)
+                .into_iter()
+                .find(|(variable, _)| *variable == "RAVANA_FRAME_GENERATION")
+                .map(|(_, value)| value)
+        };
+        assert_eq!(told(RtxSeries::Forty).as_deref(), Some("dlss-2x"));
+        assert_eq!(told(RtxSeries::Fifty).as_deref(), Some("dlss-6x"));
+        assert_eq!(told(RtxSeries::Older).as_deref(), Some("off"));
     }
 
     /// Case 2 of spec 15: `frame_generation = 3`, as files wrote DLSS's
@@ -840,8 +1520,8 @@ mod tests {
     }
 
     /// Case 3 of spec 15: `ray_tracing = " Hardware "` reads as hardware and
-    /// `"on"` refuses the file; the default, as the game runs today, is
-    /// software.
+    /// `"on"` refuses the file; the default is off, the game's own light
+    /// without rays.
     #[test]
     fn reads_ray_tracing() {
         let read = |text: &str| toml::from_str::<Graphics>(text);
@@ -854,7 +1534,7 @@ mod tests {
         for setting in RayTracing::ALL {
             assert_eq!(setting.key().parse::<RayTracing>(), Ok(setting));
         }
-        assert_eq!(Graphics::default().ray_tracing, RayTracing::Software);
+        assert_eq!(Graphics::default().ray_tracing, RayTracing::Off);
     }
 
     /// Case 8's sizes of spec 15: the scene the game draws for each mode at
@@ -866,7 +1546,7 @@ mod tests {
         let at = (2560, 1440);
         let sizes: Vec<Option<(u32, u32)>> = Upscaling::ALL
             .iter()
-            .map(|setting| setting.render_size(at))
+            .map(|setting| setting.render_size_on(at, false))
             .collect();
         assert_eq!(
             sizes,
@@ -885,13 +1565,64 @@ mod tests {
             ]
         );
         assert_eq!(
-            Upscaling::Fsr(FsrMode::Balanced).render_size((1920, 1080)),
+            Upscaling::Fsr(FsrMode::Balanced).render_size_on((1920, 1080), false),
             Some((1129, 635))
         );
         assert_eq!(
-            Upscaling::Dlss(DlssMode::Balanced).render_size((3840, 2160)),
+            Upscaling::Dlss(DlssMode::Balanced).render_size_on((3840, 2160), false),
             Some((2227, 1252))
         );
+    }
+
+    /// The scene on the grid's lines: DLSS Quality and Balanced and FSR's
+    /// modes below native come down to 16-pixel lines, so Balanced's
+    /// 1484x835 at 2560x1440, whose odd rows gave the game's half-size
+    /// targets two heights, is 1472x832; DLSS Performance and Ultra
+    /// Performance keep the one size DLSS takes for them, and DLAA and
+    /// native the output's, at 1920x1080 too.
+    #[test]
+    fn render_sizes_on_the_grid() {
+        let at = (2560, 1440);
+        let sizes: Vec<Option<(u32, u32)>> = Upscaling::ALL
+            .iter()
+            .map(|setting| setting.render_size_on(at, true))
+            .collect();
+        assert_eq!(
+            sizes,
+            [
+                None,
+                Some((2560, 1440)),
+                Some((1696, 960)),
+                Some((1472, 832)),
+                Some((1280, 720)),
+                Some((853, 480)),
+                Some((2560, 1440)),
+                Some((1696, 960)),
+                Some((1504, 832)),
+                Some((1280, 720)),
+                Some((848, 480)),
+            ]
+        );
+        let at = (1920, 1080);
+        assert_eq!(
+            Upscaling::Dlss(DlssMode::Performance).render_size_on(at, true),
+            Some((960, 540))
+        );
+        assert_eq!(
+            Upscaling::Dlss(DlssMode::Balanced).render_size_on(at, true),
+            Some((1104, 624))
+        );
+        assert_eq!(
+            Upscaling::Fsr(FsrMode::Performance).render_size_on(at, true),
+            Some((960, 528))
+        );
+        assert_eq!(
+            Upscaling::Dlss(DlssMode::Dlaa).render_size_on(at, true),
+            Some((1920, 1080))
+        );
+        assert_eq!(on_grid(835), 832);
+        assert_eq!(on_grid(848), 848);
+        assert_eq!(on_grid(9), 9);
     }
 
     /// Spec 15 3.6.2's quality modes: DLAA and FSR's native anti-aliasing
@@ -922,9 +1653,9 @@ mod tests {
     }
 
     /// The game's process is told the card's memory when it is limited, and
-    /// the ray tracing, upscaling, frame generation and dark areas' share
-    /// asked, their defaults too: a share of 0 turns the light estimate
-    /// off, and none set gives 0.8.
+    /// the ray tracing, upscaling, sharpening, frame generation and dark
+    /// areas' share asked, their defaults too: a share of 0 turns the light
+    /// estimate off, and none set gives 0.8.
     #[test]
     fn tells_the_game() {
         let graphics = Graphics {
@@ -932,25 +1663,33 @@ mod tests {
             texture_detail: TextureDetail::All,
             dark_areas: Some(0.0),
             ray_tracing: RayTracing::Hardware,
-            upscaling: Upscaling::Dlss(DlssMode::Quality),
+            upscaling: Some(Upscaling::Dlss(DlssMode::Quality)),
+            dlss_preset: None,
+            sharpening: Sharpening::Strength(0.25),
             frame_generation: FrameGeneration::Dlss2x,
         };
         assert_eq!(
-            graphics.environment(),
+            graphics.environment(RtxSeries::Forty, true, 0),
             vec![
                 ("RAVANA_VRAM_BUDGET_MB", String::from("6144")),
                 ("RAVANA_RAY_TRACING", String::from("hardware")),
                 ("RAVANA_UPSCALING", String::from("dlss-quality")),
+                ("RAVANA_SHARPENING", String::from("0.25")),
                 ("RAVANA_FRAME_GENERATION", String::from("dlss-2x")),
+                ("RAVANA_DLSS_PRESET", String::from("m")),
+                ("RAVANA_TEXTURE_DETAIL", String::from("all")),
                 ("RAVANA_AMBIENT", String::from("off")),
             ]
         );
         assert_eq!(
-            Graphics::default().environment(),
+            Graphics::default().environment(RtxSeries::None, false, 0),
             vec![
-                ("RAVANA_RAY_TRACING", String::from("software")),
+                ("RAVANA_RAY_TRACING", String::from("off")),
                 ("RAVANA_UPSCALING", String::from("game")),
+                ("RAVANA_SHARPENING", String::from("0")),
                 ("RAVANA_FRAME_GENERATION", String::from("off")),
+                ("RAVANA_DLSS_PRESET", String::from("default")),
+                ("RAVANA_TEXTURE_DETAIL", String::from("auto")),
                 ("RAVANA_AMBIENT", String::from("0.8")),
             ]
         );
@@ -960,7 +1699,7 @@ mod tests {
         };
         assert!(
             brighter
-                .environment()
+                .environment(RtxSeries::None, false, 0)
                 .contains(&("RAVANA_AMBIENT", String::from("1.3")))
         );
     }

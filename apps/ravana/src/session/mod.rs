@@ -27,7 +27,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use ravana_core::logging;
-use ravana_core::panel::{Mark, PLAIN, Redraw, Surface, clean};
+use ravana_core::panel::{Mark, PLAIN, Piece, Redraw, Surface, clean};
 use ravana_core::progress::{Glance, Watch};
 use ravana_core::relay::{self, Level, Record};
 use ravana_core::{Config, Output};
@@ -156,6 +156,16 @@ impl Shared {
             .unwrap_or_else(PoisonError::into_inner)
             .as_ref()
             .map(Watch::snapshot)
+    }
+
+    /// The warm before play's lines under its stages now, while it runs:
+    /// what it built, queued, refused and set aside, and its workers.
+    fn warm_lines(&self) -> Option<Vec<Vec<Piece>>> {
+        self.watch
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .map(Watch::lines)
     }
 }
 
@@ -318,12 +328,16 @@ fn paint(shared: &Shared, surface: Surface, state: &AtomicU8, copy: Option<File>
             sample(game.as_ref())
         };
         let glances = shared.glances();
+        let warm_lines = shared.warm_lines();
         let now = shared.now();
         let (lines, taken, plain) = {
             let mut model = shared.model();
             model.sample(figures, now);
             if let Some(glances) = &glances {
                 model.warming(glances, now);
+            }
+            if let Some(lines) = warm_lines {
+                model.warm_lines = lines;
             }
             let taken = model.take_above(LINES_A_FRAME, now);
             let mut view = View {
@@ -551,9 +565,10 @@ pub(crate) fn run(config: &Config, surface: Surface, options: Options) -> Result
 
 /// The run on the panel: prepares the game, builds the pipelines not yet
 /// built when `warm`, its stages shown in the panel through a watch the
-/// painter reads, starts the game with its log at `log`, waits for it, puts
-/// the Sticky Keys shortcut back and tells the model how it ended; the exit
-/// code its end gives.
+/// painter reads, starts the game with its log at `log`, has the warm go on
+/// quietly while the game plays when `warm`, pausing while its frames fall
+/// behind, waits for it, ends that warm, puts the Sticky Keys shortcut back
+/// and tells the model how it ended; the exit code its end gives.
 ///
 /// # Errors
 ///
@@ -584,6 +599,9 @@ fn play(config: &Config, shared: &Arc<Shared>, warm: bool, log: &Path) -> Result
     let now = shared.now();
     shared.model().happened(step, now);
     shared.wake();
+    let during = warm
+        .then(|| crate::warm::during::prepare(config, &game))
+        .flatten();
     let sound = match ravana_sys::audio::default_playback() {
         Ok(device) => {
             let now = shared.now();
@@ -599,6 +617,13 @@ fn play(config: &Config, shared: &Arc<Shared>, warm: bool, log: &Path) -> Result
         child.as_handle().try_clone_to_owned().ok();
     let now = shared.now();
     shared.model().happened(Step::Started, now);
+    let during = during.and_then(|ready| {
+        let shared = Arc::clone(shared);
+        ready.start(move || {
+            let model = shared.model();
+            model.frames.rate().is_some() && !model.frames.on_time()
+        })
+    });
     let (done, finished) = std::sync::mpsc::channel();
     {
         let shared = Arc::clone(shared);
@@ -609,6 +634,9 @@ fn play(config: &Config, shared: &Arc<Shared>, warm: bool, log: &Path) -> Result
     let status = child
         .wait()
         .with_context(|| format!("waiting for {}", game.image.display()));
+    if let Some(during) = during {
+        during.stop();
+    }
     ravana_sys::accessibility::restore(&ravana_input::accessibility_record(&config.home));
     let code = status?.code().unwrap_or(-1);
     close(shared, &finished, log, code);

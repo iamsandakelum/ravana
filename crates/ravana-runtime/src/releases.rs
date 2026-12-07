@@ -13,14 +13,8 @@
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use ravana_core::switches::{Flag, Rule};
 use ravana_graphics::resource::events::placing;
 use ravana_title::hooks::{MAP_CHUNK_BYTES, MAP_CHUNKS, PagerReleases};
-
-/// Whether Ravana's arena takes the pager's place, as
-/// `RAVANA_STREAM_ARENA` says: then the game's release statements are its
-/// to tell.
-static ARENA: Flag = Flag::new("RAVANA_STREAM_ARENA", Rule::OnlyIfOne);
 
 /// The functions as they were: freeing a chunk, then releasing a map.
 static ORIGINALS: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
@@ -124,14 +118,17 @@ fn hooks_of(
     ]
 }
 
-/// Tells the registry, when it takes events, and the streamed chunks'
-/// finals (`crate::streamed`) the range of `size` bytes at `start` given
-/// back.
+/// Tells the registry, when it takes events, the streamed chunks' finals
+/// (`crate::streamed`) and the streamed buffers' allotments the range of
+/// `size` bytes at `start` given back.
 fn release(start: u64, size: u64) {
     if placing::on() {
         placing::released(start, size.max(1));
     }
     crate::streamed::released(start, size);
+    if let (Ok(start), Ok(size)) = (usize::try_from(start), usize::try_from(size)) {
+        ravana_graphics::memory::allotted::released(start, size);
+    }
 }
 
 /// Whether the pager's releases are heard: their code in place, or the
@@ -153,7 +150,7 @@ pub(crate) fn install(base: usize, build: Option<&str>) {
     if !placing::on() && !ravana_graphics::memory::streamed::wanted() {
         return;
     }
-    if ARENA.on() {
+    if crate::pager::arena_placed() {
         ravana_platform::xmem::pager::tell_releases(release);
         HEARD.store(true, Ordering::Release);
         tracing::info!(target: "d3d12", "the arena's releases are told to the texture registry and the streamed chunks' finals");

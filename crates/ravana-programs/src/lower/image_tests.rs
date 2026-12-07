@@ -7,7 +7,9 @@
 //! halves widened, read back. Atomics on a lane's texel of a texture of
 //! one 32-bit integer must return its old values, and a counter set by a
 //! one-channel store between atomics must count on from what was stored.
-//! What is refused gives its reason.
+//! A NaN or an infinity a float operation works out lands as 0 where the
+//! switches scrub them, and a word of packed light whose bits read as a NaN
+//! lands as it is. What is refused gives its reason.
 
 use ravana_d3d::{TexelFormat, TextureView};
 
@@ -679,4 +681,213 @@ fn refuses_images_it_does_not_take() {
         let refusal = lowered(&table_program(&words, &entries, false), false).unwrap_err();
         assert_eq!(refusal.reason, reason);
     }
+}
+
+/// A first-lane read, in a branch the lanes below 20 of each console wave
+/// of 64 take, of a texel loaded at coordinates made of constants: every
+/// lane present holds the same texel, so each takes its own and nothing is
+/// named inexact, where it took the host wave's own first lane, named so.
+#[test]
+fn first_lane_of_a_texel_at_alike_coordinates_is_its_own() {
+    use super::halves_tests::{EXEC_LOW, LANE, RESULTS, THREADS, host, words};
+    use super::{LowerInput, lower};
+    use crate::dxil::tests::signed;
+    use crate::emit::console_signature::ConsoleSignatures;
+    use crate::encode::{sopp, vopc};
+    use crate::native::{Dispatch, StageIo};
+    use crate::prepare::prepare;
+    let inside = [
+        vec![
+            vop1("v_mov_b32", AT, int(0)),
+            vop1("v_mov_b32", AT + 1, int(0)),
+        ],
+        image("image_load", [THIRD, AT, 0], [FLAT, 0x1], (false, false)).to_vec(),
+        vec![
+            sopp("s_waitcnt", 0x3F70),
+            vop1("v_readfirstlane_b32", 40, vgpr(THIRD)),
+            vop1("v_mov_b32", RESULTS, 40),
+        ],
+    ]
+    .concat();
+    let skip = i16::try_from(inside.len()).unwrap();
+    let body = [
+        loaded(1),
+        vec![
+            vop1("v_mov_b32", RESULTS, int(0)),
+            vopc("v_cmp_gt_u32", int(20), LANE),
+            sop1("s_and_saveexec_b64", 30, 106),
+            sopp("s_cbranch_execz", skip),
+        ],
+        inside,
+        vec![
+            sop1("s_mov_b64", EXEC_LOW, 30),
+            vop1("v_mov_b32", RESULTS + 1, int(0)),
+            vop1("v_mov_b32", RESULTS + 2, int(0)),
+            vop1("v_mov_b32", RESULTS + 3, int(0)),
+        ],
+    ]
+    .concat();
+    let mut native = table_program(&words(&body), &[(ResourceKind::Srv, 0, 0)], false);
+    native.wave64 = true;
+    native.io = StageIo::Compute(Dispatch {
+        rsrc2: 7 << 1,
+        threads: [THREADS, 1, 1],
+    });
+    let prepared = prepare(&native).unwrap();
+    let made = lower(&LowerInput {
+        program: 0,
+        native: &native,
+        prepared: &prepared,
+        signatures: &ConsoleSignatures::default(),
+        host: host(),
+        switches: LowerSwitches::default(),
+        modes: super::options::LowerModes::default(),
+    });
+    let output = made.outcome.unwrap();
+    assert_eq!(output.finished.inexact, [] as [&str; 0]);
+    assert_eq!(
+        signed(&output.finished.container),
+        output.finished.container
+    );
+}
+
+/// The bits of infinity and of minus infinity.
+const INFINITIES: [u32; 2] = [0x7F80_0000, 0xFF80_0000];
+
+/// A word of light packed as R9G9B9E5, exponent 15 and blue's top four
+/// bits set, whose bits read as a NaN, in two parts put together by an
+/// integer or.
+const PACKED_NAN: [u32; 2] = [0x7F85_0000, 0x0000_0100];
+
+/// The words putting [`PACKED_NAN`] together in `register` with integer
+/// moves and an or, as a program packs light.
+fn packed_nan(register: u32) -> Vec<u32> {
+    let [high, low] = PACKED_NAN;
+    vec![
+        vop1("v_mov_b32", register, LITERAL),
+        high,
+        vop2("v_or_b32", register, LITERAL, register),
+        low,
+    ]
+}
+
+/// Stores at a lane's texel of a four-float texture, read back: a NaN
+/// from 0 times infinity, and infinity and minus infinity from 1 times
+/// each, worked out by float products, beside a word of packed light whose
+/// bits read as a NaN, put together by integer operations. Where the
+/// switches scrub them the worked-out NaN and infinities land as 0 and the
+/// packed word as it is; where they do not, all of them land as made.
+#[test]
+fn image_stores_scrub_worked_out_floats() {
+    let blank = vec![0; 16 * 64];
+    let views = [HeapView {
+        slot: TABLE,
+        writable: true,
+        held: Held::Texture(
+            TexelFormat::Rgba32Float,
+            [SIDE, SIDE, 1],
+            TextureView::Single,
+            &blank,
+        ),
+    }];
+    let entries = [(ResourceKind::Uav, 0, 0)];
+    let [infinity, minus] = INFINITIES;
+    let packed = PACKED_NAN[0] | PACKED_NAN[1];
+    let body = [
+        loaded(1),
+        coordinates(),
+        vec![
+            vop1("v_mov_b32", STORED, LITERAL),
+            infinity,
+            vop2("v_mul_f32", STORED, int(0), STORED),
+            vop1("v_mov_b32", STORED + 1, LITERAL),
+            infinity,
+            vop2("v_mul_f32", STORED + 1, INLINE_ONE, STORED + 1),
+            vop1("v_mov_b32", STORED + 2, LITERAL),
+            minus,
+            vop2("v_mul_f32", STORED + 2, INLINE_ONE, STORED + 2),
+        ],
+        packed_nan(STORED + 3),
+        image("image_store", [STORED, AT, 0], [FLAT, 0xF], (false, false)).to_vec(),
+        image(
+            "image_load",
+            [STORED + 4, AT, 0],
+            [FLAT, 0xF],
+            (false, false),
+        )
+        .to_vec(),
+        set_zero(&[STORED, THIRD, THIRD + 1, THIRD + 2, THIRD + 3]),
+    ]
+    .concat();
+    let words = lane_program(&body, &[STORED, STORED + 4, THIRD], None);
+    let native = table_program(&words, &entries, false);
+    for scrub in [true, false] {
+        let switches = LowerSwitches {
+            nan_scrub: scrub,
+            ..LowerSwitches::default()
+        };
+        let output = validated_with(&native, HostFacts::default(), switches);
+        for mut gpu in gpus() {
+            let ran = lanes_ran_in_heap(&mut gpu, &output, &USER_DATA, (&lanes(), 3), &views);
+            for got in &ran {
+                let stored = &got[4..8];
+                if scrub {
+                    assert_eq!(stored, [0, 0, 0, packed]);
+                } else {
+                    assert!(f32::from_bits(stored[0]).is_nan());
+                    assert_eq!(stored[1..], [infinity, minus, packed]);
+                }
+            }
+        }
+    }
+}
+
+/// The words setting each of `registers` to 0.
+fn set_zero(registers: &[u32]) -> Vec<u32> {
+    registers
+        .iter()
+        .map(|&register| vop1("v_mov_b32", register, int(0)))
+        .collect()
+}
+
+/// A word of packed light whose bits read as a NaN, put together by
+/// integer operations and stored to all four channels of a lane's texel of
+/// a texture of one 32-bit integer, as the game packs light, reads back as
+/// it was, the switches scrubbing.
+#[test]
+fn packed_light_keeps_its_bits() {
+    let blank = vec![0; 4 * 64];
+    let entries = [(ResourceKind::Uav, 0, 0)];
+    let packed = PACKED_NAN[0] | PACKED_NAN[1];
+    let body = [
+        loaded(1),
+        coordinates(),
+        packed_nan(STORED),
+        vec![
+            vop1("v_mov_b32", STORED + 1, vgpr(STORED)),
+            vop1("v_mov_b32", STORED + 2, vgpr(STORED)),
+            vop1("v_mov_b32", STORED + 3, vgpr(STORED)),
+        ],
+        image("image_store", [STORED, AT, 0], [FLAT, 0xF], (false, false)).to_vec(),
+        image(
+            "image_load",
+            [STORED + 4, AT, 0],
+            [FLAT, 0x1],
+            (false, false),
+        )
+        .to_vec(),
+        set_zero(&[
+            STORED + 5,
+            STORED + 6,
+            STORED + 7,
+            THIRD,
+            THIRD + 1,
+            THIRD + 2,
+            THIRD + 3,
+        ]),
+    ]
+    .concat();
+    check(&body, &entries, &counters(&blank), |_| {
+        [packed, packed, packed, packed, packed, 0, 0, 0, 0, 0, 0, 0]
+    });
 }

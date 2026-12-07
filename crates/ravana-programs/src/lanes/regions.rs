@@ -152,6 +152,16 @@ impl Regions {
     }
 }
 
+/// The blocks of `lanes` whose branch each lane takes its own way, each
+/// with a known meaning for the whole console wave: those lane pairs take
+/// by the whole wave.
+pub fn lane_branches(lanes: &LaneForm) -> Vec<usize> {
+    (0..lanes.exits.len())
+        .filter(|block| lanes.decisions.contains_key(block))
+        .filter(|&block| per_lane(lanes, block, false).is_some())
+        .collect()
+}
+
 /// The per-lane branches of `program`, whose lane form is `lanes`, that
 /// close or leave a natural loop, not taken by whole waves already, each
 /// with a known meaning for the whole console wave, in block order: the

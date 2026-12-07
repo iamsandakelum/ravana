@@ -32,6 +32,7 @@ fn emitted(
         ..LowerSwitches::default()
     };
     let output = lower_program(&LowerInput {
+        program: 0,
         native,
         prepared: &prepared,
         signatures,

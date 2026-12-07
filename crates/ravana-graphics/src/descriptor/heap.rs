@@ -134,6 +134,20 @@ impl Marked {
         slots
     }
 
+    /// The marked slots whose places in their word `mask` holds, in order,
+    /// all left marked: one step a word, a test for none of the slots.
+    pub fn marked_in(&self, mask: u64) -> Vec<u32> {
+        let mut slots = Vec::new();
+        for (word, bits) in (0_u32..).zip(self.bits.iter()) {
+            let mut left = bits.load(Ordering::Acquire) & mask;
+            while left != 0 {
+                slots.push(word * 64 + left.trailing_zeros());
+                left &= left - 1;
+            }
+        }
+        slots
+    }
+
     /// Marks slots `[first, end)`, a word of them at a time, those past
     /// its room left out; each word is set by one atomic step after the
     /// copy's bytes, so a round that takes the slot reads them.
@@ -273,6 +287,17 @@ impl DescriptorHeap {
     /// Its card side when it was made, without making it.
     pub fn made_card_side(&self) -> Option<Arc<PcHeap>> {
         self.card.get().cloned().flatten()
+    }
+
+    /// Its card side, made now if it has none, as [`DescriptorHeap::card_side`]
+    /// makes it, borrowed: the threads binding at once take no count of
+    /// it, whose line they would meet on at every call.
+    pub fn card_ref(&self) -> Option<&PcHeap> {
+        if let Some(made) = self.card.get() {
+            return made.as_deref();
+        }
+        self.card_side()?;
+        self.card.get()?.as_deref()
     }
 
     /// What rounds keep of it, locked.

@@ -11,19 +11,31 @@
 //! built, neither the console builder, `RAVANA_BVH_BUILDER=1`, nor host
 //! structures, unless `RAVANA_RT_RESOLVE` is set to anything but 0; and
 //! the screen probes' ray activation with
-//! `RAVANA_ACTIVATE_RAYS=0`. Programs are known by the length and the
-//! FNV-1a 64 of a name a container holds after `CS_`, so no name of the
-//! title's sits in the source.
+//! `RAVANA_ACTIVATE_RAYS=0`. `RAVANA_RUN_LEFT_OUT` lets programs run
+//! again whatever leaves them out: a comma list of short hashes and of
+//! sets, `heap-relocation` and `heat-haze` for the two defaults, `listed`
+//! for every program the list names, `resolves`, `probe-rays`, and `all`.
+//! Programs are known by the length and the FNV-1a 64 of a name a
+//! container holds after `CS_`, so no name of the title's sits in the
+//! source. Each pipeline left out counts the draws and dispatches that
+//! asked for it, and a longer line of the meter tells the most asked, with
+//! the calls each rule left out.
 
 use std::collections::HashSet;
-use std::sync::{Arc, LazyLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError, Weak};
 
 use ravana_core::switches::{Flag, Rule, Text};
 
 use super::Shader;
+use super::record::Record;
 
 /// The short hashes left out instead of the defaults, when set.
 static LEAVE_OUT: Text = Text::new("RAVANA_LEAVE_OUT");
+
+/// The short hashes and sets of programs to run again whatever leaves them
+/// out.
+static RUN_LEFT_OUT: Text = Text::new("RAVANA_RUN_LEFT_OUT");
 
 /// Keeps the hit resolves while the builder is off: set to anything but 0.
 static RT_RESOLVE: Flag = Flag::new("RAVANA_RT_RESOLVE", Rule::SetNotZero);
@@ -31,8 +43,17 @@ static RT_RESOLVE: Flag = Flag::new("RAVANA_RT_RESOLVE", Rule::SetNotZero);
 /// Keeps the screen probes' ray activation: on unless 0.
 static ACTIVATE_RAYS: Flag = Flag::new("RAVANA_ACTIVATE_RAYS", Rule::OnUnlessZero);
 
-/// The short hashes left out by default.
-pub const DEFAULT: [&str; 2] = ["02384a60fda6f2d0", "731a39171b568298"];
+/// The short hashes left out by default: the pass that compacts one of the
+/// title's heaps and the pass that mixes heat haze and in-scattered light
+/// into the picture.
+pub const DEFAULT: [&str; 2] = [HEAP_RELOCATION, HEAT_HAZE];
+
+/// The pass that works out the moves compacting one of the title's heaps.
+pub const HEAP_RELOCATION: &str = "02384a60fda6f2d0";
+
+/// The pass that mixes heat haze and in-scattered light into the picture,
+/// dispatched indirectly.
+pub const HEAT_HAZE: &str = "731a39171b568298";
 
 /// A program known by the length of its name and the name's FNV-1a 64.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -91,6 +112,56 @@ pub fn listed(text: &str) -> HashSet<String> {
         .collect()
 }
 
+/// What runs again whatever leaves it out, as `RAVANA_RUN_LEFT_OUT` says.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Again {
+    /// The short hashes of programs run again.
+    pub programs: HashSet<String>,
+    /// Every program the list names runs again.
+    pub listed: bool,
+    /// Every hit resolve runs again.
+    pub resolves: bool,
+    /// The probes' ray activation runs again.
+    pub probe_rays: bool,
+}
+
+impl Again {
+    /// What `text` lets run again: its short hashes, and its sets
+    /// `heap-relocation`, `heat-haze`, `listed`, `resolves`, `probe-rays`
+    /// and `all`; other words left out.
+    pub fn of(text: &str) -> Self {
+        let mut again = Self {
+            programs: listed(text),
+            ..Self::default()
+        };
+        for word in text.split(',').map(|word| word.trim().to_ascii_lowercase()) {
+            match word.as_str() {
+                "heap-relocation" => {
+                    again.programs.insert(HEAP_RELOCATION.to_owned());
+                }
+                "heat-haze" => {
+                    again.programs.insert(HEAT_HAZE.to_owned());
+                }
+                "listed" => again.listed = true,
+                "resolves" => again.resolves = true,
+                "probe-rays" => again.probe_rays = true,
+                "all" => {
+                    again.listed = true;
+                    again.resolves = true;
+                    again.probe_rays = true;
+                }
+                _ => {}
+            }
+        }
+        again
+    }
+
+    /// Whether `shader` runs again whatever leaves it out by name.
+    fn names(&self, shader: &Shader) -> bool {
+        self.programs.contains(&shader.short)
+    }
+}
+
 /// What leaves a pipeline out.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Rules {
@@ -104,13 +175,15 @@ pub struct Rules {
     pub resolve: Named,
     /// The program that activates the probes' rays.
     pub probe_rays: Named,
+    /// What runs again whatever leaves it out.
+    pub again: Again,
 }
 
 impl Rules {
     /// The rules the switches choose: the short hashes `RAVANA_LEAVE_OUT`
     /// lists when set, else the defaults; hit resolves kept with the
     /// builder, host structures or `RAVANA_RT_RESOLVE`; the probes' rays
-    /// unless 0.
+    /// unless 0; what `RAVANA_RUN_LEFT_OUT` lets run again.
     fn chosen() -> &'static Self {
         static CHOSEN: LazyLock<Rules> = LazyLock::new(|| Rules {
             listed: LEAVE_OUT.get().map_or_else(
@@ -121,34 +194,122 @@ impl Rules {
             keep_probe_rays: ACTIVATE_RAYS.on(),
             resolve: HIT_RESOLVE,
             probe_rays: PROBE_RAYS,
+            again: RUN_LEFT_OUT.get().map_or_default(Again::of),
         });
         &CHOSEN
     }
 
     /// Why a pipeline of `stages` is left out, the first reason that
-    /// applies; none for one to make.
+    /// applies to a stage not run again; none for one to make.
     pub fn reason(&self, stages: &[Arc<Shader>]) -> Option<&'static str> {
-        if stages
-            .iter()
-            .any(|shader| self.listed.contains(&shader.short))
-        {
-            return Some("a program RAVANA_LEAVE_OUT names");
+        let held = || stages.iter().filter(|shader| !self.again.names(shader));
+        if !self.again.listed && held().any(|shader| self.listed.contains(&shader.short)) {
+            return Some(LISTED);
         }
-        let compute = || stages.iter().filter(|shader| shader.stage == "compute");
-        if !self.keep_resolves && compute().any(|shader| names(&shader.bytes, self.resolve)) {
-            return Some("a resolve of traced rays' hits while no structures are built");
+        let compute = || held().filter(|shader| shader.stage == "compute");
+        let resolves = self.keep_resolves || self.again.resolves;
+        if !resolves && compute().any(|shader| names(&shader.bytes, self.resolve)) {
+            return Some(RESOLVE);
         }
-        if !self.keep_probe_rays && compute().any(|shader| names(&shader.bytes, self.probe_rays)) {
-            return Some("the screen probes' ray activation, switched off");
+        let probe_rays = self.keep_probe_rays || self.again.probe_rays;
+        if !probe_rays && compute().any(|shader| names(&shader.bytes, self.probe_rays)) {
+            return Some(PROBE);
         }
         None
     }
 }
 
+/// The reason a program the list names gives.
+const LISTED: &str = "a program RAVANA_LEAVE_OUT names";
+
+/// The reason a hit resolve with no structures gives.
+const RESOLVE: &str = "a resolve of traced rays' hits while no structures are built";
+
+/// The reason the probes' ray activation switched off gives.
+const PROBE: &str = "the screen probes' ray activation, switched off";
+
 /// Why a pipeline of `stages` is left out by choice as the switches say,
 /// the first reason that applies; none for one to make.
 pub fn reason(stages: &[Arc<Shader>]) -> Option<&'static str> {
     Rules::chosen().reason(stages)
+}
+
+/// The pipelines left out that a draw or dispatch asked for.
+static ASKED: Mutex<Vec<Weak<Record>>> = Mutex::new(Vec::new());
+
+/// Whether the line was given to the meter.
+static SPEAKING: AtomicBool = AtomicBool::new(false);
+
+/// The frames begun when the line last spoke.
+static TOLD_AT: AtomicU64 = AtomicU64::new(0);
+
+/// A draw or dispatch asked for `record`, left out: counted on it, and it
+/// is kept for the line the first time.
+pub fn asked(record: &Arc<Record>) {
+    if record.note_left_out_ask() {
+        ASKED
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(Arc::downgrade(record));
+        if !SPEAKING.swap(true, Ordering::Relaxed) {
+            TOLD_AT.store(crate::frames_begun(), Ordering::Relaxed);
+            crate::output::meter::add_speaker(speak);
+        }
+    }
+}
+
+/// The calls a frame each rule left out since the line last spoke, and
+/// the pipelines most asked for, each as its stages' short hashes and its
+/// calls a frame, the eight most first, with how many pipelines were
+/// asked for.
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "counts and frames far below 2^52"
+)]
+fn speak(_frames: u64, long: bool) {
+    if !long {
+        return;
+    }
+    let now = crate::frames_begun();
+    let frames = now
+        .saturating_sub(TOLD_AT.swap(now, Ordering::Relaxed))
+        .max(1) as f64;
+    let records: Vec<Arc<Record>> = ASKED
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .iter()
+        .filter_map(Weak::upgrade)
+        .collect();
+    let mut asked: Vec<(u64, &Arc<Record>)> = records
+        .iter()
+        .map(|record| (record.take_left_out_asks(), record))
+        .filter(|&(calls, _)| calls > 0)
+        .collect();
+    if asked.is_empty() {
+        return;
+    }
+    let by = |reason: &str| -> u64 {
+        asked
+            .iter()
+            .filter(|(_, record)| record.left_out() == Some(reason))
+            .map(|&(calls, _)| calls)
+            .sum()
+    };
+    let (listed, resolves, probes) = (by(LISTED), by(RESOLVE), by(PROBE));
+    asked.sort_by_key(|&(calls, _)| std::cmp::Reverse(calls));
+    let most: Vec<String> = asked
+        .iter()
+        .take(8)
+        .map(|(calls, record)| {
+            let stages: Vec<&str> = record
+                .stages()
+                .iter()
+                .map(|shader| shader.short.as_str())
+                .collect();
+            format!("{}:{:.1}", stages.join("+"), *calls as f64 / frames)
+        })
+        .collect();
+    tracing::info!(target: "pipelines", listed = format_args!("{:.1}", listed as f64 / frames), resolves = format_args!("{:.1}", resolves as f64 / frames), probe_rays = format_args!("{:.1}", probes as f64 / frames), pipelines = asked.len(), most = %most.join(" "), "pipelines left out by choice that calls asked for, calls a frame (RAVANA_RUN_LEFT_OUT runs them again)");
 }
 
 /// Whether traced hits can be resolved against structures on this card:

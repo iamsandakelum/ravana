@@ -2,8 +2,10 @@
 //! and standard memory the game may use; the game hands standard memory
 //! to the system at times, and sizes its streaming from what it reads as
 //! used, which is the whole process's private commit, Ravana's and the
-//! driver's included (decision 6.1.21). A retail console has no tools
-//! memory.
+//! driver's included (decision 6.1.21). With `RAVANA_TITLE_USED=own` it
+//! reads its own committed memory alone, as a console counts it: what the
+//! last walk of the process's address space found committed in its
+//! reservations. A retail console has no tools memory.
 
 use std::ffi::c_void;
 use std::sync::OnceLock;
@@ -23,6 +25,39 @@ static TRANSFERRED: AtomicU64 = AtomicU64::new(0);
 
 /// Calls of the working-set statistics, for logging one in 1,024.
 static STATISTICS_CALLS: AtomicU64 = AtomicU64::new(0);
+
+/// The title's own committed memory as the last walk found it; 0 before.
+static TITLE_OWN: AtomicU64 = AtomicU64::new(0);
+
+/// What the game reads as used: `RAVANA_TITLE_USED`, `own` for its own
+/// committed memory alone, else the process's private commit.
+static TITLE_USED: ravana_core::switches::Text =
+    ravana_core::switches::Text::new("RAVANA_TITLE_USED");
+
+/// Takes in the title's own committed memory, `bytes`, as a walk of the
+/// process's address space found it in the title's reservations.
+pub fn set_title_own(bytes: u64) {
+    TITLE_OWN.store(bytes, Ordering::Relaxed);
+}
+
+/// What the game reads as used, given the process's `private` commit and
+/// the title's `own` committed memory, 0 before any walk, with its own
+/// memory asked for: its own once known, else the private commit.
+pub const fn used_as_read(private: u64, own: u64, asked_own: bool) -> u64 {
+    if asked_own && own > 0 { own } else { private }
+}
+
+/// What the game reads as used now.
+fn title_used() -> u64 {
+    let asked_own = TITLE_USED
+        .get()
+        .is_some_and(|text| text.trim().eq_ignore_ascii_case("own"));
+    used_as_read(
+        ravana_sys::memory::process().private,
+        TITLE_OWN.load(Ordering::Relaxed),
+        asked_own,
+    )
+}
 
 /// The working-set statistics as the game reads them, 0x50 bytes; this
 /// is the oldest layout, and newer callers read the same leading fields.
@@ -79,8 +114,9 @@ pub fn title_limit() -> u64 {
     (gpu_optimal + standard).saturating_sub(TRANSFERRED.load(Ordering::Acquire))
 }
 
-/// `XMemGetWorkingSetStatistics(which, out)`: the budget and the
-/// process's private commit; `which` names a layout, and every layout
+/// `XMemGetWorkingSetStatistics(which, out)`: the budget and what the
+/// game reads as used, the process's private commit or with
+/// `RAVANA_TITLE_USED=own` its own; `which` names a layout, and every layout
 /// starts with these fields. Logged on the 1st call and every 1,024th
 /// after.
 ///
@@ -93,7 +129,7 @@ pub unsafe extern "system" fn working_set_statistics(which: u32, out: *mut c_voi
     }
     let statistics = WorkingSet {
         title_limit: title_limit(),
-        title_used: ravana_sys::memory::process().private,
+        title_used: title_used(),
         gpu_optimal_limit: budget().0,
         ..WorkingSet::default()
     };

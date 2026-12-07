@@ -5,10 +5,14 @@
 use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet};
 
+use super::alike::Alike;
 use super::ballot::{host_wave_read, reads_mask_number, uniform_test};
 use super::cross::{crosses_halves, reads_console_lanes, reads_lanes};
 use super::exchange::{reserve_exchanges, reserve_mesh_pairs};
-use super::halves::{HALF, Halves, Numbers, Pairs, WIDE, Weighed, decide};
+use super::gone::{Marked, Marks, reserve_answers};
+use super::halves::{
+    HALF, Halves, Numbers, Pairs, WIDE, WaveBases, Weighed, decide, reserve_bases,
+};
 use super::joined::IndexJoin;
 use super::operand::Unchosen;
 use super::options::{HostFacts, LowerModes, LowerSwitches};
@@ -70,7 +74,7 @@ pub(super) enum Form {
 }
 
 /// How an attempt ends without a program.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum Failure {
     /// The program cannot be lowered.
     Refused(Refusal),
@@ -84,6 +88,9 @@ pub(super) enum Failure {
     /// The program must be lowered again with the host lanes the
     /// console's, as a lane needs its own bit of a mask held as a number.
     ConsoleLanes,
+    /// The program must be lowered again with what the marks of its
+    /// stripped form were found to need.
+    Marks(Marked),
 }
 
 /// The failure that refuses the program at byte `offset` for `reason`.
@@ -121,6 +128,8 @@ pub(super) struct Attempt<'a> {
     pub(super) switches: LowerSwitches,
     /// What the host is.
     pub(super) host: HostFacts,
+    /// The program's key, which its reports carry.
+    pub(super) program: u64,
     /// The joins declared missing, with why.
     pub(super) missing: &'a BTreeMap<Value, &'static str>,
     /// The program being built.
@@ -254,6 +263,10 @@ pub(super) struct Attempt<'a> {
     /// How a console wave of 64 lanes runs as two host waves of 32; none
     /// where it does not.
     pub(super) halves: Option<Halves>,
+    /// Where the host waves of a program in waves of 32 lanes reading
+    /// other lanes claim the bases of their console thread numbers; none
+    /// where they take them from their flat ids.
+    pub(super) bases: Option<WaveBases>,
     /// The VGPR values every lane of a proven own-bit loop holds alike,
     /// whose first-lane reads give the lane's own value.
     pub(super) own_alike: FastSet<Value>,
@@ -269,6 +282,8 @@ pub(super) struct Attempt<'a> {
     /// block writes and instructions of other blocks read as numbers, by
     /// block, made once asked for.
     pub(super) read_later: OnceCell<Vec<Vec<Value>>>,
+    /// The values of the joins something reads, made once asked for.
+    pub(super) joins_read: OnceCell<FastSet<Value>>,
     /// Whether every thread of the group runs each block alike, made once
     /// asked for; none where a block leaves by an address in registers.
     pub(super) group_alike: OnceCell<Option<Vec<bool>>>,
@@ -297,6 +312,9 @@ pub(super) struct Attempt<'a> {
     /// its structure register's place from the first: its table's root
     /// parameter and the dword its descriptor starts at.
     pub(super) structures: BTreeMap<u32, (u32, u32)>,
+    /// The marks of the branches a stripped form left out, and what the
+    /// lowering made of them.
+    pub(super) marks: Marks,
 }
 
 /// The values a program of `stage` reads as lane masks its host wave's
@@ -353,10 +371,7 @@ impl<'a> Attempt<'a> {
         let native = input.native;
         let refused = |reason| (Refusal { offset: 0, reason }, BTreeSet::new());
         let shape = shape(native, input).map_err(refused)?;
-        let mesh = match shape {
-            Shape::Mesh(outputs) => Some(outputs),
-            _ => None,
-        };
+        let mesh = shape.mesh();
         let mut out = Builder::new(shape, input.host.null_slot);
         let prepared = input.prepared;
         let ir = &prepared.program;
@@ -381,6 +396,7 @@ impl<'a> Attempt<'a> {
             io: &prepared.io,
             switches: input.switches,
             host: input.host,
+            program: input.program,
             missing,
             kind: out.kind(),
             current: out.entry,
@@ -415,11 +431,13 @@ impl<'a> Attempt<'a> {
             modes: input.modes,
             wave: laid.wave,
             halves: laid.halves,
+            bases: laid.bases,
             own_alike: FastSet::default(),
             needs: laid.needs,
             order: laid.order,
             regions: OnceCell::new(),
             read_later: OnceCell::new(),
+            joins_read: OnceCell::new(),
             group_alike: OnceCell::new(),
             section_reads: FastMap::default(),
             minima: FastMap::default(),
@@ -446,6 +464,7 @@ impl<'a> Attempt<'a> {
             host_mask_reads,
             balloting: FastSet::default(),
             sampler_slots: Vec::new(),
+            marks: Marks::new(laid.answers),
         })
     }
 
@@ -469,8 +488,16 @@ impl<'a> Attempt<'a> {
             };
             return (Err(failure), self.needs);
         }
+        if let Err(failure) = self.settle_marks() {
+            return (Err(failure), self.needs);
+        }
         if self.native.stage == Stage::Ps
             && let Some(reason) = super::pixel::mixed_rows(&self.out.inputs)
+        {
+            return (Err(refused(0, reason)), self.needs);
+        }
+        if self.modes.lane_pairs
+            && let Err(reason) = self.out.pair_lanes(self.meeting_mode())
         {
             return (Err(refused(0, reason)), self.needs);
         }
@@ -493,7 +520,8 @@ impl<'a> Attempt<'a> {
     }
 
     /// Lowers every block: a block for each reachable block, the counters
-    /// of the loops, the input registers in the entry block, every block in
+    /// of the loops, the input registers in the entry block, a quad-mask
+    /// form's discard of the pixels its quad mask leaves out, every block in
     /// reverse postorder, then the joins; at a dispatch counted in threads
     /// the entry block leaves the program for a thread past the count, and
     /// at a folded dispatch for a group past the groups asked for.
@@ -505,11 +533,15 @@ impl<'a> Attempt<'a> {
     pub(super) fn walk(&mut self) -> Result<(), Failure> {
         let (order, place) = reverse_postorder(self.ir);
         self.place = place;
+        self.find_marks();
         for &block in &order {
             self.blocks[block] = Some(self.out.module.block());
         }
         self.loop_headers(&order);
         self.inputs();
+        if self.native.stage == Stage::Ps && self.switches.quad_mask.is_some() {
+            self.keep_quad_mask().map_err(|reason| refused(0, reason))?;
+        }
         let prologue = self.mesh.map(|outputs| {
             let start = self.out.module.block();
             self.current = start;
@@ -588,6 +620,7 @@ impl<'a> Attempt<'a> {
                 None => place += 1,
             }
         }
+        self.close_span();
         self.numbers_at_end(block);
         if self.planned_meeting(block, false) {
             self.meet();
@@ -635,13 +668,27 @@ impl<'a> Attempt<'a> {
     /// Lowers the instruction `op`, the halves meeting first where the
     /// order of an LDS access needs it, and where each console wave's
     /// halves meet on their own the numbers of the masks it reads made
-    /// first. When it fails, an effect or a node test refuses the program
+    /// first; a load behind a mark in the run of loads a wave with no lane
+    /// left skips, and any other instruction ending that run. When it fails, an effect or a node test refuses the program
     /// at its offset; otherwise every value it writes is missing for the
     /// reason, which is also why a lane's bit of it is.
     fn instruction(&mut self, op: &'a Op) -> Result<(), Failure> {
+        let live = self
+            .skipped_load(op)
+            .map_err(|reason| refused(op.machine.offset, reason))?;
+        let quiet = live.is_some()
+            && op.machine.encoding != Encoding::Ds
+            && !reads_mask_number(op, self.lanes);
+        if !quiet {
+            self.close_span();
+        }
         self.split_meeting(op);
         self.numbers_first(op);
-        let Err(reason) = self.dispatch(op) else {
+        let dispatched = match live {
+            Some(live) => self.spanned(op, live, |attempt| attempt.dispatch(op)),
+            None => self.dispatch(op),
+        };
+        let Err(reason) = dispatched else {
             return Ok(());
         };
         if has_effect(op) || op.machine.name().starts_with("image_bvh") {
@@ -841,19 +888,29 @@ struct Laid {
     wave: u32,
     /// How its console waves of 64 run as two host waves of 32, if they do.
     halves: Option<Halves>,
+    /// Where its host waves claim the bases of their console thread
+    /// numbers outside halves, if they do.
+    bases: Option<WaveBases>,
     /// The blocks the form decision found needing every lane.
     needs: BTreeSet<usize>,
+    /// The first of the shared dwords the group answers through at the
+    /// marks of a stripped form, one a host wave.
+    answers: Option<u32>,
 }
 
 impl Laid {
     /// How the attempt `input` describes lays out its program's lanes and
     /// shared memory in `out`: the title's LDS first, then the dwords of
     /// lane reads exchanged by flat ids, then those a mesh program's halves
-    /// meet in, then those of the halves; `held` says a lane
+    /// meet in, then those of the halves, then those of the marks' answers,
+    /// then the counter a program in waves of 32 lanes with its console's
+    /// lanes claims console thread numbers from; `held` says a lane
     /// needs its own bit of a mask held as a number, `group` is the
     /// program's thread group, `defs` what defines each value. A compute
     /// program whose only reads of other lanes are first-lane reads keeps
-    /// its host lanes where its console waves cannot run as two host waves.
+    /// its host lanes where its console waves cannot run as two host waves;
+    /// with alike first-lane reads, a first-lane read of a value alike in
+    /// every lane does not count as reading other lanes.
     ///
     /// # Errors
     ///
@@ -869,7 +926,8 @@ impl Laid {
         let native = input.native;
         let prepared = input.prepared;
         let (ir, lanes) = (&prepared.program, &prepared.lanes);
-        let console_lanes = native.stage == Stage::Cs && (held || reads_console(prepared));
+        let alike = alike_reads(prepared, input.switches.firstlane_alike);
+        let console_lanes = native.stage == Stage::Cs && (held || reads_console(prepared, &alike));
         let lone = console_lanes && !held && ir.wave64 && !reads_wide_lanes(prepared);
         if native.lds_bytes >= 4 {
             out.reserve_shared(native.lds_bytes / 4);
@@ -887,28 +945,44 @@ impl Laid {
             out,
             input,
             (console_lanes, held),
-            (threads, &order),
+            (threads, &order, &alike),
             &mut needs,
         );
+        let answers = reserve_answers(out, ir, threads);
         let fallen = lone && matches!(laid, Ok((_, None)));
         if fallen {
             needs.clear();
             out.wave_size = None;
-            laid = waves(out, input, (false, held), (threads, &order), &mut needs);
+            laid = waves(
+                out,
+                input,
+                (false, held),
+                (threads, &order, &alike),
+                &mut needs,
+            );
         } else if console_lanes {
             exchanges.clear();
         }
-        match laid {
-            Ok((wave, halves)) => Ok(Self {
-                console_lanes: console_lanes && !fallen,
+        let console_lanes = console_lanes && !fallen;
+        let bases = match (&laid, &answers) {
+            (Ok((CONSOLE_WAVE, None)), Ok(_)) if console_lanes && input.switches.wave_bases => {
+                reserve_bases(out, threads)
+            }
+            _ => None,
+        };
+        match (laid, answers) {
+            (Ok((wave, halves)), Ok(answers)) => Ok(Self {
+                console_lanes,
                 exchanges,
                 mesh_pairs,
                 order,
                 wave,
                 halves,
+                bases,
                 needs,
+                answers,
             }),
-            Err(reason) => Err((Refusal { offset: 0, reason }, needs)),
+            (Err(reason), _) | (_, Err(reason)) => Err((Refusal { offset: 0, reason }, needs)),
         }
     }
 }
@@ -918,19 +992,56 @@ impl Laid {
 /// in waves of 64 lanes, by a lane count, read or write, a swizzle, a
 /// permute, a permlane, a DPP read, a mask read as a number, a branch
 /// taken by whole waves, or a first-lane read no waterfall loop serves; in
-/// waves of 32, by any of those, a first-lane read included.
-fn reads_console(prepared: &Prepared) -> bool {
+/// waves of 32, by any of those, a first-lane read included. A first-lane
+/// read at a site of `alike` reads a value alike in every lane, which
+/// needs no lane of another.
+fn reads_console(prepared: &Prepared, alike: &FastSet<Site>) -> bool {
     let (ir, lanes) = (&prepared.program, &prepared.lanes);
     if ir.wave64 {
-        return reads_wide_lanes(prepared) || reads_first_lanes(prepared);
+        return reads_wide_lanes(prepared) || reads_first_lanes(prepared, alike);
     }
     !lanes.wide.is_empty()
         || !lanes.host.is_empty()
-        || ir
-            .blocks
+        || sites(ir).any(|(site, op)| {
+            (reads_lanes(op) && !served(prepared, op, site, alike)) || reads_mask_number(op, lanes)
+        })
+}
+
+/// Each instruction of `ir` with its site, in block and instruction order.
+fn sites(ir: &Program) -> impl Iterator<Item = (Site, &Op)> {
+    ir.blocks.iter().enumerate().flat_map(|(block, body)| {
+        body.ops
             .iter()
-            .flat_map(|block| &block.ops)
-            .any(|op| (reads_lanes(op) && !served(prepared, op)) || reads_mask_number(op, lanes))
+            .enumerate()
+            .map(move |(op, instruction)| (Site { block, op }, instruction))
+    })
+}
+
+/// The sites of the first-lane reads of the program `prepared` readies
+/// whose source is alike in every lane of the console wave present, where
+/// `taken`; none otherwise.
+fn alike_reads(prepared: &Prepared, taken: bool) -> FastSet<Site> {
+    let ir = &prepared.program;
+    let reads: Vec<Site> = sites(ir)
+        .filter(|(_, op)| op.machine.name() == "v_readfirstlane_b32")
+        .map(|(site, _)| site)
+        .collect();
+    if !taken || reads.is_empty() {
+        return FastSet::default();
+    }
+    let defs = ir.defs();
+    let (_, place) = reverse_postorder(ir);
+    let alike = Alike {
+        ir,
+        lanes: &prepared.lanes,
+        io: &prepared.io,
+        defs: &defs,
+        place: &place,
+    };
+    reads
+        .into_iter()
+        .filter(|&site| alike.source(ir.op(site), site.block))
+        .collect()
 }
 
 /// Whether the program `prepared` readies, in waves of 64 lanes, reads
@@ -949,24 +1060,24 @@ fn reads_wide_lanes(prepared: &Prepared) -> bool {
             .any(|op| reads_console_lanes(op) || reads_mask_number(op, lanes))
 }
 
-/// Whether `op` writes a value a waterfall loop's first-lane read makes, or
-/// a first-lane read of descriptor words every lane keeps alike.
-fn served(prepared: &Prepared, op: &Op) -> bool {
-    op.writes.iter().any(|(_, written)| {
-        prepared.trace.waterfall.reads.contains(written)
-            || prepared.trace.kept_reads.binary_search(written).is_ok()
-    })
+/// Whether `op`, at `site`, writes a value a waterfall loop's first-lane
+/// read makes, or is a first-lane read of descriptor words every lane keeps
+/// alike, or one at a site of `alike`, of a value alike in every lane.
+fn served(prepared: &Prepared, op: &Op, site: Site, alike: &FastSet<Site>) -> bool {
+    alike.contains(&site)
+        || op.writes.iter().any(|(_, written)| {
+            prepared.trace.waterfall.reads.contains(written)
+                || prepared.trace.kept_reads.binary_search(written).is_ok()
+        })
 }
 
 /// Whether the program `prepared` readies reads a value's first lane where
-/// no waterfall loop serves the read.
-fn reads_first_lanes(prepared: &Prepared) -> bool {
-    prepared
-        .program
-        .blocks
-        .iter()
-        .flat_map(|block| &block.ops)
-        .any(|op| op.machine.name() == "v_readfirstlane_b32" && !served(prepared, op))
+/// no waterfall loop serves the read, other than at a site of `alike`,
+/// whose value is alike in every lane.
+fn reads_first_lanes(prepared: &Prepared, alike: &FastSet<Site>) -> bool {
+    sites(&prepared.program).any(|(site, op)| {
+        op.machine.name() == "v_readfirstlane_b32" && !served(prepared, op, site, alike)
+    })
 }
 
 /// The console wave a program's lanes are lowered for, and how its
@@ -978,8 +1089,8 @@ fn reads_first_lanes(prepared: &Prepared) -> bool {
 /// wave a program lowered with its console's lanes, or such a group, runs
 /// in is asked for. The first pair says whether the program reads other
 /// lanes and whether a lane needs its own bit of a mask held as a number;
-/// the second gives the threads of its group and the order of its LDS
-/// accesses.
+/// the second gives the threads of its group, the order of its LDS
+/// accesses and the first-lane reads of values alike in every lane.
 ///
 /// # Errors
 ///
@@ -989,7 +1100,7 @@ fn waves(
     out: &mut Builder,
     input: &LowerInput<'_>,
     (console_lanes, held): (bool, bool),
-    (threads, order): (u32, &LdsOrder),
+    (threads, order, alike): (u32, &LdsOrder, &FastSet<Site>),
     needs: &mut BTreeSet<usize>,
 ) -> Result<(u32, Option<Halves>), &'static str> {
     let native = input.native;
@@ -1009,7 +1120,7 @@ fn waves(
                 || !lanes.wide.is_empty()
                 || !lanes.host.is_empty()
                 || ops.any(|op| crosses_halves(op) || reads_mask_number(op, lanes)),
-            first_lanes: reads_first_lanes(input.prepared),
+            first_lanes: reads_first_lanes(input.prepared, alike),
             shares,
             unordered: &order.unordered,
             pairs: input.modes.pairs,
@@ -1076,7 +1187,7 @@ fn shape(native: &native::Program, input: &LowerInput<'_>) -> Result<Shape, &'st
             early_depth: EarlyDepth::of(
                 *shader_control,
                 &input.signatures.outputs,
-                input.switches.early_depth,
+                input.switches.early_depth && input.switches.quad_mask.is_none(),
             )
             .given(),
         }),

@@ -4,7 +4,7 @@
 //! 59 on two further, and three methods of its own. Recording methods come
 //! with the host lists they record into; until then they stay unwritten.
 
-use super::barrier::{barrier_groups, resource_barrier, sync};
+use super::barrier::{barrier_groups, resource_barrier, sync_cache, sync_wait};
 use super::copy::{
     copy_buffer_region, copy_memory, copy_resource, copy_resource_x, copy_texture_region,
     copy_texture_region_x,
@@ -22,8 +22,9 @@ use super::record::{
 use super::state::{
     set_compute_constant, set_compute_constants, set_compute_table, set_compute_view,
     set_graphics_constant, set_graphics_constants, set_graphics_table, set_graphics_view,
-    set_index_buffer, set_pipeline, set_render_targets, set_vertex_buffers,
+    set_index_buffer, set_pipeline, set_quad_mask, set_render_targets, set_vertex_buffers,
 };
+use super::view_clears::{clear_floats, clear_integers};
 use crate::object::{self, Kind, S_OK, SLOTS, Table, unwritten_slots};
 
 /// The first older slot the newer layout moves.
@@ -100,6 +101,13 @@ pub mod slot {
     pub const CLEAR_DEPTH: usize = 51;
     /// `ClearRenderTargetView`.
     pub const CLEAR_TARGET: usize = 52;
+    /// `ClearUnorderedAccessViewUint`.
+    pub const CLEAR_UNORDERED_INTEGERS: usize = 53;
+    /// `ClearUnorderedAccessViewFloat`.
+    pub const CLEAR_UNORDERED_FLOATS: usize = 54;
+    /// `DiscardResource`, which does nothing: what a discard leaves is
+    /// undefined, and what the resource held is as good as any.
+    pub const DISCARD_RESOURCE: usize = 55;
     /// `SetComputeRootSignature`.
     pub const SET_COMPUTE_ROOT_SIGNATURE: usize = 33;
     /// `SetGraphicsRootSignature`.
@@ -144,8 +152,12 @@ pub mod slot {
 
 /// The methods only the newer layout has, at their slots there.
 pub mod newer_only {
-    /// A method the title's state flush calls, its result unused.
-    pub const STATE_FLUSH_HELPER: usize = 142;
+    /// The event marker profilers read, which graphics libraries call
+    /// around their passes with the event's encoded words.
+    pub const EVENT_MARKER: usize = 59;
+    /// The quad sample mask: sixteen sample bits for each pixel of a 2 by
+    /// 2 quad, which the title's state flush sets before its draws.
+    pub const QUAD_SAMPLE_MASK: usize = 142;
     /// `Barrier`, the enhanced barriers.
     pub const BARRIER: usize = 146;
     /// `AllocateFromCommandAllocatorX`.
@@ -245,21 +257,25 @@ const fn list(newer: bool) -> [*const (); SLOTS] {
     slots[slot::SET_DESCRIPTOR_HEAPS] = set_heaps as *const ();
     slots[slot::CLEAR_DEPTH] = clear_depth as *const ();
     slots[slot::CLEAR_TARGET] = clear_target as *const ();
+    slots[slot::CLEAR_UNORDERED_INTEGERS] = clear_integers as *const ();
+    slots[slot::CLEAR_UNORDERED_FLOATS] = clear_floats as *const ();
+    slots[slot::DISCARD_RESOURCE] = nothing as *const ();
     slots[slot::SET_COMPUTE_ROOT_SIGNATURE] = nothing as *const ();
     slots[slot::SET_GRAPHICS_ROOT_SIGNATURE] = nothing as *const ();
     slots[in_layout(slot::DEPTH_BOUNDS, newer)] = set_depth_bounds as *const ();
     slots[in_layout(slot::DEPTH_FORCE_Z_ORDER, newer)] = nothing as *const ();
     slots[in_layout(slot::DRIVER_HINT, newer)] = driver_hint as *const ();
     slots[in_layout(slot::SHADING_RATE, newer)] = nothing as *const ();
-    slots[in_layout(slot::SYNC_TOP, newer)] = sync as *const ();
-    slots[in_layout(slot::SYNC_BOTTOM, newer)] = sync as *const ();
+    slots[in_layout(slot::SYNC_TOP, newer)] = sync_cache as *const ();
+    slots[in_layout(slot::SYNC_BOTTOM, newer)] = sync_wait as *const ();
     slots[in_layout(slot::RESET_X, newer)] = reset as *const ();
     slots[in_layout(slot::WRITE_32, newer)] = write_32 as *const ();
     slots[in_layout(slot::WRITE_64, newer)] = write_64 as *const ();
     slots[in_layout(slot::WAIT_32, newer)] = wait_32 as *const ();
     slots[in_layout(slot::WAIT_64, newer)] = wait_64 as *const ();
     if newer {
-        slots[newer_only::STATE_FLUSH_HELPER] = nothing as *const ();
+        slots[newer_only::EVENT_MARKER] = nothing as *const ();
+        slots[newer_only::QUAD_SAMPLE_MASK] = set_quad_mask as *const ();
         slots[newer_only::BARRIER] = barrier_groups as *const ();
         slots[newer_only::ALLOCATE] = allocate as *const ();
     }

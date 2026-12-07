@@ -13,11 +13,15 @@
 //! the book `ravana warm` asks for and ends, spec 09 3.17.
 
 mod allocator;
+mod allotted;
 mod bind;
+mod blur;
 mod book;
+mod camera;
 mod changes;
 mod combined;
 mod constants;
+mod copy_back;
 mod cpu;
 mod crash;
 mod exit;
@@ -31,18 +35,24 @@ mod notices;
 mod output;
 mod pager;
 mod phases;
+mod private;
 mod rays;
 mod records;
 mod releases;
 mod settings;
+mod slots;
+mod split;
 mod stacks;
 mod streamed;
 mod structures;
 mod stubs;
 mod tables;
 mod title_pace;
+mod title_sync;
 mod unbuilt;
 mod upscaler;
+mod video;
+mod views;
 mod waits;
 mod watchdog;
 
@@ -282,10 +292,11 @@ fn panel_key(number: u8) {
 }
 
 /// Gives Ravana's panels and menu their keys and the input's presses, the
-/// panels the size the settings file sets, and the menu the book of
-/// Ravana's own settings.
+/// panels the size the settings file sets, the menu the book of Ravana's
+/// own settings, and the frames kept in a burst the presses' clock.
 fn wire_panels() {
     ravana_input::on_panel_key(panel_key);
+    ravana_graphics::output::capture::time_bursts_by(ravana_input::press::since_opened);
     let known = BUILD
         .get()
         .and_then(ravana_title::identity::identify)
@@ -320,6 +331,7 @@ fn menu_press(press: ravana_input::menu::Press, by_pad: bool) {
         Input::NextPage => Menu::NextPage,
         Input::PreviousPage => Menu::PreviousPage,
         Input::Erase => Menu::Erase,
+        Input::Search => Menu::Search,
         Input::Letter(letter) => Menu::Letter(letter),
         Input::Point(x, y) => Menu::Point(x, y),
         Input::Click(x, y) => Menu::Click(x, y),
@@ -361,8 +373,9 @@ fn executable(image: LoadedImage, boot: &ravana_loader::BootRecord) -> Result<At
 
 /// Puts Ravana's hooks into the title's executable mapped at `base`, for
 /// the build it is: input, prompts, the pager, streamed levels, heaps,
-/// combined passes, rays, settings, render phases, structures and the
-/// pager's releases.
+/// combined passes, rays, settings, render phases, structures, the
+/// pager's releases, the mouse's camera and the reader of the game's
+/// camera for frame generation.
 ///
 /// # Errors
 ///
@@ -376,16 +389,24 @@ fn install_hooks(base: usize) -> Result<(), String> {
     combined::install(base, BUILD.get());
     constants::install(base, BUILD.get());
     rays::install(base, BUILD.get());
+    blur::install(BUILD.get());
     settings::install(base, BUILD.get());
     phases::install(base, BUILD.get());
     structures::install(base, BUILD.get());
     releases::install(base, BUILD.get());
     streamed::install(base, BUILD.get());
+    allotted::install(base, BUILD.get());
     tables::install(base, BUILD.get());
     waits::install(base, BUILD.get());
     unbuilt::install(base, BUILD.get());
+    slots::install(base, BUILD.get());
+    video::install(base, BUILD.get());
     records::install(base, BUILD.get());
     title_pace::install(base, BUILD.get());
+    title_sync::install(base, BUILD.get());
+    copy_back::install(base, BUILD.get());
+    camera::install(base, BUILD.get());
+    views::install(base, BUILD.get());
     graph::install(base, BUILD.get());
     Ok(())
 }
@@ -412,6 +433,7 @@ fn bootstrap() -> Result<u32, String> {
     }
     lifecycle::wait_for_the_one_replaced();
     let (game, home) = folders()?;
+    ravana_graphics::aftermath::enable(&home, Some(&game));
     let console = console();
     ravana_platform::xmem::budget::set_console(console);
     ravana_graphics::set_console(console);
@@ -467,6 +489,7 @@ fn bootstrap() -> Result<u32, String> {
     changes::write_sites(image);
     changes::frame_rate(image);
     watchdog::quiet(image);
+    private::schedule();
     let paced = ravana_platform::process::pace::pace();
     tracing::info!(target: "host", ?paced, "the process's pace");
     libraries::hook_late_loads(places);

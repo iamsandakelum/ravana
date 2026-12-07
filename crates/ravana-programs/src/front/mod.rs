@@ -11,6 +11,7 @@ pub mod forms;
 pub(crate) mod graph;
 pub mod ir;
 mod loops;
+pub mod marks;
 mod park;
 pub(crate) mod rebuild;
 mod ssa;

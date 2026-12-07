@@ -4,23 +4,26 @@
 //! the rate it shows in sapphire and the frames it shows for each drawn as
 //! set, with the colour of the dot before it. The
 //! full panel: a row for each fact, its title in full at the left and one
-//! value at the right, in sections under gold titles: the frames; the
-//! console and the game's build; how the picture is made; the card's work;
-//! the game's and the card's memory; the processors, the PC's memory and
-//! the pipelines left to make; the machine in lines of its own; history
-//! strips of the frame rate, the processors and both memories across the
-//! panel; two stacked bars, of where a frame's time goes and of what fills
-//! the card's memory; and Ravana's name at its foot.
+//! value at the right, in sections under gold titles: the frames, what holds
+//! their rate down and what to cut first in it; the console and the game's
+//! build; how the picture is made; the card's work; the game's and the
+//! card's memory; the processors, the PC's memory and the pipelines left
+//! to make; the machine in lines of its own; history strips of the frame
+//! rate, the processors and both memories across the panel; and Ravana's
+//! name at its foot. The sections go when the panel must be shorter, the
+//! machine first, then the history, the game, the picture, the system, the
+//! memory and the card's work; the frames and the limit never.
 
 use std::collections::VecDeque;
 
 use ravana_core::graphics::{DlssMode, FrameGeneration, RayTracing, Upscaling};
 
-use super::figures::{Figures, Machine, Pool};
+use super::extended::Second;
+use super::figures::{Figures, Lists, Machine};
 use super::frames::Summary;
+use super::limit::{Inputs, Limit, judge};
 use super::panel::{
-    CRIMSON, Colour, DIM, EMBER, GOLD, LABEL, MAROON, Panel, Part, SAND, SAPPHIRE, Span, VALUE,
-    span, value,
+    CRIMSON, Colour, DIM, EMBER, GOLD, LABEL, Panel, SAND, SAPPHIRE, Span, VALUE, span, value,
 };
 use super::sheets::Output;
 
@@ -49,39 +52,6 @@ const COMMIT_LOW: (u64, u64) = (4 << 30, 1 << 30);
 /// The card's use over this share of its budget is near it.
 const NEAR_BUDGET: f64 = 0.9;
 
-/// The frame split's parts: asking the write log, the lead-ins, waiting for
-/// flights to land, refreshing copies, the rest of preparing, and the
-/// card's work.
-const FRAME_PARTS: [(&str, Colour); 6] = [
-    ("WATCH", GOLD),
-    ("LEAD-INS", EMBER),
-    ("FLIGHTS", MAROON),
-    ("REFRESH", SAND),
-    ("OTHER", DIM),
-    ("GPU", SAPPHIRE),
-];
-
-/// A deeper sapphire, for the card memory split's descriptor heaps.
-const DEEP_SAPPHIRE: Colour = [0x4A, 0x6A, 0xB8];
-
-/// The card memory split's budget left: a little lighter than the track.
-const LEFT: Colour = [0x33, 0x29, 0x20];
-
-/// The card memory split's parts: textures with the free room in their
-/// blocks, copies of title memory, the fed graphics heap, ray tracing,
-/// frame generation, descriptor heaps, what no pool names, and the budget
-/// left.
-const MEMORY_PARTS: [(&str, Colour); 8] = [
-    ("TEX", GOLD),
-    ("COPIES", EMBER),
-    ("HEAP", SAND),
-    ("RT", MAROON),
-    ("FG", SAPPHIRE),
-    ("DESC", DEEP_SAPPHIRE),
-    ("OTHER", DIM),
-    ("FREE", LEFT),
-];
-
 /// What the history strips hold, oldest first: a value each drawing of the
 /// full panel.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -104,18 +74,6 @@ pub(super) struct History {
 )]
 fn level(share: f64) -> u8 {
     (share * 255.0).round().clamp(0.0, 255.0) as u8
-}
-
-/// `share` of 1 as a bar part's length, 65,535 for the whole.
-#[expect(
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss,
-    reason = "a length clamped to 0 to 65,535"
-)]
-fn length(share: f64) -> u16 {
-    (share * f64::from(u16::MAX))
-        .round()
-        .clamp(0.0, f64::from(u16::MAX)) as u16
 }
 
 /// `bytes` in gibibytes.
@@ -305,6 +263,45 @@ fn console_name(name: &str) -> String {
     name.trim_start_matches("Xbox ").to_uppercase()
 }
 
+/// The ranks of the sections, each its own: the card's work, the memory,
+/// the system, the picture, the game, the history, and the machine, which
+/// goes first.
+const RANKS: [u8; 7] = [1, 2, 3, 4, 5, 6, 7];
+
+/// Adds what holds the frame rate down, ember while something does, and
+/// what to cut first in it, by `sources`.
+fn limit(panel: &mut Panel, sources: &Sources<'_>) {
+    let figures = sources.figures;
+    let drawn = match crate::effective::effective().upscaling.runs {
+        Upscaling::Dlss(_) | Upscaling::Fsr(_) => {
+            crate::upscale::record::sizes().map(|(render, _)| render)
+        }
+        Upscaling::Game => None,
+    };
+    let inputs = Inputs {
+        rate: sources.summary.rate,
+        busy: figures.busy,
+        second: sources.second,
+        lists: sources.lists,
+        video: figures.video,
+        pc: figures.pc,
+        pools: &figures.pools,
+        ram: figures.ram,
+        drawn,
+    };
+    let Some((limit, cut)) = judge(&inputs) else {
+        panel.row("LIMIT", dash());
+        panel.row("CUT FIRST", dash());
+        return;
+    };
+    let colour = if limit == Limit::Held { VALUE } else { EMBER };
+    panel.row("LIMIT", value(limit.name(), colour, ""));
+    let cut = cut.map_or_else(dash, |cut| {
+        value(&format!("{} {}", cut.name, cut.figure), VALUE, cut.unit)
+    });
+    panel.row("CUT FIRST", cut);
+}
+
 /// Adds the console the game believes it runs on and the game's build.
 fn console(panel: &mut Panel, machine: &Machine) {
     panel.row("CONSOLE", value(&console_name(machine.console), VALUE, ""));
@@ -337,12 +334,12 @@ fn upscaler(setting: Upscaling) -> String {
     }
 }
 
-/// The size the scene is drawn at for `setting`: the size DLSS was last
-/// asked to draw from, of `sizes`; a dash for the game's own, whose size
-/// the game chooses.
+/// The size the scene is drawn at for `setting`: the size DLSS or FSR was
+/// last asked to draw from, of `sizes`; a dash for the game's own, whose
+/// size the game chooses.
 fn drawn(setting: Upscaling, sizes: Option<([u32; 2], [u32; 2])>) -> Vec<Span> {
     match (setting, sizes) {
-        (Upscaling::Dlss(_), Some((render, _))) => {
+        (Upscaling::Dlss(_) | Upscaling::Fsr(_), Some((render, _))) => {
             value(&format!("{}X{}", render[0], render[1]), VALUE, "")
         }
         _ => dash(),
@@ -366,7 +363,7 @@ const fn tracing_name(setting: RayTracing) -> &'static str {
     match setting {
         RayTracing::Off => "OFF",
         RayTracing::Software => "SHADER CORES",
-        RayTracing::Hardware => "RAY CORES",
+        RayTracing::Hardware => "RT CORES",
     }
 }
 
@@ -555,71 +552,6 @@ fn strips(panel: &mut Panel, history: &History) {
     panel.strip("VRAM", kept(&history.video), SAPPHIRE);
 }
 
-/// The parts of `lengths` named by `names`, each a share of `scale`, the
-/// empty ones left out.
-fn parts(names: &[(&'static str, Colour)], lengths: &[f64], scale: f64) -> Vec<Part> {
-    names
-        .iter()
-        .zip(lengths)
-        .filter(|&(_, &length)| length > 0.0 && scale > 0.0)
-        .map(|(&(name, colour), &part)| Part {
-            share: length(part / scale),
-            colour,
-            name,
-        })
-        .collect()
-}
-
-/// The frame split: the submitting thread's preparing a frame in its parts,
-/// then the card's busy time, on a scale of the frame time or of the two
-/// together where they take longer.
-fn frame_split(figures: &Figures, summary: &Summary) -> Vec<Part> {
-    let preparing = figures.preparing.unwrap_or_default();
-    let lengths = [
-        preparing.watch,
-        preparing.lead_ins,
-        preparing.flights,
-        preparing.refresh,
-        preparing.other(),
-        card_busy(figures, summary).unwrap_or(0.0),
-    ];
-    let frame = summary.rate.map_or(0.0, |(_, mean)| mean);
-    let scale = lengths.iter().sum::<f64>().max(frame);
-    parts(&FRAME_PARTS, &lengths, scale)
-}
-
-/// The card memory split: what each pool holds, what none names and the
-/// budget left, on a scale of the budget or of the use where it is over.
-#[expect(
-    clippy::cast_precision_loss,
-    reason = "memory sizes are far below 2^52 bytes"
-)]
-fn memory_split(figures: &Figures) -> Vec<Part> {
-    let Some(video) = figures.video else {
-        return Vec::new();
-    };
-    let held = |pool: Pool| {
-        figures
-            .pools
-            .iter()
-            .find(|&&(named, _)| named == pool)
-            .map_or(0, |&(_, bytes)| bytes)
-    };
-    let lengths = [
-        held(Pool::Textures) + held(Pool::BlocksFree),
-        held(Pool::TitleCopies),
-        held(Pool::FedHeap),
-        held(Pool::RayTracing),
-        held(Pool::FrameGeneration),
-        held(Pool::DescriptorHeaps),
-        held(Pool::Unnamed),
-        video.budget.saturating_sub(video.used),
-    ];
-    let scale = lengths.iter().sum::<u64>().max(video.budget);
-    let lengths = lengths.map(|bytes| bytes as f64);
-    parts(&MEMORY_PARTS, &lengths, scale as f64)
-}
-
 /// What the full panel is drawn from.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Sources<'a> {
@@ -633,6 +565,10 @@ pub(super) struct Sources<'a> {
     pub history: &'a History,
     /// The output the panels go to.
     pub output: Option<Output>,
+    /// The meter's last whole second.
+    pub second: Option<&'a Second>,
+    /// The list threads' last second.
+    pub lists: Option<Lists>,
 }
 
 /// The full panel of `sources`.
@@ -640,24 +576,30 @@ pub(super) fn full(sources: Sources<'_>) -> Panel {
     let mut panel = Panel::new(FULL);
     let summary = sources.summary;
     frames(&mut panel, summary);
+    limit(&mut panel, &sources);
+    panel.rank(RANKS[4]);
     panel.heading("GAME");
     console(&mut panel, sources.machine);
+    panel.rank(RANKS[3]);
     panel.heading("PICTURE");
     picture(&mut panel, sources.output);
+    panel.rank(RANKS[0]);
     panel.heading("GPU");
     card(&mut panel, sources.figures, summary);
+    panel.rank(RANKS[1]);
     panel.heading("MEMORY");
     memory(&mut panel, sources.figures);
+    panel.rank(RANKS[2]);
     panel.heading("SYSTEM");
     pc(&mut panel, sources.figures);
+    panel.rank(RANKS[6]);
     panel.heading("MACHINE");
     machine(&mut panel, sources.machine);
+    panel.rank(RANKS[5]);
     panel.heading("HISTORY");
     strips(&mut panel, sources.history);
-    panel.heading("WHERE IT GOES");
-    panel.bar(frame_split(sources.figures, summary));
-    panel.bar(memory_split(sources.figures));
-    panel.note(ravana_core::panel::BRAND, SAND);
+    panel.rank(0);
+    panel.foot();
     panel
 }
 
@@ -685,14 +627,15 @@ mod tests {
     }
 
     /// The text lines of `panel`, each its left and right joined by a
-    /// stroke.
+    /// stroke, the foot by its left alone.
     fn texts(panel: &Panel) -> Vec<String> {
         panel
             .lines
             .iter()
             .filter_map(|line| match line {
                 Line::Text { left, right } => Some(format!("{}|{}", joined(left), joined(right))),
-                Line::Heading(_) | Line::Strip { .. } | Line::Bar(_) => None,
+                Line::Foot { left, .. } => Some(format!("{}|", joined(left))),
+                Line::Heading(_) | Line::Strip { .. } | Line::Bar(_) | Line::Tabs(_) => None,
             })
             .collect()
     }
@@ -718,9 +661,12 @@ mod tests {
                 Line::Text { left, right, .. } => {
                     left.iter().chain(right).map(|span| span.colour).collect()
                 }
+                Line::Foot { left, credit } => {
+                    left.iter().chain(credit).map(|span| span.colour).collect()
+                }
                 Line::Strip { colour, .. } => vec![*colour],
                 Line::Bar(parts) => parts.iter().map(|part| part.colour).collect(),
-                Line::Heading(_) => Vec::new(),
+                Line::Heading(_) | Line::Tabs(_) => Vec::new(),
             })
             .collect()
     }
@@ -840,6 +786,8 @@ mod tests {
                 height: 1600,
                 format: 28,
             }),
+            second: None,
+            lists: None,
         })
     }
 
@@ -864,6 +812,8 @@ mod tests {
                 "FPS",
                 "FRAME TIME",
                 "LONGEST FRAME",
+                "LIMIT",
+                "CUT FIRST",
                 "CONSOLE",
                 "BUILD",
                 "OUTPUT",
@@ -898,14 +848,7 @@ mod tests {
         assert_eq!(
             headings,
             [
-                "GAME",
-                "PICTURE",
-                "GPU",
-                "MEMORY",
-                "SYSTEM",
-                "MACHINE",
-                "HISTORY",
-                "WHERE IT GOES"
+                "GAME", "PICTURE", "GPU", "MEMORY", "SYSTEM", "MACHINE", "HISTORY",
             ]
         );
     }
@@ -926,6 +869,11 @@ mod tests {
         assert_eq!(row("FRAME TIME"), "31.6 MS");
         assert_eq!(right_of(&panel, "FRAME TIME")[1].colour, DIM);
         assert_eq!(row("LONGEST FRAME"), "96 MS");
+        assert_eq!((row("LIMIT"), tone("LIMIT")), (String::from("NONE"), VALUE));
+        assert_eq!(
+            (row("CUT FIRST"), tone("CUT FIRST")),
+            (String::from("-"), DIM)
+        );
         assert_eq!(row("CONSOLE"), "SERIES X");
         assert_eq!(row("BUILD"), "1.0.2.1");
         assert_eq!(row("OUTPUT"), "2560X1600");
@@ -967,6 +915,7 @@ mod tests {
             .iter()
             .filter_map(|line| match line {
                 Line::Text { left, right } if right.is_empty() => Some(left[0].colour),
+                Line::Foot { left, .. } => Some(left[0].colour),
                 _ => None,
             })
             .collect();
@@ -983,13 +932,9 @@ mod tests {
         );
     }
 
-    /// The panel's lower part: four strips, each with its label and colour,
-    /// then the frame split, its parts in order with the card's busy time
-    /// last, and the card memory split with textures and their blocks'
-    /// free room together, the empty heap left out and nothing left of a
-    /// budget the use is over.
+    /// The panel's lower part: four strips, each with its label and colour.
     #[test]
-    fn lays_out_strips_and_splits() {
+    fn lays_out_strips() {
         let panel = panel();
         let strips: Vec<(String, usize, Colour)> = panel
             .lines
@@ -1012,30 +957,53 @@ mod tests {
                 (String::from("VRAM"), 2, SAPPHIRE),
             ]
         );
-        let bars: Vec<Vec<(&'static str, u16)>> = panel
-            .lines
-            .iter()
-            .filter_map(|line| match line {
-                Line::Bar(parts) => {
-                    Some(parts.iter().map(|part| (part.name, part.share)).collect())
-                }
-                _ => None,
-            })
+        assert!(panel.lines.iter().all(|line| !matches!(line, Line::Bar(_))));
+    }
+
+    /// The sections go in their order when the panel must be shorter: the
+    /// machine first, then the history, the game, the picture, the system,
+    /// the memory and the card's work; the frames, the limit and Ravana's
+    /// name never.
+    #[test]
+    fn ranks_its_sections() {
+        let panel = panel();
+        let headings = |panel: &Panel| -> Vec<String> {
+            panel
+                .lines
+                .iter()
+                .filter_map(|line| match line {
+                    Line::Heading(title) => Some(title.clone()),
+                    _ => None,
+                })
+                .collect()
+        };
+        assert_eq!(panel.least_useful(), 7);
+        assert_eq!(
+            headings(&panel.without(7)),
+            ["GAME", "PICTURE", "GPU", "MEMORY", "SYSTEM", "HISTORY"]
+        );
+        assert_eq!(
+            headings(&panel.without(5)),
+            ["PICTURE", "GPU", "MEMORY", "SYSTEM"]
+        );
+        assert_eq!(headings(&panel.without(3)), ["GPU", "MEMORY"]);
+        let shortest = panel.without(1);
+        assert_eq!(headings(&shortest), Vec::<String>::new());
+        let labels: Vec<String> = texts(&shortest)
+            .into_iter()
+            .map(|text| text.split('|').next().unwrap_or_default().to_owned())
             .collect();
-        let names =
-            |bar: &[(&'static str, u16)]| bar.iter().map(|&(name, _)| name).collect::<Vec<_>>();
         assert_eq!(
-            names(&bars[0]),
-            ["WATCH", "LEAD-INS", "FLIGHTS", "REFRESH", "OTHER", "GPU"]
+            labels,
+            [
+                "FPS",
+                "FRAME TIME",
+                "LONGEST FRAME",
+                "LIMIT",
+                "CUT FIRST",
+                ravana_core::panel::BRAND
+            ]
         );
-        let total: u32 = bars[0].iter().map(|&(_, share)| u32::from(share)).sum();
-        assert!((65_530..=65_540).contains(&total), "{total}");
-        assert_eq!(
-            names(&bars[1]),
-            ["TEX", "COPIES", "RT", "FG", "DESC", "OTHER"]
-        );
-        let tex = u32::from(bars[1][0].1);
-        assert!((21_150..21_250).contains(&tex), "{tex}");
     }
 
     /// No colour of the references' is drawn: not their cyan, green, pink,

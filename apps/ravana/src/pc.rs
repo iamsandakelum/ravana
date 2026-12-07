@@ -3,6 +3,7 @@
 //! its refresh rate. What a setting at `auto` comes to on this PC is read
 //! from them, as the game's process reads it.
 
+use ravana_core::graphics::RtxSeries;
 use ravana_d3d::probe;
 
 /// This PC, as the settings see it.
@@ -48,10 +49,26 @@ impl Pc {
     pub(crate) fn card_gigabytes(&self) -> Option<u64> {
         ravana_core::choices::card_gigabytes(self.card_memory)
     }
+
+    /// The card's RTX series, as its name tells it; none when no card is
+    /// known.
+    pub(crate) fn series(&self) -> RtxSeries {
+        self.card
+            .as_deref()
+            .map_or(RtxSeries::None, RtxSeries::of_name)
+    }
+
+    /// Whether the card is an NVIDIA RTX card, which DLSS needs: its name
+    /// says RTX, as no other maker's does.
+    pub(crate) fn rtx(&self) -> bool {
+        self.series().rtx()
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    use ravana_core::graphics::RtxSeries;
+
     use super::Pc;
 
     /// A PC with a card of `gigabytes`.
@@ -77,6 +94,26 @@ mod tests {
             Some(8)
         );
         assert_eq!(pc(0).card_gigabytes(), None);
+    }
+
+    /// An NVIDIA RTX card is told by its name, in any case, and its series
+    /// with it, the laptop's an RTX 50; other cards, and a PC whose card is
+    /// not known, are not RTX cards.
+    #[test]
+    fn rtx_cards_by_name() {
+        assert!(pc(8).rtx());
+        assert_eq!(pc(8).series(), RtxSeries::Fifty);
+        assert_eq!(Pc::default().series(), RtxSeries::None);
+        let named = |name: &str| Pc {
+            card: Some(String::from(name)),
+            ..Pc::default()
+        };
+        assert!(named("NVIDIA RTX A2000").rtx());
+        assert!(named("quadro rtx 4000").rtx());
+        assert!(!named("NVIDIA GeForce GTX 1660 SUPER").rtx());
+        assert!(!named("AMD Radeon RX 7900 XTX").rtx());
+        assert!(!named("Intel(R) Arc(TM) A770 Graphics").rtx());
+        assert!(!Pc::default().rtx());
     }
 
     /// This PC is looked up without a device, and what it finds has a

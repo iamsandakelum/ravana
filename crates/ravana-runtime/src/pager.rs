@@ -12,8 +12,8 @@
 //! mappings, which do nothing. All or none: every function's start is checked before the first
 //! is written over. The write-back of placed chunks' cache lines, which the
 //! game runs while its windows are one, as they now are, does nothing: the
-//! card reads copies. `RAVANA_STREAM_ARENA=1` turns it on; off by default
-//! until a run with it on stays up.
+//! card reads copies. On unless `RAVANA_STREAM_ARENA=0`, and only beside the
+//! card levels and the loaded textures on the card.
 
 use std::sync::OnceLock;
 
@@ -23,9 +23,9 @@ use ravana_platform::xmem::pager;
 use ravana_sys::patch::{self, detour};
 use ravana_title::hooks::ReadBackCalls;
 
-/// `RAVANA_STREAM_ARENA`: `1` puts the arena in the place of the game's
-/// streaming pager; anything else leaves the game its own.
-static ARENA: Flag = Flag::new("RAVANA_STREAM_ARENA", Rule::OnlyIfOne);
+/// `RAVANA_STREAM_ARENA`: on unless `0`, the arena in the place of the
+/// game's streaming pager; `0` leaves the game its own.
+static ARENA: Flag = Flag::new("RAVANA_STREAM_ARENA", Rule::OnUnlessZero);
 
 /// Where the replacements find the game's globals and functions, as
 /// addresses.
@@ -91,6 +91,7 @@ unsafe extern "system" fn init(window_size: u64, pool_size: u64) -> u64 {
         return 0;
     };
     pager::open(arena, bytes, pool_size);
+    ravana_graphics::memory::streamed::arena_span(arena, bytes);
     let at = u64::try_from(arena).unwrap_or(0);
     unsafe { poke(game.window_size, size) };
     unsafe { poke(game.window_b, at) };
@@ -195,7 +196,10 @@ fn read_back_pitch(bits: u32, width: u32, shift: u32) -> u32 {
 /// stride at +0xC, its bind flags at +0xE, its memory flags at +0x10, its
 /// memory at +0x18, its resource at +0x20, its attributes at +0x30 and its
 /// description from +0x38, with flags at +0x44. A texture whose memory is
-/// a token, which no processor read may meet, is said. The item's size.
+/// a token, which no processor read may meet, is said. With
+/// `RAVANA_TEXTURE_READBACKS=1` an item over a texture the card writes,
+/// once sized, reads a block of Ravana's instead, as
+/// `crate::copy_back::item_block` says. The item's size.
 ///
 /// # Safety
 ///
@@ -249,6 +253,12 @@ unsafe extern "system" fn read_back(item: *mut u8) -> u64 {
     let level_bytes = depth.wrapping_mul(height).wrapping_mul(pitch >> shift);
     unsafe { poke(item + 0x24, level_bytes) };
     unsafe { poke(item + 0x50, 0_u64) };
+    if ravana_graphics::resource::read_backs::wanted()
+        && let Some(size) =
+            unsafe { crate::copy_back::item_block(item, texture, layout, set_layout) }
+    {
+        return size;
+    }
     let mut key = [0_u8; 32];
     key[..8].copy_from_slice(&unsafe { peek::<[u8; 8]>(texture + 0x38) });
     key[6..14].copy_from_slice(&unsafe { peek::<[u8; 8]>(texture + 0x3E) });
@@ -297,14 +307,18 @@ unsafe extern "system" fn read_back(item: *mut u8) -> u64 {
 /// every function's start checked before the first is written over. The
 /// game keeps its own pager, which is logged, when the switch says so, the
 /// build is unknown, a start differs or the first replacement is refused.
+/// With the write-back in Ravana's hands too, the placements it ends make
+/// their streamed chunks final unless `RAVANA_STREAMED_FINALS=0`, so the
+/// kernel's write watch is not asked about the arena's placed memory at
+/// each submission.
 ///
 /// # Errors
 ///
 /// A message when a replacement after the first is refused, which would
 /// leave the pager half replaced.
 pub(crate) fn install(base: usize, build: Option<&str>) -> Result<(), String> {
-    if !ARENA.on() {
-        tracing::info!(target: "xmem", "the game's streaming pager stays its own (RAVANA_STREAM_ARENA=1 puts the arena in its place)");
+    if !ARENA.on() || !crate::levels::whole_set_asked() {
+        tracing::info!(target: "xmem", "the game's streaming pager stays its own (RAVANA_STREAM_ARENA, RAVANA_CARD_LEVELS or RAVANA_LOADED_ON_CARD is 0)");
         return Ok(());
     }
     let Some(hooks) = build.and_then(ravana_title::hooks::hooks) else {
@@ -372,8 +386,11 @@ pub(crate) fn install(base: usize, build: Option<&str>) -> Result<(), String> {
     }
     let site = sites.write_back;
     let hook = write_back as *const () as usize;
-    if let Err(error) = unsafe { detour::replace(base + site.offset, site.start, hook) } {
-        tracing::warn!(target: "xmem", %error, "the write-back of placed chunks could not be replaced; it writes back their cache lines");
+    match unsafe { detour::replace(base + site.offset, site.start, hook) } {
+        Ok(()) => ravana_graphics::memory::streamed::arena_placed(),
+        Err(error) => {
+            tracing::warn!(target: "xmem", %error, "the write-back of placed chunks could not be replaced; it writes back their cache lines, and no streamed chunk is final");
+        }
     }
     PLACED.store(true, std::sync::atomic::Ordering::Release);
     tracing::info!(target: "xmem", "streamed memory comes from Ravana's arena in the place of the game's streaming pager");

@@ -10,8 +10,8 @@ use ravana_sys::vm::{self, Placement};
 use super::arena::{Arena, Calls, first_fit, longest_free, slot_bits};
 use super::budget::{CATEGORIES, from_card, lower_to};
 use super::{
-    BREACHES, GAME, Locked, ResourceMap, Title, block_back, block_out, estimate, map_chunks,
-    unmap_chunks,
+    BREACHES, Count, GAME, Locked, ResourceMap, SECOND, Title, block_back, block_out, estimate,
+    map_chunks, unmap_chunks,
 };
 
 /// One test at a time: the counts are the process's.
@@ -344,8 +344,9 @@ fn level_blocks_go_out_and_come_back() {
 }
 
 /// The arena hands out no more than its capacity by its own count: a block
-/// past it is refused and a level block too, and a new small page; what
-/// goes back makes room again.
+/// past it is refused, and a new small page, while a level block past it
+/// goes out all the same, counted, as the game takes the answer as an
+/// address; what goes back makes room again.
 #[test]
 fn the_capacity_bounds_what_goes_out() {
     let _turn = TURN.lock().unwrap_or_else(PoisonError::into_inner);
@@ -355,7 +356,15 @@ fn the_capacity_bounds_what_goes_out() {
     assert!(setup.map(&mut first));
     let mut second = Map::new(&[], &[128 << 10], 0);
     assert!(!setup.map(&mut second));
-    assert_eq!(block_out(&mut setup.arena, 128 << 10), 0);
+    let past = SECOND[Count::PastCapacity as usize].load(Ordering::Relaxed);
+    let level = block_out(&mut setup.arena, 128 << 10);
+    assert_ne!(level, 0);
+    assert_eq!(setup.arena.held().0, 256 << 10);
+    assert_eq!(
+        SECOND[Count::PastCapacity as usize].load(Ordering::Relaxed),
+        past + 1
+    );
+    block_back(&mut setup.arena, level, 128 << 10);
     let mut small = Map::new(&[0x1000], &[], 0);
     assert!(setup.map(&mut small));
     let mut card_small = Map::new(&[], &[0x1000], 0);

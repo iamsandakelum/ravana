@@ -12,7 +12,7 @@ use ravana_sys::vm::{self, Placement};
 use windows::Win32::System::Diagnostics::Debug::{CONTEXT, RtlCaptureContext};
 use windows::Win32::System::Threading::GetCurrentThreadId;
 
-use crate::crash::{self, FRAMES};
+use crate::crash::{self, FRAMES, Registers};
 use crate::stubs::{self, Policy};
 use crate::{exit, stacks};
 
@@ -123,10 +123,10 @@ fn ending_other_threads_keeps_the_one_asked_for() {
 /// runtime's walk and by the system's.
 #[inline(never)]
 fn capture() -> (Vec<u64>, Vec<u64>) {
-    let mut context = CONTEXT::default();
-    unsafe { RtlCaptureContext(&raw mut context) };
+    let mut context = Registers(CONTEXT::default());
+    unsafe { RtlCaptureContext(&raw mut context.0) };
     let mut frames = [0_u64; FRAMES];
-    let count = crash::walk(context, crash::own_stack(), &mut frames);
+    let count = crash::walk(&context.0, crash::own_stack(), &mut frames);
     let system = ravana_sys::process::return_addresses(0, 16)
         .into_iter()
         .map(|address| address as u64)

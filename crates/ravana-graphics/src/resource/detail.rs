@@ -1,0 +1,595 @@
+//! The texture detail: how many levels below the game's own choice every
+//! streamed texture is asked for. The game picks a streamed texture's band
+//! of levels, one level a band and 3 its finest, from its distance against
+//! thresholds four times apart; the runtime puts a band choice of its own
+//! in the place of the game's, which takes these levels off the game's
+//! answer, at least band 0, and the game drops and loads the levels
+//! through its own jobs and sets its own views, as it does when a texture
+//! moves away or comes near: with the card levels, those jobs drop the
+//! levels on the card and read them again from the files to grow them
+//! back. Textures loaded whole keep every level.
+//!
+//! `RAVANA_TEXTURE_DETAIL`, as the settings' Textures row sets it: at
+//! `on-demand` a drop must earn its keep. One level is taken off while the
+//! card's use stands over the target the kept textures keep it under, and
+//! what it freed is the fall of the use in its first [`SETTLE_MS`]; a drop
+//! that freed less than [`EARNS`] is given back as that ends and its level
+//! is not taken again for the run, so a second level follows only a first
+//! that freed memory, while the use stands past halfway from the target to
+//! the budget, before it reaches the budget. A drop that
+//! freed memory is given back once it held [`HOLD_MS`] and the use, with
+//! what it freed, fits under the target with room to spare. Each drop, the
+//! end of its measure and each give-back is told with what the drop freed,
+//! and with the fall of what the card holds outside the free space of the
+//! blocks textures are cut from, which counts levels that leave holes in a
+//! block the card keeps. `auto`, the default, is `all` on a card with 12
+//! GB of memory of its own or more and `on-demand` below it; `all` leaves
+//! the game its own band choice.
+
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Mutex, PoisonError};
+
+use ravana_core::graphics::TextureDetail;
+use ravana_core::switches::Text;
+
+use super::tokens::Figures;
+use crate::host::Host;
+
+/// `RAVANA_TEXTURE_DETAIL`: `auto`, the default, `all` or `on-demand`.
+static DETAIL: Text = Text::new("RAVANA_TEXTURE_DETAIL");
+
+/// The most levels taken off: the bands are four and the coarsest stays.
+pub const MOST_BELOW: u32 = 2;
+
+/// How long a drop that freed memory holds before it is given back, in
+/// milliseconds.
+pub const HOLD_MS: u64 = 20_000;
+
+/// How long a drop is measured: the window after it in which the fall of
+/// the use is what it freed, and before which no second level follows.
+pub const SETTLE_MS: u64 = 10_000;
+
+/// The room under the target a drop given back must leave, with what it
+/// freed.
+pub const MARGIN: u64 = 256 << 20;
+
+/// The least a drop must free to be kept: the use moves by a hundred MiB
+/// and more between two looks anyway.
+pub const EARNS: u64 = 256 << 20;
+
+/// Levels taken off now.
+static BELOW: AtomicU32 = AtomicU32::new(0);
+
+/// Whether the band choice is the runtime's.
+static PLACED: AtomicBool = AtomicBool::new(false);
+
+/// The card's memory of its own, once read; 0 before.
+static OWN: AtomicU64 = AtomicU64::new(0);
+
+/// Where the on-demand drops stand.
+static STATE: Mutex<Drops> = Mutex::new(Drops::new());
+
+/// The on-demand drops: the levels taken off and the most that may be,
+/// when they last changed, whether the last drop's measure has ended, the
+/// card's use and what it holds outside the blocks' free space as the last
+/// drop began, the least of each seen while it was measured, and by the
+/// levels each drop took off, the fall of the use it made and the fall of
+/// what the card holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Drops {
+    /// The levels taken off.
+    pub below: u32,
+    /// The most levels that may be taken off: one less than a drop that
+    /// freed under [`EARNS`] took.
+    pub most: u32,
+    /// When the levels last changed, in milliseconds.
+    pub since: u64,
+    /// Whether the last drop's measure has ended, or no drop is measured.
+    pub settled: bool,
+    /// The use and what the card holds as the last drop began.
+    pub began: (u64, u64),
+    /// The least use and the least held seen while it was measured.
+    pub least: (u64, u64),
+    /// The fall of the use each drop made, by the levels it took off.
+    pub freed: [u64; 3],
+    /// The fall of what the card holds outside the blocks' free space each
+    /// drop made, by the levels it took off.
+    pub emptied: [u64; 3],
+}
+
+/// One look at the card: its use, the bytes lying free in the blocks
+/// textures are cut from, the target the kept textures keep it under, its
+/// budget, and when, in milliseconds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Look {
+    /// The bytes in use.
+    pub used: u64,
+    /// The bytes lying free in the blocks textures are cut from.
+    pub free: u64,
+    /// The target; 0 for none known.
+    pub target: u64,
+    /// The budget.
+    pub budget: u64,
+    /// When.
+    pub now: u64,
+}
+
+impl Look {
+    /// The use past which a second level is taken: halfway from the target
+    /// to the budget, so the second drop comes before the use reaches the
+    /// budget, not after.
+    #[must_use]
+    pub const fn second_line(&self) -> u64 {
+        self.target
+            .saturating_add(self.budget.saturating_sub(self.target) / 2)
+    }
+
+    /// What the card holds outside the free space of the blocks textures
+    /// are cut from.
+    #[must_use]
+    pub const fn held(&self) -> u64 {
+        self.used.saturating_sub(self.free)
+    }
+}
+
+/// What a look did to the drops.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Change {
+    /// Nothing that is told.
+    Same,
+    /// A level taken off.
+    Dropped,
+    /// The last drop's measure ended, the drop kept for what it freed.
+    Measured,
+    /// A level given back: the use has room for what its drop freed.
+    Back,
+    /// A level given back as its measure ended: its drop freed under
+    /// [`EARNS`], and it is not taken again for the run.
+    Futile,
+}
+
+impl Drops {
+    /// No drop.
+    pub const fn new() -> Self {
+        Self {
+            below: 0,
+            most: MOST_BELOW,
+            since: 0,
+            settled: true,
+            began: (0, 0),
+            least: (0, 0),
+            freed: [0; 3],
+            emptied: [0; 3],
+        }
+    }
+
+    /// The drops after `look`, and what changed. While a drop is measured,
+    /// the first [`SETTLE_MS`] after it, its fall is the use and what the
+    /// card holds as it began less the least of each seen since. At the
+    /// first look past that the measure ends: a drop whose use fell less
+    /// than [`EARNS`] is given back and its level barred for the run, and
+    /// one that freed more is kept. One level more is taken while the use
+    /// stands over the target with none taken off, or past
+    /// [`Look::second_line`] with one off whose measure ended at an earlier
+    /// look, up to the most not barred; one less once the last held [`HOLD_MS`] and the use, with
+    /// what that drop freed, fits [`MARGIN`] under the target. No target
+    /// known changes nothing.
+    #[must_use]
+    pub const fn after(self, look: Look) -> (Self, Change) {
+        if look.target == 0 {
+            return (self, Change::Same);
+        }
+        let held = look.held();
+        let elapsed = look.now.saturating_sub(self.since);
+        let level = slot(self.below);
+        let measuring = self.below > 0 && !self.settled;
+        let within = measuring && elapsed < SETTLE_MS;
+        let least = if within {
+            (min(self.least.0, look.used), min(self.least.1, held))
+        } else {
+            self.least
+        };
+        let mut freed = self.freed;
+        let mut emptied = self.emptied;
+        if within {
+            freed[level] = self.began.0.saturating_sub(least.0);
+            emptied[level] = self.began.1.saturating_sub(least.1);
+        }
+        let ends = measuring && !within;
+        if ends && freed[level] < EARNS {
+            let below = self.below - 1;
+            let given = Self {
+                below,
+                most: below,
+                since: look.now,
+                settled: true,
+                began: (look.used, held),
+                least: (look.used, held),
+                freed,
+                emptied,
+            };
+            return (given, Change::Futile);
+        }
+        let settled = self.settled || ends;
+        let deeper = (self.below == 0 && look.used > look.target)
+            || (self.below == 1
+                && self.settled
+                && look.used > look.second_line()
+                && freed[1] >= EARNS);
+        if deeper && self.below < self.most {
+            let taken = Self {
+                below: self.below + 1,
+                most: self.most,
+                since: look.now,
+                settled: false,
+                began: (look.used, held),
+                least: (look.used, held),
+                freed,
+                emptied,
+            };
+            return (taken, Change::Dropped);
+        }
+        let fits = look
+            .used
+            .saturating_add(freed[level])
+            .saturating_add(MARGIN)
+            <= look.target;
+        if self.below > 0 && settled && elapsed >= HOLD_MS && fits {
+            let given = Self {
+                below: self.below - 1,
+                most: self.most,
+                since: look.now,
+                settled: true,
+                began: (look.used, held),
+                least: (look.used, held),
+                freed,
+                emptied,
+            };
+            return (given, Change::Back);
+        }
+        let kept = Self {
+            settled,
+            least,
+            freed,
+            emptied,
+            ..self
+        };
+        (kept, if ends { Change::Measured } else { Change::Same })
+    }
+}
+
+impl Default for Drops {
+    /// No drop.
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// The smaller of `a` and `b`.
+const fn min(a: u64, b: u64) -> u64 {
+    if a < b { a } else { b }
+}
+
+/// The place of a drop of `below` levels among the bytes drops freed.
+const fn slot(below: u32) -> usize {
+    match below {
+        0 => 0,
+        1 => 1,
+        _ => 2,
+    }
+}
+
+/// The setting `RAVANA_TEXTURE_DETAIL` names: `auto`, the default, when it
+/// is unset or names no setting.
+pub fn setting() -> TextureDetail {
+    DETAIL
+        .get()
+        .and_then(|text| text.parse().ok())
+        .unwrap_or_default()
+}
+
+/// Whether levels come on demand with `setting` on a card of `own` bytes
+/// of memory of its own, 0 for not known yet: never with `all`, always
+/// with `on-demand`, and with `auto` on a known card under 12 GB.
+pub const fn on_demand(setting: TextureDetail, own: u64) -> bool {
+    match setting {
+        TextureDetail::Auto if own == 0 => false,
+        _ => setting.on_demand(own),
+    }
+}
+
+/// The levels below the game's choice every streamed texture is asked for
+/// now; read at every band the game chooses.
+pub fn below() -> u32 {
+    BELOW.load(Ordering::Relaxed)
+}
+
+/// The game's band choice is the runtime's: the drops reach it.
+pub fn placed() {
+    PLACED.store(true, Ordering::Relaxed);
+}
+
+/// The card's memory of its own, from `host`'s adapter, read once.
+fn own_memory(host: &Host) -> u64 {
+    let known = OWN.load(Ordering::Relaxed);
+    if known != 0 {
+        return known;
+    }
+    let own = host
+        .adapter()
+        .and_then(|adapter| unsafe { adapter.GetDesc1() }.ok())
+        .map_or(0, |description| {
+            u64::try_from(description.DedicatedVideoMemory).unwrap_or(0)
+        });
+    OWN.store(own, Ordering::Relaxed);
+    own
+}
+
+/// Takes in the room sweep's look at the card on `host` at `now`: its use,
+/// its budget and the line copies are kept under, the target the kept
+/// textures keep it under made of them, and the free space of the blocks
+/// textures are cut from at the last sweep of their pools. With the band
+/// choice the runtime's and the setting on demand for this card, the drops
+/// move as [`Drops::after`] says, each change told.
+pub fn look(host: &Host, (used, budget, line): (u64, u64, u64), now: u64) {
+    if !PLACED.load(Ordering::Relaxed) {
+        return;
+    }
+    if !on_demand(setting(), own_memory(host)) {
+        return;
+    }
+    let figures = Figures {
+        used,
+        budget,
+        line,
+        free: 0,
+        started: 0,
+        finished: 0,
+        frame: 0,
+    };
+    let seen = Look {
+        used,
+        free: super::pool::card_free(),
+        target: figures.target(),
+        budget,
+        now,
+    };
+    let mut state = STATE.lock().unwrap_or_else(PoisonError::into_inner);
+    let before = *state;
+    let (after, change) = before.after(seen);
+    *state = after;
+    drop(state);
+    if after.below != before.below {
+        BELOW.store(after.below, Ordering::Relaxed);
+    }
+    tell(change, before, after, seen);
+}
+
+/// Says `change` from `before` to `after` at `look`, with the levels then
+/// taken off and the most that may be, what the drop of the levels taken
+/// off before freed of the use and of what the card holds outside the
+/// blocks' free space, and the card's figures.
+fn tell(change: Change, before: Drops, after: Drops, look: Look) {
+    let why = match change {
+        Change::Same => return,
+        Change::Dropped if before.below == 0 => {
+            "streamed textures are asked for a level below the game's choice: the card's use stands over its target"
+        }
+        Change::Dropped => {
+            "streamed textures are asked for a second level below the game's choice: the card's use stands past halfway from its target to its budget, and the first level freed memory"
+        }
+        Change::Measured => {
+            "a drop of streamed textures' levels freed this much of the card's use; it holds while the card needs it"
+        }
+        Change::Back => {
+            "streamed textures are given a level back: the card's use has room for what its drop freed"
+        }
+        Change::Futile => {
+            "streamed textures are given a level back: its drop freed too little of the card's use to keep, and it is not taken again this run"
+        }
+    };
+    let of = slot(before.below);
+    let mib = |bytes: u64| bytes >> 20;
+    tracing::info!(target: "d3d12", below = after.below, most = after.most, freed_mib = mib(after.freed[of]), emptied_mib = mib(after.emptied[of]), used_mib = mib(look.used), held_mib = mib(look.held()), free_mib = mib(look.free), target_mib = mib(look.target), budget_mib = mib(look.budget), "{why}");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Change, Drops, HOLD_MS, Look, MARGIN, MOST_BELOW, SETTLE_MS, on_demand};
+    use ravana_core::graphics::TextureDetail;
+
+    /// A look at the card using `used` MiB with `free` MiB lying free in
+    /// its blocks at `now` ms, its target 6,400 MiB and its budget 7,100.
+    fn look(used: u64, free: u64, now: u64) -> Look {
+        Look {
+            used: used << 20,
+            free: free << 20,
+            target: 6_400 << 20,
+            budget: 7_100 << 20,
+            now,
+        }
+    }
+
+    /// The drops after each of `looks` in turn from none, with what each
+    /// look changed.
+    fn walk(looks: &[Look]) -> Vec<(Drops, Change)> {
+        let mut drops = Drops::new();
+        looks
+            .iter()
+            .map(|&look| {
+                let (after, change) = drops.after(look);
+                drops = after;
+                (after, change)
+            })
+            .collect()
+    }
+
+    /// The levels taken off after each step and what each step changed.
+    fn changes(steps: &[(Drops, Change)]) -> Vec<(u32, Change)> {
+        steps
+            .iter()
+            .map(|(drops, change)| (drops.below, *change))
+            .collect()
+    }
+
+    /// With no target known nothing moves; over the target one level goes
+    /// and is measured; past halfway to the budget a second follows only at
+    /// a look after the first's measure ended with it having freed memory,
+    /// is measured in turn, and is never followed by a third.
+    #[test]
+    fn drops_follow_the_target_and_the_budget() {
+        let none = Drops::new();
+        let blind = Look {
+            target: 0,
+            ..look(9_000, 0, 0)
+        };
+        assert_eq!(none.after(blind), (none, Change::Same));
+        assert_eq!(none.after(look(6_000, 0, 0)).0.below, 0);
+        let steps = walk(&[
+            look(6_500, 0, 1_000),
+            look(7_200, 0, 1_000 + SETTLE_MS - 1),
+            look(6_200, 0, 1_000 + SETTLE_MS - 1),
+            look(7_200, 0, 1_000 + SETTLE_MS),
+            look(7_200, 0, 1_000 + SETTLE_MS + 1),
+            look(6_800, 0, 1_000 + 2 * SETTLE_MS),
+            look(9_000, 0, 1_000 + 2 * SETTLE_MS + 1),
+            look(9_000, 0, 1_000 + 10 * SETTLE_MS),
+        ]);
+        assert_eq!(
+            changes(&steps),
+            [
+                (1, Change::Dropped),
+                (1, Change::Same),
+                (1, Change::Same),
+                (1, Change::Measured),
+                (2, Change::Dropped),
+                (2, Change::Same),
+                (2, Change::Measured),
+                (2, Change::Same),
+            ]
+        );
+        assert_eq!(steps[3].0.freed[1], 300 << 20);
+        assert_eq!(steps[6].0.freed[2], 400 << 20);
+        assert_eq!(steps[7].0.below, MOST_BELOW);
+    }
+
+    /// The second level comes before the use reaches the budget: halfway
+    /// from the target of 6,400 MiB to the budget of 7,100 is 6,750, so a
+    /// use of 6,800 takes it once the first freed memory, and one of 6,700
+    /// does not.
+    #[test]
+    fn the_second_level_comes_before_the_budget() {
+        assert_eq!(look(0, 0, 0).second_line(), 6_750 << 20);
+        let first = [
+            look(6_600, 0, 0),
+            look(6_300, 0, SETTLE_MS - 1),
+            look(6_700, 0, SETTLE_MS),
+        ];
+        let under = walk(&[first.as_slice(), &[look(6_700, 0, SETTLE_MS + 1)]].concat());
+        assert_eq!(changes(&under)[3], (1, Change::Same));
+        let past = walk(&[first.as_slice(), &[look(6_800, 0, SETTLE_MS + 1)]].concat());
+        assert_eq!(changes(&past)[3], (2, Change::Dropped));
+    }
+
+    /// A drop whose use falls less than it must is given back as its
+    /// measure ends, though the card stays over its target and its budget,
+    /// and its level is not taken again; so no second level follows a
+    /// first that freed nothing, and a second that freed nothing goes back
+    /// to the first and stays there.
+    #[test]
+    fn drops_that_free_nothing_go_back_for_good() {
+        let steps = walk(&[
+            look(6_500, 0, 0),
+            look(6_500 - 255, 0, SETTLE_MS - 1),
+            look(7_400, 0, SETTLE_MS),
+            look(7_400, 0, 2 * SETTLE_MS),
+            look(9_000, 0, 10 * SETTLE_MS),
+        ]);
+        assert_eq!(
+            changes(&steps),
+            [
+                (1, Change::Dropped),
+                (1, Change::Same),
+                (0, Change::Futile),
+                (0, Change::Same),
+                (0, Change::Same),
+            ]
+        );
+        assert_eq!((steps[2].0.most, steps[2].0.freed[1]), (0, 255 << 20));
+        let deeper = walk(&[
+            look(6_600, 0, 0),
+            look(5_000, 0, SETTLE_MS - 1),
+            look(7_200, 0, SETTLE_MS),
+            look(7_200, 0, SETTLE_MS + 1),
+            look(7_190, 0, 2 * SETTLE_MS),
+            look(7_190, 0, 2 * SETTLE_MS + 1),
+            look(9_000, 0, 5 * SETTLE_MS),
+        ]);
+        assert_eq!(
+            changes(&deeper),
+            [
+                (1, Change::Dropped),
+                (1, Change::Same),
+                (1, Change::Measured),
+                (2, Change::Dropped),
+                (2, Change::Same),
+                (1, Change::Futile),
+                (1, Change::Same),
+            ]
+        );
+        assert_eq!(
+            (deeper[5].0.most, deeper[5].0.freed[1], deeper[5].0.freed[2]),
+            (1, 1_600 << 20, 10 << 20)
+        );
+    }
+
+    /// A drop that freed memory goes back only once it held and the use
+    /// with what it freed fits under the target with room to spare; what
+    /// the card holds outside the blocks' free space is measured beside it,
+    /// so levels that leave holes in blocks show as emptied though the use
+    /// stands, and such a drop is not kept.
+    #[test]
+    fn drops_go_back_with_room_for_what_they_freed() {
+        let steps = walk(&[
+            look(6_600, 100, 0),
+            look(5_200, 1_100, SETTLE_MS - 1),
+            look(4_000, 0, SETTLE_MS),
+            look(4_000, 0, HOLD_MS - 1),
+            look(5_000, 0, HOLD_MS),
+        ]);
+        let settled = steps[2].0;
+        assert_eq!(steps[2].1, Change::Measured);
+        assert_eq!(
+            (settled.below, settled.freed[1], settled.emptied[1]),
+            (1, 1_400 << 20, 2_400 << 20)
+        );
+        assert_eq!((steps[3].0.below, steps[4].0.below), (1, 1));
+        let room = (6_400 << 20) - (1_400 << 20) - MARGIN;
+        let (back, change) = steps[4].0.after(Look {
+            used: room,
+            ..look(0, 0, HOLD_MS + 1)
+        });
+        assert_eq!(
+            (back.below, back.since, back.most, change),
+            (0, HOLD_MS + 1, MOST_BELOW, Change::Back)
+        );
+        let holes = walk(&[
+            look(6_600, 0, 0),
+            look(6_600, 900, SETTLE_MS - 1),
+            look(6_600, 900, SETTLE_MS),
+        ]);
+        assert_eq!(holes[2].1, Change::Futile);
+        assert_eq!((holes[2].0.freed[1], holes[2].0.emptied[1]), (0, 900 << 20));
+    }
+
+    /// Levels come on demand with the setting at on demand, never at all
+    /// detail, and at auto on a known card under 12 GB only.
+    #[test]
+    fn auto_follows_the_cards_own_memory() {
+        assert!(on_demand(TextureDetail::OnDemand, 0));
+        assert!(!on_demand(TextureDetail::All, 4 << 30));
+        assert!(!on_demand(TextureDetail::Auto, 0));
+        assert!(on_demand(TextureDetail::Auto, 8 << 30));
+        assert!(!on_demand(TextureDetail::Auto, 12 << 30));
+    }
+}

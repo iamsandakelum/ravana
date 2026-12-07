@@ -7,6 +7,7 @@
 
 use std::mem::ManuallyDrop;
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_COMPUTE_PIPELINE_STATE_DESC, D3D12_GPU_DESCRIPTOR_HANDLE, D3D12_RESOURCE_BARRIER,
@@ -32,17 +33,77 @@ pub const GRID: [u32; 2] = [160, 90];
 const TILE_COUNT: u64 = 64 * 36;
 
 /// The tiles' bytes, a float4 each: every tile's light, the slow mean,
-/// every tile's point, and 25 marks a tile.
-pub const TILE_BYTES: u64 = (2 * TILE_COUNT + 1 + 25 * TILE_COUNT) * 16;
+/// every tile's point, 25 marks a tile, the slow mean of the tiles that
+/// show surfaces, and every tile's normal over how far it faces the eye.
+pub const TILE_BYTES: u64 = (2 * TILE_COUNT + 1 + 25 * TILE_COUNT + 1 + TILE_COUNT) * 16;
 
 /// The grid's bytes: three float4 a point.
 pub const GRID_BYTES: u64 = 160 * 90 * 3 * 16;
 
-/// The near plane the title's depth is reversed about, in metres.
-const NEAR_PLANE: f32 = 0.1;
+/// The camera the passes read the title's depth by: the near plane its
+/// depth is reversed about, in metres, and the tangent of half its vertical
+/// field of view.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Lens {
+    /// The near plane.
+    pub near: f32,
+    /// The tangent of half the vertical field of view.
+    pub half_height: f32,
+}
 
-/// The tangent of half the title's vertical field of view.
-const HALF_HEIGHT: f32 = 0.45;
+/// The game's camera on a Series X before its upscaler names one: a near
+/// plane of 0.15 metres and a vertical field of view of 0.6606 radians.
+pub const GAME_LENS: Lens = Lens {
+    near: 0.15,
+    half_height: 0.342_86,
+};
+
+/// The camera the game's last upscale dispatch named, as [`Lens::packed`]
+/// keeps it; 0 before the first.
+static NAMED: AtomicU64 = AtomicU64::new(0);
+
+impl Lens {
+    /// The camera of a near plane `near` metres away and a vertical field
+    /// of view of `fov_y` radians; none unless the plane is a finite
+    /// distance above zero and the field of view lies between a hundredth
+    /// of a radian and a half turn.
+    pub fn named(near: f32, fov_y: f32) -> Option<Self> {
+        (near.is_finite() && near > 0.0 && fov_y > 0.01 && fov_y < std::f32::consts::PI).then(
+            || Self {
+                near,
+                half_height: (fov_y / 2.0).tan(),
+            },
+        )
+    }
+
+    /// Both numbers as one word.
+    fn packed(self) -> u64 {
+        u64::from(self.near.to_bits()) << 32 | u64::from(self.half_height.to_bits())
+    }
+
+    /// The camera `word` keeps; none for 0.
+    fn unpacked(word: u64) -> Option<Self> {
+        (word != 0).then(|| Self {
+            near: f32::from_bits(u32::try_from(word >> 32).unwrap_or(0)),
+            half_height: f32::from_bits(u32::try_from(word & 0xFFFF_FFFF).unwrap_or(0)),
+        })
+    }
+}
+
+/// Notes the camera an upscale dispatch of the game's names, its near plane
+/// `near` and its vertical field of view `fov_y` radians, for the passes
+/// after; one out of reason is passed over.
+pub fn note_lens(near: f32, fov_y: f32) {
+    if let Some(lens) = Lens::named(near, fov_y) {
+        NAMED.store(lens.packed(), Ordering::Relaxed);
+    }
+}
+
+/// The camera the passes read depth by: the one the game's last upscale
+/// dispatch named, else [`GAME_LENS`].
+pub fn lens() -> Lens {
+    Lens::unpacked(NAMED.load(Ordering::Relaxed)).unwrap_or(GAME_LENS)
+}
 
 /// How far a frame's mean moves the slow mean.
 const SETTLE_RATE: f32 = 0.04;
@@ -232,11 +293,17 @@ pub fn steps(program: Program, targets: &Targets, alone: bool) -> Vec<(Step, [u3
 }
 
 /// The thirteen root constants of passes giving `share` of the estimate or
-/// an `even` level over `targets` with `settings`: the depth's size, the
-/// share and level, the depth's near plane and field of view, the creases,
-/// the slow mean's rate, the ceiling, the haze's ceiling, whether the fill
-/// light's own light is left out, and the floor.
-pub fn constants((share, even): (f32, f32), targets: &Targets, settings: &Settings) -> Constants {
+/// an `even` level over `targets` with `settings`, the depth read by
+/// `lens`: the depth's size, the share and level, the depth's near plane
+/// and field of view, the creases, the slow mean's rate, the ceiling, the
+/// haze's ceiling, whether the fill light's own light is left out, and the
+/// floor.
+pub fn constants(
+    (share, even): (f32, f32),
+    targets: &Targets,
+    settings: &Settings,
+    lens: Lens,
+) -> Constants {
     let [strength, reach] = settings.creases;
     let own_only = if settings.own_only { 1.0_f32 } else { 0.0 };
     [
@@ -244,8 +311,8 @@ pub fn constants((share, even): (f32, f32), targets: &Targets, settings: &Settin
         targets.depth_size[1],
         share.to_bits(),
         even.to_bits(),
-        NEAR_PLANE.to_bits(),
-        HALF_HEIGHT.to_bits(),
+        lens.near.to_bits(),
+        lens.half_height.to_bits(),
         strength.to_bits(),
         reach.to_bits(),
         SETTLE_RATE.to_bits(),

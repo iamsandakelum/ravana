@@ -51,7 +51,7 @@ const STREAMLINE_FILES: [&str; 8] = [
 const FIDELITYFX_TAG: &str = "v2.4.0";
 
 /// FidelityFX files and the SHA-256 of the copies Ravana knows, or `None`
-/// where only AMD's signature vouches for the file.
+/// where only AMD's signature vouches for the file; every one is known.
 const FIDELITYFX_FILES: [(&str, Option<&str>); 3] = [
     (
         "amd_fidelityfx_loader_dx12.dll",
@@ -61,7 +61,10 @@ const FIDELITYFX_FILES: [(&str, Option<&str>); 3] = [
         "amd_fidelityfx_framegeneration_dx12.dll",
         Some("E6843252F58B0341A0D80F6A20BC0D840643EE95BC48C22CAC08745344577BB6"),
     ),
-    ("amd_fidelityfx_upscaler_dx12.dll", None),
+    (
+        "amd_fidelityfx_upscaler_dx12.dll",
+        Some("AAD4FCCCCB29084A655F9A4F9F613BD22C8C03FB4A0F8840148CC6543B4CCACE"),
+    ),
 ];
 
 /// The Direct3D 12 Agility runtime version.
@@ -75,6 +78,62 @@ const AGILITY_RUNTIME: &str = "D3D12Core.dll";
 
 /// SHA-256 of `D3D12Core.dll` from that package.
 const AGILITY_CORE: &str = "8A23D826B25B4329522FF451CB52B7F2B34D7F2913CFEB878371CE8BD765FE2D";
+
+/// The D3D12 SDK version the Agility runtime is: the middle number of its
+/// release, which its core's `D3D12SDKVersion` export gives.
+const AGILITY_SDK: u32 = 614;
+
+/// The export of a D3D12 core runtime that says which SDK version it is.
+const SDK_VERSION: &str = "D3D12SDKVersion";
+
+/// The D3D12 SDK version of the core runtime at `path`, as its
+/// [`SDK_VERSION`] export gives it; none when the file cannot be read or has
+/// no such export.
+pub(crate) fn sdk_version(path: &Path) -> Option<u32> {
+    let data = std::fs::read(path).ok()?;
+    let image = ravana_pe::Image::parse(&data).ok()?;
+    let rva = image.exports().ok()?.into_iter().find_map(|export| {
+        match (export.name.as_deref(), export.target) {
+            (Some(SDK_VERSION), ravana_pe::ExportTarget::Rva(rva)) => Some(rva),
+            _ => None,
+        }
+    })?;
+    let bytes = image.bytes_at(rva)?.get(..4)?;
+    Some(u32::from_le_bytes(bytes.try_into().ok()?))
+}
+
+/// The D3D12 SDK version of this Windows' own core runtime, in its system
+/// folder; none where it cannot be read.
+pub(crate) fn windows_d3d12() -> Option<u32> {
+    let system = PathBuf::from(std::env::var_os("SystemRoot")?);
+    sdk_version(&system.join("System32").join(AGILITY_RUNTIME))
+}
+
+/// How this Windows' own D3D12, of SDK version `windows`, stands against the
+/// Agility runtime's: newer, as new, or older or unknown, when the Agility
+/// runtime would be used.
+pub(crate) fn windows_against_agility(windows: Option<u32>) -> Option<std::cmp::Ordering> {
+    windows
+        .map(|version| version.cmp(&AGILITY_SDK))
+        .filter(|order| order.is_ge())
+}
+
+/// The Nsight Aftermath SDK release whose library `ravana get aftermath`
+/// fetches.
+const AFTERMATH_RELEASE: &str = "2026.3.0";
+
+/// That release's Windows archive.
+const AFTERMATH_ARCHIVE: &str = "NVIDIA_Nsight_Aftermath_SDK_2026.3.0.26197-windows_x64.zip";
+
+/// SHA-256 of that archive.
+const AFTERMATH_PACKAGE: &str = "E38136A60110199559B7365D3EA4EC0CB5588DC2B0F593877D864E0299659A3F";
+
+/// NVIDIA's library `RAVANA_AFTERMATH` loads, from the archive's
+/// `lib\x64`.
+pub(crate) const AFTERMATH_LIBRARY: &str = "GFSDK_Aftermath_Lib.x64.dll";
+
+/// SHA-256 of that library.
+const AFTERMATH_CORE: &str = "E119D214ECBC8ABBBE9F3DC4990A77B999E4FD268071E0A1145C25E487CC0DD7";
 
 /// What the BCPack tables are, on the right of their sheet's title.
 const TABLES: &str = "BCPack decoder tables";
@@ -288,17 +347,17 @@ pub(crate) fn run(
         file.is_none() || what == Download::Bcpack,
         "only bcpack is imported from a file"
     );
-    let extra = match what {
+    let (source, work) = match what {
         Download::Bcpack => return bcpack(config, file, plain, alone),
-        Download::Dlss => Extra::Dlss,
-        Download::Fsr => Extra::Fsr,
-        Download::D3d12 => Extra::D3d12,
+        Download::Dlss => (Extra::Dlss.source(), Extra::Dlss.work()),
+        Download::Fsr => (Extra::Fsr.source(), Extra::Fsr.work()),
+        Download::D3d12 => (Extra::D3d12.source(), Extra::D3d12.work()),
+        Download::Aftermath => (aftermath_source(), aftermath as Fetch),
     };
-    let source = extra.source();
     let target = folder(config, &source.folder)?;
     let surface = terminal::live(plain);
     let mut panel = Panel::start(&source, &target, surface, alone);
-    let outcome = extra.work()(&mut panel, &target);
+    let outcome = work(&mut panel, &target);
     let lines = panel.end(outcome)?;
     terminal::result(&lines, &surface, plain)?;
     Ok(())
@@ -820,7 +879,7 @@ fn streamline(panel: &mut Panel, target: &Path) -> Result<()> {
 fn fidelityfx_source() -> Source {
     Source {
         words: "get fsr",
-        context: String::from("AMD FSR 3.1"),
+        context: String::from("AMD FSR 3.1 and 4"),
         from: vec![
             plain(Extra::Fsr.origin()),
             dot(),
@@ -915,27 +974,115 @@ fn agility(panel: &mut Panel, target: &Path) -> Result<()> {
         bail!("the package is not the one Ravana knows");
     }
     panel.show(0, checked(&name, size, Check::Hashed));
-    let (offset, span) = zip::directory_span(&package[package.len().saturating_sub(65_536)..])
-        .or_else(|_| zip::directory_span(&package))?;
-    let start = usize::try_from(offset)?;
-    let directory = package
-        .get(start..start + usize::try_from(span)?)
-        .context("the package directory is cut short")?;
-    let entries = zip::entries(directory)?;
-    let take = |name: &str| -> Result<Vec<u8>> {
-        let entry = entries
-            .iter()
-            .find(|entry| entry.name == name)
-            .with_context(|| format!("the package holds no {name}"))?;
-        let header = usize::try_from(entry.header)?;
-        zip::unpack(entry, package.get(header..).context("a damaged package")?)
-    };
-    let core = take(&format!("build/native/bin/x64/{AGILITY_RUNTIME}"))?;
+    let entries = listing(&package)?;
+    let core = take(
+        &package,
+        &entries,
+        &format!("build/native/bin/x64/{AGILITY_RUNTIME}"),
+    )?;
     panel.keep(1, &target.join(AGILITY_RUNTIME), &core, Some(AGILITY_CORE))?;
-    if let Ok(licence) = take("LICENSE.txt") {
+    if let Ok(licence) = take(&package, &entries, "LICENSE.txt") {
         panel.save(&target.join("microsoft-d3d12-license.txt"), &licence)?;
     }
     Ok(())
+}
+
+/// NVIDIA's Nsight Aftermath library, as its panel words it.
+fn aftermath_source() -> Source {
+    Source {
+        words: "get aftermath",
+        context: format!("NVIDIA Nsight Aftermath {AFTERMATH_RELEASE}"),
+        from: vec![
+            plain("NVIDIA's developer site"),
+            dot(),
+            plain(format!("Nsight Aftermath SDK {AFTERMATH_RELEASE}")),
+        ],
+        checks: "known SHA-256 hashes and NVIDIA's signature",
+        needed: Some("only for the card driver's crash dumps, RAVANA_AFTERMATH, on an NVIDIA card"),
+        folder: format!("nvidia-aftermath-{AFTERMATH_RELEASE}"),
+        files: vec![
+            String::from(AFTERMATH_ARCHIVE),
+            String::from(AFTERMATH_LIBRARY),
+        ],
+        maker: NVIDIA,
+        licence: "NVIDIA's licence is saved beside it",
+    }
+}
+
+/// NVIDIA's Nsight Aftermath library, for the card driver's crash dumps
+/// `RAVANA_AFTERMATH` asks for: the SDK's Windows archive fetched from
+/// NVIDIA, which serves it without a login, and checked, and its library
+/// and licence kept in `target`, counted on `panel`.
+///
+/// # Errors
+///
+/// Returns an error when the archive or the library fails its checks.
+fn aftermath(panel: &mut Panel, target: &Path) -> Result<()> {
+    let url = format!(
+        "https://developer.nvidia.com/downloads/assets/tools/secure/nsight-aftermath-sdk/{}/windows_x64/{AFTERMATH_ARCHIVE}",
+        AFTERMATH_RELEASE.replace('.', "_")
+    );
+    let response = panel.fetch(&url, None, Some((0, AFTERMATH_ARCHIVE, None)))?;
+    if response.status != 200 {
+        panel.show(
+            0,
+            answered(AFTERMATH_ARCHIVE, "NVIDIA's site", response.status),
+        );
+        bail!("NVIDIA's site answered {}", response.status);
+    }
+    let package = response.body;
+    let size = u64::try_from(package.len())?;
+    if sha256(&package) != AFTERMATH_PACKAGE {
+        panel.show(
+            0,
+            refused(AFTERMATH_ARCHIVE, size, "not the archive Ravana knows"),
+        );
+        bail!("the archive is not the one Ravana knows");
+    }
+    panel.show(0, checked(AFTERMATH_ARCHIVE, size, Check::Hashed));
+    let entries = listing(&package)?;
+    let library = take(&package, &entries, &format!("lib/x64/{AFTERMATH_LIBRARY}"))?;
+    panel.keep(
+        1,
+        &target.join(AFTERMATH_LIBRARY),
+        &library,
+        Some(AFTERMATH_CORE),
+    )?;
+    if let Ok(licence) = take(&package, &entries, "LICENSE") {
+        panel.save(&target.join("nvidia-aftermath-license.txt"), &licence)?;
+    }
+    Ok(())
+}
+
+/// The entries of the archive `package`, held whole.
+///
+/// # Errors
+///
+/// Returns an error when its directory cannot be found or read.
+fn listing(package: &[u8]) -> Result<Vec<zip::Entry>> {
+    let (offset, span) = zip::directory_span(&package[package.len().saturating_sub(65_536)..])
+        .or_else(|_| zip::directory_span(package))?;
+    let start = usize::try_from(offset)?;
+    let directory = package
+        .get(start..start + usize::try_from(span)?)
+        .context("the archive's directory is cut short")?;
+    zip::entries(directory)
+}
+
+/// The file `name` of the archive `package`, held whole, among its
+/// `entries`, unpacked.
+///
+/// # Errors
+///
+/// Returns an error when the archive holds no such file or it cannot be
+/// unpacked.
+fn take(package: &[u8], entries: &[zip::Entry], name: &str) -> Result<Vec<u8>> {
+    let entry = entries
+        .iter()
+        .find(|entry| entry.name == name)
+        .with_context(|| format!("the archive holds no {name}"))?;
+    let header = usize::try_from(entry.header)?;
+    zip::unpack(entry, package.get(header..).context("a damaged archive")?)
 }
 
 /// Imports Microsoft's BCPack decoder tables from `file` into the data
@@ -973,14 +1120,9 @@ fn bcpack(config: &Config, file: Option<&Path>, plain: bool, alone: bool) -> Res
         }
         return Err(error);
     }
-    let folder = config.data_dir();
-    config.create_dir(&folder)?;
-    let target = folder.join(TABLES_FILE);
-    let partial = target.with_extension("part");
-    std::fs::write(&partial, &bytes).with_context(|| format!("writing {}", partial.display()))?;
-    std::fs::rename(&partial, &target).with_context(|| format!("keeping {}", target.display()))?;
+    crate::tables::keep(config, &bytes)?;
     terminal::print(
-        &imported(&shown_path(file), &shown_path(&folder), size),
+        &imported(&shown_path(file), &shown_path(&config.data_dir()), size),
         Stream::Output,
         plain,
     )?;
@@ -1095,7 +1237,7 @@ fn keep(path: &Path, bytes: &[u8], pinned: Option<&str>, maker: Maker) -> Result
 }
 
 /// The upper-case hex SHA-256 of `bytes`.
-fn sha256(bytes: &[u8]) -> String {
+pub(crate) fn sha256(bytes: &[u8]) -> String {
     Sha256::digest(bytes)
         .iter()
         .fold(String::with_capacity(64), |mut text, byte| {
@@ -1121,9 +1263,11 @@ pub(crate) mod tests {
     use ravana_formats::bcpack::TABLES_BYTES;
 
     use super::{
-        AMD, Check, Extra, KEY, MICROSOFT, NVIDIA, Source, agility_source, answered, busy, checked,
-        extras, fidelityfx_source, finished, footer, header, imported, kept, kept_words, missing,
-        refusal, refused, sha256, stalled, stopped, streamline_source, waiting,
+        AGILITY_SDK, AGILITY_VERSION, AMD, Check, Extra, KEY, MICROSOFT, NVIDIA, Source,
+        aftermath_source, agility_source, answered, busy, checked, extras, fidelityfx_source,
+        finished, footer, header, imported, kept, kept_words, missing, refusal, refused,
+        sdk_version, sha256, stalled, stopped, streamline_source, waiting, windows_against_agility,
+        windows_d3d12,
     };
     use crate::guard::WIDEST;
 
@@ -1161,10 +1305,10 @@ pub(crate) mod tests {
     }
 
     /// A download reads as here once every file it needs is in its folder
-    /// under the extras: all eight of Streamline's, the two FidelityFX files
-    /// whose hashes Ravana knows, without the upscaler the release may
-    /// lack, and the Agility runtime without its package; one file gone
-    /// and it is not. Each names its release and about what it fetches.
+    /// under the extras: all eight of Streamline's, the three FidelityFX
+    /// files, whose hashes Ravana knows, and the Agility runtime without
+    /// its package; one file gone and it is not. Each names its release and
+    /// about what it fetches.
     #[test]
     fn reads_what_is_here() {
         let home = tempfile::tempdir().unwrap();
@@ -1174,7 +1318,7 @@ pub(crate) mod tests {
         assert_eq!(kept(&config), [Extra::Fsr]);
         let fsr = extras(&config).join("amd-fidelityfx-v2.4.0");
         assert!(fsr.join("amd_fidelityfx_loader_dx12.dll").is_file());
-        assert!(!fsr.join("amd_fidelityfx_upscaler_dx12.dll").exists());
+        assert!(fsr.join("amd_fidelityfx_upscaler_dx12.dll").is_file());
         place(&config, Extra::D3d12).unwrap();
         place(&config, Extra::Dlss).unwrap();
         assert_eq!(kept(&config), Extra::ALL);
@@ -1224,7 +1368,7 @@ pub(crate) mod tests {
     /// The frame `ravana get dlss` leaves, as the mockup draws it: 80 columns
     /// wide, without colour, in the square set.
     const DLSS: &str = r"┌──────────────────────────────────────────────────────────────────────────────┐
-│ RAVANA 1.0.0 · get dlss                       NVIDIA DLSS through Streamline │
+│ RAVANA 0.2.0-beta1 · get dlss                 NVIDIA DLSS through Streamline │
 ├──────────────────────────────────────────────────────────────────────────────┤
 │ from      NVIDIA's GitHub · Streamline v2.14.16                              │
 │ into      %LOCALAPPDATA%\Ravana\data\redist\nvidia-streamline-v2.14.16       │
@@ -1248,26 +1392,26 @@ pub(crate) mod tests {
 
     /// The frame `ravana get fsr` leaves, as the mockup draws it.
     const FSR: &str = r"┌──────────────────────────────────────────────────────────────────────────────┐
-│ RAVANA 1.0.0 · get fsr                                           AMD FSR 3.1 │
+│ RAVANA 0.2.0-beta1 · get fsr                               AMD FSR 3.1 and 4 │
 ├──────────────────────────────────────────────────────────────────────────────┤
 │ from      AMD's GitHub · AMD FSR SDK v2.4.0                                  │
 │ into      %LOCALAPPDATA%\Ravana\data\redist\amd-fidelityfx-v2.4.0            │
 │ checks    known SHA-256 hashes and AMD's signature                           │
 ├──────────────────────────────────────────────────────────────────────────────┤
-│ √ download    ══════════════════════ 6.6 MiB in 4.1 s                        │
+│ √ download    ══════════════════════ 83.3 MiB in 9.4 s                       │
 ├──────────────────────────────────────────────────────────────────────────────┤
-│ √ amd_fidelityfx_loader_dx12.dll                     1.2 MiB · signed by AMD │
-│ √ amd_fidelityfx_framegeneration_dx12.dll            5.4 MiB · signed by AMD │
-│ » amd_fidelityfx_upscaler_dx12.dll                       not in this release │
+│ √ amd_fidelityfx_loader_dx12.dll                    38.3 KiB · signed by AMD │
+│ √ amd_fidelityfx_framegeneration_dx12.dll           28.3 MiB · signed by AMD │
+│ √ amd_fidelityfx_upscaler_dx12.dll                  55.0 MiB · signed by AMD │
 ├──────────────────────────────────────────────────────────────────────────────┤
-│ 2 files kept · 1 not in this release      AMD's licence is saved beside them │
+│ 3 files kept · 9.4 s                      AMD's licence is saved beside them │
 ├──────────────────────────────────────────────────────────────────────────────┤
 │ Released under GPL-3.0 license                      Made with ♥ in Sri Lanka │
 └──────────────────────────────────────────────────────────────────────────────┘";
 
     /// The frame `ravana get d3d12` leaves, as the mockup draws it.
     const D3D12: &str = r"┌──────────────────────────────────────────────────────────────────────────────┐
-│ RAVANA 1.0.0 · get d3d12                         Direct3D 12 Agility 1.614.1 │
+│ RAVANA 0.2.0-beta1 · get d3d12                   Direct3D 12 Agility 1.614.1 │
 ├──────────────────────────────────────────────────────────────────────────────┤
 │ from      nuget.org · Microsoft.Direct3D.D3D12 1.614.1                       │
 │ into      %LOCALAPPDATA%\Ravana\data\redist\d3d12-agility-1.614.1            │
@@ -1285,10 +1429,31 @@ pub(crate) mod tests {
 │ Released under GPL-3.0 license                      Made with ♥ in Sri Lanka │
 └──────────────────────────────────────────────────────────────────────────────┘";
 
+    /// The frame `ravana get aftermath` leaves, as the mockup draws it.
+    const AFTERMATH: &str = r"┌──────────────────────────────────────────────────────────────────────────────┐
+│ RAVANA 0.2.0-beta1 · get aftermath          NVIDIA Nsight Aftermath 2026.3.0 │
+├──────────────────────────────────────────────────────────────────────────────┤
+│ from      NVIDIA's developer site · Nsight Aftermath SDK 2026.3.0            │
+│ into      %LOCALAPPDATA%\Ravana\data\redist\nvidia-aftermath-2026.3.0        │
+│ checks    known SHA-256 hashes and NVIDIA's signature                        │
+│ needed    only for the card driver's crash dumps, RAVANA_AFTERMATH, on an    │
+│           NVIDIA card                                                        │
+├──────────────────────────────────────────────────────────────────────────────┤
+│ √ download    ══════════════════════ 4.8 MiB in 2.6 s                        │
+├──────────────────────────────────────────────────────────────────────────────┤
+│ √ NVIDIA_Nsight_Aftermath_SDK_2026.3.0.26197-windows_x64.zip                 │
+│                                                      4.8 MiB · known SHA-256 │
+│ √ GFSDK_Aftermath_Lib.x64.dll                     8.8 MiB · signed by NVIDIA │
+├──────────────────────────────────────────────────────────────────────────────┤
+│ 1 file kept · 2.6 s                      NVIDIA's licence is saved beside it │
+├──────────────────────────────────────────────────────────────────────────────┤
+│ Released under GPL-3.0 license                      Made with ♥ in Sri Lanka │
+└──────────────────────────────────────────────────────────────────────────────┘";
+
     /// The sheet of a file that is not the BCPack tables, as the mockup
     /// draws it.
     const REFUSED: &str = r"┌──────────────────────────────────────────────────────────────────────────────┐
-│ RAVANA 1.0.0 · get bcpack                              BCPack decoder tables │
+│ RAVANA 0.2.0-beta1 · get bcpack                        BCPack decoder tables │
 ├──────────────────────────────────────────────────────────────────────────────┤
 │ from      D:\Files\x.bin                                                     │
 │ checks    its known SHA-256 hash                                             │
@@ -1536,9 +1701,9 @@ pub(crate) mod tests {
         );
     }
 
-    /// The frames dlss, fsr and d3d12 leave are drawn as their mockups
-    /// have them, every line as wide as the frame at every width; the
-    /// README's dlss sample waits for one real download's sizes.
+    /// The frames dlss, fsr, d3d12 and aftermath leave are drawn as their
+    /// mockups have them, every line as wide as the frame at every width;
+    /// the README's dlss sample waits for one real download's sizes.
     #[test]
     fn draws_downloads() {
         let into = |name: &str| format!(r"%LOCALAPPDATA%\Ravana\data\redist\{name}");
@@ -1567,13 +1732,13 @@ pub(crate) mod tests {
         let fsr = frame(
             &fidelityfx,
             &into(&fidelityfx.folder),
-            "6.6 MiB in 4.1 s",
+            "83.3 MiB in 9.4 s",
             vec![
-                amd(&fidelityfx.files[0], mib(12)),
-                amd(&fidelityfx.files[1], mib(54)),
-                missing(&fidelityfx.files[2]),
+                amd(&fidelityfx.files[0], kib(383)),
+                amd(&fidelityfx.files[1], mib(283)),
+                amd(&fidelityfx.files[2], mib(550)),
             ],
-            footer(2, 1, Duration::from_millis(4_100)),
+            footer(3, 0, Duration::from_millis(9_400)),
         );
         assert_eq!(square(&fsr), FSR);
         let agility = agility_source();
@@ -1590,8 +1755,20 @@ pub(crate) mod tests {
         assert_eq!(square(&d3d12), D3D12);
         assert_eq!(
             d3d12.lines()[0],
-            "RAVANA 1.0.0 · get d3d12 · Direct3D 12 Agility 1.614.1"
+            "RAVANA 0.2.0-beta1 · get d3d12 · Direct3D 12 Agility 1.614.1"
         );
+        let crash_dumps = aftermath_source();
+        let aftermath = frame(
+            &crash_dumps,
+            &into(&crash_dumps.folder),
+            "4.8 MiB in 2.6 s",
+            vec![
+                checked(&crash_dumps.files[0], mib(48), Check::Hashed),
+                checked(&crash_dumps.files[1], mib(88), Check::Signed(NVIDIA)),
+            ],
+            footer(1, 0, Duration::from_millis(2_600)),
+        );
+        assert_eq!(square(&aftermath), AFTERMATH);
     }
 
     /// The BCPack tables imported and a file refused, for the guard over
@@ -1605,5 +1782,27 @@ pub(crate) mod tests {
             ),
             refusal(r"D:\Files\x.bin", "x.bin", 4_096, true),
         ]
+    }
+
+    /// The D3D12 SDK version a core runtime is reads from its export: this
+    /// Windows' own gives one, a file that is not an image none; the Agility
+    /// runtime adds nothing where Windows' own is as new or newer, and its
+    /// SDK version is its release's middle number.
+    #[test]
+    fn reads_the_d3d12_sdk_version() {
+        use std::cmp::Ordering;
+        let folder = tempfile::tempdir().unwrap();
+        let other = folder.path().join("D3D12Core.dll");
+        std::fs::write(&other, b"not an image").unwrap();
+        assert_eq!(sdk_version(&other), None);
+        assert!(windows_d3d12().is_some_and(|version| version >= 600));
+        assert_eq!(windows_against_agility(Some(616)), Some(Ordering::Greater));
+        assert_eq!(windows_against_agility(Some(614)), Some(Ordering::Equal));
+        assert_eq!(windows_against_agility(Some(613)), None);
+        assert_eq!(windows_against_agility(None), None);
+        assert_eq!(
+            AGILITY_VERSION.split('.').nth(1),
+            Some(AGILITY_SDK.to_string().as_str())
+        );
     }
 }

@@ -8,7 +8,9 @@
 
 use ravana_core::choices::{self, Setting};
 use ravana_core::display::{DisplayMode, Vrr};
-use ravana_core::graphics::{DARK_AREAS_UNSET, DlssMode, FrameKind, Upscaling, VramLimit};
+use ravana_core::graphics::{
+    DARK_AREAS_UNSET, DlssMode, DlssModel, FrameKind, FsrMode, RayTracing, Upscaling, VramLimit,
+};
 use ravana_core::panel::Tone;
 use ravana_core::{Console, Output};
 
@@ -25,6 +27,8 @@ pub(crate) enum Topic {
     Pipelines,
     /// The picture's size and how it is brought to the output.
     Picture,
+    /// The sharpening of DLSS's picture.
+    Sharpening,
     /// Where the picture is shown.
     Display,
     /// How often frames come and how the display shows them.
@@ -37,6 +41,8 @@ pub(crate) enum Topic {
     Frames,
     /// The card's memory Ravana plans for.
     CardMemory,
+    /// How the game's traced light is made.
+    Rays,
     /// The light shaded places get.
     DarkAreas,
     /// How the game is closed.
@@ -51,8 +57,12 @@ impl Topic {
             return None;
         };
         match setting {
-            Setting::Preset | Setting::Upscaling | Setting::Output => Some(Self::Picture),
+            Setting::Preset | Setting::Upscaling | Setting::DlssModel | Setting::Output => {
+                Some(Self::Picture)
+            }
+            Setting::Sharpening => Some(Self::Sharpening),
             Setting::FrameGeneration => Some(Self::Frames),
+            Setting::RayTracing => Some(Self::Rays),
             Setting::FrameRate => Some(Self::Pace),
             Setting::Display => Some(Self::Display),
             Setting::CardMemory => Some(Self::CardMemory),
@@ -107,12 +117,32 @@ pub(crate) struct Plan {
 }
 
 /// What Enter does on the settings page: fetching the download chosen when
-/// its files are not here, after which Enter starts the game; else
+/// its files are not here, or looking for the BCPack tables when their row
+/// is chosen and they are not, after which Enter starts the game; else
 /// starting the game.
 pub(crate) fn settings(screen: &Screen) -> Vec<Plan> {
+    if screen.imports() {
+        return vec![import(), start(screen, true)];
+    }
     match screen.fetches() {
         Some(extra) => vec![fetch(extra), start(screen, true)],
         None => vec![start(screen, false)],
+    }
+}
+
+/// What looking for the BCPack tables does: where it looks and for what,
+/// the check, where they are kept, and coming back here.
+fn import() -> Plan {
+    Plan {
+        then: false,
+        does: String::from("imports the BCPack tables"),
+        steps: vec![
+            Step::plain("looks beside ravana.exe, in Downloads and on the Desktop"),
+            Step::plain("for bcpack-tables.bin, or a file with bcpack in its name"),
+            Step::plain("checked by its SHA-256"),
+            Step::plain("kept in Ravana's data folder"),
+            Step::plain("then back here saying where it was, or where to put it"),
+        ],
     }
 }
 
@@ -139,23 +169,22 @@ fn fetch(extra: Extra) -> Plan {
 }
 
 /// What starting the game with `screen`'s settings does, after another
-/// plan when `then`: the saves backed up, the pipelines, the picture, the
-/// display, the pace, the memory, this window, then frame generation, the
-/// card's memory, the light of dark areas and how the game is closed.
+/// plan when `then`: the BCPack tables looked for while they are not here,
+/// the saves backed up, the pipelines, the picture and
+/// its sharpening, the display, the pace, the memory, this window, then
+/// frame generation, the card's memory, ray tracing, the light of dark
+/// areas and how the game is closed.
 pub(crate) fn start(screen: &Screen, then: bool) -> Plan {
     let config = &screen.config;
-    let pipelines = if config.warm {
-        "the pipelines are built before play"
-    } else {
-        "the pipelines are built during play"
-    };
-    Plan {
-        then,
-        does: String::from("starts the game"),
-        steps: vec![
+    let tables = (!screen.tables)
+        .then(|| Step::plain("the BCPack tables are looked for first: no start without them"));
+    let steps = tables
+        .into_iter()
+        .chain([
             saves(screen),
-            Step::of(Topic::Pipelines, pipelines),
+            Step::of(Topic::Pipelines, pipelines(screen)),
             Step::of(Topic::Picture, picture(screen)),
+            Step::of(Topic::Sharpening, sharpening(screen)),
             Step::of(Topic::Display, display(screen)),
             Step::of(Topic::Pace, pace(screen)),
             Step::of(
@@ -169,12 +198,18 @@ pub(crate) fn start(screen: &Screen, then: bool) -> Plan {
             Step::of(Topic::Window, "this window becomes the game's panel"),
             Step::of(Topic::Frames, frames(screen)),
             Step::of(Topic::CardMemory, card_memory(screen)),
+            Step::of(Topic::Rays, rays(screen)),
             Step::of(Topic::DarkAreas, dark_areas(screen)),
             Step::of(
                 Topic::Closing,
                 "Ctrl+C in the panel closes the game and saves",
             ),
-        ],
+        ])
+        .collect();
+    Plan {
+        then,
+        does: String::from("starts the game"),
+        steps,
     }
 }
 
@@ -219,27 +254,76 @@ fn output_size(screen: &Screen) -> (u32, u32) {
 }
 
 /// The picture's step: which upscaler makes the output, and from what
-/// size; the game's own where DLSS's files are not here or AMD FSR is
-/// asked for, as a start then runs it.
+/// size, the upscaling set or Ravana's choice for the card and DLSS's
+/// files, DLSS naming the model it runs with unless it is DLSS's own; the
+/// game's own where the files of the DLSS or AMD FSR mode set are not
+/// here, as a start then runs it, until D gets DLSS's files where an RTX
+/// card would use them.
 fn picture(screen: &Screen) -> String {
     let config = &screen.config;
     let output = output_size(screen);
     let size = format!("{}x{}", output.0, output.1);
-    let upscaling = config.graphics.upscaling;
+    let dlss = screen.kept.contains(&Extra::Dlss);
+    let fsr = screen.kept.contains(&Extra::Fsr);
+    let rtx = screen.pc.rtx();
+    let upscaling = config
+        .graphics
+        .upscaling_runs(screen.pc.series(), dlss, screen.pc.card_memory);
+    let model = match config.graphics.model_runs(screen.pc.series()) {
+        DlssModel::Default => String::new(),
+        model => format!(" with model {}", model.name()),
+    };
+    let wants = rtx
+        && !dlss
+        && !matches!(
+            config.graphics.upscaling,
+            Some(Upscaling::Game | Upscaling::Fsr(_))
+        );
     match upscaling {
+        Upscaling::Game | Upscaling::Dlss(_) if wants => {
+            format!("the game's own upscaler makes {size} until D gets DLSS")
+        }
         Upscaling::Game => format!("the game's own upscaler makes {size}"),
-        Upscaling::Fsr(_) => format!("the game's own upscaler makes {size}, not AMD FSR"),
-        Upscaling::Dlss(_) if !screen.kept.contains(&Extra::Dlss) => {
+        Upscaling::Fsr(_) if !fsr => format!("the game's own upscaler makes {size}, not FSR"),
+        Upscaling::Fsr(_) if config.console == Console::SeriesS => {
+            String::from("FSR works at the Series S's own sizes")
+        }
+        Upscaling::Fsr(FsrMode::Native) => format!("FSR smooths all of {size}"),
+        Upscaling::Fsr(_) => match upscaling.render_size(output) {
+            Some((width, height)) => format!("FSR rebuilds {width}x{height} to {size}"),
+            None => format!("FSR rebuilds the picture to {size}"),
+        },
+        Upscaling::Dlss(_) if !dlss => {
             format!("the game's own upscaler makes {size}, not DLSS")
         }
         Upscaling::Dlss(_) if config.console == Console::SeriesS => {
             String::from("DLSS works at the Series S's own sizes")
         }
-        Upscaling::Dlss(DlssMode::Dlaa) => format!("DLAA smooths all of {size}"),
+        Upscaling::Dlss(DlssMode::Dlaa) => format!("DLAA smooths all of {size}{model}"),
         Upscaling::Dlss(_) => match upscaling.render_size(output) {
-            Some((width, height)) => format!("DLSS rebuilds {width}x{height} to {size}"),
-            None => format!("DLSS rebuilds the picture to {size}"),
+            Some((width, height)) => format!("DLSS rebuilds {width}x{height} to {size}{model}"),
+            None => format!("DLSS rebuilds the picture to {size}{model}"),
         },
+    }
+}
+
+/// The sharpening's step: where DLSS makes the picture, NVIDIA's NIS
+/// sharpening it at the strength set, or not at all, as Ravana's choice and
+/// off leave it; none without DLSS, whose picture it sharpens.
+fn sharpening(screen: &Screen) -> String {
+    let graphics = &screen.config.graphics;
+    let dlss = screen.kept.contains(&Extra::Dlss);
+    let series = screen.pc.series();
+    let upscaling = graphics.upscaling_runs(series, dlss, screen.pc.card_memory);
+    if !dlss || !matches!(upscaling, Upscaling::Dlss(_)) {
+        return String::from("no sharpening without DLSS");
+    }
+    match graphics.sharpening_runs() {
+        strength if strength > 0.0 => format!(
+            "NIS sharpens DLSS's picture at {}",
+            choices::strength_words(strength)
+        ),
+        _ => String::from("DLSS's picture is not sharpened"),
     }
 }
 
@@ -291,21 +375,56 @@ fn pace(screen: &Screen) -> String {
     }
 }
 
-/// Frame generation's step: none, DLSS's frames for each drawn, or none
-/// where DLSS's files are not here or this build does not make the
-/// frames asked for.
+/// Frame generation's step: none, DLSS's frames for each drawn, held to
+/// what the card makes, two where DLSS's own choice of them is not in this
+/// build yet; AMD FSR's two, [`fsr_frames`]; or none where the card makes
+/// none of DLSS's or DLSS's files are not here.
 fn frames(screen: &Screen) -> String {
     let asked = screen.config.graphics.frame_generation;
-    match asked.kind() {
-        None => String::from("no frames generated between the game's"),
-        Some(FrameKind::Fsr) => String::from("no frames generated: AMD FSR is not in yet"),
-        Some(FrameKind::Dlss) if !screen.kept.contains(&Extra::Dlss) => {
+    let runs = screen.config.graphics.frames_runs(screen.pc.series());
+    match (asked.kind(), runs.kind()) {
+        (None, _) => String::from("no frames generated between the game's"),
+        (Some(FrameKind::Fsr), _) => fsr_frames(screen),
+        (Some(FrameKind::Dlss), None) => {
+            String::from("no frames generated: they need an RTX 40 or 50 card")
+        }
+        _ if !screen.kept.contains(&Extra::Dlss) => {
             String::from("no frames generated without DLSS's files")
         }
-        Some(FrameKind::Dlss) if asked.dynamic() => {
-            String::from("no frames generated: not in this build yet")
+        _ if runs.dynamic() => {
+            String::from("DLSS shows 2 frames for each drawn: its own choice is not in yet")
         }
-        Some(FrameKind::Dlss) => format!("DLSS shows {} frames for each drawn", asked.count()),
+        _ if runs != asked => format!(
+            "DLSS shows {} frames for each drawn, the most this card makes",
+            runs.count()
+        ),
+        _ => format!("DLSS shows {} frames for each drawn", runs.count()),
+    }
+}
+
+/// AMD FSR's frame generation's step: two frames shown for each drawn,
+/// made from the depth and motion vectors of the DLSS or FSR upscaling a
+/// start runs; none without FSR's files, or where the game's own upscaler
+/// runs, the upscaling set or its files missing.
+fn fsr_frames(screen: &Screen) -> String {
+    let dlss = screen.kept.contains(&Extra::Dlss);
+    if !screen.kept.contains(&Extra::Fsr) {
+        return String::from("no frames generated without FSR's files");
+    }
+    let upscaling =
+        screen
+            .config
+            .graphics
+            .upscaling_runs(screen.pc.series(), dlss, screen.pc.card_memory);
+    let read = match upscaling {
+        Upscaling::Dlss(_) => dlss,
+        Upscaling::Fsr(_) => true,
+        Upscaling::Game => false,
+    };
+    if read {
+        String::from("AMD FSR shows 2 frames for each drawn")
+    } else {
+        String::from("no frames generated: FSR's need DLSS or FSR upscaling")
     }
 }
 
@@ -323,6 +442,30 @@ fn card_memory(screen: &Screen) -> String {
         (VramLimit::Gigabytes(gigabytes), _) => {
             format!("Ravana plans for {gigabytes} GB of the card")
         }
+    }
+}
+
+/// The pipelines' step: built before play or during it; the first start
+/// on the RT cores, before their pipelines were built in this home, builds
+/// several thousand more before play.
+const fn pipelines(screen: &Screen) -> &'static str {
+    let config = &screen.config;
+    match (config.warm, config.graphics.ray_tracing) {
+        (true, RayTracing::Hardware) if !screen.rt_cores_warmed => {
+            "the first start on the RT cores builds several thousand pipelines before play: it takes a while"
+        }
+        (true, _) => "the pipelines are built before play",
+        (false, _) => "the pipelines are built during play",
+    }
+}
+
+/// Ray tracing's step: the game's light drawn without rays, or its rays on
+/// the shader cores, slowly, or on the RT cores through DXR.
+const fn rays(screen: &Screen) -> &'static str {
+    match screen.config.graphics.ray_tracing {
+        RayTracing::Off => "the game's light is drawn without rays",
+        RayTracing::Software => "the game's rays run on the shader cores, slowly",
+        RayTracing::Hardware => "the game's rays run on the RT cores through DXR",
     }
 }
 
@@ -428,10 +571,12 @@ pub(crate) fn log_page(opening: Opening) -> Vec<Plan> {
 #[cfg(test)]
 mod tests {
     use ravana_core::display::{DisplayMode, FrameRate, Vrr};
-    use ravana_core::graphics::{DlssMode, FrameGeneration, Upscaling, VramLimit};
+    use ravana_core::graphics::{
+        DlssMode, FrameGeneration, FsrMode, RayTracing, Sharpening, Upscaling, VramLimit,
+    };
     use ravana_core::panel::Tone;
 
-    use super::{Topic, settings, start};
+    use super::{Screen, Topic, settings, start};
     use crate::get::Extra;
     use crate::launch::model::Row;
     use crate::launch::tests::screen;
@@ -443,10 +588,11 @@ mod tests {
 
     /// A start's steps come in their order, each telling what a start with
     /// the settings shown does on the laptop: no saves yet, pipelines before
-    /// play, the game's own upscaler making the 1440p output, fullscreen,
-    /// each of 30 frames shown 8 times on the 240 Hz panel, a Series X's
-    /// memory, the window, no generated frames, the card's own memory, the
-    /// default light in shaded places, and Ctrl+C.
+    /// play, the game's own upscaler making the 1440p output until D gets
+    /// DLSS for the RTX card, so no sharpening, fullscreen, each of 30
+    /// frames shown 8 times on the 240 Hz panel, a Series X's memory, the
+    /// window, no generated frames, the card's own memory, the game's light
+    /// without rays, the default light in shaded places, and Ctrl+C.
     #[test]
     fn a_start_says_what_it_does() {
         let plan = start(&screen(), false);
@@ -456,20 +602,22 @@ mod tests {
             [
                 "no saves to back up yet",
                 "the pipelines are built before play",
-                "the game's own upscaler makes 2560x1440",
+                "the game's own upscaler makes 2560x1440 until D gets DLSS",
+                "no sharpening without DLSS",
                 "fullscreen on the 2560x1600 display",
                 "30 frames a second, each shown 8 times",
                 "13.5 GiB of memory, as on a Series X",
                 "this window becomes the game's panel",
                 "no frames generated between the game's",
                 "Ravana plans for the card's 8 GB",
+                "the game's light is drawn without rays",
                 "shaded places get 0.8 of the bounced light",
                 "Ctrl+C in the panel closes the game and saves",
             ]
         );
         let topics: Vec<Option<Topic>> = plan.steps.iter().map(|step| step.topic).collect();
         assert_eq!(topics[0], Some(Topic::Saves));
-        assert_eq!(topics[10], Some(Topic::Closing));
+        assert_eq!(topics[12], Some(Topic::Closing));
         assert!(
             Row::ALL
                 .iter()
@@ -478,45 +626,67 @@ mod tests {
     }
 
     /// A start's steps follow the settings: DLSS rebuilding its smaller
-    /// picture once its files are here and the game's own without them,
-    /// a window, faster rates shown each for whole refreshes or at a
-    /// variable refresh, DLSS's generated frames, a limit on the card's
-    /// memory, the game's own light alone; and a screen without the game
-    /// warns that the start stops.
+    /// picture once its files are here and the game's own until D gets
+    /// them, DLSS's picture left unsharpened by Ravana and once turned off,
+    /// NIS sharpening it at the strength saved, a window, faster rates
+    /// shown each for whole refreshes or at a variable refresh, DLSS's
+    /// generated frames, a limit on the card's memory, the game's rays on
+    /// the shader cores, the game's own light alone; and a screen without
+    /// the game warns that the start stops.
     #[test]
     fn a_start_follows_the_settings() {
         let mut chosen = screen();
-        chosen.config.graphics.upscaling = Upscaling::Dlss(DlssMode::Balanced);
+        chosen.config.graphics.upscaling = Some(Upscaling::Dlss(DlssMode::Balanced));
         chosen.config.graphics.frame_generation = FrameGeneration::Dlss3x;
         chosen.config.display = DisplayMode::Windowed;
         chosen.config.frame_rate = FrameRate::Sixty;
         chosen.config.graphics.vram_limit = VramLimit::Gigabytes(6);
+        chosen.config.graphics.ray_tracing = RayTracing::Software;
         chosen.config.graphics.dark_areas = Some(0.0);
         let steps = start(&chosen, false).steps;
         assert_eq!(
             steps[2].text,
-            "the game's own upscaler makes 2560x1440, not DLSS"
+            "the game's own upscaler makes 2560x1440 until D gets DLSS"
         );
-        assert_eq!(steps[7].text, "no frames generated without DLSS's files");
+        assert_eq!(steps[3].text, "no sharpening without DLSS");
+        assert_eq!(steps[8].text, "no frames generated without DLSS's files");
         chosen.kept = vec![Extra::Dlss];
         let steps = start(&chosen, false).steps;
-        assert_eq!(steps[2].text, "DLSS rebuilds 1484x835 to 2560x1440");
-        assert_eq!(steps[3].text, "in a window on the 2560x1600 display");
-        assert_eq!(steps[4].text, "60 frames a second, each shown 4 times");
-        assert_eq!(steps[7].text, "DLSS shows 3 frames for each drawn");
-        assert_eq!(steps[8].text, "Ravana plans for 6 GB of the card");
         assert_eq!(
-            steps[9].text,
+            steps[2].text,
+            "DLSS rebuilds 1472x832 to 2560x1440 with model M"
+        );
+        assert_eq!(steps[3].text, "DLSS's picture is not sharpened");
+        assert_eq!(steps[4].text, "in a window on the 2560x1600 display");
+        assert_eq!(steps[5].text, "60 frames a second, each shown 4 times");
+        assert_eq!(steps[8].text, "DLSS shows 3 frames for each drawn");
+        assert_eq!(steps[9].text, "Ravana plans for 6 GB of the card");
+        assert_eq!(
+            steps[10].text,
+            "the game's rays run on the shader cores, slowly"
+        );
+        assert_eq!(
+            steps[11].text,
             "shaded places get the game's own light alone"
+        );
+        chosen.config.graphics.sharpening = Sharpening::Strength(0.75);
+        assert_eq!(
+            start(&chosen, false).steps[3].text,
+            "NIS sharpens DLSS's picture at 0.75"
+        );
+        chosen.config.graphics.sharpening = Sharpening::Strength(0.0);
+        assert_eq!(
+            start(&chosen, false).steps[3].text,
+            "DLSS's picture is not sharpened"
         );
         chosen.config.frame_rate = FrameRate::Ninety;
         assert_eq!(
-            start(&chosen, false).steps[4].text,
+            start(&chosen, false).steps[5].text,
             "90 frames a second at a variable refresh"
         );
         chosen.config.vrr = Vrr::Off;
         assert_eq!(
-            start(&chosen, false).steps[4].text,
+            start(&chosen, false).steps[5].text,
             "90 frames a second, each waiting for a refresh"
         );
         let mut lost = screen();
@@ -527,6 +697,109 @@ mod tests {
             first.text.starts_with("no game was found"),
             "{}",
             first.text
+        );
+    }
+
+    /// On the RT cores the game's rays run there through DXR; until their
+    /// pipelines were built in this home, the first start on them says it
+    /// builds several thousand before play and takes a while, and once
+    /// they were, with pipelines built during play, or with another ray
+    /// tracing, the pipelines' step reads as for any start.
+    #[test]
+    fn the_first_start_on_the_rt_cores_builds_their_pipelines() {
+        let step = |screen: &Screen, topic: Topic| {
+            start(screen, false)
+                .steps
+                .into_iter()
+                .find(|step| step.topic == Some(topic))
+                .unwrap()
+                .text
+        };
+        let mut chosen = screen();
+        chosen.config.graphics.ray_tracing = RayTracing::Hardware;
+        assert_eq!(
+            step(&chosen, Topic::Rays),
+            "the game's rays run on the RT cores through DXR"
+        );
+        assert_eq!(
+            step(&chosen, Topic::Pipelines),
+            "the first start on the RT cores builds several thousand pipelines before play: it takes a while"
+        );
+        chosen.rt_cores_warmed = true;
+        assert_eq!(
+            step(&chosen, Topic::Pipelines),
+            "the pipelines are built before play"
+        );
+        chosen.rt_cores_warmed = false;
+        chosen.config.warm = false;
+        assert_eq!(
+            step(&chosen, Topic::Pipelines),
+            "the pipelines are built during play"
+        );
+        chosen.config.warm = true;
+        chosen.config.graphics.ray_tracing = RayTracing::Software;
+        assert_eq!(
+            step(&chosen, Topic::Pipelines),
+            "the pipelines are built before play"
+        );
+    }
+
+    /// AMD FSR's frame generation shows two frames for each drawn beside
+    /// FSR's upscaling or DLSS's once the files of both are here, and none
+    /// without FSR's files or with the game's own upscaler.
+    #[test]
+    fn fsr_frames_need_their_files_and_an_upscaler() {
+        let mut chosen = screen();
+        chosen.config.graphics.frame_generation = FrameGeneration::Fsr2x;
+        chosen.config.graphics.upscaling = Some(Upscaling::Fsr(FsrMode::Quality));
+        let step = |screen: &Screen| start(screen, false).steps[8].text.clone();
+        assert_eq!(step(&chosen), "no frames generated without FSR's files");
+        chosen.kept = vec![Extra::Fsr];
+        assert_eq!(step(&chosen), "AMD FSR shows 2 frames for each drawn");
+        chosen.config.graphics.upscaling = Some(Upscaling::Dlss(DlssMode::Balanced));
+        assert_eq!(
+            step(&chosen),
+            "no frames generated: FSR's need DLSS or FSR upscaling"
+        );
+        chosen.kept = vec![Extra::Dlss, Extra::Fsr];
+        assert_eq!(step(&chosen), "AMD FSR shows 2 frames for each drawn");
+        chosen.config.graphics.upscaling = Some(Upscaling::Game);
+        assert_eq!(
+            step(&chosen),
+            "no frames generated: FSR's need DLSS or FSR upscaling"
+        );
+    }
+
+    /// The upscaling left to Ravana makes the picture as a start chooses
+    /// it: on the RTX card once DLSS's files are here, DLSS Performance with
+    /// the laptop's 8 GB and DLSS Balanced with 12 GB, the game's own on
+    /// another card, saying nothing of D there, and the game's own set by
+    /// hand wins on the RTX card, D unsaid as well.
+    #[test]
+    fn the_picture_follows_the_choice_left_to_ravana() {
+        let mut chosen = screen();
+        chosen.kept = vec![Extra::Dlss];
+        assert_eq!(
+            start(&chosen, false).steps[2].text,
+            "DLSS rebuilds 1280x720 to 2560x1440 with model M"
+        );
+        let mut large = screen();
+        large.kept = vec![Extra::Dlss];
+        large.pc.card_memory = 12 << 30;
+        assert_eq!(
+            start(&large, false).steps[2].text,
+            "DLSS rebuilds 1472x832 to 2560x1440 with model M"
+        );
+        chosen.pc.card = Some(String::from("NVIDIA GeForce GTX 1660 SUPER"));
+        assert_eq!(
+            start(&chosen, false).steps[2].text,
+            "the game's own upscaler makes 2560x1440"
+        );
+        let mut own = screen();
+        own.config.graphics.upscaling = Some(Upscaling::Game);
+        assert_eq!(
+            start(&own, false).steps[2].text,
+            "the game's own upscaler makes 2560x1440"
         );
     }
 

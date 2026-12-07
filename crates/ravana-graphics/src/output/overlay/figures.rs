@@ -9,7 +9,9 @@
 //! it, the card memory each of Ravana's pools holds from its own counters,
 //! the pipelines left to make, and once, the machine: the console and the
 //! game's build, the processor's cores, clock and threads, the memory and
-//! its modules, and the card.
+//! its modules, and the card. While the full panel or the extended figures
+//! show, the lines that count them publish whole the meter's second, the
+//! list threads' second and where memory goes.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
@@ -70,6 +72,22 @@ static WHOLE_SECOND: Whole<WHOLE_FIGURES> = Whole::new();
 /// room, a frame each.
 static LINE: Whole<4> = Whole::new();
 
+/// The list threads' last second: the game's list calls they applied and
+/// their milliseconds applying them, a frame each, and how many threads
+/// apply them.
+static LISTS: Whole<3> = Whole::new();
+
+/// The figures where memory goes is told in, in mebibytes: the copies'
+/// use of the card and their line there, of the PC's memory the card
+/// reads and their line there, the texture pool's blocks on the card and
+/// the room in them, the textures made apart from them, Ravana's buffers
+/// on the card, the card's memory spilled into the PC's, and Ravana's own
+/// memory in the PC's memory the card reads.
+pub(crate) const MEMORY_FIGURES: usize = 10;
+
+/// Where memory goes as last told.
+static MEMORY: Whole<MEMORY_FIGURES> = Whole::new();
+
 /// Takes the meter's figures of a second, `figures`, a frame each, the
 /// frame `milliseconds` long: a few stores on the meter's own
 /// once-a-second path, and the whole second while the extended figures
@@ -80,7 +98,7 @@ pub fn second(figures: &meter::Figures, milliseconds: f64) {
     for (slot, value) in SECOND.iter().zip(head.into_iter().chain(parts)) {
         slot.store(value.to_bits(), Ordering::Relaxed);
     }
-    if !super::extended() {
+    if !super::figures_shown() {
         return;
     }
     let head = [milliseconds, figures.preparing];
@@ -123,6 +141,115 @@ pub fn line_second(depth: f64, deepest: u64, working: f64, room: f64) {
     if super::extended() {
         LINE.write(&[depth, deepest as f64, working, room]);
     }
+}
+
+/// Takes the list threads' last second while the full panel or the
+/// extended figures show: the game's list calls they `applied` and their
+/// `applying` milliseconds on all of them, a frame each, and how many
+/// `threads` there are.
+pub fn lists_second(applied: f64, applying: f64, threads: usize) {
+    if super::figures_shown() {
+        let threads = f64::from(u32::try_from(threads).unwrap_or(u32::MAX));
+        LISTS.write(&[applied, applying, threads]);
+    }
+}
+
+/// Takes where memory goes as told, `figures` as `MEMORY_FIGURES` lists
+/// them, while the full panel or the extended figures show.
+pub fn memory_told(figures: &[u64; MEMORY_FIGURES]) {
+    if super::figures_shown() {
+        MEMORY.write(&figures.map(|mib| f64::from(u32::try_from(mib).unwrap_or(u32::MAX))));
+    }
+}
+
+/// The list threads' last second; none before the first told while a
+/// panel of figures showed.
+pub(super) fn lists() -> Option<Lists> {
+    let [applied, applying, threads] = LISTS.read()?;
+    Some(Lists {
+        applied,
+        applying,
+        threads,
+    })
+}
+
+/// Where memory goes as last told; none before the first told while a
+/// panel of figures showed.
+pub(super) fn memory() -> Option<Memory> {
+    let [
+        card,
+        card_line,
+        pc,
+        pc_line,
+        blocks,
+        blocks_free,
+        apart,
+        buffers,
+        spilled,
+        pc_own,
+    ] = MEMORY.read()?;
+    Some(Memory {
+        card,
+        card_line,
+        pc,
+        pc_line,
+        blocks,
+        blocks_free,
+        apart,
+        buffers,
+        spilled,
+        pc_own,
+    })
+}
+
+/// The list threads' second, a frame each.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub(super) struct Lists {
+    /// The game's list calls applied.
+    pub applied: f64,
+    /// The milliseconds applying them, on all the threads.
+    pub applying: f64,
+    /// The threads applying them.
+    pub threads: f64,
+}
+
+impl Lists {
+    /// The milliseconds a call took; none without calls.
+    pub(super) fn per_call(&self) -> Option<f64> {
+        (self.applied > 0.0).then(|| self.applying / self.applied)
+    }
+
+    /// The milliseconds one thread spent applying, the threads' time
+    /// shared among them, as the time one thread has in a frame.
+    pub(super) fn per_thread(&self) -> f64 {
+        self.applying / self.threads.max(1.0)
+    }
+}
+
+/// Where memory goes, in mebibytes.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub(super) struct Memory {
+    /// The copies' use of the card.
+    pub card: f64,
+    /// Their line on the card.
+    pub card_line: f64,
+    /// Their use of the PC's memory the card reads.
+    pub pc: f64,
+    /// Their line there.
+    pub pc_line: f64,
+    /// The texture pool's blocks on the card.
+    pub blocks: f64,
+    /// The room in those blocks no texture holds.
+    pub blocks_free: f64,
+    /// Textures made on the card apart from the blocks.
+    pub apart: f64,
+    /// Ravana's buffers on the card.
+    pub buffers: f64,
+    /// The card's memory the system moved to the PC's for want of
+    /// budget, which the card reads over the bus.
+    pub spilled: f64,
+    /// Ravana's own memory in the PC's memory the card reads.
+    pub pc_own: f64,
 }
 
 /// The meter's last whole second as the extended figures read it; none
@@ -281,9 +408,11 @@ pub(super) struct Card {
     /// Its 3D engines, by the number their running times are read under:
     /// the engines the frames' draws and dispatches run on.
     graphics: Vec<u32>,
-    /// When the engines were last read and their running times then, in
-    /// units of 100 nanoseconds.
-    last: Option<(Instant, Vec<u64>)>,
+    /// When the engines were last read and the running times of those that
+    /// answered then, each with its number, in units of 100 nanoseconds.
+    last: Option<(Instant, Vec<(u32, u64)>)>,
+    /// Whether no engine answering was said.
+    unread_said: bool,
     /// The processor times at the last look.
     times: Option<Times>,
     /// What does not change.
@@ -303,15 +432,7 @@ impl Card {
                 described.AdapterLuid.HighPart,
             )
         });
-        let graphics = described
-            .and_then(|_| ravana_sys::engines::described(luid))
-            .map_or_else(Vec::new, |engines| {
-                (0_u32..)
-                    .zip(engines)
-                    .filter(|(_, engine)| engine.kind == ravana_sys::engines::Kind::Graphics)
-                    .map(|(at, _)| at)
-                    .collect()
-            });
+        let graphics = described.map_or_else(Vec::new, |_| graphics_engines(luid));
         let card = described.map_or_else(String::new, |described| {
             let length = described
                 .Description
@@ -340,28 +461,45 @@ impl Card {
             luid,
             graphics,
             last: None,
+            unread_said: false,
             times: None,
             machine,
         }
     }
 
-    /// How busy the busiest 3D engine was since the last look, in percent;
-    /// none at the first look or when the kernel does not say.
+    /// How busy the busiest 3D engine was since the last look, in percent,
+    /// from the engines that give their running times, those that do not
+    /// left out; none at the first look or when none gives it, which is
+    /// said once.
     fn busy(&mut self, now: Instant) -> Option<f64> {
-        let times: Option<Vec<u64>> = self
+        let times: Vec<(u32, u64)> = self
             .graphics
             .iter()
-            .map(|&engine| ravana_sys::engines::running_time(self.luid, engine))
+            .filter_map(|&engine| {
+                Some((
+                    engine,
+                    ravana_sys::engines::running_time(self.luid, engine)?,
+                ))
+            })
             .collect();
-        let times = times.filter(|times| !times.is_empty())?;
+        if times.is_empty() {
+            if !std::mem::replace(&mut self.unread_said, true) {
+                tracing::warn!(target: "host", engines = ?self.graphics, "no 3D engine of the card gives its running time: GPU BUSY reads nothing");
+            }
+            return None;
+        }
         let last = self.last.replace((now, times.clone()));
         let (then, before) = last?;
         let wall = now.saturating_duration_since(then).as_nanos() / 100;
         let wall = u64::try_from(wall).ok().filter(|&wall| wall > 0)?;
         let ran = times
             .iter()
-            .zip(&before)
-            .map(|(now, then)| now.saturating_sub(*then))
+            .filter_map(|&(engine, now)| {
+                before
+                    .iter()
+                    .find(|&&(was, _)| was == engine)
+                    .map(|&(_, then)| now.saturating_sub(then))
+            })
             .max()?;
         Some((share(ran, wall) * 100.0).min(100.0))
     }
@@ -418,11 +556,6 @@ impl Preparing {
             refresh: part(3),
         })
     }
-
-    /// The milliseconds in none of the named parts.
-    pub(super) fn other(&self) -> f64 {
-        (self.all - self.watch - self.lead_ins - self.flights - self.refresh).max(0.0)
-    }
 }
 
 /// What the full panel shows besides the frames and the machine.
@@ -446,6 +579,27 @@ pub(super) struct Figures {
     pub pools: Vec<(Pool, u64)>,
     /// Pipelines queued and not made yet.
     pub left: u64,
+}
+
+/// The 3D engines of the card `luid` names, by the numbers their running
+/// times are read under: those its driver describes as 3D, the engines the
+/// kernel says nothing of left out; else engine 0, the 3D engine of the
+/// cards Windows lists, where the kernel tells of engines but describes no
+/// 3D one; none where it tells of none. Said once, at the panel's first
+/// look.
+fn graphics_engines(luid: (u32, i32)) -> Vec<u32> {
+    let described = ravana_sys::engines::described(luid).unwrap_or_default();
+    let count = ravana_sys::engines::engines(luid).unwrap_or(0);
+    let mut graphics: Vec<u32> = described
+        .iter()
+        .filter(|engine| engine.kind == ravana_sys::engines::Kind::Graphics)
+        .map(|engine| engine.node)
+        .collect();
+    if graphics.is_empty() && count > 0 {
+        graphics.push(0);
+    }
+    tracing::info!(target: "host", engines = count, described = described.len(), graphics = ?graphics, "the card's 3D engines GPU BUSY reads");
+    graphics
 }
 
 /// The figures now of `card`.
@@ -474,7 +628,83 @@ pub(super) fn gather(card: &mut Card, now: Instant) -> Figures {
 
 #[cfg(test)]
 mod tests {
-    use super::short_name;
+    use std::time::Instant;
+
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_COMPUTE_PIPELINE_STATE_DESC, D3D12_SHADER_BYTECODE, ID3D12PipelineState,
+        ID3D12RootSignature,
+    };
+
+    use super::{Card, short_name};
+    use crate::host::Host;
+    use crate::memory::factory::{self, Kind};
+    use crate::output::draw_tests::{CARD, open_list, run};
+
+    /// A program of 64 threads each stepping a number 400,000 times, about
+    /// 2 ms of the card's 3D engine at full clocks.
+    const COUNTING: &str = r#"
+#define ROOT "UAV(u0)"
+RWByteAddressBuffer tally : register(u0);
+[RootSignature(ROOT)]
+[numthreads(64, 1, 1)]
+void main(uint3 thread : SV_DispatchThreadID)
+{
+    uint number = thread.x;
+    [loop] for (uint step = 0; step < 400000u; step++)
+    {
+        number = number * 1664525u + 1013904223u;
+    }
+    tally.Store(thread.x * 4u, number);
+}
+"#;
+
+    /// Keeps the 3D engine of `host`'s card busy for a few milliseconds: a
+    /// list of counting groups on its direct queue, run and waited for.
+    fn count_on(host: &Host) {
+        let code = ravana_d3d::compile_hlsl(COUNTING, "main", "cs_5_1").unwrap();
+        let device = host.device();
+        let root: ID3D12RootSignature = unsafe { device.CreateRootSignature(0, &code) }.unwrap();
+        let description = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+            pRootSignature: std::mem::ManuallyDrop::new(Some(root.clone())),
+            CS: D3D12_SHADER_BYTECODE {
+                pShaderBytecode: code.as_ptr().cast(),
+                BytecodeLength: code.len(),
+            },
+            ..Default::default()
+        };
+        let pipeline: ID3D12PipelineState =
+            unsafe { device.CreateComputePipelineState(&raw const description) }.unwrap();
+        drop(std::mem::ManuallyDrop::into_inner(
+            description.pRootSignature,
+        ));
+        let tally = factory::make(host, Kind::Unordered, 64 * 4 * 8).unwrap();
+        let (_allocator, list) = open_list(host);
+        unsafe { list.SetComputeRootSignature(&root) };
+        unsafe { list.SetPipelineState(&pipeline) };
+        unsafe { list.SetComputeRootUnorderedAccessView(0, tally.gpu) };
+        unsafe { list.Dispatch(8, 1, 1) };
+        run(host, &list);
+    }
+
+    /// On the card, the panel finds a 3D engine to read and reads how busy
+    /// the card was: nothing at the first look, then a share above none and
+    /// no more than the whole once counting groups ran on its 3D engine
+    /// between two looks.
+    #[test]
+    fn reads_how_busy_the_card_is() {
+        let _turn = CARD
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(host) = crate::host::host() else {
+            return;
+        };
+        let mut card = Card::of(host);
+        assert!(!card.graphics.is_empty(), "no 3D engine to read");
+        assert_eq!(card.busy(Instant::now()), None);
+        count_on(host);
+        let busy = card.busy(Instant::now()).unwrap();
+        assert!(busy > 0.0 && busy <= 100.0, "{busy}");
+    }
 
     /// Names lose their makers' marks and words, and a clock.
     #[test]

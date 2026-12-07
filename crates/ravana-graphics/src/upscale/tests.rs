@@ -2,8 +2,11 @@
 //! the modes the game's render sizes call for, the states, the camera's
 //! constants, the game's dispatch read back, and, where Streamline's files
 //! and an NVIDIA card are on the PC, DLSS started, handed a device and run
-//! on textures of its own.
+//! on textures of its own; what answers the game's own upscaling on each
+//! console, and, where AMD's files are, FSR answering a Series S's
+//! FidelityFX calls on the card.
 
+use std::ffi::c_void;
 use std::mem::{offset_of, size_of};
 
 use ravana_core::graphics::DlssMode;
@@ -289,6 +292,202 @@ fn five_imports_are_wrapped() {
     assert_eq!(super::fidelityfx::wrap("ffxGetVersion", 0x1000), None);
 }
 
+/// What answers the game's own upscaling on `console` with the console's
+/// network kept or not, `keep`, where AMD FSR's start goes through,
+/// `fsr`, and DLSS's, `dlss`; with which of the two were tried.
+fn answered_with(
+    console: ravana_core::Console,
+    keep: bool,
+    fsr: bool,
+    dlss: bool,
+) -> (Option<ravana_core::graphics::Upscaling>, [bool; 2]) {
+    let tried = std::cell::Cell::new([false; 2]);
+    let answer = super::answer(
+        console,
+        keep,
+        || {
+            tried.set([true, tried.get()[1]]);
+            fsr
+        },
+        || {
+            tried.set([tried.get()[0], true]);
+            dlss
+        },
+    );
+    (answer, tried.get())
+}
+
+/// On a Series S the game's own upscaling is answered by AMD FSR where it
+/// starts, DLSS left unstarted, by DLSS where FSR does not start and DLSS
+/// does, and by neither where neither starts; on a Series X, and with the
+/// console's network kept, nothing is started and nothing answers.
+#[test]
+fn the_series_s_upscaling_is_answered() {
+    use ravana_core::Console;
+    use ravana_core::graphics::{FsrMode, Upscaling};
+    let fsr = Some(Upscaling::Fsr(FsrMode::Quality));
+    let dlss = Some(Upscaling::Dlss(DlssMode::Quality));
+    assert_eq!(
+        answered_with(Console::SeriesS, false, true, true),
+        (fsr, [true, false])
+    );
+    assert_eq!(
+        answered_with(Console::SeriesS, false, false, true),
+        (dlss, [true, true])
+    );
+    assert_eq!(
+        answered_with(Console::SeriesS, false, false, false),
+        (None, [true, true])
+    );
+    assert_eq!(
+        answered_with(Console::SeriesX, false, true, true),
+        (None, [false, false])
+    );
+    assert_eq!(
+        answered_with(Console::SeriesS, true, true, true),
+        (None, [false, false])
+    );
+}
+
+/// Ravana's home for this PC's user.
+fn ravana_home() -> Option<std::path::PathBuf> {
+    Some(std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("Ravana"))
+}
+
+/// The variable that tells [`answered_child`] it runs in the process
+/// [`fsr_answers_a_series_s_where_it_can`] made for it.
+const ANSWERED_CHILD: &str = "RAVANA_TEST_ANSWERED_CHILD";
+
+/// The address the stand-in for the game's own upscaler names.
+const GAME_UPSCALER: usize = 0x5EED_0000;
+
+/// What the stand-in for the game's own answers to a query: a code no
+/// answer of AMD's gives.
+const UNANSWERED: u32 = 0xBAD;
+
+/// `ffxCreateContext`'s shape.
+type Create = unsafe extern "C" fn(*mut *mut c_void, *mut u64, *const c_void) -> u32;
+
+/// `ffxDestroyContext`'s shape.
+type Destroy = unsafe extern "C" fn(*mut *mut c_void, *const c_void) -> u32;
+
+/// `ffxQuery`'s shape.
+type Call = unsafe extern "C" fn(*mut *mut c_void, *mut u64) -> u32;
+
+/// The game's own upscaler made, as a stand-in: it names one at
+/// [`GAME_UPSCALER`] and succeeds.
+unsafe extern "C" fn made_here(context: *mut *mut c_void, _: *mut u64, _: *const c_void) -> u32 {
+    unsafe { context.write(std::ptr::without_provenance_mut(GAME_UPSCALER)) };
+    0
+}
+
+/// The game's own upscaler let go of, as a stand-in: it succeeds.
+unsafe extern "C" fn gone_here(_: *mut *mut c_void, _: *const c_void) -> u32 {
+    0
+}
+
+/// The game's own upscaler asked, as a stand-in: it answers nothing.
+unsafe extern "C" fn asked_here(_: *mut *mut c_void, _: *mut u64) -> u32 {
+    UNANSWERED
+}
+
+/// Where AMD's FidelityFX files are in the home of this PC's user,
+/// [`answered_child`] in a process of its own: AMD's runtime loads into
+/// the whole process and works the device there. It passes.
+#[test]
+fn fsr_answers_a_series_s_where_it_can() {
+    if !ravana_home().is_some_and(|home| super::ffx::fetched(&super::ffx::folder(&home))) {
+        return;
+    }
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "upscale::tests::answered_child",
+            "--exact",
+            "--test-threads=1",
+            "--nocapture",
+        ])
+        .env(ANSWERED_CHILD, "1")
+        .env_remove("RAVANA_CONSOLE_FSR4")
+        .env_remove("RAVANA_UPSCALING")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+/// Run by [`fsr_answers_a_series_s_where_it_can`] alone, where AMD's
+/// files are here and the card runs FSR: on a Series S with the game's own
+/// upscaling asked, the start loads AMD's libraries and FSR answers it,
+/// running with nothing in the way, and the game's FidelityFX calls go
+/// through Ravana's functions: an upscaler made at the console's sizes,
+/// 1280x720 to 1920x1080, gets one of AMD's on the card, whose jitter
+/// sequence, 8 times the scale squared, 18 long, answers the game's
+/// question in place of the game's own, and which goes with the game's,
+/// with no error from AMD's runtime. Elsewhere, and in any other run,
+/// nothing runs.
+#[test]
+fn answered_child() {
+    use ravana_core::Console;
+    use ravana_core::graphics::{FrameGeneration, FsrMode, Upscaling};
+    if std::env::var_os(ANSWERED_CHILD).is_none() {
+        return;
+    }
+    let Some(home) = ravana_home() else {
+        return;
+    };
+    assert!(crate::set_console(Console::SeriesS));
+    super::start(&home, Upscaling::Game, FrameGeneration::Off);
+    let fsr = Upscaling::Fsr(FsrMode::Quality);
+    assert_eq!(super::answered(), Some(fsr));
+    assert_eq!(super::started(), Ok(()));
+    assert_eq!(crate::effective::effective().upscaling.runs, fsr);
+    assert!(crate::host::host().is_some());
+    let ours = |name: &str, theirs: usize| {
+        super::interposed(super::fidelityfx::LOADER, name, theirs).unwrap()
+    };
+    let create = unsafe {
+        std::mem::transmute::<usize, Create>(ours("ffxCreateContext", made_here as Create as usize))
+    };
+    let query = unsafe {
+        std::mem::transmute::<usize, Call>(ours("ffxQuery", asked_here as Call as usize))
+    };
+    let destroy = unsafe {
+        std::mem::transmute::<usize, Destroy>(ours(
+            "ffxDestroyContext",
+            gone_here as Destroy as usize,
+        ))
+    };
+    let flags = u64::from(plan::HDR | plan::INVERTED_DEPTH | plan::OWN_EXPOSURE);
+    let mut making = [
+        super::ffx::MAKE_UPSCALER,
+        0,
+        flags | (0x500 << 32),
+        0x2D0 | (0x780 << 32),
+        0x438,
+        0,
+    ];
+    let _ = super::ffx::errors_since();
+    let mut context = std::ptr::null_mut();
+    let made = unsafe { create(&raw mut context, making.as_mut_ptr(), std::ptr::null()) };
+    assert_eq!(made, super::ffx::OK);
+    assert_eq!(context.addr(), GAME_UPSCALER);
+    let mut phases = 0_i32;
+    let mut asking = super::ffx::JitterPhases {
+        header: super::ffx::Header::of(super::ffx::JITTER_PHASES),
+        render_width: 1280,
+        display_width: 1920,
+        phases: &raw mut phases,
+    };
+    let answered = unsafe { query(&raw mut context, (&raw mut asking).cast()) };
+    assert_eq!((answered, phases), (super::ffx::OK, 18));
+    assert_eq!(unsafe { destroy(&raw mut context, std::ptr::null()) }, 0);
+    assert_eq!(super::ffx::errors_since(), 0);
+}
+
 /// Streamline's folder under the home of this PC's user, where `ravana
 /// get dlss` puts it; none when it is not there.
 fn fetched() -> Option<std::path::PathBuf> {
@@ -297,12 +496,46 @@ fn fetched() -> Option<std::path::PathBuf> {
     folder.join("sl.interposer.dll").is_file().then_some(folder)
 }
 
-/// Where Streamline's files and a card that runs DLSS are on this PC:
-/// Streamline starts, takes a device made after it, answers DLSS's sizes
-/// for a 2560x1440 output, and runs DLSS Balanced on textures of its own
-/// without the device going; then it shuts down. Elsewhere nothing runs.
+/// The variable that tells [`dlss_child`] it runs in the process
+/// [`dlss_runs_where_it_can`] made for it.
+const DLSS_CHILD: &str = "RAVANA_TEST_DLSS_CHILD";
+
+/// Where Streamline's files are, [`dlss_child`] in a process of its own:
+/// Streamline hooks the graphics calls of the whole process, so the card
+/// tests running beside it in the same process could end it. It passes.
 #[test]
 fn dlss_runs_where_it_can() {
+    if fetched().is_none() {
+        return;
+    }
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "upscale::tests::dlss_child",
+            "--exact",
+            "--test-threads=1",
+            "--nocapture",
+        ])
+        .env(DLSS_CHILD, "1")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+/// Run by [`dlss_runs_where_it_can`] alone, where Streamline's files and a
+/// card that runs DLSS are on this PC: Streamline starts, takes a device
+/// made after it, answers DLSS's sizes for a 2560x1440 output, and runs
+/// DLSS Balanced on textures of its own without the device going; then it
+/// shuts down. Elsewhere, and in any other run, nothing runs.
+#[test]
+fn dlss_child() {
+    if std::env::var_os(DLSS_CHILD).is_none() {
+        return;
+    }
     let Some(folder) = fetched() else {
         return;
     };
@@ -331,15 +564,55 @@ fn dlss_runs_where_it_can() {
         0
     );
     assert_eq!(sizes.best, [1485, 835]);
+    takes_every_render_size(dlss);
     for frame in 1..=3 {
         run_on_stand_ins(&device, dlss, frame);
     }
     super::library::shut_down();
 }
 
+/// Every DLSS mode's scene, on the grid as the game is made to draw it at
+/// 2560x1440, 1920x1080 and 3840x2160, lies within what DLSS takes for the
+/// mode Ravana gives it, for the model DLSS picks and for M: no larger than
+/// that mode's own size, which Streamline makes the feature at, and no
+/// smaller than the least it takes.
+fn takes_every_render_size(dlss: super::library::Dlss) {
+    use ravana_core::graphics::Upscaling;
+    for output in [[2560, 1440], [1920, 1080], [3840, 2160]] {
+        for model in [0, 13] {
+            let answer = |mode: u32| {
+                let options = DlssOptions::at(mode, output, model);
+                let mut sizes = DlssSizes::empty();
+                let code = unsafe { (dlss.sizes)(&raw const options, &raw mut sizes) };
+                (code == 0 && sizes.best[0] > 0).then_some(sizes)
+            };
+            let modes = Upscaling::ALL
+                .into_iter()
+                .filter(|setting| matches!(setting, Upscaling::Dlss(_)));
+            for setting in modes {
+                let (width, height) = setting
+                    .render_size_on((output[0], output[1]), true)
+                    .unwrap();
+                let render = [width, height];
+                let chosen = plan::mode_for(render, output, &|tried| {
+                    answer(tried).map(|sizes| sizes.best)
+                })
+                .unwrap_or_else(|| panic!("{setting} at {output:?}: no mode holds {render:?}"));
+                let sizes = answer(chosen).unwrap();
+                assert!(
+                    render[0] >= sizes.least[0] && render[1] >= sizes.least[1],
+                    "{setting} at {output:?} draws {render:?}, under the least {:?} of {}",
+                    sizes.least,
+                    plan::mode_name(chosen)
+                );
+            }
+        }
+    }
+}
+
 /// A texture of the test's own: `size`, DXGI `format`, `flags`, made in
 /// `state`.
-fn stand_in(
+pub(super) fn stand_in(
     device: &windows::Win32::Graphics::Direct3D12::ID3D12Device,
     size: [u32; 2],
     format: i32,
@@ -481,7 +754,7 @@ fn run_on_stand_ins(
 
 /// Closes `list`, runs it on a queue of its own and waits for the card,
 /// at most 30 seconds, the device still there after.
-fn run_and_wait(
+pub(super) fn run_and_wait(
     device: &windows::Win32::Graphics::Direct3D12::ID3D12Device,
     list: &windows::Win32::Graphics::Direct3D12::ID3D12GraphicsCommandList,
 ) {
@@ -579,4 +852,86 @@ fn packs_the_sizes_the_panels_read() {
     let wide = super::record::packed([70_000, 1], [2, 3]);
     assert_eq!(super::record::unpacked(wide), Some(([0xFFFF, 1], [2, 3])));
     assert_eq!(super::record::unpacked(0), None);
+}
+
+/// A present tags the frame without the interface wherever it has one; the
+/// game's interface with it only where no panel of Ravana's shows, as the
+/// two must make the picture, and the interface is then put back over
+/// generated frames; without it, the panels' layer while they show.
+#[test]
+fn a_present_tags_what_makes_its_picture() {
+    use super::generation::{InterfaceTag, Parts};
+    let cases = [
+        ((true, true, false), true, InterfaceTag::Game, true),
+        ((true, true, true), true, InterfaceTag::Untagged, false),
+        ((true, false, false), true, InterfaceTag::Untagged, false),
+        ((true, false, true), true, InterfaceTag::Untagged, false),
+        ((false, true, false), false, InterfaceTag::Untagged, false),
+        ((false, false, true), false, InterfaceTag::Panels, false),
+        ((false, true, true), false, InterfaceTag::Panels, false),
+        ((false, false, false), false, InterfaceTag::Untagged, false),
+    ];
+    for ((hudless, interface, panels), tagged, laid, recompose) in cases {
+        let parts = Parts::of(hudless, interface, panels);
+        assert_eq!(
+            (parts.hudless, parts.interface, parts.recompose()),
+            (tagged, laid, recompose),
+            "{hudless} {interface} {panels}"
+        );
+    }
+}
+
+/// The history starts again at a present where the upscaling says so,
+/// where upscalings between were never presented, and where generation
+/// switches on; an upscaling no present took passes its reset on to the
+/// one taking its place, one presented does not.
+#[test]
+fn history_starts_again_where_frames_were_lost() {
+    use super::generation::{carried_reset, starts_again};
+    assert!(!starts_again(6, 5, true, false));
+    assert!(starts_again(6, 5, true, true));
+    assert!(
+        starts_again(7, 5, true, false),
+        "upscaling 6 never presented"
+    );
+    assert!(starts_again(6, 5, false, false), "generation switches on");
+    assert!(carried_reset(6, 5, true));
+    assert!(!carried_reset(5, 5, true), "presented already");
+    assert!(!carried_reset(6, 5, false));
+    assert_eq!(
+        super::generation::shown_each(),
+        1,
+        "one frame while it does not run"
+    );
+}
+
+/// The constants mark motion vectors that are not valid with the largest
+/// float, as Streamline's header has it, and a far plane at infinity where
+/// the game's flags say so makes the lens of an endless depth range.
+#[test]
+fn constants_mark_invalid_motion_and_endless_depth() {
+    let camera = View {
+        render: [1485, 835],
+        output: [2560, 1440],
+        near: 0.15,
+        far: 10_000.0,
+        flags: plan::INVERTED_DEPTH | plan::INFINITE_DEPTH,
+        ..view(0)
+    };
+    let constants = camera.constants([1.0; 2], [1.0; 2]);
+    assert_eq!(constants.planes[4], f32::MAX);
+    assert_eq!(
+        constants.planes[1], 10_000.0,
+        "the far plane as the game names it"
+    );
+    let endless = Lens::of(0.15, f32::INFINITY, camera.fov_y, 1485.0 / 835.0, true).unwrap();
+    assert_eq!(constants.matrices[0], endless.matrix());
+    let bounded = View {
+        flags: plan::INVERTED_DEPTH,
+        ..camera
+    };
+    assert_ne!(
+        bounded.constants([1.0; 2], [1.0; 2]).matrices[0],
+        endless.matrix()
+    );
 }

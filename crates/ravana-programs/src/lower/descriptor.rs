@@ -6,11 +6,16 @@
 //! keeps the title's order, or the raw twin of that slot.
 
 use super::attempt::{Attempt, Form};
-use crate::dxil::op::properties;
+use super::operand::inline;
+use super::options::HostFacts;
+use super::reads::{self, IndexSource, PickedIndex, PickedRead, TableRead, ViewNeed};
+use crate::dxil::op::{Operation, properties};
 use crate::dxil::{self, Binary, Cast, Predicate};
-use crate::emit::binding::HostWord;
+use crate::emit::binding::{HostWord, REPORT_BYTES, REPORTS, report_slot};
 use crate::emit::program::HeapAccess;
-use crate::front::ir::Site;
+use crate::front::ir::{Def, Op, Site, Value};
+use crate::isa::effects::Register;
+use crate::isa::fields::{Field, NULL};
 use crate::native::{Binding, ResourceKind, RootKind, RootParameter};
 use crate::trace::{Address, Base, Role, Source};
 
@@ -33,6 +38,13 @@ const CONSTANT_RESOURCE: &str = "a constant resource descriptor";
 
 /// Why a descriptor loaded from anything but a table or a heap is refused.
 const OUTSIDE_HEAPS: &str = "a descriptor outside the heaps";
+
+/// Why a check on made-up views cannot give a program a view read from a
+/// place no table or heap gives.
+const UNPLACED: &str = "a view read outside the tables and heaps";
+
+/// Why a check on made-up views cannot give a program an ordered view.
+const ORDERED_READ: &str = "an ordered view";
 
 /// The bytes of a console view descriptor, as a shift.
 const VIEW_SHIFT: u32 = 5;
@@ -63,6 +75,23 @@ const BUILDER_BELOW: u32 = 16 << 20;
 /// The span around a root view the structure builder reaches, from
 /// [`BUILDER_BELOW`] below it, in bytes.
 const BUILDER_SPAN: u32 = 80 << 20;
+
+/// The code of an atomic add, as the host's atomics take it.
+const ADD: u32 = 0;
+
+/// What a heap index is picked for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Pick {
+    /// A sampler of the sampler heap.
+    Sampler,
+    /// A view the program reaches through its handle, whose reads past the
+    /// title slots it reports where the host takes reports.
+    Reported,
+    /// A view's index read for something else, as the host's stride word
+    /// beside it, or chosen by a join or a condition, reported nowhere, so
+    /// that no lane is counted twice.
+    Unreported,
+}
 
 /// Why a sample whose sampler the trace does not follow is refused.
 const UNTRACKED_SAMPLER: &str = "an untracked sampler";
@@ -348,7 +377,7 @@ impl<'a> Attempt<'a> {
         if let Some(&made) = self.heap_handles.get(&key) {
             return Ok(made);
         }
-        let index = self.heap_index(load, first, true)?;
+        let index = self.heap_index(load, first, Pick::Sampler)?;
         let handle = self.out.heap(
             self.current,
             index,
@@ -360,6 +389,7 @@ impl<'a> Attempt<'a> {
             },
         );
         self.heap_handles.insert(key, handle);
+        self.note_read(load, first, ViewNeed::Sampler { comparison });
         Ok(handle)
     }
 
@@ -518,8 +548,9 @@ impl<'a> Attempt<'a> {
         if let Some(&made) = self.heap_handles.get(&key) {
             return Ok(made);
         }
-        let index = self.heap_index(load, first, false)?;
+        let index = self.heap_index(load, first, Pick::Reported)?;
         if let Need::Texture { ordered: true, .. } = need {
+            reads::unseen(ORDERED_READ);
             let non_uniform = self.trace.waterfall.loads.contains(&load);
             let handle = self
                 .out
@@ -546,7 +577,130 @@ impl<'a> Attempt<'a> {
             },
         );
         self.heap_handles.insert(key, handle);
+        self.note_read(load, first, ViewNeed::of(need));
         Ok(handle)
+    }
+
+    /// Notes, for a check that runs the program on made-up views, the view
+    /// a descriptor loaded by `load` from its dword `first` names, taken as
+    /// `need`: its table's root parameter, none for a heap, and its byte
+    /// there where the program names the place outright, else that the
+    /// program picks views there at places it computes.
+    pub(super) fn note_read(&self, load: Site, first: u32, need: ViewNeed) {
+        let placed = self
+            .trace
+            .accesses
+            .get(&load)
+            .and_then(|address| match address.base {
+                Base::Parameter(place) => Some((self.native.layout.get(place)?, address)),
+                _ => None,
+            });
+        let Some((parameter, address)) = placed else {
+            return reads::unseen(UNPLACED);
+        };
+        let table = match parameter.kind {
+            RootKind::Table => Some(u32::from(parameter.slot)),
+            RootKind::ResourceHeap | RootKind::SamplerHeap => None,
+            _ => return reads::unseen(UNPLACED),
+        };
+        let byte = address.offset.wrapping_add(4 * first);
+        if let Some(computed) = address.computed {
+            let index = self.picked_index(computed);
+            return reads::picked(PickedRead {
+                table,
+                byte,
+                need,
+                index,
+            });
+        }
+        reads::note(TableRead { table, byte, need });
+    }
+
+    /// Where the index the computed part `computed` of a picked
+    /// descriptor's place comes from, for a check that plants a slot there:
+    /// a root constant, or a dword of a constant buffer whose descriptor a
+    /// table or the heap holds at a place named outright, read by an
+    /// `s_buffer_load_dword*` at a constant byte; either shifted left by a
+    /// constant first or not. None for anything else.
+    fn picked_index(&self, computed: Value) -> Option<PickedIndex> {
+        let (value, shift) = match self.written_by(computed) {
+            Some((op, 0)) if op.machine.name() == "s_lshl_b32" => {
+                let shift = constant_operand(op, 1)?;
+                (scalar_operand(op, 0)?, shift & 31)
+            }
+            _ => (computed, 0),
+        };
+        if let Some(&(place, dword)) = self.trace.params.get(&value) {
+            let parameter = self.native.layout.get(place)?;
+            let source = IndexSource::Root {
+                parameter: u32::from(parameter.slot),
+                dword,
+            };
+            return (parameter.kind == RootKind::Constants)
+                .then_some(PickedIndex { source, shift });
+        }
+        let (op, dword) = self.written_by(value)?;
+        let memory = op.fields.memory?;
+        let plain_offset = match memory.soffset {
+            None => true,
+            Some(Field::Scalar { code, .. }) => code == NULL,
+            Some(_) => false,
+        };
+        if !op.machine.name().starts_with("s_buffer_load_dword") || !plain_offset {
+            return None;
+        }
+        let Def::Op { site, .. } = self.defs.get(value.0 as usize).copied()? else {
+            return None;
+        };
+        let source = self
+            .trace
+            .descriptors
+            .iter()
+            .find(|descriptor| descriptor.site == site && descriptor.role == Role::Resource)
+            .map(|descriptor| &descriptor.source)?;
+        let &Source::Loaded { load, first } = source else {
+            return None;
+        };
+        let address = self.trace.accesses.get(&load)?;
+        let Base::Parameter(place) = address.base else {
+            return None;
+        };
+        let parameter = self.native.layout.get(place)?;
+        let table = match parameter.kind {
+            RootKind::Table => Some(u32::from(parameter.slot)),
+            RootKind::ResourceHeap => None,
+            _ => return None,
+        };
+        if address.computed.is_some() {
+            return None;
+        }
+        let constants = memory.offset.cast_unsigned() / 4;
+        let source = IndexSource::Constants {
+            table,
+            byte: address.offset.wrapping_add(4 * first),
+            dword: constants.wrapping_add(dword),
+        };
+        Some(PickedIndex { source, shift })
+    }
+
+    /// The instruction writing `value`, with the dword of its destination,
+    /// or of the data a scalar load reads into, `value` is.
+    fn written_by(&self, value: Value) -> Option<(&'a Op, u32)> {
+        let Def::Op { site, write } = self.defs.get(value.0 as usize).copied()? else {
+            return None;
+        };
+        let op = self.ir.blocks.get(site.block)?.ops.get(site.op)?;
+        let &(register, _) = op.writes.get(write)?;
+        let destination = op
+            .fields
+            .destination
+            .or_else(|| op.fields.memory.and_then(|memory| memory.data))?;
+        let first = match destination {
+            Field::Scalar { code, .. } => Register::scalar(u16::from(code)),
+            Field::Vector { register, .. } => Register::vector(u16::from(register)),
+            _ => return None,
+        };
+        Some((op, u32::from(register.0.checked_sub(first.0)?)))
     }
 
     /// Whether the descriptor a load at `load` reads from its dword `first`
@@ -613,7 +767,10 @@ impl<'a> Attempt<'a> {
     /// from its dword `first`, in the current block: the byte its table
     /// starts at in the heap, 0 for a heap, with the load's address and
     /// the dwords before the descriptor, in console descriptors of 32
-    /// bytes a view and 16 a sampler.
+    /// bytes a view and 16 a sampler, as `pick` says. A view index of a
+    /// title slot past those the host shows, as [`Attempt::past_title`]
+    /// finds, is the null slot's, and a view picked for its handle reports
+    /// its reads there where the host takes reports.
     ///
     /// # Errors
     ///
@@ -623,8 +780,9 @@ impl<'a> Attempt<'a> {
         &mut self,
         load: Site,
         first: u32,
-        sampler: bool,
+        pick: Pick,
     ) -> Result<dxil::Value, &'static str> {
+        let sampler = pick == Pick::Sampler;
         let address = *self.trace.accesses.get(&load).ok_or(OUTSIDE_HEAPS)?;
         let Base::Parameter(place) = address.base else {
             return Err(OUTSIDE_HEAPS);
@@ -654,7 +812,184 @@ impl<'a> Attempt<'a> {
             byte = self.binary(Binary::Add, byte, computed);
         }
         let shift = self.int(if sampler { SAMPLER_SHIFT } else { VIEW_SHIFT });
-        Ok(self.binary(Binary::LShr, byte, shift))
+        let index = self.binary(Binary::LShr, byte, shift);
+        if sampler {
+            return Ok(index);
+        }
+        let Some(past) = self.past_title(kind, start, index) else {
+            return Ok(index);
+        };
+        let reported = if pick == Pick::Reported {
+            self.reported_title(kind, start, index)
+        } else {
+            None
+        };
+        if let Some(reported) = reported {
+            self.report_reads(reported, past);
+        }
+        let null = self.int(self.host.null_slot);
+        Ok(self.select(past, null, index))
+    }
+
+    /// Whether the view heap index `index`, of a parameter of `kind` whose
+    /// table starts at byte `start`, is a title slot past those the host
+    /// shows, `title_slots`: any index of the heap itself at or past them,
+    /// and one of a table starting below them, as a table among the
+    /// title's slots is; never one of a table starting at or past them, as
+    /// a table made afresh in the host's own slots reads its own there.
+    /// None where the host shows every title slot or has no null slot.
+    fn past_title(
+        &mut self,
+        kind: RootKind,
+        start: dxil::Value,
+        index: dxil::Value,
+    ) -> Option<dxil::Value> {
+        let HostFacts {
+            null_slot,
+            title_slots,
+            ..
+        } = self.host;
+        if null_slot == 0 || title_slots == 0 || title_slots >= null_slot {
+            return None;
+        }
+        let limit = self.int(title_slots);
+        let past = self.compare(Predicate::UGe, index, limit);
+        match kind {
+            RootKind::ResourceHeap => Some(past),
+            RootKind::Table => {
+                let shift = self.int(VIEW_SHIFT);
+                let base = self.binary(Binary::LShr, start, shift);
+                let among = self.compare(Predicate::ULt, base, limit);
+                Some(self.binary(Binary::And, past, among))
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether the view heap index `index`, of a parameter of `kind` whose
+    /// table starts at byte `start`, is a title slot at or past the first
+    /// whose reads the host has reported, as [`Attempt::past_title`] finds
+    /// one past those kept; none where the host takes no reports, where the
+    /// program's stage cannot write a view without moving the depth test, or
+    /// where the program is lowered for lane pairs, whose rewrite takes no
+    /// wave operation a lane reaches alone.
+    fn reported_title(
+        &mut self,
+        kind: RootKind,
+        start: dxil::Value,
+        index: dxil::Value,
+    ) -> Option<dxil::Value> {
+        let HostFacts {
+            null_slot,
+            title_slots,
+            report_from,
+            ..
+        } = self.host;
+        if null_slot == 0
+            || report_from == 0
+            || report_from > title_slots
+            || self.modes.lane_pairs
+            || !self.out.reports_views()
+        {
+            return None;
+        }
+        let from = self.int(report_from);
+        let reached = self.compare(Predicate::UGe, index, from);
+        match kind {
+            RootKind::ResourceHeap => Some(reached),
+            RootKind::Table => {
+                let shift = self.int(VIEW_SHIFT);
+                let base = self.binary(Binary::LShr, start, shift);
+                let limit = self.int(title_slots);
+                let among = self.compare(Predicate::ULt, base, limit);
+                Some(self.binary(Binary::And, reached, among))
+            }
+            _ => None,
+        }
+    }
+
+    /// Reports the lanes of the wave that pick a view at or past the first
+    /// title slot reported, `reported` saying which lanes do and `past`
+    /// which of them are past the title slots kept, in the current block
+    /// and without a branch, as a descriptor may be read where no block can
+    /// be opened: the wave's sums of both, and where any lane picked one,
+    /// its first lane adds them at the program's place in the raw view of
+    /// the reports below the null slot and leaves the program's key beside
+    /// them, every other lane writing past the view's end, which drops it.
+    fn report_reads(&mut self, reported: dxil::Value, past: dxil::Value) {
+        let slot = report_slot(self.host.null_slot);
+        let program = self.program;
+        let place = u32::try_from(program % u64::from(REPORTS)).unwrap_or(0) * REPORT_BYTES;
+        let key = [program & u64::from(u32::MAX), program >> 32]
+            .map(|half| u32::try_from(half).unwrap_or(0));
+        let lanes = self.wave_sum(reported);
+        let beyond = self.wave_sum(past);
+        let lane = self.lane_index();
+        let first = self.first_lane_of(lane);
+        let leading = self.compare(Predicate::Eq, lane, first);
+        let none = self.int(0);
+        let any = self.compare(Predicate::Ne, lanes, none);
+        let writes = self.binary(Binary::And, leading, any);
+        let [kept, dropped] = [place, REPORTS * REPORT_BYTES].map(|byte| self.int(byte));
+        let base = self.select(writes, kept, dropped);
+        let at = self.int(slot);
+        let handle = self.out.heap(
+            self.current,
+            at,
+            HeapAccess {
+                sampler: false,
+                non_uniform: false,
+                properties: [properties::RAW_BUFFER | properties::WRITABLE, 0],
+                bounded: true,
+            },
+        );
+        let undefined = self.out.module.undef(self.out.types.int);
+        for (offset, count) in [(0, lanes), (4, beyond)] {
+            let skip = self.int(offset);
+            let byte = self.binary(Binary::Add, base, skip);
+            self.atomic_call(handle, [byte, undefined, undefined], (ADD, None), count);
+        }
+        let skip = self.int(8);
+        let byte = self.binary(Binary::Add, base, skip);
+        let words = key.map(|half| self.int(half));
+        self.store_raw(handle, [byte, undefined], &words);
+    }
+
+    /// The lanes of the wave in which `bit` holds, counted as the wave's
+    /// sum of it as a dword, in the current block.
+    fn wave_sum(&mut self, bit: dxil::Value) -> dxil::Value {
+        let types = self.out.types;
+        let dword = self.widen(bit);
+        let function = self.out.module.operation(
+            Operation::WaveActiveOp,
+            types.int,
+            types.int,
+            &[types.int, types.byte, types.byte],
+        );
+        let sum = self.out.module.i8(0);
+        let unsigned = self.out.module.i8(1);
+        self.out.module.call_operation(
+            self.current,
+            function,
+            Operation::WaveActiveOp,
+            &[dword, sum, unsigned],
+        )
+    }
+
+    /// The dword `value` holds in the first lane of the wave running, read
+    /// in the current block.
+    fn first_lane_of(&mut self, value: dxil::Value) -> dxil::Value {
+        let int = self.out.types.int;
+        let function = self
+            .out
+            .module
+            .operation(Operation::WaveReadLaneFirst, int, int, &[int]);
+        self.out.module.call_operation(
+            self.current,
+            function,
+            Operation::WaveReadLaneFirst,
+            &[value],
+        )
     }
 
     /// The stride the host's table gives the view a descriptor loaded by
@@ -697,7 +1032,7 @@ impl<'a> Attempt<'a> {
         if let Some(&made) = self.heap_handles.get(&key) {
             return Ok(made);
         }
-        let index = self.heap_index(load, first, false)?;
+        let index = self.heap_index(load, first, Pick::Unreported)?;
         let last = self.int(LAST_STRIDE);
         let inside = self.compare(Predicate::ULt, index, last);
         let slot = self.select(inside, index, last);
@@ -754,3 +1089,20 @@ fn immediate_leaves(source: &Source, depth: usize, found: &mut Vec<[u32; 4]>) ->
 
 /// The joins of immediate samplers followed into one another.
 const IMMEDIATE_DEPTH: usize = 8;
+
+/// The constant source `index` of `op` gives, where it is one.
+fn constant_operand(op: &Op, index: usize) -> Option<u32> {
+    match op.fields.sources.get(index).copied().flatten()? {
+        Field::Inline(code) => inline(code),
+        Field::Literal(literal) => Some(literal),
+        _ => None,
+    }
+}
+
+/// The value the scalar source `index` of `op` reads, where it reads one.
+fn scalar_operand(op: &Op, index: usize) -> Option<Value> {
+    match op.fields.sources.get(index).copied().flatten()? {
+        Field::Scalar { code, .. } if code != NULL => op.read(Register::scalar(u16::from(code))),
+        _ => None,
+    }
+}

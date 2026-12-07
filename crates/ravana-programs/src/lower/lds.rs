@@ -670,8 +670,10 @@ impl Attempt<'_> {
         self.group_wait(mode);
     }
 
-    /// The group's barrier of the mode bits `mode`, in the current block.
+    /// The group's barrier of the mode bits `mode`, in the current block,
+    /// a meeting of the region it stands in.
     pub(super) fn group_wait(&mut self, mode: u32) {
+        self.met(self.current);
         let int = self.out.types.int;
         let void = self.out.types.void;
         let function = self

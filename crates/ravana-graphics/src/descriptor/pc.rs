@@ -1,20 +1,24 @@
 //! The card side of the title's shader-visible descriptor heaps, spec 05
 //! 3.11, 3.12, 3.14 and 3.25 at their plainest: a PC heap made the first
 //! time anything asks a title heap for it, the title's slots mirrored one
-//! for one and scratch slots after them, every slot null at first. A slot
+//! for one and scratch slots past them, on a capped card just below the
+//! null slot whatever the title heap, every slot null at first. A slot
 //! the title writes is made from its record, built in this thread's
 //! staging slot and copied in; scratch slots are taken in runs by the
-//! lists that bind views of their own and given back once those lists
-//! have run. With `RAVANA_BUFFER_VIEWS_FOR_DRAWS=1` a view of buffer
-//! memory made not for a draw, as the title writes it or a round follows
-//! it, looks nothing up: no copy of title memory is found or made, nor its
-//! window on the card, and the slot shows the null of its kind until a
-//! draw that reads it makes it, as spec 05 3.12 leaves such views.
+//! lists that bind views of their own and given back once the card has
+//! run those lists, [`super::scratch`]. With
+//! `RAVANA_BUFFER_VIEWS_FOR_DRAWS=1` a view of buffer memory made not for
+//! a draw, as the title writes it or a round follows it, looks nothing up:
+//! no copy of title memory is found or made, nor its window on the card,
+//! and the slot shows the null of its kind until a draw that reads it
+//! makes it, as spec 05 3.12 leaves such views.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::time::Duration;
 
 use ravana_core::switches::{Flag, Number, Rule};
 use windows::Win32::Graphics::Direct3D12::{
@@ -26,7 +30,7 @@ use windows::Win32::Graphics::Direct3D12::{
     D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, D3D12_FILTER_MIN_MAG_MIP_POINT, D3D12_SAMPLER_DESC,
     D3D12_SHADER_RESOURCE_VIEW_DESC, D3D12_SHADER_RESOURCE_VIEW_DESC_0, D3D12_SRV_DIMENSION_BUFFER,
     D3D12_SRV_DIMENSION_TEXTURE2D, D3D12_TEX2D_SRV, D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
-    D3D12_UNORDERED_ACCESS_VIEW_DESC, ID3D12DescriptorHeap, ID3D12Device,
+    D3D12_UNORDERED_ACCESS_VIEW_DESC, ID3D12DescriptorHeap, ID3D12Device, ID3D12Resource,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R32_TYPELESS, DXGI_FORMAT_R32_UINT,
@@ -36,6 +40,7 @@ use super::VIEWS;
 use super::heap::DescriptorHeap;
 use super::record::{self, VIEW_TAG};
 use super::sampler::pc_sampler;
+use super::scratch::Scratch;
 use super::standin;
 use super::table;
 use super::view::TitleView;
@@ -43,6 +48,7 @@ use super::write::view_at;
 use crate::host::Host;
 use crate::list::host::HostList;
 use crate::memory::factory::{self, Buffer, Kind};
+use crate::object::Object;
 use crate::resource::copies::{self, Ask};
 use crate::resource::formats::{
     ResourceDescription, element, family, linear, pc_format, read_format, typeless,
@@ -54,16 +60,12 @@ use crate::resource::placed::placed_texture;
 use crate::resource::targets::Shape;
 use crate::resource::tokens;
 
-/// The view limit at or above which a card is not capped.
-const UNCAPPED: u32 = 1_000_000;
+/// The view limit at or above which a card is not capped: the views a
+/// capped card's heap holds, as translated programs are told.
+const UNCAPPED: u32 = ravana_programs::emit::binding::CAPPED_HEAP;
 
-/// The least scratch a view heap keeps.
-const LEAST_SCRATCH: u32 = 262_144;
-
-/// The scratch a capped card's view heap keeps unless asked otherwise:
-/// the least, as the spec's heap keeps 262,144 dynamic slots and mirrors
-/// the rest of the card's limit.
-const CAPPED_SCRATCH: u32 = LEAST_SCRATCH;
+/// The least scratch a view heap keeps, as translated programs are told.
+const LEAST_SCRATCH: u32 = ravana_programs::emit::binding::LEAST_SCRATCH;
 
 /// The most scratch an uncapped card's view heap keeps unless asked
 /// otherwise.
@@ -103,21 +105,39 @@ thread_local! {
 pub struct Sizing {
     /// Slots of the PC heap.
     pub slots: u32,
-    /// Slots kept for scratch, after the mirrored ones.
+    /// Slots kept for scratch, from `ring` on.
     pub scratch: u32,
     /// The title's slots mirrored one for one.
     pub mirrored: u32,
     /// Whether the title's heap was cut to fit.
     pub cut: bool,
+    /// The first scratch slot: on a capped card always the one past the
+    /// title slots translated programs are told of, so no title slot below
+    /// it is ever scratch, elsewhere the one past the mirrored slots.
+    pub ring: u32,
+}
+
+impl Sizing {
+    /// The layout with its last scratch slot, on a capped card the one
+    /// below the null slot, kept for the raw view the programs' reports
+    /// land in.
+    #[must_use]
+    pub const fn keeping_report(self) -> Self {
+        Self {
+            scratch: self.scratch.saturating_sub(1),
+            ..self
+        }
+    }
 }
 
 /// The layout of a PC view heap for a title heap of `count` slots, with
 /// the null slot at `null` (none without a card), twins or not, and
 /// `asked` scratch slots if `RAVANA_DYNAMIC_SLOTS` gives some: a capped
 /// card keeps 262,144 scratch slots unless asked, between 262,144 and half
-/// its views, and mirrors what is left below its null slot; an uncapped
-/// one keeps what the title leaves up to 2^20, at least 262,144; twins
-/// make the heap 2^22 slots.
+/// its views, just below its null slot, and mirrors what is left of the
+/// title's below them, the slots between a smaller title heap and them
+/// null; an uncapped one keeps what the title leaves up to 2^20, at least
+/// 262,144, right past the mirrored slots; twins make the heap 2^22 slots.
 pub fn view_sizing(count: u32, null: Option<u32>, twins: bool, asked: Option<u32>) -> Sizing {
     let Some(null) = null else {
         let scratch = asked.unwrap_or(UNCAPPED_SCRATCH).max(LEAST_SCRATCH);
@@ -126,118 +146,33 @@ pub fn view_sizing(count: u32, null: Option<u32>, twins: bool, asked: Option<u32
             scratch,
             mirrored: count,
             cut: false,
+            ring: count,
         };
     };
-    let scratch = if null < UNCAPPED {
-        let most = (null / 2).max(LEAST_SCRATCH);
-        (asked.unwrap_or(CAPPED_SCRATCH).clamp(LEAST_SCRATCH, most) & !1).min(null)
+    let capped = null < UNCAPPED;
+    let scratch = if capped {
+        ravana_programs::emit::binding::capped_scratch(null, asked)
     } else {
         null.saturating_sub(count)
             .min(asked.unwrap_or(UNCAPPED_SCRATCH))
             .max(LEAST_SCRATCH)
     };
     let fits = count.saturating_add(scratch) <= null;
+    let mirrored = if fits {
+        count
+    } else {
+        null.saturating_sub(scratch)
+    };
     Sizing {
         slots: if twins { 2 * TWIN_BASE } else { null + 1 },
         scratch,
-        mirrored: if fits {
-            count
-        } else {
-            null.saturating_sub(scratch)
-        },
+        mirrored,
         cut: !fits,
-    }
-}
-
-/// The scratch slots of a PC heap: which are taken, a cursor where the
-/// next search starts, the free count and the shortest run refused since
-/// slots were last given back.
-#[derive(Debug)]
-pub(crate) struct Ring {
-    /// A flag per scratch slot.
-    taken: Vec<bool>,
-    /// Where the next search starts.
-    cursor: u32,
-    /// Free slots.
-    free: u32,
-    /// The shortest run refused since slots were last given back.
-    refused: u32,
-}
-
-impl Ring {
-    /// A ring of `count` free slots.
-    pub(crate) fn new(count: u32) -> Self {
-        Self {
-            taken: vec![false; usize::try_from(count).unwrap_or(0)],
-            cursor: 0,
-            free: count,
-            refused: u32::MAX,
-        }
-    }
-
-    /// The first of `count` free slots in a row, the cursor's side first,
-    /// never wrapping round the ring's end; none when there is no such
-    /// run, which a run at least as long as one refused since the last
-    /// give-back is told without a search.
-    pub(crate) fn take(&mut self, count: u32) -> Option<u32> {
-        let length = u32::try_from(self.taken.len()).ok()?;
-        if count == 0 || count > length || count > self.free || count >= self.refused {
-            return None;
-        }
-        let found = self
-            .search(self.cursor, length, count)
-            .or_else(|| self.search(0, (self.cursor + count - 1).min(length), count));
-        let Some(first) = found else {
-            self.refused = self.refused.min(count);
-            return None;
-        };
-        for slot in first..first + count {
-            if let Some(flag) = self
-                .taken
-                .get_mut(usize::try_from(slot).unwrap_or(usize::MAX))
-            {
-                *flag = true;
-            }
-        }
-        self.free -= count;
-        self.cursor = (first + count) % length;
-        Some(first)
-    }
-
-    /// The first run of `count` free slots starting in `[from, to)` and
-    /// lying wholly before the ring's end.
-    fn search(&self, from: u32, to: u32, count: u32) -> Option<u32> {
-        let length = u32::try_from(self.taken.len()).ok()?;
-        let mut start = from;
-        while start < to && start + count <= length {
-            let blocked = (start..start + count)
-                .rev()
-                .find(|&slot| self.taken[usize::try_from(slot).unwrap_or(0)]);
-            match blocked {
-                None => return Some(start),
-                Some(slot) => start = slot + 1,
-            }
-        }
-        None
-    }
-
-    /// Gives back `count` slots from `first`, the ones taken among them
-    /// counted free again.
-    pub(crate) fn give_back(&mut self, first: u32, count: u32) {
-        let end = first.saturating_add(count);
-        let mut freed = 0;
-        for slot in first..end {
-            if let Some(flag) = self
-                .taken
-                .get_mut(usize::try_from(slot).unwrap_or(usize::MAX))
-                && *flag
-            {
-                *flag = false;
-                freed += 1;
-            }
-        }
-        self.free += freed;
-        self.refused = u32::MAX;
+        ring: if capped {
+            null.saturating_sub(scratch)
+        } else {
+            mirrored
+        },
     }
 }
 
@@ -259,19 +194,24 @@ pub struct PcHeap {
     /// Per mirrored slot, the record it was last made from; 0 for none.
     built: Box<[AtomicU64]>,
     /// Its scratch slots.
-    ring: Mutex<Ring>,
+    scratch: Scratch,
     /// A view heap's stride table, spec 05 3.14.7 and 3.27: a dword per
     /// slot in upload memory shaders read, as many as [`stride_bytes`]
     /// gives; none for samplers or when the host gave no memory.
     strides: Option<Buffer>,
     /// What each slot's view keeps alive while the slot names it, spec 05
     /// 2.8, in shards by slot.
-    held: Box<[Mutex<HashMap<u32, Held>>]>,
+    held: Box<[Mutex<HeldBySlot>]>,
     /// The gates of its slots, in shards by slot: a thread making a slot,
     /// or making it null, holds the slot's gate, so no other thread's view,
     /// stride word or held copy comes between its own.
     gates: Box<[Mutex<()>]>,
 }
+
+/// What a shard of a heap's slots keeps alive, by slot, hashed through
+/// `Spread` of the lists: the scratch slots of every list the card
+/// has run are let go of one by one on the relay.
+type HeldBySlot = HashMap<u32, Held, std::hash::BuildHasherDefault<crate::list::host::Spread>>;
 
 /// The shards a heap's held copies and gates are kept in: a slot's is its
 /// number past the last whole 512, so neighbouring slots, which the list
@@ -311,9 +251,9 @@ impl Drop for PcHeap {
 /// A view made in a staging slot, with the copy it shows, which its slot
 /// keeps alive; none for a sampler.
 #[derive(Debug)]
-struct Shows {
+pub(super) struct Shows {
     /// The copy the view shows.
-    held: Option<Held>,
+    pub(super) held: Option<Held>,
 }
 
 /// What a PC slot's view keeps alive while the slot names it.
@@ -373,22 +313,51 @@ impl PcHeap {
         }
     }
 
-    /// Takes `count` scratch slots in a row, spec 05 3.25.1: the first of
-    /// them as a slot of the heap, after the mirrored ones; none when no
-    /// such run is free, told at counts of refusals that are powers of
-    /// two. A list that takes them holds them until it has run.
+    /// Takes `count` scratch slots in a row, spec 05 3.25.1 and 3.25.4: the
+    /// first of them as a slot of the heap, from its first scratch slot; where
+    /// no such run is free while lists on the card hold enough slots, they
+    /// are waited for as the card runs those lists, for as long as
+    /// `RAVANA_SCRATCH_WAIT` lets, never on the threads that give them
+    /// back; none when no run is free by then, told at counts of refusals
+    /// that are powers of two with the slots taken and those lists on the
+    /// card hold. A list that takes them holds them until the card has run
+    /// it.
     pub fn take(&self, count: u32) -> Option<u32> {
-        let mut ring = self.ring.lock().unwrap_or_else(PoisonError::into_inner);
-        let taken = ring.take(count);
-        drop(ring);
+        let most = if crate::list::flights::lands_here() {
+            Duration::ZERO
+        } else {
+            super::scratch::wait_most()
+        };
+        let taken = self.scratch.take_waiting(count, most);
         if taken.is_none() {
             static REFUSED: AtomicU64 = AtomicU64::new(0);
             let refused = REFUSED.fetch_add(1, Ordering::Relaxed) + 1;
             if refused.is_power_of_two() {
-                tracing::warn!(target: "d3d12", count, refused, "no free scratch descriptor slots: a table is not made");
+                let (in_use, on_the_card) = self.scratch.held();
+                tracing::warn!(target: "d3d12", count, refused, in_use, on_the_card, slots = self.sizing.scratch, "no free scratch descriptor slots: a table is not made");
             }
         }
-        taken.map(|first| self.sizing.mirrored + first)
+        taken.map(|first| self.sizing.ring + first)
+    }
+
+    /// Takes `count` scratch slots in a row as [`PcHeap::take`] does,
+    /// waiting for none and saying nothing when none are free.
+    pub fn take_quietly(&self, count: u32) -> Option<u32> {
+        self.scratch
+            .take(count)
+            .map(|first| self.sizing.ring + first)
+    }
+
+    /// Counts `count` scratch slots a list took as held by it on the card,
+    /// its submission sent, until they are given back.
+    pub fn fly(&self, count: u32) {
+        self.scratch.fly(count);
+    }
+
+    /// Its scratch slots taken now, and those of them lists sent to the
+    /// card hold.
+    pub fn scratch_held(&self) -> (u32, u32) {
+        self.scratch.held()
     }
 
     /// The card address of its stride table, for the binder's root views
@@ -447,6 +416,15 @@ impl PcHeap {
         self.gates
             .get(shard(slot))
             .map(|gate| gate.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+
+    /// What slot `slot` keeps alive, when it keeps anything.
+    pub fn held(&self, slot: u32) -> Option<Held> {
+        let map = self.held.get(shard(slot))?;
+        map.lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&slot)
+            .cloned()
     }
 
     /// The texture's copy slot `slot` keeps alive, when it keeps one.
@@ -526,16 +504,21 @@ impl PcHeap {
     /// that took them does once it has run, letting go of what they held;
     /// slots before the scratch are left alone.
     pub fn give_back(&self, first: u32, count: u32) {
-        let Some(within) = first.checked_sub(self.sizing.mirrored) else {
+        self.give_back_taken(first, (count, count), false);
+    }
+
+    /// Gives back `count` scratch slots from heap slot `first` as
+    /// [`PcHeap::give_back`] does, of which only the first `used` were
+    /// made and may hold anything, held by a list sent to the card when
+    /// `flew`.
+    pub fn give_back_taken(&self, first: u32, (used, count): (u32, u32), flew: bool) {
+        let Some(within) = first.checked_sub(self.sizing.ring) else {
             return;
         };
-        for slot in first..first.saturating_add(count) {
+        for slot in first..first.saturating_add(used.min(count)) {
             self.hold(slot, None);
         }
-        self.ring
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .give_back(within, count);
+        self.scratch.give_back(within, count, flew);
     }
 }
 
@@ -546,21 +529,48 @@ fn dynamic_slots() -> Option<u32> {
         .and_then(|value| u32::try_from(value).ok())
 }
 
+/// The slots a PC view heap on a card of view limit `limit` shows of a
+/// title heap too large to show whole beside its scratch, as
+/// [`view_sizing`] lays one out and translated programs are told: a title
+/// slot at or past it reads the null slot.
+pub fn title_slots(limit: crate::views::ViewLimit) -> u32 {
+    ravana_programs::emit::binding::title_slots(limit.null_slot(), dynamic_slots())
+}
+
+/// The first title slot whose reads translated programs report on a card
+/// of view limit `limit`, with `RAVANA_PAST_READS=1`: the reads of title
+/// slots a heap keeping the spec's scratch would not show, the slots past
+/// those kept among them; 0 for none, the switch off or the card uncapped.
+pub fn report_from(limit: crate::views::ViewLimit) -> u32 {
+    if !crate::draw::past_title::reads_reported() {
+        return 0;
+    }
+    ravana_programs::emit::binding::report_from(limit.null_slot(), dynamic_slots())
+}
+
 /// The PC heap of a title heap of `kind` (views or samplers) and `count`
 /// slots on `host`, every slot null, spec 05 3.11.2 and 3.11.3; none,
 /// warned of, when the host refuses it. A title view heap larger than the
-/// card mirrors is cut, warned of.
+/// card mirrors is cut, warned of. Where programs report their reads, the
+/// view heap's last scratch slot holds the view the reports land in.
 pub fn make_heap(host: &Host, kind: u32, count: u32) -> Option<PcHeap> {
     let views = kind == VIEWS;
     let limit = host.views();
+    let reported = views && report_from(limit) != 0;
     let sizing = if views {
-        view_sizing(count, Some(limit.null_slot()), limit.twins, dynamic_slots())
+        let laid = view_sizing(count, Some(limit.null_slot()), limit.twins, dynamic_slots());
+        if reported {
+            laid.keeping_report()
+        } else {
+            laid
+        }
     } else {
         Sizing {
             slots: count.max(1),
             scratch: 0,
             mirrored: count,
             cut: false,
+            ring: count,
         }
     };
     if sizing.cut {
@@ -592,6 +602,16 @@ pub fn make_heap(host: &Host, kind: u32, count: u32) -> Option<PcHeap> {
     let gpu_start = unsafe { heap.GetGPUDescriptorHandleForHeapStart() }.ptr;
     let twins = if views { limit.twin_base() } else { 0 };
     fill_nulls(device, host_kind, cpu_start, increment, sizing.slots, twins)?;
+    if reported {
+        let at = ravana_programs::emit::binding::report_slot(limit.null_slot());
+        let offset = usize::try_from(u64::from(at) * u64::from(increment)).unwrap_or(0);
+        crate::draw::past_title::report_view(
+            host,
+            D3D12_CPU_DESCRIPTOR_HANDLE {
+                ptr: cpu_start + offset,
+            },
+        );
+    }
     HEAP_BYTES.fetch_add(heap_size(sizing.slots, increment), Ordering::Relaxed);
     let built = (0..sizing.mirrored).map(|_| AtomicU64::new(0)).collect();
     Some(PcHeap {
@@ -602,14 +622,14 @@ pub fn make_heap(host: &Host, kind: u32, count: u32) -> Option<PcHeap> {
         increment,
         sizing,
         built,
-        ring: Mutex::new(Ring::new(sizing.scratch)),
+        scratch: Scratch::new(sizing.scratch),
         strides: if views {
             factory::make(host, Kind::Upload, stride_bytes(sizing.slots))
         } else {
             None
         },
         held: (0..HELD_SHARDS)
-            .map(|_| Mutex::new(HashMap::new()))
+            .map(|_| Mutex::new(HeldBySlot::default()))
             .collect(),
         gates: (0..HELD_SHARDS).map(|_| Mutex::new(())).collect(),
     })
@@ -846,6 +866,18 @@ fn staging_slot(
 /// the record it is made from now, so a thread that waited there while
 /// another made the same record leaves the slot as that one made it.
 pub fn rebuild_slot(host: &Host, pc: &PcHeap, heap: &DescriptorHeap, slot: u32, for_draw: bool) {
+    rebuild_slot_with(host, pc, heap, (slot, for_draw), None);
+}
+
+/// [`rebuild_slot`] with the pick backlog's change held in `batch` when
+/// there is one, to be applied with a table's others.
+pub fn rebuild_slot_with(
+    host: &Host,
+    pc: &PcHeap,
+    heap: &DescriptorHeap,
+    (slot, for_draw): (u32, bool),
+    batch: Option<&mut crate::draw::backlog::Batch<'_>>,
+) {
     let Some(built) = pc.built.get(usize::try_from(slot).unwrap_or(usize::MAX)) else {
         return;
     };
@@ -874,7 +906,8 @@ pub fn rebuild_slot(host: &Host, pc: &PcHeap, heap: &DescriptorHeap, slot: u32, 
         })
         .flatten();
     let view = unsafe { view_at(handle) };
-    let stale = crate::draw::heap_pass::slot_made(heap, slot, view.as_ref(), for_draw);
+    let stale =
+        crate::draw::heap_pass::slot_made_with(heap, (slot, view.as_ref(), for_draw), batch);
     let slot_now = make_slot_in(host, pc, heap, (slot, slot), for_draw, old.as_ref());
     let made = slot_now == Slot::Made;
     let interim = levels::take_interim();
@@ -909,6 +942,8 @@ pub fn rebuild_slot(host: &Host, pc: &PcHeap, heap: &DescriptorHeap, slot: u32, 
 /// spec 07 3.5: as the copies held levels replaced give way to filled ones
 /// with more levels, each such slot's record is taken as never built.
 pub fn remake_holding(host: &Host, picked: impl Fn(&Arc<copies::PcTexture>) -> bool) {
+    views_moved();
+    super::kept::forget_holding(|held| matches!(held, Held::Texture(copy) if picked(copy)));
     super::heap::each_visible(|title| {
         let Some(pc) = title.card_side() else {
             return;
@@ -924,8 +959,9 @@ pub fn remake_holding(host: &Host, picked: impl Fn(&Arc<copies::PcTexture>) -> b
 /// taken as never built: a slot whose copy gave way, or a bake's source
 /// made again for a copy holding exactly the levels its view asks.
 pub fn remake_slot(host: &Host, pc: &PcHeap, heap: &DescriptorHeap, slot: u32, for_draw: bool) {
+    views_moved();
     if let Some(built) = pc.built.get(usize::try_from(slot).unwrap_or(usize::MAX)) {
-        built.store(0, Ordering::Release);
+        super::kept::forget(built.swap(0, Ordering::AcqRel));
     }
     rebuild_slot(host, pc, heap, slot, for_draw);
 }
@@ -938,6 +974,8 @@ pub fn remake_holding_memory(
     host: &Host,
     picked: impl Fn(&Arc<crate::memory::copy::Copy>) -> bool,
 ) {
+    views_moved();
+    super::kept::forget_holding(|held| matches!(held, Held::Memory(copy) if picked(copy)));
     super::heap::each_visible(|title| {
         let Some(pc) = title.card_side() else {
             return;
@@ -962,6 +1000,8 @@ pub fn null_slot(host: &Host, pc: &PcHeap, slot: u32, view: Option<&TitleView>, 
         return;
     };
     null_of(device, staging, view);
+    views_moved();
+    super::kept::forget(key);
     let _gate = pc.gate(slot);
     if pc.built_key(slot) != key {
         return;
@@ -990,6 +1030,45 @@ pub fn make_slot_at(
 ) -> bool {
     let _gate = pc.gate(pc_slot);
     make_slot_in(host, pc, heap, (title_slot, pc_slot), for_draw, None) == Slot::Made
+}
+
+/// [`make_slot_at`] for a table made afresh kept across lists: the view
+/// also copied to `kept`, a slot of the heap of kept tables, and, when it
+/// was made whole, with no stand-in and no levels in waiting, its stride
+/// word and what it holds given back for the kept table's entry; none for
+/// a view the kept table cannot stand for.
+pub fn make_slot_kept(
+    host: &Host,
+    pc: &PcHeap,
+    heap: &DescriptorHeap,
+    (title_slot, pc_slot): (u32, u32),
+    kept: D3D12_CPU_DESCRIPTOR_HANDLE,
+) -> Option<(u32, Option<Held>)> {
+    let _gate = pc.gate(pc_slot);
+    levels::take_interim();
+    standin::take_noted();
+    let made = make_slot_in(host, pc, heap, (title_slot, pc_slot), true, None) == Slot::Made;
+    let interim = levels::take_interim();
+    let standing = standin::take_noted();
+    let device = host.device();
+    let staging = staging_slot(device, pc.kind)?;
+    unsafe { device.CopyDescriptorsSimple(1, kept, staging, pc.kind) };
+    (made && !interim && standing.is_none()).then(|| (pc.stride(pc_slot), pc.held(pc_slot)))
+}
+
+/// Moved whenever an event makes slots again or null, as what a record's
+/// view shows may have changed with them.
+static VIEWS_MOVED: AtomicU64 = AtomicU64::new(0);
+
+/// Notes that slots are made again or null by an event.
+fn views_moved() {
+    VIEWS_MOVED.fetch_add(1, Ordering::Release);
+}
+
+/// The moves of slots made again or null by events so far, read before a
+/// record's view made readable since is trusted to show the same.
+pub fn views_moves() -> u64 {
+    VIEWS_MOVED.load(Ordering::Acquire)
 }
 
 /// What [`make_slot_in`] left in a slot.
@@ -1023,9 +1102,15 @@ fn make_slot_in(
         return Slot::Null;
     };
     let view = unsafe { view_at(handle) };
-    let shows = view
-        .as_ref()
-        .and_then(|view| make_view(host, staging, view, for_draw));
+    let key = if pc.kind == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER {
+        0
+    } else {
+        unsafe { record::read(handle, VIEW_TAG) }
+            .map_or(0, |(i, g)| u64::from(g) << 32 | u64::from(i))
+    };
+    let shows = view.as_ref().and_then(|view| {
+        super::kept::make(host, staging, key, |at| make_view(host, at, view, for_draw))
+    });
     let made = shows.is_some();
     if let (Some(old), Some(new)) = (before, view.as_ref()) {
         let kept = if !made && registry_waits_for(new) {
@@ -1230,6 +1315,30 @@ pub fn heaps_for(
     Some(bound)
 }
 
+/// The PC heaps to bind for the title's view and sampler heaps `title`, as
+/// [`heaps_for`] gives them, borrowed: each title heap's card side kept by
+/// `list` while it may run, taken no count of where the list keeps it
+/// already, and the fallback heap of its kind where there is none.
+pub fn heaps_bound(
+    host: &Host,
+    list: &mut HostList,
+    title: [usize; 2],
+) -> Option<[&'static ID3D12DescriptorHeap; 2]> {
+    let [views, samplers] = fallback_heaps(host)?;
+    let mut bound = [views, samplers];
+    for heap in title.into_iter().filter(|&heap| heap != 0) {
+        let object = std::ptr::with_exposed_provenance::<c_void>(heap);
+        let title: &'static DescriptorHeap = unsafe { Object::<DescriptorHeap>::state(object) };
+        let Some(pc) = title.card_ref() else {
+            continue;
+        };
+        let index = usize::from(pc.kind == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER);
+        bound[index] = pc.heap();
+        list.keep_card(pc, || title.made_card_side());
+    }
+    Some(bound)
+}
+
 /// The states shaders read a texture's copy in: pixel and non-pixel
 /// shader resource.
 pub const SHADER_READ: u32 = 0x40 | 0x80;
@@ -1279,6 +1388,64 @@ pub fn readable(host: &Host, list: &mut HostList, heap: &DescriptorHeap, slot: u
         }) => read_placed(host, list, &resource, &view, unordered.then_some(stores)),
         _ => {}
     }
+}
+
+/// The views a clear of the title's unordered view `view` on `list` reads,
+/// as D3D12 asks for them: the view made in this thread's staging slot,
+/// which the clear reads as it is recorded, and copied into scratch slot
+/// `slot` of the view heap `pc`, which it may read as it runs, the slot
+/// keeping alive the copy it shows; beside the staging slot's handle, the
+/// PC resource the view is over. The copy the view writes is made written
+/// by the list first, as a dispatch storing through the view makes it: a
+/// buffer's range brought up to date and declared written, a texture's
+/// copy marked written and wanted in unordered access. None for a view
+/// that is not an unordered one, one of a token's texture, which nothing
+/// writes, or one the PC would not take.
+pub fn clear_view(
+    host: &Host,
+    list: &mut HostList,
+    view: &TitleView,
+    (pc, slot): (&PcHeap, u32),
+) -> Option<(D3D12_CPU_DESCRIPTOR_HANDLE, ID3D12Resource)> {
+    let words = match view {
+        &TitleView::Unordered {
+            resource,
+            description,
+            ..
+        } => {
+            unsafe { read_resource(host, list, resource, description, Some(true)) };
+            description
+        }
+        TitleView::Placed {
+            unordered: true,
+            resource,
+            view: placed,
+        } if resource[0] == 1 || !tokens::is_token(placed_address(placed)) => {
+            read_placed(host, list, resource, placed, Some(true));
+            placed.first_chunk::<10>().copied()
+        }
+        _ => return None,
+    };
+    let device = host.device();
+    let staging = staging_slot(device, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)?;
+    let held = make_view(host, staging, view, true)?.held?;
+    let resource = match &held {
+        Held::Memory(copy) => copy.shader_buffer().resource.clone(),
+        Held::Texture(found) => copies::written_side(found, words.as_ref())
+            .texture()
+            .clone(),
+        Held::Registry(_) => return None,
+    };
+    unsafe {
+        device.CopyDescriptorsSimple(
+            1,
+            pc.cpu(slot),
+            staging,
+            D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+        );
+    };
+    pc.hold(slot, Some(held));
+    Some((staging, resource))
 }
 
 /// Makes slot `slot` of the title heap `heap`, a view of a token's
@@ -1404,29 +1571,54 @@ fn view_bytes(
     }
 }
 
+/// A copy of title memory, the first address a view covers in it and the
+/// bytes it covers.
+pub(crate) type CopyRange = (Arc<crate::memory::copy::Copy>, u64, u64);
+
 /// The copy a buffer view of the `width` bytes of title memory at
 /// `address`, described by `description`, reads, `unordered` or not, as
 /// its slot shows it, and the bytes it covers there: from its first
 /// element over its elements, in the copy holding the buffer or, where the
 /// view starts on no element of that copy, an exact copy of its own bytes,
 /// as [`buffer_source`] finds; the copy holding the buffer over its whole
-/// width for a view of no buffer description.
+/// width for a view of no buffer description. Beside it, whether it is
+/// settled: not where a buffer view found no copy and fell back to the
+/// copy holding its buffer, which a later ask may answer otherwise.
 pub(crate) fn shown_copy(
     host: &Host,
     (address, width): (u64, u64),
     description: Option<&[u32; 10]>,
     unordered: bool,
-) -> Option<(Arc<crate::memory::copy::Copy>, u64, u64)> {
+) -> Option<(CopyRange, bool)> {
     let (from, length) = view_bytes((address, width), description, unordered);
-    let shown = description
-        .filter(|words| words[1] == 1)
+    let described = description.filter(|words| words[1] == 1);
+    let shown = described
         .and_then(|words| buffer_source(host, address, width, words, unordered))
         .map(|(copy, _)| copy);
+    let settled = described.is_none() || shown.is_some();
     let copy = match shown {
         Some(copy) => copy,
         None => crate::memory::table::find(host, address, width)?,
     };
-    Some((copy, from, length))
+    Some(((copy, from, length), settled))
+}
+
+/// The copy [`shown_copy`] gives, the copy holding the bytes found through
+/// `list`, which keeps it for its later binds with `RAVANA_FIND_MEMO=1`.
+fn shown_copy_in(
+    host: &Host,
+    list: &mut HostList,
+    (address, width): (u64, u64),
+    description: Option<&[u32; 10]>,
+    unordered: bool,
+) -> Option<(Arc<crate::memory::copy::Copy>, u64, u64)> {
+    let (from, length) = view_bytes((address, width), description, unordered);
+    let held = list.copy_at(host, address, width)?;
+    let shown = description
+        .filter(|words| words[1] == 1)
+        .and_then(|words| buffer_source_in(host, Arc::clone(&held), address, words, unordered))
+        .map_or(held, |(copy, _)| copy);
+    Some((shown, from, length))
 }
 
 /// Makes the bytes of the `width` bytes of title memory at `address` that
@@ -1443,8 +1635,9 @@ pub(crate) fn read_buffer(
     description: Option<[u32; 10]>,
     unordered: Option<bool>,
 ) {
-    let shown = shown_copy(
+    let shown = shown_copy_in(
         host,
+        list,
         (address, width),
         description.as_ref(),
         unordered.is_some(),
@@ -2028,7 +2221,19 @@ pub fn buffer_source(
     words: &[u32; 10],
     unordered: bool,
 ) -> Option<(Arc<crate::memory::copy::Copy>, BufferView)> {
-    let copy = crate::memory::table::find(host, address, width)?;
+    let found = crate::memory::table::find(host, address, width)?;
+    buffer_source_in(host, found, address, words, unordered)
+}
+
+/// The copy and view [`buffer_source`] gives for the buffer view `words`
+/// of the buffer at `address`, the copy holding its bytes `copy`.
+fn buffer_source_in(
+    host: &Host,
+    copy: Arc<crate::memory::copy::Copy>,
+    address: u64,
+    words: &[u32; 10],
+    unordered: bool,
+) -> Option<(Arc<crate::memory::copy::Copy>, BufferView)> {
     let (start, length) = copy.range();
     let offset = address.checked_sub(start)?;
     let view = BufferView::of(words, unordered);
@@ -2335,8 +2540,21 @@ fn sampler_view(device: &ID3D12Device, at: D3D12_CPU_DESCRIPTOR_HANDLE, words: &
 mod tests {
     use std::sync::atomic::Ordering;
 
-    use super::{make_heap, null_slot, shard};
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+        D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, D3D12_SHADER_RESOURCE_VIEW_DESC,
+        D3D12_SHADER_RESOURCE_VIEW_DESC_0, D3D12_SRV_DIMENSION_TEXTURE2D, D3D12_TEX2D_SRV,
+        ID3D12Resource,
+    };
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM;
+    use windows::core::Interface;
+
+    use super::{Held, make_heap, make_view, null_slot, shard, staging_slot};
     use crate::descriptor::VIEWS;
+    use crate::descriptor::view::TitleView;
+    use crate::object::S_OK;
+    use crate::resource::formats::ResourceDescription;
+    use crate::resource::objects::create_at;
 
     /// A slot found stale or away is made null only while its built key is
     /// still the one it had then: one made since from another record keeps
@@ -2366,5 +2584,145 @@ mod tests {
         assert_ne!(shard(3), shard(3 + 64));
         assert_eq!(shard(3), shard(3 + 512));
         assert_eq!(shard(u32::MAX), 511);
+    }
+
+    /// A title object of `description` at `address`.
+    fn object_at(address: u64, description: &ResourceDescription) -> *mut std::ffi::c_void {
+        let mut out = std::ptr::null_mut();
+        let made = unsafe {
+            create_at(
+                std::ptr::null_mut(),
+                address,
+                &raw const *description,
+                0,
+                std::ptr::null(),
+                &ID3D12Resource::IID,
+                &raw mut out,
+            )
+        };
+        assert_eq!(made, S_OK);
+        out
+    }
+
+    /// Makes the view at `at` on `host` the null of a 2D texture.
+    fn blank(host: &crate::host::Host, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
+        let null = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Texture2D: D3D12_TEX2D_SRV {
+                    MipLevels: 1,
+                    ..Default::default()
+                },
+            },
+        };
+        unsafe {
+            host.device()
+                .CreateShaderResourceView(None, Some(&raw const null), at);
+        }
+    }
+
+    /// The bytes of the view at `at`, on the processor.
+    fn bytes(at: D3D12_CPU_DESCRIPTOR_HANDLE) -> [u8; 32] {
+        unsafe { std::ptr::with_exposed_provenance::<[u8; 32]>(at.ptr).read_unaligned() }
+    }
+
+    /// On the card: a buffer's and a texture's views kept per record are
+    /// the views made from their records, byte for byte, the kept one
+    /// given at the second asking with what it shows; a record let go, or
+    /// a view of a texture's copy that gives way, is made again, and so is
+    /// a view of a copy taken out of its texture's slot. The keys are of a
+    /// generation no record of the suite reaches, so the records other
+    /// tests let go meanwhile take none of them.
+    #[test]
+    fn kept_views_are_the_views_made() {
+        let _turn = crate::tests::host::CARD
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        ravana_sys::probe::install();
+        let Some(host) = crate::host::host() else {
+            return;
+        };
+        let Some(staging) = staging_slot(host.device(), D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
+        else {
+            return;
+        };
+        crate::descriptor::kept::TESTED.set(true);
+        let memory = vec![0_u8; 4 << 16];
+        let start = (memory.as_ptr().expose_provenance() as u64).next_multiple_of(1 << 16);
+        let buffer = object_at(
+            start,
+            &ResourceDescription {
+                dimension: 1,
+                width: 1 << 16,
+                height: 1,
+                depth_or_array: 1,
+                mips: 1,
+                samples: 1,
+                layout: 1,
+                ..ResourceDescription::default()
+            },
+        );
+        let texture = object_at(
+            start + (1 << 16),
+            &ResourceDescription {
+                dimension: 3,
+                width: 64,
+                height: 32,
+                depth_or_array: 1,
+                mips: 1,
+                format: 28,
+                samples: 1,
+                ..ResourceDescription::default()
+            },
+        );
+        let raw = [39, 1, 0x1688, 0, 0, 0, (1 << 16) / 4, 0, 1, 0];
+        let views = [
+            TitleView::Resource {
+                resource: buffer.expose_provenance(),
+                description: Some(raw),
+            },
+            TitleView::Resource {
+                resource: texture.expose_provenance(),
+                description: None,
+            },
+        ];
+        let first = (0x7E57_u64 << 32) | 0x5101;
+        for (key, view) in (first..).zip(views) {
+            let direct = make_view(host, staging, &view, true);
+            assert!(direct.is_some(), "{view:?} is not made");
+            let expected = bytes(staging);
+            let maker = |at| make_view(host, at, &view, true);
+            blank(host, staging);
+            let first = crate::descriptor::kept::make(host, staging, key, maker);
+            assert_eq!(bytes(staging), expected);
+            blank(host, staging);
+            let second = crate::descriptor::kept::make(host, staging, key, |_| None);
+            assert_eq!(bytes(staging), expected, "{view:?} kept differs");
+            assert_eq!(
+                first.as_ref().map(|shows| shows.held.is_some()),
+                second.as_ref().map(|shows| shows.held.is_some())
+            );
+            if let Some(Held::Texture(copy)) = second.as_ref().and_then(|shows| shows.held.as_ref())
+            {
+                copy.take_out();
+                let past = crate::descriptor::kept::make(host, staging, key, |_| None);
+                assert!(past.is_none(), "{view:?} kept past its copy's taking out");
+                continue;
+            }
+            crate::descriptor::kept::forget(key);
+            assert!(crate::descriptor::kept::make(host, staging, key, |_| None).is_none());
+        }
+        crate::descriptor::kept::TESTED.set(false);
+        assert_eq!(
+            unsafe { crate::object::release::<crate::resource::objects::Resource>(buffer) },
+            0
+        );
+        assert_eq!(
+            unsafe { crate::object::release::<crate::resource::objects::Resource>(texture) },
+            0
+        );
+        drop(memory);
     }
 }

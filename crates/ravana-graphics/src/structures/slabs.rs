@@ -2,16 +2,24 @@
 //! use. A structure lies in a range of a buffer of 64 MiB kept in the
 //! structures' state, cut on 256 bytes from the first free range that
 //! takes it; one past half a buffer has a buffer of its own, let go once
-//! its range is. A range is free again once nothing holds it: not the book
+//! its range is, and one of 64 MiB no range of is taken let go once another
+//! such stands spare. A range is free again once nothing holds it: not the book
 //! of structures, no top level built over it and no list that built,
 //! copied or read it, until that list is reset. Structures take 1 GiB at
 //! most. A call's builds share one scratch buffer of the card's own memory,
-//! taken from a pool by powers of two from 1 MiB and given back to it once
-//! the list that used it is reset.
+//! taken from a pool, the smallest kept that takes it if at most twice
+//! what one made for it would be, else one made the next multiple over it
+//! of a sixteenth of a power of two, 1 MiB at least; given back to the
+//! pool once the list that used it is reset. The pool keeps what the most
+//! scratch out at once over the last four to eight seconds needs, within a
+//! thirty-second of the card's line, and with the card over its line only
+//! the last four seconds' need, letting the largest go first.
 
+use std::cmp::Reverse;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_DESC,
@@ -22,6 +30,7 @@ use windows::Win32::Graphics::Direct3D12::{
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC};
 use windows::core::Interface;
 
+use super::reserved;
 use crate::host::Host;
 use crate::memory::factory::{self, Buffer, Kind};
 
@@ -37,8 +46,18 @@ pub(super) const MOST: u64 = 1 << 30;
 /// The least bytes of a scratch buffer.
 const SCRATCH_LEAST: u64 = 1 << 20;
 
-/// The most bytes of scratch buffers the pool keeps.
-const SCRATCH_KEPT: u64 = 256 << 20;
+/// The parts of the power of two over an ask that a scratch buffer made
+/// for it is a multiple of one of.
+const SCRATCH_PARTS: u64 = 16;
+
+/// The scratch kept takes at most the card's line over this.
+const SCRATCH_LINE_SHARE: u64 = 32;
+
+/// The most bytes of scratch kept where the card tells no line.
+const SCRATCH_KEPT_UNKNOWN: u64 = 256 << 20;
+
+/// How long a window of the scratch's need lasts.
+const SCRATCH_WINDOW: Duration = Duration::from_secs(4);
 
 /// A range of a buffer of structures, free again once dropped.
 #[derive(Debug)]
@@ -168,12 +187,16 @@ pub(super) fn bytes() -> u64 {
 /// A range of `len` bytes for a structure on `host`, on [`ALIGNMENT`]: of
 /// the first buffer with room, else of one made for it, the size of
 /// [`SLAB`], or its own past half of one; buffers made for one structure
-/// whose range went are let go first. None when [`MOST`] would be passed or
-/// the device refuses the buffer.
+/// whose range went are let go first, and shared ones no range of is taken
+/// but the first such. None when [`MOST`] would be passed or the device
+/// refuses the buffer.
 pub(super) fn take(host: &Host, len: u64) -> Option<Arc<Range>> {
     let len = len.max(1).div_ceil(ALIGNMENT) * ALIGNMENT;
     let mut slabs = SLABS.lock().unwrap_or_else(PoisonError::into_inner);
-    let (idle, kept): (Vec<_>, Vec<_>) = slabs.drain(..).partition(|slab| slab.own && slab.idle());
+    let mut spare = false;
+    let (idle, kept): (Vec<_>, Vec<_>) = slabs
+        .drain(..)
+        .partition(|slab| let_go(slab.idle(), slab.own, &mut spare));
     *slabs = kept;
     if !idle.is_empty() {
         note_bytes(&slabs);
@@ -193,6 +216,15 @@ pub(super) fn take(host: &Host, len: u64) -> Option<Arc<Range>> {
     slabs.push(slab);
     note_bytes(&slabs);
     range
+}
+
+/// Whether a buffer of structures goes: `idle` when no range of it is
+/// taken, `own` when made for one structure, and `spare` whether an idle
+/// shared one stands kept already, which it then says.
+pub(super) fn let_go(idle: bool, own: bool, spare: &mut bool) -> bool {
+    let gone = idle && (own || *spare);
+    *spare |= idle && !own;
+    gone
 }
 
 /// The buffers of structures and their bytes.
@@ -267,50 +299,213 @@ fn made(host: &Host, size: u64, own: bool) -> Option<Slab> {
     })
 }
 
-/// The scratch buffers given back, and their bytes.
-static SCRATCH: Mutex<(Vec<Buffer>, u64)> = Mutex::new((Vec::new(), 0));
+/// The most bytes of scratch out at once over this window and the last,
+/// the need the pool keeps scratch for.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Need {
+    /// The most out at once this window.
+    now: u64,
+    /// The most out at once the window before.
+    before: u64,
+    /// When this window began, once one has.
+    start: Option<Instant>,
+}
 
-/// The size of the scratch buffer for `len` bytes: the next power of two
-/// from 1 MiB.
+impl Need {
+    /// A need nothing was seen of yet.
+    pub(super) const fn new() -> Self {
+        Self {
+            now: 0,
+            before: 0,
+            start: None,
+        }
+    }
+
+    /// Begins a new window at `at` once this one has lasted
+    /// [`SCRATCH_WINDOW`], `out` bytes out then; the window before is
+    /// taken as `out` where a whole window passed unseen.
+    pub(super) fn roll(&mut self, at: Instant, out: u64) {
+        let start = *self.start.get_or_insert(at);
+        let gone = at.saturating_duration_since(start);
+        if gone < SCRATCH_WINDOW {
+            return;
+        }
+        self.before = if gone < SCRATCH_WINDOW * 2 {
+            self.now
+        } else {
+            out
+        };
+        self.now = out;
+        self.start = Some(at);
+    }
+
+    /// Notes `out` bytes out at once.
+    pub(super) fn saw(&mut self, out: u64) {
+        self.now = self.now.max(out);
+    }
+
+    /// The bytes of scratch to keep, the card's use and line as `card`
+    /// tells them: the most out at once over this window and the last,
+    /// within a thirty-second of the line, or 256 MiB where the card tells
+    /// none; with the card over its line, this window's alone, so the
+    /// buffers of a burst past go at once.
+    pub(super) fn kept(&self, card: Option<(u64, u64)>) -> u64 {
+        match card {
+            None => self.now.max(self.before).min(SCRATCH_KEPT_UNKNOWN),
+            Some((used, line)) => {
+                let need = if used > line {
+                    self.now
+                } else {
+                    self.now.max(self.before)
+                };
+                need.min(line / SCRATCH_LINE_SHARE)
+            }
+        }
+    }
+}
+
+/// The scratch pool: the buffers given back, the bytes out and the need
+/// they are kept for.
+struct Scratch {
+    /// The buffers given back.
+    kept: Vec<Buffer>,
+    /// Their bytes.
+    kept_bytes: u64,
+    /// The bytes of the buffers taken and not given back.
+    out: u64,
+    /// The need.
+    need: Need,
+}
+
+impl Scratch {
+    /// Counts `bytes` more out.
+    fn taken(&mut self, bytes: u64) {
+        self.need.roll(Instant::now(), self.out);
+        self.out += bytes;
+        self.need.saw(self.out);
+    }
+
+    /// Takes back `buffer`, `card` the card's use and line where told,
+    /// and gives up the buffers the need no longer keeps.
+    fn given(&mut self, buffer: Buffer, card: Option<(u64, u64)>) -> Vec<Buffer> {
+        self.need.roll(Instant::now(), self.out);
+        self.out = self.out.saturating_sub(buffer.size);
+        self.kept_bytes += buffer.size;
+        self.kept.push(buffer);
+        let sizes: Vec<u64> = self.kept.iter().map(|buffer| buffer.size).collect();
+        let mut places = beyond(&sizes, self.need.kept(card));
+        places.sort_unstable_by(|one, other| other.cmp(one));
+        places
+            .into_iter()
+            .map(|place| {
+                let buffer = self.kept.swap_remove(place);
+                self.kept_bytes -= buffer.size;
+                buffer
+            })
+            .collect()
+    }
+}
+
+/// The scratch pool.
+static SCRATCH: Mutex<Scratch> = Mutex::new(Scratch {
+    kept: Vec::new(),
+    kept_bytes: 0,
+    out: 0,
+    need: Need::new(),
+});
+
+/// The bytes of the scratch buffers made and not let go, read without a
+/// lock.
+static SCRATCH_MADE: AtomicU64 = AtomicU64::new(0);
+
+/// The bytes of the scratch buffers made and not let go, read without a
+/// lock.
+pub(super) fn scratch_made() -> u64 {
+    SCRATCH_MADE.load(Ordering::Relaxed)
+}
+
+/// The bytes of the scratch buffers the pool keeps.
+pub(super) fn scratch_kept() -> u64 {
+    SCRATCH
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .kept_bytes
+}
+
+/// The size of the scratch buffer made for `len` bytes: the next multiple
+/// of a sixteenth of the power of two over it, of 1 MiB at least.
 pub(super) fn scratch_size(len: u64) -> u64 {
-    len.max(SCRATCH_LEAST)
-        .checked_next_power_of_two()
-        .unwrap_or(len)
+    let len = len.max(SCRATCH_LEAST);
+    let step = (len.checked_next_power_of_two().unwrap_or(len) / SCRATCH_PARTS).max(SCRATCH_LEAST);
+    len.checked_next_multiple_of(step).unwrap_or(len)
+}
+
+/// Which of buffers of `sizes` serves `len` bytes: the smallest that takes
+/// them, if no more than twice what one made for them would take.
+pub(super) fn fitting(sizes: impl Iterator<Item = u64>, len: u64) -> Option<usize> {
+    let most = scratch_size(len).saturating_mul(2);
+    sizes
+        .enumerate()
+        .filter(|&(_, size)| size >= len && size <= most)
+        .min_by_key(|&(_, size)| size)
+        .map(|(place, _)| place)
+}
+
+/// The places of the buffers of `sizes` to let go so the rest keep `most`
+/// bytes at most, the largest first.
+pub(super) fn beyond(sizes: &[u64], most: u64) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..sizes.len()).collect();
+    order.sort_unstable_by_key(|&place| Reverse(sizes[place]));
+    let mut left: u64 = sizes.iter().sum();
+    let mut gone = Vec::new();
+    for place in order {
+        if left <= most {
+            break;
+        }
+        left -= sizes[place];
+        gone.push(place);
+    }
+    gone
 }
 
 /// A scratch buffer of the card's own memory of at least `len` bytes on
-/// `host`: one given back of [`scratch_size`]'s size, else one made so;
-/// none when the device refuses it.
+/// `host`: the kept one [`fitting`] chooses, else one made of
+/// [`scratch_size`]'s size; none when the device refuses it.
 pub(super) fn scratch(host: &Host, len: u64) -> Option<Buffer> {
-    let size = scratch_size(len);
-    let kept = {
+    {
         let mut pool = SCRATCH.lock().unwrap_or_else(PoisonError::into_inner);
-        let found = pool.0.iter().position(|buffer| buffer.size == size);
-        found.map(|place| {
-            let buffer = pool.0.swap_remove(place);
-            pool.1 -= buffer.size;
-            buffer
-        })
-    };
-    if kept.is_some() {
-        return kept;
+        if let Some(place) = fitting(pool.kept.iter().map(|buffer| buffer.size), len) {
+            let buffer = pool.kept.swap_remove(place);
+            pool.kept_bytes -= buffer.size;
+            pool.taken(buffer.size);
+            return Some(buffer);
+        }
     }
+    let size = scratch_size(len);
     let buffer = factory::make_for_lists(host, Kind::Unordered, size)?;
     crate::removal::name(&buffer.resource, || {
         format!("ray-tracing build scratch, {} MiB", size >> 20)
     });
+    SCRATCH_MADE.fetch_add(buffer.size, Ordering::Relaxed);
+    SCRATCH
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .taken(buffer.size);
     Some(buffer)
 }
 
-/// Takes back `buffer`, a scratch buffer its list is done with: kept while
-/// the pool stays within 256 MiB, else let go on the releasing thread.
+/// Takes back `buffer`, a scratch buffer its list is done with, into the
+/// pool, which keeps what the scene's need and the card's line allow
+/// ([`Need::kept`]) and lets the largest beyond it go on the releasing
+/// thread.
 pub(super) fn scratch_back(buffer: Buffer) {
-    let mut pool = SCRATCH.lock().unwrap_or_else(PoisonError::into_inner);
-    if pool.1 + buffer.size > SCRATCH_KEPT {
-        drop(pool);
+    let card = crate::host::host().and_then(reserved::card);
+    let gone = SCRATCH
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .given(buffer, card);
+    for buffer in gone {
+        SCRATCH_MADE.fetch_sub(buffer.size, Ordering::Relaxed);
         crate::resource::release::elsewhere(buffer);
-        return;
     }
-    pool.1 += buffer.size;
-    pool.0.push(buffer);
 }

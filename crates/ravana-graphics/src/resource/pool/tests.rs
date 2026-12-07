@@ -1,6 +1,12 @@
 //! The pool's free ranges and kept blocks, with values of its own.
 
-use super::{PC_KEPT, Ranges, SPARE, SPARE_KEPT, kept_for, pc_grows};
+use super::{
+    PACKED_KEPT, PC_KEPT, Ranges, SPARE, SPARE_KEPT, block_fits, chosen, kept_for, leave_each,
+    order, over, pc_grows, to_leave,
+};
+
+/// A MiB.
+const MIB: u64 = 1 << 20;
 
 /// Ranges are cut at their alignment where least is left over, an exact
 /// fit first, counted, and join their neighbours again as they come back,
@@ -36,6 +42,44 @@ fn the_tightest_range_is_taken() {
     assert_eq!(ranges.take(120, 4), Some(500));
 }
 
+/// With the pool's budget a card block is made only while the card's use
+/// with it stays at or under its line, or with no line known; without the
+/// budget whatever the use.
+#[test]
+fn card_blocks_stay_under_the_line() {
+    let mib = 1_u64 << 20;
+    let block = 64 * mib;
+    assert!(block_fits(true, (6_000 * mib, 6_410 * mib), block));
+    assert!(block_fits(true, (6_346 * mib, 6_410 * mib), block));
+    assert!(!block_fits(true, (6_347 * mib, 6_410 * mib), block));
+    assert!(!block_fits(true, (9_000 * mib, 6_410 * mib), block));
+    assert!(block_fits(true, (9_000 * mib, 0), block));
+    assert!(block_fits(false, (9_000 * mib, 6_410 * mib), block));
+}
+
+/// The blocks given back are those holding something whose every held
+/// byte an idle copy holds, emptiest first and no more than asked; a block
+/// a copy still in use shares is kept.
+#[test]
+fn emptiest_idle_blocks_are_given_back() {
+    let held = [
+        ((0, 0), 40),
+        ((0, 1), 10),
+        ((0, 2), 30),
+        ((1, 0), 5),
+        ((0, 3), 0),
+    ];
+    let idle = std::collections::HashMap::from([
+        ((0, 0), 40),
+        ((0, 1), 10),
+        ((0, 2), 20),
+        ((1, 0), 5),
+        ((0, 3), 0),
+    ]);
+    assert_eq!(chosen(&held, &idle, 2), [(1, 0), (0, 1)]);
+    assert_eq!(chosen(&held, &idle, 9), [(1, 0), (0, 1), (0, 0)]);
+}
+
 /// The PC's pool makes blocks up to 64, a GiB, and none while the PC is
 /// short of memory or upload buffers are refused.
 #[test]
@@ -48,16 +92,105 @@ fn pc_blocks_stop_at_a_gib() {
 }
 
 /// The card keeps 64 empty blocks while it uses under 85 % of its budget,
-/// else 2, and 2 with no figures read; the PC keeps at most 8, 1 while
-/// short and none while its commit is critical.
+/// else 2, and 2 with no figures read, or packed one, none while its use
+/// stands past the kept textures' target, 6,410 MiB of a budget of 7,123
+/// as its line holds it; the PC keeps at most 8, 1 while short and none
+/// while its commit is critical, packed or not.
 #[test]
 fn blocks_kept_follow_the_cards_use() {
+    let budget = 7_123 * MIB;
     assert_eq!(
-        kept_for(Some((80, 100)), false, false),
+        kept_for(Some((5_600 * MIB, budget)), false, false, false),
         (SPARE_KEPT, PC_KEPT)
     );
-    assert_eq!(kept_for(Some((90, 100)), false, false), (SPARE, SPARE));
-    assert_eq!(kept_for(None, false, false), (SPARE, SPARE));
-    assert_eq!(kept_for(Some((10, 100)), true, false), (SPARE_KEPT, 1));
-    assert_eq!(kept_for(Some((10, 100)), true, true), (SPARE_KEPT, 0));
+    assert_eq!(
+        kept_for(Some((6_500 * MIB, budget)), false, false, false),
+        (SPARE, SPARE)
+    );
+    assert_eq!(kept_for(None, false, false, false), (SPARE, SPARE));
+    assert_eq!(
+        kept_for(Some((700 * MIB, budget)), true, false, false),
+        (SPARE_KEPT, 1)
+    );
+    assert_eq!(
+        kept_for(Some((700 * MIB, budget)), true, true, false),
+        (SPARE_KEPT, 0)
+    );
+    assert_eq!(
+        kept_for(Some((6_400 * MIB, budget)), false, false, true),
+        (PACKED_KEPT, SPARE)
+    );
+    assert_eq!(
+        kept_for(Some((6_420 * MIB, budget)), false, false, true),
+        (0, SPARE)
+    );
+    assert_eq!(kept_for(None, false, false, true), (PACKED_KEPT, SPARE));
+    assert!(!over(6_400 * MIB, budget));
+    assert!(over(6_420 * MIB, budget));
+    assert!(!over(9_000 * MIB, 0));
+}
+
+/// Blocks leave the emptiest first, each while the free space in its
+/// pool's blocks, less its own and what its pieces hold, is none short and
+/// the free space of both pools so taken still leaves the reserve free, a
+/// block that would cut into the reserve passed over and a later one that
+/// would not taken; never more than asked; and a block of textures placed
+/// on 4 KiB never leaves on the other pool's room.
+#[test]
+fn the_emptiest_blocks_leave_while_the_room_lasts() {
+    let candidates = vec![
+        ((0, 4), 30 * MIB, 30 * MIB),
+        ((0, 1), 10 * MIB, 50 * MIB),
+        ((1, 0), 20 * MIB, 40 * MIB),
+        ((0, 9), 25 * MIB, 5 * MIB),
+        ((0, 7), 0, 60 * MIB),
+    ];
+    assert_eq!(
+        to_leave(candidates.clone(), [320 * MIB, 80 * MIB], 128 * MIB, 8),
+        [(0, 7), (0, 1), (1, 0), (0, 9), (0, 4)]
+    );
+    assert_eq!(
+        to_leave(candidates.clone(), [320 * MIB, 80 * MIB], 128 * MIB, 2),
+        [(0, 7), (0, 1)]
+    );
+    assert_eq!(
+        to_leave(candidates.clone(), [240 * MIB, 60 * MIB], 128 * MIB, 8),
+        [(0, 7), (0, 1), (0, 9)]
+    );
+    assert_eq!(
+        to_leave(candidates, [100 * MIB, 20 * MIB], 128 * MIB, 8),
+        Vec::<(usize, usize)>::new()
+    );
+    let small = vec![((1, 0), 20 * MIB, 40 * MIB)];
+    assert_eq!(
+        to_leave(small.clone(), [400 * MIB, 50 * MIB], 128 * MIB, 8),
+        Vec::<(usize, usize)>::new()
+    );
+    assert_eq!(
+        to_leave(small, [400 * MIB, 70 * MIB], 128 * MIB, 8),
+        [(1, 0)]
+    );
+}
+
+/// A sweep chooses one block to leave just past the target, one more for
+/// every 128 MiB further past it, and four at the most.
+#[test]
+fn more_blocks_leave_the_further_past_the_target() {
+    assert_eq!(leave_each(MIB), 1);
+    assert_eq!(leave_each(128 * MIB), 2);
+    assert_eq!(leave_each(300 * MIB), 3);
+    assert_eq!(leave_each(1_900 * MIB), 4);
+    assert_eq!(leave_each(u64::MAX), 4);
+}
+
+/// Blocks are tried by their place, or packed the fullest first, a block
+/// with too little free passed over and a tie taken by place; a block
+/// let go is never tried.
+#[test]
+fn packed_pieces_come_from_the_fullest_block() {
+    let free = [Some(30), Some(10), None, Some(50), Some(5), Some(10)];
+    assert_eq!(order(&free, 8, false), [0, 1, 3, 4, 5]);
+    assert_eq!(order(&free, 8, true), [1, 5, 0, 3]);
+    assert_eq!(order(&free, 40, true), [3]);
+    assert_eq!(order(&[None, None], 1, true), [] as [usize; 0]);
 }

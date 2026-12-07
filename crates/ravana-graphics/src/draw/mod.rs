@@ -14,7 +14,9 @@
 //! the title gave nothing, the trail of numbered operations a lost
 //! device is told by, the calls dropped, counted by why, and the fill
 //! light for the bounced light the title's rays find nothing for while
-//! no structure is built for them.
+//! no structure is built for them, the tessellation pass's mesh records
+//! made whole, and the console's quad sample mask, which fades levels of
+//! detail into each other.
 
 pub mod away;
 pub mod backlog;
@@ -22,6 +24,7 @@ pub mod bake;
 pub mod batch;
 pub mod binder;
 pub mod buffers;
+pub mod census;
 pub mod clamp;
 pub mod clamped;
 pub mod constants;
@@ -32,9 +35,13 @@ pub mod fold;
 pub mod footprints;
 pub mod heap_pass;
 pub mod indirect;
+pub mod kept_tables;
+pub mod mesh_records;
 pub mod notices;
+pub mod past_title;
 pub mod plan;
 pub mod primitive;
+pub mod quad_mask;
 pub mod run;
 pub mod scratch;
 pub mod stamps;

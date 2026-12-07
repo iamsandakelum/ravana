@@ -10,15 +10,16 @@
 //! stays committed. A piece is cut from the fullest heap with room for it,
 //! the tightest free range there; a heap is made with no lock of its table
 //! held and put there after, by one thread of each memory at a time, the
-//! others looking again once it is made. A piece comes back when the runtime destroys its
-//! buffer, a tag the buffer holds telling so, and is cut again once the
-//! card has finished every submission signalled by then. Each memory keeps
-//! one empty heap and lets the rest go. A memory whose heap the device
-//! refused asks again half a second later; one whose placed buffer the
-//! device refused stays refused, its buffers committed again. Placed
-//! buffers are not zeroed: their bytes are what the memory last held, and
-//! the heaps themselves are asked for unzeroed, so memory the process gave
-//! back comes again without a clear.
+//! others looking again once it is made. A piece comes back when the
+//! runtime destroys its buffer, a tag the buffer holds telling so, and is
+//! cut again once the card has finished every submission given a value by
+//! then, those published to be sent and not yet signalled among them. Each
+//! memory keeps one empty heap and lets the rest go. A memory whose heap
+//! the device refused asks again half a second later; one whose placed
+//! buffer the device refused stays refused, its buffers committed again.
+//! Placed buffers are not zeroed: their bytes are what the memory last
+//! held, and the heaps themselves are asked for unzeroed, so memory the
+//! process gave back comes again without a clear.
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -198,6 +199,11 @@ impl<H: Clone> Table<H> {
     /// to `finished` being finished, and takes the empty heaps past one out
     /// of the table: those taken out, to be let go with no lock held.
     fn rest(&mut self, finished: u64) -> Vec<H> {
+        self.rest_keeping(finished, SPARES)
+    }
+
+    /// [`Table::rest`], the empty heaps past `spares` taken out.
+    fn rest_keeping(&mut self, finished: u64, spares: usize) -> Vec<H> {
         while let Some(&(stamp, cut)) = self.resting.front()
             && stamp <= finished
         {
@@ -212,7 +218,7 @@ impl<H: Clone> Table<H> {
         for slot in &mut self.heaps {
             if slot.as_ref().is_some_and(|kept| kept.free.whole(HEAP)) {
                 empty += 1;
-                if empty > SPARES
+                if empty > spares
                     && let Some(kept) = slot.take()
                 {
                     gone.push(kept.heap);
@@ -273,7 +279,7 @@ impl<H: Clone> Table<H> {
     }
 
     /// Takes back `cut`, to rest until the card has finished the
-    /// submission signalled at `stamp`.
+    /// submission given the value `stamp`.
     fn give(&mut self, cut: Cut, stamp: u64) {
         self.held = self.held.saturating_sub(cut.len);
         self.resting_bytes += cut.len;
@@ -313,8 +319,10 @@ static TABLES: [Mutex<Table<ID3D12Heap>>; PLACES] = [const { Mutex::new(Table::n
 /// Each memory's maker lock, held by the one thread making a heap of it.
 static MAKERS: [Mutex<()>; PLACES] = [const { Mutex::new(()) }; PLACES];
 
-/// Heaps made, heaps let go, and buffers the device refused to place.
-static COUNTS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+/// Heaps made, heaps let go, buffers the device refused to place, and
+/// pieces given back while a submission given a value before was not yet
+/// signalled.
+static COUNTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
 /// Whether the device refused a heap left unzeroed, so heaps are asked
 /// for zeroed.
@@ -400,11 +408,16 @@ pub fn take(host: &Host, place: Place, size: u64) -> Option<(Cut, ID3D12Heap)> {
 
 /// Makes `buffer`, placed at `cut`, give its piece back once the runtime
 /// destroys it, to rest until the card has finished every submission
-/// signalled by then; whether it holds the tag. One that does not gives
-/// the piece back at once, as nothing used it.
+/// given a value by then, as one published and not yet signalled may
+/// still use it, such a rest counted; whether it holds the tag. One that
+/// does not gives the piece back at once, as nothing used it.
 pub fn hold(buffer: &ID3D12Resource, cut: Cut) -> bool {
     let then = Box::new(move || {
-        lock(cut.place).give(cut, crate::host::signalled());
+        let until = crate::host::numbered();
+        if until > crate::host::signalled() {
+            COUNTS[3].fetch_add(1, Ordering::Relaxed);
+        }
+        lock(cut.place).give(cut, until);
     });
     if super::tag::hold(buffer, &KEY, then) {
         return true;
@@ -426,13 +439,21 @@ pub fn refuse(cut: Cut) {
 }
 
 /// Joins the resting pieces the card on `host` is done with, and lets go
-/// of the empty heaps past one in each memory, as the sweep does once a
-/// second; a table another thread holds is left for the next.
-pub fn sweep(host: &Host) {
+/// of the empty heaps past one in each memory, every empty heap of the
+/// card's own while its use stands past the kept textures' target, `over`,
+/// and every empty heap of the PC's memory while the PC is `short` of it,
+/// as the sweep does once a second; a table another thread holds is left
+/// for the next.
+pub fn sweep(host: &Host, (over, short): (bool, bool)) {
     let finished = host.finished();
     for place in ALL {
+        let spares = if (over && place == Place::Card) || (short && place != Place::Card) {
+            0
+        } else {
+            SPARES
+        };
         let gone = match TABLES[place as usize].try_lock() {
-            Ok(mut table) => table.rest(finished),
+            Ok(mut table) => table.rest_keeping(finished, spares),
             Err(_) => Vec::new(),
         };
         let_go(gone);
@@ -455,8 +476,10 @@ pub fn figures(place: Place) -> Figures {
     lock(place).figures()
 }
 
-/// Heaps made and let go so far, and buffers the device refused to place.
-pub fn counts() -> [u64; 3] {
+/// Heaps made and let go so far, buffers the device refused to place, and
+/// pieces that rested behind a submission published and not yet
+/// signalled.
+pub fn counts() -> [u64; 4] {
     COUNTS.each_ref().map(|count| count.load(Ordering::Relaxed))
 }
 
@@ -521,7 +544,9 @@ fn make(host: &Host, place: Place) -> Option<ID3D12Heap> {
 }
 
 /// Says on the meter's longer lines what each memory's heaps hold, with the
-/// heaps made and let go so far; a table another thread holds is skipped.
+/// heaps made and let go so far and the pieces that rested behind a
+/// submission published and not yet signalled; a table another thread
+/// holds is skipped.
 fn speak(_frames: u64, long: bool) {
     if !long {
         return;
@@ -542,8 +567,8 @@ fn speak(_frames: u64, long: bool) {
             })
         })
         .collect();
-    let [made, gone, refused] = counts();
-    tracing::info!(target: "d3d12", made, gone, refused, heaps = %rows.join("; "), "heaps buffers are cut from");
+    let [made, gone, refused, behind] = counts();
+    tracing::info!(target: "d3d12", made, gone, refused, behind, heaps = %rows.join("; "), "heaps buffers are cut from");
 }
 
 #[cfg(test)]

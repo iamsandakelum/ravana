@@ -17,14 +17,15 @@ use crate::descriptor::copy::{many, poured};
 use crate::descriptor::fit::fit as texture_fit;
 use crate::descriptor::heap::{DescriptorHeap, create, follow, follow_range, gpu_table, heap_of};
 use crate::descriptor::pc::{
-    BufferView, Ring, SHADER_READ, TESTED, UNORDERED_ACCESS, constant_view, fallback_heaps,
-    heaps_for, make_slot_at, placed_in_copy, readable, rebuild_slot, stride_word, view_address,
-    view_format, view_sizing,
+    BufferView, SHADER_READ, TESTED, UNORDERED_ACCESS, constant_view, fallback_heaps, heaps_for,
+    make_slot_at, placed_in_copy, readable, rebuild_slot, stride_word, view_address, view_format,
+    view_sizing,
 };
 use crate::descriptor::record::{
     self, DEPTH_TAG, Named, TARGET_TAG, VIEW_TAG, size_code, size_of_code,
 };
 use crate::descriptor::sampler::pc_sampler;
+use crate::descriptor::scratch::Ring;
 use crate::descriptor::signature::{
     CommandDescription, create_command_signature, create_deserializer, create_root_signature,
     layout, serialize, serialize_versioned, without_console_flags,
@@ -36,7 +37,7 @@ use crate::descriptor::write::{
     shader_resource, target_record, unordered, view_at,
 };
 use crate::descriptor::{increment, increment_size};
-use crate::list::host::{HostList, Step};
+use crate::list::host::{HostList, SLOT_BLOCK, Step};
 use crate::object::{E_INVALIDARG, E_NOINTERFACE, E_NOTIMPL, E_POINTER, Object, S_FALSE, S_OK};
 use crate::resource::copies::UNORDERED;
 use crate::resource::formats::ResourceDescription;
@@ -716,7 +717,8 @@ fn console(
 }
 
 /// Cases 8.70 to 8.72 with values of their own: filters, comparisons,
-/// levels of detail, address modes and bias.
+/// levels of detail, address modes and bias, the bias read from word 12,
+/// where the game's sampler builder puts it, and never from word 11.
 #[test]
 fn samplers() {
     let plain = pc_sampler(&console((1, 0, 2), 0, 3, (0.0, 640.0), 0));
@@ -749,16 +751,74 @@ fn samplers() {
             taken
         );
     }
-    let bias = |value: f32| {
+    let bias = |word: usize, value: f32| {
         let mut words = console((0, 0, 1), 0, 1, (0.0, 1.0), 0);
-        words[11] = value.to_bits();
+        words[word] = value.to_bits();
         f32::from_bits(pc_sampler(&words)[4])
     };
     assert_eq!(
-        (bias(30.0), bias(-30.0), bias(f32::NAN), bias(2.5)),
-        (15.99, -16.0, 0.0, 2.5)
+        (
+            bias(12, 30.0),
+            bias(12, -30.0),
+            bias(12, f32::NAN),
+            bias(12, 2.5),
+            bias(12, -1.75)
+        ),
+        (15.99, -16.0, 0.0, 2.5, -1.75)
     );
+    assert_eq!((bias(11, -1.75), bias(11, 2.5)), (0.0, 0.0));
     assert_eq!(pc_sampler(&console((0, 0, 1), 0, 1, (0.0, 1.0), 42))[6], 1);
+}
+
+/// A console sampler description as the game's sampler builder writes one
+/// from a record's filter `flags` and `anisotropy`: bit 0 a linear mip
+/// filter, bit 2 linear magnification, bit 4 linear minification, 0x40
+/// anisotropic; magnification and minification bilinear 1 where linear,
+/// anisotropic bilinear 3 where anisotropic and anisotropic point 2 else,
+/// the mip filter linear 2 or point 1, the depth filter following
+/// magnification, wrap on every axis, levels 0 to 12 and no comparison.
+fn built(flags: u32, anisotropy: u32) -> [u32; 27] {
+    let mut words = [0_u32; 27];
+    let either = |bit: u32| {
+        if flags & 0x40 != 0 {
+            3
+        } else {
+            2 - (flags >> bit & 1)
+        }
+    };
+    words[1] = either(2);
+    words[2] = either(4);
+    words[3] = 1 + (flags & 1);
+    words[4] = 1 + (flags >> 2 & 1);
+    words[6..9].copy_from_slice(&[1; 3]);
+    words[10] = 12.0_f32.to_bits();
+    words[13] = anisotropy & 0x1F;
+    words[16] = 1;
+    words
+}
+
+/// The game's samplers as its builder writes them: point records, with
+/// no linear bit and an anisotropy of one, are point filters on every
+/// axis and level; linear ones trilinear, anisotropic ones anisotropic at
+/// their anisotropy; one linear only in minification blends only there;
+/// and anisotropic point past one sample stays anisotropic.
+#[test]
+fn the_games_point_samplers_stay_point() {
+    let point = pc_sampler(&built(0, 1));
+    assert_eq!((point[0], point[5]), (0x00, 1));
+    let none = pc_sampler(&built(0, 0));
+    assert_eq!((none[0], none[5]), (0x00, 1));
+    let trilinear = pc_sampler(&built(0x15, 1));
+    assert_eq!((trilinear[0], trilinear[5]), (0x15, 1));
+    let bilinear = pc_sampler(&built(0x14, 1));
+    assert_eq!(bilinear[0], 0x14);
+    let anisotropic = pc_sampler(&built(0x55, 8));
+    assert_eq!((anisotropic[0], anisotropic[5]), (0x55, 8));
+    let minified = pc_sampler(&built(0x11, 1));
+    assert_eq!(minified[0], 0x11);
+    let mut spread = built(0, 4);
+    spread[3] = 2;
+    assert_eq!(pc_sampler(&spread)[0..6], [0x55, 1, 1, 1, 0, 4]);
 }
 
 /// Pouring ranges: a source range split over two destination ranges, a
@@ -780,37 +840,99 @@ fn ranges_poured() {
 }
 
 /// Spec 05 3.11.2's sizes with numbers of our own: a capped card keeps
-/// 262,144 scratch slots and mirrors what is left below its null slot,
-/// cutting a larger title heap; an uncapped card with twins keeps up to
-/// 2^20 past the title's slots in a heap of 2^22; an asked scratch is held
-/// between 262,144 and half the views; without a card all is mirrored.
+/// 262,144 scratch slots just below its null slot and mirrors what is
+/// left below them, cutting a larger title heap, a smaller one leaving
+/// null slots between its own and the scratch; an uncapped card with twins
+/// keeps up to 2^20 right past the title's slots in a heap of 2^22; an
+/// asked scratch is held between 262,144 and half the views; without a
+/// card all is mirrored.
 #[test]
 fn view_heaps_are_sized() {
     let capped = view_sizing(900_000, Some(999_999), false, None);
     assert_eq!(
-        (capped.slots, capped.scratch, capped.mirrored, capped.cut),
-        (1_000_000, 262_144, 737_855, true)
+        (
+            capped.slots,
+            capped.scratch,
+            capped.mirrored,
+            capped.cut,
+            capped.ring
+        ),
+        (1_000_000, 262_144, 737_855, true, 737_855)
     );
     let small = view_sizing(40_000, Some(999_999), false, None);
     assert_eq!(
-        (small.scratch, small.mirrored, small.cut),
-        (262_144, 40_000, false)
+        (small.scratch, small.mirrored, small.cut, small.ring),
+        (262_144, 40_000, false, 737_855)
     );
     let twins = view_sizing(700_000, Some(2_097_151), true, None);
     assert_eq!(
-        (twins.slots, twins.scratch, twins.mirrored, twins.cut),
-        (4_194_304, 1_048_576, 700_000, false)
+        (
+            twins.slots,
+            twins.scratch,
+            twins.mirrored,
+            twins.cut,
+            twins.ring
+        ),
+        (4_194_304, 1_048_576, 700_000, false, 700_000)
     );
     assert_eq!(
         view_sizing(1_000, Some(999_999), false, Some(12_345)).scratch,
         262_144
     );
-    assert_eq!(
-        view_sizing(1_000, Some(999_999), false, Some(600_001)).scratch,
-        499_998
-    );
+    let asked = view_sizing(1_000, Some(999_999), false, Some(600_001));
+    assert_eq!((asked.scratch, asked.ring), (499_998, 500_001));
     let none = view_sizing(640, None, false, None);
-    assert_eq!((none.slots, none.mirrored), (640 + 1_048_576, 640));
+    assert_eq!(
+        (none.slots, none.mirrored, none.ring),
+        (640 + 1_048_576, 640, 640)
+    );
+}
+
+/// Translated programs are told the title slots a capped card's view heap
+/// keeps for the title's own as the heap is laid out, with or without
+/// scratch asked: the mirrored slots of a heap cut, and the first scratch
+/// slot of every heap, however large its title heap, so no title slot below
+/// them is ever scratch; an uncapped card's programs are told none.
+#[test]
+fn programs_are_told_the_title_slots_heaps_show() {
+    use ravana_programs::emit::binding::title_slots;
+    for asked in [None, Some(12_345), Some(393_216), Some(600_001)] {
+        let shown = title_slots(999_999, asked);
+        let cut = view_sizing(u32::MAX, Some(999_999), false, asked);
+        assert!(cut.cut);
+        assert_eq!((cut.mirrored, cut.ring), (shown, shown), "{asked:?}");
+        for count in [1_000, 40_000, 600_000, 737_855, 900_000] {
+            let laid = view_sizing(count, Some(999_999), false, asked);
+            assert_eq!(laid.ring, shown, "{count} {asked:?}");
+            assert!(laid.mirrored <= shown);
+        }
+        for twins in [false, true] {
+            assert_eq!(title_slots(2_097_151, asked), 0);
+            let laid = view_sizing(40_000, Some(2_097_151), twins, asked);
+            assert_eq!(laid.ring, laid.mirrored);
+        }
+    }
+    assert_eq!(title_slots(999_999, None), 737_855);
+    assert_eq!(title_slots(999_999, Some(393_216)), 606_783);
+}
+
+/// Where programs report their reads, a capped card's view heap keeps its
+/// last scratch slot, the one below the null slot, for the view the
+/// reports land in: the scratch starts where it did and ends a slot short,
+/// the mirrored slots and the heap as they were.
+#[test]
+fn reports_take_the_slot_below_the_null_slot() {
+    use ravana_programs::emit::binding::report_slot;
+    for asked in [None, Some(393_216)] {
+        let laid = view_sizing(900_000, Some(999_999), false, asked);
+        let kept = laid.keeping_report();
+        assert_eq!(
+            (kept.slots, kept.mirrored, kept.cut, kept.ring),
+            (laid.slots, laid.mirrored, laid.cut, laid.ring)
+        );
+        assert_eq!(laid.ring + laid.scratch, 999_999);
+        assert_eq!(kept.ring + kept.scratch, report_slot(999_999));
+    }
 }
 
 /// A stride table holds a word for every index a program may read: 2^21
@@ -864,8 +986,9 @@ fn view_formats() {
 /// first asking, a sampler written before then made on it and one written
 /// after made at once, a slot never written left null; a table's card
 /// handle is its slot in the card side and none past the heap; a view
-/// heap keeps scratch after its title slots, taken in runs and given back
-/// when the list holding them is reset.
+/// heap keeps scratch after its title slots, taken in runs a list carves
+/// from a block of its own and given back when the list holding them is
+/// reset.
 #[test]
 fn card_sides_of_heaps() {
     let _turn = super::host::CARD
@@ -907,8 +1030,8 @@ fn card_sides_of_heaps() {
     assert_eq!(next, first + 3);
     assert!(list.close().is_ok());
     assert!(list.reset().is_ok());
-    assert_eq!(view_card.take(5), Some(first + 5));
-    view_card.give_back(first + 5, 5);
+    assert_eq!(view_card.take(5), Some(first + SLOT_BLOCK));
+    view_card.give_back(first + SLOT_BLOCK, 5);
     assert_eq!((release(samplers), release(views)), (0, 0));
 }
 

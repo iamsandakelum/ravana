@@ -17,12 +17,23 @@ use crate::dxil::container::{
 use crate::dxil::op::{Operation, properties};
 use crate::dxil::signature::{self, Component, Element, Interpolation, Semantic};
 use crate::dxil::{
-    Block, Bound, Entry, GeometryState, MeshOutputs, Metadata, Module, Need, Passes, Signatures,
-    Type, Usage, Value,
+    Binary, Block, Bound, Cast, Counter, Entry, GeometryState, MeshOutputs, Metadata, Module, Need,
+    Passes, Predicate, Signatures, Type, Usage, Value,
 };
 
 /// The address space of the memory a thread group shares.
 const GROUP_SHARED: u32 = 3;
+
+/// Why a program other than a compute program of whole waves of 64 lanes
+/// using no shared memory is not paired.
+const UNPAIRED: &str =
+    "lane pairs: not a compute program of whole waves of 64 lanes using no shared memory";
+
+/// The lanes of a console wave lane pairs take.
+const PAIRED_WAVE: u32 = 64;
+
+/// The lanes of the host waves lane pairs run on.
+const PAIRED_HOST: u32 = 32;
 
 /// The most views for writing a program binds by register before it must
 /// declare that it binds more.
@@ -145,6 +156,14 @@ impl Shape {
         }
     }
 
+    /// A mesh program's outputs; none for any other.
+    pub const fn mesh(self) -> Option<MeshOutputs> {
+        match self {
+            Self::Mesh(outputs) => Some(outputs),
+            _ => None,
+        }
+    }
+
     /// The thread-group size of compute and mesh programs.
     const fn threads(self) -> Option<[u32; 3]> {
         match self {
@@ -214,6 +233,10 @@ pub struct Finished {
     /// The root SRV registers of the host top levels its ray queries
     /// trace.
     pub structures: Vec<u32>,
+    /// The root UAV registers of the host's instance arrays and pool of
+    /// copies of the triangles, which its committed hits' corners are read
+    /// from.
+    pub copies: Vec<u32>,
     /// The wave size it needs the host to run it with, if it needs one.
     pub wave_size: Option<u32>,
     /// Why some lane of it may see a value other than the console's, one
@@ -268,6 +291,9 @@ pub struct Program {
     roots: BTreeMap<(Class, u32), Value>,
     /// The host top levels' handles, by root SRV register.
     structures: BTreeMap<u32, Value>,
+    /// The handles of the host's instance arrays and pool of copies of the
+    /// triangles, by root UAV register.
+    copies: BTreeMap<u32, Value>,
     /// The dwords of the memory the thread group shares.
     shared_dwords: u32,
     /// That memory, once made.
@@ -306,6 +332,7 @@ impl Program {
             comparisons: 0,
             roots: BTreeMap::new(),
             structures: BTreeMap::new(),
+            copies: BTreeMap::new(),
             shared_dwords: 0,
             shared: None,
             ordered: Vec::new(),
@@ -315,6 +342,13 @@ impl Program {
     /// The program's kind.
     pub const fn kind(&self) -> Kind {
         self.shape.kind()
+    }
+
+    /// Whether the program may write a view of its own without changing
+    /// when depth is tested: any but a pixel program whose test is not
+    /// given before it, which a write would move after it.
+    pub const fn reports_views(&self) -> bool {
+        !matches!(self.shape, Shape::Pixel { early_depth: false })
     }
 
     /// User word `index`, read once, in the entry block.
@@ -327,6 +361,59 @@ impl Program {
         let word = self.module.extract(self.entry, row, index % 4);
         self.user_words.insert(index, word);
         word
+    }
+
+    /// Discards the pixel in `block` where `mask`, a quad-mask word
+    /// ([`super::binding::HostWord::QuadMask`]), leaves out its place in its
+    /// 2 by 2 quad: bit `(x & 1) | (y & 1) << 1` of the render-target column
+    /// x and row y its position, input element `position`, gives, both
+    /// marked read. A discarded pixel goes on as a helper of its quad,
+    /// writing no target, depth or view.
+    pub fn discard_outside_quad(&mut self, block: Block, position: u32, mask: Value) {
+        let Types {
+            void,
+            bit,
+            byte,
+            int,
+            float,
+            ..
+        } = self.types;
+        let load =
+            self.module
+                .operation(Operation::LoadInput, float, float, &[int, int, byte, int]);
+        let element = self.module.i32(position);
+        let first_row = self.module.i32(0);
+        let vertex = self.module.undef(int);
+        let one = self.module.i32(1);
+        let mut parities = [one; 2];
+        for (parity, column) in parities.iter_mut().zip(0_u8..) {
+            let channel = self.module.i8(column);
+            let loaded = self.module.call_operation(
+                block,
+                load,
+                Operation::LoadInput,
+                &[element, first_row, channel, vertex],
+            );
+            let whole = self.module.cast(block, Cast::FpToUi, loaded, int);
+            *parity = self.module.binary(block, Binary::And, whole, one);
+        }
+        if let Some(input) = usize::try_from(position)
+            .ok()
+            .and_then(|index| self.inputs.get_mut(index))
+        {
+            input.used |= 0b11;
+        }
+        let below = self.module.binary(block, Binary::Shl, parities[1], one);
+        let place = self.module.binary(block, Binary::Or, parities[0], below);
+        let shifted = self.module.binary(block, Binary::LShr, mask, place);
+        let kept = self.module.binary(block, Binary::And, shifted, one);
+        let zero = self.module.i32(0);
+        let left_out = self.module.compare(block, Predicate::Eq, kept, zero);
+        let discard = self
+            .module
+            .operation(Operation::Discard, void, void, &[bit]);
+        self.module
+            .call_operation(block, discard, Operation::Discard, &[left_out]);
     }
 
     /// Row `row` of the user data, read once, in the entry block.
@@ -423,6 +510,23 @@ impl Program {
             [properties::ACCELERATION_STRUCTURE, 0],
         );
         self.structures.insert(register, handle);
+        handle
+    }
+
+    /// The host's instance array or pool of copies of the triangles bound
+    /// at the root UAV `register` of the root views' space, a raw buffer
+    /// read only, made once.
+    pub fn copies(&mut self, register: u32) -> Value {
+        if let Some(&handle) = self.copies.get(&register) {
+            return handle;
+        }
+        let handle = self.bound(
+            Class::Uav,
+            ROOT_SPACE,
+            register,
+            [properties::RAW_BUFFER | properties::WRITABLE, 0],
+        );
+        self.copies.insert(register, handle);
         handle
     }
 
@@ -707,6 +811,48 @@ impl Program {
         shared
     }
 
+    /// The program, lowered for waves of 64 lanes, rewritten for host
+    /// waves of 32 whose threads each run console lanes n and n + 32: it
+    /// then needs waves of 32 and declares half the console's threads in
+    /// one row, and a group of several console waves takes one dword of
+    /// shared memory, where its host waves count themselves behind a
+    /// barrier of `mode`.
+    ///
+    /// # Errors
+    ///
+    /// Refuses a program other than a compute program of whole waves of 64
+    /// lanes using no shared memory, and what the rewrite refuses.
+    pub fn pair_lanes(&mut self, mode: u32) -> Result<(), &'static str> {
+        let Shape::Compute { threads } = self.shape else {
+            return Err(UNPAIRED);
+        };
+        let group: u32 = threads.iter().map(|&count| count.max(1)).product();
+        if self.wave_size != Some(PAIRED_WAVE)
+            || !group.is_multiple_of(PAIRED_WAVE)
+            || self.shared_dwords != 0
+            || self.shared.is_some()
+        {
+            return Err(UNPAIRED);
+        }
+        let counter = if group > PAIRED_WAVE {
+            self.shared_dwords = 1;
+            let shared = self.shared();
+            Some(Counter {
+                shared,
+                dword: 0,
+                mode,
+            })
+        } else {
+            None
+        };
+        self.module.pair_lanes(counter)?;
+        self.shape = Shape::Compute {
+            threads: [group / 2, 1, 1],
+        };
+        self.wave_size = Some(PAIRED_HOST);
+        Ok(())
+    }
+
     /// The root parameters of the root views of `class`, ascending.
     fn slots(&self, class: Class) -> Vec<u32> {
         self.roots
@@ -772,6 +918,7 @@ impl Program {
             root_srvs: self.slots(Class::Srv),
             root_uavs: self.slots(Class::Uav),
             structures: self.structures.keys().copied().collect(),
+            copies: self.copies.keys().copied().collect(),
             wave_size: self.wave_size,
             inexact: self.inexact.iter().copied().collect(),
             ordered: self.ordered,
@@ -827,7 +974,10 @@ impl Program {
     fn validation(&self) -> Vec<u8> {
         let mesh = match self.shape {
             Shape::Mesh(mesh) => Some(MeshValidation {
-                group_shared: if self.shared.is_some() {
+                group_shared: if self
+                    .shared
+                    .is_some_and(|shared| self.module.declares(shared))
+                {
                     self.shared_dwords.saturating_mul(4)
                 } else {
                     0
@@ -944,6 +1094,18 @@ impl Program {
                 srvs.push(record);
             }
         }
+        let uavs = self.uav_records();
+        if cbvs.is_empty() && samplers.is_empty() && srvs.is_empty() && uavs.is_empty() {
+            return None;
+        }
+        Some(self.module.resource_lists(&srvs, &uavs, &cbvs, &samplers))
+    }
+
+    /// The records of the unordered views: the title's root UAVs, the
+    /// host's copies of the triangles and the ordered tables, numbered in
+    /// that order.
+    fn uav_records(&mut self) -> Vec<Metadata> {
+        let int = self.types.int;
         let written = self
             .module
             .structure(Some("struct.RWByteAddressBuffer"), &[int]);
@@ -958,15 +1120,22 @@ impl Program {
                 })
             })
             .collect();
+        let copies: Vec<u32> = self.copies.keys().copied().collect();
+        for register in copies {
+            let record = self.module.raw_buffer_uav(Bound {
+                id: list_index(&uavs),
+                ty: written,
+                register,
+                space: ROOT_SPACE,
+            });
+            uavs.push(record);
+        }
         let tables = self.ordered.clone();
         for table in tables {
             let record = self.ordered_record(list_index(&uavs), table);
             uavs.push(record);
         }
-        if cbvs.is_empty() && samplers.is_empty() && srvs.is_empty() && uavs.is_empty() {
-            return None;
-        }
-        Some(self.module.resource_lists(&srvs, &uavs, &cbvs, &samplers))
+        uavs
     }
 
     /// The resources bound by register as the validation data lists them:
@@ -1008,6 +1177,7 @@ impl Program {
         let uavs = self
             .slots(Class::Uav)
             .into_iter()
+            .chain(self.copies.keys().copied())
             .map(|slot| record(RAW_UAV_RECORD, ROOT_SPACE, slot, properties::RAW_BUFFER));
         let ordered = self.ordered.iter().map(|table| BoundResource {
             class: if table.kind == properties::RAW_BUFFER {
@@ -1048,7 +1218,8 @@ impl Program {
             .roots
             .keys()
             .filter(|&&(class, _)| class == Class::Uav)
-            .count();
+            .count()
+            + self.copies.len();
         let needs = [
             (
                 Need::EarlyDepth,

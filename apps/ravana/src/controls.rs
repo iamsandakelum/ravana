@@ -185,9 +185,9 @@ fn header(settings: &Settings) -> [(&'static str, Vec<Piece>); 6] {
         ViewButton::Map => "the game's View button opens the map",
     };
     let layout = match settings.layout {
-        Layout::Standard => "standard",
-        Layout::Experimental => "experimental",
-        Layout::LeftHanded => "experimental, left-handed",
+        Layout::Standard => "standard, until the game's prompts show another",
+        Layout::Experimental => "experimental, the game's own, until its prompts show another",
+        Layout::LeftHanded => "experimental, left-handed, until the game's prompts show another",
     };
     let aim = match settings.aim {
         Aim::Hold => "while the aim key is held",
@@ -348,12 +348,12 @@ pub(crate) mod tests {
     /// square set.
     const HEAD: &str = "\
 ┌──────────────────────────────────────────────────────────────────────────────┐
-│ RAVANA 1.0.0 · controls                                             defaults │
+│ RAVANA 0.2.0-beta1 · controls                                       defaults │
 ├──────────────────────────────────────────────────────────────────────────────┤
 │ prompts   the device used last                                               │
 │ pointer   hidden in menus and kept in the window · F9 lets it go             │
 │ view      the game's View button turns the camera                            │
-│ layout    standard                                                           │
+│ layout    experimental, the game's own, until its prompts show another       │
 │ aim       while the aim key is held                                          │
 │ mouse     sensitivity 4.0 · aiming 1.0 · vehicles 1.0 · not inverted         │
 │ settings  none: the defaults apply                                           │
@@ -371,8 +371,7 @@ pub(crate) mod tests {
 │               hud_navigate      Down (Down)                                  │
 │               detonate          G (Right tap) · Right (Right)                │
 │               switch_character  LAlt (Right hold) · Right (Right)            │
-│               duck              LCtrl (LS tap)                               │
-│               rest              X (LS hold)                                  │
+│               sprint            LShift (LS) · Enter (LS)                     │
 │               move_forward      W (LS-Up)                                    │
 │               move_back         S (LS-Down)                                  │
 │               move_left         A (LS-Left)                                  │
@@ -381,9 +380,10 @@ pub(crate) mod tests {
 │               cover             Q (RB tap)                                   │
 │               attack            Mouse1 (RT)                                  │
 │               enter_interact    F (Y) · E (Y)                                │
-│               jump              Space (X)                                    │
-│               melee             R (B)                                        │
-│               sprint            LShift (A) · Enter (A)                       │
+│               melee             R (X)                                        │
+│               duck              LCtrl (B tap)                                │
+│               rest              X (B hold)                                   │
+│               jump              Space (A)                                    │
 │               look_behind       C (RS)                                       │
 │               look_up           none                                         │
 │               look_down         none                                         │
@@ -473,7 +473,10 @@ pub(crate) mod tests {
             ravana_input::controls("[controls.on_foot]\njump = [\"Space\", \"Mouse4\"]\n").unwrap();
         let drawn = sheet(&changed, Some(file), false);
         let lines = drawn.lines();
-        assert_eq!(lines[0], "RAVANA 1.0.0 · controls · defaults + 1 change");
+        assert_eq!(
+            lines[0],
+            "RAVANA 0.2.0-beta1 · controls · defaults + 1 change"
+        );
         assert!(lines.contains(&String::from(
             r"settings  D:\Games\MyDump\ravana.toml · 1 change"
         )));
@@ -481,7 +484,7 @@ pub(crate) mod tests {
             "» on foot     32 actions · 1 changed · [controls.on_foot]"
         )));
         assert!(lines.contains(&String::from(
-            "              jump              Space (X) · Mouse4 (X)  changed"
+            "              jump              Space (A) · Mouse4 (A)  changed"
         )));
         assert_eq!(
             lines
@@ -491,7 +494,7 @@ pub(crate) mod tests {
             1
         );
         assert!(drawn.framed(81, &PLAIN).contains(&String::from(
-            "│               jump              Space (X) · Mouse4 (X)               changed │"
+            "│               jump              Space (A) · Mouse4 (A)               changed │"
         )));
         assert_eq!(
             lines.last().map(String::as_str),
@@ -548,7 +551,7 @@ pub(crate) mod tests {
             vec![
                 (
                     Some((2, 11)),
-                    String::from("Space does two things in on_foot: jump and sprint")
+                    String::from("Space does two things in on_foot: sprint and jump")
                 ),
                 (
                     Some((3, 10)),
@@ -558,7 +561,7 @@ pub(crate) mod tests {
         );
         let lines = crate::stopped::sheet("run", &error, Duration::ZERO, false).lines();
         assert!(lines.contains(&String::from(
-            "× line 2      column 11: Space does two things in on_foot: jump and sprint"
+            "× line 2      column 11: Space does two things in on_foot: sprint and jump"
         )));
         assert!(lines.contains(&String::from(
             "× line 3      column 10: F1 is Ravana's own key and cannot be bound"
@@ -571,8 +574,8 @@ pub(crate) mod tests {
         assert!(said.starts_with("[controls] in "), "{said}");
         assert!(
             said.ends_with(
-                "has mistakes:\n  line 2, column 11: Space does two things in on_foot: jump and \
-                 sprint\n  line 3, column 10: F1 is Ravana's own key and cannot be bound"
+                "has mistakes:\n  line 2, column 11: Space does two things in on_foot: sprint and \
+                 jump\n  line 3, column 10: F1 is Ravana's own key and cannot be bound"
             ),
             "{said}"
         );

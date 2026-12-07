@@ -2,6 +2,7 @@
 
 pub mod accessibility;
 pub mod audio;
+pub mod card_memory;
 pub mod clock;
 pub mod console;
 pub mod cpu;
@@ -10,6 +11,7 @@ pub mod engines;
 mod error;
 pub mod fault;
 pub mod file;
+pub mod folders;
 pub mod font;
 pub mod keys;
 pub mod launch;

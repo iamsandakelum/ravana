@@ -2195,7 +2195,7 @@ fn fills_flights_write_are_done_on_the_card() {
         submit_alone(host, list);
         let started = Instant::now();
         let mut list = HostList::fresh(host).unwrap();
-        let filled = list.fill_for_slot(host, (base + offset + place, 256), (slot, 256));
+        let filled = list.fill_for_slot(host, (base + offset + place, 256), (slot, 256, 256));
         submit_alone(host, list);
         let took = started.elapsed();
         let flying = !flights::idle();
@@ -2424,7 +2424,7 @@ fn groups_that_cannot_go_wait_in_their_lists() {
             let _ = unsafe { blocker.Signal(1) };
         });
         let mut first = HostList::fresh(host).unwrap();
-        let filled = first.fill_for_slot(host, (base + offset + place, 256), (slot, 256));
+        let filled = first.fill_for_slot(host, (base + offset + place, 256), (slot, 256, 256));
         let mut second = HostList::fresh(host).unwrap();
         assert!(second.fill(host, base + offset + place, 256).is_some());
         let second_into = first_fill(&second).unwrap();
@@ -2530,7 +2530,7 @@ fn fills_behind_copies_in_lists_read_their_sources() {
         let started = Instant::now();
         let mut list = HostList::fresh(host).unwrap();
         placed::copy(&mut list, base + target, base + offset + place, 256);
-        let filled = list.fill_for_slot(host, (base + target, 256), (slot, 256));
+        let filled = list.fill_for_slot(host, (base + target, 256), (slot, 256, 256));
         submit_alone(host, list);
         let took = started.elapsed();
         let made = card_steps::last();
@@ -2558,6 +2558,183 @@ fn fills_behind_copies_in_lists_read_their_sources() {
         ));
         assert_eq!(title, read);
         drop((upload, slots));
+    }
+    drop(copy);
+    unregister(base, object);
+    let _ = unsafe { ravana_sys::vm::free(memory, 0, 0x8000) };
+}
+
+/// On the card, with flights at stage 2 for this thread, copies at their
+/// place taken in order and fills planned by the bytes their views read: a
+/// list copying 0x230 bytes at its place out of bytes a flight still held
+/// on the card behind a fence writes, then filling a table slot from the
+/// copy's destination through a constant view the PC makes 768 bytes long,
+/// has the fill read the copy's source on the card behind the flight, as
+/// the title's view reads only what the copy writes, so the submission
+/// does not wait; the slot's bytes the title's view reads hold the
+/// flight's beside the title's.
+#[test]
+fn fills_rounded_up_behind_copies_read_their_sources() {
+    use crate::list::host::HostList;
+    use crate::list::{card_steps, flights, placed};
+    use windows::Win32::Graphics::Direct3D12::{D3D12_FENCE_FLAG_NONE, ID3D12Fence};
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    ravana_sys::probe::install();
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let size = 256 << 10;
+    let placement = ravana_sys::vm::Placement {
+        lowest: 0x1F_C000_0000,
+        highest: (1 << 37) - 1,
+        alignment: 64 << 10,
+        top_down: false,
+    };
+    let Ok(memory) = ravana_sys::vm::allocate(None, size, 0x20_3000, 0x04, placement) else {
+        return;
+    };
+    assert!(ravana_sys::safe::write(memory, &vec![0x5A; size]));
+    let base = u64::try_from(memory).unwrap();
+    let length = u64::try_from(size).unwrap();
+    let object = 0x5150_00B5_usize;
+    register(base, length, object);
+    let copy = crate::memory::table::find(host, base, length).unwrap();
+    if let Some(card) = copy.card() {
+        flights::force_stage(2);
+        card_steps::force(Some(2));
+        card_steps::force_ordered(Some(true));
+        card_steps::force_true_size(Some(true));
+        copy.refresh(base, length);
+        let (slots, slot) = one_slot(host);
+        let blocker: ID3D12Fence =
+            unsafe { host.device().CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap();
+        crate::list::send::wait_sent();
+        unsafe { host.queue().Wait(&blocker, 1) }.unwrap();
+        let unblock = Unblock(blocker.clone());
+        let (told, heard) = std::sync::mpsc::channel::<()>();
+        let watchdog = std::thread::spawn(move || {
+            if heard.recv_timeout(Duration::from_secs(5)).is_err() {
+                let _ = unsafe { blocker.Signal(1) };
+            }
+        });
+        let (offset, place, target) = (64_u64 << 10, 0x300_u64, 0x1000_u64);
+        let mut list = HostList::fresh(host).unwrap();
+        list.declare_written(&copy, base + offset, 64 << 10);
+        let upload = written_by_card(&list, &card.card.resource, offset + place, 0x3C);
+        submit_alone(host, list);
+        let started = Instant::now();
+        let mut list = HostList::fresh(host).unwrap();
+        placed::copy(&mut list, base + target, base + offset + place, 0x230);
+        let filled = list.fill_for_slot(host, (base + target, 768), (slot, 768, 0x230));
+        submit_alone(host, list);
+        let took = started.elapsed();
+        let made = card_steps::last();
+        let _ = told.send(());
+        let _ = watchdog.join();
+        drop(unblock);
+        flights::drain();
+        card_steps::force_true_size(None);
+        card_steps::force_ordered(None);
+        card_steps::force(None);
+        flights::force(false);
+        assert!(filled.is_some(), "no scratch for the fill");
+        assert!(
+            took < Duration::from_secs(2),
+            "the submission waited {took:?} for the flight"
+        );
+        let (between, pointed) = made.expect("the fill was not done on the card");
+        assert_eq!(pointed.len(), 1);
+        assert_eq!(pointed[0].2, 768);
+        let read = read_back(host, &between.resource, pointed[0].1, 0x230);
+        assert_eq!(read[..16], [0x3C; 16]);
+        assert!(read[16..].iter().all(|&byte| byte == 0x5A), "{read:?}");
+        drop((upload, slots));
+    }
+    drop(copy);
+    unregister(base, object);
+    let _ = unsafe { ravana_sys::vm::free(memory, 0, 0x8000) };
+}
+
+/// On the card, with flights at stage 2 for this thread and copies at
+/// their place leaving title memory to their landing: a list copying at
+/// its place out of bytes a flight still held on the card behind a fence
+/// writes, with nothing after it reading the destination on the processor,
+/// does not wait for the flight; once the line has landed, title memory at
+/// the destination holds what the card copied, the flight's bytes beside
+/// the title's.
+#[test]
+fn copies_in_lists_leave_title_memory_to_their_landing() {
+    use crate::list::host::HostList;
+    use crate::list::{flights, placed};
+    use windows::Win32::Graphics::Direct3D12::{D3D12_FENCE_FLAG_NONE, ID3D12Fence};
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    ravana_sys::probe::install();
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let size = 256 << 10;
+    let placement = ravana_sys::vm::Placement {
+        lowest: 0x1F_E000_0000,
+        highest: (1 << 37) - 1,
+        alignment: 64 << 10,
+        top_down: false,
+    };
+    let Ok(memory) = ravana_sys::vm::allocate(None, size, 0x20_3000, 0x04, placement) else {
+        return;
+    };
+    assert!(ravana_sys::safe::write(memory, &vec![0x5A; size]));
+    let base = u64::try_from(memory).unwrap();
+    let length = u64::try_from(size).unwrap();
+    let object = 0x5150_00B6_usize;
+    register(base, length, object);
+    let copy = crate::memory::table::find(host, base, length).unwrap();
+    if let Some(card) = copy.card() {
+        flights::force_stage(2);
+        placed::force_no_wait(Some(true));
+        copy.refresh(base, length);
+        let blocker: ID3D12Fence =
+            unsafe { host.device().CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap();
+        crate::list::send::wait_sent();
+        unsafe { host.queue().Wait(&blocker, 1) }.unwrap();
+        let unblock = Unblock(blocker.clone());
+        let (told, heard) = std::sync::mpsc::channel::<()>();
+        let watchdog = std::thread::spawn(move || {
+            if heard.recv_timeout(Duration::from_secs(5)).is_err() {
+                let _ = unsafe { blocker.Signal(1) };
+            }
+        });
+        let (offset, place, target) = (64_u64 << 10, 0x300_u64, 0x1000_u64);
+        let mut list = HostList::fresh(host).unwrap();
+        list.declare_written(&copy, base + offset, 64 << 10);
+        let upload = written_by_card(&list, &card.card.resource, offset + place, 0x3C);
+        submit_alone(host, list);
+        let started = Instant::now();
+        let mut list = HostList::fresh(host).unwrap();
+        placed::copy(&mut list, base + target, base + offset + place, 256);
+        submit_alone(host, list);
+        let took = started.elapsed();
+        let _ = told.send(());
+        let _ = watchdog.join();
+        drop(unblock);
+        flights::drain();
+        placed::force_no_wait(None);
+        flights::force(false);
+        assert!(
+            took < Duration::from_secs(2),
+            "the submission waited {took:?} for the flight"
+        );
+        let mut title = vec![0_u8; 256];
+        assert!(ravana_sys::safe::read(
+            memory + usize::try_from(target).unwrap(),
+            &mut title
+        ));
+        assert_eq!(title[..16], [0x3C; 16]);
+        assert!(title[16..].iter().all(|&byte| byte == 0x5A), "{title:?}");
+        drop(upload);
     }
     drop(copy);
     unregister(base, object);
@@ -2633,7 +2810,7 @@ fn title_copies_flights_reach_are_done_on_the_card() {
         let started = Instant::now();
         let mut list = HostList::fresh(host).unwrap();
         list.defer_copy(base + target, base + offset + place, 256);
-        let filled = list.fill_for_slot(host, (base + target, 256), (slot, 256));
+        let filled = list.fill_for_slot(host, (base + target, 256), (slot, 256, 256));
         submit_alone(host, list);
         let took = started.elapsed();
         let flying = !flights::idle();
@@ -2740,7 +2917,7 @@ fn steps_take_the_copy_flights_write_through() {
         submit_alone(host, list);
         let started = Instant::now();
         let mut list = HostList::fresh(host).unwrap();
-        let filled = list.fill_for_slot(host, (base + offset + place, 256), (slot, 256));
+        let filled = list.fill_for_slot(host, (base + offset + place, 256), (slot, 256, 256));
         submit_alone(host, list);
         let took = started.elapsed();
         let flying = !flights::idle();
@@ -2837,7 +3014,7 @@ fn steps_take_fills_piece_by_piece() {
         submit_alone(host, list);
         let started = Instant::now();
         let mut list = HostList::fresh(host).unwrap();
-        let filled = list.fill_for_slot(host, (base + 0x1_0000, 0x300), (slot, 0x300));
+        let filled = list.fill_for_slot(host, (base + 0x1_0000, 0x300), (slot, 0x300, 0x300));
         submit_alone(host, list);
         let took = started.elapsed();
         let flying = !flights::idle();
@@ -2949,7 +3126,7 @@ fn fills_over_takes_read_their_copies() {
         card_steps::force(Some(2));
         let (slots, slot) = one_slot(host);
         let mut list = HostList::fresh(host).unwrap();
-        let filled = list.fill_for_slot(host, (at + 0x100, 256), (slot, 256));
+        let filled = list.fill_for_slot(host, (at + 0x100, 256), (slot, 256, 256));
         submit_alone(host, list);
         let made = card_steps::last();
         flights::drain();
@@ -2965,6 +3142,90 @@ fn fills_over_takes_read_their_copies() {
     }
     crate::memory::taken::released(memory);
     crate::memory::taken::TESTED.set(false);
+    let _ = unsafe { ravana_sys::vm::free(memory, 0, 0x8000) };
+}
+
+/// On the card, with buffers taken as the card's: a read lock on a take
+/// takes it out of the class for good, what a list wrote into its copy
+/// coming into its title memory before the lock returns and the bytes
+/// beside it staying as they were; the take is gone, its close is no
+/// longer the class's, and its copy waits for its slots to be made again.
+#[test]
+fn read_locks_bring_takes_bytes_back_and_take_them_out() {
+    use crate::list::flights;
+    use crate::list::host::HostList;
+    use crate::memory::finals::{Buffer as Made, Lock};
+    use crate::memory::taken;
+    use crate::memory::uploaded::{Creating, create_ended, created, creating, registering};
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    ravana_sys::probe::install();
+    ravana_sys::safe::install();
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let size = 64 << 10;
+    let placement = ravana_sys::vm::Placement {
+        lowest: 0x1E_E000_0000,
+        highest: (1 << 37) - 1,
+        alignment: 64 << 10,
+        top_down: false,
+    };
+    let Ok(memory) = ravana_sys::vm::allocate(None, size, 0x3000, 0x04, placement) else {
+        return;
+    };
+    ravana_watch::notices::reserved(memory, size, (0x283, 0x2404));
+    assert!(ravana_sys::safe::write(memory, &vec![0x51; size]));
+    taken::TESTED.set(true);
+    creating(Creating {
+        bind: 0x80,
+        flags: 0,
+        allocates: true,
+        initial_data: true,
+        ring: false,
+        object_ring: false,
+        taken_ring: false,
+    });
+    let at = u64::try_from(memory).unwrap();
+    registering(at, 0x1_0000);
+    let buffer = Made {
+        flags: 4,
+        memory,
+        length: 0x1_0000,
+    };
+    let took = created(buffer);
+    create_ended();
+    let copy = taken::copy_for(host, at, 0x2000);
+    if let (true, Some(copy)) = (took, copy) {
+        crate::memory::uploaded::send(host);
+        let list = HostList::fresh(host).unwrap();
+        let upload = written_by_card(&list, &copy.shader_buffer().resource, 0x100, 0x3C);
+        submit_alone(host, list);
+        flights::drain();
+        drop(upload);
+        let lock = Lock {
+            pointer: memory,
+            size: 0x1_0000,
+            mode: 1,
+            buffer: Some(buffer),
+        };
+        assert!(taken::locked(&lock));
+        let mut title = vec![0; 0x120];
+        assert!(ravana_sys::safe::read(memory + 0x80, &mut title));
+        assert!(title[..0x80].iter().all(|&byte| byte == 0x51), "{title:?}");
+        assert_eq!(title[0x80..0x90], [0x3C; 16]);
+        assert!(title[0x90..].iter().all(|&byte| byte == 0x51), "{title:?}");
+        assert!(taken::copy_holding(at, 0x10).is_none());
+        assert!(!taken::unlocking(&lock));
+        assert!(
+            taken::take_left()
+                .iter()
+                .any(|left| std::sync::Arc::ptr_eq(left, &copy))
+        );
+    }
+    taken::released(memory);
+    taken::TESTED.set(false);
     let _ = unsafe { ravana_sys::vm::free(memory, 0, 0x8000) };
 }
 
@@ -3024,7 +3285,7 @@ fn fills_over_the_owned_pool_read_its_copies() {
         card_steps::force(Some(2));
         let (slots, slot) = one_slot(host);
         let mut list = HostList::fresh(host).unwrap();
-        let filled = list.fill_for_slot(host, (at + 0x1_0100, 256), (slot, 256));
+        let filled = list.fill_for_slot(host, (at + 0x1_0100, 256), (slot, 256, 256));
         submit_alone(host, list);
         let made = card_steps::last();
         flights::drain();
@@ -3041,6 +3302,91 @@ fn fills_over_the_owned_pool_read_its_copies() {
     }
     unregister(at + 0x1_0000, object);
     crate::memory::owned::TESTED.set(false);
+    let _ = unsafe { ravana_sys::vm::free(memory, 0, 0x8000) };
+}
+
+/// On the card, with buffers taken as the card's: a window over the page
+/// of a take smaller than a page, refreshed by a list after another list
+/// wrote into the take's copy, leaves the take's bytes alone and takes
+/// them from the take's copy ahead of the list, so the list reads the
+/// card's bytes in the window where they were written and the title's
+/// around them.
+#[test]
+fn windows_over_takes_take_their_copies_bytes() {
+    use crate::list::host::HostList;
+    use crate::memory::finals::Buffer as Made;
+    use crate::memory::uploaded::{Creating, create_ended, created, creating, registering};
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    ravana_sys::probe::install();
+    ravana_sys::safe::install();
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let size = 64 << 10;
+    let placement = ravana_sys::vm::Placement {
+        lowest: 0x1F_2000_0000,
+        highest: (1 << 37) - 1,
+        alignment: 64 << 10,
+        top_down: false,
+    };
+    let Ok(memory) = ravana_sys::vm::allocate(None, size, 0x3000, 0x04, placement) else {
+        return;
+    };
+    ravana_watch::notices::reserved(memory, size, (0x283, 0x2404));
+    assert!(ravana_sys::safe::write(memory, &vec![0x51; size]));
+    crate::memory::taken::TESTED.set(true);
+    creating(Creating {
+        bind: 0x80,
+        flags: 0,
+        allocates: true,
+        initial_data: true,
+        ring: false,
+        object_ring: false,
+        taken_ring: false,
+    });
+    let at = u64::try_from(memory).unwrap();
+    registering(at + 0x1000, 0x2000);
+    let took = created(Made {
+        flags: 4,
+        memory: memory + 0x1000,
+        length: 0x2000,
+    });
+    create_ended();
+    let take = crate::memory::taken::copy_for(host, at + 0x1000, 0x2000);
+    let window = crate::memory::table::find(host, at, 64 << 10);
+    if let (true, Some(take), Some(window)) = (took, take, window.filter(|copy| !copy.is_fed())) {
+        crate::memory::uploaded::send(host);
+        let list = HostList::fresh(host).unwrap();
+        let upload = written_by_card(&list, &take.shader_buffer().resource, 0x100, 0x3C);
+        submit_alone(host, list);
+        crate::list::flights::drain();
+        let back =
+            crate::memory::factory::make(host, crate::memory::factory::Kind::ReadBack, 64).unwrap();
+        let mut list = HostList::fresh(host).unwrap();
+        list.refresh(&window, at, 0x4000);
+        let offset = at + 0x10F8 - window.range().0;
+        unsafe {
+            list.list().CopyBufferRegion(
+                &back.resource,
+                0,
+                &window.shader_buffer().resource,
+                offset,
+                64,
+            );
+        }
+        submit_alone(host, list);
+        crate::list::flights::drain();
+        drop(upload);
+        let read = std::ptr::with_exposed_provenance::<u8>(back.cpu);
+        let read = unsafe { std::slice::from_raw_parts(read, 64) }.to_vec();
+        assert_eq!(read[..8], [0x51; 8], "{read:?}");
+        assert_eq!(read[8..24], [0x3C; 16], "{read:?}");
+        assert!(read[24..].iter().all(|&byte| byte == 0x51), "{read:?}");
+    }
+    crate::memory::taken::released(memory + 0x1000);
+    crate::memory::taken::TESTED.set(false);
     let _ = unsafe { ravana_sys::vm::free(memory, 0, 0x8000) };
 }
 
@@ -3736,4 +4082,317 @@ fn submissions_sent_apart_keep_their_order() {
     unregister(base, object);
     super::levels::release(views);
     drop(memory);
+}
+
+/// Memory with no view at its address yet whose page mapping waits, its pool
+/// page there, is there ahead and reads as the pool page; once the mapping
+/// is no longer waiting it is neither.
+#[test]
+fn pages_read_through_their_waiting_mappings() {
+    use crate::memory::copy::{read_gap_ahead, whole_there_ahead};
+    use crate::queue::pages::{made_for_test, pending_for_test, pending_source};
+    use windows::Win32::System::Memory::{
+        MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, PAGE_READWRITE, VirtualAlloc,
+        VirtualFree,
+    };
+    ravana_sys::safe::install();
+    let page = 64_usize << 10;
+    let shown = unsafe { VirtualAlloc(None, page, MEM_RESERVE, PAGE_NOACCESS) };
+    let pool = unsafe { VirtualAlloc(None, page, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
+    assert!(!shown.is_null() && !pool.is_null());
+    unsafe { pool.cast::<u8>().write_bytes(0x5A, page) };
+    let (at, from) = (shown.expose_provenance(), pool.expose_provenance());
+    assert!(!whole_there_ahead(at, page));
+    let number = pending_for_test(&[(at as u64, from as u64, page as u64)]);
+    assert_eq!(pending_source(at as u64 + 5), Some(from as u64 + 5));
+    assert!(whole_there_ahead(at, page));
+    let mut read = vec![0_u8; page];
+    assert_eq!(read_gap_ahead(at, &mut read), None);
+    assert!(read.iter().all(|&byte| byte == 0x5A));
+    made_for_test(number);
+    assert_eq!(pending_source(at as u64), None);
+    assert!(!whole_there_ahead(at, page));
+    unsafe { VirtualFree(shown, 0, MEM_RELEASE) }.unwrap();
+    unsafe { VirtualFree(pool, 0, MEM_RELEASE) }.unwrap();
+}
+
+/// Records into `list` a copy of `bytes` bytes of `copy`'s card buffer at
+/// title address `at` into a read-back buffer of their own, held until the
+/// list has run.
+fn copied_out(
+    host: &crate::host::Host,
+    list: &crate::list::host::HostList,
+    copy: &crate::memory::copy::Copy,
+    (at, bytes): (u64, u64),
+) -> crate::memory::factory::Buffer {
+    use crate::memory::factory::{Kind, make};
+    let back = make(host, Kind::ReadBack, bytes).unwrap();
+    unsafe {
+        list.list().CopyBufferRegion(
+            &back.resource,
+            0,
+            &copy.shader_buffer().resource,
+            at - copy.range().0,
+            bytes,
+        );
+    }
+    back
+}
+
+/// The bytes of read-back buffer `back`, `bytes` of them.
+fn read_out(back: &crate::memory::factory::Buffer, bytes: usize) -> Vec<u8> {
+    let read = std::ptr::with_exposed_provenance::<u8>(back.cpu);
+    unsafe { std::slice::from_raw_parts(read, bytes) }.to_vec()
+}
+
+/// On the card, a streamed chunk final from its placement: a list reading
+/// it through its window reads the chunk's bytes; the game's bytes written
+/// over it afterwards and told as a fill of a vertex copy are taken again,
+/// so the next list reading it reads them, not the bytes the window took
+/// at the placement.
+#[test]
+fn streamed_chunks_filled_after_their_placement_are_taken_again() {
+    use crate::list::host::HostList;
+    use crate::memory::streamed::{filled, placed, released};
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    ravana_sys::probe::install();
+    ravana_sys::safe::install();
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let memory = title_block(0x1F_B000_0000, 0x1_0000).expect("the tests' memory could not be had");
+    let start = u64::try_from(memory).unwrap();
+    placed(&[(memory, 0x8000)]);
+    let window = crate::memory::table::find(host, start, 0x1_0000);
+    if let Some(window) = window.filter(|copy| !copy.is_fed()) {
+        let read = || {
+            let mut list = HostList::fresh(host).unwrap();
+            list.refresh(&window, start, 0x8000);
+            let back = copied_out(host, &list, &window, (start + 0x100, 0x40));
+            submit_alone(host, list);
+            crate::list::flights::drain();
+            read_out(&back, 0x40)
+        };
+        assert_eq!(read(), [0x5A; 0x40]);
+        assert!(ravana_sys::safe::write(memory + 0x100, &[0x66; 0x40]));
+        filled(memory + 0x100, 0x40);
+        assert_eq!(read(), [0x66; 0x40]);
+    }
+    released(memory, 0x8000);
+    let _ = unsafe { ravana_sys::vm::free(memory, 0, 0x8000) };
+}
+
+/// Fresh runs on a page a refresh holds only part of, which the notes
+/// cannot mark taken, are counted at the range's first and last page alone,
+/// and only where the page's part in the copy lies outside the range: a
+/// range inside one page counts its fresh run, a range of whole pages none,
+/// and runs the copy held before none.
+#[test]
+fn fresh_runs_on_partly_held_pages_are_counted() {
+    use crate::memory::copy::{PAGE, Run, fresh_on_partial_pages};
+    let start = 0x40_0000_u64;
+    let bounds = (start, start + 4 * PAGE);
+    let run = |from: u64, to: u64, known: bool| Run { from, to, known };
+    let inside = (start + 0x100, start + 0x900);
+    assert_eq!(
+        fresh_on_partial_pages(&[run(inside.0, inside.1, false)], bounds, inside),
+        0x800
+    );
+    let whole = (start, start + 2 * PAGE);
+    assert_eq!(
+        fresh_on_partial_pages(&[run(whole.0, whole.1, false)], bounds, whole),
+        0
+    );
+    let across = (start + PAGE - 0x100, start + 2 * PAGE + 0x200);
+    let runs = [
+        run(across.0, start + PAGE, false),
+        run(start + PAGE, start + 2 * PAGE, false),
+        run(start + 2 * PAGE, across.1, true),
+    ];
+    assert_eq!(fresh_on_partial_pages(&runs, bounds, across), 0x100);
+}
+
+/// Spec 01 3.9's stale planning with the parts of pages taken in part
+/// noted, with values of its own: a range inside one page is fresh the
+/// first time and then not stale while nothing is written there; a write
+/// to the page after it makes the range stale and known, from the oldest
+/// stamp of the parts it reaches; a range reaching a part never taken is
+/// fresh; and a range holding the page whole notes it whole, its parts
+/// forgotten.
+#[test]
+fn stale_runs_note_the_parts_of_pages_taken_in_part() {
+    let start = 0x30_0000_u64;
+    let page = start / PAGE_BYTES;
+    let mut notes = Notes {
+        taken: vec![0; 2],
+        note_parts: true,
+        ..Notes::default()
+    };
+    let bounds = (start, start + 2 * PAGE_BYTES);
+    let run = |from: u64, to: u64, known: bool| Run { from, to, known };
+    let inside = (start + 0x1000, start + 0x3000);
+    assert_eq!(
+        notes.stale(bounds, inside, &[], 4, false),
+        [run(inside.0, inside.1, false)]
+    );
+    assert_eq!(notes.taken, [0, 0]);
+    assert_eq!(notes.stale(bounds, inside, &[], 5, false), []);
+    assert_eq!(
+        notes.stale(bounds, inside, &[(page, 6)], 7, false),
+        [run(inside.0, inside.1, true)]
+    );
+    assert_eq!(notes.again, [(page, 4)]);
+    let reaching = (start + 0x2000, start + 0x5000);
+    assert_eq!(
+        notes.stale(bounds, reaching, &[], 8, false),
+        [run(reaching.0, reaching.1, false)]
+    );
+    let whole = (start, start + PAGE_BYTES);
+    assert_eq!(
+        notes.stale(bounds, whole, &[], 9, false),
+        [run(whole.0, whole.1, false)]
+    );
+    assert_eq!(notes.taken, [9, 0]);
+    assert!(notes.parts.is_empty());
+}
+
+/// On the card, with the parts of pages taken in part noted: a window over
+/// write-watched memory takes a range inside one page, then two others, so
+/// no whole-range note holds the first; that range again takes nothing,
+/// as nothing was written there. The game's write into one of its parts
+/// has that part alone taken; a write into another part of the page,
+/// which the range does not reach, has nothing taken for it, and a range
+/// reaching that part takes it; a list reading both reads the game's new
+/// bytes.
+#[test]
+fn copies_noting_parts_skip_only_what_was_not_written() {
+    use crate::list::host::HostList;
+    use crate::memory::copy::NOTE_PARTS_TESTED;
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    ravana_sys::probe::install();
+    ravana_sys::safe::install();
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let memory = title_block(0x1F_9000_0000, 0x1_0000).expect("the tests' memory could not be had");
+    let at = u64::try_from(memory).unwrap();
+    NOTE_PARTS_TESTED.store(true, std::sync::atomic::Ordering::Relaxed);
+    let window = crate::memory::table::find(host, at, 0x1_0000);
+    NOTE_PARTS_TESTED.store(false, std::sync::atomic::Ordering::Relaxed);
+    if let Some(window) = window.filter(|copy| !copy.is_fed()) {
+        assert_eq!(window.refresh(at + 0x1000, 0x2000), 0x2000);
+        assert_eq!(window.refresh(at + 0x9000, 0x3000), 0x3000);
+        assert_eq!(window.refresh(at + 0x5000, 0x1000), 0x1000);
+        assert_eq!(window.refresh(at + 0x1000, 0x2000), 0);
+        assert!(ravana_sys::safe::write(memory + 0x1800, &[0x77; 0x10]));
+        assert_eq!(window.refresh(at + 0x1000, 0x2000), 0x1000);
+        assert!(ravana_sys::safe::write(memory + 0xE000, &[0x88; 0x10]));
+        assert_eq!(window.refresh(at + 0x1000, 0x2000), 0);
+        assert_eq!(window.refresh(at + 0xE000, 0x10), 0x10);
+        let mut list = HostList::fresh(host).unwrap();
+        list.refresh(&window, at + 0x1000, 0x2000);
+        list.refresh(&window, at + 0xE000, 0x10);
+        let first = copied_out(host, &list, &window, (at + 0x1800, 0x10));
+        let second = copied_out(host, &list, &window, (at + 0xE000, 0x10));
+        submit_alone(host, list);
+        crate::list::flights::drain();
+        assert_eq!(read_out(&first, 0x10), [0x77; 0x10]);
+        assert_eq!(read_out(&second, 0x10), [0x88; 0x10]);
+    }
+    let _ = unsafe { ravana_sys::vm::free(memory, 0, 0x8000) };
+}
+
+/// The one budget for copies that have their variant in the PC's memory
+/// the card reads: with the card's budget known, such a copy may go on
+/// the card while its use, with what was taken since the last reading,
+/// stays at or under four fifths of the budget; the target, a sixteenth
+/// under the budget, bounds what asks against it, taken or only looked
+/// at; and with no budget known everything may.
+#[test]
+fn copies_go_on_the_card_under_four_fifths_of_its_budget() {
+    use crate::resource::room::{
+        keep, may_place, read, stays_under_target, take_under_target, target,
+    };
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let gib = 1_u64 << 30;
+    read((5 * gib, 7 * gib), (0, 0), false);
+    keep(8 * gib, 0, 0, 0);
+    assert_eq!(target(), 8 * gib - gib / 2);
+    assert!(may_place(gib));
+    assert!(!may_place(gib / 2));
+    assert!(stays_under_target(gib));
+    assert!(!stays_under_target(2 * gib));
+    assert!(take_under_target(gib));
+    assert!(!take_under_target(gib));
+    read((5 * gib, 7 * gib), (0, 0), false);
+    assert!(may_place(16 * gib));
+    read((0, 0), (0, 0), false);
+}
+
+/// On the card, the card past four fifths of its budget: a buffer that has
+/// its variant in the PC's memory the card reads is made there, mapped for
+/// the processor; with room it is made in the card's own memory.
+#[test]
+fn placeable_buffers_follow_the_card_room() {
+    use crate::memory::factory::placeable;
+    use crate::resource::room::{keep, read};
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let gib = 1_u64 << 30;
+    read((7 * gib, 0), (0, 0), false);
+    keep(8 * gib, 0, 0, 0);
+    let past = placeable(host, 64 << 10);
+    read((gib, 0), (0, 0), false);
+    keep(8 * gib, 0, 0, 0);
+    let under = placeable(host, 64 << 10);
+    read((0, 0), (0, 0), false);
+    let (past, on_card) = past.expect("no buffer past four fifths");
+    assert!(!on_card && past.cpu != 0);
+    let (under, on_card) = under.expect("no buffer under four fifths");
+    assert!(on_card && under.cpu == 0);
+}
+
+/// A move over a range is kept against its regions: an answer for memory
+/// there found before it no longer stands by its regions, while one for
+/// memory in a region far off still does, unless a move over a region
+/// hashed to the same place came between, which the retries ride out; a
+/// move everywhere, or over more regions than are kept apart, reaches
+/// every answer.
+#[test]
+fn answers_move_by_region() {
+    use crate::memory::table::{answers, answers_moved, answers_moved_over, answers_over};
+    let (near, far) = (0x7E57_0000_0000_u64, 0x7E57_4000_0000_u64);
+    let mut stood = false;
+    for _ in 0..64 {
+        let at = answers();
+        answers_moved_over(near + 0x100, 0x40);
+        if answers_over(far, 0x1000) <= at {
+            stood = true;
+            assert!(answers_over(near, 0x1000) > at);
+            break;
+        }
+    }
+    assert!(stood, "a move over one region reached a far one every time");
+    let at = answers();
+    answers_moved_over(near + 0xFFF0, 0x20);
+    assert!(answers_over(near, 0x1_0000) > at);
+    assert!(answers_over(near + 0x1_0000, 0x10) > at);
+    let at = answers();
+    answers_moved_over(near, 1 << 40);
+    assert!(answers_over(far, 0x10) > at);
+    let at = answers();
+    answers_moved();
+    assert!(answers_over(far + 0x1234_5678, 0x10) > at);
+    let now = answers();
+    assert!(answers_over(0, u64::MAX) >= now);
 }

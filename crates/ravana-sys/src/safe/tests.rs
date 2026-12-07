@@ -278,3 +278,42 @@ fn finds_differences() {
     }
     assert!(differ(&[1, 2], &[1]));
 }
+
+/// The plain handler never goes before the process's own: asked for once
+/// the own handler is in place it is not added; in place before it, the
+/// own handler is added after and so goes in front of it, the last added
+/// running first; and an own handler that could not be placed leaves the
+/// plain one wanted.
+#[test]
+fn the_plain_handler_never_goes_before_the_process_s_own() {
+    let handled = std::sync::Mutex::new(false);
+    let mut chain = Vec::new();
+    assert!(super::mark_handled(&handled, || {
+        chain.push("own");
+        true
+    }));
+    assert!(super::place_plain(&handled, || {
+        chain.push("plain");
+        true
+    }));
+    assert_eq!(chain, ["own"]);
+    let handled = std::sync::Mutex::new(false);
+    let mut chain = Vec::new();
+    assert!(super::place_plain(&handled, || {
+        chain.push("plain");
+        true
+    }));
+    assert!(super::mark_handled(&handled, || {
+        chain.push("own");
+        true
+    }));
+    assert_eq!(chain, ["plain", "own"]);
+    let handled = std::sync::Mutex::new(false);
+    assert!(!super::mark_handled(&handled, || false));
+    let mut added = false;
+    assert!(super::place_plain(&handled, || {
+        added = true;
+        true
+    }));
+    assert!(added);
+}

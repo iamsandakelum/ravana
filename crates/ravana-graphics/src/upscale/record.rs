@@ -83,6 +83,9 @@ pub struct Request {
     pub pre_exposure: f32,
     /// The frame's time in milliseconds.
     pub frame_ms: f32,
+    /// The game's camera, read as the dispatch was recorded, for frame
+    /// generation.
+    pub camera: Option<super::camera::Camera>,
 }
 
 /// What became of a request.
@@ -188,13 +191,30 @@ pub fn counts_since() -> [u64; 5] {
         .map(|count| count.swap(0, Ordering::Relaxed))
 }
 
-/// Says `why` the game's own upscaling ran, once for each reason.
+/// Says `why` the upscaler Ravana runs left an upscaling to the game's
+/// own, or to a plain scale, once for each reason.
 pub fn refused(why: &'static str) {
     let mut said = SAID.lock().unwrap_or_else(PoisonError::into_inner);
     if !said.contains(&why) {
         said.push(why);
-        tracing::warn!(target: "d3d12", "DLSS left an upscaling to the game's own: {why}");
+        let upscaler = match crate::effective::effective().upscaling.runs {
+            ravana_core::graphics::Upscaling::Fsr(_) => "FSR",
+            _ => "DLSS",
+        };
+        tracing::warn!(target: "d3d12", "{upscaler} left an upscaling to the game's own: {why}");
     }
+}
+
+/// Notes that an upscaler of Ravana's was asked to upscale from `render`
+/// to `output`, for Ravana's panels.
+pub(super) fn note_sizes(render: [u32; 2], output: [u32; 2]) {
+    SIZES.store(packed(render, output), Ordering::Relaxed);
+}
+
+/// Notes that the game let go of the upscaler the panels' sizes were last
+/// asked of.
+pub(super) fn upscaler_let_go() {
+    SIZES.store(0, Ordering::Relaxed);
 }
 
 /// The model `RAVANA_DLSS_PRESET` names, read once: the default for none
@@ -248,7 +268,7 @@ fn wanted(request: &Request, index: usize) -> u32 {
 /// colour, depth, motion vectors and output there, sizes not empty, and
 /// every texture given a copy on the card that can be in the state DLSS is
 /// told.
-fn check(request: &Request) -> Result<(), &'static str> {
+pub(super) fn check(request: &Request) -> Result<(), &'static str> {
     if [COLOUR, DEPTH, MOTION, OUTPUT]
         .into_iter()
         .any(|index| request.textures[index].0 == 0)
@@ -347,19 +367,23 @@ pub fn take(request: &Request) -> Outcome {
         return Outcome::Refused(why);
     }
     let asked = *request;
-    let placed = at_place(request.list, move |_, list| match evaluate(list, &asked) {
-        Ok(()) => {
-            TAKEN.fetch_add(1, Ordering::Relaxed);
-            true
-        }
-        Err(failure) => {
-            FAILED.fetch_add(1, Ordering::Relaxed);
-            tracing::warn!(
-                target: "d3d12",
-                "DLSS did not record an upscaling: {}; the output keeps what it had",
-                failure.why
-            );
-            failure.touched
+    let placed = at_place(request.list, move |host, list| {
+        let evaluated = evaluate(host, list, &asked);
+        list.hand_back();
+        match evaluated {
+            Ok(()) => {
+                TAKEN.fetch_add(1, Ordering::Relaxed);
+                true
+            }
+            Err(failure) => {
+                FAILED.fetch_add(1, Ordering::Relaxed);
+                tracing::warn!(
+                    target: "d3d12",
+                    "DLSS did not record an upscaling: {}; the output keeps what it had",
+                    failure.why
+                );
+                failure.touched
+            }
         }
     });
     if placed {
@@ -372,8 +396,11 @@ pub fn take(request: &Request) -> Outcome {
 /// Readies texture `index` of `request` in `list` as DLSS reads or writes
 /// it: an input's upload asked as a compute program's view would ask it,
 /// the output marked written by the card, and the copy moved to the state
-/// DLSS is told; the copy with that state.
-fn ready(
+/// DLSS is told; the copy with that state. A copy the title's barriers
+/// keep is told in the common state, a laid one taken to the common layout
+/// until the evaluation is recorded, as Streamline moves it from there and
+/// back.
+pub(super) fn ready(
     list: &mut HostList,
     request: &Request,
     index: usize,
@@ -389,10 +416,14 @@ fn ready(
     if index == OUTPUT {
         copy.mark_written();
     }
-    list.want(&copy, state);
     if copy.legal(state) != state {
         return Err("a texture cannot take the state DLSS is told");
     }
+    if copy.by_title() {
+        list.use_laid(&copy, crate::list::barrier::laid::ACCESS_ANY);
+        return Ok((copy, 0));
+    }
+    list.want(&copy, state);
     Ok((copy, state))
 }
 
@@ -433,11 +464,12 @@ fn mode(
 /// by their places in a request.
 type Readied = [Option<(Arc<PcTexture>, u32)>; 7];
 
-/// Records DLSS for `request` into `list`, spec 09 3.24: the textures
-/// readied in the order colour, depth, motion vectors, exposure, reactive
-/// mask, output, then the mode, options, constants and tags, and the
-/// evaluation.
-fn evaluate(list: &mut HostList, request: &Request) -> Result<(), Failure> {
+/// Records DLSS for `request` into `list` on `host`, spec 09 3.24: the
+/// textures readied in the order colour, depth, motion vectors, exposure,
+/// reactive mask, output, then the mode, options, constants and tags, and
+/// the evaluation, which NIS's sharpening follows when it is asked,
+/// [`super::sharpen`].
+fn evaluate(host: &Host, list: &mut HostList, request: &Request) -> Result<(), Failure> {
     let (Some(library), Some(dlss)) = (library::library(), library::dlss()) else {
         return Err("Streamline is not ready".into());
     };
@@ -481,12 +513,20 @@ fn evaluate(list: &mut HostList, request: &Request) -> Result<(), Failure> {
         tracing::warn!(target: "d3d12", result = abi::result(code), "Streamline refused the frame's constants");
         return Err("Streamline refused the frame's constants".into());
     }
+    if crate::output::card_times::on() {
+        list.time_work(host, crate::output::card_times::Program::Own("dlss"));
+    }
     run_tagged(library, list, token, &viewport, &textures, &view)?;
+    if let Some((output, state)) = &textures[OUTPUT] {
+        super::sharpen::after_dlss(host, list, output, *state, view.flags & plan::HDR != 0);
+    }
     if constants.offsets[0] != [0.0, 0.0] {
         JITTERED.fetch_add(1, Ordering::Relaxed);
     }
-    if let (Some((depth, _)), Some((motion, _))) = (&textures[DEPTH], &textures[MOTION])
-        && let Some(number) = super::generation::note(depth, motion, view)
+    if super::generation::noting()
+        && let (Some(depth), Some(motion)) = (&textures[DEPTH], &textures[MOTION])
+        && let Some(number) =
+            super::generation::note(inputs(list, depth, motion), view, request.camera)
     {
         list.mark_upscale(number);
     }
@@ -511,6 +551,27 @@ fn evaluate(list: &mut HostList, request: &Request) -> Result<(), Failure> {
         );
     }
     Ok(())
+}
+
+/// Frame generation's depth and motion vectors after an upscaling read
+/// `depth` and `motion`, each with the state it was told: Ravana's copies
+/// of them recorded into `list` now, as the game may write them again
+/// before its present, or the game's own where no copy could be made.
+pub(super) fn inputs(
+    list: &mut HostList,
+    (depth, depth_told): &(Arc<PcTexture>, u32),
+    (motion, motion_told): &(Arc<PcTexture>, u32),
+) -> [super::generation::Input; 2] {
+    use super::generation::Input;
+    super::kept::copy_inputs(list, [(depth, *depth_told), (motion, *motion_told)]).map_or_else(
+        || {
+            [
+                Input::Live(Arc::clone(depth)),
+                Input::Live(Arc::clone(motion)),
+            ]
+        },
+        |[depth, motion]| [Input::Kept(depth), Input::Kept(motion)],
+    )
 }
 
 /// Sets DLSS's options on `viewport` for `request`: `mode` at its output,

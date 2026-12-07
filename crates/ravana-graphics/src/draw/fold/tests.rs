@@ -274,6 +274,78 @@ fn folded_dispatches_run_every_group_once() {
     }
 }
 
+/// The marks a dispatch of `asked` groups along X and Y leaves when it
+/// runs on `host` from its record as made, by the dispatch's own command
+/// signature, its program's word 0, as an unfolded indirect dispatch runs.
+fn marks_as_made(host: &Host, asked: [u32; 2]) -> Vec<u32> {
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_COMMAND_SIGNATURE_DESC, D3D12_INDIRECT_ARGUMENT_DESC,
+        D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH, ID3D12CommandSignature,
+    };
+    let (root, pipeline) = marking(host);
+    let arguments = [D3D12_INDIRECT_ARGUMENT_DESC {
+        Type: D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH,
+        ..Default::default()
+    }];
+    let description = D3D12_COMMAND_SIGNATURE_DESC {
+        ByteStride: 12,
+        NumArgumentDescs: 1,
+        pArgumentDescs: arguments.as_ptr(),
+        NodeMask: 0,
+    };
+    let mut signature: Option<ID3D12CommandSignature> = None;
+    unsafe {
+        host.device()
+            .CreateCommandSignature(&raw const description, None, &raw mut signature)
+    }
+    .unwrap();
+    let signature = signature.unwrap();
+    let places = usize::try_from(asked[0]).unwrap();
+    let seen = buffer(
+        host,
+        Kind::Shared,
+        u64::from(asked[0]) * 4,
+        &vec![0; places],
+    );
+    let source = buffer(host, Kind::Upload, 16, &[asked[0], asked[1], 1]);
+    let mut list = HostList::make(host).unwrap();
+    unsafe { list.list().SetComputeRootSignature(&root) };
+    unsafe { list.list().SetPipelineState(&pipeline) };
+    unsafe { list.list().SetComputeRootUnorderedAccessView(1, seen.gpu) };
+    unsafe { list.list().SetComputeRoot32BitConstant(0, 0, 0) };
+    unsafe {
+        list.list()
+            .ExecuteIndirect(&signature, 1, &source.resource, 0, None, 0);
+    }
+    list.close().unwrap();
+    host.run_now(&[list.command_list()]).unwrap();
+    words(&seen, places)
+}
+
+/// On a card that runs wide dispatches, a dispatch of 100,000 groups, and
+/// one of 70,000 by 3, run from the record as made with the program's word
+/// 0 leave the same marks as through the clamp: every group found once at
+/// the card's own number.
+#[test]
+fn wide_cards_run_records_as_made() {
+    for host in hosts() {
+        if widest(&host) < WIDE {
+            continue;
+        }
+        for asked in [[100_000, 1], [70_000, 3]] {
+            let marks = marks_as_made(&host, asked);
+            assert!(
+                marks.iter().all(|&mark| mark == marked(asked[1])),
+                "{asked:?}"
+            );
+        }
+        assert_eq!(
+            marks_as_made(&host, [100_000, 1]),
+            marks(&host, [100_000, 1], Way::Alone(WIDE))
+        );
+    }
+}
+
 /// On a card that runs wide dispatches, the clamp keeps a dispatch of
 /// 100,000 groups whole with its word 0, and the program finds every group
 /// at the card's own number.

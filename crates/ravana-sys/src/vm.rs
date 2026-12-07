@@ -624,6 +624,37 @@ pub unsafe fn protect(address: usize, size: usize, protection: u32) -> SysResult
     Ok(old.0)
 }
 
+impl Region {
+    /// Whether its pages are committed.
+    pub const fn committed(&self) -> bool {
+        self.state == MEM_COMMIT_STATE
+    }
+
+    /// Whether its pages are private memory, not a section's or an image's.
+    pub const fn private(&self) -> bool {
+        self.kind == MEM_PRIVATE_KIND
+    }
+
+    /// Whether its pages are a section's or a mapped file's.
+    pub const fn mapped(&self) -> bool {
+        self.kind == MEM_MAPPED_KIND
+    }
+}
+
+/// Calls `each` with every region of this process's address space as
+/// `VirtualQuery` reports it, from the lowest address up.
+pub fn walk(mut each: impl FnMut(&Region)) {
+    let mut at = 0_usize;
+    while let Ok(region) = query(at) {
+        each(&region);
+        let next = region.base.saturating_add(region.size);
+        if next <= at {
+            break;
+        }
+        at = next;
+    }
+}
+
 /// This process's committed memory by kind, from a walk over its address
 /// space.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

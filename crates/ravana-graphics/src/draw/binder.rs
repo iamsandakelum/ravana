@@ -13,10 +13,11 @@
 //! descriptor heaps and what it records go through traits, so its
 //! decisions stand on their own.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use ravana_programs::emit::binding::{
-    DIRECTORY_SLOT, FAULTS_SLOT, HostWord, STRIDES_SLOT, TABLE_STRIDES_SLOT, WordKind,
+    COPIES_POOL, DIRECTORY_SLOT, FAULTS_SLOT, FIRST_ARRAY, FIRST_STRUCTURE, HostWord, STRIDES_SLOT,
+    TABLE_STRIDES_SLOT, WordKind,
 };
 use ravana_programs::trace::View;
 use windows::Win32::Graphics::Direct3D12::{
@@ -25,10 +26,12 @@ use windows::Win32::Graphics::Direct3D12::{
 };
 
 use super::buffers::{self, Copies};
-use super::plan::{DESCRIPTOR_DWORDS, SlotPlan, TablePlan};
+use super::past_title::{self, Past};
+use super::plan::{DESCRIPTOR_DWORDS, SlotPlan};
 use super::tables::Inline;
 use super::words::{self, Bound, BoundHeap, HostWords};
 use crate::list::state::{DrawState, Root};
+use crate::list::thin::Laps;
 use crate::memory::address::{Ready, ReadyInputs, Use};
 use crate::pipeline::host_build::{HostPipeline, StageBinding};
 use crate::pipeline::root::{RootView, ViewKind};
@@ -53,6 +56,10 @@ static NO_HEAPS_SAID: AtomicBool = AtomicBool::new(false);
 /// Whether a call dropped for a host structure it cannot have was said.
 static UNSTRUCTURED_SAID: AtomicBool = AtomicBool::new(false);
 
+/// Whether a call dropped for copies of the triangles it cannot have was
+/// said.
+static UNCOPIED_SAID: AtomicBool = AtomicBool::new(false);
+
 /// Ravana's own root view slots.
 const OWN_SLOTS: [u32; 4] = [
     STRIDES_SLOT,
@@ -67,6 +74,61 @@ pub const DESCRIPTOR_BYTES: u32 = DESCRIPTOR_DWORDS * 4;
 
 /// The most scratch slots a table made afresh takes.
 const MOST_FRESH: u32 = 1 << 18;
+
+/// The parts of the binder the parts line times, all calls together, with
+/// `RAVANA_THIN_COSTS=1`.
+#[derive(Debug, Clone, Copy)]
+enum Part {
+    /// The heaps, root signature and pipeline set, with the tables of
+    /// rasterizer-ordered views.
+    Heaps = 0,
+    /// A stage's table plan worked out.
+    Plan = 1,
+    /// The entries of tables read where they lie readied.
+    Mirrored = 2,
+    /// Tables made afresh.
+    Fresh = 3,
+    /// Title memory by address readied.
+    Memory = 4,
+    /// The user words worked out and set.
+    Words = 5,
+    /// The root views bound, Ravana's own among them, but for the strides
+    /// table's bind, whose buffer pass the passes line tells, which no part
+    /// counts.
+    Views = 6,
+    /// The host top levels ray queries trace bound.
+    Structures = 7,
+}
+
+/// How many parts of the binder the parts line times.
+pub const PARTS: usize = 8;
+
+/// The parts' names on the parts line, in their order.
+pub const PART_NAMES: [&str; PARTS] = [
+    "heaps",
+    "plan",
+    "mirrored",
+    "fresh",
+    "memory",
+    "words",
+    "views",
+    "structures",
+];
+
+/// Since the parts line: the nanoseconds of each part of the binder.
+static SPENT: [AtomicU64; PARTS] = [const { AtomicU64::new(0) }; PARTS];
+
+thread_local! {
+    /// This thread's laps of the binder's parts not yet in [`SPENT`].
+    static HELD: crate::list::thin::HeldLaps<PARTS> =
+        const { std::cell::Cell::new(([0; PARTS], 0)) };
+}
+
+/// The nanoseconds each part of the binder took since the last ask, by
+/// [`PART_NAMES`], each counted from zero again.
+pub fn take_parts() -> [u64; PARTS] {
+    crate::list::thin::take_laps(&SPENT)
+}
 
 /// A root argument a bind sets.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -98,8 +160,8 @@ pub enum Bind {
 
 /// What a bind records on the PC list.
 pub trait Recorder {
-    /// Sets the PC descriptor heaps.
-    fn heaps(&mut self, heaps: &[ID3D12DescriptorHeap]);
+    /// Sets the PC descriptor heaps, views then samplers.
+    fn heaps(&mut self, heaps: [&ID3D12DescriptorHeap; 2]);
     /// Sets the root signature of compute when `compute`, else graphics.
     fn root_signature(&mut self, compute: bool, root: &ID3D12RootSignature);
     /// Sets the pipeline state.
@@ -186,8 +248,9 @@ impl Fresh<'_> {
 pub trait Heaps: Copies {
     /// The PC heaps to set for the title heaps `title` bound, view heap
     /// first: each title heap's PC side, or a stand-in where the title
-    /// bound none of its kind; none when they cannot be had.
-    fn pc_heaps(&mut self, title: [usize; 2]) -> Vec<ID3D12DescriptorHeap>;
+    /// bound none of its kind, borrowed, as the list keeps them while it
+    /// may run; none when they cannot be had.
+    fn pc_heaps(&mut self, title: [usize; 2]) -> Option<[&'static ID3D12DescriptorHeap; 2]>;
     /// The title heap `title` as user data count in it.
     fn bound(&self, title: usize) -> Option<BoundHeap>;
     /// A table of one raw view of the PC copy holding title `address`,
@@ -210,6 +273,11 @@ pub trait Heaps: Copies {
     /// The slots the PC heap of the title view heap bound mirrors; none
     /// without one.
     fn mirrored(&self) -> Option<u32>;
+    /// The PC view heap's null slot, which a table read as the null slot
+    /// starts at; none without one, such a table then read where it lies.
+    fn null_slot(&self) -> Option<u32> {
+        None
+    }
     /// Makes `table` afresh in scratch slots of the PC heap of the view
     /// heap bound, its entries readied: the byte offset of its first slot
     /// from the heap's start, in the title's descriptor size; none when no
@@ -229,6 +297,14 @@ pub trait Heaps: Copies {
     /// which the list keeps alive, or of the empty top level where none
     /// was; none where host structures are not on.
     fn structure(&mut self, address: Option<u64>) -> Option<u64>;
+    /// The card address of the instance array of the host top level built
+    /// at title `address`, which the list keeps alive with the copies it
+    /// names, or of the array of no instances where it has none; none
+    /// without the pool of copies.
+    fn array(&mut self, address: Option<u64>) -> Option<u64>;
+    /// The card address of the pool of the host's copies of the triangles;
+    /// none without it.
+    fn pool(&mut self) -> Option<u64>;
 }
 
 /// What a bind binds from.
@@ -266,6 +342,40 @@ pub enum Table {
     },
     /// Neither: read where the title's slots are.
     Skipped,
+    /// Read as the null slot: a table the PC heap cannot make afresh,
+    /// starting at or past the title slots it mirrors, of which it has none.
+    Null,
+}
+
+/// The first and last title slots the table of `slot` starting at title
+/// `handle` reaches in the title view heap `heap`, its declared entries
+/// counted; none where the heap does not hold it.
+fn reach(slot: &SlotPlan, handle: u64, heap: BoundHeap) -> Option<(u64, u64)> {
+    let offset = heap.offset(handle)?;
+    let first = u64::from(offset) / heap.descriptor.max(1);
+    Some((first, first + u64::from(slot.highest / DESCRIPTOR_DWORDS)))
+}
+
+/// Whether the table of `slot` starting at title `handle` in the title
+/// view heap `views` reaches title slots at or past `from`, the mirrored
+/// ones its PC heap shows or fewer, its declared entries counted; not
+/// without a bound heap or a place to count from.
+fn reaches_past(slot: &SlotPlan, handle: u64, views: Option<BoundHeap>, from: Option<u32>) -> bool {
+    let (Some(heap), Some(from)) = (views, from) else {
+        return false;
+    };
+    reach(slot, handle, heap).is_some_and(|(_, last)| last >= u64::from(from))
+}
+
+/// A table the PC heap cannot make afresh, starting at title slot
+/// `first`: read as the null slot where that is at or past the `mirrored`
+/// title slots it shows, else where it lies.
+fn unmade(first: u64, mirrored: u32) -> Table {
+    if first >= u64::from(mirrored) {
+        Table::Null
+    } else {
+        Table::Skipped
+    }
 }
 
 /// The descriptor of its table `view` picks: its byte offset and the root
@@ -289,10 +399,11 @@ fn picked(view: &View, roots: &[Root]) -> u32 {
 /// 3.6.2 steps 1 and 3.1 to 3.2, in the title view heap `views`, whose PC
 /// heap mirrors `mirrored` slots, the views picked by a root constant read
 /// from `roots`: afresh when it holds a constant buffer or reaches past
-/// the mirrored slots; then skipped when it is not on a descriptor's
-/// boundary, or would take more than 2^18 slots or reach past the heap,
-/// said once. Mirrored otherwise, and when no bound view heap with a PC
-/// heap holds it.
+/// the mirrored slots; then, when it is not on a descriptor's boundary or
+/// would take more than 2^18 slots or reach past the heap, said once, read
+/// as the null slot where it starts past the mirrored slots, as the title
+/// slots there have no slot of their own, else where it lies. Mirrored
+/// otherwise, and when no bound view heap with a PC heap holds it.
 pub fn table_of(
     slot: &SlotPlan,
     handle: u64,
@@ -303,17 +414,14 @@ pub fn table_of(
     let (Some(heap), Some(mirrored)) = (views, mirrored) else {
         return Table::Mirrored;
     };
-    let Some(offset) = heap.offset(handle) else {
+    let Some((first, last)) = reach(slot, handle, heap) else {
         return Table::Mirrored;
     };
-    let descriptor = heap.descriptor.max(1);
-    let first = u64::from(offset) / descriptor;
-    let last = first + u64::from(slot.highest / DESCRIPTOR_DWORDS);
     if !slot.cbv && last < u64::from(mirrored) {
         return Table::Mirrored;
     }
-    if !u64::from(offset).is_multiple_of(descriptor) {
-        return Table::Skipped;
+    if !(handle - heap.start).is_multiple_of(heap.descriptor.max(1)) {
+        return unmade(first, mirrored);
     }
     let mut selected: Vec<u32> = slot.views.iter().map(|view| picked(view, roots)).collect();
     selected.sort_unstable();
@@ -326,9 +434,9 @@ pub fn table_of(
     let count = highest.saturating_add(1);
     if count > MOST_FRESH || first + u64::from(count) > heap.count {
         if !TOO_WIDE_SAID.swap(true, Ordering::Relaxed) {
-            tracing::warn!(target: "d3d12", count, "a table to make afresh reaches past what scratch slots or its heap hold: it is read where it lies");
+            tracing::warn!(target: "d3d12", count, first, mirrored, "a table to make afresh reaches past what scratch slots or its heap hold: it is read where it lies, or as the null slot where it starts past the mirrored slots");
         }
-        return Table::Skipped;
+        return unmade(first, mirrored);
     }
     Table::Fresh { count, selected }
 }
@@ -447,17 +555,7 @@ fn bind_structure(
     inputs: &Inputs<'_>,
     (heaps, host, recorder): (&mut dyn Heaps, &dyn HostWords, &mut dyn Recorder),
 ) -> bool {
-    let address = stage
-        .translation
-        .program
-        .structures
-        .iter()
-        .find(|traced| traced.register == view.slot)
-        .and_then(|traced| match root(inputs.roots, traced.slot) {
-            Root::Table(handle) => host.view_address(*handle, traced.dword),
-            _ => None,
-        });
-    let Some(gpu) = heaps.structure(address) else {
+    let Some(gpu) = heaps.structure(structure_address(stage, view.slot, inputs, host)) else {
         if !UNSTRUCTURED_SAID.swap(true, Ordering::Relaxed) {
             tracing::warn!(target: "d3d12", "a call of a program whose ray queries trace host structures, with none on, is dropped");
         }
@@ -468,6 +566,61 @@ fn bind_structure(
         Bind::View {
             parameter: view.parameter,
             kind: ViewKind::Srv,
+            gpu,
+        },
+    );
+    true
+}
+
+/// The title address of the structure view whose host top level the root
+/// SRV `register` of `stage` takes: the descriptor at its dword of the
+/// table its translation names, read through `host`; none where it names
+/// none.
+fn structure_address(
+    stage: &StageBinding,
+    register: u32,
+    inputs: &Inputs<'_>,
+    host: &dyn HostWords,
+) -> Option<u64> {
+    stage
+        .translation
+        .program
+        .structures
+        .iter()
+        .find(|traced| traced.register == register)
+        .and_then(|traced| match root(inputs.roots, traced.slot) {
+            Root::Table(handle) => host.view_address(*handle, traced.dword),
+            _ => None,
+        })
+}
+
+/// Binds the root UAV `view` of `stage` of the host's copies of the
+/// triangles: the pool, or the instance array of the top level its
+/// structure view binds. False, said once, without the pool, as the
+/// program's corners would be read from whatever the parameter held.
+fn bind_copies(
+    stage: &StageBinding,
+    view: &RootView,
+    inputs: &Inputs<'_>,
+    (heaps, host, recorder): (&mut dyn Heaps, &dyn HostWords, &mut dyn Recorder),
+) -> bool {
+    let gpu = if view.slot == COPIES_POOL {
+        heaps.pool()
+    } else {
+        let register = FIRST_STRUCTURE + view.slot.saturating_sub(FIRST_ARRAY);
+        heaps.array(structure_address(stage, register, inputs, host))
+    };
+    let Some(gpu) = gpu else {
+        if !UNCOPIED_SAID.swap(true, Ordering::Relaxed) {
+            tracing::warn!(target: "d3d12", "a call of a program reading the corners of its hits, with no copies of the triangles, is dropped");
+        }
+        return false;
+    };
+    recorder.bind(
+        inputs.compute,
+        Bind::View {
+            parameter: view.parameter,
+            kind: ViewKind::Uav,
             gpu,
         },
     );
@@ -590,6 +743,10 @@ impl HostWords for StageWords<'_> {
     fn dispatch_fold(&self) -> u32 {
         self.host.dispatch_fold()
     }
+
+    fn quad_mask(&self) -> u32 {
+        self.host.quad_mask()
+    }
 }
 
 /// What a bind asks of: descriptor heaps with the PC copies, and host
@@ -610,20 +767,24 @@ pub fn bind(
     recorder: &mut dyn Recorder,
 ) -> bool {
     let (heaps, host) = sources;
-    let pc = heaps.pc_heaps(inputs.title_heaps);
-    if pc.len() < 2 {
+    let mut laps = Laps::begin(&SPENT, &HELD);
+    let Some(pc) = heaps.pc_heaps(inputs.title_heaps) else {
         if !NO_HEAPS_SAID.swap(true, Ordering::Relaxed) {
             tracing::warn!(target: "d3d12", "a call that cannot have both descriptor heaps set before its root signature is dropped");
         }
         return false;
+    };
+    if super::census::on() {
+        super::census::call();
     }
-    recorder.heaps(&pc);
+    recorder.heaps(pc);
     recorder.root_signature(inputs.compute, &pipeline.root);
     recorder.pipeline(&pipeline.pipeline);
     let views = unsafe { pc[0].GetGPUDescriptorHandleForHeapStart() }.ptr;
     for table in ordered_tables(&pipeline.stages, views) {
         recorder.bind(inputs.compute, table);
     }
+    laps.lap(Part::Heaps as usize);
     let bound = inputs
         .title_heaps
         .map(|title| (title != 0).then(|| heaps.bound(title)).flatten());
@@ -649,32 +810,57 @@ fn ordered_tables(stages: &[StageBinding], views: u64) -> Vec<Bind> {
 
 /// Makes the tables of `stage` for a draw from `inputs`, the bound heaps
 /// being `bound`, spec 06 3.6.2: those made afresh, as (root slot, byte
-/// offset of the first slot), the rest readied; none when a table made
-/// afresh finds no free scratch slots, said once, dropping the call.
+/// offset of the first slot), and those read as the null slot, as the
+/// null slot's, the rest readied, each part timed on `laps`, each table
+/// first told to the mesh records' notes, and what they were told to the
+/// census when it is taken; the tables reaching title slots past the
+/// mirrored ones, and those read from the mirrored slots past the ones a
+/// heap keeping the spec's scratch would show, noted by program. None when
+/// a table made afresh finds no free scratch slots, said once, dropping
+/// the call.
 fn tables(
     stage: &StageBinding,
     inputs: &Inputs<'_>,
-    bound: [Option<BoundHeap>; 2],
-    heaps: &mut dyn Heaps,
+    (bound, heaps): ([Option<BoundHeap>; 2], &mut dyn Heaps),
+    laps: &mut Laps<'_, PARTS>,
 ) -> Option<Inline<(u32, u32), 16>> {
     let stores = stage.translation.stores.any;
-    let plan = TablePlan::of(
-        &stage.translation.resources,
-        &stage.translation.program.views,
-    );
+    let plan = &stage.plan;
     let mirrored = heaps.mirrored();
+    let between = mirrored
+        .zip(heaps.null_slot())
+        .and_then(|(mirrored, null)| past_title::between_from(null, mirrored));
+    laps.lap(Part::Plan as usize);
     let mut fresh = Inline::default();
+    let census = super::census::on();
+    let mut met = super::census::Stage::default();
     for slot in &plan.slots {
         let Root::Table(handle) = root(inputs.roots, u32::from(slot.slot)) else {
             continue;
         };
+        super::mesh_records::tabled(&stage.shader.short, *handle, slot);
+        if census {
+            met.reads += u64::try_from(slot.entries.len()).unwrap_or(0);
+            met.picked += u64::try_from(slot.views.len()).unwrap_or(0);
+            met.words += super::census::read_as_words(slot);
+        }
         match table_of(slot, *handle, inputs.roots, bound[0], mirrored) {
             Table::Mirrored => {
+                met.mirrored += 1;
+                if reaches_past(slot, *handle, bound[0], between) {
+                    past_title::note(&stage.shader.short, Past::Between);
+                }
                 for entry in &slot.entries {
                     heaps.ready(*handle, entry.offset, stores);
                 }
+                laps.lap(Part::Mirrored as usize);
             }
             Table::Fresh { count, selected } => {
+                met.fresh += 1;
+                met.slots += u64::from(count);
+                if reaches_past(slot, *handle, bound[0], mirrored) {
+                    past_title::note(&stage.shader.short, Past::Afresh);
+                }
                 let table = Fresh {
                     handle: *handle,
                     count,
@@ -689,18 +875,35 @@ fn tables(
                     return None;
                 };
                 fresh.push((u32::from(slot.slot), offset));
+                laps.lap(Part::Fresh as usize);
             }
-            Table::Skipped => {}
+            Table::Skipped => {
+                met.skipped += 1;
+                if reaches_past(slot, *handle, bound[0], mirrored) {
+                    past_title::note(&stage.shader.short, Past::InPlace);
+                }
+            }
+            Table::Null => {
+                met.skipped += 1;
+                past_title::note(&stage.shader.short, Past::Null);
+                if let Some(null) = heaps.null_slot() {
+                    fresh.push((u32::from(slot.slot), null.saturating_mul(DESCRIPTOR_BYTES)));
+                }
+            }
         }
+    }
+    if census {
+        super::census::stage(&stage.shader.short, met);
     }
     Some(fresh)
 }
 
 /// Binds the stage `stage` from `inputs`, the bound heaps being `bound`:
 /// its tables, title memory by address when it reads it, its user data,
-/// its root views, then the host top levels its ray queries trace; false
-/// when a table or a root view's table has no free slot or Ravana's own
-/// slots or a top level cannot be bound.
+/// its root views, then the host top levels its ray queries trace, each
+/// part timed for the parts line; false when a table or a root view's
+/// table has no free slot or Ravana's own slots or a top level cannot be
+/// bound.
 pub fn bind_stage(
     stage: &StageBinding,
     inputs: &Inputs<'_>,
@@ -709,7 +912,8 @@ pub fn bind_stage(
     recorder: &mut dyn Recorder,
 ) -> bool {
     let (heaps, host) = sources;
-    let Some(fresh) = tables(stage, inputs, bound, heaps) else {
+    let mut laps = Laps::begin(&SPENT, &HELD);
+    let Some(fresh) = tables(stage, inputs, (bound, &mut *heaps), &mut laps) else {
         return false;
     };
     let memory = if reads_memory(stage) {
@@ -724,6 +928,7 @@ pub fn bind_stage(
     } else {
         None
     };
+    laps.lap(Part::Memory as usize);
     if let Some((parameter, dwords)) = stage.roots.user {
         let words = StageWords {
             host,
@@ -747,6 +952,7 @@ pub fn bind_stage(
             },
         );
     }
+    laps.lap(Part::Words as usize);
     let views = stage
         .roots
         .cbvs
@@ -756,12 +962,20 @@ pub fn bind_stage(
         .chain(stage.roots.uavs.iter().map(|view| (view, ViewKind::Uav)));
     for (view, kind) in views {
         let set = if OWN_SLOTS.contains(&view.slot) && kind != ViewKind::Cbv {
-            bind_own(
+            let sweeps = view.slot == STRIDES_SLOT;
+            if sweeps {
+                laps.lap(Part::Views as usize);
+            }
+            let set = bind_own(
                 view,
                 kind,
                 (memory, inputs.compute),
                 (&mut *heaps, &mut *recorder),
-            )
+            );
+            if sweeps {
+                laps.lap(PARTS);
+            }
+            set
         } else {
             let stores = stage.translation.stores.any;
             bind_view(view, kind, (inputs, stores), (&mut *heaps, &mut *recorder))
@@ -770,11 +984,19 @@ pub fn bind_stage(
             return false;
         }
     }
-    stage
+    laps.lap(Part::Views as usize);
+    let structured = stage
         .roots
         .structures
         .iter()
         .all(|view| bind_structure(stage, view, inputs, (&mut *heaps, host, &mut *recorder)))
+        && stage
+            .roots
+            .copies
+            .iter()
+            .all(|view| bind_copies(stage, view, inputs, (&mut *heaps, host, &mut *recorder)));
+    laps.lap(Part::Structures as usize);
+    structured
 }
 
 #[cfg(test)]

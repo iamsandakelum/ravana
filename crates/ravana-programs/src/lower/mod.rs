@@ -10,6 +10,7 @@
 //! turns out to be missing and the join is read, the program is lowered
 //! again with that join missing from the start.
 
+mod alike;
 mod atomic;
 #[cfg(test)]
 mod atomic_tests;
@@ -43,6 +44,8 @@ mod exact;
 mod exchange;
 #[cfg(test)]
 mod exchange_tests;
+#[cfg(test)]
+mod exports_tests;
 mod float;
 #[cfg(test)]
 mod float_tests;
@@ -58,6 +61,7 @@ mod format_tests;
 mod global;
 #[cfg(test)]
 mod global_tests;
+mod gone;
 mod group;
 mod group_setup;
 #[cfg(test)]
@@ -91,6 +95,8 @@ mod mesh;
 mod minima;
 #[cfg(test)]
 mod minima_tests;
+#[cfg(test)]
+mod network_tests;
 mod operand;
 pub mod options;
 mod order;
@@ -107,17 +113,21 @@ mod pixel;
 #[cfg(test)]
 mod pixels;
 mod quad;
+mod quad_mask;
+#[cfg(test)]
+mod quad_mask_tests;
 #[cfg(test)]
 mod quad_tests;
 mod query;
 mod ray;
 #[cfg(test)]
 mod ray_tests;
+pub mod reads;
 mod sample;
 #[cfg(test)]
 mod sample_tests;
 mod scalar;
-mod section;
+pub(crate) mod section;
 #[cfg(test)]
 mod section_tests;
 #[cfg(test)]
@@ -134,6 +144,7 @@ mod smem_tests;
 mod stage;
 #[cfg(test)]
 mod stage_tests;
+mod steps;
 #[cfg(test)]
 mod tests;
 mod vector;
@@ -148,7 +159,9 @@ mod widen_tests;
 use std::collections::{BTreeMap, BTreeSet};
 
 use attempt::{Attempt, Failure};
+use gone::Marked;
 use options::{HostFacts, LowerModes, LowerSwitches};
+pub(crate) use ray::{shadow_rays, unbuilt_root};
 
 use crate::emit::binding::{StructureView, UserWord};
 use crate::emit::console_signature::ConsoleSignatures;
@@ -194,6 +207,9 @@ pub struct LowerInput<'a> {
     pub switches: LowerSwitches,
     /// The modes the driver lowers it in.
     pub modes: LowerModes,
+    /// The program's key, the first eight bytes of its container's BLAKE3
+    /// hash, as logs name programs and its reports carry it.
+    pub program: u64,
 }
 
 /// A lowered program.
@@ -287,9 +303,13 @@ pub fn lower(input: &LowerInput<'_>) -> Lowered {
     let mut missing = BTreeMap::new();
     let mut held = false;
     let mut needs = BTreeSet::new();
+    let mut marked = Marked::default();
     loop {
         let (outcome, needed) = match Attempt::new(input, &missing, held) {
-            Ok(attempt) => attempt.run(),
+            Ok(mut attempt) => {
+                attempt.marks.marked = marked.clone();
+                attempt.run()
+            }
             Err((refusal, needed)) => (Err(Failure::Refused(refusal)), needed),
         };
         needs.extend(needed);
@@ -299,6 +319,15 @@ pub fn lower(input: &LowerInput<'_>) -> Lowered {
             Err(Failure::ConsoleLanes) => {
                 held = true;
                 continue;
+            }
+            Err(Failure::Marks(more)) => {
+                if marked.learn(more) {
+                    continue;
+                }
+                Err(Refusal {
+                    offset: 0,
+                    reason: UNSETTLED,
+                })
             }
             Err(Failure::Retry { join, reason }) => {
                 if missing.insert(join, reason).is_none() {

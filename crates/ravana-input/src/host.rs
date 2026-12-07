@@ -11,34 +11,41 @@ use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::ScreenToClient;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetAsyncKeyState, MAPVK_VSC_TO_VK_EX, MapVirtualKeyW,
+};
 use windows::Win32::UI::Input::XboxController::{
     XINPUT_STATE, XINPUT_VIBRATION, XInputGetState, XInputSetState,
 };
 use windows::Win32::UI::Input::{
-    GetRawInputBuffer, MOUSE_MOVE_ABSOLUTE, RAWINPUT, RAWINPUTDEVICE, RAWINPUTHEADER,
-    RIDEV_INPUTSINK, RIM_TYPEKEYBOARD, RIM_TYPEMOUSE, RegisterRawInputDevices,
+    GetRawInputBuffer, GetRawInputData, HRAWINPUT, MOUSE_MOVE_ABSOLUTE, RAWINPUT, RAWINPUTDEVICE,
+    RAWINPUTHEADER, RID_INPUT, RIDEV_INPUTSINK, RIM_TYPEKEYBOARD, RIM_TYPEMOUSE,
+    RegisterRawInputDevices,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DispatchMessageW, GetClientRect, GetCursorPos,
     GetForegroundWindow, GetSystemMetrics, HWND_MESSAGE, MSG, MsgWaitForMultipleObjects, PM_REMOVE,
     PeekMessageW, QS_ALLINPUT, RI_MOUSE_HWHEEL, RI_MOUSE_WHEEL, RegisterClassW, SM_SWAPBUTTON,
-    WINDOW_EX_STYLE, WINDOW_STYLE, WNDCLASSW,
+    WINDOW_EX_STYLE, WINDOW_STYLE, WM_INPUT, WNDCLASSW,
 };
 use windows::core::w;
 
 use crate::bindings;
+use crate::camera;
 use crate::capture;
 use crate::context::{self, Context, Micros};
 use crate::device::{self, Device};
 use crate::game::GameView;
 use crate::key::{self, KEYS, Key, Stroke};
 use crate::layer::{Layer, Stack};
+use crate::lost::Lost;
 use crate::mapper::{Event, Mapper};
 use crate::menu::{self, Feed};
-use crate::motion::{Pointer, Speed, Wheel};
+use crate::motion::{self, Look, Pointer, Speed, Wheel};
 use crate::pad::{self, Pad};
 use crate::panels;
 use crate::press::Schedule;
+use crate::raw;
 use crate::settings::Prompts;
 use crate::trace::Trace;
 
@@ -150,6 +157,13 @@ struct Input {
     read_yet: bool,
     /// What Ravana's settings menu is told and the pads it keeps back.
     menu: Feed,
+    /// The keys held that Windows says are up.
+    lost: Lost,
+    /// The phone's screen as last read, for the log.
+    phone: context::Phone,
+    /// How many keys were let go for Windows saying they were up, for the
+    /// log.
+    let_go: u32,
 }
 
 /// Reads the devices for as long as the process runs.
@@ -157,7 +171,7 @@ fn run(publish: &dyn Fn(Pad) -> Option<u64>) {
     let mut input = Input {
         window: window(),
         schedule: Schedule::asked(),
-        started: Instant::now(),
+        started: crate::press::open(),
         slots: [Slot::default(); SLOTS],
         mapper: Mapper::default(),
         context: context::Tracker::new(START),
@@ -176,6 +190,9 @@ fn run(publish: &dyn Fn(Pad) -> Option<u64>) {
         unread: None,
         read_yet: false,
         menu: Feed::default(),
+        lost: Lost::new(),
+        let_go: 0,
+        phone: context::Phone::default(),
     };
     context::publish(START, 0);
     loop {
@@ -224,6 +241,7 @@ impl Input {
         let mut events = Vec::with_capacity(reports.strokes.len() + 4);
         if focused {
             self.take_reports(reports, over, now, &mut events);
+            self.let_go_of_lost(now, &mut events);
         } else if self.focused {
             for (index, held) in self.real.iter_mut().enumerate() {
                 if std::mem::take(held)
@@ -249,7 +267,8 @@ impl Input {
         let felt = if focused { reports.motion } else { (0, 0) };
         let asked = self.schedule.motion(elapsed);
         let motion = (felt.0 + asked.0, felt.1 + asked.1);
-        self.move_sticks(&mut keys, motion, context, now, table);
+        let aiming = motion::aims(keys.left_trigger.max(controllers.left_trigger));
+        self.move_sticks(&mut keys, motion, (context, aiming), now, table);
         let merged = if open {
             Pad::default()
         } else {
@@ -262,6 +281,7 @@ impl Input {
             }
         }
         self.keys_pad = keys;
+        camera::report(now, self.trace.on());
         self.trace.delivered(crate::gameinput::delivery());
         if let Some(game) = crate::game_view() {
             self.trace.game(game, now);
@@ -320,6 +340,26 @@ impl Input {
             && device.motion(reports.motion, now)
         {
             self.trace.device(device.current(), device.generation());
+        }
+    }
+
+    /// Lets go of the keys held that Windows has said for a while are up,
+    /// as a release Raw Input lost would leave them held; the first few
+    /// are logged.
+    fn let_go_of_lost(&mut self, now: Micros, events: &mut Vec<Event>) {
+        for key in self.lost.released(&self.real, says_up, now) {
+            self.real[key.index()] = false;
+            if !self.asked[key.index()] {
+                events.push(Event::Up(key));
+            }
+            self.let_go = self.let_go.saturating_add(1);
+            if self.let_go <= 8 {
+                tracing::info!(
+                    target: "input",
+                    key = key.name(),
+                    "a key held is up as Windows says, its release never came; it is let go"
+                );
+            }
         }
     }
 
@@ -388,7 +428,9 @@ impl Input {
     }
 
     /// The situation at `now`: Ravana's menu while it is `open`, else read
-    /// from the game when its build is known, else the unknown layer.
+    /// from the game when its build is known, else the unknown layer; the
+    /// first few times the game's phone screen starts or stops showing are
+    /// logged, with the situation the keys follow.
     fn situation(&mut self, now: Micros, open: bool) -> Context {
         let (wanted, signals) = if open {
             let menu = Context {
@@ -423,6 +465,16 @@ impl Input {
                 signals.as_ref(),
             );
         }
+        if let Some(shows) = signals.and_then(|signals| self.phone.change(signals.cellphone)) {
+            tracing::info!(
+                target: "input",
+                situation = %context::stack_words(self.context.current().stack),
+                told = self.phone.told(),
+                most = context::PHONE_TOLD,
+                "the game's phone screen {}",
+                if shows { "shows" } else { "is gone" }
+            );
+        }
         self.context.current()
     }
 
@@ -447,14 +499,17 @@ impl Input {
         }
     }
 
-    /// Adds the mouse's `motion` to the right stick where the situation
-    /// gives it one: on the wheels the pointer, in play the mouse's speed,
-    /// in menus and soft menus nothing.
+    /// Hands the mouse's `motion` on where the situation gives it a place,
+    /// the situation being `context` and whether the player aims: on the
+    /// wheels the pointer on the right stick; in play the game's camera
+    /// while it takes the motion, else the right stick by the mouse's
+    /// speed over the frame the game is in; in menus and soft menus
+    /// nowhere.
     fn move_sticks(
         &mut self,
         keys: &mut Pad,
         motion: (i32, i32),
-        context: Context,
+        (context, aiming): (Context, bool),
         now: Micros,
         table: &bindings::Table,
     ) {
@@ -465,12 +520,25 @@ impl Input {
             self.wheel_up = wheel;
         }
         let (x, y) = match context.stack {
-            Stack::Base(_, Some(Layer::Wheel)) => self.pointer.step(motion, mouse.wheel_cursor),
-            Stack::Base(..) if !context.soft_menu => {
-                self.speed.step(motion, now, mouse.sensitivity)
+            Stack::Base(_, Some(Layer::Wheel)) => {
+                camera::clear();
+                self.pointer.step(motion, mouse.wheel_cursor)
+            }
+            Stack::Base(base, _) if !context.soft_menu => {
+                let look = Look::new(&mouse, base, aiming);
+                if camera::takes(now) {
+                    self.speed.reset();
+                    camera::feed(motion, look, (base, &mouse), now);
+                    (0.0, 0.0)
+                } else {
+                    camera::clear();
+                    let read = crate::gameinput::delivery().at;
+                    self.speed.step(motion, now, read, look)
+                }
             }
             _ => {
                 self.speed.reset();
+                camera::clear();
                 (0.0, 0.0)
             }
         };
@@ -648,6 +716,12 @@ fn pump(window: HWND, wheel: &mut Wheel, buffer: &mut [u64], game: Option<usize>
     read_buffer(&mut reports, wheel, buffer, game);
     let mut message = MSG::default();
     while unsafe { PeekMessageW(&raw mut message, Some(window), 0, 0, PM_REMOVE) }.as_bool() {
+        if message.message == WM_INPUT {
+            let handle = HRAWINPUT(std::ptr::with_exposed_provenance_mut(
+                usize::try_from(message.lParam.0).unwrap_or(0),
+            ));
+            read_message(&mut reports, wheel, handle, game);
+        }
         let _ = unsafe { DispatchMessageW(&raw const message) };
     }
     read_buffer(&mut reports, wheel, buffer, game);
@@ -668,38 +742,53 @@ fn read_buffer(reports: &mut Reports, wheel: &mut Wheel, buffer: &mut [u64], gam
         if count == 0 || count == u32::MAX {
             return;
         }
-        let mut offset = 0_usize;
-        for _ in 0..count {
-            let Some(raw) = buffer_entry(buffer, offset) else {
-                return;
-            };
+        for raw in raw::entries(buffer, count) {
             read_report(&raw, reports, wheel, swapped, game);
-            let length = usize::try_from(raw.header.dwSize).unwrap_or(0);
-            if length == 0 {
-                return;
-            }
-            offset += length.div_ceil(8) * 8;
         }
     }
 }
 
-/// The report at byte `offset` of `buffer`, copied out, if it fits.
-fn buffer_entry(buffer: &[u64], offset: usize) -> Option<RAWINPUT> {
-    let bytes = buffer.len() * 8;
-    if !offset.is_multiple_of(8) || offset + size_of::<RAWINPUTHEADER>() > bytes {
-        return None;
-    }
-    let entry = buffer.get(offset / 8..)?;
-    let header = unsafe { entry.as_ptr().cast::<RAWINPUTHEADER>().read() };
-    let length = usize::try_from(header.dwSize).unwrap_or(usize::MAX);
-    if offset + length > bytes || length > size_of::<RAWINPUT>() + 64 {
-        return None;
-    }
+/// Reads the report a `WM_INPUT` message carries, `handle`, before the
+/// window's procedure lets it go: a report that arrives between two reads
+/// of the buffer comes as a message, and was lost with it.
+fn read_message(reports: &mut Reports, wheel: &mut Wheel, handle: HRAWINPUT, game: Option<usize>) {
+    let header = u32::try_from(size_of::<RAWINPUTHEADER>()).unwrap_or(0);
     let mut raw = RAWINPUT::default();
-    let copy = length.min(size_of::<RAWINPUT>());
-    let source = entry.as_ptr().cast::<u8>();
-    unsafe { std::ptr::copy_nonoverlapping(source, (&raw mut raw).cast::<u8>(), copy) };
-    Some(raw)
+    let mut size = u32::try_from(size_of::<RAWINPUT>()).unwrap_or(0);
+    let read = unsafe {
+        GetRawInputData(
+            handle,
+            RID_INPUT,
+            Some((&raw mut raw).cast()),
+            &raw mut size,
+            header,
+        )
+    };
+    if read == 0 || read == u32::MAX {
+        return;
+    }
+    let swapped = unsafe { GetSystemMetrics(SM_SWAPBUTTON) } != 0;
+    read_report(&raw, reports, wheel, swapped, game);
+}
+
+/// Whether Windows says the keyboard's `key` is up now; never for a key
+/// Windows names no virtual key for, nor for Pause, a mouse button or the
+/// wheel. A key of the numeric keypad is up only when both its number and
+/// the arrow or other key it is with Num Lock off are.
+fn says_up(key: Key) -> bool {
+    let Some((code, extended)) = key.scan_code() else {
+        return false;
+    };
+    let scan = u32::from(code) | if extended { 0xE000 } else { 0 };
+    let virtual_key = unsafe { MapVirtualKeyW(scan, MAPVK_VSC_TO_VK_EX) };
+    if virtual_key == 0 {
+        return false;
+    }
+    let up = |virtual_key: u32| {
+        let state = unsafe { GetAsyncKeyState(i32::try_from(virtual_key).unwrap_or(0)) };
+        state >= 0
+    };
+    up(virtual_key) && key::keypad_number(code, extended).is_none_or(up)
 }
 
 /// Reads one report: a key, or the mouse's buttons, wheel and motion,

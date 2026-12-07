@@ -3,6 +3,7 @@
 //! the driver lowers a console wave of 64 lanes in.
 
 use crate::emit::switches::{GroupSync, LoopLimit, Optimisation};
+use crate::native::ColourExports;
 
 /// The float forms a host's own operations can stand for, one bit each.
 pub mod float_forms {
@@ -19,12 +20,45 @@ pub mod float_forms {
     pub const ZERO_SIGN: u32 = 16;
 }
 
+/// What the title's ray-tracing node tests find.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum NodeTests {
+    /// The title's structure builder runs, so the structures in its
+    /// memory are built: each test reads its node.
+    Read,
+    /// They are not built: every test misses at once and reads nothing,
+    /// a box entering no child and anything else the triangle's miss, so
+    /// a walk ends at its first node.
+    Missed,
+    /// They are not built, and the program's rays only ask whether
+    /// something lies on their way: a box enters one child, a stand-in
+    /// triangle that every triangle test hits near the ray's end, so a
+    /// ray is occluded as the built structures would mostly have it
+    /// where such rays are traced; nothing is read.
+    Occluded,
+}
+
 /// Facts about the host a program is lowered for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct HostFacts {
     /// The view heap's slot of a view of nothing, which view indices past
     /// the heap read; 0 for none.
     pub null_slot: u32,
+    /// The slots, from 0, a capped card's view heap keeps for the title's
+    /// own, the host's scratch slots lying past them whatever the title's
+    /// heap: a view index of a title slot at or past it, as a program
+    /// computes one into the heap or into a table starting among the
+    /// title's slots, reads the null slot rather than one of the slots the
+    /// host keeps there for itself; 0 for none, on a card that does not cap
+    /// its heaps.
+    pub title_slots: u32,
+    /// The first title slot whose reads a program reports, where the host
+    /// takes reports: the lanes of each wave that pick a view at or past
+    /// it, and those of them past `title_slots`, added at the program's
+    /// place in the raw view below the null slot; never in a pixel program
+    /// whose depth test does not come before it, nor in one lowered for
+    /// lane pairs. 0 for none.
+    pub report_from: u32,
     /// The float forms the host's own operations stand for, the bits of
     /// [`float_forms`]; 0 for none.
     pub float_forms: u32,
@@ -74,6 +108,18 @@ pub struct LowerSwitches {
     /// 64 runs takes the host wave's own first lane, rather than being
     /// refused.
     pub firstlane_own: bool,
+    /// A first-lane read of a value alike in every lane, made of scalars,
+    /// constants and loads from addresses made of them, does not make a
+    /// compute program take the console's lanes; on by default.
+    pub firstlane_alike: bool,
+    /// Whether the host waves of a compute program in waves of 32 lanes
+    /// reading other lanes, its group past 32 threads, claim the bases of
+    /// their console thread numbers from a counter the group shares, rather
+    /// than taking them from their flat ids.
+    pub wave_bases: bool,
+    /// The tessellation pass stores its mesh records as X by one by one,
+    /// for the card to run them as made.
+    pub mesh_records: bool,
     /// Whether a compute program that reads its group's id works it out
     /// from a dispatch the host folded past 65,535 groups along X, through
     /// the host word holding the groups asked for, and leaves the groups
@@ -83,6 +129,38 @@ pub struct LowerSwitches {
     /// to fixed LDS dwords, under a test of its place in the group, are
     /// stored by that thread whether its lane still runs there or not.
     pub first_thread_setup: bool,
+    /// Whether, where each console wave's halves meet on their own, a mask
+    /// the program starts with, read as a number, is exchanged in its first
+    /// block, rather than refused as a mask exchanged after its block.
+    pub start_masks: bool,
+    /// Whether a whole-wave section's value leaves it through a join only
+    /// where something reads that join, rather than through every join
+    /// taking it.
+    pub section_joins: bool,
+    /// Whether a pixel program's float colours, and the floats any program
+    /// works out and stores to an image, are 0 where they are a NaN or an
+    /// infinity, so one such value does not spread through the game's
+    /// blurs, exposure and histories. Not what the console does.
+    pub nan_scrub: bool,
+    /// A pixel program's quad-mask form, for the draws the console limits
+    /// to some pixels of each 2 by 2 quad: the row of the position the
+    /// stage before writes, which the program takes its own in where its
+    /// signature has none; none for the plain form. The form discards
+    /// first each pixel whose place in its quad the host word
+    /// [`crate::emit::binding::HostWord::QuadMask`] leaves out, and is never
+    /// tested for depth before it runs, as a pixel it discards writes no
+    /// depth. The host sets it for those draws alone; no switch reads it.
+    pub quad_mask: Option<u32>,
+    /// How the console's driver has a pixel program hand each render
+    /// target's colour over for the pipeline it is translated for, by the
+    /// target's place in the pipeline, as it picks the form from the
+    /// target's format: four 32-bit values each unless the host sets it
+    /// for a pipeline; no switch reads it.
+    pub colour_exports: ColourExports,
+    /// What the title's ray-tracing node tests find: missed while its
+    /// structure builder does not run, as its structures are then never
+    /// built, a program of shadow rays meeting a stand-in occluder.
+    pub node_tests: NodeTests,
 }
 
 impl Default for LowerSwitches {
@@ -98,8 +176,17 @@ impl Default for LowerSwitches {
             group_sync: GroupSync::DEFAULT,
             loop_atomics: true,
             firstlane_own: false,
+            firstlane_alike: true,
+            wave_bases: true,
+            mesh_records: false,
             fold_groups: true,
             first_thread_setup: true,
+            start_masks: true,
+            section_joins: true,
+            nan_scrub: true,
+            quad_mask: None,
+            colour_exports: ColourExports::default(),
+            node_tests: NodeTests::Missed,
         }
     }
 }
@@ -138,4 +225,8 @@ pub struct LowerModes {
     /// of some lane of a mask takes each lane's way in unless such a branch
     /// brings it, named inexact.
     pub bounded: bool,
+    /// The program, lowered for waves of 64 lanes, is rewritten so that
+    /// each host thread runs two console lanes, a host wave of 32 holding
+    /// a whole console wave.
+    pub lane_pairs: bool,
 }

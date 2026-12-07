@@ -127,6 +127,12 @@ impl Arena {
         fits
     }
 
+    /// The most it hands out by its own count but for blocks of texture
+    /// levels.
+    pub(super) fn capacity(&self) -> u64 {
+        self.capacity
+    }
+
     /// The bytes handed out by its own count, and the blocks resting.
     pub(super) fn held(&self) -> (u64, usize) {
         (self.counted, self.resting.len())
@@ -234,11 +240,34 @@ impl Arena {
     /// `side`: its address, counting `bytes`; `None` when they pass the
     /// capacity, no block is free or its pages could not be committed.
     pub(super) fn block(&mut self, bytes: u64, side: Side) -> Option<usize> {
-        let order = order_for(bytes);
         self.settle();
         if !self.fits(round_page(bytes)) {
             return None;
         }
+        self.take_block(bytes, side)
+    }
+
+    /// A block for texture levels holding `bytes`, a multiple of 64 KiB,
+    /// handed out for the card as [`Arena::block`] hands one out but past
+    /// the capacity too, counted: the game asks for one only once its
+    /// pool's budget took the level set's bytes, and makes its texture at
+    /// the answer without looking, its own pool holding more pages than
+    /// the budget for the slab's blocks and the small sets' whole pages,
+    /// which the budget counts only by the bytes they reserve. `None` when
+    /// no block is free or its pages could not be committed.
+    pub(super) fn level_block(&mut self, bytes: u64) -> Option<usize> {
+        self.settle();
+        if self.counted.saturating_add(round_page(bytes)) > self.capacity {
+            add(Count::PastCapacity, 1);
+        }
+        self.take_block(bytes, Side::Card)
+    }
+
+    /// A block holding `bytes` taken from the free ones for `side` and its
+    /// pages committed: its address, counting `bytes`; `None` when no block
+    /// is free or the system refused the commit.
+    fn take_block(&mut self, bytes: u64, side: Side) -> Option<usize> {
+        let order = order_for(bytes);
         let Some(page) = self.buddy.take(order) else {
             add(Count::RefusedRoom, 1);
             return None;

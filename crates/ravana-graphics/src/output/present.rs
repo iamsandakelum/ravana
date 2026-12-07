@@ -13,7 +13,8 @@
 //! held while the pipelines it asks for are made. Ravana's logo is drawn
 //! over the start screen's picture while it shows, Ravana's panels over
 //! any picture while one shows (`super::overlay`, which keeps to its own
-//! rules of cost), and the frames asked for are kept. The frame meter
+//! rules of cost), each picture is measured by the frame watch
+//! (`super::frame_watch`), and the frames asked for are kept. The frame meter
 //! counts each present the title makes, shown or not, and the launcher's
 //! live panel is told of it.
 
@@ -49,12 +50,14 @@ use super::display;
 use super::draw::{self, Shown, Target};
 use super::fit::Place;
 use super::formats::{self, Plane};
+use super::frame_watch::Watch;
 use super::hold::{self, Hold};
 use super::logo::Splash;
 use super::meter;
 use super::overlay::{self, Output, Recorded, Shown as Panels};
 use super::plan::{self, Given, Overlay, Path, Plan, plan};
 use super::route::{Route, Showing};
+use super::scene::{SCENE_REST, Scene};
 use super::vrr::{self, Refresh};
 use crate::error::{GraphicsError, check};
 use crate::host::Host;
@@ -218,12 +221,22 @@ struct Presenter {
     hold: Hold,
     /// Ravana's panels over the picture.
     panels: Panels,
+    /// The frame without the game's interface at the picture's place, for
+    /// frame generation where that frame is drawn scaled, once made.
+    scene: Option<Scene>,
+    /// The watch measuring each picture shown.
+    watch: Watch,
 }
 
+/// A texture frame generation is given with the state it rests in at the
+/// present.
+type Tagged = (ID3D12Resource, u32);
+
 /// The swap chain of `description` for the window `handle`, made from
-/// `factory`: through Streamline's proxies of the factory and the direct
-/// queue while frame generation runs, else, or where the proxy refuses it,
-/// on `host`'s queue as before.
+/// `factory`: by AMD's FidelityFX on `host`'s queue while FSR's frame
+/// generation is asked, through Streamline's proxies of the factory and the
+/// direct queue while DLSS's runs, else, or where either refuses it, on
+/// `host`'s queue as before.
 ///
 /// # Errors
 ///
@@ -234,6 +247,11 @@ fn make_chain(
     handle: HWND,
     description: &DXGI_SWAP_CHAIN_DESC1,
 ) -> Result<IDXGISwapChain1, GraphicsError> {
+    if let Some(made) =
+        crate::upscale::fsr_frames::swap_chain(factory, host.queue(), handle, description)
+    {
+        return Ok(made);
+    }
     let through =
         crate::upscale::generation::swap_chain_factory(factory).and_then(|(proxy, queue)| {
             let made = unsafe {
@@ -378,6 +396,8 @@ impl Presenter {
             unseen: false,
             hold: Hold::default(),
             panels: Panels::default(),
+            scene: None,
+            watch: Watch::default(),
         };
         presenter.make_views(host)?;
         tracing::info!(target: "host", width = size.0, height = size.1, format, "the swap chain is made");
@@ -416,6 +436,7 @@ impl Presenter {
     fn resize(&mut self, host: &Host, size: (u32, u32), format: u32) -> Result<(), GraphicsError> {
         host.run_now(&[])?;
         crate::upscale::generation::resizing();
+        crate::upscale::fsr_frames::resizing(&self.chain);
         check("ResizeBuffers", unsafe {
             self.chain.ResizeBuffers(
                 BUFFERS,
@@ -476,10 +497,16 @@ impl Presenter {
         {
             return false;
         }
+        let (into_common, laid_back) = laid_around(&kept);
+        crate::list::barrier::laid::record_textures(&list, &into_common);
         let interface = picture
             .overlay
             .as_ref()
             .and_then(|plane| Some((&plane.shown, plane.view?)));
+        let together = planned.path == Path::Composed
+            && picture.view.is_some()
+            && interface.is_some()
+            && self.composer.is_some();
         match (
             planned.path,
             picture.view,
@@ -510,7 +537,9 @@ impl Presenter {
             }
         }
         self.record_logo(&list, index, &back, planned.place);
+        let generation = self.generation_frames(&list, (planned, picture, together), slot);
         let panels = self.record_panels(&list, (&back, index));
+        let watched = self.measure(host, &list, picture, (slot, number));
         let copies = if capture::wanted(number) {
             let mut copies = self.record_copies(host, &list, picture, planned.path, &back);
             copies.extend(capture::targets::record(host.device(), &list, number));
@@ -519,30 +548,165 @@ impl Presenter {
         } else {
             Vec::new()
         };
+        crate::list::barrier::laid::record_textures(&list, &laid_back);
         draw::finish(&list, target);
-        if unsafe { list.Close() }.is_err() {
-            return false;
-        }
-        let Ok(command) = list.cast() else {
+        self.frames_prepared(host, &list, planned.place);
+        let Some(command) = closed(&list) else {
+            self.watch.dropped(watched);
             return false;
         };
-        if !self.send(host, (ahead, command, kept), (number, copies), panels) {
+        let sent = self.send(host, (ahead, command, kept), (number, copies), panels);
+        self.watched(host, (watched, sent), ahead);
+        if !sent {
             return false;
         }
         self.choose_pacing(host);
         if !self.hold.keeps(hold::waiting(), Instant::now()) {
-            let place = planned.place;
-            let presenting = crate::upscale::generation::present_begins(
-                number,
-                [self.size.0, self.size.1],
-                [place.top, place.left, place.width, place.height],
-                self.panels.layer(),
-            );
-            self.present();
-            crate::upscale::generation::present_ends(presenting.as_ref());
+            self.present_frame(number, planned.place, &generation);
         }
         self.note_draws(number);
         true
+    }
+
+    /// Records into `list`, the list of present slot `slot`, the frame
+    /// watch's measure of `picture`, the title's frame `number`, with the
+    /// draws the title made since the last present; the entry it went
+    /// into, none for a picture that cannot be read.
+    fn measure(
+        &mut self,
+        host: &Host,
+        list: &ID3D12GraphicsCommandList,
+        picture: &Picture,
+        (slot, number): (usize, u64),
+    ) -> Option<usize> {
+        let format = picture.view?;
+        let draws = crate::list::state::called().0.saturating_sub(self.drawn);
+        let shown = (&picture.shown.resource, picture.shown.state, format);
+        self.watch.record(host, list, shown, (slot, number, draws))
+    }
+
+    /// Tells the frame watch of its entry `watched`'s list: given up when
+    /// it was not `sent`, else sent on slot `ahead` of the ring without a
+    /// wait or waited for; and has it read what the card is past.
+    fn watched(
+        &mut self,
+        host: &Host,
+        (watched, sent): (Option<usize>, bool),
+        ahead: Option<usize>,
+    ) {
+        if sent {
+            let value = ahead
+                .and_then(|at| self.ahead.get(at))
+                .map(|slot| slot.value);
+            self.watch.sent(watched, value);
+            self.watch.poll(host.finished());
+        } else {
+            self.watch.dropped(watched);
+        }
+    }
+
+    /// Presents frame `number`, its picture filling `place`, frame
+    /// generation told before and after what it may tag of it: the frame
+    /// without the game's interface and the interface alone `generation`
+    /// holds, and Ravana's panels' layer while they show.
+    fn present_frame(
+        &mut self,
+        number: u64,
+        place: Place,
+        (hudless, interface): &(Option<Tagged>, Option<Tagged>),
+    ) {
+        let shows = crate::upscale::generation::Shows {
+            back: [self.size.0, self.size.1],
+            place: [place.top, place.left, place.width, place.height],
+            hudless: hudless.as_ref().map(|(texture, state)| (texture, *state)),
+            interface: interface.as_ref().map(|(texture, state)| (texture, *state)),
+            panels: self.panels.layer(),
+        };
+        let presenting = crate::upscale::generation::present_begins(number, &shows);
+        self.present();
+        crate::upscale::generation::present_ends(presenting.as_ref());
+    }
+
+    /// Records into the present's `list` on `host`, its last work, what
+    /// FSR's frame generation takes for the present of a picture filling
+    /// `place` of the back buffer, while it runs on AMD's swap chain.
+    fn frames_prepared(&self, host: &Host, list: &ID3D12GraphicsCommandList, place: Place) {
+        let back = [self.size.0, self.size.1];
+        let place = [place.top, place.left, place.width, place.height];
+        crate::upscale::fsr_frames::present_begins(
+            host,
+            list,
+            &self.chain,
+            (back, self.format, place),
+        );
+    }
+
+    /// The frame without the game's interface and the game's interface
+    /// alone, each the size of `planned`'s place with the state it rests in
+    /// at the present, for frame generation while it runs: the scene plane
+    /// of planes `composed` together, else the copy of the lone `picture`
+    /// taken before the game's interface composite, as it is where it is
+    /// the place's size and else drawn scaled into a frame of that size in
+    /// `list` for present slot `slot`; and the interface plane where it is
+    /// the place's size.
+    fn generation_frames(
+        &mut self,
+        list: &ID3D12GraphicsCommandList,
+        (planned, picture, composed): (&Plan, &Picture, bool),
+        slot: usize,
+    ) -> (Option<Tagged>, Option<Tagged>) {
+        if !crate::upscale::generation::running() {
+            return (None, None);
+        }
+        let place = (planned.place.width, planned.place.height);
+        let state = |state: D3D12_RESOURCE_STATES| u32::try_from(state.0).unwrap_or(0);
+        let source = if composed {
+            Some((picture.shown.resource.clone(), picture.shown.state))
+        } else {
+            let address = picture.shown.resource.as_raw().addr();
+            crate::upscale::hudless::for_present(address)
+                .map(|frame| (frame, crate::upscale::kept::FRAME_REST))
+        };
+        let hudless = source.and_then(|(texture, rests)| {
+            if picture.shown.size == place {
+                return Some((texture, state(rests)));
+            }
+            let drawn = self.scene_drawn(list, (&texture, rests, picture.view?), place, slot);
+            let scene = self.scene.as_ref().filter(|_| drawn)?;
+            Some((scene.texture.clone(), state(SCENE_REST)))
+        });
+        let interface = picture
+            .overlay
+            .as_ref()
+            .filter(|plane| composed && plane.shown.size == place)
+            .map(|plane| (plane.shown.resource.clone(), state(plane.shown.state)));
+        (hudless, interface)
+    }
+
+    /// Records into `list` the frame `source`, in its state and read in its
+    /// format, drawn scaled into the frame without the interface at a
+    /// place `place` wide and high, made for it first, for present slot
+    /// `slot`, the composer's views apart from the picture's. Whether it
+    /// was.
+    fn scene_drawn(
+        &mut self,
+        list: &ID3D12GraphicsCommandList,
+        source: (&ID3D12Resource, D3D12_RESOURCE_STATES, u32),
+        place: (u32, u32),
+        slot: usize,
+    ) -> bool {
+        let fits = self
+            .scene
+            .as_ref()
+            .is_some_and(|scene| scene.size == place && scene.format == self.format);
+        if !fits {
+            self.scene =
+                crate::host::made().and_then(|host| Scene::made(host.device(), place, self.format));
+        }
+        let (Some(scene), Some(composer)) = (self.scene.as_ref(), self.composer.as_mut()) else {
+            return false;
+        };
+        scene.record(list, source, (composer, slot + AHEAD + 1))
     }
 
     /// Records into `list` Ravana's panels over `back`, the swap chain's
@@ -941,6 +1105,36 @@ fn plane(address: usize) -> Option<(Arc<PcTexture>, Shown, u32, Option<u32>)> {
         size: (u32::try_from(description.Width).ok()?, description.Height),
     };
     Some((copy, shown, format, view))
+}
+
+/// The barriers taking each of `kept`, the copies a present reads, from
+/// the layouts the title's barriers left them in to the common layout,
+/// where the present's legacy states find them, and those taking them
+/// back: none for a copy in the common layout or one those barriers do
+/// not lay out.
+fn laid_around(
+    kept: &[Arc<PcTexture>],
+) -> (
+    Vec<crate::list::barrier::scopes::TitleTexture>,
+    Vec<crate::list::barrier::scopes::TitleTexture>,
+) {
+    let mut there = Vec::new();
+    let mut back = Vec::new();
+    for copy in kept {
+        let (to, from) =
+            crate::list::barrier::laid::bracket(copy, crate::list::barrier::laid::ACCESS_ANY);
+        there.extend(to);
+        back.extend(from);
+    }
+    (there, back)
+}
+
+/// `list` closed, as a list to send; none when it cannot be.
+fn closed(
+    list: &ID3D12GraphicsCommandList,
+) -> Option<windows::Win32::Graphics::Direct3D12::ID3D12CommandList> {
+    unsafe { list.Close() }.ok()?;
+    list.cast().ok()
 }
 
 /// Shows the title's present `present`, as platform's `PresentX` hook gives
