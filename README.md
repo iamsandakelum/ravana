@@ -15,6 +15,7 @@ game's own code on your PC.
 <img alt="NVIDIA RTX 40 and 50 series" src="https://img.shields.io/badge/NVIDIA%20RTX-40%20%C2%B7%2050%20series-76B900?style=flat-square&logo=nvidia&logoColor=white">
 <img alt="Works offline" src="https://img.shields.io/badge/works-offline-2EA043?style=flat-square">
 <img alt="Licence GPL-3.0 or later" src="https://img.shields.io/badge/licence-GPL--3.0--or--later-A42E2B?style=flat-square">
+<a href="https://github.com/iamsandakelum/ravana/releases"><img alt="Latest release" src="https://img.shields.io/github/v/release/iamsandakelum/ravana?include_prereleases&style=flat-square&label=download&color=2EA043"></a>
 
 <sub><b>WORKS TODAY</b></sub><br>
 <img alt="The story loads and plays" src="https://img.shields.io/badge/the%20story-loads%20and%20plays-2EA043?style=flat-square">
@@ -253,8 +254,12 @@ the PC above:
 
 ### 1. Get `ravana.exe`
 
-Ready-made downloads will appear on the Releases page once the game is
-playable. Until then, build it yourself in a few minutes:
+Download the newest `ravana.exe` from the
+[Releases page](https://github.com/iamsandakelum/ravana/releases). It is the
+whole program, built from this repository; each release lists its SHA-256, and
+`Get-FileHash .\ravana.exe` in PowerShell checks a download against it.
+
+Or build it yourself in a few minutes:
 
 ```powershell
 # One-time setup: Git, Rust, and Visual Studio's C++ build tools
@@ -311,6 +316,11 @@ refused and says what to do. From anywhere else, import it by hand:
 screen's get BCPack row and `doctor` show whether the tables are in place.
 
 ### 4. Run the game
+
+> [!TIP]
+> Graphics look corrupted, or textures are missing? Run `ravana warm` once. It
+> builds every shader and pipeline the game draws with, so the game has them all
+> from its first frame, and later starts go straight in.
 
 Double-click `ravana.exe` in your dump's folder, or type `ravana` in a terminal
 there. The launch screen shows your PC and game on top: graphics card, its
@@ -1743,6 +1753,7 @@ When the game stops, Ravana says why in plain words and keeps the full log in
 | *no game found* | `ravana.exe` is not in your dump's folder, it wasn't started from there, and no folder is named | Put `ravana.exe` in the dump's folder (the one with `MicrosoftGame.Config`) and start it there, or pass `--game-dir`, or set `game_dir` in `ravana.toml` |
 | *does not hold the game* | The folder you named has no `MicrosoftGame.Config`, lacks the program it names, or holds another title | Name the folder that holds the game's `MicrosoftGame.Config`; the message says which place named it |
 | The game stops at the story's loading screen, and the panel says `no sound device` | Windows has no playback device, and the game's sound code waits for one for ever | Plug in or turn on any output in Windows' *Sound* settings (a virtual one will do), then start again |
+| Graphics look corrupted, or textures are missing | The game is drawing with shaders or pipelines not built yet | Run `ravana warm` once: it builds every shader and pipeline the game draws with. Then start again |
 | Every start builds pipelines again | The graphics driver keeps a limited cache and drops the oldest | In the NVIDIA Control Panel set *Shader Cache Size* to *Unlimited* (*Manage 3D settings*), then run `ravana warm` once |
 | The picture tears | Your display runs at a rate that is not a multiple of the frame rate, so each frame goes out the moment it is ready, but the graphics card is not using variable refresh on it | Set the display to a multiple of the frame rate, such as 60 or 120 Hz at 30 (Windows' *Display* settings, *Advanced display*), which needs nothing else. Or turn on variable refresh. On an NVIDIA card, turn on G-SYNC in the NVIDIA app (*System* > *Displays*; for a display NVIDIA has not validated, turn it on for that display), or in the NVIDIA Control Panel (*Display* > *Set up G-SYNC*) on drivers older than 610, and if the game's program settings set *Monitor Technology* to *Fixed Refresh*, set it to *G-SYNC Compatible*; a FreeSync display needs DisplayPort, or HDMI on an RTX 30 or newer where the display has HDMI 2.1 variable refresh, as FreeSync over HDMI works only with AMD cards. On AMD turn on FreeSync in AMD Software, on Intel Adaptive Sync over DisplayPort. Windows' *Advanced display* page (*Display information*) says whether the driver offers variable refresh for the display. |
 
