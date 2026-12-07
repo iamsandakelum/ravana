@@ -18,28 +18,23 @@ game's own code on your PC.
 <a href="https://github.com/iamsandakelum/ravana/releases"><img alt="Latest release" src="https://img.shields.io/github/v/release/iamsandakelum/ravana?include_prereleases&style=flat-square&label=download&color=2EA043"></a>
 
 <sub><b>WORKS TODAY</b></sub><br>
-<img alt="The story loads and plays" src="https://img.shields.io/badge/the%20story-loads%20and%20plays-2EA043?style=flat-square">
-<img alt="DLSS 4.5 (310.9.16) Super Resolution and DLAA, model M by default on RTX 40 and 50" src="https://img.shields.io/badge/DLSS%204.5-Super%20Resolution%20%C2%B7%20DLAA%20%C2%B7%20model%20M-2EA043?style=flat-square&logo=nvidia&logoColor=white">
+<img alt="DLSS 4.5 Super Resolution and DLAA" src="https://img.shields.io/badge/DLSS%204.5-Super%20Resolution%20%C2%B7%20DLAA-2EA043?style=flat-square&logo=nvidia&logoColor=white">
 <img alt="DLSS Frame Generation, 2x on RTX 40 and up to 6x on RTX 50" src="https://img.shields.io/badge/DLSS%20Frame%20Generation-2%C3%97%20to%206%C3%97-2EA043?style=flat-square&logo=nvidia&logoColor=white">
-<img alt="NVIDIA Image Scaling sharpening of DLSS's picture" src="https://img.shields.io/badge/NVIDIA%20Image%20Scaling-sharpening%20with%20DLSS-2EA043?style=flat-square&logo=nvidia&logoColor=white">
+<img alt="NVIDIA Image Scaling" src="https://img.shields.io/badge/NVIDIA%20Image%20Scaling-sharpening-2EA043?style=flat-square&logo=nvidia&logoColor=white">
 <img alt="DirectStorage with zlib and BCPack" src="https://img.shields.io/badge/DirectStorage-zlib%20%2B%20BCPack-2EA043?style=flat-square">
 <img alt="Xbox controllers" src="https://img.shields.io/badge/Xbox%20controllers-supported-2EA043?style=flat-square&logo=xbox&logoColor=white">
-<img alt="Keyboard and mouse in menus and in play" src="https://img.shields.io/badge/keyboard%20%26%20mouse-menus%20%C2%B7%20play-2EA043?style=flat-square">
-<img alt="Key prompts that show your keys" src="https://img.shields.io/badge/key%20prompts-your%20keys-2EA043?style=flat-square">
-<img alt="In-game counter and panels on F1, F2 and F3" src="https://img.shields.io/badge/in--game%20panels-F1%20%C2%B7%20F2%20%C2%B7%20F3-2EA043?style=flat-square">
-<img alt="The in-game menu on F4, every page" src="https://img.shields.io/badge/in--game%20menu-F4%2C%20every%20page-2EA043?style=flat-square">
-<img alt="A launch screen with Ravana's settings and the game's own" src="https://img.shields.io/badge/launch%20screen-Ravana%27s%20%2B%20the%20game%27s%20settings-2EA043?style=flat-square">
-<img alt="2160p, 1440p or 1080p output, as the display takes" src="https://img.shields.io/badge/output-2160p%20%C2%B7%201440p%20%C2%B7%201080p-2EA043?style=flat-square">
-<img alt="G-SYNC, FreeSync and VRR" src="https://img.shields.io/badge/variable%20refresh-G--SYNC%20%C2%B7%20FreeSync%20%C2%B7%20Adaptive--Sync-2EA043?style=flat-square">
-<img alt="Hybrid processors, performance and efficiency cores" src="https://img.shields.io/badge/hybrid%20CPUs-P%20%2B%20E%20cores-2EA043?style=flat-square">
-<img alt="The opening's movie cards play to their end at any frame rate" src="https://img.shields.io/badge/opening%20movies-play%20to%20the%20end-2EA043?style=flat-square">
-<img alt="NVIDIA Aftermath crash dumps of a lost graphics card, when asked for" src="https://img.shields.io/badge/NVIDIA%20Aftermath-crash%20dumps-2EA043?style=flat-square&logo=nvidia&logoColor=white">
+<img alt="Keyboard and mouse, rebindable, with key prompts" src="https://img.shields.io/badge/keyboard%20%26%20mouse-rebindable%20%C2%B7%20key%20prompts-2EA043?style=flat-square">
+<img alt="In-game overlay and menu on F1 to F4" src="https://img.shields.io/badge/in--game%20overlay-F1%20to%20F4-2EA043?style=flat-square">
+<img alt="Launcher with settings and saves" src="https://img.shields.io/badge/launcher-settings%20%C2%B7%20saves-2EA043?style=flat-square">
+<img alt="Output up to 2160p" src="https://img.shields.io/badge/resolution-up%20to%202160p-2EA043?style=flat-square">
+<img alt="G-SYNC, FreeSync and Adaptive-Sync" src="https://img.shields.io/badge/variable%20refresh-G--SYNC%20%C2%B7%20FreeSync%20%C2%B7%20Adaptive--Sync-2EA043?style=flat-square">
+<img alt="NVIDIA Aftermath crash dumps" src="https://img.shields.io/badge/NVIDIA%20Aftermath-crash%20dumps-2EA043?style=flat-square&logo=nvidia&logoColor=white">
 
 <sub><b>ON THE WAY</b></sub><br>
-<img alt="A steady 30 frames per second in the story, in progress" src="https://img.shields.io/badge/30%20fps%20in%20the%20story-in%20progress-D29922?style=flat-square">
-<img alt="DXR hardware-accelerated ray tracing on the RT cores, being checked in play" src="https://img.shields.io/badge/DXR%20hardware%20ray%20tracing-RT%20cores%20%C2%B7%20checking%20in%20play-D29922?style=flat-square&logo=nvidia&logoColor=white">
+<img alt="Native 30 fps, in progress" src="https://img.shields.io/badge/native%2030%20fps-in%20progress-D29922?style=flat-square">
+<img alt="DXR hardware ray tracing, in testing" src="https://img.shields.io/badge/DXR%20ray%20tracing-in%20testing-D29922?style=flat-square&logo=nvidia&logoColor=white">
+<img alt="AMD FSR upscaling and frame generation, in testing" src="https://img.shields.io/badge/AMD%20FSR-in%20testing-D29922?style=flat-square&logo=amd&logoColor=white">
 <img alt="NVIDIA Reflex, planned" src="https://img.shields.io/badge/NVIDIA%20Reflex-planned-6E7681?style=flat-square&logo=nvidia&logoColor=white">
-<img alt="AMD FSR upscaling and frame generation, being checked in play" src="https://img.shields.io/badge/AMD%20FSR-upscaling%20%C2%B7%20frame%20generation-D29922?style=flat-square&logo=amd&logoColor=white">
 
 <b><a href="#getting-started">Get started</a></b> ·
 <a href="#what-you-need">What you need</a> ·
