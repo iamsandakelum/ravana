@@ -311,8 +311,8 @@ fn picture(screen: &Screen) -> String {
 }
 
 /// The sharpening's step: where DLSS makes the picture, NVIDIA's NIS
-/// sharpening it at the strength set or Ravana's choice, or not at all
-/// where it was turned off; none without DLSS, whose picture it sharpens.
+/// sharpening it at the strength set, or not at all, as Ravana's choice and
+/// off leave it; none without DLSS, whose picture it sharpens.
 fn sharpening(screen: &Screen) -> String {
     let graphics = &screen.config.graphics;
     let dlss = screen.kept.contains(&Extra::Dlss);
@@ -320,7 +320,7 @@ fn sharpening(screen: &Screen) -> String {
     if !dlss || !matches!(graphics.upscaling_runs(series, dlss), Upscaling::Dlss(_)) {
         return String::from("no sharpening without DLSS");
     }
-    match graphics.sharpening_runs(series, dlss) {
+    match graphics.sharpening_runs() {
         strength if strength > 0.0 => format!(
             "NIS sharpens DLSS's picture at {}",
             choices::strength_words(strength)
@@ -615,8 +615,8 @@ mod tests {
 
     /// A start's steps follow the settings: DLSS rebuilding its smaller
     /// picture once its files are here and the game's own until D gets
-    /// them, NIS sharpening DLSS's picture at 0.5 left to Ravana, at the
-    /// strength saved or not at all once turned off, a window, faster rates
+    /// them, DLSS's picture left unsharpened by Ravana and once turned off,
+    /// NIS sharpening it at the strength saved, a window, faster rates
     /// shown each for whole refreshes or at a variable refresh, DLSS's
     /// generated frames, a limit on the card's memory, the game's rays on
     /// the shader cores, the game's own light alone; and a screen without
@@ -644,7 +644,7 @@ mod tests {
             steps[2].text,
             "DLSS rebuilds 1472x832 to 2560x1440 with model M"
         );
-        assert_eq!(steps[3].text, "NIS sharpens DLSS's picture at 0.5");
+        assert_eq!(steps[3].text, "DLSS's picture is not sharpened");
         assert_eq!(steps[4].text, "in a window on the 2560x1600 display");
         assert_eq!(steps[5].text, "60 frames a second, each shown 4 times");
         assert_eq!(steps[8].text, "DLSS shows 3 frames for each drawn");
