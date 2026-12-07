@@ -24,12 +24,14 @@ pub mod icon;
 pub mod key;
 pub mod layer;
 pub mod layout;
+mod lost;
 pub mod mapper;
 pub mod menu;
 pub mod motion;
 pub mod pad;
 pub mod panels;
 pub mod press;
+mod raw;
 pub mod settings;
 pub mod trace;
 
