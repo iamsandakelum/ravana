@@ -126,15 +126,31 @@ pub(crate) struct Options {
 /// Prepares and starts the game as `options` ask, with the live panel on a
 /// console that takes one, waits for it, and reports how it ended; the
 /// panel stopped by an error is left to be read until a key is pressed when
-/// Ravana has its console to itself, `alone`.
+/// Ravana has its console to itself, `alone`. The BCPack tables are looked
+/// for first while they are not here, [`crate::tables::ensure`], and the
+/// start refused with what to do, on a sheet, while they still are not.
 ///
 /// # Errors
 ///
 /// Returns [`crate::controls::Mistakes`] when `[controls]` has mistakes;
+/// an error when the BCPack tables are not here, which is
+/// [`crate::stopped::Shown`] when its sheet showed it;
 /// an error when the game folder is not configured, the image cannot be
 /// prepared, the runtime library is missing, or the process cannot be
 /// started, which is [`crate::stopped::Shown`] when the panel showed it.
 pub(crate) fn run(config: &Config, options: Options, alone: bool) -> Result<ExitCode> {
+    if crate::tables::ensure(config) == crate::tables::Found::Missing {
+        let error = anyhow::anyhow!("{}", crate::tables::refused());
+        if matches!(
+            crate::terminal::surface(Stream::Error, options.plain),
+            Surface::Console { .. }
+        ) && crate::terminal::print(&crate::tables::refusal(alone), Stream::Error, options.plain)
+            .is_ok()
+        {
+            return Err(anyhow::Error::new(crate::stopped::Shown(error)));
+        }
+        return Err(error);
+    }
     let controls = crate::controls::summary(&crate::controls::table(config, false)?);
     match crate::terminal::surface(Stream::Error, options.plain) {
         surface @ Surface::Console { .. } => {
@@ -653,7 +669,7 @@ pub(crate) mod tests {
     /// it left to [`bottom`].
     const START: &str = "\
 ╭──────────────────────────────────────────────────────────────────────────────╮
-│ RAVANA 0.1.0-beta1 · starting                        1.0.2.1 · Xbox Series X │
+│ RAVANA 0.1.0-beta2 · starting                        1.0.2.1 · Xbox Series X │
 ├──────────────────────────────────────────────────────────────────────────────┤
 │ graphics  NVIDIA GeForce RTX 5070 Laptop GPU · driver 591.44                 │
 │ output    2560x1440 for the 2560x1600 display                                │
@@ -785,10 +801,10 @@ pub(crate) mod tests {
     }
 
     /// The game is told the sharpening as a strength, the one left to
-    /// Ravana resolved by the upscaling that runs: 0.5 with DLSS, Ravana's
-    /// choice on an RTX card with DLSS's files or DLAA set, and 0 with the
-    /// game's own upscaler, FSR or no files; one saved wins, off staying
-    /// off with DLSS.
+    /// Ravana 0 whatever the upscaling that runs, DLSS, Ravana's choice on
+    /// an RTX card with DLSS's files or DLAA set, as the game's own
+    /// upscaler, FSR or no files; one saved wins, off staying off with
+    /// DLSS.
     #[test]
     fn tells_the_game_the_sharpening() {
         let folder = tempfile::tempdir().unwrap();
@@ -806,10 +822,10 @@ pub(crate) mod tests {
                 .find(|(variable, _)| *variable == "RAVANA_SHARPENING")
                 .map(|(_, value)| value)
         };
-        assert_eq!(told("", RtxSeries::Fifty, true).as_deref(), Some("0.5"));
+        assert_eq!(told("", RtxSeries::Fifty, true).as_deref(), Some("0"));
         assert_eq!(told("", RtxSeries::Fifty, false).as_deref(), Some("0"));
         let dlaa = "[graphics]\nupscaling = \"dlaa\"\n";
-        assert_eq!(told(dlaa, RtxSeries::None, false).as_deref(), Some("0.5"));
+        assert_eq!(told(dlaa, RtxSeries::None, false).as_deref(), Some("0"));
         let game = "[graphics]\nupscaling = \"game\"\n";
         assert_eq!(told(game, RtxSeries::Fifty, true).as_deref(), Some("0"));
         let fsr = "[graphics]\nupscaling = \"fsr-quality\"\n";
@@ -945,7 +961,7 @@ pub(crate) mod tests {
         let lines = start.sheet().lines();
         assert_eq!(
             lines[0],
-            "RAVANA 0.1.0-beta1 · starting · 1.0.2.1 · Xbox Series X"
+            "RAVANA 0.1.0-beta2 · starting · 1.0.2.1 · Xbox Series X"
         );
         assert_eq!(
             lines[2],

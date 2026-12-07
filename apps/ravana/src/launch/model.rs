@@ -23,11 +23,15 @@ pub(crate) enum Row {
     /// A download's files: whether they are here, fetched on Enter when
     /// they are not.
     Get(Extra),
+    /// Microsoft's BCPack decoder tables: whether they are imported and
+    /// checked, looked for and imported on Enter when they are not.
+    Tables,
 }
 
 impl Row {
-    /// Every row, top to bottom: the settings, then the downloads.
-    pub(crate) const ALL: [Self; 17] = [
+    /// Every row, top to bottom: the settings, then the BCPack tables, as a
+    /// start needs them, then the downloads.
+    pub(crate) const ALL: [Self; 18] = [
         Self::Setting(Setting::Preset),
         Self::Setting(Setting::Upscaling),
         Self::Setting(Setting::DlssModel),
@@ -42,6 +46,7 @@ impl Row {
         Self::Setting(Setting::DarkAreas),
         Self::Setting(Setting::Console),
         Self::Setting(Setting::Warm),
+        Self::Tables,
         Self::Get(Extra::Dlss),
         Self::Get(Extra::Fsr),
         Self::Get(Extra::D3d12),
@@ -54,6 +59,7 @@ impl Row {
             Self::Get(Extra::Dlss) => "get DLSS",
             Self::Get(Extra::Fsr) => "get FSR",
             Self::Get(Extra::D3d12) => "get D3D12",
+            Self::Tables => "get BCPack",
         }
     }
 
@@ -70,6 +76,9 @@ impl Row {
             Self::Get(Extra::D3d12) => {
                 "Microsoft's newer Direct3D 12 runtime, from nuget.org and checked by known hashes and Microsoft's signature. Windows 11 has a current one already."
             }
+            Self::Tables => {
+                "Microsoft's BCPack decoder tables, which the game's streamed textures need: without them faces, bodies and much of the world draw black. Enter looks for them beside ravana.exe, in Downloads and on the Desktop; ravana get bcpack FILE imports them from anywhere."
+            }
         }
     }
 
@@ -78,7 +87,7 @@ impl Row {
     pub(crate) const fn honoured(self) -> bool {
         match self {
             Self::Setting(setting) => setting.honoured(),
-            Self::Get(_) => true,
+            Self::Get(_) | Self::Tables => true,
         }
     }
 }
@@ -93,9 +102,20 @@ pub(crate) struct Here<'a> {
     pub(crate) known: bool,
     /// The downloads whose files are here.
     pub(crate) kept: &'a [Extra],
+    /// Whether the BCPack tables are imported and checked.
+    pub(crate) tables: bool,
+    /// The D3D12 SDK version of this Windows' own runtime, where it reads.
+    pub(crate) windows_d3d12: Option<u32>,
 }
 
 impl Here<'_> {
+    /// How this Windows' own D3D12 stands against the Agility runtime's,
+    /// when it is as new or newer, which leaves the runtime nothing to add;
+    /// none where it is older or does not read.
+    pub(crate) fn d3d12_needless(&self) -> Option<std::cmp::Ordering> {
+        crate::get::windows_against_agility(self.windows_d3d12)
+    }
+
     /// What the settings' values are read against here.
     pub(crate) fn context(&self) -> Context {
         Context {
@@ -113,24 +133,38 @@ impl Here<'_> {
 
 /// How `row` reads in the list with `config` where `here` says: a setting
 /// as [`choices::shown`] reads it, a download ready with its release or not
-/// here with its size.
+/// here with its size, Direct3D 12 not needed where this Windows' own is as
+/// new as the Agility runtime or newer, and the BCPack tables ready,
+/// checked, or not here with what draws black without them.
 pub(crate) fn shown(row: Row, config: &Config, here: Here<'_>) -> Shown {
-    match row {
-        Row::Setting(setting) => choices::shown(setting, config, here.context()),
-        Row::Get(extra) => {
-            let (value, note) = if here.kept.contains(&extra) {
-                ("ready", extra.release())
-            } else {
-                ("not here", format!("about {} MB", extra.megabytes()))
+    let (value, note) = match row {
+        Row::Setting(setting) => return choices::shown(setting, config, here.context()),
+        Row::Get(extra) if here.kept.contains(&extra) => ("ready", extra.release()),
+        Row::Get(Extra::D3d12) if here.d3d12_needless().is_some() => {
+            let note = match here.d3d12_needless() {
+                Some(std::cmp::Ordering::Equal) => "Windows' own is as new",
+                _ => "Windows' own is newer",
             };
-            Shown {
-                value: value.to_owned(),
-                note: vec![note.clone()],
-                brief: note,
-            }
+            return Shown {
+                value: String::from("not needed"),
+                note: vec![String::from(note)],
+                brief: String::from(NEEDLESS_BRIEF),
+            };
         }
+        Row::Get(extra) => ("not here", format!("about {} MB", extra.megabytes())),
+        Row::Tables if here.tables => ("ready", String::from("tables checked")),
+        Row::Tables => ("not here", String::from("faces draw black")),
+    };
+    Shown {
+        value: value.to_owned(),
+        note: vec![note.clone()],
+        brief: note,
     }
 }
+
+/// What Direct3D 12's row says after not needed where its note does not fit
+/// the list.
+pub(crate) const NEEDLESS_BRIEF: &str = "Windows has it";
 
 /// Whether a start honours `row` with `config` where `here` says: a
 /// setting as [`choices::honoured`] says, with the settings it depends on;
@@ -138,7 +172,7 @@ pub(crate) fn shown(row: Row, config: &Config, here: Here<'_>) -> Shown {
 pub(crate) fn honoured(row: Row, config: &Config, here: Here<'_>) -> bool {
     match row {
         Row::Setting(setting) => choices::honoured(setting, config, here.context()),
-        Row::Get(_) => true,
+        Row::Get(_) | Row::Tables => true,
     }
 }
 
@@ -147,7 +181,7 @@ pub(crate) fn honoured(row: Row, config: &Config, here: Here<'_>) -> bool {
 pub(crate) fn why_not(row: Row, config: &Config, here: Here<'_>) -> Option<&'static str> {
     match row {
         Row::Setting(setting) => choices::why_not(setting, config, here.context()),
-        Row::Get(_) => None,
+        Row::Get(_) | Row::Tables => None,
     }
 }
 
@@ -156,7 +190,7 @@ pub(crate) fn why_not(row: Row, config: &Config, here: Here<'_>) -> Option<&'sta
 pub(crate) fn default_words(row: Row, config: &Config, here: Here<'_>) -> Option<String> {
     match row {
         Row::Setting(setting) => Some(choices::default_words(setting, config, here.context())),
-        Row::Get(_) => None,
+        Row::Get(_) | Row::Tables => None,
     }
 }
 
@@ -165,7 +199,7 @@ pub(crate) fn default_words(row: Row, config: &Config, here: Here<'_>) -> Option
 pub(crate) fn choices(row: Row, config: &Config, here: Here<'_>) -> Vec<Choice> {
     match row {
         Row::Setting(setting) => choices::choices(setting, config, here.context()),
-        Row::Get(_) => Vec::new(),
+        Row::Get(_) | Row::Tables => Vec::new(),
     }
 }
 
@@ -175,7 +209,7 @@ pub(crate) fn choices(row: Row, config: &Config, here: Here<'_>) -> Vec<Choice> 
 pub(crate) fn step(row: Row, config: &mut Config, here: Here<'_>, back: bool) -> Vec<Change> {
     match row {
         Row::Setting(setting) => choices::step(setting, config, here.context(), back),
-        Row::Get(_) => Vec::new(),
+        Row::Get(_) | Row::Tables => Vec::new(),
     }
 }
 
@@ -262,20 +296,26 @@ pub(crate) mod tests {
             pc,
             known: true,
             kept: &[],
+            tables: false,
+            windows_d3d12: None,
         }
     }
 
     /// The settings come first, as the shared list has them, then the
-    /// downloads in the order `ravana get` names them; the context a row is
+    /// BCPack tables, then the downloads in the order `ravana get` names
+    /// them; the context a row is
     /// read against is this PC's, DLSS counted as here once its files are.
     #[test]
     fn lists_the_settings_then_the_downloads() {
         let settings: Vec<Row> = Setting::ALL.into_iter().map(Row::Setting).collect();
         assert_eq!(Row::ALL[..Setting::ALL.len()], settings[..]);
+        let downloads: Vec<Row> = std::iter::once(Row::Tables)
+            .chain(Extra::ALL.map(Row::Get))
+            .collect();
         assert_eq!(
             Row::ALL[Setting::ALL.len()..],
-            Extra::ALL.map(Row::Get),
-            "the downloads come last"
+            downloads[..],
+            "the BCPack tables come after the settings, then the downloads"
         );
         let pc = laptop();
         let context = here(&pc).context();
@@ -335,5 +375,75 @@ pub(crate) mod tests {
         }
         assert_eq!(config, before);
         assert_eq!(reset(&mut config).len(), 13);
+    }
+
+    /// The BCPack tables' row reads ready with what they are once they are
+    /// imported and checked, and not here with what needs them before; it
+    /// has no values, no default, nothing a start leaves, and the arrows
+    /// change nothing on it.
+    #[test]
+    fn the_tables_row_reads_whether_they_are_here() {
+        let pc = laptop();
+        let mut config = config(PathBuf::from("home"));
+        let missing = here(&pc);
+        let ready = Here {
+            tables: true,
+            ..here(&pc)
+        };
+        let read = |at: Here<'_>| {
+            let shown = shown(Row::Tables, &config, at);
+            (shown.value.clone(), shown.note_text())
+        };
+        assert_eq!(
+            read(missing),
+            (String::from("not here"), String::from("faces draw black"))
+        );
+        assert_eq!(
+            read(ready),
+            (String::from("ready"), String::from("tables checked"))
+        );
+        assert_eq!(Row::Tables.label(), "get BCPack");
+        assert!(Row::Tables.about().contains("Downloads"));
+        assert!(Row::Tables.honoured());
+        assert_eq!(choices(Row::Tables, &config, missing), Vec::<Choice>::new());
+        assert_eq!(default_words(Row::Tables, &config, missing), None);
+        let before = config.clone();
+        assert_eq!(step(Row::Tables, &mut config, missing, false), NONE);
+        assert_eq!(config, before);
+    }
+
+    /// Direct3D 12's row reads not needed where this Windows' own runtime is
+    /// newer than the Agility runtime, or as new, and not here with its size
+    /// where it is older or does not read; once fetched it reads ready
+    /// whatever Windows has.
+    #[test]
+    fn d3d12_is_not_needed_where_windows_is_as_new() {
+        let pc = laptop();
+        let config = config(PathBuf::from("home"));
+        let read = |windows: Option<u32>, kept: &[Extra]| {
+            let at = Here {
+                windows_d3d12: windows,
+                kept,
+                ..here(&pc)
+            };
+            let shown = shown(Row::Get(Extra::D3d12), &config, at);
+            (shown.value.clone(), shown.note_text())
+        };
+        let newer = (
+            String::from("not needed"),
+            String::from("Windows' own is newer"),
+        );
+        assert_eq!(read(Some(616), &[]), newer);
+        assert_eq!(
+            read(Some(614), &[]),
+            (
+                String::from("not needed"),
+                String::from("Windows' own is as new")
+            )
+        );
+        let missing = (String::from("not here"), String::from("about 3 MB"));
+        assert_eq!(read(Some(613), &[]), missing);
+        assert_eq!(read(None, &[]), missing);
+        assert_eq!(read(Some(616), &[Extra::D3d12]).0, "ready");
     }
 }

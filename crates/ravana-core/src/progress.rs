@@ -864,6 +864,19 @@ impl Watch {
             })
             .collect()
     }
+
+    /// The work's lines under its stages now, top to bottom, as pieces: a
+    /// line of free pieces as it is, any other row as its plain text.
+    pub fn lines(&self) -> Vec<Vec<Piece>> {
+        self.shared
+            .lines
+            .iter()
+            .map(|line| match line.row() {
+                Row::Text(pieces) => pieces,
+                row => vec![(Tone::Plain, row.lines().join(" "))],
+            })
+            .collect()
+    }
 }
 
 /// A stage's rate, measured over the last few seconds.

@@ -10,7 +10,9 @@ use super::ballot::{host_wave_read, reads_mask_number, uniform_test};
 use super::cross::{crosses_halves, reads_console_lanes, reads_lanes};
 use super::exchange::{reserve_exchanges, reserve_mesh_pairs};
 use super::gone::{Marked, Marks, reserve_answers};
-use super::halves::{HALF, Halves, Numbers, Pairs, WIDE, Weighed, decide};
+use super::halves::{
+    HALF, Halves, Numbers, Pairs, WIDE, WaveBases, Weighed, decide, reserve_bases,
+};
 use super::joined::IndexJoin;
 use super::operand::Unchosen;
 use super::options::{HostFacts, LowerModes, LowerSwitches};
@@ -259,6 +261,10 @@ pub(super) struct Attempt<'a> {
     /// How a console wave of 64 lanes runs as two host waves of 32; none
     /// where it does not.
     pub(super) halves: Option<Halves>,
+    /// Where the host waves of a program in waves of 32 lanes reading
+    /// other lanes claim the bases of their console thread numbers; none
+    /// where they take them from their flat ids.
+    pub(super) bases: Option<WaveBases>,
     /// The VGPR values every lane of a proven own-bit loop holds alike,
     /// whose first-lane reads give the lane's own value.
     pub(super) own_alike: FastSet<Value>,
@@ -425,6 +431,7 @@ impl<'a> Attempt<'a> {
             modes: input.modes,
             wave: laid.wave,
             halves: laid.halves,
+            bases: laid.bases,
             own_alike: FastSet::default(),
             needs: laid.needs,
             order: laid.order,
@@ -881,6 +888,9 @@ struct Laid {
     wave: u32,
     /// How its console waves of 64 run as two host waves of 32, if they do.
     halves: Option<Halves>,
+    /// Where its host waves claim the bases of their console thread
+    /// numbers outside halves, if they do.
+    bases: Option<WaveBases>,
     /// The blocks the form decision found needing every lane.
     needs: BTreeSet<usize>,
     /// The first of the shared dwords the group answers through at the
@@ -892,7 +902,9 @@ impl Laid {
     /// How the attempt `input` describes lays out its program's lanes and
     /// shared memory in `out`: the title's LDS first, then the dwords of
     /// lane reads exchanged by flat ids, then those a mesh program's halves
-    /// meet in, then those of the halves; `held` says a lane
+    /// meet in, then those of the halves, then those of the marks' answers,
+    /// then the counter a program in waves of 32 lanes with its console's
+    /// lanes claims console thread numbers from; `held` says a lane
     /// needs its own bit of a mask held as a number, `group` is the
     /// program's thread group, `defs` what defines each value. A compute
     /// program whose only reads of other lanes are first-lane reads keeps
@@ -951,14 +963,22 @@ impl Laid {
         } else if console_lanes {
             exchanges.clear();
         }
+        let console_lanes = console_lanes && !fallen;
+        let bases = match (&laid, &answers) {
+            (Ok((CONSOLE_WAVE, None)), Ok(_)) if console_lanes && input.switches.wave_bases => {
+                reserve_bases(out, threads)
+            }
+            _ => None,
+        };
         match (laid, answers) {
             (Ok((wave, halves)), Ok(answers)) => Ok(Self {
-                console_lanes: console_lanes && !fallen,
+                console_lanes,
                 exchanges,
                 mesh_pairs,
                 order,
                 wave,
                 halves,
+                bases,
                 needs,
                 answers,
             }),

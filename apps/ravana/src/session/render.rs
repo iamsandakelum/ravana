@@ -202,6 +202,17 @@ fn status(view: &View<'_>, inner: usize, rows: usize) -> Vec<String> {
             (1, streaming_row(model, inner, palette)),
         ]
     };
+    if model.started.is_none() && model.warming_now() {
+        let at = ranked.len().saturating_sub(1);
+        for (offset, line) in model
+            .warm_lines
+            .iter()
+            .filter(|line| !line.is_empty())
+            .enumerate()
+        {
+            ranked.insert(at + offset, (3, continued(line, inner, palette)));
+        }
+    }
     match model.ending_text() {
         Some((mark, name, text)) => {
             let lines = panel::wrap(&text, inner - NAME);

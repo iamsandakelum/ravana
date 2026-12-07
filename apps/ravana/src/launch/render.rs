@@ -854,7 +854,7 @@ fn note(shown: &Shown, room: usize, tone: Tone) -> Vec<Piece> {
 /// and the arrows do not; what a start does not honour, `honoured` false,
 /// is quiet.
 fn setting_row(row: Item, chosen: bool, honoured: bool, shown: &Shown, width: usize) -> Row {
-    let get = matches!(row, Item::Get(_));
+    let get = matches!(row, Item::Get(_) | Item::Tables);
     let (name_tone, value_tone, value) = match (chosen, honoured, get) {
         (true, true, false) => (Tone::Bold, Tone::Accent, format!("< {} >", shown.value)),
         (true, true, true) => (Tone::Bold, Tone::Bold, format!("  {}", shown.value)),
@@ -984,7 +984,9 @@ fn settings_view(screen: &Screen, left: usize, right: usize) -> View {
     let mut list = Vec::new();
     let mut chosen = 0;
     for (index, &row) in Item::ALL.iter().enumerate() {
-        if matches!(row, Item::Get(_)) && !list.iter().any(|entry| matches!(entry, Entry::Rule)) {
+        if matches!(row, Item::Get(_) | Item::Tables)
+            && !list.iter().any(|entry| matches!(entry, Entry::Rule))
+        {
             list.push(Entry::Rule);
         }
         if index == screen.row {
@@ -1046,11 +1048,12 @@ fn settings_view(screen: &Screen, left: usize, right: usize) -> View {
 }
 
 /// What the settings page's `row` is by default, or why a start does not
-/// honour it; for a download its release.
+/// honour it; for a download its release, and what the BCPack tables are.
 fn settings_detail(screen: &Screen, row: Item) -> String {
     let here = screen.here();
     match (row, model::why_not(row, &screen.config, here)) {
         (Item::Get(extra), _) => extra.release(),
+        (Item::Tables, _) => String::from(crate::tables::WHAT),
         (Item::Setting(_), Some(why)) => why.to_owned(),
         (Item::Setting(_), None) => {
             model::default_words(row, &screen.config, here).unwrap_or_default()
@@ -1060,11 +1063,11 @@ fn settings_detail(screen: &Screen, row: Item) -> String {
 
 /// The band's line under what the settings page's `row` does: what it is
 /// by default or why a start does not honour it, as its right pane's
-/// heading says; for a download whether its files are here, with their
-/// release or how much it fetches.
+/// heading says; for a download, or the BCPack tables, whether its files
+/// are here, with their release, what they are, or how much it fetches.
 fn settings_note(screen: &Screen, row: Item) -> String {
     let words = match row {
-        Item::Get(_) => {
+        Item::Get(_) | Item::Tables => {
             let shown = model::shown(row, &screen.config, screen.here());
             format!("{}: {}", shown.value, shown.note_text())
         }
@@ -1107,15 +1110,30 @@ fn settings_pane(screen: &Screen, row: Item, width: usize) -> Pane {
         .iter()
         .map(|choice| choice_row(choice, column, width))
         .collect();
-    if let Item::Get(extra) = row
-        && screen.kept.contains(&extra)
-    {
-        choices.extend(text_rows(
-            "ready: kept in Ravana's data folder",
-            Tone::Plain,
-            width,
-        ));
-        choices.extend(text_rows(uses(extra), Tone::Plain, width));
+    let said: &[&str] = match row {
+        Item::Get(extra) if screen.kept.contains(&extra) => {
+            &["ready: kept in Ravana's data folder", uses(extra)]
+        }
+        Item::Tables if screen.tables => &[
+            "ready: checked and kept in Ravana's data folder",
+            "the game's streamed textures use them",
+        ],
+        Item::Tables => &["not here: faces, bodies and much of the world draw black"],
+        Item::Get(Extra::D3d12) => match screen.here().d3d12_needless() {
+            Some(std::cmp::Ordering::Equal) => &[
+                "not needed: Windows has it, its own Direct3D 12 as new as the Agility runtime",
+                "Enter still fetches it",
+            ],
+            Some(_) => &[
+                "not needed: Windows has it, its own Direct3D 12 newer than the Agility runtime",
+                "Enter still fetches it",
+            ],
+            None => &[],
+        },
+        _ => &[],
+    };
+    for text in said {
+        choices.extend(text_rows(text, Tone::Plain, width));
     }
     Pane {
         heading,
@@ -1327,7 +1345,8 @@ fn keys(screen: &Screen) -> Row {
 /// The keys at the foot with the settings page's row `row` chosen: those
 /// that do the most first, and how to move quietly on the right. On the
 /// settings page Enter fetches the download chosen when its files are not
-/// here, D fetches DLSS's files where the RTX card lacks them, and the
+/// here and imports the BCPack tables when their row is chosen and they
+/// are not, D fetches DLSS's files where the RTX card lacks them, and the
 /// arrows change no download.
 fn keys_at(screen: &Screen, row: usize) -> Row {
     let key = |name: &str, does: &str, last: bool| {
@@ -1345,7 +1364,9 @@ fn keys_at(screen: &Screen, row: usize) -> Row {
     };
     match screen.page {
         Page::Settings => {
-            let enter = if screen.fetches_at(row).is_some() {
+            let enter = if screen.imports_at(row) {
+                "import"
+            } else if screen.fetches_at(row).is_some() {
                 "fetch"
             } else {
                 "play"
@@ -1364,7 +1385,7 @@ fn keys_at(screen: &Screen, row: usize) -> Row {
                     .flatten()
                     .collect(),
                 match Item::ALL.get(row) {
-                    Some(Item::Get(_)) => "arrows choose",
+                    Some(Item::Get(_) | Item::Tables) => "arrows choose",
                     _ => "arrows choose and change",
                 },
             )
@@ -2114,7 +2135,7 @@ mod tests {
     /// colour.
     const DESIGNED_WIDE: &str = "\
 ╭───────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
-│ RAVANA 0.1.0-beta1 · ready to play                                                        1.0.2.1 · Xbox Series X │
+│ RAVANA 0.1.0-beta2 · ready to play                                                        1.0.2.1 · Xbox Series X │
 ├───────────────────────────────────────────────────────────────────────────────────────────────────────────────────┤
 │ graphics  NVIDIA GeForce RTX 5070 Laptop GPU         display   2560x1600 · 240 Hz                                 │
 │           8 GB · driver 591.44                       saves     4 saves · last written yesterday 23:12             │
@@ -2124,7 +2145,7 @@ mod tests {
 │   preset              balanced · DLSS Balanced     │ upscaling                                    auto by default │
 │ » upscaling         < auto > · DLSS Balanced       │ ● auto                       DLSS Balanced · 1472x832        │
 │   DLSS model          auto · M                     │   the game's own             as the console                  │
-│   sharpening          auto · 0.5 with DLSS         │   DLAA                       2560x1440 · every pixel         │
+│   sharpening          auto · off · as the console  │   DLAA                       2560x1440 · every pixel         │
 │   frame generation    off                          │   DLSS Quality               1696x960 · 44% of the pixels    │
 │   ray tracing         off · no rays                │   DLSS Balanced              1472x832 · 33% of the pixels    │
 │   frame rate          30 a second · as the console │   DLSS Performance           1280x720 · 25% of the pixels    │
@@ -2133,12 +2154,12 @@ mod tests {
 │   textures            auto · on demand             │   AMD FSR Quality            1696x960 · 44% of the pixels    │
 │   card memory         auto · 8 GB on this card     │   AMD FSR Balanced           1504x832 · 34% of the pixels    │
 │   dark areas          0.8 · Ravana's default       │   AMD FSR Performance        1280x720 · 25% of the pixels    │
-│   console             Xbox Series X                │   AMD FSR Ultra Performance  848x480 · 11% of the pixels     │
-│   and 4 more                                       │ Enter starts the game                                        │
+│   and 6 more                                       │   AMD FSR Ultra Performance  848x480 · 11% of the pixels     │
 ├────────────────────────────────────────────────────┴──────────────────────────────────────────────────────────────┤
 │ DLSS draws the scene smaller and NVIDIA's model rebuilds the detail at the output's size; the game's own upscaler │
 │ is the one the console uses.                                                                                      │
 │ Auto by default.                                                                                                  │
+│                                                                                                                   │
 ├───────────────────────────────────────────────────────────────────────────────────────────────────────────────────┤
 │ Enter play · Esc quit · G game · S saves · L log · R reset                               arrows choose and change │
 ├───────────────────────────────────────────────────────────────────────────────────────────────────────────────────┤
@@ -2149,13 +2170,13 @@ mod tests {
     /// colour.
     const DESIGNED_NARROW: &str = "\
 ╭─────────────────────────────────────────────────────────────────────────────────────────────╮
-│ RAVANA 0.1.0-beta1 · ready to play                                  1.0.2.1 · Xbox Series X │
+│ RAVANA 0.1.0-beta2 · ready to play                                  1.0.2.1 · Xbox Series X │
 │ graphics  NVIDIA GeForce RTX 5070 Laptop GPU         display   2560x1600 · 240 Hz           │
 ├────────────────────────────────────────────────────┬────────────────────────────────────────┤
 │   preset              balanced · DLSS Balanced     │ upscaling              auto by default │
 │ » upscaling         < auto > · DLSS Balanced       │ ● auto                                 │
 │   DLSS model          auto · M                     │   the game's own                       │
-│   sharpening          auto · 0.5 with DLSS         │   DLAA                       2560x1440 │
+│   sharpening          auto · off · as the console  │   DLAA                       2560x1440 │
 │   frame generation    off                          │   DLSS Quality               1696x960  │
 │   ray tracing         off · no rays                │   DLSS Balanced              1472x832  │
 │   frame rate          30 a second · as the console │   DLSS Performance           1280x720  │
@@ -2163,7 +2184,7 @@ mod tests {
 │   output              auto · 2560x1440             │   AMD FSR Native AA          2560x1440 │
 │   textures            auto · on demand             │   AMD FSR Quality            1696x960  │
 │   card memory         auto · 8 GB on this card     │   AMD FSR Balanced           1504x832  │
-│   and 6 more                                       │   and 2 more                           │
+│   and 7 more                                       │   and 2 more                           │
 ├────────────────────────────────────────────────────┴────────────────────────────────────────┤
 │ DLSS draws the scene smaller and NVIDIA's model rebuilds the detail at the output's size;   │
 │ the game's own upscaler is the one the console uses.                                        │
@@ -2439,14 +2460,14 @@ mod tests {
     }
 
     /// At 118 columns the frame takes the console's rows as the layout every
-    /// row of the page shares packs them: the panes and the keys to 21
-    /// lines, the band from 22, the one line of facts in the title's section
-    /// at 23 and 24, what the row is by default on the band's last line from
-    /// 24, then with a rule of their own two lines of facts at 25, three at
-    /// 26 and all four from 27, the default again from 28, the whole list from
-    /// 35, then the newest saves a line each, after which the frame ends at
-    /// its last row. On a lower console the list scrolls around the row
-    /// chosen, the keys stay, and the credits go only below nine lines.
+    /// row of the page shares packs them: the panes and the keys to 22
+    /// lines, the one line of facts in the title's section at 23, with the
+    /// band and what the row is by default at 24, then with a rule of their
+    /// own two lines of facts at 25, three at 26 and all four from 27, the
+    /// band and the default again from 28, the whole list from 37, then the
+    /// newest saves a line each, after which the frame ends at its last row.
+    /// On a lower console the list scrolls around the row chosen, the keys
+    /// stay, and the credits go only below nine lines.
     #[test]
     fn fits_the_console() {
         let screen = designed();
@@ -2461,20 +2482,18 @@ mod tests {
             let shows = |text: &str| lines.iter().any(|line| line.starts_with(text));
             let has = |text: &str| lines.iter().any(|line| line.contains(text));
             let height = match room {
-                36 => 35,
-                41.. => 40,
+                38 => 37,
+                43.. => 42,
                 _ => room,
             };
             assert_eq!(lines.len(), height, "{room}: {lines:#?}");
             let (expected, band, default, saves) = match room {
-                ..=21 => (0, false, false, 0),
-                22 => (0, true, false, 0),
-                23 => (1, true, false, 0),
+                ..=22 => (0, false, false, 0),
+                23 => (1, false, false, 0),
                 24 => (1, true, true, 0),
-                25 | 26 => (room - 23, true, false, 0),
-                27 => (4, true, false, 0),
-                28..=36 => (4, true, true, 0),
-                37..=40 => (4, true, true, room - 36),
+                25..=27 => (room - 23, false, false, 0),
+                28..=38 => (4, true, true, 0),
+                39..=42 => (4, true, true, room - 38),
                 _ => (4, true, true, 4),
             };
             let seen = facts.iter().filter(|fact| shows(fact)).count();
@@ -2502,7 +2521,7 @@ mod tests {
                 assert_eq!(has("Released under"), room >= 9, "{room}");
                 assert_eq!(
                     has(" more"),
-                    room == 8 || (10..35).contains(&room),
+                    room == 8 || (10..37).contains(&room),
                     "{room}: {lines:#?}"
                 );
             }
@@ -2577,7 +2596,10 @@ mod tests {
         taller.push("Auto by default.");
         assert_eq!(band_of(&render(&settings, 118, 33, &PLAIN)), taller);
         assert_eq!(band_of(&render(&settings, 118, 40, &PLAIN)), taller);
-        assert_eq!(band_of(&render(&settings, 118, 28, &PLAIN)), upscaling);
+        assert_eq!(
+            band_of(&render(&settings, 118, 28, &PLAIN)),
+            Vec::<String>::new()
+        );
         let mut game = game_page(designed());
         game.game_row = game
             .offered
@@ -2867,7 +2889,7 @@ mod tests {
     /// rows, as drawn without colour.
     const SAVES: &str = "\
 ╭───────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
-│ RAVANA 0.1.0-beta1 · saves                                                                1.0.2.1 · Xbox Series X │
+│ RAVANA 0.1.0-beta2 · saves                                                                1.0.2.1 · Xbox Series X │
 ├───────────────────────────────────────────────────────────────────────────────────────────────────────────────────┤
 │ saves     %LOCALAPPDATA%\\Ravana\\data\\7952987A\\saves                                                               │
 │ storage   %LOCALAPPDATA%\\Ravana\\data\\7952987A\\storage                                                             │
@@ -2894,7 +2916,7 @@ mod tests {
     /// as drawn without colour.
     const LOGS: &str = "\
 ╭───────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
-│ RAVANA 0.1.0-beta1 · logs                                                                 1.0.2.1 · Xbox Series X │
+│ RAVANA 0.1.0-beta2 · logs                                                                 1.0.2.1 · Xbox Series X │
 ├───────────────────────────────────────────────────────────────────────────────────────────────────────────────────┤
 │ logs      %LOCALAPPDATA%\\Ravana\\logs                                                                              │
 ├────────────────────────────────────────────────────┬──────────────────────────────────────────────────────────────┤
@@ -2916,31 +2938,31 @@ mod tests {
     /// as drawn without colour.
     const FETCHING: &str = "\
 ╭───────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
-│ RAVANA 0.1.0-beta1 · ready to play                                                        1.0.2.1 · Xbox Series X │
+│ RAVANA 0.1.0-beta2 · ready to play                                                        1.0.2.1 · Xbox Series X │
 ├───────────────────────────────────────────────────────────────────────────────────────────────────────────────────┤
 │ graphics  NVIDIA GeForce RTX 5070 Laptop GPU         display   2560x1600 · 240 Hz                                 │
 │           8 GB · driver 591.44                       saves     4 saves · last written yesterday 23:12             │
 │ game      D:\\Games\\MyDump                            backups   6 backups · last made today 13:50                  │
 │ settings  %LOCALAPPDATA%\\Ravana\\ravana.toml          logs      last start today 14:02 · 2 warnings                │
 ├────────────────────────────────────────────────────┬──────────────────────────────────────────────────────────────┤
-│   and 5 more above                                 │ get FSR                                   AMD FSR SDK v2.4.0 │
-│   ray tracing         off · no rays                │ Enter fetches FSR                                            │
-│   frame rate          30 a second · as the console │ · about 83 MB from AMD's GitHub                              │
-│   display             fullscreen                   │ · every file checked by AMD's signature                      │
-│   output              auto · 2560x1440             │ · kept in Ravana's data folder                               │
-│   textures            auto · on demand             │ · then back here saying what was kept                        │
-│   card memory         auto · 8 GB on this card     │ then Enter starts the game                                   │
-│   dark areas          0.8 · Ravana's default       │ · the 4 saves are backed up first                            │
-│   console             Xbox Series X                │ · the pipelines are built before play                        │
-│   pipelines           built before play            │ · DLSS rebuilds 1472x832 to 2560x1440 with model M           │
-├────────────────────────────────────────────────────┤ · NIS sharpens DLSS's picture at 0.5                         │
-│   get DLSS            ready · Streamline v2.14.16  │ · fullscreen on the 2560x1600 display                        │
-│ » get FSR             not here · about 83 MB       │ · 30 frames a second, each shown 8 times                     │
-│   get D3D12           not here · about 3 MB        │ · 13.5 GiB of memory, as on a Series X                       │
+│   and 7 more above                                 │ get FSR                                   AMD FSR SDK v2.4.0 │
+│   display             fullscreen                   │ Enter fetches FSR                                            │
+│   output              auto · 2560x1440             │ · about 83 MB from AMD's GitHub                              │
+│   textures            auto · on demand             │ · every file checked by AMD's signature                      │
+│   card memory         auto · 8 GB on this card     │ · kept in Ravana's data folder                               │
+│   dark areas          0.8 · Ravana's default       │ · then back here saying what was kept                        │
+│   console             Xbox Series X                │ then Enter starts the game                                   │
+│   pipelines           built before play            │ · the 4 saves are backed up first                            │
+├────────────────────────────────────────────────────┤ · the pipelines are built before play                        │
+│   get BCPack          ready · tables checked       │ · DLSS rebuilds 1472x832 to 2560x1440 with model M           │
+│   get DLSS            ready · Streamline v2.14.16  │ · DLSS's picture is not sharpened                            │
+│ » get FSR             not here · about 83 MB       │ · fullscreen on the 2560x1600 display                        │
+│   get D3D12           not here · about 3 MB        │ · 30 frames a second, each shown 8 times                     │
 ├────────────────────────────────────────────────────┴──────────────────────────────────────────────────────────────┤
 │ AMD FSR Upscaling and Frame Generation for any card, machine-learned on recent Radeon cards, checked by AMD's     │
 │ signature. Both FSR settings use it.                                                                              │
 │ Not here: about 83 MB.                                                                                            │
+│                                                                                                                   │
 ├───────────────────────────────────────────────────────────────────────────────────────────────────────────────────┤
 │ Enter fetch · Esc quit · G game · S saves · L log · R reset                                         arrows choose │
 ├───────────────────────────────────────────────────────────────────────────────────────────────────────────────────┤
@@ -2951,7 +2973,7 @@ mod tests {
     /// and gamma set, 118 columns by 32 rows, as drawn without colour.
     const GAME_WIDE: &str = "\
 ╭───────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
-│ RAVANA 0.1.0-beta1 · game settings                                                        1.0.2.1 · Xbox Series X │
+│ RAVANA 0.1.0-beta2 · game settings                                                        1.0.2.1 · Xbox Series X │
 ├───────────────────────────────────────────────────────────────────────────────────────────────────────────────────┤
 │ settings  76 of the game's own · 2 set here                    Series X  76 values known                          │
 ├──────────────────────────────────────────────────────────────┬────────────────────────────────────────────────────┤
@@ -2965,7 +2987,7 @@ mod tests {
 │   Long shadows                            off · console      │ · the 4 saves are backed up first                  │
 │   Particle shadows                        on · console       │ · the pipelines are built before play              │
 │   Soft shadows                            high · console     │ · DLSS rebuilds 1472x832 to 2560x1440 with model M │
-│   Height-map shadows                      0 · console        │ · NIS sharpens DLSS's picture at 0.5               │
+│   Height-map shadows                      0 · console        │ · DLSS's picture is not sharpened                  │
 │ Lighting                                                     │ · fullscreen on the 2560x1600 display              │
 │   Gamma                                   17                 │ · 30 frames a second, each shown 8 times           │
 │   Lighting                                medium · console   │ · 13.5 GiB of memory, as on a Series X             │
@@ -2986,7 +3008,7 @@ mod tests {
     /// rows.
     const GAME_NARROW: &str = "\
 ╭─────────────────────────────────────────────────────────────────────────────────────────────╮
-│ RAVANA 0.1.0-beta1 · game settings                                  1.0.2.1 · Xbox Series X │
+│ RAVANA 0.1.0-beta2 · game settings                                  1.0.2.1 · Xbox Series X │
 ├─────────────────────────────────────────────────────────────────────────────────────────────┤
 │ settings  76 of the game's own · 2 set here            Series X  76 values known            │
 ├──────────────────────────────────────────────────────┬──────────────────────────────────────┤

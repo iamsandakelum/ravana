@@ -3,9 +3,10 @@
 //! a prompt the game draws on another button than its action's shows the
 //! button's key instead.
 
-use super::{INPUTS, Input, choices, drawn, keycap, named, position};
+use super::{INPUTS, Input, choices, choices_in, drawn, keycap, named, position};
 use crate::action::{Control, Kind};
 use crate::bindings::Table;
+use crate::icon;
 use crate::key::Key;
 use crate::layer::{Layer, Stack};
 use crate::layout::{Family, Layout};
@@ -429,4 +430,63 @@ fn prompts_tell_the_layout() {
     assert_eq!(drawn(hash("INPUT_ENTER"), Control::Y), None);
     assert_eq!(drawn(hash("INPUT_SPRINT"), Control::Menu), on_foot(&[]));
     assert_eq!(drawn(0, Control::A), None);
+}
+
+/// In every layout and every situation of the world, with or without the
+/// wheel or the phone over it, the key each prompt of a game input names
+/// presses the button the game draws the input on, as the input's action
+/// presses it, there: no prompt names a key that does nothing where it is
+/// drawn, on foot, at the wheel of a car or a boat, on a bicycle, at the
+/// controls of an aircraft, swimming, under a parachute or fighting. In
+/// every situation, menus and the map among them, the key a prompt of a
+/// button alone names, as for an input prompts do not know, taps that
+/// button there.
+#[test]
+fn every_prompt_key_does_its_action() {
+    let mut wrong = Vec::new();
+    for layout in Layout::ALL {
+        let mut controls = Controls::default();
+        controls.settings.layout = layout;
+        controls.settings.vehicle_layout = layout;
+        let table = Table::build(&controls).unwrap();
+        for stack in Stack::all() {
+            for number in icon::ICONS {
+                let (Some(keys), Some(drawn)) = (
+                    icon::keys(&table, stack, number, Some(Kind::Tap)),
+                    icon::controls(number),
+                ) else {
+                    continue;
+                };
+                for (key, control) in keys.iter().zip(drawn) {
+                    let reached = table
+                        .slot(stack, *key)
+                        .and_then(|slot| slot.output.covers(Kind::Tap));
+                    if *key != Key::MOTION && reached != Some(*control) {
+                        wrong.push(format!(
+                            "{layout:?} {stack:?}: icon {number} shows {} for {control:?}, which reaches {reached:?}",
+                            key.name()
+                        ));
+                    }
+                }
+            }
+            if !matches!(stack, Stack::Base(..)) {
+                continue;
+            }
+            for input in INPUTS {
+                for (layer, control, kind, key) in choices_in(&table, input, stack) {
+                    let reached = table
+                        .slot(stack, key)
+                        .and_then(|slot| slot.output.covers(kind));
+                    if reached != Some(control) {
+                        wrong.push(format!(
+                            "{layout:?} {stack:?}: {} shows {} for {layer:?} {control:?} {kind:?}, which reaches {reached:?}",
+                            input.name,
+                            key.name()
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(wrong, Vec::<String>::new());
 }

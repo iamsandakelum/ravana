@@ -159,6 +159,8 @@ struct Input {
     menu: Feed,
     /// The keys held that Windows says are up.
     lost: Lost,
+    /// The phone's screen as last read, for the log.
+    phone: context::Phone,
     /// How many keys were let go for Windows saying they were up, for the
     /// log.
     let_go: u32,
@@ -190,6 +192,7 @@ fn run(publish: &dyn Fn(Pad) -> Option<u64>) {
         menu: Feed::default(),
         lost: Lost::new(),
         let_go: 0,
+        phone: context::Phone::default(),
     };
     context::publish(START, 0);
     loop {
@@ -425,7 +428,9 @@ impl Input {
     }
 
     /// The situation at `now`: Ravana's menu while it is `open`, else read
-    /// from the game when its build is known, else the unknown layer.
+    /// from the game when its build is known, else the unknown layer; the
+    /// first few times the game's phone screen starts or stops showing are
+    /// logged, with the situation the keys follow.
     fn situation(&mut self, now: Micros, open: bool) -> Context {
         let (wanted, signals) = if open {
             let menu = Context {
@@ -458,6 +463,16 @@ impl Input {
                 self.context.current(),
                 self.context.changes(),
                 signals.as_ref(),
+            );
+        }
+        if let Some(shows) = signals.and_then(|signals| self.phone.change(signals.cellphone)) {
+            tracing::info!(
+                target: "input",
+                situation = %context::stack_words(self.context.current().stack),
+                told = self.phone.told(),
+                most = context::PHONE_TOLD,
+                "the game's phone screen {}",
+                if shows { "shows" } else { "is gone" }
             );
         }
         self.context.current()

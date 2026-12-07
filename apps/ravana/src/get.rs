@@ -79,6 +79,45 @@ const AGILITY_RUNTIME: &str = "D3D12Core.dll";
 /// SHA-256 of `D3D12Core.dll` from that package.
 const AGILITY_CORE: &str = "8A23D826B25B4329522FF451CB52B7F2B34D7F2913CFEB878371CE8BD765FE2D";
 
+/// The D3D12 SDK version the Agility runtime is: the middle number of its
+/// release, which its core's `D3D12SDKVersion` export gives.
+const AGILITY_SDK: u32 = 614;
+
+/// The export of a D3D12 core runtime that says which SDK version it is.
+const SDK_VERSION: &str = "D3D12SDKVersion";
+
+/// The D3D12 SDK version of the core runtime at `path`, as its
+/// [`SDK_VERSION`] export gives it; none when the file cannot be read or has
+/// no such export.
+pub(crate) fn sdk_version(path: &Path) -> Option<u32> {
+    let data = std::fs::read(path).ok()?;
+    let image = ravana_pe::Image::parse(&data).ok()?;
+    let rva = image.exports().ok()?.into_iter().find_map(|export| {
+        match (export.name.as_deref(), export.target) {
+            (Some(SDK_VERSION), ravana_pe::ExportTarget::Rva(rva)) => Some(rva),
+            _ => None,
+        }
+    })?;
+    let bytes = image.bytes_at(rva)?.get(..4)?;
+    Some(u32::from_le_bytes(bytes.try_into().ok()?))
+}
+
+/// The D3D12 SDK version of this Windows' own core runtime, in its system
+/// folder; none where it cannot be read.
+pub(crate) fn windows_d3d12() -> Option<u32> {
+    let system = PathBuf::from(std::env::var_os("SystemRoot")?);
+    sdk_version(&system.join("System32").join(AGILITY_RUNTIME))
+}
+
+/// How this Windows' own D3D12, of SDK version `windows`, stands against the
+/// Agility runtime's: newer, as new, or older or unknown, when the Agility
+/// runtime would be used.
+pub(crate) fn windows_against_agility(windows: Option<u32>) -> Option<std::cmp::Ordering> {
+    windows
+        .map(|version| version.cmp(&AGILITY_SDK))
+        .filter(|order| order.is_ge())
+}
+
 /// The Nsight Aftermath SDK release whose library `ravana get aftermath`
 /// fetches.
 const AFTERMATH_RELEASE: &str = "2026.3.0";
@@ -1081,14 +1120,9 @@ fn bcpack(config: &Config, file: Option<&Path>, plain: bool, alone: bool) -> Res
         }
         return Err(error);
     }
-    let folder = config.data_dir();
-    config.create_dir(&folder)?;
-    let target = folder.join(TABLES_FILE);
-    let partial = target.with_extension("part");
-    std::fs::write(&partial, &bytes).with_context(|| format!("writing {}", partial.display()))?;
-    std::fs::rename(&partial, &target).with_context(|| format!("keeping {}", target.display()))?;
+    crate::tables::keep(config, &bytes)?;
     terminal::print(
-        &imported(&shown_path(file), &shown_path(&folder), size),
+        &imported(&shown_path(file), &shown_path(&config.data_dir()), size),
         Stream::Output,
         plain,
     )?;
@@ -1203,7 +1237,7 @@ fn keep(path: &Path, bytes: &[u8], pinned: Option<&str>, maker: Maker) -> Result
 }
 
 /// The upper-case hex SHA-256 of `bytes`.
-fn sha256(bytes: &[u8]) -> String {
+pub(crate) fn sha256(bytes: &[u8]) -> String {
     Sha256::digest(bytes)
         .iter()
         .fold(String::with_capacity(64), |mut text, byte| {
@@ -1229,10 +1263,11 @@ pub(crate) mod tests {
     use ravana_formats::bcpack::TABLES_BYTES;
 
     use super::{
-        AMD, Check, Extra, KEY, MICROSOFT, NVIDIA, Source, aftermath_source, agility_source,
-        answered, busy, checked, extras, fidelityfx_source, finished, footer, header, imported,
-        kept, kept_words, missing, refusal, refused, sha256, stalled, stopped, streamline_source,
-        waiting,
+        AGILITY_SDK, AGILITY_VERSION, AMD, Check, Extra, KEY, MICROSOFT, NVIDIA, Source,
+        aftermath_source, agility_source, answered, busy, checked, extras, fidelityfx_source,
+        finished, footer, header, imported, kept, kept_words, missing, refusal, refused,
+        sdk_version, sha256, stalled, stopped, streamline_source, waiting, windows_against_agility,
+        windows_d3d12,
     };
     use crate::guard::WIDEST;
 
@@ -1333,7 +1368,7 @@ pub(crate) mod tests {
     /// The frame `ravana get dlss` leaves, as the mockup draws it: 80 columns
     /// wide, without colour, in the square set.
     const DLSS: &str = r"┌──────────────────────────────────────────────────────────────────────────────┐
-│ RAVANA 0.1.0-beta1 · get dlss                 NVIDIA DLSS through Streamline │
+│ RAVANA 0.1.0-beta2 · get dlss                 NVIDIA DLSS through Streamline │
 ├──────────────────────────────────────────────────────────────────────────────┤
 │ from      NVIDIA's GitHub · Streamline v2.14.16                              │
 │ into      %LOCALAPPDATA%\Ravana\data\redist\nvidia-streamline-v2.14.16       │
@@ -1357,7 +1392,7 @@ pub(crate) mod tests {
 
     /// The frame `ravana get fsr` leaves, as the mockup draws it.
     const FSR: &str = r"┌──────────────────────────────────────────────────────────────────────────────┐
-│ RAVANA 0.1.0-beta1 · get fsr                               AMD FSR 3.1 and 4 │
+│ RAVANA 0.1.0-beta2 · get fsr                               AMD FSR 3.1 and 4 │
 ├──────────────────────────────────────────────────────────────────────────────┤
 │ from      AMD's GitHub · AMD FSR SDK v2.4.0                                  │
 │ into      %LOCALAPPDATA%\Ravana\data\redist\amd-fidelityfx-v2.4.0            │
@@ -1376,7 +1411,7 @@ pub(crate) mod tests {
 
     /// The frame `ravana get d3d12` leaves, as the mockup draws it.
     const D3D12: &str = r"┌──────────────────────────────────────────────────────────────────────────────┐
-│ RAVANA 0.1.0-beta1 · get d3d12                   Direct3D 12 Agility 1.614.1 │
+│ RAVANA 0.1.0-beta2 · get d3d12                   Direct3D 12 Agility 1.614.1 │
 ├──────────────────────────────────────────────────────────────────────────────┤
 │ from      nuget.org · Microsoft.Direct3D.D3D12 1.614.1                       │
 │ into      %LOCALAPPDATA%\Ravana\data\redist\d3d12-agility-1.614.1            │
@@ -1396,7 +1431,7 @@ pub(crate) mod tests {
 
     /// The frame `ravana get aftermath` leaves, as the mockup draws it.
     const AFTERMATH: &str = r"┌──────────────────────────────────────────────────────────────────────────────┐
-│ RAVANA 0.1.0-beta1 · get aftermath          NVIDIA Nsight Aftermath 2026.3.0 │
+│ RAVANA 0.1.0-beta2 · get aftermath          NVIDIA Nsight Aftermath 2026.3.0 │
 ├──────────────────────────────────────────────────────────────────────────────┤
 │ from      NVIDIA's developer site · Nsight Aftermath SDK 2026.3.0            │
 │ into      %LOCALAPPDATA%\Ravana\data\redist\nvidia-aftermath-2026.3.0        │
@@ -1418,7 +1453,7 @@ pub(crate) mod tests {
     /// The sheet of a file that is not the BCPack tables, as the mockup
     /// draws it.
     const REFUSED: &str = r"┌──────────────────────────────────────────────────────────────────────────────┐
-│ RAVANA 0.1.0-beta1 · get bcpack                        BCPack decoder tables │
+│ RAVANA 0.1.0-beta2 · get bcpack                        BCPack decoder tables │
 ├──────────────────────────────────────────────────────────────────────────────┤
 │ from      D:\Files\x.bin                                                     │
 │ checks    its known SHA-256 hash                                             │
@@ -1720,7 +1755,7 @@ pub(crate) mod tests {
         assert_eq!(square(&d3d12), D3D12);
         assert_eq!(
             d3d12.lines()[0],
-            "RAVANA 0.1.0-beta1 · get d3d12 · Direct3D 12 Agility 1.614.1"
+            "RAVANA 0.1.0-beta2 · get d3d12 · Direct3D 12 Agility 1.614.1"
         );
         let crash_dumps = aftermath_source();
         let aftermath = frame(
@@ -1747,5 +1782,27 @@ pub(crate) mod tests {
             ),
             refusal(r"D:\Files\x.bin", "x.bin", 4_096, true),
         ]
+    }
+
+    /// The D3D12 SDK version a core runtime is reads from its export: this
+    /// Windows' own gives one, a file that is not an image none; the Agility
+    /// runtime adds nothing where Windows' own is as new or newer, and its
+    /// SDK version is its release's middle number.
+    #[test]
+    fn reads_the_d3d12_sdk_version() {
+        use std::cmp::Ordering;
+        let folder = tempfile::tempdir().unwrap();
+        let other = folder.path().join("D3D12Core.dll");
+        std::fs::write(&other, b"not an image").unwrap();
+        assert_eq!(sdk_version(&other), None);
+        assert!(windows_d3d12().is_some_and(|version| version >= 600));
+        assert_eq!(windows_against_agility(Some(616)), Some(Ordering::Greater));
+        assert_eq!(windows_against_agility(Some(614)), Some(Ordering::Equal));
+        assert_eq!(windows_against_agility(Some(613)), None);
+        assert_eq!(windows_against_agility(None), None);
+        assert_eq!(
+            AGILITY_VERSION.split('.').nth(1),
+            Some(AGILITY_SDK.to_string().as_str())
+        );
     }
 }

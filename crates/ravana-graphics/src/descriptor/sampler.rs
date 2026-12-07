@@ -7,7 +7,12 @@
 //! anisotropy, 16 the comparison and 17 to 20 the border colour; the rest
 //! tune the console's hardware and are not read. The game's samplers carry
 //! their bias, or the one its upscaler sets for them all, in word 12 and
-//! leave word 11 zero.
+//! leave word 11 zero. Its sampler builder writes bilinear for a filter
+//! the record marks linear, anisotropic bilinear for a record marked
+//! anisotropic, and anisotropic point for every other, with the record's
+//! anisotropy, one for those: anisotropic point of one sample reads one
+//! texel, as point does, and is made a point filter, where the PC's
+//! anisotropic filter would blend texels the game reads apart.
 
 /// The PC's anisotropic filter.
 const ANISOTROPIC: u32 = 0x55;
@@ -44,6 +49,13 @@ const fn linear(filter: u32) -> bool {
     matches!(filter, 1 | 3)
 }
 
+/// Whether a console filter word takes more than one sample with
+/// `anisotropy` the most: anisotropic bilinear always, anisotropic point
+/// only past one sample, where with one it reads a single texel.
+const fn spreads(filter: u32, anisotropy: u32) -> bool {
+    filter == 3 || (filter == 2 && anisotropy > 1)
+}
+
 /// A level of detail as the PC takes it: NaN 0, infinities the largest
 /// float of their sign.
 fn level(value: f32) -> f32 {
@@ -60,7 +72,7 @@ fn level(value: f32) -> f32 {
 pub fn pc_sampler(words: &[u32; 27]) -> [u32; 13] {
     let float = |index: usize| f32::from_bits(words[index]);
     let (magnification, minification, mip) = (words[1], words[2], words[3]);
-    let anisotropic = magnification >= 2 || minification >= 2;
+    let anisotropic = spreads(magnification, words[13]) || spreads(minification, words[13]);
     let mut filter = if anisotropic {
         ANISOTROPIC
     } else {

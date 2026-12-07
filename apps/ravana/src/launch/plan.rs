@@ -117,12 +117,32 @@ pub(crate) struct Plan {
 }
 
 /// What Enter does on the settings page: fetching the download chosen when
-/// its files are not here, after which Enter starts the game; else
+/// its files are not here, or looking for the BCPack tables when their row
+/// is chosen and they are not, after which Enter starts the game; else
 /// starting the game.
 pub(crate) fn settings(screen: &Screen) -> Vec<Plan> {
+    if screen.imports() {
+        return vec![import(), start(screen, true)];
+    }
     match screen.fetches() {
         Some(extra) => vec![fetch(extra), start(screen, true)],
         None => vec![start(screen, false)],
+    }
+}
+
+/// What looking for the BCPack tables does: where it looks and for what,
+/// the check, where they are kept, and coming back here.
+fn import() -> Plan {
+    Plan {
+        then: false,
+        does: String::from("imports the BCPack tables"),
+        steps: vec![
+            Step::plain("looks beside ravana.exe, in Downloads and on the Desktop"),
+            Step::plain("for bcpack-tables.bin, or a file with bcpack in its name"),
+            Step::plain("checked by its SHA-256"),
+            Step::plain("kept in Ravana's data folder"),
+            Step::plain("then back here saying where it was, or where to put it"),
+        ],
     }
 }
 
@@ -149,7 +169,8 @@ fn fetch(extra: Extra) -> Plan {
 }
 
 /// What starting the game with `screen`'s settings does, after another
-/// plan when `then`: the saves backed up, the pipelines, the picture and
+/// plan when `then`: the BCPack tables looked for while they are not here,
+/// the saves backed up, the pipelines, the picture and
 /// its sharpening, the display, the pace, the memory, this window, then
 /// frame generation, the card's memory, ray tracing, the light of dark
 /// areas and how the game is closed.
@@ -160,31 +181,36 @@ pub(crate) fn start(screen: &Screen, then: bool) -> Plan {
     } else {
         "the pipelines are built during play"
     };
-    let steps = vec![
-        saves(screen),
-        Step::of(Topic::Pipelines, pipelines),
-        Step::of(Topic::Picture, picture(screen)),
-        Step::of(Topic::Sharpening, sharpening(screen)),
-        Step::of(Topic::Display, display(screen)),
-        Step::of(Topic::Pace, pace(screen)),
-        Step::of(
-            Topic::Memory,
-            format!(
-                "{} GiB of memory, as on a {}",
-                choices::console_gib(config.console),
-                config.console.name().trim_start_matches("Xbox ")
+    let tables = (!screen.tables)
+        .then(|| Step::plain("the BCPack tables are looked for first: no start without them"));
+    let steps = tables
+        .into_iter()
+        .chain([
+            saves(screen),
+            Step::of(Topic::Pipelines, pipelines),
+            Step::of(Topic::Picture, picture(screen)),
+            Step::of(Topic::Sharpening, sharpening(screen)),
+            Step::of(Topic::Display, display(screen)),
+            Step::of(Topic::Pace, pace(screen)),
+            Step::of(
+                Topic::Memory,
+                format!(
+                    "{} GiB of memory, as on a {}",
+                    choices::console_gib(config.console),
+                    config.console.name().trim_start_matches("Xbox ")
+                ),
             ),
-        ),
-        Step::of(Topic::Window, "this window becomes the game's panel"),
-        Step::of(Topic::Frames, frames(screen)),
-        Step::of(Topic::CardMemory, card_memory(screen)),
-        Step::of(Topic::Rays, rays(screen)),
-        Step::of(Topic::DarkAreas, dark_areas(screen)),
-        Step::of(
-            Topic::Closing,
-            "Ctrl+C in the panel closes the game and saves",
-        ),
-    ];
+            Step::of(Topic::Window, "this window becomes the game's panel"),
+            Step::of(Topic::Frames, frames(screen)),
+            Step::of(Topic::CardMemory, card_memory(screen)),
+            Step::of(Topic::Rays, rays(screen)),
+            Step::of(Topic::DarkAreas, dark_areas(screen)),
+            Step::of(
+                Topic::Closing,
+                "Ctrl+C in the panel closes the game and saves",
+            ),
+        ])
+        .collect();
     Plan {
         then,
         does: String::from("starts the game"),
@@ -285,8 +311,8 @@ fn picture(screen: &Screen) -> String {
 }
 
 /// The sharpening's step: where DLSS makes the picture, NVIDIA's NIS
-/// sharpening it at the strength set or Ravana's choice, or not at all
-/// where it was turned off; none without DLSS, whose picture it sharpens.
+/// sharpening it at the strength set, or not at all, as Ravana's choice and
+/// off leave it; none without DLSS, whose picture it sharpens.
 fn sharpening(screen: &Screen) -> String {
     let graphics = &screen.config.graphics;
     let dlss = screen.kept.contains(&Extra::Dlss);
@@ -294,7 +320,7 @@ fn sharpening(screen: &Screen) -> String {
     if !dlss || !matches!(graphics.upscaling_runs(series, dlss), Upscaling::Dlss(_)) {
         return String::from("no sharpening without DLSS");
     }
-    match graphics.sharpening_runs(series, dlss) {
+    match graphics.sharpening_runs() {
         strength if strength > 0.0 => format!(
             "NIS sharpens DLSS's picture at {}",
             choices::strength_words(strength)
@@ -589,8 +615,8 @@ mod tests {
 
     /// A start's steps follow the settings: DLSS rebuilding its smaller
     /// picture once its files are here and the game's own until D gets
-    /// them, NIS sharpening DLSS's picture at 0.5 left to Ravana, at the
-    /// strength saved or not at all once turned off, a window, faster rates
+    /// them, DLSS's picture left unsharpened by Ravana and once turned off,
+    /// NIS sharpening it at the strength saved, a window, faster rates
     /// shown each for whole refreshes or at a variable refresh, DLSS's
     /// generated frames, a limit on the card's memory, the game's rays on
     /// the shader cores, the game's own light alone; and a screen without
@@ -618,7 +644,7 @@ mod tests {
             steps[2].text,
             "DLSS rebuilds 1472x832 to 2560x1440 with model M"
         );
-        assert_eq!(steps[3].text, "NIS sharpens DLSS's picture at 0.5");
+        assert_eq!(steps[3].text, "DLSS's picture is not sharpened");
         assert_eq!(steps[4].text, "in a window on the 2560x1600 display");
         assert_eq!(steps[5].text, "60 frames a second, each shown 4 times");
         assert_eq!(steps[8].text, "DLSS shows 3 frames for each drawn");

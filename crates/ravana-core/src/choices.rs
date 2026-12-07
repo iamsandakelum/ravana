@@ -147,7 +147,7 @@ impl Setting {
                 "The model DLSS rebuilds the picture with. M, the sharpest, is cheap on RTX 40 and 50 cards; auto keeps DLSS's own on RTX 20 and 30, where M costs more."
             }
             Self::Sharpening => {
-                "NVIDIA Image Scaling sharpens DLSS's picture; higher brings out more detail. Auto turns it on with DLSS and off with any other upscaler."
+                "NVIDIA Image Scaling sharpens DLSS's picture; higher brings out more detail. Auto leaves it unsharpened, like the console's upscaler."
             }
             Self::FrameGeneration => {
                 "DLSS or AMD FSR shows extra frames between the ones the game draws: smoother motion, slightly later response. DLSS's pause without focus."
@@ -793,25 +793,18 @@ pub fn strength_words(strength: f32) -> String {
 }
 
 /// How the sharpening reads with `config` against `context`: Ravana's
-/// choice as auto with what it comes to, 0.5 with DLSS or off with the
-/// game's own upscaler, as the upscaling that runs has it; a strength set
-/// as it is, noted as working only with DLSS while another upscaler runs.
+/// choice as auto with what it comes to, off as on the console, whatever
+/// the upscaling; a strength set as it is, noted as working only with DLSS
+/// while another upscaler runs.
 fn sharpening_shown(config: &Config, context: Context) -> Shown {
     let dlss = matches!(
         config.graphics.upscaling_runs(context.series, context.dlss),
         Upscaling::Dlss(_)
     );
-    let auto = strength_words(SHARPENING_AUTO);
     match config.graphics.sharpening {
-        Sharpening::Auto if dlss => {
-            Shown::parts("auto", &[&format!("{auto} with DLSS")], auto.as_str())
-        }
         Sharpening::Auto => {
-            let other = match config.graphics.upscaling_runs(context.series, context.dlss) {
-                Upscaling::Fsr(_) => "off with FSR",
-                Upscaling::Game | Upscaling::Dlss(_) => "off with the game's own",
-            };
-            Shown::parts("auto", &[other], "off without DLSS")
+            let auto = strength_words(SHARPENING_AUTO);
+            Shown::parts("auto", &[auto.as_str(), "as the console"], auto.as_str())
         }
         Sharpening::Strength(strength) if strength <= 0.0 || dlss => {
             Shown::new(strength_words(strength), "")
@@ -2186,9 +2179,9 @@ mod tests {
         assert!(!text.contains("sharpening"), "{text}");
     }
 
-    /// The sharpening left to Ravana reads 0.5 with DLSS, set or Ravana's
-    /// choice with DLSS's files on the RTX card, and off with the game's
-    /// own upscaler or without the files; a strength set reads as it is,
+    /// The sharpening left to Ravana reads off, as the console, whatever
+    /// the upscaling, DLSS set or Ravana's choice with DLSS's files on the
+    /// RTX card as the game's own; a strength set reads as it is,
     /// noted as working only with DLSS under another upscaler. It steps
     /// from auto through off and the four strengths and stops at either
     /// end, a strength not offered stepping to the nearest past it; auto
@@ -2203,12 +2196,14 @@ mod tests {
             let read = shown(Setting::Sharpening, config, context);
             format!("{} | {}", read.value, read.note_text())
         };
-        assert_eq!(read(&config, at), "auto | off with the game's own");
-        assert_eq!(read(&config, fetched), "auto | 0.5 with DLSS");
+        assert_eq!(read(&config, at), "auto | off · as the console");
+        assert_eq!(read(&config, fetched), "auto | off · as the console");
         config.graphics.upscaling = Some(Upscaling::Dlss(DlssMode::Dlaa));
-        assert_eq!(read(&config, at), "auto | 0.5 with DLSS");
+        assert_eq!(read(&config, at), "auto | off · as the console");
+        config.graphics.upscaling = Some(Upscaling::Fsr(FsrMode::Quality));
+        assert_eq!(read(&config, fetched), "auto | off · as the console");
         config.graphics.upscaling = Some(Upscaling::Game);
-        assert_eq!(read(&config, fetched), "auto | off with the game's own");
+        assert_eq!(read(&config, fetched), "auto | off · as the console");
         config.graphics.sharpening = Sharpening::Strength(0.75);
         assert_eq!(read(&config, fetched), "0.75 | only with DLSS");
         config.graphics.upscaling = None;
@@ -2218,7 +2213,7 @@ mod tests {
         assert_eq!(
             read_out(&choices(Setting::Sharpening, &config, fetched)),
             [
-                "auto | 0.5 with DLSS",
+                "auto | off · as the console",
                 "*off | ",
                 "0.25 | ",
                 "0.5 | ",

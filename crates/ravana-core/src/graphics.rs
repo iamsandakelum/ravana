@@ -53,9 +53,9 @@ pub(crate) const DARK_AREAS_MOST: f32 = 4.0;
 /// [`Graphics::dark_areas`] is not set.
 pub const DARK_AREAS_UNSET: f32 = 0.8;
 
-/// The strength [`Sharpening::Auto`] comes to while the upscaling that runs
-/// is DLSS: NVIDIA's middle one.
-pub(crate) const SHARPENING_AUTO: f32 = 0.5;
+/// The strength [`Sharpening::Auto`] comes to whatever the upscaling: none,
+/// as the console's upscaler sharpens nothing.
+pub(crate) const SHARPENING_AUTO: f32 = 0.0;
 
 /// The card memory from which [`TextureDetail::Auto`] keeps every texture
 /// whole, in bytes.
@@ -155,8 +155,8 @@ impl fmt::Display for VramLimit {
 #[derive(Debug, Clone, Copy, PartialEq, Default, Deserialize)]
 #[serde(try_from = "SharpeningText")]
 pub enum Sharpening {
-    /// Ravana's choice: 0.5, `SHARPENING_AUTO`, while the upscaling that runs
-    /// is DLSS, in any mode, and none with any other.
+    /// Ravana's choice, `SHARPENING_AUTO`: none, as the console's upscaler
+    /// sharpens nothing.
     #[default]
     Auto,
     /// This strength, from 0, none, which `off` writes, to 1, whatever the
@@ -1020,17 +1020,12 @@ impl Graphics {
     }
 
     /// The strength NVIDIA's NIS sharpens DLSS's picture at with these
-    /// settings: the strength set, 0 when off; else Ravana's choice, 0.5,
-    /// `SHARPENING_AUTO`, while the upscaling a start runs, as
-    /// [`Graphics::upscaling_runs`] gives it for a card of `series` and
-    /// `dlss`, is DLSS in any mode, and none with the game's own or FSR.
-    pub const fn sharpening_runs(&self, series: RtxSeries, dlss: bool) -> f32 {
+    /// settings: the strength set, 0 when off; else Ravana's choice,
+    /// `SHARPENING_AUTO`, none, as the console's upscaler sharpens nothing.
+    pub const fn sharpening_runs(&self) -> f32 {
         match self.sharpening {
             Sharpening::Strength(strength) => strength,
-            Sharpening::Auto => match self.upscaling_runs(series, dlss) {
-                Upscaling::Dlss(_) => SHARPENING_AUTO,
-                Upscaling::Game | Upscaling::Fsr(_) => 0.0,
-            },
+            Sharpening::Auto => SHARPENING_AUTO,
         }
     }
 
@@ -1060,10 +1055,7 @@ impl Graphics {
                 "RAVANA_UPSCALING",
                 self.upscaling_runs(series, dlss).key().to_owned(),
             ),
-            (
-                "RAVANA_SHARPENING",
-                self.sharpening_runs(series, dlss).to_string(),
-            ),
+            ("RAVANA_SHARPENING", self.sharpening_runs().to_string()),
             (
                 "RAVANA_FRAME_GENERATION",
                 self.frames_runs(series).key().to_owned(),
@@ -1171,11 +1163,10 @@ mod tests {
         assert!(read("sharpening = \"crisp\"").is_none());
     }
 
-    /// Left to Ravana, the sharpening is 0.5 whenever the upscaling that
-    /// runs is DLSS, every mode and DLAA, on an RTX 20 or 30 as on an RTX
-    /// 40 or 50, and none with the game's own or FSR; one saved wins on
-    /// every upscaling, off staying off with DLSS, and the game's process
-    /// is told the strength that runs.
+    /// Left to Ravana, the sharpening is none whatever the upscaling, DLSS
+    /// in every mode and DLAA as the game's own and FSR, on every card, as
+    /// the console's upscaler sharpens nothing; one saved wins on every
+    /// upscaling, and the game's process is told the strength that runs.
     #[test]
     fn sharpening_left_to_ravana() {
         let with = |upscaling: Option<Upscaling>, sharpening: Sharpening| Graphics {
@@ -1183,29 +1174,17 @@ mod tests {
             sharpening,
             ..Graphics::default()
         };
-        for mode in [
-            DlssMode::Dlaa,
-            DlssMode::Quality,
-            DlssMode::Balanced,
-            DlssMode::Performance,
-            DlssMode::UltraPerformance,
-        ] {
-            let left = with(Some(Upscaling::Dlss(mode)), Sharpening::Auto);
-            assert!((left.sharpening_runs(RtxSeries::Forty, true) - 0.5).abs() < f32::EPSILON);
-            let off = with(Some(Upscaling::Dlss(mode)), Sharpening::Strength(0.0));
-            assert!(off.sharpening_runs(RtxSeries::Forty, true).abs() < f32::EPSILON);
+        for upscaling in Upscaling::ALL.into_iter().map(Some).chain([None]) {
+            let left = with(upscaling, Sharpening::Auto);
+            assert!(left.sharpening_runs().abs() < f32::EPSILON);
+            let off = with(upscaling, Sharpening::Strength(0.0));
+            assert!(off.sharpening_runs().abs() < f32::EPSILON);
+            let kept = with(upscaling, Sharpening::Strength(0.25));
+            assert!((kept.sharpening_runs() - 0.25).abs() < f32::EPSILON);
         }
         let auto = Graphics::default();
-        assert!((auto.sharpening_runs(RtxSeries::Forty, true) - 0.5).abs() < f32::EPSILON);
-        assert!(auto.sharpening_runs(RtxSeries::Forty, false).abs() < f32::EPSILON);
-        assert!((auto.sharpening_runs(RtxSeries::Older, true) - 0.5).abs() < f32::EPSILON);
-        assert!(auto.sharpening_runs(RtxSeries::None, true).abs() < f32::EPSILON);
-        let game = with(Some(Upscaling::Game), Sharpening::Auto);
-        assert!(game.sharpening_runs(RtxSeries::Forty, true).abs() < f32::EPSILON);
-        let fsr = with(Some(Upscaling::Fsr(FsrMode::Quality)), Sharpening::Auto);
-        assert!(fsr.sharpening_runs(RtxSeries::Forty, true).abs() < f32::EPSILON);
         let saved = with(Some(Upscaling::Game), Sharpening::Strength(0.75));
-        assert!((saved.sharpening_runs(RtxSeries::None, false) - 0.75).abs() < f32::EPSILON);
+        assert!((saved.sharpening_runs() - 0.75).abs() < f32::EPSILON);
         let told = |graphics: &Graphics, series: RtxSeries, dlss: bool| {
             graphics
                 .environment(series, dlss)
@@ -1213,8 +1192,14 @@ mod tests {
                 .find(|(variable, _)| *variable == "RAVANA_SHARPENING")
                 .map(|(_, value)| value)
         };
-        assert_eq!(told(&auto, RtxSeries::Fifty, true).as_deref(), Some("0.5"));
-        assert_eq!(told(&auto, RtxSeries::Fifty, false).as_deref(), Some("0"));
+        for (series, dlss) in [
+            (RtxSeries::Fifty, true),
+            (RtxSeries::Fifty, false),
+            (RtxSeries::Older, true),
+            (RtxSeries::None, false),
+        ] {
+            assert_eq!(told(&auto, series, dlss).as_deref(), Some("0"));
+        }
         assert_eq!(
             told(&saved, RtxSeries::Fifty, true).as_deref(),
             Some("0.75")

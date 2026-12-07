@@ -384,9 +384,7 @@ impl Book for Settings {
         }
         let now = live(setting) && read.context.dlss;
         if now {
-            let graphics = &read.config.graphics;
-            let strength = graphics.sharpening_runs(read.context.series, read.context.dlss);
-            ravana_graphics::upscale::sharpen::set(strength);
+            ravana_graphics::upscale::sharpen::set(read.config.graphics.sharpening_runs());
         }
         let value = titled(&choices::shown(setting, &read.config, read.context).value);
         read.save(&changes, &titled(setting.label()), &value, now)
@@ -490,8 +488,9 @@ mod tests {
     /// The sharpening of DLSS's picture is listed on the Graphics page
     /// under the upscaling and DLSS's model and takes hold at once while
     /// DLSS runs, else at the next start, every other setting of Ravana's
-    /// own at the next start; left to Ravana it reads 0.5 with DLSS, even
-    /// one chosen here for the next start, and off with the game's own.
+    /// own at the next start; left to Ravana it reads off, as the console,
+    /// with the game's own upscaler and with DLSS chosen here for the next
+    /// start alike.
     #[test]
     fn sharpening_takes_hold_at_once() {
         use ravana_core::graphics::{DlssMode, Upscaling};
@@ -511,14 +510,14 @@ mod tests {
         let row = read.row(Setting::Sharpening);
         assert_eq!(
             (row.value.as_str(), row.note.as_str()),
-            ("Auto", "off with the game's own")
+            ("Auto", "off · as the console")
         );
         assert_eq!(row.applies, Applies::NextStart);
         read.config.graphics.upscaling = Some(Upscaling::Dlss(DlssMode::Quality));
         let row = read.row(Setting::Sharpening);
         assert_eq!(
             (row.note.as_str(), row.mark.as_str()),
-            ("0.5 with DLSS", "")
+            ("off · as the console", "")
         );
         assert_eq!(row.applies, Applies::NextStart);
         read.context.dlss = true;
