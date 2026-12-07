@@ -33,9 +33,9 @@ pub const GRID: [u32; 2] = [160, 90];
 const TILE_COUNT: u64 = 64 * 36;
 
 /// The tiles' bytes, a float4 each: every tile's light, the slow mean,
-/// every tile's point, 25 marks a tile, and the slow mean of the tiles
-/// that show surfaces.
-pub const TILE_BYTES: u64 = (2 * TILE_COUNT + 1 + 25 * TILE_COUNT + 1) * 16;
+/// every tile's point, 25 marks a tile, the slow mean of the tiles that
+/// show surfaces, and every tile's normal over how far it faces the eye.
+pub const TILE_BYTES: u64 = (2 * TILE_COUNT + 1 + 25 * TILE_COUNT + 1 + TILE_COUNT) * 16;
 
 /// The grid's bytes: three float4 a point.
 pub const GRID_BYTES: u64 = 160 * 90 * 3 * 16;

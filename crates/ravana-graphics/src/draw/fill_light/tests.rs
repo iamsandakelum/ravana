@@ -278,17 +278,17 @@ fn reflections_by_layer() {
 }
 
 /// Each program has its own place in the counts, and the line of what
-/// came after each tells every program's frames and dispatches followed
-/// and dispatches left, in that order.
+/// came after each tells every program's dispatches followed and
+/// dispatches left, in that order.
 #[test]
 fn counts_each_program() {
     for (at, program) in Program::ALL.into_iter().enumerate() {
         assert_eq!(program.index(), at);
     }
-    let counts = [[64, 64, 0], [64, 64, 1], [63, 126, 0], [0, 0, 5]];
+    let counts = [[64, 0], [64, 1], [126, 0], [0, 5]];
     assert_eq!(
         counted(&counts),
-        "Emitted 64, 64, 0; Diffuse 64, 64, 1; Reflections 63, 126, 0; Haze 0, 0, 5"
+        "Emitted 64, 0; Diffuse 64, 1; Reflections 126, 0; Haze 0, 5"
     );
 }
 
@@ -417,7 +417,7 @@ fn passes_and_groups() {
         steps(Program::Reflections, &targets, false)[2],
         (Step::Reflect, [161, 90, 1])
     );
-    assert_eq!((TILE_BYTES, GRID_BYTES), (995_360, 691_200));
+    assert_eq!((TILE_BYTES, GRID_BYTES), (1_032_224, 691_200));
 }
 
 /// A camera reads from a near plane above zero and a vertical field of
