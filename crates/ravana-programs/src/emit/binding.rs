@@ -96,6 +96,39 @@ pub fn title_slots(null_slot: u32, asked: Option<u32>) -> u32 {
     null_slot - capped_scratch(null_slot, asked)
 }
 
+/// The scratch slots the spec keeps on a capped card, where a view heap
+/// shows the title slots below 606,783 alone.
+pub const SPEC_SCRATCH: u32 = 393_216;
+
+/// The reports kept apart, one a program: a program reports at its key's
+/// place among them, its key taken modulo their number.
+pub const REPORTS: u32 = 4096;
+
+/// The bytes of a program's report: the lanes that picked a view at or
+/// past the first title slot reported, those of them past the title slots
+/// kept, and the program's key, its short hash, low dword then high.
+pub const REPORT_BYTES: u32 = 16;
+
+/// The view heap slot of the raw view the programs' reports land in: the
+/// one below the null slot, which a capped card's heaps keep out of their
+/// scratch while programs report.
+pub const fn report_slot(null_slot: u32) -> u32 {
+    null_slot.saturating_sub(1)
+}
+
+/// The first title slot whose reads programs report on a capped card whose
+/// view heaps have their null slot at `null_slot` and keep `asked` scratch
+/// slots: the first a heap keeping the spec's scratch would not show, or
+/// the first past those kept where that is lower; 0 on a card that does
+/// not cap its heaps.
+pub fn report_from(null_slot: u32, asked: Option<u32>) -> u32 {
+    let kept = title_slots(null_slot, asked);
+    if kept == 0 {
+        return 0;
+    }
+    kept.min(title_slots(null_slot, Some(SPEC_SCRATCH)))
+}
+
 /// The most immediate sampler slots a program has.
 pub const SAMPLER_SLOTS: u32 = 64;
 

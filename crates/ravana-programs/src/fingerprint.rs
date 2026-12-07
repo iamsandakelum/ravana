@@ -189,6 +189,8 @@ mod tests {
         null.host.null_slot = 999_999;
         let mut title = options;
         title.host.title_slots = 737_855;
+        let mut reports = options;
+        reports.host.report_from = 606_783;
         let mut twins = options;
         twins.host.raw_twins = 1 << 21;
         let mut early = options;
@@ -202,6 +204,7 @@ mod tests {
             ("float forms", floats),
             ("null slot", null),
             ("title slots", title),
+            ("report from", reports),
             ("raw twins", twins),
             ("early depth", early),
             ("f16 nearest", nearest),

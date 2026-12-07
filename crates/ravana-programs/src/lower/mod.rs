@@ -205,6 +205,9 @@ pub struct LowerInput<'a> {
     pub switches: LowerSwitches,
     /// The modes the driver lowers it in.
     pub modes: LowerModes,
+    /// The program's key, the first eight bytes of its container's BLAKE3
+    /// hash, as logs name programs and its reports carry it.
+    pub program: u64,
 }
 
 /// A lowered program.

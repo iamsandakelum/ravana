@@ -61,6 +61,7 @@ fn quad_lowered(
 ) -> Result<LowerOutput, Refusal> {
     let prepared = prepare(native).unwrap();
     lower_program(&LowerInput {
+        program: 0,
         native,
         prepared: &prepared,
         signatures,
@@ -238,6 +239,7 @@ fn reads_the_mask_and_tests_depth_late() {
     assert!(mask_word(&on) >= 6);
     let prepared = prepare(&native).unwrap();
     let plain = lower_program(&LowerInput {
+        program: 0,
         native: &native,
         prepared: &prepared,
         signatures: &signatures,

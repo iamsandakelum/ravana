@@ -51,6 +51,13 @@ pub struct HostFacts {
     /// host keeps there for itself; 0 for none, on a card that does not cap
     /// its heaps.
     pub title_slots: u32,
+    /// The first title slot whose reads a program reports, where the host
+    /// takes reports: the lanes of each wave that pick a view at or past
+    /// it, and those of them past `title_slots`, added at the program's
+    /// place in the raw view below the null slot; never in a pixel program
+    /// whose depth test does not come before it, nor in one lowered for
+    /// lane pairs. 0 for none.
+    pub report_from: u32,
     /// The float forms the host's own operations stand for, the bits of
     /// [`float_forms`]; 0 for none.
     pub float_forms: u32,

@@ -199,6 +199,7 @@ fn refuses_lane_reads_where_not_every_lane_runs() {
     let native = program(&words(&body), THREADS, 0);
     let prepared = prepare(&native).unwrap();
     let lowered = lower(&LowerInput {
+        program: 0,
         native: &native,
         prepared: &prepared,
         signatures: &ConsoleSignatures::default(),
@@ -422,6 +423,7 @@ fn lds_no_meeting_orders_keeps_waves_of_64() {
     let native = program(&words(&body), WAVE, 4 * WAVE);
     let prepared = prepare(&native).unwrap();
     let lowered = lower(&LowerInput {
+        program: 0,
         native: &native,
         prepared: &prepared,
         signatures: &ConsoleSignatures::default(),

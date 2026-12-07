@@ -268,6 +268,7 @@ fn joins_nothing_reads_take_nothing_out_of_a_section() {
     let native = program(&words(&body), THREADS, 0);
     let prepared = prepare(&native).unwrap();
     let lowered = lower(&LowerInput {
+        program: 0,
         native: &native,
         prepared: &prepared,
         signatures: &ConsoleSignatures::default(),
@@ -292,6 +293,7 @@ fn joins_nothing_reads_take_nothing_out_of_a_section() {
         }
     }
     let every_join = lower(&LowerInput {
+        program: 0,
         native: &native,
         prepared: &prepared,
         signatures: &ConsoleSignatures::default(),
@@ -331,6 +333,7 @@ fn refuses_reductions_where_not_every_lane_runs() {
     let native = program(&words(&body), THREADS, 0);
     let prepared = prepare(&native).unwrap();
     let lowered = lower(&LowerInput {
+        program: 0,
         native: &native,
         prepared: &prepared,
         signatures: &ConsoleSignatures::default(),

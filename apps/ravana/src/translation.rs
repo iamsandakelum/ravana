@@ -9,7 +9,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use ravana_core::switches::Number;
+use ravana_core::switches::{Flag, Number, Rule};
 use ravana_d3d::probe::{Vendor, device_capabilities};
 use ravana_d3d::{
     ComputeProgram, DescriptorHeap, Gpu, GraphicsProgram, InputKind, RootParameter as Root,
@@ -19,7 +19,7 @@ use ravana_programs::cache::Cache;
 use ravana_programs::container::{Container, Tag};
 use ravana_programs::dxil::container::Kind;
 use ravana_programs::dxil::signature::{Component, Semantic};
-use ravana_programs::emit::binding::{ROOT_SPACE, title_slots};
+use ravana_programs::emit::binding::{ROOT_SPACE, report_from, title_slots};
 use ravana_programs::emit::console_signature;
 use ravana_programs::emit::feeder;
 use ravana_programs::emit::switches::{host_float, ladder_switches, lower_switches, rdna_float};
@@ -44,6 +44,10 @@ const RDNA_WAVES: (u32, u32) = (32, 64);
 
 /// Scratch slots `RAVANA_DYNAMIC_SLOTS` asks the runtime's view heaps for.
 static DYNAMIC_SLOTS: Number = Number::new("RAVANA_DYNAMIC_SLOTS");
+
+/// Whether the runtime has translated programs report the views they pick
+/// past the title slots its heaps keep, `RAVANA_PAST_READS`, only with 1.
+static PAST_READS: Flag = Flag::new("RAVANA_PAST_READS", Rule::OnlyIfOne);
 
 /// The translator as the commands run it.
 #[derive(Debug)]
@@ -98,7 +102,9 @@ pub(crate) fn fingerprint_on(gpu: Option<&Gpu>) -> String {
 /// makes: 2^22 views with raw twins unless `RAVANA_RAW_VIEWS` is 0, else
 /// 2^21, else the million views capped cards take; and the slots such a
 /// heap shows of a title heap too large for it, with the scratch slots
-/// `RAVANA_DYNAMIC_SLOTS` asks for, as the runtime lays its heaps out.
+/// `RAVANA_DYNAMIC_SLOTS` asks for, as the runtime lays its heaps out, and
+/// with `RAVANA_PAST_READS=1` the first title slot whose reads programs
+/// report.
 fn host_facts(gpu: &Gpu) -> HostFacts {
     let capabilities = device_capabilities(gpu.device());
     let vendor = gpu.vendor().ok();
@@ -125,6 +131,11 @@ fn host_facts(gpu: &Gpu) -> HostFacts {
     HostFacts {
         null_slot,
         title_slots: title_slots(null_slot, asked),
+        report_from: if PAST_READS.on() {
+            report_from(null_slot, asked)
+        } else {
+            0
+        },
         float_forms,
         raw_twins,
         widest_wave: capabilities.wave_lanes_max,

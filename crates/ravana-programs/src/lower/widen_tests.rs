@@ -186,6 +186,7 @@ fn widens_lds_exchanged_in_a_branch() {
     let native = program(&words(&exchanging_below(false)), WAVE, 4 * WAVE);
     let prepared = prepare(&native).unwrap();
     let lowered = lower(&LowerInput {
+        program: 0,
         native: &native,
         prepared: &prepared,
         signatures: &ConsoleSignatures::default(),
@@ -400,6 +401,7 @@ fn widens_a_wave_or_in_a_branch() {
     let native = program(&words(&ored_below(true)), WAVE, 0);
     let prepared = prepare(&native).unwrap();
     let lowered = lower(&LowerInput {
+        program: 0,
         native: &native,
         prepared: &prepared,
         signatures: &ConsoleSignatures::default(),
@@ -538,6 +540,7 @@ fn widens_branches_each_console_wave_takes_its_own_way() {
     let native = program(&words(&exchanging_below(true)), THREADS, 4 * THREADS);
     let prepared = prepare(&native).unwrap();
     let lowered = lower(&LowerInput {
+        program: 0,
         native: &native,
         prepared: &prepared,
         signatures: &ConsoleSignatures::default(),
@@ -628,6 +631,7 @@ fn loops_each_console_wave_goes_round_its_own_times() {
     };
     let lowered = |prepared: &crate::prepare::Prepared| {
         lower(&LowerInput {
+            program: 0,
             native: &native,
             prepared,
             signatures: &ConsoleSignatures::default(),
@@ -713,6 +717,7 @@ fn counts_a_mask_set_in_an_earlier_block() {
     let native = program(&words(&counted_later()), THREADS, 0);
     let prepared = prepare(&native).unwrap();
     let made = lower(&LowerInput {
+        program: 0,
         native: &native,
         prepared: &prepared,
         signatures: &ConsoleSignatures::default(),
@@ -761,6 +766,7 @@ fn finds_the_first_lane_of_the_starting_mask() {
     let native = program(&words(&first_of_start()), THREADS, 0);
     let prepared = prepare(&native).unwrap();
     let made = lower(&LowerInput {
+        program: 0,
         native: &native,
         prepared: &prepared,
         signatures: &ConsoleSignatures::default(),
@@ -784,6 +790,7 @@ fn finds_the_first_lane_of_the_starting_mask() {
         }
     }
     let refused = lower(&LowerInput {
+        program: 0,
         native: &native,
         prepared: &prepared,
         signatures: &ConsoleSignatures::default(),
@@ -894,6 +901,7 @@ fn fetches_inactive_lanes_in_a_branch_taken_whole() {
         native.wave64 = wave64;
         let prepared = prepare(&native).unwrap();
         let lowered = lower(&LowerInput {
+            program: 0,
             native: &native,
             prepared: &prepared,
             signatures: &ConsoleSignatures::default(),
@@ -997,6 +1005,7 @@ fn widens_an_scc_set_in_a_branch() {
     native.wave64 = false;
     let prepared = prepare(&native).unwrap();
     let lowered = lower(&LowerInput {
+        program: 0,
         native: &native,
         prepared: &prepared,
         signatures: &ConsoleSignatures::default(),
