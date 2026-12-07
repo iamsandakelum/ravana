@@ -10,9 +10,9 @@
 //! the book's records, one after another, and tells of each on its output.
 //! A process that crashes or stops answering costs only the record it was
 //! at, which is set aside until the translator, the driver, the card or the
-//! game changes. With `RAVANA_WARM_SHIPPED=1` the pipelines the game ships
-//! are built too, with no earlier run, from books a process of the image
-//! writes of the game's files, see [`shipped`]: every compute pipeline of
+//! game changes. Unless `RAVANA_WARM_SHIPPED=0` the pipelines the game
+//! ships are built too, with no earlier run, from books a process of the
+//! image writes of the game's files, see [`shipped`]: every compute pipeline of
 //! its shader archive and executable, and the graphics pipelines of its
 //! pipeline pack, before play only those earlier play asked for. Last,
 //! every pipeline built and not yet in the pipeline library goes into it,
@@ -1889,7 +1889,7 @@ fn start(shared: &Shared<'_>, records: &[usize]) -> Result<Child> {
 /// The books the game's files give under the runtime's pipelines folder
 /// `folder` for `game`, whose shader archive is at `archive`, built on
 /// `card` by the translator of fingerprint `translator`, as `options` ask;
-/// none without `RAVANA_WARM_SHIPPED=1`.
+/// none with `RAVANA_WARM_SHIPPED=0`.
 fn plans(
     folder: &Path,
     (game, archive): (&Prepared, &Path),

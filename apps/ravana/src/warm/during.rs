@@ -1,5 +1,5 @@
-//! The warm going on while the game plays, with `RAVANA_WARM_SHIPPED=1`
-//! unless `RAVANA_WARM_DURING_PLAY=0`: what the warm before play left of
+//! The warm going on while the game plays, only with
+//! `RAVANA_WARM_DURING_PLAY=1`: what the warm before play left of
 //! the books the game's files give, the pack's graphics pipelines above
 //! all, is built in the background, in play's order, by two processes of
 //! the image at a time, each started below every other process the PC
@@ -26,8 +26,9 @@ use super::{
 };
 use crate::run::Prepared;
 
-/// Builds what the warm before play left while the game plays unless `0`.
-static DURING_PLAY: Flag = Flag::new("RAVANA_WARM_DURING_PLAY", Rule::OnUnlessZero);
+/// Builds what the warm before play left while the game plays: only with
+/// `1`.
+static DURING_PLAY: Flag = Flag::new("RAVANA_WARM_DURING_PLAY", Rule::OnlyIfOne);
 
 /// The processes building at once while the game plays.
 pub(super) const JOBS: usize = 2;

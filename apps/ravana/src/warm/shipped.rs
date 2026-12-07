@@ -4,7 +4,7 @@
 //! of the image asked writes each in a folder of its own under the
 //! runtime's pipelines folder, once for each build of the game and
 //! archive, as a mark beside it says; its records are then built as the
-//! book's are, under marks of their own, with `RAVANA_WARM_SHIPPED=1`. A
+//! book's are, under marks of their own, unless `RAVANA_WARM_SHIPPED=0`. A
 //! book the image cannot write is passed over, the warm going on without
 //! it.
 
