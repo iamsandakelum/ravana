@@ -8,7 +8,9 @@
 // tile's centre shows with its squared distance, negative where the centre
 // shows the sky, from OWN_BASE, 25 to a tile, how much of the light at each
 // place the sampling reads was the game's own, with whether the lift wrote
-// it, and at SURFACES_MEAN the slow mean of the tiles that show surfaces.
+// it, at SURFACES_MEAN the slow mean of the tiles that show surfaces, and
+// from TURNED the normal of the surface each tile's centre shows over how
+// far it faces the eye, down to SEEN_LEAST, with the inverse of that.
 //
 // The grid, 160 by 90 points: three float4 a point, red, green and blue,
 // each the light around the point by direction less its mean's part, then
@@ -20,6 +22,13 @@
 // beside it on screen: no texel of it is lifted, no point of the grid on it
 // is read for a surface, and a tile of it lights a point no more than it
 // lights the eye, whatever the point's distance.
+//
+// A tile lights a point on a surface by the share of the point's
+// surroundings it covers seen from the point, not from the eye: its patch
+// counts as large as it is turned from the eye and as small as it is
+// turned from the point, so a surface's own plane and the far side of a
+// figure light it next to nothing, as its rays would never reach them, and
+// ground seen at a slant counts for all it covers.
 
 #define TILES_X 64
 #define TILES_Y 36
@@ -27,12 +36,16 @@
 #define PLACES (TILE_COUNT + 1)
 #define OWN_BASE (2 * TILE_COUNT + 1)
 #define SURFACES_MEAN (OWN_BASE + 25 * TILE_COUNT)
+#define TURNED (SURFACES_MEAN + 1)
 #define GRID_X 160
 #define GRID_Y 90
 #define FAR_AWAY 1000.0
 #define CREASE_POINTS 12
 #define SAME_SURFACE_METRES 3.0
 #define SAME_SURFACE_SHARE 0.05
+#define FACING_LEAST 0.1
+#define FACING_MOST 4.0
+#define SEEN_LEAST 0.25
 
 #define SIGNATURE "RootConstants(num32BitConstants = 13, b0), UAV(u1), UAV(u2), DescriptorTable(UAV(u0, flags = DESCRIPTORS_VOLATILE | DATA_VOLATILE)), DescriptorTable(SRV(t0, flags = DESCRIPTORS_VOLATILE | DATA_VOLATILE))"
 
@@ -263,25 +276,46 @@ void settle_mean()
 
 #ifdef LOCATE_PASS
 // One thread a tile: the point its centre shows, with its squared
-// distance, made negative where the centre shows the sky.
+// distance, made negative where the centre shows the sky, and the normal
+// of the surface there over how far it faces the eye, down to SEEN_LEAST,
+// with the inverse of that; none on the sky.
 [RootSignature(SIGNATURE)]
 [numthreads(8, 4, 1)]
 void locate_tiles(uint3 tile : SV_DispatchThreadID)
 {
     int2 centre = int2((float2(tile.xy) + 0.5) * float2(depth_size) / float2(TILES_X, TILES_Y));
     float3 shown = view_point(centre);
+    bool sky = on_sky(stored_at(centre));
     float squared = shown.z * shown.z;
-    tiles[PLACES + tile.y * TILES_X + tile.x] = float4(shown, on_sky(stored_at(centre)) ? -squared : squared);
+    uint index = tile.y * TILES_X + tile.x;
+    float3 normal = facing_normal(centre, shown);
+    float seen = max(-dot(normal, normalize(shown)), SEEN_LEAST);
+    tiles[PLACES + index] = float4(shown, sky ? -squared : squared);
+    tiles[TURNED + index] = sky ? float4(0.0, 0.0, 0.0, 0.0) : float4(normal / seen, 1.0 / seen);
 }
 #endif
 
 #ifdef SPREAD_PASS
+// How much more or less of a point's surroundings a tile covers seen from
+// the point than seen from the eye, from `turned`, the tile's normal over
+// how far its surface faces the eye with the inverse of that, and
+// `toward`, the softened way from the point to the tile: as much more as
+// its surface is turned from the eye and as much less as it is turned from
+// the point, nothing from behind its plane and next to nothing right at
+// the point; held between FACING_LEAST, so a point nothing faces keeps its
+// own surface's light, and FACING_MOST.
+float facing(float4 turned, float3 toward)
+{
+    return clamp(min(-dot(turned.xyz, toward), turned.w), FACING_LEAST, FACING_MOST);
+}
+
 // One thread a grid point: every tile's light, weighted by its squared
 // distance from the eye over its squared distance from the point,
-// softened by a reach that grows with depth. A tile of the sky lights a
-// point on a surface from its direction, no more than it lights the eye:
-// near the far clamp the sky's tiles and a far surface's points would
-// otherwise lie side by side.
+// softened by a reach that grows with depth, and for a point on a surface
+// by how much more or less of its surroundings the tile covers seen from
+// it. A tile of the sky lights a point on a surface from its direction, no
+// more than it lights the eye: near the far clamp the sky's tiles and a
+// far surface's points would otherwise lie side by side.
 [RootSignature(SIGNATURE)]
 [numthreads(8, 2, 1)]
 void spread_grid(uint3 node : SV_DispatchThreadID)
@@ -304,6 +338,10 @@ void spread_grid(uint3 node : SV_DispatchThreadID)
         {
             weight = min(weight, 1.0);
             toward = normalize(tile.xyz + float3(0, 0, 1e-6));
+        }
+        else if (!here_sky)
+        {
+            weight *= facing(tiles[TURNED + index], toward);
         }
         weights += weight;
         heading += weight * toward;
