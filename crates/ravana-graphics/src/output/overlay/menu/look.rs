@@ -15,11 +15,11 @@
 //! the chosen row does and the parts of its note the row does not say
 //! already, or the line the last change left; the keys at the right; and
 //! at the foot Ravana's name with, where it fits, where Ravana is made at
-//! the right, as on the other panels. It is as wide as its tabs, its keys
-//! with Ravana's name beside them, or the
-//! widest row of every page, so it keeps its width from page to page, no
-//! wider than the output, and as tall as the page needs. What lies where is
-//! kept for the pointer.
+//! the right, as on the other panels. It is as wide as its tabs, its keys,
+//! Ravana's name or the widest row of every page, so it keeps its width
+//! from page to page, no wider than the output, and as tall as the page
+//! needs; the keys and the foot each have a line of their own, so neither
+//! widens it past its rows. What lies where is kept for the pointer.
 
 use ravana_sys::font::Letters;
 
@@ -82,10 +82,6 @@ const PAD_CAPS: (&str, &str) = ("LB", "RB");
 
 /// The marks at the cut ends of tabs that do not all fit.
 const CUT: (&str, &str) = ("«", "»");
-
-/// The letters the menu keeps for Ravana's name and the keys beside one
-/// another, between the two, as its width counts them.
-const FOOT_GAP: usize = 4;
 
 /// What keeps the menu's size from row to row and page to page.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -368,19 +364,20 @@ fn keys_width(keys: &[(&str, &str)]) -> usize {
 }
 
 /// The shape of `menu` on an output with room for `most` letters across:
-/// as wide as its tabs with either key caps, its keys with Ravana's name
-/// beside them and the widest of its rows chosen, the tabs and rows at most [`MOST_COLUMNS`], and never wider
-/// than `most`; its words given as many lines as the longest words and note
-/// of the rows its list holds take at that width, within [`WORDS`]; titled
-/// on a page of groups while no search is typed.
+/// as wide as its tabs with either key caps, either line of keys, Ravana's
+/// name and the widest of its rows chosen, the tabs and rows at most
+/// [`MOST_COLUMNS`], and never wider than `most`; its words given as many
+/// lines as the longest words and note of the rows its list holds take at
+/// that width, within [`WORDS`]; titled on a page of groups while no
+/// search is typed.
 pub(in super::super) fn shape(menu: &Menu, most: usize) -> Shape {
     let pages = menu.pages();
     let strip = strip_width(menu, KEYBOARD_CAPS)
         .max(strip_width(menu, PAD_CAPS))
         .min(MOST_COLUMNS);
-    let foot = count(ravana_core::panel::BRAND)
-        + FOOT_GAP
-        + keys_width(&KEYBOARD_KEYS).max(keys_width(&PAD_KEYS));
+    let foot = keys_width(&KEYBOARD_KEYS)
+        .max(keys_width(&PAD_KEYS))
+        .max(count(ravana_core::panel::BRAND));
     let rows = pages
         .iter()
         .flat_map(|(page, _)| {
@@ -961,10 +958,11 @@ mod tests {
     /// Where Ravana is made, as the foot credits it.
     const CREDIT: &str = "MADE WITH ♥ IN SRI LANKA";
 
-    /// The letters the menu keeps for its keys: Ravana's name, four
-    /// letters' room and the keys.
+    /// The letters the menu keeps for its keys and its foot: the keyboard's
+    /// keys, the widest line of keys, which Ravana's name on the foot's
+    /// line never passes.
     fn foot() -> usize {
-        ravana_core::panel::BRAND.chars().count() + 4 + KEYS.len()
+        KEYS.len().max(ravana_core::panel::BRAND.chars().count())
     }
 
     /// Letters of a `cell` whose every character is a solid block.
