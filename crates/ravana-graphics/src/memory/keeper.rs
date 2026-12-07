@@ -190,7 +190,7 @@ pub struct Pass {
 pub fn pass(host: &Host, clearer: &mut Option<Clearer>) -> Pass {
     let mut done = Pass::default();
     for place in heaps::ALL {
-        let (count, bytes) = clear_dirty(host, place, clearer);
+        let (count, bytes) = clear_waiting(host, place, clearer);
         done.cleared += count;
         done.cleared_bytes += bytes;
     }
@@ -225,34 +225,34 @@ pub fn pass(host: &Host, clearer: &mut Option<Clearer>) -> Pass {
 /// their bytes; pieces whose clearing the device refused stay out of the
 /// table, counted and warned of at powers of two, as they hold what their
 /// last buffer left.
-fn clear_dirty(host: &Host, place: Place, clearer: &mut Option<Clearer>) -> (u64, u64) {
-    let mut dirty = heaps::dirty(host, place);
-    if dirty.is_empty() {
+fn clear_waiting(host: &Host, place: Place, clearer: &mut Option<Clearer>) -> (u64, u64) {
+    let mut waiting = heaps::uncleared(host, place);
+    if waiting.is_empty() {
         return (0, 0);
     }
     let mut taken = 0;
-    let split = dirty
+    let split = waiting
         .iter()
         .position(|(cut, _)| {
             taken += cut.bytes();
             taken > CLEAR_MOST
         })
-        .map_or(dirty.len(), |at| at.max(1));
-    let later = dirty.split_off(split);
+        .map_or(waiting.len(), |at| at.max(1));
+    let later = waiting.split_off(split);
     if !later.is_empty() {
-        heaps::put_dirty(place, later.iter().map(|(cut, _)| *cut).collect());
+        heaps::put_uncleared(place, later.iter().map(|(cut, _)| *cut).collect());
     }
     let device = host.device();
     let outcome = if place.written_by_processor() {
-        clear_by_processor(device, place, &dirty)
+        clear_by_processor(device, place, &waiting)
     } else {
         let made = match clearer {
             Some(made) => Ok(made),
             empty => Clearer::make(device).map(|made| empty.insert(made)),
         };
-        made.and_then(|clearer| clearer.clear(device, place, &dirty))
+        made.and_then(|clearer| clearer.clear(device, place, &waiting))
     };
-    let cuts: Vec<Cut> = dirty.iter().map(|(cut, _)| *cut).collect();
+    let cuts: Vec<Cut> = waiting.iter().map(|(cut, _)| *cut).collect();
     let bytes: u64 = cuts.iter().map(Cut::bytes).sum();
     match outcome {
         Ok(()) => {

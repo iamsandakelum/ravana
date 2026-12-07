@@ -204,9 +204,9 @@ struct Table<H> {
     /// again: a named buffers' table.
     clears: bool,
     /// The pieces the card is done with that wait to be cleared.
-    dirty: Vec<Cut>,
+    uncleared: Vec<Cut>,
     /// The bytes of the pieces waiting to be cleared or being cleared.
-    dirty_bytes: u64,
+    uncleared_bytes: u64,
     /// Whether a taker found no room since the keeper last made a heap: a
     /// table no taker makes heaps for asks the keeper so.
     wanted: bool,
@@ -225,7 +225,7 @@ pub struct Figures {
     /// The bytes free in the heaps.
     pub free: u64,
     /// The bytes of the pieces waiting to be cleared or being cleared.
-    pub dirty: u64,
+    pub uncleared: u64,
 }
 
 impl<H: Clone> Table<H> {
@@ -240,8 +240,8 @@ impl<H: Clone> Table<H> {
             retry_at: 0,
             refused: false,
             clears,
-            dirty: Vec::new(),
-            dirty_bytes: 0,
+            uncleared: Vec::new(),
+            uncleared_bytes: 0,
             wanted: false,
         }
     }
@@ -263,8 +263,8 @@ impl<H: Clone> Table<H> {
             self.resting.pop_front();
             self.resting_bytes = self.resting_bytes.saturating_sub(cut.len);
             if self.clears {
-                self.dirty_bytes += cut.len;
-                self.dirty.push(cut);
+                self.uncleared_bytes += cut.len;
+                self.uncleared.push(cut);
             } else if let Some(kept) = self.heaps.get_mut(cut.heap).and_then(Option::as_mut) {
                 kept.free.give(cut.start, cut.len);
             }
@@ -362,22 +362,22 @@ impl<H: Clone> Table<H> {
     /// done with by `finished`, each with its heap, taken out to be cleared
     /// with no lock held, and the empty heaps past one taken out to be let
     /// go; a piece whose heap is gone is dropped.
-    fn take_dirty(&mut self, finished: u64) -> (Vec<(Cut, H)>, Vec<H>) {
+    fn take_uncleared(&mut self, finished: u64) -> (Vec<(Cut, H)>, Vec<H>) {
         let gone = self.rest(finished);
-        let dirty = std::mem::take(&mut self.dirty)
+        let waiting = std::mem::take(&mut self.uncleared)
             .into_iter()
             .filter_map(|cut| {
                 let heap = self.heaps.get(cut.heap)?.as_ref()?.heap.clone();
                 Some((cut, heap))
             })
             .collect();
-        (dirty, gone)
+        (waiting, gone)
     }
 
     /// Takes back `cuts`, cleared, free from now on.
     fn cleared(&mut self, cuts: &[Cut]) {
         for cut in cuts {
-            self.dirty_bytes = self.dirty_bytes.saturating_sub(cut.len);
+            self.uncleared_bytes = self.uncleared_bytes.saturating_sub(cut.len);
             if let Some(kept) = self.heaps.get_mut(cut.heap).and_then(Option::as_mut) {
                 kept.free.give(cut.start, cut.len);
             }
@@ -392,7 +392,7 @@ impl<H: Clone> Table<H> {
             held: self.held,
             resting: self.resting_bytes,
             free: live.map(|kept| kept.free.bytes()).sum(),
-            dirty: self.dirty_bytes,
+            uncleared: self.uncleared_bytes,
         }
     }
 
@@ -685,13 +685,13 @@ pub fn keep_room(host: &Host, place: Place, named: bool) -> bool {
 /// its heap, taken out of their table for the keeper to clear with no lock
 /// held, the pieces the card is done with joined first; the empty heaps
 /// past one let go meanwhile.
-pub fn dirty(host: &Host, place: Place) -> Vec<(Cut, ID3D12Heap)> {
+pub fn uncleared(host: &Host, place: Place) -> Vec<(Cut, ID3D12Heap)> {
     if !the_host(host) {
         return Vec::new();
     }
-    let (dirty, gone) = lock_in(place, true).take_dirty(host.finished());
+    let (waiting, gone) = lock_in(place, true).take_uncleared(host.finished());
     let_go(gone);
-    dirty
+    waiting
 }
 
 /// Takes back the named pieces `cuts` of `place`, cleared, free to be cut
@@ -702,8 +702,8 @@ pub fn cleared(place: Place, cuts: &[Cut]) {
 
 /// Puts the named pieces `cuts` of `place`, taken out to be cleared and
 /// not cleared yet, back among those waiting, for the keeper's next pass.
-pub fn put_dirty(place: Place, cuts: Vec<Cut>) {
-    lock_in(place, true).dirty.extend(cuts);
+pub fn put_uncleared(place: Place, cuts: Vec<Cut>) {
+    lock_in(place, true).uncleared.extend(cuts);
 }
 
 /// Lets go of the heaps `gone`, empty and out of their tables, on the
@@ -830,7 +830,7 @@ fn speak(_frames: u64, long: bool) {
                     figures.resting >> 20,
                     figures.free >> 20,
                     if named {
-                        format!(" dirty_mib {}", figures.dirty >> 20)
+                        format!(" uncleared_mib {}", figures.uncleared >> 20)
                     } else {
                         String::new()
                     }

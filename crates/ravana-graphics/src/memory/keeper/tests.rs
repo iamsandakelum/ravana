@@ -83,7 +83,7 @@ fn bytes_of(host: &Host, buffer: &Buffer, back: &Buffer) -> Vec<u8> {
 /// Fills `buffer` with a pattern: written where the processor reaches it
 /// and its kind takes writes, else copied on `host` from `source`, an
 /// upload buffer holding it.
-fn dirty(host: &Host, kind: Kind, buffer: &Buffer, source: &Buffer) {
+fn fill(host: &Host, kind: Kind, buffer: &Buffer, source: &Buffer) {
     if matches!(kind, Kind::Upload | Kind::Shared) {
         write(buffer, &pattern(BYTES));
     } else {
@@ -125,7 +125,7 @@ fn named_buffers_come_cleared(host: &Host) {
             bytes.iter().all(|&byte| byte == 0),
             "{kind:?} not zero when first cut"
         );
-        dirty(host, kind, buffer, &source);
+        fill(host, kind, buffer, &source);
         assert_eq!(bytes_of(host, buffer, &back), pattern(BYTES), "{kind:?}");
     }
     drop(first);

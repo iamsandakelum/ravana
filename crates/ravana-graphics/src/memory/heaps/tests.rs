@@ -47,16 +47,16 @@ fn named_pieces_wait_to_be_cleared() {
     let (cut, _) = table.cut(Place::Card, HEAP).unwrap();
     table.give(cut, 3);
     assert_eq!(table.rest(2), Vec::<u32>::new());
-    assert_eq!(table.figures().dirty, 0);
+    assert_eq!(table.figures().uncleared, 0);
     assert_eq!(table.rest(3), Vec::<u32>::new());
-    assert_eq!((table.figures().dirty, table.figures().free), (HEAP, 0));
+    assert_eq!((table.figures().uncleared, table.figures().free), (HEAP, 0));
     assert_eq!(table.cut(Place::Card, STEP), None);
-    let (dirty, gone) = table.take_dirty(3);
+    let (waiting, gone) = table.take_uncleared(3);
     assert_eq!(gone, Vec::<u32>::new());
-    assert_eq!(dirty, vec![(cut, 1)]);
-    assert_eq!(table.figures().dirty, HEAP);
+    assert_eq!(waiting, vec![(cut, 1)]);
+    assert_eq!(table.figures().uncleared, HEAP);
     table.cleared(&[cut]);
-    assert_eq!((table.figures().dirty, table.figures().free), (0, HEAP));
+    assert_eq!((table.figures().uncleared, table.figures().free), (0, HEAP));
     let (again, heap) = table.cut(Place::Card, STEP).unwrap();
     assert_eq!((again.start(), heap), (0, 1));
 }
