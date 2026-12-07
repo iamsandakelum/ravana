@@ -40,7 +40,7 @@ pub(super) struct Source {
     /// Its stage on the warm's panel, and its row's label.
     pub(super) stage: Spec,
     /// Whether a warm before play builds only those of its pipelines
-    /// earlier play asked for.
+    /// play asks for first.
     pub(super) asked_before_play: bool,
 }
 
@@ -60,7 +60,8 @@ pub(super) const COMPUTE: Source = Source {
 };
 
 /// The book of the graphics pipelines of the game's pipeline pack, whose
-/// many are built before play only where earlier play asked for them.
+/// many are built before play only where play asks for them first: what
+/// earlier play asked for, and what a new game's first minutes ask for.
 pub(super) const PACK: Source = Source {
     folder: "pack",
     request: "pack",
@@ -145,7 +146,7 @@ impl Plan {
         let fingerprint = super::fingerprint(
             game,
             translator,
-            &super::samplers_source(&format!("shipped {from}"), pipelines, ordered),
+            &super::samplers_source(&format!("shipped {from}"), ordered),
             card,
         );
         let (marks, (done, bad)) = super::marks_of(&folder, &fingerprint, again);

@@ -196,6 +196,14 @@ impl Stage {
         self.total.fetch_add(more, Ordering::Relaxed);
     }
 
+    /// How much is done and how much there is to do, now.
+    pub fn amounts(&self) -> (u64, u64) {
+        (
+            self.done.load(Ordering::Relaxed),
+            self.total.load(Ordering::Relaxed),
+        )
+    }
+
     /// Records `count` more done.
     pub fn advance(&self, count: u64) {
         let before = self.done.fetch_add(count, Ordering::Relaxed);

@@ -405,12 +405,13 @@ shows how far it is:
 
 First every shader the game ships is translated on every core, about a minute
 on this laptop, and again only when a new Ravana translates them differently.
-Then the pipelines earlier play asked for are built from the book of pipelines
-the runtime keeps, the ones the driver was slowest with first. A first warm
-takes several minutes; after that, pipelines the driver already holds come back
-in seconds. The game builds the rest it draws with while it plays; the very
-first run has none yet and builds what it draws as it goes, holding a frame
-back for any one pipeline at most once. If you close it, it picks up where it
+Then the pipelines play asks for first are built, the ones the driver was
+slowest with first: every compute pipeline the game ships, the graphics
+pipelines a new game's first minutes ask for, and those earlier play asked
+for, each pipeline once, in one count. A first warm takes several minutes;
+after that, pipelines the driver already holds come back in seconds. The game
+builds the rest it draws with while it plays, holding a frame back for any one
+pipeline at most once. If you close it, it picks up where it
 stopped. Then the game starts, and the window becomes its panel:
 
 ```text
@@ -876,7 +877,7 @@ setting in `ravana.toml` that does the same thing.
 | `RAVANA_WARM_KEEP` | `0` | on | The warm's last stage puts every pipeline it built and the pipeline library does not hold yet into the library, one process making them again from the driver's cache and saving the library once, so a start loads them from there. `0` leaves the library to the pipelines play makes |
 | `RAVANA_WARM_DURING_PLAY` | `1` | off | While the game plays, what the warm before play left of the pipelines the game ships is built in the background, in play's order: two processes at a time, below every other program, on the efficiency cores at their lowest clocks, a few pipelines each, none started while the game's frames fall behind, all ended as the game ends. Off, they are left to the next warm |
 | `RAVANA_WARM_QUIET` | `1` | set by the warm while the game plays | A warm process runs on the efficiency cores at their lowest clocks, so it never takes a core from the game |
-| `RAVANA_WARM_SHIPPED` | `0` | on | `ravana warm` and the warm before play also build the pipelines the game ships, with no earlier run, from books written once for each build of the game: every compute pipeline of its shader archive and executable, and the graphics pipelines of its pipeline pack, of which the warm before play builds only those earlier play asked for, so a start never waits for them all. Shown as the warm's compute and graphics stages |
+| `RAVANA_WARM_SHIPPED` | `0` | on | `ravana warm` and the warm before play also build the pipelines the game ships, with no earlier run, from books written once for each build of the game: every compute pipeline of its shader archive and executable, and the graphics pipelines of its pipeline pack, of which the warm before play builds only those play asks for first: earlier play's, and on every PC those a new game's first minutes ask for, so a first start builds before play what its play asks for, and never waits for them all. A pipeline two books hold is built once. Before play every book's pipelines are counted together, in one count on the run's panel |
 | `RAVANA_RECORD_BOOK` | `1` | off | The game records the book of pipelines and closes itself, once the book has taken nothing new for 20 s after the first frame or after 4 minutes. `ravana warm` sets it when the book is empty, so a warm on a cleared cache needs no play first |
 | `RAVANA_D3D12_BACKGROUND` | `0` | the driver's choice | `0` turns off the driver's background shader compiling, to measure frame times without it |
 | `RAVANA_ROOT_SRV_DIRECT` | any value | off | Binds the game's root shader-resource and unordered-access views as root views instead of tables of one view; reads past a buffer's end then no longer give zeros, and a draw or dispatch whose view has no copy is dropped. For diagnosis |

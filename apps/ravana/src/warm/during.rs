@@ -10,7 +10,7 @@
 //! play did not write waits for the next one.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -178,12 +178,7 @@ fn during(ready: &Ready, quiet: &Quiet) -> Result<()> {
     if quiet.stopped() {
         return Ok(());
     }
-    let fingerprint = fingerprint(
-        game,
-        translator,
-        &book_source(&folder, SAMPLER_ORDER.on()),
-        card,
-    );
+    let fingerprint = fingerprint(game, translator, &book_source(SAMPLER_ORDER.on()), card);
     let (marks, (done, bad)) = marks_of(&folder, &fingerprint, false);
     let specs: Vec<Spec> = shipped.iter().map(|plan| plan.source.stage).collect();
     let (progress, _watch) = Progress::silent(WORDS, "", Vec::new(), &stages(&specs, false), 2);
@@ -205,6 +200,8 @@ fn during(ready: &Ready, quiet: &Quiet) -> Result<()> {
         structures: structures_kept(config.graphics.ray_tracing, |name| std::env::var(name).ok()),
         places,
         quiet: Some(quiet.clone()),
+        together: false,
+        set_aside: AtomicU64::new(0),
     };
     for (place, plan) in (1..).zip(&work.shipped) {
         if quiet.stopped() {
