@@ -165,7 +165,7 @@ fn sum(makers: &[(&'static str, u64)]) -> u64 {
 }
 
 /// `makers` as the line tells them: each name and its mebibytes, the first
-/// [`MOST_NAMED`] alone and the rest summed as others.
+/// `MOST_NAMED` alone and the rest summed as others.
 pub fn told(makers: &[(&'static str, u64)]) -> String {
     let mut parts: Vec<String> = makers
         .iter()
