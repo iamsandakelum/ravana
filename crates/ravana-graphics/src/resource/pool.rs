@@ -1040,8 +1040,10 @@ fn properties(in_pc: bool) -> D3D12_HEAP_PROPERTIES {
 }
 
 /// A block of `size` bytes on `host`, in the PC's memory when `in_pc`, for
-/// textures only, made resident with the card's mappings waited for; none,
-/// warned of at powers of two, when the host refuses it.
+/// textures only, made resident with the card's mappings waited for, one of
+/// the card's given the low residency priority, as textures are what the
+/// card best reads from the PC's memory when the system must move some
+/// there; none, warned of at powers of two, when the host refuses it.
 fn make_block(host: &Host, size: u64, in_pc: bool) -> Option<ID3D12Heap> {
     let device = host.device();
     let description = D3D12_HEAP_DESC {
@@ -1055,6 +1057,9 @@ fn make_block(host: &Host, size: u64, in_pc: bool) -> Option<ID3D12Heap> {
     let heap = created.ok().and(heap);
     let ready = heap.as_ref().is_some_and(|heap| {
         heap.cast::<ID3D12Pageable>().is_ok_and(|pageable| {
+            if !in_pc {
+                residency::prioritise(device, &pageable, residency::Priority::Low);
+            }
             residency::make_resident(device, &pageable, residency::Maker::Block).is_ok()
         }) && host.mapped().wait(device).is_ok()
     });

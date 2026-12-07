@@ -12,7 +12,8 @@
 //! textures are cut from with what their pieces hold, the room lying free
 //! and resting in them, the blocks leaving the card and the textures moved
 //! out of them, the levels streamed textures are asked below the game's
-//! choice, the card's use by maker, the largest first, with what none
+//! choice, the objects given residency priorities and the budget changes
+//! Windows told, the card's use by maker, the largest first, with what none
 //! names, the driver's own, the libraries' and the swap chain's, and
 //! Ravana's own memory in the PC's by maker with what of that group none of
 //! it names: a second at a time, so a burst of streaming and what is given
@@ -90,6 +91,9 @@ pub struct Look {
     pub blocks: Blocks,
     /// The levels below the game's choice streamed textures are asked for.
     pub below: u32,
+    /// The objects given the low and the high residency priority, and the
+    /// budget changes Windows told, since the start.
+    pub residency: (u64, u64, u64),
 }
 
 impl Look {
@@ -266,6 +270,10 @@ pub fn look(host: &Host) -> Look {
         },
         blocks: cut_from,
         below: crate::resource::detail::below(),
+        residency: {
+            let (low, high) = crate::residency::prioritised();
+            (low, high, crate::video::budget_changes())
+        },
     }
 }
 
@@ -274,9 +282,10 @@ pub fn look(host: &Host) -> Look {
 /// spill in all and by priority, the blocks textures are cut from with what
 /// their pieces hold, the room lying free and resting in them, the blocks
 /// leaving now, those that left and stayed and the textures moved since
-/// the start, the levels below the game's choice, Ravana's own memory in
-/// the PC group and what none of it names there, and both memories by
-/// maker.
+/// the start, the levels below the game's choice, the objects given the
+/// low and the high residency priority and the budget changes Windows told,
+/// Ravana's own memory in the PC group and what none of it names there,
+/// and both memories by maker.
 pub fn tell(look: &Look, target: u64) {
     let mib = |bytes: u64| bytes >> 20;
     let (card_budget, card_used) = look.card;
@@ -286,7 +295,7 @@ pub fn tell(look: &Look, target: u64) {
         .spilled_bytes()
         .map_or_else(|| String::from("unknown"), |bytes| mib(bytes).to_string());
     let blocks = &look.blocks;
-    tracing::info!(target: "d3d12", card_budget_mib = mib(card_budget), card_used_mib = mib(card_used), target_mib = mib(target), over_target_mib = mib(over), under_target_mib = mib(under), pc_budget_mib = mib(look.pc.0), pc_used_mib = mib(look.pc.1), spilled_mib = %spilled, spilled_by_priority = %told_spill(look.spilled), blocks = blocks.count, blocks_mib = mib(blocks.bytes), held_mib = mib(blocks.held), free_mib = mib(blocks.free), resting_mib = mib(blocks.resting), leaving = blocks.leaving, left = blocks.left.0, stayed = blocks.left.1, moved = blocks.moved.0, moved_mib = mib(blocks.moved.1), below = look.below, pc_own_mib = mib(look.parts.pc_own), pc_unnamed_mib = mib(look.parts.pc_unnamed), card = %told(&look.on_card), pc = %told(&look.in_pc), "the card's memory: what fills it and whether it spills");
+    tracing::info!(target: "d3d12", card_budget_mib = mib(card_budget), card_used_mib = mib(card_used), target_mib = mib(target), over_target_mib = mib(over), under_target_mib = mib(under), pc_budget_mib = mib(look.pc.0), pc_used_mib = mib(look.pc.1), spilled_mib = %spilled, spilled_by_priority = %told_spill(look.spilled), blocks = blocks.count, blocks_mib = mib(blocks.bytes), held_mib = mib(blocks.held), free_mib = mib(blocks.free), resting_mib = mib(blocks.resting), leaving = blocks.leaving, left = blocks.left.0, stayed = blocks.left.1, moved = blocks.moved.0, moved_mib = mib(blocks.moved.1), below = look.below, low_priority = look.residency.0, high_priority = look.residency.1, budget_changes = look.residency.2, pc_own_mib = mib(look.parts.pc_own), pc_unnamed_mib = mib(look.parts.pc_unnamed), card = %told(&look.on_card), pc = %told(&look.in_pc), "the card's memory: what fills it and whether it spills");
 }
 
 #[cfg(test)]

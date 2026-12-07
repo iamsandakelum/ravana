@@ -1284,3 +1284,49 @@ fn fetches_go_on_a_copy_queue_while_flying() {
     assert_eq!((title[place - 1], title[place + 16]), (0x5A, 0x5A));
     crate::memory::table::unregister(start, object);
 }
+
+/// On the card, memory given a residency priority takes it: a block of
+/// texture copies given the low one and a target given the high one are
+/// each counted, and the device's own value for each is the system's low
+/// and high, the normal priority left to memory given none.
+#[test]
+fn memory_takes_its_residency_priority() {
+    use crate::memory::factory::{Kind, make};
+    use crate::residency::{Priority, prioritise, prioritised};
+    use windows::Win32::Graphics::Direct3D12::ID3D12Pageable;
+    let _turn = CARD.lock().unwrap_or_else(PoisonError::into_inner);
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let low = make(host, Kind::Unordered, 1 << 16).unwrap();
+    let high = make(host, Kind::Unordered, 1 << 16).unwrap();
+    let before = prioritised();
+    for (buffer, priority) in [(&low, Priority::Low), (&high, Priority::High)] {
+        let pageable: ID3D12Pageable = buffer.resource.cast().unwrap();
+        prioritise(host.device(), &pageable, priority);
+    }
+    let after = prioritised();
+    assert_eq!((after.0 - before.0, after.1 - before.1), (1, 1));
+}
+
+/// On the card, the event Windows sets when the card's memory budget
+/// changes is registered with the card's adapter, and asking whether it was
+/// set never waits; each change it tells is counted.
+#[test]
+fn budget_changes_are_asked_without_waiting() {
+    let _turn = CARD.lock().unwrap_or_else(PoisonError::into_inner);
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let Some(adapter) = host.adapter() else {
+        return;
+    };
+    let before = video::budget_changes();
+    let started = Instant::now();
+    let told = (0..64).filter(|_| video::budget_changed(adapter)).count();
+    assert!(started.elapsed().as_millis() < 500);
+    assert_eq!(
+        video::budget_changes() - before,
+        u64::try_from(told).unwrap()
+    );
+}

@@ -1681,9 +1681,10 @@ fn through_of(host: &Host, texture: &ID3D12Resource) -> Option<Buffer> {
 
 /// A colour twin, in `format`, of a depth texture of `description`
 /// shaders also write: a texture of its shape with unordered access
-/// alone, made in that state on the card, resident, its mapping waited
-/// for and named; none when the card refuses it, warned of with the
-/// card's error and the run ended for a lost device.
+/// alone, made in that state on the card with the high residency priority,
+/// resident, its mapping waited for and named; none when the card refuses
+/// it, warned of with the card's error and the run ended for a lost
+/// device.
 #[track_caller]
 fn twin_of(host: &Host, description: &ResourceDescription, format: u32) -> Option<Arc<PcTexture>> {
     let shape = D3D12_RESOURCE_DESC {
@@ -1719,6 +1720,7 @@ fn twin_of(host: &Host, description: &ResourceDescription, format: u32) -> Optio
     };
     let resident = made.as_ref().is_some_and(|texture| {
         texture.cast::<ID3D12Pageable>().is_ok_and(|pageable| {
+            residency::prioritise(device, &pageable, residency::Priority::High);
             residency::make_resident(device, &pageable, residency::Maker::Texture).is_ok()
         })
     }) && host.mapped().wait(device).is_ok();
@@ -1804,6 +1806,12 @@ pub fn card_levels(
         in_pc,
         spot,
     } = make_texture(host, description, Start::State(COPY_DEST), [0; 5])?;
+    if spot.is_none()
+        && !in_pc
+        && let Ok(pageable) = texture.cast::<ID3D12Pageable>()
+    {
+        residency::prioritise(host.device(), &pageable, residency::Priority::Low);
+    }
     crate::removal::name(&texture, || {
         format!(
             "streamed levels from level {base}, {}x{}x{} in format {}",
@@ -2049,8 +2057,10 @@ fn heap_for(in_pc: bool) -> D3D12_HEAP_PROPERTIES {
 /// block of the pool, `super::pool`, in the card's free space before the
 /// PC's memory when that is the place; any other, or one no block takes,
 /// committed in the PC's memory when that is the place and the host takes
-/// it there, else in the card's own memory, made resident and mapped
-/// before it is named. None, warned of with the host's error, when the
+/// it there, else in the card's own memory, one the card renders, holds
+/// depth in or writes given the high residency priority, made resident and
+/// mapped before it is named. With [`in_holes`], only in free space of the
+/// card's blocks that stay. None, warned of with the host's error, when the
 /// host refuses, and the run ended when it refused for a lost device.
 #[track_caller]
 fn make_texture(
@@ -2140,6 +2150,9 @@ fn make_texture(
         bytes,
     );
     let resident = texture.cast::<ID3D12Pageable>().is_ok_and(|pageable| {
+        if !in_pc && flags & (RENDER_TARGET | DEPTH_STENCIL | UNORDERED) != 0 {
+            residency::prioritise(device, &pageable, residency::Priority::High);
+        }
         residency::make_resident(device, &pageable, residency::Maker::Texture).is_ok()
     });
     if !resident || host.mapped().wait(device).is_err() {

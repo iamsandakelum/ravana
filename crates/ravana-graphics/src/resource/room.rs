@@ -933,11 +933,13 @@ fn tell_spill(host: &Host) {
 /// heaps buffers are cut from take back the pieces the card is done with
 /// and let go of empty heaps past one. A line told when any went, what
 /// fills the card's memory and whether it spills every sweep, and where
-/// memory goes every five seconds.
+/// memory goes every five seconds. Windows telling that the card's budget
+/// changed brings the sweep forward to the next submission.
 pub fn sweep(host: &Host) {
     let now = now_ms();
     let last = LAST.load(Ordering::Relaxed);
-    if now < last + EVERY_MS
+    let changed = host.adapter().is_some_and(crate::video::budget_changed);
+    if (now < last + EVERY_MS && !changed)
         || LAST
             .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
             .is_err()
