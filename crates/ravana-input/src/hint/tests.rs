@@ -3,12 +3,12 @@
 //! a prompt the game draws on another button than its action's shows the
 //! button's key instead.
 
-use super::{INPUTS, Input, choices, keycap, named, position};
+use super::{INPUTS, Input, choices, drawn, keycap, named, position};
 use crate::action::{Control, Kind};
 use crate::bindings::Table;
 use crate::key::Key;
 use crate::layer::{Layer, Stack};
-use crate::layout::Layout;
+use crate::layout::{Family, Layout};
 use crate::settings::{Controls, parse};
 
 /// The key named `name`.
@@ -16,10 +16,13 @@ fn key(name: &str) -> Key {
     Key::named(name).unwrap()
 }
 
-/// The table `text`'s `[controls]` builds.
+/// The table `text`'s `[controls]` builds under the standard layout, on
+/// foot and in vehicles, which these tests read buttons against.
 fn built(text: &str) -> Table {
-    let (controls, problems) = parse(text);
+    let (mut controls, problems) = parse(text);
     assert_eq!(problems, Vec::new());
+    controls.settings.layout = Layout::Standard;
+    controls.settings.vehicle_layout = Layout::Standard;
     Table::build(&controls).unwrap()
 }
 
@@ -319,6 +322,7 @@ fn seats_like_on_foot() {
 fn layouts_pick_the_action() {
     let mut controls = Controls::default();
     controls.settings.layout = Layout::Experimental;
+    controls.settings.vehicle_layout = Layout::Experimental;
     let experimental = Table::build(&controls).unwrap();
     assert_eq!(
         shown(
@@ -361,14 +365,13 @@ fn inputs_are_sound() {
             "{}",
             input.name
         );
-        let found = [Layout::Standard, Layout::Experimental]
-            .iter()
-            .any(|layout| {
-                let mut controls = Controls::default();
-                controls.settings.layout = *layout;
-                let table = Table::build(&controls).unwrap();
-                !choices(&table, input, input.places[0].0).is_empty()
-            });
+        let found = Layout::ALL.iter().any(|layout| {
+            let mut controls = Controls::default();
+            controls.settings.layout = *layout;
+            controls.settings.vehicle_layout = *layout;
+            let table = Table::build(&controls).unwrap();
+            !choices(&table, input, input.places[0].0).is_empty()
+        });
         assert!(found, "{} stands for no action", input.name);
     }
     assert_eq!(
@@ -376,4 +379,54 @@ fn inputs_are_sound() {
         Some("INPUT_ENTER")
     );
     assert_eq!(named(0), None);
+}
+
+/// The button the game draws an input on tells its layout: sprint on A is
+/// the standard layout's, on the left stick the game's own, on the right
+/// stick the left-handed one's; jump on A fits the game's own and the
+/// left-handed one; duck on the left stick is the standard layout's, and
+/// in vehicles the headlights on X too. Getting in on Y fits every layout,
+/// an input of both halves tells nothing, and a button no layout gives the
+/// input fits none.
+#[test]
+fn prompts_tell_the_layout() {
+    let hash = ravana_title::sites::name_hash;
+    let bits = |layouts: &[Layout]| layouts.iter().fold(0, |bits, layout| bits | layout.bit());
+    let on_foot = |layouts: &[Layout]| Some((Family::OnFoot, bits(layouts)));
+    let vehicle = |layouts: &[Layout]| Some((Family::Vehicle, bits(layouts)));
+    assert_eq!(
+        drawn(hash("INPUT_SPRINT"), Control::A),
+        on_foot(&[Layout::Standard])
+    );
+    assert_eq!(
+        drawn(hash("INPUT_SPRINT"), Control::LeftStickPress),
+        on_foot(&[Layout::Experimental])
+    );
+    assert_eq!(
+        drawn(hash("INPUT_SPRINT"), Control::RightStickPress),
+        on_foot(&[Layout::LeftHanded])
+    );
+    assert_eq!(
+        drawn(hash("INPUT_JUMP"), Control::A),
+        on_foot(&[Layout::Experimental, Layout::LeftHanded])
+    );
+    assert_eq!(
+        drawn(hash("INPUT_DUCK"), Control::LeftStickPress),
+        on_foot(&[Layout::Standard])
+    );
+    assert_eq!(
+        drawn(hash("INPUT_VEH_HEADLIGHT"), Control::X),
+        vehicle(&[Layout::Standard])
+    );
+    assert_eq!(
+        drawn(hash("INPUT_VEH_HEADLIGHT"), Control::B),
+        vehicle(&[Layout::Experimental, Layout::LeftHanded])
+    );
+    assert_eq!(
+        drawn(hash("INPUT_CONTEXT_Y"), Control::Y),
+        on_foot(&Layout::ALL)
+    );
+    assert_eq!(drawn(hash("INPUT_ENTER"), Control::Y), None);
+    assert_eq!(drawn(hash("INPUT_SPRINT"), Control::Menu), on_foot(&[]));
+    assert_eq!(drawn(0, Control::A), None);
 }

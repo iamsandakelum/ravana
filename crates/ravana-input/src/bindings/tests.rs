@@ -4,10 +4,11 @@
 use std::fmt::Write as _;
 
 use super::{Output, Table, current, publish};
-use crate::action::{self, ALL_CONTROLS, Control, Kind, Stick};
+use crate::action::{self, ALL_CONTROLS, Control, Kind, Stick, Target};
+use crate::defaults;
 use crate::key::Key;
 use crate::layer::{BASES, Layer, Stack, ViewButton};
-use crate::layout::{self, Layout, Place};
+use crate::layout::{self, Layout, Place, Situation};
 use crate::settings::{Controls, parse};
 
 /// The key named `name`.
@@ -15,10 +16,13 @@ fn key(name: &str) -> Key {
     Key::named(name).unwrap()
 }
 
-/// The table `text`'s `[controls]` builds.
+/// The table `text`'s `[controls]` builds under the standard layout, on
+/// foot and in vehicles, which these tests read buttons against.
 fn built(text: &str) -> Table {
-    let (controls, problems) = parse(text);
+    let (mut controls, problems) = parse(text);
     assert_eq!(problems, Vec::new());
+    controls.settings.layout = Layout::Standard;
+    controls.settings.vehicle_layout = Layout::Standard;
     Table::build(&controls).unwrap()
 }
 
@@ -58,15 +62,16 @@ fn assert_sound(table: &Table) {
 }
 
 /// The defaults build under every layout and View setting and keep I1;
-/// under the standard layout they keep I2: every press the game's layout
-/// gives a meaning in each base layer has a key, each stick every way,
-/// and in menus every control has one.
+/// under every layout they keep I2: every press the game's layout gives a
+/// meaning in each base layer has a key, each stick every way, and in
+/// menus every control has one.
 #[test]
 fn defaults_are_sound_and_complete() {
-    for layout in [Layout::Standard, Layout::Experimental, Layout::LeftHanded] {
+    for layout in Layout::ALL {
         for view in [ViewButton::Camera, ViewButton::Map] {
             let mut controls = Controls::default();
             controls.settings.layout = layout;
+            controls.settings.vehicle_layout = layout;
             controls.settings.view_button = view;
             let table = Table::build(&controls).unwrap();
             assert_sound(&table);
@@ -80,13 +85,21 @@ fn defaults_are_sound_and_complete() {
             }
         }
     }
-    let table = Table::build(&Controls::default()).unwrap();
+    for layout in Layout::ALL {
+        complete_under(layout);
+    }
+}
+
+/// Under `layout` every press the game's layout gives a meaning in each
+/// base layer has a key, and each stick every way.
+fn complete_under(layout: Layout) {
+    let table = laid_out(layout);
     for base in BASES {
         let Some(situation) = base.situation() else {
             continue;
         };
         let stack = Stack::Base(base, None);
-        for cell in layout::cells(Layout::Standard, situation) {
+        for cell in layout::cells(layout, situation) {
             let needs: Vec<(Control, Kind)> = if let Some(control) = cell.place.control() {
                 [(cell.tap, Kind::Tap), (cell.hold, Kind::Hold)]
                     .into_iter()
@@ -107,7 +120,7 @@ fn defaults_are_sound_and_complete() {
             for (control, kind) in needs {
                 assert!(
                     table.keycaps(stack, control, kind).first().is_some(),
-                    "{base:?} {control:?} {kind:?} has no key"
+                    "{layout:?} {base:?} {control:?} {kind:?} has no key"
                 );
             }
         }
@@ -453,4 +466,115 @@ fn publishes() {
     let second = publish(built("[controls.menu]\naccept = [\"Enter\", \"K\"]\n"));
     assert!(second > first);
     assert!(current().generation() >= second);
+}
+
+/// The table of the defaults with `layout` on foot and in vehicles.
+fn laid_out(layout: Layout) -> Table {
+    let mut controls = Controls::default();
+    controls.settings.layout = layout;
+    controls.settings.vehicle_layout = layout;
+    Table::build(&controls).unwrap()
+}
+
+/// In every layout the game offers, the series' PC keys press the buttons
+/// the layout gives their actions: on foot `LShift` sprints, Space jumps,
+/// `LCtrl` ducks and F gets into a vehicle; at the wheel F gets out, Space
+/// pulls the handbrake, W accelerates and E sounds the horn.
+#[test]
+fn keys_follow_every_layout() {
+    for layout in Layout::ALL {
+        let table = laid_out(layout);
+        let place = |situation, game: &str| {
+            layout::cells(layout, situation)
+                .iter()
+                .find(|cell| cell.tap == Some(game) || cell.hold == Some(game))
+                .and_then(|cell| cell.place.control())
+        };
+        for (layer, situation, name, game) in [
+            (Layer::OnFoot, Situation::OnFoot, "LShift", "SPRINT"),
+            (Layer::OnFoot, Situation::OnFoot, "Space", "JUMP"),
+            (Layer::OnFoot, Situation::OnFoot, "LCtrl", "DUCK"),
+            (Layer::OnFoot, Situation::OnFoot, "F", "ENTER_INTERACT"),
+            (Layer::Driving, Situation::Vehicle, "F", "VEHICLE_EXIT"),
+            (
+                Layer::Driving,
+                Situation::Vehicle,
+                "Space",
+                "VEHICLE_HANDBRAKE",
+            ),
+            (
+                Layer::Driving,
+                Situation::Vehicle,
+                "W",
+                "VEHICLE_ACCELERATE",
+            ),
+            (Layer::Driving, Situation::Vehicle, "E", "VEHICLE_HORN"),
+        ] {
+            let wanted = place(situation, game);
+            assert!(wanted.is_some(), "{layout:?} has no {game}");
+            assert_eq!(
+                table.output(layer, key(name)).and_then(Output::control),
+                wanted,
+                "{layout:?}: {name} should press {game}"
+            );
+        }
+    }
+}
+
+/// In every layout, each key the defaults give an action of a situation of
+/// the world presses the button that action is on there: no default key
+/// lands on another action's button in any layout.
+#[test]
+fn default_keys_land_on_their_actions() {
+    for layout in Layout::ALL {
+        let table = laid_out(layout);
+        for layer in BASES {
+            let actions = table.actions(layer);
+            for (name, keys) in defaults::of(layer) {
+                let Some(action) = actions.iter().find(|action| action.name == *name) else {
+                    continue;
+                };
+                let wanted = match action.target {
+                    Target::Press(control, _) | Target::Axis(control) => control,
+                    Target::Walk | Target::Nothing => continue,
+                };
+                for key_name in *keys {
+                    assert_eq!(
+                        table.output(layer, key(key_name)).and_then(Output::control),
+                        Some(wanted),
+                        "{layout:?} {layer:?}: {key_name} for {name}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// The layouts on foot and in vehicles are each their own: a table of the
+/// standard layout on foot and the game's own in vehicles sprints with
+/// `LShift` on A and gets out of a car with F on Y, the headlights on B.
+#[test]
+fn halves_take_their_own_layouts() {
+    let mut controls = Controls::default();
+    controls.settings.layout = Layout::Standard;
+    controls.settings.vehicle_layout = Layout::Experimental;
+    let table = Table::build(&controls).unwrap();
+    assert_eq!(
+        table
+            .output(Layer::OnFoot, key("LShift"))
+            .and_then(Output::control),
+        Some(Control::A)
+    );
+    assert_eq!(
+        table
+            .output(Layer::Driving, key("H"))
+            .and_then(Output::control),
+        Some(Control::B)
+    );
+    assert_eq!(
+        table
+            .output(Layer::Driving, key("F"))
+            .and_then(Output::control),
+        Some(Control::Y)
+    );
 }

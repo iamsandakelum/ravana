@@ -14,6 +14,7 @@ pub mod capture;
 pub mod context;
 pub mod defaults;
 pub mod device;
+mod follow;
 pub mod game;
 mod gameinput;
 pub mod hint;
@@ -38,6 +39,7 @@ use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::SystemTime;
 
 pub use capture::release as release_cursor;
+pub use follow::drawn;
 pub use menu::on_menu;
 pub use pad::Pad;
 pub use panels::on_panel_key;
@@ -165,8 +167,9 @@ pub(crate) fn game_view() -> Option<&'static Live> {
     GAME.get()
 }
 
-/// Applies the controls file if it changed since last applied, or
-/// `first`; a file with mistakes leaves the keys as they were.
+/// Applies the controls file, with the layouts the game was seen in put
+/// in, if it changed since last applied, or `first`; a file with mistakes
+/// leaves the keys as they were.
 pub(crate) fn reload(first: bool) {
     let path = {
         let mut watched = WATCHED.lock().unwrap_or_else(PoisonError::into_inner);
@@ -192,10 +195,14 @@ pub(crate) fn reload(first: bool) {
             return;
         }
     };
-    match controls(&text) {
-        Ok(table) => {
-            let changes = table.changes();
-            let generation = bindings::publish(table);
+    let (parsed, problems) = settings::parse(&text);
+    let applied = if problems.is_empty() {
+        follow::apply(parsed)
+    } else {
+        Err(problems)
+    };
+    match applied {
+        Ok((generation, changes)) => {
             tracing::info!(target: "input", changes, generation, "controls: the defaults with the file's changes");
         }
         Err(problems) => {

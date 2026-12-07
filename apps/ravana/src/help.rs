@@ -349,7 +349,10 @@ pub(crate) mod tests {
             }
         }
         let lines = sheet(&line, None).lines();
-        assert_eq!(lines[0], "RAVANA 0.1.0-beta1 · help · ravana [options] [command]");
+        assert_eq!(
+            lines[0],
+            "RAVANA 0.1.0-beta1 · help · ravana [options] [command]"
+        );
         assert_eq!(
             lines[2],
             "» run         starts the game with Ravana underneath, building first the pipelines \

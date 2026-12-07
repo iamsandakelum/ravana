@@ -1441,7 +1441,7 @@ stay its own.
 prompts = "auto"          # whose buttons prompts show: auto, keyboard or controller
 menu_cursor = "hidden"    # or "free" to let the pointer go in menus
 view_button = "camera"    # what the game's View button does in its own settings: camera or map
-layout = "standard"       # the game's controller layout: standard, experimental or experimental-left
+layout = "experimental"   # the controller layout to start with: experimental (the game's own), standard or experimental-left
 aim = "hold"              # or "toggle"
 hold_time = 0.5           # seconds a long press holds its button at least, 0.25 to 2
 
@@ -1463,9 +1463,15 @@ cover = ["T"]
 handbrake = ["Space"]
 ```
 
-`layout` and `view_button` tell Ravana what you chose in the game's own
-settings menu. When you change either there, change it here too, or keys press
-the wrong buttons.
+`view_button` tells Ravana what you chose for the View button in the game's
+own settings menu: when you change it there, change it here too. The
+controller layout needs nothing set. Ravana starts with `layout`, the game's
+own unless you name another, and then follows the layout the game is in, on
+foot and in vehicles apart, from the buttons the game's own prompts name: a
+layout chosen in the game's menu reaches the keys as soon as the game draws a
+prompt that tells it, and the log says which layout the keys took. In every
+layout <kbd>Shift</kbd> sprints, <kbd>Space</kbd> jumps, <kbd>Ctrl</kbd>
+ducks and <kbd>F</kbd> gets in and out of vehicles.
 
 The situations are `on_foot`, `aiming`, `passenger`, `driving`, `bicycle`,
 `aircraft`, `swimming`, `parachute`, `melee`, `unknown`, `wheel`, `phone`,

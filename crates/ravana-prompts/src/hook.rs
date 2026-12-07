@@ -399,6 +399,7 @@ unsafe extern "system" fn draw_icons(
         for (at, slot) in kept.iter_mut().enumerate().take(count) {
             let icon = unsafe { list.add(at) };
             *slot = unsafe { icon.read() };
+            remap::tell_layout(*slot, input);
             let picture = shown(*slot, input);
             trace::prompt(Path::Text, input, *slot, picture);
             unsafe { icon.write(picture.number) };
@@ -516,6 +517,7 @@ impl Named {
 /// mouse are in use.
 fn widget_icon(icon: u64, input: Option<u32>) -> u64 {
     let low = u32::try_from(icon & 0xFFFF_FFFF).unwrap_or(0).cast_signed();
+    remap::tell_layout(low, input);
     let picture = shown(low, input);
     trace::prompt(Path::Widget, input, low, picture);
     (icon & !0xFFFF_FFFF) | u64::from(picture.number.cast_unsigned())

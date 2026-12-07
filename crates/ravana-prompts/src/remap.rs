@@ -120,6 +120,18 @@ pub(crate) fn keys_of(number: i32) -> Option<String> {
     Some(names.join("+"))
 }
 
+/// Tells input the pad button the game draws a prompt for the game's input
+/// named by the hash `input` on, as its own icon `number`, so the keys
+/// follow the game's controller layout; nothing for a prompt of no input
+/// or an icon of more than one control.
+pub(crate) fn tell_layout(number: i32, input: Option<u32>) {
+    if let Some(hash) = input
+        && let Some(&[control]) = icon::controls(number)
+    {
+        ravana_input::drawn(hash, control);
+    }
+}
+
 /// The picture to draw for the game's icon `number` of a prompt for the
 /// game's input named by the hash `input`, when the game says: its
 /// action's key when the action presses the icon's one button, else the
@@ -245,7 +257,7 @@ mod tests {
             }
         );
         assert_eq!(
-            shown(30, Some(name_hash("INPUT_JUMP"))),
+            shown(30, Some(name_hash("INPUT_SPRINT"))),
             Shown {
                 number: enter,
                 how: How::Button
