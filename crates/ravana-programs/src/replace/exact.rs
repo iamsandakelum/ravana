@@ -4,14 +4,18 @@
 //! they write compared, exactly where the program writes integers and
 //! within the stated units in the last place where it writes floats. The
 //! inputs are the program's own: views at the table slots its code reads,
-//! made so every path the test names is taken. Skipped without
-//! `RAVANA_GAME_DIR` or a card whose waves have 32 lanes. The scalarized
-//! decal resolve, e4a9f58e3acfcf7b, has none: its translation runs on the
-//! last rung of the ladder, which takes every mask per host wave and so
-//! splits a tile's decals between the halves of its console wave, and its
-//! replacement follows the console instead.
+//! made so every path the test names is taken, over enough groups for the
+//! card's time of each to tell. Skipped without `RAVANA_GAME_DIR` or a
+//! card whose waves have 32 lanes. The decal resolves are held where
+//! their translations follow the console: the scalarized one,
+//! e4a9f58e3acfcf7b, whose translation takes every mask per host wave,
+//! over scenes where both halves of a console wave walk the same decals,
+//! as its first lane chooses them; the vectorized one, c4183d3cbee28e8e,
+//! over scenes where every pixel leaves the decal loop in the same round,
+//! as its translation writes nothing for a lane that leaves before the
+//! last where the console writes every lane.
 
-use ravana_d3d::{BufferView, TexelFormat};
+use ravana_d3d::{BufferView, TexelFormat, TextureView};
 
 use super::card::{Inputs, Rule, exactly, raw};
 use super::{NULL_SLOT, TITLE_SLOTS};
@@ -115,4 +119,509 @@ fn ray_tiles_sort_as_translated() {
 #[test]
 fn ray_tiles_sort_past_the_title_slots_as_translated() {
     sorts_as_translated((TITLE_SLOTS - 2) << 5, true);
+}
+
+/// The view-heap slot of each bindless resource the decal scene's records name by word.
+mod word {
+    /// The index buffer of the scene's object, three entries a triangle.
+    pub(super) const INDICES: u32 = 100;
+    /// Its vertex streams: their words, then the positions, coverage and normals.
+    pub(super) const VERTICES: u32 = 101;
+    /// The decals' colour texture.
+    pub(super) const COLOUR: u32 = 102;
+    /// Their normal map.
+    pub(super) const MAP: u32 = 103;
+    /// Their detail texture.
+    pub(super) const DETAIL: u32 = 104;
+    /// Their mask atlas.
+    pub(super) const MASK: u32 = 105;
+    /// Their cover texture.
+    pub(super) const COVER: u32 = 106;
+    /// The vertex streams of the scene's second object: quantised positions, coverage in a byte and
+    /// octahedral normals.
+    pub(super) const PACKED: u32 = 107;
+}
+
+/// The bytes of a decal record, as the program strides them.
+const DECAL_BYTES: usize = 420;
+
+/// The bytes of a view record.
+const VIEW_BYTES: usize = 1472;
+
+/// The bits of a 16-bit float holding `value`, a number a half holds
+/// exactly.
+fn half(value: f32) -> u32 {
+    if value == 0.0 {
+        return 0;
+    }
+    let bits = value.to_bits();
+    let sign = (bits >> 16) & 0x8000;
+    let exponent = ((bits >> 23) & 0xFF) + 15 - 127;
+    let mantissa = (bits >> 13) & 0x3FF;
+    sign | (exponent << 10) | mantissa
+}
+
+/// Two halves in one word: `low` in bits 0 to 15, `high` above.
+fn halves(low: f32, high: f32) -> u32 {
+    half(low) | half(high) << 16
+}
+
+/// Dwords that writes fill at byte offsets.
+struct Words(Vec<u32>);
+
+impl Words {
+    /// `bytes` bytes of zeros.
+    fn new(bytes: usize) -> Self {
+        Self(vec![0; bytes.div_ceil(4)])
+    }
+
+    /// `value` at byte `at`.
+    fn put(&mut self, at: usize, value: u32) -> &mut Self {
+        self.0[at / 4] = value;
+        self
+    }
+
+    /// The floats `values` from byte `at`.
+    fn floats(&mut self, at: usize, values: &[f32]) -> &mut Self {
+        for (index, value) in values.iter().enumerate() {
+            self.put(at + 4 * index, value.to_bits());
+        }
+        self
+    }
+}
+
+/// A run of numbers that looks random, the same every time: a linear
+/// congruential generator's high bits.
+struct Noise(u32);
+
+impl Noise {
+    /// The next byte.
+    fn byte(&mut self) -> u8 {
+        self.0 = self.0.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        self.0.to_le_bytes()[3]
+    }
+
+    /// The next float in [0, 1], a multiple of 1/255.
+    fn unit(&mut self) -> f32 {
+        f32::from(self.byte()) / 255.0
+    }
+}
+
+/// The texels of the levels of a square texture of four 8-bit channels,
+/// `size` on a side, halving to one texel.
+fn levels(noise: &mut Noise, size: u32) -> Vec<Vec<u8>> {
+    let mut made = Vec::new();
+    let mut width = size;
+    while width > 0 {
+        made.push((0..width * width * 4).map(|_| noise.byte()).collect());
+        width /= 2;
+    }
+    made
+}
+
+/// The decal records of the scene: decal `index` at `index * 420`, its box cell and column `index`, its
+/// part 0 holding the scales, fades and tints the blend reads, its projection along x and down y; its box
+/// of radius 4, which holds every pixel, but decal `small`'s of 0.25, which holds 46 of a tile's 64.
+fn decal_records(count: usize, small: Option<usize>) -> Words {
+    let mut records = Words::new(DECAL_BYTES * count);
+    for index in 0..count {
+        let at = DECAL_BYTES * index;
+        let step = u16::try_from(index).unwrap();
+        let shade = f32::from(step) / 16.0;
+        records
+            .floats(at, &[f32::from(step)])
+            .floats(at + 12, &[1.0])
+            .floats(at + 16, &[0.0, 0.0, 1.0])
+            .put(at + 28, 0x18)
+            .floats(at + 32, &[1.0, 0.0, 0.0])
+            .floats(at + 48, &[0.0, -1.0, 0.0])
+            .put(at + 0x8c, 0x00C0_8040)
+            .put(at + 0x90, 0)
+            .put(at + 0x94, u32::from(index == 3))
+            .put(at + 0x98, 0x0302_0100)
+            .put(at + 0xa0, halves(255.0, 200.0))
+            .put(at + 0xa4, halves(150.0, 0.75))
+            .put(at + 0xa8, halves(0.125 + shade, 0.25))
+            .put(at + 0xb0, halves(0.5, 0.125))
+            .put(at + 0xb4, halves(0.875, 0.75))
+            .put(at + 0xb8, halves(0.625, 0.0625))
+            .put(at + 0xbc, halves(0.9375, 1.0))
+            .put(
+                at + 0xc0,
+                halves(if small == Some(index) { 0.25 } else { 4.0 }, 0.0),
+            )
+            .put(at + 0xc4, halves(0.75, 0.5))
+            .put(at + 0xc8, halves(0.875, 0.625))
+            .put(at + 0xcc, halves(0.75, 0.25))
+            .put(at + 0xd0, halves(0.375, 0.625))
+            .put(at + 0xd4, halves(0.25, 0.875))
+            .put(at + 0xd8, 0xC040_6080)
+            .floats(at + 0xdc, &[0.5, 0.5, 1.0, 1.0])
+            .put(at + 300, halves(0.0, 0.1875))
+            .put(at + 304, halves(0.125, 0.0));
+    }
+    records
+}
+
+/// The vertex streams of the second object: positions quantised to 24, 24 and 16 bits of a unit
+/// scale, stored in reverse order as the program reverses them; coverage in byte 3; normals octahedral
+/// in 8:8 bits.
+fn packed_vertices() -> Words {
+    let mut vertices = Words::new(1024);
+    vertices.put(0, 0x8042).put(4, 0x1_0026).put(8, 0x1_8021);
+    vertices.floats(96, &[0.0, 0.0, 0.0]).put(108, 0).floats(
+        112,
+        &[1.0 / 16_777_216.0, 1.0 / 16_777_216.0, 1.0 / 65_536.0],
+    );
+    let corners: [[u32; 3]; 3] = [[3, 7, 1], [5, 2, 6], [1, 5, 4]];
+    for (vertex, [x, y, z]) in corners.into_iter().enumerate() {
+        let (first, second, third) = (z << 21, y << 21, x << 13);
+        vertices
+            .put(256 + 8 * vertex, first << 8 | (second & 0xFF))
+            .put(256 + 8 * vertex + 4, third << 16 | ((second >> 8) & 0xFFFF))
+            .put(
+                512 + 4 * vertex,
+                (180 + 20 * u32::try_from(vertex).unwrap()) << 24,
+            )
+            .put(768 + 4 * vertex, 0x78 << 8 | 0x82);
+    }
+    vertices
+}
+
+/// The tiles along each side of a decal scene: 256 groups, enough for the card's time to tell.
+const SIDE: u32 = 16;
+
+/// The pixels along each side of a decal scene.
+const PIXELS: u32 = 8 * SIDE;
+
+/// A view of a buffer the scene binds: its slot, whether written, how it is seen and its dwords.
+type Table = (u32, bool, BufferView, Vec<u32>);
+
+/// A texture the scene binds: its slot, whether written, its format, width and height, and levels.
+type Picture = (u32, bool, TexelFormat, [u32; 2], Vec<Vec<u8>>);
+
+/// The tables of the scene's tiles, view and decals: the rows of sizes and field masks, the list of
+/// tiles row by row and their masks `tile_mask`, the pass's constants, the two objects (the second of
+/// mask set 1), the instance and its key's view, the view whose mask sets 0 and 1 walk `walk0` and
+/// `walk1`, the class and tint, the decal records, decal `small`'s box small, the frame's constants and
+/// the material.
+fn scene_tables(walk0: u32, walk1: u32, tile_mask: u32, small: Option<usize>) -> Vec<Table> {
+    let mut rows = Words::new(4096);
+    rows.put(0, PIXELS)
+        .put(4, PIXELS)
+        .put(8, SIDE)
+        .put(12, SIDE)
+        .put(16, 0x3F)
+        .put(20, 0x300);
+    let list: Vec<u32> = (0..SIDE * SIDE)
+        .map(|tile| ((tile / SIDE) << 16) | (tile % SIDE))
+        .collect();
+    let masks: Vec<u32> = (0..SIDE * SIDE)
+        .flat_map(|_| [tile_mask, 0, 0, 0])
+        .collect();
+    let side = f32::from(u16::try_from(PIXELS).unwrap());
+    let mut pass = Words::new(0x60);
+    pass.floats(0x08, &[1.0, 0.0])
+        .floats(0x10, &[0.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 0.0])
+        .floats(0x44, &[side, side, 1.0 / side, 1.0 / side]);
+    let mut objects = Words::new(24);
+    objects
+        .put(0, word::INDICES)
+        .put(4, word::VERTICES)
+        .put(8, 0);
+    objects
+        .put(12, word::INDICES)
+        .put(16, word::PACKED)
+        .put(20, 1);
+    let mut instances = Words::new(48);
+    instances.put(28, 0).put(32, 1);
+    let mut views = Words::new(VIEW_BYTES);
+    views
+        .floats(128, &[0.0, 0.0, 0.0])
+        .floats(144, &[2047.0, 1023.0, 2047.0])
+        .put(160, 0)
+        .floats(0xc0, &[0.5, 0.75])
+        .put(448, walk0)
+        .put(464, walk1);
+    let mut classes = Words::new(416);
+    classes.put(356, 0);
+    let mut tints = Words::new(60);
+    tints.floats(0, &[0.75, 0.875, 1.25]);
+    let mut frame = Words::new(0x700);
+    frame
+        .floats(0x134, &[0.75])
+        .floats(0x620, &[0.25])
+        .floats(0x6c0, &[0.125, 0.875]);
+    let mut materials = Words::new(32);
+    materials
+        .put(0, word::COLOUR)
+        .put(4, word::MAP)
+        .put(8, word::DETAIL)
+        .put(16, word::MASK)
+        .put(20, word::COVER)
+        .put(24, 0xFFFF_0004)
+        .put(28, 0x7F7F_0002);
+    vec![
+        (slot(TABLE_1, 0x1a0), false, BufferView::Constant, rows.0),
+        (slot(TABLE_1, 0xa0), true, BufferView::Raw, list),
+        (slot(TABLE_1, 0x80), true, BufferView::Raw, masks),
+        (slot(TABLE_1, 0x40), false, BufferView::Raw, pass.0),
+        (slot(TABLE_0, 0xd80), true, BufferView::Raw, objects.0),
+        (slot(TABLE_0, 0x560), false, BufferView::Raw, instances.0),
+        (
+            slot(TABLE_0, 0x3c0),
+            false,
+            BufferView::Raw,
+            vec![0, 0, 0, 0],
+        ),
+        (slot(TABLE_0, 0x500), false, BufferView::Raw, views.0),
+        (slot(TABLE_0, 0x20), false, BufferView::Raw, classes.0),
+        (slot(TABLE_0, 0x180), false, BufferView::Raw, tints.0),
+        (
+            slot(TABLE_0, 0x220),
+            false,
+            BufferView::Raw,
+            decal_records(6, small).0,
+        ),
+        (slot(TABLE_0, 0x2e0), false, BufferView::Raw, frame.0),
+        (slot(TABLE_0, 0x300), false, BufferView::Raw, materials.0),
+    ]
+}
+
+/// The objects' buffers the records name by word: the index buffer, a triangle (0, 1, 2), and the two
+/// objects' vertex streams, the first of float positions, coverage and three 10-bit normal units.
+fn object_tables() -> Vec<Table> {
+    let mut vertices = Words::new(1024);
+    vertices.put(0, 0x8063).put(4, 0x1_0084).put(8, 0x1_8027);
+    vertices.floats(
+        256,
+        &[0.875, 0.125, 0.25, 0.125, 0.875, 0.5, 0.25, 0.375, 0.75],
+    );
+    for vertex in 0..3_u16 {
+        let at = usize::from(vertex);
+        vertices.floats(512 + 16 * at + 12, &[0.75 + 0.125 * f32::from(vertex)]);
+        vertices.put(768 + 4 * at, 512 | 600 << 10 | 1000 << 20);
+    }
+    vec![
+        (
+            word::INDICES,
+            false,
+            BufferView::Typed(TexelFormat::R32Uint),
+            vec![0, 1, 2, 0],
+        ),
+        (word::VERTICES, false, BufferView::Raw, vertices.0),
+        (word::PACKED, false, BufferView::Raw, packed_vertices().0),
+    ]
+}
+
+/// The scene's textures: the decals' five, the visibility buffer whose pixels at x of `split` and past
+/// within each tile are on the second object, each pixel's barycentrics its place in the tile, the
+/// depth, the decals' box cells, and the six targets, the colour's material byte 0.
+fn scene_pictures(noise: &mut Noise, split: u32) -> Vec<Picture> {
+    let mut pictures: Vec<Picture> = [
+        word::COLOUR,
+        word::MAP,
+        word::DETAIL,
+        word::MASK,
+        word::COVER,
+    ]
+    .into_iter()
+    .map(|decal_word| {
+        (
+            decal_word,
+            false,
+            TexelFormat::Rgba8Unorm,
+            [16, 16],
+            levels(noise, 16),
+        )
+    })
+    .collect();
+    let texels = usize::try_from(PIXELS * PIXELS).unwrap();
+    let mut visibility = Vec::with_capacity(texels * 16);
+    let mut depth = Vec::with_capacity(texels * 4);
+    for y in 0..PIXELS {
+        for x in 0..PIXELS {
+            let (inner_x, inner_y) = (x % 8, y % 8);
+            let object = if inner_x >= split { 2 } else { 1 };
+            for value in [
+                0,
+                object,
+                0x80 << 24 | (2 * inner_x + 1) << 19,
+                0x80 << 24 | (2 * inner_y + 1) << 19,
+            ] {
+                visibility.extend(value.to_le_bytes());
+            }
+            let near = f32::from(u8::try_from((x + y) % 32).unwrap()) / 128.0;
+            depth.extend((0.5_f32 + near).to_le_bytes());
+        }
+    }
+    pictures.push((
+        slot(TABLE_1, 0x60),
+        false,
+        TexelFormat::Rgba32Uint,
+        [PIXELS, PIXELS],
+        vec![visibility],
+    ));
+    pictures.push((
+        slot(TABLE_0, 0x940),
+        false,
+        TexelFormat::R32Float,
+        [PIXELS, PIXELS],
+        vec![depth],
+    ));
+    pictures.push((
+        slot(TABLE_0, 0x760),
+        false,
+        TexelFormat::R32Uint,
+        [8, 1],
+        vec![vec![0; 32]],
+    ));
+    for at in [0xc0, 0xe0, 0x100, 0x120, 0x140, 0x160] {
+        let target: Vec<u8> = (0..texels * 4)
+            .map(|place| {
+                if at == 0x160 && place % 4 == 3 {
+                    0.0
+                } else {
+                    noise.unit()
+                }
+            })
+            .flat_map(f32::to_le_bytes)
+            .collect();
+        pictures.push((
+            slot(TABLE_1, at),
+            true,
+            TexelFormat::Rgba32Float,
+            [PIXELS, PIXELS],
+            vec![target],
+        ));
+    }
+    pictures
+}
+
+/// A decal scene over a square of 16 x 16 tiles, every pixel inside the target and on one triangle of one
+/// of two objects, each object's mask set walking its own decals, every pixel inside every decal's box
+/// but the one the scene makes small.
+struct DecalScene {
+    /// The buffers' views, by slot.
+    buffers: Vec<Table>,
+    /// The textures, by slot.
+    textures: Vec<Picture>,
+}
+
+impl DecalScene {
+    /// The scene whose pixels at x of `split` and past within each tile are on object 1, its mask set
+    /// 1, the rest on object 0 and set 0; set 0 walks the decals of `walk0`, set 1 those of `walk1`,
+    /// both anded with every tile's mask `tile_mask`; decal `small`'s box holds some pixels only.
+    fn new(split: u32, walk0: u32, walk1: u32, tile_mask: u32, small: Option<usize>) -> Self {
+        let mut noise = Noise(0x5EED_1234);
+        let mut buffers = scene_tables(walk0, walk1, tile_mask, small);
+        buffers.extend(object_tables());
+        let textures = scene_pictures(&mut noise, split);
+        Self { buffers, textures }
+    }
+
+    /// The scene's views of the heap.
+    fn views(&self) -> Vec<HeapView<'_>> {
+        let mut views: Vec<HeapView<'_>> = self
+            .buffers
+            .iter()
+            .map(|(slot, writable, seen, dwords)| HeapView {
+                slot: *slot,
+                writable: *writable,
+                held: Held::Buffer(*seen, dwords),
+            })
+            .collect();
+        views.extend(self.textures.iter().map(
+            |(slot, writable, format, [width, height], made)| HeapView {
+                slot: *slot,
+                writable: *writable,
+                held: if made.len() == 1 {
+                    Held::Texture(*format, [*width, *height, 1], TextureView::Single, &made[0])
+                } else {
+                    Held::Levels(*format, [*width, *height, 1], TextureView::Single, made)
+                },
+            },
+        ));
+        views
+    }
+}
+
+/// Runs the decal resolve `short` and its translation over `scene` and holds them to one another exactly.
+fn resolve(short: &str, scene: &DecalScene) {
+    let views = scene.views();
+    let user = [0, 0, 0, 0, TABLE_0, TABLE_1, 0, 0, 0];
+    let inputs = Inputs {
+        user: &user,
+        views: &views,
+        groups: [SIDE * SIDE, 1, 1],
+        ..Inputs::default()
+    };
+    exactly(short, &inputs, Rule::Exact);
+}
+
+/// The vectorized resolve of projected decals.
+const VECTORIZED: &str = "c4183d3cbee28e8e";
+
+/// The scalarized resolve of projected decals.
+const SCALARIZED: &str = "e4a9f58e3acfcf7b";
+
+/// The vectorized resolve writes the six targets as its translation does over tiles whose pixels all
+/// walk decals 0, 3 and 5 of one view, so every round is uniform and samples with the quad's
+/// derivatives: every pixel inside the target, in the loop and inside every decal's box, decal 3 without
+/// atlas tiles so its masks are skipped.
+#[test]
+fn decals_resolve_as_translated_in_uniform_rounds() {
+    resolve(VECTORIZED, &DecalScene::new(8, 0x29, 0x29, 0x2B, None));
+}
+
+/// The uniform rounds again with decal 5's box holding 46 of each tile's 64 pixels, its edge crossing
+/// quads: a pixel outside it skips the decal, and its quad neighbours inside take zeros for its position
+/// and view vector and, for the round's samples, what its registers were left holding.
+#[test]
+fn decals_resolve_as_translated_at_box_edges() {
+    resolve(VECTORIZED, &DecalScene::new(8, 0x29, 0x29, 0x2B, Some(5)));
+}
+
+/// The same over tiles whose left halves walk decals 0, 3 and 5 and right halves 1, 3 and 5, every pixel
+/// leaving the loop in the same round: the rounds on different decals sample at level 0, those both
+/// halves spend on one decal are uniform again; each pixel's neighbours give their positions only while
+/// they work inside a box.
+#[test]
+fn decals_resolve_as_translated_in_mixed_rounds() {
+    resolve(VECTORIZED, &DecalScene::new(4, 0x29, 0x2A, 0x2B, None));
+}
+
+/// The mixed rounds with decal 5's box as small, its edge crossing quads of both halves in a uniform
+/// round.
+#[test]
+fn decals_resolve_as_translated_in_mixed_rounds_at_box_edges() {
+    resolve(VECTORIZED, &DecalScene::new(4, 0x29, 0x2A, 0x2B, Some(5)));
+}
+
+/// The scalarized resolve writes the six targets as its translation does where every pixel walks
+/// decals 0, 3 and 5.
+#[test]
+fn scalarized_decals_resolve_as_translated() {
+    resolve(SCALARIZED, &DecalScene::new(8, 0x29, 0x29, 0x2B, None));
+}
+
+/// The scalarized resolve over tiles of two objects whose mask sets walk other decals: every pixel walks
+/// those of the first lane's view and set.
+#[test]
+fn scalarized_decals_resolve_as_translated_over_two_objects() {
+    resolve(SCALARIZED, &DecalScene::new(4, 0x29, 0x0A, 0x2B, None));
+}
+
+/// The scalarized resolve with decal 5's box crossing quads: a pixel outside it skips the decal, and its
+/// quad neighbours take zeros for its position and view vector, as the console's swizzles read a lane
+/// outside the box.
+#[test]
+fn scalarized_decals_resolve_as_translated_at_box_edges() {
+    resolve(SCALARIZED, &DecalScene::new(8, 0x29, 0x29, 0x2B, Some(5)));
+}
+
+/// The scalarized resolve over two objects with decal 5's box as small.
+#[test]
+fn scalarized_decals_resolve_as_translated_over_two_objects_at_box_edges() {
+    resolve(SCALARIZED, &DecalScene::new(4, 0x29, 0x0A, 0x2B, Some(5)));
 }

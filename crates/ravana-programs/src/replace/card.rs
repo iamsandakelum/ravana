@@ -188,6 +188,7 @@ const fn element_of(format: TexelFormat) -> Element {
         | TexelFormat::R32Sint
         | TexelFormat::Rg32Uint
         | TexelFormat::Rgba8Unorm
+        | TexelFormat::Rgba32Uint
         | TexelFormat::R11g11b10Float => Element::Bits,
     }
 }

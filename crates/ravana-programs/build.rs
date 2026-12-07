@@ -14,10 +14,15 @@
 //! each moving the other aside.
 //!
 //! It also compiles the replacement programs in `replace/`, each
-//! `<short>.<stage>.hlsl` with its entry `main` and a line naming the
-//! interface of the translation it was written against, for shader model
-//! 6.6 with the PC's shader compiler into the build's output folder, and
-//! hands the crate the list of them as `replacements.rs`: each program's
+//! `<short>.<stage>.hlsl` with its entry `main` marked with its stage
+//! (`[shader("compute")]`) and a line naming the interface of the
+//! translation it was written against, for shader model 6.6 with the PC's
+//! shader compiler into the build's output folder: as a library, linked
+//! with a helper library exporting `fused`, the console's fused
+//! multiply-add, which a replacement declares and calls for each of the
+//! console's, so the `precise` its other arithmetic takes, as a
+//! translation's does, never reaches them. It hands the crate the list of
+//! them as `replacements.rs`: each program's
 //! short hash, stage, interface and container (`src/replace.rs`). The
 //! compiler is the one `RAVANA_PC_DXC` names, else the newest Windows
 //! SDK's; with programs to compile and no compiler, a program that does
@@ -68,6 +73,17 @@ const COMPILER_SWITCH: &str = "RAVANA_PC_DXC";
 /// What begins the line of a replacement's source naming the interface of
 /// the translation it was written against.
 const INTERFACE: &str = "// interface: ";
+
+/// The profile replacements and their helper are first compiled for, to be
+/// linked.
+const LIBRARY: &str = "lib_6_6";
+
+/// The helper every replacement is linked with: the console's fused
+/// multiply-add as a function compiled apart, which a replacement declares
+/// and calls, so `precise` in a replacement, which marks every operation
+/// its values come from, never reaches these mads and the card treats them
+/// as it treats a translation's.
+const FUSED: &str = "export float fused(float a, float b, float c) { return mad(a, b, c); }\n";
 
 /// A replacement's source: its short hash, stage, profile and file.
 type Source = (String, &'static str, &'static str, PathBuf);
@@ -139,6 +155,15 @@ fn replacements(folder: &Path, out: &Path) -> Result<(), String> {
         let compiler = compiler().ok_or_else(|| {
             format!("replacement programs need the PC shader compiler: install the Windows SDK or set {COMPILER_SWITCH}")
         })?;
+        let helper = out.join("fused.hlsl");
+        std::fs::write(&helper, FUSED).map_err(|error| error.to_string())?;
+        let fused = out.join("fused.dxil");
+        run(
+            &compiler,
+            &["-T", LIBRARY, "-O3", "-Qstrip_debug"],
+            &fused,
+            &helper,
+        )?;
         for (short, stage, profile, path) in &sources {
             let text = std::fs::read_to_string(path)
                 .map_err(|error| format!("reading {}: {error}", path.display()))?;
@@ -152,8 +177,27 @@ fn replacements(folder: &Path, out: &Path) -> Result<(), String> {
                         path.display()
                     )
                 })?;
+            if !text.contains(&format!("[shader(\"{stage}\")]")) {
+                return Err(format!(
+                    "{} gives its entry no [shader(\"{stage}\")]",
+                    path.display()
+                ));
+            }
+            let library = out.join(format!("{short}.{stage}.library.dxil"));
+            run(
+                &compiler,
+                &["-T", LIBRARY, "-HV", "2021", "-O3", "-Qstrip_debug"],
+                &library,
+                path,
+            )?;
             let output = out.join(format!("{short}.{stage}.dxil"));
-            compile(&compiler, profile, path, &output)?;
+            let inputs = format!("{};{}", fused.display(), library.display());
+            run(
+                &compiler,
+                &["-T", profile, "-E", "main", "-link"],
+                &output,
+                Path::new(&inputs),
+            )?;
             writeln!(
                 list,
                 "    (\"{short}\", \"{stage}\", {interface:?}, include_bytes!(concat!(env!(\"OUT_DIR\"), \"/{short}.{stage}.dxil\"))),"
@@ -221,24 +265,16 @@ fn compiler() -> Option<PathBuf> {
         })
 }
 
-/// Compiles `source` for `profile` with `compiler` into `output`.
+/// Runs `compiler` with `options` on `source`, the program written to
+/// `output`.
 ///
 /// # Errors
 ///
 /// Returns the compiler's words when it cannot run or refuses the program.
-fn compile(compiler: &Path, profile: &str, source: &Path, output: &Path) -> Result<(), String> {
+fn run(compiler: &Path, options: &[&str], output: &Path, source: &Path) -> Result<(), String> {
     let ran = Command::new(compiler)
-        .args([
-            "-T",
-            profile,
-            "-E",
-            "main",
-            "-HV",
-            "2021",
-            "-O3",
-            "-Qstrip_debug",
-            "-Fo",
-        ])
+        .args(options)
+        .arg("-Fo")
         .arg(output)
         .arg(source)
         .output()
