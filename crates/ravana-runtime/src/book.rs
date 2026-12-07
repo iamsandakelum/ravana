@@ -580,6 +580,24 @@ mod tests {
         );
     }
 
+    /// Upscaling left to Ravana reads auto with what it runs on the card:
+    /// DLSS Performance on an RTX 50 card of 8 GB with DLSS's files, DLSS
+    /// Balanced on one of 12 GB, taking hold from the next start.
+    #[test]
+    fn upscaling_reads_what_auto_runs() {
+        let mut read = read();
+        read.context.series = RtxSeries::Fifty;
+        read.context.dlss = true;
+        read.context.card_memory = 8 << 30;
+        let row = read.row(Setting::Upscaling);
+        assert_eq!(row.value, "Auto");
+        assert!(row.note.starts_with("DLSS Performance"), "{}", row.note);
+        assert_eq!(row.applies, Applies::NextStart);
+        read.context.card_memory = 12 << 30;
+        let row = read.row(Setting::Upscaling);
+        assert!(row.note.starts_with("DLSS Balanced"), "{}", row.note);
+    }
+
     /// Settings read with nothing chosen, against a PC nobody looked at.
     fn read() -> super::Read {
         use ravana_core::choices::Context;
