@@ -29,7 +29,8 @@ pub(crate) enum Row {
 }
 
 impl Row {
-    /// Every row, top to bottom: the settings, then the downloads.
+    /// Every row, top to bottom: the settings, then the BCPack tables, as a
+    /// start needs them, then the downloads.
     pub(crate) const ALL: [Self; 18] = [
         Self::Setting(Setting::Preset),
         Self::Setting(Setting::Upscaling),
@@ -45,10 +46,10 @@ impl Row {
         Self::Setting(Setting::DarkAreas),
         Self::Setting(Setting::Console),
         Self::Setting(Setting::Warm),
+        Self::Tables,
         Self::Get(Extra::Dlss),
         Self::Get(Extra::Fsr),
         Self::Get(Extra::D3d12),
-        Self::Tables,
     ];
 
     /// The row's name on the screen.
@@ -103,9 +104,18 @@ pub(crate) struct Here<'a> {
     pub(crate) kept: &'a [Extra],
     /// Whether the BCPack tables are imported and checked.
     pub(crate) tables: bool,
+    /// The D3D12 SDK version of this Windows' own runtime, where it reads.
+    pub(crate) windows_d3d12: Option<u32>,
 }
 
 impl Here<'_> {
+    /// How this Windows' own D3D12 stands against the Agility runtime's,
+    /// when it is as new or newer, which leaves the runtime nothing to add;
+    /// none where it is older or does not read.
+    pub(crate) fn d3d12_needless(&self) -> Option<std::cmp::Ordering> {
+        crate::get::windows_against_agility(self.windows_d3d12)
+    }
+
     /// What the settings' values are read against here.
     pub(crate) fn context(&self) -> Context {
         Context {
@@ -123,12 +133,24 @@ impl Here<'_> {
 
 /// How `row` reads in the list with `config` where `here` says: a setting
 /// as [`choices::shown`] reads it, a download ready with its release or not
-/// here with its size, and the BCPack tables ready, checked, or not here
-/// with what draws black without them.
+/// here with its size, Direct3D 12 not needed where this Windows' own is as
+/// new as the Agility runtime or newer, and the BCPack tables ready,
+/// checked, or not here with what draws black without them.
 pub(crate) fn shown(row: Row, config: &Config, here: Here<'_>) -> Shown {
     let (value, note) = match row {
         Row::Setting(setting) => return choices::shown(setting, config, here.context()),
         Row::Get(extra) if here.kept.contains(&extra) => ("ready", extra.release()),
+        Row::Get(Extra::D3d12) if here.d3d12_needless().is_some() => {
+            let note = match here.d3d12_needless() {
+                Some(std::cmp::Ordering::Equal) => "Windows' own is as new",
+                _ => "Windows' own is newer",
+            };
+            return Shown {
+                value: String::from("not needed"),
+                note: vec![String::from(note)],
+                brief: String::from(NEEDLESS_BRIEF),
+            };
+        }
         Row::Get(extra) => ("not here", format!("about {} MB", extra.megabytes())),
         Row::Tables if here.tables => ("ready", String::from("tables checked")),
         Row::Tables => ("not here", String::from("faces draw black")),
@@ -139,6 +161,10 @@ pub(crate) fn shown(row: Row, config: &Config, here: Here<'_>) -> Shown {
         brief: note,
     }
 }
+
+/// What Direct3D 12's row says after not needed where its note does not fit
+/// the list.
+pub(crate) const NEEDLESS_BRIEF: &str = "Windows has it";
 
 /// Whether a start honours `row` with `config` where `here` says: a
 /// setting as [`choices::honoured`] says, with the settings it depends on;
@@ -271,26 +297,25 @@ pub(crate) mod tests {
             known: true,
             kept: &[],
             tables: false,
+            windows_d3d12: None,
         }
     }
 
     /// The settings come first, as the shared list has them, then the
-    /// downloads in the order `ravana get` names them, the BCPack tables
-    /// last; the context a row is
+    /// BCPack tables, then the downloads in the order `ravana get` names
+    /// them; the context a row is
     /// read against is this PC's, DLSS counted as here once its files are.
     #[test]
     fn lists_the_settings_then_the_downloads() {
         let settings: Vec<Row> = Setting::ALL.into_iter().map(Row::Setting).collect();
         assert_eq!(Row::ALL[..Setting::ALL.len()], settings[..]);
-        let downloads: Vec<Row> = Extra::ALL
-            .map(Row::Get)
-            .into_iter()
-            .chain([Row::Tables])
+        let downloads: Vec<Row> = std::iter::once(Row::Tables)
+            .chain(Extra::ALL.map(Row::Get))
             .collect();
         assert_eq!(
             Row::ALL[Setting::ALL.len()..],
             downloads[..],
-            "the downloads come last, the BCPack tables after them"
+            "the BCPack tables come after the settings, then the downloads"
         );
         let pc = laptop();
         let context = here(&pc).context();
@@ -385,5 +410,40 @@ pub(crate) mod tests {
         let before = config.clone();
         assert_eq!(step(Row::Tables, &mut config, missing, false), NONE);
         assert_eq!(config, before);
+    }
+
+    /// Direct3D 12's row reads not needed where this Windows' own runtime is
+    /// newer than the Agility runtime, or as new, and not here with its size
+    /// where it is older or does not read; once fetched it reads ready
+    /// whatever Windows has.
+    #[test]
+    fn d3d12_is_not_needed_where_windows_is_as_new() {
+        let pc = laptop();
+        let config = config(PathBuf::from("home"));
+        let read = |windows: Option<u32>, kept: &[Extra]| {
+            let at = Here {
+                windows_d3d12: windows,
+                kept,
+                ..here(&pc)
+            };
+            let shown = shown(Row::Get(Extra::D3d12), &config, at);
+            (shown.value.clone(), shown.note_text())
+        };
+        let newer = (
+            String::from("not needed"),
+            String::from("Windows' own is newer"),
+        );
+        assert_eq!(read(Some(616), &[]), newer);
+        assert_eq!(
+            read(Some(614), &[]),
+            (
+                String::from("not needed"),
+                String::from("Windows' own is as new")
+            )
+        );
+        let missing = (String::from("not here"), String::from("about 3 MB"));
+        assert_eq!(read(Some(613), &[]), missing);
+        assert_eq!(read(None, &[]), missing);
+        assert_eq!(read(Some(616), &[Extra::D3d12]).0, "ready");
     }
 }

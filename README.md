@@ -330,14 +330,16 @@ right is every value it takes, and under both sides what the setting changes,
 with when a change takes effect on the line below. A change there goes to
 `[game]`, and R gives
 the game back all its own values. Under the
-settings, the rows get DLSS, get FSR and get D3D12 say whether each
-[optional extra](#optional-extras) is here, and which release; Enter on one
-that is not fetches it, on the same panel and with the same checks as
-`ravana get`, and the launch screen comes back saying what was kept, or why
-nothing was. The row get BCPack says whether the BCPack tables are imported
-and checked; Enter on it while they are not looks for them beside
-`ravana.exe`, in Downloads and on the Desktop, and says where it found them
-or where to put them:
+settings, the row get BCPack comes first and says whether the BCPack tables
+are imported and checked; the screen opens on it while they are not, and
+Enter on it looks for them beside `ravana.exe`, in Downloads and on the
+Desktop and says where it found them or where to put them. The rows get
+DLSS, get FSR and get D3D12 then say whether each
+[optional extra](#optional-extras) is here, and which release; get D3D12
+reads not needed where Windows' own Direct3D 12 is as new as the Agility
+runtime or newer. Enter on one that is not here fetches it, on the same panel
+and with the same checks as `ravana get`, and the launch screen comes back
+saying what was kept, or why nothing was:
 
 ```text
 ╭─────────────────────────────────────────────────────────────────────────────────────────────╮

@@ -79,6 +79,45 @@ const AGILITY_RUNTIME: &str = "D3D12Core.dll";
 /// SHA-256 of `D3D12Core.dll` from that package.
 const AGILITY_CORE: &str = "8A23D826B25B4329522FF451CB52B7F2B34D7F2913CFEB878371CE8BD765FE2D";
 
+/// The D3D12 SDK version the Agility runtime is: the middle number of its
+/// release, which its core's `D3D12SDKVersion` export gives.
+const AGILITY_SDK: u32 = 614;
+
+/// The export of a D3D12 core runtime that says which SDK version it is.
+const SDK_VERSION: &str = "D3D12SDKVersion";
+
+/// The D3D12 SDK version of the core runtime at `path`, as its
+/// [`SDK_VERSION`] export gives it; none when the file cannot be read or has
+/// no such export.
+pub(crate) fn sdk_version(path: &Path) -> Option<u32> {
+    let data = std::fs::read(path).ok()?;
+    let image = ravana_pe::Image::parse(&data).ok()?;
+    let rva = image.exports().ok()?.into_iter().find_map(|export| {
+        match (export.name.as_deref(), export.target) {
+            (Some(SDK_VERSION), ravana_pe::ExportTarget::Rva(rva)) => Some(rva),
+            _ => None,
+        }
+    })?;
+    let bytes = image.bytes_at(rva)?.get(..4)?;
+    Some(u32::from_le_bytes(bytes.try_into().ok()?))
+}
+
+/// The D3D12 SDK version of this Windows' own core runtime, in its system
+/// folder; none where it cannot be read.
+pub(crate) fn windows_d3d12() -> Option<u32> {
+    let system = PathBuf::from(std::env::var_os("SystemRoot")?);
+    sdk_version(&system.join("System32").join(AGILITY_RUNTIME))
+}
+
+/// How this Windows' own D3D12, of SDK version `windows`, stands against the
+/// Agility runtime's: newer, as new, or older or unknown, when the Agility
+/// runtime would be used.
+pub(crate) fn windows_against_agility(windows: Option<u32>) -> Option<std::cmp::Ordering> {
+    windows
+        .map(|version| version.cmp(&AGILITY_SDK))
+        .filter(|order| order.is_ge())
+}
+
 /// The Nsight Aftermath SDK release whose library `ravana get aftermath`
 /// fetches.
 const AFTERMATH_RELEASE: &str = "2026.3.0";
@@ -1224,10 +1263,11 @@ pub(crate) mod tests {
     use ravana_formats::bcpack::TABLES_BYTES;
 
     use super::{
-        AMD, Check, Extra, KEY, MICROSOFT, NVIDIA, Source, aftermath_source, agility_source,
-        answered, busy, checked, extras, fidelityfx_source, finished, footer, header, imported,
-        kept, kept_words, missing, refusal, refused, sha256, stalled, stopped, streamline_source,
-        waiting,
+        AGILITY_SDK, AGILITY_VERSION, AMD, Check, Extra, KEY, MICROSOFT, NVIDIA, Source,
+        aftermath_source, agility_source, answered, busy, checked, extras, fidelityfx_source,
+        finished, footer, header, imported, kept, kept_words, missing, refusal, refused,
+        sdk_version, sha256, stalled, stopped, streamline_source, waiting, windows_against_agility,
+        windows_d3d12,
     };
     use crate::guard::WIDEST;
 
@@ -1742,5 +1782,27 @@ pub(crate) mod tests {
             ),
             refusal(r"D:\Files\x.bin", "x.bin", 4_096, true),
         ]
+    }
+
+    /// The D3D12 SDK version a core runtime is reads from its export: this
+    /// Windows' own gives one, a file that is not an image none; the Agility
+    /// runtime adds nothing where Windows' own is as new or newer, and its
+    /// SDK version is its release's middle number.
+    #[test]
+    fn reads_the_d3d12_sdk_version() {
+        use std::cmp::Ordering;
+        let folder = tempfile::tempdir().unwrap();
+        let other = folder.path().join("D3D12Core.dll");
+        std::fs::write(&other, b"not an image").unwrap();
+        assert_eq!(sdk_version(&other), None);
+        assert!(windows_d3d12().is_some_and(|version| version >= 600));
+        assert_eq!(windows_against_agility(Some(616)), Some(Ordering::Greater));
+        assert_eq!(windows_against_agility(Some(614)), Some(Ordering::Equal));
+        assert_eq!(windows_against_agility(Some(613)), None);
+        assert_eq!(windows_against_agility(None), None);
+        assert_eq!(
+            AGILITY_VERSION.split('.').nth(1),
+            Some(AGILITY_SDK.to_string().as_str())
+        );
     }
 }

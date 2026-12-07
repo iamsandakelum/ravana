@@ -180,6 +180,9 @@ pub(crate) struct Screen {
     /// Whether the BCPack tables are imported and checked, read as the
     /// screen opens and after each look for them.
     pub(crate) tables: bool,
+    /// The D3D12 SDK version of this Windows' own runtime, read as the
+    /// screen opens; none where it does not read.
+    pub(crate) windows_d3d12: Option<u32>,
 }
 
 impl Screen {
@@ -190,6 +193,7 @@ impl Screen {
             known: self.build.known(),
             kept: &self.kept,
             tables: self.tables,
+            windows_d3d12: self.windows_d3d12,
         }
     }
 
@@ -472,6 +476,7 @@ fn open(config: &Config) -> (Screen, Receiver<Build>) {
         Some((_, executable)) => (Build::Reading, read_build(executable.clone())),
         None => (Build::Unread, mpsc::channel().1),
     };
+    let tables = crate::tables::ready(config);
     let screen = Screen {
         config: config.clone(),
         pc: Pc::look(),
@@ -480,9 +485,10 @@ fn open(config: &Config) -> (Screen, Receiver<Build>) {
         shelf,
         logs: Logs::read(&config.logs_dir()),
         kept: crate::get::kept(config),
-        tables: crate::tables::ready(config),
+        tables,
+        windows_d3d12: crate::get::windows_d3d12(),
         page: Page::Settings,
-        row: first_row(),
+        row: opening_row(tables),
         offered: model::game_settings(),
         game_values: game_values(config),
         game_row: 0,
@@ -510,6 +516,17 @@ fn game_values(config: &Config) -> BTreeMap<String, String> {
 /// The first setting a start honours.
 fn first_row() -> usize {
     Row::ALL.iter().position(|row| row.honoured()).unwrap_or(0)
+}
+
+/// The row the screen opens on: the BCPack tables' while they are not here,
+/// `tables` false, as a start needs them, so the screen shows what is
+/// missing and Enter imports it; else the first setting a start honours.
+fn opening_row(tables: bool) -> usize {
+    Row::ALL
+        .iter()
+        .position(|row| *row == Row::Tables)
+        .filter(|_| !tables)
+        .unwrap_or_else(first_row)
 }
 
 /// The game `config` names or finds: its folder and id, and its
@@ -804,6 +821,7 @@ fn change(screen: &mut Screen, back: bool) {
         known: screen.build.known(),
         kept: &screen.kept,
         tables: screen.tables,
+        windows_d3d12: screen.windows_d3d12,
     };
     let changes = model::step(row, &mut screen.config, here, back);
     screen.write(&changes, before);
@@ -1006,6 +1024,7 @@ pub(crate) mod tests {
             logs: Logs::default(),
             kept: Vec::new(),
             tables: true,
+            windows_d3d12: None,
             page: Page::Settings,
             row: first_row(),
             offered: super::model::game_settings(),
@@ -1076,7 +1095,7 @@ pub(crate) mod tests {
     fn enter_fetches_a_download() {
         let home = tempfile::tempdir().unwrap();
         let mut screen = screen_in(home.path());
-        screen.row = Row::ALL.len() - 4;
+        screen.row = Row::ALL.len() - 3;
         assert_eq!(Row::ALL[screen.row], Row::Get(Extra::Dlss));
         for key in [Key::Left, Key::Right] {
             assert_eq!(answer(&mut screen, key), Next::Stay);
