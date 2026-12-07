@@ -2135,7 +2135,7 @@ mod tests {
     /// colour.
     const DESIGNED_WIDE: &str = "\
 ╭───────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
-│ RAVANA 0.1.0-beta2 · ready to play                                                        1.0.2.1 · Xbox Series X │
+│ RAVANA 0.2.0-beta1 · ready to play                                                        1.0.2.1 · Xbox Series X │
 ├───────────────────────────────────────────────────────────────────────────────────────────────────────────────────┤
 │ graphics  NVIDIA GeForce RTX 5070 Laptop GPU         display   2560x1600 · 240 Hz                                 │
 │           8 GB · driver 591.44                       saves     4 saves · last written yesterday 23:12             │
@@ -2170,7 +2170,7 @@ mod tests {
     /// colour.
     const DESIGNED_NARROW: &str = "\
 ╭─────────────────────────────────────────────────────────────────────────────────────────────╮
-│ RAVANA 0.1.0-beta2 · ready to play                                  1.0.2.1 · Xbox Series X │
+│ RAVANA 0.2.0-beta1 · ready to play                                  1.0.2.1 · Xbox Series X │
 │ graphics  NVIDIA GeForce RTX 5070 Laptop GPU         display   2560x1600 · 240 Hz           │
 ├────────────────────────────────────────────────────┬────────────────────────────────────────┤
 │   preset              performance                  │ upscaling              auto by default │
@@ -2889,7 +2889,7 @@ mod tests {
     /// rows, as drawn without colour.
     const SAVES: &str = "\
 ╭───────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
-│ RAVANA 0.1.0-beta2 · saves                                                                1.0.2.1 · Xbox Series X │
+│ RAVANA 0.2.0-beta1 · saves                                                                1.0.2.1 · Xbox Series X │
 ├───────────────────────────────────────────────────────────────────────────────────────────────────────────────────┤
 │ saves     %LOCALAPPDATA%\\Ravana\\data\\7952987A\\saves                                                               │
 │ storage   %LOCALAPPDATA%\\Ravana\\data\\7952987A\\storage                                                             │
@@ -2916,7 +2916,7 @@ mod tests {
     /// as drawn without colour.
     const LOGS: &str = "\
 ╭───────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
-│ RAVANA 0.1.0-beta2 · logs                                                                 1.0.2.1 · Xbox Series X │
+│ RAVANA 0.2.0-beta1 · logs                                                                 1.0.2.1 · Xbox Series X │
 ├───────────────────────────────────────────────────────────────────────────────────────────────────────────────────┤
 │ logs      %LOCALAPPDATA%\\Ravana\\logs                                                                              │
 ├────────────────────────────────────────────────────┬──────────────────────────────────────────────────────────────┤
@@ -2938,7 +2938,7 @@ mod tests {
     /// as drawn without colour.
     const FETCHING: &str = "\
 ╭───────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
-│ RAVANA 0.1.0-beta2 · ready to play                                                        1.0.2.1 · Xbox Series X │
+│ RAVANA 0.2.0-beta1 · ready to play                                                        1.0.2.1 · Xbox Series X │
 ├───────────────────────────────────────────────────────────────────────────────────────────────────────────────────┤
 │ graphics  NVIDIA GeForce RTX 5070 Laptop GPU         display   2560x1600 · 240 Hz                                 │
 │           8 GB · driver 591.44                       saves     4 saves · last written yesterday 23:12             │
@@ -2973,7 +2973,7 @@ mod tests {
     /// and gamma set, 118 columns by 32 rows, as drawn without colour.
     const GAME_WIDE: &str = "\
 ╭───────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
-│ RAVANA 0.1.0-beta2 · game settings                                                        1.0.2.1 · Xbox Series X │
+│ RAVANA 0.2.0-beta1 · game settings                                                        1.0.2.1 · Xbox Series X │
 ├───────────────────────────────────────────────────────────────────────────────────────────────────────────────────┤
 │ settings  76 of the game's own · 2 set here                    Series X  76 values known                          │
 ├──────────────────────────────────────────────────────────────┬────────────────────────────────────────────────────┤
@@ -3008,7 +3008,7 @@ mod tests {
     /// rows.
     const GAME_NARROW: &str = "\
 ╭─────────────────────────────────────────────────────────────────────────────────────────────╮
-│ RAVANA 0.1.0-beta2 · game settings                                  1.0.2.1 · Xbox Series X │
+│ RAVANA 0.2.0-beta1 · game settings                                  1.0.2.1 · Xbox Series X │
 ├─────────────────────────────────────────────────────────────────────────────────────────────┤
 │ settings  76 of the game's own · 2 set here            Series X  76 values known            │
 ├──────────────────────────────────────────────────────┬──────────────────────────────────────┤
