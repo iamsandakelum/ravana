@@ -46,7 +46,8 @@
 //! free space of the other blocks still holds the reserve the kept textures
 //! keep after taking what they hold: no piece is cut from a block leaving,
 //! the textures in it move to the others (`super::tokens`, `super::copies`),
-//! and it goes once whole, a block not whole within 20 seconds staying;
+//! and it goes once whole, a block not whole within 20 seconds staying and
+//! not chosen again for a minute;
 //! neither pool keeps an empty block then. So the free space textures leave
 //! behind as the game drops them is given back to the card rather than
 //! standing in blocks some pieces still hold. The meter's longer line tells
@@ -539,6 +540,9 @@ struct Block {
     /// When it was chosen to leave the card, in milliseconds: no piece is
     /// cut from it then, and it goes once whole; none while it stays.
     leaving: Option<u64>,
+    /// When it last stayed after being chosen to leave, in milliseconds; 0
+    /// for never.
+    stayed: u64,
 }
 
 /// The blocks of one memory and the pieces resting before they are used
@@ -679,6 +683,7 @@ impl Pool {
         })?;
         if let Some(block) = self.blocks.get_mut(at).and_then(Option::as_mut) {
             block.leaving = None;
+            block.stayed = now_ms();
         }
         COUNTS[8].fetch_add(1, Ordering::Relaxed);
         Some((at, start))
@@ -691,6 +696,7 @@ impl Pool {
             heap,
             free: Ranges::new(size),
             leaving: None,
+            stayed: 0,
         });
         if let Some(at) = self.blocks.iter().position(Option::is_none) {
             self.blocks[at] = block;
@@ -1288,6 +1294,10 @@ const LEAVE_STEP: u64 = 128 << 20;
 /// The blocks leaving at once at most.
 const LEAVING_MOST: usize = 8;
 
+/// How long a block that stayed after being chosen to leave is not chosen
+/// again, in milliseconds, as what kept it is likely to keep it still.
+const STAYED_FOR_MS: u64 = 60_000;
+
 /// The blocks to choose in one sweep with the card's use `over` bytes past
 /// its target: one for every 128 MiB and one more, four at the most.
 pub fn leave_each(over: u64) -> usize {
@@ -1359,11 +1369,12 @@ pub fn to_leave(
 }
 
 impl Pool {
-    /// The blocks that may leave, as pool `index`: those not leaving and
-    /// not whole whose pieces hold half the block or less, each with the
-    /// bytes its pieces hold and those lying free in it; and the bytes
-    /// lying free in the blocks that stay.
-    fn candidates(&self, index: usize) -> (Vec<Candidate>, u64) {
+    /// The blocks that may leave at `now`, as pool `index`: those not
+    /// leaving, not whole and not staying for the last minute after being
+    /// chosen, whose pieces hold half the block or less, each with the bytes
+    /// its pieces hold and those lying free in it; and the bytes lying free
+    /// in the blocks that stay.
+    fn candidates(&self, index: usize, now: u64) -> (Vec<Candidate>, u64) {
         let size = self.block_size();
         let held: HashMap<usize, u64> = self.held_by_block().into_iter().collect();
         let mut found = Vec::new();
@@ -1378,7 +1389,8 @@ impl Pool {
             let lying = block.free.bytes();
             free = free.saturating_add(lying);
             let bytes = held.get(&at).copied().unwrap_or(0);
-            if bytes.saturating_mul(2) <= size {
+            let rested = block.stayed == 0 || now >= block.stayed.saturating_add(STAYED_FOR_MS);
+            if rested && bytes.saturating_mul(2) <= size {
                 found.push(((index, at), bytes, lying));
             }
         }
@@ -1402,6 +1414,7 @@ impl Pool {
                 .is_some_and(|since| now >= since.saturating_add(LEAVE_FOR_MS))
             {
                 block.leaving = None;
+                block.stayed = now;
                 stayed += 1;
             }
         }
@@ -1442,7 +1455,7 @@ fn leave(card: Option<(u64, u64)>, now: u64) -> Vec<Spot> {
         let mut candidates = Vec::new();
         let mut free = 0_u64;
         for (index, pool) in pools.iter().enumerate() {
-            let (found, lying) = lock(pool).candidates(index);
+            let (found, lying) = lock(pool).candidates(index, now);
             candidates.extend(found);
             free = free.saturating_add(lying);
         }
