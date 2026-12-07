@@ -210,7 +210,7 @@ impl Host {
             return;
         }
         let _turn = self.turn();
-        crate::memory::copy_queue::behind(&self.queue);
+        crate::memory::copy_queue::behind(&self.device, &self.queue);
         unsafe { self.queue.ExecuteCommandLists(lists) };
         self.sent(lists, "a submission");
     }
@@ -356,7 +356,7 @@ impl Host {
         let mut submitted = self.turn();
         let started = Instant::now();
         let value = number(&mut submitted);
-        crate::memory::copy_queue::behind(&self.queue);
+        crate::memory::copy_queue::behind(&self.device, &self.queue);
         unsafe { self.queue.ExecuteCommandLists(lists) };
         self.sent(lists, "a host submission");
         check("Signal", unsafe {

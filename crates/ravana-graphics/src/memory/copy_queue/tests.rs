@@ -176,3 +176,73 @@ fn sends_keep_what_they_write_until_they_have_run() {
     run_behind();
     assert!(super::finished() >= later);
 }
+
+/// On WARP beside the card: while bytes sent up on the card's copy queue
+/// are held back there behind a fence nothing has signalled, a submission
+/// of a host made on WARP runs and is waited for, its queue not told to
+/// wait for the copy queue's fence, which WARP's device would refuse and
+/// the run end on; once the fence is signalled, a submission of the card's
+/// host waits for the copies, which then have run.
+#[test]
+fn only_the_copy_queue_s_device_waits_for_it() {
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_FENCE_FLAG_NONE, ID3D12CommandAllocator, ID3D12Fence,
+        ID3D12GraphicsCommandList,
+    };
+    use windows::Win32::Graphics::Dxgi::{
+        CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter1, IDXGIFactory4,
+    };
+    let _turn = crate::tests::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let target = make(host, Kind::Unordered, 4096).unwrap();
+    let mut arenas = Arenas::new();
+    let mut made = Some(
+        Want {
+            length: 256,
+            own: false,
+        }
+        .make(host)
+        .unwrap(),
+    );
+    let piece = arenas.cut_from(256, &mut made, 0).unwrap();
+    piece.fill(&[0x66; 256]);
+    let copies = super::queue(host).unwrap();
+    let gate: ID3D12Fence = unsafe { host.device().CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap();
+    unsafe { copies.queue.Wait(&gate, 1) }.unwrap();
+    let up = Up {
+        to: target.resource.clone(),
+        at: 0,
+        from: piece.buffer.resource.clone(),
+        offset: piece.offset,
+        length: 256,
+    };
+    let sent = send(host, &[up], Vec::new()).unwrap();
+    assert!(super::finished() < sent);
+    let factory: IDXGIFactory4 =
+        unsafe { CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)) }.unwrap();
+    let adapter: IDXGIAdapter1 = unsafe { factory.EnumWarpAdapter() }.unwrap();
+    let warp = crate::host::Host::on(Some(&adapter)).unwrap();
+    let allocator: ID3D12CommandAllocator = unsafe {
+        warp.device()
+            .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)
+    }
+    .unwrap();
+    let list: ID3D12GraphicsCommandList = unsafe {
+        warp.device()
+            .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)
+    }
+    .unwrap();
+    unsafe { list.Close() }.unwrap();
+    assert!(warp.run_now(&[Some(list.cast().unwrap())]).is_ok());
+    assert!(super::finished() < sent);
+    unsafe { gate.Signal(1) }.unwrap();
+    let mut after = crate::list::host::HostList::fresh(host).unwrap();
+    assert!(after.close().is_ok());
+    assert!(host.run_now(&[after.command_list()]).is_ok());
+    after.recycle();
+    assert!(super::finished() >= sent);
+}
