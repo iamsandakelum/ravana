@@ -70,8 +70,9 @@ pub const LAST_SAMPLER: u32 = 2047;
 /// host's own: the tables it makes afresh for draws.
 pub const LEAST_SCRATCH: u32 = 262_144;
 
-/// The view limit at and above which a card is not capped.
-pub const UNCAPPED_VIEWS: u32 = 1_000_000;
+/// The views a view heap holds on a card that caps heaps; a null slot at
+/// or past it is a larger heap's, on a card that does not.
+pub const CAPPED_HEAP: u32 = 1_000_000;
 
 /// The scratch slots a view heap on a capped card whose null slot is
 /// `null_slot` keeps: `asked` where `RAVANA_DYNAMIC_SLOTS` gives them,
@@ -89,7 +90,7 @@ pub fn capped_scratch(null_slot: u32, asked: Option<u32>) -> u32 {
 /// on a card that does not cap its heaps, where the title's heap is shown
 /// whole and the scratch follows it.
 pub fn title_slots(null_slot: u32, asked: Option<u32>) -> u32 {
-    if null_slot >= UNCAPPED_VIEWS {
+    if null_slot >= CAPPED_HEAP {
         return 0;
     }
     null_slot - capped_scratch(null_slot, asked)

@@ -60,9 +60,9 @@ use crate::resource::placed::placed_texture;
 use crate::resource::targets::Shape;
 use crate::resource::tokens;
 
-/// The view limit at or above which a card is not capped, as translated
-/// programs are told.
-const UNCAPPED: u32 = ravana_programs::emit::binding::UNCAPPED_VIEWS;
+/// The view limit at or above which a card is not capped: the views a
+/// capped card's heap holds, as translated programs are told.
+const UNCAPPED: u32 = ravana_programs::emit::binding::CAPPED_HEAP;
 
 /// The least scratch a view heap keeps, as translated programs are told.
 const LEAST_SCRATCH: u32 = ravana_programs::emit::binding::LEAST_SCRATCH;
