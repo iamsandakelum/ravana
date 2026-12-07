@@ -407,4 +407,4 @@ fn host_program(
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

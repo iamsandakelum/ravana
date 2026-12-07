@@ -2,7 +2,8 @@
 //! to DXIL the PC's driver builds: the archives and containers the game
 //! ships its programs in, the pipeline pack, the RDNA2 machine code
 //! decoded, the front end that readies a program for lowering, the
-//! lowering itself, the DXIL writer and the cache of what was translated.
+//! lowering itself, the DXIL writer, the cache of what was translated, and
+//! the programs of Ravana's own that take some translations' place.
 
 pub mod archive;
 pub mod cache;
@@ -24,6 +25,7 @@ mod node_test;
 pub mod pack;
 pub mod picked;
 pub mod prepare;
+pub mod replace;
 pub mod signature;
 pub mod stage_io;
 pub mod trace;

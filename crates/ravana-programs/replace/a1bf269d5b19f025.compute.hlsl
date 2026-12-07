@@ -11,12 +11,15 @@
 // land, an order the console's waves may give as well.
 //
 // Bindings as the translation declares them: user data 4 and 5 the tables, 6 the groups along X of a
-// folded dispatch; both heaps by index, a table's view at its byte offset over 32, clamped to the null slot
-// of the card's heap.
+// folded dispatch; both heaps by index, a table's view at its byte offset over 32; a title slot at or
+// past those the card's heap keeps reads its null slot, as in translations.
+//
+// interface: user data b0 space0 7 dwords [4:table/0/0 5:table/1/0 6:DispatchFold/0/0]; constant buffers b space1 []; raw views t space1 []; raw views u space1 []; structures t space1 []; ordered views from u0 of spaces []; samplers none space0 []
 
 cbuffer UserData : register(b0, space0) { uint4 user[2]; };
 
 static const uint NULL_SLOT = 999999u;
+static const uint TITLE_SLOTS = 737855u;
 static const uint FOLD_ROW = 65535u;
 static const uint SHARED_DWORDS = 640u;
 static const uint TOTALS = 1024u;
@@ -24,8 +27,13 @@ static const uint STARTS = 320u;
 
 groupshared uint shared_words[640];
 
-// The heap slot of the descriptor at byte `at` of the table whose user word is `table`.
-uint table_slot(uint table, uint at) { return min((table + at) >> 5u, NULL_SLOT); }
+// The heap slot of the descriptor at byte `at` of the table whose user word is `table`: the null slot at
+// or past the title slots the card's heap keeps, of a table starting below them.
+uint table_slot(uint table, uint at)
+{
+    uint index = (table + at) >> 5u;
+    return ((table >> 5u) < TITLE_SLOTS && TITLE_SLOTS <= index) ? NULL_SLOT : min(index, NULL_SLOT);
+}
 
 // Group memory at byte `byte`: 0 past the console's allocation.
 uint shared_at(uint byte) { uint dword = byte >> 2u; return dword < SHARED_DWORDS ? shared_words[dword] : 0u; }

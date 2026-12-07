@@ -27,7 +27,7 @@ const FSSM_BLOB: u32 = 0x0c;
 
 /// The words of a compute program storing 7 at each thread's dword of its
 /// root view.
-fn storing() -> Vec<u32> {
+pub(crate) fn storing() -> Vec<u32> {
     let mut words = vec![
         sop1("s_mov_b32", 8, 4),
         sop1("s_mov_b32", 9, 5),
@@ -45,7 +45,7 @@ fn storing() -> Vec<u32> {
 /// An `ACCC` part's data: the `FSPX` program running `words` in a group of
 /// 64 threads, in waves of 32 lanes when `wave32`, reading a root view for
 /// writing at user data [`VIEW_WORD`] in root slot [`SLOT`].
-fn fspx(words: &[u32], wave32: bool) -> Vec<u8> {
+pub(crate) fn fspx(words: &[u32], wave32: bool) -> Vec<u8> {
     let code: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
     let mut registers = vec![0; 0x1C];
     for (at, count) in [(0x0C, 64_u16), (0x0E, 1), (0x10, 1)] {
