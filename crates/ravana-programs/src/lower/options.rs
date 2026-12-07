@@ -20,12 +20,38 @@ pub mod float_forms {
     pub const ZERO_SIGN: u32 = 16;
 }
 
+/// What the title's ray-tracing node tests find.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum NodeTests {
+    /// The title's structure builder runs, so the structures in its
+    /// memory are built: each test reads its node.
+    Read,
+    /// They are not built: every test misses at once and reads nothing,
+    /// a box entering no child and anything else the triangle's miss, so
+    /// a walk ends at its first node.
+    Missed,
+    /// They are not built, and the program's rays only ask whether
+    /// something lies on their way: a box enters one child, a stand-in
+    /// triangle that every triangle test hits near the ray's end, so a
+    /// ray is occluded as the built structures would mostly have it
+    /// where such rays are traced; nothing is read.
+    Occluded,
+}
+
 /// Facts about the host a program is lowered for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct HostFacts {
     /// The view heap's slot of a view of nothing, which view indices past
     /// the heap read; 0 for none.
     pub null_slot: u32,
+    /// The slots, from 0, a capped card's view heap keeps for the title's
+    /// own, the host's scratch slots lying past them whatever the title's
+    /// heap: a view index of a title slot at or past it, as a program
+    /// computes one into the heap or into a table starting among the
+    /// title's slots, reads the null slot rather than one of the slots the
+    /// host keeps there for itself; 0 for none, on a card that does not cap
+    /// its heaps.
+    pub title_slots: u32,
     /// The float forms the host's own operations stand for, the bits of
     /// [`float_forms`]; 0 for none.
     pub float_forms: u32,
@@ -119,6 +145,10 @@ pub struct LowerSwitches {
     /// target's format: four 32-bit values each unless the host sets it
     /// for a pipeline; no switch reads it.
     pub colour_exports: ColourExports,
+    /// What the title's ray-tracing node tests find: missed while its
+    /// structure builder does not run, as its structures are then never
+    /// built, a program of shadow rays meeting a stand-in occluder.
+    pub node_tests: NodeTests,
 }
 
 impl Default for LowerSwitches {
@@ -143,6 +173,7 @@ impl Default for LowerSwitches {
             section_joins: true,
             quad_mask: None,
             colour_exports: ColourExports::default(),
+            node_tests: NodeTests::Missed,
         }
     }
 }

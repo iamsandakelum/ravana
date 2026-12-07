@@ -26,6 +26,7 @@ use windows::Win32::Graphics::Direct3D12::{
 };
 
 use super::buffers::{self, Copies};
+use super::past_title::{self, Past};
 use super::plan::{DESCRIPTOR_DWORDS, SlotPlan};
 use super::tables::Inline;
 use super::words::{self, Bound, BoundHeap, HostWords};
@@ -272,6 +273,11 @@ pub trait Heaps: Copies {
     /// The slots the PC heap of the title view heap bound mirrors; none
     /// without one.
     fn mirrored(&self) -> Option<u32>;
+    /// The PC view heap's null slot, which a table read as the null slot
+    /// starts at; none without one, such a table then read where it lies.
+    fn null_slot(&self) -> Option<u32> {
+        None
+    }
     /// Makes `table` afresh in scratch slots of the PC heap of the view
     /// heap bound, its entries readied: the byte offset of its first slot
     /// from the heap's start, in the title's descriptor size; none when no
@@ -336,6 +342,40 @@ pub enum Table {
     },
     /// Neither: read where the title's slots are.
     Skipped,
+    /// Read as the null slot: a table the PC heap cannot make afresh,
+    /// starting at or past the title slots it mirrors, of which it has none.
+    Null,
+}
+
+/// The first and last title slots the table of `slot` starting at title
+/// `handle` reaches in the title view heap `heap`, its declared entries
+/// counted; none where the heap does not hold it.
+fn reach(slot: &SlotPlan, handle: u64, heap: BoundHeap) -> Option<(u64, u64)> {
+    let offset = heap.offset(handle)?;
+    let first = u64::from(offset) / heap.descriptor.max(1);
+    Some((first, first + u64::from(slot.highest / DESCRIPTOR_DWORDS)))
+}
+
+/// Whether the table of `slot` starting at title `handle` in the title
+/// view heap `views` reaches title slots at or past `from`, the mirrored
+/// ones its PC heap shows or fewer, its declared entries counted; not
+/// without a bound heap or a place to count from.
+fn reaches_past(slot: &SlotPlan, handle: u64, views: Option<BoundHeap>, from: Option<u32>) -> bool {
+    let (Some(heap), Some(from)) = (views, from) else {
+        return false;
+    };
+    reach(slot, handle, heap).is_some_and(|(_, last)| last >= u64::from(from))
+}
+
+/// A table the PC heap cannot make afresh, starting at title slot
+/// `first`: read as the null slot where that is at or past the `mirrored`
+/// title slots it shows, else where it lies.
+fn unmade(first: u64, mirrored: u32) -> Table {
+    if first >= u64::from(mirrored) {
+        Table::Null
+    } else {
+        Table::Skipped
+    }
 }
 
 /// The descriptor of its table `view` picks: its byte offset and the root
@@ -359,10 +399,11 @@ fn picked(view: &View, roots: &[Root]) -> u32 {
 /// 3.6.2 steps 1 and 3.1 to 3.2, in the title view heap `views`, whose PC
 /// heap mirrors `mirrored` slots, the views picked by a root constant read
 /// from `roots`: afresh when it holds a constant buffer or reaches past
-/// the mirrored slots; then skipped when it is not on a descriptor's
-/// boundary, or would take more than 2^18 slots or reach past the heap,
-/// said once. Mirrored otherwise, and when no bound view heap with a PC
-/// heap holds it.
+/// the mirrored slots; then, when it is not on a descriptor's boundary or
+/// would take more than 2^18 slots or reach past the heap, said once, read
+/// as the null slot where it starts past the mirrored slots, as the title
+/// slots there have no slot of their own, else where it lies. Mirrored
+/// otherwise, and when no bound view heap with a PC heap holds it.
 pub fn table_of(
     slot: &SlotPlan,
     handle: u64,
@@ -373,17 +414,14 @@ pub fn table_of(
     let (Some(heap), Some(mirrored)) = (views, mirrored) else {
         return Table::Mirrored;
     };
-    let Some(offset) = heap.offset(handle) else {
+    let Some((first, last)) = reach(slot, handle, heap) else {
         return Table::Mirrored;
     };
-    let descriptor = heap.descriptor.max(1);
-    let first = u64::from(offset) / descriptor;
-    let last = first + u64::from(slot.highest / DESCRIPTOR_DWORDS);
     if !slot.cbv && last < u64::from(mirrored) {
         return Table::Mirrored;
     }
-    if !u64::from(offset).is_multiple_of(descriptor) {
-        return Table::Skipped;
+    if !(handle - heap.start).is_multiple_of(heap.descriptor.max(1)) {
+        return unmade(first, mirrored);
     }
     let mut selected: Vec<u32> = slot.views.iter().map(|view| picked(view, roots)).collect();
     selected.sort_unstable();
@@ -396,9 +434,9 @@ pub fn table_of(
     let count = highest.saturating_add(1);
     if count > MOST_FRESH || first + u64::from(count) > heap.count {
         if !TOO_WIDE_SAID.swap(true, Ordering::Relaxed) {
-            tracing::warn!(target: "d3d12", count, "a table to make afresh reaches past what scratch slots or its heap hold: it is read where it lies");
+            tracing::warn!(target: "d3d12", count, first, mirrored, "a table to make afresh reaches past what scratch slots or its heap hold: it is read where it lies, or as the null slot where it starts past the mirrored slots");
         }
-        return Table::Skipped;
+        return unmade(first, mirrored);
     }
     Table::Fresh { count, selected }
 }
@@ -772,10 +810,14 @@ fn ordered_tables(stages: &[StageBinding], views: u64) -> Vec<Bind> {
 
 /// Makes the tables of `stage` for a draw from `inputs`, the bound heaps
 /// being `bound`, spec 06 3.6.2: those made afresh, as (root slot, byte
-/// offset of the first slot), the rest readied, each part timed on
-/// `laps`, each table first told to the mesh records' notes, and what
-/// they were told to the census when it is taken; none when a table made
-/// afresh finds no free scratch slots, said once, dropping the call.
+/// offset of the first slot), and those read as the null slot, as the
+/// null slot's, the rest readied, each part timed on `laps`, each table
+/// first told to the mesh records' notes, and what they were told to the
+/// census when it is taken; the tables reaching title slots past the
+/// mirrored ones, and those read from the mirrored slots past the ones a
+/// heap keeping the spec's scratch would show, noted by program. None when
+/// a table made afresh finds no free scratch slots, said once, dropping
+/// the call.
 fn tables(
     stage: &StageBinding,
     inputs: &Inputs<'_>,
@@ -785,6 +827,9 @@ fn tables(
     let stores = stage.translation.stores.any;
     let plan = &stage.plan;
     let mirrored = heaps.mirrored();
+    let between = mirrored
+        .zip(heaps.null_slot())
+        .and_then(|(mirrored, null)| past_title::between_from(null, mirrored));
     laps.lap(Part::Plan as usize);
     let mut fresh = Inline::default();
     let census = super::census::on();
@@ -802,6 +847,9 @@ fn tables(
         match table_of(slot, *handle, inputs.roots, bound[0], mirrored) {
             Table::Mirrored => {
                 met.mirrored += 1;
+                if reaches_past(slot, *handle, bound[0], between) {
+                    past_title::note(&stage.shader.short, Past::Between);
+                }
                 for entry in &slot.entries {
                     heaps.ready(*handle, entry.offset, stores);
                 }
@@ -810,6 +858,9 @@ fn tables(
             Table::Fresh { count, selected } => {
                 met.fresh += 1;
                 met.slots += u64::from(count);
+                if reaches_past(slot, *handle, bound[0], mirrored) {
+                    past_title::note(&stage.shader.short, Past::Afresh);
+                }
                 let table = Fresh {
                     handle: *handle,
                     count,
@@ -826,7 +877,19 @@ fn tables(
                 fresh.push((u32::from(slot.slot), offset));
                 laps.lap(Part::Fresh as usize);
             }
-            Table::Skipped => met.skipped += 1,
+            Table::Skipped => {
+                met.skipped += 1;
+                if reaches_past(slot, *handle, bound[0], mirrored) {
+                    past_title::note(&stage.shader.short, Past::InPlace);
+                }
+            }
+            Table::Null => {
+                met.skipped += 1;
+                past_title::note(&stage.shader.short, Past::Null);
+                if let Some(null) = heaps.null_slot() {
+                    fresh.push((u32::from(slot.slot), null.saturating_mul(DESCRIPTOR_BYTES)));
+                }
+            }
         }
     }
     if census {

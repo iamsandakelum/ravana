@@ -2,9 +2,12 @@
 //! written, the names given and the one-colour check.
 
 use super::indirect::words;
-use super::pixels::{half_float, png, rgb, scaled, small_float, texel};
+use super::pixels::{half_float, non_finite, png, rgb, scaled, small_float, texel};
 use super::views::{covers, told};
-use super::{Frame, MOST_BURST, NOT_BEGUN, burst_of, file_name, in_burst, uniform};
+use super::{
+    Counted, Frame, MOST_BURST, NOT_BEGUN, burst_of, file_name, first_call, in_burst, keep_whole,
+    non_finite_lines, uniform, whole,
+};
 use crate::descriptor::view::{TitleView, with_address};
 
 /// Frame 1, `width` by `height` in `format`, holding `pixels`, not the
@@ -20,6 +23,7 @@ fn frame(width: u32, height: u32, format: u32, pixels: Vec<u8>) -> Frame {
         row_bytes,
         pixels,
         tag: None,
+        writer: None,
     }
 }
 
@@ -240,4 +244,82 @@ fn bursts_read_and_hold_their_frames() {
     assert!(!in_burst(530, 500, 30));
     assert!(!in_burst(499, 500, 30));
     assert!(!in_burst(500, NOT_BEGUN, 30));
+}
+
+/// Half-float texels count as NaN where any channel is one, as infinite
+/// where one is infinite and none a NaN, alpha included; a texture of a
+/// format not read is not counted.
+#[test]
+fn counts_nans_and_infinities() {
+    let half = |bits: [u16; 4]| bits.into_iter().flat_map(u16::to_le_bytes);
+    let pixels: Vec<u8> = half([0x3C00, 0x3C00, 0x3C00, 0x3C00])
+        .chain(half([0x7E00, 0x3C00, 0x3C00, 0x3C00]))
+        .chain(half([0x7C00, 0x3C00, 0xFC00, 0x3C00]))
+        .chain(half([0x3C00, 0x3C00, 0x3C00, 0x7E01]))
+        .collect();
+    assert_eq!(non_finite(&frame(4, 1, 10, pixels)), Some((2, 1, 4)));
+    let ordinary = frame(2, 1, 28, vec![0, 0, 0, 255, 255, 255, 255, 255]);
+    assert_eq!(non_finite(&ordinary), Some((0, 0, 2)));
+    assert_eq!(non_finite(&frame(1, 1, 71, vec![0; 8])), None);
+}
+
+/// The call that first wrote a texture is the first call of its writer's
+/// list after the line saying it writes it, the list's other lines and
+/// other lists' calls passed over; the counts name the first texture
+/// holding NaN or infinity in the order first written with that call, then
+/// every texture, one not read said so.
+#[test]
+fn names_the_first_texture_holding_nan() {
+    let calls = "list 7 writes t000 f10 64x64 in state 0x4
+list 7 dispatch 8x8x1 [compute aaaaaaaaaaaaaaaa]
+list 9 writes t001 f10 64x64 in state 0x8
+list 8 dispatch 1x1x1 [compute bbbbbbbbbbbbbbbb]
+list 9   roots: 0 table 0x10
+list 9 writes t002 f10 64x64 in state 0x8
+list 9 dispatch 4x4x1 [compute cccccccccccccccc]";
+    assert_eq!(
+        first_call(calls, "t001", 9).as_deref(),
+        Some("dispatch 4x4x1 [compute cccccccccccccccc]")
+    );
+    assert_eq!(
+        first_call(calls, "t000", 7).as_deref(),
+        Some("dispatch 8x8x1 [compute aaaaaaaaaaaaaaaa]")
+    );
+    assert_eq!(first_call(calls, "t005", 7), None);
+    let counted = |tag: &str, writer: u64, counts: Option<(u64, u64, u64)>| Counted {
+        tag: tag.to_owned(),
+        writer: Some(writer),
+        counts,
+    };
+    let textures = [
+        counted("t000-f10-64x64", 7, Some((0, 0, 4096))),
+        counted("t001-f10-64x64", 9, Some((3, 1, 4096))),
+        counted("t002-f45-64x64", 9, None),
+    ];
+    assert_eq!(
+        non_finite_lines(&textures, calls),
+        [
+            "first holding NaN or infinity: t001-f10-64x64, written first by list 9: dispatch 4x4x1 [compute cccccccccccccccc]",
+            "t000-f10-64x64 list 7: nan 0 inf 0 of 4096",
+            "t001-f10-64x64 list 9: nan 3 inf 1 of 4096",
+            "t002-f45-64x64 list 9: not read",
+        ]
+    );
+    assert_eq!(
+        non_finite_lines(&textures[..1], calls)[0],
+        "no texture holds NaN or infinity"
+    );
+}
+
+/// A frame the frame watch keeps whole is kept, its textures noted
+/// whatever `RAVANA_CAPTURE_TARGETS` says, and no other frame with it.
+#[test]
+fn frames_kept_whole_note_their_textures() {
+    let frame = u64::MAX - 7;
+    assert!(!whole(frame));
+    keep_whole(frame);
+    assert!(whole(frame));
+    assert!(super::wanted(frame));
+    assert!(super::targets::noting(frame));
+    assert!(!whole(frame - 1));
 }

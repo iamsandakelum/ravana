@@ -84,6 +84,8 @@ struct Slots {
     strides: Option<u64>,
     /// The addresses root unordered views were declared written from.
     declared: Vec<u64>,
+    /// The view heap's null slot; none without one.
+    null: Option<u32>,
 }
 
 /// What title memory by address was asked with.
@@ -128,6 +130,10 @@ impl Heaps for Slots {
 
     fn mirrored(&self) -> Option<u32> {
         self.mirrored
+    }
+
+    fn null_slot(&self) -> Option<u32> {
+        self.null
     }
 
     fn fresh(&mut self, table: &Fresh<'_>) -> Option<u32> {
@@ -612,8 +618,9 @@ fn slot_plan(offsets: &[u32], cbv: bool, views: Vec<View>) -> SlotPlan {
 /// slots without constant buffers is mirrored; one holding a constant
 /// buffer, or reaching past the mirrored slots, is made afresh over as
 /// many descriptors as it reads, those a root constant picks among them;
-/// off a descriptor's boundary, or reaching past the heap, it is skipped;
-/// without a view heap holding it, mirrored.
+/// off a descriptor's boundary, or reaching past the heap, it is skipped,
+/// read as the null slot where it starts past the mirrored slots; without
+/// a view heap holding it, mirrored.
 #[test]
 fn decides_tables() {
     let roots = vec![Root::Constants(vec![0, 3])];
@@ -645,6 +652,14 @@ fn decides_tables() {
     );
     assert_eq!(
         table_of(&constants, at(999), &roots, Some(BOUND), mirrored),
+        Table::Null
+    );
+    assert_eq!(
+        table_of(&constants, at(150) + 4, &roots, Some(BOUND), mirrored),
+        Table::Null
+    );
+    assert_eq!(
+        table_of(&plain, at(99) + 4, &roots, Some(BOUND), mirrored),
         Table::Skipped
     );
     let picking = slot_plan(
@@ -736,6 +751,62 @@ fn makes_tables_afresh() {
         &mut kept
     ));
     assert_eq!(kept.0.len(), 0);
+}
+
+/// Title slots past the mirrored ones have no slot of their own: a table
+/// starting there that cannot be made afresh, off a descriptor's
+/// boundary, has its user word give the null slot, readying nothing,
+/// while one there that can be is made afresh and its word gives the
+/// place of its slots; without a null slot the first is read where it
+/// lies.
+#[test]
+fn reads_tables_past_the_mirrored_slots_as_the_null_slot() {
+    let stage = program_stage(
+        vec![
+            word(0, 1, WordKind::Table, 0),
+            word(1, 2, WordKind::Table, 0),
+        ],
+        vec![
+            entry(1, 0, ResourceKind::Srv),
+            entry(2, 0, ResourceKind::Srv),
+        ],
+        (Vec::new(), Vec::new(), Vec::new()),
+        Vec::new(),
+    );
+    let mut roots = vec![Root::None; 3];
+    roots[1] = Root::Table(HEAP + 32 * 150 + 16);
+    roots[2] = Root::Table(HEAP + 32 * 120);
+    let inputs = inputs(&roots);
+    let mut words = Vec::new();
+    for null in [Some(999), None] {
+        let mut heaps = Slots {
+            mirrored: Some(100),
+            tables: 1,
+            null,
+            ..Slots::default()
+        };
+        let mut kept = Kept::default();
+        assert!(bind_stage(
+            &stage,
+            &inputs,
+            [Some(BOUND), None],
+            (&mut heaps, &Zero),
+            &mut kept
+        ));
+        assert_eq!(heaps.made, [(HEAP + 32 * 120, 1, Vec::new(), false)]);
+        assert_eq!(heaps.readied, [] as [(u64, u32); 0]);
+        words.push(kept.0);
+    }
+    let constants = |first: u32| {
+        vec![(
+            false,
+            Bind::Constants {
+                parameter: 0,
+                words: vec![first, 0x80_0000, 0, 0],
+            },
+        )]
+    };
+    assert_eq!(words, [constants(999 * 32), constants(32 * 150 + 16)]);
 }
 
 /// A root view a draw binds at host `parameter`.

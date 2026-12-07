@@ -188,6 +188,8 @@ mod tests {
         floats.host.float_forms = 0x17;
         let mut null = options;
         null.host.null_slot = 999_999;
+        let mut title = options;
+        title.host.title_slots = 737_855;
         let mut twins = options;
         twins.host.raw_twins = 1 << 21;
         let mut early = options;
@@ -202,6 +204,7 @@ mod tests {
             ("widest wave", host),
             ("float forms", floats),
             ("null slot", null),
+            ("title slots", title),
             ("raw twins", twins),
             ("early depth", early),
             ("f16 nearest", nearest),

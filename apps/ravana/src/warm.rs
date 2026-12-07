@@ -272,10 +272,13 @@ const BOOK_SAMPLERS: &str = "static-samplers.txt";
 /// RT cores has had its pipelines built in this home.
 const RT_CORES_MARK: &str = "rt-cores-warmed.txt";
 
-/// The pipelines of the game's pipeline pack the first minutes of a new
-/// game ask for, by key in hex, a line each: before play a home builds
-/// these with those its own earlier play asked for, so a PC's first start
-/// builds before play what play asks for first, as its later starts do.
+/// The pipelines play asks for on any PC, by key in hex, a line each: of
+/// the game's pipeline pack and of the book of created pipelines, those a
+/// new game's first minutes ask for and those play on the saves Ravana is
+/// tried on went on to ask for. Before play a home builds these with those
+/// its own earlier play asked for, the pack's from its first start and the
+/// book's once play has recorded it, so play seldom makes a pipeline the
+/// first time it draws with it.
 const FIRST_PIPELINES: &str = include_str!("warm/first-pipelines.txt");
 
 /// The static samplers the game's play meets, a line each as the runtime
@@ -2150,8 +2153,8 @@ fn slow_of(text: &str) -> HashMap<String, (u32, u32)> {
 /// Ravana's own environment, as `set` says of each, does not set, so that
 /// the warm builds what the game runs.
 fn warm_environment(config: &Config, set: impl Fn(&str) -> bool) -> Vec<(&'static str, String)> {
-    let (series, dlss) = crate::run::dlss_facts(config);
-    crate::run::unset(config.graphics.environment(series, dlss), set)
+    let (series, dlss, card_bytes) = crate::run::dlss_facts(config);
+    crate::run::unset(config.graphics.environment(series, dlss, card_bytes), set)
 }
 
 /// A process of the image building `records`, or telling the keys of the
@@ -2985,8 +2988,8 @@ pub(crate) mod tests {
         );
     }
 
-    /// The first minutes' pipelines are keys of 32 hex digits, one a line,
-    /// and every home asks for them besides its own early list.
+    /// The pipelines play asks for on any PC are keys of 32 hex digits, one
+    /// a line, and every home asks for them besides its own early list.
     #[test]
     fn every_home_asks_for_the_first_minutes_pipelines() {
         let first: Vec<&str> = FIRST_PIPELINES.lines().collect();
@@ -3000,6 +3003,35 @@ pub(crate) mod tests {
         let asked = Order::read(empty.path()).asked;
         assert_eq!(asked.len(), first.len());
         assert!(first.iter().all(|key| asked.contains(*key)));
+    }
+
+    /// The two pipelines a run made in play for 2.8 and 2.3 s, holding its
+    /// frames for 1.5 s and 0.8 s, records of the pack and of the book of
+    /// created pipelines that no earlier play in its home had asked for, are
+    /// asked for by every home, and a warm before play of a home whose book
+    /// holds them builds them among earlier play's, first.
+    #[test]
+    fn the_pipelines_play_made_late_are_warmed() {
+        let made = [
+            "a629722848e986c322d71a2038e9d6ef",
+            "aba784be6bc92c18939cdc0bb05d9804",
+        ];
+        let home = tempfile::tempdir().unwrap();
+        let order = Order::read(home.path());
+        assert!(made.iter().all(|key| order.asked.contains(*key)));
+        let keys: Vec<Option<String>> = [
+            "00000000000000000000000000000001",
+            made[0],
+            "00000000000000000000000000000002",
+            made[1],
+        ]
+        .map(|key| Some(key.to_owned()))
+        .to_vec();
+        let (sorted, asked) = order.sorted(vec![0, 1, 2, 3], &keys, None);
+        assert_eq!(asked, 2);
+        let mut first = sorted[..asked].to_vec();
+        first.sort_unstable();
+        assert_eq!(first, [1, 3]);
     }
 
     /// The book of created pipelines' share of the one count holds only

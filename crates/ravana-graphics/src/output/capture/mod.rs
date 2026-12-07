@@ -12,7 +12,13 @@
 //! shown alone has the swap chain's buffer it was drawn into kept too, as
 //! the screen showed it, the logo included; a frame of two planes is kept
 //! as the screen showed it. The first frame kept that is not all one
-//! colour is said. The copies are read and saved on a thread of their own.
+//! colour is said. The frame watch (`super::frame_watch`) keeps a frame
+//! whole, every texture it draws and its calls with it, without these
+//! switches. The copies are read and saved on a thread of their own, and
+//! the NaNs and infinities each texture a kept frame drew holds are
+//! counted into `frame-<process>-<frame>-nonfinite.txt`, the first such
+//! texture, in the order first written, named with the call that first
+//! wrote it.
 
 pub mod at;
 pub mod indirect;
@@ -63,6 +69,10 @@ static WORLD_FRAMES: AtomicU64 = AtomicU64::new(0);
 
 /// Frames to keep found while playing.
 static FOUND: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+
+/// Frames the frame watch keeps whole: every texture they draw and their
+/// calls with them, whatever `RAVANA_CAPTURE_TARGETS` says.
+static WHOLE: Mutex<Vec<u64>> = Mutex::new(Vec::new());
 
 /// Whether a frame kept has shown more than one colour yet.
 static SHOWN_SOMETHING: AtomicBool = AtomicBool::new(false);
@@ -152,6 +162,27 @@ pub fn wanted(number: u64) -> bool {
             .contains(&number)
 }
 
+/// Keeps the title's frame `number` whole, as `RAVANA_CAPTURE_TARGETS`
+/// keeps a frame: its picture, every texture it draws and its calls.
+pub fn keep_whole(number: u64) {
+    WHOLE
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .push(number);
+    FOUND
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .push(number);
+}
+
+/// Whether the title's frame `number` is one the frame watch keeps whole.
+pub(super) fn whole(number: u64) -> bool {
+    WHOLE
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .contains(&number)
+}
+
 /// Begins the burst `RAVANA_CAPTURE_BURST` asks for at the frame after
 /// `number` once its time has come on the clock given, said once.
 fn begin_burst(number: u64) {
@@ -232,6 +263,9 @@ pub struct Frame {
     pub pixels: Vec<u8>,
     /// What a texture the frame drew is named by, none for the frame.
     pub tag: Option<String>,
+    /// The list that first wrote a texture the frame drew, none for the
+    /// frame.
+    pub writer: Option<u64>,
 }
 
 /// A texture's copy recorded into a list, read once the list has run.
@@ -251,6 +285,9 @@ pub struct Copy {
     row_bytes: u64,
     /// What a texture the frame drew is named by, none for the frame.
     pub tag: Option<String>,
+    /// The list that first wrote a texture the frame drew, none for the
+    /// frame.
+    pub writer: Option<u64>,
 }
 
 /// The location of `resource`'s first level, or of `footprint` in it
@@ -364,6 +401,7 @@ impl Copy {
             rows,
             row_bytes,
             tag: None,
+            writer: None,
         })
     }
 
@@ -396,13 +434,15 @@ impl Copy {
             row_bytes,
             pixels,
             tag: self.tag.clone(),
+            writer: self.writer,
         })
     }
 }
 
 /// Reads `copies`, made by a list of the title's frame `number` that has
 /// run, and saves them on a thread of their own, the frame's indirect
-/// records first; a copy that cannot be read is said.
+/// records first and the NaNs and infinities of the textures it drew
+/// last; a copy that cannot be read is said.
 pub fn keep(number: u64, copies: Vec<Copy>) {
     if copies.is_empty() {
         return;
@@ -411,17 +451,133 @@ pub fn keep(number: u64, copies: Vec<Copy>) {
         .name(String::from("ravana capture"))
         .spawn(move || {
             indirect::write(number);
+            let mut counted = Vec::new();
             for copy in &copies {
                 match copy.read(number) {
-                    Ok(frame) => save(&frame),
+                    Ok(frame) => {
+                        if let Some(tag) = frame.tag.clone() {
+                            counted.push(Counted {
+                                tag,
+                                writer: frame.writer,
+                                counts: pixels::non_finite(&frame),
+                            });
+                        }
+                        save(&frame);
+                    }
                     Err(error) => {
                         tracing::warn!(target: "host", frame = number, %error, "a kept frame could not be read");
                     }
                 }
             }
+            write_non_finite(number, &counted);
         });
     if let Err(error) = spawned {
         tracing::warn!(target: "host", %error, "no thread to keep a frame");
+    }
+}
+
+/// A texture a kept frame drew, counted: its tag, the list that first
+/// wrote it, and its NaNs, infinities and texels where its format is read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Counted {
+    /// What it is named by.
+    tag: String,
+    /// The list that first wrote it.
+    writer: Option<u64>,
+    /// Its NaNs, infinities and texels, where its format is read.
+    counts: Option<(u64, u64, u64)>,
+}
+
+/// The call that first wrote the texture of order `order`, such as
+/// `t014`, in `calls`, a kept frame's order of calls: the first call of
+/// list `writer` after the line saying that list writes it.
+fn first_call(calls: &str, order: &str, writer: u64) -> Option<String> {
+    let list = format!("list {writer} ");
+    let marker = format!("{list}writes {order} ");
+    let mut lines = calls.lines().skip_while(|line| !line.starts_with(&marker));
+    lines.next()?;
+    lines
+        .filter_map(|line| line.strip_prefix(&list))
+        .find(|rest| !rest.starts_with(' ') && !rest.starts_with("writes "))
+        .map(str::to_owned)
+}
+
+/// The lines of `frame-<process>-<frame>-nonfinite.txt` for the textures
+/// `counted` in the order first written, the frame's `calls` naming the
+/// call that first wrote the first holding NaN or infinity: that first,
+/// then a line for each texture.
+fn non_finite_lines(counted: &[Counted], calls: &str) -> Vec<String> {
+    let first = counted.iter().find(|texture| {
+        texture
+            .counts
+            .is_some_and(|(nan, inf, _)| nan > 0 || inf > 0)
+    });
+    let head = first.map_or_else(
+        || String::from("no texture holds NaN or infinity"),
+        |texture| {
+            let order = texture.tag.split('-').next().unwrap_or_default();
+            let call = texture
+                .writer
+                .and_then(|writer| first_call(calls, order, writer))
+                .unwrap_or_else(|| String::from("not in the calls"));
+            format!(
+                "first holding NaN or infinity: {}, written first by list {}: {call}",
+                texture.tag,
+                texture
+                    .writer
+                    .map_or_else(|| String::from("?"), |writer| writer.to_string())
+            )
+        },
+    );
+    std::iter::once(head)
+        .chain(counted.iter().map(|texture| {
+            let writer = texture
+                .writer
+                .map_or_else(String::new, |writer| format!(" list {writer}"));
+            match texture.counts {
+                Some((nan, inf, texels)) => {
+                    format!("{}{writer}: nan {nan} inf {inf} of {texels}", texture.tag)
+                }
+                None => format!("{}{writer}: not read", texture.tag),
+            }
+        }))
+        .collect()
+}
+
+/// Writes the NaNs and infinities of the textures `counted` that the
+/// title's frame `number` drew beside its pictures, and says the first
+/// holding any, or that none does.
+fn write_non_finite(number: u64, counted: &[Counted]) {
+    if counted.is_empty() {
+        return;
+    }
+    let Ok(config) = ravana_core::Config::load(&ravana_core::ConfigOverrides::default()) else {
+        return;
+    };
+    let process = std::process::id();
+    let calls = std::fs::read_to_string(
+        config
+            .logs_dir()
+            .join(format!("frame-{process}-{number}-calls.txt")),
+    )
+    .unwrap_or_default();
+    let lines = non_finite_lines(counted, &calls);
+    let path = config
+        .logs_dir()
+        .join(format!("frame-{process}-{number}-nonfinite.txt"));
+    if let Err(error) = std::fs::write(&path, lines.join("\n") + "\n") {
+        tracing::warn!(target: "host", %error, "the NaNs of a kept frame's textures could not be written");
+    }
+    let held = counted.iter().any(|texture| {
+        texture
+            .counts
+            .is_some_and(|(nan, inf, _)| nan > 0 || inf > 0)
+    });
+    let first = lines.first().map_or("", String::as_str);
+    if held {
+        tracing::warn!(target: "host", frame = number, first, "textures the kept frame drew hold NaN or infinity");
+    } else {
+        tracing::info!(target: "host", frame = number, textures = counted.len(), "no texture the kept frame drew holds NaN or infinity");
     }
 }
 

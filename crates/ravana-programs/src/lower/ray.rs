@@ -8,10 +8,18 @@
 //! or a triangle's watertight hit, its distance, denominator and two
 //! weights. Nodes come from the host buffer the descriptor names, or from
 //! title memory through the memory directory, where a page with no copy
-//! reads zeros and the boxes it holds miss.
+//! reads zeros and the boxes it holds miss. While the title's structure
+//! builder does not run, its structures are never built and their memory
+//! holds whatever was there: then every test misses at once and reads
+//! nothing, so a walk ends at its first node, and the program of shadow
+//! rays meets a stand-in occluder instead, so that what its shadow maps
+//! leave in shade stays shaded. A listed program's walks then start at a
+//! constant root rather than the one the structure's header holds
+//! ([`unbuilt_root`]).
 
 use super::attempt::Attempt;
 use super::descriptor::Need;
+use super::options::NodeTests;
 use crate::dxil::op::Operation;
 use crate::dxil::{self, Binary, Predicate};
 use crate::front::ir::Op;
@@ -62,6 +70,54 @@ const WEIGHTS: u32 = 1 << 24;
 
 /// The bit of a descriptor's dword 1 asking boxes for nearest first.
 const SORTED: u32 = 1 << 31;
+
+/// The child a box enters while a program of shadow rays meets the
+/// stand-in occluder: triangle 0 of the node after the structure's first,
+/// a place inside the structure's memory for any read the program makes
+/// of it.
+const STAND_IN: u32 = 8;
+
+/// The bits of 0.99, how far along a ray's reach the stand-in triangle is
+/// hit: past where the ray starts, and short of its end.
+const STAND_IN_REACH: u32 = 0x3F7D_70A4;
+
+/// The bits of a third, each weight of the stand-in triangle's hit: its
+/// middle.
+const THIRD: u32 = 0x3EAA_AAAB;
+
+/// The key of the program of shadow rays that meets the stand-in
+/// occluder: rays traced from the pixels the shadow maps leave in shade,
+/// each pixel marked shaded only where its walk ends on a triangle, each
+/// lane walking by itself, a box's children taken from its answer. The
+/// program's other form, its top level walked by the whole wave, takes a
+/// box's children from the box's memory, which a stand-in answer does not
+/// change, so it keeps the miss.
+const SHADOW_RAYS: u64 = 0x0873_f80d_d84a_3c5c;
+
+/// The root the walks of the program of shadow rays start at while the
+/// structures are not built: a 128-byte box at the structure's start,
+/// whose answer enters the stand-in triangle.
+const STAND_IN_ROOT: u8 = 5;
+
+/// Whether the program of key `key` traces shadow rays, which meet the
+/// stand-in occluder while the structures are not built.
+pub(crate) fn shadow_rays(key: u64) -> bool {
+    key == SHADOW_RAYS
+}
+
+/// The constant every load of a listed walk's root becomes where node
+/// tests are `node_tests`: none while they read their nodes; while the
+/// structures are not built, 0, so that each walk is skipped as over an
+/// empty structure and nothing of the structure is read, or for the
+/// program of shadow rays a box's pointer, so that each walk starts and
+/// meets the stand-in occluder whatever the structure's header holds.
+pub(crate) fn unbuilt_root(node_tests: NodeTests) -> Option<u8> {
+    match node_tests {
+        NodeTests::Read => None,
+        NodeTests::Missed => Some(0),
+        NodeTests::Occluded => Some(STAND_IN_ROOT),
+    }
+}
 
 /// The node vertex numbers of triangles 0 to 3, a nibble each, the
 /// triangle's first vertex lowest.
@@ -151,7 +207,9 @@ fn operands_fit(memory: &Memory, count: usize) -> bool {
 
 impl Attempt<'_> {
     /// Lowers the node test `op`, whose memory fields are `memory`: the
-    /// four answer dwords written to its VGPRs under the guard.
+    /// four answer dwords written to its VGPRs under the guard; while the
+    /// structures are not built, the miss or the stand-in occluder's
+    /// answer, nothing read.
     ///
     /// # Errors
     ///
@@ -194,6 +252,21 @@ impl Attempt<'_> {
             direction: [floats[4], floats[5], floats[6]],
             inverse: [floats[7], floats[8], floats[9]],
         };
+        let node_tests = self.switches.node_tests;
+        if node_tests != NodeTests::Read {
+            if let Nodes::Memory { words: [_, fourth] } = nodes
+                && fourth & WEIGHTS == 0
+            {
+                return Err(IDS);
+            }
+            let guard = self.guard()?;
+            let answer = self.unbuilt(pointer, ray.extent, node_tests == NodeTests::Occluded);
+            for (offset, word) in (0..).zip(answer) {
+                let register = Register::vector(u16::from(register) + offset);
+                self.write_vgpr(op, register, word, guard);
+            }
+            return Ok(());
+        }
         let (place, sort) = match nodes {
             Nodes::Buffer => {
                 let source = self.descriptor(Role::Resource).ok_or(UNTRACKED)?;
@@ -227,6 +300,53 @@ impl Attempt<'_> {
             self.write_vgpr(op, register, word, guard);
         }
         Ok(())
+    }
+
+    /// The answer of a test of the node `pointer` names while the
+    /// structures are not built, for a ray reaching `extent`: a box enters
+    /// no child and anything else is the triangle's miss; where `occluded`,
+    /// a box enters the stand-in triangle alone and a triangle is hit in
+    /// its middle near the ray's end, its distance over 1, the largest
+    /// finite float where the reach is not finite, while instances and
+    /// procedural nodes still miss.
+    fn unbuilt(
+        &mut self,
+        pointer: dxil::Value,
+        extent: dxil::Value,
+        occluded: bool,
+    ) -> [dxil::Value; 4] {
+        let pair = self.masked(pointer, 6);
+        let four = self.int(4);
+        let boxed = self.compare(Predicate::Eq, pair, four);
+        let none = self.int(NONE);
+        let miss = [INFINITY, ONE, 0, 0].map(|bits| self.int(bits));
+        if !occluded {
+            return miss.map(|word| self.select(boxed, none, word));
+        }
+        let kind = self.masked(pointer, 7);
+        let triangle = self.compare(Predicate::ULt, kind, four);
+        let reach = self.float_constant(STAND_IN_REACH);
+        let near = self.binary(Binary::FMul, extent, reach);
+        let largest = self.float_constant(LARGEST);
+        let finite = self.compare(Predicate::Olt, near, largest);
+        let distance = self.select(finite, near, largest);
+        let hit = [
+            self.bits_of(distance),
+            self.int(ONE),
+            self.int(THIRD),
+            self.int(THIRD),
+        ];
+        let child = self.int(STAND_IN);
+        let children = [child, none, none, none];
+        let mut answer = miss;
+        for (slot, ((hit, child), miss)) in answer
+            .iter_mut()
+            .zip(hit.into_iter().zip(children).zip(miss))
+        {
+            let leaf = self.select(triangle, hit, miss);
+            *slot = self.select(boxed, child, leaf);
+        }
+        answer
     }
 
     /// The node test's answer for `test` and `ray`: a box node's children,

@@ -206,8 +206,8 @@ fn marked(panel: &mut Panel, (title, colour): (&str, Colour), right: Vec<Span>) 
 /// Adds the frame's split: the frame and its preparing, a bar of
 /// preparing's parts against the frame, a row for each of its longest parts
 /// over a twentieth of a millisecond, marked in its colour, the rest in one
-/// row, then the list threads' applying with a call's cost and the card's
-/// busy time.
+/// row, then a list thread's applying, the threads' time shared among
+/// them, with a call's cost, and the card's busy time.
 fn split(panel: &mut Panel, second: &Second, figures: &Figures) {
     panel.row("FRAME TIME", milliseconds(second.frame, VALUE));
     panel.row("PREPARING", milliseconds(second.preparing, VALUE));
@@ -239,11 +239,11 @@ fn split(panel: &mut Panel, second: &Second, figures: &Figures) {
         marked(panel, (&title, DIM), milliseconds(rest.iter().sum(), VALUE));
     }
     if let Some(lists) = figures.lists {
-        let mut right = milliseconds(lists.applying, VALUE);
+        let mut right = milliseconds(lists.per_thread(), VALUE);
         if let Some(each) = lists.per_call() {
             right.push(span(&format!(" · {each:.2} A CALL"), DIM));
         }
-        panel.row("LIST THREADS", right);
+        panel.row("A LIST THREAD", right);
     }
     if let Some(busy) = figures.busy {
         panel.row("GPU BUSY", milliseconds(busy / 100.0 * second.frame, VALUE));
@@ -502,8 +502,9 @@ mod tests {
             }),
             read: Some(120.0),
             lists: Some(Lists {
-                applied: 70.0,
-                applying: 31.5,
+                applied: 560.0,
+                applying: 252.0,
+                threads: 8.0,
             }),
             memory: Some(memory()),
             video: Some(VideoMemory {
@@ -531,8 +532,9 @@ mod tests {
     /// Before the meter's first second the panel says it waits; then the
     /// frame's split: the frame and its preparing, a bar of the parts
     /// against the frame, a row for each of the three longest parts, marked
-    /// in its colour, the rest in one, the list threads with a call's cost
-    /// and the card's busy time; every other section under its title.
+    /// in its colour, the rest in one, a list thread's time, the eight
+    /// threads' shared among them, with a call's cost, and the card's busy
+    /// time; every other section under its title.
     #[test]
     fn lays_out_the_extended_panel() {
         let waiting = panel(&Figures::default());
@@ -561,7 +563,7 @@ mod tests {
                 (String::from("● REFRESHES"), String::from("6.0 MS")),
                 (String::from("● 2 MORE"), String::from("3.5 MS")),
                 (
-                    String::from("LIST THREADS"),
+                    String::from("A LIST THREAD"),
                     String::from("31.5 MS · 0.45 A CALL")
                 ),
                 (String::from("GPU BUSY"), String::from("20.0 MS")),
@@ -617,7 +619,7 @@ mod tests {
         )));
         assert!(calm.lines.iter().all(|line| !matches!(
             line,
-            Row::Text { left, .. } if joined(left) == "LIST THREADS" || joined(left) == "GPU BUSY"
+            Row::Text { left, .. } if joined(left) == "A LIST THREAD" || joined(left) == "GPU BUSY"
         )));
     }
 

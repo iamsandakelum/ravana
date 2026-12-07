@@ -959,7 +959,10 @@ impl Program {
     fn validation(&self) -> Vec<u8> {
         let mesh = match self.shape {
             Shape::Mesh(mesh) => Some(MeshValidation {
-                group_shared: if self.shared.is_some() {
+                group_shared: if self
+                    .shared
+                    .is_some_and(|shared| self.module.declares(shared))
+                {
                     self.shared_dwords.saturating_mul(4)
                 } else {
                     0
