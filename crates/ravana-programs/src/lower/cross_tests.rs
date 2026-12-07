@@ -11,7 +11,8 @@
 //! number or a constant gives each lane its own bit. A program in waves of
 //! 32 lanes reading other lanes runs each console thread of its group once
 //! whatever the group's shape, its host waves claiming their numbers where
-//! the group has more than 32 threads.
+//! the group has more than 32 threads. A loop serving the lanes of one key a
+//! pass reads, in each pass, the first lane of that key.
 
 use super::card::{
     Around, DESCRIPTOR, LANES, LOADED, STORED, UAV_VIEW, descriptor, gpus_of_wave, lane_program,
@@ -419,5 +420,47 @@ fn host_waves_claim_their_console_threads_in_every_shape() {
     assert_eq!(claims([8, 4, 1]), (false, 0));
     for shape in SHAPES {
         assert_eq!(claims(shape), (true, 1), "{shape:?}");
+    }
+}
+
+/// The lanes of one key a pass, as the lift's loop over a body's candidate
+/// instances runs it: each pass reads the first remaining lane's key, keeps
+/// the lanes holding it, and in them reads the first lane's value, so that
+/// every lane stores the value of its own key's first lane, on WARP and on
+/// the card; the loop ends once no lane is left, and EXEC comes back whole.
+#[test]
+fn lanes_are_served_one_key_a_pass() {
+    let (entering, left, key, value) = (30, 31, 32, 33);
+    let pass = vec![
+        vop1("v_readfirstlane_b32", key, vgpr(LOADED)),
+        sop1("s_mov_b32", left, EXEC_LO),
+        vopc("v_cmpx_eq_u32", key, LOADED),
+        vop1("v_readfirstlane_b32", value, vgpr(LOADED + 1)),
+        vop1("v_mov_b32", STORED, value),
+        sop2("s_andn2_b32", EXEC_LO, left, EXEC_LO),
+    ];
+    let back = -i16::try_from(pass.len() + 1).unwrap();
+    let body = [
+        vec![sop1("s_mov_b32", entering, EXEC_LO)],
+        pass,
+        vec![
+            sopp("s_cbranch_execnz", back),
+            sop1("s_mov_b32", EXEC_LO, entering),
+            vop1("v_mov_b32", STORED + 1, vgpr(LOADED)),
+        ],
+    ]
+    .concat();
+    let words = lane_program(&body, &[STORED], None);
+    let native = viewing(&words, UAV_VIEW, LANES);
+    let output = validated(&native);
+    let lanes: Vec<[u32; 4]> = (0..LANES)
+        .map(|lane| [lane % 3, lane * 10 + 1, 0, 0])
+        .collect();
+    for mut gpu in gpus_of_wave(LANES) {
+        let ran = lanes_ran(&mut gpu, &output, CONSTANTS, &lanes, 1);
+        for (got, lane) in ran.iter().zip(0..) {
+            let key = lane % 3;
+            assert_eq!(got.as_slice(), [key * 10 + 1, key, 0, 0], "lane {lane}");
+        }
     }
 }

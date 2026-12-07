@@ -81,6 +81,10 @@ pub(super) struct Planned {
     pub(super) body: Option<Range>,
     /// The scalar register that keeps VCC from E to the committed step.
     pub(super) vcc: Option<u8>,
+    /// In the 32-bit form with a body, the scalar registers of the loop
+    /// that runs the body for one instance at a time: the lanes entering
+    /// it, those not yet served, and the instance a pass serves.
+    pub(super) serve: Option<[u8; 3]>,
 }
 
 impl Planned {
@@ -155,10 +159,7 @@ pub(super) fn plan(listed: &Listed, prepared: &Prepared) -> Result<Plan, String>
             Some(body) => Some(check_body(walk, body, program, &inside).map_err(at)?),
             None => None,
         };
-        let vcc = match &range {
-            Some(range) => vcc_keeper(program, &inside, range).map_err(at)?,
-            None => None,
-        };
+        let (vcc, serve) = loop_registers(walk, program, &inside, range.as_ref()).map_err(at)?;
         if walk.body.is_some() && spare + u16::from(SPARES) > 256 {
             return Err(String::from("no spare VGPRs for the queries"));
         }
@@ -179,6 +180,7 @@ pub(super) fn plan(listed: &Listed, prepared: &Prepared) -> Result<Plan, String>
             x: block_at(program, walk.exit).unwrap_or(0),
             body: range.clone(),
             vcc,
+            serve,
         });
         walks.push(inside);
         ranges.push(range);
@@ -224,6 +226,26 @@ pub(super) fn plan(listed: &Listed, prepared: &Prepared) -> Result<Plan, String>
     Ok(Plan { walks: planned })
 }
 
+/// The scalar registers the replacement of a walk with a body takes: the
+/// one that keeps VCC around its loop, and in the 32-bit form the
+/// serving loop's; none for a walk without a body.
+fn loop_registers(
+    walk: &Walk,
+    program: &Program,
+    inside: &[bool],
+    range: Option<&Range>,
+) -> Result<(Option<u8>, Option<[u8; 3]>), String> {
+    let Some(range) = range else {
+        return Ok((None, None));
+    };
+    let vcc = vcc_keeper(program, inside, range)?;
+    let serve = match walk.bottom {
+        Some(_) => Some(serve_registers(program, inside, range, vcc)?),
+        None => None,
+    };
+    Ok((vcc, serve))
+}
+
 /// What a walk may give: a walk without a body only the hit, zeros and the
 /// committed distance, and no field loads; a body's candidate registers no
 /// committed distance and exactly one candidate triangle pointer. Each
@@ -244,12 +266,23 @@ pub(super) fn meanings(walk: &Walk) -> Result<(), String> {
             .outputs
             .iter()
             .find(|&&(_, meaning)| {
-                matches!(meaning, Meaning::CandidateDistance | Meaning::FrontDistance)
+                matches!(
+                    meaning,
+                    Meaning::CandidateDistance | Meaning::FrontDistance | Meaning::Offset
+                )
             })
             .or_else(|| {
                 body.candidates.iter().find(|&&(_, meaning)| {
-                    matches!(meaning, Meaning::Distance | Meaning::FrontDistance)
+                    matches!(
+                        meaning,
+                        Meaning::Distance | Meaning::FrontDistance | Meaning::Offset
+                    )
                 })
+            })
+            .or_else(|| {
+                body.scalars
+                    .iter()
+                    .find(|&&(_, meaning)| !matches!(meaning, Meaning::Instance | Meaning::Offset))
             })
             .map(|&(_, meaning)| meaning),
     };
@@ -279,6 +312,7 @@ pub(super) fn meanings(walk: &Walk) -> Result<(), String> {
     if twice(walk.outputs) {
         return Err(String::from("meanings: an output listed twice"));
     }
+    scalar_registers(walk)?;
     if let Some(body) = &walk.body {
         if twice(body.candidates) {
             return Err(String::from("meanings: a candidate register listed twice"));
@@ -309,6 +343,38 @@ pub(super) fn meanings(walk: &Walk) -> Result<(), String> {
     Ok(())
 }
 
+/// What a walk's scalar registers may be: each copied ray register one of
+/// the ray's, listed once; a body's scalar candidate registers each
+/// listed once, and only in the 32-bit form.
+fn scalar_registers(walk: &Walk) -> Result<(), String> {
+    if walk.copies.iter().enumerate().any(|(place, &(vgpr, _))| {
+        !walk.ray.contains(&vgpr) || walk.copies[..place].iter().any(|&(other, _)| other == vgpr)
+    }) {
+        return Err(String::from(
+            "meanings: a copied register not of the ray, or listed twice",
+        ));
+    }
+    let Some(body) = &walk.body else {
+        return Ok(());
+    };
+    let scalars = body.scalars;
+    if scalars
+        .iter()
+        .enumerate()
+        .any(|(place, &(held, _))| scalars[..place].iter().any(|&(other, _)| other == held))
+    {
+        return Err(String::from(
+            "meanings: a scalar candidate register listed twice",
+        ));
+    }
+    if walk.bottom.is_none() && !scalars.is_empty() {
+        return Err(String::from(
+            "meanings: scalar candidate registers outside the 32-bit form",
+        ));
+    }
+    Ok(())
+}
+
 /// The source code of the inline constant 48, the byte of a structure's
 /// header that holds its root.
 const ROOT_BYTE: u16 = 128 + 48;
@@ -317,11 +383,11 @@ const ROOT_BYTE: u16 = 128 + 48;
 /// OR that made it.
 const COPIES: usize = 4;
 
-/// The check of a program whose roots alone are known: each load in
-/// `roots` is the one instruction at its offset, a load of one dword,
-/// scalar or global, and a register of its address was made, through at
-/// most [`COPIES`] copies of their source, EXEC aside, by an OR with 48,
-/// the root's byte in a structure's header.
+/// The check of a listed program's loads of its roots where another check
+/// fails: each load in `roots` is the one instruction at its offset, a
+/// load of one dword, scalar or global, and a register of its address was
+/// made, through at most [`COPIES`] copies of their source, EXEC aside, by
+/// an OR with 48, the root's byte in a structure's header.
 pub(super) fn root_loads(program: &Program, roots: &[u32]) -> Result<(), String> {
     let mut makers: Vec<Option<&Op>> = vec![None; program.values as usize];
     for op in program.blocks.iter().flat_map(|block| block.ops.iter()) {
@@ -508,7 +574,8 @@ pub(super) const fn is_scalar_alu(op: &Op) -> bool {
 
 /// The registers whose values an ALU instruction's results carry as data:
 /// its sources, but a compare's, whose result is a lane mask, and a
-/// select's condition; none for an instruction of another kind.
+/// select's condition, and a scalar add's or subtract's carry in SCC;
+/// none for an instruction of another kind.
 pub(super) fn data_sources(op: &Op) -> Option<Vec<Register>> {
     let name = op.machine.name();
     let sources: Vec<Field> = if is_vector_alu(op) {
@@ -525,7 +592,14 @@ pub(super) fn data_sources(op: &Op) -> Option<Vec<Register>> {
     } else {
         return None;
     };
-    Some(sources.into_iter().flat_map(registers_of).collect())
+    let carry = matches!(name, "s_addc_u32" | "s_subb_u32").then_some(Register::SCC);
+    Some(
+        sources
+            .into_iter()
+            .flat_map(registers_of)
+            .chain(carry)
+            .collect(),
+    )
 }
 
 /// Whether `op` makes a lane's value from other lanes': a cross-lane read
@@ -877,6 +951,62 @@ fn vcc_keeper(program: &Program, inside: &[bool], range: &Range) -> Result<Optio
         })
 }
 
+/// For a walk with a body in the 32-bit form: the scalar registers of the
+/// loop that runs the body for one instance at a time, the lanes entering
+/// it, those not yet served and the instance a pass serves, in a wave of
+/// 64 lanes the first two pairs. Each is one the walk outside the body
+/// writes and the body neither reads nor writes, so nothing after X
+/// reads it, and not the one that keeps VCC.
+fn serve_registers(
+    program: &Program,
+    inside: &[bool],
+    range: &Range,
+    keeper: Option<u8>,
+) -> Result<[u8; 3], String> {
+    let walked = |register: Register| {
+        program
+            .blocks
+            .iter()
+            .enumerate()
+            .filter(|(block, _)| inside[*block])
+            .any(|(block, held)| {
+                held.ops.iter().enumerate().any(|(place, op)| {
+                    !range.contains(block, place) && written(op, register).is_some()
+                })
+            })
+    };
+    let in_body = |register: Register| {
+        range_ops(program, range)
+            .any(|op| op.read(register).is_some() || written(op, register).is_some())
+    };
+    let wide = u8::from(program.wave64);
+    let kept = keeper.map(|code| code..=code + wide);
+    let free = |code: u8| {
+        let register = Register::scalar(u16::from(code));
+        code < VCC
+            && walked(register)
+            && !in_body(register)
+            && kept.as_ref().is_none_or(|kept| !kept.contains(&code))
+    };
+    let mut taken: Vec<u8> = Vec::with_capacity(5);
+    let mut found = [0_u8; 3];
+    for (place, slot) in found.iter_mut().enumerate() {
+        let width = if place < 2 { wide } else { 0 };
+        *slot = (0..VCC)
+            .find(|&code| {
+                (width == 0 || code % 2 == 0)
+                    && (code..=code + width).all(|each| free(each) && !taken.contains(&each))
+            })
+            .ok_or_else(|| {
+                String::from(
+                    "serving: not enough scalar registers the walk defines and the body leaves alone for the loop over instances",
+                )
+            })?;
+        taken.extend(*slot..=*slot + width);
+    }
+    Ok(found)
+}
+
 /// The highest VGPR any instruction names.
 fn highest_vgpr(program: &Program) -> Option<u8> {
     program
@@ -1111,6 +1241,7 @@ fn node_tests(walk: &Walk, program: &Program, inside: &[bool]) -> Result<(), Str
         .iter()
         .find(|test| test.machine.offset == walk.test)
         .ok_or("node tests: the listed one is gone")?;
+    copied_ray(walk, program, inside, test)?;
     let memory = test
         .fields
         .memory
@@ -1146,6 +1277,38 @@ fn node_tests(walk: &Walk, program: &Program, inside: &[bool]) -> Result<(), Str
             return Err(String::from(
                 "instance mask: the walk does not read its register",
             ));
+        }
+    }
+    Ok(())
+}
+
+/// Check two of a walk's copied ray registers: the value the node test
+/// reads in each was written in the walk by a plain copy of its scalar
+/// register, which the walk does not write, so the scalar register holds
+/// it at E.
+fn copied_ray(walk: &Walk, program: &Program, inside: &[bool], test: &Op) -> Result<(), String> {
+    for &(vgpr, sgpr) in walk.copies {
+        let copy = test
+            .read(vector(vgpr))
+            .and_then(|value| writer_of(program, value))
+            .is_some_and(|(block, _, op)| {
+                inside[block]
+                    && op.machine.name() == "v_mov_b32"
+                    && plain(op)
+                    && op.fields.sources[0]
+                        == Some(Field::Scalar {
+                            code: sgpr,
+                            dwords: 1,
+                        })
+            });
+        if !copy {
+            return Err(format!(
+                "ray: v{vgpr} is not a copy of s{sgpr} the walk makes for its node test"
+            ));
+        }
+        let scalar = Register::scalar(u16::from(sgpr));
+        if walk_ops(program, inside).any(|op| written(op, scalar).is_some()) {
+            return Err(format!("ray: the walk writes s{sgpr}, which it copies"));
         }
     }
     Ok(())
@@ -1300,7 +1463,7 @@ fn exec_kept(program: &Program, inside: &[bool], e: usize, x: usize) -> bool {
 /// gives the same for the walk's pointer and the query's value.
 pub(super) fn status_test(op: &Op, register: Register) -> bool {
     let Some(vgpr) = super::vgpr_of(register) else {
-        return false;
+        return scalar_status_test(op, register);
     };
     if !is_vector_alu(op) || !plain(op) {
         return false;
@@ -1318,4 +1481,25 @@ pub(super) fn status_test(op: &Op, register: Register) -> bool {
     let value = Some(Field::Inline(constant));
     let sources = [op.fields.sources[0], op.fields.sources[1]];
     op.fields.sources[2].is_none() && (sources == [value, this] || sources == [this, value])
+}
+
+/// Whether `op` reads the scalar register `register` only as the status
+/// test reads a scalar node pointer: a scalar compare of it with 0 for
+/// equality.
+fn scalar_status_test(op: &Op, register: Register) -> bool {
+    let Ok(code) = u8::try_from(register.0) else {
+        return false;
+    };
+    if op.machine.encoding != Encoding::Sopc
+        || !matches!(
+            op.machine.name(),
+            "s_cmp_eq_u32" | "s_cmp_lg_u32" | "s_cmp_eq_i32" | "s_cmp_lg_i32"
+        )
+    {
+        return false;
+    }
+    let this = Some(Field::Scalar { code, dwords: 1 });
+    let zero = Some(Field::Inline(128));
+    let sources = [op.fields.sources[0], op.fields.sources[1]];
+    sources == [zero, this] || sources == [this, zero]
 }

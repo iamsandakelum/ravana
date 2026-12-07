@@ -8,8 +8,8 @@
 //! A program not listed, the lift off, or a program whose code fails any
 //! check, translates with its walks. While the title's structures are not
 //! built, a listed program translated with its walks has every listed
-//! load of a root made a constant (`rooted`), as has a program whose
-//! roots alone are known (`Rooted`).
+//! load of a root made a constant (`rooted`), where its checks pass or
+//! each of those loads is one of a root.
 //!
 //! A walk, in the program's console code (byte offsets):
 //! - **E**, the block its loop is entered at from outside, and **X**, the
@@ -72,6 +72,9 @@ const CULL_BACK_FACING_TRIANGLES: u32 = 0x10;
 /// The ray flag that skips triangles facing the ray.
 const CULL_FRONT_FACING_TRIANGLES: u32 = 0x20;
 
+/// The ray flag that skips triangles not opaque.
+const CULL_NON_OPAQUE: u32 = 0x80;
+
 pub use crate::emit::binding::{FIRST_STRUCTURE, STRUCTURE_VIEWS};
 
 /// The spare VGPRs a walk with a body takes, above every register the
@@ -112,7 +115,9 @@ pub(crate) enum Meaning {
     Hit,
     /// The instance's pointer: as [`Meaning::Hit`].
     Instance,
-    /// The walk's round count, or a candidate's instance winding bit: 0.
+    /// The walk's round count, a candidate's instance winding bit, or a
+    /// register the walk keeps a stack in that the code after X writes
+    /// before its own lanes read it, read by other lanes only: 0.
     Zero,
     /// The walk's extent, which each commit shortens to the committed
     /// distance: that distance on a hit, else the register's value at E.
@@ -130,6 +135,10 @@ pub(crate) enum Meaning {
     /// least distance of one facing the ray, which does not commit, while
     /// one facing away does; the value at E where none comes nearer.
     FrontDistance,
+    /// In the 32-bit form, a candidate instance's node offset in its
+    /// structure, its pointer shifted right 3 and left 6, in one scalar
+    /// register of the pair, read only as an address: 0.
+    Offset,
 }
 
 impl Meaning {
@@ -141,10 +150,10 @@ impl Meaning {
         )
     }
 
-    /// Whether it is a node pointer, read only by the status test and
-    /// address arithmetic.
+    /// Whether it is a node pointer, or an offset made of one, read only
+    /// by the status test and address arithmetic.
     const fn pointer(self) -> bool {
-        matches!(self, Self::Hit | Self::Instance)
+        matches!(self, Self::Hit | Self::Instance | Self::Offset)
     }
 }
 
@@ -262,6 +271,11 @@ pub(crate) struct Body {
     pub(crate) candidates: &'static [(u8, Meaning)],
     /// The loads through the candidate's pointers inside the body.
     pub(crate) loads: &'static [(u32, NodeField)],
+    /// The scalar registers the body reads of the walk, with what each
+    /// holds: in the 32-bit form the candidate instance's pointer and
+    /// node offset, which the whole wave shares on the console, so that
+    /// the replacement runs the body for one instance at a time.
+    pub(crate) scalars: &'static [(u8, Meaning)],
 }
 
 /// Which values of a body's decision register commit the candidate.
@@ -314,6 +328,10 @@ pub(crate) struct Walk {
     /// The ray as the node test names it: extent, origin x y z, direction
     /// x y z, all VGPRs.
     pub(crate) ray: [u8; 7],
+    /// The ray's VGPRs the walk sets from scalar registers it does not
+    /// write before the node test, each with its scalar register, which
+    /// the query reads at E instead.
+    pub(crate) copies: &'static [(u8, u8)],
     /// The `s_load_dwordx4` of the structure view.
     pub(crate) view: u32,
     /// The loads of the structure's root pointer outside W.
@@ -360,18 +378,39 @@ impl Walk {
         self.meaning(register).is_some()
     }
 
-    /// Whether `register` is one of the body's candidate registers.
+    /// Whether `register` is one of the body's candidate registers, a
+    /// VGPR or a scalar register.
     fn candidate(&self, register: Register) -> bool {
         match (vgpr_of(register), &self.body) {
             (Some(vgpr), Some(body)) => body.candidates.iter().any(|&(held, _)| held == vgpr),
+            (None, Some(body)) => body
+                .scalars
+                .iter()
+                .any(|&(held, _)| Register::scalar(u16::from(held)) == register),
             _ => false,
         }
+    }
+
+    /// The register the query reads at E for the ray's VGPR `vgpr`: the
+    /// scalar register the walk copies it from, or the VGPR itself.
+    pub(crate) fn ray_register(&self, vgpr: u8) -> Register {
+        self.copies
+            .iter()
+            .find(|&&(copied, _)| copied == vgpr)
+            .map_or_else(
+                || vector(vgpr),
+                |&(_, sgpr)| Register::scalar(u16::from(sgpr)),
+            )
     }
 
     /// The registers the query's trace reads besides EXEC: the ray, the
     /// least distance's register and the instance mask's.
     fn ray_inputs(&self) -> Vec<Register> {
-        let mut registers: Vec<Register> = self.ray.iter().map(|&vgpr| vector(vgpr)).collect();
+        let mut registers: Vec<Register> = self
+            .ray
+            .iter()
+            .map(|&vgpr| self.ray_register(vgpr))
+            .collect();
         if let Minimum::Register { register, .. } = self.minimum {
             registers.push(vector(register));
         }
@@ -573,37 +612,23 @@ pub(crate) enum Outcome {
     Lifted(Program, usize),
 }
 
-/// A program not listed for the lift whose walks' loads of their roots
-/// are known, so that while the structures are not built each becomes a
-/// constant, as a listed program's do.
-#[derive(Debug)]
-pub(crate) struct Rooted {
-    /// Its key.
-    pub(crate) key: u64,
-    /// Its loads of a walk's root, the word at +48 of a structure's
-    /// header, in code order.
-    pub(crate) roots: &'static [u32],
-}
-
 /// The program of key `key`, readied as `prepared`, its walks kept and
-/// every load of a walk's root made the constant `root`: a listed
-/// program's when every check of the lift passes, a program whose roots
-/// alone are known when each is a load of a root; none otherwise.
+/// every listed load of a walk's root made the constant `root`: a listed
+/// program's when every check of the lift passes, or when another check
+/// fails, when each listed root is a load of a root; none otherwise.
 pub(crate) fn rooted(key: u64, prepared: &Prepared, root: u8) -> Option<Program> {
     let program = &prepared.program;
-    if let Some(listed) = table::TABLE.iter().find(|listed| listed.key == key) {
-        let plan = checks::plan(listed, prepared).ok()?;
-        let roots: Vec<u32> = plan
-            .walks
-            .iter()
-            .flat_map(|planned| planned.walk.roots)
-            .copied()
-            .collect();
-        return edit::roots(&roots, program, root).ok();
+    let listed = table::TABLE.iter().find(|listed| listed.key == key)?;
+    let roots: Vec<u32> = listed
+        .walks
+        .iter()
+        .flat_map(|walk| walk.roots)
+        .copied()
+        .collect();
+    if checks::plan(listed, prepared).is_err() {
+        checks::root_loads(program, &roots).ok()?;
     }
-    let known = table::ROOTED.iter().find(|known| known.key == key)?;
-    checks::root_loads(program, known.roots).ok()?;
-    edit::roots(known.roots, program, root).ok()
+    edit::roots(&roots, program, root).ok()
 }
 
 /// The program of key `key`, readied as `prepared`, with its

@@ -12,7 +12,8 @@
 //!   are), and by compares whose results only choose between values;
 //! - a field load whose value has bits the query does not give is used only
 //!   by an AND with a constant, a right shift by a constant or a bit-field
-//!   extract of constants that drops them.
+//!   extract of constants that drops them, or by an add or subtract whose
+//!   result's uses drop every bit from the lowest of them up.
 //!
 //! Values are followed through joins and the data operands of ALU
 //! instructions; a compare's result and a select's condition carry nothing,
@@ -318,16 +319,15 @@ fn raise(lanes: &mut Lanes<'_>, of: &mut FastMap<Value, Node>, value: Value, nod
     true
 }
 
-/// The values the part of a walk outside its body writes to `vgprs`.
+/// The values the part of a walk outside its body writes to `registers`.
 fn walk_values(
     program: &Program,
     set: &[bool],
     body: Option<&Range>,
-    vgprs: &[u8],
+    registers: &[Register],
 ) -> FastSet<Value> {
     let mut out = FastSet::default();
-    let ours =
-        |register: Register| super::vgpr_of(register).is_some_and(|vgpr| vgprs.contains(&vgpr));
+    let ours = |register: Register| registers.contains(&register);
     for (block, held) in program
         .blocks
         .iter()
@@ -367,11 +367,18 @@ fn reads_any(program: &Program, op: &Op, values: &FastSet<Value>) -> bool {
         .any(|(register, value)| values.contains(value) && operands.contains(register))
 }
 
-/// The VGPRs of `list` holding node pointers.
-fn pointer_vgprs(list: &[(u8, Meaning)]) -> Vec<u8> {
+/// The registers of `list` holding node pointers: VGPRs, or scalar
+/// registers where `scalar`.
+fn pointer_registers(list: &[(u8, Meaning)], scalar: bool) -> Vec<Register> {
     list.iter()
         .filter(|(_, meaning)| meaning.pointer())
-        .map(|&(vgpr, _)| vgpr)
+        .map(|&(code, _)| {
+            if scalar {
+                Register::scalar(u16::from(code))
+            } else {
+                super::vector(code)
+            }
+        })
         .collect()
 }
 
@@ -433,7 +440,7 @@ pub(super) fn check(
                     program,
                     &sets[place],
                     ranges[place].as_ref(),
-                    &pointer_vgprs(walk.outputs),
+                    &pointer_registers(walk.outputs, false),
                 )
             })
             .collect(),
@@ -441,11 +448,12 @@ pub(super) fn check(
             .iter()
             .enumerate()
             .map(|(place, walk)| {
-                let vgprs = walk
-                    .body
-                    .as_ref()
-                    .map_or_else(Vec::new, |body| pointer_vgprs(body.candidates));
-                walk_values(program, &sets[place], ranges[place].as_ref(), &vgprs)
+                let registers = walk.body.as_ref().map_or_else(Vec::new, |body| {
+                    let mut registers = pointer_registers(body.candidates, false);
+                    registers.extend(pointer_registers(body.scalars, true));
+                    registers
+                });
+                walk_values(program, &sets[place], ranges[place].as_ref(), &registers)
             })
             .collect(),
         bases: loaded(program, &at, &|_, what| {
@@ -1167,7 +1175,9 @@ fn held_from(
 /// The bits of `unknown` that `op`, reading `register`, keeps in what it
 /// writes: an AND with a constant those under it, a right shift by a
 /// constant those past it moved down, a bit-field extract of constants
-/// those inside it moved down; none for any other use.
+/// those inside it moved down, an add or subtract every bit from the
+/// lowest of them up, as a carry or borrow only moves upward; none for
+/// any other use.
 fn kept_unknown(op: &Op, register: Register, unknown: u32) -> Option<u32> {
     if !is_vector_alu(op) || !plain(op) {
         return None;
@@ -1183,6 +1193,15 @@ fn kept_unknown(op: &Op, register: Register, unknown: u32) -> Option<u32> {
         "v_lshrrev_b32" if this(sources[1]) => value(0)
             .filter(|&shift| shift < 32)
             .map(|shift| unknown >> shift),
+        "v_add_nc_u32" | "v_sub_nc_u32" | "v_subrev_nc_u32"
+            if this(sources[0]) || this(sources[1]) =>
+        {
+            Some(if unknown == 0 {
+                0
+            } else {
+                u32::MAX << unknown.trailing_zeros()
+            })
+        }
         "v_bfe_u32" if this(sources[0]) => match (value(1), value(2)) {
             (Some(offset), Some(width)) if offset < 32 && width < 32 => {
                 Some((unknown >> offset) & ((1_u32 << width) - 1))

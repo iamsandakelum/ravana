@@ -2,7 +2,7 @@
 
 use super::checks::meanings;
 use super::query::{LANE_VIEW, QueryOp, Step};
-use super::table::{ROOTED, TABLE};
+use super::table::TABLE;
 use super::{
     STRUCTURE_VIEWS, key, keys, listed, pair_view, program_views, vector, view_slot, walk,
 };
@@ -35,16 +35,14 @@ fn keys_name_one_program_each() {
     assert!(!listed(key(b"not a container")));
 }
 
-/// The programs whose roots alone are known are not listed, their keys
-/// are distinct, and each names its loads of roots in code order.
+/// Every listed walk names its loads of its root, in code order.
 #[test]
-fn rooted_programs_stand_apart_from_the_listed() {
-    let keys: Vec<u64> = ROOTED.iter().map(|known| known.key).collect();
-    for (place, known) in ROOTED.iter().enumerate() {
-        assert!(!listed(known.key));
-        assert!(!keys[..place].contains(&known.key));
-        assert_ne!(known.roots, []);
-        assert!(known.roots.windows(2).all(|pair| pair[0] < pair[1]));
+fn listed_walks_name_their_roots() {
+    for listed in TABLE {
+        for held in listed.walks {
+            assert_ne!(held.roots, [], "{:016x}", listed.key);
+            assert!(held.roots.windows(2).all(|pair| pair[0] < pair[1]));
+        }
     }
 }
 
@@ -147,4 +145,77 @@ fn field_steps_read_back() {
     assert_eq!(paired.targets(), (30..34).map(vector).collect::<Vec<_>>());
     assert_eq!(paired.view_source(), Some(vector(75)));
     assert!(op.reads.iter().any(|&(register, _)| register == vector(75)));
+}
+
+/// The ordinal through the table of the first walk `pick` takes.
+fn ordinal_of(pick: impl Fn(&super::Walk) -> bool) -> u32 {
+    let place = TABLE
+        .iter()
+        .flat_map(|listed| listed.walks.iter())
+        .position(pick)
+        .unwrap();
+    u32::try_from(place).unwrap()
+}
+
+/// A walk whose ray the walk copies from scalar registers has its query
+/// read those registers at E in place of the copies.
+#[test]
+fn copied_rays_are_read_from_their_scalars() {
+    let ordinal = ordinal_of(|held| !held.copies.is_empty());
+    let held = walk(ordinal).unwrap();
+    let step = QueryOp {
+        step: Step::Query,
+        walk: ordinal,
+        spare: 96,
+        fields: 102,
+        target: 0,
+    };
+    let op = step.op(held.entry, false);
+    let read = |register: Register| op.reads.iter().any(|&(read, _)| read == register);
+    for &(vgpr, sgpr) in held.copies {
+        assert!(read(Register::scalar(u16::from(sgpr))));
+        assert!(!read(vector(vgpr)));
+        assert_eq!(held.ray_register(vgpr), Register::scalar(u16::from(sgpr)));
+    }
+    for &vgpr in &held.ray {
+        assert!(read(held.ray_register(vgpr)));
+    }
+}
+
+/// A body's scalar registers are its candidate registers too: the
+/// candidate step writes them without reading what they held, and only
+/// a walk of the 32-bit form has them.
+#[test]
+fn candidate_steps_write_body_scalars() {
+    let ordinal = ordinal_of(|held| {
+        held.body
+            .as_ref()
+            .is_some_and(|body| !body.scalars.is_empty())
+    });
+    let held = walk(ordinal).unwrap();
+    let body = held.body.as_ref().unwrap();
+    assert!(held.bottom.is_some());
+    let step = QueryOp {
+        step: Step::Candidate,
+        walk: ordinal,
+        spare: 96,
+        fields: 102,
+        target: 0,
+    };
+    let op = step.op(body.c, false);
+    for &(sgpr, _) in body.scalars {
+        let register = Register::scalar(u16::from(sgpr));
+        assert!(op.writes.iter().any(|&(written, _)| written == register));
+        assert!(!op.reads.iter().any(|&(read, _)| read == register));
+        assert!(held.candidate(register));
+    }
+    for listed in TABLE {
+        for held in listed.walks {
+            if let Some(body) = &held.body
+                && !body.scalars.is_empty()
+            {
+                assert!(held.bottom.is_some(), "{:016x}", listed.key);
+            }
+        }
+    }
 }
