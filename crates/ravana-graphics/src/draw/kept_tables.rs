@@ -39,12 +39,12 @@ use crate::host::Host;
 use crate::list::host::Spread;
 
 /// Whether lists take the tables made afresh other lists kept:
-/// `RAVANA_KEPT_TABLES`, only with 1.
+/// `RAVANA_KEPT_TABLES`, on unless 0.
 #[cfg_attr(
     test,
     expect(dead_code, reason = "tests keep tables only as each test says")
 )]
-static KEPT_TABLES: Flag = Flag::new("RAVANA_KEPT_TABLES", Rule::OnlyIfOne);
+static KEPT_TABLES: Flag = Flag::new("RAVANA_KEPT_TABLES", Rule::OnUnlessZero);
 
 /// Whether one kept table copied in 16 is made again and compared:
 /// `RAVANA_KEPT_TABLES_CHECK`, only with 1.

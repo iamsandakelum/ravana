@@ -1715,14 +1715,14 @@ pub(crate) fn ask_staged_together(spans: &[(usize, usize)]) -> usize {
 /// one batch before they are staged, so the question staging asks for
 /// each, one 64 KiB block at a time and after the submission's own
 /// question has ended, is answered from the log: `RAVANA_STAGING_BATCH`,
-/// only with 1, until a run has shown it.
+/// on unless 0.
 static STAGING_BATCH: ravana_core::switches::Flag = ravana_core::switches::Flag::new(
     "RAVANA_STAGING_BATCH",
-    ravana_core::switches::Rule::OnlyIfOne,
+    ravana_core::switches::Rule::OnUnlessZero,
 );
 
-/// Whether the uploads the lead-ins stage are asked in one batch,
-/// `RAVANA_STAGING_BATCH=1`.
+/// Whether the uploads the lead-ins stage are asked in one batch, unless
+/// `RAVANA_STAGING_BATCH=0`.
 fn staging_batch() -> bool {
     STAGING_BATCH.on()
 }

@@ -156,7 +156,7 @@ pub fn answers_over(start: u64, length: u64) -> u64 {
 }
 
 /// Whether answers are trusted while no move came over their own memory:
-/// `RAVANA_ANSWERS_BY_REGION`, only with 1.
+/// `RAVANA_ANSWERS_BY_REGION`, on unless 0.
 #[cfg_attr(
     test,
     expect(
@@ -164,7 +164,7 @@ pub fn answers_over(start: u64, length: u64) -> u64 {
         reason = "tests keep answers by region only as each test says"
     )
 )]
-static ANSWERS_BY_REGION: Flag = Flag::new("RAVANA_ANSWERS_BY_REGION", Rule::OnlyIfOne);
+static ANSWERS_BY_REGION: Flag = Flag::new("RAVANA_ANSWERS_BY_REGION", Rule::OnUnlessZero);
 
 /// Whether an answer kept by its regions alone is found again and
 /// compared: `RAVANA_ANSWERS_BY_REGION_CHECK`, only with 1.
