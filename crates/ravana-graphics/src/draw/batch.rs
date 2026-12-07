@@ -11,7 +11,12 @@
 //! for both, 31 times at most, past which it takes a job of its own. A
 //! dispatch whose program takes the word of a folded dispatch is a job of
 //! its own kind, folded past the widest the card runs and written with its
-//! word first. `RAVANA_CLAMP_TOGETHER=0` clamps each execution alone.
+//! word first. Each place ends in a count, 1 when its record runs anything
+//! and 0 when it runs nothing, which an execution reads with
+//! `RAVANA_CLAMP_EMPTY=1`, so the card skips an empty one rather than
+//! running it empty: the count comes from the record written, so a record
+//! with any work always runs. `RAVANA_CLAMP_TOGETHER=0` clamps each
+//! execution alone.
 
 use std::collections::HashMap;
 use std::mem::ManuallyDrop;
@@ -42,6 +47,10 @@ pub const JOB_LIST_BYTES: u64 = 16 + 16 * MOST_JOBS as u64;
 
 /// The bytes of a clamped record's place in the destination.
 pub const PLACE_BYTES: u32 = 32;
+
+/// The byte of a place holding its count: 1 when the record clamped there
+/// runs anything, else 0, past the longest record of five words.
+pub const COUNT_BYTE: u32 = PLACE_BYTES - 4;
 
 /// The bytes of the destination: a place a job.
 pub const DESTINATION_BYTES: u64 = PLACE_BYTES as u64 * MOST_JOBS as u64;
@@ -75,6 +84,11 @@ pub static PAST_DISPATCHES: Flag = Flag::new("RAVANA_CLAMP_PAST_DISPATCHES", Rul
 /// `RAVANA_CLAMP_PASS_CALLS`, only if 1.
 pub static ON_CALLS: Flag = Flag::new("RAVANA_CLAMP_PASS_CALLS", Rule::OnlyIfOne);
 
+/// Whether an execution reading its record from a pass's place reads its
+/// count there too, so one whose record runs nothing is skipped:
+/// `RAVANA_CLAMP_EMPTY`, only if 1.
+pub static EMPTY: Flag = Flag::new("RAVANA_CLAMP_EMPTY", Rule::OnlyIfOne);
+
 /// The pass's pipeline and root signature.
 #[derive(Debug)]
 pub struct BatchClamp {
@@ -92,7 +106,8 @@ impl BatchClamp {
     ///
     /// Returns the compiler's or the device's refusal.
     pub fn new(device: &ID3D12Device, widest: u32) -> Result<Self, String> {
-        let source = format!("#define WIDEST {widest}u\n{SOURCE}");
+        let source =
+            format!("#define WIDEST {widest}u\n#define COUNT_BYTE {COUNT_BYTE}u\n{SOURCE}");
         let code = ravana_d3d::compile_hlsl(&source, "main", "cs_5_1")
             .map_err(|error| error.to_string())?;
         let root: ID3D12RootSignature =
