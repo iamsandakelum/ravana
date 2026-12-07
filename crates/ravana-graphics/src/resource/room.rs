@@ -19,6 +19,7 @@ use std::sync::{Mutex, MutexGuard, TryLockError};
 use std::time::Instant;
 
 use ravana_core::console::Console;
+use ravana_core::graphics::Upscaling;
 use ravana_core::switches::{Flag, Number, Rule};
 
 use super::copies;
@@ -319,24 +320,34 @@ pub const fn targets_kept(most: u64, targets: u64, still: u64, settle: u64) -> u
 }
 
 /// The most room kept for render targets, in bytes: as asked, or the
-/// console's profile scaled by the share of the output's area DLSS
-/// renders, when it runs, as the profile was measured for targets made at
-/// the output's size.
+/// console's profile scaled by the share of the output's area the game
+/// draws at for DLSS, [`target_share`], as the profile was measured for
+/// targets made at the output's size.
 fn most_for_targets() -> u64 {
-    let profile = match crate::console() {
+    let console = crate::console();
+    let profile = match console {
         Console::SeriesX => 3_072,
         Console::SeriesS => 1_536,
     };
     if let Some(asked) = ROOM_FOR_TARGETS.get() {
         return u64::try_from(asked.clamp(0, 8_192)).unwrap_or(0) << 20;
     }
-    let share = match crate::effective::effective().upscaling.runs {
-        ravana_core::graphics::Upscaling::Dlss(mode) => {
+    let share = target_share(console, crate::effective::effective().upscaling.runs);
+    scaled_for_targets(profile << 20, share)
+}
+
+/// The share of the output's area the game's render targets are made at
+/// while `upscaling` runs on `console`, as a numerator and denominator:
+/// a DLSS mode's on a Series X, where the game draws its scene at that
+/// share for it; none on a Series S, whose game keeps its own sizes
+/// whatever upscales them, and none for the game's own or FSR.
+pub fn target_share(console: Console, upscaling: Upscaling) -> Option<(u64, u64)> {
+    match (console, upscaling) {
+        (Console::SeriesX, Upscaling::Dlss(mode)) => {
             crate::upscale::plan::area_share(crate::upscale::plan::dlss_value(mode))
         }
         _ => None,
-    };
-    scaled_for_targets(profile << 20, share)
+    }
 }
 
 /// `profile` bytes kept for render targets made at the output's size,

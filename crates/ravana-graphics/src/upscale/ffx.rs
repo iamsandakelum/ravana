@@ -415,6 +415,15 @@ pub fn folder(home: &Path) -> PathBuf {
     home.join("data").join("redist").join(FOLDER)
 }
 
+/// Whether AMD's three files are in `folder`, found without a word in the
+/// log: where FSR would only answer the game's own upscaling, their
+/// absence is no fault.
+pub fn fetched(folder: &Path) -> bool {
+    [UPSCALER, FRAMES, LOADER]
+        .iter()
+        .all(|name| folder.join(name).is_file())
+}
+
 /// `path` as a wide string ending in a zero.
 fn wide(path: &Path) -> Vec<u16> {
     path.as_os_str().encode_wide().chain([0]).collect()
