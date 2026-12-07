@@ -1345,7 +1345,7 @@ fn keys(screen: &Screen) -> Row {
 /// The keys at the foot with the settings page's row `row` chosen: those
 /// that do the most first, and how to move quietly on the right. On the
 /// settings page Enter fetches the download chosen when its files are not
-/// here and imports the BCPack tables when their row is chosen and they
+/// here and checks the BCPack tables when their row is chosen and they
 /// are not, D fetches DLSS's files where the RTX card lacks them, and the
 /// arrows change no download.
 fn keys_at(screen: &Screen, row: usize) -> Row {
@@ -1365,7 +1365,7 @@ fn keys_at(screen: &Screen, row: usize) -> Row {
     match screen.page {
         Page::Settings => {
             let enter = if screen.imports_at(row) {
-                "import"
+                "check"
             } else if screen.fetches_at(row).is_some() {
                 "fetch"
             } else {

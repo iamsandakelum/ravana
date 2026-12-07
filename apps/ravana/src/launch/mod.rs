@@ -662,7 +662,7 @@ fn looked(screen: &mut Screen, folders: &[PathBuf]) {
             Tone::Failed,
             format!(
                 "No BCPack tables found. {}, then press Enter here again; {}.",
-                capitalised(crate::tables::PUT),
+                capitalised(&crate::tables::put(&screen.config)),
                 crate::tables::ANYWHERE
             ),
         ),
@@ -689,7 +689,7 @@ fn may_start(screen: &mut Screen, folders: &[PathBuf]) -> bool {
     if !screen.tables {
         screen.news = Some((
             Tone::Failed,
-            format!("Not started. {}", crate::tables::refused()),
+            format!("Not started. {}", crate::tables::refused(&screen.config)),
         ));
     }
     screen.tables
@@ -1560,9 +1560,13 @@ pub(crate) mod tests {
         assert_eq!(tone, Tone::Failed);
         assert!(words.starts_with("No BCPack tables found."), "{words}");
         assert!(
-            words.contains("beside ravana.exe, in Downloads or on the Desktop"),
+            words.contains(&format!(
+                "Put bcpack-tables.bin in {}, then press Enter here again",
+                crate::words::shown_path(&screen.config.data_dir())
+            )),
             "{words}"
         );
+        assert!(!words.contains("Downloads"), "{words}");
         assert!(!screen.tables);
         assert!(!may_start(&mut screen, &folders));
         let (tone, words) = screen.news.clone().unwrap();

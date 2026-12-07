@@ -130,18 +130,18 @@ pub(crate) fn settings(screen: &Screen) -> Vec<Plan> {
     }
 }
 
-/// What looking for the BCPack tables does: where it looks and for what,
-/// the check, where they are kept, and coming back here.
+/// What checking the BCPack tables does: where they belong and for what,
+/// the check, where they stay, and coming back here.
 fn import() -> Plan {
     Plan {
         then: false,
-        does: String::from("imports the BCPack tables"),
+        does: String::from("checks the BCPack tables"),
         steps: vec![
-            Step::plain("looks beside ravana.exe, in Downloads and on the Desktop"),
-            Step::plain("for bcpack-tables.bin, or a file with bcpack in its name"),
+            Step::plain(r"looks in Ravana's data folder, %LOCALAPPDATA%\Ravana\data"),
+            Step::plain("for bcpack-tables.bin, the file the BCPack tables come in"),
             Step::plain("checked by its SHA-256"),
-            Step::plain("kept in Ravana's data folder"),
-            Step::plain("then back here saying where it was, or where to put it"),
+            Step::plain("kept there for every start"),
+            Step::plain("then back here saying they are ready, or where to put them"),
         ],
     }
 }

@@ -1,10 +1,12 @@
 //! Microsoft's BCPack decoder tables, which the game's streamed textures
-//! need: whether they are imported and checked, the files that may be them
-//! in the places a person leaves a download (beside `ravana.exe`, then
-//! Downloads, then the Desktop), and importing one as `ravana get bcpack
-//! FILE` does. Every start looks for them when they are missing and is
-//! refused, with what to do, while they still are; the launch screen and
-//! the run view read the file itself, and nothing of this is logged.
+//! need: whether they are imported and checked in Ravana's data folder,
+//! where every message tells a person to put them, the files that may be
+//! them in the places a person leaves a download (beside `ravana.exe`, then
+//! Downloads, then the Desktop), taken in quietly, and importing one as
+//! `ravana get bcpack FILE` does. Every start looks for them when they are
+//! missing and is refused, with what to do, while they still are; the
+//! launch screen and the run view read the file itself, and nothing of this
+//! is logged.
 
 use std::path::{Path, PathBuf};
 
@@ -25,12 +27,17 @@ pub(crate) const WHAT: &str = "BCPack decoder tables";
 /// Why a start needs the tables.
 pub(crate) const WHY: &str = "the game's streamed textures need them: without them faces, bodies and much of the world draw black";
 
-/// Where to put the tables for a start or Enter on their row to find them.
-pub(crate) const PUT: &str =
-    "put bcpack-tables.bin beside ravana.exe, in Downloads or on the Desktop";
+/// Where to put the tables for `config`'s starts: its data folder, as views
+/// show a path.
+pub(crate) fn put(config: &Config) -> String {
+    format!(
+        "put {TABLES_FILE} in {}",
+        crate::words::shown_path(&config.data_dir())
+    )
+}
 
-/// How to import the tables from anywhere else.
-pub(crate) const ANYWHERE: &str = "ravana get bcpack FILE imports them from anywhere";
+/// How to copy the tables there from anywhere else.
+pub(crate) const ANYWHERE: &str = "ravana get bcpack FILE copies them there from anywhere";
 
 /// The tables as a start or Enter on their row finds them.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -147,10 +154,13 @@ pub(crate) fn ensure(config: &Config) -> Found {
     find_or_import(config, &places(), (TABLES_BYTES, TABLES_SHA256)).unwrap_or(Found::Missing)
 }
 
-/// What a start refused for want of the tables says, as one sentence with
-/// what to do.
-pub(crate) fn refused() -> String {
-    format!("The BCPack tables are not here, and {WHY}. To start, {PUT}, or run {ANYWHERE}.")
+/// What a start of `config` refused for want of the tables says, with what
+/// to do.
+pub(crate) fn refused(config: &Config) -> String {
+    format!(
+        "The BCPack tables are not here, and {WHY}. To start, {}; {ANYWHERE}.",
+        put(config)
+    )
 }
 
 /// A plain piece of text.
@@ -158,10 +168,11 @@ fn plain(text: &str) -> Piece {
     (Tone::Plain, text.to_owned())
 }
 
-/// The sheet of a start refused for want of the tables, in the run view's
-/// look: the tables missing and why, what to do a step a row, and that
-/// nothing was started, or that a key closes the window when `alone`.
-pub(crate) fn refusal(alone: bool) -> Sheet {
+/// The sheet of a start of `config` refused for want of the tables, in the
+/// run view's look: the tables missing and why, what to do a step a row,
+/// and that nothing was started, or that a key closes the window when
+/// `alone`.
+pub(crate) fn refusal(config: &Config, alone: bool) -> Sheet {
     let hint = if alone {
         crate::stopped::KEY
     } else {
@@ -175,11 +186,11 @@ pub(crate) fn refusal(alone: bool) -> Sheet {
             vec![plain("not here: "), plain(WHY)],
         )])
         .block(vec![
-            Row::item(Mark::Waiting, PUT, "then start again"),
+            Row::item(Mark::Waiting, &put(config), "then start again"),
             Row::item(
                 Mark::Waiting,
                 "or run ravana get bcpack FILE",
-                "from anywhere",
+                "copies them there",
             ),
         ])
         .footer(vec![plain("the game was not started")], hint)
@@ -235,14 +246,25 @@ mod tests {
     }
 
     /// A start refused says why and what to do, on its sheet and in its
-    /// words: where to put the file and how to import it from anywhere.
+    /// words: put the file in the home's data folder, or copy it there from
+    /// anywhere; neither names the places a download is taken in from.
     #[test]
     fn a_start_without_the_tables_says_what_to_do() {
-        let words = refused();
+        let home = tempfile::tempdir().unwrap();
+        let settings = config(home.path().to_path_buf());
+        let folder = crate::words::shown_path(&settings.data_dir());
+        let words = refused(&settings);
         assert!(words.contains("streamed textures"), "{words}");
-        assert!(words.contains("beside ravana.exe, in Downloads or on the Desktop"));
-        assert!(words.contains("ravana get bcpack FILE"));
-        let drawn = refusal(false)
+        assert!(
+            words.contains(&format!("put bcpack-tables.bin in {folder};")),
+            "{words}"
+        );
+        assert!(
+            words.contains("ravana get bcpack FILE copies them there"),
+            "{words}"
+        );
+        assert!(!words.contains("Downloads"), "{words}");
+        let drawn = refusal(&settings, false)
             .framed(100, &ravana_core::panel::PLAIN)
             .join("\n");
         assert!(
@@ -250,9 +272,10 @@ mod tests {
             "{drawn}"
         );
         assert!(
-            drawn.contains("put bcpack-tables.bin beside ravana.exe"),
+            drawn.contains(&format!("put bcpack-tables.bin in {folder}")),
             "{drawn}"
         );
+        assert!(!drawn.contains("Downloads"), "{drawn}");
         assert!(drawn.contains("the game was not started"), "{drawn}");
     }
 }
