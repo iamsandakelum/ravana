@@ -18,7 +18,7 @@ use windows::core::Interface;
 
 use super::method;
 use crate::host::Host;
-use crate::list::copy::{Location, host_index};
+use crate::list::copy::{Location, host_index, single_channel_plane};
 use crate::list::handoff::{self, Run, Side};
 use crate::list::host::HostList;
 use crate::list::methods::{in_layout, slot};
@@ -672,6 +672,33 @@ fn footprint_copies_run_on_the_card() {
         (0, 0, 0, 0)
     );
     drop((source_memory, back_memory, texture_memory));
+}
+
+/// The copies told by the far-depth log: into a 2D texture of one level
+/// and one slice in a 32-bit single-channel format, typeless, float,
+/// integer or depth; not into one of two levels, two slices, two channels
+/// or a volume.
+#[test]
+fn far_depth_copies_are_told() {
+    let plane = |dimension: u32, mips: u16, depth_or_array: u16, format: u32| {
+        single_channel_plane(&ResourceDescription {
+            dimension,
+            width: 960,
+            height: 540,
+            depth_or_array,
+            mips,
+            format,
+            samples: 1,
+            ..ResourceDescription::default()
+        })
+    };
+    for format in [39, 40, 41, 42, 43] {
+        assert!(plane(formats::TEXTURE_2D, 1, 1, format), "{format}");
+    }
+    assert!(!plane(formats::TEXTURE_2D, 2, 1, 41));
+    assert!(!plane(formats::TEXTURE_2D, 1, 2, 41));
+    assert!(!plane(formats::TEXTURE_2D, 1, 1, 16));
+    assert!(!plane(4, 1, 1, 41));
 }
 
 /// A title subresource names the PC subresource of the same level less
