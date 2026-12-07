@@ -171,8 +171,9 @@ impl Catalogue {
     /// The pictures of the game inputs' actions under `table`: for each
     /// situation, in the order of [`Stack::all`], and each input of
     /// [`INPUTS`], the picture of each action's key, as
-    /// [`hint::choices`] orders them while the keys follow the situation's
-    /// base; none where a key has no picture here.
+    /// [`hint::choices_in`] orders them while the keys follow the situation,
+    /// each key one that presses its button there; none where a key has no
+    /// picture here.
     #[must_use]
     pub(crate) fn hints(&self, table: &Table) -> Vec<Hints> {
         Stack::all()
@@ -182,7 +183,7 @@ impl Catalogue {
                     .iter()
                     .map(|input| {
                         let mut choices: Choices = [None; PLACES];
-                        let found = hint::choices(table, input, stack.base());
+                        let found = hint::choices_in(table, input, stack);
                         for (slot, (layer, control, _, key)) in choices.iter_mut().zip(found) {
                             let picture = Picture {
                                 form: Form::Single,

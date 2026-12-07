@@ -16,7 +16,7 @@ use std::sync::OnceLock;
 use crate::action::{Control, Kind, Side, Target};
 use crate::bindings::Table;
 use crate::key::Key;
-use crate::layer::{self, Layer, ViewButton};
+use crate::layer::{self, Layer, Stack, ViewButton};
 use crate::layout::{Family, Layout};
 
 /// The most actions one input stands for.
@@ -294,10 +294,17 @@ const fn family(layer: Layer) -> Layer {
 }
 
 /// The control `layer`'s action `name` presses, the press it is, and the
-/// first of its keys that makes that press there; `None` for an action the
-/// layer does not have, of no single control, or with no key.
+/// first of its keys that makes that press there, or, with `stack`, in
+/// that stack, where a layer over `layer` may take a key; `None` for an
+/// action the layer does not have, of no single control, or with no such
+/// key.
 #[must_use]
-fn action_key(table: &Table, layer: Layer, name: &str) -> Option<(Control, Kind, Key)> {
+fn action_key(
+    table: &Table,
+    layer: Layer,
+    name: &str,
+    stack: Option<Stack>,
+) -> Option<(Control, Kind, Key)> {
     let actions = table.actions(layer);
     let index = actions.iter().position(|action| action.name == name)?;
     let (control, kind) = match actions[index].target {
@@ -306,10 +313,11 @@ fn action_key(table: &Table, layer: Layer, name: &str) -> Option<(Control, Kind,
         Target::Walk | Target::Nothing => return None,
     };
     let key = table.bound(layer, index).iter().copied().find(|key| {
-        table
-            .output(layer, *key)
-            .and_then(|output| output.covers(kind))
-            == Some(control)
+        let output = match stack {
+            Some(stack) => table.slot(stack, *key).map(|slot| slot.output),
+            None => table.output(layer, *key),
+        };
+        output.and_then(|output| output.covers(kind)) == Some(control)
     })?;
     Some((control, kind, key))
 }
@@ -320,15 +328,29 @@ const fn of_the_world(layer: Layer) -> bool {
     matches!(layer.kind(), layer::Kind::Base)
 }
 
-/// The actions `input` stands for while the keys follow `base`, each as
-/// the situation it is looked up in and the control, press and key of it
-/// there, in the order a prompt prefers them: in a situation of the world
-/// only those of `base`'s own situation, looked up in `base` itself, so
-/// the key named presses the prompt's button there; while the keys follow
-/// a menu, the map, typing or Ravana's own menu, every one, as a prompt of
-/// the world drawn then is for the world.
+/// The actions `input` stands for while the keys follow `base` with
+/// nothing over it, as [`choices_in`] gives them.
 #[must_use]
 pub fn choices(table: &Table, input: &Input, base: Layer) -> Vec<(Layer, Control, Kind, Key)> {
+    let stack = if of_the_world(base) {
+        Stack::Base(base, None)
+    } else {
+        Stack::Exclusive(base)
+    };
+    choices_in(table, input, stack)
+}
+
+/// The actions `input` stands for while the keys follow `stack`, each as
+/// the situation it is looked up in and the control, press and key of it
+/// there, in the order a prompt prefers them: in a situation of the world
+/// only those of the stack's base's own situation, looked up in the base
+/// with a key that makes the press in the stack itself, so the key named
+/// presses the prompt's button there even under the wheel or the phone;
+/// while the keys follow a menu, the map, typing or Ravana's own menu,
+/// every one, as a prompt of the world drawn then is for the world.
+#[must_use]
+pub fn choices_in(table: &Table, input: &Input, stack: Stack) -> Vec<(Layer, Control, Kind, Key)> {
+    let base = stack.base();
     let home = family(base);
     let world = of_the_world(home);
     input
@@ -337,7 +359,8 @@ pub fn choices(table: &Table, input: &Input, base: Layer) -> Vec<(Layer, Control
         .filter(|(layer, _)| !world || *layer == home)
         .map(|(layer, name)| (if *layer == home { base } else { *layer }, *name))
         .filter_map(|(layer, name)| {
-            action_key(table, layer, name).map(|(control, kind, key)| (layer, control, kind, key))
+            action_key(table, layer, name, world.then_some(stack))
+                .map(|(control, kind, key)| (layer, control, kind, key))
         })
         .take(PLACES)
         .collect()
