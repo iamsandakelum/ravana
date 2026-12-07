@@ -8,7 +8,12 @@
 //! reaches are mapped once, for good. New memory is made not resident,
 //! then resident and mapped before anything names it, where the residency
 //! rule asks. A buffer that cannot be made is warned of with its size, and
-//! there is none. Upload buffers for copies come from
+//! there is none. With the memory keeper on (`super::keeper`), a named
+//! buffer of 32 MiB or less is cut from a named heap of its memory made
+//! resident and mapped long before, its piece cleared since its last
+//! buffer, so it holds zeros as a committed buffer does and its maker calls
+//! the kernel for nothing but the placed buffer; with no cleared room it is
+//! committed as before. Upload buffers for copies come from
 //! a pool by size, spec 03 3.6: each of 64 KiB to 16 MiB in powers of two
 //! goes back to the pool once its list is reset, while the pool holds
 //! less than 256 MiB, the PC short of memory or not, as a buffer let go
@@ -30,7 +35,7 @@ use windows::Win32::Graphics::Direct3D12::{
     D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
     D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_FLAGS, D3D12_RESOURCE_STATE_COMMON,
     D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_GENERIC_READ, D3D12_RESOURCE_STATES,
-    D3D12_TEXTURE_LAYOUT_ROW_MAJOR, ID3D12Pageable, ID3D12Resource,
+    D3D12_TEXTURE_LAYOUT_ROW_MAJOR, ID3D12Heap, ID3D12Pageable, ID3D12Resource,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
 use windows::core::Interface;
@@ -191,8 +196,9 @@ fn finish(resource: ID3D12Resource, kind: Kind, size: u64) -> Option<Buffer> {
 
 /// A buffer of `kind` of `size` bytes on `host`'s device, at least one
 /// byte, resident and its mapping waited for, as anything may name it;
-/// none, with a warning and the device's error, when the device refuses
-/// it, and the run ended when it refused for a lost device.
+/// cut from a named heap with the memory keeper on, where one has cleared
+/// room; none, with a warning and the device's error, when the device
+/// refuses it, and the run ended when it refused for a lost device.
 #[track_caller]
 pub fn make(host: &Host, kind: Kind, size: u64) -> Option<Buffer> {
     made(host, kind, size, true)
@@ -240,7 +246,35 @@ pub fn make_for_lists(host: &Host, kind: Kind, size: u64) -> Option<Buffer> {
 /// made; its caller then makes it committed.
 pub fn cut(host: &Host, kind: Kind, size: u64) -> Option<Buffer> {
     let size = size.max(1);
-    let (cut, heap) = heaps::take(host, kind.place()?, size)?;
+    let taken = heaps::take(host, kind.place()?, size)?;
+    placed(host, kind, size, taken, "")
+}
+
+/// A named buffer of `kind` of `size` bytes cut from a named heap of its
+/// memory, made resident with its mappings waited for long before and its
+/// piece cleared since its last buffer (`super::keeper`): no allocation in
+/// the kernel, no residency call and no wait for the card's mappings, and
+/// zeros in it as in a committed buffer. None past 32 MiB, for the card's
+/// mapped memory, for a device other than the run's host, in a refused
+/// memory or with no cleared room; its caller then commits it.
+fn cut_named(host: &Host, kind: Kind, size: u64) -> Option<Buffer> {
+    let size = size.max(1);
+    let taken = heaps::take_named(host, kind.place()?, size)?;
+    placed(host, kind, size, taken, "named ")
+}
+
+/// A buffer of `kind` of `size` bytes placed at `cut` in `heap` on `host`,
+/// giving its piece back once destroyed, called a `what`buffer in a kept
+/// heap, mapped where the processor reaches its kind; none when the device
+/// refuses the placed buffer, its memory refused from then on, or when the
+/// buffer takes no tag.
+fn placed(
+    host: &Host,
+    kind: Kind,
+    size: u64,
+    (cut, heap): (heaps::Cut, ID3D12Heap),
+    what: &'static str,
+) -> Option<Buffer> {
     let (_, flags, state) = kind.shape();
     let description = description(size, flags);
     let mut made: Option<ID3D12Resource> = None;
@@ -263,7 +297,7 @@ pub fn cut(host: &Host, kind: Kind, size: u64) -> Option<Buffer> {
         return None;
     }
     crate::removal::name(&resource, || {
-        format!("Ravana's {kind:?} buffer of {size} bytes in a kept heap")
+        format!("Ravana's {kind:?} {what}buffer of {size} bytes in a kept heap")
     });
     finish(resource, kind, size)
 }
@@ -271,9 +305,16 @@ pub fn cut(host: &Host, kind: Kind, size: u64) -> Option<Buffer> {
 /// A buffer as [`make`] makes it, its mapping waited for when `named`;
 /// made not resident and then resident at once where the residency rule
 /// asks, which for a buffer for lists alone it does unless
-/// `RAVANA_WAIT_RESIDENT=heaps`.
+/// `RAVANA_WAIT_RESIDENT=heaps`; a named one cut from a named heap first
+/// with the memory keeper on.
 #[track_caller]
 fn made(host: &Host, kind: Kind, size: u64, named: bool) -> Option<Buffer> {
+    if named
+        && super::keeper::on()
+        && let Some(buffer) = cut_named(host, kind, size)
+    {
+        return Some(buffer);
+    }
     committed(
         host,
         kind,
@@ -284,9 +325,15 @@ fn made(host: &Host, kind: Kind, size: u64, named: bool) -> Option<Buffer> {
 
 /// A buffer as [`make`] makes it, its residency counted under `maker` in
 /// the line a second: for makers the line tells apart from other named
-/// memory, windows on title memory among them.
+/// memory, windows on title memory among them; cut from a named heap
+/// first with the memory keeper on.
 #[track_caller]
 pub fn make_for(host: &Host, kind: Kind, size: u64, maker: residency::Maker) -> Option<Buffer> {
+    if super::keeper::on()
+        && let Some(buffer) = cut_named(host, kind, size)
+    {
+        return Some(buffer);
+    }
     committed_as(host, kind, size, (true, true), maker)
 }
 
