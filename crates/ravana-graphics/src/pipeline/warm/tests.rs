@@ -29,8 +29,8 @@ fn reads_requests() {
 }
 
 /// A request after the name of a book the game's files give and a colon
-/// is of that book; `ship`, `pack`, `library` and `library again` read
-/// alone, and a name no book has does not read.
+/// is of that book; `ship`, `pack`, `library`, `library again` and
+/// `serve` read alone, and a name no book has does not read.
 #[test]
 fn reads_requests_of_the_games_books() {
     assert_eq!(
@@ -50,6 +50,8 @@ fn reads_requests_of_the_games_books() {
     assert_eq!(parse("library"), Some((None, Request::Keep(false))));
     assert_eq!(parse("library again\n"), Some((None, Request::Keep(true))));
     assert_eq!(parse("library twice"), None);
+    assert_eq!(parse(" serve\n"), Some((None, Request::Serve)));
+    assert_eq!(parse("pack:serve"), None);
     assert_eq!(parse("shipped:library"), None);
     assert_eq!(parse("shipped:ship"), None);
     assert_eq!(parse("other:keys"), None);

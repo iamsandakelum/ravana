@@ -21,8 +21,8 @@ use ravana_core::switches::{Flag, Rule};
 
 use super::{
     ARCHIVE, BOOK_FOLDER, Card, Mode, Options, Order, Places, SAMPLER_ORDER, WORDS, Work,
-    book_source, fingerprint, marks_of, pending_of, plans, shipped, stages, structures_kept,
-    with_structures,
+    book_source, fingerprint, marks_of, names, pending_of, plans, shipped, stages, structures_kept,
+    with_runtime, with_structures,
 };
 use crate::run::Prepared;
 
@@ -140,7 +140,7 @@ pub(crate) fn prepare(config: &Config, game: &Prepared) -> Option<Ready> {
     let card = Card::preferred();
     let translator = crate::translation::fingerprint_on(ravana_d3d::Gpu::new().ok().as_ref());
     let kept = structures_kept(config.graphics.ray_tracing, |name| std::env::var(name).ok());
-    let translator = with_structures(translator, kept);
+    let translator = with_runtime(with_structures(translator, kept), game);
     let folder = config.cache_dir().join(BOOK_FOLDER);
     let archive = game.game_dir.join(ARCHIVE);
     let options = Options {
@@ -184,6 +184,7 @@ fn during(ready: &Ready, quiet: &Quiet) -> Result<()> {
     let (progress, _watch) = Progress::silent(WORDS, "", Vec::new(), &stages(&specs, false), 2);
     let lines = [progress.line(0), progress.line(1)];
     let places = Places::of(shipped.len(), false);
+    let named = names::key_of(game, card, SAMPLER_ORDER.on());
     let work = Work {
         config,
         game,
@@ -203,6 +204,8 @@ fn during(ready: &Ready, quiet: &Quiet) -> Result<()> {
         together: false,
         set_aside: AtomicU64::new(0),
         planned_book: std::sync::OnceLock::new(),
+        naming: names::wanted().then(|| names::Naming::read(&folder, &named)),
+        named,
     };
     for (place, plan) in (1..).zip(&work.shipped) {
         if quiet.stopped() {

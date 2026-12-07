@@ -14,13 +14,16 @@
 //! ships are built too, with no earlier run, from books a process of the
 //! image writes of the game's files, see [`shipped`]: every compute pipeline of
 //! its shader archive and executable, and the graphics pipelines of its
-//! pipeline pack, before play only those play asks for first. Last,
+//! pipeline pack, before play only those play asks for first. A record
+//! whose pipeline was built before, by what the pipeline is rather than by
+//! the record, counts as built without a build, see [`names`]. Last,
 //! every pipeline built and not yet in the pipeline library goes into it,
 //! see [`keep`]. What the warm before play left of those books is built
 //! while the game plays, quietly, see [`during`].
 
 pub(crate) mod during;
 mod keep;
+mod names;
 mod shipped;
 
 use std::cmp::Reverse;
@@ -291,6 +294,10 @@ const FIRST_SAMPLERS: &str = include_str!("warm/first-samplers.txt");
 /// `RAVANA_SAMPLER_ORDER=0`.
 static SAMPLER_ORDER: Flag = Flag::new("RAVANA_SAMPLER_ORDER", Rule::OnUnlessZero);
 
+/// `ravana warm` builds what a start's warm before play builds, and
+/// nothing more, with no game started: `RAVANA_WARM_AS_START=1`.
+static AS_START: Flag = Flag::new("RAVANA_WARM_AS_START", Rule::OnlyIfOne);
+
 /// What a warm is asked to do.
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct Options {
@@ -339,6 +346,8 @@ struct Outcome {
     before: u64,
     /// Those built now.
     built: u64,
+    /// Those whose pipelines were built before, found now by their names.
+    identical: u64,
     /// Those the PC has no pipeline for, or the game makes another way,
     /// found now.
     refused: u64,
@@ -360,7 +369,7 @@ struct Outcome {
 impl Outcome {
     /// The records ready for this game, driver and card.
     const fn ready(&self) -> u64 {
-        self.before + self.built + self.refused
+        self.before + self.built + self.identical + self.refused
     }
 
     /// The records not given out yet, which the next warm goes on with.
@@ -628,6 +637,14 @@ pub(crate) fn command(
 ) -> Result<ExitCode> {
     let game = crate::run::prepare_game(config)?;
     let surface = crate::terminal::live(plain);
+    let options = if AS_START.on() {
+        Options {
+            mode: Mode::BeforePlay,
+            ..options
+        }
+    } else {
+        options
+    };
     match warm(config, &game, options, Shows::Panel { surface, alone })? {
         Warmed::Nothing(outcome, face) => {
             crate::terminal::print(&nothing_sheet(&outcome, &face), Stream::Output, plain)?;
@@ -771,12 +788,25 @@ struct Shared<'a> {
     running: AtomicUsize,
     /// Records built.
     built: AtomicU64,
+    /// Records whose pipelines were built before, found by their names.
+    identical: AtomicU64,
     /// Records refused.
     refused: AtomicU64,
     /// Records set aside.
     set_aside: AtomicU64,
     /// Records not yet told of.
     left: AtomicU64,
+    /// What the warm knows of the pipelines built by their names; none with
+    /// names off.
+    naming: Option<&'a names::Naming>,
+    /// Whether records whose pipelines were built before are passed over,
+    /// as they are unless every record is to be built again.
+    skips: bool,
+    /// The names of the records given out that were named, by record.
+    names: Mutex<HashMap<usize, String>>,
+    /// Records sharing a name with one given out, by that one: each is
+    /// marked as it is told of.
+    twins: Mutex<HashMap<usize, Vec<usize>>>,
     /// The physical memory each build took at its most, in MiB.
     memory: Mutex<Vec<u32>>,
     /// What the records are built for, which their marks start with.
@@ -863,14 +893,13 @@ impl Shared<'_> {
     }
 
     /// Records what became of `record`, which took `ms` milliseconds and
-    /// `mib` of memory at its most; a slow build's time is kept by its key,
-    /// and a refusal counts as a warning.
+    /// `mib` of memory at its most, and of the records sharing its name; a
+    /// slow build's time is kept by its key, a refusal counts as a warning,
+    /// and a pipeline built is noted by its name as made, and by the name
+    /// it was asked under where that differs.
     fn told(&self, record: usize, ms: u32, mib: u32, outcome: &str, rest: &str) {
         lock(&self.memory).push(mib);
         let built = outcome == "built";
-        if !built {
-            self.panel.warn(1);
-        }
         if built
             && ms >= SLOW_MS
             && let Some(key) = self
@@ -881,13 +910,50 @@ impl Shared<'_> {
         {
             let _ = writeln!(lock(&self.slow), "{key} {ms} {mib}");
         }
+        if built && let Some(naming) = self.naming {
+            if let Some(made) = rest.split_whitespace().next() {
+                naming.built.add(made);
+            }
+            if let Some(asked) = lock(&self.names).get(&record) {
+                naming.built.add(asked);
+            }
+        }
+        let twins = lock(&self.twins).remove(&record).unwrap_or_default();
         let counter = if built { &self.built } else { &self.refused };
-        counter.fetch_add(1, Ordering::Relaxed);
+        let mut marks = lock(&self.marks);
+        for told in std::iter::once(record).chain(twins) {
+            if !built {
+                self.panel.warn(1);
+            }
+            counter.fetch_add(1, Ordering::Relaxed);
+            self.left.fetch_sub(1, Ordering::Relaxed);
+            self.stage.advance(1);
+            let _ = writeln!(marks, "{} {told} {outcome} {rest}", self.fingerprint);
+        }
+    }
+
+    /// Marks `record` built, its pipeline found built before under `name`.
+    fn identical(&self, record: usize, name: &str) {
+        self.identical.fetch_add(1, Ordering::Relaxed);
         self.left.fetch_sub(1, Ordering::Relaxed);
         self.stage.advance(1);
         let _ = writeln!(
             lock(&self.marks),
-            "{} {record} {outcome} {rest}",
+            "{} {record} built {name}",
+            self.fingerprint
+        );
+    }
+
+    /// Marks `record` refused for `why`, found so by its naming with
+    /// nothing built, counting it as a warning.
+    fn unbuilt(&self, record: usize, why: &str) {
+        self.panel.warn(1);
+        self.refused.fetch_add(1, Ordering::Relaxed);
+        self.left.fetch_sub(1, Ordering::Relaxed);
+        self.stage.advance(1);
+        let _ = writeln!(
+            lock(&self.marks),
+            "{} {record} refused {why}",
             self.fingerprint
         );
     }
@@ -902,6 +968,7 @@ impl Shared<'_> {
             total: shown,
             before,
             built: self.built.load(Ordering::Relaxed),
+            identical: self.identical.load(Ordering::Relaxed),
             refused: self.refused.load(Ordering::Relaxed),
             set_aside: self.set_aside.load(Ordering::Relaxed),
             earlier,
@@ -911,13 +978,18 @@ impl Shared<'_> {
         }
     }
 
-    /// Sets `record` aside for `why`, counting it as a warning.
+    /// Sets `record` aside for `why`, with the records sharing its name,
+    /// counting each as a warning.
     fn set_aside(&self, record: usize, why: &str) {
-        self.set_aside.fetch_add(1, Ordering::Relaxed);
-        self.left.fetch_sub(1, Ordering::Relaxed);
-        self.stage.advance(1);
-        self.panel.warn(1);
-        let _ = writeln!(lock(&self.bad), "{} {record} {why}", self.fingerprint);
+        let twins = lock(&self.twins).remove(&record).unwrap_or_default();
+        let mut bad = lock(&self.bad);
+        for aside in std::iter::once(record).chain(twins) {
+            self.set_aside.fetch_add(1, Ordering::Relaxed);
+            self.left.fetch_sub(1, Ordering::Relaxed);
+            self.stage.advance(1);
+            self.panel.warn(1);
+            let _ = writeln!(bad, "{} {aside} {why}", self.fingerprint);
+        }
     }
 
     /// What the panel's lines tell of the workers now.
@@ -1010,8 +1082,9 @@ fn warm(config: &Config, game: &Prepared, options: Options, shows: Shows<'_>) ->
     let gpu = ravana_d3d::Gpu::new().ok();
     let translator = crate::translation::fingerprint_on(gpu.as_ref());
     let structures = structures_kept(config.graphics.ray_tracing, |name| std::env::var(name).ok());
-    let translator = with_structures(translator, structures);
+    let translator = with_runtime(with_structures(translator, structures), game);
     let fingerprint = fingerprint(game, &translator, &book_source(SAMPLER_ORDER.on()), &card);
+    let named = names::key_of(game, &card, SAMPLER_ORDER.on());
     config.create_dir(&folder)?;
     first_samplers(&folder).with_context(|| format!("{}", folder.join(BOOK_SAMPLERS).display()))?;
     let (marks, (done, bad)) = marks_of(&folder, &fingerprint, options.again);
@@ -1027,19 +1100,11 @@ fn warm(config: &Config, game: &Prepared, options: Options, shows: Shows<'_>) ->
         && shipped.iter().all(|plan| {
             plan.current && pending_of(plan, scope_of(plan, options, &asked)).is_empty()
         })
-        && (!kept || keep::unkept(&folder, &books).is_empty() && !keep::over_cap(&folder))
+        && (!kept || keep::unkept(&folder, &named, &books).is_empty() && !keep::over_cap(&folder))
         && crate::shaders::all_kept(&config.cache_dir(), gpu.as_ref())
     {
-        let outcome = Outcome {
-            total: total as u64,
-            before: (0..total).filter(|record| done.contains(record)).count() as u64,
-            earlier: (0..total)
-                .filter(|record| !done.contains(record) && bad.contains(record))
-                .count() as u64,
-            shipped: shipped.iter().map(shipped::Plan::found).collect(),
-            ..Outcome::default()
-        };
         mark_rt_cores(structures, &folder, &fingerprint);
+        let outcome = found(total, (&done, &bad), &shipped);
         return Ok(Warmed::Nothing(outcome, face));
     }
     let places = Places::of(shipped.len(), kept);
@@ -1065,6 +1130,7 @@ fn warm(config: &Config, game: &Prepared, options: Options, shows: Shows<'_>) ->
     let jobs = jobs(options.jobs);
     let lines = [progress.line(0), progress.line(1)];
     show(&Tally::idle(jobs), &lines);
+    let naming = names::wanted().then(|| names::Naming::read(&folder, &named));
     let work = Work {
         config,
         game,
@@ -1084,6 +1150,8 @@ fn warm(config: &Config, game: &Prepared, options: Options, shows: Shows<'_>) ->
         together,
         set_aside: AtomicU64::new(0),
         planned_book: OnceLock::new(),
+        naming,
+        named,
     };
     match work.build(&progress, &lines) {
         Ok(outcome) => {
@@ -1150,6 +1218,12 @@ struct Work<'a> {
     set_aside: AtomicU64,
     /// The book of created pipelines' share of the one count, once planned.
     planned_book: OnceLock<u64>,
+    /// The key the names of pipelines built on this card, driver and image
+    /// are kept under, [`names::key_of`].
+    named: String,
+    /// What the warm knows of the pipelines built by their names; none with
+    /// names off.
+    naming: Option<names::Naming>,
 }
 
 impl Work<'_> {
@@ -1202,13 +1276,13 @@ impl Work<'_> {
             let pipelines = if again {
                 keep::built(&books)
             } else {
-                keep::unkept(&self.folder, &books)
+                keep::unkept(&self.folder, &self.named, &books)
             };
             let group =
                 ravana_sys::process::Group::new().context("grouping the build processes")?;
             keep::keep(
                 &self.folder,
-                (&books, &pipelines),
+                (&self.named, &pipelines),
                 (&progress.stage(place), again),
                 |request| start_request(self.game, self.config, &group, (request, false)),
             )?;
@@ -1347,9 +1421,14 @@ impl Work<'_> {
             slots: Mutex::new(vec![Slot::Idle; self.jobs]),
             running: AtomicUsize::new(0),
             built: AtomicU64::new(0),
+            identical: AtomicU64::new(0),
             refused: AtomicU64::new(0),
             set_aside: AtomicU64::new(0),
             left: AtomicU64::new(left as u64),
+            naming: self.naming.as_ref(),
+            skips: !self.options.again,
+            names: Mutex::new(HashMap::new()),
+            twins: Mutex::new(HashMap::new()),
             memory: Mutex::new(Vec::new()),
             fingerprint: fingerprint.to_owned(),
             marks: Mutex::new(append(done, self.options.again)?),
@@ -1652,6 +1731,7 @@ fn line_up(
     let _ = shared.keys.set(keys.to_vec());
     let (mut order, asked) = earlier.sorted(pending, keys, tiers);
     let shown = scope(&mut order, asked, (before, total), all, shared);
+    let (order, asked) = skip_built(shared, (order, asked), &earlier.slow);
     let slow = earlier.slow_records(&order[..asked.min(order.len())], keys);
     *lock(&shared.queue) = if shared.quiet.is_some() {
         order.chunks(FIRST_CHUNK).map(<[usize]>::to_vec).collect()
@@ -1660,6 +1740,86 @@ fn line_up(
     };
     let _ = shared.heavy.set(slow);
     shown
+}
+
+/// Of `order`, the records of `shared`'s book to give out, the first
+/// `asked` of them earlier play's, with those whose pipelines were built
+/// before taken out, T8 F1: a process of the image names each, made of its
+/// kept translations with nothing compiled; a record whose name was built
+/// is marked built, found identical; one the PC has no pipeline for is
+/// marked refused; of records sharing a name only the first goes out, the
+/// others marked as it is told of. The first book of a warm that finds some
+/// identical builds up to 20 of them first, the slowest `slow` knows by
+/// key first, and drops the names when a fifth of them build slowly, its
+/// records then given out. The records left, in order, and how many of
+/// them are earlier play's; `order` as it is with names off, or when no
+/// process names them.
+fn skip_built(
+    shared: &Shared<'_>,
+    (order, asked): (Vec<usize>, usize),
+    slow: &HashMap<String, (u32, u32)>,
+) -> (Vec<usize>, usize) {
+    let Some(naming) = shared.naming.filter(|_| shared.skips) else {
+        return (order, asked);
+    };
+    if order.is_empty() {
+        return (order, asked);
+    }
+    let book = shared.book.unwrap_or(keep::OWN_BOOK);
+    let started = start_serving(
+        shared.game,
+        shared.config,
+        &shared.group,
+        shared.quiet.is_some(),
+    )
+    .and_then(names::Server::of);
+    let Ok(mut server) = started else {
+        return (order, asked);
+    };
+    let named = server.names(book, &order);
+    let recorded = |record: usize| {
+        shared
+            .keys
+            .get()
+            .and_then(|keys| keys.get(record))
+            .and_then(Option::as_deref)
+            .and_then(|key| slow.get(key))
+            .map_or(0, |&(ms, _)| ms)
+    };
+    let mut probed = HashSet::new();
+    if naming.checked().is_none() {
+        let found: Vec<usize> = order
+            .iter()
+            .copied()
+            .filter(|record| {
+                matches!(named.get(record), Some(names::Named::Name(name)) if naming.built.holds(name))
+            })
+            .collect();
+        if !found.is_empty() {
+            let mut slowly = 0;
+            server.build(
+                book,
+                &names::probes(&found, recorded),
+                |record, ms, mib, outcome, rest| {
+                    shared.told(record, ms, mib, outcome, rest);
+                    probed.insert(record);
+                    slowly += usize::from(names::slow_probe(ms, recorded(record)));
+                },
+            );
+            naming.check(!names::drops_names(slowly, probed.len()));
+        }
+    }
+    server.end();
+    let sorted = names::sort((&order, asked), &named, |name| naming.found(name), &probed);
+    for (record, name) in &sorted.identical {
+        shared.identical(*record, name);
+    }
+    for (record, why) in &sorted.refused {
+        shared.unbuilt(*record, why);
+    }
+    *lock(&shared.twins) = sorted.twins;
+    *lock(&shared.names) = sorted.names;
+    (sorted.left, sorted.asked)
 }
 
 /// The count the panel shows: every record when `all` is asked, `total`
@@ -1950,6 +2110,38 @@ fn mark_rt_cores(done: bool, folder: &Path, fingerprint: &str) {
 fn with_structures(translator: String, kept: bool) -> String {
     if kept {
         translator + "\nhost structures"
+    } else {
+        translator
+    }
+}
+
+/// What a warm with nothing to build found: the `total` records of the
+/// book of created pipelines, those built before by `done` and those set
+/// aside before by `bad`, and the books the game's files give, `shipped`.
+fn found(
+    total: usize,
+    (done, bad): (&HashSet<usize>, &HashSet<usize>),
+    shipped: &[shipped::Plan],
+) -> Outcome {
+    Outcome {
+        total: total as u64,
+        before: (0..total).filter(|record| done.contains(record)).count() as u64,
+        earlier: (0..total)
+            .filter(|record| !done.contains(record) && bad.contains(record))
+            .count() as u64,
+        shipped: shipped.iter().map(shipped::Plan::found).collect(),
+        ..Outcome::default()
+    }
+}
+
+/// The `translator`'s fingerprint as a warm's marks take it with names on:
+/// with the runtime beside `game`'s image, which makes the root signatures
+/// and states its pipelines' names are made of, so a new runtime names each
+/// record again, with nothing compiled, and builds only the pipelines whose
+/// names it changed; with names off, as it is.
+fn with_runtime(translator: String, game: &Prepared) -> String {
+    if names::wanted() {
+        format!("{translator}\nruntime {}", names::runtime_of(game))
     } else {
         translator
     }
@@ -2283,12 +2475,22 @@ fn start_request(
     group: &ravana_sys::process::Group,
     (request, quiet): (&str, bool),
 ) -> Result<Child> {
+    let child = request_command(game, config, (request, quiet))
+        .spawn()
+        .with_context(|| format!("starting {}", game.image.display()))?;
+    let _ = group.add(&child);
+    Ok(child)
+}
+
+/// The command of a process of `game`'s image asked `request`, as
+/// [`start_request`] starts it, its standard input closed.
+fn request_command(game: &Prepared, config: &Config, (request, quiet): (&str, bool)) -> Command {
     let mut command = Command::new(&game.image);
     match &config.source {
         Some(source) => command.env("RAVANA_CONFIG", source),
         None => command.env_remove("RAVANA_CONFIG"),
     };
-    let child = command
+    command
         .current_dir(&game.game_dir)
         .env("RAVANA_WARM", request)
         .env("RAVANA_WARM_QUIET", if quiet { "1" } else { "0" })
@@ -2303,7 +2505,29 @@ fn start_request(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
-        .creation_flags(IDLE_PRIORITY_CLASS | CREATE_NO_WINDOW)
+        .creation_flags(IDLE_PRIORITY_CLASS | CREATE_NO_WINDOW);
+    command
+}
+
+/// A process of `game`'s image serving requests from its standard input,
+/// started as [`start_request`] starts one, in `group`: on every logical
+/// processor, or quietly on [`during::JOBS`] threads when `quiet`.
+///
+/// # Errors
+///
+/// Returns an error when it cannot be started.
+fn start_serving(
+    game: &Prepared,
+    config: &Config,
+    group: &ravana_sys::process::Group,
+    quiet: bool,
+) -> Result<Child> {
+    let mut command = request_command(game, config, ("serve", quiet));
+    command.stdin(Stdio::piped());
+    if quiet {
+        command.env("RAVANA_WARM_THREADS", during::JOBS.to_string());
+    }
+    let child = command
         .spawn()
         .with_context(|| format!("starting {}", game.image.display()))?;
     let _ = group.add(&child);

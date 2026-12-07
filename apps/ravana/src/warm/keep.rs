@@ -4,10 +4,12 @@
 //! cache. One process of the image, asked `library`, makes them all on half
 //! the processor's threads through the library, each found in the driver's
 //! cache the builds before filled, and saves the library once; each one it
-//! tells of is marked kept once the library is saved, by its book's
-//! fingerprint, its book's name and its number, so a later warm passes it
-//! over. `RAVANA_WARM_KEEP=0` leaves the library to the pipelines play
-//! makes.
+//! tells of is marked kept once the library is saved, by its pipeline's
+//! name, the name the library keeps it under, as the books' marks hold it,
+//! under the key the names of built pipelines are kept under, so a later
+//! warm passes it over whatever book, mode or translator gave it; records
+//! sharing a name are kept once. `RAVANA_WARM_KEEP=0` leaves the library to
+//! the pipelines play makes.
 //!
 //! The library stays across translator changes, a pipeline whose programs
 //! changed kept under its new name beside the old one, so it grows. Once
@@ -18,7 +20,7 @@
 //! before or made, in an empty library it saves in its place, and the marks
 //! of kept pipelines then name only those.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::fs::OpenOptions;
 use std::io::{BufRead as _, BufReader, Write as _};
@@ -119,66 +121,78 @@ pub(super) struct Book {
     pub(super) marks: PathBuf,
 }
 
-/// The pipelines of `books` their marks say were built and the marks of
-/// kept pipelines in the pipelines folder `folder` do not name: each one's
-/// book's name and number, in book and number order.
-pub(super) fn unkept(folder: &Path, books: &[Book]) -> Vec<(&'static str, usize)> {
-    let kept = kept_in(&folder.join(KEPT));
-    built_of(books, |book, record| {
-        !kept.contains(&(book.fingerprint.clone(), book.name, record))
-    })
+/// A pipeline the stage keeps: its book's name in the list, its number
+/// there, and its name, as its book's marks hold it.
+pub(super) type Pipeline = (&'static str, usize, String);
+
+/// The pipelines of `books` their marks say were built whose names the
+/// marks of kept pipelines in the pipelines folder `folder` do not hold
+/// under `key`: each one's book's name, number and name, one record a name,
+/// in book and number order.
+pub(super) fn unkept(folder: &Path, key: &str, books: &[Book]) -> Vec<Pipeline> {
+    let kept = kept_in(&folder.join(KEPT), key);
+    built_of(books, |name| !kept.contains(name))
 }
 
 /// Every pipeline of `books` their marks say was built, kept or not, as a
-/// library made again from the books holds them: each one's book's name and
-/// number, in book and number order.
-pub(super) fn built(books: &[Book]) -> Vec<(&'static str, usize)> {
-    built_of(books, |_, _| true)
+/// library made again from the books holds them: each one's book's name,
+/// number and name, one record a name, in book and number order.
+pub(super) fn built(books: &[Book]) -> Vec<Pipeline> {
+    built_of(books, |_| true)
 }
 
-/// The pipelines of `books` their marks say were built that `wanted`
-/// takes, by book and record: each one's book's name and number, in book
-/// and number order.
-fn built_of(books: &[Book], wanted: impl Fn(&Book, usize) -> bool) -> Vec<(&'static str, usize)> {
+/// The pipelines of `books` their marks say were built whose names
+/// `wanted` takes: each one's book's name, number and name, the first
+/// record of each name only, in book and number order.
+fn built_of(books: &[Book], wanted: impl Fn(&str) -> bool) -> Vec<Pipeline> {
+    let mut seen = HashSet::new();
     let mut left = Vec::new();
     for book in books {
-        let mut built: Vec<usize> = built_in(&book.marks, &book.fingerprint)
-            .into_iter()
-            .filter(|&record| wanted(book, record))
-            .collect();
+        let mut built = built_in(&book.marks, &book.fingerprint);
         built.sort_unstable();
-        left.extend(built.into_iter().map(|record| (book.name, record)));
+        for (record, name) in built {
+            if wanted(&name) && seen.insert(name.clone()) {
+                left.push((book.name, record, name));
+            }
+        }
     }
     left
 }
 
 /// The records the marks file at `path` says were built for
-/// `fingerprint`: each line is the fingerprint, the record and what became
-/// of it.
-fn built_in(path: &Path, fingerprint: &str) -> HashSet<usize> {
+/// `fingerprint`, each with its pipeline's name: each line is the
+/// fingerprint, the record, what became of it and, when built, the name;
+/// a line without a name gives one of its own, of the fingerprint and the
+/// record. A record marked twice counts once.
+fn built_in(path: &Path, fingerprint: &str) -> Vec<(usize, String)> {
+    let mut seen = HashSet::new();
     std::fs::read_to_string(path)
         .unwrap_or_default()
         .lines()
         .filter_map(|line| {
             let mut words = line.split_whitespace();
             (words.next()? == fingerprint).then_some(())?;
-            let record = words.next()?.parse().ok()?;
-            (words.next()? == "built").then_some(record)
+            let record: usize = words.next()?.parse().ok()?;
+            (words.next()? == "built").then_some(())?;
+            let name = words
+                .next()
+                .map_or_else(|| format!("{fingerprint}:{record}"), str::to_owned);
+            seen.insert(record).then_some((record, name))
         })
         .collect()
 }
 
-/// The kept pipelines the marks at `path` name: each one's fingerprint,
-/// book's name and number.
-fn kept_in(path: &Path) -> HashSet<(String, &'static str, usize)> {
+/// The names of the kept pipelines the marks at `path` hold under `key`:
+/// each line is a key and a name.
+fn kept_in(path: &Path, key: &str) -> HashSet<String> {
     std::fs::read_to_string(path)
         .unwrap_or_default()
         .lines()
         .filter_map(|line| {
             let mut words = line.split_whitespace();
-            let fingerprint = words.next()?.to_owned();
-            let name = book_name(words.next()?)?;
-            Some((fingerprint, name, words.next()?.parse().ok()?))
+            (words.next()? == key).then_some(())?;
+            let name = words.next()?;
+            words.next().is_none().then(|| name.to_owned())
         })
         .collect()
 }
@@ -193,10 +207,10 @@ fn book_name(word: &str) -> Option<&'static str> {
 
 /// The list's text of `pipelines`: a line each, the book's name and the
 /// number.
-fn list_of(pipelines: &[(&'static str, usize)]) -> String {
+fn list_of(pipelines: &[Pipeline]) -> String {
     let mut list = String::new();
-    for (name, record) in pipelines {
-        let _ = writeln!(list, "{name} {record}");
+    for (book, record, _) in pipelines {
+        let _ = writeln!(list, "{book} {record}");
     }
     list
 }
@@ -227,14 +241,15 @@ fn told(line: &str) -> Option<Told> {
     }
 }
 
-/// Keeps `pipelines` of `books` in the pipeline library through a process
-/// `start` starts with the request it is given, the list and the marks in
-/// the pipelines folder `folder`, counting them on `stage`; how many it
-/// kept. With `again` the library is made again from `pipelines` alone:
-/// the marks of kept pipelines then name only them, and the library's new
-/// size is noted for the next warm's [`over_cap`]. Marks are written once
-/// the process saved the library, so a process that ends before leaves
-/// every pipeline to keep again.
+/// Keeps `pipelines` in the pipeline library through a process `start`
+/// starts with the request it is given, the list and the marks in the
+/// pipelines folder `folder`, counting them on `stage`; how many it kept.
+/// Each one told of is marked kept by its name under `key`. With `again`
+/// the library is made again from `pipelines` alone: the marks of kept
+/// pipelines then name only them, and the library's new size is noted for
+/// the next warm's [`over_cap`]. Marks are written once the process saved
+/// the library, so a process that ends before leaves every pipeline to keep
+/// again.
 ///
 /// # Errors
 ///
@@ -242,7 +257,7 @@ fn told(line: &str) -> Option<Told> {
 /// started, or it stops before saving the library.
 pub(super) fn keep(
     folder: &Path,
-    (books, pipelines): (&[Book], &[(&'static str, usize)]),
+    (key, pipelines): (&str, &[Pipeline]),
     (stage, again): (&Stage, bool),
     start: impl FnOnce(&str) -> Result<std::process::Child>,
 ) -> Result<u64> {
@@ -271,14 +286,18 @@ pub(super) fn keep(
             }
         }
     });
+    let names: HashMap<(&'static str, usize), &str> = pipelines
+        .iter()
+        .map(|(book, record, name)| ((*book, *record), name.as_str()))
+        .collect();
     let mut marked = String::new();
     let mut count = 0;
     let mut saved = false;
     while let Ok(line) = receiver.recv_timeout(HUSH) {
         match told(&line) {
-            Some(Told::Kept(name, record)) => {
-                if let Some(book) = books.iter().find(|book| book.name == name) {
-                    let _ = writeln!(marked, "{} {name} {record}", book.fingerprint);
+            Some(Told::Kept(book, record)) => {
+                if let Some(name) = names.get(&(book, record)) {
+                    let _ = writeln!(marked, "{key} {name}");
                 }
                 count += 1;
                 stage.advance(1);
@@ -348,24 +367,26 @@ mod tests {
         assert_eq!(told("made 3 1.0 2 built abc"), None);
     }
 
-    /// The pipelines left to keep are those the marks say were built, not
-    /// refused, under their book's fingerprint and the marks of kept
-    /// pipelines do not name under it, in book and number order; the list
-    /// names each on a line.
+    /// T8 F1's keep marks by name: the pipelines left to keep are those the
+    /// marks say were built, not refused, under their book's fingerprint,
+    /// whose names the marks of kept pipelines do not hold under the key, a
+    /// record a name, the first of twins and of a record marked twice, in
+    /// book and number order; a mark without a name gives one of its own;
+    /// the list names each on a line.
     #[test]
     fn keeps_what_was_built_and_not_kept() {
         let folder = tempfile::tempdir().unwrap();
         let marks = folder.path().join("warm-done.txt");
         std::fs::write(
             &marks,
-            "f1 5 built a\nf1 2 built b\nf0 9 built c\nf1 7 refused d\n",
+            "f1 5 built a\nf1 2 built b\nf0 9 built c\nf1 7 refused d\nf1 8 built b\nf1 2 built b\nf1 4 built\n",
         )
         .unwrap();
         let shipped = folder.path().join("shipped-done.txt");
-        std::fs::write(&shipped, "s1 0 built e\ns1 1 built f\n").unwrap();
+        std::fs::write(&shipped, "s1 0 built e\ns1 1 built f\ns1 3 built a\n").unwrap();
         std::fs::write(
-            folder.path().join("library-kept.txt"),
-            "f1 book 5\ns0 shipped 0\nf1 shipped 1\n",
+            folder.path().join(KEPT),
+            "k1 a\nk0 e\nk1 f extra\nf1 book 2\n",
         )
         .unwrap();
         let books = [
@@ -380,17 +401,29 @@ mod tests {
                 marks: shipped,
             },
         ];
-        let left = unkept(folder.path(), &books);
-        assert_eq!(left, vec![("book", 2), ("shipped", 0), ("shipped", 1)]);
-        assert_eq!(list_of(&left[..2]), "book 2\nshipped 0\n");
-        assert!(kept_in(&folder.path().join("library-kept.txt")).contains(&(
-            String::from("f1"),
-            "book",
-            5
-        )));
+        let named = |book, record, name: &str| (book, record, name.to_owned());
+        let left = unkept(folder.path(), "k1", &books);
+        assert_eq!(
+            left,
+            vec![
+                named("book", 2, "b"),
+                named("book", 4, "f1:4"),
+                named("shipped", 0, "e"),
+                named("shipped", 1, "f"),
+            ]
+        );
+        assert_eq!(list_of(&left[..2]), "book 2\nbook 4\n");
+        assert!(kept_in(&folder.path().join(KEPT), "k1").contains("a"));
+        assert!(!kept_in(&folder.path().join(KEPT), "k1").contains("f"));
         assert_eq!(
             built(&books),
-            vec![("book", 2), ("book", 5), ("shipped", 0), ("shipped", 1)]
+            vec![
+                named("book", 2, "b"),
+                named("book", 4, "f1:4"),
+                named("book", 5, "a"),
+                named("shipped", 0, "e"),
+                named("shipped", 1, "f"),
+            ]
         );
     }
 
