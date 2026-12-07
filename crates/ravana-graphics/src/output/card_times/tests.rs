@@ -6,8 +6,8 @@ use std::collections::HashMap;
 use std::sync::atomic::Ordering;
 
 use super::{
-    FIRST_BARRIERS, LEAD_IN, LIST_START, Program, STARTS, TESTED, TOLD, begun, leads, stretches,
-    top, work,
+    FIRST_BARRIERS, LEAD_IN, LIST_START, Longest, Program, STARTS, TESTED, TOLD, begun, leads,
+    stretches, top, work,
 };
 
 /// Each stretch between two stamps counts for its program with its calls;
@@ -164,4 +164,28 @@ fn leading_barriers_and_lead_ins_stand_apart() {
     );
     assert!(STARTS[1].load(Ordering::Relaxed) > lead_ins);
     list.recycle();
+}
+
+/// The longest list runs from its first written stamp to its last, and the
+/// longest stretch keeps its program and calls; later lists keep the
+/// longest of each.
+#[test]
+fn the_longest_list_and_stretch_are_kept() {
+    let mut longest = Longest::new();
+    let spans = [
+        (String::from("compute 1"), 400, 2),
+        (String::from("ray-tracing structures"), 900, 5),
+    ];
+    longest.take_in(&[0, 1_000, 1_400, 2_300], &spans);
+    assert_eq!(longest.list, 1_300);
+    assert_eq!(
+        longest.stretch,
+        (900, String::from("ray-tracing structures"), 5)
+    );
+    longest.take_in(&[5_000, 5_100], &[(String::from("compute 2"), 100, 1)]);
+    assert_eq!(longest.list, 1_300);
+    assert_eq!(longest.stretch.0, 900);
+    longest.take_in(&[10, 3_010], &[(String::from("compute 3"), 3_000, 1)]);
+    assert_eq!(longest.list, 3_000);
+    assert_eq!(longest.stretch.1, "compute 3");
 }
