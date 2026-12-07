@@ -22,7 +22,10 @@
 //! as its window opens and closes: its hash, type, frames and rate, the
 //! states its player went through, the frames it showed at each second of
 //! the window and the frame it reached; with the switch at 0 only that is
-//! done.
+//! done. The movies the game's scenes make through their one call of the
+//! movie create are noted, switch or not, so `RAVANA_TITLE_PACE` paces the
+//! timelines for those and the timeline clips' movies only, never for the
+//! movies the movie system plays by itself in free play.
 
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -78,6 +81,20 @@ const KEPT: usize = 64;
 
 /// The movies made with a time source of Ravana's that were told, by hash.
 static MADE: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+
+/// The return address of the scenes' call of the movie create, set before
+/// any code is put in; 0 until then.
+static SCENE_RETURN: AtomicUsize = AtomicUsize::new(0);
+
+/// The movies the game's scenes made, by hash, newest last; at most
+/// [`KEPT`].
+static SCENE_MOVIES: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+
+/// The most return addresses looked at for a movie's maker.
+const CALLERS: usize = 6;
+
+/// The span of the image's code a return address is looked for in.
+const CODE_SPAN: usize = 0x600_0000;
 
 /// Each handle with a time source of Ravana's whose clip is unknown, with
 /// when its movie first asked for a frame.
@@ -533,15 +550,27 @@ fn first_asked(handle: u32, now: Instant) -> Instant {
     now
 }
 
-/// In place of the movie create: a request for a card's movie that names
-/// no time source is made with Ravana's, written into the request for the
-/// call and taken out after, so the game's own create stores it and turns
-/// the player's sync on; the first of each hash is told with the game's
-/// code that asked for it.
+/// In place of the movie create: a card's movie made by the scenes' call is
+/// noted as a scene's; a request for a card's movie that names no time
+/// source is made with Ravana's, written into the request for the call and
+/// taken out after, so the game's own create stores it and turns the
+/// player's sync on; the first of each hash is told with the game's code
+/// that asked for it.
 extern "system" fn make(out: u64, request: u64, r8: u64, r9: u64) -> u64 {
     let at = usize::try_from(request).unwrap_or(0);
     let kind = bytes::<2>(at.wrapping_add(MAKE_KIND)).map_or(0, u16::from_le_bytes);
     let named = pointer(at.wrapping_add(MAKE_SOURCE)).unwrap_or(1);
+    let hash = word(at.wrapping_add(MAKE_HASH)).unwrap_or(0);
+    let callers = if at != 0 && !NOT_CARDS.contains(&kind) {
+        ravana_sys::process::return_addresses(0, CALLERS)
+    } else {
+        Vec::new()
+    };
+    let base = BASE.load(Ordering::Relaxed);
+    let scene = made_by_scene(&callers, base, SCENE_RETURN.load(Ordering::Relaxed));
+    if scene {
+        note_scene_movie(hash);
+    }
     let source = Source {
         object: 0,
         function: movie_time as *const () as usize,
@@ -556,14 +585,62 @@ extern "system" fn make(out: u64, request: u64, r8: u64, r9: u64) -> u64 {
     let result = original(out, request, r8, r9);
     if given {
         let _ = ravana_sys::safe::write(at + MAKE_SOURCE, &0_usize.to_le_bytes());
-        tell_made(word(at + MAKE_HASH).unwrap_or(0), kind);
+        tell_made(hash, kind, &callers, scene);
     }
     result
 }
 
+/// The offsets from `base` of the return addresses in `callers` that lie in
+/// the image's code, nearest first.
+fn code_offsets(callers: &[usize], base: usize) -> impl Iterator<Item = usize> + '_ {
+    callers.iter().filter_map(move |&address| {
+        address
+            .checked_sub(base)
+            .filter(|&offset| offset < CODE_SPAN)
+    })
+}
+
+/// Whether the movie whose create returns through `callers` was made by the
+/// scenes' call, whose return address lies at `scene_return` from `base`:
+/// the nearest return address in the image's code is that one. Nothing is
+/// a scene's before the call is known.
+fn made_by_scene(callers: &[usize], base: usize, scene_return: usize) -> bool {
+    scene_return != 0 && code_offsets(callers, base).next() == Some(scene_return)
+}
+
+/// Notes `hash` as a movie the game's scenes made, the oldest let go past
+/// [`KEPT`].
+fn note_scene_movie(hash: u32) {
+    if hash == 0 {
+        return;
+    }
+    let mut movies = SCENE_MOVIES.lock().unwrap_or_else(PoisonError::into_inner);
+    if movies.contains(&hash) {
+        return;
+    }
+    if movies.len() >= KEPT {
+        movies.remove(0);
+    }
+    movies.push(hash);
+}
+
+/// Whether the movie `hash` is one the timelines are paced for: a movie the
+/// game's scenes made, or the movie of a timeline clip whose window is open.
+pub(crate) fn scene_card(hash: u32) -> bool {
+    if hash == 0 {
+        return false;
+    }
+    let made = SCENE_MOVIES
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .contains(&hash);
+    made || open().iter().any(|entry| entry.hash == hash)
+}
+
 /// Tells the first movie of `hash`, of type `kind`, made with Ravana's time
-/// source, with the offsets of the game's code that asked for it.
-fn tell_made(hash: u32, kind: u16) {
+/// source, with the offsets of the game's code that asked for it, `callers`
+/// its return addresses, and whether a scene made it.
+fn tell_made(hash: u32, kind: u16, callers: &[usize], scene: bool) {
     {
         let mut made = MADE.lock().unwrap_or_else(PoisonError::into_inner);
         if made.contains(&hash) || made.len() >= KEPT {
@@ -572,17 +649,12 @@ fn tell_made(hash: u32, kind: u16) {
         made.push(hash);
     }
     let base = BASE.load(Ordering::Relaxed);
-    let mut callers = String::new();
-    for address in ravana_sys::process::return_addresses(0, 6) {
-        if let Some(offset) = address
-            .checked_sub(base)
-            .filter(|&offset| offset < 0x600_0000)
-        {
-            let comma = if callers.is_empty() { "" } else { "," };
-            let _ = write!(callers, "{comma}{offset:#x}");
-        }
+    let mut text = String::new();
+    for offset in code_offsets(callers, base) {
+        let comma = if text.is_empty() { "" } else { "," };
+        let _ = write!(text, "{comma}{offset:#x}");
     }
-    tracing::info!(target: "host", hash = format_args!("{hash:#010x}"), kind, callers = %callers, "a movie card is made with a time source of Ravana's (RAVANA_TITLE_SYNC)");
+    tracing::info!(target: "host", hash = format_args!("{hash:#010x}"), kind, callers = %text, scene, "a movie card is made with a time source of Ravana's (RAVANA_TITLE_SYNC)");
 }
 
 /// Notes the slot at `slot` as the movie thread updates it: a card's movie
@@ -802,8 +874,9 @@ fn place_hook(
 
 /// Puts the cards' code in place in the image at `base` whose executable
 /// hashes to `build`: the clip update and end and the movie create, with
-/// the handle lookup, the time source setter and the player's sync calls,
-/// all checked first and nothing put in when one differs; and the line
+/// the scenes' call of the create, the handle lookup, the time source
+/// setter and the player's sync calls, all checked first and nothing put in
+/// when one differs; and the line
 /// each meter second that tells the cards whose slots went quiet. Called
 /// before the game runs.
 pub(crate) fn install(base: usize, build: Option<&str>) {
@@ -819,6 +892,7 @@ pub(crate) fn install(base: usize, build: Option<&str>) {
         return;
     }
     BASE.store(base, Ordering::Release);
+    SCENE_RETURN.store(clips.scene_return(), Ordering::Release);
     SLOT_OF.store(base + clips.slot_of, Ordering::Release);
     SET_SOURCE.store(base + clips.set_time_source, Ordering::Release);
     ENABLE_SYNC.store(base + clips.enable_sync, Ordering::Release);
@@ -853,7 +927,35 @@ pub(crate) fn install(base: usize, build: Option<&str>) {
 mod tests {
     use std::time::{Duration, Instant};
 
-    use super::{Movie, Next, PLAYING, fresh, marks_text, note, states_text};
+    use super::{Movie, Next, PLAYING, fresh, made_by_scene, marks_text, note, states_text};
+
+    /// A movie is a scene's when the nearest return address in the image's
+    /// code is the scenes' call's, Ravana's own frames above it skipped; the
+    /// movie system's own calls, a deeper frame of the scenes' path and an
+    /// unknown call are not.
+    #[test]
+    fn scene_movies_are_known_by_their_nearest_caller() {
+        let base = 0x1_4000_0000;
+        let ours = 0x7FF8_1234_0000;
+        let scene = 0x184_FDD0;
+        assert!(made_by_scene(
+            &[ours, base + scene, base + 0x184_F1D6],
+            base,
+            scene
+        ));
+        assert!(!made_by_scene(
+            &[ours, base + 0x3A1_6040, base + 0x3A1_5E1B],
+            base,
+            scene
+        ));
+        assert!(!made_by_scene(
+            &[ours, base + 0x3A1_616C, base + scene],
+            base,
+            scene
+        ));
+        assert!(!made_by_scene(&[ours, base + scene], base, 0));
+        assert!(!made_by_scene(&[], base, scene));
+    }
 
     /// A movie of 255 frames at 30 a second in state `state` at `frame`,
     /// with a player and no time source.
