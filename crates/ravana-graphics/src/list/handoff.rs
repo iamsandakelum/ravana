@@ -379,7 +379,9 @@ impl Run {
         self.order.is_empty()
     }
 
-    /// Runs the lists in order on `host`'s queue and waits for them: a
+    /// Runs the lists in order on `host`'s queue and waits for them: what
+    /// heap buffer passes begun at their binds as jobs found is asked of
+    /// them first, each job waited for while it runs; a
     /// round over the title's own writes into its placed descriptor heaps
     /// is asked as the submission comes, and runs aside while it waits its
     /// turn; the write log is asked once about everything the lists bring
@@ -407,7 +409,8 @@ impl Run {
     /// `order` in `parts`, and each part's lists go to the queue in a call
     /// of their own, in order; the round waited for is the one the line's
     /// mark for them names, the highest of the parts'.
-    pub fn run_parts(self, host: &Host, parts: &[usize]) {
+    pub fn run_parts(mut self, host: &Host, parts: &[usize]) {
+        self.take_coming();
         let mark = MARK.with(|mark| mark.replace(0));
         let early =
             crate::descriptor::aside::after(mark).or_else(crate::descriptor::aside::ask_early);
@@ -419,6 +422,15 @@ impl Run {
         INSIDE.with(|inside| inside.set(true));
         self.run_in_turn(host, early, parts);
         INSIDE.with(|inside| inside.set(false));
+    }
+
+    /// Asks of each of its lists what the heap buffer passes begun at their
+    /// binds as jobs found, [`HostList::take_coming`], before anything of
+    /// its preparing reads their steps.
+    fn take_coming(&mut self) {
+        for side in &mut self.sides {
+            side.host.take_coming();
+        }
     }
 
     /// Joins `more`, the next submission of the same queue, behind its
