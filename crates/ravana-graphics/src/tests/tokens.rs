@@ -5,7 +5,11 @@ use std::mem::ManuallyDrop;
 use std::sync::Arc;
 
 use windows::Win32::Graphics::Direct3D12::{
-    D3D12_PLACED_SUBRESOURCE_FOOTPRINT, D3D12_SUBRESOURCE_FOOTPRINT, D3D12_TEXTURE_COPY_LOCATION,
+    D3D12    let whole_shape = shape(&description(), 0).unwrap();
+    let room: Vec<_> = (0..2)
+        .map(|_| crate::resource::copies::card_levels(host, whole_shape.host(), 0))
+        .collect();
+PLACED_SUBRESOURCE_FOOTPRINT, D3D12_SUBRESOURCE_FOOTPRINT, D3D12_TEXTURE_COPY_LOCATION,
     D3D12_TEXTURE_COPY_LOCATION_0, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
     D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, ID3D12Resource,
 };
@@ -245,8 +249,11 @@ fn textures_move_out_of_blocks_leaving_the_card() {
         return;
     };
     FRESH_TESTED.store(true, Ordering::Relaxed);
-    let room =
-        crate::resource::copies::card_levels(host, shape(&description(), 0).unwrap().host(), 0);
+    let room: Vec<_> = (0..2)
+        .map(|_| {
+            crate::resource::copies::card_levels(host, shape(&description(), 0).unwrap().host(), 0)
+        })
+        .collect();
     FRESH_TESTED.store(false, Ordering::Relaxed);
     let tokens: &'static Layer = Box::leak(Box::new(Layer::new(false)));
     let whole = image();
