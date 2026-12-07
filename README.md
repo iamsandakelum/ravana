@@ -141,7 +141,7 @@ being comfortably playable:
 | **Storage** | 209 GB for your dump, plus about 4 GB for Ravana's caches and room on the system drive for the graphics driver's shader cache | An NVMe SSD for both | NVMe SSD |
 | **Display** | Any display the graphics card drives | A refresh rate that is a multiple of the frame rate (at 30: 60, 90, 120, 180, 240, 360 or 480 Hz), which needs nothing set; at other rates, variable refresh (G-SYNC, G-SYNC Compatible, FreeSync or Adaptive Sync) whose range reaches at least twice its lowest rate (such as 48 to 100 Hz), so each of the game's 30 frames a second can be shown twice | The laptop's own 2560x1600 display at 240 Hz: 8 refreshes a frame at 30, nothing to set |
 | **Gaming laptops** | Plugged in | Plugged in, with a MUX switch or Advanced Optimus, so the NVIDIA card drives the display directly | Advanced Optimus: frames go straight to the display |
-| **The game** | Your own dump of the supported Xbox Series build, version 1.0.2.1, with the BCPack tables imported once (`ravana get bcpack`) | The same | Version 1.0.2.1, tables imported |
+| **The game** | Your own dump of the supported Xbox Series build, version 1.0.2.1, with the BCPack tables in `%LOCALAPPDATA%\Ravana\data` | The same | Version 1.0.2.1, tables imported |
 
 <details>
 <summary><b>Why these numbers</b></summary>
@@ -290,23 +290,27 @@ Command Prompt, or with Ravana's folder on your PATH, it is just `ravana doctor`
 
 Anything that needs attention is marked.
 
-### 3. Import the BCPack tables
+### 3. Put the BCPack tables in place
 
 The game's streamed textures are packed with Microsoft's BCPack, and Ravana
 cannot ship its decoder tables; without them faces, bodies and much of the
-world draw black. Put your own copy, `bcpack-tables.bin`, beside
-`ravana.exe`, in your Downloads folder or on your Desktop: the launch
-screen's get BCPack row imports it on Enter, and every start, from the launch
-screen or `ravana run`, looks there too while the tables are missing and
-imports the first file whose SHA-256 matches. A start without them is
-refused and says what to do. From anywhere else, import it by hand:
+world draw black. Put your own copy, `bcpack-tables.bin`, in Ravana's data
+folder, making the folders if they are not there yet:
+
+```text
+%LOCALAPPDATA%\Ravana\data\bcpack-tables.bin
+```
+
+Or let Ravana copy it there from wherever it is:
 
 ```powershell
 .\ravana get bcpack D:\Files\bcpack-tables.bin
 ```
 
-[Optional extras](#optional-extras) says what the file is. The launch
-screen's get BCPack row and `doctor` show whether the tables are in place.
+Ravana uses the file only when its SHA-256 matches the one it knows. A start
+without the tables is refused and says what to do. [Optional
+extras](#optional-extras) says what the file is. The launch screen's get
+BCPack row and `doctor` show whether the tables are in place.
 
 ### 4. Run the game
 
@@ -336,8 +340,8 @@ with when a change takes effect on the line below. A change there goes to
 the game back all its own values. Under the
 settings, the row get BCPack comes first and says whether the BCPack tables
 are imported and checked; the screen opens on it while they are not, and
-Enter on it looks for them beside `ravana.exe`, in Downloads and on the
-Desktop and says where it found them or where to put them. The rows get
+Enter on it checks `%LOCALAPPDATA%\Ravana\data` for them again and says
+whether they are ready or where to put them. The rows get
 DLSS, get FSR and get D3D12 then say whether each
 [optional extra](#optional-extras) is here, and which release; get D3D12
 reads not needed where Windows' own Direct3D 12 is as new as the Agility
@@ -1546,7 +1550,7 @@ picture is sharpened by NVIDIA Image Scaling only when
 part of Ravana and needs no download. FSR upscaling runs from `ravana get
 fsr`'s files once you choose an FSR mode, and so does FSR frame generation,
 beside DLSS or FSR upscaling. The BCPack tables are different: the game
-needs them, and you import them from a file you have.
+needs them, and you put your own copy in `%LOCALAPPDATA%\Ravana\data`.
 
 | Command | What you get | From | Size | Checked by |
 |---|---|---|---|---|
@@ -1558,12 +1562,10 @@ needs them, and you import them from a file you have.
 
 The game streams textures packed as BCPack, the console's lossless texture
 packing. Its decoder tables are Microsoft's data, not part of Ravana, so you
-import your own copy once; Ravana keeps it only when its SHA-256 hash matches
-the one it knows. Enter on the launch screen's get BCPack row, and every
-start while the tables are missing, looks for it beside `ravana.exe`, in
-Downloads and on the Desktop, in a file named `bcpack-tables.bin` or with
-`bcpack` in its name. The launch screen's row and `ravana doctor` tell you
-whether the tables are in place.
+put your own copy, `bcpack-tables.bin`, in `%LOCALAPPDATA%\Ravana\data` once,
+or import it with `ravana get bcpack <file>`, which copies it there. Ravana
+uses it only when its SHA-256 hash matches the one it knows. The launch
+screen's row and `ravana doctor` tell you whether the tables are in place.
 
 ```text
 > ravana get bcpack D:\Files\bcpack-tables.bin
@@ -1663,7 +1665,7 @@ up, restore, import, export, or start the game straight into a save.
   | Folder | What's in it | Safe to delete? |
   |---|---|---|
   | `cache` | Prepared program copy, translated shaders, the book of pipelines the game made and what play has taught Ravana about them, scratch space | Yes. It is rebuilt when needed; the book then takes a few runs to fill again |
-  | `data` | The game's saves and its own stored settings, in a folder named by the game's title ID (`saves` and `storage`), optional downloads (`redist`), the BCPack tables you imported | Only if you no longer want your saves |
+  | `data` | The game's saves and its own stored settings, in a folder named by the game's title ID (`saves` and `storage`), optional downloads (`redist`), your copy of the BCPack tables, `bcpack-tables.bin` | Only if you no longer want your saves |
   | `logs` | Run logs and crash reports; Ravana keeps the ten newest runs' logs | Yes |
 
 - **To remove Ravana completely,** delete `ravana.exe`, that folder and any
@@ -2003,7 +2005,7 @@ Microsoft, NVIDIA or AMD. Ravana decrypts nothing and holds no keys: it runs
 only a copy of the game you already have, and it names neither the game nor
 its makers. Forks are not covered by any of this; see [Forking](#forking). Optional downloads come directly from their makers under their
 own licences, which are saved beside the files. Microsoft's BCPack decoder
-tables are not part of Ravana either: you import your own copy.
+tables are not part of Ravana either: you put your own copy in place.
 
 **Use at your own risk.** Ravana is an interpreter, not a key. It is a
 compatibility layer, written from scratch, that lets software built for one

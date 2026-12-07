@@ -140,12 +140,16 @@ pub(crate) struct Options {
 /// started, which is [`crate::stopped::Shown`] when the panel showed it.
 pub(crate) fn run(config: &Config, options: Options, alone: bool) -> Result<ExitCode> {
     if crate::tables::ensure(config) == crate::tables::Found::Missing {
-        let error = anyhow::anyhow!("{}", crate::tables::refused());
+        let error = anyhow::anyhow!("{}", crate::tables::refused(config));
         if matches!(
             crate::terminal::surface(Stream::Error, options.plain),
             Surface::Console { .. }
-        ) && crate::terminal::print(&crate::tables::refusal(alone), Stream::Error, options.plain)
-            .is_ok()
+        ) && crate::terminal::print(
+            &crate::tables::refusal(config, alone),
+            Stream::Error,
+            options.plain,
+        )
+        .is_ok()
         {
             return Err(anyhow::Error::new(crate::stopped::Shown(error)));
         }
