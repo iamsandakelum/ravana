@@ -5,8 +5,9 @@
 //! on the right in each mode: the stripes change while the flat part stays
 //! as it was, above 1 in the HDR modes; over a sunlit sawtooth the linear
 //! HDR mode raises pixels past those around them while the bounded mode leaves
-//! no pixel past those around it; strength 0 records nothing, and a format
-//! the pass cannot store gives it up before anything is made.
+//! no pixel past those around it, these two each in a process of its own;
+//! strength 0 records nothing, and a format the pass cannot store gives it
+//! up before anything is made.
 
 use std::f32::consts::TAU;
 use std::ops::Range;
@@ -479,14 +480,31 @@ fn changes(
     (largest, f32::from(changed) / f32::from(all.max(1)))
 }
 
-/// On WARP and the card, NIS at strength 1 over a picture flat on the left
-/// and striped on the right changes the stripes and leaves the flat part
-/// as it was: grey 0.4 in 8-bit channels in the SDR mode, grey 2 in floats
-/// in the linear HDR mode, unclamped, and in the bounded mode, where the
-/// way in and out again rounds it by no more than a part in 10,000; the
-/// copy is kept for the list.
+/// The whole path of [`stripes_child`], which
+/// [`sharpens_stripes_and_leaves_flat_parts`] runs in a process of its own.
+const STRIPES_CHILD: &str = "upscale::sharpen::tests::stripes_child";
+
+/// [`stripes_child`] in a process of its own: WARP's shader compiler, as it
+/// compiled NIS's program for a run of this pass in the shared test
+/// process beside the other tests' work, now and then faulted and ended
+/// that process. It passes.
 #[test]
 fn sharpens_stripes_and_leaves_flat_parts() {
+    crate::tests::in_own_process(STRIPES_CHILD);
+}
+
+/// Run by [`sharpens_stripes_and_leaves_flat_parts`] alone: on WARP and
+/// the card, NIS at strength 1 over a picture flat on the left and striped
+/// on the right changes the stripes and leaves the flat part as it was:
+/// grey 0.4 in 8-bit channels in the SDR mode, grey 2 in floats in the
+/// linear HDR mode, unclamped, and in the bounded mode, where the way in
+/// and out again rounds it by no more than a part in 10,000; the copy is
+/// kept for the list. In any other run nothing runs.
+#[test]
+fn stripes_child() {
+    if !crate::tests::own_process(STRIPES_CHILD) {
+        return;
+    }
     for host in hosts() {
         for (format, greys, mode, least, rounding) in [
             (BYTES, (0.4, 0.2), Mode::Sdr, 1.0 / 255.0, 1.0e-6),
@@ -539,13 +557,30 @@ fn around(x: u32, grey_at: &dyn Fn(u32) -> f32) -> (f32, f32) {
         })
 }
 
-/// On WARP and the card, over a sawtooth as bright as sunlit glass, 100 to
-/// 500 where NVIDIA tunes its linear HDR mode for 0 to 12.5, the linear
-/// HDR mode at strength 1 raises pixels past every pixel around them, by
-/// more than a hundredth, while the bounded mode leaves every pixel between
-/// the least and the most of those around it, to a part in 10,000.
+/// The whole path of [`sunlit_child`], which
+/// [`bounded_sharpening_keeps_sunlit_values_within_their_neighbours`] runs
+/// in a process of its own.
+const SUNLIT_CHILD: &str = "upscale::sharpen::tests::sunlit_child";
+
+/// [`sunlit_child`] in a process of its own, for the reason
+/// [`sharpens_stripes_and_leaves_flat_parts`] gives. It passes.
 #[test]
 fn bounded_sharpening_keeps_sunlit_values_within_their_neighbours() {
+    crate::tests::in_own_process(SUNLIT_CHILD);
+}
+
+/// Run by [`bounded_sharpening_keeps_sunlit_values_within_their_neighbours`]
+/// alone: on WARP and the card, over a sawtooth as bright as sunlit glass,
+/// 100 to 500 where NVIDIA tunes its linear HDR mode for 0 to 12.5, the
+/// linear HDR mode at strength 1 raises pixels past every pixel around
+/// them, by more than a hundredth, while the bounded mode leaves every
+/// pixel between the least and the most of those around it, to a part in
+/// 10,000. In any other run nothing runs.
+#[test]
+fn sunlit_child() {
+    if !crate::tests::own_process(SUNLIT_CHILD) {
+        return;
+    }
     for host in hosts() {
         let (linear, outcome) = sharpened_columns(&host, FLOATS, &sunlit, 1.0, Mode::Linear);
         assert_eq!(outcome, Ok(true));

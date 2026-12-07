@@ -94,7 +94,8 @@ const OWN_PROCESS: &str = "RAVANA_TEST_OWN_PROCESS";
 /// Runs the test named `name`, its whole path, in a process of its own made
 /// from this test binary, alone, and fails with what it printed unless it
 /// passes. For tests of libraries that take the whole process, hooking
-/// every graphics call or handling every fault, so that the tests running
+/// every graphics call or handling every fault, and of programs WARP's
+/// compiler faulted on beside other tests' work, so that the tests running
 /// beside them in the shared process cannot be ended by them.
 pub(crate) fn in_own_process(name: &str) {
     let output = std::process::Command::new(std::env::current_exe().unwrap())
