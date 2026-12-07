@@ -441,12 +441,13 @@ pub fn refuse(cut: Cut) {
 /// Joins the resting pieces the card on `host` is done with, and lets go
 /// of the empty heaps past one in each memory, every empty heap of the
 /// card's own while its use stands past the kept textures' target, `over`,
+/// and every empty heap of the PC's memory while the PC is `short` of it,
 /// as the sweep does once a second; a table another thread holds is left
 /// for the next.
-pub fn sweep(host: &Host, over: bool) {
+pub fn sweep(host: &Host, (over, short): (bool, bool)) {
     let finished = host.finished();
     for place in ALL {
-        let spares = if over && place == Place::Card {
+        let spares = if (over && place == Place::Card) || (short && place != Place::Card) {
             0
         } else {
             SPARES
