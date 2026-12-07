@@ -13,7 +13,8 @@
 //! held while the pipelines it asks for are made. Ravana's logo is drawn
 //! over the start screen's picture while it shows, Ravana's panels over
 //! any picture while one shows (`super::overlay`, which keeps to its own
-//! rules of cost), and the frames asked for are kept. The frame meter
+//! rules of cost), each picture is measured by the frame watch
+//! (`super::frame_watch`), and the frames asked for are kept. The frame meter
 //! counts each present the title makes, shown or not, and the launcher's
 //! live panel is told of it.
 
@@ -49,6 +50,7 @@ use super::display;
 use super::draw::{self, Shown, Target};
 use super::fit::Place;
 use super::formats::{self, Plane};
+use super::frame_watch::Watch;
 use super::hold::{self, Hold};
 use super::logo::Splash;
 use super::meter;
@@ -222,6 +224,8 @@ struct Presenter {
     /// The frame without the game's interface at the picture's place, for
     /// frame generation where that frame is drawn scaled, once made.
     scene: Option<Scene>,
+    /// The watch measuring each picture shown.
+    watch: Watch,
 }
 
 /// A texture frame generation is given with the state it rests in at the
@@ -393,6 +397,7 @@ impl Presenter {
             hold: Hold::default(),
             panels: Panels::default(),
             scene: None,
+            watch: Watch::default(),
         };
         presenter.make_views(host)?;
         tracing::info!(target: "host", width = size.0, height = size.1, format, "the swap chain is made");
@@ -534,6 +539,7 @@ impl Presenter {
         self.record_logo(&list, index, &back, planned.place);
         let generation = self.generation_frames(&list, (planned, picture, together), slot);
         let panels = self.record_panels(&list, (&back, index));
+        let watched = self.measure(host, &list, picture, (slot, number));
         let copies = if capture::wanted(number) {
             let mut copies = self.record_copies(host, &list, picture, planned.path, &back);
             copies.extend(capture::targets::record(host.device(), &list, number));
@@ -545,13 +551,13 @@ impl Presenter {
         crate::list::barrier::laid::record_textures(&list, &laid_back);
         draw::finish(&list, target);
         self.frames_prepared(host, &list, planned.place);
-        if unsafe { list.Close() }.is_err() {
-            return false;
-        }
-        let Ok(command) = list.cast() else {
+        let Some(command) = closed(&list) else {
+            self.watch.dropped(watched);
             return false;
         };
-        if !self.send(host, (ahead, command, kept), (number, copies), panels) {
+        let sent = self.send(host, (ahead, command, kept), (number, copies), panels);
+        self.watched(host, (watched, sent), ahead);
+        if !sent {
             return false;
         }
         self.choose_pacing(host);
@@ -560,6 +566,43 @@ impl Presenter {
         }
         self.note_draws(number);
         true
+    }
+
+    /// Records into `list`, the list of present slot `slot`, the frame
+    /// watch's measure of `picture`, the title's frame `number`, with the
+    /// draws the title made since the last present; the entry it went
+    /// into, none for a picture that cannot be read.
+    fn measure(
+        &mut self,
+        host: &Host,
+        list: &ID3D12GraphicsCommandList,
+        picture: &Picture,
+        (slot, number): (usize, u64),
+    ) -> Option<usize> {
+        let format = picture.view?;
+        let draws = crate::list::state::called().0.saturating_sub(self.drawn);
+        let shown = (&picture.shown.resource, picture.shown.state, format);
+        self.watch.record(host, list, shown, (slot, number, draws))
+    }
+
+    /// Tells the frame watch of its entry `watched`'s list: given up when
+    /// it was not `sent`, else sent on slot `ahead` of the ring without a
+    /// wait or waited for; and has it read what the card is past.
+    fn watched(
+        &mut self,
+        host: &Host,
+        (watched, sent): (Option<usize>, bool),
+        ahead: Option<usize>,
+    ) {
+        if sent {
+            let value = ahead
+                .and_then(|at| self.ahead.get(at))
+                .map(|slot| slot.value);
+            self.watch.sent(watched, value);
+            self.watch.poll(host.finished());
+        } else {
+            self.watch.dropped(watched);
+        }
     }
 
     /// Presents frame `number`, its picture filling `place`, frame
@@ -1084,6 +1127,14 @@ fn laid_around(
         back.extend(from);
     }
     (there, back)
+}
+
+/// `list` closed, as a list to send; none when it cannot be.
+fn closed(
+    list: &ID3D12GraphicsCommandList,
+) -> Option<windows::Win32::Graphics::Direct3D12::ID3D12CommandList> {
+    unsafe { list.Close() }.ok()?;
+    list.cast().ok()
 }
 
 /// Shows the title's present `present`, as platform's `PresentX` hook gives
