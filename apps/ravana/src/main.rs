@@ -23,6 +23,7 @@ mod run;
 mod session;
 mod shaders;
 mod stopped;
+mod tables;
 mod terminal;
 mod translation;
 mod warm;
