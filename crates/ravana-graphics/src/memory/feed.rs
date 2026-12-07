@@ -706,17 +706,33 @@ pub fn send(host: &Host) {
 }
 
 /// The copies cut before now, taken out of the queue in the order cut once
-/// every one of them has its bytes, waiting meanwhile with the lock let go;
-/// the feed still marked queued where copies cut since are left.
+/// every one of them has its bytes, waiting meanwhile with the lock let go,
+/// the wait counted; the feed still marked queued where copies cut since
+/// are left.
 fn take_until_now() -> Vec<Queued> {
     let mut held = feed();
     let until = held.next;
+    let began = std::time::Instant::now();
     while !held.taken_before(until) {
         held.waiting += 1;
         held = TAKEN.wait(held).unwrap_or_else(PoisonError::into_inner);
         held.waiting -= 1;
     }
+    WAITED.fetch_add(
+        u64::try_from(began.elapsed().as_micros()).unwrap_or(u64::MAX),
+        Ordering::Relaxed,
+    );
     held.take_before(until)
+}
+
+/// The microseconds sends waited for copies' bytes an announcement was
+/// still taking, since the last ask.
+static WAITED: AtomicU64 = AtomicU64::new(0);
+
+/// The microseconds sends waited for copies' bytes an announcement was
+/// still taking since the last ask, taken.
+pub fn waited_micros() -> u64 {
+    WAITED.swap(0, Ordering::Relaxed)
 }
 
 /// Tells what the feed queued in the last second, when the heap is fed:

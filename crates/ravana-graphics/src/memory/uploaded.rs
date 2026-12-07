@@ -16,7 +16,12 @@
 //! nothing asks the write log about the object, brings it up, compares it
 //! or brings it back. A list that reads it while a write lock on it is
 //! open is noted, and its bytes as they are then go up ahead of that
-//! list's submission. A read lock on it, shader writes declared on its
+//! list's submission, taken on the helpers and the submitting thread
+//! together, a megabyte a piece of work. Every upload's piece of upload
+//! memory is cut and its copy queued under the uploads' lock and its bytes
+//! taken with the lock let go, so the threads taking objects' bytes wait
+//! for none of one another's, and a send waits for the bytes of every
+//! upload cut before it. A read lock on it, shader writes declared on its
 //! copy, a title copy into it, or a write of Ravana's into its title memory
 //! take it out of the class for good: the slots made on its copy are made
 //! again at their next use, and from then on it is copied as any other
@@ -42,7 +47,7 @@
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, PoisonError, RwLock, Weak};
+use std::sync::{Arc, Condvar, Mutex, PoisonError, RwLock, Weak};
 
 use ravana_core::switches::{Flag, Rule};
 
@@ -1142,19 +1147,29 @@ pub fn opened() -> u64 {
 /// with `RAVANA_LOCKED_PARTS=1` those its write locks reached since its
 /// last upload, to go up ahead of the list.
 pub fn submitting(used: &[Arc<Object>]) {
+    let mut cuts = Vec::new();
     for object in used.iter().filter(|object| object.in_class()) {
         if object.lock_open() {
             tally(Counted::SubmittedOpen, 1);
         }
         object.events.fetch_add(1, Ordering::AcqRel);
         let held = object.copy.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(copy) = held.as_ref()
-            && !queue_written(object, copy, Counted::OpenUploads)
-        {
+        let Some(copy) = held.as_ref() else {
+            continue;
+        };
+        let whole = if checking() {
+            queue_written(object, copy, Counted::OpenUploads)
+        } else {
+            let (found, whole) = cut_written(object, copy, Counted::OpenUploads);
+            cuts.extend(found);
+            whole
+        };
+        if !whole {
             drop(held);
             object.leave(Leave::NoMemory);
         }
     }
+    take_together(cuts);
 }
 
 /// The copies of objects that left the class since this was last asked,
@@ -1183,7 +1198,7 @@ pub fn window_made(start: u64, end: u64) {
 }
 
 /// An upload waiting for a submission: `length` bytes of `piece` to `at`
-/// of `to`.
+/// of `to`, its number among the uploads cut and whether its bytes are in.
 #[derive(Debug)]
 struct Waiting {
     /// The upload memory its bytes lie in.
@@ -1194,22 +1209,63 @@ struct Waiting {
     at: u64,
     /// How many bytes.
     length: u64,
+    /// Its number, in the order uploads are cut.
+    number: u64,
+    /// Whether its bytes are in its piece: they are taken with the lock let
+    /// go once the piece is cut.
+    taken: bool,
 }
 
-/// The uploads waiting and the upload memory they are taken into.
+/// The uploads waiting, the upload memory they are taken into and the
+/// number the next upload cut takes.
 #[derive(Debug)]
 struct Sends {
-    /// The uploads waiting, in the order their bytes were taken.
+    /// The uploads waiting, in the order they were cut.
     waiting: Vec<Waiting>,
     /// The upload memory.
     arenas: Arenas,
+    /// The number the next upload cut takes.
+    next: u64,
 }
 
 /// The uploads.
 static SENDS: Mutex<Sends> = Mutex::new(Sends {
     waiting: Vec::new(),
     arenas: Arenas::new(),
+    next: 0,
 });
+
+/// Woken as uploads' bytes are taken, for a send waiting for them.
+static TAKEN: Condvar = Condvar::new();
+
+/// The microseconds sends waited for uploads' bytes another thread was
+/// still taking, since the last ask.
+static WAITED: AtomicU64 = AtomicU64::new(0);
+
+/// The microseconds sends waited for uploads' bytes another thread was
+/// still taking since the last ask, taken.
+pub fn waited_micros() -> u64 {
+    WAITED.swap(0, Ordering::Relaxed)
+}
+
+/// An upload cut and queued whose bytes are still to be taken: its number,
+/// the title memory it reads, and where its piece lies for the processor.
+#[derive(Debug, Clone, Copy)]
+struct Cut {
+    /// Its number, in the order uploads are cut.
+    number: u64,
+    /// The title address its bytes come from.
+    from: usize,
+    /// How many.
+    length: usize,
+    /// Where its piece lies for the processor.
+    into: usize,
+}
+
+/// The bytes the submitting thread's snapshots are taken in at most, each a
+/// piece of work of the helpers: an object of many megabytes is taken by
+/// several together.
+const TAKE_STEP: usize = 1 << 20;
 
 /// Whether uploads wait for a submission.
 static QUEUED: AtomicBool = AtomicBool::new(false);
@@ -1223,13 +1279,35 @@ fn queue_read(start: usize, length: usize, copy: &Copy, seen: impl Fn(&[u8])) ->
     queue_read_at(start, length, (copy, 0), seen)
 }
 
-/// [`queue_read`] into `copy` at its offset `at`.
+/// [`queue_read`] into `copy` at its offset `at`: the piece cut and the
+/// copy queued under the lock, the bytes taken with it let go.
 fn queue_read_at(
     start: usize,
     length: usize,
     (copy, at): (&Copy, u64),
     seen: impl Fn(&[u8]),
 ) -> bool {
+    let Some(cut) = cut_read(start, length, (copy, at)) else {
+        return false;
+    };
+    take_bytes(&cut, 0, cut.length);
+    seen(piece_bytes(&cut));
+    mark_taken(&[cut]);
+    true
+}
+
+/// The bytes of `cut`'s piece of upload memory, as they were taken.
+fn piece_bytes(cut: &Cut) -> &[u8] {
+    let from = std::ptr::with_exposed_provenance::<u8>(cut.into);
+    unsafe { std::slice::from_raw_parts(from, cut.length) }
+}
+
+/// Upload memory for title memory `[start, start + length)` cut and its
+/// copy into `copy` at `at` queued ahead of the next submission under the
+/// lock, its bytes not taken yet: the cut, which [`take_bytes`] fills and
+/// [`mark_taken`] marks; where it needs upload memory not made yet, the
+/// lock is let go while it is made. None without a host or upload memory.
+fn cut_read(start: usize, length: usize, (copy, at): (&Copy, u64)) -> Option<Cut> {
     let bytes = u64::try_from(length).unwrap_or(0);
     let to = copy.shader_buffer().resource.clone();
     let mut made: Option<Made> = None;
@@ -1240,32 +1318,96 @@ fn queue_read_at(
             .cut_from(bytes, &mut made, copy_queue::finished())
         {
             Ok(piece) => {
-                let into = std::ptr::with_exposed_provenance_mut::<u8>(piece.cpu());
-                let place = unsafe { std::slice::from_raw_parts_mut(into, length) };
-                super::copy::read_title(start, place);
-                seen(place);
+                let number = sends.next;
+                sends.next += 1;
+                let into = piece.cpu();
                 sends.waiting.push(Waiting {
                     piece,
                     to,
                     at,
                     length: bytes,
+                    number,
+                    taken: false,
                 });
                 QUEUED.store(true, Ordering::Release);
-                return true;
+                return Some(Cut {
+                    number,
+                    from: start,
+                    length,
+                    into,
+                });
             }
             Err(want) => {
                 drop(sends);
                 drop(made.take());
-                let Some(host) = crate::host::made() else {
-                    return false;
-                };
-                let Some(fresh) = want.make(host) else {
-                    return false;
-                };
-                made = Some(fresh);
+                let host = crate::host::made()?;
+                made = Some(want.make(host)?);
             }
         }
     }
+}
+
+/// Takes the `length` bytes from `offset` of what `cut` reads from title
+/// memory into its piece, as a title read does, unreadable pages as zeros.
+fn take_bytes(cut: &Cut, offset: usize, length: usize) {
+    let into = std::ptr::with_exposed_provenance_mut::<u8>(cut.into.saturating_add(offset));
+    let place = unsafe { std::slice::from_raw_parts_mut(into, length) };
+    super::copy::read_title(cut.from.saturating_add(offset), place);
+}
+
+/// Marks the bytes of `cuts` taken, waking a send waiting for them.
+fn mark_taken(cuts: &[Cut]) {
+    if cuts.is_empty() {
+        return;
+    }
+    let mut sends = SENDS.lock().unwrap_or_else(PoisonError::into_inner);
+    for cut in cuts {
+        if let Ok(at) = sends
+            .waiting
+            .binary_search_by_key(&cut.number, |upload| upload.number)
+            && let Some(upload) = sends.waiting.get_mut(at)
+        {
+            upload.taken = true;
+        }
+    }
+    drop(sends);
+    TAKEN.notify_all();
+}
+
+/// Takes the bytes of `cuts` from title memory on the helpers and this
+/// thread together, a megabyte a piece of work at most, then marks them
+/// taken: the snapshots a submission takes of the objects its lists used
+/// under open locks, many and large, which one thread took in turn.
+fn take_together(cuts: Vec<Cut>) {
+    let pieces: Vec<(usize, usize, usize)> = cuts
+        .iter()
+        .enumerate()
+        .flat_map(|(index, cut)| {
+            (0..cut.length)
+                .step_by(TAKE_STEP)
+                .map(move |offset| (index, offset, TAKE_STEP.min(cut.length - offset)))
+        })
+        .collect();
+    if pieces.len() < 2 {
+        for &(index, offset, length) in &pieces {
+            if let Some(cut) = cuts.get(index) {
+                take_bytes(cut, offset, length);
+            }
+        }
+        mark_taken(&cuts);
+        return;
+    }
+    let shared = Arc::new((cuts, pieces));
+    let each = Arc::clone(&shared);
+    crate::memory::wide::each(shared.1.len(), move |at| {
+        let (cuts, pieces) = &*each;
+        if let Some(&(index, offset, length)) = pieces.get(at)
+            && let Some(cut) = cuts.get(index)
+        {
+            take_bytes(cut, offset, length);
+        }
+    });
+    mark_taken(&shared.0);
 }
 
 /// Title memory `[start, start + length)` taken now into upload memory and
@@ -1295,9 +1437,26 @@ pub(crate) fn waiting_into(copy: &Copy) -> bool {
 /// else, or where the log cannot say, with `RAVANA_LOCKED_PARTS=1` what
 /// its write locks reached, the whole object where they reached nothing
 /// known; else the whole object. What the locks reached is taken at every
-/// upload either way. Whether it was queued: not without a host or upload
-/// memory.
+/// upload either way. With the check the whole object goes, digested as it
+/// is taken. Whether it was queued: not without a host or upload memory.
 fn queue_written(object: &Object, copy: &Copy, kind: Counted) -> bool {
+    if checking() {
+        return queue_whole(object, copy, kind);
+    }
+    let (cuts, whole) = cut_written(object, copy, kind);
+    for cut in &cuts {
+        take_bytes(cut, 0, cut.length);
+    }
+    mark_taken(&cuts);
+    whole
+}
+
+/// The uploads of what `object` holds new since its last upload cut and
+/// queued as [`queue_written`] takes them, their bytes not taken yet: the
+/// cuts, and whether every one was cut, not without a host or upload
+/// memory; those cut before one that was not are cut all the same and
+/// taken like the rest. Not with the check.
+fn cut_written(object: &Object, copy: &Copy, kind: Counted) -> (Vec<Cut>, bool) {
     let locked = parts_wanted().then(|| {
         object
             .parts
@@ -1308,25 +1467,38 @@ fn queue_written(object: &Object, copy: &Copy, kind: Counted) -> bool {
     if written_wanted()
         && let Some(runs) = written_runs(object)
     {
-        return queue_runs(object, copy, kind, &runs);
+        return cut_runs(object, copy, kind, &runs);
     }
     match locked {
-        Some(ranges) if !ranges.is_empty() => queue_runs(object, copy, kind, &ranges),
-        _ => queue_whole(object, copy, kind),
+        Some(ranges) if !ranges.is_empty() => cut_runs(object, copy, kind, &ranges),
+        _ => {
+            if written_wanted() {
+                let _ = ask_log(object);
+            }
+            let whole = [(object.start, object.start.saturating_add(object.length))];
+            cut_runs(object, copy, kind, &whole)
+        }
     }
 }
 
-/// The `runs` of `object`, title ranges in order and apart, taken from
-/// title memory now and queued for the same places of `copy`, counted as
-/// `kind`, the bytes of the rest counted as saved. Whether they were
-/// queued: not without a host or upload memory.
-fn queue_runs(object: &Object, copy: &Copy, kind: Counted, runs: &[(usize, usize)]) -> bool {
+/// The `runs` of `object`, title ranges in order and apart, cut and queued
+/// for the same places of `copy`, their bytes not taken yet, counted as
+/// `kind`, the bytes of the rest counted as saved: the cuts, and whether
+/// every run was cut, not without a host or upload memory.
+fn cut_runs(
+    object: &Object,
+    copy: &Copy,
+    kind: Counted,
+    runs: &[(usize, usize)],
+) -> (Vec<Cut>, bool) {
+    let mut cuts = Vec::new();
     let mut bytes = 0;
     for &(from, to) in runs {
         let at = u64::try_from(from - object.start).unwrap_or(0);
-        if !queue_read_at(from, to - from, (copy, at), |_| {}) {
-            return false;
-        }
+        let Some(cut) = cut_read(from, to - from, (copy, at)) else {
+            return (cuts, false);
+        };
+        cuts.push(cut);
         bytes += to - from;
     }
     object.events.fetch_add(1, Ordering::AcqRel);
@@ -1336,7 +1508,7 @@ fn queue_runs(object: &Object, copy: &Copy, kind: Counted, runs: &[(usize, usize
         SAVED,
         u64::try_from(object.length.saturating_sub(bytes)).unwrap_or(0),
     );
-    true
+    (cuts, true)
 }
 
 /// The write log's answer over all of `object` now, the kernel asked
@@ -1415,7 +1587,7 @@ pub fn send(host: &Host) {
     if !QUEUED.swap(false, Ordering::AcqRel) {
         return;
     }
-    let waiting = std::mem::take(&mut SENDS.lock().unwrap_or_else(PoisonError::into_inner).waiting);
+    let waiting = take_until_now();
     let ups: Vec<Up> = waiting
         .iter()
         .map(|upload| Up {
@@ -1436,6 +1608,38 @@ pub fn send(host: &Host) {
     for upload in &waiting {
         sends.arenas.taken(upload.piece.arena, value);
     }
+}
+
+/// The uploads cut before now, taken out of the queue in the order cut once
+/// every one of them has its bytes, waiting meanwhile with the lock let go,
+/// the wait counted; still marked queued where uploads cut since are left
+/// for the next send.
+fn take_until_now() -> Vec<Waiting> {
+    let mut sends = SENDS.lock().unwrap_or_else(PoisonError::into_inner);
+    let until = sends.next;
+    let began = std::time::Instant::now();
+    while sends
+        .waiting
+        .iter()
+        .take_while(|upload| upload.number < until)
+        .any(|upload| !upload.taken)
+    {
+        sends = TAKEN.wait(sends).unwrap_or_else(PoisonError::into_inner);
+    }
+    WAITED.fetch_add(
+        u64::try_from(began.elapsed().as_micros()).unwrap_or(u64::MAX),
+        Ordering::Relaxed,
+    );
+    let ready = sends
+        .waiting
+        .iter()
+        .take_while(|upload| upload.number < until)
+        .count();
+    let taken: Vec<Waiting> = sends.waiting.drain(..ready).collect();
+    if !sends.waiting.is_empty() {
+        QUEUED.store(true, Ordering::Release);
+    }
+    taken
 }
 
 /// Tells the buffer objects of the last second when there are any: the

@@ -8,9 +8,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::{
     CHECK_TESTED, COUNTS, Counted, Creating, Heap, Leave, Out, PARTS_TESTED, TESTED,
-    WRITTEN_TESTED, buffer_released, copy_for, create_ended, created, creating, decide,
-    destination, hear_borrowed_releases, holding, locked, opened, our_write, registering, released,
-    send, submitting, sweep_from, take_left, unlocking,
+    WRITTEN_TESTED, buffer_released, copy_for, create_ended, created, creating, cut_read, decide,
+    destination, hear_borrowed_releases, holding, locked, mark_taken, opened, our_write,
+    registering, released, send, submitting, sweep_from, take_bytes, take_left, unlocking,
 };
 use crate::memory::finals::{Buffer, Lock};
 
@@ -486,4 +486,112 @@ fn objects_send_up_only_the_parts_the_log_found_written() {
     drop(written);
     released(memory);
     let _ = unsafe { ravana_sys::vm::free(memory, 0, 0x8000) };
+}
+
+/// Memory of `size` bytes in the write-combined heap at this tests' own
+/// placement from `lowest`, every byte `fill`; none where the system gives
+/// none.
+fn combined_memory(lowest: usize, size: usize, fill: u8) -> Option<usize> {
+    let placement = ravana_sys::vm::Placement {
+        lowest,
+        highest: (1 << 37) - 1,
+        alignment: 64 << 10,
+        top_down: false,
+    };
+    let memory = ravana_sys::vm::allocate(None, size, 0x3000, 0x04, placement).ok()?;
+    ravana_watch::notices::reserved(memory, size, COMBINED);
+    assert!(ravana_sys::safe::write(memory, &vec![fill; size]));
+    Some(memory)
+}
+
+/// `length` bytes telling their places apart.
+fn pattern(length: usize, seed: usize) -> Vec<u8> {
+    (0..length)
+        .map(|at| u8::try_from((at * 7 + seed) % 251).unwrap())
+        .collect()
+}
+
+/// On the card, an object a list used while a write lock on it was open
+/// goes up at its submission with its bytes as they are then, taken in
+/// pieces of a megabyte on the helpers and this thread together: every
+/// byte of a 3 MiB object written under the lock lands on its copy after
+/// the send.
+#[test]
+fn open_uses_go_up_taken_on_the_helpers() {
+    let _turn = crate::tests::host::CARD
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    ravana_sys::probe::install();
+    ravana_sys::safe::install();
+    let _tested = Raised::new(&TESTED);
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let length = 3 << 20;
+    let Some(memory) = combined_memory(0x1E_A000_0000, 4 << 20, 0x31) else {
+        return;
+    };
+    let made = buffer(memory, length);
+    assert!(make(asked(8, false, false), made, true));
+    let at = u64::try_from(memory).unwrap();
+    let copy = copy_for(host, at, 64).unwrap();
+    send(host);
+    assert!(locked(&lock(made, 2)));
+    let written = pattern(length, 5);
+    assert!(ravana_sys::safe::write(memory, &written));
+    submitting(&[copy.object().unwrap()]);
+    send(host);
+    let read = read_back(
+        host,
+        &copy.shader_buffer().resource,
+        u64::try_from(length).unwrap(),
+    );
+    assert!(read == written, "the bytes taken on the helpers differ");
+    assert!(unlocking(&lock(made, 2)));
+    released(memory);
+}
+
+/// On the card, a send waits for the bytes of an upload cut before it that
+/// another thread is still taking, its lock let go meanwhile: the bytes
+/// that thread takes after the send began are the ones that land.
+#[test]
+fn sends_wait_for_bytes_still_being_taken() {
+    let _turn = crate::tests::host::CARD
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    ravana_sys::probe::install();
+    ravana_sys::safe::install();
+    let _tested = Raised::new(&TESTED);
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let length = 256 << 10;
+    let Some(memory) = combined_memory(0x1E_B000_0000, 1 << 20, 0x31) else {
+        return;
+    };
+    let made = buffer(memory, length);
+    assert!(make(asked(8, false, false), made, true));
+    let at = u64::try_from(memory).unwrap();
+    let copy = copy_for(host, at, 64).unwrap();
+    send(host);
+    let cut = cut_read(memory, length, (&copy, 0)).unwrap();
+    let late = pattern(length, 9);
+    assert!(ravana_sys::safe::write(memory, &late));
+    let taker = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        take_bytes(&cut, 0, cut.length);
+        mark_taken(&[cut]);
+    });
+    let began = std::time::Instant::now();
+    send(host);
+    let waited = began.elapsed();
+    taker.join().unwrap();
+    assert!(waited >= std::time::Duration::from_millis(30), "{waited:?}");
+    let read = read_back(
+        host,
+        &copy.shader_buffer().resource,
+        u64::try_from(length).unwrap(),
+    );
+    assert!(read == late, "the send did not wait for the late bytes");
+    released(memory);
 }
