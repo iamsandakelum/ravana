@@ -17,7 +17,7 @@ use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R11G11B10_FLOAT,
     DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R32_SINT,
     DXGI_FORMAT_R32_UINT, DXGI_FORMAT_R32G32_UINT, DXGI_FORMAT_R32G32B32A32_FLOAT,
-    DXGI_SAMPLE_DESC,
+    DXGI_FORMAT_R32G32B32A32_UINT, DXGI_SAMPLE_DESC,
 };
 
 use crate::error::check;
@@ -43,6 +43,8 @@ pub enum TexelFormat {
     Rgba16Float,
     /// Four 32-bit floats.
     Rgba32Float,
+    /// Four 32-bit unsigned integers.
+    Rgba32Uint,
     /// Red and green as 11-bit floats and blue as a 10-bit one, none
     /// signed.
     R11g11b10Float,
@@ -59,6 +61,7 @@ impl TexelFormat {
             Self::Rgba8Unorm => DXGI_FORMAT_R8G8B8A8_UNORM,
             Self::Rgba16Float => DXGI_FORMAT_R16G16B16A16_FLOAT,
             Self::Rgba32Float => DXGI_FORMAT_R32G32B32A32_FLOAT,
+            Self::Rgba32Uint => DXGI_FORMAT_R32G32B32A32_UINT,
             Self::R11g11b10Float => DXGI_FORMAT_R11G11B10_FLOAT,
         }
     }
@@ -72,7 +75,7 @@ impl TexelFormat {
             | Self::Rgba8Unorm
             | Self::R11g11b10Float => 4,
             Self::Rg32Uint | Self::Rgba16Float => 8,
-            Self::Rgba32Float => 16,
+            Self::Rgba32Float | Self::Rgba32Uint => 16,
         }
     }
 }

@@ -88,6 +88,7 @@ void scatter_words(uint from, uint to, uint base, uint first, uint end, bool sec
 }
 
 // The sort of one list: thread `thread` of the dispatch takes its range of the list's words.
+[shader("compute")]
 [numthreads(256, 1, 1)]
 void main(uint3 id : SV_GroupID, uint index : SV_GroupIndex)
 {
