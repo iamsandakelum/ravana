@@ -8,15 +8,21 @@
 //! says whether some lane is set, and the saved EXEC. A program reading
 //! other lanes asks for waves of 32 lanes; one in waves of 64 asks for 64,
 //! or for halves of 32 on a host whose waves have 32. `EXEC` set from a
-//! number or a constant gives each lane its own bit.
+//! number or a constant gives each lane its own bit. A program in waves of
+//! 32 lanes reading other lanes runs each console thread of its group once
+//! whatever the group's shape, its host waves claiming their numbers where
+//! the group has more than 32 threads.
 
 use super::card::{
-    LANES, LOADED, STORED, UAV_VIEW, gpus_of_wave, lane_program, lanes_ran, lowered_for, validated,
-    viewing,
+    Around, DESCRIPTOR, LANES, LOADED, STORED, UAV_VIEW, descriptor, gpus_of_wave, lane_program,
+    lanes_ran, lowered_for, rows_ran, validated, validated_for, viewing,
 };
 use super::options::HostFacts;
 use super::tests::walked_on;
-use crate::encode::{LITERAL, int, sop1, sop2, vgpr, vop1, vop3, vop3_carry, vop3_three, vopc};
+use crate::encode::{
+    LITERAL, int, mubuf, sop1, sop2, sopp, vgpr, vop1, vop2, vop3, vop3_carry, vop3_three, vopc,
+};
+use crate::native::{Dispatch, StageIo};
 
 /// The inline constant -1.
 const MINUS_ONE: u32 = 193;
@@ -236,4 +242,182 @@ fn lane_reads_in_waves_of_64() {
     let mut native = viewing(&words, UAV_VIEW, 2 * LANES);
     native.wave64 = true;
     assert_eq!(wave_sizes(&native), [Some(64), Some(32)]);
+}
+
+/// The group shapes a program in waves of 32 lanes reading other lanes is
+/// numbered in: two rows of 32, the water patches' 28 by 36 and 28 by 9,
+/// host waves of 16 and 28 left over, 64 by 9, squares of 8 and 16, two
+/// columns of 32, a column of 64 along Z, a cube of 4, and 9 by 9, a host
+/// wave of 17 left over.
+const SHAPES: [[u32; 3]; 10] = [
+    [32, 2, 1],
+    [28, 36, 1],
+    [28, 9, 1],
+    [64, 9, 1],
+    [8, 8, 1],
+    [16, 16, 1],
+    [2, 32, 1],
+    [1, 1, 64],
+    [4, 4, 4],
+    [9, 9, 1],
+];
+
+/// The groups each shape's test dispatches.
+const SHAPE_GROUPS: u32 = 64;
+
+/// The VGPR a thread's flat id is made in.
+const FLAT: u32 = 14;
+
+/// The VGPR a thread's slot is made in.
+const SLOT: u32 = 15;
+
+/// The VGPR a thread's byte offset into the results is made in.
+const PLACE: u32 = 7;
+
+/// The first of the four VGPRs a thread stores.
+const RESULTS: u32 = 10;
+
+/// The SGPR lane 0's flat id is read into.
+const FIRST: u32 = 21;
+
+/// The words of a program in waves of 32 lanes in a group of `shape`, its
+/// thread id's x, y and z in v0 to v2 and its group's x in s6: each thread
+/// makes its flat id, reads lane 0's with `v_readlane_b32`, which keeps its
+/// console's lanes, and at the slot its group and flat id give stores its
+/// group and flat id, adds 1 to the slot's count and stores the flat id
+/// lane 0 holds after it.
+fn numbered_words([width, height, depth]: [u32; 3]) -> Vec<u32> {
+    [
+        descriptor(Around::Plain),
+        vec![
+            vop2("v_mul_u32_u24", FLAT, LITERAL, 1),
+            width,
+            vop2("v_add_nc_u32", FLAT, vgpr(0), FLAT),
+            vop2("v_mul_u32_u24", SLOT, LITERAL, 2),
+            width * height,
+            vop2("v_add_nc_u32", FLAT, vgpr(SLOT), FLAT),
+            vop1("v_mov_b32", SLOT, 6),
+            vop2("v_mul_u32_u24", SLOT, LITERAL, SLOT),
+            width * height * depth,
+            vop2("v_add_nc_u32", SLOT, vgpr(FLAT), SLOT),
+            vop2("v_lshlrev_b32", PLACE, int(4), SLOT),
+        ],
+        vop3("v_readlane_b32", FIRST, vgpr(FLAT), int(0)).to_vec(),
+        vec![
+            vop1("v_mov_b32", RESULTS, 6),
+            vop1("v_mov_b32", RESULTS + 1, vgpr(FLAT)),
+            vop1("v_mov_b32", RESULTS + 2, int(1)),
+            vop1("v_mov_b32", RESULTS + 3, FIRST),
+        ],
+        mubuf(
+            "buffer_store_dwordx2",
+            RESULTS,
+            PLACE,
+            DESCRIPTOR,
+            int(0),
+            0,
+        )
+        .to_vec(),
+        mubuf(
+            "buffer_atomic_add",
+            RESULTS + 2,
+            PLACE,
+            DESCRIPTOR,
+            int(0),
+            8,
+        )
+        .to_vec(),
+        mubuf(
+            "buffer_store_dword",
+            RESULTS + 3,
+            PLACE,
+            DESCRIPTOR,
+            int(0),
+            12,
+        )
+        .to_vec(),
+        vec![sopp("s_endpgm", 0)],
+    ]
+    .concat()
+}
+
+/// The program of [`numbered_words`] in a group of `shape`.
+fn numbered(shape: [u32; 3]) -> crate::native::Program {
+    let threads = shape.iter().product();
+    let mut native = viewing(&numbered_words(shape), UAV_VIEW, threads);
+    native.io = StageIo::Compute(Dispatch {
+        rsrc2: (6 << 1) | (1 << 7) | (2 << 11),
+        threads: shape,
+    });
+    native
+}
+
+/// The times each console thread of the first group of a run of `threads`
+/// a group counted itself, a digit each, `width` to a row, rows parted by
+/// a slash: where the numbering goes wrong, which threads ran twice and
+/// which never.
+fn first_counts(dwords: &[u32], threads: u32, width: u32) -> String {
+    (0..threads)
+        .map(|thread| {
+            let count = dwords.get(4 * thread as usize + 2).copied().unwrap_or(0);
+            let digit = char::from_digit(count.min(9), 10).unwrap_or('?');
+            if thread > 0 && thread % width == 0 {
+                format!("/{digit}")
+            } else {
+                digit.to_string()
+            }
+        })
+        .collect()
+}
+
+/// Spec 11 3.14.2: a host need not give a host wave a run of flat ids
+/// starting at a multiple of 32, so a program in waves of 32 lanes reading
+/// other lanes whose group has more than 32 threads has its host waves
+/// claim their console thread numbers from a counter the group shares, a
+/// partial host wave taking the last; one of a single host wave keeps its
+/// flat ids and shares nothing. With first-lane reads of alike values taken
+/// as their own, as a lane read still keeps the console's lanes, every
+/// console thread of every group of every shape runs exactly once on the
+/// card, storing its group and flat id at its own slot, counting itself
+/// once and reading the first thread of its console wave in lane 0.
+#[test]
+fn host_waves_claim_their_console_threads_in_every_shape() {
+    let narrow = HostFacts {
+        widest_wave: 32,
+        ..HostFacts::default()
+    };
+    let mut wrong = Vec::new();
+    for shape in SHAPES {
+        let output = validated_for(&numbered(shape), narrow);
+        assert_eq!(output.finished.wave_size, Some(32), "{shape:?}");
+        let threads: u32 = shape.iter().product();
+        let start = vec![0; 4 * (threads * SHAPE_GROUPS) as usize];
+        for mut gpu in gpus_of_wave(32) {
+            let dwords = rows_ran(&mut gpu, &output, &[0; 8], &start, (SHAPE_GROUPS, 1));
+            let missed = (0..)
+                .zip(dwords.chunks(4))
+                .filter(|&(slot, got)| {
+                    let (group, thread) = (slot / threads, slot % threads);
+                    got != [group, thread, 1, thread & !31]
+                })
+                .count();
+            if missed > 0 {
+                wrong.push(format!(
+                    "{shape:?}: {missed} of {} slots, first group {}",
+                    threads * SHAPE_GROUPS,
+                    first_counts(&dwords, threads, shape[0])
+                ));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    let claims = |shape| {
+        walked_on(&numbered(shape), |_, attempt| {
+            (attempt.bases.is_some(), attempt.out.shared_dwords())
+        })
+    };
+    assert_eq!(claims([8, 4, 1]), (false, 0));
+    for shape in SHAPES {
+        assert_eq!(claims(shape), (true, 1), "{shape:?}");
+    }
 }

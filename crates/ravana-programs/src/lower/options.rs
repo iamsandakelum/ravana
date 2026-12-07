@@ -78,6 +78,11 @@ pub struct LowerSwitches {
     /// constants and loads from addresses made of them, does not make a
     /// compute program take the console's lanes; on by default.
     pub firstlane_alike: bool,
+    /// Whether the host waves of a compute program in waves of 32 lanes
+    /// reading other lanes, its group past 32 threads, claim the bases of
+    /// their console thread numbers from a counter the group shares, rather
+    /// than taking them from their flat ids.
+    pub wave_bases: bool,
     /// The tessellation pass stores its mesh records as X by one by one,
     /// for the card to run them as made.
     pub mesh_records: bool,
@@ -114,6 +119,7 @@ impl Default for LowerSwitches {
             loop_atomics: true,
             firstlane_own: false,
             firstlane_alike: true,
+            wave_bases: true,
             mesh_records: false,
             fold_groups: true,
             first_thread_setup: true,
