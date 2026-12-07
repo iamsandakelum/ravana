@@ -1,12 +1,15 @@
 //! What Ravana's own allocations hold of the card's memory and of the PC's
-//! memory the card reads, by the place in the code that made them, behind
-//! `RAVANA_CARD_LEDGER=1`: each committed buffer, texture made apart from
-//! the pool's blocks and colour twin is counted as it is made, under what
-//! it is and the line that asked for it, and taken off once its last
-//! reference goes, through a tag it holds; so the line every five seconds
-//! tells what each maker holds now, the blocks' pieces told apart in the
-//! pool's own figures. What no maker names is the card's use less these:
-//! the driver's own, the libraries' and the swap chain's.
+//! memory the card reads, by the place in the code that made them: each
+//! committed buffer, texture made apart from the pool's blocks and colour
+//! twin is counted as it is made, under what it is and the line that asked
+//! for it, and taken off once its last reference goes, through a tag it
+//! holds, a few hundred nanoseconds beside the kernel's allocation. The
+//! line on where the card's memory lies and whether it spills
+//! (`super::spill`) sums them by maker every five seconds; with
+//! `RAVANA_CARD_LEDGER=1` lines of their own tell each site, the blocks'
+//! pieces told apart in the pool's own figures. What no maker names is the
+//! card's use less these: the driver's own, the libraries' and the swap
+//! chain's.
 
 use std::collections::BTreeMap;
 use std::sync::{Mutex, PoisonError};
@@ -15,7 +18,7 @@ use ravana_core::switches::{Flag, Rule};
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 use windows::core::GUID;
 
-/// Whether Ravana's allocations are counted by their makers:
+/// Whether each site's allocations are told on lines of their own:
 /// `RAVANA_CARD_LEDGER`, only with 1.
 static LEDGER: Flag = Flag::new("RAVANA_CARD_LEDGER", Rule::OnlyIfOne);
 
@@ -32,13 +35,13 @@ static HELD: Mutex<BTreeMap<Site, (u64, u64)>> = Mutex::new(BTreeMap::new());
 
 #[cfg(test)]
 thread_local! {
-    /// Whether a test on this thread counts allocations whatever the
-    /// switch says.
+    /// Whether a test on this thread tells each site whatever the switch
+    /// says.
     pub(crate) static TESTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// Whether allocations are counted: `RAVANA_CARD_LEDGER`, only with 1, or
-/// a test on this thread that counts them.
+/// Whether each site is told on lines of its own: `RAVANA_CARD_LEDGER`,
+/// only with 1, or a test on this thread that tells them.
 pub fn on() -> bool {
     #[cfg(test)]
     if TESTED.get() {
@@ -71,12 +74,9 @@ fn change(site: Site, bytes: u64, taking: bool) {
 
 /// Counts `resource`, `bytes` of the card's own memory when `card`, else of
 /// the PC's, under `what` and the line that asked for it, until its last
-/// reference goes; nothing unless allocations are counted.
+/// reference goes.
 #[track_caller]
 pub fn hold(resource: &ID3D12Resource, what: &'static str, card: bool, bytes: u64) {
-    if !on() {
-        return;
-    }
     let asked = std::panic::Location::caller();
     let site: Site = (card, what, short(asked.file()), asked.line());
     change(site, bytes, false);
@@ -128,6 +128,52 @@ pub fn totals(sites: &[(Site, u64, u64)]) -> (u64, u64) {
         })
 }
 
+/// Whether a site of `what` holds textures, those made apart from the
+/// pool's blocks and the colour twins of depth textures; else buffers.
+pub fn is_texture(what: &str) -> bool {
+    what.starts_with("texture") || what.starts_with("twin")
+}
+
+/// The maker `site` is summed under: what a texture is, else the buffer's
+/// file without its folder and extension, as each file makes the memory of
+/// one part of Ravana.
+pub fn maker(site: &Site) -> &'static str {
+    let (_, what, file, _) = *site;
+    if is_texture(what) {
+        return what;
+    }
+    let name = file.rsplit(['/', '\\']).next().unwrap_or(file);
+    name.strip_suffix(".rs").unwrap_or(name)
+}
+
+/// The bytes `sites` hold in the card's own memory when `card`, else in
+/// the PC's, summed by [`maker`], the most first, a tie by name.
+pub fn by_maker(sites: &[(Site, u64, u64)], card: bool) -> Vec<(&'static str, u64)> {
+    let mut summed: BTreeMap<&'static str, u64> = BTreeMap::new();
+    for (site, bytes, _) in sites.iter().filter(|(site, ..)| site.0 == card) {
+        let entry = summed.entry(maker(site)).or_default();
+        *entry = entry.saturating_add(*bytes);
+    }
+    let mut makers: Vec<(&'static str, u64)> = summed.into_iter().collect();
+    makers.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
+    makers
+}
+
+/// The bytes `sites` hold in the card's own memory as textures and as
+/// buffers.
+pub fn card_parts(sites: &[(Site, u64, u64)]) -> (u64, u64) {
+    sites.iter().filter(|((card, ..), ..)| *card).fold(
+        (0, 0),
+        |(textures, buffers), &((_, what, ..), bytes, _)| {
+            if is_texture(what) {
+                (textures.saturating_add(bytes), buffers)
+            } else {
+                (textures, buffers.saturating_add(bytes))
+            }
+        },
+    )
+}
+
 /// The milliseconds and frames a copy goes unasked to count as idle, as
 /// the pool's give-back counts them.
 const IDLE: (u64, u64) = (2_000, 60);
@@ -143,8 +189,8 @@ const MOST_SITES: usize = 40;
 /// size beside its copies; then the alias pool's copies made while
 /// counting beside the title memory they stand for, and the buffers of
 /// allotments by how full they are; then what holds the blocks' pieces,
-/// by pool, and where levels only the card holds lie. Nothing unless
-/// allocations are counted.
+/// by pool, and where levels only the card holds lie. Nothing unless each
+/// site is told.
 pub fn tell(card: (u64, u64)) {
     if !on() {
         return;

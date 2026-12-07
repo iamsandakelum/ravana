@@ -926,6 +926,13 @@ pub fn card_blocks() -> [(u64, u64, u64, u64); 2] {
     })
 }
 
+/// The bytes of the PC's pool's blocks, in the PC's memory the card reads.
+pub fn pc_blocks() -> u64 {
+    let pool = lock(&PC);
+    let blocks = u64::try_from(pool.figures().0).unwrap_or(u64::MAX);
+    blocks.saturating_mul(pool.block_size())
+}
+
 /// The bytes of the card's blocks, those of textures placed on 4 KiB with
 /// them, no texture holds and no piece rests in: the card's memory in use
 /// that new copies take first, as the reference counts it. Resting pieces

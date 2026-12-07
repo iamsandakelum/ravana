@@ -64,3 +64,41 @@ fn buffers_are_held_where_they_were_asked_for() {
     assert_eq!(while_made, Some((64 << 10, 1)));
     assert_eq!(once_gone, None);
 }
+
+/// Buffers are summed by their file without its folder and extension,
+/// textures by what they are, in the memory asked for, the most first and
+/// a tie by name; the card's sites split into textures and buffers.
+#[test]
+fn sites_are_summed_by_maker() {
+    let sites: [(Site, u64, u64); 5] = [
+        ((true, "named buffer", "memory/feed.rs", 339), 5 << 20, 1),
+        (
+            (true, "named buffer", "memory\\allotted.rs", 738),
+            3 << 20,
+            2,
+        ),
+        (
+            (true, "buffer for lists", "memory/allotted.rs", 9),
+            2 << 20,
+            1,
+        ),
+        (
+            (true, "texture apart, depth", "resource/copies.rs", 2070),
+            4 << 20,
+            3,
+        ),
+        ((false, "upload buffer", "memory/arena.rs", 240), 1 << 20, 1),
+    ];
+    assert_eq!(
+        super::by_maker(&sites, true),
+        [
+            ("allotted", 5 << 20),
+            ("feed", 5 << 20),
+            ("texture apart, depth", 4 << 20)
+        ]
+    );
+    assert_eq!(super::by_maker(&sites, false), [("arena", 1 << 20)]);
+    assert_eq!(super::card_parts(&sites), (4 << 20, 10 << 20));
+    assert!(super::is_texture("twin of a depth texture"));
+    assert!(!super::is_texture("named buffer"));
+}
