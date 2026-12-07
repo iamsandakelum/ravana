@@ -44,6 +44,8 @@ mod exact;
 mod exchange;
 #[cfg(test)]
 mod exchange_tests;
+#[cfg(test)]
+mod exports_tests;
 mod float;
 #[cfg(test)]
 mod float_tests;
@@ -93,6 +95,8 @@ mod mesh;
 mod minima;
 #[cfg(test)]
 mod minima_tests;
+#[cfg(test)]
+mod network_tests;
 mod operand;
 pub mod options;
 mod order;
@@ -157,6 +161,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use attempt::{Attempt, Failure};
 use gone::Marked;
 use options::{HostFacts, LowerModes, LowerSwitches};
+pub(crate) use ray::{shadow_rays, unbuilt_root};
 
 use crate::emit::binding::{StructureView, UserWord};
 use crate::emit::console_signature::ConsoleSignatures;
@@ -202,6 +207,9 @@ pub struct LowerInput<'a> {
     pub switches: LowerSwitches,
     /// The modes the driver lowers it in.
     pub modes: LowerModes,
+    /// The program's key, the first eight bytes of its container's BLAKE3
+    /// hash, as logs name programs and its reports carry it.
+    pub program: u64,
 }
 
 /// A lowered program.

@@ -2,8 +2,11 @@
 //! the modes the game's render sizes call for, the states, the camera's
 //! constants, the game's dispatch read back, and, where Streamline's files
 //! and an NVIDIA card are on the PC, DLSS started, handed a device and run
-//! on textures of its own.
+//! on textures of its own; what answers the game's own upscaling on each
+//! console, and, where AMD's files are, FSR answering a Series S's
+//! FidelityFX calls on the card.
 
+use std::ffi::c_void;
 use std::mem::{offset_of, size_of};
 
 use ravana_core::graphics::DlssMode;
@@ -287,6 +290,202 @@ fn five_imports_are_wrapped() {
         assert!(super::fidelityfx::wrap(name, 0x1000).is_some(), "{name}");
     }
     assert_eq!(super::fidelityfx::wrap("ffxGetVersion", 0x1000), None);
+}
+
+/// What answers the game's own upscaling on `console` with the console's
+/// network kept or not, `keep`, where AMD FSR's start goes through,
+/// `fsr`, and DLSS's, `dlss`; with which of the two were tried.
+fn answered_with(
+    console: ravana_core::Console,
+    keep: bool,
+    fsr: bool,
+    dlss: bool,
+) -> (Option<ravana_core::graphics::Upscaling>, [bool; 2]) {
+    let tried = std::cell::Cell::new([false; 2]);
+    let answer = super::answer(
+        console,
+        keep,
+        || {
+            tried.set([true, tried.get()[1]]);
+            fsr
+        },
+        || {
+            tried.set([tried.get()[0], true]);
+            dlss
+        },
+    );
+    (answer, tried.get())
+}
+
+/// On a Series S the game's own upscaling is answered by AMD FSR where it
+/// starts, DLSS left unstarted, by DLSS where FSR does not start and DLSS
+/// does, and by neither where neither starts; on a Series X, and with the
+/// console's network kept, nothing is started and nothing answers.
+#[test]
+fn the_series_s_upscaling_is_answered() {
+    use ravana_core::Console;
+    use ravana_core::graphics::{FsrMode, Upscaling};
+    let fsr = Some(Upscaling::Fsr(FsrMode::Quality));
+    let dlss = Some(Upscaling::Dlss(DlssMode::Quality));
+    assert_eq!(
+        answered_with(Console::SeriesS, false, true, true),
+        (fsr, [true, false])
+    );
+    assert_eq!(
+        answered_with(Console::SeriesS, false, false, true),
+        (dlss, [true, true])
+    );
+    assert_eq!(
+        answered_with(Console::SeriesS, false, false, false),
+        (None, [true, true])
+    );
+    assert_eq!(
+        answered_with(Console::SeriesX, false, true, true),
+        (None, [false, false])
+    );
+    assert_eq!(
+        answered_with(Console::SeriesS, true, true, true),
+        (None, [false, false])
+    );
+}
+
+/// Ravana's home for this PC's user.
+fn ravana_home() -> Option<std::path::PathBuf> {
+    Some(std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("Ravana"))
+}
+
+/// The variable that tells [`answered_child`] it runs in the process
+/// [`fsr_answers_a_series_s_where_it_can`] made for it.
+const ANSWERED_CHILD: &str = "RAVANA_TEST_ANSWERED_CHILD";
+
+/// The address the stand-in for the game's own upscaler names.
+const GAME_UPSCALER: usize = 0x5EED_0000;
+
+/// What the stand-in for the game's own answers to a query: a code no
+/// answer of AMD's gives.
+const UNANSWERED: u32 = 0xBAD;
+
+/// `ffxCreateContext`'s shape.
+type Create = unsafe extern "C" fn(*mut *mut c_void, *mut u64, *const c_void) -> u32;
+
+/// `ffxDestroyContext`'s shape.
+type Destroy = unsafe extern "C" fn(*mut *mut c_void, *const c_void) -> u32;
+
+/// `ffxQuery`'s shape.
+type Call = unsafe extern "C" fn(*mut *mut c_void, *mut u64) -> u32;
+
+/// The game's own upscaler made, as a stand-in: it names one at
+/// [`GAME_UPSCALER`] and succeeds.
+unsafe extern "C" fn made_here(context: *mut *mut c_void, _: *mut u64, _: *const c_void) -> u32 {
+    unsafe { context.write(std::ptr::without_provenance_mut(GAME_UPSCALER)) };
+    0
+}
+
+/// The game's own upscaler let go of, as a stand-in: it succeeds.
+unsafe extern "C" fn gone_here(_: *mut *mut c_void, _: *const c_void) -> u32 {
+    0
+}
+
+/// The game's own upscaler asked, as a stand-in: it answers nothing.
+unsafe extern "C" fn asked_here(_: *mut *mut c_void, _: *mut u64) -> u32 {
+    UNANSWERED
+}
+
+/// Where AMD's FidelityFX files are in the home of this PC's user,
+/// [`answered_child`] in a process of its own: AMD's runtime loads into
+/// the whole process and works the device there. It passes.
+#[test]
+fn fsr_answers_a_series_s_where_it_can() {
+    if !ravana_home().is_some_and(|home| super::ffx::fetched(&super::ffx::folder(&home))) {
+        return;
+    }
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "upscale::tests::answered_child",
+            "--exact",
+            "--test-threads=1",
+            "--nocapture",
+        ])
+        .env(ANSWERED_CHILD, "1")
+        .env_remove("RAVANA_CONSOLE_FSR4")
+        .env_remove("RAVANA_UPSCALING")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+/// Run by [`fsr_answers_a_series_s_where_it_can`] alone, where AMD's
+/// files are here and the card runs FSR: on a Series S with the game's own
+/// upscaling asked, the start loads AMD's libraries and FSR answers it,
+/// running with nothing in the way, and the game's FidelityFX calls go
+/// through Ravana's functions: an upscaler made at the console's sizes,
+/// 1280x720 to 1920x1080, gets one of AMD's on the card, whose jitter
+/// sequence, 8 times the scale squared, 18 long, answers the game's
+/// question in place of the game's own, and which goes with the game's,
+/// with no error from AMD's runtime. Elsewhere, and in any other run,
+/// nothing runs.
+#[test]
+fn answered_child() {
+    use ravana_core::Console;
+    use ravana_core::graphics::{FrameGeneration, FsrMode, Upscaling};
+    if std::env::var_os(ANSWERED_CHILD).is_none() {
+        return;
+    }
+    let Some(home) = ravana_home() else {
+        return;
+    };
+    assert!(crate::set_console(Console::SeriesS));
+    super::start(&home, Upscaling::Game, FrameGeneration::Off);
+    let fsr = Upscaling::Fsr(FsrMode::Quality);
+    assert_eq!(super::answered(), Some(fsr));
+    assert_eq!(super::started(), Ok(()));
+    assert_eq!(crate::effective::effective().upscaling.runs, fsr);
+    assert!(crate::host::host().is_some());
+    let ours = |name: &str, theirs: usize| {
+        super::interposed(super::fidelityfx::LOADER, name, theirs).unwrap()
+    };
+    let create = unsafe {
+        std::mem::transmute::<usize, Create>(ours("ffxCreateContext", made_here as Create as usize))
+    };
+    let query = unsafe {
+        std::mem::transmute::<usize, Call>(ours("ffxQuery", asked_here as Call as usize))
+    };
+    let destroy = unsafe {
+        std::mem::transmute::<usize, Destroy>(ours(
+            "ffxDestroyContext",
+            gone_here as Destroy as usize,
+        ))
+    };
+    let flags = u64::from(plan::HDR | plan::INVERTED_DEPTH | plan::OWN_EXPOSURE);
+    let mut making = [
+        super::ffx::MAKE_UPSCALER,
+        0,
+        flags | (0x500 << 32),
+        0x2D0 | (0x780 << 32),
+        0x438,
+        0,
+    ];
+    let _ = super::ffx::errors_since();
+    let mut context = std::ptr::null_mut();
+    let made = unsafe { create(&raw mut context, making.as_mut_ptr(), std::ptr::null()) };
+    assert_eq!(made, super::ffx::OK);
+    assert_eq!(context.addr(), GAME_UPSCALER);
+    let mut phases = 0_i32;
+    let mut asking = super::ffx::JitterPhases {
+        header: super::ffx::Header::of(super::ffx::JITTER_PHASES),
+        render_width: 1280,
+        display_width: 1920,
+        phases: &raw mut phases,
+    };
+    let answered = unsafe { query(&raw mut context, (&raw mut asking).cast()) };
+    assert_eq!((answered, phases), (super::ffx::OK, 18));
+    assert_eq!(unsafe { destroy(&raw mut context, std::ptr::null()) }, 0);
+    assert_eq!(super::ffx::errors_since(), 0);
 }
 
 /// Streamline's folder under the home of this PC's user, where `ravana

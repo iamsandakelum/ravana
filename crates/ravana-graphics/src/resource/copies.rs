@@ -4011,15 +4011,11 @@ fn record_upload(
     }
 }
 
-/// Records into `list` a transition of every subresource of `texture`
-/// from `before` to `after`.
-pub fn transition(
-    list: &ID3D12GraphicsCommandList,
-    texture: &ID3D12Resource,
-    before: u32,
-    after: u32,
-) {
-    let barrier = D3D12_RESOURCE_BARRIER {
+/// A transition of every subresource of `texture` from `before` to
+/// `after`, holding a reference to the texture until [`barrier_done`]
+/// drops it.
+fn transition_barrier(texture: &ID3D12Resource, before: u32, after: u32) -> D3D12_RESOURCE_BARRIER {
+    D3D12_RESOURCE_BARRIER {
         Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
         Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
         Anonymous: D3D12_RESOURCE_BARRIER_0 {
@@ -4030,8 +4026,36 @@ pub fn transition(
                 StateAfter: D3D12_RESOURCE_STATES(after.cast_signed()),
             }),
         },
-    };
-    unsafe { list.ResourceBarrier(std::slice::from_ref(&barrier)) };
+    }
+}
+
+/// Drops the reference a barrier [`transition_barrier`] made holds.
+fn barrier_done(barrier: D3D12_RESOURCE_BARRIER) {
     let made = ManuallyDrop::into_inner(unsafe { barrier.Anonymous.Transition });
     drop(ManuallyDrop::into_inner(made.pResource));
+}
+
+/// Records into `list` a transition of every subresource of `texture`
+/// from `before` to `after`.
+pub fn transition(
+    list: &ID3D12GraphicsCommandList,
+    texture: &ID3D12Resource,
+    before: u32,
+    after: u32,
+) {
+    let barrier = transition_barrier(texture, before, after);
+    unsafe { list.ResourceBarrier(std::slice::from_ref(&barrier)) };
+    barrier_done(barrier);
+}
+
+/// Records into `list` in one call a transition of every subresource of
+/// each texture of `moves` from the first state given with it to the
+/// second, no texture named twice.
+pub fn transitions(list: &ID3D12GraphicsCommandList, moves: &[(&ID3D12Resource, u32, u32)]) {
+    let barriers: Vec<D3D12_RESOURCE_BARRIER> = moves
+        .iter()
+        .map(|&(texture, before, after)| transition_barrier(texture, before, after))
+        .collect();
+    unsafe { list.ResourceBarrier(&barriers) };
+    barriers.into_iter().for_each(barrier_done);
 }

@@ -10,10 +10,14 @@
 //! program reads. `RAVANA_SHADER_SAVE` names a folder to write each
 //! container and its translation to, as the translation came; a
 //! replacement then takes the place of its code (`replace`). A pixel
-//! program's quad-mask form, for the draws the console limits to some
-//! pixels of each quad, is made the same way when a draw first needs it,
-//! and kept apart; a pipeline without a pixel stage takes a stage of
-//! Ravana's own for such draws.
+//! program's forms for its pipelines, made the same way when a pipeline
+//! first needs one and kept apart, hand its render targets their colour
+//! as the console's driver has them handed over for the targets' formats
+//! (`exports`), and its quad-mask form, for the draws the console limits
+//! to some pixels of each quad, discards the others besides; a pipeline
+//! without a pixel stage takes a stage of Ravana's own for such draws. A
+//! pixel program whose form for its targets is refused hands them four
+//! 32-bit values, as its plain translation does.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -23,13 +27,14 @@ use ravana_core::config::{Config, ConfigOverrides};
 use ravana_core::switches::{Flag, Rule, Text};
 use ravana_programs::cache::Cache;
 use ravana_programs::container::{Container, Tag};
+use ravana_programs::emit::exports::written;
 use ravana_programs::emit::quad_mask;
 use ravana_programs::emit::switches::{ladder_switches, lower_switches};
 use ravana_programs::emit::translate::{HostProgram, Options, translate_lifted};
 use ravana_programs::fingerprint::fingerprint;
 use ravana_programs::lift::{Lift, Lifted};
 use ravana_programs::lower::options::HostFacts;
-use ravana_programs::native::{self, Binding, Stage, StageIo};
+use ravana_programs::native::{self, Binding, ColourExports, Stage, StageIo};
 use ravana_programs::picked::{Stores, container_stores};
 
 use super::Shader;
@@ -84,21 +89,30 @@ pub type Translated = Result<Arc<Translation>, Arc<str>>;
 #[derive(Debug, Default)]
 pub struct Slot(OnceLock<Translated>);
 
-/// A pixel shader's quad-mask forms, each for the row the stage before
-/// writes its position in, made the first time a thread needs one.
-#[derive(Debug, Default)]
-pub struct Masked(Mutex<Vec<(u32, Arc<Slot>)>>);
+/// What a pixel shader's form is made for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Form {
+    /// The row the stage before writes its position in, where it is the
+    /// quad-mask form; none where it draws every pixel.
+    pub quad: Option<u32>,
+    /// The colour exports its pipeline's render targets take.
+    pub exports: ColourExports,
+}
 
-impl Masked {
-    /// The slot of the form for a position in `row`, made empty the first
-    /// time.
-    fn slot(&self, row: u32) -> Arc<Slot> {
+/// A pixel shader's forms for its pipelines, made the first time a thread
+/// needs one.
+#[derive(Debug, Default)]
+pub struct Forms(Mutex<Vec<(Form, Arc<Slot>)>>);
+
+impl Forms {
+    /// The slot of `form`, made empty the first time.
+    fn slot(&self, form: Form) -> Arc<Slot> {
         let mut forms = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some((_, slot)) = forms.iter().find(|(made_for, _)| *made_for == row) {
+        if let Some((_, slot)) = forms.iter().find(|(made_for, _)| *made_for == form) {
             return Arc::clone(slot);
         }
         let slot = Arc::new(Slot::default());
-        forms.push((row, Arc::clone(&slot)));
+        forms.push((form, Arc::clone(&slot)));
         slot
     }
 }
@@ -137,20 +151,64 @@ pub fn of(shader: &Shader) -> &Translated {
 
 /// The quad-mask form of `shader`'s pixel program, for draws the console
 /// limits to some pixels of each quad, its position in `row` where its
-/// signature has none, as the stage before writes it: made the first time
-/// on this thread, or waited for while another thread makes it.
+/// signature has none, as the stage before writes it, its render targets
+/// taking `exports`: made the first time on this thread, or waited for
+/// while another thread makes it.
 ///
 /// # Errors
 ///
 /// Returns why the form is refused, or that there is no host device.
-pub fn masked_of(shader: &Shader, row: u32) -> Translated {
+pub fn masked_of(shader: &Shader, row: u32, exports: ColourExports) -> Translated {
+    let form = Form {
+        quad: Some(row),
+        exports: written(&shader.bytes, exports),
+    };
+    form_of(shader, form)
+}
+
+/// The translation of `shader`'s pixel program for a pipeline whose render
+/// targets take `exports`: its plain translation where they leave every
+/// target it writes four 32-bit values, or where a replacement takes its
+/// code; else its form for them, made the first time on this thread or
+/// waited for while another thread makes it, and where that is refused,
+/// said then, its plain translation.
+///
+/// # Errors
+///
+/// Returns why the plain translation is refused, or that there is no host
+/// device.
+pub fn exported_of(shader: &Shader, exports: ColourExports) -> Translated {
+    let exports = written(&shader.bytes, exports);
+    let replaced = translator().is_some_and(|translator| {
+        super::replace::replaced(shader.stage, &shader.short, &translator.options().host)
+    });
+    if exports.full() || replaced {
+        return of(shader).clone();
+    }
+    form_of(
+        shader,
+        Form {
+            quad: None,
+            exports,
+        },
+    )
+    .or_else(|_| of(shader).clone())
+}
+
+/// `shader`'s form `form`, made the first time on this thread, or waited
+/// for while another thread makes it.
+///
+/// # Errors
+///
+/// Returns why the form is refused, or that there is no host device.
+fn form_of(shader: &Shader, form: Form) -> Translated {
     shader
-        .masked
-        .slot(row)
+        .forms
+        .slot(form)
         .0
         .get_or_init(|| match translator() {
             Some(translator) => {
-                translator.translate_masked(shader.stage, &shader.short, &shader.bytes, row)
+                translator.translate_form(shader.stage, &shader.short, &shader.bytes, form)
             }
             None => Err(Arc::from(NO_HOST)),
         })
@@ -180,7 +238,7 @@ pub fn mask_stage(row: u32) -> Arc<Shader> {
         short: blake3::hash(&bytes).to_hex()[..16].to_string(),
         bytes,
         translation: Slot(OnceLock::from(Ok(translation))),
-        masked: Masked::default(),
+        forms: Forms::default(),
         fill_light: None,
     });
     stages.push((row, Arc::clone(&shader)));
@@ -323,30 +381,42 @@ impl Translator {
         }
     }
 
-    /// The quad-mask form of the pixel program in the container `data` of
-    /// a shader of `stage` whose short hash is `short`, its position in
-    /// `row` where its signature has none: the kept one or one made now,
-    /// with what draws ask of it. A program whose code a replacement takes
-    /// has none, as the replacement would not discard.
+    /// The form `form` of the pixel program in the container `data` of a
+    /// shader of `stage` whose short hash is `short`: its quad-mask form,
+    /// its position in the row the form gives where its signature has none,
+    /// or its form drawing every pixel, its render targets taking the
+    /// form's colour exports; the kept one or one made now, with what draws
+    /// ask of it. A program whose code a replacement takes has no
+    /// quad-mask form, as the replacement would not discard.
     ///
     /// # Errors
     ///
     /// Returns why the form is refused, kept or found now, or that the
     /// program's code is replaced.
-    pub fn translate_masked(&self, stage: &str, short: &str, data: &[u8], row: u32) -> Translated {
-        if super::replace::replaced(stage, short, &self.options.host) {
+    pub fn translate_form(&self, stage: &str, short: &str, data: &[u8], form: Form) -> Translated {
+        if form.quad.is_some() && super::replace::replaced(stage, short, &self.options.host) {
             return Err(Arc::from(REPLACED_UNMASKED));
         }
         let mut options = self.options;
-        options.switches.quad_mask = Some(row);
+        options.switches.quad_mask = form.quad;
+        options.switches.colour_exports = form.exports;
         let (made, kept) = self.made_with(data, &options, lift_mode());
-        match made {
-            Ok(program) => {
-                tracing::info!(target: "pipelines", stage, hash = short, kept, row, user = program.finished.user_dwords, "a shader's quad-mask form is translated");
+        let exports = format!("{:08x}", form.exports.word());
+        match (made, form.quad) {
+            (Ok(program), Some(row)) => {
+                tracing::info!(target: "pipelines", stage, hash = short, kept, row, exports, user = program.finished.user_dwords, "a shader's quad-mask form is translated");
                 Ok(translation_of(data, program))
             }
-            Err(reason) => {
-                tracing::warn!(target: "pipelines", stage, hash = short, kept, row, %reason, "a shader has no quad-mask form: its draws under a quad sample mask are drawn whole");
+            (Ok(program), None) => {
+                tracing::info!(target: "pipelines", stage, hash = short, kept, exports, user = program.finished.user_dwords, "a pixel shader is translated for its targets' formats");
+                Ok(translation_of(data, program))
+            }
+            (Err(reason), Some(row)) => {
+                tracing::warn!(target: "pipelines", stage, hash = short, kept, row, exports, %reason, "a shader has no quad-mask form: its draws under a quad sample mask are drawn whole");
+                Err(Arc::from(reason))
+            }
+            (Err(reason), None) => {
+                tracing::warn!(target: "pipelines", stage, hash = short, kept, exports, %reason, "a pixel shader does not translate for its targets' formats: it hands them four 32-bit values");
                 Err(Arc::from(reason))
             }
         }

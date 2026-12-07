@@ -266,7 +266,9 @@ fn picture(screen: &Screen) -> String {
     let dlss = screen.kept.contains(&Extra::Dlss);
     let fsr = screen.kept.contains(&Extra::Fsr);
     let rtx = screen.pc.rtx();
-    let upscaling = config.graphics.upscaling_runs(screen.pc.series(), dlss);
+    let upscaling = config
+        .graphics
+        .upscaling_runs(screen.pc.series(), dlss, screen.pc.card_memory);
     let model = match config.graphics.model_runs(screen.pc.series()) {
         DlssModel::Default => String::new(),
         model => format!(" with model {}", model.name()),
@@ -312,7 +314,8 @@ fn sharpening(screen: &Screen) -> String {
     let graphics = &screen.config.graphics;
     let dlss = screen.kept.contains(&Extra::Dlss);
     let series = screen.pc.series();
-    if !dlss || !matches!(graphics.upscaling_runs(series, dlss), Upscaling::Dlss(_)) {
+    let upscaling = graphics.upscaling_runs(series, dlss, screen.pc.card_memory);
+    if !dlss || !matches!(upscaling, Upscaling::Dlss(_)) {
         return String::from("no sharpening without DLSS");
     }
     match graphics.sharpening_runs() {
@@ -408,10 +411,11 @@ fn fsr_frames(screen: &Screen) -> String {
     if !screen.kept.contains(&Extra::Fsr) {
         return String::from("no frames generated without FSR's files");
     }
-    let upscaling = screen
-        .config
-        .graphics
-        .upscaling_runs(screen.pc.series(), dlss);
+    let upscaling =
+        screen
+            .config
+            .graphics
+            .upscaling_runs(screen.pc.series(), dlss, screen.pc.card_memory);
     let read = match upscaling {
         Upscaling::Dlss(_) => dlss,
         Upscaling::Fsr(_) => true,
@@ -767,15 +771,23 @@ mod tests {
     }
 
     /// The upscaling left to Ravana makes the picture as a start chooses
-    /// it: DLSS Balanced on the RTX card once DLSS's files are here, the
-    /// game's own on another card, saying nothing of D there, and the game's
-    /// own set by hand wins on the RTX card, D unsaid as well.
+    /// it: on the RTX card once DLSS's files are here, DLSS Performance with
+    /// the laptop's 8 GB and DLSS Balanced with 12 GB, the game's own on
+    /// another card, saying nothing of D there, and the game's own set by
+    /// hand wins on the RTX card, D unsaid as well.
     #[test]
     fn the_picture_follows_the_choice_left_to_ravana() {
         let mut chosen = screen();
         chosen.kept = vec![Extra::Dlss];
         assert_eq!(
             start(&chosen, false).steps[2].text,
+            "DLSS rebuilds 1280x720 to 2560x1440 with model M"
+        );
+        let mut large = screen();
+        large.kept = vec![Extra::Dlss];
+        large.pc.card_memory = 12 << 30;
+        assert_eq!(
+            start(&large, false).steps[2].text,
             "DLSS rebuilds 1472x832 to 2560x1440 with model M"
         );
         chosen.pc.card = Some(String::from("NVIDIA GeForce GTX 1660 SUPER"));

@@ -12,10 +12,14 @@
 //! upload names it, and nothing the card wrote is in it. A texture whose
 //! copy went makes it again at its next use and is uploaded again.
 
+#[cfg(test)]
+use std::sync::PoisonError;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Mutex, MutexGuard, TryLockError};
 use std::time::Instant;
 
 use ravana_core::console::Console;
+use ravana_core::graphics::Upscaling;
 use ravana_core::switches::{Flag, Number, Rule};
 
 use super::copies;
@@ -316,24 +320,34 @@ pub const fn targets_kept(most: u64, targets: u64, still: u64, settle: u64) -> u
 }
 
 /// The most room kept for render targets, in bytes: as asked, or the
-/// console's profile scaled by the share of the output's area DLSS
-/// renders, when it runs, as the profile was measured for targets made at
-/// the output's size.
+/// console's profile scaled by the share of the output's area the game
+/// draws at for DLSS, [`target_share`], as the profile was measured for
+/// targets made at the output's size.
 fn most_for_targets() -> u64 {
-    let profile = match crate::console() {
+    let console = crate::console();
+    let profile = match console {
         Console::SeriesX => 3_072,
         Console::SeriesS => 1_536,
     };
     if let Some(asked) = ROOM_FOR_TARGETS.get() {
         return u64::try_from(asked.clamp(0, 8_192)).unwrap_or(0) << 20;
     }
-    let share = match crate::effective::effective().upscaling.runs {
-        ravana_core::graphics::Upscaling::Dlss(mode) => {
+    let share = target_share(console, crate::effective::effective().upscaling.runs);
+    scaled_for_targets(profile << 20, share)
+}
+
+/// The share of the output's area the game's render targets are made at
+/// while `upscaling` runs on `console`, as a numerator and denominator:
+/// a DLSS mode's on a Series X, where the game draws its scene at that
+/// share for it; none on a Series S, whose game keeps its own sizes
+/// whatever upscales them, and none for the game's own or FSR.
+pub fn target_share(console: Console, upscaling: Upscaling) -> Option<(u64, u64)> {
+    match (console, upscaling) {
+        (Console::SeriesX, Upscaling::Dlss(mode)) => {
             crate::upscale::plan::area_share(crate::upscale::plan::dlss_value(mode))
         }
         _ => None,
-    };
-    scaled_for_targets(profile << 20, share)
+    }
 }
 
 /// `profile` bytes kept for render targets made at the output's size,
@@ -686,6 +700,37 @@ pub fn idle_times() -> Idle {
 /// When the last sweep ran, in milliseconds since the first.
 static LAST: AtomicU64 = AtomicU64::new(0);
 
+/// The room's turn: the sweep reads the figures into the accounts and
+/// grows copies under it, and passes while another holds it.
+static TURN: Mutex<()> = Mutex::new(());
+
+/// Holds the room's turn for a test that sets the figures itself: no sweep
+/// reads them or grows copies until the guard goes.
+#[cfg(test)]
+pub(crate) fn hold() -> MutexGuard<'static, ()> {
+    TURN.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The room's turn and the time on `host`, when a sweep is due now: a
+/// second after the last, or at once when Windows tells that the card's
+/// budget changed, the time then taken as the last; none while another
+/// holds the turn or the sweep is not due.
+fn sweep_due_now(host: &Host) -> Option<(MutexGuard<'static, ()>, u64)> {
+    let turn = match TURN.try_lock() {
+        Ok(turn) => turn,
+        Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+        Err(TryLockError::WouldBlock) => return None,
+    };
+    let now = now_ms();
+    let last = LAST.load(Ordering::Relaxed);
+    let changed = host.adapter().is_some_and(crate::video::budget_changed);
+    let due = (now >= last + EVERY_MS || changed)
+        && LAST
+            .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok();
+    due.then_some((turn, now))
+}
+
 /// Copies let go so far, and their bytes.
 static GONE: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
 
@@ -934,18 +979,13 @@ fn tell_spill(host: &Host) {
 /// and let go of empty heaps past one. A line told when any went, what
 /// fills the card's memory and whether it spills every sweep, and where
 /// memory goes every five seconds. Windows telling that the card's budget
-/// changed brings the sweep forward to the next submission.
+/// changed brings the sweep forward to the next submission. It passes
+/// while the room's turn is held, which a test setting the figures itself
+/// holds.
 pub fn sweep(host: &Host) {
-    let now = now_ms();
-    let last = LAST.load(Ordering::Relaxed);
-    let changed = host.adapter().is_some_and(crate::video::budget_changed);
-    if (now < last + EVERY_MS && !changed)
-        || LAST
-            .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
-            .is_err()
-    {
+    let Some((_turn, now)) = sweep_due_now(host) else {
         return;
-    }
+    };
     let memory = host.adapter().and_then(crate::video::video_memory);
     let status = ravana_sys::memory::status().ok();
     let short = read_figures(memory, status);
@@ -1020,7 +1060,7 @@ pub fn sweep(host: &Host) {
         tracing::info!(target: "d3d12", count, kib = bytes >> 10, idle_ms = idle, windows, "idle windows on title memory let go");
     }
     give_back_mapped(now, frame);
-    crate::memory::exact::trim(host, short);
+    trim_pools(host, short, now);
     if short && crate::memory::factory::trims_when_short() {
         let floor = crate::memory::factory::POOL_SHORT;
         let freed = crate::memory::factory::trim_uploads(floor);
@@ -1033,7 +1073,7 @@ pub fn sweep(host: &Host) {
         }
     }
     let over = memory.is_some_and(|memory| super::pool::over(memory.used, memory.budget));
-    crate::memory::heaps::sweep(host, over);
+    crate::memory::heaps::sweep(host, (over, short));
     tell_spill(host);
     tell(now, short);
 }
@@ -1070,6 +1110,18 @@ fn leave(
     let (count, bytes) = copies::leave(spots, now, frame);
     if count > 0 {
         tracing::info!(target: "d3d12", count, mib = bytes >> 20, leaving = spots.len(), "idle copies of the title's textures let go from blocks leaving the card");
+    }
+}
+
+/// Trims the exact copies' pool on `host`, drained while the PC is `short`
+/// of memory, and then at `now` lets go of the pooled lists no submission
+/// took in ten seconds, `crate::list::host::trim_pool`, told when any went.
+fn trim_pools(host: &Host, short: bool, now: u64) {
+    crate::memory::exact::trim(host, short);
+    let trimmed = crate::list::host::trim_pool(short, now);
+    if trimmed > 0 {
+        let (pooled, total) = crate::list::host::pooled();
+        tracing::info!(target: "d3d12", trimmed, pooled, total, "pooled lists no submission took in ten seconds let go, the PC short of memory");
     }
 }
 

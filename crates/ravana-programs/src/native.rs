@@ -30,8 +30,10 @@
 //!            parameter, flags (bit 0 flat, 3 16-bit, 4 two 16-bit rows packed);
 //!            +0x124 u32 count; +0x134 u32 SPI_PS_INPUT_ADDR; +0x138 u32
 //!            DB_SHADER_CONTROL; +0x148 u32 export patch dwords; +0x14c 8 patches,
-//!            one per target, of u32 code offset (dwords, -1 none) and 10
-//!            variants × 10 dwords, one per colour format, the last 32_ABGR
+//!            one per export (exp mrt<n>, numbered over the targets the
+//!            program writes), of u32 code offset (dwords, -1 none) and 10
+//!            variants × 10 dwords, one per colour export format by its
+//!            number, the last 32_ABGR
 //! VS  +0x24  32 inputs × 5 B: usage, row, mask, first VGPR, last channel;
 //!            +0xc4 u32 count; +0xc8 32 outputs × 6 B: usage, row, parameter,
 //!            row, slot, flags (bit 0 16-bit, 1 two 16-bit rows packed);
@@ -101,9 +103,6 @@ const TARGETS: usize = 8;
 
 /// The export variants a pixel program carries per target.
 const VARIANTS: usize = 10;
-
-/// The variant exporting every channel as a raw 32-bit value.
-const FULL_VARIANT: usize = 9;
 
 /// The dwords of one export variant.
 const VARIANT_DWORDS: usize = 10;
@@ -371,15 +370,118 @@ impl Output {
     }
 }
 
-/// The export code a render target gets for a raw 32-bit format.
+/// How a pixel program hands a render target's colour to the colour
+/// block, as the console's driver picks it for the target's format
+/// (`SPI_SHADER_COL_FORMAT`); its number is the place of its code in the
+/// target's export table.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum ColourExport {
+    /// Nothing.
+    Zero,
+    /// Red as a 32-bit value.
+    Red32,
+    /// Red and green as 32-bit values.
+    RedGreen32,
+    /// Red and alpha as 32-bit values.
+    RedAlpha32,
+    /// Four 16-bit floats, each rounded toward zero.
+    Float16,
+    /// Four 16-bit unsigned normalized values.
+    Unorm16,
+    /// Four 16-bit signed normalized values.
+    Snorm16,
+    /// Four 16-bit unsigned integers.
+    Uint16,
+    /// Four 16-bit signed integers.
+    Sint16,
+    /// Four 32-bit values as the program leaves them.
+    #[default]
+    Full32,
+}
+
+impl ColourExport {
+    /// Every format, by number.
+    pub const ALL: [Self; VARIANTS] = [
+        Self::Zero,
+        Self::Red32,
+        Self::RedGreen32,
+        Self::RedAlpha32,
+        Self::Float16,
+        Self::Unorm16,
+        Self::Snorm16,
+        Self::Uint16,
+        Self::Sint16,
+        Self::Full32,
+    ];
+
+    /// Its number: the place of its code in a target's export table.
+    pub const fn number(self) -> u8 {
+        match self {
+            Self::Zero => 0,
+            Self::Red32 => 1,
+            Self::RedGreen32 => 2,
+            Self::RedAlpha32 => 3,
+            Self::Float16 => 4,
+            Self::Unorm16 => 5,
+            Self::Snorm16 => 6,
+            Self::Uint16 => 7,
+            Self::Sint16 => 8,
+            Self::Full32 => 9,
+        }
+    }
+
+    /// Whether it hands each channel over as a 16-bit half of a dword.
+    pub const fn halves(self) -> bool {
+        matches!(
+            self,
+            Self::Float16 | Self::Unorm16 | Self::Snorm16 | Self::Uint16 | Self::Sint16
+        )
+    }
+}
+
+/// A colour export format for each of eight places: a pipeline's render
+/// targets, or a program's exports.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub struct ColourExports(pub [ColourExport; TARGETS]);
+
+impl ColourExports {
+    /// Whether every place exports four 32-bit values, as a program does
+    /// when nothing else is chosen.
+    pub fn full(self) -> bool {
+        self.0.iter().all(|&export| export == ColourExport::Full32)
+    }
+
+    /// The formats as one word, four bits a place, the first place's
+    /// lowest.
+    pub fn word(self) -> u32 {
+        (0..).zip(self.0).fold(0, |word, (place, export)| {
+            word | u32::from(export.number()) << (4 * place)
+        })
+    }
+}
+
+/// An export's code: one form for each colour export format, and the one
+/// patched in.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExportPatch {
-    /// The render target.
+    /// The export: `exp mrt<n>`, numbered over the render targets the
+    /// program writes.
     pub target: u8,
     /// Where it goes in the code, in dwords.
     pub offset: u32,
-    /// The code.
-    pub code: Vec<u32>,
+    /// The code of each format, by its number.
+    pub variants: Vec<Vec<u32>>,
+    /// The format patched in.
+    pub chosen: ColourExport,
+}
+
+impl ExportPatch {
+    /// The code of the format patched in; none where the table lacks it.
+    pub fn code(&self) -> &[u32] {
+        self.variants
+            .get(usize::from(self.chosen.number()))
+            .map_or(&[], Vec::as_slice)
+    }
 }
 
 /// A compute program's dispatch settings.
@@ -481,7 +583,7 @@ pub enum StageIo {
         input_address: u32,
         /// `DB_SHADER_CONTROL`: depth export and discarding.
         shader_control: u32,
-        /// Its exports for raw 32-bit render targets.
+        /// Its exports' code, by format.
         patches: Vec<ExportPatch>,
     },
     /// A compute program's.
@@ -528,20 +630,45 @@ pub struct Program {
 }
 
 impl Program {
-    /// The code with each render target's export made for a raw 32-bit
-    /// format, which the console's driver does when it builds a pipeline.
+    /// The code with each render target's export made for the format
+    /// chosen for it, four 32-bit values unless [`Program::export_as`]
+    /// chose another, as the console's driver patches it when it builds a
+    /// pipeline.
     pub fn patched_code(&self) -> Vec<u8> {
         let mut code = self.code.clone();
         if let StageIo::Pixel { patches, .. } = &self.io {
             for patch in patches {
                 let start = patch.offset as usize * 4;
-                let bytes = patch.code.iter().flat_map(|word| word.to_le_bytes());
+                let bytes = patch.code().iter().flat_map(|word| word.to_le_bytes());
                 for (slot, byte) in code.iter_mut().skip(start).zip(bytes) {
                     *slot = byte;
                 }
             }
         }
         code
+    }
+
+    /// Chooses each export's format from `exports`, by export.
+    pub fn export_as(&mut self, exports: ColourExports) {
+        if let StageIo::Pixel { patches, .. } = &mut self.io {
+            for patch in patches {
+                if let Some(&export) = exports.0.get(usize::from(patch.target)) {
+                    patch.chosen = export;
+                }
+            }
+        }
+    }
+
+    /// The format chosen for export `target`, `exp mrt<target>`: four
+    /// 32-bit values where the program patches none.
+    pub fn export_of(&self, target: u8) -> ColourExport {
+        match &self.io {
+            StageIo::Pixel { patches, .. } => patches
+                .iter()
+                .find(|patch| patch.target == target)
+                .map_or(ColourExport::Full32, |patch| patch.chosen),
+            _ => ColourExport::Full32,
+        }
     }
 }
 
@@ -756,14 +883,19 @@ fn pixel(data: &[u8], code_len: usize) -> Result<StageIo, ShaderError> {
                 "an export patch lies outside the code",
             ));
         }
-        let variant = at + 4 + FULL_VARIANT * VARIANT_DWORDS * 4;
-        let code = (0..size)
-            .map(|index| u32_at(data, variant + 4 * index))
+        let variants = (0..VARIANTS)
+            .map(|number| {
+                let variant = at + 4 + number * VARIANT_DWORDS * 4;
+                (0..size)
+                    .map(|index| u32_at(data, variant + 4 * index))
+                    .collect::<Result<Vec<_>, _>>()
+            })
             .collect::<Result<_, _>>()?;
         patches.push(ExportPatch {
             target: u8::try_from(target).unwrap_or(u8::MAX),
             offset,
-            code,
+            variants,
+            chosen: ColourExport::Full32,
         });
     }
     Ok(StageIo::Pixel {
@@ -973,8 +1105,8 @@ fn fspx_records(metadata: &[u8]) -> Result<(Vec<RootParameter>, Vec<Binding>), S
 #[cfg(test)]
 pub(crate) mod tests {
     use super::{
-        ABSENT, FSSM_VERSION, RECORD, Stage, StageIo, TARGETS, VARIANT_DWORDS, VARIANTS,
-        XBCH_VERSION, programs,
+        ABSENT, ColourExport, ColourExports, FSSM_VERSION, Program, RECORD, Stage, StageIo,
+        TARGETS, VARIANT_DWORDS, VARIANTS, XBCH_VERSION, programs,
     };
     use crate::tests::pack;
 
@@ -988,8 +1120,30 @@ pub(crate) mod tests {
         data
     }
 
+    /// Stage data whose export 0 is patched over `size` dwords at dword
+    /// `offset`, form n's dword d being 16 × n + d.
+    fn patched_stage_data(offset: u32, size: u32) -> Vec<u8> {
+        let mut data = stage_data();
+        data[0x148..0x14c].copy_from_slice(&size.to_le_bytes());
+        data[0x14c..0x150].copy_from_slice(&offset.to_le_bytes());
+        for number in 0..VARIANTS {
+            for dword in 0..size as usize {
+                let place = 0x150 + (number * VARIANT_DWORDS + dword) * 4;
+                let word = u32::try_from(number * 16 + dword).unwrap();
+                data[place..place + 4].copy_from_slice(&word.to_le_bytes());
+            }
+        }
+        data
+    }
+
     /// An FSSM blob of `(stage, code)` programs; the pixel one wave32.
     pub(crate) fn fssm(programs: &[(Stage, &[u8])]) -> Vec<u8> {
+        fssm_with(programs, &stage_data())
+    }
+
+    /// An FSSM blob of `(stage, code)` programs, each with the stage data
+    /// `data`; the pixel one wave32.
+    fn fssm_with(programs: &[(Stage, &[u8])], data: &[u8]) -> Vec<u8> {
         let mut payload = 6_u64.to_le_bytes().to_vec();
         payload.resize(0x68, 0);
         for stage in Stage::ALL {
@@ -999,7 +1153,7 @@ pub(crate) mod tests {
         for &(stage, code) in programs {
             let record = payload.len();
             payload[stage.slot()..stage.slot() + 8].copy_from_slice(&(record as u64).to_le_bytes());
-            let code_at = record + RECORD + stage_data().len();
+            let code_at = record + RECORD + data.len();
             payload.extend((code_at as u64).to_le_bytes());
             payload.extend((code.len() as u64).to_le_bytes());
             payload.extend([0; 4]);
@@ -1007,7 +1161,7 @@ pub(crate) mod tests {
             payload.extend(flags.to_le_bytes());
             payload.resize(record + 0x50, 0);
             payload.extend((0x18_u32 | 0x1E << 20).to_le_bytes());
-            payload.extend(stage_data());
+            payload.extend(data);
             payload.extend(code);
         }
         let mut blob = b"FSSM".to_vec();
@@ -1067,6 +1221,57 @@ pub(crate) mod tests {
                 matches!(found[1].io, StageIo::Pixel { ref patches, .. } if patches.is_empty())
             );
         }
+    }
+
+    /// A pixel program's export table gives each of its ten forms by
+    /// number; the code holds the form of four 32-bit values until another
+    /// is chosen for the export, and an export no patch names keeps four
+    /// 32-bit values.
+    #[test]
+    fn reads_every_export_form() {
+        let code: Vec<u8> = (0..8_u32).flat_map(u32::to_le_bytes).collect();
+        let blob = fssm_with(&[(Stage::Ps, &code)], &patched_stage_data(2, 3));
+        let mut program = programs(&part(&[(0x0c, &blob)])).unwrap().remove(0);
+        let StageIo::Pixel { patches, .. } = &program.io else {
+            panic!("not a pixel program");
+        };
+        assert_eq!(patches.len(), 1);
+        assert_eq!(patches[0].variants.len(), VARIANTS);
+        assert_eq!(patches[0].variants[4], [64, 65, 66]);
+        let words = |program: &Program| -> Vec<u32> {
+            program
+                .patched_code()
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|word| u32::from_le_bytes(*word))
+                .collect()
+        };
+        assert_eq!(words(&program), [0, 1, 144, 145, 146, 5, 6, 7]);
+        let mut exports = ColourExports::default();
+        exports.0[0] = ColourExport::Float16;
+        program.export_as(exports);
+        assert_eq!(words(&program), [0, 1, 64, 65, 66, 5, 6, 7]);
+        assert_eq!(program.export_of(0), ColourExport::Float16);
+        assert_eq!(program.export_of(1), ColourExport::Full32);
+    }
+
+    /// Each form's number is its place in the table, those of halves are
+    /// the five 16-bit ones, and a set of forms is told as a word of four
+    /// bits a place, full only where every place takes four 32-bit values.
+    #[test]
+    fn numbers_the_forms() {
+        for (number, form) in (0_u8..).zip(ColourExport::ALL) {
+            assert_eq!(form.number(), number);
+            assert_eq!(form.halves(), (4..=8).contains(&number));
+        }
+        let mut exports = ColourExports::default();
+        assert!(exports.full());
+        assert_eq!(exports.word(), 0x9999_9999);
+        exports.0[0] = ColourExport::Float16;
+        exports.0[7] = ColourExport::Zero;
+        assert!(!exports.full());
+        assert_eq!(exports.word(), 0x0999_9994);
     }
 
     /// Damaged blobs are refused without panicking.

@@ -34,8 +34,10 @@
 //! translation it was written against, compiled for shader model 6.6 by
 //! the PC's shader compiler when Ravana is built (the build script). They
 //! were written for a view heap of a million views without raw twins, the
-//! heap a card capping it gives, whose null slot their clamps follow; a
-//! host of another heap takes none.
+//! heap a card capping it gives, whose null slot their clamps follow, and
+//! for the title slots such a heap keeps by default: a view index of a
+//! title slot at or past them reads the null slot, as translations read
+//! it there; a host of another heap or another cut-off takes none.
 
 use crate::container::{Container, Tag};
 use crate::emit::binding::{FIRST_STRUCTURE, ROOT_SPACE, STRUCTURE_VIEWS, USER_SPACE};
@@ -60,6 +62,11 @@ pub const BUILT_IN: &[BuiltIn] = include!(concat!(env!("OUT_DIR"), "/replacement
 /// The null slot of the view heap the built-in replacements were written
 /// for: a million views, the most a capping card gives.
 pub const NULL_SLOT: u32 = 999_999;
+
+/// The title slots that heap keeps by default, its scratch past them: the
+/// built-in replacements read a title slot at or past them as the null
+/// slot, as translations do.
+pub const TITLE_SLOTS: u32 = 737_855;
 
 /// The stages a replacement can be for, with their programs' kind in a
 /// container's program header.
@@ -127,9 +134,9 @@ pub struct Replacement {
 }
 
 /// Whether a host of `host` takes the built-in replacements: its view
-/// heap's null slot theirs and no raw twins.
+/// heap's null slot and title slots theirs and no raw twins.
 pub const fn fits(host: &HostFacts) -> bool {
-    host.null_slot == NULL_SLOT && host.raw_twins == 0
+    host.null_slot == NULL_SLOT && host.title_slots == TITLE_SLOTS && host.raw_twins == 0
 }
 
 /// The digest of the built-in replacements a host of `host` takes, 32 hex

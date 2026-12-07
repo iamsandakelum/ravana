@@ -218,6 +218,13 @@ pub fn folder(home: &Path) -> PathBuf {
         )
 }
 
+/// Whether Streamline's loader is in `folder`, found without a word in
+/// the log: where DLSS would only answer the game's own upscaling, its
+/// absence is no fault.
+pub fn fetched(folder: &Path) -> bool {
+    folder.join(LOADER).is_file()
+}
+
 /// `path` as a wide string ending in a zero.
 fn wide(path: &Path) -> Vec<u16> {
     path.as_os_str().encode_wide().chain([0]).collect()

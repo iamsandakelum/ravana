@@ -29,7 +29,9 @@
 //! A listed program translated with the lift on is kept in a file of its
 //! own, `<digest>.lift.bin`, beside the one without; a pixel program's
 //! quad-mask form for a position in row `r` likewise, `<digest>.quad<r>.bin`,
-//! after `.lift` where both hold.
+//! after `.lift` where both hold, and its translation with colour exports
+//! other than four 32-bit values for every target, `<digest>.exports<w>.bin`
+//! after both, `w` their word in eight hex digits.
 //!
 //! The static samplers are made again from the sampler words and the
 //! comparing slots, as the translation makes them.
@@ -46,6 +48,7 @@ use crate::emit::translate::{HostProgram, Options, translate_lifted};
 use crate::fingerprint::Hash128;
 use crate::lift::{self, Lift, Lifted};
 use crate::lower::INEXACT;
+use crate::lower::options::LowerSwitches;
 use crate::trace::View;
 
 /// The first bytes of a kept translation's file.
@@ -130,24 +133,34 @@ impl Cache {
     /// The file the translation of the container `data` with `lift` is
     /// kept in: a listed program's lifted translation in one of its own.
     pub fn file_lifted(&self, data: &[u8], lift: Lift) -> PathBuf {
-        self.file_of(data, lift, None)
+        self.file_of(data, lift, &LowerSwitches::default())
     }
 
     /// The file the translation of the container `data` with `lift` is
-    /// kept in, as the quad-mask form for a position in row `quad` when
-    /// given: a listed program's lifted translation in one of its own, and
-    /// each quad-mask form in one of its own beside it.
-    pub fn file_of(&self, data: &[u8], lift: Lift, quad: Option<u32>) -> PathBuf {
+    /// kept in, as the quad-mask form for a position in the row `switches`
+    /// give and with the colour exports they give the pipeline's targets:
+    /// a listed program's lifted translation in one of its own, and each
+    /// quad-mask form and each set of colour exports but four 32-bit
+    /// values for every target in one of its own beside it.
+    pub fn file_of(&self, data: &[u8], lift: Lift, switches: &LowerSwitches) -> PathBuf {
         let digest = digest_of(data);
         let lifted = if lift == Lift::On && lift::listed(lift::key(data)) {
             ".lift"
         } else {
             ""
         };
-        let quad = quad.map_or_else(String::new, |row| format!(".quad{row}"));
+        let quad = switches
+            .quad_mask
+            .map_or_else(String::new, |row| format!(".quad{row}"));
+        let exports = &switches.colour_exports;
+        let exported = if exports.full() {
+            String::new()
+        } else {
+            format!(".exports{:08x}", exports.word())
+        };
         self.root
             .join(format!("{:02x}", digest[0]))
-            .join(format!("{}{lifted}{quad}.bin", hex(&digest)))
+            .join(format!("{}{lifted}{quad}{exported}.bin", hex(&digest)))
     }
 
     /// The kept translation of the container `data`, or its refusal; none
@@ -202,7 +215,7 @@ impl Cache {
         options: &Options,
         lift: Lift,
     ) -> (Result<HostProgram, String>, bool) {
-        let path = self.file_of(data, lift, options.switches.quad_mask);
+        let path = self.file_of(data, lift, &options.switches);
         if let Some(kept) = load_from(&path) {
             return (kept, true);
         }
@@ -635,6 +648,8 @@ mod tests {
     use crate::emit::translate::{HostProgram, Options};
     use crate::lift::{Lift, Lifted};
     use crate::lower::INEXACT;
+    use crate::lower::options::LowerSwitches;
+    use crate::native::{ColourExport, ColourExports};
     use crate::trace::View;
 
     /// A host program with every field holding something.
@@ -776,9 +791,13 @@ mod tests {
         let _ = std::fs::remove_dir_all(&folder);
         let data = b"no container either, kept by its bytes' hash".to_vec();
         let cache = Cache::open(&folder, "first").unwrap();
-        let plain = cache.file_of(&data, Lift::Off, None);
-        let first = cache.file_of(&data, Lift::Off, Some(0));
-        let third = cache.file_of(&data, Lift::Off, Some(2));
+        let quad = |row: Option<u32>| LowerSwitches {
+            quad_mask: row,
+            ..LowerSwitches::default()
+        };
+        let plain = cache.file_of(&data, Lift::Off, &quad(None));
+        let first = cache.file_of(&data, Lift::Off, &quad(Some(0)));
+        let third = cache.file_of(&data, Lift::Off, &quad(Some(2)));
         assert_eq!(plain, cache.file(&data));
         assert_ne!(first, plain);
         assert_ne!(third, first);
@@ -792,6 +811,57 @@ mod tests {
         assert!(kept);
         assert_eq!(again, made);
         assert!(first.is_file() && !third.exists());
+        assert_eq!(cache.load(&data), Some(Ok(program())));
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    /// A translation with colour exports other than four 32-bit values for
+    /// every target is kept in a file of its own for each set of them, its
+    /// word in the name after a quad-mask form's row, so neither the plain
+    /// translation nor another set stands for it; four 32-bit values for
+    /// every target named outright is the plain translation's file.
+    #[test]
+    fn keeps_colour_export_forms_apart() {
+        let folder =
+            std::env::temp_dir().join(format!("ravana-programs-exports-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        let data = b"no container at all, only bytes to key a file by".to_vec();
+        let cache = Cache::open(&folder, "first").unwrap();
+        let switches = |exports: [ColourExport; 8], quad: Option<u32>| LowerSwitches {
+            quad_mask: quad,
+            colour_exports: ColourExports(exports),
+            ..LowerSwitches::default()
+        };
+        let mut halves = [ColourExport::Full32; 8];
+        halves[0] = ColourExport::Float16;
+        let mut second = halves;
+        second[1] = ColourExport::Uint16;
+        let plain = cache.file_of(&data, Lift::Off, &LowerSwitches::default());
+        let named = cache.file_of(&data, Lift::Off, &switches([ColourExport::Full32; 8], None));
+        let first = cache.file_of(&data, Lift::Off, &switches(halves, None));
+        let both = cache.file_of(&data, Lift::Off, &switches(second, None));
+        let masked = cache.file_of(&data, Lift::Off, &switches(halves, Some(1)));
+        assert_eq!(named, plain);
+        assert_ne!(first, plain);
+        assert_ne!(both, first);
+        assert!(first.to_string_lossy().ends_with(".exports99999994.bin"));
+        assert!(both.to_string_lossy().ends_with(".exports99999974.bin"));
+        assert!(
+            masked
+                .to_string_lossy()
+                .ends_with(".quad1.exports99999994.bin")
+        );
+        cache.store(&data, &Ok(program())).unwrap();
+        let options = Options {
+            switches: switches(halves, None),
+            ..Options::default()
+        };
+        let (made, kept) = cache.translate_with(&data, &options, Lift::Off);
+        assert!(!kept && made.is_err());
+        let (again, kept) = cache.translate_with(&data, &options, Lift::Off);
+        assert!(kept);
+        assert_eq!(again, made);
+        assert!(first.is_file() && !both.exists());
         assert_eq!(cache.load(&data), Some(Ok(program())));
         let _ = std::fs::remove_dir_all(&folder);
     }

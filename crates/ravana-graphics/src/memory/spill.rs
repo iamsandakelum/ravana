@@ -194,6 +194,19 @@ pub fn told_spill(spilled: Option<[u64; PRIORITIES]>) -> String {
     )
 }
 
+/// Ravana's own memory in the PC's memory the card reads, every maker's:
+/// its committed buffers and textures there, the kept heaps of upload,
+/// read-back and write-back memory, and the texture blocks there.
+pub fn pc_own() -> u64 {
+    let sites = ledger::held();
+    let buffers = ledger::totals(&sites).1;
+    [Place::Upload, Place::ReadBack, Place::WriteBack]
+        .into_iter()
+        .map(heap_bytes)
+        .fold(buffers, u64::saturating_add)
+        .saturating_add(crate::resource::pool::pc_blocks())
+}
+
 /// The card `host` runs on, by the kernel's id, read once.
 fn card_of(host: &Host) -> Card {
     static CARD: OnceLock<Card> = OnceLock::new();

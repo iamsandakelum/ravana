@@ -401,14 +401,17 @@ fn levels_asked_go_with_the_copy() {
 /// by 2048 texture's twelve; once the card has room, the sweep's growing
 /// makes its slot again, which takes it out for a copy with every level,
 /// the slot showing the coarse one until that is uploaded and the new one
-/// once that submission has run.
+/// once that submission has run. The room's turn is held throughout, so no
+/// submission's sweep reads the card's own figures over the test's or grows
+/// the copy first.
 #[test]
 fn coarse_copies_grow_with_room() {
     use crate::resource::levels::{MOST_GROWN, grow_coarse};
-    use crate::resource::room::{has_room, read};
+    use crate::resource::room::{has_room, hold, read};
     let _turn = super::host::CARD
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
+    let _room = hold();
     ravana_sys::probe::install();
     let views = view_heap(4);
     let Some(card) = (unsafe { heap_of(views.expose_provenance()) }) else {
@@ -483,16 +486,18 @@ fn small_copies_fit_a_quarter_mebibyte() {
 /// holding the levels from the first whose levels fit 256 KiB and its
 /// upload asked of the pass's list, so the slot shows those levels once
 /// that submission has run, never the null; once the card has room the
-/// sweep's growing makes the slot again with a copy of every level.
+/// sweep's growing makes the slot again with a copy of every level. The
+/// room's turn is held throughout, as in [`coarse_copies_grow_with_room`].
 #[test]
 fn shown_textures_come_small_when_full() {
     use crate::descriptor::write::view_at;
     use crate::draw::heap_pass::{Budget, forget_heap, slot_made, texture_pass};
     use crate::resource::levels::{MOST_GROWN, grow_coarse, small_base};
-    use crate::resource::room::{SHOWN_TESTED, has_room, read};
+    use crate::resource::room::{SHOWN_TESTED, has_room, hold, read};
     let _turn = super::host::CARD
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
+    let _room = hold();
     ravana_sys::probe::install();
     let views = view_heap(4);
     let Some(card) = (unsafe { heap_of(views.expose_provenance()) }) else {
@@ -550,14 +555,17 @@ fn shown_textures_come_small_when_full() {
 /// another block, is made from the levels that fit 256 KiB, apart from the
 /// blocks, and shown by its slot; once the blocks may take it, the sweep's
 /// growing makes the slot again with a copy of every level cut from them.
+/// The room's turn is held throughout, as in
+/// [`coarse_copies_grow_with_room`].
 #[test]
 fn budget_copies_come_small_when_blocks_cannot_grow() {
     use crate::resource::levels::{MOST_GROWN, grow_coarse, small_base};
     use crate::resource::pool::{BUDGET_TESTED, FULL_TESTED, pooled};
-    use crate::resource::room::{has_room, read};
+    use crate::resource::room::{has_room, hold, read};
     let _turn = super::host::CARD
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
+    let _room = hold();
     ravana_sys::probe::install();
     let views = view_heap(4);
     let Some(card) = (unsafe { heap_of(views.expose_provenance()) }) else {

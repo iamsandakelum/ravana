@@ -4,9 +4,11 @@
 //! texels 0.8 of it, leave lit ones, drop the probes' magenta and hold
 //! stale brightness under four times the estimate; the haze is held under
 //! 1.5 times the light around; reflection rays that found nothing take
-//! the estimate in place of the sky; and thin bars before a bright sky or a
+//! the estimate in place of the sky; thin bars before a bright sky or a
 //! far wall at the far clamp take no light of either, while an open wall
-//! still takes its estimate.
+//! still takes its estimate; and a dark ceiling over a bright floor takes
+//! the light of the floor it faces, not its own, as the floor takes the
+//! ceiling's.
 
 use std::mem::ManuallyDrop;
 
@@ -1203,5 +1205,199 @@ fn thin_bars_before_the_sky_take_none_of_its_light() {
             wall.iter().all(|part| *part > 0.2 && *part < 8.0),
             "the open wall's reflection: {wall:?}"
         );
+    }
+}
+
+/// The hall's ceiling, its height above the eye in metres.
+const HALL_CEILING: f32 = 3.0;
+
+/// The hall's floor, its depth below the eye in metres.
+const HALL_FLOOR: f32 = 1.5;
+
+/// The hall's far wall, its distance in metres.
+const HALL_WALL: f32 = 40.0;
+
+/// The light the hall's ceiling sends out: next to none.
+const CEILING_LIGHT: f32 = 0.05;
+
+/// The light the hall's floor sends out, as sunlit ground does.
+const FLOOR_LIGHT: f32 = 2.0;
+
+/// The light the hall's far wall sends out.
+const HALL_WALL_LIGHT: f32 = 0.5;
+
+/// What the hall shows along depth row `y` of [`WIDE`] with `lens`: the
+/// depth stored there and the light it sends out, the ceiling above the
+/// eye's height and the floor below it until the far wall stands nearer.
+fn hall_row(lens: Lens, y: u32) -> (f32, f32) {
+    let across = (whole(y) + 0.5) / whole(WIDE[1]) * 2.0 - 1.0;
+    let rise = -across * lens.half_height;
+    let mut shown = (HALL_WALL, HALL_WALL_LIGHT);
+    if rise > 0.0 && HALL_CEILING / rise < shown.0 {
+        shown = (HALL_CEILING / rise, CEILING_LIGHT);
+    }
+    if rise < 0.0 && HALL_FLOOR / -rise < shown.0 {
+        shown = (HALL_FLOOR / -rise, FLOOR_LIGHT);
+    }
+    (stored(lens, shown.0), shown.1)
+}
+
+/// The hall on one host: its depth, the light it sends out and the
+/// resolve's light.
+struct Hall {
+    /// The depth, [`WIDE`].
+    depth: ID3D12Resource,
+    /// The light surfaces send out, [`WIDE_HALF`].
+    emitted: ID3D12Resource,
+    /// The resolve's light, [`WIDE`].
+    light: ID3D12Resource,
+}
+
+impl Hall {
+    /// The images on `host`, with their views among `views`.
+    fn new(host: &Host, views: &Views) -> Self {
+        let device = host.device();
+        let hall = Self {
+            depth: texture(host, DXGI_FORMAT_R32_FLOAT, WIDE, 1),
+            emitted: texture(host, DXGI_FORMAT_R11G11B10_FLOAT, WIDE_HALF, 1),
+            light: texture(host, DXGI_FORMAT_R32_UINT, WIDE, 1),
+        };
+        views.unordered(device, &hall.depth, DEPTH_WRITE);
+        views.shader(device, &hall.depth, DEPTH_READ);
+        views.unordered(device, &hall.emitted, EMITTED);
+        views.unordered(device, &hall.light, IMAGE);
+        hall
+    }
+
+    /// Records on `list` the hall drawn row by row for `lens`, each half-size
+    /// row of the emitted light sending out what the depth row it covers
+    /// shows, the resolve's light black and the depth then made readable.
+    fn draw(&self, list: &ID3D12GraphicsCommandList, views: &Views, lens: Lens) {
+        let heaps = [Some(views.seen.clone())];
+        unsafe { list.SetDescriptorHeaps(&heaps) };
+        let row = |y: u32, across: u32| RECT {
+            left: 0,
+            top: edge(y),
+            right: edge(across),
+            bottom: edge(y + 1),
+        };
+        for y in 0..WIDE[1] {
+            let (depth, _) = hall_row(lens, y);
+            views.clear_float_in(
+                list,
+                (&self.depth, DEPTH_WRITE),
+                depth,
+                Some(row(y, WIDE[0])),
+            );
+        }
+        for y in 0..WIDE_HALF[1] {
+            let (_, sent) = hall_row(lens, y * 2 + 1);
+            let emitted = (&self.emitted, EMITTED);
+            views.clear_float_in(list, emitted, sent, Some(row(y, WIDE_HALF[0])));
+        }
+        views.clear(list, (&self.light, IMAGE), [DARK; 4], None);
+        let barriers = [
+            written(),
+            moved(
+                &self.depth,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+            ),
+        ];
+        unsafe { list.ResourceBarrier(&barriers) };
+    }
+
+    /// Records on `list` the passes of `passes` with `settings` and `lens`
+    /// after the keeper and the diffuse resolve, copies the resolve's
+    /// light out, runs it on `host` and gives it back with its rows' pitch.
+    fn lifted(
+        &self,
+        (host, list): (&Host, &mut HostList),
+        (passes, views): (&Passes, &Views),
+        settings: &Settings,
+        lens: Lens,
+    ) -> (Buffer, u32) {
+        let pc = list.list().clone();
+        let kept = Targets {
+            image: views.gpu(EMITTED),
+            depth: views.gpu(NULL_VIEW),
+            size: WIDE_HALF,
+            layers: 1,
+            depth_size: WIDE_HALF,
+        };
+        follow(&pc, passes, (Program::Emitted, &kept), settings, lens);
+        let lifted = Targets {
+            image: views.gpu(IMAGE),
+            depth: views.gpu(DEPTH_READ),
+            size: WIDE,
+            layers: 1,
+            depth_size: WIDE,
+        };
+        follow(&pc, passes, (Program::Diffuse, &lifted), settings, lens);
+        let pitch = WIDE[0] * 4;
+        let back = factory::make(host, Kind::ReadBack, u64::from(pitch * WIDE[1])).unwrap();
+        let barrier = [moved(
+            &self.light,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            D3D12_RESOURCE_STATE_COPY_SOURCE,
+        )];
+        unsafe { pc.ResourceBarrier(&barrier) };
+        copy_out_pitched(
+            &pc,
+            (&self.light, DXGI_FORMAT_R32_UINT),
+            (WIDE, 1),
+            (&back, pitch),
+        );
+        ran(host, list);
+        (back, pitch)
+    }
+}
+
+/// Spec 09 3.19's lift where a surface faces the light of others and not
+/// its own, with the game's own camera: in a hall whose dark ceiling, 3
+/// metres above the eye, sends out 0.05, whose floor, 1.5 metres below it,
+/// sends out a bright 2, as sunlit ground does, and whose far wall, 40
+/// metres away, sends out 0.5, the resolve left black everywhere. The
+/// ceiling faces down at the floor, as the underside of an arm does, and is
+/// lifted to most of 0.8 of the floor's light, which its rays would find,
+/// though its own tiles lie next to every point of it; never past 0.8 of
+/// it. The floor faces the dark ceiling and takes under half of 0.8 of its
+/// own light, which it cannot see.
+#[test]
+fn a_ceiling_takes_the_light_of_the_floor_it_faces() {
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let share = 0.8;
+    let settings = settings(share, None);
+    let faced = share * FLOOR_LIGHT;
+    for host in hosts() {
+        let passes = Passes::new(&host).unwrap();
+        let views = Views::new(host.device());
+        let hall = Hall::new(&host, &views);
+        let mut list = HostList::make(&host).unwrap();
+        hall.draw(list.list(), &views, GAME_LENS);
+        let (back, pitch) =
+            hall.lifted((&host, &mut list), (&passes, &views), &settings, GAME_LENS);
+        let at = |x: u32, y: u32| light_of(word_at_pitched((&back, pitch), (x, y, 0), WIDE[1]));
+        for x in [WIDE[0] / 4, WIDE[0] / 2] {
+            for y in [20, 60, 120] {
+                assert_eq!(hall_row(GAME_LENS, y).1.to_bits(), CEILING_LIGHT.to_bits());
+                let now = at(x, y);
+                assert!(
+                    now.iter()
+                        .all(|part| *part >= 0.6 * faced && *part <= faced),
+                    "the ceiling at {x},{y}: {now:?}"
+                );
+            }
+            for y in [420, 480, 530] {
+                assert_eq!(hall_row(GAME_LENS, y).1.to_bits(), FLOOR_LIGHT.to_bits());
+                let now = at(x, y);
+                assert!(
+                    now.iter().all(|part| *part > 0.0 && *part < 0.5 * faced),
+                    "the floor at {x},{y}: {now:?}"
+                );
+            }
+        }
     }
 }

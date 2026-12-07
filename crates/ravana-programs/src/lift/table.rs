@@ -4,7 +4,8 @@
 
 use super::{
     ACCEPT_FIRST_HIT_AND_END_SEARCH, Body, CULL_BACK_FACING_TRIANGLES, CULL_FRONT_FACING_TRIANGLES,
-    Commit, FORCE_NON_OPAQUE, FORCE_OPAQUE, Listed, Mask, Meaning, Minimum, NodeField, Walk,
+    Commit, FORCE_NON_OPAQUE, FORCE_OPAQUE, Listed, Mask, Meaning, Minimum, NodeField, Rooted,
+    Walk,
 };
 
 /// The irradiance probes' shadow rays: a near query, then a far one from
@@ -135,6 +136,33 @@ const BEAM_SHADOWS: Listed = Listed {
             (7, Meaning::Hit),
             (14, Meaning::Zero),
             (4, Meaning::Distance),
+        ],
+        loads: &[],
+        body: None,
+        pair: None,
+    }],
+};
+
+/// The lamps' shadow rays, one from each pixel of a checkerboard pair of a
+/// tile, in the 32-bit form: the top level walked by the whole wave and
+/// the bottom level by each lane, each ray ending at its first hit.
+const CHECKERBOARD_SHADOWS: Listed = Listed {
+    key: 0x559d_9f01_84e1_5fe3,
+    walks: &[Walk {
+        entry: 0x14a8,
+        exit: 0x20b8,
+        test: 0x1500,
+        bottom: Some(0x1c28),
+        ray: [15, 11, 14, 13, 28, 20, 59],
+        view: 0x13d8,
+        roots: &[0x143c],
+        flags: FORCE_OPAQUE | ACCEPT_FIRST_HIT_AND_END_SEARCH | CULL_BACK_FACING_TRIANGLES,
+        mask: Mask::Bits(0xc0),
+        minimum: Minimum::Constant(0.0),
+        outputs: &[
+            (17, Meaning::Hit),
+            (24, Meaning::Zero),
+            (15, Meaning::Distance),
         ],
         loads: &[],
         body: None,
@@ -1936,6 +1964,30 @@ const REFLECTION_VBUFFER: Listed = Listed {
     ],
 };
 
+/// The programs not listed whose roots alone are known, which run in play
+/// with their walks kept: the sun's distant shadows, one ray from each
+/// pixel of a tile; one from each pixel of a tile, then from its
+/// neighbour; one from a pixel of each two by two, upsampled after; and
+/// a short contact ray, then the far one, upsampled after.
+pub(super) const ROOTED: &[Rooted] = &[
+    Rooted {
+        key: 0xa1b2_0bc4_7e3c_9597,
+        roots: &[0x7f8, 0x1934, 0x2c10, 0x3d40],
+    },
+    Rooted {
+        key: 0xe8c9_6235_8d86_2e3f,
+        roots: &[0x810, 0x15c4, 0x26f4, 0x39cc, 0x4ae8],
+    },
+    Rooted {
+        key: 0x1782_9ac7_1aab_4e8d,
+        roots: &[0x88c, 0x1a28],
+    },
+    Rooted {
+        key: 0xafee_a48b_bb99_13ad,
+        roots: &[0x870, 0x1698, 0x281c],
+    },
+];
+
 /// Every listed program.
 pub(super) const TABLE: &[Listed] = &[
     PROBE_SHADOWS,
@@ -1948,4 +2000,5 @@ pub(super) const TABLE: &[Listed] = &[
     TRACED_VBUFFER,
     COLLISION_RAYS,
     REFLECTION_VBUFFER,
+    CHECKERBOARD_SHADOWS,
 ];

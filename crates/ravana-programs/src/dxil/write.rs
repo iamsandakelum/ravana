@@ -322,9 +322,19 @@ impl Module {
         folded
     }
 
+    /// Whether the module as written declares the global variable
+    /// `value`: one nothing written uses is left out.
+    pub fn declares(&self, value: Value) -> bool {
+        match value {
+            Value::Global(at) => self.numbering().keeps_global(at as usize),
+            Value::Function(_) | Value::Constant(_) | Value::Instruction(_) => false,
+        }
+    }
+
     /// Numbers the module's values and lays out the body. Function
-    /// declarations nothing written calls and constant tables nothing
-    /// written reads are left out, as the validator refuses them.
+    /// declarations nothing written calls and global variables nothing
+    /// written uses, constant tables and shared memory alike, are left out,
+    /// as the validator refuses them.
     fn numbering(&self) -> Numbering {
         let live = self.live();
         let mut called = vec![false; self.functions.len()];
@@ -354,8 +364,8 @@ impl Module {
         }
         let mut global_ids = vec![u64::MAX; self.globals.len()];
         let mut globals = 0;
-        for (at, global) in self.globals.iter().enumerate() {
-            if !global.constant || read[at] {
+        for (at, used) in read.iter().enumerate() {
+            if *used {
                 global_ids[at] = globals;
                 globals += 1;
             }
@@ -827,9 +837,9 @@ mod tests {
         assert_eq!(numbering.order.len(), 4);
     }
 
-    /// Constant tables nothing written reads and declarations nothing
-    /// written calls are left out, and the values after them numbered on;
-    /// shared memory stays whether read or not.
+    /// Constant tables nothing written reads, shared memory nothing written
+    /// uses and declarations nothing written calls are left out, and the
+    /// values after them numbered on.
     #[test]
     fn leaves_out_unused_declarations() {
         let mut module = Module::new();
@@ -839,7 +849,7 @@ mod tests {
         let shared = module.global("lds", array, 3, None);
         let read = module.global("read", array, 0, Some(data));
         let unread = module.global("unread", array, 0, Some(data));
-        module.global("idle", array, 3, None);
+        let idle = module.global("idle", array, 3, None);
         module.entry("main");
         let block = module.block();
         let zero = module.i32(0);
@@ -852,10 +862,11 @@ mod tests {
         let lane = module.operation(Operation::WaveReadLaneFirst, int, int, &[int]);
         module.call_operation(block, lane, Operation::WaveReadLaneFirst, &[value]);
         module.ret(block);
-        assert_eq!(module.written_names(), ["lds", "read", "idle", "main"]);
+        assert_eq!(module.written_names(), ["lds", "read", "main"]);
+        assert!(module.declares(shared) && !module.declares(idle));
         let numbering = module.numbering();
-        assert_eq!(numbering.global_ids, [0, 1, u64::MAX, 2]);
-        assert_eq!(numbering.functions, 4);
+        assert_eq!(numbering.global_ids, [0, 1, u64::MAX, u64::MAX]);
+        assert_eq!(numbering.functions, 3);
     }
 
     /// A return or an unfinished block goes nowhere, a jump to one block,

@@ -14,8 +14,8 @@ use crate::lower::options::HostFacts;
 
 use super::card::compiled;
 use super::{
-    BUILT_IN, Bound, NULL_SLOT, declared, digest, fits, key, other_group, other_interface, read,
-    read_built_in, swapped, undeclared,
+    BUILT_IN, Bound, NULL_SLOT, TITLE_SLOTS, declared, digest, fits, key, other_group,
+    other_interface, read, read_built_in, swapped, undeclared,
 };
 
 /// Bitcode the checks never read.
@@ -420,12 +420,15 @@ fn built_in_replacements_fit_their_interfaces() {
 }
 
 /// The built-in replacements are taken by a host of a million views
-/// without raw twins alone, and their digest is that host's alone: 32 hex
-/// digits there, none for a host of a larger heap or with raw twins.
+/// keeping its default title slots without raw twins alone, and their
+/// digest is that host's alone: 32 hex digits there, none for a host of a
+/// larger heap, with raw twins, or whose scratch asked for cuts the title
+/// slots elsewhere.
 #[test]
 fn built_in_replacements_fit_their_heap() {
     let capped = HostFacts {
         null_slot: NULL_SLOT,
+        title_slots: TITLE_SLOTS,
         ..HostFacts::default()
     };
     assert!(fits(&capped));
@@ -437,9 +440,14 @@ fn built_in_replacements_fit_their_heap() {
         raw_twins: 1 << 21,
         ..whole
     };
-    assert!(!fits(&whole) && !fits(&twinned));
+    let cut = HostFacts {
+        title_slots: TITLE_SLOTS - 65_536,
+        ..capped
+    };
+    assert!(!fits(&whole) && !fits(&twinned) && !fits(&cut));
     assert_eq!(digest(&whole), None);
     assert_eq!(digest(&twinned), None);
+    assert_eq!(digest(&cut), None);
     let made = digest(&capped);
     assert_eq!(made.is_some(), !BUILT_IN.is_empty());
     if let Some(made) = made {

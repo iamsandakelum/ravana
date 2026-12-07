@@ -16,7 +16,9 @@ use ravana_d3d::{
     SamplerState, StaticSampler as HostSampler, TexelFormat, Timestamps,
 };
 
-use super::{NULL_SLOT, other_group, other_interface, read, read_built_in, undeclared};
+use super::{
+    NULL_SLOT, TITLE_SLOTS, other_group, other_interface, read, read_built_in, undeclared,
+};
 use crate::archive;
 use crate::container::Tag;
 use crate::container::tests::build;
@@ -71,8 +73,8 @@ pub(crate) enum Element {
     Word,
     /// Halves of 16 bits, half floats where a rule compares floats.
     Half,
-    /// Words of 32 bits of integers or normalised channels, compared
-    /// exactly whatever the rule.
+    /// Words of 32 bits of integers, normalised channels or packed small
+    /// floats, compared exactly whatever the rule.
     Bits,
 }
 
@@ -95,17 +97,19 @@ pub(crate) enum Rule {
 }
 
 /// The options the runtime translates with on a card capping its view
-/// heap whose waves have 32 lanes: its null slot, no raw twins, the float
-/// forms of the card's own operations, and the switches as the environment
-/// sets them.
+/// heap whose waves have 32 lanes: its null slot and the title slots it
+/// keeps by default, no raw twins, the float forms of the card's own
+/// operations, and the switches as the environment sets them.
 pub(crate) fn card_options() -> Options {
     let read = |name: &str| std::env::var(name).ok();
     Options {
         host: HostFacts {
             null_slot: NULL_SLOT,
+            title_slots: TITLE_SLOTS,
             float_forms: host_float(None),
             raw_twins: 0,
             widest_wave: CARD_WAVE,
+            ..HostFacts::default()
         },
         switches: lower_switches(read),
         ladder: ladder_switches(read),
@@ -183,7 +187,8 @@ const fn element_of(format: TexelFormat) -> Element {
         TexelFormat::R32Uint
         | TexelFormat::R32Sint
         | TexelFormat::Rg32Uint
-        | TexelFormat::Rgba8Unorm => Element::Bits,
+        | TexelFormat::Rgba8Unorm
+        | TexelFormat::R11g11b10Float => Element::Bits,
     }
 }
 

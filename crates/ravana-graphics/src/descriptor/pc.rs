@@ -1,7 +1,8 @@
 //! The card side of the title's shader-visible descriptor heaps, spec 05
 //! 3.11, 3.12, 3.14 and 3.25 at their plainest: a PC heap made the first
 //! time anything asks a title heap for it, the title's slots mirrored one
-//! for one and scratch slots after them, every slot null at first. A slot
+//! for one and scratch slots past them, on a capped card just below the
+//! null slot whatever the title heap, every slot null at first. A slot
 //! the title writes is made from its record, built in this thread's
 //! staging slot and copied in; scratch slots are taken in runs by the
 //! lists that bind views of their own and given back once the card has
@@ -59,16 +60,12 @@ use crate::resource::placed::placed_texture;
 use crate::resource::targets::Shape;
 use crate::resource::tokens;
 
-/// The view limit at or above which a card is not capped.
-const UNCAPPED: u32 = 1_000_000;
+/// The view limit at or above which a card is not capped: the views a
+/// capped card's heap holds, as translated programs are told.
+const UNCAPPED: u32 = ravana_programs::emit::binding::CAPPED_HEAP;
 
-/// The least scratch a view heap keeps.
-const LEAST_SCRATCH: u32 = 262_144;
-
-/// The scratch a capped card's view heap keeps unless asked otherwise:
-/// the least, as the spec's heap keeps 262,144 dynamic slots and mirrors
-/// the rest of the card's limit.
-const CAPPED_SCRATCH: u32 = LEAST_SCRATCH;
+/// The least scratch a view heap keeps, as translated programs are told.
+const LEAST_SCRATCH: u32 = ravana_programs::emit::binding::LEAST_SCRATCH;
 
 /// The most scratch an uncapped card's view heap keeps unless asked
 /// otherwise.
@@ -108,21 +105,39 @@ thread_local! {
 pub struct Sizing {
     /// Slots of the PC heap.
     pub slots: u32,
-    /// Slots kept for scratch, after the mirrored ones.
+    /// Slots kept for scratch, from `ring` on.
     pub scratch: u32,
     /// The title's slots mirrored one for one.
     pub mirrored: u32,
     /// Whether the title's heap was cut to fit.
     pub cut: bool,
+    /// The first scratch slot: on a capped card always the one past the
+    /// title slots translated programs are told of, so no title slot below
+    /// it is ever scratch, elsewhere the one past the mirrored slots.
+    pub ring: u32,
+}
+
+impl Sizing {
+    /// The layout with its last scratch slot, on a capped card the one
+    /// below the null slot, kept for the raw view the programs' reports
+    /// land in.
+    #[must_use]
+    pub const fn keeping_report(self) -> Self {
+        Self {
+            scratch: self.scratch.saturating_sub(1),
+            ..self
+        }
+    }
 }
 
 /// The layout of a PC view heap for a title heap of `count` slots, with
 /// the null slot at `null` (none without a card), twins or not, and
 /// `asked` scratch slots if `RAVANA_DYNAMIC_SLOTS` gives some: a capped
 /// card keeps 262,144 scratch slots unless asked, between 262,144 and half
-/// its views, and mirrors what is left below its null slot; an uncapped
-/// one keeps what the title leaves up to 2^20, at least 262,144; twins
-/// make the heap 2^22 slots.
+/// its views, just below its null slot, and mirrors what is left of the
+/// title's below them, the slots between a smaller title heap and them
+/// null; an uncapped one keeps what the title leaves up to 2^20, at least
+/// 262,144, right past the mirrored slots; twins make the heap 2^22 slots.
 pub fn view_sizing(count: u32, null: Option<u32>, twins: bool, asked: Option<u32>) -> Sizing {
     let Some(null) = null else {
         let scratch = asked.unwrap_or(UNCAPPED_SCRATCH).max(LEAST_SCRATCH);
@@ -131,26 +146,33 @@ pub fn view_sizing(count: u32, null: Option<u32>, twins: bool, asked: Option<u32
             scratch,
             mirrored: count,
             cut: false,
+            ring: count,
         };
     };
-    let scratch = if null < UNCAPPED {
-        let most = (null / 2).max(LEAST_SCRATCH);
-        (asked.unwrap_or(CAPPED_SCRATCH).clamp(LEAST_SCRATCH, most) & !1).min(null)
+    let capped = null < UNCAPPED;
+    let scratch = if capped {
+        ravana_programs::emit::binding::capped_scratch(null, asked)
     } else {
         null.saturating_sub(count)
             .min(asked.unwrap_or(UNCAPPED_SCRATCH))
             .max(LEAST_SCRATCH)
     };
     let fits = count.saturating_add(scratch) <= null;
+    let mirrored = if fits {
+        count
+    } else {
+        null.saturating_sub(scratch)
+    };
     Sizing {
         slots: if twins { 2 * TWIN_BASE } else { null + 1 },
         scratch,
-        mirrored: if fits {
-            count
-        } else {
-            null.saturating_sub(scratch)
-        },
+        mirrored,
         cut: !fits,
+        ring: if capped {
+            null.saturating_sub(scratch)
+        } else {
+            mirrored
+        },
     }
 }
 
@@ -292,7 +314,7 @@ impl PcHeap {
     }
 
     /// Takes `count` scratch slots in a row, spec 05 3.25.1 and 3.25.4: the
-    /// first of them as a slot of the heap, after the mirrored ones; where
+    /// first of them as a slot of the heap, from its first scratch slot; where
     /// no such run is free while lists on the card hold enough slots, they
     /// are waited for as the card runs those lists, for as long as
     /// `RAVANA_SCRATCH_WAIT` lets, never on the threads that give them
@@ -315,7 +337,7 @@ impl PcHeap {
                 tracing::warn!(target: "d3d12", count, refused, in_use, on_the_card, slots = self.sizing.scratch, "no free scratch descriptor slots: a table is not made");
             }
         }
-        taken.map(|first| self.sizing.mirrored + first)
+        taken.map(|first| self.sizing.ring + first)
     }
 
     /// Takes `count` scratch slots in a row as [`PcHeap::take`] does,
@@ -323,7 +345,7 @@ impl PcHeap {
     pub fn take_quietly(&self, count: u32) -> Option<u32> {
         self.scratch
             .take(count)
-            .map(|first| self.sizing.mirrored + first)
+            .map(|first| self.sizing.ring + first)
     }
 
     /// Counts `count` scratch slots a list took as held by it on the card,
@@ -490,7 +512,7 @@ impl PcHeap {
     /// made and may hold anything, held by a list sent to the card when
     /// `flew`.
     pub fn give_back_taken(&self, first: u32, (used, count): (u32, u32), flew: bool) {
-        let Some(within) = first.checked_sub(self.sizing.mirrored) else {
+        let Some(within) = first.checked_sub(self.sizing.ring) else {
             return;
         };
         for slot in first..first.saturating_add(used.min(count)) {
@@ -507,21 +529,48 @@ fn dynamic_slots() -> Option<u32> {
         .and_then(|value| u32::try_from(value).ok())
 }
 
+/// The slots a PC view heap on a card of view limit `limit` shows of a
+/// title heap too large to show whole beside its scratch, as
+/// [`view_sizing`] lays one out and translated programs are told: a title
+/// slot at or past it reads the null slot.
+pub fn title_slots(limit: crate::views::ViewLimit) -> u32 {
+    ravana_programs::emit::binding::title_slots(limit.null_slot(), dynamic_slots())
+}
+
+/// The first title slot whose reads translated programs report on a card
+/// of view limit `limit`, with `RAVANA_PAST_READS=1`: the reads of title
+/// slots a heap keeping the spec's scratch would not show, the slots past
+/// those kept among them; 0 for none, the switch off or the card uncapped.
+pub fn report_from(limit: crate::views::ViewLimit) -> u32 {
+    if !crate::draw::past_title::reads_reported() {
+        return 0;
+    }
+    ravana_programs::emit::binding::report_from(limit.null_slot(), dynamic_slots())
+}
+
 /// The PC heap of a title heap of `kind` (views or samplers) and `count`
 /// slots on `host`, every slot null, spec 05 3.11.2 and 3.11.3; none,
 /// warned of, when the host refuses it. A title view heap larger than the
-/// card mirrors is cut, warned of.
+/// card mirrors is cut, warned of. Where programs report their reads, the
+/// view heap's last scratch slot holds the view the reports land in.
 pub fn make_heap(host: &Host, kind: u32, count: u32) -> Option<PcHeap> {
     let views = kind == VIEWS;
     let limit = host.views();
+    let reported = views && report_from(limit) != 0;
     let sizing = if views {
-        view_sizing(count, Some(limit.null_slot()), limit.twins, dynamic_slots())
+        let laid = view_sizing(count, Some(limit.null_slot()), limit.twins, dynamic_slots());
+        if reported {
+            laid.keeping_report()
+        } else {
+            laid
+        }
     } else {
         Sizing {
             slots: count.max(1),
             scratch: 0,
             mirrored: count,
             cut: false,
+            ring: count,
         }
     };
     if sizing.cut {
@@ -553,6 +602,16 @@ pub fn make_heap(host: &Host, kind: u32, count: u32) -> Option<PcHeap> {
     let gpu_start = unsafe { heap.GetGPUDescriptorHandleForHeapStart() }.ptr;
     let twins = if views { limit.twin_base() } else { 0 };
     fill_nulls(device, host_kind, cpu_start, increment, sizing.slots, twins)?;
+    if reported {
+        let at = ravana_programs::emit::binding::report_slot(limit.null_slot());
+        let offset = usize::try_from(u64::from(at) * u64::from(increment)).unwrap_or(0);
+        crate::draw::past_title::report_view(
+            host,
+            D3D12_CPU_DESCRIPTOR_HANDLE {
+                ptr: cpu_start + offset,
+            },
+        );
+    }
     HEAP_BYTES.fetch_add(heap_size(sizing.slots, increment), Ordering::Relaxed);
     let built = (0..sizing.mirrored).map(|_| AtomicU64::new(0)).collect();
     Some(PcHeap {

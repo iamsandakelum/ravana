@@ -569,3 +569,13 @@ fn windows_on_pages() {
     free(&a);
     free(&b);
 }
+
+/// The game reads the process's private commit as its use, unless asked
+/// to read its own committed memory, which it reads once a walk has found
+/// any.
+#[test]
+fn the_titles_use_is_its_own_where_asked() {
+    assert_eq!(budget::used_as_read(21 << 30, 9 << 30, false), 21 << 30);
+    assert_eq!(budget::used_as_read(21 << 30, 9 << 30, true), 9 << 30);
+    assert_eq!(budget::used_as_read(21 << 30, 0, true), 21 << 30);
+}

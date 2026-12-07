@@ -9,7 +9,7 @@ use ravana_programs::emit::binding::{UserWord, WordKind};
 use ravana_programs::emit::program::Finished;
 use ravana_programs::emit::translate::HostProgram;
 use ravana_programs::lower::options::HostFacts;
-use ravana_programs::replace::{NULL_SLOT, Replacement, read};
+use ravana_programs::replace::{NULL_SLOT, Replacement, TITLE_SLOTS, read};
 
 use super::{Found, chosen, fitted};
 
@@ -101,6 +101,7 @@ fn translation() -> HostProgram {
 fn replacements_are_chosen_by_switch_and_heap() {
     let capped = HostFacts {
         null_slot: NULL_SLOT,
+        title_slots: TITLE_SLOTS,
         ..HostFacts::default()
     };
     let larger = HostFacts {

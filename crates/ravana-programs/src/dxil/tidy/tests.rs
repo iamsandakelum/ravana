@@ -151,7 +151,7 @@ fn drops_unused_wave_operations() {
     let left = instructions(&module, block);
     assert!(!left.contains(&unused) && !left.contains(&value));
     assert_eq!(left.len(), 1);
-    assert_eq!(module.written_names(), ["lds", "main", "dx.op.barrier"]);
+    assert_eq!(module.written_names(), ["main", "dx.op.barrier"]);
 }
 
 /// Fold and dead: identities give their operand, integer constants fold

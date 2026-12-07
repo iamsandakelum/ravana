@@ -68,6 +68,7 @@ fn last(bounded: bool) -> LowerModes {
 fn lowered_in(native: &native::Program, modes: LowerModes) -> Lowered {
     let prepared = prepare(native).unwrap();
     lower(&LowerInput {
+        program: 0,
         native,
         prepared: &prepared,
         signatures: &ConsoleSignatures::default(),

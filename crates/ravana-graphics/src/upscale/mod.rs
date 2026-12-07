@@ -15,7 +15,11 @@
 //! by AMD's FSR upscaler, [`fsr`]. With `frame_generation` set to FSR's,
 //! AMD's libraries are loaded beside DLSS's too, and AMD's frame generation
 //! runs on its own swap chain from the inputs of either's upscalings,
-//! [`fsr_frames`].
+//! [`fsr_frames`]. With the game's own upscaler asked on a Series S, whose
+//! game takes its FidelityFX path, AMD's FSR answers those dispatches in
+//! place of the console's network where AMD's files are here, else DLSS
+//! where its files are and the card runs it, both at the console's own
+//! sizes; `RAVANA_CONSOLE_FSR4=1` keeps the network.
 
 pub mod generation;
 
@@ -40,7 +44,9 @@ mod tests;
 use std::path::Path;
 use std::sync::OnceLock;
 
-use ravana_core::graphics::{FrameGeneration, FrameKind, Upscaling};
+use ravana_core::Console;
+use ravana_core::graphics::{DlssMode, FrameGeneration, FrameKind, FsrMode, Upscaling};
+use ravana_core::switches::{Flag, Rule};
 use windows::Win32::Graphics::Direct3D12::{ID3D12CommandQueue, ID3D12Device};
 use windows::Win32::Graphics::Dxgi::IDXGISwapChain3;
 use windows::core::Interface;
@@ -69,23 +75,33 @@ static STARTED: OnceLock<Result<(), &'static str>> = OnceLock::new();
 /// to: nothing in the way, or the reason.
 static GENERATING: OnceLock<Result<(), &'static str>> = OnceLock::new();
 
+/// Keeps the console's own FidelityFX upscaling on a Series S, its network
+/// run on the card, where AMD FSR or DLSS would answer it.
+static CONSOLE_NETWORK: Flag = Flag::new("RAVANA_CONSOLE_FSR4", Rule::OnlyIfOne);
+
+/// What answers the game's own upscaling in place of the console's
+/// network, once started.
+static ANSWERED: OnceLock<Upscaling> = OnceLock::new();
+
 /// Starts DLSS when `asked` names one of its modes, from the files under
 /// Ravana's `home` (or `RAVANA_STREAMLINE_DIR`), with its frame generation
 /// when `frames` names one of DLSS's, or AMD's FidelityFX when `asked`
 /// names an FSR mode; AMD's FidelityFX beside DLSS too when `frames` names
-/// FSR's; once, before the host device is made. What they came to is what
-/// [`started`] and [`generating`] answer.
+/// FSR's; with the game's own asked, the upscaler that answers it on a
+/// Series S, [`answered`]; once, before the host device is made. What they
+/// came to is what [`started`] and [`generating`] answer.
 pub fn start(home: &Path, asked: Upscaling, frames: FrameGeneration) {
     let wanted = frames.kind();
-    let outcome = match asked {
-        Upscaling::Dlss(_) => {
-            library::start(&library::folder(home), wanted == Some(FrameKind::Dlss))
-        }
-        Upscaling::Fsr(_) => ffx::start(&ffx::folder(home)),
-        Upscaling::Game => Err(NOT_ASKED),
+    let (runs, outcome) = match asked {
+        Upscaling::Dlss(_) => (
+            asked,
+            library::start(&library::folder(home), wanted == Some(FrameKind::Dlss)),
+        ),
+        Upscaling::Fsr(_) => (asked, ffx::start(&ffx::folder(home))),
+        Upscaling::Game => game_answered(home, wanted),
     };
     let _ = STARTED.set(outcome);
-    let generation = match (wanted, asked, outcome) {
+    let generation = match (wanted, runs, outcome) {
         (None, _, _) => Err(NOT_ASKED_FRAMES),
         (Some(FrameKind::Dlss), Upscaling::Game | Upscaling::Fsr(_), _) => Err(NEEDS_DLSS),
         (Some(FrameKind::Fsr), Upscaling::Game, _) => Err(NEEDS_UPSCALER),
@@ -96,6 +112,61 @@ pub fn start(home: &Path, asked: Upscaling, frames: FrameGeneration) {
         (Some(FrameKind::Fsr), Upscaling::Dlss(_), Ok(())) => ffx::start(&ffx::folder(home)),
     };
     let _ = GENERATING.set(generation);
+}
+
+/// The game's own upscaling asked: what answers it on this console, from
+/// the files under `home`, DLSS with its frame generation when `wanted`
+/// names it, and how its start went; the game's own with [`NOT_ASKED`]
+/// where nothing does.
+fn game_answered(home: &Path, wanted: Option<FrameKind>) -> (Upscaling, Result<(), &'static str>) {
+    let amd = ffx::folder(home);
+    let nvidia = library::folder(home);
+    let answer = answer(
+        crate::console(),
+        CONSOLE_NETWORK.on(),
+        || ffx::fetched(&amd) && ffx::start(&amd).is_ok(),
+        || {
+            library::fetched(&nvidia)
+                && library::start(&nvidia, wanted == Some(FrameKind::Dlss)).is_ok()
+        },
+    );
+    match answer {
+        Some(upscaling) => {
+            let _ = ANSWERED.set(upscaling);
+            (upscaling, Ok(()))
+        }
+        None => (Upscaling::Game, Err(NOT_ASKED)),
+    }
+}
+
+/// What answers the game's own upscaling on `console` in place of the
+/// console's network: on a Series S, whose game takes its FidelityFX path
+/// at its own sizes, a render of two thirds of its output each way at
+/// most, AMD FSR where its start, `fsr`, goes through, else DLSS where its
+/// start, `dlss`, does, each in its mode for that share; none where `keep`
+/// holds the console's network, where neither starts, and on a Series X,
+/// whose game draws through its own upscaler there. Nothing is started
+/// that is not needed.
+fn answer(
+    console: Console,
+    keep: bool,
+    fsr: impl FnOnce() -> bool,
+    dlss: impl FnOnce() -> bool,
+) -> Option<Upscaling> {
+    if console != Console::SeriesS || keep {
+        return None;
+    }
+    if fsr() {
+        return Some(Upscaling::Fsr(FsrMode::Quality));
+    }
+    dlss().then_some(Upscaling::Dlss(DlssMode::Quality))
+}
+
+/// What answers the game's own upscaling in place of the console's
+/// network, AMD FSR or DLSS at the console's own sizes; none where the
+/// game's own runs as it is or another was asked.
+pub fn answered() -> Option<Upscaling> {
+    ANSWERED.get().copied()
 }
 
 /// Whether the frame generation asked for, DLSS's or FSR's, started, or

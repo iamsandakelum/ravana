@@ -2,9 +2,12 @@
 //! end takes is translated for this machine's card, every PC program made
 //! goes through the validator, and its size is counted by stage; the
 //! programs the ladder gives on a rung past the plain emission are counted
-//! by rung, and noted for the exact forms work when it is asked for. The
-//! reference's shader cache, when its folder is named, gives the sizes of
-//! the programs it holds, by stage.
+//! by rung, and noted for the exact forms work when it is asked for. A
+//! pixel program that patches its exports and translates is translated
+//! again with every target taking 16-bit floats, as targets of 16 bits a
+//! channel or fewer take them, and that form validated and counted apart.
+//! The reference's shader cache, when its folder is named, gives the sizes
+//! of the programs it holds, by stage.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -21,7 +24,7 @@ use ravana_programs::emit::translate::{Options, TranslateError, translate_ranked
 use ravana_programs::lower::options::float_forms::{LEGACY, MAX_MIN, MED3, ZERO_SIGN};
 use ravana_programs::lower::options::{HostFacts, LowerModes};
 use ravana_programs::lower::{LowerInput, lower_program};
-use ravana_programs::native;
+use ravana_programs::native::{self, ColourExport, ColourExports, StageIo};
 use ravana_programs::prepare::prepare;
 
 /// The float forms an NVIDIA card's operations stand for.
@@ -29,6 +32,28 @@ const NVIDIA: u32 = MAX_MIN | LEGACY | MED3 | ZERO_SIGN;
 
 /// The most lanes an NVIDIA card's waves have.
 const NVIDIA_WAVE: u32 = 32;
+
+/// The null slot of a view heap on a card that caps its heaps at a million
+/// views, as NVIDIA's do.
+const CAPPED_NULL: u32 = 999_999;
+
+/// Whether translations are told the view heap a capped card's game run
+/// has, its null slot and the title slots it keeps, as `--capped` asks,
+/// rather than none.
+static CAPPED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether translations on that heap also report the views they pick past
+/// the title slots a smaller mirror would show, as `--reports` asks, as a
+/// game run's do with `RAVANA_PAST_READS=1`.
+static REPORTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Has every later translation told the view heap of a capped card, as
+/// the game's own on this machine are, reporting the views it picks past
+/// the title slots a smaller mirror would show where `reports`.
+pub(crate) fn tell_capped(reports: bool) {
+    CAPPED.store(true, std::sync::atomic::Ordering::Relaxed);
+    REPORTED.store(reports, std::sync::atomic::Ordering::Relaxed);
+}
 
 /// How many of the validator's refusals the report keeps.
 const KEPT: usize = 6;
@@ -76,6 +101,12 @@ pub(crate) struct Lowered {
     /// Named programs given the light-writer patch, the tile-append and
     /// the local-to-plain rewrites, and of them those that lower patched.
     water: [u64; 4],
+    /// Pixel programs translated again with every target taking 16-bit
+    /// floats: lowered, refused or not prepared, validator passes and
+    /// fails.
+    halves: [u64; 4],
+    /// Those refused or not prepared, by why.
+    halves_refused: BTreeMap<String, u64>,
     /// What the exact forms work follows, when asked for.
     pub(crate) exact: Found,
 }
@@ -105,6 +136,12 @@ impl Lowered {
         self.capped += other.capped;
         for (sum, count) in self.water.iter_mut().zip(other.water) {
             *sum += count;
+        }
+        for (sum, count) in self.halves.iter_mut().zip(other.halves) {
+            *sum += count;
+        }
+        for (why, count) in other.halves_refused {
+            *self.halves_refused.entry(why).or_default() += count;
         }
         self.messages.extend(other.messages);
         self.messages.truncate(KEPT);
@@ -172,6 +209,38 @@ impl Lowered {
             self.exact
                 .note((data, name), program, (&translated, rung), capped, wanted);
         }
+        if matches!(&program.io, StageIo::Pixel { patches, .. } if !patches.is_empty()) {
+            self.lower_halves(data, &options);
+        }
+    }
+
+    /// Translates the container `data` again with `options` and every
+    /// target taking 16-bit floats, validates what it makes and counts it.
+    fn lower_halves(&mut self, data: &[u8], options: &Options) {
+        let mut halves = *options;
+        halves.switches.colour_exports = ColourExports([ColourExport::Float16; 8]);
+        let [lowered, refused, valid, invalid] = &mut self.halves;
+        match std::panic::catch_unwind(|| translate_ranked(data, &halves)) {
+            Ok((Ok(translated), _)) => {
+                *lowered += 1;
+                match sign_dxil(&translated.finished.container) {
+                    Some(Ok(_)) => *valid += 1,
+                    Some(Err(_)) => *invalid += 1,
+                    None => {}
+                }
+            }
+            Ok((Err(error), _)) => {
+                *refused += 1;
+                *self.halves_refused.entry(error.to_string()).or_default() += 1;
+            }
+            Err(_) => {
+                *refused += 1;
+                *self
+                    .halves_refused
+                    .entry(String::from("a panic"))
+                    .or_default() += 1;
+            }
+        }
     }
 }
 
@@ -193,6 +262,7 @@ fn count_water(lowered: &mut Lowered, data: &[u8], program: &native::Program, op
     };
     let lowers = prepare(&made).is_ok_and(|prepared| {
         lower_program(&LowerInput {
+            program: 0,
             native: &made,
             prepared: &prepared,
             signatures: &ConsoleSignatures::default(),
@@ -213,15 +283,31 @@ fn count_water(lowered: &mut Lowered, data: &[u8], program: &native::Program, op
 }
 
 /// What the translation is told of this machine's card, an NVIDIA one:
-/// its float forms and waves of 32 lanes, and the lowering's and the
-/// ladder's switches as the environment sets them, so a corpus can be
-/// taken in another order, with other forms or with a lowering switch on.
+/// its float forms and waves of 32 lanes, with `--capped` its view heap's
+/// null slot and the title slots it keeps as a game run's are, with
+/// `--reports` besides the first title slot whose reads are reported, and
+/// the lowering's and the ladder's switches as the environment sets them,
+/// so a corpus can be taken in another order, with other forms or with a
+/// lowering switch on.
 pub(crate) fn card_options() -> Options {
     let read = |name: &str| std::env::var(name).ok();
+    let capped = CAPPED.load(std::sync::atomic::Ordering::Relaxed);
+    let reported = capped && REPORTED.load(std::sync::atomic::Ordering::Relaxed);
     Options {
         host: HostFacts {
             float_forms: NVIDIA,
             widest_wave: NVIDIA_WAVE,
+            null_slot: if capped { CAPPED_NULL } else { 0 },
+            title_slots: if capped {
+                ravana_programs::emit::binding::title_slots(CAPPED_NULL, None)
+            } else {
+                0
+            },
+            report_from: if reported {
+                ravana_programs::emit::binding::report_from(CAPPED_NULL, None)
+            } else {
+                0
+            },
             ..HostFacts::default()
         },
         switches: lower_switches(read),
@@ -306,11 +392,27 @@ pub(crate) fn report(out: &mut String, lowered: &Lowered, reference: Option<&Pat
         "lowering {made} programs for the card's float forms, {refused} refused, {unprepared} not prepared, {} panics; validator {} pass, {} fail, {} unchecked, {} past the mesh output cap the drivers take",
         lowered.panics, lowered.valid, lowered.invalid, lowered.unchecked, lowered.capped
     );
+    let host = card_options().host;
+    if host.null_slot != 0 {
+        let _ = writeln!(
+            out,
+            "  told a capped card's view heap: null slot {}, title slots {}, reads reported from {}",
+            host.null_slot, host.title_slots, host.report_from
+        );
+    }
     let [light_writers, tile_append, local_plain, lowering] = lowered.water;
     let _ = writeln!(
         out,
         "  water patches for the card: light writers on {light_writers} programs, tile append on {tile_append}, local to plain on {local_plain}; {lowering} of the patched programs lower"
     );
+    let [halves, halves_refused, halves_valid, halves_invalid] = lowered.halves;
+    let _ = writeln!(
+        out,
+        "  pixel programs exporting 16-bit floats to every target: {halves} lowered, {halves_refused} refused; validator {halves_valid} pass, {halves_invalid} fail"
+    );
+    for (why, count) in &lowered.halves_refused {
+        let _ = writeln!(out, "  16-bit floats refused: {why} {count}");
+    }
     let mut reasons: Vec<(&&str, &u64)> = lowered.refused.iter().collect();
     reasons.sort_by(|a, b| b.1.cmp(a.1).then(a.0.cmp(b.0)));
     for (reason, count) in reasons.iter().take(LISTED) {

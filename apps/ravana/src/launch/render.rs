@@ -2135,15 +2135,15 @@ mod tests {
     /// colour.
     const DESIGNED_WIDE: &str = "\
 ╭───────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
-│ RAVANA 0.1.0-beta2 · ready to play                                                        1.0.2.1 · Xbox Series X │
+│ RAVANA 0.2.0-beta1 · ready to play                                                        1.0.2.1 · Xbox Series X │
 ├───────────────────────────────────────────────────────────────────────────────────────────────────────────────────┤
 │ graphics  NVIDIA GeForce RTX 5070 Laptop GPU         display   2560x1600 · 240 Hz                                 │
 │           8 GB · driver 591.44                       saves     4 saves · last written yesterday 23:12             │
 │ game      D:\\Games\\MyDump                            backups   6 backups · last made today 13:50                  │
 │ settings  %LOCALAPPDATA%\\Ravana\\ravana.toml          logs      last start today 14:02 · 2 warnings                │
 ├────────────────────────────────────────────────────┬──────────────────────────────────────────────────────────────┤
-│   preset              balanced · DLSS Balanced     │ upscaling                                    auto by default │
-│ » upscaling         < auto > · DLSS Balanced       │ ● auto                       DLSS Balanced · 1472x832        │
+│   preset              performance                  │ upscaling                                    auto by default │
+│ » upscaling         < auto > · DLSS Performance    │ ● auto                       DLSS Performance · 1280x720     │
 │   DLSS model          auto · M                     │   the game's own             as the console                  │
 │   sharpening          auto · off · as the console  │   DLAA                       2560x1440 · every pixel         │
 │   frame generation    off                          │   DLSS Quality               1696x960 · 44% of the pixels    │
@@ -2170,11 +2170,11 @@ mod tests {
     /// colour.
     const DESIGNED_NARROW: &str = "\
 ╭─────────────────────────────────────────────────────────────────────────────────────────────╮
-│ RAVANA 0.1.0-beta2 · ready to play                                  1.0.2.1 · Xbox Series X │
+│ RAVANA 0.2.0-beta1 · ready to play                                  1.0.2.1 · Xbox Series X │
 │ graphics  NVIDIA GeForce RTX 5070 Laptop GPU         display   2560x1600 · 240 Hz           │
 ├────────────────────────────────────────────────────┬────────────────────────────────────────┤
-│   preset              balanced · DLSS Balanced     │ upscaling              auto by default │
-│ » upscaling         < auto > · DLSS Balanced       │ ● auto                                 │
+│   preset              performance                  │ upscaling              auto by default │
+│ » upscaling         < auto > · DLSS Performance    │ ● auto                                 │
 │   DLSS model          auto · M                     │   the game's own                       │
 │   sharpening          auto · off · as the console  │   DLAA                       2560x1440 │
 │   frame generation    off                          │   DLSS Quality               1696x960  │
@@ -2580,7 +2580,7 @@ mod tests {
         settings.row = row_of(choices::Setting::Preset);
         assert_eq!(
             band_of(&render(&settings, 118, 33, &PLAIN)),
-            [choices::Setting::Preset.about(), "Balanced by default."]
+            [choices::Setting::Preset.about(), "Performance by default."]
         );
         settings.row = row_of(choices::Setting::Output);
         assert_eq!(
@@ -2889,7 +2889,7 @@ mod tests {
     /// rows, as drawn without colour.
     const SAVES: &str = "\
 ╭───────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
-│ RAVANA 0.1.0-beta2 · saves                                                                1.0.2.1 · Xbox Series X │
+│ RAVANA 0.2.0-beta1 · saves                                                                1.0.2.1 · Xbox Series X │
 ├───────────────────────────────────────────────────────────────────────────────────────────────────────────────────┤
 │ saves     %LOCALAPPDATA%\\Ravana\\data\\7952987A\\saves                                                               │
 │ storage   %LOCALAPPDATA%\\Ravana\\data\\7952987A\\storage                                                             │
@@ -2916,7 +2916,7 @@ mod tests {
     /// as drawn without colour.
     const LOGS: &str = "\
 ╭───────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
-│ RAVANA 0.1.0-beta2 · logs                                                                 1.0.2.1 · Xbox Series X │
+│ RAVANA 0.2.0-beta1 · logs                                                                 1.0.2.1 · Xbox Series X │
 ├───────────────────────────────────────────────────────────────────────────────────────────────────────────────────┤
 │ logs      %LOCALAPPDATA%\\Ravana\\logs                                                                              │
 ├────────────────────────────────────────────────────┬──────────────────────────────────────────────────────────────┤
@@ -2938,7 +2938,7 @@ mod tests {
     /// as drawn without colour.
     const FETCHING: &str = "\
 ╭───────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
-│ RAVANA 0.1.0-beta2 · ready to play                                                        1.0.2.1 · Xbox Series X │
+│ RAVANA 0.2.0-beta1 · ready to play                                                        1.0.2.1 · Xbox Series X │
 ├───────────────────────────────────────────────────────────────────────────────────────────────────────────────────┤
 │ graphics  NVIDIA GeForce RTX 5070 Laptop GPU         display   2560x1600 · 240 Hz                                 │
 │           8 GB · driver 591.44                       saves     4 saves · last written yesterday 23:12             │
@@ -2954,7 +2954,7 @@ mod tests {
 │   console             Xbox Series X                │ then Enter starts the game                                   │
 │   pipelines           built before play            │ · the 4 saves are backed up first                            │
 ├────────────────────────────────────────────────────┤ · the pipelines are built before play                        │
-│   get BCPack          ready · tables checked       │ · DLSS rebuilds 1472x832 to 2560x1440 with model M           │
+│   get BCPack          ready · tables checked       │ · DLSS rebuilds 1280x720 to 2560x1440 with model M           │
 │   get DLSS            ready · Streamline v2.14.16  │ · DLSS's picture is not sharpened                            │
 │ » get FSR             not here · about 83 MB       │ · fullscreen on the 2560x1600 display                        │
 │   get D3D12           not here · about 3 MB        │ · 30 frames a second, each shown 8 times                     │
@@ -2973,7 +2973,7 @@ mod tests {
     /// and gamma set, 118 columns by 32 rows, as drawn without colour.
     const GAME_WIDE: &str = "\
 ╭───────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
-│ RAVANA 0.1.0-beta2 · game settings                                                        1.0.2.1 · Xbox Series X │
+│ RAVANA 0.2.0-beta1 · game settings                                                        1.0.2.1 · Xbox Series X │
 ├───────────────────────────────────────────────────────────────────────────────────────────────────────────────────┤
 │ settings  76 of the game's own · 2 set here                    Series X  76 values known                          │
 ├──────────────────────────────────────────────────────────────┬────────────────────────────────────────────────────┤
@@ -2986,7 +2986,7 @@ mod tests {
 │   Grass shadows                           medium · console   │ · the game is handed 2 of its settings as set here │
 │   Long shadows                            off · console      │ · the 4 saves are backed up first                  │
 │   Particle shadows                        on · console       │ · the pipelines are built before play              │
-│   Soft shadows                            high · console     │ · DLSS rebuilds 1472x832 to 2560x1440 with model M │
+│   Soft shadows                            high · console     │ · DLSS rebuilds 1280x720 to 2560x1440 with model M │
 │   Height-map shadows                      0 · console        │ · DLSS's picture is not sharpened                  │
 │ Lighting                                                     │ · fullscreen on the 2560x1600 display              │
 │   Gamma                                   17                 │ · 30 frames a second, each shown 8 times           │
@@ -3008,7 +3008,7 @@ mod tests {
     /// rows.
     const GAME_NARROW: &str = "\
 ╭─────────────────────────────────────────────────────────────────────────────────────────────╮
-│ RAVANA 0.1.0-beta2 · game settings                                  1.0.2.1 · Xbox Series X │
+│ RAVANA 0.2.0-beta1 · game settings                                  1.0.2.1 · Xbox Series X │
 ├─────────────────────────────────────────────────────────────────────────────────────────────┤
 │ settings  76 of the game's own · 2 set here            Series X  76 values known            │
 ├──────────────────────────────────────────────────────┬──────────────────────────────────────┤

@@ -10,7 +10,9 @@
 //! each bottom level named by its title address given as the host
 //! structure built there, or with no structure and a mask of 0 where none
 //! was (`instances`). Bottom levels are recorded before top
-//! levels, a wait for every unordered access before and after each. An
+//! levels, a wait for every unordered access before and after each, as
+//! many a frame as the frame's budget gives the card, the rest waiting for
+//! a later frame (`budget`). An
 //! update of a structure built for updates and of its shape (as many
 //! instances, or geometries of the same flags, formats, counts and
 //! transforms) updates it, in place when the title updates in place; any
@@ -49,6 +51,7 @@
 //! first said. Geometries of boxes are not built: their structure is not,
 //! counted.
 
+mod budget;
 mod decode;
 mod instances;
 mod nameless;
@@ -466,6 +469,7 @@ pub fn given_back(memory: u64) {
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .remove(&memory);
+    budget::forget(memory, memory.saturating_add(block.unwrap_or(1)));
     let mut book = BOOK.lock().unwrap_or_else(PoisonError::into_inner);
     let ended: Vec<u64> = match block {
         Some(size) => book
@@ -489,8 +493,11 @@ pub fn given_back(memory: u64) {
 }
 
 /// Records `jobs` at this place of the title's `list`, rehydrates when
-/// `rehydrate`; nothing without host structures, and nothing but a count
-/// on a list that is not Ravana's or has no PC list.
+/// `rehydrate`, as the frame's budget gives them (`budget`): the bottom
+/// levels earlier calls left waiting that now fit first, then this call's
+/// that fit, the rest waiting for a later frame; nothing without host
+/// structures, and nothing but a count on a list that is not Ravana's or
+/// has no PC list.
 pub fn build(list: usize, jobs: Vec<Job>, rehydrate: bool) {
     if jobs.is_empty() || !on() {
         return;
@@ -499,7 +506,18 @@ pub fn build(list: usize, jobs: Vec<Job>, rehydrate: bool) {
         crate::output::meter::add_speaker(speak);
     }
     at_place(list, move |host, current| {
-        record_jobs(host, current, &jobs, rehydrate);
+        let (earlier, now) = budget::split(jobs, rehydrate);
+        let (rehydrates, builds): (Vec<_>, Vec<_>) =
+            earlier.into_iter().partition(|(_, rehydrated)| *rehydrated);
+        for (waited, rehydrated) in [(builds, false), (rehydrates, true)] {
+            let waited: Vec<Job> = waited.into_iter().map(|(job, _)| job).collect();
+            if !waited.is_empty() {
+                record_jobs(host, current, &waited, rehydrated);
+            }
+        }
+        if !now.is_empty() {
+            record_jobs(host, current, &now, rehydrate);
+        }
     });
 }
 
@@ -1727,8 +1745,12 @@ fn swap_compacted(at: u64, built: &Arc<Range>, compacted: Arc<Range>) -> bool {
 /// range of that size, which takes updates as its source did and is not
 /// compacted again; else a clone in a range of its size, which keeps where
 /// its source's compacted size is written. Either takes the source's
-/// level, flags, span and bottom levels.
+/// level, flags, span and bottom levels. A source still waiting for the
+/// frame's budget is built first, past it.
 fn record_copy(host: &Host, list: &mut HostList, (to, from): (u64, u64), compact: bool) {
+    if let Some((job, rehydrate)) = budget::take(from) {
+        record_jobs(host, list, std::slice::from_ref(&job), rehydrate);
+    }
     let Some(newest) = list.newest().cloned() else {
         return;
     };
@@ -1863,16 +1885,19 @@ pub fn overlapping<T>(
 /// updates and their instances; and what the builds were given, the
 /// geometries passing their count, those widened and the copies made.
 fn speak_levels_and_given(counts: &[u64; 22]) {
+    let (waiting, held) = budget::figures();
     if counts[LEVELS] > 0 {
         tracing::info!(
             target: "d3d12",
             levels = counts[LEVELS],
+            waiting,
+            held,
             tops_built = counts[TOP_BUILDS],
             tops_updated = counts[TOP_UPDATES],
             tops_alike = counts[TOP_ALIKE],
             tops_for_updates = counts[TOP_UPDATABLE],
             top_instances = counts[TOP_INSTANCES],
-            "host structures' levels recorded since the start, each with its waits, and their top levels: built whole, updated, built whole over one alike, built whole for updates, and their instances"
+            "host structures' levels recorded since the start, each with its waits, the bottom levels waiting for a later frame's budget now and held for one since the start, and the top levels: built whole, updated, built whole over one alike, built whole for updates, and their instances"
         );
     }
     let given = GIVEN.each_ref().map(|count| count.load(Ordering::Relaxed));

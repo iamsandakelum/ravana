@@ -18,8 +18,8 @@ use ravana_d3d::{BufferView, TexelFormat};
 
 use super::card::{
     DESCRIPTOR, Entry, HeapView, Held, LANES, LOADED, STORED, TABLE_SLOT, UAV_VIEW, gpus,
-    lane_program, lanes_ran_in_heap, lanes_ran_with_strides, lowered, table_program,
-    validated_with, viewing,
+    lane_program, lanes_ran_in_heap, lanes_ran_keeping, lanes_ran_with_strides, lowered,
+    table_program, validated_as, validated_with, viewing,
 };
 use super::options::{HostFacts, LowerSwitches};
 use super::reads::{IndexSource, PickedIndex, TableRead, ViewNeed, collected};
@@ -739,4 +739,252 @@ fn notes_where_a_picked_index_comes_from() {
             .collect::<Vec<_>>(),
         [(table, 0, Some(PickedIndex { source, shift: 5 }))]
     );
+}
+
+/// The view heap's null slot in the tests of title slots past those the
+/// host shows: the last of the test's heap.
+const PAST_NULL: u32 = 47;
+
+/// The title slots the host shows in those tests.
+const PAST_TITLE: u32 = 32;
+
+/// The host's facts in those tests: the null slot, and the title slots it
+/// shows where `shown`, else none told.
+fn past_facts(shown: bool) -> HostFacts {
+    HostFacts {
+        null_slot: PAST_NULL,
+        title_slots: if shown { PAST_TITLE } else { 0 },
+        ..HostFacts::default()
+    }
+}
+
+/// Spec 05 3.11.2 with a title heap larger than the card's: a descriptor
+/// picked from the heap at the slot root constant 1 names reads its own
+/// view below the title slots the host shows, and the null slot's at or
+/// past them, where the host keeps slots of its own, the stride following,
+/// as past the heap; told no title slots, the program reads the slot past
+/// them as it is.
+#[test]
+fn views_picked_past_the_title_slots_read_the_null_slot() {
+    let marked = |mark: u32| -> Vec<u32> { (0..256).map(|dword| mark | dword).collect() };
+    let [own, scratch, null] = [0xA000_0000, 0xB000_0000, 0xC000_0000].map(marked);
+    let views = [(5, &own), (40, &scratch), (PAST_NULL, &null)].map(|(slot, raw)| HeapView {
+        slot,
+        writable: false,
+        held: Held::Buffer(BufferView::Raw, raw),
+    });
+    let mut strides = vec![0; 64];
+    for slot in [5, 40, PAST_NULL] {
+        strides[usize::try_from(slot).unwrap()] = 16;
+    }
+    let body = [
+        vec![
+            sop1("s_mov_b32", ADDRESS, 6),
+            sop1("s_mov_b32", ADDRESS + 1, int(0)),
+        ],
+        smem_offset("s_load_dwordx4", LOADED_DESCRIPTORS, ADDRESS, 0, 1).to_vec(),
+        vec![vop1("v_mov_b32", INDEX, vgpr(LOADED + 1))],
+        indexed("buffer_load_dwordx4", STORED, INDEX, 0).to_vec(),
+    ]
+    .concat();
+    let words = lane_program(&body, &[STORED], None);
+    let native = table_program(&words, &[], true);
+    let lanes = lanes();
+    let cases = [
+        (
+            true,
+            vec![(5, &own), (PAST_TITLE, &null), (40, &null), (60, &null)],
+        ),
+        (false, vec![(5, &own), (40, &scratch)]),
+    ];
+    for (shown, reads) in cases {
+        let output = validated_with(&native, past_facts(shown), LowerSwitches::default());
+        for mut gpu in gpus() {
+            for &(slot, read) in &reads {
+                let ran = lanes_ran_with_strides(
+                    &mut gpu,
+                    &output,
+                    &[0, slot * 32],
+                    (&lanes, 1),
+                    (&views, &strides),
+                );
+                for (got, &[_, lane, _, _]) in ran.iter().zip(&lanes) {
+                    let first = usize::try_from(lane * 4).unwrap();
+                    assert_eq!(
+                        got.as_slice(),
+                        &read[first..first + 4],
+                        "slot {slot}, shown {shown}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Spec 05 3.11.2 for tables: a table starting among the title slots the
+/// host shows reads the null slot's view for an entry at or past them and
+/// its own below them; a table starting at or past them, as one made
+/// afresh in the host's own slots does, reads its own entries there; told
+/// no title slots, every entry is read as it is.
+#[test]
+fn tables_among_the_title_slots_read_the_null_slot_past_them() {
+    let elements = |shift: f32| -> Vec<u32> {
+        float_elements(32)
+            .into_iter()
+            .map(|bits| (f32::from_bits(bits) + shift).to_bits())
+            .collect()
+    };
+    let held = [100.0, 200.0, 300.0, 400.0, 500.0].map(elements);
+    let views: Vec<HeapView<'_>> = [31, 32, 40, 41, PAST_NULL]
+        .iter()
+        .zip(&held)
+        .map(|(&slot, dwords)| HeapView {
+            slot,
+            writable: false,
+            held: Held::Buffer(BufferView::Typed(TexelFormat::Rgba32Float), dwords),
+        })
+        .collect();
+    let entries = [(ResourceKind::Srv, 0, 0), (ResourceKind::Srv, 8, 0)];
+    let body = [
+        loaded(2),
+        vec![vop2("v_and_b32", INDEX, int(31), LOADED)],
+        indexed("buffer_load_format_xyzw", STORED, INDEX, 0).to_vec(),
+        indexed("buffer_load_format_xyzw", STORED + 4, INDEX, 1).to_vec(),
+    ]
+    .concat();
+    let words = lane_program(&body, &[STORED, STORED + 4], None);
+    let native = table_program(&words, &entries, false);
+    let lanes = lanes();
+    let [at_31, at_32, at_40, at_41, at_null] = &held;
+    let cases = [
+        (true, vec![(31, at_31, at_null), (40, at_40, at_41)]),
+        (false, vec![(31, at_31, at_32), (40, at_40, at_41)]),
+    ];
+    for (shown, tables) in cases {
+        let output = validated_with(&native, past_facts(shown), LowerSwitches::default());
+        for mut gpu in gpus() {
+            for &(start, first, second) in &tables {
+                let mut user_data = USER_DATA;
+                user_data[6] = start * 32;
+                let ran = lanes_ran_in_heap(&mut gpu, &output, &user_data, (&lanes, 2), &views);
+                for (got, &[index, _, _, _]) in ran.iter().zip(&lanes) {
+                    let element = usize::try_from(index & 31).unwrap() * 4;
+                    let mut wanted = first[element..element + 4].to_vec();
+                    wanted.extend_from_slice(&second[element..element + 4]);
+                    assert_eq!(
+                        got.as_slice(),
+                        wanted.as_slice(),
+                        "table at {start}, shown {shown}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// With the host taking reports from title slot 24 on, a program picking
+/// a view from the heap at or past it counts its lanes, by wave, at its
+/// key's place in the raw view below the null slot, those past the title
+/// slots kept apart, and leaves its key beside them, the rest of the view
+/// untouched; a view picked below it is not counted, and one between it
+/// and the title slots kept is read as it is.
+#[test]
+fn views_picked_past_the_first_reported_slot_are_counted() {
+    use crate::emit::binding::{REPORT_BYTES, REPORTS};
+    const KEY: u64 = 0x0123_4567_89AB_CDEF;
+    let marked = |mark: u32| -> Vec<u32> { (0..256).map(|dword| mark | dword).collect() };
+    let [own, between, scratch, null] =
+        [0xA000_0000, 0xD000_0000, 0xB000_0000, 0xC000_0000].map(marked);
+    let report = vec![0; usize::try_from(REPORTS * REPORT_BYTES / 4).unwrap()];
+    let place = usize::try_from(KEY % u64::from(REPORTS) * u64::from(REPORT_BYTES / 4)).unwrap();
+    let key = [KEY & u64::from(u32::MAX), KEY >> 32].map(|half| u32::try_from(half).unwrap());
+    let mut views: Vec<HeapView<'_>> = [
+        (5, &own),
+        (25, &between),
+        (40, &scratch),
+        (PAST_NULL, &null),
+    ]
+    .map(|(slot, raw)| HeapView {
+        slot,
+        writable: false,
+        held: Held::Buffer(BufferView::Raw, raw),
+    })
+    .to_vec();
+    views.push(HeapView {
+        slot: PAST_NULL - 1,
+        writable: true,
+        held: Held::Buffer(BufferView::Raw, &report),
+    });
+    let mut strides = vec![0; 64];
+    for slot in [5, 25, 40, PAST_NULL] {
+        strides[usize::try_from(slot).unwrap()] = 16;
+    }
+    let body = [
+        vec![
+            sop1("s_mov_b32", ADDRESS, 6),
+            sop1("s_mov_b32", ADDRESS + 1, int(0)),
+        ],
+        smem_offset("s_load_dwordx4", LOADED_DESCRIPTORS, ADDRESS, 0, 1).to_vec(),
+        vec![vop1("v_mov_b32", INDEX, vgpr(LOADED + 1))],
+        indexed("buffer_load_dwordx4", STORED, INDEX, 0).to_vec(),
+    ]
+    .concat();
+    let words = lane_program(&body, &[STORED], None);
+    let native = table_program(&words, &[], true);
+    let facts = HostFacts {
+        report_from: 24,
+        ..past_facts(true)
+    };
+    let output = validated_as(&native, (facts, LowerSwitches::default()), KEY);
+    let lanes = lanes();
+    let every = u32::try_from(lanes.len()).unwrap();
+    let cases = [
+        (5, &own, [0; 4]),
+        (25, &between, [every, 0, key[0], key[1]]),
+        (40, &null, [every, every, key[0], key[1]]),
+    ];
+    for mut gpu in gpus() {
+        for &(slot, read, wanted) in &cases {
+            let (ran, held) = lanes_ran_keeping(
+                &mut gpu,
+                &output,
+                &[0, slot * 32],
+                &lanes,
+                (&views, &strides),
+            );
+            for (got, &[_, lane, _, _]) in ran.iter().zip(&lanes) {
+                let first = usize::try_from(lane * 4).unwrap();
+                assert_eq!(got.as_slice(), &read[first..first + 4], "slot {slot}");
+            }
+            let reported = held.last().unwrap();
+            assert_eq!(&reported[place..place + 4], &wanted, "slot {slot}");
+            let untouched = reported[..place]
+                .iter()
+                .chain(&reported[place + 4..])
+                .all(|&dword| dword == 0);
+            assert!(untouched, "slot {slot}");
+        }
+    }
+}
+
+/// A program reports the views it picks only where writing a view of its
+/// own leaves when depth is tested as it was: any but a pixel program
+/// whose test is not given before it.
+#[test]
+fn reports_keep_to_programs_that_may_write_views() {
+    use crate::emit::program::{Program, Shape};
+    let shapes = [
+        (Shape::Vertex, true),
+        (
+            Shape::Compute {
+                threads: [64, 1, 1],
+            },
+            true,
+        ),
+        (Shape::Pixel { early_depth: true }, true),
+        (Shape::Pixel { early_depth: false }, false),
+    ];
+    for (shape, reports) in shapes {
+        assert_eq!(Program::new(shape, 0).reports_views(), reports, "{shape:?}");
+    }
 }

@@ -8,7 +8,7 @@
 use crate::dxil::Passes;
 use crate::dxil::container::Kind;
 use crate::emit::early_depth::early_depth_switch;
-use crate::lower::options::LowerSwitches;
+use crate::lower::options::{LowerSwitches, NodeTests};
 
 /// The float forms an NVIDIA host takes by default, and the bits that
 /// mean something there.
@@ -141,8 +141,12 @@ impl LoopLimit {
 /// 32 threads of waves of 32 lanes unless `RAVANA_WAVE_BASES` is `0`; group
 /// ids taken from folded dispatches unless `RAVANA_INDIRECT_FOLD` is `0`; LDS
 /// a group's first thread sets up stored by it wherever its lane is unless
-/// `RAVANA_LDS_FIRST_THREAD` is `0`. The loop limit keeps its default, as
-/// only a diagnostics build reads it.
+/// `RAVANA_LDS_FIRST_THREAD` is `0`; node tests read their nodes where
+/// `RAVANA_BVH_BUILDER` is `1`, as the title's structure builder then runs,
+/// or `RAVANA_NODES_MISS` is `0`, and miss otherwise; NaNs and infinities
+/// in float colours and image stores made 0 unless `RAVANA_NAN_SCRUB` is
+/// `0`. The loop limit keeps its default, as only a diagnostics build reads
+/// it.
 pub fn lower_switches(read: impl Fn(&str) -> Option<String>) -> LowerSwitches {
     let one = |name: &str| read(name).as_deref() == Some("1");
     let mut optimisation = Optimisation::parse(read("RAVANA_SHADER_OPT").as_deref());
@@ -169,6 +173,14 @@ pub fn lower_switches(read: impl Fn(&str) -> Option<String>) -> LowerSwitches {
         first_thread_setup: read("RAVANA_LDS_FIRST_THREAD").as_deref() != Some("0"),
         start_masks: read("RAVANA_START_MASKS").as_deref() != Some("0"),
         section_joins: read("RAVANA_SECTION_JOINS").as_deref() != Some("0"),
+        nan_scrub: read("RAVANA_NAN_SCRUB").as_deref() != Some("0"),
+        node_tests: if one("RAVANA_BVH_BUILDER")
+            || read("RAVANA_NODES_MISS").as_deref() == Some("0")
+        {
+            NodeTests::Read
+        } else {
+            NodeTests::Missed
+        },
         ..LowerSwitches::default()
     }
 }
@@ -520,7 +532,8 @@ mod tests {
     /// mesh records only at 1, the group sync as it reads, early depth,
     /// the atomics of loops, the first-lane reads of values alike in every
     /// lane, the claimed console thread numbers, folded dispatches and the
-    /// first thread's LDS set-up on but at 0; nothing set gives the
+    /// first thread's LDS set-up on but at 0; node tests missed unless the
+    /// structure builder runs or their switch is 0; nothing set gives the
     /// defaults.
     #[test]
     fn reads_the_lowering_switches() {
@@ -552,6 +565,13 @@ mod tests {
         let off = lower_switches(|_| Some(String::from("0")));
         assert!(!off.loop_atomics && !off.fold_groups && !off.first_thread_setup);
         assert!(!off.early_depth && !off.firstlane_alike && !off.wave_bases);
+        assert_eq!(off.node_tests, super::NodeTests::Read);
+        assert_eq!(other.node_tests, super::NodeTests::Missed);
+        assert_eq!(set.node_tests, super::NodeTests::Read);
+        let built =
+            lower_switches(|name| (name == "RAVANA_BVH_BUILDER").then(|| String::from("1")));
+        assert_eq!(built.node_tests, super::NodeTests::Read);
+        assert_eq!(none.node_tests, super::NodeTests::Missed);
         assert_eq!(off.group_sync, GroupSync::Fences);
     }
 

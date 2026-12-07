@@ -49,8 +49,9 @@ pub(super) fn second() -> Second {
 /// The list threads' second.
 pub(super) const fn lists() -> Lists {
     Lists {
-        applied: 70.2,
-        applying: 31.9,
+        applied: 561.6,
+        applying: 255.2,
+        threads: 8.0,
     }
 }
 

@@ -354,15 +354,27 @@ fn loads_nothing_when_off() {
     assert!(loaded.is_err());
 }
 
-/// NVIDIA's own library, from the folder `RAVANA_AFTERMATH_PATH` names,
-/// turns crash dumps on, and the card's device takes resource tracking and
-/// the shaders' debug information; a resource named after is told the
-/// tracking, and no fault is seen. It turns crash dumps on for the whole
-/// process, so it is run alone and by hand, on an NVIDIA card:
-/// `cargo test -p ravana-graphics takes_nvidias_library -- --ignored`.
+/// The whole path of [`library_child`], which [`takes_nvidias_library`]
+/// runs in a process of its own.
+const LIBRARY_CHILD: &str = "aftermath::tests::library_child";
+
+/// [`library_child`] in a process of its own, as NVIDIA's library turns
+/// crash dumps on for the whole process; run by hand, on an NVIDIA card:
+/// `cargo test -p ravana-graphics takes_nvidias_library -- --ignored`. It
+/// passes.
 #[test]
 #[ignore = "loads NVIDIA's library and turns its crash dumps on for the whole process"]
 fn takes_nvidias_library() {
+    crate::tests::in_own_process(LIBRARY_CHILD);
+}
+
+/// Run by [`takes_nvidias_library`] alone: NVIDIA's own library, from the
+/// folder `RAVANA_AFTERMATH_PATH` names, turns crash dumps on, and the
+/// card's device takes resource tracking and the shaders' debug
+/// information; a resource named after is told the tracking, and no fault
+/// is seen. In any other run nothing runs.
+#[test]
+fn library_child() {
     use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
     use windows::Win32::Graphics::Direct3D12::{
         D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_DESC,
@@ -371,6 +383,9 @@ fn takes_nvidias_library() {
     };
     use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
 
+    if !crate::tests::own_process(LIBRARY_CHILD) {
+        return;
+    }
     let folder = std::env::var("RAVANA_AFTERMATH_PATH").expect("RAVANA_AFTERMATH_PATH");
     let dumps = scratch("library");
     let library =

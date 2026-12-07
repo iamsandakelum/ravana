@@ -405,7 +405,7 @@ impl Ladder<'_> {
             self.native,
             prepared,
             self.signatures,
-            (self.options, modes),
+            (self.options, modes, self.key),
         )
     }
 
@@ -674,7 +674,12 @@ impl Ladder<'_> {
             lane_pairs: true,
             ..self.modes
         };
-        emit(self.native, &formed, self.signatures, (&options, modes))
+        emit(
+            self.native,
+            &formed,
+            self.signatures,
+            (&options, modes, self.key),
+        )
     }
 
     /// The default order: a program ruled to be widened first is widened as
