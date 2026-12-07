@@ -293,60 +293,85 @@ fn five_imports_are_wrapped() {
 }
 
 /// What answers the game's own upscaling on `console` with the console's
-/// network kept or not, `keep`, where AMD FSR's start goes through,
-/// `fsr`, and DLSS's, `dlss`; with which of the two were tried.
+/// network at `network`, where DLSS's start goes through, `dlss`, and AMD
+/// FSR's, `fsr`; with which of the two were tried, DLSS first.
 fn answered_with(
     console: ravana_core::Console,
-    keep: bool,
-    fsr: bool,
+    network: super::Network,
     dlss: bool,
+    fsr: bool,
 ) -> (Option<ravana_core::graphics::Upscaling>, [bool; 2]) {
     let tried = std::cell::Cell::new([false; 2]);
     let answer = super::answer(
         console,
-        keep,
+        network,
         || {
             tried.set([true, tried.get()[1]]);
-            fsr
+            dlss
         },
         || {
             tried.set([tried.get()[0], true]);
-            dlss
+            fsr
         },
     );
     (answer, tried.get())
 }
 
-/// On a Series S the game's own upscaling is answered by AMD FSR where it
-/// starts, DLSS left unstarted, by DLSS where FSR does not start and DLSS
-/// does, and by neither where neither starts; on a Series X, and with the
-/// console's network kept, nothing is started and nothing answers.
+/// On a Series S the game's own upscaling is answered by DLSS where the
+/// card runs it, AMD FSR left unstarted; by AMD FSR where DLSS does not
+/// start and FSR does; and by neither, the console's network, where
+/// neither starts. With the network ahead of FSR, DLSS still answers where
+/// it starts and the network runs where it does not, FSR never started;
+/// with the network always, on a Series X, nothing is started and nothing
+/// answers.
 #[test]
-fn the_series_s_upscaling_is_answered() {
+fn the_series_s_upscaling_is_answered_dlss_first() {
+    use super::Network;
     use ravana_core::Console;
     use ravana_core::graphics::{FsrMode, Upscaling};
     let fsr = Some(Upscaling::Fsr(FsrMode::Quality));
     let dlss = Some(Upscaling::Dlss(DlssMode::Quality));
+    let s = Console::SeriesS;
     assert_eq!(
-        answered_with(Console::SeriesS, false, true, true),
-        (fsr, [true, false])
+        answered_with(s, Network::Last, true, true),
+        (dlss, [true, false])
     );
     assert_eq!(
-        answered_with(Console::SeriesS, false, false, true),
-        (dlss, [true, true])
+        answered_with(s, Network::Last, false, true),
+        (fsr, [true, true])
     );
     assert_eq!(
-        answered_with(Console::SeriesS, false, false, false),
+        answered_with(s, Network::Last, false, false),
         (None, [true, true])
     );
     assert_eq!(
-        answered_with(Console::SeriesX, false, true, true),
+        answered_with(s, Network::BeforeFsr, true, true),
+        (dlss, [true, false])
+    );
+    assert_eq!(
+        answered_with(s, Network::BeforeFsr, false, true),
+        (None, [true, false])
+    );
+    assert_eq!(
+        answered_with(s, Network::Always, true, true),
         (None, [false, false])
     );
     assert_eq!(
-        answered_with(Console::SeriesS, true, true, true),
+        answered_with(Console::SeriesX, Network::Last, true, true),
         (None, [false, false])
     );
+}
+
+/// `RAVANA_CONSOLE_FSR4` reads 1 as the network ahead of AMD FSR, 2 as the
+/// network always, and anything else, unset included, as the network last.
+#[test]
+fn the_network_switch_reads_its_place() {
+    use super::Network;
+    assert_eq!(Network::of(Some(1)), Network::BeforeFsr);
+    assert_eq!(Network::of(Some(2)), Network::Always);
+    assert_eq!(Network::of(None), Network::Last);
+    assert_eq!(Network::of(Some(0)), Network::Last);
+    assert_eq!(Network::of(Some(7)), Network::Last);
 }
 
 /// Ravana's home for this PC's user.
@@ -392,8 +417,10 @@ unsafe extern "C" fn asked_here(_: *mut *mut c_void, _: *mut u64) -> u32 {
 }
 
 /// Where AMD's FidelityFX files are in the home of this PC's user,
-/// [`answered_child`] in a process of its own: AMD's runtime loads into
-/// the whole process and works the device there. It passes.
+/// [`answered_child`] in a process of its own, Streamline's folder named
+/// where DLSS's files are not, so FSR answers as on a card without DLSS:
+/// AMD's runtime loads into the whole process and works the device there.
+/// It passes.
 #[test]
 fn fsr_answers_a_series_s_where_it_can() {
     if !ravana_home().is_some_and(|home| super::ffx::fetched(&super::ffx::folder(&home))) {
@@ -407,6 +434,10 @@ fn fsr_answers_a_series_s_where_it_can() {
             "--nocapture",
         ])
         .env(ANSWERED_CHILD, "1")
+        .env(
+            "RAVANA_STREAMLINE_DIR",
+            std::env::temp_dir().join("ravana-test-no-streamline"),
+        )
         .env_remove("RAVANA_CONSOLE_FSR4")
         .env_remove("RAVANA_UPSCALING")
         .output()
@@ -421,7 +452,8 @@ fn fsr_answers_a_series_s_where_it_can() {
 
 /// Run by [`fsr_answers_a_series_s_where_it_can`] alone, where AMD's
 /// files are here and the card runs FSR: on a Series S with the game's own
-/// upscaling asked, the start loads AMD's libraries and FSR answers it,
+/// upscaling asked and DLSS's files not found, the start passes DLSS over,
+/// loads AMD's libraries and FSR answers it,
 /// running with nothing in the way, and the game's FidelityFX calls go
 /// through Ravana's functions: an upscaler made at the console's sizes,
 /// 1280x720 to 1920x1080, gets one of AMD's on the card, whose jitter
