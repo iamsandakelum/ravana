@@ -1049,7 +1049,7 @@ pub fn sweep(host: &Host) {
         tracing::info!(target: "d3d12", count, kib = bytes >> 10, idle_ms = idle, windows, "idle windows on title memory let go");
     }
     give_back_mapped(now, frame);
-    crate::memory::exact::trim(host, short);
+    trim_pools(host, short, now);
     if short && crate::memory::factory::trims_when_short() {
         let floor = crate::memory::factory::POOL_SHORT;
         let freed = crate::memory::factory::trim_uploads(floor);
@@ -1062,7 +1062,7 @@ pub fn sweep(host: &Host) {
         }
     }
     let over = memory.is_some_and(|memory| super::pool::over(memory.used, memory.budget));
-    crate::memory::heaps::sweep(host, over);
+    crate::memory::heaps::sweep(host, (over, short));
     tell_spill(host);
     tell(now, short);
 }
@@ -1099,6 +1099,18 @@ fn leave(
     let (count, bytes) = copies::leave(spots, now, frame);
     if count > 0 {
         tracing::info!(target: "d3d12", count, mib = bytes >> 20, leaving = spots.len(), "idle copies of the title's textures let go from blocks leaving the card");
+    }
+}
+
+/// Trims the exact copies' pool on `host`, drained while the PC is `short`
+/// of memory, and then at `now` lets go of the pooled lists no submission
+/// took in ten seconds, `crate::list::host::trim_pool`, told when any went.
+fn trim_pools(host: &Host, short: bool, now: u64) {
+    crate::memory::exact::trim(host, short);
+    let trimmed = crate::list::host::trim_pool(short, now);
+    if trimmed > 0 {
+        let (pooled, total) = crate::list::host::pooled();
+        tracing::info!(target: "d3d12", trimmed, pooled, total, "pooled lists no submission took in ten seconds let go, the PC short of memory");
     }
 }
 

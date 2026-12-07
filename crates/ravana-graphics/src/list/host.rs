@@ -8,7 +8,10 @@
 //! its bottom-of-pipe writes. A title list takes a fresh one at every
 //! submission, left open and empty for the title's next reset, which then
 //! has nothing to undo; lists that have run are reset and kept for the
-//! next, at most 512, as making them cost tens of milliseconds a frame.
+//! next, at most 512, as making them cost tens of milliseconds a frame;
+//! while the PC is short of memory, those no submission took in ten
+//! seconds go, the least recently used, 32 kept, as each one's allocator
+//! keeps the memory of the largest list it ever recorded.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -105,8 +108,78 @@ type Places<K> = HashMap<K, usize, std::hash::BuildHasherDefault<Spread>>;
 /// Lists made so far, which number them in the device's removal records.
 static LISTS_MADE: AtomicU64 = AtomicU64::new(0);
 
-/// Lists that have run and were reset, for the next title list.
+/// Lists that have run and were reset, for the next title list, the most
+/// recently used last.
 static IDLE: Mutex<Vec<HostList>> = Mutex::new(Vec::new());
+
+/// The fewest lists the pool held since the window of its trim began: as
+/// many as no list was taken from the whole window.
+static IDLE_LOW: AtomicU64 = AtomicU64::new(u64::MAX);
+
+/// When the window of the pool's trim began, in the room's milliseconds; 0
+/// before the first.
+static TRIM_BEGAN: AtomicU64 = AtomicU64::new(0);
+
+/// The window over which lists no submission took are found, in
+/// milliseconds.
+const TRIM_WINDOW_MS: u64 = 10_000;
+
+/// The lists the pool keeps whatever its trim finds.
+const TRIM_FLOOR: usize = 32;
+
+/// Lists let go by the pool's trim since the start.
+static TRIMMED: AtomicU64 = AtomicU64::new(0);
+
+/// The lists the pool holds now, and those its trim let go since the
+/// start.
+pub fn pooled() -> (usize, u64) {
+    (
+        IDLE.lock().unwrap_or_else(PoisonError::into_inner).len(),
+        TRIMMED.load(Ordering::Relaxed),
+    )
+}
+
+/// The lists of the pool to let go at the end of a window in which it held
+/// `low` lists at its fewest and holds `now`: those no submission took the
+/// whole window, the oldest, as many as it never went below, keeping
+/// [`TRIM_FLOOR`].
+pub const fn surplus(low: usize, now: usize) -> usize {
+    let spare = if low < now { low } else { now };
+    spare.saturating_sub(TRIM_FLOOR)
+}
+
+/// While the PC is `short` of memory, once every ten seconds at `now`:
+/// lets go of the pool's lists no submission took in that time, the least
+/// recently used, keeping 32, as each list's allocator keeps the memory of
+/// the largest list it ever recorded until it goes; dropped on the
+/// releasing thread. The lists let go.
+pub fn trim_pool(short: bool, now: u64) -> usize {
+    let began = TRIM_BEGAN.load(Ordering::Relaxed);
+    if began == 0 {
+        TRIM_BEGAN.store(now.max(1), Ordering::Relaxed);
+        return 0;
+    }
+    if now < began.saturating_add(TRIM_WINDOW_MS) {
+        return 0;
+    }
+    TRIM_BEGAN.store(now.max(1), Ordering::Relaxed);
+    let low = IDLE_LOW.swap(u64::MAX, Ordering::Relaxed);
+    let mut idle = IDLE.lock().unwrap_or_else(PoisonError::into_inner);
+    let held = idle.len();
+    let low = usize::try_from(low).unwrap_or(usize::MAX).min(held);
+    IDLE_LOW.store(u64::try_from(held).unwrap_or(u64::MAX), Ordering::Relaxed);
+    if !short {
+        return 0;
+    }
+    let gone: Vec<HostList> = idle.drain(..surplus(low, held)).collect();
+    drop(idle);
+    let count = gone.len();
+    if count > 0 {
+        TRIMMED.fetch_add(u64::try_from(count).unwrap_or(u64::MAX), Ordering::Relaxed);
+        crate::resource::release::elsewhere(gone);
+    }
+    count
+}
 
 /// Whether lists that have run are kept for the next: `RAVANA_LIST_POOL`,
 /// on unless 0.
@@ -641,7 +714,15 @@ impl HostList {
     ///
     /// As [`HostList::make`].
     pub fn fresh(host: &Host) -> Result<Self, GraphicsError> {
-        let kept = IDLE.lock().unwrap_or_else(PoisonError::into_inner).pop();
+        let kept = {
+            let mut idle = IDLE.lock().unwrap_or_else(PoisonError::into_inner);
+            let kept = idle.pop();
+            IDLE_LOW.fetch_min(
+                u64::try_from(idle.len()).unwrap_or(u64::MAX),
+                Ordering::Relaxed,
+            );
+            kept
+        };
         kept.map_or_else(|| Self::make(host), Ok)
     }
 

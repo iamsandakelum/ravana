@@ -34,6 +34,7 @@ mod notices;
 mod output;
 mod pager;
 mod phases;
+mod private;
 mod rays;
 mod records;
 mod releases;
@@ -486,6 +487,7 @@ fn bootstrap() -> Result<u32, String> {
     changes::write_sites(image);
     changes::frame_rate(image);
     watchdog::quiet(image);
+    private::schedule();
     let paced = ravana_platform::process::pace::pace();
     tracing::info!(target: "host", ?paced, "the process's pace");
     libraries::hook_late_loads(places);

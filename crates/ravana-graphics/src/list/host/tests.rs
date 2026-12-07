@@ -180,3 +180,16 @@ fn untouched_resets_keep_their_stamps() {
     assert_ne!(others, heap);
     assert_eq!(given, kept + 1);
 }
+
+/// The pool's trim lets go of the lists no submission took the whole
+/// window, as many as the pool never went below, keeping 32: none when the
+/// pool went down to the floor or below, and none of those taken since.
+#[test]
+fn the_pool_lets_go_of_lists_no_submission_took() {
+    use super::surplus;
+    assert_eq!(surplus(200, 300), 168);
+    assert_eq!(surplus(400, 300), 268);
+    assert_eq!(surplus(32, 300), 0);
+    assert_eq!(surplus(10, 300), 0);
+    assert_eq!(surplus(0, 0), 0);
+}
