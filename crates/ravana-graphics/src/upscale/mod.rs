@@ -12,7 +12,10 @@
 //! above 0, NVIDIA's NIS sharpens the picture each one makes, [`sharpen`].
 //! With an AMD FSR mode, AMD's FidelityFX libraries `ravana get fsr`
 //! fetched are loaded instead and the same upscale dispatches are recorded
-//! by AMD's FSR upscaler, [`fsr`].
+//! by AMD's FSR upscaler, [`fsr`]. With `frame_generation` set to FSR's,
+//! AMD's libraries are loaded beside DLSS's too, and AMD's frame generation
+//! runs on its own swap chain from the inputs of either's upscalings,
+//! [`fsr_frames`].
 
 pub mod generation;
 
@@ -21,6 +24,7 @@ pub mod camera;
 pub mod ffx;
 pub mod fidelityfx;
 pub mod fsr;
+pub mod fsr_frames;
 pub mod hudless;
 pub(crate) mod kept;
 pub mod library;
@@ -52,38 +56,50 @@ pub const NOT_ASKED_FRAMES: &str = "DLSS frame generation was not asked for";
 pub const NEEDS_DLSS: &str =
     "it needs a DLSS upscaling mode, whose depth and motion vectors it reads";
 
+/// Why FSR's frame generation does not run without a DLSS or FSR
+/// upscaling, whose depth and motion vectors it reads.
+pub const NEEDS_UPSCALER: &str =
+    "it needs a DLSS or AMD FSR upscaling mode, whose depth and motion vectors it reads";
+
 /// What starting the upscaler asked for, DLSS or FSR, came to: nothing in
 /// the way, or the reason.
 static STARTED: OnceLock<Result<(), &'static str>> = OnceLock::new();
 
-/// What starting DLSS's frame generation came to: nothing in the way, or
-/// the reason.
+/// What starting the frame generation asked for, DLSS's or FSR's, came
+/// to: nothing in the way, or the reason.
 static GENERATING: OnceLock<Result<(), &'static str>> = OnceLock::new();
 
 /// Starts DLSS when `asked` names one of its modes, from the files under
 /// Ravana's `home` (or `RAVANA_STREAMLINE_DIR`), with its frame generation
 /// when `frames` names one of DLSS's, or AMD's FidelityFX when `asked`
-/// names an FSR mode; once, before the host device is made. What they came
-/// to is what [`started`] and [`generating`] answer.
+/// names an FSR mode; AMD's FidelityFX beside DLSS too when `frames` names
+/// FSR's; once, before the host device is made. What they came to is what
+/// [`started`] and [`generating`] answer.
 pub fn start(home: &Path, asked: Upscaling, frames: FrameGeneration) {
-    let wanted = frames.kind() == Some(FrameKind::Dlss);
+    let wanted = frames.kind();
     let outcome = match asked {
-        Upscaling::Dlss(_) => library::start(&library::folder(home), wanted),
+        Upscaling::Dlss(_) => {
+            library::start(&library::folder(home), wanted == Some(FrameKind::Dlss))
+        }
         Upscaling::Fsr(_) => ffx::start(&ffx::folder(home)),
         Upscaling::Game => Err(NOT_ASKED),
     };
     let _ = STARTED.set(outcome);
     let generation = match (wanted, asked, outcome) {
-        (false, _, _) => Err(NOT_ASKED_FRAMES),
-        (true, Upscaling::Dlss(_), Ok(())) if library::generation_here() => Ok(()),
-        (true, Upscaling::Dlss(_), Ok(())) => Err(library::NO_GENERATION),
-        (true, Upscaling::Dlss(_), Err(why)) => Err(why),
-        (true, Upscaling::Game | Upscaling::Fsr(_), _) => Err(NEEDS_DLSS),
+        (None, _, _) => Err(NOT_ASKED_FRAMES),
+        (Some(FrameKind::Dlss), Upscaling::Game | Upscaling::Fsr(_), _) => Err(NEEDS_DLSS),
+        (Some(FrameKind::Fsr), Upscaling::Game, _) => Err(NEEDS_UPSCALER),
+        (_, _, Err(why)) => Err(why),
+        (Some(FrameKind::Dlss), Upscaling::Dlss(_), Ok(())) if library::generation_here() => Ok(()),
+        (Some(FrameKind::Dlss), Upscaling::Dlss(_), Ok(())) => Err(library::NO_GENERATION),
+        (Some(FrameKind::Fsr), Upscaling::Fsr(_), Ok(())) => Ok(()),
+        (Some(FrameKind::Fsr), Upscaling::Dlss(_), Ok(())) => ffx::start(&ffx::folder(home)),
     };
     let _ = GENERATING.set(generation);
 }
 
-/// Whether DLSS's frame generation started, or the reason it did not.
+/// Whether the frame generation asked for, DLSS's or FSR's, started, or
+/// the reason it did not.
 ///
 /// # Errors
 ///
@@ -117,16 +133,17 @@ pub fn interposed(dll: &str, name: &str, theirs: usize) -> Option<usize> {
 }
 
 /// The host device is made: the versions AMD's FidelityFX offers on it are
-/// said while FSR runs; Streamline is given it before its queue; the
-/// direct queue for Ravana's lists when frame generation made it through
-/// Streamline's proxy, none to make it as before.
+/// said while its libraries are loaded; Streamline is given it before its
+/// queue; the direct queue for Ravana's lists when DLSS's frame generation
+/// made it through Streamline's proxy, none to make it as before.
 pub(crate) fn device_made(device: &ID3D12Device) -> Option<ID3D12CommandQueue> {
     if let Some(api) = ffx::api() {
         ffx::tell_versions(api, device);
     }
     started().ok()?;
     let queue = library::device_made(device);
-    if queue.is_none() && generating().is_ok() {
+    let dlss_frames = crate::effective::asked().2.kind() == Some(FrameKind::Dlss);
+    if queue.is_none() && dlss_frames && generating().is_ok() {
         tracing::warn!(target: "d3d12", "DLSS Frame Generation stays off: the device's hand-over to Streamline did not complete");
     }
     queue
@@ -134,10 +151,18 @@ pub(crate) fn device_made(device: &ID3D12Device) -> Option<ID3D12CommandQueue> {
 
 /// The swap chain to present `chain`'s frames through: while DLSS runs,
 /// Streamline's proxy of it, so its common plugin sees every present,
-/// frees what DLSS let go of and keeps its memory budget; else, or where
-/// Streamline will not make the proxy, said, `chain` itself.
+/// frees what DLSS let go of and keeps its memory budget; `chain` itself
+/// where it is AMD's, made for FSR's frame generation, as no proxy stands
+/// between the presents and AMD's swap chain; else, or where Streamline
+/// will not make the proxy, said, `chain` itself.
 pub(crate) fn presenting(chain: &IDXGISwapChain3) -> IDXGISwapChain3 {
     if generation::proxied() {
+        return chain.clone();
+    }
+    if fsr_frames::running() {
+        if library::dlss().is_some() {
+            tracing::info!(target: "d3d12", "presents go to AMD's swap chain itself, without Streamline's proxy between");
+        }
         return chain.clone();
     }
     let Some(library) = library::library().filter(|_| library::dlss().is_some()) else {
@@ -161,9 +186,10 @@ pub fn shut_down() {
 /// Tells, over `frames` frames, the upscalings DLSS recorded, those of them
 /// with the scene jittered, with the card over its budget and sharpened by
 /// NIS, those it failed to record and scaled plainly, and those left to the
-/// game's own, then frame generation's presents; with FSR, the upscalings
-/// AMD's recorded, failed, scaled plainly and left, and the errors AMD's
-/// runtime said; nothing while neither runs and none were left.
+/// game's own; with FSR, the upscalings AMD's recorded, failed, scaled
+/// plainly and left, and the errors AMD's runtime said; then the presents
+/// of the frame generation that runs; nothing while neither runs and none
+/// were left.
 #[expect(
     clippy::cast_precision_loss,
     reason = "counts of upscalings a few seconds long are exact in a float"
@@ -176,7 +202,10 @@ pub fn line(frames: u64) {
         return;
     }
     let per = |count: u64| count as f64 / frames.max(1) as f64;
-    if ffx::api().is_some() {
+    if matches!(
+        crate::effective::effective().upscaling.runs,
+        Upscaling::Fsr(_)
+    ) {
         let [by_fsr, fsr_failed] = fsr::counts_since();
         tracing::info!(
             target: "d3d12",
@@ -187,18 +216,26 @@ pub fn line(frames: u64) {
             amd_errors = ffx::errors_since(),
             "FSR upscalings per frame"
         );
-        return;
+    } else {
+        tracing::info!(
+            target: "d3d12",
+            by_dlss = format_args!("{:.2}", per(taken)),
+            jittered = format_args!("{:.2}", per(jittered)),
+            over_budget = format_args!("{:.2}", per(over_budget)),
+            sharpened = format_args!("{:.2}", per(sharpened)),
+            failed = format_args!("{:.2}", per(failed)),
+            scaled = format_args!("{:.2}", per(scaled)),
+            left_to_the_game = format_args!("{:.2}", per(left)),
+            "DLSS upscalings per frame"
+        );
     }
-    tracing::info!(
-        target: "d3d12",
-        by_dlss = format_args!("{:.2}", per(taken)),
-        jittered = format_args!("{:.2}", per(jittered)),
-        over_budget = format_args!("{:.2}", per(over_budget)),
-        sharpened = format_args!("{:.2}", per(sharpened)),
-        failed = format_args!("{:.2}", per(failed)),
-        scaled = format_args!("{:.2}", per(scaled)),
-        left_to_the_game = format_args!("{:.2}", per(left)),
-        "DLSS upscalings per frame"
-    );
     generation::line(frames);
+    fsr_frames::line(frames);
+}
+
+/// The frames shown for each the game presented over the last second
+/// told, as the frame generation that runs counted them: only while it
+/// runs and made frames of its own that second.
+pub fn shown_per_frame() -> Option<f64> {
+    generation::shown_per_frame().or_else(fsr_frames::shown_per_frame)
 }

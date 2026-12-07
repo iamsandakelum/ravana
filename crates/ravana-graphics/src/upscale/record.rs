@@ -523,7 +523,7 @@ fn evaluate(host: &Host, list: &mut HostList, request: &Request) -> Result<(), F
     if constants.offsets[0] != [0.0, 0.0] {
         JITTERED.fetch_add(1, Ordering::Relaxed);
     }
-    if super::generation::running()
+    if super::generation::noting()
         && let (Some(depth), Some(motion)) = (&textures[DEPTH], &textures[MOTION])
         && let Some(number) =
             super::generation::note(inputs(list, depth, motion), view, request.camera)
@@ -557,7 +557,7 @@ fn evaluate(host: &Host, list: &mut HostList, request: &Request) -> Result<(), F
 /// `depth` and `motion`, each with the state it was told: Ravana's copies
 /// of them recorded into `list` now, as the game may write them again
 /// before its present, or the game's own where no copy could be made.
-fn inputs(
+pub(super) fn inputs(
     list: &mut HostList,
     (depth, depth_told): &(Arc<PcTexture>, u32),
     (motion, motion_told): &(Arc<PcTexture>, u32),

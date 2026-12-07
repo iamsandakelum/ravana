@@ -333,7 +333,7 @@ impl Worker {
         output: Output,
     ) -> (Option<Counter>, [Option<Panel>; 2]) {
         let summary = self.frames.summary();
-        let generated = crate::upscale::generation::shown_per_frame();
+        let generated = crate::upscale::shown_per_frame();
         let counter = (showing & COUNTER != 0).then(|| {
             let setting = crate::effective::effective().frame_generation.runs;
             status::counter(&summary, generated, setting)

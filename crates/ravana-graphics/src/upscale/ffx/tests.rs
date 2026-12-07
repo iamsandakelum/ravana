@@ -16,9 +16,11 @@ use windows::Win32::Graphics::Dxgi::Common::{
 use windows::core::Interface;
 
 use super::{
-    Description, FORMATS, GetVersions, GlobalDebug, Header, JitterPhases, MakeUpscaler,
-    ProviderVersion, Resource, STATES, UPSCALE, UPSCALE_BYTES, UPSCALER_VERSION, UpscaleCall,
-    UpscalerVersion, api_state, no_resource, surface_format,
+    ConfigureFrames, Description, DispatchFrames, FORMATS, FRAMES_VERSION, GetVersions,
+    GlobalDebug, Header, JitterPhases, MakeFrames, MakeSwapChain, MakeUpscaler, PacingTuning,
+    PrepareFrames, ProviderVersion, Resource, STATES, SWAP_CHAIN_VERSION, SwapChainKeyValue,
+    UPSCALE, UPSCALE_BYTES, UPSCALER_VERSION, UpscaleCall, VersionPart, api_state, no_resource,
+    surface_format,
 };
 use crate::upscale::plan;
 use crate::upscale::tests::{run_and_wait, stand_in};
@@ -65,7 +67,7 @@ fn descriptions_lay_out_as_the_sdk() {
     assert_eq!(offset_of!(MakeUpscaler, render), 20);
     assert_eq!(offset_of!(MakeUpscaler, output), 28);
     assert_eq!(offset_of!(MakeUpscaler, message), 40);
-    assert_eq!(size_of::<UpscalerVersion>(), 24);
+    assert_eq!(size_of::<VersionPart>(), 24);
     assert_eq!(size_of::<JitterPhases>(), 32);
     assert_eq!(offset_of!(JitterPhases, phases), 24);
     assert_eq!(size_of::<GetVersions>(), 56);
@@ -73,6 +75,41 @@ fn descriptions_lay_out_as_the_sdk() {
     assert_eq!(size_of::<GlobalDebug>(), 40);
     assert_eq!(size_of::<UpscaleCall>(), UPSCALE_BYTES);
     assert_eq!(UPSCALER_VERSION, 0x0100_1002);
+}
+
+/// Frame generation's and its swap chain's descriptions are laid out as
+/// SDK 2.4.0's, and their versions are 4.0.2 and 4.0.0.
+#[test]
+fn frame_generation_lays_out_as_the_sdk() {
+    assert_eq!(size_of::<MakeFrames>(), 40);
+    assert_eq!(offset_of!(MakeFrames, format), 36);
+    assert_eq!(size_of::<MakeSwapChain>(), 64);
+    assert_eq!(offset_of!(MakeSwapChain, queue), 56);
+    assert_eq!(size_of::<ConfigureFrames>(), 144);
+    assert_eq!(offset_of!(ConfigureFrames, enabled), 56);
+    assert_eq!(offset_of!(ConfigureFrames, hudless), 64);
+    assert_eq!(offset_of!(ConfigureFrames, flags), 112);
+    assert_eq!(offset_of!(ConfigureFrames, rect), 120);
+    assert_eq!(offset_of!(ConfigureFrames, frame), 136);
+    assert_eq!(size_of::<PrepareFrames>(), 232);
+    assert_eq!(offset_of!(PrepareFrames, list), 32);
+    assert_eq!(offset_of!(PrepareFrames, frame_ms), 64);
+    assert_eq!(offset_of!(PrepareFrames, reset), 68);
+    assert_eq!(offset_of!(PrepareFrames, near), 72);
+    assert_eq!(offset_of!(PrepareFrames, depth), 88);
+    assert_eq!(offset_of!(PrepareFrames, motion), 136);
+    assert_eq!(offset_of!(PrepareFrames, position), 184);
+    assert_eq!(size_of::<DispatchFrames>(), 312);
+    assert_eq!(offset_of!(DispatchFrames, colour), 24);
+    assert_eq!(offset_of!(DispatchFrames, outputs), 72);
+    assert_eq!(offset_of!(DispatchFrames, generated), 264);
+    assert_eq!(offset_of!(DispatchFrames, transfer), 272);
+    assert_eq!(offset_of!(DispatchFrames, rect), 284);
+    assert_eq!(offset_of!(DispatchFrames, frame), 304);
+    assert_eq!(size_of::<SwapChainKeyValue>(), 40);
+    assert_eq!(size_of::<PacingTuning>(), 20);
+    assert_eq!(FRAMES_VERSION, 0x0100_0002);
+    assert_eq!(SWAP_CHAIN_VERSION, 0x0100_0000);
 }
 
 /// The game's dispatch copied keeps every byte but its next part's
@@ -161,7 +198,7 @@ fn states_read_as_the_api_s() {
 
 /// AMD's files where `ravana get fsr` puts them under this PC's user's
 /// home; none when they are not there.
-fn fetched() -> Option<std::path::PathBuf> {
+pub(crate) fn fetched() -> Option<std::path::PathBuf> {
     let home = std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("Ravana");
     let folder = super::folder(&home);
     folder
@@ -171,7 +208,7 @@ fn fetched() -> Option<std::path::PathBuf> {
 }
 
 /// A device on the card Ravana chooses.
-fn device() -> ID3D12Device {
+pub(crate) fn device() -> ID3D12Device {
     let card = crate::adapter::chosen().unwrap();
     let mut device: Option<ID3D12Device> = None;
     unsafe {

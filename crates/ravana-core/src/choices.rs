@@ -150,7 +150,7 @@ impl Setting {
                 "NVIDIA Image Scaling sharpens DLSS's picture; higher brings out more detail. Auto turns it on with DLSS and off with any other upscaler."
             }
             Self::FrameGeneration => {
-                "DLSS shows extra frames between the ones the game draws: smoother motion, slightly later response. The window must have focus."
+                "DLSS or AMD FSR shows extra frames between the ones the game draws: smoother motion, slightly later response. DLSS's pause without focus."
             }
             Self::RayTracing => {
                 "The game's traced light, reflections and shadows. Off lights the world without rays; on the shader cores keeps the console's picture, slowly."
@@ -184,7 +184,8 @@ impl Setting {
 
     /// Whether a start honours the setting: the runtime takes DLSS
     /// upscaling with its model, NIS's sharpening of its picture and DLSS's
-    /// frame generation with it, ray tracing off or on the shader cores, the
+    /// frame generation with it, AMD FSR's upscaling and frame generation,
+    /// ray tracing off or on the shader cores, the
     /// textures' setting through the game's band choice of streamed
     /// textures, and the presets through the three settings each sets; dark
     /// areas get the share of the light estimate asked for, and pipelines
@@ -425,20 +426,30 @@ fn frames_words(frames: FrameGeneration) -> String {
     format!("{kind} {}x", frames.count())
 }
 
-/// What frame generation reads on a card that makes no frames.
-const FRAMES_CARD: &str = "needs an RTX 40 or 50 card";
+/// What AMD FSR's frame generation reads while the game's own upscaler
+/// runs, whose depth and motion vectors it cannot read.
+const FSR_FRAMES_ALONE: &str = "needs DLSS or AMD FSR upscaling";
 
-/// [`FRAMES_CARD`] made short, for a list of settings.
-const FRAMES_CARD_BRIEF: &str = "needs RTX 40 or 50";
+/// [`FSR_FRAMES_ALONE`] made short, for a list of settings.
+const FSR_FRAMES_ALONE_BRIEF: &str = "needs DLSS or FSR";
+
+/// The frame generation a card of `series` makes: DLSS's as the card
+/// offers them, then AMD FSR's two, which any card makes.
+fn frames_offered(series: RtxSeries) -> Vec<FrameGeneration> {
+    let mut offered = series.frames().to_vec();
+    offered.push(FrameGeneration::Fsr2x);
+    offered
+}
 
 /// The frame generation a list shows on a card of `series`: what it
 /// offers, and on an RTX 50 DLSS choosing its frames too, which this build
-/// does not run yet.
+/// does not run yet, before AMD FSR's.
 fn frames_listed(series: RtxSeries) -> Vec<FrameGeneration> {
     let mut listed = series.frames().to_vec();
     if series == RtxSeries::Fifty {
         listed.push(FrameGeneration::DlssDynamic);
     }
+    listed.push(FrameGeneration::Fsr2x);
     listed
 }
 
@@ -452,9 +463,10 @@ fn frames_held(frames: FrameGeneration) -> String {
 
 /// How frame generation reads with `config` against `context`: a choice
 /// the card cannot make held to what it makes, saying so; DLSS choosing
-/// its frames and FSR's as not in this build yet; DLSS's frames needing
-/// their files where they are not here; off on a card that makes none,
-/// saying why.
+/// its frames as not in this build yet; DLSS's or AMD FSR's frames needing
+/// their files where they are not here, and FSR's an upscaling of DLSS or
+/// FSR, whose depth and motion vectors it reads, where the game's own
+/// upscaler runs.
 fn frames_shown(config: &Config, context: Context) -> Shown {
     let asked = config.graphics.frame_generation;
     let words = frames_words(asked);
@@ -463,14 +475,16 @@ fn frames_shown(config: &Config, context: Context) -> Shown {
         let held = format!("{} on this card", frames_held(runs));
         return Shown::parts(words, &[&held], held.as_str());
     }
+    let upscaler = config.graphics.upscaling_runs(context.series, context.dlss);
     match asked {
-        FrameGeneration::DlssDynamic | FrameGeneration::Fsr2x => {
-            Shown::parts(words, &[NOT_YET], NOT_YET_BRIEF)
+        FrameGeneration::DlssDynamic => Shown::parts(words, &[NOT_YET], NOT_YET_BRIEF),
+        FrameGeneration::Fsr2x if !context.fsr => {
+            Shown::parts(words, &["needs its files", "get FSR below"], "no files")
         }
-        FrameGeneration::Off if context.series.frames().len() == 1 => {
-            Shown::parts(words, &[FRAMES_CARD], FRAMES_CARD_BRIEF)
+        FrameGeneration::Fsr2x if upscaler == Upscaling::Game => {
+            Shown::parts(words, &[FSR_FRAMES_ALONE], FSR_FRAMES_ALONE_BRIEF)
         }
-        FrameGeneration::Off => Shown::new(words, ""),
+        FrameGeneration::Off | FrameGeneration::Fsr2x => Shown::new(words, ""),
         _ if !context.dlss => {
             Shown::parts(words, &["needs its files", "get DLSS below"], "no files")
         }
@@ -480,14 +494,13 @@ fn frames_shown(config: &Config, context: Context) -> Shown {
 
 /// How `setting` reads in a list of settings with `config` against
 /// `context`: what a start cannot honour yet reads "not yet" in
-/// place of its note, FSR's frame generation, DLSS choosing its frames,
-/// ray tracing on the card's hardware and a borderless window among it.
+/// place of its note, DLSS choosing its frames, ray tracing on the card's
+/// hardware and a borderless window among it.
 pub fn shown(setting: Setting, config: &Config, context: Context) -> Shown {
     let mut shown = value(setting, config, context);
     let frames = setting == Setting::FrameGeneration && {
         let asked = config.graphics.frame_generation;
-        context.series.caps(asked) == asked
-            && matches!(asked, FrameGeneration::DlssDynamic | FrameGeneration::Fsr2x)
+        context.series.caps(asked) == asked && asked == FrameGeneration::DlssDynamic
     };
     let rays =
         setting == Setting::RayTracing && !ray_choices().contains(&config.graphics.ray_tracing);
@@ -612,7 +625,7 @@ fn offered(list: Lister<'_>) -> Vec<Choice> {
         Setting::Sharpening => sharpening_choices(list),
         Setting::FrameGeneration => list.listed(
             &frames_listed(list.context.series),
-            list.context.series.frames(),
+            &frames_offered(list.context.series),
             graphics.frame_generation,
             |copy, value| {
                 copy.graphics.frame_generation = value;
@@ -1160,11 +1173,13 @@ pub fn step(setting: Setting, config: &mut Config, context: Context, back: bool)
     let graphics = &mut config.graphics;
     let moved = match setting {
         Setting::Preset => false,
-        Setting::FrameGeneration => {
-            stepped(context.series.frames(), graphics.frame_generation, back)
-                .map(|next| graphics.frame_generation = next)
-                .is_some()
-        }
+        Setting::FrameGeneration => stepped(
+            &frames_offered(context.series),
+            graphics.frame_generation,
+            back,
+        )
+        .map(|next| graphics.frame_generation = next)
+        .is_some(),
         Setting::DlssModel => stepped(&model_choices(), graphics.dlss_preset, back)
             .map(|next| graphics.dlss_preset = next)
             .is_some(),
@@ -1495,6 +1510,9 @@ mod tests {
     /// No change to write.
     const NONE: Vec<Change> = Vec::new();
 
+    /// AMD FSR's frame generation as a list reads it without its files.
+    const FSR_NO_FILES: &str = "AMD FSR 2x | needs its files · get FSR below";
+
     /// The settings with nothing chosen, Ravana's home in `home`.
     fn config(home: PathBuf) -> Config {
         Config {
@@ -1738,7 +1756,7 @@ mod tests {
                 .all(|choice| choice.honoured)
         );
         assert_eq!(read(Setting::FrameRate).len(), 6);
-        assert_eq!(read(Setting::FrameGeneration).len(), 7);
+        assert_eq!(read(Setting::FrameGeneration).len(), 8);
         assert_eq!(
             read(Setting::Output)[0],
             "*auto | 2560x1440 for this display"
@@ -1846,12 +1864,38 @@ mod tests {
         assert_eq!(shown(Setting::Output, &small, old).value, "1920x1080");
     }
 
-    /// What the runtime does not take yet reads so and never changes:
-    /// FSR's frame generation; DLSS and FSR upscaling, the frame rate, the
-    /// dark areas' light and pipelines built before play are honoured, each
-    /// upscaler saying when its files are not here, and a borderless window,
-    /// which this build's fullscreen already is, is shown as stored but not
-    /// offered.
+    /// AMD FSR's frame generation says what it needs: its files where they
+    /// are not here, nothing once they are and DLSS upscales, and DLSS or
+    /// FSR upscaling where the game's own upscaler runs, whose depth and
+    /// motion vectors it cannot read.
+    #[test]
+    fn fsr_frames_say_what_they_need() {
+        let mut config = config(PathBuf::from("home"));
+        config.graphics.upscaling = Some(Upscaling::Dlss(DlssMode::Quality));
+        config.graphics.frame_generation = FrameGeneration::Fsr2x;
+        let at = laptop();
+        assert_eq!(
+            shown(Setting::FrameGeneration, &config, at).note_text(),
+            "needs its files · get FSR below"
+        );
+        let amd = Context { fsr: true, ..at };
+        assert_eq!(
+            shown(Setting::FrameGeneration, &config, amd).note_text(),
+            ""
+        );
+        config.graphics.upscaling = Some(Upscaling::Game);
+        let alone = shown(Setting::FrameGeneration, &config, amd);
+        assert_eq!(
+            (alone.note_text().as_str(), alone.brief.as_str()),
+            ("needs DLSS or AMD FSR upscaling", "needs DLSS or FSR")
+        );
+    }
+
+    /// What the runtime does not take yet reads so and never changes: DLSS
+    /// and FSR upscaling, the frame rate, the dark areas' light and
+    /// pipelines built before play are honoured, each upscaler saying when
+    /// its files are not here, and a borderless window, which this build's
+    /// fullscreen already is, is shown as stored but not offered.
     #[test]
     fn honours_what_the_runtime_takes() {
         let mut config = config(PathBuf::from("home"));
@@ -1881,12 +1925,6 @@ mod tests {
         assert_eq!(
             shown(Setting::FrameGeneration, &config, fetched).note_text(),
             ""
-        );
-        let mut fsr_frames = config.clone();
-        fsr_frames.graphics.frame_generation = FrameGeneration::Fsr2x;
-        assert_eq!(
-            shown(Setting::FrameGeneration, &fsr_frames, at).note_text(),
-            NOT_YET_BRIEF
         );
         assert_eq!(
             shown(Setting::FrameRate, &config, at).note_text(),
@@ -2383,12 +2421,13 @@ mod tests {
     }
 
     /// Frame generation follows the card: an RTX 50 lists off and two to
-    /// six frames, DLSS choosing them listed as not in this build yet; an
-    /// RTX 40 off and two; an RTX 30 and any other card off alone, saying
-    /// why; a saved six on an RTX 40 reads held to two, is listed at the
-    /// end unhonoured, and a step takes it to what the card offers; two on
-    /// an RTX 30 reads off on this card; and DLSS's frames without their
-    /// files say so, as upscaling does.
+    /// six frames, DLSS choosing them listed as not in this build yet, then
+    /// AMD FSR's two; an RTX 40 off, two and FSR's; an RTX 30 and any other
+    /// card off and FSR's, a step taking off to FSR's; a saved six on an RTX
+    /// 40 reads held to two, is listed at the end unhonoured, and a step
+    /// takes it to what the card offers; two on an RTX 30 reads off on this
+    /// card; and DLSS's and FSR's frames without their files say so, as
+    /// upscaling does.
     #[test]
     fn frames_follow_the_card() {
         let mut config = config(PathBuf::from("home"));
@@ -2424,27 +2463,32 @@ mod tests {
                     String::from("DLSS 5x | "),
                     String::from("DLSS 6x | "),
                     String::from("DLSS dynamic | not in this build yet"),
+                    String::from(FSR_NO_FILES),
                 ],
-                vec![true, true, true, true, true, true, false]
+                vec![true, true, true, true, true, true, false, true]
             )
         );
         assert_eq!(
             listed(&config, forty).0,
-            [String::from("*off | "), String::from("DLSS 2x | ")]
+            [
+                String::from("*off | "),
+                String::from("DLSS 2x | "),
+                String::from(FSR_NO_FILES)
+            ]
         );
         for context in [thirty, other] {
             assert_eq!(
-                listed(&config, context).0,
-                [String::from("*off | needs an RTX 40 or 50 card")]
+                listed(&config, context),
+                (
+                    vec![String::from("*off | "), String::from(FSR_NO_FILES)],
+                    vec![true, true]
+                )
             );
-            assert_eq!(
-                shown(Setting::FrameGeneration, &config, context).brief,
-                "needs RTX 40 or 50"
-            );
-            assert_eq!(
-                step(Setting::FrameGeneration, &mut config, context, false),
-                NONE
-            );
+            assert_eq!(shown(Setting::FrameGeneration, &config, context).brief, "");
+            let mut stepped = config.clone();
+            let changes = step(Setting::FrameGeneration, &mut stepped, context, false);
+            assert_eq!(changes[0].value.as_deref(), Some("\"fsr-2x\""));
+            assert_eq!(stepped.graphics.frame_generation, FrameGeneration::Fsr2x);
         }
         config.graphics.frame_generation = FrameGeneration::Dlss6x;
         let read = shown(Setting::FrameGeneration, &config, forty);
@@ -2458,9 +2502,10 @@ mod tests {
                 vec![
                     String::from("off | "),
                     String::from("DLSS 2x | "),
+                    String::from(FSR_NO_FILES),
                     String::from("*DLSS 6x | 2x on this card"),
                 ],
-                vec![true, true, false]
+                vec![true, true, true, false]
             )
         );
         assert_eq!(

@@ -7,9 +7,11 @@
 //! the PC's list and textures swapped in, each texture's copy readied as a
 //! compute program's input would be, the output marked written, and AMD's
 //! told the state each is in, from which it moves them and back; then what
-//! the list had set is set again. The game's question of how long its
-//! jitter sequence runs is answered by AMD's. An upscaler the game lets go
-//! of goes once the card is past its last upscaling.
+//! the list had set is set again. While a frame generation runs, each
+//! upscaling's depth and motion vectors are noted for it as DLSS's are
+//! (`super::generation`). The game's question of how long its jitter
+//! sequence runs is answered by AMD's. An upscaler the game lets go of goes
+//! once the card is past its last upscaling.
 
 use std::collections::HashMap;
 use std::ffi::c_void;
@@ -215,7 +217,9 @@ pub fn take(request: &Request, game: usize, asked: Asked, call: &UpscaleCall) ->
 /// game's upscaler `game` made as `asked`, from the game's dispatch `call`:
 /// the textures readied in the order colour, depth, motion vectors,
 /// exposure, reactive mask, transparency mask and output, each set into
-/// the dispatch with the state it is in, and the PC's list set into it.
+/// the dispatch with the state it is in, and the PC's list set into it;
+/// then, while a frame generation runs, its depth and motion vectors
+/// noted for it as DLSS's are, the list carrying the number.
 fn record_at(
     host: &Host,
     list: &mut HostList,
@@ -229,9 +233,10 @@ fn record_at(
         let resource = if given(request, index) {
             let (copy, state) = record::ready(list, request, index)?;
             let resource = ffx::resource(copy.texture(), state);
-            readied.push(copy);
+            readied.push(Some((copy, state)));
             resource
         } else {
+            readied.push(None);
             ffx::no_resource()
         };
         call.set_texture(index, resource);
@@ -245,7 +250,6 @@ fn record_at(
         let mut context = std::ptr::with_exposed_provenance_mut::<c_void>(context);
         Some(ffx::dispatch(api, &mut context, &mut call))
     });
-    drop(readied);
     let code = code.ok_or(Failure::from("AMD made no upscaler for the game's"))?;
     if code != ffx::OK {
         tracing::warn!(target: "d3d12", code, "AMD's upscaler refused a dispatch");
@@ -255,5 +259,16 @@ fn record_at(
         });
     }
     record::note_sizes(request.view.render, request.view.output);
+    if super::generation::noting()
+        && let (Some(Some(depth)), Some(Some(motion))) =
+            (readied.get(record::DEPTH), readied.get(record::MOTION))
+        && let Some(number) = super::generation::note(
+            record::inputs(list, depth, motion),
+            request.view,
+            request.camera,
+        )
+    {
+        list.mark_upscale(number);
+    }
     Ok(())
 }
