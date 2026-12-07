@@ -212,7 +212,8 @@ struct FillUses {
 pub const SLOT_BLOCK: u32 = 64;
 
 /// Scratch slots a list took of a PC heap in a row: the heap, the first
-/// slot, how many it took and how many of them its commands read so far.
+/// slot, how many it took, how many of them its commands read so far, and
+/// whether they went to the card with its submission.
 #[derive(Debug)]
 struct Taken {
     /// The heap.
@@ -223,6 +224,23 @@ struct Taken {
     count: u32,
     /// How many of them its commands read so far, from the first.
     used: u32,
+    /// Whether its list's submission was sent with them.
+    sent: bool,
+}
+
+impl Taken {
+    /// Gives back the slots past those its commands read, which nothing
+    /// will read now, keeping the rest.
+    fn trim(&mut self) {
+        if self.used < self.count {
+            self.heap.give_back_taken(
+                self.first + self.used,
+                (0, self.count - self.used),
+                self.sent,
+            );
+            self.count = self.used;
+        }
+    }
 }
 
 /// A PC list.
@@ -1202,8 +1220,9 @@ impl HostList {
     /// [`SLOT_BLOCK`] the list took of the heap last while it has room,
     /// so the threads recording lists rarely meet on the heap's ring: a
     /// new block of the heap the list keeps, or else `keep` gives, when it
-    /// has none, or exactly `count` where no block is free. None when the
-    /// heap has no such run free.
+    /// has none, or exactly `count` where no block is free, the last
+    /// block's slots its commands did not read given back first, as no
+    /// later take carves from it. None when the heap has no such run free.
     pub fn take_from(
         &mut self,
         heap: &PcHeap,
@@ -1225,6 +1244,9 @@ impl HostList {
             .find(|kept| std::ptr::eq(Arc::as_ptr(kept), heap))
             .cloned();
         let heap = kept.or_else(keep)?;
+        if let Some(last) = self.slots.last_mut() {
+            last.trim();
+        }
         let block = count.max(SLOT_BLOCK);
         let (first, size) = match heap.take_quietly(block) {
             Some(first) => (first, block),
@@ -1235,8 +1257,14 @@ impl HostList {
             first,
             count: size,
             used: count,
+            sent: false,
         });
         Some(first)
+    }
+
+    /// The scratch slots it holds, of every heap.
+    pub fn slots_held(&self) -> u32 {
+        self.slots.iter().map(|taken| taken.count).sum()
     }
 
     /// The scratch slot of a one-view table this list made showing `view`,
@@ -1339,9 +1367,14 @@ impl HostList {
     }
 
     /// Notes the value of the submit fence the submission it goes in was
-    /// given.
+    /// given, and counts the scratch slots it holds as held on the card,
+    /// which takers short of slots may wait for.
     pub fn sent_under(&mut self, value: u64) {
         self.sent_under = self.sent_under.max(value);
+        for taken in self.slots.iter_mut().filter(|taken| !taken.sent) {
+            taken.sent = true;
+            taken.heap.fly(taken.count);
+        }
     }
 
     /// Before its allocator is reset: when its last submission's value is
@@ -1668,8 +1701,18 @@ impl HostList {
         for taken in self.slots.drain(..) {
             taken
                 .heap
-                .give_back_taken(taken.first, (taken.used, taken.count));
+                .give_back_taken(taken.first, (taken.used, taken.count), taken.sent);
         }
+    }
+
+    /// Lets go, once the card has run it, of what it holds only while it
+    /// may run, spec 05 3.25.3: its scratch slots given back, and the
+    /// tables and one-view tables made in them forgotten, as nothing is
+    /// recorded into it before its reset; the rest waits for the reset.
+    pub fn let_slots_go(&mut self) {
+        self.tables.reset();
+        self.one_views.clear();
+        self.give_back_slots();
     }
 
     /// Keeps the pooled upload buffer `buffer`, which a recorded command
@@ -1794,7 +1837,9 @@ impl HostList {
         crate::output::card_times::work(host, &self.list, &mut self.card_times, program);
     }
 
-    /// Closes the list.
+    /// Closes the list, the scratch slots of its last block its commands
+    /// did not read given back, as nothing records into it again before
+    /// its reset.
     ///
     /// # Errors
     ///
@@ -1806,6 +1851,9 @@ impl HostList {
         self.left_open = (0, 0);
         self.indirect.close(&self.list);
         crate::output::card_times::close(&self.list, &mut self.card_times);
+        if let Some(last) = self.slots.last_mut() {
+            last.trim();
+        }
         self.open = false;
         check("Close", unsafe { self.list.Close() })
     }

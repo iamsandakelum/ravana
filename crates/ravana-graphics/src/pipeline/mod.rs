@@ -31,6 +31,7 @@ pub mod record;
 pub mod replace;
 pub mod root;
 pub mod samplers;
+pub mod scratch;
 pub mod shipped;
 pub mod state;
 pub mod translation;
@@ -72,6 +73,8 @@ pub struct Shader {
     pub bytes: Vec<u8>,
     /// Its translation, once made.
     pub translation: translation::Slot,
+    /// A pixel shader's quad-mask forms, once made.
+    pub masked: translation::Masked,
     /// The title program it is, for a compute container the fill light
     /// follows.
     pub fill_light: Option<crate::draw::fill_light::Program>,
@@ -97,6 +100,7 @@ pub fn intern(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
             short,
             bytes: bytes.to_vec(),
             translation: translation::Slot::default(),
+            masked: translation::Masked::default(),
             fill_light,
         })
     });
@@ -160,6 +164,7 @@ pub(crate) static TABLE: Table = Table({
         object::release::<Pipeline> as *const (),
     );
     slots[7] = object::get_device::<Pipeline> as *const ();
+    slots[11] = scratch::wave_scratch as *const ();
     slots
 });
 

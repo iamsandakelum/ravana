@@ -520,7 +520,8 @@ impl<'a> Attempt<'a> {
     }
 
     /// Lowers every block: a block for each reachable block, the counters
-    /// of the loops, the input registers in the entry block, every block in
+    /// of the loops, the input registers in the entry block, a quad-mask
+    /// form's discard of the pixels its quad mask leaves out, every block in
     /// reverse postorder, then the joins; at a dispatch counted in threads
     /// the entry block leaves the program for a thread past the count, and
     /// at a folded dispatch for a group past the groups asked for.
@@ -538,6 +539,9 @@ impl<'a> Attempt<'a> {
         }
         self.loop_headers(&order);
         self.inputs();
+        if self.native.stage == Stage::Ps && self.switches.quad_mask.is_some() {
+            self.keep_quad_mask().map_err(|reason| refused(0, reason))?;
+        }
         let prologue = self.mesh.map(|outputs| {
             let start = self.out.module.block();
             self.current = start;
@@ -1183,7 +1187,7 @@ fn shape(native: &native::Program, input: &LowerInput<'_>) -> Result<Shape, &'st
             early_depth: EarlyDepth::of(
                 *shader_control,
                 &input.signatures.outputs,
-                input.switches.early_depth,
+                input.switches.early_depth && input.switches.quad_mask.is_none(),
             )
             .given(),
         }),

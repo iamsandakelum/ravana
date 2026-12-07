@@ -151,11 +151,16 @@ pub enum HostWord {
     /// into rows of 65,535 groups, the card's most along an axis; 0 for a
     /// dispatch the host did not fold.
     DispatchFold,
+    /// The pixels of each 2 by 2 quad a draw keeps, a bit each: bit
+    /// `(x & 1) | (y & 1) << 1` for the pixel at render-target column x and
+    /// row y. A pixel program's quad-mask form reads it, for the draws the
+    /// console limits to some pixels of each quad.
+    QuadMask,
 }
 
 impl HostWord {
     /// Every host word, by code.
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 11] = [
         Self::CopiesBase,
         Self::ViewAddressLow,
         Self::ViewAddressHigh,
@@ -166,6 +171,7 @@ impl HostWord {
         Self::TableAddressLow,
         Self::TableAddressHigh,
         Self::DispatchFold,
+        Self::QuadMask,
     ];
 
     /// Its code.
@@ -244,11 +250,11 @@ mod tests {
     #[test]
     fn numbers_host_words() {
         let codes: Vec<u32> = HostWord::ALL.iter().map(|word| word.code()).collect();
-        assert_eq!(codes, (0x100..=0x109).collect::<Vec<_>>());
+        assert_eq!(codes, (0x100..=0x10A).collect::<Vec<_>>());
         for word in HostWord::ALL {
             assert_eq!(HostWord::of(word.code()), Some(word));
         }
-        assert_eq!(HostWord::of(0x10A), None);
+        assert_eq!(HostWord::of(0x10B), None);
         assert_eq!(HostWord::of(0xFF), None);
     }
 

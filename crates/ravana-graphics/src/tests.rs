@@ -38,6 +38,7 @@ mod ring;
 mod root_views;
 mod rounds;
 mod samplers;
+mod scratch;
 mod standin;
 mod starts;
 mod steps;
@@ -46,6 +47,7 @@ mod tokens;
 mod twin_draws;
 mod twins;
 mod values;
+mod view_clears;
 mod waits;
 mod xg;
 

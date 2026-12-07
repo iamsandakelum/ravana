@@ -8,7 +8,7 @@
 use std::time::Duration;
 
 use ravana_core::panel::{
-    COLOURED, Glyphs, LOWEST, NARROWEST, PLAIN, Palette, Surface, base, bottom, square_glyph,
+    COLOURED, Glyphs, LOWEST, NARROWEST, PLAIN, Palette, Surface, Tone, base, bottom, square_glyph,
     stray_glyphs, visible_width,
 };
 use ravana_core::progress::{Glance, Unit};
@@ -1174,6 +1174,52 @@ fn glance(name: &'static str, mark: Mark, done: u64, total: u64, rate: Option<f6
         total,
         rate,
     }
+}
+
+/// While the warm before play builds, its lines sit under the pipelines
+/// row as `ravana warm` shows them: what it built, queued, refused and set
+/// aside, then its workers; once warmed they are gone.
+#[test]
+fn warm_lines_sit_under_the_pipelines_row() {
+    let mut model = Model::new(header(), Some(PANEL_VIEW));
+    model.happened(Step::Prepared(at(0.3)), at(0.3));
+    let building = [
+        glance("shaders", Mark::Done, 26_503, 26_503, None),
+        glance("pipelines", Mark::Busy, 143, 2_314, Some(5.8)),
+    ];
+    model.warming(&building, at(1.5));
+    model.warm_lines = vec![
+        vec![
+            (Tone::Quiet, String::from("built ")),
+            (Tone::Done, String::from("143")),
+            (Tone::Quiet, String::from(" · queued 2,171")),
+        ],
+        vec![
+            (Tone::Quiet, String::from("workers ")),
+            (Tone::Plain, String::from("3 of 16 building")),
+        ],
+    ];
+    let detailed = draw(&model, at(30.0), 81, 40, &PLAIN);
+    let row = detailed
+        .iter()
+        .position(|line| line.starts_with("│ ● pipelines "))
+        .unwrap();
+    let indent = " ".repeat(14);
+    assert!(
+        detailed[row + 1].starts_with(&format!("│ {indent}built 143 · queued 2,171 ")),
+        "{detailed:#?}"
+    );
+    assert!(
+        detailed[row + 2].starts_with(&format!("│ {indent}workers 3 of 16 building ")),
+        "{detailed:#?}"
+    );
+    model.happened(Step::Warmed(2_314, 2_314), at(60.0));
+    model.warming(&building, at(60.5));
+    let after = draw(&model, at(61.0), 81, 40, &PLAIN);
+    assert!(
+        !after.iter().any(|line| line.contains("3 of 16 building")),
+        "{after:#?}"
+    );
 }
 
 /// The warm before play draws in the run's panel: while the shaders are

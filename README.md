@@ -18,28 +18,23 @@ game's own code on your PC.
 <a href="https://github.com/iamsandakelum/ravana/releases"><img alt="Latest release" src="https://img.shields.io/github/v/release/iamsandakelum/ravana?include_prereleases&style=flat-square&label=download&color=2EA043"></a>
 
 <sub><b>WORKS TODAY</b></sub><br>
-<img alt="The story loads and plays" src="https://img.shields.io/badge/the%20story-loads%20and%20plays-2EA043?style=flat-square">
-<img alt="DLSS 4.5 (310.9.16) Super Resolution and DLAA, model M by default on RTX 40 and 50" src="https://img.shields.io/badge/DLSS%204.5-Super%20Resolution%20%C2%B7%20DLAA%20%C2%B7%20model%20M-2EA043?style=flat-square&logo=nvidia&logoColor=white">
+<img alt="DLSS 4.5 Super Resolution and DLAA" src="https://img.shields.io/badge/DLSS%204.5-Super%20Resolution%20%C2%B7%20DLAA-2EA043?style=flat-square&logo=nvidia&logoColor=white">
 <img alt="DLSS Frame Generation, 2x on RTX 40 and up to 6x on RTX 50" src="https://img.shields.io/badge/DLSS%20Frame%20Generation-2%C3%97%20to%206%C3%97-2EA043?style=flat-square&logo=nvidia&logoColor=white">
-<img alt="NVIDIA Image Scaling sharpening of DLSS's picture" src="https://img.shields.io/badge/NVIDIA%20Image%20Scaling-sharpening%20with%20DLSS-2EA043?style=flat-square&logo=nvidia&logoColor=white">
+<img alt="NVIDIA Image Scaling" src="https://img.shields.io/badge/NVIDIA%20Image%20Scaling-sharpening-2EA043?style=flat-square&logo=nvidia&logoColor=white">
 <img alt="DirectStorage with zlib and BCPack" src="https://img.shields.io/badge/DirectStorage-zlib%20%2B%20BCPack-2EA043?style=flat-square">
 <img alt="Xbox controllers" src="https://img.shields.io/badge/Xbox%20controllers-supported-2EA043?style=flat-square&logo=xbox&logoColor=white">
-<img alt="Keyboard and mouse in menus and in play" src="https://img.shields.io/badge/keyboard%20%26%20mouse-menus%20%C2%B7%20play-2EA043?style=flat-square">
-<img alt="Key prompts that show your keys" src="https://img.shields.io/badge/key%20prompts-your%20keys-2EA043?style=flat-square">
-<img alt="In-game counter and panels on F1, F2 and F3" src="https://img.shields.io/badge/in--game%20panels-F1%20%C2%B7%20F2%20%C2%B7%20F3-2EA043?style=flat-square">
-<img alt="The in-game menu on F4, every page" src="https://img.shields.io/badge/in--game%20menu-F4%2C%20every%20page-2EA043?style=flat-square">
-<img alt="A launch screen with Ravana's settings and the game's own" src="https://img.shields.io/badge/launch%20screen-Ravana%27s%20%2B%20the%20game%27s%20settings-2EA043?style=flat-square">
-<img alt="2160p, 1440p or 1080p output, as the display takes" src="https://img.shields.io/badge/output-2160p%20%C2%B7%201440p%20%C2%B7%201080p-2EA043?style=flat-square">
-<img alt="G-SYNC, FreeSync and VRR" src="https://img.shields.io/badge/variable%20refresh-G--SYNC%20%C2%B7%20FreeSync%20%C2%B7%20Adaptive--Sync-2EA043?style=flat-square">
-<img alt="Hybrid processors, performance and efficiency cores" src="https://img.shields.io/badge/hybrid%20CPUs-P%20%2B%20E%20cores-2EA043?style=flat-square">
-<img alt="The opening's movie cards play to their end at any frame rate" src="https://img.shields.io/badge/opening%20movies-play%20to%20the%20end-2EA043?style=flat-square">
-<img alt="NVIDIA Aftermath crash dumps of a lost graphics card, when asked for" src="https://img.shields.io/badge/NVIDIA%20Aftermath-crash%20dumps-2EA043?style=flat-square&logo=nvidia&logoColor=white">
+<img alt="Keyboard and mouse, rebindable, with key prompts" src="https://img.shields.io/badge/keyboard%20%26%20mouse-rebindable%20%C2%B7%20key%20prompts-2EA043?style=flat-square">
+<img alt="In-game overlay and menu on F1 to F4" src="https://img.shields.io/badge/in--game%20overlay-F1%20to%20F4-2EA043?style=flat-square">
+<img alt="Launcher with settings and saves" src="https://img.shields.io/badge/launcher-settings%20%C2%B7%20saves-2EA043?style=flat-square">
+<img alt="Output up to 2160p" src="https://img.shields.io/badge/resolution-up%20to%202160p-2EA043?style=flat-square">
+<img alt="G-SYNC, FreeSync and Adaptive-Sync" src="https://img.shields.io/badge/variable%20refresh-G--SYNC%20%C2%B7%20FreeSync%20%C2%B7%20Adaptive--Sync-2EA043?style=flat-square">
+<img alt="NVIDIA Aftermath crash dumps" src="https://img.shields.io/badge/NVIDIA%20Aftermath-crash%20dumps-2EA043?style=flat-square&logo=nvidia&logoColor=white">
 
 <sub><b>ON THE WAY</b></sub><br>
-<img alt="A steady 30 frames per second in the story, in progress" src="https://img.shields.io/badge/30%20fps%20in%20the%20story-in%20progress-D29922?style=flat-square">
-<img alt="DXR hardware-accelerated ray tracing on the RT cores, being checked in play" src="https://img.shields.io/badge/DXR%20hardware%20ray%20tracing-RT%20cores%20%C2%B7%20checking%20in%20play-D29922?style=flat-square&logo=nvidia&logoColor=white">
+<img alt="Native 30 fps, in progress" src="https://img.shields.io/badge/native%2030%20fps-in%20progress-D29922?style=flat-square">
+<img alt="DXR hardware ray tracing, in testing" src="https://img.shields.io/badge/DXR%20ray%20tracing-in%20testing-D29922?style=flat-square&logo=nvidia&logoColor=white">
+<img alt="AMD FSR upscaling and frame generation, in testing" src="https://img.shields.io/badge/AMD%20FSR-in%20testing-D29922?style=flat-square&logo=amd&logoColor=white">
 <img alt="NVIDIA Reflex, planned" src="https://img.shields.io/badge/NVIDIA%20Reflex-planned-6E7681?style=flat-square&logo=nvidia&logoColor=white">
-<img alt="AMD FSR upscaling and frame generation, being checked in play" src="https://img.shields.io/badge/AMD%20FSR-upscaling%20%C2%B7%20frame%20generation-D29922?style=flat-square&logo=amd&logoColor=white">
 
 <b><a href="#getting-started">Get started</a></b> ·
 <a href="#what-you-need">What you need</a> ·
@@ -47,7 +42,6 @@ game's own code on your PC.
 <a href="#settings">Settings</a> ·
 <a href="#faq">FAQ</a> ·
 <a href="#troubleshooting">Troubleshooting</a> ·
-<a href="#status">Status</a> ·
 <a href="#for-developers">For developers</a> ·
 <a href="#forking">Forking</a>
 
@@ -61,7 +55,7 @@ game's own code on your PC.
 > with less memory and no stutter. Today it loads the story and draws it on the
 > graphics card, upscaled by DLSS, with sound, a controller or the keyboard and
 > mouse. The frame rate, still well short of 30, and the last faults in the
-> picture are what is being fixed now. [Status](#status) lists exactly what works.
+> picture are what is being fixed now. The badges above show what works today.
 
 > [!WARNING]
 > **Graphics card with 8 GB of memory or less? Use the Series S profile.** Pick
@@ -133,8 +127,7 @@ being comfortably playable:
 > [!NOTE]
 > Ravana's column describes how Ravana is built. The story loads and plays on
 > Ravana, but its frame rate is still short of 30, so that row is still a goal. Each goal rests
-> on the [measurements](#measured-on-the-reference-laptop) taken so far, and the
-> [status list](#status) shows what is done.
+> on the [measurements](#measured-on-the-reference-laptop) taken so far.
 
 ## What you need
 
@@ -1051,7 +1044,8 @@ Ravana works out from the light the visible surfaces send out.
 
 | Switch | Values | Default | What it does |
 |---|---|---|---|
-| `RAVANA_DYNAMIC_SLOTS` | a number of view slots, 262,144 or more | 393,216 on cards capped at a million views; elsewhere what the game's heap leaves, up to 1,048,576 | How many slots of the card's view heap are kept for the tables Ravana builds for each draw. Raise it if the log says *no free scratch descriptor slots* |
+| `RAVANA_DYNAMIC_SLOTS` | a number of view slots, 262,144 or more | 262,144 on cards capped at a million views, the rest of the heap kept for the game's own views; elsewhere what the game's heap leaves, up to 1,048,576 | How many slots of the card's view heap are kept for the tables Ravana builds for each draw. A list holds the slots its tables read until the card has run it. On a capped card more for the tables leaves fewer for the game's views: raise it only if the log says *no free scratch descriptor slots* even with `RAVANA_SCRATCH_WAIT` |
+| `RAVANA_SCRATCH_WAIT` | milliseconds, 0 to 1,000 | 100 | When a draw's table finds no run of free slots for the tables Ravana builds while lists the card is still running hold enough, it waits up to this long for the card to finish them and give their slots back, rather than dropping the draw. `0` drops it at once, as before. A line a minute says how many of those slots are kept, taken, the most taken at once, held by lists on the card, refused and waited for |
 | `RAVANA_SAME_RECORDS` | `0` | on | Descriptor copies write only the slots that differ. `0` copies every slot whole |
 | `RAVANA_COPIES_TO_ROUNDS` | `1` | off | Descriptor copies, which the game makes for every draw from its render threads, leave the card's views to the pass before the next submission and to the draws that read them, as the views it copies as bytes into its placed heaps are, instead of making them on the copying thread, where each waited behind Ravana's own threads. A line a frame counts the copies, their slots, the time the copying threads spent in them and the views those passes made from copies into Ravana's own heaps. Off until runs show it right |
 | `RAVANA_BUFFER_VIEWS_FOR_DRAWS` | `1` | off | Constant and buffer views the game writes, or copies into its heaps, are made only for the draws that read them: nothing is looked up for them before, no copy of the game's memory is found or made for them nor its window on the card, and the slot reads nothing until a draw asks for it. Off until runs show it right |
@@ -1163,7 +1157,7 @@ Ravana works out from the light the visible surfaces send out.
 | `RAVANA_CLAMP_PASS_CALLS` | `1` | off | The checks' shared pass closes on every call of the game's that records, its barriers and the state it sets among them, as it did before it closed on the game's copies and clears alone: many more passes, each a wait on the card, to set beside the default |
 | `RAVANA_CARD_AWAKE` | `0`, `turns` | on | Keeps the card's clocks up between the game's submissions: while one went out in the last quarter second, a small counting program runs on a compute queue of its own, so the driver never sees the card idle and lowers its clocks. `turns` keeps it on and off by turns of 20 seconds, said in the log at each change, to compare the two in one run |
 | `RAVANA_CARD_STAMPS` | `1` | off | Stamps each submission with the card's own clock and tells a line a second of how long the card worked on our submissions and stood between them, a frame, apart from the time Windows takes to hand each over, which the frame line's card time holds |
-| `RAVANA_CARD_LEDGER` | `1` | off | Counts each of Ravana's own buffers, textures made apart from the pool's blocks and colour twins by the line of code that asked for it, until it goes, and tells every five seconds where the card's memory goes by maker: the pool's blocks, each maker's mebibytes and objects, the descriptor heaps, ray tracing's slabs, frame generation's estimate and what none of them names (the driver's own, the libraries' and the swap chain's), beside the game's alias pool size; the alias pool's copies beside the title memory they stand for, and the allotments' buffers by how full they are; and what holds the texture blocks: blocks by how full they are, their largest free ranges, and the bytes copies in use, idle copies and streamed levels hold in them. For finding what holds the card's memory |
+| `RAVANA_CARD_LEDGER` | `1` | off | Ravana counts each of its own buffers, textures made apart from the pool's blocks and colour twins by the line of code that asked for it, until it goes, whatever this says; with it, lines of their own tell every five seconds where the card's memory goes by each such line: the pool's blocks, each maker's mebibytes and objects, the descriptor heaps, ray tracing's slabs, frame generation's estimate and what none of them names (the driver's own, the libraries' and the swap chain's), beside the game's alias pool size; the alias pool's copies beside the title memory they stand for, and the allotments' buffers by how full they are; and what holds the texture blocks: blocks by how full they are, their largest free ranges, and the bytes copies in use, idle copies and streamed levels hold in them. For finding what holds the card's memory |
 | `RAVANA_CARD_TIMES` | `1` | off | Stamps the card's clock in the game's lists each time the program their work runs changes, and tells a line a second of the twenty programs the card spent longest on, by their stages' short hashes, with milliseconds and calls a frame and their share of the card time measured; Ravana's fill light counts as one. A list's start counts from its reset to what it records first, Ravana's lead-in lists, their uploads and the moves of the copies their lists name, count as `lead-in`, and the game's barriers before a list's first work count apart as `title barriers before work`; the line also tells the lists started and the lead-ins a frame. Read a frame or two late, for finding what holds the card |
 | `RAVANA_TITLE_WAITS` | `1` | off | Times where the game's own threads wait, on the supported build: at each frame's end for the frame before, for every frame in flight, at the present, in flushes that wait for the card, synchronous read-backs, drains and waits for all queues, and on a list ring with no list free; its submissions and async batches too, and every wait on the card's fences, inside those or outside them. A line a second tells the calls and milliseconds of each, a frame, and the faults taken on the console's monitor and wait instructions the card waits spin on, for finding what the game stands behind |
 | `RAVANA_FENCE_SLEEP` | `1` | off | The game's waits on its card fences sleep until the fence's value is reached, woken the moment it is set, instead of the game's own loop, which watches the value with the console's monitor and wait instructions, two faults Ravana answers on each pass, and never gives its processor core away for the whole wait, the frame-end wait included. A lost device still goes to the game's own wait, which reports it. On the supported build, its code checked first. Off until runs show it right |
@@ -1175,6 +1169,7 @@ Ravana works out from the light the visible surfaces send out.
 | `RAVANA_HOLD` | `seconds,length`, such as `98,6` | none | Holds every timeline still for that many seconds from that many seconds after the game opens its input, so a cutscene's camera and people stop while its frames are still drawn, for measuring how the picture changes when nothing moves. The start and the end are logged. It works through the movie cards' pacing, so `RAVANA_TITLE_PACE=0` turns it off too |
 | `RAVANA_TITLE_SYNC_TRACE` | `1` | off | Traces the movie cards' playback for finding stutter: each pass the movie thread makes over a card in its first six seconds, with the frame, the frames it moved on and the pass's milliseconds, and a line a second while a card plays with its passes, their average and longest milliseconds, the frames they moved on, the most in one pass and the passes that moved it on by none |
 | `RAVANA_SCISSOR_TEST` | `full` | the game's scissors | Widens every scissor to the whole target, to tell geometry that is clipped from geometry never drawn |
+| `RAVANA_QUAD_MASK` | `0` | on | Draws keep to the pixels the game's quad sample mask keeps, as on the console: the game fades one level of an object's detail into the next by drawing both with complementary masks over each 2x2 block of pixels, a quarter more of the new one every few frames, and fades things in and out the same way. A draw under such a mask runs a copy of its pipeline whose pixel shader drops the pixels the mask leaves out, made the first time it is needed and drawn whole until then, and a draw keeping no pixel is skipped; every other draw is untouched. A line a second counts these draws. `0` draws them whole, both levels at once, which shows as speckled, flickering distant trees, railings and edges |
 | `RAVANA_LIST_POOL` | `0` | on | Command lists that have run are reset and kept, up to 512. `0` makes a new one every time, which costs tens of milliseconds a frame |
 | `RAVANA_FRESH_OPEN` | `0` | on | Each submission leaves a game list's fresh card list open and empty for the game's next reset. `0` closes it at once |
 | `RAVANA_QUEUE_WAIT` | `0` | on | Queues honour the game's fence waits and the memory waits its lists record. `0` ignores both, only for finding a hang |
@@ -1414,7 +1409,7 @@ the screen's edge.
 |---|---|
 | <kbd>F1</kbd> | Shows or hides the counter, a small pill in the top left corner: `30 FPS`, the frame rate the game draws, and only while frame generation makes frames `, 61 FG (x2)`, the rate it shows and the frames it shows for each one drawn; its dot is gold at 30 or more, ember below and crimson below 20 |
 | <kbd>F2</kbd> | Shows or hides the full panel |
-| <kbd>F3</kbd> | Shows or hides the extended figures, beside the full panel: where the frame goes, as a bar of the submitting thread's preparing with its longest parts in rows, the list threads' time and a call's cost, and the card's busy time; where the card's memory goes, as a bar of textures, the room in their blocks, the copies' card sides, what was made apart and the rest against the budget, and the copies against Ravana's line on the card and in the PC's memory; the submission line, what goes up to the card and comes back with the reading from disk, what held a frame, and the draws and any left out |
+| <kbd>F3</kbd> | Shows or hides the extended figures, beside the full panel: where the frame goes, as a bar of the submitting thread's preparing with its longest parts in rows, the list threads' time and a call's cost, and the card's busy time; where the card's memory goes, as a bar of textures, the room in their blocks, Ravana's buffers on the card, what was made apart and the rest against the budget, the card's memory Windows moved into the PC's memory for want of budget (spilled, which the card reads over the bus), Ravana's own memory in the PC's memory against all the card reads there, and the copies against Ravana's line on the card; the submission line, what goes up to the card and comes back with the reading from disk, what held a frame, and the draws and any left out |
 | <kbd>F4</kbd> | Opens or closes the settings menu, a panel like the others at the top in the middle of the picture, or beside the other panels when they show; on a controller, press both sticks together. While it is open the game gets no keys, mouse or controller |
 
 The full panel stands in the top left corner, about half as wide as it is
@@ -1767,86 +1762,6 @@ NVIDIA card, run `ravana get aftermath` once, set `RAVANA_AFTERMATH` to a folder
 (`$env:RAVANA_AFTERMATH = "C:\dumps"`) and play to the loss again. Send the
 newest log with everything that folder then holds: the `.nv-gpudmp` dump, its
 `.json` and the `.nvdbg` files. Unset it afterwards, as it slows shader builds.
-
-## Status
-
-**What plays today**
-- [x] The game boots on Ravana, as its own process at its console address, with Ravana's runtime inside it
-- [x] The game runs through a five-minute test at its own 30 frames per second without a crash, with sound
-- [x] The game's menus and the intro video drawn on the graphics card
-- [x] Controllers, and the keyboard and mouse in menus and the first screens, every key changeable in `ravana.toml`
-- [x] Full screen on the NVIDIA card at the display's own resolution, with frames straight to the display
-- [x] Saves, kept safe in Ravana's data folder
-- [x] The opening's movie cards, the game's name card among them, play to their end at any frame rate (`RAVANA_TITLE_SYNC`)
-- [x] The keyboard and mouse in play, with prompts that show your keys in the game's own icon style
-- [x] The in-game menu (<kbd>F4</kbd>): Ravana's settings and the game's own, taking hold while you play, with search, Stats and About
-- [x] The story, loaded and drawn on the graphics card, upscaled by DLSS
-- [ ] **The story's picture and speed** ← the frame rate, still short of 30, is what is being fixed now; bright window, door and hair edges flickering under DLSS have their fixes in this release (the scene drawn on 16-pixel lines, NIS kept within its neighbours), being checked in play
-
-<details>
-<summary><b>In detail</b></summary>
-
-**Console services** *(done)*
-- [x] Memory, drives and files, DirectStorage, sound, the game runtime's services, the window and the network guard
-- [x] The game's own libraries, loaded and started by Ravana
-- [x] Network kept off: the game never reaches the internet, not even its crash uploader
-- [x] Input system: one controller that is your controllers, keyboard and mouse together
-- [x] The console's texture packing, BCPack, unpacked bit for bit for every format the game uses, once you import its tables
-- [x] The store's queries, answered as an offline console: the game is owned outright, with no add-ons
-- [x] The keyboard and mouse checked in play, with the prompts
-- [ ] One-to-one mouse aim as the default, and a controls page in a menu
-
-**Shader translator**
-- [ ] The console's 64-lane programs lowered to the PC's 32-lane waves
-  - [x] Every shader the game ships read and its console graphics code decoded, with nothing unknown (`ravana shaders`)
-  - [x] PC shader programs written entirely by Ravana (no Microsoft compiler needed)
-  - [x] 25,682 of the 25,694 programs it takes are translated
-  - [x] Every translated program passes Microsoft's validator, except 71 mesh programs whose output is larger than the validator's 32 KiB limit for mesh programs
-  - [ ] The last 12 programs (in progress)
-
-**Graphics** ← it draws the story; its picture and frame rate are being fixed
-- [x] Device, queues, fences and command lists
-- [x] The game's memory copied for the card, refreshed with only what the game wrote since
-- [x] Descriptor heaps on the card, with render-target, depth and buffer views
-- [x] Texture copies on the card, with the game's clears and barriers, kept within the card's and the PC's room
-- [x] Pipelines built by background workers, and ahead of play by `ravana warm` from the book of those the game made
-- [x] Screen output, with the frame rate, the time a frame takes and the draws a frame in the window's title
-- [x] Ray tracing off, the default, or the game's own rays on the shader cores, chosen on the launch screen and in the in-game menu (`[graphics] ray_tracing`)
-- [x] Light for the places ray tracing would reach while it is off, estimated from each frame (`[graphics] dark_areas`)
-- [x] DLSS Super Resolution and DLAA in place of the game's own upscaler, through NVIDIA Streamline, with model M by default on RTX 40 and 50 (`[graphics] dlss_preset`)
-- [x] NVIDIA Image Scaling's sharpening of DLSS's picture at the strength set, none by default, as on the console (`[graphics] sharpening`)
-- [x] DLSS Frame Generation: 2x on RTX 40, up to 6x on RTX 50, every generated frame taken by DLSS
-- [ ] Frame generation given the game's picture without its interface and the game's own camera, so the interface stays clean and turns warp less (in progress)
-- [ ] AMD FSR upscaling in place of the game's own, through AMD's FidelityFX (`[graphics] upscaling = "fsr-quality"` and the other FSR modes): built, being checked in play
-- [ ] AMD FSR frame generation, two frames for each drawn on any card, beside DLSS or FSR upscaling, presented by AMD's swap chain (`[graphics] frame_generation = "fsr-2x"`): built, being checked in play
-- [ ] DXR hardware-accelerated ray tracing (`RAVANA_RAY_TRACING=hardware`): the game's structures built on the card with DXR 1.1 and compacted, and the walks of every traced program (global illumination, reflections, shadows) run as ray queries on the RT cores; being checked in play; structures are built from checked copies of the game's triangles, so a triangle past its vertex count no longer stops the card
-- [ ] The game's draws on the card: draws, dispatches, copy commands and memory read by address are in; the passes that bind resources by index are being written (in progress)
-
-</details>
-
-**The program and its screens**
-- [x] PC and dump check (`ravana doctor`)
-- [x] Double-click `ravana.exe` in the dump's folder to play: it finds the game itself
-- [x] Live panel while the game runs: frame pacing, memory, pipelines, streaming and news in plain words, then a summary of the run
-- [x] Clear, coloured log with a start-up banner, in the window when run from a script
-- [x] Live progress panel for long work: a bar, counts, speed and time left for every stage
-- [x] Single-file build (`cargo xtask dist`)
-- [x] Optional downloads with signature and hash checks (`ravana get`, or their rows on the launch screen)
-- [x] Every screen of `ravana.exe` in the live panel's look
-  - [x] `ravana doctor`, `ravana paths`, `ravana controls`, `ravana get`, `ravana census`, `ravana shaders` and the error screens
-  - [x] The warm-up panel, and the run's log view: nothing above the panel, <kbd>L</kbd> switches to every line above a compact panel and back, and a line that repeats shows once with its count
-  - [x] The help: `ravana --help`, `ravana COMMAND --help` and `ravana help COMMAND`, built from the command line's own definition
-- [x] A launch screen when you double-click `ravana.exe` or type `ravana`: Ravana's settings, the game's own with the console's values, the optional downloads, your saves and your logs
-- [x] In-game counter (<kbd>F1</kbd>), full panel (<kbd>F2</kbd>) and extended figures (<kbd>F3</kbd>)
-- [x] NVIDIA Aftermath crash dumps of a lost graphics card, for bug reports (`RAVANA_AFTERMATH`, `ravana get aftermath`)
-- [x] In-game menu (<kbd>F4</kbd>): pages, search, keyboard, mouse and controller, with Ravana's own settings, the game's own (taking hold while you play), Stats and About
-
-**What comes after**
-- [ ] The start screen in full
-- [ ] The story at a steady 30 fps on the reference laptop
-- [ ] One-to-one mouse aim as the default
-- [ ] Every shader and pipeline prepared before first play
-- [ ] Ray tracing decision and visual comparison with the console
 
 ## Measured on the reference laptop
 

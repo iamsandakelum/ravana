@@ -30,6 +30,7 @@ pub mod own;
 pub mod owned;
 pub mod pieces;
 pub mod readbacks;
+pub mod spill;
 pub mod streamed;
 pub mod table;
 pub mod tag;

@@ -2,6 +2,7 @@
 
 pub mod accessibility;
 pub mod audio;
+pub mod card_memory;
 pub mod clock;
 pub mod console;
 pub mod cpu;

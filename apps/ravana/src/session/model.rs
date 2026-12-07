@@ -6,7 +6,7 @@ use std::collections::VecDeque;
 use std::time::Duration;
 
 use ravana_core::logging::Logged;
-use ravana_core::panel::{self, Tone};
+use ravana_core::panel::{self, Piece, Tone};
 use ravana_core::progress::{self, Glance};
 use ravana_core::relay::{Event, Level, Record, Tick};
 
@@ -508,6 +508,9 @@ pub(crate) struct Model {
     /// The warm before play and the pipelines it builds, which the
     /// pipelines row shows until the game starts.
     pub(crate) warm: Warm,
+    /// The warm before play's lines under its pipelines while it runs: what
+    /// it built, queued, refused and set aside, and its workers.
+    pub(crate) warm_lines: Vec<Vec<Piece>>,
     /// The console window the panel is drawn in.
     pub(crate) window: Window,
     /// Things already told.
@@ -1510,10 +1513,11 @@ impl Model {
                 crate::warm::SHADERS => "translating shaders ahead of play",
                 crate::warm::RECORD => "recording the book of pipelines",
                 crate::warm::BOOK => "reading the book of pipelines",
-                crate::warm::LIBRARY => "keeping the pipelines built in the library",
+                crate::warm::LIBRARY => "keeping the pipelines built for the next start",
                 _ => "building pipelines ahead of play",
             };
-            let detail = if busy.total == 0 {
+            let counted = matches!(busy.name, crate::warm::SHADERS | crate::warm::PIPELINES);
+            let detail = if busy.total == 0 || !counted {
                 String::new()
             } else {
                 progress::part(busy.unit, busy.done, busy.total)

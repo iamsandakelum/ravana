@@ -16,7 +16,7 @@ tempfile.workspace = true
 
 [dev-dependencies.windows]
 workspace = true
-features = ["Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D12"]
+features = ["Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D12", "Win32_Graphics_Dxgi_Common"]
 
 [dependencies.windows]
 workspace = true

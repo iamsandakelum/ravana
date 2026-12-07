@@ -202,6 +202,7 @@ fn during(ready: &Ready, quiet: &Quiet) -> Result<()> {
         quiet: Some(quiet.clone()),
         together: false,
         set_aside: AtomicU64::new(0),
+        planned_book: std::sync::OnceLock::new(),
     };
     for (place, plan) in (1..).zip(&work.shipped) {
         if quiet.stopped() {
