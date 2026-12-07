@@ -170,8 +170,16 @@ mod tests {
         assert!(holds_back(Held::All, second, LISTS));
         assert!(!holds_back(Held::SecondList, first, LISTS));
         assert!(holds_back(Held::SecondList, second, LISTS));
-        assert!(holds_back(Held::SecondList, LISTS + GRAPH_LIST_BYTES, LISTS));
-        assert!(!holds_back(Held::SecondList, LISTS + 2 * GRAPH_LIST_BYTES, LISTS));
+        assert!(holds_back(
+            Held::SecondList,
+            LISTS + GRAPH_LIST_BYTES,
+            LISTS
+        ));
+        assert!(!holds_back(
+            Held::SecondList,
+            LISTS + 2 * GRAPH_LIST_BYTES,
+            LISTS
+        ));
         assert!(!holds_back(Held::SecondList, LISTS - 104, LISTS));
     }
 
