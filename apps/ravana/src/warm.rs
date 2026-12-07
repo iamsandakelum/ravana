@@ -791,6 +791,9 @@ struct Shared<'a> {
     stage: Arc<Stage>,
     /// Whether its records are counted on the one count every book adds to.
     together: bool,
+    /// The book of created pipelines' share of the one count, planned
+    /// before anything was built.
+    planned: Option<u64>,
     /// The panel, which counts the records refused and set aside as
     /// warnings.
     panel: &'a Progress,
@@ -1071,6 +1074,7 @@ fn warm(config: &Config, game: &Prepared, options: Options, shows: Shows<'_>) ->
         quiet: None,
         together,
         set_aside: AtomicU64::new(0),
+        planned_book: OnceLock::new(),
     };
     match work.build(&progress, &lines) {
         Ok(outcome) => {
@@ -1135,6 +1139,8 @@ struct Work<'a> {
     /// The records set aside by the books built so far, for the one count's
     /// end.
     set_aside: AtomicU64,
+    /// The book of created pipelines' share of the one count, once planned.
+    planned_book: OnceLock<u64>,
 }
 
 impl Work<'_> {
@@ -1149,14 +1155,24 @@ impl Work<'_> {
     /// written, or the image cannot build pipelines.
     fn build(&self, progress: &Progress, lines: &[Arc<Line>; 2]) -> Result<Outcome> {
         crate::shaders::keep_all(&self.archive, &self.config.cache_dir(), &progress.stage(0))?;
+        let written = (1..)
+            .zip(&self.shipped)
+            .map(|(place, plan)| self.write_book(plan, &progress.stage(place)))
+            .collect::<Result<Vec<bool>>>()?;
         let counted = progress.stage(self.places.pipelines);
         if self.together {
+            let planned = self.planned(&written);
+            let _ = self.planned_book.set(planned.book);
             counted.tell_tenths();
-            counted.begin(0);
+            counted.begin(planned.total);
+            counted.reach(planned.done);
         }
         let mut shipped = Vec::new();
         let mut taken = HashSet::new();
-        for (place, plan) in (1..).zip(&self.shipped) {
+        for ((place, plan), written) in (1..).zip(&self.shipped).zip(written) {
+            if !written {
+                continue;
+            }
             let built = self.ship(plan, &progress.stage(place), progress, lines)?;
             if built.is_some() {
                 taken.extend(taken_keys(plan, self.options, &self.asked));
@@ -1327,6 +1343,7 @@ impl Work<'_> {
             reserved: AtomicU64::new(0),
             stage: Arc::clone(stage),
             together: self.together,
+            planned: self.planned_book.get().copied(),
             panel: progress,
             group: ravana_sys::process::Group::new().context("grouping the build processes")?,
             fruitless: AtomicUsize::new(0),
@@ -1338,13 +1355,71 @@ impl Work<'_> {
         })
     }
 
-    /// Has the image write the book the game's files give, `plan`, when
-    /// the game's files changed since it was written, then builds its
-    /// records not built or set aside before, every one, or before play
-    /// only those of a book built so that earlier play asked for, on
-    /// `stage` of `progress`, keeping its `lines` up to date while the
-    /// workers build; what became of them, none when the book could not be
-    /// written, which the stage says.
+    /// Has the image write the book the game's files give, `plan`, on
+    /// `stage` when the game's files changed since it was written: whether
+    /// the book is there to build, the stage saying why not. Counted with
+    /// the other books, its stage ends here.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the processes cannot be grouped or its mark
+    /// cannot be written.
+    fn write_book(&self, plan: &shipped::Plan, stage: &Arc<Stage>) -> Result<bool> {
+        if !plan.current {
+            stage.open();
+            stage.begin(0);
+            let group =
+                ravana_sys::process::Group::new().context("grouping the build processes")?;
+            if let Err(why) = plan
+                .write(|request| start_request(self.game, self.config, &group, (request, false)))
+            {
+                stage.close();
+                stage.short(&format!("not written: {why}"));
+                return Ok(false);
+            }
+            plan.mark_written()?;
+            stage.close();
+        }
+        if self.together {
+            stage.finish();
+        }
+        Ok(true)
+    }
+
+    /// What a warm whose books are counted together takes in before
+    /// anything is built, from the books written, `written`, and the book of
+    /// created pipelines: so its one count starts whole, never growing as a
+    /// book's turn comes.
+    fn planned(&self, written: &[bool]) -> Planned {
+        let mut planned = Planned::default();
+        let mut taken = HashSet::new();
+        for (plan, _) in self
+            .shipped
+            .iter()
+            .zip(written)
+            .filter(|(_, written)| **written)
+        {
+            let scope = scope_of(plan, self.options, &self.asked);
+            let (before, earlier) = in_scope(plan, scope);
+            let pending = pending_of(plan, scope).len() as u64;
+            planned.total += before + earlier + pending;
+            planned.done += before + earlier;
+            taken.extend(taken_keys(plan, self.options, &self.asked));
+        }
+        let keys = book_keys(&self.folder.join(BOOK_PIPELINES)).unwrap_or_default();
+        let elsewhere = records_taken(&keys, &taken);
+        let (before, pending) = book_share(&keys, (&self.done, &self.bad), &elsewhere, &self.asked);
+        planned.book = before + pending;
+        planned.total += planned.book;
+        planned.done += before;
+        planned
+    }
+
+    /// Builds the records of the book the game's files give, `plan`, not
+    /// built or set aside before, every one, or before play only those of a
+    /// book built so that earlier play asked for, on `stage` of `progress`,
+    /// keeping its `lines` up to date while the workers build; what became
+    /// of them.
     ///
     /// # Errors
     ///
@@ -1357,21 +1432,6 @@ impl Work<'_> {
         progress: &Progress,
         lines: &[Arc<Line>; 2],
     ) -> Result<Option<shipped::Built>> {
-        if !plan.current {
-            stage.open();
-            stage.begin(0);
-            let group =
-                ravana_sys::process::Group::new().context("grouping the build processes")?;
-            if let Err(why) = plan
-                .write(|request| start_request(self.game, self.config, &group, (request, false)))
-            {
-                stage.close();
-                stage.short(&format!("not written: {why}"));
-                return Ok(None);
-            }
-            plan.mark_written()?;
-            stage.close();
-        }
         let total = plan.total();
         let scope = scope_of(plan, self.options, &self.asked);
         let pending = pending_of(plan, scope);
@@ -1387,7 +1447,6 @@ impl Work<'_> {
             set_aside: earlier,
         };
         let counted = if self.together {
-            stage.finish();
             progress.stage(self.places.pipelines)
         } else {
             stage.tell_tenths();
@@ -1447,14 +1506,48 @@ impl Work<'_> {
     }
 }
 
+/// What a warm whose books are counted together takes in, planned before
+/// anything is built.
+#[derive(Debug, Default)]
+struct Planned {
+    /// The records it takes in.
+    total: u64,
+    /// Those of them ready before.
+    done: u64,
+    /// The book of created pipelines' share of `total`.
+    book: u64,
+}
+
+/// Of the book of created pipelines whose records have the keys in `keys`,
+/// those play asks for first, by `asked`: how many are ready, built before
+/// by the marks `done` or by another book, `elsewhere`, and how many are
+/// left to build, none set aside by `bad`.
+fn book_share(
+    keys: &[String],
+    (done, bad): (&HashSet<usize>, &HashSet<usize>),
+    elsewhere: &HashSet<usize>,
+    asked: &HashSet<String>,
+) -> (u64, u64) {
+    let first = |record: usize| keys.get(record).is_some_and(|key| asked.contains(key));
+    let ready = |record: usize| {
+        done.contains(&record) || !bad.contains(&record) && elsewhere.contains(&record)
+    };
+    let left = |record: usize| {
+        !done.contains(&record) && !bad.contains(&record) && !elsewhere.contains(&record)
+    };
+    let count = |test: &dyn Fn(usize) -> bool| {
+        (0..keys.len())
+            .filter(|&record| first(record) && test(record))
+            .count() as u64
+    };
+    (count(&ready), count(&left))
+}
+
 /// Starts counting `total` records on `stage`, `done` of them done: a
-/// count of its own, or more of the one count every book adds to when the
-/// books count `together`.
+/// count of its own, or nothing when the books count `together`, as their
+/// one count was planned whole before any was built.
 fn count_from(stage: &Stage, together: bool, (total, done): (u64, u64)) {
-    if together {
-        stage.grow(total);
-        stage.advance(done);
-    } else {
+    if !together {
         stage.begin(total);
         stage.reach(done);
     }
@@ -1567,11 +1660,12 @@ fn scope(
         return total as u64;
     }
     order.truncate(asked);
-    count_from(
-        &shared.stage,
-        shared.together,
-        (before + asked as u64, before),
-    );
+    let shown = before + asked as u64;
+    match (shared.together, shared.planned) {
+        (true, Some(planned)) => shared.stage.grow(shown.saturating_sub(planned)),
+        (true, None) => shared.stage.grow(shown),
+        (false, _) => count_from(&shared.stage, false, (shown, before)),
+    }
     shared.left.store(asked as u64, Ordering::Relaxed);
     before + asked as u64
 }
@@ -2575,9 +2669,10 @@ pub(crate) mod tests {
     use super::{
         BOOK_EARLY, BOOK_PIPELINES, BOOK_SAMPLERS, BOOK_SHADERS, CHUNK, FIRST_PIPELINES,
         FIRST_SAMPLERS, Face, Order, Outcome, Places, SLOW_FILE, Slot, Tally, book_bytes,
-        book_entries, book_keys, book_records, book_source, crashed, first_samplers, fits, keys_of,
-        nothing_sheet, play_tiers, records_taken, runs, samplers_source, shipped, slow_of, stages,
-        structures_kept, tally_rows, time_left, warm_environment, with_rays, with_structures,
+        book_entries, book_keys, book_records, book_share, book_source, crashed, first_samplers,
+        fits, keys_of, nothing_sheet, play_tiers, records_taken, runs, samplers_source, shipped,
+        slow_of, stages, structures_kept, tally_rows, time_left, warm_environment, with_rays,
+        with_structures,
     };
     use crate::guard::WIDEST;
 
@@ -2851,6 +2946,25 @@ pub(crate) mod tests {
         let asked = Order::read(empty.path()).asked;
         assert_eq!(asked.len(), first.len());
         assert!(first.iter().all(|key| asked.contains(*key)));
+    }
+
+    /// The book of created pipelines' share of the one count holds only
+    /// records play asks for first: those ready, built before or by another
+    /// book unless set aside, and those left to build.
+    #[test]
+    fn the_book_counts_only_what_play_asks_for_first() {
+        let keys: Vec<String> = ["a", "b", "c", "d", "e", "f"]
+            .iter()
+            .map(|key| key.repeat(32))
+            .collect();
+        let asked: HashSet<String> = ["a", "b", "c", "d", "e"]
+            .iter()
+            .map(|key| key.repeat(32))
+            .collect();
+        let done = HashSet::from([0]);
+        let bad = HashSet::from([2]);
+        let elsewhere = HashSet::from([1, 2, 5]);
+        assert_eq!(book_share(&keys, (&done, &bad), &elsewhere, &asked), (2, 2));
     }
 
     /// A record of the book of created pipelines whose key a book the

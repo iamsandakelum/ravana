@@ -27,7 +27,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use ravana_core::logging;
-use ravana_core::panel::{Mark, PLAIN, Redraw, Surface, clean};
+use ravana_core::panel::{Mark, PLAIN, Piece, Redraw, Surface, clean};
 use ravana_core::progress::{Glance, Watch};
 use ravana_core::relay::{self, Level, Record};
 use ravana_core::{Config, Output};
@@ -156,6 +156,16 @@ impl Shared {
             .unwrap_or_else(PoisonError::into_inner)
             .as_ref()
             .map(Watch::snapshot)
+    }
+
+    /// The warm before play's lines under its stages now, while it runs:
+    /// what it built, queued, refused and set aside, and its workers.
+    fn warm_lines(&self) -> Option<Vec<Vec<Piece>>> {
+        self.watch
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .map(Watch::lines)
     }
 }
 
@@ -318,12 +328,16 @@ fn paint(shared: &Shared, surface: Surface, state: &AtomicU8, copy: Option<File>
             sample(game.as_ref())
         };
         let glances = shared.glances();
+        let warm_lines = shared.warm_lines();
         let now = shared.now();
         let (lines, taken, plain) = {
             let mut model = shared.model();
             model.sample(figures, now);
             if let Some(glances) = &glances {
                 model.warming(glances, now);
+            }
+            if let Some(lines) = warm_lines {
+                model.warm_lines = lines;
             }
             let taken = model.take_above(LINES_A_FRAME, now);
             let mut view = View {
