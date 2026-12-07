@@ -319,10 +319,14 @@ impl CardHeaps<'_> {
             .and_then(|handle| unsafe { constant_view(handle) });
         let Some((address, size)) = constant else {
             let Some(at) = kept else {
-                make_slot_at(self.host, pc, heap, title_slot, pc_slot, true);
+                let (_, shown) = make_slot_at(self.host, pc, heap, title_slot, pc_slot, true);
+                self.list.keep_shown(shown);
                 return None;
             };
-            let (stride, held) = make_slot_kept(self.host, pc, heap, (title_slot, pc_slot), at)?;
+            let made = make_slot_kept(self.host, pc, heap, (title_slot, pc_slot), at);
+            self.list.keep_shown(made.shown.clone());
+            let stride = made.whole?;
+            let held = made.shown;
             let answers = if matches!(held, Some(crate::descriptor::pc::Held::Memory(_))) {
                 table::answers()
             } else {
@@ -388,10 +392,12 @@ impl CardHeaps<'_> {
         (first_title, first): (u32, u32),
     ) {
         let kept = super::kept_tables::on().then_some((hash, count));
+        let host = self.host;
+        let list = &mut *self.list;
         let copied = kept.is_some_and(|key| {
-            super::kept_tables::copy_into(self.host, key, (pc, first), |number, rest| {
+            super::kept_tables::copy_into(host, key, (pc, first), |number, rest| {
                 pc.set_stride(first + number, rest.stride);
-                pc.hold(first + number, rest.held.clone());
+                list.keep_shown(rest.held.clone());
             })
         });
         if copied {

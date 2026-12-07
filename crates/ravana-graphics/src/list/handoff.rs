@@ -1365,17 +1365,17 @@ impl super::flights::Lands for Landing {
         self.plan.take()
     }
 
-    /// Gives back the scratch slots of its lists, which the card has run,
-    /// before the lander recycles them.
-    fn ran(&mut self) {
+    /// Hands the scratch slots of its lists, which the card has run, to
+    /// `returns`, given back before the lander recycles them.
+    fn ran(&mut self, returns: &mut super::host::SlotReturns) {
         for side in &mut self.sides {
-            side.host.let_slots_go();
+            side.host.hand_back_slots(returns);
         }
         for list in self.leads.iter_mut().chain(&mut self.spent) {
-            list.let_slots_go();
+            list.hand_back_slots(returns);
         }
         if let Some((list, _, _)) = self.readbacks.as_mut() {
-            list.let_slots_go();
+            list.hand_back_slots(returns);
         }
     }
 
