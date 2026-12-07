@@ -371,6 +371,8 @@ unsafe extern "C" fn dispatch(context: *mut *mut c_void, description: *mut u64) 
         return unsafe { theirs(context, description) };
     };
     let request = unsafe { request_at(description, upscaler) };
+    let lens = request.view.planes_in_order();
+    crate::draw::fill_light::passes::note_lens(lens.near, lens.fov_y);
     let outcome = if fsr_runs() {
         let call = unsafe { ffx::UpscaleCall::of_game(description) };
         let asked = (upscaler.flags, upscaler.render, upscaler.output);
