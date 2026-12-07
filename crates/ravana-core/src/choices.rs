@@ -286,16 +286,20 @@ impl Preset {
     }
 
     /// The preset `config` comes to against `context`, the upscaling left
-    /// to Ravana read as what it chooses there; `None` when it comes to
-    /// none.
+    /// to Ravana read as what it chooses there and the textures as whether
+    /// they come on demand on this card; `None` when it comes to none.
     pub fn of(config: &Config, context: Context) -> Option<Self> {
         let graphics = &config.graphics;
+        let textures = |detail: TextureDetail| context.textures_on_demand(detail);
         let now = (
-            graphics.upscaling_runs(context.series, context.dlss),
+            graphics.upscaling_runs(context.series, context.dlss, context.card_memory),
             graphics.frame_generation,
-            graphics.texture_detail,
+            textures(graphics.texture_detail),
         );
-        Self::ALL.into_iter().find(|preset| preset.values() == now)
+        Self::ALL.into_iter().find(|preset| {
+            let (upscaling, frames, detail) = preset.values();
+            (upscaling, frames, textures(detail)) == now
+        })
     }
 }
 
@@ -475,7 +479,10 @@ fn frames_shown(config: &Config, context: Context) -> Shown {
         let held = format!("{} on this card", frames_held(runs));
         return Shown::parts(words, &[&held], held.as_str());
     }
-    let upscaler = config.graphics.upscaling_runs(context.series, context.dlss);
+    let upscaler =
+        config
+            .graphics
+            .upscaling_runs(context.series, context.dlss, context.card_memory);
     match asked {
         FrameGeneration::DlssDynamic => Shown::parts(words, &[NOT_YET], NOT_YET_BRIEF),
         FrameGeneration::Fsr2x if !context.fsr => {
@@ -787,7 +794,9 @@ pub fn strength_words(strength: f32) -> String {
 /// while another upscaler runs.
 fn sharpening_shown(config: &Config, context: Context) -> Shown {
     let dlss = matches!(
-        config.graphics.upscaling_runs(context.series, context.dlss),
+        config
+            .graphics
+            .upscaling_runs(context.series, context.dlss, context.card_memory),
         Upscaling::Dlss(_)
     );
     match config.graphics.sharpening {
@@ -865,12 +874,15 @@ fn model_shown(config: &Config, context: Context) -> Shown {
 }
 
 /// How the upscaling left to Ravana reads with `config` against `context`:
-/// auto, with what it comes to and why: DLSS Balanced on an NVIDIA RTX card
-/// whose DLSS files are here, with the size DLSS draws at; else the game's
-/// own, for want of the files or of an RTX card.
+/// auto, with what it comes to and why: on an NVIDIA RTX card whose DLSS
+/// files are here, DLSS Performance under 12 GB of the card's own memory
+/// and Balanced from 12 GB on, with the size DLSS draws at; else the
+/// game's own, for want of the files, which the mode the card would take
+/// needs, or of an RTX card.
 fn auto_shown(config: &Config, context: Context) -> Shown {
-    let runs = auto_upscaling(context.series.rtx(), context.dlss);
+    let runs = auto_upscaling(context.series.rtx(), context.dlss, context.card_memory);
     let words = upscaling_words(runs);
+    let wanted = upscaling_words(auto_upscaling(true, true, context.card_memory));
     match (context.series.rtx(), context.dlss) {
         (true, true) => {
             let mut note = vec![words.clone()];
@@ -883,7 +895,7 @@ fn auto_shown(config: &Config, context: Context) -> Shown {
         }
         (true, false) => Shown::parts(
             "auto",
-            &[&words, "DLSS Balanced needs its files"],
+            &[&words, &format!("{wanted} needs its files")],
             words.as_str(),
         ),
         (false, _) => Shown::parts(
@@ -1542,9 +1554,9 @@ mod tests {
     }
 
     /// Every value upscaling offers reads with what it comes to on the
-    /// laptop's 1440p output: Ravana's choice first, DLSS Balanced there;
-    /// the size DLSS draws and its share of the output's pixels, DLAA every
-    /// pixel, the game's own as the console; the value set is marked;
+    /// laptop's 1440p output: Ravana's choice first, DLSS Performance on its
+    /// 8 GB card; the size DLSS draws and its share of the output's pixels,
+    /// DLAA every pixel, the game's own as the console; the value set is marked;
     /// without DLSS's files each DLSS mode says it needs them; AMD FSR's
     /// modes follow, each with the size it draws and its share, native AA
     /// every pixel, once FSR's files are here, and saying they need them
@@ -1561,7 +1573,7 @@ mod tests {
         assert_eq!(
             read_out(&listed)[..7],
             [
-                "auto | DLSS Balanced · 1472x832 · 33% of the pixels",
+                "auto | DLSS Performance · 1280x720 · 25% of the pixels",
                 "the game's own | as the console",
                 "DLAA | 2560x1440 · every pixel",
                 "DLSS Quality | 1696x960 · 44% of the pixels",
@@ -1607,8 +1619,10 @@ mod tests {
     }
 
     /// Left to Ravana, as by default, upscaling reads auto with what it
-    /// comes to and why: DLSS Balanced on the RTX card once DLSS's files are
-    /// here, the game's own while they are not, and the game's own on a card
+    /// comes to and why: on the RTX card once DLSS's files are here, DLSS
+    /// Performance with the laptop's 8 GB and DLSS Balanced with 12 GB or
+    /// with its memory not known; the game's own while the files are not
+    /// here, naming the mode they would bring, and the game's own on a card
     /// that is not an RTX card; a value set reads as itself and wins; the
     /// arrows step from auto to the game's own, written, and back, the key
     /// taken out, and stop at auto.
@@ -1630,17 +1644,42 @@ mod tests {
             read(&config, fetched),
             (
                 String::from("auto"),
-                String::from("DLSS Balanced · 1472x832 · 33% of the pixels"),
-                String::from("DLSS Balanced")
+                String::from("DLSS Performance · 1280x720 · 25% of the pixels"),
+                String::from("DLSS Performance")
             )
         );
+        let large = Context {
+            card_memory: 12 << 30,
+            ..fetched
+        };
+        let unknown = Context {
+            card_memory: 0,
+            ..fetched
+        };
+        for context in [large, unknown] {
+            assert_eq!(
+                read(&config, context).1,
+                "DLSS Balanced · 1472x832 · 33% of the pixels"
+            );
+        }
         assert_eq!(
             read(&config, at),
             (
                 String::from("auto"),
-                String::from("the game's own · DLSS Balanced needs its files"),
+                String::from("the game's own · DLSS Performance needs its files"),
                 String::from("the game's own")
             )
+        );
+        assert_eq!(
+            read(
+                &config,
+                Context {
+                    dlss: false,
+                    ..large
+                }
+            )
+            .1,
+            "the game's own · DLSS Balanced needs its files"
         );
         assert_eq!(
             read(&config, other).1,
@@ -1660,7 +1699,9 @@ mod tests {
         assert_eq!(config.graphics.upscaling, Some(Upscaling::Game));
         assert_eq!(read(&config, fetched).0, "the game's own");
         assert_eq!(
-            config.graphics.upscaling_runs(RtxSeries::Fifty, true),
+            config
+                .graphics
+                .upscaling_runs(RtxSeries::Fifty, true, 8 << 30),
             Upscaling::Game
         );
         let changes = step(Setting::Upscaling, &mut config, at, true);
@@ -1749,9 +1790,12 @@ mod tests {
     }
 
     /// The presets read back from the three settings they set, the
-    /// upscaling left to Ravana read as what it chooses: the game's own
-    /// without DLSS's files, DLSS Balanced with them on the RTX card; any
-    /// other mix reads custom; a step from custom takes the first preset,
+    /// upscaling left to Ravana read as what it chooses and the textures as
+    /// whether they come on demand on the card: the game's own without
+    /// DLSS's files; with them DLSS Performance on the 8 GB laptop card,
+    /// where textures at auto come on demand, and DLSS Balanced on a 12 GB
+    /// card, where they stay whole; any other mix reads custom; a step from
+    /// custom takes the first preset,
     /// writing its three settings, the game's own upscaler by its key as
     /// the default is Ravana's choice, the next steps the following ones,
     /// and no step goes past either end.
@@ -1761,7 +1805,12 @@ mod tests {
         let at = laptop();
         let fetched = Context { dlss: true, ..at };
         assert_eq!(Preset::of(&config, at), Some(Preset::Console));
-        assert_eq!(Preset::of(&config, fetched), Some(Preset::Balanced));
+        assert_eq!(Preset::of(&config, fetched), Some(Preset::Performance));
+        let large = Context {
+            card_memory: 12 << 30,
+            ..fetched
+        };
+        assert_eq!(Preset::of(&config, large), Some(Preset::Balanced));
         config.graphics.upscaling = Some(Upscaling::Game);
         assert_eq!(Preset::of(&config, fetched), Some(Preset::Console));
         config.graphics.upscaling = Some(Upscaling::Dlss(DlssMode::Balanced));
