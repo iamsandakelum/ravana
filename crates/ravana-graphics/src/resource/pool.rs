@@ -38,8 +38,20 @@
 //! sweep gives back the two emptiest card blocks whose pieces only idle
 //! copies hold, those copies let go as the idle sweep lets copies go, so
 //! blocks that hold a few stray pieces leave the card rather than stand
-//! all but empty. The meter's longer line tells the blocks and what lies
-//! in them.
+//! all but empty. While the card's use stands past the kept textures'
+//! target, no higher than the line, unless `RAVANA_POOL_LEAVE=0`, each
+//! sweep chooses the emptiest card
+//! blocks, half full or less, to leave the card, one for every 128 MiB past
+//! it and one more, four a sweep and eight at once at the most, while the
+//! free space of the other blocks still holds the reserve the kept textures
+//! keep after taking what they hold: no piece is cut from a block leaving,
+//! the textures in it move to the others (`super::tokens`, `super::copies`),
+//! and it goes once whole, a block not whole within 20 seconds staying and
+//! not chosen again for a minute;
+//! neither pool keeps an empty block then. So the free space textures leave
+//! behind as the game drops them is given back to the card rather than
+//! standing in blocks some pieces still hold. The meter's longer line tells
+//! the blocks and what lies in them.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ffi::c_void;
@@ -419,9 +431,10 @@ static TELLING: AtomicBool = AtomicBool::new(false);
 
 /// Blocks made, pieces the host refused a placed texture in, card blocks
 /// not made for the card's line, copies made small for it, card blocks
-/// given back past it and the copies let go for them, and card blocks made
-/// past it all the same, since the start.
-static COUNTS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+/// given back past it and the copies let go for them, card blocks made
+/// past it all the same, card blocks chosen to leave that left, and those
+/// given up still holding pieces, since the start.
+static COUNTS: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
 
 /// The free ranges of a block, by start, no two touching, and their bytes.
 #[derive(Debug)]
@@ -524,6 +537,12 @@ struct Block {
     heap: ID3D12Heap,
     /// What lies free in it.
     free: Ranges,
+    /// When it was chosen to leave the card, in milliseconds: no piece is
+    /// cut from it then, and it goes once whole; none while it stays.
+    leaving: Option<u64>,
+    /// When it last stayed after being chosen to leave, in milliseconds; 0
+    /// for never.
+    stayed: u64,
 }
 
 /// The blocks of one memory and the pieces resting before they are used
@@ -571,8 +590,10 @@ impl Pool {
 
     /// A piece of `len` bytes at a multiple of `align` and the block it
     /// lies in, at `now`, keeping `kept` empty blocks: from the first block
-    /// with a place for it, else from one `make` makes; none for nothing
-    /// or more than half a block, or no block with a place and none made.
+    /// staying with a place for it, else, where one may be made, from a
+    /// block leaving, which stays then, else from one `make` makes; none
+    /// for nothing or more than half a block, or no block with a place and
+    /// none made.
     fn take(
         &mut self,
         (len, align): (u64, u64),
@@ -590,7 +611,12 @@ impl Pool {
             let free: Vec<Option<u64>> = self
                 .blocks
                 .iter()
-                .map(|block| block.as_ref().map(|block| block.free.bytes()))
+                .map(|block| {
+                    block
+                        .as_ref()
+                        .filter(|block| block.leaving.is_none())
+                        .map(|block| block.free.bytes())
+                })
                 .collect();
             order(&free, len, true).into_iter().find_map(|at| {
                 let block = self.blocks.get_mut(at)?.as_mut()?;
@@ -598,10 +624,16 @@ impl Pool {
             })
         } else {
             self.blocks.iter_mut().enumerate().find_map(|(at, block)| {
-                let block = block.as_mut()?;
+                let block = block.as_mut().filter(|block| block.leaving.is_none())?;
                 Some((at, block.free.take(len, align)?))
             })
         };
+        let found = found.or_else(|| {
+            if !may_make || fresh_block() {
+                return None;
+            }
+            self.take_leaving(len, align)
+        });
         let (at, start) = if let Some(found) = found {
             found
         } else {
@@ -630,12 +662,41 @@ impl Pool {
         ))
     }
 
+    /// A piece of `len` bytes at a multiple of `align` from the fullest
+    /// block leaving with a place for it, that block staying from then on,
+    /// counted: what no other block had room for comes back to a block
+    /// leaving before one is made for it. Its place and start.
+    fn take_leaving(&mut self, len: u64, align: u64) -> Option<(usize, u64)> {
+        let free: Vec<Option<u64>> = self
+            .blocks
+            .iter()
+            .map(|block| {
+                block
+                    .as_ref()
+                    .filter(|block| block.leaving.is_some())
+                    .map(|block| block.free.bytes())
+            })
+            .collect();
+        let (at, start) = order(&free, len, true).into_iter().find_map(|at| {
+            let block = self.blocks.get_mut(at)?.as_mut()?;
+            Some((at, block.free.take(len, align)?))
+        })?;
+        if let Some(block) = self.blocks.get_mut(at).and_then(Option::as_mut) {
+            block.leaving = None;
+            block.stayed = now_ms();
+        }
+        COUNTS[8].fetch_add(1, Ordering::Relaxed);
+        Some((at, start))
+    }
+
     /// Adds a block of `size` bytes over `heap`, in the first place free:
     /// its place.
     fn add(&mut self, heap: ID3D12Heap, size: u64) -> usize {
         let block = Some(Block {
             heap,
             free: Ranges::new(size),
+            leaving: None,
+            stayed: 0,
         });
         if let Some(at) = self.blocks.iter().position(Option::is_none) {
             self.blocks[at] = block;
@@ -653,7 +714,8 @@ impl Pool {
     }
 
     /// Frees the pieces that rested long enough by `now`, and lets go of
-    /// the empty blocks past `kept` when one became empty or on a `sweep`.
+    /// the empty blocks past `kept` when one became empty or on a `sweep`,
+    /// every empty block chosen to leave among them, counted.
     fn reclaim(&mut self, now: u64, kept: usize, sweep: bool) {
         let size = self.block_size();
         let mut emptied = false;
@@ -671,13 +733,27 @@ impl Pool {
             return;
         }
         let mut empty = 0;
+        let mut left = 0_u64;
         for block in &mut self.blocks {
-            if block.as_ref().is_some_and(|block| block.free.whole(size)) {
-                empty += 1;
-                if empty > kept {
-                    *block = None;
-                }
+            let Some(whole) = block.as_ref().filter(|block| block.free.whole(size)) else {
+                continue;
+            };
+            if whole.leaving.is_some() {
+                *block = None;
+                left += 1;
+                continue;
             }
+            empty += 1;
+            if empty > kept {
+                *block = None;
+            }
+        }
+        if left > 0 {
+            COUNTS[7].fetch_add(left, Ordering::Relaxed);
+            crate::failure::note(format!(
+                "{left} blocks of {} MiB for textures chosen to leave the card let go",
+                size >> 20
+            ));
         }
         if empty > kept {
             crate::failure::note(format!(
@@ -1004,8 +1080,10 @@ fn properties(in_pc: bool) -> D3D12_HEAP_PROPERTIES {
 }
 
 /// A block of `size` bytes on `host`, in the PC's memory when `in_pc`, for
-/// textures only, made resident with the card's mappings waited for; none,
-/// warned of at powers of two, when the host refuses it.
+/// textures only, made resident with the card's mappings waited for, one of
+/// the card's given the low residency priority, as textures are what the
+/// card best reads from the PC's memory when the system must move some
+/// there; none, warned of at powers of two, when the host refuses it.
 fn make_block(host: &Host, size: u64, in_pc: bool) -> Option<ID3D12Heap> {
     let device = host.device();
     let description = D3D12_HEAP_DESC {
@@ -1019,6 +1097,9 @@ fn make_block(host: &Host, size: u64, in_pc: bool) -> Option<ID3D12Heap> {
     let heap = created.ok().and(heap);
     let ready = heap.as_ref().is_some_and(|heap| {
         heap.cast::<ID3D12Pageable>().is_ok_and(|pageable| {
+            if !in_pc {
+                residency::prioritise(device, &pageable, residency::Priority::Low);
+            }
             residency::make_resident(device, &pageable, residency::Maker::Block).is_ok()
         }) && host.mapped().wait(device).is_ok()
     });
@@ -1173,7 +1254,7 @@ pub fn texture_pc(
 /// the rested pieces and lets go of the empty blocks past those kept, as a
 /// sweep does once a second, noting what lies free in the card's blocks; a
 /// pool another thread holds is left for the next.
-pub fn sweep(card: Option<(u64, u64)>, short: bool) {
+pub fn sweep(card: Option<(u64, u64)>, short: bool) -> Vec<Spot> {
     let (kept, pc_kept) = kept_for(card, short, super::room::critical(), PACK.on());
     SPARES.store(kept, Ordering::Relaxed);
     PC_SPARES.store(pc_kept, Ordering::Relaxed);
@@ -1189,6 +1270,247 @@ pub fn sweep(card: Option<(u64, u64)>, short: bool) {
         pool.reclaim(now, pc_kept, true);
     }
     give_back(card);
+    leave(card, now)
+}
+
+/// Whether the emptiest card blocks leave the card while its use stands
+/// past the kept textures' target: `RAVANA_POOL_LEAVE`, on unless 0.
+static POOL_LEAVE: Flag = Flag::new("RAVANA_POOL_LEAVE", Rule::OnUnlessZero);
+
+/// How long a block chosen to leave may take to empty before it stays
+/// after all, a copy in use or a texture that cannot move holding a piece
+/// of it, in milliseconds.
+const LEAVE_FOR_MS: u64 = 20_000;
+
+/// The blocks chosen to leave in one sweep at most, so the textures moved
+/// out of them are not all copied at once: one for every 128 MiB the card's
+/// use stands past its target and one more, four at the most.
+const LEAVE_EACH: usize = 4;
+
+/// The bytes past the target each further block chosen in a sweep stands
+/// for.
+const LEAVE_STEP: u64 = 128 << 20;
+
+/// The blocks leaving at once at most.
+const LEAVING_MOST: usize = 8;
+
+/// How long a block that stayed after being chosen to leave is not chosen
+/// again, in milliseconds, as what kept it is likely to keep it still.
+const STAYED_FOR_MS: u64 = 60_000;
+
+/// The blocks to choose in one sweep with the card's use `over` bytes past
+/// its target: one for every 128 MiB and one more, four at the most.
+pub fn leave_each(over: u64) -> usize {
+    usize::try_from(over / LEAVE_STEP)
+        .unwrap_or(LEAVE_EACH)
+        .saturating_add(1)
+        .min(LEAVE_EACH)
+}
+
+/// Where a texture cut from the card's blocks lies: its pool, the card's
+/// own (0) or that of textures placed on 4 KiB (1), and its block's place.
+pub type Spot = (usize, usize);
+
+/// A block that may be chosen to leave: where it is, the bytes its pieces
+/// hold and the bytes lying free in it.
+pub type Candidate = (Spot, u64, u64);
+
+/// The card's pool a texture was cut from and its block's place; none for
+/// one of the PC's pool or one made apart.
+pub fn spot_of(texture: &ID3D12Resource) -> Option<Spot> {
+    piece_of(texture).map(|(pool, piece)| (pool, piece.block))
+}
+
+/// The use the card's blocks keep it under on a card of `budget` bytes,
+/// and the room they keep free for the next textures while over it: the
+/// kept textures' target, no higher than the line copies are kept under,
+/// and their reserve.
+fn aims(budget: u64) -> (u64, u64) {
+    let figures = super::tokens::Figures {
+        budget,
+        line: super::room::card_line(budget),
+        ..super::tokens::Figures::default()
+    };
+    (figures.target(), figures.reserve())
+}
+
+/// Whether a card using `used` bytes of `budget` stands past the kept
+/// textures' target, where the card's blocks and kept heaps keep no empty
+/// one and its emptiest blocks leave.
+pub fn over(used: u64, budget: u64) -> bool {
+    budget > 0 && used > aims(budget).0
+}
+
+/// Of `candidates`, the blocks to leave, the emptiest first: each taken
+/// while the bytes lying free in its pool's blocks, `free` by pool, less
+/// those lying in it and those its pieces hold, which move to that pool's
+/// other blocks, are none short, and the bytes lying free in both pools
+/// less the same still leave `reserve` free; `most` at most.
+pub fn to_leave(
+    mut candidates: Vec<Candidate>,
+    mut free: [u64; 2],
+    reserve: u64,
+    most: usize,
+) -> Vec<Spot> {
+    candidates.sort_by_key(|&(spot, held, _)| (held, spot));
+    let mut chosen = Vec::new();
+    for ((pool, at), held, lying) in candidates {
+        if chosen.len() >= most {
+            break;
+        }
+        let Some(own) = free.get(pool).copied() else {
+            continue;
+        };
+        let other = free.iter().sum::<u64>().saturating_sub(own);
+        let after = own
+            .checked_sub(lying)
+            .and_then(|left| left.checked_sub(held));
+        if let Some(after) = after.filter(|&after| after.saturating_add(other) >= reserve) {
+            free[pool] = after;
+            chosen.push((pool, at));
+        }
+    }
+    chosen
+}
+
+impl Pool {
+    /// The blocks that may leave at `now`, as pool `index`: those not
+    /// leaving, not whole and not staying for the last minute after being
+    /// chosen, whose pieces hold half the block or less, each with the bytes
+    /// its pieces hold and those lying free in it; and the bytes lying free
+    /// in the blocks that stay.
+    fn candidates(&self, index: usize, now: u64) -> (Vec<Candidate>, u64) {
+        let size = self.block_size();
+        let held: HashMap<usize, u64> = self.held_by_block().into_iter().collect();
+        let mut found = Vec::new();
+        let mut free = 0_u64;
+        for (at, block) in self.blocks.iter().enumerate() {
+            let Some(block) = block.as_ref().filter(|block| block.leaving.is_none()) else {
+                continue;
+            };
+            if block.free.whole(size) {
+                continue;
+            }
+            let lying = block.free.bytes();
+            free = free.saturating_add(lying);
+            let bytes = held.get(&at).copied().unwrap_or(0);
+            let rested = block.stayed == 0 || now >= block.stayed.saturating_add(STAYED_FOR_MS);
+            if rested && bytes.saturating_mul(2) <= size {
+                found.push(((index, at), bytes, lying));
+            }
+        }
+        (found, free)
+    }
+
+    /// Chooses block `at` to leave at `now`.
+    fn mark(&mut self, at: usize, now: u64) {
+        if let Some(block) = self.blocks.get_mut(at).and_then(Option::as_mut) {
+            block.leaving = Some(now);
+        }
+    }
+
+    /// The blocks chosen to leave [`LEAVE_FOR_MS`] or more before `now`
+    /// stay after all: how many.
+    fn expire(&mut self, now: u64) -> u64 {
+        let mut stayed = 0;
+        for block in self.blocks.iter_mut().flatten() {
+            if block
+                .leaving
+                .is_some_and(|since| now >= since.saturating_add(LEAVE_FOR_MS))
+            {
+                block.leaving = None;
+                block.stayed = now;
+                stayed += 1;
+            }
+        }
+        stayed
+    }
+
+    /// The places of the blocks leaving.
+    fn leaving(&self) -> Vec<usize> {
+        self.blocks
+            .iter()
+            .enumerate()
+            .filter(|(_, block)| block.as_ref().is_some_and(|block| block.leaving.is_some()))
+            .map(|(at, _)| at)
+            .collect()
+    }
+}
+
+/// Chooses, while the card's use `card`, its bytes used and budget, stands
+/// past the kept textures' target, the card's blocks to leave at `now`,
+/// [`to_leave`] choosing them, [`leave_each`] a sweep and eight leaving at
+/// once at most:
+/// no piece is cut from them from then on, the textures in them move to
+/// the other blocks, and each goes once whole; one not whole in 20 seconds
+/// stays, counted. Every block leaving now, for the textures in them to
+/// move.
+fn leave(card: Option<(u64, u64)>, now: u64) -> Vec<Spot> {
+    let pools = [&CARD, &SMALL_POOL];
+    let stayed: u64 = pools.iter().map(|pool| lock(pool).expire(now)).sum();
+    if stayed > 0 {
+        COUNTS[8].fetch_add(stayed, Ordering::Relaxed);
+        tracing::info!(target: "d3d12", stayed, "blocks of textures chosen to leave the card stay, pieces still held in them");
+    }
+    let leaving: usize = pools.iter().map(|pool| lock(pool).leaving().len()).sum();
+    let over = card.filter(|&(used, budget)| POOL_LEAVE.on() && over(used, budget));
+    if let Some((used, budget)) = over
+        && leaving < LEAVING_MOST
+    {
+        let mut candidates = Vec::new();
+        let mut free = [0_u64; 2];
+        for (index, pool) in pools.iter().enumerate() {
+            let (found, lying) = lock(pool).candidates(index, now);
+            candidates.extend(found);
+            free[index] = lying;
+        }
+        let (target, reserve) = aims(budget);
+        let chosen = to_leave(
+            candidates,
+            free,
+            reserve,
+            leave_each(used.saturating_sub(target)).min(LEAVING_MOST - leaving),
+        );
+        for &(index, at) in &chosen {
+            lock(pools[index]).mark(at, now);
+        }
+        if !chosen.is_empty() {
+            tracing::info!(target: "d3d12", chosen = chosen.len(), leaving = leaving + chosen.len(), used_mib = used >> 20, target_mib = target >> 20, free_mib = free[0] >> 20, small_free_mib = free[1] >> 20, reserve_mib = reserve >> 20, "blocks of textures chosen to leave the card, their textures moved to the other blocks");
+        }
+    }
+    pools
+        .iter()
+        .enumerate()
+        .flat_map(|(index, pool)| lock(pool).leaving().into_iter().map(move |at| (index, at)))
+        .collect()
+}
+
+/// Chooses the block at `spot` to leave when `leaving`, else has it stay,
+/// for a test of what moves out of a block leaving the card.
+#[cfg(test)]
+pub(crate) fn leaving_tested(spot: Spot, leaving: bool) {
+    let pool = if spot.0 == 0 { &CARD } else { &SMALL_POOL };
+    let mut pool = lock(pool);
+    if let Some(block) = pool.blocks.get_mut(spot.1).and_then(Option::as_mut) {
+        block.leaving = leaving.then(now_ms);
+    }
+}
+
+/// The card's blocks leaving now.
+pub fn leaving_now() -> u64 {
+    [&CARD, &SMALL_POOL]
+        .iter()
+        .map(|pool| u64::try_from(lock(pool).leaving().len()).unwrap_or(0))
+        .sum()
+}
+
+/// The card's blocks that left once chosen, and those that stayed still
+/// holding pieces, since the start.
+pub fn left() -> (u64, u64) {
+    (
+        COUNTS[7].load(Ordering::Relaxed),
+        COUNTS[8].load(Ordering::Relaxed),
+    )
 }
 
 /// What one card pool's blocks hold, for the ledger of allocations.
@@ -1288,15 +1610,16 @@ pub fn held_by(
 /// and budget when read, whether the PC is `short` of memory, whether its
 /// commit is `critical` and whether the card's blocks are packed: the
 /// card 64 while it uses under 85 % of its budget, else 2, or packed one,
-/// none while it uses its budget; the PC as many as the card's unpacked
-/// up to 8, 1 while short and none while critical.
+/// none while its use stands past the kept textures' target; the PC as
+/// many as the card's unpacked up to 8, 1 while short and none while
+/// critical.
 fn kept_for(card: Option<(u64, u64)>, short: bool, critical: bool, pack: bool) -> (usize, usize) {
     let spare = match card {
         Some((used, budget)) if u128::from(used) * 100 < u128::from(budget) * 85 => SPARE_KEPT,
         _ => SPARE,
     };
     let kept = match card {
-        Some((used, budget)) if pack && used >= budget => 0,
+        Some((used, budget)) if pack && over(used, budget) => 0,
         _ if pack => PACKED_KEPT,
         _ => spare,
     };
@@ -1313,8 +1636,9 @@ fn kept_for(card: Option<(u64, u64)>, short: bool, critical: bool, pack: bool) -
 /// Tells, on the meter's longer lines, each pool's blocks and the MiB its
 /// textures hold, lying free in its blocks and resting before reuse, with
 /// the card blocks not made for the card's line and the copies made small
-/// and apart for it, and the card blocks given back past it with the copies
-/// let go for them, since the start.
+/// and apart for it, the card blocks given back past it with the copies
+/// let go for them, and the card blocks chosen to leave that left and that
+/// stayed, since the start.
 fn speak(_frames: u64, long: bool) {
     if !long {
         return;
@@ -1344,6 +1668,8 @@ fn speak(_frames: u64, long: bool) {
         card_levels_apart_mib = levels_apart.1 >> 20,
         blocks_given_back = COUNTS[4].load(Ordering::Relaxed),
         copies_let_go_for_room = COUNTS[5].load(Ordering::Relaxed),
+        blocks_left = COUNTS[7].load(Ordering::Relaxed),
+        blocks_stayed = COUNTS[8].load(Ordering::Relaxed),
         "blocks of memory the copies of the title's textures are cut from"
     );
 }

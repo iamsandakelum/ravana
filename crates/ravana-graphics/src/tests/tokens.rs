@@ -228,6 +228,68 @@ fn drains_upload_levels_and_copy_those_kept() {
     tokens.release(token);
 }
 
+/// On the card, as a block of the texture pool leaves the card: a token
+/// whose texture lies in it is moved, and after a drain shows a texture of
+/// its own outside the block, from the same first level, whose levels hold
+/// the texels they were tiled from, copied on the card from the old one,
+/// which nothing holds once the token's entry and the drain let it go.
+#[test]
+fn textures_move_out_of_blocks_leaving_the_card() {
+    use crate::resource::pool::{FRESH_TESTED, leaving_tested};
+    use std::sync::atomic::Ordering;
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    ravana_sys::probe::install();
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    FRESH_TESTED.store(true, Ordering::Relaxed);
+    let whole_shape = shape(&description(), 0).unwrap();
+    let room: Vec<_> = (0..2)
+        .map(|_| crate::resource::copies::card_levels(host, whole_shape.host(), 0))
+        .collect();
+    FRESH_TESTED.store(false, Ordering::Relaxed);
+    let tokens: &'static Layer = Box::leak(Box::new(Layer::new(false)));
+    let whole = image();
+    let token = tokens.hand_out(&range(tokens::Kind::InPlace, 0));
+    read(tokens, token, 0, &whole);
+    tokens.issued(token);
+    drain(tokens, host);
+    let before = tokens.shown(token).unwrap();
+    let old = Arc::clone(before.levels.made().unwrap());
+    let Some(spot) = old.spot() else {
+        tokens.release(token);
+        return;
+    };
+    leaving_tested(spot, true);
+    let moved = tokens.leave(host, &[spot], 16);
+    let elsewhere = tokens.leave(host, &[(spot.0, spot.1 + 1_000)], 16);
+    drain(tokens, host);
+    leaving_tested(spot, false);
+    assert_eq!((moved.0, elsewhere.0), (1, 0));
+    let after = tokens.shown(token).unwrap();
+    assert_eq!(after.first, 0);
+    let new = Arc::clone(after.levels.made().unwrap());
+    assert!(!Arc::ptr_eq(&old, &new));
+    assert_ne!(new.spot(), Some(spot));
+    assert_eq!(new.state(), RESTING);
+    for level in 0..3 {
+        let side = 64 >> level;
+        assert_eq!(
+            read_back(host, &new, level, (side, side)),
+            texels(level, usize::try_from(side * side * 4).unwrap()),
+            "level {level}"
+        );
+    }
+    let gone = Arc::downgrade(&old);
+    drop((old, before));
+    drop(tokens.due(host.finished()));
+    assert!(gone.upgrade().is_none());
+    tokens.release(token);
+    drop(room);
+}
+
 /// On the card, as the texture detail has the game take a level off a
 /// streamed texture and give it back: after the drop the texture shown
 /// holds the levels from the next one on, copied on the card from the one

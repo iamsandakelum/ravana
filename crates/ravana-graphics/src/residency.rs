@@ -28,10 +28,11 @@ use windows::Win32::Graphics::Direct3D12::{
     D3D12_COMMAND_LIST_TYPE_COPY, D3D12_COMMAND_QUEUE_DESC, D3D12_FENCE_FLAG_NONE,
     D3D12_HEAP_FLAG_CREATE_NOT_RESIDENT, D3D12_HEAP_FLAG_NONE, D3D12_HEAP_FLAGS,
     D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE, D3D12_HEAP_TYPE_READBACK, D3D12_HEAP_TYPE_UPLOAD,
+    D3D12_RESIDENCY_PRIORITY, D3D12_RESIDENCY_PRIORITY_HIGH, D3D12_RESIDENCY_PRIORITY_LOW,
     D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_RESOURCE_STATE_COPY_DEST,
     D3D12_RESOURCE_STATE_GENERIC_READ, D3D12_RESOURCE_STATES, D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
-    ID3D12CommandAllocator, ID3D12CommandList, ID3D12CommandQueue, ID3D12Device, ID3D12Fence,
-    ID3D12GraphicsCommandList, ID3D12Pageable, ID3D12Resource,
+    ID3D12CommandAllocator, ID3D12CommandList, ID3D12CommandQueue, ID3D12Device, ID3D12Device1,
+    ID3D12Fence, ID3D12GraphicsCommandList, ID3D12Pageable, ID3D12Resource,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
 use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
@@ -279,6 +280,56 @@ pub fn make_resident(
         tracing::info!(target: "d3d12", calls, total_ms = total / 1000, longest_us = longest, "memory made resident before it is named");
     }
     Ok(())
+}
+
+/// How readily the system moves memory out of the card's own once the
+/// process stands past its budget: what the card reads most stays, what it
+/// can best read from the PC's memory goes first; memory given no priority
+/// is the system's normal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Priority {
+    /// Goes before memory of the normal priority: the blocks streamed and
+    /// game-filled textures are cut from, and streamed levels made apart.
+    Low,
+    /// Goes after it: render targets, depth and textures shaders write.
+    High,
+}
+
+/// Objects given each priority since the run began, low then high.
+static PRIORITISED: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+
+/// Objects given each priority since the run began: low, then high.
+pub fn prioritised() -> (u64, u64) {
+    (
+        PRIORITISED[0].load(Ordering::Relaxed),
+        PRIORITISED[1].load(Ordering::Relaxed),
+    )
+}
+
+/// The value the system takes for `priority`.
+const fn value_of(priority: Priority) -> D3D12_RESIDENCY_PRIORITY {
+    match priority {
+        Priority::Low => D3D12_RESIDENCY_PRIORITY_LOW,
+        Priority::High => D3D12_RESIDENCY_PRIORITY_HIGH,
+    }
+}
+
+/// Gives `object`, new memory on `device`, `priority`, counted; nothing
+/// where the device takes no priorities or refuses.
+pub fn prioritise(device: &ID3D12Device, object: &ID3D12Pageable, priority: Priority) {
+    let Ok(device) = device.cast::<ID3D12Device1>() else {
+        return;
+    };
+    let objects = [Some(object.clone())];
+    let values = [value_of(priority)];
+    let given = unsafe { device.SetResidencyPriority(1, objects.as_ptr(), values.as_ptr()) };
+    if given.is_ok() {
+        let at = match priority {
+            Priority::Low => 0,
+            Priority::High => 1,
+        };
+        PRIORITISED[at].fetch_add(1, Ordering::Relaxed);
+    }
 }
 
 /// An auto-reset event, closed when dropped; one thread at a time waits
