@@ -13,6 +13,7 @@ use ravana_core::display::DisplayMode;
 use ravana_core::graphics::RtxSeries;
 use ravana_core::panel::{self, Mark, Piece, Surface, Tone};
 use ravana_core::sheet::{Row, Sheet};
+use ravana_core::switches::{Flag, Rule};
 use ravana_core::{Config, Console, Output, logging, relay};
 use ravana_loader::{IMAGE_FORMAT, RUNTIME_LIBRARY, prepare_executable, prepare_library};
 use ravana_sys::console::Stream;
@@ -293,12 +294,18 @@ pub(crate) fn unset(
         .collect()
 }
 
+/// `RAVANA_WARM_ONLY=1`: `ravana run --plain` ends after the warm before
+/// play and starts no game, so a start's warm on a home can be checked
+/// on its own.
+static WARM_ONLY: Flag = Flag::new("RAVANA_WARM_ONLY", Rule::OnlyIfOne);
+
 /// Prepares and starts the game, after building the pipelines not yet
 /// built for it, told in lines, unless `warm` is false; prints the sheet of
 /// what it starts with on standard error, framed on a console, the
 /// `controls` in use among it; then the game's log lines come as the game
 /// writes them, coloured as that console takes; waits for the game, and
-/// says how it ended in the panel's words with where every line is.
+/// says how it ended in the panel's words with where every line is. With
+/// `RAVANA_WARM_ONLY=1` it ends after the warm.
 ///
 /// # Errors
 ///
@@ -315,6 +322,9 @@ fn plain(config: &Config, warm: bool, controls: &str) -> Result<ExitCode> {
             &format!("pipelines were not built ahead: {reason} · they are built as the game asks"),
             false,
         );
+    }
+    if WARM_ONLY.on() {
+        return Ok(ExitCode::SUCCESS);
     }
     let (output, _, shown) = output(config, game.known);
     config.create_dir(&config.logs_dir())?;

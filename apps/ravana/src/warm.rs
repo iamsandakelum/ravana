@@ -1037,7 +1037,7 @@ fn warm(config: &Config, game: &Prepared, options: Options, shows: Shows<'_>) ->
         Shows::Panel { surface, alone } => (matches!(surface, Surface::Console { .. }), *alone),
         Shows::Watched(_) => (false, false),
     };
-    let together = matches!(shows, Shows::Watched(_));
+    let together = options.mode == Mode::BeforePlay;
     let progress = match shows {
         Shows::Panel { surface, .. } => {
             Progress::start(WORDS, &face.context, face.header(), &stages, 2, surface)
@@ -1129,8 +1129,8 @@ struct Work<'a> {
     /// another warm.
     quiet: Option<during::Quiet>,
     /// Whether every book's pipelines are counted on the pipelines' stage
-    /// as one count, as the run's panel shows the warm before play, rather
-    /// than each book's on a stage of its own.
+    /// as one count, as a start shows the warm before play, rather than
+    /// each book's on a stage of its own.
     together: bool,
     /// The records set aside by the books built so far, for the one count's
     /// end.
