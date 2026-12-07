@@ -27,7 +27,7 @@ use windows::Win32::Graphics::Direct3D12::{
     D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, D3D12_FILTER_MIN_MAG_MIP_POINT, D3D12_SAMPLER_DESC,
     D3D12_SHADER_RESOURCE_VIEW_DESC, D3D12_SHADER_RESOURCE_VIEW_DESC_0, D3D12_SRV_DIMENSION_BUFFER,
     D3D12_SRV_DIMENSION_TEXTURE2D, D3D12_TEX2D_SRV, D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
-    D3D12_UNORDERED_ACCESS_VIEW_DESC, ID3D12DescriptorHeap, ID3D12Device,
+    D3D12_UNORDERED_ACCESS_VIEW_DESC, ID3D12DescriptorHeap, ID3D12Device, ID3D12Resource,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R32_TYPELESS, DXGI_FORMAT_R32_UINT,
@@ -1393,6 +1393,64 @@ pub fn readable(host: &Host, list: &mut HostList, heap: &DescriptorHeap, slot: u
         }) => read_placed(host, list, &resource, &view, unordered.then_some(stores)),
         _ => {}
     }
+}
+
+/// The views a clear of the title's unordered view `view` on `list` reads,
+/// as D3D12 asks for them: the view made in this thread's staging slot,
+/// which the clear reads as it is recorded, and copied into scratch slot
+/// `slot` of the view heap `pc`, which it may read as it runs, the slot
+/// keeping alive the copy it shows; beside the staging slot's handle, the
+/// PC resource the view is over. The copy the view writes is made written
+/// by the list first, as a dispatch storing through the view makes it: a
+/// buffer's range brought up to date and declared written, a texture's
+/// copy marked written and wanted in unordered access. None for a view
+/// that is not an unordered one, one of a token's texture, which nothing
+/// writes, or one the PC would not take.
+pub fn clear_view(
+    host: &Host,
+    list: &mut HostList,
+    view: &TitleView,
+    (pc, slot): (&PcHeap, u32),
+) -> Option<(D3D12_CPU_DESCRIPTOR_HANDLE, ID3D12Resource)> {
+    let words = match view {
+        &TitleView::Unordered {
+            resource,
+            description,
+            ..
+        } => {
+            unsafe { read_resource(host, list, resource, description, Some(true)) };
+            description
+        }
+        TitleView::Placed {
+            unordered: true,
+            resource,
+            view: placed,
+        } if resource[0] == 1 || !tokens::is_token(placed_address(placed)) => {
+            read_placed(host, list, resource, placed, Some(true));
+            placed.first_chunk::<10>().copied()
+        }
+        _ => return None,
+    };
+    let device = host.device();
+    let staging = staging_slot(device, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)?;
+    let held = make_view(host, staging, view, true)?.held?;
+    let resource = match &held {
+        Held::Memory(copy) => copy.shader_buffer().resource.clone(),
+        Held::Texture(found) => copies::written_side(found, words.as_ref())
+            .texture()
+            .clone(),
+        Held::Registry(_) => return None,
+    };
+    unsafe {
+        device.CopyDescriptorsSimple(
+            1,
+            pc.cpu(slot),
+            staging,
+            D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+        );
+    };
+    pc.hold(slot, Some(held));
+    Some((staging, resource))
 }
 
 /// Makes slot `slot` of the title heap `heap`, a view of a token's

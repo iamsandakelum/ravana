@@ -24,6 +24,7 @@ use super::state::{
     set_graphics_constant, set_graphics_constants, set_graphics_table, set_graphics_view,
     set_index_buffer, set_pipeline, set_quad_mask, set_render_targets, set_vertex_buffers,
 };
+use super::view_clears::{clear_floats, clear_integers};
 use crate::object::{self, Kind, S_OK, SLOTS, Table, unwritten_slots};
 
 /// The first older slot the newer layout moves.
@@ -100,6 +101,10 @@ pub mod slot {
     pub const CLEAR_DEPTH: usize = 51;
     /// `ClearRenderTargetView`.
     pub const CLEAR_TARGET: usize = 52;
+    /// `ClearUnorderedAccessViewUint`.
+    pub const CLEAR_UNORDERED_INTEGERS: usize = 53;
+    /// `ClearUnorderedAccessViewFloat`.
+    pub const CLEAR_UNORDERED_FLOATS: usize = 54;
     /// `SetComputeRootSignature`.
     pub const SET_COMPUTE_ROOT_SIGNATURE: usize = 33;
     /// `SetGraphicsRootSignature`.
@@ -246,6 +251,8 @@ const fn list(newer: bool) -> [*const (); SLOTS] {
     slots[slot::SET_DESCRIPTOR_HEAPS] = set_heaps as *const ();
     slots[slot::CLEAR_DEPTH] = clear_depth as *const ();
     slots[slot::CLEAR_TARGET] = clear_target as *const ();
+    slots[slot::CLEAR_UNORDERED_INTEGERS] = clear_integers as *const ();
+    slots[slot::CLEAR_UNORDERED_FLOATS] = clear_floats as *const ();
     slots[slot::SET_COMPUTE_ROOT_SIGNATURE] = nothing as *const ();
     slots[slot::SET_GRAPHICS_ROOT_SIGNATURE] = nothing as *const ();
     slots[in_layout(slot::DEPTH_BOUNDS, newer)] = set_depth_bounds as *const ();
