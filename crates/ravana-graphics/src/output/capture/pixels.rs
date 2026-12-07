@@ -319,6 +319,25 @@ pub(super) fn scaled(frame: &Frame) -> Option<Vec<u8>> {
     )
 }
 
+/// The texels of `frame`, a texture a kept frame drew, holding a NaN in a
+/// channel, those holding an infinity and no NaN, and all its texels, for
+/// formats [`texel`] reads; `None` for others.
+pub(super) fn non_finite(frame: &Frame) -> Option<(u64, u64, u64)> {
+    let size = frame.row_bytes / usize::try_from(frame.width.max(1)).ok()?;
+    let mut counts = (0_u64, 0_u64, 0_u64);
+    for bytes in frame.pixels.chunks_exact(size.max(1)) {
+        let (values, channels) = texel(frame.format, bytes)?;
+        let held = values.get(..channels).unwrap_or(&values);
+        counts.2 += 1;
+        if held.iter().any(|value| value.is_nan()) {
+            counts.0 += 1;
+        } else if held.iter().any(|value| value.is_infinite()) {
+            counts.1 += 1;
+        }
+    }
+    Some(counts)
+}
+
 /// The texels a texture may have for its raw values to be written texel
 /// by texel as well as tallied.
 const FEW_TEXELS: usize = 4096;
