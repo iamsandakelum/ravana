@@ -38,6 +38,7 @@ mod ring;
 mod root_views;
 mod rounds;
 mod samplers;
+mod scratch;
 mod standin;
 mod starts;
 mod steps;

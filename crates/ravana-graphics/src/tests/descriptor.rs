@@ -17,14 +17,15 @@ use crate::descriptor::copy::{many, poured};
 use crate::descriptor::fit::fit as texture_fit;
 use crate::descriptor::heap::{DescriptorHeap, create, follow, follow_range, gpu_table, heap_of};
 use crate::descriptor::pc::{
-    BufferView, Ring, SHADER_READ, TESTED, UNORDERED_ACCESS, constant_view, fallback_heaps,
-    heaps_for, make_slot_at, placed_in_copy, readable, rebuild_slot, stride_word, view_address,
-    view_format, view_sizing,
+    BufferView, SHADER_READ, TESTED, UNORDERED_ACCESS, constant_view, fallback_heaps, heaps_for,
+    make_slot_at, placed_in_copy, readable, rebuild_slot, stride_word, view_address, view_format,
+    view_sizing,
 };
 use crate::descriptor::record::{
     self, DEPTH_TAG, Named, TARGET_TAG, VIEW_TAG, size_code, size_of_code,
 };
 use crate::descriptor::sampler::pc_sampler;
+use crate::descriptor::scratch::Ring;
 use crate::descriptor::signature::{
     CommandDescription, create_command_signature, create_deserializer, create_root_signature,
     layout, serialize, serialize_versioned, without_console_flags,
