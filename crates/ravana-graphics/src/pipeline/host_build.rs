@@ -211,9 +211,11 @@ fn anisotropic_point_mip(device: &ID3D12Device) -> bool {
     })
 }
 
-/// The run's pipeline library, opened the first time.
+/// The run's pipeline library, opened the first time, once the run has a
+/// translator.
 pub fn library() -> Option<&'static Library> {
-    library::shared(translation::translator()?.fingerprint())
+    translation::translator()?;
+    library::shared()
 }
 
 /// Saves the run's library when a pipeline opened it, at most once its

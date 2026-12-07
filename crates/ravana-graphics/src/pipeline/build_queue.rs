@@ -1214,43 +1214,42 @@ mod tests {
     }
 
     /// With `RAVANA_PIPELINE_RUSH=0`, a record no worker will take is
-    /// dropped while its pipeline is being made, waiting no more than the
-    /// frame's budget; once its patience since it was first asked for runs
-    /// out, the draw asking makes it, and what came of it stands.
+    /// dropped while its pipeline is being made, the call waiting only
+    /// within the frame's budget and coming back with nothing made while
+    /// its patience lasts; once its patience since it was first asked for
+    /// has run out, the draw asking makes it, and what came of it stands.
+    /// Patience is given per call, so no clock the machine's load can slow
+    /// decides the outcome.
     #[test]
     fn asks_recover() {
         let record = Arc::new(Record::new(Vec::new(), None));
         record.set_priority(MAKING);
         let dropped = super::dropped_being_made();
-        let started = Instant::now();
         let small = |_| Duration::from_millis(20);
-        assert!(super::ask_patiently(&record, Duration::from_millis(200), false, small).is_none());
-        assert!(started.elapsed() < Duration::from_millis(150));
+        let patient = Duration::from_secs(3_600);
+        assert!(super::ask_patiently(&record, patient, false, small).is_none());
         assert!(record.result().is_none());
         assert!(super::dropped_being_made() > dropped);
-        std::thread::sleep(Duration::from_millis(250));
-        assert!(super::ask_patiently(&record, Duration::from_millis(200), false, small).is_none());
+        assert!(super::ask_patiently(&record, Duration::ZERO, false, small).is_none());
         assert!(record.result().is_some_and(Result::is_err));
         assert_eq!(record.priority(), MAKING);
     }
 
     /// By default a record no worker will take is dropped past its
     /// patience as well: nothing is made on the asking thread, each such
-    /// call is counted late and the record is found late once.
+    /// call is counted late and the record is found late once. Patience is
+    /// given per call, so no clock the machine's load can slow decides the
+    /// outcome.
     #[test]
     fn late_asks_make_nothing() {
         use std::sync::atomic::Ordering;
         let record = Arc::new(Record::new(Vec::new(), None));
         record.set_priority(MAKING);
         let small = |_| Duration::from_millis(20);
-        let patience = Duration::from_millis(100);
-        assert!(super::ask_patiently(&record, patience, true, small).is_none());
-        std::thread::sleep(Duration::from_millis(150));
+        assert!(super::ask_patiently(&record, Duration::from_secs(3_600), true, small).is_none());
         let late = super::LATE_CALLS.load(Ordering::Relaxed);
-        let started = Instant::now();
-        assert!(super::ask_patiently(&record, patience, true, small).is_none());
-        assert!(super::ask_patiently(&record, patience, true, small).is_none());
-        assert!(started.elapsed() < Duration::from_secs(1));
+        assert!(super::ask_patiently(&record, Duration::ZERO, true, small).is_none());
+        assert!(super::ask_patiently(&record, Duration::ZERO, true, small).is_none());
         assert!(record.result().is_none());
         assert!(super::LATE_CALLS.load(Ordering::Relaxed) >= late + 2);
         assert!(!record.note_late());

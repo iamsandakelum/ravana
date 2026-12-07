@@ -1027,7 +1027,7 @@ fn warm(config: &Config, game: &Prepared, options: Options, shows: Shows<'_>) ->
         && shipped.iter().all(|plan| {
             plan.current && pending_of(plan, scope_of(plan, options, &asked)).is_empty()
         })
-        && (!kept || keep::unkept(&folder, &books).is_empty())
+        && (!kept || keep::unkept(&folder, &books).is_empty() && !keep::over_cap(&folder))
         && crate::shaders::all_kept(&config.cache_dir(), gpu.as_ref())
     {
         let outcome = Outcome {
@@ -1198,13 +1198,18 @@ impl Work<'_> {
         outcome.shipped = shipped;
         if let Some(place) = self.places.library {
             let books = kept_books(&self.fingerprint, &self.marks, &self.shipped);
-            let pipelines = keep::unkept(&self.folder, &books);
+            let again = keep::over_cap(&self.folder);
+            let pipelines = if again {
+                keep::built(&books)
+            } else {
+                keep::unkept(&self.folder, &books)
+            };
             let group =
                 ravana_sys::process::Group::new().context("grouping the build processes")?;
             keep::keep(
                 &self.folder,
                 (&books, &pipelines),
-                &progress.stage(place),
+                (&progress.stage(place), again),
                 |request| start_request(self.game, self.config, &group, (request, false)),
             )?;
         }
