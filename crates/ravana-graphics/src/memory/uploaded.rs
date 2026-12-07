@@ -1579,13 +1579,26 @@ fn queue_whole(object: &Object, copy: &Copy, kind: Counted) -> bool {
 }
 
 /// Ahead of a submission's lists on `host`: the frame's sweep, with the
-/// check; then every upload waiting goes to the copy queue in the order
-/// taken, the host's queue behind them, the pieces of arenas noted taken
-/// by that send and buffers of their own kept until it has run.
+/// check; then every upload waiting goes up, [`send_queued`].
 pub fn send(host: &Host) {
     sweep();
+    send_queued(host);
+}
+
+/// The turn of sends: one at a time, from taking the uploads to their
+/// send's fence, so uploads cut earlier never go up after later ones and a
+/// submission's send waits for one another thread has begun.
+static SEND_TURN: Mutex<()> = Mutex::new(());
+
+/// Every upload waiting on `host` goes to the copy queue in the order cut
+/// once its bytes are in, the host's queue behind them, the pieces of
+/// arenas noted taken by that send and buffers of their own kept until it
+/// has run, in the turn of sends; the sender's passes call it between
+/// submissions. Whether anything went.
+pub fn send_queued(host: &Host) -> bool {
+    let _turn = SEND_TURN.lock().unwrap_or_else(PoisonError::into_inner);
     if !QUEUED.swap(false, Ordering::AcqRel) {
-        return;
+        return false;
     }
     let waiting = take_until_now();
     let ups: Vec<Up> = waiting
@@ -1608,6 +1621,7 @@ pub fn send(host: &Host) {
     for upload in &waiting {
         sends.arenas.taken(upload.piece.arena, value);
     }
+    !waiting.is_empty()
 }
 
 /// The uploads cut before now, taken out of the queue in the order cut once

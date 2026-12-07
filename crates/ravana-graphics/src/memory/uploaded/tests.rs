@@ -551,6 +551,47 @@ fn open_uses_go_up_taken_on_the_helpers() {
     released(memory);
 }
 
+/// On the card, the sender's pass sends an object's upload cut at the
+/// close of a write lock with no submission: its bytes land on the copy,
+/// and a submission's send right after finds nothing left to send.
+#[test]
+fn the_senders_pass_sends_uploads_between_submissions() {
+    let _turn = crate::tests::host::CARD
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    ravana_sys::probe::install();
+    ravana_sys::safe::install();
+    let _tested = Raised::new(&TESTED);
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let length = 128 << 10;
+    let Some(memory) = combined_memory(0x1E_C000_0000, 1 << 20, 0x31) else {
+        return;
+    };
+    let made = buffer(memory, length);
+    assert!(make(asked(8, false, false), made, true));
+    let at = u64::try_from(memory).unwrap();
+    let copy = copy_for(host, at, 64).unwrap();
+    send(host);
+    assert!(locked(&lock(made, 2)));
+    let written = pattern(length, 3);
+    assert!(ravana_sys::safe::write(memory, &written));
+    assert!(unlocking(&lock(made, 2)));
+    crate::memory::sender::pass(host);
+    assert!(!super::send_queued(host));
+    let read = read_back(
+        host,
+        &copy.shader_buffer().resource,
+        u64::try_from(length).unwrap(),
+    );
+    assert!(
+        read == written,
+        "the sender's pass did not send the close's upload"
+    );
+    released(memory);
+}
+
 /// On the card, a send waits for the bytes of an upload cut before it that
 /// another thread is still taking, its lock let go meanwhile: the bytes
 /// that thread takes after the send began are the ones that land.

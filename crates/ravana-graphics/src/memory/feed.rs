@@ -668,19 +668,26 @@ pub fn queued() -> bool {
     QUEUED.load(Ordering::Acquire)
 }
 
-/// Ahead of a submission's lists on `host`: every copy cut so far goes to
-/// the copy queue in the order cut, once the bytes of those an
-/// announcement is still taking are in, the host's queue behind them where
-/// the lists go to it, and the pieces of arenas they read noted taken by
-/// that send; buffers of their own are kept until it has run. Copies cut
-/// while it waits are left for the next send.
-pub fn send(host: &Host) {
+/// The turn of sends: one at a time, from taking the copies to their
+/// send's fence, so copies cut earlier never go up after later ones and a
+/// submission's send waits for one the sender has begun.
+static SEND_TURN: Mutex<()> = Mutex::new(());
+
+/// Ahead of a submission's lists on `host`, and at the sender's passes
+/// between submissions: every copy cut so far goes to the copy queue in
+/// the order cut, once the bytes of those an announcement is still taking
+/// are in, the host's queue behind them where the lists go to it, and the
+/// pieces of arenas they read noted taken by that send; buffers of their
+/// own are kept until it has run. Copies cut while it waits are left for
+/// the next send. In the turn of sends; whether anything went.
+pub fn send(host: &Host) -> bool {
+    let _turn = SEND_TURN.lock().unwrap_or_else(PoisonError::into_inner);
     if !QUEUED.swap(false, Ordering::AcqRel) {
-        return;
+        return false;
     }
     let queued = take_until_now();
     let Some(copy) = FED.get() else {
-        return;
+        return false;
     };
     let to = copy.shader_buffer().resource.clone();
     let ups: Vec<Up> = queued
@@ -703,6 +710,7 @@ pub fn send(host: &Host) {
     for waiting in &queued {
         held.arenas.taken(waiting.piece.arena, value);
     }
+    !queued.is_empty()
 }
 
 /// The copies cut before now, taken out of the queue in the order cut once

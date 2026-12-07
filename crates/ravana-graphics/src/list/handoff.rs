@@ -260,7 +260,8 @@ fn timed_ahead<T>(piece: Ahead, work: impl FnOnce() -> T) -> T {
 /// Tells once a meter second, a frame of `frames`, the milliseconds each
 /// piece of what goes ahead of a submission's lists took, when any did,
 /// with the parts of the objects' and the fed heap's sends spent waiting
-/// for bytes other threads were still taking.
+/// for bytes other threads were still taking, and the sender's passes that
+/// sent anything in the second.
 #[expect(
     clippy::cast_precision_loss,
     reason = "a second's microseconds are far below 2^52"
@@ -279,15 +280,18 @@ fn speak_ahead(frames: u64, _long: bool) {
     let waited = |micros: u64| format!("{:.1}", micros as f64 / frames.max(1) as f64 / 1000.0);
     let objects_waited = waited(crate::memory::uploaded::waited_micros());
     let feed_waited = waited(crate::memory::feed::waited_micros());
-    tracing::info!(target: "host", clamps_ms = ms(Ahead::Clamps), open_uses_ms = ms(Ahead::OpenUses), objects_ms = ms(Ahead::Objects), objects_waited_ms = %objects_waited, feed_ms = ms(Ahead::Feed), feed_waited_ms = %feed_waited, allotments_ms = ms(Ahead::Allotments), registry_ms = ms(Ahead::Registry), tokens_ms = ms(Ahead::Tokens), "what goes ahead of a submission's lists, a frame: the clamps' budgets, the buffer objects used under open locks taken, the objects' uploads and of them the wait for bytes other threads were taking, the fed heap's copies and of them the same wait, and the allotments' bytes sent, the texture registry's and the streamed levels' drains");
+    let early_passes = crate::memory::sender::passes_taken();
+    tracing::info!(target: "host", clamps_ms = ms(Ahead::Clamps), open_uses_ms = ms(Ahead::OpenUses), objects_ms = ms(Ahead::Objects), objects_waited_ms = %objects_waited, feed_ms = ms(Ahead::Feed), feed_waited_ms = %feed_waited, allotments_ms = ms(Ahead::Allotments), registry_ms = ms(Ahead::Registry), tokens_ms = ms(Ahead::Tokens), early_passes, "what goes ahead of a submission's lists, a frame: the clamps' budgets, the buffer objects used under open locks taken, the objects' uploads and of them the wait for bytes other threads were taking, the fed heap's copies and of them the same wait, and the allotments' bytes sent, the texture registry's and the streamed levels' drains; and the sender's passes between submissions that sent anything, in the second");
 }
 
-/// Sends what goes up ahead of a submission's lead-ins on `host`: the buffer
+/// Sends what goes up ahead of a submission's lead-ins on `host`, the
+/// sender started at the first: the buffer
 /// objects' uploads, the fed heap's copies, the streamed buffers'
 /// allotments' bytes, the texture registry's drain
 /// and the tokens' drain, each timed for its line; the registry's drain
 /// list, when it copies anything, and the tokens' drain.
 fn send_ahead(host: &Host) -> (Option<HostList>, Option<crate::resource::tokens::Drained>) {
+    crate::memory::sender::start();
     timed_ahead(Ahead::Objects, || crate::memory::uploaded::send(host));
     timed_ahead(Ahead::Feed, || crate::memory::feed::send(host));
     timed_ahead(Ahead::Allotments, || crate::memory::allotted::send(host));
