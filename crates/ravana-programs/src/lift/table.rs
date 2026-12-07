@@ -4,7 +4,8 @@
 
 use super::{
     ACCEPT_FIRST_HIT_AND_END_SEARCH, Body, CULL_BACK_FACING_TRIANGLES, CULL_FRONT_FACING_TRIANGLES,
-    Commit, FORCE_NON_OPAQUE, FORCE_OPAQUE, Listed, Mask, Meaning, Minimum, NodeField, Walk,
+    Commit, FORCE_NON_OPAQUE, FORCE_OPAQUE, Listed, Mask, Meaning, Minimum, NodeField, Rooted,
+    Walk,
 };
 
 /// The irradiance probes' shadow rays: a near query, then a far one from
@@ -1935,6 +1936,35 @@ const REFLECTION_VBUFFER: Listed = Listed {
         },
     ],
 };
+
+/// The programs not listed whose roots alone are known, which run in play
+/// with their walks kept: the sun's distant shadows, one ray from each
+/// pixel of a tile; one from each pixel of a tile, then from its
+/// neighbour; one from a pixel of each two by two, upsampled after; a
+/// short contact ray, then the far one, upsampled after; and the lamps'
+/// shadows, one ray from each pixel of a checkerboard pair of a tile.
+pub(super) const ROOTED: &[Rooted] = &[
+    Rooted {
+        key: 0xa1b2_0bc4_7e3c_9597,
+        roots: &[0x7f8, 0x1934, 0x2c10, 0x3d40],
+    },
+    Rooted {
+        key: 0xe8c9_6235_8d86_2e3f,
+        roots: &[0x810, 0x15c4, 0x26f4, 0x39cc, 0x4ae8],
+    },
+    Rooted {
+        key: 0x1782_9ac7_1aab_4e8d,
+        roots: &[0x88c, 0x1a28],
+    },
+    Rooted {
+        key: 0xafee_a48b_bb99_13ad,
+        roots: &[0x870, 0x1698, 0x281c],
+    },
+    Rooted {
+        key: 0x559d_9f01_84e1_5fe3,
+        roots: &[0x143c],
+    },
+];
 
 /// Every listed program.
 pub(super) const TABLE: &[Listed] = &[

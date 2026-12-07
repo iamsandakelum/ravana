@@ -8,7 +8,8 @@
 //! A program not listed, the lift off, or a program whose code fails any
 //! check, translates with its walks. While the title's structures are not
 //! built, a listed program translated with its walks has every listed
-//! load of a root made a constant ([`rooted`]).
+//! load of a root made a constant ([`rooted`]), as has a program whose
+//! roots alone are known ([`Rooted`]).
 //!
 //! A walk, in the program's console code (byte offsets):
 //! - **E**, the block its loop is entered at from outside, and **X**, the
@@ -572,13 +573,37 @@ pub(crate) enum Outcome {
     Lifted(Program, usize),
 }
 
+/// A program not listed for the lift whose walks' loads of their roots
+/// are known, so that while the structures are not built each becomes a
+/// constant, as a listed program's do.
+#[derive(Debug)]
+pub(crate) struct Rooted {
+    /// Its key.
+    pub(crate) key: u64,
+    /// Its loads of a walk's root, the word at +48 of a structure's
+    /// header, in code order.
+    pub(crate) roots: &'static [u32],
+}
+
 /// The program of key `key`, readied as `prepared`, its walks kept and
-/// every listed load of a walk's root made the constant `root`, when every
-/// check passes; none where it is not listed or a check fails.
+/// every load of a walk's root made the constant `root`: a listed
+/// program's when every check of the lift passes, a program whose roots
+/// alone are known when each is a load of a root; none otherwise.
 pub(crate) fn rooted(key: u64, prepared: &Prepared, root: u8) -> Option<Program> {
-    let listed = table::TABLE.iter().find(|listed| listed.key == key)?;
-    let plan = checks::plan(listed, prepared).ok()?;
-    edit::roots(&plan, &prepared.program, root).ok()
+    let program = &prepared.program;
+    if let Some(listed) = table::TABLE.iter().find(|listed| listed.key == key) {
+        let plan = checks::plan(listed, prepared).ok()?;
+        let roots: Vec<u32> = plan
+            .walks
+            .iter()
+            .flat_map(|planned| planned.walk.roots)
+            .copied()
+            .collect();
+        return edit::roots(&roots, program, root).ok();
+    }
+    let known = table::ROOTED.iter().find(|known| known.key == key)?;
+    checks::root_loads(program, known.roots).ok()?;
+    edit::roots(known.roots, program, root).ok()
 }
 
 /// The program of key `key`, readied as `prepared`, with its

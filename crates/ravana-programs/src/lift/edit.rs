@@ -53,18 +53,14 @@ pub(super) fn apply(plan: &Plan, program: &Program) -> Result<Program, String> {
     rebuilt(program, |blocks| edit(plan, blocks, wave64, vgprs)).map_err(|error| error.to_string())
 }
 
-/// `program` with every listed load of the roots of the walks `plan` was
-/// checked for made the constant `root`, 0 to 64, the walks kept, in the
-/// program form anew.
-pub(super) fn roots(plan: &Plan, program: &Program, root: u8) -> Result<Program, String> {
+/// `program` with the loads of walks' roots at `offsets` made the
+/// constant `root`, 0 to 64, the walks kept, in the program form anew.
+pub(super) fn roots(offsets: &[u32], program: &Program, root: u8) -> Result<Program, String> {
     let (wave64, vgprs) = (program.wave64, program.vgprs);
     rebuilt(program, |blocks| {
-        plan.walks
-            .iter()
-            .flat_map(|planned| planned.walk.roots)
-            .try_for_each(|&offset| {
-                replace_load(blocks, offset, Source::Constant(root), wave64, vgprs)
-            })
+        offsets.iter().try_for_each(|&offset| {
+            replace_load(blocks, offset, Source::Constant(root), wave64, vgprs)
+        })
     })
     .map_err(|error| error.to_string())
 }
