@@ -31,6 +31,7 @@ pub mod record;
 pub mod replace;
 pub mod root;
 pub mod samplers;
+pub mod scratch;
 pub mod shipped;
 pub mod state;
 pub mod translation;
@@ -163,6 +164,7 @@ pub(crate) static TABLE: Table = Table({
         object::release::<Pipeline> as *const (),
     );
     slots[7] = object::get_device::<Pipeline> as *const ();
+    slots[11] = scratch::wave_scratch as *const ();
     slots
 });
 
