@@ -13,15 +13,21 @@
 //! dwords read only as data come from the title's heap.
 
 use super::card::{
-    Entry, Extra, LANES, STORED, UAV_VIEW, gpus, lane_program, lanes_ran_with, lowered,
-    table_program, validated_with, viewing, viewing_with,
+    Entry, Extra, LANES, STORED, UAV_VIEW, gpus, gpus_of_wave, lane_program, lanes_ran_with,
+    lowered, table_program, validated_with, viewing, viewing_with,
 };
 use super::options::{HostFacts, LowerSwitches};
+use super::smem::table_start;
 use super::tests::walked_on;
 use crate::emit::binding::{HostWord, UserWord, WordKind};
 use crate::emit::switches::{Optimisation, lower_switches};
-use crate::encode::{LITERAL, global, int, smem, smem_offset, sop1, sop2, vop1, vop2};
+use crate::encode::{
+    LITERAL, global, int, smem, smem_offset, sop1, sop2, sopc, sopp, vgpr, vop1, vop2, vop3,
+    vop3_carry,
+};
+use crate::front::ir::Value;
 use crate::native::{self, ResourceKind};
+use crate::trace::{Address, Base};
 
 /// The first of the SGPRs a test builds a descriptor or an address in.
 const BUILT: u32 = 12;
@@ -277,6 +283,171 @@ fn global_loads_from_the_constant_table() {
             );
         }
     }
+}
+
+/// The SGPRs a joined address is made in.
+const JOINED: u32 = 20;
+
+/// The SGPR a vector addition's carry goes through.
+const CARRY: u32 = 22;
+
+/// Scalar loads from the constant table after the code at an address two
+/// paths make and join, as the console compiler's cloud programs make
+/// theirs: root constant 0 picks the path. One doubles the lane's index,
+/// widens it to 64 bits by its sign, shifts it by two and adds an
+/// `s_getpc_b64` pair with carry, all in VGPRs, and reads the sum through
+/// `v_readfirstlane_b32`, so every lane reads the pair at the first lane's
+/// index; the other does the same to root constant 1 less 2 in SGPRs with a
+/// second pair, whose table starts eight dwords on, so a root constant of 0
+/// reads below it, in the first table. Each reads the two dwords the
+/// console reads there. On the card alone: the first-lane read keeps the
+/// console's wave of 32 lanes, which WARP's waves of 4 cannot hold.
+#[test]
+fn loads_from_tables_in_the_code_through_joins() {
+    let table: Vec<u32> = (0..24).map(|index| 0x7AB2_0000 | index).collect();
+    let first = sop1("s_getpc_b64", BUILT, 0);
+    let second = sop1("s_getpc_b64", BUILT + 2, 0);
+    let body = [
+        vec![
+            first,
+            sop2("s_add_u32", BUILT, BUILT, LITERAL),
+            0,
+            sop2("s_addc_u32", BUILT + 1, BUILT + 1, int(0)),
+            second,
+            sop2("s_add_u32", BUILT + 2, BUILT + 2, LITERAL),
+            0,
+            sop2("s_addc_u32", BUILT + 3, BUILT + 3, int(0)),
+            sopc("s_cmp_eq_u32", 0, int(0)),
+            sopp("s_cbranch_scc1", 11),
+            vop2("v_lshlrev_b32", LANE_BYTE, int(1), LANE),
+            vop2("v_ashrrev_i32", LANE_BYTE + 1, int(31), LANE_BYTE),
+        ],
+        vop3("v_lshlrev_b64", LANE_BYTE, int(2), vgpr(LANE_BYTE)).to_vec(),
+        vop3_carry(
+            "v_add_co_u32",
+            LANE_BYTE,
+            CARRY,
+            [vgpr(LANE_BYTE), BUILT, 0],
+        )
+        .to_vec(),
+        vop3_carry(
+            "v_add_co_ci_u32",
+            LANE_BYTE + 1,
+            CARRY,
+            [BUILT + 1, vgpr(LANE_BYTE + 1), CARRY],
+        )
+        .to_vec(),
+        vec![
+            vop1("v_readfirstlane_b32", JOINED, vgpr(LANE_BYTE)),
+            vop1("v_readfirstlane_b32", JOINED + 1, vgpr(LANE_BYTE + 1)),
+            sopp("s_branch", 6),
+            sop2("s_sub_i32", JOINED, 1, int(2)),
+            sop2("s_lshl_b32", JOINED, JOINED, int(1)),
+            sop2("s_ashr_i32", JOINED + 1, JOINED, int(31)),
+            sop2("s_lshl_b64", JOINED, JOINED, int(2)),
+            sop2("s_add_u32", JOINED, JOINED, BUILT + 2),
+            sop2("s_addc_u32", JOINED + 1, JOINED + 1, BUILT + 3),
+        ],
+        smem("s_load_dwordx2", LOADS, JOINED, 0).to_vec(),
+        moved(LOADS, 2),
+    ]
+    .concat();
+    let mut words = lane_program(&body, &stored(2), None);
+    let start = 4 * words.len();
+    for (getpc, skip) in [(first, 0), (second, 32)] {
+        let at = words.iter().position(|&word| word == getpc).unwrap();
+        words[at + 2] = u32::try_from(start + skip - 4 * (at + 1)).unwrap();
+    }
+    words.extend(&table);
+    let native = viewing(&words, UAV_VIEW, LANES);
+    let output = validated_with(&native, HostFacts::default(), LowerSwitches::default());
+    let lanes: Vec<[u32; 4]> = (0..LANES).map(|lane| [0, 3 + lane, 0, 0]).collect();
+    for mut gpu in gpus_of_wave(LANES) {
+        for (constants, at) in [([1, 0, 0, 0], 6), ([0, 5, 0, 0], 14), ([0, 0, 0, 0], 4)] {
+            for got in lanes_ran_with(&mut gpu, &output, constants, &lanes, 1, &[]) {
+                assert_eq!(got[..2], table[at..at + 2], "root constants {constants:?}");
+            }
+        }
+    }
+}
+
+/// The game's cloud reconstructs, d9978c76c746d809 and 982f3cccd5c04294,
+/// read the tap offsets of each round of their two loops, by scalar loads
+/// at an address joining a first-lane read of a lane's sum with a path in
+/// SGPRs, from their own code as every other load of theirs from a table
+/// there, and nothing from title memory; their tables take only the words
+/// after the instructions. Skipped without `RAVANA_GAME_DIR`.
+#[test]
+fn cloud_reconstructs_read_their_taps_from_their_code() {
+    let wanted = [
+        (0xD997_8C76_C746_D809_u64, [0x508, 0x868], 0x4548),
+        (0x982F_3CCC_D5C0_4294, [0x510, 0x870], 0x3E98),
+    ];
+    let Some(archive) = crate::pack::tests::game_archive() else {
+        return;
+    };
+    let found: Vec<(u64, Vec<u8>)> = crate::archive::records(&archive)
+        .filter_map(|record| record.unpack().ok())
+        .map(|data| (crate::lift::key(&data), data))
+        .filter(|(key, _)| wanted.iter().any(|&(short, ..)| short == *key))
+        .collect();
+    assert_eq!(found.len(), wanted.len());
+    for (short, data) in found {
+        let &(_, taps, end) = wanted.iter().find(|entry| entry.0 == short).unwrap();
+        let container = crate::container::Container::parse(&data).unwrap();
+        let part = container
+            .part(crate::container::Tag::DXIL)
+            .or_else(|| container.part(crate::container::Tag::ACCC))
+            .unwrap();
+        let program = native::programs(part).unwrap().remove(0);
+        let prepared = crate::prepare::prepare(&program).unwrap();
+        for offset in taps {
+            let site = prepared
+                .program
+                .blocks
+                .iter()
+                .enumerate()
+                .find_map(|(block, made)| {
+                    let op = made.ops.iter().position(|op| op.machine.offset == offset)?;
+                    Some(crate::front::ir::Site { block, op })
+                })
+                .unwrap();
+            let address = prepared.trace.accesses.get(&site).unwrap();
+            assert_eq!(address.base, Base::Code, "{short:016x} at {offset:#x}");
+            assert_eq!(
+                table_start(address, Some(end)),
+                end,
+                "{short:016x} at {offset:#x}"
+            );
+        }
+        assert!(
+            prepared
+                .trace
+                .accesses
+                .values()
+                .all(|address| address.base != Base::Memory),
+            "{short:016x}"
+        );
+    }
+}
+
+/// The constant table starts at an address's constant part, rounded down
+/// to a dword; past the instructions for one with a computed part whose
+/// constant part lies among them, where data follows them; at the constant
+/// part again where none does.
+#[test]
+fn constant_tables_start_after_the_instructions() {
+    let address = |offset, computed: Option<Value>| Address {
+        base: Base::Code,
+        offset,
+        computed,
+    };
+    let lane = Some(Value(7));
+    assert_eq!(table_start(&address(0x3EA2, lane), Some(0x3E98)), 0x3EA0);
+    assert_eq!(table_start(&address(0x458, None), Some(0x3E98)), 0x458);
+    assert_eq!(table_start(&address(0, lane), Some(0x3E98)), 0x3E98);
+    assert_eq!(table_start(&address(0x458, lane), Some(0x3E98)), 0x3E98);
+    assert_eq!(table_start(&address(0x458, lane), None), 0x458);
 }
 
 /// A lane program running `body`, with a table of the views `bindings`
