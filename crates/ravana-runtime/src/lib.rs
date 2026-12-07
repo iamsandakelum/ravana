@@ -21,6 +21,7 @@ mod constants;
 mod cpu;
 mod crash;
 mod exit;
+mod graph;
 mod heap;
 mod image;
 mod levels;
@@ -385,6 +386,7 @@ fn install_hooks(base: usize) -> Result<(), String> {
     unbuilt::install(base, BUILD.get());
     records::install(base, BUILD.get());
     title_pace::install(base, BUILD.get());
+    graph::install(base, BUILD.get());
     Ok(())
 }
 
