@@ -38,7 +38,7 @@ game's own code on your PC.
 <img alt="A steady 30 frames per second in the story, in progress" src="https://img.shields.io/badge/30%20fps%20in%20the%20story-in%20progress-D29922?style=flat-square">
 <img alt="DXR hardware-accelerated ray tracing on the RT cores, being checked in play" src="https://img.shields.io/badge/DXR%20hardware%20ray%20tracing-RT%20cores%20%C2%B7%20checking%20in%20play-D29922?style=flat-square&logo=nvidia&logoColor=white">
 <img alt="NVIDIA Reflex, planned" src="https://img.shields.io/badge/NVIDIA%20Reflex-planned-6E7681?style=flat-square&logo=nvidia&logoColor=white">
-<img alt="AMD FSR upscaling and frame generation, being checked in play" src="https://img.shields.io/badge/AMD%20FSR%20upscaling%20%C2%B7%20frame%20generation-checking%20in%20play-D29922?style=flat-square&logo=amd&logoColor=white">
+<img alt="AMD FSR upscaling and frame generation, being checked in play" src="https://img.shields.io/badge/AMD%20FSR-upscaling%20%C2%B7%20frame%20generation-D29922?style=flat-square&logo=amd&logoColor=white">
 
 <b><a href="#getting-started">Get started</a></b> ·
 <a href="#what-you-need">What you need</a> ·
