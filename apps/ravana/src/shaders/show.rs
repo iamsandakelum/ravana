@@ -922,7 +922,7 @@ pub(crate) mod tests {
     /// square set.
     const DRAWN: &str = "\
 ┌──────────────────────────────────────────────────────────────────────────────┐
-│ RAVANA 0.1.0-beta1 · shader code                                     1 match │
+│ RAVANA 0.1.0-beta2 · shader code                                     1 match │
 ├──────────────────────────────────────────────────────────────────────────────┤
 │ program   PS_Example_0123abcd_Wrapped · pixel · wave64                       │
 │ reads     TEXCOORD0 r0.xy · TEXCOORD1 r1.xyzw                                │

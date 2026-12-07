@@ -205,7 +205,7 @@ the PC above:
 
 ```text
 ╭──────────────────────────────────────────────────────────────────────────────╮
-│ RAVANA 0.1.0-beta1 · doctor                          1.0.2.1 · Xbox Series X │
+│ RAVANA 0.1.0-beta2 · doctor                          1.0.2.1 · Xbox Series X │
 ├──────────────────────────────────────────────────────────────────────────────┤
 │ √ windows     Windows 11 Pro 26H2 · build 26300.10075                        │
 │ » processor   Intel(R) Core(TM) i9-14900HX · 16 performance and 16           │
@@ -341,7 +341,7 @@ or where to put them:
 
 ```text
 ╭─────────────────────────────────────────────────────────────────────────────────────────────╮
-│ RAVANA 0.1.0-beta1 · ready to play                                  1.0.2.1 · Xbox Series X │
+│ RAVANA 0.1.0-beta2 · ready to play                                  1.0.2.1 · Xbox Series X │
 │ graphics  NVIDIA GeForce RTX 5070 Laptop GPU         display   2560x1600 · 240 Hz           │
 ├────────────────────────────────────────────────────┬────────────────────────────────────────┤
 │   preset              balanced · DLSS Balanced     │ upscaling              auto by default │
@@ -395,7 +395,7 @@ shows how far it is:
 
 ```text
 ╭──────────────────────────────────────────────────────────────────────────────╮
-│ RAVANA 0.1.0-beta1 · warming pipelines               1.0.2.1 · Xbox Series X │
+│ RAVANA 0.1.0-beta2 · warming pipelines               1.0.2.1 · Xbox Series X │
 ├──────────────────────────────────────────────────────────────────────────────┤
 │ graphics  NVIDIA GeForce RTX 5070 Laptop GPU · driver 591.44                 │
 ├──────────────────────────────────────────────────────────────────────────────┤
@@ -425,7 +425,7 @@ stopped. Then the game starts, and the window becomes its panel:
 
 ```text
 ╭──────────────────────────────────────────────────────────────────────────────╮
-│ RAVANA 0.1.0-beta1 · start screen                    1.0.2.1 · Xbox Series X │
+│ RAVANA 0.1.0-beta2 · start screen                    1.0.2.1 · Xbox Series X │
 ├──────────────────────────────────────────────────────────────────────────────┤
 │ graphics  NVIDIA GeForce RTX 5070 Laptop GPU · driver 591.44                 │
 │ display   2560x1600 @ 240 Hz · ASUS ROG Strix G16 display · 1440p output     │
@@ -1544,7 +1544,7 @@ whether the tables are in place.
 ```text
 > ravana get bcpack D:\Files\bcpack-tables.bin
 ╭──────────────────────────────────────────────────────────────────────────────╮
-│ RAVANA 0.1.0-beta1 · get bcpack                        BCPack decoder tables │
+│ RAVANA 0.1.0-beta2 · get bcpack                        BCPack decoder tables │
 ├──────────────────────────────────────────────────────────────────────────────┤
 │ from      D:\Files\bcpack-tables.bin                                         │
 │ into      %LOCALAPPDATA%\Ravana\data                                         │

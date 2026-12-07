@@ -1328,7 +1328,7 @@ pub(crate) mod tests {
     /// The frame `ravana get dlss` leaves, as the mockup draws it: 80 columns
     /// wide, without colour, in the square set.
     const DLSS: &str = r"┌──────────────────────────────────────────────────────────────────────────────┐
-│ RAVANA 0.1.0-beta1 · get dlss                 NVIDIA DLSS through Streamline │
+│ RAVANA 0.1.0-beta2 · get dlss                 NVIDIA DLSS through Streamline │
 ├──────────────────────────────────────────────────────────────────────────────┤
 │ from      NVIDIA's GitHub · Streamline v2.14.16                              │
 │ into      %LOCALAPPDATA%\Ravana\data\redist\nvidia-streamline-v2.14.16       │
@@ -1352,7 +1352,7 @@ pub(crate) mod tests {
 
     /// The frame `ravana get fsr` leaves, as the mockup draws it.
     const FSR: &str = r"┌──────────────────────────────────────────────────────────────────────────────┐
-│ RAVANA 0.1.0-beta1 · get fsr                               AMD FSR 3.1 and 4 │
+│ RAVANA 0.1.0-beta2 · get fsr                               AMD FSR 3.1 and 4 │
 ├──────────────────────────────────────────────────────────────────────────────┤
 │ from      AMD's GitHub · AMD FSR SDK v2.4.0                                  │
 │ into      %LOCALAPPDATA%\Ravana\data\redist\amd-fidelityfx-v2.4.0            │
@@ -1371,7 +1371,7 @@ pub(crate) mod tests {
 
     /// The frame `ravana get d3d12` leaves, as the mockup draws it.
     const D3D12: &str = r"┌──────────────────────────────────────────────────────────────────────────────┐
-│ RAVANA 0.1.0-beta1 · get d3d12                   Direct3D 12 Agility 1.614.1 │
+│ RAVANA 0.1.0-beta2 · get d3d12                   Direct3D 12 Agility 1.614.1 │
 ├──────────────────────────────────────────────────────────────────────────────┤
 │ from      nuget.org · Microsoft.Direct3D.D3D12 1.614.1                       │
 │ into      %LOCALAPPDATA%\Ravana\data\redist\d3d12-agility-1.614.1            │
@@ -1391,7 +1391,7 @@ pub(crate) mod tests {
 
     /// The frame `ravana get aftermath` leaves, as the mockup draws it.
     const AFTERMATH: &str = r"┌──────────────────────────────────────────────────────────────────────────────┐
-│ RAVANA 0.1.0-beta1 · get aftermath          NVIDIA Nsight Aftermath 2026.3.0 │
+│ RAVANA 0.1.0-beta2 · get aftermath          NVIDIA Nsight Aftermath 2026.3.0 │
 ├──────────────────────────────────────────────────────────────────────────────┤
 │ from      NVIDIA's developer site · Nsight Aftermath SDK 2026.3.0            │
 │ into      %LOCALAPPDATA%\Ravana\data\redist\nvidia-aftermath-2026.3.0        │
@@ -1413,7 +1413,7 @@ pub(crate) mod tests {
     /// The sheet of a file that is not the BCPack tables, as the mockup
     /// draws it.
     const REFUSED: &str = r"┌──────────────────────────────────────────────────────────────────────────────┐
-│ RAVANA 0.1.0-beta1 · get bcpack                        BCPack decoder tables │
+│ RAVANA 0.1.0-beta2 · get bcpack                        BCPack decoder tables │
 ├──────────────────────────────────────────────────────────────────────────────┤
 │ from      D:\Files\x.bin                                                     │
 │ checks    its known SHA-256 hash                                             │
@@ -1715,7 +1715,7 @@ pub(crate) mod tests {
         assert_eq!(square(&d3d12), D3D12);
         assert_eq!(
             d3d12.lines()[0],
-            "RAVANA 0.1.0-beta1 · get d3d12 · Direct3D 12 Agility 1.614.1"
+            "RAVANA 0.1.0-beta2 · get d3d12 · Direct3D 12 Agility 1.614.1"
         );
         let crash_dumps = aftermath_source();
         let aftermath = frame(
