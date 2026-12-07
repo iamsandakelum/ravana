@@ -78,12 +78,13 @@ enum Float {
     },
     /// The median of three.
     Median,
-    /// `a × b + c`; the legacy forms multiply, then add.
+    /// `a × b + c`; the legacy forms of the legacy product.
     MultiplyAdd {
         /// Whether it rounds once, by the host's multiply-add, rather than
         /// after the product and after the sum.
         fused: bool,
-        /// Whether the product is the legacy product.
+        /// Whether the product is the legacy product, +0 where a factor is
+        /// 0 whatever the other.
         legacy: bool,
         /// Whether `c` is the destination's old value.
         accumulates: bool,
@@ -175,7 +176,7 @@ impl Kind {
             | "v_fmac_legacy_f32" => {
                 let legacy = name.ends_with("_legacy_f32");
                 Float::MultiplyAdd {
-                    fused: !legacy && name.starts_with("v_fma"),
+                    fused: name.starts_with("v_fma"),
                     legacy,
                     accumulates: name.starts_with("v_fmac") || name.starts_with("v_mac"),
                 }
@@ -501,22 +502,26 @@ impl Attempt<'_> {
     }
 
     /// `a × b + c`: rounded once by the host's multiply-add when `fused`,
-    /// else the product, a legacy one when `legacy`, then the sum.
+    /// the legacy product's where `legacy`; else the product, a legacy one
+    /// when `legacy`, then the sum.
     fn multiply_add(
         &mut self,
         [a, b, c]: [dxil::Value; 3],
         fused: bool,
         legacy: bool,
     ) -> dxil::Value {
-        if fused {
-            return self.mad(a, b, c);
+        match (fused, legacy) {
+            (true, true) => self.legacy_mad(a, b, c),
+            (true, false) => self.mad(a, b, c),
+            (false, _) => {
+                let product = if legacy {
+                    self.legacy(a, b)
+                } else {
+                    self.binary(Binary::FMul, a, b)
+                };
+                self.binary(Binary::FAdd, product, c)
+            }
         }
-        let product = if legacy {
-            self.legacy(a, b)
-        } else {
-            self.binary(Binary::FMul, a, b)
-        };
-        self.binary(Binary::FAdd, product, c)
     }
 
     /// The dword `a` as a float, signed or not; its byte `byte` when one is
