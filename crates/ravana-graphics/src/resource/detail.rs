@@ -15,7 +15,8 @@
 //! what it freed is the fall of the use in its first [`SETTLE_MS`]; a drop
 //! that freed less than [`EARNS`] is given back as that ends and its level
 //! is not taken again for the run, so a second level follows only a first
-//! that freed memory, while the use stands over the budget. A drop that
+//! that freed memory, while the use stands past halfway from the target to
+//! the budget, before it reaches the budget. A drop that
 //! freed memory is given back once it held [`HOLD_MS`] and the use, with
 //! what it freed, fits under the target with room to spare. Each drop, the
 //! end of its measure and each give-back is told with what the drop freed,
@@ -114,6 +115,15 @@ pub struct Look {
 }
 
 impl Look {
+    /// The use past which a second level is taken: halfway from the target
+    /// to the budget, so the second drop comes before the use reaches the
+    /// budget, not after.
+    #[must_use]
+    pub const fn second_line(&self) -> u64 {
+        self.target
+            .saturating_add(self.budget.saturating_sub(self.target) / 2)
+    }
+
     /// What the card holds outside the free space of the blocks textures
     /// are cut from.
     #[must_use]
@@ -159,9 +169,9 @@ impl Drops {
     /// first look past that the measure ends: a drop whose use fell less
     /// than [`EARNS`] is given back and its level barred for the run, and
     /// one that freed more is kept. One level more is taken while the use
-    /// stands over the target with none taken off, or over the budget with
-    /// one off whose measure ended at an earlier look, up to the most not
-    /// barred; one less once the last held [`HOLD_MS`] and the use, with
+    /// stands over the target with none taken off, or past
+    /// [`Look::second_line`] with one off whose measure ended at an earlier
+    /// look, up to the most not barred; one less once the last held [`HOLD_MS`] and the use, with
     /// what that drop freed, fits [`MARGIN`] under the target. No target
     /// known changes nothing.
     #[must_use]
@@ -202,7 +212,10 @@ impl Drops {
         }
         let settled = self.settled || ends;
         let deeper = (self.below == 0 && look.used > look.target)
-            || (self.below == 1 && self.settled && look.used > look.budget && freed[1] >= EARNS);
+            || (self.below == 1
+                && self.settled
+                && look.used > look.second_line()
+                && freed[1] >= EARNS);
         if deeper && self.below < self.most {
             let taken = Self {
                 below: self.below + 1,
@@ -363,7 +376,7 @@ fn tell(change: Change, before: Drops, after: Drops, look: Look) {
             "streamed textures are asked for a level below the game's choice: the card's use stands over its target"
         }
         Change::Dropped => {
-            "streamed textures are asked for a second level below the game's choice: the card's use stands over its budget, and the first level freed memory"
+            "streamed textures are asked for a second level below the game's choice: the card's use stands past halfway from its target to its budget, and the first level freed memory"
         }
         Change::Measured => {
             "a drop of streamed textures' levels freed this much of the card's use; it holds while the card needs it"
@@ -420,9 +433,9 @@ mod tests {
     }
 
     /// With no target known nothing moves; over the target one level goes
-    /// and is measured; over the budget a second follows only at a look
-    /// after the first's measure ended with it having freed memory, is
-    /// measured in turn, and is never followed by a third.
+    /// and is measured; past halfway to the budget a second follows only at
+    /// a look after the first's measure ended with it having freed memory,
+    /// is measured in turn, and is never followed by a third.
     #[test]
     fn drops_follow_the_target_and_the_budget() {
         let none = Drops::new();
@@ -458,6 +471,24 @@ mod tests {
         assert_eq!(steps[3].0.freed[1], 300 << 20);
         assert_eq!(steps[6].0.freed[2], 400 << 20);
         assert_eq!(steps[7].0.below, MOST_BELOW);
+    }
+
+    /// The second level comes before the use reaches the budget: halfway
+    /// from the target of 6,400 MiB to the budget of 7,100 is 6,750, so a
+    /// use of 6,800 takes it once the first freed memory, and one of 6,700
+    /// does not.
+    #[test]
+    fn the_second_level_comes_before_the_budget() {
+        assert_eq!(look(0, 0, 0).second_line(), 6_750 << 20);
+        let first = [
+            look(6_600, 0, 0),
+            look(6_300, 0, SETTLE_MS - 1),
+            look(6_700, 0, SETTLE_MS),
+        ];
+        let under = walk(&[first.as_slice(), &[look(6_700, 0, SETTLE_MS + 1)]].concat());
+        assert_eq!(changes(&under)[3], (1, Change::Same));
+        let past = walk(&[first.as_slice(), &[look(6_800, 0, SETTLE_MS + 1)]].concat());
+        assert_eq!(changes(&past)[3], (2, Change::Dropped));
     }
 
     /// A drop whose use falls less than it must is given back as its

@@ -176,18 +176,13 @@ fn fetch(extra: Extra) -> Plan {
 /// areas and how the game is closed.
 pub(crate) fn start(screen: &Screen, then: bool) -> Plan {
     let config = &screen.config;
-    let pipelines = if config.warm {
-        "the pipelines are built before play"
-    } else {
-        "the pipelines are built during play"
-    };
     let tables = (!screen.tables)
         .then(|| Step::plain("the BCPack tables are looked for first: no start without them"));
     let steps = tables
         .into_iter()
         .chain([
             saves(screen),
-            Step::of(Topic::Pipelines, pipelines),
+            Step::of(Topic::Pipelines, pipelines(screen)),
             Step::of(Topic::Picture, picture(screen)),
             Step::of(Topic::Sharpening, sharpening(screen)),
             Step::of(Topic::Display, display(screen)),
@@ -271,7 +266,9 @@ fn picture(screen: &Screen) -> String {
     let dlss = screen.kept.contains(&Extra::Dlss);
     let fsr = screen.kept.contains(&Extra::Fsr);
     let rtx = screen.pc.rtx();
-    let upscaling = config.graphics.upscaling_runs(screen.pc.series(), dlss);
+    let upscaling = config
+        .graphics
+        .upscaling_runs(screen.pc.series(), dlss, screen.pc.card_memory);
     let model = match config.graphics.model_runs(screen.pc.series()) {
         DlssModel::Default => String::new(),
         model => format!(" with model {}", model.name()),
@@ -317,7 +314,8 @@ fn sharpening(screen: &Screen) -> String {
     let graphics = &screen.config.graphics;
     let dlss = screen.kept.contains(&Extra::Dlss);
     let series = screen.pc.series();
-    if !dlss || !matches!(graphics.upscaling_runs(series, dlss), Upscaling::Dlss(_)) {
+    let upscaling = graphics.upscaling_runs(series, dlss, screen.pc.card_memory);
+    if !dlss || !matches!(upscaling, Upscaling::Dlss(_)) {
         return String::from("no sharpening without DLSS");
     }
     match graphics.sharpening_runs() {
@@ -413,10 +411,11 @@ fn fsr_frames(screen: &Screen) -> String {
     if !screen.kept.contains(&Extra::Fsr) {
         return String::from("no frames generated without FSR's files");
     }
-    let upscaling = screen
-        .config
-        .graphics
-        .upscaling_runs(screen.pc.series(), dlss);
+    let upscaling =
+        screen
+            .config
+            .graphics
+            .upscaling_runs(screen.pc.series(), dlss, screen.pc.card_memory);
     let read = match upscaling {
         Upscaling::Dlss(_) => dlss,
         Upscaling::Fsr(_) => true,
@@ -446,14 +445,27 @@ fn card_memory(screen: &Screen) -> String {
     }
 }
 
+/// The pipelines' step: built before play or during it; the first start
+/// on the RT cores, before their pipelines were built in this home, builds
+/// several thousand more before play.
+const fn pipelines(screen: &Screen) -> &'static str {
+    let config = &screen.config;
+    match (config.warm, config.graphics.ray_tracing) {
+        (true, RayTracing::Hardware) if !screen.rt_cores_warmed => {
+            "the first start on the RT cores builds several thousand pipelines before play: it takes a while"
+        }
+        (true, _) => "the pipelines are built before play",
+        (false, _) => "the pipelines are built during play",
+    }
+}
+
 /// Ray tracing's step: the game's light drawn without rays, or its rays on
-/// the shader cores, slowly, or on the card's hardware, which is not
-/// finished yet.
+/// the shader cores, slowly, or on the RT cores through DXR.
 const fn rays(screen: &Screen) -> &'static str {
     match screen.config.graphics.ray_tracing {
         RayTracing::Off => "the game's light is drawn without rays",
         RayTracing::Software => "the game's rays run on the shader cores, slowly",
-        RayTracing::Hardware => "the game's rays go to the card's hardware, not finished yet",
+        RayTracing::Hardware => "the game's rays run on the RT cores through DXR",
     }
 }
 
@@ -688,6 +700,50 @@ mod tests {
         );
     }
 
+    /// On the RT cores the game's rays run there through DXR; until their
+    /// pipelines were built in this home, the first start on them says it
+    /// builds several thousand before play and takes a while, and once
+    /// they were, with pipelines built during play, or with another ray
+    /// tracing, the pipelines' step reads as for any start.
+    #[test]
+    fn the_first_start_on_the_rt_cores_builds_their_pipelines() {
+        let step = |screen: &Screen, topic: Topic| {
+            start(screen, false)
+                .steps
+                .into_iter()
+                .find(|step| step.topic == Some(topic))
+                .unwrap()
+                .text
+        };
+        let mut chosen = screen();
+        chosen.config.graphics.ray_tracing = RayTracing::Hardware;
+        assert_eq!(
+            step(&chosen, Topic::Rays),
+            "the game's rays run on the RT cores through DXR"
+        );
+        assert_eq!(
+            step(&chosen, Topic::Pipelines),
+            "the first start on the RT cores builds several thousand pipelines before play: it takes a while"
+        );
+        chosen.rt_cores_warmed = true;
+        assert_eq!(
+            step(&chosen, Topic::Pipelines),
+            "the pipelines are built before play"
+        );
+        chosen.rt_cores_warmed = false;
+        chosen.config.warm = false;
+        assert_eq!(
+            step(&chosen, Topic::Pipelines),
+            "the pipelines are built during play"
+        );
+        chosen.config.warm = true;
+        chosen.config.graphics.ray_tracing = RayTracing::Software;
+        assert_eq!(
+            step(&chosen, Topic::Pipelines),
+            "the pipelines are built before play"
+        );
+    }
+
     /// AMD FSR's frame generation shows two frames for each drawn beside
     /// FSR's upscaling or DLSS's once the files of both are here, and none
     /// without FSR's files or with the game's own upscaler.
@@ -715,15 +771,23 @@ mod tests {
     }
 
     /// The upscaling left to Ravana makes the picture as a start chooses
-    /// it: DLSS Balanced on the RTX card once DLSS's files are here, the
-    /// game's own on another card, saying nothing of D there, and the game's
-    /// own set by hand wins on the RTX card, D unsaid as well.
+    /// it: on the RTX card once DLSS's files are here, DLSS Performance with
+    /// the laptop's 8 GB and DLSS Balanced with 12 GB, the game's own on
+    /// another card, saying nothing of D there, and the game's own set by
+    /// hand wins on the RTX card, D unsaid as well.
     #[test]
     fn the_picture_follows_the_choice_left_to_ravana() {
         let mut chosen = screen();
         chosen.kept = vec![Extra::Dlss];
         assert_eq!(
             start(&chosen, false).steps[2].text,
+            "DLSS rebuilds 1280x720 to 2560x1440 with model M"
+        );
+        let mut large = screen();
+        large.kept = vec![Extra::Dlss];
+        large.pc.card_memory = 12 << 30;
+        assert_eq!(
+            start(&large, false).steps[2].text,
             "DLSS rebuilds 1472x832 to 2560x1440 with model M"
         );
         chosen.pc.card = Some(String::from("NVIDIA GeForce GTX 1660 SUPER"));

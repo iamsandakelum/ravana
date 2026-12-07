@@ -297,12 +297,46 @@ fn fetched() -> Option<std::path::PathBuf> {
     folder.join("sl.interposer.dll").is_file().then_some(folder)
 }
 
-/// Where Streamline's files and a card that runs DLSS are on this PC:
-/// Streamline starts, takes a device made after it, answers DLSS's sizes
-/// for a 2560x1440 output, and runs DLSS Balanced on textures of its own
-/// without the device going; then it shuts down. Elsewhere nothing runs.
+/// The variable that tells [`dlss_child`] it runs in the process
+/// [`dlss_runs_where_it_can`] made for it.
+const DLSS_CHILD: &str = "RAVANA_TEST_DLSS_CHILD";
+
+/// Where Streamline's files are, [`dlss_child`] in a process of its own:
+/// Streamline hooks the graphics calls of the whole process, so the card
+/// tests running beside it in the same process could end it. It passes.
 #[test]
 fn dlss_runs_where_it_can() {
+    if fetched().is_none() {
+        return;
+    }
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "upscale::tests::dlss_child",
+            "--exact",
+            "--test-threads=1",
+            "--nocapture",
+        ])
+        .env(DLSS_CHILD, "1")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+/// Run by [`dlss_runs_where_it_can`] alone, where Streamline's files and a
+/// card that runs DLSS are on this PC: Streamline starts, takes a device
+/// made after it, answers DLSS's sizes for a 2560x1440 output, and runs
+/// DLSS Balanced on textures of its own without the device going; then it
+/// shuts down. Elsewhere, and in any other run, nothing runs.
+#[test]
+fn dlss_child() {
+    if std::env::var_os(DLSS_CHILD).is_none() {
+        return;
+    }
     let Some(folder) = fetched() else {
         return;
     };

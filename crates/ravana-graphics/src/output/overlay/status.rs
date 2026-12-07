@@ -363,7 +363,7 @@ const fn tracing_name(setting: RayTracing) -> &'static str {
     match setting {
         RayTracing::Off => "OFF",
         RayTracing::Software => "SHADER CORES",
-        RayTracing::Hardware => "RAY CORES",
+        RayTracing::Hardware => "RT CORES",
     }
 }
 

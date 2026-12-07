@@ -2,7 +2,7 @@
 
 use super::checks::meanings;
 use super::query::{LANE_VIEW, QueryOp, Step};
-use super::table::TABLE;
+use super::table::{ROOTED, TABLE};
 use super::{
     STRUCTURE_VIEWS, key, keys, listed, pair_view, program_views, vector, view_slot, walk,
 };
@@ -33,6 +33,19 @@ fn keys_name_one_program_each() {
         assert!(listed(one));
     }
     assert!(!listed(key(b"not a container")));
+}
+
+/// The programs whose roots alone are known are not listed, their keys
+/// are distinct, and each names its loads of roots in code order.
+#[test]
+fn rooted_programs_stand_apart_from_the_listed() {
+    let keys: Vec<u64> = ROOTED.iter().map(|known| known.key).collect();
+    for (place, known) in ROOTED.iter().enumerate() {
+        assert!(!listed(known.key));
+        assert!(!keys[..place].contains(&known.key));
+        assert_ne!(known.roots, []);
+        assert!(known.roots.windows(2).all(|pair| pair[0] < pair[1]));
+    }
 }
 
 /// A key is the BLAKE3's first eight bytes read big-endian, as a short

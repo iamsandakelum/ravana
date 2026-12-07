@@ -135,6 +135,52 @@ static SLABS: Mutex<Vec<Slab>> = Mutex::new(Vec::new());
 /// Ticks and calls by program since the last line.
 static TOTALS: Mutex<Option<HashMap<String, (u64, u64)>>> = Mutex::new(None);
 
+/// The longest list and the longest stretch of one program the card ran
+/// since the last line, as [`Longest`] keeps them.
+static LONGEST: Mutex<Longest> = Mutex::new(Longest::new());
+
+/// The card's longest work since the last line: a list's ticks from its
+/// first stamp to its last, and one stretch's ticks with its program and
+/// calls, the items Windows asks the card to break off within its two
+/// seconds once the game's window leaves the front.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Longest {
+    /// The longest list's ticks.
+    pub list: u64,
+    /// The longest stretch's ticks, program and calls.
+    pub stretch: (u64, String, u64),
+}
+
+impl Default for Longest {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Longest {
+    /// Nothing measured yet.
+    pub const fn new() -> Self {
+        Self {
+            list: 0,
+            stretch: (0, String::new(), 0),
+        }
+    }
+
+    /// Takes in a list of stamps `ticks` with its `stretches`, each with
+    /// its program's name, ticks and calls.
+    pub fn take_in(&mut self, ticks: &[u64], stretches: &[(String, u64, u64)]) {
+        let first = ticks.iter().copied().find(|&tick| tick != 0);
+        if let (Some(first), Some(&last)) = (first, ticks.last()) {
+            self.list = self.list.max(last.saturating_sub(first));
+        }
+        if let Some((name, spent, calls)) = stretches.iter().max_by_key(|(_, spent, _)| *spent)
+            && *spent > self.stretch.0
+        {
+            self.stretch = (*spent, name.clone(), *calls);
+        }
+    }
+}
+
 /// The card's ticks a millisecond, once read.
 static TICKS: OnceLock<f64> = OnceLock::new();
 
@@ -299,9 +345,14 @@ pub fn landed(stamps: Stamps) {
             .iter()
             .map(|(program, calls)| (program.name(), *calls))
             .collect();
+        let spans = stretches(&ticks, &named);
+        LONGEST
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take_in(&ticks, &spans);
         let mut totals = TOTALS.lock().unwrap_or_else(PoisonError::into_inner);
         let totals = totals.get_or_insert_with(HashMap::new);
-        for (name, spent, calls) in stretches(&ticks, &named) {
+        for (name, spent, calls) in spans {
             let total = totals.entry(name).or_default();
             total.0 += spent;
             total.1 += calls;
@@ -382,6 +433,9 @@ fn speak(frames: u64, _long: bool) {
         })
         .collect();
     tracing::info!(target: "d3d12", card_ms = format_args!("{:.1}", all as f64 / ticks_in_a_ms / frames), programs = totals.len(), starts = format_args!("{starts:.1}"), lead_ins = format_args!("{lead_ins:.1}"), top = %rows.join("; "), "the card's time by program, a frame (RAVANA_CARD_TIMES)");
+    let longest = std::mem::take(&mut *LONGEST.lock().unwrap_or_else(PoisonError::into_inner));
+    let (stretch, program, calls) = longest.stretch;
+    tracing::info!(target: "d3d12", list_ms = format_args!("{:.1}", longest.list as f64 / ticks_in_a_ms), stretch_ms = format_args!("{:.1}", stretch as f64 / ticks_in_a_ms), program = %program, calls, "the card's longest list and longest stretch of one program in the second (RAVANA_CARD_TIMES)");
 }
 
 /// The card's clock ticks in a millisecond, read from the host's queue

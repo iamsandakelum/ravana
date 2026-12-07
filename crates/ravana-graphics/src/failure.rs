@@ -13,7 +13,7 @@ use std::collections::VecDeque;
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock, PoisonError};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use ravana_core::switches::{Flag, Rule};
 use windows::core::HRESULT;
@@ -37,6 +37,13 @@ static ACTIONS: Mutex<VecDeque<(Instant, String, String)>> = Mutex::new(VecDeque
 
 /// Whether a loss was reported with its context already.
 static LOSS_TOLD: AtomicBool = AtomicBool::new(false);
+
+/// Whether the report of the loss, its records and all, was logged.
+static LOSS_LOGGED: AtomicBool = AtomicBool::new(false);
+
+/// How long a failure that finds the loss told by another thread waits,
+/// at most, for that report to be logged before it ends the run.
+const REPORT_WAIT: Duration = Duration::from_secs(10);
 
 /// Submissions sent to the card's queues so far, the lists of the last,
 /// and when it was sent, in microseconds since [`EPOCH`] plus one; 0
@@ -71,7 +78,7 @@ pub fn sending(now: Instant) -> String {
     let before = match (SENT[2].load(Ordering::Relaxed), EPOCH.get()) {
         (0, _) | (_, None) => None,
         (micros, Some(epoch)) => {
-            let at = *epoch + std::time::Duration::from_micros(micros - 1);
+            let at = *epoch + Duration::from_micros(micros - 1);
             Some(now.saturating_duration_since(at).as_secs_f64() * 1000.0)
         }
     };
@@ -145,7 +152,9 @@ pub fn actions(now: Instant) -> Vec<String> {
 /// NVIDIA Aftermath's dumps are on, [`crate::aftermath::settle`].
 pub fn fail(what: &str) -> ! {
     let mut text = what.to_owned();
-    if let Some(reason) = crate::host::removed_reason() {
+    let mut telling = false;
+    let removed = crate::host::removed_reason();
+    if let Some(reason) = removed {
         let said = HRESULT(reason).message();
         let _ = write!(
             text,
@@ -153,6 +162,7 @@ pub fn fail(what: &str) -> ! {
             said.trim()
         );
         if !LOSS_TOLD.swap(true, Ordering::AcqRel) {
+            telling = true;
             let now = Instant::now();
             let records = crate::host::made()
                 .map_or_else(Vec::new, |host| crate::removal::report(host.device()));
@@ -173,10 +183,28 @@ pub fn fail(what: &str) -> ! {
         let _ = write!(text, "; the debug layer's first error: {first}");
     }
     tracing::error!(target: "d3d12", "{text}");
+    if telling {
+        LOSS_LOGGED.store(true, Ordering::Release);
+    } else if removed.is_some() {
+        wait_until(&LOSS_LOGGED, REPORT_WAIT);
+    }
     match ON_FAILURE.get() {
         Some(hook) => hook(&text),
         None => std::process::abort(),
     }
+}
+
+/// Waits until `done` is set or `most` has passed, looking every 10 ms;
+/// whether it was set.
+fn wait_until(done: &AtomicBool, most: Duration) -> bool {
+    let end = Instant::now() + most;
+    while !done.load(Ordering::Acquire) {
+        if Instant::now() >= end {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    true
 }
 
 /// Ends the run as [`fail`] does when the device was removed, failing at
@@ -219,5 +247,35 @@ pub fn note_timeout_policy() {
     tracing::info!(target: "d3d12", level = shown(level), delay_s = shown(delay), driver_delay_s = shown(driver), "the card's timeout policy");
     if let Some(warning) = policy_warning(level) {
         tracing::warn!(target: "d3d12", "{warning}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+
+    use super::wait_until;
+
+    /// A failure that finds the loss told by another thread waits for that
+    /// report to be logged, and ends the wait at its bound when it never
+    /// is.
+    #[test]
+    fn waits_for_the_report_up_to_its_bound() {
+        let done = Arc::new(AtomicBool::new(false));
+        let setter = Arc::clone(&done);
+        let started = Instant::now();
+        let thread = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            setter.store(true, Ordering::Release);
+        });
+        assert!(wait_until(&done, Duration::from_secs(5)));
+        assert!(started.elapsed() >= Duration::from_millis(50));
+        thread.join().unwrap();
+        let never = AtomicBool::new(false);
+        let started = Instant::now();
+        assert!(!wait_until(&never, Duration::from_millis(30)));
+        assert!(started.elapsed() >= Duration::from_millis(30));
     }
 }

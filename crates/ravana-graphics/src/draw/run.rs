@@ -611,6 +611,10 @@ impl Heaps for CardHeaps<'_> {
         self.view_heap().map(|(_, pc)| pc.sizing().mirrored)
     }
 
+    fn null_slot(&self) -> Option<u32> {
+        self.view_heap().map(|_| self.host.views().null_slot())
+    }
+
     fn fresh(&mut self, table: &Fresh<'_>) -> Option<u32> {
         let mut laps = Laps::begin(&FRESH_SPENT, &FRESH_HELD);
         let (heap, pc) = self.view_heap()?;

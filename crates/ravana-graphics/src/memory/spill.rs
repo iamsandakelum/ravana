@@ -1,6 +1,6 @@
 //! Whether the card spills into the PC's memory, and what fills it, told
-//! every five seconds beside where memory goes and given to the extended
-//! panel. Windows gives the process a budget of the card's own memory and
+//! once a second by the room's sweep and given to the extended panel.
+//! Windows gives the process a budget of the card's own memory and
 //! one of the PC's memory the card reaches. Ravana puts memory in the
 //! second on purpose: upload and read-back memory, the PC sides of copies
 //! of title memory the processor fills, and blocks and textures of copies
@@ -8,10 +8,16 @@
 //! belongs on the card once the process stands past its budget, and the
 //! card then reads it over the bus: the kernel counts those bytes as
 //! demoted, by the priority they were made with, and they are the spill.
-//! The line gives both groups' budgets and use, the spill, the card's use
-//! by maker, the largest first, with what none names, the driver's own, the
-//! libraries' and the swap chain's, and Ravana's own memory in the PC's by
-//! maker with what of that group none of it names.
+//! The line gives both groups' budgets and use, the spill, the blocks
+//! textures are cut from with what their pieces hold, the room lying free
+//! and resting in them, the blocks leaving the card and the textures moved
+//! out of them, the levels streamed textures are asked below the game's
+//! choice, the objects given residency priorities and the budget changes
+//! Windows told, the card's use by maker, the largest first, with what none
+//! names, the driver's own, the libraries' and the swap chain's, and
+//! Ravana's own memory in the PC's by maker with what of that group none of
+//! it names: a second at a time, so a burst of streaming and what is given
+//! back after it show as they happen.
 
 use std::sync::OnceLock;
 
@@ -39,6 +45,29 @@ pub struct Parts {
     pub pc_unnamed: u64,
 }
 
+/// The blocks textures are cut from on the card, at one look.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Blocks {
+    /// How many there are.
+    pub count: u64,
+    /// Their bytes.
+    pub bytes: u64,
+    /// The bytes their pieces hold.
+    pub held: u64,
+    /// The bytes lying free in them.
+    pub free: u64,
+    /// The bytes of the pieces resting before they are used again.
+    pub resting: u64,
+    /// The blocks leaving the card now.
+    pub leaving: u64,
+    /// The blocks that left once chosen, and those that stayed, since the
+    /// start.
+    pub left: (u64, u64),
+    /// The textures moved out of blocks leaving and their bytes, since the
+    /// start.
+    pub moved: (u64, u64),
+}
+
 /// What fills the card's memory and whether it spills, at one look, in
 /// bytes.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -58,6 +87,13 @@ pub struct Look {
     pub in_pc: Vec<(&'static str, u64)>,
     /// The parts the extended panel shows.
     pub parts: Parts,
+    /// The blocks textures are cut from.
+    pub blocks: Blocks,
+    /// The levels below the game's choice streamed textures are asked for.
+    pub below: u32,
+    /// The objects given the low and the high residency priority, and the
+    /// budget changes Windows told, since the start.
+    pub residency: (u64, u64, u64),
 }
 
 impl Look {
@@ -129,7 +165,7 @@ fn sum(makers: &[(&'static str, u64)]) -> u64 {
 }
 
 /// `makers` as the line tells them: each name and its mebibytes, the first
-/// [`MOST_NAMED`] alone and the rest summed as others.
+/// `MOST_NAMED` alone and the rest summed as others.
 pub fn told(makers: &[(&'static str, u64)]) -> String {
     let mut parts: Vec<String> = makers
         .iter()
@@ -187,6 +223,20 @@ pub fn look(host: &Host) -> Look {
     let blocks = crate::resource::pool::card_blocks();
     let held: u64 = blocks.iter().map(|pool| pool.1).sum();
     let free: u64 = blocks.iter().map(|pool| pool.2 + pool.3).sum();
+    let tokens = crate::resource::tokens::layer();
+    let cut_from = Blocks {
+        count: u64::try_from(crate::resource::pool::card_figures().0).unwrap_or(0),
+        bytes: blocks.iter().map(|pool| pool.0).sum(),
+        held,
+        free: blocks.iter().map(|pool| pool.2).sum(),
+        resting: blocks.iter().map(|pool| pool.3).sum(),
+        leaving: crate::resource::pool::leaving_now(),
+        left: crate::resource::pool::left(),
+        moved: (
+            tokens.count(crate::resource::tokens::Count::Moved),
+            tokens.count(crate::resource::tokens::Count::MovedBytes),
+        ),
+    };
     let card_heaps = heap_bytes(Place::Card);
     let pools = [
         ("textures in blocks", held),
@@ -218,13 +268,24 @@ pub fn look(host: &Host) -> Look {
             pc_own,
             pc_unnamed: memory.shared_used.saturating_sub(pc_own),
         },
+        blocks: cut_from,
+        below: crate::resource::detail::below(),
+        residency: {
+            let (low, high) = crate::residency::prioritised();
+            (low, high, crate::video::budget_changes())
+        },
     }
 }
 
 /// Tells `look`, the card's target being `target` bytes: both groups'
 /// budgets and use, how far the card's use stands from its target, the
-/// spill in all and by priority, Ravana's own memory in the PC group and
-/// what none of it names there, and both memories by maker.
+/// spill in all and by priority, the blocks textures are cut from with what
+/// their pieces hold, the room lying free and resting in them, the blocks
+/// leaving now, those that left and stayed and the textures moved since
+/// the start, the levels below the game's choice, the objects given the
+/// low and the high residency priority and the budget changes Windows told,
+/// Ravana's own memory in the PC group and what none of it names there,
+/// and both memories by maker.
 pub fn tell(look: &Look, target: u64) {
     let mib = |bytes: u64| bytes >> 20;
     let (card_budget, card_used) = look.card;
@@ -233,7 +294,8 @@ pub fn tell(look: &Look, target: u64) {
     let spilled = look
         .spilled_bytes()
         .map_or_else(|| String::from("unknown"), |bytes| mib(bytes).to_string());
-    tracing::info!(target: "d3d12", card_budget_mib = mib(card_budget), card_used_mib = mib(card_used), target_mib = mib(target), over_target_mib = mib(over), under_target_mib = mib(under), pc_budget_mib = mib(look.pc.0), pc_used_mib = mib(look.pc.1), spilled_mib = %spilled, spilled_by_priority = %told_spill(look.spilled), pc_own_mib = mib(look.parts.pc_own), pc_unnamed_mib = mib(look.parts.pc_unnamed), card = %told(&look.on_card), pc = %told(&look.in_pc), "the card's memory: what fills it and whether it spills");
+    let blocks = &look.blocks;
+    tracing::info!(target: "d3d12", card_budget_mib = mib(card_budget), card_used_mib = mib(card_used), target_mib = mib(target), over_target_mib = mib(over), under_target_mib = mib(under), pc_budget_mib = mib(look.pc.0), pc_used_mib = mib(look.pc.1), spilled_mib = %spilled, spilled_by_priority = %told_spill(look.spilled), blocks = blocks.count, blocks_mib = mib(blocks.bytes), held_mib = mib(blocks.held), free_mib = mib(blocks.free), resting_mib = mib(blocks.resting), leaving = blocks.leaving, left = blocks.left.0, stayed = blocks.left.1, moved = blocks.moved.0, moved_mib = mib(blocks.moved.1), below = look.below, low_priority = look.residency.0, high_priority = look.residency.1, budget_changes = look.residency.2, pc_own_mib = mib(look.parts.pc_own), pc_unnamed_mib = mib(look.parts.pc_unnamed), card = %told(&look.on_card), pc = %told(&look.in_pc), "the card's memory: what fills it and whether it spills");
 }
 
 #[cfg(test)]

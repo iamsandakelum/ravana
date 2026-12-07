@@ -60,8 +60,8 @@ pub(super) const COMPUTE: Source = Source {
 };
 
 /// The book of the graphics pipelines of the game's pipeline pack, whose
-/// many are built before play only where play asks for them first: what
-/// earlier play asked for, and what a new game's first minutes ask for.
+/// many are built before play only where play asks for them: what earlier
+/// play asked for, and what play asks for on any PC.
 pub(super) const PACK: Source = Source {
     folder: "pack",
     request: "pack",

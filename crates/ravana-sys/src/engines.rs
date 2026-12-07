@@ -44,6 +44,8 @@ pub enum Kind {
 /// An engine of a card, as its driver describes it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Engine {
+    /// The number its running time is read under.
+    pub node: u32,
     /// What it does.
     pub kind: Kind,
     /// Its driver's name for it, such as `3D` or `Compute_0`.
@@ -60,8 +62,10 @@ fn kind_of(engine_type: i32, name: &str) -> Kind {
     }
 }
 
-/// Each engine of `card` in the order its running times are read, as its
-/// driver describes it; none when the kernel does not say.
+/// Each engine of `card` its driver describes, in the order their running
+/// times are read, an engine the kernel says nothing of left out; none
+/// when the kernel does not say how many engines the card has or does not
+/// open it.
 pub fn described(card: Card) -> Option<Vec<Engine>> {
     let count = engines(card)?;
     let mut open = D3DKMT_OPENADAPTERFROMLUID {
@@ -71,14 +75,14 @@ pub fn described(card: Card) -> Option<Vec<Engine>> {
     if !unsafe { D3DKMTOpenAdapterFromLuid(&raw mut open) }.is_ok() {
         return None;
     }
-    let engines: Option<Vec<Engine>> = (0..count)
-        .map(|engine| describe(open.hAdapter, engine))
+    let engines: Vec<Engine> = (0..count)
+        .filter_map(|engine| describe(open.hAdapter, engine))
         .collect();
     let close = D3DKMT_CLOSEADAPTER {
         hAdapter: open.hAdapter,
     };
     let _ = unsafe { D3DKMTCloseAdapter(&raw const close) };
-    engines
+    Some(engines)
 }
 
 /// Engine `engine` of the card open as `adapter`, as its driver describes
@@ -104,6 +108,7 @@ fn describe(adapter: u32, engine: u32) -> Option<Engine> {
         .unwrap_or(units.len());
     let name = String::from_utf16_lossy(&units[..length]);
     Some(Engine {
+        node: engine,
         kind: kind_of(metadata.NodeData.EngineType.0, &name),
         name,
     })
@@ -164,10 +169,10 @@ mod tests {
         assert_eq!(kind_of(2, "Video Decode"), Kind::Other);
     }
 
-    /// The first adapter's card has engines, and once the process made a
-    /// device on it, as the game does, this process's running time on each
-    /// reads, never going back between two readings; a card that is not
-    /// there has none.
+    /// The first adapter's card has engines, each described under its own
+    /// number, and once the process made a device on it, as the game does,
+    /// this process's running time on each reads, never going back between
+    /// two readings; a card that is not there has none.
     #[test]
     fn reads_engine_times() {
         let factory: IDXGIFactory1 = unsafe { CreateDXGIFactory1() }.unwrap();
@@ -183,7 +188,9 @@ mod tests {
         let count = engines(card).unwrap();
         assert!(count > 0);
         let kinds = described(card).unwrap();
-        assert_eq!(kinds.len(), usize::try_from(count).unwrap());
+        assert!(kinds.len() <= usize::try_from(count).unwrap());
+        assert!(kinds.windows(2).all(|pair| pair[0].node < pair[1].node));
+        assert!(kinds.iter().all(|engine| engine.node < count));
         assert!(
             kinds.iter().any(|engine| engine.kind == Kind::Graphics),
             "{kinds:?}"

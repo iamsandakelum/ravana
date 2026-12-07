@@ -267,10 +267,18 @@ const BOOK_EARLY: &str = "early-pipelines.txt";
 /// processes makes them.
 const BOOK_SAMPLERS: &str = "static-samplers.txt";
 
-/// The pipelines of the game's pipeline pack the first minutes of a new
-/// game ask for, by key in hex, a line each: before play a home builds
-/// these with those its own earlier play asked for, so a PC's first start
-/// builds before play what play asks for first, as its later starts do.
+/// The mark a warm keeping host structures leaves once it has nothing
+/// left to build, the fingerprint it built for in it: ray tracing on the
+/// RT cores has had its pipelines built in this home.
+const RT_CORES_MARK: &str = "rt-cores-warmed.txt";
+
+/// The pipelines play asks for on any PC, by key in hex, a line each: of
+/// the game's pipeline pack and of the book of created pipelines, those a
+/// new game's first minutes ask for and those play on the saves Ravana is
+/// tried on went on to ask for. Before play a home builds these with those
+/// its own earlier play asked for, the pack's from its first start and the
+/// book's once play has recorded it, so play seldom makes a pipeline the
+/// first time it draws with it.
 const FIRST_PIPELINES: &str = include_str!("warm/first-pipelines.txt");
 
 /// The static samplers the game's play meets, a line each as the runtime
@@ -1001,8 +1009,8 @@ fn warm(config: &Config, game: &Prepared, options: Options, shows: Shows<'_>) ->
     let folder = config.cache_dir().join(BOOK_FOLDER);
     let gpu = ravana_d3d::Gpu::new().ok();
     let translator = crate::translation::fingerprint_on(gpu.as_ref());
-    let kept = structures_kept(config.graphics.ray_tracing, |name| std::env::var(name).ok());
-    let translator = with_structures(translator, kept);
+    let structures = structures_kept(config.graphics.ray_tracing, |name| std::env::var(name).ok());
+    let translator = with_structures(translator, structures);
     let fingerprint = fingerprint(game, &translator, &book_source(SAMPLER_ORDER.on()), &card);
     config.create_dir(&folder)?;
     first_samplers(&folder).with_context(|| format!("{}", folder.join(BOOK_SAMPLERS).display()))?;
@@ -1031,6 +1039,7 @@ fn warm(config: &Config, game: &Prepared, options: Options, shows: Shows<'_>) ->
             shipped: shipped.iter().map(shipped::Plan::found).collect(),
             ..Outcome::default()
         };
+        mark_rt_cores(structures, &folder, &fingerprint);
         return Ok(Warmed::Nothing(outcome, face));
     }
     let places = Places::of(shipped.len(), kept);
@@ -1069,7 +1078,7 @@ fn warm(config: &Config, game: &Prepared, options: Options, shows: Shows<'_>) ->
         options,
         shipped,
         asked,
-        structures: kept,
+        structures,
         places,
         quiet: None,
         together,
@@ -1147,7 +1156,8 @@ impl Work<'_> {
     /// Translates the shaders, reads the book, and builds the records on
     /// `progress`, keeping its `lines` up to date while the workers build;
     /// what it did. An empty book builds nothing, and no builder starts, as
-    /// a builder has no book to read.
+    /// a builder has no book to read. A warm keeping host structures that
+    /// leaves nothing to build marks the RT cores' pipelines built.
     ///
     /// # Errors
     ///
@@ -1198,6 +1208,8 @@ impl Work<'_> {
                 |request| start_request(self.game, self.config, &group, (request, false)),
             )?;
         }
+        let done = self.structures && outcome.left() == 0;
+        mark_rt_cores(done, &self.folder, &self.fingerprint);
         Ok(outcome)
     }
 
@@ -1904,6 +1916,27 @@ fn structures_kept(configured: RayTracing, variable: impl Fn(&str) -> Option<Str
     asked == RayTracing::Hardware || host && asked != RayTracing::Off
 }
 
+/// Whether ray tracing on the RT cores has had its pipelines built in
+/// `config`'s home: a warm keeping host structures, as that mode keeps
+/// them, has left nothing to build there, so a start in it no longer
+/// builds them all first.
+pub(crate) fn rt_cores_warmed(config: &Config) -> bool {
+    config
+        .cache_dir()
+        .join(BOOK_FOLDER)
+        .join(RT_CORES_MARK)
+        .is_file()
+}
+
+/// Marks in `folder` that a warm keeping host structures left nothing to
+/// build for `fingerprint`, when it did, `done`; a mark that cannot be
+/// written leaves the launch screen saying their first start builds them.
+fn mark_rt_cores(done: bool, folder: &Path, fingerprint: &str) {
+    if done {
+        let _ = std::fs::write(folder.join(RT_CORES_MARK), format!("{fingerprint}\n"));
+    }
+}
+
 /// The `translator`'s fingerprint as a warm's marks take it: with host
 /// structures `kept`, marked so, since the lifted programs and the hit
 /// resolves make other pipelines, so each mode keeps marks of its own and
@@ -2120,8 +2153,8 @@ fn slow_of(text: &str) -> HashMap<String, (u32, u32)> {
 /// Ravana's own environment, as `set` says of each, does not set, so that
 /// the warm builds what the game runs.
 fn warm_environment(config: &Config, set: impl Fn(&str) -> bool) -> Vec<(&'static str, String)> {
-    let (series, dlss) = crate::run::dlss_facts(config);
-    crate::run::unset(config.graphics.environment(series, dlss), set)
+    let (series, dlss, card_bytes) = crate::run::dlss_facts(config);
+    crate::run::unset(config.graphics.environment(series, dlss, card_bytes), set)
 }
 
 /// A process of the image building `records`, or telling the keys of the
@@ -2667,12 +2700,12 @@ pub(crate) mod tests {
     use ravana_core::sheet::{Row, Sheet};
 
     use super::{
-        BOOK_EARLY, BOOK_PIPELINES, BOOK_SAMPLERS, BOOK_SHADERS, CHUNK, FIRST_PIPELINES,
-        FIRST_SAMPLERS, Face, Order, Outcome, Places, SLOW_FILE, Slot, Tally, book_bytes,
-        book_entries, book_keys, book_records, book_share, book_source, crashed, first_samplers,
-        fits, keys_of, nothing_sheet, play_tiers, records_taken, runs, samplers_source, shipped,
-        slow_of, stages, structures_kept, tally_rows, time_left, warm_environment, with_rays,
-        with_structures,
+        BOOK_EARLY, BOOK_FOLDER, BOOK_PIPELINES, BOOK_SAMPLERS, BOOK_SHADERS, CHUNK,
+        FIRST_PIPELINES, FIRST_SAMPLERS, Face, Order, Outcome, Places, SLOW_FILE, Slot, Tally,
+        book_bytes, book_entries, book_keys, book_records, book_share, book_source, crashed,
+        first_samplers, fits, keys_of, mark_rt_cores, nothing_sheet, play_tiers, records_taken,
+        rt_cores_warmed, runs, samplers_source, shipped, slow_of, stages, structures_kept,
+        tally_rows, time_left, warm_environment, with_rays, with_structures,
     };
     use crate::guard::WIDEST;
 
@@ -2702,6 +2735,30 @@ pub(crate) mod tests {
         let translator = String::from("build card switches");
         assert_eq!(with_structures(translator.clone(), false), translator);
         assert_ne!(with_structures(translator.clone(), true), translator);
+    }
+
+    /// A home reads its RT cores' pipelines unbuilt until a warm keeping
+    /// host structures that left nothing to build marks its pipelines
+    /// folder, then built, the mark holding the fingerprint built for; a
+    /// warm with more left marks nothing, and a folder that is not there
+    /// takes no mark and reads unbuilt still.
+    #[test]
+    fn rt_cores_read_warmed_once_marked() {
+        let home = tempfile::tempdir().unwrap();
+        let config = crate::launch::model::tests::config(home.path().to_path_buf());
+        let folder = config.cache_dir().join(BOOK_FOLDER);
+        mark_rt_cores(true, &folder, "0123456789abcdef");
+        assert!(!rt_cores_warmed(&config));
+        std::fs::create_dir_all(&folder).unwrap();
+        mark_rt_cores(false, &folder, "0123456789abcdef");
+        assert!(!rt_cores_warmed(&config));
+        mark_rt_cores(true, &folder, "0123456789abcdef");
+        assert!(rt_cores_warmed(&config));
+        let marked = std::fs::read_dir(&folder).unwrap().next().unwrap().unwrap();
+        assert_eq!(
+            std::fs::read_to_string(marked.path()).unwrap(),
+            "0123456789abcdef\n"
+        );
     }
 
     /// A builder's keys are read by record with the ray programs it marks,
@@ -2931,8 +2988,8 @@ pub(crate) mod tests {
         );
     }
 
-    /// The first minutes' pipelines are keys of 32 hex digits, one a line,
-    /// and every home asks for them besides its own early list.
+    /// The pipelines play asks for on any PC are keys of 32 hex digits, one
+    /// a line, and every home asks for them besides its own early list.
     #[test]
     fn every_home_asks_for_the_first_minutes_pipelines() {
         let first: Vec<&str> = FIRST_PIPELINES.lines().collect();
@@ -2946,6 +3003,35 @@ pub(crate) mod tests {
         let asked = Order::read(empty.path()).asked;
         assert_eq!(asked.len(), first.len());
         assert!(first.iter().all(|key| asked.contains(*key)));
+    }
+
+    /// The two pipelines a run made in play for 2.8 and 2.3 s, holding its
+    /// frames for 1.5 s and 0.8 s, records of the pack and of the book of
+    /// created pipelines that no earlier play in its home had asked for, are
+    /// asked for by every home, and a warm before play of a home whose book
+    /// holds them builds them among earlier play's, first.
+    #[test]
+    fn the_pipelines_play_made_late_are_warmed() {
+        let made = [
+            "a629722848e986c322d71a2038e9d6ef",
+            "aba784be6bc92c18939cdc0bb05d9804",
+        ];
+        let home = tempfile::tempdir().unwrap();
+        let order = Order::read(home.path());
+        assert!(made.iter().all(|key| order.asked.contains(*key)));
+        let keys: Vec<Option<String>> = [
+            "00000000000000000000000000000001",
+            made[0],
+            "00000000000000000000000000000002",
+            made[1],
+        ]
+        .map(|key| Some(key.to_owned()))
+        .to_vec();
+        let (sorted, asked) = order.sorted(vec![0, 1, 2, 3], &keys, None);
+        assert_eq!(asked, 2);
+        let mut first = sorted[..asked].to_vec();
+        first.sort_unstable();
+        assert_eq!(first, [1, 3]);
     }
 
     /// The book of created pipelines' share of the one count holds only

@@ -7,7 +7,8 @@
 //! to the head, and where the query is done the head goes through the
 //! committed step to X. Every listed load of a root becomes the constant 1,
 //! and every listed field load a copy of its field's register. The form is
-//! then made again.
+//! then made again. Where the walks stay, as the structures are not built,
+//! only the listed loads of the roots change, each to one constant.
 
 use super::checks::{Plan, Planned, Range};
 use super::query::{LANE_VIEW, QueryOp, Step};
@@ -50,6 +51,18 @@ enum Source {
 pub(super) fn apply(plan: &Plan, program: &Program) -> Result<Program, String> {
     let (wave64, vgprs) = (program.wave64, program.vgprs);
     rebuilt(program, |blocks| edit(plan, blocks, wave64, vgprs)).map_err(|error| error.to_string())
+}
+
+/// `program` with the loads of walks' roots at `offsets` made the
+/// constant `root`, 0 to 64, the walks kept, in the program form anew.
+pub(super) fn roots(offsets: &[u32], program: &Program, root: u8) -> Result<Program, String> {
+    let (wave64, vgprs) = (program.wave64, program.vgprs);
+    rebuilt(program, |blocks| {
+        offsets.iter().try_for_each(|&offset| {
+            replace_load(blocks, offset, Source::Constant(root), wave64, vgprs)
+        })
+    })
+    .map_err(|error| error.to_string())
 }
 
 /// The replacement on the blocks, their joins and values taken out.

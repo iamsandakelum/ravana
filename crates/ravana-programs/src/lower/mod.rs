@@ -93,6 +93,8 @@ mod mesh;
 mod minima;
 #[cfg(test)]
 mod minima_tests;
+#[cfg(test)]
+mod network_tests;
 mod operand;
 pub mod options;
 mod order;
@@ -157,6 +159,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use attempt::{Attempt, Failure};
 use gone::Marked;
 use options::{HostFacts, LowerModes, LowerSwitches};
+pub(crate) use ray::{shadow_rays, unbuilt_root};
 
 use crate::emit::binding::{StructureView, UserWord};
 use crate::emit::console_signature::ConsoleSignatures;
