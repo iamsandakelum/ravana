@@ -4,10 +4,12 @@
 //! places none of the input's actions there, the first layout that does is
 //! put in for the rest of the run, the table is built again from the
 //! controls last applied, and published. A change of layout in the game's
-//! own menu redraws its prompts, so the keys follow it too.
+//! own menu redraws its prompts, so the keys follow it too. The layouts
+//! seen are kept in Ravana's cache, and the next start begins with them.
 
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU8, Ordering};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Mutex, OnceLock, PoisonError};
 
 use crate::action::Control;
 use crate::bindings::{self, Table};
@@ -23,10 +25,103 @@ static SEEN: [AtomicU8; 2] = [AtomicU8::new(0), AtomicU8::new(0)];
 /// seen were put in: held while a table is built and published.
 static APPLIED: Mutex<Option<Controls>> = Mutex::new(None);
 
+/// The file the layouts seen are kept in, once known.
+static RECORD: OnceLock<PathBuf> = OnceLock::new();
+
 /// The layout the game was seen in for `family`.
 fn seen(family: Family) -> Option<Layout> {
     let at = SEEN[family.index()].load(Ordering::Acquire);
     Layout::ALL.get(usize::from(at).checked_sub(1)?).copied()
+}
+
+/// Notes `layout` as the one the game was seen in for `family`.
+fn see(family: Family, layout: Layout) {
+    let place = Layout::ALL
+        .iter()
+        .position(|known| *known == layout)
+        .and_then(|place| u8::try_from(place + 1).ok())
+        .unwrap_or(0);
+    SEEN[family.index()].store(place, Ordering::Release);
+}
+
+/// Where the layouts the game was seen in are kept: in Ravana's home's
+/// cache.
+#[must_use]
+pub(crate) fn layout_record(home: &Path) -> PathBuf {
+    home.join("cache").join("controls-layout.toml")
+}
+
+/// The record of the layouts `seen`, by [`Family::index`], one line each
+/// for those seen.
+fn record_text(seen: [Option<Layout>; 2]) -> String {
+    Family::ALL
+        .into_iter()
+        .zip(seen)
+        .filter_map(|(family, layout)| {
+            layout.map(|layout| format!("{} = \"{}\"\n", record_key(family), layout.name()))
+        })
+        .collect()
+}
+
+/// The key of `family`'s line in the record.
+const fn record_key(family: Family) -> &'static str {
+    match family {
+        Family::OnFoot => "on_foot",
+        Family::Vehicle => "vehicles",
+    }
+}
+
+/// The layouts a record's `text` names, by [`Family::index`]: lines of
+/// another key or of no layout name none.
+fn read_record(text: &str) -> [Option<Layout>; 2] {
+    let mut found = [None; 2];
+    for line in text.lines() {
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        let value = value.trim().trim_matches('"');
+        for family in Family::ALL {
+            if key.trim() == record_key(family) {
+                found[family.index()] = Layout::named(value);
+            }
+        }
+    }
+    found
+}
+
+/// Begins with the layouts the record at `path` keeps, and keeps the ones
+/// seen there from now on; a record missing or unreadable keeps none.
+pub(crate) fn restore(path: PathBuf) {
+    if let Ok(text) = std::fs::read_to_string(&path) {
+        let kept = read_record(&text);
+        for (family, layout) in Family::ALL.into_iter().zip(kept) {
+            if let Some(layout) = layout {
+                see(family, layout);
+                tracing::info!(
+                    target: "input",
+                    half = family.words(),
+                    layout = layout.name(),
+                    "controls: the keys start with the layout the game was last seen in"
+                );
+            }
+        }
+    }
+    let _ = RECORD.set(path);
+}
+
+/// Writes the layouts seen to the record, when one is known.
+fn keep() {
+    let Some(path) = RECORD.get() else {
+        return;
+    };
+    let text = record_text(Family::ALL.map(seen));
+    let written = path
+        .parent()
+        .map_or(Ok(()), std::fs::create_dir_all)
+        .and_then(|()| std::fs::write(path, text));
+    if let Err(error) = written {
+        tracing::warn!(target: "input", path = %path.display(), %error, "controls: the layout seen cannot be kept for the next start");
+    }
 }
 
 /// `controls` with the layouts the game was seen in put in.
@@ -84,12 +179,8 @@ pub fn drawn(hash: u32, control: Control) {
     let Some(layout) = followed(bindings::current().settings().layout_of(family), layouts) else {
         return;
     };
-    let place = Layout::ALL
-        .iter()
-        .position(|known| *known == layout)
-        .and_then(|place| u8::try_from(place + 1).ok())
-        .unwrap_or(0);
-    SEEN[family.index()].store(place, Ordering::Release);
+    see(family, layout);
+    keep();
     let controls = applied.clone().unwrap_or_default();
     match Table::build(&with_seen(controls.clone())) {
         Ok(table) => {
@@ -117,8 +208,35 @@ pub fn drawn(hash: u32, control: Control) {
 
 #[cfg(test)]
 mod tests {
-    use super::followed;
+    use std::path::Path;
+
+    use super::{followed, layout_record, read_record, record_text};
     use crate::layout::Layout;
+
+    /// The record keeps the layouts seen, one line each, and reads them
+    /// back; a half not seen has no line, and a line of another key or of
+    /// no layout's name reads as none. It lies in the home's cache.
+    #[test]
+    fn keeps_the_layouts_seen() {
+        let both = [Some(Layout::Standard), Some(Layout::LeftHanded)];
+        let text = record_text(both);
+        assert_eq!(
+            text,
+            "on_foot = \"standard\"\nvehicles = \"experimental-left\"\n"
+        );
+        assert_eq!(read_record(&text), both);
+        let on_foot = [Some(Layout::Experimental), None];
+        assert_eq!(record_text(on_foot), "on_foot = \"experimental\"\n");
+        assert_eq!(read_record(&record_text(on_foot)), on_foot);
+        assert_eq!(
+            read_record("other = \"standard\"\nvehicles = \"sideways\"\nnothing\n"),
+            [None, None]
+        );
+        assert_eq!(
+            layout_record(Path::new("home")),
+            Path::new("home").join("cache").join("controls-layout.toml")
+        );
+    }
 
     /// A layout among those that fit stays; else the first that fits of
     /// the game's own, the standard and the left-handed is taken, and a

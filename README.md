@@ -1466,13 +1466,15 @@ handbrake = ["Space"]
 
 `view_button` tells Ravana what you chose for the View button in the game's
 own settings menu: when you change it there, change it here too. The
-controller layout needs nothing set. Ravana starts with `layout`, the game's
-own unless you name another, and then follows the layout the game is in, on
-foot and in vehicles apart, from the buttons the game's own prompts name: a
+controller layout needs nothing set. Ravana follows the layout the game is in,
+on foot and in vehicles apart, from the buttons the game's own prompts name: a
 layout chosen in the game's menu reaches the keys as soon as the game draws a
-prompt that tells it, and the log says which layout the keys took. In every
-layout <kbd>Shift</kbd> sprints, <kbd>Space</kbd> jumps, <kbd>Ctrl</kbd>
-ducks and <kbd>F</kbd> gets in and out of vehicles.
+prompt that tells it, and the log says which layout the keys took. It keeps
+the layouts it saw in `cache\controls-layout.toml` in its folder, and the next
+start begins with them; before it has seen one, it starts with `layout`, the
+game's own unless you name another. In every layout <kbd>Shift</kbd> sprints,
+<kbd>Space</kbd> jumps, <kbd>Ctrl</kbd> ducks and <kbd>F</kbd> gets in and out
+of vehicles.
 
 The situations are `on_foot`, `aiming`, `passenger`, `driving`, `bicycle`,
 `aircraft`, `swimming`, `parachute`, `melee`, `unknown`, `wheel`, `phone`,
