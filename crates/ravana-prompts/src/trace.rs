@@ -6,7 +6,8 @@
 //! whether that key is the input's action's or the button's. Whatever the
 //! switch, the first few prompts the game draws for an action of the world
 //! while the keys follow a menu are logged, as that tells of a situation
-//! read wrong.
+//! read wrong, and so is the first prompt of each input Ravana does not
+//! know, as its keys stand for its buttons and may not do its action.
 
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock, PoisonError};
@@ -42,6 +43,55 @@ static ODD: AtomicU32 = AtomicU32::new(0);
 
 /// The prompts logged so far.
 static SEEN: Mutex<Vec<Seen>> = Mutex::new(Vec::new());
+
+/// The inputs Ravana does not know whose first prompt was logged.
+static UNKNOWN: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+
+/// The most inputs Ravana does not know logged.
+const UNKNOWN_MOST: usize = 64;
+
+/// Logs the first prompt the game draws for an input Ravana does not know,
+/// `input`, whatever the switch: the icons it drew, `drawn`, the buttons
+/// they show, the pictures shown instead, `shown`, and the situation the
+/// keys follow.
+pub(crate) fn unknown(path: Path, input: Option<u32>, drawn: &[i32], shown: &[i32]) {
+    let Some(hash) = input.filter(|hash| hint::named(*hash).is_none()) else {
+        return;
+    };
+    {
+        let mut logged = UNKNOWN.lock().unwrap_or_else(PoisonError::into_inner);
+        if logged.contains(&hash) || logged.len() >= UNKNOWN_MOST {
+            return;
+        }
+        logged.push(hash);
+    }
+    let buttons: Vec<String> = drawn
+        .iter()
+        .map(|number| {
+            icon::controls(*number).map_or_else(
+                || format!("icon {number}"),
+                |controls| {
+                    controls
+                        .iter()
+                        .map(|control| control.name())
+                        .collect::<Vec<_>>()
+                        .join("+")
+                },
+            )
+        })
+        .collect();
+    let keys: Vec<String> = shown.iter().map(|number| key_words(*number)).collect();
+    tracing::info!(
+        target: "prompts",
+        path = ?path,
+        input = %input_words(input),
+        icons = ?drawn,
+        buttons = %buttons.join(", "),
+        keys = %keys.join(", "),
+        situation = %situation(context::stack_index()),
+        "a prompt names an input Ravana does not know; its keys stand for its buttons"
+    );
+}
 
 /// Whether `RAVANA_PROMPT_TRACE=1` asks for every prompt.
 fn on() -> bool {

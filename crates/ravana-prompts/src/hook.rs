@@ -396,13 +396,19 @@ unsafe extern "system" fn draw_icons(
         let count_at = unsafe { list.add(COUNT_AT) };
         let stated = unsafe { count_at.read() };
         count = usize::try_from(stated).unwrap_or(0).min(MOST_ICONS);
+        let mut pictures = [0i32; MOST_ICONS];
         for (at, slot) in kept.iter_mut().enumerate().take(count) {
             let icon = unsafe { list.add(at) };
             *slot = unsafe { icon.read() };
             remap::tell_layout(*slot, input);
             let picture = shown(*slot, input);
             trace::prompt(Path::Text, input, *slot, picture);
-            unsafe { icon.write(picture.number) };
+            pictures[at] = picture.number;
+        }
+        trace::unknown(Path::Text, input, &kept[..count], &pictures[..count]);
+        for (at, number) in pictures.iter().enumerate().take(count) {
+            let icon = unsafe { list.add(at) };
+            unsafe { icon.write(*number) };
         }
     }
     let drawn = unsafe { (game.draw_icons)(manager, list, a3, a4, a5, a6, a7, a8, a9, a10, a11) };
@@ -520,6 +526,7 @@ fn widget_icon(icon: u64, input: Option<u32>) -> u64 {
     remap::tell_layout(low, input);
     let picture = shown(low, input);
     trace::prompt(Path::Widget, input, low, picture);
+    trace::unknown(Path::Widget, input, &[low], &[picture.number]);
     (icon & !0xFFFF_FFFF) | u64::from(picture.number.cast_unsigned())
 }
 
