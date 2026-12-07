@@ -6,9 +6,11 @@
 //! the queues, the lists and the card copies of the title's memory and
 //! textures are named for them, and a failure that finds the device lost
 //! reads them once into its report: every list the records hold with the
-//! operations it reached, the operations around where one stopped, and
-//! the faulting page with the objects there and the copies of title
-//! memory nearest it. Indirect executions and dispatches are marked in
+//! operations it reached, the operations around where one stopped and
+//! all of that list's counted by kind, the chunk of structure work whose
+//! event holds the stop with the item it stopped at, and the faulting
+//! page with the objects there and the copies of title memory nearest it.
+//! Indirect executions and dispatches are marked in
 //! their lists, and the report tells a stopped operation by the note of
 //! the last marked one before it, found by counting the markers the
 //! records keep in its list, `draw::trail`, with what the clamp of the
@@ -25,11 +27,12 @@
 use ravana_core::switches::{Flag, Number, Rule};
 use windows::Win32::Graphics::Direct3D::WKPDID_D3DDebugObjectNameW;
 use windows::Win32::Graphics::Direct3D12::{
-    D3D12_AUTO_BREADCRUMB_NODE1, D3D12_DRED_ALLOCATION_NODE1, D3D12_DRED_DEVICE_STATE,
-    D3D12_DRED_DEVICE_STATE_FAULT, D3D12_DRED_DEVICE_STATE_HUNG, D3D12_DRED_DEVICE_STATE_PAGEFAULT,
-    D3D12_DRED_ENABLEMENT_FORCED_ON, D3D12_DRED_PAGE_FAULT_OUTPUT1, D3D12_MESSAGE,
-    D3D12_MESSAGE_SEVERITY_ERROR, D3D12GetDebugInterface, ID3D12CommandList, ID3D12Debug,
-    ID3D12Debug1, ID3D12Device, ID3D12DeviceRemovedExtendedData1, ID3D12DeviceRemovedExtendedData2,
+    D3D12_AUTO_BREADCRUMB_NODE1, D3D12_AUTO_BREADCRUMB_OP, D3D12_DRED_ALLOCATION_NODE1,
+    D3D12_DRED_DEVICE_STATE, D3D12_DRED_DEVICE_STATE_FAULT, D3D12_DRED_DEVICE_STATE_HUNG,
+    D3D12_DRED_DEVICE_STATE_PAGEFAULT, D3D12_DRED_ENABLEMENT_FORCED_ON,
+    D3D12_DRED_PAGE_FAULT_OUTPUT1, D3D12_MESSAGE, D3D12_MESSAGE_SEVERITY_ERROR,
+    D3D12GetDebugInterface, ID3D12CommandList, ID3D12Debug, ID3D12Debug1, ID3D12Device,
+    ID3D12DeviceRemovedExtendedData1, ID3D12DeviceRemovedExtendedData2,
     ID3D12DeviceRemovedExtendedDataSettings, ID3D12DeviceRemovedExtendedDataSettings1,
     ID3D12InfoQueue, ID3D12Object,
 };
@@ -61,6 +64,9 @@ pub const LIST_NAME: &str = "host list ";
 
 /// The number the records give a marker.
 const SET_MARKER: i32 = 0;
+
+/// The number the records give the end of an event.
+const END_EVENT: i32 = 2;
 
 /// Lists, and objects of each kind at a faulting page, a report names at
 /// most.
@@ -299,9 +305,10 @@ pub fn report(device: &ID3D12Device) -> Vec<String> {
 /// when none stopped part way; the count of each and every list held with
 /// the operations it reached; the page it faulted on, with the objects
 /// there, those let go there just before and the copies of title memory
-/// nearest it, or that the records hold no fault; and the last indirect
-/// execution the card clamped. A line saying the records were off when
-/// they are.
+/// nearest it, or that the records hold no fault; the last indirect
+/// execution the card clamped; and the structure work recorded last, the
+/// manifest of the chunk the records named first. A line saying the
+/// records were off when they are.
 pub fn records(device: &ID3D12Device) -> Vec<String> {
     let mut lines = Vec::new();
     if !KEPT.on() {
@@ -335,6 +342,7 @@ pub fn records(device: &ID3D12Device) -> Vec<String> {
         Err(error) => lines.push(format!("no record of a page fault: {error}")),
     }
     lines.extend(crate::draw::trail::last_clamped());
+    lines.extend(crate::structures::chunks::report(std::time::Instant::now()));
     lines
 }
 
@@ -386,6 +394,7 @@ pub unsafe fn lists(head: *const D3D12_AUTO_BREADCRUMB_NODE1) -> Vec<String> {
             stopped += 1;
             if stopped <= MOST {
                 lines.push(stopped_at(entry, reached, "stopped at"));
+                lines.push(kinds_of(entry, reached));
             }
         }
         node = entry.pNext;
@@ -413,20 +422,90 @@ pub unsafe fn lists(head: *const D3D12_AUTO_BREADCRUMB_NODE1) -> Vec<String> {
     lines
 }
 
+/// The operations the records keep of the list of `entry`, in order.
+fn history_of(entry: &D3D12_AUTO_BREADCRUMB_NODE1) -> &[D3D12_AUTO_BREADCRUMB_OP] {
+    let count = usize::try_from(entry.BreadcrumbCount).unwrap_or(0);
+    if entry.pCommandHistory.is_null() || count == 0 {
+        &[]
+    } else {
+        unsafe { std::slice::from_raw_parts(entry.pCommandHistory, count) }
+    }
+}
+
+/// The name of the operation the records number `number`.
+fn operation_name(number: i32) -> String {
+    usize::try_from(number)
+        .ok()
+        .and_then(|place| OPERATIONS.get(place))
+        .map_or_else(|| format!("operation {number}"), |name| (*name).to_owned())
+}
+
+/// The line counting the operations of the list of `entry` by kind, the
+/// most first, each with how many of them the card finished, the first
+/// `reached`, of all.
+fn kinds_of(entry: &D3D12_AUTO_BREADCRUMB_NODE1, reached: u32) -> String {
+    let named = text(entry.pCommandListDebugNameW).unwrap_or_else(|| String::from("a list"));
+    let done = usize::try_from(reached).unwrap_or(0);
+    let mut kinds: std::collections::BTreeMap<i32, (usize, usize)> =
+        std::collections::BTreeMap::new();
+    for (index, operation) in history_of(entry).iter().enumerate() {
+        let counted = kinds.entry(operation.0).or_default();
+        counted.1 += 1;
+        if index < done {
+            counted.0 += 1;
+        }
+    }
+    let mut sorted: Vec<(i32, (usize, usize))> = kinds.into_iter().collect();
+    sorted.sort_by(|left, right| right.1.1.cmp(&left.1.1).then(left.0.cmp(&right.0)));
+    let told: Vec<String> = sorted
+        .iter()
+        .map(|(number, (done, all))| format!("{} {done}/{all}", operation_name(*number)))
+        .collect();
+    format!(
+        "{named}'s operations by kind, finished of all: {}",
+        told.join(", ")
+    )
+}
+
+/// The words for the context the records keep at operation `index` of
+/// `history`, `context`, for a list stopped at operation `at`: inside it
+/// while no event ended between them, after it otherwise; a chunk of
+/// structure work told by its manifest with the item the card stopped at,
+/// as the operations finished since its start count, a marked number by
+/// its note.
+fn context_words(
+    history: &[D3D12_AUTO_BREADCRUMB_OP],
+    (index, context): (u32, &str),
+    at: usize,
+) -> String {
+    let start = usize::try_from(index).unwrap_or(0).saturating_add(1);
+    let between: Vec<i32> = history
+        .get(start..at)
+        .unwrap_or_default()
+        .iter()
+        .map(|operation| operation.0)
+        .collect();
+    let closed = between.contains(&END_EVENT);
+    let told = crate::structures::chunks::told(context, (!closed).then_some(&between))
+        .unwrap_or_else(|| crate::draw::trail::told(context));
+    if closed {
+        format!(", after {told}")
+    } else {
+        format!(", within {told}")
+    }
+}
+
 /// The line for the list of `entry` at operation `reached`: its name, its
 /// queue's, the operations around it with the one reached in brackets,
-/// the context the records keep for it, a marked number told by its
-/// note, and for a PC list the note of the last marked operation before
-/// it, as the markers before it count.
+/// the context the records keep for it, a marked number told by its note
+/// and a chunk of structure work by its manifest, and for a PC list the
+/// note of the last marked operation before it, as the markers before it
+/// count.
 fn stopped_at(entry: &D3D12_AUTO_BREADCRUMB_NODE1, reached: u32, how: &str) -> String {
     let named = text(entry.pCommandListDebugNameW).unwrap_or_else(|| String::from("a list"));
     let queue = text(entry.pCommandQueueDebugNameW).unwrap_or_else(|| String::from("a queue"));
     let count = usize::try_from(entry.BreadcrumbCount).unwrap_or(0);
-    let history = if entry.pCommandHistory.is_null() {
-        &[][..]
-    } else {
-        unsafe { std::slice::from_raw_parts(entry.pCommandHistory, count) }
-    };
+    let history = history_of(entry);
     let at = usize::try_from(reached).unwrap_or(0);
     let from = at.saturating_sub(AROUND);
     let to = at.saturating_add(AROUND + 1).min(history.len());
@@ -436,13 +515,7 @@ fn stopped_at(entry: &D3D12_AUTO_BREADCRUMB_NODE1, reached: u32, how: &str) -> S
         .iter()
         .zip(from..)
         .map(|(operation, index)| {
-            let name = usize::try_from(operation.0)
-                .ok()
-                .and_then(|number| OPERATIONS.get(number))
-                .map_or_else(
-                    || format!("operation {}", operation.0),
-                    |name| (*name).to_owned(),
-                );
+            let name = operation_name(operation.0);
             if index == at {
                 format!("[{name}]")
             } else {
@@ -450,8 +523,8 @@ fn stopped_at(entry: &D3D12_AUTO_BREADCRUMB_NODE1, reached: u32, how: &str) -> S
             }
         })
         .collect();
-    let context = context_of(entry, reached).map_or_else(String::new, |context| {
-        format!(", within {}", crate::draw::trail::told(&context))
+    let context = context_of(entry, reached).map_or_else(String::new, |(index, context)| {
+        context_words(history, (index, &context), at)
     });
     let markers = history
         .iter()
@@ -472,8 +545,9 @@ fn stopped_at(entry: &D3D12_AUTO_BREADCRUMB_NODE1, reached: u32, how: &str) -> S
 }
 
 /// The context the records keep for the list of `entry` at or before
-/// operation `reached`: the text of the last marker or event there.
-fn context_of(entry: &D3D12_AUTO_BREADCRUMB_NODE1, reached: u32) -> Option<String> {
+/// operation `reached`: the operation the last marker or event there is,
+/// and its text.
+fn context_of(entry: &D3D12_AUTO_BREADCRUMB_NODE1, reached: u32) -> Option<(u32, String)> {
     if entry.pBreadcrumbContexts.is_null() {
         return None;
     }
@@ -483,7 +557,7 @@ fn context_of(entry: &D3D12_AUTO_BREADCRUMB_NODE1, reached: u32) -> Option<Strin
         .iter()
         .filter(|context| context.BreadcrumbIndex <= reached)
         .max_by_key(|context| context.BreadcrumbIndex)
-        .and_then(|context| text(context.pContextString))
+        .and_then(|context| Some((context.BreadcrumbIndex, text(context.pContextString)?)))
 }
 
 /// The lines for the page fault `output` names, none when it names none.
