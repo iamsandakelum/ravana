@@ -174,6 +174,9 @@ pub struct PcTexture {
     /// place for other levels, taken out unfilled for coarser levels, or
     /// let go; a view kept of it stands no longer.
     taken_out: AtomicBool,
+    /// Where it lies in the card's blocks; none for one made apart or in
+    /// the PC's memory.
+    spot: Option<super::pool::Spot>,
 }
 
 /// How a copy's state or layout is kept as lists use it.
@@ -432,6 +435,12 @@ impl PcTexture {
     pub fn card_held(&self) -> bool {
         self.card_held
     }
+
+    /// Where it lies in the card's blocks; none for one made apart or in
+    /// the PC's memory.
+    pub fn spot(&self) -> Option<super::pool::Spot> {
+        self.spot
+    }
 }
 
 /// Whether copies may be made in the PC's memory while the card is full:
@@ -452,6 +461,21 @@ thread_local! {
     /// Whether a copy this thread makes that the pool's blocks could take
     /// is made only there, none apart when they do not.
     static POOL_ONLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+
+    /// Whether a texture this thread makes is cut only from the free space
+    /// of the card's blocks there are, none made for it and none apart.
+    static HOLES_ONLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `work` with every texture this thread makes cut only from the free
+/// space of the card's blocks that stay, no block made for it and none
+/// made apart, as a texture moved out of a block leaving the card takes
+/// room the others have; its answer.
+pub fn in_holes<T>(work: impl FnOnce() -> T) -> T {
+    let before = HOLES_ONLY.replace(true);
+    let answer = work();
+    HOLES_ONLY.set(before);
+    answer
 }
 
 /// Whether the copy this thread makes now is made only in the pool's free
@@ -816,6 +840,37 @@ pub fn idle(before: u64, frame: u64) -> Vec<(usize, Arc<PcTexture>)> {
         .collect()
 }
 
+/// The milliseconds and frames a copy lying in a block leaving the card
+/// stands unasked before it is let go, as the pool's give-back counts a
+/// copy idle.
+const LEAVE_IDLE: (u64, u64) = (2_000, 60);
+
+/// Lets go of the copies of game-filled textures lying in the card's
+/// blocks leaving, `spots`, unasked two seconds and 60 frames at `now` and
+/// frame `frame`, as the idle sweep lets copies go: each is made again at
+/// its next use, in a block that stays. The copies let go and their bytes.
+pub fn leave(spots: &[super::pool::Spot], now: u64, frame: u64) -> (u64, u64) {
+    if spots.is_empty() {
+        return (0, 0);
+    }
+    let idle = idle(
+        now.saturating_sub(LEAVE_IDLE.0),
+        frame.saturating_sub(LEAVE_IDLE.1),
+    );
+    let mut gone = (0, 0);
+    for (resource, copy) in idle {
+        if !copy.spot.is_some_and(|spot| spots.contains(&spot)) {
+            continue;
+        }
+        let bytes = copy.bytes;
+        if unsafe { let_go(resource, copy) } {
+            gone.0 += 1;
+            gone.1 += bytes;
+        }
+    }
+    gone
+}
+
 /// Lets go of `copy`, the copy of the title texture at `resource`, when
 /// the texture still names it and holds it alone besides the caller: no
 /// list, slot or upload holds it, and it is dropped on the releasing
@@ -887,6 +942,7 @@ pub unsafe fn copy_of(resource: usize, ask: Ask) -> Option<Copies> {
                 initial,
                 bytes,
                 in_pc,
+                spot,
             },
             base,
             coarse,
@@ -944,6 +1000,7 @@ pub unsafe fn copy_of(resource: usize, ask: Ask) -> Option<Copies> {
             card_held: false,
             moves: moves_of(start, state.description(), format),
             taken_out: AtomicBool::new(false),
+            spot,
         };
         let made = MADE.fetch_add(1, Ordering::Relaxed) + 1;
         if made.is_power_of_two() {
@@ -1723,6 +1780,7 @@ fn twin_of(host: &Host, description: &ResourceDescription, format: u32) -> Optio
         card_held: false,
         moves: Moves::ByUses,
         taken_out: AtomicBool::new(false),
+        spot: None,
     }))
 }
 
@@ -1730,7 +1788,9 @@ fn twin_of(host: &Host, description: &ResourceDescription, format: u32) -> Optio
 /// `description`, the title's cut to start at title level `base`, made
 /// where copies are made and in copy-dest, its first use a copy into it.
 /// No title memory stands behind it, so it is never asked, digested,
-/// uploaded from title memory or swept; none when the host refuses it.
+/// uploaded from title memory or swept; one made apart from the blocks has
+/// the low residency priority the blocks have. None when the host refuses
+/// it.
 pub fn card_levels(
     host: &Host,
     description: &ResourceDescription,
@@ -1742,6 +1802,7 @@ pub fn card_levels(
         initial,
         bytes,
         in_pc,
+        spot,
     } = make_texture(host, description, Start::State(COPY_DEST), [0; 5])?;
     crate::removal::name(&texture, || {
         format!(
@@ -1782,6 +1843,7 @@ pub fn card_levels(
         card_held: true,
         moves: Moves::ByUses,
         taken_out: AtomicBool::new(false),
+        spot,
     });
     CARD_LEVELS
         .lock()
@@ -1945,6 +2007,9 @@ struct Made {
     bytes: u64,
     /// Whether it lies in the PC's memory.
     in_pc: bool,
+    /// Where it lies in the card's blocks; none for one made apart or in
+    /// the PC's memory.
+    spot: Option<super::pool::Spot>,
 }
 
 /// How a host texture is first laid.
@@ -2028,12 +2093,13 @@ fn make_texture(
     let device = host.device();
     let bytes =
         unsafe { device.GetResourceAllocationInfo(0, std::slice::from_ref(&shape)) }.SizeInBytes;
-    let in_pc = bytes != u64::MAX && place(description, clear);
+    let holes = HOLES_ONLY.with(std::cell::Cell::get);
+    let in_pc = !holes && bytes != u64::MAX && place(description, clear);
     let pooled = laid.is_none() && poolable(description, flags, clear_value.is_some());
     if pooled && let Some(made) = from_pool(host, &shape, (format, initial, bytes), in_pc) {
         return Some(made);
     }
-    if pooled && super::pool::on() && POOL_ONLY.with(std::cell::Cell::get) {
+    if holes || (pooled && super::pool::on() && POOL_ONLY.with(std::cell::Cell::get)) {
         return None;
     }
     let committed = |in_pc: bool| {
@@ -2086,6 +2152,7 @@ fn make_texture(
         initial,
         bytes,
         in_pc,
+        spot: None,
     })
 }
 
@@ -2247,8 +2314,15 @@ fn from_pool(
             .or_else(|| {
                 super::pool::texture_pc(host, shape, state).map(|texture| (texture, true))
             })?
+    } else if HOLES_ONLY.with(std::cell::Cell::get) {
+        (super::pool::texture_in_holes(host, shape, state)?, false)
     } else {
         (super::pool::texture(host, shape, state)?, false)
+    };
+    let spot = if in_pc {
+        None
+    } else {
+        super::pool::spot_of(&texture)
     };
     Some(Made {
         texture,
@@ -2256,6 +2330,7 @@ fn from_pool(
         initial,
         bytes,
         in_pc,
+        spot,
     })
 }
 

@@ -1,8 +1,12 @@
 //! The pool's free ranges and kept blocks, with values of its own.
 
 use super::{
-    PACKED_KEPT, PC_KEPT, Ranges, SPARE, SPARE_KEPT, block_fits, chosen, kept_for, order, pc_grows,
+    PACKED_KEPT, PC_KEPT, Ranges, SPARE, SPARE_KEPT, block_fits, chosen, kept_for, leave_each,
+    order, over, pc_grows, to_leave,
 };
+
+/// A MiB.
+const MIB: u64 = 1 << 20;
 
 /// Ranges are cut at their alignment where least is left over, an exact
 /// fit first, counted, and join their neighbours again as they come back,
@@ -88,34 +92,84 @@ fn pc_blocks_stop_at_a_gib() {
 }
 
 /// The card keeps 64 empty blocks while it uses under 85 % of its budget,
-/// else 2, and 2 with no figures read, or packed one, none at its budget;
-/// the PC keeps at most 8, 1 while short and none while its commit is
-/// critical, packed or not.
+/// else 2, and 2 with no figures read, or packed one, none while its use
+/// stands past the kept textures' target, 6,410 MiB of a budget of 7,123
+/// as its line holds it; the PC keeps at most 8, 1 while short and none
+/// while its commit is critical, packed or not.
 #[test]
 fn blocks_kept_follow_the_cards_use() {
+    let budget = 7_123 * MIB;
     assert_eq!(
-        kept_for(Some((80, 100)), false, false, false),
+        kept_for(Some((5_600 * MIB, budget)), false, false, false),
         (SPARE_KEPT, PC_KEPT)
     );
     assert_eq!(
-        kept_for(Some((90, 100)), false, false, false),
+        kept_for(Some((6_500 * MIB, budget)), false, false, false),
         (SPARE, SPARE)
     );
     assert_eq!(kept_for(None, false, false, false), (SPARE, SPARE));
     assert_eq!(
-        kept_for(Some((10, 100)), true, false, false),
+        kept_for(Some((700 * MIB, budget)), true, false, false),
         (SPARE_KEPT, 1)
     );
     assert_eq!(
-        kept_for(Some((10, 100)), true, true, false),
+        kept_for(Some((700 * MIB, budget)), true, true, false),
         (SPARE_KEPT, 0)
     );
     assert_eq!(
-        kept_for(Some((80, 100)), false, false, true),
-        (PACKED_KEPT, PC_KEPT)
+        kept_for(Some((6_400 * MIB, budget)), false, false, true),
+        (PACKED_KEPT, SPARE)
     );
-    assert_eq!(kept_for(Some((100, 100)), false, false, true), (0, SPARE));
+    assert_eq!(
+        kept_for(Some((6_420 * MIB, budget)), false, false, true),
+        (0, SPARE)
+    );
     assert_eq!(kept_for(None, false, false, true), (PACKED_KEPT, SPARE));
+    assert!(!over(6_400 * MIB, budget));
+    assert!(over(6_420 * MIB, budget));
+    assert!(!over(9_000 * MIB, 0));
+}
+
+/// Blocks leave the emptiest first, each while the free space in the
+/// card's blocks, less its own and what its pieces hold, still leaves the
+/// reserve free, a block that would cut into the reserve passed over and a
+/// later one that would not taken; never more than asked.
+#[test]
+fn the_emptiest_blocks_leave_while_the_room_lasts() {
+    let candidates = vec![
+        ((0, 4), 30 * MIB, 30 * MIB),
+        ((0, 1), 10 * MIB, 50 * MIB),
+        ((1, 0), 20 * MIB, 40 * MIB),
+        ((0, 9), 25 * MIB, 5 * MIB),
+        ((0, 7), 0, 60 * MIB),
+    ];
+    assert_eq!(
+        to_leave(candidates.clone(), 400 * MIB, 128 * MIB, 8),
+        [(0, 7), (0, 1), (1, 0), (0, 9), (0, 4)]
+    );
+    assert_eq!(
+        to_leave(candidates.clone(), 400 * MIB, 128 * MIB, 2),
+        [(0, 7), (0, 1)]
+    );
+    assert_eq!(
+        to_leave(candidates.clone(), 300 * MIB, 128 * MIB, 8),
+        [(0, 7), (0, 1), (0, 9)]
+    );
+    assert_eq!(
+        to_leave(candidates, 120 * MIB, 128 * MIB, 8),
+        Vec::<(usize, usize)>::new()
+    );
+}
+
+/// A sweep chooses one block to leave just past the target, one more for
+/// every 128 MiB further past it, and four at the most.
+#[test]
+fn more_blocks_leave_the_further_past_the_target() {
+    assert_eq!(leave_each(MIB), 1);
+    assert_eq!(leave_each(128 * MIB), 2);
+    assert_eq!(leave_each(300 * MIB), 3);
+    assert_eq!(leave_each(1_900 * MIB), 4);
+    assert_eq!(leave_each(u64::MAX), 4);
 }
 
 /// Blocks are tried by their place, or packed the fullest first, a block
