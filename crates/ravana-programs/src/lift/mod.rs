@@ -8,8 +8,8 @@
 //! A program not listed, the lift off, or a program whose code fails any
 //! check, translates with its walks. While the title's structures are not
 //! built, a listed program translated with its walks has every listed
-//! load of a root made a constant ([`rooted`]), as has a program whose
-//! roots alone are known ([`Rooted`]).
+//! load of a root made a constant (`rooted`), as has a program whose
+//! roots alone are known (`Rooted`).
 //!
 //! A walk, in the program's console code (byte offsets):
 //! - **E**, the block its loop is entered at from outside, and **X**, the

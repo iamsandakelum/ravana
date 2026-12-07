@@ -178,7 +178,7 @@ pub fn translate_ranked(
 /// queries. A listed program whose lifted form fails a check, its front or
 /// its lowering is translated with its walks, the reason noted; while the
 /// structures are not built, with its walks' roots the constant
-/// [`crate::lower::unbuilt_root`] gives, where that form is made.
+/// the lowering's `unbuilt_root` gives, where that form is made.
 pub fn translate_lifted(
     data: &[u8],
     options: &Options,
