@@ -172,6 +172,7 @@ pub(super) fn lowered_stage(
 ) -> Result<LowerOutput, Refusal> {
     let prepared = prepare(native).unwrap();
     lower_program(&LowerInput {
+        program: 0,
         native,
         prepared: &prepared,
         signatures,
@@ -204,6 +205,7 @@ pub(super) fn validated_stage_for(
             switches.optimisation = crate::emit::switches::Optimisation::parse(Some("0"));
         }
         let output = lower_program(&LowerInput {
+            program: 0,
             native,
             prepared: &prepared,
             signatures,

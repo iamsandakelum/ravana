@@ -544,6 +544,7 @@ fn untidied() -> LowerSwitches {
 fn lowered(native: &native::Program, switches: LowerSwitches) -> Result<LowerOutput, Refusal> {
     let prepared = prepare(native).unwrap();
     lower_program(&LowerInput {
+        program: 0,
         native,
         prepared: &prepared,
         signatures: &ConsoleSignatures::default(),
@@ -581,6 +582,7 @@ pub(super) fn walked_on<R>(
 ) -> R {
     let prepared = prepare(native).unwrap();
     let input = LowerInput {
+        program: 0,
         native,
         prepared: &prepared,
         signatures: &ConsoleSignatures::default(),

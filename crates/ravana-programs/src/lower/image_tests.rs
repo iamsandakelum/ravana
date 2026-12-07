@@ -733,6 +733,7 @@ fn first_lane_of_a_texel_at_alike_coordinates_is_its_own() {
     });
     let prepared = prepare(&native).unwrap();
     let made = lower(&LowerInput {
+        program: 0,
         native: &native,
         prepared: &prepared,
         signatures: &ConsoleSignatures::default(),

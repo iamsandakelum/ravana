@@ -312,15 +312,16 @@ fn signatures_of(container: &Container<'_>, stage: Stage) -> Result<ConsoleSigna
 }
 
 /// One emission of `program`, readied as `prepared`, with `signatures`, in
-/// `modes`: the early test a pixel program is given decided, never for a
-/// quad-mask form, the lowering and its host program, the decision counted
-/// where the lowering succeeds, with the blocks where code needed every
-/// lane of a console wave and did not have them.
+/// `modes`, its container's key `key`: the early test a pixel program is
+/// given decided, never for a quad-mask form, the lowering and its host
+/// program, the decision counted where the lowering succeeds, with the
+/// blocks where code needed every lane of a console wave and did not have
+/// them.
 pub(super) fn emit(
     program: &native::Program,
     prepared: &Prepared,
     signatures: &ConsoleSignatures,
-    (options, modes): (&Options, LowerModes),
+    (options, modes, key): (&Options, LowerModes, u64),
 ) -> Emitted {
     let switches = options.switches;
     let early = EarlyDepth::of_program(
@@ -329,6 +330,7 @@ pub(super) fn emit(
         switches.early_depth && switches.quad_mask.is_none(),
     );
     let lowered = lower(&LowerInput {
+        program: key,
         native: program,
         prepared,
         signatures,

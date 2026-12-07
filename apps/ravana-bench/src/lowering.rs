@@ -30,6 +30,28 @@ const NVIDIA: u32 = MAX_MIN | LEGACY | MED3 | ZERO_SIGN;
 /// The most lanes an NVIDIA card's waves have.
 const NVIDIA_WAVE: u32 = 32;
 
+/// The null slot of a view heap on a card that caps its heaps at a million
+/// views, as NVIDIA's do.
+const CAPPED_NULL: u32 = 999_999;
+
+/// Whether translations are told the view heap a capped card's game run
+/// has, its null slot and the title slots it keeps, as `--capped` asks,
+/// rather than none.
+static CAPPED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether translations on that heap also report the views they pick past
+/// the title slots a smaller mirror would show, as `--reports` asks, as a
+/// game run's do with `RAVANA_PAST_READS=1`.
+static REPORTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Has every later translation told the view heap of a capped card, as
+/// the game's own on this machine are, reporting the views it picks past
+/// the title slots a smaller mirror would show where `reports`.
+pub(crate) fn tell_capped(reports: bool) {
+    CAPPED.store(true, std::sync::atomic::Ordering::Relaxed);
+    REPORTED.store(reports, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// How many of the validator's refusals the report keeps.
 const KEPT: usize = 6;
 
@@ -193,6 +215,7 @@ fn count_water(lowered: &mut Lowered, data: &[u8], program: &native::Program, op
     };
     let lowers = prepare(&made).is_ok_and(|prepared| {
         lower_program(&LowerInput {
+            program: 0,
             native: &made,
             prepared: &prepared,
             signatures: &ConsoleSignatures::default(),
@@ -213,15 +236,31 @@ fn count_water(lowered: &mut Lowered, data: &[u8], program: &native::Program, op
 }
 
 /// What the translation is told of this machine's card, an NVIDIA one:
-/// its float forms and waves of 32 lanes, and the lowering's and the
-/// ladder's switches as the environment sets them, so a corpus can be
-/// taken in another order, with other forms or with a lowering switch on.
+/// its float forms and waves of 32 lanes, with `--capped` its view heap's
+/// null slot and the title slots it keeps as a game run's are, with
+/// `--reports` besides the first title slot whose reads are reported, and
+/// the lowering's and the ladder's switches as the environment sets them,
+/// so a corpus can be taken in another order, with other forms or with a
+/// lowering switch on.
 pub(crate) fn card_options() -> Options {
     let read = |name: &str| std::env::var(name).ok();
+    let capped = CAPPED.load(std::sync::atomic::Ordering::Relaxed);
+    let reported = capped && REPORTED.load(std::sync::atomic::Ordering::Relaxed);
     Options {
         host: HostFacts {
             float_forms: NVIDIA,
             widest_wave: NVIDIA_WAVE,
+            null_slot: if capped { CAPPED_NULL } else { 0 },
+            title_slots: if capped {
+                ravana_programs::emit::binding::title_slots(CAPPED_NULL, None)
+            } else {
+                0
+            },
+            report_from: if reported {
+                ravana_programs::emit::binding::report_from(CAPPED_NULL, None)
+            } else {
+                0
+            },
             ..HostFacts::default()
         },
         switches: lower_switches(read),
@@ -306,6 +345,14 @@ pub(crate) fn report(out: &mut String, lowered: &Lowered, reference: Option<&Pat
         "lowering {made} programs for the card's float forms, {refused} refused, {unprepared} not prepared, {} panics; validator {} pass, {} fail, {} unchecked, {} past the mesh output cap the drivers take",
         lowered.panics, lowered.valid, lowered.invalid, lowered.unchecked, lowered.capped
     );
+    let host = card_options().host;
+    if host.null_slot != 0 {
+        let _ = writeln!(
+            out,
+            "  told a capped card's view heap: null slot {}, title slots {}, reads reported from {}",
+            host.null_slot, host.title_slots, host.report_from
+        );
+    }
     let [light_writers, tile_append, local_plain, lowering] = lowered.water;
     let _ = writeln!(
         out,

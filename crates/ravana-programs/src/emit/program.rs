@@ -156,6 +156,14 @@ impl Shape {
         }
     }
 
+    /// A mesh program's outputs; none for any other.
+    pub const fn mesh(self) -> Option<MeshOutputs> {
+        match self {
+            Self::Mesh(outputs) => Some(outputs),
+            _ => None,
+        }
+    }
+
     /// The thread-group size of compute and mesh programs.
     const fn threads(self) -> Option<[u32; 3]> {
         match self {
@@ -334,6 +342,13 @@ impl Program {
     /// The program's kind.
     pub const fn kind(&self) -> Kind {
         self.shape.kind()
+    }
+
+    /// Whether the program may write a view of its own without changing
+    /// when depth is tested: any but a pixel program whose test is not
+    /// given before it, which a write would move after it.
+    pub const fn reports_views(&self) -> bool {
+        !matches!(self.shape, Shape::Pixel { early_depth: false })
     }
 
     /// User word `index`, read once, in the entry block.
