@@ -4,18 +4,20 @@
 //! for one and scratch slots after them, every slot null at first. A slot
 //! the title writes is made from its record, built in this thread's
 //! staging slot and copied in; scratch slots are taken in runs by the
-//! lists that bind views of their own and given back once those lists
-//! have run. With `RAVANA_BUFFER_VIEWS_FOR_DRAWS=1` a view of buffer
-//! memory made not for a draw, as the title writes it or a round follows
-//! it, looks nothing up: no copy of title memory is found or made, nor its
-//! window on the card, and the slot shows the null of its kind until a
-//! draw that reads it makes it, as spec 05 3.12 leaves such views.
+//! lists that bind views of their own and given back once the card has
+//! run those lists, [`super::scratch`]. With
+//! `RAVANA_BUFFER_VIEWS_FOR_DRAWS=1` a view of buffer memory made not for
+//! a draw, as the title writes it or a round follows it, looks nothing up:
+//! no copy of title memory is found or made, nor its window on the card,
+//! and the slot shows the null of its kind until a draw that reads it
+//! makes it, as spec 05 3.12 leaves such views.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::time::Duration;
 
 use ravana_core::switches::{Flag, Number, Rule};
 use windows::Win32::Graphics::Direct3D12::{
@@ -37,6 +39,7 @@ use super::VIEWS;
 use super::heap::DescriptorHeap;
 use super::record::{self, VIEW_TAG};
 use super::sampler::pc_sampler;
+use super::scratch::Scratch;
 use super::standin;
 use super::table;
 use super::view::TitleView;
@@ -151,98 +154,6 @@ pub fn view_sizing(count: u32, null: Option<u32>, twins: bool, asked: Option<u32
     }
 }
 
-/// The scratch slots of a PC heap: which are taken, a cursor where the
-/// next search starts, the free count and the shortest run refused since
-/// slots were last given back.
-#[derive(Debug)]
-pub(crate) struct Ring {
-    /// A flag per scratch slot.
-    taken: Vec<bool>,
-    /// Where the next search starts.
-    cursor: u32,
-    /// Free slots.
-    free: u32,
-    /// The shortest run refused since slots were last given back.
-    refused: u32,
-}
-
-impl Ring {
-    /// A ring of `count` free slots.
-    pub(crate) fn new(count: u32) -> Self {
-        Self {
-            taken: vec![false; usize::try_from(count).unwrap_or(0)],
-            cursor: 0,
-            free: count,
-            refused: u32::MAX,
-        }
-    }
-
-    /// The first of `count` free slots in a row, the cursor's side first,
-    /// never wrapping round the ring's end; none when there is no such
-    /// run, which a run at least as long as one refused since the last
-    /// give-back is told without a search.
-    pub(crate) fn take(&mut self, count: u32) -> Option<u32> {
-        let length = u32::try_from(self.taken.len()).ok()?;
-        if count == 0 || count > length || count > self.free || count >= self.refused {
-            return None;
-        }
-        let found = self
-            .search(self.cursor, length, count)
-            .or_else(|| self.search(0, (self.cursor + count - 1).min(length), count));
-        let Some(first) = found else {
-            self.refused = self.refused.min(count);
-            return None;
-        };
-        for slot in first..first + count {
-            if let Some(flag) = self
-                .taken
-                .get_mut(usize::try_from(slot).unwrap_or(usize::MAX))
-            {
-                *flag = true;
-            }
-        }
-        self.free -= count;
-        self.cursor = (first + count) % length;
-        Some(first)
-    }
-
-    /// The first run of `count` free slots starting in `[from, to)` and
-    /// lying wholly before the ring's end.
-    fn search(&self, from: u32, to: u32, count: u32) -> Option<u32> {
-        let length = u32::try_from(self.taken.len()).ok()?;
-        let mut start = from;
-        while start < to && start + count <= length {
-            let blocked = (start..start + count)
-                .rev()
-                .find(|&slot| self.taken[usize::try_from(slot).unwrap_or(0)]);
-            match blocked {
-                None => return Some(start),
-                Some(slot) => start = slot + 1,
-            }
-        }
-        None
-    }
-
-    /// Gives back `count` slots from `first`, the ones taken among them
-    /// counted free again.
-    pub(crate) fn give_back(&mut self, first: u32, count: u32) {
-        let end = first.saturating_add(count);
-        let mut freed = 0;
-        for slot in first..end {
-            if let Some(flag) = self
-                .taken
-                .get_mut(usize::try_from(slot).unwrap_or(usize::MAX))
-                && *flag
-            {
-                *flag = false;
-                freed += 1;
-            }
-        }
-        self.free += freed;
-        self.refused = u32::MAX;
-    }
-}
-
 /// A title heap's PC side.
 #[derive(Debug)]
 pub struct PcHeap {
@@ -261,19 +172,24 @@ pub struct PcHeap {
     /// Per mirrored slot, the record it was last made from; 0 for none.
     built: Box<[AtomicU64]>,
     /// Its scratch slots.
-    ring: Mutex<Ring>,
+    scratch: Scratch,
     /// A view heap's stride table, spec 05 3.14.7 and 3.27: a dword per
     /// slot in upload memory shaders read, as many as [`stride_bytes`]
     /// gives; none for samplers or when the host gave no memory.
     strides: Option<Buffer>,
     /// What each slot's view keeps alive while the slot names it, spec 05
     /// 2.8, in shards by slot.
-    held: Box<[Mutex<HashMap<u32, Held>>]>,
+    held: Box<[Mutex<HeldBySlot>]>,
     /// The gates of its slots, in shards by slot: a thread making a slot,
     /// or making it null, holds the slot's gate, so no other thread's view,
     /// stride word or held copy comes between its own.
     gates: Box<[Mutex<()>]>,
 }
+
+/// What a shard of a heap's slots keeps alive, by slot, hashed through
+/// `Spread` of the lists: the scratch slots of every list the card
+/// has run are let go of one by one on the relay.
+type HeldBySlot = HashMap<u32, Held, std::hash::BuildHasherDefault<crate::list::host::Spread>>;
 
 /// The shards a heap's held copies and gates are kept in: a slot's is its
 /// number past the last whole 512, so neighbouring slots, which the list
@@ -375,29 +291,51 @@ impl PcHeap {
         }
     }
 
-    /// Takes `count` scratch slots in a row, spec 05 3.25.1: the first of
-    /// them as a slot of the heap, after the mirrored ones; none when no
-    /// such run is free, told at counts of refusals that are powers of
-    /// two. A list that takes them holds them until it has run.
+    /// Takes `count` scratch slots in a row, spec 05 3.25.1 and 3.25.4: the
+    /// first of them as a slot of the heap, after the mirrored ones; where
+    /// no such run is free while lists on the card hold enough slots, they
+    /// are waited for as the card runs those lists, for as long as
+    /// `RAVANA_SCRATCH_WAIT` lets, never on the threads that give them
+    /// back; none when no run is free by then, told at counts of refusals
+    /// that are powers of two with the slots taken and those lists on the
+    /// card hold. A list that takes them holds them until the card has run
+    /// it.
     pub fn take(&self, count: u32) -> Option<u32> {
-        let taken = self.take_quietly(count);
+        let most = if crate::list::flights::lands_here() {
+            Duration::ZERO
+        } else {
+            super::scratch::wait_most()
+        };
+        let taken = self.scratch.take_waiting(count, most);
         if taken.is_none() {
             static REFUSED: AtomicU64 = AtomicU64::new(0);
             let refused = REFUSED.fetch_add(1, Ordering::Relaxed) + 1;
             if refused.is_power_of_two() {
-                tracing::warn!(target: "d3d12", count, refused, "no free scratch descriptor slots: a table is not made");
+                let (in_use, on_the_card) = self.scratch.held();
+                tracing::warn!(target: "d3d12", count, refused, in_use, on_the_card, slots = self.sizing.scratch, "no free scratch descriptor slots: a table is not made");
             }
         }
-        taken
+        taken.map(|first| self.sizing.mirrored + first)
     }
 
     /// Takes `count` scratch slots in a row as [`PcHeap::take`] does,
-    /// saying nothing when none are free.
+    /// waiting for none and saying nothing when none are free.
     pub fn take_quietly(&self, count: u32) -> Option<u32> {
-        let mut ring = self.ring.lock().unwrap_or_else(PoisonError::into_inner);
-        let taken = ring.take(count);
-        drop(ring);
-        taken.map(|first| self.sizing.mirrored + first)
+        self.scratch
+            .take(count)
+            .map(|first| self.sizing.mirrored + first)
+    }
+
+    /// Counts `count` scratch slots a list took as held by it on the card,
+    /// its submission sent, until they are given back.
+    pub fn fly(&self, count: u32) {
+        self.scratch.fly(count);
+    }
+
+    /// Its scratch slots taken now, and those of them lists sent to the
+    /// card hold.
+    pub fn scratch_held(&self) -> (u32, u32) {
+        self.scratch.held()
     }
 
     /// The card address of its stride table, for the binder's root views
@@ -544,23 +482,21 @@ impl PcHeap {
     /// that took them does once it has run, letting go of what they held;
     /// slots before the scratch are left alone.
     pub fn give_back(&self, first: u32, count: u32) {
-        self.give_back_taken(first, (count, count));
+        self.give_back_taken(first, (count, count), false);
     }
 
     /// Gives back `count` scratch slots from heap slot `first` as
     /// [`PcHeap::give_back`] does, of which only the first `used` were
-    /// made and may hold anything.
-    pub fn give_back_taken(&self, first: u32, (used, count): (u32, u32)) {
+    /// made and may hold anything, held by a list sent to the card when
+    /// `flew`.
+    pub fn give_back_taken(&self, first: u32, (used, count): (u32, u32), flew: bool) {
         let Some(within) = first.checked_sub(self.sizing.mirrored) else {
             return;
         };
         for slot in first..first.saturating_add(used.min(count)) {
             self.hold(slot, None);
         }
-        self.ring
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .give_back(within, count);
+        self.scratch.give_back(within, count, flew);
     }
 }
 
@@ -627,14 +563,14 @@ pub fn make_heap(host: &Host, kind: u32, count: u32) -> Option<PcHeap> {
         increment,
         sizing,
         built,
-        ring: Mutex::new(Ring::new(sizing.scratch)),
+        scratch: Scratch::new(sizing.scratch),
         strides: if views {
             factory::make(host, Kind::Upload, stride_bytes(sizing.slots))
         } else {
             None
         },
         held: (0..HELD_SHARDS)
-            .map(|_| Mutex::new(HashMap::new()))
+            .map(|_| Mutex::new(HeldBySlot::default()))
             .collect(),
         gates: (0..HELD_SHARDS).map(|_| Mutex::new(())).collect(),
     })

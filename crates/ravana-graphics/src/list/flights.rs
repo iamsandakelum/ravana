@@ -70,6 +70,13 @@ pub trait Lands: Send {
     /// The plan of what its shaders wrote, taken out; none the second time.
     fn plan(&mut self) -> Option<crate::memory::back::Plan>;
 
+    /// Lets go, the card having run its lists, of what they hold only
+    /// while they may run, their scratch descriptor slots, spec 05 3.25.3:
+    /// on the relay, before the rest of its landing, and where the lander
+    /// takes that rest, once the signals of its batch are set; nothing
+    /// unless it says.
+    fn ran(&mut self) {}
+
     /// Lands what title memory, and the binds of the submissions after it,
     /// must find of it once every plan of its batch is in title memory,
     /// before the signals behind it are set; nothing unless it says.
@@ -321,8 +328,10 @@ thread_local! {
 /// card, waits found met by flights in the air, the lander's microseconds,
 /// then the microseconds from the relay taking a batch to each signal of
 /// it set, summed, the signals so set and the longest of them, then the
-/// relay's microseconds landing what title memory shows of its flights.
-static COUNTS: [AtomicU64; 11] = [const { AtomicU64::new(0) }; 11];
+/// relay's microseconds landing what title memory shows of its flights,
+/// and its microseconds letting go of what their lists held only while
+/// they could run.
+static COUNTS: [AtomicU64; 12] = [const { AtomicU64::new(0) }; 12];
 
 /// The landings whose rest the lander takes, in the order they landed.
 static TO_LAND: Mutex<Vec<Land>> = Mutex::new(Vec::new());
@@ -370,6 +379,12 @@ pub fn force_lander(on: Option<bool>) {
 /// Whether the lander has done the rest of every landing handed to it.
 fn lander_idle() -> bool {
     LANDER_PENDING.load(Ordering::Acquire) == 0
+}
+
+/// Whether the calling thread is the relay or the lander, which give back
+/// what landed flights held and so never wait for it.
+pub fn lands_here() -> bool {
+    RELAY.get()
 }
 
 /// Since the last counts line, by reason: waits for the line and their
@@ -1025,10 +1040,11 @@ fn landable(items: &VecDeque<Item>, finished: u64) -> usize {
 /// and merged, before anything else; then in order what title memory
 /// shows of each flight landed, with the rest of its landing unless the
 /// lander takes that, and each signal set, how long after `taken`
-/// counted; then the line's written memory made again of what is left,
-/// the waiters told and the helper poked; and last, with
-/// `RAVANA_LANDER=1`, the rest of each flight's landing handed to the
-/// lander.
+/// counted; then what the lists of the flights left to the lander held
+/// only while they could run let go, timed; then the line's written
+/// memory made again of what is left, the waiters told and the helper
+/// poked; and last, with `RAVANA_LANDER=1`, the rest of each flight's
+/// landing handed to the lander.
 fn land(host: &Host, mut items: Vec<Item>, taken: Instant) {
     if host.removed().is_some() {
         crate::failure::fail("flights on the card");
@@ -1063,6 +1079,7 @@ fn land(host: &Host, mut items: Vec<Item>, taken: Instant) {
                 if lander {
                     rest.push(flown.land);
                 } else {
+                    flown.land.ran();
                     flown.land.land(host);
                 }
                 COUNTS[1].fetch_add(1, Ordering::Relaxed);
@@ -1077,6 +1094,14 @@ fn land(host: &Host, mut items: Vec<Item>, taken: Instant) {
             }
         }
     }
+    let letting_go = Instant::now();
+    for landing in &mut rest {
+        landing.ran();
+    }
+    COUNTS[11].fetch_add(
+        u64::try_from(letting_go.elapsed().as_micros()).unwrap_or(u64::MAX),
+        Ordering::Relaxed,
+    );
     {
         let mut line = line();
         LANDER_PENDING.fetch_add(
@@ -1171,10 +1196,12 @@ fn helper() {
 /// frame: sent, landed, waits for the line and their milliseconds, signals
 /// set behind flights, queue waits found met by flights, the waits by
 /// reason with their milliseconds, the relay's milliseconds landing and
-/// waiting for the card, the lander's milliseconds, the relay's
-/// milliseconds landing what title memory shows of its flights, the
-/// milliseconds from the relay taking a batch to a signal of it set, on
-/// average and at the longest, and the merges under flights' writes.
+/// waiting for the card, the lander's milliseconds and the landings it has
+/// yet to do, the relay's milliseconds landing what title memory shows of
+/// its flights and letting go of what their lists held only while they
+/// could run, the milliseconds from the relay taking a batch to a signal
+/// of it set, on average and at the longest, and the merges under
+/// flights' writes.
 fn speak(frames: u64, _long: bool) {
     let [
         sent,
@@ -1188,6 +1215,7 @@ fn speak(frames: u64, _long: bool) {
         lagged,
         longest,
         shown,
+        letting_go,
     ] = COUNTS
         .each_ref()
         .map(|count| count.swap(0, Ordering::Relaxed));
@@ -1237,7 +1265,7 @@ fn speak(frames: u64, _long: bool) {
     );
     let signal_lag = format!("{:.2}", per_frame(lag, lagged) / 1000.0);
     let signal_lag_longest = format!("{:.2}", per_frame(longest, 1) / 1000.0);
-    tracing::info!(target: "host", sent = per(sent), landed = per(landed), waits = per(all), waited_ms = millis(waited), signals_behind = per(behind), met_by_flights = per(met), reasons, read_by, relay_landing_ms = millis(landing), relay_waiting_ms = millis(idle), lander_ms = millis(recycling), relay_memory_ms = millis(shown), signal_lag_ms = signal_lag, signal_lag_longest_ms = signal_lag_longest, under_pages = per(pages), under_runs = per(runs), under_kib = format!("{:.1}", per_frame(bytes, frames) / 1024.0), under_refused = refused, "flights per frame");
+    tracing::info!(target: "host", sent = per(sent), landed = per(landed), waits = per(all), waited_ms = millis(waited), signals_behind = per(behind), met_by_flights = per(met), reasons, read_by, relay_landing_ms = millis(landing), relay_waiting_ms = millis(idle), lander_ms = millis(recycling), relay_memory_ms = millis(shown), relay_slots_ms = millis(letting_go), lander_behind = LANDER_PENDING.load(Ordering::Relaxed), signal_lag_ms = signal_lag, signal_lag_longest_ms = signal_lag_longest, under_pages = per(pages), under_runs = per(runs), under_kib = format!("{:.1}", per_frame(bytes, frames) / 1024.0), under_refused = refused, "flights per frame");
 }
 
 /// `count` a frame of `frames` frames.

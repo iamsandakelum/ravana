@@ -1308,6 +1308,20 @@ impl super::flights::Lands for Landing {
         self.plan.take()
     }
 
+    /// Gives back the scratch slots of its lists, which the card has run,
+    /// before the lander recycles them.
+    fn ran(&mut self) {
+        for side in &mut self.sides {
+            side.host.let_slots_go();
+        }
+        for list in self.leads.iter_mut().chain(&mut self.spent) {
+            list.let_slots_go();
+        }
+        if let Some((list, _, _)) = self.readbacks.as_mut() {
+            list.let_slots_go();
+        }
+    }
+
     /// Lands what title memory and the next binds find of it once its
     /// batch's plans are merged, before the signals behind it are set.
     fn land_memory(&mut self, host: &Host) {

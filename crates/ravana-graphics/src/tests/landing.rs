@@ -1,5 +1,7 @@
 //! Spec 03 3.10 on the card: what the relay lands of a flight before the
-//! signals behind it are set, and what it leaves to the lander.
+//! signals behind it are set, and what it leaves to the lander; and spec
+//! 05 3.25.3: the scratch slots of a landed flight's lists, given back by
+//! the relay rather than once the lander recycles them.
 
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -10,8 +12,11 @@ use windows::Win32::Graphics::Direct3D12::{D3D12_FENCE_FLAG_NONE, ID3D12Fence};
 use windows::core::Interface;
 
 use super::method;
+use crate::descriptor::heap::heap_of;
 use crate::host::Host;
 use crate::list::flights::{self, Lands};
+use crate::list::handoff::{Run, Side};
+use crate::list::host::HostList;
 use crate::object::S_OK;
 
 /// `Release`.
@@ -131,4 +136,76 @@ fn signals_are_set_before_the_rest_of_a_landing() {
     assert!(shown.load(Ordering::SeqCst));
     assert!(!resting, "the rest of the landing waited for the gate");
     assert!(rest_landed, "the rest lands once let go");
+}
+
+/// On the card, spec 05 3.25.3 with flights and the lander on, the path
+/// long sessions ran their scratch slots out on: a submission whose list
+/// holds scratch slots lands behind one whose rest holds the lander, as a
+/// lander falling behind the card does. Its slots come back as soon as the
+/// relay has landed it, while the lander has yet to recycle its list, and
+/// stay back once the lander has; until then they were taken until the
+/// lander recycled the list.
+#[test]
+fn scratch_slots_come_back_before_the_lander_recycles() {
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    ravana_sys::probe::install();
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let (made, views) = super::descriptor::heap(0, 1_000, 1, (0, 0));
+    assert_eq!(made, S_OK);
+    let Some(card) = (unsafe { heap_of(views.expose_provenance()) }) else {
+        panic!("no card side of a view heap");
+    };
+    let mut list = HostList::fresh(host).unwrap();
+    let took = [10, 100].map(|count| list.take_slots(&card, count).is_some());
+    let closed = list.close().is_ok();
+    let taken = card.scratch_held();
+    let value = host.signal_next().unwrap();
+    flights::force(true);
+    flights::force_lander(Some(true));
+    let shown = Arc::new(AtomicBool::new(false));
+    let rested = Arc::new(AtomicBool::new(false));
+    let gate = Arc::new((Mutex::new(false), Condvar::new()));
+    let slow = Slow {
+        shown: Arc::clone(&shown),
+        rested: Arc::clone(&rested),
+        gate: Arc::clone(&gate),
+    };
+    flights::fly(value, &[], 1, Box::new(slow));
+    let holding = within_seconds(|| shown.load(Ordering::SeqCst));
+    Run {
+        sides: vec![Side {
+            host: list,
+            uploads: Vec::new(),
+        }],
+        order: vec![0],
+    }
+    .run(host);
+    let back = within_seconds(|| card.scratch_held() == (0, 0));
+    let resting = rested.load(Ordering::SeqCst);
+    let (open, moved) = &*gate;
+    *open.lock().unwrap_or_else(PoisonError::into_inner) = true;
+    moved.notify_all();
+    flights::drain();
+    let rest_landed = within_seconds(|| rested.load(Ordering::SeqCst));
+    let after = card.scratch_held();
+    flights::force_lander(None);
+    flights::force(false);
+    drop(card);
+    let release: Count = unsafe { method(views, 0x10) };
+    assert_eq!(unsafe { release(views) }, 0);
+    assert_eq!((took, closed), ([true, true], true));
+    assert_eq!(taken, (110, 0), "the list held the slots its tables read");
+    assert!(holding, "the first landing reached the lander");
+    assert!(back, "the slots came back once the relay landed the list");
+    assert!(!resting, "the lander was still held when they came back");
+    assert!(rest_landed, "the rest lands once let go");
+    assert_eq!(
+        after,
+        (0, 0),
+        "the lander's recycling gave nothing back twice"
+    );
 }

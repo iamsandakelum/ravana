@@ -19,6 +19,7 @@ pub mod pc;
 pub mod record;
 pub mod round;
 pub mod sampler;
+pub mod scratch;
 pub mod signature;
 pub mod standin;
 pub mod table;
