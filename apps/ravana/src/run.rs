@@ -643,7 +643,7 @@ pub(crate) mod tests {
     /// it left to [`bottom`].
     const START: &str = "\
 ╭──────────────────────────────────────────────────────────────────────────────╮
-│ RAVANA 1.0.0 · starting                              1.0.2.1 · Xbox Series X │
+│ RAVANA 0.1.0-beta1 · starting                              1.0.2.1 · Xbox Series X │
 ├──────────────────────────────────────────────────────────────────────────────┤
 │ graphics  NVIDIA GeForce RTX 5070 Laptop GPU · driver 591.44                 │
 │ output    2560x1440 for the 2560x1600 display                                │
@@ -935,7 +935,7 @@ pub(crate) mod tests {
         let lines = start.sheet().lines();
         assert_eq!(
             lines[0],
-            "RAVANA 1.0.0 · starting · 1.0.2.1 · Xbox Series X"
+            "RAVANA 0.1.0-beta1 · starting · 1.0.2.1 · Xbox Series X"
         );
         assert_eq!(
             lines[2],
