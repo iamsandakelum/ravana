@@ -13,10 +13,11 @@ use windows::core::Interface;
 
 use super::copy_slots::{close_and_run, open_list, read_back, release, slot_of};
 use crate::descriptor::heap::{DescriptorHeap, create};
+use crate::descriptor::view::TitleView;
 use crate::descriptor::write::unordered;
 use crate::list::methods::{in_layout, list_table, slot};
 use crate::list::object::make_list;
-use crate::list::view_clears::{clear_floats, clear_integers};
+use crate::list::view_clears::{clear_floats, clear_integers, named};
 use crate::object::{Kind, Object, S_OK, unwritten};
 use crate::resource::copies::{Ask, copy_of};
 use crate::resource::formats::{self, ResourceDescription};
@@ -359,4 +360,33 @@ fn clears_through_the_title_list_land() {
         assert_eq!(release(object), 0);
     }
     drop((filled, zeroed, whole_memory, part_memory));
+}
+
+/// A clear reads the title's records only where they are there, with reads
+/// probed and no other fault handler asked for: the processor handle's
+/// record, the card handle's where the processor handle cannot be read or
+/// holds none, and nothing for handles that cannot be read or hold no
+/// record, none of it faulting.
+#[test]
+fn records_are_read_only_where_they_are_there() {
+    ravana_sys::probe::install();
+    let mut memory = vec![0_u8; BUFFER_BYTES];
+    let buffer = title_buffer(&mut memory);
+    let (card, processor) = (view_heap(4, true), view_heap(4, false));
+    let null = std::ptr::null_mut();
+    let words = raw_words();
+    for heap in [card, processor] {
+        unsafe { unordered(null, buffer, null, &raw const words, handle(heap, 0)) };
+    }
+    let names_buffer = |view: Option<TitleView>| matches!(view, Some(TitleView::Unordered { resource, .. }) if resource == buffer.addr());
+    assert!(names_buffer(named(handle(card, 0), handle(processor, 0))));
+    assert!(names_buffer(named(handle(card, 0), 0x20)));
+    assert!(names_buffer(named(handle(card, 0), handle(processor, 1))));
+    assert_eq!(named(0x10, 0x20), None);
+    assert_eq!(named(handle(card, 1), handle(processor, 1)), None);
+    assert_eq!(named(0, 0), None);
+    for object in [buffer, card, processor] {
+        assert_eq!(release(object), 0);
+    }
+    drop(memory);
 }

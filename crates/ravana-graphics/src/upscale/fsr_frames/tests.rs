@@ -200,18 +200,37 @@ fn made_for(
     COUNTS[MADE].load(Ordering::Relaxed) - before
 }
 
-/// Where AMD's files are fetched and the card runs FSR: AMD's swap chain
-/// is made for a hidden 1280x720 window and its pacing tuned, frame
-/// generation made for inverted depth, and 24 frames presented, each
-/// configured on and prepared from depth and motion vectors, for which it
-/// makes a frame each but the first two at most; then 24 more, every other
-/// one configured off and not prepared, for which it makes at most one for
-/// each prepared; AMD's runtime says no error and the device is still
-/// there; frame generation is switched off, every present waited for and
-/// it is let go, then the swap chain. Elsewhere nothing runs.
+/// The whole path of [`frames_child`], which
+/// [`fsr_generates_frames_where_it_can`] runs in a process of its own.
+const FRAMES_CHILD: &str = "upscale::fsr_frames::tests::frames_child";
+
+/// Where AMD's files are fetched, [`frames_child`] in a process of its
+/// own: AMD's swap chain and frame generation take the whole process, so
+/// the tests running beside them in the shared process could be ended by
+/// them. It passes.
 #[test]
 #[ignore = "ended the test process in its last run on this card; run with --ignored while that is looked into"]
 fn fsr_generates_frames_where_it_can() {
+    if fetched().is_some() {
+        crate::tests::in_own_process(FRAMES_CHILD);
+    }
+}
+
+/// Run by [`fsr_generates_frames_where_it_can`] alone, where AMD's files
+/// are fetched and the card runs FSR: AMD's swap chain is made for a
+/// hidden 1280x720 window and its pacing tuned, frame generation made for
+/// inverted depth, and 24 frames presented, each configured on and
+/// prepared from depth and motion vectors, for which it makes a frame each
+/// but the first two at most; then 24 more, every other one configured off
+/// and not prepared, for which it makes at most one for each prepared;
+/// AMD's runtime says no error and the device is still there; frame
+/// generation is switched off, every present waited for and it is let go,
+/// then the swap chain. Elsewhere, and in any other run, nothing runs.
+#[test]
+fn frames_child() {
+    if !crate::tests::own_process(FRAMES_CHILD) {
+        return;
+    }
     let Some(folder) = fetched() else {
         return;
     };
