@@ -50,7 +50,7 @@ pub use movies::{
     PLAYING as CARD_PLAYING, SLOT_FLAGS, SLOT_HASH, SLOT_PLAYER, SLOT_SOURCE, SLOT_TYPE,
     SLOT_USERS,
 };
-pub use passes::{Passes, RECORD_NUMBER, RECORD_OBJECT};
+pub use passes::{GRAPH_LIST_BYTES, Passes, RECORD_NUMBER, RECORD_OBJECT};
 pub use phases::RenderPhases;
 pub use releases::{MAP_CHUNK_BYTES, MAP_CHUNKS, PagerReleases};
 pub use settings::{
