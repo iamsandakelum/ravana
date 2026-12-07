@@ -862,7 +862,7 @@ const TELL_EVERY_MS: u64 = 5_000;
 /// texture pool's blocks on the card and their bytes no texture holds, the
 /// card-level textures cut from them, and the copies on the card made
 /// apart from them, so its parts sum to the card's use; with
-/// `RAVANA_CARD_LEDGER=1` then the card's memory by maker.
+/// `RAVANA_CARD_LEDGER=1` then the card's memory by each site.
 fn tell(now: u64, short: bool) {
     let last = TOLD.load(Ordering::Relaxed);
     if now < last + TELL_EVERY_MS
@@ -884,19 +884,32 @@ fn tell(now: u64, short: bool) {
     let blocks_bytes: u64 = blocks.iter().map(|pool| pool.0).sum();
     let blocks_free: u64 = blocks.iter().map(|pool| pool.2 + pool.3).sum();
     let mib = |bytes: u64| bytes >> 20;
+    tracing::info!(target: "d3d12", working_set_mib = mib(process.working_set), private_mib = mib(process.private), peak_set_mib = mib(process.peak_working_set), card_mib = mib(card.0), card_line_mib = mib(card.1), kept_for_buffers_mib = mib(ROOM_KEPT[0].load(Ordering::Relaxed)), kept_for_targets_mib = mib(ROOM_KEPT[1].load(Ordering::Relaxed)), filled_mib = mib(textures.filled), written_mib = mib(textures.written), pc_mib = mib(pc.0), pc_line_mib = mib(pc.1), short, card_textures = textures.card.0, card_textures_mib = mib(textures.card.1), pc_textures = textures.pc.0, pc_textures_mib = mib(textures.pc.1), over_line_textures = textures.over_line, registry_textures = registry.0, registry_textures_mib = mib(registry.1), buffer_copies = buffers[0].0, buffer_copies_mib = mib(buffers[0].1), windows = buffers[1].0, windows_mib = mib(buffers[1].1), card_sides_mib = mib(sides + window_sides), exact_copies = exact.0, exact_mib = mib(exact.1), exact_pool_mib = mib(pooled.2), blocks_mib = mib(blocks_bytes), blocks_free_mib = mib(blocks_free), card_levels_mib = mib(textures.card_levels.1), apart_textures_mib = mib(textures.apart.1), "where memory goes");
+    crate::memory::ledger::tell(card);
+}
+
+/// Tells once a sweep what fills the card's memory of `host` and whether it
+/// spills, `crate::memory::spill`, and gives the extended panel where
+/// memory goes: the copies' accounts, the blocks textures are cut from and
+/// the room in them, what was made apart, Ravana's buffers on the card, the
+/// spill and Ravana's own memory in the PC's.
+fn tell_spill(host: &Host) {
+    let look = crate::memory::spill::look(host);
+    crate::memory::spill::tell(&look, target());
+    let [card, pc] = accounts();
+    let mib = |bytes: u64| bytes >> 20;
     crate::output::overlay::memory_told(&[
         mib(card.0),
         mib(card.1),
         mib(pc.0),
         mib(pc.1),
-        mib(blocks_bytes),
-        mib(blocks_free),
-        mib(textures.apart.1),
-        mib(sides + window_sides),
-        mib(exact.1),
+        mib(look.blocks.bytes),
+        mib(look.blocks.free + look.blocks.resting),
+        mib(look.parts.apart),
+        mib(look.parts.buffers),
+        mib(look.spilled_bytes().unwrap_or(0)),
+        mib(look.parts.pc_own),
     ]);
-    tracing::info!(target: "d3d12", working_set_mib = mib(process.working_set), private_mib = mib(process.private), peak_set_mib = mib(process.peak_working_set), card_mib = mib(card.0), card_line_mib = mib(card.1), kept_for_buffers_mib = mib(ROOM_KEPT[0].load(Ordering::Relaxed)), kept_for_targets_mib = mib(ROOM_KEPT[1].load(Ordering::Relaxed)), filled_mib = mib(textures.filled), written_mib = mib(textures.written), pc_mib = mib(pc.0), pc_line_mib = mib(pc.1), short, card_textures = textures.card.0, card_textures_mib = mib(textures.card.1), pc_textures = textures.pc.0, pc_textures_mib = mib(textures.pc.1), over_line_textures = textures.over_line, registry_textures = registry.0, registry_textures_mib = mib(registry.1), buffer_copies = buffers[0].0, buffer_copies_mib = mib(buffers[0].1), windows = buffers[1].0, windows_mib = mib(buffers[1].1), card_sides_mib = mib(sides + window_sides), exact_copies = exact.0, exact_mib = mib(exact.1), exact_pool_mib = mib(pooled.2), blocks_mib = mib(blocks_bytes), blocks_free_mib = mib(blocks_free), card_levels_mib = mib(textures.card_levels.1), apart_textures_mib = mib(textures.apart.1), "where memory goes");
-    crate::memory::ledger::tell(card);
 }
 
 /// Sweeps the copies as a submission starts, at most once a second: the
@@ -913,13 +926,20 @@ fn tell(now: u64, short: bool) {
 /// pool is trimmed, step 1, drained while the PC is short, and with
 /// `RAVANA_UPLOAD_TRIM=1` the pool of upload buffers trimmed to 16 MiB
 /// then; while the card is over its line, windows in its mapped memory
-/// idle two seconds go back; the kept heaps buffers are cut from take back the pieces the card
-/// is done with and let go of empty heaps past one. A line told when any
-/// went, and where memory goes every five seconds.
+/// idle two seconds go back; while it stands past the kept textures'
+/// target, the emptiest blocks textures are cut from leave the card, the
+/// textures in them moved to the blocks that stay, and neither those blocks
+/// nor the kept heaps of the card's memory keep an empty one; the kept
+/// heaps buffers are cut from take back the pieces the card is done with
+/// and let go of empty heaps past one. A line told when any went, what
+/// fills the card's memory and whether it spills every sweep, and where
+/// memory goes every five seconds. Windows telling that the card's budget
+/// changed brings the sweep forward to the next submission.
 pub fn sweep(host: &Host) {
     let now = now_ms();
     let last = LAST.load(Ordering::Relaxed);
-    if now < last + EVERY_MS
+    let changed = host.adapter().is_some_and(crate::video::budget_changed);
+    if (now < last + EVERY_MS && !changed)
         || LAST
             .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
             .is_err()
@@ -944,7 +964,8 @@ pub fn sweep(host: &Host) {
         )
     });
     let idle = if short { idle.min(times.short) } else { idle };
-    super::pool::sweep(memory.map(|memory| (memory.used, memory.budget)), short);
+    let leaving = super::pool::sweep(memory.map(|memory| (memory.used, memory.budget)), short);
+    leave(host, &leaving, (now, frame), memory);
     let (count, bytes) = sweep_with(now, frame, idle, cap);
     if count > 0 {
         let total = GONE[0].fetch_add(count, Ordering::Relaxed) + count;
@@ -1011,8 +1032,45 @@ pub fn sweep(host: &Host) {
             tracing::info!(target: "d3d12", mib = freed >> 20, kept_mib = floor >> 20, "the pool of upload buffers trimmed while the PC is short of memory");
         }
     }
-    crate::memory::heaps::sweep(host);
+    let over = memory.is_some_and(|memory| super::pool::over(memory.used, memory.budget));
+    crate::memory::heaps::sweep(host, over);
+    tell_spill(host);
     tell(now, short);
+}
+
+/// The textures tokens show moved out of the card's blocks leaving, at
+/// most a sweep, so the textures made for them and their copies spread
+/// over the sweeps; four times as many while the card stands past its
+/// budget.
+const MOVE_MOST: usize = 512;
+
+/// Moves out of the card's blocks leaving, `spots`, on `host` at `now` and
+/// frame `frame`: the textures tokens show there, [`MOVE_MOST`] at most,
+/// four times as many while the card's `memory` stands past its budget,
+/// into the free space of the blocks that stay, the kept ones there
+/// dropped, and the idle copies of game-filled textures there let go, to be
+/// made again where blocks stay at their next use; told when any copy
+/// went, the tokens' own line telling what moved.
+fn leave(
+    host: &Host,
+    spots: &[super::pool::Spot],
+    (now, frame): (u64, u64),
+    memory: Option<crate::video::VideoMemory>,
+) {
+    if spots.is_empty() {
+        return;
+    }
+    let past_budget = memory.is_some_and(|memory| memory.budget > 0 && memory.used > memory.budget);
+    let most = if past_budget {
+        MOVE_MOST * 4
+    } else {
+        MOVE_MOST
+    };
+    super::tokens::layer().leave(host, spots, most);
+    let (count, bytes) = copies::leave(spots, now, frame);
+    if count > 0 {
+        tracing::info!(target: "d3d12", count, mib = bytes >> 20, leaving = spots.len(), "idle copies of the title's textures let go from blocks leaving the card");
+    }
 }
 
 /// Windows on title memory let go so far.

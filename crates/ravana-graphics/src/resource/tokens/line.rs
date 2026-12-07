@@ -3,7 +3,8 @@
 //! description since the start and what it holds now beside it; and while
 //! it keeps textures, once a second in which its store counted anything,
 //! what the store answered, kept and dropped, beside the card's figures it
-//! was last trimmed by.
+//! was last trimmed by; and once a second in which textures moved out of
+//! blocks leaving the card, what moved and what was dropped for it.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -62,6 +63,15 @@ const LOADED: [Count; 12] = [
     Count::PagesOutside,
 ];
 
+/// The counts the moved textures' line tells, in its order.
+const MOVED: [Count; 5] = [
+    Count::Moved,
+    Count::MovedBytes,
+    Count::MoveRefused,
+    Count::KeptLeft,
+    Count::KeptLeftBytes,
+];
+
 /// Each count as the last line took it.
 static LAST: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 
@@ -88,6 +98,7 @@ pub fn speak(_frames: u64, _long: bool) {
         tell_kept();
     }
     tell_loaded();
+    tell_moved();
 }
 
 /// Says, once a meter second in which the run's layer counted anything,
@@ -207,6 +218,27 @@ fn tell_kept() {
         reserve_mib = figures.reserve() >> 20,
         free_mib = figures.free >> 20,
         "kept textures in the last second"
+    );
+}
+
+/// Says, once a meter second in which textures moved out of blocks leaving
+/// the card, the textures tokens show moved with their megabytes, those
+/// that found no room in the blocks that stay, and the kept textures
+/// dropped as their blocks leave with their megabytes, in that second.
+fn tell_moved() {
+    let second = MOVED.map(moved);
+    if second.iter().all(|&value| value == 0) {
+        return;
+    }
+    let [moved_now, moved_bytes, refused, kept, kept_bytes] = second;
+    tracing::info!(
+        target: "d3d12",
+        moved = moved_now,
+        moved_mb = format_args!("{:.1}", megabytes(moved_bytes)),
+        refused,
+        kept_dropped = kept,
+        kept_dropped_mb = format_args!("{:.1}", megabytes(kept_bytes)),
+        "textures moved out of blocks leaving the card in the last second"
     );
 }
 

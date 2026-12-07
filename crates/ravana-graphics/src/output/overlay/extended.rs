@@ -73,14 +73,13 @@ pub(super) const PART_NAMES: [(&str, &str, Colour); PARTS + 1] = [
 const LEFT: Colour = [0x33, 0x29, 0x20];
 
 /// The memory split's parts, in order: textures in the pool's blocks, the
-/// room in those blocks, the card sides of buffer copies and windows,
-/// textures and exact copies made apart from the blocks, the rest of the
-/// card's use, and the budget left; the name inside the bar, the row's
-/// title and the colour.
+/// room in those blocks, Ravana's buffers on the card, textures made apart
+/// from the blocks, the rest of the card's use, and the budget left; the
+/// name inside the bar, the row's title and the colour.
 const MEMORY_PARTS: [(&str, &str, Colour); 6] = [
     ("TEX", "TEXTURES", GOLD),
     ("ROOM", "ROOM IN BLOCKS", [0x8C, 0x6E, 0x3C]),
-    ("SIDES", "CARD SIDES", EMBER),
+    ("BUFS", "CARD BUFFERS", EMBER),
     ("APART", "MADE APART", SAND),
     ("REST", "THE REST", DIM),
     ("FREE", "BUDGET LEFT", LEFT),
@@ -253,21 +252,21 @@ fn split(panel: &mut Panel, second: &Second, figures: &Figures) {
 
 /// Adds where the card's memory goes, `memory` as told against `video`'s
 /// budget: a bar of its parts, the largest in rows of their own, then the
-/// copies against their line on the card and those in the PC's memory the
-/// card reads against theirs.
+/// card's memory spilled into the PC's, crimson with any, Ravana's own
+/// memory in the PC's memory the card reads against that memory's use, and
+/// the copies against their line on the card.
 fn memory(panel: &mut Panel, memory: &Memory, video: Option<VideoMemory>) {
     panel.heading("WHERE MEMORY GOES");
     let mib = |bytes: u64| f64::from(u32::try_from(bytes >> 20).unwrap_or(u32::MAX));
     let used = video.map_or(memory.card, |video| mib(video.used).max(memory.card));
     let budget = video.map_or(memory.card_line, |video| mib(video.budget));
     let textures = (memory.blocks - memory.blocks_free).max(0.0);
-    let apart = memory.apart + memory.exact;
-    let known = textures + memory.blocks_free + memory.sides + apart;
+    let known = textures + memory.blocks_free + memory.buffers + memory.apart;
     let figures = [
         textures,
         memory.blocks_free,
-        memory.sides,
-        apart,
+        memory.buffers,
+        memory.apart,
         (used - known).max(0.0),
         (budget - used).max(0.0),
     ];
@@ -294,8 +293,24 @@ fn memory(panel: &mut Panel, memory: &Memory, video: Option<VideoMemory>) {
     for &(title, colour, mib) in largest.iter().take(MEMORY_ROWS) {
         marked(panel, (title, colour), value(&gigabytes(mib), VALUE, " GB"));
     }
+    let spilled = if memory.spilled >= 1.0 {
+        super::panel::CRIMSON
+    } else {
+        VALUE
+    };
+    panel.row(
+        "SPILLED TO PC",
+        value(&gigabytes(memory.spilled), spilled, " GB"),
+    );
+    panel.row(
+        "PC BY DESIGN",
+        value(
+            &gigabytes(memory.pc_own),
+            VALUE,
+            &format!("/{} GB", gigabytes(memory.pc)),
+        ),
+    );
     panel.row("COPIES' LINE", of_gb(memory.card, memory.card_line));
-    panel.row("IN PC MEMORY", of_gb(memory.pc, memory.pc_line));
 }
 
 /// Adds the submission line: its depth on average and at its most, its
@@ -457,9 +472,9 @@ mod tests {
         }
     }
 
-    /// Where memory goes: 4 GiB of blocks with 1 free, 1 of card sides, a
-    /// quarter made apart and none exact, 6.5 GiB of copies against a line
-    /// of 6, and 2 in the PC's memory against 11.
+    /// Where memory goes: 4 GiB of blocks with 1 free, 1 of Ravana's
+    /// buffers, a quarter made apart, 6.5 GiB of copies against a line of
+    /// 6, half a GiB spilled, and 2 in the PC's memory, 1.5 of it Ravana's.
     fn memory() -> Memory {
         Memory {
             card: 6_656.0,
@@ -469,8 +484,9 @@ mod tests {
             blocks: 4_096.0,
             blocks_free: 1_024.0,
             apart: 256.0,
-            sides: 1_024.0,
-            exact: 0.0,
+            buffers: 1_024.0,
+            spilled: 512.0,
+            pc_own: 1_536.0,
         }
     }
 
@@ -606,10 +622,11 @@ mod tests {
     }
 
     /// Where memory goes is a bar of textures, the room in their blocks,
-    /// card sides, what was made apart and the rest of the card's use on a
-    /// scale of the use where it is over the budget, nothing left of it;
-    /// the two largest in rows of their own, the copies against their line
-    /// crimson over it and those in the PC's memory against theirs.
+    /// Ravana's buffers, what was made apart and the rest of the card's use
+    /// on a scale of the use where it is over the budget, nothing left of
+    /// it; the two largest in rows of their own, the spill crimson, Ravana's
+    /// own memory in the PC's against that memory's use, and the copies
+    /// against their line crimson over it.
     #[test]
     fn tells_where_memory_goes() {
         let panel = panel(&figures());
@@ -622,20 +639,22 @@ mod tests {
             panic!("a bar");
         };
         let names: Vec<&str> = parts.iter().map(|part| part.name).collect();
-        assert_eq!(names, ["TEX", "ROOM", "SIDES", "APART", "REST"]);
+        assert_eq!(names, ["TEX", "ROOM", "BUFS", "APART", "REST"]);
         let total: u32 = parts.iter().map(|part| u32::from(part.share)).sum();
         assert!((65_530..=65_540).contains(&total), "{total}");
         assert_eq!(
-            rows(&panel, at + 2, at + 6),
+            rows(&panel, at + 2, at + 7),
             [
                 (String::from("● TEXTURES"), String::from("3.0 GB")),
                 (String::from("● THE REST"), String::from("2.1 GB")),
+                (String::from("SPILLED TO PC"), String::from("0.5 GB")),
+                (String::from("PC BY DESIGN"), String::from("1.5/2.0 GB")),
                 (String::from("COPIES' LINE"), String::from("6.5/6.0 GB")),
-                (String::from("IN PC MEMORY"), String::from("2.0/11.0 GB")),
             ]
         );
+        assert_eq!(right_of(&panel, "SPILLED TO PC")[0].colour, CRIMSON);
+        assert_eq!(right_of(&panel, "PC BY DESIGN")[0].colour, VALUE);
         assert_eq!(right_of(&panel, "COPIES' LINE")[0].colour, CRIMSON);
-        assert_eq!(right_of(&panel, "IN PC MEMORY")[0].colour, VALUE);
     }
 
     /// The groups go in their order when the panel must be shorter: what

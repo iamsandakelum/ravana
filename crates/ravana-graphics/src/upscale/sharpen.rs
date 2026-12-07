@@ -110,7 +110,7 @@ pub enum Mode {
     /// A picture of standard dynamic range: NVIDIA's SDR mode, clamped.
     Sdr,
     /// A picture of high dynamic range in linear light, bounded to 0 to 1
-    /// on the way in and opened again on the way out, [`BOUNDED`]:
+    /// on the way in and opened again on the way out, `BOUNDED`:
     /// NVIDIA's SDR mode, clamped, between the two.
     Bounded,
     /// A picture of high dynamic range in linear light as DLSS made it:

@@ -351,6 +351,38 @@ fn exchange(token: u64, reach: &Reach<'_>, first: u32, levels: &Arc<Levels>, ops
     reach.queue().exchange(token, showing, ops);
 }
 
+/// Every piece a texture of `shape` holds, from its first held level on
+/// and in every slice, as a pair of the same subresource in two textures
+/// of that shape.
+pub(super) fn every_piece(shape: &Shape) -> Vec<(u32, u32)> {
+    (shape.held()..shape.layout().desc.mips)
+        .flat_map(|level| (0..shape.slices()).map(move |slice| (level, slice)))
+        .filter_map(|(level, slice)| shape.subresource(level, slice))
+        .map(|index| (index, index))
+        .collect()
+}
+
+/// `token` shows `levels` from now on in place of the texture it showed,
+/// after `ops`, which copy that texture's pieces into it: the texture moved
+/// out of a block leaving the card, its first level, name, wholeness and
+/// hashes as they were.
+pub(super) fn show_moved(
+    token: u64,
+    record: &mut Record,
+    reach: &Reach<'_>,
+    levels: &Arc<Levels>,
+    ops: Vec<Op>,
+) {
+    let Some(first) = record.shown.as_ref().map(|shown| shown.first) else {
+        return;
+    };
+    exchange(token, reach, first, levels, ops);
+    record.shown = Some(Showing {
+        first,
+        levels: Arc::clone(levels),
+    });
+}
+
 /// The store's texture `record` shows is let go by it.
 fn release_shown(record: &Record, reach: &mut Reach<'_>) {
     if let (Some(name), Some(shown)) = (record.shown_name, record.shown.as_ref()) {

@@ -199,6 +199,11 @@ impl<H: Clone> Table<H> {
     /// to `finished` being finished, and takes the empty heaps past one out
     /// of the table: those taken out, to be let go with no lock held.
     fn rest(&mut self, finished: u64) -> Vec<H> {
+        self.rest_keeping(finished, SPARES)
+    }
+
+    /// [`Table::rest`], the empty heaps past `spares` taken out.
+    fn rest_keeping(&mut self, finished: u64, spares: usize) -> Vec<H> {
         while let Some(&(stamp, cut)) = self.resting.front()
             && stamp <= finished
         {
@@ -213,7 +218,7 @@ impl<H: Clone> Table<H> {
         for slot in &mut self.heaps {
             if slot.as_ref().is_some_and(|kept| kept.free.whole(HEAP)) {
                 empty += 1;
-                if empty > SPARES
+                if empty > spares
                     && let Some(kept) = slot.take()
                 {
                     gone.push(kept.heap);
@@ -434,13 +439,20 @@ pub fn refuse(cut: Cut) {
 }
 
 /// Joins the resting pieces the card on `host` is done with, and lets go
-/// of the empty heaps past one in each memory, as the sweep does once a
-/// second; a table another thread holds is left for the next.
-pub fn sweep(host: &Host) {
+/// of the empty heaps past one in each memory, every empty heap of the
+/// card's own while its use stands past the kept textures' target, `over`,
+/// as the sweep does once a second; a table another thread holds is left
+/// for the next.
+pub fn sweep(host: &Host, over: bool) {
     let finished = host.finished();
     for place in ALL {
+        let spares = if over && place == Place::Card {
+            0
+        } else {
+            SPARES
+        };
         let gone = match TABLES[place as usize].try_lock() {
-            Ok(mut table) => table.rest(finished),
+            Ok(mut table) => table.rest_keeping(finished, spares),
             Err(_) => Vec::new(),
         };
         let_go(gone);

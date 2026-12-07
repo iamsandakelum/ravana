@@ -73,6 +73,32 @@ fn kept_table(host: &Host, key: Key, strides: &[u32], rested: usize) {
     publish(host, run, rests);
 }
 
+/// Keeps a table of three entries, the second resting on the memory
+/// table's answers of now, under a key of its own, and copies it into
+/// `into`: each entry's rest is handed over in its order. The answers are
+/// moved first, so they stand above 0, which marks a view resting on none
+/// and was all a process whose other tests had laid out no title memory
+/// yet held. Other tests move the answers whenever they lay title memory
+/// out, and a move between the keeping and the copy lets the table go as
+/// it should, so that try is left and another made under the next key
+/// until one stands undisturbed; the key it stands under is given back.
+fn undisturbed_table(host: &Host, into: (&super::PcHeap, u32)) -> Key {
+    for attempt in 0..64_u64 {
+        let key = ((0x7E57_u64 << 48) | (0x5200 + attempt), 3);
+        crate::memory::table::answers_moved();
+        let before = crate::memory::table::answers();
+        kept_table(host, key, &[7, 9, 11], 1);
+        let mut seen = Vec::new();
+        let stood = copy_into(host, key, into, |at, rest| seen.push((at, rest.stride)));
+        if crate::memory::table::answers() == before {
+            assert!(stood);
+            assert_eq!(seen, [(0, 7), (1, 9), (2, 11)]);
+            return key;
+        }
+    }
+    panic!("the memory table's answers moved under every one of 64 tries");
+}
+
 /// On the card: a kept table is copied into a PC heap's slots with each
 /// entry's rest handed over in order; after the memory table's answers
 /// move, the table resting on them stands no longer; once runs going round
@@ -91,12 +117,7 @@ fn kept_tables_stand_until_their_answers_move_or_their_run_is_taken() {
         return;
     };
     let first = pc.take(4).unwrap();
-    let resting = ((0x7E57_u64 << 48) | 0x5101, 3);
-    kept_table(host, resting, &[7, 9, 11], 1);
-    let mut seen = Vec::new();
-    assert!(copy_into(host, resting, (&pc, first), |at, rest| seen
-        .push((at, rest.stride))));
-    assert_eq!(seen, [(0, 7), (1, 9), (2, 11)]);
+    let resting = undisturbed_table(host, (&pc, first));
     crate::memory::table::answers_moved();
     assert!(!copy_into(host, resting, (&pc, first), |_, _| {}));
     let standing = ((0x7E57_u64 << 48) | 0x5102, 2);

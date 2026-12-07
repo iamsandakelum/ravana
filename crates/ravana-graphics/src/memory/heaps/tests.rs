@@ -202,7 +202,7 @@ fn placed_buffers_on_the_card() {
     let rested = super::figures(Place::WriteBack).resting;
     assert!(rested >= resting + 2 * piece_len(len).unwrap(), "{rested}");
     host.run_now(&[]).unwrap();
-    super::sweep(host);
+    super::sweep(host, false);
     let again = factory::cut(host, Kind::WriteBack, len);
     let figures = super::figures(Place::WriteBack);
     assert!(figures.resting < rested, "{figures:?}");
@@ -235,7 +235,7 @@ fn heaps_are_made_one_at_a_time() {
     assert_eq!(pieces.len(), 8);
     assert!(made <= 2, "{made} heaps made for eight pieces of two heaps");
     drop(pieces);
-    super::sweep(host);
+    super::sweep(host, false);
 }
 
 /// On the card: a placed buffer destroyed while a submission given a value
@@ -269,10 +269,10 @@ fn pieces_rest_behind_published_submissions() {
     };
     let given = resting(ahead);
     let counted = super::counts()[3] - behind;
-    super::sweep(host);
+    super::sweep(host, false);
     let kept = resting(ahead);
     host.run_now(&[]).unwrap();
-    super::sweep(host);
+    super::sweep(host, false);
     assert!(given, "the piece did not rest until the value handed out");
     assert!(counted >= 1);
     assert!(kept, "a sweep let the piece go before its value ran");

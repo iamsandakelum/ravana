@@ -12,10 +12,15 @@
 //! by 36 tiles, with a slow mean of the last seconds so that turning into a
 //! dark corner is not black at once; each point of a 160 by 90 grid takes
 //! every tile, weighted by the share of its surroundings the tile covers,
-//! as a mean and a first moment by direction; and each texel takes the
-//! grid's four points around it by depth, along the normal the depth gives,
-//! shaded in creases. What lies off screen is taken to send out what is on
-//! it, and nothing occludes but the creases.
+//! as a mean and a first moment by direction; and each texel takes those of
+//! the grid's four points around it that show its own surface, along the
+//! normal the depth gives, shaded in creases. The sky, where nothing was
+//! drawn, is never raised and lends no light to what stands before it: a
+//! thin part or a far rim no point of the grid shows keeps the game's own
+//! light, and a tile of the sky lights a surface no more than it lights the
+//! eye. Depth is read with the near plane and field of view the game's
+//! upscale dispatches name. What lies off screen is taken to send out what
+//! is on it, and nothing occludes but the creases.
 //!
 //! It follows four programs of the title's, known by the length and FNV-1a
 //! 64 of names their containers hold: the diffuse resolve; the keeper of the
@@ -596,7 +601,7 @@ fn follow(
     (share, even): (f32, f32),
     settings: &Settings,
 ) {
-    let constants = passes::constants((share, even), targets, settings);
+    let constants = passes::constants((share, even), targets, settings, passes::lens());
     let steps = passes::steps(program, targets, even > 0.0 || share <= 0.0);
     passes::record(list, passes, targets, &constants, &steps);
     count(program, true);

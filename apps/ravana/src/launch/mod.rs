@@ -183,6 +183,9 @@ pub(crate) struct Screen {
     /// The D3D12 SDK version of this Windows' own runtime, read as the
     /// screen opens; none where it does not read.
     pub(crate) windows_d3d12: Option<u32>,
+    /// Whether ray tracing on the RT cores has had its pipelines built in
+    /// this home, read as the screen opens.
+    pub(crate) rt_cores_warmed: bool,
 }
 
 impl Screen {
@@ -487,6 +490,7 @@ fn open(config: &Config) -> (Screen, Receiver<Build>) {
         kept: crate::get::kept(config),
         tables,
         windows_d3d12: crate::get::windows_d3d12(),
+        rt_cores_warmed: crate::warm::rt_cores_warmed(config),
         page: Page::Settings,
         row: opening_row(tables),
         offered: model::game_settings(),
@@ -1025,6 +1029,7 @@ pub(crate) mod tests {
             kept: Vec::new(),
             tables: true,
             windows_d3d12: None,
+            rt_cores_warmed: false,
             page: Page::Settings,
             row: first_row(),
             offered: super::model::game_settings(),
@@ -1439,7 +1444,7 @@ pub(crate) mod tests {
         assert!(said.starts_with("Kept for this start only"), "{said}");
     }
 
-    /// With ray tracing on the card's ray-tracing hardware the arrows leave
+    /// With ray tracing on the card's RT cores the arrows leave
     /// the dark areas as they are, writing nothing, and the news says they
     /// take effect only with ray tracing off; with it off they change as
     /// before.

@@ -2316,14 +2316,14 @@ mod tests {
         }
     }
 
-    /// With ray tracing on the card's ray-tracing hardware, set by hand,
-    /// where the game's rays bring the light the dark areas' fill light
-    /// stands in for, the ray tracing row reads hardware as not in this
-    /// build yet and the dark areas row is greyed like the rows this build
-    /// lacks and reads not with ray tracing, every other line as the design
-    /// draws it; chosen, its right pane says it takes effect only with ray
-    /// tracing off and what Enter does says the game's rays light shaded
-    /// places; chosen or not, the lines align at every width.
+    /// With ray tracing on the RT cores, where the game's rays bring the
+    /// light the dark areas' fill light stands in for, the ray tracing row
+    /// reads the RT cores through DXR and the dark areas row is greyed like
+    /// the rows this build lacks and reads not with ray tracing, every
+    /// other line as the design draws it; chosen, its right pane says it
+    /// takes effect only with ray tracing off and what Enter does says the
+    /// game's rays light shaded places; chosen or not, the lines align at
+    /// every width.
     #[test]
     fn dark_areas_step_aside_for_ray_tracing() {
         let mut screen = designed();
@@ -2338,7 +2338,7 @@ mod tests {
         );
         assert_eq!(
             lines[rays],
-            "│   ray tracing         hardware · not yet           │   DLSS Balanced              1472x832 · 33% of the pixels    │"
+            "│   ray tracing         on the RT cores · DXR        │   DLSS Balanced              1472x832 · 33% of the pixels    │"
         );
         for (index, line) in lines
             .iter()

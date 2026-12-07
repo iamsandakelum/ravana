@@ -233,7 +233,7 @@ fn record(
 
 /// `ClearUnorderedAccessViewUint(card, processor, resource, values, count,
 /// rectangles)`, list slot 53: the view cleared to the four integers, each
-/// channel taking its low bits, as [`clear`] records it; nothing for no
+/// channel taking its low bits, as `clear` records it; nothing for no
 /// values.
 ///
 /// # Safety
@@ -259,7 +259,7 @@ pub unsafe extern "system" fn clear_integers(
 
 /// `ClearUnorderedAccessViewFloat(card, processor, resource, values, count,
 /// rectangles)`, list slot 54: the view cleared to the four floats in its
-/// format, as [`clear`] records it; nothing for no values.
+/// format, as `clear` records it; nothing for no values.
 ///
 /// # Safety
 ///
