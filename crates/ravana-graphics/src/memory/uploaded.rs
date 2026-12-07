@@ -89,8 +89,8 @@ pub(crate) static PARTS_TESTED: AtomicBool = AtomicBool::new(false);
 
 /// Whether an object's uploads after its first take only the 4 KiB parts
 /// of it the write log found written since its last:
-/// `RAVANA_WRITTEN_PARTS`, only with 1, until a run has shown it.
-static WRITTEN_PARTS: Flag = Flag::new("RAVANA_WRITTEN_PARTS", Rule::OnlyIfOne);
+/// `RAVANA_WRITTEN_PARTS`, on unless 0.
+static WRITTEN_PARTS: Flag = Flag::new("RAVANA_WRITTEN_PARTS", Rule::OnUnlessZero);
 
 /// Whether the tests upload the parts the write log found written
 /// whatever the switch says.

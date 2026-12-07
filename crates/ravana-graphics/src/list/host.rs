@@ -1532,7 +1532,7 @@ impl HostList {
 
     /// Notes a heap buffer pass begun at this place among its calls that
     /// runs as a job: the ranges it finds are asked at this place among its
-    /// steps once its submission is prepared, [`HostList::take_coming`].
+    /// steps once its submission is prepared, [`HostList::take_pass_finds`].
     pub fn pass_coming(&mut self, coming: crate::draw::heap_pass::Coming) {
         self.coming.push((self.steps.len(), coming));
     }
@@ -1550,7 +1550,7 @@ impl HostList {
     /// open objects instead, and the open buffer objects behind them noted.
     /// Refreshes asked after this join no step asked before. Nothing when no
     /// pass was begun.
-    pub fn take_coming(&mut self) {
+    pub fn take_pass_finds(&mut self) {
         if self.coming.is_empty() {
             return;
         }

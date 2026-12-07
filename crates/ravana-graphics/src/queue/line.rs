@@ -9,6 +9,7 @@
 
 use std::cell::Cell;
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -20,6 +21,14 @@ thread_local! {
     /// Whether this thread must never wait for the line: the line's own
     /// thread and the threads it waits for.
     static NEVER_DRAIN: Cell<bool> = const { Cell::new(false) };
+
+    /// Whether this thread serves a line.
+    static SERVING: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Whether the calling thread serves a line, whose work it alone does.
+pub fn serves_here() -> bool {
+    SERVING.get()
 }
 
 /// Marks the calling thread as one that never waits for the line: a
@@ -214,6 +223,9 @@ pub struct SubmitLine<W> {
     moved: Condvar,
     /// Whether the oldest wait is passed by force when a present waits.
     forcing: bool,
+    /// Whether the serving thread is doing work it found free, from a step
+    /// that found some to a look that found nothing more.
+    busy: AtomicBool,
 }
 
 impl<W: LineWork> SubmitLine<W> {
@@ -234,7 +246,15 @@ impl<W: LineWork> SubmitLine<W> {
             work: Condvar::new(),
             moved: Condvar::new(),
             forcing,
+            busy: AtomicBool::new(false),
         }
+    }
+
+    /// Whether the line has work it can do without waiting for anything
+    /// more: its thread is doing work it found free, and has not yet
+    /// looked and found nothing more.
+    pub fn busy(&self) -> bool {
+        self.busy.load(Ordering::Acquire)
     }
 
     /// The state, locked.
@@ -450,9 +470,11 @@ impl<W: LineWork> SubmitLine<W> {
     }
 
     /// Looks: steps among the entries numbered below `limit` until a step
-    /// finds nothing to do. Only one thread looks.
+    /// finds nothing to do, the line busy from the first step that finds
+    /// work until then. Only one thread looks.
     pub fn look(&self, limit: u64) {
         while self.step(limit) {}
+        self.busy.store(false, Ordering::Release);
     }
 
     /// The first entry of each queue below `limit`, whether a present is
@@ -507,6 +529,7 @@ impl<W: LineWork> SubmitLine<W> {
         let Some((number, forced)) = self.choose(&heads, present_waits) else {
             return false;
         };
+        self.busy.store(true, Ordering::Release);
         let mut state = self.lock();
         let Some(index) = state
             .entries
@@ -562,6 +585,7 @@ impl<W: LineWork> SubmitLine<W> {
     /// the title threads waiting.
     pub fn serve(&self) -> ! {
         never_drain_here();
+        SERVING.set(true);
         loop {
             let (asked, limit) = {
                 let mut state = self.lock();

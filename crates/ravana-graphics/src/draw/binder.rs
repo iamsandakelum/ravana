@@ -870,7 +870,7 @@ fn tables(
                 };
                 let Some(offset) = heaps.fresh(&table) else {
                     if !NO_SLOTS_SAID.swap(true, Ordering::Relaxed) {
-                        tracing::warn!(target: "d3d12", count, "a call whose table finds no free scratch slots is dropped");
+                        tracing::warn!(target: "d3d12", count, "a call whose table finds no free scratch slots is dropped; such calls are counted by program each second they are");
                     }
                     return None;
                 };
@@ -903,8 +903,25 @@ fn tables(
 /// its root views, then the host top levels its ray queries trace, each
 /// part timed for the parts line; false when a table or a root view's
 /// table has no free slot or Ravana's own slots or a top level cannot be
-/// bound.
+/// bound, the call then dropped counted by the stage's program when it was
+/// for want of scratch slots.
 pub fn bind_stage(
+    stage: &StageBinding,
+    inputs: &Inputs<'_>,
+    bound: [Option<BoundHeap>; 2],
+    sources: Sources<'_>,
+    recorder: &mut dyn Recorder,
+) -> bool {
+    let bound = bind_stage_parts(stage, inputs, bound, sources, recorder);
+    if !bound {
+        crate::descriptor::scratch::note_if_refused(&stage.shader.short);
+    }
+    bound
+}
+
+/// [`bind_stage`] but for the count of calls dropped for want of scratch
+/// slots.
+fn bind_stage_parts(
     stage: &StageBinding,
     inputs: &Inputs<'_>,
     bound: [Option<BoundHeap>; 2],

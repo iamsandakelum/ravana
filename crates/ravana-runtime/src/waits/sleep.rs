@@ -18,9 +18,9 @@ use ravana_sys::patch::{self, detour};
 use ravana_title::hooks::{DEVICE_LOST, FENCE_VALUE_METHOD, ID_VALUE_MASK, REACHED_BIT, Waits};
 use windows::Win32::System::Threading::WaitOnAddress;
 
-/// `RAVANA_FENCE_SLEEP`, only with 1: the card waits sleep on the fence
+/// `RAVANA_FENCE_SLEEP`, on unless 0: the card waits sleep on the fence
 /// value's address.
-static FENCE_SLEEP: Flag = Flag::new("RAVANA_FENCE_SLEEP", Rule::OnlyIfOne);
+static FENCE_SLEEP: Flag = Flag::new("RAVANA_FENCE_SLEEP", Rule::OnUnlessZero);
 
 /// The longest one sleep lasts before the value is looked at again, in
 /// milliseconds.

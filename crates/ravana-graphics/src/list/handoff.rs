@@ -262,11 +262,11 @@ static AHEAD: [AtomicU64; AHEADS] = [const { AtomicU64::new(0) }; AHEADS];
 
 /// Whether the buffer objects the lists of a preparation used under open
 /// locks are taken once each for all of them: `RAVANA_OPEN_USES_ONCE`,
-/// only with 1. Every list of a preparation goes to the card after what
+/// on unless 0. Every list of a preparation goes to the card after what
 /// goes ahead of them all, so one take of an object's bytes serves each.
 static OPEN_USES_ONCE: ravana_core::switches::Flag = ravana_core::switches::Flag::new(
     "RAVANA_OPEN_USES_ONCE",
-    ravana_core::switches::Rule::OnlyIfOne,
+    ravana_core::switches::Rule::OnUnlessZero,
 );
 
 /// Since the ahead line last spoke: the uses of a buffer object under an
@@ -447,7 +447,7 @@ impl Run {
     /// of their own, in order; the round waited for is the one the line's
     /// mark for them names, the highest of the parts'.
     pub fn run_parts(mut self, host: &Host, parts: &[usize]) {
-        self.take_coming();
+        self.take_pass_finds();
         let mark = MARK.with(|mark| mark.replace(0));
         let early =
             crate::descriptor::aside::after(mark).or_else(crate::descriptor::aside::ask_early);
@@ -462,11 +462,11 @@ impl Run {
     }
 
     /// Asks of each of its lists what the heap buffer passes begun at their
-    /// binds as jobs found, [`HostList::take_coming`], before anything of
+    /// binds as jobs found, [`HostList::take_pass_finds`], before anything of
     /// its preparing reads their steps.
-    fn take_coming(&mut self) {
+    fn take_pass_finds(&mut self) {
         for side in &mut self.sides {
-            side.host.take_coming();
+            side.host.take_pass_finds();
         }
     }
 
@@ -1773,14 +1773,14 @@ pub(crate) fn ask_staged_together(spans: &[(usize, usize)]) -> usize {
 /// one batch before they are staged, so the question staging asks for
 /// each, one 64 KiB block at a time and after the submission's own
 /// question has ended, is answered from the log: `RAVANA_STAGING_BATCH`,
-/// only with 1, until a run has shown it.
+/// on unless 0.
 static STAGING_BATCH: ravana_core::switches::Flag = ravana_core::switches::Flag::new(
     "RAVANA_STAGING_BATCH",
-    ravana_core::switches::Rule::OnlyIfOne,
+    ravana_core::switches::Rule::OnUnlessZero,
 );
 
-/// Whether the uploads the lead-ins stage are asked in one batch,
-/// `RAVANA_STAGING_BATCH=1`.
+/// Whether the uploads the lead-ins stage are asked in one batch, unless
+/// `RAVANA_STAGING_BATCH=0`.
 fn staging_batch() -> bool {
     STAGING_BATCH.on()
 }

@@ -4,7 +4,8 @@
 //! unordered-access views as tables of one view or, direct, as root
 //! views; tables made afresh or from the mirrored slots; Ravana's own
 //! slots bound with title memory by address and the stride table; a
-//! table, root view or own slot that cannot be had drops the call.
+//! table, root view or own slot that cannot be had drops the call, counted
+//! by program when it was for want of scratch slots.
 
 use std::sync::Arc;
 
@@ -23,6 +24,7 @@ use windows::Win32::Graphics::Direct3D12::{
 use super::{
     Bind, Fresh, Heaps, Inputs, Recorder, Table, bind_stage, ordered_tables, prepare_draw, table_of,
 };
+use crate::descriptor::scratch::dropped_for;
 use crate::draw::buffers::{Copies, Held};
 use crate::draw::plan::{Entry, SlotPlan, TablePlan};
 use crate::draw::words::{BoundHeap, HostWords};
@@ -86,6 +88,9 @@ struct Slots {
     declared: Vec<u64>,
     /// The view heap's null slot; none without one.
     null: Option<u32>,
+    /// Whether a table it cannot make afresh was refused scratch slots, as
+    /// a take of the ring notes it.
+    refuses: bool,
 }
 
 /// What title memory by address was asked with.
@@ -137,7 +142,11 @@ impl Heaps for Slots {
     }
 
     fn fresh(&mut self, table: &Fresh<'_>) -> Option<u32> {
-        self.tables = self.tables.checked_sub(1)?;
+        let Some(left) = self.tables.checked_sub(1) else {
+            crate::descriptor::scratch::note_take(self.refuses);
+            return None;
+        };
+        self.tables = left;
         self.made.push((
             table.handle,
             table.count,
@@ -751,6 +760,53 @@ fn makes_tables_afresh() {
         &mut kept
     ));
     assert_eq!(kept.0.len(), 0);
+}
+
+/// A call dropped as its table made afresh found no scratch slots is
+/// counted by the stage's program; one dropped for anything else is not.
+#[test]
+fn calls_dropped_for_want_of_slots_are_counted_by_program() {
+    let stage = StageBinding {
+        shader: intern("pixel", &[0x5C; 32]),
+        ..program_stage(
+            vec![word(0, 1, WordKind::Table, 0)],
+            vec![entry(1, 0, ResourceKind::Cbv)],
+            (Vec::new(), Vec::new(), Vec::new()),
+            Vec::new(),
+        )
+    };
+    let program = stage.shader.short.clone();
+    let mut roots = vec![Root::None; 2];
+    roots[1] = Root::Table(HEAP + 32 * 4);
+    let inputs = inputs(&roots);
+    let before = dropped_for(&program);
+    let mut refusing = Slots {
+        mirrored: Some(100),
+        refuses: true,
+        ..Slots::default()
+    };
+    let refused = bind_stage(
+        &stage,
+        &inputs,
+        [Some(BOUND), None],
+        (&mut refusing, &Zero),
+        &mut Kept::default(),
+    );
+    let counted = dropped_for(&program) - before;
+    let mut failing = Slots {
+        mirrored: Some(100),
+        ..Slots::default()
+    };
+    let failed = bind_stage(
+        &stage,
+        &inputs,
+        [Some(BOUND), None],
+        (&mut failing, &Zero),
+        &mut Kept::default(),
+    );
+    let still = dropped_for(&program) - before;
+    assert!(!refused && !failed);
+    assert_eq!((counted, still), (1, 1));
 }
 
 /// Title slots past the mirrored ones have no slot of their own: a table

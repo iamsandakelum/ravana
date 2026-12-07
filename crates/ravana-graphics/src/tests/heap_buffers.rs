@@ -153,7 +153,7 @@ fn buffer_pass_jobs_ask_their_ranges_where_they_began() {
     assert_eq!(step_ranges(&list), [(0x1000, 0)]);
     list.defer_copy(0x3000, 0x4000, 16);
     assert!(!buffer_pass(host, &mut list, heap));
-    list.take_coming();
+    list.take_pass_finds();
     assert!(!list.has_coming());
     assert_eq!(
         step_ranges(&list),
@@ -204,7 +204,7 @@ fn buffer_pass_jobs_hold_their_heap() {
     let mut list = HostList::fresh(host).unwrap();
     assert!(buffer_pass(host, &mut list, heap));
     assert!(unsafe { release::<DescriptorHeap>(views) } <= 2);
-    list.take_coming();
+    list.take_pass_finds();
     JOB_TESTED.set(false);
     assert_eq!(refreshed(&list), [(start, start + 8192)]);
     drop(list);

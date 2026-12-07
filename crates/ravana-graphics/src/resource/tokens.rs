@@ -70,11 +70,11 @@ static KEPT_LEVELS: Flag = Flag::new("RAVANA_KEPT_LEVELS", Rule::OnUnlessZero);
 /// texture answered, comparing them with it piece by piece.
 static KEPT_CHECK: Flag = Flag::new("RAVANA_KEPT_CHECK", Rule::OnlyIfOne);
 
-/// `RAVANA_LEVELS_AHEAD`: `1` makes the texture a token's levels are
-/// uploaded into on the worker that detiled them, while the card has room,
+/// `RAVANA_LEVELS_AHEAD`, on unless `0`: the texture a token's levels are
+/// uploaded into is made on the worker that detiled them, while the card has room,
 /// so the drain on the submitting thread only records copies and barriers;
 /// the drain still makes any it finds unmade.
-static LEVELS_AHEAD: Flag = Flag::new("RAVANA_LEVELS_AHEAD", Rule::OnlyIfOne);
+static LEVELS_AHEAD: Flag = Flag::new("RAVANA_LEVELS_AHEAD", Rule::OnUnlessZero);
 
 /// The bit every token has set and no canonical address has.
 pub const TOKEN_BIT: u64 = 1 << 62;

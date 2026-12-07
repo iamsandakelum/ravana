@@ -29,7 +29,7 @@ use crate::memory::wide::{self, Later};
         reason = "tests run the pass as a job only as each test says"
     )
 )]
-static PASS_JOB: Flag = Flag::new("RAVANA_BUFFER_PASS_JOB", Rule::OnlyIfOne);
+static PASS_JOB: Flag = Flag::new("RAVANA_BUFFER_PASS_JOB", Rule::OnUnlessZero);
 
 #[cfg(test)]
 thread_local! {
