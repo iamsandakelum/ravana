@@ -143,6 +143,33 @@ const BEAM_SHADOWS: Listed = Listed {
     }],
 };
 
+/// The lamps' shadow rays, one from each pixel of a checkerboard pair of a
+/// tile, in the 32-bit form: the top level walked by the whole wave and
+/// the bottom level by each lane, each ray ending at its first hit.
+const CHECKERBOARD_SHADOWS: Listed = Listed {
+    key: 0x559d_9f01_84e1_5fe3,
+    walks: &[Walk {
+        entry: 0x14a8,
+        exit: 0x20b8,
+        test: 0x1500,
+        bottom: Some(0x1c28),
+        ray: [15, 11, 14, 13, 28, 20, 59],
+        view: 0x13d8,
+        roots: &[0x143c],
+        flags: FORCE_OPAQUE | ACCEPT_FIRST_HIT_AND_END_SEARCH | CULL_BACK_FACING_TRIANGLES,
+        mask: Mask::Bits(0xc0),
+        minimum: Minimum::Constant(0.0),
+        outputs: &[
+            (17, Meaning::Hit),
+            (24, Meaning::Zero),
+            (15, Meaning::Distance),
+        ],
+        loads: &[],
+        body: None,
+        pair: None,
+    }],
+};
+
 /// The grid cells' rays along sixteen directions: four copies of one
 /// nearest-hit walk with a body that reads each candidate's material
 /// record and decides from it whether to commit; after three of them
@@ -1940,9 +1967,8 @@ const REFLECTION_VBUFFER: Listed = Listed {
 /// The programs not listed whose roots alone are known, which run in play
 /// with their walks kept: the sun's distant shadows, one ray from each
 /// pixel of a tile; one from each pixel of a tile, then from its
-/// neighbour; one from a pixel of each two by two, upsampled after; a
-/// short contact ray, then the far one, upsampled after; and the lamps'
-/// shadows, one ray from each pixel of a checkerboard pair of a tile.
+/// neighbour; one from a pixel of each two by two, upsampled after; and
+/// a short contact ray, then the far one, upsampled after.
 pub(super) const ROOTED: &[Rooted] = &[
     Rooted {
         key: 0xa1b2_0bc4_7e3c_9597,
@@ -1960,10 +1986,6 @@ pub(super) const ROOTED: &[Rooted] = &[
         key: 0xafee_a48b_bb99_13ad,
         roots: &[0x870, 0x1698, 0x281c],
     },
-    Rooted {
-        key: 0x559d_9f01_84e1_5fe3,
-        roots: &[0x143c],
-    },
 ];
 
 /// Every listed program.
@@ -1978,4 +2000,5 @@ pub(super) const TABLE: &[Listed] = &[
     TRACED_VBUFFER,
     COLLISION_RAYS,
     REFLECTION_VBUFFER,
+    CHECKERBOARD_SHADOWS,
 ];
