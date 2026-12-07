@@ -3,6 +3,7 @@
 //! and samplers, with values of their own.
 
 use std::ffi::c_void;
+use std::sync::Arc;
 
 use windows::Win32::Graphics::Direct3D::ID3DBlob;
 use windows::Win32::Graphics::Direct3D12::{
@@ -17,9 +18,9 @@ use crate::descriptor::copy::{many, poured};
 use crate::descriptor::fit::fit as texture_fit;
 use crate::descriptor::heap::{DescriptorHeap, create, follow, follow_range, gpu_table, heap_of};
 use crate::descriptor::pc::{
-    BufferView, SHADER_READ, TESTED, UNORDERED_ACCESS, constant_view, fallback_heaps, heaps_for,
-    make_slot_at, placed_in_copy, readable, rebuild_slot, stride_word, view_address, view_format,
-    view_sizing,
+    BufferView, Held, SHADER_READ, TESTED, UNORDERED_ACCESS, constant_view, fallback_heaps,
+    heaps_for, make_slot_at, placed_in_copy, readable, rebuild_slot, stride_word, view_address,
+    view_format, view_sizing,
 };
 use crate::descriptor::record::{
     self, DEPTH_TAG, Named, TARGET_TAG, VIEW_TAG, size_code, size_of_code,
@@ -1457,9 +1458,9 @@ fn views_made_into_other_slots() {
     let handle = state.handle(2).unwrap();
     unsafe { shader_resource(std::ptr::null_mut(), object, &raw const typed, handle) };
     let scratch = card.take(1).unwrap();
-    assert!(make_slot_at(host, &card, state, 2, scratch, true));
+    assert!(make_slot_at(host, &card, state, 2, scratch, true).0);
     assert_eq!(card.stride(scratch), 4);
-    assert!(!make_slot_at(host, &card, state, 5, scratch, true));
+    assert!(!make_slot_at(host, &card, state, 5, scratch, true).0);
     assert_eq!(card.stride(scratch), 0);
     card.give_back(scratch, 1);
     drop(card);
@@ -1467,6 +1468,68 @@ fn views_made_into_other_slots() {
         assert_eq!(release(made), 0);
     }
     drop(title);
+}
+
+/// On the card: what a view made into a list's scratch slot keeps alive
+/// goes to that list, never into the heap's own holds, and the list keeps
+/// it past the slot's give-back until its reset; something the heap was
+/// given to hold for a scratch slot goes with the slot when it comes back.
+#[test]
+fn scratch_views_are_kept_by_their_list() {
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (made, views) = heap(0, 8, 1, (0, 0));
+    assert_eq!(made, S_OK);
+    let Some(card) = (unsafe { heap_of(views.expose_provenance()) }) else {
+        assert_eq!(release(views), 0);
+        return;
+    };
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let state = unsafe { Object::<DescriptorHeap>::state(views) };
+    let title = vec![0_u8; 8192];
+    let start = title.as_ptr().expose_provenance() as u64;
+    let object = resource_at(start, 1, 8192, 0);
+    let typed: [u32; 10] = [41, 1, 0x1688, 0, 0, 0, 64, 0, 0, 0];
+    let handle = state.handle(2).unwrap();
+    unsafe { shader_resource(std::ptr::null_mut(), object, &raw const typed, handle) };
+    let mut list = HostList::fresh(host).unwrap();
+    let slot = list.take_slots(&card, 1).unwrap();
+    let (made_view, shown) = make_slot_at(host, &card, state, 2, slot, true);
+    let copy = match &shown {
+        Some(Held::Memory(copy)) => Some(Arc::clone(copy)),
+        _ => None,
+    };
+    list.keep_shown(shown);
+    let in_heap = card.holds(slot);
+    let counted = copy.as_ref().map(Arc::strong_count);
+    assert!(list.close().is_ok());
+    list.let_slots_go();
+    let back = card.scratch_held();
+    let kept_past_back = (list.shown_kept(), copy.as_ref().map(Arc::strong_count));
+    assert!(list.reset().is_ok());
+    let kept_past_reset = (list.shown_kept(), copy.as_ref().map(Arc::strong_count));
+    let other = card.take(1).unwrap();
+    card.hold(other, copy.clone().map(Held::Memory));
+    let held_here = card.holds(other);
+    card.give_back(other, 1);
+    let let_go = !card.holds(other);
+    drop(list);
+    drop(copy);
+    drop(card);
+    for made in [object, views] {
+        assert_eq!(release(made), 0);
+    }
+    drop(title);
+    assert!(made_view);
+    assert!(!in_heap);
+    let counted = counted.expect("a buffer view keeps its copy alive");
+    assert_eq!(back, (0, 0));
+    assert_eq!(kept_past_back, (1, Some(counted)));
+    assert_eq!(kept_past_reset, (0, Some(counted - 1)));
+    assert!(held_here && let_go);
 }
 
 /// On the card, spec 05 3.26.2 step 2: with no title heaps the fallback
@@ -1496,12 +1559,12 @@ fn heaps_bound_with_fallbacks() {
     let mut list = HostList::fresh(host).unwrap();
     let none = heaps_for(host, &mut list, [0, 0]).unwrap();
     assert!(none[0] == view_fallback && none[1] == sampler_fallback);
-    let before = std::sync::Arc::strong_count(&card);
+    let before = Arc::strong_count(&card);
     let bound = heaps_for(host, &mut list, [views.expose_provenance(), 0]).unwrap();
     assert!(bound[0] == *card.heap() && bound[1] == sampler_fallback);
-    assert_eq!(std::sync::Arc::strong_count(&card), before + 1);
+    assert_eq!(Arc::strong_count(&card), before + 1);
     drop(list);
-    assert_eq!(std::sync::Arc::strong_count(&card), before);
+    assert_eq!(Arc::strong_count(&card), before);
     drop(card);
     assert_eq!(release(views), 0);
 }
