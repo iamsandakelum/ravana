@@ -515,7 +515,9 @@ fn bare(name: &str) -> bool {
 /// The sub-dword addressing of a short vector instruction whose words are
 /// `word0` and `ext`, sources of `sizes`, a compare when `compare`: it sets
 /// `modifiers` and gives source 0, source 1 when the addressing names a
-/// scalar for it, and a compare's scalar destination when it names one.
+/// scalar or a constant for it, and a compare's scalar destination when it
+/// names one. A scalar source's code reads as any scalar source field's
+/// does: an SGPR below 128, an inline constant from there.
 fn sdwa(
     word0: u32,
     ext: u32,
@@ -534,11 +536,11 @@ fn sdwa(
     modifiers.neg = u8::from(bit(ext, 20)) | (u8::from(bit(ext, 28)) << 1);
     modifiers.abs = u8::from(bit(ext, 21)) | (u8::from(bit(ext, 29)) << 1);
     let first = if bit(ext, 23) {
-        Field::scalar(byte(ext, 0, 8), sizes[0])
+        Field::source(half(ext, 0, 8), sizes[0], 0)
     } else {
         Field::vector(byte(ext, 0, 8), sizes[0])
     };
-    let second = bit(ext, 31).then(|| Field::scalar(byte(word0, 9, 8), sizes[1]));
+    let second = bit(ext, 31).then(|| Field::source(half(word0, 9, 8), sizes[1], 0));
     let mut destination = None;
     if compare {
         if bit(ext, 15) {
@@ -1130,6 +1132,41 @@ mod tests {
                 code: EXEC,
                 dwords: 1
             })
+        );
+    }
+
+    /// A sub-dword source named as a scalar reads an inline constant as a
+    /// constant and an SGPR as a register, for source 0 and source 1.
+    #[test]
+    fn sdwa_scalar_sources_take_constants() {
+        let shift = of(&[0x2C22_38F9, 0x0686_0388], false);
+        let sources: Vec<Field> = shift.sources().collect();
+        assert_eq!(
+            sources,
+            [
+                Field::Inline(0x88),
+                Field::Vector {
+                    register: 28,
+                    dwords: 1
+                }
+            ]
+        );
+        let scalar = of(&[0x2C22_38F9, 0x0686_0305], false);
+        assert_eq!(
+            scalar.sources().next(),
+            Some(Field::Scalar { code: 5, dwords: 1 })
+        );
+        let second = of(&[0x4A23_82F9, 0x8606_0605], false);
+        let sources: Vec<Field> = second.sources().collect();
+        assert_eq!(
+            sources,
+            [
+                Field::Vector {
+                    register: 5,
+                    dwords: 1
+                },
+                Field::Inline(0xC1)
+            ]
         );
     }
 

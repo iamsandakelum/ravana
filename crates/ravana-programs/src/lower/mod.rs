@@ -95,6 +95,8 @@ mod mesh;
 mod minima;
 #[cfg(test)]
 mod minima_tests;
+#[cfg(test)]
+mod network_tests;
 mod operand;
 pub mod options;
 mod order;

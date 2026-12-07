@@ -86,3 +86,34 @@ fn ask(this: *mut c_void, offset: usize, id: &GUID) -> (i32, *mut c_void) {
     let result = unsafe { call(this, id, &raw mut out) };
     (result, out)
 }
+
+/// The variable that names the test a child process of the test binary is
+/// made to run, [`in_own_process`].
+const OWN_PROCESS: &str = "RAVANA_TEST_OWN_PROCESS";
+
+/// Runs the test named `name`, its whole path, in a process of its own made
+/// from this test binary, alone, and fails with what it printed unless it
+/// passes. For tests of libraries that take the whole process, hooking
+/// every graphics call or handling every fault, and of programs WARP's
+/// compiler faulted on beside other tests' work, so that the tests running
+/// beside them in the shared process cannot be ended by them.
+pub(crate) fn in_own_process(name: &str) {
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([name, "--exact", "--test-threads=1", "--nocapture"])
+        .env(OWN_PROCESS, name)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{name} in its own process: {}{}{}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+/// Whether this process is the one [`in_own_process`] made to run the test
+/// named `name`.
+pub(crate) fn own_process(name: &str) -> bool {
+    std::env::var(OWN_PROCESS).is_ok_and(|asked| asked == name)
+}

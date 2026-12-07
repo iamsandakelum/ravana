@@ -12,7 +12,10 @@
 //! upload names it, and nothing the card wrote is in it. A texture whose
 //! copy went makes it again at its next use and is uploaded again.
 
+#[cfg(test)]
+use std::sync::PoisonError;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Mutex, MutexGuard, TryLockError};
 use std::time::Instant;
 
 use ravana_core::console::Console;
@@ -686,6 +689,37 @@ pub fn idle_times() -> Idle {
 /// When the last sweep ran, in milliseconds since the first.
 static LAST: AtomicU64 = AtomicU64::new(0);
 
+/// The room's turn: the sweep reads the figures into the accounts and
+/// grows copies under it, and passes while another holds it.
+static TURN: Mutex<()> = Mutex::new(());
+
+/// Holds the room's turn for a test that sets the figures itself: no sweep
+/// reads them or grows copies until the guard goes.
+#[cfg(test)]
+pub(crate) fn hold() -> MutexGuard<'static, ()> {
+    TURN.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The room's turn and the time on `host`, when a sweep is due now: a
+/// second after the last, or at once when Windows tells that the card's
+/// budget changed, the time then taken as the last; none while another
+/// holds the turn or the sweep is not due.
+fn sweep_due_now(host: &Host) -> Option<(MutexGuard<'static, ()>, u64)> {
+    let turn = match TURN.try_lock() {
+        Ok(turn) => turn,
+        Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+        Err(TryLockError::WouldBlock) => return None,
+    };
+    let now = now_ms();
+    let last = LAST.load(Ordering::Relaxed);
+    let changed = host.adapter().is_some_and(crate::video::budget_changed);
+    let due = (now >= last + EVERY_MS || changed)
+        && LAST
+            .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok();
+    due.then_some((turn, now))
+}
+
 /// Copies let go so far, and their bytes.
 static GONE: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
 
@@ -934,18 +968,13 @@ fn tell_spill(host: &Host) {
 /// and let go of empty heaps past one. A line told when any went, what
 /// fills the card's memory and whether it spills every sweep, and where
 /// memory goes every five seconds. Windows telling that the card's budget
-/// changed brings the sweep forward to the next submission.
+/// changed brings the sweep forward to the next submission. It passes
+/// while the room's turn is held, which a test setting the figures itself
+/// holds.
 pub fn sweep(host: &Host) {
-    let now = now_ms();
-    let last = LAST.load(Ordering::Relaxed);
-    let changed = host.adapter().is_some_and(crate::video::budget_changed);
-    if (now < last + EVERY_MS && !changed)
-        || LAST
-            .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
-            .is_err()
-    {
+    let Some((_turn, now)) = sweep_due_now(host) else {
         return;
-    }
+    };
     let memory = host.adapter().and_then(crate::video::video_memory);
     let status = ravana_sys::memory::status().ok();
     let short = read_figures(memory, status);
