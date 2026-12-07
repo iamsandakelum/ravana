@@ -142,7 +142,7 @@ pub fn pooled() -> (usize, u64) {
 /// The lists of the pool to let go at the end of a window in which it held
 /// `low` lists at its fewest and holds `now`: those no submission took the
 /// whole window, the oldest, as many as it never went below, keeping
-/// [`TRIM_FLOOR`].
+/// `TRIM_FLOOR`.
 pub const fn surplus(low: usize, now: usize) -> usize {
     let spare = if low < now { low } else { now };
     spare.saturating_sub(TRIM_FLOOR)
