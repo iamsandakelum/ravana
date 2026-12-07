@@ -218,16 +218,51 @@ impl Attempt<'_> {
     /// that is not such a constant is the only one tested.
     pub(super) fn legacy(&mut self, a: dxil::Value, b: dxil::Value) -> dxil::Value {
         let product = self.binary(Binary::FMul, a, b);
+        match self.legacy_zero(a, b) {
+            Some(none) => {
+                let zero = self.float_constant(0);
+                self.select(none, zero, product)
+            }
+            None => product,
+        }
+    }
+
+    /// The console's legacy multiply-add of `a`, `b` and `c`, rounded
+    /// once: the legacy product of `a` and `b`, +0 where either is 0,
+    /// whatever the other, added to `c`. Both factors are taken as +0
+    /// where the legacy product is +0, so the host's multiply-add adds
+    /// exactly +0 to `c` there; elsewhere they go in as they are, as far as
+    /// the host facts allow as [`Self::legacy`] says.
+    pub(super) fn legacy_mad(
+        &mut self,
+        a: dxil::Value,
+        b: dxil::Value,
+        c: dxil::Value,
+    ) -> dxil::Value {
+        match self.legacy_zero(a, b) {
+            Some(none) => {
+                let zero = self.float_constant(0);
+                let [first, second] = [a, b].map(|x| self.select(none, zero, x));
+                self.mad(first, second, c)
+            }
+            None => self.mad(a, b, c),
+        }
+    }
+
+    /// Where the legacy product of `a` and `b` is +0 and the host's product
+    /// may not be: a test that holds where a factor is 0, made as
+    /// [`Self::legacy`] says; none where the host facts let the plain
+    /// product stand for it.
+    fn legacy_zero(&mut self, a: dxil::Value, b: dxil::Value) -> Option<dxil::Value> {
         let zero = self.float_constant(0);
         let forms = self.host.float_forms;
         if forms & LEGACY == 0 {
             let first = self.compare(Predicate::Oeq, a, zero);
             let second = self.compare(Predicate::Oeq, b, zero);
-            let either = self.binary(Binary::Or, first, second);
-            return self.select(either, zero, product);
+            return Some(self.binary(Binary::Or, first, second));
         }
         if self.same_float(a, b) {
-            return product;
+            return None;
         }
         let module = &self.out.module;
         let [bounded_a, bounded_b] = [a, b].map(|x| module.magnitude(x, BOUND_DEPTH).is_some());
@@ -245,7 +280,7 @@ impl Attempt<'_> {
                 self.least_magnitude(a, b)
             }
         } else if bounded_a && bounded_b || number_a || number_b {
-            return product;
+            return None;
         } else if bounded_a {
             a
         } else if bounded_b {
@@ -253,8 +288,7 @@ impl Attempt<'_> {
         } else {
             self.least_magnitude(a, b)
         };
-        let none = self.compare(Predicate::Oeq, tested, zero);
-        self.select(none, zero, product)
+        Some(self.compare(Predicate::Oeq, tested, zero))
     }
 
     /// The smaller of the magnitudes of the floats `a` and `b`, a NaN

@@ -24,7 +24,7 @@ use windows::Win32::Graphics::Direct3D12::{
 };
 use windows::core::Interface;
 
-use crate::descriptor::pc::PcHeap;
+use crate::descriptor::pc::{Held, PcHeap};
 use crate::error::{GraphicsError, check};
 use crate::host::Host;
 use crate::memory;
@@ -306,12 +306,68 @@ impl Taken {
     /// will read now, keeping the rest.
     fn trim(&mut self) {
         if self.used < self.count {
-            self.heap.give_back_taken(
-                self.first + self.used,
-                (0, self.count - self.used),
-                self.sent,
+            let rest = self.count - self.used;
+            self.heap.give_back_runs(
+                &[(self.first + self.used, rest)],
+                if self.sent { rest } else { 0 },
             );
             self.count = self.used;
+        }
+    }
+}
+
+/// One heap's part of [`SlotReturns`]: the heap, its runs, each its first
+/// slot and count, and how many of their slots went to the card.
+#[derive(Debug)]
+struct HeapReturns {
+    /// The heap.
+    heap: Arc<PcHeap>,
+    /// The runs.
+    runs: Vec<(u32, u32)>,
+    /// The slots of them sent to the card.
+    flew: u32,
+}
+
+/// Scratch slots lists hand back together once the card has run them, by
+/// heap, given back in one step under one lock of each heap's ring rather
+/// than run by run.
+#[derive(Debug, Default)]
+pub struct SlotReturns {
+    /// Each heap's runs.
+    heaps: Vec<HeapReturns>,
+}
+
+impl SlotReturns {
+    /// Adds the slots of `taken`.
+    fn add(&mut self, taken: Taken) {
+        let flew = if taken.sent { taken.count } else { 0 };
+        let run = (taken.first, taken.count);
+        match self
+            .heaps
+            .iter_mut()
+            .find(|returns| Arc::ptr_eq(&returns.heap, &taken.heap))
+        {
+            Some(returns) => {
+                returns.runs.push(run);
+                returns.flew += flew;
+            }
+            None => self.heaps.push(HeapReturns {
+                heap: taken.heap,
+                runs: vec![run],
+                flew,
+            }),
+        }
+    }
+
+    /// The runs held, of every heap.
+    pub fn runs(&self) -> usize {
+        self.heaps.iter().map(|returns| returns.runs.len()).sum()
+    }
+
+    /// Gives every run back to its heap, one step a heap.
+    pub fn give_back(self) {
+        for returns in self.heaps {
+            returns.heap.give_back_runs(&returns.runs, returns.flew);
         }
     }
 }
@@ -363,6 +419,9 @@ pub struct HostList {
     /// Scratch descriptor slots its commands read, taken in blocks it
     /// carves its tables from, given back once it has run.
     slots: Vec<Taken>,
+    /// What the views made in its scratch slots keep alive, kept until it
+    /// is reset, after its slots have gone back.
+    shown: Vec<Held>,
     /// What its indirect executions' clamps keep: budget and scratch
     /// (spec 06 2.6).
     pub indirect: crate::draw::clamp::ListIndirect,
@@ -697,6 +756,7 @@ impl HostList {
             states: Vec::new(),
             state_places: Places::default(),
             slots: Vec::new(),
+            shown: Vec::new(),
             indirect: crate::draw::clamp::ListIndirect::default(),
             scratch: crate::draw::scratch::Scratch::default(),
             tables: crate::draw::tables::FreshTables::default(),
@@ -1368,6 +1428,21 @@ impl HostList {
         self.slots.iter().map(|taken| taken.count).sum()
     }
 
+    /// Keeps `shown`, what a view made in one of its scratch slots keeps
+    /// alive, until it is reset: its slots go back once the card has run
+    /// it, with nothing to let go of slot by slot.
+    pub fn keep_shown(&mut self, shown: Option<Held>) {
+        if let Some(shown) = shown {
+            self.shown.push(shown);
+        }
+    }
+
+    /// How many things the views made in its scratch slots keep alive
+    /// that it keeps.
+    pub fn shown_kept(&self) -> usize {
+        self.shown.len()
+    }
+
     /// The scratch slot of a one-view table this list made showing `view`,
     /// to bind again, as the spec keeps one slot per address a list binds.
     pub fn one_view(&self, view: &OneView) -> Option<u32> {
@@ -1842,22 +1917,27 @@ impl HostList {
         super::pending::prepare(&[self])
     }
 
-    /// Gives back every scratch slot the list took.
+    /// Gives back every scratch slot the list took, in one step a heap.
     fn give_back_slots(&mut self) {
+        let mut returns = SlotReturns::default();
+        self.hand_back_slots(&mut returns);
+        returns.give_back();
+    }
+
+    /// Hands every scratch slot the list took to `returns`, which gives
+    /// them back with the slots of other lists in one step a heap.
+    pub fn hand_back_slots(&mut self, returns: &mut SlotReturns) {
         for taken in self.slots.drain(..) {
-            taken
-                .heap
-                .give_back_taken(taken.first, (taken.used, taken.count), taken.sent);
+            returns.add(taken);
         }
     }
 
-    /// Lets go, once the card has run it, of what it holds only while it
-    /// may run, spec 05 3.25.3: its scratch slots given back, and the
-    /// tables and one-view tables made in them forgotten, as nothing is
-    /// recorded into it before its reset; the rest waits for the reset.
+    /// Lets go, once the card has run it, of its scratch slots alone, spec
+    /// 05 3.25.3, given back in one step a heap: the tables and one-view
+    /// tables made in them are forgotten, and what their views keep alive
+    /// let go of, at its reset, off the thread that gives slots back, as
+    /// nothing is recorded into it before then.
     pub fn let_slots_go(&mut self) {
-        self.tables.reset();
-        self.one_views.clear();
         self.give_back_slots();
     }
 
@@ -2066,6 +2146,7 @@ impl HostList {
         self.handed.clear();
         self.give_back_pooled();
         self.give_back_slots();
+        self.shown.clear();
         self.worked = false;
         self.upscale = None;
         self.hudless = None;

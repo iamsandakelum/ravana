@@ -1,6 +1,7 @@
 //! Buffers cut from kept heaps: a table's pieces split, rest and join, the
 //! fullest heap first, one empty heap kept, a refused memory staying
-//! refused; and on the card, placed buffers that carry bytes, share a heap
+//! refused, a named table's pieces waiting to be cleared and the keeper's
+//! rule for a heap ahead; and on the card, placed buffers that carry bytes, share a heap
 //! across submissions, come back once destroyed, rest behind submissions
 //! given a value and not yet signalled, and heaps made resident once for
 //! many buffers.
@@ -12,18 +13,77 @@ use windows::Win32::Graphics::Direct3D12::{
 };
 use windows::core::Interface;
 
-use super::{Cut, HEAP, MOST, Place, STEP, Table, piece_len};
+use super::{Cut, HEAP, MOST, Place, RESERVE, STEP, Table, piece_len};
 use crate::host::Host;
 use crate::memory::factory::{self, Buffer, Kind};
 use crate::residency::{self, Maker};
 
 /// A table of stand-in heaps numbered from 1.
 fn table(heaps: u32) -> Table<u32> {
-    let mut table = Table::new();
+    let mut table = Table::new(false);
     for heap in 1..=heaps {
         table.add(heap);
     }
     table
+}
+
+/// A named buffers' table of stand-in heaps numbered from 1, its pieces
+/// cleared before they are cut again.
+fn named_table(heaps: u32) -> Table<u32> {
+    let mut table = Table::new(true);
+    for heap in 1..=heaps {
+        table.add(heap);
+    }
+    table
+}
+
+/// In a named buffers' table, a piece the card is done with waits to be
+/// cleared, counted, instead of joining the free ranges; taken out to be
+/// cleared with its heap, it is still counted, and only once given back
+/// cleared is it free and cut again, from its heap's start.
+#[test]
+fn named_pieces_wait_to_be_cleared() {
+    let mut table = named_table(1);
+    let (cut, _) = table.cut(Place::Card, HEAP).unwrap();
+    table.give(cut, 3);
+    assert_eq!(table.rest(2), Vec::<u32>::new());
+    assert_eq!(table.figures().uncleared, 0);
+    assert_eq!(table.rest(3), Vec::<u32>::new());
+    assert_eq!((table.figures().uncleared, table.figures().free), (HEAP, 0));
+    assert_eq!(table.cut(Place::Card, STEP), None);
+    let (waiting, gone) = table.take_uncleared(3);
+    assert_eq!(gone, Vec::<u32>::new());
+    assert_eq!(waiting, vec![(cut, 1)]);
+    assert_eq!(table.figures().uncleared, HEAP);
+    table.cleared(&[cut]);
+    assert_eq!((table.figures().uncleared, table.figures().free), (0, HEAP));
+    let (again, heap) = table.cut(Place::Card, STEP).unwrap();
+    assert_eq!((again.start(), heap), (0, 1));
+}
+
+/// The keeper makes a table a heap ahead only while the table is in use,
+/// holding a heap or wanted by a taker that found no room, takes heaps, is
+/// past the wait after a refused heap, and has less than the reserve free.
+#[test]
+fn the_keeper_makes_heaps_for_tables_short_of_room() {
+    let mut table: Table<u32> = Table::new(true);
+    assert!(!table.short_of_room(0));
+    table.wanted = true;
+    assert!(table.short_of_room(0));
+    table.add(1);
+    table.wanted = false;
+    assert!(!table.short_of_room(0));
+    let (cut, _) = table.cut(Place::Upload, HEAP - RESERVE + STEP).unwrap();
+    assert!(table.short_of_room(0));
+    table.retry_at = 10;
+    assert!(!table.short_of_room(9));
+    assert!(table.short_of_room(10));
+    table.put_back(cut);
+    assert!(!table.short_of_room(10));
+    let (_, _) = table.cut(Place::Upload, HEAP).unwrap();
+    assert!(table.short_of_room(10));
+    table.refused = true;
+    assert!(!table.short_of_room(10));
 }
 
 /// A buffer's bytes take whole 64 KiB in a heap, one step at least, and a

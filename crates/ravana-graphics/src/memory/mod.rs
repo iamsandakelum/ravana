@@ -22,6 +22,7 @@ pub mod feed;
 pub mod fetch;
 pub mod finals;
 pub mod heaps;
+pub mod keeper;
 pub mod late;
 pub mod ledger;
 pub mod mapped;

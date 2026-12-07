@@ -2,15 +2,21 @@
 //! some lanes of a console wave to and not others. A branch's region is
 //! every block reached from it that does not post-dominate it; bounded, as
 //! in the last resort's second climb, only those reached without passing
-//! one that does. A block in no region is run by every lane of the console
-//! wave that runs the program. Branches on SCCs alone have no region, nor
-//! do branches the whole console wave takes together, unless two console
-//! waves of one group may take them differently; a branch each host wave
-//! takes for its own lanes has one. The driver asks which branches enclose
-//! the blocks a lowering needed every lane in, and which close or leave a
-//! loop.
+//! one that does. Inside a loop it also holds the loop's blocks reached
+//! from it within a round that do not post-dominate it there, a round
+//! ending where a lane goes back to the loop's header or leaves the loop:
+//! a block holding a loop's only way out post-dominates every branch of the
+//! loop, yet a lane may pass round after round without it. A block in no
+//! region is run by every lane of the console wave that runs the program.
+//! Branches on SCCs alone have no region, nor do branches the whole console
+//! wave takes together, unless two console waves of one group may take
+//! them differently; a branch each host wave takes for its own lanes has
+//! one. The driver asks which branches enclose the blocks a lowering
+//! needed every lane in, and which close or leave a loop; the lane form,
+//! which per-lane branches of a loop a branch taken together closes or
+//! leaves keeps with their wave.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use super::bdd::{Atom, Node};
 use super::form::{LaneExit, LaneForm};
@@ -73,8 +79,9 @@ impl Regions {
     }
 
     /// The regions of the branches of `program`, whose lane form is
-    /// `lanes`, that `counted` says have one, a branch that closes a loop
-    /// lying in its own region where `pairs`, each ending at its branch's
+    /// `lanes`, that `counted` says have one, each with the round regions
+    /// of the loops it lies in, a branch that closes a loop lying in its
+    /// own region where `pairs`, each ending at its branch's
     /// post-dominators where `bounded`; none where a block leaves by an
     /// address in registers.
     fn counting(
@@ -92,6 +99,7 @@ impl Regions {
         }
         let (order, place) = reverse_postorder(program);
         let after = post_dominators(&lanes.exits, &order);
+        let rounds = Round::all(&lanes.exits, &order, &place);
         let mut regions = Vec::new();
         for &block in &order {
             if !counted(block) {
@@ -108,6 +116,9 @@ impl Regions {
                     .filter(|&reached| !contains(&after[block], reached))
                     .collect()
             };
+            for round in rounds.iter().filter(|round| round.holds(block)) {
+                region.extend(round.region(&lanes.exits, block, bounded));
+            }
             if pairs && closes {
                 region.insert(block);
             }
@@ -191,6 +202,77 @@ pub fn loop_branches(program: &Program, lanes: &LaneForm) -> Vec<usize> {
         }
     }
     found.into_iter().collect()
+}
+
+/// The per-lane branches of `program`, whose lane form is `lanes`, that
+/// must be taken with their wave, those the whole console wave takes first
+/// and those each host wave takes second: in a loop that a branch taken by
+/// a whole wave closes or leaves, a lane out of `EXEC` stays until its wave
+/// leaves, and at a per-lane branch of the loop its own condition may lead
+/// it round the loop past that branch's block every round, so that it
+/// never leaves with its wave and the loop's limit cuts it off; every
+/// per-lane branch of such a loop whose round region holds that block is
+/// taken as its branch is, by the whole console wave or by each host wave.
+/// Nothing where no branch is taken by a whole wave or a block leaves by
+/// an address in registers.
+///
+/// # Errors
+///
+/// Returns the block of a branch that must be taken with its wave whose
+/// meaning for the whole console wave is not known.
+pub fn kept_with_their_wave(
+    program: &Program,
+    lanes: &LaneForm,
+) -> Result<(BTreeSet<usize>, BTreeSet<usize>), usize> {
+    let mut wide = BTreeSet::new();
+    let mut host = BTreeSet::new();
+    if (lanes.wide.is_empty() && lanes.host.is_empty())
+        || lanes
+            .exits
+            .iter()
+            .any(|exit| matches!(exit, LaneExit::Indirect))
+    {
+        return Ok((wide, host));
+    }
+    let (order, place) = reverse_postorder(program);
+    for round in Round::all(&lanes.exits, &order, &place) {
+        let deciding: Vec<usize> = order
+            .iter()
+            .copied()
+            .filter(|&block| {
+                round.holds(block)
+                    && (lanes.wide.contains(&block) || lanes.host.contains(&block))
+                    && round.left_by(&lanes.exits[block])
+            })
+            .collect();
+        if deciding.is_empty() {
+            continue;
+        }
+        for &block in &order {
+            if !round.holds(block)
+                || lanes.host.contains(&block)
+                || per_lane(lanes, block, false).is_none()
+            {
+                continue;
+            }
+            let region = round.region(&lanes.exits, block, false);
+            for &decider in deciding
+                .iter()
+                .filter(|&&decider| region.contains(&decider))
+            {
+                if !lanes.decisions.contains_key(&block) {
+                    return Err(block);
+                }
+                if lanes.wide.contains(&decider) {
+                    wide.insert(block);
+                } else {
+                    host.insert(block);
+                }
+            }
+        }
+    }
+    host.retain(|block| !wide.contains(block));
+    Ok((wide, host))
 }
 
 /// The condition of `block`'s branch when each lane takes it its own way:
@@ -298,23 +380,12 @@ fn contains(set: &[u64], block: usize) -> bool {
 fn post_dominators(exits: &[LaneExit], order: &[usize]) -> Vec<Vec<u64>> {
     let count = exits.len();
     let words = count.div_ceil(64);
-    let mut every = vec![u64::MAX; words];
-    if let Some(last) = every.last_mut()
-        && !count.is_multiple_of(64)
-    {
-        *last = (1 << (count % 64)) - 1;
-    }
-    let only = |block: usize| {
-        let mut set = vec![0; words];
-        set[block / 64] |= 1 << (block % 64);
-        set
-    };
     let mut sets: Vec<Vec<u64>> = (0..count)
         .map(|block| {
             if successors(&exits[block]).is_empty() {
-                only(block)
+                only(block, words)
             } else {
-                every.clone()
+                all_of(count)
             }
         })
         .collect();
@@ -325,7 +396,7 @@ fn post_dominators(exits: &[LaneExit], order: &[usize]) -> Vec<Vec<u64>> {
             if next.is_empty() {
                 continue;
             }
-            let mut set = every.clone();
+            let mut set = all_of(count);
             for to in next {
                 if let Some(theirs) = sets.get(to) {
                     for (word, their) in set.iter_mut().zip(theirs) {
@@ -342,6 +413,151 @@ fn post_dominators(exits: &[LaneExit], order: &[usize]) -> Vec<Vec<u64>> {
         if !changed {
             return sets;
         }
+    }
+}
+
+/// Every one of `count` blocks, a bit a block.
+fn all_of(count: usize) -> Vec<u64> {
+    let mut set = vec![u64::MAX; count.div_ceil(64)];
+    if let Some(last) = set.last_mut()
+        && !count.is_multiple_of(64)
+    {
+        *last = (1 << (count % 64)) - 1;
+    }
+    set
+}
+
+/// `block` alone, in a set of `words` words, a bit a block.
+fn only(block: usize, words: usize) -> Vec<u64> {
+    let mut set = vec![0; words];
+    set[block / 64] |= 1 << (block % 64);
+    set
+}
+
+/// A loop's round: the blocks of the natural loops one header heads, and
+/// what post-dominates each of them within a round, which ends where a
+/// lane goes back to the header or leaves the loop.
+struct Round {
+    /// The loop's header.
+    header: usize,
+    /// Whether each block lies in the loop, a bit a block.
+    body: Vec<u64>,
+    /// Each block's post-dominators within a round, a bit a block; empty
+    /// for a block outside the loop.
+    after: Vec<Vec<u64>>,
+}
+
+impl Round {
+    /// The rounds of the loops along `exits`, the reached blocks `order`ed
+    /// in reverse postorder and `place`d there: one for each block an edge
+    /// goes back to, the natural loops of its edges joined.
+    fn all(exits: &[LaneExit], order: &[usize], place: &[usize]) -> Vec<Self> {
+        let predecessors = predecessors(exits);
+        let mut bodies: BTreeMap<usize, BTreeSet<usize>> = BTreeMap::new();
+        for &latch in order {
+            for header in successors(&exits[latch]) {
+                if place.get(header).is_some_and(|&at| at <= place[latch]) {
+                    bodies.entry(header).or_default().extend(natural_loop(
+                        &predecessors,
+                        header,
+                        latch,
+                    ));
+                }
+            }
+        }
+        bodies
+            .into_iter()
+            .map(|(header, body)| Self::of(exits, order, header, &body))
+            .collect()
+    }
+
+    /// The round of the loop headed by `header` whose blocks are `body`,
+    /// the reached blocks `order`ed in reverse postorder: a block with an
+    /// edge back to the header or out of the loop, or with none,
+    /// post-dominates only itself; another, itself and what all its
+    /// successors do; iterated until nothing changes.
+    fn of(exits: &[LaneExit], order: &[usize], header: usize, body: &BTreeSet<usize>) -> Self {
+        let count = exits.len();
+        let words = count.div_ceil(64);
+        let mut inside = vec![0; words];
+        for &block in body {
+            inside[block / 64] |= 1 << (block % 64);
+        }
+        let ends = |block: usize| {
+            let next = successors(&exits[block]);
+            next.is_empty()
+                || next
+                    .into_iter()
+                    .any(|to| to == header || !contains(&inside, to))
+        };
+        let mut after = vec![Vec::new(); count];
+        for &block in body {
+            after[block] = if ends(block) {
+                only(block, words)
+            } else {
+                all_of(count)
+            };
+        }
+        loop {
+            let mut changed = false;
+            for &block in order.iter().rev() {
+                if !contains(&inside, block) || ends(block) {
+                    continue;
+                }
+                let mut set = all_of(count);
+                for to in successors(&exits[block]) {
+                    for (word, theirs) in set.iter_mut().zip(&after[to]) {
+                        *word &= theirs;
+                    }
+                }
+                set[block / 64] |= 1 << (block % 64);
+                if set != after[block] {
+                    after[block] = set;
+                    changed = true;
+                }
+            }
+            if !changed {
+                return Self {
+                    header,
+                    body: inside,
+                    after,
+                };
+            }
+        }
+    }
+
+    /// Whether `block` lies in the loop.
+    fn holds(&self, block: usize) -> bool {
+        contains(&self.body, block)
+    }
+
+    /// Whether a lane leaving a block of the loop by `exit` may go back to
+    /// the header or out of the loop.
+    fn left_by(&self, exit: &LaneExit) -> bool {
+        successors(exit)
+            .into_iter()
+            .any(|to| to == self.header || !self.holds(to))
+    }
+
+    /// The blocks of the loop a lane leaving `block`, one of them, may
+    /// reach within the round that do not post-dominate it there; where
+    /// `bounded`, only those reached without passing one that does.
+    fn region(&self, exits: &[LaneExit], block: usize, bounded: bool) -> BTreeSet<usize> {
+        let after = &self.after[block];
+        let mut seen = BTreeSet::new();
+        let mut pending = successors(&exits[block]);
+        while let Some(at) = pending.pop() {
+            if at == self.header
+                || !self.holds(at)
+                || (bounded && contains(after, at))
+                || !seen.insert(at)
+            {
+                continue;
+            }
+            pending.extend(successors(&exits[at]));
+        }
+        seen.retain(|&at| !contains(after, at));
+        seen
     }
 }
 

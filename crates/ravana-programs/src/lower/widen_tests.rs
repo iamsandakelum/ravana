@@ -9,14 +9,17 @@
 //! their halves meeting on their own; two console waves of a group going
 //! round a loop exchanging LDS their own number of times, lowered with its
 //! back edge taken by each whole console wave and their halves meeting on
-//! their own; and a loop each lane leaves on its own, before a first-lane
-//! read, translated with its branch taken by each host wave.
+//! their own; a loop each lane leaves on its own, before a first-lane
+//! read, translated with its branch taken by each host wave; and a loop
+//! whose only way out lies in a block some lanes pass by each round,
+//! widened as built, its head's branch taken with the wave, so the lanes
+//! that leave early store what the console gives.
 
 use std::collections::BTreeSet;
 
 use super::card::{gpus_of_wave, ran};
 use super::halves_tests::{
-    EXEC_LOW, LANE, RESULTS, THREADS, VALUE, WAVE, first_of, host, program, words,
+    EXEC_LOW, LANE, MINUS_ONE, RESULTS, THREADS, VALUE, WAVE, first_of, host, program, words,
 };
 use super::options::{LowerModes, LowerSwitches};
 use super::sections_tests::reduction;
@@ -1170,6 +1173,184 @@ fn walks_skips_kept_as_marks_inert() {
                     0
                 };
                 assert_eq!(got, [expected, 0, 0, 0], "thread {thread}, below {below}");
+            }
+        }
+    }
+}
+
+/// The VGPR holding the items a lane has left in its word.
+const ITEMS: u32 = 16;
+
+/// The VGPR counting the words a lane has moved on.
+const WORDS_MOVED: u32 = 17;
+
+/// The VGPR counting the items a lane has worked.
+const WORKED: u32 = 19;
+
+/// The VGPR adding up the first lane's value each round a lane walks.
+const SEEN: u32 = 20;
+
+/// The SGPR pair holding the lanes still walking the loop.
+const WALKING: u32 = 42;
+
+/// The SGPR pair keeping `EXEC` at the head of each round.
+const ROUND: u32 = 44;
+
+/// The SGPR pair keeping the lanes that move on, before those done leave.
+const MOVING: u32 = 46;
+
+/// The SGPR the first lane's value is read into each round.
+const FIRST_SEEN: u32 = 48;
+
+/// The words of a program walking a loop as the console's compiler
+/// flattens two nested ones, as the vectorized decal resolve does: `EXEC`
+/// is kept before the loop and the lanes still walking in [`WALKING`];
+/// each round the head keeps `EXEC`, every lane walking adds the first
+/// lane's value, and the lanes with no item left go to the block that
+/// moves them on, the others to the worker; the mover counts a word,
+/// drops the lanes past their second word, leaves the loop once no lane of
+/// the console wave walks and else goes on to the worker; the worker works
+/// one item and goes back to the head. A lane's items are its console lane
+/// modulo 4, so its lanes leave in four different rounds. After the loop
+/// `EXEC` is given back and every lane stores its items worked, its words
+/// moved, what it added up and 1.
+fn walking_rounds() -> Vec<u32> {
+    vec![
+        vop2("v_and_b32", ITEMS, int(3), LANE),
+        vop1("v_mov_b32", WORDS_MOVED, int(0)),
+        vop1("v_mov_b32", WORKED, int(0)),
+        vop1("v_mov_b32", SEEN, int(0)),
+        sop1("s_mov_b64", LOOP_SAVED, EXEC_LOW),
+        sop1("s_mov_b64", WALKING, EXEC_LOW),
+        sopp("s_branch", 1),
+        sop2("s_and_b64", EXEC_LOW, ROUND, WALKING),
+        sop1("s_mov_b64", ROUND, EXEC_LOW),
+        vop1("v_readfirstlane_b32", FIRST_SEEN, vgpr(VALUE)),
+        vop2("v_add_nc_u32", SEEN, FIRST_SEEN, SEEN),
+        vopc("v_cmpx_eq_u32", int(0), ITEMS),
+        sopp("s_cbranch_execz", 1),
+        sopp("s_branch", 6),
+        sop2("s_andn2_b64", EXEC_LOW, ROUND, EXEC_LOW),
+        sop2("s_and_b64", EXEC_LOW, EXEC_LOW, WALKING),
+        sopp("s_cbranch_execz", -10),
+        vop2("v_add_nc_u32", ITEMS, MINUS_ONE, ITEMS),
+        vop2("v_add_nc_u32", WORKED, int(1), WORKED),
+        sopp("s_branch", -13),
+        vop2("v_add_nc_u32", WORDS_MOVED, int(1), WORDS_MOVED),
+        sop1("s_mov_b64", MOVING, EXEC_LOW),
+        vopc("v_cmpx_lt_u32", int(1), WORDS_MOVED),
+        sop2("s_andn2_b64", WALKING, WALKING, EXEC_LOW),
+        sopp("s_cbranch_scc0", 2),
+        sop2("s_and_b64", EXEC_LOW, MOVING, WALKING),
+        sopp("s_branch", -13),
+        sop1("s_mov_b64", EXEC_LOW, LOOP_SAVED),
+        vop1("v_mov_b32", RESULTS, vgpr(WORKED)),
+        vop1("v_mov_b32", RESULTS + 1, vgpr(WORDS_MOVED)),
+        vop1("v_mov_b32", RESULTS + 2, vgpr(SEEN)),
+        vop1("v_mov_b32", RESULTS + 3, int(1)),
+    ]
+}
+
+/// What each thread of a group of `threads` stores as [`walking_rounds`]
+/// runs, as the console's lockstep gives it for each console wave: every
+/// lane walks with its wave until the wave's last lane leaves, its own
+/// rounds counted while it is in `EXEC`.
+fn walked(threads: u32) -> Vec<[u32; 4]> {
+    let mut stored = Vec::new();
+    for first in (0..threads).step_by(WAVE as usize) {
+        let lanes = WAVE as usize;
+        let mut items: Vec<u32> = (0..WAVE).map(|lane| lane % 4).collect();
+        let mut moved = vec![0_u32; lanes];
+        let mut worked = vec![0_u32; lanes];
+        let mut seen = vec![0_u32; lanes];
+        let mut walking = vec![true; lanes];
+        while let Some(lowest) = walking.iter().position(|&walks| walks) {
+            let round: Vec<usize> = (0..lanes).filter(|&lane| walking[lane]).collect();
+            let read = 3 * (first + u32::try_from(lowest).unwrap()) + 1;
+            for &lane in &round {
+                seen[lane] = seen[lane].wrapping_add(read);
+                if items[lane] == 0 {
+                    moved[lane] += 1;
+                    walking[lane] = moved[lane] < 2;
+                } else {
+                    items[lane] -= 1;
+                    worked[lane] += 1;
+                }
+            }
+        }
+        stored.extend((0..lanes).map(|lane| [worked[lane], moved[lane], seen[lane], 1]));
+    }
+    stored
+}
+
+/// A loop whose only way out lies in a block the lanes with items left
+/// pass by each round, before which the halves exchange a first lane every
+/// round, widened as the ladder widens a program as built, in a group of
+/// one console wave and of two whose halves meet on their own: the branch
+/// around the first-lane read is the way out, taken by the whole console
+/// wave, and with it the head's branch, round which a lane done walking
+/// would otherwise go every round, out of `EXEC`, until the loop's limit
+/// cut it off and it stored nothing. Every lane stores what the console
+/// gives, the lanes that leave early too.
+#[test]
+fn lanes_that_leave_a_loop_early_go_with_their_wave() {
+    for (threads, pairs) in [(WAVE, false), (THREADS, true)] {
+        let native = program(&words(&walking_rounds()), threads, 0);
+        let built = prepare(&native).unwrap().program;
+        let head = built
+            .blocks
+            .iter()
+            .position(|block| {
+                block
+                    .ops
+                    .iter()
+                    .any(|op| op.machine.name() == "v_cmpx_eq_u32")
+            })
+            .unwrap();
+        let modes = LowerModes {
+            pairs,
+            ..LowerModes::default()
+        };
+        let variant = Variant {
+            pairs,
+            ..Variant::default()
+        };
+        let mut wide = BTreeSet::new();
+        let output = loop {
+            let prepared = prepare_form(&native, built.clone(), &wide, &BTreeSet::new()).unwrap();
+            let lowered = lower(&LowerInput {
+                program: 0,
+                native: &native,
+                prepared: &prepared,
+                signatures: &ConsoleSignatures::default(),
+                host: host(),
+                switches: LowerSwitches::default(),
+                modes,
+            });
+            if lowered.needs.is_empty() {
+                assert!(prepared.lanes.wide.contains(&head), "{threads} threads");
+                break lowered.outcome.unwrap();
+            }
+            let around = Regions::of(&prepared.program, &prepared.lanes, variant)
+                .unwrap()
+                .around(&lowered.needs, &prepared.lanes);
+            assert!(
+                around.iter().any(|block| !wide.contains(block)),
+                "{threads} threads"
+            );
+            wide.extend(around);
+        };
+        assert_eq!(output.finished.wave_size, Some(32));
+        assert_eq!(
+            signed(&output.finished.container),
+            output.finished.container
+        );
+        let expected = walked(threads);
+        for mut gpu in gpus_of_wave(32) {
+            let dwords = ran(&mut gpu, &output, &[0; 8], &vec![0; 4 * threads as usize]);
+            for (thread, got) in (0..threads).zip(dwords.chunks(4)) {
+                let want = expected[thread as usize];
+                assert_eq!(got, want, "thread {thread} of {threads}");
             }
         }
     }

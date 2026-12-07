@@ -5,14 +5,14 @@
 //! rows keep every quad in one row, or its two-lane rows keep each quad in
 //! two. The step follows the value through sums and differences, products
 //! and quotients with a value alike in every lane, shifts, multiply-adds,
-//! conversions of 32-bit integers to floats, the legacy product, which of
-//! finite factors is the plain product, and choices by a condition alike in
-//! every lane; such a value changes by the same step in every quad, so a
-//! sample's gradient needs no lane read. Alike in every lane are constants,
-//! the group's id, first-lane reads, constant buffer rows, image sizes and
-//! functions of their arguments only, of values alike in every lane.
-//! Anything else, a load, a phi, a product of two values that change or a
-//! value of another width, has no step worked out.
+//! conversions of 32-bit integers to floats, the legacy product and
+//! multiply-add, which of finite factors are the plain ones, and choices by
+//! a condition alike in every lane; such a value changes by the same step in
+//! every quad, so a sample's gradient needs no lane read. Alike in every
+//! lane are constants, the group's id, first-lane reads, constant buffer
+//! rows, image sizes and functions of their arguments only, of values alike
+//! in every lane. Anything else, a load, a phi, a product of two values that
+//! change or a value of another width, has no step worked out.
 
 use crate::dxil::op::Operation;
 use crate::dxil::{self, Binary, Block, Cast, Module, Op, Predicate};
@@ -303,11 +303,14 @@ impl Steps<'_> {
         }
     }
 
-    /// How `a × b + c` of `operands` changes: as the product, then the sum.
+    /// How `a × b + c` of `operands` changes: as the product, then the sum;
+    /// a legacy multiply-add's as that of its factors before the legacy
+    /// test took them as 0.
     fn multiply_add(&mut self, operands: &[dxil::Value]) -> Option<Change> {
         let &[left, right, added] = operands else {
             return None;
         };
+        let [left, right] = legacy_factors(self.module, left, right).unwrap_or([left, right]);
         let factors = [self.change(left)?, self.change(right)?];
         let product = self.scaled(Binary::FMul, [left, right], factors)?;
         let sum = self.change(added)?;
@@ -352,9 +355,8 @@ const INPUTS: [Operation; 4] = [
 
 /// Whether the choice of `if_true` where `condition` holds, else
 /// `if_false`, is a legacy product: the float 0 where a factor of the
-/// product `if_false` is 0, else the product; tested by a factor or the
-/// lesser of their magnitudes compared with 0, or by either of two such
-/// tests of the factors.
+/// product `if_false` is 0, else the product, tested as [`legacy_test`]
+/// takes it.
 fn legacy_product(
     module: &Module,
     condition: dxil::Value,
@@ -364,9 +366,35 @@ fn legacy_product(
     let Some(&Op::Binary(Binary::FMul, left, right)) = module.op_of(if_false) else {
         return false;
     };
-    if module.f32_value(if_true) != Some(0.0) {
-        return false;
-    }
+    module.f32_value(if_true) == Some(0.0) && legacy_test(module, condition, [left, right])
+}
+
+/// The factors of a legacy multiply-add whose operands `left` and `right`
+/// are each the float 0 where one condition holds, else a factor, the
+/// condition testing those factors as a legacy product's does; none for
+/// operands not so made.
+fn legacy_factors(
+    module: &Module,
+    left: dxil::Value,
+    right: dxil::Value,
+) -> Option<[dxil::Value; 2]> {
+    let Some(&Op::Select(condition, zero, first)) = module.op_of(left) else {
+        return None;
+    };
+    let Some(&Op::Select(other, also_zero, second)) = module.op_of(right) else {
+        return None;
+    };
+    let zeros = [zero, also_zero]
+        .into_iter()
+        .all(|value| module.f32_value(value) == Some(0.0));
+    (condition == other && zeros && legacy_test(module, condition, [first, second]))
+        .then_some([first, second])
+}
+
+/// Whether `condition` holds where a factor of `factors` is 0, as a legacy
+/// product tests it: by a factor or the lesser of their magnitudes compared
+/// with 0, or by either of two such tests of the factors.
+fn legacy_test(module: &Module, condition: dxil::Value, [left, right]: [dxil::Value; 2]) -> bool {
     let factor = |tested: dxil::Value| tested == left || tested == right;
     let least = |tested: dxil::Value| {
         least_magnitude(module, tested)
@@ -484,7 +512,8 @@ mod tests {
     /// A screen pass's coordinate, the thread's x plus a half, times an
     /// eighth, through a legacy product, changes by an eighth to the lane
     /// beside and by a quarter to the lane below in rows of 32, and so does
-    /// the same through a multiply-add; one made of a phi has no step.
+    /// the same through a multiply-add and a legacy multiply-add, its
+    /// factors 0 where either is; one made of a phi has no step.
     #[test]
     fn a_screen_coordinate_steps_by_its_scale() {
         let (mut module, block, _, centre) = screen(0);
@@ -496,7 +525,17 @@ mod tests {
         let legacy = module.select(block, test, zero, product);
         let fused = module.operation(Operation::FMad, float, float, &[float; 3]);
         let added = module.call_operation(block, fused, Operation::FMad, &[centre, eighth, zero]);
-        for coordinate in [legacy, added] {
+        let tests =
+            [centre, eighth].map(|factor| module.compare(block, Predicate::Oeq, factor, zero));
+        let either = module.binary(block, Binary::Or, tests[0], tests[1]);
+        let factors = [centre, eighth].map(|factor| module.select(block, either, zero, factor));
+        let legacy_added = module.call_operation(
+            block,
+            fused,
+            Operation::FMad,
+            &[factors[0], factors[1], zero],
+        );
+        for coordinate in [legacy, added, legacy_added] {
             for (step, wanted) in [(1, 0.125), (2, 0.25)] {
                 let change = quad_change(&mut module, block, coordinate, (step, [32, 1, 1]));
                 assert_eq!(float_step(&module, change), Some(wanted), "step {step}");
@@ -511,12 +550,14 @@ mod tests {
     }
 
     /// A choice of 0 or a product by a test of something other than the
-    /// product's factors is no legacy product and has no step, and a choice
-    /// by a condition alike in every lane changes as the arm it chooses.
+    /// product's factors is no legacy product and has no step, nor has a
+    /// multiply-add of factors so chosen; a choice by a condition alike in
+    /// every lane changes as the arm it chooses.
     #[test]
     fn choices_step_only_as_they_choose() {
         let (mut module, block, thread, centre) = screen(0);
         let int = module.int(32);
+        let float = module.float();
         let eighth = module.f32(0.125_f32.to_bits());
         let product = module.binary(block, Binary::FMul, centre, eighth);
         let zero = module.f32(0);
@@ -524,6 +565,18 @@ mod tests {
         let early = module.compare(block, Predicate::ULt, thread, four);
         let cut = module.select(block, early, zero, product);
         assert_eq!(quad_change(&mut module, block, cut, (1, [32, 1, 1])), None);
+        let fused = module.operation(Operation::FMad, float, float, &[float; 3]);
+        let factors = [centre, eighth].map(|factor| module.select(block, early, zero, factor));
+        let added = module.call_operation(
+            block,
+            fused,
+            Operation::FMad,
+            &[factors[0], factors[1], zero],
+        );
+        assert_eq!(
+            quad_change(&mut module, block, added, (1, [32, 1, 1])),
+            None
+        );
         let group = module.operation(Operation::GroupId, int, int, &[int]);
         let axis = module.i32(0);
         let first = module.call_operation(block, group, Operation::GroupId, &[axis]);

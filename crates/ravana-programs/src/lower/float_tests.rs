@@ -16,8 +16,8 @@ use super::card::{
 };
 use super::checks::{
     A, B, C, Case, D, GROUP, INTEGER_MODIFIERS, INTEGER_RESULT, Mods, NEGATIVE_ZERO, NVIDIA, RDNA,
-    Want, among, check_all, check_folded, extreme, floats, half_toward_zero, host, is_nan, medians,
-    narrow, program, turned,
+    Want, among, check_all, check_folded, check_nvidia, extreme, floats, half_toward_zero, host,
+    is_nan, medians, narrow, program, turned,
 };
 use crate::encode::{
     Random, SDWA, int, sdwa, sop1, vgpr, vop1, vop2, vop3, vop3_carry, vop3_three, vopc,
@@ -641,8 +641,9 @@ fn same_value() -> Case {
 }
 
 /// Multiply-adds: the host's rounds once or twice, the others twice, the
-/// legacy ones after a legacy product; with the accumulator, a literal,
-/// source modifiers, the output modifier and clamp.
+/// legacy ones as the host's of the legacy product, +0 where a factor is
+/// 0; with the accumulator, a literal, source modifiers, the output
+/// modifier and clamp.
 #[test]
 fn multiply_adds() {
     let telltale = f32::from_bits(0x3F80_0800);
@@ -704,13 +705,101 @@ fn legacy_adds(lanes: Vec<[u32; 4]>) -> Case {
         lanes,
         move |[a, b, c, d]| {
             [
-                Want::of(legacy(a, b) + c),
-                Want::of(legacy(a, b) + d),
+                legacy_added(a, b, c),
+                legacy_added(a, b, d),
                 Mods::NONE.fused(a, b, constant),
                 Want::of(a * constant + b),
             ]
         },
     )
+}
+
+/// The console's legacy multiply-add of `a`, `b` and `c`: the product +0
+/// where either factor is 0, whatever the other, an infinity and a NaN
+/// included, then `c` added, rounded once.
+fn legacy_fused(a: f32, b: f32, c: f32) -> f32 {
+    if a == 0.0 || b == 0.0 {
+        0.0 + c
+    } else {
+        a.mul_add(b, c)
+    }
+}
+
+/// What the legacy multiply-add of `a`, `b` and `c` may give on a host
+/// whose multiply-add rounds once or twice: [`legacy_fused`], or the
+/// legacy product and the sum rounded each.
+fn legacy_added(a: f32, b: f32, c: f32) -> Want {
+    Mods::NONE.either(legacy_fused(a, b, c), legacy(a, b) + c)
+}
+
+/// The lanes of the legacy multiply-adds held to one rounding: a factor 0
+/// against an infinity, a NaN, a number of either sign and the other 0,
+/// the addend an infinity, a NaN and each zero; the telltale square; then
+/// seeded factors in [1, 2) of either sign, the first addend the product
+/// rounded and negated, the second half that, so that a product rounded
+/// before the sum gives otherwise in every such lane.
+fn rounded_once_lanes() -> Vec<[u32; 4]> {
+    let telltale = f32::from_bits(0x3F80_0800);
+    let edges = [
+        [telltale, telltale, -1.0, -1.0],
+        [0.0, f32::INFINITY, 1.0, -0.0],
+        [f32::INFINITY, 0.0, -0.0, 2.0],
+        [-0.0, f32::NEG_INFINITY, -0.0, -0.0],
+        [0.0, f32::NAN, 2.0, -3.0],
+        [f32::NAN, -0.0, f32::NEG_INFINITY, f32::INFINITY],
+        [-0.0, 5.0, -0.0, -0.0],
+        [5.0, -0.0, -0.0, 1.0],
+        [0.0, 0.0, f32::NAN, -0.0],
+        [f32::INFINITY, 2.0, f32::NEG_INFINITY, 1.0],
+        [1e30, 1e30, f32::NEG_INFINITY, 1.0],
+    ];
+    let mut lanes: Vec<[u32; 4]> = edges.iter().map(|&edge| floats(edge)).collect();
+    let mut random = Random(0x9E37_79B9_7F4A_7C15);
+    while lanes.len() < 2 * GROUP {
+        let [a, b] = [0; 2].map(|_: u32| {
+            let bits = random.next();
+            let sign = u32::from(bits >> 63 == 1) << 31;
+            f32::from_bits(sign | 0x3F80_0000 | (u32::try_from(bits & 0x007F_FFFF).unwrap()))
+        });
+        let [c, d] = [-(a * b), -(a * b) * 0.5];
+        let apart = |added: f32| a.mul_add(b, added).to_bits() != (a * b + added).to_bits();
+        if apart(c) && apart(d) {
+            lanes.push(floats([a, b, c, d]));
+        }
+    }
+    lanes
+}
+
+/// The console's legacy multiply-adds round once, a factor 0 making the
+/// product +0 whatever the other, an infinity or a NaN included, before
+/// the addend is added: `v_fma_legacy_f32` of the first three dwords, of
+/// the second and first and the fourth, and of the first squared and the
+/// third, and `v_fmac_legacy_f32` onto the fourth, held to the bits on an
+/// NVIDIA card, whose multiply-add rounds once, lowered for a host without
+/// float forms and for an NVIDIA host; in lanes where a product rounded
+/// first would give otherwise, and where a 0 meets an infinity or a NaN.
+#[test]
+fn legacy_multiply_adds_round_once() {
+    let body = [
+        vop3_three("v_fma_legacy_f32", STORED, A, B, C).to_vec(),
+        vec![vop2("v_fmac_legacy_f32", STORED + 1, A, LOADED + 1)],
+        vop3_three("v_fma_legacy_f32", STORED + 2, B, A, D).to_vec(),
+        vop3_three("v_fma_legacy_f32", STORED + 3, A, A, C).to_vec(),
+    ]
+    .concat();
+    check_nvidia(&[Case::new(
+        "legacy multiply-adds rounded once",
+        body,
+        rounded_once_lanes(),
+        |[a, b, c, d]| {
+            [
+                Want::of(legacy_fused(a, b, c)),
+                Want::of(legacy_fused(a, b, d)),
+                Want::of(legacy_fused(b, a, d)),
+                Want::of(legacy_fused(a, a, c)),
+            ]
+        },
+    )]);
 }
 
 /// `v_fmamk_f32`, `v_madak_f32` and the long forms with source and output
@@ -783,8 +872,8 @@ fn long_accumulators(lanes: Vec<[u32; 4]>) -> Case {
             [
                 Mods::CLAMP.fused(a, b, d),
                 doubled.plain(a * b + d),
-                Want::of(legacy(-a, b) + d),
-                Want::of(legacy(a.abs(), b.abs()) + c),
+                legacy_added(-a, b, d),
+                legacy_added(a.abs(), b.abs(), c),
             ]
         },
     )
