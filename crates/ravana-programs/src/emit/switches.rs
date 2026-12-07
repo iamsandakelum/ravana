@@ -143,8 +143,10 @@ impl LoopLimit {
 /// a group's first thread sets up stored by it wherever its lane is unless
 /// `RAVANA_LDS_FIRST_THREAD` is `0`; node tests read their nodes where
 /// `RAVANA_BVH_BUILDER` is `1`, as the title's structure builder then runs,
-/// or `RAVANA_NODES_MISS` is `0`, and miss otherwise. The loop limit keeps
-/// its default, as only a diagnostics build reads it.
+/// or `RAVANA_NODES_MISS` is `0`, and miss otherwise; NaNs and infinities
+/// in float colours and image stores made 0 unless `RAVANA_NAN_SCRUB` is
+/// `0`. The loop limit keeps its default, as only a diagnostics build reads
+/// it.
 pub fn lower_switches(read: impl Fn(&str) -> Option<String>) -> LowerSwitches {
     let one = |name: &str| read(name).as_deref() == Some("1");
     let mut optimisation = Optimisation::parse(read("RAVANA_SHADER_OPT").as_deref());
@@ -171,6 +173,7 @@ pub fn lower_switches(read: impl Fn(&str) -> Option<String>) -> LowerSwitches {
         first_thread_setup: read("RAVANA_LDS_FIRST_THREAD").as_deref() != Some("0"),
         start_masks: read("RAVANA_START_MASKS").as_deref() != Some("0"),
         section_joins: read("RAVANA_SECTION_JOINS").as_deref() != Some("0"),
+        nan_scrub: read("RAVANA_NAN_SCRUB").as_deref() != Some("0"),
         node_tests: if one("RAVANA_BVH_BUILDER")
             || read("RAVANA_NODES_MISS").as_deref() == Some("0")
         {

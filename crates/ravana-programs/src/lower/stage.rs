@@ -265,7 +265,8 @@ impl Attempt<'_> {
     /// Lowers colour export `index` of `channels`, each stored in the
     /// element covering its channel of the render target's row, a channel
     /// no element covers dropped; where its channels hold `halves`, 16-bit
-    /// floats, each widened exactly to the float it holds.
+    /// floats, each widened exactly to the float it holds; a float element's
+    /// NaN or infinity stored as 0 where the switches scrub them.
     ///
     /// # Errors
     ///
@@ -291,6 +292,16 @@ impl Attempt<'_> {
                 self.bits_of(wide)
             } else {
                 dword
+            };
+            let float = self
+                .out
+                .outputs
+                .get(id)
+                .is_some_and(|element| element.component == Component::F32);
+            let bits = if float && self.switches.nan_scrub {
+                self.scrubbed(bits)
+            } else {
+                bits
             };
             self.store_output(id, offset, column, bits);
         }

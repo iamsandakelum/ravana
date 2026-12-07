@@ -137,6 +137,11 @@ pub struct LowerSwitches {
     /// where something reads that join, rather than through every join
     /// taking it.
     pub section_joins: bool,
+    /// Whether a pixel program's float colours, and the floats any program
+    /// works out and stores to an image, are 0 where they are a NaN or an
+    /// infinity, so one such value does not spread through the game's
+    /// blurs, exposure and histories. Not what the console does.
+    pub nan_scrub: bool,
     /// A pixel program's quad-mask form, for the draws the console limits
     /// to some pixels of each 2 by 2 quad: the row of the position the
     /// stage before writes, which the program takes its own in where its
@@ -178,6 +183,7 @@ impl Default for LowerSwitches {
             first_thread_setup: true,
             start_masks: true,
             section_joins: true,
+            nan_scrub: true,
             quad_mask: None,
             colour_exports: ColourExports::default(),
             node_tests: NodeTests::Missed,

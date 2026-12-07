@@ -38,6 +38,13 @@ const SIXTEENTH: u32 = 0x3D80_0000;
 /// The bits of 255.0.
 const BYTE_TOP: u32 = 0x437F_0000;
 
+/// The bits of a float but its sign.
+const MAGNITUDE: u32 = 0x7FFF_FFFF;
+
+/// The bits of infinity, the least magnitude of a float that is no
+/// number.
+const INFINITY: u32 = 0x7F80_0000;
+
 /// A float operation the table takes, by what it gives.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Kind {
@@ -644,6 +651,16 @@ impl Attempt<'_> {
         self.out
             .module
             .cast(self.current, Cast::Bitcast, bits, float)
+    }
+
+    /// The float in the dword `bits`, or 0 where it is a NaN or an
+    /// infinity, tested on its bits so the host's compiler keeps the test.
+    pub(super) fn scrubbed(&mut self, bits: dxil::Value) -> dxil::Value {
+        let magnitude = self.masked(bits, MAGNITUDE);
+        let infinity = self.int(INFINITY);
+        let special = self.compare(Predicate::UGe, magnitude, infinity);
+        let zero = self.int(0);
+        self.select(special, zero, bits)
     }
 
     /// The float `x`'s bits, as a dword.

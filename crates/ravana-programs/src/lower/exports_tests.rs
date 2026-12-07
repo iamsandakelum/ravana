@@ -8,15 +8,18 @@
 //! zero and those past the largest half held at it, in a target of one
 //! 32-bit float as they are, and in a target of four 8-bit normalized
 //! channels at the step the console's half rounds to, one below the PC's
-//! own rounding of the 32-bit value.
+//! own rounding of the 32-bit value; and a NaN or an infinity a program
+//! works out lands as 0 in either form where the switches scrub them, as
+//! worked out where they do not.
 
 use ravana_d3d::{Gpu, GraphicsProgram, RenderTarget, TexelFormat};
 
+use super::LowerOutput;
 use super::options::{HostFacts, LowerModes, LowerSwitches};
 use super::pixels::{HEIGHT, WIDTH, covering_with, pixel_signatures, validated_stage};
 use super::{LowerInput, lower_program};
 use crate::dxil::tests::signed;
-use crate::encode::{LITERAL, code, exp, sopp, vgpr, vop1, vop2};
+use crate::encode::{LITERAL, code, exp, int, sopp, vgpr, vop1, vop2};
 use crate::native::{self, ColourExport, ColourExports, ExportPatch, Stage, StageIo};
 use crate::prepare::prepare;
 
@@ -24,9 +27,6 @@ use crate::prepare::prepare;
 /// largest half; 200.55 of 255, whose half rounded toward zero is 200.46 of
 /// 255; 65520, halfway past the largest half; and 1.5, which a half holds.
 const VALUES: [u32; 4] = [0x4788_B800, 0x3F49_5623, 0x477F_F000, 0x3FC0_0000];
-
-/// The dword the export's code starts at, past four moves of a literal.
-const PATCHED: u32 = 8;
 
 /// `SPI_PS_INPUT_ADDR`'s bits of the position's x and y.
 const POSITION_INPUTS: u32 = 3 << 8;
@@ -47,6 +47,15 @@ const CONSOLE_BYTES: [u8; 4] = [255, 200, 255, 255];
 /// The 8-bit channels the PC's own rounding of the 32-bit values gives:
 /// 200.55 of 255 to 201.
 const PC_BYTES: [u8; 4] = [255, 201, 255, 255];
+
+/// The inline constant 1.0.
+const INLINE_ONE: u32 = 242;
+
+/// The bits of infinity, minus infinity and 2.0.
+const WORKED: [u32; 3] = [0x7F80_0000, 0xFF80_0000, 0x4000_0000];
+
+/// 2.0 as a half's bits.
+const TWO_HALF: u16 = 0x4000;
 
 /// The export code of `form`, four dwords: the console's two conversions
 /// toward zero and an export of the halves they pack for 16-bit floats;
@@ -73,14 +82,35 @@ fn form_code(form: ColourExport) -> Vec<u32> {
     }
 }
 
-/// A pixel program putting [`VALUES`] in v1 to v4 and exporting them to
-/// render target 0 in the form `chosen`, its table holding every form and
-/// its code the form of 16-bit floats.
-fn exporting(chosen: ColourExport) -> native::Program {
+/// The words moving [`VALUES`] into v1 to v4.
+fn moved() -> Vec<u32> {
+    (1..)
+        .zip(VALUES)
+        .flat_map(|(register, value)| [vop1("v_mov_b32", register, LITERAL), value])
+        .collect()
+}
+
+/// The words working out into v1 to v4, each by a float product: NaN, 0
+/// times infinity; infinity and minus infinity, 1 times each; and 2.0.
+fn worked_out() -> Vec<u32> {
+    let [infinity, minus, two] = WORKED;
     let mut words = Vec::new();
-    for (register, value) in (1..).zip(VALUES) {
+    for (register, value) in [(1, infinity), (2, infinity), (3, minus), (4, two)] {
         words.extend([vop1("v_mov_b32", register, LITERAL), value]);
     }
+    words.push(vop2("v_mul_f32", 1, int(0), 1));
+    for register in 2..=4 {
+        words.push(vop2("v_mul_f32", register, INLINE_ONE, register));
+    }
+    words
+}
+
+/// A pixel program running `prelude`, which leaves values in v1 to v4, and
+/// exporting them to render target 0 in the form `chosen`, its table
+/// holding every form and its code the form of 16-bit floats, which starts
+/// where the prelude ends.
+fn exporting(prelude: &[u32], chosen: ColourExport) -> native::Program {
+    let mut words = prelude.to_vec();
     words.extend(form_code(ColourExport::Float16));
     words.push(sopp("s_endpgm", 0));
     let mut program = native::Program {
@@ -97,7 +127,7 @@ fn exporting(chosen: ColourExport) -> native::Program {
             shader_control: 0,
             patches: vec![ExportPatch {
                 target: 0,
-                offset: PATCHED,
+                offset: u32::try_from(prelude.len()).unwrap(),
                 variants: ColourExport::ALL
                     .iter()
                     .map(|&form| form_code(form))
@@ -118,7 +148,7 @@ fn exporting(chosen: ColourExport) -> native::Program {
 #[test]
 fn both_forms_validate() {
     for form in [ColourExport::Float16, ColourExport::Full32] {
-        let output = validated_stage(&exporting(form), &pixel_signatures());
+        let output = validated_stage(&exporting(&moved(), form), &pixel_signatures());
         assert_ne!(output.finished.container, [] as [u8; 0]);
     }
 }
@@ -127,11 +157,11 @@ fn both_forms_validate() {
 /// as is a compressed export for which four 32-bit values are chosen.
 #[test]
 fn refuses_halves_of_other_forms() {
-    let mut patchless = exporting(ColourExport::Float16);
+    let mut patchless = exporting(&moved(), ColourExport::Float16);
     if let StageIo::Pixel { patches, .. } = &mut patchless.io {
         patches.clear();
     }
-    for native in [exporting(ColourExport::Unorm16), patchless] {
+    for native in [exporting(&moved(), ColourExport::Unorm16), patchless] {
         let prepared = prepare(&native).unwrap();
         let refusal = lower_program(&LowerInput {
             native: &native,
@@ -159,11 +189,55 @@ fn halves(texels: &[u8]) -> Vec<[u16; 4]> {
         .collect()
 }
 
+/// The floats of each texel of the four-channel 32-bit float target
+/// `texels`, as bits.
+fn floats(texels: &[u8]) -> Vec<[u32; 4]> {
+    texels
+        .as_chunks::<16>()
+        .0
+        .iter()
+        .map(|texel| {
+            std::array::from_fn(|at| {
+                u32::from_le_bytes([
+                    texel[4 * at],
+                    texel[4 * at + 1],
+                    texel[4 * at + 2],
+                    texel[4 * at + 3],
+                ])
+            })
+        })
+        .collect()
+}
+
+/// `native` lowered tidied with `switches`, as the validator takes it.
+fn lowered_with(native: &native::Program, switches: LowerSwitches) -> LowerOutput {
+    let prepared = prepare(native).unwrap();
+    let output = lower_program(&LowerInput {
+        native,
+        prepared: &prepared,
+        signatures: &pixel_signatures(),
+        host: HostFacts::default(),
+        switches,
+        modes: LowerModes::default(),
+    })
+    .unwrap();
+    assert_eq!(
+        signed(&output.finished.container),
+        output.finished.container
+    );
+    output
+}
+
 /// What each texel of a target of `format` holds once the program
-/// exporting in `form` has drawn over it on `gpu`.
-fn drawn(gpu: &mut Gpu, form: ColourExport, format: TexelFormat) -> Vec<u8> {
+/// exporting what `prelude` leaves in `form` has drawn over it on `gpu`,
+/// lowered with `switches`.
+fn drawn(
+    gpu: &mut Gpu,
+    (prelude, form, switches): (&[u32], ColourExport, LowerSwitches),
+    format: TexelFormat,
+) -> Vec<u8> {
     let vertex = covering_with(&[], Vec::new(), 0);
-    let pixel = validated_stage(&exporting(form), &pixel_signatures());
+    let pixel = lowered_with(&exporting(prelude, form), switches);
     let program = GraphicsProgram::vertex_into(
         gpu,
         [
@@ -195,7 +269,12 @@ fn drawn(gpu: &mut Gpu, form: ColourExport, format: TexelFormat) -> Vec<u8> {
 fn halves_land_as_the_console_rounds_them() {
     let mut ran = false;
     for mut gpu in [Gpu::warp(), Gpu::new()].into_iter().flatten() {
-        let wide = drawn(&mut gpu, ColourExport::Float16, TexelFormat::Rgba16Float);
+        let plain = LowerSwitches::default();
+        let wide = drawn(
+            &mut gpu,
+            (&moved(), ColourExport::Float16, plain),
+            TexelFormat::Rgba16Float,
+        );
         let texels = halves(&wide);
         assert_eq!(texels.len(), (WIDTH * HEIGHT) as usize);
         for texel in texels {
@@ -204,7 +283,11 @@ fn halves_land_as_the_console_rounds_them() {
                 [LARGEST_HALF, CUT_HALF, LARGEST_HALF, ONE_AND_A_HALF]
             );
         }
-        let single = drawn(&mut gpu, ColourExport::Full32, TexelFormat::R32Float);
+        let single = drawn(
+            &mut gpu,
+            (&moved(), ColourExport::Full32, plain),
+            TexelFormat::R32Float,
+        );
         for texel in single.as_chunks::<4>().0 {
             assert_eq!(*texel, VALUES[0].to_le_bytes());
         }
@@ -212,10 +295,56 @@ fn halves_land_as_the_console_rounds_them() {
             (ColourExport::Float16, CONSOLE_BYTES),
             (ColourExport::Full32, PC_BYTES),
         ] {
-            let narrow = drawn(&mut gpu, form, TexelFormat::Rgba8Unorm);
+            let narrow = drawn(&mut gpu, (&moved(), form, plain), TexelFormat::Rgba8Unorm);
             for texel in narrow.as_chunks::<4>().0 {
                 assert_eq!(*texel, bytes);
             }
+        }
+        ran = true;
+    }
+    assert!(ran);
+}
+
+/// On WARP and the card, in every pixel: a NaN and two infinities a
+/// program works out land as 0 where the switches scrub them, in a target
+/// of four 32-bit floats and in one of four 16-bit floats alike, 2.0
+/// beside them as it is; where they do not, the target of 32-bit floats
+/// holds them as worked out.
+#[test]
+fn colours_scrub_worked_out_floats() {
+    let mut ran = false;
+    let [infinity, minus, two] = WORKED;
+    for mut gpu in [Gpu::warp(), Gpu::new()].into_iter().flatten() {
+        for scrub in [true, false] {
+            let switches = LowerSwitches {
+                nan_scrub: scrub,
+                ..LowerSwitches::default()
+            };
+            let wide = drawn(
+                &mut gpu,
+                (&worked_out(), ColourExport::Full32, switches),
+                TexelFormat::Rgba32Float,
+            );
+            for texel in floats(&wide) {
+                if scrub {
+                    assert_eq!(texel, [0, 0, 0, two]);
+                } else {
+                    assert!(f32::from_bits(texel[0]).is_nan());
+                    assert_eq!(texel[1..], [infinity, minus, two]);
+                }
+            }
+        }
+        let halved = drawn(
+            &mut gpu,
+            (
+                &worked_out(),
+                ColourExport::Float16,
+                LowerSwitches::default(),
+            ),
+            TexelFormat::Rgba16Float,
+        );
+        for texel in halves(&halved) {
+            assert_eq!(texel, [0, 0, 0, TWO_HALF]);
         }
         ran = true;
     }
