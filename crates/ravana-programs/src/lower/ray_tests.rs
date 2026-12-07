@@ -509,12 +509,26 @@ fn node_tests_over_unbuilt_structures_miss_or_meet_the_stand_in() {
     }
 }
 
-/// The programs of shadow rays, mixed and shared, meet the stand-in
-/// occluder; the irradiance probes' shadow rays and the others do not.
+/// The program of shadow rays whose lanes walk by themselves meets the
+/// stand-in occluder; its form walked by the whole wave, the irradiance
+/// probes' shadow rays and the others do not.
 #[test]
 fn shadow_ray_programs_are_known_by_key() {
     assert!(super::shadow_rays(0x0873_f80d_d84a_3c5c));
-    assert!(super::shadow_rays(0x51ad_a146_938b_49a2));
+    assert!(!super::shadow_rays(0x51ad_a146_938b_49a2));
     assert!(!super::shadow_rays(0xf607_780a_a8e5_02d0));
     assert!(!super::shadow_rays(0x32ed_072b_9f84_5048));
+}
+
+/// A listed walk's roots stay loads while node tests read their nodes;
+/// while the structures are not built they are 0, which skips the walk,
+/// or for the program of shadow rays a 128-byte box, which the stand-in
+/// answer leaves for the stand-in triangle.
+#[test]
+fn unbuilt_roots_skip_walks_or_start_them_at_a_box() {
+    assert_eq!(super::unbuilt_root(NodeTests::Read), None);
+    assert_eq!(super::unbuilt_root(NodeTests::Missed), Some(0));
+    let root = super::unbuilt_root(NodeTests::Occluded).map(u32::from);
+    assert_eq!(root.map(|pointer| pointer & 7), Some(5));
+    assert!(root.is_some_and(|pointer| pointer > 0 && pointer <= 64));
 }

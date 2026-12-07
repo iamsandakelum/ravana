@@ -11,9 +11,11 @@
 //! reads zeros and the boxes it holds miss. While the title's structure
 //! builder does not run, its structures are never built and their memory
 //! holds whatever was there: then every test misses at once and reads
-//! nothing, so a walk ends at its first node, and a program of shadow
+//! nothing, so a walk ends at its first node, and the program of shadow
 //! rays meets a stand-in occluder instead, so that what its shadow maps
-//! leave in shade stays shaded.
+//! leave in shade stays shaded. A listed program's walks then start at a
+//! constant root rather than the one the structure's header holds
+//! ([`unbuilt_root`]).
 
 use super::attempt::Attempt;
 use super::descriptor::Need;
@@ -83,15 +85,38 @@ const STAND_IN_REACH: u32 = 0x3F7D_70A4;
 /// middle.
 const THIRD: u32 = 0x3EAA_AAAB;
 
-/// The keys of the programs of shadow rays: rays traced from the pixels
-/// the shadow maps leave in shade, mixed and shared, each marking its
-/// pixel shaded only where its walk ends on a triangle.
-const SHADOW_RAYS: [u64; 2] = [0x0873_f80d_d84a_3c5c, 0x51ad_a146_938b_49a2];
+/// The key of the program of shadow rays that meets the stand-in
+/// occluder: rays traced from the pixels the shadow maps leave in shade,
+/// each pixel marked shaded only where its walk ends on a triangle, each
+/// lane walking by itself, a box's children taken from its answer. The
+/// program's other form, its top level walked by the whole wave, takes a
+/// box's children from the box's memory, which a stand-in answer does not
+/// change, so it keeps the miss.
+const SHADOW_RAYS: u64 = 0x0873_f80d_d84a_3c5c;
+
+/// The root the walks of the program of shadow rays start at while the
+/// structures are not built: a 128-byte box at the structure's start,
+/// whose answer enters the stand-in triangle.
+const STAND_IN_ROOT: u8 = 5;
 
 /// Whether the program of key `key` traces shadow rays, which meet the
 /// stand-in occluder while the structures are not built.
 pub(crate) fn shadow_rays(key: u64) -> bool {
-    SHADOW_RAYS.contains(&key)
+    key == SHADOW_RAYS
+}
+
+/// The constant every load of a listed walk's root becomes where node
+/// tests are `node_tests`: none while they read their nodes; while the
+/// structures are not built, 0, so that each walk is skipped as over an
+/// empty structure and nothing of the structure is read, or for the
+/// program of shadow rays a box's pointer, so that each walk starts and
+/// meets the stand-in occluder whatever the structure's header holds.
+pub(crate) fn unbuilt_root(node_tests: NodeTests) -> Option<u8> {
+    match node_tests {
+        NodeTests::Read => None,
+        NodeTests::Missed => Some(0),
+        NodeTests::Occluded => Some(STAND_IN_ROOT),
+    }
 }
 
 /// The node vertex numbers of triangles 0 to 3, a nibble each, the

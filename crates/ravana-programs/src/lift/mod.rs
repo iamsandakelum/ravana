@@ -6,7 +6,9 @@
 //! each listed walk is replaced in the program form by query steps the
 //! lowering makes ray queries of; everything else is translated as before.
 //! A program not listed, the lift off, or a program whose code fails any
-//! check, translates with its walks.
+//! check, translates with its walks. While the title's structures are not
+//! built, a listed program translated with its walks has every listed
+//! load of a root made a constant ([`rooted`]).
 //!
 //! A walk, in the program's console code (byte offsets):
 //! - **E**, the block its loop is entered at from outside, and **X**, the
@@ -568,6 +570,15 @@ pub(crate) enum Outcome {
     Kept(String),
     /// Its walks are queries: the program form, and how many walks.
     Lifted(Program, usize),
+}
+
+/// The program of key `key`, readied as `prepared`, its walks kept and
+/// every listed load of a walk's root made the constant `root`, when every
+/// check passes; none where it is not listed or a check fails.
+pub(crate) fn rooted(key: u64, prepared: &Prepared, root: u8) -> Option<Program> {
+    let listed = table::TABLE.iter().find(|listed| listed.key == key)?;
+    let plan = checks::plan(listed, prepared).ok()?;
+    edit::roots(&plan, &prepared.program, root).ok()
 }
 
 /// The program of key `key`, readied as `prepared`, with its

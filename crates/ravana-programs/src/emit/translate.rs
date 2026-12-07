@@ -175,7 +175,9 @@ pub fn translate_ranked(
 /// Translates the console container `data` as [`translate_ranked`] does,
 /// with `lift` deciding whether a listed program's walks become host ray
 /// queries. A listed program whose lifted form fails a check, its front or
-/// its lowering is translated with its walks, the reason noted.
+/// its lowering is translated with its walks, the reason noted; while the
+/// structures are not built, with its walks' roots the constant
+/// [`crate::lower::unbuilt_root`] gives, where that form is made.
 pub fn translate_lifted(
     data: &[u8],
     options: &Options,
@@ -199,7 +201,7 @@ pub fn translate_lifted(
                     Outcome::Unlisted => {}
                     Outcome::Kept(why) => kept = Some(why),
                     Outcome::Lifted(form, walks) => {
-                        match lifted_run(&ladder, &program, &prepared, form) {
+                        match form_run(&ladder, &program, &prepared, form) {
                             Ok((mut made, rung)) => {
                                 made.lift =
                                     Some(Lifted::Walks(u32::try_from(walks).unwrap_or(u32::MAX)));
@@ -209,6 +211,13 @@ pub fn translate_lifted(
                         }
                     }
                 }
+            }
+            if let Some(root) = crate::lower::unbuilt_root(options.switches.node_tests)
+                && let Some(form) = lift::rooted(lift::key(data), &prepared, root)
+                && let Ok((mut made, rung)) = form_run(&ladder, &program, &prepared, form)
+            {
+                made.lift = kept.map(Lifted::Kept);
+                return (Ok(made), Some(rung));
             }
             let (result, rung) = ladder.run(&prepared);
             let result = result.map(|mut made| {
@@ -232,10 +241,11 @@ fn for_program(options: &Options, key: u64) -> Options {
     own
 }
 
-/// The ladder's program of `form`, the lifted form of `program` readied as
-/// `prepared`, with its rung; why not where its front, its proofs of
-/// per-lane resource loops or its lowering fail.
-fn lifted_run(
+/// The ladder's program of `form`, an edited form of `program` readied as
+/// `prepared`, its walks lifted or their roots made constant, with its
+/// rung; why not where its front, its proofs of per-lane resource loops or
+/// its lowering fail.
+fn form_run(
     ladder: &Ladder<'_>,
     program: &native::Program,
     prepared: &Prepared,
