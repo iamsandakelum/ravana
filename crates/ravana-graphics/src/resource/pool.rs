@@ -586,8 +586,10 @@ impl Pool {
 
     /// A piece of `len` bytes at a multiple of `align` and the block it
     /// lies in, at `now`, keeping `kept` empty blocks: from the first block
-    /// with a place for it, else from one `make` makes; none for nothing
-    /// or more than half a block, or no block with a place and none made.
+    /// staying with a place for it, else, where one may be made, from a
+    /// block leaving, which stays then, else from one `make` makes; none
+    /// for nothing or more than half a block, or no block with a place and
+    /// none made.
     fn take(
         &mut self,
         (len, align): (u64, u64),
@@ -622,6 +624,12 @@ impl Pool {
                 Some((at, block.free.take(len, align)?))
             })
         };
+        let found = found.or_else(|| {
+            if !may_make || fresh_block() {
+                return None;
+            }
+            self.take_leaving(len, align)
+        });
         let (at, start) = if let Some(found) = found {
             found
         } else {
@@ -648,6 +656,32 @@ impl Pool {
             },
             heap,
         ))
+    }
+
+    /// A piece of `len` bytes at a multiple of `align` from the fullest
+    /// block leaving with a place for it, that block staying from then on,
+    /// counted: what no other block had room for comes back to a block
+    /// leaving before one is made for it. Its place and start.
+    fn take_leaving(&mut self, len: u64, align: u64) -> Option<(usize, u64)> {
+        let free: Vec<Option<u64>> = self
+            .blocks
+            .iter()
+            .map(|block| {
+                block
+                    .as_ref()
+                    .filter(|block| block.leaving.is_some())
+                    .map(|block| block.free.bytes())
+            })
+            .collect();
+        let (at, start) = order(&free, len, true).into_iter().find_map(|at| {
+            let block = self.blocks.get_mut(at)?.as_mut()?;
+            Some((at, block.free.take(len, align)?))
+        })?;
+        if let Some(block) = self.blocks.get_mut(at).and_then(Option::as_mut) {
+            block.leaving = None;
+        }
+        COUNTS[8].fetch_add(1, Ordering::Relaxed);
+        Some((at, start))
     }
 
     /// Adds a block of `size` bytes over `heap`, in the first place free:
