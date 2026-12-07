@@ -157,6 +157,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use attempt::{Attempt, Failure};
 use gone::Marked;
 use options::{HostFacts, LowerModes, LowerSwitches};
+pub(crate) use ray::{shadow_rays, unbuilt_root};
 
 use crate::emit::binding::{StructureView, UserWord};
 use crate::emit::console_signature::ConsoleSignatures;

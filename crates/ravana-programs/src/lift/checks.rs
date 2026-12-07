@@ -309,6 +309,71 @@ pub(super) fn meanings(walk: &Walk) -> Result<(), String> {
     Ok(())
 }
 
+/// The source code of the inline constant 48, the byte of a structure's
+/// header that holds its root.
+const ROOT_BYTE: u16 = 128 + 48;
+
+/// How many copies a value of an address is followed back through to the
+/// OR that made it.
+const COPIES: usize = 4;
+
+/// The check of a program whose roots alone are known: each load in
+/// `roots` is the one instruction at its offset, a load of one dword,
+/// scalar or global, and a register of its address was made, through at
+/// most [`COPIES`] copies of their source, EXEC aside, by an OR with 48,
+/// the root's byte in a structure's header.
+pub(super) fn root_loads(program: &Program, roots: &[u32]) -> Result<(), String> {
+    let mut makers: Vec<Option<&Op>> = vec![None; program.values as usize];
+    for op in program.blocks.iter().flat_map(|block| block.ops.iter()) {
+        for &(_, value) in &op.writes {
+            if let Some(maker) = makers.get_mut(value.0 as usize) {
+                *maker = Some(op);
+            }
+        }
+    }
+    let ored = |value: Value| -> bool {
+        let mut value = value;
+        for _ in 0..=COPIES {
+            let Some(maker) = makers.get(value.0 as usize).copied().flatten() else {
+                return false;
+            };
+            match maker.machine.name() {
+                "s_or_b32" | "v_or_b32" => {
+                    return maker
+                        .fields
+                        .sources()
+                        .any(|field| field == Field::Inline(ROOT_BYTE));
+                }
+                "s_mov_b32" | "v_mov_b32" => {
+                    let exec = Register::scalar(u16::from(EXEC));
+                    match maker.reads.iter().find(|&&(register, _)| register != exec) {
+                        Some(&(_, read)) => value = read,
+                        None => return false,
+                    }
+                }
+                _ => return false,
+            }
+        }
+        false
+    };
+    for &offset in roots {
+        let (block, place) = unique_op(program, offset)
+            .ok_or_else(|| format!("no single instruction at the root load {offset:#x}"))?;
+        let load = &program.blocks[block].ops[place];
+        if !matches!(load.machine.name(), "global_load_dword" | "s_load_dword") {
+            return Err(format!(
+                "the root load at {offset:#x} is not a load of one dword"
+            ));
+        }
+        if !load.reads.iter().any(|&(_, value)| ored(value)) {
+            return Err(format!(
+                "the root load at {offset:#x} reads no header's root"
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// The block and place of the one instruction at `offset`; none where no
 /// instruction or more than one has it.
 pub(super) fn unique_op(program: &Program, offset: u32) -> Option<(usize, usize)> {
