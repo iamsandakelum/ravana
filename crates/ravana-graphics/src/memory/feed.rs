@@ -668,19 +668,26 @@ pub fn queued() -> bool {
     QUEUED.load(Ordering::Acquire)
 }
 
-/// Ahead of a submission's lists on `host`: every copy cut so far goes to
-/// the copy queue in the order cut, once the bytes of those an
-/// announcement is still taking are in, the host's queue behind them where
-/// the lists go to it, and the pieces of arenas they read noted taken by
-/// that send; buffers of their own are kept until it has run. Copies cut
-/// while it waits are left for the next send.
-pub fn send(host: &Host) {
+/// The turn of sends: one at a time, from taking the copies to their
+/// send's fence, so copies cut earlier never go up after later ones and a
+/// submission's send waits for one the sender has begun.
+static SEND_TURN: Mutex<()> = Mutex::new(());
+
+/// Ahead of a submission's lists on `host`, and at the sender's passes
+/// between submissions: every copy cut so far goes to the copy queue in
+/// the order cut, once the bytes of those an announcement is still taking
+/// are in, the host's queue behind them where the lists go to it, and the
+/// pieces of arenas they read noted taken by that send; buffers of their
+/// own are kept until it has run. Copies cut while it waits are left for
+/// the next send. In the turn of sends; whether anything went.
+pub fn send(host: &Host) -> bool {
+    let _turn = SEND_TURN.lock().unwrap_or_else(PoisonError::into_inner);
     if !QUEUED.swap(false, Ordering::AcqRel) {
-        return;
+        return false;
     }
     let queued = take_until_now();
     let Some(copy) = FED.get() else {
-        return;
+        return false;
     };
     let to = copy.shader_buffer().resource.clone();
     let ups: Vec<Up> = queued
@@ -703,20 +710,37 @@ pub fn send(host: &Host) {
     for waiting in &queued {
         held.arenas.taken(waiting.piece.arena, value);
     }
+    !queued.is_empty()
 }
 
 /// The copies cut before now, taken out of the queue in the order cut once
-/// every one of them has its bytes, waiting meanwhile with the lock let go;
-/// the feed still marked queued where copies cut since are left.
+/// every one of them has its bytes, waiting meanwhile with the lock let go,
+/// the wait counted; the feed still marked queued where copies cut since
+/// are left.
 fn take_until_now() -> Vec<Queued> {
     let mut held = feed();
     let until = held.next;
+    let began = std::time::Instant::now();
     while !held.taken_before(until) {
         held.waiting += 1;
         held = TAKEN.wait(held).unwrap_or_else(PoisonError::into_inner);
         held.waiting -= 1;
     }
+    WAITED.fetch_add(
+        u64::try_from(began.elapsed().as_micros()).unwrap_or(u64::MAX),
+        Ordering::Relaxed,
+    );
     held.take_before(until)
+}
+
+/// The microseconds sends waited for copies' bytes an announcement was
+/// still taking, since the last ask.
+static WAITED: AtomicU64 = AtomicU64::new(0);
+
+/// The microseconds sends waited for copies' bytes an announcement was
+/// still taking since the last ask, taken.
+pub fn waited_micros() -> u64 {
+    WAITED.swap(0, Ordering::Relaxed)
 }
 
 /// Tells what the feed queued in the last second, when the heap is fed:
