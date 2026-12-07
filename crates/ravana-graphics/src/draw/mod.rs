@@ -38,6 +38,7 @@ pub mod indirect;
 pub mod kept_tables;
 pub mod mesh_records;
 pub mod notices;
+pub mod past_title;
 pub mod plan;
 pub mod primitive;
 pub mod quad_mask;

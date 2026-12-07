@@ -43,6 +43,14 @@ pub struct HostFacts {
     /// The view heap's slot of a view of nothing, which view indices past
     /// the heap read; 0 for none.
     pub null_slot: u32,
+    /// The slots, from 0, a capped card's view heap keeps for the title's
+    /// own, the host's scratch slots lying past them whatever the title's
+    /// heap: a view index of a title slot at or past it, as a program
+    /// computes one into the heap or into a table starting among the
+    /// title's slots, reads the null slot rather than one of the slots the
+    /// host keeps there for itself; 0 for none, on a card that does not cap
+    /// its heaps.
+    pub title_slots: u32,
     /// The float forms the host's own operations stand for, the bits of
     /// [`float_forms`]; 0 for none.
     pub float_forms: u32,
