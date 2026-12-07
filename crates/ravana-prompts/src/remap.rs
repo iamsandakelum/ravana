@@ -28,6 +28,9 @@ struct Remap {
     rows: Vec<Row>,
     /// The pictures of the game inputs' actions, for each situation.
     hints: Vec<Hints>,
+    /// The picture of both sticks' keys, for each situation; 0 where there
+    /// is none.
+    pairs: Vec<i32>,
 }
 
 /// Where a picture shown came from.
@@ -91,6 +94,7 @@ fn rebuild(generation: u64) {
         generation,
         rows: catalogue.remap(table),
         hints: catalogue.hints(table),
+        pairs: catalogue.pairs(table),
     };
     ACTIVE.store(Box::into_raw(Box::new(remap)), Ordering::Release);
     BUILDING.store(false, Ordering::Release);
@@ -118,6 +122,38 @@ pub(crate) fn keys_of(number: i32) -> Option<String> {
     let picture = CATALOGUE.get()?.picture(number)?;
     let names: Vec<&str> = picture.keys.iter().map(|key| key.name()).collect();
     Some(names.join("+"))
+}
+
+/// The icon numbers of the left stick and the right stick pressed.
+const STICK_PRESSES: (i32, i32) = (16, 25);
+
+/// The pictures to draw for a prompt whose icons are `icons`, each swapped
+/// for its picture of `pictures`, for the game's input named by the hash
+/// `input`: when the input is not one prompts know and the game draws
+/// both sticks pressed, the two keys for them as one picture, the keys
+/// held together, in the first's place, the second left out; else the
+/// pictures as they are.
+#[must_use]
+pub(crate) fn joined(icons: &[i32], pictures: &[i32], input: Option<u32>) -> Vec<i32> {
+    let mut drawn = pictures.to_vec();
+    let unknown = input.is_some_and(|hash| hint::named(hash).is_none());
+    let at = |number: i32| icons.iter().position(|icon| *icon == number);
+    let (Some(left), Some(right)) = (at(STICK_PRESSES.0), at(STICK_PRESSES.1)) else {
+        return drawn;
+    };
+    let swapped = |place: usize| pictures.get(place) != icons.get(place);
+    if !unknown || !swapped(left) || !swapped(right) {
+        return drawn;
+    }
+    let Some(pair) = active()
+        .and_then(|remap| remap.pairs.get(context::stack_index()).copied())
+        .filter(|&pair| pair != 0)
+    else {
+        return drawn;
+    };
+    drawn[left.min(right)] = pair;
+    drawn.remove(left.max(right));
+    drawn
 }
 
 /// Tells input the pad button the game draws a prompt for the game's input
@@ -185,7 +221,7 @@ pub(crate) fn shown(number: i32, input: Option<u32>) -> Shown {
 
 #[cfg(test)]
 mod tests {
-    use super::{How, Shown, keep, keys_of, served, shown};
+    use super::{How, Shown, joined, keep, keys_of, served, shown};
     use crate::art::{self, Picture};
     use crate::catalogue::Catalogue;
     use crate::layout::tests::Squares;
@@ -201,7 +237,9 @@ mod tests {
     /// wherever the keys are; one of no input, or one the game draws on
     /// another button, shows the key of its button where the keys are; a
     /// number not a pad icon, and every prompt while a controller is in
-    /// use, keep the game's own picture.
+    /// use, keep the game's own picture. At the wheel an input prompts do
+    /// not know drawn on both sticks pressed shows one picture of E and C
+    /// held together, where a known input's two pictures stay apart.
     #[test]
     fn shows_by_input_then_by_button() {
         let catalogue =
@@ -265,6 +303,19 @@ mod tests {
         );
         assert_eq!(shown(5_000, entering).how, How::Game);
         assert_eq!(keys_of(f).as_deref(), Some("F"));
+        at(Stack::Base(Layer::Driving, None));
+        let both = |input: Option<u32>| {
+            let pictures = [shown(16, input).number, shown(25, input).number];
+            (pictures, joined(&[16, 25], &pictures, input))
+        };
+        let (pictures, drawn) = both(Some(name_hash("INPUT_LOOK_FOR_A_TARGET")));
+        assert_eq!(drawn.len(), 1);
+        assert_eq!(keys_of(drawn[0]).as_deref(), Some("E+C"));
+        assert_eq!(keys_of(pictures[0]).as_deref(), Some("E"));
+        assert_eq!(keys_of(pictures[1]).as_deref(), Some("C"));
+        let (pictures, drawn) = both(Some(name_hash("INPUT_VEH_HORN")));
+        assert_eq!(drawn, pictures);
+        assert_eq!(joined(&[16, 25], &[16, 25], Some(5)), [16, 25]);
         device::publish(Device::Controller, 2);
         assert_eq!(
             shown(33, entering),

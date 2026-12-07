@@ -386,3 +386,133 @@ fn built_walk() -> Pad {
     let mut run = Run::with(ON_FOOT, &controls);
     run.step(&[Event::Down(key("CapsLock")), Event::Down(key("W"))])
 }
+
+/// The left stick across, as the pad published last pushes it.
+fn across(run: &Run) -> f32 {
+    run.last.left_x
+}
+
+/// Of two keys pushing a stick opposite ways the one pressed later wins,
+/// and letting it go hands the stick back to the other while it is still
+/// held: A then D steers right, letting D go steers left again, and
+/// letting A go centres it; W and S on foot the same up and down.
+#[test]
+fn the_later_of_opposite_keys_wins() {
+    let mut run = Run::new(DRIVING);
+    run.step(&[Event::Down(key("A"))]);
+    assert!(is(across(&run), -1.0));
+    run.step(&[Event::Down(key("D"))]);
+    assert!(is(across(&run), 1.0));
+    run.step(&[Event::Up(key("D"))]);
+    assert!(is(across(&run), -1.0));
+    run.step(&[Event::Up(key("A"))]);
+    assert!(is(across(&run), 0.0));
+    let mut walking = Run::new(ON_FOOT);
+    walking.step(&[Event::Down(key("S"))]);
+    assert!(is(walking.last.left_y, -1.0));
+    walking.step(&[Event::Down(key("W"))]);
+    assert!(is(walking.last.left_y, 1.0));
+    walking.step(&[Event::Up(key("W"))]);
+    assert!(is(walking.last.left_y, -1.0));
+}
+
+/// The boat: D held, its release lost, no longer cancels A: A pressed
+/// after it steers left at once, where the two once cancelled and A did
+/// nothing until D was tapped.
+#[test]
+fn a_key_left_held_never_cancels_a_newer_one() {
+    let mut run = Run::new(DRIVING);
+    run.step(&[Event::Down(key("D"))]);
+    run.wait(200_000);
+    run.step(&[Event::Down(key("A"))]);
+    assert!(is(across(&run), -1.0));
+    run.step(&tap("D"));
+    assert!(is(across(&run), -1.0));
+    run.step(&[Event::Up(key("A"))]);
+    assert!(is(across(&run), 0.0));
+}
+
+/// A key's repeats while it is held change nothing, and its one release
+/// lets it go.
+#[test]
+fn repeats_change_nothing() {
+    let mut run = Run::new(DRIVING);
+    run.step(&[Event::Down(key("A"))]);
+    for _ in 0..10 {
+        run.step(&[Event::Down(key("A"))]);
+        assert!(is(across(&run), -1.0));
+    }
+    run.step(&[Event::Up(key("A"))]);
+    assert!(is(across(&run), 0.0));
+}
+
+/// A direction held from on foot into the driver's seat steers there, and
+/// let go there it stops; one pressed in a menu steers once the menu
+/// closes onto the road, and one let go in a menu or Ravana's own menu is
+/// gone when play comes back.
+#[test]
+fn directions_cross_situations() {
+    let mut run = Run::new(ON_FOOT);
+    run.step(&[Event::Down(key("A"))]);
+    assert!(is(across(&run), -1.0));
+    run.switch(DRIVING);
+    run.step(&[]);
+    assert!(is(across(&run), -1.0));
+    run.step(&[Event::Up(key("A"))]);
+    assert!(is(across(&run), 0.0));
+    run.switch(Stack::Exclusive(Layer::Menu));
+    run.step(&[Event::Down(key("D"))]);
+    run.switch(DRIVING);
+    run.step(&[]);
+    assert!(is(across(&run), 1.0));
+    for menu in [Layer::Menu, Layer::Overlay] {
+        run.switch(Stack::Exclusive(menu));
+        run.step(&[]);
+        run.step(&[Event::Up(key("D"))]);
+        run.switch(DRIVING);
+        run.step(&[]);
+        assert!(is(across(&run), 0.0), "{menu:?}");
+        run.step(&[Event::Down(key("D"))]);
+        assert!(is(across(&run), 1.0), "{menu:?}");
+    }
+}
+
+/// Losing the focus lets every key go; a key pressed again once the
+/// window is back pushes as before.
+#[test]
+fn focus_comes_back_clean() {
+    let mut run = Run::new(DRIVING);
+    run.step(&[Event::Down(key("A")), Event::Down(key("W"))]);
+    run.mapper.release_all();
+    run.step(&[]);
+    assert!(is(across(&run), 0.0));
+    run.step(&[Event::Down(key("D"))]);
+    assert!(is(across(&run), 1.0));
+}
+
+/// Both sticks pressed, as the pad presses them together.
+const BOTH: u32 = pad::LEFT_STICK | pad::RIGHT_STICK;
+
+/// A key for each stick's press held together presses both sticks in the
+/// same reading and holds them for as long as both keys are held: E and C
+/// at the wheel, and on foot Ctrl and C, where Ctrl alone only taps the
+/// left stick.
+#[test]
+fn both_sticks_press_together() {
+    let mut run = Run::new(DRIVING);
+    let first = run.step(&[Event::Down(key("E")), Event::Down(key("C"))]);
+    assert_eq!(first.buttons & BOTH, BOTH);
+    run.wait(300_000);
+    assert_eq!(run.last.buttons & BOTH, BOTH);
+    run.step(&[Event::Up(key("E")), Event::Up(key("C"))]);
+    run.wait(300_000);
+    assert_eq!(run.last.buttons & BOTH, 0);
+    let mut on_foot = Run::new(ON_FOOT);
+    on_foot.step(&[Event::Down(key("LCtrl"))]);
+    on_foot.step(&[Event::Down(key("C"))]);
+    on_foot.wait(300_000);
+    assert_eq!(on_foot.last.buttons & BOTH, BOTH);
+    on_foot.step(&[Event::Up(key("C"))]);
+    on_foot.wait(300_000);
+    assert_eq!(on_foot.last.buttons & BOTH, 0);
+}

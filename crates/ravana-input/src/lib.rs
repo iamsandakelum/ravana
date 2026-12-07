@@ -24,12 +24,14 @@ pub mod icon;
 pub mod key;
 pub mod layer;
 pub mod layout;
+mod lost;
 pub mod mapper;
 pub mod menu;
 pub mod motion;
 pub mod pad;
 pub mod panels;
 pub mod press;
+mod raw;
 pub mod settings;
 pub mod trace;
 
@@ -110,7 +112,8 @@ pub fn controls(text: &str) -> Result<Table, Vec<Problem>> {
 
 /// Readies input for the game at `base`, whose executable hashes to
 /// `build`: its situations are read when Ravana knows the build, and the
-/// keys come from the file `RAVANA_CONFIG` names, watched for changes.
+/// keys come from the file `RAVANA_CONFIG` names, watched for changes, on
+/// the layouts the game was last seen in.
 pub fn install(base: usize, build: Option<&str>) {
     if let Some(sites) = build.and_then(ravana_title::sites::input) {
         let _ = GAME.set(Live::new(base, sites));
@@ -122,6 +125,9 @@ pub fn install(base: usize, build: Option<&str>) {
         );
     }
     keep_shortcuts_out();
+    if let Some(home) = std::env::var_os("RAVANA_HOME").map(PathBuf::from) {
+        follow::restore(follow::layout_record(&home));
+    }
     let path = std::env::var_os("RAVANA_CONFIG").map(PathBuf::from);
     {
         let mut watched = WATCHED.lock().unwrap_or_else(PoisonError::into_inner);
@@ -175,6 +181,7 @@ pub(crate) fn reload(first: bool) {
         let mut watched = WATCHED.lock().unwrap_or_else(PoisonError::into_inner);
         let Some(path) = watched.path.clone() else {
             if first {
+                let _ = follow::apply(settings::Controls::default());
                 tracing::info!(target: "input", "controls: the defaults");
             }
             return;

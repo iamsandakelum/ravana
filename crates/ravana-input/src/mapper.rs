@@ -57,6 +57,10 @@ const OWED_MOST: u8 = 6;
 /// How long after a left click Alt never presses the d-pad's right.
 const AFTER_FIRE: Micros = 2_000_000;
 
+/// Both sticks pressed: a key held for each holds both down together, as
+/// the pad's both-sticks press, whatever each key does alone.
+const BOTH_STICKS: [Control; 2] = [Control::LeftStickPress, Control::RightStickPress];
+
 /// A change of a control that the game must read before the next.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Change {
@@ -188,6 +192,9 @@ struct KeyState {
     /// Whether it still pushes sticks and triggers after the situation
     /// changed under it.
     analog: bool,
+    /// Its place among the presses so far: of two keys pushing a stick
+    /// opposite ways, the one pressed later wins.
+    order: u64,
 }
 
 impl KeyState {
@@ -198,6 +205,7 @@ impl KeyState {
         output: None,
         arms_at: None,
         analog: false,
+        order: 0,
     };
 }
 
@@ -217,6 +225,8 @@ pub struct Mapper {
     aiming: Option<Control>,
     /// When the left mouse button last went down.
     fired: Option<Micros>,
+    /// The presses so far.
+    presses: u64,
 }
 
 impl Default for Mapper {
@@ -229,7 +239,44 @@ impl Default for Mapper {
             stack: Stack::Exclusive(Layer::Menu),
             aiming: None,
             fired: None,
+            presses: 0,
         }
+    }
+}
+
+/// The keys pushing one stick: on each axis, the way the key pressed last
+/// of those still held pushes it, so of two keys pushing opposite ways the
+/// later wins, and letting it go hands the stick back to the other.
+#[derive(Debug, Clone, Copy, Default)]
+struct Pushes {
+    /// Across: the way, and the place of its key's press.
+    x: Option<(i8, u64)>,
+    /// Up and down: the way, and the place of its key's press.
+    y: Option<(i8, u64)>,
+}
+
+impl Pushes {
+    /// Adds a key, the `order`th pressed, pushing `x` across and `y` up.
+    const fn push(&mut self, x: i8, y: i8, order: u64) {
+        self.x = later(self.x, x, order);
+        self.y = later(self.y, y, order);
+    }
+
+    /// The stick's push across and up, each -1, 0 or 1.
+    fn value(self) -> (i32, i32) {
+        let way = |axis: Option<(i8, u64)>| axis.map_or(0, |(way, _)| i32::from(way));
+        (way(self.x), way(self.y))
+    }
+}
+
+/// The push on one axis once a key, the `order`th pressed, pushes it
+/// `way`: the later key's way, `now` kept when the key does not push the
+/// axis.
+const fn later(now: Option<(i8, u64)>, way: i8, order: u64) -> Option<(i8, u64)> {
+    match now {
+        _ if way == 0 => now,
+        Some((_, at)) if at > order => now,
+        _ => Some((way, order)),
     }
 }
 
@@ -272,7 +319,8 @@ impl Mapper {
         }
         self.arm(now, table.settings().hold_time);
         let mut held = [false; CONTROLS];
-        let mut sticks = [(0_i32, 0_i32); 2];
+        let mut reached = [false; CONTROLS];
+        let mut sticks = [Pushes::default(); 2];
         let mut walk = false;
         for (index, state) in self.keys.iter().enumerate() {
             if !state.down || state.arms_at.is_some() {
@@ -288,19 +336,25 @@ impl Mapper {
             } else {
                 None
             };
+            if let Some(control) = output.and_then(Output::control) {
+                reached[control.index()] = true;
+            }
             match output {
                 Some(Output::Button(control) | Output::HoldOnly(control)) => {
                     held[control.index()] = true;
                 }
                 Some(Output::Axis(control)) => {
                     if let Some((side, (x, y))) = control.stick() {
-                        let at = usize::from(side == Stick::Right);
-                        sticks[at].0 += i32::from(x);
-                        sticks[at].1 += i32::from(y);
+                        sticks[usize::from(side == Stick::Right)].push(x, y, state.order);
                     }
                 }
                 Some(Output::Walk) => walk = true,
                 _ => {}
+            }
+        }
+        if BOTH_STICKS.iter().all(|stick| reached[stick.index()]) {
+            for stick in BOTH_STICKS {
+                held[stick.index()] = true;
             }
         }
         if let Some(control) = self.aiming {
@@ -309,7 +363,7 @@ impl Mapper {
         for (presser, held) in self.pressers.iter_mut().zip(held) {
             presser.advance(held, now, delivery);
         }
-        self.pad(sticks, walk)
+        self.pad(sticks.map(Pushes::value), walk)
     }
 
     /// Notes the stack in effect: a new base layer, or a menu opening or
@@ -381,12 +435,14 @@ impl Mapper {
         let toggles = table.settings().aim == Aim::Toggle
             && action.is_some_and(|action| action.name == "aim");
         let output = slot.map(|slot| slot.output);
+        self.presses += 1;
         self.keys[index] = KeyState {
             down: true,
             epoch: self.epoch,
             output: if toggles { None } else { output },
             arms_at: None,
             analog: true,
+            order: self.presses,
         };
         if toggles {
             if let Some(control) = output.and_then(Output::control) {

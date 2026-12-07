@@ -73,7 +73,6 @@ dead crates/ravana-input is_reserved
 dead crates/ravana-input is_trigger
 dead crates/ravana-input is_wheel
 dead crates/ravana-input key_down
-dead crates/ravana-input keycap
 dead crates/ravana-input notches
 dead crates/ravana-input release_all
 dead crates/ravana-input round_stick

@@ -11,18 +11,22 @@ use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::ScreenToClient;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetAsyncKeyState, MAPVK_VSC_TO_VK_EX, MapVirtualKeyW,
+};
 use windows::Win32::UI::Input::XboxController::{
     XINPUT_STATE, XINPUT_VIBRATION, XInputGetState, XInputSetState,
 };
 use windows::Win32::UI::Input::{
-    GetRawInputBuffer, MOUSE_MOVE_ABSOLUTE, RAWINPUT, RAWINPUTDEVICE, RAWINPUTHEADER,
-    RIDEV_INPUTSINK, RIM_TYPEKEYBOARD, RIM_TYPEMOUSE, RegisterRawInputDevices,
+    GetRawInputBuffer, GetRawInputData, HRAWINPUT, MOUSE_MOVE_ABSOLUTE, RAWINPUT, RAWINPUTDEVICE,
+    RAWINPUTHEADER, RID_INPUT, RIDEV_INPUTSINK, RIM_TYPEKEYBOARD, RIM_TYPEMOUSE,
+    RegisterRawInputDevices,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DispatchMessageW, GetClientRect, GetCursorPos,
     GetForegroundWindow, GetSystemMetrics, HWND_MESSAGE, MSG, MsgWaitForMultipleObjects, PM_REMOVE,
     PeekMessageW, QS_ALLINPUT, RI_MOUSE_HWHEEL, RI_MOUSE_WHEEL, RegisterClassW, SM_SWAPBUTTON,
-    WINDOW_EX_STYLE, WINDOW_STYLE, WNDCLASSW,
+    WINDOW_EX_STYLE, WINDOW_STYLE, WM_INPUT, WNDCLASSW,
 };
 use windows::core::w;
 
@@ -34,12 +38,14 @@ use crate::device::{self, Device};
 use crate::game::GameView;
 use crate::key::{self, KEYS, Key, Stroke};
 use crate::layer::{Layer, Stack};
+use crate::lost::Lost;
 use crate::mapper::{Event, Mapper};
 use crate::menu::{self, Feed};
 use crate::motion::{self, Look, Pointer, Speed, Wheel};
 use crate::pad::{self, Pad};
 use crate::panels;
 use crate::press::Schedule;
+use crate::raw;
 use crate::settings::Prompts;
 use crate::trace::Trace;
 
@@ -151,6 +157,11 @@ struct Input {
     read_yet: bool,
     /// What Ravana's settings menu is told and the pads it keeps back.
     menu: Feed,
+    /// The keys held that Windows says are up.
+    lost: Lost,
+    /// How many keys were let go for Windows saying they were up, for the
+    /// log.
+    let_go: u32,
 }
 
 /// Reads the devices for as long as the process runs.
@@ -177,6 +188,8 @@ fn run(publish: &dyn Fn(Pad) -> Option<u64>) {
         unread: None,
         read_yet: false,
         menu: Feed::default(),
+        lost: Lost::new(),
+        let_go: 0,
     };
     context::publish(START, 0);
     loop {
@@ -225,6 +238,7 @@ impl Input {
         let mut events = Vec::with_capacity(reports.strokes.len() + 4);
         if focused {
             self.take_reports(reports, over, now, &mut events);
+            self.let_go_of_lost(now, &mut events);
         } else if self.focused {
             for (index, held) in self.real.iter_mut().enumerate() {
                 if std::mem::take(held)
@@ -323,6 +337,26 @@ impl Input {
             && device.motion(reports.motion, now)
         {
             self.trace.device(device.current(), device.generation());
+        }
+    }
+
+    /// Lets go of the keys held that Windows has said for a while are up,
+    /// as a release Raw Input lost would leave them held; the first few
+    /// are logged.
+    fn let_go_of_lost(&mut self, now: Micros, events: &mut Vec<Event>) {
+        for key in self.lost.released(&self.real, says_up, now) {
+            self.real[key.index()] = false;
+            if !self.asked[key.index()] {
+                events.push(Event::Up(key));
+            }
+            self.let_go = self.let_go.saturating_add(1);
+            if self.let_go <= 8 {
+                tracing::info!(
+                    target: "input",
+                    key = key.name(),
+                    "a key held is up as Windows says, its release never came; it is let go"
+                );
+            }
         }
     }
 
@@ -667,6 +701,12 @@ fn pump(window: HWND, wheel: &mut Wheel, buffer: &mut [u64], game: Option<usize>
     read_buffer(&mut reports, wheel, buffer, game);
     let mut message = MSG::default();
     while unsafe { PeekMessageW(&raw mut message, Some(window), 0, 0, PM_REMOVE) }.as_bool() {
+        if message.message == WM_INPUT {
+            let handle = HRAWINPUT(std::ptr::with_exposed_provenance_mut(
+                usize::try_from(message.lParam.0).unwrap_or(0),
+            ));
+            read_message(&mut reports, wheel, handle, game);
+        }
         let _ = unsafe { DispatchMessageW(&raw const message) };
     }
     read_buffer(&mut reports, wheel, buffer, game);
@@ -687,38 +727,53 @@ fn read_buffer(reports: &mut Reports, wheel: &mut Wheel, buffer: &mut [u64], gam
         if count == 0 || count == u32::MAX {
             return;
         }
-        let mut offset = 0_usize;
-        for _ in 0..count {
-            let Some(raw) = buffer_entry(buffer, offset) else {
-                return;
-            };
+        for raw in raw::entries(buffer, count) {
             read_report(&raw, reports, wheel, swapped, game);
-            let length = usize::try_from(raw.header.dwSize).unwrap_or(0);
-            if length == 0 {
-                return;
-            }
-            offset += length.div_ceil(8) * 8;
         }
     }
 }
 
-/// The report at byte `offset` of `buffer`, copied out, if it fits.
-fn buffer_entry(buffer: &[u64], offset: usize) -> Option<RAWINPUT> {
-    let bytes = buffer.len() * 8;
-    if !offset.is_multiple_of(8) || offset + size_of::<RAWINPUTHEADER>() > bytes {
-        return None;
-    }
-    let entry = buffer.get(offset / 8..)?;
-    let header = unsafe { entry.as_ptr().cast::<RAWINPUTHEADER>().read() };
-    let length = usize::try_from(header.dwSize).unwrap_or(usize::MAX);
-    if offset + length > bytes || length > size_of::<RAWINPUT>() + 64 {
-        return None;
-    }
+/// Reads the report a `WM_INPUT` message carries, `handle`, before the
+/// window's procedure lets it go: a report that arrives between two reads
+/// of the buffer comes as a message, and was lost with it.
+fn read_message(reports: &mut Reports, wheel: &mut Wheel, handle: HRAWINPUT, game: Option<usize>) {
+    let header = u32::try_from(size_of::<RAWINPUTHEADER>()).unwrap_or(0);
     let mut raw = RAWINPUT::default();
-    let copy = length.min(size_of::<RAWINPUT>());
-    let source = entry.as_ptr().cast::<u8>();
-    unsafe { std::ptr::copy_nonoverlapping(source, (&raw mut raw).cast::<u8>(), copy) };
-    Some(raw)
+    let mut size = u32::try_from(size_of::<RAWINPUT>()).unwrap_or(0);
+    let read = unsafe {
+        GetRawInputData(
+            handle,
+            RID_INPUT,
+            Some((&raw mut raw).cast()),
+            &raw mut size,
+            header,
+        )
+    };
+    if read == 0 || read == u32::MAX {
+        return;
+    }
+    let swapped = unsafe { GetSystemMetrics(SM_SWAPBUTTON) } != 0;
+    read_report(&raw, reports, wheel, swapped, game);
+}
+
+/// Whether Windows says the keyboard's `key` is up now; never for a key
+/// Windows names no virtual key for, nor for Pause, a mouse button or the
+/// wheel. A key of the numeric keypad is up only when both its number and
+/// the arrow or other key it is with Num Lock off are.
+fn says_up(key: Key) -> bool {
+    let Some((code, extended)) = key.scan_code() else {
+        return false;
+    };
+    let scan = u32::from(code) | if extended { 0xE000 } else { 0 };
+    let virtual_key = unsafe { MapVirtualKeyW(scan, MAPVK_VSC_TO_VK_EX) };
+    if virtual_key == 0 {
+        return false;
+    }
+    let up = |virtual_key: u32| {
+        let state = unsafe { GetAsyncKeyState(i32::try_from(virtual_key).unwrap_or(0)) };
+        state >= 0
+    };
+    up(virtual_key) && key::keypad_number(code, extended).is_none_or(up)
 }
 
 /// Reads one report: a key, or the mouse's buttons, wheel and motion,
