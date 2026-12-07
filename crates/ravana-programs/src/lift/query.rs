@@ -242,7 +242,15 @@ impl QueryOp {
             Step::Init => (Vec::new(), self.spares()),
             Step::Trace | Step::Commit => (operands.clone(), Vec::new()),
             Step::Proceed => (and(&[self.proceed()]), vec![self.proceed()]),
-            Step::Candidate => (and(&candidates), candidates),
+            Step::Candidate => {
+                let scalars = walk.body.iter().flat_map(|body| {
+                    body.scalars
+                        .iter()
+                        .map(|&(held, _)| Register::scalar(u16::from(held)))
+                });
+                let reads = and(&candidates);
+                (reads, candidates.into_iter().chain(scalars).collect())
+            }
             Step::Committed => (and(&committed), committed),
             Step::Field => {
                 let written = self.targets();

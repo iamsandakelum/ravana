@@ -5,14 +5,18 @@
 //! steps the query and, where it has a candidate, goes through the
 //! candidate step to C, the body goes from J through the commit step back
 //! to the head, and where the query is done the head goes through the
-//! committed step to X. Every listed load of a root becomes the constant 1,
-//! and every listed field load a copy of its field's register. The form is
+//! committed step to X. In the 32-bit form, where the whole wave walks the
+//! top level together so that every lane in a body stands at one instance,
+//! the candidate step goes on to a loop that runs the body for the lanes of
+//! one candidate instance a pass, the first lane's, until none is left, and
+//! then back to the head. Every listed load of a root becomes the constant
+//! 1, and every listed field load a copy of its field's register. The form is
 //! then made again. Where the walks stay, as the structures are not built,
 //! only the listed loads of the roots change, each to one constant.
 
 use super::checks::{Plan, Planned, Range};
 use super::query::{LANE_VIEW, QueryOp, Step};
-use super::{CANDIDATE_FIELDS, PROCEED};
+use super::{CANDIDATE_FIELDS, NodeField, PROCEED};
 use crate::front::ir::{Block, Exit, Op, Program, Value};
 use crate::front::rebuild::rebuilt;
 use crate::isa::effects::effects;
@@ -33,6 +37,27 @@ const V_CMP_NE: u32 = 0x7C00_0000 | (0xC5 << 17);
 
 /// The SOPP dword of `s_cbranch_vccz`.
 const BRANCH_VCCZ: u32 = 0xBF80_0000 | (6 << 16);
+
+/// The SOPP dword of `s_cbranch_execnz`.
+const BRANCH_EXECNZ: u32 = 0xBF80_0000 | (9 << 16);
+
+/// The VOP1 dword of `v_readfirstlane_b32` with no registers named.
+const READ_FIRST_LANE: u32 = 0x7E00_0000 | (2 << 9);
+
+/// The VOPC dword of `v_cmpx_eq_u32` with no registers named.
+const V_CMPX_EQ: u32 = 0x7C00_0000 | (0xD2 << 17);
+
+/// The SOP2 dword of `s_andn2_b32` with no registers named.
+const S_ANDN2: u32 = 0x8000_0000 | (20 << 23);
+
+/// The SOP2 dword of `s_andn2_b64` with no registers named.
+const S_ANDN2_64: u32 = 0x8000_0000 | (21 << 23);
+
+/// The scalar source code of EXEC's low dword.
+const EXEC_LOW: u32 = 126;
+
+/// The source code of the first VGPR.
+const FIRST_VGPR: u32 = 256;
 
 /// The source code of an inline constant 0.
 const ZERO: u32 = 128;
@@ -265,6 +290,134 @@ fn field_step(
     if found { Ok(()) } else { Err("a listed load") }
 }
 
+/// The instructions of the loop that runs a body in the 32-bit form for
+/// the lanes of one candidate instance a pass.
+struct Serving {
+    /// After the candidate step: the lanes entering kept.
+    enter: Vec<Op>,
+    /// A pass's start, before C: the lanes not yet served kept, the first
+    /// one's instance read, and only the lanes at it left running.
+    pass: Vec<Op>,
+    /// After the commit step: the served lanes taken out, and round
+    /// again while lanes are left.
+    after: Vec<Op>,
+    /// On the way back to the head: the lanes entering running again.
+    leave: Vec<Op>,
+}
+
+/// The serving loop's instructions for its scalar registers, those of the
+/// lanes entering, of the lanes not yet served and of the instance a pass
+/// serves, and the VGPR `index` holding each lane's candidate instance's
+/// index, at C and J's offsets `at`.
+fn serving(
+    [entering, left, instance]: [u8; 3],
+    index: u8,
+    at: (u32, u32),
+    wave64: bool,
+    vgprs: u16,
+) -> Result<Serving, &'static str> {
+    let (c, j) = at;
+    let (mov, mov_name, andn2, andn2_name) = if wave64 {
+        (S_MOV_64, "s_mov_b64", S_ANDN2_64, "s_andn2_b64")
+    } else {
+        (S_MOV, "s_mov_b32", S_ANDN2, "s_andn2_b32")
+    };
+    let (entering, left, instance, index) = (
+        u32::from(entering),
+        u32::from(left),
+        u32::from(instance),
+        u32::from(index),
+    );
+    let copy = |to: u32, from: u32, offset: u32| {
+        encoded(mov | (to << 16) | from, mov_name, offset, wave64, vgprs)
+    };
+    Ok(Serving {
+        enter: vec![copy(entering, EXEC_LOW, c)?],
+        pass: vec![
+            encoded(
+                READ_FIRST_LANE | (instance << 17) | (FIRST_VGPR + index),
+                "v_readfirstlane_b32",
+                c,
+                wave64,
+                vgprs,
+            )?,
+            copy(left, EXEC_LOW, c)?,
+            encoded(
+                V_CMPX_EQ | (index << 9) | instance,
+                "v_cmpx_eq_u32",
+                c,
+                wave64,
+                vgprs,
+            )?,
+        ],
+        after: vec![
+            encoded(
+                andn2 | (EXEC_LOW << 16) | (EXEC_LOW << 8) | left,
+                andn2_name,
+                j,
+                wave64,
+                vgprs,
+            )?,
+            encoded(BRANCH_EXECNZ, "s_cbranch_execnz", j, wave64, vgprs)?,
+        ],
+        leave: vec![copy(EXEC_LOW, entering, j)?],
+    })
+}
+
+/// The moves of the register that keeps VCC around the loop replacing
+/// the walk `planned`: into it at E, back out of it at the committed
+/// step; none where the walk writes VCC itself.
+fn vcc_moves(
+    planned: &Planned,
+    wave64: bool,
+    vgprs: u16,
+) -> Result<(Vec<Op>, Vec<Op>), &'static str> {
+    let Some(keeper) = planned.vcc else {
+        return Ok((Vec::new(), Vec::new()));
+    };
+    let (vcc, keeper, walk) = (u32::from(VCC), u32::from(keeper), planned.walk);
+    let (mov, name) = if wave64 {
+        (S_MOV_64, "s_mov_b64")
+    } else {
+        (S_MOV, "s_mov_b32")
+    };
+    Ok((
+        vec![encoded(
+            mov | (keeper << 16) | vcc,
+            name,
+            walk.entry,
+            wave64,
+            vgprs,
+        )?],
+        vec![encoded(
+            mov | (vcc << 16) | keeper,
+            name,
+            walk.exit,
+            wave64,
+            vgprs,
+        )?],
+    ))
+}
+
+/// The head of the loop replacing the walk `planned`: the proceed step,
+/// the test of its flag and the branch out where no lane has a
+/// candidate.
+fn head_ops(planned: &Planned, wave64: bool, vgprs: u16) -> Result<Vec<Op>, &'static str> {
+    let entry = planned.walk.entry;
+    let flag = u32::from(planned.query(Step::Proceed).spare + PROCEED);
+    Ok(vec![
+        planned.query(Step::Proceed).op(entry, wave64),
+        encoded(
+            V_CMP_NE | (flag << 9) | ZERO,
+            "v_cmp_ne_u32",
+            entry,
+            wave64,
+            vgprs,
+        )?,
+        encoded(BRANCH_VCCZ, "s_cbranch_vccz", entry, wave64, vgprs)?,
+    ])
+}
+
 /// The loop that replaces a walk with a body, as the module says.
 fn body_loop(
     planned: &Planned,
@@ -310,65 +463,59 @@ fn body_loop(
         blocks[j.0].ops.truncate(j.1);
         blocks[j.0].exit = Exit::Jump(commit);
     }
-    let vcc = u32::from(VCC);
-    let (mov, name) = if wave64 {
-        (S_MOV_64, "s_mov_b64")
-    } else {
-        (S_MOV, "s_mov_b32")
-    };
-    let (save, restore) = match planned.vcc {
-        Some(keeper) => (
-            vec![encoded(
-                mov | (u32::from(keeper) << 16) | vcc,
-                name,
-                walk.entry,
-                wave64,
-                vgprs,
-            )?],
-            vec![encoded(
-                mov | (vcc << 16) | u32::from(keeper),
-                name,
-                walk.exit,
-                wave64,
-                vgprs,
-            )?],
-        ),
-        None => (Vec::new(), Vec::new()),
-    };
+    let (save, restore) = vcc_moves(planned, wave64, vgprs)?;
     blocks[e].ops = vec![planned.query(Step::Trace).op(walk.entry, wave64)];
     blocks[e].ops.extend(save);
     blocks[e].exit = Exit::Jump(head);
-    let flag = u32::from(planned.query(Step::Proceed).spare + PROCEED);
-    let test = encoded(
-        V_CMP_NE | (flag << 9) | ZERO,
-        "v_cmp_ne_u32",
-        walk.entry,
-        wave64,
-        vgprs,
-    )?;
-    let branch = encoded(BRANCH_VCCZ, "s_cbranch_vccz", walk.entry, wave64, vgprs)?;
-    let proceed = planned.query(Step::Proceed).op(walk.entry, wave64);
     let mut committed = vec![planned.query(Step::Committed).op(walk.exit, wave64)];
     committed.extend(restore);
+    let index = NodeField::InstanceIndex
+        .slot()
+        .map(|slot| candidate.spare + CANDIDATE_FIELDS + slot)
+        .ok_or("the instance index's field register")?;
+    let served = planned
+        .serve
+        .map(|registers| serving(registers, index, (body.c, body.j), wave64, vgprs))
+        .transpose()?;
+    let (serve, leave) = (
+        count + 4 + usize::from(c.1 != 0),
+        count + 5 + usize::from(c.1 != 0),
+    );
+    let mut step_ops = vec![candidate.op(body.c, wave64)];
+    let mut commit_ops = vec![planned.query(Step::Commit).op(body.j, wave64)];
+    let (step_exit, commit_exit) = match &served {
+        Some(served) => {
+            step_ops.extend(served.enter.iter().cloned());
+            commit_ops.extend(served.after.iter().cloned());
+            (
+                Exit::Jump(serve),
+                Exit::Branch {
+                    taken: serve,
+                    not_taken: leave,
+                },
+            )
+        }
+        None => (Exit::Jump(into), Exit::Jump(head)),
+    };
     let mut added = vec![
         block(
             walk.entry,
-            vec![proceed, test, branch],
+            head_ops(planned, wave64, vgprs)?,
             Exit::Branch {
                 taken: out,
                 not_taken: step,
             },
         ),
-        block(body.c, vec![candidate.op(body.c, wave64)], Exit::Jump(into)),
-        block(
-            body.j,
-            vec![planned.query(Step::Commit).op(body.j, wave64)],
-            Exit::Jump(head),
-        ),
+        block(body.c, step_ops, step_exit),
+        block(body.j, commit_ops, commit_exit),
         block(walk.exit, committed, Exit::Jump(x)),
     ];
     let tail: Vec<Block> = blocks.drain(count..).collect();
     blocks.append(&mut added);
     blocks.extend(tail);
+    if let Some(served) = served {
+        blocks.push(block(body.c, served.pass, Exit::Jump(into)));
+        blocks.push(block(body.j, served.leave, Exit::Jump(head)));
+    }
     Ok(())
 }

@@ -11,7 +11,7 @@
 //! committed hit's outputs and fields on the edge out, an output keeping
 //! its value at E where the query missed.
 
-use super::attempt::Attempt;
+use super::attempt::{Attempt, Form};
 use crate::dxil::op::Operation;
 use crate::dxil::{self, Binary, Cast, Predicate};
 use crate::emit::binding::{COPIES_POOL, FIRST_ARRAY, FIRST_STRUCTURE};
@@ -333,7 +333,8 @@ impl Attempt<'_> {
         let structure = self.out.structure(FIRST_STRUCTURE + view);
         let mut values = Vec::with_capacity(8);
         for &vgpr in &walk.ray {
-            let bits = self.query_read(op, vgpr)?;
+            let value = op.read(walk.ray_register(vgpr)).ok_or(UNREAD)?;
+            let bits = self.number(value)?;
             values.push(self.float_of(bits));
         }
         let minimum = match walk.minimum {
@@ -772,7 +773,7 @@ impl Attempt<'_> {
                             attempt.bits_of(weight)
                         }
                         Meaning::Zero => attempt.int(0),
-                        Meaning::Distance | Meaning::FrontDistance => {
+                        Meaning::Distance | Meaning::FrontDistance | Meaning::Offset => {
                             return Err("a candidate register the query cannot give");
                         }
                     });
@@ -786,7 +787,25 @@ impl Attempt<'_> {
         for (register, value) in registers.into_iter().zip(made) {
             self.write_vgpr(op, register, value, guard);
         }
+        for &(sgpr, meaning) in body.scalars {
+            let made = match meaning {
+                Meaning::Instance => self.int(1),
+                Meaning::Offset => self.int(0),
+                _ => return Err("a candidate scalar register the query cannot give"),
+            };
+            self.write_scalar(op, Register::scalar(u16::from(sgpr)), made);
+        }
         Ok(())
+    }
+
+    /// Records `made` as what `op` writes to the scalar register
+    /// `register`, alike in every lane.
+    fn write_scalar(&mut self, op: &Op, register: Register, made: dxil::Value) {
+        for &(written, value) in &op.writes {
+            if written == register {
+                self.set(value, Form::Number(made));
+            }
+        }
     }
 
     /// The dwords `emit` gives where `guard` holds, made in a block only
@@ -919,7 +938,7 @@ impl Attempt<'_> {
                     };
                     self.select(hit, weight, entry)
                 }
-                Meaning::CandidateDistance | Meaning::FrontDistance => {
+                Meaning::CandidateDistance | Meaning::FrontDistance | Meaning::Offset => {
                     return Err("an output the committed hit cannot give");
                 }
             };
