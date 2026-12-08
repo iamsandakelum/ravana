@@ -998,15 +998,16 @@ pub(crate) mod tests {
     /// Windows' order of preference.
     const FIRST_LUID: u64 = 0xA000;
 
-    /// The sizes the README's PC's panel lists, each at four rates.
-    const PANEL_SIZES: [(u32, u32); 13] = [
+    /// The sizes the README's PC's panel lists, each at three rates.
+    const PANEL_SIZES: [(u32, u32); 14] = [
         (2560, 1600),
         (2560, 1440),
+        (2048, 1536),
         (2048, 1280),
         (1920, 1200),
         (1920, 1080),
         (1680, 1050),
-        (1600, 1000),
+        (1600, 1200),
         (1600, 900),
         (1440, 900),
         (1366, 768),
@@ -1128,7 +1129,7 @@ pub(crate) mod tests {
 
     /// A made-up monitor with the identity `id`, called `device` in this
     /// start, driven by the card of preference `card`, at `size` and
-    /// `hertz`, listing each of `sizes` at four rates.
+    /// `hertz`, listing each of `sizes` at that rate, 120 and 60 Hz.
     fn monitor(
         id: MonitorId,
         device: &str,
@@ -1139,7 +1140,7 @@ pub(crate) mod tests {
         let modes: Vec<Mode> = sizes
             .iter()
             .flat_map(|&(width, height)| {
-                [hertz, 165, 120, 60].map(|hertz| Mode {
+                [hertz, 120, 60].map(|hertz| Mode {
                     width,
                     height,
                     hertz,
@@ -1425,7 +1426,7 @@ pub(crate) mod tests {
             MonitorId::new("Desk 24", "DEF5678", "", None, "5&20b&0&UID7", false),
             r"\\.\DISPLAY4",
             1,
-            ((1920, 1080), 60),
+            ((1920, 1080), 75),
             &[(1920, 1080)],
         );
         desk.place = (-1920, 0);
@@ -1439,7 +1440,7 @@ pub(crate) mod tests {
                 Mark::Info,
                 String::from(
                     "Studio 27 (ABC1234#A1B2C3D4) · 3440x1440 @ 100 Hz · native 3440x1440 · \
-                     8 modes · on the NVIDIA GeForce RTX 5070 Laptop GPU"
+                     6 modes · on the NVIDIA GeForce RTX 5070 Laptop GPU"
                 )
             ))
         );
@@ -1448,7 +1449,7 @@ pub(crate) mod tests {
             Some((
                 Mark::Info,
                 String::from(
-                    "Desk 24 (DEF5678@5&20b&0&UID7) · 1920x1080 @ 60 Hz · 4 modes · on the \
+                    "Desk 24 (DEF5678@5&20b&0&UID7) · 1920x1080 @ 75 Hz · 3 modes · on the \
                      Intel(R) UHD Graphics"
                 )
             ))
