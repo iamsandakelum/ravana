@@ -97,6 +97,9 @@ pub(crate) enum Held<'a> {
     /// A texture of this format and first level's width, height and
     /// layers, its levels these texels, seen as the view says.
     Levels(TexelFormat, [u32; 3], TextureView, &'a [Vec<u8>]),
+    /// No texture: a 2D view for reading of nothing, which reads zero and
+    /// has no size.
+    Nothing,
 }
 
 /// What a lane program is bound to besides its root constants and its
@@ -150,6 +153,8 @@ pub(crate) enum Resource {
     Buffer(Buffer),
     /// A texture.
     Texture(Texture),
+    /// None, for a view of nothing.
+    Nothing,
 }
 
 /// The dwords of such a block.
@@ -620,6 +625,9 @@ fn run(
                 ) => heap
                     .texture_view(gpu, view.slot, texture, seen, view.writable)
                     .unwrap(),
+                (Held::Nothing, Resource::Nothing) => {
+                    heap.null_texture_view(gpu, view.slot).unwrap();
+                }
                 _ => unreachable!("each view holds what it was made of"),
             }
         }
@@ -769,6 +777,7 @@ pub(crate) fn resource(gpu: &mut Gpu, view: &HeapView<'_>) -> Resource {
             }
             Resource::Texture(texture)
         }
+        Held::Nothing => Resource::Nothing,
     }
 }
 
