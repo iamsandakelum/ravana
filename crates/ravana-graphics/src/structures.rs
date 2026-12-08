@@ -491,26 +491,41 @@ pub fn on() -> bool {
 }
 
 /// What the structures' line tells of the cost budget and the instances,
+/// for Ravana's panels, all since the start.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct PanelCounts {
+    /// The card's measured time over the estimate, learnt, 1 at least.
+    pub learnt: f64,
+    /// The chunks of structure work measured past 100 ms.
+    pub slow: u64,
+    /// Of those, the chunks measured past 250 ms.
+    pub stuck: u64,
+    /// The addresses never built again after a build past 250 ms.
+    pub quarantined: u64,
+    /// The instances that named a bottom level the card had not built yet
+    /// in its order.
+    pub unbuilt: u64,
+}
+
+/// What the structures' line tells of the cost budget and the instances,
 /// read without a lock, for Ravana's panels while the title's structures
-/// are built on the host: the card's measured time over the estimate as
-/// learnt, the chunks measured past 100 ms, the addresses quarantined and
-/// the instances that named a bottom level the card had not built yet, all
-/// since the start; none otherwise.
+/// are built on the host; none otherwise.
 #[expect(
     clippy::cast_precision_loss,
     reason = "the learnt ratio's thousandths are far below 2^52"
 )]
-pub fn panel_counts() -> Option<(f64, u64, u64, u64)> {
+pub fn panel_counts() -> Option<PanelCounts> {
     if !on() {
         return None;
     }
-    let (learnt, slow, quarantined) = timing::figures();
-    Some((
-        learnt as f64 / 1_000.0,
+    let (learnt, slow, quarantined, stuck) = timing::figures();
+    Some(PanelCounts {
+        learnt: learnt as f64 / 1_000.0,
         slow,
+        stuck,
         quarantined,
-        u64::from(instances::unbuilt()),
-    ))
+        unbuilt: u64::from(instances::unbuilt()),
+    })
 }
 
 /// The card memory host structures take, read without their locks, for
