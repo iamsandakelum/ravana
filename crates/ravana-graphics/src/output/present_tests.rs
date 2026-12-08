@@ -23,6 +23,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{Interface, w};
 
 use super::draw::Shown;
+use super::places::Checked;
 use super::present::{self, InterfacePlane, Picture};
 use crate::host::Host;
 use crate::list::handoff::{Run, Side};
@@ -117,6 +118,7 @@ fn picture(host: &Host, size: (u32, u32), format: u32) -> Picture {
         view: Some(format),
         overlay: None,
         frame: None,
+        places: [Checked::default(); 2],
     }
 }
 

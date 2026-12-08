@@ -6,8 +6,9 @@
 //! and the UI targets' sizes, the pillarbox and its bars, and the shape
 //! and height of view of the two view records the game picks between. It
 //! logs them at the first read and whenever any but a height of view
-//! changes. Every read is guarded, so memory the game has not set up
-//! reads as nothing.
+//! changes, and gives the panels the view's shape and the stage each time.
+//! Every read is guarded, so memory the game has not set up reads as
+//! nothing.
 
 use std::time::Duration;
 
@@ -84,12 +85,19 @@ pub(crate) fn start(image: LoadedImage) {
     }
 }
 
-/// Reads the places once a second for ever, logging at the first read and
-/// at every change but a height of view's.
+/// Reads the places once a second for ever, giving the panels the view's
+/// shape and the stage each time, logging at the first read and at every
+/// change but a height of view's.
 fn watch(shape: &Shape, records: &ViewRecords, base: usize, getter: Getter) {
     let mut last = None;
     loop {
         let (reading, heights) = read(shape, records, base, getter);
+        if let Some(stage) = reading.screen {
+            ravana_graphics::output::shapes::set_view(
+                f32::from_bits(reading.class),
+                (stage[0], stage[1]),
+            );
+        }
         if last != Some(reading) {
             log(&reading, heights);
             last = Some(reading);

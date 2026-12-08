@@ -362,6 +362,7 @@ impl Worker {
                 second: self.extended.0.second.as_ref(),
                 lists: self.extended.0.lists,
                 relay: self.extended.0.told.relay.map(|relay| relay.landing),
+                shapes: crate::output::shapes::shapes(),
             })
         });
         let (full, measured) = if showing & STATUS != 0 {
@@ -760,14 +761,25 @@ fn tell() {
 mod tests {
     use ravana_core::overlay::PanelSize;
 
+    use std::path::PathBuf;
+    use std::time::Instant;
+
+    use ravana_core::graphics::FrameGeneration;
+
     use super::{
-        LEAST_HEIGHT, choose_folding, fold_height, inset, least_height, letter_height, letters_for,
-        scaled,
+        LEAST_HEIGHT, choose_folding, cut_to, fold_height, inset, least_height, letter_height,
+        letters_for, pill_height, scaled,
     };
-    use crate::output::overlay::fit::Pair;
-    use crate::output::overlay::paint::Look;
-    use crate::output::overlay::scenes;
+    use crate::output::overlay::fit::{self, Pair};
+    use crate::output::overlay::menu::Side;
+    use crate::output::overlay::paint::{Look, Picture, paint};
     use crate::output::overlay::sheets::Output;
+    use crate::output::overlay::{pill, scenes, status};
+
+    /// The outputs the panels are previewed on: the user's own panel, a
+    /// 21:9 and a 32:9 display, and a small one.
+    const PREVIEWED: [(u32, u32); 4] =
+        [(2_560, 1_600), (3_440, 1_440), (5_120, 1_440), (1_280, 720)];
 
     /// The rows' letters follow the display's scale: thirteen points at
     /// the medium size, 30 pixels at 175 per cent, 26 at 150 and 17 at
@@ -791,7 +803,7 @@ mod tests {
     /// The rectangles of what `plan` places at letters `height` high, the
     /// counter `counter` drawn at 30: left, top, right and bottom.
     fn rectangles(
-        plan: &crate::output::overlay::fit::Plan,
+        plan: &fit::Plan,
         look: &Look,
         (room, at): (Pair, u32),
         counter: Option<Pair>,
@@ -848,7 +860,7 @@ mod tests {
                 format: 28,
             };
             let full = scenes::full(output);
-            let beside = scenes::more_beside(&crate::output::overlay::status::facts(&full));
+            let beside = scenes::more_beside(&status::facts(&full));
             for (dpi, size) in [168, 144, 96]
                 .into_iter()
                 .flat_map(|dpi| PanelSize::ALL.map(|size| (dpi, size)))
@@ -911,6 +923,114 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    /// The four panels as each output of [`PREVIEWED`] shows them, for a
+    /// look by eye: with `RAVANA_PREVIEW_DIR` set, each is written there as
+    /// `panels-<width>x<height>.png`, the counter, the full panel, the
+    /// extended figures beside it and the settings menu at their places
+    /// over black, at the user's 150 per cent and the medium size, every
+    /// one inside the output and none over another.
+    #[test]
+    fn previews_the_panels() {
+        let Some(folder) = std::env::var_os("RAVANA_PREVIEW_DIR").map(PathBuf::from) else {
+            return;
+        };
+        let mut kept = Vec::new();
+        let start = letter_height(144, PanelSize::Medium);
+        let readable = least_height(144).min(start);
+        for (width, height) in PREVIEWED {
+            let output = Output {
+                width,
+                height,
+                format: 28,
+            };
+            let full = scenes::full(output);
+            let beside = scenes::more_beside(&status::facts(&full));
+            let counter = status::counter(&scenes::summary(), Some(2.0), FrameGeneration::Dlss2x);
+            let mut pictures: [Picture; 4] = Default::default();
+            assert!(pill::paint(
+                &counter.pieces,
+                counter.dot,
+                pill_height(start),
+                &mut pictures[0]
+            ));
+            let pill_size = Some(((pictures[0].width, pictures[0].height), start));
+            let mut menu = Side::new();
+            assert!(menu.wake(&scenes::machine(), Some(output), Instant::now()));
+            let fold_at = fold_height(&mut kept, (output, start, readable), pill_size, Some(&full));
+            let (letters, plan) = choose_folding(
+                &mut kept,
+                (output, start, readable),
+                pill_size,
+                (Some(&full), Some(&beside)),
+                (Some(menu.columns()), fold_at),
+            )
+            .unwrap();
+            assert!(plan.fits, "{width}x{height}");
+            assert!(pill::paint(
+                &counter.pieces,
+                counter.dot,
+                pill_height(letters),
+                &mut pictures[0]
+            ));
+            let at = inset(letters);
+            let glyphs = letters_for(&mut kept, letters).unwrap();
+            let look = Look::of(glyphs);
+            let mut corners = plan.corners;
+            corners[0] = Some((at, at));
+            for (panel, picture) in [&plan.full, &plan.more]
+                .into_iter()
+                .zip(&mut pictures[1..3])
+            {
+                if let Some(panel) = panel {
+                    paint(panel, glyphs, &look, picture);
+                }
+            }
+            if let Some(most) = plan.menu {
+                let (wide, _) = menu.paint(output, (glyphs, &look), at, most, &mut pictures[3]);
+                corners[3] = Some((fit::menu_left(width, at, plan.right, wide), at));
+            }
+            cut_to(output, at, &mut corners, &mut pictures);
+            let placed: Vec<[u32; 4]> = pictures
+                .iter()
+                .zip(corners)
+                .filter_map(|(picture, corner)| {
+                    let (left, top) = corner?;
+                    Some([left, top, left + picture.width, top + picture.height])
+                })
+                .collect();
+            assert_eq!(placed.len(), 4, "{width}x{height}");
+            for (index, rect) in placed.iter().enumerate() {
+                assert!(
+                    rect[2] <= width && rect[3] <= height,
+                    "{width}x{height}: {rect:?}"
+                );
+                for other in &placed[index + 1..] {
+                    let apart = rect[2] <= other[0]
+                        || other[2] <= rect[0]
+                        || rect[3] <= other[1]
+                        || other[3] <= rect[1];
+                    assert!(apart, "{width}x{height}: {rect:?} {other:?}");
+                }
+            }
+            let mut rgb = vec![0_u8; usize::try_from(width * height * 3).unwrap()];
+            for (picture, corner) in pictures.iter().zip(corners) {
+                let Some((left, top)) = corner else {
+                    continue;
+                };
+                for row in 0..picture.height {
+                    for column in 0..picture.width {
+                        let from = usize::try_from(row * picture.width + column).unwrap();
+                        let to =
+                            usize::try_from(((top + row) * width + left + column) * 3).unwrap();
+                        rgb[to..to + 3].copy_from_slice(&picture.pixels[from]);
+                    }
+                }
+            }
+            let png = crate::output::capture::pixels::png(width, height, &rgb);
+            std::fs::write(folder.join(format!("panels-{width}x{height}.png")), png).unwrap();
         }
     }
 }

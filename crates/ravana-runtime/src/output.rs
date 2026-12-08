@@ -12,6 +12,9 @@
 //! upscaler gets its scene capped at the console's pixel count, and only
 //! while `RAVANA_SCENE_CAP` is not 0. At shapes other than 16:9 the game's
 //! view class follows the stage's shape unless `RAVANA_VIEW_SHAPE` is 0.
+//! With `RAVANA_HUD_SHAPE` at 0 the menus and HUD keep the console's 3840
+//! by 2160 stage, which the card draws centred at 16:9, while the view
+//! still widens to the output's shape.
 //! For a size the game's table of display modes does not list, the
 //! console's display then lists that size as its mode. `auto` follows
 //! the monitor the game goes on, at the size its full screen shows.
@@ -23,7 +26,7 @@ use ravana_core::switches::{Flag, Rule, Text};
 use ravana_core::{Console, Output};
 use ravana_platform::process::record;
 use ravana_title::output::{
-    Patch, Request, Scene, buffers, listed, patches, pool, scene_scale, stage,
+    Patch, Request, Scene, buffers, listed, patches, pool_with, scene_scale,
 };
 use windows::Win32::System::Diagnostics::Debug::FlushInstructionCache;
 use windows::Win32::System::Memory::{
@@ -43,6 +46,10 @@ static VIEW_SHAPE: Flag = Flag::new("RAVANA_VIEW_SHAPE", Rule::OnUnlessZero);
 /// Whether the game's own upscaler draws no more pixels than the console's
 /// scene on a larger output: `RAVANA_SCENE_CAP`, on unless 0.
 static SCENE_CAP: Flag = Flag::new("RAVANA_SCENE_CAP", Rule::OnUnlessZero);
+
+/// Whether the menus and HUD are laid out on a stage of the output's
+/// shape: `RAVANA_HUD_SHAPE`, on unless 0, which keeps the console's.
+static HUD_SHAPE: Flag = Flag::new("RAVANA_HUD_SHAPE", Rule::OnUnlessZero);
 
 /// Gives the game in `image` the output the launcher asked for, on
 /// `console`, and logs what it makes.
@@ -67,6 +74,7 @@ pub(crate) fn apply(image: LoadedImage, console: Console) {
             SCENE_CAP.on(),
         ),
         view_shape: VIEW_SHAPE.on(),
+        hud_shape: HUD_SHAPE.on(),
     };
     let (width, height) = size;
     let Some(changes) = patches(&request) else {
@@ -86,12 +94,15 @@ pub(crate) fn apply(image: LoadedImage, console: Console) {
     if !listed(size) {
         ravana_graphics::dxgi::list_output(size);
     }
-    let (stage_width, stage_height) = stage(size);
+    let (stage_width, stage_height) = request.stage();
+    if !changes.is_empty() {
+        ravana_graphics::output::shapes::plan_stage(request.stage());
+    }
     let places: Vec<&str> = changes.iter().map(|patch| patch.what).collect();
     let pool_mib = if changes.is_empty() {
         None
     } else {
-        pool(size, request.buffers).map(|bytes| bytes >> 20)
+        pool_with(request.stage(), size, request.buffers).map(|bytes| bytes >> 20)
     };
     tracing::info!(
         target: "display",
@@ -215,20 +226,30 @@ mod tests {
     /// image: the class is the screen's width over its height, read at
     /// every call, and the game's 16/9 while the height is 0; the test
     /// holds for a class of 16/9 or wider and fails for a narrower one.
+    /// With the console's stage kept, the class is the output's 3440 over
+    /// 1440 whatever the screen holds, and the test is the same.
     #[test]
     fn the_class_code_runs_as_written() {
+        class_code_runs(true);
+        class_code_runs(false);
+    }
+
+    /// [`the_class_code_runs_as_written`] for a stage of the output's
+    /// shape, `hud_shape`, or the console's.
+    fn class_code_runs(hud_shape: bool) {
         let written = patches(&Request {
             size: (3440, 1440),
             buffers: 2,
             scene: Scene::Whole,
             view_shape: true,
+            hud_shape,
         })
         .unwrap();
         let code: Vec<_> = written
             .iter()
             .filter(|patch| ["view class getter", "view class", "16:9 test"].contains(&patch.what))
             .collect();
-        assert_eq!(code.len(), 3);
+        assert_eq!(code.len(), if hud_shape { 3 } else { 2 });
         let place = |what: &str| {
             let patch = code.iter().find(|patch| patch.what == what).unwrap();
             usize::try_from(patch.rva).unwrap()
@@ -263,12 +284,14 @@ mod tests {
         let class =
             unsafe { std::mem::transmute::<usize, Class>(at(place("view class getter")).addr()) };
         let wide = unsafe { std::mem::transmute::<usize, Wide>(at(place("16:9 test")).addr()) };
-        for (width, height, expected) in [
+        let output = 3440.0_f32 / 1440.0;
+        for (width, height, live) in [
             (3440_u32, 1440_u32, 3440.0_f32 / 1440.0),
             (2560, 1600, 2560.0 / 1600.0),
             (5120, 1440, 5120.0 / 1440.0),
             (2560, 0, sixteen_nine),
         ] {
+            let expected = if hud_shape { live } else { output };
             let sides = [width.to_le_bytes(), height.to_le_bytes()].concat();
             unsafe { at(screen).copy_from_nonoverlapping(sides.as_ptr(), sides.len()) };
             let found = unsafe { class() };
@@ -324,12 +347,13 @@ mod tests {
                 .filter(|size| takes(*size))
         });
         let mut seen = 0_usize;
-        for size in sizes {
+        for (size, hud_shape) in sizes.flat_map(|size| [(size, true), (size, false)]) {
             let request = Request {
                 size,
                 buffers: 2,
                 scene: Scene::Whole,
                 view_shape: true,
+                hud_shape,
             };
             let written = patches(&request).unwrap();
             for &(quality, scale, _) in &upscalers {
@@ -347,7 +371,7 @@ mod tests {
             }
             seen += 1;
         }
-        assert!(seen > 10_000);
+        assert!(seen > 20_000);
     }
 
     /// Every size auto gives a display of its own shape, from 640x480 to

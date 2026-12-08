@@ -21,7 +21,11 @@
 //! - at shapes other than 16:9, its view class becomes the stage's own
 //!   width over height, read at every call, and its sixteen-by-nine test
 //!   takes any class at least that wide, so the cameras keep their height
-//!   of view and widen it, and their frustums cover the whole picture.
+//!   of view and widen it, and their frustums cover the whole picture;
+//! - or, asked to keep the console's stage, its menus and HUD keep their
+//!   3840 by 2160 layout, which Ravana draws centred in the output at 16:9,
+//!   while the class's getter gives the output's width over its height to
+//!   the cameras alone: every place that reads it works in the view.
 //!
 //! Each place is checked to hold what the known build has there before
 //! anything is written: data by its bytes, code by its BLAKE3 hash, so none
@@ -92,6 +96,22 @@ pub struct Request {
     /// Whether the view class follows the stage's shape where that is not
     /// 16:9.
     pub view_shape: bool,
+    /// Whether the menus and HUD are laid out on a stage of the output's
+    /// shape; else on the console's 3840 by 2160, drawn centred at 16:9.
+    pub hud_shape: bool,
+}
+
+impl Request {
+    /// The stage the menus and HUD are laid out on: of the output's shape,
+    /// or the console's own.
+    #[must_use]
+    pub fn stage(&self) -> (u32, u32) {
+        if self.hud_shape {
+            stage(self.size)
+        } else {
+            CONSOLE_STAGE
+        }
+    }
 }
 
 /// The sizes the game's table of display modes lists, in its order.
@@ -185,6 +205,10 @@ const CLASS_GETTER: u32 = 0x0073_C0D0;
 
 /// The getter's bytes with its padding.
 const CLASS_GETTER_BYTES: usize = 16;
+
+/// Where in the getter's bytes its ratio lies when it gives one: after its
+/// load, its `ret` and padding, the last four of its sixteen.
+const RATIO_AT: usize = CLASS_GETTER_BYTES - 4;
 
 /// The BLAKE3 hash of the getter's bytes in the known build.
 const CLASS_GETTER_HASH: &str = "d592b9c03ca1708ad171b98b7812f0cf755f6f420a6021805b3640d5d6707ab9";
@@ -326,6 +350,14 @@ fn sixteen_by_nine((width, height): (u32, u32)) -> bool {
     u64::from(width) * 9 == u64::from(height) * 16
 }
 
+/// `width` over `height` as a float; none for a side past 65535 or a
+/// height of 0.
+fn ratio((width, height): (u32, u32)) -> Option<f32> {
+    let side = |value: u32| u16::try_from(value).ok().map(f32::from);
+    let (across, down) = (side(width)?, side(height)?);
+    (down > 0.0).then(|| across / down)
+}
+
 /// `value` rounded up to a whole multiple of 8.
 fn eighths(value: u64) -> u32 {
     u32::try_from(value.next_multiple_of(8)).unwrap_or(u32::MAX)
@@ -362,7 +394,14 @@ fn tiled((width, height): (u32, u32)) -> u64 {
 /// the game's leftover check allows.
 #[must_use]
 pub fn pool(size: (u32, u32), buffers: u32) -> Option<u32> {
-    let bytes = u64::from(buffers) * (tiled(stage(size)) + tiled(size));
+    pool_with(stage(size), size, buffers)
+}
+
+/// The UI pool for an output of `size` laid out on `stage`, with `buffers`
+/// of each, as [`pool`] works it out.
+#[must_use]
+pub fn pool_with(stage: (u32, u32), size: (u32, u32), buffers: u32) -> Option<u32> {
+    let bytes = u64::from(buffers) * (tiled(stage) + tiled(size));
     u32::try_from(bytes.next_multiple_of(POOL_STEP)).ok()
 }
 
@@ -467,6 +506,19 @@ fn getter_jump() -> Option<Vec<u8>> {
         .filled(CLASS_GETTER_BYTES, INT3)
 }
 
+/// The getter giving `ratio`, the output's width over its height, kept in
+/// its own padding after the `ret`, so every place that reads the class
+/// works in the output's shape whatever the stage.
+fn getter_ratio(ratio: f32) -> Option<Vec<u8>> {
+    let at = u32::try_from(RATIO_AT).ok()?;
+    let mut bytes = Code::at(CLASS_GETTER)
+        .then_to(&LOAD_XMM0, CLASS_GETTER + at)?
+        .then(&[RET])
+        .filled(RATIO_AT, INT3)?;
+    bytes.extend_from_slice(&ratio.to_le_bytes());
+    Some(bytes)
+}
+
 /// The shape test of the class in `xmm0`: true for any class at least
 /// 16/9, so wider shapes keep the cameras' height of view, and narrower
 /// ones keep the game's own widening; it reads `xmm0` alone.
@@ -544,14 +596,15 @@ pub fn patches(request: &Request) -> Option<Vec<Patch>> {
     copy_stock.extend_from_slice(&VZEROUPPER);
     let mut pool_stock = vec![MOV_ECX];
     pool_stock.extend_from_slice(&SERIES_X_POOL.to_le_bytes());
+    let stage = request.stage();
     let mut pool_bytes = vec![MOV_ECX];
-    pool_bytes.extend_from_slice(&pool(size, request.buffers)?.to_le_bytes());
+    pool_bytes.extend_from_slice(&pool_with(stage, size, request.buffers)?.to_le_bytes());
     let mut all = vec![
         Patch {
             what: "settings",
             rva: CAVE,
             stock: Stock::Bytes(vec![INT3; CAVE_BYTES]),
-            bytes: cave(stage(size), size)?,
+            bytes: cave(stage, size)?,
         },
         Patch {
             what: "settings copy",
@@ -580,7 +633,7 @@ pub fn patches(request: &Request) -> Option<Vec<Patch>> {
             bytes: entry(size),
         });
     }
-    if request.view_shape && !sixteen_by_nine(size) {
+    if request.view_shape && !sixteen_by_nine(size) && request.hud_shape {
         all.push(Patch {
             what: "view class getter",
             rva: CLASS_GETTER,
@@ -593,6 +646,16 @@ pub fn patches(request: &Request) -> Option<Vec<Patch>> {
             stock: Stock::Hash(CLASS_BODY_HASH),
             bytes: class_body()?,
         });
+    }
+    if request.view_shape && !sixteen_by_nine(size) && !request.hud_shape {
+        all.push(Patch {
+            what: "view class getter",
+            rva: CLASS_GETTER,
+            stock: Stock::Hash(CLASS_GETTER_HASH),
+            bytes: getter_ratio(ratio(size)?)?,
+        });
+    }
+    if request.view_shape && !sixteen_by_nine(size) {
         all.push(Patch {
             what: "16:9 test",
             rva: SIXTEEN_NINE_TEST,

@@ -55,6 +55,7 @@ use super::hold::{self, Hold};
 use super::logo::Splash;
 use super::meter;
 use super::overlay::{self, Output, Recorded, Shown as Panels};
+use super::places::{self, Checked};
 use super::plan::{self, Given, Overlay, Path, Plan, plan};
 use super::route::{Route, Showing};
 use super::scene::{SCENE_REST, Scene};
@@ -77,6 +78,10 @@ const AHEAD: usize = 3;
 
 /// Whether presents may ask to go out between refreshes.
 static TEARING: Flag = Flag::new("RAVANA_TEARING", Rule::OnUnlessZero);
+
+/// Whether each plane is drawn from the part of its texture its entry
+/// names into the place it names: `RAVANA_PLANE_PLACES`, on unless 0.
+static PLANE_PLACES: Flag = Flag::new("RAVANA_PLANE_PLACES", Rule::OnUnlessZero);
 
 /// The title's window, once the runtime gives it, as an address.
 static WINDOW: AtomicUsize = AtomicUsize::new(0);
@@ -119,6 +124,9 @@ pub struct Picture {
     pub overlay: Option<InterfacePlane>,
     /// The title's frame it shows, when known.
     pub frame: Option<u64>,
+    /// The base's and the interface plane's rectangles as the title's
+    /// entries give them, checked: the whole of each where none is given.
+    pub places: [Checked; 2],
 }
 
 /// The interface plane a present is given over its base: its PC texture
@@ -520,6 +528,7 @@ impl Presenter {
                     [(&picture.shown, format), interface],
                     target,
                     (composer, slot),
+                    picture.places,
                 );
             }
             (Path::Scaled, Some(format), _, Some(composer)) => draw::record_scaled(
@@ -1036,7 +1045,7 @@ fn show_keeping(picture: &Picture, kept: Vec<Arc<PcTexture>>) -> bool {
         return false;
     };
     let mut given = Given {
-        picture: picture.shown.size,
+        picture: shown_part(picture),
         format: picture.format,
         base_view: picture.view,
         overlay,
@@ -1080,6 +1089,16 @@ fn show_keeping(picture: &Picture, kept: Vec<Arc<PcTexture>>) -> bool {
         ..planned
     };
     made.show(host, &fresh, picture, kept)
+}
+
+/// The size of the part of `picture`'s base shown: the part its source
+/// rectangle names where it comes with an interface plane, as such planes
+/// are drawn each from its part, and else its whole texture.
+fn shown_part(picture: &Picture) -> (u32, u32) {
+    match (&picture.overlay, picture.places[0].source) {
+        (Some(_), Some([left, top, right, bottom])) => (right - left, bottom - top),
+        _ => picture.shown.size,
+    }
 }
 
 /// The PC copy of the title's texture at `address`, as a present shows
@@ -1176,12 +1195,29 @@ pub fn show_present(present: &Present) -> bool {
             shown: shown.clone(),
             view: *view,
         });
+    let interface_size = overlay.as_ref().map(|plane| plane.shown.size);
+    let [base_placement, interface_placement] = present.placements;
+    places::publish(
+        (base_placement, shown.size),
+        interface_size.map(|size| (interface_placement, size)),
+    );
+    let places = if PLANE_PLACES.on() {
+        [
+            Checked::of(base_placement, shown.size),
+            interface_size.map_or_else(Checked::default, |size| {
+                Checked::of(interface_placement, size)
+            }),
+        ]
+    } else {
+        [Checked::default(); 2]
+    };
     let picture = Picture {
         shown,
         format,
         view,
         overlay,
         frame: Some(present.frame),
+        places,
     };
     let mut kept = vec![base];
     kept.extend(interface.map(|(copy, ..)| copy));

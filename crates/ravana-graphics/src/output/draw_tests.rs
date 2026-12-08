@@ -15,7 +15,7 @@ use windows::Win32::Graphics::Direct3D12::{
     D3D12_RESOURCE_STATE_GENERIC_READ, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
     D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATES, D3D12_TEXTURE_COPY_LOCATION,
     D3D12_TEXTURE_COPY_LOCATION_0, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-    D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+    D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, D3D12_TEXTURE_LAYOUT_ROW_MAJOR, D3D12_VIEWPORT,
     ID3D12CommandAllocator, ID3D12DescriptorHeap, ID3D12GraphicsCommandList, ID3D12Resource,
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
@@ -27,8 +27,11 @@ use windows::core::Interface;
 use super::capture::Copy;
 use super::composer::Composer;
 use super::draw::{self, Shown, Target};
+use super::fit::{Place, within};
+use super::places::Checked;
 use super::plan::{self, Given, Overlay, Path, plan};
 use crate::host::Host;
+use crate::queue::present::Placement;
 
 /// One drawing test at a time on a card.
 pub(super) static CARD: Mutex<()> = Mutex::new(());
@@ -466,7 +469,14 @@ fn composes_and_scales_pictures() {
         };
         let (_allocator, list) = open_list(&host);
         let planes = [(&shown, 28), (&interface, 28)];
-        draw::record_composed(&list, &together, planes, into, (&mut composer, 0));
+        draw::record_composed(
+            &list,
+            &together,
+            planes,
+            into,
+            (&mut composer, 0),
+            [Checked::default(); 2],
+        );
         draw::finish(&list, into);
         run(&host, &list);
         for (row, line) in (0_u32..).zip(&pixels(&host, &both)) {
@@ -480,6 +490,307 @@ fn composes_and_scales_pictures() {
                     near(pixel, wanted),
                     "composed at {column}, {row}: {pixel:?}"
                 );
+            }
+        }
+    }
+}
+
+/// A plane of a test: its width and height, and its pixel at each column
+/// and row.
+type Filled = ((u32, u32), fn(u32, u32) -> [u8; 4]);
+
+/// A case of the own-shape test: the scene's size, the interface, the
+/// screen's size and the interface's own place wanted.
+type Case = ((u32, u32), Filled, (u32, u32), Place);
+
+/// A byte of a test pixel from a small count.
+fn mark(value: u32) -> u8 {
+    u8::try_from(value).unwrap()
+}
+
+/// The scene's pixel in the own-shape test: marked by its column and row,
+/// opaque.
+fn scenery(column: u32, row: u32) -> [u8; 4] {
+    [0x20, mark(column * 5 + 3), mark(row * 11 + 5), 255]
+}
+
+/// The pixel of a scene twice as wide in the placed test: marked by its
+/// column and row, opaque.
+fn broad(column: u32, row: u32) -> [u8; 4] {
+    [0x30, mark(column * 3 + 2), mark(row * 11 + 5), 255]
+}
+
+/// The interface's pixel in the own-shape test: opaque and marked by its
+/// column and row on one square in two, clear on the rest, so both where
+/// it lands and the scene through it read.
+fn cell(column: u32, row: u32) -> [u8; 4] {
+    if (column + row).is_multiple_of(2) {
+        [mark(column * 7 + 1), mark(row * 13 + 1), 0x40, 255]
+    } else {
+        [0, 0, 0, 0]
+    }
+}
+
+/// The interface of [`cell`]s at twice their size, each in a square of
+/// four pixels.
+fn doubled(column: u32, row: u32) -> [u8; 4] {
+    cell(column / 2, row / 2)
+}
+
+/// A scene of `scene` filled with [`scenery`] and the interface plane
+/// `interface` drawn together on `host` by `composer` into a back buffer
+/// of `screen`, as a present plans it: the picture's place, the
+/// interface's own and the buffer's pixels.
+fn composed_on(
+    (host, composer): (&Host, &mut Composer),
+    scene: (u32, u32),
+    interface: Filled,
+    screen: (u32, u32),
+) -> (Place, Place, Vec<Vec<[u8; 4]>>) {
+    let together = plan(&Given {
+        picture: scene,
+        format: 28,
+        base_view: Some(28),
+        overlay: Overlay::Drawable(28),
+        composer: plan::Composer::Ready,
+        chain: Some((screen.0, screen.1, 28)),
+        client: Some(screen),
+    })
+    .unwrap();
+    assert_eq!(together.path, Path::Composed);
+    let base = Shown {
+        resource: filled(host, scene, scenery),
+        state: D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+        size: scene,
+    };
+    let over = Shown {
+        resource: filled(host, interface.0, interface.1),
+        state: D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+        size: interface.0,
+    };
+    let (target, heap) = render_target(host, screen);
+    let into = Target {
+        resource: &target,
+        view: unsafe { heap.GetCPUDescriptorHandleForHeapStart() },
+    };
+    let (_allocator, list) = open_list(host);
+    let planes = [(&base, 28), (&over, 28)];
+    draw::record_composed(
+        &list,
+        &together,
+        planes,
+        into,
+        (composer, 0),
+        [Checked::default(); 2],
+    );
+    draw::finish(&list, into);
+    run(host, &list);
+    let place = together.place;
+    (place, within(interface.0, place), pixels(host, &target))
+}
+
+/// The pixel a composed back buffer holds at `column` and `row`, the
+/// picture at `place` and the interface of [`cell`]s at `own`, drawn as
+/// the console's display lays one plane over the other: black around the
+/// picture, the interface's opaque pixels and the scene through its clear
+/// ones within its own place, the scene alone elsewhere.
+fn laid_at(place: Place, own: Place, (column, row): (u32, u32)) -> [u8; 4] {
+    let inside = |at: Place| {
+        (at.left..at.left + at.width).contains(&column)
+            && (at.top..at.top + at.height).contains(&row)
+    };
+    if !inside(place) {
+        return BLACK_READ;
+    }
+    let below = scenery(column - place.left, row - place.top);
+    if !inside(own) {
+        return below;
+    }
+    let over = cell(column - own.left, row - own.top);
+    if over[3] == 255 { over } else { below }
+}
+
+/// On WARP and the card, an interface plane of another shape than the
+/// scene's is drawn at its own, centred over the scene and never
+/// stretched, pixel for pixel: a 16:9 interface over a 21:9 scene, itself
+/// shown between bars on a taller screen, with the scene alone at its
+/// sides, and over a 16:10 scene with the scene alone above and below it;
+/// a 16:9 interface of twice the size over a 16:9 scene is drawn over all
+/// of it, as before.
+#[test]
+fn draws_the_interface_at_its_own_shape() {
+    let _turn = CARD.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut adapters = vec![warp()];
+    if let Some(card) = crate::adapter::chosen() {
+        adapters.push(card.adapter);
+    }
+    let at = |left, top, width, height| Place {
+        left,
+        top,
+        width,
+        height,
+    };
+    let cases: [Case; 3] = [
+        ((42, 18), ((32, 18), cell), (42, 22), at(5, 2, 32, 18)),
+        ((32, 20), ((32, 18), cell), (32, 20), at(0, 1, 32, 18)),
+        ((32, 18), ((64, 36), doubled), (32, 18), at(0, 0, 32, 18)),
+    ];
+    for adapter in adapters {
+        let host = Host::on(Some(&adapter)).unwrap();
+        let mut composer = Composer::new(host.device(), 28).unwrap();
+        for (scene, interface, screen, wanted) in cases {
+            let (place, own, shown) = composed_on((&host, &mut composer), scene, interface, screen);
+            assert_eq!(own, wanted, "{scene:?} under {:?}", interface.0);
+            let size = (usize::try_from(screen.0), usize::try_from(screen.1));
+            assert_eq!((Ok(shown[0].len()), Ok(shown.len())), size);
+            for (row, line) in (0_u32..).zip(&shown) {
+                for (column, &pixel) in (0_u32..).zip(line) {
+                    assert_eq!(
+                        pixel,
+                        laid_at(place, own, (column, row)),
+                        "{scene:?} under {:?} at {column}, {row}",
+                        interface.0
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// On WARP and the card, planes the title gives a source rectangle and a
+/// destination are each drawn from their part into their place, pixel for
+/// pixel: the middle half of a scene twice the screen's width over the
+/// whole picture, and an interface of half the screen's width into the
+/// middle half of it, its opaque squares over the scene and the scene
+/// through the rest, the scene alone at its sides.
+#[test]
+fn draws_each_plane_from_its_part_into_its_place() {
+    let _turn = CARD.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut adapters = vec![warp()];
+    if let Some(card) = crate::adapter::chosen() {
+        adapters.push(card.adapter);
+    }
+    let screen = (32, 18);
+    let rects = |source: Option<[i32; 4]>, place: Option<[f32; 4]>| Placement { source, place };
+    let checked = [
+        Checked::of(rects(Some([16, 0, 48, 18]), None), (64, 18)),
+        Checked::of(rects(None, Some([0.25, 0.0, 0.75, 1.0])), (16, 18)),
+    ];
+    for adapter in adapters {
+        let host = Host::on(Some(&adapter)).unwrap();
+        let mut composer = Composer::new(host.device(), 28).unwrap();
+        let together = plan(&Given {
+            picture: screen,
+            format: 28,
+            base_view: Some(28),
+            overlay: Overlay::Drawable(28),
+            composer: plan::Composer::Ready,
+            chain: Some((screen.0, screen.1, 28)),
+            client: Some(screen),
+        })
+        .unwrap();
+        let base = Shown {
+            resource: filled(&host, (64, 18), broad),
+            state: D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+            size: (64, 18),
+        };
+        let over = Shown {
+            resource: filled(&host, (16, 18), cell),
+            state: D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+            size: (16, 18),
+        };
+        let (target, heap) = render_target(&host, screen);
+        let into = Target {
+            resource: &target,
+            view: unsafe { heap.GetCPUDescriptorHandleForHeapStart() },
+        };
+        let (_allocator, list) = open_list(&host);
+        let planes = [(&base, 28), (&over, 28)];
+        draw::record_composed(&list, &together, planes, into, (&mut composer, 0), checked);
+        draw::finish(&list, into);
+        run(&host, &list);
+        for (row, line) in (0_u32..).zip(&pixels(&host, &target)) {
+            for (column, &pixel) in (0_u32..).zip(line) {
+                let below = broad(column + 16, row);
+                let wanted = if (8..24).contains(&column) {
+                    let laid = cell(column - 8, row);
+                    if laid[3] == 255 { laid } else { below }
+                } else {
+                    below
+                };
+                assert_eq!(pixel, wanted, "at {column}, {row}");
+            }
+        }
+    }
+}
+
+/// On WARP and the card, a stage of another shape than its target is
+/// drawn at the place the interface composite's fit gives it, pixel for
+/// pixel: a 16:9 stage of 32 by 18 over the whole of a 42 by 18 target
+/// lands in the 32 columns from the fifth, whole and unstretched, the
+/// target black around it.
+#[test]
+fn draws_a_stage_of_another_shape_centred() {
+    let _turn = CARD.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut adapters = vec![warp()];
+    if let Some(card) = crate::adapter::chosen() {
+        adapters.push(card.adapter);
+    }
+    let (stage, screen) = ((32, 18), (42, 18));
+    let whole = D3D12_VIEWPORT {
+        TopLeftX: 0.0,
+        TopLeftY: 0.0,
+        Width: 42.0,
+        Height: 18.0,
+        MinDepth: 0.0,
+        MaxDepth: 1.0,
+    };
+    let place = crate::draw::canvas::stage_place(stage, screen, Some(whole)).unwrap();
+    assert_eq!(
+        place,
+        Place {
+            left: 5,
+            top: 0,
+            width: 32,
+            height: 18
+        }
+    );
+    for adapter in adapters {
+        let host = Host::on(Some(&adapter)).unwrap();
+        let mut composer = Composer::new(host.device(), 28).unwrap();
+        let fitted = plan(&Given {
+            picture: stage,
+            format: 28,
+            base_view: Some(28),
+            overlay: Overlay::Absent,
+            composer: plan::Composer::Ready,
+            chain: Some((screen.0, screen.1, 28)),
+            client: Some(screen),
+        })
+        .unwrap();
+        assert_eq!(fitted.place, place);
+        let shown = Shown {
+            resource: filled(&host, stage, scenery),
+            state: D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+            size: stage,
+        };
+        let (target, heap) = render_target(&host, screen);
+        let into = Target {
+            resource: &target,
+            view: unsafe { heap.GetCPUDescriptorHandleForHeapStart() },
+        };
+        let (_allocator, list) = open_list(&host);
+        draw::record_scaled(&list, &fitted, (&shown, 28), into, (&mut composer, 0));
+        draw::finish(&list, into);
+        run(&host, &list);
+        for (row, line) in (0_u32..).zip(&pixels(&host, &target)) {
+            for (column, &pixel) in (0_u32..).zip(line) {
+                let wanted = if (5..37).contains(&column) {
+                    scenery(column - 5, row)
+                } else {
+                    BLACK_READ
+                };
+                assert_eq!(pixel, wanted, "at {column}, {row}");
             }
         }
     }
