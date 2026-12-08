@@ -21,7 +21,14 @@
 //! on unless 0, the copies of a submission land side by side on the
 //! landing helpers, an object's on one of them, the write log told of them
 //! all at once after; the line a second tells what a landing's parts
-//! took: the write, the notes and the digest.
+//! took: the write, the notes and the digest. With
+//! `RAVANA_READBACKS_LIGHT`, on unless 0, a landing asks nothing of
+//! Windows: it writes through Ravana's own view of the object's memory
+//! where one view shows all of it, so no guard opens and nothing faults,
+//! the log told of those pages together as the card's landings tell it,
+//! and a landing of a whole object takes its digest of the bytes it
+//! landed, reading neither title memory nor its protection; a landing of
+//! part of one digests a copy of its title memory that a fault ends.
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -50,6 +57,25 @@ static READBACKS: Flag = Flag::new("RAVANA_READBACKS", Rule::OnlyIfOne);
 /// Whether a submission's copies land side by side on the landing helpers:
 /// `RAVANA_READBACKS_WIDE`, on unless 0.
 static WIDE: Flag = Flag::new("RAVANA_READBACKS_WIDE", Rule::OnUnlessZero);
+
+/// Whether a landing asks nothing of Windows: `RAVANA_READBACKS_LIGHT`, on
+/// unless 0.
+static LIGHT: Flag = Flag::new("RAVANA_READBACKS_LIGHT", Rule::OnUnlessZero);
+
+/// A test's word on light landings: 0 as the switch says, 1 off, 2 on.
+#[cfg(test)]
+pub(crate) static LIGHT_TESTED: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Whether a landing asks nothing of Windows, a test's word first.
+fn light() -> bool {
+    #[cfg(test)]
+    match LIGHT_TESTED.load(Ordering::Relaxed) {
+        1 => return false,
+        2 => return true,
+        _ => {}
+    }
+    LIGHT.on()
+}
 
 /// A test's word on landing side by side: 0 as the switch says, 1 one at a
 /// time, 2 side by side.
@@ -206,10 +232,14 @@ enum Counted {
     DigestMicros = 20,
     /// Submissions whose copies landed side by side.
     WideLandings = 21,
+    /// Landings written through Ravana's own view of the object's memory.
+    OwnView = 22,
+    /// Digests taken of the bytes a landing of a whole object landed.
+    DigestLanded = 23,
 }
 
 /// How many kinds [`COUNTS`] counts.
-const COUNTED: usize = 22;
+const COUNTED: usize = 24;
 
 /// What was counted since the meter last spoke.
 static COUNTS: [AtomicU64; COUNTED] = [const { AtomicU64::new(0) }; COUNTED];
@@ -396,6 +426,34 @@ fn lock_object(lock: &Lock) -> Option<Arc<Object>> {
 /// none where it cannot be read in place.
 fn title_digest(start: usize, length: usize) -> Option<u64> {
     crate::resource::copies::digest_in_place(start, length).map(|digest| digest.max(1))
+}
+
+/// The digest of an object's title memory at `at` once a landing wrote
+/// `bytes`, all of it, there, never 0: taken of the bytes landed, reading
+/// neither title memory nor its protection; none where book views show
+/// any of it, as the digest in place gives none there.
+fn landed_digest(at: usize, bytes: &[u8]) -> Option<u64> {
+    let mut runs = Vec::new();
+    ravana_watch::hooks::book_runs(at, bytes.len(), &mut runs);
+    runs.is_empty()
+        .then(|| crate::resource::copies::digest_of(bytes).max(1))
+}
+
+/// The digest of title memory `[start, start + length)` now, never 0,
+/// taken of a copy of it that a fault ends, so nothing asks Windows
+/// whether it is readable; none where book views show any of it, a change
+/// of mapping is under way, or the copy faulted, as the digest in place
+/// gives none there.
+fn read_digest(start: usize, length: usize) -> Option<u64> {
+    let mut runs = Vec::new();
+    ravana_watch::hooks::book_runs(start, length, &mut runs);
+    if !runs.is_empty() {
+        return None;
+    }
+    let _steady = ravana_watch::mapping::try_read_in_place()?;
+    let mut held = vec![0_u8; length];
+    ravana_sys::safe::read(start, &mut held)
+        .then(|| crate::resource::copies::digest_of(&held).max(1))
 }
 
 /// The game opened `lock`: on an object, a read lock waits for nothing and
@@ -679,21 +737,20 @@ pub fn behind(
 /// more than one and `RAVANA_READBACKS_WIDE`, they land side by side on the
 /// landing helpers and this thread, each object's on one as a submission's
 /// copies are of distinct objects, the write log told of every span written
-/// once they all have, under one hold of its lock.
+/// once they all have, under one hold of its lock, and of the pages written
+/// through Ravana's own views under one stamp.
 pub fn land(landings: Vec<Landing>) {
     if landings.len() < 2 || !wide() {
         for landing in landings {
-            if let Some(span) = land_one(&landing) {
-                let noting = std::time::Instant::now();
-                ravana_watch::ask::our_writes(span.0, span.1);
-                tally(Counted::NotesMicros, micros_since(noting));
+            if let Some(written) = land_one(&landing) {
+                tell_log(&[written]);
             }
             release_landing(&landing);
         }
         return;
     }
     tally(Counted::WideLandings, 1);
-    let written: Arc<Mutex<Vec<(usize, usize)>>> = Arc::new(Mutex::new(Vec::new()));
+    let written: Arc<Mutex<Vec<Written>>> = Arc::new(Mutex::new(Vec::new()));
     let jobs: Vec<crate::memory::wide::Job> = landings
         .into_iter()
         .map(|landing| {
@@ -711,15 +768,50 @@ pub fn land(landings: Vec<Landing>) {
         .collect();
     crate::memory::wide::run_landing(jobs);
     let spans = std::mem::take(&mut *written.lock().unwrap_or_else(PoisonError::into_inner));
+    tell_log(&spans);
+}
+
+/// A title span a landing wrote, `(at, length)`, and whether through
+/// Ravana's own view of its memory.
+type Written = ((usize, usize), bool);
+
+/// Tells the write log of the spans landings wrote, timed as their notes:
+/// those written at the title's address as our own writes, under one hold
+/// of its lock; the pages of those written through Ravana's own views as
+/// landed, under one stamp, as no guard saw them.
+fn tell_log(written: &[Written]) {
     let noting = std::time::Instant::now();
-    ravana_watch::ask::our_writes_all(&spans);
+    let direct: Vec<(usize, usize)> = written
+        .iter()
+        .filter(|(_, own)| !own)
+        .map(|&(span, _)| span)
+        .collect();
+    if !direct.is_empty() {
+        ravana_watch::ask::our_writes_all(&direct);
+    }
+    let pages: Vec<u64> = written
+        .iter()
+        .filter(|(_, own)| *own)
+        .flat_map(|&((at, length), _)| pages_of(at, length))
+        .collect();
+    if !pages.is_empty() {
+        ravana_watch::guards::landed_pages(&pages, crate::queue::presents());
+    }
     tally(Counted::NotesMicros, micros_since(noting));
 }
 
+/// The 4 KiB pages of `[at, at + length)`, numbered by address over 4 KiB.
+fn pages_of(at: usize, length: usize) -> std::ops::Range<u64> {
+    let first = u64::try_from(at / 0x1000).unwrap_or(0);
+    let last = u64::try_from(at.saturating_add(length).div_ceil(0x1000)).unwrap_or(first);
+    first..last
+}
+
 /// Lands `landing` when its object is still alive, as [`land`] says, but
-/// for the write log's note: the title span written, `(at, length)`, which
-/// is still to be told to it; none when nothing was written.
-fn land_one(landing: &Landing) -> Option<(usize, usize)> {
+/// for the write log's note: the title span written and whether through
+/// Ravana's own view, which the log is still to be told of; none when
+/// nothing was written.
+fn land_one(landing: &Landing) -> Option<Written> {
     landing
         .object
         .alive
@@ -742,9 +834,12 @@ fn micros_since(since: std::time::Instant) -> u64 {
 /// Writes the span of `landing` from its read-back buffer into its
 /// object's title memory, told to the fed heap, the final ranges and the
 /// buffer objects, the object's digest taken anew, each part timed for the
-/// line: the title span written, which the write log is still to be told
-/// of; none when it could not be written.
-fn write_back(landing: &Landing) -> Option<(usize, usize)> {
+/// line; with `RAVANA_READBACKS_LIGHT` through Ravana's own view where one
+/// shows the span, a whole object's digest taken of the bytes landed and
+/// another's of a copy of its title memory that a fault ends.
+/// The title span written and whether through an own view, which the write
+/// log is still to be told of; none when it could not be written.
+fn write_back(landing: &Landing) -> Option<Written> {
     let object = &landing.object;
     let (Ok(from), Ok(to)) = (usize::try_from(landing.from), usize::try_from(landing.to)) else {
         return None;
@@ -756,10 +851,18 @@ fn write_back(landing: &Landing) -> Option<(usize, usize)> {
         )
     };
     let at = object.start + from;
+    let light = light();
     object.seq.fetch_add(1, Ordering::AcqRel);
     let writing = std::time::Instant::now();
-    let wrote = ravana_sys::safe::write(at, bytes);
+    let (wrote, own) = if light {
+        write_light(at, bytes)
+    } else {
+        (ravana_sys::safe::write(at, bytes), false)
+    };
     tally(Counted::WriteMicros, micros_since(writing));
+    if wrote && own {
+        tally(Counted::OwnView, 1);
+    }
     if wrote {
         let noting = std::time::Instant::now();
         super::feed::layer_wrote(at, bytes.len());
@@ -773,11 +876,32 @@ fn write_back(landing: &Landing) -> Option<(usize, usize)> {
         );
     }
     let digesting = std::time::Instant::now();
-    let left = title_digest(object.start, object.length).unwrap_or(0);
+    let whole = from == 0 && to == object.length;
+    let left = match (light && wrote, whole) {
+        (true, true) => {
+            tally(Counted::DigestLanded, 1);
+            landed_digest(at, bytes)
+        }
+        (true, false) => read_digest(object.start, object.length),
+        (false, _) => title_digest(object.start, object.length),
+    };
     tally(Counted::DigestMicros, micros_since(digesting));
-    object.digest.store(left, Ordering::Release);
+    object.digest.store(left.unwrap_or(0), Ordering::Release);
     object.seq.fetch_add(1, Ordering::AcqRel);
-    wrote.then_some((at, bytes.len()))
+    wrote.then_some(((at, bytes.len()), own))
+}
+
+/// Writes `bytes` at title address `at` through Ravana's own view of its
+/// memory where one view shows all of it, the mapping held still, so no
+/// guard opens and nothing faults; else at the title's address. Whether
+/// they went in, and whether through an own view.
+fn write_light(at: usize, bytes: &[u8]) -> (bool, bool) {
+    if let Some(_steady) = ravana_watch::mapping::try_read_in_place()
+        && let Some(own) = ravana_watch::views::own_address(at, bytes.len())
+    {
+        return (ravana_sys::safe::write(own, bytes), true);
+    }
+    (ravana_sys::safe::write(at, bytes), false)
 }
 
 /// Tells the read-back objects of the last second when there are any.
@@ -818,7 +942,9 @@ fn speak(_frames: u64, _long: bool) {
         notes_us = at(Counted::NotesMicros) / at(Counted::Landed).max(1),
         digest_us = at(Counted::DigestMicros) / at(Counted::Landed).max(1),
         wide = at(Counted::WideLandings),
-        "read-back objects in the last second, a landing's write, notes and digest in microseconds on average, and the submissions whose copies landed side by side (RAVANA_READBACKS_WIDE)"
+        own_view = at(Counted::OwnView),
+        digest_landed = at(Counted::DigestLanded),
+        "read-back objects in the last second, a landing's write, notes and digest in microseconds on average, the submissions whose copies landed side by side (RAVANA_READBACKS_WIDE), and the landings through Ravana's own views and the digests taken of the bytes landed (RAVANA_READBACKS_LIGHT)"
     );
 }
 
