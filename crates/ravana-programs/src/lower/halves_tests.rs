@@ -879,3 +879,145 @@ fn first_lane_reads_of_values_made_of_scalars_keep_host_lanes() {
         }
     }
 }
+
+/// The byte a looped append's count lands at, past its slots.
+const LOOPED_COUNT_AT: u32 = 4000;
+
+/// The index each lane of a looped append walks below, from its thread id,
+/// a group's threads apart.
+const LOOPED_LIMIT: u32 = 300;
+
+/// The words of a looped append, as the triangle collections append their
+/// visible triangles: the first thread zeroes a counter in LDS; after a
+/// barrier each lane walks indices from its thread id, a group's threads
+/// apart, while they are below [`LOOPED_LIMIT`], the loop's lanes kept in a
+/// mask of their own that each round drops those done, `EXEC` saved around
+/// the round; each round the wave appends the indices that are not
+/// multiples of 4, its first lane adding their count to the counter with
+/// return and each of them storing its index at the base plus its place
+/// among them; after another barrier the first thread stores the counter
+/// at [`LOOPED_COUNT_AT`].
+pub(super) fn looped_appends() -> Vec<u32> {
+    let head = [
+        descriptor(Around::Plain),
+        vec![
+            vopc("v_cmp_eq_u32", int(0), 0),
+            sop1("s_and_saveexec_b64", 2, VCC_LOW),
+            vop1("v_mov_b32", 1, int(0)),
+        ],
+        shared("ds_write_b32", 0, 1, 1).to_vec(),
+        vec![
+            sop1("s_mov_b64", EXEC_LOW, 2),
+            sopp("s_waitcnt", 0),
+            sopp("s_barrier", 0),
+            sop1("s_mov_b64", 4, EXEC_LOW),
+            vop1("v_mov_b32", 9, vgpr(0)),
+            sop1("s_mov_b64", 14, EXEC_LOW),
+            sopp("s_branch", 1),
+        ],
+    ]
+    .concat();
+    let latch = sop2("s_and_b64", EXEC_LOW, 26, 14);
+    let body = [
+        vec![
+            vop2("v_and_b32", 10, int(3), 9),
+            vopc("v_cmp_ne_u32", int(0), 10),
+            sop2("s_and_b64", 16, VCC_LOW, EXEC_LOW),
+        ],
+        vop3("v_mbcnt_lo_u32_b32", 11, 16, int(0)).to_vec(),
+        vop3("v_mbcnt_hi_u32_b32", 11, 17, vgpr(11)).to_vec(),
+        vec![
+            sop1("s_bcnt1_i32_b64", 18, 16),
+            sop1("s_ff1_i32_b64", 19, EXEC_LOW),
+        ],
+        vop3("v_mbcnt_lo_u32_b32", 12, MINUS_ONE, int(0)).to_vec(),
+        vop3("v_mbcnt_hi_u32_b32", 12, MINUS_ONE, vgpr(12)).to_vec(),
+        vec![
+            sop1("s_mov_b64", 20, EXEC_LOW),
+            vop1("v_mov_b32", 13, int(0)),
+            vopc("v_cmpx_eq_u32", 19, 12),
+            vop1("v_mov_b32", 15, 18),
+        ],
+        shared("ds_add_rtn_u32", 13, 13, 15).to_vec(),
+        vec![
+            sop1("s_mov_b64", EXEC_LOW, 20),
+            sopp("s_waitcnt", 0),
+            vop1("v_readfirstlane_b32", 22, vgpr(13)),
+            sop1("s_and_saveexec_b64", 24, VCC_LOW),
+            vop2("v_add_nc_u32", 16, 22, 11),
+            vop2("v_lshlrev_b32", 16, int(2), 16),
+        ],
+        mubuf("buffer_store_dword", 9, 16, DESCRIPTOR, int(0), 0).to_vec(),
+        vec![
+            sop1("s_mov_b64", EXEC_LOW, 24),
+            vop2("v_add_nc_u32", 9, LITERAL, 9),
+            THREADS,
+            sop1("s_mov_b64", 26, EXEC_LOW),
+            vopc("v_cmpx_le_u32", LITERAL, 9),
+            LOOPED_LIMIT,
+            sop2("s_andn2_b64", 14, 14, EXEC_LOW),
+        ],
+    ]
+    .concat();
+    let back = -i16::try_from(body.len() + 2).unwrap();
+    let tail = [
+        vec![
+            sopp("s_cbranch_scc1", back),
+            sop1("s_mov_b64", EXEC_LOW, 4),
+            sopp("s_waitcnt", 0),
+            sopp("s_barrier", 0),
+            vopc("v_cmp_eq_u32", int(0), 0),
+            sop1("s_and_saveexec_b64", 2, VCC_LOW),
+            vop1("v_mov_b32", 1, int(0)),
+        ],
+        shared("ds_read_b32", 17, 1, 0).to_vec(),
+        vec![
+            sopp("s_waitcnt", 0),
+            vop1("v_mov_b32", 18, LITERAL),
+            LOOPED_COUNT_AT,
+        ],
+        mubuf("buffer_store_dword", 17, 18, DESCRIPTOR, int(0), 0).to_vec(),
+        vec![sop1("s_mov_b64", EXEC_LOW, 2), sopp("s_endpgm", 0)],
+    ]
+    .concat();
+    [head, vec![latch], body, tail].concat()
+}
+
+/// A looped append in local waves whose group's own barriers order its
+/// LDS, as the triangle collections run, on a card of 32 lanes: every index
+/// below the limit that is not a multiple of 4 is stored once, below the
+/// counter, which holds their number; the halves of each console wave
+/// reserve their own slots, and lanes leave the loop in different rounds.
+#[test]
+fn looped_appends_in_local_waves_with_their_own_barriers_store_each_kept_index_once() {
+    let native = program(&looped_appends(), THREADS, 4);
+    let prepared = prepare(&native).unwrap();
+    let output = lower(&LowerInput {
+        program: 0,
+        native: &native,
+        prepared: &prepared,
+        signatures: &ConsoleSignatures::default(),
+        host: host(),
+        switches: LowerSwitches::default(),
+        modes: LowerModes {
+            local: true,
+            own_barriers: Some(1),
+            ..LowerModes::default()
+        },
+    })
+    .outcome
+    .unwrap();
+    assert_ne!(output.finished.wave_size, Some(64));
+    assert_eq!(output.finished.inexact, [] as [&str; 0]);
+    let kept: Vec<u32> = (0..LOOPED_LIMIT).filter(|index| index % 4 != 0).collect();
+    let count = u32::try_from(kept.len()).unwrap();
+    let cards = gpus_of_wave(32);
+    assert!(!cards.is_empty());
+    for mut gpu in cards {
+        let dwords = ran(&mut gpu, &output, &[0; 8], &vec![0; 1024]);
+        assert_eq!(dwords[(LOOPED_COUNT_AT / 4) as usize], count);
+        let mut stored = dwords[..kept.len()].to_vec();
+        stored.sort_unstable();
+        assert_eq!(stored, kept);
+    }
+}

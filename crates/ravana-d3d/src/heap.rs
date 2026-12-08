@@ -20,6 +20,7 @@ use windows::Win32::Graphics::Direct3D12::{
     D3D12_UAV_DIMENSION_TEXTURE1DARRAY, D3D12_UAV_DIMENSION_TEXTURE2D,
     D3D12_UAV_DIMENSION_TEXTURE2DARRAY, D3D12_UAV_DIMENSION_TEXTURE3D,
     D3D12_UNORDERED_ACCESS_VIEW_DESC, D3D12_UNORDERED_ACCESS_VIEW_DESC_0, ID3D12DescriptorHeap,
+    ID3D12Resource,
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R32_TYPELESS, DXGI_FORMAT_UNKNOWN};
 
@@ -477,6 +478,31 @@ impl DescriptorHeap {
         unsafe {
             gpu.device().CreateShaderResourceView(
                 texture.resource(),
+                Some(&raw const desc),
+                handle,
+            );
+        }
+        Ok(())
+    }
+
+    /// Writes at `index` a view for reading of no 2D texture, which reads
+    /// zero and has no size.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`D3dError::Range`] when `index` is outside the heap.
+    pub fn null_texture_view(&self, gpu: &Gpu, index: u32) -> D3dResult<()> {
+        let handle = slot(self.start, self.stride, self.count, index)?;
+        let (dimension, contents) = shader_view(TextureView::Single, 1, 1);
+        let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: TexelFormat::Rgba32Float.dxgi(),
+            ViewDimension: dimension,
+            Shader4ComponentMapping: IDENTITY_MAPPING,
+            Anonymous: contents,
+        };
+        unsafe {
+            gpu.device().CreateShaderResourceView(
+                None::<&ID3D12Resource>,
                 Some(&raw const desc),
                 handle,
             );
