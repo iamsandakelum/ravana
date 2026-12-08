@@ -812,7 +812,7 @@ key of its button where you are.
 | | Works today | Still to come |
 |---|---|---|
 | Menus and the first screens | Keys (<kbd>Enter</kbd> accepts, <kbd>Esc</kbd> goes back, the arrows move), a left click to accept, a right click to go back, the wheel to scroll | A pointer that hovers over items: the game's menus read none, so the full map's own pointer comes first |
-| Playing | Every key below, each placed on the game's own pad layout and tested against it | The mouse turning the camera one to one as the default: built, and on with [`RAVANA_MOUSE_CAMERA=1`](FLAGS.md#input) until a run proves it (until then it turns it through the right stick) |
+| Playing | Every key below, each placed on the game's own pad layout and tested against it | The mouse turning the camera one to one: on by default, [`RAVANA_MOUSE_CAMERA=0`](FLAGS.md#input) turns it through the right stick instead |
 | Prompts | Every hint drawn as *your* key in the game's own icon style while you use the keyboard and mouse, and the game's controller buttons while you use a controller, switching on screen the moment you pick up the other: the letter or word on the cap, the signs a keyboard prints (↵ Enter, ⇧ Shift, ⟵ Backspace, ↹ Tab, ⇪ Caps Lock, the arrows), the mouse with its button or wheel filled. Checked in menus and in play | |
 | Changing keys | `[controls]` in `ravana.toml`, applied while you play | A controls page in Ravana's <kbd>F4</kbd> menu; one in the game's own settings menu is being looked into |
 
