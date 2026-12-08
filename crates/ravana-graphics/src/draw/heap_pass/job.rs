@@ -8,8 +8,9 @@
 //! refreshes stand among the list's title copies as the pass in the call
 //! put them. The submission waits for the job only while it has not ended,
 //! and runs it itself when no helper took it by then. A line a second
-//! tells the jobs begun, their milliseconds on the helpers, and the waits
-//! of the submissions that found theirs unfinished.
+//! tells the jobs begun, their milliseconds waiting for a helper and on
+//! the helpers, the milliseconds from their begin to their submission's
+//! taking, and the waits of the submissions that found theirs unfinished.
 
 use std::sync::PoisonError;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -53,8 +54,10 @@ pub(super) fn on() -> bool {
 
 /// Since the line last spoke: jobs begun, their nanoseconds on the
 /// helpers, submissions that found their job unfinished, the nanoseconds
-/// they waited, and jobs a submission ran itself, by the places below.
-static COUNTS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+/// they waited, jobs a submission ran itself, the jobs' nanoseconds
+/// before a helper took them, and those from their begin to their
+/// submission's taking, by the places below.
+static COUNTS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 
 /// The place in [`COUNTS`] of jobs begun.
 const BEGUN: usize = 0;
@@ -70,6 +73,14 @@ const WAITED: usize = 3;
 
 /// The place in [`COUNTS`] of jobs a submission ran itself.
 const RAN_HERE: usize = 4;
+
+/// The place in [`COUNTS`] of the jobs' nanoseconds before a helper, or
+/// their submission, took them.
+const QUEUED: usize = 5;
+
+/// The place in [`COUNTS`] of the nanoseconds from the jobs' begin to
+/// their submission's taking.
+const WINDOW: usize = 6;
 
 /// Whether the line was given to the meter.
 static SPEAKING: AtomicBool = AtomicBool::new(false);
@@ -99,16 +110,22 @@ impl Drop for Held {
 
 /// A buffer pass running as a job, until a submission takes what it found.
 #[derive(Debug)]
-pub struct Coming(Later<Asked>);
+pub struct Coming {
+    /// The job.
+    job: Later<Asked>,
+    /// When it was begun, at its bind.
+    bound: Instant,
+}
 
 impl Coming {
     /// What the pass found, once it has ended: waited for, and counted,
     /// only while it has not, or run here when no helper took it yet;
-    /// nothing when it failed.
+    /// nothing when it failed. The time since its begin is counted.
     pub fn wait(self) -> Asked {
         let began = Instant::now();
-        let unfinished = !self.0.ended();
-        let (asked, here) = self.0.wait();
+        count(WINDOW, nanos_since(self.bound));
+        let unfinished = !self.job.ended();
+        let (asked, here) = self.job.wait();
         if unfinished {
             count(WAITS, 1);
             count(WAITED, nanos_since(began));
@@ -122,7 +139,7 @@ impl Coming {
     /// `look` given what the pass found, when it has ended, without waiting
     /// and leaving it for the submission to take; none while it runs.
     pub fn peek<R>(&self, look: impl FnOnce(&Asked) -> R) -> Option<R> {
-        self.0.peek(look)
+        self.job.peek(look)
     }
 }
 
@@ -140,7 +157,9 @@ pub(super) fn begin(heap: &DescriptorHeap, turn: Turn, switches: PassSwitches) -
     }
     let held = Held(crate::descriptor::heap::hold(heap));
     count(BEGUN, 1);
-    Some(Coming(wide::later(move || {
+    let bound = Instant::now();
+    let job = wide::later(move || {
+        count(QUEUED, nanos_since(bound));
         let began = Instant::now();
         let heap = unsafe { crate::descriptor::heap::held(held.0) };
         let asked = super::state_of(heap).map_or_else(Asked::default, |state| {
@@ -154,25 +173,27 @@ pub(super) fn begin(heap: &DescriptorHeap, turn: Turn, switches: PassSwitches) -
         drop(held);
         count(WORKED, nanos_since(began));
         asked
-    })))
+    });
+    Some(Coming { job, bound })
 }
 
 /// The line each meter second while passes run as jobs, a frame of
-/// `frames`: the jobs begun, their milliseconds on the helpers, the
-/// submissions that found theirs unfinished and their milliseconds waiting,
-/// and the jobs a submission ran itself.
+/// `frames`: the jobs begun, their milliseconds waiting for a helper and
+/// on the helpers, the milliseconds from their begin to their
+/// submission's taking, the submissions that found theirs unfinished and
+/// their milliseconds waiting, and the jobs a submission ran itself.
 #[expect(
     clippy::cast_precision_loss,
     reason = "a second's counts and nanoseconds are far below 2^52"
 )]
 fn speak(frames: u64, _long: bool) {
     let frames = frames.max(1) as f64;
-    let [begun, worked, waits, waited, here] = COUNTS
+    let [begun, worked, waits, waited, here, queued, window] = COUNTS
         .each_ref()
         .map(|count| count.swap(0, Ordering::Relaxed));
     if begun + waits == 0 {
         return;
     }
     let ms = |nanos: u64| format!("{:.2}", nanos as f64 / 1e6 / frames);
-    tracing::info!(target: "d3d12", begun, job_ms = %ms(worked), waits, waited_ms = %ms(waited), ran_here = here, "the heap buffer passes run as jobs, a frame: the jobs begun, their milliseconds on the helpers, the submissions that found theirs unfinished and their wait, and the jobs a submission ran itself (RAVANA_BUFFER_PASS_JOB)");
+    tracing::info!(target: "d3d12", begun, queued_ms = %ms(queued), job_ms = %ms(worked), window_ms = %ms(window), waits, waited_ms = %ms(waited), ran_here = here, "the heap buffer passes run as jobs, a frame: the jobs begun, their milliseconds waiting for a helper and on the helpers, the milliseconds from their begin to their submission's taking, the submissions that found theirs unfinished and their wait, and the jobs a submission ran itself (RAVANA_BUFFER_PASS_JOB)");
 }

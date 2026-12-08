@@ -1340,8 +1340,8 @@ fn seen_spread(
 /// joined by copy; the objects behind the joined copies kept for the lists
 /// noting open ones. The looks of 1,024 slots or more are spread over the
 /// helpers free to help when the pass runs as a job, `spread` then giving
-/// the host and the heap object the job holds. What it found, to be asked
-/// of a list.
+/// the host and the heap object the job holds. Its phases are timed for
+/// their line. What it found, to be asked of a list.
 fn find_spans(
     host: &Host,
     (state, heap): (&HeapState, &DescriptorHeap),
@@ -1349,6 +1349,7 @@ fn find_spans(
     switches: PassSwitches,
     spread: Option<(&'static Host, usize)>,
 ) -> Asked {
+    let mut phases = phases::Phases::begin();
     let mut look = state.changed_buffers.take_marked();
     look.extend(
         state
@@ -1360,6 +1361,7 @@ fn find_spans(
     let keeps = switches.keeps();
     let answers = crate::memory::table::answers();
     let todo = to_find(state, heap, look, switches);
+    phases.chosen(todo.len());
     let found: Vec<Seen> = match spread {
         Some((host, object)) if todo.len() >= SPREAD_LOOKS => {
             seen_spread(host, object, todo, (keeps, answers))
@@ -1369,6 +1371,7 @@ fn find_spans(
             .map(|item| seen_of(host, heap, item, (keeps, answers)))
             .collect(),
     };
+    phases.looked();
     let mut buffers = state.buffers.lock().unwrap_or_else(PoisonError::into_inner);
     for seen in found {
         let range = seen
@@ -1389,6 +1392,7 @@ fn find_spans(
         let looked = seen.looked.filter(|_| range.is_some());
         buffers.put(seen.slot, range, looked);
     }
+    phases.noted();
     let spans = buffers.spans(keeps);
     drop(buffers);
     let mut objects: Vec<Arc<crate::memory::uploaded::Object>> = Vec::new();
@@ -1405,6 +1409,7 @@ fn find_spans(
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .clone_from(&objects);
+    phases.joined();
     Asked { spans, objects }
 }
 
@@ -1880,6 +1885,7 @@ pub unsafe fn texture_pass(
 
 mod job;
 mod keep;
+mod phases;
 
 pub use job::Coming;
 
