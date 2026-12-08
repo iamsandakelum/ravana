@@ -124,6 +124,9 @@ mod ray;
 #[cfg(test)]
 mod ray_tests;
 pub mod reads;
+mod rounds;
+#[cfg(test)]
+mod rounds_tests;
 mod sample;
 #[cfg(test)]
 mod sample_tests;
