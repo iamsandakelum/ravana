@@ -211,9 +211,11 @@ fn anisotropic_point_mip(device: &ID3D12Device) -> bool {
     })
 }
 
-/// The run's pipeline library, opened the first time.
+/// The run's pipeline library, opened the first time, once the run has a
+/// translator.
 pub fn library() -> Option<&'static Library> {
-    library::shared(translation::translator()?.fingerprint())
+    translation::translator()?;
+    library::shared()
 }
 
 /// Saves the run's library when a pipeline opened it, at most once its
@@ -499,13 +501,15 @@ fn assembly_key(
 }
 
 /// The host pipeline's own hash for `record`, as making it names it, with
-/// no pipeline made, for marks a change to other programs leaves standing:
-/// its translations come from the cache or are made now.
+/// no pipeline made, for marks a change to other programs leaves standing,
+/// and the bytes of the programs it is made of, which say how long the
+/// driver will take over it: its translations come from the cache or are
+/// made now.
 ///
 /// # Errors
 ///
 /// Returns why it has none, as [`make`] would.
-pub fn host_key(record: &Record) -> Result<String, Arc<str>> {
+pub fn host_key(record: &Record) -> Result<(String, usize), Arc<str>> {
     if let Some(why) = record.left_out() {
         return Err(Arc::from(format!("never built, by choice: {why}")));
     }
@@ -524,7 +528,14 @@ pub fn host_key(record: &Record) -> Result<String, Arc<str>> {
         stages: stages_of(record, first, pixel)?,
         state,
     };
-    assembly_key(&assembly, host.device(), host.depth_bounds()).map_err(Arc::from)
+    let bytes = assembly
+        .stages
+        .iter()
+        .map(|(_, translation)| translation.program.finished.container.len())
+        .sum();
+    assembly_key(&assembly, host.device(), host.depth_bounds())
+        .map(|key| (key, bytes))
+        .map_err(Arc::from)
 }
 
 /// The host pipeline `assembly` makes on `device`, a card that tests depth

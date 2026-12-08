@@ -299,7 +299,8 @@ pub(crate) enum Command {
         /// asked for.
         #[arg(long)]
         all: bool,
-        /// builds at once; two thirds of the processor's threads unless set.
+        /// builds at once; three quarters of the processor's threads, a quarter
+        /// on battery, unless set.
         #[arg(long, value_name = "COUNT")]
         jobs: Option<usize>,
         /// stops giving out pipelines after this long, and says how it went.

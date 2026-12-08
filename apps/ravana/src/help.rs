@@ -282,8 +282,8 @@ pub(crate) mod tests {
 ├──────────────────────────────────────────────────────────────────────────────┤
 │ » --all       builds every pipeline the book holds, not only those earlier   │
 │               play asked for                                                 │
-│ » --jobs      COUNT: builds at once; two thirds of the processor's threads   │
-│               unless set                                                     │
+│ » --jobs      COUNT: builds at once; three quarters of the processor's       │
+│               threads, a quarter on battery, unless set                      │
 │ » --for       SECONDS: stops giving out pipelines after this long, and says  │
 │               how it went                                                    │
 │ » --most      COUNT: stops after giving out this many, and says how it went  │
