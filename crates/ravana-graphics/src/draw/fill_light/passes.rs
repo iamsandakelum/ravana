@@ -266,7 +266,7 @@ pub fn shared(host: &Host) -> Option<&'static Passes> {
 /// grid's making and the reflections over their image.
 pub fn steps(program: Program, targets: &Targets, alone: bool) -> Vec<(Step, [u32; 3])> {
     let tiles = [TILES[0] / 8, TILES[1] / 4, 1];
-    let grid = [GRID[0] / 8, GRID[1] / 2, 1];
+    let grid = [GRID[0] / 32, GRID[1] / 2, 1];
     let [width, height] = targets.size;
     let over_image = [width.div_ceil(8), height.div_ceil(8), 1];
     match program {

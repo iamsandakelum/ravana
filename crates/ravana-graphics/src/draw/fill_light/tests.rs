@@ -405,7 +405,7 @@ fn passes_and_groups() {
         steps(Program::Diffuse, &targets, false),
         [
             (Step::Locate, [8, 9, 1]),
-            (Step::Spread, [20, 45, 1]),
+            (Step::Spread, [5, 45, 1]),
             (Step::Lift, [161, 90, 1])
         ]
     );

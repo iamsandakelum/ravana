@@ -422,7 +422,7 @@ float facing(float4 turned, float3 toward)
 // far surface's points would otherwise lie side by side. Then the share of
 // the sky the surface the point shows sees, whole for a point on the sky.
 [RootSignature(SIGNATURE)]
-[numthreads(8, 2, 1)]
+[numthreads(32, 2, 1)]
 void spread_grid(uint3 node : SV_DispatchThreadID)
 {
     int2 shown = int2((float2(node.xy) + 0.5) * float2(depth_size) / float2(GRID_X, GRID_Y));
