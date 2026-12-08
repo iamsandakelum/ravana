@@ -17,8 +17,8 @@ use std::ffi::c_void;
 
 use ravana_core::switches::Text;
 use ravana_programs::emit::binding::{
-    DIRECTORY_SLOT, FAULTS_SLOT, OrderedTable, ROOT_SPACE, STRIDES_SLOT, TABLE_STRIDES_SLOT,
-    USER_SPACE,
+    DIRECTORY_SLOT, FAULTS_SLOT, LISTS_SLOT, OrderedTable, ROOT_SPACE, STRIDES_SLOT,
+    TABLE_STRIDES_SLOT, USER_SPACE,
 };
 use ravana_programs::emit::program::Finished;
 use ravana_programs::emit::samplers::StaticSampler;
@@ -48,7 +48,7 @@ use windows::Win32::Graphics::Direct3D12::{
 static DIRECT: Text = Text::new("RAVANA_ROOT_SRV_DIRECT");
 
 /// Ravana's own root SRV slots, which stay root views.
-const OWN_SRVS: [u32; 3] = [STRIDES_SLOT, TABLE_STRIDES_SLOT, DIRECTORY_SLOT];
+const OWN_SRVS: [u32; 4] = [STRIDES_SLOT, TABLE_STRIDES_SLOT, DIRECTORY_SLOT, LISTS_SLOT];
 
 /// Which stages see a parameter.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

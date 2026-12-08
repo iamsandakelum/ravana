@@ -68,6 +68,13 @@ pub fn numbered() -> u64 {
     NUMBERED.load(std::sync::atomic::Ordering::Acquire)
 }
 
+/// Notes `value` handed out, as a host the tests make beside the shared one
+/// hands out values of its own fence, raising [`numbered`] to it.
+#[cfg(test)]
+pub(crate) fn numbered_elsewhere(value: u64) {
+    NUMBERED.fetch_max(value, std::sync::atomic::Ordering::AcqRel);
+}
+
 /// The next value of the submit fence after `submitted`, the submission
 /// lock's count, taken and noted handed out.
 fn number(submitted: &mut u64) -> u64 {
@@ -340,7 +347,8 @@ impl Host {
     /// forms its vendor's own operations stand for as the switches set
     /// them, the null slot, the slots its view heaps show of a title heap
     /// too large for it, the first title slot whose reads programs report
-    /// with `RAVANA_PAST_READS=1`, and the raw twins' base.
+    /// with `RAVANA_PAST_READS=1`, the raw twins' base, and whether tables
+    /// are read through lists, `RAVANA_TABLE_LISTS`.
     pub fn facts(&self) -> HostFacts {
         HostFacts {
             null_slot: self.views.null_slot(),
@@ -349,6 +357,7 @@ impl Host {
             float_forms: float_forms(self.vendor, self.waves),
             raw_twins: self.views.twin_base(),
             widest_wave: self.waves.1,
+            table_lists: crate::descriptor::staged::lists_on(),
         }
     }
 
