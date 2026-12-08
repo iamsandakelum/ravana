@@ -5,8 +5,12 @@
 //! into place with nothing to download; a build without them downloads
 //! them on `ravana get bcpack` instead.
 
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+
+use ravana_formats::bcpack::{TABLES_BYTES, TABLES_FILE, TABLES_SHA256};
+use sha2::{Digest, Sha256};
 
 use crate::TaskResult;
 
@@ -21,13 +25,6 @@ const RUNTIME_VARIABLE: &str = "RAVANA_EMBED_RUNTIME";
 
 /// The variable that hands the BCPack tables to `ravana.exe`'s build.
 const TABLES_VARIABLE: &str = "RAVANA_EMBED_TABLES";
-
-/// The BCPack tables' file in Ravana's data folder.
-const TABLES_FILE: &str = "bcpack-tables.bin";
-
-/// The BCPack tables' size; `ravana.exe` checks their SHA-256 before it
-/// uses them.
-const TABLES_BYTES: u64 = 77_982;
 
 /// Builds `ravana.exe` with the runtime library inside it, in the `dist`
 /// folder of the build's target folder: `CARGO_TARGET_DIR` when set, else
@@ -86,27 +83,37 @@ pub(crate) fn run(root: &Path) -> TaskResult {
     Ok(())
 }
 
-/// The BCPack tables in the data folder of the home of whoever builds:
-/// `RAVANA_HOME` when set, else `Ravana` under `LOCALAPPDATA`, as
-/// `ravana.exe` finds its home; when that file is not there or not the
-/// tables' size, why not.
+/// The BCPack tables in the data folder of the home of whoever builds, as
+/// an absolute path: `RAVANA_HOME` when set and not empty, else `Ravana`
+/// under `LOCALAPPDATA`; a home named by `--home` or `[paths] home` is not
+/// read. When that file is not there, or its size and SHA-256 are not the
+/// ones `ravana.exe` checks before it uses them, why not.
 fn tables() -> Result<PathBuf, String> {
     let home = std::env::var_os("RAVANA_HOME")
+        .filter(|value| !value.is_empty())
         .map(PathBuf::from)
         .or_else(|| {
-            std::env::var_os("LOCALAPPDATA").map(|local| PathBuf::from(local).join("Ravana"))
+            std::env::var_os("LOCALAPPDATA")
+                .filter(|value| !value.is_empty())
+                .map(|local| PathBuf::from(local).join("Ravana"))
         })
         .ok_or_else(|| String::from("neither RAVANA_HOME nor LOCALAPPDATA is set"))?;
-    let file = home.join("data").join(TABLES_FILE);
-    let size = std::fs::metadata(&file)
-        .map_err(|_| format!("{} is not there", file.display()))?
-        .len();
-    if size == TABLES_BYTES {
+    let file = std::path::absolute(home.join("data").join(TABLES_FILE))
+        .map_err(|error| format!("the BCPack tables' path: {error}"))?;
+    let bytes = std::fs::read(&file).map_err(|_| format!("{} is not there", file.display()))?;
+    let hash = Sha256::digest(&bytes)
+        .iter()
+        .fold(String::with_capacity(64), |mut text, byte| {
+            let _ = write!(text, "{byte:02X}");
+            text
+        });
+    if bytes.len() == TABLES_BYTES && hash.eq_ignore_ascii_case(TABLES_SHA256) {
         Ok(file)
     } else {
         Err(format!(
-            "{} is {size} bytes, not {TABLES_BYTES}",
-            file.display()
+            "{} is not the tables Ravana knows ({} bytes, SHA-256 {hash})",
+            file.display(),
+            bytes.len()
         ))
     }
 }
@@ -117,14 +124,19 @@ fn target(root: &Path) -> PathBuf {
     std::env::var_os("CARGO_TARGET_DIR").map_or_else(|| root.join("target"), PathBuf::from)
 }
 
-/// Runs cargo with `args` in `root`, with the variables of `embedded` set.
+/// Runs cargo with `args` in `root`, with the variables of `embedded` set
+/// and any `RAVANA_EMBED_TABLES` of the caller's own left out, so only the
+/// tables this task checked are built in.
 ///
 /// # Errors
 ///
 /// Returns a message when cargo cannot start or fails.
 fn cargo(root: &Path, args: &[&str], embedded: &[(&str, String)]) -> TaskResult {
     let mut command = Command::new("cargo");
-    command.args(args).current_dir(root);
+    command
+        .args(args)
+        .current_dir(root)
+        .env_remove(TABLES_VARIABLE);
     for (variable, value) in embedded {
         command.env(variable, value);
     }

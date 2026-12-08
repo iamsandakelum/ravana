@@ -1,5 +1,5 @@
-//! Buffers the card writes and the processor reads back, behind
-//! `RAVANA_READBACKS=1`: a buffer whose making allocates it all in the
+//! Buffers the card writes and the processor reads back, unless
+//! `RAVANA_READBACKS=0`: a buffer whose making allocates it all in the
 //! write-combined heap or in one reservation the card reads coherently,
 //! bound for unordered access, marked as read back by the processor and
 //! no texture, as the members of the game's read-back rings are. The card
@@ -32,13 +32,20 @@ use super::uploaded::Creating;
 use crate::host::Host;
 use crate::list::host::HostList;
 
-/// Whether read-back objects are the card's: `RAVANA_READBACKS`, only with
-/// 1.
-static READBACKS: Flag = Flag::new("RAVANA_READBACKS", Rule::OnlyIfOne);
+/// Whether read-back objects are the card's: `RAVANA_READBACKS`, on unless
+/// 0.
+#[cfg_attr(
+    test,
+    expect(
+        dead_code,
+        reason = "tests make read-back objects only as each test says"
+    )
+)]
+static READBACKS: Flag = Flag::new("RAVANA_READBACKS", Rule::OnUnlessZero);
 
 #[cfg(test)]
 thread_local! {
-    /// Whether a test on this thread makes read-back objects whatever the
+    /// Whether a test on this thread makes read-back objects, whatever the
     /// switch says, kept to its own thread so other tests' buffers stay
     /// theirs.
     pub(crate) static TESTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -192,14 +199,17 @@ fn objects_mut() -> std::sync::RwLockWriteGuard<'static, BTreeMap<usize, Arc<Obj
     OBJECTS.write().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Whether read-back objects are the card's: `RAVANA_READBACKS`, or a test
-/// on this thread that turned them on.
+/// Whether read-back objects are the card's: `RAVANA_READBACKS` on unless
+/// 0; in tests only as the test on the thread says.
 pub fn wanted() -> bool {
     #[cfg(test)]
-    if TESTED.get() {
-        return true;
+    {
+        TESTED.get()
     }
-    READBACKS.on()
+    #[cfg(not(test))]
+    {
+        READBACKS.on()
+    }
 }
 
 /// Whether a making as `asked` says, all of its memory in the reservation

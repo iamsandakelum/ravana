@@ -483,7 +483,8 @@ pub fn asked_ahead(lists: &[&HostList]) -> Vec<(usize, usize)> {
 }
 
 /// What [`asked`] gives for `lists`, counted in the census when `counted`,
-/// with the spans their ended heap buffer pass jobs found when `finds`.
+/// those meeting a buffer object apart as well, with the spans their ended
+/// heap buffer pass jobs found when `finds`.
 fn asked_of(lists: &[&HostList], counted: bool, finds: bool) -> Vec<(usize, usize)> {
     let light = memory::copy::light();
     let wanted = |copy: &Arc<Copy>| copy.watched() && !(light && copy.on_views());
@@ -511,10 +512,20 @@ fn asked_of(lists: &[&HostList], counted: bool, finds: bool) -> Vec<(usize, usiz
             let parts = not_final(*from, *to);
             if counted && !parts.is_empty() {
                 memory::census::count(copy.class(), memory::census::Work::Asked, 1);
+                if memory::census::counting() && over_objects(&parts) {
+                    memory::census::count(copy.class(), memory::census::Work::OverObjects, 1);
+                }
             }
             parts
         })
         .collect()
+}
+
+/// Whether a buffer object shares a byte with one of `parts`.
+fn over_objects(parts: &[(usize, usize)]) -> bool {
+    parts
+        .iter()
+        .any(|&(start, end)| memory::uploaded::meets_object(start, end))
 }
 
 /// The parts of `[from, to)` no final range holds, in order: the write log

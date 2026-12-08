@@ -435,7 +435,7 @@ const fn stages(sync: u32) -> u32 {
 /// earlier one's work and access before to the later one's after, the
 /// order the second call waiting for the first gave, with any access
 /// where a global barrier may not take the pair; one full barrier where
-/// either call holds one, or past [`MOST_MERGED`] scopes.
+/// either call holds one, or past `MOST_MERGED` scopes.
 pub fn merged(earlier: &[Scope], later: &[Scope]) -> Vec<Scope> {
     if earlier.contains(&FULL) || later.contains(&FULL) {
         return vec![FULL];
