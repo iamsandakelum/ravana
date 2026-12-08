@@ -313,7 +313,7 @@ fn tell_hosts(
         let host = record_of(folder, entries.get(number), shaders)
             .and_then(|record| host_build::host_key(&record).map_err(|why| why.to_string()));
         let told = match host {
-            Ok(hash) => say(out, format_args!("host {number} {hash}")),
+            Ok((hash, _)) => say(out, format_args!("host {number} {hash}")),
             Err(why) => say(
                 out,
                 format_args!("host {number} refused {}", one_line(&why)),

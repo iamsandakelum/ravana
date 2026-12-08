@@ -22,9 +22,9 @@ use std::fs::{File, OpenOptions};
 use std::io::{BufRead as _, BufReader, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin};
-use std::sync::mpsc::Receiver;
+use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::sync::{Mutex, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use ravana_core::switches::{Flag, Rule};
@@ -56,6 +56,9 @@ const HUSH: Duration = Duration::from_secs(180);
 
 /// The longest a serving process may take to say it is ready.
 const HELLO: Duration = Duration::from_secs(60);
+
+/// How often a naming looks whether it was asked to stop.
+const LOOK: Duration = Duration::from_millis(200);
 
 /// Whether the warm finds records built before by their names.
 pub(super) fn wanted() -> bool {
@@ -233,14 +236,14 @@ impl Naming {
 /// What a serving process told of a record's host pipeline.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum Named {
-    /// Its own hash.
-    Name(String),
+    /// Its own hash, and the bytes of its programs, 0 when not told.
+    Name(String, u64),
     /// Why the PC has none.
     Refused(String),
 }
 
 /// What a serving process's line says of a record of the book `book`:
-/// `host <book> <n> <hash>` or `host <book> <n> refused <why>`.
+/// `host <book> <n> <hash> [<bytes>]` or `host <book> <n> refused <why>`.
 pub(super) fn host_of(line: &str, book: &str) -> Option<(usize, Named)> {
     let rest = line
         .strip_prefix("host ")?
@@ -249,12 +252,19 @@ pub(super) fn host_of(line: &str, book: &str) -> Option<(usize, Named)> {
     let (number, told) = rest.split_once(' ')?;
     let number = number.parse().ok()?;
     let told = told.trim();
-    let named = match told.strip_prefix("refused") {
-        Some(why) => Named::Refused(why.trim().to_owned()),
-        None if !told.is_empty() && !told.contains(' ') => Named::Name(told.to_owned()),
-        None => return None,
+    if let Some(why) = told.strip_prefix("refused") {
+        return Some((number, Named::Refused(why.trim().to_owned())));
+    }
+    let mut words = told.split(' ');
+    let name = words.next().filter(|name| !name.is_empty())?;
+    let bytes = match words.next() {
+        Some(bytes) => bytes.parse().ok()?,
+        None => 0,
     };
-    Some((number, named))
+    if words.next().is_some() {
+        return None;
+    }
+    Some((number, Named::Name(name.to_owned(), bytes)))
 }
 
 /// What a serving process's line says of a build of a record of the book
@@ -288,6 +298,8 @@ pub(super) struct Sorted {
     pub(super) twins: HashMap<usize, Vec<usize>>,
     /// The names of the records given out that were named.
     pub(super) names: HashMap<usize, String>,
+    /// The bytes of the programs of the records given out that were named.
+    pub(super) sizes: HashMap<usize, u64>,
     /// The records to give out, in order.
     pub(super) left: Vec<usize>,
     /// How many of them are earlier play's.
@@ -313,16 +325,17 @@ pub(super) fn sort(
         }
         match named.get(&record) {
             Some(Named::Refused(why)) => sorted.refused.push((record, why.clone())),
-            Some(Named::Name(name)) if built(name) => {
+            Some(Named::Name(name, _)) if built(name) => {
                 sorted.identical.push((record, name.clone()));
             }
-            Some(Named::Name(name)) => {
+            Some(Named::Name(name, bytes)) => {
                 if let Some(&first) = first_of.get(name.as_str()) {
                     sorted.twins.entry(first).or_default().push(record);
                     continue;
                 }
                 first_of.insert(name, record);
                 sorted.names.insert(record, name.clone());
+                sorted.sizes.insert(record, *bytes);
                 sorted.left.push(record);
                 sorted.asked += usize::from(place < asked);
             }
@@ -433,15 +446,39 @@ impl Server {
             .is_ok()
     }
 
+    /// Its next line, or none once it ended, went silent for three minutes
+    /// since `heard`, which each line moves on, or `stopped` says the warm
+    /// was ended.
+    fn next_line(&self, heard: &mut Instant, stopped: &impl Fn() -> bool) -> Option<String> {
+        while !stopped() {
+            match self.lines.recv_timeout(LOOK) {
+                Ok(line) => {
+                    *heard = Instant::now();
+                    return Some(line);
+                }
+                Err(RecvTimeoutError::Timeout) if heard.elapsed() < HUSH => {}
+                Err(_) => return None,
+            }
+        }
+        None
+    }
+
     /// The names of `records` of the book `book`, as many as the process
-    /// tells before it ends or goes silent for three minutes.
-    pub(super) fn names(&mut self, book: &str, records: &[usize]) -> HashMap<usize, Named> {
+    /// tells before it ends, goes silent for three minutes, or `stopped`
+    /// says the warm was ended.
+    pub(super) fn names(
+        &mut self,
+        book: &str,
+        records: &[usize],
+        stopped: impl Fn() -> bool,
+    ) -> HashMap<usize, Named> {
         let mut named = HashMap::with_capacity(records.len());
         if records.is_empty() || !self.ask("hosts", book, records) {
             return named;
         }
+        let mut heard = Instant::now();
         while named.len() < records.len() {
-            let Ok(line) = self.lines.recv_timeout(HUSH) else {
+            let Some(line) = self.next_line(&mut heard, &stopped) else {
                 break;
             };
             if let Some((number, told)) = host_of(&line, book) {
@@ -453,20 +490,22 @@ impl Server {
 
     /// Builds `records` of the book `book`, handing `told` each one's
     /// number, milliseconds, MiB, outcome and the rest of its line as the
-    /// process tells of it; how many it told of before it ended or went
-    /// silent for three minutes.
+    /// process tells of it; how many it told of before it ended, went
+    /// silent for three minutes, or `stopped` said the warm was ended.
     pub(super) fn build(
         &mut self,
         book: &str,
         records: &[usize],
+        stopped: impl Fn() -> bool,
         mut told: impl FnMut(usize, u32, u32, &str, &str),
     ) -> usize {
         if records.is_empty() || !self.ask("build", book, records) {
             return 0;
         }
         let mut count = 0;
+        let mut heard = Instant::now();
         while count < records.len() {
-            let Ok(line) = self.lines.recv_timeout(HUSH) else {
+            let Some(line) = self.next_line(&mut heard, &stopped) else {
                 break;
             };
             if let Some((number, ms, mib, outcome, rest)) = made_of(&line, book) {
@@ -490,13 +529,43 @@ impl Server {
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
+
+    /// Ends it at once, what it was asked left unanswered.
+    pub(super) fn kill(mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use std::collections::{HashMap, HashSet};
+    use std::time::{Duration, Instant};
 
-    use super::{Built, Named, drops_names, hash_of, host_of, made_of, probes, slow_probe, sort};
+    use super::{
+        Built, Named, Server, drops_names, hash_of, host_of, made_of, probes, slow_probe, sort,
+    };
+    use crate::warm::tests::silent_server;
+
+    /// Naming and probes asked of a process that tells nothing end once the
+    /// warm is ended, not after three minutes of silence, and the process is
+    /// then ended at once.
+    #[test]
+    fn naming_ends_with_the_warm() {
+        let group = ravana_sys::process::Group::new().unwrap();
+        let mut server = Server::of(silent_server(&group).unwrap()).unwrap();
+        let began = Instant::now();
+        let until = began + Duration::from_millis(600);
+        let stopped = || Instant::now() >= until;
+        assert!(server.names("pack", &[1, 2, 3], stopped).is_empty());
+        assert!(began.elapsed() >= Duration::from_millis(600));
+        assert_eq!(
+            server.build("pack", &[4, 5], stopped, |_, _, _, _, _| {}),
+            0
+        );
+        server.kill();
+        assert!(began.elapsed() < Duration::from_secs(5));
+    }
 
     /// T8 F1: names are kept by key, each once, a line each; dropped, a
     /// key's names leave the file and the others stay.
@@ -531,7 +600,11 @@ mod tests {
     fn reads_the_servers_lines() {
         assert_eq!(
             host_of("host pack 12 0123abcd", "pack"),
-            Some((12, Named::Name(String::from("0123abcd"))))
+            Some((12, Named::Name(String::from("0123abcd"), 0)))
+        );
+        assert_eq!(
+            host_of("host pack 13 0123abcd 265000", "pack"),
+            Some((13, Named::Name(String::from("0123abcd"), 265_000)))
         );
         assert_eq!(
             host_of("host book 3 refused never built, by choice", "book"),
@@ -561,7 +634,7 @@ mod tests {
     /// over.
     #[test]
     fn sorts_named_records() {
-        let name = |text: &str| Named::Name(text.to_owned());
+        let name = |text: &str| Named::Name(text.to_owned(), 10);
         let named: HashMap<usize, Named> = [
             (10, name("aa")),
             (11, name("bb")),
@@ -592,6 +665,7 @@ mod tests {
             sorted.names,
             HashMap::from([(11, String::from("bb")), (14, String::from("cc"))])
         );
+        assert_eq!(sorted.sizes, HashMap::from([(11, 10), (14, 10)]));
     }
 
     /// T8 F1's sample check: probes are the slowest an earlier warm built

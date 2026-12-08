@@ -2,16 +2,20 @@
 //! asked `serve`: it reads each book the first time a request names it and
 //! works on `RAVANA_WARM_THREADS` threads, every logical processor by
 //! default, each taking the next record from one queue in the order the
-//! requests came, so the launcher can keep it fed a record at a time. It
-//! ends with 0 once standard input closes and every request was answered,
-//! with 1 when whoever asks stops listening, and with 2 at a request it
-//! cannot read.
+//! requests came, so the launcher can keep it fed a record at a time. On
+//! mains power, unless asked to run quietly, it asks Windows to run it at
+//! full speed rather than for efficiency, so its compiles keep the fast
+//! cores and their clocks. A build asked `long` holds its thread on the
+//! performance cores while it builds. It ends with 0 once standard input
+//! closes and every request was answered, with 1 when whoever asks stops
+//! listening, and with 2 at a request it cannot read.
 //!
 //! ```text
 //! in   hosts <book> <n>[,<n>...]         tell these records' host pipelines' own hashes
-//!      build <book> <n>                  build this record
+//!      build <book> <n> [long]           build this record
 //! out  serve <threads> <mib>             ready: its threads and the memory it holds
-//!      host <book> <n> <hash>            a host pipeline's own hash, of its kept translations
+//!      host <book> <n> <hash> <bytes>    a host pipeline's own hash, of its kept translations,
+//!                                        and the bytes of its programs
 //!      host <book> <n> refused <why>     the PC has no pipeline for it
 //!      at <book> <n>                     building it now
 //!      made <book> <n> <ms> <mib> built <hash>
@@ -33,8 +37,11 @@ use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::Instant;
 
 use ravana_core::switches::Number;
+use ravana_sys::power::PowerSource;
 
-use super::{BUSY_EVERY, LOOK_EVERY, OWN_BOOK, UNHEARD, UNREAD_REQUEST, held, one_line, say};
+use super::{
+    BUSY_EVERY, LOOK_EVERY, OWN_BOOK, UNHEARD, UNREAD_REQUEST, WARM_QUIET, held, one_line, say,
+};
 use crate::pipeline::book::{self, Entry, ShaderIndex};
 use crate::pipeline::{host_build, shipped};
 
@@ -61,6 +68,8 @@ pub(super) struct Job {
     pub(super) number: usize,
     /// What is asked of it.
     pub(super) ask: Ask,
+    /// Whether its build holds its thread on the performance cores.
+    pub(super) long: bool,
 }
 
 /// The book named `word` in a request, as a word that lives as long as
@@ -79,8 +88,9 @@ fn folder_of(word: &'static str) -> Option<&'static str> {
 }
 
 /// The records `line` asks for, in order: `hosts`, a book and numbers
-/// listed with commas, or `build`, a book and a number; none when it does
-/// not read. An empty line asks for nothing.
+/// listed with commas, or `build`, a book, a number and `long` when its
+/// thread is to be held on the performance cores; none when it does not
+/// read. An empty line asks for nothing.
 pub(super) fn jobs_of(line: &str) -> Option<Vec<Job>> {
     let mut words = line.split_whitespace();
     let Some(verb) = words.next() else {
@@ -93,6 +103,11 @@ pub(super) fn jobs_of(line: &str) -> Option<Vec<Job>> {
     };
     let book = book_named(words.next()?)?;
     let numbers = words.next()?;
+    let long = match words.next() {
+        None => false,
+        Some("long") if ask == Ask::Build => true,
+        Some(_) => return None,
+    };
     if words.next().is_some() {
         return None;
     }
@@ -106,7 +121,12 @@ pub(super) fn jobs_of(line: &str) -> Option<Vec<Job>> {
     Some(
         numbers
             .into_iter()
-            .map(|number| Job { book, number, ask })
+            .map(|number| Job {
+                book,
+                number,
+                ask,
+                long,
+            })
             .collect(),
     )
 }
@@ -213,7 +233,9 @@ impl Served {
                         host_build::host_key(&record).map_err(|why| why.to_string())
                     });
                 match host {
-                    Ok(hash) => self.say(format_args!("host {word} {number} {hash}")),
+                    Ok((hash, bytes)) => {
+                        self.say(format_args!("host {word} {number} {hash} {bytes}"));
+                    }
                     Err(why) => self.say(format_args!(
                         "host {word} {number} refused {}",
                         one_line(&why)
@@ -241,7 +263,11 @@ impl Served {
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = Some((job, Instant::now()));
         let started = Instant::now();
+        let held_on = job.long && hold_on_fast_cores(true);
         let made = super::build(place, entries.get(number), shaders);
+        if held_on {
+            hold_on_fast_cores(false);
+        }
         let ms = started.elapsed().as_secs_f64() * 1000.0;
         *self.building[slot]
             .lock()
@@ -261,6 +287,19 @@ impl Served {
             )),
         }
     }
+}
+
+/// Holds the calling thread on the performance cores, or lets it go
+/// again; whether it is held, false on a processor of one core kind or
+/// where Windows refuses.
+fn hold_on_fast_cores(hold: bool) -> bool {
+    static FAST: std::sync::OnceLock<Vec<u32>> = std::sync::OnceLock::new();
+    let fast = FAST.get_or_init(|| ravana_sys::cpu::fast_sets().unwrap_or_default());
+    if fast.is_empty() {
+        return false;
+    }
+    let sets: &[u32] = if hold { fast } else { &[] };
+    ravana_sys::cpu::keep_current_thread_on(sets).is_ok()
 }
 
 /// The threads a serving process works on: `asked` clamped to 1 to 64,
@@ -333,6 +372,9 @@ fn watch(served: &Served, over: &AtomicBool) {
 /// Serves the launcher's requests from standard input for the books in the
 /// pipelines folder `folder`; the process's exit code.
 pub(super) fn serve(folder: PathBuf) -> u32 {
+    if !WARM_QUIET.on() && ravana_sys::power::source() == PowerSource::Mains {
+        let _ = ravana_sys::process::keep_timers(false);
+    }
     let logical = std::thread::available_parallelism().map_or(1, usize::from);
     let count = threads(logical, THREADS.get());
     let served = Served {
@@ -378,12 +420,19 @@ pub(super) fn serve(folder: PathBuf) -> u32 {
 mod tests {
     use super::{Ask, Job, jobs_of, threads};
 
-    /// T8 F1's naming requests: `hosts` takes a book and numbers listed
-    /// with commas, `build` a book and one number; an empty line asks for
-    /// nothing, and another verb, book, number or word more does not read.
+    /// T8 F1's naming requests and T9 F3's long builds: `hosts` takes a
+    /// book and numbers listed with commas, `build` a book, one number and
+    /// `long` when its thread is held on the performance cores; an empty
+    /// line asks for nothing, and another verb, book, number or word more
+    /// does not read.
     #[test]
     fn reads_served_requests() {
-        let job = |book, number, ask| Job { book, number, ask };
+        let job = |book, number, ask| Job {
+            book,
+            number,
+            ask,
+            long: false,
+        };
         assert_eq!(
             jobs_of("hosts pack 3,17,4"),
             Some(vec![
@@ -400,6 +449,16 @@ mod tests {
             jobs_of("hosts shipped 0"),
             Some(vec![job("shipped", 0, Ask::Host)])
         );
+        assert_eq!(
+            jobs_of("build pack 7 long"),
+            Some(vec![Job {
+                long: true,
+                ..job("pack", 7, Ask::Build)
+            }])
+        );
+        assert_eq!(jobs_of("hosts pack 7 long"), None);
+        assert_eq!(jobs_of("build pack 7 slow"), None);
+        assert_eq!(jobs_of("build pack 7 long more"), None);
         assert_eq!(jobs_of("  "), Some(Vec::new()));
         assert_eq!(jobs_of("build book 1,2"), None);
         assert_eq!(jobs_of("hosts other 1"), None);
