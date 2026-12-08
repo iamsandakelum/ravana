@@ -179,7 +179,11 @@ fn query_heaps() {
 /// Case 8.8: upload blocks lie between 4 GiB and 2^40, aligned to 64 KiB
 /// and apart; a block given back comes again zeroed; more than an arena
 /// gets one of its own, taken again once given back; every arena lies in
-/// a buffer the copies of title memory know, so the card sees it.
+/// a buffer the copies of title memory know, so the card sees it. The
+/// large request is of more blocks than any other test asks, so no arena
+/// another test made or left takes it, whatever ran before or beside it,
+/// and its buffer is found by lying around it, as a neighbouring arena's
+/// may share it.
 #[test]
 fn upload_blocks() {
     if std::env::var_os("RAVANA_UPLOAD_LOW").is_some() {
@@ -207,12 +211,14 @@ fn upload_blocks() {
             crate::memory::table::containing(blocks.start as u64 + 16, 64).unwrap();
         assert!(start <= blocks.start as u64 && end >= (blocks.start + blocks.bytes) as u64);
     }
-    let large = upload::take(ARENA + BLOCK).unwrap();
-    assert_eq!(large.bytes, ARENA + BLOCK);
-    let held = crate::memory::table::containing(large.start as u64, ARENA as u64 + 1);
-    assert_eq!(held.map(|(start, _, _)| start), Some(large.start as u64));
+    let large = upload::take(2 * ARENA + BLOCK).unwrap();
+    assert_eq!(large.bytes, 2 * ARENA + BLOCK);
+    let held = crate::memory::table::containing(large.start as u64, large.bytes as u64);
+    assert!(held.is_some_and(|(start, end, _)| {
+        start <= large.start as u64 && end >= (large.start + large.bytes) as u64
+    }));
     upload::give_back(large);
-    let later = upload::take(ARENA + 100).unwrap();
+    let later = upload::take(2 * ARENA + 100).unwrap();
     assert_eq!(later.start, large.start);
     for blocks in [again, second, later] {
         upload::give_back(blocks);
