@@ -25,10 +25,8 @@ const RDNA_FLOAT: u32 = 15;
 pub struct Optimisation(u32);
 
 impl Optimisation {
-    /// Every pass and the first-lane shortcut; no wide loads, as the driver
-    /// joins neighbouring loads itself, and no constant rows, each its own
-    /// switch until a run shows it.
-    pub const DEFAULT: Self = Self(63);
+    /// Every pass, the first-lane shortcut, wide loads and constant rows.
+    pub const DEFAULT: Self = Self(255);
 
     /// The bits that mean something.
     const BITS: u32 = 255;
@@ -77,16 +75,16 @@ impl Optimisation {
         self.0 & Self::CONSTANT_ROWS != 0
     }
 
-    /// The same with wide loads.
+    /// The same without wide loads.
     #[must_use]
-    pub const fn with_wide_loads(self) -> Self {
-        Self(self.0 | Self::WIDE_LOADS)
+    pub const fn without_wide_loads(self) -> Self {
+        Self(self.0 & !Self::WIDE_LOADS)
     }
 
-    /// The same with constant rows.
+    /// The same without constant rows.
     #[must_use]
-    pub const fn with_constant_rows(self) -> Self {
-        Self(self.0 | Self::CONSTANT_ROWS)
+    pub const fn without_constant_rows(self) -> Self {
+        Self(self.0 & !Self::CONSTANT_ROWS)
     }
 }
 
@@ -129,9 +127,9 @@ impl LoopLimit {
 }
 
 /// The lowering's switches as `read` gives each one's text by name:
-/// `RAVANA_SHADER_OPT` the optimisation, with wide loads where
-/// `RAVANA_WIDE_LOADS` is `1` and constant rows where `RAVANA_CONSTANT_ROWS`
-/// is; `RAVANA_STRICT_JOINS` and `RAVANA_MESH_OUTPUT_STRICT` on at any
+/// `RAVANA_SHADER_OPT` the optimisation, without wide loads where
+/// `RAVANA_WIDE_LOADS` is `0` and without constant rows where
+/// `RAVANA_CONSTANT_ROWS` is; `RAVANA_STRICT_JOINS` and `RAVANA_MESH_OUTPUT_STRICT` on at any
 /// value; `RAVANA_F16_NEAREST`, `RAVANA_FILTER_3D`, `RAVANA_FIRSTLANE_OWN`
 /// and `RAVANA_MESH_RECORDS` on at `1`; `RAVANA_EARLY_DEPTH` on unless `0`;
 /// `RAVANA_GROUP_SYNC` how far barriers wait; the atomics of loops fenced
@@ -152,11 +150,11 @@ impl LoopLimit {
 pub fn lower_switches(read: impl Fn(&str) -> Option<String>) -> LowerSwitches {
     let one = |name: &str| read(name).as_deref() == Some("1");
     let mut optimisation = Optimisation::parse(read("RAVANA_SHADER_OPT").as_deref());
-    if one("RAVANA_WIDE_LOADS") {
-        optimisation = optimisation.with_wide_loads();
+    if read("RAVANA_WIDE_LOADS").as_deref() == Some("0") {
+        optimisation = optimisation.without_wide_loads();
     }
-    if one("RAVANA_CONSTANT_ROWS") {
-        optimisation = optimisation.with_constant_rows();
+    if read("RAVANA_CONSTANT_ROWS").as_deref() == Some("0") {
+        optimisation = optimisation.without_constant_rows();
     }
     LowerSwitches {
         optimisation,
@@ -445,17 +443,17 @@ mod tests {
     use crate::dxil::container::Kind;
 
     /// The optimisation setting is trimmed, decimal or `0x` hexadecimal
-    /// and masked to 255; unset or unreadable, it is 63.
+    /// and masked to 255; unset or unreadable, it is 255.
     #[test]
     fn reads_the_optimisation() {
         let cases = [
-            (None, 63),
+            (None, 255),
             (Some("0"), 0),
             (Some(" 1 "), 1),
             (Some("0x1"), 1),
             (Some("127"), 127),
             (Some("0xffffffff"), 255),
-            (Some("on"), 63),
+            (Some("on"), 255),
         ];
         for (text, bits) in cases {
             assert_eq!(Optimisation::parse(text).bits(), bits, "{text:?}");
@@ -463,18 +461,18 @@ mod tests {
     }
 
     /// The low five bits are the passes; 32 is the first-lane shortcut, 64
-    /// wide loads and 128 constant rows, the last two off by default and
-    /// each added alone.
+    /// wide loads and 128 constant rows, all on by default, the last two
+    /// each taken out alone.
     #[test]
     fn names_what_the_bits_turn_on() {
         let default = Optimisation::DEFAULT;
         assert_eq!(default.passes(), Passes::ALL);
-        assert!(default.first_lane_shortcut() && !default.wide_loads());
+        assert!(default.first_lane_shortcut() && default.wide_loads() && default.constant_rows());
         assert!(Optimisation::parse(Some("127")).wide_loads());
-        assert!(!default.constant_rows() && !Optimisation::parse(Some("127")).constant_rows());
-        assert!(Optimisation::parse(Some("255")).constant_rows());
-        assert_eq!(default.with_wide_loads().bits(), 127);
-        assert_eq!(default.with_constant_rows().bits(), 191);
+        assert!(!Optimisation::parse(Some("127")).constant_rows());
+        assert!(!Optimisation::parse(Some("63")).wide_loads());
+        assert_eq!(default.without_wide_loads().bits(), 191);
+        assert_eq!(default.without_constant_rows().bits(), 127);
         let some = Optimisation::parse(Some("0x12"));
         assert_eq!(some.passes(), Passes::LOADS | Passes::FOLD);
         assert!(!some.first_lane_shortcut());
@@ -529,7 +527,7 @@ mod tests {
     }
 
     /// The lowering's switches read by name: the optimisation's number,
-    /// with wide loads and constant rows where their own switches are 1,
+    /// without wide loads or constant rows where their own switches are 0,
     /// strict joins and strict mesh outputs at any value, the 16-bit
     /// rounding, the hand filter, the host wave's own first lane and the
     /// mesh records only at 1, the group sync as it reads, early depth,
@@ -549,9 +547,9 @@ mod tests {
                 _ => "1",
             }))
         });
-        assert_eq!(set.optimisation.bits(), 3 | 64 | 128);
-        for (name, bits) in [("RAVANA_WIDE_LOADS", 127), ("RAVANA_CONSTANT_ROWS", 191)] {
-            let alone = lower_switches(|asked| (asked == name).then(|| String::from("1")));
+        assert_eq!(set.optimisation.bits(), 3);
+        for (name, bits) in [("RAVANA_WIDE_LOADS", 191), ("RAVANA_CONSTANT_ROWS", 127)] {
+            let alone = lower_switches(|asked| (asked == name).then(|| String::from("0")));
             assert_eq!(alone.optimisation.bits(), bits, "{name}");
         }
         assert!(set.strict_joins && set.mesh_output_strict);
