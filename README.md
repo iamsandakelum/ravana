@@ -189,11 +189,16 @@ being comfortably playable:
   reach at least twice that lowest rate. Where none of this is possible, set
   the display to a multiple of the frame rate.
 - **Output size.** Like a Series X plugged into your display, the game makes
-  its picture at 2160p, 1440p or 1080p, whichever the display takes, shown
-  pixel for pixel with black bars where the display's shape differs.
-  `output` in `ravana.toml` picks one size for every display. With
-  `--console series-s`, the game makes the Series S's own 1080p picture on
-  every display, and `output` is not used.
+  its picture at the display's own size and shape, from 4:3 to 32:9, shown
+  pixel for pixel, its sides rounded down to whole multiples of 8. A display
+  taller than 2160 lines or with more pixels than 3840x2160 gets the largest
+  picture of its shape within both, scaled up. A display narrower than 4:3,
+  wider than 32:9 or under 720 lines gets 2160p, 1440p or 1080p, whichever it
+  takes, with black bars. `output` in `ravana.toml` picks one size for every
+  display: `2160p`, `1440p`, `1080p` or a size such as `3440x1440`.
+  [`RAVANA_OUTPUT_SHAPE=0`](FLAGS.md#folders-settings-and-the-game) keeps the
+  console's 16:9 sizes with bars. With `--console series-s`, the game makes
+  the Series S's own 1080p picture on every display, and `output` is not used.
 - **Laptops.** On battery, laptops slow their processor and graphics card down.
   With a MUX switch set to the NVIDIA card, or Advanced Optimus, which moves
   the display to the NVIDIA card for games its driver recognises, plugged in
@@ -382,14 +387,14 @@ saying what was kept, or why nothing was:
 │   preset              performance                  │ upscaling              auto by default │
 │ » upscaling         < auto > · DLSS Performance    │ ● auto                                 │
 │   DLSS model          auto · M                     │   the game's own                       │
-│   sharpening          auto · off · as the console  │   DLAA                       2560x1440 │
-│   frame generation    off                          │   DLSS Quality               1696x960  │
-│   ray tracing         off · no rays                │   DLSS Balanced              1472x832  │
-│   frame rate          30 a second · as the console │   DLSS Performance           1280x720  │
-│   display             fullscreen                   │   DLSS Ultra Performance     853x480   │
-│   output              auto · 2560x1440             │   AMD FSR Native AA          2560x1440 │
-│   textures            auto · on demand             │   AMD FSR Quality            1696x960  │
-│   card memory         auto · 8 GB on this card     │   AMD FSR Balanced           1504x832  │
+│   sharpening          auto · off · as the console  │   DLAA                       2560x1600 │
+│   frame generation    off                          │   DLSS Quality               1696x1056 │
+│   ray tracing         off · no rays                │   DLSS Balanced              1472x928  │
+│   frame rate          30 a second · as the console │   DLSS Performance           1280x800  │
+│   display             fullscreen                   │   DLSS Ultra Performance     853x533   │
+│   output              auto · 2560x1600             │   AMD FSR Native AA          2560x1600 │
+│   textures            auto · on demand             │   AMD FSR Quality            1696x1056 │
+│   card memory         auto · 8 GB on this card     │   AMD FSR Balanced           1504x928  │
 │   and 7 more                                       │   and 2 more                           │
 ├────────────────────────────────────────────────────┴────────────────────────────────────────┤
 │ DLSS draws the scene smaller and NVIDIA's model rebuilds the detail at the output's size;   │
@@ -566,7 +571,7 @@ game_dir = 'D:\Games\MyDump'      # your dump
 
 [game]
 console = "series-x"              # or "series-s"
-output = "auto"                   # or "2160p", "1440p", "1080p"
+output = "auto"                   # or "2160p", "1440p", "1080p", "3440x1440"
 display = "fullscreen"            # or "windowed"
 frame_rate = 30                   # or 40, 60, 90, 120, "unlimited"
 motion_blur = "off"               # every key of the game's settings below
