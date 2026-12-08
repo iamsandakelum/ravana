@@ -66,29 +66,31 @@ pub const FAULT_DWORDS: u32 = 4096;
 /// The last sampler heap index a program reaches.
 pub const LAST_SAMPLER: u32 = 2047;
 
-/// The fewest scratch slots a view heap keeps past the title's for the
-/// host's own: the tables it makes afresh for draws.
+/// The fewest slots a view heap keeps past the title's for the host's
+/// own: the tables it makes afresh for draws, and on a capped card the
+/// view of nothing that ends the title's slots.
 pub const LEAST_SCRATCH: u32 = 262_144;
 
 /// The views a view heap holds on a card that caps heaps; a null slot at
 /// or past it is a larger heap's, on a card that does not.
 pub const CAPPED_HEAP: u32 = 1_000_000;
 
-/// The scratch slots a view heap on a capped card whose null slot is
-/// `null_slot` keeps: `asked` where `RAVANA_DYNAMIC_SLOTS` gives them,
-/// between the least and half its views and even, else the least.
+/// The slots a view heap on a capped card whose null slot is `null_slot`
+/// keeps past the title's, the first a view of nothing and the rest
+/// scratch: `asked` where `RAVANA_DYNAMIC_SLOTS` gives them, between the
+/// least and half its views and even, else the least.
 pub fn capped_scratch(null_slot: u32, asked: Option<u32>) -> u32 {
     let most = (null_slot / 2).max(LEAST_SCRATCH);
     (asked.unwrap_or(LEAST_SCRATCH).clamp(LEAST_SCRATCH, most) & !1).min(null_slot)
 }
 
 /// The slots, from 0, a view heap whose null slot is `null_slot` keeps for
-/// the title's own on a capped card: all but its scratch, as
-/// [`capped_scratch`] gives it, which lies past them whatever the title's
-/// heap, so a title slot at or past them has no slot of its own and a
-/// program computing a view index of one reads the null slot instead; 0
-/// on a card that does not cap its heaps, where the title's heap is shown
-/// whole and the scratch follows it.
+/// the title's own on a capped card: all but those [`capped_scratch`]
+/// gives, which lie past them whatever the title's heap, so a title slot
+/// at or past them has no slot of its own and a program computing a view
+/// index of one reads a view of nothing instead, the one at the first slot
+/// past them or the null slot; 0 on a card that does not cap its heaps,
+/// where the title's heap is shown whole and the scratch follows it.
 pub fn title_slots(null_slot: u32, asked: Option<u32>) -> u32 {
     if null_slot >= CAPPED_HEAP {
         return 0;

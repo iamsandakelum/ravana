@@ -18,6 +18,7 @@ use super::operand::Unchosen;
 use super::options::{HostFacts, LowerModes, LowerSwitches};
 use super::order::{LdsOrder, lds_order, orders};
 use super::packed::{HalfRows, half_rows};
+use super::slots::Early;
 use super::smem::CodeTable;
 use super::weights::per_vertex_rows;
 use super::{LowerInput, LowerOutput, Refusal};
@@ -195,6 +196,9 @@ pub(super) struct Attempt<'a> {
     /// descriptor load and dword, and the resource properties or, for a
     /// stride word, the stride table's slot.
     pub(super) heap_handles: FastMap<(Block, Site, u32, [u32; 2]), dxil::Value>,
+    /// The heap slots, handles and table limits made once in the entry
+    /// block.
+    pub(super) early: Early,
     /// The numbers of lane masks read as numbers, and the bits of SCCs
     /// that say whether some lane of a mask is set, by value.
     pub(super) ballots: FastMap<Value, dxil::Value>,
@@ -462,6 +466,7 @@ impl<'a> Attempt<'a> {
             abort: None,
             code_table: None,
             heap_handles: FastMap::default(),
+            early: Early::default(),
             ballots: FastMap::default(),
             some_lane_refusals: FastMap::default(),
             host_ballots: FastMap::default(),
@@ -827,6 +832,21 @@ impl<'a> Attempt<'a> {
         self.out
             .module
             .call_operation(self.current, function, operation, &[a])
+    }
+
+    /// The integer operation `operation` of the dwords `a` and `b`, in the
+    /// current block.
+    pub(super) fn integer_binary(
+        &mut self,
+        operation: Operation,
+        a: dxil::Value,
+        b: dxil::Value,
+    ) -> dxil::Value {
+        let int = self.out.types.int;
+        let function = self.out.module.operation(operation, int, int, &[int, int]);
+        self.out
+            .module
+            .call_operation(self.current, function, operation, &[a, b])
     }
 }
 

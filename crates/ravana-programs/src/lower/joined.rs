@@ -111,7 +111,7 @@ impl<'a> Attempt<'a> {
                 sampler: false,
                 non_uniform,
                 properties: described,
-                bounded: twinned,
+                bounded: twinned || self.switches.handles_once,
             },
         ))
     }
@@ -144,7 +144,7 @@ impl<'a> Attempt<'a> {
                 sampler: true,
                 non_uniform,
                 properties: [kind, 0],
-                bounded: false,
+                bounded: self.switches.handles_once,
             },
         ))
     }

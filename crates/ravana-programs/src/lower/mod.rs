@@ -140,6 +140,9 @@ mod shuffle_tests;
 mod sized;
 #[cfg(test)]
 mod sized_tests;
+mod slots;
+#[cfg(test)]
+mod slots_tests;
 mod smem;
 #[cfg(test)]
 mod smem_tests;
