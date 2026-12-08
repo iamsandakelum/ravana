@@ -96,6 +96,13 @@ thread_local! {
     static PARTED: Cell<u64> = const { Cell::new(0) };
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The microseconds of each part of preparing counted on this thread
+    /// since the last [`take_own`], for a test that must see only its own.
+    static OWN: Cell<[u64; PARTS]> = const { Cell::new([0; PARTS]) };
+}
+
 /// Microseconds counted of each kind since the last take.
 static MICROS: [AtomicU64; KINDS] = [const { AtomicU64::new(0) }; KINDS];
 
@@ -135,7 +142,21 @@ fn add_part_micros(part: Part, spent: u64) {
     if spent != 0 {
         PART_MICROS[part as usize].fetch_add(spent, Ordering::Relaxed);
         PARTED.with(|parted| parted.set(parted.get().saturating_add(spent)));
+        #[cfg(test)]
+        OWN.with(|own| {
+            let mut parts = own.get();
+            parts[part as usize] = parts[part as usize].saturating_add(spent);
+            own.set(parts);
+        });
     }
+}
+
+/// The microseconds of each part of preparing counted on this thread
+/// since the last call, in the order of [`Part`], what other threads
+/// count left out; they start again from nothing.
+#[cfg(test)]
+pub(crate) fn take_own() -> [u64; PARTS] {
+    OWN.with(|own| own.replace([0; PARTS]))
 }
 
 /// Runs `work`, counting as preparing's `part` its time less the parts

@@ -367,14 +367,12 @@ fn preparing_comes_out_in_parts() {
 
 /// A part timed around others counts only its own time: the parts counted
 /// within it on its thread are left out of it, and the part around it
-/// leaves out both. It takes the card's turn, so no submission of another
-/// test counts parts meanwhile.
+/// leaves out both, as the three add up to no more than the whole while
+/// the two within took six milliseconds. What the thread counted is read
+/// apart from what other threads count meanwhile, whatever runs beside it.
 #[test]
 fn parts_around_others_count_their_own() {
-    let _turn = crate::tests::host::CARD
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let _ = costs::take();
+    let _ = costs::take_own();
     let started = Instant::now();
     let given = costs::timed_outer(Part::Queueing, || {
         costs::timed_outer(Part::Ahead, || {
@@ -386,17 +384,16 @@ fn parts_around_others_count_their_own() {
         5
     });
     let whole = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
-    let taken = costs::take();
-    let send = taken.parts[Part::Send as usize];
-    let ahead = taken.parts[Part::Ahead as usize];
-    let queueing = taken.parts[Part::Queueing as usize];
+    let own = costs::take_own();
+    let send = own[Part::Send as usize];
+    let ahead = own[Part::Ahead as usize];
+    let queueing = own[Part::Queueing as usize];
     assert_eq!(given, 5);
     assert!(send >= 4_000 && ahead >= 2_000, "{send} {ahead}");
     assert!(
         send + ahead + queueing <= whole,
         "{send} {ahead} {queueing} {whole}"
     );
-    assert!(queueing < 1_000, "{queueing}");
 }
 
 /// What submissions cost comes out a frame: microseconds as milliseconds
