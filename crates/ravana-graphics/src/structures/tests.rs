@@ -1094,3 +1094,29 @@ fn what_a_list_builds_is_seen_at_once_with_the_switch_off() {
     list.recycle();
     assert_eq!(crate::removal::layer_messages(host.device()), None);
 }
+
+/// A level is cut where one job meets another's work in place: an update
+/// reading a structure a job before it in the run updates in place, and
+/// an update in place of one a job before it in the run reads, begin runs
+/// of their own; builds and updates into other destinations share a run.
+#[test]
+fn work_in_place_is_cut_apart() {
+    let (x, y, z) = (0x7E80_0000_0000_u64, 0x7E80_0010_0000, 0x7E80_0020_0000);
+    let update = |destination, source| {
+        job(
+            destination,
+            ALLOW_UPDATE | UPDATE,
+            source,
+            Inputs::Bottom(Vec::new()),
+        )
+    };
+    let built = |destination| job(destination, 0, 0, Inputs::Bottom(Vec::new()));
+    let jobs = [update(x, x), update(y, x), built(z), update(x, x), built(z)];
+    let level: Vec<&Job> = jobs.iter().collect();
+    let runs: Vec<Vec<u64>> = super::apart(&level)
+        .iter()
+        .map(|run| run.iter().map(|job| job.destination).collect())
+        .collect();
+    assert_eq!(runs, [vec![x], vec![y, z], vec![x, z]]);
+    assert_eq!(super::apart(&[]).len(), 0);
+}

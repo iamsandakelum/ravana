@@ -76,7 +76,7 @@ mod top;
 #[cfg(test)]
 mod tests;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -744,17 +744,51 @@ fn write(upload: &Buffer, at: u64, bytes: &[u8]) {
 
 /// Records `jobs` on `list` of `host`, rehydrates when `rehydrate`: first
 /// the compactions of Ravana's own whose sizes the card wrote, then the
-/// bottom levels, then the top levels, which may name them.
+/// bottom levels, then the top levels, which may name them, each cut where
+/// one job would meet another's work in place ([`apart`]).
 fn record_jobs(host: &Host, list: &mut HostList, jobs: &[Job], rehydrate: bool) {
     compact_own(host, list);
     let top = |job: &&Job| matches!(job.inputs, Ok(Inputs::Top(_)));
     let bottoms: Vec<&Job> = jobs.iter().filter(|job| !top(job)).collect();
     let tops: Vec<&Job> = jobs.iter().filter(top).collect();
     for level in [bottoms, tops] {
-        if !level.is_empty() {
-            record_level(host, list, &level, rehydrate);
+        for run in apart(&level) {
+            record_level(host, list, &run, rehydrate);
         }
     }
+}
+
+/// `jobs`, in their order, cut into runs the card may do side by side,
+/// each recorded after the one before it has ended: a job begins a new run
+/// where it reads, as an update's source, a structure a job of the run
+/// updates in place, or updates in place one a job of the run reads or
+/// updates in place. Every other build writes a range of its own and an
+/// update reads its source as the list found it before the run, so no
+/// other pair meets.
+fn apart<'a>(jobs: &[&'a Job]) -> Vec<Vec<&'a Job>> {
+    let mut runs: Vec<Vec<&Job>> = Vec::new();
+    let (mut in_place, mut read) = (HashSet::new(), HashSet::new());
+    for &job in jobs {
+        let update = job.flags & UPDATE != 0 && job.source != 0;
+        let writes = update && job.source == job.destination;
+        let meets = (update && in_place.contains(&job.source))
+            || (writes && read.contains(&job.destination));
+        if meets || runs.is_empty() {
+            runs.push(Vec::new());
+            in_place.clear();
+            read.clear();
+        }
+        if writes {
+            in_place.insert(job.destination);
+        }
+        if update {
+            read.insert(job.source);
+        }
+        if let Some(run) = runs.last_mut() {
+            run.push(job);
+        }
+    }
+    runs
 }
 
 /// Records `jobs`, all of one level, on `list` of `host`, rehydrates when
