@@ -344,7 +344,7 @@ pub(crate) mod tests {
         )
     }
 
-    /// A made-up monitor of 3440x1440 at 100 Hz on a port of the RTX card,
+    /// A made-up monitor of 3440x1440 at 100 Hz on a connector of the RTX card,
     /// to the panel's right.
     pub(crate) fn studio() -> Monitor {
         monitor(
@@ -364,7 +364,7 @@ pub(crate) mod tests {
         )
     }
 
-    /// A made-up monitor of 1920x1080 at 75 Hz on a port of the Intel
+    /// A made-up monitor of 1920x1080 at 75 Hz on a connector of the Intel
     /// graphics, to the panel's left.
     pub(crate) fn desk() -> Monitor {
         monitor(

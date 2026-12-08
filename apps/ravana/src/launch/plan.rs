@@ -392,7 +392,7 @@ fn display(screen: &Screen) -> Step {
             ": Advanced Optimus hands it to the card"
         } else {
             tone = Tone::Warning;
-            ": through another card, with no variable refresh; a port on the card drives it directly"
+            ": through another card, with no variable refresh; a connector on the card drives it directly"
         };
         text.push_str(route);
     }
@@ -408,7 +408,7 @@ fn display(screen: &Screen) -> Step {
                  laptop's GPU mode to the NVIDIA GPU in its maker's app or the NVIDIA Control \
                  Panel (Manage Display Mode)"
             } else {
-                "; last start: frames went through Windows: a port wired to the card drives it \
+                "; last start: frames went through Windows: a connector wired to the card drives it \
                  directly"
             });
         }

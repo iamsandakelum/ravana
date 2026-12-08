@@ -891,8 +891,8 @@ mod tests {
     /// serial number, and the PC's own panel.
     #[test]
     fn saved_monitors_round_trip_through_the_toml_text() {
-        let read = |name: &str, product: &str, serial: &str, port: &str, built_in: bool| {
-            MonitorId::new(name, product, serial, None, port, built_in)
+        let read = |name: &str, product: &str, serial: &str, connector: &str, built_in: bool| {
+            MonitorId::new(name, product, serial, None, connector, built_in)
         };
         let sets = [
             vec![

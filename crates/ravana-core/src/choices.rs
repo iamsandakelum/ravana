@@ -719,7 +719,7 @@ fn offered(list: Lister<'_>) -> Vec<Choice> {
             },
         ),
         Setting::CardMemory => list.of(
-            &card_memory_choices(list.context),
+            &memory_limits_offered(list.context),
             graphics.vram_limit,
             |copy, value| {
                 copy.graphics.vram_limit = value;
@@ -1666,7 +1666,7 @@ fn display_choices() -> Vec<DisplayMode> {
 
 /// The card memory limits offered against `context`: auto, then whole
 /// gigabytes up to the card's own.
-fn card_memory_choices(context: Context<'_>) -> Vec<VramLimit> {
+fn memory_limits_offered(context: Context<'_>) -> Vec<VramLimit> {
     let most = context
         .card_gigabytes()
         .map_or(VRAM_LIMIT_MOST, |gigabytes| {
@@ -1777,7 +1777,7 @@ pub fn step(
         Setting::Textures => stepped(&TextureDetail::ALL, graphics.texture_detail, back)
             .map(|next| graphics.texture_detail = next)
             .is_some(),
-        Setting::CardMemory => stepped(&card_memory_choices(context), graphics.vram_limit, back)
+        Setting::CardMemory => stepped(&memory_limits_offered(context), graphics.vram_limit, back)
             .map(|next| graphics.vram_limit = next)
             .is_some(),
         Setting::DarkAreas => {
@@ -3423,7 +3423,7 @@ mod tests {
         )
     }
 
-    /// A made-up 3440x1440 monitor at 100 Hz on a port of the RTX card.
+    /// A made-up 3440x1440 monitor at 100 Hz on a connector of the RTX card.
     fn studio() -> Monitor {
         monitor(
             MonitorId::new(
@@ -3447,7 +3447,7 @@ mod tests {
         )
     }
 
-    /// A made-up 1920x1080 monitor at 75 Hz on a port of the Intel
+    /// A made-up 1920x1080 monitor at 75 Hz on a connector of the Intel
     /// graphics.
     fn desk() -> Monitor {
         monitor(

@@ -38,7 +38,7 @@ fn resolved<'a>(text: &str, monitors: &'a [Monitor]) -> Option<&'a str> {
 }
 
 /// An identity writes its maker and model, its serial number after `#` and
-/// its port after `@`, the serial descriptor's text before the base
+/// its connector after `@`, the serial descriptor's text before the base
 /// block's number and no serial number without a maker and model, and
 /// `built-in` on the PC's own panel; each form reads back as written, with
 /// or without its name, and `main` and GDI names read as such. Text that is
@@ -178,16 +178,16 @@ fn the_built_in_panel_survives_the_adapter_switch() {
 }
 
 /// Two monitors of one model without serial numbers are told apart by
-/// their ports; a port neither is on finds neither, and with one of them
-/// alone connected that one is found.
+/// their connectors; a connector neither is on finds neither, and with one
+/// of them alone connected that one is found.
 #[test]
-fn two_identical_monitors_part_by_port() {
-    let desk = |port: &str| MonitorId::new("Desk 24", "DEF5678", "", None, port, false);
+fn two_identical_monitors_part_by_connector() {
+    let desk = |connector: &str| MonitorId::new("Desk 24", "DEF5678", "", None, connector, false);
     let monitors = [
         monitor(desk("3&ab&0&UID1"), r"\\.\DISPLAY1", 7, (0, 0)),
         monitor(desk("3&ab&0&UID2"), r"\\.\DISPLAY2", 7, (1920, 0)),
     ];
-    let saved = |port: &str| desk(port).to_string();
+    let saved = |connector: &str| desk(connector).to_string();
     assert_eq!(
         resolved(&saved("3&ab&0&UID2"), &monitors),
         Some(r"\\.\DISPLAY2")
@@ -262,12 +262,12 @@ fn the_desktop_mode_reads_the_listed_rate() {
 }
 
 /// What `ravana.toml` keeps of each monitor: its serial number where no
-/// other connected monitor of its model has it, else its port; the PC's
+/// other connected monitor of its model has it, else its connector; the PC's
 /// own panel marked. Each kept identity finds its own monitor again.
 #[test]
 fn kept_ids_carry_their_tie_breaks() {
-    let read = |name: &str, product: &str, serial: &str, port: &str, built_in: bool| {
-        MonitorId::new(name, product, serial, None, port, built_in)
+    let read = |name: &str, product: &str, serial: &str, connector: &str, built_in: bool| {
+        MonitorId::new(name, product, serial, None, connector, built_in)
     };
     let monitors = [
         monitor(
@@ -318,13 +318,13 @@ fn kept_ids_carry_their_tie_breaks() {
 }
 
 /// A serial number two connected monitors share finds neither by itself:
-/// the match falls through to the port, and to none without one; with one
+/// the match falls through to the connector, and to none without one; with one
 /// of them connected, that one.
 #[test]
-fn a_shared_serial_falls_through_to_the_port() {
-    let twin = |port: &str, device: &str, place| {
+fn a_shared_serial_falls_through_to_the_connector() {
+    let twin = |connector: &str, device: &str, place| {
         monitor(
-            MonitorId::new("Twin 24", "DEF5678", "S1", None, port, false),
+            MonitorId::new("Twin 24", "DEF5678", "S1", None, connector, false),
             device,
             7,
             place,

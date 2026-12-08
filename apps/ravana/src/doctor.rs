@@ -812,7 +812,7 @@ fn display_row(monitor: &Monitor, monitors: &[Monitor], driver: Option<&Adapter>
 /// drives it, so that frames go straight to it. Where another card drives
 /// it, the PC's own panel is handed to `game` in Ravana's full screen by
 /// Advanced Optimus, which another display attached, when `others`, may
-/// keep from happening; a monitor's port is wired to the other card, which
+/// keep from happening; a monitor's connector is wired to the other card, which
 /// is a warning.
 fn path_row(monitor: &Monitor, game: &Adapter, others: bool) -> Row {
     let card = panel::clean(&game.name);
@@ -838,8 +838,8 @@ fn path_row(monitor: &Monitor, game: &Adapter, others: bool) -> Row {
             Mark::Warning,
             "path",
             vec![plain(format!(
-                "its port is wired to another card: Windows copies each frame across and \
-                 composes it, with no variable refresh and a little more delay; a port wired \
+                "its connector is wired to another card: Windows copies each frame across and \
+                 composes it, with no variable refresh and a little more delay; a connector wired \
                  to the {card} drives it directly"
             ))],
         )
@@ -1406,7 +1406,7 @@ pub(crate) mod tests {
     /// drives it, then its path: straight from the card the game runs on,
     /// the panel another card drives handed over in full screen, which
     /// another display may keep from happening, and a warning for a
-    /// monitor whose port is wired to the other card.
+    /// monitor whose connector is wired to the other card.
     #[test]
     fn lists_each_monitor_with_its_card() {
         let mut studio = monitor(
@@ -1470,7 +1470,7 @@ pub(crate) mod tests {
         assert!(paths[1].starts_with("√ path"), "{}", paths[1]);
         assert!(paths[1].ends_with("drives it: frames go straight to it"));
         assert!(paths[2].starts_with("! path"), "{}", paths[2]);
-        assert!(paths[2].contains("its port is wired to another card"));
+        assert!(paths[2].contains("its connector is wired to another card"));
         assert_eq!(report(&facts).worst(), Mark::Warning);
     }
 
