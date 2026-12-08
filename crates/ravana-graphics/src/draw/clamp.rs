@@ -45,7 +45,7 @@
 //! `draw::clamped`.
 
 use std::mem::ManuallyDrop;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use ravana_core::switches::{Flag, Rule, Text};
@@ -579,6 +579,13 @@ pub struct ListIndirect {
     run: Option<OpenRun>,
     /// The passes of many opened so far, numbering them.
     passes: u64,
+    /// Whether its buffers go back to those lists gave back once it has
+    /// run (`spare`): made or taken for the run's host while lists give
+    /// them back.
+    shared: bool,
+    /// The words its budget left in its last run, read as its buffers went
+    /// back, for its next submission.
+    left: [AtomicU32; BUDGET_LENGTH],
 }
 
 impl ListIndirect {
@@ -630,13 +637,22 @@ impl ListIndirect {
         recorded.then_some(scratch)
     }
 
-    /// The card address of the budget, made at first use and zeroed in
-    /// the list before this recording's first clamp; scratches replaced in
-    /// a recording that has run are let go then.
+    /// The card address of the budget, made at first use, or taken with
+    /// its read-back buffer from those lists gave back (`spare`), and
+    /// zeroed in the list before this recording's first clamp; scratches
+    /// replaced in a recording that has run are let go then.
     fn budget(&mut self, host: &Host, list: &ID3D12GraphicsCommandList) -> Option<u64> {
         if self.card.is_none() {
-            self.card = Some(factory::make(host, Kind::Unordered, BUDGET_BYTES)?);
-            self.mapped = Some(factory::make(host, Kind::ReadBack, BUDGET_BYTES)?);
+            self.shared = spare::takes(host);
+            let (card, mapped) = match self.shared.then(spare::take_budget).flatten() {
+                Some(kept) => kept,
+                None => (
+                    factory::make(host, Kind::Unordered, BUDGET_BYTES)?,
+                    factory::make(host, Kind::ReadBack, BUDGET_BYTES)?,
+                ),
+            };
+            self.card = Some(card);
+            self.mapped = Some(mapped);
         }
         let card = self.card.as_ref()?;
         if !self.zeroed {
@@ -672,8 +688,9 @@ impl ListIndirect {
     /// The card address of a scratch of at least `bytes`, moved to
     /// unordered access after every unordered access before it: the one
     /// kept when it is large enough, else a new one of twice its size or
-    /// what is asked, in whole 64 KiB, the old one back to common and kept
-    /// until the list has run.
+    /// what is asked, in whole 64 KiB, taken from those lists gave back
+    /// (`spare`) where one is that large, the old one back to common and
+    /// kept until the list has run.
     fn scratch_for(
         &mut self,
         host: &Host,
@@ -686,7 +703,10 @@ impl ListIndirect {
                 .max(bytes)
                 .max(LEAST_SCRATCH)
                 .next_multiple_of(LEAST_SCRATCH);
-            let made = factory::make(host, Kind::Unordered, size)?;
+            let made = match self.shared.then(|| spare::take(size)).flatten() {
+                Some(kept) => kept,
+                None => factory::make(host, Kind::Unordered, size)?,
+            };
             if let Some(old) = self.scratch.replace(made) {
                 if self.readable {
                     unsafe {
@@ -823,8 +843,12 @@ impl ListIndirect {
             return Some((resource, base + u64::from(place), fits));
         }
         if self.places.is_none() {
+            let buffer = match self.shared.then(|| spare::take(sizes.1)).flatten() {
+                Some(kept) => kept,
+                None => factory::make(host, Kind::Unordered, sizes.1)?,
+            };
             self.places = Some(Places {
-                buffer: factory::make(host, Kind::Unordered, sizes.1)?,
+                buffer,
                 readable: false,
             });
         }
@@ -949,14 +973,19 @@ impl ListIndirect {
 
     /// The buffer and byte of the places of a new quiet pass on `host`: the
     /// next pass's region of the buffers kept, a new buffer of
-    /// [`quiet_passes`] regions made when they are all taken; none when no
-    /// buffer can be made.
+    /// [`quiet_passes`] regions made when they are all taken, or taken from
+    /// those lists gave back (`spare`); none when no buffer can be made.
     fn quiet_place(&mut self, host: &Host) -> Option<(ID3D12Resource, u64)> {
         let (regions, region) = (quiet_passes(), batch::destination_bytes());
+        let shared = self.shared;
         let (buffers, next) = &mut self.quiet;
         let index = usize::try_from(*next / regions).ok()?;
         if index == buffers.len() {
-            buffers.push(factory::make(host, Kind::Unordered, region * regions)?);
+            let made = match shared.then(|| spare::take(region * regions)).flatten() {
+                Some(kept) => kept,
+                None => factory::make(host, Kind::Unordered, region * regions)?,
+            };
+            buffers.push(made);
         }
         let base = (*next % regions) * region;
         *next += 1;
@@ -1130,22 +1159,63 @@ impl ListIndirect {
     }
 
     /// At the list's submission: the budget's words its last run left,
-    /// read and zeroed, for the frame line a run late; zeros when it never
-    /// clamped.
+    /// read and zeroed, for the frame line a run late, those read as its
+    /// buffers went back among them; zeros when it never clamped.
     pub fn submitting(&self) -> [u32; BUDGET_LENGTH] {
-        let mut words = [0; BUDGET_LENGTH];
+        let mut words: [u32; BUDGET_LENGTH] =
+            std::array::from_fn(|index| self.left[index].swap(0, Ordering::Relaxed));
         let Some(mapped) = self.mapped.as_ref().filter(|mapped| mapped.cpu != 0) else {
             return words;
         };
-        let at = std::ptr::with_exposed_provenance_mut::<u32>(mapped.cpu);
-        for (index, word) in words.iter_mut().enumerate() {
-            let place = at.wrapping_add(index);
-            *word = unsafe { place.read_volatile() };
-            unsafe { place.write_volatile(0) };
+        for (word, read) in words.iter_mut().zip(take_words(mapped)) {
+            *word = word.wrapping_add(read);
         }
         words
     }
+
+    /// Once the card has run the list, or it never went to the card: the
+    /// words its budget left read for its next submission, and every
+    /// buffer its clamps keep, its budget with the read-back buffer, its
+    /// scratch and the scratches it replaced, its places and its quiet
+    /// passes' buffers, given back to those the next list that clamps takes
+    /// from (`spare`), each in the common state as the card left it;
+    /// nothing where they are not the run's host's or lists do not give
+    /// them back, as before.
+    pub fn give_back(&mut self) {
+        if !self.shared || !spare::on() {
+            return;
+        }
+        if let Some(mapped) = self.mapped.as_ref().filter(|mapped| mapped.cpu != 0) {
+            for (left, read) in self.left.iter().zip(take_words(mapped)) {
+                left.fetch_add(read, Ordering::Relaxed);
+            }
+        }
+        let budget = self.card.take().zip(self.mapped.take());
+        let mut buffers: Vec<Buffer> = std::mem::take(&mut self.replaced);
+        buffers.extend(self.scratch.take());
+        buffers.extend(self.places.take().map(|places| places.buffer));
+        buffers.append(&mut self.quiet.0);
+        self.quiet.1 = 0;
+        self.readable = false;
+        self.zeroed = false;
+        self.shared = false;
+        spare::give(budget, buffers);
+    }
 }
+
+/// The budget's words in `mapped`, read and zeroed where the processor
+/// reaches them.
+fn take_words(mapped: &Buffer) -> [u32; BUDGET_LENGTH] {
+    let at = std::ptr::with_exposed_provenance_mut::<u32>(mapped.cpu);
+    std::array::from_fn(|index| {
+        let place = at.wrapping_add(index);
+        let word = unsafe { place.read_volatile() };
+        unsafe { place.write_volatile(0) };
+        word
+    })
+}
+
+pub mod spare;
 
 #[cfg(test)]
 mod tests;

@@ -384,7 +384,7 @@ fn parts_around_others_count_their_own() {
         5
     });
     let whole = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
-    let own = costs::take_own();
+    let own = costs::take_own().parts;
     let send = own[Part::Send as usize];
     let ahead = own[Part::Ahead as usize];
     let queueing = own[Part::Queueing as usize];
@@ -400,8 +400,9 @@ fn parts_around_others_count_their_own() {
 /// and bytes as megabytes over the second's frames, nothing over none,
 /// filling the frame line's preparing, copies, textures, card and copying
 /// back, and what held its frames: uploads by their staging, signals and
-/// pipelines; what is counted is taken once, a part of preparing too, and
-/// a timed part counts the time of its work and gives its result.
+/// pipelines; what this thread counted is taken once, a part of preparing
+/// too, apart from what other threads count and take meanwhile, and a
+/// timed part counts the time of its work and gives its result.
 #[test]
 fn costs_come_out_a_frame() {
     let taken = Taken {
@@ -431,6 +432,7 @@ fn costs_come_out_a_frame() {
             ..Figures::default()
         }
     );
+    let _ = costs::take_own();
     costs::add(Cost::Textures, Duration::from_micros(250), 4_096);
     costs::add_part(Part::LeadIns, Duration::from_micros(250));
     let given = costs::timed(Part::Snapshots, || {
@@ -438,8 +440,13 @@ fn costs_come_out_a_frame() {
         7
     });
     assert_eq!(given, 7);
-    let first = costs::take();
-    assert!(first.micros[2] >= 250 && first.bytes[2] >= 4_096);
-    assert!(first.parts[Part::LeadIns as usize] >= 250);
+    let first = costs::take_own();
+    let textures = Cost::Textures as usize;
+    assert_eq!(
+        (first.micros[textures], first.bytes[textures]),
+        (250, 4_096)
+    );
+    assert_eq!(first.parts[Part::LeadIns as usize], 250);
     assert!(first.parts[Part::Snapshots as usize] >= 2_000);
+    assert_eq!(costs::take_own(), Taken::default());
 }

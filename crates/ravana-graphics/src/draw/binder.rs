@@ -13,11 +13,12 @@
 //! descriptor heaps and what it records go through traits, so its
 //! decisions stand on their own.
 
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use ravana_programs::emit::binding::{
-    COPIES_POOL, DIRECTORY_SLOT, FAULTS_SLOT, FIRST_ARRAY, FIRST_STRUCTURE, HostWord, STRIDES_SLOT,
-    TABLE_STRIDES_SLOT, WordKind,
+    COPIES_POOL, DIRECTORY_SLOT, FAULTS_SLOT, FIRST_ARRAY, FIRST_STRUCTURE, HostWord, LISTS_SLOT,
+    STRIDES_SLOT, TABLE_STRIDES_SLOT, WordKind,
 };
 use ravana_programs::trace::View;
 use windows::Win32::Graphics::Direct3D12::{
@@ -61,12 +62,16 @@ static UNSTRUCTURED_SAID: AtomicBool = AtomicBool::new(false);
 static UNCOPIED_SAID: AtomicBool = AtomicBool::new(false);
 
 /// Ravana's own root view slots.
-const OWN_SLOTS: [u32; 4] = [
+const OWN_SLOTS: [u32; 5] = [
     STRIDES_SLOT,
     TABLE_STRIDES_SLOT,
     DIRECTORY_SLOT,
     FAULTS_SLOT,
+    LISTS_SLOT,
 ];
+
+/// Whether a call dropped for want of a table's list was said.
+static UNLISTED_SAID: AtomicBool = AtomicBool::new(false);
 
 /// The bytes of a view descriptor as the title's heaps and user words
 /// count them.
@@ -283,6 +288,17 @@ pub trait Heaps: Copies {
     /// from the heap's start, in the title's descriptor size; none when no
     /// slots are free.
     fn fresh(&mut self, table: &Fresh<'_>) -> Option<u32>;
+    /// The list of `table`, read through lists, its entries readied: for
+    /// each of its descriptors the heap slot showing its view; none when the
+    /// list cannot be had.
+    fn list(&mut self, _table: &Fresh<'_>) -> Option<Arc<[u32]>> {
+        None
+    }
+    /// The card address of `words`, written for the call to read as its
+    /// tables' lists; none when no memory can be had.
+    fn place_lists(&mut self, _words: &[u32]) -> Option<u64> {
+        None
+    }
     /// The card address of the stride table of the view heap bound, after
     /// the heap buffer pass when `sweep`, as the strides slot 255 asks;
     /// none without one.
@@ -511,19 +527,21 @@ fn bind_view(
 
 /// Binds the root view `view` of `kind` at one of Ravana's own slots,
 /// spec 06 3.6 steps 8.8 and 8.9: the directory and the fault buffer of
-/// title memory by address as `memory` readied them, and the stride table
-/// of the view heap bound at both strides slots. False, said once, when
-/// what it binds is not there, as the program would read whatever the
-/// parameter held.
+/// title memory by address as `memory` readied them, the call's tables'
+/// lists where they lie, `lists`, or zeros where the call read no table
+/// through one, and the stride table of the view heap bound at both
+/// strides slots. False, said once, when what it binds is not there, as
+/// the program would read whatever the parameter held.
 fn bind_own(
     view: &RootView,
     kind: ViewKind,
-    (memory, compute): (Option<Ready>, bool),
+    (memory, lists, compute): (Option<Ready>, Option<u64>, bool),
     (heaps, recorder): (&mut dyn Heaps, &mut dyn Recorder),
 ) -> bool {
     let gpu = match view.slot {
         DIRECTORY_SLOT => memory.map(|ready| ready.directory),
         FAULTS_SLOT => memory.map(|ready| ready.faults),
+        LISTS_SLOT => lists.or_else(|| heaps.zeros()),
         _ => heaps.strides(view.slot == STRIDES_SLOT),
     };
     let Some(gpu) = gpu else {
@@ -815,15 +833,18 @@ fn ordered_tables(stages: &[StageBinding], views: u64) -> Vec<Bind> {
 /// first told to the mesh records' notes, and what they were told to the
 /// census when it is taken; the tables reaching title slots past the
 /// mirrored ones, and those read from the mirrored slots past the ones a
-/// heap keeping the spec's scratch would show, noted by program. None when
-/// a table made afresh finds no free scratch slots, said once, dropping
-/// the call.
+/// heap keeping the spec's scratch would show, noted by program. A table the
+/// stage's program reads through its list, `RAVANA_TABLE_LISTS`, has its list
+/// taken, and is made as before only where the program also reads it the
+/// plain way; the lists of the stage are written together for the call.
+/// None when a table made afresh finds no free scratch slots, or a list or
+/// its memory cannot be had, said once, dropping the call.
 fn tables(
     stage: &StageBinding,
     inputs: &Inputs<'_>,
     (bound, heaps): ([Option<BoundHeap>; 2], &mut dyn Heaps),
     laps: &mut Laps<'_, PARTS>,
-) -> Option<Inline<(u32, u32), 16>> {
+) -> Option<Made> {
     let stores = stage.translation.stores.any;
     let plan = &stage.plan;
     let mirrored = heaps.mirrored();
@@ -831,7 +852,8 @@ fn tables(
         .zip(heaps.null_slot())
         .and_then(|(mirrored, null)| past_title::between_from(null, mirrored));
     laps.lap(Part::Plan as usize);
-    let mut fresh = Inline::default();
+    let mut made = Made::default();
+    let mut words: Vec<u32> = Vec::new();
     let census = super::census::on();
     let mut met = super::census::Stage::default();
     for slot in &plan.slots {
@@ -839,6 +861,18 @@ fn tables(
             continue;
         };
         super::mesh_records::tabled(&stage.shader.short, *handle, slot);
+        let (through_list, through_table) = reads_of(stage, u32::from(slot.slot));
+        if through_list {
+            let table_words = list_of(slot, *handle, stores, heaps)?;
+            let place = u32::try_from(words.len()).ok()?;
+            made.lists
+                .push((u32::from(slot.slot), place.checked_mul(DESCRIPTOR_BYTES)?));
+            words.extend_from_slice(&table_words);
+            laps.lap(Part::Fresh as usize);
+            if !through_table {
+                continue;
+            }
+        }
         if census {
             met.reads += u64::try_from(slot.entries.len()).unwrap_or(0);
             met.picked += u64::try_from(slot.views.len()).unwrap_or(0);
@@ -874,7 +908,7 @@ fn tables(
                     }
                     return None;
                 };
-                fresh.push((u32::from(slot.slot), offset));
+                made.fresh.push((u32::from(slot.slot), offset));
                 laps.lap(Part::Fresh as usize);
             }
             Table::Skipped => {
@@ -887,7 +921,8 @@ fn tables(
                 met.skipped += 1;
                 past_title::note(&stage.shader.short, Past::Null);
                 if let Some(null) = heaps.null_slot() {
-                    fresh.push((u32::from(slot.slot), null.saturating_mul(DESCRIPTOR_BYTES)));
+                    made.fresh
+                        .push((u32::from(slot.slot), null.saturating_mul(DESCRIPTOR_BYTES)));
                 }
             }
         }
@@ -895,7 +930,71 @@ fn tables(
     if census {
         super::census::stage(&stage.shader.short, met);
     }
-    Some(fresh)
+    if !words.is_empty() {
+        let Some(gpu) = heaps.place_lists(&words) else {
+            if !UNLISTED_SAID.swap(true, Ordering::Relaxed) {
+                tracing::warn!(target: "d3d12", words = words.len(), "a call whose tables' lists find no memory is dropped");
+            }
+            return None;
+        };
+        made.lists_at = Some(gpu);
+    }
+    Some(made)
+}
+
+/// What a bind made of a stage's tables: those made afresh or read as the
+/// null slot, as root slot and user word; those read through lists, as root
+/// slot and list word, the place of the table's list among the call's in
+/// steps of 32; and the card address the call's lists lie at.
+#[derive(Debug, Default)]
+struct Made {
+    /// The tables made afresh or read as the null slot.
+    fresh: Inline<(u32, u32), 16>,
+    /// The tables read through lists.
+    lists: Inline<(u32, u32), 16>,
+    /// Where the call's lists lie on the card.
+    lists_at: Option<u64>,
+}
+
+/// Whether `stage`'s program reads the table of root slot `slot` through its
+/// list, as its list word says, and whether it reads it the plain way, as
+/// its table word says.
+fn reads_of(stage: &StageBinding, slot: u32) -> (bool, bool) {
+    let words = &stage.translation.program.user_words;
+    let reads = |kind: WordKind| {
+        words
+            .iter()
+            .any(|word| word.slot == slot && word.kind == kind)
+    };
+    (
+        reads(WordKind::Host(HostWord::TableList)),
+        reads(WordKind::Table),
+    )
+}
+
+/// The list of the table of `slot` starting at title `handle`, as `heaps`
+/// gives it for a stage that `stores` or not, a word for each descriptor up
+/// to the last its bindings declare, those a list reads; none, said once,
+/// when it cannot be had, as no scratch slot is free for a view it makes.
+fn list_of(
+    slot: &SlotPlan,
+    handle: u64,
+    stores: bool,
+    heaps: &mut dyn Heaps,
+) -> Option<Arc<[u32]>> {
+    let count = slot.highest / DESCRIPTOR_DWORDS + 1;
+    let table = Fresh {
+        handle,
+        count,
+        plan: slot,
+        selected: &[],
+        stores,
+    };
+    let list = heaps.list(&table);
+    if list.is_none() && !UNLISTED_SAID.swap(true, Ordering::Relaxed) {
+        tracing::warn!(target: "d3d12", count, "a call whose table's list cannot be had is dropped; such calls are counted by program each second they are");
+    }
+    list
 }
 
 /// Binds the stage `stage` from `inputs`, the bound heaps being `bound`:
@@ -930,7 +1029,7 @@ fn bind_stage_parts(
 ) -> bool {
     let (heaps, host) = sources;
     let mut laps = Laps::begin(&SPENT, &HELD);
-    let Some(fresh) = tables(stage, inputs, (bound, &mut *heaps), &mut laps) else {
+    let Some(made) = tables(stage, inputs, (bound, &mut *heaps), &mut laps) else {
         return false;
     };
     let memory = if reads_memory(stage) {
@@ -957,7 +1056,8 @@ fn bind_stage_parts(
             &Bound {
                 roots: inputs.roots,
                 heaps: bound,
-                fresh: fresh.as_slice(),
+                fresh: made.fresh.as_slice(),
+                lists: made.lists.as_slice(),
             },
             &words,
         );
@@ -986,7 +1086,7 @@ fn bind_stage_parts(
             let set = bind_own(
                 view,
                 kind,
-                (memory, inputs.compute),
+                (memory, made.lists_at, inputs.compute),
                 (&mut *heaps, &mut *recorder),
             );
             if sweeps {

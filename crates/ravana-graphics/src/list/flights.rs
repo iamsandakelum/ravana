@@ -111,6 +111,12 @@ pub trait Lands: Send {
     fn copied(&self) -> Vec<Through> {
         Vec::new()
     }
+
+    /// The card's nanoseconds its ray-tracing structure work is estimated
+    /// to take; none unless it says.
+    fn structure(&self) -> u64 {
+        0
+    }
 }
 
 /// A copy a flight's shaders are declared to write, by serial, and a
@@ -138,6 +144,8 @@ struct Flown {
     copies: Vec<Arc<Copy>>,
     /// The title copies done on the card in front of its lists.
     copied: Vec<Through>,
+    /// The card's nanoseconds of its structure work, estimated.
+    structure: u64,
 }
 
 /// One thing in the landing line, in the order it came.
@@ -160,6 +168,9 @@ struct Line {
     written: Vec<(u64, u64)>,
     /// The PC lists of the flights in the line and those being landed.
     lists: usize,
+    /// The card's nanoseconds of ray-tracing structure work estimated for
+    /// the flights in the line and those being landed.
+    structure: u64,
     /// How many times the relay has landed what it took, wrapping.
     landings: u64,
     /// The values the flights being landed write, in order.
@@ -178,6 +189,7 @@ static LINE: Mutex<Line> = Mutex::new(Line {
     landing: false,
     written: Vec::new(),
     lists: 0,
+    structure: 0,
     landings: 0,
     in_hand: Vec::new(),
     in_hand_through: Vec::new(),
@@ -208,11 +220,15 @@ pub enum Why {
     /// The texture uploads lead-ins staged and hold on the card pass their
     /// cap, `RAVANA_STAGING_CAP_MB`.
     Staging,
+    /// The ray-tracing structure work in the air and a submission's own
+    /// pass their cap, or the submission holds an item that goes to the
+    /// card alone, `RAVANA_STRUCTURE_PACING`.
+    Structure,
 }
 
 impl Why {
     /// Every reason, in the order the counts line says them.
-    const ALL: [Self; 8] = [
+    const ALL: [Self; 9] = [
         Self::Synchronous,
         Self::Read,
         Self::Stale,
@@ -221,6 +237,7 @@ impl Why {
         Self::Mapping,
         Self::Sweep,
         Self::Staging,
+        Self::Structure,
     ];
 
     /// The reason's place among the counts.
@@ -234,6 +251,7 @@ impl Why {
             Self::Mapping => 5,
             Self::Sweep => 6,
             Self::Staging => 7,
+            Self::Structure => 8,
         }
     }
 
@@ -248,6 +266,7 @@ impl Why {
             Self::Mapping => "mapping",
             Self::Sweep => "sweep",
             Self::Staging => "staging",
+            Self::Structure => "structure",
         }
     }
 }
@@ -390,7 +409,7 @@ pub fn lands_here() -> bool {
 
 /// Since the last counts line, by reason: waits for the line and their
 /// microseconds.
-static WAITS: [[AtomicU64; 2]; 8] = [const { [const { AtomicU64::new(0) }; 2] }; 8];
+static WAITS: [[AtomicU64; 2]; 9] = [const { [const { AtomicU64::new(0) }; 2] }; 9];
 
 /// The line, locked.
 fn line() -> MutexGuard<'static, Line> {
@@ -499,10 +518,12 @@ pub fn fly(value: u64, written: &[(u64, u64)], lists: usize, land: Land) {
     let through = land.through();
     let written_through = land.copies();
     let copied = land.copied();
+    let structure = land.structure();
     {
         let mut line = line();
         join(&mut line.written, written);
         line.lists += lists.max(1);
+        line.structure = line.structure.saturating_add(structure);
         line.items.push_back(Item::Flight(Flown {
             value,
             land,
@@ -512,6 +533,7 @@ pub fn fly(value: u64, written: &[(u64, u64)], lists: usize, land: Land) {
             through,
             copies: written_through,
             copied,
+            structure,
         }));
     }
     COUNTS[0].fetch_add(1, Ordering::Relaxed);
@@ -523,6 +545,12 @@ pub fn fly(value: u64, written: &[(u64, u64)], lists: usize, land: Land) {
 /// landings before it goes on, as the card runs that far behind.
 pub fn crowded() -> bool {
     line().lists >= most_lists()
+}
+
+/// The card's nanoseconds of ray-tracing structure work estimated for the
+/// flights in the line and those being landed.
+pub fn structure() -> u64 {
+    line().structure
 }
 
 /// The most PC lists in the air, read once: `RAVANA_LATE_WAIT_LISTS`, 256
@@ -685,6 +713,26 @@ pub fn meets(wait: &ValueWait) -> Option<bool> {
         COUNTS[5].fetch_add(1, Ordering::Relaxed);
     }
     found
+}
+
+/// The value of the host's fence behind the first flight in the line
+/// whose landing meets `wait` exactly, 0 where one being landed does, as
+/// the card has run those; none where none does, `RAVANA_MET_BY_FLIGHTS=0`
+/// among them: the flight work let past the wait goes behind.
+pub fn meeting(wait: &ValueWait) -> Option<u64> {
+    if !MET_BY_FLIGHTS.on() {
+        return None;
+    }
+    let line = line();
+    if met_in(&[], line.in_hand.iter(), wait) == Some(true) {
+        return Some(0);
+    }
+    line.items.iter().find_map(|item| match item {
+        Item::Flight(flown) if met_in(&[], flown.values.iter(), wait) == Some(true) => {
+            Some(flown.value)
+        }
+        _ => None,
+    })
 }
 
 /// What the flights in the line and those being landed write, taken at
@@ -1143,14 +1191,17 @@ fn land(host: &Host, mut items: Vec<Item>, taken: Instant) {
         line.in_hand_copied.clear();
         let mut written = Vec::new();
         let mut lists = 0;
+        let mut structure = 0_u64;
         for item in &line.items {
             if let Item::Flight(flown) = item {
                 join(&mut written, &flown.written);
                 lists += flown.lists;
+                structure = structure.saturating_add(flown.structure);
             }
         }
         line.written = written;
         line.lists = lists;
+        line.structure = structure;
     }
     LANDED.notify_all();
     *POKED.lock().unwrap_or_else(PoisonError::into_inner) = true;
@@ -1347,6 +1398,7 @@ mod tests {
                         through: Vec::new(),
                         copies: Vec::new(),
                         copied: Vec::new(),
+                        structure: 0,
                     })
                 } else {
                     Item::Signal(0, value)

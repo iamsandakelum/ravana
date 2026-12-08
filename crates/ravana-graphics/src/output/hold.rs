@@ -4,11 +4,13 @@
 //! draws, a black picture at a few frames a second for half a minute.
 //! While at least 64 host pipelines wait to be made, and for at most 120 s
 //! from the first frame held, frames are drawn and run but not presented,
-//! so the screen keeps the last whole picture, the loading screen. Later
+//! so the screen keeps the last whole picture, the loading screen, and the
+//! pipelines' workers are joined by more until frames show again. Later
 //! starts build the pipelines while the title loads. `RAVANA_FIRST_HOLD=0`
 //! turns it off.
 
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use ravana_core::switches::{Flag, Rule};
@@ -20,6 +22,13 @@ static FIRST_HOLD: Flag = Flag::new("RAVANA_FIRST_HOLD", Rule::OnUnlessZero);
 /// start only.
 static WAITING: OnceLock<Waiting> = OnceLock::new();
 
+/// What a hold calls as it starts holding frames, given with
+/// [`WAITING`].
+static RAISE: OnceLock<fn()> = OnceLock::new();
+
+/// Presenters holding their frames now.
+static HOLDING: AtomicUsize = AtomicUsize::new(0);
+
 /// Host pipelines waiting to be made from which frames are held.
 pub const AT_LEAST: usize = 64;
 
@@ -29,11 +38,21 @@ pub const LONGEST: Duration = Duration::from_secs(120);
 /// What tells how many host pipelines wait to be made.
 pub type Waiting = fn() -> usize;
 
-/// Has the hold ask `waiting` at each present: given by the pipelines on
-/// a first start, when no list of pipelines to build early exists. Only
-/// the first given counts; whether this one did.
-pub fn hold_on_first_start(waiting: Waiting) -> bool {
-    WAITING.set(waiting).is_ok()
+/// Has the hold ask `waiting` at each present and call `raise` as it starts
+/// holding: given by the pipelines on a first start, when no list of
+/// pipelines to build early exists. Only the first given counts; whether
+/// this one did.
+pub fn hold_on_first_start(waiting: Waiting, raise: fn()) -> bool {
+    let first = WAITING.set(waiting).is_ok();
+    if first {
+        let _ = RAISE.set(raise);
+    }
+    first
+}
+
+/// Whether a first start's frames are held now.
+pub fn holding() -> bool {
+    HOLDING.load(Ordering::Acquire) > 0
 }
 
 /// Host pipelines waiting to be made now, when this is a first start that
@@ -72,7 +91,8 @@ pub struct Hold {
 impl Hold {
     /// Whether the frame presented at `now` is kept from the display,
     /// `waiting` host pipelines waiting to be made on a first start that
-    /// holds, saying when holding starts and when frames show again.
+    /// holds, saying when holding starts and when frames show again, and
+    /// counting itself among those holding meanwhile.
     pub fn keeps(&mut self, waiting: Option<usize>, now: Instant) -> bool {
         let piled = waiting.filter(|&count| count >= AT_LEAST);
         match (self.phase, piled) {
@@ -81,6 +101,10 @@ impl Hold {
                     since: now,
                     held: 1,
                 };
+                HOLDING.fetch_add(1, Ordering::AcqRel);
+                if let Some(raise) = RAISE.get() {
+                    raise();
+                }
                 tracing::info!(target: "host", waiting = count, "a first start: frames are held while the pipelines it asks for are made");
                 true
             }
@@ -95,6 +119,7 @@ impl Hold {
             }
             (Phase::Holding { held, .. }, _) => {
                 self.phase = Phase::Over;
+                HOLDING.fetch_sub(1, Ordering::AcqRel);
                 tracing::info!(target: "host", held, waiting = waiting.unwrap_or(0), "frames are shown again");
                 false
             }

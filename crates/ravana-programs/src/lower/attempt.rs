@@ -26,7 +26,7 @@ use crate::dxil::container::Kind;
 use crate::dxil::op::Operation;
 use crate::dxil::signature::{Element, Interpolation as Mode};
 use crate::dxil::{self, Binary, Block, Predicate};
-use crate::emit::binding::{FIRST_STRUCTURE, StructureView, UserWord};
+use crate::emit::binding::{FIRST_STRUCTURE, StructureView, UserWord, WordKind};
 use crate::emit::console_signature::ConsoleElement;
 use crate::emit::early_depth::EarlyDepth;
 use crate::emit::program::{Program as Builder, Shape};
@@ -473,7 +473,11 @@ impl<'a> Attempt<'a> {
     }
 
     /// Lowers the program and finishes it, with the blocks where code
-    /// needed every lane of a console wave and did not have them.
+    /// needed every lane of a console wave and did not have them. Where the
+    /// host reads tables through lists, a table's user word whose read no
+    /// value uses, as a pointer moved before loads read through lists, is
+    /// left out, so the host makes no table the program never reads the
+    /// plain way.
     ///
     /// # Errors
     ///
@@ -514,6 +518,11 @@ impl<'a> Attempt<'a> {
                 dword,
             })
             .collect();
+        if self.host.table_lists {
+            let live = self.out.live_user_words();
+            self.user_data
+                .retain(|index, word| word.kind != WordKind::Table || live.contains(index));
+        }
         let output = LowerOutput {
             user_data: self.user_data.into_values().collect(),
             samplers: self.sampler_slots.iter().map(|&(words, _)| words).collect(),
@@ -934,7 +943,12 @@ impl Laid {
         let console_lanes = native.stage == Stage::Cs && (held || reads_console(prepared, &alike));
         let lone = console_lanes && !held && ir.wave64 && !reads_wide_lanes(prepared);
         if native.lds_bytes >= 4 {
-            out.reserve_shared(native.lds_bytes / 4);
+            let own = input
+                .modes
+                .own_barriers
+                .filter(|_| input.modes.local)
+                .unwrap_or(u32::MAX);
+            out.reserve_shared((native.lds_bytes / 4).min(own));
         }
         let unlabelled = group.filter(|_| !console_lanes || lone);
         let mut exchanges = reserve_exchanges(out, (ir, lanes, defs), unlabelled);
@@ -1128,6 +1142,7 @@ fn waves(
             shares,
             unordered: &order.unordered,
             pairs: input.modes.pairs,
+            own_barriers: input.modes.local && input.modes.own_barriers.is_some(),
             last_resort: input.modes.last_resort,
             bounded: input.modes.bounded,
         };

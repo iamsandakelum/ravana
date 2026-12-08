@@ -36,7 +36,7 @@ use crate::lower::local::{Rules, check_local_idiom};
 use crate::lower::options::{HostFacts, LowerModes};
 use crate::native::{self, Stage, StageIo};
 use crate::prepare::{Prepared, prepare_form};
-use ruled::{Ruled, lane_paired, lds_counter, marked, ruled};
+use ruled::{Ruled, lane_paired, lds_counter, marked, own_barriers, ruled};
 
 mod ruled;
 
@@ -323,16 +323,37 @@ pub(crate) struct Ladder<'a> {
 impl Ladder<'_> {
     /// Whether the allocation idiom is proven over `prepared`, so local
     /// waves give each lane what the console does but for the order of
-    /// slots: with the spec's further rules where its switch says so, and
-    /// a reservation on a counter in LDS for the programs ruled to share
-    /// one.
+    /// slots: with the spec's further rules where its switch says so or the
+    /// program is ruled to take its own barriers, and a reservation on a
+    /// counter in LDS for the programs ruled to share one.
     fn idiom_holds(&self, prepared: &Prepared) -> bool {
-        let further = self.options.ladder.forms.idiom;
+        let further = self.further();
         let rules = Rules {
             further,
             lds_counter: further && lds_counter(self.key),
         };
         check_local_idiom(&prepared.program, &prepared.lanes, rules).is_ok()
+    }
+
+    /// Whether the spec's further rules are taken: where their switch says
+    /// so, or by default for a program ruled to take its own barriers.
+    fn further(&self) -> bool {
+        self.options.ladder.forms.idiom || own_barriers(self.key).is_some()
+    }
+
+    /// The modes of local waves: each host wave of a console wave acting
+    /// as one of its own, and, for a program ruled to reserve on a counter
+    /// in its group's LDS where the further rules are taken, the group's
+    /// own barriers ordering that LDS, short of the dwords the program's
+    /// own arrays take where it is ruled so.
+    fn local_modes(&self) -> LowerModes {
+        let own = (self.further() && lds_counter(self.key))
+            .then(|| own_barriers(self.key).unwrap_or(u32::MAX));
+        LowerModes {
+            local: true,
+            own_barriers: own,
+            ..self.modes
+        }
     }
 
     /// Whether the program's stripped forms keep the branches they leave
@@ -600,11 +621,7 @@ impl Ladder<'_> {
         if self.options.ladder.local == WaveLocal::Off || !self.idiom_holds(prepared) {
             return None;
         }
-        let local = LowerModes {
-            local: true,
-            ..self.modes
-        };
-        exact(self.emit(prepared, local), Rung::LocalExact)
+        exact(self.emit(prepared, self.local_modes()), Rung::LocalExact)
     }
 
     /// The rungs of the wave64 part of the ladder over `prepared`, its
@@ -694,10 +711,7 @@ impl Ladder<'_> {
         let usable =
             |emitted: Emitted, rung: Rung| emitted.usable(widest).then_some((emitted, rung));
         let rule = ruled(self.key).filter(|_| !self.taken_out());
-        let local_modes = LowerModes {
-            local: true,
-            ..self.modes
-        };
+        let local_modes = self.local_modes();
         if rule == Some(Ruled::LocalFirst)
             && self.idiom_holds(prepared)
             && let Some(found) = usable(self.emit(prepared, local_modes), Rung::LocalExact)
@@ -788,10 +802,7 @@ impl Ladder<'_> {
         if ladder.local == WaveLocal::Idiom || !forms.local {
             return None;
         }
-        let local_modes = LowerModes {
-            local: true,
-            ..self.modes
-        };
+        let local_modes = self.local_modes();
         self.local_inexact(&forms.listed(prepared), local_modes)
     }
 
@@ -826,10 +837,7 @@ impl Ladder<'_> {
             return (stripped, forms);
         }
         if forms.local {
-            let local_modes = LowerModes {
-                local: true,
-                ..self.modes
-            };
+            let local_modes = self.local_modes();
             let local = forms
                 .listed(prepared)
                 .into_iter()
@@ -872,9 +880,8 @@ impl Ladder<'_> {
             }
         }
         let any = LowerModes {
-            local: true,
             local_any: true,
-            ..self.modes
+            ..self.local_modes()
         };
         for form in forms.iter().flatten() {
             if let Some(found) = usable(self.emit(form, any), Rung::AnyMask) {

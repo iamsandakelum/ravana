@@ -186,10 +186,19 @@ enum Count {
     /// Submissions of another queue than their group's first prepared
     /// together with it, `RAVANA_JOIN_QUEUES`.
     Across,
+    /// Microseconds the line's thread spent on submissions.
+    OnRuns,
+    /// Microseconds it spent on presents, the wait for the flights before
+    /// them with them.
+    OnPresents,
+    /// Microseconds it spent mapping pages.
+    OnMaps,
+    /// Microseconds it spent setting fences.
+    OnSignals,
 }
 
 /// The kinds counted.
-const COUNTS: usize = 14;
+const COUNTS: usize = 18;
 
 /// Counts a call that put lists on the queue that draws, for the line.
 pub fn note_queue_call() {
@@ -272,8 +281,9 @@ enum Work {
 pub enum Stand {
     /// A fence reaching a value.
     Fence(FenceHold, u64),
-    /// Memory holding a value that meets a wait.
-    Memory(ValueWait),
+    /// Memory holding a value that meets a wait, at the game's queue at
+    /// the address given.
+    Memory(ValueWait, usize),
     /// A submission's lists giving what they give.
     Lists(Arc<Gathered>),
 }
@@ -308,13 +318,26 @@ impl Work {
         }
     }
 
+    /// What the line's thread spends on it is counted as, apart from its
+    /// working time as a whole: none for waits and placeholders.
+    const fn kind_of_work(&self) -> Option<Count> {
+        match self {
+            Self::Run(_) | Self::Joined { .. } => Some(Count::OnRuns),
+            Self::Present(_) => Some(Count::OnPresents),
+            Self::Map(_) => Some(Count::OnMaps),
+            Self::Signal { .. } => Some(Count::OnSignals),
+            Self::Fence { .. } | Self::Memory { .. } | Self::Lists { .. } => None,
+        }
+    }
+
     /// Whether `next`, the following work of the same queue or the first
     /// entry of another, may be taken along into this submission, spec
     /// 03's joined parts, at most `most` parts and `most_lists` lists: a
     /// memory wait this one's lists meet once they have run, or memory and
     /// flights meet already; a fence wait met already or by a signal taken
-    /// along; a signal; a submission this one may be prepared with.
-    /// Nothing for anything else.
+    /// along; a signal; a submission this one may be prepared with, their
+    /// ray-tracing structure work within the cap of its pacing,
+    /// `crate::list::pacing`. Nothing for anything else.
     fn takes(&self, next: &Self, (most, most_lists): (usize, usize)) -> bool {
         let (run, parts, signals): (&Run, usize, &[(FenceHold, u64)]) = match self {
             Self::Run(run) => (run, 0, &[]),
@@ -339,6 +362,7 @@ impl Work {
                 parts + 1 < most
                     && run.order.len() + more.order.len() <= most_lists
                     && run.joins(more)
+                    && crate::list::pacing::joins(run.structure_work(), more.structure_work())
             }
             Self::Joined { .. } | Self::Map(_) | Self::Present(_) | Self::Lists { .. } => false,
         }
@@ -397,7 +421,7 @@ impl LineWork for LineJob {
     fn condition(&self) -> Option<Stand> {
         match &self.work {
             Work::Fence { fence, value, .. } => Some(Stand::Fence(fence.clone(), *value)),
-            Work::Memory { wait, .. } => Some(Stand::Memory(*wait)),
+            Work::Memory { wait, .. } => Some(Stand::Memory(*wait, self.queue)),
             Work::Lists { gathering, .. } => Some(Stand::Lists(Arc::clone(&gathering.gathered))),
             Work::Run(_)
             | Work::Joined { .. }
@@ -410,7 +434,18 @@ impl LineWork for LineJob {
     fn is_met(condition: &Stand) -> bool {
         match condition {
             Stand::Fence(fence, value) => fence.value() >= *value,
-            Stand::Memory(wait) => wait.met_or_ahead(),
+            Stand::Memory(wait, queue) => {
+                if wait.met() {
+                    return true;
+                }
+                if !wait.met_or_ahead() {
+                    return false;
+                }
+                if let Some(number) = crate::list::flights::meeting(wait) {
+                    crate::list::beside::passed(*queue, number);
+                }
+                true
+            }
             Stand::Lists(gathered) => gathered.done(),
         }
     }
@@ -429,7 +464,11 @@ impl LineWork for LineJob {
     fn take_along(&mut self, mut next: Self) -> Result<bool, Self> {
         let most = joins();
         let across = next.queue != self.queue;
-        let allowed = !across || (across_on() && matches!(next.work, Work::Run(_)));
+        let alike = crate::host::made().is_none_or(|host| {
+            crate::list::beside::queue_for(host, next.queue)
+                == crate::list::beside::queue_for(host, self.queue)
+        });
+        let allowed = !across || (across_on() && alike && matches!(next.work, Work::Run(_)));
         if most.0 < 2 || !allowed || !self.work.takes(&next.work, most) {
             return Err(next);
         }
@@ -553,11 +592,13 @@ impl LineWork for LineJob {
             passed_by_force(&work);
         }
         let holding = work.holding_since(last_done(queue));
+        let kind = work.kind_of_work();
         match work {
             Work::Fence { .. } | Work::Memory { .. } | Work::Lists { .. } => {}
             Work::Run(run) => {
                 if let Some(host) = crate::host::made() {
-                    run.run(host);
+                    let which = crate::list::beside::queue_for(host, queue);
+                    crate::list::beside::routed(queue, which, || run.run(host));
                 }
                 UNDONE.fetch_sub(1, Ordering::AcqRel);
             }
@@ -568,7 +609,8 @@ impl LineWork for LineJob {
                 others,
             } => {
                 if let Some(host) = crate::host::made() {
-                    run.run_parts(host, &parts);
+                    let which = crate::list::beside::queue_for(host, queue);
+                    crate::list::beside::routed(queue, which, || run.run_parts(host, &parts));
                 }
                 if !parts.is_empty() {
                     tally(Count::Groups, 1);
@@ -597,6 +639,9 @@ impl LineWork for LineJob {
         }
         note_done(queue, done);
         tally_since(Count::Working, began);
+        if let Some(kind) = kind {
+            tally_since(kind, began);
+        }
         crate::output::frame_records::add(
             crate::output::frame_records::Event::Line,
             began.elapsed(),
@@ -964,7 +1009,8 @@ pub(crate) fn drain() {
 
 /// Tells, a frame over the second's `frames`, what went through the line:
 /// submissions and presents put in, the line's depth at each put on
-/// average and at its most, the time its thread worked, the time the
+/// average and at its most, the time its thread worked and of it the time
+/// on submissions, presents, page mappings and fences, the time the
 /// title's threads waited for room, at presents and in drains, the
 /// drains, the waits passed at presents, and the submissions prepared
 /// alone, those others were joined to and those joined to them, of those
@@ -1000,6 +1046,10 @@ fn speak(frames: u64, _long: bool) {
         depth = format_args!("{depth:.1}"),
         deepest = of(Count::Deepest),
         working_ms = format_args!("{:.1}", ms(Count::Working)),
+        on_runs_ms = format_args!("{:.1}", ms(Count::OnRuns)),
+        on_presents_ms = format_args!("{:.1}", ms(Count::OnPresents)),
+        on_maps_ms = format_args!("{:.1}", ms(Count::OnMaps)),
+        on_signals_ms = format_args!("{:.2}", ms(Count::OnSignals)),
         room_ms = format_args!("{:.1}", ms(Count::Room)),
         at_presents_ms = format_args!("{:.1}", ms(Count::AtPresents)),
         drains_ms = format_args!("{:.1}", ms(Count::Draining)),

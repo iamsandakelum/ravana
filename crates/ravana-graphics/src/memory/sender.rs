@@ -6,13 +6,20 @@
 //! before another going up no later, and a submission waits for a send the
 //! sender has begun before its lists go behind the copy queue's fence. On
 //! unless `RAVANA_EARLY_SENDS=0`; started at the first submission's sends.
+//!
+//! With `RAVANA_SENDS_ASIDE`, on unless 0, the sender does all of the
+//! sending, the allotments' bytes too, in passes the copy queue's fence is
+//! signalled behind once: a submission sends nothing, is promised the
+//! value of the next pass and wakes the sender for it, and its lists wait
+//! for that pass on the card.
 
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Condvar, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
 use ravana_core::switches::{Flag, Rule};
 
+use super::copy_queue;
 use crate::host::Host;
 
 /// Whether the sender runs: `RAVANA_EARLY_SENDS`, on unless 0.
@@ -22,6 +29,10 @@ use crate::host::Host;
 )]
 static EARLY: Flag = Flag::new("RAVANA_EARLY_SENDS", Rule::OnUnlessZero);
 
+/// Whether the sender does all of the sending: `RAVANA_SENDS_ASIDE`, on
+/// unless 0.
+static ASIDE: Flag = Flag::new("RAVANA_SENDS_ASIDE", Rule::OnUnlessZero);
+
 /// The time between the sender's passes.
 const EVERY: Duration = Duration::from_millis(2);
 
@@ -30,6 +41,17 @@ static STARTED: OnceLock<bool> = OnceLock::new();
 
 /// The sender's passes that sent anything since the last ask.
 static PASSES: AtomicU64 = AtomicU64::new(0);
+
+/// Whether a submission asked the sender for a pass since its last.
+static ASKED: Mutex<bool> = Mutex::new(false);
+
+/// Rung when a submission asks the sender for a pass.
+static BELL: Condvar = Condvar::new();
+
+#[cfg(test)]
+/// Whether a test does the sending aside, making the passes itself.
+pub(crate) static ASIDE_TESTED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
 /// Whether the sender runs: the switch, never in tests, which send as
 /// submissions do.
@@ -54,33 +76,94 @@ pub fn start() {
             .name(String::from("ravana sender"))
             .spawn(run)
             .is_ok();
-        tracing::info!(target: "d3d12", started, every_ms = EVERY.as_millis(), "the fed heap's copies and the buffer objects' uploads go up as they come");
+        tracing::info!(target: "d3d12", started, every_ms = EVERY.as_millis(), aside = ASIDE.on(), "the fed heap's copies and the buffer objects' uploads go up as they come");
         started
     });
 }
 
-/// The sender's loop: a pass every two milliseconds while the host is
-/// there, ending once its device is lost.
+/// Whether the sender does all of the sending: started, with
+/// `RAVANA_SENDS_ASIDE` on, or a test doing it aside.
+pub fn aside() -> bool {
+    #[cfg(test)]
+    if ASIDE_TESTED.load(Ordering::Relaxed) {
+        return true;
+    }
+    STARTED.get().copied().unwrap_or(false) && ASIDE.on()
+}
+
+/// Promises a submission on `host` the sender's next pass, which takes
+/// everything cut before now, and wakes the sender for it: the value of
+/// the copy queue's fence the pass signals, none without a copy queue.
+pub fn promise(host: &Host) -> Option<u64> {
+    let value = copy_queue::promise(host);
+    *ASKED.lock().unwrap_or_else(PoisonError::into_inner) = true;
+    BELL.notify_one();
+    value
+}
+
+/// The sender's loop: a pass every two milliseconds, or sooner when asked
+/// for one, while the host is there, ending once its device is lost. With
+/// `RAVANA_SENDS_ASIDE` on its passes do all of the sending from the
+/// first, before the submission that started it is told it runs.
 fn run() {
+    let aside = ASIDE.on();
     loop {
-        std::thread::sleep(EVERY);
+        rest(aside);
         let Some(host) = crate::host::made() else {
             continue;
         };
         if host.removed().is_some() {
             return;
         }
-        pass(host);
+        pass_as(host, aside);
     }
+}
+
+/// Waits for the sender's next pass: two milliseconds, or, when it does
+/// all of the sending, `aside`, until a submission asks for one if that is
+/// sooner.
+fn rest(aside: bool) {
+    if !aside {
+        std::thread::sleep(EVERY);
+        return;
+    }
+    let mut asked = ASKED.lock().unwrap_or_else(PoisonError::into_inner);
+    if !*asked {
+        asked = BELL
+            .wait_timeout(asked, EVERY)
+            .unwrap_or_else(PoisonError::into_inner)
+            .0;
+    }
+    *asked = false;
+}
+
+/// One pass on `host` as the sender makes it, doing all of the sending
+/// where it does.
+pub fn pass(host: &Host) {
+    pass_as(host, aside());
 }
 
 /// One pass on `host`: the buffer objects' uploads and the fed heap's
 /// copies waiting now sent up on the copy queue, each memory's in its
-/// turn; counted when either sent anything.
-pub fn pass(host: &Host) {
-    let objects = super::uploaded::send_queued(host);
-    let fed = super::feed::send(host);
-    if objects || fed {
+/// turn, and when it does all of the sending, `aside`, the allotments'
+/// bytes too, in one pass of the copy queue's; counted when any sent
+/// anything.
+fn pass_as(host: &Host, aside: bool) {
+    let went = if aside {
+        let mut went = false;
+        copy_queue::pass(host, |pass| {
+            let objects = super::uploaded::send_in(pass, host);
+            let fed = super::feed::send_in(pass, host);
+            let allotted = super::allotted::send_in(pass, host);
+            went = objects || fed || allotted;
+        });
+        went
+    } else {
+        let objects = super::uploaded::send_queued(host);
+        let fed = super::feed::send(host);
+        objects || fed
+    };
+    if went {
         PASSES.fetch_add(1, Ordering::Relaxed);
     }
 }

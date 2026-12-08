@@ -12,8 +12,10 @@
 //! fullest block with one for it at its alignment, so the emptier blocks
 //! drain as textures go; it comes back when the last reference to its
 //! texture goes, an object the texture holds telling so, and is used
-//! again 2.5 seconds later, when nothing the card was told before is
-//! still running. Each sweep lets go of the empty blocks past those kept:
+//! again once the card has finished every submission given a value by
+//! then, those published to be sent and not yet signalled among them, as
+//! a slot or list sent before may still read it; with
+//! `RAVANA_POOL_CARD_REST=0`, 2.5 seconds later, as before. Each sweep lets go of the empty blocks past those kept:
 //! one, none while the card uses its budget, and in the PC's memory at
 //! most 8, 1 while the PC is short and none while its commit is critical;
 //! the PC's pool makes 64 blocks at most, a GiB, and none while the PC is
@@ -463,8 +465,14 @@ const PC_KEPT: usize = 8;
 /// lost, at 272 blocks in combined-12 and combined-16.
 const PC_MOST: usize = 64;
 
-/// The milliseconds a piece given back rests before it is used again.
+/// The milliseconds a piece given back rests before it is used again
+/// with `RAVANA_POOL_CARD_REST=0`.
 const REST_MS: u64 = 2_500;
+
+/// Whether a piece given back rests until the card has finished every
+/// submission given a value by then, rather than [`REST_MS`]:
+/// `RAVANA_POOL_CARD_REST`, on unless 0.
+static CARD_REST: Flag = Flag::new("RAVANA_POOL_CARD_REST", Rule::OnUnlessZero);
 
 /// The milliseconds a pool waits to make a block after the host refused
 /// one.
@@ -583,6 +591,30 @@ struct Piece {
     len: u64,
 }
 
+/// A piece given back, and when it may be cut again: once the card has
+/// finished the submission given the value `stamp`, or with none, at
+/// `ready` in milliseconds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Rest {
+    /// The piece.
+    piece: Piece,
+    /// When it may be cut again by the clock, in milliseconds.
+    ready: u64,
+    /// The value of the submit fence the card must have finished first.
+    stamp: Option<u64>,
+}
+
+impl Rest {
+    /// Whether it may be cut again at `now`, the card having finished every
+    /// submission up to the value `finished`.
+    const fn due(&self, now: u64, finished: u64) -> bool {
+        match self.stamp {
+            Some(stamp) => stamp <= finished,
+            None => self.ready <= now,
+        }
+    }
+}
+
 /// A block and its free ranges.
 #[derive(Debug)]
 struct Block {
@@ -605,7 +637,7 @@ struct Pool {
     /// The blocks; none where one was let go, its place used again.
     blocks: Vec<Option<Block>>,
     /// The pieces given back, each with when it may be used again.
-    resting: VecDeque<(u64, Piece)>,
+    resting: VecDeque<Rest>,
     /// The bytes of the pieces resting.
     resting_bytes: u64,
     /// The bytes of the pieces textures hold.
@@ -759,21 +791,29 @@ impl Pool {
         self.blocks.len() - 1
     }
 
-    /// Takes `piece` back at `now`, to rest before it is used again.
+    /// Takes `piece` back at `now`, to rest before it is used again: until
+    /// the card has finished every submission given a value by then, or
+    /// [`REST_MS`] with `RAVANA_POOL_CARD_REST=0`.
     fn give(&mut self, piece: Piece, now: u64) {
         self.held = self.held.saturating_sub(piece.len);
         self.resting_bytes += piece.len;
-        self.resting.push_back((now + REST_MS, piece));
+        self.resting.push_back(Rest {
+            piece,
+            ready: now + REST_MS,
+            stamp: CARD_REST.on().then(crate::host::numbered),
+        });
     }
 
-    /// Frees the pieces that rested long enough by `now`, and lets go of
-    /// the empty blocks past `kept` when one became empty or on a `sweep`,
-    /// every empty block chosen to leave among them, counted.
+    /// Frees the pieces that rested long enough by `now`, the card having
+    /// finished what they waited for, and lets go of the empty blocks past
+    /// `kept` when one became empty or on a `sweep`, every empty block
+    /// chosen to leave among them, counted.
     fn reclaim(&mut self, now: u64, kept: usize, sweep: bool) {
         let size = self.block_size();
+        let finished = crate::host::made().map_or(0, Host::finished);
         let mut emptied = false;
-        while let Some(&(ready, piece)) = self.resting.front()
-            && ready <= now
+        while let Some(&Rest { piece, .. }) =
+            self.resting.front().filter(|rest| rest.due(now, finished))
         {
             self.resting.pop_front();
             self.resting_bytes = self.resting_bytes.saturating_sub(piece.len);
@@ -822,7 +862,7 @@ impl Pool {
     fn held_by_block(&self) -> Vec<(usize, u64)> {
         let size = self.block_size();
         let mut resting = vec![0_u64; self.blocks.len()];
-        for (_, piece) in &self.resting {
+        for Rest { piece, .. } in &self.resting {
             if let Some(bytes) = resting.get_mut(piece.block) {
                 *bytes += piece.len;
             }
