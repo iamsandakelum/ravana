@@ -144,8 +144,8 @@ impl LoopLimit {
 /// `RAVANA_LDS_FIRST_THREAD` is `0`; node tests read their nodes where
 /// `RAVANA_BVH_BUILDER` is `1`, as the title's structure builder then runs,
 /// or `RAVANA_NODES_MISS` is `0`, and miss otherwise; NaNs and infinities
-/// in float colours and image stores made 0 unless `RAVANA_NAN_SCRUB` is
-/// `0`. The loop limit keeps its default, as only a diagnostics build reads
+/// in float colours and in image and typed buffer stores of float work
+/// made 0 unless `RAVANA_NAN_SCRUB` is `0`. The loop limit keeps its default, as only a diagnostics build reads
 /// it.
 pub fn lower_switches(read: impl Fn(&str) -> Option<String>) -> LowerSwitches {
     let one = |name: &str| read(name).as_deref() == Some("1");

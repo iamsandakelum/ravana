@@ -26,7 +26,8 @@ fn wide(text: &str) -> Vec<u16> {
 /// A list the card stopped in at its third of five operations, a
 /// dispatch inside a marker, beside one it finished: the stopped one is
 /// named with its queue, the operations around it, the one reached in
-/// brackets, and the marker; the counts close the report.
+/// brackets, and the marker, then its operations counted by kind, the
+/// most first, finished of all; the counts close the report.
 #[test]
 fn stopped_lists_are_named() {
     let history = [15, 39, 6, 15, 3].map(D3D12_AUTO_BREADCRUMB_OP);
@@ -62,9 +63,64 @@ fn stopped_lists_are_named() {
         unsafe { lists(&raw const stopped) },
         [
             "host list 7 on the host queue stopped at operation 2 of 5: ResourceBarrier, SetPipelineState1, [Dispatch], ResourceBarrier, DrawInstanced, within a shadow pass",
+            "host list 7's operations by kind, finished of all: ResourceBarrier 1/2, DrawInstanced 0/1, Dispatch 0/1, SetPipelineState1 1/1",
             "lists in the records: 1 finished, 1 stopped part way, 0 not begun",
             "each list with the operations it reached of its own: host list 7 2/5, a list 2/2",
         ]
+    );
+}
+
+/// A list stopped inside a chunk of structure work is told by the chunk's
+/// event: the builds the records count done after the event's start name
+/// the item the card stopped at, and a stop past the event's end is told
+/// as after it, no item named.
+#[test]
+fn stops_in_structure_work_name_the_item() {
+    let history = [1, 15, 31, 31, 31, 2, 15, 6].map(D3D12_AUTO_BREADCRUMB_OP);
+    let event = wide(
+        "structures chunk 18446744073709551000: bottom levels 1 of 1, 3 items, 9 triangles in 3 geometries, first 0x10, last 0x30",
+    );
+    let (list, queue) = (wide("host list 9"), wide("the host queue"));
+    let mut contexts = [D3D12_DRED_BREADCRUMB_CONTEXT {
+        BreadcrumbIndex: 0,
+        pContextString: PCWSTR(event.as_ptr()),
+    }];
+    let inside = 3_u32;
+    let stopped = D3D12_AUTO_BREADCRUMB_NODE1 {
+        pCommandListDebugNameW: PCWSTR(list.as_ptr()),
+        pCommandQueueDebugNameW: PCWSTR(queue.as_ptr()),
+        BreadcrumbCount: 8,
+        pLastBreadcrumbValue: &raw const inside,
+        pCommandHistory: history.as_ptr(),
+        BreadcrumbContextsCount: 1,
+        pBreadcrumbContexts: contexts.as_mut_ptr(),
+        ..Default::default()
+    };
+    let told = unsafe { lists(&raw const stopped) };
+    assert!(
+        told[0].starts_with("host list 9 on the host queue stopped at operation 3 of 8: BeginEvent, ResourceBarrier, BuildRaytracingAccelerationStructure, [BuildRaytracingAccelerationStructure], BuildRaytracingAccelerationStructure, EndEvent, ResourceBarrier, Dispatch, within structures chunk 18446744073709551000:"),
+        "{}",
+        told[0]
+    );
+    assert!(
+        told[0].ends_with("(its manifest no longer kept)"),
+        "{}",
+        told[0]
+    );
+    assert_eq!(
+        told[1],
+        "host list 9's operations by kind, finished of all: BuildRaytracingAccelerationStructure 1/3, ResourceBarrier 1/2, BeginEvent 1/1, EndEvent 0/1, Dispatch 0/1"
+    );
+    let past = 7_u32;
+    let after = D3D12_AUTO_BREADCRUMB_NODE1 {
+        pLastBreadcrumbValue: &raw const past,
+        ..stopped
+    };
+    let told = unsafe { lists(&raw const after) };
+    assert!(
+        told[0].contains("[Dispatch], after structures chunk 18446744073709551000:"),
+        "{}",
+        told[0]
     );
 }
 
@@ -115,6 +171,9 @@ fn marked_operations_are_told() {
     );
     let ops =
         "ResourceBarrier, SetMarker, Dispatch, ResourceBarrier, [ExecuteIndirect], ResourceBarrier";
+    let kinds = format!(
+        "host list {list_number}'s operations by kind, finished of all: ResourceBarrier 3/4, SetMarker 2/2, ExecuteIndirect 1/2, Dispatch 2/2"
+    );
     let counts = String::from("lists in the records: 0 finished, 1 stopped part way, 0 not begun");
     let reached = format!(
         "each list with the operations it reached of its own: host list {list_number} 8/10"
@@ -125,6 +184,7 @@ fn marked_operations_are_told() {
             format!(
                 "host list {list_number} on the host queue stopped at operation 8 of 10: {ops}, within {told}; the last marked operation before it: {told}"
             ),
+            kinds.clone(),
             counts.clone(),
             reached.clone(),
         ]
@@ -140,6 +200,7 @@ fn marked_operations_are_told() {
             format!(
                 "host list {list_number} on the host queue stopped at operation 8 of 10: {ops}; the last marked operation before it: {told}"
             ),
+            kinds.clone(),
             counts.clone(),
             reached.clone(),
         ]
@@ -151,6 +212,7 @@ fn marked_operations_are_told() {
             format!(
                 "host list {list_number} on the host queue stopped at operation 8 of 10: {ops}"
             ),
+            kinds,
             counts,
             reached,
         ]

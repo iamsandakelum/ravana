@@ -7,7 +7,10 @@
 //! recorded, and is given the card address of the host structure there;
 //! one naming none is given no structure and a mask of 0, and counted on
 //! the card with a sample of the addresses such instances named, which the
-//! structures' report reads. The same pass writes the top level's instance
+//! structures' report reads. One naming a bottom level whose range's slot
+//! among the stamps does not hold the stamp the book gave it names none
+//! too, as the card has not built that structure yet in its order, and is
+//! counted apart, named before built (`stamps`). The same pass writes the top level's instance
 //! array in the pool. A top level built so holds every bottom level the
 //! table names and their copies, as any of them may be named. The table is
 //! made again only once a bottom level in the book changed: made, ended,
@@ -60,6 +63,10 @@ pub(super) struct Standing {
     /// Beside each, the pool offset of its copy of triangles, or
     /// [`positions::NONE`].
     offsets: Vec<u32>,
+    /// Beside each, its range's slot among the stamps, or
+    /// [`super::stamps::NO_SLOT`], and the stamp the slot holds once the card has
+    /// built it.
+    expect: Vec<u32>,
     /// Their ranges, which a top level built from the table holds.
     pub(super) holds: Arc<Vec<Arc<Range>>>,
     /// Their copies, which the top level's array may name.
@@ -67,15 +74,16 @@ pub(super) struct Standing {
 }
 
 /// What the table shows of `structure`: for a bottom level, the card
-/// address of its host structure and its copy's pool offset; none for a
-/// top level.
-pub(super) fn shown(structure: &Structure) -> Option<(u64, u32)> {
+/// address of its host structure, its copy's pool offset and the stamp
+/// its range's slot holds once the card has built it; none for a top
+/// level.
+pub(super) fn shown(structure: &Structure) -> Option<(u64, u32, u32)> {
     (!structure.top).then(|| {
         let offset = structure
             .copy
             .as_ref()
             .map_or(positions::NONE, |piece| piece.offset());
-        (structure.range.gpu(), offset)
+        (structure.range.gpu(), offset, structure.stamp)
     })
 }
 
@@ -115,6 +123,10 @@ pub(super) fn standing() -> Arc<Standing> {
                     .map_or(positions::NONE, |piece| piece.offset())
             })
             .collect(),
+        expect: bottoms
+            .iter()
+            .flat_map(|&(_, structure)| [structure.range.slot(), structure.stamp])
+            .collect(),
         holds: Arc::new(
             bottoms
                 .iter()
@@ -153,11 +165,27 @@ impl Table {
     fn offsets(&self) -> u64 {
         self.upload.gpu + names_bytes(self.entries)
     }
+
+    /// The card address of the slots and stamps beside them.
+    fn expect(&self) -> u64 {
+        self.offsets() + offsets_bytes(self.entries)
+    }
 }
 
 /// The bytes of the names of a table of `entries`, 16 at least.
 fn names_bytes(entries: u32) -> u64 {
     (16 * u64::from(entries)).max(16)
+}
+
+/// The bytes of the copies' offsets of a table of `entries`, on 16 and 16
+/// at least.
+fn offsets_bytes(entries: u32) -> u64 {
+    (4 * u64::from(entries)).next_multiple_of(16).max(16)
+}
+
+/// The bytes of the slots and stamps of a table of `entries`, 16 at least.
+fn expect_bytes(entries: u32) -> u64 {
+    (8 * u64::from(entries)).max(16)
 }
 
 /// The bytes of the tally: its counts, then its sample's places.
@@ -170,7 +198,8 @@ fn tally_bytes() -> u64 {
 pub(super) fn table(host: &Host, standing: &Standing) -> Option<Table> {
     let entries = u32::try_from(standing.offsets.len()).ok()?;
     let split = names_bytes(entries);
-    let upload = factory::upload(host, split + (4 * u64::from(entries)).max(16))?;
+    let after = split + offsets_bytes(entries);
+    let upload = factory::upload(host, after + expect_bytes(entries))?;
     let names: Vec<u8> = standing
         .names
         .iter()
@@ -183,6 +212,12 @@ pub(super) fn table(host: &Host, standing: &Standing) -> Option<Table> {
         .flat_map(|word| word.to_le_bytes())
         .collect();
     super::write(&upload, split, &offsets);
+    let expect: Vec<u8> = standing
+        .expect
+        .iter()
+        .flat_map(|word| word.to_le_bytes())
+        .collect();
+    super::write(&upload, after, &expect);
     Some(Table { upload, entries })
 }
 
@@ -277,7 +312,10 @@ pub(super) fn record(
     unsafe { list.SetPipelineState(&pass.pipeline) };
     unsafe { list.SetComputeRootShaderResourceView(2, table.names()) };
     unsafe { list.SetComputeRootShaderResourceView(3, table.offsets()) };
-    unsafe { list.SetComputeRootUnorderedAccessView(6, pass.tally.gpu) };
+    unsafe { list.SetComputeRootShaderResourceView(4, table.expect()) };
+    unsafe { list.SetComputeRootUnorderedAccessView(7, pass.tally.gpu) };
+    let slots = super::stamps::address().unwrap_or(pass.tally.gpu);
+    unsafe { list.SetComputeRootUnorderedAccessView(8, slots) };
     for one in making {
         let (source, into) = if one.count == 0 {
             let Some(array) = one.array else {
@@ -296,8 +334,8 @@ pub(super) fn record(
         ];
         unsafe { list.SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0) };
         unsafe { list.SetComputeRootShaderResourceView(1, source & !15) };
-        unsafe { list.SetComputeRootUnorderedAccessView(4, into) };
-        unsafe { list.SetComputeRootUnorderedAccessView(5, one.array.unwrap_or(into)) };
+        unsafe { list.SetComputeRootUnorderedAccessView(5, into) };
+        unsafe { list.SetComputeRootUnorderedAccessView(6, one.array.unwrap_or(into)) };
         unsafe { list.Dispatch(groups, 1, 1) };
     }
 }
@@ -316,6 +354,13 @@ fn tally_word(index: usize) -> u32 {
 /// count numbers the sample's places in turn.
 pub(super) fn missed() -> (u32, u32) {
     (tally_word(0), tally_word(1))
+}
+
+/// The instances naming a bottom level the card had not built yet in its
+/// order, made to name none, that the passes counted since the start,
+/// wrapping past `u32::MAX`.
+pub(super) fn unbuilt() -> u32 {
+    tally_word(2)
 }
 
 /// The places of the sample the groups after the first `seen` of `turns`

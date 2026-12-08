@@ -358,7 +358,15 @@ fn send_ahead(host: &Host) -> (Option<HostList>, Option<crate::resource::tokens:
     });
     (
         registry,
-        timed_ahead(Ahead::Tokens, || crate::resource::tokens::send(host)),
+        timed_ahead(Ahead::Tokens, || {
+            let started = Instant::now();
+            let sent = crate::resource::tokens::send(host);
+            crate::output::frame_records::add(
+                crate::output::frame_records::Event::Drain,
+                started.elapsed(),
+            );
+            sent
+        }),
     )
 }
 
@@ -414,6 +422,48 @@ impl Run {
     /// Whether nothing is to run.
     pub fn is_empty(&self) -> bool {
         self.order.is_empty()
+    }
+
+    /// Notes on every list `went`, the write log's stamp of the last wait of
+    /// their queue's that went before the line took them, which an answer
+    /// asked ahead must have begun after to stand for them.
+    pub fn waits_went(&mut self, went: u64) {
+        for side in &mut self.sides {
+            side.host.waits_went(went);
+        }
+    }
+
+    /// Notes the game's queue at `queue` as the one its lists are sent on,
+    /// for the card's time by queue; nothing while the card's time is not
+    /// stamped.
+    pub fn sent_on(&mut self, queue: usize) {
+        if !crate::output::card_times::on() {
+            return;
+        }
+        for side in &mut self.sides {
+            side.host.sent_on(queue);
+        }
+    }
+
+    /// The game's queue its lists were noted as sent on, 0 for none.
+    fn sent_queue(&self) -> usize {
+        self.sides
+            .iter()
+            .map(|side| side.host.sent_queue())
+            .find(|&queue| queue != 0)
+            .unwrap_or(0)
+    }
+
+    /// Notes the game's queue its lists were sent on for `lists`, Ravana's
+    /// own sent for them; nothing while the card's time is not stamped.
+    fn sent_with(&self, lists: &mut [HostList]) {
+        if !crate::output::card_times::on() {
+            return;
+        }
+        let queue = self.sent_queue();
+        for list in lists {
+            list.sent_on(queue);
+        }
     }
 
     /// Runs the lists in order on `host`'s queue and waits for them: what
@@ -553,6 +603,25 @@ impl Run {
         })
     }
 
+    /// Begins the submission's question to the write log as its preparing
+    /// starts, when submissions fly: answered from the questions asked
+    /// ahead with `RAVANA_ASK_AHEAD` on, the rest asked here, its time the
+    /// question's; else begun on the thread kept for it. The question begun
+    /// there, and whether it was answered ahead.
+    fn begin_question(&self, flying: bool) -> (Option<ravana_watch::ask::Early>, bool) {
+        if flying && super::ahead::on() {
+            costs::timed(Part::WatchAsk, || {
+                super::pending::timed(Phase::Question, || {
+                    super::ahead::cover(&self.sides, &self.lists());
+                });
+            });
+            return (None, true);
+        }
+        let begun = flying
+            .then(|| ravana_watch::ask::begin_submission(super::pending::asked(&self.lists())));
+        (begun, false)
+    }
+
     /// Runs the lists as [`Run::run`] says, the turn of submissions held,
     /// with the round `early` asked as the submission came, each part of
     /// its preparing counted, a part of submissions prepared together
@@ -561,8 +630,7 @@ impl Run {
         let started = Instant::now();
         let flying = super::flights::on();
         let apart = flying && super::send::begin(host);
-        let begun = flying
-            .then(|| ravana_watch::ask::begin_submission(super::pending::asked(&self.lists())));
+        let (begun, ahead) = self.begin_question(flying);
         let (drained, mut steps, late) =
             costs::timed_outer(Part::Clearing, || self.clear_the_way(host, flying));
         let mut early = if drained { after_waiting(early) } else { early };
@@ -571,7 +639,7 @@ impl Run {
         let calm = costs::timed(Part::RoundWait, crate::descriptor::aside::hold_off);
         sweep(host, flying);
         let refreshing = Instant::now();
-        ask_write_log(&lists, begun, drained);
+        ask_write_log(&lists, begun, drained, ahead);
         if flying && under_flights(&lists) {
             costs::timed(Part::WatchAsk, || {
                 ravana_watch::ask::submission(&super::pending::asked(&lists));
@@ -662,9 +730,9 @@ impl Run {
 
     /// What goes ahead of its lists on `host` before their lead-ins: each
     /// list's budget of clamps, the buffer objects its lists used under
-    /// open locks, each taken once for all of them with
-    /// `RAVANA_OPEN_USES_ONCE=1`, else once for each list, the repeats
-    /// counted either way, and the registry's and the streamed levels'
+    /// open locks, each taken once for all of them, or once for each list
+    /// with `RAVANA_OPEN_USES_ONCE=0`, the repeats counted either way, and
+    /// the registry's and the streamed levels'
     /// sends, as [`send_ahead`] gives them.
     fn ahead(&self, host: &Host) -> (Option<HostList>, Option<crate::resource::tokens::Drained>) {
         timed_ahead(Ahead::Clamps, || {
@@ -735,8 +803,9 @@ impl Run {
     /// submission's lists, so the buffers take it from their common
     /// states, copies each take's part from its copy into the buffer
     /// shaders bind of the copy refreshed, each part once, counted. The
-    /// list, to keep with the lead-ins until the submission has landed;
-    /// none when there is nothing to copy or no list can be had.
+    /// list, to keep with the lead-ins until the submission has landed,
+    /// noted as sent on its lists' queue; none when there is nothing to copy
+    /// or no list can be had.
     fn overlay_takes(&self, host: &Host) -> Option<HostList> {
         let mut parts: Vec<Overlay> = Vec::new();
         for step in self.sides.iter().flat_map(|side| side.host.steps()) {
@@ -783,6 +852,7 @@ impl Run {
         list.close().ok()?;
         host.queue_lists(&[list.command_list()]);
         crate::memory::taken::overlaid(count, bytes);
+        self.sent_with(std::slice::from_mut(&mut list));
         Some(list)
     }
 
@@ -808,7 +878,8 @@ impl Run {
     /// of submissions prepared together beginning at each place of `order`
     /// in `parts`. With `RAVANA_JOIN_LEAD_INS` a part's lead-ins go into
     /// one list in front of its first list where the order lets them,
-    /// [`Shared`]; any other stays in front of its own list.
+    /// [`Shared`]; any other stays in front of its own list. The lead-ins
+    /// are noted as sent on its lists' queue.
     fn lead_ins(&self, host: &Host, parts: &[usize]) -> LeadIns {
         let mut made = LeadIns::default();
         let placed: Vec<(usize, &HostList)> = self
@@ -858,6 +929,7 @@ impl Run {
             (recording - staging, recording.elapsed()),
             (leads, placed.len(), joined),
         );
+        self.sent_with(&mut made.leads);
         made
     }
 
@@ -1074,10 +1146,15 @@ impl Run {
 }
 
 /// Asks the write log what the submission's `lists` reach, and puts their
-/// guards on: through the question `begun` as the submission came, asked
-/// again whole when the way was cleared, `drained`; asked as before when
-/// none was begun.
-fn ask_write_log(lists: &[&HostList], begun: Option<ravana_watch::ask::Early>, drained: bool) {
+/// guards on: through the question `begun` as the submission came, or the
+/// one answered from questions asked ahead, `ahead`, asked again whole when
+/// the way was cleared, `drained`; asked as before otherwise.
+fn ask_write_log(
+    lists: &[&HostList],
+    begun: Option<ravana_watch::ask::Early>,
+    drained: bool,
+    ahead: bool,
+) {
     costs::timed(Part::WatchAsk, || {
         super::pending::timed(Phase::Question, || {
             let asked = super::pending::asked(lists);
@@ -1090,6 +1167,7 @@ fn ask_write_log(lists: &[&HostList], begun: Option<ravana_watch::ask::Early>, d
                         ravana_watch::ask::more(&asked);
                     }
                 }
+                None if ahead && drained => ravana_watch::ask::submission(&asked),
                 None => {
                     ravana_watch::ask::more(&asked);
                 }
@@ -2487,6 +2565,9 @@ pub struct Gathered {
     slots: Mutex<(Vec<Option<Given>>, usize)>,
     /// Woken as the last comes.
     filled: Condvar,
+    /// The write log's stamp of the game's submit, each list's side given
+    /// it; 0 when questions are not asked ahead.
+    put: u64,
 }
 
 impl std::fmt::Debug for Gathered {
@@ -2501,26 +2582,47 @@ impl std::fmt::Debug for Gathered {
 }
 
 impl Gathered {
-    /// Slots for `count` lists, all to come.
-    fn new(count: usize) -> Self {
+    /// Slots for `count` lists, all to come, of a submission whose submit
+    /// took the stamp `put`.
+    fn new(count: usize, put: u64) -> Self {
         Self {
             slots: Mutex::new(((0..count).map(|_| None).collect(), count)),
             filled: Condvar::new(),
+            put,
         }
     }
 
-    /// Fills slot `index` with what its list gives; the last wakes those
-    /// waiting and the line.
-    fn fill(&self, index: usize, given: Given) {
-        let last = {
+    /// Fills slot `index` with what its list gives, each side given the
+    /// submit's stamp; the last asks ahead what the lists refresh when none
+    /// was cut at a wait, before it wakes those waiting and the line.
+    fn fill(&self, index: usize, mut given: Given) {
+        if self.put != 0 {
+            for (_, side) in &mut given.1 {
+                side.host.given_at(self.put);
+            }
+        }
+        let (last, asked) = {
             let mut slots = self.slots.lock().unwrap_or_else(PoisonError::into_inner);
             let (filled, left) = &mut *slots;
             if let Some(slot) = filled.get_mut(index) {
                 *left = left.saturating_sub(usize::from(slot.is_none()));
                 *slot = Some(given);
             }
-            *left == 0
+            let last = *left == 0;
+            let whole = filled.iter().flatten().all(|(cut, _)| !cut);
+            let asked = (last && self.put != 0 && whole).then(|| {
+                let lists: Vec<&HostList> = filled
+                    .iter()
+                    .flatten()
+                    .flat_map(|(_, parts)| parts.iter().map(|(_, side)| &side.host))
+                    .collect();
+                super::pending::asked_ahead(&lists)
+            });
+            (last, asked)
         };
+        if let Some(ranges) = asked {
+            ravana_watch::ask::ahead(self.put, ranges);
+        }
         if last {
             self.filled.notify_all();
             crate::queue::jobs::wake();
@@ -2595,12 +2697,14 @@ impl Gathering {
 /// Writes into the stream of each of `lists`, by address, a submission's
 /// last call, which takes the list's PC side out with the parts it was
 /// cut into once the calls before it are applied, into what the
-/// submission gathers on `host`; the gathering, for the line to hold.
+/// submission gathers on `host`, each side given `put`, the write log's
+/// stamp of the game's submit (0 for none); the gathering, for the line
+/// to hold.
 ///
 /// # Safety
 ///
 /// Each of `lists` is a live list.
-pub unsafe fn gather(lists: &[usize], host: &'static Host) -> Gathering {
+pub unsafe fn gather(lists: &[usize], host: &'static Host, put: u64) -> Gathering {
     let mut unique: Vec<usize> = Vec::new();
     let names = lists
         .iter()
@@ -2614,7 +2718,7 @@ pub unsafe fn gather(lists: &[usize], host: &'static Host) -> Gathering {
                 })
         })
         .collect();
-    let gathered = Arc::new(Gathered::new(unique.len()));
+    let gathered = Arc::new(Gathered::new(unique.len(), put));
     for (index, &list) in unique.iter().enumerate() {
         let filling = Arc::clone(&gathered);
         let given = move |this: *mut c_void| {

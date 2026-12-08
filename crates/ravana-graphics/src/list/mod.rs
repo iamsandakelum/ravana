@@ -4,6 +4,7 @@
 //! waits, their copies and clears, and how they are handed to a queue. The
 //! recording methods not written yet warn when called.
 
+pub mod ahead;
 pub mod barrier;
 pub mod card_steps;
 pub mod copy;

@@ -233,6 +233,12 @@ impl Attempt<'_> {
         self.marks.met.insert(self.site.block);
     }
 
+    /// Whether `block` lies in the region of a mark, where lanes that left
+    /// before it skip what it writes.
+    pub(super) fn behind_mark(&self, block: usize) -> bool {
+        self.marks.inner.get(block).copied().flatten().is_some()
+    }
+
     /// Whether this thread's wave is gone in `block`, and its lane; none
     /// where no mark lies before it.
     ///

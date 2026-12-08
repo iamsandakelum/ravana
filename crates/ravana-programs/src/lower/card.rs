@@ -18,7 +18,7 @@ use crate::emit::binding::ROOT_SPACE;
 use crate::emit::console_signature::ConsoleSignatures;
 use crate::emit::samplers::StaticSampler;
 use crate::emit::switches::Optimisation;
-use crate::encode::{LITERAL, code, int, mubuf, sop1, sop2, sopp, vgpr, vop1, vop2};
+use crate::encode::{LITERAL, code, int, mubuf, sop1, sop2, sopp, vgpr, vop1, vop2, vopc};
 use crate::native::{
     self, Binding, Dispatch, ResourceKind, RootKind, RootParameter, Stage, StageIo,
 };
@@ -1049,4 +1049,136 @@ fn lanes_ran_all(
         }));
     }
     stored
+}
+
+/// The SGPR code of VCC's low dword.
+const VCC_CODE: u32 = 106;
+
+/// The SGPR code of `EXEC`'s low dword.
+const EXEC_CODE: u32 = 126;
+
+/// The SGPR `EXEC` is saved in around the guard's branch, in waves of 32 lanes.
+const GUARD_SAVED: u32 = 40;
+
+/// The inline constant 1.0.
+const ONE: u32 = 242;
+
+/// The words making, in the four VGPRs from `channels`, the dwords the
+/// NaN guard's store tests write: 1 times infinity in every lane, joined
+/// with 0 times infinity, a NaN, made under the `EXEC` of the lanes whose
+/// VGPR `lane` is even; a choice of that NaN for even lanes and the
+/// infinity for odd ones; a choice of the NaN for even lanes and the
+/// integer -1 for odd ones; and `packed`'s two words put together by an
+/// integer or. The floats are made in the four VGPRs from `temps`.
+pub(super) fn guard_channels(
+    channels: u32,
+    temps: u32,
+    lane: u32,
+    [high, low]: [u32; 2],
+) -> Vec<u32> {
+    vec![
+        vop1("v_mov_b32", temps, LITERAL),
+        0x7F80_0000,
+        vop2("v_mul_f32", temps + 1, ONE, temps),
+        vop2("v_mul_f32", temps + 2, int(0), temps),
+        vop2("v_and_b32", temps + 3, int(1), lane),
+        vopc("v_cmp_eq_u32", int(0), temps + 3),
+        vop1("v_mov_b32", channels, vgpr(temps + 1)),
+        sop1("s_and_saveexec_b32", GUARD_SAVED, VCC_CODE),
+        sopp("s_cbranch_execz", 1),
+        vop1("v_mov_b32", channels, vgpr(temps + 2)),
+        sop2("s_or_b32", EXEC_CODE, EXEC_CODE, GUARD_SAVED),
+        vop2("v_cndmask_b32", channels + 1, vgpr(temps + 1), temps + 2),
+        vop2("v_cndmask_b32", channels + 2, LITERAL, temps + 2),
+        u32::MAX,
+        vop1("v_mov_b32", channels + 3, LITERAL),
+        high,
+        vop2("v_or_b32", channels + 3, LITERAL, channels + 3),
+        low,
+    ]
+}
+
+/// Whether `got`, the four floats a store of [`guard_channels`] wrote as
+/// read back, is what the lane of parity `lane` must hold: where the
+/// switches `scrub`, the joined and the chosen floats 0; otherwise the NaN
+/// in even lanes and the infinity in odd ones; the choice beside -1, the
+/// NaN in even lanes and -1 in odd ones, and the packed word `packed`,
+/// either way.
+pub(super) fn guarded_as_made(got: &[u32], lane: u32, scrub: bool, packed: u32) -> bool {
+    let even = lane.is_multiple_of(2);
+    let nan = |dword: u32| f32::from_bits(dword).is_nan();
+    let made = |dword: u32| {
+        if scrub {
+            dword == 0
+        } else if even {
+            nan(dword)
+        } else {
+            dword == 0x7F80_0000
+        }
+    };
+    let beside = if even {
+        nan(got[2])
+    } else {
+        got[2] == u32::MAX
+    };
+    got.len() == 4 && made(got[0]) && made(got[1]) && beside && got[3] == packed
+}
+
+/// The words making, in the four VGPRs from `channels`, the dwords the
+/// NaN guard's test of masked writes stores, with no branch round them:
+/// the integer -1 with 0 times infinity, a NaN, worked out over it in the
+/// lanes whose VGPR `lane` is even; 1 times infinity with that NaN worked
+/// out over it there; -1 with the NaN moved over it there; and `packed`'s
+/// two words put together by an integer or. The floats are made in the
+/// three VGPRs from `temps`.
+pub(super) fn kept_channels(
+    channels: u32,
+    temps: u32,
+    lane: u32,
+    [high, low]: [u32; 2],
+) -> Vec<u32> {
+    vec![
+        vop1("v_mov_b32", temps, LITERAL),
+        0x7F80_0000,
+        vop2("v_mul_f32", temps + 1, int(0), temps),
+        vop2("v_and_b32", temps + 2, int(1), lane),
+        vopc("v_cmp_eq_u32", int(0), temps + 2),
+        vop1("v_mov_b32", channels, LITERAL),
+        u32::MAX,
+        vop2("v_mul_f32", channels + 1, ONE, temps),
+        vop1("v_mov_b32", channels + 2, LITERAL),
+        u32::MAX,
+        vop1("v_mov_b32", channels + 3, LITERAL),
+        high,
+        vop2("v_or_b32", channels + 3, LITERAL, channels + 3),
+        low,
+        sop1("s_and_saveexec_b32", GUARD_SAVED, VCC_CODE),
+        vop2("v_mul_f32", channels, int(0), temps),
+        vop2("v_mul_f32", channels + 1, int(0), temps),
+        vop1("v_mov_b32", channels + 2, vgpr(temps + 1)),
+        sop2("s_or_b32", EXEC_CODE, EXEC_CODE, GUARD_SAVED),
+    ]
+}
+
+/// Whether `got`, the four floats a store of [`kept_channels`] wrote as
+/// read back, is what the lane of parity `lane` must hold: where the NaN
+/// went over -1, the NaN in even lanes and -1 in odd ones, scrubbing or
+/// not; where it went over the infinity, 0 where the switches `scrub`,
+/// else the NaN in even lanes and the infinity in odd ones; and the packed
+/// word `packed`.
+pub(super) fn kept_as_made(got: &[u32], lane: u32, scrub: bool, packed: u32) -> bool {
+    let &[over_marker, over_float, moved, packed_word] = got else {
+        return false;
+    };
+    let even = lane.is_multiple_of(2);
+    let nan = |dword: u32| f32::from_bits(dword).is_nan();
+    let kept = |dword: u32| if even { nan(dword) } else { dword == u32::MAX };
+    let float = if scrub {
+        over_float == 0
+    } else if even {
+        nan(over_float)
+    } else {
+        over_float == 0x7F80_0000
+    };
+    kept(over_marker) && float && kept(moved) && packed_word == packed
 }

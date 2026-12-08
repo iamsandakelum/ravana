@@ -324,7 +324,7 @@ fn keeps_budget_and_scratch_per_recording() {
         let spent = indirect.submitting();
         assert_eq!(spent[0], BUDGET);
         assert_eq!(spent[3], 4);
-        assert_eq!(indirect.submitting(), [0; 5]);
+        assert_eq!(indirect.submitting(), [0; super::BUDGET_LENGTH]);
         list.reset().unwrap();
         let kept = indirect
             .clamp_with(&host, list.list(), &clamp, &draws(&small, 1))
@@ -814,5 +814,77 @@ fn reads_which_kinds_run_as_made() {
     assert_eq!(made(Some("dispatches")), [false, false, true, false]);
     for switch in [Some("0"), Some(""), Some("2"), Some("Dispatches")] {
         assert_eq!(made(switch), [false; 4], "{switch:?}");
+    }
+}
+
+/// An execution reading its count from a pass's place runs what it runs
+/// reading the record alone, `RAVANA_CLAMP_EMPTY`: over dispatch records of
+/// two groups, none along X, one, none along Y and two along Y, each
+/// executed from its place once with its count and once without, both
+/// ways run five groups, the empty records skipped.
+#[test]
+fn counted_executions_run_what_the_records_run() {
+    use crate::draw::batch::{self, BatchClamp, COPIES, COUNT_BYTE, JOB_LIST_BYTES, JobList};
+    use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATE_COMMON;
+    let records = [[2, 1, 1], [0, 1, 1], [1, 1, 1], [3, 0, 1], [1, 2, 1]];
+    let flat: Vec<u32> = records
+        .iter()
+        .flat_map(|record| record.iter().copied().chain([0]))
+        .collect();
+    for (host, _) in hosts() {
+        let pass = BatchClamp::new(host.device(), widest(&host)).unwrap();
+        let (root, pipeline) = counter(&host);
+        let signature = dispatches(&host, 12);
+        let source = buffer(&host, Kind::Upload, 256, 0, &flat);
+        let table_memory = buffer(&host, Kind::Upload, JOB_LIST_BYTES, 0, &[]);
+        let destination = factory::make(&host, Kind::Unordered, batch::DESTINATION_BYTES).unwrap();
+        let budget = buffer(&host, Kind::Shared, 256, 0, &[0; 5]);
+        let tallies = [
+            buffer(&host, Kind::Shared, 256, 0, &[0]),
+            buffer(&host, Kind::Shared, 256, 0, &[0]),
+        ];
+        let copies: [u64; COPIES] = [source.gpu; COPIES];
+        let mut table = unsafe { JobList::new(table_memory.cpu, copies) };
+        let places: Vec<u64> = (0..records.len())
+            .map(|index| {
+                let offset = u64::try_from(index * 16).unwrap();
+                u64::from(table.slot_of(source.gpu, offset, DISPATCH).unwrap())
+            })
+            .collect();
+        let mut list = HostList::make(&host).unwrap();
+        batch::record(
+            list.list(),
+            &pass,
+            (&destination.resource, D3D12_RESOURCE_STATE_COMMON),
+            (copies, table_memory.gpu, budget.gpu),
+        );
+        unsafe { list.list().SetComputeRootSignature(&root) };
+        unsafe { list.list().SetPipelineState(&pipeline) };
+        for (counted, tally) in [true, false].into_iter().zip(&tallies) {
+            unsafe { list.list().SetComputeRootUnorderedAccessView(0, tally.gpu) };
+            for &place in &places {
+                let count = counted.then_some(&destination.resource);
+                let at = if counted {
+                    place + u64::from(COUNT_BYTE)
+                } else {
+                    0
+                };
+                unsafe {
+                    list.list().ExecuteIndirect(
+                        &signature,
+                        1,
+                        &destination.resource,
+                        place,
+                        count,
+                        at,
+                    );
+                }
+            }
+        }
+        ran(&host, &mut list);
+        assert_eq!(
+            (words(&tallies[0], 1), words(&tallies[1], 1)),
+            (vec![5], vec![5])
+        );
     }
 }

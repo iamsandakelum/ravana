@@ -19,14 +19,15 @@ use ravana_d3d::{BufferView, TexelFormat};
 
 use super::card::{
     DESCRIPTOR, Entry, HeapView, Held, LANES, LOADED, STORED, TABLE_SLOT, UAV_VIEW, gpus,
-    lane_program, lanes_ran_in_heap, lanes_ran_keeping, lanes_ran_listed, lanes_ran_with_strides,
-    lowered, table_program, validated_as, validated_with, viewing,
+    guard_channels, guarded_as_made, lane_program, lanes_ran_in_heap, lanes_ran_keeping,
+    lanes_ran_listed, lanes_ran_with_strides, lowered, table_program, validated_as, validated_with,
+    viewing,
 };
 use super::options::{HostFacts, LowerSwitches};
 use super::reads::{IndexSource, PickedIndex, TableRead, ViewNeed, collected};
 use crate::emit::binding::{HostWord, LISTS_SLOT, WordKind};
 use crate::emit::switches::lower_switches;
-use crate::encode::{int, mubuf, smem, smem_offset, sop1, sop2, vgpr, vop1, vop2};
+use crate::encode::{LITERAL, int, mubuf, smem, smem_offset, sop1, sop2, vgpr, vop1, vop2};
 use crate::native::ResourceKind;
 
 /// The heap slot the table starts at.
@@ -223,6 +224,97 @@ fn typed_loads_and_stores_through_a_table() {
             widened(half),
         ]
     });
+}
+
+/// The VGPRs the NaN guard's typed store test makes its floats in, past
+/// the index.
+const GUARD_TEMPS: u32 = 18;
+
+/// A word of light packed as R9G9B9E5 whose bits read as a NaN, in two
+/// parts an integer or puts together.
+const PACKED_LIGHT: [u32; 2] = [0x7F85_0000, 0x0000_0100];
+
+/// Typed stores at a lane's element of views for writing, read back: four
+/// float channels, an infinity joined with a NaN made in a branch the even
+/// lanes take, a choice of the two by lane, a choice of the NaN and the
+/// integer -1, and a word of packed light; and four halves, an infinity and
+/// a NaN a float conversion packs from worked-out floats and the same
+/// halves as an integer constant. Where the switches scrub them the joined
+/// and the chosen floats and the converted halves land as 0, the rest as
+/// made; where they do not, everything lands as made. The host's tables
+/// say both views are of a float format.
+#[test]
+fn typed_stores_scrub_worked_out_floats() {
+    let floats = vec![0; 128];
+    let halves = vec![0; 64];
+    let views = [
+        HeapView {
+            slot: TABLE,
+            writable: true,
+            held: Held::Buffer(BufferView::Typed(TexelFormat::Rgba32Float), &floats),
+        },
+        HeapView {
+            slot: TABLE + 1,
+            writable: true,
+            held: Held::Buffer(BufferView::Typed(TexelFormat::Rgba16Float), &halves),
+        },
+    ];
+    let entries = [(ResourceKind::Uav, 0, 0), (ResourceKind::Uav, 8, 0)];
+    let infinity = 0x7F80_0000;
+    let body = [
+        loaded(2),
+        guard_channels(STORED, GUARD_TEMPS, LOADED + 1, PACKED_LIGHT),
+        indexed("buffer_store_format_xyzw", STORED, LOADED + 1, 0).to_vec(),
+        indexed("buffer_load_format_xyzw", STORED + 4, LOADED + 1, 0).to_vec(),
+        vec![
+            vop2(
+                "v_cvt_pkrtz_f16_f32",
+                STORED,
+                vgpr(GUARD_TEMPS + 1),
+                GUARD_TEMPS + 2,
+            ),
+            vop1("v_mov_b32", STORED + 1, LITERAL),
+            0x7E00_7C00,
+        ],
+        indexed("buffer_store_format_d16_xyzw", STORED, LOADED + 1, 1).to_vec(),
+        indexed("buffer_load_format_xyzw", STORED, LOADED + 1, 1).to_vec(),
+    ]
+    .concat();
+    let words = lane_program(&body, &[STORED, STORED + 4], None);
+    let native = table_program(&words, &entries, false);
+    let packed = PACKED_LIGHT[0] | PACKED_LIGHT[1];
+    let strides = vec![0; 64];
+    for scrub in [true, false] {
+        let switches = LowerSwitches {
+            nan_scrub: scrub,
+            ..LowerSwitches::default()
+        };
+        let output = validated_with(&native, HostFacts::default(), switches);
+        for mut gpu in gpus() {
+            let ran = lanes_ran_with_strides(
+                &mut gpu,
+                &output,
+                &USER_DATA,
+                (&lanes(), 2),
+                (&views, &strides),
+            );
+            for (got, lane) in ran.iter().zip(0..) {
+                let nan = |dword: u32| f32::from_bits(dword).is_nan();
+                let converted = if scrub {
+                    got[0] == 0 && got[1] == 0
+                } else {
+                    got[0] == infinity && nan(got[1])
+                };
+                assert!(
+                    converted
+                        && got[2] == infinity
+                        && nan(got[3])
+                        && guarded_as_made(&got[4..8], lane, scrub, packed),
+                    "lane {lane}, scrubbing {scrub}: {got:08x?}"
+                );
+            }
+        }
+    }
 }
 
 /// 16-bit typed loads of four channels and of one at the element a lane's

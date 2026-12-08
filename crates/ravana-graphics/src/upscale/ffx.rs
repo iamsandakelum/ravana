@@ -138,6 +138,9 @@ const UPSCALE_SHARPENING: usize = 0x188;
 /// How much it sharpens.
 const UPSCALE_SHARPNESS: usize = 0x18C;
 
+/// Whether its history starts again, a byte.
+const UPSCALE_RESET: usize = 0x198;
+
 /// Errors AMD's runtime said since the last time asked.
 static ERRORS: AtomicU64 = AtomicU64::new(0);
 
@@ -367,6 +370,16 @@ impl UpscaleCall {
             self.get::<u8>(UPSCALE_SHARPENING) != 0,
             self.get::<f32>(UPSCALE_SHARPNESS),
         )
+    }
+
+    /// Its history started again, as a camera cut asks.
+    pub fn set_reset(&mut self) {
+        self.put(UPSCALE_RESET, 1_u8);
+    }
+
+    /// Whether its history starts again.
+    pub fn reset(&self) -> bool {
+        self.get::<u8>(UPSCALE_RESET) != 0
     }
 
     /// The dispatch's head, for the API's call.

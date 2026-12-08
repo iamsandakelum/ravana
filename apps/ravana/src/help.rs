@@ -252,8 +252,8 @@ pub(crate) mod tests {
 │ » doctor      checks this PC and the game dump; changes nothing              │
 │ » paths       shows where Ravana reads the game and keeps its own files      │
 │ » controls    lists every key of every situation and what it presses         │
-│ » get         downloads dlss, fsr, d3d12 or aftermath from its maker, or     │
-│               imports bcpack FILE                                            │
+│ » get         downloads dlss, fsr, d3d12 or aftermath from its maker and     │
+│               bcpack from Ravana's GitHub, or imports bcpack FILE            │
 │ » census      lists what the game's program and libraries ask of the system  │
 │ » shaders     decodes and translates every shader the game ships; changes    │
 │               nothing in the game's folder                                   │
@@ -381,8 +381,9 @@ pub(crate) mod tests {
             "» d3d12       Microsoft's Direct3D 12 Agility runtime, for older Windows builds",
             "» aftermath   NVIDIA's Nsight Aftermath library, for the graphics driver's dumps of \
              a lost card",
-            "» bcpack      FILE: Microsoft's BCPack decoder tables, which the game's streamed \
-             textures need, from a file you have, checked by their SHA-256 hash",
+            "» bcpack      Microsoft's BCPack decoder tables, which the game's streamed \
+             textures need, from Ravana's GitHub or a FILE you have, checked by their SHA-256 \
+             hash",
         ] {
             assert!(get.contains(&String::from(said)), "{said}: {get:#?}");
         }

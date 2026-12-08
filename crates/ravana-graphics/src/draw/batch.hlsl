@@ -9,12 +9,20 @@
 // budget. A dispatch of kind FOLDED is folded past WIDEST along X as the
 // clamp of one execution folds it and written as four words, the groups
 // asked along X, 0 for one not folded, then the groups the card runs.
+// The records a group writes empty are added to the budget's sixth word.
 // Threads past the table's count do nothing. WIDEST comes as a define. A
 // console mesh dispatch is one-dimensional: its record's Y and Z are not
-// read, and the card runs its X groups by one by one.
+// read, and the card runs its X groups by one by one. Each place ends in
+// a count, at COUNT_BYTE, also a define: 1 when the record written there
+// runs anything, 0 when it runs nothing, so an execution reading its count
+// there does nothing for an empty record, as it would have running it.
 
 #ifndef WIDEST
 #define WIDEST 65535
+#endif
+
+#ifndef COUNT_BYTE
+#define COUNT_BYTE 28u
 #endif
 
 #define BUDGET (1u << 27)
@@ -40,6 +48,7 @@ RWByteAddressBuffer budget : register(u1);
 
 groupshared uint costs[64];
 groupshared uint fits[64];
+groupshared uint working[64];
 groupshared uint asked_most;
 groupshared uint asked_sum;
 
@@ -58,6 +67,23 @@ uint read_copy(uint copy, uint at)
         return copy2.Load(at);
     }
     return copy3.Load(at);
+}
+
+// Whether the record of kind written as `record` runs anything: a draw's
+// vertices or indices and instances, a dispatch's groups on all three
+// axes, a folded dispatch's after its word, a mesh dispatch's X, its Y and
+// Z written as 1.
+bool runs_any(uint kind, uint record[MOST_WORDS])
+{
+    if (kind <= 1)
+    {
+        return record[0] != 0 && record[1] != 0;
+    }
+    if (kind == FOLDED)
+    {
+        return record[1] != 0 && record[2] != 0 && record[3] != 0;
+    }
+    return record[0] != 0 && record[1] != 0 && record[2] != 0;
 }
 
 [RootSignature(SIGNATURE)]
@@ -152,6 +178,7 @@ void main(uint3 block : SV_GroupID, uint lane : SV_GroupIndex)
         cost *= job.x >> 16;
     }
     costs[lane] = cost;
+    working[lane] = active && runs_any(kind, record) ? 1u : 0u;
     GroupMemoryBarrierWithGroupSync();
     if (asked != 0)
     {
@@ -216,6 +243,20 @@ void main(uint3 block : SV_GroupID, uint lane : SV_GroupIndex)
             uint before;
             budget.InterlockedAdd(12, refused, before);
         }
+        uint taken = min(64u, count - block.x * 64);
+        uint empties = 0;
+        for (uint each_job = 0; each_job < taken; each_job++)
+        {
+            if (fits[each_job] == 0 || working[each_job] == 0)
+            {
+                empties++;
+            }
+        }
+        if (empties != 0)
+        {
+            uint before;
+            budget.InterlockedAdd(20, empties, before);
+        }
         if (largest != 0)
         {
             uint before;
@@ -250,4 +291,5 @@ void main(uint3 block : SV_GroupID, uint lane : SV_GroupIndex)
     {
         destination.Store(job.z + stored * 4, record[stored]);
     }
+    destination.Store(job.z + COUNT_BYTE, runs_any(kind, record) ? 1u : 0u);
 }

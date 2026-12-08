@@ -195,10 +195,12 @@ impl Attempt<'_> {
     /// Lowers the image store `op`, whose memory fields are `memory`: all
     /// four channels, halves widened for 16-bit data, at its integer
     /// coordinates, in the lanes the guard holds in; one channel to an
-    /// image the program counts in sets the counter. A channel a float
-    /// operation worked out is stored as 0 where it is a NaN or an infinity
-    /// and the switches scrub them; one no float operation made, which may
-    /// hold an integer's bits for an integer view, is stored as it is.
+    /// image the program counts in sets the counter. A channel the
+    /// program's float work made, a float value's bits or a float-made
+    /// dword ([`Attempt::float_made`]), and a half of a 16-bit store's
+    /// float halves, is stored as 0 where it is a NaN or an infinity and
+    /// the switches scrub them; one integer work made, which may hold an
+    /// integer's bits for an integer view, is stored as it is.
     ///
     /// # Errors
     ///
@@ -226,15 +228,17 @@ impl Attempt<'_> {
                 } else {
                     self.masked(dword, 0xFFFF)
                 };
-                self.widened(half)
+                let widened = self.widened(half);
+                if self.switches.nan_scrub && self.half_floats_made(op, data, channel / 2) {
+                    let bits = self.bits_of(widened);
+                    let bits = self.scrubbed(bits);
+                    self.float_of(bits)
+                } else {
+                    widened
+                }
             } else {
                 let bits = self.dword(op, data, channel)?;
-                let made = self.out.module.bits_taken(bits).is_some();
-                let bits = if made && self.switches.nan_scrub {
-                    self.scrubbed(bits)
-                } else {
-                    bits
-                };
+                let bits = self.stored_dword(op, data, channel, bits);
                 self.float_of(bits)
             };
             values.push(value);

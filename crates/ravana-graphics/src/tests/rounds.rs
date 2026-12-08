@@ -187,9 +187,9 @@ fn marks_slots_without_a_lock() {
 /// heap with a card side is made by the next round, not by the copy, and
 /// two copied as one range into a heap in Ravana's own memory are made by
 /// the round from the copy's marks; one copied into a heap with no card
-/// side yet waits for it and is made with it. With copies made at once,
-/// as by default, a copy shows at once. Unasked rounds are kept off
-/// meanwhile.
+/// side yet waits for it and is made with it. Copies are left to the
+/// rounds by default too, so a later copy shows from the next round on.
+/// Unasked rounds are kept off meanwhile.
 #[test]
 fn copies_left_to_rounds() {
     let _turn = super::host::CARD
@@ -240,6 +240,8 @@ fn copies_left_to_rounds() {
     };
     assert!(waiting_card.shows(3));
     unsafe { simple(none, 1, unplaced.start() + 7 * 16, source, SAMPLERS) };
+    assert!(!own_card.shows(7));
+    round(host);
     assert!(own_card.shows(7));
     drop((card, own_card, waiting_card));
     assert_eq!(

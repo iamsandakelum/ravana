@@ -1,7 +1,8 @@
-//! The heap buffer pass as a job, `RAVANA_BUFFER_PASS_JOB=1`. Begun at the
+//! The heap buffer pass as a job, unless `RAVANA_BUFFER_PASS_JOB=0`. Begun at the
 //! frame's first bind of a view heap's table of strides, the pass looks at
 //! the heap's buffer slots on a wide helper, the heap held meanwhile, while
-//! the binding list goes on with its calls. The ranges it finds are asked
+//! the binding list goes on with its calls; the looks of 1,024 slots or
+//! more are spread over the helpers free to help. The ranges it finds are asked
 //! of that list as its submission is prepared, before anything there reads
 //! its steps, at the place among them where the pass began, so its
 //! refreshes stand among the list's title copies as the pass in the call
@@ -37,8 +38,8 @@ thread_local! {
     pub(crate) static TESTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// Whether the buffer pass runs as a job, `RAVANA_BUFFER_PASS_JOB=1`; in
-/// tests only as the test on the thread says.
+/// Whether the buffer pass runs as a job, `RAVANA_BUFFER_PASS_JOB` on
+/// unless 0; in tests only as the test on the thread says.
 pub(super) fn on() -> bool {
     #[cfg(test)]
     {
@@ -117,6 +118,12 @@ impl Coming {
         }
         asked.unwrap_or_default()
     }
+
+    /// `look` given what the pass found, when it has ended, without waiting
+    /// and leaving it for the submission to take; none while it runs.
+    pub fn peek<R>(&self, look: impl FnOnce(&Asked) -> R) -> Option<R> {
+        self.0.peek(look)
+    }
 }
 
 /// Begins the buffer pass over `heap` in its `turn`, with the `switches`
@@ -142,7 +149,7 @@ pub(super) fn begin(heap: &DescriptorHeap, turn: Turn, switches: PassSwitches) -
                 return super::known_spans(state, switches.keeps());
             }
             *newest = Some(turn.number);
-            super::find_spans(host, (state, heap), turn, switches)
+            super::find_spans(host, (state, heap), turn, switches, Some((host, held.0)))
         });
         drop(held);
         count(WORKED, nanos_since(began));
