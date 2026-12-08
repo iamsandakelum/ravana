@@ -39,7 +39,8 @@ use super::panel::{
 };
 use super::screen::Screen;
 use super::told::{
-    Asked, Holds, Pacing, Queues, Rays, Scratch, Sends, Staged, Standing, Told, WHY_NAMES,
+    Asked, Holds, KeptHeaps, Pacing, Queues, Rays, Scratch, Sends, Staged, Standing, Sweep, Told,
+    WHY_NAMES,
 };
 use crate::output::costs::PARTS;
 use crate::video::VideoMemory;
@@ -70,6 +71,9 @@ const ROOM_LONG_MS: f64 = 1.0;
 
 /// Work off the line longer than this many milliseconds a frame is ember.
 const OFF_LONG_MS: f64 = 2.0;
+
+/// The room's sweeps longer than this many milliseconds a frame are ember.
+const SWEEP_LONG_MS: f64 = 2.0;
 
 /// The ranks of the groups, each its own: the memory, the line, what held
 /// a frame, the two queues, the draws, the traffic, the work off the line,
@@ -393,6 +397,44 @@ fn memory(panel: &mut Panel, memory: &Memory, video: Option<VideoMemory>, clamps
         ),
     );
     panel.row("COPIES' LINE", of_gb(memory.card, memory.card_line));
+}
+
+/// Adds how the room is kept, as the lines told it, where told: the room's
+/// sweeps a second with a sweep's milliseconds and the part that took
+/// most, ember past [`SWEEP_LONG_MS`] a frame; and the kept heaps buffers
+/// are cut from made and let go a second, ember while both come.
+fn upkeep(panel: &mut Panel, sweep: Option<Sweep>, heaps: Option<KeptHeaps>) {
+    if let Some(sweep) = sweep {
+        let colour = if sweep.frame > SWEEP_LONG_MS {
+            EMBER
+        } else {
+            VALUE
+        };
+        let mut right = value(
+            &format!("{:.1}", sweep.sweeps),
+            colour,
+            &format!(" A SECOND · {:.1} MS", sweep.each),
+        );
+        if let Some(top) = sweep.top.filter(|_| sweep.each > 0.0) {
+            right.push(span(&format!(" · {top}"), DIM));
+        }
+        panel.row("SWEEPS", right);
+    }
+    if let Some(heaps) = heaps {
+        let colour = if heaps.made >= 1.0 && heaps.gone >= 1.0 {
+            EMBER
+        } else {
+            VALUE
+        };
+        panel.row(
+            "HEAPS MADE",
+            value(
+                &format!("{:.1}", heaps.made),
+                colour,
+                &format!(" A SECOND · {:.1} LET GO", heaps.gone),
+            ),
+        );
+    }
 }
 
 /// Adds the submission line: a bar of its thread's time by the kind of
@@ -722,6 +764,7 @@ pub(super) fn panel(figures: &Figures, beside: &[String]) -> Panel {
     if let Some(memory_told) = figures.memory {
         panel.rank(RANKS[0]);
         memory(&mut panel, &memory_told, figures.video, told.clamps);
+        upkeep(&mut panel, told.sweep, told.heaps);
     }
     if let Some(submission) = figures.line {
         panel.rank(RANKS[1]);
@@ -771,7 +814,9 @@ pub(super) fn panel(figures: &Figures, beside: &[String]) -> Panel {
 
 #[cfg(test)]
 mod tests {
-    use super::{COLUMNS, Figures, Line, PART_NAMES, PARTS, Second, length, panel};
+    use super::{
+        COLUMNS, Figures, KeptHeaps, Line, PART_NAMES, PARTS, Second, Sweep, length, panel,
+    };
     use crate::output::overlay::figures::{Lists, Memory};
     use crate::output::overlay::panel::{
         CRIMSON, DIM, EMBER, GOLD, LABEL, Line as Row, MAROON, Panel, SAND, Span, VALUE, label_of,
@@ -1167,6 +1212,62 @@ mod tests {
             Some(Row::Foot { left, .. }) if joined(left) == ravana_core::panel::BRAND
         ));
         assert_eq!(joined(right_of(&shortest, "FRAME TIME")), "40.0 MS");
+    }
+
+    /// How the room is kept as its lines told it, under where memory goes:
+    /// the sweeps a second with a sweep's milliseconds and the part that
+    /// took most, ember past two milliseconds a frame, and the kept heaps
+    /// made and let go a second, ember while both come; neither row while
+    /// not told.
+    #[test]
+    fn shows_how_the_room_is_kept() {
+        let told = panel(&told_figures(), &[]);
+        assert_eq!(
+            joined(right_of(&told, "SWEEPS")),
+            "2.0 A SECOND · 9.8 MS · LINES"
+        );
+        assert_eq!(right_of(&told, "SWEEPS")[0].colour, VALUE);
+        assert_eq!(
+            joined(right_of(&told, "HEAPS MADE")),
+            "0.2 A SECOND · 0.0 LET GO"
+        );
+        assert_eq!(right_of(&told, "HEAPS MADE")[0].colour, VALUE);
+        let mut busy = told_figures();
+        busy.told.sweep = Some(Sweep {
+            sweeps: 4.0,
+            each: 19.8,
+            frame: 6.2,
+            top: Some("COPIES"),
+        });
+        busy.told.heaps = Some(KeptHeaps {
+            made: 5.8,
+            gone: 5.8,
+        });
+        let busy = panel(&busy, &[]);
+        assert_eq!(
+            joined(right_of(&busy, "SWEEPS")),
+            "4.0 A SECOND · 19.8 MS · COPIES"
+        );
+        assert_eq!(right_of(&busy, "SWEEPS")[0].colour, EMBER);
+        assert_eq!(right_of(&busy, "HEAPS MADE")[0].colour, EMBER);
+        let quiet = rows_titled(&panel(&figures(), &[]));
+        assert!(
+            !quiet
+                .iter()
+                .any(|title| title == "SWEEPS" || title == "HEAPS MADE")
+        );
+    }
+
+    /// The left sides of `panel`'s rows.
+    fn rows_titled(panel: &Panel) -> Vec<String> {
+        panel
+            .lines
+            .iter()
+            .filter_map(|line| match line {
+                Row::Text { left, .. } => Some(joined(left)),
+                _ => None,
+            })
+            .collect()
     }
 
     /// The work off the line as its lines told it: the write watch's calls

@@ -16,8 +16,11 @@
 //! then, those published to be sent and not yet signalled among them. Each
 //! memory keeps one empty heap and lets the rest go; one of the PC's memory
 //! keeps it only while the free room of its other heaps is under
-//! [`RESERVE`], unless `RAVANA_PC_HEAPS_TRIM=0`, as the keeper makes a heap
-//! ahead once the room falls under that. A memory whose heap
+//! [`LET_GO_ROOM`], a heap more than the keeper's line, or a heap came to
+//! its table in the last five seconds, unless `RAVANA_PC_HEAPS_TRIM=0`, so
+//! a table whose room swings about the keeper's line keeps the heap the
+//! keeper made rather than make and let go one at each swing. A memory
+//! whose heap
 //! the device refused asks again half a second later; one whose placed
 //! buffer the device refused stays refused, its buffers committed again.
 //! Placed buffers are not zeroed: their bytes are what the memory last
@@ -74,9 +77,20 @@ pub const RESERVE: u64 = HEAP / 2;
 const SPARES: usize = 1;
 
 /// Whether a memory of the PC's keeps its empty heap only while the free
-/// room of its other heaps is under [`RESERVE`]: `RAVANA_PC_HEAPS_TRIM`, on
-/// unless 0.
+/// room of its other heaps is under [`LET_GO_ROOM`] or a heap came to its
+/// table in the last [`KEEP_MADE_MS`]: `RAVANA_PC_HEAPS_TRIM`, on unless 0.
 static PC_HEAPS_TRIM: Flag = Flag::new("RAVANA_PC_HEAPS_TRIM", Rule::OnUnlessZero);
+
+/// The free room of a PC memory's heaps holding pieces from which the
+/// sweep lets its empty heap go: a heap and a half, a heap over the
+/// keeper's line, [`RESERVE`]. With both at the reserve, an upload table
+/// whose room swung between 54 and 69 MiB made and let go 5.8 heaps of
+/// 128 MiB a second.
+pub const LET_GO_ROOM: u64 = HEAP + RESERVE;
+
+/// The milliseconds a PC memory's table keeps its empty heap after a heap
+/// last came to it, whatever its room.
+const KEEP_MADE_MS: u64 = 5_000;
 
 /// The milliseconds a memory waits to make a heap after the device
 /// refused one.
@@ -218,6 +232,10 @@ struct Table<H> {
     /// Whether a taker found no room since the keeper last made a heap: a
     /// table no taker makes heaps for asks the keeper so.
     wanted: bool,
+    /// When a heap last came to it, by the room's clock; 0 for never.
+    added_at: u64,
+    /// The heaps that came to it and those let go, so far.
+    churn: [u64; 2],
 }
 
 /// What a memory's table holds: heaps, the bytes buffers hold, those
@@ -251,6 +269,8 @@ impl<H: Clone> Table<H> {
             uncleared: Vec::new(),
             uncleared_bytes: 0,
             wanted: false,
+            added_at: 0,
+            churn: [0, 0],
         }
     }
 
@@ -301,7 +321,14 @@ impl<H: Clone> Table<H> {
                 }
             }
         }
+        self.churn[1] += u64::try_from(gone.len()).unwrap_or(u64::MAX);
         gone
+    }
+
+    /// Whether its empty heap may go for want of use at `now`: no heap came
+    /// to it in the last [`KEEP_MADE_MS`].
+    const fn settled(&self, now: u64) -> bool {
+        now >= self.added_at.saturating_add(KEEP_MADE_MS)
     }
 
     /// A piece of `len` bytes, a multiple of 64 KiB, of `place` from the
@@ -341,8 +368,11 @@ impl<H: Clone> Table<H> {
         ))
     }
 
-    /// Puts `heap` in the first free place of the table: its place.
+    /// Puts `heap` in the first free place of the table, counted and its
+    /// time noted: its place.
     fn add(&mut self, heap: H) -> usize {
+        self.churn[0] += 1;
+        self.added_at = now_ms().max(1);
         let kept = Some(Kept {
             heap,
             free: Ranges::new(HEAP),
@@ -647,8 +677,8 @@ pub fn refuse(cut: Cut) {
 
 /// Joins the resting pieces the card on `host` is done with, and lets go
 /// of the empty heaps past one in each memory, and of the PC's memory the
-/// one too while the others' free room holds [`RESERVE`], every empty heap
-/// of the
+/// one too while the others' free room holds [`LET_GO_ROOM`] and no heap
+/// came to its table in the last five seconds, every empty heap of the
 /// card's own while its use stands past the kept textures' target, `over`,
 /// and every empty heap of the PC's memory while the PC is `short` of it,
 /// as the sweep does once a second, the named tables' among them, keeping
@@ -658,6 +688,7 @@ pub fn sweep(host: &Host, (over, short): (bool, bool)) {
     OVER.store(over, Ordering::Relaxed);
     SHORT.store(short, Ordering::Relaxed);
     let finished = host.finished();
+    let now = now_ms();
     for named in [false, true] {
         let tables = if named { &NAMED } else { &TABLES };
         for place in ALL {
@@ -666,9 +697,12 @@ pub fn sweep(host: &Host, (over, short): (bool, bool)) {
             } else {
                 SPARES
             };
-            let reserve = (place != Place::Card && PC_HEAPS_TRIM.on()).then_some(RESERVE);
+            let reserve = (place != Place::Card && PC_HEAPS_TRIM.on()).then_some(LET_GO_ROOM);
             let gone = match tables[place as usize].try_lock() {
-                Ok(mut table) => table.rest_keeping(finished, spares, reserve),
+                Ok(mut table) => {
+                    let reserve = reserve.filter(|_| table.settled(now));
+                    table.rest_keeping(finished, spares, reserve)
+                }
                 Err(_) => Vec::new(),
             };
             let_go(gone);
@@ -845,14 +879,27 @@ fn make(host: &Host, place: Place, zeroed: bool) -> Option<ID3D12Heap> {
     heap
 }
 
-/// Says on the meter's longer lines what each memory's heaps hold, the
-/// named buffers' apart with what waits to be cleared, with the heaps made
-/// and let go so far, the pieces that rested behind a submission published
-/// and not yet signalled, and with the keeper on the heaps it made ahead,
-/// those takers made while it ran, the named pieces cut and the named
-/// buffers committed for want of one; a table another thread holds is
-/// skipped.
+/// The heaps made and let go at the meter's last second.
+static SPOKEN: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// Hands Ravana's panels the heaps made and let go in the meter's second
+/// while one shows, and says on its longer lines what each memory's heaps
+/// hold, the named buffers' apart with what waits to be cleared, with the
+/// heaps that came to it and those let go, with the heaps made and let go
+/// so far, the pieces that rested behind a submission published and not
+/// yet signalled, and with the keeper on the heaps it made ahead, those
+/// takers made while it ran, the named pieces cut and the named buffers
+/// committed for want of one; a table another thread holds is skipped.
 fn speak(_frames: u64, long: bool) {
+    let [made, gone, ..] = counts();
+    let before = [
+        SPOKEN[0].swap(made, Ordering::Relaxed),
+        SPOKEN[1].swap(gone, Ordering::Relaxed),
+    ];
+    crate::output::overlay::heaps_second(
+        made.saturating_sub(before[0]),
+        gone.saturating_sub(before[1]),
+    );
     if !long {
         return;
     }
@@ -861,13 +908,18 @@ fn speak(_frames: u64, long: bool) {
         .flat_map(|named| ALL.iter().map(move |&place| (named, place)))
         .filter_map(|(named, place)| {
             let tables = if named { &NAMED } else { &TABLES };
-            let figures = tables[place as usize].try_lock().ok()?.figures();
+            let (figures, churn) = {
+                let table = tables[place as usize].try_lock().ok()?;
+                (table.figures(), table.churn)
+            };
             (figures.heaps > 0).then(|| {
                 format!(
-                    "{}{}: heaps {} held_mib {} resting_mib {} free_mib {}{}",
+                    "{}{}: heaps {} came {} let_go {} held_mib {} resting_mib {} free_mib {}{}",
                     place.name(),
                     if named { " named" } else { "" },
                     figures.heaps,
+                    churn[0],
+                    churn[1],
                     figures.held >> 20,
                     figures.resting >> 20,
                     figures.free >> 20,

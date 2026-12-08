@@ -638,6 +638,17 @@ const KEPT: u64 = 768 << 20;
 /// The time between sweeps, in milliseconds.
 const EVERY_MS: u64 = 1_000;
 
+/// The least milliseconds from a sweep to the next that a change of the
+/// card's budget brings forward: `RAVANA_SWEEP_SOONEST_MS`; unset, as
+/// [`soonest_ms`] gives.
+static SOONEST_MS: Number = Number::new("RAVANA_SWEEP_SOONEST_MS");
+
+/// The least milliseconds from a sweep to the next a change of the card's
+/// budget brings forward with `RAVANA_SWEEP_SOONEST_MS` unset: half a
+/// second. Windows told such changes 7.4 times a second on a PC short of
+/// memory, each sweep 20 ms of the submitting thread's.
+const SOONEST_DEFAULT: u64 = 500;
+
 /// The frames a copy must also have stood idle.
 const IDLE_FRAMES: u64 = 4;
 
@@ -711,10 +722,14 @@ pub(crate) fn hold() -> MutexGuard<'static, ()> {
     TURN.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// The room's turn and the time on `host`, when a sweep is due now: a
-/// second after the last, or at once when Windows tells that the card's
-/// budget changed, the time then taken as the last; none while another
-/// holds the turn or the sweep is not due.
+/// Whether Windows told a change of the card's budget that no sweep has
+/// read yet.
+static BROUGHT: AtomicBool = AtomicBool::new(false);
+
+/// The room's turn and the time on `host`, when a sweep is due now, as
+/// [`due_at`] says, a change of the card's budget Windows tells kept until
+/// a sweep reads it, the time then taken as the last, counted; none while
+/// another holds the turn or the sweep is not due.
 fn sweep_due_now(host: &Host) -> Option<(MutexGuard<'static, ()>, u64)> {
     let turn = match TURN.try_lock() {
         Ok(turn) => turn,
@@ -723,12 +738,176 @@ fn sweep_due_now(host: &Host) -> Option<(MutexGuard<'static, ()>, u64)> {
     };
     let now = now_ms();
     let last = LAST.load(Ordering::Relaxed);
-    let changed = host.adapter().is_some_and(crate::video::budget_changed);
-    let due = (now >= last + EVERY_MS || changed)
+    if host.adapter().is_some_and(crate::video::budget_changed) {
+        BROUGHT.store(true, Ordering::Relaxed);
+    }
+    let brought = BROUGHT.load(Ordering::Relaxed);
+    let due = due_at(now, last, brought, soonest_ms(SOONEST_MS.get()))
         && LAST
             .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
             .is_ok();
-    due.then_some((turn, now))
+    if !due {
+        return None;
+    }
+    BROUGHT.store(false, Ordering::Relaxed);
+    SWEPT[SWEEPS_AT].fetch_add(1, Ordering::Relaxed);
+    if now < last.saturating_add(EVERY_MS) {
+        SWEPT[EARLY_AT].fetch_add(1, Ordering::Relaxed);
+    }
+    Some((turn, now))
+}
+
+/// Whether a sweep is due at `now`, the last at `last`: a second after it,
+/// or `soonest` milliseconds after it once a change of the card's budget
+/// was told since, `brought`.
+pub const fn due_at(now: u64, last: u64, brought: bool, soonest: u64) -> bool {
+    now >= last.saturating_add(EVERY_MS) || (brought && now >= last.saturating_add(soonest))
+}
+
+/// The least milliseconds from a sweep to the next a change of the card's
+/// budget brings forward that `asked`, `RAVANA_SWEEP_SOONEST_MS`, gives:
+/// half a second unset, else as set, 0 or less at once.
+pub fn soonest_ms(asked: Option<i64>) -> u64 {
+    asked.map_or(SOONEST_DEFAULT, |asked| u64::try_from(asked).unwrap_or(0))
+}
+
+/// The parts of the room's sweep the preparing line times, in its order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SweepPart {
+    /// Reading the figures: the card's and the PC's memory, the accounts
+    /// and the room's terms.
+    Figures = 0,
+    /// The pool's blocks: those leaving the card and what lies in them.
+    Blocks = 1,
+    /// The copies of the title's textures: let go when idle, grown, sent
+    /// back to the card.
+    Copies = 2,
+    /// The registry of placed textures.
+    Registry = 3,
+    /// The windows on title memory, and those in the card's mapped memory.
+    Windows = 4,
+    /// The pools: exact copies, spare scratch, pooled lists, upload
+    /// buffers.
+    Pools = 5,
+    /// The kept heaps buffers are cut from.
+    Heaps = 6,
+    /// The lines told: the card's memory itemized and where memory goes.
+    Lines = 7,
+}
+
+/// The names of the sweep's parts in the preparing line, in
+/// [`SweepPart`]'s order.
+pub const SWEEP_PARTS: [&str; 8] = [
+    "figures", "blocks", "copies", "registry", "windows", "pools", "heaps", "lines",
+];
+
+/// Where [`SWEPT`] counts the sweeps.
+const SWEEPS_AT: usize = SWEEP_PARTS.len();
+
+/// Where [`SWEPT`] counts the sweeps a change of the card's budget
+/// brought forward.
+const EARLY_AT: usize = SWEEP_PARTS.len() + 1;
+
+/// The microseconds of each part of the sweep since the preparing line
+/// last took them, then the sweeps and those brought forward.
+static SWEPT: [AtomicU64; SWEEP_PARTS.len() + 2] =
+    [const { AtomicU64::new(0) }; SWEEP_PARTS.len() + 2];
+
+/// The time of a sweep by part, taken as it goes.
+struct Laps(Instant);
+
+impl Laps {
+    /// Laps from now.
+    fn begin() -> Self {
+        Self(Instant::now())
+    }
+
+    /// Counts the time since the last lap to `part`.
+    fn lap(&mut self, part: SweepPart) {
+        let now = Instant::now();
+        let micros = u64::try_from(now.duration_since(self.0).as_micros()).unwrap_or(u64::MAX);
+        SWEPT[part as usize].fetch_add(micros, Ordering::Relaxed);
+        self.0 = now;
+    }
+}
+
+/// What the room's sweeps did since the preparing line last took it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Swept {
+    /// Each part's microseconds, in [`SWEEP_PARTS`]'s order.
+    pub parts: [u64; SWEEP_PARTS.len()],
+    /// The sweeps.
+    pub sweeps: u64,
+    /// Those a change of the card's budget brought forward.
+    pub early: u64,
+}
+
+impl Swept {
+    /// The part that took most, by its place in [`SWEEP_PARTS`]; none
+    /// with no time.
+    pub fn top(&self) -> Option<usize> {
+        let (at, &most) = self
+            .parts
+            .iter()
+            .enumerate()
+            .max_by_key(|&(_, &micros)| micros)?;
+        (most > 0).then_some(at)
+    }
+
+    /// Each part's milliseconds a frame over `frames` frames, named, as the
+    /// preparing line tells them.
+    pub fn told(&self, frames: u64) -> String {
+        SWEEP_PARTS
+            .iter()
+            .zip(self.parts)
+            .map(|(name, micros)| format!("{name} {:.1}", ms_of(micros, frames)))
+            .collect::<Vec<String>>()
+            .join(", ")
+    }
+}
+
+/// `micros` microseconds over `count`, in milliseconds.
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "a second's microseconds and counts are far below 2^52"
+)]
+fn ms_of(micros: u64, count: u64) -> f64 {
+    micros as f64 / 1000.0 / count.max(1) as f64
+}
+
+/// Takes what the room's sweeps did since the last take, over `frames`
+/// frames, a second's: the sweeps a second, a sweep's milliseconds, the
+/// milliseconds a frame and the part that took most handed to Ravana's
+/// panels while one shows.
+pub fn swept(frames: u64) -> Swept {
+    let counts = SWEPT
+        .each_ref()
+        .map(|count| count.swap(0, Ordering::Relaxed));
+    let mut parts = [0; SWEEP_PARTS.len()];
+    parts.copy_from_slice(&counts[..SWEEP_PARTS.len()]);
+    let swept = Swept {
+        parts,
+        sweeps: counts[SWEEPS_AT],
+        early: counts[EARLY_AT],
+    };
+    let micros: u64 = parts.iter().sum();
+    crate::output::overlay::sweep_second(
+        f64::from(u32::try_from(swept.sweeps).unwrap_or(u32::MAX)),
+        ms_of(micros, swept.sweeps),
+        ms_of(micros, frames),
+        swept.top(),
+    );
+    swept
+}
+
+/// When the card's memory was last itemized, by the room's clock; 0
+/// before the first time.
+static ITEMIZED: AtomicU64 = AtomicU64::new(0);
+
+/// Whether the card's memory is itemized at `now`, the last time at
+/// `last`, 0 for none: the first time, and a second after the last.
+pub const fn itemized_due(now: u64, last: u64) -> bool {
+    last == 0 || now >= last.saturating_add(EVERY_MS)
 }
 
 /// Copies let go so far, and their bytes.
@@ -962,7 +1141,9 @@ fn tell_spill(host: &Host) {
     ]);
 }
 
-/// Sweeps the copies as a submission starts, at most once a second: the
+/// Sweeps the copies as a submission starts, at most once a second, or
+/// half a second after the last once Windows tells that the card's budget
+/// changed, each part's time counted for the preparing line: the
 /// figures read into the accounts; the card's giving the idle time and
 /// the cap by [`idle_times`], copies are let go as [`sweep_with`] says,
 /// idle fifteen seconds at most while the PC is short of memory, five
@@ -982,8 +1163,8 @@ fn tell_spill(host: &Host) {
 /// nor the kept heaps of the card's memory keep an empty one; the kept
 /// heaps buffers are cut from take back the pieces the card is done with
 /// and let go of empty heaps past one. A line told when any went, what
-/// fills the card's memory and whether it spills every sweep, and where
-/// memory goes every five seconds. Windows telling that the card's budget
+/// fills the card's memory and whether it spills at most once a second,
+/// and where memory goes every five seconds. Windows telling that the card's budget
 /// changed brings the sweep forward to the next submission. It passes
 /// while the room's turn is held, which a test setting the figures itself
 /// holds.
@@ -991,6 +1172,7 @@ pub fn sweep(host: &Host) {
     let Some((_turn, now)) = sweep_due_now(host) else {
         return;
     };
+    let mut laps = Laps::begin();
     let memory = host.adapter().and_then(crate::video::video_memory);
     let status = ravana_sys::memory::status().ok();
     let short = read_figures(memory, status);
@@ -1009,8 +1191,10 @@ pub fn sweep(host: &Host) {
         )
     });
     let idle = if short { idle.min(times.short) } else { idle };
+    laps.lap(SweepPart::Figures);
     let leaving = super::pool::sweep(memory.map(|memory| (memory.used, memory.budget)), short);
     leave(host, &leaving, (now, frame), memory);
+    laps.lap(SweepPart::Blocks);
     let (count, bytes) = sweep_with(now, frame, idle, cap);
     if count > 0 {
         let total = GONE[0].fetch_add(count, Ordering::Relaxed) + count;
@@ -1027,10 +1211,12 @@ pub fn sweep(host: &Host) {
             tracing::debug!(target: "d3d12", grown, "copies made coarse without room grow, the card having room");
         }
     }
+    laps.lap(SweepPart::Copies);
     let let_go = super::events::placing::sweep();
     if let_go > 0 {
         tracing::debug!(target: "d3d12", let_go, "entries of the texture registry idle and shown by no slot let go");
     }
+    laps.lap(SweepPart::Registry);
     let grown = super::levels::grow_floored(host, super::levels::MOST_LOOKED);
     if grown > 0 {
         tracing::debug!(target: "d3d12", grown, "copies made coarse while their finer levels' memory was not there grow, the memory there now");
@@ -1053,18 +1239,9 @@ pub fn sweep(host: &Host) {
             tracing::info!(target: "d3d12", count, mib = bytes >> 20, "copies in the PC's memory let go to be made on the card again");
         }
     }
-    let available = status.map_or(0, |status| status.available_physical);
-    let idle = crate::memory::table::idle_ms(available, quick_idle());
-    let (count, bytes) = crate::memory::table::sweep_windows(now, frame, idle);
-    if count > 0 {
-        let windows = WINDOWS_GONE.fetch_add(count, Ordering::Relaxed) + count;
-        crate::failure::note(format!(
-            "the sweep let go of {count} idle windows on title memory, {} KiB",
-            bytes >> 10
-        ));
-        tracing::info!(target: "d3d12", count, kib = bytes >> 10, idle_ms = idle, windows, "idle windows on title memory let go");
-    }
-    give_back_mapped(now, frame);
+    laps.lap(SweepPart::Copies);
+    let_windows_go(now, frame, status);
+    laps.lap(SweepPart::Windows);
     trim_pools(host, short, now);
     if short && crate::memory::factory::trims_when_short() {
         let floor = crate::memory::factory::POOL_SHORT;
@@ -1077,10 +1254,35 @@ pub fn sweep(host: &Host) {
             tracing::info!(target: "d3d12", mib = freed >> 20, kept_mib = floor >> 20, "the pool of upload buffers trimmed while the PC is short of memory");
         }
     }
+    laps.lap(SweepPart::Pools);
     let over = memory.is_some_and(|memory| super::pool::over(memory.used, memory.budget));
     crate::memory::heaps::sweep(host, (over, short));
-    tell_spill(host);
+    laps.lap(SweepPart::Heaps);
+    if itemized_due(now, ITEMIZED.load(Ordering::Relaxed)) {
+        ITEMIZED.store(now.max(1), Ordering::Relaxed);
+        tell_spill(host);
+    }
     tell(now, short);
+    laps.lap(SweepPart::Lines);
+}
+
+/// Lets go of the windows on title memory idle as long as the PC's free
+/// memory, by `status`, allows at `now` and frame `frame`, spec 01 3.18,
+/// told when any went, and gives back those idle in the card's mapped
+/// memory while the card is over its line.
+fn let_windows_go(now: u64, frame: u64, status: Option<ravana_sys::memory::MemoryStatus>) {
+    let available = status.map_or(0, |status| status.available_physical);
+    let idle = crate::memory::table::idle_ms(available, quick_idle());
+    let (count, bytes) = crate::memory::table::sweep_windows(now, frame, idle);
+    if count > 0 {
+        let windows = WINDOWS_GONE.fetch_add(count, Ordering::Relaxed) + count;
+        crate::failure::note(format!(
+            "the sweep let go of {count} idle windows on title memory, {} KiB",
+            bytes >> 10
+        ));
+        tracing::info!(target: "d3d12", count, kib = bytes >> 10, idle_ms = idle, windows, "idle windows on title memory let go");
+    }
+    give_back_mapped(now, frame);
 }
 
 /// The textures tokens show moved out of the card's blocks leaving, at

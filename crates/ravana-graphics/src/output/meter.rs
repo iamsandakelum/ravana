@@ -371,10 +371,14 @@ pub fn speak(second: &Second, window: usize) {
         "frame costs"
     );
     let ms = |part| figures.part(part);
+    let swept = crate::resource::room::swept(second.presents);
     tracing::info!(
         target: "host",
         preparing_ms = format_args!("{:.1}", figures.preparing),
         sweep_ms = format_args!("{:.1}", ms(Part::Sweep)),
+        sweeps = swept.sweeps,
+        sweeps_brought_forward = swept.early,
+        sweep_parts_ms = %swept.told(second.presents),
         watch_ask_ms = format_args!("{:.1}", ms(Part::WatchAsk)),
         refresh_ms = format_args!("{:.1}", ms(Part::Refresh)),
         title_copies_ms = format_args!("{:.1}", ms(Part::TitleCopies)),

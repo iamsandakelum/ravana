@@ -2,7 +2,9 @@
 //! ran them: a line a second tells the passes that looked, the slots they
 //! looked at, and the milliseconds a frame of choosing those slots, of the
 //! looks, of noting what they found, of joining it by copy, and of the
-//! passes whole.
+//! passes whole; and, a pass looking by events, the slots the memory
+//! table's moves named and, with their check, the changes found that no
+//! event named, the first 32 said.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Instant;
@@ -39,6 +41,37 @@ const WHOLE: usize = 6;
 
 /// Whether the line was given to the meter.
 static SPEAKING: AtomicBool = AtomicBool::new(false);
+
+/// Since the line last spoke: the slots the memory table's moves named,
+/// and the changes the check of the events found that no event named.
+static EVENTS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// The changes found that no event named, said so far.
+static UNHEARD_SAID: AtomicU64 = AtomicU64::new(0);
+
+/// The most such changes said.
+const UNHEARD_SAID_MOST: u64 = 32;
+
+/// The slots the memory table's moves named and the changes no event
+/// named, counted since the line last spoke.
+#[cfg(test)]
+pub(crate) fn events_counted() -> [u64; 2] {
+    EVENTS.each_ref().map(|count| count.load(Ordering::Relaxed))
+}
+
+/// Counts the `slots` the memory table's moves named for a pass.
+pub(super) fn named(slots: usize) {
+    EVENTS[0].fetch_add(u64::try_from(slots).unwrap_or(u64::MAX), Ordering::Relaxed);
+}
+
+/// Counts slot `slot`, which the check of the events found changed though
+/// no event named it; the first 32 said.
+pub(super) fn unheard(slot: u32) {
+    EVENTS[1].fetch_add(1, Ordering::Relaxed);
+    if UNHEARD_SAID.fetch_add(1, Ordering::Relaxed) < UNHEARD_SAID_MOST {
+        tracing::warn!(target: "d3d12", slot, "the check of the buffer pass's events found a slot changed that no event named (the first 32 are said)");
+    }
+}
 
 /// A pass's phases timed as it goes, each ended where the next begins.
 #[derive(Debug)]
@@ -120,8 +153,9 @@ fn nanos(span: std::time::Duration) -> u64 {
 /// The line each meter second while passes look, a frame of `frames`:
 /// the passes that looked, the slots they looked at a frame, and the
 /// milliseconds a frame choosing them, looking, noting what they found,
-/// joining it by copy, and of the passes whole; the whole and the slots
-/// handed to Ravana's panels too while one shows.
+/// joining it by copy, and of the passes whole; the slots the moves named
+/// a frame and the changes no event named; the whole and the slots handed
+/// to Ravana's panels too while one shows.
 #[expect(
     clippy::cast_precision_loss,
     reason = "a second's counts and nanoseconds are far below 2^52"
@@ -131,12 +165,15 @@ fn speak(frames: u64, _long: bool) {
     let [passes, slots, choosing, looking, noting, joining, whole] = COUNTS
         .each_ref()
         .map(|count| count.swap(0, Ordering::Relaxed));
+    let [named, unheard] = EVENTS
+        .each_ref()
+        .map(|count| count.swap(0, Ordering::Relaxed));
     crate::output::overlay::passes_second(whole as f64 / 1e6 / frames, slots as f64 / frames);
     if passes == 0 {
         return;
     }
     let ms = |nanos: u64| format!("{:.2}", nanos as f64 / 1e6 / frames);
-    tracing::info!(target: "d3d12", passes, slots = format_args!("{:.0}", slots as f64 / frames), choose_ms = %ms(choosing), look_ms = %ms(looking), note_ms = %ms(noting), join_ms = %ms(joining), pass_ms = %ms(whole), "the heap buffer passes a frame, on whichever thread ran them: the passes that looked, the slots they looked at, the milliseconds choosing them, looking, noting what they found and joining it by copy, and the passes whole");
+    tracing::info!(target: "d3d12", passes, slots = format_args!("{:.0}", slots as f64 / frames), choose_ms = %ms(choosing), look_ms = %ms(looking), note_ms = %ms(noting), join_ms = %ms(joining), pass_ms = %ms(whole), named = format_args!("{:.0}", named as f64 / frames), unheard, "the heap buffer passes a frame, on whichever thread ran them: the passes that looked, the slots they looked at, the milliseconds choosing them, looking, noting what they found and joining it by copy, and the passes whole; the slots the memory table's moves named a frame, and the changes in the last second the check of the events found that no event named (RAVANA_PASS_EVENTS)");
 }
 
 #[cfg(test)]

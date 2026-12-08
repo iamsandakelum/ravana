@@ -4399,3 +4399,54 @@ fn answers_move_by_region() {
     let now = answers();
     assert!(answers_over(0, u64::MAX) >= now);
 }
+
+/// A change of the card's budget brings the room's sweep forward, but to
+/// no sooner than half a second after the last: changes told 7.4 times a
+/// second for ten seconds sweep twice a second, where sweeping at once on
+/// each, as before, swept at every one; with no change the sweep comes a
+/// second after the last; and the card's memory is itemized the first time
+/// and then a second after the last.
+#[test]
+fn budget_changes_bring_the_sweep_forward_at_most_twice_a_second() {
+    use crate::resource::room::{due_at, itemized_due, soonest_ms};
+    let sweeps = |soonest: u64| {
+        let (mut last, mut brought, mut count) = (0_u64, false, 0_u32);
+        for now in 1..=10_000_u64 {
+            brought |= now % 135 == 0;
+            if due_at(now, last, brought, soonest) {
+                (last, brought) = (now, false);
+                count += 1;
+            }
+        }
+        count
+    };
+    assert_eq!(soonest_ms(None), 500);
+    assert_eq!(soonest_ms(Some(0)), 0);
+    assert_eq!(soonest_ms(Some(-5)), 0);
+    assert_eq!(soonest_ms(Some(250)), 250);
+    assert_eq!(sweeps(500), 20);
+    assert_eq!(sweeps(0), 74);
+    assert!(!due_at(1_999, 1_000, false, 500));
+    assert!(due_at(2_000, 1_000, false, 500));
+    assert!(itemized_due(700, 0));
+    assert!(!itemized_due(1_699, 700));
+    assert!(itemized_due(1_700, 700));
+}
+
+/// The sweep's parts are told a frame each by name, the part that took
+/// most found, none with no time.
+#[test]
+fn the_sweep_tells_its_parts() {
+    use crate::resource::room::Swept;
+    let swept = Swept {
+        parts: [400, 0, 2_600, 0, 600, 0, 0, 1_000],
+        sweeps: 2,
+        early: 1,
+    };
+    assert_eq!(swept.top(), Some(2));
+    assert_eq!(
+        swept.told(2),
+        "figures 0.2, blocks 0.0, copies 1.3, registry 0.0, windows 0.3, pools 0.0, heaps 0.0, lines 0.5"
+    );
+    assert_eq!(Swept::default().top(), None);
+}

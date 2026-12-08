@@ -258,6 +258,89 @@ fn buffer_pass_jobs_spread_their_looks_and_ask_alike() {
     drop(title);
 }
 
+/// By events, ranges kept, over 64 slots showing four buffers in turn: a
+/// pass with nothing named since the last looks at no slot, though it asks
+/// every range it knows; once the answers move over the second buffer's
+/// memory the next looks at the 16 slots reading it and finds them again;
+/// once they move everywhere the next looks at all 64; and the check's
+/// sixteenth in turn finds a slot written with no event naming it, which
+/// it counts, the slot written over each pass with the three buffers in
+/// turn but the one it showed. Moves other tests make meanwhile may name
+/// slots too, so the first two hold in one of a few tries.
+#[test]
+fn buffer_passes_look_where_events_name() {
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let views = view_heap(64);
+    let Some(host) = crate::host::host() else {
+        assert_eq!(unsafe { release::<DescriptorHeap>(views) }, 0);
+        return;
+    };
+    let heap = unsafe { Object::<DescriptorHeap>::state(views) };
+    let title = vec![0_u8; 4 * 4096];
+    let start = title.as_ptr().expose_provenance() as u64;
+    let buffers: Vec<*mut c_void> = (0..4_u64)
+        .map(|n| buffer_at(start + n * 4096, 4096))
+        .collect();
+    for slot in 0..64_u32 {
+        show(heap, slot, buffers[usize::try_from(slot % 4).unwrap()]);
+    }
+    let every: Vec<(u64, u64)> = (0..4_u64)
+        .map(|n| (start + n * 4096, start + (n + 1) * 4096))
+        .collect();
+    KEEP_TESTED.set((true, false));
+    crate::draw::heap_pass::EVENTS_TESTED.set((true, false));
+    let looked = || {
+        let [kept, found, _] = kept_counted();
+        kept + found
+    };
+    assert_eq!(pass_over(host, heap, &[]), every);
+    let quiet = (0..8).any(|_| {
+        let before = looked();
+        let asked = pass_over(host, heap, &[]);
+        asked == every && looked() == before
+    });
+    let named = (0..8).any(|_| {
+        crate::memory::table::answers_moved_over(start + 4096, 4096);
+        let before = kept_counted()[1];
+        let asked = pass_over(host, heap, &[]);
+        asked == every && kept_counted()[1] - before == 16
+    });
+    crate::memory::table::answers_moved();
+    let before = looked();
+    assert_eq!(pass_over(host, heap, &[]), every);
+    let everywhere = looked() - before;
+    crate::draw::heap_pass::EVENTS_TESTED.set((true, true));
+    let unheard = crate::draw::heap_pass::events_counted()[1];
+    let handle = heap.handle(5).unwrap();
+    let mut swept = false;
+    for pass in 0..64_usize {
+        let buffer = [buffers[0], buffers[2], buffers[3]][pass % 3];
+        unsafe { shader_resource(std::ptr::null_mut(), buffer, std::ptr::null(), handle) };
+        let _ = pass_over(host, heap, &[]);
+        if crate::draw::heap_pass::events_counted()[1] > unheard {
+            swept = true;
+            break;
+        }
+    }
+    crate::draw::heap_pass::EVENTS_TESTED.set((true, false));
+    KEEP_TESTED.set((false, false));
+    forget_heap(heap);
+    for buffer in buffers {
+        assert_eq!(unsafe { release::<Resource>(buffer) }, 0);
+    }
+    assert_eq!(unsafe { release::<DescriptorHeap>(views) }, 0);
+    drop(title);
+    assert!(quiet, "every pass with nothing named looked at slots");
+    assert!(named, "no move over one buffer named just its 16 slots");
+    assert_eq!(everywhere, 64, "the move everywhere named every slot");
+    assert!(
+        swept,
+        "the check never counted the slot written with no event"
+    );
+}
+
 /// Writes a view of the whole of `buffer` into slot `slot` of `heap` and
 /// tells it made, as the title would.
 fn show(heap: &DescriptorHeap, slot: u32, buffer: *mut c_void) {
@@ -441,23 +524,41 @@ fn phases_told(counts: [u64; 7], passes: u32) -> String {
     )
 }
 
+/// How the memory table's answers move ahead of each pass of the bench.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BenchMoves {
+    /// Not at all.
+    Still,
+    /// Over all memory.
+    Everywhere,
+    /// Over one buffer's memory.
+    OneBuffer,
+}
+
 /// The bench's cases over `kind`, buffers laid one after another from
-/// `base`: as before, with ranges kept, and with ranges kept and the
-/// memory table's answers moved ahead of each pass; each on a heap of its
-/// own, its slots showing the buffers in turn, said on one line each.
+/// `base`: as before; with ranges kept, the pass looking by events or a
+/// sixteenth in turn, the memory table's answers still, moved everywhere
+/// or over one buffer ahead of each pass; and with the looks spread; each
+/// on a heap of its own, its slots showing the buffers in turn, said on
+/// one line each.
 #[expect(clippy::print_stdout, reason = "a bench tells its numbers")]
 fn bench_cases(host: &Host, kind: &str, base: u64) {
     let buffers: Vec<*mut c_void> = (0..BENCH_BUFFERS)
         .map(|n| buffer_at(base + u64::from(n) * BENCH_BYTES, BENCH_BYTES))
         .collect();
     let of = |n: u32| buffers[usize::try_from(n % BENCH_BUFFERS).unwrap()];
-    for (keeps, moves, wide) in [
-        (false, false, false),
-        (true, false, false),
-        (true, true, false),
-        (true, false, true),
+    for (keeps, moves, wide, events) in [
+        (false, BenchMoves::Still, false, false),
+        (true, BenchMoves::Still, false, false),
+        (true, BenchMoves::Still, false, true),
+        (true, BenchMoves::Everywhere, false, false),
+        (true, BenchMoves::Everywhere, false, true),
+        (true, BenchMoves::OneBuffer, false, false),
+        (true, BenchMoves::OneBuffer, false, true),
+        (true, BenchMoves::Still, true, true),
     ] {
         crate::draw::heap_pass::LOOKS_WIDE_TESTED.set(wide);
+        crate::draw::heap_pass::EVENTS_TESTED.set((events, false));
         let views = view_heap(BENCH_SLOTS);
         let heap = unsafe { Object::<DescriptorHeap>::state(views) };
         for slot in 0..BENCH_SLOTS {
@@ -479,8 +580,13 @@ fn bench_cases(host: &Host, kind: &str, base: u64) {
                 let slot = (pass * BENCH_CHANGED + n * 127) % BENCH_SLOTS;
                 show(heap, slot, of(slot + pass + 1));
             }
-            if moves {
-                crate::memory::table::answers_moved();
+            match moves {
+                BenchMoves::Still => {}
+                BenchMoves::Everywhere => crate::memory::table::answers_moved(),
+                BenchMoves::OneBuffer => crate::memory::table::answers_moved_over(
+                    base + u64::from(pass % BENCH_BUFFERS) * BENCH_BYTES,
+                    BENCH_BYTES,
+                ),
             }
             crate::frame_begun();
             let mut list = HostList::fresh(host).unwrap();
@@ -495,14 +601,19 @@ fn bench_cases(host: &Host, kind: &str, base: u64) {
         times.sort_unstable();
         let mean = times.iter().sum::<Duration>() / BENCH_PASSES;
         let passes = u64::from(BENCH_PASSES) + 1;
+        let kept_or_not = if keeps { "ranges kept" } else { "as before" };
+        let moved = match moves {
+            BenchMoves::Still => "",
+            BenchMoves::Everywhere => ", answers moved everywhere each pass",
+            BenchMoves::OneBuffer => ", answers moved over a buffer each pass",
+        };
+        let looked = match (wide, events) {
+            (true, _) => ", looks spread",
+            (false, true) => ", by events",
+            (false, false) => ", a sixteenth in turn",
+        };
         println!(
-            "{kind}, {}: first pass {:.2} ms, then median {:.2} ms, mean {:.2} ms, slowest {:.2} ms; kept {} and found {} a pass",
-            match (keeps, moves, wide) {
-                (false, ..) => "as before",
-                (true, false, false) => "ranges kept",
-                (true, true, _) => "ranges kept, answers moved each pass",
-                (true, false, true) => "ranges kept, looks spread",
-            },
+            "{kind}, {kept_or_not}{moved}{looked}: first pass {:.2} ms, then median {:.2} ms, mean {:.2} ms, slowest {:.2} ms; kept {} and found {} a pass",
             first.as_secs_f64() * 1e3,
             times[times.len() / 2].as_secs_f64() * 1e3,
             mean.as_secs_f64() * 1e3,
@@ -519,6 +630,7 @@ fn bench_cases(host: &Host, kind: &str, base: u64) {
         assert_eq!(unsafe { release::<DescriptorHeap>(views) }, 0);
     }
     crate::draw::heap_pass::LOOKS_WIDE_TESTED.set(false);
+    crate::draw::heap_pass::EVENTS_TESTED.set((true, false));
     for buffer in buffers {
         assert_eq!(unsafe { release::<Resource>(buffer) }, 0);
     }

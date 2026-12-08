@@ -1,7 +1,8 @@
 //! Buffers cut from kept heaps: a table's pieces split, rest and join, the
 //! fullest heap first, one empty heap kept, a refused memory staying
 //! refused, a named table's pieces waiting to be cleared and the keeper's
-//! rule for a heap ahead; and on the card, placed buffers that carry bytes, share a heap
+//! rule for a heap ahead, a heap made ahead kept while the room swings
+//! about that rule; and on the card, placed buffers that carry bytes, share a heap
 //! across submissions, come back once destroyed, rest behind submissions
 //! given a value and not yet signalled, and heaps made resident once for
 //! many buffers.
@@ -13,7 +14,7 @@ use windows::Win32::Graphics::Direct3D12::{
 };
 use windows::core::Interface;
 
-use super::{Cut, HEAP, MOST, Place, RESERVE, STEP, Table, piece_len};
+use super::{Cut, HEAP, LET_GO_ROOM, MOST, Place, RESERVE, STEP, Table, piece_len};
 use crate::host::Host;
 use crate::memory::factory::{self, Buffer, Kind};
 use crate::residency::{self, Maker};
@@ -385,4 +386,37 @@ fn an_empty_upload_heap_goes_while_the_room_holds() {
     let gone = kept.rest_keeping(0, 1, Some(RESERVE));
     assert_eq!(gone.len(), 1);
     assert_eq!(kept.figures().heaps, 1);
+}
+
+/// The keeper's line and the sweep's stand a heap apart: a table whose
+/// room swings between 54 and 69 MiB, as an upload table's did, makes one
+/// heap ahead and keeps it, where with the sweep letting the empty heap go
+/// at the keeper's line, as before, it made and let go one at each swing;
+/// and a table keeps an empty heap five seconds after one came to it.
+#[test]
+fn a_heap_made_ahead_stays_while_the_room_swings() {
+    let swings = |line: u64| {
+        let mut table = table(1);
+        table.cut(Place::Upload, MOST).unwrap();
+        table.cut(Place::Upload, 27 << 20).unwrap();
+        let (mut made, mut gone, mut next) = (0, 0, 2);
+        for _ in 0..10 {
+            let (swing, _) = table.cut(Place::Upload, 15 << 20).unwrap();
+            if table.short_of_room(0) {
+                table.add(next);
+                next += 1;
+                made += 1;
+            }
+            table.give(swing, 0);
+            gone += table.rest_keeping(0, 1, Some(line)).len();
+        }
+        (made, gone)
+    };
+    assert_eq!(swings(LET_GO_ROOM), (1, 0));
+    assert_eq!(swings(RESERVE), (10, 10));
+    let mut settling = table(1);
+    settling.added_at = 1_000;
+    assert!(!settling.settled(5_999));
+    assert!(settling.settled(6_000));
+    assert_eq!(settling.churn, [1, 0]);
 }
