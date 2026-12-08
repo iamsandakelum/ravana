@@ -2,10 +2,12 @@
 //! program moves, a table's start and a constant byte past it, names the
 //! same slot wherever it is read, so its index, the clamp of that index
 //! and its handle are made once in the entry block for every block that
-//! reads it. Each index is clamped by one minimum: a view index past the
-//! title slots a capped card's heap shows, of the heap or of a table
-//! starting among them, at the view of nothing that ends them; any other
-//! view index at the null slot; a sampler index at the last sampler.
+//! reads it; where its table is read through a list, the slot is the
+//! list's word, read once there. Each index is clamped by one minimum: a
+//! view index past the title slots a capped card's heap shows, of the heap
+//! or of a table starting among them, at the view of nothing that ends
+//! them; a list's word and any other view index at the null slot; a
+//! sampler index at the last sampler.
 
 use super::attempt::{Attempt, Form};
 use super::descriptor::{OUTSIDE_HEAPS, Pick, SAMPLER_SHIFT, VIEW_SHIFT};
@@ -108,11 +110,12 @@ impl Attempt<'_> {
         let (place, kind) = self.heap_parameter(&address)?;
         let sampler = pick == Pick::Sampler;
         let byte = address.offset.wrapping_add(4 * first);
+        let listed = self.listed_entry((kind, place), address, first, sampler);
         let [index, clamped] = match address.computed {
-            None => self.early_slot(place, kind, byte, sampler)?,
+            None => self.early_slot((place, kind), byte, sampler, listed)?,
             Some(computed) => self.slot_chain(place, kind, (byte, Some(computed)), sampler)?,
         };
-        if pick == Pick::Reported {
+        if pick == Pick::Reported && listed.is_none() {
             self.report_slot(place, kind, index)?;
         }
         Ok(HeapSlot {
@@ -124,23 +127,27 @@ impl Attempt<'_> {
 
     /// The index and clamped index of the slot at byte `byte` of what the
     /// root parameter at `place`, of `kind`, points at, of a sampler where
-    /// `sampler`, made once in the entry block.
+    /// `sampler`, made once in the entry block: the slot the tables' lists
+    /// give the entry `listed` where it is read through its table's list.
     ///
     /// # Errors
     ///
     /// Returns why the table's start is missing.
     fn early_slot(
         &mut self,
-        place: usize,
-        kind: RootKind,
+        (place, kind): (usize, RootKind),
         byte: u32,
         sampler: bool,
+        listed: Option<(u8, u32)>,
     ) -> Result<[dxil::Value; 2], &'static str> {
         if let Some(&made) = self.early.slots.get(&(place, byte, sampler)) {
             return Ok(made);
         }
         let current = std::mem::replace(&mut self.current, self.out.entry);
-        let made = self.slot_chain(place, kind, (byte, None), sampler);
+        let made = match listed {
+            Some(entry) => Ok(self.listed_slot(entry)),
+            None => self.slot_chain(place, kind, (byte, None), sampler),
+        };
         self.current = current;
         let made = made?;
         self.early.slots.insert((place, byte, sampler), made);
@@ -182,6 +189,19 @@ impl Attempt<'_> {
             None => index,
         };
         Ok([index, clamped])
+    }
+
+    /// The heap slot the tables' lists give the table entry `entry`, its
+    /// table slot and byte, and that slot clamped at the null slot, in the
+    /// current block: the host made every word, so no title slot is tested.
+    fn listed_slot(&mut self, entry: (u8, u32)) -> [dxil::Value; 2] {
+        let word = self.list_word(entry);
+        let null_slot = self.host.null_slot;
+        if null_slot == 0 {
+            return [word, word];
+        }
+        let null = self.int(null_slot);
+        [word, self.least(word, null)]
     }
 
     /// The slot the view indices of the root parameter at `place`, of

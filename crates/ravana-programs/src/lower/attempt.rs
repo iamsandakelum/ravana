@@ -27,7 +27,7 @@ use crate::dxil::container::Kind;
 use crate::dxil::op::Operation;
 use crate::dxil::signature::{Element, Interpolation as Mode};
 use crate::dxil::{self, Binary, Block, Predicate};
-use crate::emit::binding::{FIRST_STRUCTURE, StructureView, UserWord};
+use crate::emit::binding::{FIRST_STRUCTURE, StructureView, UserWord, WordKind};
 use crate::emit::console_signature::ConsoleElement;
 use crate::emit::early_depth::EarlyDepth;
 use crate::emit::program::{Program as Builder, Shape};
@@ -478,7 +478,11 @@ impl<'a> Attempt<'a> {
     }
 
     /// Lowers the program and finishes it, with the blocks where code
-    /// needed every lane of a console wave and did not have them.
+    /// needed every lane of a console wave and did not have them. Where the
+    /// host reads tables through lists, a table's user word whose read no
+    /// value uses, as a pointer moved before loads read through lists, is
+    /// left out, so the host makes no table the program never reads the
+    /// plain way.
     ///
     /// # Errors
     ///
@@ -519,6 +523,11 @@ impl<'a> Attempt<'a> {
                 dword,
             })
             .collect();
+        if self.host.table_lists {
+            let live = self.out.live_user_words();
+            self.user_data
+                .retain(|index, word| word.kind != WordKind::Table || live.contains(index));
+        }
         let output = LowerOutput {
             user_data: self.user_data.into_values().collect(),
             samplers: self.sampler_slots.iter().map(|&(words, _)| words).collect(),

@@ -12,7 +12,7 @@ use super::reads::{self, IndexSource, PickedIndex, PickedRead, TableRead, ViewNe
 use super::slots::HeapSlot;
 use crate::dxil::op::{Operation, properties};
 use crate::dxil::{self, Binary, Cast, Predicate};
-use crate::emit::binding::{HostWord, REPORT_BYTES, REPORTS, report_slot};
+use crate::emit::binding::{HostWord, LISTS_SLOT, REPORT_BYTES, REPORTS, report_slot};
 use crate::emit::program::HeapAccess;
 use crate::front::ir::{Def, Op, Site, Value};
 use crate::isa::effects::Register;
@@ -778,14 +778,15 @@ impl<'a> Attempt<'a> {
     /// The heap slot of the descriptor the scalar load at `load` reads
     /// from its dword `first`: made once and clamped as
     /// [`Attempt::slot_once`] makes it where handles are made once, else
-    /// in the current block from the byte its table starts at in the heap,
-    /// 0 for a heap, with the load's address and the dwords before the
-    /// descriptor, in console descriptors of 32 bytes a view and 16 a
-    /// sampler, as `pick` says. There a view index of a title slot past
-    /// those the host shows, as [`Attempt::past_title`] finds, is the null
-    /// slot's, a view picked for its handle reporting its reads there where
-    /// the host takes reports, and the index is left for the handle to
-    /// clamp.
+    /// in the current block: read through the table's list where tables
+    /// are read so ([`Attempt::listed_index`]), else from the byte its
+    /// table starts at in the heap, 0 for a heap, with the load's address
+    /// and the dwords before the descriptor, in console descriptors of 32
+    /// bytes a view and 16 a sampler, as `pick` says. There a view index of
+    /// a title slot past those the host shows, as [`Attempt::past_title`]
+    /// finds, is the null slot's, a view picked for its handle reporting its
+    /// reads there where the host takes reports, and the index is left for
+    /// the handle to clamp.
     ///
     /// # Errors
     ///
@@ -803,6 +804,13 @@ impl<'a> Attempt<'a> {
         let sampler = pick == Pick::Sampler;
         let address = *self.trace.accesses.get(&load).ok_or(OUTSIDE_HEAPS)?;
         let (place, kind) = self.heap_parameter(&address)?;
+        if let Some(listed) = self.listed_index((kind, place), address, first, sampler) {
+            return Ok(HeapSlot {
+                index: listed,
+                early: None,
+                bounded: false,
+            });
+        }
         let start = self.table_start(place)?;
         let skip = self.int(address.offset.wrapping_add(4 * first));
         let mut byte = self.binary(Binary::Add, start, skip);
@@ -833,6 +841,81 @@ impl<'a> Attempt<'a> {
         }
         let null = self.int(self.host.null_slot);
         Ok(slot(self.select(past, null, index)))
+    }
+
+    /// The heap index of the view a load at `address` reads from its dword
+    /// `first` of the table at `place` in the layout, a parameter of `kind`,
+    /// where tables are read through lists, as [`Attempt::listed_entry`]
+    /// finds: the word [`Attempt::list_word`] reads, a word at or past the
+    /// null slot the null slot's, so no read reaches past the host's heap.
+    /// The host made every word, so no title slot is tested.
+    fn listed_index(
+        &mut self,
+        (kind, place): (RootKind, usize),
+        address: Address,
+        first: u32,
+        sampler: bool,
+    ) -> Option<dxil::Value> {
+        let entry = self.listed_entry((kind, place), address, first, sampler)?;
+        let word = self.list_word(entry);
+        let null_slot = self.host.null_slot;
+        if null_slot == 0 {
+            return Some(word);
+        }
+        let null = self.int(null_slot);
+        let inside = self.compare(Predicate::ULt, word, null);
+        Some(self.select(inside, word, null))
+    }
+
+    /// The table slot and byte of the view a load at `address` reads from
+    /// its dword `first` of the table at `place` in the layout, a parameter
+    /// of `kind`, where tables are read through lists: a view table read at
+    /// a place the program names outright, no further than the last
+    /// descriptor its bindings declare in the table, as the host's list of
+    /// a table holds those; none for a sampler, a heap, a place the program
+    /// computes or one past the declared descriptors, or with lists off.
+    pub(super) fn listed_entry(
+        &self,
+        (kind, place): (RootKind, usize),
+        address: Address,
+        first: u32,
+        sampler: bool,
+    ) -> Option<(u8, u32)> {
+        if !self.host.table_lists
+            || sampler
+            || kind != RootKind::Table
+            || address.computed.is_some()
+        {
+            return None;
+        }
+        let slot = self.native.layout.get(place)?.slot;
+        let byte = address.offset.wrapping_add(4 * first);
+        let declared = self
+            .native
+            .bindings
+            .iter()
+            .filter(|binding| binding.root == RootKind::Table && binding.slot == slot)
+            .map(|binding| binding.table_offset.saturating_mul(4) >> VIEW_SHIFT)
+            .max()?;
+        (byte >> VIEW_SHIFT <= declared).then_some((slot, byte))
+    }
+
+    /// The heap slot the tables' lists give the entry at byte `byte` of the
+    /// table of root parameter slot `slot`, in the current block: the word
+    /// of the lists the host binds at root SRV [`LISTS_SLOT`] at the
+    /// table's place, as its [`HostWord::TableList`] word gives it in steps
+    /// of 32, plus the descriptor's.
+    pub(super) fn list_word(&mut self, (slot, byte): (u8, u32)) -> dxil::Value {
+        let start = self.host_word(HostWord::TableList, u32::from(slot), 0);
+        let skip = self.int(byte);
+        let byte = self.binary(Binary::Add, start, skip);
+        let shift = self.int(VIEW_SHIFT);
+        let place = self.binary(Binary::LShr, byte, shift);
+        let four = self.int(4);
+        let byte = self.binary(Binary::Mul, place, four);
+        let lists = self.out.root_srv(LISTS_SLOT);
+        let undefined = self.out.module.undef(self.out.types.int);
+        self.load_raw(lists, [byte, undefined], 1)[0]
     }
 
     /// Whether the view heap index `index`, of a parameter of `kind` whose

@@ -21,6 +21,7 @@ pub mod round;
 pub mod sampler;
 pub mod scratch;
 pub mod signature;
+pub mod staged;
 pub mod standin;
 pub mod table;
 pub mod view;
