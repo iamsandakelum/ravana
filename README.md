@@ -57,10 +57,7 @@ game's own code on your PC.
 > RTX cards, sound, and a controller or the keyboard and mouse. On the reference
 > laptop (RTX 5070 Laptop GPU) it runs at about 12 to 17 frames per second;
 > reaching 30 without frame generation is the main work now. Faults still being
-> fixed: dark patches in shade with ray tracing off, smoke that flickers, wet
-> roads' reflections in rain, the sky going dark while driving fast, and the
-> card stopping with ray tracing on the RT cores (see
-> [Troubleshooting](#troubleshooting)). The badges above show what works today.
+> fixed. The badges above show what works today.
 
 > [!WARNING]
 > **Graphics card with 8 GB of memory or less? Use the Series S profile.** Pick
