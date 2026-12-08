@@ -30,8 +30,12 @@ static QUEUE_MARKS: Flag = Flag::new("RAVANA_QUEUE_MARKS", Rule::OnUnlessZero);
 
 /// Whether a table's read of a queued slot marks it taken in the shadow,
 /// with no lock, for the texture pass to take out at its next look:
-/// `RAVANA_TABLED_MARKS`, only with 1.
-static TABLED_MARKS: Flag = Flag::new("RAVANA_TABLED_MARKS", Rule::OnlyIfOne);
+/// `RAVANA_TABLED_MARKS`, on unless 0.
+#[cfg_attr(
+    test,
+    expect(dead_code, reason = "tests mark slots only as each test says")
+)]
+static TABLED_MARKS: Flag = Flag::new("RAVANA_TABLED_MARKS", Rule::OnUnlessZero);
 
 /// Whether one slot marked taken in 16 is found again the locked way and
 /// compared: `RAVANA_TABLED_MARKS_CHECK`, only with 1.
@@ -57,14 +61,17 @@ pub fn marks_checked() -> bool {
 }
 
 /// Whether table reads mark the slots they take out rather than take
-/// them out under the backlog's lock: `RAVANA_TABLED_MARKS=1`, or the
-/// tests' say.
+/// them out under the backlog's lock: `RAVANA_TABLED_MARKS`, on unless 0;
+/// in tests only as the test on the thread says.
 pub fn marks_on() -> bool {
     #[cfg(test)]
-    if MARKS_TESTED.get() {
-        return true;
+    {
+        MARKS_TESTED.get()
     }
-    TABLED_MARKS.on()
+    #[cfg(not(test))]
+    {
+        TABLED_MARKS.on()
+    }
 }
 
 /// The flag of an entry fingerprinted.

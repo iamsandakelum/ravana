@@ -288,12 +288,12 @@ fn laddered(
     laddered_as(native, ladder, [0; 16])
 }
 
-/// The short key of the light clusters, a program the default order widens
-/// first.
-const CLUSTERS: u64 = 0xD3E5_B737_EA7C_C150;
+/// The short key of the sky probe fallback, a program the default order
+/// widens first.
+const SKY_PROBE: u64 = 0xB795_3A05_B189_DFC1;
 
-/// The short key of a tiled shadow renderer, a program the switch's lane
-/// pairs run two console lanes a host thread.
+/// The short key of a tiled shadow renderer, a program lane pairs run two
+/// console lanes a host thread.
 const PAIRED: u64 = 0xF133_E35E_FED2_A48A;
 
 /// The short key of a tree cull, a program whose stripped forms the
@@ -1065,7 +1065,7 @@ fn widens_programs_whose_console_wave_is_their_unit_of_work_first() {
         wide: WaveWide::Scenes,
         ..LadderSwitches::default()
     };
-    let (ruled, by_key) = laddered_keyed(&native, LadderSwitches::default(), CLUSTERS);
+    let (ruled, by_key) = laddered_keyed(&native, LadderSwitches::default(), SKY_PROBE);
     assert_eq!(by_key, Rung::Widened);
     let (made, rung) = laddered_as(&native, scenes, WHOLE_WAVE[0]);
     assert_eq!(rung, Rung::Widened);
@@ -1094,29 +1094,26 @@ fn widens_programs_whose_console_wave_is_their_unit_of_work_first() {
     assert_ne!(unwidened, Rung::Widened);
 }
 
-/// With the switch's lane pairs, a program ruled to run two console lanes
-/// a host thread, a wave OR inside a branch the lanes below `s0` take, does
-/// so before any other form, needing waves of 32, in a group of one
-/// console wave and of two: each thread stores the OR of its console
+/// Unless lane pairs are switched off, a program ruled to run two console
+/// lanes a host thread, a wave OR inside a branch the lanes below `s0`
+/// take, does so before any other form, needing waves of 32, in a group of
+/// one console wave and of two: each thread stores the OR of its console
 /// wave's bits below `s0` where its console lane is below `s0`, else 0,
-/// for `s0` 0, 1, 10, 33, 40 and 64. Without the switch it is widened
-/// first.
+/// for `s0` 0, 1, 10, 33, 40 and 64. With them off it is widened first.
 #[test]
 fn runs_ruled_programs_two_console_lanes_a_host_thread() {
-    let ladder = LadderSwitches {
-        forms: WaveForms {
-            pairs: true,
-            ..WaveForms::default()
-        },
-        ..LadderSwitches::default()
-    };
+    let ladder = LadderSwitches::default();
     let native = program(&words(&ored_below(true)), WAVE, 0);
     let (made, rung) = laddered_keyed(&native, ladder, PAIRED);
     assert_eq!(rung, Rung::LanePairs);
     let made = made.unwrap();
     assert_eq!(made.finished.wave_size, Some(32));
     ors_below(&made);
-    let (_, unswitched) = laddered_keyed(&native, LadderSwitches::default(), PAIRED);
+    let unpaired = LadderSwitches {
+        lane_pairs: false,
+        ..ladder
+    };
+    let (_, unswitched) = laddered_keyed(&native, unpaired, PAIRED);
     assert_eq!(unswitched, Rung::Widened);
     let group = program(&words(&ored_below(true)), THREADS, 0);
     let (made, rung) = laddered_keyed(&group, ladder, PAIRED);

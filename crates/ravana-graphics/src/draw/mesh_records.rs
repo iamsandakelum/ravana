@@ -1,4 +1,4 @@
-//! Mesh records made whole, with `RAVANA_MESH_RECORDS=1`. A console mesh
+//! Mesh records made whole, unless `RAVANA_MESH_RECORDS=0`. A console mesh
 //! record names only its X, its Y and Z often 0, which the card would run
 //! as no groups, so the clamp writes every mesh record as X by one by one
 //! before it runs. With the switch, the translation of the tessellation
@@ -6,11 +6,12 @@
 //! stores run as made: each time a call binds that pass, the title memory
 //! its table's record view covers is noted, and an execution of one mesh
 //! record with no count lying there runs from the record where it lies.
-//! The records of any other writer are clamped as before. Each view a call
-//! binds through a table that covers such records, by any program but the
-//! pass, is counted, the first few and each count that doubles told by the
-//! program's short hash, so a run shows whether anything reads what the
-//! records' Y, Z and fourth word now hold.
+//! The records of any other writer are clamped as before. With
+//! `RAVANA_MESH_RECORDS_CENSUS=1`, each view a call binds through a table
+//! that covers such records, by any program but the pass, is counted, the
+//! first few and each count that doubles told by the program's short hash,
+//! so a run shows whether anything reads what the records' Y, Z and fourth
+//! word now hold.
 
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, PoisonError};
@@ -24,8 +25,13 @@ use crate::descriptor::write::view_at;
 use crate::resource::objects::buffer_memory_at;
 
 /// Whether the tessellation pass's mesh records are made whole and run as
-/// made: `RAVANA_MESH_RECORDS`, only at 1.
-static RECORDS: Flag = Flag::new("RAVANA_MESH_RECORDS", Rule::OnlyIfOne);
+/// made: `RAVANA_MESH_RECORDS`, on unless 0.
+static RECORDS: Flag = Flag::new("RAVANA_MESH_RECORDS", Rule::OnUnlessZero);
+
+/// Whether the views other programs bind over the records are counted:
+/// `RAVANA_MESH_RECORDS_CENSUS`, only at 1, as it decodes every entry of
+/// every table a call binds.
+static CENSUS: Flag = Flag::new("RAVANA_MESH_RECORDS_CENSUS", Rule::OnlyIfOne);
 
 /// The tessellation pass's short hash.
 const WRITER: &str = "792af18f4ca4c474";
@@ -70,8 +76,9 @@ pub fn on() -> bool {
 /// Notes what a call binding `program` reads through the table at title
 /// handle `table`, its entries as `slot` plans them: where it is the pass
 /// and the table holds its record view, the span that view covers; and,
-/// for any other program once a span is noted, each entry's view covering
-/// one, counted and told. Nothing with the switch off.
+/// for any other program once a span is noted and with the census on, each
+/// entry's view covering one, counted and told. Nothing with the switch
+/// off.
 pub fn tabled(program: &str, table: u64, slot: &SlotPlan) {
     if !on() {
         return;
@@ -89,7 +96,7 @@ pub fn tabled(program: &str, table: u64, slot: &SlotPlan) {
         }
         return;
     }
-    if NOTED.load(Ordering::Acquire) == 0 {
+    if !CENSUS.on() || NOTED.load(Ordering::Acquire) == 0 {
         return;
     }
     for entry in &slot.entries {

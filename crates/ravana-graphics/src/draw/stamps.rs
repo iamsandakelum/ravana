@@ -10,7 +10,7 @@
 //! tables' slots while it records and a slot written after the frame's
 //! first read is made by the draws that read it, not by the pass 8 frames
 //! later; `RAVANA_TABLED_REREAD=0` takes it out at the first read only.
-//! With `RAVANA_TABLED_MARKS=1` a slot leaves by a mark in the shadow, and
+//! Unless `RAVANA_TABLED_MARKS=0` a slot leaves by a mark in the shadow, and
 //! with `RAVANA_TABLED_MARKS_CHECK=1` one marked in 16 is found again the
 //! locked way, the backlog held and what it holds of the slot compared
 //! with what the shadow says, a difference counted and said; a line a
