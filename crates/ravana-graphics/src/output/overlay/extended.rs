@@ -13,7 +13,11 @@
 //! clamps' buffers kept, the copies against their line and those in the
 //! PC's memory against theirs; then the submission line, a bar of its
 //! thread's time by the kind of job against the frame, and how much the
-//! questions asked ahead covered; the host's two queues, a bar of their
+//! questions asked ahead covered; the work off the line, the write watch's
+//! kernel calls outside the submissions' queries with the caller that
+//! took most, the heap buffer passes, the read-back objects' landings and
+//! the relay's, with the line's waits while the flights held as many lists
+//! as it lets fly; the host's two queues, a bar of their
 //! runs and the waits for each other; what goes up to the card and comes
 //! back, with the sends ahead of the lists and the game's reading from
 //! disk; what held a frame, the workers a hold added and the slots kept on
@@ -21,9 +25,9 @@
 //! scratch slots refused; and, while the title's ray-tracing structures are
 //! built on the host, their work in the air and what the card's clock
 //! taught. Each group ranked by how readily it goes when the panel must be
-//! shorter: the ray tracing first, then the traffic, the draws, the two
-//! queues, what held a frame, the line and the memory; the frame's split
-//! never. All from the meter's once-a-second line and the lines that speak
+//! shorter: the ray tracing first, then the work off the line, the
+//! traffic, the draws, the two queues, what held a frame, the line and the
+//! memory; the frame's split never. All from the meter's once-a-second line and the lines that speak
 //! with it, published by them while a panel of figures shows, and counters
 //! kept already.
 
@@ -57,10 +61,13 @@ pub(super) const HELD_LONG_MS: f64 = 0.5;
 /// is ember.
 const ROOM_LONG_MS: f64 = 1.0;
 
+/// Work off the line longer than this many milliseconds a frame is ember.
+const OFF_LONG_MS: f64 = 2.0;
+
 /// The ranks of the groups, each its own: the memory, the line, what held
-/// a frame, the two queues, the draws, the traffic, and the ray tracing,
-/// which goes first.
-const RANKS: [u8; 7] = [1, 2, 3, 4, 5, 6, 7];
+/// a frame, the two queues, the draws, the traffic, the work off the line,
+/// and the ray tracing, which goes first.
+const RANKS: [u8; 8] = [1, 2, 3, 4, 5, 6, 7, 8];
 
 /// The submission line's thread's time by the kind of job, in its line's
 /// order, then its other work: the name inside the bar and the colour.
@@ -576,6 +583,55 @@ fn draws(panel: &mut Panel, second: &Second, (staged, scratch): (Option<Staged>,
     panel.row("SCRATCH REFUSED", right);
 }
 
+/// Adds the work off the line, as the lines that count it told it, a dash
+/// for each not told: the write watch's kernel calls outside the
+/// submissions' queries, milliseconds a frame with the caller whose calls
+/// took most; the heap buffer passes' milliseconds a frame with the slots
+/// they looked at; the read-back objects' landings a frame and their
+/// milliseconds; the relay's milliseconds a frame landing flights with the
+/// lag to their signals; and the line's milliseconds a frame waiting while
+/// the flights held as many lists as it lets fly. Milliseconds over
+/// [`OFF_LONG_MS`] are ember.
+fn off_line(panel: &mut Panel, told: &Told) {
+    panel.heading("OFF THE LINE");
+    let tone = |ms: f64| if ms > OFF_LONG_MS { EMBER } else { VALUE };
+    let watch = told.watch.map_or_else(dash, |watch| {
+        let mut right = milliseconds(watch.ms, tone(watch.ms));
+        if let Some(top) = watch.top.filter(|_| watch.ms > 0.0) {
+            right.push(span(&format!(" · {top}"), DIM));
+        }
+        right
+    });
+    panel.row("WRITE WATCH", watch);
+    let passes = told.passes.map_or_else(dash, |passes| {
+        let mut right = milliseconds(passes.ms, tone(passes.ms));
+        right.push(span(
+            &format!(" · {} SLOTS", super::status::thousands(count(passes.slots))),
+            DIM,
+        ));
+        right
+    });
+    panel.row("BUFFER PASS", passes);
+    let landings = told.landings.map_or_else(dash, |landings| {
+        value(
+            &format!("{:.1}", landings.count),
+            VALUE,
+            &format!(" A FRAME · {:.1} MS", landings.ms),
+        )
+    });
+    panel.row("READ-BACKS", landings);
+    let relay = told.relay.map_or_else(dash, |relay| {
+        let mut right = milliseconds(relay.landing, tone(relay.landing));
+        right.push(span(&format!(" · LAG {:.1} MS", relay.lag), DIM));
+        right
+    });
+    panel.row("RELAY LANDING", relay);
+    let crowded = told.relay.map_or_else(dash, |relay| {
+        milliseconds(relay.crowded, tone(relay.crowded))
+    });
+    panel.row("CROWDED WAITS", crowded);
+}
+
 /// Adds the title's ray-tracing structures built on the host: the most
 /// structure work found in the air before a submission with the time
 /// waited for room, `pacing`, where told; the card's measured time over the
@@ -636,6 +692,14 @@ pub(super) fn panel(figures: &Figures, beside: &[String]) -> Panel {
         let frame = figures.frame.unwrap_or(second.frame);
         line(&mut panel, &submission, frame, told.asked);
     }
+    if told.watch.is_some()
+        || told.passes.is_some()
+        || told.landings.is_some()
+        || told.relay.is_some()
+    {
+        panel.rank(RANKS[6]);
+        off_line(&mut panel, told);
+    }
     if let Some(two) = told.queues {
         panel.rank(RANKS[3]);
         queues(&mut panel, &two);
@@ -647,7 +711,7 @@ pub(super) fn panel(figures: &Figures, beside: &[String]) -> Panel {
     panel.rank(RANKS[4]);
     draws(&mut panel, &second, (told.staged, told.scratch));
     if let Some(structures) = told.rays {
-        panel.rank(RANKS[6]);
+        panel.rank(RANKS[7]);
         rays(&mut panel, &structures, told.pacing);
     }
     panel.rank(0);
@@ -975,9 +1039,9 @@ mod tests {
     }
 
     /// The groups go in their order when the panel must be shorter: the ray
-    /// tracing first, then the traffic, the draws, the two queues, what held
-    /// a frame, the line and the memory, never the frame's split nor
-    /// Ravana's name.
+    /// tracing first, then the work off the line, the traffic, the draws,
+    /// the two queues, what held a frame, the line and the memory, never the
+    /// frame's split nor Ravana's name.
     #[test]
     fn ranks_its_groups() {
         let panel = panel(&told_figures(), &[]);
@@ -986,6 +1050,7 @@ mod tests {
             [
                 "WHERE MEMORY GOES",
                 "SUBMISSION LINE",
+                "OFF THE LINE",
                 "ASYNC COMPUTE",
                 "TRAFFIC",
                 "HELD",
@@ -993,7 +1058,19 @@ mod tests {
                 "RT STRUCTURES"
             ]
         );
-        assert_eq!(panel.least_useful(), 7);
+        assert_eq!(panel.least_useful(), 8);
+        assert_eq!(
+            titles(&panel.without(8)),
+            [
+                "WHERE MEMORY GOES",
+                "SUBMISSION LINE",
+                "OFF THE LINE",
+                "ASYNC COMPUTE",
+                "TRAFFIC",
+                "HELD",
+                "DRAWS"
+            ]
+        );
         assert_eq!(
             titles(&panel.without(7)),
             [
@@ -1026,6 +1103,42 @@ mod tests {
             Some(Row::Foot { left, .. }) if joined(left) == ravana_core::panel::BRAND
         ));
         assert_eq!(joined(right_of(&shortest, "FRAME TIME")), "40.0 MS");
+    }
+
+    /// The work off the line as its lines told it: the write watch's calls
+    /// with the caller that took most, the buffer passes with their slots,
+    /// the read-back landings a frame with their milliseconds, the relay's
+    /// landing with the lag to its signals, and the waits with the most
+    /// lists in the air, ember past two milliseconds; a dash for each part
+    /// not told, and no group while none is.
+    #[test]
+    fn shows_the_work_off_the_line() {
+        let told = panel(&told_figures(), &[]);
+        assert_eq!(
+            joined(right_of(&told, "WRITE WATCH")),
+            "4.6 MS · DESCRIPTOR ROUNDS"
+        );
+        assert_eq!(
+            joined(right_of(&told, "BUFFER PASS")),
+            "31.5 MS · 45,757 SLOTS"
+        );
+        assert_eq!(
+            joined(right_of(&told, "READ-BACKS")),
+            "20.4 A FRAME · 1.3 MS"
+        );
+        assert_eq!(
+            joined(right_of(&told, "RELAY LANDING")),
+            "2.4 MS · LAG 0.3 MS"
+        );
+        assert_eq!(joined(right_of(&told, "CROWDED WAITS")), "0.0 MS");
+        assert_eq!(right_of(&told, "WRITE WATCH")[0].colour, EMBER);
+        assert_eq!(right_of(&told, "CROWDED WAITS")[0].colour, VALUE);
+        let mut one = figures();
+        one.told.passes = scenes::told().passes;
+        let one = panel(&one, &[]);
+        assert_eq!(joined(right_of(&one, "WRITE WATCH")), "-");
+        assert_eq!(joined(right_of(&one, "RELAY LANDING")), "-");
+        assert!(!titles(&panel(&figures(), &[])).contains(&String::from("OFF THE LINE")));
     }
 
     /// What the lines beside the meter's told: a bar of the line thread's

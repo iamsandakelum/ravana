@@ -103,6 +103,15 @@ impl Phases {
     }
 }
 
+/// What the passes took since the line last spoke or a bench last asked,
+/// by the places of [`Counts`], taken.
+#[cfg(test)]
+pub(crate) fn taken() -> [u64; 7] {
+    COUNTS
+        .each_ref()
+        .map(|count| count.swap(0, Ordering::Relaxed))
+}
+
 /// The nanoseconds of `span`.
 fn nanos(span: std::time::Duration) -> u64 {
     u64::try_from(span.as_nanos()).unwrap_or(u64::MAX)
@@ -111,7 +120,8 @@ fn nanos(span: std::time::Duration) -> u64 {
 /// The line each meter second while passes look, a frame of `frames`:
 /// the passes that looked, the slots they looked at a frame, and the
 /// milliseconds a frame choosing them, looking, noting what they found,
-/// joining it by copy, and of the passes whole.
+/// joining it by copy, and of the passes whole; the whole and the slots
+/// handed to Ravana's panels too while one shows.
 #[expect(
     clippy::cast_precision_loss,
     reason = "a second's counts and nanoseconds are far below 2^52"
@@ -121,6 +131,7 @@ fn speak(frames: u64, _long: bool) {
     let [passes, slots, choosing, looking, noting, joining, whole] = COUNTS
         .each_ref()
         .map(|count| count.swap(0, Ordering::Relaxed));
+    crate::output::overlay::passes_second(whole as f64 / 1e6 / frames, slots as f64 / frames);
     if passes == 0 {
         return;
     }

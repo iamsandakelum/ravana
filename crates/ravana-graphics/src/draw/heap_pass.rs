@@ -84,6 +84,38 @@ static BAKING: AtomicBool = AtomicBool::new(false);
 /// passes; forgetting a slot that is not there does nothing.
 static SPANS_QUICK: Flag = Flag::new("RAVANA_SPANS_QUICK", Rule::OnUnlessZero);
 
+/// Whether a buffer pass in the call spreads its looks of 1,024 slots or
+/// more over the helpers free to help, as a pass run as a job does:
+/// `RAVANA_PASS_LOOKS_WIDE`, only with 1.
+#[cfg_attr(
+    test,
+    expect(
+        dead_code,
+        reason = "tests spread a pass's looks only as each test says"
+    )
+)]
+static LOOKS_WIDE: Flag = Flag::new("RAVANA_PASS_LOOKS_WIDE", Rule::OnlyIfOne);
+
+#[cfg(test)]
+thread_local! {
+    /// What the tests take [`looks_wide`] to say on their thread.
+    pub(crate) static LOOKS_WIDE_TESTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether a buffer pass in the call spreads its looks,
+/// `RAVANA_PASS_LOOKS_WIDE` only with 1; in tests only as the test on the
+/// thread says.
+fn looks_wide() -> bool {
+    #[cfg(test)]
+    {
+        LOOKS_WIDE_TESTED.get()
+    }
+    #[cfg(not(test))]
+    {
+        LOOKS_WIDE.on()
+    }
+}
+
 /// Spreads the buffer pass's looks over passes: `RAVANA_HEAP_SPREAD`, on
 /// unless 0.
 static HEAP_SPREAD: Flag = Flag::new("RAVANA_HEAP_SPREAD", Rule::OnUnlessZero);
@@ -1125,7 +1157,9 @@ pub fn slot_made_with(
 /// Unless `RAVANA_BUFFER_PASS_JOB=0`, the slots are looked at by a job on
 /// a helper, the list going on, and the ranges are asked of it as its
 /// submission is prepared, at the place among its steps where the pass
-/// began, as `job` says. Whether it ran, or began, the first time this
+/// began, as `job` says; in the call, with `RAVANA_PASS_LOOKS_WIDE=1`,
+/// looks of 1,024 slots or more are spread over the helpers free to help,
+/// the heap held meanwhile. Whether it ran, or began, the first time this
 /// frame for the heap.
 pub fn buffer_pass(host: &Host, list: &mut HostList, heap: &DescriptorHeap) -> bool {
     let Some(state) = state_of(heap) else {
@@ -1141,7 +1175,12 @@ pub fn buffer_pass(host: &Host, list: &mut HostList, heap: &DescriptorHeap) -> b
         list.pass_coming(coming);
         return true;
     }
-    let asked = find_spans(host, (state, heap), turn, switches, None);
+    let held = looks_wide().then(|| job::Held::of(heap));
+    let spread = held
+        .as_ref()
+        .and_then(|held| crate::host::made().map(|made| (made, held.0)));
+    let asked = find_spans(host, (state, heap), turn, switches, spread);
+    drop(held);
     for (copy, from, to) in &asked.spans {
         if to > from {
             list.refresh(copy, *from, to - from);
@@ -1893,6 +1932,8 @@ pub use job::Coming;
 pub(crate) use job::TESTED as JOB_TESTED;
 #[cfg(test)]
 pub(crate) use keep::{TESTED as KEEP_TESTED, counted as kept_counted};
+#[cfg(test)]
+pub(crate) use phases::taken as phases_taken;
 
 #[cfg(test)]
 mod tests;

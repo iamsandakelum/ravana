@@ -213,6 +213,7 @@ fn tell_questions(frames: u64) {
     let waits = ravana_watch::log_waits();
     let log_waits = waits.saturating_sub(LOG_WAITS.swap(waits, Ordering::Relaxed));
     tell_ahead(frames);
+    tell_by_caller(frames);
     if tally.iter().all(|&count| count == 0) {
         return;
     }
@@ -251,7 +252,6 @@ fn tell_questions(frames: u64) {
             .join(", "),
         "the write log's questions per frame: the submitting thread's queries, then every other kernel call, then the ranges asked one by one"
     );
-    tell_by_caller(frames);
 }
 
 /// The most callers [`tell_by_caller`] names.
@@ -260,13 +260,31 @@ const CALLERS_TOLD: usize = 8;
 /// Tells, for a meter second of `frames` frames, the kernel calls outside
 /// submission queries a frame by who made them, the caller and the kind
 /// of thread, most milliseconds first: the calls, their milliseconds and
-/// the longest call's.
+/// the longest call's; their milliseconds a frame in all and the caller
+/// whose calls took most, over every thread, handed to Ravana's panels
+/// too while one shows.
 #[expect(
     clippy::cast_precision_loss,
     reason = "a second's calls and nanoseconds are far below 2^52"
 )]
 fn tell_by_caller(frames: u64) {
     let by = ravana_watch::ask::take_by_caller();
+    let mut callers: Vec<(&'static str, u64)> = Vec::new();
+    for entry in &by {
+        match callers
+            .iter_mut()
+            .find(|(caller, _)| *caller == entry.caller)
+        {
+            Some((_, nanos)) => *nanos = nanos.saturating_add(entry.nanos),
+            None => callers.push((entry.caller, entry.nanos)),
+        }
+    }
+    let all: u64 = callers.iter().map(|&(_, nanos)| nanos).sum();
+    let top = callers
+        .iter()
+        .max_by_key(|&&(_, nanos)| nanos)
+        .map_or("", |&(caller, _)| caller);
+    crate::output::overlay::watch_second(per_frame(all, frames) / 1e6, top);
     if by.is_empty() {
         return;
     }
