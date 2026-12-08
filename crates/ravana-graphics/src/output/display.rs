@@ -24,7 +24,7 @@ pub fn identity_of(target: &ravana_sys::display::Target) -> ravana_core::monitor
         &said.product,
         said.serial,
         said.number,
-        said.port,
+        said.connector,
         said.built_in,
     )
 }
