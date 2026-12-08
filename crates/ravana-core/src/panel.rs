@@ -1244,16 +1244,16 @@ mod tests {
         assert_eq!(fit_parts(&parts, 40)[1], (Tone::Quiet, String::from(" · ")));
         let glued = glued_parts(&[
             (Tone::Plain, String::from("8 GB")),
-            (Tone::Plain, String::from("driver 591.44")),
+            (Tone::Plain, String::from("driver 621.47")),
         ]);
         let drawn: Vec<String> = wrap_pieces(&glued, 14, 14)
             .iter()
             .map(|line| fit(line, 14, &PLAIN))
             .collect();
-        assert_eq!(drawn, ["8 GB ·        ", "driver 591.44 "]);
+        assert_eq!(drawn, ["8 GB ·        ", "driver 621.47 "]);
         assert_eq!(
             fit(&glued, 30, &COLOURED),
-            format!("8 GB\x1b[90m · \x1b[0mdriver 591.44{}", " ".repeat(10))
+            format!("8 GB\x1b[90m · \x1b[0mdriver 621.47{}", " ".repeat(10))
         );
     }
 

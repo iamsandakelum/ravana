@@ -521,6 +521,10 @@ pub struct HostList {
     /// What its work did to the book of ray-tracing structures, seen by
     /// other lists once it is sent.
     structures: crate::structures::book::Pending,
+    /// The card's nanoseconds its ray-tracing structure work is estimated
+    /// to take, and whether one item of it is estimated past what goes to
+    /// the card only alone (`structures::budget`).
+    structure_work: (u64, bool),
 }
 
 /// A layout the title's barriers in a list leave subresources of a laid
@@ -805,6 +809,7 @@ impl HostList {
             pass_left: false,
             handed: Vec::new(),
             structures: crate::structures::book::Pending::default(),
+            structure_work: (0, false),
         })
     }
 
@@ -2249,6 +2254,7 @@ impl HostList {
         self.pass_left = false;
         self.handed.clear();
         self.structures = crate::structures::book::Pending::default();
+        self.structure_work = (0, false);
         self.give_back_pooled();
         self.give_back_slots();
         self.shown.clear();
@@ -2380,6 +2386,29 @@ impl HostList {
     /// or to send.
     pub(crate) const fn structures_mut(&mut self) -> &mut crate::structures::book::Pending {
         &mut self.structures
+    }
+
+    /// The card's nanoseconds its ray-tracing structure work is estimated
+    /// to take, and whether one item of it is estimated past what goes to
+    /// the card only alone.
+    pub const fn structure_work(&self) -> (u64, bool) {
+        self.structure_work
+    }
+
+    /// Counts `nanos` more of estimated structure work in it, `alone` when
+    /// that work holds an item that goes to the card only alone.
+    pub(crate) const fn add_structure_work(&mut self, nanos: u64, alone: bool) {
+        self.structure_work = (
+            self.structure_work.0.saturating_add(nanos),
+            self.structure_work.1 || alone,
+        );
+    }
+
+    /// Gives it `nanos` of estimated structure work, `alone` or not, as if
+    /// recorded, for the tests.
+    #[cfg(test)]
+    pub(crate) const fn set_structure_work(&mut self, nanos: u64, alone: bool) {
+        self.structure_work = (nanos, alone);
     }
 
     /// The list's newest interface, when the driver has it, the use

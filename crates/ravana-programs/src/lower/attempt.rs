@@ -284,6 +284,9 @@ pub(super) struct Attempt<'a> {
     pub(super) read_later: OnceCell<Vec<Vec<Value>>>,
     /// The values of the joins something reads, made once asked for.
     pub(super) joins_read: OnceCell<FastSet<Value>>,
+    /// The values some use can show the sign of zero of, made once asked
+    /// for.
+    pub(super) zero_signs: OnceCell<FastSet<Value>>,
     /// Whether every thread of the group runs each block alike, made once
     /// asked for; none where a block leaves by an address in registers.
     pub(super) group_alike: OnceCell<Option<Vec<bool>>>,
@@ -438,6 +441,7 @@ impl<'a> Attempt<'a> {
             regions: OnceCell::new(),
             read_later: OnceCell::new(),
             joins_read: OnceCell::new(),
+            zero_signs: OnceCell::new(),
             group_alike: OnceCell::new(),
             section_reads: FastMap::default(),
             minima: FastMap::default(),
@@ -930,7 +934,12 @@ impl Laid {
         let console_lanes = native.stage == Stage::Cs && (held || reads_console(prepared, &alike));
         let lone = console_lanes && !held && ir.wave64 && !reads_wide_lanes(prepared);
         if native.lds_bytes >= 4 {
-            out.reserve_shared(native.lds_bytes / 4);
+            let own = input
+                .modes
+                .own_barriers
+                .filter(|_| input.modes.local)
+                .unwrap_or(u32::MAX);
+            out.reserve_shared((native.lds_bytes / 4).min(own));
         }
         let unlabelled = group.filter(|_| !console_lanes || lone);
         let mut exchanges = reserve_exchanges(out, (ir, lanes, defs), unlabelled);
@@ -1124,6 +1133,7 @@ fn waves(
             shares,
             unordered: &order.unordered,
             pairs: input.modes.pairs,
+            own_barriers: input.modes.local && input.modes.own_barriers.is_some(),
             last_resort: input.modes.last_resort,
             bounded: input.modes.bounded,
         };

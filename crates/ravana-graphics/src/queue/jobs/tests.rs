@@ -14,6 +14,7 @@ use crate::host::Host;
 use crate::list::flights;
 use crate::list::handoff::{Run, Side};
 use crate::list::host::HostList;
+use crate::output::card_times::{Program, TESTED};
 
 /// A submission of `count` empty lists on `host`.
 fn empty_run(host: &Host, count: usize) -> Run {
@@ -30,6 +31,21 @@ fn empty_run(host: &Host, count: usize) -> Run {
     Run {
         sides,
         order: (0..count).collect(),
+    }
+}
+
+/// A submission of one list on `host` that stamped the card's clock for a
+/// pass of Ravana's own, the card's time stamped for this thread.
+fn stamped_run(host: &Host) -> Run {
+    let mut list = HostList::fresh(host).unwrap();
+    list.time_work(host, Program::Own("joined"));
+    assert!(list.close().is_ok());
+    Run {
+        sides: vec![Side {
+            host: list,
+            uploads: Vec::new(),
+        }],
+        order: vec![0],
     }
 }
 
@@ -162,6 +178,43 @@ fn other_queues_join_only_their_submissions() {
         "another queue's submission was taken with joins across queues off"
     );
     assert!(!joins_off);
+}
+
+/// On the card with flights on and the card's time stamped for this thread:
+/// a submission's lists carry its own queue from the moment it is a job,
+/// and with joins across queues on, another queue's submission taken along
+/// keeps that queue's, so the card's time by queue tells each queue's lists
+/// apart.
+#[test]
+fn joined_queues_keep_their_own_for_card_times() {
+    let _turn = crate::tests::host::CARD
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    ravana_sys::probe::install();
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    flights::force(true);
+    TESTED.set(true);
+    ACROSS_TESTED.set(true);
+    let mut job = LineJob::new(1, Work::Run(stamped_run(host)));
+    let taken = job
+        .take_along(LineJob::new(2, Work::Run(stamped_run(host))))
+        .ok();
+    let queues: Vec<usize> = match &job.work {
+        Work::Joined { run, .. } => run
+            .sides
+            .iter()
+            .map(|side| side.host.sent_queue())
+            .collect(),
+        _ => Vec::new(),
+    };
+    ACROSS_TESTED.set(false);
+    TESTED.set(false);
+    drop(job);
+    flights::force(false);
+    assert_eq!(taken, Some(true));
+    assert_eq!(queues, [1, 2]);
 }
 
 /// On the card with flights on and questions asked ahead for this thread:

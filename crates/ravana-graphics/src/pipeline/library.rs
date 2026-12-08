@@ -4,23 +4,30 @@
 //! in the cache's `pipelines` folder: the newest is loaded through a
 //! read-only mapping the library holds for its life, and a save writes the
 //! next number, so a file a run maps is never replaced under it; older
-//! files go at the next start, and a folder kept for another translator
-//! fingerprint is cleared. A pipeline is named by a hash of its kind, root
-//! signature, programs and state. Loads of one name never overlap, as the
-//! library does not order them itself; stores share a lock a save takes
-//! alone, so the size a save asks for is the size it writes. A save writes
-//! only when pipelines were added: when the build queue drains, at most
-//! every 20 s, or every 10 minutes while the PC is short of memory, as the
-//! serialized library passes through it; from a worker while pipelines are
-//! still queued, at most every 3 minutes (`RAVANA_LIBRARY_SAVE_BUSY_S`), as
-//! a save holds every store up while it writes, and a burst of new
-//! pipelines is when stores come thickest; and at the run's end whatever
-//! the time. A library past 256 MiB, as one `ravana warm` filled is, is
-//! saved only at the run's end, as each save serializes and writes it
-//! whole. A thread making a pipeline whose root signature holds static
-//! samplers the list does not place alike in every process does not use
-//! the library, as the card's table of static samplers follows the order
-//! each process makes them in, and the driver's own cache keeps those.
+//! files go at the next start. A pipeline is named by a hash of its kind,
+//! root signature, programs and state, so the library stays across
+//! translator changes: a pipeline a change gave other programs has another
+//! name and the old entry is never asked for again, costing only disk,
+//! which a warm gives back by making the library again from its books once
+//! it passes a cap, [`compact`]: the kept library then only lends the
+//! pipelines it holds to a new one that keeps what the warm makes. Loads of
+//! one name never overlap, as the library does not order them itself;
+//! stores share a lock a save takes alone, so the size a save asks for is
+//! the size it writes. A save writes only when pipelines were added: when
+//! the build queue drains, at most every 20 s, or every 10 minutes while
+//! the PC is short of memory, as the serialized library passes through it;
+//! from a worker while pipelines are still queued, at most every 3 minutes
+//! (`RAVANA_LIBRARY_SAVE_BUSY_S`), as a save holds every store up while it
+//! writes, and a burst of new pipelines is when stores come thickest; and
+//! at the run's end whatever the time. A library past 256 MiB, as one
+//! `ravana warm` filled is, is saved whole by each save, so it is saved
+//! only when the build queue drains, at most every 3 minutes or as long as
+//! writing it at 16 MiB a second takes, and at the run's end: a run that
+//! crashes keeps what it made up to its last drain. A thread making a
+//! pipeline whose root signature holds static samplers the list does not
+//! place alike in every process does not use the library, as the card's
+//! table of static samplers follows the order each process makes them in,
+//! and the driver's own cache keeps those.
 
 use std::cell::Cell;
 use std::ffi::c_void;
@@ -46,6 +53,9 @@ static SAVE_BUSY_S: Number = Number::new("RAVANA_LIBRARY_SAVE_BUSY_S");
 /// Whether this process leaves the library alone, as a warm child does.
 static OFF: AtomicBool = AtomicBool::new(false);
 
+/// Whether this process makes the library again, [`compact`].
+static COMPACT: AtomicBool = AtomicBool::new(false);
+
 /// The run's library, once opened.
 static SHARED: OnceLock<Option<Library>> = OnceLock::new();
 
@@ -61,8 +71,17 @@ const SAVE_EVERY_SHORT: Duration = Duration::from_secs(600);
 /// by default.
 const SAVE_BUSY: Duration = Duration::from_secs(180);
 
-/// The bytes past which a library is saved only at the run's end.
+/// The bytes past which a library is saved only when the build queue
+/// drains and at the run's end.
 const BIG: u64 = 256 << 20;
+
+/// The shortest time between two saves of a library past [`BIG`] but the
+/// last.
+const BIG_SAVE_EVERY: Duration = Duration::from_secs(180);
+
+/// The bytes a second saves of a library past [`BIG`] write at most on
+/// average, between them.
+const BIG_WRITE_RATE: u64 = 16 << 20;
 
 /// Free physical memory and free commit, in bytes, at or under either of
 /// which the PC turns short of memory.
@@ -74,9 +93,6 @@ const SHORT_UNTIL: (u64, u64) = (5 << 30, 6 << 30);
 
 /// The folder of the library's files, under the cache.
 pub const FOLDER: &str = "pipelines";
-
-/// The file naming the translator fingerprint the library was kept for.
-pub const MARK: &str = "translator.txt";
 
 /// The extension of a numbered file being written.
 const PARTIAL: &str = "partial";
@@ -142,10 +158,22 @@ pub const fn short_of_memory(was_short: bool, free_ram: u64, free_commit: u64) -
     }
 }
 
-/// Whether a save of a library of `bytes` waits for the run's end, unless
-/// it is that save, `now`: one past `BIG` does.
-pub const fn waits_for_the_end(now: bool, bytes: u64) -> bool {
-    !now && bytes > BIG
+/// Whether a library of `bytes` is big: saved whole by each save, so only
+/// when the build queue drains and at the run's end.
+pub const fn big(bytes: u64) -> bool {
+    bytes > BIG
+}
+
+/// The shortest time between two saves but the last of a library of
+/// `bytes`, `interval` for one that is not big: for a big one 3 minutes,
+/// or as long as writing it at 16 MiB a second takes, whichever is longer,
+/// and never less than `interval`.
+pub fn save_interval_for(bytes: u64, interval: Duration) -> Duration {
+    if !big(bytes) {
+        return interval;
+    }
+    let writing = Duration::from_secs(bytes / BIG_WRITE_RATE);
+    BIG_SAVE_EVERY.max(writing).max(interval)
 }
 
 /// What the run's saves did.
@@ -177,9 +205,14 @@ pub struct Counts {
 /// The pipeline library and the file it was made from.
 #[derive(Debug)]
 pub struct Library {
-    /// The driver's library.
+    /// The driver's library, which keeps what is made and is saved.
     driver: ID3D12PipelineLibrary1,
-    /// The file it was made from, mapped for as long as it lives.
+    /// While the library is made again, the one kept before, which only
+    /// lends the pipelines it holds: each loaded from it is kept in
+    /// `driver`.
+    earlier: Option<ID3D12PipelineLibrary1>,
+    /// The file the library kept before was made from, mapped for as long
+    /// as it lives.
     _blob: Option<MappedFile>,
     /// The folder of its files.
     folder: PathBuf,
@@ -295,50 +328,36 @@ fn driver(device: &ID3D12Device1, bytes: &[u8]) -> windows::core::Result<ID3D12P
     library.ok_or_else(|| windows::core::Error::from(windows::Win32::Foundation::E_POINTER))
 }
 
-/// Empties `folder` of numbered files and unfinished saves when its mark
-/// does not name `fingerprint`, then marks it with `fingerprint`; removes
-/// unfinished saves and every numbered file but the newest either way.
-/// Other files, the book's and the play history's among them, stay.
-fn tidy(folder: &Path, fingerprint: &str) -> std::io::Result<()> {
+/// Removes unfinished saves and every numbered file but the newest from
+/// `folder`, made where it is not there. Other files, the book's and the
+/// play history's among them, stay.
+fn tidy(folder: &Path) -> std::io::Result<()> {
     std::fs::create_dir_all(folder)?;
-    let mark = folder.join(MARK);
-    let renewed = std::fs::read_to_string(&mark)
-        .ok()
-        .is_none_or(|named| named.trim() != fingerprint);
     for entry in std::fs::read_dir(folder)?.flatten() {
         let path = entry.path();
-        let partial = path
+        if path
             .extension()
-            .is_some_and(|extension| extension == PARTIAL);
-        let numbered = path
-            .extension()
-            .is_some_and(|extension| extension == NUMBERED)
-            && path
-                .file_stem()
-                .and_then(|stem| stem.to_str())
-                .is_some_and(|stem| stem.parse::<u64>().is_ok());
-        if partial || (renewed && numbered) {
+            .is_some_and(|extension| extension == PARTIAL)
+        {
             let _ = std::fs::remove_file(&path);
         }
     }
     for (_, path) in numbered(folder).iter().skip(1) {
         let _ = std::fs::remove_file(path);
     }
-    if renewed {
-        std::fs::write(&mark, fingerprint)?;
-    }
     Ok(())
 }
 
 impl Library {
-    /// The library of `device` kept in `folder` for translations of
-    /// `fingerprint`: the newest numbered file's, or an empty one where
-    /// there is none or the driver refuses it, as made by another card or
-    /// driver. None when the folder cannot be readied or the driver makes
-    /// no library.
-    pub fn open(device: &ID3D12Device, folder: &Path, fingerprint: &str) -> Option<Self> {
+    /// The library of `device` kept in `folder`: the newest numbered
+    /// file's, or an empty one where there is none or the driver refuses
+    /// it, as made by another card or driver; made again when `again`, an
+    /// empty one keeping what is made, the kept one only lending the
+    /// pipelines it holds. None when the folder cannot be readied or the
+    /// driver makes no library.
+    pub fn open(device: &ID3D12Device, folder: &Path, again: bool) -> Option<Self> {
         let device: ID3D12Device1 = device.cast().ok()?;
-        if let Err(error) = tidy(folder, fingerprint) {
+        if let Err(error) = tidy(folder) {
             tracing::warn!(target: "pipelines", %error, "the pipeline library's folder cannot be readied: pipelines are not kept");
             return None;
         }
@@ -348,22 +367,28 @@ impl Library {
             let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
             MappedFile::open(&wide, VIEW_PLACEMENT).ok()
         });
-        let (driver, blob) = match mapped {
+        let (kept, blob) = match mapped {
             Some(blob) => match driver(&device, blob.bytes()) {
                 Ok(driver) => {
-                    tracing::info!(target: "pipelines", mib = blob.bytes().len() >> 20, "the pipeline library kept is loaded");
-                    (driver, Some(blob))
+                    tracing::info!(target: "pipelines", mib = blob.bytes().len() >> 20, again, "the pipeline library kept is loaded");
+                    (Some(driver), Some(blob))
                 }
                 Err(error) => {
                     tracing::info!(target: "pipelines", %error, "the driver refuses the pipeline library kept, made for another card or driver: an empty one is started");
-                    (Self::empty(&device)?, None)
+                    (None, None)
                 }
             },
-            None => (Self::empty(&device)?, None),
+            None => (None, None),
         };
         let bytes = blob.as_ref().map_or(0, |blob| blob.bytes().len() as u64);
+        let (driver, earlier, bytes) = match kept {
+            Some(kept) if again => (Self::empty(&device)?, Some(kept), 0),
+            Some(kept) => (kept, None, bytes),
+            None => (Self::empty(&device)?, None, 0),
+        };
         Some(Self {
             driver,
+            earlier,
             _blob: blob,
             folder: folder.to_path_buf(),
             stores: RwLock::new(()),
@@ -403,7 +428,9 @@ impl Library {
 
     /// The pipeline `name` of the stream `stream` on `device`: loaded from
     /// the library, else made and kept in it; made at once when this
-    /// thread is marked as making one with static samplers.
+    /// thread is marked as making one with static samplers. While the
+    /// library is made again, one loaded from the library kept before is
+    /// kept in the new one.
     ///
     /// # Errors
     ///
@@ -420,12 +447,13 @@ impl Library {
         }
         let wide = HSTRING::from(name);
         let started = Instant::now();
+        let source = self.earlier.as_ref().unwrap_or(&self.driver);
         let loaded: windows::core::Result<ID3D12PipelineState> = {
             let _held = self
                 .load_lock(name)
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            unsafe { self.driver.LoadPipeline(PCWSTR(wide.as_ptr()), stream) }
+            unsafe { source.LoadPipeline(PCWSTR(wide.as_ptr()), stream) }
         };
         let short: String = name.chars().take(16).collect();
         if let Ok(pipeline) = loaded {
@@ -434,6 +462,9 @@ impl Library {
                 "the pipeline library loaded {short} in {:.1} ms",
                 started.elapsed().as_secs_f64() * 1000.0
             ));
+            if self.earlier.is_some() {
+                self.keep(&wide, &pipeline);
+            }
             return Ok(pipeline);
         }
         let made: ID3D12PipelineState = unsafe { device.CreatePipelineState(stream) }?;
@@ -473,9 +504,13 @@ impl Library {
     /// Saves the library from a worker while pipelines are still queued:
     /// the first call only starts the clock, and after it a save is tried
     /// at most once every `RAVANA_LIBRARY_SAVE_BUSY_S` seconds, 180 by
-    /// default, under [`Library::save`]'s own interval. Whether a file was
+    /// default, under [`Library::save`]'s own interval; never for a big
+    /// library, which waits for the queue to drain. Whether a file was
     /// written.
     pub fn save_while_queued(&self) -> bool {
+        if big(self.bytes.load(Ordering::Relaxed)) {
+            return false;
+        }
         let interval = SAVE_BUSY_S
             .get()
             .and_then(|seconds| u64::try_from(seconds).ok())
@@ -490,15 +525,13 @@ impl Library {
 
     /// Saves the library when pipelines were added since the last save: at
     /// most once an interval, 20 s, or 10 minutes while the PC is short of
-    /// memory, which a try past it starts again whether or not anything was
-    /// added, but at once when `now`, the only save of a library past
-    /// 256 MiB; as the next numbered file, the one this run saved before
-    /// then removed. Whether a file was written.
+    /// memory, for a library past 256 MiB at least 3 minutes or as long as
+    /// writing it at 16 MiB a second takes, which a try past it starts again
+    /// whether or not anything was added; but at once when `now`; as the
+    /// next numbered file, the one this run saved before then removed.
+    /// Whether a file was written.
     pub fn save(&self, now: bool) -> bool {
-        if waits_for_the_end(now, self.bytes.load(Ordering::Relaxed)) {
-            return false;
-        }
-        let interval = self.save_interval();
+        let interval = save_interval_for(self.bytes.load(Ordering::Relaxed), self.save_interval());
         let mut saved = self.saved.lock().unwrap_or_else(PoisonError::into_inner);
         let started = Instant::now();
         let due = saved.gate.pass(started, interval, true);
@@ -570,10 +603,18 @@ pub fn turn_off() {
     OFF.store(true, Ordering::Relaxed);
 }
 
+/// Has this process make the library again, as a warm past the library's
+/// cap asks: the library opened is an empty one keeping what is made, the
+/// kept one only lending the pipelines it holds, so the next save holds
+/// only the pipelines made from now on. Asked before the library opens.
+pub fn compact() {
+    COMPACT.store(true, Ordering::Relaxed);
+}
+
 /// The run's library, opened the first time on the host device in the
-/// cache's folder for translations of `fingerprint`; none without a
-/// device, a cache or a library from the driver, or once it is turned off.
-pub fn shared(fingerprint: &str) -> Option<&'static Library> {
+/// cache's folder, made again as [`compact`] asks; none without a device,
+/// a cache or a library from the driver, or once it is turned off.
+pub fn shared() -> Option<&'static Library> {
     if OFF.load(Ordering::Relaxed) {
         return None;
     }
@@ -581,7 +622,7 @@ pub fn shared(fingerprint: &str) -> Option<&'static Library> {
         .get_or_init(|| {
             let host = crate::host::host()?;
             let folder = super::translation::cache_root()?.join(FOLDER);
-            Library::open(host.device(), &folder, fingerprint)
+            Library::open(host.device(), &folder, COMPACT.load(Ordering::Relaxed))
         })
         .as_ref()
 }
@@ -598,8 +639,8 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use super::{
-        FOLDER, Gate, MARK, marked, name, numbered, samplers_marked, short_of_memory, tidy,
-        waits_for_the_end,
+        FOLDER, Gate, big, marked, name, numbered, samplers_marked, save_interval_for,
+        short_of_memory, tidy,
     };
 
     /// Spec 09 3.15.4 and 3.15.5: a save gate lets its first try through
@@ -626,13 +667,30 @@ mod tests {
         assert!(busy.pass(at(363), queued, false));
     }
 
-    /// A library of 256 MiB is saved as any is; one past it only by the
-    /// run's last save.
+    /// T8 F4's interim save: a library of 256 MiB is saved as any is, at
+    /// the interval asked; one past it is big, saved at most every 3
+    /// minutes, or as long as writing it at 16 MiB a second takes, 192 s
+    /// for 3 GiB, and never sooner than the interval asked, 10 minutes
+    /// while the PC is short of memory.
     #[test]
-    fn big_libraries_wait_for_the_end() {
-        assert!(!waits_for_the_end(false, 256 << 20));
-        assert!(waits_for_the_end(false, (256 << 20) + 1));
-        assert!(!waits_for_the_end(true, 2 << 30));
+    fn big_libraries_save_when_the_queue_drains() {
+        let twenty = Duration::from_secs(20);
+        assert!(!big(256 << 20));
+        assert!(big((256 << 20) + 1));
+        assert_eq!(save_interval_for(256 << 20, twenty), twenty);
+        assert_eq!(
+            save_interval_for((256 << 20) + 1, twenty),
+            Duration::from_secs(180)
+        );
+        assert_eq!(
+            save_interval_for(1_100 << 20, twenty),
+            Duration::from_secs(180)
+        );
+        assert_eq!(save_interval_for(3 << 30, twenty), Duration::from_secs(192));
+        assert_eq!(
+            save_interval_for(1 << 30, Duration::from_secs(600)),
+            Duration::from_secs(600)
+        );
     }
 
     /// Spec 09 3.15.4's memory pressure: the PC turns short of memory with
@@ -710,47 +768,48 @@ mod tests {
         assert!(!samplers_marked());
     }
 
-    /// Numbered files come newest first; a folder kept for another
-    /// fingerprint loses them, one kept for this one keeps the newest; no
-    /// unfinished save stays; the book's files and others not numbered stay
-    /// whatever the fingerprint.
+    /// T8 F2: numbered files come newest first; tidying keeps the newest
+    /// whatever translator made it, as a translator change no longer
+    /// clears the library, and no unfinished save; the book's files and
+    /// others not numbered stay.
     #[test]
     fn tidies_numbered_files() {
         let place = folder("tidy");
         std::fs::create_dir_all(&place).unwrap();
-        for file in [
-            "1.bin",
-            "12.bin",
-            "3.bin",
-            "x.bin",
-            "4.partial",
-            "known-pipelines.bin",
-            "known-shaders.bin",
+        for (file, length) in [
+            ("1.bin", 1),
+            ("12.bin", 12),
+            ("3.bin", 3),
+            ("x.bin", 0),
+            ("4.partial", 4),
+            ("known-pipelines.bin", 0),
+            ("known-shaders.bin", 0),
+            ("translator.txt", 5),
         ] {
-            std::fs::write(place.join(file), b"").unwrap();
+            std::fs::write(place.join(file), vec![0_u8; length]).unwrap();
         }
         let numbers: Vec<u64> = numbered(&place)
             .into_iter()
             .map(|(number, _)| number)
             .collect();
         assert_eq!(numbers, [12, 3, 1]);
-        std::fs::write(place.join(MARK), "mine").unwrap();
-        tidy(&place, "mine").unwrap();
+        tidy(&place).unwrap();
         let numbers: Vec<u64> = numbered(&place)
             .into_iter()
             .map(|(number, _)| number)
             .collect();
         assert_eq!(numbers, [12]);
         assert!(!place.join("4.partial").exists());
-        tidy(&place, "another").unwrap();
-        assert_eq!(numbered(&place), Vec::new());
-        for kept in ["x.bin", "known-pipelines.bin", "known-shaders.bin"] {
+        tidy(&place).unwrap();
+        assert_eq!(numbered(&place).len(), 1);
+        for kept in [
+            "x.bin",
+            "known-pipelines.bin",
+            "known-shaders.bin",
+            "translator.txt",
+        ] {
             assert!(place.join(kept).exists(), "{kept}");
         }
-        assert_eq!(
-            std::fs::read_to_string(place.join(MARK)).unwrap(),
-            "another"
-        );
         let _ = std::fs::remove_dir_all(&place);
     }
 }

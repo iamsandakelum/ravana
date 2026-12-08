@@ -143,6 +143,11 @@ pub struct LowerSwitches {
     /// or an infinity, so one such value does not spread through the game's
     /// blurs, exposure and histories. Not what the console does.
     pub nan_scrub: bool,
+    /// Whether a legacy product or multiply-add whose sign of zero no use
+    /// in the program can show is made as without the exact sign of zero
+    /// the host's float forms keep: the plain product, or the plain fused
+    /// multiply-add, where its factors allow it.
+    pub zero_signs: bool,
     /// A pixel program's quad-mask form, for the draws the console limits
     /// to some pixels of each 2 by 2 quad: the row of the position the
     /// stage before writes, which the program takes its own in where its
@@ -185,6 +190,7 @@ impl Default for LowerSwitches {
             start_masks: true,
             section_joins: true,
             nan_scrub: true,
+            zero_signs: true,
             quad_mask: None,
             colour_exports: ColourExports::default(),
             node_tests: NodeTests::Missed,
@@ -230,4 +236,11 @@ pub struct LowerModes {
     /// each host thread runs two console lanes, a host wave of 32 holding
     /// a whole console wave.
     pub lane_pairs: bool,
+    /// With local waves, the group's own barriers order its LDS, so a
+    /// console wave's halves never meet around it and exchange nothing: for
+    /// a program whose shared dwords one lane writes and another reads
+    /// between two of the console's barriers only by atomics or by one lane
+    /// alone; the dwords its own arrays take, short of what the console
+    /// allocates where it allocates more.
+    pub own_barriers: Option<u32>,
 }

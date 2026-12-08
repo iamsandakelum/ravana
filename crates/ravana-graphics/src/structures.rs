@@ -47,20 +47,23 @@
 //! A geometry in the console's packed index format or of its quantised
 //! positions is unpacked on the card first into 16-bit indices or 32-bit
 //! float positions, which its build reads (`decode`), and a geometry's own
-//! 16 or 32-bit indices and float positions are copied there first: every
-//! triangle naming a vertex at or past the geometry's count made empty and
-//! every vertex with a coordinate not finite or past 1e10 made NaN, so a
-//! build never reads past its vertices nor meets a position it cannot
-//! bound, either of which can keep the card's builder from ending until
-//! Windows takes the card back. Where the processor reads a geometry's
-//! indices naming a vertex past its count and the copy on the card holds
-//! the vertices to the furthest, it is built with them, counted and the
-//! first said. Geometries of boxes are not built: their structure is not,
+//! 16 or 32-bit indices and 32 and 16-bit float positions are copied there
+//! first, never read past the bytes the copy holds: every triangle naming a
+//! vertex at or past the geometry's count made empty and every vertex with
+//! a coordinate not finite or past 1e6 made NaN, or, for a structure built
+//! for updates and an update, the geometry's first vertex, as an update may
+//! not turn a triangle active or inactive; so a build never reads past its
+//! vertices nor meets a position it cannot bound, either of which can keep
+//! the card's builder from ending until Windows takes the card back. Where
+//! the processor reads a geometry's indices naming a vertex past its count
+//! and the copy on the card holds the vertices to the furthest, it is built
+//! with them, counted and the first said. Geometries of boxes are not built: their structure is not,
 //! counted.
 
 pub(crate) mod book;
 mod budget;
 pub(crate) mod chunks;
+mod cost;
 mod decode;
 mod instances;
 mod nameless;
@@ -69,12 +72,13 @@ mod posted;
 mod reserved;
 mod slabs;
 mod stamps;
+mod timing;
 mod top;
 
 #[cfg(test)]
 mod tests;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -165,6 +169,14 @@ const CUT: u64 = 256;
 /// The most builds a chunk of a level's builds holds.
 const CHUNK_BUILDS: usize = 64;
 
+/// The most scratch a chunk of a level's builds takes with the cost
+/// budget, one build taking more going alone.
+const CHUNK_SCRATCH: u64 = 32 << 20;
+
+/// The most nanoseconds of estimate a chunk of a level's builds holds with
+/// the cost budget, one build holding more going alone.
+const CHUNK_NANOS: u64 = 8_000_000;
+
 /// What a list keeps alive.
 type Kept = Arc<dyn std::any::Any + Send + Sync>;
 
@@ -179,8 +191,16 @@ const STAMPED_TOPS: &str = "ray-tracing top levels";
 /// The console's format of positions of three 32-bit floats.
 const FLOATS: u32 = 6;
 
-/// The bits of 1e10's magnitude as a float: a value whose magnitude's bits
-/// are above them is not finite or past 1e10, as `decode.hlsl` tells too.
+/// The console's format of positions of four 16-bit floats, the fourth
+/// not read.
+const FOUR_HALVES: u32 = 10;
+
+/// The console's format of positions of two 16-bit floats.
+const TWO_HALVES: u32 = 34;
+
+/// The bits of 1e10's magnitude as a float: a value of a transform whose
+/// magnitude's bits are above them is not finite or past 1e10, as the
+/// instance pass tells of a top level's instances too (`instances.hlsl`).
 const FAR_BITS: u32 = 0x5015_02F9;
 
 /// What host builds were given since the start: geometries whose indices
@@ -290,10 +310,16 @@ pub enum Refusal {
     NoRoom,
     /// No upload or scratch memory.
     NoMemory,
+    /// A bottom level estimated to keep the card past what it may run at
+    /// once (`budget`).
+    Costly,
+    /// A structure whose build once kept the card past 250 ms, never built
+    /// again (`timing`).
+    Quarantined,
 }
 
 /// Every refusal, in the order [`REFUSED`] counts them.
-const REFUSALS: [Refusal; 11] = [
+const REFUSALS: [Refusal; 13] = [
     Refusal::Boxes,
     Refusal::Empty,
     Refusal::Unreadable,
@@ -305,6 +331,8 @@ const REFUSALS: [Refusal; 11] = [
     Refusal::NoSource,
     Refusal::NoRoom,
     Refusal::NoMemory,
+    Refusal::Costly,
+    Refusal::Quarantined,
 ];
 
 /// A build the title asked for, read at the call.
@@ -437,7 +465,7 @@ const LEVELS: usize = 21;
 static BLOCKS: Mutex<BTreeMap<u64, u64>> = Mutex::new(BTreeMap::new());
 
 /// Structures not built since the start, in [`REFUSALS`]' order.
-static REFUSED: [AtomicU64; 11] = [const { AtomicU64::new(0) }; 11];
+static REFUSED: [AtomicU64; 13] = [const { AtomicU64::new(0) }; 13];
 
 /// Whether the structures' line was given to the meter.
 static TELLING: AtomicBool = AtomicBool::new(false);
@@ -507,11 +535,13 @@ pub fn given_back(memory: u64) {
 }
 
 /// Records `jobs` at this place of the title's `list`, rehydrates when
-/// `rehydrate`, as the frame's budget gives them (`budget`): the bottom
-/// levels earlier calls left waiting that now fit first, then this call's
-/// that fit, the rest waiting for a later frame; nothing without host
-/// structures, and nothing but a count on a list that is not Ravana's or
-/// has no PC list.
+/// `rehydrate`, as the frame's budget gives them (`budget`), an update
+/// counted as one where the list finds a structure built for updates at
+/// its source: the bottom levels earlier calls left waiting that now fit
+/// first, then this call's that fit, the rest waiting for a later frame,
+/// and those estimated past what the card may run at once refused; nothing
+/// without host structures, and nothing but a count on a list that is not
+/// Ravana's or has no PC list.
 pub fn build(list: usize, jobs: Vec<Job>, rehydrate: bool) {
     if jobs.is_empty() || !on() {
         return;
@@ -520,7 +550,22 @@ pub fn build(list: usize, jobs: Vec<Job>, rehydrate: bool) {
         crate::output::meter::add_speaker(speak);
     }
     at_place(list, move |host, current| {
-        let (earlier, now) = budget::split(jobs, rehydrate);
+        let (quarantined, jobs): (Vec<Job>, Vec<Job>) = jobs
+            .into_iter()
+            .partition(|job| timing::quarantined(job.destination));
+        for job in &quarantined {
+            refuse(current, job.destination, Refusal::Quarantined);
+        }
+        let runs_as_update = |job: &Job| {
+            job.flags & UPDATE != 0
+                && job.source != 0
+                && book::get(current, job.source)
+                    .is_some_and(|standing| standing.flags & ALLOW_UPDATE != 0)
+        };
+        let (earlier, now, costly) = budget::split(jobs, rehydrate, &runs_as_update);
+        for job in &costly {
+            refuse_costly(current, job);
+        }
         let (rehydrates, builds): (Vec<_>, Vec<_>) =
             earlier.into_iter().partition(|(_, rehydrated)| *rehydrated);
         for (waited, rehydrated) in [(builds, false), (rehydrates, true)] {
@@ -533,6 +578,25 @@ pub fn build(list: usize, jobs: Vec<Job>, rehydrate: bool) {
             record_jobs(host, current, &now, rehydrate);
         }
     });
+}
+
+/// Refuses on `list` the bottom level `job`, estimated past what the card
+/// may run at once, warning of it with what it holds the first 16 times.
+fn refuse_costly(list: &mut HostList, job: &Job) {
+    refuse(list, job.destination, Refusal::Costly);
+    let count = REFUSED[11].load(Ordering::Relaxed);
+    if count <= 16 {
+        let geometries = match &job.inputs {
+            Ok(Inputs::Bottom(geometries)) => geometries.len(),
+            _ => 0,
+        };
+        let triangles: u64 = match &job.inputs {
+            Ok(Inputs::Bottom(geometries)) => geometries.iter().map(cost::triangles_of).sum(),
+            _ => 0,
+        };
+        let ms = cost::of_job(job, false) / 1_000_000;
+        tracing::warn!(target: "d3d12", destination = format_args!("{:#x}", job.destination), geometries, triangles, ms, count, "a bottom level estimated past what the card may run at once is not built");
+    }
 }
 
 /// Records at this place of the title's `list` a copy of the structure at
@@ -550,16 +614,22 @@ pub fn copy(list: usize, to: u64, from: u64, mode: u32) {
 
 /// What the report of a loss found at `now` tells of host structures, with
 /// them on: the instances the card found naming a bottom level it had not
-/// built yet in its order, then the chunks of structure work recorded last
-/// (`chunks`).
+/// built yet in its order and those whose transform it found not finite or
+/// past 1e10, then the chunks of structure work recorded last (`chunks`).
 pub(crate) fn told_at_loss(now: std::time::Instant) -> Vec<String> {
     if !on() {
         return Vec::new();
     }
-    let mut lines = vec![format!(
-        "instances the card found naming a structure it had not built yet in its order, since the start: {}",
-        instances::unbuilt()
-    )];
+    let mut lines = vec![
+        format!(
+            "instances the card found naming a structure it had not built yet in its order, since the start: {}",
+            instances::unbuilt()
+        ),
+        format!(
+            "instances the card found with a transform not finite or past 1e10, since the start: {}",
+            instances::unbounded()
+        ),
+    ];
     lines.extend(chunks::report(now));
     lines
 }
@@ -644,13 +714,16 @@ struct Ready {
     held: Option<Arc<instances::Fill>>,
     /// The console's bytes its geometries unpack first, by geometry.
     unpacks: Vec<(usize, decode::Unpack)>,
+    /// The title address of each geometry's indices, 0 for none.
+    topology: Vec<u64>,
 }
 
 impl Ready {
     /// What an update must find alike in the structure it starts from, as
     /// one number: a top level's instances; a bottom level's geometries,
-    /// each with its flags, its formats, its counts and whether it has a
-    /// transform, as its build is given them.
+    /// each with its flags, its formats, its counts, whether it has a
+    /// transform and the title address of its indices, as its build is
+    /// given them, spec 15 3.5.5: an update may change no index.
     fn shape(&self) -> u64 {
         if self.top {
             return u64::from(self.instances) | 1 << 63;
@@ -669,6 +742,7 @@ impl Ready {
                     u64::from(triangles.IndexCount),
                     u64::from(triangles.VertexCount),
                     u64::from(transformed),
+                    self.topology.get(place).copied().unwrap_or(0),
                 ]
                 .into_iter()
                 .fold(key, mix)
@@ -724,17 +798,51 @@ fn write(upload: &Buffer, at: u64, bytes: &[u8]) {
 
 /// Records `jobs` on `list` of `host`, rehydrates when `rehydrate`: first
 /// the compactions of Ravana's own whose sizes the card wrote, then the
-/// bottom levels, then the top levels, which may name them.
+/// bottom levels, then the top levels, which may name them, each cut where
+/// one job would meet another's work in place ([`apart`]).
 fn record_jobs(host: &Host, list: &mut HostList, jobs: &[Job], rehydrate: bool) {
     compact_own(host, list);
     let top = |job: &&Job| matches!(job.inputs, Ok(Inputs::Top(_)));
     let bottoms: Vec<&Job> = jobs.iter().filter(|job| !top(job)).collect();
     let tops: Vec<&Job> = jobs.iter().filter(top).collect();
     for level in [bottoms, tops] {
-        if !level.is_empty() {
-            record_level(host, list, &level, rehydrate);
+        for run in apart(&level) {
+            record_level(host, list, &run, rehydrate);
         }
     }
+}
+
+/// `jobs`, in their order, cut into runs the card may do side by side,
+/// each recorded after the one before it has ended: a job begins a new run
+/// where it reads, as an update's source, a structure a job of the run
+/// updates in place, or updates in place one a job of the run reads or
+/// updates in place. Every other build writes a range of its own and an
+/// update reads its source as the list found it before the run, so no
+/// other pair meets.
+fn apart<'a>(jobs: &[&'a Job]) -> Vec<Vec<&'a Job>> {
+    let mut runs: Vec<Vec<&Job>> = Vec::new();
+    let (mut in_place, mut read) = (HashSet::new(), HashSet::new());
+    for &job in jobs {
+        let update = job.flags & UPDATE != 0 && job.source != 0;
+        let writes = update && job.source == job.destination;
+        let meets = (update && in_place.contains(&job.source))
+            || (writes && read.contains(&job.destination));
+        if meets || runs.is_empty() {
+            runs.push(Vec::new());
+            in_place.clear();
+            read.clear();
+        }
+        if writes {
+            in_place.insert(job.destination);
+        }
+        if update {
+            read.insert(job.source);
+        }
+        if let Some(run) = runs.last_mut() {
+            run.push(job);
+        }
+    }
+    runs
 }
 
 /// Records `jobs`, all of one level, on `list` of `host`, rehydrates when
@@ -752,11 +860,12 @@ fn record_level(host: &Host, list: &mut HostList, jobs: &[&Job], rehydrate: bool
     COUNTS[LEVELS].fetch_add(1, Ordering::Relaxed);
     let mut ready: Vec<(&Job, Ready)> = Vec::new();
     for job in jobs {
+        let keep = job.flags & (ALLOW_UPDATE | UPDATE) != 0;
         let made = job
             .inputs
             .as_ref()
             .map_err(|why| *why)
-            .and_then(|inputs| prepared(host, list, inputs));
+            .and_then(|inputs| prepared(host, list, inputs, keep));
         match made {
             Ok(made) => ready.push((*job, made)),
             Err(why) => refuse(list, job.destination, why),
@@ -769,7 +878,7 @@ fn record_level(host: &Host, list: &mut HostList, jobs: &[&Job], rehydrate: bool
         .iter()
         .filter_map(|(job, made)| placed(host, list, (device, job, made), rehydrate))
         .collect();
-    let scratch_bytes: u64 = placed.iter().map(|one| one.scratch).sum();
+    let (cuts, scratch_bytes) = cut_level(&placed);
     let scratch = (scratch_bytes > 0)
         .then(|| slabs::scratch(host, scratch_bytes))
         .flatten();
@@ -786,10 +895,10 @@ fn record_level(host: &Host, list: &mut HostList, jobs: &[&Job], rehydrate: bool
         }
         return;
     };
-    built(
+    record_built(
         host,
-        (&newest, list.number()),
-        &placed,
+        (list, &newest),
+        (&placed, &cuts),
         (&scratch, written.as_ref(), table.as_deref()),
     );
     let stamped: Vec<(u32, u32)> = placed
@@ -859,18 +968,56 @@ fn copied(host: &Host, newest: &ID3D12GraphicsCommandList4, placed: &[Placed]) {
     }
 }
 
+/// Records on `list` of `host`, through its `newest` interface, the builds
+/// `placed` cut into `cuts` as [`built`] does, their estimate counted as
+/// the list's structure work, and with the cost budget their chunks timed
+/// on the card (`timing`), what is timed held by the list until its reset.
+fn record_built(
+    host: &Host,
+    (list, newest): (&mut HostList, &ID3D12GraphicsCommandList4),
+    (placed, cuts): (&[Placed], &[std::ops::Range<usize>]),
+    (scratch, written, table): (&Buffer, Option<&Written>, Option<&instances::Fill>),
+) {
+    let (nanos, alone) = placed.iter().map(|one| timing::learnt(one.cost())).fold(
+        (0_u64, false),
+        |(sum, alone), cost| {
+            (
+                sum.saturating_add(cost),
+                alone || cost > budget::ALONE_NANOS,
+            )
+        },
+    );
+    list.add_structure_work(nanos, alone);
+    let mut timed = budget::costed()
+        .then(|| timing::Level::begin(host))
+        .flatten();
+    built(
+        host,
+        (newest, list.number()),
+        (placed, cuts),
+        (scratch, written, table),
+        timed.as_mut(),
+    );
+    if let Some(level) = timed {
+        list.keep_alive(Arc::new(level) as Kept);
+    }
+}
+
 /// Records on `newest`, of `host`, the PC list numbered `number`, the
 /// builds `placed` with `scratch`: first, after a wait for every unordered
 /// access, as the top levels' arrays are written in place, the passes
 /// writing what the builds read, the console's bytes `written` unpacks and
 /// the host instances the top levels make from `table`, as one chunk, then
-/// another wait, the builds in chunks of at most [`CHUNK_BUILDS`], each
-/// named for the removal records, and another wait.
+/// another wait, the builds in the chunks `cuts` gives ([`chunked`]), each
+/// named for the removal records, with the cost budget a wait between them
+/// and each chunk's scratch from the buffer's start, each chunk's card time
+/// stamped into `timed` where it is given (`timing`), and another wait.
 fn built(
     host: &Host,
     (newest, number): (&ID3D12GraphicsCommandList4, u64),
-    placed: &[Placed],
+    (placed, cuts): (&[Placed], &[std::ops::Range<usize>]),
     (scratch, written, table): (&Buffer, Option<&Written>, Option<&instances::Fill>),
+    mut timed: Option<&mut timing::Level>,
 ) {
     let wait = crate::list::barrier::every_access();
     let making: Vec<instances::Making> = placed.iter().filter_map(|one| one.making).collect();
@@ -904,18 +1051,96 @@ fn built(
     } else {
         chunks::Kind::Bottoms
     };
-    let count = placed.len().div_ceil(CHUNK_BUILDS);
+    let apart = budget::costed();
+    let count = cuts.len();
     let mut at = 0;
-    for (place, chunk) in placed.chunks(CHUNK_BUILDS).enumerate() {
+    for (place, cut) in cuts.iter().enumerate() {
+        if apart && place > 0 {
+            unsafe { newest.ResourceBarrier(std::slice::from_ref(&wait)) };
+            at = 0;
+        }
+        let chunk = &placed[cut.clone()];
         let items = chunk.iter().map(Placed::item).collect();
-        chunks::begin(newest, number, (kind, (place + 1, count)), items);
+        let named = chunks::begin(newest, number, (kind, (place + 1, count)), items);
+        if let Some(level) = timed.as_deref_mut() {
+            let nanos = chunk
+                .iter()
+                .map(|one| timing::learnt(one.cost()))
+                .fold(0, u64::saturating_add);
+            let alone = (chunk.len() == 1).then(|| chunk[0].destination);
+            level.before(newest, (nanos, named, alone));
+        }
         for one in chunk {
             record_build(newest, one, scratch.gpu + at);
             at += one.scratch;
         }
+        if let Some(level) = timed.as_deref() {
+            level.after(newest);
+        }
         chunks::end(newest);
     }
     unsafe { newest.ResourceBarrier(std::slice::from_ref(&wait)) };
+    if let Some(level) = timed.as_deref() {
+        level.resolve(newest);
+    }
+}
+
+/// The chunks the builds `placed` are cut into and the scratch they take,
+/// as the cost budget says ([`chunked`], [`scratch_of`]).
+fn cut_level(placed: &[Placed]) -> (Vec<std::ops::Range<usize>>, u64) {
+    let sizes: Vec<(u64, u64)> = placed
+        .iter()
+        .map(|one| (one.scratch, timing::learnt(one.cost())))
+        .collect();
+    let costed = budget::costed();
+    let cuts = chunked(&sizes, costed);
+    let scratch = scratch_of(&sizes, &cuts, costed);
+    (cuts, scratch)
+}
+
+/// Builds of the `sizes` given, each its scratch and its estimate, cut in
+/// order into chunks of at most [`CHUNK_BUILDS`]; with the cost budget,
+/// `costed`, also of at most [`CHUNK_SCRATCH`] of scratch and
+/// [`CHUNK_NANOS`] of estimate, a build past either going alone.
+fn chunked(sizes: &[(u64, u64)], costed: bool) -> Vec<std::ops::Range<usize>> {
+    let mut cuts = Vec::new();
+    let (mut start, mut scratch, mut nanos) = (0, 0_u64, 0_u64);
+    for (at, &(bytes, cost)) in sizes.iter().enumerate() {
+        let over = costed
+            && (scratch.saturating_add(bytes) > CHUNK_SCRATCH
+                || nanos.saturating_add(cost) > CHUNK_NANOS);
+        if at > start && (at - start >= CHUNK_BUILDS || over) {
+            cuts.push(start..at);
+            (start, scratch, nanos) = (at, 0, 0);
+        }
+        scratch = scratch.saturating_add(bytes);
+        nanos = nanos.saturating_add(cost);
+    }
+    if start < sizes.len() {
+        cuts.push(start..sizes.len());
+    }
+    cuts
+}
+
+/// The scratch builds of the `sizes` given, cut into `cuts`, take: with
+/// the cost budget, `costed`, their largest chunk's, as each chunk's
+/// builds start at the buffer's start once the one before has ended; else
+/// every build's.
+fn scratch_of(sizes: &[(u64, u64)], cuts: &[std::ops::Range<usize>], costed: bool) -> u64 {
+    let of = |builds: &[(u64, u64)]| {
+        builds
+            .iter()
+            .map(|&(bytes, _)| bytes)
+            .fold(0, u64::saturating_add)
+    };
+    if costed {
+        cuts.iter()
+            .map(|cut| of(&sizes[cut.clone()]))
+            .max()
+            .unwrap_or(0)
+    } else {
+        of(sizes)
+    }
 }
 
 /// Records on `newest` the build `one` with its scratch at card address
@@ -1037,7 +1262,9 @@ fn written(host: &Host, list: &mut HostList, ready: &mut Vec<(&Job, Ready)>) -> 
                 decode::Pass::Indices16 | decode::Pass::Indices32 => {
                     GIVEN[COPIED_INDICES].fetch_add(1, Ordering::Relaxed)
                 }
-                decode::Pass::Floats => GIVEN[COPIED_FLOATS].fetch_add(1, Ordering::Relaxed),
+                decode::Pass::Floats | decode::Pass::Halves => {
+                    GIVEN[COPIED_FLOATS].fetch_add(1, Ordering::Relaxed)
+                }
             };
             unpacks.push((*unpack, into));
             at += unpack.bytes();
@@ -1160,6 +1387,29 @@ struct Placed {
 }
 
 impl Placed {
+    /// The card's time its build is estimated to take (`cost`): a top
+    /// level's by its instances, a bottom level's by its triangles, an
+    /// update's where it starts from another structure.
+    fn cost(&self) -> u64 {
+        if self.top {
+            return cost::top(u64::from(self.count));
+        }
+        let triangles = self
+            .geometries
+            .iter()
+            .map(|geometry| {
+                let triangles = unsafe { geometry.Anonymous.Triangles };
+                let corners = if triangles.IndexFormat == DXGI_FORMAT_UNKNOWN {
+                    triangles.VertexCount
+                } else {
+                    triangles.IndexCount
+                };
+                u64::from(corners / 3)
+            })
+            .fold(0, u64::saturating_add);
+        cost::bottom(triangles, self.from.is_some())
+    }
+
     /// What the removal records' chunk of it tells of it.
     fn item(&self) -> chunks::Item {
         let (count, geometries) = if self.top {
@@ -1347,12 +1597,19 @@ fn inputs_of(
 }
 
 /// `inputs` made ready on `list` of `host`: a bottom level's geometries
-/// as the host builds them, or where the card reads a top level's
+/// as the host builds them, each with its index buffer's title address,
+/// their vertices out of bounds kept active when `keep`, for a structure
+/// built for updates or an update; or where the card reads a top level's
 /// instances as the title wrote them, in the copy of title memory holding
 /// them, asked to be brought up to date at submission, else as the
 /// processor read them, at the call where they lie apart or now where no
 /// copy holds them.
-fn prepared(host: &Host, list: &mut HostList, inputs: &Inputs) -> Result<Ready, Refusal> {
+fn prepared(
+    host: &Host,
+    list: &mut HostList,
+    inputs: &Inputs,
+    keep: bool,
+) -> Result<Ready, Refusal> {
     let mut made = Ready::default();
     match inputs {
         Inputs::Bottom(geometries) => {
@@ -1360,8 +1617,9 @@ fn prepared(host: &Host, list: &mut HostList, inputs: &Inputs) -> Result<Ready, 
                 return Err(Refusal::Empty);
             }
             for (place, triangles) in geometries.iter().enumerate() {
-                let (described, unpacks) = geometry(host, list, triangles)?;
+                let (described, unpacks) = geometry(host, list, triangles, keep)?;
                 made.geometries.push(described);
+                made.topology.push(triangles.index_buffer);
                 made.unpacks
                     .extend(unpacks.into_iter().flatten().map(|unpack| (place, unpack)));
                 if let Some(bytes) = triangles.transform {
@@ -1399,7 +1657,7 @@ fn prepared(host: &Host, list: &mut HostList, inputs: &Inputs) -> Result<Ready, 
 
 /// A geometry's 3x4 transform of `bytes` as its build is given it: zeros,
 /// which gather its triangles at one point, where a value is not finite or
-/// past 1e10, as the positions passes take such a vertex out.
+/// past 1e10, as the instance pass takes such an instance out.
 fn bounded_transform(bytes: [u8; 48]) -> [u8; 48] {
     let unbounded = bytes
         .as_chunks::<4>()
@@ -1451,14 +1709,16 @@ pub const fn vertex_format(format: u32) -> Option<(u64, u64)> {
 
 /// The host's description of `triangles`, its vertices and indices read
 /// through their copies on the card on `list` of `host`, asked to be
-/// brought up to date at submission, with the console's bytes it unpacks
-/// first, its indices and its positions, whose addresses it is given once
-/// the buffer they are unpacked into is cut, as its transform is once the
-/// upload memory is.
+/// brought up to date at submission, never past the bytes found there,
+/// with the console's bytes it unpacks first, its indices and its
+/// positions, a vertex out of bounds kept active when `keep`, whose
+/// addresses it is given once the buffer they are unpacked into is cut, as
+/// its transform is once the upload memory is.
 fn geometry(
     host: &Host,
     list: &mut HostList,
     triangles: &Triangles,
+    keep: bool,
 ) -> Result<(D3D12_RAYTRACING_GEOMETRY_DESC, [Option<decode::Unpack>; 2]), Refusal> {
     let shape = shape(host, triangles)?;
     let indices = if shape.index_bytes == 0 {
@@ -1480,36 +1740,22 @@ fn geometry(
     let vertices = vertices_named(host, list, triangles, &shape, indices, vertices);
     let (vertex_gpu, positions) = if vertices == 0 {
         (0, None)
-    } else if shape.quantised {
-        let head = triangles
-            .vertex_buffer
-            .checked_sub(decode::HEAD)
-            .ok_or(Refusal::Unreadable)?;
-        let len = decode::HEAD + u64::from(vertices - 1) * triangles.stride + shape.vertex_bytes;
-        let at = found(host, list, head, len, 4)?;
-        let stride = u32::try_from(triangles.stride).map_err(|_| Refusal::Alignment)?;
-        (0, Some(decode::Unpack::positions(at, vertices, stride)))
     } else {
-        let len = u64::from(vertices - 1) * triangles.stride + shape.vertex_bytes;
-        let at = found(host, list, triangles.vertex_buffer, len, shape.component)?;
-        if shape.floats {
-            let stride = u32::try_from(triangles.stride).map_err(|_| Refusal::Alignment)?;
-            (0, Some(decode::Unpack::copied_floats(at, vertices, stride)))
-        } else {
-            (at, None)
-        }
+        positions_read(host, list, triangles, (&shape, vertices, keep))?
     };
     let (index_gpu, packed) = if indices == 0 {
         (0, None)
     } else if shape.packed {
         let len = decode::packed_len(triangles.index_buffer).ok_or(Refusal::Unreadable)?;
         let at = found(host, list, triangles.index_buffer, len, 4)?;
-        let unpack = decode::Unpack::indices(at, indices / 3, triangles.swap, vertices);
+        let read = decode::Read { at, len };
+        let unpack = decode::Unpack::indices(read, indices / 3, triangles.swap, vertices);
         (0, Some(unpack))
     } else {
         let len = u64::from(indices) * shape.index_bytes;
         let at = found(host, list, triangles.index_buffer, len, shape.index_bytes)?;
-        let copied = decode::Unpack::copied_indices(at, indices / 3, shape.index_bytes, vertices);
+        let read = decode::Read { at, len };
+        let copied = decode::Unpack::copied_indices(read, indices / 3, shape.index_bytes, vertices);
         (0, Some(copied))
     };
     let unpacks = [packed, positions];
@@ -1520,13 +1766,13 @@ fn geometry(
     {
         return Err(Refusal::Format);
     }
-    let (vertex_format, stride) = if shape.quantised || shape.floats {
-        (DXGI_FORMAT_R32G32B32_FLOAT, 12)
-    } else {
+    let (vertex_format, stride) = if shape.positions == Positions::Plain {
         (
             DXGI_FORMAT(triangles.vertex_format.cast_signed()),
             triangles.stride,
         )
+    } else {
+        (DXGI_FORMAT_R32G32B32_FLOAT, 12)
     };
     let described = D3D12_RAYTRACING_GEOMETRY_DESC {
         Type: D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES,
@@ -1553,6 +1799,49 @@ fn geometry(
     Ok((described, unpacks))
 }
 
+/// Where the build of `triangles`, read as `shape`, finds its `vertices`
+/// positions through the copy on `list` of `host`, never past the bytes
+/// found there: the card address of the copy for a format read as it is,
+/// else 0 and the pass that writes them out first, a vertex out of bounds
+/// kept active when `keep`.
+fn positions_read(
+    host: &Host,
+    list: &mut HostList,
+    triangles: &Triangles,
+    (shape, vertices, keep): (&Shape, u32, bool),
+) -> Result<(u64, Option<decode::Unpack>), Refusal> {
+    if shape.positions == Positions::Quantised {
+        let head = triangles
+            .vertex_buffer
+            .checked_sub(decode::HEAD)
+            .ok_or(Refusal::Unreadable)?;
+        let len = decode::HEAD + u64::from(vertices - 1) * triangles.stride + shape.vertex_bytes;
+        let at = found(host, list, head, len, 4)?;
+        let stride = u32::try_from(triangles.stride).map_err(|_| Refusal::Alignment)?;
+        let read = decode::Read { at, len };
+        return Ok((
+            0,
+            Some(decode::Unpack::positions(read, vertices, stride, keep)),
+        ));
+    }
+    let len = u64::from(vertices - 1) * triangles.stride + shape.vertex_bytes;
+    let at = found(host, list, triangles.vertex_buffer, len, shape.component)?;
+    let read = decode::Read { at, len };
+    let unpack = match shape.positions {
+        Positions::Plain | Positions::Quantised => return Ok((at, None)),
+        Positions::Floats => {
+            let stride = u32::try_from(triangles.stride).map_err(|_| Refusal::Alignment)?;
+            decode::Unpack::copied_floats(read, vertices, stride, keep)
+        }
+        Positions::Halves => {
+            let stride = u32::try_from(triangles.stride).map_err(|_| Refusal::Alignment)?;
+            let two = triangles.vertex_format == TWO_HALVES;
+            decode::Unpack::copied_halves(read, vertices, stride, (two, keep))
+        }
+    };
+    Ok((0, Some(unpack)))
+}
+
 /// How the host reads a geometry's indices and vertices.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Shape {
@@ -1567,11 +1856,22 @@ struct Shape {
     vertex_bytes: u64,
     /// Whether its indices are the console's packed ones, unpacked first.
     packed: bool,
-    /// Whether its positions are the console's quantised ones, unpacked
-    /// first.
-    quantised: bool,
-    /// Whether its positions are three 32-bit floats, copied first.
-    floats: bool,
+    /// How its positions reach its build.
+    positions: Positions,
+}
+
+/// How a geometry's positions reach its build.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Positions {
+    /// Read as the title wrote them, in a format with no value out of
+    /// bounds.
+    Plain,
+    /// The console's quantised ones, unpacked first.
+    Quantised,
+    /// Three 32-bit floats, copied first.
+    Floats,
+    /// Two or three 16-bit floats, copied first as three 32-bit floats.
+    Halves,
 }
 
 /// How the host reads the indices and vertices of `triangles` on `host`,
@@ -1583,10 +1883,11 @@ fn shape(host: &Host, triangles: &Triangles) -> Result<Shape, Refusal> {
     if shape.packed && !decode::ready(host) {
         return Err(Refusal::PackedIndices);
     }
-    if shape.quantised && !decode::ready(host) {
+    if shape.positions == Positions::Quantised && !decode::ready(host) {
         return Err(Refusal::QuantisedPositions);
     }
-    if (shape.index_bytes != 0 || shape.floats) && !decode::ready(host) {
+    let copied = matches!(shape.positions, Positions::Floats | Positions::Halves);
+    if (shape.index_bytes != 0 || copied) && !decode::ready(host) {
         return Err(Refusal::Format);
     }
     Ok(shape)
@@ -1615,8 +1916,12 @@ fn shape_of(triangles: &Triangles) -> Result<Shape, Refusal> {
         component,
         vertex_bytes,
         packed,
-        quantised,
-        floats: triangles.vertex_format == FLOATS,
+        positions: match triangles.vertex_format {
+            _ if quantised => Positions::Quantised,
+            FLOATS => Positions::Floats,
+            FOUR_HALVES | TWO_HALVES => Positions::Halves,
+            _ => Positions::Plain,
+        },
     })
 }
 
@@ -1644,7 +1949,7 @@ fn vertices_named(
         return vertices;
     }
     let len = u64::from(furthest) * triangles.stride + shape.vertex_bytes;
-    let widened = !shape.quantised
+    let widened = shape.positions != Positions::Quantised
         && found(host, list, triangles.vertex_buffer, len, shape.component).is_ok();
     let seen = GIVEN[PAST].fetch_add(1, Ordering::Relaxed);
     if widened {
@@ -1869,6 +2174,8 @@ fn compact_own(host: &Host, list: &mut HostList) {
         };
         let mode = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_COMPACT;
         unsafe { list4.CopyRaytracingAccelerationStructure(range.gpu(), built.gpu(), mode) };
+        budget::spend(cost::copy(built.len()));
+        list.add_structure_work(timing::learnt(cost::copy(built.len())), false);
         list.keep_alive(Arc::clone(&built) as Kept);
         list.keep_alive(Arc::clone(&range) as Kept);
         let stamp = stamps::next();
@@ -1933,6 +2240,8 @@ fn record_copy(host: &Host, list: &mut HostList, (to, from): (u64, u64), compact
         vec![item],
     );
     unsafe { list4.CopyRaytracingAccelerationStructure(range.gpu(), source.range.gpu(), mode) };
+    budget::spend(cost::copy(source.range.len()));
+    list.add_structure_work(timing::learnt(cost::copy(source.range.len())), false);
     let copy = source.copy.as_ref().and_then(|from| {
         let into = positions::take(host, from.len())?;
         positions::record_move(host, list4, from, &into);
@@ -2033,23 +2342,27 @@ fn speak_levels_and_given(counts: &[u64; 22]) {
             widened = given[WIDENED],
             indices_copied = given[COPIED_INDICES],
             floats_copied = given[COPIED_FLOATS],
-            "what host builds were given since the start: geometries whose indices name a vertex past their count as the processor read them, those built with the vertices to the furthest, indices copied with triangles past the count made empty, and float positions copied with those not finite or past 1e10 made NaN"
+            "what host builds were given since the start: geometries whose indices name a vertex past their count as the processor read them, those built with the vertices to the furthest, indices copied with triangles past the count made empty, and float positions copied with those not finite or past 1e6 made NaN or kept"
         );
     }
 }
 
 /// Tells, on the meter's longer lines, the builds, updates, rehydrates and
 /// copies recorded since the start, the instances naming no host
-/// structure the card counted and those it found naming one it had not
-/// built yet in its order, the bottom levels left out of top levels'
+/// structure the card counted, those it found naming one it had not
+/// built yet in its order and those whose transform it found not finite
+/// or past 1e10, the bottom levels left out of top levels'
 /// tables for want of room, the top levels whose instances the
 /// processor read, the calls on no list of Ravana's, the geometries whose
 /// indices or positions were unpacked, the structures ended as the title
 /// gave their memory back, the compactions with the bytes they took the
 /// ranges from and to and those made as clones for want of a compacted
 /// size, the compactions of Ravana's own with their bytes, those not
-/// built by why, those in the book, the buffers they lie in, the
-/// scratch made and kept and the title's blocks of structure memory;
+/// built by why, with the cost budget the ratio in thousandths the card's
+/// measured time taught, the chunks it measured past 100 ms and the
+/// addresses quarantined (`timing`), those in the book, the buffers they
+/// lie in, the scratch made and kept and the title's blocks of structure
+/// memory;
 /// then the levels recorded with the top levels' counts and what the
 /// builds were given ([`speak_levels_and_given`]); then the card's sample
 /// of the addresses instances naming none named, sorted by why.
@@ -2062,6 +2375,7 @@ fn speak(_frames: u64, long: bool) {
         .each_ref()
         .map(|count| count.load(Ordering::Relaxed));
     let (nameless, _) = instances::missed();
+    let (learnt_thousandths, slow_chunks, quarantined) = timing::figures();
     let (standing, blocks_bytes) = {
         let book = BOOK.lock().unwrap_or_else(PoisonError::into_inner);
         let blocks = BLOCKS.lock().unwrap_or_else(PoisonError::into_inner);
@@ -2080,6 +2394,7 @@ fn speak(_frames: u64, long: bool) {
         copies = counts[COPIES],
         instances_nameless = nameless,
         named_before_built = instances::unbuilt(),
+        transforms_unbounded = instances::unbounded(),
         tables_left_out = instances::left_out(),
         tops_read_here = counts[READ_HERE],
         no_list = counts[NO_LIST],
@@ -2105,6 +2420,11 @@ fn speak(_frames: u64, long: bool) {
         refused_no_source = refused[8],
         refused_no_room = refused[9],
         refused_no_memory = refused[10],
+        refused_costly = refused[11],
+        refused_quarantined = refused[12],
+        learnt_thousandths,
+        slow_chunks,
+        quarantined,
         standing,
         bound_built,
         bound_empty,

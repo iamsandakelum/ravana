@@ -3,11 +3,13 @@
 //! other switches, is never taken for another's: `RAVANA_PROGRAMS_SOURCE`,
 //! FNV-1a 64 run as two lanes over the code of every source file, and
 //! `RAVANA_PROGRAMS_SWITCHES`, the `RAVANA_` names the translator's own
-//! code quotes, sorted and joined by commas. Files of tests and the test
-//! module a source file ends with are left out of both, and of the code
-//! the comments and the layout (`src/fingerprint/source.rs`), so a build
-//! whose translator changed only in its tests, comments or layout keeps
-//! the translations and the pipeline library kept under the fingerprint.
+//! code quotes, sorted and joined by commas. Files of tests, modules a
+//! `#[cfg(test)]` line declares with files of their own (the card and
+//! exactness harnesses among them) and the test module a source file ends
+//! with are left out of both, and of the code the comments and the layout
+//! (`src/fingerprint/source.rs`), so a build whose translator changed only
+//! in its tests, their harnesses, comments or layout keeps the
+//! translations and the pipeline library kept under the fingerprint.
 //! Names only tests quote are left out of the switches as the launcher
 //! sets `RAVANA_GAME_DIR` for the game, which a test reads, and keying it
 //! made the game's translations and those `ravana shaders` keeps two sets,
@@ -38,7 +40,7 @@ use std::process::Command;
 #[path = "src/fingerprint/source.rs"]
 mod source;
 
-use source::{code_of, is_tests_file, outside_tests};
+use source::{TestModules, code_of, outside_tests};
 
 /// The two lanes' FNV-1a offset bases.
 const LANE_BASES: [u64; 2] = [0xCBF2_9CE4_8422_2325, 0x8422_2325_CBF2_9CE4];
@@ -113,12 +115,21 @@ fn main() -> Result<(), String> {
         })
         .collect();
     named.sort();
+    let mut sources = Vec::with_capacity(named.len());
+    for (name, file) in named {
+        let text = std::fs::read_to_string(&file)
+            .map_err(|error| format!("reading {}: {error}", file.display()))?;
+        sources.push((name, text));
+    }
+    let tests = TestModules::of(
+        sources
+            .iter()
+            .map(|(name, text)| (name.as_str(), text.as_str())),
+    );
     let mut lanes = LANE_BASES;
     let mut switches = BTreeSet::new();
-    for (name, file) in named.iter().filter(|(name, _)| !is_tests_file(name)) {
-        let text = std::fs::read_to_string(file)
-            .map_err(|error| format!("reading {}: {error}", file.display()))?;
-        let outside = outside_tests(&text);
+    for (name, text) in sources.iter().filter(|(name, _)| !tests.holds(name)) {
+        let outside = outside_tests(text);
         let code = code_of(outside);
         let length = u64::try_from(code.len()).unwrap_or(u64::MAX).to_le_bytes();
         for byte in name.bytes().chain(length).chain(code.bytes()) {

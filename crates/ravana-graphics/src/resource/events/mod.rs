@@ -8,16 +8,19 @@
 //! ahead of draws, never inside the call: the texture's copy is made
 //! holding the levels the view shows, from its first, its upload asked,
 //! ahead of the lists where it may and in the list's own submission for
-//! a bake, and the slot written made again, its stand-in shown until the
-//! upload has landed; a copy not filled by it is asked again at the passes
-//! after until it is. A view of the same description and first level as
-//! the last at its address fills the copy again from memory; one of
-//! another first level or description makes its copy as held levels make
-//! a view's. The slot is no longer the texture pass's, which takes it as
-//! done and looks at its texture no more. `RAVANA_TEXTURE_EVENTS=1` turns
-//! it on; off by default until a slot keeps its old copy while a new one's
-//! upload is on its way, as with it on combined-19 showed 250 to 340 views a
-//! frame as stand-ins, where combined-18 showed under 4.
+//! a bake, and the slot written made again; a copy not filled by it is
+//! asked again at the passes after until it is. Until the upload has filled
+//! the copy, the slot keeps what it showed when the title wrote it, its
+//! old picture or nothing, never a stand-in, as a list sent before may read
+//! it by index (`crate::descriptor::pc`'s events wait), and it is made again
+//! before the first submission after; a bake's slots, whose uploads go in
+//! the bake's own submission, show their copies at once. A view of the same
+//! description and first level as the last at its address fills the copy
+//! again from memory; one of another first level or description makes its
+//! copy as held levels make a view's. The slot is no longer the texture
+//! pass's, which takes it as done and looks at its texture no more, so a
+//! texture programs pick by index shows as soon as its upload lands rather
+//! than once the pass reaches it. On unless `RAVANA_TEXTURE_EVENTS=0`.
 //!
 //! The reference's host textures for such views are being brought in
 //! beside this: [`shape`] works out the levels a view's host texture holds
@@ -36,8 +39,8 @@ use std::time::Instant;
 use ravana_core::switches::{Flag, Rule};
 
 use super::copies::{self, Ask, PcTexture};
-use crate::descriptor::pc::rebuild_slot;
-use crate::descriptor::standin::{self, Until};
+use crate::descriptor::pc::{readied_by_list, rebuild_slot};
+use crate::descriptor::standin;
 use crate::descriptor::view::TitleView;
 use crate::host::Host;
 use crate::list::host::HostList;
@@ -52,8 +55,15 @@ pub mod shape;
 pub use registry::{Kind, kind_of};
 
 /// Whether placed views are served at their events:
-/// `RAVANA_TEXTURE_EVENTS`, on only when 1.
-static EVENTS: Flag = Flag::new("RAVANA_TEXTURE_EVENTS", Rule::OnlyIfOne);
+/// `RAVANA_TEXTURE_EVENTS`, on unless 0.
+#[cfg_attr(
+    test,
+    expect(
+        dead_code,
+        reason = "tests serve placed views at their events only where a test has them"
+    )
+)]
+static EVENTS: Flag = Flag::new("RAVANA_TEXTURE_EVENTS", Rule::OnUnlessZero);
 
 /// A buffer's dimension in a resource description's first word.
 const BUFFER: u32 = 1;
@@ -107,19 +117,24 @@ const SLOTS: usize = 6;
 /// Whether the events' line was given to the meter.
 static TELLING: AtomicBool = AtomicBool::new(false);
 
-/// Whether the tests serve placed views at their events whatever the
-/// switch says.
 #[cfg(test)]
-pub(crate) static TESTED: AtomicBool = AtomicBool::new(false);
+thread_local! {
+    /// Whether a test on this thread serves placed views at their events;
+    /// the other tests of a run leave them to the texture pass.
+    pub(crate) static TESTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
 
-/// Whether placed views are served at their events: the switch, or a test
-/// that turned them on.
+/// Whether placed views are served at their events: as the switch says,
+/// on unless 0; in tests only where a test on this thread has them.
 pub fn on() -> bool {
     #[cfg(test)]
-    if TESTED.load(Ordering::Relaxed) {
-        return true;
+    {
+        TESTED.get()
     }
-    EVENTS.on()
+    #[cfg(not(test))]
+    {
+        EVENTS.on()
+    }
 }
 
 /// The address a placed view's description names, its words 10 and 11.
@@ -214,8 +229,8 @@ pub fn drain(host: &Host, list: &mut HostList, until: Option<Instant>, baking: b
 /// Serves `event` on `list` of `host`: the placed texture's copy made from
 /// the level the view shows, filled from the writer it aliases or its
 /// upload asked, a texture filled again taken as never uploaded, and the
-/// slot written made again for draws, showing the stand-in until the
-/// upload has landed but for a bake.
+/// slot written made again for draws, keeping what it showed until the
+/// copy is filled but for a bake's, readied by the bake's own submission.
 fn serve(host: &Host, list: &mut HostList, event: Event, baking: bool) {
     let Some(object) = super::placed::placed_texture(event.address, &event.resource) else {
         return;
@@ -227,17 +242,14 @@ fn serve(host: &Host, list: &mut HostList, event: Event, baking: bool) {
     if event.kind == Kind::Again {
         copy.refill();
     }
-    let number = list.number();
     let remade = crate::descriptor::heap::holding(event.handle, |heap, slot| {
         let Some(pc) = heap.card_side() else {
             return false;
         };
         if baking {
-            rebuild_slot(host, &pc, heap, slot, true);
+            readied_by_list(|| rebuild_slot(host, &pc, heap, slot, true));
         } else {
-            standin::after(Until::List(number), false, || {
-                rebuild_slot(host, &pc, heap, slot, true);
-            });
+            rebuild_slot(host, &pc, heap, slot, true);
         }
         true
     });
@@ -257,8 +269,9 @@ fn serve(host: &Host, list: &mut HostList, event: Event, baking: bool) {
 
 /// Asks `list` for the upload of `copy`, the copy of the title texture at
 /// `object`: in the list's own submission for a bake, else ahead of the
-/// lists where it may, the stand-in shown until it has landed. Whether it
-/// was asked.
+/// lists where it may, the slots naming it held on what they showed until
+/// it has landed, and any stand-in the texture pass made of it waiting for
+/// that landing. Whether it was asked.
 fn ask(list: &mut HostList, object: usize, copy: &Arc<PcTexture>, baking: bool) -> bool {
     let asked = if baking {
         unsafe { copies::ask_upload_now(list, object) }

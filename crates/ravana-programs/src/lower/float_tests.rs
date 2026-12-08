@@ -12,13 +12,14 @@
 //! forms save, and what is refused, by reason.
 
 use super::card::{
-    LANES, LOADED, STORED, gpus_of_wave, lanes_ran, lowered, lowered_for, validated,
+    LANES, LOADED, STORED, gpus_of_wave, lanes_ran, lowered, lowered_for, validated, validated_with,
 };
 use super::checks::{
     A, B, C, Case, D, GROUP, INTEGER_MODIFIERS, INTEGER_RESULT, Mods, NEGATIVE_ZERO, NVIDIA, RDNA,
     Want, among, check_all, check_folded, check_nvidia, extreme, floats, half_toward_zero, host,
     is_nan, medians, narrow, program, turned,
 };
+use super::options::LowerSwitches;
 use crate::encode::{
     Random, SDWA, int, sdwa, sop1, vgpr, vop1, vop2, vop3, vop3_carry, vop3_three, vopc,
 };
@@ -800,6 +801,94 @@ fn legacy_multiply_adds_round_once() {
             ]
         },
     )]);
+}
+
+/// The lanes of the sign-of-zero case: integer factors, zero among them,
+/// beside floats the product is compared with, each zero of either sign
+/// among them; then seeded small factors and numbers.
+fn zero_sign_lanes() -> Vec<[u32; 4]> {
+    let float = |x: f32| x.to_bits();
+    let factor = |x: i32| x.cast_unsigned();
+    let mut lanes = vec![
+        [factor(0), factor(-5), float(-0.0), 7],
+        [factor(-5), factor(0), float(0.0), 7],
+        [factor(0), factor(0), float(-1.0), 7],
+        [factor(3), factor(-4), float(-12.0), 7],
+        [factor(-3), factor(4), float(-11.5), 7],
+        [factor(7), factor(0), float(0.25), 7],
+        [factor(-2), factor(0), float(-0.0), 7],
+        [factor(0), factor(9), float(0.0), 7],
+    ];
+    let mut random = Random(0x0DDB_A11C_0FFE_E000);
+    while lanes.len() < 2 * GROUP {
+        let bits = random.next();
+        let small = |shift: u32| factor(i32::try_from((bits >> shift) & 15).unwrap() - 8);
+        let compared = (f32::from(u8::try_from((bits >> 8) & 255).unwrap()) - 128.0) / 4.0;
+        lanes.push([small(0), small(4), compared.to_bits(), 7]);
+    }
+    lanes
+}
+
+/// A legacy product of two finite factors, integers made floats, read by
+/// a float compare alone, whose sign of zero no use can show, may be the
+/// host's plain product: whether it is below a float, chosen as 1 or 0,
+/// is the console's in every lane, zero factors and zeros of either sign
+/// included; the same product stored keeps the console's +0.
+#[test]
+fn legacy_products_a_compare_alone_reads() {
+    let body = vec![
+        vop1("v_cvt_f32_i32", SCRATCH, vgpr(LOADED)),
+        vop1("v_cvt_f32_i32", SCRATCH + 1, vgpr(LOADED + 1)),
+        vop2("v_mul_legacy_f32", SCRATCH + 2, vgpr(SCRATCH), SCRATCH + 1),
+        vop1("v_mov_b32", SCRATCH + 3, int(1)),
+        vopc("v_cmp_lt_f32", vgpr(SCRATCH + 2), LOADED + 2),
+        vop2("v_cndmask_b32", STORED, int(0), SCRATCH + 3),
+        vop2("v_mul_legacy_f32", STORED + 1, vgpr(SCRATCH), SCRATCH + 1),
+    ];
+    check_all(&[Case::dwords(
+        "legacy products a compare alone reads",
+        body,
+        zero_sign_lanes(),
+        |[a, b, c, d]| {
+            let factor = |x: u32| {
+                let whole = x.cast_signed();
+                f32::from(i16::try_from(whole).unwrap())
+            };
+            let product = legacy(factor(a), factor(b));
+            [
+                Want::Bits(u32::from(product < f32::from_bits(c))),
+                Want::of(product),
+                Want::Bits(d),
+                Want::Bits(d),
+            ]
+        },
+    )]);
+}
+
+/// For an NVIDIA host, a legacy product a float compare alone reads is the
+/// host's multiply, and keeps its test for 0 where the switches turn
+/// `zero_signs` off, a larger program.
+#[test]
+fn zero_signs_off_keeps_every_test() {
+    let native = program(&[
+        vop1("v_cvt_f32_i32", SCRATCH, vgpr(LOADED)),
+        vop1("v_cvt_f32_i32", SCRATCH + 1, vgpr(LOADED + 1)),
+        vop2("v_mul_legacy_f32", SCRATCH + 2, vgpr(SCRATCH), SCRATCH + 1),
+        vop1("v_mov_b32", SCRATCH + 3, int(1)),
+        vopc("v_cmp_lt_f32", vgpr(SCRATCH + 2), LOADED + 2),
+        vop2("v_cndmask_b32", STORED, int(0), SCRATCH + 3),
+    ]);
+    let size = |zero_signs| {
+        let switches = LowerSwitches {
+            zero_signs,
+            ..LowerSwitches::default()
+        };
+        validated_with(&native, host(NVIDIA), switches)
+            .finished
+            .container
+            .len()
+    };
+    assert!(size(true) < size(false));
 }
 
 /// `v_fmamk_f32`, `v_madak_f32` and the long forms with source and output

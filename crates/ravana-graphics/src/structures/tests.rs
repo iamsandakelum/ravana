@@ -14,7 +14,8 @@ use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_CURRENT_SIZE,
-    D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC,
+    D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC, D3D12_RAYTRACING_GEOMETRY_DESC,
+    D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES,
 };
 
 use super::book::submitted;
@@ -22,9 +23,9 @@ use super::nameless::Why;
 use super::slabs::{Need, beyond, fitting, give_range, let_go, scratch_size, take_range};
 use super::{
     ALLOW_COMPACTION, ALLOW_UPDATE, BLOCKS, BOOK, BUILDS, COMPACTED, COPIED_FLOATS, COPIED_INDICES,
-    COUNTS, GIVEN, Inputs, Instances, Job, PAST, Refusal, TOP_ALIKE, TOP_BUILDS, TOP_INSTANCES,
-    Triangles, UNCOMPACTED, UNPACKED_INDICES, UNPACKED_POSITIONS, UPDATE, UPDATES, at, block_made,
-    bounded_transform, given_back, overlapping, record_copy, record_jobs, shape_of,
+    COUNTS, GIVEN, Inputs, Instances, Job, PAST, Positions, Ready, Refusal, TOP_ALIKE, TOP_BUILDS,
+    TOP_INSTANCES, Triangles, UNCOMPACTED, UNPACKED_INDICES, UNPACKED_POSITIONS, UPDATE, UPDATES,
+    at, block_made, bounded_transform, given_back, overlapping, record_copy, record_jobs, shape_of,
 };
 use crate::list::host::HostList;
 use crate::memory::factory::{Kind, make};
@@ -156,9 +157,11 @@ fn transforms_past_bounds_become_zeros() {
 }
 
 /// The host builds from 16 and 32-bit indices or none, and from the
-/// position formats of DXR 1.1 with their components' bytes; the
-/// console's packed indices as 16-bit ones and its quantised positions of
-/// 8 bytes once unpacked; other formats are refused.
+/// position formats of DXR 1.1 with their components' bytes, positions of
+/// 32-bit floats copied as they are and of two or four 16-bit floats as
+/// three 32-bit ones; the console's packed indices as 16-bit ones and its
+/// quantised positions of 8 bytes once unpacked; other formats are
+/// refused.
 #[test]
 fn formats_the_host_builds_from() {
     let triangles = |index_format, vertex_format| Triangles {
@@ -172,7 +175,7 @@ fn formats_the_host_builds_from() {
             (
                 sizes,
                 (shape.component, shape.vertex_bytes),
-                (shape.packed, shape.quantised),
+                (shape.packed, shape.positions == Positions::Quantised),
             )
         })
     };
@@ -184,6 +187,31 @@ fn formats_the_host_builds_from() {
     assert_eq!(read(57, 16), Ok(((57, 2), (4, 8), (false, true))));
     assert_eq!(read(41, 6), Err(Refusal::Format));
     assert_eq!(read(57, 2), Err(Refusal::Format));
+    let copied =
+        |vertex_format| shape_of(&triangles(57, vertex_format)).map(|shape| shape.positions);
+    assert_eq!(copied(6), Ok(Positions::Floats));
+    assert_eq!(copied(10), Ok(Positions::Halves));
+    assert_eq!(copied(34), Ok(Positions::Halves));
+    assert_eq!(copied(35), Ok(Positions::Plain));
+}
+
+/// What an update must find alike holds the title address of each
+/// geometry's indices, spec 15 3.5.5: two bottom levels alike but for
+/// where their indices lie differ, so an update from one to the other is
+/// built whole; the same address gives the same shape.
+#[test]
+fn an_update_needs_its_indices_where_they_were() {
+    let geometry = D3D12_RAYTRACING_GEOMETRY_DESC {
+        Type: D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES,
+        ..D3D12_RAYTRACING_GEOMETRY_DESC::default()
+    };
+    let ready = |indices: u64| Ready {
+        geometries: vec![geometry],
+        topology: vec![indices],
+        ..Ready::default()
+    };
+    assert_eq!(ready(0x1000).shape(), ready(0x1000).shape());
+    assert_ne!(ready(0x1000).shape(), ready(0x2000).shape());
 }
 
 /// A structure whose bytes meet another's ends it: the one before it that
@@ -1064,5 +1092,98 @@ fn what_a_list_builds_is_seen_at_once_with_the_switch_off() {
     assert!(list.structures().is_empty());
     super::book::UNORDERED_TESTED.set(false);
     list.recycle();
+    assert_eq!(crate::removal::layer_messages(host.device()), None);
+}
+
+/// A level is cut where one job meets another's work in place: an update
+/// reading a structure a job before it in the run updates in place, and
+/// an update in place of one a job before it in the run reads, begin runs
+/// of their own; builds and updates into other destinations share a run.
+#[test]
+fn work_in_place_is_cut_apart() {
+    let (x, y, z) = (0x7E80_0000_0000_u64, 0x7E80_0010_0000, 0x7E80_0020_0000);
+    let update = |destination, source| {
+        job(
+            destination,
+            ALLOW_UPDATE | UPDATE,
+            source,
+            Inputs::Bottom(Vec::new()),
+        )
+    };
+    let built = |destination| job(destination, 0, 0, Inputs::Bottom(Vec::new()));
+    let jobs = [update(x, x), update(y, x), built(z), update(x, x), built(z)];
+    let level: Vec<&Job> = jobs.iter().collect();
+    let runs: Vec<Vec<u64>> = super::apart(&level)
+        .iter()
+        .map(|run| run.iter().map(|job| job.destination).collect())
+        .collect();
+    assert_eq!(runs, [vec![x], vec![y, z], vec![x, z]]);
+    assert_eq!(super::apart(&[]).len(), 0);
+}
+
+/// A level's builds are cut into chunks of at most 64; with the cost
+/// budget also of at most 32 MiB of scratch and 8 ms of estimate, a build
+/// past either alone, the level then taking its largest chunk's scratch,
+/// as each chunk starts at the buffer's start once the one before ended;
+/// without it every build's, in chunks of 64 alone.
+#[test]
+fn chunks_hold_their_count_scratch_and_estimate() {
+    let mib = 1_u64 << 20;
+    let sizes = [
+        (10 * mib, 1_000_000),
+        (10 * mib, 1_000_000),
+        (20 * mib, 1_000_000),
+        (40 * mib, 100),
+        (mib, 7_000_000),
+        (mib, 2_000_000),
+    ];
+    let cuts = super::chunked(&sizes, true);
+    assert_eq!(cuts, [0..2, 2..3, 3..4, 4..5, 5..6]);
+    assert_eq!(super::scratch_of(&sizes, &cuts, true), 40 * mib);
+    let plain = super::chunked(&sizes, false);
+    assert_eq!((plain.len(), plain.first()), (1, Some(&(0..6))));
+    assert_eq!(super::scratch_of(&sizes, &plain, false), 82 * mib);
+    let many = [(0, 0); 130];
+    for costed in [true, false] {
+        assert_eq!(super::chunked(&many, costed), [0..64, 64..128, 128..130]);
+    }
+    assert_eq!(super::chunked(&[], true).len(), 0);
+}
+
+/// On the card: a list's structure work counts the estimate of what is
+/// recorded on it, a level's builds and then a copy, none of it past what
+/// goes to the card only alone; the tests can give a list any, and a list
+/// taken afresh holds none.
+#[test]
+fn a_list_counts_its_structure_work_on_the_card() {
+    let _turn = crate::tests::host::CARD
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    if crate::rays::dxr_1_1().is_none() {
+        return;
+    }
+    let vertices = [0.0_f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+    let indices = [0_u16, 1, 2, 0];
+    let (bottom, copied) = (0x7EA0_0000_0000_u64, 0x7EA0_0010_0000_u64);
+    let mut list = HostList::fresh(host).unwrap();
+    assert_eq!(list.structure_work(), (0, false));
+    let built = job(
+        bottom,
+        0,
+        0,
+        Inputs::Bottom(vec![triangle(&vertices, &indices)]),
+    );
+    recorded(host, &mut list, &[built], false);
+    let (nanos, alone) = list.structure_work();
+    assert!(nanos >= super::cost::bottom(1, false) && !alone, "{nanos}");
+    copied_now(host, &mut list, (copied, bottom), false);
+    assert!(list.structure_work().0 > nanos);
+    list.set_structure_work(60_000_000, true);
+    assert_eq!(list.structure_work(), (60_000_000, true));
+    ran(host, list);
+    assert_eq!(HostList::fresh(host).unwrap().structure_work(), (0, false));
     assert_eq!(crate::removal::layer_messages(host.device()), None);
 }
