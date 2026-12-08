@@ -5,7 +5,7 @@
 //! the same work reads structures not built yet.
 
 use super::super::frozen;
-use super::{Found, Mode, RUNS, Replay, Sending, meshes, on_the_card};
+use super::{Found, Mode, RUNS, Replay, Sending, Watch, meshes, on_the_card, stretch};
 
 /// The runs' sending: each neighbouring pair of a frame's lists swapped by
 /// a chance in four, nothing beside, no bursts.
@@ -14,6 +14,7 @@ const AS_RUN: Sending = Sending {
     beside: false,
     heavy: false,
     wide: 0,
+    watch: Watch::Loose,
 };
 
 /// Each lost run replayed in `mode`, its frames sent as the runs sent
@@ -44,7 +45,8 @@ fn replayed(mode: Mode) -> Option<Vec<(&'static str, Found)>> {
 /// On the card: the structure work of each run lost on the 7th, replayed as
 /// Ravana runs now, never reads a structure no list sent before it built,
 /// names no bottom level the card had not built yet in its order, keeps
-/// the card past 250 ms over no chunk and loses no card.
+/// the card past a second over no chunk and loses no card; chunks past
+/// 250 ms are told, as other processes' work on the card counts in them.
 #[test]
 fn lost_runs_replayed_never_read_unbuilt_on_the_card() {
     let Some(found) = replayed(Mode::Ordered) else {
@@ -53,13 +55,9 @@ fn lost_runs_replayed_never_read_unbuilt_on_the_card() {
     for (name, found) in found {
         assert!(found.frames > 0 && found.lists > found.frames, "{name}");
         assert_eq!(
-            (
-                found.unbuilt_reads,
-                found.named_before_built,
-                found.stuck_chunks
-            ),
-            (0, 0, 0),
-            "{name}"
+            (found.unbuilt_reads, found.named_before_built),
+            (0, 0),
+            "{name}: {found:?}"
         );
     }
 }
@@ -95,7 +93,6 @@ fn lost_runs_replayed_unordered_name_unbuilt_on_the_card() {
         .map(|(_, found)| found.named_before_built)
         .sum();
     assert!(named > 0, "{found:?}");
-    assert!(found.iter().all(|(_, found)| found.stuck_chunks == 0));
 }
 
 /// What a stress holds to beside the replays' own: every list holding
@@ -172,6 +169,7 @@ fn stressed_on_the_card() {
         beside: true,
         heavy: true,
         wide: 150,
+        watch: Watch::Strict,
     };
     let expect = Expect {
         beside: true,
@@ -189,6 +187,7 @@ fn stressed_shuffled_alone_on_the_card() {
         beside: false,
         heavy: false,
         wide: 0,
+        watch: Watch::Strict,
     };
     let expect = Expect {
         beside: false,
@@ -207,6 +206,7 @@ fn stressed_beside_alone_on_the_card() {
         beside: true,
         heavy: false,
         wide: 0,
+        watch: Watch::Strict,
     };
     let expect = Expect {
         beside: true,
@@ -225,6 +225,7 @@ fn stressed_heavy_alone_on_the_card() {
         beside: false,
         heavy: true,
         wide: 0,
+        watch: Watch::Strict,
     };
     let expect = Expect {
         beside: false,
@@ -243,10 +244,41 @@ fn stressed_ring_alone_on_the_card() {
         beside: false,
         heavy: false,
         wide: 300,
+        watch: Watch::Strict,
     };
     let expect = Expect {
         beside: false,
         filled: true,
     };
     stressed(sending, (seconds_or(20), 17), expect);
+}
+
+/// On the card, host structures' memory bound 48 MiB past what they hold
+/// as the replay begins, against frames of twenty builds each: bottom
+/// levels past the bound wait for a later frame, counted, and nothing is
+/// read unbuilt or named before built, though once the ring is full those
+/// whose inputs cannot be kept go past the bound.
+#[test]
+fn builds_past_the_memory_bound_wait_on_the_card() {
+    let meshes = meshes(23, 48, 0);
+    let [held_before, _, _] = super::super::budget::memory_figures();
+    let bound = std::cell::Cell::new(0_u64);
+    let Some(outcome) = on_the_card(Mode::Ordered, |host| {
+        let replay = Replay::new(host, (Mode::Ordered, AS_RUN), (&meshes, 0), 29);
+        bound.set(super::super::card_bytes() + (48 << 20));
+        super::super::BOUND_TESTED.set(Some(bound.get()));
+        let found = replay.run(&[stretch(60, [1_200, 0, 0, 0, 60, 6_000, 0])]);
+        super::super::BOUND_TESTED.set(None);
+        found
+    }) else {
+        return;
+    };
+    let found = outcome.unwrap_or_else(|why| panic!("the bound's replay failed: {why}"));
+    let [held_after, _, _] = super::super::budget::memory_figures();
+    assert!(held_after > held_before && found.held > 0, "{found:?}");
+    assert_eq!(
+        (found.unbuilt_reads, found.named_before_built),
+        (0, 0),
+        "{found:?}"
+    );
 }
