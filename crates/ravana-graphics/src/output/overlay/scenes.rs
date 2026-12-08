@@ -162,6 +162,7 @@ pub(super) fn figures() -> Figures {
             (Pool::Unnamed, 4_216 << 20),
         ],
         left: 0,
+        warming: None,
     }
 }
 

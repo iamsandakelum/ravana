@@ -2463,6 +2463,17 @@ impl HostList {
         crate::output::card_times::queue_of(self.card_times.as_ref())
     }
 
+    /// Notes the host queue `which` as the one its run goes to, for its
+    /// stamps of the card's clock.
+    pub fn placed_on(&mut self, which: crate::host::HostQueue) {
+        crate::output::card_times::placed(&mut self.card_times, which);
+    }
+
+    /// The host queue its run was noted as going to, the main one for none.
+    pub fn placed_queue(&self) -> crate::host::HostQueue {
+        crate::output::card_times::host_of(self.card_times.as_ref())
+    }
+
     /// Its number, which its name for the removal records holds.
     pub const fn number(&self) -> u64 {
         self.number
