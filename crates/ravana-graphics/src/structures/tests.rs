@@ -1120,3 +1120,70 @@ fn work_in_place_is_cut_apart() {
     assert_eq!(runs, [vec![x], vec![y, z], vec![x, z]]);
     assert_eq!(super::apart(&[]).len(), 0);
 }
+
+/// A level's builds are cut into chunks of at most 64; with the cost
+/// budget also of at most 32 MiB of scratch and 8 ms of estimate, a build
+/// past either alone, the level then taking its largest chunk's scratch,
+/// as each chunk starts at the buffer's start once the one before ended;
+/// without it every build's, in chunks of 64 alone.
+#[test]
+fn chunks_hold_their_count_scratch_and_estimate() {
+    let mib = 1_u64 << 20;
+    let sizes = [
+        (10 * mib, 1_000_000),
+        (10 * mib, 1_000_000),
+        (20 * mib, 1_000_000),
+        (40 * mib, 100),
+        (mib, 7_000_000),
+        (mib, 2_000_000),
+    ];
+    let cuts = super::chunked(&sizes, true);
+    assert_eq!(cuts, [0..2, 2..3, 3..4, 4..5, 5..6]);
+    assert_eq!(super::scratch_of(&sizes, &cuts, true), 40 * mib);
+    let plain = super::chunked(&sizes, false);
+    assert_eq!((plain.len(), plain.first()), (1, Some(&(0..6))));
+    assert_eq!(super::scratch_of(&sizes, &plain, false), 82 * mib);
+    let many = [(0, 0); 130];
+    for costed in [true, false] {
+        assert_eq!(super::chunked(&many, costed), [0..64, 64..128, 128..130]);
+    }
+    assert_eq!(super::chunked(&[], true).len(), 0);
+}
+
+/// On the card: a list's structure work counts the estimate of what is
+/// recorded on it, a level's builds and then a copy, none of it past what
+/// goes to the card only alone; the tests can give a list any, and a list
+/// taken afresh holds none.
+#[test]
+fn a_list_counts_its_structure_work_on_the_card() {
+    let _turn = crate::tests::host::CARD
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    if crate::rays::dxr_1_1().is_none() {
+        return;
+    }
+    let vertices = [0.0_f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+    let indices = [0_u16, 1, 2, 0];
+    let (bottom, copied) = (0x7EA0_0000_0000_u64, 0x7EA0_0010_0000_u64);
+    let mut list = HostList::fresh(host).unwrap();
+    assert_eq!(list.structure_work(), (0, false));
+    let built = job(
+        bottom,
+        0,
+        0,
+        Inputs::Bottom(vec![triangle(&vertices, &indices)]),
+    );
+    recorded(host, &mut list, &[built], false);
+    let (nanos, alone) = list.structure_work();
+    assert!(nanos >= super::cost::bottom(1, false) && !alone, "{nanos}");
+    copied_now(host, &mut list, (copied, bottom), false);
+    assert!(list.structure_work().0 > nanos);
+    list.set_structure_work(60_000_000, true);
+    assert_eq!(list.structure_work(), (60_000_000, true));
+    ran(host, list);
+    assert_eq!(HostList::fresh(host).unwrap().structure_work(), (0, false));
+    assert_eq!(crate::removal::layer_messages(host.device()), None);
+}

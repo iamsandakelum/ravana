@@ -63,6 +63,7 @@
 pub(crate) mod book;
 mod budget;
 pub(crate) mod chunks;
+mod cost;
 mod decode;
 mod instances;
 mod nameless;
@@ -71,6 +72,7 @@ mod posted;
 mod reserved;
 mod slabs;
 mod stamps;
+mod timing;
 mod top;
 
 #[cfg(test)]
@@ -166,6 +168,14 @@ const CUT: u64 = 256;
 
 /// The most builds a chunk of a level's builds holds.
 const CHUNK_BUILDS: usize = 64;
+
+/// The most scratch a chunk of a level's builds takes with the cost
+/// budget, one build taking more going alone.
+const CHUNK_SCRATCH: u64 = 32 << 20;
+
+/// The most nanoseconds of estimate a chunk of a level's builds holds with
+/// the cost budget, one build holding more going alone.
+const CHUNK_NANOS: u64 = 8_000_000;
 
 /// What a list keeps alive.
 type Kept = Arc<dyn std::any::Any + Send + Sync>;
@@ -300,10 +310,16 @@ pub enum Refusal {
     NoRoom,
     /// No upload or scratch memory.
     NoMemory,
+    /// A bottom level estimated to keep the card past what it may run at
+    /// once (`budget`).
+    Costly,
+    /// A structure whose build once kept the card past 250 ms, never built
+    /// again (`timing`).
+    Quarantined,
 }
 
 /// Every refusal, in the order [`REFUSED`] counts them.
-const REFUSALS: [Refusal; 11] = [
+const REFUSALS: [Refusal; 13] = [
     Refusal::Boxes,
     Refusal::Empty,
     Refusal::Unreadable,
@@ -315,6 +331,8 @@ const REFUSALS: [Refusal; 11] = [
     Refusal::NoSource,
     Refusal::NoRoom,
     Refusal::NoMemory,
+    Refusal::Costly,
+    Refusal::Quarantined,
 ];
 
 /// A build the title asked for, read at the call.
@@ -447,7 +465,7 @@ const LEVELS: usize = 21;
 static BLOCKS: Mutex<BTreeMap<u64, u64>> = Mutex::new(BTreeMap::new());
 
 /// Structures not built since the start, in [`REFUSALS`]' order.
-static REFUSED: [AtomicU64; 11] = [const { AtomicU64::new(0) }; 11];
+static REFUSED: [AtomicU64; 13] = [const { AtomicU64::new(0) }; 13];
 
 /// Whether the structures' line was given to the meter.
 static TELLING: AtomicBool = AtomicBool::new(false);
@@ -517,11 +535,13 @@ pub fn given_back(memory: u64) {
 }
 
 /// Records `jobs` at this place of the title's `list`, rehydrates when
-/// `rehydrate`, as the frame's budget gives them (`budget`): the bottom
-/// levels earlier calls left waiting that now fit first, then this call's
-/// that fit, the rest waiting for a later frame; nothing without host
-/// structures, and nothing but a count on a list that is not Ravana's or
-/// has no PC list.
+/// `rehydrate`, as the frame's budget gives them (`budget`), an update
+/// counted as one where the list finds a structure built for updates at
+/// its source: the bottom levels earlier calls left waiting that now fit
+/// first, then this call's that fit, the rest waiting for a later frame,
+/// and those estimated past what the card may run at once refused; nothing
+/// without host structures, and nothing but a count on a list that is not
+/// Ravana's or has no PC list.
 pub fn build(list: usize, jobs: Vec<Job>, rehydrate: bool) {
     if jobs.is_empty() || !on() {
         return;
@@ -530,7 +550,22 @@ pub fn build(list: usize, jobs: Vec<Job>, rehydrate: bool) {
         crate::output::meter::add_speaker(speak);
     }
     at_place(list, move |host, current| {
-        let (earlier, now) = budget::split(jobs, rehydrate);
+        let (quarantined, jobs): (Vec<Job>, Vec<Job>) = jobs
+            .into_iter()
+            .partition(|job| timing::quarantined(job.destination));
+        for job in &quarantined {
+            refuse(current, job.destination, Refusal::Quarantined);
+        }
+        let runs_as_update = |job: &Job| {
+            job.flags & UPDATE != 0
+                && job.source != 0
+                && book::get(current, job.source)
+                    .is_some_and(|standing| standing.flags & ALLOW_UPDATE != 0)
+        };
+        let (earlier, now, costly) = budget::split(jobs, rehydrate, &runs_as_update);
+        for job in &costly {
+            refuse_costly(current, job);
+        }
         let (rehydrates, builds): (Vec<_>, Vec<_>) =
             earlier.into_iter().partition(|(_, rehydrated)| *rehydrated);
         for (waited, rehydrated) in [(builds, false), (rehydrates, true)] {
@@ -543,6 +578,25 @@ pub fn build(list: usize, jobs: Vec<Job>, rehydrate: bool) {
             record_jobs(host, current, &now, rehydrate);
         }
     });
+}
+
+/// Refuses on `list` the bottom level `job`, estimated past what the card
+/// may run at once, warning of it with what it holds the first 16 times.
+fn refuse_costly(list: &mut HostList, job: &Job) {
+    refuse(list, job.destination, Refusal::Costly);
+    let count = REFUSED[11].load(Ordering::Relaxed);
+    if count <= 16 {
+        let geometries = match &job.inputs {
+            Ok(Inputs::Bottom(geometries)) => geometries.len(),
+            _ => 0,
+        };
+        let triangles: u64 = match &job.inputs {
+            Ok(Inputs::Bottom(geometries)) => geometries.iter().map(cost::triangles_of).sum(),
+            _ => 0,
+        };
+        let ms = cost::of_job(job, false) / 1_000_000;
+        tracing::warn!(target: "d3d12", destination = format_args!("{:#x}", job.destination), geometries, triangles, ms, count, "a bottom level estimated past what the card may run at once is not built");
+    }
 }
 
 /// Records at this place of the title's `list` a copy of the structure at
@@ -824,7 +878,7 @@ fn record_level(host: &Host, list: &mut HostList, jobs: &[&Job], rehydrate: bool
         .iter()
         .filter_map(|(job, made)| placed(host, list, (device, job, made), rehydrate))
         .collect();
-    let scratch_bytes: u64 = placed.iter().map(|one| one.scratch).sum();
+    let (cuts, scratch_bytes) = cut_level(&placed);
     let scratch = (scratch_bytes > 0)
         .then(|| slabs::scratch(host, scratch_bytes))
         .flatten();
@@ -841,10 +895,10 @@ fn record_level(host: &Host, list: &mut HostList, jobs: &[&Job], rehydrate: bool
         }
         return;
     };
-    built(
+    record_built(
         host,
-        (&newest, list.number()),
-        &placed,
+        (list, &newest),
+        (&placed, &cuts),
         (&scratch, written.as_ref(), table.as_deref()),
     );
     let stamped: Vec<(u32, u32)> = placed
@@ -914,18 +968,56 @@ fn copied(host: &Host, newest: &ID3D12GraphicsCommandList4, placed: &[Placed]) {
     }
 }
 
+/// Records on `list` of `host`, through its `newest` interface, the builds
+/// `placed` cut into `cuts` as [`built`] does, their estimate counted as
+/// the list's structure work, and with the cost budget their chunks timed
+/// on the card (`timing`), what is timed held by the list until its reset.
+fn record_built(
+    host: &Host,
+    (list, newest): (&mut HostList, &ID3D12GraphicsCommandList4),
+    (placed, cuts): (&[Placed], &[std::ops::Range<usize>]),
+    (scratch, written, table): (&Buffer, Option<&Written>, Option<&instances::Fill>),
+) {
+    let (nanos, alone) = placed.iter().map(|one| timing::learnt(one.cost())).fold(
+        (0_u64, false),
+        |(sum, alone), cost| {
+            (
+                sum.saturating_add(cost),
+                alone || cost > budget::ALONE_NANOS,
+            )
+        },
+    );
+    list.add_structure_work(nanos, alone);
+    let mut timed = budget::costed()
+        .then(|| timing::Level::begin(host))
+        .flatten();
+    built(
+        host,
+        (newest, list.number()),
+        (placed, cuts),
+        (scratch, written, table),
+        timed.as_mut(),
+    );
+    if let Some(level) = timed {
+        list.keep_alive(Arc::new(level) as Kept);
+    }
+}
+
 /// Records on `newest`, of `host`, the PC list numbered `number`, the
 /// builds `placed` with `scratch`: first, after a wait for every unordered
 /// access, as the top levels' arrays are written in place, the passes
 /// writing what the builds read, the console's bytes `written` unpacks and
 /// the host instances the top levels make from `table`, as one chunk, then
-/// another wait, the builds in chunks of at most [`CHUNK_BUILDS`], each
-/// named for the removal records, and another wait.
+/// another wait, the builds in the chunks `cuts` gives ([`chunked`]), each
+/// named for the removal records, with the cost budget a wait between them
+/// and each chunk's scratch from the buffer's start, each chunk's card time
+/// stamped into `timed` where it is given (`timing`), and another wait.
 fn built(
     host: &Host,
     (newest, number): (&ID3D12GraphicsCommandList4, u64),
-    placed: &[Placed],
+    (placed, cuts): (&[Placed], &[std::ops::Range<usize>]),
     (scratch, written, table): (&Buffer, Option<&Written>, Option<&instances::Fill>),
+    mut timed: Option<&mut timing::Level>,
 ) {
     let wait = crate::list::barrier::every_access();
     let making: Vec<instances::Making> = placed.iter().filter_map(|one| one.making).collect();
@@ -959,18 +1051,96 @@ fn built(
     } else {
         chunks::Kind::Bottoms
     };
-    let count = placed.len().div_ceil(CHUNK_BUILDS);
+    let apart = budget::costed();
+    let count = cuts.len();
     let mut at = 0;
-    for (place, chunk) in placed.chunks(CHUNK_BUILDS).enumerate() {
+    for (place, cut) in cuts.iter().enumerate() {
+        if apart && place > 0 {
+            unsafe { newest.ResourceBarrier(std::slice::from_ref(&wait)) };
+            at = 0;
+        }
+        let chunk = &placed[cut.clone()];
         let items = chunk.iter().map(Placed::item).collect();
-        chunks::begin(newest, number, (kind, (place + 1, count)), items);
+        let named = chunks::begin(newest, number, (kind, (place + 1, count)), items);
+        if let Some(level) = timed.as_deref_mut() {
+            let nanos = chunk
+                .iter()
+                .map(|one| timing::learnt(one.cost()))
+                .fold(0, u64::saturating_add);
+            let alone = (chunk.len() == 1).then(|| chunk[0].destination);
+            level.before(newest, (nanos, named, alone));
+        }
         for one in chunk {
             record_build(newest, one, scratch.gpu + at);
             at += one.scratch;
         }
+        if let Some(level) = timed.as_deref() {
+            level.after(newest);
+        }
         chunks::end(newest);
     }
     unsafe { newest.ResourceBarrier(std::slice::from_ref(&wait)) };
+    if let Some(level) = timed.as_deref() {
+        level.resolve(newest);
+    }
+}
+
+/// The chunks the builds `placed` are cut into and the scratch they take,
+/// as the cost budget says ([`chunked`], [`scratch_of`]).
+fn cut_level(placed: &[Placed]) -> (Vec<std::ops::Range<usize>>, u64) {
+    let sizes: Vec<(u64, u64)> = placed
+        .iter()
+        .map(|one| (one.scratch, timing::learnt(one.cost())))
+        .collect();
+    let costed = budget::costed();
+    let cuts = chunked(&sizes, costed);
+    let scratch = scratch_of(&sizes, &cuts, costed);
+    (cuts, scratch)
+}
+
+/// Builds of the `sizes` given, each its scratch and its estimate, cut in
+/// order into chunks of at most [`CHUNK_BUILDS`]; with the cost budget,
+/// `costed`, also of at most [`CHUNK_SCRATCH`] of scratch and
+/// [`CHUNK_NANOS`] of estimate, a build past either going alone.
+fn chunked(sizes: &[(u64, u64)], costed: bool) -> Vec<std::ops::Range<usize>> {
+    let mut cuts = Vec::new();
+    let (mut start, mut scratch, mut nanos) = (0, 0_u64, 0_u64);
+    for (at, &(bytes, cost)) in sizes.iter().enumerate() {
+        let over = costed
+            && (scratch.saturating_add(bytes) > CHUNK_SCRATCH
+                || nanos.saturating_add(cost) > CHUNK_NANOS);
+        if at > start && (at - start >= CHUNK_BUILDS || over) {
+            cuts.push(start..at);
+            (start, scratch, nanos) = (at, 0, 0);
+        }
+        scratch = scratch.saturating_add(bytes);
+        nanos = nanos.saturating_add(cost);
+    }
+    if start < sizes.len() {
+        cuts.push(start..sizes.len());
+    }
+    cuts
+}
+
+/// The scratch builds of the `sizes` given, cut into `cuts`, take: with
+/// the cost budget, `costed`, their largest chunk's, as each chunk's
+/// builds start at the buffer's start once the one before has ended; else
+/// every build's.
+fn scratch_of(sizes: &[(u64, u64)], cuts: &[std::ops::Range<usize>], costed: bool) -> u64 {
+    let of = |builds: &[(u64, u64)]| {
+        builds
+            .iter()
+            .map(|&(bytes, _)| bytes)
+            .fold(0, u64::saturating_add)
+    };
+    if costed {
+        cuts.iter()
+            .map(|cut| of(&sizes[cut.clone()]))
+            .max()
+            .unwrap_or(0)
+    } else {
+        of(sizes)
+    }
 }
 
 /// Records on `newest` the build `one` with its scratch at card address
@@ -1217,6 +1387,29 @@ struct Placed {
 }
 
 impl Placed {
+    /// The card's time its build is estimated to take (`cost`): a top
+    /// level's by its instances, a bottom level's by its triangles, an
+    /// update's where it starts from another structure.
+    fn cost(&self) -> u64 {
+        if self.top {
+            return cost::top(u64::from(self.count));
+        }
+        let triangles = self
+            .geometries
+            .iter()
+            .map(|geometry| {
+                let triangles = unsafe { geometry.Anonymous.Triangles };
+                let corners = if triangles.IndexFormat == DXGI_FORMAT_UNKNOWN {
+                    triangles.VertexCount
+                } else {
+                    triangles.IndexCount
+                };
+                u64::from(corners / 3)
+            })
+            .fold(0, u64::saturating_add);
+        cost::bottom(triangles, self.from.is_some())
+    }
+
     /// What the removal records' chunk of it tells of it.
     fn item(&self) -> chunks::Item {
         let (count, geometries) = if self.top {
@@ -1981,6 +2174,8 @@ fn compact_own(host: &Host, list: &mut HostList) {
         };
         let mode = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_COMPACT;
         unsafe { list4.CopyRaytracingAccelerationStructure(range.gpu(), built.gpu(), mode) };
+        budget::spend(cost::copy(built.len()));
+        list.add_structure_work(timing::learnt(cost::copy(built.len())), false);
         list.keep_alive(Arc::clone(&built) as Kept);
         list.keep_alive(Arc::clone(&range) as Kept);
         let stamp = stamps::next();
@@ -2045,6 +2240,8 @@ fn record_copy(host: &Host, list: &mut HostList, (to, from): (u64, u64), compact
         vec![item],
     );
     unsafe { list4.CopyRaytracingAccelerationStructure(range.gpu(), source.range.gpu(), mode) };
+    budget::spend(cost::copy(source.range.len()));
+    list.add_structure_work(timing::learnt(cost::copy(source.range.len())), false);
     let copy = source.copy.as_ref().and_then(|from| {
         let into = positions::take(host, from.len())?;
         positions::record_move(host, list4, from, &into);
@@ -2161,8 +2358,11 @@ fn speak_levels_and_given(counts: &[u64; 22]) {
 /// gave their memory back, the compactions with the bytes they took the
 /// ranges from and to and those made as clones for want of a compacted
 /// size, the compactions of Ravana's own with their bytes, those not
-/// built by why, those in the book, the buffers they lie in, the
-/// scratch made and kept and the title's blocks of structure memory;
+/// built by why, with the cost budget the ratio in thousandths the card's
+/// measured time taught, the chunks it measured past 100 ms and the
+/// addresses quarantined (`timing`), those in the book, the buffers they
+/// lie in, the scratch made and kept and the title's blocks of structure
+/// memory;
 /// then the levels recorded with the top levels' counts and what the
 /// builds were given ([`speak_levels_and_given`]); then the card's sample
 /// of the addresses instances naming none named, sorted by why.
@@ -2175,6 +2375,7 @@ fn speak(_frames: u64, long: bool) {
         .each_ref()
         .map(|count| count.load(Ordering::Relaxed));
     let (nameless, _) = instances::missed();
+    let (learnt_thousandths, slow_chunks, quarantined) = timing::figures();
     let (standing, blocks_bytes) = {
         let book = BOOK.lock().unwrap_or_else(PoisonError::into_inner);
         let blocks = BLOCKS.lock().unwrap_or_else(PoisonError::into_inner);
@@ -2219,6 +2420,11 @@ fn speak(_frames: u64, long: bool) {
         refused_no_source = refused[8],
         refused_no_room = refused[9],
         refused_no_memory = refused[10],
+        refused_costly = refused[11],
+        refused_quarantined = refused[12],
+        learnt_thousandths,
+        slow_chunks,
+        quarantined,
         standing,
         bound_built,
         bound_empty,
