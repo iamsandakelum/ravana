@@ -288,12 +288,12 @@ fn laddered(
     laddered_as(native, ladder, [0; 16])
 }
 
-/// The short key of the light clusters, a program the default order widens
-/// first.
-const CLUSTERS: u64 = 0xD3E5_B737_EA7C_C150;
+/// The short key of the sky probe fallback, a program the default order
+/// widens first.
+const SKY_PROBE: u64 = 0xB795_3A05_B189_DFC1;
 
-/// The short key of a tiled shadow renderer, a program the switch's lane
-/// pairs run two console lanes a host thread.
+/// The short key of a tiled shadow renderer, a program lane pairs run two
+/// console lanes a host thread.
 const PAIRED: u64 = 0xF133_E35E_FED2_A48A;
 
 /// The short key of a tree cull, a program whose stripped forms the
@@ -1065,7 +1065,7 @@ fn widens_programs_whose_console_wave_is_their_unit_of_work_first() {
         wide: WaveWide::Scenes,
         ..LadderSwitches::default()
     };
-    let (ruled, by_key) = laddered_keyed(&native, LadderSwitches::default(), CLUSTERS);
+    let (ruled, by_key) = laddered_keyed(&native, LadderSwitches::default(), SKY_PROBE);
     assert_eq!(by_key, Rung::Widened);
     let (made, rung) = laddered_as(&native, scenes, WHOLE_WAVE[0]);
     assert_eq!(rung, Rung::Widened);
