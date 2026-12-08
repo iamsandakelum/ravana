@@ -1,5 +1,6 @@
 //! Asset policy: only small text files are allowed in the repository, and
-//! none names a person's own folders or a machine's scratch files.
+//! none names a person's own folders, a machine's scratch files or the
+//! folders beside the checkout.
 
 use std::path::Path;
 
@@ -102,14 +103,18 @@ pub(crate) fn run(root: &Path, staged: bool) -> TaskResult {
     } else {
         workspace::candidate_files(root)?
     };
+    let folders = checkout_folders(root);
     let mut problems = Vec::new();
     for path in &files {
         let Ok(content) = read_content(root, path, staged) else {
             continue;
         };
+        let beside = std::str::from_utf8(&content)
+            .map_or_else(|_| Vec::new(), |text| machine_paths(text, &folders));
         problems.extend(
             check(path, &content)
                 .into_iter()
+                .chain(beside)
                 .map(|problem| format!("{path}: {problem}")),
         );
     }
@@ -242,6 +247,55 @@ fn personal_paths(text: &str) -> Vec<String> {
         .collect()
 }
 
+/// Problems for paths into the folder the checkout sits in, written as any
+/// of `folders` from [`checkout_folders`]: such a path names this machine's
+/// own layout and the files kept beside the checkout, never Ravana's; each
+/// with its line, never what it found there.
+fn machine_paths(text: &str, folders: &[String]) -> Vec<String> {
+    let path = path_form(text);
+    let mut lines: Vec<usize> = folders
+        .iter()
+        .flat_map(|folder| whole(&path, folder).map(|(at, _, _)| at))
+        .map(|at| path[..at].matches('\n').count() + 1)
+        .collect();
+    lines.sort_unstable();
+    lines.dedup();
+    lines
+        .into_iter()
+        .map(|line| format!("line {line} points into the folder this checkout sits in"))
+        .collect()
+}
+
+/// The folder holding the checkout at `root`, in [`path_form`]: as written
+/// and, under a drive, as a shell's `/d/` path too; none when the checkout
+/// sits at the top of a drive or a file system, whose name says nothing of
+/// the machine.
+fn checkout_folders(root: &Path) -> Vec<String> {
+    let Some(parent) = root.parent() else {
+        return Vec::new();
+    };
+    let named = parent.components().any(|part| {
+        matches!(part, std::path::Component::Normal(name) if !name.to_string_lossy().ends_with(':'))
+    });
+    if !named {
+        return Vec::new();
+    }
+    let form = path_form(&parent.to_string_lossy());
+    let form = form
+        .trim_start_matches("/?/")
+        .trim_end_matches('/')
+        .to_owned();
+    let mut forms = vec![form.clone()];
+    let mut characters = form.chars();
+    if let (Some(letter), Some(':'), Some('/')) =
+        (characters.next(), characters.next(), characters.next())
+        && letter.is_ascii_alphabetic()
+    {
+        forms.push(format!("/{letter}/{}", &form[3..]));
+    }
+    forms
+}
+
 /// `text` in lower case with every run of slashes and backslashes one `/`,
 /// so a path reads alike however it is written or escaped; its lines stay
 /// as they were.
@@ -316,7 +370,51 @@ fn placeholder(name: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{SCRATCH, check, is_allowed_name};
+    use super::{SCRATCH, check, checkout_folders, is_allowed_name, machine_paths};
+    use std::path::Path;
+
+    /// A path into the folder the checkout sits in is refused however it
+    /// is written, as a drive path, a shell's or escaped; one under a
+    /// longer name, on another drive or in a web address is not, and a
+    /// checkout at the top of a drive refuses none. The paths are put
+    /// together here, so this file holds none whole.
+    #[test]
+    fn paths_beside_the_checkout_are_refused() {
+        let root = ["Q:", "Lab", "Desk", "Ravana"].join("\\");
+        let folders = checkout_folders(Path::new(&root));
+        let line_two = vec![String::from(
+            "line 2 points into the folder this checkout sits in",
+        )];
+        let refused = [
+            ["Q:", "Lab", "Desk", "notes", "a.md"].join("\\"),
+            ["q:", "LAB", "desk"].join("/"),
+            ["", "q", "Lab", "Desk", "Ravana", "src"].join("/"),
+            format!("\"{}\"", ["Q:", "Lab", "Desk", "x"].join("\\\\")),
+        ];
+        for text in &refused {
+            assert_eq!(
+                machine_paths(&format!("one\n{text}\n"), &folders),
+                line_two,
+                "{text}"
+            );
+        }
+        let kept = [
+            ["Q:", "Lab", "Desktop"].join("\\"),
+            ["D:", "Lab", "Desk"].join("\\"),
+            String::from("https://example.com/lab/desk"),
+        ];
+        for text in &kept {
+            assert_eq!(
+                machine_paths(text, &folders),
+                Vec::<String>::new(),
+                "{text}"
+            );
+        }
+        assert_eq!(
+            checkout_folders(Path::new(&["Q:", "Ravana"].join("\\"))),
+            Vec::<String>::new()
+        );
+    }
 
     /// Source and documentation files are allowed; binaries and archives are not.
     #[test]
