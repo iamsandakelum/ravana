@@ -65,6 +65,20 @@ fn placed(address: u64) -> TitleView {
     }
 }
 
+/// The 1024 bytes of `backing`, 256 more than that, that start on 256
+/// bytes, counting up modulo 251: a constant view 16 bytes into them lies
+/// off 256 bytes, as the test means it to, whatever address the allocator
+/// gives, where one on 256 bytes would be read in place from the memory's
+/// copy rather than filled.
+fn title_on_256(backing: &mut [u8]) -> &mut [u8] {
+    let skew = (256 - backing.as_ptr().expose_provenance() % 256) % 256;
+    let title = &mut backing[skew..skew + 1024];
+    for (index, byte) in title.iter_mut().enumerate() {
+        *byte = u8::try_from(index % 251).unwrap_or(0);
+    }
+    title
+}
+
 /// Whether `slot` of `heap` waits in its pick backlog.
 fn queued(heap: &DescriptorHeap, slot: u32) -> bool {
     state_of(heap).unwrap().backlog.lock().unwrap().queued(slot)
@@ -98,9 +112,8 @@ fn makes_tables_afresh_on_the_card() {
         return;
     };
     let state = unsafe { Object::<DescriptorHeap>::state(views) };
-    let mut title: Vec<u8> = (0..1024_u32)
-        .map(|index| u8::try_from(index % 251).unwrap_or(0))
-        .collect();
+    let mut backing = vec![0_u8; 1024 + 256];
+    let title = title_on_256(&mut backing);
     let start = title.as_mut_ptr().expose_provenance() as u64 + 16;
     let words = [
         u32::try_from(start & 0xFFFF_FFFF).unwrap(),
@@ -175,7 +188,7 @@ fn makes_tables_afresh_on_the_card() {
     }
     drop(list);
     assert_eq!(unsafe { release(views) }, 0);
-    drop(title);
+    drop(backing);
 }
 
 /// Two title slots showing textures wait in the pick backlog; a table

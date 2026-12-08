@@ -6,8 +6,9 @@ use std::collections::HashMap;
 use std::sync::atomic::Ordering;
 
 use super::{
-    FIRST_BARRIERS, LEAD_IN, LIST_START, Longest, Program, STARTS, TESTED, TOLD, begun, by_queue,
-    leads, phased, queue_name, stretches, top, window_lines, window_of, work,
+    BETWEEN_BARRIERS, FIRST_BARRIERS, LEAD_IN, LIST_START, Longest, Program, STARTS, TESTED, TOLD,
+    barrier, barrier_program, begun, by_queue, leads, phased, queue_name, stretches, top,
+    window_lines, window_of, work,
 };
 
 /// Each stretch between two stamps counts for its program with its calls;
@@ -189,6 +190,66 @@ fn leading_stretches_stand_only_before_work() {
         Some(&Program::Own("a pass")),
         &Program::Own("another pass")
     ));
+}
+
+/// A barrier of the title's is stamped as the barriers before work while
+/// nothing but the list's start or such barriers ran, else as the
+/// barriers between work.
+#[test]
+fn barriers_stand_before_or_between_work() {
+    let name = |running: Option<&Program>| barrier_program(running).name();
+    assert_eq!(name(None), FIRST_BARRIERS);
+    assert_eq!(name(Some(&Program::Own(LIST_START))), FIRST_BARRIERS);
+    assert_eq!(
+        name(Some(&Program::Leading(FIRST_BARRIERS))),
+        FIRST_BARRIERS
+    );
+    assert_eq!(name(Some(&Program::Own("a pass"))), BETWEEN_BARRIERS);
+    assert_eq!(
+        name(Some(&Program::Own(BETWEEN_BARRIERS))),
+        BETWEEN_BARRIERS
+    );
+}
+
+/// On the card, with the card's clock stamped on the test's thread: the
+/// title's barriers between a list's work stand as one stretch of their
+/// own, with their calls, up to the work after them.
+#[test]
+fn barriers_between_work_stand_apart() {
+    let _turn = crate::tests::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let list = crate::list::host::HostList::fresh(host).unwrap();
+    let mut stamps = None;
+    TESTED.set(true);
+    begun(host, list.list(), &mut stamps);
+    barrier(host, list.list(), &mut stamps);
+    work(host, list.list(), &mut stamps, Program::Own("a pass"));
+    barrier(host, list.list(), &mut stamps);
+    barrier(host, list.list(), &mut stamps);
+    work(host, list.list(), &mut stamps, Program::Own("a pass"));
+    TESTED.set(false);
+    let stretches: Vec<(String, u64)> = stamps.as_ref().map_or_default(|stamps| {
+        stamps
+            .stretches
+            .iter()
+            .map(|(program, calls)| (program.name(), *calls))
+            .collect()
+    });
+    assert_eq!(
+        stretches,
+        [
+            (String::from(LIST_START), 1),
+            (String::from(FIRST_BARRIERS), 1),
+            (String::from("a pass"), 1),
+            (String::from(BETWEEN_BARRIERS), 2),
+            (String::from("a pass"), 1),
+        ]
+    );
+    list.recycle();
 }
 
 /// On the card, with the card's clock stamped on the test's thread: the

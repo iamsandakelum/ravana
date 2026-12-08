@@ -299,7 +299,8 @@ pub(crate) enum Command {
         /// asked for.
         #[arg(long)]
         all: bool,
-        /// builds at once; two thirds of the processor's threads unless set.
+        /// builds at once; three quarters of the processor's threads, a quarter
+        /// on battery, unless set.
         #[arg(long, value_name = "COUNT")]
         jobs: Option<usize>,
         /// stops giving out pipelines after this long, and says how it went.
@@ -333,13 +334,14 @@ pub(crate) enum Command {
         #[arg(long)]
         defaults: bool,
     },
-    /// downloads dlss, fsr, d3d12 or aftermath from its maker and bcpack
-    /// from Ravana's GitHub, or imports bcpack FILE.
+    /// downloads dlss, fsr, d3d12 or aftermath from its maker, puts bcpack
+    /// in place, or imports bcpack FILE.
     ///
     /// downloads an optional extra from its maker into Ravana's home,
-    /// keeping each file once its checks pass, or the BCPack tables from
-    /// Ravana's own release into its data folder; bcpack FILE imports them
-    /// from a file you have instead, with nothing downloaded.
+    /// keeping each file once its checks pass; bcpack puts the BCPack tables
+    /// in Ravana's data folder, copied from inside ravana.exe where it
+    /// carries them, else downloaded from Ravana's own release; bcpack FILE
+    /// imports them from a file you have instead, with nothing downloaded.
     Get {
         /// what to get.
         #[arg(value_enum)]
@@ -411,8 +413,8 @@ pub(crate) enum Download {
     /// a lost card.
     Aftermath,
     /// Microsoft's BCPack decoder tables, which the game's streamed textures
-    /// need, from Ravana's GitHub or a FILE you have, checked by their
-    /// SHA-256 hash.
+    /// need, from inside ravana.exe or Ravana's GitHub, or a FILE you have,
+    /// checked by their SHA-256 hash.
     Bcpack,
 }
 

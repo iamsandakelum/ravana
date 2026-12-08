@@ -157,6 +157,7 @@ mod waterfall_tests;
 mod weights;
 #[cfg(test)]
 mod widen_tests;
+mod zero_sign;
 
 use std::collections::{BTreeMap, BTreeSet};
 

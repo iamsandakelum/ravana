@@ -1,18 +1,18 @@
 //! The warm going on while the game plays, only with
 //! `RAVANA_WARM_DURING_PLAY=1`: what the warm before play left of
 //! the books the game's files give, the pack's graphics pipelines above
-//! all, is built in the background, in play's order, by two processes of
-//! the image at a time, each started below every other process the PC
-//! runs and running on the efficiency cores at their lowest clocks, given
-//! a few records at a time. None is given out while the game's frames fall
-//! behind, and the processes end as the game does, their records left for
-//! the next warm. Nothing is written during play: a book the warm before
-//! play did not write waits for the next one.
+//! all, is built in the background, earlier play's first and the longest
+//! expected first among them, by one builder of the image on two threads,
+//! started below every other process the PC runs and running on the
+//! efficiency cores at their lowest clocks, given a record at a time. None
+//! is given out while the game's frames fall behind, and the builder is
+//! ended at once as the game ends, its records left for the next warm.
+//! Nothing is written during play: a book the warm before play did not
+//! write waits for the next one.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread::JoinHandle;
-use std::time::Duration;
 
 use anyhow::Result;
 use ravana_core::Config;
@@ -21,20 +21,14 @@ use ravana_core::switches::{Flag, Rule};
 
 use super::{
     ARCHIVE, BOOK_FOLDER, Card, Mode, Options, Order, Places, SAMPLER_ORDER, WORDS, Work,
-    book_source, fingerprint, marks_of, pending_of, plans, shipped, stages, structures_kept,
-    with_structures,
+    book_source, fingerprint, marks_of, names, pending_of, plans, shipped, stages, structures_kept,
+    with_runtime, with_structures,
 };
 use crate::run::Prepared;
 
 /// Builds what the warm before play left while the game plays: only with
 /// `1`.
 static DURING_PLAY: Flag = Flag::new("RAVANA_WARM_DURING_PLAY", Rule::OnlyIfOne);
-
-/// The processes building at once while the game plays.
-pub(super) const JOBS: usize = 2;
-
-/// How often a paused warm looks again whether the game's frames keep up.
-pub(super) const LOOK_AGAIN: Duration = Duration::from_millis(500);
 
 /// What a warm while the game plays shares with its workers: whether it is
 /// to end, and whether the game's frames fall behind now.
@@ -62,13 +56,9 @@ impl Quiet {
         self.stop.load(Ordering::Acquire)
     }
 
-    /// Waits while the game's frames fall behind; whether the warm may go
-    /// on, not having been ended meanwhile.
-    pub(super) fn wait_for_frames(&self) -> bool {
-        while !self.stopped() && (self.behind)() {
-            std::thread::sleep(LOOK_AGAIN);
-        }
-        !self.stopped()
+    /// Whether the game's frames keep up now, so a record may be given out.
+    pub(super) fn keeps_up(&self) -> bool {
+        !(self.behind)()
     }
 }
 
@@ -140,7 +130,7 @@ pub(crate) fn prepare(config: &Config, game: &Prepared) -> Option<Ready> {
     let card = Card::preferred();
     let translator = crate::translation::fingerprint_on(ravana_d3d::Gpu::new().ok().as_ref());
     let kept = structures_kept(config.graphics.ray_tracing, |name| std::env::var(name).ok());
-    let translator = with_structures(translator, kept);
+    let translator = with_runtime(with_structures(translator, kept), game);
     let folder = config.cache_dir().join(BOOK_FOLDER);
     let archive = game.game_dir.join(ARCHIVE);
     let options = Options {
@@ -184,6 +174,7 @@ fn during(ready: &Ready, quiet: &Quiet) -> Result<()> {
     let (progress, _watch) = Progress::silent(WORDS, "", Vec::new(), &stages(&specs, false), 2);
     let lines = [progress.line(0), progress.line(1)];
     let places = Places::of(shipped.len(), false);
+    let named = names::key_of(game, card, SAMPLER_ORDER.on());
     let work = Work {
         config,
         game,
@@ -193,7 +184,6 @@ fn during(ready: &Ready, quiet: &Quiet) -> Result<()> {
         marks,
         done,
         bad,
-        jobs: JOBS,
         options,
         shipped,
         asked: Order::read(&folder).asked,
@@ -203,14 +193,27 @@ fn during(ready: &Ready, quiet: &Quiet) -> Result<()> {
         together: false,
         set_aside: AtomicU64::new(0),
         planned_book: std::sync::OnceLock::new(),
+        naming: names::wanted().then(|| names::Naming::read(&folder, &named)),
+        named,
     };
+    let mut shipping = Vec::new();
     for (place, plan) in (1..).zip(&work.shipped) {
         if quiet.stopped() {
             break;
         }
         if plan.current {
-            work.ship(plan, &progress.stage(place), &progress, &lines)?;
+            shipping.push(work.ready_ship(plan, &progress.stage(place), &progress)?);
         }
+    }
+    let readies: Vec<_> = shipping
+        .iter()
+        .filter_map(|shipping| shipping.ready.as_ref())
+        .collect();
+    if !quiet.stopped() {
+        work.build_ready(&readies, &lines)?;
+    }
+    for shipping in shipping {
+        work.end_ship(shipping);
     }
     progress.clear();
     Ok(())
@@ -223,20 +226,22 @@ mod tests {
 
     use super::Quiet;
 
-    /// A warm while the game plays waits as long as the frames fall behind
-    /// and goes on once they keep up; ended, it does not go on.
+    /// A warm while the game plays gives nothing out while the frames fall
+    /// behind and goes on once they keep up; ended, it says so.
     #[test]
-    fn waits_while_the_frames_fall_behind() {
+    fn gives_out_only_while_the_frames_keep_up() {
         let looks = Arc::new(AtomicUsize::new(0));
         let counted = Arc::clone(&looks);
         let quiet = Quiet {
             stop: Arc::new(AtomicBool::new(false)),
             behind: Arc::new(move || counted.fetch_add(1, Ordering::Relaxed) < 2),
         };
-        assert!(quiet.wait_for_frames());
+        assert!(!quiet.keeps_up());
+        assert!(!quiet.keeps_up());
+        assert!(quiet.keeps_up());
         assert_eq!(looks.load(Ordering::Relaxed), 3);
+        assert!(!quiet.stopped());
         quiet.stop.store(true, Ordering::Release);
-        assert!(!quiet.wait_for_frames());
         assert!(quiet.stopped());
     }
 }

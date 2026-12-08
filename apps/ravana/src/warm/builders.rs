@@ -1,0 +1,970 @@
+//! The warm's builders, T9 F1 to F4: a few long-lived processes of the
+//! image, each serving on several threads (`serve`), fed one record at a
+//! time from one queue across every book, instead of a process for each run
+//! of records. A builder keeps at most its threads' worth of records in
+//! flight and is given the next the moment one is told of, so no process is
+//! left with a tail of slow records while others stand idle.
+//!
+//! - Sizing: on mains power, before play and for `ravana warm`, three
+//!   quarters of the logical processors compile at once (24 of 32), in
+//!   builders of 8 threads, below normal priority, each builder asking
+//!   Windows for full speed rather than efficiency; on battery a quarter of
+//!   them, Windows left to choose; `--jobs` sets the count. The warm while
+//!   the game plays stays quiet: one builder of two threads at idle
+//!   priority, on the efficiency cores at their lowest clocks, given nothing
+//!   while the game's frames fall behind.
+//! - Ending: past `--for`, or once the game ends the warm while it plays,
+//!   every builder is ended at once, its records in flight left for the next
+//!   warm; past `--most`, or when the image cannot build, nothing more is
+//!   given out and the records in flight are built.
+//! - Order: before play everything in scope must finish before the game
+//!   starts, so the longest expected build goes first whatever book it is
+//!   of; `ravana warm` keeps earlier play's records first, a warm cut short
+//!   having built what play needs, and the longest first within each part.
+//!   A record's expected time is the slow list's when it knows its key, else
+//!   follows the size of its programs as its name was told with: 4 s from
+//!   256 KiB, 1 s from 64 KiB, 0.15 s below.
+//! - Memory: a record starts only while the free physical memory read now,
+//!   less the expected peaks of records started in the last two seconds,
+//!   stays above 4 GiB and its own expected peak, and free commit likewise
+//!   above 2 GiB, or when nothing is building; at most four records expected
+//!   over 512 MiB build at once. A record's expected peak is the slow list's
+//!   MiB, else 128 MiB, or 640 MiB for programs of 256 KiB or more.
+//! - Long builds: a record expected at 8 s or more is built on a thread held
+//!   on the performance cores while it builds, at most one a performance
+//!   core.
+//! - A builder that crashes or goes silent for three minutes costs only its
+//!   records in flight: they go to a quarantine builder of one thread, which
+//!   builds them one at a time, and a record that ends it is set aside as
+//!   before. A record building for 20 minutes is set aside and its builder
+//!   ended once its other records are told of, or two minutes on. A builder
+//!   is drained and replaced after 600 records, so the compiler's memory
+//!   goes with it now and then.
+
+use std::collections::VecDeque;
+use std::io::{BufRead as _, BufReader, Write as _};
+use std::process::{Child, ChildStdin};
+use std::sync::Arc;
+use std::sync::mpsc::Sender;
+use std::time::{Duration, Instant};
+
+use ravana_core::progress::Line;
+use ravana_sys::power::PowerSource;
+
+use super::{Shared, Slot, Tally, show, time_left};
+
+/// A process class below normal programs, above idle ones.
+pub(super) const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x4000;
+
+/// A process class below everything else the PC runs.
+pub(super) const IDLE_PRIORITY_CLASS: u32 = 0x40;
+
+/// Threads a builder serves on.
+const THREADS: usize = 8;
+
+/// Threads the warm while the game plays builds and names records on.
+pub(super) const QUIET_THREADS: usize = 2;
+
+/// The most compiles in flight `--jobs` may ask for.
+const MOST_COMPILES: usize = 64;
+
+/// Records a builder is told of before it is drained and replaced.
+const RECYCLE: usize = 600;
+
+/// How long a builder may go without a word while it builds before it is
+/// taken to hang.
+const HUSH: Duration = Duration::from_secs(180);
+
+/// The longest one record may take to build before it is set aside.
+const LONGEST_BUILD: Duration = Duration::from_mins(20);
+
+/// How long a builder with a record past [`LONGEST_BUILD`] is given for
+/// its other records before it is ended.
+const STUCK_GRACE: Duration = Duration::from_secs(120);
+
+/// How long a builder may take to say it serves.
+const HELLO: Duration = Duration::from_secs(60);
+
+/// Builders in a row that may end without telling of a record before the
+/// warm stops.
+const MOST_FRUITLESS: usize = 3;
+
+/// How often the panel's lines are brought up to date and the builders
+/// looked at.
+const LOOK_EVERY: Duration = Duration::from_millis(200);
+
+/// Free physical memory kept beside the builds, in bytes.
+const PHYSICAL_FLOOR: u64 = 4 << 30;
+
+/// Free commit kept beside the builds, in bytes.
+const COMMIT_FLOOR: u64 = 2 << 30;
+
+/// How long a started record's expected peak is counted against the free
+/// memory read, before its build is taken to hold it already.
+const RECENT: Duration = Duration::from_secs(2);
+
+/// The expected peak past which a record is heavy, in MiB.
+const HEAVY_MIB: u32 = 512;
+
+/// The most heavy records building at once.
+const MOST_HEAVY: usize = 4;
+
+/// The expected peak of a record no warm measured, in MiB.
+const PLAIN_MIB: u32 = 128;
+
+/// The expected peak of a record of large programs no warm measured, in
+/// MiB.
+const LARGE_MIB: u32 = 640;
+
+/// The bytes of programs from which a record is large.
+const LARGE_BYTES: u64 = 256 << 10;
+
+/// The bytes of programs from which a record is middling.
+const MIDDLING_BYTES: u64 = 64 << 10;
+
+/// The expected milliseconds of a record of large, middling and small
+/// programs no warm measured.
+const EXPECTED_MS: [u32; 3] = [4_000, 1_000, 150];
+
+/// The expected milliseconds from which a record is built on a thread held
+/// on the performance cores.
+const PERFORMANCE_CORE_MS: u32 = 8_000;
+
+/// How many compiles run at once, in how many builders, at which priority.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Sizing {
+    /// Builders building at once, the quarantine's not counted.
+    pub(super) builders: usize,
+    /// Threads each serves on.
+    pub(super) threads: usize,
+    /// The builders' process class.
+    pub(super) priority: u32,
+    /// Whether they run quietly, as while the game plays.
+    pub(super) quiet: bool,
+}
+
+/// The sizing for `logical` processors on `power`: `jobs` compiles when
+/// asked, 1 to 64, else three quarters of the processors on mains power and
+/// a quarter on battery, at least one, in builders of 8 threads below normal
+/// priority; one builder of two threads at idle priority when `quiet`.
+pub(super) fn sizing(
+    jobs: Option<usize>,
+    logical: usize,
+    power: PowerSource,
+    quiet: bool,
+) -> Sizing {
+    if quiet {
+        return Sizing {
+            builders: 1,
+            threads: QUIET_THREADS,
+            priority: IDLE_PRIORITY_CLASS,
+            quiet: true,
+        };
+    }
+    let share = match power {
+        PowerSource::Battery => logical / 4,
+        PowerSource::Mains | PowerSource::Unknown => logical * 3 / 4,
+    };
+    let compiles = jobs.unwrap_or(share).clamp(1, MOST_COMPILES);
+    let threads = compiles.min(THREADS);
+    Sizing {
+        builders: compiles.div_ceil(threads),
+        threads,
+        priority: BELOW_NORMAL_PRIORITY_CLASS,
+        quiet: false,
+    }
+}
+
+/// A record to build: its book's place among the books built, its number
+/// there, its expected milliseconds and MiB, and whether it is earlier
+/// play's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Item {
+    /// Its book's place.
+    pub(super) book: usize,
+    /// Its number in its book.
+    pub(super) record: usize,
+    /// How long it is expected to take, in milliseconds.
+    pub(super) ms: u32,
+    /// The memory it is expected to take at its most, in MiB.
+    pub(super) mib: u32,
+    /// Whether earlier play asked for it.
+    pub(super) asked: bool,
+}
+
+/// What is expected of a record: the slow list's milliseconds and MiB
+/// where it has them, `slow`, else as its programs of `bytes` say, the
+/// smallest when not named.
+pub(super) fn expected(slow: Option<(u32, u32)>, bytes: Option<u64>) -> (u32, u32) {
+    let size = bytes.unwrap_or(0);
+    let (ms, mib) = if size >= LARGE_BYTES {
+        (EXPECTED_MS[0], LARGE_MIB)
+    } else if size >= MIDDLING_BYTES {
+        (EXPECTED_MS[1], PLAIN_MIB)
+    } else {
+        (EXPECTED_MS[2], PLAIN_MIB)
+    };
+    match slow {
+        Some((known_ms, 0)) => (known_ms, mib),
+        Some((known_ms, known_mib)) => (known_ms, known_mib),
+        None => (ms, mib),
+    }
+}
+
+/// Puts `items` in the order to build them: the longest expected first,
+/// with earlier play's first of all when `by_play`, as `ravana warm` keeps
+/// them, and in book and record order between equals.
+pub(super) fn order(items: &mut [Item], by_play: bool) {
+    items.sort_by_key(|item| {
+        (
+            by_play && !item.asked,
+            std::cmp::Reverse(item.ms),
+            item.book,
+            item.record,
+        )
+    });
+}
+
+/// The memory a builder's next record must find free: whether `free` bytes
+/// of physical memory and `commit` of free commit, less the `recent`
+/// expected peaks of records started in the last two seconds, leave the
+/// floors and the record's `expected` peak, with `heavy` heavy records
+/// building; one more heavy than four never starts. With nothing building,
+/// `idle`, a record starts whatever the memory, so a warm never waits for
+/// itself.
+pub(super) const fn admits(
+    (free, commit): (u64, u64),
+    recent: u64,
+    (expected, heavy): (u32, usize),
+    idle: bool,
+) -> bool {
+    if expected > HEAVY_MIB && heavy >= MOST_HEAVY {
+        return false;
+    }
+    if idle {
+        return true;
+    }
+    let need = (expected as u64) << 20;
+    free.saturating_sub(recent) >= PHYSICAL_FLOOR + need
+        && commit.saturating_sub(recent) >= COMMIT_FLOOR + need
+}
+
+/// The longest builds' hold on the performance cores: how many may build at
+/// once, one a performance core, none on a processor of one core kind.
+pub(super) fn long_slots(fast_logical: usize) -> usize {
+    fast_logical / 2
+}
+
+/// What the build pass is told of a builder.
+enum Event {
+    /// A line builder `.0` said.
+    Line(usize, String),
+    /// Builder `.0`'s output closed: it ended.
+    Ended(usize),
+}
+
+/// A record in flight on a builder.
+#[derive(Debug, Clone, Copy)]
+struct Flight {
+    /// The record.
+    item: Item,
+    /// When it was given out, then when the builder began it.
+    since: Instant,
+    /// Whether its thread is held on the performance cores.
+    long: bool,
+}
+
+/// A builder running.
+struct Builder {
+    /// Its number, which its events carry.
+    id: usize,
+    /// The process.
+    child: Child,
+    /// Its standard input, until it is closed.
+    input: Option<ChildStdin>,
+    /// The threads it serves on.
+    threads: usize,
+    /// Its records in flight.
+    flights: Vec<Flight>,
+    /// Records it told of.
+    told: usize,
+    /// When it last said anything.
+    heard: Instant,
+    /// When it started.
+    started: Instant,
+    /// Whether it said it serves.
+    ready: bool,
+    /// Whether it is the quarantine, building one record at a time.
+    quarantine: bool,
+    /// Whether it is given no more records, to be ended once its records
+    /// in flight are told of.
+    draining: bool,
+    /// Its record past the longest build, and since when that was seen.
+    stuck: Option<(Item, Instant)>,
+    /// Why it was ended, when the pass ended it.
+    ended: Option<&'static str>,
+}
+
+impl Builder {
+    /// Asks it to build `item`, its thread held on the performance cores
+    /// when `long`; false when it no longer listens.
+    fn give(&mut self, word: &str, item: Item, long: bool) -> bool {
+        let Some(input) = self.input.as_mut() else {
+            return false;
+        };
+        let hold = if long { " long" } else { "" };
+        let line = format!("build {word} {}{hold}\n", item.record);
+        if input
+            .write_all(line.as_bytes())
+            .and_then(|()| input.flush())
+            .is_err()
+        {
+            return false;
+        }
+        self.flights.push(Flight {
+            item,
+            since: Instant::now(),
+            long,
+        });
+        true
+    }
+
+    /// Ends it now, for `why`.
+    fn end(&mut self, why: &'static str) {
+        self.ended.get_or_insert(why);
+        drop(self.input.take());
+        let _ = self.child.kill();
+    }
+}
+
+/// What the build pass works with: the books built, by place, each with
+/// the word requests name it by; how big and how quiet the builders are;
+/// how to start one, on so many threads at a process class; the panel's
+/// lines; the most records to give out, and when to end.
+pub(super) struct Pass<'p, 'a> {
+    /// The books, by place.
+    pub(super) books: Vec<&'p Shared<'a>>,
+    /// The builders' sizing.
+    pub(super) sizing: Sizing,
+    /// Starts a builder serving on the threads asked at the class asked.
+    pub(super) start: &'p dyn Fn(usize, u32) -> anyhow::Result<Child>,
+    /// The panel's lines of the builders.
+    pub(super) lines: &'p [Arc<Line>; 2],
+    /// The most records to give out.
+    pub(super) most: usize,
+    /// When to end the builders, their records in flight left for the next
+    /// warm.
+    pub(super) until: Option<Instant>,
+    /// What a warm while the game plays shares with its builders.
+    pub(super) quiet: Option<&'p super::during::Quiet>,
+}
+
+/// The word requests name the book at `place` among `books` by.
+fn word_of(books: &[&Shared<'_>], place: usize) -> &'static str {
+    books
+        .get(place)
+        .and_then(|shared| shared.book)
+        .unwrap_or(super::keep::OWN_BOOK)
+}
+
+/// The place among `books` of the book requests name `word`.
+fn place_of(books: &[&Shared<'_>], word: &str) -> Option<usize> {
+    books
+        .iter()
+        .position(|shared| shared.book.unwrap_or(super::keep::OWN_BOOK) == word)
+}
+
+/// The build pass's state between looks.
+struct State {
+    /// Records not given out yet, in order.
+    queue: VecDeque<Item>,
+    /// Records of builders that crashed or hung, to build one at a time.
+    quarantine: VecDeque<Item>,
+    /// The builders running.
+    builders: Vec<Builder>,
+    /// The next builder's number.
+    next: usize,
+    /// The expected peaks of records started lately, with when.
+    recent: VecDeque<(Instant, u64)>,
+    /// Builders in a row that ended without telling of a record.
+    fruitless: usize,
+    /// Records given out.
+    handed: usize,
+    /// Whether the next record waits for memory.
+    waiting: bool,
+    /// Why the pass stopped, when a builder could not go on.
+    failed: Option<String>,
+    /// How many long builds may hold the performance cores at once.
+    long_most: usize,
+}
+
+/// Builds `items` of `pass`'s books, in their order, on its builders,
+/// telling each book of its records as the builders tell of them and
+/// keeping the panel's lines up to date, until they are built or the pass
+/// is due to end; why it stopped, when the image could not build
+/// pipelines.
+pub(super) fn run(pass: &Pass<'_, '_>, items: Vec<Item>) -> Option<String> {
+    let (sender, events) = std::sync::mpsc::channel();
+    let fast = ravana_sys::cpu::fast_sets().unwrap_or_default();
+    let mut state = State {
+        queue: items.into(),
+        quarantine: VecDeque::new(),
+        builders: Vec::new(),
+        next: 0,
+        recent: VecDeque::new(),
+        fruitless: 0,
+        handed: 0,
+        waiting: false,
+        failed: None,
+        long_most: long_slots(fast.len()),
+    };
+    let began = Instant::now();
+    loop {
+        if due(pass) {
+            while let Ok(event) = events.try_recv() {
+                if let Event::Line(id, line) = event {
+                    heard(pass, &mut state, id, &line);
+                }
+            }
+            end_all(&mut state);
+            break;
+        }
+        let stopping = state.failed.is_some() || state.handed >= pass.most;
+        if stopping {
+            state.queue.clear();
+            state.quarantine.clear();
+        }
+        start_wanted(pass, &mut state, &sender);
+        let frames_keep_up = pass.quiet.is_none_or(super::during::Quiet::keeps_up);
+        if frames_keep_up {
+            feed(pass, &mut state);
+        }
+        if state.queue.is_empty()
+            && state.quarantine.is_empty()
+            && state
+                .builders
+                .iter()
+                .all(|builder| builder.flights.is_empty())
+        {
+            break;
+        }
+        match events.recv_timeout(LOOK_EVERY) {
+            Ok(Event::Line(id, line)) => heard(pass, &mut state, id, &line),
+            Ok(Event::Ended(id)) => ended(pass, &mut state, id),
+            Err(_) => {}
+        }
+        watch(&mut state);
+        show(&tally(pass, &state, began), pass.lines);
+    }
+    show(&tally(pass, &state, began), pass.lines);
+    for builder in &mut state.builders {
+        drop(builder.input.take());
+    }
+    for mut builder in state.builders {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while builder.child.try_wait().ok().flatten().is_none() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let _ = builder.child.kill();
+        let _ = builder.child.wait();
+    }
+    state.failed
+}
+
+/// Whether `pass` is due to end now: past its time, or a warm while the
+/// game plays that was ended.
+fn due(pass: &Pass<'_, '_>) -> bool {
+    pass.until.is_some_and(|until| Instant::now() >= until)
+        || pass.quiet.is_some_and(super::during::Quiet::stopped)
+}
+
+/// Ends every builder of `state` at once, its records in flight left
+/// unmarked for the next warm.
+fn end_all(state: &mut State) {
+    for builder in &mut state.builders {
+        builder.end("the warm was ended");
+        builder.flights.clear();
+    }
+}
+
+/// Starts the builders `state` wants: one more while fewer than the
+/// sizing's build and records wait, and the quarantine while records wait
+/// in it and none runs; a builder that cannot start stops the pass.
+fn start_wanted(pass: &Pass<'_, '_>, state: &mut State, sender: &Sender<Event>) {
+    let regular = state
+        .builders
+        .iter()
+        .filter(|builder| !builder.quarantine && !builder.draining)
+        .count();
+    let quarantined = state.builders.iter().any(|builder| builder.quarantine);
+    let wanted = if !state.quarantine.is_empty() && !quarantined {
+        Some((1, true))
+    } else if !state.queue.is_empty() && regular < pass.sizing.builders {
+        Some((pass.sizing.threads, false))
+    } else {
+        None
+    };
+    let Some((threads, quarantine)) = wanted else {
+        return;
+    };
+    match (pass.start)(threads, pass.sizing.priority) {
+        Ok(mut child) => {
+            let id = state.next;
+            state.next += 1;
+            let input = child.stdin.take();
+            if let Some(output) = child.stdout.take() {
+                let sender = sender.clone();
+                std::thread::spawn(move || {
+                    for line in BufReader::new(output).lines().map_while(Result::ok) {
+                        if sender.send(Event::Line(id, line)).is_err() {
+                            return;
+                        }
+                    }
+                    let _ = sender.send(Event::Ended(id));
+                });
+            }
+            let now = Instant::now();
+            state.builders.push(Builder {
+                id,
+                child,
+                input,
+                threads,
+                flights: Vec::new(),
+                told: 0,
+                heard: now,
+                started: now,
+                ready: false,
+                quarantine,
+                draining: false,
+                stuck: None,
+                ended: None,
+            });
+        }
+        Err(error) => {
+            state.failed.get_or_insert(format!("{error:#}"));
+        }
+    }
+}
+
+/// Gives the ready builders of `state` records while they have threads
+/// free and the memory admits them: the quarantine one at a time from its
+/// own queue, the others from the queue in order; a record expected long
+/// holds its thread on the performance cores while such holds are free.
+fn feed(pass: &Pass<'_, '_>, state: &mut State) {
+    state.waiting = false;
+    let now = Instant::now();
+    while state
+        .recent
+        .front()
+        .is_some_and(|(at, _)| now.duration_since(*at) > RECENT)
+    {
+        state.recent.pop_front();
+    }
+    let memory = ravana_sys::memory::status().map_or((u64::MAX, u64::MAX), |status| {
+        (status.available_physical, status.commit_available)
+    });
+    for index in 0..state.builders.len() {
+        loop {
+            let builder = &state.builders[index];
+            if !builder.ready || builder.draining || builder.flights.len() >= builder.threads {
+                break;
+            }
+            let quarantine = builder.quarantine;
+            let source = if quarantine {
+                &state.quarantine
+            } else {
+                &state.queue
+            };
+            let Some(&item) = source.front() else {
+                break;
+            };
+            let flights = state.builders.iter().flat_map(|builder| &builder.flights);
+            let heavy = flights
+                .clone()
+                .filter(|flight| flight.item.mib > HEAVY_MIB)
+                .count();
+            let longs = flights.clone().filter(|flight| flight.long).count();
+            let idle = flights.count() == 0;
+            let recent: u64 = state.recent.iter().map(|(_, bytes)| bytes).sum();
+            if !admits(memory, recent, (item.mib, heavy), idle) {
+                state.waiting = true;
+                return;
+            }
+            let long = item.ms >= PERFORMANCE_CORE_MS && longs < state.long_most;
+            let word = word_of(&pass.books, item.book);
+            if !state.builders[index].give(word, item, long) {
+                break;
+            }
+            if quarantine {
+                state.quarantine.pop_front();
+            } else {
+                state.queue.pop_front();
+                state.handed += 1;
+            }
+            state.recent.push_back((now, u64::from(item.mib) << 20));
+        }
+    }
+}
+
+/// Takes in `line`, said by builder `id` of `state`: it serves, began a
+/// record, told of one, which goes to its book, or is still building.
+fn heard(pass: &Pass<'_, '_>, state: &mut State, id: usize, line: &str) {
+    let Some(builder) = state.builders.iter_mut().find(|builder| builder.id == id) else {
+        return;
+    };
+    builder.heard = Instant::now();
+    let mut words = line.splitn(7, ' ');
+    let verb = words.next().unwrap_or_default();
+    if verb == "serve" {
+        builder.ready = true;
+        return;
+    }
+    let (Some(word), Some(Ok(record))) = (words.next(), words.next().map(str::parse::<usize>))
+    else {
+        return;
+    };
+    let Some(place) = place_of(&pass.books, word) else {
+        return;
+    };
+    let at = builder
+        .flights
+        .iter()
+        .position(|flight| flight.item.book == place && flight.item.record == record);
+    match (verb, at) {
+        ("at", Some(at)) => {
+            builder.flights[at].since = Instant::now();
+            if let Some(shared) = pass.books.get(place) {
+                shared.stage.show(&format!(
+                    "#{}",
+                    ravana_core::progress::grouped(record as u64)
+                ));
+            }
+        }
+        ("made", Some(at)) => {
+            builder.flights.swap_remove(at);
+            builder.told += 1;
+            state.fruitless = 0;
+            let ms = words
+                .next()
+                .and_then(|ms| ms.split('.').next()?.parse().ok())
+                .unwrap_or(0);
+            let mib = words.next().and_then(|mib| mib.parse().ok()).unwrap_or(0);
+            let outcome = words.next().unwrap_or("refused");
+            let rest = words.next().unwrap_or_default();
+            if let Some(shared) = pass.books.get(place) {
+                shared.told(record, ms, mib, outcome, rest);
+            }
+            if !builder.quarantine && builder.told >= RECYCLE && !builder.draining {
+                builder.draining = true;
+            }
+            if builder.draining && builder.flights.is_empty() {
+                drop(builder.input.take());
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Takes in builder `id` of `state` ending: records it still held go to
+/// the quarantine, or are set aside when it was the quarantine or it was
+/// ended for a record past the longest build, the rest of its records
+/// given out again; a builder that ended without telling of a record
+/// counts towards the pass stopping.
+fn ended(pass: &Pass<'_, '_>, state: &mut State, id: usize) {
+    let Some(index) = state.builders.iter().position(|builder| builder.id == id) else {
+        return;
+    };
+    let mut builder = state.builders.swap_remove(index);
+    let status = builder.child.wait().ok();
+    let why = builder.ended.map_or_else(
+        || status.map_or_else(|| String::from("it ended"), |status| status.to_string()),
+        String::from,
+    );
+    if let Some((stuck, _)) = builder.stuck {
+        set_aside(pass, stuck, &why);
+        for flight in builder.flights.iter().rev() {
+            if flight.item != stuck {
+                state.queue.push_front(flight.item);
+            }
+        }
+    } else if builder.quarantine {
+        for flight in &builder.flights {
+            set_aside(pass, flight.item, &why);
+        }
+    } else {
+        for flight in builder.flights.iter().rev() {
+            state.quarantine.push_front(flight.item);
+        }
+    }
+    let unasked = builder.input.is_some() || builder.ended.is_some();
+    if builder.told == 0 && unasked && !builder.quarantine {
+        state.fruitless += 1;
+        if state.fruitless >= MOST_FRUITLESS {
+            state.failed.get_or_insert(format!(
+                "the game image stopped before building any pipeline: {why}"
+            ));
+        }
+    }
+}
+
+/// Sets `item` aside in its book for `why`.
+fn set_aside(pass: &Pass<'_, '_>, item: Item, why: &str) {
+    if let Some(shared) = pass.books.get(item.book) {
+        shared.set_aside(item.record, why);
+    }
+}
+
+/// Looks at `state`'s builders: one not ready within a minute, or silent for
+/// three minutes while it builds, is ended; one with a record past the
+/// longest build is drained, and ended once its other records are told of
+/// or two minutes on.
+fn watch(state: &mut State) {
+    let now = Instant::now();
+    for builder in &mut state.builders {
+        if builder.ended.is_some() {
+            continue;
+        }
+        if !builder.ready && now.duration_since(builder.started) > HELLO {
+            builder.end("it did not answer as a pipeline builder");
+            continue;
+        }
+        if !builder.flights.is_empty() && now.duration_since(builder.heard) > HUSH {
+            builder.end("silent for 180 s");
+            continue;
+        }
+        if builder.stuck.is_none()
+            && let Some(flight) = builder
+                .flights
+                .iter()
+                .find(|flight| now.duration_since(flight.since) > LONGEST_BUILD)
+        {
+            builder.stuck = Some((flight.item, now));
+            builder.draining = true;
+        }
+        if let Some((stuck, seen)) = builder.stuck {
+            let alone = builder.flights.iter().all(|flight| flight.item == stuck);
+            if alone || now.duration_since(seen) > STUCK_GRACE {
+                builder.end("building one pipeline for over 20 minutes");
+            }
+        }
+    }
+}
+
+/// What the panel's lines tell of `state` after `began`: the books' counts
+/// summed, and a slot for each thread the builders serve on.
+fn tally(pass: &Pass<'_, '_>, state: &State, began: Instant) -> Tally {
+    let sum = |count: fn(&Shared<'_>) -> u64| pass.books.iter().map(|shared| count(shared)).sum();
+    let built: u64 = sum(|shared| shared.built.load(std::sync::atomic::Ordering::Relaxed));
+    let refused: u64 = sum(|shared| shared.refused.load(std::sync::atomic::Ordering::Relaxed));
+    let set_aside: u64 = sum(|shared| shared.set_aside.load(std::sync::atomic::Ordering::Relaxed));
+    let queued: u64 = sum(|shared| shared.left.load(std::sync::atomic::Ordering::Relaxed));
+    let mut slots = Vec::new();
+    for builder in &state.builders {
+        for flight in &builder.flights {
+            slots.push(Slot::Building {
+                record: flight.item.record,
+                since: flight.since,
+            });
+        }
+        let free = builder.threads.saturating_sub(builder.flights.len());
+        let slot = if builder.ready {
+            Slot::Idle
+        } else {
+            Slot::Starting
+        };
+        slots.extend(std::iter::repeat_n(slot, free));
+    }
+    let capacity = pass.sizing.builders * pass.sizing.threads;
+    if slots.len() < capacity {
+        slots.extend(std::iter::repeat_n(Slot::Idle, capacity - slots.len()));
+    }
+    if state.waiting
+        && let Some(slot) = slots.iter_mut().find(|slot| matches!(slot, Slot::Idle))
+    {
+        *slot = Slot::Memory;
+    }
+    Tally {
+        left: time_left(built + refused + set_aside, queued, began.elapsed()),
+        built,
+        queued,
+        refused,
+        set_aside,
+        slots,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::process::Child;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+
+    use ravana_core::progress::Progress;
+    use ravana_sys::power::PowerSource;
+
+    use super::{
+        BELOW_NORMAL_PRIORITY_CLASS, IDLE_PRIORITY_CLASS, Item, Pass, Sizing, admits, expected,
+        long_slots, order, run, sizing,
+    };
+    use crate::warm::during::Quiet;
+    use crate::warm::tests::silent_server;
+
+    /// A pass past its time, or whose warm while the game plays was ended,
+    /// ends its builders at once and leaves their records in flight, where
+    /// waiting for them would never end: the builder here says it serves
+    /// and then tells of nothing.
+    #[test]
+    fn ends_its_builders_at_once() {
+        let group = ravana_sys::process::Group::new().unwrap();
+        let start = |_: usize, _: u32| -> anyhow::Result<Child> { Ok(silent_server(&group)?) };
+        let (progress, _watch) = Progress::silent("", "", Vec::new(), &[], 2);
+        let lines = [progress.line(0), progress.line(1)];
+        let items: Vec<Item> = (0..4)
+            .map(|record| Item {
+                book: 0,
+                record,
+                ms: 150,
+                mib: 128,
+                asked: false,
+            })
+            .collect();
+        let quiet = Quiet {
+            stop: Arc::new(AtomicBool::new(false)),
+            behind: Arc::new(|| false),
+        };
+        let began = Instant::now();
+        let mut pass = Pass {
+            books: Vec::new(),
+            sizing: sizing(Some(2), 2, PowerSource::Mains, false),
+            start: &start,
+            lines: &lines,
+            most: usize::MAX,
+            until: Some(began + Duration::from_secs(1)),
+            quiet: None,
+        };
+        assert_eq!(run(&pass, items.clone()), None);
+        assert!(began.elapsed() < Duration::from_secs(6));
+        let stop = Arc::clone(&quiet.stop);
+        let stopper = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(1));
+            stop.store(true, Ordering::Release);
+        });
+        pass.until = None;
+        pass.quiet = Some(&quiet);
+        let began = Instant::now();
+        assert_eq!(run(&pass, items), None);
+        assert!(began.elapsed() < Duration::from_secs(6));
+        stopper.join().unwrap();
+    }
+
+    /// T9 F1 and F4: on mains power three quarters of the logical
+    /// processors compile, 24 of 32 in three builders of 8, below normal
+    /// priority; on battery a quarter, 8 in one; `--jobs` sets the count,
+    /// 1 to 64, a count under 8 in one builder of that many threads; while
+    /// the game plays one builder of two threads at idle priority.
+    #[test]
+    fn sizes_the_builders() {
+        let made = |jobs, logical, power| sizing(jobs, logical, power, false);
+        let builders = |count, threads| Sizing {
+            builders: count,
+            threads,
+            priority: BELOW_NORMAL_PRIORITY_CLASS,
+            quiet: false,
+        };
+        assert_eq!(made(None, 32, PowerSource::Mains), builders(3, 8));
+        assert_eq!(made(None, 32, PowerSource::Unknown), builders(3, 8));
+        assert_eq!(made(None, 32, PowerSource::Battery), builders(1, 8));
+        assert_eq!(made(None, 16, PowerSource::Mains), builders(2, 8));
+        assert_eq!(made(None, 2, PowerSource::Battery), builders(1, 1));
+        assert_eq!(made(Some(28), 32, PowerSource::Battery), builders(4, 8));
+        assert_eq!(made(Some(5), 32, PowerSource::Mains), builders(1, 5));
+        assert_eq!(made(Some(500), 32, PowerSource::Mains), builders(8, 8));
+        assert_eq!(made(Some(0), 32, PowerSource::Mains), builders(1, 1));
+        assert_eq!(
+            sizing(Some(24), 32, PowerSource::Mains, true),
+            Sizing {
+                builders: 1,
+                threads: 2,
+                priority: IDLE_PRIORITY_CLASS,
+                quiet: true,
+            }
+        );
+    }
+
+    /// T9 F3: a record's expected time and memory are the slow list's
+    /// where it has them, its memory from its programs' size where the list
+    /// measured none; else 4 s and 640 MiB from 256 KiB of programs, 1 s
+    /// from 64 KiB and 0.15 s below, 128 MiB both.
+    #[test]
+    fn expects_from_the_slow_list_or_the_size() {
+        assert_eq!(expected(Some((9_000, 2_300)), Some(10)), (9_000, 2_300));
+        assert_eq!(expected(Some((9_000, 0)), Some(300 << 10)), (9_000, 640));
+        assert_eq!(expected(None, Some(256 << 10)), (4_000, 640));
+        assert_eq!(expected(None, Some((256 << 10) - 1)), (1_000, 128));
+        assert_eq!(expected(None, Some(64 << 10)), (1_000, 128));
+        assert_eq!(expected(None, Some(100)), (150, 128));
+        assert_eq!(expected(None, None), (150, 128));
+    }
+
+    /// Before play the longest expected goes first whatever book it is of;
+    /// for `ravana warm` earlier play's go first, the longest first within
+    /// each part; equals keep book and record order.
+    #[test]
+    fn orders_the_longest_first() {
+        let item = |book, record, ms, asked| Item {
+            book,
+            record,
+            ms,
+            mib: 128,
+            asked,
+        };
+        let mut items = vec![
+            item(0, 5, 150, true),
+            item(1, 2, 9_000, false),
+            item(0, 1, 4_000, true),
+            item(1, 1, 150, true),
+            item(0, 3, 9_000, true),
+        ];
+        let records = |items: &[Item]| -> Vec<(usize, usize)> {
+            items.iter().map(|item| (item.book, item.record)).collect()
+        };
+        order(&mut items, false);
+        assert_eq!(
+            records(&items),
+            vec![(0, 3), (1, 2), (0, 1), (0, 5), (1, 1)]
+        );
+        order(&mut items, true);
+        assert_eq!(
+            records(&items),
+            vec![(0, 3), (0, 1), (0, 5), (1, 1), (1, 2)]
+        );
+    }
+
+    /// T9 F2: a record starts while free memory, less what records started
+    /// in the last two seconds are expected to take, leaves 4 GiB and its
+    /// own expected peak, and free commit 2 GiB and the same; a fifth heavy
+    /// record never starts beside four; with nothing building one starts
+    /// whatever the memory, but never a fifth heavy one.
+    #[test]
+    fn admits_records_by_their_memory() {
+        let gib = |count: u64| count << 30;
+        assert!(admits((gib(5), gib(3)), 0, (128, 0), false));
+        assert!(!admits((gib(4), gib(3)), 0, (128, 0), false));
+        assert!(!admits((gib(5), gib(2)), 0, (128, 0), false));
+        assert!(!admits((gib(5), gib(3)), gib(1), (128, 0), false));
+        assert!(admits((gib(10), gib(10)), 0, (2_300, 3), false));
+        assert!(!admits((gib(10), gib(10)), 0, (2_300, 4), false));
+        assert!(admits((gib(10), gib(10)), 0, (512, 4), false));
+        assert!(admits((gib(1), gib(1)), 0, (2_300, 0), true));
+        assert!(!admits((gib(64), gib(64)), 0, (600, 4), true));
+    }
+
+    /// Long builds are held one a performance core: two logical processors
+    /// a core, none on a processor of one core kind.
+    #[test]
+    fn holds_long_builds_one_a_core() {
+        assert_eq!(long_slots(16), 8);
+        assert_eq!(long_slots(0), 0);
+    }
+}

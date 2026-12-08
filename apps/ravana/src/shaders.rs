@@ -984,39 +984,46 @@ fn dotted(text: &str) -> Vec<Piece> {
 const ALL_KEPT: &str = "all-kept.txt";
 
 /// Whether every shader of the game is kept for `gpu` under `cache`, as
-/// [`keep_all`] marks it once done; true with no card, as nothing would be
-/// translated then. The translator is opened first, so that a new one sets
-/// the old translations and their mark aside.
+/// [`keep_all`] marks it once done in the translator's own folder; true
+/// with no card, as nothing would be translated then, and false when
+/// translations cannot be kept.
 pub(crate) fn all_kept(cache: &Path, gpu: Option<&ravana_d3d::Gpu>) -> bool {
     let Some(gpu) = gpu else {
         return true;
     };
-    let _translator = Translator::open(cache, Some(gpu));
-    cache
-        .join(ravana_programs::cache::FOLDER)
-        .join(ALL_KEPT)
-        .is_file()
+    Translator::open(cache, Some(gpu))
+        .folder()
+        .is_some_and(|folder| folder.join(ALL_KEPT).is_file())
 }
 
 /// Translates with the runtime's translator, for this PC's card, every
 /// container of the archive at `archive` not kept under `cache` yet, on
-/// every core, counting them on `stage`. Once every one is kept, a mark
+/// every core, at idle priority when `behind` so that the work beside it
+/// goes first, counting them on `stage`. Once every one is kept, a mark
 /// among the kept translations says so with their count, and later calls
-/// only read it and show that count kept; a new translator keeps its
-/// translations afresh, and the mark goes with the old ones. With no card
-/// to translate for nothing is translated, so the translations kept for
-/// the card stay where they are.
+/// only read it and show that count kept; another translator keeps its
+/// translations in a folder of its own, where its own mark goes. With no
+/// card to translate for, or no folder to keep translations in, nothing is
+/// translated, so the translations kept for the card stay where they are.
 ///
 /// # Errors
 ///
 /// Returns an error when the archive cannot be read or the mark written.
-pub(crate) fn keep_all(archive: &Path, cache: &Path, stage: &progress::Stage) -> Result<()> {
+pub(crate) fn keep_all(
+    archive: &Path,
+    cache: &Path,
+    stage: &progress::Stage,
+    behind: bool,
+) -> Result<()> {
     let Ok(gpu) = ravana_d3d::Gpu::new() else {
         stage.short("no graphics card to translate for");
         return Ok(());
     };
     let translator = Translator::open(cache, Some(&gpu));
-    let mark = cache.join(ravana_programs::cache::FOLDER).join(ALL_KEPT);
+    let Some(mark) = translator.folder().map(|folder| folder.join(ALL_KEPT)) else {
+        stage.short("no folder to keep translations in");
+        return Ok(());
+    };
     if mark.is_file() {
         let count = std::fs::read_to_string(&mark)
             .ok()
@@ -1036,6 +1043,11 @@ pub(crate) fn keep_all(archive: &Path, cache: &Path, stage: &progress::Stage) ->
                 std::thread::Builder::new()
                     .stack_size(WORKER_STACK)
                     .spawn_scoped(scope, || {
+                        if behind {
+                            let _ = ravana_sys::cpu::set_current_thread_priority(
+                                ravana_sys::cpu::Priority::Idle,
+                            );
+                        }
                         while let Some(record) = records.get(next.fetch_add(1, Ordering::Relaxed)) {
                             if let Ok(container) = record.unpack() {
                                 let _ = translator.translate(&container);
