@@ -347,6 +347,12 @@ impl Program {
         self.shape.kind()
     }
 
+    /// The thread-group size of a compute or mesh program; none for
+    /// another.
+    pub const fn group(&self) -> Option<[u32; 3]> {
+        self.shape.threads()
+    }
+
     /// Whether the program may write a view of its own without changing
     /// when depth is tested: any but a pixel program whose test is not
     /// given before it, which a write would move after it.
