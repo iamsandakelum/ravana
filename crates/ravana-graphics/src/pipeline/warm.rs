@@ -19,7 +19,12 @@
 //! pipeline the list [`KEEP_LIST`] in the pipelines folder names, so the
 //! library keeps each, and saves it once at the end: the warm's builds
 //! before it leave each in the driver's own cache, so making it again
-//! takes little.
+//! takes little. `library again` makes the library again from the list
+//! alone, as a warm does once the library passes its cap: the kept library
+//! only lends the pipelines it holds, and the one saved holds the list's.
+//! `serve` takes its requests a line at a time from standard input and
+//! answers them on several threads, naming records' host pipelines or
+//! building them, [`serve`].
 //!
 //! ```text
 //! shipped <pipelines>                that book written, when asked to ship
@@ -113,14 +118,18 @@ enum Request {
     /// Write the book of the graphics pipelines of the game's pipeline
     /// pack.
     Pack,
-    /// Keep the pipelines of the keep list in the pipeline library.
-    Keep,
+    /// Keep the pipelines of the keep list in the pipeline library, made
+    /// again from them alone when true.
+    Keep(bool),
+    /// Serve requests from standard input, [`serve`].
+    Serve,
 }
 
 /// The book `spec` asks of, by its folder under the book's own, none for
 /// the book of created pipelines, and what it asks: `keys`, `hosts:` and
 /// the numbers, or the numbers to build, after a book's name and a colon
-/// or not; or `ship`, `pack` or `library`, alone.
+/// or not; or `ship`, `pack`, `library`, `library again` or `serve`,
+/// alone.
 fn parse(spec: &str) -> Option<(Option<&'static str>, Request)> {
     let spec = spec.trim();
     if spec == "ship" {
@@ -130,7 +139,13 @@ fn parse(spec: &str) -> Option<(Option<&'static str>, Request)> {
         return Some((None, Request::Pack));
     }
     if spec == "library" {
-        return Some((None, Request::Keep));
+        return Some((None, Request::Keep(false)));
+    }
+    if spec == "library again" {
+        return Some((None, Request::Keep(true)));
+    }
+    if spec == "serve" {
+        return Some((None, Request::Serve));
     }
     let (named, spec) = shipped::BOOKS
         .iter()
@@ -298,7 +313,7 @@ fn tell_hosts(
         let host = record_of(folder, entries.get(number), shaders)
             .and_then(|record| host_build::host_key(&record).map_err(|why| why.to_string()));
         let told = match host {
-            Ok(hash) => say(out, format_args!("host {number} {hash}")),
+            Ok((hash, _)) => say(out, format_args!("host {number} {hash}")),
             Err(why) => say(
                 out,
                 format_args!("host {number} refused {}", one_line(&why)),
@@ -402,7 +417,13 @@ fn books_of(
 /// Makes every pipeline of the keep list through the pipeline library, on
 /// half the processor's threads, telling standard output of each, then
 /// saves the library and tells what it gained; the process's exit code.
-fn keep() -> u32 {
+/// Asked `again`, the library is made again from the list alone: the kept
+/// one only lends what it holds, so the library saved holds the list's
+/// pipelines and nothing else.
+fn keep(again: bool) -> u32 {
+    if again {
+        library::compact();
+    }
     let Some(folder) = book::folder() else {
         return UNREAD_BOOK;
     };
@@ -472,11 +493,17 @@ pub fn run(spec: &str) -> u32 {
     if request == Request::Ship {
         return ship();
     }
-    if request == Request::Keep {
-        return keep();
+    if let Request::Keep(again) = request {
+        return keep(again);
     }
     if request == Request::Pack {
         return pack();
+    }
+    if request == Request::Serve {
+        if !WARM_LIBRARY.on() {
+            library::turn_off();
+        }
+        return book::folder().map_or(UNREAD_BOOK, serve::serve);
     }
     let Some((folder, (entries, shaders))) = book::folder()
         .map(|folder| named.map_or_else(|| folder.clone(), |name| folder.join(name)))
@@ -498,7 +525,9 @@ pub fn run(spec: &str) -> u32 {
             return u32::from(!tell_hosts(book, &numbers, &mut stdout.lock()));
         }
         Request::Build(numbers) => numbers,
-        Request::Ship | Request::Keep | Request::Pack => return UNREAD_REQUEST,
+        Request::Ship | Request::Keep(_) | Request::Pack | Request::Serve => {
+            return UNREAD_REQUEST;
+        }
     };
     let into_library = WARM_LIBRARY.on();
     if !into_library {
@@ -544,6 +573,8 @@ pub fn run(spec: &str) -> u32 {
     }
     0
 }
+
+mod serve;
 
 #[cfg(test)]
 mod tests;

@@ -8,13 +8,13 @@ use std::sync::Arc;
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_PLACED_SUBRESOURCE_FOOTPRINT, D3D12_SUBRESOURCE_FOOTPRINT, D3D12_TEXTURE_COPY_LOCATION,
     D3D12_TEXTURE_COPY_LOCATION_0, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-    D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, ID3D12Resource,
+    D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, D3D12_VIEWPORT, ID3D12Resource,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
 
 use super::copy_slots::{pattern, title_texture};
 use super::method;
-use crate::list::handoff::{Run, Side, last_lead_ins};
+use crate::list::handoff::{Run, Side, last_lead_ins, last_state_only};
 use crate::list::host::HostList;
 use crate::memory::factory::{Kind, make};
 use crate::resource::copies::{Ask, PcTexture, ask_upload, copy_of};
@@ -145,4 +145,62 @@ fn a_submission_shares_the_lead_ins_its_order_lets_it() {
     drop((one, two));
     assert_eq!((release(first), release(second)), (0, 0));
     drop((first_memory, second_memory));
+}
+
+/// On WARP or the card, a submission of three lists, the second given
+/// nothing but state: it stays out of the queue call, as it would do
+/// nothing on the card, and the first and the third read their texture's
+/// rows.
+#[test]
+fn lists_of_state_alone_stay_out_of_the_queue_call() {
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    ravana_sys::probe::install();
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    crate::list::flights::force(false);
+    let rows = pattern(7);
+    let (memory, texture) = title_texture(&rows);
+    let bytes = u64::from(PITCH * ROWS);
+    let backs = [0; 2].map(|_| make(host, Kind::ReadBack, bytes).unwrap());
+    let mut lists: Vec<HostList> = (0..3).map(|_| HostList::fresh(host).unwrap()).collect();
+    assert!(unsafe { ask_upload(&mut lists[0], texture.expose_provenance()) });
+    let copy = unsafe { copy_of(texture.expose_provenance(), Ask::Peek) }
+        .map(|(copy, _)| copy)
+        .unwrap();
+    copy_out(&mut lists[0], &copy, &backs[0].resource);
+    let viewport = D3D12_VIEWPORT {
+        Width: 64.0,
+        Height: 16.0,
+        MaxDepth: 1.0,
+        ..Default::default()
+    };
+    unsafe { lists[1].state_list().RSSetViewports(&[viewport]) };
+    copy_out(&mut lists[2], &copy, &backs[1].resource);
+    let sides = lists
+        .into_iter()
+        .map(|mut list| {
+            assert!(list.close().is_ok());
+            Side {
+                host: list,
+                uploads: Vec::new(),
+            }
+        })
+        .collect();
+    Run {
+        sides,
+        order: vec![0, 1, 2],
+    }
+    .run(host);
+    assert_eq!(last_state_only(), 1);
+    for back in &backs {
+        let from = std::ptr::with_exposed_provenance::<u8>(back.cpu);
+        let read = unsafe { std::slice::from_raw_parts(from, usize::try_from(bytes).unwrap()) };
+        assert_eq!(read, rows.as_slice());
+    }
+    drop(copy);
+    assert_eq!(release(texture), 0);
+    drop(memory);
 }

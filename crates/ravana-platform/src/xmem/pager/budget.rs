@@ -1,12 +1,18 @@
 //! The pool budget streamed memory gets. The game sizes its budgets by the
 //! console it sees, the pool's and one for each of its ten categories, for
 //! a console's memory; the card's copies of what it streams follow what it
-//! streams, so a card with less memory than the console's GPU memory has
-//! the pool's budget lowered in their ratio, and the categories' in the
-//! same ratio, so the game's own fit thins what it streams by category
-//! rather than having hand-outs refused. A card with as much keeps the
-//! game's. `RAVANA_STREAM_BUDGET_MB` names the pool's budget in MiB
-//! instead, and `0` keeps the game's. Only ever lower.
+//! streams, so a card with less memory than the GPU-optimal memory of a
+//! console that keeps it apart, the Series X, has the pool's budget lowered
+//! in their ratio, and the categories' in the same ratio, so the game's own
+//! fit thins what it streams by category rather than having hand-outs
+//! refused. A card with as much keeps the game's. A console that keeps no
+//! memory apart for its GPU, the Series S, shares all of it between the
+//! processor and the GPU, so no card is set against it: the game keeps its
+//! own budget, as on the console, and is never refused for a budget it did
+//! not set, the card's copies held under the card's budget by the band
+//! choice of streamed textures. `RAVANA_STREAM_BUDGET_MB` names the pool's
+//! budget in MiB instead, on either console, and `0` keeps the game's.
+//! Only ever lower.
 
 use ravana_core::switches::Number;
 
@@ -29,17 +35,20 @@ const PAGE_MASK: u64 = !0xFFFF;
 pub(super) fn lower(title: &Title) {
     let own = peek(title.budget);
     let card = card_budget();
-    let console = console_memory();
+    let console = gpu_memory(super::super::budget::console().title_memory());
     let asked = match STREAM_BUDGET_MB.get() {
         Some(mib) => u64::try_from(mib)
             .ok()
             .map(|mib| mib.saturating_mul(1 << 20))
             .filter(|&bytes| bytes != 0),
-        None => card.and_then(|card| from_card(own, card, console)),
+        None => card
+            .zip(console)
+            .and_then(|(card, console)| from_card(own, card, console)),
     };
     let card_mib = card.map(|bytes| bytes >> 20);
+    let console_mib = console.map(|bytes| bytes >> 20);
     let Some(asked) = asked else {
-        tracing::info!(target: "xmem", own_mib = own >> 20, card_mib, console_mib = console >> 20, "streamed memory keeps the game's pool budget");
+        tracing::info!(target: "xmem", own_mib = own >> 20, card_mib, console_mib, "streamed memory keeps the game's pool budget");
         return;
     };
     let Some(categories) = lower_to(title, asked) else {
@@ -52,7 +61,7 @@ pub(super) fn lower(title: &Title) {
             .map(|category| category[which] >> 20)
             .collect::<Vec<_>>()
     };
-    tracing::info!(target: "xmem", own_mib = own >> 20, lowered_mib = peek(title.budget) >> 20, card_mib, console_mib = console >> 20, categories_mib = ?mib(0), lowered_categories_mib = ?mib(1), "the game's pool budget for streamed memory lowered, its category budgets in the same ratio");
+    tracing::info!(target: "xmem", own_mib = own >> 20, lowered_mib = peek(title.budget) >> 20, card_mib, console_mib, categories_mib = ?mib(0), lowered_categories_mib = ?mib(1), "the game's pool budget for streamed memory lowered, its category budgets in the same ratio");
 }
 
 /// Lowers the game's pool budget to `asked` on 64 KiB and each category's
@@ -89,16 +98,13 @@ fn scale(bytes: u64, to: u64, from: u64) -> u64 {
     u64::try_from(scaled).unwrap_or(u64::MAX) & PAGE_MASK
 }
 
-/// The console's GPU memory the game sizes its budgets by: its GPU-optimal
-/// memory, or all of it when it keeps none apart.
-fn console_memory() -> u64 {
-    let (gpu_optimal, standard) = super::super::budget::console().title_memory();
-    let bytes = if gpu_optimal == 0 {
-        standard
-    } else {
-        gpu_optimal
-    };
-    u64::try_from(bytes).unwrap_or(u64::MAX)
+/// The GPU memory a card is set against, of a console whose game memory is
+/// `title_memory`, GPU-optimal and standard bytes: its GPU-optimal memory;
+/// none for a console that keeps none apart, whose memory the processor
+/// and the GPU share, so that all of it overstates what the game gives the
+/// GPU.
+pub(super) fn gpu_memory((gpu_optimal, _): (usize, usize)) -> Option<u64> {
+    (gpu_optimal > 0).then(|| u64::try_from(gpu_optimal).unwrap_or(u64::MAX))
 }
 
 /// The card's memory budget, once the card is up.

@@ -87,8 +87,14 @@ impl DriverVersion {
     /// NVIDIA's release number, such as "621.40" for version 32.0.16.2140:
     /// the last digit of the third part followed by the fourth part.
     pub fn nvidia_release(self) -> String {
-        let combined = u32::from(self.0[2] % 10) * 10_000 + u32::from(self.0[3]);
+        let combined = self.nvidia_number();
         format!("{}.{:02}", combined / 100, combined % 100)
+    }
+
+    /// NVIDIA's release as one number, a hundred times the release, such
+    /// as 62140 for version 32.0.16.2140, for comparing releases.
+    pub fn nvidia_number(self) -> u32 {
+        u32::from(self.0[2] % 10) * 10_000 + u32::from(self.0[3])
     }
 }
 
@@ -516,6 +522,8 @@ mod tests {
         let version = DriverVersion::from_packed(packed);
         assert_eq!(version.to_string(), "32.0.16.2140");
         assert_eq!(version.nvidia_release(), "621.40");
+        assert_eq!(version.nvidia_number(), 62_140);
+        assert_eq!(DriverVersion([32, 0, 16, 1714]).nvidia_number(), 61_714);
     }
 
     /// Vendor ids map to names, unknown ones keep their id.

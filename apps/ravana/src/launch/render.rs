@@ -1155,8 +1155,9 @@ const fn uses(extra: Extra) -> &'static str {
 }
 
 /// The settings page's facts, two to a line: the card and the display, the
-/// card's memory and driver and the saves, the game and the backups, the
-/// settings file and the logs of the last start.
+/// card's memory and driver, warned of when the driver is older than the
+/// oldest Ravana is known to work with, and the saves, the game and the
+/// backups, the settings file and the logs of the last start.
 fn settings_facts(screen: &Screen) -> Vec<(Fact, Fact)> {
     let pc = &screen.pc;
     let card = match &pc.card {
@@ -1176,7 +1177,15 @@ fn settings_facts(screen: &Screen) -> Vec<(Fact, Fact)> {
         memory.push(piece(Tone::Plain, format!("{gigabytes} GB")));
     }
     if let Some(driver) = &pc.driver {
-        memory.push(piece(Tone::Plain, format!("driver {driver}")));
+        if pc.driver_old {
+            memory.push(piece(Tone::Warning, format!("driver {driver}")));
+            memory.push(piece(
+                Tone::Warning,
+                format!("update to {}", crate::words::NVIDIA_LEAST),
+            ));
+        } else {
+            memory.push(piece(Tone::Plain, format!("driver {driver}")));
+        }
     }
     let game = match &screen.game {
         Some(game) => vec![piece(Tone::Plain, panel::glued(&game.folder))],
@@ -1345,8 +1354,8 @@ fn keys(screen: &Screen) -> Row {
 /// The keys at the foot with the settings page's row `row` chosen: those
 /// that do the most first, and how to move quietly on the right. On the
 /// settings page Enter fetches the download chosen when its files are not
-/// here and checks the BCPack tables when their row is chosen and they
-/// are not, D fetches DLSS's files where the RTX card lacks them, and the
+/// here and gets the BCPack tables when their row is chosen and they are
+/// not, D fetches DLSS's files where the RTX card lacks them, and the
 /// arrows change no download.
 fn keys_at(screen: &Screen, row: usize) -> Row {
     let key = |name: &str, does: &str, last: bool| {
@@ -1365,7 +1374,7 @@ fn keys_at(screen: &Screen, row: usize) -> Row {
     match screen.page {
         Page::Settings => {
             let enter = if screen.imports_at(row) {
-                "check"
+                "get"
             } else if screen.fetches_at(row).is_some() {
                 "fetch"
             } else {
@@ -2138,7 +2147,7 @@ mod tests {
 │ RAVANA 0.2.0-beta1 · ready to play                                                        1.0.2.1 · Xbox Series X │
 ├───────────────────────────────────────────────────────────────────────────────────────────────────────────────────┤
 │ graphics  NVIDIA GeForce RTX 5070 Laptop GPU         display   2560x1600 · 240 Hz                                 │
-│           8 GB · driver 591.44                       saves     4 saves · last written yesterday 23:12             │
+│           8 GB · driver 621.47                       saves     4 saves · last written yesterday 23:12             │
 │ game      D:\\Games\\MyDump                            backups   6 backups · last made today 13:50                  │
 │ settings  %LOCALAPPDATA%\\Ravana\\ravana.toml          logs      last start today 14:02 · 2 warnings                │
 ├────────────────────────────────────────────────────┬──────────────────────────────────────────────────────────────┤
@@ -2205,6 +2214,25 @@ mod tests {
         let screen = designed();
         assert_eq!(render(&screen, 118, 32, &PLAIN).join("\n"), DESIGNED_WIDE);
         assert_eq!(render(&screen, 96, 26, &PLAIN).join("\n"), DESIGNED_NARROW);
+    }
+
+    /// A driver older than the oldest Ravana is known to work with is
+    /// shown as a warning beside the card's memory, with the release to
+    /// update to, and the frame keeps its size.
+    #[test]
+    fn warns_of_an_old_driver() {
+        let mut screen = designed();
+        screen.pc.driver = Some(String::from("617.14"));
+        screen.pc.driver_old = true;
+        let drawn = render(&screen, 118, 32, &PLAIN);
+        assert_eq!(drawn.len(), render(&designed(), 118, 32, &PLAIN).len());
+        let text = drawn.join("\n");
+        assert!(
+            text.contains("8 GB · driver 617.14 · update to 621.47 "),
+            "{text}"
+        );
+        let coloured = render(&screen, 118, 32, &COLOURED).join("\n");
+        assert!(coloured.contains("\x1b[33mdriver"), "{coloured}");
     }
 
     /// Days read as people say them, across the turn of a month and a
@@ -2941,7 +2969,7 @@ mod tests {
 │ RAVANA 0.2.0-beta1 · ready to play                                                        1.0.2.1 · Xbox Series X │
 ├───────────────────────────────────────────────────────────────────────────────────────────────────────────────────┤
 │ graphics  NVIDIA GeForce RTX 5070 Laptop GPU         display   2560x1600 · 240 Hz                                 │
-│           8 GB · driver 591.44                       saves     4 saves · last written yesterday 23:12             │
+│           8 GB · driver 621.47                       saves     4 saves · last written yesterday 23:12             │
 │ game      D:\\Games\\MyDump                            backups   6 backups · last made today 13:50                  │
 │ settings  %LOCALAPPDATA%\\Ravana\\ravana.toml          logs      last start today 14:02 · 2 warnings                │
 ├────────────────────────────────────────────────────┬──────────────────────────────────────────────────────────────┤

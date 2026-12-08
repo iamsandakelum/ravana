@@ -416,7 +416,7 @@ pub(crate) mod tests {
 ┌──────────────────────────────────────────────────────────────────────────────┐
 │ RAVANA 0.2.0-beta1 · pipeline check                          25,571 programs │
 ├──────────────────────────────────────────────────────────────────────────────┤
-│ graphics  NVIDIA GeForce RTX 5070 Laptop GPU · driver 591.44                 │
+│ graphics  NVIDIA GeForce RTX 5070 Laptop GPU · driver 621.47                 │
 │ time      4:41 on 16 threads                                                 │
 ├──────────────────────────────────────────────────────────────────────────────┤
 │ √ built       ══════════════════════ 25,571 pipelines · none refused         │
@@ -487,7 +487,7 @@ pub(crate) mod tests {
         };
         let run = Run {
             card: Some(String::from(
-                "NVIDIA GeForce RTX 5070 Laptop GPU · driver 591.44",
+                "NVIDIA GeForce RTX 5070 Laptop GPU · driver 621.47",
             )),
             programs: 25_571,
             taken: Duration::from_secs(281),

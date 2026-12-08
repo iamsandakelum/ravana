@@ -152,6 +152,11 @@ pub struct LowerSwitches {
     /// or an infinity, so one such value does not spread through the game's
     /// blurs, exposure and histories. Not what the console does.
     pub nan_scrub: bool,
+    /// Whether a legacy product or multiply-add whose sign of zero no use
+    /// in the program can show is made as without the exact sign of zero
+    /// the host's float forms keep: the plain product, or the plain fused
+    /// multiply-add, where its factors allow it.
+    pub zero_signs: bool,
     /// A pixel program's quad-mask form, for the draws the console limits
     /// to some pixels of each 2 by 2 quad: the row of the position the
     /// stage before writes, which the program takes its own in where its
@@ -194,6 +199,7 @@ impl Default for LowerSwitches {
             start_masks: true,
             section_joins: true,
             nan_scrub: true,
+            zero_signs: true,
             quad_mask: None,
             colour_exports: ColourExports::default(),
             node_tests: NodeTests::Missed,
