@@ -208,7 +208,7 @@ impl Default for LowerSwitches {
             firstlane_own: false,
             firstlane_alike: true,
             wave_bases: true,
-            mesh_records: false,
+            mesh_records: true,
             fold_groups: true,
             first_thread_setup: true,
             start_masks: true,
