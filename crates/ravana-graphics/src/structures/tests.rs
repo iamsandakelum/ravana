@@ -1149,3 +1149,41 @@ fn chunks_hold_their_count_scratch_and_estimate() {
     }
     assert_eq!(super::chunked(&[], true).len(), 0);
 }
+
+/// On the card: a list's structure work counts the estimate of what is
+/// recorded on it, a level's builds and then a copy, none of it past what
+/// goes to the card only alone; the tests can give a list any, and a list
+/// taken afresh holds none.
+#[test]
+fn a_list_counts_its_structure_work_on_the_card() {
+    let _turn = crate::tests::host::CARD
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    if crate::rays::dxr_1_1().is_none() {
+        return;
+    }
+    let vertices = [0.0_f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+    let indices = [0_u16, 1, 2, 0];
+    let (bottom, copied) = (0x7EA0_0000_0000_u64, 0x7EA0_0010_0000_u64);
+    let mut list = HostList::fresh(host).unwrap();
+    assert_eq!(list.structure_work(), (0, false));
+    let built = job(
+        bottom,
+        0,
+        0,
+        Inputs::Bottom(vec![triangle(&vertices, &indices)]),
+    );
+    recorded(host, &mut list, &[built], false);
+    let (nanos, alone) = list.structure_work();
+    assert!(nanos >= super::cost::bottom(1, false) && !alone, "{nanos}");
+    copied_now(host, &mut list, (copied, bottom), false);
+    assert!(list.structure_work().0 > nanos);
+    list.set_structure_work(60_000_000, true);
+    assert_eq!(list.structure_work(), (60_000_000, true));
+    ran(host, list);
+    assert_eq!(HostList::fresh(host).unwrap().structure_work(), (0, false));
+    assert_eq!(crate::removal::layer_messages(host.device()), None);
+}

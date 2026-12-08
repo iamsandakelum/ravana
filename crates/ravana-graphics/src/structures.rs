@@ -72,6 +72,7 @@ mod posted;
 mod reserved;
 mod slabs;
 mod stamps;
+mod timing;
 mod top;
 
 #[cfg(test)]
@@ -312,10 +313,13 @@ pub enum Refusal {
     /// A bottom level estimated to keep the card past what it may run at
     /// once (`budget`).
     Costly,
+    /// A structure whose build once kept the card past 250 ms, never built
+    /// again (`timing`).
+    Quarantined,
 }
 
 /// Every refusal, in the order [`REFUSED`] counts them.
-const REFUSALS: [Refusal; 12] = [
+const REFUSALS: [Refusal; 13] = [
     Refusal::Boxes,
     Refusal::Empty,
     Refusal::Unreadable,
@@ -328,6 +332,7 @@ const REFUSALS: [Refusal; 12] = [
     Refusal::NoRoom,
     Refusal::NoMemory,
     Refusal::Costly,
+    Refusal::Quarantined,
 ];
 
 /// A build the title asked for, read at the call.
@@ -460,7 +465,7 @@ const LEVELS: usize = 21;
 static BLOCKS: Mutex<BTreeMap<u64, u64>> = Mutex::new(BTreeMap::new());
 
 /// Structures not built since the start, in [`REFUSALS`]' order.
-static REFUSED: [AtomicU64; 12] = [const { AtomicU64::new(0) }; 12];
+static REFUSED: [AtomicU64; 13] = [const { AtomicU64::new(0) }; 13];
 
 /// Whether the structures' line was given to the meter.
 static TELLING: AtomicBool = AtomicBool::new(false);
@@ -545,6 +550,12 @@ pub fn build(list: usize, jobs: Vec<Job>, rehydrate: bool) {
         crate::output::meter::add_speaker(speak);
     }
     at_place(list, move |host, current| {
+        let (quarantined, jobs): (Vec<Job>, Vec<Job>) = jobs
+            .into_iter()
+            .partition(|job| timing::quarantined(job.destination));
+        for job in &quarantined {
+            refuse(current, job.destination, Refusal::Quarantined);
+        }
         let runs_as_update = |job: &Job| {
             job.flags & UPDATE != 0
                 && job.source != 0
@@ -884,9 +895,9 @@ fn record_level(host: &Host, list: &mut HostList, jobs: &[&Job], rehydrate: bool
         }
         return;
     };
-    built(
+    record_built(
         host,
-        (&newest, list.number()),
+        (list, &newest),
         (&placed, &cuts),
         (&scratch, written.as_ref(), table.as_deref()),
     );
@@ -957,6 +968,41 @@ fn copied(host: &Host, newest: &ID3D12GraphicsCommandList4, placed: &[Placed]) {
     }
 }
 
+/// Records on `list` of `host`, through its `newest` interface, the builds
+/// `placed` cut into `cuts` as [`built`] does, their estimate counted as
+/// the list's structure work, and with the cost budget their chunks timed
+/// on the card (`timing`), what is timed held by the list until its reset.
+fn record_built(
+    host: &Host,
+    (list, newest): (&mut HostList, &ID3D12GraphicsCommandList4),
+    (placed, cuts): (&[Placed], &[std::ops::Range<usize>]),
+    (scratch, written, table): (&Buffer, Option<&Written>, Option<&instances::Fill>),
+) {
+    let (nanos, alone) = placed.iter().map(|one| timing::learnt(one.cost())).fold(
+        (0_u64, false),
+        |(sum, alone), cost| {
+            (
+                sum.saturating_add(cost),
+                alone || cost > budget::ALONE_NANOS,
+            )
+        },
+    );
+    list.add_structure_work(nanos, alone);
+    let mut timed = budget::costed()
+        .then(|| timing::Level::begin(host))
+        .flatten();
+    built(
+        host,
+        (newest, list.number()),
+        (placed, cuts),
+        (scratch, written, table),
+        timed.as_mut(),
+    );
+    if let Some(level) = timed {
+        list.keep_alive(Arc::new(level) as Kept);
+    }
+}
+
 /// Records on `newest`, of `host`, the PC list numbered `number`, the
 /// builds `placed` with `scratch`: first, after a wait for every unordered
 /// access, as the top levels' arrays are written in place, the passes
@@ -964,12 +1010,14 @@ fn copied(host: &Host, newest: &ID3D12GraphicsCommandList4, placed: &[Placed]) {
 /// the host instances the top levels make from `table`, as one chunk, then
 /// another wait, the builds in the chunks `cuts` gives ([`chunked`]), each
 /// named for the removal records, with the cost budget a wait between them
-/// and each chunk's scratch from the buffer's start, and another wait.
+/// and each chunk's scratch from the buffer's start, each chunk's card time
+/// stamped into `timed` where it is given (`timing`), and another wait.
 fn built(
     host: &Host,
     (newest, number): (&ID3D12GraphicsCommandList4, u64),
     (placed, cuts): (&[Placed], &[std::ops::Range<usize>]),
     (scratch, written, table): (&Buffer, Option<&Written>, Option<&instances::Fill>),
+    mut timed: Option<&mut timing::Level>,
 ) {
     let wait = crate::list::barrier::every_access();
     let making: Vec<instances::Making> = placed.iter().filter_map(|one| one.making).collect();
@@ -1013,20 +1061,37 @@ fn built(
         }
         let chunk = &placed[cut.clone()];
         let items = chunk.iter().map(Placed::item).collect();
-        chunks::begin(newest, number, (kind, (place + 1, count)), items);
+        let named = chunks::begin(newest, number, (kind, (place + 1, count)), items);
+        if let Some(level) = timed.as_deref_mut() {
+            let nanos = chunk
+                .iter()
+                .map(|one| timing::learnt(one.cost()))
+                .fold(0, u64::saturating_add);
+            let alone = (chunk.len() == 1).then(|| chunk[0].destination);
+            level.before(newest, (nanos, named, alone));
+        }
         for one in chunk {
             record_build(newest, one, scratch.gpu + at);
             at += one.scratch;
         }
+        if let Some(level) = timed.as_deref() {
+            level.after(newest);
+        }
         chunks::end(newest);
     }
     unsafe { newest.ResourceBarrier(std::slice::from_ref(&wait)) };
+    if let Some(level) = timed.as_deref() {
+        level.resolve(newest);
+    }
 }
 
 /// The chunks the builds `placed` are cut into and the scratch they take,
 /// as the cost budget says ([`chunked`], [`scratch_of`]).
 fn cut_level(placed: &[Placed]) -> (Vec<std::ops::Range<usize>>, u64) {
-    let sizes: Vec<(u64, u64)> = placed.iter().map(|one| (one.scratch, one.cost())).collect();
+    let sizes: Vec<(u64, u64)> = placed
+        .iter()
+        .map(|one| (one.scratch, timing::learnt(one.cost())))
+        .collect();
     let costed = budget::costed();
     let cuts = chunked(&sizes, costed);
     let scratch = scratch_of(&sizes, &cuts, costed);
@@ -2110,6 +2175,7 @@ fn compact_own(host: &Host, list: &mut HostList) {
         let mode = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_COMPACT;
         unsafe { list4.CopyRaytracingAccelerationStructure(range.gpu(), built.gpu(), mode) };
         budget::spend(cost::copy(built.len()));
+        list.add_structure_work(timing::learnt(cost::copy(built.len())), false);
         list.keep_alive(Arc::clone(&built) as Kept);
         list.keep_alive(Arc::clone(&range) as Kept);
         let stamp = stamps::next();
@@ -2175,6 +2241,7 @@ fn record_copy(host: &Host, list: &mut HostList, (to, from): (u64, u64), compact
     );
     unsafe { list4.CopyRaytracingAccelerationStructure(range.gpu(), source.range.gpu(), mode) };
     budget::spend(cost::copy(source.range.len()));
+    list.add_structure_work(timing::learnt(cost::copy(source.range.len())), false);
     let copy = source.copy.as_ref().and_then(|from| {
         let into = positions::take(host, from.len())?;
         positions::record_move(host, list4, from, &into);
@@ -2291,8 +2358,11 @@ fn speak_levels_and_given(counts: &[u64; 22]) {
 /// gave their memory back, the compactions with the bytes they took the
 /// ranges from and to and those made as clones for want of a compacted
 /// size, the compactions of Ravana's own with their bytes, those not
-/// built by why, those in the book, the buffers they lie in, the
-/// scratch made and kept and the title's blocks of structure memory;
+/// built by why, with the cost budget the ratio in thousandths the card's
+/// measured time taught, the chunks it measured past 100 ms and the
+/// addresses quarantined (`timing`), those in the book, the buffers they
+/// lie in, the scratch made and kept and the title's blocks of structure
+/// memory;
 /// then the levels recorded with the top levels' counts and what the
 /// builds were given ([`speak_levels_and_given`]); then the card's sample
 /// of the addresses instances naming none named, sorted by why.
@@ -2305,6 +2375,7 @@ fn speak(_frames: u64, long: bool) {
         .each_ref()
         .map(|count| count.load(Ordering::Relaxed));
     let (nameless, _) = instances::missed();
+    let (learnt_thousandths, slow_chunks, quarantined) = timing::figures();
     let (standing, blocks_bytes) = {
         let book = BOOK.lock().unwrap_or_else(PoisonError::into_inner);
         let blocks = BLOCKS.lock().unwrap_or_else(PoisonError::into_inner);
@@ -2350,6 +2421,10 @@ fn speak(_frames: u64, long: bool) {
         refused_no_room = refused[9],
         refused_no_memory = refused[10],
         refused_costly = refused[11],
+        refused_quarantined = refused[12],
+        learnt_thousandths,
+        slow_chunks,
+        quarantined,
         standing,
         bound_built,
         bound_empty,

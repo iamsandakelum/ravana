@@ -27,7 +27,7 @@ use std::sync::{Mutex, PoisonError};
 
 use ravana_core::switches::{Flag, Number, Rule};
 
-use super::{Inputs, Job, UPDATE, cost, index_format};
+use super::{Inputs, Job, UPDATE, cost, index_format, timing};
 
 /// `RAVANA_RT_BUILDS_PER_FRAME`: the builds and rehydrates of bottom
 /// levels a frame gives the card, 0 for all.
@@ -51,6 +51,11 @@ const FRAME_NANOS: u64 = 6_000_000;
 
 /// The nanoseconds of estimate past which a bottom level is never built.
 pub(super) const MOST_NANOS: u64 = 250_000_000;
+
+/// The nanoseconds of estimate past which an item of structure work goes
+/// to the card only alone, the submission line waiting for every other's
+/// to land first (`HostList::structure_work`).
+pub(super) const ALONE_NANOS: u64 = 50_000_000;
 
 /// What a frame gives at most.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -76,7 +81,13 @@ pub(super) fn caps() -> Option<Caps> {
         builds,
         bytes: BYTES,
         refits: REFITS,
-        nanos: costed().then_some(FRAME_NANOS),
+        nanos: costed().then(|| {
+            if timing::halved() {
+                FRAME_NANOS / 2
+            } else {
+                FRAME_NANOS
+            }
+        }),
     })
 }
 
@@ -203,7 +214,8 @@ impl Queue {
     }
 
     /// What a call at `frame` asking `jobs`, rehydrates when `rehydrate`,
-    /// gives the card under `caps`, `refits` telling which run as updates:
+    /// gives the card under `caps`, `weigh` telling each job's estimate and
+    /// whether it runs as an update:
     /// the builds waiting that now fit, oldest first, each with whether it
     /// is a rehydrate, then this call's jobs that fit, its top levels,
     /// counted, and refused jobs among them; with an estimate, the bottom
@@ -214,7 +226,7 @@ impl Queue {
         frame: u64,
         (jobs, rehydrate): (Vec<Job>, bool),
         caps: Caps,
-        refits: &dyn Fn(&Job) -> bool,
+        weigh: &dyn Fn(&Job) -> (u64, bool),
     ) -> Split {
         self.given.roll(frame);
         self.waiting.retain(|(waiting, _)| {
@@ -223,13 +235,9 @@ impl Queue {
                 .any(|job| job.destination == waiting.destination)
         });
         let costed = caps.nanos.is_some();
-        let weighed = |job: &Job| {
-            let refit = refits(job);
-            (cost::of_job(job, refit), refit)
-        };
         let mut earlier = Vec::new();
         while let Some((job, _)) = self.waiting.front() {
-            if !self.given.admit(job, caps, weighed(job)) {
+            if !self.given.admit(job, caps, weigh(job)) {
                 break;
             }
             earlier.extend(self.waiting.pop_front());
@@ -237,7 +245,7 @@ impl Queue {
         let mut now = Vec::with_capacity(jobs.len());
         let mut refused = Vec::new();
         for job in jobs {
-            let (nanos, refit) = weighed(&job);
+            let (nanos, refit) = weigh(&job);
             if !held(&job) {
                 if costed {
                     self.given.spent = self.given.spent.saturating_add(nanos);
@@ -283,17 +291,22 @@ impl Queue {
 static QUEUE: Mutex<Queue> = Mutex::new(Queue::new());
 
 /// What a call asking `jobs`, rehydrates when `rehydrate`, gives the card
-/// this frame, `refits` telling which run as updates, as [`Queue::split`]
-/// tells; every job where the switch asks for all.
+/// this frame, `refits` telling which run as updates, each estimate times
+/// the ratio the card's measured time taught (`timing`), as
+/// [`Queue::split`] tells; every job where the switch asks for all.
 pub(super) fn split(jobs: Vec<Job>, rehydrate: bool, refits: &dyn Fn(&Job) -> bool) -> Split {
     let Some(caps) = caps() else {
         return (Vec::new(), jobs, Vec::new());
+    };
+    let weigh = |job: &Job| {
+        let refit = refits(job);
+        (timing::learnt(cost::of_job(job, refit)), refit)
     };
     QUEUE.lock().unwrap_or_else(PoisonError::into_inner).split(
         crate::frames_begun(),
         (jobs, rehydrate),
         caps,
-        refits,
+        &weigh,
     )
 }
 
@@ -387,9 +400,10 @@ mod tests {
         ..CAPS
     };
 
-    /// Updates run as updates where flagged so.
-    fn flagged(job: &Job) -> bool {
-        job.flags & UPDATE != 0
+    /// Each job's estimate, an update running as one where flagged so.
+    fn flagged(job: &Job) -> (u64, bool) {
+        let refit = job.flags & UPDATE != 0;
+        (crate::structures::cost::of_job(job, refit), refit)
     }
 
     /// A bottom level's bytes are its indices' and its positions'.
@@ -470,7 +484,7 @@ mod tests {
         let updates = || (1..=4).map(|at| bottom(at * 0x100, big, true)).collect();
         let (_, now, _) = Queue::new().split(1, (updates(), false), COSTED, &flagged);
         assert_eq!(now.len(), 4);
-        let as_builds = |_: &Job| false;
+        let as_builds = |job: &Job| (crate::structures::cost::of_job(job, false), false);
         let (_, now, _) = Queue::new().split(1, (updates(), false), COSTED, &as_builds);
         assert_eq!(now.len(), 3);
     }
