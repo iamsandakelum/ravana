@@ -62,6 +62,11 @@ static WIDE: Flag = Flag::new("RAVANA_READBACKS_WIDE", Rule::OnUnlessZero);
 /// unless 0.
 static LIGHT: Flag = Flag::new("RAVANA_READBACKS_LIGHT", Rule::OnUnlessZero);
 
+/// Whether a landing written at the title's address goes unnoted in the
+/// write log, as nothing asks the log about an object's memory:
+/// `RAVANA_READBACKS_UNNOTED`, on unless 0.
+static UNNOTED: Flag = Flag::new("RAVANA_READBACKS_UNNOTED", Rule::OnUnlessZero);
+
 /// A test's word on light landings: 0 as the switch says, 1 off, 2 on.
 #[cfg(test)]
 pub(crate) static LIGHT_TESTED: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
@@ -240,10 +245,13 @@ enum Counted {
     OwnView = 22,
     /// Digests taken of the bytes a landing of a whole object landed.
     DigestLanded = 23,
+    /// Microseconds the game's threads spent judging their closes of
+    /// locks on objects.
+    CloseMicros = 24,
 }
 
 /// How many kinds [`COUNTS`] counts.
-const COUNTED: usize = 24;
+const COUNTED: usize = 25;
 
 /// What was counted since the meter last spoke.
 static COUNTS: [AtomicU64; COUNTED] = [const { AtomicU64::new(0) }; COUNTED];
@@ -507,10 +515,12 @@ pub fn unlocking(lock: &Lock) -> bool {
         return false;
     };
     let seq = object.seq.load(Ordering::Acquire);
+    let judging = std::time::Instant::now();
     let now = (seq % 2 == 0)
         .then(|| title_digest(object.start, object.length))
         .flatten()
         .filter(|_| object.seq.load(Ordering::Acquire) == seq);
+    tally(Counted::CloseMicros, micros_since(judging));
     let Some(now) = now else {
         tally(Counted::CloseNotJudged, 1);
         return true;
@@ -797,17 +807,21 @@ type Written = ((usize, usize), bool);
 
 /// Tells the write log of the spans landings wrote, timed as their notes:
 /// those written at the title's address as our own writes, under one hold
-/// of its lock; the pages of those written through Ravana's own views as
-/// landed, under one stamp, as no guard saw them.
+/// of its lock, unless with `RAVANA_READBACKS_UNNOTED` they go unnoted, as
+/// nothing asks the log about an object's memory and a window over it at
+/// most copies them once more; the pages of those written through Ravana's
+/// own views as landed, under one stamp, as no guard saw them.
 fn tell_log(written: &[Written]) {
     let noting = std::time::Instant::now();
-    let direct: Vec<(usize, usize)> = written
-        .iter()
-        .filter(|(_, own)| !own)
-        .map(|&(span, _)| span)
-        .collect();
-    if !direct.is_empty() {
-        ravana_watch::ask::our_writes_all(&direct);
+    if !UNNOTED.on() {
+        let direct: Vec<(usize, usize)> = written
+            .iter()
+            .filter(|(_, own)| !own)
+            .map(|&(span, _)| span)
+            .collect();
+        if !direct.is_empty() {
+            ravana_watch::ask::our_writes_all(&direct);
+        }
     }
     let pages: Vec<u64> = written
         .iter()
@@ -925,8 +939,9 @@ fn write_light(at: usize, bytes: &[u8]) -> (bool, bool) {
 }
 
 /// Tells the read-back objects of the last second, of `frames` frames,
-/// when there are any; the landings a frame and their milliseconds handed
-/// to Ravana's panels too while one shows.
+/// when there are any; the landings a frame and their milliseconds, and the
+/// closes judged a frame and their milliseconds on the game's threads,
+/// handed to Ravana's panels too while one shows.
 #[expect(
     clippy::cast_precision_loss,
     reason = "a second's landings and microseconds are far below 2^52"
@@ -937,9 +952,18 @@ fn speak(frames: u64, _long: bool) {
     let spent = counts[Counted::WriteMicros as usize]
         + counts[Counted::NotesMicros as usize]
         + counts[Counted::DigestMicros as usize];
+    let closes = counts[Counted::CloseUnchanged as usize]
+        + counts[Counted::CpuWrites as usize]
+        + counts[Counted::CloseNotJudged as usize];
     crate::output::overlay::landings_second(
-        per_frame(counts[Counted::Landed as usize]),
-        per_frame(spent) / 1000.0,
+        (
+            per_frame(counts[Counted::Landed as usize]),
+            per_frame(spent) / 1000.0,
+        ),
+        (
+            per_frame(closes),
+            per_frame(counts[Counted::CloseMicros as usize]) / 1000.0,
+        ),
     );
     let (mut alive, mut bytes) = (0_u64, 0_u64);
     for object in objects().values() {
@@ -978,7 +1002,8 @@ fn speak(frames: u64, _long: bool) {
         wide = at(Counted::WideLandings),
         own_view = at(Counted::OwnView),
         digest_landed = at(Counted::DigestLanded),
-        "read-back objects in the last second, a landing's write, notes and digest in microseconds on average, the submissions whose copies landed side by side (RAVANA_READBACKS_WIDE), and the landings through Ravana's own views and the digests taken of the bytes landed (RAVANA_READBACKS_LIGHT)"
+        close_us = at(Counted::CloseMicros) / (at(Counted::CloseUnchanged) + at(Counted::CpuWrites) + at(Counted::CloseNotJudged)).max(1),
+        "read-back objects in the last second, a landing's write, notes and digest in microseconds on average, the submissions whose copies landed side by side (RAVANA_READBACKS_WIDE), the landings through Ravana's own views and the digests taken of the bytes landed (RAVANA_READBACKS_LIGHT), and a close's judging on the game's thread in microseconds on average"
     );
 }
 

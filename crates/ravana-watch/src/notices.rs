@@ -113,6 +113,13 @@ pub fn reserved(at: usize, len: usize, asked: (u64, u32)) {
     crate::reservations::add(at, len, asked);
 }
 
+/// The game reserved `[at, at + len)` as one of its heaps the runtime
+/// commits whole, read-write, with no view: the write-combined heap or a
+/// coherent one, readable for the run until it is freed.
+pub fn committed_heap(at: usize, len: usize) {
+    crate::reservations::add_committed(at, len);
+}
+
 /// The platform allocated or committed `[at, at + len)` for the game: the
 /// holes held there are forgotten.
 pub fn allocated(at: usize, len: usize) {

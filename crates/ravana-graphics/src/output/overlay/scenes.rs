@@ -119,6 +119,8 @@ pub(super) const fn told() -> Told {
         landings: Some(Landings {
             count: 20.4,
             ms: 1.3,
+            closes: 17.2,
+            close_ms: 0.4,
         }),
         relay: Some(Relay {
             landing: 2.4,

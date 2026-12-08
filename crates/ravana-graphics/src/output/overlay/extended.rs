@@ -682,7 +682,8 @@ fn draws(
 /// submissions' queries, milliseconds a frame with the caller whose calls
 /// took most; the heap buffer passes' milliseconds a frame with the slots
 /// they looked at; the read-back objects' landings a frame and their
-/// milliseconds; the relay's milliseconds a frame landing flights with the
+/// milliseconds, and the closes of locks on them the game's threads judged
+/// a frame with theirs; the relay's milliseconds a frame landing flights with the
 /// lag to their signals; the line's milliseconds a frame waiting while
 /// the flights held as many lists as it lets fly; and those it waited for
 /// them to land for the sweep, with the objects let go and not dropped
@@ -715,6 +716,14 @@ fn off_line(panel: &mut Panel, told: &Told) {
         )
     });
     panel.row("READ-BACKS", landings);
+    let closes = told.landings.map_or_else(dash, |landings| {
+        value(
+            &format!("{:.1}", landings.closes),
+            tone(landings.close_ms),
+            &format!(" A FRAME · {:.1} MS", landings.close_ms),
+        )
+    });
+    panel.row("READ-BACK CLOSES", closes);
     let relay = told.relay.map_or_else(dash, |relay| {
         let mut right = milliseconds(relay.landing, tone(relay.landing));
         right.push(span(&format!(" · LAG {:.1} MS", relay.lag), DIM));
@@ -1315,7 +1324,8 @@ mod tests {
 
     /// The work off the line as its lines told it: the write watch's calls
     /// with the caller that took most, the buffer passes with their slots,
-    /// the read-back landings a frame with their milliseconds, the relay's
+    /// the read-back landings and closes a frame with their milliseconds,
+    /// the relay's
     /// landing with the lag to its signals, the waits with the most lists
     /// in the air, and the sweep's waits with the objects let go and not
     /// dropped yet, ember past two milliseconds; a dash for each part not
@@ -1334,6 +1344,10 @@ mod tests {
         assert_eq!(
             joined(right_of(&told, "READ-BACKS")),
             "20.4 A FRAME · 1.3 MS"
+        );
+        assert_eq!(
+            joined(right_of(&told, "READ-BACK CLOSES")),
+            "17.2 A FRAME · 0.4 MS"
         );
         assert_eq!(
             joined(right_of(&told, "RELAY LANDING")),

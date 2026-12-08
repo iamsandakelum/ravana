@@ -3958,11 +3958,25 @@ unsafe fn digest_at(at: *const u8, length: usize) -> u64 {
     low ^ high.rotate_left(17)
 }
 
+/// Whether a digest in place of memory in one of the game's heaps committed
+/// whole reads it with nothing asked: `RAVANA_COMMITTED_HEAPS`, on unless
+/// 0.
+static COMMITTED_HEAPS: ravana_core::switches::Flag = ravana_core::switches::Flag::new(
+    "RAVANA_COMMITTED_HEAPS",
+    ravana_core::switches::Rule::OnUnlessZero,
+);
+
 /// The digest of title memory `[from, from + size)` taken where it lies,
-/// spec 07 3.8's digest in place, its mapping held steady meanwhile: none
+/// spec 07 3.8's digest in place: with `RAVANA_COMMITTED_HEAPS`, in one of the game's heaps committed
+/// whole, read with nothing asked, as no view maps there and it is
+/// readable for the run; elsewhere its mapping held steady meanwhile, none
 /// where book views show any of it, a change of mapping is under way, or
 /// not all of it is committed and readable, when it is read as before.
 pub fn digest_in_place(from: usize, size: usize) -> Option<u64> {
+    if COMMITTED_HEAPS.on() && ravana_watch::reservations::in_committed_heap(from, size) {
+        let at = std::ptr::with_exposed_provenance::<u8>(from);
+        return Some(unsafe { digest_at(at, size) });
+    }
     let mut runs = Vec::new();
     ravana_watch::hooks::book_runs(from, size, &mut runs);
     if !runs.is_empty() {

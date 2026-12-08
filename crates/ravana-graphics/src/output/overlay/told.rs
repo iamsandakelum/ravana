@@ -63,8 +63,10 @@ static WATCH: Whole<2> = Whole::new();
 /// they looked at.
 static PASSES: Whole<2> = Whole::new();
 
-/// The read-back objects' landings a frame and their milliseconds.
-static LANDINGS: Whole<2> = Whole::new();
+/// The read-back objects' landings a frame and their milliseconds, then
+/// the closes of locks on them the game's threads judged a frame and their
+/// milliseconds.
+static LANDINGS: Whole<4> = Whole::new();
 
 /// The relay's milliseconds a frame landing flights, the milliseconds from
 /// its taking a batch to a signal of it set, on average, the milliseconds
@@ -245,11 +247,12 @@ pub fn passes_second(ms: f64, slots: f64) {
     }
 }
 
-/// Takes the read-back objects' `landings` a frame and their milliseconds
-/// `ms`.
-pub fn landings_second(landings: f64, ms: f64) {
+/// Takes the read-back objects' landings a frame and their milliseconds,
+/// `(landings, ms)`, and the closes of locks on them the game's threads
+/// judged a frame and their milliseconds, `(closes, close_ms)`.
+pub fn landings_second((landings, ms): (f64, f64), (closes, close_ms): (f64, f64)) {
     if super::figures_shown() {
-        LANDINGS.write(&[landings, ms]);
+        LANDINGS.write(&[landings, ms, closes, close_ms]);
     }
 }
 
@@ -400,13 +403,18 @@ pub(super) struct Passes {
     pub slots: f64,
 }
 
-/// The read-back objects' landings, a frame.
+/// The read-back objects' landings and the closes of locks on them, a
+/// frame.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub(super) struct Landings {
     /// The landings.
     pub count: f64,
     /// Their milliseconds.
     pub ms: f64,
+    /// The closes the game's threads judged.
+    pub closes: f64,
+    /// Their milliseconds.
+    pub close_ms: f64,
 }
 
 /// The room's sweeps.
@@ -545,7 +553,14 @@ pub(super) fn gather() -> Told {
             top: caller_at(place),
         }),
         passes: PASSES.read().map(|[ms, slots]| Passes { ms, slots }),
-        landings: LANDINGS.read().map(|[count, ms]| Landings { count, ms }),
+        landings: LANDINGS
+            .read()
+            .map(|[count, ms, closes, close_ms]| Landings {
+                count,
+                ms,
+                closes,
+                close_ms,
+            }),
         relay: RELAY
             .read()
             .map(|[landing, lag, crowded, sweep, to_free]| Relay {
