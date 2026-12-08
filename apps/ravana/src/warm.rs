@@ -107,6 +107,13 @@ const MOST_RECORDING: Duration = Duration::from_secs(360);
 /// How often the warm counts the book while the game records it.
 const COUNT_EVERY: Duration = Duration::from_millis(500);
 
+/// How often the translation's lines are brought up to date.
+const TRANSLATION_EVERY: Duration = Duration::from_millis(250);
+
+/// The panel's lines: the translation's counts and its workers, then the
+/// pipelines' counts, those left out by choice and their workers.
+const LINES: usize = 5;
+
 /// The name of the warm's stage that builds the pipelines.
 pub(crate) const PIPELINES: &str = "pipelines";
 
@@ -849,8 +856,11 @@ struct Shared<'a> {
     built: AtomicU64,
     /// Records whose pipelines were built before, found by their names.
     identical: AtomicU64,
-    /// Records refused.
+    /// Records refused, those left out by choice among them.
     refused: AtomicU64,
+    /// Records left out by choice, as the hit resolves of traced rays are
+    /// while no structures are built.
+    left_out: AtomicU64,
     /// Records set aside.
     set_aside: AtomicU64,
     /// Records not yet told of.
@@ -926,7 +936,9 @@ impl Shared<'_> {
         let counter = if built { &self.built } else { &self.refused };
         let mut marks = lock(&self.marks);
         for told in std::iter::once(record).chain(twins) {
-            if !built && !chosen(rest) {
+            if !built && chosen(rest) {
+                self.left_out.fetch_add(1, Ordering::Relaxed);
+            } else if !built {
                 self.panel.warn(1);
             }
             counter.fetch_add(1, Ordering::Relaxed);
@@ -952,7 +964,9 @@ impl Shared<'_> {
     /// nothing built, counting it as a warning unless it was left out by
     /// choice.
     fn unbuilt(&self, record: usize, why: &str) {
-        if !chosen(why) {
+        if chosen(why) {
+            self.left_out.fetch_add(1, Ordering::Relaxed);
+        } else {
             self.panel.warn(1);
         }
         self.refused.fetch_add(1, Ordering::Relaxed);
@@ -1022,8 +1036,8 @@ const fn f64_of(count: u64) -> f64 {
 }
 
 /// What the panel's lines tell of the workers: the records built, queued,
-/// refused and set aside so far, what each worker is doing, and how long
-/// the records queued are likely to take.
+/// refused, left out by choice and set aside so far, what each worker is
+/// doing, and how long the records queued are likely to take.
 #[derive(Debug, Clone, Default)]
 struct Tally {
     /// How long the records queued are likely to take, at the pace the
@@ -1033,8 +1047,10 @@ struct Tally {
     built: u64,
     /// Records not yet told of.
     queued: u64,
-    /// Records refused.
+    /// Records refused, those left out by choice not among them.
     refused: u64,
+    /// Records left out by choice.
+    left_out: u64,
     /// Records set aside.
     set_aside: u64,
     /// What each worker is doing.
@@ -1112,18 +1128,19 @@ fn warm(config: &Config, game: &Prepared, options: Options, shows: Shows<'_>) ->
     let together = options.mode == Mode::BeforePlay;
     let progress = match shows {
         Shows::Panel { surface, .. } => {
-            Progress::start(WORDS, &face.context, face.header(), &stages, 2, surface)
+            Progress::start(WORDS, &face.context, face.header(), &stages, LINES, surface)
         }
         Shows::Watched(hand) => {
             let (progress, watch) =
-                Progress::silent(WORDS, &face.context, face.header(), &stages, 2);
+                Progress::silent(WORDS, &face.context, face.header(), &stages, LINES);
             hand(watch);
             progress
         }
     };
     progress.hint(STOPPING);
     let sizing = builders::sizing(options.jobs, logical(), power::source(), false);
-    let lines = [progress.line(0), progress.line(1)];
+    let translation = [progress.line(0), progress.line(1)];
+    let lines = [progress.line(2), progress.line(3), progress.line(4)];
     show(&Tally::idle(sizing.builders * sizing.threads), &lines);
     let naming = names::wanted().then(|| names::Naming::read(&folder, &named));
     let work = Work {
@@ -1148,7 +1165,7 @@ fn warm(config: &Config, game: &Prepared, options: Options, shows: Shows<'_>) ->
         keyed,
         named,
     };
-    match work.build(&progress, &lines) {
+    match work.build(&progress, &translation, &lines) {
         Ok(outcome) => {
             let outcome = outcome.taking(began);
             let lines = progress.end(outcome.ending());
@@ -1224,10 +1241,12 @@ struct Work<'a> {
 }
 
 impl Work<'_> {
-    /// Translates every shader of the game on `progress` and, beside that,
-    /// builds the books as [`Work::build_books`] does, keeping its `lines` up
-    /// to date; what it did. T9 F5: the translation runs at idle priority
-    /// while the books are written, named and built, the processes naming
+    /// Translates every shader of the game on `progress`, keeping the
+    /// `translation` lines up to date as [`follow_translation`] does, and,
+    /// beside that, builds the books as [`Work::build_books`] does, keeping
+    /// the pipelines' `lines` up to date; what it did. T9 F5: the
+    /// translation runs at idle priority while the books are written,
+    /// named and built, the processes naming
     /// and building translating what their records need first themselves,
     /// then at normal priority once the books are done, and ends before the
     /// warm does, so play finds every shader translated as before. A warm that records the book by starting the
@@ -1241,16 +1260,36 @@ impl Work<'_> {
     ///
     /// Returns an error when the archive cannot be read, a mark cannot be
     /// written, or the image cannot build pipelines.
-    fn build(&self, progress: &Progress, lines: &[Arc<Line>; 2]) -> Result<Outcome> {
+    fn build(
+        &self,
+        progress: &Progress,
+        translation: &[Arc<Line>; 2],
+        lines: &[Arc<Line>; 3],
+    ) -> Result<Outcome> {
         let cache = self.config.cache_dir();
         let shaders = progress.stage(0);
+        let translators = crate::shaders::Translators::default();
+        let translated = AtomicBool::new(false);
         let timed = |work: &dyn Fn() -> Result<()>| {
             let started = Instant::now();
-            work().map(|()| started.elapsed())
+            let done = work().map(|()| started.elapsed());
+            translated.store(true, Ordering::Release);
+            done
         };
         if self.records_book() {
-            let translating =
-                timed(&|| crate::shaders::keep_all(&self.archive, &cache, &shaders, None))?;
+            let translating = std::thread::scope(|scope| {
+                scope
+                    .spawn(|| follow_translation(&shaders, &translators, translation, &translated));
+                timed(&|| {
+                    crate::shaders::keep_all(
+                        &self.archive,
+                        &cache,
+                        &shaders,
+                        None,
+                        Some(&translators),
+                    )
+                })
+            })?;
             let started = Instant::now();
             let outcome = self.build_books(progress, lines)?;
             return Ok(Outcome {
@@ -1263,8 +1302,17 @@ impl Work<'_> {
         let books_done = AtomicBool::new(false);
         std::thread::scope(|scope| {
             let translating = scope.spawn(|| {
-                timed(&|| crate::shaders::keep_all(archive, &cache, &shaders, Some(&books_done)))
+                timed(&|| {
+                    crate::shaders::keep_all(
+                        archive,
+                        &cache,
+                        &shaders,
+                        Some(&books_done),
+                        Some(&translators),
+                    )
+                })
             });
+            scope.spawn(|| follow_translation(&shaders, &translators, translation, &translated));
             let started = Instant::now();
             let built = self.build_books(progress, lines);
             let building = started.elapsed();
@@ -1297,7 +1345,7 @@ impl Work<'_> {
     ///
     /// Returns an error when a mark cannot be written or the image cannot
     /// build pipelines.
-    fn build_books(&self, progress: &Progress, lines: &[Arc<Line>; 2]) -> Result<Outcome> {
+    fn build_books(&self, progress: &Progress, lines: &[Arc<Line>; 3]) -> Result<Outcome> {
         let written = (1..)
             .zip(&self.shipped)
             .map(|(place, plan)| self.write_book(plan, &progress.stage(place)))
@@ -1392,7 +1440,7 @@ impl Work<'_> {
     ///
     /// Returns an error when the builders cannot be grouped or the image
     /// cannot build pipelines.
-    fn build_ready(&self, readies: &[&Ready<'_>], lines: &[Arc<Line>; 2]) -> Result<()> {
+    fn build_ready(&self, readies: &[&Ready<'_>], lines: &[Arc<Line>; 3]) -> Result<()> {
         if readies.iter().all(|ready| ready.records.is_empty()) {
             return Ok(());
         }
@@ -1588,6 +1636,7 @@ impl Work<'_> {
             built: AtomicU64::new(0),
             identical: AtomicU64::new(0),
             refused: AtomicU64::new(0),
+            left_out: AtomicU64::new(0),
             set_aside: AtomicU64::new(0),
             left: AtomicU64::new(left as u64),
             naming: self.naming.as_ref(),
@@ -2787,36 +2836,79 @@ fn with_rays(asked: &mut HashSet<String>, rays: &HashSet<usize>, keys: &[Option<
     );
 }
 
-/// Brings the panel's `lines` up to date with `tally`: the counts, and
-/// what each worker is doing.
-fn show(tally: &Tally, lines: &[Arc<Line>; 2]) {
+/// Brings the panel's `lines` up to date with `tally`: the counts, those
+/// left out by choice, and what each worker is doing.
+fn show(tally: &Tally, lines: &[Arc<Line>; 3]) {
     let commit = ravana_sys::memory::status()
         .ok()
         .map(|status| status.commit_available);
-    let [counts, workers] = tally_rows(tally, commit, Instant::now());
+    let [counts, left_out, workers] = tally_rows(tally, commit, Instant::now());
     lines[0].set(counts);
-    lines[1].set(workers);
+    lines[1].set(left_out);
+    lines[2].set(workers);
 }
 
-/// The panel's two lines for `tally` at `now`: the records built, queued,
-/// refused and set aside, then a cell for each worker, how many build,
-/// those waiting for memory, the slowest build at hand and the `commit`
-/// left, when known.
-fn tally_rows(tally: &Tally, commit: Option<u64>, now: Instant) -> [Vec<Piece>; 2] {
-    let count = |tone: Tone, value: u64| {
-        let tone = if value == 0 { Tone::Plain } else { tone };
-        (tone, progress::grouped(value))
-    };
+/// Leaves the panel's `lines` in their done form once every record of
+/// `tally` is told of: the records built, refused and set aside, those
+/// left out by choice, and no workers.
+fn settle(tally: &Tally, lines: &[Arc<Line>; 3]) {
+    let [counts, left_out] = settled_rows(tally);
+    lines[0].set(counts);
+    lines[1].set(left_out);
+    lines[2].set(Vec::new());
+}
+
+/// The done form of the panel's lines for `tally`: the records built,
+/// refused and set aside, then those left out by choice, where any were.
+fn settled_rows(tally: &Tally) -> [Vec<Piece>; 2] {
+    let mut counts = vec![quiet("built "), count(Tone::Done, tally.built)];
+    counts.extend(trouble(tally));
+    [counts, left_out_row(tally.left_out)]
+}
+
+/// `value` grouped, in `tone` when it is more than none.
+fn count(tone: Tone, value: u64) -> Piece {
+    let tone = if value == 0 { Tone::Plain } else { tone };
+    (tone, progress::grouped(value))
+}
+
+/// The refusals and the records set aside of `tally`, behind quiet dots.
+fn trouble(tally: &Tally) -> Vec<Piece> {
+    vec![
+        quiet(" · refused "),
+        count(Tone::Warning, tally.refused),
+        quiet(" · set aside "),
+        count(Tone::Failed, tally.set_aside),
+    ]
+}
+
+/// The line of the records left out by choice, `left_out` of them, as
+/// the hit resolves of traced rays are while no structures are built;
+/// none where none were.
+fn left_out_row(left_out: u64) -> Vec<Piece> {
+    if left_out == 0 {
+        return Vec::new();
+    }
+    vec![
+        quiet("left out "),
+        plain(progress::grouped(left_out)),
+        quiet(" (ray tracing off)"),
+    ]
+}
+
+/// The panel's three lines for `tally` at `now`: the records built,
+/// queued, refused and set aside, then those left out by choice, where
+/// any were, then a cell for each worker, how many build, those waiting
+/// for memory, the slowest build at hand and the `commit` left, when
+/// known.
+fn tally_rows(tally: &Tally, commit: Option<u64>, now: Instant) -> [Vec<Piece>; 3] {
     let mut counts = vec![
         quiet("built "),
         count(Tone::Done, tally.built),
         quiet(" · queued "),
         count(Tone::Plain, tally.queued),
-        quiet(" · refused "),
-        count(Tone::Warning, tally.refused),
-        quiet(" · set aside "),
-        count(Tone::Failed, tally.set_aside),
     ];
+    counts.extend(trouble(tally));
     if let Some(left) = tally.left {
         counts.push(quiet(" · about "));
         counts.push(plain(progress::duration(left)));
@@ -2872,7 +2964,101 @@ fn tally_rows(tally: &Tally, commit: Option<u64>, now: Instant) -> [Vec<Piece>; 
         pieces.push(plain(progress::bytes(commit)));
         pieces.push(quiet(" of commit left"));
     }
-    [counts, pieces]
+    [counts, left_out_row(tally.left_out), pieces]
+}
+
+/// What the translation's lines tell: the shaders translated and their
+/// total, the workers and those with a shader in hand, how long it has
+/// taken, and whether it has ended.
+#[derive(Debug, Clone, Copy, Default)]
+struct Translation {
+    /// Shaders translated.
+    done: u64,
+    /// Shaders to translate; none before it begins.
+    total: u64,
+    /// The workers translating; none where nothing is translated.
+    workers: usize,
+    /// Those with a shader in hand.
+    busy: usize,
+    /// How long it has taken.
+    taken: Duration,
+    /// Whether it has ended.
+    ended: bool,
+}
+
+/// Keeps the translation's `lines` up to date while `stage` translates on
+/// `translators`, every [`TRANSLATION_EVERY`], until `ended` holds, then
+/// leaves them in their done form.
+fn follow_translation(
+    stage: &Stage,
+    translators: &crate::shaders::Translators,
+    lines: &[Arc<Line>; 2],
+    ended: &AtomicBool,
+) {
+    let began = Instant::now();
+    loop {
+        let finished = ended.load(Ordering::Acquire);
+        let (done, total) = stage.amounts();
+        let (workers, busy) = translators.now();
+        let [counts, cells] = translation_rows(&Translation {
+            done,
+            total,
+            workers,
+            busy,
+            taken: began.elapsed(),
+            ended: finished,
+        });
+        lines[0].set(counts);
+        lines[1].set(cells);
+        if finished {
+            return;
+        }
+        std::thread::sleep(TRANSLATION_EVERY);
+    }
+}
+
+/// The translation's two lines at `at`: while it runs, the shaders
+/// translated of the total, the pace and about how long is left, then a
+/// cell for each worker, filled for those with a shader in hand, and how
+/// many those are; once ended, the shaders translated and the pace on one
+/// line; none where no worker translates, every shader kept from before.
+fn translation_rows(at: &Translation) -> [Vec<Piece>; 2] {
+    if at.workers == 0 || at.total == 0 {
+        return [Vec::new(), Vec::new()];
+    }
+    let seconds = at.taken.as_secs_f64();
+    let pace = (seconds >= 1.0)
+        .then(|| f64_of(at.done) / seconds)
+        .filter(|pace| *pace >= 1.0);
+    let mut counts = vec![quiet("translated "), plain(progress::grouped(at.done))];
+    if !at.ended {
+        counts.push(quiet(" of "));
+        counts.push(plain(progress::grouped(at.total)));
+    }
+    if let Some(pace) = pace {
+        counts.push(quiet(" · "));
+        counts.push(plain(format!("{pace:.0}")));
+        counts.push(quiet(" a second"));
+    }
+    if at.ended {
+        return [counts, Vec::new()];
+    }
+    if let Some(left) = time_left(at.done, at.total.saturating_sub(at.done), at.taken) {
+        counts.push(quiet(" · about "));
+        counts.push(plain(progress::duration(left)));
+        counts.push(quiet(" left"));
+    }
+    let busy = at.busy.min(at.workers);
+    let mut cells = vec![quiet("translators ")];
+    for index in 0..at.workers {
+        cells.push(if index < busy {
+            (Tone::Done, progress::FILLED.to_owned())
+        } else {
+            (Tone::Quiet, progress::EMPTY.to_owned())
+        });
+    }
+    cells.push((Tone::Plain, format!("  {busy} of {} busy", at.workers)));
+    [counts, cells]
 }
 
 #[cfg(test)]
@@ -2888,11 +3074,11 @@ pub(crate) mod tests {
     use super::{
         Ahead, BOOK_EARLY, BOOK_FOLDER, BOOK_PIPELINES, BOOK_SAMPLERS, BOOK_SHADERS,
         FIRST_PIPELINES, FIRST_SAMPLERS, Face, Order, Outcome, Places, SLOW_FILE, Slot, Tally,
-        book_bytes, book_entries, book_keys, book_records, book_share, book_source, chosen,
-        first_samplers, keys_of, mark_rt_cores, nothing_sheet, play_tiers, records_taken,
-        rt_cores_warmed, runtime_fingerprint, samplers_source, shipped, slow_of, stages,
-        structures_kept, tally_rows, time_left, warm_environment, with_rays, with_structures,
-        write_built_keys,
+        Translation, book_bytes, book_entries, book_keys, book_records, book_share, book_source,
+        chosen, first_samplers, keys_of, mark_rt_cores, nothing_sheet, play_tiers, records_taken,
+        rt_cores_warmed, runtime_fingerprint, samplers_source, settled_rows, shipped, slow_of,
+        stages, structures_kept, tally_rows, time_left, translation_rows, warm_environment,
+        with_rays, with_structures, write_built_keys,
     };
     use crate::guard::WIDEST;
 
@@ -3556,17 +3742,18 @@ pub(crate) mod tests {
 ╰──────────────────────────────────────────────────────────────────────────────╯";
 
     /// The workers' lines read from the start, before any process builds:
-    /// nothing counted, every worker idle and the commit left; then each
-    /// worker building.
+    /// nothing counted, none left out, every worker idle and the commit
+    /// left; then each worker building.
     #[test]
     fn workers_show_from_the_start() {
         let commit = Some((139_u64 << 30) / 10);
         let now = Instant::now();
-        let [counts, workers] = tally_rows(&Tally::idle(16), commit, now);
+        let [counts, left_out, workers] = tally_rows(&Tally::idle(16), commit, now);
         assert_eq!(
             text(&counts),
             "built 0 · queued 0 · refused 0 · set aside 0"
         );
+        assert_eq!(text(&left_out), "");
         assert_eq!(
             text(&workers),
             "workers □□□□□□□□□□□□□□□□  0 of 16 building · 13.9 GiB of commit left"
@@ -3579,7 +3766,7 @@ pub(crate) mod tests {
                 .collect(),
             ..Tally::default()
         };
-        let [counts, workers] = tally_rows(&busy, commit, now);
+        let [counts, _, workers] = tally_rows(&busy, commit, now);
         assert_eq!(
             text(&counts),
             "built 1,186 · queued 1,324 · refused 0 · set aside 0"
@@ -3588,5 +3775,88 @@ pub(crate) mod tests {
             text(&workers),
             "workers ■■■■■■■■■■■■■■■■  16 of 16 building · 13.9 GiB of commit left"
         );
+    }
+
+    /// The records left out by choice, as the hit resolves are while ray
+    /// tracing is off, are no refusals: "refused" counts the real ones in
+    /// the warning tone, and a plain line of their own counts those left
+    /// out; once every record is told of, the counts settle without the
+    /// queue and the workers.
+    #[test]
+    fn left_out_records_are_no_refusals() {
+        let tally = Tally {
+            built: 27_184,
+            refused: 2,
+            left_out: 1_000,
+            ..Tally::idle(16)
+        };
+        let [counts, left_out, _] = tally_rows(&tally, None, Instant::now());
+        assert_eq!(
+            text(&counts),
+            "built 27,184 · queued 0 · refused 2 · set aside 0"
+        );
+        assert_eq!(
+            counts
+                .iter()
+                .find(|(_, words)| words == "2")
+                .map(|(tone, _)| *tone),
+            Some(ravana_core::panel::Tone::Warning)
+        );
+        assert_eq!(text(&left_out), "left out 1,000 (ray tracing off)");
+        assert!(
+            left_out
+                .iter()
+                .all(|(tone, _)| *tone != ravana_core::panel::Tone::Warning)
+        );
+        let [settled, left_out] = settled_rows(&tally);
+        assert_eq!(text(&settled), "built 27,184 · refused 2 · set aside 0");
+        assert_eq!(text(&left_out), "left out 1,000 (ray tracing off)");
+        let none = settled_rows(&Tally::idle(16));
+        assert_eq!(text(&none[1]), "");
+    }
+
+    /// The translation's lines: while it runs, the shaders translated of
+    /// the total, the pace and the time left, then a cell for each worker,
+    /// those with a shader in hand filled; once ended, the shaders and the
+    /// pace on one line; none where nothing was translated.
+    #[test]
+    fn the_translation_shows_its_workers() {
+        let running = Translation {
+            done: 14_207,
+            total: 26_503,
+            workers: 32,
+            busy: 24,
+            taken: Duration::from_millis(70_480),
+            ended: false,
+        };
+        let [counts, cells] = translation_rows(&running);
+        assert_eq!(
+            text(&counts),
+            "translated 14,207 of 26,503 · 202 a second · about 1:00 left"
+        );
+        assert_eq!(
+            text(&cells),
+            format!(
+                "translators {}{}  24 of 32 busy",
+                ravana_core::progress::FILLED.repeat(24),
+                ravana_core::progress::EMPTY.repeat(8)
+            )
+        );
+        let ended = Translation {
+            done: 26_503,
+            ended: true,
+            busy: 0,
+            taken: Duration::from_secs(130),
+            ..running
+        };
+        let [counts, cells] = translation_rows(&ended);
+        assert_eq!(text(&counts), "translated 26,503 · 204 a second");
+        assert_eq!(text(&cells), "");
+        let kept = translation_rows(&Translation {
+            done: 26_503,
+            total: 26_503,
+            ..Translation::default()
+        });
+        assert!(kept.iter().all(Vec::is_empty));
     }
 }

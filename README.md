@@ -457,10 +457,12 @@ shows how far it is:
 ├──────────────────────────────────────────────────────────────────────────────┤
 │ graphics  NVIDIA GeForce RTX 5070 Laptop GPU · driver 621.47                 │
 ├──────────────────────────────────────────────────────────────────────────────┤
-│ √ shaders     ━━━━━━━━━━━━━━━━━━━━━━ 26,503 translated in 1:05               │
+│ ● shaders     ━━━━━━━━━━━━────────── 14,207 of 26,503 translated · 202/s     │
 │ √ book        ━━━━━━━━━━━━━━━━━━━━━━ 46.1 MiB read in 0.4 s                  │
 │ ● pipelines   ━━━━━━━━━━╸─────────── 1,186 of 2,526 built · 6/s · 46%        │
 ├──────────────────────────────────────────────────────────────────────────────┤
+│ translated 14,207 of 26,503 · 202 a second · about 1:00 left                 │
+│ translators ■■■■■■■■■■■■■■■■■■■■■■■■□□□□□□□□  24 of 32 busy                  │
 │ built 1,186 · queued 1,324 · refused 0 · set aside 0                         │
 │ workers ■■■■■■■■■■■■■■■■  16 of 16 building · 13.9 GiB of commit left        │
 ├──────────────────────────────────────────────────────────────────────────────┤
@@ -473,12 +475,16 @@ shows how far it is:
 Every shader the game ships is translated on every core, about two minutes on
 this laptop, and again only when a new Ravana translates them differently;
 the translations of the last three kept side by side, so going back to one of
-them translates nothing.
+them translates nothing. While it translates, the panel counts the shaders,
+their pace and the time left, with a cell for each core translating, and once
+it is done a line keeps the count and the pace.
 Beside that the pipelines play asks for first are built, the ones the driver was
 slowest with first: every compute pipeline the game ships, the graphics
 pipelines play asks for on any PC, a new game's first minutes and the story
 beyond them, and those earlier play asked for, each pipeline once, in one
-count. A first warm takes several minutes;
+count, with a cell for each worker building; the pipelines left out by choice,
+as the resolves of traced rays are while ray tracing is off, are counted on a
+line of their own rather than as refused. A first warm takes several minutes;
 after that, pipelines the driver already holds come back in seconds. The game
 builds the rest it draws with while it plays, holding a frame back for any one
 pipeline at most once. If you close it, it picks up where it
