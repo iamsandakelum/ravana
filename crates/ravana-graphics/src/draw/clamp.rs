@@ -80,10 +80,13 @@ static WIDE: Text = Text::new("RAVANA_INDIRECT_WIDE");
 /// Which executions of one record with no count run from the record as
 /// made, unclamped, where the host takes enhanced barriers:
 /// `RAVANA_CLAMP_MADE`, every kind but mesh dispatches unless set or with
-/// `1`, `dispatches` for dispatches alone, none with `0` or any other
-/// text. A console mesh record names only its X, its Y and Z often 0,
-/// which the card would run as no groups, so mesh dispatches are always
-/// clamped, the clamp writing them as X by one by one.
+/// `1`, `dispatches` for dispatches alone, `all` for mesh dispatches too,
+/// none with `0` or any other text. A console mesh record names only its
+/// X, its Y and Z often 0, which the card would run as no groups, so mesh
+/// dispatches are clamped, the clamp writing them as X by one by one,
+/// unless `all` runs them as made too where `RAVANA_MESH_RECORDS=1` makes
+/// the tessellation pass, the one writer of mesh records that stores Y and
+/// Z as 0, store them as X by one by one, [`super::mesh_records`].
 static MADE: Text = Text::new("RAVANA_CLAMP_MADE");
 
 /// Whether an execution of one record of `kind` with no count runs from
@@ -146,6 +149,7 @@ fn made_by(switch: Option<&str>, kind: u32) -> bool {
     match switch {
         None | Some("1") => kind != indirect::MESH,
         Some("dispatches") => kind == indirect::DISPATCH,
+        Some("all") => true,
         _ => false,
     }
 }

@@ -803,8 +803,8 @@ fn quiet_passes_run_what_the_dispatch_wrote() {
 }
 
 /// `RAVANA_CLAMP_MADE` runs every kind but mesh dispatches as made unset
-/// or with 1, only dispatches with `dispatches`, and none with `0` or any
-/// other text.
+/// or with 1, only dispatches with `dispatches`, every kind with `all`, and
+/// none with `0` or any other text.
 #[test]
 fn reads_which_kinds_run_as_made() {
     let kinds = [DRAW, INDEXED, DISPATCH, MESH];
@@ -812,7 +812,14 @@ fn reads_which_kinds_run_as_made() {
     assert_eq!(made(Some("1")), [true, true, true, false]);
     assert_eq!(made(None), [true, true, true, false]);
     assert_eq!(made(Some("dispatches")), [false, false, true, false]);
-    for switch in [Some("0"), Some(""), Some("2"), Some("Dispatches")] {
+    assert_eq!(made(Some("all")), [true; 4]);
+    for switch in [
+        Some("0"),
+        Some(""),
+        Some("2"),
+        Some("Dispatches"),
+        Some("All"),
+    ] {
         assert_eq!(made(switch), [false; 4], "{switch:?}");
     }
 }

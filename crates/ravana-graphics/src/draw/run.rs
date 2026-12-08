@@ -1549,10 +1549,7 @@ fn clamped_reading(
     if most == 1
         && counted.is_none()
         && place.is_none()
-        && (super::clamp::made_for(kind)
-            || (kind == MESH
-                && super::clamp::made_for(DRAW)
-                && super::mesh_records::whole(arguments)))
+        && runs_as_made(kind, arguments)
         && let Some(reading) = as_made(host, pc, recording, (arguments, source, kind))
     {
         return Some(reading);
@@ -2117,12 +2114,37 @@ unsafe fn run_indirect(
 /// clamped by the list's pass of many, not run as made, and no capture
 /// watches its pipeline.
 fn runs_take(pipeline: &Pipeline, kind: u32, arguments: u64) -> bool {
-    let as_made = super::clamp::made_for(kind)
-        || (kind == MESH && super::clamp::made_for(DRAW) && super::mesh_records::whole(arguments));
     super::runs::on()
         && super::batch::TOGETHER.on()
-        && !as_made
+        && !runs_as_made(kind, arguments)
         && crate::output::capture::at::watched(pipeline).is_none()
+}
+
+/// Whether the execution of one record of `kind` at title `arguments`, with
+/// no count and not folded, runs from the record as made: as
+/// `RAVANA_CLAMP_MADE` says of its kind, a mesh record as [`mesh_as_made`]
+/// says of the switches and of whether the tessellation pass stored it.
+fn runs_as_made(kind: u32, arguments: u64) -> bool {
+    if kind != MESH {
+        return super::clamp::made_for(kind);
+    }
+    mesh_as_made(
+        (super::clamp::made_for(MESH), super::clamp::made_for(DRAW)),
+        (
+            super::mesh_records::on(),
+            super::mesh_records::whole(arguments),
+        ),
+    )
+}
+
+/// Whether a mesh record runs as made, mesh records and draws running as
+/// made as `mesh` and `draws` say, the tessellation pass making its records
+/// whole as `patched` says and this record one it stored as `tessellated`
+/// says: only where the pass makes its records whole, as its records' Y and
+/// Z are 0 otherwise; then every record where mesh records run as made, and
+/// the pass's own where draws do.
+const fn mesh_as_made((mesh, draws): (bool, bool), (patched, tessellated): (bool, bool)) -> bool {
+    patched && (mesh || (draws && tessellated))
 }
 
 /// An indirect execution of one record on its way into a run: its
@@ -2493,7 +2515,31 @@ unsafe fn execute_indirect_now(
 
 #[cfg(test)]
 mod tests {
-    use super::skewed;
+    use super::{mesh_as_made, skewed};
+
+    /// A mesh record runs as made only where the tessellation pass makes
+    /// its records whole: then every one where mesh records run as made,
+    /// and the pass's own where only draws do; nowhere without the pass's
+    /// records made whole.
+    #[test]
+    fn mesh_records_run_as_made_by_the_rule() {
+        let cases = [
+            ((true, true), (true, false), true),
+            ((true, false), (true, false), true),
+            ((false, true), (true, true), true),
+            ((false, true), (true, false), false),
+            ((true, true), (false, true), false),
+            ((true, true), (false, false), false),
+            ((false, false), (true, true), false),
+        ];
+        for (made, records, expected) in cases {
+            assert_eq!(
+                mesh_as_made(made, records),
+                expected,
+                "{made:?} {records:?}"
+            );
+        }
+    }
 
     /// A raw view over copy bytes on 16 bytes starts there; an unordered
     /// one off 16 bytes starts at the 16-byte line before, longer by the
