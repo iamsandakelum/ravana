@@ -2,8 +2,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::{
-    Tally, batch, begin_submission, end_standing, hold, merged, more, query, query_now,
-    rest_of_submission, submission, take_frame, take_tally,
+    Tally, batch, begin_submission, end_standing, hold, kernel_calls_for_record, merged, more,
+    query, query_now, rest_of_submission, submission, take_tally,
 };
 use crate::log::LOG;
 use crate::quiet::block_of;
@@ -168,7 +168,7 @@ fn questions_are_tallied() {
         (memory.at(500, 0), memory.at(502, 0)),
     ];
     let _ = take_tally();
-    let _ = take_frame();
+    let _ = kernel_calls_for_record();
     poke(memory.at(1, 8), 1);
     submission(&ranges);
     end_standing();
@@ -183,7 +183,7 @@ fn questions_are_tallied() {
     assert!(of(Tally::Found) >= 1, "{tally:?}");
     assert!(of(Tally::KernelNs) > 0 && longest > 0);
     assert!(of(Tally::SubmissionNs) >= of(Tally::KernelNs));
-    let [calls, nanos, slowest] = take_frame();
+    let [calls, nanos, slowest] = kernel_calls_for_record();
     assert_eq!(calls, of(Tally::Calls));
     assert_eq!(nanos, of(Tally::KernelNs));
     assert_eq!(slowest, longest);
@@ -192,7 +192,7 @@ fn questions_are_tallied() {
     let (other, _) = take_tally();
     assert_eq!(other[Tally::Submissions as usize], 0);
     assert!(other[Tally::OtherCalls as usize] >= 1, "{other:?}");
-    assert_eq!(take_frame(), [0, 0, 0]);
+    assert_eq!(kernel_calls_for_record(), [0, 0, 0]);
 }
 
 /// Case 8.8.48: ranges merge in order and drop empty ones; touching

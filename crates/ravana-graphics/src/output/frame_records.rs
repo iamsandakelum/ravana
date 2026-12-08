@@ -301,7 +301,7 @@ pub fn presented(frame: u64, now: Instant) {
         return;
     }
     let events = take();
-    let [calls, nanos, longest] = ravana_watch::ask::take_frame();
+    let [calls, nanos, longest] = ravana_watch::ask::kernel_calls_for_record();
     let watch = Tally {
         count: calls,
         micros: nanos / 1_000,

@@ -102,8 +102,8 @@ static TALLY: [AtomicU64; TALLIES] = [const { AtomicU64::new(0) }; TALLIES];
 static LONGEST: AtomicU64 = AtomicU64::new(0);
 
 /// Kernel calls in submission queries, their nanoseconds and the longest
-/// one's, since [`take_frame`] last took them.
-static FRAME: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+/// one's, since [`kernel_calls_for_record`] last took them.
+static RECORD_CALLS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
 /// The kinds the tally counts.
 const TALLIES: usize = 21;
@@ -173,8 +173,8 @@ fn nanos_since(since: Instant) -> u64 {
 /// The kernel calls in submission queries since the last time asked,
 /// their nanoseconds and the longest one's, for a frame's record; all
 /// start again from nothing.
-pub fn take_frame() -> [u64; 3] {
-    FRAME
+pub fn kernel_calls_for_record() -> [u64; 3] {
+    RECORD_CALLS
         .each_ref()
         .map(|count| count.swap(0, Ordering::Relaxed))
 }
@@ -343,9 +343,9 @@ fn note_call(
     }
     tally(Tally::Calls, 1);
     tally(Tally::KernelNs, nanos);
-    FRAME[0].fetch_add(1, Ordering::Relaxed);
-    FRAME[1].fetch_add(nanos, Ordering::Relaxed);
-    FRAME[2].fetch_max(nanos, Ordering::Relaxed);
+    RECORD_CALLS[0].fetch_add(1, Ordering::Relaxed);
+    RECORD_CALLS[1].fetch_add(nanos, Ordering::Relaxed);
+    RECORD_CALLS[2].fetch_max(nanos, Ordering::Relaxed);
     tally(
         Tally::WalkedKib,
         u64::try_from(size >> 10).unwrap_or(u64::MAX),
