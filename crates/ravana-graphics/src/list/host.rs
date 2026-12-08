@@ -20,9 +20,12 @@ use std::sync::{Arc, Mutex, PoisonError};
 use ravana_core::switches::{Flag, Rule};
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_COMMAND_LIST_TYPE_DIRECT, ID3D12CommandAllocator, ID3D12CommandList,
-    ID3D12GraphicsCommandList, ID3D12GraphicsCommandList6, ID3D12Resource,
+    ID3D12GraphicsCommandList, ID3D12GraphicsCommandList6, ID3D12GraphicsCommandList7,
+    ID3D12Resource,
 };
 use windows::core::Interface;
+
+use super::barrier::scopes::Scope;
 
 use crate::descriptor::pc::{Held, PcHeap};
 use crate::error::{GraphicsError, check};
@@ -381,14 +384,9 @@ pub struct HostList {
     allocator: ID3D12CommandAllocator,
     /// The list.
     list: ID3D12GraphicsCommandList,
-    /// How many times anything took the list to record into, so a run of
-    /// indirect executions recorded at its first sees whether anything was
-    /// recorded since, `crate::draw::runs`.
-    recorded: AtomicU64,
-    /// Whether anything but state was recorded into it since it was opened:
-    /// one that recorded nothing else does nothing on the card and stays
-    /// out of its submission's queue call, `RAVANA_STATE_LISTS_OUT`.
-    work: AtomicBool,
+    /// What its recording is counted by, and the title's barriers held
+    /// back to be merged.
+    uses: Uses,
     /// The list's newest interface, when the driver has it.
     newest: Option<ID3D12GraphicsCommandList6>,
     /// The writes done once it has run, in order.
@@ -749,8 +747,7 @@ impl HostList {
             number,
             allocator,
             list,
-            recorded: AtomicU64::new(0),
-            work: AtomicBool::new(false),
+            uses: Uses::default(),
             newest,
             deferred: Vec::new(),
             worked: false,
@@ -1060,7 +1057,7 @@ impl HostList {
             let known = texture.swap_state(state);
             if known != state {
                 transition(
-                    counted(&self.list, &self.recorded, &self.work),
+                    counted(&self.list, &self.uses),
                     texture.texture(),
                     known,
                     state,
@@ -1068,11 +1065,7 @@ impl HostList {
             }
             moved.push((texture, known));
         }
-        record_copies(
-            counted(&self.list, &self.recorded, &self.work),
-            depth,
-            into_twins,
-        );
+        record_copies(counted(&self.list, &self.uses), depth, into_twins);
         self.worked = true;
         moved
     }
@@ -1092,11 +1085,7 @@ impl HostList {
         for texture in &to {
             self.want_plain(texture, COPY_DEST);
         }
-        record_copies(
-            counted(&self.list, &self.recorded, &self.work),
-            depth,
-            into_twins,
-        )
+        record_copies(counted(&self.list, &self.uses), depth, into_twins)
     }
 
     /// Records the pass that draws the depth plane of `depth` from its
@@ -1111,7 +1100,7 @@ impl HostList {
         self.want_plain(&plane, PIXEL_SHADER_RESOURCE);
         let drawn = super::twins::draw_plane(
             host.device(),
-            counted(&self.list, &self.recorded, &self.work),
+            counted(&self.list, &self.uses),
             depth.texture(),
             plane.texture(),
         );
@@ -1170,11 +1159,7 @@ impl HostList {
         for texture in to.iter().filter(|texture| !texture.by_title()) {
             self.want_plain(texture, COPY_DEST);
         }
-        let pass = record_copies(
-            counted(&self.list, &self.recorded, &self.work),
-            depth,
-            into_twins,
-        );
+        let pass = record_copies(counted(&self.list, &self.uses), depth, into_twins);
         for texture in from.iter().chain(&to).filter(|texture| !texture.by_title()) {
             self.want_plain(texture, UNORDERED_ACCESS);
         }
@@ -1186,22 +1171,16 @@ impl HostList {
             return;
         };
         let [write, back] = crate::list::barrier::laid::depth_written(depth);
-        crate::list::barrier::laid::record_textures(
-            counted(&self.list, &self.recorded, &self.work),
-            &[write],
-        );
+        crate::list::barrier::laid::record_textures(counted(&self.list, &self.uses), &[write]);
         self.want_plain(&plane, PIXEL_SHADER_RESOURCE);
         let drawn = super::twins::draw_plane(
             host.device(),
-            counted(&self.list, &self.recorded, &self.work),
+            counted(&self.list, &self.uses),
             depth.texture(),
             plane.texture(),
         );
         self.want_plain(&plane, UNORDERED_ACCESS);
-        crate::list::barrier::laid::record_textures(
-            counted(&self.list, &self.recorded, &self.work),
-            &[back],
-        );
+        crate::list::barrier::laid::record_textures(counted(&self.list, &self.uses), &[back]);
         if drawn {
             super::twins::count(super::twins::Counted::DrawnBeforeCall);
             self.pass_left = true;
@@ -1251,10 +1230,7 @@ impl HostList {
         else {
             return;
         };
-        crate::list::barrier::laid::record_textures(
-            counted(&self.list, &self.recorded, &self.work),
-            &[there],
-        );
+        crate::list::barrier::laid::record_textures(counted(&self.list, &self.uses), &[there]);
         crate::list::barrier::laid::tally(crate::list::barrier::laid::Counted::Brackets, 1);
         self.worked = true;
         self.laid.push(Lay {
@@ -1274,10 +1250,7 @@ impl HostList {
             return;
         }
         let barriers: Vec<_> = handed.iter().map(|(_, back)| *back).collect();
-        crate::list::barrier::laid::record_textures(
-            counted(&self.list, &self.recorded, &self.work),
-            &barriers,
-        );
+        crate::list::barrier::laid::record_textures(counted(&self.list, &self.uses), &barriers);
         for (copy, back) in handed {
             self.laid.push(Lay {
                 copy,
@@ -1385,7 +1358,7 @@ impl HostList {
         {
             if noted.end != wanted {
                 transition(
-                    counted(&self.list, &self.recorded, &self.work),
+                    counted(&self.list, &self.uses),
                     copy.texture(),
                     noted.end,
                     wanted,
@@ -2117,7 +2090,7 @@ impl HostList {
         }
         crate::output::card_times::work(
             host,
-            counted(&self.list, &self.recorded, &self.work),
+            counted(&self.list, &self.uses),
             &mut self.card_times,
             program,
         );
@@ -2133,7 +2106,7 @@ impl HostList {
         }
         crate::output::card_times::barrier(
             host,
-            counted(&self.list, &self.recorded, &self.work),
+            counted(&self.list, &self.uses),
             &mut self.card_times,
         );
     }
@@ -2150,8 +2123,8 @@ impl HostList {
         self.backlog = None;
         self.planes_given_back();
         self.left_open = (0, 0);
-        self.indirect.close(set_on(&self.list, &self.recorded));
-        crate::output::card_times::close(set_on(&self.list, &self.recorded), &mut self.card_times);
+        self.indirect.close(set_on(&self.list, &self.uses));
+        crate::output::card_times::close(set_on(&self.list, &self.uses), &mut self.card_times);
         if let Some(last) = self.slots.last_mut() {
             last.trim();
         }
@@ -2223,7 +2196,7 @@ impl HostList {
         self.give_back_slots();
         self.shown.clear();
         self.worked = false;
-        self.work.store(false, Ordering::Relaxed);
+        self.uses.clear();
         self.upscale = None;
         self.hudless = None;
         if untouched {
@@ -2244,7 +2217,7 @@ impl HostList {
         {
             crate::output::card_times::begun(
                 host,
-                counted(&self.list, &self.recorded, &self.work),
+                counted(&self.list, &self.uses),
                 &mut self.card_times,
             );
         }
@@ -2253,7 +2226,7 @@ impl HostList {
 
     /// The list, to record into, the use counted as work.
     pub fn list(&self) -> &ID3D12GraphicsCommandList {
-        counted(&self.list, &self.recorded, &self.work)
+        counted(&self.list, &self.uses)
     }
 
     /// The list, to set state on and nothing else: descriptor heaps, root
@@ -2262,12 +2235,53 @@ impl HostList {
     /// The use is counted, not as work: a list given nothing else does
     /// nothing on the card.
     pub fn state_list(&self) -> &ID3D12GraphicsCommandList {
-        set_on(&self.list, &self.recorded)
+        set_on(&self.list, &self.uses)
+    }
+
+    /// Takes the scopes `kept` of a call of the title's global barriers:
+    /// with `RAVANA_MERGE_BARRIERS` on, held back until anything else is
+    /// recorded into the list, a call coming while scopes are held merged
+    /// into them, [`crate::list::barrier::scopes::merged`], so calls back
+    /// to back go to the card as one; recorded at once with it off. Whether
+    /// the call was merged.
+    pub fn title_barrier(&mut self, kept: &[Scope]) -> bool {
+        if kept.is_empty() {
+            return false;
+        }
+        self.uses.work.store(true, Ordering::Relaxed);
+        if !MERGE_BARRIERS.on() {
+            let list = counted(&self.list, &self.uses);
+            if let Ok(newer) = list.cast::<ID3D12GraphicsCommandList7>() {
+                crate::list::barrier::scopes::record(&newer, kept);
+            }
+            return false;
+        }
+        let holding = self.uses.holding.load(Ordering::Relaxed);
+        let held = self
+            .uses
+            .held
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner);
+        if holding {
+            *held = crate::list::barrier::scopes::merged(held, kept);
+            crate::list::barrier::scopes::merged_call();
+            return true;
+        }
+        held.clear();
+        held.extend_from_slice(kept);
+        self.uses.holding.store(true, Ordering::Relaxed);
+        false
+    }
+
+    /// Whether scopes of the title's barriers are held back, so a call of
+    /// global barriers coming now is merged into them.
+    pub fn holds_barriers(&self) -> bool {
+        self.uses.holding.load(Ordering::Relaxed)
     }
 
     /// Whether anything but state was recorded into it since it was opened.
     pub fn card_work(&self) -> bool {
-        self.work.load(Ordering::Relaxed)
+        self.uses.work.load(Ordering::Relaxed)
     }
 
     /// The list, to set a marker on and nothing else: not counted as a
@@ -2280,7 +2294,7 @@ impl HostList {
     /// How many times anything took the list to record into so far: the
     /// same count twice means nothing was recorded between.
     pub fn recorded(&self) -> u64 {
-        self.recorded.load(Ordering::Relaxed)
+        self.uses.recorded.load(Ordering::Relaxed)
     }
 
     /// Its number, which its name for the removal records holds.
@@ -2291,14 +2305,14 @@ impl HostList {
     /// The list's newest interface, when the driver has it, the use
     /// counted as the list's, as work.
     pub fn newest(&self) -> Option<&ID3D12GraphicsCommandList6> {
-        counted(&self.list, &self.recorded, &self.work);
+        counted(&self.list, &self.uses);
         self.newest.as_ref()
     }
 
     /// The list's newest interface, when the driver has it, to set state on
     /// and nothing else, as [`HostList::state_list`].
     pub fn state_newest(&self) -> Option<&ID3D12GraphicsCommandList6> {
-        set_on(&self.list, &self.recorded);
+        set_on(&self.list, &self.uses);
         self.newest.as_ref()
     }
 
@@ -2387,23 +2401,61 @@ fn record_copies(
     }
 }
 
-/// `list`, its use counted in `recorded` and noted in `work` as work.
-fn counted<'a>(
-    list: &'a ID3D12GraphicsCommandList,
-    recorded: &AtomicU64,
-    work: &AtomicBool,
-) -> &'a ID3D12GraphicsCommandList {
-    work.store(true, Ordering::Relaxed);
-    set_on(list, recorded)
+/// Whether the title's back-to-back calls of global barriers go to the
+/// card as one: `RAVANA_MERGE_BARRIERS`, on unless 0.
+static MERGE_BARRIERS: Flag = Flag::new("RAVANA_MERGE_BARRIERS", Rule::OnUnlessZero);
+
+/// What a list's recording is counted by: one writer at a time holds the
+/// list, so its counts are loaded and stored with no locked instruction.
+#[derive(Debug, Default)]
+struct Uses {
+    /// How many times anything took the list to record into, so a run of
+    /// indirect executions recorded at its first sees whether anything was
+    /// recorded since, `crate::draw::runs`.
+    recorded: AtomicU64,
+    /// Whether anything but state was recorded into it since it was opened:
+    /// one that recorded nothing else does nothing on the card and stays
+    /// out of its submission's queue call, `RAVANA_STATE_LISTS_OUT`.
+    work: AtomicBool,
+    /// The scopes of the title's global barriers held back until anything
+    /// else is recorded, `RAVANA_MERGE_BARRIERS`.
+    held: Mutex<Vec<Scope>>,
+    /// Whether any scopes are held.
+    holding: AtomicBool,
 }
 
-/// `list`, its use counted in `recorded`: one writer at a time holds the
-/// list, so a load and a store count it with no locked instruction.
-fn set_on<'a>(
-    list: &'a ID3D12GraphicsCommandList,
-    recorded: &AtomicU64,
-) -> &'a ID3D12GraphicsCommandList {
-    recorded.store(recorded.load(Ordering::Relaxed) + 1, Ordering::Relaxed);
+impl Uses {
+    /// Starts again with no work and nothing held, as the list is reset.
+    fn clear(&mut self) {
+        self.work.store(false, Ordering::Relaxed);
+        self.held
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
+        self.holding.store(false, Ordering::Relaxed);
+    }
+}
+
+/// `list`, its use counted in `uses` and noted there as work.
+fn counted<'a>(list: &'a ID3D12GraphicsCommandList, uses: &Uses) -> &'a ID3D12GraphicsCommandList {
+    uses.work.store(true, Ordering::Relaxed);
+    set_on(list, uses)
+}
+
+/// `list`, its use counted in `uses`, the scopes held there recorded first
+/// as one call of global barriers.
+fn set_on<'a>(list: &'a ID3D12GraphicsCommandList, uses: &Uses) -> &'a ID3D12GraphicsCommandList {
+    if uses.holding.load(Ordering::Relaxed) {
+        let held = std::mem::take(&mut *uses.held.lock().unwrap_or_else(PoisonError::into_inner));
+        uses.holding.store(false, Ordering::Relaxed);
+        if let Ok(newer) = list.cast::<ID3D12GraphicsCommandList7>() {
+            crate::list::barrier::scopes::record(&newer, &held);
+        }
+        uses.recorded
+            .store(uses.recorded.load(Ordering::Relaxed) + 1, Ordering::Relaxed);
+    }
+    uses.recorded
+        .store(uses.recorded.load(Ordering::Relaxed) + 1, Ordering::Relaxed);
     list
 }
 

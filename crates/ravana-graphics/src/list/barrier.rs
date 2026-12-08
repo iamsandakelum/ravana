@@ -645,9 +645,9 @@ unsafe fn scopes_now(this: *mut c_void, kept: &[scopes::Scope]) {
     host.title_call();
     host.indirect.waited();
     host.targets.waited();
-    time_barrier(host);
-    if let Ok(newer) = host.list().cast::<ID3D12GraphicsCommandList7>() {
-        scopes::record(&newer, kept);
-        title_orders(host, kept);
+    if !host.holds_barriers() {
+        time_barrier(host);
     }
+    host.title_barrier(kept);
+    title_orders(host, kept);
 }

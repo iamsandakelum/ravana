@@ -8,6 +8,45 @@ use windows::Win32::Graphics::Direct3D12::D3D12_VIEWPORT;
 
 use super::{EARLY_EVER, HostList, Step, UNFINISHED, UNSENT, WAITED, goes_on};
 
+/// On the card, with the title's barriers merged: a call of global
+/// barriers is held back, recording nothing; a second merges into it; the
+/// next use of the list puts them on it first as one call, counted as
+/// recorded, and nothing is held after.
+#[test]
+fn title_barriers_wait_for_the_next_recording() {
+    use crate::list::barrier::scopes::Scope;
+    let _turn = crate::tests::host::CARD
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let mut list = HostList::fresh(host).unwrap();
+    let writes = Scope {
+        sync: [0x80, 0x200],
+        access: [0x10, 0x800],
+    };
+    let copies = Scope {
+        sync: [0x200, 0x80],
+        access: [0x800, 0x80],
+    };
+    let before = list.recorded();
+    assert!(!list.title_barrier(&[writes]));
+    assert!(list.holds_barriers());
+    assert!(list.title_barrier(&[copies]));
+    assert_eq!(list.recorded(), before);
+    assert!(list.card_work());
+    unsafe {
+        list.list()
+            .ResourceBarrier(&[crate::list::barrier::every_access()]);
+    }
+    assert!(!list.holds_barriers());
+    assert_eq!(list.recorded(), before + 2);
+    assert!(list.close().is_ok());
+    assert!(list.reset().is_ok());
+    assert!(!list.holds_barriers());
+}
+
 /// On the card: state set on a list's state side is counted as recorded
 /// but is no work, so a list given nothing else does nothing on the card;
 /// any use of the list itself to record into is work, and a reset starts
