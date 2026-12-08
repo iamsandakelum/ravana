@@ -1,14 +1,20 @@
 //! The sizes the null builder tells the game, spec 15 3.3.2: the host's
 //! answer for a structure's shape where the host device answers DXR, else
 //! a formula larger than the console's format needs, remembered by shape
-//! so that a structure's prebuild and its builds agree. The sizes a build
-//! is asked for go into the game's memory at once, as Ravana's own writes.
+//! so that a structure's prebuild and its builds agree. The scratch told
+//! for a build and for an update is the host's own where it answers, so
+//! the game's own batching of builds by the scratch it holds paces them as
+//! against a builder that needs it; Ravana builds with scratch of its own
+//! either way, and `RAVANA_RT_HOST_SCRATCH=0` tells 256 bytes as before.
+//! The sizes a build is asked for go into the game's memory at once, as
+//! Ravana's own writes.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError};
 
-use ravana_graphics::rays::{self, Geometry, Holds, Shape};
+use ravana_core::switches::{Flag, Rule};
+use ravana_graphics::rays::{self, Geometry, Holds, HostSizes, Shape};
 
 use super::layout::{
     ARRAY, BoxGeometry, Geometry as Described, Inputs, Postbuild, TOP_LEVEL, TRIANGLES,
@@ -29,11 +35,16 @@ const STRUCTURE_BYTES: u64 = 4 << 10;
 /// Bytes the serialized size adds to the told size.
 const SERIALIZED_HEADER: u64 = 64;
 
-/// Scratch told for a build and for an update: the host uses its own.
+/// Scratch told for a build and for an update where the host answers
+/// none, or with `RAVANA_RT_HOST_SCRATCH=0`: the host uses its own.
 pub const SCRATCH: u64 = 256;
 
+/// Whether the scratch told is the host's own where it answers:
+/// `RAVANA_RT_HOST_SCRATCH`, on unless 0.
+static HOST_SCRATCH: Flag = Flag::new("RAVANA_RT_HOST_SCRATCH", Rule::OnUnlessZero);
+
 /// The sizes told, by shape.
-static TOLD: Mutex<Option<HashMap<Shape, u64>>> = Mutex::new(None);
+static TOLD: Mutex<Option<HashMap<Shape, HostSizes>>> = Mutex::new(None);
 
 /// Size writes into the game's memory that failed, for the warnings.
 static LOST: AtomicU64 = AtomicU64::new(0);
@@ -117,40 +128,61 @@ pub fn formula(shape: &Shape) -> u64 {
     rays::aligned(body.saturating_add(STRUCTURE_BYTES))
 }
 
-/// The host's size for `shape`; this crate's own tests take no host
+/// The host's sizes for `shape`; this crate's own tests take no host
 /// device and answer as one without DXR does.
-fn host_size(shape: &Shape) -> Option<u64> {
+fn host_sizes(shape: &Shape) -> Option<HostSizes> {
     if cfg!(test) {
         None
     } else {
-        rays::host_size(shape)
+        rays::host_sizes(shape)
     }
 }
 
 /// Runs `with` on the book of sizes told.
-fn with_book<R>(with: impl FnOnce(&mut HashMap<Shape, u64>) -> R) -> R {
+fn with_book<R>(with: impl FnOnce(&mut HashMap<Shape, HostSizes>) -> R) -> R {
     let mut book = TOLD.lock().unwrap_or_else(PoisonError::into_inner);
     with(book.get_or_insert_with(HashMap::new))
 }
 
-/// The size told for `shape`: as told before, else the host's answer,
-/// else [`formula`]'s, then remembered.
+/// The size told for `shape`, as [`told_sizes`] tells it.
 pub fn told(shape: &Shape) -> u64 {
-    told_by(shape, host_size)
+    told_sizes(shape).result
 }
 
-/// [`told`] with the host's answers from `host`.
-pub fn told_by(shape: &Shape, host: impl FnOnce(&Shape) -> Option<u64>) -> u64 {
-    if let Some(size) = with_book(|book| book.get(shape).copied()) {
-        return size;
+/// The sizes told for `shape`: as told before, else the host's answer,
+/// else [`formula`]'s size with [`SCRATCH`] for a build and an update,
+/// then remembered.
+pub fn told_sizes(shape: &Shape) -> HostSizes {
+    told_by(shape, host_sizes)
+}
+
+/// [`told_sizes`] with the host's answers from `host`.
+pub fn told_by(shape: &Shape, host: impl FnOnce(&Shape) -> Option<HostSizes>) -> HostSizes {
+    if let Some(sizes) = with_book(|book| book.get(shape).copied()) {
+        return sizes;
     }
-    let size = host(shape).unwrap_or_else(|| formula(shape));
+    let sizes = host(shape).unwrap_or_else(|| HostSizes {
+        result: formula(shape),
+        scratch: SCRATCH,
+        update: SCRATCH,
+    });
     with_book(|book| {
         if book.len() >= SHAPES && !book.contains_key(shape) {
             book.clear();
         }
-        *book.entry(shape.clone()).or_insert(size)
+        *book.entry(shape.clone()).or_insert(sizes)
     })
+}
+
+/// The scratch told for a build and for an update of the structure told
+/// `sizes`: its own, as the host answered it, with `RAVANA_RT_HOST_SCRATCH`
+/// on; else [`SCRATCH`] for both.
+pub fn scratch_told(sizes: HostSizes) -> (u64, u64) {
+    if HOST_SCRATCH.on() {
+        (sizes.scratch, sizes.update)
+    } else {
+        (SCRATCH, SCRATCH)
+    }
 }
 
 /// Answers at once the sizes `asked` of a build of `inputs`, spec 15 3.3.2

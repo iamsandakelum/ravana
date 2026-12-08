@@ -178,6 +178,14 @@ pub(super) fn item_text(kind: Kind, index: usize, item: &Item) -> String {
     text
 }
 
+/// What the chunk numbered `number` held, as its event told it, from the
+/// manifests kept; none once it is no longer kept.
+pub(super) fn manifest(number: u64) -> Option<String> {
+    let ring = RING.lock().unwrap_or_else(PoisonError::into_inner);
+    let chunk = ring.iter().find(|chunk| chunk.number == number)?;
+    Some(text(chunk.number, chunk.kind, chunk.place, &chunk.items))
+}
+
 /// The number of the chunk an event's `context` text names; none for
 /// text that names none.
 pub(super) fn number_of(context: &str) -> Option<u64> {

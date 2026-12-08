@@ -469,6 +469,32 @@ pub(crate) fn write_session(
     writeln!(file, "{line}").with_context(|| format!("writing {}", log.display()))
 }
 
+/// Writes what the warm before play did, `ahead`, as one line of the log
+/// at `log`, after what the run starts with, T8 F6: the records it took
+/// in and what became of them, each book the game's files give and how
+/// long it took, or why it could not go on.
+///
+/// # Errors
+///
+/// Returns an error when the log cannot be opened or written.
+pub(crate) fn write_warm(log: &Path, ahead: &crate::warm::Ahead) -> Result<()> {
+    let mut file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(log)
+        .with_context(|| format!("opening {}", log.display()))?;
+    let (said, fields) = ahead.line();
+    let line = logging::line(
+        Duration::ZERO,
+        Level::INFO,
+        "warm",
+        said,
+        fields.iter().map(|(name, value)| (*name, value.as_str())),
+        false,
+    );
+    writeln!(file, "{line}").with_context(|| format!("writing {}", log.display()))
+}
+
 /// Restores the console when Ravana panics, before it ends.
 fn restore_on_panic() {
     let previous = std::panic::take_hook();
@@ -586,15 +612,15 @@ fn play(config: &Config, shared: &Arc<Shared>, warm: bool, log: &Path) -> Result
         let now = shared.now();
         model.happened(Step::Prepared(now), now);
     }
-    let step = if warm {
+    let ahead = warm.then(|| {
         let ahead = crate::warm::before_play(config, &game, |watch| shared.watch(Some(watch)));
         shared.watch(None);
-        match ahead {
-            crate::warm::Ahead::Ready { ready, total } => Step::Warmed(ready, total),
-            crate::warm::Ahead::Failed(reason) => Step::WarmFailed(reason),
-        }
-    } else {
-        Step::NoWarm
+        ahead
+    });
+    let step = match &ahead {
+        Some(crate::warm::Ahead::Ready { ready, total, .. }) => Step::Warmed(*ready, *total),
+        Some(crate::warm::Ahead::Failed(reason)) => Step::WarmFailed(reason.clone()),
+        None => Step::NoWarm,
     };
     let now = shared.now();
     shared.model().happened(step, now);
@@ -611,6 +637,9 @@ fn play(config: &Config, shared: &Arc<Shared>, warm: bool, log: &Path) -> Result
         Err(error) => format!("not known ({error})"),
     };
     write_session(log, &game, config, [shown, sound])?;
+    if let Some(ahead) = &ahead {
+        write_warm(log, ahead)?;
+    }
     let (mut child, reader) = start_game(config, &game, output, log)?;
     ravana_sys::console::hold_interrupts();
     *shared.game.lock().unwrap_or_else(PoisonError::into_inner) =
