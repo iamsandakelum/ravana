@@ -1,16 +1,26 @@
 // The fill light's passes. Each is compiled alone, with the define that
-// names it, and all of them share one root signature: thirteen constants,
-// the tiles and the grid as root views, the image the followed program
-// wrote and the picture's depth as tables of one view.
+// names it, and all of them share one root signature: sixteen constants,
+// the tiles and the grid as root views, and as tables of one view the
+// image the followed program wrote, the picture's depth, the glass's own
+// depth and the rows of the camera the reflections' program reads.
 //
 // The tiles, 64 by 36 over the picture: from 0 the light each sends out,
 // at TILE_COUNT the slow mean of all of them, from PLACES the point each
 // tile's centre shows with its squared distance, negative where the centre
 // shows the sky, from OWN_BASE, 25 to a tile, how much of the light at each
 // place the sampling reads was the game's own, with whether the lift wrote
-// it, at SURFACES_MEAN the slow mean of the tiles that show surfaces, and
-// from TURNED the normal of the surface each tile's centre shows over how
-// far it faces the eye, down to SEEN_LEAST, with the inverse of that.
+// it, at SURFACES_MEAN the slow mean of the tiles that show surfaces, from
+// TURNED the normal of the surface each tile's centre shows over how far
+// it faces the eye, down to SEEN_LEAST, with the inverse of that, at
+// ROOM_MEAN the room's level, the hue of its light at a luminance of 1 and
+// the level's logarithm, from CAMERA_KEPT the camera's right, up and ahead
+// in the world when its rows were last taken, the first's w 1 then, from
+// MEMORY, two to a cell of a 32 by 32 octahedral map of the world's
+// directions around the eye, the room's light seen that way with how sure
+// the memory is of it and the share of the sky seen that way with how sure
+// it is of that, and from LOBE that light over a wide lobe around each
+// cell's direction, where what the memory is unsure of counts as the
+// room's level.
 //
 // The grid, 160 by 90 points: four float4 a point, red, green and blue,
 // each the light around the point by direction less its mean's part, then
@@ -32,9 +42,19 @@
 //
 // A way from a point reaches the sky where it leads away from the eye to
 // where the picture shows the sky, or above its top where the top row
-// does, and passes behind no surface on the way; the share of such ways
-// over a surface is the share of the sky it sees, the part of the game's
-// own light, its rays all finding nothing, that stands.
+// does and no surface was seen that way, and passes behind no surface on
+// the way; the share of such ways over a surface is the share of the sky
+// it sees, the part of the game's own light, its rays all finding nothing,
+// that stands. A reflected way keeps the game's sky only where it reaches
+// the sky inside the picture.
+//
+// The room's level is where the logarithms of the light the surfaces send
+// out settle, each held within a factor of two of the level, and moved most
+// of the way at once when nearly all of them lie past that. The room's
+// light by direction leaves out the sky and whatever sends out over twice
+// the level, all of it past four times, as windows, doorways, lamps and
+// sunlit patches do, so a reflection's stand-in neither takes their light
+// nor changes as they come into view and leave it.
 
 #define TILES_X 64
 #define TILES_Y 36
@@ -43,6 +63,12 @@
 #define OWN_BASE (2 * TILE_COUNT + 1)
 #define SURFACES_MEAN (OWN_BASE + 25 * TILE_COUNT)
 #define TURNED (SURFACES_MEAN + 1)
+#define ROOM_MEAN (TURNED + TILE_COUNT)
+#define CAMERA_KEPT (ROOM_MEAN + 1)
+#define MEMORY (CAMERA_KEPT + 3)
+#define MEMORY_SIDE 32
+#define MEMORY_CELLS (MEMORY_SIDE * MEMORY_SIDE)
+#define LOBE (MEMORY + 2 * MEMORY_CELLS)
 #define GRID_X 160
 #define GRID_Y 90
 #define GRID_STRIDE 4
@@ -50,6 +76,7 @@
 #define MARCH_FIRST 0.25
 #define MARCH_GROWTH 1.6
 #define SKY_WAYS 8
+#define ABOVE_STEPS 8
 #define FAR_AWAY 1000.0
 #define CREASE_POINTS 12
 #define SAME_SURFACE_METRES 3.0
@@ -57,8 +84,26 @@
 #define FACING_LEAST 0.1
 #define FACING_MOST 4.0
 #define SEEN_LEAST 0.25
+#define ROOM_CAP 2.0
+#define LOG_TWO 0.6931472
+#define LOG_SIXTEEN 2.7725887
+#define MOST_PAST 0.85
+#define JUMP_SHARE 0.3
+#define FIXED_ONE 4096.0
+#define SEEN_RATE 0.25
+#define FULL_CELL 16.0
+#define FORGET 0.998
+#define HELD_LEAST 0.3
 
-#define SIGNATURE "RootConstants(num32BitConstants = 13, b0), UAV(u1), UAV(u2), DescriptorTable(UAV(u0, flags = DESCRIPTORS_VOLATILE | DATA_VOLATILE)), DescriptorTable(SRV(t0, flags = DESCRIPTORS_VOLATILE | DATA_VOLATILE))"
+#define MODE_ROOM 1
+#define MODE_ALPHA 2
+#define MODE_SKY 4
+#define MODE_SHADE 8
+#define MODE_ORIGIN 16
+#define MODE_CAMERA 32
+#define MODE_SEEN 64
+
+#define SIGNATURE "RootConstants(num32BitConstants = 16, b0), UAV(u1), UAV(u2), DescriptorTable(UAV(u0, flags = DESCRIPTORS_VOLATILE | DATA_VOLATILE)), DescriptorTable(SRV(t0, flags = DESCRIPTORS_VOLATILE | DATA_VOLATILE)), DescriptorTable(SRV(t1, flags = DESCRIPTORS_VOLATILE | DATA_VOLATILE)), DescriptorTable(SRV(t2, flags = DESCRIPTORS_VOLATILE | DATA_VOLATILE))"
 
 cbuffer Fill : register(b0)
 {
@@ -74,9 +119,14 @@ cbuffer Fill : register(b0)
     float haze_ceiling;
     float own_only;
     float floor_level;
+    uint mode;
+    float spec_blocked;
+    float spec_reach;
 };
 
 Texture2D<float> depth : register(t0);
+Texture2D<float> origin : register(t1);
+ByteAddressBuffer camera : register(t2);
 RWStructuredBuffer<float4> tiles : register(u1);
 RWStructuredBuffer<float4> grid : register(u2);
 
@@ -211,6 +261,33 @@ Around around(float2 at, float3 centre, float3 normal)
     return sum;
 }
 
+// The weight `around` gives the grid's four points around `at` for the
+// surface at `centre` facing `normal`, read from the depth alone, without
+// the grid: 0 for a thin part before the sky or a far wall.
+float grid_weight(float2 at, float3 centre, float3 normal)
+{
+    int2 corner = int2(floor(at));
+    float2 part = at - float2(corner);
+    float2 picture = float2(depth_size);
+    float allowed = allowed_at(centre.z);
+    float total = 0.0;
+    for (int k = 0; k < 4; k++)
+    {
+        int2 offset = int2(k & 1, k >> 1);
+        int2 node = clamp(corner + offset, int2(0, 0), int2(GRID_X, GRID_Y) - 1);
+        int2 shown = int2((float2(node) + 0.5) * picture / float2(GRID_X, GRID_Y));
+        if (on_sky(stored_at(shown)))
+        {
+            continue;
+        }
+        float off = abs(dot(view_point(shown) - centre, normal));
+        float same = saturate(1.0 - off / allowed);
+        float2 closeness = float2(offset.x == 1 ? part.x : 1 - part.x, offset.y == 1 ? part.y : 1 - part.y);
+        total += (closeness.x * closeness.y + 1e-3) * same * same;
+    }
+    return total;
+}
+
 // The light `sum` holds towards `direction`: its mean and `lean` times its
 // first moment along the direction, held between `least` and `most` times
 // the mean, then a fifth of the way to the slow mean of the tiles that show
@@ -250,23 +327,17 @@ bool sky_at(float2 at)
     return on_sky(stored_at(int2(at)));
 }
 
-// Whether the way from `start` along `direction`, both in metres from the
-// eye, reaches the sky the picture shows: it leads away from the eye, the
-// picture shows the sky where it heads, as `sky_at` reads it, and at
-// MARCH_STEPS distances along it, from MARCH_FIRST metres each MARCH_GROWTH
-// times the last, it passes behind no surface by no more than a surface may
-// be deep, until it leaves the picture, through its top over the sky or
-// through a side as its heading says. A way toward the eye heads for what
-// lies behind it, which the picture does not show, and is held, as is one
-// heading for a surface or off the picture's sides or bottom below its top.
-bool reaches_sky(float3 start, float3 direction)
+// How a march along the way from `start` along `direction` ends, at
+// MARCH_STEPS distances along it, from MARCH_FIRST metres each
+// MARCH_GROWTH times the last: -1 where it passes behind a surface by no
+// more than a surface may be deep, 1 where it leaves the picture through
+// its top, at `exit`, 2 through a side or the bottom, and 0 where it runs
+// its steps out.
+int marched(float3 start, float3 direction, out float2 exit)
 {
-    if (direction.z <= 0.0 || !sky_at(seen_at(direction)))
-    {
-        return false;
-    }
     float2 picture = float2(depth_size);
     float travelled = MARCH_FIRST;
+    exit = float2(0.0, 0.0);
     for (int i = 0; i < MARCH_STEPS; i++)
     {
         float3 ahead = start + direction * travelled;
@@ -274,20 +345,255 @@ bool reaches_sky(float3 start, float3 direction)
         float2 at = seen_at(ahead);
         if (at.y < 0.0)
         {
-            return sky_at(at);
+            exit = at;
+            return 1;
         }
         if (at.x < 0.0 || at.x >= picture.x || at.y >= picture.y)
         {
-            return true;
+            return 2;
         }
         float stored = stored_at(int2(at));
         float surface = near_plane / max(stored, 1e-7);
         if (!on_sky(stored) && ahead.z > surface && ahead.z - surface <= allowed_at(surface))
         {
-            return false;
+            return -1;
         }
     }
+    return 0;
+}
+
+// The octahedral square, -1 to 1 each way, of the direction `towards`.
+float2 folded(float3 towards)
+{
+    float3 shrunk = towards / (abs(towards.x) + abs(towards.y) + abs(towards.z) + 1e-9);
+    float2 square = shrunk.xy;
+    if (shrunk.z < 0.0)
+    {
+        square = (1.0 - abs(shrunk.yx)) * float2(shrunk.x >= 0.0 ? 1.0 : -1.0, shrunk.y >= 0.0 ? 1.0 : -1.0);
+    }
+    return square;
+}
+
+// The direction at `square` of the octahedral square, before its length is
+// made one.
+float3 unfolded(float2 square)
+{
+    float3 towards = float3(square, 1.0 - abs(square.x) - abs(square.y));
+    if (towards.z < 0.0)
+    {
+        towards.xy = (1.0 - abs(towards.yx)) * float2(towards.x >= 0.0 ? 1.0 : -1.0, towards.y >= 0.0 ? 1.0 : -1.0);
+    }
+    return towards;
+}
+
+// The memory's cell the world's direction `towards` falls in.
+uint cell_of(float3 towards)
+{
+    uint2 cell = min(uint2((folded(towards) * 0.5 + 0.5) * MEMORY_SIDE), uint2(MEMORY_SIDE - 1, MEMORY_SIDE - 1));
+    return cell.y * MEMORY_SIDE + cell.x;
+}
+
+// The world's direction at the middle of the memory's cell `cell`, before
+// its length is made one.
+float3 cell_towards(uint cell)
+{
+    float2 square = (float2(cell % MEMORY_SIDE, cell / MEMORY_SIDE) + 0.5) / MEMORY_SIDE * 2.0 - 1.0;
+    return unfolded(square);
+}
+
+// The camera in the world: its right, up and ahead, and whether its rows
+// were taken.
+struct Basis
+{
+    float3 right;
+    float3 up;
+    float3 ahead;
+    bool taken;
+};
+
+// The camera whose rows, as the reflections' program forms a view ray
+// from the picture's place, are `across`, `rising` and `forward`, the ray
+// for the right edge, the top and the middle: taken where their lengths
+// are finite and above nothing and they stand at right angles within a
+// twentieth, each then made one long and square to those before it.
+Basis basis_of(float3 across, float3 rising, float3 forward)
+{
+    Basis basis = (Basis)0;
+    float3 lengths = float3(length(across), length(rising), length(forward));
+    if (!(all(lengths > 1e-3) && all(lengths < 1e3)))
+    {
+        return basis;
+    }
+    float3 right = across / lengths.x;
+    float3 up = rising / lengths.y;
+    float3 ahead = forward / lengths.z;
+    if (abs(dot(right, ahead)) > 0.05 || abs(dot(up, ahead)) > 0.05 || abs(dot(right, up)) > 0.05)
+    {
+        return basis;
+    }
+    basis.ahead = ahead;
+    basis.right = normalize(right - dot(right, ahead) * ahead);
+    basis.up = normalize(up - dot(up, ahead) * ahead - dot(up, basis.right) * basis.right);
+    basis.taken = true;
+    return basis;
+}
+
+// The camera the reflections' program reads, from its rows at bytes 16,
+// 28 and 40 of its view, each three floats, columns the rays for the right
+// edge, the top and the middle; none without the view.
+Basis camera_basis()
+{
+    if ((mode & MODE_CAMERA) == 0)
+    {
+        return (Basis)0;
+    }
+    float3 first = asfloat(camera.Load3(16));
+    float3 second = asfloat(camera.Load3(28));
+    float3 third = asfloat(camera.Load3(40));
+    return basis_of(float3(first.x, second.x, third.x), float3(first.y, second.y, third.y), float3(first.z, second.z, third.z));
+}
+
+// The world's direction of `towards`, x right, y up and z away from the
+// eye, as `basis` turns it.
+float3 world_of(Basis basis, float3 towards)
+{
+    return towards.x * basis.right + towards.y * basis.up + towards.z * basis.ahead;
+}
+
+// The room's light at its level: the hue of its light at the level, or
+// the slow mean of the tiles that show surfaces before any level is set.
+float3 room_light()
+{
+    float4 kept = tiles[ROOM_MEAN];
+    if (dot(kept.rgb, LUMINANCE) < 0.5)
+    {
+        return tiles[SURFACES_MEAN].rgb;
+    }
+    return kept.rgb * exp(kept.w);
+}
+
+// The room's light over the wide lobe around the world's direction
+// `towards`, read between the four nearest cells.
+float3 lobe_light(float3 towards)
+{
+    float2 at = (folded(towards) * 0.5 + 0.5) * MEMORY_SIDE - 0.5;
+    int2 corner = int2(floor(at));
+    float2 part = at - float2(corner);
+    float3 light = 0.0;
+    for (int k = 0; k < 4; k++)
+    {
+        int2 offset = int2(k & 1, k >> 1);
+        int2 cell = clamp(corner + offset, int2(0, 0), int2(MEMORY_SIDE - 1, MEMORY_SIDE - 1));
+        float2 closeness = float2(offset.x == 1 ? part.x : 1 - part.x, offset.y == 1 ? part.y : 1 - part.y);
+        light += closeness.x * closeness.y * tiles[LOBE + cell.y * MEMORY_SIDE + cell.x].rgb;
+    }
+    return light;
+}
+
+// The room's light a way along `towards`, from the eye's point of view,
+// meets: over the lobe around its direction in the world where the
+// camera's rows were taken, else the room's light at its level.
+float3 room_towards(Basis basis, float3 towards)
+{
+    return basis.taken ? lobe_light(world_of(basis, towards)) : room_light();
+}
+
+// What the memory says of the sky above the picture's top along
+// `direction`, whose way leaves the picture through it in column
+// `column`: from the direction to the top edge in that column, held to the
+// picture's width, in ABOVE_STEPS steps both ends among them, the first the
+// memory is sure of, at least half, says whether the sky is seen there, 1
+// for the sky and 0 for none; -1 where it is sure of none of them, the
+// camera was never taken or the memory is not asked for.
+int sky_remembered(float3 direction, float column)
+{
+    if ((mode & MODE_SEEN) == 0)
+    {
+        return -1;
+    }
+    float4 right = tiles[CAMERA_KEPT];
+    if (right.w <= 0.0)
+    {
+        return -1;
+    }
+    float3 up = tiles[CAMERA_KEPT + 1].xyz;
+    float3 ahead = tiles[CAMERA_KEPT + 2].xyz;
+    float2 picture = float2(depth_size);
+    float across = clamp((column + 0.5) / picture.x * 2.0 - 1.0, -1.0, 1.0);
+    float3 edge = normalize(float3(across * half_height * picture.x / picture.y, half_height, 1.0));
+    float3 from = normalize(direction);
+    [loop]
+    for (int i = 0; i < ABOVE_STEPS; i++)
+    {
+        float3 way = lerp(from, edge, float(i) / float(ABOVE_STEPS - 1));
+        float3 world = way.x * right.xyz + way.y * up + way.z * ahead;
+        float2 kept = tiles[MEMORY + 2 * cell_of(world) + 1].xy;
+        if (kept.y >= 0.5)
+        {
+            return kept.x >= 0.5 ? 1 : 0;
+        }
+    }
+    return -1;
+}
+
+// Whether the way from `start` along `direction`, both in metres from the
+// eye, reaches the sky the picture shows: it leads away from the eye, the
+// picture shows the sky where it heads, as `sky_at` reads it, unless above
+// its top the memory saw a surface that way, and its march passes behind
+// no surface until it leaves the picture, through its top over the sky or
+// through a side as its heading says. A way toward the eye heads for what
+// lies behind it, which the picture does not show, and is held, as is one
+// heading for a surface or off the picture's sides or bottom below its
+// top. The memory only ever holds a way back, so the sky it saw that way
+// before, from a place since left, never stands for a roof the top row
+// shows now.
+bool reaches_sky(float3 start, float3 direction)
+{
+    if (direction.z <= 0.0)
+    {
+        return false;
+    }
+    float2 vanishing = seen_at(direction);
+    if (!sky_at(vanishing))
+    {
+        return false;
+    }
+    if (vanishing.y < 0.0 && sky_remembered(direction, vanishing.x) == 0)
+    {
+        return false;
+    }
+    float2 exit;
+    int end = marched(start, direction, exit);
+    if (end < 0)
+    {
+        return false;
+    }
+    if (end == 1)
+    {
+        return sky_at(exit);
+    }
     return true;
+}
+
+// Whether the way from `start` along `direction` reaches the sky inside
+// the picture: it leads away from the eye to a place inside the picture
+// that shows the sky, and its march passes behind no surface. Its march
+// stays inside the picture, between where it starts and where it heads,
+// so no rule for what lies past the picture's edges is asked.
+bool sky_inside(float3 start, float3 direction)
+{
+    if (direction.z <= 0.0)
+    {
+        return false;
+    }
+    float2 picture = float2(depth_size);
+    float2 vanishing = seen_at(direction);
+    if (any(vanishing < 0.0) || any(vanishing >= picture) || !on_sky(stored_at(int2(vanishing))))
+    {
+        return false;
+    }
+    float2 exit;
+    return marched(start, direction, exit) >= 0;
 }
 
 // The share of the sky the surface at `centre` facing `normal` sees: of
@@ -311,6 +617,121 @@ float sky_seen(float3 centre, float3 normal)
         reached += reaches_sky(start, dot(away, normal) > 0.0 ? away : way) ? 1.0 : 0.0;
     }
     return reached / SKY_WAYS;
+}
+
+// How far along `way` from `start` a surface holds it, within `reach`
+// metres: at MARCH_FIRST metres and each step MARCH_GROWTH times further,
+// the first point the picture shows behind a surface by no more than the
+// step's own length, or HELD_LEAST metres where that is more, so a thin
+// part the way passes under or behind holds nothing; `reach` where none
+// does before the way leaves the picture, comes within the near plane, or
+// runs past `reach`.
+float held_at(float3 start, float3 way, float reach)
+{
+    float2 picture = float2(depth_size);
+    float travelled = MARCH_FIRST;
+    float previous = 0.0;
+    [loop]
+    while (travelled <= reach)
+    {
+        float3 ahead = start + way * travelled;
+        if (ahead.z <= near_plane)
+        {
+            break;
+        }
+        float2 at = seen_at(ahead);
+        if (any(at < 0.0) || any(at >= picture))
+        {
+            break;
+        }
+        float stored = stored_at(int2(at));
+        float surface = near_plane / max(stored, 1e-7);
+        if (!on_sky(stored) && ahead.z > surface && ahead.z - surface <= max(HELD_LEAST, travelled - previous))
+        {
+            return travelled;
+        }
+        previous = travelled;
+        travelled *= MARCH_GROWTH;
+    }
+    return reach;
+}
+
+// `way` turned by `angle` radians about the axis `axis`, one long.
+float3 turned(float3 way, float3 axis, float angle)
+{
+    float c = cos(angle);
+    float s = sin(angle);
+    return way * c + cross(axis, way) * s + axis * dot(axis, way) * (1.0 - c);
+}
+
+// How open the way along `mirrored` is from `start` on the surface facing
+// `normal`: of four ways, the mirrored one, it turned half a radian less a
+// twentieth each way about the normal, and it tilted half a radian towards
+// the normal unless it nearly lies along it, the mean of each one's
+// distance held at over the reach, squared, one for a way nothing holds.
+float visibility(float3 start, float3 normal, float3 mirrored)
+{
+    float total = 0.0;
+    float ways = 0.0;
+    float reach = max(spec_reach, 1e-3);
+    float lying = abs(dot(normal, mirrored));
+    for (int k = 0; k < 4; k++)
+    {
+        float3 way = mirrored;
+        if (k == 1)
+        {
+            way = turned(mirrored, normal, 0.45);
+        }
+        else if (k == 2)
+        {
+            way = turned(mirrored, normal, -0.45);
+        }
+        else if (k == 3)
+        {
+            if (lying > 0.99)
+            {
+                continue;
+            }
+            way = turned(mirrored, normalize(cross(mirrored, normal)), 0.5);
+        }
+        float held = held_at(start, way, reach) / reach;
+        total += held * held;
+        ways += 1.0;
+    }
+    return total / max(ways, 1.0);
+}
+
+// Interleaved gradient noise at `texel`, 0 to 1: neighbours far apart in
+// value, so a pattern turned or shifted by it at each texel leaves no
+// pattern on the screen once the upscaler has averaged its samples.
+float texel_noise(int2 texel)
+{
+    return frac(52.9829189 * frac(dot(float2(texel), float2(0.06711056, 0.00583715))));
+}
+
+// How open the surface at `texel` is: 1, less for each of twelve points
+// spread over a disc of `crease_reach` metres around it, a spiral turned
+// by `turn` of a whole turn, that stands out above its plane; 1 where the
+// disc covers under one and a half texels, past 400 metres or with no
+// strength.
+float openness(int2 texel, float3 centre, float3 normal, float turn)
+{
+    float reach = min(crease_reach * float(depth_size.y) / (2.0 * half_height * centre.z), 128.0);
+    if (!(crease_strength > 0.0 && reach >= 1.5 && centre.z < 400.0))
+    {
+        return 1.0;
+    }
+    float standing = 0.0;
+    for (int i = 0; i < CREASE_POINTS; i++)
+    {
+        float angle = i * 2.399963 + turn * 6.2831853;
+        float2 offset = float2(cos(angle), sin(angle)) * (sqrt((i + 0.5) / CREASE_POINTS) * reach);
+        float3 apart = view_point(texel + int2(round(offset))) - centre;
+        float squared = dot(apart, apart);
+        float rise = dot(apart, normal) - 0.004 * centre.z - 0.005;
+        standing += max(rise, 0.0) / sqrt(squared + 1e-6) * saturate(1.0 - squared / (crease_reach * crease_reach));
+    }
+    return saturate(1.0 - crease_strength * 2.0 * standing / CREASE_POINTS);
 }
 
 #ifdef SAMPLE_PASS
@@ -467,6 +888,236 @@ void spread_grid(uint3 node : SV_DispatchThreadID)
 }
 #endif
 
+#ifdef REMEMBER_PASS
+groupshared uint kept_words[5 * MEMORY_CELLS + 4];
+
+// One group of 256 threads: the room's level, then what the memory keeps
+// of the room by direction. The level's logarithm moves by `settle_rate`
+// of the mean of the surface tiles' logarithms' offsets from it, each held
+// within a factor of two, or by three tenths of their mean, at most a
+// factor of sixteen, where over MOST_PAST of them lie past one bound, and
+// is taken whole the first time; its hue is the light of the surface tiles
+// at or below four times the level over its own luminance, followed at the
+// same rate. Where the camera's rows are taken, each tile's centre is
+// found in the world and its light, by how much of it is kept under twice
+// the level, all of it past four times none, counted in its cell, with
+// whether it shows the sky: a cell some tiles fall in moves towards their
+// light by SEEN_RATE, less for fewer than FULL_CELL tiles, and grows surer,
+// less sure where they show only the sky or light left out, and its sky
+// share follows them; one none fall in grows less sure by FORGET a frame,
+// by half the frame the level jumps.
+[RootSignature(SIGNATURE)]
+[numthreads(256, 1, 1)]
+void remember_room(uint3 thread : SV_GroupThreadID)
+{
+    uint index = thread.x;
+    float4 kept = tiles[ROOM_MEAN];
+    bool set = dot(kept.rgb, LUMINANCE) >= 0.5;
+    float level_log = set ? kept.w : 0.0;
+    float most = set ? 4.0 * exp(level_log) : 3.0e38;
+    float count = 0.0, held = 0.0, above = 0.0, above_sum = 0.0, below = 0.0, below_sum = 0.0, logs = 0.0;
+    float3 hue = 0.0;
+    for (uint tile = index; tile < TILE_COUNT; tile += 256)
+    {
+        if (tiles[PLACES + tile].w < 0.0)
+        {
+            continue;
+        }
+        float3 sent = tiles[tile].rgb;
+        float bright = dot(sent, LUMINANCE);
+        float logged = log(max(bright, 1e-4));
+        float off = logged - level_log;
+        count += 1.0;
+        logs += logged;
+        held += clamp(off, -LOG_TWO, LOG_TWO);
+        if (off > LOG_TWO)
+        {
+            above += 1.0;
+            above_sum += off;
+        }
+        if (off < -LOG_TWO)
+        {
+            below += 1.0;
+            below_sum += off;
+        }
+        if (bright <= most)
+        {
+            hue += sent;
+        }
+    }
+    uint base = index * 10;
+    kept_words[base] = asuint(count);
+    kept_words[base + 1] = asuint(held);
+    kept_words[base + 2] = asuint(above);
+    kept_words[base + 3] = asuint(above_sum);
+    kept_words[base + 4] = asuint(below);
+    kept_words[base + 5] = asuint(below_sum);
+    kept_words[base + 6] = asuint(logs);
+    kept_words[base + 7] = asuint(hue.r);
+    kept_words[base + 8] = asuint(hue.g);
+    kept_words[base + 9] = asuint(hue.b);
+    GroupMemoryBarrierWithGroupSync();
+    for (uint half_count = 128; half_count > 0; half_count >>= 1)
+    {
+        if (index < half_count)
+        {
+            for (uint word = 0; word < 10; word++)
+            {
+                kept_words[base + word] = asuint(asfloat(kept_words[base + word]) + asfloat(kept_words[(index + half_count) * 10 + word]));
+            }
+        }
+        GroupMemoryBarrierWithGroupSync();
+    }
+    if (index == 0)
+    {
+        float surfaces = asfloat(kept_words[0]);
+        float3 summed = float3(asfloat(kept_words[7]), asfloat(kept_words[8]), asfloat(kept_words[9]));
+        float summed_bright = dot(summed, LUMINANCE);
+        float jumped = 0.0;
+        float4 now = kept;
+        if (surfaces > 0.0)
+        {
+            float3 frame_hue = summed_bright > 1e-6 ? summed / summed_bright : (set ? kept.rgb : float3(1.0, 1.0, 1.0));
+            if (!set)
+            {
+                now = float4(frame_hue, asfloat(kept_words[6]) / surfaces);
+                jumped = 1.0;
+            }
+            else
+            {
+                float moved = settle_rate * asfloat(kept_words[1]) / surfaces;
+                float past_above = asfloat(kept_words[2]);
+                float past_below = asfloat(kept_words[4]);
+                if (past_above > MOST_PAST * surfaces)
+                {
+                    moved = clamp(JUMP_SHARE * asfloat(kept_words[3]) / past_above, -LOG_SIXTEEN, LOG_SIXTEEN);
+                    jumped = 1.0;
+                }
+                else if (past_below > MOST_PAST * surfaces)
+                {
+                    moved = clamp(JUMP_SHARE * asfloat(kept_words[5]) / past_below, -LOG_SIXTEEN, LOG_SIXTEEN);
+                    jumped = 1.0;
+                }
+                float3 followed = lerp(kept.rgb, frame_hue, settle_rate);
+                now = float4(followed / max(dot(followed, LUMINANCE), 1e-6), kept.w + moved);
+            }
+            tiles[ROOM_MEAN] = now;
+        }
+        bool level_set = dot(now.rgb, LUMINANCE) >= 0.5;
+        kept_words[5 * MEMORY_CELLS] = asuint(level_set ? exp(now.w) : 0.0);
+        kept_words[5 * MEMORY_CELLS + 1] = asuint(jumped);
+    }
+    GroupMemoryBarrierWithGroupSync();
+    float level = asfloat(kept_words[5 * MEMORY_CELLS]);
+    float jump = asfloat(kept_words[5 * MEMORY_CELLS + 1]);
+    Basis basis = camera_basis();
+    bool learn = basis.taken && level > 0.0;
+    GroupMemoryBarrierWithGroupSync();
+    for (uint cleared = index; cleared < 5 * MEMORY_CELLS; cleared += 256)
+    {
+        kept_words[cleared] = 0;
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (learn)
+    {
+        for (uint placed = index; placed < TILE_COUNT; placed += 256)
+        {
+            float4 place = tiles[PLACES + placed];
+            bool sky = place.w < 0.0;
+            float3 sent = tiles[placed].rgb;
+            float keep = sky ? 0.0 : saturate(2.0 - dot(sent, LUMINANCE) / (ROOM_CAP * level));
+            float3 counted = min(sent / level, 1000.0) * keep * FIXED_ONE + 0.5;
+            uint into = cell_of(world_of(basis, normalize(place.xyz + float3(0.0, 0.0, 1e-6))));
+            uint first = into * 5;
+            InterlockedAdd(kept_words[first], uint(counted.r));
+            InterlockedAdd(kept_words[first + 1], uint(counted.g));
+            InterlockedAdd(kept_words[first + 2], uint(counted.b));
+            InterlockedAdd(kept_words[first + 3], uint(keep * FIXED_ONE + 0.5));
+            InterlockedAdd(kept_words[first + 4], sky ? 0x10001u : 1u);
+        }
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (learn)
+    {
+        for (uint cell = index; cell < MEMORY_CELLS; cell += 256)
+        {
+            uint counts = cell * 5;
+            uint tallied = kept_words[counts + 4];
+            float fell = float(tallied & 0xFFFF);
+            float skies = float(tallied >> 16);
+            float4 room = tiles[MEMORY + 2 * cell];
+            float4 open = tiles[MEMORY + 2 * cell + 1];
+            if (fell > 0.0)
+            {
+                float rate = SEEN_RATE * saturate(fell / FULL_CELL);
+                float weight = float(kept_words[counts + 3]) / FIXED_ONE;
+                if (weight > 0.25)
+                {
+                    float3 seen_light = float3(kept_words[counts], kept_words[counts + 1], kept_words[counts + 2]) / FIXED_ONE / weight * level;
+                    room.rgb = room.w > 0.0 ? lerp(room.rgb, seen_light, rate) : seen_light;
+                    room.w = lerp(room.w, 1.0, rate);
+                }
+                else
+                {
+                    room.w *= 1.0 - rate;
+                }
+                float share_now = skies / fell;
+                open.x = open.y > 0.0 ? lerp(open.x, share_now, rate) : share_now;
+                open.y = lerp(open.y, 1.0, rate);
+            }
+            else
+            {
+                float fading = jump > 0.0 ? 0.5 : FORGET;
+                room.w *= fading;
+                open.y *= fading;
+            }
+            tiles[MEMORY + 2 * cell] = room;
+            tiles[MEMORY + 2 * cell + 1] = float4(open.xy, 0.0, 0.0);
+        }
+        if (index == 0)
+        {
+            tiles[CAMERA_KEPT] = float4(basis.right, 1.0);
+            tiles[CAMERA_KEPT + 1] = float4(basis.up, 0.0);
+            tiles[CAMERA_KEPT + 2] = float4(basis.ahead, 0.0);
+        }
+    }
+}
+#endif
+
+#ifdef BLUR_PASS
+// One thread a cell of the memory: the room's light over a wide lobe
+// around the cell's direction, the fourth power of how far each cell faces
+// it, by the share of the sphere each cell covers; a cell counts as sure
+// of its light as the memory is, the rest as the room's level.
+[RootSignature(SIGNATURE)]
+[numthreads(64, 1, 1)]
+void blur_room(uint3 thread : SV_DispatchThreadID)
+{
+    uint cell = thread.x;
+    if (cell >= MEMORY_CELLS)
+    {
+        return;
+    }
+    float3 toward = normalize(cell_towards(cell));
+    float3 level = room_light();
+    float3 light = 0.0;
+    float weights = 0.0;
+    [loop]
+    for (uint other = 0; other < MEMORY_CELLS; other++)
+    {
+        float3 direction = cell_towards(other);
+        float length_of = length(direction);
+        float facing_by = saturate(dot(direction, toward) / length_of);
+        float squared = facing_by * facing_by;
+        float weight = squared * squared / (length_of * length_of * length_of);
+        float4 room = tiles[MEMORY + 2 * other];
+        light += weight * lerp(level, room.rgb, saturate(room.w));
+        weights += weight;
+    }
+    tiles[LOBE + cell] = float4(light / max(weights, 1e-9), 1.0);
+}
+#endif
+
 #ifdef HAZE_PASS
 RWTexture3D<float3> haze : register(u0);
 
@@ -501,28 +1152,40 @@ void cap_haze(uint3 cell : SV_DispatchThreadID)
 #ifdef REFLECT_PASS
 RWTexture2D<float3> reflections : register(u0);
 
-// One thread a texel of the reflections, half the picture's size: `share`
-// of the light around taken along the reflected direction, as the lift
-// takes it along the normal, and of the sky's light the program left,
-// made no brighter than that, `even_level` kept. The texel stands for the
-// nearest surface among the depth's texels it covers, up to three each
-// way; where they all show the sky it is left, as the sky reflects
-// nothing, and where no point of the grid shows its surface it gets no
-// light of others.
-[RootSignature(SIGNATURE)]
-[numthreads(8, 8, 1)]
-void fill_reflections(uint3 texel : SV_DispatchThreadID)
+// What a missed ray left at a texel, finite and not below zero.
+float3 left_at(uint2 texel)
 {
-    uint2 size;
-    reflections.GetDimensions(size.x, size.y);
-    if (any(texel.xy >= size))
-    {
-        return;
-    }
+    float3 left = reflections[texel];
+    return any(isnan(left)) || any(isinf(left)) ? 0.0 : max(left, 0.0);
+}
+
+// `light` finite and not below zero, else none.
+float3 sound(float3 light)
+{
+    return any(isnan(light)) || any(isinf(light)) ? 0.0 : max(light, 0.0);
+}
+
+// What a texel's reflection becomes from its stand-in `stand`, the sky the
+// program `left` there, whether its way `reaches` the sky inside the
+// picture, and how open its ways are, `open`: the sky made no brighter
+// than the stand-in, `even_level` of it kept, or the sky itself where the
+// way reaches it, and with the shading asked for, where its ways are held,
+// `spec_blocked` of the stand-in.
+float3 composed(float3 stand, float3 left, bool reaches, float open)
+{
+    float3 capped = left * min(1.0, dot(stand, LUMINANCE) / max(dot(left, LUMINANCE), 1e-6));
+    float3 seen = lerp(lerp(stand, capped, even_level), left, reaches ? 1.0 : 0.0);
+    return (mode & MODE_SHADE) != 0 ? open * seen + (1.0 - open) * spec_blocked * stand : seen;
+}
+
+// The nearest surface among the depth's texels a reflection texel covers,
+// up to three each way, -1 where they all show the sky.
+int2 covered_by(uint2 texel, uint2 size)
+{
     float2 picture = float2(depth_size);
     float2 scale = picture / float2(size);
-    int2 first = int2(float2(texel.xy) * scale);
-    int2 last = max(int2(ceil((float2(texel.xy) + 1.0) * scale)) - 1, first);
+    int2 first = int2(float2(texel) * scale);
+    int2 last = max(int2(ceil((float2(texel) + 1.0) * scale)) - 1, first);
     int2 at = int2(-1, -1);
     float nearest = 0.0;
     for (int y = 0; y < 3; y++)
@@ -538,21 +1201,210 @@ void fill_reflections(uint3 texel : SV_DispatchThreadID)
             }
         }
     }
+    return at;
+}
+
+// A texel as the reflections were filled before the room's light: `share`
+// of the light around taken along the reflected direction, held as the
+// grid holds it, and of the sky the program left, made no brighter than
+// that, `even_level` kept.
+void estimated(uint2 texel, uint2 size)
+{
+    int2 at = covered_by(texel, size);
     if (at.x < 0)
     {
         return;
     }
+    float2 picture = float2(depth_size);
     float3 centre = view_point(at);
     float3 normal = facing_normal(at, centre);
     float3 eye = normalize(centre);
     float3 mirrored = eye - 2.0 * dot(eye, normal) * normal;
     Around sum = around((float2(at) + 0.5) / picture * float2(GRID_X, GRID_Y) - 0.5, centre, normal);
     float3 found = sum.weight > 0.0 ? towards(sum, mirrored, 2.0, 0.1, 3.0) * share : 0.0;
-    found = any(isnan(found)) || any(isinf(found)) ? 0.0 : max(found, 0.0);
-    float3 sky = reflections[texel.xy];
-    sky = any(isnan(sky)) || any(isinf(sky)) ? 0.0 : max(sky, 0.0);
+    found = sound(found);
+    float3 sky = left_at(texel);
     sky *= min(1.0, dot(found, LUMINANCE) / max(dot(sky, LUMINANCE), 1e-6));
-    reflections[texel.xy] = lerp(found, sky, even_level);
+    reflections[texel] = lerp(found, sky, even_level);
+}
+
+// An opaque surface's texel: its stand-in `share` of the room's light
+// along the reflected direction, or the light around taken along it as
+// before without the room's, none for a thin part no point of the grid
+// shows; shaded, with that asked for, in its creases and by how open its
+// ways are; the sky the program left kept where the way reaches the sky
+// inside the picture, with that asked for.
+void opaque(uint2 texel, uint2 size)
+{
+    int2 at = covered_by(texel, size);
+    if (at.x < 0)
+    {
+        return;
+    }
+    float2 picture = float2(depth_size);
+    float3 centre = view_point(at);
+    float3 normal = facing_normal(at, centre);
+    float3 eye = normalize(centre);
+    float3 mirrored = eye - 2.0 * dot(eye, normal) * normal;
+    float2 in_grid = (float2(at) + 0.5) / picture * float2(GRID_X, GRID_Y) - 0.5;
+    float3 stand = 0.0;
+    if ((mode & MODE_ROOM) != 0)
+    {
+        if (grid_weight(in_grid, centre, normal) > 0.0)
+        {
+            stand = share * room_towards(camera_basis(), mirrored);
+        }
+    }
+    else
+    {
+        Around sum = around(in_grid, centre, normal);
+        stand = sum.weight > 0.0 ? towards(sum, mirrored, 2.0, 0.1, 3.0) * share : 0.0;
+    }
+    stand = sound(stand);
+    float3 start = centre + normal * (0.05 + 0.002 * centre.z);
+    float open = 1.0;
+    if ((mode & MODE_SHADE) != 0)
+    {
+        stand *= openness(at, centre, normal, texel_noise(at));
+        open = visibility(start, normal, mirrored);
+    }
+    bool reaches = false;
+    if ((mode & MODE_SKY) != 0)
+    {
+        reaches = sky_inside(start, mirrored);
+    }
+    reflections[texel] = composed(stand, left_at(texel), reaches, open);
+}
+
+// The glass's depth at a reflection texel, linear, where it is one: above
+// the near plane and finite, and no further than a twentieth and 5 cm past
+// the opaque surface behind it; else 0.
+float glass_depth(int2 texel, uint2 size)
+{
+    if ((mode & MODE_ORIGIN) == 0)
+    {
+        return 0.0;
+    }
+    int2 inside = clamp(texel, int2(0, 0), int2(size) - 1);
+    float away = origin.Load(int3(inside, 0));
+    int2 under = int2((float2(inside) + 0.5) * float2(depth_size) / float2(size));
+    float stored = stored_at(under);
+    float behind = on_sky(stored) ? FAR_AWAY : near_plane / max(stored, 1e-7);
+    return away > near_plane && away < FAR_AWAY && away <= behind * 1.05 + 0.05 ? away : 0.0;
+}
+
+// The glass's point at the reflection texel `texel` of an image `size`,
+// `away` metres from the eye.
+float3 glass_point(int2 texel, uint2 size, float away)
+{
+    float2 picture = float2(depth_size);
+    float2 across = (float2(texel) + 0.5) / float2(size) * 2.0 - 1.0;
+    return float3(across.x * half_height * picture.x / picture.y * away, -across.y * half_height * away, away);
+}
+
+// The glass's step along `step` at `centre`, which the reflection texel
+// `texel` shows: to the neighbour on that axis nearer in depth among those
+// that show glass on the same surface, across at the centre's own distance
+// where neither does.
+float3 glass_along(int2 texel, int2 step, float3 centre, uint2 size)
+{
+    float before_away = glass_depth(texel - step, size);
+    float after_away = glass_depth(texel + step, size);
+    float3 before = glass_point(texel - step, size, before_away);
+    float3 after = glass_point(texel + step, size, after_away);
+    bool before_on = before_away > 0.0 && abs(before_away - centre.z) <= allowed_at(centre.z);
+    bool after_on = after_away > 0.0 && abs(after_away - centre.z) <= allowed_at(centre.z);
+    float3 stepped = glass_point(texel + step, size, centre.z) - centre;
+    if (before_on && after_on)
+    {
+        stepped = abs(before.z - centre.z) < abs(after.z - centre.z) ? centre - before : after - centre;
+    }
+    else if (before_on)
+    {
+        stepped = centre - before;
+    }
+    else if (after_on)
+    {
+        stepped = after - centre;
+    }
+    return stepped;
+}
+
+// A glass texel of the alpha layer: from the glass's own point and normal,
+// where its depth is given and is glass, its stand-in `share` of the
+// room's light along its reflected direction, shaded in the creases and by
+// how open its ways are among the opaque surfaces around it, and the sky
+// the program left kept where its way reaches the sky inside the picture;
+// elsewhere `share` of the room's light at its level, unshaded.
+void glass(uint2 texel, uint2 size)
+{
+    float3 left = left_at(texel);
+    int2 at = int2(texel);
+    float away = glass_depth(at, size);
+    if (away <= 0.0)
+    {
+        reflections[texel] = composed(sound(share * room_light()), left, false, 1.0);
+        return;
+    }
+    float3 centre = glass_point(at, size, away);
+    float3 along_x = glass_along(at, int2(1, 0), centre, size);
+    float3 along_y = glass_along(at, int2(0, 1), centre, size);
+    float3 normal = normalize(cross(along_y, along_x) + float3(0, 0, -1e-9));
+    normal = dot(normal, centre) > 0.0 ? -normal : normal;
+    float3 eye = normalize(centre);
+    float3 mirrored = eye - 2.0 * dot(eye, normal) * normal;
+    float3 stand = sound(share * room_towards(camera_basis(), mirrored));
+    float3 start = centre + normal * (0.05 + 0.002 * centre.z);
+    int2 under = int2((float2(at) + 0.5) * float2(depth_size) / float2(size));
+    float open = 1.0;
+    if ((mode & MODE_SHADE) != 0)
+    {
+        stand *= openness(under, centre, normal, texel_noise(under));
+        open = visibility(start, normal, mirrored);
+    }
+    bool reaches = false;
+    if ((mode & MODE_SKY) != 0)
+    {
+        reaches = sky_inside(start, mirrored);
+    }
+    reflections[texel] = composed(stand, left, reaches, open);
+}
+
+// One thread a texel of the reflections, half the picture's size. Without
+// the room's light, the estimate as before. With it, an opaque surface's
+// texel takes `share` of the room's light along its reflected direction,
+// as the memory holds it by direction, so it does not change as the view
+// turns; the alpha layer's texel the same from the glass's own point. The
+// texel stands for the nearest surface among the depth's texels it covers,
+// up to three each way; where they all show the sky it is left, as the sky
+// reflects nothing, and where no point of the grid shows its surface it
+// gets no light of others.
+[RootSignature(SIGNATURE)]
+[numthreads(8, 8, 1)]
+void fill_reflections(uint3 texel : SV_DispatchThreadID)
+{
+    uint2 size;
+    reflections.GetDimensions(size.x, size.y);
+    if (any(texel.xy >= size))
+    {
+        return;
+    }
+    if ((mode & MODE_ROOM) == 0 && (mode & (MODE_SKY | MODE_SHADE)) == 0)
+    {
+        estimated(texel.xy, size);
+    }
+    else if ((mode & MODE_ALPHA) != 0 && (mode & MODE_ROOM) != 0)
+    {
+        glass(texel.xy, size);
+    }
+    else if ((mode & MODE_ALPHA) != 0)
+    {
+        estimated(texel.xy, size);
+    }
+    else
+    {
+        opaque(texel.xy, size);
+    }
 }
 #endif
 
@@ -580,39 +1432,6 @@ uint encode_shared(float3 light)
     }
     uint3 mantissa = min(uint3(light * scale + 0.5), 511u);
     return mantissa.r | (mantissa.g << 9) | (mantissa.b << 18) | (uint(exponent) << 27);
-}
-
-// Interleaved gradient noise at `texel`, 0 to 1: neighbours far apart in
-// value, so a pattern turned or shifted by it at each texel leaves no
-// pattern on the screen once the upscaler has averaged its samples.
-float texel_noise(int2 texel)
-{
-    return frac(52.9829189 * frac(dot(float2(texel), float2(0.06711056, 0.00583715))));
-}
-
-// How open the surface at `texel` is: 1, less for each of twelve points
-// spread over a disc of `crease_reach` metres around it, a spiral turned
-// by `turn` of a whole turn, that stands out above its plane; 1 where the
-// disc covers under one and a half texels, past 400 metres or with no
-// strength.
-float openness(int2 texel, float3 centre, float3 normal, float turn)
-{
-    float reach = min(crease_reach * float(depth_size.y) / (2.0 * half_height * centre.z), 128.0);
-    if (!(crease_strength > 0.0 && reach >= 1.5 && centre.z < 400.0))
-    {
-        return 1.0;
-    }
-    float standing = 0.0;
-    for (int i = 0; i < CREASE_POINTS; i++)
-    {
-        float angle = i * 2.399963 + turn * 6.2831853;
-        float2 offset = float2(cos(angle), sin(angle)) * (sqrt((i + 0.5) / CREASE_POINTS) * reach);
-        float3 apart = view_point(texel + int2(round(offset))) - centre;
-        float squared = dot(apart, apart);
-        float rise = dot(apart, normal) - 0.004 * centre.z - 0.005;
-        standing += max(rise, 0.0) / sqrt(squared + 1e-6) * saturate(1.0 - squared / (crease_reach * crease_reach));
-    }
-    return saturate(1.0 - crease_strength * 2.0 * standing / CREASE_POINTS);
 }
 
 // What the program left that can stand: finite, not below zero, and not
