@@ -1094,29 +1094,26 @@ fn widens_programs_whose_console_wave_is_their_unit_of_work_first() {
     assert_ne!(unwidened, Rung::Widened);
 }
 
-/// With the switch's lane pairs, a program ruled to run two console lanes
-/// a host thread, a wave OR inside a branch the lanes below `s0` take, does
-/// so before any other form, needing waves of 32, in a group of one
-/// console wave and of two: each thread stores the OR of its console
+/// Unless lane pairs are switched off, a program ruled to run two console
+/// lanes a host thread, a wave OR inside a branch the lanes below `s0`
+/// take, does so before any other form, needing waves of 32, in a group of
+/// one console wave and of two: each thread stores the OR of its console
 /// wave's bits below `s0` where its console lane is below `s0`, else 0,
-/// for `s0` 0, 1, 10, 33, 40 and 64. Without the switch it is widened
-/// first.
+/// for `s0` 0, 1, 10, 33, 40 and 64. With them off it is widened first.
 #[test]
 fn runs_ruled_programs_two_console_lanes_a_host_thread() {
-    let ladder = LadderSwitches {
-        forms: WaveForms {
-            pairs: true,
-            ..WaveForms::default()
-        },
-        ..LadderSwitches::default()
-    };
+    let ladder = LadderSwitches::default();
     let native = program(&words(&ored_below(true)), WAVE, 0);
     let (made, rung) = laddered_keyed(&native, ladder, PAIRED);
     assert_eq!(rung, Rung::LanePairs);
     let made = made.unwrap();
     assert_eq!(made.finished.wave_size, Some(32));
     ors_below(&made);
-    let (_, unswitched) = laddered_keyed(&native, LadderSwitches::default(), PAIRED);
+    let unpaired = LadderSwitches {
+        lane_pairs: false,
+        ..ladder
+    };
+    let (_, unswitched) = laddered_keyed(&native, unpaired, PAIRED);
     assert_eq!(unswitched, Rung::Widened);
     let group = program(&words(&ored_below(true)), THREADS, 0);
     let (made, rung) = laddered_keyed(&group, ladder, PAIRED);

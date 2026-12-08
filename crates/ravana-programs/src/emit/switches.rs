@@ -195,9 +195,10 @@ pub fn lower_switches(read: impl Fn(&str) -> Option<String>) -> LowerSwitches {
 /// The ladder's switches as `read` gives each one's text by name:
 /// `RAVANA_WAVE_LOCAL`, `RAVANA_WAVE_WIDE`, `RAVANA_LOOPS_WAVE` and
 /// `RAVANA_WAVE_FORMS` as their settings read; the form without skips
-/// with scalars followed tried unless `RAVANA_WAVE_DEEP_SKIPS` is `0`, and
-/// the exact forms in place of an inexact first emission unless
-/// `RAVANA_EXACT_FIRST` is `0`.
+/// with scalars followed tried unless `RAVANA_WAVE_DEEP_SKIPS` is `0`, the
+/// exact forms in place of an inexact first emission unless
+/// `RAVANA_EXACT_FIRST` is `0`, and lane pairs unless `RAVANA_LANE_PAIRS`
+/// is `0`.
 pub fn ladder_switches(read: impl Fn(&str) -> Option<String>) -> LadderSwitches {
     LadderSwitches {
         local: WaveLocal::parse(read("RAVANA_WAVE_LOCAL").as_deref()),
@@ -206,6 +207,7 @@ pub fn ladder_switches(read: impl Fn(&str) -> Option<String>) -> LadderSwitches 
         loops: LoopsWave::parse(read("RAVANA_LOOPS_WAVE").as_deref()),
         exact_first: read("RAVANA_EXACT_FIRST").as_deref() != Some("0"),
         forms: WaveForms::parse(read("RAVANA_WAVE_FORMS").as_deref()),
+        lane_pairs: read("RAVANA_LANE_PAIRS").as_deref() != Some("0"),
     }
 }
 
@@ -361,9 +363,6 @@ pub struct WaveForms {
     /// under the same guard, and for the programs whose group shares a
     /// counter in LDS a reservation there.
     pub idiom: bool,
-    /// The programs ruled to run two console lanes a host thread do so
-    /// before any other form, a host wave holding a whole console wave.
-    pub pairs: bool,
     /// The stripped forms of the programs ruled so keep the branches they
     /// leave out as marks: a console wave with no lane left ends at an
     /// early-out or walks the region inert, and the skips whose loops it
@@ -375,13 +374,12 @@ impl WaveForms {
     /// Every form.
     pub const ALL: Self = Self {
         idiom: true,
-        pairs: true,
         marks: true,
     };
 
     /// The setting `text` makes, spaces around each name ignored: `1` or
     /// `all` every form, else the forms of the names it holds, commas
-    /// between, `idiom`, `pairs` and `marks`; none unset or for other names.
+    /// between, `idiom` and `marks`; none unset or for other names.
     pub fn parse(text: Option<&str>) -> Self {
         let names: Vec<&str> = text.unwrap_or_default().split(',').map(str::trim).collect();
         if names.iter().any(|&name| matches!(name, "1" | "all")) {
@@ -389,7 +387,6 @@ impl WaveForms {
         }
         Self {
             idiom: names.contains(&"idiom"),
-            pairs: names.contains(&"pairs"),
             marks: names.contains(&"marks"),
         }
     }
@@ -413,6 +410,10 @@ pub struct LadderSwitches {
     pub exact_first: bool,
     /// The spec's forms taken besides the ladder's own.
     pub forms: WaveForms,
+    /// Whether the programs ruled to run two console lanes a host thread
+    /// do so before any other form, a host wave holding a whole console
+    /// wave.
+    pub lane_pairs: bool,
 }
 
 impl Default for LadderSwitches {
@@ -424,6 +425,7 @@ impl Default for LadderSwitches {
             loops: LoopsWave::Halves,
             exact_first: true,
             forms: WaveForms::default(),
+            lane_pairs: true,
         }
     }
 }
@@ -601,12 +603,14 @@ mod tests {
             loops: LoopsWave::Compute,
             exact_first: false,
             forms: WaveForms::default(),
+            lane_pairs: false,
         };
         assert_eq!(set, expected);
         let other = ladder_switches(|_| Some(String::from("1")));
         assert_eq!(other.wide, WaveWide::Every);
         assert!(other.deep_skips);
         assert_eq!(other.forms, WaveForms::ALL);
+        assert!(other.lane_pairs);
     }
 
     /// The spec's forms: none unset or for names that mean nothing; every
@@ -627,12 +631,22 @@ mod tests {
             }
         );
         assert_eq!(
-            WaveForms::parse(Some("pairs")),
+            WaveForms::parse(Some("marks")),
             WaveForms {
-                pairs: true,
+                marks: true,
                 ..WaveForms::default()
             }
         );
+        assert_eq!(WaveForms::parse(Some("pairs")), WaveForms::default());
+    }
+
+    /// Lane pairs are on unless `RAVANA_LANE_PAIRS` is `0`.
+    #[test]
+    fn lane_pairs_are_on_unless_switched_off() {
+        assert!(LadderSwitches::default().lane_pairs);
+        assert!(ladder_switches(|_| None).lane_pairs);
+        let off = ladder_switches(|name| (name == "RAVANA_LANE_PAIRS").then(|| String::from("0")));
+        assert!(!off.lane_pairs);
     }
 
     /// The host float forms: NVIDIA's all four exact bits by default, masked

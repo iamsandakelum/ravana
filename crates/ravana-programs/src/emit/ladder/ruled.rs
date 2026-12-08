@@ -137,10 +137,10 @@ const OWN_BARRIERS: [(u64, u32); 2] =
     [(0x6B82_BC7D_2201_6CB5, 8187), (0x6832_A9DA_15C2_E584, 8187)];
 
 /// The programs that run two console lanes a host thread before any other
-/// form when the switch takes lane pairs: the tiled shadow renderers
-/// widened first without the switch, two or four console waves a group
-/// using no LDS, whose wave-wide tests pick one filter for a block: the six
-/// the spec runs so, then the seven other cascade and misc renderers.
+/// form unless lane pairs are switched off: the tiled shadow renderers
+/// widened first with them off, two or four console waves a group using
+/// no LDS, whose wave-wide tests pick one filter for a block: the six the
+/// spec runs so, then the seven other cascade and misc renderers.
 const LANE_PAIRS: [u64; 13] = [
     0xF133_E35E_FED2_A48A,
     0x20B7_8EE1_2ECD_B57D,
@@ -226,7 +226,7 @@ pub(super) fn marked(key: u64) -> bool {
 }
 
 /// Whether the program of short key `key` runs two console lanes a host
-/// thread when the switch takes lane pairs.
+/// thread unless lane pairs are switched off.
 pub(super) fn lane_paired(key: u64) -> bool {
     LANE_PAIRS.contains(&key)
 }

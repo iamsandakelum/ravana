@@ -14,9 +14,9 @@
 //! every lane. A program every form refuses climbs the ladder again in the
 //! last resort's forms, each named inexact where it is used, then once more
 //! with them and its regions bounded where their lanes join, and is taken
-//! from the first climb that lowers it. With the switch's lane pairs, a
-//! program ruled to run two console lanes a host thread does so before any
-//! other form of a climb.
+//! from the first climb that lowers it. Unless lane pairs are switched
+//! off, a program ruled to run two console lanes a host thread does so
+//! before any other form of a climb.
 
 use std::borrow::Cow;
 use std::collections::BTreeSet;
@@ -625,12 +625,12 @@ impl Ladder<'_> {
     }
 
     /// The rungs of the wave64 part of the ladder over `prepared`, its
-    /// first emission `first` stuck: with the switch's lane pairs, a
-    /// program ruled to run two console lanes a host thread so first; then
+    /// first emission `first` stuck: with lane pairs, a program ruled to
+    /// run two console lanes a host thread so first; then
     /// the first usable emission and its rung, in the order the switch
     /// names.
     fn climb(&self, prepared: &Prepared, first: &Emitted) -> Option<(Emitted, Rung)> {
-        if self.options.ladder.forms.pairs && lane_paired(self.key) {
+        if self.options.ladder.lane_pairs && lane_paired(self.key) {
             let paired = self.paired(prepared);
             if paired.usable(self.options.host.widest_wave) {
                 return Some((paired, Rung::LanePairs));
