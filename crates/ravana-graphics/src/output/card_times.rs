@@ -284,7 +284,7 @@ fn barrier_program(running: Option<&Program>) -> Program {
 }
 
 /// Before a barrier of the title's recorded into `list` on `host`, the
-/// list's stamps `stamps`: stamped as [`barrier_program`] says.
+/// list's stamps `stamps`: stamped as `barrier_program` says.
 pub fn barrier(host: &Host, list: &ID3D12GraphicsCommandList, stamps: &mut Option<Stamps>) {
     if !on() {
         return;
