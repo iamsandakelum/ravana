@@ -186,10 +186,19 @@ enum Count {
     /// Submissions of another queue than their group's first prepared
     /// together with it, `RAVANA_JOIN_QUEUES`.
     Across,
+    /// Microseconds the line's thread spent on submissions.
+    OnRuns,
+    /// Microseconds it spent on presents, the wait for the flights before
+    /// them with them.
+    OnPresents,
+    /// Microseconds it spent mapping pages.
+    OnMaps,
+    /// Microseconds it spent setting fences.
+    OnSignals,
 }
 
 /// The kinds counted.
-const COUNTS: usize = 14;
+const COUNTS: usize = 18;
 
 /// Counts a call that put lists on the queue that draws, for the line.
 pub fn note_queue_call() {
@@ -305,6 +314,18 @@ impl Work {
             | Self::Map(_)
             | Self::Present(_)
             | Self::Lists { .. } => None,
+        }
+    }
+
+    /// What the line's thread spends on it is counted as, apart from its
+    /// working time as a whole: none for waits and placeholders.
+    const fn kind_of_work(&self) -> Option<Count> {
+        match self {
+            Self::Run(_) | Self::Joined { .. } => Some(Count::OnRuns),
+            Self::Present(_) => Some(Count::OnPresents),
+            Self::Map(_) => Some(Count::OnMaps),
+            Self::Signal { .. } => Some(Count::OnSignals),
+            Self::Fence { .. } | Self::Memory { .. } | Self::Lists { .. } => None,
         }
     }
 
@@ -555,6 +576,7 @@ impl LineWork for LineJob {
             passed_by_force(&work);
         }
         let holding = work.holding_since(last_done(queue));
+        let kind = work.kind_of_work();
         match work {
             Work::Fence { .. } | Work::Memory { .. } | Work::Lists { .. } => {}
             Work::Run(run) => {
@@ -599,6 +621,9 @@ impl LineWork for LineJob {
         }
         note_done(queue, done);
         tally_since(Count::Working, began);
+        if let Some(kind) = kind {
+            tally_since(kind, began);
+        }
         crate::output::frame_records::add(
             crate::output::frame_records::Event::Line,
             began.elapsed(),
@@ -966,7 +991,8 @@ pub(crate) fn drain() {
 
 /// Tells, a frame over the second's `frames`, what went through the line:
 /// submissions and presents put in, the line's depth at each put on
-/// average and at its most, the time its thread worked, the time the
+/// average and at its most, the time its thread worked and of it the time
+/// on submissions, presents, page mappings and fences, the time the
 /// title's threads waited for room, at presents and in drains, the
 /// drains, the waits passed at presents, and the submissions prepared
 /// alone, those others were joined to and those joined to them, of those
@@ -1002,6 +1028,10 @@ fn speak(frames: u64, _long: bool) {
         depth = format_args!("{depth:.1}"),
         deepest = of(Count::Deepest),
         working_ms = format_args!("{:.1}", ms(Count::Working)),
+        on_runs_ms = format_args!("{:.1}", ms(Count::OnRuns)),
+        on_presents_ms = format_args!("{:.1}", ms(Count::OnPresents)),
+        on_maps_ms = format_args!("{:.1}", ms(Count::OnMaps)),
+        on_signals_ms = format_args!("{:.2}", ms(Count::OnSignals)),
         room_ms = format_args!("{:.1}", ms(Count::Room)),
         at_presents_ms = format_args!("{:.1}", ms(Count::AtPresents)),
         drains_ms = format_args!("{:.1}", ms(Count::Draining)),
