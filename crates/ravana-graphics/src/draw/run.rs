@@ -178,15 +178,26 @@ pub fn indirect_executions() -> u64 {
     CALLS[INDIRECT].load(Ordering::Relaxed)
 }
 
-/// What a bind records, on a PC list.
+/// What a bind records, on a PC list, leaving unsent what the list holds
+/// already where it is given what the list was given,
+/// [`super::sent::Sent`].
 #[derive(Debug)]
-struct CardRecorder {
+struct CardRecorder<'a> {
     /// The PC list.
     list: ID3D12GraphicsCommandList,
+    /// What the list was given last of the bind state, when kept.
+    sent: Option<&'a mut super::sent::Sent>,
 }
 
-impl Recorder for CardRecorder {
+impl Recorder for CardRecorder<'_> {
     fn heaps(&mut self, heaps: [&ID3D12DescriptorHeap; 2]) {
+        if self
+            .sent
+            .as_deref_mut()
+            .is_some_and(|sent| !sent.heaps(heaps))
+        {
+            return;
+        }
         let set: [ManuallyDrop<Option<ID3D12DescriptorHeap>>; 2] =
             heaps.map(|heap| ManuallyDrop::new(Some(unsafe { std::mem::transmute_copy(heap) })));
         let slice = unsafe {
@@ -196,6 +207,13 @@ impl Recorder for CardRecorder {
     }
 
     fn root_signature(&mut self, compute: bool, root: &ID3D12RootSignature) {
+        if self
+            .sent
+            .as_deref_mut()
+            .is_some_and(|sent| !sent.root(compute, root))
+        {
+            return;
+        }
         if compute {
             unsafe { self.list.SetComputeRootSignature(root) };
         } else {
@@ -204,19 +222,48 @@ impl Recorder for CardRecorder {
     }
 
     fn pipeline(&mut self, pipeline: &ID3D12PipelineState) {
+        if self
+            .sent
+            .as_deref_mut()
+            .is_some_and(|sent| !sent.pipeline(pipeline))
+        {
+            return;
+        }
         unsafe { self.list.SetPipelineState(pipeline) };
     }
 
     fn bind(&mut self, compute: bool, bind: Bind) {
+        let unsent = match (&bind, self.sent.as_deref_mut()) {
+            (
+                &Bind::View {
+                    parameter,
+                    kind,
+                    gpu,
+                },
+                Some(sent),
+            ) => !sent.view(compute, parameter, kind, gpu),
+            (&Bind::Table { parameter, gpu }, Some(sent)) => !sent.table(compute, parameter, gpu),
+            _ => false,
+        };
+        if unsent {
+            return;
+        }
         let list = &self.list;
         match bind {
             Bind::Constants { parameter, words } => {
-                let count = u32::try_from(words.len()).unwrap_or(0);
-                let data = words.as_ptr().cast();
+                let (offset, sent) = match self.sent.as_deref_mut() {
+                    Some(held) => match held.words(compute, parameter, &words) {
+                        Some(span) => span,
+                        None => return,
+                    },
+                    None => (0, words.as_slice()),
+                };
+                let count = u32::try_from(sent.len()).unwrap_or(0);
+                let data = sent.as_ptr().cast();
                 if compute {
-                    unsafe { list.SetComputeRoot32BitConstants(parameter, count, data, 0) };
+                    unsafe { list.SetComputeRoot32BitConstants(parameter, count, data, offset) };
                 } else {
-                    unsafe { list.SetGraphicsRoot32BitConstants(parameter, count, data, 0) };
+                    unsafe { list.SetGraphicsRoot32BitConstants(parameter, count, data, offset) };
                 }
             }
             Bind::View {
@@ -255,10 +302,24 @@ impl Recorder for CardRecorder {
     }
 
     fn vertex_buffers(&mut self, views: &[D3D12_VERTEX_BUFFER_VIEW]) {
+        if self
+            .sent
+            .as_deref_mut()
+            .is_some_and(|sent| !sent.vertex(views))
+        {
+            return;
+        }
         unsafe { self.list.IASetVertexBuffers(0, Some(views)) };
     }
 
     fn index_buffer(&mut self, view: &D3D12_INDEX_BUFFER_VIEW) {
+        if self
+            .sent
+            .as_deref_mut()
+            .is_some_and(|sent| !sent.index(view))
+        {
+            return;
+        }
         unsafe { self.list.IASetIndexBuffer(Some(view)) };
     }
 }
@@ -1147,12 +1208,15 @@ fn bind_call_into(
         pc.targets.begin();
     }
     timing.lap(BindPart::Ahead as usize);
+    let mut sent = std::mem::take(&mut pc.binds);
+    sent.meet(pc.touched());
     let mut on_card;
     let recorder: &mut dyn Recorder = if let Some(kept) = kept {
         kept
     } else {
         on_card = CardRecorder {
             list: pc.state_list().clone(),
+            sent: super::sent::on().then_some(&mut sent),
         };
         &mut on_card
     };
@@ -1180,6 +1244,7 @@ fn bind_call_into(
             crate::draw::targets::take_back(card.list);
         }
     }
+    pc.binds = sent;
     bound
 }
 
@@ -2026,7 +2091,7 @@ unsafe fn draw_instanced_now(
         }
         crate::upscale::hudless::before_draw(pc, made.composite, (vertices, instances));
         unsafe {
-            pc.list()
+            pc.call_list()
                 .DrawInstanced(vertices, instances, first_vertex, first_instance);
         }
         true
@@ -2082,7 +2147,7 @@ unsafe fn draw_indexed_now(
             return refuse_rectangles();
         }
         unsafe {
-            pc.list().DrawIndexedInstanced(
+            pc.call_list().DrawIndexedInstanced(
                 indices,
                 instances,
                 first_index,
@@ -2158,7 +2223,7 @@ unsafe fn dispatch_x_now(this: *mut c_void, [x, y, z]: [u32; 3], flags: u32) {
             },
         );
         crate::output::capture::targets::op(pc.number(), || format!("  groups {x}x{y}x{z}"));
-        unsafe { pc.list().Dispatch(x, y, z) };
+        unsafe { pc.call_list().Dispatch(x, y, z) };
         true
     };
     let threads = if threads { x } else { 0 };
@@ -2578,8 +2643,10 @@ fn run_first(
         return;
     };
     timed.part(Part::Clamped);
+    pc.binds.forget();
     kept.replay(&mut CardRecorder {
         list: pc.state_list().clone(),
+        sent: None,
     });
     note_call(pc, pipeline, || {
         format!("indirect {:?} most 1", call_of(kind))

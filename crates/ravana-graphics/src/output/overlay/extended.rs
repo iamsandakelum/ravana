@@ -39,8 +39,8 @@ use super::panel::{
 };
 use super::screen::Screen;
 use super::told::{
-    Asked, Holds, KeptHeaps, Pacing, Queues, Rays, Scratch, Sends, Staged, Standing, Sweep, Told,
-    WHY_NAMES,
+    Asked, Holds, KeptHeaps, Pacing, Queues, Rays, Scratch, Sends, Staged, Standing, States, Sweep,
+    Told, WHY_NAMES,
 };
 use crate::output::costs::PARTS;
 use crate::video::VideoMemory;
@@ -618,10 +618,16 @@ fn held(panel: &mut Panel, second: &Second, workers: usize, holds: Option<Holds>
 
 /// Adds the draws a frame, those dropped, ember with any, with how many
 /// of those had their pipeline being made, the indirect executions, the
+/// state sets of the binds and fixed-function calls a frame with the share
+/// left unsent as the list held them already, `states`, while told, the
 /// staged views found and made a frame, `staged`, while told, and the
 /// scratch slots' takes refused in the last minute, ember with any, with
 /// those that waited, `scratch`, where told.
-fn draws(panel: &mut Panel, second: &Second, (staged, scratch): (Option<Staged>, Option<Scratch>)) {
+fn draws(
+    panel: &mut Panel,
+    second: &Second,
+    (states, staged, scratch): (Option<States>, Option<Staged>, Option<Scratch>),
+) {
     panel.heading("DRAWS");
     let (draws, left_out, being_made, indirect) = second.draws;
     panel.row(
@@ -639,6 +645,16 @@ fn draws(panel: &mut Panel, second: &Second, (staged, scratch): (Option<Staged>,
         ),
     );
     panel.row("INDIRECT", value(&count(indirect).to_string(), VALUE, ""));
+    if let Some(states) = states {
+        panel.row(
+            "STATE SETS",
+            value(
+                &super::status::thousands(count(states.sets)),
+                VALUE,
+                &format!(" · {:.0}% UNSENT", states.unsent_share().unwrap_or(0.0)),
+            ),
+        );
+    }
     if let Some(staged) = staged {
         panel.row(
             "STAGED VIEWS",
@@ -806,7 +822,11 @@ pub(super) fn panel(figures: &Figures, beside: &[String]) -> Panel {
     panel.rank(RANKS[2]);
     held(&mut panel, &second, told.workers, told.holds);
     panel.rank(RANKS[4]);
-    draws(&mut panel, &second, (told.staged, told.scratch));
+    draws(
+        &mut panel,
+        &second,
+        (told.states, told.staged, told.scratch),
+    );
     if let Some(structures) = told.rays {
         panel.rank(RANKS[7]);
         rays(&mut panel, &structures, told.pacing);
@@ -1269,6 +1289,16 @@ mod tests {
                 .iter()
                 .any(|title| title == "SWEEPS" || title == "HEAPS MADE")
         );
+    }
+
+    /// The state sets a frame with the share left unsent as the list held
+    /// them, under the indirect executions, while told.
+    #[test]
+    fn shows_the_state_sets() {
+        let told = panel(&told_figures(), &[]);
+        assert_eq!(joined(right_of(&told, "STATE SETS")), "31,402 · 58% UNSENT");
+        let quiet = rows_titled(&panel(&figures(), &[]));
+        assert!(!quiet.iter().any(|title| title == "STATE SETS"));
     }
 
     /// The left sides of `panel`'s rows.

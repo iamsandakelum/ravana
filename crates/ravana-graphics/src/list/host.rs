@@ -549,6 +549,10 @@ pub struct HostList {
     /// the list holds the pass's state until a draw or dispatch sets the
     /// title's again.
     pass_left: bool,
+    /// What it was given last of the title's fixed-function state.
+    pub fixed: crate::list::record::Fixed,
+    /// What it was given last of the bind state.
+    pub binds: crate::draw::sent::Sent,
     /// The laid copies Ravana's own work in the list took to layouts of its
     /// own, each with the barrier taking it back.
     handed: Vec<(Arc<PcTexture>, crate::list::barrier::scopes::TitleTexture)>,
@@ -844,6 +848,8 @@ impl HostList {
             targets: crate::draw::targets::TargetStates::default(),
             laid: Vec::new(),
             pass_left: false,
+            fixed: crate::list::record::Fixed::default(),
+            binds: crate::draw::sent::Sent::default(),
             handed: Vec::new(),
             structures: crate::structures::book::Pending::default(),
             structure_work: (0, false),
@@ -2270,6 +2276,8 @@ impl HostList {
         if let Some(last) = self.slots.last_mut() {
             last.trim();
         }
+        self.fixed.tally();
+        self.binds.tally();
         self.open = false;
         check("Close", unsafe { self.list.Close() })
     }
@@ -2349,6 +2357,8 @@ impl HostList {
         self.targets = crate::draw::targets::TargetStates::default();
         self.laid.clear();
         self.pass_left = false;
+        self.fixed = crate::list::record::Fixed::default();
+        self.binds = crate::draw::sent::Sent::default();
         self.handed.clear();
         self.structures = crate::structures::book::Pending::default();
         self.structure_work = (0, false);
@@ -2396,6 +2406,21 @@ impl HostList {
     /// nothing on the card.
     pub fn state_list(&self) -> &ID3D12GraphicsCommandList {
         set_on(&self.list, &self.uses)
+    }
+
+    /// The list, to record a call of the title's into right after its
+    /// bind: the use counted as work, and not among the other recordings
+    /// that forget the bind state it was given.
+    pub fn call_list(&self) -> &ID3D12GraphicsCommandList {
+        self.uses.work.store(true, Ordering::Relaxed);
+        set_on(&self.list, &self.uses)
+    }
+
+    /// How many times anything but a call of the title's, its bind and
+    /// state took the list to record into: a bind forgets what the list
+    /// was given when the count moved, [`crate::draw::sent`].
+    pub fn touched(&self) -> u64 {
+        self.uses.touched.load(Ordering::Relaxed)
     }
 
     /// Takes the scopes `kept` of a call of the title's global barriers:
@@ -2676,6 +2701,9 @@ struct Uses {
     /// one that recorded nothing else does nothing on the card and stays
     /// out of its submission's queue call, `RAVANA_STATE_LISTS_OUT`.
     work: AtomicBool,
+    /// How many times anything took it to record work into but a call of
+    /// the title's.
+    touched: AtomicU64,
     /// The scopes of the title's global barriers held back until anything
     /// else is recorded, `RAVANA_MERGE_BARRIERS`.
     held: Mutex<Vec<Scope>>,
@@ -2695,9 +2723,12 @@ impl Uses {
     }
 }
 
-/// `list`, its use counted in `uses` and noted there as work.
+/// `list`, its use counted in `uses` and noted there as work, among the
+/// recordings that may set state of their own.
 fn counted<'a>(list: &'a ID3D12GraphicsCommandList, uses: &Uses) -> &'a ID3D12GraphicsCommandList {
     uses.work.store(true, Ordering::Relaxed);
+    uses.touched
+        .store(uses.touched.load(Ordering::Relaxed) + 1, Ordering::Relaxed);
     set_on(list, uses)
 }
 

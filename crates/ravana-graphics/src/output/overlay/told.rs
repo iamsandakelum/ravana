@@ -81,6 +81,10 @@ static SWEEP: Whole<4> = Whole::new();
 /// The kept heaps buffers are cut from made a second, and those let go.
 static HEAPS: Whole<2> = Whole::new();
 
+/// The state sets of the binds and the title's fixed-function calls a
+/// frame, and those left unsent as the list held them already.
+static STATES: Whole<2> = Whole::new();
+
 /// The parts of the room's sweep as the panels name them, in the order
 /// the sweep times them.
 pub(super) const SWEEP_PARTS: [&str; 8] = [
@@ -110,6 +114,14 @@ pub fn sweep_second(sweeps: f64, each: f64, frame: f64, top: Option<usize>) {
     if super::figures_shown() {
         let place = top.map_or(f64::from(u8::MAX), |at| at as f64);
         SWEEP.write(&[sweeps, each, frame, place]);
+    }
+}
+
+/// Takes the state sets of the binds and the title's fixed-function calls
+/// a frame, `sets`, and those left unsent as the list held them already.
+pub fn states_second(sets: f64, unsent: f64) {
+    if super::figures_shown() {
+        STATES.write(&[sets, unsent]);
     }
 }
 
@@ -410,6 +422,23 @@ pub(super) struct Sweep {
     pub top: Option<&'static str>,
 }
 
+/// The state sets of the binds and the title's fixed-function calls, a
+/// frame.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub(super) struct States {
+    /// The sets.
+    pub sets: f64,
+    /// Those left unsent as the list held them already.
+    pub unsent: f64,
+}
+
+impl States {
+    /// The share of the sets left unsent, in percent; none without sets.
+    pub(super) fn unsent_share(&self) -> Option<f64> {
+        (self.sets > 0.0).then(|| self.unsent / self.sets * 100.0)
+    }
+}
+
 /// The kept heaps buffers are cut from, a second.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub(super) struct KeptHeaps {
@@ -471,6 +500,8 @@ pub(super) struct Told {
     pub sweep: Option<Sweep>,
     /// The kept heaps made and let go.
     pub heaps: Option<KeptHeaps>,
+    /// The state sets of the binds and fixed-function calls.
+    pub states: Option<States>,
     /// The ray-tracing structures, while host structures are built.
     pub rays: Option<Rays>,
     /// The workers a hold of the title added, running now.
@@ -531,6 +562,7 @@ pub(super) fn gather() -> Told {
             top: part_at(place),
         }),
         heaps: HEAPS.read().map(|[made, gone]| KeptHeaps { made, gone }),
+        states: STATES.read().map(|[sets, unsent]| States { sets, unsent }),
         rays: rays(),
         workers: crate::pipeline::build_queue::hold_workers(),
         second_queue: crate::host::made().is_some_and(crate::host::Host::has_second),
