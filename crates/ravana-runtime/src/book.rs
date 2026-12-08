@@ -129,19 +129,26 @@ fn took_line(label: &str, value: &str, took: Option<Takes>) -> String {
 }
 
 /// What the settings' values are read against in the game's process: the
-/// main display and its refresh, the card's memory, its RTX series by its
+/// desktop's mode of the display the game's window is on, else the main
+/// display's, with its refresh, the card's memory, its RTX series by its
 /// name, whether Ravana knows the build, `known`, whether the game's
 /// ray-tracing structures are built, whether DLSS started and whether
 /// AMD's FidelityFX libraries loaded.
 fn context(known: bool) -> Context {
     let card = ravana_d3d::probe::preferred_card().ok();
-    let output = ravana_d3d::probe::main_output();
-    let refresh = output
-        .as_ref()
-        .and_then(|output| ravana_sys::display::target(&output.device_name, ""))
-        .and_then(|target| target.hertz());
+    let (display, refresh) = ravana_platform::window::shown_display().map_or_else(
+        || {
+            let output = ravana_d3d::probe::main_output();
+            let refresh = output
+                .as_ref()
+                .and_then(|output| ravana_sys::display::target(&output.device_name, ""))
+                .and_then(|target| target.hertz());
+            (output.map(|output| (output.width, output.height)), refresh)
+        },
+        |(size, refresh)| (Some(size), refresh),
+    );
     Context {
-        display: output.map(|output| (output.width, output.height)),
+        display,
         refresh,
         series: card
             .as_ref()
