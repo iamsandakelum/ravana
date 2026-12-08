@@ -1109,12 +1109,12 @@ struct Work<'a> {
 impl Work<'_> {
     /// Translates every shader of the game on `progress` and, beside that,
     /// builds the books as [`Work::build_books`] does, keeping its `lines` up
-    /// to date; what it did. T9 F5: the translation runs at idle priority
-    /// while the books are written, named and built, the processes naming
-    /// and building translating what their records need first themselves,
-    /// and ends before the warm does, so play finds every shader translated
-    /// as before. A warm that records the book by starting the game
-    /// translates everything first, for the game to find.
+    /// to date; what it did. T9 F5: the translation runs level with the
+    /// builders while the books are written, named and built, the processes
+    /// naming and building translating what their records need first
+    /// themselves, and ends before the warm does, so play finds every shader
+    /// translated as before. A warm that records the book by starting the
+    /// game translates everything first, for the game to find.
     ///
     /// # Errors
     ///
