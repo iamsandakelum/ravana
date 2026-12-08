@@ -366,6 +366,93 @@ pub fn in_chunks(count: usize, chunk: usize, work: impl Fn(Range<usize>) + Send 
     run(jobs);
 }
 
+/// Ranges of numbers shared out between a thread and the helpers free to
+/// help it, [`spread`].
+struct Spread {
+    /// The work for each range.
+    work: Box<dyn Fn(Range<usize>) + Send + Sync>,
+    /// The numbers, from 0.
+    count: usize,
+    /// The numbers to a range.
+    chunk: usize,
+    /// The first number of the next range not taken.
+    next: AtomicUsize,
+    /// The ranges done.
+    done: Mutex<usize>,
+    /// Woken as the last range is done.
+    ended: Condvar,
+}
+
+impl Spread {
+    /// Takes ranges and does them until none is left, each counted done.
+    fn take_all(&self) {
+        loop {
+            let first = self.next.fetch_add(self.chunk, Ordering::Relaxed);
+            if first >= self.count {
+                break;
+            }
+            let range = first..first.saturating_add(self.chunk).min(self.count);
+            let _ = std::panic::catch_unwind(AssertUnwindSafe(|| (self.work)(range)));
+            let mut done = self.done.lock().unwrap_or_else(PoisonError::into_inner);
+            *done += 1;
+            if *done == self.count.div_ceil(self.chunk) {
+                self.ended.notify_all();
+            }
+        }
+    }
+
+    /// Waits until every range is done.
+    fn wait(&self) {
+        let ranges = self.count.div_ceil(self.chunk);
+        let mut done = self.done.lock().unwrap_or_else(PoisonError::into_inner);
+        while *done < ranges {
+            done = self
+                .ended
+                .wait(done)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+}
+
+/// Calls `work` with the ranges of `chunk` numbers below `count`, on this
+/// thread and on the helpers free to help it, each taking the next range
+/// when free, and returns once every range is done. The helpers' share is
+/// queued where only helpers take jobs, so no thread giving jobs together
+/// is ever held by it, and this thread takes ranges whatever the helpers
+/// do: a helper that comes late finds none left. For work begun on a
+/// helper, as [`later`] begins it.
+pub fn spread(count: usize, chunk: usize, work: impl Fn(Range<usize>) + Send + Sync + 'static) {
+    let chunk = chunk.max(1);
+    let ranges = count.div_ceil(chunk);
+    if ranges == 0 {
+        return;
+    }
+    let shared = Arc::new(Spread {
+        work: Box::new(work),
+        count,
+        chunk,
+        next: AtomicUsize::new(0),
+        done: Mutex::new(0),
+        ended: Condvar::new(),
+    });
+    let helpers = helpers();
+    let others = helpers.count.min(ranges - 1);
+    if others > 0 {
+        let mut queue = helpers.queue.lock().unwrap_or_else(PoisonError::into_inner);
+        for _ in 0..others {
+            let helping = Arc::clone(&shared);
+            helpers.queued.fetch_add(1, Ordering::AcqRel);
+            queue.later.push_back(Box::new(move || helping.take_all()));
+        }
+        drop(queue);
+        for _ in 0..others {
+            helpers.woken.notify_one();
+        }
+    }
+    shared.take_all();
+    shared.wait();
+}
+
 /// The work of a job begun to be waited for later, until a helper or its
 /// waiter takes it.
 type LaterWork<T> = Box<dyn FnOnce() -> T + Send>;
@@ -523,7 +610,37 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use super::{Job, each, helpers_for, hot, in_chunks, landers_for, later, run, run_landing};
+    use super::{
+        Job, each, helpers_for, hot, in_chunks, landers_for, later, run, run_landing, spread,
+    };
+
+    /// Work spread over the helpers free to help visits every number once
+    /// and returns only once all are done, its own thread taking ranges too;
+    /// a spread from inside a job begun to be waited for later does the
+    /// same.
+    #[test]
+    fn spread_work_visits_every_number_once() {
+        for count in [0_usize, 1, 7, 300, 1025] {
+            let seen: Arc<Vec<AtomicUsize>> =
+                Arc::new((0..count).map(|_| AtomicUsize::new(0)).collect());
+            let marks = Arc::clone(&seen);
+            spread(count, 16, move |range| {
+                for index in range {
+                    marks[index].fetch_add(1, Ordering::Relaxed);
+                }
+            });
+            assert!(seen.iter().all(|mark| mark.load(Ordering::Relaxed) == 1));
+        }
+        let inside = later(|| {
+            let total = Arc::new(AtomicUsize::new(0));
+            let adding = Arc::clone(&total);
+            spread(1000, 10, move |range| {
+                adding.fetch_add(range.len(), Ordering::Relaxed);
+            });
+            total.load(Ordering::Relaxed)
+        });
+        assert_eq!(inside.wait().0, Some(1000));
+    }
 
     /// A job begun to be waited for later runs on a helper while its
     /// beginner goes on, and its waiter takes what it gave once it ends;

@@ -9,7 +9,7 @@ use std::time::Instant;
 use windows::Win32::Graphics::Direct3D12::ID3D12Fence;
 use windows::core::Interface;
 
-use super::{FenceHold, LineJob, LineWork, UNDONE, Work};
+use super::{ACROSS_TESTED, FenceHold, LineJob, LineWork, UNDONE, Work};
 use crate::host::Host;
 use crate::list::flights;
 use crate::list::handoff::{Run, Side};
@@ -97,4 +97,69 @@ fn a_submission_takes_along_what_follows_it() {
     assert_eq!(parts, [2]);
     assert!(!past_most, "a part past the most of two was taken along");
     assert_eq!((while_held, landed), (1, 7));
+}
+
+/// On the card with flights on for this thread: with joins across queues
+/// on, a submission takes along another queue's submission, counted among
+/// its other queues, and says it joins other queues; another queue's
+/// signal or wait, even one met already, is never taken; with joins across
+/// queues off, another queue's submission is not taken either.
+#[test]
+fn other_queues_join_only_their_submissions() {
+    let _turn = crate::tests::host::CARD
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    ravana_sys::probe::install();
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    flights::force(true);
+    let mut fence = std::ptr::null_mut();
+    let id = ID3D12Fence::IID;
+    let made =
+        unsafe { crate::fence::create(std::ptr::null_mut(), 1, 0, &raw const id, &raw mut fence) };
+    assert_eq!(made, crate::object::S_OK);
+    let held = unsafe { FenceHold::take(fence) };
+    ACROSS_TESTED.set(true);
+    let mut job = LineJob::new(1, Work::Run(empty_run(host, 1)));
+    let joins = job.joins_queues();
+    let signal = Work::Signal {
+        fence: held.clone(),
+        value: 3,
+    };
+    let wait = Work::Fence {
+        fence: held.clone(),
+        value: 0,
+        put: Instant::now(),
+    };
+    let refused = [
+        job.take_along(LineJob::new(2, signal)).is_err(),
+        job.take_along(LineJob::new(2, wait)).is_err(),
+    ];
+    let taken = job
+        .take_along(LineJob::new(2, Work::Run(empty_run(host, 1))))
+        .ok();
+    let others = match &job.work {
+        Work::Joined { others, .. } => others.clone(),
+        _ => Vec::new(),
+    };
+    ACROSS_TESTED.set(false);
+    let mut alone = LineJob::new(1, Work::Run(empty_run(host, 1)));
+    let off = alone
+        .take_along(LineJob::new(3, Work::Run(empty_run(host, 1))))
+        .is_err();
+    let joins_off = alone.joins_queues();
+    drop((job, alone));
+    flights::force(false);
+    drop(held);
+    unsafe { crate::fence::let_go(fence) };
+    assert!(joins);
+    assert_eq!(refused, [true, true]);
+    assert_eq!(taken, Some(true));
+    assert_eq!(others, [2]);
+    assert!(
+        off,
+        "another queue's submission was taken with joins across queues off"
+    );
+    assert!(!joins_off);
 }

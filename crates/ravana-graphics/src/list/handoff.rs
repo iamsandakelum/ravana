@@ -662,9 +662,9 @@ impl Run {
 
     /// What goes ahead of its lists on `host` before their lead-ins: each
     /// list's budget of clamps, the buffer objects its lists used under
-    /// open locks, each taken once for all of them with
-    /// `RAVANA_OPEN_USES_ONCE=1`, else once for each list, the repeats
-    /// counted either way, and the registry's and the streamed levels'
+    /// open locks, each taken once for all of them, or once for each list
+    /// with `RAVANA_OPEN_USES_ONCE=0`, the repeats counted either way, and
+    /// the registry's and the streamed levels'
     /// sends, as [`send_ahead`] gives them.
     fn ahead(&self, host: &Host) -> (Option<HostList>, Option<crate::resource::tokens::Drained>) {
         timed_ahead(Ahead::Clamps, || {
