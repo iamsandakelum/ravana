@@ -241,6 +241,7 @@ fn signals_and_waits_keep_their_places() {
         base: None,
         overlay: None,
         parameters: 0,
+        ..Present::default()
     };
     jobs::present(second.addr(), shown);
     assert!(

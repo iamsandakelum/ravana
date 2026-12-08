@@ -10,7 +10,9 @@ use super::fit::{Place, fit, whole, within};
 use super::formats::{self, Plane, swap_family, swap_format, view_format};
 use super::hold::{Hold, LONGEST};
 use super::meter::{Figures, Meter};
+use super::places::{Checked, Drawn};
 use super::plan::{CANNOT_PRESENT, Composer, Given, Overlay, Path, plan};
+use crate::queue::present::Rects;
 
 /// Spec 04 3.11.5: a picture is scaled to the largest size of its shape
 /// the screen holds, rounded, centred with integer halves; a picture with
@@ -502,4 +504,69 @@ fn costs_come_out_a_frame() {
     assert_eq!(first.parts[Part::LeadIns as usize], 250);
     assert!(first.parts[Part::Snapshots as usize] >= 2_000);
     assert_eq!(costs::take_own(), Taken::default());
+}
+
+/// The part of `place` from `left`, `top` over `width` by `height`.
+const fn part(left: u32, top: u32, width: u32, height: u32) -> Place {
+    Place {
+        left,
+        top,
+        width,
+        height,
+    }
+}
+
+/// The rectangles a plane entry gives: `source` in texels and
+/// `destination` as shares.
+fn rects(source: Option<[i32; 4]>, destination: Option<[f32; 4]>) -> Rects {
+    Rects {
+        source,
+        destination: destination.map(|shares| shares.map(f32::to_bits)),
+    }
+}
+
+/// Each plane is drawn from its source rectangle into its destination:
+/// the part of its texture a source names, as shares of the texture, into
+/// the part of the picture's place a destination names; a rectangle that
+/// is empty, reaches past its texture or the screen, is not a number or
+/// is the whole reads as the whole, which draws as before.
+#[test]
+fn planes_are_drawn_from_their_source_into_their_place() {
+    let place = part(0, 80, 2560, 1440);
+    let whole = Checked::of(Rects::default(), (2560, 1440));
+    assert!(whole.whole());
+    assert_eq!(
+        whole.drawn((2560, 1440), place),
+        Drawn {
+            from: [0.0, 0.0, 1.0, 1.0],
+            to: place
+        }
+    );
+    let given = Checked::of(
+        rects(Some([0, 0, 1280, 720]), Some([0.125, 0.0, 0.875, 1.0])),
+        (2560, 1440),
+    );
+    assert!(!given.whole());
+    assert_eq!(
+        given.drawn((2560, 1440), place),
+        Drawn {
+            from: [0.0, 0.0, 0.5, 0.5],
+            to: part(320, 80, 1920, 1440)
+        }
+    );
+    for unread in [
+        rects(Some([0, 0, 2561, 1440]), None),
+        rects(Some([100, 0, 100, 1440]), None),
+        rects(Some([-1, 0, 2560, 1440]), None),
+        rects(Some([0, 0, 2560, 1440]), None),
+        rects(None, Some([0.5, 0.0, 0.25, 1.0])),
+        rects(None, Some([0.0, 0.0, 1.5, 1.0])),
+        rects(None, Some([f32::NAN, 0.0, 1.0, 1.0])),
+        rects(None, Some([0.0, 0.0, 1.0, 1.0])),
+    ] {
+        assert!(Checked::of(unread, (2560, 1440)).whole(), "{unread:?}");
+    }
+    let sliver = Checked::of(rects(None, Some([0.5, 0.5, 0.5001, 0.5001])), (2560, 1440));
+    let drawn = sliver.drawn((2560, 1440), place);
+    assert_eq!((drawn.to.width, drawn.to.height), (1, 1));
 }

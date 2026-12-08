@@ -28,6 +28,7 @@ use super::panel::{
 };
 use super::sheets::Output;
 use crate::output::costs::Part;
+use crate::output::shapes::{Plane, Shapes};
 
 /// The full panel's least width, in the rows' letters: about half as wide
 /// as it is tall.
@@ -398,7 +399,7 @@ const fn tracing_name(setting: RayTracing) -> &'static str {
 
 /// Adds how the picture is made: the output, the upscaler that runs and
 /// the size it draws the scene at, frame generation and ray tracing.
-fn picture(panel: &mut Panel, output: Option<Output>) {
+fn picture(panel: &mut Panel, output: Option<Output>, shapes: Shapes) {
     let effective = crate::effective::effective();
     let size = output.map_or_else(dash, |output| {
         value(&format!("{}X{}", output.width, output.height), VALUE, "")
@@ -418,6 +419,30 @@ fn picture(panel: &mut Panel, output: Option<Output>) {
         "RAY TRACING",
         value(tracing_name(effective.ray_tracing.runs), VALUE, ""),
     );
+    let view = shapes
+        .view
+        .map_or_else(dash, |view| value(&format!("{view:.2}"), VALUE, ""));
+    panel.row("VIEW SHAPE", view);
+    let stage = shapes.stage.map_or_else(dash, |(width, height)| {
+        value(&format!("{width}X{height}"), VALUE, "")
+    });
+    panel.row("HUD STAGE", stage);
+    panel.row("SCENE PLACE", place(shapes.scene));
+    panel.row("UI PLACE", place(shapes.interface));
+}
+
+/// Where a plane goes over the picture: whole, or its width and height as
+/// shares of the picture's; a dash before a present gave it.
+fn place(plane: Option<Plane>) -> Vec<Span> {
+    match plane {
+        None => dash(),
+        Some(Plane::Whole) => value("WHOLE", VALUE, ""),
+        Some(Plane::Placed(width, height)) => value(
+            &format!("{}%X{}%", (width + 5) / 10, (height + 5) / 10),
+            VALUE,
+            "",
+        ),
+    }
 }
 
 /// The milliseconds a frame the card was busy: its 3D engine's share of
@@ -606,6 +631,8 @@ pub(super) struct Sources<'a> {
     pub second: Option<&'a Second>,
     /// The list threads' last second.
     pub lists: Option<Lists>,
+    /// The shapes the picture is made in.
+    pub shapes: Shapes,
 }
 
 /// The full panel of `sources`.
@@ -619,7 +646,7 @@ pub(super) fn full(sources: Sources<'_>) -> Panel {
     console(&mut panel, sources.machine);
     panel.rank(RANKS[3]);
     panel.heading("PICTURE");
-    picture(&mut panel, sources.output);
+    picture(&mut panel, sources.output, sources.shapes);
     panel.rank(RANKS[0]);
     panel.heading("GPU");
     card(&mut panel, sources.figures, summary, sources.second);
@@ -656,6 +683,7 @@ mod tests {
         CRIMSON, Colour, DIM, EMBER, GOLD, LABEL, Line, Panel, SAND, SAPPHIRE, STRIP, Span, VALUE,
     };
     use crate::output::overlay::sheets::Output;
+    use crate::output::shapes::Shapes;
     use crate::video::VideoMemory;
 
     /// The text of `spans`, joined.
@@ -826,6 +854,7 @@ mod tests {
             }),
             second: None,
             lists: None,
+            shapes: Shapes::default(),
         })
     }
 
@@ -859,6 +888,10 @@ mod tests {
                 "RESOLUTION DRAWN",
                 "FRAME GENERATION",
                 "RAY TRACING",
+                "VIEW SHAPE",
+                "HUD STAGE",
+                "SCENE PLACE",
+                "UI PLACE",
                 "GPU BUSY",
                 "GPU LOAD",
                 "WAITS FOR GPU",
@@ -955,6 +988,7 @@ mod tests {
                 output: None,
                 second: None,
                 lists: None,
+                shapes: Shapes::default(),
             });
             joined(right_of(&panel, "SHADERS"))
         };
@@ -1007,6 +1041,7 @@ mod tests {
             output: None,
             second: Some(&second),
             lists: None,
+            shapes: Shapes::default(),
         });
         assert_eq!(joined(right_of(&panel, "WAITS FOR GPU")), "6.5 MS");
         assert_eq!(joined(right_of(&panel, "DRAWS A FRAME")), "3,412");
@@ -1179,5 +1214,29 @@ mod tests {
         assert_eq!(memory_line(&machine), "32 GB · 1 STICK");
         machine.modules = None;
         assert_eq!(memory_line(&machine), "31.7 GB");
+    }
+
+    /// The picture's shapes come in its group: the view's width over its
+    /// height to two places, the stage the HUD is laid out on, and each
+    /// plane's place, whole or its width and height as shares of the
+    /// picture's; dashes before the game gave them.
+    #[test]
+    fn shows_the_shapes_of_the_picture() {
+        let output = Output {
+            width: 3440,
+            height: 1440,
+            format: 28,
+        };
+        let shaped = crate::output::overlay::scenes::full(output);
+        assert_eq!(joined(right_of(&shaped, "VIEW SHAPE")), "2.39");
+        assert_eq!(joined(right_of(&shaped, "HUD STAGE")), "5160X2160");
+        assert_eq!(joined(right_of(&shaped, "SCENE PLACE")), "WHOLE");
+        assert_eq!(joined(right_of(&shaped, "UI PLACE")), "75%X100%");
+        let plain = panel();
+        assert_eq!(joined(right_of(&plain, "VIEW SHAPE")), "-");
+        assert_eq!(joined(right_of(&plain, "HUD STAGE")), "-");
+        assert_eq!(joined(right_of(&plain, "SCENE PLACE")), "-");
+        assert_eq!(joined(right_of(&plain, "UI PLACE")), "-");
+        assert_eq!(Shapes::default().view, None);
     }
 }

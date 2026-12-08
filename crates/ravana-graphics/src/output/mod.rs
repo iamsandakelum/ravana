@@ -1,7 +1,8 @@
 //! The picture on the display (spec 03 3.16, spec 04 3.11, PLAN step
 //! D10): where a picture goes on the screen, the formats it is shown in,
 //! the displays, how frames are paced to them and the route they take,
-//! what each present does,
+//! what each present does, where each of its planes goes, the shapes
+//! the game makes its picture in,
 //! the presenter and its swap chain, the first-start hold, the composer
 //! drawing planes, Ravana's
 //! logo on the start screen, Ravana's panels over the picture, the watch
@@ -25,10 +26,12 @@ pub mod keepalive;
 mod logo;
 pub mod meter;
 pub mod overlay;
+pub mod places;
 pub mod plan;
 pub mod present;
 pub mod route;
 pub mod scene;
+pub mod shapes;
 pub mod tally;
 pub mod vrr;
 

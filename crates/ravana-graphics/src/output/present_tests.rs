@@ -23,6 +23,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{Interface, w};
 
 use super::draw::Shown;
+use super::places::Checked;
 use super::present::{self, InterfacePlane, Picture};
 use crate::host::Host;
 use crate::list::handoff::{Run, Side};
@@ -116,6 +117,7 @@ fn picture(host: &Host, size: (u32, u32), format: u32) -> Picture {
         view: Some(format),
         overlay: None,
         frame: None,
+        places: [Checked::default(); 2],
     }
 }
 
@@ -257,6 +259,7 @@ fn shows_presents_through_copies() {
         base: Some(base),
         overlay: None,
         parameters: 0,
+        ..Present::default()
     };
     assert!(!present::show_present(&alone));
     assert!(unsafe { copy_of(base, Ask::Make) }.is_some());
@@ -283,6 +286,7 @@ fn shows_no_present_without_pc_copies() {
         base: None,
         overlay: None,
         parameters: 0,
+        ..Present::default()
     };
     assert!(!present::show_present(&given));
     assert!(!present::show_present(&Present { frame: 2, ..given }));
@@ -353,6 +357,7 @@ fn shows_the_start_screen_through_the_hook(host: &Host) {
         base: Some(screen),
         overlay: None,
         parameters: 0,
+        ..Present::default()
     };
     let looking = Instant::now();
     while present::logo_found() != Some(true) && looking.elapsed() < Duration::from_secs(10) {

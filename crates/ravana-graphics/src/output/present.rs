@@ -55,6 +55,7 @@ use super::hold::{self, Hold};
 use super::logo::Splash;
 use super::meter;
 use super::overlay::{self, Output, Recorded, Shown as Panels};
+use super::places::{self, Checked};
 use super::plan::{self, Given, Overlay, Path, Plan, plan};
 use super::route::{Route, Showing};
 use super::scene::{SCENE_REST, Scene};
@@ -119,6 +120,9 @@ pub struct Picture {
     pub overlay: Option<InterfacePlane>,
     /// The title's frame it shows, when known.
     pub frame: Option<u64>,
+    /// The base's and the interface plane's rectangles as the title's
+    /// entries give them, checked: the whole of each where none is given.
+    pub places: [Checked; 2],
 }
 
 /// The interface plane a present is given over its base: its PC texture
@@ -520,6 +524,7 @@ impl Presenter {
                     [(&picture.shown, format), interface],
                     target,
                     (composer, slot),
+                    picture.places,
                 );
             }
             (Path::Scaled, Some(format), _, Some(composer)) => draw::record_scaled(
@@ -1036,7 +1041,7 @@ fn show_keeping(picture: &Picture, kept: Vec<Arc<PcTexture>>) -> bool {
         return false;
     };
     let mut given = Given {
-        picture: picture.shown.size,
+        picture: shown_part(picture),
         format: picture.format,
         base_view: picture.view,
         overlay,
@@ -1080,6 +1085,16 @@ fn show_keeping(picture: &Picture, kept: Vec<Arc<PcTexture>>) -> bool {
         ..planned
     };
     made.show(host, &fresh, picture, kept)
+}
+
+/// The size of the part of `picture`'s base shown: the part its source
+/// rectangle names where it comes with an interface plane, as such planes
+/// are drawn each from its part, and else its whole texture.
+fn shown_part(picture: &Picture) -> (u32, u32) {
+    match (&picture.overlay, picture.places[0].source) {
+        (Some(_), Some([left, top, right, bottom])) => (right - left, bottom - top),
+        _ => picture.shown.size,
+    }
 }
 
 /// The PC copy of the title's texture at `address`, as a present shows
@@ -1176,12 +1191,24 @@ pub fn show_present(present: &Present) -> bool {
             shown: shown.clone(),
             view: *view,
         });
+    let interface_size = overlay.as_ref().map(|plane| plane.shown.size);
+    places::tell(
+        (present.base_rects, shown.size),
+        interface_size.map(|size| (present.overlay_rects, size)),
+    );
+    let places = [
+        Checked::of(present.base_rects, shown.size),
+        interface_size.map_or_else(Checked::default, |size| {
+            Checked::of(present.overlay_rects, size)
+        }),
+    ];
     let picture = Picture {
         shown,
         format,
         view,
         overlay,
         frame: Some(present.frame),
+        places,
     };
     let mut kept = vec![base];
     kept.extend(interface.map(|(copy, ..)| copy));

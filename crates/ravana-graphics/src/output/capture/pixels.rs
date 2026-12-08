@@ -422,7 +422,7 @@ pub(super) fn raw_values(frame: &Frame) -> Option<String> {
 }
 
 /// A PNG file of `width` by `height` pixels of 8-bit red, green and blue.
-pub(super) fn png(width: u32, height: u32, rgb: &[u8]) -> Vec<u8> {
+pub(crate) fn png(width: u32, height: u32, rgb: &[u8]) -> Vec<u8> {
     let row = usize::try_from(width).unwrap_or(0) * 3;
     let mut raw = Vec::with_capacity((row + 1) * usize::try_from(height).unwrap_or(0));
     for line in rgb.chunks_exact(row.max(1)) {

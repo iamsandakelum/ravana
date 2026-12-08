@@ -28,8 +28,10 @@ use super::capture::Copy;
 use super::composer::Composer;
 use super::draw::{self, Shown, Target};
 use super::fit::{Place, within};
+use super::places::Checked;
 use super::plan::{self, Given, Overlay, Path, plan};
 use crate::host::Host;
+use crate::queue::present::Rects;
 
 /// One drawing test at a time on a card.
 pub(super) static CARD: Mutex<()> = Mutex::new(());
@@ -467,7 +469,14 @@ fn composes_and_scales_pictures() {
         };
         let (_allocator, list) = open_list(&host);
         let planes = [(&shown, 28), (&interface, 28)];
-        draw::record_composed(&list, &together, planes, into, (&mut composer, 0));
+        draw::record_composed(
+            &list,
+            &together,
+            planes,
+            into,
+            (&mut composer, 0),
+            [Checked::default(); 2],
+        );
         draw::finish(&list, into);
         run(&host, &list);
         for (row, line) in (0_u32..).zip(&pixels(&host, &both)) {
@@ -503,6 +512,12 @@ fn mark(value: u32) -> u8 {
 /// opaque.
 fn scenery(column: u32, row: u32) -> [u8; 4] {
     [0x20, mark(column * 5 + 3), mark(row * 11 + 5), 255]
+}
+
+/// The pixel of a scene twice as wide in the placed test: marked by its
+/// column and row, opaque.
+fn broad(column: u32, row: u32) -> [u8; 4] {
+    [0x30, mark(column * 3 + 2), mark(row * 11 + 5), 255]
 }
 
 /// The interface's pixel in the own-shape test: opaque and marked by its
@@ -560,7 +575,14 @@ fn composed_on(
     };
     let (_allocator, list) = open_list(host);
     let planes = [(&base, 28), (&over, 28)];
-    draw::record_composed(&list, &together, planes, into, (composer, 0));
+    draw::record_composed(
+        &list,
+        &together,
+        planes,
+        into,
+        (composer, 0),
+        [Checked::default(); 2],
+    );
     draw::finish(&list, into);
     run(host, &list);
     let place = together.place;
@@ -630,6 +652,76 @@ fn draws_the_interface_at_its_own_shape() {
                         interface.0
                     );
                 }
+            }
+        }
+    }
+}
+
+/// On WARP and the card, planes the title gives a source rectangle and a
+/// destination are each drawn from their part into their place, pixel for
+/// pixel: the middle half of a scene twice the screen's width over the
+/// whole picture, and an interface of half the screen's width into the
+/// middle half of it, its opaque squares over the scene and the scene
+/// through the rest, the scene alone at its sides.
+#[test]
+fn draws_each_plane_from_its_part_into_its_place() {
+    let _turn = CARD.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut adapters = vec![warp()];
+    if let Some(card) = crate::adapter::chosen() {
+        adapters.push(card.adapter);
+    }
+    let screen = (32, 18);
+    let rects = |source: Option<[i32; 4]>, destination: Option<[f32; 4]>| Rects {
+        source,
+        destination: destination.map(|shares| shares.map(f32::to_bits)),
+    };
+    let checked = [
+        Checked::of(rects(Some([16, 0, 48, 18]), None), (64, 18)),
+        Checked::of(rects(None, Some([0.25, 0.0, 0.75, 1.0])), (16, 18)),
+    ];
+    for adapter in adapters {
+        let host = Host::on(Some(&adapter)).unwrap();
+        let mut composer = Composer::new(host.device(), 28).unwrap();
+        let together = plan(&Given {
+            picture: screen,
+            format: 28,
+            base_view: Some(28),
+            overlay: Overlay::Drawable(28),
+            composer: plan::Composer::Ready,
+            chain: Some((screen.0, screen.1, 28)),
+            client: Some(screen),
+        })
+        .unwrap();
+        let base = Shown {
+            resource: filled(&host, (64, 18), broad),
+            state: D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+            size: (64, 18),
+        };
+        let over = Shown {
+            resource: filled(&host, (16, 18), cell),
+            state: D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+            size: (16, 18),
+        };
+        let (target, heap) = render_target(&host, screen);
+        let into = Target {
+            resource: &target,
+            view: unsafe { heap.GetCPUDescriptorHandleForHeapStart() },
+        };
+        let (_allocator, list) = open_list(&host);
+        let planes = [(&base, 28), (&over, 28)];
+        draw::record_composed(&list, &together, planes, into, (&mut composer, 0), checked);
+        draw::finish(&list, into);
+        run(&host, &list);
+        for (row, line) in (0_u32..).zip(&pixels(&host, &target)) {
+            for (column, &pixel) in (0_u32..).zip(line) {
+                let below = broad(column + 16, row);
+                let wanted = if (8..24).contains(&column) {
+                    let laid = cell(column - 8, row);
+                    if laid[3] == 255 { laid } else { below }
+                } else {
+                    below
+                };
+                assert_eq!(pixel, wanted, "at {column}, {row}");
             }
         }
     }

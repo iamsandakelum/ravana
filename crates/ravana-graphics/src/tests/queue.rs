@@ -13,7 +13,7 @@ use windows::core::{GUID, Interface};
 use super::{ask, method};
 use crate::device;
 use crate::object::{E_INVALIDARG, E_NOINTERFACE, S_OK};
-use crate::queue::present::{self, PLANE_BYTES};
+use crate::queue::present::{self, PLANE_BYTES, Rects};
 use crate::queue::{
     self, ConsoleDescription, Description, Present, TIMESTAMP_FREQUENCY, has_newer_layout,
     in_layout, presents, registry, slot,
@@ -271,6 +271,18 @@ fn plane_entry(count: u32, resources: *const usize) -> [u8; PLANE_BYTES] {
     entry
 }
 
+/// `entry` with the pointers to its source rectangles and its destination
+/// set to `source` and `destination`.
+fn with_rects(
+    mut entry: [u8; PLANE_BYTES],
+    source: *const [i32; 4],
+    destination: *const [f32; 4],
+) -> [u8; PLANE_BYTES] {
+    entry[24..32].copy_from_slice(&(source.expose_provenance() as u64).to_le_bytes());
+    entry[32..40].copy_from_slice(&(destination.expose_provenance() as u64).to_le_bytes());
+    entry
+}
+
 /// A 2D texture of `width` by 48 texels at `address`, made through the
 /// resource-at-address creator.
 fn texture_at(address: u64, width: u64) -> usize {
@@ -324,6 +336,7 @@ fn presents_give_the_output_their_planes() {
             base: Some(base),
             overlay: Some(overlay),
             parameters: 0x1234,
+            ..Present::default()
         }
     );
     assert_eq!(present::read(9, 1, at, 0).overlay, None);
@@ -361,4 +374,47 @@ fn presenting_frames() {
     assert!(presenting_at(2, 500, 520));
     assert!(presenting_at(90, 500, 600));
     assert!(!presenting_at(90, 500, 601));
+}
+
+/// Each plane's source rectangle and destination come with the present:
+/// the first source rectangle the entry points at and its destination,
+/// four floats' bits; a null pointer, or one that cannot be read, gives
+/// none, and a plane that is not given reads none.
+#[test]
+fn presents_give_each_planes_rectangles() {
+    ravana_sys::probe::install();
+    ravana_sys::safe::install();
+    let base = texture_at(0x7700_0020_0000, 64);
+    let overlay = texture_at(0x7700_0030_0000, 32);
+    let firsts = [base, overlay];
+    let scene_part = [[8_i32, 4, 56, 40], [0, 0, 1, 1]];
+    let scene_place = [0.0_f32, 0.0, 1.0, 1.0];
+    let interface_place = [0.125_f32, 0.0, 0.875, 1.0];
+    let mut entries = [0_u8; 2 * PLANE_BYTES];
+    entries[..PLANE_BYTES].copy_from_slice(&with_rects(
+        plane_entry(1, &raw const firsts[0]),
+        &raw const scene_part[0],
+        &raw const scene_place,
+    ));
+    entries[PLANE_BYTES..].copy_from_slice(&with_rects(
+        plane_entry(1, &raw const firsts[1]),
+        std::ptr::null(),
+        &raw const interface_place,
+    ));
+    let at = entries.as_ptr().expose_provenance();
+    let given = present::read(3, 2, at, 0);
+    assert_eq!(given.base_rects.source, Some([8, 4, 56, 40]));
+    assert_eq!(
+        given.base_rects.destination,
+        Some(scene_place.map(f32::to_bits))
+    );
+    assert_eq!(given.overlay_rects.source, None);
+    assert_eq!(
+        given.overlay_rects.destination,
+        Some(interface_place.map(f32::to_bits))
+    );
+    let alone = present::read(3, 1, at, 0);
+    assert_eq!(alone.overlay_rects, Rects::default());
+    entries[24..32].copy_from_slice(&0x10_u64.to_le_bytes());
+    assert_eq!(present::read(3, 1, at, 0).base_rects.source, None);
 }

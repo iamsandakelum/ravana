@@ -1590,6 +1590,7 @@ unsafe fn run(
         );
     }
     timed.part(Part::Bound);
+    super::canvas::tell(pc, state, recorded, made.composite);
     let recorded_call = record(pc, state, recorded.topology, &made);
     timed.part(Part::Recorded);
     snap(host, pc, &watched, "after");

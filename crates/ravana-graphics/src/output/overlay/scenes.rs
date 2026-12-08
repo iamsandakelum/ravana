@@ -17,6 +17,7 @@ use super::sheets::Output;
 use super::status::{self, History, Sources};
 use super::told::{Asked, Holds, Pacing, Queues, Rays, Scratch, Sends, Staged, Told};
 use crate::output::costs::{PARTS, Part};
+use crate::output::shapes::{Plane, Shapes};
 use crate::video::VideoMemory;
 
 /// Eighteen frames a second.
@@ -201,7 +202,20 @@ pub(super) fn full(output: Output) -> Panel {
         output: Some(output),
         second: Some(&second),
         lists: Some(lists()),
+        shapes: shapes(),
     })
+}
+
+/// A 21:9 picture: the view 2.39 wide for its height, the HUD laid out on
+/// a stage of 5160 by 2160, the scene whole and the interface in three
+/// quarters of the width.
+pub(super) const fn shapes() -> Shapes {
+    Shapes {
+        view: Some(2.39),
+        stage: Some((5160, 2160)),
+        scene: Some(Plane::Whole),
+        interface: Some(Plane::Placed(750, 1000)),
+    }
 }
 
 /// The extended figures under the counter alone.
