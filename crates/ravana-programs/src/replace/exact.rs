@@ -69,8 +69,8 @@ const TILE_WORDS: u32 = 90;
 
 /// Runs the radix sort of the scattering's ray tiles, a1bf269d5b19f025,
 /// and its translation over one list of [`tile_words`] in the views of
-/// table 1 at byte `table_1`, with another list in a view at the null slot
-/// where `null`, and holds them to one another exactly. The counts are
+/// table 1 at byte `table_1`, where `null` another list in its place and in
+/// the null slot's view, and holds them to one another exactly. The counts are
 /// read raw, the lists as typed views of four floats both written, and the
 /// stride from row 151 of a constant view in table 0.
 fn sorts_as_translated(table_1: u32, null: bool) {
@@ -82,10 +82,11 @@ fn sorts_as_translated(table_1: u32, null: bool) {
     let unsorted = tile_words(0);
     let other = tile_words(41);
     let sorted_side = vec![0_u32; 4 * 256];
+    let listed = if null { &other } else { &unsorted };
     let mut views = vec![
         raw(slot(table_1, 0), &counts, true),
         typed(slot(table_1, 0x20), &sorted_side),
-        typed(slot(table_1, 0x40), &unsorted),
+        typed(slot(table_1, 0x40), listed),
         HeapView {
             slot: slot(TABLE_0, 0xCA0),
             writable: false,
@@ -113,9 +114,10 @@ fn ray_tiles_sort_as_translated() {
 }
 
 /// The same with table 1 two slots below the title slots the card's heap
-/// keeps, so its unsorted list's view is the first past them: the
-/// translation reads the null slot there, which holds another list, and
-/// the replacement reads it too.
+/// keeps, so its unsorted list's view is the first past them, where the
+/// card keeps a view of nothing: the translation reads that slot, which
+/// holds another list here, as the null slot does, and the replacement
+/// reads it too.
 #[test]
 fn ray_tiles_sort_past_the_title_slots_as_translated() {
     sorts_as_translated((TITLE_SLOTS - 2) << 5, true);

@@ -34,6 +34,7 @@ use super::{
     at, block_made, bounded_transform, given_back, keeping, overlapping, record_copy, record_given,
     record_jobs, shape_of,
 };
+use crate::host::HostQueue;
 use crate::list::host::HostList;
 use crate::memory::factory::{Kind, make};
 
@@ -319,6 +320,77 @@ fn copied_now(
 ) {
     record_copy(host, list, (to, from), compact);
     submitted(list);
+}
+
+/// Runs `list`, closed, alone as a run of the game's queue at `title` the
+/// line routed to the host queue `which`.
+fn run_routed(host: &crate::host::Host, title: usize, which: HostQueue, mut list: HostList) {
+    assert!(list.close().is_ok());
+    let run = crate::list::handoff::Run {
+        sides: vec![crate::list::handoff::Side {
+            host: list,
+            uploads: Vec::new(),
+        }],
+        order: vec![0],
+    };
+    crate::list::beside::routed(title, which, || run.run(host));
+}
+
+/// On the card with its second queue: a bottom level built in a run the
+/// line routed to the second queue, as a compute queue's runs are, goes to
+/// the main queue with its structure work, and a refit of it in a run of
+/// the main queue after it reads it built: the card gives it a size within
+/// its range, is not removed, and the debug layer says nothing.
+#[test]
+fn a_compute_runs_build_comes_before_its_refit_on_the_card() {
+    let _turn = crate::tests::host::CARD
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let Some(host) = crate::host::host().filter(|host| host.has_second()) else {
+        return;
+    };
+    if crate::rays::dxr_1_1().is_none() {
+        return;
+    }
+    let vertices = [0.0_f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+    let indices = [0_u16, 1, 2, 0];
+    let triangles = triangle(&vertices, &indices);
+    let bottom = 0x7E40_0000_0000_u64;
+    crate::list::send::wait_sent();
+    let mut build = HostList::fresh(host).unwrap();
+    let made = job(bottom, ALLOW_UPDATE, 0, Inputs::Bottom(vec![triangles]));
+    record_jobs(host, &mut build, &[made], false);
+    assert!(build.structure_work().0 > 0);
+    let (main, second) = (
+        host.last_on(HostQueue::Main),
+        host.last_on(HostQueue::Second),
+    );
+    run_routed(host, 0x5EC2_0000, HostQueue::Second, build);
+    crate::list::send::wait_sent();
+    assert_eq!(
+        host.last_on(HostQueue::Second),
+        second,
+        "the build went to the second queue"
+    );
+    assert!(host.last_on(HostQueue::Main) > main);
+    let mut refit = HostList::fresh(host).unwrap();
+    let update = job(
+        bottom,
+        ALLOW_UPDATE | UPDATE,
+        bottom,
+        Inputs::Bottom(vec![triangles]),
+    );
+    record_jobs(host, &mut refit, &[update], false);
+    run_routed(host, 0x5EC2_0100, HostQueue::Main, refit);
+    crate::list::send::wait_sent();
+    let sizes = sizes_on_the_card(host, HostList::fresh(host).unwrap(), &[bottom]);
+    let length = {
+        let book = BOOK.lock().unwrap_or_else(PoisonError::into_inner);
+        book.get(&bottom).unwrap().range.len()
+    };
+    assert!(sizes[0] > 0 && sizes[0] <= length, "{sizes:?} {length}");
+    assert_eq!(host.removed(), None);
+    assert_eq!(crate::removal::layer_messages(host.device()), None);
 }
 
 /// The sizes the card gives the structures at title addresses `built`,

@@ -127,8 +127,9 @@ pub struct Sizing {
     /// Whether the title's heap was cut to fit.
     pub cut: bool,
     /// The first scratch slot: on a capped card always the one past the
-    /// title slots translated programs are told of, so no title slot below
-    /// it is ever scratch, elsewhere the one past the mirrored slots.
+    /// view of nothing that ends the title slots translated programs are
+    /// told of, so no title slot below it is ever scratch, elsewhere the
+    /// one past the mirrored slots.
     pub ring: u32,
 }
 
@@ -148,8 +149,9 @@ impl Sizing {
 /// The layout of a PC view heap for a title heap of `count` slots, with
 /// the null slot at `null` (none without a card), twins or not, and
 /// `asked` scratch slots if `RAVANA_DYNAMIC_SLOTS` gives some: a capped
-/// card keeps 262,144 scratch slots unless asked, between 262,144 and half
-/// its views, just below its null slot, and mirrors what is left of the
+/// card keeps 262,144 slots unless asked, between 262,144 and half its
+/// views, just below its null slot, the first a view of nothing that ends
+/// the title slots and the rest scratch, and mirrors what is left of the
 /// title's below them, the slots between a smaller title heap and them
 /// null; an uncapped one keeps what the title leaves up to 2^20, at least
 /// 262,144, right past the mirrored slots; twins make the heap 2^22 slots.
@@ -165,26 +167,27 @@ pub fn view_sizing(count: u32, null: Option<u32>, twins: bool, asked: Option<u32
         };
     };
     let capped = null < UNCAPPED;
-    let scratch = if capped {
+    let kept = if capped {
         ravana_programs::emit::binding::capped_scratch(null, asked)
     } else {
         null.saturating_sub(count)
             .min(asked.unwrap_or(UNCAPPED_SCRATCH))
             .max(LEAST_SCRATCH)
     };
-    let fits = count.saturating_add(scratch) <= null;
+    let fits = count.saturating_add(kept) <= null;
     let mirrored = if fits {
         count
     } else {
-        null.saturating_sub(scratch)
+        null.saturating_sub(kept)
     };
+    let ending = u32::from(capped && kept > 0);
     Sizing {
         slots: if twins { 2 * TWIN_BASE } else { null + 1 },
-        scratch,
+        scratch: kept - ending,
         mirrored,
         cut: !fits,
         ring: if capped {
-            null.saturating_sub(scratch)
+            null.saturating_sub(kept) + ending
         } else {
             mirrored
         },

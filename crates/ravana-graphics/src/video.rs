@@ -5,6 +5,14 @@
 //! since the last look is logged with both groups in full. Windows sets an
 //! event of Ravana's whenever the budget changes, so the room's sweep reads
 //! the new figures at once rather than at its next second.
+//!
+//! Windows keeps a backing store in the PC's memory for every allocation
+//! in the card's own memory, to page it off the card: committed memory of
+//! the process's own, as large as the allocation, write-combined, made
+//! with it and never touched while it lies on the card. So the card's
+//! memory in use is also in the process's private commit, and takes no
+//! RAM there; the commit less the card's is the PC memory the process
+//! holds, its own and what Windows paged off the card ([`pc_in_use`]).
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -62,6 +70,21 @@ pub fn budget_changed(adapter: &IDXGIAdapter3) -> bool {
 /// Budget changes Windows told since the start.
 pub fn budget_changes() -> u64 {
     CHANGED.load(Ordering::Relaxed)
+}
+
+/// The card's own memory in use at the last look, in bytes, 0 before the
+/// first: the part of the process's private commit that is the backing
+/// stores of its allocations on the card.
+pub fn card_charge() -> u64 {
+    LAST_USED.load(Ordering::Relaxed)
+}
+
+/// The PC memory in use of a process whose private commit is `private`,
+/// `card` bytes of it the backing stores of its allocations on the card:
+/// the commit less the card's, what it holds of the PC's memory and page
+/// file.
+pub const fn pc_in_use(private: u64, card: u64) -> u64 {
+    private.saturating_sub(card)
 }
 
 /// The card's memory, in bytes.
