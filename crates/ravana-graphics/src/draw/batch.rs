@@ -12,8 +12,8 @@
 //! dispatch whose program takes the word of a folded dispatch is a job of
 //! its own kind, folded past the widest the card runs and written with its
 //! word first. Each place ends in a count, 1 when its record runs anything
-//! and 0 when it runs nothing, which an execution reads with
-//! `RAVANA_CLAMP_EMPTY=1`, so the card skips an empty one rather than
+//! and 0 when it runs nothing, which an execution reads unless
+//! `RAVANA_CLAMP_EMPTY=0`, so the card skips an empty one rather than
 //! running it empty: the count comes from the record written, so a record
 //! with any work always runs. `RAVANA_CLAMP_TOGETHER=0` clamps each
 //! execution alone.
@@ -86,8 +86,8 @@ pub static ON_CALLS: Flag = Flag::new("RAVANA_CLAMP_PASS_CALLS", Rule::OnlyIfOne
 
 /// Whether an execution reading its record from a pass's place reads its
 /// count there too, so one whose record runs nothing is skipped:
-/// `RAVANA_CLAMP_EMPTY`, only if 1.
-pub static EMPTY: Flag = Flag::new("RAVANA_CLAMP_EMPTY", Rule::OnlyIfOne);
+/// `RAVANA_CLAMP_EMPTY`, on unless 0.
+pub static EMPTY: Flag = Flag::new("RAVANA_CLAMP_EMPTY", Rule::OnUnlessZero);
 
 /// The pass's pipeline and root signature.
 #[derive(Debug)]
