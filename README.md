@@ -127,7 +127,7 @@ being comfortably playable:
 | **Keyboard and mouse** | Mouse movement turned into a pretend thumbstick | **The mouse will aim the camera one-to-one**; for now it turns the camera through the game's stick. In menus the mouse clicks and scrolls, and on-screen prompts show *your* keys |
 | **Settings** | Dozens to hundreds of hidden switches | One short settings file, and an in-game menu on <kbd>F4</kbd> |
 | **Your game folder** | Some write their own files into it | **Never written to**, even when `ravana.exe` sits in it; two separate safeguards block it |
-| **Going online** | Varies | **Never.** Ravana downloads something only when you ask, and only from the maker of the file |
+| **Going online** | Varies | **Never.** Ravana downloads something only when you ask: an optional extra from its maker, or the BCPack tables from Ravana's own GitHub release where `ravana.exe` carries none |
 
 > [!NOTE]
 > Ravana's column describes how Ravana is built. The story loads and plays on
@@ -139,7 +139,7 @@ being comfortably playable:
 | | Minimum | Recommended | Tested on (ASUS ROG Strix G16) |
 |---|---|---|---|
 | **Windows** | Windows 11, 64-bit (build 22000 or newer) | Windows 11 with this month's updates | Windows 11 Pro 26H2, build 26300 |
-| **Graphics card** | Direct3D 12 with shader model 6.6, mesh shaders and resource binding tier 3; 8 GB of video memory, with the Series S profile | NVIDIA GeForce RTX 40 or 50 series with 10 GB or more for the Series X profile, and a current Game Ready driver | NVIDIA GeForce RTX 5070 Laptop GPU, 8 GB, driver 621.47 |
+| **Graphics card** | Direct3D 12 with shader model 6.6, mesh shaders and resource binding tier 3; 8 GB of video memory, with the Series S profile; on an NVIDIA card, driver 621.47 or newer | NVIDIA GeForce RTX 40 or 50 series with 10 GB or more for the Series X profile, and a current Game Ready driver | NVIDIA GeForce RTX 5070 Laptop GPU, 8 GB, driver 621.47 |
 | **Processor** | 64-bit with AVX2, FMA3, BMI2, F16C and MOVBE | 8 or more fast cores, like the console's 8 | Intel Core i9-14900HX: 8 performance and 16 efficiency cores |
 | **Memory (RAM)** | 24 GB | 32 GB | 32 GB |
 | **Page file** | Room for the game's commit, about 15 GB to the start screen; a system-managed page file gives this | System-managed, on an SSD | System-managed, 67.6 GiB commit limit |
@@ -147,6 +147,11 @@ being comfortably playable:
 | **Display** | Any display the graphics card drives | A refresh rate that is a multiple of the frame rate (at 30: 60, 90, 120, 180, 240, 360 or 480 Hz), which needs nothing set; at other rates, variable refresh (G-SYNC, G-SYNC Compatible, FreeSync or Adaptive Sync) whose range reaches at least twice its lowest rate (such as 48 to 100 Hz), so each of the game's 30 frames a second can be shown twice | The laptop's own 2560x1600 display at 240 Hz: 8 refreshes a frame at 30, nothing to set |
 | **Gaming laptops** | Plugged in | Plugged in, with a MUX switch or Advanced Optimus, so the NVIDIA card drives the display directly | Advanced Optimus: frames go straight to the display |
 | **The game** | Your own dump of the supported Xbox Series build, version 1.0.2.1, with the BCPack tables in `%LOCALAPPDATA%\Ravana\data` | The same | Version 1.0.2.1, tables imported |
+
+> [!IMPORTANT]
+> On an NVIDIA card, use driver 621.47 or newer. Older drivers can fail to
+> build some of the game's shaders: 617.14 stops on one of them. `ravana
+> doctor` and the launch screen warn of an older driver.
 
 <details>
 <summary><b>Why these numbers</b></summary>
@@ -218,7 +223,7 @@ the PC above:
 │ √ power       on mains power                                                 │
 │ √ sound       Speakers (Realtek(R) Audio)                                    │
 ├──────────────────────────────────────────────────────────────────────────────┤
-│ √ card        NVIDIA GeForce RTX 5070 Laptop GPU · 7.7 GiB · driver 591.44   │
+│ √ card        NVIDIA GeForce RTX 5070 Laptop GPU · 7.7 GiB · driver 621.47   │
 │ » other card  Intel(R) UHD Graphics · 128.0 MiB · driver 32.0.101.7076       │
 │ √ shaders     model 6.8 · the translated shaders need 6.6                    │
 │ √ mesh        tier 1 · the world is drawn with mesh shaders                  │
@@ -298,35 +303,38 @@ The commands here are for Command Prompt, in the folder that holds
 
 Anything that needs attention is marked.
 
-### 3. Get the BCPack tables
+### 3. The BCPack tables
 
 The game's streamed textures are packed with Microsoft's BCPack, and Ravana
 needs its decoder tables; without them faces, bodies and much of the world
-draw black. Let Ravana download them, or press <kbd>Enter</kbd> on the launch
-screen's get BCPack row:
-
-```cmd
-ravana get bcpack
-```
-
-They land in Ravana's data folder:
+draw black. The `ravana.exe` of each beta release carries them, and the first
+start copies them into Ravana's data folder, with nothing to do or download:
 
 ```text
 %LOCALAPPDATA%\Ravana\data\bcpack-tables.bin
 ```
 
-If you have your own copy, put it there yourself, or let Ravana copy it there
-from wherever it is:
+`ravana get bcpack`, or <kbd>Enter</kbd> on the launch screen's get BCPack
+row, copies them there too. A `ravana.exe` you build yourself carries them
+only when that file is in your own data folder as you build it; without
+them, the same command downloads them from Ravana's GitHub instead:
+
+```cmd
+ravana get bcpack
+```
+
+If you have your own copy, `ravana get bcpack <file>` checks it and copies it
+there:
 
 ```cmd
 ravana get bcpack D:\Files\bcpack-tables.bin
 ```
 
 Ravana uses the file only when its size and SHA-256 match the ones it knows.
-A start without the tables is refused and says what to do; a start never
-downloads anything. [Optional extras](#optional-extras) says what the file
-is. The launch screen's get BCPack row and `doctor` show whether the tables
-are in place.
+A start from a `ravana.exe` without the tables, while they are not in place,
+is refused and says what to do; a start never downloads anything. [Optional
+extras](#optional-extras) says what the file is. The launch screen's get
+BCPack row and `doctor` show whether the tables are in place.
 
 ### 4. Run the game
 
@@ -356,8 +364,8 @@ with when a change takes effect on the line below. A change there goes to
 the game back all its own values. Under the
 settings, the row get BCPack comes first and says whether the BCPack tables
 are imported and checked; the screen opens on it while they are not, and
-Enter on it checks `%LOCALAPPDATA%\Ravana\data` for them again and says
-whether they are ready or where to put them. The rows get
+Enter on it gets them as `ravana get bcpack` does, from inside `ravana.exe`
+or else downloaded, and says whether they are ready or what to do. The rows get
 DLSS, get FSR and get D3D12 then say whether each
 [optional extra](#optional-extras) is here, and which release; get D3D12
 reads not needed where Windows' own Direct3D 12 is as new as the Agility
@@ -428,7 +436,7 @@ shows how far it is:
 ╭──────────────────────────────────────────────────────────────────────────────╮
 │ RAVANA 0.2.0-beta1 · warming pipelines               1.0.2.1 · Xbox Series X │
 ├──────────────────────────────────────────────────────────────────────────────┤
-│ graphics  NVIDIA GeForce RTX 5070 Laptop GPU · driver 591.44                 │
+│ graphics  NVIDIA GeForce RTX 5070 Laptop GPU · driver 621.47                 │
 ├──────────────────────────────────────────────────────────────────────────────┤
 │ √ shaders     ━━━━━━━━━━━━━━━━━━━━━━ 26,503 translated in 1:05               │
 │ √ book        ━━━━━━━━━━━━━━━━━━━━━━ 46.1 MiB read in 0.4 s                  │
@@ -459,7 +467,7 @@ stopped. Then the game starts, and the window becomes its panel:
 ╭──────────────────────────────────────────────────────────────────────────────╮
 │ RAVANA 0.2.0-beta1 · start screen                    1.0.2.1 · Xbox Series X │
 ├──────────────────────────────────────────────────────────────────────────────┤
-│ graphics  NVIDIA GeForce RTX 5070 Laptop GPU · driver 591.44                 │
+│ graphics  NVIDIA GeForce RTX 5070 Laptop GPU · driver 621.47                 │
 │ display   2560x1600 @ 240 Hz · ASUS ROG Strix G16 display · 1440p output     │
 │ log       %LOCALAPPDATA%\Ravana\logs\game-1796057086.log                     │
 ├──────────────────────────────────────────────────────────────────────────────┤
@@ -526,7 +534,7 @@ move on.
 | `ravana paths` | Shows where Ravana reads the game, where it keeps its own files, and which settings file it read |
 | `ravana controls [--defaults]` | Prints the settings of `[controls]`, then every key of every situation and what it presses on the controller, with your changes from `[controls]` marked (`--defaults` leaves them out) |
 | `ravana get dlss` · `fsr` · `d3d12` · `aftermath` | Downloads an [optional extra](#optional-extras) from its maker |
-| `ravana get bcpack` | Downloads the [BCPack decoder tables](#optional-extras) the game's streamed textures need from Ravana's GitHub into `%LOCALAPPDATA%\Ravana\data` |
+| `ravana get bcpack` | Puts the [BCPack decoder tables](#optional-extras) the game's streamed textures need in `%LOCALAPPDATA%\Ravana\data`: copied from inside `ravana.exe`, which carries them in beta releases, else downloaded from Ravana's GitHub |
 | `ravana get bcpack <file>` | Checks your own copy of the tables by its SHA-256 and copies it into `%LOCALAPPDATA%\Ravana\data`. Nothing is downloaded |
 
 Every command accepts these options:
@@ -1334,6 +1342,8 @@ alone.
 | `RAVANA_RELAUNCHED_FROM` | When the game asks to be started again, the old process, which the new one waits up to 30 seconds to end |
 | `RAVANA_EMBED_RUNTIME` | Set by `cargo xtask dist`: the runtime library it built, for `ravana.exe`'s build to carry inside it |
 | `RAVANA_RUNTIME_PATH` | The same library, handed to the compiler by `ravana.exe`'s build script |
+| `RAVANA_EMBED_TABLES` | Set by `cargo xtask dist` when the data folder of the home that builds holds the BCPack tables: that file, for `ravana.exe`'s build to carry inside it |
+| `RAVANA_TABLES_PATH` | The same file, handed to the compiler by `ravana.exe`'s build script |
 | `RAVANA_PROGRAMS_SOURCE`, `RAVANA_PROGRAMS_SWITCHES` | Made by the new translator's build: a hash of its code, its tests, comments and layout left out, and the switches its code reads, for the translation fingerprint; a build whose translator changed only in its tests or comments keeps the translations and the pipeline library already made |
 
 </details>
@@ -1575,7 +1585,8 @@ a file with a mistake is not applied, and the keys stay as they were.
 
 Ravana fetches each download only when you ask, with `ravana get` or, but for
 the crash dump library, from its row on the launch screen, straight from the
-company that makes it; on an RTX
+company that makes it, but for the BCPack tables, which come from inside
+`ravana.exe` or Ravana's own GitHub release; on an RTX
 card that lacks DLSS's files the launch screen says so and <kbd>D</kbd> fetches
 them. DLSS upscaling and DLAA run from `ravana get dlss`'s files, and with them
 here the upscaling left to Ravana is DLSS Performance on an RTX card with
@@ -1585,7 +1596,8 @@ picture is sharpened by NVIDIA Image Scaling only when
 part of Ravana and needs no download. FSR upscaling runs from `ravana get
 fsr`'s files once you choose an FSR mode, and so does FSR frame generation,
 beside DLSS or FSR upscaling. The BCPack tables are different: the game
-needs them, and `ravana get bcpack` puts them in `%LOCALAPPDATA%\Ravana\data`.
+needs them, beta releases carry them inside `ravana.exe`, and the first start
+puts them in `%LOCALAPPDATA%\Ravana\data`.
 
 | Command | What you get | From | Size | Checked by |
 |---|---|---|---|---|
@@ -1593,14 +1605,16 @@ needs them, and `ravana get bcpack` puts them in `%LOCALAPPDATA%\Ravana\data`.
 | `ravana get fsr` | AMD FSR upscaling and frame generation for any card: AMD's ML upscaling on Radeon RX 6000 and newer (ML frame generation on RX 9000 with Windows 11), FSR 3.1 on other cards | AMD's GitHub (FSR SDK v2.4.0) | ~83 MB | AMD's signature and a known SHA-256 hash on every file |
 | `ravana get d3d12` | Microsoft's newer Direct3D 12 runtime, only for older Windows builds | nuget.org (Agility SDK 1.614.1) | ~3 MB | Known SHA-256 hashes and Microsoft's signature |
 | `ravana get aftermath` | NVIDIA's Nsight Aftermath library, for [`RAVANA_AFTERMATH`](#switches)'s dumps of a lost graphics card; for bug reports, on NVIDIA cards only | NVIDIA's developer site (Nsight Aftermath SDK 2026.3.0), which asks no login | ~5 MB | Known SHA-256 hashes and NVIDIA's signature |
-| `ravana get bcpack` | Microsoft's BCPack decoder tables, which the game's streamed textures need | Ravana's GitHub (release bcpack-tables) | 76 KB | Its known size and SHA-256 hash |
+| `ravana get bcpack` | Microsoft's BCPack decoder tables, which the game's streamed textures need | Inside `ravana.exe` in beta releases, else Ravana's GitHub (release bcpack-tables) | 76 KB | Its known size and SHA-256 hash |
 | `ravana get bcpack <file>` | The same tables, from your own copy | The file you name; nothing is downloaded | 76 KB | Its known SHA-256 hash |
 
 The game streams textures packed as BCPack, the console's lossless texture
-packing. Its decoder tables are Microsoft's data, not part of Ravana's code:
-`ravana get bcpack` downloads them once into `%LOCALAPPDATA%\Ravana\data`.
-You can also put your own copy, `bcpack-tables.bin`, there, or import it with
-`ravana get bcpack <file>`, which copies it there. Ravana uses it only when
+packing. Its decoder tables are Microsoft's data, not part of Ravana's code.
+Beta releases carry them inside `ravana.exe`, and the first start copies them
+into `%LOCALAPPDATA%\Ravana\data`; `ravana get bcpack` does the same, or
+downloads them where `ravana.exe` carries none. You can also put your own
+copy, `bcpack-tables.bin`, there, or import it with `ravana get bcpack
+<file>`, which copies it there. Ravana uses it only when
 its size and SHA-256 hash match the ones it knows. The launch screen's row and
 `ravana doctor` tell you whether the tables are in place.
 
@@ -1632,8 +1646,8 @@ Ravana never ships it. `ravana get aftermath` takes it from there, or put your
 own copy beside `ravana.exe`.
 
 Downloads go into `%LOCALAPPDATA%\Ravana\data\redist`, the BCPack tables into
-`data` itself. Each maker's licence is saved beside its files. A file that fails
-a check is deleted, never used.
+`data` itself. Each maker's licence is saved beside its files; the BCPack tables
+come with none. A file that fails a check is deleted, never used.
 
 > [!NOTE]
 > Generated frames from DLSS or FSR frame generation never count toward
@@ -1695,7 +1709,8 @@ up, restore, import, export, or start the game straight into a save.
 - **Offline.** Ravana never contacts online services, and neither can the
   game: its network calls fail as on a console with no connection, so its
   crash uploader never sends anything. The only network traffic is
-  `ravana get`, when you run it.
+  `ravana get`, or <kbd>Enter</kbd> on a get row of the launch screen, when
+  you ask for it.
 - **Everything Ravana writes** lives in one folder, `%LOCALAPPDATA%\Ravana`,
   or the one you chose with `--home` or `home` in `ravana.toml`:
 
@@ -1807,6 +1822,7 @@ When the game stops, Ravana says why in plain words and keeps the full log in
 | The game stops at the story's loading screen, and the panel says `no sound device` | Windows has no playback device, and the game's sound code waits for one for ever | Plug in or turn on any output in Windows' *Sound* settings (a virtual one will do), then start again |
 | With `ray_tracing = "hardware"`, the game stops with *the card's device was removed* | A known fault of ray tracing on the RT cores in this version: a build of the ray-tracing structures can stop the graphics card, most often at the first frames of the world, when a new area streams in, or after the window loses focus | Use `off` or `software` until a fix is out |
 | Graphics look corrupted, or textures are missing | The game is drawing with shaders or pipelines not built yet | Run `ravana warm` once: it builds every shader and pipeline the game draws with. Then start again |
+| The launch screen or `ravana doctor` warns of the driver, or the game stops while pipelines are built | An NVIDIA driver older than 621.47, which fails to build some of the game's shaders | Update the driver in the NVIDIA app, then start again |
 | Every start builds pipelines again | The graphics driver keeps a limited cache and drops the oldest | In the NVIDIA Control Panel set *Shader Cache Size* to *Unlimited* (*Manage 3D settings*), then run `ravana warm` once |
 | The picture tears | Your display runs at a rate that is not a multiple of the frame rate, so each frame goes out the moment it is ready, but the graphics card is not using variable refresh on it | Set the display to a multiple of the frame rate, such as 60 or 120 Hz at 30 (Windows' *Display* settings, *Advanced display*), which needs nothing else. Or turn on variable refresh. On an NVIDIA card, turn on G-SYNC in the NVIDIA app (*System* > *Displays*; for a display NVIDIA has not validated, turn it on for that display), or in the NVIDIA Control Panel (*Display* > *Set up G-SYNC*) on drivers older than 610, and if the game's program settings set *Monitor Technology* to *Fixed Refresh*, set it to *G-SYNC Compatible*; a FreeSync display needs DisplayPort, or HDMI on an RTX 30 or newer where the display has HDMI 2.1 variable refresh, as FreeSync over HDMI works only with AMD cards. On AMD turn on FreeSync in AMD Software, on Intel Adaptive Sync over DisplayPort. Windows' *Advanced display* page (*Display information*) says whether the driver offers variable refresh for the display. |
 
@@ -2033,8 +2049,11 @@ series, its publisher or its studio, uses their marks, or adds any file, code
 or data from the game breaks these rules, does so on its owner's own
 responsibility, and is not part of Ravana.
 
-**For rights holders.** This repository holds no files, code, assets, keys or
-names from the game or its platform, as [Legal](#legal) sets out. A concern
+**For rights holders.** This repository's code holds no files, code, assets,
+keys or names from the game or its platform, as [Legal](#legal) sets out. The
+one exception is Microsoft's BCPack decoder tables, which beta releases carry
+inside `ravana.exe` and its `bcpack-tables` release holds, so the game's
+streamed textures draw. A concern
 about a fork is for that fork's owner, or for GitHub about that fork's own
 repository; it does not concern this one.
 
@@ -2047,8 +2066,8 @@ Microsoft, NVIDIA or AMD. Ravana decrypts nothing and holds no keys: it runs
 only a copy of the game you already have, and it names neither the game nor
 its makers. Forks are not covered by any of this; see [Forking](#forking). Optional downloads come directly from their makers under their
 own licences, which are saved beside the files. Microsoft's BCPack decoder
-tables are not part of Ravana's code either: `ravana get bcpack` fetches them
-only when you ask, or you put your own copy in place.
+tables are not part of Ravana's code either: beta releases carry them inside
+`ravana.exe` so the game draws, and a start copies them into place.
 
 **Use at your own risk.** Ravana is an interpreter, not a key. It is a
 compatibility layer, written from scratch, that lets software built for one

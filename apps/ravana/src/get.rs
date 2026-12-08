@@ -7,9 +7,10 @@
 //! its maker's code signature. The launch screen fetches the same downloads
 //! on the same panel, erased at its end so the screen comes back, and asks
 //! which are here. The BCPack decoder tables, which streamed textures need,
-//! are downloaded from Ravana's own release on the same panel, or imported
-//! from a file the user has and told on a sheet, checked by size and
-//! SHA-256 either way.
+//! are copied from inside `ravana.exe` when a release build carries them,
+//! else downloaded from Ravana's own release on the same panel, or
+//! imported from a file the user has, told on a sheet, checked by size and
+//! SHA-256 every way.
 
 use std::fmt::Write as _;
 use std::os::windows::ffi::OsStrExt;
@@ -1101,8 +1102,9 @@ fn take(package: &[u8], entries: &[zip::Entry], name: &str) -> Result<Vec<u8>> {
 /// folder when it is the file Ravana's decoder is written against, and
 /// prints the sheet that says so on standard output; a file refused is told
 /// on standard error, as a sheet on a console whose hint says that a key
-/// closes the window when `alone`. Without a file, downloads them from
-/// Ravana's own release instead. `plain` asks for lines.
+/// closes the window when `alone`. Without a file, copies the tables this
+/// program carries, or downloads them from Ravana's own release when it
+/// carries none. `plain` asks for lines.
 ///
 /// # Errors
 ///
@@ -1111,7 +1113,10 @@ fn take(package: &[u8], entries: &[zip::Entry], name: &str) -> Result<Vec<u8>> {
 /// panel told it.
 fn bcpack(config: &Config, file: Option<&Path>, plain: bool, alone: bool) -> Result<()> {
     let Some(file) = file else {
-        return download_tables(config, plain, alone);
+        return match crate::tables::carried() {
+            Some(bytes) => copy_carried(config, bytes, plain),
+            None => download_tables(config, plain, alone),
+        };
     };
     let bytes = std::fs::read(file).with_context(|| format!("reading {}", file.display()))?;
     let size = u64::try_from(bytes.len())?;
@@ -1139,6 +1144,28 @@ fn bcpack(config: &Config, file: Option<&Path>, plain: bool, alone: bool) -> Res
     crate::tables::keep(config, &bytes)?;
     terminal::print(
         &imported(&shown_path(file), &shown_path(&config.data_dir()), size),
+        Stream::Output,
+        plain,
+    )?;
+    Ok(())
+}
+
+/// Keeps `bytes`, the BCPack tables this program carries, in the data
+/// folder and prints the sheet that says so on standard output; `plain`
+/// asks for lines.
+///
+/// # Errors
+///
+/// Returns an error when the tables cannot be kept or the sheet cannot be
+/// printed.
+fn copy_carried(config: &Config, bytes: &[u8], plain: bool) -> Result<()> {
+    crate::tables::keep(config, bytes)?;
+    terminal::print(
+        &imported(
+            crate::tables::CARRIED,
+            &shown_path(&config.data_dir()),
+            u64::try_from(bytes.len())?,
+        ),
         Stream::Output,
         plain,
     )?;
@@ -1235,7 +1262,11 @@ fn tables(panel: &mut Panel, config: &Config) -> Result<()> {
     let got = u64::try_from(bytes.len())?;
     if bytes.len() != TABLES_BYTES || sha256(&bytes) != TABLES_SHA256 {
         panel.show(0, refused(TABLES_FILE, got, "not the tables Ravana knows"));
-        bail!("the file downloaded is not the BCPack tables Ravana knows; nothing kept");
+        bail!(
+            "{TABLES_ORIGIN} gave a file that is not the BCPack tables Ravana knows, so \
+             nothing was kept; {}",
+            otherwise()
+        );
     }
     crate::tables::keep(config, &bytes)?;
     panel.show(0, checked(TABLES_FILE, got, Check::Hashed));

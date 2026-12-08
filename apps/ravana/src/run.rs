@@ -681,7 +681,7 @@ pub(crate) mod tests {
 ╭──────────────────────────────────────────────────────────────────────────────╮
 │ RAVANA 0.2.0-beta1 · starting                        1.0.2.1 · Xbox Series X │
 ├──────────────────────────────────────────────────────────────────────────────┤
-│ graphics  NVIDIA GeForce RTX 5070 Laptop GPU · driver 591.44                 │
+│ graphics  NVIDIA GeForce RTX 5070 Laptop GPU · driver 621.47                 │
 │ output    2560x1440 for the 2560x1600 display                                │
 │ sound     Speakers (Realtek(R) Audio)                                        │
 │ controls  defaults                                                           │
@@ -695,7 +695,7 @@ pub(crate) mod tests {
         Start {
             context: String::from("1.0.2.1 · Xbox Series X"),
             graphics: Some(String::from(
-                "NVIDIA GeForce RTX 5070 Laptop GPU · driver 591.44",
+                "NVIDIA GeForce RTX 5070 Laptop GPU · driver 621.47",
             )),
             output: String::from("2560x1440 for the 2560x1600 display"),
             sound: sound(&Ok(Some(String::from("Speakers (Realtek(R) Audio)")))),
@@ -1009,7 +1009,7 @@ pub(crate) mod tests {
         );
         assert_eq!(
             lines[2],
-            "graphics  NVIDIA GeForce RTX 5070 Laptop GPU · driver 591.44"
+            "graphics  NVIDIA GeForce RTX 5070 Laptop GPU · driver 621.47"
         );
         assert_eq!(
             sound(&Ok(None)),

@@ -65,7 +65,7 @@ fn header() -> Header {
         build: String::from("1.0.2.1"),
         console: String::from("Xbox Series X"),
         graphics: Some(String::from(
-            "NVIDIA GeForce RTX 5070 Laptop GPU · driver 591.44",
+            "NVIDIA GeForce RTX 5070 Laptop GPU · driver 621.47",
         )),
         output: String::from("1440p output"),
         log: String::from(r"%LOCALAPPDATA%\Ravana\logs\game-1796057086.log"),
@@ -581,7 +581,7 @@ const STOPPED: &str = "\
 ╭──────────────────────────────────────────────────────────────────────────────╮
 │ RAVANA 0.2.0-beta1 · stopped                                   Xbox Series X │
 ├──────────────────────────────────────────────────────────────────────────────┤
-│ graphics  NVIDIA GeForce RTX 5070 Laptop GPU · driver 591.44                 │
+│ graphics  NVIDIA GeForce RTX 5070 Laptop GPU · driver 621.47                 │
 │ display   known once the game opens its window                               │
 │ log       none: the game did not start                                       │
 ├──────────────────────────────────────────────────────────────────────────────┤
@@ -1137,7 +1137,7 @@ const WARMING: &str = "\
 ╭──────────────────────────────────────────────────────────────────────────────╮
 │ RAVANA 0.2.0-beta1 · preparing                       1.0.2.1 · Xbox Series X │
 ├──────────────────────────────────────────────────────────────────────────────┤
-│ graphics  NVIDIA GeForce RTX 5070 Laptop GPU · driver 591.44                 │
+│ graphics  NVIDIA GeForce RTX 5070 Laptop GPU · driver 621.47                 │
 │ display   known once the game opens its window · 1440p output                │
 │ log       %LOCALAPPDATA%\\Ravana\\logs\\game-1796057086.log                     │
 ├──────────────────────────────────────────────────────────────────────────────┤
