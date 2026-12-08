@@ -62,11 +62,23 @@ fn is_bytes(bytes: &[u8], size: usize, hash: &str) -> bool {
     bytes.len() == size && crate::get::sha256(bytes).eq_ignore_ascii_case(hash)
 }
 
-/// What to do for `config`'s starts to have the tables: download them into
-/// its data folder, or put a copy there, as views show a path.
+/// What `ravana get bcpack` does on this build: copies the tables this
+/// program carries, else downloads them.
+fn gets() -> &'static str {
+    if carried().is_some() {
+        "copies them from ravana.exe"
+    } else {
+        "downloads them"
+    }
+}
+
+/// What to do for `config`'s starts to have the tables: copy them from this
+/// program into its data folder when it carries them, else download them
+/// there, or put a copy there, as views show a path.
 pub(crate) fn get(config: &Config) -> String {
     format!(
-        "run ravana get bcpack, which downloads them into {}, or put your own {TABLES_FILE} there",
+        "run ravana get bcpack, which {} into {}, or put your own {TABLES_FILE} there",
+        gets(),
         crate::words::shown_path(&config.data_dir())
     )
 }
@@ -233,7 +245,7 @@ pub(crate) fn refusal(config: &Config, alone: bool) -> Sheet {
             Row::item(
                 Mark::Waiting,
                 "run ravana get bcpack",
-                "downloads them, then start again",
+                &format!("{}, then start again", gets()),
             ),
             Row::item(
                 Mark::Waiting,

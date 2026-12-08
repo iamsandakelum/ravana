@@ -1716,8 +1716,8 @@ up, restore, import, export, or start the game straight into a save.
 - **Offline.** Ravana never contacts online services, and neither can the
   game: its network calls fail as on a console with no connection, so its
   crash uploader never sends anything. The only network traffic is
-  `ravana get`, or <kbd>Enter</kbd> on a get row of the launch screen, when
-  you ask for it.
+  `ravana get`, or <kbd>Enter</kbd> on a get row of the launch screen and
+  <kbd>D</kbd> there for DLSS, when you ask for it.
 - **Everything Ravana writes** lives in one folder, `%LOCALAPPDATA%\Ravana`,
   or the one you chose with `--home` or `home` in `ravana.toml`:
 
@@ -2057,24 +2057,25 @@ or data from the game breaks these rules, does so on its owner's own
 responsibility, and is not part of Ravana.
 
 **For rights holders.** This repository's code holds no files, code, assets,
-keys or names from the game or its platform, as [Legal](#legal) sets out. The
-one exception is Microsoft's BCPack decoder tables, which beta releases carry
-inside `ravana.exe` and its `bcpack-tables` release holds, so the game's
-streamed textures draw. A concern
+keys or names from the game or its platform, as [Legal](#legal) sets out. Its
+releases hold one file from the platform, Microsoft's BCPack decoder tables:
+beta releases carry them inside `ravana.exe`, and the `bcpack-tables` release
+holds them, so the game's streamed textures draw. A concern
 about a fork is for that fork's owner, or for GitHub about that fork's own
 repository; it does not concern this one.
 
 ## Legal
 
-Ravana contains no files, assets or programs from the game, the console or its
-platform, only the few facts about the supported build that the [FAQ](#faq)
+Ravana's code contains no files, assets or programs from the game, the console
+or its platform, only the few facts about the supported build that the [FAQ](#faq)
 names, and it is not affiliated with or endorsed by the game's publisher,
 Microsoft, NVIDIA or AMD. Ravana decrypts nothing and holds no keys: it runs
 only a copy of the game you already have, and it names neither the game nor
 its makers. Forks are not covered by any of this; see [Forking](#forking). Optional downloads come directly from their makers under their
 own licences, which are saved beside the files. Microsoft's BCPack decoder
-tables are not part of Ravana's code either: beta releases carry them inside
-`ravana.exe` so the game draws, and a start copies them into place.
+tables are not part of Ravana's code either, and are the one file from the
+platform its releases hold: beta releases carry them inside `ravana.exe` so the
+game draws, and a start copies them into place.
 
 **Use at your own risk.** Ravana is an interpreter, not a key. It is a
 compatibility layer, written from scratch, that lets software built for one
