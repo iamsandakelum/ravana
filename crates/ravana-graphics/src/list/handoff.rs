@@ -466,6 +466,18 @@ impl Run {
         self.order.is_empty()
     }
 
+    /// Hands the uploads its lists ask, each copy once, to be read ahead
+    /// of its lead-ins where their copies hold a picture, as
+    /// `crate::resource::ahead::read_asked` says.
+    pub fn read_uploads_ahead(&self) {
+        let mut seen = HashSet::new();
+        for upload in self.sides.iter().flat_map(|side| side.host.uploads()) {
+            if seen.insert(upload.copy.serial()) {
+                crate::resource::ahead::read_asked(upload);
+            }
+        }
+    }
+
     /// The card's nanoseconds its lists' ray-tracing structure work is
     /// estimated to take, and whether any of it holds an item that goes to
     /// the card only alone.
