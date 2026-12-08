@@ -264,12 +264,21 @@ impl Host {
     }
 
     /// Puts a wait on `which`, on the card, for the other queue to run its
+    /// submissions numbered up to `after`, under the submission lock, so
+    /// what goes there after it runs behind it, as `order_locked` puts it.
+    /// Whether a wait was put.
+    pub fn order(&self, which: HostQueue, after: u64) -> bool {
+        let _turn = self.turn();
+        self.order_locked(which, after)
+    }
+
+    /// Puts a wait on `which`, on the card, for the other queue to run its
     /// submissions numbered up to `after`: for the other queue's fence at
     /// the highest of its numbers not above `after` the card has not run
     /// yet, left out where `which` waits behind it already or the host has
-    /// no second queue. Whether a wait was put. Called as lists go to
-    /// `which`, under the submission lock, so they run behind the wait.
-    pub fn order(&self, which: HostQueue, after: u64) -> bool {
+    /// no second queue. Whether a wait was put. Called under the
+    /// submission lock, as lists go to `which`, so they run behind it.
+    fn order_locked(&self, which: HostQueue, after: u64) -> bool {
         if self.second.is_none() {
             return false;
         }
@@ -348,16 +357,30 @@ impl Host {
     /// submission waited for among it, runs behind them and the card's
     /// implicit states of their resources decay between the two; they run
     /// behind every send of bytes up on the copy queue so far.
+    /// Ravana's own work goes on the main queue behind every submission
+    /// to the second queue numbered before it.
     pub fn queue_lists(&self, lists: &[Option<ID3D12CommandList>]) {
-        self.queue_lists_on(HostQueue::Main, lists);
+        self.queue_lists_on(HostQueue::Main, None, lists);
     }
 
-    /// As [`Host::queue_lists`], on the queue `which` names.
-    pub fn queue_lists_on(&self, which: HostQueue, lists: &[Option<ID3D12CommandList>]) {
-        if crate::list::send::collect(lists) {
+    /// As [`Host::queue_lists`], on the queue `which` names, behind a wait
+    /// for the other queue's submissions numbered up to `after`, or for
+    /// `None`, Ravana's own work, every second-queue submission numbered so
+    /// far, as `order_locked` puts it; collected in their place on a thread
+    /// that collects a submission to be sent apart.
+    pub fn queue_lists_on(
+        &self,
+        which: HostQueue,
+        after: Option<u64>,
+        lists: &[Option<ID3D12CommandList>],
+    ) {
+        if crate::list::send::collect(which, after, lists) {
             return;
         }
         let _turn = self.turn();
+        if self.order_locked(which, after.unwrap_or_else(numbered)) && after.is_none() {
+            crate::list::beside::waited(crate::list::beside::Why::Own);
+        }
         let queue = self.queue_on(which);
         crate::memory::copy_queue::behind(&self.device, queue);
         unsafe { queue.ExecuteCommandLists(lists) };
@@ -427,8 +450,9 @@ impl Host {
     }
 
     /// The value of the submit fence the next submission will be given,
-    /// noted handed out ahead of it as a published submission's is before
-    /// its signal goes on the queue, for the tests.
+    /// noted handed out ahead of it, kept as the main queue's with a second
+    /// queue, as a published submission's is before its signal goes on the
+    /// queue, for the tests.
     #[cfg(test)]
     pub(crate) fn number_ahead(&self) -> u64 {
         let submitted = self
@@ -437,6 +461,13 @@ impl Host {
             .unwrap_or_else(PoisonError::into_inner);
         let value = *submitted + 1;
         NUMBERED.fetch_max(value, std::sync::atomic::Ordering::AcqRel);
+        if self.second.is_some() {
+            self.numbers
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .open[HostQueue::Main.index()]
+            .push_back(value);
+        }
         value
     }
 
@@ -489,7 +520,7 @@ impl Host {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
             let value = self.number_on(&mut submitted, which);
-            crate::list::send::collect_signal(value);
+            crate::list::send::collect_signal(value, which);
             return Ok(value);
         }
         let mut submitted = self.turn();
@@ -574,6 +605,9 @@ impl Host {
         let mut submitted = self.turn();
         let started = Instant::now();
         let value = self.number_on(&mut submitted, HostQueue::Main);
+        if self.order_locked(HostQueue::Main, value - 1) {
+            crate::list::beside::waited(crate::list::beside::Why::Own);
+        }
         crate::memory::copy_queue::behind(&self.device, &self.queue);
         unsafe { self.queue.ExecuteCommandLists(lists) };
         self.sent(lists, "a host submission");
@@ -928,7 +962,8 @@ fn unfit(error: &GraphicsError) -> ! {
 pub fn host() -> Option<&'static Host> {
     let made = HOST.get_or_init(|| {
         let card = adapter::chosen();
-        match Host::on(card.as_ref().map(|card| &card.adapter)) {
+        let second = crate::list::beside::wanted();
+        match Host::with_queues(card.as_ref().map(|card| &card.adapter), second) {
             Ok(host) => {
                 ravana_core::vitals::card_from(card_memory);
                 Some(host)

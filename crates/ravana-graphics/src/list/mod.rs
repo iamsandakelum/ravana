@@ -6,6 +6,7 @@
 
 pub mod ahead;
 pub mod barrier;
+pub mod beside;
 pub mod card_steps;
 pub mod copy;
 pub mod flights;

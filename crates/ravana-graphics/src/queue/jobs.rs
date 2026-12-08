@@ -272,8 +272,9 @@ enum Work {
 pub enum Stand {
     /// A fence reaching a value.
     Fence(FenceHold, u64),
-    /// Memory holding a value that meets a wait.
-    Memory(ValueWait),
+    /// Memory holding a value that meets a wait, at the game's queue at
+    /// the address given.
+    Memory(ValueWait, usize),
     /// A submission's lists giving what they give.
     Lists(Arc<Gathered>),
 }
@@ -392,7 +393,7 @@ impl LineWork for LineJob {
     fn condition(&self) -> Option<Stand> {
         match &self.work {
             Work::Fence { fence, value, .. } => Some(Stand::Fence(fence.clone(), *value)),
-            Work::Memory { wait, .. } => Some(Stand::Memory(*wait)),
+            Work::Memory { wait, .. } => Some(Stand::Memory(*wait, self.queue)),
             Work::Lists { gathering, .. } => Some(Stand::Lists(Arc::clone(&gathering.gathered))),
             Work::Run(_)
             | Work::Joined { .. }
@@ -405,7 +406,18 @@ impl LineWork for LineJob {
     fn is_met(condition: &Stand) -> bool {
         match condition {
             Stand::Fence(fence, value) => fence.value() >= *value,
-            Stand::Memory(wait) => wait.met_or_ahead(),
+            Stand::Memory(wait, queue) => {
+                if wait.met() {
+                    return true;
+                }
+                if !wait.met_or_ahead() {
+                    return false;
+                }
+                if let Some(number) = crate::list::flights::meeting(wait) {
+                    crate::list::beside::passed(*queue, number);
+                }
+                true
+            }
             Stand::Lists(gathered) => gathered.done(),
         }
     }
@@ -424,7 +436,11 @@ impl LineWork for LineJob {
     fn take_along(&mut self, mut next: Self) -> Result<bool, Self> {
         let most = joins();
         let across = next.queue != self.queue;
-        let allowed = !across || (across_on() && matches!(next.work, Work::Run(_)));
+        let alike = crate::host::made().is_none_or(|host| {
+            crate::list::beside::queue_for(host, next.queue)
+                == crate::list::beside::queue_for(host, self.queue)
+        });
+        let allowed = !across || (across_on() && alike && matches!(next.work, Work::Run(_)));
         if most.0 < 2 || !allowed || !self.work.takes(&next.work, most) {
             return Err(next);
         }
@@ -553,7 +569,8 @@ impl LineWork for LineJob {
             Work::Run(mut run) => {
                 run.sent_on(queue);
                 if let Some(host) = crate::host::made() {
-                    run.run(host);
+                    let which = crate::list::beside::queue_for(host, queue);
+                    crate::list::beside::routed(queue, which, || run.run(host));
                 }
                 UNDONE.fetch_sub(1, Ordering::AcqRel);
             }
@@ -565,7 +582,8 @@ impl LineWork for LineJob {
             } => {
                 run.sent_on(queue);
                 if let Some(host) = crate::host::made() {
-                    run.run_parts(host, &parts);
+                    let which = crate::list::beside::queue_for(host, queue);
+                    crate::list::beside::routed(queue, which, || run.run_parts(host, &parts));
                 }
                 if !parts.is_empty() {
                     tally(Count::Groups, 1);

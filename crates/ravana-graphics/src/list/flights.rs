@@ -687,6 +687,26 @@ pub fn meets(wait: &ValueWait) -> Option<bool> {
     found
 }
 
+/// The value of the host's fence behind the first flight in the line
+/// whose landing meets `wait` exactly, 0 where one being landed does, as
+/// the card has run those; none where none does, `RAVANA_MET_BY_FLIGHTS=0`
+/// among them: the flight work let past the wait goes behind.
+pub fn meeting(wait: &ValueWait) -> Option<u64> {
+    if !MET_BY_FLIGHTS.on() {
+        return None;
+    }
+    let line = line();
+    if met_in(&[], line.in_hand.iter(), wait) == Some(true) {
+        return Some(0);
+    }
+    line.items.iter().find_map(|item| match item {
+        Item::Flight(flown) if met_in(&[], flown.values.iter(), wait) == Some(true) => {
+            Some(flown.value)
+        }
+        _ => None,
+    })
+}
+
 /// What the flights in the line and those being landed write, taken at
 /// once, for spec 03's steps on the card: the title memory their shaders
 /// may write, the copies they write it through and the values behind them.
