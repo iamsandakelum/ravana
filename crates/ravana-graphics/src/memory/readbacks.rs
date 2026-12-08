@@ -904,9 +904,23 @@ fn write_light(at: usize, bytes: &[u8]) -> (bool, bool) {
     (ravana_sys::safe::write(at, bytes), false)
 }
 
-/// Tells the read-back objects of the last second when there are any.
-fn speak(_frames: u64, _long: bool) {
+/// Tells the read-back objects of the last second, of `frames` frames,
+/// when there are any; the landings a frame and their milliseconds handed
+/// to Ravana's panels too while one shows.
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "a second's landings and microseconds are far below 2^52"
+)]
+fn speak(frames: u64, _long: bool) {
     let counts: [u64; COUNTED] = std::array::from_fn(|at| COUNTS[at].swap(0, Ordering::Relaxed));
+    let per_frame = |amount: u64| amount as f64 / frames.max(1) as f64;
+    let spent = counts[Counted::WriteMicros as usize]
+        + counts[Counted::NotesMicros as usize]
+        + counts[Counted::DigestMicros as usize];
+    crate::output::overlay::landings_second(
+        per_frame(counts[Counted::Landed as usize]),
+        per_frame(spent) / 1000.0,
+    );
     let (mut alive, mut bytes) = (0_u64, 0_u64);
     for object in objects().values() {
         alive += 1;

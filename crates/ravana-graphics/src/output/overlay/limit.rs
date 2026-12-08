@@ -6,7 +6,9 @@
 //! preparing and one list thread's applying, the list threads' time shared
 //! among them, a frame each, so that each is the time one worker had in the
 //! frame; the card's taken where the submitting thread spent most of its
-//! preparing waiting for it.
+//! preparing waiting for it. The relay's landing of flights holds it down
+//! when it is longer than each of them, the signals behind the flights
+//! waiting for it.
 
 use ravana_sys::memory::MemoryStatus;
 
@@ -42,6 +44,8 @@ pub(super) enum Limit {
     Submitting,
     /// The list threads' applying of the game's calls.
     Lists,
+    /// The relay's landing of flights, the signals behind them waiting.
+    Relay,
 }
 
 impl Limit {
@@ -54,6 +58,7 @@ impl Limit {
             Self::Card => "GPU",
             Self::Submitting => "SUBMITTING THREAD",
             Self::Lists => "LIST THREADS",
+            Self::Relay => "RELAY THREAD",
         }
     }
 }
@@ -79,6 +84,8 @@ pub(super) struct Inputs<'a> {
     pub ram: u64,
     /// The size the scene is drawn at, when an upscaler says.
     pub drawn: Option<[u32; 2]>,
+    /// The relay's milliseconds a frame landing flights, when told.
+    pub relay: Option<f64>,
 }
 
 /// What to cut first: a name and a figure with its unit.
@@ -182,6 +189,10 @@ pub(super) fn judge(inputs: &Inputs<'_>) -> Option<(Limit, Option<Cut>)> {
     let preparing = inputs.second.map_or(0.0, |second| second.preparing);
     let waiting = longest.is_some_and(|(short, _, _)| WAITS.contains(&short));
     let applying = inputs.lists.map_or(0.0, |lists| lists.per_thread());
+    let relay = inputs.relay.unwrap_or(0.0);
+    if relay > preparing && relay > applying && card.is_none_or(|card| relay > card) {
+        return Some((Limit::Relay, Some(milliseconds("LANDINGS", relay))));
+    }
     let card_cut = || {
         let drawn = inputs
             .drawn
@@ -246,9 +257,11 @@ mod tests {
 
     /// At 30 frames a second nothing holds it down; below, the PC's memory
     /// when short, the card's memory over its budget with its largest pool,
-    /// the card when busiest or waited for, the list threads when they take
-    /// longest, with a call's cost, and else the submitting thread with its
-    /// longest part.
+    /// the relay when its landing is longer than the card's, the
+    /// submitting thread's and a list thread's time, the flights waited for
+    /// its landings, the card when busiest or waited for, the list threads
+    /// when they take longest, with a call's cost, and else the submitting
+    /// thread with its longest part.
     #[test]
     fn names_the_limit() {
         let sends = second("SENDS");
@@ -272,6 +285,7 @@ mod tests {
             pools: &pools,
             ram: 12 << 30,
             drawn: Some([1706, 960]),
+            relay: None,
         };
         let held = Inputs {
             rate: Some((30.0, 33.3)),
@@ -333,6 +347,22 @@ mod tests {
             (limit, cut.unwrap().figure),
             (Limit::Lists, String::from("0.50"))
         );
+        let landing = Inputs {
+            relay: Some(36.0),
+            second: Some(&waits),
+            ..base
+        };
+        let (limit, cut) = judge(&landing).unwrap();
+        let cut = cut.unwrap();
+        assert_eq!(
+            (limit, cut.name.as_str(), cut.figure.as_str()),
+            (Limit::Relay, "LANDINGS", "36.0")
+        );
+        let shorter = Inputs {
+            relay: Some(12.0),
+            ..base
+        };
+        assert_eq!(judge(&shorter).unwrap().0, Limit::Submitting);
     }
 
     /// A second of a frame of `frame` milliseconds whose preparing takes
@@ -375,6 +405,7 @@ mod tests {
             pools: &pools,
             ram: 21 << 30,
             drawn: Some([1280, 720]),
+            relay: None,
         };
         assert_eq!(judge(&base).unwrap().0, Limit::Card);
         let low_second = preparing(58.9, 28.5);
