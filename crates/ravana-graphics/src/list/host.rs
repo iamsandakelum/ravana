@@ -1682,6 +1682,14 @@ impl HostList {
         }
     }
 
+    /// Whether the card has run the list's last submission, or it sent none
+    /// since its last reset: nothing the card still runs names what its
+    /// recordings used then.
+    fn ran_on_card(&self) -> bool {
+        self.sent_under == 0
+            || crate::host::made().is_some_and(|host| host.finished() >= self.sent_under)
+    }
+
     /// Before its allocator is reset: when its last submission's value is
     /// on the queue and the card has not reached it, waits until it has,
     /// counted and warned of the first time; when that value is published
@@ -2197,7 +2205,9 @@ impl HostList {
     /// as the start recorded at its last reset names their query heap and
     /// runs with the list; a list still open, left so or reset again by the
     /// title without a close between, is closed first. The buffers it held
-    /// go, and the stamps of the run it reset are counted and their heap
+    /// go, its clamps' given back for the next list that clamps once the
+    /// card has run it (`crate::draw::clamp::spare`), and the stamps of the
+    /// run it reset are counted and their heap
     /// kept for the lists to come.
     ///
     /// # Errors
@@ -2206,6 +2216,9 @@ impl HostList {
     #[track_caller]
     pub fn reset(&mut self) -> Result<(), GraphicsError> {
         self.wait_for_card(std::panic::Location::caller());
+        if self.ran_on_card() {
+            self.indirect.give_back();
+        }
         self.sent_under = 0;
         self.put = 0;
         self.after = 0;

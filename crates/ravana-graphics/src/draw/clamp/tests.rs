@@ -8,8 +8,10 @@
 //! runs wide dispatches, an indirect dispatch of 100,000 groups run whole,
 //! as asked and through the clamp; records a dispatch wrote run where they
 //! lie, as made, after one barrier; on the run's host, quiet passes of
-//! clamps reading what a dispatch wrote; and which kinds the switch runs
-//! as made.
+//! clamps reading what a dispatch wrote; which kinds the switch runs as
+//! made; and the run's host's lists giving their clamps' buffers back once
+//! they have run, for the next list that clamps, where another device's
+//! keep theirs.
 
 use std::sync::PoisonError;
 
@@ -24,7 +26,9 @@ use windows::Win32::Graphics::Direct3D12::{
 };
 use windows::core::Interface;
 
-use super::{Clamp, ListIndirect, QUIET_TESTED, Records, count_place, made_by, record, widest};
+use super::{
+    Clamp, ListIndirect, QUIET_TESTED, Records, count_place, made_by, record, spare, widest,
+};
 use crate::draw::batch::PLACE_BYTES;
 use crate::draw::indirect::{DISPATCH, DRAW, INDEXED, MESH};
 use crate::draw::scratch::Scratch;
@@ -999,4 +1003,92 @@ fn executions_join_runs_by_the_rules() {
     RUNS_TESTED.set(false);
     list.indirect.close(&recording);
     ran(host, &mut list);
+}
+
+/// A draw record of three vertices on `host`, and the records asking it.
+fn small_draw(host: &Host) -> (Buffer, Records) {
+    let small = buffer(host, Kind::Upload, 64, 0, &[3, 1, 0, 0]);
+    let draws = Records {
+        kind: DRAW,
+        stride: 16,
+        most: 1,
+        source: small.gpu,
+        offset: 0,
+        count: None,
+        ahead: false,
+        trail: None,
+        fold: false,
+    };
+    (small, draws)
+}
+
+/// On the run's host, with lists giving their clamps' buffers back: a list
+/// that clamped a draw and ran gives its budget, the read-back buffer its
+/// words come back in and its scratch back at its reset, its budget's
+/// words kept for its next submission; the next list that clamps takes
+/// those very buffers, its scratch and budget at the same card addresses,
+/// none made, and gives them back in turn.
+#[test]
+fn lists_give_their_clamps_buffers_back() {
+    let _turn = crate::tests::host::CARD
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    spare::SHARED_TESTED.set(true);
+    let clamp = Clamp::new(host.device(), widest(host)).unwrap();
+    let (_small, draws) = small_draw(host);
+    let mut first = HostList::make(host).unwrap();
+    let command = first.list().clone();
+    let read = first
+        .indirect
+        .clamp_with(host, &command, &clamp, &draws)
+        .unwrap();
+    let budget = first.indirect.card.as_ref().unwrap().gpu;
+    ran(host, &mut first);
+    let kept = spare::kept_bytes();
+    let before = spare::counts();
+    first.reset().unwrap();
+    assert!(first.indirect.card.is_none() && first.indirect.mapped.is_none());
+    assert!(first.indirect.scratch.is_none());
+    assert!(spare::kept_bytes() > kept);
+    assert_eq!(first.indirect.submitting()[..4], [3, 0, 0, 0]);
+    let mut second = HostList::make(host).unwrap();
+    let command = second.list().clone();
+    let again = second
+        .indirect
+        .clamp_with(host, &command, &clamp, &draws)
+        .unwrap();
+    assert_eq!(again, read);
+    assert_eq!(second.indirect.card.as_ref().unwrap().gpu, budget);
+    let after = spare::counts();
+    assert_eq!(after[1], before[1]);
+    assert!(after[0] >= before[0] + 2);
+    ran(host, &mut second);
+    second.reset().unwrap();
+    assert!(second.indirect.card.is_none() && second.indirect.scratch.is_none());
+    assert_eq!(second.indirect.submitting()[..4], [3, 0, 0, 0]);
+    spare::SHARED_TESTED.set(false);
+}
+
+/// With lists giving their clamps' buffers back, a list on a device other
+/// than the run's host keeps its budget and scratch over its reset, as no
+/// list of the run's host could use them.
+#[test]
+fn other_devices_keep_their_clamps_buffers() {
+    spare::SHARED_TESTED.set(true);
+    for (host, clamp) in hosts() {
+        let (_small, draws) = small_draw(&host);
+        let mut list = HostList::make(&host).unwrap();
+        let command = list.list().clone();
+        let _ = list
+            .indirect
+            .clamp_with(&host, &command, &clamp, &draws)
+            .unwrap();
+        ran(&host, &mut list);
+        list.reset().unwrap();
+        assert!(list.indirect.card.is_some() && list.indirect.scratch.is_some());
+    }
+    spare::SHARED_TESTED.set(false);
 }
