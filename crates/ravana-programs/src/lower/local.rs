@@ -15,7 +15,13 @@
 //! multiply-add of a place by a plain size keeps the place or the base, a
 //! guarded write of a plain value over a value of the wave stays plain to
 //! what reads it under the same guard in the same block, and a program
-//! whose group shares a counter in LDS may reserve on it.
+//! whose group shares a counter in LDS may reserve on it. Lane masks the
+//! lane form follows, `EXEC` and the loops' own masks saved, narrowed and
+//! restored around them among them, are control rather than data: never
+//! classed, never mixed, and no operand of what reads them; the old word of
+//! a VGPR an instruction writes, which the lanes it skips keep, is no
+//! operand either, and a guarded plain write over a value of the wave is
+//! mixed.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -30,6 +36,17 @@ use crate::lanes::form::{LaneExit, LaneForm};
 
 /// The rounds the classes may take to settle.
 const ROUNDS: usize = 16;
+
+/// The instructions that accumulate into the VGPR they write, which is an
+/// operand of theirs too.
+const ACCUMULATING: [&str; 6] = [
+    "v_mac_",
+    "v_fmac_",
+    "v_pk_fmac_",
+    "v_dot2c_",
+    "v_dot4c_",
+    "v_dot8c_",
+];
 
 /// Why a program whose classes do not settle, or that mixes a value of the
 /// wave with others on some paths, is refused.
@@ -261,6 +278,9 @@ impl Check<'_> {
         let program = self.program;
         let body = &program.blocks[block];
         for phi in &body.phis {
+            if self.mask(phi.value) {
+                continue;
+            }
             let class = body
                 .predecessors
                 .iter()
@@ -412,11 +432,11 @@ impl Check<'_> {
 
     /// Takes `op` of `block`: classes what it writes, or refuses where it
     /// does not keep the idiom and the pass is strict. A guarded write of a
-    /// plain value over a value of the wave leaves that value in the lanes
-    /// outside the guard, so it is mixed; with the further rules it is held
-    /// plain to what reads it under the same guard in the same block, as a
-    /// guard follows registers one run of a block does not change, and so
-    /// is a guarded write over a value so held.
+    /// plain value over a value of the wave, mixed or not, leaves that value
+    /// in the lanes outside the guard, so it is mixed; with the further
+    /// rules it is held plain to what reads it under the same guard in the
+    /// same block, as a guard follows registers one run of a block does not
+    /// change.
     fn op(&mut self, block: usize, op: &Op) -> Result<(), (u32, &'static str)> {
         let offset = op.machine.offset;
         let guard = self
@@ -449,17 +469,9 @@ impl Check<'_> {
             if self.mask(value) {
                 continue;
             }
-            let old = op.read(register);
-            let over = old.map(|old| self.class(old));
-            let chained = self.rules.further
-                && over == Some(Class::Mixed)
-                && old.is_some_and(|old| self.held.contains_key(&old));
-            let mixed = register.is_vector()
-                && class == Class::Plain
-                && (chained
-                    || over.is_some_and(|old| {
-                        matches!(old, Class::First | Class::Total(_) | Class::Prefix)
-                    }));
+            let over = op.read(register).map(|old| self.class(old));
+            let mixed =
+                register.is_vector() && class == Class::Plain && over.is_some_and(Class::wild);
             let mixed = match guard {
                 Some(guard) if mixed => {
                     if self.rules.further {
@@ -474,7 +486,8 @@ impl Check<'_> {
         Ok(())
     }
 
-    /// The class `op` gives what it writes.
+    /// The class `op` gives what it writes, its operands' classes taken
+    /// but for lane masks and the old words of the VGPRs it writes.
     ///
     /// # Errors
     ///
@@ -485,14 +498,14 @@ impl Check<'_> {
         let wild = op
             .reads
             .iter()
-            .filter(|&&(register, _)| !Self::implicit(op, register))
+            .filter(|&&(register, value)| {
+                !Self::implicit(op, register) && !Self::kept_word(op, register) && !self.mask(value)
+            })
             .map(|&(_, value)| self.class(value))
             .find(|class| class.wild());
-        if let Some(&(_, value)) = op
-            .reads
-            .iter()
-            .find(|&&(register, value)| Self::implicit(op, register) && self.class(value).wild())
-        {
+        if let Some(&(_, value)) = op.reads.iter().find(|&&(register, value)| {
+            Self::implicit(op, register) && !self.mask(value) && self.class(value).wild()
+        }) {
             return Err(self.class(value).refusal());
         }
         if has_effect(op) && self.under_first(op) && !self.reservation(op) {
@@ -543,7 +556,7 @@ impl Check<'_> {
     }
 
     /// Where the pass is strict, refuses `op` at `offset` for `reason`;
-    /// else mixes every value it writes.
+    /// else mixes every value it writes but its lane masks.
     fn refuse(
         &mut self,
         op: &Op,
@@ -554,7 +567,9 @@ impl Check<'_> {
             return Err((offset, reason));
         }
         for &(_, value) in &op.writes {
-            self.set(value, Class::Mixed);
+            if !self.mask(value) {
+                self.set(value, Class::Mixed);
+            }
         }
         Ok(())
     }
@@ -569,23 +584,46 @@ impl Check<'_> {
         {
             return false;
         }
+        !Self::named(op, true)
+            .into_iter()
+            .any(|field| covers(field, register))
+    }
+
+    /// Whether `op` reads `register` only for the old word of a VGPR it
+    /// writes, which the lanes it skips keep: no operand it reads names it,
+    /// the data a load fills not among them, and `op` does not accumulate
+    /// into it.
+    fn kept_word(op: &Op, register: Register) -> bool {
+        let name = op.machine.name();
+        let loads = name.contains("_load")
+            || name.starts_with("ds_read")
+            || name.starts_with("image_sample")
+            || name.starts_with("image_gather")
+            || name.starts_with("image_get");
+        register.is_vector()
+            && op.writes.iter().any(|&(written, _)| written == register)
+            && !ACCUMULATING.iter().any(|prefix| name.starts_with(prefix))
+            && !Self::named(op, !loads)
+                .into_iter()
+                .any(|field| covers(field, register))
+    }
+
+    /// The operands `op` names: its sources and its memory fields, the
+    /// data among them where `data`.
+    fn named(op: &Op, data: bool) -> Vec<Field> {
         let mut named = op.fields.sources().collect::<Vec<_>>();
         if let Some(memory) = &op.fields.memory {
             named.extend(memory.address.iter().flatten().copied());
+            if data {
+                named.extend([memory.data, memory.data1].into_iter().flatten());
+            }
             named.extend(
-                [
-                    memory.data,
-                    memory.data1,
-                    memory.rsrc,
-                    memory.sampler,
-                    memory.soffset,
-                    memory.saddr,
-                ]
-                .into_iter()
-                .flatten(),
+                [memory.rsrc, memory.sampler, memory.soffset, memory.saddr]
+                    .into_iter()
+                    .flatten(),
             );
         }
-        !named.into_iter().any(|field| covers(field, register))
+        named
     }
 
     /// Whether `op` is the first lane's reservation: an atomic of the

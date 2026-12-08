@@ -124,6 +124,18 @@ const LDS_COUNTERS: [u64; 4] = [
     0x3B02_415F_67C6_B0D8,
 ];
 
+/// The programs of [`LDS_COUNTERS`] that take the allocation idiom's
+/// further rules, their reservation on the counter in their group's LDS and
+/// their own barriers by default, each with the dwords of LDS its own
+/// arrays take: the meshlets' and the plain triangle collections, which
+/// every other form refuses. Their groups of 1,024 threads allocate all 32
+/// KiB, and use dwords 0 to 8,186: four counters, then a bit for each
+/// triangle in the 8,183 words the first phase zeroes, the visible count
+/// clamped to their 261,856 bits; the five dwords past them hold what local
+/// waves need besides.
+const OWN_BARRIERS: [(u64, u32); 2] =
+    [(0x6B82_BC7D_2201_6CB5, 8187), (0x6832_A9DA_15C2_E584, 8187)];
+
 /// The programs that run two console lanes a host thread before any other
 /// form when the switch takes lane pairs: the tiled shadow renderers
 /// widened first without the switch, two or four console waves a group
@@ -225,6 +237,15 @@ pub(super) fn lds_counter(key: u64) -> bool {
     LDS_COUNTERS.contains(&key)
 }
 
+/// The dwords of LDS the program of short key `key` takes with its own
+/// barriers by default, as [`OWN_BARRIERS`] rules; none for another.
+pub(super) fn own_barriers(key: u64) -> Option<u32> {
+    OWN_BARRIERS
+        .iter()
+        .find(|&&(found, _)| found == key)
+        .map(|&(_, dwords)| dwords)
+}
+
 /// How the default order takes the program of short key `key`; none for
 /// the order every other program takes.
 pub(super) fn ruled(key: u64) -> Option<Ruled> {
@@ -241,7 +262,7 @@ pub(super) fn ruled(key: u64) -> Option<Ruled> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Ruled, lane_paired, lds_counter, marked, ruled};
+    use super::{Ruled, lane_paired, lds_counter, marked, own_barriers, ruled};
 
     /// The programs sharing a counter in LDS are found by their short keys,
     /// and no other.
@@ -250,6 +271,18 @@ mod tests {
         assert!(lds_counter(0x1D43_4307_D981_352A));
         assert!(lds_counter(0x6B82_BC7D_2201_6CB5));
         assert!(!lds_counter(0x3C19_6D81_ECA7_FF15));
+    }
+
+    /// The triangle collections take their own barriers by default, with
+    /// the dwords their own arrays take, each also sharing a counter in
+    /// LDS; the decal trails, which share one too, do not.
+    #[test]
+    fn own_barriers_are_found_by_short_key() {
+        assert_eq!(own_barriers(0x6B82_BC7D_2201_6CB5), Some(8187));
+        assert_eq!(own_barriers(0x6832_A9DA_15C2_E584), Some(8187));
+        assert!(lds_counter(0x6B82_BC7D_2201_6CB5) && lds_counter(0x6832_A9DA_15C2_E584));
+        assert_eq!(own_barriers(0x1D43_4307_D981_352A), None);
+        assert!(lds_counter(0x1D43_4307_D981_352A));
     }
 
     /// The programs run two console lanes a host thread are found by their
