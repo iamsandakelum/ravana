@@ -7,7 +7,8 @@
 //! clamps' buffers kept, and the work beside the line: the write watch's
 //! kernel calls outside the submissions' queries with the caller that took
 //! most, the heap buffer passes, the read-back objects' landings and the
-//! relay's; each set written
+//! relay's, the room's sweeps and the kept heaps made and let go; each set
+//! written
 //! whole by the line that counts it, a few stores once a second, and read
 //! whole by the overlay's thread. The ray-tracing structures' counts and
 //! the workers a hold of the title added are read where they are kept,
@@ -66,6 +67,20 @@ static LANDINGS: Whole<2> = Whole::new();
 /// lists as it lets fly.
 static RELAY: Whole<3> = Whole::new();
 
+/// The room's sweeps a second, a sweep's milliseconds, their milliseconds
+/// a frame, and the part that took most by its place among
+/// [`SWEEP_PARTS`], past them for none.
+static SWEEP: Whole<4> = Whole::new();
+
+/// The kept heaps buffers are cut from made a second, and those let go.
+static HEAPS: Whole<2> = Whole::new();
+
+/// The parts of the room's sweep as the panels name them, in the order
+/// the sweep times them.
+pub(super) const SWEEP_PARTS: [&str; 8] = [
+    "FIGURES", "BLOCKS", "COPIES", "REGISTRY", "WINDOWS", "POOLS", "HEAPS", "LINES",
+];
+
 /// The callers of the write watch's kernel calls the panels name: as each
 /// names itself asking, and as the panels show it.
 pub(super) const WATCH_CALLERS: [(&str, &str); 10] = [
@@ -80,6 +95,26 @@ pub(super) const WATCH_CALLERS: [(&str, &str); 10] = [
     ("staged batch", "STAGED BATCHES"),
     ("refresh batch", "REFRESH BATCHES"),
 ];
+
+/// Takes the room's `sweeps` a second, a sweep's milliseconds, `each`,
+/// their milliseconds a `frame`, and the part that took most, `top`, by
+/// its place in the sweep's order, none for none.
+#[expect(clippy::cast_precision_loss, reason = "a place among eight parts")]
+pub fn sweep_second(sweeps: f64, each: f64, frame: f64, top: Option<usize>) {
+    if super::figures_shown() {
+        let place = top.map_or(f64::from(u8::MAX), |at| at as f64);
+        SWEEP.write(&[sweeps, each, frame, place]);
+    }
+}
+
+/// Takes the kept heaps buffers are cut from `made` in the meter's second
+/// and those let go, `gone`.
+#[expect(clippy::cast_precision_loss, reason = "a second's heaps are few")]
+pub fn heaps_second(made: u64, gone: u64) {
+    if super::figures_shown() {
+        HEAPS.write(&[made as f64, gone as f64]);
+    }
+}
 
 /// Takes the questions asked ahead of submissions, a frame: the spans that
 /// stood as `covered`, those asked `there`, and the milliseconds `waited`
@@ -334,6 +369,28 @@ pub(super) struct Landings {
     pub ms: f64,
 }
 
+/// The room's sweeps.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub(super) struct Sweep {
+    /// The sweeps a second.
+    pub sweeps: f64,
+    /// A sweep's milliseconds.
+    pub each: f64,
+    /// Their milliseconds a frame.
+    pub frame: f64,
+    /// The part that took most, as the panels name it.
+    pub top: Option<&'static str>,
+}
+
+/// The kept heaps buffers are cut from, a second.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub(super) struct KeptHeaps {
+    /// Those made.
+    pub made: f64,
+    /// Those let go.
+    pub gone: f64,
+}
+
 /// The relay's landing of flights, a frame.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub(super) struct Relay {
@@ -375,6 +432,10 @@ pub(super) struct Told {
     pub landings: Option<Landings>,
     /// The relay's landing of flights.
     pub relay: Option<Relay>,
+    /// The room's sweeps.
+    pub sweep: Option<Sweep>,
+    /// The kept heaps made and let go.
+    pub heaps: Option<KeptHeaps>,
     /// The ray-tracing structures, while host structures are built.
     pub rays: Option<Rays>,
     /// The workers a hold of the title added, running now.
@@ -421,6 +482,13 @@ pub(super) fn gather() -> Told {
             lag,
             crowded,
         }),
+        sweep: SWEEP.read().map(|[sweeps, each, frame, place]| Sweep {
+            sweeps,
+            each,
+            frame,
+            top: part_at(place),
+        }),
+        heaps: HEAPS.read().map(|[made, gone]| KeptHeaps { made, gone }),
         rays: rays(),
         workers: crate::pipeline::build_queue::hold_workers(),
         second_queue: crate::host::made().is_some_and(crate::host::Host::has_second),
@@ -438,6 +506,17 @@ fn caller_at(place: f64) -> Option<&'static str> {
     WATCH_CALLERS
         .get(place.max(0.0) as usize)
         .map(|&(_, shown)| shown)
+}
+
+/// The panels' name of the room's sweep's part at `place` among
+/// [`SWEEP_PARTS`]; none past them.
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "a place among eight parts, whole and not negative"
+)]
+fn part_at(place: f64) -> Option<&'static str> {
+    SWEEP_PARTS.get(place.max(0.0) as usize).copied()
 }
 
 /// The host's ray-tracing structures' counts, while they are built on the
