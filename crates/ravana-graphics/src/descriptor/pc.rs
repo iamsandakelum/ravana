@@ -98,6 +98,21 @@ thread_local! {
     /// This thread's staging slots: a processor-only heap of one view
     /// slot, and one of one sampler slot, made at first use.
     static STAGING: RefCell<Option<[ID3D12DescriptorHeap; 2]>> = const { RefCell::new(None) };
+
+    /// Whether the slots this thread makes now are readied by the list it
+    /// records, which asks their copies' uploads in its own submission.
+    static READIED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `work` with the slots it makes readied by the list this thread
+/// records, which asks their copies' uploads in its own submission, a
+/// draw's or a bake's: a slot of a view the texture events serve shows its
+/// copy at once, as every list from that submission on reads it filled.
+pub fn readied_by_list<T>(work: impl FnOnce() -> T) -> T {
+    let before = READIED.replace(true);
+    let done = work();
+    READIED.set(before);
+    done
 }
 
 /// How a PC view heap is laid out.
@@ -1201,7 +1216,11 @@ enum Slot {
 /// written, to be kept alive while the slot names it. A view that cannot
 /// be made yet, not `for_draw`, leaves a slot showing `before` as it is
 /// where [`super::kin::keeps`] says so, spec 05 3.12, `keep` not called,
-/// as it is not when nothing is written.
+/// as it is not when nothing is written. A slot of the title heap's own
+/// whose view the texture events serve keeps what it shows, any texture a
+/// shader reads alike or nothing, while that view's copy cannot be shown
+/// yet ([`events_wait`]); one that showed a view no shader reads alike
+/// shows the null until then.
 fn make_slot_in(
     host: &Host,
     pc: &PcHeap,
@@ -1227,6 +1246,19 @@ fn make_slot_in(
     let shows = view.as_ref().and_then(|view| {
         super::kept::make(host, staging, key, |at| make_view(host, at, view, for_draw))
     });
+    let waits = !pc.is_scratch(pc_slot)
+        && view
+            .as_ref()
+            .is_some_and(|new| events_wait(shows.as_ref(), new, handle));
+    if waits
+        && before.is_none_or(|old| {
+            view.as_ref()
+                .is_some_and(|new| super::kin::kin(old, new) != super::kin::Kin::Unlike)
+        })
+    {
+        return Slot::Kept;
+    }
+    let shows = if waits { None } else { shows };
     let made = shows.is_some();
     if let (Some(old), Some(new)) = (before, view.as_ref()) {
         let kept = if !made && registry_waits_for(new) {
@@ -1284,6 +1316,42 @@ fn held_for(shows: Option<&Shows>, old: &TitleView, new: &TitleView, handle: usi
     }
     standin::hold(handle, copy);
     true
+}
+
+/// Whether the slot at title handle `handle`, made from `new`, a view the
+/// texture events serve, waits for its texture's copy: holds on, no list
+/// readying the slot and no bake making it, and the view not made for want
+/// of a copy, or made of a copy no upload has filled, whose hold is noted so
+/// the slot is made again once it is. Such a slot keeps what it showed, its
+/// old picture or nothing, as a list sent before may read it by index while
+/// the copy's upload is still on its way.
+fn events_wait(shows: Option<&Shows>, new: &TitleView, handle: usize) -> bool {
+    if READIED.get()
+        || copies::baking()
+        || !standin::holds()
+        || !crate::resource::events::takes(new)
+    {
+        return false;
+    }
+    match shows {
+        None => uncopied(new),
+        Some(Shows {
+            held: Some(Held::Texture(copy)),
+        }) if !copies::shown_yet(copy) => {
+            standin::hold(handle, copy);
+            true
+        }
+        Some(_) => false,
+    }
+}
+
+/// Whether the placed view `view` names a texture with no copy yet.
+fn uncopied(view: &TitleView) -> bool {
+    let TitleView::Placed { resource, view, .. } = view else {
+        return false;
+    };
+    placed_texture(placed_address(view), resource)
+        .is_some_and(|object| unsafe { copies::copy_of(object, Ask::Peek) }.is_none())
 }
 
 /// Whether `new`, a view of a token's texture, `shows` a stand-in, the

@@ -56,8 +56,8 @@ use super::trail::{self, Note, What};
 use super::words::{BoundHeap, HostWords};
 use crate::descriptor::heap::DescriptorHeap;
 use crate::descriptor::pc::{
-    PcHeap, constant_view, heaps_bound, make_slot_at, make_slot_kept, readable, rebuild_slot,
-    stride_word, view_address,
+    PcHeap, constant_view, heaps_bound, make_slot_at, make_slot_kept, readable, readied_by_list,
+    rebuild_slot, stride_word, view_address,
 };
 use crate::descriptor::record::{self, VIEW_TAG};
 use crate::descriptor::view::TitleView;
@@ -600,7 +600,7 @@ impl Heaps for CardHeaps<'_> {
                 continue;
             };
             if let Some(pc) = heap.card_ref() {
-                rebuild_slot(self.host, pc, heap, slot, true);
+                readied_by_list(|| rebuild_slot(self.host, pc, heap, slot, true));
             }
             let key = unsafe { record::read(address, VIEW_TAG) }
                 .map_or(0, |(i, g)| u64::from(g) << 32 | u64::from(i));
