@@ -574,6 +574,34 @@ pub fn each_visible(mut visit: impl FnMut(&DescriptorHeap)) {
     }
 }
 
+/// Takes a reference to the shader-visible title heap whose state is
+/// `heap`, for work that reads it after the call that named it has
+/// returned: the heap object's address, to give back with [`let_go`].
+pub fn hold(heap: &DescriptorHeap) -> usize {
+    let object = Object::<DescriptorHeap>::address_of(heap);
+    unsafe { object::add_ref(std::ptr::with_exposed_provenance_mut(object)) };
+    object
+}
+
+/// Gives back the reference [`hold`] took of the heap object at `object`:
+/// the heap goes now when the title let it go meanwhile.
+///
+/// # Safety
+///
+/// `object` is a heap [`hold`] took a reference to, given back once.
+pub unsafe fn let_go(object: usize) {
+    unsafe { object::release::<DescriptorHeap>(std::ptr::with_exposed_provenance_mut(object)) };
+}
+
+/// The state of the heap object at `object` that [`hold`] holds.
+///
+/// # Safety
+///
+/// `object` is a heap a reference is held to for at least `'a`.
+pub unsafe fn held<'a>(object: usize) -> &'a DescriptorHeap {
+    unsafe { Object::<DescriptorHeap>::state(std::ptr::with_exposed_provenance(object)) }
+}
+
 /// The card side of the title heap object at `heap`, made at its first
 /// asking, as draws ask for the heaps they bind.
 ///

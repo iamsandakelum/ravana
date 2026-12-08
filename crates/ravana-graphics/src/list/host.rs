@@ -24,7 +24,7 @@ use windows::Win32::Graphics::Direct3D12::{
 };
 use windows::core::Interface;
 
-use crate::descriptor::pc::PcHeap;
+use crate::descriptor::pc::{Held, PcHeap};
 use crate::error::{GraphicsError, check};
 use crate::host::Host;
 use crate::memory;
@@ -306,12 +306,68 @@ impl Taken {
     /// will read now, keeping the rest.
     fn trim(&mut self) {
         if self.used < self.count {
-            self.heap.give_back_taken(
-                self.first + self.used,
-                (0, self.count - self.used),
-                self.sent,
+            let rest = self.count - self.used;
+            self.heap.give_back_runs(
+                &[(self.first + self.used, rest)],
+                if self.sent { rest } else { 0 },
             );
             self.count = self.used;
+        }
+    }
+}
+
+/// One heap's part of [`SlotReturns`]: the heap, its runs, each its first
+/// slot and count, and how many of their slots went to the card.
+#[derive(Debug)]
+struct HeapReturns {
+    /// The heap.
+    heap: Arc<PcHeap>,
+    /// The runs.
+    runs: Vec<(u32, u32)>,
+    /// The slots of them sent to the card.
+    flew: u32,
+}
+
+/// Scratch slots lists hand back together once the card has run them, by
+/// heap, given back in one step under one lock of each heap's ring rather
+/// than run by run.
+#[derive(Debug, Default)]
+pub struct SlotReturns {
+    /// Each heap's runs.
+    heaps: Vec<HeapReturns>,
+}
+
+impl SlotReturns {
+    /// Adds the slots of `taken`.
+    fn add(&mut self, taken: Taken) {
+        let flew = if taken.sent { taken.count } else { 0 };
+        let run = (taken.first, taken.count);
+        match self
+            .heaps
+            .iter_mut()
+            .find(|returns| Arc::ptr_eq(&returns.heap, &taken.heap))
+        {
+            Some(returns) => {
+                returns.runs.push(run);
+                returns.flew += flew;
+            }
+            None => self.heaps.push(HeapReturns {
+                heap: taken.heap,
+                runs: vec![run],
+                flew,
+            }),
+        }
+    }
+
+    /// The runs held, of every heap.
+    pub fn runs(&self) -> usize {
+        self.heaps.iter().map(|returns| returns.runs.len()).sum()
+    }
+
+    /// Gives every run back to its heap, one step a heap.
+    pub fn give_back(self) {
+        for returns in self.heaps {
+            returns.heap.give_back_runs(&returns.runs, returns.flew);
         }
     }
 }
@@ -363,6 +419,9 @@ pub struct HostList {
     /// Scratch descriptor slots its commands read, taken in blocks it
     /// carves its tables from, given back once it has run.
     slots: Vec<Taken>,
+    /// What the views made in its scratch slots keep alive, kept until it
+    /// is reset, after its slots have gone back.
+    shown: Vec<Held>,
     /// What its indirect executions' clamps keep: budget and scratch
     /// (spec 06 2.6).
     pub indirect: crate::draw::clamp::ListIndirect,
@@ -406,6 +465,9 @@ pub struct HostList {
     /// The write locks opened on buffer objects as it last looked for the
     /// open ones its heaps show.
     opened_seen: u64,
+    /// The heap buffer passes begun at its binds that run as jobs, each
+    /// with the place among its steps where the ranges it finds are asked.
+    coming: Vec<(usize, crate::draw::heap_pass::Coming)>,
     /// The value of the submit fence its last submission was given; 0 when
     /// it has gone in none since its last reset.
     sent_under: u64,
@@ -615,13 +677,7 @@ fn refresh_in(
     copy: &Arc<memory::copy::Copy>,
     (address, length): (u64, u64),
 ) {
-    if copy.is_fed() {
-        if let Some(object) = copy.object().filter(|object| object.lock_open())
-            && !open_uses.iter().any(|known| Arc::ptr_eq(known, &object))
-        {
-            memory::uploaded::used_open();
-            open_uses.push(object);
-        }
+    if fed_use(open_uses, copy) {
         return;
     }
     let end = address.saturating_add(length);
@@ -632,13 +688,35 @@ fn refresh_in(
         *to = (*to).max(end);
         return;
     }
-    memory::owned::note_read(memory::taken::Reader::Refresh, address, length);
     refreshing.insert(copy.serial(), steps.len());
-    steps.push(Step::Refresh {
+    steps.push(refresh_step(copy, (address, length)));
+}
+
+/// Whether `copy` is the title's graphics heap fed on the card, which no
+/// refresh brings up: then the buffer object behind it, when a write lock
+/// on it is open, is noted among `open_uses`, once.
+fn fed_use(open_uses: &mut Vec<Arc<memory::uploaded::Object>>, copy: &memory::copy::Copy) -> bool {
+    if !copy.is_fed() {
+        return false;
+    }
+    if let Some(object) = copy.object().filter(|object| object.lock_open())
+        && !open_uses.iter().any(|known| Arc::ptr_eq(known, &object))
+    {
+        memory::uploaded::used_open();
+        open_uses.push(object);
+    }
+    true
+}
+
+/// A new step bringing `length` bytes of `copy` from `address` up to date,
+/// the read noted as a refresh's.
+fn refresh_step(copy: &Arc<memory::copy::Copy>, (address, length): (u64, u64)) -> Step {
+    memory::owned::note_read(memory::taken::Reader::Refresh, address, length);
+    Step::Refresh {
         copy: Arc::clone(copy),
         from: address,
-        to: end,
-    });
+        to: address.saturating_add(length),
+    }
 }
 
 impl HostList {
@@ -678,6 +756,7 @@ impl HostList {
             states: Vec::new(),
             state_places: Places::default(),
             slots: Vec::new(),
+            shown: Vec::new(),
             indirect: crate::draw::clamp::ListIndirect::default(),
             scratch: crate::draw::scratch::Scratch::default(),
             tables: crate::draw::tables::FreshTables::default(),
@@ -692,6 +771,7 @@ impl HostList {
             read_back: Vec::new(),
             open_uses: Vec::new(),
             opened_seen: 0,
+            coming: Vec::new(),
             sent_under: 0,
             uploads: Vec::new(),
             upload_places: Places::default(),
@@ -1348,6 +1428,21 @@ impl HostList {
         self.slots.iter().map(|taken| taken.count).sum()
     }
 
+    /// Keeps `shown`, what a view made in one of its scratch slots keeps
+    /// alive, until it is reset: its slots go back once the card has run
+    /// it, with nothing to let go of slot by slot.
+    pub fn keep_shown(&mut self, shown: Option<Held>) {
+        if let Some(shown) = shown {
+            self.shown.push(shown);
+        }
+    }
+
+    /// How many things the views made in its scratch slots keep alive
+    /// that it keeps.
+    pub fn shown_kept(&self) -> usize {
+        self.shown.len()
+    }
+
     /// The scratch slot of a one-view table this list made showing `view`,
     /// to bind again, as the spec keeps one slot per address a list binds.
     pub fn one_view(&self, view: &OneView) -> Option<u32> {
@@ -1433,6 +1528,51 @@ impl HostList {
             memory::uploaded::used_open();
             self.open_uses.push(object);
         }
+    }
+
+    /// Notes a heap buffer pass begun at this place among its calls that
+    /// runs as a job: the ranges it finds are asked at this place among its
+    /// steps once its submission is prepared, [`HostList::take_pass_finds`].
+    pub fn pass_coming(&mut self, coming: crate::draw::heap_pass::Coming) {
+        self.coming.push((self.steps.len(), coming));
+    }
+
+    /// Whether a heap buffer pass begun at its binds still runs as a job.
+    pub fn has_coming(&self) -> bool {
+        !self.coming.is_empty()
+    }
+
+    /// Asks what the heap buffer passes begun at its binds as jobs found,
+    /// each waited for only while its job runs, as its submission is
+    /// prepared and before anything reads its steps: the ranges asked at
+    /// the place among its steps where the pass began, as
+    /// [`HostList::refresh`] asks them, those of the fed heap noting their
+    /// open objects instead, and the open buffer objects behind them noted.
+    /// Refreshes asked after this join no step asked before. Nothing when no
+    /// pass was begun.
+    pub fn take_pass_finds(&mut self) {
+        if self.coming.is_empty() {
+            return;
+        }
+        let mut added = 0;
+        for (at, coming) in std::mem::take(&mut self.coming) {
+            let asked = coming.wait();
+            let mut found = Vec::with_capacity(asked.spans.len());
+            for (copy, from, to) in &asked.spans {
+                if to > from && !fed_use(&mut self.open_uses, copy) {
+                    found.push(refresh_step(copy, (*from, to - from)));
+                }
+            }
+            for object in asked.objects {
+                if object.in_class() && object.lock_open() {
+                    self.note_open_use(object);
+                }
+            }
+            let place = (at + added).min(self.steps.len());
+            added += found.len();
+            self.steps.splice(place..place, found);
+        }
+        self.refreshing.clear();
     }
 
     /// Whether a write lock opened on a buffer object since it last asked,
@@ -1777,22 +1917,27 @@ impl HostList {
         super::pending::prepare(&[self])
     }
 
-    /// Gives back every scratch slot the list took.
+    /// Gives back every scratch slot the list took, in one step a heap.
     fn give_back_slots(&mut self) {
+        let mut returns = SlotReturns::default();
+        self.hand_back_slots(&mut returns);
+        returns.give_back();
+    }
+
+    /// Hands every scratch slot the list took to `returns`, which gives
+    /// them back with the slots of other lists in one step a heap.
+    pub fn hand_back_slots(&mut self, returns: &mut SlotReturns) {
         for taken in self.slots.drain(..) {
-            taken
-                .heap
-                .give_back_taken(taken.first, (taken.used, taken.count), taken.sent);
+            returns.add(taken);
         }
     }
 
-    /// Lets go, once the card has run it, of what it holds only while it
-    /// may run, spec 05 3.25.3: its scratch slots given back, and the
-    /// tables and one-view tables made in them forgotten, as nothing is
-    /// recorded into it before its reset; the rest waits for the reset.
+    /// Lets go, once the card has run it, of its scratch slots alone, spec
+    /// 05 3.25.3, given back in one step a heap: the tables and one-view
+    /// tables made in them are forgotten, and what their views keep alive
+    /// let go of, at its reset, off the thread that gives slots back, as
+    /// nothing is recorded into it before then.
     pub fn let_slots_go(&mut self) {
-        self.tables.reset();
-        self.one_views.clear();
         self.give_back_slots();
     }
 
@@ -1962,6 +2107,7 @@ impl HostList {
             && self.states.is_empty()
             && self.slots.is_empty()
             && self.steps.is_empty()
+            && self.coming.is_empty()
             && self.declared.is_empty()
             && self.read_back.is_empty()
             && self.uploads.is_empty()
@@ -1986,6 +2132,7 @@ impl HostList {
         self.read_back.clear();
         self.open_uses.clear();
         self.opened_seen = 0;
+        self.coming.clear();
         self.uploads.clear();
         self.upload_places.clear();
         self.kept.clear();
@@ -1999,6 +2146,7 @@ impl HostList {
         self.handed.clear();
         self.give_back_pooled();
         self.give_back_slots();
+        self.shown.clear();
         self.worked = false;
         self.upscale = None;
         self.hudless = None;
@@ -2051,7 +2199,7 @@ impl HostList {
 
     /// Takes the indirect budget's words its last run left, as it is
     /// submitted again.
-    pub fn submitting(&self) -> [u32; 5] {
+    pub fn submitting(&self) -> [u32; crate::draw::clamp::BUDGET_LENGTH] {
         self.indirect.submitting()
     }
 

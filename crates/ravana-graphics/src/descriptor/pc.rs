@@ -40,7 +40,7 @@ use super::VIEWS;
 use super::heap::DescriptorHeap;
 use super::record::{self, VIEW_TAG};
 use super::sampler::pc_sampler;
-use super::scratch::Scratch;
+use super::scratch::{Patience, Scratch};
 use super::standin;
 use super::table;
 use super::view::TitleView;
@@ -195,6 +195,9 @@ pub struct PcHeap {
     built: Box<[AtomicU64]>,
     /// Its scratch slots.
     scratch: Scratch,
+    /// The scratch slots work recorded ahead of the title's submission
+    /// leaves free for the work the submission line waits for.
+    reserve: u32,
     /// A view heap's stride table, spec 05 3.14.7 and 3.27: a dword per
     /// slot in upload memory shaders read, as many as [`stride_bytes`]
     /// gives; none for samplers or when the host gave no memory.
@@ -206,11 +209,15 @@ pub struct PcHeap {
     /// or making it null, holds the slot's gate, so no other thread's view,
     /// stride word or held copy comes between its own.
     gates: Box<[Mutex<()>]>,
+    /// Scratch slots among those `held` keeps something for: none while
+    /// every list keeps what its scratch slots show itself, so slots given
+    /// back are let go of with no look at `held`.
+    scratch_holds: AtomicU64,
 }
 
 /// What a shard of a heap's slots keeps alive, by slot, hashed through
-/// `Spread` of the lists: the scratch slots of every list the card
-/// has run are let go of one by one on the relay.
+/// `Spread` of the lists: the mirrored slots', as a list keeps what its
+/// own scratch slots show.
 type HeldBySlot = HashMap<u32, Held, std::hash::BuildHasherDefault<crate::list::host::Spread>>;
 
 /// The shards a heap's held copies and gates are kept in: a slot's is its
@@ -313,38 +320,60 @@ impl PcHeap {
         }
     }
 
-    /// Takes `count` scratch slots in a row, spec 05 3.25.1 and 3.25.4: the
-    /// first of them as a slot of the heap, from its first scratch slot; where
-    /// no such run is free while lists on the card hold enough slots, they
-    /// are waited for as the card runs those lists, for as long as
-    /// `RAVANA_SCRATCH_WAIT` lets, never on the threads that give them
-    /// back; none when no run is free by then, told at counts of refusals
-    /// that are powers of two with the slots taken and those lists on the
-    /// card hold. A list that takes them holds them until the card has run
-    /// it.
+    /// Takes `count` scratch slots in a row, spec 05 3.25.1 and 3.25.4
+    /// widened: the first of them as a slot of the heap, from its first
+    /// scratch slot. Work recorded ahead of the title's submission leaves
+    /// the reserve free. Where no such run is free, the take waits, for as
+    /// long as `RAVANA_SCRATCH_WAIT` lets, while room can come back without
+    /// it: lists on the card holding enough slots, the submission line at
+    /// work, unless this is the line's own thread, and, for work ahead,
+    /// work the line waits for being applied; never on the threads that
+    /// give slots back. Work ahead takes reserve slots when nothing more can
+    /// come. None when no run is free by then, told at counts of refusals
+    /// that are powers of two with the slots taken, those lists on the card
+    /// hold and the reserve, and noted for the call it drops. A list that
+    /// takes them holds them until the card has run it.
     pub fn take(&self, count: u32) -> Option<u32> {
+        let ahead = crate::list::thin::applying_ahead();
+        let serving = crate::queue::line::serves_here();
         let most = if crate::list::flights::lands_here() {
             Duration::ZERO
         } else {
             super::scratch::wait_most()
         };
-        let taken = self.scratch.take_waiting(count, most);
+        let coming = || {
+            (!serving && crate::queue::jobs::line_busy())
+                || (ahead && crate::list::thin::due_applying())
+        };
+        let patience = Patience {
+            most,
+            leave: if ahead { self.reserve } else { 0 },
+            coming: &coming,
+        };
+        let taken = self.scratch.take_waiting(count, patience);
+        super::scratch::note_take(taken.is_none());
         if taken.is_none() {
             static REFUSED: AtomicU64 = AtomicU64::new(0);
             let refused = REFUSED.fetch_add(1, Ordering::Relaxed) + 1;
             if refused.is_power_of_two() {
                 let (in_use, on_the_card) = self.scratch.held();
-                tracing::warn!(target: "d3d12", count, refused, in_use, on_the_card, slots = self.sizing.scratch, "no free scratch descriptor slots: a table is not made");
+                tracing::warn!(target: "d3d12", count, refused, in_use, on_the_card, reserve = self.reserve, slots = self.sizing.scratch, "no free scratch descriptor slots, and none came back in time: a table is not made");
             }
         }
         taken.map(|first| self.sizing.ring + first)
     }
 
-    /// Takes `count` scratch slots in a row as [`PcHeap::take`] does,
+    /// Takes `count` scratch slots in a row as [`PcHeap::take`] does, work
+    /// recorded ahead of the title's submission leaving the reserve free,
     /// waiting for none and saying nothing when none are free.
     pub fn take_quietly(&self, count: u32) -> Option<u32> {
+        let leave = if crate::list::thin::applying_ahead() {
+            self.reserve
+        } else {
+            0
+        };
         self.scratch
-            .take(count)
+            .take_leaving(count, leave)
             .map(|first| self.sizing.ring + first)
     }
 
@@ -392,13 +421,22 @@ impl PcHeap {
         unsafe { std::ptr::with_exposed_provenance::<u32>(at).read_volatile() }
     }
 
+    /// Whether `slot` is one of its scratch slots.
+    pub fn is_scratch(&self, slot: u32) -> bool {
+        slot.checked_sub(self.sizing.ring)
+            .is_some_and(|within| within < self.sizing.scratch)
+    }
+
     /// Keeps `held` alive for as long as slot `slot` names it, letting go
     /// of what the slot held before, spec 05 3.12 step 7.6; nothing kept
-    /// for none.
+    /// for none. A list keeps what its own scratch slots show itself
+    /// ([`HostList::keep_shown`]); one held here is counted, so the slots'
+    /// give-back lets it go.
     pub fn hold(&self, slot: u32, held: Option<Held>) {
         let Some(map) = self.held.get(shard(slot)) else {
             return;
         };
+        let adding = held.is_some();
         let before = {
             let mut map = map.lock().unwrap_or_else(PoisonError::into_inner);
             match held {
@@ -406,6 +444,17 @@ impl PcHeap {
                 None => map.remove(&slot),
             }
         };
+        if self.is_scratch(slot) {
+            match (adding, before.is_some()) {
+                (true, false) => {
+                    self.scratch_holds.fetch_add(1, Ordering::AcqRel);
+                }
+                (false, true) => {
+                    self.scratch_holds.fetch_sub(1, Ordering::AcqRel);
+                }
+                _ => {}
+            }
+        }
         drop(before);
     }
 
@@ -501,24 +550,33 @@ impl PcHeap {
     }
 
     /// Gives back `count` scratch slots from heap slot `first`, as a list
-    /// that took them does once it has run, letting go of what they held;
-    /// slots before the scratch are left alone.
+    /// that took them does once it has run; slots before the scratch are
+    /// left alone.
     pub fn give_back(&self, first: u32, count: u32) {
-        self.give_back_taken(first, (count, count), false);
+        self.give_back_runs(&[(first, count)], 0);
     }
 
-    /// Gives back `count` scratch slots from heap slot `first` as
-    /// [`PcHeap::give_back`] does, of which only the first `used` were
-    /// made and may hold anything, held by a list sent to the card when
-    /// `flew`.
-    pub fn give_back_taken(&self, first: u32, (used, count): (u32, u32), flew: bool) {
-        let Some(within) = first.checked_sub(self.sizing.ring) else {
-            return;
-        };
-        for slot in first..first.saturating_add(used.min(count)) {
-            self.hold(slot, None);
+    /// Gives back each run of scratch slots of `runs`, its first heap slot
+    /// and its count, in one step under one lock of the ring, `flew` of
+    /// their slots held by lists sent to the card: what a list's views in
+    /// them show its list keeps, so nothing is looked up slot by slot,
+    /// unless something was held here for a scratch slot, which is let go
+    /// of first. Runs before the scratch are left alone.
+    pub fn give_back_runs(&self, runs: &[(u32, u32)], flew: u32) {
+        if self.scratch_holds.load(Ordering::Acquire) > 0 {
+            for &(first, count) in runs {
+                for slot in
+                    (first..first.saturating_add(count)).filter(|&slot| self.is_scratch(slot))
+                {
+                    self.hold(slot, None);
+                }
+            }
         }
-        self.scratch.give_back(within, count, flew);
+        let ring = self.sizing.ring;
+        let within = runs
+            .iter()
+            .filter_map(|&(first, count)| Some((first.checked_sub(ring)?, count)));
+        self.scratch.give_back_runs(within, flew);
     }
 }
 
@@ -614,6 +672,7 @@ pub fn make_heap(host: &Host, kind: u32, count: u32) -> Option<PcHeap> {
     }
     HEAP_BYTES.fetch_add(heap_size(sizing.slots, increment), Ordering::Relaxed);
     let built = (0..sizing.mirrored).map(|_| AtomicU64::new(0)).collect();
+    let reserve = super::scratch::reserve_for(sizing.scratch);
     Some(PcHeap {
         heap,
         kind: host_kind,
@@ -622,7 +681,8 @@ pub fn make_heap(host: &Host, kind: u32, count: u32) -> Option<PcHeap> {
         increment,
         sizing,
         built,
-        scratch: Scratch::new(sizing.scratch),
+        scratch: Scratch::new(sizing.scratch, reserve),
+        reserve,
         strides: if views {
             factory::make(host, Kind::Upload, stride_bytes(sizing.slots))
         } else {
@@ -632,6 +692,7 @@ pub fn make_heap(host: &Host, kind: u32, count: u32) -> Option<PcHeap> {
             .map(|_| Mutex::new(HeldBySlot::default()))
             .collect(),
         gates: (0..HELD_SHARDS).map(|_| Mutex::new(())).collect(),
+        scratch_holds: AtomicU64::new(0),
     })
 }
 
@@ -908,7 +969,14 @@ pub fn rebuild_slot_with(
     let view = unsafe { view_at(handle) };
     let stale =
         crate::draw::heap_pass::slot_made_with(heap, (slot, view.as_ref(), for_draw), batch);
-    let slot_now = make_slot_in(host, pc, heap, (slot, slot), for_draw, old.as_ref());
+    let slot_now = make_slot_in(
+        host,
+        pc,
+        heap,
+        (slot, slot),
+        (for_draw, old.as_ref()),
+        |held| pc.hold(slot, held),
+    );
     let made = slot_now == Slot::Made;
     let interim = levels::take_interim();
     let standing = standin::take_noted();
@@ -1014,12 +1082,26 @@ pub fn null_slot(host: &Host, pc: &PcHeap, slot: u32, view: Option<&TitleView>, 
     pc.hold(slot, None);
 }
 
+/// What a view made into a PC slot keeps alive goes where its slot's
+/// owner keeps it: a scratch slot's to the list that took the slot, which
+/// keeps it until it is reset, given back here; any other slot's to the
+/// heap, as [`PcHeap::hold`] keeps it, none given back.
+fn kept_by_owner(pc: &PcHeap, pc_slot: u32, held: Option<Held>) -> Option<Held> {
+    if pc.is_scratch(pc_slot) {
+        return held;
+    }
+    pc.hold(pc_slot, held);
+    None
+}
+
 /// Makes the view in title slot `title_slot` of `heap` into PC slot
 /// `pc_slot` of `pc`, spec 05 3.12 and 3.13 at their plainest: built in
 /// this thread's staging slot and copied in, or the null of its kind when
 /// the record names nothing the card can show, and the slot's stride word
 /// written, under the slot's gate. A texture view makes the texture's
-/// copy only `for_draw`. Whether a view was made.
+/// copy only `for_draw`. Whether a view was made, and what a scratch
+/// slot's view keeps alive, for the list that took the slot to keep
+/// ([`HostList::keep_shown`]); any other slot's the heap keeps.
 pub fn make_slot_at(
     host: &Host,
     pc: &PcHeap,
@@ -1027,33 +1109,65 @@ pub fn make_slot_at(
     title_slot: u32,
     pc_slot: u32,
     for_draw: bool,
-) -> bool {
+) -> (bool, Option<Held>) {
     let _gate = pc.gate(pc_slot);
-    make_slot_in(host, pc, heap, (title_slot, pc_slot), for_draw, None) == Slot::Made
+    let mut shown = None;
+    let slot = make_slot_in(
+        host,
+        pc,
+        heap,
+        (title_slot, pc_slot),
+        (for_draw, None),
+        |held| shown = kept_by_owner(pc, pc_slot, held),
+    );
+    (slot == Slot::Made, shown)
+}
+
+/// What [`make_slot_kept`] made of a scratch slot: what its view keeps
+/// alive, for the list that took the slot to keep, and, when it was made
+/// whole, with no stand-in and no levels in waiting, its stride word for
+/// the kept table's entry, none for a view the kept table cannot stand
+/// for.
+#[derive(Debug)]
+pub struct KeptSlot {
+    /// What the view keeps alive.
+    pub shown: Option<Held>,
+    /// The stride word, when the kept table may stand for the view.
+    pub whole: Option<u32>,
 }
 
 /// [`make_slot_at`] for a table made afresh kept across lists: the view
-/// also copied to `kept`, a slot of the heap of kept tables, and, when it
-/// was made whole, with no stand-in and no levels in waiting, its stride
-/// word and what it holds given back for the kept table's entry; none for
-/// a view the kept table cannot stand for.
+/// also copied to `kept`, a slot of the heap of kept tables, with what it
+/// keeps alive and, made whole, its stride word for the kept table's
+/// entry.
 pub fn make_slot_kept(
     host: &Host,
     pc: &PcHeap,
     heap: &DescriptorHeap,
     (title_slot, pc_slot): (u32, u32),
     kept: D3D12_CPU_DESCRIPTOR_HANDLE,
-) -> Option<(u32, Option<Held>)> {
+) -> KeptSlot {
     let _gate = pc.gate(pc_slot);
     levels::take_interim();
     standin::take_noted();
-    let made = make_slot_in(host, pc, heap, (title_slot, pc_slot), true, None) == Slot::Made;
+    let mut shown = None;
+    let made = make_slot_in(
+        host,
+        pc,
+        heap,
+        (title_slot, pc_slot),
+        (true, None),
+        |held| shown = kept_by_owner(pc, pc_slot, held),
+    ) == Slot::Made;
     let interim = levels::take_interim();
     let standing = standin::take_noted();
     let device = host.device();
-    let staging = staging_slot(device, pc.kind)?;
+    let Some(staging) = staging_slot(device, pc.kind) else {
+        return KeptSlot { shown, whole: None };
+    };
     unsafe { device.CopyDescriptorsSimple(1, kept, staging, pc.kind) };
-    (made && !interim && standing.is_none()).then(|| (pc.stride(pc_slot), pc.held(pc_slot)))
+    let whole = (made && !interim && standing.is_none()).then(|| pc.stride(pc_slot));
+    KeptSlot { shown, whole }
 }
 
 /// Moved whenever an event makes slots again or null, as what a record's
@@ -1082,17 +1196,19 @@ enum Slot {
     Kept,
 }
 
-/// [`make_slot_at`] with the gate of the PC slot held: the slot keeps
-/// alive the very copy its view was made over. A view that cannot be made
-/// yet, not `for_draw`, leaves a slot showing `before` as it is where
-/// [`super::kin::keeps`] says so, spec 05 3.12.
+/// [`make_slot_at`] with the gate of the PC slot held: the very copy the
+/// view was made over, or none for a null, handed to `keep` as the slot is
+/// written, to be kept alive while the slot names it. A view that cannot
+/// be made yet, not `for_draw`, leaves a slot showing `before` as it is
+/// where [`super::kin::keeps`] says so, spec 05 3.12, `keep` not called,
+/// as it is not when nothing is written.
 fn make_slot_in(
     host: &Host,
     pc: &PcHeap,
     heap: &DescriptorHeap,
     (title_slot, pc_slot): (u32, u32),
-    for_draw: bool,
-    before: Option<&TitleView>,
+    (for_draw, before): (bool, Option<&TitleView>),
+    keep: impl FnOnce(Option<Held>),
 ) -> Slot {
     let Some(handle) = heap.handle(title_slot) else {
         return Slot::Null;
@@ -1136,7 +1252,7 @@ fn make_slot_in(
     if pc.kind != D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER {
         pc.set_stride(pc_slot, if made { stride_word(view.as_ref()) } else { 0 });
     }
-    pc.hold(pc_slot, shows.and_then(|shows| shows.held));
+    keep(shows.and_then(|shows| shows.held));
     if made { Slot::Made } else { Slot::Null }
 }
 
@@ -1393,7 +1509,7 @@ pub fn readable(host: &Host, list: &mut HostList, heap: &DescriptorHeap, slot: u
 /// The views a clear of the title's unordered view `view` on `list` reads,
 /// as D3D12 asks for them: the view made in this thread's staging slot,
 /// which the clear reads as it is recorded, and copied into scratch slot
-/// `slot` of the view heap `pc`, which it may read as it runs, the slot
+/// `slot` of the view heap `pc`, which it may read as it runs, the list
 /// keeping alive the copy it shows; beside the staging slot's handle, the
 /// PC resource the view is over. The copy the view writes is made written
 /// by the list first, as a dispatch storing through the view makes it: a
@@ -1444,7 +1560,7 @@ pub fn clear_view(
             D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
         );
     };
-    pc.hold(slot, Some(held));
+    list.keep_shown(kept_by_owner(pc, slot, Some(held)));
     Some((staging, resource))
 }
 

@@ -21,8 +21,8 @@ use ravana_core::switches::{Flag, Rule};
 use super::buffers::{CONSTANT_ALIGNMENT, Held};
 
 /// Whether constants are on 256 bytes and bound in place:
-/// `RAVANA_CONSTANTS_ALIGNED`, only with 1.
-static CONSTANTS_ALIGNED: Flag = Flag::new("RAVANA_CONSTANTS_ALIGNED", Rule::OnlyIfOne);
+/// `RAVANA_CONSTANTS_ALIGNED`, on unless 0.
+static CONSTANTS_ALIGNED: Flag = Flag::new("RAVANA_CONSTANTS_ALIGNED", Rule::OnUnlessZero);
 
 /// Where a table's constant view reads its constants.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

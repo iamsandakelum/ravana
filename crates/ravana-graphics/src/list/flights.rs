@@ -23,7 +23,7 @@ use std::time::{Duration, Instant};
 
 use ravana_core::switches::{Flag, Number, Rule};
 
-use super::host::Deferred;
+use super::host::{Deferred, SlotReturns};
 use super::wait::{ValueWait, compares};
 use crate::host::Host;
 use crate::memory::copy::Copy;
@@ -70,12 +70,13 @@ pub trait Lands: Send {
     /// The plan of what its shaders wrote, taken out; none the second time.
     fn plan(&mut self) -> Option<crate::memory::back::Plan>;
 
-    /// Lets go, the card having run its lists, of what they hold only
-    /// while they may run, their scratch descriptor slots, spec 05 3.25.3:
-    /// on the relay, before the rest of its landing, and where the lander
-    /// takes that rest, once the signals of its batch are set; nothing
-    /// unless it says.
-    fn ran(&mut self) {}
+    /// Hands to `returns`, the card having run its lists, what they hold
+    /// only while they may run, their scratch descriptor slots, spec 05
+    /// 3.25.3, which the relay gives back with those of its whole batch in
+    /// one step a heap: on the relay, before the rest of its landing, and
+    /// where the lander takes that rest, once the signals of its batch are
+    /// set; nothing unless it says.
+    fn ran(&mut self, _returns: &mut SlotReturns) {}
 
     /// Lands what title memory, and the binds of the submissions after it,
     /// must find of it once every plan of its batch is in title memory,
@@ -1047,7 +1048,8 @@ fn landable(items: &VecDeque<Item>, finished: u64) -> usize {
 /// shows of each flight landed, with the rest of its landing unless the
 /// lander takes that, and each signal set, how long after `taken`
 /// counted; then what the lists of the flights left to the lander held
-/// only while they could run let go, timed; then the line's written
+/// only while they could run let go, their scratch slots given back in one
+/// step a heap for the whole batch, timed; then the line's written
 /// memory made again of what is left, the waiters told and the helper
 /// poked; and last, with `RAVANA_LANDER=1`, the rest of each flight's
 /// landing handed to the lander.
@@ -1085,7 +1087,9 @@ fn land(host: &Host, mut items: Vec<Item>, taken: Instant) {
                 if lander {
                     rest.push(flown.land);
                 } else {
-                    flown.land.ran();
+                    let mut returns = SlotReturns::default();
+                    flown.land.ran(&mut returns);
+                    returns.give_back();
                     flown.land.land(host);
                 }
                 COUNTS[1].fetch_add(1, Ordering::Relaxed);
@@ -1101,9 +1105,11 @@ fn land(host: &Host, mut items: Vec<Item>, taken: Instant) {
         }
     }
     let letting_go = Instant::now();
+    let mut returns = SlotReturns::default();
     for landing in &mut rest {
-        landing.ran();
+        landing.ran(&mut returns);
     }
+    returns.give_back();
     COUNTS[11].fetch_add(
         u64::try_from(letting_go.elapsed().as_micros()).unwrap_or(u64::MAX),
         Ordering::Relaxed,

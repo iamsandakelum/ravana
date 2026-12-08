@@ -656,7 +656,7 @@ void apply_decal(Choice choice, Pixel p, uint decal, inout Blend blend)
 
     precise float edge = distance + asfloat(0xbf266666u);
     precise float strength = fused(colour.w, high_half(part.b.y), 0.0f);
-    edge = saturate(legacy(asfloat(0x4036db6eu), -edge) + 1.0f);
+    edge = saturate(fused(asfloat(0x4036db6eu), -edge, 1.0f));
     strength = legacy(strength, coverage);
     strength = legacy(strength, edge);
     precise float3 normal = decal_normal(p, map, step_x, step_y, low_half(part.d.x), coverage);
@@ -816,7 +816,7 @@ Pixel gather_pixel(uint thread, uint tile, uint word)
     precise float bary_z = float(texel.z & 0xffffffu), bary_w = float(texel.w & 0xffffffu);
     precise float weight0 = saturate(bary_unit * bary_z);
     precise float weight1 = saturate(bary_unit * bary_w);
-    precise float weight2 = saturate(-bary_z * bary_unit + 1.0f) - weight1;
+    precise float weight2 = saturate(fused(-bary_z, bary_unit, 1.0f)) - weight1;
     precise float ray_x = fused(xx, clip_x, fused(clip_y, xy, xw));
     precise float ray_y = fused(yx, clip_x, fused(yy, clip_y, yw));
     precise float ray_z = fused(zx, clip_x, fused(zy, clip_y, zw));

@@ -6,7 +6,9 @@
 //! reads of the levels land in transient buffers of the layer's; once every
 //! byte of a buffer has landed, the worker that brought the last bytes
 //! detiles the levels it holds into upload memory and queues their upload
-//! into a texture made for that change; at the change's completion card
+//! into a texture made for that change, made there and then with
+//! `RAVANA_LEVELS_AHEAD=1` while the card has room, else by the drain that
+//! sends the upload; at the change's completion card
 //! copies bring over the levels it keeps from the token's texture, and the
 //! token shows the new texture from the drain that sends its copies. The
 //! title's streaming decisions, stamps, lists and pool count stay its own.
@@ -67,6 +69,12 @@ static KEPT_LEVELS: Flag = Flag::new("RAVANA_KEPT_LEVELS", Rule::OnUnlessZero);
 /// `RAVANA_KEPT_CHECK`: `1` still reads and detiles the levels a kept
 /// texture answered, comparing them with it piece by piece.
 static KEPT_CHECK: Flag = Flag::new("RAVANA_KEPT_CHECK", Rule::OnlyIfOne);
+
+/// `RAVANA_LEVELS_AHEAD`, on unless `0`: the texture a token's levels are
+/// uploaded into is made on the worker that detiled them, while the card has room,
+/// so the drain on the submitting thread only records copies and barriers;
+/// the drain still makes any it finds unmade.
+static LEVELS_AHEAD: Flag = Flag::new("RAVANA_LEVELS_AHEAD", Rule::OnUnlessZero);
 
 /// The bit every token has set and no canonical address has.
 pub const TOKEN_BIT: u64 = 1 << 62;
@@ -201,6 +209,11 @@ pub enum Count {
     /// Textures whose slots were made again once the textures after them
     /// were ahead of every reader.
     Remade,
+    /// Textures made by the worker that detiled the levels uploaded into
+    /// them, `RAVANA_LEVELS_AHEAD`.
+    MadeAhead,
+    /// Textures a drain made, finding them unmade.
+    MadeByDrain,
     /// Resource objects asked for at a token, none made.
     ObjectsAsked,
     /// Pieces read again for a texture the store answered that matched it.
@@ -432,6 +445,9 @@ pub struct Layer {
     /// Whether the levels a texture of the store answered are still read,
     /// detiled and compared with it.
     check: bool,
+    /// Whether the texture levels are uploaded into is made by the worker
+    /// that detiled them.
+    ahead: bool,
 }
 
 impl Layer {
@@ -445,6 +461,7 @@ impl Layer {
             counts: Counts::new(),
             keep,
             check: false,
+            ahead: false,
         }
     }
 
@@ -454,6 +471,36 @@ impl Layer {
     pub fn checking(mut self, check: bool) -> Self {
         self.check = check;
         self
+    }
+
+    /// The layer, the texture levels are uploaded into made by the worker
+    /// that detiled them when `ahead`, [`Layer::make_ahead`].
+    #[must_use]
+    pub fn making_ahead(mut self, ahead: bool) -> Self {
+        self.ahead = ahead;
+        self
+    }
+
+    /// Makes on this thread, which detiled levels to upload into `levels`,
+    /// the texture they go into, while the layer makes them ahead, the card
+    /// has room and a host device is there, so the drain on the submitting
+    /// thread finds it made and only records its copies and barriers:
+    /// counted when made. Left to the drain, which trims the kept textures
+    /// first, while the card has no room.
+    fn make_ahead(&self, levels: &Levels) {
+        if !self.ahead
+            || levels.made().is_some()
+            || levels.unmade()
+            || !crate::resource::room::has_room()
+        {
+            return;
+        }
+        let Some(host) = crate::host::made() else {
+            return;
+        };
+        if levels.texture(host).is_some() {
+            self.counts.add(Count::MadeAhead, 1);
+        }
     }
 
     /// Whether complete textures are kept.
@@ -935,7 +982,12 @@ impl Layer {
             detile::detile(work.levels.shape(), &read, staging)
         };
         match outcome {
-            Detile::Done(detiled) => self.finish(work, detiled),
+            Detile::Done(detiled) => {
+                if !work.found && detiled.upload.is_some() {
+                    self.make_ahead(&work.levels);
+                }
+                self.finish(work, detiled);
+            }
             Detile::NoMemory => {
                 self.counts.add(Count::NoUpload, 1);
                 self.deferred
@@ -1288,11 +1340,15 @@ pub struct Gauges {
 }
 
 /// The run's layer, keeping complete textures unless
-/// `RAVANA_KEPT_LEVELS=0` and comparing the levels a kept texture answered
-/// with it at `RAVANA_KEPT_CHECK=1`; tokens are handed out only with the
-/// card levels.
-static LAYER: LazyLock<Layer> =
-    LazyLock::new(|| Layer::new(KEPT_LEVELS.on()).checking(KEPT_CHECK.on()));
+/// `RAVANA_KEPT_LEVELS=0`, comparing the levels a kept texture answered
+/// with it at `RAVANA_KEPT_CHECK=1`, and making the textures levels go
+/// into where they were detiled at `RAVANA_LEVELS_AHEAD=1`; tokens are
+/// handed out only with the card levels.
+static LAYER: LazyLock<Layer> = LazyLock::new(|| {
+    Layer::new(KEPT_LEVELS.on())
+        .checking(KEPT_CHECK.on())
+        .making_ahead(LEVELS_AHEAD.on())
+});
 
 /// The run's layer.
 pub fn layer() -> &'static Layer {

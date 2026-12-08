@@ -99,9 +99,16 @@ const OWN_PROCESS: &str = "RAVANA_TEST_OWN_PROCESS";
 /// compiler faulted on beside other tests' work, so that the tests running
 /// beside them in the shared process cannot be ended by them.
 pub(crate) fn in_own_process(name: &str) {
+    in_own_process_with(name, &[]);
+}
+
+/// [`in_own_process`], the process given the environment variables
+/// `variables` besides: for tests of switches read once a run.
+pub(crate) fn in_own_process_with(name: &str, variables: &[(&str, &str)]) {
     let output = std::process::Command::new(std::env::current_exe().unwrap())
         .args([name, "--exact", "--test-threads=1", "--nocapture"])
         .env(OWN_PROCESS, name)
+        .envs(variables.iter().copied())
         .output()
         .unwrap();
     assert!(

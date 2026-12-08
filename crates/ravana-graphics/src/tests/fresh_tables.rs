@@ -1,26 +1,28 @@
 //! Spec 06 3.6.2 step 3 on the card: a table holding a constant buffer
 //! off 256 bytes made afresh in scratch slots of the view heap's PC heap,
 //! its constants filled into the list's scratch at submission, found
-//! again by its records until the list writes title memory; and spec 05
-//! 3.16 through such a table: only the entries its program reads leave
-//! the pick backlog.
+//! again by its records until the list writes title memory; spec 05 3.16
+//! through such a table: only the entries its program reads leave the
+//! pick backlog; and what such a table's views keep alive kept by its list.
 
 use std::ffi::c_void;
 
 use ravana_programs::native::ResourceKind;
-use windows::Win32::Graphics::Direct3D12::ID3D12DescriptorHeap;
+use windows::Win32::Graphics::Direct3D12::{ID3D12DescriptorHeap, ID3D12Resource};
 use windows::core::Interface;
 
 use super::method;
 use crate::descriptor::heap::{DescriptorHeap, create, heap_of};
 use crate::descriptor::view::TitleView;
-use crate::descriptor::write::constant;
+use crate::descriptor::write::{constant, shader_resource};
 use crate::draw::binder::{DESCRIPTOR_BYTES, Fresh, Heaps};
 use crate::draw::heap_pass::{forget_heap, slot_made, state_of};
 use crate::draw::plan::{Entry, SlotPlan};
 use crate::draw::run::CardHeaps;
 use crate::list::host::{HostList, Step};
 use crate::object::{Object, S_OK};
+use crate::resource::formats::ResourceDescription;
+use crate::resource::objects::create_at;
 
 /// A method taking only the object and giving a count.
 type Count = unsafe extern "system" fn(*mut c_void) -> u32;
@@ -237,4 +239,97 @@ fn tables_take_out_only_what_they_read() {
     drop(list);
     forget_heap(state);
     assert_eq!(unsafe { release(views) }, 0);
+}
+
+/// A table made afresh over a title slot showing a buffer view leaves what
+/// its view keeps alive, the buffer's copy, with the list that made it,
+/// none of its scratch slots among the heap's own holds; the list keeps it
+/// once the card has run it and its slots are back, and lets go of it at
+/// its reset.
+#[test]
+fn tables_leave_what_they_show_with_their_list() {
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let views = view_heap(16);
+    let release: Count = unsafe { method(views, 0x10) };
+    let Some(host) = crate::host::host() else {
+        assert_eq!(unsafe { release(views) }, 0);
+        return;
+    };
+    let state = unsafe { Object::<DescriptorHeap>::state(views) };
+    let title = vec![0_u8; 8192];
+    let start = title.as_ptr().expose_provenance() as u64;
+    let description = ResourceDescription {
+        dimension: 1,
+        width: 8192,
+        height: 1,
+        depth_or_array: 1,
+        mips: 1,
+        samples: 1,
+        layout: 1,
+        ..ResourceDescription::default()
+    };
+    let mut object = std::ptr::null_mut();
+    let created = unsafe {
+        create_at(
+            std::ptr::null_mut(),
+            start,
+            &raw const description,
+            0,
+            std::ptr::null(),
+            &ID3D12Resource::IID,
+            &raw mut object,
+        )
+    };
+    assert_eq!(created, S_OK);
+    let typed: [u32; 10] = [41, 1, 0x1688, 0, 0, 0, 64, 0, 0, 0];
+    let handle = state.handle(4).unwrap();
+    unsafe { shader_resource(std::ptr::null_mut(), object, &raw const typed, handle) };
+    let plan = SlotPlan {
+        slot: 1,
+        cbv: false,
+        uav: false,
+        highest: 0,
+        entries: vec![Entry {
+            offset: 0,
+            kind: ResourceKind::Srv,
+        }],
+        views: Vec::new(),
+        descriptors: vec![(0, 0)],
+    };
+    let table = Fresh {
+        handle: handle as u64,
+        count: 1,
+        plan: &plan,
+        selected: &[],
+        stores: false,
+    };
+    let title_heaps = [views.expose_provenance(), 0];
+    let mut list = HostList::fresh(host).unwrap();
+    let mut card = CardHeaps {
+        host,
+        list: &mut list,
+        title: title_heaps,
+    };
+    let slot = card.fresh(&table).unwrap() / DESCRIPTOR_BYTES;
+    let pc = unsafe { heap_of(title_heaps[0]) }.unwrap();
+    let in_heap = pc.holds(slot);
+    let made = list.shown_kept();
+    assert!(list.close().is_ok());
+    list.let_slots_go();
+    let back = pc.scratch_held();
+    let kept = list.shown_kept();
+    assert!(list.reset().is_ok());
+    let after = list.shown_kept();
+    drop(list);
+    drop(pc);
+    let let_go: Count = unsafe { method(object, 0x10) };
+    assert_eq!(unsafe { let_go(object) }, 0);
+    assert_eq!(unsafe { release(views) }, 0);
+    drop(title);
+    assert!(!in_heap);
+    assert_eq!(made, 1);
+    assert_eq!(back, (0, 0));
+    assert_eq!((kept, after), (1, 0));
 }

@@ -23,13 +23,13 @@ use super::Range;
 use crate::descriptor::view::TitleView;
 use crate::memory::table::Kept;
 
-/// Whether the buffer pass keeps ranges: `RAVANA_BUFFER_KEEP`, only with
-/// 1.
+/// Whether the buffer pass keeps ranges: `RAVANA_BUFFER_KEEP`, on unless
+/// 0.
 #[cfg_attr(
     test,
     expect(dead_code, reason = "tests keep ranges only as each test says")
 )]
-static BUFFER_KEEP: Flag = Flag::new("RAVANA_BUFFER_KEEP", Rule::OnlyIfOne);
+static BUFFER_KEEP: Flag = Flag::new("RAVANA_BUFFER_KEEP", Rule::OnUnlessZero);
 
 /// Whether the buffer pass finds a sample of the ranges it keeps again
 /// and compares: `RAVANA_BUFFER_KEEP_CHECK`, only with 1.
@@ -108,8 +108,9 @@ pub(super) struct Looked {
 
 /// How the range found as `looked` says stands: on the fed heap, still
 /// while it is fed; else as the memory table says of the memory looked up
-/// since its answers were what it rested on.
-pub(super) fn standing(looked: &Looked) -> Kept {
+/// since its answers were what it rested on, trusted by their regions when
+/// `by_region`.
+pub(super) fn standing(looked: &Looked, by_region: bool) -> Kept {
     if looked.rests == ON_THE_FEED {
         if crate::memory::feed::on() {
             Kept::Still
@@ -117,7 +118,7 @@ pub(super) fn standing(looked: &Looked) -> Kept {
             Kept::Moved
         }
     } else {
-        crate::memory::table::kept(looked.rests, looked.memory)
+        crate::memory::table::kept_with(looked.rests, looked.memory, by_region)
     }
 }
 

@@ -16,7 +16,10 @@
 //! binds a bake's pipeline is applied at its calls from then on, once the
 //! calls handed over before are, `RAVANA_THIN_BAKE`: the pass ahead of a
 //! bake draw uploads every texture slot due at that moment, which holds
-//! only when the lists recorded before it are applied before it.
+//! only when the lists recorded before it are applied before it. A thread
+//! notes whether the chunk it applies is of a submitted recording, which
+//! the submission line waits for, or recorded ahead of any submission,
+//! whose takes of scratch slots leave the reserve free.
 
 use std::cell::Cell;
 use std::collections::VecDeque;
@@ -186,6 +189,60 @@ static CALLS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 thread_local! {
     /// The list calls this thread made, for the one in sixteen it times.
     static MADE: Cell<u64> = const { Cell::new(0) };
+
+    /// Whether this thread applies a chunk of calls recorded ahead of any
+    /// submission of them, which no submission in the line waits for yet.
+    static AHEAD: Cell<bool> = const { Cell::new(false) };
+}
+
+/// The threads applying a chunk of a submitted recording now, which the
+/// submission line waits for.
+static DUE_APPLYING: AtomicU64 = AtomicU64::new(0);
+
+/// A thread applying a chunk of calls, noted for the takes of scratch
+/// slots its calls make: one of a submitted recording, which the line
+/// waits for, counted among those applied now, or one recorded ahead of
+/// any submission.
+#[derive(Debug)]
+struct Applying {
+    /// Whether the chunk is of a submitted recording.
+    due: bool,
+}
+
+impl Applying {
+    /// Notes the calling thread as applying a chunk, of a submitted
+    /// recording when `due`.
+    fn begin(due: bool) -> Self {
+        AHEAD.set(!due);
+        if due {
+            DUE_APPLYING.fetch_add(1, Ordering::AcqRel);
+        }
+        Self { due }
+    }
+}
+
+impl Drop for Applying {
+    /// Notes the calling thread as applying nothing.
+    fn drop(&mut self) {
+        AHEAD.set(false);
+        if self.due {
+            DUE_APPLYING.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+}
+
+/// Whether the calling thread applies calls recorded ahead of any
+/// submission of them, whose takes of scratch slots leave the reserve to
+/// the work the submission line waits for.
+pub fn applying_ahead() -> bool {
+    AHEAD.get()
+}
+
+/// Whether any thread applies calls of a submitted recording now, which
+/// the submission line waits for and which goes on without the threads
+/// applying calls recorded ahead.
+pub fn due_applying() -> bool {
+    DUE_APPLYING.load(Ordering::Acquire) > 0
 }
 
 /// The streams of lists made while the switch was on, for a bake's bind to
@@ -669,7 +726,9 @@ impl Stream {
                     && self.cuts.load(Ordering::Acquire) != cuts
                     && self.submits.load(Ordering::Acquire) == submits
             };
+            let applying = Applying::begin(kept);
             let (applied, cut) = chunk.apply(cut, costs.as_mut());
+            drop(applying);
             calls += applied;
             dropped += cut;
             chunks += 1;

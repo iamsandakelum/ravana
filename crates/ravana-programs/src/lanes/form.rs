@@ -11,6 +11,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::bdd::{Atom, Node, Store};
+use super::regions::kept_with_their_wave;
 use crate::front::FrontError;
 use crate::front::graph::{dominates, dominators, reverse_postorder};
 use crate::front::ir::{Block, Exit, Op, Program, Value};
@@ -23,6 +24,10 @@ use crate::lower::section::section_end_in;
 
 /// The rounds the paths may take to settle.
 const PATH_ROUNDS: usize = 256;
+
+/// Why a lane form is refused where a per-lane branch of a loop must be
+/// taken with its wave and has no known meaning for the whole wave.
+const UNKEPT: &str = "a per-lane branch round a loop's whole-wave way out, with no wave meaning";
 
 /// EXEC's low dword.
 const EXEC_LOW: Register = Register::scalar(EXEC as u16);
@@ -115,14 +120,43 @@ pub struct Mark {
 impl LaneForm {
     /// The lane form of `program`, whose blocks in `wide` branch as the
     /// whole console wave and those in `host` as each host wave; a block in
-    /// both counts as wide.
+    /// both counts as wide. With them branch the per-lane branches of the
+    /// loops their branches close or leave that a lane could otherwise go
+    /// round without reaching them ([`kept_with_their_wave`]), the form made
+    /// again until no more are found.
     ///
     /// # Errors
     ///
     /// Returns [`FrontError::Refusal`] at the source of an edge into a loop
-    /// other than at its head, and [`FrontError::Isa`] at offset 0 when the
-    /// lane conditions outgrow the store or do not settle.
+    /// other than at its head, and at a branch that must be taken with its
+    /// wave whose meaning for the whole console wave is not known; and
+    /// [`FrontError::Isa`] at offset 0 when the lane conditions outgrow the
+    /// store or do not settle.
     pub fn of(
+        program: &Program,
+        wide: &BTreeSet<usize>,
+        host: &BTreeSet<usize>,
+    ) -> Result<Self, FrontError> {
+        let mut wide = wide.clone();
+        let mut host = host.clone();
+        loop {
+            let form = Self::formed(program, &wide, &host)?;
+            let (more_wide, more_host) =
+                kept_with_their_wave(program, &form).map_err(|block| FrontError::Refusal {
+                    offset: program.blocks[block].offset,
+                    what: UNKEPT,
+                })?;
+            if more_wide.is_empty() && more_host.is_empty() {
+                return Ok(form);
+            }
+            wide.extend(more_wide);
+            host.extend(more_host);
+        }
+    }
+
+    /// The lane form of `program` with the blocks of `wide` and `host`
+    /// branching as [`Self::of`] says, and no others.
+    fn formed(
         program: &Program,
         wide: &BTreeSet<usize>,
         host: &BTreeSet<usize>,

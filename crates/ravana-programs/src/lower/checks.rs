@@ -584,6 +584,26 @@ pub(super) fn check_all(cases: &[Case]) {
     }
 }
 
+/// Checks each case on the NVIDIA cards alone, whose multiply-add rounds
+/// once: lowered for a host without float forms and for an NVIDIA host,
+/// every lane stores what it must; nothing without such a card.
+pub(super) fn check_nvidia(cases: &[Case]) {
+    let nvidia = Some(Vendor::Nvidia);
+    let mut cards: Vec<Gpu> = gpus()
+        .into_iter()
+        .filter(|gpu| gpu.vendor().ok() == nvidia)
+        .collect();
+    for case in cases {
+        let native = program(&case.body);
+        let plain = validated_with(&native, host(0), case.switches);
+        let forms = validated_with(&native, host(NVIDIA), case.switches);
+        for card in &mut cards {
+            check_ran(case, card, &plain, (nvidia, ""));
+            check_ran(case, card, &forms, (nvidia, ", NVIDIA forms"));
+        }
+    }
+}
+
 /// Checks that every lane of `case` stores what it must when `output`
 /// runs on `gpu`, made by `vendor` and lowered with the forms `forms`
 /// names.

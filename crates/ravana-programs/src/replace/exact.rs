@@ -11,9 +11,9 @@
 //! e4a9f58e3acfcf7b, whose translation takes every mask per host wave,
 //! over scenes where both halves of a console wave walk the same decals,
 //! as its first lane chooses them; the vectorized one, c4183d3cbee28e8e,
-//! over scenes where every pixel leaves the decal loop in the same round,
-//! as its translation writes nothing for a lane that leaves before the
-//! last where the console writes every lane.
+//! over scenes where every pixel leaves the decal loop in the same round
+//! and where some leave before others, which the console writes as every
+//! other lane once EXEC comes back after the loop.
 
 use ravana_d3d::{BufferView, TexelFormat, TextureView};
 
@@ -596,6 +596,21 @@ fn decals_resolve_as_translated_in_mixed_rounds() {
 #[test]
 fn decals_resolve_as_translated_in_mixed_rounds_at_box_edges() {
     resolve(VECTORIZED, &DecalScene::new(4, 0x29, 0x2A, 0x2B, Some(5)));
+}
+
+/// The mixed rounds where the right halves, walking decals 1 and 3, leave the loop a round before the
+/// left halves, walking 0, 3 and 5: the console writes every pixel once EXEC comes back after the loop,
+/// and the translation's pixels out of EXEC go round with their wave to the block where it leaves.
+#[test]
+fn decals_resolve_as_translated_where_the_right_halves_leave_first() {
+    resolve(VECTORIZED, &DecalScene::new(4, 0x29, 0x0A, 0x2B, None));
+}
+
+/// The same where the left halves, walking decals 0 and 3, leave before the right halves walking 1, 3
+/// and 5.
+#[test]
+fn decals_resolve_as_translated_where_the_left_halves_leave_first() {
+    resolve(VECTORIZED, &DecalScene::new(4, 0x09, 0x2A, 0x2B, None));
 }
 
 /// The scalarized resolve writes the six targets as its translation does where every pixel walks
