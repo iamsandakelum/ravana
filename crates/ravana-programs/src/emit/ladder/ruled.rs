@@ -144,8 +144,9 @@ const OWN_BARRIERS: [(u64, u32); 2] =
 /// eight widened programs of one console wave a group that run faster so
 /// on the card: the two light clusterings, the two ray bin offsets, the
 /// diffusion and density gathers, the water's optical depth and the BVH
-/// fallback of the indirect light.
-const LANE_PAIRS: [u64; 21] = [
+/// fallback of the indirect light; then the raster shadows' tile clear,
+/// four console waves a group sharing memory.
+const LANE_PAIRS: [u64; 22] = [
     0xF133_E35E_FED2_A48A,
     0x20B7_8EE1_2ECD_B57D,
     0xCE79_E9EB_A7AE_0348,
@@ -167,6 +168,7 @@ const LANE_PAIRS: [u64; 21] = [
     0x1369_8681_2880_CEAD,
     0xA929_1095_52CE_1E84,
     0xF8F7_1293_0C60_6707,
+    0x0C02_8454_B585_43F0,
 ];
 
 /// The programs whose stripped forms keep the branches they leave out as
@@ -307,6 +309,8 @@ mod tests {
         assert_eq!(ruled(0xF133_E35E_FED2_A48A), Some(Ruled::WaveFirst));
         assert!(lane_paired(0xD3E5_B737_EA7C_C150));
         assert!(lane_paired(0xF8F7_1293_0C60_6707));
+        assert!(lane_paired(0x0C02_8454_B585_43F0));
+        assert!(!lane_paired(0xEAB9_6ED5_D168_4967));
         assert!(!lane_paired(0x40BC_5FD0_52AC_FDF4));
         assert!(!lane_paired(0x89ED_0B98_1F99_573C));
     }
