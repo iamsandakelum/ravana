@@ -88,6 +88,11 @@ const STAGES: [Spec; 5] = [
 /// The stack each worker gets: translation recurses through the blocks.
 const WORKER_STACK: usize = 64 << 20;
 
+/// The level a translation beside the warm's builders runs its workers
+/// at: a normal process's lowest, where a below-normal process's ordinary
+/// threads, the builders' compiles, run too.
+const BEHIND_LEVEL: i32 = -2;
+
 /// How many unknown opcodes, unread records and reasons of the pipeline
 /// check the sheets list; twice as many reasons for refusals.
 const LISTED: usize = 12;
@@ -998,8 +1003,10 @@ pub(crate) fn all_kept(cache: &Path, gpu: Option<&ravana_d3d::Gpu>) -> bool {
 
 /// Translates with the runtime's translator, for this PC's card, every
 /// container of the archive at `archive` not kept under `cache` yet, on
-/// every core, at idle priority when `behind` so that the work beside it
-/// goes first, counting them on `stage`. Once every one is kept, a mark
+/// every core, counting them on `stage`; when `behind`, at the lowest
+/// level of a normal process, the level of the builders working beside
+/// it, so each takes what the other leaves and neither starves. Once every
+/// one is kept, a mark
 /// among the kept translations says so with their count, and later calls
 /// only read it and show that count kept; another translator keeps its
 /// translations in a folder of its own, where its own mark goes. With no
@@ -1044,9 +1051,7 @@ pub(crate) fn keep_all(
                     .stack_size(WORKER_STACK)
                     .spawn_scoped(scope, || {
                         if behind {
-                            let _ = ravana_sys::cpu::set_current_thread_priority(
-                                ravana_sys::cpu::Priority::Idle,
-                            );
+                            let _ = ravana_sys::cpu::set_current_thread_level(BEHIND_LEVEL);
                         }
                         while let Some(record) = records.get(next.fetch_add(1, Ordering::Relaxed)) {
                             if let Ok(container) = record.unpack() {

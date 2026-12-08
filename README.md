@@ -821,6 +821,7 @@ the setting in `ravana.toml` that does the same thing.
 | Switch | Values | Default | What it does |
 |---|---|---|---|
 | `RAVANA_PIPELINE_WORKERS` | 1 to 64 | two thirds of the logical processors, 2 to 16, or three quarters, 2 to 8, with 32 GiB of memory or less | How many background threads build pipelines, besides two for passes over the whole screen. Lower it if building makes the game stutter |
+| `RAVANA_HOLD_WORKERS` | `0` | on | While the loading screen is held for pipelines, on a first start or by `RAVANA_PHASES_HOLD`, more background threads join those `RAVANA_PIPELINE_WORKERS` gives until three quarters of the logical processors build pipelines, a quarter of them at most on the slowest ones, and they stop once the hold ends. `0` leaves the hold to the usual threads |
 | `RAVANA_SCREEN_WAIT_MS` | milliseconds | 10000 | How long a frame waits in all for passes over the whole screen whose pipelines are still building, as the game may draw such a pass only once. |
 | `RAVANA_COMPUTE_WAIT_MS` | milliseconds | unset: dispatches share the 500 ms of `RAVANA_PIPELINE_WAIT_MS` | Gives a frame's dispatches a wait of their own for pipelines still building, as the game may run a compute pass only once; `0` never waits. |
 
