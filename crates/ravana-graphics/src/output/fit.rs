@@ -1,5 +1,6 @@
 //! Where a picture goes on the screen: scaled to fit, centred, the rest
-//! of the screen black (spec 04 3.11.5).
+//! of the screen black (spec 04 3.11.5); and where a plane of another
+//! shape goes over it: at its own shape, centred in the picture's place.
 
 /// A rectangle of the screen, in pixels from its top-left corner.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -43,6 +44,30 @@ pub fn fit(picture: (u32, u32), screen: (u32, u32)) -> Place {
         top: down.saturating_sub(fitted_height) / 2,
         width: fitted_width,
         height: fitted_height,
+    }
+}
+
+/// The thousandths of each side of the picture's place a plane's own
+/// place must cover for the plane to take the picture's place instead:
+/// all but one per cent, so shapes only rounded apart show as before.
+const SAME_SHAPE: u64 = 990;
+
+/// Where a plane of `size` (width, height) goes over a picture shown at
+/// `place`: at its own shape, the largest `place` holds, centred in it;
+/// `place` itself where that place covers all but one per cent of its
+/// width and of its height, as a plane of the picture's shape does at any
+/// size, or where a side of the plane is 0.
+pub fn within(size: (u32, u32), place: Place) -> Place {
+    let own = fit(size, (place.width, place.height));
+    let covers = |part: u32, whole: u32| u64::from(part) * 1000 >= u64::from(whole) * SAME_SHAPE;
+    if covers(own.width, place.width) && covers(own.height, place.height) {
+        return place;
+    }
+    Place {
+        left: place.left + own.left,
+        top: place.top + own.top,
+        width: own.width,
+        height: own.height,
     }
 }
 

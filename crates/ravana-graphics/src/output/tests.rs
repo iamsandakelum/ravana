@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use super::caption::{self, caption};
 use super::costs::{self, Cost, Part, Taken};
-use super::fit::{Place, fit, whole};
+use super::fit::{Place, fit, whole, within};
 use super::formats::{self, Plane, swap_family, swap_format, view_format};
 use super::hold::{Hold, LONGEST};
 use super::meter::{Figures, Meter};
@@ -55,6 +55,41 @@ fn fits_pictures_into_screens() {
     );
     let same = fit((1280, 720), (1280, 720));
     assert!(whole((1280, 720), (1280, 720), same));
+}
+
+/// A plane of another shape than the picture's goes over it at its own,
+/// the largest the picture's place holds, centred in it: a 16:9 interface
+/// over a 21:9 scene between bars of the scene at its sides, over a 16:10
+/// scene between bars above and below, a 21:9 one over a 16:9 scene the
+/// other way, and over a picture placed apart from the screen's corner
+/// from that place's corner. A plane of the picture's shape at any size,
+/// one within one per cent of it and one with a side of 0 take the
+/// picture's place itself.
+#[test]
+fn places_planes_of_another_shape_at_their_own() {
+    let at = |left, top, width, height| Place {
+        left,
+        top,
+        width,
+        height,
+    };
+    let wide = at(0, 0, 3440, 1440);
+    assert_eq!(within((3840, 2160), wide), at(440, 0, 2560, 1440));
+    let tall = at(0, 0, 2560, 1600);
+    assert_eq!(within((2560, 1440), tall), at(0, 80, 2560, 1440));
+    let sixteen_nine = at(0, 0, 1920, 1080);
+    assert_eq!(within((2520, 1080), sixteen_nine), at(0, 128, 1920, 823));
+    let apart = fit((2560, 1080), (2560, 1600));
+    assert_eq!(apart, at(0, 260, 2560, 1080));
+    assert_eq!(within((1920, 1080), apart), at(320, 260, 1920, 1080));
+    let shown = fit((2560, 1440), (2560, 1600));
+    for plane in [(3840, 2160), (2560, 1440), (1920, 1080), (1280, 720)] {
+        assert_eq!(within(plane, shown), shown, "{plane:?}");
+    }
+    let rounded = fit((2538, 1427), (2560, 1600));
+    assert_eq!((rounded.width, rounded.height), (2560, 1439));
+    assert_eq!(within((3840, 2160), rounded), rounded);
+    assert_eq!(within((0, 1080), wide), wide);
 }
 
 /// Spec 04 3.11.7 and spec 03 3.16: each present after the first keeps

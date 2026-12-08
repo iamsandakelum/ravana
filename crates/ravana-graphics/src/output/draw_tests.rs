@@ -27,6 +27,7 @@ use windows::core::Interface;
 use super::capture::Copy;
 use super::composer::Composer;
 use super::draw::{self, Shown, Target};
+use super::fit::{Place, within};
 use super::plan::{self, Given, Overlay, Path, plan};
 use crate::host::Host;
 
@@ -480,6 +481,155 @@ fn composes_and_scales_pictures() {
                     near(pixel, wanted),
                     "composed at {column}, {row}: {pixel:?}"
                 );
+            }
+        }
+    }
+}
+
+/// A plane of a test: its width and height, and its pixel at each column
+/// and row.
+type Filled = ((u32, u32), fn(u32, u32) -> [u8; 4]);
+
+/// A case of the own-shape test: the scene's size, the interface, the
+/// screen's size and the interface's own place wanted.
+type Case = ((u32, u32), Filled, (u32, u32), Place);
+
+/// A byte of a test pixel from a small count.
+fn mark(value: u32) -> u8 {
+    u8::try_from(value).unwrap()
+}
+
+/// The scene's pixel in the own-shape test: marked by its column and row,
+/// opaque.
+fn scenery(column: u32, row: u32) -> [u8; 4] {
+    [0x20, mark(column * 5 + 3), mark(row * 11 + 5), 255]
+}
+
+/// The interface's pixel in the own-shape test: opaque and marked by its
+/// column and row on one square in two, clear on the rest, so both where
+/// it lands and the scene through it read.
+fn cell(column: u32, row: u32) -> [u8; 4] {
+    if (column + row).is_multiple_of(2) {
+        [mark(column * 7 + 1), mark(row * 13 + 1), 0x40, 255]
+    } else {
+        [0, 0, 0, 0]
+    }
+}
+
+/// The interface of [`cell`]s at twice their size, each in a square of
+/// four pixels.
+fn doubled(column: u32, row: u32) -> [u8; 4] {
+    cell(column / 2, row / 2)
+}
+
+/// A scene of `scene` filled with [`scenery`] and the interface plane
+/// `interface` drawn together on `host` by `composer` into a back buffer
+/// of `screen`, as a present plans it: the picture's place, the
+/// interface's own and the buffer's pixels.
+fn composed_on(
+    (host, composer): (&Host, &mut Composer),
+    scene: (u32, u32),
+    interface: Filled,
+    screen: (u32, u32),
+) -> (Place, Place, Vec<Vec<[u8; 4]>>) {
+    let together = plan(&Given {
+        picture: scene,
+        format: 28,
+        base_view: Some(28),
+        overlay: Overlay::Drawable(28),
+        composer: plan::Composer::Ready,
+        chain: Some((screen.0, screen.1, 28)),
+        client: Some(screen),
+    })
+    .unwrap();
+    assert_eq!(together.path, Path::Composed);
+    let base = Shown {
+        resource: filled(host, scene, scenery),
+        state: D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+        size: scene,
+    };
+    let over = Shown {
+        resource: filled(host, interface.0, interface.1),
+        state: D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+        size: interface.0,
+    };
+    let (target, heap) = render_target(host, screen);
+    let into = Target {
+        resource: &target,
+        view: unsafe { heap.GetCPUDescriptorHandleForHeapStart() },
+    };
+    let (_allocator, list) = open_list(host);
+    let planes = [(&base, 28), (&over, 28)];
+    draw::record_composed(&list, &together, planes, into, (composer, 0));
+    draw::finish(&list, into);
+    run(host, &list);
+    let place = together.place;
+    (place, within(interface.0, place), pixels(host, &target))
+}
+
+/// The pixel a composed back buffer holds at `column` and `row`, the
+/// picture at `place` and the interface of [`cell`]s at `own`, drawn as
+/// the console's display lays one plane over the other: black around the
+/// picture, the interface's opaque pixels and the scene through its clear
+/// ones within its own place, the scene alone elsewhere.
+fn laid_at(place: Place, own: Place, (column, row): (u32, u32)) -> [u8; 4] {
+    let inside = |at: Place| {
+        (at.left..at.left + at.width).contains(&column)
+            && (at.top..at.top + at.height).contains(&row)
+    };
+    if !inside(place) {
+        return BLACK_READ;
+    }
+    let below = scenery(column - place.left, row - place.top);
+    if !inside(own) {
+        return below;
+    }
+    let over = cell(column - own.left, row - own.top);
+    if over[3] == 255 { over } else { below }
+}
+
+/// On WARP and the card, an interface plane of another shape than the
+/// scene's is drawn at its own, centred over the scene and never
+/// stretched, pixel for pixel: a 16:9 interface over a 21:9 scene, itself
+/// shown between bars on a taller screen, with the scene alone at its
+/// sides, and over a 16:10 scene with the scene alone above and below it;
+/// a 16:9 interface of twice the size over a 16:9 scene is drawn over all
+/// of it, as before.
+#[test]
+fn draws_the_interface_at_its_own_shape() {
+    let _turn = CARD.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut adapters = vec![warp()];
+    if let Some(card) = crate::adapter::chosen() {
+        adapters.push(card.adapter);
+    }
+    let at = |left, top, width, height| Place {
+        left,
+        top,
+        width,
+        height,
+    };
+    let cases: [Case; 3] = [
+        ((42, 18), ((32, 18), cell), (42, 22), at(5, 2, 32, 18)),
+        ((32, 20), ((32, 18), cell), (32, 20), at(0, 1, 32, 18)),
+        ((32, 18), ((64, 36), doubled), (32, 18), at(0, 0, 32, 18)),
+    ];
+    for adapter in adapters {
+        let host = Host::on(Some(&adapter)).unwrap();
+        let mut composer = Composer::new(host.device(), 28).unwrap();
+        for (scene, interface, screen, wanted) in cases {
+            let (place, own, shown) = composed_on((&host, &mut composer), scene, interface, screen);
+            assert_eq!(own, wanted, "{scene:?} under {:?}", interface.0);
+            let size = (usize::try_from(screen.0), usize::try_from(screen.1));
+            assert_eq!((Ok(shown[0].len()), Ok(shown.len())), size);
+            for (row, line) in (0_u32..).zip(&shown) {
+                for (column, &pixel) in (0_u32..).zip(line) {
+                    assert_eq!(
+                        pixel,
+                        laid_at(place, own, (column, row)),
+                        "{scene:?} under {:?} at {column}, {row}",
+                        interface.0
+                    );
+                }
             }
         }
     }
