@@ -20,7 +20,13 @@
 //! the list for every range it knows, joined by copy, to be brought up to
 //! date; `RAVANA_HEAP_SPREAD=0` looks at all of them every time, and
 //! `RAVANA_BUFFER_KEEP=1` keeps a slot's range while what it rests on
-//! stands. A
+//! stands. With `RAVANA_PASS_EVENTS=1` it looks only at the
+//! slots something named since its last pass: the title wrote them, or
+//! the memory table's answers moved over the memory their copies hold, a
+//! buffer object made or released among them; at all of them at the
+//! first pass and when the moves since are not all known; a sixteenth in
+//! turn only with `RAVANA_PASS_EVENTS_CHECK=1`, counting a change it finds
+//! that no event named. A
 //! placed texture view the title writes notes where its texture lies, and
 //! the views of other textures it makes stale, as the footprints' rule
 //! says, are taken out of the backlog and handed back for the PC heap to
@@ -119,6 +125,62 @@ fn looks_wide() -> bool {
 /// Spreads the buffer pass's looks over passes: `RAVANA_HEAP_SPREAD`, on
 /// unless 0.
 static HEAP_SPREAD: Flag = Flag::new("RAVANA_HEAP_SPREAD", Rule::OnUnlessZero);
+
+/// Whether the buffer pass looks only at the slots events named since its
+/// last pass: `RAVANA_PASS_EVENTS`, only with 1; else a sixteenth in turn
+/// besides those made.
+#[cfg_attr(
+    test,
+    expect(
+        dead_code,
+        reason = "tests look by events unless each test says otherwise"
+    )
+)]
+static PASS_EVENTS: Flag = Flag::new("RAVANA_PASS_EVENTS", Rule::OnlyIfOne);
+
+/// Whether a pass looking by events looks at a sixteenth in turn as well
+/// and counts each change it finds there that no event named:
+/// `RAVANA_PASS_EVENTS_CHECK`, only with 1.
+#[cfg_attr(
+    test,
+    expect(dead_code, reason = "tests check the events only as each test says")
+)]
+static PASS_EVENTS_CHECK: Flag = Flag::new("RAVANA_PASS_EVENTS_CHECK", Rule::OnlyIfOne);
+
+#[cfg(test)]
+thread_local! {
+    /// What the tests take [`by_events`] and [`events_checked`] to say on
+    /// their thread: whether the pass looks by events, on unless a test
+    /// says, and whether it checks them.
+    pub(crate) static EVENTS_TESTED: std::cell::Cell<(bool, bool)> =
+        const { std::cell::Cell::new((true, false)) };
+}
+
+/// Whether the buffer pass looks by events, `RAVANA_PASS_EVENTS` only with
+/// 1; in tests as the test on the thread says.
+fn by_events() -> bool {
+    #[cfg(test)]
+    {
+        EVENTS_TESTED.get().0
+    }
+    #[cfg(not(test))]
+    {
+        PASS_EVENTS.on()
+    }
+}
+
+/// Whether a pass looking by events checks them with a sixteenth in turn,
+/// `RAVANA_PASS_EVENTS_CHECK=1`; in tests as the test on the thread says.
+fn events_checked() -> bool {
+    #[cfg(test)]
+    {
+        EVENTS_TESTED.get().1
+    }
+    #[cfg(not(test))]
+    {
+        PASS_EVENTS_CHECK.on()
+    }
+}
 
 /// The parts the buffer slots are looked at in, one a pass.
 const SPREAD_PARTS: u32 = 16;
@@ -575,14 +637,17 @@ fn count_time(began: Instant, baking: bool) {
 /// A range of title memory and the copy holding it.
 type Range = (Arc<TitleCopy>, u64, u64);
 
-/// Why a kept slot is found again: for the keep's check, and for the
-/// check of answers kept by their regions alone.
+/// Why a slot is found again beside what named it: for the keep's check,
+/// for the check of answers kept by their regions alone, and for the check
+/// of the events, a sixteenth in turn that nothing named.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct Again {
     /// For the keep's check.
     keep: bool,
     /// For the check of answers kept by their regions alone.
     region: bool,
+    /// For the check of the events.
+    swept: bool,
 }
 
 /// A slot the buffer pass looked at.
@@ -613,16 +678,52 @@ struct BufferSlots {
     looked: HashMap<u32, keep::Looked>,
     /// While ranges are kept, the ranges joined by copy.
     joined: Option<keep::Joined>,
+    /// The slots whose ranges lie in each copy, by its number: those to
+    /// look at again where the answers move over the copy's memory.
+    in_copies: HashMap<u64, InCopy>,
+    /// The slots whose views read memory no copy holds, with that memory.
+    bare: HashMap<u32, (u64, u64)>,
+}
+
+/// The slots whose ranges lie in one copy, with the title memory it
+/// holds.
+#[derive(Debug)]
+struct InCopy {
+    /// Its first title address.
+    start: u64,
+    /// The title address past its end.
+    end: u64,
+    /// The slots.
+    slots: HashSet<u32>,
 }
 
 impl BufferSlots {
-    /// Notes that slot `slot` reads `range`, from the record and rest
-    /// `looked` when it may be kept, the joined ranges kept in step.
-    fn put(&mut self, slot: u32, range: Option<Range>, looked: Option<keep::Looked>) {
+    /// Notes that slot `slot` reads `range`, its view reading the title
+    /// memory `memory`, from the record and rest `looked` when it may be
+    /// kept: the joined ranges kept in step, and the slot kept under the
+    /// copy it reads, or with its memory where no copy holds it.
+    fn put(
+        &mut self,
+        (slot, memory): (u32, Option<(u64, u64)>),
+        range: Option<Range>,
+        looked: Option<keep::Looked>,
+    ) {
+        let held = range
+            .as_ref()
+            .map(|(copy, ..)| (copy.serial(), copy.range()));
         let old = match range {
             Some(range) => self.ranges.insert(slot, range),
             None => self.ranges.remove(&slot),
         };
+        self.place(slot, old.as_ref().map(|(copy, ..)| copy.serial()), held);
+        match (held, memory) {
+            (None, Some(memory)) => {
+                self.bare.insert(slot, memory);
+            }
+            _ => {
+                self.bare.remove(&slot);
+            }
+        }
         if let Some(joined) = self.joined.as_mut() {
             let new = self.ranges.get(&slot);
             if !keep::same_range(old.as_ref(), new) {
@@ -642,6 +743,68 @@ impl BufferSlots {
                 self.looked.remove(&slot);
             }
         }
+    }
+
+    /// Moves slot `slot` from under the copy numbered `old` to under the
+    /// copy `new`, its number and its `(start, bytes)`, when they differ.
+    fn place(&mut self, slot: u32, old: Option<u64>, new: Option<(u64, (u64, u64))>) {
+        if old == new.map(|(serial, _)| serial) {
+            return;
+        }
+        if let Some(serial) = old
+            && let Some(in_copy) = self.in_copies.get_mut(&serial)
+        {
+            in_copy.slots.remove(&slot);
+            if in_copy.slots.is_empty() {
+                self.in_copies.remove(&serial);
+            }
+        }
+        if let Some((serial, (start, bytes))) = new {
+            self.in_copies
+                .entry(serial)
+                .or_insert_with(|| InCopy {
+                    start,
+                    end: start.saturating_add(bytes),
+                    slots: HashSet::new(),
+                })
+                .slots
+                .insert(slot);
+        }
+    }
+
+    /// The slots the answers' moves over `moved`, `(start, bytes)` each,
+    /// name: those under a copy whose memory meets one, and those whose
+    /// memory, held by no copy, meets one.
+    fn named_by(&self, moved: &[(u64, u64)]) -> Vec<u32> {
+        let mut spans: Vec<(u64, u64)> = moved
+            .iter()
+            .map(|&(start, bytes)| (start, start.saturating_add(bytes.max(1))))
+            .collect();
+        spans.sort_unstable();
+        let mut joined: Vec<(u64, u64)> = Vec::with_capacity(spans.len());
+        for (start, end) in spans {
+            match joined.last_mut() {
+                Some(last) if start <= last.1 => last.1 = last.1.max(end),
+                _ => joined.push((start, end)),
+            }
+        }
+        let meets = |start: u64, end: u64| {
+            let after = joined.partition_point(|&(_, ends)| ends <= start);
+            joined.get(after).is_some_and(|&(starts, _)| starts < end)
+        };
+        let mut named: Vec<u32> = self
+            .in_copies
+            .values()
+            .filter(|in_copy| meets(in_copy.start, in_copy.end))
+            .flat_map(|in_copy| in_copy.slots.iter().copied())
+            .collect();
+        named.extend(
+            self.bare
+                .iter()
+                .filter(|&(_, &(start, bytes))| meets(start, start.saturating_add(bytes.max(1))))
+                .map(|(&slot, _)| slot),
+        );
+        named
     }
 
     /// The ranges joined by copy, kept in step while `keeps`, else joined
@@ -683,6 +846,9 @@ pub struct HeapState {
     pass_frame: AtomicU64,
     /// The buffer passes begun.
     passes: AtomicU32,
+    /// The memory table's moves its buffer pass has heard of, the newest
+    /// move's value as the last pass began.
+    moves_heard: AtomicU64,
     /// The number of the newest buffer pass run as a job that looked,
     /// locked while one looks, so a job begun before it finds nothing older
     /// to put over what it found.
@@ -717,6 +883,7 @@ impl HeapState {
             buffers: Mutex::new(BufferSlots::default()),
             pass_frame: AtomicU64::new(u64::MAX),
             passes: AtomicU32::new(0),
+            moves_heard: AtomicU64::new(0),
             jobs: Mutex::new(None),
             open_objects: Mutex::new(Vec::new()),
             buffer_slots: Marked::new(slots),
@@ -1373,11 +1540,63 @@ fn seen_spread(
         .collect()
 }
 
+/// The slots the buffer pass over the heap keeping `state` looks at in its
+/// `turn`, sorted, and of them those only the check of the events adds,
+/// sorted: by events, as `RAVANA_PASS_EVENTS` has it, the slots made since
+/// the last pass and those the memory table's moves since name, every
+/// buffer slot at a whole turn and when the moves since are not all
+/// known, with the check a sixteenth in turn beside them; else those made
+/// and those of its turn. The moves are taken before anything is looked
+/// at, so one during the pass names its slots at the next.
+fn chosen_slots(state: &HeapState, turn: Turn) -> (Vec<u32>, Vec<u32>) {
+    let mut look = state.changed_buffers.take_marked();
+    if !by_events() {
+        look.extend(
+            state
+                .buffer_slots
+                .marked_in(part_mask(turn.whole, turn.part)),
+        );
+        look.sort_unstable();
+        look.dedup();
+        return (look, Vec::new());
+    }
+    let heard = state.moves_heard.load(Ordering::Acquire);
+    let (moved, now) = crate::memory::table::moves_since(heard);
+    state.moves_heard.store(now, Ordering::Release);
+    match moved.filter(|_| !turn.whole) {
+        Some(moved) if moved.is_empty() => {}
+        Some(moved) => {
+            let named = state
+                .buffers
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .named_by(&moved);
+            phases::named(named.len());
+            look.extend(named);
+        }
+        None => look.extend(state.buffer_slots.marked_in(u64::MAX)),
+    }
+    look.sort_unstable();
+    look.dedup();
+    let mut swept = Vec::new();
+    if events_checked() && !turn.whole {
+        swept = state
+            .buffer_slots
+            .marked_in(part_mask(false, turn.part))
+            .into_iter()
+            .filter(|slot| look.binary_search(slot).is_err())
+            .collect();
+        look.extend(swept.iter().copied());
+        look.sort_unstable();
+    }
+    (look, swept)
+}
+
 /// The looks of a buffer pass over `heap` on `host`, which keeps `state`,
-/// in its `turn` with the `switches` read as it began: the slots made
-/// since the last pass and those of its turn found, or kept, their ranges
-/// joined by copy; the objects behind the joined copies kept for the lists
-/// noting open ones. The looks of 1,024 slots or more are spread over the
+/// in its `turn` with the `switches` read as it began: the slots chosen
+/// for it, [`chosen_slots`], found, or kept, their ranges joined by copy;
+/// the objects behind the joined copies kept for the lists noting open
+/// ones. The looks of 1,024 slots or more are spread over the
 /// helpers free to help when the pass runs as a job, `spread` then giving
 /// the host and the heap object the job holds. Its phases are timed for
 /// their line. What it found, to be asked of a list.
@@ -1389,17 +1608,10 @@ fn find_spans(
     spread: Option<(&'static Host, usize)>,
 ) -> Asked {
     let mut phases = phases::Phases::begin();
-    let mut look = state.changed_buffers.take_marked();
-    look.extend(
-        state
-            .buffer_slots
-            .marked_in(part_mask(turn.whole, turn.part)),
-    );
-    look.sort_unstable();
-    look.dedup();
+    let (look, swept) = chosen_slots(state, turn);
     let keeps = switches.keeps();
     let answers = crate::memory::table::answers();
-    let todo = to_find(state, heap, look, switches);
+    let todo = to_find(state, heap, (look, &swept), switches);
     phases.chosen(todo.len());
     let found: Vec<Seen> = match spread {
         Some((host, object)) if todo.len() >= SPREAD_LOOKS => {
@@ -1428,8 +1640,11 @@ fn find_spans(
         if seen.again.region {
             crate::memory::table::region_checked(!differs, seen.memory.unwrap_or((0, 0)));
         }
+        if seen.again.swept && differs {
+            phases::unheard(seen.slot);
+        }
         let looked = seen.looked.filter(|_| range.is_some());
-        buffers.put(seen.slot, range, looked);
+        buffers.put((seen.slot, seen.memory), range, looked);
     }
     phases.noted();
     let spans = buffers.spans(keeps);
@@ -1460,17 +1675,25 @@ fn find_spans(
 /// ([`keep::standing`]) keeps it, counted, the first of every
 /// [`keep::CHECKED_ONE_IN`] kept found again for the keep's check and,
 /// with that check of answers, every one kept by its regions alone; every
-/// slot otherwise.
+/// slot otherwise. A slot of `swept`, sorted, which only the check of the
+/// events looks at, is found again whatever it rests on.
 fn to_find(
     state: &HeapState,
     heap: &DescriptorHeap,
-    look: Vec<u32>,
+    (look, swept): (Vec<u32>, &[u32]),
     switches: PassSwitches,
 ) -> Vec<(u32, u64, Again)> {
+    let swept_now = |slot: u32| swept.binary_search(&slot).is_ok();
     if !switches.keeps() {
         return look
             .into_iter()
-            .map(|slot| (slot, 0, Again::default()))
+            .map(|slot| {
+                let again = Again {
+                    swept: swept_now(slot),
+                    ..Again::default()
+                };
+                (slot, 0, again)
+            })
             .collect();
     }
     keep::speak_once();
@@ -1496,7 +1719,11 @@ fn to_find(
             && keep::names_view(record);
         if !stands {
             found += 1;
-            todo.push((slot, record, Again::default()));
+            let again = Again {
+                swept: swept_now(slot),
+                ..Again::default()
+            };
+            todo.push((slot, record, again));
             continue;
         }
         kept += 1;
@@ -1507,6 +1734,7 @@ fn to_find(
         let again = Again {
             keep: checks && kept % keep::CHECKED_ONE_IN == 1,
             region: by_region && switches.region.checks,
+            swept: swept_now(slot),
         };
         if again != Again::default() {
             todo.push((slot, record, again));
@@ -1932,6 +2160,8 @@ pub use job::Coming;
 pub(crate) use job::TESTED as JOB_TESTED;
 #[cfg(test)]
 pub(crate) use keep::{TESTED as KEEP_TESTED, counted as kept_counted};
+#[cfg(test)]
+pub(crate) use phases::events_counted;
 #[cfg(test)]
 pub(crate) use phases::taken as phases_taken;
 

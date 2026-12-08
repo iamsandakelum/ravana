@@ -18,8 +18,11 @@
 //! `super::uploaded`. Each change of what a lookup answers moves a count
 //! of the answers' moves, kept also against each 64 KiB region of title
 //! memory the change touches, by a hash of the region into 65,536 places;
-//! a change of the buffer table, whose lookups look back over other
-//! objects, or of the fed heap moves it everywhere. An answer kept since a
+//! a buffer object made or forgotten moves it over its memory and up to
+//! the end of any object holding its start that lookups look back over
+//! with it, a change of the fed heap moves it everywhere. The moves over
+//! ranges are kept too, the newest 4,096, for a reader that looks again
+//! only where answers moved. An answer kept since a
 //! count stands while it stands, and with `RAVANA_ANSWERS_BY_REGION=1`
 //! while no move came over the regions of its own memory; a line a second
 //! tells the answers kept by their regions alone and, with
@@ -28,7 +31,7 @@
 //! for want of memory moves the answers over its memory, as the next ask
 //! may make it.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock, PoisonError, RwLock};
 
@@ -96,6 +99,31 @@ static OVER: [AtomicU64; PLACES] = [const { AtomicU64::new(0) }; PLACES];
 /// The value [`ANSWERS`] took at the last move over all title memory.
 static EVERYWHERE: AtomicU64 = AtomicU64::new(0);
 
+/// The moves of the answers over ranges of title memory, and the value of
+/// the newest let out of them; locked as [`ANSWERS`] moves, so a reader
+/// of both under the lock misses none.
+static MOVES: Mutex<Moves> = Mutex::new(Moves {
+    kept: VecDeque::new(),
+    lost: 0,
+});
+
+/// The most moves over ranges kept.
+const MOVES_KEPT: usize = 4096;
+
+/// The moves of the answers over ranges of title memory, oldest first.
+#[derive(Debug)]
+struct Moves {
+    /// Each move's value of [`ANSWERS`], its start and its bytes.
+    kept: VecDeque<(u64, u64, u64)>,
+    /// The value of the newest move let out of them, 0 for none.
+    lost: u64,
+}
+
+/// The moves locked.
+fn moves() -> std::sync::MutexGuard<'static, Moves> {
+    MOVES.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 /// The place region `region` is kept in.
 fn place(region: u64) -> usize {
     usize::try_from(region.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> (64 - PLACES.trailing_zeros()))
@@ -111,6 +139,7 @@ fn regions(start: u64, length: u64) -> (u64, u64) {
 /// Notes that what [`find`] answers may have changed anywhere, right after
 /// the change is seen, which it orders before itself.
 pub fn answers_moved() {
+    let _moves = moves();
     let moved = ANSWERS.fetch_add(1, Ordering::AcqRel) + 1;
     EVERYWHERE.fetch_max(moved, Ordering::Release);
 }
@@ -118,8 +147,10 @@ pub fn answers_moved() {
 /// Notes that what [`find`] answers may have changed for title memory
 /// within `[start, start + length)` alone, right after the change is
 /// seen: a move of the answers, kept against each region the range
-/// touches, or everywhere for a range over more than `MOST_REGIONS` (4096).
+/// touches and among the moves over ranges, or everywhere for a range over
+/// more than `MOST_REGIONS` (4096).
 pub fn answers_moved_over(start: u64, length: u64) {
+    let mut kept = moves();
     let moved = ANSWERS.fetch_add(1, Ordering::AcqRel) + 1;
     let (first, last) = regions(start, length);
     if last - first >= MOST_REGIONS {
@@ -129,6 +160,32 @@ pub fn answers_moved_over(start: u64, length: u64) {
     for region in first..=last {
         OVER[place(region)].fetch_max(moved, Ordering::Release);
     }
+    kept.kept.push_back((moved, start, length));
+    if kept.kept.len() > MOVES_KEPT
+        && let Some((oldest, ..)) = kept.kept.pop_front()
+    {
+        kept.lost = kept.lost.max(oldest);
+    }
+}
+
+/// The ranges of title memory the answers moved over since the move whose
+/// value was `since`, as `(start, bytes)`, oldest first, and the value of
+/// the newest move now; none in place of the ranges when a move over all
+/// memory came since, or one over a range was let out of those kept, so
+/// a reader must look everywhere.
+pub fn moves_since(since: u64) -> (Option<Vec<(u64, u64)>>, u64) {
+    let moves = moves();
+    let now = ANSWERS.load(Ordering::Acquire);
+    if EVERYWHERE.load(Ordering::Acquire) > since || moves.lost > since {
+        return (None, now);
+    }
+    let ranges = moves
+        .kept
+        .iter()
+        .filter(|&&(moved, ..)| moved > since)
+        .map(|&(_, start, bytes)| (start, bytes))
+        .collect();
+    (Some(ranges), now)
 }
 
 /// [`answers_moved_over`] for the title memory `[start, end)` given as
@@ -380,14 +437,10 @@ pub fn totals() -> [(u64, u64); 2] {
 pub fn register(start: u64, width: u64, object: usize) {
     let mut buffers = BUFFERS.write().unwrap_or_else(PoisonError::into_inner);
     CHANGES.fetch_add(1, Ordering::SeqCst);
-    buffers.insert(
-        (start, object),
-        Entry {
-            end: start.saturating_add(width),
-            copy: None,
-        },
-    );
-    answers_moved();
+    let end = start.saturating_add(width);
+    buffers.insert((start, object), Entry { end, copy: None });
+    let reach = reach(&buffers, start, end);
+    answers_moved_over(start, reach - start);
 }
 
 /// Forgets the buffer object `object` at `start`; lists and slots that
@@ -395,8 +448,26 @@ pub fn register(start: u64, width: u64, object: usize) {
 pub fn unregister(start: u64, object: usize) {
     let mut buffers = BUFFERS.write().unwrap_or_else(PoisonError::into_inner);
     CHANGES.fetch_add(1, Ordering::SeqCst);
-    buffers.remove(&(start, object));
-    answers_moved();
+    let Some(entry) = buffers.remove(&(start, object)) else {
+        return;
+    };
+    let reach = reach(&buffers, start, entry.end);
+    answers_moved_over(start, reach - start);
+}
+
+/// The title address past the last whose lookup a buffer object at
+/// `start` ending at `end`, made or forgotten, may change: its own end, or
+/// that of an object holding `start` among the entries a lookup from
+/// there looks back over, one more for an entry that comes back into
+/// view, as such a lookup's look-back shifts by the object.
+fn reach(buffers: &Buffers, start: u64, end: u64) -> u64 {
+    buffers
+        .range(..=(start, usize::MAX))
+        .rev()
+        .take(LOOK_BACK + 1)
+        .map(|(_, entry)| entry.end)
+        .filter(|&holds| holds > start)
+        .fold(end.max(start.saturating_add(1)), u64::max)
 }
 
 /// The key of the buffer object in `buffers` holding `[address, end)`
