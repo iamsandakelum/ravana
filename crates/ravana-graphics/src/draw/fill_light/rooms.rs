@@ -799,6 +799,7 @@ fn asking(gloss: Gloss) -> Settings {
         alpha_too: true,
         gloss,
         sky_seen: true,
+        game_cones: true,
     }
 }
 
@@ -1728,4 +1729,43 @@ fn a_wall_beside_a_figure_keeps_its_reflections() {
     let light = seen.reflected(host, &passes, &asking(Gloss::UNSET), 20);
     let kept = mean_at(&light, eye, &beside) / mean_at(&light, eye, &far).max(1e-9);
     assert!(kept >= 0.97, "beside the figure: {kept}");
+}
+
+/// The halo, scene 3: in the shaded lot the pillar's face, which sees no
+/// sky, sits at the lift's ceiling over the game's light, four times the
+/// estimate; 0.12 to 0.2 metres beside the leaning figure it keeps at least
+/// 0.9 of the face 1.5 metres from it with the game's cones, the figure's
+/// own shade left to them, and at most 0.88 shaded in the creases.
+#[test]
+fn a_wall_beside_a_figure_keeps_its_diffuse_light() {
+    let Some((host, _turn)) = card() else {
+        return;
+    };
+    let eye = Eye::new([0.0, EYE_HEIGHT, 0.0], 0.0, 5.0);
+    let beside = [[1.62, 0.8, 6.0], [1.62, 1.2, 6.0], [1.7, 1.0, 6.0]];
+    let far = [[3.0, 0.8, 6.0], [3.0, 1.2, 6.0], [3.2, 1.0, 6.0]];
+    let kept = |cones: bool| {
+        let passes = Passes::new(host).unwrap();
+        let seen = Seen::new(host, (&shaded_lot(0.04, 0.04), eye), 1.0, 0.5);
+        let settings = Settings {
+            game_cones: cones,
+            ..asking(Gloss::UNSET)
+        };
+        let light = seen.lifted(host, &passes, &settings, 20);
+        let mean = |points: &[[f32; 3]]| {
+            points
+                .iter()
+                .map(|&point| around_point(&light, (eye, PICTURE), point))
+                .sum::<f32>()
+                / 3.0
+        };
+        mean(&beside) / mean(&far).max(1e-9)
+    };
+    let left_to_cones = kept(true);
+    assert!(
+        left_to_cones >= 0.9,
+        "with the game's cones: {left_to_cones}"
+    );
+    let creased = kept(false);
+    assert!(creased <= 0.88, "in the creases: {creased}");
 }

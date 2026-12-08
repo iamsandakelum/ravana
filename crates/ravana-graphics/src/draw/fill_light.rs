@@ -19,9 +19,11 @@
 //! nothing, as rays leaving it would never reach them, and ground seen at a
 //! slant counts for all it covers; and each texel takes those of the
 //! grid's four points around it that show its own surface, along the
-//! normal the depth gives, shaded in creases; each texel's interleaved
-//! gradient noise turns the creases' ring and moves where the grid is read,
-//! so neither leaves one pattern fixed on the screen. The sky, where nothing was
+//! normal the depth gives, left to the game's final gather to shade in its
+//! own screen-space cones (`RAVANA_AMBIENT_GAME_CONES`; at 0 shaded in
+//! creases as before); each texel's interleaved gradient noise turns the
+//! creases' ring and moves where the grid is read, so neither leaves one
+//! pattern fixed on the screen. The sky, where nothing was
 //! drawn, is never raised and lends no light to what stands before it: a
 //! thin part or a far rim no point of the grid shows keeps the game's own
 //! light, and a tile of the sky lights a surface no more than it lights the
@@ -64,11 +66,12 @@
 //! reflections as they were before it.
 //!
 //! `RAVANA_AMBIENT` is unset, `0` or `off` for the title's own light, a
-//! share of the estimate, or `constant:` and a level for an even light
-//! shaded in creases; the launcher gives it from `[graphics] dark_areas`.
+//! share of the estimate, or `constant:` and a level for an even light,
+//! shaded in creases only with `RAVANA_AMBIENT_GAME_CONES` at 0; the
+//! launcher gives it from `[graphics] dark_areas`.
 //! `RAVANA_AMBIENT_FLOOR=<level>` gives every place the resolve leaves a
-//! floor of an even, slightly warm light of that level, shaded in creases
-//! as the estimate is, which the estimate then adds to, so a room no lamp
+//! floor of an even, slightly warm light of that level, shaded as the
+//! estimate is, which the estimate then adds to, so a room no lamp
 //! on screen lights, at night, is still seen in its shapes; only while the
 //! title's structures are not built on the host, as with ray tracing off,
 //! and off unless set.
@@ -138,6 +141,11 @@ static SKY_KEPT: Flag = Flag::new("RAVANA_AMBIENT_SPECULAR_SKY", Rule::OnUnlessZ
 /// it, in place of a share of the stand-in and the creases:
 /// `RAVANA_AMBIENT_SPECULAR_HELD`, on unless 0.
 static HELD: Flag = Flag::new("RAVANA_AMBIENT_SPECULAR_HELD", Rule::OnUnlessZero);
+
+/// Whether the lift leaves its creases to the game's own screen-space
+/// cones, which its final gather shades the lifted light in:
+/// `RAVANA_AMBIENT_GAME_CONES`, on unless 0.
+static GAME_CONES: Flag = Flag::new("RAVANA_AMBIENT_GAME_CONES", Rule::OnUnlessZero);
 
 /// Whether the share of the sky a surface sees holds back a way above the
 /// picture where the memory saw a surface: `RAVANA_AMBIENT_SKY_SEEN`, on
@@ -325,7 +333,7 @@ pub enum Amount {
     Off,
     /// This share of the estimate.
     Estimate(f32),
-    /// An even light of this level, shaded in creases.
+    /// An even light of this level, shaded as the estimate is.
     Even(f32),
 }
 
@@ -450,6 +458,10 @@ impl Gloss {
 
 /// The fill light's settings.
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each is a switch of its own that the passes read apart"
+)]
 pub struct Settings {
     /// How much light dark areas get.
     pub amount: Amount,
@@ -472,6 +484,9 @@ pub struct Settings {
     /// Whether the share of the sky a surface sees holds back a way above
     /// the picture where the memory saw a surface that way.
     pub sky_seen: bool,
+    /// Whether the lift leaves its creases out, as the game's final gather
+    /// shades the lifted light in its own screen-space cones.
+    pub game_cones: bool,
 }
 
 impl Settings {
@@ -494,6 +509,7 @@ impl Settings {
                 held: HELD.on(),
             },
             sky_seen: SKY_SEEN.on(),
+            game_cones: GAME_CONES.on(),
         }
         .under(
             crate::structures::on()

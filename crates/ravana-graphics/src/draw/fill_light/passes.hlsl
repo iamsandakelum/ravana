@@ -103,6 +103,7 @@
 #define MODE_CAMERA 32
 #define MODE_SEEN 64
 #define MODE_HELD 128
+#define MODE_CONES 256
 
 #define SIGNATURE "RootConstants(num32BitConstants = 16, b0), UAV(u1), UAV(u2), DescriptorTable(UAV(u0, flags = DESCRIPTORS_VOLATILE | DATA_VOLATILE)), DescriptorTable(SRV(t0, flags = DESCRIPTORS_VOLATILE | DATA_VOLATILE)), DescriptorTable(SRV(t1, flags = DESCRIPTORS_VOLATILE | DATA_VOLATILE)), DescriptorTable(SRV(t2, flags = DESCRIPTORS_VOLATILE | DATA_VOLATILE))"
 
@@ -1553,7 +1554,9 @@ void mark_own(int2 texel, float3 left, float3 now)
 // gets no light of others and keeps what the program left, held by nothing.
 // The texel's noise turns the creases' spiral and moves where the grid is
 // read by up to a quarter of a point each way, so neither leaves one
-// pattern fixed on the screen.
+// pattern fixed on the screen. With the game's cones asked for there are
+// no creases: the game's final gather shades the lifted light in its own
+// screen-space cones after this pass.
 [RootSignature(SIGNATURE)]
 [numthreads(8, 8, 1)]
 void lift_diffuse(uint3 texel : SV_DispatchThreadID)
@@ -1570,7 +1573,7 @@ void lift_diffuse(uint3 texel : SV_DispatchThreadID)
     float3 centre = view_point(at);
     float3 normal = facing_normal(at, centre);
     float turn = texel_noise(at);
-    float open = openness(at, centre, normal, turn);
+    float open = (mode & MODE_CONES) != 0 ? 1.0 : openness(at, centre, normal, turn);
     float3 below = float3(1.0, 0.98, 0.94) * floor_level * open;
     if (even_level > 0.0)
     {

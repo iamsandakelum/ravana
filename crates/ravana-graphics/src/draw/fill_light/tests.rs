@@ -14,8 +14,8 @@ use super::find::{
     Shape, depth_32, depth_like, light_place, raw_bytes, stencil_plane, suits, twice,
 };
 use super::passes::{
-    GAME_LENS, GRID_BYTES, Lens, MODE_ALPHA, MODE_CAMERA, MODE_HELD, MODE_ORIGIN, MODE_ROOM,
-    MODE_SEEN, MODE_SHADE, MODE_SKY, Passes, Rays, Step, TILE_BYTES, constants, steps,
+    GAME_LENS, GRID_BYTES, Lens, MODE_ALPHA, MODE_CAMERA, MODE_CONES, MODE_HELD, MODE_ORIGIN,
+    MODE_ROOM, MODE_SEEN, MODE_SHADE, MODE_SKY, Passes, Rays, Step, TILE_BYTES, constants, steps,
 };
 use super::{ALPHA_LAYER_RAYS, SHADE_UNSET, filled_by, read_shade, rows_described};
 use super::{
@@ -58,6 +58,7 @@ fn asking(amount: Amount, reflected: Option<Reflected>) -> Settings {
         alpha_too: true,
         gloss: Gloss::UNSET,
         sky_seen: true,
+        game_cones: true,
     }
 }
 
@@ -511,9 +512,9 @@ fn specular_shade_reads_its_parts() {
 
 /// The constants' last three words carry the mode, the room's light, the
 /// alpha layer, the sky kept, the shading, the glass's depth, the camera's
-/// rows, the memory's sky and the holders' light as the settings ask and
-/// the targets bind them, and the shading's share and reach, 1 and 0
-/// without it; the first thirteen do not change with them.
+/// rows, the memory's sky, the holders' light and the game's cones as the
+/// settings ask and the targets bind them, and the shading's share and
+/// reach, 1 and 0 without it; the first thirteen do not change with them.
 #[test]
 fn constants_carry_the_reflections_words() {
     let plain = Targets {
@@ -545,6 +546,7 @@ fn constants_carry_the_reflections_words() {
             | MODE_CAMERA
             | MODE_SEEN
             | MODE_HELD
+            | MODE_CONES
     );
     assert_eq!(
         all[14..]
@@ -556,7 +558,7 @@ fn constants_carry_the_reflections_words() {
     let opaque = words(&plain, &asked, OPAQUE_LAYER);
     assert_eq!(
         opaque[13],
-        MODE_ROOM | MODE_SKY | MODE_SHADE | MODE_SEEN | MODE_HELD
+        MODE_ROOM | MODE_SKY | MODE_SHADE | MODE_SEEN | MODE_HELD | MODE_CONES
     );
     assert_eq!(opaque[..13], all[..13]);
     let off = Settings {
@@ -567,6 +569,7 @@ fn constants_carry_the_reflections_words() {
             held: false,
         },
         sky_seen: false,
+        game_cones: false,
         ..asked
     };
     let none = words(&plain, &off, OPAQUE_LAYER);
@@ -743,6 +746,7 @@ fn host_structures_keep_the_fill_light_off() {
         alpha_too: true,
         gloss: Gloss::UNSET,
         sky_seen: true,
+        game_cones: true,
     };
     let built = asked.under(true);
     assert_eq!(built.amount, Amount::Off);
