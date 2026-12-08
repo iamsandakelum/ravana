@@ -3,8 +3,9 @@
 //! asked ahead of submissions, the pacing of ray-tracing structure work,
 //! the host's two queues, the sends ahead of a submission's lists and the
 //! passes promised to submissions, the slots kept on their old pictures,
-//! the staged views found and made, the scratch slots refused, and the
-//! clamps' buffers kept; each set written
+//! the staged views found and made, the scratch slots refused, the
+//! clamps' buffers kept, and the levels streamed textures are asked below
+//! the game's choice with what their drop earned; each set written
 //! whole by the line that counts it, a few stores once a second, and read
 //! whole by the overlay's thread. The ray-tracing structures' counts and
 //! the workers a hold of the title added are read where they are kept,
@@ -44,6 +45,10 @@ static SCRATCH: Whole<2> = Whole::new();
 
 /// The mebibytes of the clamps' buffers kept for the next lists.
 static CLAMPS: Whole<1> = Whole::new();
+
+/// The levels streamed textures are asked below the game's choice and the
+/// mebibytes their drop earned.
+static DETAIL: Whole<2> = Whole::new();
 
 /// Takes the questions asked ahead of submissions, a frame: the spans that
 /// stood as `covered`, those asked `there`, and the milliseconds `waited`
@@ -124,6 +129,18 @@ pub fn clamps_kept(bytes: u64) {
     }
 }
 
+/// Takes the levels streamed textures are asked `below` the game's choice
+/// and the mebibytes `earned` by their drop, the fall of the card's use or
+/// what it emptied inside the blocks textures are cut from.
+pub fn detail_second(below: u32, earned: u64) {
+    if super::figures_shown() {
+        DETAIL.write(&[
+            f64::from(below),
+            f64::from(u32::try_from(earned >> 20).unwrap_or(u32::MAX)),
+        ]);
+    }
+}
+
 /// The questions asked ahead of submissions, a frame.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub(super) struct Asked {
@@ -195,6 +212,16 @@ pub(super) struct Holds {
     pub held: f64,
 }
 
+/// The levels streamed textures are asked below the game's choice, while
+/// the card's memory asks for fewer.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub(super) struct Detail {
+    /// The levels taken off.
+    pub below: f64,
+    /// The mebibytes the drop earned.
+    pub earned: f64,
+}
+
 /// The staged views of the tables read through lists, a frame.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub(super) struct Staged {
@@ -249,6 +276,8 @@ pub(super) struct Told {
     pub scratch: Option<Scratch>,
     /// The clamps' buffers kept, in mebibytes.
     pub clamps: Option<f64>,
+    /// The streamed textures' levels below the game's choice.
+    pub detail: Option<Detail>,
     /// The ray-tracing structures, while host structures are built.
     pub rays: Option<Rays>,
     /// The workers a hold of the title added, running now.
@@ -284,6 +313,9 @@ pub(super) fn gather() -> Told {
             .read()
             .map(|[refused, waited]| Scratch { refused, waited }),
         clamps: CLAMPS.read().map(|[mib]| mib),
+        detail: DETAIL
+            .read()
+            .map(|[below, earned]| Detail { below, earned }),
         rays: rays(),
         workers: crate::pipeline::build_queue::hold_workers(),
         second_queue: crate::host::made().is_some_and(crate::host::Host::has_second),

@@ -12,31 +12,41 @@
 //! `RAVANA_TEXTURE_DETAIL`, as the settings' Textures row sets it: at
 //! `on-demand` a drop must earn its keep. One level is taken off while the
 //! card's use stands over the target the kept textures keep it under, and
-//! what it freed is the fall of the use in its first [`SETTLE_MS`]; a drop
-//! that freed less than [`EARNS`] is given back as that ends and its level
-//! is not taken again for the run, so a second level follows only a first
-//! that freed memory, while the use stands past halfway from the target to
-//! the budget, before it reaches the budget. A drop that
-//! freed memory is given back once it held [`HOLD_MS`] and the use, with
-//! what it freed, fits under the target with room to spare. Each drop, the
-//! end of its measure and each give-back is told with what the drop freed,
-//! and with the fall of what the card holds outside the free space of the
-//! blocks textures are cut from, which counts levels that leave holes in a
-//! block the card keeps. `auto`, the default, is `all` on a card with 12
-//! GB of memory of its own or more and `on-demand` below it; `all` leaves
-//! the game its own band choice.
+//! what it freed is the fall of the use in its first [`SETTLE_MS`], or
+//! with `RAVANA_TEXTURE_DETAIL_EMPTIED` (on unless 0) the rise of the free
+//! space inside the blocks textures are cut from where that is more: the
+//! levels a drop lets go leave holes in blocks the card keeps until the
+//! blocks leave it, and a scene still loading raises the use meanwhile. A
+//! drop that freed less than [`EARNS`] is given back as that ends and its
+//! level is not taken again for the run, so a second level follows only a
+//! first that freed memory, while the use stands past halfway from the
+//! target to the budget, before it reaches the budget. A drop that freed
+//! memory is given back once it held [`HOLD_MS`] and the use, with what it
+//! freed, fits under the target with room to spare; until then the blocks
+//! it emptied leave the card as the pool's sweep moves their textures to
+//! the others, so the use falls under the target. Each drop, the end of its
+//! measure and each give-back is told with what the drop freed, the fall of
+//! what the card holds outside the free space of the blocks, and what it
+//! emptied inside them. `auto`, the default, is `all` on a card with 12 GB
+//! of memory of its own or more and `on-demand` below it; `all` leaves the
+//! game its own band choice.
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError};
 
 use ravana_core::graphics::TextureDetail;
-use ravana_core::switches::Text;
+use ravana_core::switches::{Flag, Rule, Text};
 
 use super::tokens::Figures;
 use crate::host::Host;
 
 /// `RAVANA_TEXTURE_DETAIL`: `auto`, the default, `all` or `on-demand`.
 static DETAIL: Text = Text::new("RAVANA_TEXTURE_DETAIL");
+
+/// Whether a drop is judged by what it emptied inside the blocks textures
+/// are cut from as well as by the fall of the card's use:
+/// `RAVANA_TEXTURE_DETAIL_EMPTIED`, on unless 0.
+static EMPTIED: Flag = Flag::new("RAVANA_TEXTURE_DETAIL_EMPTIED", Rule::OnUnlessZero);
 
 /// The most levels taken off: the bands are four and the coarsest stays.
 pub const MOST_BELOW: u32 = 2;
@@ -95,6 +105,12 @@ pub struct Drops {
     /// The fall of what the card holds outside the blocks' free space each
     /// drop made, by the levels it took off.
     pub emptied: [u64; 3],
+    /// The free space inside the blocks as the last drop began, and the
+    /// most seen while it was measured.
+    pub free: (u64, u64),
+    /// The rise of the free space inside the blocks each drop made, by the
+    /// levels it took off.
+    pub opened: [u64; 3],
 }
 
 /// One look at the card: its use, the bytes lying free in the blocks
@@ -160,22 +176,40 @@ impl Drops {
             least: (0, 0),
             freed: [0; 3],
             emptied: [0; 3],
+            free: (0, 0),
+            opened: [0; 3],
+        }
+    }
+
+    /// What the drop of `below` levels earned: the fall of the use it made,
+    /// or with `by_blocks` the rise of the free space inside the blocks it
+    /// made where that is more.
+    #[must_use]
+    pub const fn earned(&self, below: u32, by_blocks: bool) -> u64 {
+        let level = slot(below);
+        if by_blocks && self.opened[level] > self.freed[level] {
+            self.opened[level]
+        } else {
+            self.freed[level]
         }
     }
 
     /// The drops after `look`, and what changed. While a drop is measured,
     /// the first [`SETTLE_MS`] after it, its fall is the use and what the
-    /// card holds as it began less the least of each seen since. At the
-    /// first look past that the measure ends: a drop whose use fell less
-    /// than [`EARNS`] is given back and its level barred for the run, and
-    /// one that freed more is kept. One level more is taken while the use
-    /// stands over the target with none taken off, or past
-    /// [`Look::second_line`] with one off whose measure ended at an earlier
-    /// look, up to the most not barred; one less once the last held [`HOLD_MS`] and the use, with
-    /// what that drop freed, fits [`MARGIN`] under the target. No target
+    /// card holds as it began less the least of each seen since, and the
+    /// rise of the free space inside the blocks the most seen since less
+    /// that as it began. At the first look past that the measure ends: a
+    /// drop that earned less than [`EARNS`] ([`Drops::earned`], with
+    /// `by_blocks` counting the blocks' free space) is given back and its
+    /// level barred for the run, and one that earned more is kept. One
+    /// level more is taken while the use stands over the target with none
+    /// taken off, or past [`Look::second_line`] with one off whose measure
+    /// ended at an earlier look having earned [`EARNS`], up to the most not
+    /// barred; one less once the last held [`HOLD_MS`] and the use, with
+    /// what that drop earned, fits [`MARGIN`] under the target. No target
     /// known changes nothing.
     #[must_use]
-    pub const fn after(self, look: Look) -> (Self, Change) {
+    pub const fn after(self, look: Look, by_blocks: bool) -> (Self, Change) {
         if look.target == 0 {
             return (self, Change::Same);
         }
@@ -189,14 +223,27 @@ impl Drops {
         } else {
             self.least
         };
+        let free = if within {
+            (self.free.0, max(self.free.1, look.free))
+        } else {
+            self.free
+        };
         let mut freed = self.freed;
         let mut emptied = self.emptied;
+        let mut opened = self.opened;
         if within {
             freed[level] = self.began.0.saturating_sub(least.0);
             emptied[level] = self.began.1.saturating_sub(least.1);
+            opened[level] = free.1.saturating_sub(free.0);
         }
+        let measured = Self {
+            freed,
+            emptied,
+            opened,
+            ..self
+        };
         let ends = measuring && !within;
-        if ends && freed[level] < EARNS {
+        if ends && measured.earned(self.below, by_blocks) < EARNS {
             let below = self.below - 1;
             let given = Self {
                 below,
@@ -207,6 +254,8 @@ impl Drops {
                 least: (look.used, held),
                 freed,
                 emptied,
+                free: (look.free, look.free),
+                opened,
             };
             return (given, Change::Futile);
         }
@@ -215,7 +264,7 @@ impl Drops {
             || (self.below == 1
                 && self.settled
                 && look.used > look.second_line()
-                && freed[1] >= EARNS);
+                && measured.earned(1, by_blocks) >= EARNS);
         if deeper && self.below < self.most {
             let taken = Self {
                 below: self.below + 1,
@@ -226,12 +275,14 @@ impl Drops {
                 least: (look.used, held),
                 freed,
                 emptied,
+                free: (look.free, look.free),
+                opened,
             };
             return (taken, Change::Dropped);
         }
         let fits = look
             .used
-            .saturating_add(freed[level])
+            .saturating_add(measured.earned(self.below, by_blocks))
             .saturating_add(MARGIN)
             <= look.target;
         if self.below > 0 && settled && elapsed >= HOLD_MS && fits {
@@ -244,6 +295,8 @@ impl Drops {
                 least: (look.used, held),
                 freed,
                 emptied,
+                free: (look.free, look.free),
+                opened,
             };
             return (given, Change::Back);
         }
@@ -252,6 +305,8 @@ impl Drops {
             least,
             freed,
             emptied,
+            free,
+            opened,
             ..self
         };
         (kept, if ends { Change::Measured } else { Change::Same })
@@ -268,6 +323,11 @@ impl Default for Drops {
 /// The smaller of `a` and `b`.
 const fn min(a: u64, b: u64) -> u64 {
     if a < b { a } else { b }
+}
+
+/// The larger of `a` and `b`.
+const fn max(a: u64, b: u64) -> u64 {
+    if a > b { a } else { b }
 }
 
 /// The place of a drop of `below` levels among the bytes drops freed.
@@ -356,9 +416,11 @@ pub fn look(host: &Host, (used, budget, line): (u64, u64, u64), now: u64) {
     };
     let mut state = STATE.lock().unwrap_or_else(PoisonError::into_inner);
     let before = *state;
-    let (after, change) = before.after(seen);
+    let by_blocks = EMPTIED.on();
+    let (after, change) = before.after(seen, by_blocks);
     *state = after;
     drop(state);
+    crate::output::overlay::detail_second(after.below, after.earned(after.below.max(1), by_blocks));
     if after.below != before.below {
         BELOW.store(after.below, Ordering::Relaxed);
     }
@@ -390,7 +452,7 @@ fn tell(change: Change, before: Drops, after: Drops, look: Look) {
     };
     let of = slot(before.below);
     let mib = |bytes: u64| bytes >> 20;
-    tracing::info!(target: "d3d12", below = after.below, most = after.most, freed_mib = mib(after.freed[of]), emptied_mib = mib(after.emptied[of]), used_mib = mib(look.used), held_mib = mib(look.held()), free_mib = mib(look.free), target_mib = mib(look.target), budget_mib = mib(look.budget), "{why}");
+    tracing::info!(target: "d3d12", below = after.below, most = after.most, freed_mib = mib(after.freed[of]), emptied_mib = mib(after.emptied[of]), opened_mib = mib(after.opened[of]), used_mib = mib(look.used), held_mib = mib(look.held()), free_mib = mib(look.free), target_mib = mib(look.target), budget_mib = mib(look.budget), "{why}");
 }
 
 #[cfg(test)]
@@ -410,14 +472,21 @@ mod tests {
         }
     }
 
-    /// The drops after each of `looks` in turn from none, with what each
-    /// look changed.
+    /// The drops after each of `looks` in turn from none, each drop judged
+    /// by the fall of the use alone, with what each look changed.
     fn walk(looks: &[Look]) -> Vec<(Drops, Change)> {
+        walk_judged(looks, false)
+    }
+
+    /// The drops after each of `looks` in turn from none, each drop judged
+    /// with `by_blocks` counting the blocks' free space or not, with what
+    /// each look changed.
+    fn walk_judged(looks: &[Look], by_blocks: bool) -> Vec<(Drops, Change)> {
         let mut drops = Drops::new();
         looks
             .iter()
             .map(|&look| {
-                let (after, change) = drops.after(look);
+                let (after, change) = drops.after(look, by_blocks);
                 drops = after;
                 (after, change)
             })
@@ -443,8 +512,8 @@ mod tests {
             target: 0,
             ..look(9_000, 0, 0)
         };
-        assert_eq!(none.after(blind), (none, Change::Same));
-        assert_eq!(none.after(look(6_000, 0, 0)).0.below, 0);
+        assert_eq!(none.after(blind, true), (none, Change::Same));
+        assert_eq!(none.after(look(6_000, 0, 0), true).0.below, 0);
         let steps = walk(&[
             look(6_500, 0, 1_000),
             look(7_200, 0, 1_000 + SETTLE_MS - 1),
@@ -565,10 +634,13 @@ mod tests {
         );
         assert_eq!((steps[3].0.below, steps[4].0.below), (1, 1));
         let room = (6_400 << 20) - (1_400 << 20) - MARGIN;
-        let (back, change) = steps[4].0.after(Look {
-            used: room,
-            ..look(0, 0, HOLD_MS + 1)
-        });
+        let (back, change) = steps[4].0.after(
+            Look {
+                used: room,
+                ..look(0, 0, HOLD_MS + 1)
+            },
+            false,
+        );
         assert_eq!(
             (back.below, back.since, back.most, change),
             (0, HOLD_MS + 1, MOST_BELOW, Change::Back)
@@ -580,6 +652,54 @@ mod tests {
         ]);
         assert_eq!(holes[2].1, Change::Futile);
         assert_eq!((holes[2].0.freed[1], holes[2].0.emptied[1]), (0, 900 << 20));
+    }
+
+    /// With the blocks' free space counted, a drop taken as a scene loads
+    /// is kept for the bytes it emptied inside the blocks though the use
+    /// went on rising: as a first start at full size went, over the
+    /// target of 6,400 MiB at 6,500 with 220 MiB free in the blocks, the
+    /// use rising to 6,800 while the free space rose to 650 MiB; judged by
+    /// the use alone it is given back and barred for the run. Kept, the
+    /// use, with what it emptied, must fit under the target before it goes
+    /// back, and a second level follows past halfway to the budget.
+    #[test]
+    fn drops_count_what_they_emptied_in_the_blocks() {
+        let loading = [
+            look(6_500, 220, 0),
+            look(6_650, 500, SETTLE_MS / 2),
+            look(6_800, 650, SETTLE_MS - 1),
+            look(6_800, 650, SETTLE_MS),
+        ];
+        let by_use = walk_judged(&loading, false);
+        assert_eq!(by_use[3].1, Change::Futile);
+        assert_eq!((by_use[3].0.below, by_use[3].0.most), (0, 0));
+        let by_blocks = walk_judged(&loading, true);
+        assert_eq!(
+            changes(&by_blocks),
+            [
+                (1, Change::Dropped),
+                (1, Change::Same),
+                (1, Change::Same),
+                (1, Change::Measured),
+            ]
+        );
+        let kept = by_blocks[3].0;
+        assert_eq!((kept.freed[1], kept.opened[1]), (0, 430 << 20));
+        assert_eq!(kept.earned(1, true), 430 << 20);
+        assert_eq!(kept.earned(1, false), 0);
+        let (deeper, change) = kept.after(look(6_800, 650, SETTLE_MS + 1), true);
+        assert_eq!((deeper.below, change), (2, Change::Dropped));
+        let held = kept.after(look(5_800, 650, HOLD_MS), true);
+        assert_eq!((held.0.below, held.1), (1, Change::Same));
+        let room = (6_400 << 20) - (430 << 20) - MARGIN;
+        let (back, change) = kept.after(
+            Look {
+                used: room,
+                ..look(0, 650, HOLD_MS)
+            },
+            true,
+        );
+        assert_eq!((back.below, change), (0, Change::Back));
     }
 
     /// Levels come on demand with the setting at on demand, never at all

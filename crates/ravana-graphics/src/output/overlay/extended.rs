@@ -33,7 +33,9 @@ use super::figures::{Lists, Memory};
 use super::panel::{
     Colour, DIM, EMBER, GOLD, LABEL, MAROON, Panel, Part, SAND, SAPPHIRE, Span, VALUE, span, value,
 };
-use super::told::{Asked, Holds, Pacing, Queues, Rays, Scratch, Sends, Staged, Told, WHY_NAMES};
+use super::told::{
+    Asked, Detail, Holds, Pacing, Queues, Rays, Scratch, Sends, Staged, Told, WHY_NAMES,
+};
 use crate::output::costs::PARTS;
 use crate::video::VideoMemory;
 
@@ -306,11 +308,18 @@ fn split(panel: &mut Panel, second: &Second, figures: &Figures, beside: &[String
 
 /// Adds where the card's memory goes, `memory` as told against `video`'s
 /// budget: a bar of its parts, the largest in rows of their own, the
-/// clamps' buffers kept, `clamps` mebibytes, where told, then the card's
+/// clamps' buffers kept, `clamps` mebibytes, where told, the levels
+/// streamed textures are asked below the game's choice with what their
+/// drop earned, `detail`, ember with any, where told, then the card's
 /// memory spilled into the PC's, crimson with any, Ravana's own memory in
 /// the PC's memory the card reads against that memory's use, and the
 /// copies against their line on the card.
-fn memory(panel: &mut Panel, memory: &Memory, video: Option<VideoMemory>, clamps: Option<f64>) {
+fn memory(
+    panel: &mut Panel,
+    memory: &Memory,
+    video: Option<VideoMemory>,
+    (clamps, detail): (Option<f64>, Option<Detail>),
+) {
     panel.heading("WHERE MEMORY GOES");
     let mib = |bytes: u64| f64::from(u32::try_from(bytes >> 20).unwrap_or(u32::MAX));
     let used = video.map_or(memory.card, |video| mib(video.used).max(memory.card));
@@ -353,6 +362,9 @@ fn memory(panel: &mut Panel, memory: &Memory, video: Option<VideoMemory>, clamps
     if let Some(clamps) = clamps {
         panel.row("CLAMPS KEPT", value(&format!("{clamps:.0}"), VALUE, " MB"));
     }
+    if let Some(detail) = detail {
+        panel.row("TEXTURE DETAIL", detail_value(detail));
+    }
     let spilled = if memory.spilled >= 1.0 {
         super::panel::CRIMSON
     } else {
@@ -371,6 +383,27 @@ fn memory(panel: &mut Panel, memory: &Memory, video: Option<VideoMemory>, clamps
         ),
     );
     panel.row("COPIES' LINE", of_gb(memory.card, memory.card_line));
+}
+
+/// The texture detail's value: every level the game chose while none is
+/// taken off, else the levels down, ember, and the mebibytes their drop
+/// earned.
+fn detail_value(detail: Detail) -> Vec<Span> {
+    if detail.below < 0.5 {
+        return value("ALL", VALUE, " LEVELS");
+    }
+    let levels = if detail.below < 1.5 {
+        "LEVEL"
+    } else {
+        "LEVELS"
+    };
+    let mut right = value(
+        &format!("{:.0}", detail.below),
+        EMBER,
+        &format!(" {levels} DOWN"),
+    );
+    right.push(span(&format!(" · {:.0} MB", detail.earned), DIM));
+    right
 }
 
 /// Adds the submission line: a bar of its thread's time by the kind of
@@ -629,7 +662,12 @@ pub(super) fn panel(figures: &Figures, beside: &[String]) -> Panel {
     let told = &figures.told;
     if let Some(memory_told) = figures.memory {
         panel.rank(RANKS[0]);
-        memory(&mut panel, &memory_told, figures.video, told.clamps);
+        memory(
+            &mut panel,
+            &memory_told,
+            figures.video,
+            (told.clamps, told.detail),
+        );
     }
     if let Some(submission) = figures.line {
         panel.rank(RANKS[1]);
