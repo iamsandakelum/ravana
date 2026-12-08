@@ -273,6 +273,11 @@ impl Mesh {
         mesh
     }
 
+    /// Its triangles.
+    fn triangle_count(&self) -> u32 {
+        u32::try_from(self.indices.len() / 3).unwrap_or(u32::MAX)
+    }
+
     /// The triangles a build of it is given.
     pub(super) fn triangles(&self) -> Triangles {
         let (vertex_format, vertex_buffer, stride, vertices) = if self.plain {
@@ -342,6 +347,14 @@ enum Call {
     /// The block of structure memory at the address given back, and made
     /// again.
     GiveBack(u64),
+    /// A top level whose instances name the bottom levels given in turn, as
+    /// a trace recorded them.
+    Named(Job, Vec<u64>),
+    /// Structure memory given back at the address, as a trace recorded it.
+    Freed(u64),
+    /// A block of structure memory made at the address, of the bytes, as a
+    /// trace recorded it.
+    Made(u64, u64),
 }
 
 /// The blocks of the title's structure memory the replay builds in.
@@ -355,6 +368,10 @@ const PER_BLOCK: u64 = 256;
 
 /// The title address of the first block.
 const FIRST_BLOCK: u64 = 0x7F00_0000_0000;
+
+/// The bottom levels a trace's replay builds ahead a frame, few enough
+/// that the frame's share holds none of them back.
+const AHEAD: usize = 64;
 
 /// The nanoseconds a chunk may keep the card before a replay that is not
 /// strict fails.
@@ -522,6 +539,173 @@ impl<'a> Replay<'a> {
         Ok(self.end())
     }
 
+    /// Replays the trace's `records` (`record`), frame by frame: each
+    /// list's calls in the order recorded, its bottom levels built from the
+    /// mesh nearest their triangles and its top levels naming the bottom
+    /// levels recorded, the lists sent in the order recorded; the bottom
+    /// levels it reads or names before building them built first, a
+    /// trace begun in play finding them built ([`Replay::built_before`]),
+    /// [`AHEAD`] a frame; what it found, or why a frame failed.
+    pub(super) fn traced(mut self, records: &[super::record::Record]) -> Result<Found, String> {
+        let before = self.built_before(records);
+        for jobs in before.chunks(AHEAD) {
+            crate::frame_begun();
+            self.frame_of(vec![vec![Call::Jobs(jobs.to_vec(), false)]], Some(vec![0]))?;
+        }
+        let mut at = 0;
+        while at < records.len() {
+            let frame = frame_of_record(&records[at]);
+            let end = records[at..]
+                .iter()
+                .position(|record| frame_of_record(record) != frame)
+                .map_or(records.len(), |len| at + len);
+            let (placed_calls, order) = self.traced_frame(&records[at..end]);
+            if !placed_calls.is_empty() {
+                crate::frame_begun();
+                self.frame_of(placed_calls, Some(order))?;
+            }
+            at = end;
+        }
+        Ok(self.end())
+    }
+
+    /// One frame's `records` as a list's calls each, in the order of the
+    /// lists' first records, and the order the lists were sent in: those
+    /// recorded sent first, in their order, then the rest.
+    fn traced_frame(&mut self, records: &[super::record::Record]) -> (Vec<Vec<Call>>, Vec<usize>) {
+        use super::record::Record;
+        let mut numbers: Vec<u64> = Vec::new();
+        let mut placed_calls: Vec<Vec<Call>> = Vec::new();
+        let mut sent = Vec::new();
+        for record in records {
+            let (list, call) = match record {
+                Record::Builds(_, list, rehydrate, jobs) => {
+                    (*list, self.traced_calls(jobs, *rehydrate))
+                }
+                Record::Copy(_, list, to, from, compact) => {
+                    (*list, vec![Call::Copy(*to, *from, *compact)])
+                }
+                Record::GivenBack(_, memory) => (0, vec![Call::Freed(*memory)]),
+                Record::Block(_, memory, size) => (0, vec![Call::Made(*memory, *size)]),
+                Record::Sent(_, list, _) => {
+                    sent.push(*list);
+                    continue;
+                }
+            };
+            let place = numbers
+                .iter()
+                .position(|&number| number == list)
+                .unwrap_or_else(|| {
+                    numbers.push(list);
+                    placed_calls.push(Vec::new());
+                    numbers.len() - 1
+                });
+            placed_calls[place].extend(call);
+        }
+        let mut order: Vec<usize> = sent
+            .iter()
+            .filter_map(|list| numbers.iter().position(|number| number == list))
+            .collect();
+        order.dedup();
+        for place in 0..numbers.len() {
+            if !order.contains(&place) {
+                order.push(place);
+            }
+        }
+        (placed_calls, order)
+    }
+
+    /// The calls of a recorded call asking `jobs`, rehydrates when
+    /// `rehydrate`: its bottom levels as one call of jobs on the meshes
+    /// nearest their triangles, each top level a call of its own naming the
+    /// bottom levels recorded; refused jobs left out.
+    fn traced_calls(&mut self, jobs: &[super::record::Traced], rehydrate: bool) -> Vec<Call> {
+        let mut bottoms = Vec::new();
+        let mut calls = Vec::new();
+        for traced in jobs {
+            match &traced.inputs {
+                Some(Ok(geometries)) => {
+                    let mesh = self.nearest(triangles_of(geometries));
+                    self.used.insert(mesh);
+                    let mut job = bottom_job(traced.destination, traced.flags, &self.meshes[mesh]);
+                    job.source = traced.source;
+                    job.span = traced.span;
+                    bottoms.push(job);
+                }
+                Some(Err((count, _, names))) => {
+                    let mut job = top_job(traced.destination, (*count).max(1));
+                    job.flags = traced.flags;
+                    job.span = traced.span;
+                    calls.push(Call::Named(job, names.clone()));
+                }
+                None => {}
+            }
+        }
+        if !bottoms.is_empty() {
+            calls.insert(0, Call::Jobs(bottoms, rehydrate));
+        }
+        calls
+    }
+
+    /// The bottom levels `records` read or name before any of their calls
+    /// builds them: those top levels' instances name, an update's source,
+    /// on the mesh nearest the update's triangles and with its flags but
+    /// the update's own, and a copy's source; the named and the copied on
+    /// the smallest mesh. A trace begun in play finds them built.
+    fn built_before(&mut self, records: &[super::record::Record]) -> Vec<Job> {
+        use super::record::Record;
+        let mut built = HashSet::new();
+        let mut ahead = HashSet::new();
+        let mut wanted: Vec<(u64, u32, u32)> = Vec::new();
+        for record in records {
+            match record {
+                Record::Builds(_, _, _, jobs) => {
+                    for traced in jobs {
+                        let reads: Vec<(u64, u32, u32)> = match &traced.inputs {
+                            Some(Ok(geometries)) => vec![(
+                                traced.source,
+                                traced.flags & !UPDATE,
+                                triangles_of(geometries),
+                            )],
+                            Some(Err((_, _, names))) => {
+                                names.iter().map(|&name| (name, 0, 0)).collect()
+                            }
+                            None => Vec::new(),
+                        };
+                        for read in reads {
+                            if read.0 != 0 && !built.contains(&read.0) && ahead.insert(read.0) {
+                                wanted.push(read);
+                            }
+                        }
+                        built.insert(traced.destination);
+                    }
+                }
+                Record::Copy(_, _, to, from, _) => {
+                    if *from != 0 && !built.contains(from) && ahead.insert(*from) {
+                        wanted.push((*from, 0, 0));
+                    }
+                    built.insert(*to);
+                }
+                _ => {}
+            }
+        }
+        wanted
+            .into_iter()
+            .map(|(at, flags, triangles)| {
+                let mesh = self.nearest(triangles);
+                self.used.insert(mesh);
+                bottom_job(at, flags, &self.meshes[mesh])
+            })
+            .collect()
+    }
+
+    /// The mesh whose triangles are nearest `triangles`.
+    fn nearest(&self, triangles: u32) -> usize {
+        (0..self.meshes.len())
+            .min_by_key(|&at| self.meshes[at].triangle_count().abs_diff(triangles))
+            .unwrap_or(0)
+    }
+
     /// Replays frames drawn from the dice for `seconds` seconds, each like
     /// one of the runs' busiest; what it found, or why a frame failed.
     pub(super) fn stress(mut self, seconds: u64) -> Result<Found, String> {
@@ -559,10 +743,22 @@ impl<'a> Replay<'a> {
         crate::frame_begun();
         let calls = self.calls(work);
         let count = 2 + self.dice.place(4);
+        let placed_calls = self.spread_calls(calls, count);
+        self.frame_of(placed_calls, None)
+    }
+
+    /// Records `placed_calls`, a list's each, sends the lists in `order` or
+    /// one drawn from the dice, and runs them as the mode says, judging what
+    /// they read.
+    fn frame_of(
+        &mut self,
+        placed_calls: Vec<Vec<Call>>,
+        order: Option<Vec<usize>>,
+    ) -> Result<(), String> {
+        let count = placed_calls.len();
         let mut lists: Vec<HostList> = (0..count)
             .map(|_| HostList::fresh(self.host).map_err(|error| error.to_string()))
             .collect::<Result<_, _>>()?;
-        let placed_calls = self.spread_calls(calls, count);
         ledger::start();
         let mut arrays: Vec<Vec<[u8; 64]>> = Vec::new();
         for (list, calls) in lists.iter_mut().zip(placed_calls) {
@@ -582,7 +778,7 @@ impl<'a> Replay<'a> {
         for list in &mut lists {
             list.close().map_err(|error| error.to_string())?;
         }
-        let order = self.order(count);
+        let order = order.unwrap_or_else(|| self.order(count));
         for &at in &order {
             submitted(&mut lists[at]);
         }
@@ -722,6 +918,12 @@ impl<'a> Replay<'a> {
                 given_back(block);
                 block_made(block, BLOCK_BYTES);
             }
+            Call::Named(job, names) => {
+                let job = named_out(job, &names, arrays);
+                called(self.host, list, vec![job], false);
+            }
+            Call::Freed(memory) => given_back(memory),
+            Call::Made(memory, size) => block_made(memory, size),
         }
     }
 
@@ -978,6 +1180,58 @@ impl Spread {
             tops * each,
             share(self.stretch.given_back),
         ]
+    }
+}
+
+/// `job`, a top level, with its instances laid out in an array of its own
+/// kept in `arrays`, naming `names` in turn, as a trace recorded them; a
+/// bottom level's as it is.
+fn named_out(job: Job, names: &[u64], arrays: &mut Vec<Vec<[u8; 64]>>) -> Job {
+    let Ok(Inputs::Top(Instances { count, .. })) = &job.inputs else {
+        return job;
+    };
+    let count = *count;
+    let array: Vec<[u8; 64]> = (0..count)
+        .map(|at| {
+            let place = usize::try_from(at).unwrap_or(0) % names.len().max(1);
+            instance(names.get(place).copied().unwrap_or(0))
+        })
+        .collect();
+    let at = address(&array);
+    arrays.push(array);
+    Job {
+        inputs: Ok(Inputs::Top(Instances {
+            at,
+            count,
+            read: Vec::new(),
+        })),
+        ..job
+    }
+}
+
+/// The triangles of a trace's bottom level of `geometries`.
+fn triangles_of(geometries: &[super::record::Geometry]) -> u32 {
+    geometries
+        .iter()
+        .map(|&(_, index_format, _, indices, vertices, ..)| {
+            if index_format == 0 {
+                vertices / 3
+            } else {
+                indices / 3
+            }
+        })
+        .fold(0, u32::saturating_add)
+}
+
+/// The frame a trace's `record` was made in.
+fn frame_of_record(record: &super::record::Record) -> u64 {
+    use super::record::Record;
+    match record {
+        Record::Builds(frame, ..)
+        | Record::Copy(frame, ..)
+        | Record::Block(frame, ..)
+        | Record::GivenBack(frame, ..)
+        | Record::Sent(frame, ..) => *frame,
     }
 }
 

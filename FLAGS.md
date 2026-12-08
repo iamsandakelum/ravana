@@ -579,6 +579,7 @@ Ravana works out from the light the visible surfaces send out.
 
 | Switch | Values | Default | What it does |
 |---|---|---|---|
+| `RAVANA_RT_RECORD` | `1` | off | With host ray-tracing structures, writes every call of the game's structure work to `rt-record-<process>.bin` in the logs folder, for a replay away from the game of a run that lost the card: each call's frame and list, the builds asked with their inputs' shapes, the bottom levels the top levels' instances name as read at the call, the copies, the blocks of structure memory made and given back, and the order the lists were sent in. Records gather in a buffer of up to 64 MiB, those past it dropped and counted, that a thread of its own writes every half second and at once when the card is lost; at 256 MiB the file is put aside as `.old.bin`, replacing the one before, and another begun, so a run keeps at most 512 MiB with its last part whole. Off, each call reads one switch. For diagnosis |
 | `RAVANA_TRAIL` | `0` | on | Keeps the last 96 things done to the card's objects, for the crash report when the card fails. `0` saves a little time a call |
 | `RAVANA_LOG_CREATES` | `1` | off | Logs every graphics object the game creates and every one freed at its last release, with where the game called from. For a crash on a freed object |
 | `RAVANA_KEEP_FREED` | `1` | off | Keeps graphics objects whole after their last release, so a run shows whether the game used one after letting it go. Memory grows |
