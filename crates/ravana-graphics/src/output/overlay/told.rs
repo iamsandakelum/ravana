@@ -60,8 +60,9 @@ static CLAMPS: Whole<1> = Whole::new();
 static WATCH: Whole<2> = Whole::new();
 
 /// The heap buffer passes, a frame: their milliseconds whole and the slots
-/// they looked at.
-static PASSES: Whole<2> = Whole::new();
+/// they looked at; then the moves of the memory table's answers over all
+/// memory a second.
+static PASSES: Whole<3> = Whole::new();
 
 /// The read-back objects' landings a frame and their milliseconds, then
 /// the closes of locks on them the game's threads judged a frame and their
@@ -240,10 +241,11 @@ pub fn watch_second(ms: f64, top: &str) {
 }
 
 /// Takes the heap buffer passes a frame: their milliseconds whole `ms`
-/// and the `slots` they looked at.
-pub fn passes_second(ms: f64, slots: f64) {
+/// and the `slots` they looked at; and the moves of the memory table's
+/// answers over all memory a second, `everywhere`.
+pub fn passes_second(ms: f64, slots: f64, everywhere: f64) {
     if super::figures_shown() {
-        PASSES.write(&[ms, slots]);
+        PASSES.write(&[ms, slots, everywhere]);
     }
 }
 
@@ -401,6 +403,8 @@ pub(super) struct Passes {
     pub ms: f64,
     /// The slots they looked at.
     pub slots: f64,
+    /// The moves of the memory table's answers over all memory, a second.
+    pub everywhere: f64,
 }
 
 /// The read-back objects' landings and the closes of locks on them, a
@@ -552,7 +556,11 @@ pub(super) fn gather() -> Told {
             ms,
             top: caller_at(place),
         }),
-        passes: PASSES.read().map(|[ms, slots]| Passes { ms, slots }),
+        passes: PASSES.read().map(|[ms, slots, everywhere]| Passes {
+            ms,
+            slots,
+            everywhere,
+        }),
         landings: LANDINGS
             .read()
             .map(|[count, ms, closes, close_ms]| Landings {
