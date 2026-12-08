@@ -130,8 +130,8 @@ impl LoopLimit {
 /// `RAVANA_SHADER_OPT` the optimisation, without wide loads where
 /// `RAVANA_WIDE_LOADS` is `0` and without constant rows where
 /// `RAVANA_CONSTANT_ROWS` is; `RAVANA_STRICT_JOINS` and `RAVANA_MESH_OUTPUT_STRICT` on at any
-/// value; `RAVANA_F16_NEAREST`, `RAVANA_FILTER_3D`, `RAVANA_FIRSTLANE_OWN`
-/// and `RAVANA_MESH_RECORDS` on at `1`; `RAVANA_EARLY_DEPTH` on unless `0`;
+/// value; `RAVANA_F16_NEAREST`, `RAVANA_FILTER_3D` and `RAVANA_FIRSTLANE_OWN`
+/// on at `1`; `RAVANA_MESH_RECORDS` and `RAVANA_EARLY_DEPTH` on unless `0`;
 /// `RAVANA_GROUP_SYNC` how far barriers wait; the atomics of loops fenced
 /// unless `RAVANA_LDS_LOOP_ATOMICS` is `0`; first-lane reads of values alike
 /// in every lane taken as each lane's own unless `RAVANA_FIRSTLANE_ALIKE` is
@@ -171,7 +171,7 @@ pub fn lower_switches(read: impl Fn(&str) -> Option<String>) -> LowerSwitches {
         firstlane_own: one("RAVANA_FIRSTLANE_OWN"),
         firstlane_alike: read("RAVANA_FIRSTLANE_ALIKE").as_deref() != Some("0"),
         wave_bases: read("RAVANA_WAVE_BASES").as_deref() != Some("0"),
-        mesh_records: one("RAVANA_MESH_RECORDS"),
+        mesh_records: read("RAVANA_MESH_RECORDS").as_deref() != Some("0"),
         fold_groups: read("RAVANA_INDIRECT_FOLD").as_deref() != Some("0"),
         first_thread_setup: read("RAVANA_LDS_FIRST_THREAD").as_deref() != Some("0"),
         start_masks: read("RAVANA_START_MASKS").as_deref() != Some("0"),
@@ -537,9 +537,9 @@ mod tests {
     /// The lowering's switches read by name: the optimisation's number,
     /// without wide loads or constant rows where their own switches are 0,
     /// strict joins and strict mesh outputs at any value, the 16-bit
-    /// rounding, the hand filter, the host wave's own first lane and the
-    /// mesh records only at 1, the group sync as it reads, early depth,
-    /// the atomics of loops, the first-lane reads of values alike in every
+    /// rounding, the hand filter and the host wave's own first lane only
+    /// at 1, the group sync as it reads, the mesh records, early depth, the
+    /// atomics of loops, the first-lane reads of values alike in every
     /// lane, the claimed console thread numbers, folded dispatches and the
     /// first thread's LDS set-up on but at 0; node tests missed unless the
     /// structure builder runs or their switch is 0; nothing set gives the
@@ -568,12 +568,13 @@ mod tests {
         let other = lower_switches(|name| (name != "RAVANA_SHADER_OPT").then(|| String::from("2")));
         assert!(!other.f16_nearest && other.early_depth && !other.filter_3d);
         assert!(other.strict_joins && other.loop_atomics && !other.firstlane_own);
-        assert!(other.firstlane_alike && other.wave_bases && !other.mesh_records);
+        assert!(other.firstlane_alike && other.wave_bases && other.mesh_records);
         assert_eq!(other.group_sync, GroupSync::Every);
         assert!(set.fold_groups && set.first_thread_setup);
         let off = lower_switches(|_| Some(String::from("0")));
         assert!(!off.loop_atomics && !off.fold_groups && !off.first_thread_setup);
         assert!(!off.early_depth && !off.firstlane_alike && !off.wave_bases);
+        assert!(!off.mesh_records);
         assert_eq!(off.node_tests, super::NodeTests::Read);
         assert_eq!(other.node_tests, super::NodeTests::Missed);
         assert_eq!(set.node_tests, super::NodeTests::Read);

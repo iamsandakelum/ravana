@@ -84,9 +84,9 @@ static WIDE: Text = Text::new("RAVANA_INDIRECT_WIDE");
 /// none with `0` or any other text. A console mesh record names only its
 /// X, its Y and Z often 0, which the card would run as no groups, so mesh
 /// dispatches are clamped, the clamp writing them as X by one by one,
-/// unless `all` runs them as made too where `RAVANA_MESH_RECORDS=1` makes
+/// unless `all` runs them as made too where, unless `RAVANA_MESH_RECORDS=0`,
 /// the tessellation pass, the one writer of mesh records that stores Y and
-/// Z as 0, store them as X by one by one, [`super::mesh_records`].
+/// Z as 0, stores them as X by one by one, [`super::mesh_records`].
 static MADE: Text = Text::new("RAVANA_CLAMP_MADE");
 
 /// Whether an execution of one record of `kind` with no count runs from
