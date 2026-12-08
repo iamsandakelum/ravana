@@ -17,6 +17,7 @@ mod loaded;
 mod movies;
 mod passes;
 mod phases;
+mod rain;
 mod releases;
 mod settings;
 mod slots;
@@ -52,6 +53,7 @@ pub use movies::{
 };
 pub use passes::{GRAPH_LIST_BYTES, Passes, RECORD_NUMBER, RECORD_OBJECT};
 pub use phases::RenderPhases;
+pub use rain::RainRange;
 pub use releases::{MAP_CHUNK_BYTES, MAP_CHUNKS, PagerReleases};
 pub use settings::{
     BLOCK_SIZE, LOWEST_QUALITY, LightGates, LiveChanges, RayFields, SettingsManager,
@@ -240,6 +242,9 @@ pub struct Hooks {
     /// The view records the game's post-processing takes the camera of
     /// the frame it upscales from.
     pub view_records: ViewRecords,
+    /// The rain collision phase's prepare and the height map build's
+    /// reads of the phase's height range.
+    pub rain_range: RainRange,
 }
 
 /// Four pushes: r15, r14, r13 and r12.
@@ -353,6 +358,7 @@ const HOOKS_1_0_2_1: Hooks = Hooks {
     look_input: camera::LOOK_INPUT_1_0_2_1,
     allotment_sites: allotments::ALLOTMENT_SITES_1_0_2_1,
     view_records: views::VIEW_RECORDS_1_0_2_1,
+    rain_range: rain::RAIN_RANGE_1_0_2_1,
 };
 
 /// The functions and globals of the build whose executable hashes to
