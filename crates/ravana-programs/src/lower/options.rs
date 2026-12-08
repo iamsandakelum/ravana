@@ -163,6 +163,10 @@ pub struct LowerSwitches {
     /// card's heap shows to the slot of nothing that ends them, elsewhere
     /// to the null slot.
     pub handles_once: bool,
+    /// Whether a loop whose rounds its code states, from a constant to a
+    /// constant by a constant step, goes without the round counter that
+    /// stops a loop at the stage's limit.
+    pub counted_loops: bool,
     /// A pixel program's quad-mask form, for the draws the console limits
     /// to some pixels of each 2 by 2 quad: the row of the position the
     /// stage before writes, which the program takes its own in where its
@@ -207,6 +211,7 @@ impl Default for LowerSwitches {
             nan_scrub: true,
             zero_signs: true,
             handles_once: true,
+            counted_loops: true,
             quad_mask: None,
             colour_exports: ColourExports::default(),
             node_tests: NodeTests::Missed,

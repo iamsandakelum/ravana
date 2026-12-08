@@ -1,9 +1,10 @@
 //! Control flow: each block's exit as a branch per lane, the round counter
-//! of every loop and the block a lane cut off at its limit leaves by, the
-//! blocks on critical edges, and the joins filled once every block is
-//! lowered.
+//! of every loop but one whose rounds its code states and the block a lane
+//! cut off at its limit leaves by, the blocks on critical edges, and the
+//! joins filled once every block is lowered.
 
 use super::attempt::{Attempt, DataJoin, Failure, Form, refused};
+use super::rounds::stated_rounds;
 use super::sized::stale;
 use crate::dxil::container::Kind;
 use crate::dxil::{self, Binary, Block, Predicate};
@@ -41,16 +42,27 @@ pub(super) const PARTED_SCC: &str =
 
 impl Attempt<'_> {
     /// Gives a round counter to every loop header: a reached block that a
-    /// reached block at or after it in reverse postorder goes to.
+    /// reached block at or after it in reverse postorder goes to; with
+    /// counted loops on, not to one whose rounds its code states, closed by
+    /// one such block.
     pub(super) fn loop_headers(&mut self, order: &[usize]) {
         let ir = self.ir;
         for &block in order {
             let place = self.place[block];
-            let header = ir.blocks[block]
+            let mut closing = ir.blocks[block]
                 .predecessors
                 .iter()
-                .any(|&from| self.reached(from) && self.place[from] >= place);
-            if header {
+                .copied()
+                .filter(|&from| self.reached(from) && self.place[from] >= place);
+            let Some(closer) = closing.next() else {
+                continue;
+            };
+            let alone = closing.next().is_none();
+            let stated = alone
+                && self.switches.counted_loops
+                && stated_rounds(ir, &self.defs, block, closer, |from| self.reached(from))
+                    .is_some();
+            if !stated {
                 let int = self.out.types.int;
                 let counter = self.out.module.phi(self.made(block), int);
                 self.counters.insert(block, counter);
@@ -106,12 +118,16 @@ impl Attempt<'_> {
 
     /// Jumps from `from` to `to`: along a loop's closing edge, counts the
     /// round and goes to the header while below the limit, else to the
-    /// abort block; otherwise straight on, a header's counter starting at
-    /// 0.
+    /// abort block, where the loop has a counter; otherwise straight on, a
+    /// header's counter starting at 0.
     fn jump(&mut self, from: usize, to: usize) {
         let target = self.made(to);
-        if self.closes(from, to) {
-            let (next, limit) = self.round(to);
+        let counted = if self.closes(from, to) {
+            self.round(to)
+        } else {
+            None
+        };
+        if let Some((next, limit)) = counted {
             let below = self
                 .out
                 .module
@@ -163,13 +179,11 @@ impl Attempt<'_> {
         let block = self.current;
         let taken_closes = self.closes(from, taken);
         let not_taken_closes = self.closes(from, not_taken);
-        if taken_closes {
-            let (next, limit) = self.round(taken);
+        if let Some((next, limit)) = taken_closes.then(|| self.round(taken)).flatten() {
             let below = self.out.module.compare(block, Predicate::ULt, next, limit);
             condition = self.out.module.binary(block, Binary::And, condition, below);
         }
-        if not_taken_closes {
-            let (next, limit) = self.round(not_taken);
+        if let Some((next, limit)) = not_taken_closes.then(|| self.round(not_taken)).flatten() {
             let at = self.out.module.compare(block, Predicate::UGe, next, limit);
             condition = self.out.module.binary(block, Binary::Or, condition, at);
         }
@@ -181,9 +195,10 @@ impl Attempt<'_> {
 
     /// Counts a round of the loop headed by `header` along an edge from the
     /// current block: the counter plus one, which the counter takes from
-    /// this block, and the stage's limit.
-    fn round(&mut self, header: usize) -> (dxil::Value, dxil::Value) {
-        let counter = self.counters[&header];
+    /// this block, and the stage's limit; none for a loop without a
+    /// counter.
+    fn round(&mut self, header: usize) -> Option<(dxil::Value, dxil::Value)> {
+        let counter = *self.counters.get(&header)?;
         let one = self.int(1);
         let next = self
             .out
@@ -191,7 +206,7 @@ impl Attempt<'_> {
             .binary(self.current, Binary::Add, counter, one);
         self.out.module.incoming(counter, next, self.current);
         let limit = self.switches.loop_limit.rounds(self.kind);
-        (next, self.int(limit))
+        Some((next, self.int(limit)))
     }
 
     /// Gives `to`'s counter, when it heads a loop, 0 from `from`.

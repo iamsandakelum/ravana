@@ -146,8 +146,10 @@ impl LoopLimit {
 /// made 0 unless `RAVANA_NAN_SCRUB` is `0`; legacy products whose sign of
 /// zero no use shows made as plain products unless `RAVANA_ZERO_SIGNS` is
 /// `0`; each descriptor's handle made once where no value moves its place
-/// unless `RAVANA_HANDLES_ONCE` is `0`. The loop limit keeps its default,
-/// as only a diagnostics build reads it.
+/// unless `RAVANA_HANDLES_ONCE` is `0`; loops whose rounds their code
+/// states left without a round counter unless `RAVANA_COUNTED_LOOPS` is
+/// `0`. The loop limit keeps its default, as only a diagnostics build
+/// reads it.
 pub fn lower_switches(read: impl Fn(&str) -> Option<String>) -> LowerSwitches {
     let one = |name: &str| read(name).as_deref() == Some("1");
     let mut optimisation = Optimisation::parse(read("RAVANA_SHADER_OPT").as_deref());
@@ -177,6 +179,7 @@ pub fn lower_switches(read: impl Fn(&str) -> Option<String>) -> LowerSwitches {
         nan_scrub: read("RAVANA_NAN_SCRUB").as_deref() != Some("0"),
         zero_signs: read("RAVANA_ZERO_SIGNS").as_deref() != Some("0"),
         handles_once: read("RAVANA_HANDLES_ONCE").as_deref() != Some("0"),
+        counted_loops: read("RAVANA_COUNTED_LOOPS").as_deref() != Some("0"),
         node_tests: if one("RAVANA_BVH_BUILDER")
             || read("RAVANA_NODES_MISS").as_deref() == Some("0")
         {
