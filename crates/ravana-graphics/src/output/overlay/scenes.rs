@@ -99,6 +99,9 @@ pub(super) const fn told() -> Told {
         standing: Some(Standing {
             shown: 0.0,
             made_again: 2.1,
+            blank: 0.0,
+            blank_most: 0.0,
+            blank_tokens: 0.0,
         }),
         staged: Some(Staged {
             made: 3.0,

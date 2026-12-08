@@ -17,8 +17,8 @@ use crate::descriptor::heap::DescriptorHeap;
 use crate::descriptor::pc::SHADER_READ;
 use crate::descriptor::write::{render_target, shader_resource, view_at};
 use crate::draw::bake::{
-    MOST_SOURCES, Shape, bake_pass, bake_pass_runs, bound_targets, bring_up, early_pass, is_bake,
-    may_source, record_bytes, record_range, sources, texture_in,
+    MOST_SOURCES, Shape, again_due, bake_pass, bake_pass_runs, bound_targets, bring_up, early_pass,
+    is_bake, may_source, record_bytes, record_range, sources, texture_in,
 };
 use crate::draw::heap_pass::{forget_heap, slot_made};
 use crate::list::handoff::{Run, Side};
@@ -261,6 +261,20 @@ fn bake_passes_run_on_news() {
     assert!(!bake_pass_runs(5, false, true, (1, 1)));
     assert!(bake_pass_runs(5, false, true, (2, 1)));
     assert!(bake_pass_runs(5, false, false, (1, 1)));
+}
+
+/// The early pass runs again after a frame's first draw only with news in
+/// the backlog and the least time passed since the last such pass, never
+/// with the switch at 0 or below.
+#[test]
+fn early_passes_run_again_on_news() {
+    assert!(again_due(2, true, (2_000, 0)));
+    assert!(again_due(2, true, (7_000, 5_000)));
+    assert!(!again_due(2, true, (6_999, 5_000)));
+    assert!(!again_due(2, false, (9_000, 0)));
+    assert!(!again_due(0, true, (9_000, 0)));
+    assert!(!again_due(-1, true, (9_000, 0)));
+    assert!(!again_due(2, true, (1_000, u64::MAX)));
 }
 
 /// On the card: a texture slot the title wrote into a view heap is queued

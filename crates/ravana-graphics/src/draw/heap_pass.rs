@@ -745,6 +745,9 @@ pub struct HeapState {
     pub backlog: Mutex<Backlog>,
     /// What the backlog tells without its lock.
     pub shadow: Arc<Shadow>,
+    /// The backlog's write counter as the last texture pass over the heap
+    /// began.
+    passed: AtomicU64,
     /// Its table stamps.
     pub stamps: Stamps,
     /// What its buffer pass learnt, locked by the pass alone.
@@ -789,6 +792,7 @@ impl HeapState {
         Self {
             backlog: Mutex::new(Backlog::new(Arc::clone(&shadow))),
             shadow,
+            passed: AtomicU64::new(0),
             stamps: Stamps::new(slots),
             buffers: Mutex::new(BufferSlots::default()),
             placing: Arc::default(),
@@ -975,6 +979,24 @@ pub fn forget_heap(heap: &DescriptorHeap) {
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .retain(|kept| !Arc::ptr_eq(kept, state));
+}
+
+/// Whether the pick backlog of the title view heap at `heap` was written
+/// since the last texture pass over it began, a slot queued or written
+/// again: one atomic load of its write counter, with no lock; false for no
+/// heap or no state.
+///
+/// # Safety
+///
+/// `heap` is 0 or a live title descriptor heap.
+pub unsafe fn has_news(heap: usize) -> bool {
+    if heap == 0 {
+        return false;
+    }
+    let object = std::ptr::with_exposed_provenance::<c_void>(heap);
+    let title = unsafe { Object::<DescriptorHeap>::state(object) };
+    state_of(title)
+        .is_some_and(|state| state.shadow.counter() != state.passed.load(Ordering::Acquire))
 }
 
 /// What changed in the backlogs: their write numbers summed, which grows
@@ -1980,7 +2002,9 @@ fn looked(print: Option<Print>, frame: u64) -> Verdict {
 /// pass stops once an upload buffer was refused, as making the slot may
 /// have found. A bake's uploads go in the list's own submission whatever
 /// the staging window has spent, so the bake reads the textures it draws
-/// from. Nothing for no view heap or no PC heap.
+/// from. The backlog's write counter is noted as the pass begins, so
+/// [`has_news`] tells only of slots written since. Nothing for no view
+/// heap or no PC heap.
 ///
 /// # Safety
 ///
@@ -1995,6 +2019,9 @@ pub unsafe fn texture_pass(
     let Some((pc, title, state)) = (unsafe { pass_heaps(heap) }) else {
         return Served::default();
     };
+    state
+        .passed
+        .store(state.shadow.counter(), Ordering::Release);
     let frame = crate::frames_begun();
     let baking = budget.bake || BAKING.load(Ordering::Relaxed);
     let (spent, nanos) = spent_in(frame);

@@ -1369,7 +1369,13 @@ enum Slot {
 /// copy not on the card yet ([`standin::holds_back`]), keeps what it
 /// shows, any texture a shader reads alike or nothing, while that view's
 /// copy cannot be shown yet ([`events_wait`]); one that showed a view no
-/// shader reads alike shows the null until then.
+/// shader reads alike shows the null until then. A slot the title heap
+/// mirrors, `pc_slot` its own, of a token whose texture is not ahead of
+/// its readers yet, showing nothing alike before, shows the token's newest
+/// texture rather than nothing, [`newest_for_blank`]. One so left showing
+/// nothing, or made null for a texture with no copy or a token with no
+/// texture at all, is noted blank until a making shows something there,
+/// [`standin::blank`].
 fn make_slot_in(
     host: &Host,
     pc: &PcHeap,
@@ -1406,6 +1412,11 @@ fn make_slot_in(
                 .is_some_and(|new| super::kin::kin(old, new) != super::kin::Kin::Unlike)
         })
     {
+        note_blank(
+            (pc_slot == title_slot, handle),
+            !pc.holds(pc_slot),
+            view.as_ref(),
+        );
         return Slot::Kept;
     }
     let shows = if waits { None } else { shows };
@@ -1420,9 +1431,22 @@ fn make_slot_in(
                 && super::kin::keeps(old, new)
         };
         if kept {
+            note_blank((pc_slot == title_slot, handle), false, None);
             return Slot::Kept;
         }
     }
+    let shows = if made {
+        shows
+    } else {
+        newest_for_blank(
+            host,
+            staging,
+            (pc_slot == title_slot, waits),
+            view.as_ref(),
+            for_draw,
+        )
+    };
+    let made = shows.is_some();
     if !made {
         if pc.kind == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER {
             plain_sampler(device, staging);
@@ -1430,6 +1454,12 @@ fn make_slot_in(
             null_of(device, staging, view.as_ref());
         }
     }
+    note_blank(
+        (pc_slot == title_slot, handle),
+        !made && pc.kind != D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER,
+        view.as_ref()
+            .filter(|new| waits || wants_texture(new, for_draw)),
+    );
     unsafe { device.CopyDescriptorsSimple(1, pc.cpu(pc_slot), staging, pc.kind) };
     if pc.kind != D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER {
         pc.set_stride(pc_slot, if made { stride_word(view.as_ref()) } else { 0 });
@@ -1493,6 +1523,63 @@ fn events_wait(shows: Option<&Shows>, new: &TitleView, handle: usize) -> bool {
             true
         }
         Some(_) => false,
+    }
+}
+
+/// Notes the slot at title handle `handle` blank after its making when it
+/// is one the title heap mirrors, `mirrored`, left showing nothing,
+/// `nothing`, for want of the texture `wanted` names, a token's apart;
+/// else no longer blank, [`standin::blank`] and [`standin::settled`].
+fn note_blank((mirrored, handle): (bool, usize), nothing: bool, wanted: Option<&TitleView>) {
+    if !mirrored {
+        return;
+    }
+    match wanted.filter(|_| nothing) {
+        Some(view) => standin::blank(handle, is_token_view(view)),
+        None => standin::settled(handle),
+    }
+}
+
+/// What a slot the title heap mirrors, `mirrored`, shows of `view`, a
+/// token's view whose token has no texture ahead of its readers yet, the
+/// slot showing nothing alike before and not waiting for a copy, `waits`:
+/// the token's newest texture, made into `at` on `host` as a draw's own
+/// slot is, its copies queued for or sent by the drain ahead of every list
+/// sent from now on, as no list sent before the title wrote the slot names
+/// it, rather than nothing; none for any other view or slot.
+fn newest_for_blank(
+    host: &Host,
+    at: D3D12_CPU_DESCRIPTOR_HANDLE,
+    (mirrored, waits): (bool, bool),
+    view: Option<&TitleView>,
+    for_draw: bool,
+) -> Option<Shows> {
+    let view = view.filter(|view| mirrored && !waits && is_token_view(view))?;
+    levels::take_interim();
+    standin::own(|| make_view(host, at, view, for_draw))
+}
+
+/// Whether `view`, made null, leaves its slot showing nothing for want of
+/// a texture: a token's view whose token has none for the slot yet, or,
+/// when not made `for_draw`, as the title writes it, a shader view of a
+/// texture no copy is made of yet.
+fn wants_texture(view: &TitleView, for_draw: bool) -> bool {
+    if is_token_view(view) {
+        return true;
+    }
+    if for_draw {
+        return false;
+    }
+    match view {
+        TitleView::Placed {
+            unordered: false, ..
+        } => uncopied(view),
+        &TitleView::Resource { resource, .. } if resource != 0 => {
+            unsafe { description_at(resource) }
+                .is_some_and(|description| description.dimension != 1)
+                && unsafe { copies::copy_of(resource, Ask::Peek) }.is_none()
+        }
+        _ => false,
     }
 }
 

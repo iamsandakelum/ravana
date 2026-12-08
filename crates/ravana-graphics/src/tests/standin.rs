@@ -1,10 +1,14 @@
 //! Spec 05 3.20 on the card: a slot the texture pass makes for a texture
 //! whose copy is not on the card yet keeps what it showed, never a stand-in,
 //! until the submission that ran the copy's first upload has finished or
-//! its upload ahead of the lists has landed; a draw's own slots show the
-//! copy at once; the texture slot a table made afresh reads waits only for
-//! a copy made within the last second or one whose first upload is on its
-//! way, as does a slot the title writes over such a copy.
+//! its upload ahead of the lists has landed, when the thread that saw it
+//! land makes it, or, showing nothing, until the submission whose lead-in
+//! records that upload goes to the card; a draw's own slots show the copy
+//! at once; the texture slot a table made afresh reads waits only for a
+//! copy made within the last second or one whose first upload is on its
+//! way, as does a slot the title writes over such a copy; a slot left
+//! showing nothing for want of its texture's copy is noted blank until it
+//! shows something.
 
 use ravana_programs::native::ResourceKind;
 use windows::Win32::Graphics::Direct3D12::D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
@@ -13,7 +17,7 @@ use super::copy_slots::{pattern, release, title_texture};
 use super::rounds::heap;
 use crate::descriptor::heap::DescriptorHeap;
 use crate::descriptor::pc::{PcHeap, rebuild_slot};
-use crate::descriptor::standin::{counts, hold_counts, holding, set_on, swap};
+use crate::descriptor::standin::{counts, hold_counts, holding, is_blank, set_on, swap};
 use crate::descriptor::write::shader_resource;
 use crate::draw::binder::{DESCRIPTOR_BYTES, Fresh, Heaps};
 use crate::draw::plan::{Entry, SlotPlan};
@@ -98,9 +102,10 @@ fn table_plan() -> SlotPlan {
 
 /// A slot the texture pass makes for a texture whose copy is not on the
 /// card keeps the null the title's write left it, holds no copy, shows no
-/// stand-in and counts none standing in, and is held; once the submission
-/// whose lead-in recorded the copy's first upload has finished, the next
-/// swap makes it over the copy.
+/// stand-in and counts none standing in, and is held, a swap leaving it
+/// so; the submission whose lead-in records the copy's first upload makes
+/// it over the copy as it goes to the card, its lists running behind that
+/// lead-in.
 #[test]
 fn held_slots_keep_what_they_showed_until_on_the_card() {
     let _turn = super::host::CARD
@@ -133,9 +138,8 @@ fn held_slots_keep_what_they_showed_until_on_the_card() {
     swap(host);
     assert_eq!(slot_bytes(&card, 4, size), null);
     submit(host, texture.expose_provenance());
-    assert!(on_card(&copy));
-    swap(host);
     assert_ne!(slot_bytes(&card, 4, size), null);
+    assert!(on_card(&copy));
     assert!(
         card.held_texture(4)
             .is_some_and(|held| std::sync::Arc::ptr_eq(&held, &copy))
@@ -214,8 +218,8 @@ fn draws_show_their_textures_at_once() {
 
 /// A slot the texture pass makes keeps what it showed while the copy's
 /// first upload goes ahead of the lists on the copy queue, and is made
-/// over the copy at the first swap after that upload has landed, the copy
-/// then on the card with no submission of the lists' run.
+/// over the copy by the thread that saw that upload land, the copy then on
+/// the card with no submission of the lists' run and no swap asked.
 #[test]
 fn holds_end_once_the_upload_ahead_has_landed() {
     let _turn = super::host::CARD
@@ -238,16 +242,19 @@ fn holds_end_once_the_upload_ahead_has_landed() {
     unsafe { shader_resource(std::ptr::null_mut(), texture, std::ptr::null(), handle) };
     let null = slot_bytes(&card, 5, size);
     holding(false, || rebuild_slot(host, &card, title, 5, true));
+    assert_eq!(slot_bytes(&card, 5, size), null);
     let mut asking = HostList::fresh(host).unwrap();
     assert!(unsafe { ask_upload_ahead(&mut asking, texture.expose_provenance()) });
     assert!(asking.uploads().is_empty());
     let (copy, _) = unsafe { copy_of(texture.expose_provenance(), Ask::Peek) }.unwrap();
-    assert_eq!(slot_bytes(&card, 5, size), null);
     crate::resource::ahead::wait_for(&copy);
     asking.recycle();
     assert!(copy.filled() && on_card(&copy));
-    swap(host);
-    assert_ne!(slot_bytes(&card, 5, size), null);
+    let made = (0..2_000).any(|_| {
+        std::thread::sleep(std::time::Duration::from_millis(1));
+        slot_bytes(&card, 5, size) != null
+    });
+    assert!(made);
     drop(copy);
     assert_eq!((release(views), release(texture)), (0, 0));
     drop(memory);
@@ -344,6 +351,44 @@ fn tables_show_older_copies_at_once() {
     assert_ne!(slot_bytes(&card, 7, size), null);
     drop(list);
     drop(copy);
+    assert_eq!((release(views), release(texture)), (0, 0));
+    drop(memory);
+}
+
+/// A slot left showing nothing for want of its texture's copy is noted
+/// blank, as a submission going to the card counts it: the title's write
+/// of a texture no copy is made of yet leaves the null, and the texture
+/// pass's making keeps it while the copy goes up; the submission whose
+/// lead-in records the copy's first upload shows it there as it goes to
+/// the card, and the slot is blank no more.
+#[test]
+fn slots_showing_nothing_for_a_copy_are_noted_blank() {
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    ravana_sys::probe::install();
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let _on = On::new();
+    let size = descriptor_size(host);
+    let (made, views) = heap(0, 16, 1, (0, 0));
+    assert_eq!(made, S_OK);
+    let title = unsafe { Object::<DescriptorHeap>::state(views) };
+    let Some(card) = title.card_side() else {
+        panic!("no card side of a view heap");
+    };
+    let (memory, texture) = title_texture(&pattern(43));
+    let handle = title.handle(7).unwrap();
+    unsafe { shader_resource(std::ptr::null_mut(), texture, std::ptr::null(), handle) };
+    assert!(is_blank(handle));
+    let null = slot_bytes(&card, 7, size);
+    holding(false, || rebuild_slot(host, &card, title, 7, true));
+    assert!(is_blank(handle));
+    assert_eq!(slot_bytes(&card, 7, size), null);
+    submit(host, texture.expose_provenance());
+    assert_ne!(slot_bytes(&card, 7, size), null);
+    assert!(!is_blank(handle));
     assert_eq!((release(views), release(texture)), (0, 0));
     drop(memory);
 }
