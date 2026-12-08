@@ -282,3 +282,81 @@ fn builds_past_the_memory_bound_wait_on_the_card() {
         "{found:?}"
     );
 }
+
+/// A replay recorded with the recorder on is read back from its trace and
+/// replayed on the card, its lists' calls and sendings as recorded: as the
+/// replay it came from, nothing is read unbuilt or named before built.
+#[test]
+fn a_recorded_replay_replays_from_its_trace_on_the_card() {
+    use super::super::record::{self, Record};
+    let meshes = meshes(31, 24, 0);
+    let file = std::env::temp_dir().join(format!("ravana-trace-test-{}.bin", std::process::id()));
+    let _ = std::fs::remove_file(&file);
+    let Some(first) = on_the_card(Mode::Ordered, |host| {
+        record::TESTED.with(|tested| *tested.borrow_mut() = Some(file.clone()));
+        let found = Replay::new(host, (Mode::Ordered, AS_RUN), (&meshes, 0), 37).run(RUNS[2].1);
+        record::flush();
+        record::TESTED.with(|tested| *tested.borrow_mut() = None);
+        found
+    }) else {
+        return;
+    };
+    first.unwrap_or_else(|why| panic!("the recorded replay failed: {why}"));
+    let bytes = std::fs::read(&file).unwrap_or_default();
+    let _ = std::fs::remove_file(&file);
+    let records = record::read(&bytes);
+    assert!(records.iter().any(|one| matches!(one, Record::Builds(..))));
+    assert!(records.iter().any(|one| matches!(one, Record::Sent(..))));
+    let Some(again) = on_the_card(Mode::Ordered, |host| {
+        Replay::new(host, (Mode::Ordered, AS_RUN), (&meshes, 0), 41).traced(&records)
+    }) else {
+        return;
+    };
+    let again = again.unwrap_or_else(|why| panic!("the trace's replay failed: {why}"));
+    assert!(again.frames > 0);
+    assert_eq!(
+        (again.unbuilt_reads, again.named_before_built),
+        (0, 0),
+        "{again:?}"
+    );
+}
+
+/// A trace recorded in play with `RAVANA_RT_RECORD=1`, the file
+/// `RAVANA_TEST_RT_TRACE` names after the part put aside before it where
+/// there is one, replayed on the card: what it found is told, and nothing
+/// is read unbuilt or named before built and no card is lost. Without the
+/// name it does nothing.
+#[test]
+#[ignore = "replays a trace from play: run by hand under the lock while the PC is free"]
+#[expect(
+    clippy::print_stderr,
+    reason = "the replay tells what it found, for the report of the proof"
+)]
+fn a_trace_from_play_replays_on_the_card() {
+    use super::super::record;
+    let Ok(named) = std::env::var("RAVANA_TEST_RT_TRACE") else {
+        return;
+    };
+    let path = std::path::PathBuf::from(named);
+    let mut bytes = std::fs::read(path.with_extension("old.bin")).unwrap_or_default();
+    bytes
+        .extend(std::fs::read(&path).unwrap_or_else(|error| panic!("{}: {error}", path.display())));
+    let records = record::read(&bytes);
+    let meshes = meshes(7, 48, 0);
+    let Some(outcome) = on_the_card(Mode::Ordered, |host| {
+        Replay::new(host, (Mode::Ordered, AS_RUN), (&meshes, 0), 43).traced(&records)
+    }) else {
+        return;
+    };
+    let found = outcome.unwrap_or_else(|why| panic!("the trace's replay failed: {why}"));
+    eprintln!(
+        "trace {} ({} records): {found:?}",
+        path.display(),
+        records.len()
+    );
+    assert_eq!(
+        (found.unbuilt_reads, found.named_before_built),
+        (0, 0),
+        "{found:?}"
+    );
+}

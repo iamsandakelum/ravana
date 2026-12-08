@@ -71,6 +71,7 @@ mod instances;
 mod nameless;
 mod positions;
 mod posted;
+mod record;
 mod reserved;
 mod slabs;
 mod stamps;
@@ -552,6 +553,9 @@ pub fn card_bytes() -> u64 {
 /// at `memory`.
 pub fn block_made(memory: u64, size: u64) {
     if memory != 0 && size != 0 {
+        if record::on() {
+            record::block(memory, size);
+        }
         BLOCKS
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -563,6 +567,9 @@ pub fn block_made(memory: u64, size: u64) {
 /// `memory`: every one in its block where it is a block, else the one
 /// built there.
 pub fn given_back(memory: u64) {
+    if record::on() {
+        record::given_back(memory);
+    }
     let block = BLOCKS
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
@@ -614,6 +621,9 @@ pub fn build(list: usize, jobs: Vec<Job>, rehydrate: bool) {
 /// when `rehydrate`, gives the card, as [`build`] tells: the quarantined
 /// refused, the rest split by the frame's budget.
 fn called(host: &Host, current: &mut HostList, jobs: Vec<Job>, rehydrate: bool) {
+    if record::on() {
+        record::builds(current.number(), &jobs, rehydrate);
+    }
     let (quarantined, jobs): (Vec<Job>, Vec<Job>) = jobs
         .into_iter()
         .partition(|job| timing::quarantined(job.destination));
@@ -767,6 +777,9 @@ pub fn copy(list: usize, to: u64, from: u64, mode: u32) {
         return;
     }
     at_place(list, move |host, current| {
+        if record::on() {
+            record::copy(current.number(), (to, from), mode == COMPACT);
+        }
         record_copy(host, current, (to, from), mode == COMPACT);
     });
 }
@@ -778,6 +791,9 @@ pub fn copy(list: usize, to: u64, from: u64, mode: u32) {
 pub(crate) fn told_at_loss(now: std::time::Instant) -> Vec<String> {
     if !on() {
         return Vec::new();
+    }
+    if record::on() {
+        record::flush();
     }
     let mut lines = vec![
         format!(

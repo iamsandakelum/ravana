@@ -217,6 +217,9 @@ pub(crate) fn submitted(list: &mut HostList) {
     if pending.is_empty() {
         return;
     }
+    if super::record::on() {
+        super::record::sent(list.number());
+    }
     for witness in &pending.witnesses {
         witness.sent();
     }
