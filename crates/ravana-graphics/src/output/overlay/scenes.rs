@@ -102,6 +102,7 @@ pub(super) const fn told() -> Told {
         rays: Some(Rays {
             learnt: 1.42,
             slow: 2,
+            stuck: 1,
             quarantined: 0,
             unbuilt: 1_284,
         }),
