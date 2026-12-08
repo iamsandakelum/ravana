@@ -206,7 +206,7 @@ pub(crate) fn fit_stage(pc: &HostList, recorded: &Recorded, composite: bool) -> 
 
 /// After the draw [`fit_stage`] fitted, `fitted`: the list's own
 /// viewports and scissors, `recorded`, set on `pc` again.
-pub(crate) fn after(pc: &HostList, recorded: &Recorded, fitted: bool) {
+pub(crate) fn after(pc: &mut HostList, recorded: &Recorded, fitted: bool) {
     if fitted {
         crate::list::record::replay(pc, recorded);
     }

@@ -6,12 +6,16 @@
 //! can hold, as the console's lists start with one and the PC's start
 //! with none, which clips every draw away. Clears of targets go through
 //! views of their textures' copies. Without a PC list nothing is set or
-//! kept.
+//! kept. With `RAVANA_FIXED_ONCE`, on unless 0, a value the same as the PC
+//! list was given last goes unsent, as the title sets the same viewports,
+//! scissors and topology over and over; what a PC list was given is
+//! forgotten at its reset and wherever the title's state is given again
+//! whole after a pass of Ravana's set its own.
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
-use ravana_core::switches::Text;
+use ravana_core::switches::{Flag, Rule, Text};
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY;
 use windows::Win32::Graphics::Direct3D12::{
@@ -64,6 +68,126 @@ static SCISSOR_TEST: Text = Text::new("RAVANA_SCISSOR_TEST");
 
 /// The topologies drawn as triangle lists that were said, a bit each.
 static ODD_SAID: AtomicU32 = AtomicU32::new(0);
+
+/// Whether fixed-function state the same as a PC list was given last goes
+/// unsent: `RAVANA_FIXED_ONCE`, on unless 0.
+static FIXED_ONCE: Flag = Flag::new("RAVANA_FIXED_ONCE", Rule::OnUnlessZero);
+
+/// The title's fixed-function calls sent to PC lists and those that went
+/// unsent as the same as before, from lists closed since the line last
+/// took them.
+static FIXED_CALLS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// What a PC list was given last of the fixed-function state, so the same
+/// again goes unsent with `RAVANA_FIXED_ONCE`: nothing known at its start
+/// and at its reset, and forgotten where the title's state is given again
+/// whole after a pass of Ravana's set its own; with the calls sent and
+/// unsent until the list closes.
+#[derive(Debug, Clone, Default)]
+pub struct Fixed {
+    /// The PC topology.
+    topology: Option<u32>,
+    /// The viewports, by their bits.
+    viewports: Option<Vec<[u32; 6]>>,
+    /// The scissors as sent.
+    scissors: Option<Vec<[i32; 4]>>,
+    /// The blend factor, by its bits.
+    blend: Option<[u32; 4]>,
+    /// The stencil reference.
+    stencil: Option<u32>,
+    /// The depth bounds, by their bits.
+    depth_bounds: Option<(u32, u32)>,
+    /// The calls sent and those that went unsent.
+    calls: [u64; 2],
+}
+
+impl Fixed {
+    /// Forgets what the list was given, its calls kept.
+    pub fn forget(&mut self) {
+        *self = Self {
+            calls: self.calls,
+            ..Self::default()
+        };
+    }
+
+    /// Hands the calls counted to the line's tally, as the list closes.
+    pub fn tally(&mut self) {
+        for (count, calls) in FIXED_CALLS.iter().zip(std::mem::take(&mut self.calls)) {
+            if calls > 0 {
+                count.fetch_add(calls, Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// Whether `value` must be sent: not what `kept` holds, or the same is
+    /// sent again without `RAVANA_FIXED_ONCE`; kept then, counted either
+    /// way.
+    fn sends<T: PartialEq>(kept: &mut Option<T>, value: T, calls: &mut [u64; 2]) -> bool {
+        if FIXED_ONCE.on() && kept.as_ref() == Some(&value) {
+            calls[1] += 1;
+            return false;
+        }
+        *kept = Some(value);
+        calls[0] += 1;
+        true
+    }
+
+    /// Whether the run `items` must be sent, as [`Fixed::sends`] says, each
+    /// item kept by its `bits`, reusing what held the run before.
+    fn sends_run<I, B: PartialEq + Copy>(
+        kept: &mut Option<Vec<B>>,
+        items: &[I],
+        bits: impl Fn(&I) -> B,
+        calls: &mut [u64; 2],
+    ) -> bool {
+        let same = kept.as_ref().is_some_and(|kept| {
+            kept.len() == items.len()
+                && kept
+                    .iter()
+                    .zip(items)
+                    .all(|(kept, item)| *kept == bits(item))
+        });
+        if FIXED_ONCE.on() && same {
+            calls[1] += 1;
+            return false;
+        }
+        let run = kept.get_or_insert_with(Vec::new);
+        run.clear();
+        run.extend(items.iter().map(bits));
+        calls[0] += 1;
+        true
+    }
+}
+
+/// The bits of `viewport`, as it is compared.
+fn viewport_bits(viewport: &D3D12_VIEWPORT) -> [u32; 6] {
+    [
+        viewport.TopLeftX.to_bits(),
+        viewport.TopLeftY.to_bits(),
+        viewport.Width.to_bits(),
+        viewport.Height.to_bits(),
+        viewport.MinDepth.to_bits(),
+        viewport.MaxDepth.to_bits(),
+    ]
+}
+
+/// The corners of `rectangle`, as it is compared.
+const fn rectangle_bits(rectangle: &RECT) -> [i32; 4] {
+    [
+        rectangle.left,
+        rectangle.top,
+        rectangle.right,
+        rectangle.bottom,
+    ]
+}
+
+/// The title's fixed-function calls sent to PC lists and those that went
+/// unsent, from lists closed since the last take.
+pub fn fixed_calls() -> [u64; 2] {
+    FIXED_CALLS
+        .each_ref()
+        .map(|count| count.swap(0, Ordering::Relaxed))
+}
 
 /// A blend factor a list set.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -125,7 +249,7 @@ unsafe fn given<'a, T>(items: *const T, count: u32) -> &'a [T] {
 /// `this` is a live list.
 unsafe fn with_host(
     this: *mut c_void,
-    set: impl FnOnce(&HostList, &mut Recorded) + Send + 'static,
+    set: impl FnOnce(&mut HostList, &mut Recorded) + Send + 'static,
 ) {
     unsafe { with_host_given::<u32>(this, &[], move |host, recorded, _| set(host, recorded)) };
 }
@@ -139,7 +263,7 @@ unsafe fn with_host(
 unsafe fn with_host_given<T: Clone + Send + 'static>(
     this: *mut c_void,
     given: &[T],
-    set: impl FnOnce(&HostList, &mut Recorded, &[T]) + Send + 'static,
+    set: impl FnOnce(&mut HostList, &mut Recorded, &[T]) + Send + 'static,
 ) {
     let applied = move |this: *mut c_void, given: &[T]| {
         let list = unsafe { Object::<List>::state(this) };
@@ -153,75 +277,122 @@ unsafe fn with_host_given<T: Clone + Send + 'static>(
     unsafe { crate::list::thin::write_copied(this, given, applied) };
 }
 
-/// Sets `topology` on `host` as the PC draws it, saying once for each
-/// topology the PC has not that it is drawn as a triangle list.
-fn apply_topology(host: &HostList, topology: u32) {
+/// Sets `topology` on `host` as the PC draws it, unless it holds that
+/// already, saying once for each topology the PC has not that it is drawn
+/// as a triangle list.
+fn apply_topology(host: &mut HostList, topology: u32) {
     let (pc, odd) = host_topology(topology);
     let bit = 1_u32 << (topology & 31);
     if odd && ODD_SAID.fetch_or(bit, Ordering::Relaxed) & bit == 0 {
         tracing::warn!(target: "d3d12", topology, "a topology the PC has not is drawn as a triangle list");
     }
+    let Fixed {
+        topology: kept,
+        calls,
+        ..
+    } = &mut host.fixed;
+    if !Fixed::sends(kept, pc, calls) {
+        return;
+    }
     let pc = D3D_PRIMITIVE_TOPOLOGY(i32::try_from(pc).unwrap_or_default());
     unsafe { host.state_list().IASetPrimitiveTopology(pc) };
 }
 
-/// Sets `viewports` on `host`, when there are any.
-fn apply_viewports(host: &HostList, viewports: &[D3D12_VIEWPORT]) {
-    if !viewports.is_empty() {
+/// Sets `viewports` on `host`, when there are any and it holds others.
+fn apply_viewports(host: &mut HostList, viewports: &[D3D12_VIEWPORT]) {
+    if viewports.is_empty() {
+        return;
+    }
+    let Fixed {
+        viewports: kept,
+        calls,
+        ..
+    } = &mut host.fixed;
+    if Fixed::sends_run(kept, viewports, viewport_bits, calls) {
         unsafe { host.state_list().RSSetViewports(viewports) };
     }
 }
 
-/// Sets `scissors` on `host`: as given, or with `RAVANA_SCISSOR_TEST=full`
-/// as many each over the whole target; none given, one over everything a
-/// target can hold.
-fn apply_scissors(host: &HostList, scissors: &[RECT]) {
-    if scissors.is_empty() {
-        unsafe { host.state_list().RSSetScissorRects(&[WHOLE]) };
-        return;
-    }
-    if SCISSOR_TEST.get() == Some("full") {
-        let wide = [WHOLE; MOST_RECTANGLES];
-        let count = scissors.len().min(MOST_RECTANGLES);
-        unsafe { host.state_list().RSSetScissorRects(&wide[..count]) };
+/// Sets `scissors` on `host`, unless it holds the same: as given, or with
+/// `RAVANA_SCISSOR_TEST=full` as many each over the whole target; none
+/// given, one over everything a target can hold.
+fn apply_scissors(host: &mut HostList, scissors: &[RECT]) {
+    let wide = [WHOLE; MOST_RECTANGLES];
+    let sent: &[RECT] = if scissors.is_empty() {
+        &wide[..1]
+    } else if SCISSOR_TEST.get() == Some("full") {
+        &wide[..scissors.len().min(MOST_RECTANGLES)]
     } else {
-        unsafe { host.state_list().RSSetScissorRects(scissors) };
+        scissors
+    };
+    let Fixed {
+        scissors: kept,
+        calls,
+        ..
+    } = &mut host.fixed;
+    if Fixed::sends_run(kept, sent, rectangle_bits, calls) {
+        unsafe { host.state_list().RSSetScissorRects(sent) };
     }
 }
 
 /// Gives `host`, a PC list starting a title list's recording, what the
 /// console's lists start with and the PC's do not: a scissor over
 /// everything a target can hold.
-pub fn start(host: &HostList) {
+pub fn start(host: &mut HostList) {
     apply_scissors(host, &[]);
 }
 
-/// Sets the blend factor on `host`, the default one given in full: the
-/// driver does not take a null factor.
-fn apply_blend(host: &HostList, blend: Blend) {
+/// Sets the blend factor on `host`, unless it holds the same, the default
+/// one given in full: the driver does not take a null factor.
+fn apply_blend(host: &mut HostList, blend: Blend) {
     let factor = match blend {
         Blend::Default => DEFAULT_BLEND,
         Blend::Factor(factor) => factor,
     };
-    unsafe { host.state_list().OMSetBlendFactor(Some(&factor)) };
+    let Fixed {
+        blend: kept, calls, ..
+    } = &mut host.fixed;
+    if Fixed::sends(kept, factor.map(f32::to_bits), calls) {
+        unsafe { host.state_list().OMSetBlendFactor(Some(&factor)) };
+    }
 }
 
-/// Sets the stencil reference on `host`.
-fn apply_stencil(host: &HostList, reference: u32) {
-    unsafe { host.state_list().OMSetStencilRef(reference) };
+/// Sets the stencil reference on `host`, unless it holds the same.
+fn apply_stencil(host: &mut HostList, reference: u32) {
+    let Fixed {
+        stencil: kept,
+        calls,
+        ..
+    } = &mut host.fixed;
+    if Fixed::sends(kept, reference, calls) {
+        unsafe { host.state_list().OMSetStencilRef(reference) };
+    }
 }
 
-/// Sets the depth bounds on `host` when the card tests them.
-fn apply_depth_bounds(host: &HostList, (least, most): (f32, f32)) {
-    if crate::host::made().is_some_and(crate::host::Host::depth_bounds)
-        && let Some(newest) = host.state_newest()
-    {
+/// Sets the depth bounds on `host` when the card tests them, unless it
+/// holds the same.
+fn apply_depth_bounds(host: &mut HostList, (least, most): (f32, f32)) {
+    if !crate::host::made().is_some_and(crate::host::Host::depth_bounds) {
+        return;
+    }
+    let Fixed {
+        depth_bounds: kept,
+        calls,
+        ..
+    } = &mut host.fixed;
+    if !Fixed::sends(kept, (least.to_bits(), most.to_bits()), calls) {
+        return;
+    }
+    if let Some(newest) = host.state_newest() {
         unsafe { newest.OMSetDepthBounds(least, most) };
     }
 }
 
-/// Sets what a list set again on `host`, a PC list continuing it.
-pub fn replay(host: &HostList, recorded: &Recorded) {
+/// Sets what a list set again on `host`, a PC list continuing it or one a
+/// pass of Ravana's left its own state in, what it was given forgotten
+/// first, so all of it is sent.
+pub fn replay(host: &mut HostList, recorded: &Recorded) {
+    host.fixed.forget();
     if let Some(topology) = recorded.topology {
         apply_topology(host, topology);
     }
@@ -504,3 +675,6 @@ pub unsafe extern "system" fn clear_depth(
     let state = (Some(DEPTH_WRITE), rectangles);
     unsafe { clear(this, (handle, DEPTH_TAG), state, record) };
 }
+
+#[cfg(test)]
+mod tests;

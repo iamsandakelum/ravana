@@ -18,7 +18,7 @@ use super::sheets::Output;
 use super::status::{self, History, Sources};
 use super::told::{
     Asked, Holds, KeptHeaps, Landings, Pacing, Passes, Queues, Rays, Relay, Scratch, Sends, Staged,
-    Standing, Sweep, Told, Watch,
+    Standing, States, Sweep, Told, Watch,
 };
 use crate::output::costs::{PARTS, Part};
 use crate::output::shapes::{Plane, Shapes};
@@ -119,11 +119,15 @@ pub(super) const fn told() -> Told {
         landings: Some(Landings {
             count: 20.4,
             ms: 1.3,
+            closes: 17.2,
+            close_ms: 0.4,
         }),
         relay: Some(Relay {
             landing: 2.4,
             lag: 0.3,
             crowded: 0.0,
+            sweep: 0.0,
+            to_free: 214.0,
         }),
         sweep: Some(Sweep {
             sweeps: 2.0,
@@ -134,6 +138,10 @@ pub(super) const fn told() -> Told {
         heaps: Some(KeptHeaps {
             made: 0.2,
             gone: 0.0,
+        }),
+        states: Some(States {
+            sets: 31_402.0,
+            unsent: 18_212.0,
         }),
         rays: Some(Rays {
             learnt: 1.42,

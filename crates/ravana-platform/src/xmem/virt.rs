@@ -193,11 +193,33 @@ fn count_request(protect: u32, kind: u32, flags: u64, address: usize, size: usiz
 /// Tells the watch what the game reserved `[at, at + size)` with, or split
 /// so off a placeholder of its own: write-combined memory when `protect`
 /// asks for it, and its XMem flags.
-fn told(at: usize, size: usize, protect: u32, flags: u64) {
+fn told(at: usize, size: usize, protect: u32, flags: u64, kind: u32) {
     if protect & WRITE_COMBINED != 0 {
         notices::write_combined(at, size);
     }
     notices::reserved(at, size, (flags, protect));
+    if committed_heap(kind, flags, protect) {
+        notices::committed_heap(at, size);
+    }
+}
+
+/// The flags and protection the game reserves its write-combined heap
+/// with.
+const WRITE_COMBINED_HEAP: (u64, u32) = (0x283, 0x2404);
+
+/// The protection bit of the game's coherent heaps.
+const COHERENT: u32 = 0x2_0000;
+
+/// Whether a call of `kind` with `flags` and `protect` gives one of the
+/// game's heaps committed whole: it commits read-write memory for the
+/// write-combined heap or a coherent one, which the runtime answers with
+/// plain committed memory and no view, and which the game frees only as it
+/// ends.
+const fn committed_heap(kind: u32, flags: u64, protect: u32) -> bool {
+    kind & MEM_COMMIT != 0
+        && protect & 0xFF == 4
+        && ((flags == WRITE_COMBINED_HEAP.0 && protect == WRITE_COMBINED_HEAP.1)
+            || protect & COHERENT != 0)
 }
 
 /// `XMemVirtualAlloc(base, size, kind, flags, protect)`.
@@ -227,7 +249,7 @@ pub unsafe extern "system" fn virtual_alloc(
     };
     let placeholder = kind & PAGE_SIZE_BITS == PAGE_SIZE_BITS && kind & MEM_COMMIT == 0;
     if placeholder && kind & MEM_REPLACE_PLACEHOLDER != 0 {
-        told(base, size, protect, flags);
+        told(base, size, protect, flags, 0);
         return std::ptr::with_exposed_provenance_mut(base);
     }
     let reserves_placeholder = placeholder || kind & MEM_RESERVE_PLACEHOLDER != 0;
@@ -298,7 +320,7 @@ pub unsafe extern "system" fn virtual_alloc(
     if !reserves_placeholder {
         notices::allocated(address, size);
     }
-    told(address, size, protect, flags);
+    told(address, size, protect, flags, host_kind);
     if constrained && host_kind & MEM_COMMIT == 0 && flags & ADDRESS_32 != 0 {
         RESERVATIONS_32
             .lock()

@@ -1309,9 +1309,9 @@ fn helper() {
 /// its flights and letting go of what their lists held only while they
 /// could run, the milliseconds from the relay taking a batch to a signal
 /// of it set, on average and at the longest, and the merges under
-/// flights' writes; the relay's landing, the lag to a signal and the
-/// waits with the most lists in the air handed to Ravana's panels too
-/// while one shows.
+/// flights' writes; the relay's landing, the lag to a signal, the waits
+/// with the most lists in the air, the sweep's waits and the objects let
+/// go and not dropped yet handed to Ravana's panels too while one shows.
 fn speak(frames: u64, _long: bool) {
     let [
         sent,
@@ -1376,10 +1376,15 @@ fn speak(frames: u64, _long: bool) {
     let signal_lag = format!("{:.2}", per_frame(lag, lagged) / 1000.0);
     let signal_lag_longest = format!("{:.2}", per_frame(longest, 1) / 1000.0);
     let crowded = waits.get(Why::Most.slot()).map_or(0, |&(_, micros)| micros);
+    let swept = waits
+        .get(Why::Sweep.slot())
+        .map_or(0, |&(_, micros)| micros);
     crate::output::overlay::relay_second(
         per_frame(landing, frames) / 1000.0,
         per_frame(lag, lagged) / 1000.0,
         per_frame(crowded, frames) / 1000.0,
+        per_frame(swept, frames) / 1000.0,
+        per_frame(crate::resource::release::counts().0, 1),
     );
     tracing::info!(target: "host", sent = per(sent), landed = per(landed), waits = per(all), waited_ms = millis(waited), signals_behind = per(behind), met_by_flights = per(met), reasons, read_by, relay_landing_ms = millis(landing), relay_waiting_ms = millis(idle), lander_ms = millis(recycling), relay_memory_ms = millis(shown), relay_slots_ms = millis(letting_go), lander_behind = LANDER_PENDING.load(Ordering::Relaxed), signal_lag_ms = signal_lag, signal_lag_longest_ms = signal_lag_longest, under_pages = per(pages), under_runs = per(runs), under_kib = format!("{:.1}", per_frame(bytes, frames) / 1024.0), under_refused = refused, "flights per frame");
 }

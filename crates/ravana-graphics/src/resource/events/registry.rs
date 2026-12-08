@@ -137,18 +137,27 @@ impl Registry {
             .collect()
     }
 
-    /// Takes out the entries `gone` picks, each leaving its host texture;
-    /// how many.
+    /// Takes out the entries `gone` picks, each leaving its host texture,
+    /// dropped on the releasing thread; how many.
     pub fn let_go(&mut self, gone: impl Fn(&Entry) -> bool) -> usize {
-        let before = self.entries.len();
-        self.entries.retain(|_, entry| {
-            let keep = !gone(entry);
-            if !keep {
-                entry.hosted.leave();
-            }
-            keep
-        });
-        before - self.entries.len()
+        let going: Vec<u64> = self
+            .entries
+            .iter()
+            .filter(|&(_, entry)| gone(entry))
+            .map(|(&address, _)| address)
+            .collect();
+        let taken: Vec<Entry> = going
+            .iter()
+            .filter_map(|address| self.entries.remove(address))
+            .collect();
+        for entry in &taken {
+            entry.hosted.leave();
+        }
+        let count = taken.len();
+        if count > 0 {
+            crate::resource::release::elsewhere(taken);
+        }
+        count
     }
 
     /// Takes the entry at `address` out.

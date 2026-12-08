@@ -16,7 +16,7 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Duration;
 
@@ -230,8 +230,14 @@ pub struct PcHeap {
     ring: (u32, u32),
     /// A view heap's stride table, spec 05 3.14.7 and 3.27: a dword per
     /// slot in upload memory shaders read, as many as [`stride_bytes`]
-    /// gives; none for samplers or when the host gave no memory.
+    /// gives, cleared as it is made; none for samplers or when the host gave
+    /// no memory.
     strides: Option<Buffer>,
+    /// The words the stride table holds, a dword per slot in the PC's own
+    /// memory, so a word is read here rather than from memory the
+    /// processor writes past its caches, and one the table holds already is
+    /// not written again, `RAVANA_STRIDES_KEPT`, on unless 0.
+    stride_words: Box<[AtomicU32]>,
     /// What each slot's view keeps alive while the slot names it, spec 05
     /// 2.8, in shards by slot.
     held: Box<[Mutex<HeldBySlot>]>,
@@ -302,6 +308,17 @@ pub enum Held {
     Memory(Arc<crate::memory::copy::Copy>),
     /// A host texture of the registry of placed textures.
     Registry(Arc<crate::resource::events::hosted::Hosted>),
+}
+
+impl Held {
+    /// Whether nothing but this holds what it keeps alive.
+    fn alone(&self) -> bool {
+        match self {
+            Self::Texture(texture) => Arc::strong_count(texture) == 1,
+            Self::Memory(memory) => Arc::strong_count(memory) == 1,
+            Self::Registry(hosted) => Arc::strong_count(hosted) == 1,
+        }
+    }
 }
 
 impl PcHeap {
@@ -426,7 +443,10 @@ impl PcHeap {
     }
 
     /// Puts `word` into its stride table at `slot`, as the slot's view
-    /// gives it ([`stride_word`]); nothing past the table or without one.
+    /// gives it ([`stride_word`]), unless with `RAVANA_STRIDES_KEPT` the
+    /// table holds it already; nothing past the table or without one. A
+    /// slot's word is written under its gate, or by the list owning the
+    /// scratch slot, so no two writes of one slot cross.
     pub fn set_stride(&self, slot: u32, word: u32) {
         let Some(buffer) = &self.strides else {
             return;
@@ -434,12 +454,20 @@ impl PcHeap {
         if slot >= self.sizing.slots || buffer.cpu == 0 {
             return;
         }
-        let at = buffer.cpu + usize::try_from(slot).unwrap_or(0) * 4;
+        let place = usize::try_from(slot).unwrap_or(0);
+        if let Some(kept) = self.stride_words.get(place)
+            && kept.swap(word, Ordering::Relaxed) == word
+            && strides_kept()
+        {
+            return;
+        }
+        let at = buffer.cpu + place * 4;
         unsafe { std::ptr::with_exposed_provenance_mut::<u32>(at).write_volatile(word) };
     }
 
-    /// The word its stride table holds at `slot`; 0 past the table or
-    /// without one.
+    /// The word its stride table holds at `slot`, read from the words kept
+    /// beside it with `RAVANA_STRIDES_KEPT`; 0 past the table or without
+    /// one.
     pub fn stride(&self, slot: u32) -> u32 {
         let Some(buffer) = &self.strides else {
             return 0;
@@ -447,7 +475,13 @@ impl PcHeap {
         if slot >= self.sizing.slots || buffer.cpu == 0 {
             return 0;
         }
-        let at = buffer.cpu + usize::try_from(slot).unwrap_or(0) * 4;
+        let place = usize::try_from(slot).unwrap_or(0);
+        if strides_kept()
+            && let Some(kept) = self.stride_words.get(place)
+        {
+            return kept.load(Ordering::Relaxed);
+        }
+        let at = buffer.cpu + place * 4;
         unsafe { std::ptr::with_exposed_provenance::<u32>(at).read_volatile() }
     }
 
@@ -464,10 +498,11 @@ impl PcHeap {
     }
 
     /// Keeps `held` alive for as long as slot `slot` names it, letting go
-    /// of what the slot held before, spec 05 3.12 step 7.6; nothing kept
-    /// for none. A list keeps what its own scratch slots show itself
-    /// ([`HostList::keep_shown`]); one held here is counted, so the slots'
-    /// give-back lets it go.
+    /// of what the slot held before, spec 05 3.12 step 7.6, on the
+    /// releasing thread when nothing else holds it, as a submission in the
+    /// air may read it still; nothing kept for none. A list keeps what its
+    /// own scratch slots show itself ([`HostList::keep_shown`]); one held
+    /// here is counted, so the slots' give-back lets it go.
     pub fn hold(&self, slot: u32, held: Option<Held>) {
         let Some(map) = self.held.get(shard(slot)) else {
             return;
@@ -491,7 +526,9 @@ impl PcHeap {
                 _ => {}
             }
         }
-        drop(before);
+        if let Some(before) = before.filter(Held::alone) {
+            crate::resource::release::elsewhere(before);
+        }
     }
 
     /// The gate of slot `slot`, held while the slot is made or made null;
@@ -723,6 +760,7 @@ pub fn make_heap(host: &Host, kind: u32, count: u32) -> Option<PcHeap> {
         region
     });
     let reserve = super::scratch::reserve_for(ring.1);
+    let (strides, stride_words) = stride_table(host, views, sizing.slots);
     Some(PcHeap {
         heap,
         kind: host_kind,
@@ -735,11 +773,8 @@ pub fn make_heap(host: &Host, kind: u32, count: u32) -> Option<PcHeap> {
         reserve,
         staged,
         ring,
-        strides: if views {
-            factory::make(host, Kind::Upload, stride_bytes(sizing.slots))
-        } else {
-            None
-        },
+        strides,
+        stride_words,
         held: (0..HELD_SHARDS)
             .map(|_| Mutex::new(HeldBySlot::default()))
             .collect(),
@@ -755,6 +790,38 @@ pub fn make_heap(host: &Host, kind: u32, count: u32) -> Option<PcHeap> {
 /// past its end, where the card's root views check nothing.
 pub(crate) fn stride_bytes(slots: u32) -> u64 {
     u64::from(slots.max(ravana_programs::emit::binding::STRIDES_DWORDS)) * 4
+}
+
+/// A view heap's stride table for `slots` slots on `host`, cleared, with
+/// the words kept beside it; none for a sampler heap, `views` false.
+fn stride_table(host: &Host, views: bool, slots: u32) -> (Option<Buffer>, Box<[AtomicU32]>) {
+    if !views {
+        return (None, Box::default());
+    }
+    let table = factory::make(host, Kind::Upload, stride_bytes(slots)).inspect(cleared);
+    (table, (0..slots).map(|_| AtomicU32::new(0)).collect())
+}
+
+/// Whether the stride table's words are kept beside it, read there and
+/// not written again when the table holds them: `RAVANA_STRIDES_KEPT`, on
+/// unless 0.
+static STRIDES_KEPT: Flag = Flag::new("RAVANA_STRIDES_KEPT", Rule::OnUnlessZero);
+
+/// Whether the stride table's words are kept beside it.
+fn strides_kept() -> bool {
+    STRIDES_KEPT.on()
+}
+
+/// Clears the stride table `table`, mapped, as upload memory placed in a
+/// kept heap holds what the memory last held, so its words and those kept
+/// beside it start alike.
+fn cleared(table: &Buffer) {
+    let Ok(bytes) = usize::try_from(table.size) else {
+        return;
+    };
+    if table.cpu != 0 {
+        unsafe { std::ptr::with_exposed_provenance_mut::<u8>(table.cpu).write_bytes(0, bytes) };
+    }
 }
 
 /// The integer formats of buffer views shaders read with their bits as

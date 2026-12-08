@@ -7,9 +7,9 @@
 //! made again, the staged views found and made, the scratch slots refused, the
 //! clamps' buffers kept, and the work beside the line: the write watch's
 //! kernel calls outside the submissions' queries with the caller that took
-//! most, the heap buffer passes, the read-back objects' landings and the
-//! relay's, the room's sweeps and the kept heaps made and let go; each set
-//! written
+//! most, the heap buffer passes, the read-back objects' landings, the
+//! relay's and the sweep's waits, the room's sweeps and the kept heaps
+//! made and let go; each set written
 //! whole by the line that counts it, a few stores once a second, and read
 //! whole by the overlay's thread. The ray-tracing structures' counts and
 //! the workers a hold of the title added are read where they are kept,
@@ -63,14 +63,17 @@ static WATCH: Whole<2> = Whole::new();
 /// they looked at.
 static PASSES: Whole<2> = Whole::new();
 
-/// The read-back objects' landings a frame and their milliseconds.
-static LANDINGS: Whole<2> = Whole::new();
+/// The read-back objects' landings a frame and their milliseconds, then
+/// the closes of locks on them the game's threads judged a frame and their
+/// milliseconds.
+static LANDINGS: Whole<4> = Whole::new();
 
 /// The relay's milliseconds a frame landing flights, the milliseconds from
-/// its taking a batch to a signal of it set, on average, and the
-/// milliseconds a frame the line waited while the flights held as many
-/// lists as it lets fly.
-static RELAY: Whole<3> = Whole::new();
+/// its taking a batch to a signal of it set, on average, the milliseconds
+/// a frame the line waited while the flights held as many lists as it
+/// lets fly, those it waited for them to land for the sweep, and the
+/// objects let go and not dropped yet.
+static RELAY: Whole<5> = Whole::new();
 
 /// The room's sweeps a second, a sweep's milliseconds, their milliseconds
 /// a frame, and the part that took most by its place among
@@ -79,6 +82,10 @@ static SWEEP: Whole<4> = Whole::new();
 
 /// The kept heaps buffers are cut from made a second, and those let go.
 static HEAPS: Whole<2> = Whole::new();
+
+/// The state sets of the binds and the title's fixed-function calls a
+/// frame, and those left unsent as the list held them already.
+static STATES: Whole<2> = Whole::new();
 
 /// The parts of the room's sweep as the panels name them, in the order
 /// the sweep times them.
@@ -109,6 +116,14 @@ pub fn sweep_second(sweeps: f64, each: f64, frame: f64, top: Option<usize>) {
     if super::figures_shown() {
         let place = top.map_or(f64::from(u8::MAX), |at| at as f64);
         SWEEP.write(&[sweeps, each, frame, place]);
+    }
+}
+
+/// Takes the state sets of the binds and the title's fixed-function calls
+/// a frame, `sets`, and those left unsent as the list held them already.
+pub fn states_second(sets: f64, unsent: f64) {
+    if super::figures_shown() {
+        STATES.write(&[sets, unsent]);
     }
 }
 
@@ -232,21 +247,24 @@ pub fn passes_second(ms: f64, slots: f64) {
     }
 }
 
-/// Takes the read-back objects' `landings` a frame and their milliseconds
-/// `ms`.
-pub fn landings_second(landings: f64, ms: f64) {
+/// Takes the read-back objects' landings a frame and their milliseconds,
+/// `(landings, ms)`, and the closes of locks on them the game's threads
+/// judged a frame and their milliseconds, `(closes, close_ms)`.
+pub fn landings_second((landings, ms): (f64, f64), (closes, close_ms): (f64, f64)) {
     if super::figures_shown() {
-        LANDINGS.write(&[landings, ms]);
+        LANDINGS.write(&[landings, ms, closes, close_ms]);
     }
 }
 
 /// Takes the relay's milliseconds a frame `landing` flights, the `lag`
-/// from its taking a batch to a signal of it set, on average, and the
+/// from its taking a batch to a signal of it set, on average, the
 /// milliseconds a frame the line waited while the flights held as many
-/// lists as it lets fly, `crowded`.
-pub fn relay_second(landing: f64, lag: f64, crowded: f64) {
+/// lists as it lets fly, `crowded`, those it waited for them to land for
+/// the sweep, `sweep`, and the objects let go and not dropped yet,
+/// `to_free`.
+pub fn relay_second(landing: f64, lag: f64, crowded: f64, sweep: f64, to_free: f64) {
     if super::figures_shown() {
-        RELAY.write(&[landing, lag, crowded]);
+        RELAY.write(&[landing, lag, crowded, sweep, to_free]);
     }
 }
 
@@ -385,13 +403,18 @@ pub(super) struct Passes {
     pub slots: f64,
 }
 
-/// The read-back objects' landings, a frame.
+/// The read-back objects' landings and the closes of locks on them, a
+/// frame.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub(super) struct Landings {
     /// The landings.
     pub count: f64,
     /// Their milliseconds.
     pub ms: f64,
+    /// The closes the game's threads judged.
+    pub closes: f64,
+    /// Their milliseconds.
+    pub close_ms: f64,
 }
 
 /// The room's sweeps.
@@ -405,6 +428,23 @@ pub(super) struct Sweep {
     pub frame: f64,
     /// The part that took most, as the panels name it.
     pub top: Option<&'static str>,
+}
+
+/// The state sets of the binds and the title's fixed-function calls, a
+/// frame.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub(super) struct States {
+    /// The sets.
+    pub sets: f64,
+    /// Those left unsent as the list held them already.
+    pub unsent: f64,
+}
+
+impl States {
+    /// The share of the sets left unsent, in percent; none without sets.
+    pub(super) fn unsent_share(&self) -> Option<f64> {
+        (self.sets > 0.0).then(|| self.unsent / self.sets * 100.0)
+    }
 }
 
 /// The kept heaps buffers are cut from, a second.
@@ -427,6 +467,11 @@ pub(super) struct Relay {
     /// The milliseconds the line waited while the flights held as many
     /// lists as it lets fly.
     pub crowded: f64,
+    /// The milliseconds the line waited for the flights to land for the
+    /// sweep.
+    pub sweep: f64,
+    /// The objects let go and not dropped yet, on the releasing thread.
+    pub to_free: f64,
 }
 
 /// What the lines told and the counters kept give the panels, each part
@@ -463,6 +508,8 @@ pub(super) struct Told {
     pub sweep: Option<Sweep>,
     /// The kept heaps made and let go.
     pub heaps: Option<KeptHeaps>,
+    /// The state sets of the binds and fixed-function calls.
+    pub states: Option<States>,
     /// The ray-tracing structures, while host structures are built.
     pub rays: Option<Rays>,
     /// The workers a hold of the title added, running now.
@@ -506,12 +553,23 @@ pub(super) fn gather() -> Told {
             top: caller_at(place),
         }),
         passes: PASSES.read().map(|[ms, slots]| Passes { ms, slots }),
-        landings: LANDINGS.read().map(|[count, ms]| Landings { count, ms }),
-        relay: RELAY.read().map(|[landing, lag, crowded]| Relay {
-            landing,
-            lag,
-            crowded,
-        }),
+        landings: LANDINGS
+            .read()
+            .map(|[count, ms, closes, close_ms]| Landings {
+                count,
+                ms,
+                closes,
+                close_ms,
+            }),
+        relay: RELAY
+            .read()
+            .map(|[landing, lag, crowded, sweep, to_free]| Relay {
+                landing,
+                lag,
+                crowded,
+                sweep,
+                to_free,
+            }),
         sweep: SWEEP.read().map(|[sweeps, each, frame, place]| Sweep {
             sweeps,
             each,
@@ -519,6 +577,7 @@ pub(super) fn gather() -> Told {
             top: part_at(place),
         }),
         heaps: HEAPS.read().map(|[made, gone]| KeptHeaps { made, gone }),
+        states: STATES.read().map(|[sets, unsent]| States { sets, unsent }),
         rays: rays(),
         workers: crate::pipeline::build_queue::hold_workers(),
         second_queue: crate::host::made().is_some_and(crate::host::Host::has_second),

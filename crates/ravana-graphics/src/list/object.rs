@@ -165,8 +165,8 @@ impl List {
     /// of the host device when there is one.
     pub fn new(list_type: u32) -> Self {
         let host = crate::host::made().and_then(|host| match HostList::fresh(host) {
-            Ok(list) => {
-                record::start(&list);
+            Ok(mut list) => {
+                record::start(&mut list);
                 Some(list)
             }
             Err(error) => {
