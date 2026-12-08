@@ -209,7 +209,8 @@ pub fn end(reason: &'static str, then: Option<Then>) {
     }
 }
 
-/// Ends the process, once, after `then` (taken once) and the last step.
+/// Ends the process, once, after `then` (taken once) and the last step,
+/// the desktops' modes given back.
 fn finish(how: &str, then: &Mutex<Option<Then>>) {
     static FINISHED: AtomicBool = AtomicBool::new(false);
     if FINISHED.swap(true, Ordering::AcqRel) {
@@ -222,6 +223,7 @@ fn finish(how: &str, then: &Mutex<Option<Then>>) {
     if let Some(last) = LAST.get() {
         last();
     }
+    crate::window::give_back_modes();
     terminate();
 }
 

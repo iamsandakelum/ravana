@@ -105,6 +105,13 @@ struct Measure {
     judged: bool,
 }
 
+/// Whether the variable refresh is measured anew for `display` after a
+/// choice `made` for one: on another display, or on the same one at
+/// another refresh rate, as a mode shown for the game changes it.
+fn measured_anew(made: Option<&Made>, display: &Display) -> bool {
+    made.is_some_and(|made| made.device != display.device || made.refresh != display.refresh)
+}
+
 /// The presenter's variable refresh: the setting, the last choice said,
 /// the measure, and whether the card's own settings keep the display's
 /// variable refresh off.
@@ -144,11 +151,7 @@ impl Refresh {
         tearing: bool,
         direct: bool,
     ) -> Choice {
-        if self
-            .made
-            .as_ref()
-            .is_some_and(|made| made.device != display.device)
-        {
+        if measured_anew(self.made.as_ref(), display) {
             self.measure = Measure::default();
             self.off = false;
         }
@@ -474,7 +477,9 @@ mod tests {
     use ravana_core::display::Vrr;
     use ravana_core::refresh::Choice;
 
-    use super::{Display, Measured, Ways, by_driver, intervals, read, said};
+    use super::{
+        Display, Measured, Refresh, Ways, by_driver, intervals, measured_anew, read, said,
+    };
 
     /// Frames free to go out at once, straight to the display.
     const WAYS: Ways = Ways {
@@ -619,6 +624,33 @@ mod tests {
             off.message,
             "vrr: off; variable refresh is off for built-in panel in the card's own settings"
         );
+    }
+
+    /// The measure starts again on another display, and on the same display
+    /// at another refresh rate, as a mode shown for the game changes it;
+    /// on the same display at the same rate what it found is kept.
+    #[test]
+    fn a_new_display_or_rate_is_measured_anew() {
+        let mut refresh = Refresh::default();
+        assert!(!measured_anew(refresh.made.as_ref(), &panel()));
+        refresh.choose(&panel(), Some(30.0), true, true);
+        refresh.off = true;
+        refresh.choose(&panel(), Some(30.0), true, true);
+        assert!(refresh.off);
+        let slower = Display {
+            refresh: 60,
+            ..panel()
+        };
+        assert!(measured_anew(refresh.made.as_ref(), &slower));
+        refresh.choose(&slower, Some(30.0), true, true);
+        assert!(!refresh.off);
+        refresh.off = true;
+        let other = Display {
+            device: String::from(r"\\.\DISPLAY2"),
+            ..slower
+        };
+        refresh.choose(&other, Some(30.0), true, true);
+        assert!(!refresh.off);
     }
 
     /// Case 90 of spec 15: a driver answering on needs no measure, one

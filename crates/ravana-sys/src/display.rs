@@ -5,7 +5,8 @@
 //! of variable refresh, read from Windows' copy of it in the registry; every
 //! display on the desktop with the modes it lists, as a start chooses among
 //! them; and whether the PC lets frames go out between refreshes. Nothing is
-//! changed.
+//! changed but the mode a display shows while the game fills it, by
+//! [`change`].
 
 use windows::Win32::Devices::Display::{
     DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME,
@@ -26,6 +27,7 @@ use windows::core::Interface;
 
 use crate::wide::from_wide;
 
+pub mod change;
 pub mod edid;
 mod monitors;
 

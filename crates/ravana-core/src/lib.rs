@@ -15,6 +15,7 @@ pub mod panel;
 pub mod progress;
 pub mod refresh;
 pub mod relay;
+pub mod routes;
 pub mod settings;
 pub mod sheet;
 pub mod stats;
