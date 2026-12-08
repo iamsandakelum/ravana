@@ -1,7 +1,9 @@
 //! The input system's own thread: it reads the PC's controllers through
 //! XInput, and the keyboard and mouse through Raw Input on a window of its
 //! own that only takes messages, waking for every report, at every loss of
-//! the focus the game's window tells of, and at least every 4 ms. Keys
+//! the focus the game's window tells of, and at least every 4 ms, above
+//! the game's own threads so a wake never waits for them
+//! (`RAVANA_INPUT_PRIORITY`, on unless 0). Keys
 //! count only while the game's window is in front, shown and not
 //! minimised, and are never kept or logged otherwise: at a loss every key
 //! and button the game sees is let go at once, and on the way back those
@@ -14,6 +16,9 @@ use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::ScreenToClient;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::{
+    GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_TIME_CRITICAL,
+};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, MAPVK_VSC_TO_VK_EX, MapVirtualKeyW,
 };
@@ -179,8 +184,22 @@ struct Input {
     switches: u32,
 }
 
+/// Puts the input thread above the game's own threads, unless
+/// `RAVANA_INPUT_PRIORITY=0`: it waits for reports nearly all the time and
+/// reads each in a fraction of a millisecond, and at the game's priority a
+/// report could wait for a busy core while the game's threads ran.
+fn lift() {
+    if std::env::var_os("RAVANA_INPUT_PRIORITY").is_some_and(|value| value == "0") {
+        return;
+    }
+    let thread = unsafe { GetCurrentThread() };
+    let lifted = unsafe { SetThreadPriority(thread, THREAD_PRIORITY_TIME_CRITICAL) };
+    tracing::info!(target: "input", lifted = lifted.is_ok(), "the input thread runs above the game's threads");
+}
+
 /// Reads the devices for as long as the process runs.
 fn run(publish: &dyn Fn(Pad) -> Option<u64>) {
+    lift();
     let mut input = Input {
         window: window(),
         schedule: Schedule::asked(),
