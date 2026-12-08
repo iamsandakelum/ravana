@@ -125,9 +125,10 @@ pub(crate) fn fingerprint_on(gpu: Option<&Gpu>) -> String {
 /// makes: 2^22 views with raw twins unless `RAVANA_RAW_VIEWS` is 0, else
 /// 2^21, else the million views capped cards take; and the slots such a
 /// heap shows of a title heap too large for it, with the scratch slots
-/// `RAVANA_DYNAMIC_SLOTS` asks for, as the runtime lays its heaps out, and
+/// `RAVANA_DYNAMIC_SLOTS` asks for, as the runtime lays its heaps out;
 /// with `RAVANA_PAST_READS=1` the first title slot whose reads programs
-/// report.
+/// report; and tables read through lists unless `RAVANA_TABLE_LISTS` is 0,
+/// as the runtime reads them.
 fn host_facts(gpu: &Gpu) -> HostFacts {
     let capabilities = device_capabilities(gpu.device());
     let vendor = gpu.vendor().ok();
@@ -162,6 +163,7 @@ fn host_facts(gpu: &Gpu) -> HostFacts {
         float_forms,
         raw_twins,
         widest_wave: capabilities.wave_lanes_max,
+        table_lists: switch("RAVANA_TABLE_LISTS").as_deref() != Some("0"),
     }
 }
 

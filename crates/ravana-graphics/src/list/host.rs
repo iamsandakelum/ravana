@@ -437,6 +437,12 @@ pub struct HostList {
     /// The tables its draws made afresh in scratch slots, until it is
     /// reset (spec 06 3.6.2).
     pub tables: crate::draw::tables::FreshTables,
+    /// Its place in the order of lists of the staged regions it asked for
+    /// views, ended once the card has run it or it is reset.
+    pub live: crate::descriptor::staged::Live,
+    /// The tables it read through lists and the words of its calls' lists,
+    /// until it is reset.
+    pub listed: crate::draw::lists::Listed,
     /// The copies of title memory its binds found by address, kept until
     /// it is reset or the table's answers move, `RAVANA_FIND_MEMO`.
     found: crate::list::found::Found,
@@ -781,6 +787,8 @@ impl HostList {
             indirect: crate::draw::clamp::ListIndirect::default(),
             scratch: crate::draw::scratch::Scratch::default(),
             tables: crate::draw::tables::FreshTables::default(),
+            live: crate::descriptor::staged::Live::default(),
+            listed: crate::draw::lists::Listed::default(),
             found: crate::list::found::Found::default(),
             backlog: None,
             readied: crate::draw::tables::Readied::default(),
@@ -2017,8 +2025,11 @@ impl HostList {
     }
 
     /// Hands every scratch slot the list took to `returns`, which gives
-    /// them back with the slots of other lists in one step a heap.
+    /// them back with the slots of other lists in one step a heap, and ends
+    /// its place in the order of lists, as the card has run it: the staged
+    /// views that ended while it was live and waited for it alone go back.
     pub fn hand_back_slots(&mut self, returns: &mut SlotReturns) {
+        self.live.end();
         for taken in self.slots.drain(..) {
             returns.add(taken);
         }
@@ -2242,6 +2253,8 @@ impl HostList {
         self.held.clear();
         self.scratch.reset();
         self.tables.reset();
+        self.live.end();
+        self.listed.reset();
         self.found.clear();
         self.readied.clear();
         self.moves = self.moves.wrapping_add(1);

@@ -210,7 +210,7 @@ fn speak(frames: u64, _long: bool) {
 /// Whether what a kept view shows, `held`, stands no longer: a texture's
 /// copy taken out of its texture's slot, or a registry texture whose last
 /// entry left the registry.
-fn gone_from(held: Option<&Held>) -> bool {
+pub(super) fn gone_from(held: Option<&Held>) -> bool {
     match held {
         Some(Held::Texture(copy)) => copy.is_taken_out(),
         Some(Held::Registry(hosted)) => hosted.has_left(),
@@ -418,9 +418,10 @@ fn checked(
     again
 }
 
-/// Lets go of the kept view of record `key`, when one stands: as an event
-/// made a slot showing it again, or null.
+/// Lets go of the kept view of record `key`, when one stands, and ends its
+/// staged views: as an event made a slot showing it again, or null.
 pub fn forget(key: u64) {
+    super::staged::end_key_everywhere(key);
     let Some(views) = views_made().filter(|_| key != 0) else {
         return;
     };
@@ -435,10 +436,11 @@ pub fn forget(key: u64) {
     }
 }
 
-/// Lets go of every kept view showing what `picked` picks: a texture's
-/// copy giving way, a copy of title memory leaving its class, a host
-/// texture leaving the registry.
+/// Lets go of every kept view showing what `picked` picks, and ends the
+/// staged views that do: a texture's copy giving way, a copy of title
+/// memory leaving its class, a host texture leaving the registry.
 pub fn forget_holding(picked: impl Fn(&Held) -> bool) {
+    super::staged::end_holding_everywhere(&picked);
     let Some(views) = views_made() else {
         return;
     };

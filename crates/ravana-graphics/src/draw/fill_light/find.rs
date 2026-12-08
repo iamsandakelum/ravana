@@ -511,9 +511,10 @@ impl<'a> Tables<'a> {
 /// Readies the view at `place` of `roots` on the list of `card` for the
 /// passes, written by them when `writes`: the PC handle they bind it by.
 /// Where the dispatch's bind made its table afresh and the table reaches
-/// the view, the scratch slot it was made in, its copy made readable as
-/// the bind makes its own entries; else its mirrored slot, readied as a
-/// draw readies its table's entries, when the slot shows it.
+/// the view, the scratch slot it was made in, or where it took the table's
+/// list and the list reaches the view, the slot the list names, its copy
+/// made readable as the bind makes its own entries; else its mirrored slot,
+/// readied as a draw readies its table's entries, when the slot shows it.
 fn readied(
     card: &mut CardHeaps<'_>,
     roots: &[Root],
@@ -534,6 +535,16 @@ fn readied(
         readable(card.host, card.list, heap, slot, writes);
         heap_pass::table_slot(heap, slot, true);
         return Some(pc.gpu(first + number));
+    }
+    let listed = card
+        .list
+        .listed
+        .taken(place.slot)
+        .and_then(|words| words.get(usize::try_from(number).ok()?).copied());
+    if let Some(listed) = listed {
+        readable(card.host, card.list, heap, slot, writes);
+        heap_pass::table_slot(heap, slot, true);
+        return Some(pc.gpu(listed));
     }
     card.ready(*table, place.dword, writes);
     (slot < pc.sizing().mirrored && pc.shows(slot)).then(|| pc.gpu(slot))
