@@ -17,7 +17,9 @@
 //! So a slot a live list named shows the same view until the list ends, with
 //! nothing held per list. A full region, or a view that cannot be kept (a
 //! stand-in shown, levels in waiting), is the caller's to make in a slot of
-//! its own. A line a second counts the views made, found, ended and waiting.
+//! its own. With `RAVANA_TABLE_LISTS_CHECK=1` one table list in 16 a list
+//! makes has its staged views checked against views made afresh. A line a
+//! second counts the views made, found, ended, checked and waiting.
 
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -38,6 +40,24 @@ use super::pc::Held;
 )]
 static TABLE_LISTS: Flag = Flag::new("RAVANA_TABLE_LISTS", Rule::OnUnlessZero);
 
+/// Whether one table list in 16 a list makes is checked:
+/// `RAVANA_TABLE_LISTS_CHECK=1`.
+#[cfg_attr(
+    test,
+    expect(dead_code, reason = "tests check lists only as each test says")
+)]
+static LISTS_CHECK: Flag = Flag::new("RAVANA_TABLE_LISTS_CHECK", Rule::OnlyIfOne);
+
+/// One table list made in this many is checked.
+#[cfg(not(test))]
+const CHECKED_ONE_IN: u32 = 16;
+
+#[cfg(not(test))]
+thread_local! {
+    /// This thread's table lists made since its last check.
+    static MADE_HERE: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
 /// The slots a view heap's staged region takes of its scratch slots:
 /// `RAVANA_STAGED_SLOTS`.
 static STAGED_SLOTS: Number = Number::new("RAVANA_STAGED_SLOTS");
@@ -50,6 +70,9 @@ const LEAST_RING: u32 = 1 << 15;
 thread_local! {
     /// What the tests take [`lists_on`] to say on their thread.
     pub(crate) static TESTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Whether the tests take every table list made on their thread to be
+    /// checked.
+    pub(crate) static CHECK_TESTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Whether descriptor tables read at places programs name outright are read
@@ -63,6 +86,34 @@ pub fn lists_on() -> bool {
     #[cfg(not(test))]
     {
         TABLE_LISTS.on()
+    }
+}
+
+/// Whether the table list this thread just made is to be checked: with
+/// `RAVANA_TABLE_LISTS_CHECK=1` the first of every 16 it makes; in tests
+/// every one, while the test on the thread says.
+pub fn check_due() -> bool {
+    #[cfg(test)]
+    {
+        CHECK_TESTED.get()
+    }
+    #[cfg(not(test))]
+    {
+        LISTS_CHECK.on()
+            && MADE_HERE.with(|made| {
+                let turn = made.get();
+                made.set(turn.wrapping_add(1));
+                turn % CHECKED_ONE_IN == 0
+            })
+    }
+}
+
+/// Counts a staged view checked, and found to differ from its view made
+/// afresh when `differs`.
+pub fn checked(differs: bool) {
+    count(CHECKED);
+    if differs {
+        count(DIFFERED);
     }
 }
 
@@ -185,9 +236,10 @@ fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Views made, found, ended, and those found standing no more, since the
-/// line, by [`MADE`], [`FOUND`], [`ENDED`] and [`STALE`].
-static COUNTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+/// Views made, found, ended, found standing no more, checked and found by a
+/// check to differ, since the line, by [`MADE`], [`FOUND`], [`ENDED`],
+/// [`STALE`], [`CHECKED`] and [`DIFFERED`].
+static COUNTS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 
 /// Where [`COUNTS`] counts views made.
 const MADE: usize = 0;
@@ -200,6 +252,12 @@ const ENDED: usize = 2;
 
 /// Where [`COUNTS`] counts views found standing no more.
 const STALE: usize = 3;
+
+/// Where [`COUNTS`] counts views checked.
+const CHECKED: usize = 4;
+
+/// Where [`COUNTS`] counts views a check found to differ.
+const DIFFERED: usize = 5;
 
 /// Whether the line was given to the meter.
 static SPEAKING: AtomicBool = AtomicBool::new(false);
@@ -422,6 +480,14 @@ impl Region {
         drop(ready);
     }
 
+    /// The slot of the staged view of record `key` and what it shows, where
+    /// one stands in the index.
+    pub fn shown(&self, key: u64) -> Option<(u32, Option<Held>)> {
+        locked(self.shard(key))
+            .get(&key)
+            .map(|entry| (entry.slot, entry.held.clone()))
+    }
+
     /// Its views that ended and wait for lists now.
     pub fn waiting(&self) -> usize {
         locked(&self.order).ended.len()
@@ -510,7 +576,8 @@ pub fn end_holding_everywhere(picked: impl Fn(&Held) -> bool) {
 
 /// The line each meter second, after the idle views of every region ended:
 /// staged views made, found and ended a frame, those found standing no
-/// more, and those waiting for lists now.
+/// more, those waiting for lists now, and with checks on those checked and
+/// found to differ in the second.
 #[expect(
     clippy::cast_precision_loss,
     reason = "a second's counts are far below 2^52"
@@ -520,14 +587,14 @@ fn speak(frames: u64, _long: bool) {
     for region in regions() {
         region.sweep_idle(frame);
     }
-    let [made, found, ended, stale] = COUNTS
+    let [made, found, ended, stale, checked, differed] = COUNTS
         .each_ref()
         .map(|counted| counted.swap(0, Ordering::Relaxed));
     if made + found + ended == 0 {
         return;
     }
     let per = |amount: u64| format!("{:.1}", amount as f64 / frames.max(1) as f64);
-    tracing::info!(target: "d3d12", made = per(made), found = per(found), ended = per(ended), stale = per(stale), waiting = WAITING.load(Ordering::Relaxed), "staged views a frame: made, found, ended, found standing no more, and those waiting for lists now (RAVANA_TABLE_LISTS)");
+    tracing::info!(target: "d3d12", made = per(made), found = per(found), ended = per(ended), stale = per(stale), waiting = WAITING.load(Ordering::Relaxed), checked, differed, "staged views a frame: made, found, ended, found standing no more, those waiting for lists now, and checked and differing in the second (RAVANA_TABLE_LISTS)");
 }
 
 #[cfg(test)]

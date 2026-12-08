@@ -4,9 +4,12 @@
 //! of no record, and a view past the mirrored slots in the staged region,
 //! made once and found by a second list; a staged view that ended waits for
 //! every list that may have named it before its slot goes back; a call's
-//! words go into the list's upload memory, the same words found again.
+//! words go into the list's upload memory, the same words found again; the
+//! check of a list's staged views keeps one as made afresh and lets one
+//! that differs go.
 
 use std::ffi::c_void;
+use std::sync::Arc;
 
 use ravana_programs::native::ResourceKind;
 use windows::Win32::Graphics::Direct3D12::{ID3D12DescriptorHeap, ID3D12Resource};
@@ -14,11 +17,13 @@ use windows::core::Interface;
 
 use super::method;
 use crate::descriptor::heap::{DescriptorHeap, create};
+use crate::descriptor::pc::PcHeap;
 use crate::descriptor::record::{self, VIEW_TAG};
 use crate::descriptor::write::{constant, shader_resource};
 use crate::draw::binder::{Fresh, Heaps};
 use crate::draw::plan::{Entry, SlotPlan};
 use crate::draw::run::CardHeaps;
+use crate::host::Host;
 use crate::list::host::HostList;
 use crate::object::{Object, S_OK};
 use crate::resource::formats::ResourceDescription;
@@ -118,6 +123,24 @@ fn write_views(
     unsafe { constant(std::ptr::null_mut(), &raw const words, handle) };
 }
 
+/// A title heap as large as the card's view heap on `host`, its card side
+/// made with a staged region: the heap and its card side; none, the heap
+/// let go, on a card that shows every title slot.
+fn large_heap(host: &Host) -> Option<(*mut c_void, Arc<PcHeap>)> {
+    let count = host.views().views;
+    let views = view_heap(count);
+    let state = unsafe { Object::<DescriptorHeap>::state(views) };
+    crate::descriptor::staged::TESTED.set(true);
+    let pc = state.card_side();
+    crate::descriptor::staged::TESTED.set(false);
+    let pc = pc.filter(|pc| pc.sizing().mirrored < count && pc.staged().is_some());
+    if pc.is_none() {
+        let release: Count = unsafe { method(views, 0x10) };
+        assert_eq!(unsafe { release(views) }, 0);
+    }
+    Some((views, pc?))
+}
+
 /// A title heap as large as the card's view heap: a table there over a
 /// buffer view past the mirrored slots, a constant view and a slot with
 /// nothing names the buffer's staged view, a scratch slot of the list's own
@@ -137,17 +160,11 @@ fn lists_name_where_each_view_lies() {
     let Some(host) = crate::host::host() else {
         return;
     };
-    let count = host.views().views;
-    let views = view_heap(count);
-    let release: Count = unsafe { method(views, 0x10) };
-    let state = unsafe { Object::<DescriptorHeap>::state(views) };
-    crate::descriptor::staged::TESTED.set(true);
-    let pc = state.card_side();
-    crate::descriptor::staged::TESTED.set(false);
-    let Some(pc) = pc.filter(|pc| pc.sizing().mirrored < count && pc.staged().is_some()) else {
-        assert_eq!(unsafe { release(views) }, 0);
+    let Some((views, pc)) = large_heap(host) else {
         return;
     };
+    let release: Count = unsafe { method(views, 0x10) };
+    let state = unsafe { Object::<DescriptorHeap>::state(views) };
     let past = pc.sizing().mirrored + 10;
     let null = host.views().null_slot();
     let title = vec![0_u8; 8192];
@@ -222,4 +239,72 @@ fn lists_name_where_each_view_lies() {
     assert_eq!(same, placed);
     assert_ne!(other, placed);
     assert_eq!(other % 16, 0);
+}
+
+/// With the check on, a list made over a staged view that stands finds it
+/// as its view made afresh and keeps it; once the staged slot's stride word
+/// is changed under it, the next list made finds the difference and lets
+/// the view go, to wait for both lists that named it before its slot goes
+/// back.
+#[test]
+fn checks_let_staged_views_that_differ_go() {
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let Some((views, pc)) = large_heap(host) else {
+        return;
+    };
+    let release: Count = unsafe { method(views, 0x10) };
+    let state = unsafe { Object::<DescriptorHeap>::state(views) };
+    let past = pc.sizing().mirrored + 10;
+    let title = vec![0_u8; 8192];
+    let start = title.as_ptr().expose_provenance() as u64;
+    let object = buffer(start);
+    write_views(state, (object, start), [5, 6, past], past + 1);
+    let plan = plan_of(&[ResourceKind::Srv]);
+    let table = Fresh {
+        handle: state.handle(past).unwrap() as u64,
+        count: 1,
+        plan: &plan,
+        selected: &[],
+        stores: false,
+    };
+    let title_heaps = [views.expose_provenance(), 0];
+    crate::descriptor::staged::CHECK_TESTED.set(true);
+    let mut first = HostList::fresh(host).unwrap();
+    let named = CardHeaps {
+        host,
+        list: &mut first,
+        title: title_heaps,
+    }
+    .list(&table)
+    .unwrap();
+    let region = pc.staged().unwrap();
+    let kept = (region.standing(), region.waiting());
+    pc.set_stride(named[0], 0);
+    let mut second = HostList::fresh(host).unwrap();
+    let again = CardHeaps {
+        host,
+        list: &mut second,
+        title: title_heaps,
+    }
+    .list(&table)
+    .unwrap();
+    crate::descriptor::staged::CHECK_TESTED.set(false);
+    let let_go = (region.standing(), region.waiting());
+    assert!(first.reset().is_ok() && second.reset().is_ok());
+    let back = region.waiting();
+    drop((first, second));
+    drop(pc);
+    let let_object_go: Count = unsafe { method(object, 0x10) };
+    assert_eq!(unsafe { let_object_go(object) }, 0);
+    assert_eq!(unsafe { release(views) }, 0);
+    drop(title);
+    assert_eq!(kept, (1, 0));
+    assert_eq!(again, named);
+    assert_eq!(let_go, (0, 1));
+    assert_eq!(back, 0);
 }

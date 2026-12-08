@@ -80,6 +80,9 @@ use crate::pipeline::host_build::HostPipeline;
 use crate::pipeline::root::{self, ViewKind};
 use crate::resource::copies::PcTexture;
 
+/// Whether a staged view a check found to differ was said.
+static LIST_DIFFERED_SAID: AtomicBool = AtomicBool::new(false);
+
 /// Counts a dispatch flagged as counted in threads as groups at `0`.
 static THREAD_DIMENSIONS: Flag = Flag::new("RAVANA_THREAD_DIMENSIONS", Rule::OnUnlessZero);
 
@@ -514,6 +517,50 @@ impl CardHeaps<'_> {
         Some(words.into())
     }
 
+    /// The staged views `words` name for the table from title slot
+    /// `first_title` of `heap`, checked, `RAVANA_TABLE_LISTS_CHECK=1`: each
+    /// made again into a scratch slot of the list as a table made afresh
+    /// makes it and compared with the staged view of its record, its stride
+    /// word and what it shows; a difference counted and said, and the
+    /// staged view ended, so the lists after make it again, the list's own
+    /// words naming it still, as the ended view waits for the list.
+    fn check_list(
+        &mut self,
+        (pc, heap): (&PcHeap, &DescriptorHeap),
+        words: &[u32],
+        first_title: u32,
+    ) {
+        let Some(region) = pc.staged() else {
+            return;
+        };
+        for (number, &word) in (0_u32..).zip(words) {
+            let title_slot = first_title + number;
+            let Some(handle) = heap.handle(title_slot).filter(|_| region.holds(word)) else {
+                continue;
+            };
+            let key = unsafe { record::read(handle, VIEW_TAG) }
+                .map_or(0, |(i, g)| u64::from(g) << 32 | u64::from(i));
+            let Some((_, held)) = region.shown(key).filter(|(slot, _)| *slot == word) else {
+                continue;
+            };
+            let Some(again) = self.list.take_from(pc, 1, || heap.made_card_side()) else {
+                return;
+            };
+            let (_, shown) = make_slot_at(self.host, pc, heap, title_slot, again, true);
+            let strides = (pc.stride(word), pc.stride(again));
+            let differs = strides.0 != strides.1
+                || !super::kept_tables::same_held(held.as_ref(), shown.as_ref());
+            staged::checked(differs);
+            if differs {
+                if !LIST_DIFFERED_SAID.swap(true, Ordering::Relaxed) {
+                    tracing::warn!(target: "d3d12", title_slot, staged = super::kept_tables::told(held.as_ref()), made = super::kept_tables::told(shown.as_ref()), staged_stride = strides.0, made_stride = strides.1, "a staged view differs from its view made afresh: it is let go (RAVANA_TABLE_LISTS_CHECK)");
+                }
+                region.end_key(key);
+            }
+            self.list.keep_shown(shown);
+        }
+    }
+
     /// The shader buffer of the PC copy holding title `address` for a raw
     /// view, unordered where it `writes`, all of the copy from there asked
     /// to be brought up to date at submission: the address of the buffer's
@@ -799,6 +846,9 @@ impl Heaps for CardHeaps<'_> {
             (words, false, ready)
         } else {
             let words = self.list_words((pc, heap), table, (first_title, inside), null)?;
+            if staged::check_due() {
+                self.check_list((pc, heap), &words, first_title);
+            }
             self.list.listed.insert(key, Arc::clone(&words));
             (words, true, None)
         };
