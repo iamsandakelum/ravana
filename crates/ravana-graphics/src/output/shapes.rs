@@ -2,7 +2,9 @@
 //! width over its height and the stage its HUD is laid out on, as the
 //! runtime reads them once a second, and where each plane of a present
 //! goes over the picture, as the presents give it. Each is published with
-//! a store or two and read whole enough for a row of a panel.
+//! a store or two and read whole enough for a row of a panel. The stage
+//! the runtime planned at the start is kept too, for the draw that lays
+//! the stage onto its target.
 
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
@@ -15,6 +17,9 @@ static STAGE: AtomicU64 = AtomicU64::new(0);
 /// The scene plane's place and the interface plane's, each [`packed`]; 0
 /// before a present gave one.
 static PLANES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// The stage the runtime planned, width above height; 0 for none.
+static PLANNED: AtomicU64 = AtomicU64::new(0);
 
 /// A plane given and drawn over the whole picture.
 const WHOLE: u64 = 1;
@@ -53,6 +58,23 @@ pub fn set_view(view: f32, stage: (u32, u32)) {
         u64::from(stage.0) << 32 | u64::from(stage.1),
         Ordering::Relaxed,
     );
+}
+
+/// Keeps `stage`, the stage the runtime made the game lay its menus and
+/// HUD out on.
+pub fn plan_stage(stage: (u32, u32)) {
+    PLANNED.store(
+        u64::from(stage.0) << 32 | u64::from(stage.1),
+        Ordering::Relaxed,
+    );
+}
+
+/// The stage the runtime planned; none before it planned one, as at the
+/// game's own size.
+pub(crate) fn planned_stage() -> Option<(u32, u32)> {
+    let stage = PLANNED.load(Ordering::Relaxed);
+    let side = |at: u32| u32::try_from(stage >> at & 0xFFFF_FFFF).unwrap_or(0);
+    (stage != 0).then(|| (side(32), side(0)))
 }
 
 /// Publishes where the scene plane, `scene`, and the interface plane,

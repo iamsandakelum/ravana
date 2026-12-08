@@ -10,15 +10,27 @@
 //! stage is drawn onto its target. At most one line a second is told, and
 //! at most [`MOST_TOLD`] in all; a draw that changes nothing costs its
 //! reads, a hash and one atomic step, and after the last line none.
+//!
+//! Where the stage the runtime planned has another shape than the
+//! composite's target, as the console's 3840 by 2160 stage has in a wider
+//! output with `RAVANA_HUD_SHAPE` at 0, that one draw's viewport and
+//! scissor become the largest place of the stage's shape centred in the
+//! target, so the stage is drawn whole and never stretched, and the list's
+//! own are set again after it.
 
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
+use windows::Win32::Foundation::RECT;
+use windows::Win32::Graphics::Direct3D12::D3D12_VIEWPORT;
+
 use crate::list::host::HostList;
 use crate::list::record::Recorded;
 use crate::list::state::{DrawState, Root};
+use crate::output::fit::{Place, within};
+use crate::output::shapes;
 
 /// The floats read from each constant buffer.
 const FLOATS: usize = 8;
@@ -61,6 +73,13 @@ static LAST: AtomicU64 = AtomicU64::new(0);
 
 /// Whether the last line was told.
 static DONE: AtomicBool = AtomicBool::new(false);
+
+/// Whether a stage drawn centred in its target was told.
+static FITTED_SAID: AtomicBool = AtomicBool::new(false);
+
+/// How far a viewport's edge may be from the target's and still cover it,
+/// in pixels.
+const EDGE: f32 = 0.5;
 
 /// Tells the draw about to be recorded into `pc` with `state` and the
 /// list's `recorded` viewports and scissors, when its pipeline is the
@@ -130,6 +149,94 @@ pub(crate) fn tell(pc: &HostList, state: &DrawState, recorded: &Recorded, compos
     );
 }
 
+/// Before the interface composite's draw into `pc`, `composite`, with the
+/// list's `recorded` viewports and scissors: where the stage the runtime
+/// planned has another shape than the draw's one target and the viewport
+/// covers that target whole, the viewport and scissor set to the place of
+/// [`stage_place`]; whether they were, for [`after`]. The first time is
+/// told.
+pub(crate) fn fit_stage(pc: &HostList, recorded: &Recorded, composite: bool) -> bool {
+    if !composite {
+        return false;
+    }
+    let Some(stage) = shapes::planned_stage() else {
+        return false;
+    };
+    let Some(target) = pc.targets.sole_colour().and_then(|copy| {
+        let description = unsafe { copy.texture().GetDesc() };
+        Some((u32::try_from(description.Width).ok()?, description.Height))
+    }) else {
+        return false;
+    };
+    let Some(place) = stage_place(stage, target, recorded.viewports.first().copied()) else {
+        return false;
+    };
+    let side = |value: u32| f32::from(u16::try_from(value).unwrap_or(u16::MAX));
+    let edge = |value: u32| i32::try_from(value).unwrap_or(i32::MAX);
+    let viewport = D3D12_VIEWPORT {
+        TopLeftX: side(place.left),
+        TopLeftY: side(place.top),
+        Width: side(place.width),
+        Height: side(place.height),
+        MinDepth: 0.0,
+        MaxDepth: 1.0,
+    };
+    let scissor = RECT {
+        left: edge(place.left),
+        top: edge(place.top),
+        right: edge(place.left + place.width),
+        bottom: edge(place.top + place.height),
+    };
+    unsafe { pc.state_list().RSSetViewports(&[viewport]) };
+    unsafe { pc.state_list().RSSetScissorRects(&[scissor]) };
+    if !FITTED_SAID.swap(true, Ordering::Relaxed) {
+        tracing::info!(
+            target: "d3d12",
+            stage = ?stage,
+            target_size = ?target,
+            left = place.left,
+            top = place.top,
+            width = place.width,
+            height = place.height,
+            "the game's interface stage has another shape than its target: it is drawn centred at its own, never stretched"
+        );
+    }
+    true
+}
+
+/// After the draw [`fit_stage`] fitted, `fitted`: the list's own
+/// viewports and scissors, `recorded`, set on `pc` again.
+pub(crate) fn after(pc: &HostList, recorded: &Recorded, fitted: bool) {
+    if fitted {
+        crate::list::record::replay(pc, recorded);
+    }
+}
+
+/// Where a stage of `stage` goes in a target of `target` when the
+/// viewport set, `viewport`, covers that target whole: the largest place
+/// of the stage's shape, centred; none where the two shapes are one to
+/// within a hundredth or the viewport is another, which is left alone.
+pub(crate) fn stage_place(
+    stage: (u32, u32),
+    target: (u32, u32),
+    viewport: Option<D3D12_VIEWPORT>,
+) -> Option<Place> {
+    let side = |value: u32| f32::from(u16::try_from(value).unwrap_or(u16::MAX));
+    let viewport = viewport?;
+    let covers = viewport.TopLeftX.abs() <= EDGE
+        && viewport.TopLeftY.abs() <= EDGE
+        && (viewport.Width - side(target.0)).abs() <= EDGE
+        && (viewport.Height - side(target.1)).abs() <= EDGE;
+    let whole = Place {
+        left: 0,
+        top: 0,
+        width: target.0,
+        height: target.1,
+    };
+    let place = within(stage, whole);
+    (covers && place != whole).then_some(place)
+}
+
 /// The [`FLOATS`] words at title address `at`; none where they cannot be
 /// read.
 fn floats(at: u64) -> Option<[u32; FLOATS]> {
@@ -173,7 +280,10 @@ fn vertices(view: [u32; 4]) -> Option<Vec<[u32; 2]>> {
 
 #[cfg(test)]
 mod tests {
-    use super::{floats, vertices};
+    use windows::Win32::Graphics::Direct3D12::D3D12_VIEWPORT;
+
+    use super::{floats, stage_place, vertices};
+    use crate::output::fit::Place;
 
     /// The view words of a vertex buffer at `address` of `size` bytes with
     /// `stride`.
@@ -224,5 +334,68 @@ mod tests {
             (2.0_f32 / 3840.0).to_bits()
         );
         assert_eq!(floats(0x10), None);
+    }
+
+    /// A viewport over the whole of a target `target` wide and high.
+    fn over(target: (u16, u16)) -> D3D12_VIEWPORT {
+        D3D12_VIEWPORT {
+            TopLeftX: 0.0,
+            TopLeftY: 0.0,
+            Width: f32::from(target.0),
+            Height: f32::from(target.1),
+            MinDepth: 0.0,
+            MaxDepth: 1.0,
+        }
+    }
+
+    /// The console's 3840 by 2160 stage goes into a 21:9 target as the
+    /// largest 16:9 place centred across it, into a 16:10 one centred down
+    /// it and into a 32:9 one in its middle half; a stage of the target's
+    /// shape, one only rounded apart from it, and a viewport over part of
+    /// the target are left alone.
+    #[test]
+    fn stages_of_another_shape_go_centred() {
+        let console = (3840, 2160);
+        assert_eq!(
+            stage_place(console, (3440, 1440), Some(over((3440, 1440)))),
+            Some(Place {
+                left: 440,
+                top: 0,
+                width: 2560,
+                height: 1440
+            })
+        );
+        assert_eq!(
+            stage_place(console, (2560, 1600), Some(over((2560, 1600)))),
+            Some(Place {
+                left: 0,
+                top: 80,
+                width: 2560,
+                height: 1440
+            })
+        );
+        assert_eq!(
+            stage_place(console, (5120, 1440), Some(over((5120, 1440)))),
+            Some(Place {
+                left: 1280,
+                top: 0,
+                width: 2560,
+                height: 1440
+            })
+        );
+        assert_eq!(
+            stage_place((5160, 2160), (3440, 1440), Some(over((3440, 1440)))),
+            None
+        );
+        assert_eq!(
+            stage_place((3864, 2160), (1600, 896), Some(over((1600, 896)))),
+            None
+        );
+        let part = D3D12_VIEWPORT {
+            Width: 1720.0,
+            ..over((3440, 1440))
+        };
+        assert_eq!(stage_place(console, (3440, 1440), Some(part)), None);
+        assert_eq!(stage_place(console, (3440, 1440), None), None);
     }
 }

@@ -15,7 +15,7 @@ use windows::Win32::Graphics::Direct3D12::{
     D3D12_RESOURCE_STATE_GENERIC_READ, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
     D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATES, D3D12_TEXTURE_COPY_LOCATION,
     D3D12_TEXTURE_COPY_LOCATION_0, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-    D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+    D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, D3D12_TEXTURE_LAYOUT_ROW_MAJOR, D3D12_VIEWPORT,
     ID3D12CommandAllocator, ID3D12DescriptorHeap, ID3D12GraphicsCommandList, ID3D12Resource,
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
@@ -720,6 +720,78 @@ fn draws_each_plane_from_its_part_into_its_place() {
                     if laid[3] == 255 { laid } else { below }
                 } else {
                     below
+                };
+                assert_eq!(pixel, wanted, "at {column}, {row}");
+            }
+        }
+    }
+}
+
+/// On WARP and the card, a stage of another shape than its target is
+/// drawn at the place the interface composite's fit gives it, pixel for
+/// pixel: a 16:9 stage of 32 by 18 over the whole of a 42 by 18 target
+/// lands in the 32 columns from the fifth, whole and unstretched, the
+/// target black around it.
+#[test]
+fn draws_a_stage_of_another_shape_centred() {
+    let _turn = CARD.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut adapters = vec![warp()];
+    if let Some(card) = crate::adapter::chosen() {
+        adapters.push(card.adapter);
+    }
+    let (stage, screen) = ((32, 18), (42, 18));
+    let whole = D3D12_VIEWPORT {
+        TopLeftX: 0.0,
+        TopLeftY: 0.0,
+        Width: 42.0,
+        Height: 18.0,
+        MinDepth: 0.0,
+        MaxDepth: 1.0,
+    };
+    let place = crate::draw::canvas::stage_place(stage, screen, Some(whole)).unwrap();
+    assert_eq!(
+        place,
+        Place {
+            left: 5,
+            top: 0,
+            width: 32,
+            height: 18
+        }
+    );
+    for adapter in adapters {
+        let host = Host::on(Some(&adapter)).unwrap();
+        let mut composer = Composer::new(host.device(), 28).unwrap();
+        let fitted = plan(&Given {
+            picture: stage,
+            format: 28,
+            base_view: Some(28),
+            overlay: Overlay::Absent,
+            composer: plan::Composer::Ready,
+            chain: Some((screen.0, screen.1, 28)),
+            client: Some(screen),
+        })
+        .unwrap();
+        assert_eq!(fitted.place, place);
+        let shown = Shown {
+            resource: filled(&host, stage, scenery),
+            state: D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+            size: stage,
+        };
+        let (target, heap) = render_target(&host, screen);
+        let into = Target {
+            resource: &target,
+            view: unsafe { heap.GetCPUDescriptorHandleForHeapStart() },
+        };
+        let (_allocator, list) = open_list(&host);
+        draw::record_scaled(&list, &fitted, (&shown, 28), into, (&mut composer, 0));
+        draw::finish(&list, into);
+        run(&host, &list);
+        for (row, line) in (0_u32..).zip(&pixels(&host, &target)) {
+            for (column, &pixel) in (0_u32..).zip(line) {
+                let wanted = if (5..37).contains(&column) {
+                    scenery(column - 5, row)
+                } else {
+                    BLACK_READ
                 };
                 assert_eq!(pixel, wanted, "at {column}, {row}");
             }

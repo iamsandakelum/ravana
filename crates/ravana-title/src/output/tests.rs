@@ -4,9 +4,10 @@
 use std::path::PathBuf;
 
 use super::{
-    CAVE, CAVE_BYTES, CLASS_BODY, CLASS_GETTER, INT3, LISTED, MODE_SLOT, Patch, Request,
-    SCENE_SCALE, SCREEN_HEIGHT, SCREEN_WIDTH, SETTINGS_COPY, SIXTEEN_NINE, SIXTEEN_NINE_TEST,
-    Scene, Stock, UI_POOL, buffers, pair, patches, pool, scene_scale, shape, stage, takes, tiled,
+    CAVE, CAVE_BYTES, CLASS_BODY, CLASS_GETTER, CONSOLE_STAGE, INT3, LISTED, MODE_SLOT, Patch,
+    Request, SCENE_SCALE, SCREEN_HEIGHT, SCREEN_WIDTH, SETTINGS_COPY, SIXTEEN_NINE,
+    SIXTEEN_NINE_TEST, Scene, Stock, UI_POOL, buffers, pair, patches, pool, pool_with, scene_scale,
+    shape, stage, takes, tiled,
 };
 use crate::identity::KNOWN_BUILDS;
 
@@ -18,6 +19,7 @@ const fn request(size: (u32, u32)) -> Request {
         buffers: 2,
         scene: Scene::Whole,
         view_shape: true,
+        hud_shape: true,
     }
 }
 
@@ -375,4 +377,59 @@ fn the_readout_reads_where_the_changes_go() {
     assert_eq!(known.screen + 4, usize::try_from(SCREEN_HEIGHT).unwrap());
     assert_eq!(known.class, usize::try_from(CLASS_GETTER).unwrap());
     assert!(shape("00").is_none());
+}
+
+/// The console's stage keeps the HUD at 16:9 while the view widens: asked
+/// for it at 3440x1440, the settings keep the 3840 by 2160 stage, the UI
+/// pool holds that stage's surfaces beside the output's targets, the class
+/// getter gives the output's width over its height from its own padding,
+/// the class body is left as the game has it, and the 16:9 test still
+/// takes the wide class; at 16:9 the two stages are one.
+#[test]
+fn the_console_stage_keeps_the_hud_at_16_9() {
+    let console = Request {
+        hud_shape: false,
+        ..request((3440, 1440))
+    };
+    assert_eq!(console.stage(), CONSOLE_STAGE);
+    assert_eq!(request((3440, 1440)).stage(), (5160, 2160));
+    let all = patches(&console).unwrap();
+    let places: Vec<&str> = all.iter().map(|patch| patch.what).collect();
+    assert_eq!(
+        places,
+        [
+            "settings",
+            "settings copy",
+            "UI pool",
+            "scene scale",
+            "display modes",
+            "view class getter",
+            "16:9 test"
+        ]
+    );
+    assert_eq!(&at(&all, CAVE).bytes[17..25], &pair(CONSOLE_STAGE));
+    assert_eq!(pool_with(CONSOLE_STAGE, (3440, 1440), 2), Some(0x06A0_0000));
+    assert_eq!(at(&all, UI_POOL).bytes, [0xB9, 0x00, 0x00, 0xA0, 0x06]);
+    let getter = &at(&all, CLASS_GETTER).bytes;
+    assert_eq!(getter.len(), 16);
+    assert_eq!(
+        getter[..12],
+        [
+            0xC5, 0xFA, 0x10, 0x05, 0x04, 0x00, 0x00, 0x00, 0xC3, 0xCC, 0xCC, 0xCC
+        ]
+    );
+    assert_eq!(lands(CLASS_GETTER, getter, 4), CLASS_GETTER + 12);
+    assert_eq!(getter[12..], (3440.0_f32 / 1440.0).to_le_bytes());
+    assert!(all.iter().all(|patch| patch.rva != CLASS_BODY));
+    let same = |size| {
+        let hud = patches(&request(size)).unwrap();
+        let kept = patches(&Request {
+            hud_shape: false,
+            ..request(size)
+        })
+        .unwrap();
+        hud == kept
+    };
+    assert!(same((2560, 1440)));
+    assert!(same((3200, 1800)));
 }
