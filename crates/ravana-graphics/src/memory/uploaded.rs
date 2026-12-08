@@ -1046,6 +1046,18 @@ fn holding(at: usize, length: usize) -> Option<Arc<Object>> {
         .cloned()
 }
 
+/// Whether an object of the class shares a byte with `[start, end)`: the
+/// last one starting before `end`, as objects never share a byte.
+pub fn meets_object(start: usize, end: usize) -> bool {
+    if start >= end || !ANY.load(Ordering::Acquire) {
+        return false;
+    }
+    objects()
+        .range(..end)
+        .next_back()
+        .is_some_and(|(_, object)| object.in_class() && start < object.start + object.length)
+}
+
 /// The copy of the object of the class holding title memory `[at, at +
 /// length)`, when it was made and objects' copies answer for their memory.
 pub fn copy_holding(at: u64, length: u64) -> Option<Arc<Copy>> {
