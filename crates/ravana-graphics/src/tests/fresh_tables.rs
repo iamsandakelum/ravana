@@ -19,7 +19,6 @@ use crate::draw::binder::{DESCRIPTOR_BYTES, Fresh, Heaps};
 use crate::draw::heap_pass::{forget_heap, slot_made, state_of};
 use crate::draw::plan::{Entry, SlotPlan};
 use crate::draw::run::CardHeaps;
-use crate::host::Host;
 use crate::list::host::{HostList, Step};
 use crate::object::{Object, S_OK};
 use crate::resource::formats::ResourceDescription;
@@ -66,25 +65,18 @@ fn placed(address: u64) -> TitleView {
     }
 }
 
-/// Title memory of 1024 bytes counting up modulo 251 that no copy of
-/// title memory holds at byte 16, as `list` on `host` finds it, with the
-/// buffers tried before it, kept alive so the allocator hands none out
-/// again: a copy another test left may still stand over memory the
-/// allocator gave back, and a view there would be read from it rather
-/// than filled.
-fn unheld_title(host: &Host, list: &mut HostList) -> (Vec<u8>, Vec<Vec<u8>>) {
-    let mut tried = Vec::new();
-    loop {
-        let title: Vec<u8> = (0..1024_u32)
-            .map(|index| u8::try_from(index % 251).unwrap_or(0))
-            .collect();
-        let start = title.as_ptr().expose_provenance() as u64 + 16;
-        if list.held_at(host, start).is_none() {
-            return (title, tried);
-        }
-        tried.push(title);
-        assert!(tried.len() < 64, "no title memory free of copies");
+/// The 1024 bytes of `backing`, 256 more than that, that start on 256
+/// bytes, counting up modulo 251: a constant view 16 bytes into them lies
+/// off 256 bytes, as the test means it to, whatever address the allocator
+/// gives, where one on 256 bytes would be read in place from the memory's
+/// copy rather than filled.
+fn title_on_256(backing: &mut [u8]) -> &mut [u8] {
+    let skew = (256 - backing.as_ptr().expose_provenance() % 256) % 256;
+    let title = &mut backing[skew..skew + 1024];
+    for (index, byte) in title.iter_mut().enumerate() {
+        *byte = u8::try_from(index % 251).unwrap_or(0);
     }
+    title
 }
 
 /// Whether `slot` of `heap` waits in its pick backlog.
@@ -120,8 +112,8 @@ fn makes_tables_afresh_on_the_card() {
         return;
     };
     let state = unsafe { Object::<DescriptorHeap>::state(views) };
-    let mut list = HostList::fresh(host).unwrap();
-    let (mut title, tried) = unheld_title(host, &mut list);
+    let mut backing = vec![0_u8; 1024 + 256];
+    let title = title_on_256(&mut backing);
     let start = title.as_mut_ptr().expose_provenance() as u64 + 16;
     let words = [
         u32::try_from(start & 0xFFFF_FFFF).unwrap(),
@@ -157,6 +149,7 @@ fn makes_tables_afresh_on_the_card() {
         stores: false,
     };
     let title_heaps = [views.expose_provenance(), 0];
+    let mut list = HostList::fresh(host).unwrap();
     let mut card = CardHeaps {
         host,
         list: &mut list,
@@ -195,7 +188,7 @@ fn makes_tables_afresh_on_the_card() {
     }
     drop(list);
     assert_eq!(unsafe { release(views) }, 0);
-    drop((title, tried));
+    drop(backing);
 }
 
 /// Two title slots showing textures wait in the pick backlog; a table
