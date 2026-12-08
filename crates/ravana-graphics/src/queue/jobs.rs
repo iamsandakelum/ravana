@@ -314,8 +314,9 @@ impl Work {
     /// 03's joined parts, at most `most` parts and `most_lists` lists: a
     /// memory wait this one's lists meet once they have run, or memory and
     /// flights meet already; a fence wait met already or by a signal taken
-    /// along; a signal; a submission this one may be prepared with.
-    /// Nothing for anything else.
+    /// along; a signal; a submission this one may be prepared with, their
+    /// ray-tracing structure work within the cap of its pacing,
+    /// `crate::list::pacing`. Nothing for anything else.
     fn takes(&self, next: &Self, (most, most_lists): (usize, usize)) -> bool {
         let (run, parts, signals): (&Run, usize, &[(FenceHold, u64)]) = match self {
             Self::Run(run) => (run, 0, &[]),
@@ -340,6 +341,7 @@ impl Work {
                 parts + 1 < most
                     && run.order.len() + more.order.len() <= most_lists
                     && run.joins(more)
+                    && crate::list::pacing::joins(run.structure_work(), more.structure_work())
             }
             Self::Joined { .. } | Self::Map(_) | Self::Present(_) | Self::Lists { .. } => false,
         }

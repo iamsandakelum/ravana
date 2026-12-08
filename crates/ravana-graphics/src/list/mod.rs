@@ -15,6 +15,7 @@ pub mod handoff;
 pub mod host;
 pub mod methods;
 pub mod object;
+pub mod pacing;
 pub mod pending;
 pub mod placed;
 pub mod query;
