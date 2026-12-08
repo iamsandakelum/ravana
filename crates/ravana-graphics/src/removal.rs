@@ -306,9 +306,10 @@ pub fn report(device: &ID3D12Device) -> Vec<String> {
 /// the operations it reached; the page it faulted on, with the objects
 /// there, those let go there just before and the copies of title memory
 /// nearest it, or that the records hold no fault; the last indirect
-/// execution the card clamped; and the structure work recorded last, the
-/// manifest of the chunk the records named first. A line saying the
-/// records were off when they are.
+/// execution the card clamped; and with host structures, the instances
+/// found naming one before it was built and the structure work recorded
+/// last, the manifest of the chunk the records named first. A line saying
+/// the records were off when they are.
 pub fn records(device: &ID3D12Device) -> Vec<String> {
     let mut lines = Vec::new();
     if !KEPT.on() {
@@ -342,7 +343,7 @@ pub fn records(device: &ID3D12Device) -> Vec<String> {
         Err(error) => lines.push(format!("no record of a page fault: {error}")),
     }
     lines.extend(crate::draw::trail::last_clamped());
-    lines.extend(crate::structures::chunks::report(std::time::Instant::now()));
+    lines.extend(crate::structures::told_at_loss(std::time::Instant::now()));
     lines
 }
 

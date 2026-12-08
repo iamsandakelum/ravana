@@ -2,9 +2,10 @@
 //! host builds from, structures ended by others over their bytes, and, on
 //! the card, levels built, updated, copied and refused, built from the
 //! console's packed indices and quantised positions, ended as the title
-//! gives their memory back, compacted, and the reasons an instance names
-//! none; each card test ends with the debug layer, when it is on, having
-//! said nothing.
+//! gives their memory back, compacted, the reasons an instance names
+//! none, and instances named before the card built their bottom level;
+//! each card test ends with the debug layer, when it is on, having said
+//! nothing.
 
 use std::collections::BTreeMap;
 use std::sync::PoisonError;
@@ -859,5 +860,82 @@ fn structures_are_compacted_on_ravanas_own() {
     let sizes = sizes_on_the_card(host, list, &[bottom]);
     assert!(sizes[0] > 0 && sizes[0] <= size, "{sizes:?} {size}");
     super::OWN_TESTED.set(false);
+    assert_eq!(crate::removal::layer_messages(host.device()), None);
+}
+
+/// Closes `list` and runs it on `host`'s queue, waited for, then lets it
+/// go; the card still stands.
+fn ran(host: &crate::host::Host, mut list: HostList) {
+    assert!(list.close().is_ok());
+    assert!(host.run_now(&[list.command_list()]).is_ok());
+    assert_eq!(host.removed(), None);
+    list.recycle();
+}
+
+/// The card address and the stamp of the structure standing at title
+/// address `at`.
+fn stamp_of(at: u64) -> (u64, u32) {
+    let book = BOOK.lock().unwrap_or_else(PoisonError::into_inner);
+    let structure = book.get(&at).unwrap();
+    (structure.range.gpu(), structure.stamp)
+}
+
+/// On the card: a top level whose list runs before the list building the
+/// bottom level its instance names finds another stamp in that bottom
+/// level's slot, so the instance names none and is counted as named
+/// before built; a top level recorded and run once the build has run
+/// names it, as do top levels built after the bottom level is updated in
+/// place and built again in its range, work that keeps its range and its
+/// stamp, and nothing more is counted.
+#[test]
+fn instances_named_before_built_name_none_on_the_card() {
+    let _turn = crate::tests::host::CARD
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    if crate::rays::dxr_1_1().is_none() {
+        return;
+    }
+    let vertices = [0.0_f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+    let indices = [0_u16, 1, 2, 0];
+    let triangles = triangle(&vertices, &indices);
+    let (bottom, top) = (0x7E50_0000_0000_u64, 0x7E50_0010_0000);
+    let mut builds = HostList::fresh(host).unwrap();
+    let built = job(bottom, ALLOW_UPDATE, 0, Inputs::Bottom(vec![triangles]));
+    record_jobs(host, &mut builds, &[built], false);
+    let instances = [instance(bottom)];
+    brought_up(
+        host,
+        instances.as_ptr().expose_provenance(),
+        size_of_val(&instances),
+    );
+    let early = super::instances::unbuilt();
+    let mut tops = HostList::fresh(host).unwrap();
+    record_jobs(host, &mut tops, &[job(top, 0, 0, laid(&instances))], false);
+    ran(host, tops);
+    assert_eq!(super::instances::unbuilt().wrapping_sub(early), 1);
+    ran(host, builds);
+    let mut again = HostList::fresh(host).unwrap();
+    record_jobs(host, &mut again, &[job(top, 0, 0, laid(&instances))], false);
+    ran(host, again);
+    assert_eq!(super::instances::unbuilt().wrapping_sub(early), 1);
+    let standing = stamp_of(bottom);
+    let update = job(
+        bottom,
+        ALLOW_UPDATE | UPDATE,
+        bottom,
+        Inputs::Bottom(vec![triangles]),
+    );
+    let rebuilt = job(bottom, ALLOW_UPDATE, 0, Inputs::Bottom(vec![triangles]));
+    let mut kept = HostList::fresh(host).unwrap();
+    for work in [update, rebuilt] {
+        record_jobs(host, &mut kept, &[work], false);
+        assert_eq!(stamp_of(bottom), standing);
+        record_jobs(host, &mut kept, &[job(top, 0, 0, laid(&instances))], false);
+    }
+    ran(host, kept);
+    assert_eq!(super::instances::unbuilt().wrapping_sub(early), 1);
     assert_eq!(crate::removal::layer_messages(host.device()), None);
 }

@@ -9,16 +9,23 @@
 // each, the title address of a bottom level standing in the book and the
 // card address of its host structure, in the order of the first; found,
 // the instance takes the second, and its array entry the pool offset of
-// the bottom level's copy at the entry's place in t2; not found, or 0, the
+// the bottom level's copy at the entry's place in t2, unless the entry's
+// slot and stamp at t3, 8 bytes an entry, say the card has not built that
+// structure yet: the slot of u3 holds another stamp. Not found, or 0, the
 // instance names no structure and its mask is 0, its entry takes NONE,
 // and the tally at u2 counts it: dword 0 every such instance, dword 1 the
 // groups that had one, and from byte 16 the address one of each group
-// named, 8 bytes a place, in turn over PLACES places. Of the flags only
-// the host's four stay. The instance goes to u0, 64 bytes each; when
-// ARRAYED, the array at u1 takes the count in dword 0, then 13 dwords an
-// instance: the offset and the transform's twelve floats.
+// named, 8 bytes a place, in turn over PLACES places. Found but not built
+// yet, it names no structure either, its mask 0, counted in dword 2. Of
+// the flags only the host's four stay. The instance goes to u0, 64 bytes
+// each; when ARRAYED, the array at u1 takes the count in dword 0, then 13
+// dwords an instance: the offset and the transform's twelve floats.
+//
+// The language evaluates both sides of && and ||, so every read that may
+// lie outside its buffer sits in a branch of its own, its place clamped:
+// the views here are bare addresses the card does not bound.
 
-#define SIGNATURE "RootConstants(num32BitConstants = 4, b0), SRV(t0), SRV(t1), SRV(t2), UAV(u0), UAV(u1), UAV(u2)"
+#define SIGNATURE "RootConstants(num32BitConstants = 4, b0), SRV(t0), SRV(t1), SRV(t2), SRV(t3), UAV(u0), UAV(u1), UAV(u2), UAV(u3)"
 
 cbuffer Asked : register(b0)
 {
@@ -31,14 +38,18 @@ cbuffer Asked : register(b0)
 ByteAddressBuffer written : register(t0);
 ByteAddressBuffer standing : register(t1);
 ByteAddressBuffer copies : register(t2);
+ByteAddressBuffer expected : register(t3);
 RWByteAddressBuffer made : register(u0);
 RWByteAddressBuffer instance_array : register(u1);
 RWByteAddressBuffer tally : register(u2);
+RWByteAddressBuffer stamps : register(u3);
 
 static const uint NONE = 0xFFFFFFFFu;
 static const uint PLACES = 256u;
+static const uint SLOTS = 262144u;
 
 groupshared uint missed;
+groupshared uint unbuilt;
 groupshared uint2 missed_name;
 
 bool earlier(uint2 left, uint2 right)
@@ -63,11 +74,23 @@ uint entry_of(uint2 name)
         }
     }
     uint found = ENTRIES;
-    if (low < ENTRIES && all(standing.Load2(16u * low) == name))
+    uint2 there = standing.Load2(16u * min(low, max(ENTRIES, 1u) - 1u));
+    if (low < ENTRIES && all(there == name))
     {
         found = low;
     }
     return found;
+}
+
+bool built(uint entry)
+{
+    uint2 slot = expected.Load2(8u * min(entry, max(ENTRIES, 1u) - 1u));
+    bool same = true;
+    [branch] if (slot.x < SLOTS)
+    {
+        same = stamps.Load(4u * min(slot.x, SLOTS - 1u)) == slot.y;
+    }
+    return same;
 }
 
 [RootSignature(SIGNATURE)]
@@ -77,6 +100,7 @@ void make_instances(uint3 id : SV_DispatchThreadID, uint3 lane : SV_GroupThreadI
     if (lane.x == 0u)
     {
         missed = 0u;
+        unbuilt = 0u;
     }
     if (id.x == 0u && ARRAYED != 0u)
     {
@@ -98,7 +122,12 @@ void make_instances(uint3 id : SV_DispatchThreadID, uint3 lane : SV_GroupThreadI
         }
         uint copy = NONE;
         rest.y &= 0x0FFFFFFFu;
-        if (entry < ENTRIES)
+        bool early = false;
+        [branch] if (entry < ENTRIES)
+        {
+            early = !built(entry);
+        }
+        if (entry < ENTRIES && !early)
         {
             rest.zw = standing.Load2(16u * entry + 8u);
             copy = copies.Load(4u * entry);
@@ -108,10 +137,17 @@ void make_instances(uint3 id : SV_DispatchThreadID, uint3 lane : SV_GroupThreadI
             rest.x &= 0x00FFFFFFu;
             rest.zw = uint2(0u, 0u);
             uint others;
-            InterlockedAdd(missed, 1u, others);
-            if (others == 0u)
+            if (early)
             {
-                missed_name = name;
+                InterlockedAdd(unbuilt, 1u, others);
+            }
+            else
+            {
+                InterlockedAdd(missed, 1u, others);
+                if (others == 0u)
+                {
+                    missed_name = name;
+                }
             }
         }
         uint into = 64u * id.x;
@@ -136,5 +172,10 @@ void make_instances(uint3 id : SV_DispatchThreadID, uint3 lane : SV_GroupThreadI
         uint turn;
         tally.InterlockedAdd(4u, 1u, turn);
         tally.Store2(16u + 8u * (turn % PLACES), missed_name);
+    }
+    if (lane.x == 0u && unbuilt != 0u)
+    {
+        uint before;
+        tally.InterlockedAdd(8u, unbuilt, before);
     }
 }

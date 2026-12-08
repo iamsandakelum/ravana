@@ -64,6 +64,7 @@ mod positions;
 mod posted;
 mod reserved;
 mod slabs;
+mod stamps;
 mod top;
 
 #[cfg(test)]
@@ -339,6 +340,9 @@ struct Structure {
     /// Where the card writes its compacted size, for a structure built to
     /// be compacted and not compacted yet.
     compacted: Option<Arc<posted::Slot>>,
+    /// The stamp its range's slot holds once the card has built it
+    /// (`stamps`).
+    stamp: u32,
 }
 
 /// The host structures by the title address they were built at.
@@ -540,6 +544,22 @@ pub fn copy(list: usize, to: u64, from: u64, mode: u32) {
     at_place(list, move |host, current| {
         record_copy(host, current, (to, from), mode == COMPACT);
     });
+}
+
+/// What the report of a loss found at `now` tells of host structures, with
+/// them on: the instances the card found naming a bottom level it had not
+/// built yet in its order, then the chunks of structure work recorded last
+/// (`chunks`).
+pub(crate) fn told_at_loss(now: std::time::Instant) -> Vec<String> {
+    if !on() {
+        return Vec::new();
+    }
+    let mut lines = vec![format!(
+        "instances the card found naming a structure it had not built yet in its order, since the start: {}",
+        instances::unbuilt()
+    )];
+    lines.extend(chunks::report(now));
+    lines
 }
 
 /// The host structure built at title address `address`: its card address
@@ -769,6 +789,12 @@ fn record_level(host: &Host, list: &mut HostList, jobs: &[&Job], rehydrate: bool
         &placed,
         (&scratch, written.as_ref(), table.as_ref()),
     );
+    let stamped: Vec<(u32, u32)> = placed
+        .iter()
+        .filter(|one| one.stamp.1)
+        .map(|one| (one.range.slot(), one.stamp.0))
+        .collect();
+    stamps::record(host, list, &stamped);
     copied(host, &newest, &placed);
     drop(ready);
     list.hold_until_reset(scratch, slabs::scratch_back);
@@ -1114,6 +1140,11 @@ struct Placed {
     /// Whether Ravana built it to be compacted and compacts it on its own
     /// once that size is written.
     own: bool,
+    /// The stamp its range's slot holds once the card has built it, and
+    /// whether the range is new at its title address, so the stamps pass
+    /// writes the stamp once the card has built it; one written in the
+    /// range standing there keeps that structure's stamp ([`stamp_for`]).
+    stamp: (u32, bool),
 }
 
 impl Placed {
@@ -1147,6 +1178,7 @@ impl Placed {
             copy: self.copy.clone(),
             copies: Arc::clone(&self.copies),
             compacted: self.compacted.clone(),
+            stamp: self.stamp.0,
         }
     }
 }
@@ -1212,6 +1244,7 @@ fn placed(
     let compacted = (built & ALLOW_COMPACTION != 0)
         .then(|| posted::take(host))
         .flatten();
+    let stamp = stamp_for(job.destination, &range);
     Some(Placed {
         destination: job.destination,
         top,
@@ -1232,7 +1265,24 @@ fn placed(
         copies: Arc::clone(&made.copies),
         compacted,
         own,
+        stamp,
     })
+}
+
+/// The stamp of a structure written into `range` at title address `at`,
+/// and whether it is new: the stamp of the structure standing there when
+/// the work lies in that very range, which holds a structure the card can
+/// read before the work and after it, else the next, which the stamps
+/// pass writes once the card has done the work (`stamps`).
+fn stamp_for(at: u64, range: &Arc<Range>) -> (u32, bool) {
+    BOOK.lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(&at)
+        .filter(|structure| Arc::ptr_eq(&structure.range, range))
+        .map_or_else(
+            || (stamps::next(), true),
+            |structure| (structure.stamp, false),
+        )
 }
 
 /// The piece of the pool on `host` that `job`, made ready as `made`,
@@ -1811,6 +1861,7 @@ fn compact_own(host: &Host, list: &mut HostList) {
         .collect();
     let kind = (chunks::Kind::Compactions, (1, 1));
     chunks::begin(list4, list.number(), kind, items);
+    let mut stamped = Vec::new();
     for (at, built, len) in ready {
         let Some(range) = slabs::take(host, len) else {
             continue;
@@ -1819,7 +1870,9 @@ fn compact_own(host: &Host, list: &mut HostList) {
         unsafe { list4.CopyRaytracingAccelerationStructure(range.gpu(), built.gpu(), mode) };
         list.keep_alive(Arc::clone(&built) as Kept);
         list.keep_alive(Arc::clone(&range) as Kept);
-        if swap_compacted(at, &built, range) {
+        let stamp = stamps::next();
+        stamped.push((range.slot(), stamp));
+        if swap_compacted(at, &built, (range, stamp)) {
             COUNTS[OWN_COMPACTED].fetch_add(1, Ordering::Relaxed);
             COUNTS[OWN_FROM].fetch_add(built.len(), Ordering::Relaxed);
             COUNTS[OWN_TO].fetch_add(len, Ordering::Relaxed);
@@ -1827,13 +1880,15 @@ fn compact_own(host: &Host, list: &mut HostList) {
     }
     chunks::end(list4);
     unsafe { list4.ResourceBarrier(&wait) };
+    stamps::record(host, list, &stamped);
 }
 
 /// Gives the bottom level at title address `at`, while it still lies in
 /// `built`, the range `compacted` its compacted copy lies in, compacted
-/// for good, and notes the change for the instances' table; whether it
-/// still lay there.
-fn swap_compacted(at: u64, built: &Arc<Range>, compacted: Arc<Range>) -> bool {
+/// for good, with the stamp that range's slot takes once the copy is
+/// made, and notes the change for the instances' table; whether it still
+/// lay there.
+fn swap_compacted(at: u64, built: &Arc<Range>, (compacted, stamp): (Arc<Range>, u32)) -> bool {
     let mut book = BOOK.lock().unwrap_or_else(PoisonError::into_inner);
     let Some(structure) = book
         .get_mut(&at)
@@ -1843,6 +1898,7 @@ fn swap_compacted(at: u64, built: &Arc<Range>, compacted: Arc<Range>) -> bool {
     };
     structure.range = compacted;
     structure.compacted = None;
+    structure.stamp = stamp;
     instances::changed();
     true
 }
@@ -1877,6 +1933,7 @@ fn record_copy(host: &Host, list: &mut HostList, (to, from): (u64, u64), compact
             copy: structure.copy.clone(),
             copies: Arc::clone(&structure.copies),
             compacted: structure.compacted.clone(),
+            stamp: structure.stamp,
         });
     let Some(source) = source else {
         refuse(to, Refusal::NoSource);
@@ -1920,6 +1977,10 @@ fn record_copy(host: &Host, list: &mut HostList, (to, from): (u64, u64), compact
     });
     chunks::end(list4);
     unsafe { list4.ResourceBarrier(&wait) };
+    let (stamp, fresh) = stamp_for(to, &range);
+    if fresh {
+        stamps::record(host, list, &[(range.slot(), stamp)]);
+    }
     COUNTS[COPIES].fetch_add(1, Ordering::Relaxed);
     if compacted.is_some() {
         COUNTS[COMPACTED].fetch_add(1, Ordering::Relaxed);
@@ -1941,6 +2002,7 @@ fn record_copy(host: &Host, list: &mut HostList, (to, from): (u64, u64), compact
             range,
             copy,
             compacted: kept,
+            stamp,
             ..source
         },
     );
@@ -2037,7 +2099,8 @@ fn speak_levels_and_given(counts: &[u64; 22]) {
 
 /// Tells, on the meter's longer lines, the builds, updates, rehydrates and
 /// copies recorded since the start, the instances naming no host
-/// structure the card counted, the top levels whose instances the
+/// structure the card counted and those it found naming one it had not
+/// built yet in its order, the top levels whose instances the
 /// processor read, the calls on no list of Ravana's, the geometries whose
 /// indices or positions were unpacked, the structures ended as the title
 /// gave their memory back, the compactions with the bytes they took the
@@ -2074,6 +2137,7 @@ fn speak(_frames: u64, long: bool) {
         rehydrates = counts[REHYDRATES],
         copies = counts[COPIES],
         instances_nameless = nameless,
+        named_before_built = instances::unbuilt(),
         tops_read_here = counts[READ_HERE],
         no_list = counts[NO_LIST],
         unpacked_indices = counts[UNPACKED_INDICES],
