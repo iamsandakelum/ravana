@@ -22,10 +22,11 @@
 //! `RAVANA_BUFFER_KEEP=1` keeps a slot's range while what it rests on
 //! stands. With `RAVANA_PASS_EVENTS=1` it looks only at the
 //! slots something named since its last pass: the title wrote them, or
-//! the memory table's answers moved over the memory their copies hold, a
+//! the memory table's answers moved over the memory their views read, a
 //! buffer object made or released among them; at all of them at the
-//! first pass and when the moves since are not all known; a sixteenth in
-//! turn only with `RAVANA_PASS_EVENTS_CHECK=1`, counting a change it finds
+//! first pass, and at a sixteenth in turn when the moves since are not all
+//! known, a move everywhere among them; a sixteenth in turn beside them
+//! only with `RAVANA_PASS_EVENTS_CHECK=1`, counting a change it finds
 //! that no event named. A
 //! placed texture view the title writes notes where its texture lies, and
 //! the views of other textures it makes stale, as the footprints' rule
@@ -41,7 +42,7 @@
 //! that fit 256 KiB, 512 a pass, and grow once there is room, and a cut's
 //! burst of due slots takes three times the pass's time and bytes.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
@@ -670,52 +671,34 @@ struct BufferSlots {
     looked: HashMap<u32, keep::Looked>,
     /// While ranges are kept, the ranges joined by copy.
     joined: Option<keep::Joined>,
-    /// The slots whose ranges lie in each copy, by its number: those to
-    /// look at again where the answers move over the copy's memory.
-    in_copies: HashMap<u64, InCopy>,
-    /// The slots whose views read memory no copy holds, with that memory.
-    bare: HashMap<u32, (u64, u64)>,
-}
-
-/// The slots whose ranges lie in one copy, with the title memory it
-/// holds.
-#[derive(Debug)]
-struct InCopy {
-    /// Its first title address.
-    start: u64,
-    /// The title address past its end.
-    end: u64,
-    /// The slots.
-    slots: HashSet<u32>,
+    /// The title memory each slot's view reads, `[start, end)`, where it
+    /// reads any.
+    memory_of: HashMap<u32, (u64, u64)>,
+    /// The slots by the title memory their views read, by its first
+    /// address and the slot, with the address past its end: those to look
+    /// at again where the answers move over that memory.
+    by_memory: BTreeMap<(u64, u32), u64>,
+    /// The most title memory a slot's view reads, so a move is looked up
+    /// that far back.
+    longest: u64,
 }
 
 impl BufferSlots {
     /// Notes that slot `slot` reads `range`, its view reading the title
-    /// memory `memory`, from the record and rest `looked` when it may be
-    /// kept: the joined ranges kept in step, and the slot kept under the
-    /// copy it reads, or with its memory where no copy holds it.
+    /// memory `memory`, `(start, bytes)`, from the record and rest `looked`
+    /// when it may be kept: the joined ranges kept in step, and the slot
+    /// kept by the memory its view reads.
     fn put(
         &mut self,
         (slot, memory): (u32, Option<(u64, u64)>),
         range: Option<Range>,
         looked: Option<keep::Looked>,
     ) {
-        let held = range
-            .as_ref()
-            .map(|(copy, ..)| (copy.serial(), copy.range()));
         let old = match range {
             Some(range) => self.ranges.insert(slot, range),
             None => self.ranges.remove(&slot),
         };
-        self.place(slot, old.as_ref().map(|(copy, ..)| copy.serial()), held);
-        match (held, memory) {
-            (None, Some(memory)) => {
-                self.bare.insert(slot, memory);
-            }
-            _ => {
-                self.bare.remove(&slot);
-            }
-        }
+        self.place(slot, memory);
         if let Some(joined) = self.joined.as_mut() {
             let new = self.ranges.get(&slot);
             if !keep::same_range(old.as_ref(), new) {
@@ -737,36 +720,29 @@ impl BufferSlots {
         }
     }
 
-    /// Moves slot `slot` from under the copy numbered `old` to under the
-    /// copy `new`, its number and its `(start, bytes)`, when they differ.
-    fn place(&mut self, slot: u32, old: Option<u64>, new: Option<(u64, (u64, u64))>) {
-        if old == new.map(|(serial, _)| serial) {
+    /// Keeps slot `slot` by the title memory its view reads, `(start,
+    /// bytes)`, none where it reads none, when it read other memory before.
+    fn place(&mut self, slot: u32, memory: Option<(u64, u64)>) {
+        let new = memory.map(|(start, bytes)| (start, start.saturating_add(bytes.max(1))));
+        let old = match new {
+            Some(span) => self.memory_of.insert(slot, span),
+            None => self.memory_of.remove(&slot),
+        };
+        if old == new {
             return;
         }
-        if let Some(serial) = old
-            && let Some(in_copy) = self.in_copies.get_mut(&serial)
-        {
-            in_copy.slots.remove(&slot);
-            if in_copy.slots.is_empty() {
-                self.in_copies.remove(&serial);
-            }
+        if let Some((start, _)) = old {
+            self.by_memory.remove(&(start, slot));
         }
-        if let Some((serial, (start, bytes))) = new {
-            self.in_copies
-                .entry(serial)
-                .or_insert_with(|| InCopy {
-                    start,
-                    end: start.saturating_add(bytes),
-                    slots: HashSet::new(),
-                })
-                .slots
-                .insert(slot);
+        if let Some((start, end)) = new {
+            self.by_memory.insert((start, slot), end);
+            self.longest = self.longest.max(end - start);
         }
     }
 
     /// The slots the answers' moves over `moved`, `(start, bytes)` each,
-    /// name: those under a copy whose memory meets one, and those whose
-    /// memory, held by no copy, meets one.
+    /// name: those whose views read memory one meets, looked up by the
+    /// memory's first address from as far back as the most a view reads.
     fn named_by(&self, moved: &[(u64, u64)]) -> Vec<u32> {
         let mut spans: Vec<(u64, u64)> = moved
             .iter()
@@ -780,22 +756,16 @@ impl BufferSlots {
                 _ => joined.push((start, end)),
             }
         }
-        let meets = |start: u64, end: u64| {
-            let after = joined.partition_point(|&(_, ends)| ends <= start);
-            joined.get(after).is_some_and(|&(starts, _)| starts < end)
-        };
-        let mut named: Vec<u32> = self
-            .in_copies
-            .values()
-            .filter(|in_copy| meets(in_copy.start, in_copy.end))
-            .flat_map(|in_copy| in_copy.slots.iter().copied())
-            .collect();
-        named.extend(
-            self.bare
-                .iter()
-                .filter(|&(_, &(start, bytes))| meets(start, start.saturating_add(bytes.max(1))))
-                .map(|(&slot, _)| slot),
-        );
+        let mut named = Vec::new();
+        for (start, end) in joined {
+            let from = (start.saturating_sub(self.longest), 0);
+            named.extend(
+                self.by_memory
+                    .range(from..(end, 0))
+                    .filter(|&(_, &ends)| ends > start)
+                    .map(|(&(_, slot), _)| slot),
+            );
+        }
         named
     }
 
@@ -1549,10 +1519,11 @@ fn seen_spread(
 /// `turn`, sorted, and of them those only the check of the events adds,
 /// sorted: by events, as `RAVANA_PASS_EVENTS` has it, the slots made since
 /// the last pass and those the memory table's moves since name, every
-/// buffer slot at a whole turn and when the moves since are not all
-/// known, with the check a sixteenth in turn beside them; else those made
-/// and those of its turn. The moves are taken before anything is looked
-/// at, so one during the pass names its slots at the next.
+/// buffer slot at a whole turn, and a sixteenth in turn when the moves
+/// since are not all known, a move everywhere among them, with the check a
+/// sixteenth in turn beside them; else those made and those of its turn.
+/// The moves are taken before anything is looked at, so one during the
+/// pass names its slots at the next.
 fn chosen_slots(state: &HeapState, turn: Turn) -> (Vec<u32>, Vec<u32>) {
     let mut look = state.changed_buffers.take_marked();
     if !by_events() {
@@ -1568,7 +1539,8 @@ fn chosen_slots(state: &HeapState, turn: Turn) -> (Vec<u32>, Vec<u32>) {
     let heard = state.moves_heard.load(Ordering::Acquire);
     let (moved, now) = crate::memory::table::moves_since(heard);
     state.moves_heard.store(now, Ordering::Release);
-    match moved.filter(|_| !turn.whole) {
+    match moved {
+        _ if turn.whole => look.extend(state.buffer_slots.marked_in(u64::MAX)),
         Some(moved) if moved.is_empty() => {}
         Some(moved) => {
             let named = state
@@ -1579,7 +1551,7 @@ fn chosen_slots(state: &HeapState, turn: Turn) -> (Vec<u32>, Vec<u32>) {
             phases::named(named.len());
             look.extend(named);
         }
-        None => look.extend(state.buffer_slots.marked_in(u64::MAX)),
+        None => look.extend(state.buffer_slots.marked_in(part_mask(false, turn.part))),
     }
     look.sort_unstable();
     look.dedup();

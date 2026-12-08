@@ -262,7 +262,8 @@ fn buffer_pass_jobs_spread_their_looks_and_ask_alike() {
 /// pass with nothing named since the last looks at no slot, though it asks
 /// every range it knows; once the answers move over the second buffer's
 /// memory the next looks at the 16 slots reading it and finds them again;
-/// once they move everywhere the next looks at all 64; and the check's
+/// once they move everywhere the next looks at a sixteenth in turn, 4 of
+/// them; and the check's
 /// sixteenth in turn finds a slot written with no event naming it, which
 /// it counts, the slot written over each pass with the three buffers in
 /// turn but the one it showed. Moves other tests make meanwhile may name
@@ -334,7 +335,10 @@ fn buffer_passes_look_where_events_name() {
     drop(title);
     assert!(quiet, "every pass with nothing named looked at slots");
     assert!(named, "no move over one buffer named just its 16 slots");
-    assert_eq!(everywhere, 64, "the move everywhere named every slot");
+    assert_eq!(
+        everywhere, 4,
+        "the move everywhere did not look at a sixteenth"
+    );
     assert!(
         swept,
         "the check never counted the slot written with no event"
