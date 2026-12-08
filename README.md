@@ -422,11 +422,11 @@ shows how far it is:
 ╰──────────────────────────────────────────────────────────────────────────────╯
 ```
 
-First every shader the game ships is translated on every core, about a minute
-on this laptop, and again only when a new Ravana translates them differently;
+Every shader the game ships is translated on every core, about two minutes on
+this laptop, and again only when a new Ravana translates them differently;
 the translations of the last three kept side by side, so going back to one of
 them translates nothing.
-Then the pipelines play asks for first are built, the ones the driver was
+Beside that the pipelines play asks for first are built, the ones the driver was
 slowest with first: every compute pipeline the game ships, the graphics
 pipelines play asks for on any PC, a new game's first minutes and the story
 beyond them, and those earlier play asked for, each pipeline once, in one

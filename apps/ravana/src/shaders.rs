@@ -998,7 +998,8 @@ pub(crate) fn all_kept(cache: &Path, gpu: Option<&ravana_d3d::Gpu>) -> bool {
 
 /// Translates with the runtime's translator, for this PC's card, every
 /// container of the archive at `archive` not kept under `cache` yet, on
-/// every core, counting them on `stage`. Once every one is kept, a mark
+/// every core, at idle priority when `behind` so that the work beside it
+/// goes first, counting them on `stage`. Once every one is kept, a mark
 /// among the kept translations says so with their count, and later calls
 /// only read it and show that count kept; another translator keeps its
 /// translations in a folder of its own, where its own mark goes. With no
@@ -1008,7 +1009,12 @@ pub(crate) fn all_kept(cache: &Path, gpu: Option<&ravana_d3d::Gpu>) -> bool {
 /// # Errors
 ///
 /// Returns an error when the archive cannot be read or the mark written.
-pub(crate) fn keep_all(archive: &Path, cache: &Path, stage: &progress::Stage) -> Result<()> {
+pub(crate) fn keep_all(
+    archive: &Path,
+    cache: &Path,
+    stage: &progress::Stage,
+    behind: bool,
+) -> Result<()> {
     let Ok(gpu) = ravana_d3d::Gpu::new() else {
         stage.short("no graphics card to translate for");
         return Ok(());
@@ -1037,6 +1043,11 @@ pub(crate) fn keep_all(archive: &Path, cache: &Path, stage: &progress::Stage) ->
                 std::thread::Builder::new()
                     .stack_size(WORKER_STACK)
                     .spawn_scoped(scope, || {
+                        if behind {
+                            let _ = ravana_sys::cpu::set_current_thread_priority(
+                                ravana_sys::cpu::Priority::Idle,
+                            );
+                        }
                         while let Some(record) = records.get(next.fetch_add(1, Ordering::Relaxed)) {
                             if let Ok(container) = record.unpack() {
                                 let _ = translator.translate(&container);

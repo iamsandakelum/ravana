@@ -1107,18 +1107,56 @@ struct Work<'a> {
 }
 
 impl Work<'_> {
-    /// Translates the shaders, reads the book, and builds the records of
-    /// every book in one pass on `progress`, keeping its `lines` up to date
-    /// while the builders build; what it did. An empty book builds nothing.
-    /// A warm keeping host structures that leaves nothing to build marks the
-    /// RT cores' pipelines built.
+    /// Translates every shader of the game on `progress` and, beside that,
+    /// builds the books as [`Work::build_books`] does, keeping its `lines` up
+    /// to date; what it did. T9 F5: the translation runs at idle priority
+    /// while the books are written, named and built, the processes naming
+    /// and building translating what their records need first themselves,
+    /// and ends before the warm does, so play finds every shader translated
+    /// as before. A warm that records the book by starting the game
+    /// translates everything first, for the game to find.
     ///
     /// # Errors
     ///
     /// Returns an error when the archive cannot be read, a mark cannot be
     /// written, or the image cannot build pipelines.
     fn build(&self, progress: &Progress, lines: &[Arc<Line>; 2]) -> Result<Outcome> {
-        crate::shaders::keep_all(&self.archive, &self.config.cache_dir(), &progress.stage(0))?;
+        let cache = self.config.cache_dir();
+        let shaders = progress.stage(0);
+        if self.records_book() {
+            crate::shaders::keep_all(&self.archive, &cache, &shaders, false)?;
+            return self.build_books(progress, lines);
+        }
+        let archive = &self.archive;
+        std::thread::scope(|scope| {
+            let translating =
+                scope.spawn(|| crate::shaders::keep_all(archive, &cache, &shaders, true));
+            let built = self.build_books(progress, lines);
+            let translated = translating
+                .join()
+                .unwrap_or_else(|_| Err(anyhow::anyhow!("translating the shaders stopped")));
+            translated.and(built)
+        })
+    }
+
+    /// Whether this warm records the book of created pipelines before it
+    /// builds, by starting the game: `ravana warm` with that book empty.
+    fn records_book(&self) -> bool {
+        self.options.mode == Mode::Alone
+            && book_records(&self.folder.join(BOOK_PIPELINES)).unwrap_or(0) == 0
+    }
+
+    /// Reads the book, and builds the records of every book in one pass on
+    /// `progress`, keeping its `lines` up to date while the builders build;
+    /// what it did. An empty book builds nothing. A warm keeping host
+    /// structures that leaves nothing to build marks the RT cores'
+    /// pipelines built.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when a mark cannot be written or the image cannot
+    /// build pipelines.
+    fn build_books(&self, progress: &Progress, lines: &[Arc<Line>; 2]) -> Result<Outcome> {
         let written = (1..)
             .zip(&self.shipped)
             .map(|(place, plan)| self.write_book(plan, &progress.stage(place)))
