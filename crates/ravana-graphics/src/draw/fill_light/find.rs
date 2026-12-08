@@ -8,7 +8,10 @@
 //! the image's size, then the first of twice its size among the first 200
 //! views of the frame's table, the one in root parameter 0, a depth with
 //! stencil before one without. The keeper and the haze pass read no depth.
-//! Each view is the title's, judged by its PC copy's description; the two
+//! For the reflections' passes the glass's own depth, which the alpha
+//! layer's rays start from, and the camera's rows the miss program forms
+//! its view rays by are its own views too, each taken only as it suits.
+//! Each view is the title's, judged by its PC copy's description; those
 //! the passes bind are bound by the scratch slots the dispatch's bind made
 //! their table in, where it made it afresh, as the title's heap may hold
 //! more views than the PC's mirrors, else by their mirrored PC slots,
@@ -24,7 +27,7 @@ use windows::Win32::Graphics::Direct3D12::{
 
 use super::{Program, Targets};
 use crate::descriptor::heap::DescriptorHeap;
-use crate::descriptor::pc::readable;
+use crate::descriptor::pc::{BufferView, readable, view_address};
 use crate::descriptor::view::{TitleView, placed_address};
 use crate::descriptor::write::view_at;
 use crate::draw::binder::Heaps;
@@ -63,6 +66,9 @@ const STENCIL_READS: [u32; 2] = [22, 47];
 
 /// A 2D view's dimension in a view description.
 const VIEW_2D: u32 = 4;
+
+/// A buffer view's dimension in a view description.
+const VIEW_BUFFER: u32 = 1;
 
 /// The views of the frame's table the reflections' last look covers, from
 /// its first.
@@ -114,6 +120,17 @@ pub const REFLECTED_DEPTH: Place = Place {
     slot: 0,
     dword: 1000,
 };
+
+/// Where it reads the depth its rays start from, linear, at its image's
+/// size: in the alpha layer's dispatch the glass's own.
+pub const ALPHA_ORIGIN: Place = Place { slot: 1, dword: 96 };
+
+/// Where it reads the camera's rows: three rows of three floats from byte
+/// 16, by which it forms a view ray from a place in the picture.
+pub const CAMERA_ROWS: Place = Place { slot: 1, dword: 64 };
+
+/// The bytes the camera's rows reach: the third ends at byte 52.
+pub const CAMERA_BYTES: u64 = 52;
 
 /// The place `program` writes its image at.
 pub const fn light_place(program: Program) -> Place {
@@ -234,6 +251,26 @@ pub fn stencil_plane(view: &TitleView) -> bool {
     STENCIL_READS.contains(&pc_format(words[0])) || (words[1] == VIEW_2D && words[6] == 1)
 }
 
+/// The bytes from its first of the raw buffer `view` shows: a shader view
+/// of placed memory or of a buffer object that reads raw words; none for
+/// any other view.
+pub fn raw_bytes(view: &TitleView) -> Option<u64> {
+    let words: [u32; 10] = match view {
+        TitleView::Placed {
+            unordered: false,
+            resource,
+            view: placed,
+        } if resource[0] == 1 => placed[..10].try_into().ok()?,
+        TitleView::Resource {
+            description: Some(words),
+            ..
+        } if words[1] == VIEW_BUFFER => *words,
+        _ => return None,
+    };
+    let buffer = BufferView::of(&words, false);
+    buffer.raw.then(|| u64::from(buffer.count) * 4)
+}
+
 /// The title texture `view` shows, and whether through unordered access: a
 /// resource object's, or the object standing for a placed texture a shader
 /// view shows; none for anything else.
@@ -337,6 +374,31 @@ impl<'a> Tables<'a> {
         })
     }
 
+    /// Whether the program reads a descriptor of any kind from a table at
+    /// `place`.
+    fn declares_any(&self, place: Place) -> bool {
+        self.resources.iter().any(|binding| {
+            binding.root == RootKind::Table
+                && (binding.slot, binding.table_offset) == (place.slot, place.dword)
+        })
+    }
+
+    /// The shader view at `place` the program reads, whatever kind it
+    /// declares the descriptor as: of a texture with a copy, or of a
+    /// token's texture a slot shows; none for an unordered view.
+    fn shader_view(&self, place: Place) -> Option<Hit> {
+        if !self.declares_any(place) {
+            return None;
+        }
+        let view = self.view(place)?;
+        let shape = match texture_of(&view) {
+            Some((resource, false)) => copy_shape(resource)?,
+            Some((_, true)) => return None,
+            None => token_shape(&view)?,
+        };
+        Some(Hit { place, shape })
+    }
+
     /// The program's own descriptor of `kind` at `place`, a shader or
     /// unordered view of a texture with a copy, or a shader view of a
     /// token's texture a slot shows.
@@ -421,6 +483,33 @@ impl<'a> Tables<'a> {
             }
         }
         plain
+    }
+
+    /// The glass's own depth for the alpha layer's passes: the program's
+    /// own shader view at [`ALPHA_ORIGIN`], whatever kind it declares it
+    /// as, of a 32-bit float of `image`'s size.
+    pub fn origin(&self, image: &Shape) -> Option<Hit> {
+        self.shader_view(ALPHA_ORIGIN).filter(|hit| {
+            hit.shape.flat()
+                && hit.shape.format == FLOAT_32
+                && (hit.shape.width, hit.shape.height) == (image.width, image.height)
+        })
+    }
+
+    /// The camera's rows: the program's own shader view at [`CAMERA_ROWS`],
+    /// whatever kind it declares it as, of a raw buffer reaching
+    /// [`CAMERA_BYTES`], with the title address of its first byte.
+    pub fn camera(&self) -> Option<(Place, u64)> {
+        if !self.declares_any(CAMERA_ROWS) {
+            return None;
+        }
+        let view = self.view(CAMERA_ROWS)?;
+        if raw_bytes(&view)? < CAMERA_BYTES {
+            return None;
+        }
+        let handle = usize::try_from(self.handle(CAMERA_ROWS)?).ok()?;
+        let address = unsafe { view_address(handle) }?;
+        Some((CAMERA_ROWS, address))
     }
 
     /// The image the passes after `program` work on.
@@ -555,13 +644,16 @@ fn readied(
 /// `host`: the image for writing and the depth for reading; where the
 /// image stands for the depth, which the passes then read nothing of, the
 /// view heap's null 2D shader view in the depth's place, as a shader view
-/// of the image's unordered view is no view the depth's table takes. None
-/// when either slot does not show its view.
+/// of the image's unordered view is no view the depth's table takes. The
+/// glass's depth and the camera's rows, where found, are readied for
+/// reading too, each left out where its slot does not show it. None when
+/// the image's or the depth's slot does not show its view.
 pub fn bound(
     host: &Host,
     pc: &mut HostList,
     (roots, heaps): (&[Root], [usize; 2]),
     (image, depth): (Hit, Hit),
+    (origin, camera): (Option<Hit>, Option<Place>),
 ) -> Option<Targets> {
     let view_heap = unsafe { title_heap(heaps[0]) };
     let mut card = CardHeaps {
@@ -575,11 +667,15 @@ pub fn bound(
     } else {
         readied(&mut card, roots, view_heap, depth.place, false)?
     };
+    let origin_slot = origin.and_then(|hit| readied(&mut card, roots, view_heap, hit.place, false));
+    let camera_slot = camera.and_then(|place| readied(&mut card, roots, view_heap, place, false));
     Some(Targets {
         image: image_slot,
         depth: depth_slot,
         size: [u32::try_from(image.shape.width).ok()?, image.shape.height],
         layers: u32::from(image.shape.layers),
         depth_size: [u32::try_from(depth.shape.width).ok()?, depth.shape.height],
+        origin: origin_slot,
+        camera: camera_slot,
     })
 }

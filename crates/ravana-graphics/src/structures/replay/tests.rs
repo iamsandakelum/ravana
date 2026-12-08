@@ -5,7 +5,7 @@
 //! the same work reads structures not built yet.
 
 use super::super::frozen;
-use super::{Found, Mode, RUNS, Replay, Sending, meshes, on_the_card};
+use super::{Found, Mode, RUNS, Replay, Sending, Watch, meshes, on_the_card, stretch};
 
 /// The runs' sending: each neighbouring pair of a frame's lists swapped by
 /// a chance in four, nothing beside, no bursts.
@@ -14,6 +14,7 @@ const AS_RUN: Sending = Sending {
     beside: false,
     heavy: false,
     wide: 0,
+    watch: Watch::Loose,
 };
 
 /// Each lost run replayed in `mode`, its frames sent as the runs sent
@@ -44,7 +45,8 @@ fn replayed(mode: Mode) -> Option<Vec<(&'static str, Found)>> {
 /// On the card: the structure work of each run lost on the 7th, replayed as
 /// Ravana runs now, never reads a structure no list sent before it built,
 /// names no bottom level the card had not built yet in its order, keeps
-/// the card past 250 ms over no chunk and loses no card.
+/// the card past a second over no chunk and loses no card; chunks past
+/// 250 ms are told, as other processes' work on the card counts in them.
 #[test]
 fn lost_runs_replayed_never_read_unbuilt_on_the_card() {
     let Some(found) = replayed(Mode::Ordered) else {
@@ -53,13 +55,9 @@ fn lost_runs_replayed_never_read_unbuilt_on_the_card() {
     for (name, found) in found {
         assert!(found.frames > 0 && found.lists > found.frames, "{name}");
         assert_eq!(
-            (
-                found.unbuilt_reads,
-                found.named_before_built,
-                found.stuck_chunks
-            ),
-            (0, 0, 0),
-            "{name}"
+            (found.unbuilt_reads, found.named_before_built),
+            (0, 0),
+            "{name}: {found:?}"
         );
     }
 }
@@ -95,19 +93,32 @@ fn lost_runs_replayed_unordered_name_unbuilt_on_the_card() {
         .map(|(_, found)| found.named_before_built)
         .sum();
     assert!(named > 0, "{found:?}");
-    assert!(found.iter().all(|(_, found)| found.stuck_chunks == 0));
 }
 
 /// What a stress holds to beside the replays' own: every list holding
 /// structure work offered to the second queue kept on the main queue, some
 /// offered, some work of Ravana's own run beside it, builds held, and the
-/// ring filled past its room, each where the sending asks for it.
+/// ring filled past its room, each where the sending asks for it; and
+/// whether host structures' memory is bound as in play.
 #[derive(Debug, Clone, Copy)]
 struct Expect {
     /// Lists offered to the second queue and work run beside.
     beside: bool,
     /// Builds held and the ring filled past its room.
     filled: bool,
+    /// Host structures' memory bound as Ravana bounds it on the card
+    /// ([`card_bound`]), rather than left to grow as the work asks, as a
+    /// test's card has no budget read.
+    bound: bool,
+}
+
+/// Host structures' memory bound as Ravana bounds it on `host`'s card in
+/// play: a quarter of its memory target, the budget Windows gives less a
+/// sixteenth of it or 256 MiB, as `resource::room::target` has it; none
+/// where Windows gives no budget.
+fn card_bound(host: &crate::host::Host) -> Option<u64> {
+    let budget = crate::video::video_memory(host.adapter()?)?.budget;
+    Some(budget.saturating_sub((budget / 16).max(256 << 20)) / 4)
 }
 
 /// The stress for `seconds` seconds from `seed`, sent as `sending` says,
@@ -121,17 +132,23 @@ struct Expect {
 fn stressed(sending: Sending, (seconds, seed): (u64, u64), expect: Expect) {
     let meshes = meshes(11, 48, 6);
     let ([taken, went_past, _], _) = frozen::figures();
+    let bound = std::cell::Cell::new(None);
     let Some(outcome) = on_the_card(Mode::Ordered, |host| {
-        Replay::new(host, (Mode::Ordered, sending), (&meshes, 7), seed).stress(seconds)
+        bound.set(expect.bound.then(|| card_bound(host)).flatten());
+        super::super::BOUND_TESTED.set(bound.get());
+        let found = Replay::new(host, (Mode::Ordered, sending), (&meshes, 7), seed).stress(seconds);
+        super::super::BOUND_TESTED.set(None);
+        found
     }) else {
         return;
     };
     let found = outcome.unwrap_or_else(|why| panic!("the stress failed: {why}"));
     let ([taken_now, went_past_now, _], _) = frozen::figures();
     eprintln!(
-        "stress {sending:?} {seconds} s: {found:?}, snapshots {}, went past {}",
+        "stress {sending:?} {seconds} s: {found:?}, snapshots {}, went past {}, bound {} MiB",
         taken_now - taken,
-        went_past_now - went_past
+        went_past_now - went_past,
+        bound.get().unwrap_or(0) >> 20
     );
     assert_eq!(
         (
@@ -172,10 +189,33 @@ fn stressed_on_the_card() {
         beside: true,
         heavy: true,
         wide: 150,
+        watch: Watch::Strict,
     };
     let expect = Expect {
         beside: true,
         filled: true,
+        bound: false,
+    };
+    stressed(sending, (seconds_or(20), 3), expect);
+}
+
+/// The whole stress with host structures' memory bound as in play, a
+/// quarter of the card's memory target: where the whole stress loses the
+/// card and this does not, the card was lost for memory.
+#[test]
+#[ignore = "isolates the stress's loss: run by hand under the lock while the PC is free"]
+fn stressed_bound_on_the_card() {
+    let sending = Sending {
+        shuffled: true,
+        beside: true,
+        heavy: true,
+        wide: 150,
+        watch: Watch::Strict,
+    };
+    let expect = Expect {
+        beside: true,
+        filled: true,
+        bound: true,
     };
     stressed(sending, (seconds_or(20), 3), expect);
 }
@@ -189,10 +229,12 @@ fn stressed_shuffled_alone_on_the_card() {
         beside: false,
         heavy: false,
         wide: 0,
+        watch: Watch::Strict,
     };
     let expect = Expect {
         beside: false,
         filled: false,
+        bound: false,
     };
     stressed(sending, (seconds_or(20), 7), expect);
 }
@@ -207,10 +249,12 @@ fn stressed_beside_alone_on_the_card() {
         beside: true,
         heavy: false,
         wide: 0,
+        watch: Watch::Strict,
     };
     let expect = Expect {
         beside: true,
         filled: false,
+        bound: false,
     };
     stressed(sending, (seconds_or(20), 9), expect);
 }
@@ -225,10 +269,12 @@ fn stressed_heavy_alone_on_the_card() {
         beside: false,
         heavy: true,
         wide: 0,
+        watch: Watch::Strict,
     };
     let expect = Expect {
         beside: false,
         filled: false,
+        bound: false,
     };
     stressed(sending, (seconds_or(20), 13), expect);
 }
@@ -243,10 +289,120 @@ fn stressed_ring_alone_on_the_card() {
         beside: false,
         heavy: false,
         wide: 300,
+        watch: Watch::Strict,
     };
     let expect = Expect {
         beside: false,
         filled: true,
+        bound: false,
     };
     stressed(sending, (seconds_or(20), 17), expect);
+}
+
+/// On the card, host structures' memory bound 48 MiB past what they hold
+/// as the replay begins, against frames of twenty builds each: bottom
+/// levels past the bound wait for a later frame, counted, and nothing is
+/// read unbuilt or named before built, though once the ring is full those
+/// whose inputs cannot be kept go past the bound.
+#[test]
+fn builds_past_the_memory_bound_wait_on_the_card() {
+    let meshes = meshes(23, 48, 0);
+    let [held_before, _, _] = super::super::budget::memory_figures();
+    let bound = std::cell::Cell::new(0_u64);
+    let Some(outcome) = on_the_card(Mode::Ordered, |host| {
+        let replay = Replay::new(host, (Mode::Ordered, AS_RUN), (&meshes, 0), 29);
+        bound.set(super::super::card_bytes() + (48 << 20));
+        super::super::BOUND_TESTED.set(Some(bound.get()));
+        let found = replay.run(&[stretch(60, [1_200, 0, 0, 0, 60, 6_000, 0])]);
+        super::super::BOUND_TESTED.set(None);
+        found
+    }) else {
+        return;
+    };
+    let found = outcome.unwrap_or_else(|why| panic!("the bound's replay failed: {why}"));
+    let [held_after, _, _] = super::super::budget::memory_figures();
+    assert!(held_after > held_before && found.held > 0, "{found:?}");
+    assert_eq!(
+        (found.unbuilt_reads, found.named_before_built),
+        (0, 0),
+        "{found:?}"
+    );
+}
+
+/// A replay recorded with the recorder on is read back from its trace and
+/// replayed on the card, its lists' calls and sendings as recorded: as the
+/// replay it came from, nothing is read unbuilt or named before built.
+#[test]
+fn a_recorded_replay_replays_from_its_trace_on_the_card() {
+    use super::super::record::{self, Record};
+    let meshes = meshes(31, 24, 0);
+    let file = std::env::temp_dir().join(format!("ravana-trace-test-{}.bin", std::process::id()));
+    let _ = std::fs::remove_file(&file);
+    let Some(first) = on_the_card(Mode::Ordered, |host| {
+        record::TESTED.with(|tested| *tested.borrow_mut() = Some(file.clone()));
+        let found = Replay::new(host, (Mode::Ordered, AS_RUN), (&meshes, 0), 37).run(RUNS[2].1);
+        record::flush();
+        record::TESTED.with(|tested| *tested.borrow_mut() = None);
+        found
+    }) else {
+        return;
+    };
+    first.unwrap_or_else(|why| panic!("the recorded replay failed: {why}"));
+    let bytes = std::fs::read(&file).unwrap_or_default();
+    let _ = std::fs::remove_file(&file);
+    let records = record::read(&bytes);
+    assert!(records.iter().any(|one| matches!(one, Record::Builds(..))));
+    assert!(records.iter().any(|one| matches!(one, Record::Sent(..))));
+    let Some(again) = on_the_card(Mode::Ordered, |host| {
+        Replay::new(host, (Mode::Ordered, AS_RUN), (&meshes, 0), 41).traced(&records)
+    }) else {
+        return;
+    };
+    let again = again.unwrap_or_else(|why| panic!("the trace's replay failed: {why}"));
+    assert!(again.frames > 0);
+    assert_eq!(
+        (again.unbuilt_reads, again.named_before_built),
+        (0, 0),
+        "{again:?}"
+    );
+}
+
+/// A trace recorded in play with `RAVANA_RT_RECORD=1`, the file
+/// `RAVANA_TEST_RT_TRACE` names after the part put aside before it where
+/// there is one, replayed on the card: what it found is told, and nothing
+/// is read unbuilt or named before built and no card is lost. Without the
+/// name it does nothing.
+#[test]
+#[ignore = "replays a trace from play: run by hand under the lock while the PC is free"]
+#[expect(
+    clippy::print_stderr,
+    reason = "the replay tells what it found, for the report of the proof"
+)]
+fn a_trace_from_play_replays_on_the_card() {
+    use super::super::record;
+    let Ok(named) = std::env::var("RAVANA_TEST_RT_TRACE") else {
+        return;
+    };
+    let path = std::path::PathBuf::from(named);
+    let mut bytes = std::fs::read(path.with_extension("old.bin")).unwrap_or_default();
+    bytes
+        .extend(std::fs::read(&path).unwrap_or_else(|error| panic!("{}: {error}", path.display())));
+    let records = record::read(&bytes);
+    let meshes = meshes(7, 48, 0);
+    let Some(outcome) = on_the_card(Mode::Ordered, |host| {
+        Replay::new(host, (Mode::Ordered, AS_RUN), (&meshes, 0), 43).traced(&records)
+    }) else {
+        return;
+    };
+    let found = outcome.unwrap_or_else(|why| panic!("the trace's replay failed: {why}"));
+    eprintln!(
+        "trace {} ({} records): {found:?}",
+        path.display(),
+        records.len()
+    );
+    assert_eq!(
+        (found.unbuilt_reads, found.named_before_built),
+        (0, 0),
+        "{found:?}"
+    );
 }

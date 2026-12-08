@@ -15,7 +15,10 @@
 //! own, so a list's start tells only what is left. The line counts the
 //! lists started and the lead-ins a frame. Each list's stamps carry the
 //! game's queue it was sent on, and a second line tells the card's time by
-//! queue, its kind and address, with the lists a frame. With
+//! queue, its kind and address, with the lists a frame; each list carries
+//! the host queue its run went to as well, and a third line tells the
+//! card's time by host queue, the main one and the second, whose sum past
+//! the card's time in all is the work they ran side by side. With
 //! `RAVANA_CARD_TIMES_WINDOW=seconds,length`, every program's card time by
 //! the game's render phase, phases told apart with `RAVANA_PHASE_TIMES=1`,
 //! is summed from that many seconds after the game opens its input for that
@@ -34,7 +37,7 @@ use windows::Win32::Graphics::Direct3D12::{
     ID3D12GraphicsCommandList, ID3D12QueryHeap,
 };
 
-use crate::host::Host;
+use crate::host::{Host, HostQueue};
 use crate::memory::factory::{self, Buffer, Kind};
 use crate::pipeline::host_build::HostPipeline;
 
@@ -149,6 +152,8 @@ pub struct Stamps {
     resolved: bool,
     /// The game's queue the list was sent on, by address; 0 before it was.
     queue: usize,
+    /// The host queue its run went to; the main one until told.
+    host: HostQueue,
 }
 
 /// Slabs given back.
@@ -160,6 +165,10 @@ static TOTALS: Mutex<Option<HashMap<String, (u64, u64)>>> = Mutex::new(None);
 /// Ticks and lists by the game's queue they were sent on, by address,
 /// since the last line.
 static QUEUES: Mutex<Option<HashMap<usize, (u64, u64)>>> = Mutex::new(None);
+
+/// Ticks and lists by the host queue their runs went to, the main one and
+/// the second, since the last line.
+static HOSTS: Mutex<[(u64, u64); 2]> = Mutex::new([(0, 0); 2]);
 
 /// What the window of `RAVANA_CARD_TIMES_WINDOW` has summed.
 #[derive(Debug, Default)]
@@ -331,6 +340,7 @@ pub fn work(
             phases: Vec::new(),
             resolved: false,
             queue: 0,
+            host: HostQueue::Main,
         });
         if !TELLING.swap(true, Ordering::Relaxed) {
             crate::output::meter::add_speaker(speak);
@@ -403,6 +413,20 @@ pub fn queue_of(stamps: Option<&Stamps>) -> usize {
     stamps.map_or(0, |stamps| stamps.queue)
 }
 
+/// Notes that the run of the list whose stamps are `stamps` went to the
+/// host queue `which`; nothing for a list that stamped nothing.
+pub fn placed(stamps: &mut Option<Stamps>, which: HostQueue) {
+    if let Some(stamps) = stamps.as_mut() {
+        stamps.host = which;
+    }
+}
+
+/// The host queue the run of the list whose stamps are `stamps` was noted
+/// as going to, the main one for none.
+pub fn host_of(stamps: Option<&Stamps>) -> HostQueue {
+    stamps.map_or(HostQueue::Main, |stamps| stamps.host)
+}
+
 /// The ticks of each stretch between the stamps `ticks`, with its phase
 /// from `phases` and its program and calls from `stretches`, as
 /// [`stretches`] counts them.
@@ -461,6 +485,12 @@ pub fn landed(stamps: Stamps) {
                 .or_default();
             queue.0 += worked;
             queue.1 += 1;
+        }
+        {
+            let mut hosts = HOSTS.lock().unwrap_or_else(PoisonError::into_inner);
+            let host = &mut hosts[stamps.host as usize];
+            host.0 += worked;
+            host.1 += 1;
         }
         {
             let mut totals = TOTALS.lock().unwrap_or_else(PoisonError::into_inner);
@@ -584,6 +614,34 @@ fn speak(frames: u64, _long: bool) {
             .collect();
         tracing::info!(target: "d3d12", queues = %rows.join("; "), "the card's time by the game's queue its lists were sent on, a frame (RAVANA_CARD_TIMES)");
     }
+    let hosts = std::mem::take(&mut *HOSTS.lock().unwrap_or_else(PoisonError::into_inner));
+    if hosts[HostQueue::Second as usize].1 > 0 {
+        let ms = all as f64 / ticks_in_a_ms / frames;
+        let (main, second) = by_host(&hosts, ticks_in_a_ms, frames);
+        tracing::info!(target: "d3d12", main_ms = format_args!("{:.2}", main.0), main_lists = format_args!("{:.1}", main.1), second_ms = format_args!("{:.2}", second.0), second_lists = format_args!("{:.1}", second.1), side_by_side_ms = format_args!("{:.2}", (main.0 + second.0 - ms).max(0.0)), "the card's time by the host queue the lists' runs went to, a frame, and of it the time the two queues ran side by side at the least (RAVANA_CARD_TIMES)");
+    }
+}
+
+/// The card's milliseconds and lists a frame on the main host queue and the
+/// second, of `hosts`, their ticks and lists over the second's `frames`,
+/// `ticks_in_a_ms` ticks to a millisecond.
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "a second's ticks and lists are far below 2^52"
+)]
+pub fn by_host(
+    hosts: &[(u64, u64); 2],
+    ticks_in_a_ms: f64,
+    frames: f64,
+) -> ((f64, f64), (f64, f64)) {
+    let each = |at: usize| {
+        let (ticks, lists) = hosts[at];
+        (ticks as f64 / ticks_in_a_ms / frames, lists as f64 / frames)
+    };
+    (
+        each(HostQueue::Main as usize),
+        each(HostQueue::Second as usize),
+    )
 }
 
 /// The queues of `queues`, each with its ticks and lists, the card's

@@ -793,6 +793,7 @@ impl Run {
             costs::add(Cost::Preparing, started.elapsed(), 0);
             drop(awake);
             let place = place_run(host, ahead_on_main, &landing);
+            landing.placed_on(place.queue);
             costs::timed_outer(Part::Queueing, || {
                 queue_stamped(host, &place, &mut lists, &cuts, &mut landing);
                 landing.publish(host, round, place);
@@ -807,6 +808,7 @@ impl Run {
         drop(awake);
         let running = Instant::now();
         let place = place_run(host, ahead_on_main, &landing);
+        landing.placed_on(place.queue);
         costs::timed_outer(Part::Queueing, || {
             queue_stamped(host, &place, &mut lists, &cuts, &mut landing);
         });
@@ -1817,6 +1819,17 @@ impl Landing {
         self.sent_under(value);
         super::flights::fly(value, &written, lists, Box::new(self));
         wait_for_flights(Why::Most, super::flights::crowded);
+    }
+
+    /// Notes on its lists and lead-ins the host queue `which` their runs
+    /// go to, for their stamps of the card's clock.
+    fn placed_on(&mut self, which: HostQueue) {
+        for side in &mut self.sides {
+            side.host.placed_on(which);
+        }
+        for lead in &mut self.leads {
+            lead.placed_on(which);
+        }
     }
 
     /// Notes on every list it puts on the queue the value of the submit

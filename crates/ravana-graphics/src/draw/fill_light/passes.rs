@@ -32,10 +32,20 @@ pub const GRID: [u32; 2] = [160, 90];
 /// The tiles in all.
 const TILE_COUNT: u64 = 64 * 36;
 
+/// The cells of the memory of the room's light by direction, 32 by 32
+/// over an octahedral map of the world's directions around the eye.
+const MEMORY_CELLS: u64 = 32 * 32;
+
+/// The groups of 64 cells the lobe's pass runs in.
+const LOBE_GROUPS: u32 = 16;
+
 /// The tiles' bytes, a float4 each: every tile's light, the slow mean,
 /// every tile's point, 25 marks a tile, the slow mean of the tiles that
-/// show surfaces, and every tile's normal over how far it faces the eye.
-pub const TILE_BYTES: u64 = (2 * TILE_COUNT + 1 + 25 * TILE_COUNT + 1 + TILE_COUNT) * 16;
+/// show surfaces, every tile's normal over how far it faces the eye, the
+/// room's level, the camera kept, two a cell of the memory of the room's
+/// light and sky by direction, and one a cell of that light over a lobe.
+pub const TILE_BYTES: u64 =
+    (2 * TILE_COUNT + 1 + 25 * TILE_COUNT + 1 + TILE_COUNT + 1 + 3 + 3 * MEMORY_CELLS) * 16;
 
 /// The grid's bytes: four float4 a point, the light around it by colour
 /// and the share of the sky its surface sees.
@@ -113,10 +123,49 @@ const SETTLE_RATE: f32 = 0.04;
 const CEILING: f32 = 4.0;
 
 /// The root constants the passes take.
-const CONSTANTS: u32 = 13;
+const CONSTANTS: u32 = 16;
 
 /// The root constants, as words.
-pub type Constants = [u32; 13];
+pub type Constants = [u32; 16];
+
+/// The mode's bit for reflections' stand-ins from the room's light by
+/// direction.
+pub const MODE_ROOM: u32 = 1;
+
+/// The mode's bit for the alpha layer's reflections.
+pub const MODE_ALPHA: u32 = 2;
+
+/// The mode's bit for reflections keeping the game's sky where their way
+/// reaches it inside the picture.
+pub const MODE_SKY: u32 = 4;
+
+/// The mode's bit for reflections shaded in creases and by how open their
+/// ways are.
+pub const MODE_SHADE: u32 = 8;
+
+/// The mode's bit for the glass's own depth bound.
+pub const MODE_ORIGIN: u32 = 16;
+
+/// The mode's bit for the camera's rows bound.
+pub const MODE_CAMERA: u32 = 32;
+
+/// The mode's bit for the share of the sky a surface sees taking what lies
+/// above the picture from the memory.
+pub const MODE_SEEN: u32 = 64;
+
+/// What a reflections' dispatch is filled with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Rays {
+    /// The estimate along the reflected direction from the grid, as
+    /// before the room's light.
+    Estimate,
+    /// The room's light by direction, for the opaque layer, whose passes
+    /// keep the room's level and its memory.
+    OpaqueRoom,
+    /// The room's light by direction, for the alpha layer, from the glass's
+    /// own depth.
+    AlphaRoom,
+}
 
 /// A pass.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -135,11 +184,15 @@ pub enum Step {
     Haze,
     /// Puts the estimate into the reflections.
     Reflect,
+    /// Moves the room's level and keeps its light by direction.
+    Remember,
+    /// Takes the room's light by direction over a wide lobe.
+    Blur,
 }
 
 impl Step {
     /// Every pass, in the order the pipelines are kept.
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 9] = [
         Self::Sample,
         Self::Settle,
         Self::Locate,
@@ -147,6 +200,8 @@ impl Step {
         Self::Lift,
         Self::Haze,
         Self::Reflect,
+        Self::Remember,
+        Self::Blur,
     ];
 
     /// The define its part of the source is compiled with, and its entry.
@@ -159,6 +214,8 @@ impl Step {
             Self::Lift => ("LIFT_PASS", "lift_diffuse"),
             Self::Haze => ("HAZE_PASS", "cap_haze"),
             Self::Reflect => ("REFLECT_PASS", "fill_reflections"),
+            Self::Remember => ("REMEMBER_PASS", "remember_room"),
+            Self::Blur => ("BLUR_PASS", "blur_room"),
         }
     }
 }
@@ -241,6 +298,12 @@ impl Passes {
         let at = Step::ALL.iter().position(|&each| each == step)?;
         self.pipelines.get(at)
     }
+
+    /// The tiles, which tests read back.
+    #[cfg(test)]
+    pub fn tiles(&self) -> &Buffer {
+        &self.tiles
+    }
 }
 
 /// The run's passes, made the first time on `host`'s device; none, said
@@ -262,11 +325,18 @@ pub fn shared(host: &Host) -> Option<&'static Passes> {
 /// the keeper, the sampling and the slow mean; after the haze pass, its
 /// ceiling over the volume; after the diffuse resolve, the lift over the
 /// image, behind the grid's making unless it lifts with no estimate,
-/// `alone`, to an even light or a floor; after the reflections, the
-/// grid's making and the reflections over their image.
-pub fn steps(program: Program, targets: &Targets, alone: bool) -> Vec<(Step, [u32; 3])> {
+/// `alone`, to an even light or a floor; after the reflections, as `rays`
+/// says, the grid's making and the reflections over their image, the
+/// room's level, its memory and its lobe before the opaque layer's, or the
+/// alpha layer's reflections alone, which take what the opaque layer's
+/// passes kept.
+pub fn steps(
+    program: Program,
+    targets: &Targets,
+    (alone, rays): (bool, Rays),
+) -> Vec<(Step, [u32; 3])> {
     let tiles = [TILES[0] / 8, TILES[1] / 4, 1];
-    let grid = [GRID[0] / 8, GRID[1] / 2, 1];
+    let grid = [GRID[0] / 32, GRID[1] / 2, 1];
     let [width, height] = targets.size;
     let over_image = [width.div_ceil(8), height.div_ceil(8), 1];
     match program {
@@ -285,28 +355,60 @@ pub fn steps(program: Program, targets: &Targets, alone: bool) -> Vec<(Step, [u3
             (Step::Spread, grid),
             (Step::Lift, over_image),
         ],
-        Program::Reflections => vec![
-            (Step::Locate, tiles),
-            (Step::Spread, grid),
-            (Step::Reflect, over_image),
-        ],
+        Program::Reflections => match rays {
+            Rays::Estimate => vec![
+                (Step::Locate, tiles),
+                (Step::Spread, grid),
+                (Step::Reflect, over_image),
+            ],
+            Rays::OpaqueRoom => vec![
+                (Step::Locate, tiles),
+                (Step::Remember, [1, 1, 1]),
+                (Step::Blur, [LOBE_GROUPS, 1, 1]),
+                (Step::Reflect, over_image),
+            ],
+            Rays::AlphaRoom => vec![(Step::Reflect, over_image)],
+        },
     }
 }
 
-/// The thirteen root constants of passes giving `share` of the estimate or
-/// an `even` level over `targets` with `settings`, the depth read by
-/// `lens`: the depth's size, the share and level, the depth's near plane
-/// and field of view, the creases, the slow mean's rate, the ceiling, the
-/// haze's ceiling, whether the fill light's own light is left out, and the
-/// floor.
+/// The mode the passes run in over `targets` with `settings`, for
+/// reflection rays of `layer`: the room's light, the alpha layer, the sky
+/// kept, the shading and the share of the sky taken from the memory as the
+/// settings ask, and the glass's depth and the camera's rows as `targets`
+/// bind them.
+pub fn mode(targets: &Targets, settings: &Settings, layer: u32) -> u32 {
+    [
+        (settings.gloss.room, MODE_ROOM),
+        (layer == super::ALPHA_LAYER_RAYS, MODE_ALPHA),
+        (settings.gloss.sky_kept, MODE_SKY),
+        (settings.gloss.shade.is_some(), MODE_SHADE),
+        (targets.origin.is_some(), MODE_ORIGIN),
+        (targets.camera.is_some(), MODE_CAMERA),
+        (settings.sky_seen, MODE_SEEN),
+    ]
+    .into_iter()
+    .filter(|(on, _)| *on)
+    .fold(0, |mode, (_, bit)| mode | bit)
+}
+
+/// The sixteen root constants of passes giving `share` of the estimate or
+/// an `even` level over `targets` with `settings` for reflection rays of
+/// `layer`, the depth read by `lens`: the depth's size, the share and
+/// level, the depth's near plane and field of view, the creases, the slow
+/// mean's rate, the ceiling, the haze's ceiling, whether the fill light's
+/// own light is left out, the floor, the mode, and the share of the
+/// stand-in a held way keeps with the reach of the ways, 1 and 0 without
+/// the shading.
 pub fn constants(
     (share, even): (f32, f32),
     targets: &Targets,
     settings: &Settings,
-    lens: Lens,
+    (lens, layer): (Lens, u32),
 ) -> Constants {
     let [strength, reach] = settings.creases;
     let own_only = if settings.own_only { 1.0_f32 } else { 0.0 };
+    let [blocked, ways] = settings.gloss.shade.unwrap_or([1.0, 0.0]);
     [
         targets.depth_size[0],
         targets.depth_size[1],
@@ -321,6 +423,9 @@ pub fn constants(
         settings.haze.to_bits(),
         own_only.to_bits(),
         settings.floor.to_bits(),
+        mode(targets, settings, layer),
+        blocked.to_bits(),
+        ways.to_bits(),
     ]
 }
 
@@ -340,7 +445,9 @@ fn writes_done() -> D3D12_RESOURCE_BARRIER {
 /// Records `steps` of `passes` on `list` over `targets` with `constants`,
 /// after the writes before them, each after the last: the passes' root
 /// signature and arguments replace the list's compute ones, which the next
-/// bind sets again.
+/// bind sets again. The glass's depth and the camera's rows take the
+/// depth's view where `targets` binds none, as the mode then reads
+/// neither.
 pub fn record(
     list: &ID3D12GraphicsCommandList,
     passes: &Passes,
@@ -356,8 +463,16 @@ pub fn record(
     unsafe { list.SetComputeRootUnorderedAccessView(2, passes.grid.gpu) };
     let image = D3D12_GPU_DESCRIPTOR_HANDLE { ptr: targets.image };
     let depth = D3D12_GPU_DESCRIPTOR_HANDLE { ptr: targets.depth };
+    let origin = D3D12_GPU_DESCRIPTOR_HANDLE {
+        ptr: targets.origin.unwrap_or(targets.depth),
+    };
+    let camera = D3D12_GPU_DESCRIPTOR_HANDLE {
+        ptr: targets.camera.unwrap_or(targets.depth),
+    };
     unsafe { list.SetComputeRootDescriptorTable(3, image) };
     unsafe { list.SetComputeRootDescriptorTable(4, depth) };
+    unsafe { list.SetComputeRootDescriptorTable(5, origin) };
+    unsafe { list.SetComputeRootDescriptorTable(6, camera) };
     for &(step, [x, y, z]) in steps {
         let Some(pipeline) = passes.pipeline(step) else {
             continue;
