@@ -1293,9 +1293,9 @@ shader again.
 
 | Switch | Values | Default | What it does |
 |---|---|---|---|
-| `RAVANA_WIDE_LOADS` | `1` | off | A scalar load of two to sixteen dwords through a raw view reads them four a call, as bit 64 of `RAVANA_SHADER_OPT` does, rather than one dword a read |
-| `RAVANA_CONSTANT_ROWS` | `1` | off | A load of constants at a byte the program computes reads each 16-byte row its dwords lie in once, their place in it found once, rather than a row and three compares a dword, as bit 128 of `RAVANA_SHADER_OPT` does |
-| `RAVANA_SHADER_OPT` | bits: 1 dead code, 2 constant folding, 4 reuse of alike results, 8 branch facts, 16 reuse of loads, 32 the first-lane shortcut, 64 wide loads, 128 constant rows | 63 | Which clean-ups and shortcuts the translator takes; `0` none |
+| `RAVANA_WIDE_LOADS` | `0` | on | A scalar load of two to sixteen dwords through a raw view reads them four a call, as bit 64 of `RAVANA_SHADER_OPT` does. `0` reads one dword a read |
+| `RAVANA_CONSTANT_ROWS` | `0` | on | A load of constants at a byte the program computes reads each 16-byte row its dwords lie in once, their place in it found once, as bit 128 of `RAVANA_SHADER_OPT` does. `0` reads a row and makes three compares a dword |
+| `RAVANA_SHADER_OPT` | bits: 1 dead code, 2 constant folding, 4 reuse of alike results, 8 branch facts, 16 reuse of loads, 32 the first-lane shortcut, 64 wide loads, 128 constant rows | 255 | Which clean-ups and shortcuts the translator takes; `0` none |
 | `RAVANA_STRICT_JOINS` | any value | off | Needs a value for every join that feeds one a program reads, not only for those read. Stricter, for chasing translation faults; a program that cannot meet it is refused |
 | `RAVANA_F16_NEAREST` | `1` | off | Rounds 16-bit float results to nearest even, as the console does, rather than by the PC's own conversion |
 | `RAVANA_EARLY_DEPTH` | `0` | on | A pixel program that the console depth-tests before it runs, and which writes no depth or stencil, asks the PC for the same, so hidden pixels are not shaded first. `0` shades them first |
