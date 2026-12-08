@@ -63,6 +63,7 @@ use windows::Win32::Graphics::Direct3D12::{
 use windows::core::Interface;
 
 use super::clamped::{self, Closed, How};
+use super::runs::{Apart, OpenRun};
 use super::scratch::Scratch;
 use super::{batch, fold, indirect};
 use crate::host::Host;
@@ -79,10 +80,13 @@ static WIDE: Text = Text::new("RAVANA_INDIRECT_WIDE");
 /// Which executions of one record with no count run from the record as
 /// made, unclamped, where the host takes enhanced barriers:
 /// `RAVANA_CLAMP_MADE`, every kind but mesh dispatches unless set or with
-/// `1`, `dispatches` for dispatches alone, none with `0` or any other
-/// text. A console mesh record names only its X, its Y and Z often 0,
-/// which the card would run as no groups, so mesh dispatches are always
-/// clamped, the clamp writing them as X by one by one.
+/// `1`, `dispatches` for dispatches alone, `all` for mesh dispatches too,
+/// none with `0` or any other text. A console mesh record names only its
+/// X, its Y and Z often 0, which the card would run as no groups, so mesh
+/// dispatches are clamped, the clamp writing them as X by one by one,
+/// unless `all` runs them as made too where `RAVANA_MESH_RECORDS=1` makes
+/// the tessellation pass, the one writer of mesh records that stores Y and
+/// Z as 0, store them as X by one by one, [`super::mesh_records`].
 static MADE: Text = Text::new("RAVANA_CLAMP_MADE");
 
 /// Whether an execution of one record of `kind` with no count runs from
@@ -145,6 +149,7 @@ fn made_by(switch: Option<&str>, kind: u32) -> bool {
     match switch {
         None | Some("1") => kind != indirect::MESH,
         Some("dispatches") => kind == indirect::DISPATCH,
+        Some("all") => true,
         _ => false,
     }
 }
@@ -184,6 +189,48 @@ pub fn quiet_on() -> bool {
 /// The passes a buffer of quiet places holds, each its own
 /// [`batch::DESTINATION_BYTES`].
 const QUIET_PASSES: u64 = 64;
+
+/// The passes a buffer of quiet places holds where runs are on, each its
+/// own [`batch::RUN_DESTINATION_BYTES`], a buffer as large as without.
+const QUIET_RUN_PASSES: u64 = 16;
+
+/// The passes a buffer of quiet places holds: fewer, larger ones where runs
+/// are on.
+fn quiet_passes() -> u64 {
+    if super::runs::on() {
+        QUIET_RUN_PASSES
+    } else {
+        QUIET_PASSES
+    }
+}
+
+/// What a pass is asked to take for an execution: its record alone, with
+/// its count after it, or as the first record of a run, written as the
+/// run's record says, its count counting only up to the last record asking
+/// for any work when the flag is set.
+#[derive(Debug, Clone, Copy)]
+enum Ask<'a> {
+    /// The record alone.
+    Alone,
+    /// The first record of a run.
+    Head(batch::RunRecord<'a>, bool),
+}
+
+impl Ask<'_> {
+    /// The destination byte `table` gives the record of `kind` at byte
+    /// `offset` of the copy at card address `copy` as asked, and how many
+    /// records of its run fit, 1 for a record alone; none when it cannot.
+    fn place(
+        self,
+        table: &mut batch::JobList,
+        (copy, offset, kind): (u64, u64, u32),
+    ) -> Option<(u32, u32)> {
+        match self {
+            Self::Alone => table.slot_of(copy, offset, kind).map(|place| (place, 1)),
+            Self::Head(record, trim) => table.run_head((copy, offset, kind), record, trim),
+        }
+    }
+}
 
 /// AMD's PCI vendor id.
 const AMD: u32 = 0x1002;
@@ -528,6 +575,10 @@ pub struct ListIndirect {
     /// may write records through unordered views was last recorded in it:
     /// what such work wrote is there for a pass of clamps then.
     waited_all: bool,
+    /// The run of executions open in this recording, `super::runs`.
+    run: Option<OpenRun>,
+    /// The passes of many opened so far, numbering them.
+    passes: u64,
 }
 
 impl ListIndirect {
@@ -681,8 +732,47 @@ impl ListIndirect {
         host: &Host,
         list: &ID3D12GraphicsCommandList,
         scratch: &mut Scratch,
-        (copy, offset, kind, writes): (u64, u64, u32, u64),
+        asked: (u64, u64, u32, u64),
     ) -> Option<(ID3D12Resource, u64)> {
+        self.run = None;
+        self.take(host, list, scratch, asked, Ask::Alone)
+            .map(|(resource, place, _)| (resource, place))
+    }
+
+    /// Where the execution of the record of `kind` at byte `offset` of the
+    /// argument copy at card address `copy` reads it as the first record of
+    /// a run, written as `record` says, its count counting only up to the
+    /// last record asking for any work when `trim`: the card resource and
+    /// byte of the record, its run's count lying
+    /// [`super::runs::RUN_HEADER_BYTES`] before it, and how many records of the
+    /// run fit; clamped by the open pass while the title's copies and
+    /// clears the list counted are still `writes` and it takes the record,
+    /// else by a pass recorded on `list` now, of `host`'s device, its table
+    /// in `scratch`. None, recording nothing, when no pass can be made or
+    /// take the record. The run joins no record until it is told open.
+    pub fn run_head(
+        &mut self,
+        host: &Host,
+        list: &ID3D12GraphicsCommandList,
+        scratch: &mut Scratch,
+        asked: (u64, u64, u32, u64),
+        (record, trim): (batch::RunRecord<'_>, bool),
+    ) -> Option<(ID3D12Resource, u64, u32)> {
+        self.run = None;
+        self.take(host, list, scratch, asked, Ask::Head(record, trim))
+    }
+
+    /// As [`ListIndirect::batched`], the record taken as `ask` says: the
+    /// card resource, the byte of the record and how many records of its
+    /// run fit, 1 for a record alone.
+    fn take(
+        &mut self,
+        host: &Host,
+        list: &ID3D12GraphicsCommandList,
+        scratch: &mut Scratch,
+        (copy, offset, kind, writes): (u64, u64, u32, u64),
+        ask: Ask<'_>,
+    ) -> Option<(ID3D12Resource, u64, u32)> {
         if kind != indirect::DISPATCH && kind != fold::FOLDED {
             self.waited();
         }
@@ -691,14 +781,14 @@ impl ListIndirect {
         self.recent.truncate(batch::COPIES);
         if let Some((table, opened)) = self.batch.as_mut()
             && *opened == writes
-            && let Some(place) = table.slot_of(copy, offset, kind)
+            && let Some((place, fits)) = ask.place(table, (copy, offset, kind))
         {
             clamped::count(How::Joined);
             if let Some((resource, base)) = &self.region {
-                return Some((resource.clone(), base + u64::from(place)));
+                return Some((resource.clone(), base + u64::from(place), fits));
             }
             let places = self.places.as_ref()?;
-            return Some((places.buffer.resource.clone(), u64::from(place)));
+            return Some((places.buffer.resource.clone(), u64::from(place), fits));
         }
         let how = match &self.batch {
             None => How::Opened(self.ended_by),
@@ -709,11 +799,13 @@ impl ListIndirect {
         self.region = None;
         let clamp = batch::shared(host)?;
         let budget = self.budget(host, list)?;
-        let piece = scratch.take(host, batch::JOB_LIST_BYTES)?;
+        let sizes = (batch::job_list_bytes(), batch::destination_bytes());
+        let piece = scratch.take(host, sizes.0)?;
         let mut copies = [copy; batch::COPIES];
         for (kept, recent) in copies.iter_mut().zip(&self.recent) {
             *kept = *recent;
         }
+        self.passes += 1;
         if quiet_on() && crate::list::barrier::enhanced(host.device()) {
             let (resource, base) = self.quiet_place(host)?;
             if !self.waited_all {
@@ -722,17 +814,17 @@ impl ListIndirect {
             }
             let place_gpu = unsafe { resource.GetGPUVirtualAddress() } + base;
             batch::record_quiet(host, list, clamp, place_gpu, (copies, piece.gpu, budget));
-            let mut table = unsafe { batch::JobList::new(piece.cpu, copies) };
-            let place = table.slot_of(copy, offset, kind)?;
+            let mut table = unsafe { batch::JobList::sized(piece.cpu, copies, sizes) };
+            let (place, fits) = ask.place(&mut table, (copy, offset, kind))?;
             self.batch = Some((table, writes));
             self.region = Some((resource.clone(), base));
             self.dispatched = false;
             clamped::count(how);
-            return Some((resource, base + u64::from(place)));
+            return Some((resource, base + u64::from(place), fits));
         }
         if self.places.is_none() {
             self.places = Some(Places {
-                buffer: factory::make(host, Kind::Unordered, batch::DESTINATION_BYTES)?,
+                buffer: factory::make(host, Kind::Unordered, sizes.1)?,
                 readable: false,
             });
         }
@@ -750,26 +842,123 @@ impl ListIndirect {
         );
         places.readable = true;
         let resource = places.buffer.resource.clone();
-        let mut table = unsafe { batch::JobList::new(piece.cpu, copies) };
-        let place = table.slot_of(copy, offset, kind)?;
+        let mut table = unsafe { batch::JobList::sized(piece.cpu, copies, sizes) };
+        let (place, fits) = ask.place(&mut table, (copy, offset, kind))?;
         self.batch = Some((table, writes));
         self.dispatched = false;
         clamped::count(how);
-        Some((resource, u64::from(place)))
+        Some((resource, u64::from(place), fits))
+    }
+
+    /// Tells the list that a run began with the execution just recorded,
+    /// as `run` says: later executions may join it.
+    pub fn run_opened(&mut self, run: OpenRun) {
+        self.run = Some(OpenRun {
+            pass: self.passes,
+            ..run
+        });
+    }
+
+    /// Joins the execution of the record of `kind` at byte `offset` of the
+    /// argument copy at card address `copy`, the title's copies and clears
+    /// counted being `writes`, to the list's open run, written as `record`
+    /// says, by the pipeline at `pipeline` with what it bound as `bound`,
+    /// the list's title calls being `calls` and its recordings `recorded`,
+    /// as the runs' rules let it (`super::runs`): nothing is recorded, its
+    /// record joins the pass holding the run.
+    ///
+    /// # Errors
+    ///
+    /// Why it did not join, the run then closed: no run open, a title call
+    /// or a recording since the run's last execution, another pipeline or
+    /// kind, other bindings, or a pass that closed or cannot take it.
+    pub fn join_run(
+        &mut self,
+        (copy, offset, kind, writes): (u64, u64, u32, u64),
+        record: batch::RunRecord<'_>,
+        (pipeline, bound): (usize, &super::runs::Captured),
+        (calls, recorded): (u64, u64),
+    ) -> Result<(), Apart> {
+        let verdict = self.run_verdict((pipeline, kind, bound), (calls, recorded));
+        let joined = verdict.and_then(|()| {
+            if kind != indirect::DISPATCH {
+                self.waited();
+            }
+            let passes = self.passes;
+            let held = self.run.as_ref().map(|run| run.pass) == Some(passes);
+            let (table, opened) = self.batch.as_mut().ok_or(Apart::Pass)?;
+            if !held || *opened != writes {
+                return Err(Apart::Pass);
+            }
+            table
+                .run_member((copy, offset, kind), record)
+                .map(|_| ())
+                .ok_or(Apart::Pass)
+        });
+        match joined {
+            Ok(()) => {
+                if let Some(run) = self.run.as_mut() {
+                    run.calls = calls;
+                    run.recorded = recorded;
+                }
+                self.recent.retain(|&kept| kept != copy);
+                self.recent.insert(0, copy);
+                self.recent.truncate(batch::COPIES);
+                clamped::count(How::Joined);
+                Ok(())
+            }
+            Err(apart) => {
+                self.end_run();
+                Err(apart)
+            }
+        }
+    }
+
+    /// Whether an execution by the pipeline at `pipeline` of `kind`, having
+    /// bound `bound`, may join the open run as far as the list's counts
+    /// say, the list's title calls being `calls` and its recordings
+    /// `recorded`; why not otherwise.
+    fn run_verdict(
+        &self,
+        (pipeline, kind, bound): (usize, u32, &super::runs::Captured),
+        (calls, recorded): (u64, u64),
+    ) -> Result<(), Apart> {
+        let run = self.run.as_ref().ok_or(Apart::Unopened)?;
+        if calls != run.calls + 1 {
+            return Err(Apart::Called);
+        }
+        if recorded != run.recorded {
+            return Err(Apart::Recorded);
+        }
+        if pipeline != run.pipeline || kind != run.kind {
+            return Err(Apart::Other);
+        }
+        if !bound.alike(&run.bound) {
+            return Err(Apart::Bound);
+        }
+        Ok(())
+    }
+
+    /// Closes the open run: no execution joins it from now on.
+    pub fn end_run(&mut self) {
+        self.run = None;
+        if let Some((table, _)) = self.batch.as_mut() {
+            table.end_run();
+        }
     }
 
     /// The buffer and byte of the places of a new quiet pass on `host`: the
     /// next pass's region of the buffers kept, a new buffer of
-    /// [`QUIET_PASSES`] regions made when they are all taken; none when no
+    /// [`quiet_passes`] regions made when they are all taken; none when no
     /// buffer can be made.
     fn quiet_place(&mut self, host: &Host) -> Option<(ID3D12Resource, u64)> {
+        let (regions, region) = (quiet_passes(), batch::destination_bytes());
         let (buffers, next) = &mut self.quiet;
-        let index = usize::try_from(*next / QUIET_PASSES).ok()?;
+        let index = usize::try_from(*next / regions).ok()?;
         if index == buffers.len() {
-            let bytes = batch::DESTINATION_BYTES * QUIET_PASSES;
-            buffers.push(factory::make(host, Kind::Unordered, bytes)?);
+            buffers.push(factory::make(host, Kind::Unordered, region * regions)?);
         }
-        let base = (*next % QUIET_PASSES) * batch::DESTINATION_BYTES;
+        let base = (*next % regions) * region;
         *next += 1;
         Some((buffers.get(index)?.resource.clone(), base))
     }
@@ -785,6 +974,7 @@ impl ListIndirect {
     /// what it read; a draw that may store may have written records through
     /// unordered views.
     pub fn close_batch(&mut self, why: Closed) {
+        self.run = None;
         self.dispatched = false;
         self.made = None;
         self.made_by_title = false;
@@ -908,6 +1098,7 @@ impl ListIndirect {
             places.readable = false;
         }
         self.batch = None;
+        self.run = None;
         self.made = None;
         self.made_by_title = false;
         self.dispatched = false;

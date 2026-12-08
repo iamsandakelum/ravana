@@ -2,7 +2,29 @@
 //! clamp let run, markers told by the notes they name, and marks cut to
 //! 32 bits.
 
-use super::{Clamped, MARK, Note, What, clamped, describe, keep, mark_of, told};
+use std::sync::PoisonError;
+
+use super::{Clamped, MARK, Note, What, clamped, describe, keep, mark_of, note, told};
+use crate::list::host::HostList;
+
+/// On the card, with the removal records kept: the marker a note puts on
+/// a list is not counted as a recording, so executions noted one after
+/// another may still run together.
+#[test]
+fn markers_are_not_counted_as_recordings() {
+    let _turn = crate::tests::host::CARD
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let list = HostList::fresh(host).unwrap();
+    let before = list.recorded();
+    note(&list, bare(What::Dispatch { groups: [1, 1, 1] }));
+    note(&list, bare(What::Dispatch { groups: [2, 1, 1] }));
+    assert_eq!(list.recorded(), before);
+    list.recycle();
+}
 
 /// A note of what, with no host pipeline or record.
 const fn bare(what: What) -> Note {

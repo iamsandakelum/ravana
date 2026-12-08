@@ -1,6 +1,7 @@
 //! Wording more than one view shares, so that each says it one way:
-//! paths as views show them, a graphics card and its driver, the game's
-//! build, and how to show Ravana the game.
+//! paths as views show them, a graphics card and its driver, whether that
+//! driver is older than the oldest Ravana is known to work with, the
+//! game's build, and how to show Ravana the game.
 
 use std::path::Path;
 
@@ -46,11 +47,31 @@ pub(crate) fn card(name: &str, version: Option<DriverVersion>) -> String {
 /// NVIDIA card, as NVIDIA numbers its drivers, and the four parts Windows
 /// gives for other makers' cards.
 pub(crate) fn driver(name: &str, version: DriverVersion) -> String {
-    if name.to_ascii_lowercase().starts_with("nvidia") {
+    if is_nvidia(name) {
         version.nvidia_release()
     } else {
         version.to_string()
     }
+}
+
+/// The oldest NVIDIA driver release Ravana is known to work with, as
+/// NVIDIA numbers it; 617.14 stops while it builds one of the game's
+/// shaders.
+pub(crate) const NVIDIA_LEAST: &str = "621.47";
+
+/// [`NVIDIA_LEAST`] as [`DriverVersion::nvidia_number`] gives it.
+const NVIDIA_LEAST_NUMBER: u32 = 62_147;
+
+/// Whether the card `name`d is an NVIDIA card, as its name says.
+fn is_nvidia(name: &str) -> bool {
+    name.to_ascii_lowercase().starts_with("nvidia")
+}
+
+/// Whether the driver `version` of the card `name`d is older than the
+/// oldest Ravana is known to work with: an NVIDIA card's below
+/// [`NVIDIA_LEAST`]; never another maker's, whose drivers are not tested.
+pub(crate) fn driver_too_old(name: &str, version: DriverVersion) -> bool {
+    is_nvidia(name) && version.nvidia_number() < NVIDIA_LEAST_NUMBER
 }
 
 /// `text`, facts joined by dots, as a view's value shows it: each fact
@@ -84,20 +105,20 @@ mod tests {
 
     use ravana_core::panel::Tone;
 
-    use super::{build, card, facts, shown_path};
+    use super::{NVIDIA_LEAST, build, card, driver_too_old, facts, shown_path};
 
     /// Facts joined by dots are plain, the dots between them quiet.
     #[test]
     fn tones_facts() {
         assert_eq!(
-            facts("NVIDIA GeForce RTX 5070 Laptop GPU · driver 591.44"),
+            facts("NVIDIA GeForce RTX 5070 Laptop GPU · driver 621.47"),
             vec![
                 (
                     Tone::Plain,
                     String::from("NVIDIA GeForce RTX 5070 Laptop GPU")
                 ),
                 (Tone::Quiet, String::from(" · ")),
-                (Tone::Plain, String::from("driver 591.44")),
+                (Tone::Plain, String::from("driver 621.47")),
             ]
         );
         assert_eq!(
@@ -113,9 +134,9 @@ mod tests {
         assert_eq!(
             card(
                 "NVIDIA GeForce RTX 5070 Laptop GPU",
-                Some(DriverVersion([32, 0, 15, 9144]))
+                Some(DriverVersion([32, 0, 16, 2147]))
             ),
-            "NVIDIA GeForce RTX 5070 Laptop GPU · driver 591.44"
+            "NVIDIA GeForce RTX 5070 Laptop GPU · driver 621.47"
         );
         assert_eq!(
             card(
@@ -125,6 +146,26 @@ mod tests {
             "Intel(R) UHD Graphics · driver 32.0.101.7076"
         );
         assert_eq!(card("Some\tCard", None), "SomeCard");
+    }
+
+    /// An NVIDIA driver older than the oldest known to work is too old, the
+    /// oldest itself and newer ones are not, and another maker's driver
+    /// never is.
+    #[test]
+    fn finds_drivers_too_old() {
+        let card = "NVIDIA GeForce RTX 5080";
+        assert!(driver_too_old(card, DriverVersion([32, 0, 16, 1714])));
+        assert!(driver_too_old(card, DriverVersion([32, 0, 16, 2146])));
+        assert!(!driver_too_old(card, DriverVersion([32, 0, 16, 2147])));
+        assert!(!driver_too_old(card, DriverVersion([32, 0, 16, 3010])));
+        assert_eq!(
+            DriverVersion([32, 0, 16, 2147]).nvidia_release(),
+            NVIDIA_LEAST
+        );
+        assert!(!driver_too_old(
+            "Intel(R) UHD Graphics",
+            DriverVersion([32, 0, 101, 7076])
+        ));
     }
 
     /// A known build shows its version, an unknown one says so.

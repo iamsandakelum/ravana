@@ -1712,7 +1712,7 @@ mod tests {
                     Fact::new("display", parts(&["2560x1600", "240 Hz"])),
                 ),
                 (
-                    Fact::new("", parts(&["8 GB", "driver 591.44"])),
+                    Fact::new("", parts(&["8 GB", "driver 621.47"])),
                     Fact::new("saves", parts(&["4 saves", "last written today"])),
                 ),
             ],
@@ -1767,7 +1767,7 @@ mod tests {
                     "display   2560x1600 · 240 Hz"
                 ),
                 line(
-                    "          8 GB · driver 591.44",
+                    "          8 GB · driver 621.47",
                     "   ",
                     "saves     4 saves ·"
                 ),
@@ -1796,7 +1796,7 @@ mod tests {
         let lines = sheet.lines().join("\n");
         for text in [
             "graphics  RTX 5070 Laptop GPU",
-            "8 GB · driver 591.44",
+            "8 GB · driver 621.47",
             "upscaling",
             "get DLSS",
             "DLSS Quality",

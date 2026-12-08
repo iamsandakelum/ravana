@@ -386,6 +386,90 @@ pub fn orders_arguments(kept: &[Scope]) -> bool {
     })
 }
 
+/// The draw's sync, every stage a draw runs.
+const SYNC_DRAW: u32 = 0x2;
+
+/// The syncs a draw runs: index input, vertex and pixel shading, depth
+/// and targets.
+const DRAW_STAGES: u32 = 0x4 | 0x8 | 0x10 | 0x20 | 0x40;
+
+/// The sync of all shading.
+const SYNC_ALL_SHADING: u32 = 0x1000;
+
+/// The shading syncs: vertex, pixel, compute and ray tracing.
+const SHADING_STAGES: u32 = 0x8 | 0x10 | 0x80 | 0x100;
+
+/// The sync of all shading but pixels'.
+const SYNC_NON_PIXEL_SHADING: u32 = 0x2000;
+
+/// The shading syncs but pixels': vertex, compute and ray tracing.
+const NON_PIXEL_STAGES: u32 = 0x8 | 0x80 | 0x100;
+
+/// The most scopes one call of merged calls holds before it is made one
+/// full barrier.
+const MOST_MERGED: usize = 32;
+
+/// The stages `sync` names, each sync naming several stages opened into
+/// them; every stage for the sync of all.
+const fn stages(sync: u32) -> u32 {
+    if sync & SYNC_ALL != 0 {
+        return u32::MAX;
+    }
+    let mut opened = sync;
+    if sync & SYNC_DRAW != 0 {
+        opened |= DRAW_STAGES;
+    }
+    if sync & SYNC_ALL_SHADING != 0 {
+        opened |= SHADING_STAGES;
+    }
+    if sync & SYNC_NON_PIXEL_SHADING != 0 {
+        opened |= NON_PIXEL_STAGES;
+    }
+    opened & !(SYNC_DRAW | SYNC_ALL_SHADING | SYNC_NON_PIXEL_SHADING)
+}
+
+/// The scopes one call of global barriers takes for a call of scopes
+/// `earlier` followed by one of `later` with nothing recorded between
+/// them: both calls' scopes, each once, and for each earlier scope whose
+/// work after meets a later one's work before, the scope from the
+/// earlier one's work and access before to the later one's after, the
+/// order the second call waiting for the first gave, with any access
+/// where a global barrier may not take the pair; one full barrier where
+/// either call holds one, or past `MOST_MERGED` scopes.
+pub fn merged(earlier: &[Scope], later: &[Scope]) -> Vec<Scope> {
+    if earlier.contains(&FULL) || later.contains(&FULL) {
+        return vec![FULL];
+    }
+    let mut all: Vec<Scope> = Vec::with_capacity(earlier.len() + later.len());
+    let keep = |scope: Scope, all: &mut Vec<Scope>| {
+        if !all.contains(&scope) {
+            all.push(scope);
+        }
+    };
+    for &scope in earlier.iter().chain(later) {
+        keep(scope, &mut all);
+    }
+    for first in earlier {
+        for second in later {
+            if stages(first.sync[1]) & stages(second.sync[0]) == 0 {
+                continue;
+            }
+            let mut chained = Scope {
+                sync: [first.sync[0], second.sync[1]],
+                access: [first.access[0], second.access[1]],
+            };
+            if !chained.global_takes() {
+                chained.access = [ACCESS_COMMON, ACCESS_COMMON];
+            }
+            keep(chained, &mut all);
+        }
+    }
+    if all.len() > MOST_MERGED {
+        return vec![FULL];
+    }
+    all
+}
+
 /// Records `scopes` on `list` as one call of one group of global
 /// barriers; nothing for none.
 pub fn record(list: &ID3D12GraphicsCommandList7, scopes: &[Scope]) {
@@ -430,10 +514,12 @@ enum Counted {
     Waits = 6,
     /// Cache actions passed over.
     Cache = 7,
+    /// Calls merged into the scopes held before them.
+    Merged = 8,
 }
 
 /// How many kinds [`COUNTS`] counts.
-const COUNTED: usize = 8;
+const COUNTED: usize = 9;
 
 /// What was counted since the meter last spoke.
 static COUNTS: [AtomicU64; COUNTED] = [const { AtomicU64::new(0) }; COUNTED];
@@ -460,6 +546,12 @@ pub fn counted(read: &Read) {
     tally(Counted::Full, read.full);
     tally(Counted::AnyAccess, read.any_access);
     tally(Counted::Textures, read.textures);
+}
+
+/// Counts a call of global barriers merged into the scopes held before
+/// it, `RAVANA_MERGE_BARRIERS`.
+pub fn merged_call() {
+    tally(Counted::Merged, 1);
 }
 
 /// Counts a wait for earlier work recorded, or a cache action passed over
@@ -491,7 +583,8 @@ fn speak(frames: u64, _long: bool) {
         textures = %per(Counted::Textures),
         waits = %per(Counted::Waits),
         cache = %per(Counted::Cache),
-        "the title's barriers per frame, passed with their own scopes (RAVANA_TITLE_BARRIERS)"
+        merged = %per(Counted::Merged),
+        "the title's barriers per frame, passed with their own scopes (RAVANA_TITLE_BARRIERS), and the calls merged into those held before them (RAVANA_MERGE_BARRIERS)"
     );
 }
 

@@ -464,7 +464,9 @@ fn start(config: &Config) -> Result<ExitCode> {
 }
 
 /// The screen for `config`, the game found, its saves and the downloads
-/// here read, its first setting this build honours chosen; and where the
+/// here read, the BCPack tables put in place as a start would put them,
+/// from the copy this program carries or a file left where a download
+/// lands, its first setting this build honours chosen; and where the
 /// game's build comes once read.
 fn open(config: &Config) -> (Screen, Receiver<Build>) {
     let found = find_game(config);
@@ -480,7 +482,7 @@ fn open(config: &Config) -> (Screen, Receiver<Build>) {
         Some((_, executable)) => (Build::Reading, read_build(executable.clone())),
         None => (Build::Unread, mpsc::channel().1),
     };
-    let tables = crate::tables::ready(config);
+    let tables = crate::tables::ensure(config) != Found::Missing;
     let screen = Screen {
         config: config.clone(),
         pc: Pc::look(),
@@ -616,12 +618,18 @@ fn show(screen: &mut Screen, keys: &Keys, surface: &Surface, build: &Receiver<Bu
             Next::Stay => {}
             Next::Import => {
                 let _ = console.write_all(redraw.clear(columns).as_bytes());
-                looked(screen, &crate::tables::places(), crate::get::fetch_tables);
+                looked(
+                    screen,
+                    &crate::tables::places(),
+                    crate::tables::carried(),
+                    crate::get::fetch_tables,
+                );
                 while keys.next(Duration::ZERO).is_some() {}
                 let _ = console.write_all(b"\x1b[?25l");
                 drawn.clear();
             }
-            Next::Play if !may_start(screen, &crate::tables::places()) => {}
+            Next::Play
+                if !may_start(screen, &crate::tables::places(), crate::tables::carried()) => {}
             Next::Fetch(extra) => {
                 let _ = console.write_all(redraw.clear(columns).as_bytes());
                 fetched(screen, extra, crate::get::fetch);
@@ -653,15 +661,27 @@ fn fetched(screen: &mut Screen, extra: Extra, fetch: Fetch) {
 /// The work of downloading the BCPack tables into a home's data folder.
 type Download = fn(&Config) -> Result<()>;
 
-/// Looks for the BCPack tables in `folders`, as Enter on their row asks,
-/// and imports the first file that is them, or downloads them with
+/// Looks for the BCPack tables, as Enter on their row asks: copies
+/// `carried`, the copy this program carries, when it is them, else imports
+/// the first file in `folders` that is them, or downloads them with
 /// `download` when none is; the news says where they came from, or why
 /// they are still not here and what to do.
-fn looked(screen: &mut Screen, folders: &[PathBuf], download: Download) {
-    let found =
-        crate::tables::find_or_import(&screen.config, folders, (TABLES_BYTES, TABLES_SHA256));
+fn looked(screen: &mut Screen, folders: &[PathBuf], carried: Option<&[u8]>, download: Download) {
+    let found = crate::tables::find_or_import(
+        &screen.config,
+        folders,
+        (TABLES_BYTES, TABLES_SHA256),
+        carried,
+    );
     screen.news = Some(match found {
         Ok(Found::Ready) => (Tone::Done, String::from("The BCPack tables are ready.")),
+        Ok(Found::Carried) => (
+            Tone::Done,
+            format!(
+                "The BCPack tables are ready: copied from {}.",
+                crate::tables::CARRIED
+            ),
+        ),
         Ok(Found::Imported(from)) => (
             Tone::Done,
             format!(
@@ -685,12 +705,20 @@ fn looked(screen: &mut Screen, folders: &[PathBuf], download: Download) {
 }
 
 /// Whether a start may go on: the BCPack tables imported and checked, or
-/// imported now, without a word, from the first file in `folders` that is
-/// them; else the news says why not and what to do, and the screen stays.
-fn may_start(screen: &mut Screen, folders: &[PathBuf]) -> bool {
-    let found =
-        crate::tables::find_or_import(&screen.config, folders, (TABLES_BYTES, TABLES_SHA256));
-    screen.tables = matches!(found, Ok(Found::Ready | Found::Imported(_)));
+/// copied now, without a word, from `carried`, the copy this program
+/// carries, or imported from the first file in `folders` that is them;
+/// else the news says why not and what to do, and the screen stays.
+fn may_start(screen: &mut Screen, folders: &[PathBuf], carried: Option<&[u8]>) -> bool {
+    let found = crate::tables::find_or_import(
+        &screen.config,
+        folders,
+        (TABLES_BYTES, TABLES_SHA256),
+        carried,
+    );
+    screen.tables = matches!(
+        found,
+        Ok(Found::Ready | Found::Carried | Found::Imported(_))
+    );
     if !screen.tables {
         screen.news = Some((
             Tone::Failed,
@@ -1575,7 +1603,7 @@ pub(crate) mod tests {
         assert_eq!(answer(&mut screen, Key::Enter), Next::Import);
         let empty = tempfile::tempdir().unwrap();
         let folders = vec![empty.path().to_path_buf()];
-        looked(&mut screen, &folders, unpublished);
+        looked(&mut screen, &folders, None, unpublished);
         let (tone, words) = screen.news.clone().unwrap();
         assert_eq!(tone, Tone::Failed);
         assert!(
@@ -1591,7 +1619,7 @@ pub(crate) mod tests {
         );
         assert!(!words.contains("Downloads"), "{words}");
         assert!(!screen.tables);
-        assert!(!may_start(&mut screen, &folders));
+        assert!(!may_start(&mut screen, &folders, None));
         let (tone, words) = screen.news.clone().unwrap();
         assert_eq!(tone, Tone::Failed);
         assert!(
@@ -1599,7 +1627,7 @@ pub(crate) mod tests {
             "{words}"
         );
         assert!(words.contains("run ravana get bcpack"), "{words}");
-        looked(&mut screen, &folders, downloaded);
+        looked(&mut screen, &folders, None, downloaded);
         let (tone, words) = screen.news.clone().unwrap();
         assert_eq!(tone, Tone::Done);
         assert_eq!(

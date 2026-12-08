@@ -102,6 +102,10 @@ pub const LEAD_IN: &str = "lead-in";
 /// The stretch of the title's barriers before a list's first work.
 pub const FIRST_BARRIERS: &str = "title barriers before work";
 
+/// The stretch of the title's barriers after a list's first work, up to
+/// the work after them.
+pub const BETWEEN_BARRIERS: &str = "title barriers between work";
+
 impl Program {
     /// Whether it is `other`.
     fn same(&self, other: &Self) -> bool {
@@ -263,6 +267,34 @@ fn leads(running: Option<&Program>, program: &Program) -> bool {
         return true;
     }
     running.is_none_or(|running| running.same(&Program::Own(LIST_START)) || running.same(program))
+}
+
+/// What a barrier of the title's about to be recorded into a list whose
+/// running stretch is `running` is stamped as: the barriers before the
+/// list's first work while nothing but its start or such barriers ran in
+/// it, else the barriers between work, so their time stands apart from
+/// the work before and after them.
+fn barrier_program(running: Option<&Program>) -> Program {
+    let leading = Program::Leading(FIRST_BARRIERS);
+    if leads(running, &leading) {
+        leading
+    } else {
+        Program::Own(BETWEEN_BARRIERS)
+    }
+}
+
+/// Before a barrier of the title's recorded into `list` on `host`, the
+/// list's stamps `stamps`: stamped as `barrier_program` says.
+pub fn barrier(host: &Host, list: &ID3D12GraphicsCommandList, stamps: &mut Option<Stamps>) {
+    if !on() {
+        return;
+    }
+    let running = stamps
+        .as_ref()
+        .and_then(|stamps| stamps.stretches.last())
+        .map(|(running, _)| running);
+    let program = barrier_program(running);
+    work(host, list, stamps, program);
 }
 
 /// Before a piece of work of `program` recorded into `list` on `host`, the

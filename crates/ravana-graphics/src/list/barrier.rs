@@ -599,15 +599,16 @@ unsafe fn laid_now(this: *mut c_void, kept: &[scopes::Scope], entries: &[scopes:
 }
 
 /// Stamps the card's clock ahead of a barrier of the title's about to be
-/// recorded on `host`, with `RAVANA_CARD_TIMES=1`, while the list did no
-/// work yet: the title's barriers before a list's first work stand as a
-/// stretch of their own (`crate::output::card_times::FIRST_BARRIERS`).
+/// recorded on `host`, with `RAVANA_CARD_TIMES=1`: the title's barriers
+/// before a list's first work stand as a stretch of their own
+/// (`crate::output::card_times::FIRST_BARRIERS`), and those after it as
+/// another up to the work after them
+/// (`crate::output::card_times::BETWEEN_BARRIERS`).
 fn time_barrier(host: &mut HostList) {
     if crate::output::card_times::on()
         && let Some(made) = crate::host::made()
     {
-        let leading = crate::output::card_times::FIRST_BARRIERS;
-        host.time_work(made, crate::output::card_times::Program::Leading(leading));
+        host.time_barrier(made);
     }
 }
 
@@ -628,9 +629,11 @@ fn title_orders(host: &mut HostList, kept: &[scopes::Scope]) {
     }
 }
 
-/// The scopes `kept` of the title's barriers recorded on the PC list of the
-/// list at `this` as one call of global barriers, the title's wait noted
-/// by the clamp and the targets as any of its barriers is.
+/// The scopes `kept` of the title's barriers given to the PC list of the
+/// list at `this` as one call of global barriers, held there with
+/// `RAVANA_MERGE_BARRIERS` until anything else is recorded and merged with
+/// a call held before it, [`HostList::title_barrier`]; the title's wait
+/// noted by the clamp and the targets as any of its barriers is.
 ///
 /// # Safety
 ///
@@ -644,9 +647,9 @@ unsafe fn scopes_now(this: *mut c_void, kept: &[scopes::Scope]) {
     host.title_call();
     host.indirect.waited();
     host.targets.waited();
-    time_barrier(host);
-    if let Ok(newer) = host.list().cast::<ID3D12GraphicsCommandList7>() {
-        scopes::record(&newer, kept);
-        title_orders(host, kept);
+    if !host.holds_barriers() {
+        time_barrier(host);
     }
+    host.title_barrier(kept);
+    title_orders(host, kept);
 }

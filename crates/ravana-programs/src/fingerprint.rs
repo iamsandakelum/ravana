@@ -98,7 +98,7 @@ mod tests {
     use std::collections::BTreeSet;
     use std::path::Path;
 
-    use super::source::outside_tests;
+    use super::source::{TestModules, outside_tests};
     use super::{Hash128, fingerprint_with, switch_names};
     use crate::emit::translate::Options;
     use crate::lower::options::NodeTests;
@@ -110,28 +110,37 @@ mod tests {
     /// The prefix of the build's own values.
     const BUILT: &str = "RAVANA_PROGRAMS_";
 
-    /// Every switch name the translator's own code quotes in the files under
-    /// `folder`: files of tests, `tests.rs` and `*_tests.rs` and those in
-    /// `tests` folders, and the test modules files end with left out.
-    fn quoted(folder: &Path, found: &mut BTreeSet<String>) {
+    /// Every source file under `folder`, by its name relative to `root`
+    /// with forward slashes, with its text.
+    fn sources(root: &Path, folder: &Path, found: &mut Vec<(String, String)>) {
         for entry in std::fs::read_dir(folder).unwrap() {
             let path = entry.unwrap().path();
-            let tests = path.file_name().is_some_and(|name| name == "tests");
             if path.is_dir() {
-                if !tests {
-                    quoted(&path, found);
-                }
-                continue;
+                sources(root, &path, found);
+            } else if path.extension().is_some_and(|extension| extension == "rs") {
+                let name = path.strip_prefix(root).unwrap().to_string_lossy();
+                found.push((
+                    name.replace('\\', "/"),
+                    std::fs::read_to_string(&path).unwrap(),
+                ));
             }
-            let file = path
-                .file_name()
-                .and_then(|name| name.to_str())
-                .unwrap_or_default();
-            if file == "tests.rs" || file.ends_with("_tests.rs") {
-                continue;
-            }
-            let whole = std::fs::read_to_string(&path).unwrap();
-            let text = outside_tests(&whole);
+        }
+    }
+
+    /// Every switch name the translator's own code quotes in the files under
+    /// `folder`: files only tests compile, by their names or as modules a
+    /// `#[cfg(test)]` line declares, and the test modules files end with
+    /// left out.
+    fn quoted(folder: &Path, found: &mut BTreeSet<String>) {
+        let mut files = Vec::new();
+        sources(folder, folder, &mut files);
+        let tests = TestModules::of(
+            files
+                .iter()
+                .map(|(name, text)| (name.as_str(), text.as_str())),
+        );
+        for (_, whole) in files.iter().filter(|(name, _)| !tests.holds(name)) {
+            let text = outside_tests(whole);
             let mut rest = text;
             while let Some(at) = rest.find(&format!("\"{SWITCH}")) {
                 let after = &rest[at + 1..];

@@ -3,8 +3,8 @@
 //! told, once what it sent has run.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use super::{Keeping, keep, keeping_of, program};
 
@@ -22,7 +22,10 @@ fn reads_the_switch() {
 /// On the card, in the tests' turn at it and with the program compiled
 /// first: while wanted the counting program is sent and runs, and, told to
 /// stop, the thread waits for what it sent and ends; while not wanted
-/// nothing is sent.
+/// nothing is sent. The thread is told to stop only once it asked twice
+/// whether it is wanted, within ten seconds, then a while after, as
+/// making its queue and lists can take longer than the while itself when
+/// other work loads the machine.
 #[test]
 fn the_card_is_kept_busy_while_wanted() {
     let _turn = crate::tests::host::CARD
@@ -35,7 +38,17 @@ fn the_card_is_kept_busy_while_wanted() {
     for (wanted, time) in [(true, 300), (false, 50)] {
         let stop = Arc::new(AtomicBool::new(false));
         let told = Arc::clone(&stop);
-        let kept = std::thread::spawn(move || keep(host, &move || wanted, &told));
+        let asked = Arc::new(AtomicU64::new(0));
+        let counted = Arc::clone(&asked);
+        let wants = move || {
+            counted.fetch_add(1, Ordering::Relaxed);
+            wanted
+        };
+        let kept = std::thread::spawn(move || keep(host, &wants, &told));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while asked.load(Ordering::Relaxed) < 2 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
         std::thread::sleep(Duration::from_millis(time));
         stop.store(true, Ordering::Relaxed);
         let sent = kept.join().unwrap();

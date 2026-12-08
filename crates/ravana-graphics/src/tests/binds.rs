@@ -464,6 +464,7 @@ fn pipeline(host: &Host, read: [bool; 3]) -> HostPipeline {
         key: "bench".to_owned(),
         summary: String::new(),
         folded: OnceLock::new(),
+        runs: Default::default(),
     }
 }
 

@@ -8,8 +8,8 @@
 //! fault asks for them first ([`land_over`]).
 //!
 //! Some landings go in at once, as before:
-//! - the game's read-back rings, which their own class lands with
-//!   `RAVANA_READBACKS=1`; the switch does nothing without that class;
+//! - the game's read-back rings, which their own class lands unless
+//!   `RAVANA_READBACKS=0`; the switch does nothing without that class;
 //! - a 64 KiB block touched in the last [`HOT_FRAMES`] frames, which both
 //!   sides use every frame;
 //! - windows, whose bytes the card reads where they lie;
@@ -40,7 +40,8 @@ use super::census::Class;
 use super::copy::Copy;
 
 /// Whether what shaders wrote lands at the game's first touch:
-/// `RAVANA_LAND_LATE`, only with 1, and only beside `RAVANA_READBACKS=1`.
+/// `RAVANA_LAND_LATE`, only with 1, and only beside read-back objects
+/// (`RAVANA_READBACKS`, on unless 0).
 static LAND_LATE: Flag = Flag::new("RAVANA_LAND_LATE", Rule::OnlyIfOne);
 
 #[cfg(test)]

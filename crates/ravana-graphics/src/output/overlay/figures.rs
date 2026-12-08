@@ -628,7 +628,7 @@ pub(super) fn gather(card: &mut Card, now: Instant) -> Figures {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Instant;
+    use std::time::{Duration, Instant};
 
     use windows::Win32::Graphics::Direct3D12::{
         D3D12_COMPUTE_PIPELINE_STATE_DESC, D3D12_SHADER_BYTECODE, ID3D12PipelineState,
@@ -686,10 +686,21 @@ void main(uint3 thread : SV_DispatchThreadID)
         run(host, &list);
     }
 
+    /// The looks the test takes after its counting groups ran, 10 ms
+    /// apart, before it runs them again.
+    const LOOKS: usize = 50;
+
+    /// The times the test runs its counting groups before it gives up.
+    const ROUNDS: usize = 4;
+
     /// On the card, the panel finds a 3D engine to read and reads how busy
-    /// the card was: nothing at the first look, then a share above none and
-    /// no more than the whole once counting groups ran on its 3D engine
-    /// between two looks.
+    /// the card was: nothing at the first look, then, once counting groups
+    /// ran on its 3D engine, a look that finds a share above none and no
+    /// more than the whole. The kernel may count the groups' running time a
+    /// while after they end, later still while other work shares the card,
+    /// so the test looks every 10 ms for half a second after the groups,
+    /// and runs them again up to four times, until one look finds them;
+    /// every share read stays within the whole.
     #[test]
     fn reads_how_busy_the_card_is() {
         let _turn = CARD
@@ -701,9 +712,23 @@ void main(uint3 thread : SV_DispatchThreadID)
         let mut card = Card::of(host);
         assert!(!card.graphics.is_empty(), "no 3D engine to read");
         assert_eq!(card.busy(Instant::now()), None);
-        count_on(host);
-        let busy = card.busy(Instant::now()).unwrap();
-        assert!(busy > 0.0 && busy <= 100.0, "{busy}");
+        let mut read = Vec::new();
+        'rounds: for _ in 0..ROUNDS {
+            count_on(host);
+            for _ in 0..LOOKS {
+                let busy = card.busy(Instant::now()).unwrap();
+                read.push(busy);
+                if busy > 0.0 {
+                    break 'rounds;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+        assert!(read.iter().any(|&busy| busy > 0.0), "{read:?}");
+        assert!(
+            read.iter().all(|&busy| (0.0..=100.0).contains(&busy)),
+            "{read:?}"
+        );
     }
 
     /// Names lose their makers' marks and words, and a clock.
