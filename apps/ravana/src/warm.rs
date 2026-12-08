@@ -1018,8 +1018,7 @@ fn warm(config: &Config, game: &Prepared, options: Options, shows: Shows<'_>) ->
     let card = Card::preferred();
     let face = Face::of(config, game, &card);
     let folder = config.cache_dir().join(BOOK_FOLDER);
-    let gpu = ravana_d3d::Gpu::new().ok();
-    let translator = crate::translation::fingerprint_on(gpu.as_ref());
+    let translator = crate::translation::fingerprint_on(ravana_d3d::Gpu::new().ok().as_ref());
     let structures = structures_kept(config.graphics.ray_tracing, |name| std::env::var(name).ok());
     let translator = with_runtime(with_structures(translator, structures), game);
     let fingerprint = fingerprint(game, &translator, &book_source(SAMPLER_ORDER.on()), &card);
@@ -1040,7 +1039,7 @@ fn warm(config: &Config, game: &Prepared, options: Options, shows: Shows<'_>) ->
             plan.current && pending_of(plan, scope_of(plan, options, &asked)).is_empty()
         })
         && (!kept || keep::unkept(&folder, &named, &books).is_empty() && !keep::over_cap(&folder))
-        && crate::shaders::all_kept(&config.cache_dir(), gpu.as_ref())
+        && crate::shaders::all_kept(&config.cache_dir(), ravana_d3d::Gpu::new().ok().as_ref())
     {
         mark_rt_cores(structures, &folder, &fingerprint);
         let outcome = found(total, (&done, &bad), &shipped).taking(began);
@@ -1172,7 +1171,10 @@ impl Work<'_> {
     /// themselves, and ends before the warm does, so play finds every shader
     /// translated as before. A warm that records the book by starting the
     /// game translates everything first, for the game to find. What it did
-    /// holds how long the translation and the books took.
+    /// holds how long the translation and the books took. The translation
+    /// makes a device of its own, which waits for any other thread's turn
+    /// at the card, so the warm's own thread holds none while it waits for
+    /// the translation.
     ///
     /// # Errors
     ///
