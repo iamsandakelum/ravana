@@ -22,6 +22,17 @@ const NAME: u8 = 0xFC;
 /// The tag of a display descriptor giving the display's serial number.
 const SERIAL: u8 = 0xFF;
 
+/// The serial numbers makers put in a base block's bytes 12 to 15 in place
+/// of one: zero, and one in every byte.
+const NO_NUMBERS: [u32; 2] = [0, 0x0101_0101];
+
+/// The first byte of a base block's detailed timings, the display's
+/// preferred mode's first among them.
+const TIMINGS: usize = 54;
+
+/// The bytes of a detailed timing or display descriptor.
+const DESCRIPTOR: usize = 18;
+
 /// The tag of a CTA-861 extension block.
 const CTA: u8 = 0x02;
 
@@ -101,9 +112,15 @@ pub struct Found {
 pub struct Edid {
     /// The display's name from its name descriptor; empty without one.
     pub name: String,
-    /// The display's serial number: its serial descriptor's text, else the
-    /// base block's number when it is not zero; empty without either.
+    /// The display's serial number as its serial descriptor writes it;
+    /// empty without one.
     pub serial: String,
+    /// The serial number its base block gives in bytes 12 to 15; none for
+    /// the numbers makers write in place of one.
+    pub number: Option<u32>,
+    /// The mode its first detailed timing gives, the one the display
+    /// prefers; none when a descriptor stands there instead.
+    pub preferred: Option<Timing>,
     /// The lowest and highest vertical rates its range limits give, in
     /// hertz.
     pub limits: Option<(u32, u32)>,
@@ -131,6 +148,28 @@ impl Edid {
             found.push(Found { evidence, range });
         }
         found
+    }
+}
+
+/// A mode as an EDID's detailed timing gives it. A detailed timing's clock
+/// stops at 655.35 MHz, so a display's fastest modes past it, 240 Hz at
+/// 2560x1600 among them, are given elsewhere.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Timing {
+    /// Its width in pixels.
+    pub width: u32,
+    /// Its height in lines.
+    pub height: u32,
+    /// Its refresh rate in hertz as a numerator and a denominator: its
+    /// pixel clock over the pixels a frame takes with its blanking.
+    pub refresh: (u32, u32),
+}
+
+impl Timing {
+    /// Its refresh rate in hertz.
+    pub fn hertz(&self) -> f64 {
+        let (numerator, denominator) = self.refresh;
+        f64::from(numerator) / f64::from(denominator.max(1))
     }
 }
 
@@ -220,21 +259,21 @@ impl Verdict {
     }
 }
 
-/// The EDID in `bytes`: its base block's name, range limits and continuous
-/// frequency, and the variable refresh blocks its CTA-861 and DisplayID
-/// extensions hold; none without a whole base block.
+/// The EDID in `bytes`: its base block's name, serial numbers, preferred
+/// mode, range limits and continuous frequency, and the variable refresh
+/// blocks its CTA-861 and DisplayID extensions hold; none without a whole
+/// base block.
 pub fn parse(bytes: &[u8]) -> Option<Edid> {
     let base: &[u8; BLOCK] = bytes.get(..BLOCK)?.try_into().ok()?;
+    let number = u32::from_le_bytes([base[12], base[13], base[14], base[15]]);
     let mut edid = Edid {
         continuous: base[18] == 1 && base[19] >= 4 && base[24] & 1 != 0,
+        number: (!NO_NUMBERS.contains(&number)).then_some(number),
+        preferred: timing(&base[TIMINGS..TIMINGS + DESCRIPTOR]),
         ..Edid::default()
     };
-    for descriptor in base[54..126].as_chunks::<18>().0 {
+    for descriptor in base[TIMINGS..126].as_chunks::<DESCRIPTOR>().0 {
         read_descriptor(descriptor, &mut edid);
-    }
-    let number = u32::from_le_bytes([base[12], base[13], base[14], base[15]]);
-    if edid.serial.is_empty() && number != 0 {
-        edid.serial = number.to_string();
     }
     for index in 1..=usize::from(base[126]) {
         let Some(block) = bytes
@@ -268,6 +307,38 @@ fn read_descriptor(descriptor: &[u8], edid: &mut Edid) {
         }
         _ => {}
     }
+}
+
+/// The mode the detailed timing `descriptor` gives: its pixel clock in
+/// tens of kilohertz in its first two bytes, its width and horizontal
+/// blanking in the next three, its height and vertical blanking in the
+/// three after; none for a display descriptor, whose clock is zero, and
+/// for an interlaced mode, which Ravana never offers.
+fn timing(descriptor: &[u8]) -> Option<Timing> {
+    let &[
+        clock_low,
+        clock_high,
+        width,
+        h_blank,
+        h_high,
+        height,
+        v_blank,
+        v_high,
+        ..,
+    ] = descriptor
+    else {
+        return None;
+    };
+    let clock = u32::from(u16::from_le_bytes([clock_low, clock_high])) * 10_000;
+    let joined = |low: u8, high: u8| u32::from(low) | (u32::from(high & 0xF) << 8);
+    let (width, height) = (joined(width, h_high >> 4), joined(height, v_high >> 4));
+    let total = (width + joined(h_blank, h_high)) * (height + joined(v_blank, v_high));
+    let interlaced = descriptor.get(17).is_some_and(|flags| flags & 0x80 != 0);
+    (clock > 0 && width > 0 && height > 0 && !interlaced).then_some(Timing {
+        width,
+        height,
+        refresh: (clock, total),
+    })
 }
 
 /// The text of the display descriptor `descriptor`: its bytes from the

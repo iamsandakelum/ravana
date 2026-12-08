@@ -8,6 +8,7 @@ mod error;
 pub mod graphics;
 pub mod guard;
 pub mod logging;
+pub mod monitor;
 pub mod output;
 pub mod overlay;
 pub mod panel;

@@ -27,10 +27,6 @@ use windows::core::Interface;
 
 use crate::{D3dError, D3dResult};
 
-mod monitor;
-
-pub use monitor::{Driver, Identity, Monitor, Reason, Resolved, monitors, resolve};
-
 /// A graphics vendor, identified by its PCI vendor id.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Vendor {
@@ -55,6 +51,19 @@ impl Vendor {
             0x8086 => Self::Intel,
             0x1414 => Self::Microsoft,
             other => Self::Other(other),
+        }
+    }
+}
+
+impl Vendor {
+    /// Its PCI vendor id.
+    pub const fn pci_id(self) -> u32 {
+        match self {
+            Self::Nvidia => 0x10DE,
+            Self::Amd => 0x1002,
+            Self::Intel => 0x8086,
+            Self::Microsoft => 0x1414,
+            Self::Other(id) => id,
         }
     }
 }
@@ -220,6 +229,9 @@ pub struct Adapter {
     pub name: String,
     /// The vendor.
     pub vendor: Vendor,
+    /// Its locally unique id, which Windows' display configuration gives
+    /// the displays it drives, for as long as the PC runs.
+    pub luid: u64,
     /// The PCI device id.
     pub device_id: u32,
     /// Dedicated video memory in bytes.
@@ -354,6 +366,8 @@ fn describe(adapter: &IDXGIAdapter4, preference: u32) -> D3dResult<Adapter> {
         preference,
         name: wide_text(&description.Description),
         vendor: Vendor::from_pci_id(description.VendorId),
+        luid: (u64::from(description.AdapterLuid.HighPart.cast_unsigned()) << 32)
+            | u64::from(description.AdapterLuid.LowPart),
         device_id: description.DeviceId,
         dedicated_video_memory: u64::try_from(description.DedicatedVideoMemory).unwrap_or(0),
         shared_system_memory: u64::try_from(description.SharedSystemMemory).unwrap_or(0),

@@ -7,12 +7,12 @@ use std::fmt::Write as _;
 use std::path::Path;
 
 use ravana_core::Config;
+use ravana_core::monitor::Monitor;
 use ravana_core::panel::{self, Mark, Piece, Tone};
 use ravana_core::sheet::{Row, Sheet};
-use ravana_d3d::probe::{self, Adapter, Capabilities, Output, Vendor};
+use ravana_d3d::probe::{self, Adapter, Capabilities, Vendor};
 use ravana_formats::bcpack::{TABLES_FILE, TABLES_SHA256};
 use ravana_sys::cpu::{self, CoreLayout, Extension};
-use ravana_sys::display::{self, Target};
 use ravana_sys::memory::{self, MemoryStatus};
 use ravana_sys::os::{self, OsVersion};
 use ravana_sys::power::{self, PowerSource};
@@ -81,9 +81,8 @@ struct Facts {
     /// The graphics cards in Windows' order of preference, or why they
     /// could not be listed.
     cards: Result<Vec<Adapter>, String>,
-    /// The displays the cards drive, by the device names Windows gives
-    /// them, as Windows' display configuration describes them.
-    displays: Vec<(String, Target)>,
+    /// The displays on the desktop, the main one first.
+    monitors: Vec<Monitor>,
     /// The hardware-accelerated scheduling switch, when it is set.
     scheduling: Option<u32>,
     /// The game.
@@ -162,16 +161,11 @@ pub(crate) fn run(config: &Config) -> Sheet {
 /// Reads what the checks need of the PC, the cards and the dump.
 fn probe(config: &Config) -> Facts {
     let cards = probe::adapters().map_err(|error| error.to_string());
-    let displays = cards
-        .iter()
-        .flatten()
-        .filter(|card| !card.software)
-        .flat_map(|card| &card.outputs)
-        .filter_map(|output| {
-            display::target(&output.device_name, "")
-                .map(|target| (output.device_name.clone(), target))
-        })
-        .collect();
+    let vendor = cards
+        .as_deref()
+        .ok()
+        .and_then(preferred)
+        .map_or(0, |(card, _)| card.vendor.pci_id());
     Facts {
         console: config.console.name().to_owned(),
         windows: os::version(),
@@ -189,7 +183,7 @@ fn probe(config: &Config) -> Facts {
         power: power::source(),
         sound: ravana_sys::audio::default_playback().map_err(|error| error.to_string()),
         cards,
-        displays,
+        monitors: crate::pc::monitors(vendor),
         scheduling: registry::read_dword(GRAPHICS_DRIVERS_KEY, "HwSchMode"),
         game: game(config),
         home: words::shown_path(&config.home),
@@ -285,7 +279,7 @@ fn report(facts: &Facts) -> Report {
     system.push(sound_row(&facts.sound));
     report.block(system);
     report.block(graphics_rows(&facts.cards, facts.scheduling));
-    report.block(display_rows(&facts.cards, &facts.displays));
+    report.block(display_rows(&facts.cards, &facts.monitors));
     report.block(game_rows(&facts.game));
     report.block(vec![
         home_row(&facts.home, facts.home_refused.as_deref()),
@@ -753,24 +747,20 @@ fn scheduling_row(switch: Option<u32>) -> Row {
     }
 }
 
-/// The display rows: each display a card drives, with its mode, its name
-/// and the card, then whether the card the game runs on drives one itself.
-fn display_rows(cards: &Result<Vec<Adapter>, String>, displays: &[(String, Target)]) -> Vec<Row> {
-    let Ok(cards) = cards else {
-        return Vec::new();
-    };
+/// The display rows: each display on the desktop with who it is, its
+/// desktop's mode, its native size, the modes it lists and the card that
+/// drives it, each followed by the path its frames take from the card the
+/// game runs on.
+fn display_rows(cards: &Result<Vec<Adapter>, String>, monitors: &[Monitor]) -> Vec<Row> {
+    let cards = cards.as_deref().unwrap_or_default();
+    let game = preferred(cards).map(|(card, _)| card);
     let mut rows = Vec::new();
-    for card in cards.iter().filter(|card| !card.software) {
-        for output in &card.outputs {
-            let target = displays
-                .iter()
-                .find(|(device, _)| device.eq_ignore_ascii_case(&output.device_name))
-                .map(|(_, target)| target);
-            rows.push(display_row(output, target, &card.name));
+    for monitor in monitors {
+        let driver = cards.iter().find(|card| card.luid == monitor.adapter);
+        rows.push(display_row(monitor, driver));
+        if let Some(game) = game {
+            rows.push(path_row(monitor, game, monitors.len() > 1));
         }
-    }
-    if let Some((card, _)) = preferred(cards) {
-        rows.push(path_row(card));
     }
     rows
 }
@@ -786,47 +776,75 @@ fn display_number(device: &str) -> Option<&str> {
     .then_some(number)
 }
 
-/// A display's row: its number, its size and refresh rate, the name its
-/// EDID gives, and the card that drives it.
-fn display_row(output: &Output, target: Option<&Target>, card: &str) -> Row {
-    let name = display_number(&output.device_name).map_or_else(
+/// A display's row, named by the number Windows gives it now: who it is
+/// across starts, its desktop's mode, its native size, how many modes it
+/// lists, and `driver`, the card that drives it.
+fn display_row(monitor: &Monitor, driver: Option<&Adapter>) -> Row {
+    let name = display_number(&monitor.device).map_or_else(
         || String::from("display"),
         |number| format!("display {number}"),
     );
-    let mut mode = format!("{}x{}", output.width, output.height);
-    if let Some(hertz) = target.and_then(Target::hertz) {
-        let _ = write!(mode, " @ {hertz:.0} Hz");
+    let desktop = monitor.desktop();
+    let mut mode = format!("{}x{}", desktop.width, desktop.height);
+    if desktop.hertz > 0 {
+        let _ = write!(mode, " @ {} Hz", desktop.hertz);
     }
-    let mut text = vec![plain(mode)];
-    if let Some(edid) = target
-        .map(|target| panel::clean(target.name.trim()))
-        .filter(|edid| !edid.is_empty())
-    {
-        text.extend([dot(), plain(edid)]);
+    let mut text = vec![
+        plain(panel::clean(&monitor.id.to_string())),
+        dot(),
+        plain(mode),
+    ];
+    if let Some(native) = monitor.native {
+        text.extend([
+            dot(),
+            quiet("native "),
+            plain(format!("{}x{}", native.width, native.height)),
+        ]);
     }
-    text.extend([dot(), quiet("on the "), plain(panel::clean(card))]);
+    match monitor.modes.len() {
+        0 => {}
+        1 => text.extend([dot(), plain("1 mode")]),
+        count => text.extend([dot(), plain(format!("{count} modes"))]),
+    }
+    if let Some(card) = driver {
+        text.extend([dot(), quiet("on the "), plain(panel::clean(&card.name))]);
+    }
     Row::status(Mark::Info, &name, text)
 }
 
-/// The path row: whether the card the game runs on drives a display
-/// itself, so that frames go straight to it.
-fn path_row(card: &Adapter) -> Row {
-    if card.outputs.iter().any(|output| output.attached_to_desktop) {
+/// The path row of `monitor`: whether `game`, the card the game runs on,
+/// drives it, so that frames go straight to it. Where another card drives
+/// it, the PC's own panel is handed to `game` in Ravana's full screen by
+/// Advanced Optimus, which another display attached, when `others`, may
+/// keep from happening; a monitor's port is wired to the other card, which
+/// is a warning.
+fn path_row(monitor: &Monitor, game: &Adapter, others: bool) -> Row {
+    let card = panel::clean(&game.name);
+    if monitor.adapter == game.luid {
         Row::status(
             Mark::Done,
             "path",
             vec![plain(
-                "the card drives a display itself: frames go straight to it",
+                "the card the game runs on drives it: frames go straight to it",
             )],
         )
+    } else if monitor.id.built_in {
+        let mut words = format!(
+            "another card drives it at the desktop: in Ravana's full screen, Advanced Optimus \
+             hands it to the {card}"
+        );
+        if others {
+            words.push_str(", though another display attached may keep it from doing so");
+        }
+        Row::status(Mark::Info, "path", vec![plain(words)])
     } else {
         Row::status(
-            Mark::Info,
+            Mark::Warning,
             "path",
             vec![plain(format!(
-                "another card drives the displays: in Ravana's full screen, Advanced Optimus \
-                 hands the display to the {}",
-                panel::clean(&card.name)
+                "its port is wired to another card: Windows copies each frame across and \
+                 composes it, with no variable refresh and a little more delay; a port wired \
+                 to the {card} drives it directly"
             ))],
         )
     }
@@ -962,11 +980,11 @@ fn tables_row(tables: Tables) -> Row {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use ravana_core::monitor::{Mode, Monitor, MonitorId};
     use ravana_core::panel::{Mark, PLAIN, Tone, stray_glyphs};
     use ravana_core::sheet::{Row, Sheet};
     use ravana_d3d::probe::{Adapter, Capabilities, DriverVersion, Output, Vendor};
     use ravana_sys::cpu::{CoreLayout, Extension};
-    use ravana_sys::display::{Link, Target};
     use ravana_sys::memory::MemoryStatus;
     use ravana_sys::os::OsVersion;
     use ravana_sys::power::PowerSource;
@@ -975,6 +993,27 @@ pub(crate) mod tests {
 
     /// Bytes in a gibibyte.
     const GIB: f64 = 1_073_741_824.0;
+
+    /// The LUID the made-up cards' first takes, the rest following in
+    /// Windows' order of preference.
+    const FIRST_LUID: u64 = 0xA000;
+
+    /// The sizes the README's PC's panel lists, each at four rates.
+    const PANEL_SIZES: [(u32, u32); 13] = [
+        (2560, 1600),
+        (2560, 1440),
+        (2048, 1280),
+        (1920, 1200),
+        (1920, 1080),
+        (1680, 1050),
+        (1600, 1000),
+        (1600, 900),
+        (1440, 900),
+        (1366, 768),
+        (1280, 1024),
+        (1280, 800),
+        (1280, 720),
+    ];
 
     /// `gib` gibibytes in bytes.
     #[expect(
@@ -1030,6 +1069,7 @@ pub(crate) mod tests {
             preference,
             name: String::from(name),
             vendor,
+            luid: FIRST_LUID + u64::from(preference),
             device_id: 0,
             dedicated_video_memory: memory,
             shared_system_memory: gib(15.8),
@@ -1041,7 +1081,7 @@ pub(crate) mod tests {
         }
     }
 
-    /// The README's PC's own display.
+    /// The README's PC's own display, as DXGI lists it.
     fn display() -> Output {
         Output {
             device_name: String::from(r"\\.\DISPLAY1"),
@@ -1051,8 +1091,9 @@ pub(crate) mod tests {
         }
     }
 
-    /// The README's PC's cards: the RTX 5070 Laptop GPU driving its own
-    /// display, the processor's own graphics and the software card.
+    /// The README's PC's cards: the RTX 5070 Laptop GPU, the processor's
+    /// own graphics driving its own display at the desktop, and the
+    /// software card.
     fn cards() -> Vec<Adapter> {
         vec![
             card(
@@ -1062,7 +1103,7 @@ pub(crate) mod tests {
                 gib(7.7),
                 [32, 0, 16, 2147],
                 true,
-                vec![display()],
+                Vec::new(),
             ),
             card(
                 1,
@@ -1071,7 +1112,7 @@ pub(crate) mod tests {
                 128 << 20,
                 [32, 0, 101, 7076],
                 true,
-                Vec::new(),
+                vec![display()],
             ),
             card(
                 2,
@@ -1083,6 +1124,52 @@ pub(crate) mod tests {
                 Vec::new(),
             ),
         ]
+    }
+
+    /// A made-up monitor with the identity `id`, called `device` in this
+    /// start, driven by the card of preference `card`, at `size` and
+    /// `hertz`, listing each of `sizes` at four rates.
+    fn monitor(
+        id: MonitorId,
+        device: &str,
+        card: u32,
+        (size, hertz): ((u32, u32), u32),
+        sizes: &[(u32, u32)],
+    ) -> Monitor {
+        let modes: Vec<Mode> = sizes
+            .iter()
+            .flat_map(|&(width, height)| {
+                [hertz, 165, 120, 60].map(|hertz| Mode {
+                    width,
+                    height,
+                    hertz,
+                })
+            })
+            .collect();
+        Monitor {
+            id,
+            device: String::from(device),
+            adapter: FIRST_LUID + u64::from(card),
+            place: (0, 0),
+            size,
+            primary: true,
+            refresh: (hertz, 1),
+            native: modes.first().copied(),
+            modes,
+            vrr: Some((48, hertz)),
+        }
+    }
+
+    /// The README's PC's own panel, which the processor's graphics drive
+    /// at the desktop.
+    fn panel() -> Monitor {
+        monitor(
+            MonitorId::new("NE160QDM-NZC", "BOE0CFB", "", None, "4&10a&0&UID1", true),
+            r"\\.\DISPLAY1",
+            1,
+            ((2560, 1600), 240),
+            &PANEL_SIZES,
+        )
     }
 
     /// The README's PC: its cards and display, the game found beside
@@ -1113,18 +1200,7 @@ pub(crate) mod tests {
             power: PowerSource::Mains,
             sound: Ok(Some(String::from("Speakers (Realtek(R) Audio)"))),
             cards: Ok(cards()),
-            displays: vec![(
-                display().device_name,
-                Target {
-                    size: (2560, 1600),
-                    refresh: (240, 1),
-                    link: Link::Internal,
-                    name: String::from("NE160QDM-NZC"),
-                    product: None,
-                    technology: 0x8000_0000,
-                    edid: None,
-                },
-            )],
+            monitors: vec![panel()],
             scheduling: None,
             game: Game::Found {
                 folder: String::from(r"D:\Games\MyDump"),
@@ -1327,6 +1403,78 @@ pub(crate) mod tests {
                 .iter()
                 .all(|line| !line.contains("the title") && !line.contains("7952987A"))
         );
+    }
+
+    /// Each display gets a row with who it is, its modes and the card that
+    /// drives it, then its path: straight from the card the game runs on,
+    /// the panel another card drives handed over in full screen, which
+    /// another display may keep from happening, and a warning for a
+    /// monitor whose port is wired to the other card.
+    #[test]
+    fn lists_each_monitor_with_its_card() {
+        let mut studio = monitor(
+            MonitorId::new("Studio 27", "ABC1234", "A1B2C3D4", None, "", false),
+            r"\\.\DISPLAY3",
+            0,
+            ((3440, 1440), 100),
+            &[(3440, 1440), (2560, 1440)],
+        );
+        studio.place = (2560, 0);
+        studio.primary = false;
+        let mut desk = monitor(
+            MonitorId::new("Desk 24", "DEF5678", "", None, "5&20b&0&UID7", false),
+            r"\\.\DISPLAY4",
+            1,
+            ((1920, 1080), 60),
+            &[(1920, 1080)],
+        );
+        desk.place = (-1920, 0);
+        desk.primary = false;
+        desk.native = None;
+        let mut facts = fixture();
+        facts.monitors = vec![panel(), studio, desk];
+        assert_eq!(
+            row(&facts, "display 3"),
+            Some((
+                Mark::Info,
+                String::from(
+                    "Studio 27 (ABC1234#A1B2C3D4) · 3440x1440 @ 100 Hz · native 3440x1440 · \
+                     8 modes · on the NVIDIA GeForce RTX 5070 Laptop GPU"
+                )
+            ))
+        );
+        assert_eq!(
+            row(&facts, "display 4"),
+            Some((
+                Mark::Info,
+                String::from(
+                    "Desk 24 (DEF5678@5&20b&0&UID7) · 1920x1080 @ 60 Hz · 4 modes · on the \
+                     Intel(R) UHD Graphics"
+                )
+            ))
+        );
+        let shown = lines(&facts);
+        let paths: Vec<&str> = shown
+            .iter()
+            .filter(|line| {
+                line.chars()
+                    .skip(2)
+                    .collect::<String>()
+                    .starts_with("path ")
+            })
+            .map(String::as_str)
+            .collect();
+        assert_eq!(paths.len(), 3, "{shown:#?}");
+        assert!(paths[0].starts_with("» path"), "{}", paths[0]);
+        assert!(paths[0].ends_with(
+            "hands it to the NVIDIA GeForce RTX 5070 Laptop GPU, though another display \
+             attached may keep it from doing so"
+        ));
+        assert!(paths[1].starts_with("√ path"), "{}", paths[1]);
+        assert!(paths[1].ends_with("drives it: frames go straight to it"));
+        assert!(paths[2].starts_with("! path"), "{}", paths[2]);
+        assert!(paths[2].contains("its port is wired to another card"));
+        assert_eq!(report(&facts).worst(), Mark::Warning);
     }
 
     /// The README shows the doctor's sheet of its reference PC exactly as

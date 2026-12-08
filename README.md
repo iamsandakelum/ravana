@@ -234,9 +234,11 @@ the PC above:
 │               within it                                                      │
 │ » scheduling  not set: Windows' default for this driver applies              │
 ├──────────────────────────────────────────────────────────────────────────────┤
-│ » display 1   2560x1600 @ 240 Hz · NE160QDM-NZC · on the NVIDIA GeForce RTX  │
+│ » display 1   NE160QDM-NZC (BOE0CFB, built-in) · 2560x1600 @ 240 Hz · native │
+│               2560x1600 · 52 modes · on the Intel(R) UHD Graphics            │
+│ » path        another card drives it at the desktop: in Ravana's full        │
+│               screen, Advanced Optimus hands it to the NVIDIA GeForce RTX    │
 │               5070 Laptop GPU                                                │
-│ √ path        the card drives a display itself: frames go straight to it     │
 ├──────────────────────────────────────────────────────────────────────────────┤
 │ √ game        D:\Games\MyDump · the folder ravana.exe is in · only read,     │
 │               never written                                                  │
@@ -298,7 +300,9 @@ The commands here are for Command Prompt, in the folder that holds
 
 `doctor` only reads. It reports:
 - your Windows version, processor and memory;
-- what your graphics card supports, and which card is driving your display;
+- what your graphics card supports;
+- each display with its id, its modes, the card driving it and whether
+  frames go straight to it;
 - which playback device the game's sound goes to;
 - whether your dump is the supported build.
 

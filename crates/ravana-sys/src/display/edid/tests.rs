@@ -324,17 +324,60 @@ fn words() {
     assert_eq!(Connector::Panel.words(), "built-in panel");
 }
 
-/// A display's serial number is its serial descriptor's text, else the
-/// base block's number when it is not zero, else nothing.
+/// A display's serial number reads from its base block's bytes 12 to 15
+/// and from its serial descriptor, each on its own; 0 and 0x01010101,
+/// which makers write in place of a number, read as none.
 #[test]
-fn reads_the_serial() {
+fn serial_numbers_read_from_both_places() {
     let mut block = base(4, 1, (0x0C, 48, 240), 0);
-    assert_eq!(parse(&block).unwrap().serial, "");
-    block[12..16].copy_from_slice(&0x0102_0304_u32.to_le_bytes());
-    assert_eq!(parse(&block).unwrap().serial, "16909060");
+    let read = parse(&block).unwrap();
+    assert_eq!((read.number, read.serial.as_str()), (None, ""));
+    block[12..16].copy_from_slice(&0x1234_ABCD_u32.to_le_bytes());
+    assert_eq!(parse(&block).unwrap().number, Some(0x1234_ABCD));
+    for none in [0_u32, 0x0101_0101] {
+        block[12..16].copy_from_slice(&none.to_le_bytes());
+        assert_eq!(parse(&block).unwrap().number, None);
+    }
     let mut descriptor = [0_u8; 18];
     descriptor[3] = 0xFF;
     descriptor[5..13].copy_from_slice(b"SN12345\n");
     block[108..126].copy_from_slice(&descriptor);
-    assert_eq!(parse(&block).unwrap().serial, "SN12345");
+    block[12..16].copy_from_slice(&7_u32.to_le_bytes());
+    let read = parse(&block).unwrap();
+    assert_eq!((read.number, read.serial.as_str()), (Some(7), "SN12345"));
+    assert_eq!(read.name, "NE160");
+}
+
+/// A detailed timing of `clock` tens of kilohertz for `width` and `height`
+/// pixels, each with its blanking.
+fn timing(clock: u16, (width, h_blank): (u16, u16), (height, v_blank): (u16, u16)) -> [u8; 18] {
+    let low = |value: u16| u8::try_from(value & 0xFF).unwrap();
+    let high = |value: u16| u8::try_from(value >> 8).unwrap();
+    let mut descriptor = [0_u8; 18];
+    descriptor[..2].copy_from_slice(&clock.to_le_bytes());
+    descriptor[2] = low(width);
+    descriptor[3] = low(h_blank);
+    descriptor[4] = (high(width) << 4) | high(h_blank);
+    descriptor[5] = low(height);
+    descriptor[6] = low(v_blank);
+    descriptor[7] = (high(height) << 4) | high(v_blank);
+    descriptor
+}
+
+/// The first detailed timing gives the preferred mode: 2560x1600 with 80
+/// pixels and 100 lines of blanking at 538.56 MHz is 120 Hz, the fastest a
+/// detailed timing's clock reaches at that size; an interlaced one, or a
+/// descriptor in its place, gives none.
+#[test]
+fn the_preferred_timing_reads_its_mode() {
+    let mut block = base(4, 1, (0x0C, 48, 240), 0);
+    assert_eq!(parse(&block).unwrap().preferred, None);
+    block[54..72].copy_from_slice(&timing(53_856, (2560, 80), (1600, 100)));
+    let preferred = parse(&block).unwrap().preferred.unwrap();
+    assert_eq!((preferred.width, preferred.height), (2560, 1600));
+    assert!((preferred.hertz() - 120.0).abs() < 1e-9, "{preferred:?}");
+    block[54..72].copy_from_slice(&timing(14_850, (1920, 280), (1080, 45)));
+    assert!((parse(&block).unwrap().preferred.unwrap().hertz() - 60.0).abs() < 1e-9);
+    block[71] = 0x80;
+    assert_eq!(parse(&block).unwrap().preferred, None);
 }

@@ -1,10 +1,13 @@
 //! What Ravana knows of this PC when it shows the settings: the graphics
-//! card the game runs on, its memory and driver, and the main display with
-//! its refresh rate. What a setting at `auto` comes to on this PC is read
-//! from them, as the game's process reads it.
+//! card the game runs on, its memory and driver, the main display with its
+//! refresh rate, and every display on the desktop as a start chooses among
+//! them. What a setting at `auto` comes to on this PC is read from them, as
+//! the game's process reads it.
 
 use ravana_core::graphics::RtxSeries;
+use ravana_core::monitor::{Mode, Monitor, MonitorId};
 use ravana_d3d::probe;
+use ravana_sys::display::{self, Link, Product};
 
 /// This PC, as the settings see it.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -31,7 +34,7 @@ impl Pc {
         let output = probe::main_output();
         let refresh = output
             .as_ref()
-            .and_then(|output| ravana_sys::display::target(&output.device_name, ""))
+            .and_then(|output| display::target(&output.device_name, ""))
             .and_then(|target| target.hertz());
         Self {
             card: card
@@ -72,11 +75,61 @@ impl Pc {
     }
 }
 
+/// Every display on the desktop now, the main one first, as a start
+/// chooses among them: who each is across starts, the card that drives it,
+/// its modes, and its variable refresh on a card of PCI vendor `vendor`,
+/// the one the game draws on.
+pub(crate) fn monitors(vendor: u32) -> Vec<Monitor> {
+    display::monitors()
+        .iter()
+        .map(|seen| monitor(seen, vendor))
+        .collect()
+}
+
+/// The display `seen`, its variable refresh judged for a card of PCI
+/// vendor `vendor`: known by the name Windows gives it, else its EDID's.
+fn monitor(seen: &display::Monitor, vendor: u32) -> Monitor {
+    let target = &seen.target;
+    let edid = target.edid.as_ref();
+    let name = if target.name.is_empty() {
+        edid.map_or("", |edid| edid.name.as_str())
+    } else {
+        target.name.as_str()
+    };
+    let mode = |mode: display::Mode| Mode {
+        width: mode.width,
+        height: mode.height,
+        hertz: mode.hertz,
+    };
+    Monitor {
+        id: MonitorId::new(
+            name,
+            &target
+                .product
+                .as_ref()
+                .map_or_else(String::new, Product::id),
+            edid.map_or("", |edid| edid.serial.as_str()),
+            edid.and_then(|edid| edid.number),
+            target.port(),
+            target.link == Link::Internal,
+        ),
+        device: seen.device.clone(),
+        adapter: seen.adapter,
+        place: seen.place,
+        size: target.size,
+        primary: seen.primary,
+        refresh: target.refresh,
+        modes: seen.modes.list.iter().copied().map(mode).collect(),
+        native: seen.modes.native.map(mode),
+        vrr: target.verdict(vendor).variable.map(|found| found.range),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use ravana_core::graphics::RtxSeries;
 
-    use super::Pc;
+    use super::{Pc, monitors};
 
     /// A PC with a card of `gigabytes`.
     fn pc(gigabytes: u64) -> Pc {
@@ -132,5 +185,26 @@ mod tests {
             assert!(width > 0 && height > 0);
         }
         assert!(here.card.as_ref().is_none_or(|name| !name.is_empty()));
+    }
+
+    /// Each display on this PC's desktop reads as a monitor whose identity
+    /// reads back from its text, at a desktop mode of its own size, with
+    /// its native mode among its modes.
+    #[test]
+    fn reads_this_pcs_monitors() {
+        for monitor in monitors(ravana_sys::display::edid::NVIDIA) {
+            let text = monitor.id.to_string();
+            assert_eq!(text.parse().ok(), Some(monitor.id.clone()), "{text}");
+            assert_eq!(
+                (monitor.desktop().width, monitor.desktop().height),
+                monitor.size
+            );
+            assert!(
+                monitor
+                    .native
+                    .is_none_or(|native| monitor.modes.contains(&native)),
+                "{monitor:?}"
+            );
+        }
     }
 }

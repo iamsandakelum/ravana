@@ -2,8 +2,10 @@
 //! describes them: the mode each shows, its refresh rate as the exact
 //! fraction it runs at, how it is connected, down to the output technology
 //! Windows gives, the name and maker its EDID gives, and what its EDID says
-//! of variable refresh, read from Windows' copy of it in the registry; and
-//! whether the PC lets frames go out between refreshes. Nothing is changed.
+//! of variable refresh, read from Windows' copy of it in the registry; every
+//! display on the desktop with the modes it lists, as a start chooses among
+//! them; and whether the PC lets frames go out between refreshes. Nothing is
+//! changed.
 
 use windows::Win32::Devices::Display::{
     DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME,
@@ -20,15 +22,14 @@ use windows::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, LUID};
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory1, DXGI_FEATURE_PRESENT_ALLOW_TEARING, IDXGIFactory1, IDXGIFactory5,
 };
-use windows::Win32::Graphics::Gdi::{
-    DEVMODEW, ENUM_CURRENT_SETTINGS, ENUM_DISPLAY_SETTINGS_FLAGS, ENUM_DISPLAY_SETTINGS_MODE,
-    EnumDisplaySettingsExW,
-};
-use windows::core::{HSTRING, Interface};
+use windows::core::Interface;
 
 use crate::wide::from_wide;
 
 pub mod edid;
+mod monitors;
+
+pub use monitors::{Mode, Modes, Monitor, monitors};
 
 /// Reads of the configuration tried while displays come and go between
 /// sizing the buffers and filling them.
@@ -36,10 +37,6 @@ const TRIES: usize = 3;
 
 /// The bit of a target's name flags set when its EDID's codes are valid.
 const EDID_IDS_VALID: u32 = 1 << 2;
-
-/// The bit of a mode's display flags set when it is interlaced,
-/// `DM_INTERLACED` of a `DEVMODE`'s `dmDisplayFlags`.
-const INTERLACED: u32 = 2;
 
 /// How a display is connected.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -93,101 +90,18 @@ pub struct Target {
     pub path: String,
 }
 
-/// A mode a display can show: its size in pixels and its refresh rate in
-/// whole hertz, as Windows' display settings list it, and whether the
-/// desktop shows it now.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Mode {
-    /// Its width in pixels.
-    pub width: u32,
-    /// Its height in pixels.
-    pub height: u32,
-    /// Its refresh rate in whole hertz.
-    pub hertz: u32,
-    /// Whether the desktop shows it now.
-    pub desktop: bool,
-}
-
-/// A mode as Windows' display settings list it, before [`tidy`]: its size,
-/// whole hertz, colour depth in bits and whether it is interlaced.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Listed {
-    /// Its width in pixels.
-    pub width: u32,
-    /// Its height in pixels.
-    pub height: u32,
-    /// Its refresh rate in whole hertz.
-    pub hertz: u32,
-    /// Its colour depth in bits a pixel.
-    pub bits: u32,
-    /// Whether it is interlaced.
-    pub interlaced: bool,
-}
-
-/// The modes the display Windows calls `device`, such as `\\.\DISPLAY1`,
-/// can show, as its display settings list them, tidied by [`tidy`] with
-/// the desktop's own marked; none when Windows lists none.
-pub fn modes(device: &str) -> Vec<Mode> {
-    let name = HSTRING::from(device);
-    let listed = (0..).map_while(|index| setting(&name, ENUM_DISPLAY_SETTINGS_MODE(index)));
-    let desktop =
-        setting(&name, ENUM_CURRENT_SETTINGS).map(|mode| (mode.width, mode.height, mode.hertz));
-    tidy(listed, desktop)
-}
-
-/// The mode Windows' display settings list for the display `name` at
-/// `index`, or the desktop's own at `ENUM_CURRENT_SETTINGS`.
-fn setting(name: &HSTRING, index: ENUM_DISPLAY_SETTINGS_MODE) -> Option<Listed> {
-    let mut mode = DEVMODEW {
-        dmSize: u16::try_from(size_of::<DEVMODEW>()).ok()?,
-        ..Default::default()
-    };
-    let found = unsafe {
-        EnumDisplaySettingsExW(name, index, &raw mut mode, ENUM_DISPLAY_SETTINGS_FLAGS(0))
-    };
-    found.as_bool().then_some(Listed {
-        width: mode.dmPelsWidth,
-        height: mode.dmPelsHeight,
-        hertz: mode.dmDisplayFrequency,
-        bits: mode.dmBitsPerPel,
-        interlaced: unsafe { mode.Anonymous2.dmDisplayFlags } & INTERLACED != 0,
-    })
-}
-
-/// Of the modes `listed`, those in 32-bit colour and not interlaced, each
-/// size and rate once, the largest first and the fastest first within a
-/// size; the one `desktop` names by its width, height and whole hertz is
-/// marked.
-pub fn tidy(
-    listed: impl IntoIterator<Item = Listed>,
-    desktop: Option<(u32, u32, u32)>,
-) -> Vec<Mode> {
-    let mut modes: Vec<Mode> = listed
-        .into_iter()
-        .filter(|mode| mode.bits == 32 && !mode.interlaced && mode.width > 0 && mode.height > 0)
-        .map(|mode| Mode {
-            width: mode.width,
-            height: mode.height,
-            hertz: mode.hertz,
-            desktop: desktop == Some((mode.width, mode.height, mode.hertz)),
-        })
-        .collect();
-    modes.sort_by_key(|mode| {
-        std::cmp::Reverse((
-            u64::from(mode.width) * u64::from(mode.height),
-            mode.width,
-            mode.hertz,
-        ))
-    });
-    modes.dedup_by_key(|mode| (mode.width, mode.height, mode.hertz));
-    modes
-}
-
 impl Target {
     /// Its refresh rate in hertz, when known.
     pub fn hertz(&self) -> Option<f64> {
         let (numerator, denominator) = self.refresh;
         (numerator != 0 && denominator != 0).then(|| f64::from(numerator) / f64::from(denominator))
+    }
+
+    /// The instance of its monitor device path, such as
+    /// `5&34be242&1&UID4352`, which tells apart displays of one model on two
+    /// ports; empty when its path has none.
+    pub fn port(&self) -> &str {
+        self.path.split('#').nth(2).unwrap_or_default()
     }
 
     /// How it is wired, as variable refresh cares.
@@ -248,8 +162,15 @@ pub fn target(device: &str, name: &str) -> Option<Target> {
 /// Of `showing`, displays showing one desktop, the one named `name`, else
 /// the first connected from outside, else the first.
 fn pick(showing: Vec<Target>, name: &str) -> Option<Target> {
+    let index = pick_at(&showing, name);
+    showing.into_iter().nth(index)
+}
+
+/// Where [`pick`] finds its display among `showing`: the one named `name`,
+/// else the first connected from outside, else the first.
+fn pick_at(showing: &[Target], name: &str) -> usize {
     let name = name.trim();
-    let index = showing
+    showing
         .iter()
         .position(|target| !name.is_empty() && target.name.eq_ignore_ascii_case(name))
         .or_else(|| {
@@ -257,8 +178,7 @@ fn pick(showing: Vec<Target>, name: &str) -> Option<Target> {
                 .iter()
                 .position(|target| target.link == Link::External)
         })
-        .unwrap_or(0);
-    showing.into_iter().nth(index)
+        .unwrap_or(0)
 }
 
 /// Every active path from a desktop source to a display, and the modes the
@@ -473,52 +393,9 @@ mod tests {
     };
 
     use super::{
-        Link, Listed, Mode, Product, Target, active, edid, edid_key, from_path, letters, link,
-        pick, source_name, target, tidy,
+        Link, Product, Target, active, edid, edid_key, from_path, letters, link, pick, source_name,
+        target,
     };
-
-    /// A display's modes keep only progressive 32-bit ones, each size and
-    /// rate once, the largest first and the fastest first within a size,
-    /// with the desktop's own marked.
-    #[test]
-    fn tidies_modes() {
-        let listed = |width, height, hertz, bits, interlaced| Listed {
-            width,
-            height,
-            hertz,
-            bits,
-            interlaced,
-        };
-        let modes = tidy(
-            [
-                listed(1920, 1080, 60, 32, false),
-                listed(2560, 1600, 60, 32, false),
-                listed(2560, 1600, 240, 32, false),
-                listed(2560, 1600, 240, 32, false),
-                listed(1920, 1080, 60, 16, false),
-                listed(1920, 1080, 120, 32, true),
-                listed(3840, 2160, 30, 8, false),
-                listed(1920, 1200, 60, 32, false),
-            ],
-            Some((2560, 1600, 240)),
-        );
-        let mode = |width, height, hertz, desktop| Mode {
-            width,
-            height,
-            hertz,
-            desktop,
-        };
-        assert_eq!(
-            modes,
-            [
-                mode(2560, 1600, 240, true),
-                mode(2560, 1600, 60, false),
-                mode(1920, 1200, 60, false),
-                mode(1920, 1080, 60, false),
-            ]
-        );
-        assert_eq!(tidy([], None), Vec::<Mode>::new());
-    }
 
     /// PNP ids come out of the codes in the byte order Windows gives.
     #[test]
@@ -647,6 +524,27 @@ mod tests {
         );
         assert_eq!(edid_key(r"\\?\DISPLAY#ACR091B"), None);
         assert_eq!(edid_key("nothing"), None);
+    }
+
+    /// A display's port is the instance of its monitor device path, and
+    /// none without one.
+    #[test]
+    fn ports_come_from_device_paths() {
+        let at = |path: &str| Target {
+            size: (1920, 1080),
+            refresh: (60, 1),
+            link: Link::External,
+            name: String::new(),
+            product: None,
+            technology: 10,
+            edid: None,
+            path: String::from(path),
+        };
+        let path =
+            r"\\?\DISPLAY#ABC1234#7&1a2b3c4d&0&UID256#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}";
+        assert_eq!(at(path).port(), "7&1a2b3c4d&0&UID256");
+        assert_eq!(at(r"\\?\DISPLAY#ABC1234").port(), "");
+        assert_eq!(at("").port(), "");
     }
 
     /// A target's connector comes from its output technology, and its
