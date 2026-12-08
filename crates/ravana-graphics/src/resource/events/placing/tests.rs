@@ -1,11 +1,50 @@
 //! The registry's events in shadow, on the card with values of their own.
 
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use super::{TESTED, drain, event, hosted_at};
 use crate::descriptor::view::TitleView;
 use crate::resource::events::reads::take_counts;
+
+/// Title memory of a test of its own at an address no test of this process
+/// had before, so nothing an earlier test left keyed by its address, a
+/// placed object, a copy or a registry entry, meets it, whatever ran
+/// before it; let go once dropped.
+struct Fresh {
+    /// Its first byte.
+    start: usize,
+}
+
+impl Fresh {
+    /// `bytes` bytes of fresh title memory, every byte `fill`.
+    fn new(bytes: usize, fill: u8) -> Self {
+        static NEXT: AtomicUsize = AtomicUsize::new(0x1F_6000_0000);
+        let room = bytes.next_multiple_of(64 << 10) + (64 << 10);
+        let placement = ravana_sys::vm::Placement {
+            lowest: NEXT.fetch_add(room, Ordering::Relaxed),
+            highest: (1 << 37) - 1,
+            alignment: 64 << 10,
+            top_down: false,
+        };
+        let start = ravana_sys::vm::allocate(None, bytes, 0x3000, 0x04, placement)
+            .expect("the tests' memory could not be had");
+        assert!(ravana_sys::safe::write(start, &vec![fill; bytes]));
+        Self { start }
+    }
+
+    /// Its first byte, as the title addresses it.
+    const fn address(&self) -> u64 {
+        self.start as u64
+    }
+}
+
+impl Drop for Fresh {
+    /// Lets the memory go.
+    fn drop(&mut self) {
+        let _ = unsafe { ravana_sys::vm::free(self.start, 0, 0x8000) };
+    }
+}
 
 /// A placed shader view of a 256 by 128 RGBA texture of nine levels at
 /// `address` from level `first`.
@@ -54,11 +93,8 @@ fn events_read_their_levels_in_shadow() {
     }
     TESTED.store(1, Ordering::Relaxed);
     let size = 512 << 10;
-    let title = vec![5_u8; size + (64 << 10)];
-    let address = title
-        .as_ptr()
-        .expose_provenance()
-        .next_multiple_of(64 << 10) as u64;
+    let title = Fresh::new(size, 5);
+    let address = title.address();
     let _ = take_counts();
     event(&placed(address, 2));
     let first = hosted_at(address).unwrap();
@@ -128,11 +164,8 @@ fn drains_fill_the_textures_slots_show() {
         return;
     };
     TESTED.store(2, Ordering::Relaxed);
-    let title = vec![9_u8; (512 << 10) + (64 << 10)];
-    let address = title
-        .as_ptr()
-        .expose_provenance()
-        .next_multiple_of(64 << 10) as u64;
+    let title = Fresh::new(512 << 10, 9);
+    let address = title.address();
     let TitleView::Placed { resource, view, .. } = placed(address, 2) else {
         unreachable!("a placed view");
     };
@@ -207,11 +240,8 @@ fn releases_take_entries_out() {
         return;
     };
     TESTED.store(1, Ordering::Relaxed);
-    let title = vec![4_u8; (1 << 20) + (64 << 10)];
-    let first = title
-        .as_ptr()
-        .expose_provenance()
-        .next_multiple_of(64 << 10) as u64;
+    let title = Fresh::new(1 << 20, 4);
+    let first = title.address();
     let second = first + (512 << 10);
     event(&placed(first, 2));
     event(&placed(second, 2));
@@ -254,11 +284,8 @@ fn registry_views_are_never_polled() {
         return;
     };
     TESTED.store(2, Ordering::Relaxed);
-    let title = vec![7_u8; (512 << 10) + (64 << 10)];
-    let address = title
-        .as_ptr()
-        .expose_provenance()
-        .next_multiple_of(64 << 10) as u64;
+    let title = Fresh::new(512 << 10, 7);
+    let address = title.address();
     let TitleView::Placed { resource, view, .. } = placed(address, 1) else {
         unreachable!("a placed view");
     };
@@ -318,11 +345,8 @@ fn slots_keep_the_same_texture_while_its_copy_waits() {
         return;
     };
     TESTED.store(2, Ordering::Relaxed);
-    let title = vec![5_u8; (3 << 20) + (64 << 10)];
-    let first = title
-        .as_ptr()
-        .expose_provenance()
-        .next_multiple_of(64 << 10) as u64;
+    let title = Fresh::new(3 << 20, 5);
+    let first = title.address();
     let second = first + (1 << 20);
     let state = unsafe { Object::<DescriptorHeap>::state(views) };
     let heap: &DescriptorHeap = state;
@@ -394,11 +418,8 @@ fn bakes_take_textures_their_drain_fills() {
         return;
     };
     TESTED.store(2, Ordering::Relaxed);
-    let title = vec![3_u8; (512 << 10) + (64 << 10)];
-    let address = title
-        .as_ptr()
-        .expose_provenance()
-        .next_multiple_of(64 << 10) as u64;
+    let title = Fresh::new(512 << 10, 3);
+    let address = title.address();
     let shown = placed(address, 1);
     assert!(event(&shown));
     let TitleView::Placed { resource, view, .. } = shown else {
@@ -455,11 +476,8 @@ fn full_cards_leave_slots_showing_copies() {
     };
     TESTED.store(2, Ordering::Relaxed);
     REFUSE_TESTED.store(true, Ordering::Relaxed);
-    let title = vec![4_u8; (512 << 10) + (64 << 10)];
-    let address = title
-        .as_ptr()
-        .expose_provenance()
-        .next_multiple_of(64 << 10) as u64;
+    let title = Fresh::new(512 << 10, 4);
+    let address = title.address();
     let TitleView::Placed { resource, view, .. } = placed(address, 1) else {
         unreachable!("a placed view");
     };
@@ -521,11 +539,8 @@ fn released_textures_linger_then_go() {
     };
     TESTED.store(2, Ordering::Relaxed);
     FRAME_TESTED.store(100, Ordering::Relaxed);
-    let title = vec![6_u8; (768 << 10) + (64 << 10)];
-    let address = title
-        .as_ptr()
-        .expose_provenance()
-        .next_multiple_of(64 << 10) as u64;
+    let title = Fresh::new(768 << 10, 6);
+    let address = title.address();
     let TitleView::Placed { resource, view, .. } = placed(address, 1) else {
         unreachable!("a placed view");
     };

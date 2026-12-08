@@ -16,9 +16,10 @@
 // slot of u3 holds another stamp than the entry's: the card has not built
 // that structure yet in its order. Not found, or 0, the instance names no
 // structure and its mask is 0, its entry takes NONE, and the tally at u2
-// counts it: dword 0 every such instance, dword 1 the groups that had one,
-// and from byte 16 the address one of each group named, 8 bytes a place,
-// in turn over PLACES places. Found but not built yet, it names no
+// counts it: dword 0 every such instance, dword 1 the places written, and
+// from byte 16 the address each such instance named, 8 bytes a place, in
+// turn over PLACES places, a group's in one run of places taken at once.
+// Found but not built yet, it names no
 // structure either, its mask 0, counted in dword 2. One whose transform
 // holds a word not finite or past 1e10 names none, its transform zeros,
 // counted in dword 3. Of the flags only the host's four stay. The instance
@@ -48,7 +49,7 @@ RWByteAddressBuffer tally : register(u2);
 RWByteAddressBuffer stamps : register(u3);
 
 static const uint NONE = 0xFFFFFFFFu;
-static const uint PLACES = 256u;
+static const uint PLACES = 4096u;
 static const uint NAMES = 16u;
 static const uint SLOTS = 262144u;
 static const uint FAR = 0x501502F9u;
@@ -56,7 +57,7 @@ static const uint FAR = 0x501502F9u;
 groupshared uint missed;
 groupshared uint unbuilt;
 groupshared uint unbounded;
-groupshared uint2 missed_name;
+groupshared uint first_place;
 
 uint offsets_at()
 {
@@ -133,6 +134,8 @@ void make_instances(uint3 id : SV_DispatchThreadID, uint3 lane : SV_GroupThreadI
     {
         instance_array.Store(0u, COUNT);
     }
+    uint mine = NONE;
+    uint2 named = uint2(0u, 0u);
     GroupMemoryBarrierWithGroupSync();
     if (id.x < COUNT)
     {
@@ -183,11 +186,8 @@ void make_instances(uint3 id : SV_DispatchThreadID, uint3 lane : SV_GroupThreadI
             }
             else
             {
-                InterlockedAdd(missed, 1u, others);
-                if (others == 0u)
-                {
-                    missed_name = name;
-                }
+                InterlockedAdd(missed, 1u, mine);
+                named = name;
             }
         }
         uint into = 64u * id.x;
@@ -210,8 +210,8 @@ void make_instances(uint3 id : SV_DispatchThreadID, uint3 lane : SV_GroupThreadI
         uint before;
         tally.InterlockedAdd(0u, missed, before);
         uint turn;
-        tally.InterlockedAdd(4u, 1u, turn);
-        tally.Store2(16u + 8u * (turn % PLACES), missed_name);
+        tally.InterlockedAdd(4u, missed, turn);
+        first_place = turn;
     }
     if (lane.x == 0u && unbuilt != 0u)
     {
@@ -222,5 +222,10 @@ void make_instances(uint3 id : SV_DispatchThreadID, uint3 lane : SV_GroupThreadI
     {
         uint before;
         tally.InterlockedAdd(12u, unbounded, before);
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (mine != NONE)
+    {
+        tally.Store2(16u + 8u * ((first_place + mine) % PLACES), named);
     }
 }

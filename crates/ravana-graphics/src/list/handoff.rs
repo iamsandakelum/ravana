@@ -755,7 +755,9 @@ impl Run {
         let (plan, spans) =
             costs::timed_outer(Part::Plans, || self.plans(host, steps.as_mut(), handed));
         let (registry, drained) = costs::timed_outer(Part::Ahead, || self.ahead(host));
-        let ahead_on_main = super::beside::routing().1 == HostQueue::Second && host.has_second();
+        let ahead_on_main = super::beside::routing().1 == HostQueue::Second
+            && host.has_second()
+            && self.structure_work().0 == 0;
         let LeadIns {
             mut leads,
             mut lists,
@@ -1537,13 +1539,11 @@ fn send_on_main(
 /// signal a second-queue run goes behind, so it comes after everything the
 /// main queue was given; behind what [`super::beside::behind`] says,
 /// counted, what it reaches looked at only where the host has a second
-/// queue. Its drain went on the main queue already where `drained`.
+/// queue; the main queue for a run holding ray-tracing structure work, as
+/// [`super::beside::placed`] says. Its drain went on the main queue already
+/// where `drained`.
 fn place_run(host: &Host, drained: bool, landing: &Landing) -> Place {
     let (title, routed) = super::beside::routing();
-    let mut queue = routed;
-    if queue == HostQueue::Second && host.signal_next_on(HostQueue::Main).is_err() {
-        queue = HostQueue::Main;
-    }
     let reach = if host.has_second() {
         Reach::of(
             landing.sides.iter().map(|side| &side.host),
@@ -1552,6 +1552,10 @@ fn place_run(host: &Host, drained: bool, landing: &Landing) -> Place {
     } else {
         Reach::default()
     };
+    let mut queue = super::beside::placed(routed, &reach);
+    if queue == HostQueue::Second && host.signal_next_on(HostQueue::Main).is_err() {
+        queue = HostQueue::Main;
+    }
     let (after, why) = super::beside::behind(host, queue, title, &reach);
     if let Some(why) = why {
         super::beside::waited(why);
