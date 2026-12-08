@@ -98,9 +98,17 @@ thread_local! {
 
 #[cfg(test)]
 thread_local! {
-    /// The microseconds of each part of preparing counted on this thread
-    /// since the last [`take_own`], for a test that must see only its own.
-    static OWN: Cell<[u64; PARTS]> = const { Cell::new([0; PARTS]) };
+    /// What was counted on this thread since the last [`take_own`], the
+    /// microseconds and bytes of each kind and the microseconds of each
+    /// part of preparing, for a test that must see only its own.
+    static OWN: Cell<Taken> = const {
+        Cell::new(Taken {
+            micros: [0; KINDS],
+            bytes: [0; KINDS],
+            parts: [0; PARTS],
+            indirect: 0,
+        })
+    };
 }
 
 /// Microseconds counted of each kind since the last take.
@@ -120,7 +128,7 @@ fn micros(elapsed: Duration) -> u64 {
     u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX)
 }
 
-/// Counts `elapsed` and `bytes` of `cost`.
+/// Counts `elapsed` and `bytes` of `cost`, on this thread too in tests.
 pub fn add(cost: Cost, elapsed: Duration, bytes: u64) {
     let at = cost as usize;
     let spent = micros(elapsed);
@@ -130,6 +138,13 @@ pub fn add(cost: Cost, elapsed: Duration, bytes: u64) {
     if bytes != 0 {
         BYTES[at].fetch_add(bytes, Ordering::Relaxed);
     }
+    #[cfg(test)]
+    OWN.with(|own| {
+        let mut counted = own.get();
+        counted.micros[at] = counted.micros[at].saturating_add(spent);
+        counted.bytes[at] = counted.bytes[at].saturating_add(bytes);
+        own.set(counted);
+    });
 }
 
 /// Counts `elapsed` of preparing's `part`.
@@ -144,19 +159,20 @@ fn add_part_micros(part: Part, spent: u64) {
         PARTED.with(|parted| parted.set(parted.get().saturating_add(spent)));
         #[cfg(test)]
         OWN.with(|own| {
-            let mut parts = own.get();
-            parts[part as usize] = parts[part as usize].saturating_add(spent);
-            own.set(parts);
+            let mut counted = own.get();
+            counted.parts[part as usize] = counted.parts[part as usize].saturating_add(spent);
+            own.set(counted);
         });
     }
 }
 
-/// The microseconds of each part of preparing counted on this thread
-/// since the last call, in the order of [`Part`], what other threads
-/// count left out; they start again from nothing.
+/// What was counted on this thread since the last call, the microseconds
+/// and bytes of each kind and the microseconds of each part of preparing,
+/// what other threads count and take left out; it starts again from
+/// nothing.
 #[cfg(test)]
-pub(crate) fn take_own() -> [u64; PARTS] {
-    OWN.with(|own| own.replace([0; PARTS]))
+pub(crate) fn take_own() -> Taken {
+    OWN.with(|own| own.replace(Taken::default()))
 }
 
 /// Runs `work`, counting as preparing's `part` its time less the parts

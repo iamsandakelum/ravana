@@ -264,9 +264,10 @@ enum Ahead {
     Clamps = 0,
     /// The buffer objects its lists used under open locks taken.
     OpenUses = 1,
-    /// The buffer objects' uploads sent.
+    /// The buffer objects' uploads sent, or their sweep alone where the
+    /// sender sends them.
     Objects = 2,
-    /// The fed heap's copies sent.
+    /// The fed heap's copies sent, or the sender's next pass promised.
     Feed = 3,
     /// The streamed buffers' allotments' bytes sent.
     Allotments = 4,
@@ -364,7 +365,8 @@ fn speak_ahead(frames: u64, _long: bool) {
         OPEN_REPEATS.swap(0, Ordering::Relaxed) as f64 / frames.max(1) as f64
     );
     let early_passes = crate::memory::sender::passes_taken();
-    tracing::info!(target: "host", clamps_ms = ms(Ahead::Clamps), open_uses_ms = ms(Ahead::OpenUses), open_repeats = %open_repeats, objects_ms = ms(Ahead::Objects), objects_waited_ms = %objects_waited, feed_ms = ms(Ahead::Feed), feed_waited_ms = %feed_waited, allotments_ms = ms(Ahead::Allotments), registry_ms = ms(Ahead::Registry), tokens_ms = ms(Ahead::Tokens), structures_ms = ms(Ahead::Structures), early_passes, "what goes ahead of a submission's lists, a frame: the clamps' budgets, the buffer objects used under open locks taken and of those uses the ones repeating an object another list of the same preparation used, the objects' uploads and of them the wait for bytes other threads were taking, the fed heap's copies and of them the same wait, and the allotments' bytes sent, the texture registry's and the streamed levels' drains, and what the lists did to the book of ray-tracing structures sent with their top levels' tables filled; and the sender's passes between submissions that sent anything, in the second");
+    let aside = crate::memory::sender::aside();
+    tracing::info!(target: "host", aside, clamps_ms = ms(Ahead::Clamps), open_uses_ms = ms(Ahead::OpenUses), open_repeats = %open_repeats, objects_ms = ms(Ahead::Objects), objects_waited_ms = %objects_waited, feed_ms = ms(Ahead::Feed), feed_waited_ms = %feed_waited, allotments_ms = ms(Ahead::Allotments), registry_ms = ms(Ahead::Registry), tokens_ms = ms(Ahead::Tokens), structures_ms = ms(Ahead::Structures), early_passes, "what goes ahead of a submission's lists, a frame: the clamps' budgets, the buffer objects used under open locks taken and of those uses the ones repeating an object another list of the same preparation used, the objects' uploads and of them the wait for bytes other threads were taking, the fed heap's copies and of them the same wait, and the allotments' bytes sent, the texture registry's and the streamed levels' drains, and what the lists did to the book of ray-tracing structures sent with their top levels' tables filled; and the sender's passes between submissions that sent anything, in the second; with the sender doing all of the sending (RAVANA_SENDS_ASIDE), the objects' sweep alone, its pass promised in the fed heap's place, the waits its own and no allotments");
 }
 
 /// Sends what goes up ahead of a submission's lead-ins on `host`, the
@@ -372,12 +374,19 @@ fn speak_ahead(frames: u64, _long: bool) {
 /// objects' uploads, the fed heap's copies, the streamed buffers'
 /// allotments' bytes, the texture registry's drain
 /// and the tokens' drain, each timed for its line; the registry's drain
-/// list, when it copies anything, and the tokens' drain.
+/// list, when it copies anything, and the tokens' drain. Where the sender
+/// does all of the sending, the objects' sweep alone, and the sender's
+/// next pass promised and asked for in place of the fed heap's copies.
 fn send_ahead(host: &Host) -> (Option<HostList>, Option<crate::resource::tokens::Drained>) {
     crate::memory::sender::start();
-    timed_ahead(Ahead::Objects, || crate::memory::uploaded::send(host));
-    timed_ahead(Ahead::Feed, || crate::memory::feed::send(host));
-    timed_ahead(Ahead::Allotments, || crate::memory::allotted::send(host));
+    if crate::memory::sender::aside() {
+        timed_ahead(Ahead::Objects, crate::memory::uploaded::ahead);
+        timed_ahead(Ahead::Feed, || crate::memory::sender::promise(host));
+    } else {
+        timed_ahead(Ahead::Objects, || crate::memory::uploaded::send(host));
+        timed_ahead(Ahead::Feed, || crate::memory::feed::send(host));
+        timed_ahead(Ahead::Allotments, || crate::memory::allotted::send(host));
+    }
     let registry = timed_ahead(Ahead::Registry, || {
         crate::resource::events::placing::drain(host)
     });
@@ -455,6 +464,18 @@ impl Run {
     /// Whether nothing is to run.
     pub fn is_empty(&self) -> bool {
         self.order.is_empty()
+    }
+
+    /// The card's nanoseconds its lists' ray-tracing structure work is
+    /// estimated to take, and whether any of it holds an item that goes to
+    /// the card only alone.
+    pub fn structure_work(&self) -> (u64, bool) {
+        self.sides
+            .iter()
+            .map(|side| side.host.structure_work())
+            .fold((0, false), |(nanos, alone), (more, one)| {
+                (nanos.saturating_add(more), alone || one)
+            })
     }
 
     /// Notes on every list `went`, the write log's stamp of the last wait of
@@ -911,6 +932,17 @@ impl Run {
         must && super::staging::make_room(|still| wait_for_flights(Why::Staging, still))
     }
 
+    /// With structure work paced, `RAVANA_STRUCTURE_PACING`: the flights in
+    /// the air waited for while its ray-tracing structure work would pass
+    /// the cap beside theirs, or for all of them where it holds an item
+    /// that goes to the card alone, as [`super::pacing`] says; whether it
+    /// waited.
+    fn make_room_for_structures(&self) -> bool {
+        super::pacing::make_room(self.structure_work(), |still| {
+            wait_for_flights(Why::Structure, still)
+        })
+    }
+
     /// Its lists' lead-ins on `host`, each submission's uploads staged once,
     /// and the lists in the order they run, each behind its lead-in, a part
     /// of submissions prepared together beginning at each place of `order`
@@ -1026,7 +1058,9 @@ impl Run {
 
     /// Clears the way for a submission while flights are on, spec 03 3.9:
     /// first, while the cap on lead-ins' staging is passed, the flights
-    /// waited for until there is room, as [`Run::make_room_to_stage`] says;
+    /// waited for until there is room, as [`Run::make_room_to_stage`] says,
+    /// and while its ray-tracing structure work would crowd the card beside
+    /// theirs, as [`Run::make_room_for_structures`] says;
     /// the slots of grown copies the relay left due made again, rounds kept
     /// off meanwhile; then, while its lists reach title memory flights in
     /// the air may write, or a fill or title copy of theirs reaches a
@@ -1050,7 +1084,8 @@ impl Run {
             return (false, None, false);
         }
         let started = Instant::now();
-        let made_room = self.make_room_to_stage();
+        let staged = self.make_room_to_stage();
+        let made_room = self.make_room_for_structures() || staged;
         if super::flights::take_levels_due() {
             let calm = crate::descriptor::aside::hold_off();
             crate::resource::levels::settle(host);
@@ -1620,6 +1655,15 @@ impl super::flights::Lands for Landing {
         self.steps
             .as_ref()
             .map_or_else(Vec::new, |steps| steps.copied().to_vec())
+    }
+
+    /// Its lists' ray-tracing structure work, estimated, which the line
+    /// counts as in the air until it lands.
+    fn structure(&self) -> u64 {
+        self.sides
+            .iter()
+            .map(|side| side.host.structure_work().0)
+            .fold(0, u64::saturating_add)
     }
 }
 
