@@ -40,12 +40,12 @@ fn lookups_outside_the_span_find_nothing() {
     assert!(!span.may_meet(0x9000, 16));
     {
         let mut changing = Changing::new(table.write().unwrap(), &span);
-        changing.remove(&0x8000);
+        changing.remove(0x8000);
     }
     assert!(!span.may_meet(0x5000, 16));
     {
         let mut changing = Changing::new(table.write().unwrap(), &span);
-        changing.clear();
+        changing.remove(0x1000);
     }
     assert!(!span.may_meet(0x1000, 16));
 }

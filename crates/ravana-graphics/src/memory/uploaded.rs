@@ -683,7 +683,7 @@ fn register(start: usize, length: usize, heap: Heap, borrowed: bool) -> Arc<Obje
             .collect();
         let mut span = (start, start + length);
         for gone in &over {
-            if let Some(old) = map.remove(gone) {
+            if let Some(old) = map.remove(*gone) {
                 span = (span.0.min(old.start), span.1.max(old.start + old.length));
             }
         }
@@ -724,7 +724,7 @@ fn let_go_over(start: usize, length: usize) {
         .collect();
     let mut span: Option<(usize, usize)> = None;
     for gone in &over {
-        if let Some(old) = map.remove(gone) {
+        if let Some(old) = map.remove(*gone) {
             let (from, to) = span.unwrap_or((old.start, old.start + old.length));
             span = Some((from.min(old.start), to.max(old.start + old.length)));
         }
@@ -916,7 +916,7 @@ pub fn released(memory: usize) {
     }
     let mut map = objects_mut();
     if map.get(&memory).is_some_and(|object| !object.borrowed)
-        && let Some(object) = map.remove(&memory)
+        && let Some(object) = map.remove(memory)
     {
         drop(map);
         super::table::answers_moved_between(object.start, object.start + object.length);
@@ -934,7 +934,7 @@ pub fn buffer_released(buffer: Buffer) {
     if map
         .get(&buffer.memory)
         .is_some_and(|object| object.borrowed)
-        && let Some(object) = map.remove(&buffer.memory)
+        && let Some(object) = map.remove(buffer.memory)
     {
         drop(map);
         super::table::answers_moved_between(object.start, object.start + object.length);

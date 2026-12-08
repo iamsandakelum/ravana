@@ -10,7 +10,7 @@
 //! from before a change answers as it would have before it.
 
 use std::collections::BTreeMap;
-use std::ops::{Deref, DerefMut};
+use std::ops::Deref;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, RwLockWriteGuard};
 
@@ -85,6 +85,16 @@ impl<'a, T: Spanned> Changing<'a, T> {
     pub const fn new(table: RwLockWriteGuard<'a, BTreeMap<usize, Arc<T>>>, span: &'a Span) -> Self {
         Self { table, span }
     }
+
+    /// Puts `entry` in at `start`: the entry that was there, if any.
+    pub fn insert(&mut self, start: usize, entry: Arc<T>) -> Option<Arc<T>> {
+        self.table.insert(start, entry)
+    }
+
+    /// Takes out the entry at `start`, if any.
+    pub fn remove(&mut self, start: usize) -> Option<Arc<T>> {
+        self.table.remove(&start)
+    }
 }
 
 impl<T: Spanned> Deref for Changing<'_, T> {
@@ -93,13 +103,6 @@ impl<T: Spanned> Deref for Changing<'_, T> {
     /// The table.
     fn deref(&self) -> &Self::Target {
         &self.table
-    }
-}
-
-impl<T: Spanned> DerefMut for Changing<'_, T> {
-    /// The table, to change.
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.table
     }
 }
 

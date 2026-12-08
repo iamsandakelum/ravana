@@ -358,7 +358,7 @@ pub fn registering(asked: Creating, start: usize, length: usize) -> bool {
             .collect();
         let mut span = (start, start + length);
         for gone in &over {
-            if let Some(old) = map.remove(gone) {
+            if let Some(old) = map.remove(*gone) {
                 old.alive.store(false, Ordering::Release);
                 span = (span.0.min(old.start), span.1.max(old.start + old.length));
             }
@@ -390,7 +390,7 @@ pub fn let_go_over(start: usize, length: usize) {
         .collect();
     let mut span: Option<(usize, usize)> = None;
     for gone in &over {
-        if let Some(old) = map.remove(gone) {
+        if let Some(old) = map.remove(*gone) {
             old.alive.store(false, Ordering::Release);
             let (from, to) = span.unwrap_or((old.start, old.start + old.length));
             span = Some((from.min(old.start), to.max(old.start + old.length)));
@@ -409,7 +409,7 @@ fn take_out(memory: usize) -> bool {
     if memory == 0 || !ANY.load(Ordering::Acquire) {
         return false;
     }
-    let Some(object) = objects_mut().remove(&memory) else {
+    let Some(object) = objects_mut().remove(memory) else {
         return false;
     };
     object.alive.store(false, Ordering::Release);
