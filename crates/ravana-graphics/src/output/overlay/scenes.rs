@@ -16,8 +16,8 @@ use super::panel::Panel;
 use super::sheets::Output;
 use super::status::{self, History, Sources};
 use super::told::{
-    Asked, Holds, Landings, Pacing, Passes, Queues, Rays, Relay, Scratch, Sends, Staged, Told,
-    Watch,
+    Asked, Holds, Landings, Pacing, Passes, Queues, Rays, Relay, Scratch, Sends, Staged, Standing,
+    Told, Watch,
 };
 use crate::output::costs::{PARTS, Part};
 use crate::video::VideoMemory;
@@ -93,6 +93,10 @@ pub(super) const fn told() -> Told {
             promised: Some(1.0),
         }),
         holds: Some(Holds { held: 14.0 }),
+        standing: Some(Standing {
+            shown: 0.0,
+            made_again: 2.1,
+        }),
         staged: Some(Staged {
             made: 3.0,
             found: 1_412.0,

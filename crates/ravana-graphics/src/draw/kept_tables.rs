@@ -1,6 +1,6 @@
 //! Tables made afresh kept ready across lists, `RAVANA_KEPT_TABLES=1`: a
 //! table a list makes whose views all stand on their own, none left null,
-//! none showing a stand-in or levels in waiting, and no constant view over
+//! none held back or with levels in waiting, and no constant view over
 //! bytes filled into the list's scratch, is kept in a heap of the
 //! processor's beside each entry's stride word, what its view holds and the
 //! memory table's answers it rests on, by its records' hash and count. A
@@ -14,8 +14,7 @@
 //! the map first, under their shard's lock, so no list is copying from it
 //! while it is written, and while its table is made, until it is kept or
 //! given up, no other run is handed out over its slots, however far the
-//! ring goes round meanwhile. A table one of whose textures shows a
-//! stand-in now is made rather than copied, and kept still. With
+//! ring goes round meanwhile. With
 //! `RAVANA_KEPT_TABLES_CHECK=1` one kept table copied in 16 is made again
 //! into a run of its own beside the list's slots and compared, every
 //! view's bytes and every entry's stride and hold, a difference counted
@@ -320,12 +319,6 @@ fn gone(rest: &Rest, answers: u64) -> bool {
     held_gone || (rest.answers != 0 && rest.answers != answers)
 }
 
-/// Whether the entry `rest` of a kept table holds a texture whose view
-/// shows a stand-in now, which the table's maker shows and never keeps.
-fn stands_in(rest: &Rest) -> bool {
-    matches!(&rest.held, Some(Held::Texture(copy)) if crate::descriptor::standin::stands_in(copy))
-}
-
 /// Whether `one` and `other` hold the same: the same texture's copy, copy
 /// of title memory or host texture, or nothing.
 pub(crate) fn same_held(one: Option<&Held>, other: Option<&Held>) -> bool {
@@ -372,9 +365,6 @@ pub fn copy_into(
         shard.remove(&key);
         drop(shard);
         count(GONE);
-        return false;
-    }
-    if table.rests.iter().any(stands_in) {
         return false;
     }
     let device = host.device();

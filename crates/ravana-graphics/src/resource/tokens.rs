@@ -1091,6 +1091,19 @@ impl Layer {
         self.queue().readable(token, finished)
     }
 
+    /// The texture a slot of `token` read only by lists recorded from now on
+    /// shows: its newest, made now on `host` if nothing made it before, whose
+    /// copies a drain ahead of those lists sends, or sent already; where the
+    /// host has no memory for that one, the newest shown that it made; none
+    /// while the token has none.
+    pub fn newest(&self, token: u64, host: &Host) -> Option<Showing> {
+        let (newest, made) = self.queue().newest(token)?;
+        if newest.levels.texture(host).is_some() {
+            return Some(newest);
+        }
+        made
+    }
+
     /// The tokens whose slots are to be made again now, the card having
     /// finished every submission to `finished`, each with the textures shown
     /// before the one it shows now, which their slots may still show.

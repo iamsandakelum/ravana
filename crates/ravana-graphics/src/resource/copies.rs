@@ -124,6 +124,10 @@ pub struct PcTexture {
     /// The host submission, by the value the card finished at, that ran its
     /// first upload; 0 before.
     uploaded_in: AtomicU64,
+    /// The frame, plus one, its first upload was asked in; 0 before.
+    asked: AtomicU64,
+    /// Whether it was found on the card for every list, which stays so.
+    there: AtomicBool,
     /// Its host resource flags.
     flags: u32,
     /// When it was last asked for, in the sweep's milliseconds.
@@ -198,9 +202,15 @@ pub enum Moves {
     Never,
 }
 
-/// How long a copy counts as made a moment ago, for the stand-ins of the
-/// slots draws read through tables made afresh.
+/// How long a copy counts as made a moment ago, for the slots draws read
+/// through tables made afresh that wait for it.
 const FRESH: Duration = Duration::from_secs(1);
+
+/// The frames from a copy's first upload asked within which slots other
+/// lists may read wait for it to be on the card; past them it shows as it
+/// is, as an upload that never comes, its memory never mapped, would hold
+/// them for good.
+pub const ASKED_FRAMES: u64 = 120;
 
 /// The depth side is behind its twin.
 pub const DEPTH_BEHIND: u32 = 1;
@@ -379,6 +389,25 @@ impl PcTexture {
         let _ =
             self.uploaded_in
                 .compare_exchange(0, value.max(1), Ordering::AcqRel, Ordering::Acquire);
+    }
+
+    /// Notes its first upload asked in frame `frame`, once: slots other
+    /// lists may read wait for it from then on, for [`ASKED_FRAMES`] frames
+    /// at most.
+    pub fn note_asked(&self, frame: u64) {
+        let _ = self.asked.compare_exchange(
+            0,
+            frame.saturating_add(1),
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+    }
+
+    /// Whether its first upload was asked within the [`ASKED_FRAMES`]
+    /// frames before frame `frame`.
+    pub fn asked_within(&self, frame: u64) -> bool {
+        let asked = self.asked.load(Ordering::Acquire);
+        asked != 0 && frame.saturating_add(1) < asked.saturating_add(ASKED_FRAMES)
     }
 
     /// Whether it was made in place of a copy with fewer levels and its
@@ -913,6 +942,23 @@ pub unsafe fn let_go(resource: usize, copy: Arc<PcTexture>) -> bool {
     true
 }
 
+/// Names `texture`, the copy of the title texture `state` from level
+/// `base`, in the PC's memory when `in_pc`, for the removal records.
+fn name_copy(texture: &ID3D12Resource, state: &Resource, base: u32, in_pc: bool) {
+    crate::removal::name(texture, || {
+        let shape = state.description();
+        let memory = if in_pc { "the PC's" } else { "the card's" };
+        format!(
+            "copy of the title texture at {:#x}, {}x{}x{} in format {} from level {base}, in {memory} memory",
+            state.address(),
+            shape.width,
+            shape.height,
+            shape.depth_or_array,
+            shape.format
+        )
+    });
+}
+
 /// The copy and twin of the title texture at `resource`, made now when
 /// `ask` is [`Ask::Make`] and there is none and the host has not refused
 /// it before; none for a buffer, an address that is no resource of
@@ -958,18 +1004,7 @@ pub unsafe fn copy_of(resource: usize, ask: Ask) -> Option<Copies> {
             return None;
         };
         let start = start_of(state, base);
-        crate::removal::name(&texture, || {
-            let shape = state.description();
-            let memory = if in_pc { "the PC's" } else { "the card's" };
-            format!(
-                "copy of the title texture at {:#x}, {}x{}x{} in format {} from level {base}, in {memory} memory",
-                state.address(),
-                shape.width,
-                shape.height,
-                shape.depth_or_array,
-                shape.format
-            )
-        });
+        name_copy(&texture, state, base, in_pc);
         let whole = layout(state.description()).map_or(bytes, |texture| texture.size);
         super::levels::count(base, bytes, whole);
         let (twin, plane, through) = twins_of(host, state.description(), &texture);
@@ -988,6 +1023,8 @@ pub unsafe fn copy_of(resource: usize, ask: Ask) -> Option<Copies> {
             written: AtomicBool::new(false),
             uploads: AtomicU32::new(0),
             uploaded_in: AtomicU64::new(0),
+            asked: AtomicU64::new(0),
+            there: AtomicBool::new(false),
             flags: host_flags(state.description().flags),
             used: AtomicU64::new(0),
             used_frame: AtomicU64::new(0),
@@ -1770,6 +1807,8 @@ fn twin_of(host: &Host, description: &ResourceDescription, format: u32) -> Optio
         written: AtomicBool::new(true),
         uploads: AtomicU32::new(0),
         uploaded_in: AtomicU64::new(0),
+        asked: AtomicU64::new(0),
+        there: AtomicBool::new(false),
         flags: UNORDERED,
         used: AtomicU64::new(0),
         used_frame: AtomicU64::new(0),
@@ -1839,6 +1878,8 @@ pub fn card_levels(
         written: AtomicBool::new(false),
         uploads: AtomicU32::new(0),
         uploaded_in: AtomicU64::new(0),
+        asked: AtomicU64::new(0),
+        there: AtomicBool::new(false),
         flags: host_flags(description.flags),
         used: AtomicU64::new(0),
         used_frame: AtomicU64::new(0),
@@ -2662,6 +2703,9 @@ unsafe fn ask(
         || host_flags(description.flags) & (RENDER_TARGET | DEPTH_STENCIL | UNORDERED) != 0
     {
         return false;
+    }
+    if !copy.filled() {
+        copy.note_asked(crate::queue::presents());
     }
     let mut upload = Upload {
         copy,
@@ -3558,13 +3602,15 @@ pub fn record_ahead(
 }
 
 /// Notes that an upload [`record_ahead`] recorded into `copy` has run,
-/// its stamp and digest `held`: the copy is filled.
+/// its stamp and digest `held`: the copy is filled, and on the card for
+/// every list from now on, as the copy queue's work has finished.
 pub fn note_ahead(copy: &PcTexture, (stamp, digest): (u64, u64)) {
     if copy.taken.swap(stamp.max(1), Ordering::AcqRel) != 0 {
         count_upload(AGAIN);
     }
     copy.digest.store(digest, Ordering::Release);
     copy.uploads.fetch_add(1, Ordering::Relaxed);
+    copy.note_uploaded(crate::host::made().map_or(1, Host::finished));
 }
 
 /// Notes `copy` filled on the card from the texture whose memory it lies
@@ -3745,20 +3791,25 @@ pub fn carried() -> Vec<Upload> {
     std::mem::take(&mut *CARRIED.lock().unwrap_or_else(PoisonError::into_inner))
 }
 
-/// Whether views may show `copy` itself: always one the card renders,
-/// holds depth in or writes, or one it wrote; a game-filled one once a
-/// lead-in has recorded its first upload, as the lists behind that lead-in
-/// and every later submission read it filled, or once the submission that
-/// noted it uploaded otherwise has finished.
-pub fn shown_yet(copy: &PcTexture) -> bool {
-    if copy.flags & (RENDER_TARGET | DEPTH_STENCIL | UNORDERED) != 0
+/// Whether every list that may read `copy` now finds its picture on the
+/// card: always one the card renders, holds depth in or writes, or one it
+/// wrote; a game-filled one once the submission that ran its first upload
+/// has finished, or its upload ahead of the lists has landed, or its
+/// upload was given up for good, which leaves it as it is. Once found so
+/// it is taken as so from then on, with no question to the card.
+pub fn on_card(copy: &PcTexture) -> bool {
+    if copy.there.load(Ordering::Acquire)
+        || copy.flags & (RENDER_TARGET | DEPTH_STENCIL | UNORDERED) != 0
         || copy.is_written()
-        || copy.filled()
     {
         return true;
     }
     let at = copy.uploaded_in();
-    at != 0 && crate::host::made().is_some_and(|host| host.finished() >= at)
+    let there = at != 0 && crate::host::made().is_some_and(|host| host.finished() >= at);
+    if there {
+        copy.there.store(true, Ordering::Release);
+    }
+    there
 }
 
 /// Whether `copy` wants title memory `[from, to)` uploaded in frame

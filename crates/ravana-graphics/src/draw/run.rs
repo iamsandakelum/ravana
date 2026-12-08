@@ -840,10 +840,9 @@ impl Heaps for CardHeaps<'_> {
         }
         laps.lap(FreshPart::Noted as usize);
         if made || moved {
-            let number = self.list.number();
             for slot in read.clone() {
                 let batch = self.list.backlog_batch(heap);
-                heap_pass::mirror_tabled(self.host, number, (pc, heap), slot, batch);
+                heap_pass::mirror_tabled(self.host, (pc, heap), slot, batch);
             }
         }
         laps.lap(FreshPart::Mirrored as usize);

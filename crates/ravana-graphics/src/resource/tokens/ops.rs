@@ -2,7 +2,9 @@
 //! each token shows. A token's new texture that no drain has sent waits
 //! behind the one it shows until the drain that sends its copies, so a slot
 //! made meanwhile shows a texture whose copies are ahead of every list sent
-//! after it; one sent before, or the first at its token, shows at once.
+//! after it; one sent before, or the first at its token, shows at once. A
+//! slot only lists recorded from now on read may show the newest texture,
+//! sent or not, as the drain ahead of their submission sends its copies.
 //! The entry and the ops a completion queues are put in together, under
 //! the queue's one lock, so a drain takes both or neither. A slot shows a
 //! token's texture only once its copies are ahead of every list that can
@@ -199,6 +201,22 @@ impl Queue {
             .chain(entry.before.iter().rev())
             .find(|showing| ahead_of_readers(&showing.levels, finished))
             .cloned()
+    }
+
+    /// For a slot of `token` read only by lists recorded from now on: its
+    /// newest texture, the last waiting for the drain that sends its copies
+    /// or else the one its entry shows, whose copies are queued for, or sent
+    /// by, a drain ahead of those lists; and, should that one have no host
+    /// texture, the newest of the one its entry shows and those shown
+    /// before it that has one.
+    pub(super) fn newest(&self, token: u64) -> Option<(Showing, Option<Showing>)> {
+        let entry = self.entries.get(&token)?;
+        let newest = entry.waiting.last().unwrap_or(&entry.shown).clone();
+        let made = std::iter::once(&entry.shown)
+            .chain(entry.before.iter().rev())
+            .find(|showing| showing.levels.made().is_some())
+            .cloned();
+        Some((newest, made))
     }
 
     /// The tokens whose slots are to be made again now, the card having

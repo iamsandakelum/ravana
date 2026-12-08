@@ -326,5 +326,6 @@ pub unsafe fn fill(host: &Host, list: &mut HostList, object: usize, address: u64
     }
     list.hold(buffer);
     copies::note_filled_on_card(&placed);
+    list.fills(&placed);
     true
 }

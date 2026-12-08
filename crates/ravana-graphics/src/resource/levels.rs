@@ -186,8 +186,8 @@ pub fn view_bucket(dimension: u32, first: u32) -> usize {
 
 /// Tells, on the meter's longer lines, the census of held levels: copies
 /// made by why they start where they do, those made whole while every
-/// slot viewed the texture above level 0, those whose stand-ins were let
-/// show them still unfilled, those made from coarser levels than their
+/// slot viewed the texture above level 0, those whose slots were let show
+/// them still unfilled, those made from coarser levels than their
 /// views ask as the finer ones' memory was not there and those of them
 /// grown since, those taken out unfilled for coarser ones, those whose
 /// blank a list read before any upload filled them, and those still
