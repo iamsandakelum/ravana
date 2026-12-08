@@ -690,19 +690,36 @@ pub fn end_standing() {
 /// of the range noted whole under a new stamp, and the other views of those
 /// pages; a standing query's coverage takes the stamp.
 pub fn our_writes(at: usize, len: usize) {
+    our_writes_all(&[(at, len)]);
+}
+
+/// Notes our own writes over every range `(at, len)` of `ranges` as
+/// [`our_writes`] notes one, under one hold of the log's lock and one
+/// stamp, for writes landed together.
+pub fn our_writes_all(ranges: &[(usize, usize)]) {
     let always = ahead::used();
-    if len == 0 || !(always || LOG.standing()) {
+    if ranges.iter().all(|&(_, len)| len == 0) || !(always || LOG.standing()) {
         return;
     }
-    let (first, last) = pages_of(at, at.saturating_add(len));
-    let others: Vec<u64> = (first..last).flat_map(views::other_views).collect();
+    let pages: Vec<u64> = ranges
+        .iter()
+        .filter(|&&(_, len)| len != 0)
+        .flat_map(|&(at, len)| {
+            let (first, last) = pages_of(at, at.saturating_add(len));
+            first..last
+        })
+        .collect();
+    let others: Vec<u64> = pages
+        .iter()
+        .flat_map(|&page| views::other_views(page))
+        .collect();
     let mut log = LOG.write();
     let standing = log.standing();
     if !(always || standing) {
         return;
     }
     let stamp = LOG.next_stamp();
-    for page in (first..last).chain(others) {
+    for &page in pages.iter().chain(&others) {
         log.note(page, crate::log::WHOLE, stamp);
     }
     if standing {
