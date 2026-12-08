@@ -7,9 +7,13 @@
 //! against its estimate (`cost`). The ratio, held at 1 at least, is learnt
 //! an eighth at a time and multiplies every estimate after it
 //! ([`learnt`]); a chunk past 100 ms halves the frame's share of structure
-//! work for 10 s and is told with what it held; and a chunk of one build
-//! past 250 ms keeps that build's title address from being built again for
-//! the run ([`quarantined`]), the instances naming it naming none. Chunks
+//! work for 10 s and is told with what it held; and a build measured alone
+//! in its chunk past 250 ms twice, or once past 1 s, is not built again at
+//! its title address for the run ([`quarantined`]), the instances naming
+//! it naming none: the card's clock counts the time it gave other
+//! processes' work inside a chunk too, which one sporadic slow chunk may
+//! be, while a build that truly stalls the card's builder is slow every
+//! time. Chunks
 //! past 250 ms are counted and the longest measured kept, for the
 //! structures' line. A list reset without having run leaves its stamps
 //! unwritten, which read as none.
@@ -44,9 +48,13 @@ const SLOW: Duration = Duration::from_millis(100);
 /// How long a slow chunk halves the frame's share.
 const HALVING: Duration = Duration::from_secs(10);
 
-/// A chunk of one build measured past this keeps its title address from
-/// being built again.
+/// A chunk of one build measured past this twice keeps its title address
+/// from being built again.
 const STUCK: Duration = Duration::from_millis(250);
+
+/// A chunk of one build measured past this once keeps its title address
+/// from being built again.
+const STUCK_LONG: Duration = Duration::from_secs(1);
 
 /// The ratio of the card's measured time to the estimate, in thousandths,
 /// [`THOUSAND`] at least.
@@ -58,6 +66,13 @@ static HALVED: Mutex<Option<Instant>> = Mutex::new(None);
 /// The title addresses never built again.
 static QUARANTINED: Mutex<Option<HashSet<u64>>> = Mutex::new(None);
 
+/// The title addresses whose build was measured alone past [`STUCK`] once.
+static STRUCK: Mutex<Option<HashSet<u64>>> = Mutex::new(None);
+
+/// First strikes since the start: builds measured alone past [`STUCK`] at
+/// an address that had none yet.
+static STRIKES: AtomicU64 = AtomicU64::new(0);
+
 /// Chunks measured past [`SLOW`], addresses quarantined and chunks measured
 /// past [`STUCK`] since the start.
 static COUNTS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
@@ -67,6 +82,14 @@ static LONGEST: AtomicU64 = AtomicU64::new(0);
 
 /// Heaps given back.
 static SLABS: Mutex<Vec<Slab>> = Mutex::new(Vec::new());
+
+#[cfg(test)]
+thread_local! {
+    /// The chunks weighed on this thread past [`STUCK`] and the longest
+    /// weighed here, in nanoseconds: a replay's own, as it resets its
+    /// lists on its own thread, whatever other tests weigh meanwhile.
+    static HERE: std::cell::Cell<(u64, u64)> = const { std::cell::Cell::new((0, 0)) };
+}
 
 /// A query heap of two stamps a chunk and the read-back memory they are
 /// resolved into.
@@ -232,10 +255,17 @@ fn made(host: &Host) -> Option<Slab> {
 
 /// Weighs `chunk`, measured at `measured` nanoseconds: learnt from where
 /// its estimate is large enough, halving the frame's share where it ran
-/// past [`SLOW`], counted where it ran past [`STUCK`], quarantining its
-/// build's address where it holds one alone, and kept where it is the
-/// longest yet.
+/// past [`SLOW`], counted where it ran past [`STUCK`], where it holds one
+/// build alone a first strike against that build's address the first time
+/// and quarantining it the second or past [`STUCK_LONG`], and kept where
+/// it is the longest yet.
 fn weigh(chunk: &Chunk, measured: u64) {
+    #[cfg(test)]
+    HERE.with(|here| {
+        let (stuck, longest) = here.get();
+        let past = u64::from(Duration::from_nanos(measured) > STUCK);
+        here.set((stuck + past, longest.max(measured)));
+    });
     LONGEST.fetch_max(measured, Ordering::Relaxed);
     if chunk.nanos >= LEARNT_FROM {
         let ratio = u128::from(measured) * u128::from(THOUSAND) / u128::from(chunk.nanos);
@@ -255,6 +285,11 @@ fn weigh(chunk: &Chunk, measured: u64) {
         COUNTS[2].fetch_add(1, Ordering::Relaxed);
     }
     if let Some(at) = chunk.alone.filter(|_| took > STUCK) {
+        if took <= STUCK_LONG && first_strike(at) {
+            STRIKES.fetch_add(1, Ordering::Relaxed);
+            tracing::warn!(target: "d3d12", address = format_args!("{at:#x}"), ms = took.as_millis(), "a structure build kept the card past 250 ms once: built again, it is not built again this run if it does so twice");
+            return;
+        }
         let newly = QUARANTINED
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -262,9 +297,25 @@ fn weigh(chunk: &Chunk, measured: u64) {
             .insert(at);
         if newly {
             COUNTS[1].fetch_add(1, Ordering::Relaxed);
-            tracing::warn!(target: "d3d12", address = format_args!("{at:#x}"), ms = took.as_millis(), "a structure build kept the card past 250 ms: its address is not built again this run");
+            tracing::warn!(target: "d3d12", address = format_args!("{at:#x}"), ms = took.as_millis(), "a structure build kept the card past 250 ms twice, or past 1 s: its address is not built again this run");
         }
     }
+}
+
+/// Notes a build at `at` measured alone past [`STUCK`]: whether it is its
+/// first strike.
+fn first_strike(at: u64) -> bool {
+    STRUCK
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get_or_insert_with(HashSet::new)
+        .insert(at)
+}
+
+/// First strikes since the start: builds measured alone past 250 ms at an
+/// address with none before.
+pub(super) fn strikes() -> u64 {
+    STRIKES.load(Ordering::Relaxed)
 }
 
 /// `nanos` of estimate as the card's measured time has shown it to run:
@@ -308,16 +359,24 @@ pub(super) fn longest() -> u64 {
     LONGEST.load(Ordering::Relaxed)
 }
 
+/// The chunks weighed on this thread past 250 ms, and the longest weighed
+/// here in nanoseconds.
+#[cfg(test)]
+pub(super) fn here() -> (u64, u64) {
+    HERE.with(std::cell::Cell::get)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{Chunk, LEARNT, THOUSAND, halved, learnt, quarantined, weigh};
+    use super::{Chunk, LEARNT, THOUSAND, halved, learnt, quarantined, strikes, weigh};
     use std::sync::atomic::Ordering;
 
     /// A chunk as fast as its estimate or faster leaves the ratio at 1; a
     /// slower one moves it an eighth of the way, estimates growing with
     /// it; a chunk too small is not learnt from; a chunk past 100 ms
-    /// halves the frame's share; one of a build alone past 250 ms keeps
-    /// its address from being built again, one of several does not.
+    /// halves the frame's share; a build alone past 250 ms once is built
+    /// again, twice keeps its address from being built again, once past
+    /// 1 s too, and a chunk of several does not.
     #[test]
     fn measured_chunks_teach_and_guard() {
         LEARNT.store(THOUSAND, Ordering::Relaxed);
@@ -339,7 +398,12 @@ mod tests {
         assert!(halved());
         weigh(&chunk(1_000, Some(0x7E90_0000_0000)), 300_000_000);
         weigh(&chunk(1_000, None), 300_000_000);
+        assert!(!quarantined(0x7E90_0000_0000));
+        assert!(strikes() >= 1);
+        weigh(&chunk(1_000, Some(0x7E90_0000_0000)), 300_000_000);
         assert!(quarantined(0x7E90_0000_0000));
+        weigh(&chunk(1_000, Some(0x7E90_0020_0000)), 1_200_000_000);
+        assert!(quarantined(0x7E90_0020_0000));
         assert!(!quarantined(0x7E90_0010_0000));
         LEARNT.store(THOUSAND, Ordering::Relaxed);
     }

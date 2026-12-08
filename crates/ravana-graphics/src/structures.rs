@@ -326,8 +326,8 @@ pub enum Refusal {
     /// A bottom level estimated to keep the card past what it may run at
     /// once (`budget`).
     Costly,
-    /// A structure whose build once kept the card past 250 ms, never built
-    /// again (`timing`).
+    /// A structure whose build alone kept the card past 250 ms twice, or
+    /// past 1 s once, never built again (`timing`).
     Quarantined,
 }
 
@@ -482,6 +482,10 @@ static REFUSED: [AtomicU64; 13] = [const { AtomicU64::new(0) }; 13];
 
 /// Whether the structures' line was given to the meter.
 static TELLING: AtomicBool = AtomicBool::new(false);
+
+/// The most card memory host structures took since the structures' line
+/// last told it, as each level recorded left it.
+static PEAK: AtomicU64 = AtomicU64::new(0);
 
 /// Whether host structures are asked for: ray tracing on the card's
 /// hardware, or `RAVANA_HOST_STRUCTURES=1` and ray tracing not set off,
@@ -1089,6 +1093,7 @@ fn record_level(host: &Host, list: &mut HostList, jobs: &[Given<'_>], rehydrate:
         .collect();
     stamps::record(host, list, &stamped);
     copied(host, &newest, &placed);
+    PEAK.fetch_max(card_bytes(), Ordering::Relaxed);
     if !chunks.is_empty() {
         frozen::read_on(list.list(), &chunks, false);
     }
@@ -2594,8 +2599,28 @@ fn speak_levels_and_given(counts: &[u64; 22]) {
     }
 }
 
-/// Tells, on the meter's longer lines, the builds, updates, rehydrates and
-/// copies recorded since the start, the instances naming no host
+/// Tells, where host structures took card memory since the last line, the
+/// most they took, with the bottom levels held as their memory would pass
+/// its bound and those that went past it since the start (`budget`).
+fn speak_peak() {
+    let peak = PEAK.swap(0, Ordering::Relaxed);
+    if peak == 0 {
+        return;
+    }
+    let [held_for_memory, _, over_bound] = budget::memory_figures();
+    tracing::info!(
+        target: "d3d12",
+        peak_mib = peak >> 20,
+        held_for_memory,
+        over_bound,
+        "host structures this second: the most card memory they took, and since the start the bottom levels held as their memory would pass its bound and those that went past it as their inputs could not be kept"
+    );
+}
+
+/// Tells each second the most card memory host structures took
+/// ([`speak_peak`]); and, on the meter's longer lines, the builds,
+/// updates, rehydrates and copies recorded since the start, the instances
+/// naming no host
 /// structure the card counted, those it found naming one it had not
 /// built yet in its order and those whose transform it found not finite
 /// or past 1e10, the bottom levels left out of top levels'
@@ -2607,7 +2632,8 @@ fn speak_levels_and_given(counts: &[u64; 22]) {
 /// size, the compactions of Ravana's own with their bytes, those not
 /// built by why, with the cost budget the ratio in thousandths the card's
 /// measured time taught, the chunks it measured past 100 ms, the
-/// addresses quarantined, the chunks past 250 ms and the longest chunk
+/// addresses quarantined and the first strikes towards that, the chunks
+/// past 250 ms and the longest chunk
 /// (`timing`), those in the book, the buffers they
 /// lie in, the scratch made and kept and the title's blocks of structure
 /// memory;
@@ -2615,6 +2641,7 @@ fn speak_levels_and_given(counts: &[u64; 22]) {
 /// builds were given ([`speak_levels_and_given`]); then the card's sample
 /// of the addresses instances naming none named, sorted by why.
 fn speak(_frames: u64, long: bool) {
+    speak_peak();
     if !long {
         return;
     }
@@ -2673,6 +2700,7 @@ fn speak(_frames: u64, long: bool) {
         learnt_thousandths,
         slow_chunks,
         quarantined,
+        first_strikes = timing::strikes(),
         stuck_chunks,
         longest_chunk_ms = timing::longest() / 1_000_000,
         standing,

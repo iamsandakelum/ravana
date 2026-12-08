@@ -469,8 +469,9 @@ pub(super) struct Replay<'a> {
     built: HashSet<u32>,
     /// Work of Ravana's own on the second queue, with the stress.
     beside: Option<Beside>,
-    /// The card's counts as the replay began: instances named before built,
-    /// chunks past 250 ms, bottom levels held, and the longest chunk.
+    /// The counts as the replay began: instances named before built, the
+    /// chunks weighed on its thread past 250 ms, bottom levels held, and the
+    /// longest chunk weighed on its thread.
     began: (u32, u64, u64, u64),
     /// What it found.
     found: Found,
@@ -502,9 +503,9 @@ impl<'a> Replay<'a> {
             beside: sending.beside.then(|| Beside::new(host)).flatten(),
             began: (
                 instances::unbuilt(),
-                timing::figures().3,
+                timing::here().0,
                 budget::figures().1,
-                timing::longest(),
+                timing::here().1,
             ),
             found: Found::default(),
         }
@@ -547,7 +548,7 @@ impl<'a> Replay<'a> {
         afresh();
         let (unbuilt, stuck, held, _) = self.began;
         self.found.named_before_built = instances::unbuilt().wrapping_sub(unbuilt);
-        self.found.stuck_chunks = timing::figures().3 - stuck;
+        self.found.stuck_chunks = timing::here().0 - stuck;
         self.found.held = budget::figures().1 - held;
         self.found
     }
@@ -596,8 +597,8 @@ impl<'a> Replay<'a> {
             list.recycle();
         }
         self.found.card_mib = self.found.card_mib.max(super::card_bytes() >> 20);
-        let stuck = self.sending.watch == Watch::Strict && timing::figures().3 > self.began.1;
-        let longest = timing::longest();
+        let (stuck_here, longest) = timing::here();
+        let stuck = self.sending.watch == Watch::Strict && stuck_here > self.began.1;
         if stuck || (longest > LONGEST_NANOS && longest > self.began.3) {
             return Err(format!(
                 "a chunk kept the card past {} ms in frame {}, the longest {} ms, host structures at {} MiB",
@@ -607,7 +608,7 @@ impl<'a> Replay<'a> {
                     LONGEST_NANOS / 1_000_000
                 },
                 self.found.frames,
-                timing::longest() / 1_000_000,
+                longest / 1_000_000,
                 super::card_bytes() >> 20
             ));
         }
