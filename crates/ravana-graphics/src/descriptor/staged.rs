@@ -455,8 +455,7 @@ impl Region {
         }
     }
 
-    /// Ends the views no list asked for in the [`IDLE_FRAMES`] frames before
-    /// `frame`.
+    /// Ends the views no list asked for in the eight frames before `frame`.
     pub fn sweep_idle(&self, frame: u64) {
         for shard in &self.shards {
             let gone: Vec<Entry> = {
