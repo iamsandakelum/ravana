@@ -9,8 +9,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use super::{
     CHECK_TESTED, COUNTS, Counted, Creating, Heap, Leave, Out, PARTS_TESTED, TESTED,
     WRITTEN_TESTED, buffer_released, copy_for, create_ended, created, creating, cut_read, decide,
-    destination, hear_borrowed_releases, holding, locked, mark_taken, opened, our_write,
-    registering, released, send, submitting, sweep_from, take_bytes, take_left, unlocking,
+    destination, hear_borrowed_releases, holding, locked, mark_taken, meets_object, opened,
+    our_write, registering, released, send, submitting, sweep_from, take_bytes, take_left,
+    unlocking,
 };
 use crate::memory::finals::{Buffer, Lock};
 
@@ -160,6 +161,26 @@ fn the_class_is_decided_as_buffers_are_made() {
     assert!(make(asked(8, false, false), gone, false));
     released(gone.memory);
     assert!(holding(gone.memory, 16).is_none());
+}
+
+/// A range meets an object it shares a byte with, at either of the
+/// object's ends or inside it, and none that only touches it or is empty;
+/// once the object's memory is given back, none.
+#[test]
+fn ranges_meet_the_objects_they_share_a_byte_with() {
+    TESTED.store(true, Ordering::Relaxed);
+    let base = 0x7D_6000_0000_usize;
+    ravana_watch::notices::reserved(base, 1 << 20, COMBINED);
+    let object = buffer(base + 0x1000, 0x1000);
+    assert!(make(asked(8, false, false), object, true));
+    assert!(meets_object(base, base + 0x1001));
+    assert!(meets_object(base + 0x1FFF, base + 0x3000));
+    assert!(meets_object(base + 0x1800, base + 0x1810));
+    assert!(!meets_object(base, base + 0x1000));
+    assert!(!meets_object(base + 0x2000, base + 0x3000));
+    assert!(!meets_object(base + 0x1800, base + 0x1800));
+    released(object.memory);
+    assert!(!meets_object(base, base + 0x3000));
 }
 
 /// A making of one class over another's buffer lets that one go: a take

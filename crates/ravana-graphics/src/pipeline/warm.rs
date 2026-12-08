@@ -24,7 +24,7 @@
 //! only lends the pipelines it holds, and the one saved holds the list's.
 //! `serve` takes its requests a line at a time from standard input and
 //! answers them on several threads, naming records' host pipelines or
-//! building them, `serve`.
+//! building them, in its `serve` module.
 //!
 //! ```text
 //! shipped <pipelines>                that book written, when asked to ship
