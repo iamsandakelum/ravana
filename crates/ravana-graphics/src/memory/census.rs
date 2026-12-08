@@ -7,9 +7,10 @@
 //! out once, as it is made, from the reservation holding all of it, as the
 //! title asked for it; the work done for each class is counted, and one
 //! line a second gives it a frame: refreshes and the megabytes they took,
-//! ranges asked of the write log and ranges guarded at submission, ranges
-//! declared written, megabytes sent to card sides, pieces compared on the
-//! card, pieces fetched back and snapshot megabytes.
+//! ranges asked of the write log, those of them meeting a buffer object,
+//! and ranges guarded at submission, ranges declared written, megabytes
+//! sent to card sides, pieces compared on the card, pieces fetched back
+//! and snapshot megabytes.
 //! `RAVANA_CLASS_COUNTS=0` counts nothing.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -93,10 +94,18 @@ pub enum Work {
     Fetched = 7,
     /// Bytes snapshotted before a submission's lists.
     Snapshots = 8,
+    /// Ranges asked of the write log at a submission that meet a buffer
+    /// object.
+    OverObjects = 9,
 }
 
 /// How many kinds of work are counted.
-const WORKS: usize = 9;
+const WORKS: usize = 10;
+
+/// Whether the work is counted by class, `RAVANA_CLASS_COUNTS`.
+pub fn counting() -> bool {
+    CLASS_COUNTS.on()
+}
 
 /// The work counted since the meter last spoke, by class.
 static COUNTS: [[AtomicU64; WORKS]; CLASSES] =
@@ -179,11 +188,12 @@ fn speak(frames: u64, _long: bool) {
             let per = |work: Work| taken[work as usize] as f64 / frames;
             let mb = |work: Work| per(work) / f64::from(1 << 20);
             Some(format!(
-                "{}: refreshes {:.1} refresh_mb {:.2} asked {:.1} guarded {:.1} declared {:.1} sent_mb {:.2} compared {:.0} fetched {:.1} snapshot_mb {:.2}",
+                "{}: refreshes {:.1} refresh_mb {:.2} asked {:.1} over_objects {:.1} guarded {:.1} declared {:.1} sent_mb {:.2} compared {:.0} fetched {:.1} snapshot_mb {:.2}",
                 NAMES[class],
                 per(Work::Refreshes),
                 mb(Work::RefreshBytes),
                 per(Work::Asked),
+                per(Work::OverObjects),
                 per(Work::Guarded),
                 per(Work::Declared),
                 mb(Work::Sent),
