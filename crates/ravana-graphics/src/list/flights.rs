@@ -48,6 +48,12 @@ const UNSET: u8 = if cfg!(test) { 0 } else { RUN_STAGE };
 /// least 1.
 static MOST_LISTS: Number = Number::new("RAVANA_LATE_WAIT_LISTS");
 
+/// Whether the lists of flights the relay took to land count out of those
+/// in the air as it takes them, the card having run them, so the most
+/// lists in the air measure the card and not the relay's landing:
+/// `RAVANA_CROWD_BY_CARD`, on unless 0.
+static CROWD_BY_CARD: Flag = Flag::new("RAVANA_CROWD_BY_CARD", Rule::OnUnlessZero);
+
 /// Whether a wait for a value a flight in the air will write counts as
 /// met, spec 03 3.9: `RAVANA_MET_BY_FLIGHTS`, on unless 0.
 static MET_BY_FLIGHTS: Flag = Flag::new("RAVANA_MET_BY_FLIGHTS", Rule::OnUnlessZero);
@@ -166,7 +172,8 @@ struct Line {
     /// The title memory the flights in the line, and those being landed,
     /// may write: sorted, joined.
     written: Vec<(u64, u64)>,
-    /// The PC lists of the flights in the line and those being landed.
+    /// The PC lists of the flights in the line, and those being landed but
+    /// where `RAVANA_CROWD_BY_CARD` counts them out as the relay takes them.
     lists: usize,
     /// The card's nanoseconds of ray-tracing structure work estimated for
     /// the flights in the line and those being landed.
@@ -543,9 +550,22 @@ pub fn fly(value: u64, written: &[(u64, u64)], lists: usize, land: Land) {
 
 /// Whether the line holds as many PC lists in the air as it lets fly,
 /// `RAVANA_LATE_WAIT_LISTS`, or more: the submitting side then waits for
-/// landings before it goes on, as the card runs that far behind.
+/// landings before it goes on, as the card runs that far behind. With
+/// `RAVANA_CROWD_BY_CARD` the lists of flights the relay took to land are
+/// no longer counted, as the card has run them.
 pub fn crowded() -> bool {
     line().lists >= most_lists()
+}
+
+/// The PC lists of the flights in `items`.
+fn lists_in(items: &VecDeque<Item>) -> usize {
+    items
+        .iter()
+        .map(|item| match item {
+            Item::Flight(flown) => flown.lists,
+            Item::Signal(..) => 0,
+        })
+        .sum()
 }
 
 /// The card's nanoseconds of ray-tracing structure work estimated for the
@@ -1040,6 +1060,11 @@ fn relay() {
                 }
                 line.landing = true;
                 let taken = line.items.drain(..ready).collect::<Vec<Item>>();
+                if CROWD_BY_CARD.on() {
+                    line.lists = lists_in(&line.items);
+                    line.landings = line.landings.wrapping_add(1);
+                    LANDED.notify_all();
+                }
                 line.in_hand = taken
                     .iter()
                     .flat_map(|item| match item {
@@ -1196,17 +1221,15 @@ fn land(host: &Host, mut items: Vec<Item>, taken: Instant) {
         line.in_hand_copies.clear();
         line.in_hand_copied.clear();
         let mut written = Vec::new();
-        let mut lists = 0;
         let mut structure = 0_u64;
         for item in &line.items {
             if let Item::Flight(flown) = item {
                 join(&mut written, &flown.written);
-                lists += flown.lists;
                 structure = structure.saturating_add(flown.structure);
             }
         }
         line.written = written;
-        line.lists = lists;
+        line.lists = lists_in(&line.items);
         line.structure = structure;
         IN_FLIGHT.store(structure, Ordering::Relaxed);
     }
@@ -1375,6 +1398,96 @@ mod tests {
     use crate::list::host::Deferred;
     use crate::list::wait::ValueWait;
     use crate::queue::values::Written;
+
+    /// A flight's landing held in what it lands until a test opens its
+    /// gate, noting that it began: (began, open) with their bell.
+    struct Gated(std::sync::Arc<(std::sync::Mutex<(bool, bool)>, std::sync::Condvar)>);
+
+    impl Lands for Gated {
+        /// No plan.
+        fn plan(&mut self) -> Option<crate::memory::back::Plan> {
+            None
+        }
+
+        /// Notes that it began, then waits until the gate opens.
+        fn land_memory(&mut self, _host: &Host) {
+            let (state, bell) = &*self.0;
+            let mut state = state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state.0 = true;
+            bell.notify_all();
+            while !state.1 {
+                state = bell
+                    .wait(state)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+            }
+        }
+
+        /// Nothing left to land.
+        fn land(self: Box<Self>, _host: &Host) {}
+    }
+
+    /// On the card with flights on for this thread and the most lists in
+    /// the air set to 2: a flight of three lists the card has run, its
+    /// landing held while it lands, no longer crowds the line once the
+    /// relay has taken it, as the card is done with it; once its gate
+    /// opens it lands and the line is idle.
+    #[test]
+    fn flights_being_landed_leave_the_card_room() {
+        let _turn = crate::tests::host::CARD
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(host) = crate::host::host() else {
+            return;
+        };
+        super::force(true);
+        super::force_most(2);
+        super::drain();
+        let gate = std::sync::Arc::new((
+            std::sync::Mutex::new((false, false)),
+            std::sync::Condvar::new(),
+        ));
+        super::fly(
+            host.finished(),
+            &[],
+            3,
+            Box::new(Gated(std::sync::Arc::clone(&gate))),
+        );
+        let began = {
+            let (state, bell) = &*gate;
+            let start = std::time::Instant::now();
+            let mut state = state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            while !state.0 && start.elapsed() < std::time::Duration::from_secs(10) {
+                state = bell
+                    .wait_timeout(state, std::time::Duration::from_millis(100))
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .0;
+            }
+            state.0
+        };
+        let crowded = super::crowded();
+        {
+            let (state, bell) = &*gate;
+            state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .1 = true;
+            bell.notify_all();
+        }
+        super::drain();
+        let idle = super::idle();
+        super::force_most(0);
+        super::force(false);
+        assert!(began, "the relay never took the flight");
+        assert!(
+            !crowded,
+            "a flight the card has run crowded the line while it landed"
+        );
+        assert!(idle);
+    }
 
     /// A flight's landing that does nothing, for the line's order alone.
     struct Nothing;
