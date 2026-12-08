@@ -19,10 +19,12 @@
 // counts it: dword 0 every such instance, dword 1 the groups that had one,
 // and from byte 16 the address one of each group named, 8 bytes a place,
 // in turn over PLACES places. Found but not built yet, it names no
-// structure either, its mask 0, counted in dword 2. Of the flags only the
-// host's four stay. The instance goes to u0, 64 bytes each; when ARRAYED,
-// the array at u1 takes the count in dword 0, then 13 dwords an instance:
-// the offset and the transform's twelve floats.
+// structure either, its mask 0, counted in dword 2. One whose transform
+// holds a word not finite or past 1e10 names none, its transform zeros,
+// counted in dword 3. Of the flags only the host's four stay. The instance
+// goes to u0, 64 bytes each; when ARRAYED, the array at u1 takes the count
+// in dword 0, then 13 dwords an instance: the offset and the transform's
+// twelve floats.
 //
 // The language evaluates both sides of && and ||, so every read that may
 // lie outside its buffer sits in a branch of its own, its place clamped:
@@ -49,9 +51,11 @@ static const uint NONE = 0xFFFFFFFFu;
 static const uint PLACES = 256u;
 static const uint NAMES = 16u;
 static const uint SLOTS = 262144u;
+static const uint FAR = 0x501502F9u;
 
 groupshared uint missed;
 groupshared uint unbuilt;
+groupshared uint unbounded;
 groupshared uint2 missed_name;
 
 uint offsets_at()
@@ -62,6 +66,11 @@ uint offsets_at()
 uint expect_at()
 {
     return offsets_at() + ((4u * CAPACITY + 15u) & ~15u);
+}
+
+bool far(uint4 row)
+{
+    return any((row & 0x7FFFFFFFu) > FAR);
 }
 
 uint within(uint entry)
@@ -118,6 +127,7 @@ void make_instances(uint3 id : SV_DispatchThreadID, uint3 lane : SV_GroupThreadI
     {
         missed = 0u;
         unbuilt = 0u;
+        unbounded = 0u;
     }
     if (id.x == 0u && ARRAYED != 0u)
     {
@@ -140,6 +150,14 @@ void make_instances(uint3 id : SV_DispatchThreadID, uint3 lane : SV_GroupThreadI
         }
         uint copy = NONE;
         rest.y &= 0x0FFFFFFFu;
+        bool wild = far(x) || far(y) || far(z);
+        [branch] if (wild)
+        {
+            x = uint4(0u, 0u, 0u, 0u);
+            y = uint4(0u, 0u, 0u, 0u);
+            z = uint4(0u, 0u, 0u, 0u);
+            entry = entries;
+        }
         bool early = false;
         [branch] if (entry < entries)
         {
@@ -155,7 +173,11 @@ void make_instances(uint3 id : SV_DispatchThreadID, uint3 lane : SV_GroupThreadI
             rest.x &= 0x00FFFFFFu;
             rest.zw = uint2(0u, 0u);
             uint others;
-            if (early)
+            if (wild)
+            {
+                InterlockedAdd(unbounded, 1u, others);
+            }
+            else if (early)
             {
                 InterlockedAdd(unbuilt, 1u, others);
             }
@@ -195,5 +217,10 @@ void make_instances(uint3 id : SV_DispatchThreadID, uint3 lane : SV_GroupThreadI
     {
         uint before;
         tally.InterlockedAdd(8u, unbuilt, before);
+    }
+    if (lane.x == 0u && unbounded != 0u)
+    {
+        uint before;
+        tally.InterlockedAdd(12u, unbounded, before);
     }
 }
