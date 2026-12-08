@@ -67,6 +67,13 @@ pub fn numbered() -> u64 {
     NUMBERED.load(std::sync::atomic::Ordering::Acquire)
 }
 
+/// Notes `value` handed out, as a host the tests make beside the shared one
+/// hands out values of its own fence, raising [`numbered`] to it.
+#[cfg(test)]
+pub(crate) fn numbered_elsewhere(value: u64) {
+    NUMBERED.fetch_max(value, std::sync::atomic::Ordering::AcqRel);
+}
+
 /// The next value of the submit fence after `submitted`, the submission
 /// lock's count, taken and noted handed out.
 fn number(submitted: &mut u64) -> u64 {
