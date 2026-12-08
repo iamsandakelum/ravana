@@ -27,6 +27,10 @@ use windows::core::Interface;
 
 use crate::{D3dError, D3dResult};
 
+mod monitors;
+
+pub use monitors::monitors;
+
 /// A graphics vendor, identified by its PCI vendor id.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Vendor {
@@ -57,7 +61,7 @@ impl Vendor {
 
 impl Vendor {
     /// Its PCI vendor id.
-    pub const fn pci_id(self) -> u32 {
+    pub(crate) const fn pci_id(self) -> u32 {
         match self {
             Self::Nvidia => 0x10DE,
             Self::Amd => 0x1002,
@@ -257,6 +261,11 @@ pub struct Adapter {
 pub struct Card {
     /// Its name, such as `NVIDIA GeForce RTX 5070 Laptop GPU`.
     pub name: String,
+    /// Its maker.
+    pub vendor: Vendor,
+    /// Its locally unique id, which Windows' display configuration gives
+    /// the displays it drives, for as long as the PC runs.
+    pub luid: u64,
     /// Its own memory, in bytes.
     pub memory: u64,
     /// Its user-mode driver's version, if DXGI reports one.
@@ -300,8 +309,8 @@ pub fn main_display() -> Option<(u32, u32)> {
 }
 
 /// The graphics card DXGI ranks first for high performance, which Ravana
-/// makes its device on: its name, memory and driver, without making a
-/// device.
+/// makes its device on: its name, maker, LUID, memory and driver, without
+/// making a device.
 ///
 /// # Errors
 ///
@@ -316,6 +325,8 @@ pub fn preferred_card() -> D3dResult<Card> {
         unsafe { adapter.GetDesc3() }.map_err(|source| D3dError::new("GetDesc3", source))?;
     Ok(Card {
         name: wide_text(&description.Description),
+        vendor: Vendor::from_pci_id(description.VendorId),
+        luid: luid_number(description.AdapterLuid),
         memory: u64::try_from(description.DedicatedVideoMemory).unwrap_or(0),
         driver: driver_version(&adapter),
     })
@@ -366,8 +377,7 @@ fn describe(adapter: &IDXGIAdapter4, preference: u32) -> D3dResult<Adapter> {
         preference,
         name: wide_text(&description.Description),
         vendor: Vendor::from_pci_id(description.VendorId),
-        luid: (u64::from(description.AdapterLuid.HighPart.cast_unsigned()) << 32)
-            | u64::from(description.AdapterLuid.LowPart),
+        luid: luid_number(description.AdapterLuid),
         device_id: description.DeviceId,
         dedicated_video_memory: u64::try_from(description.DedicatedVideoMemory).unwrap_or(0),
         shared_system_memory: u64::try_from(description.SharedSystemMemory).unwrap_or(0),
@@ -381,6 +391,12 @@ fn describe(adapter: &IDXGIAdapter4, preference: u32) -> D3dResult<Adapter> {
             capabilities(adapter)
         },
     })
+}
+
+/// `luid` as one number, its high part over its low part, as Windows'
+/// display configuration's adapter ids read the same way.
+fn luid_number(luid: windows::Win32::Foundation::LUID) -> u64 {
+    (u64::from(luid.HighPart.cast_unsigned()) << 32) | u64::from(luid.LowPart)
 }
 
 /// The user-mode driver version DXGI reports for `adapter`.

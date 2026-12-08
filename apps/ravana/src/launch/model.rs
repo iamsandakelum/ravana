@@ -251,6 +251,7 @@ pub(crate) mod tests {
     use ravana_core::choices::{Choice, Setting};
     use ravana_core::display::{DisplayMode, FrameRate, Vrr};
     use ravana_core::graphics::Graphics;
+    use ravana_core::monitor::{Mode, Monitor, MonitorId};
     use ravana_core::settings::Change;
     use ravana_core::{Config, Console, Output};
 
@@ -281,16 +282,109 @@ pub(crate) mod tests {
         }
     }
 
+    /// The LUID of the laptop's RTX card in these tests.
+    pub(crate) const RTX: u64 = 0xA000;
+
+    /// The LUID of the laptop's Intel graphics in these tests.
+    pub(crate) const INTEL: u64 = 0xA001;
+
+    /// A made-up monitor with the identity `id`, called `device` now,
+    /// driven by the card `adapter`, its part of the desktop at `place`, at
+    /// `size` and `hertz`, listing each of `sizes` at that rate, 120 and
+    /// 60 Hz, its native mode the first.
+    pub(crate) fn monitor(
+        id: MonitorId,
+        device: &str,
+        adapter: u64,
+        place: (i32, i32),
+        (size, hertz): ((u32, u32), u32),
+        sizes: &[(u32, u32)],
+    ) -> Monitor {
+        let mut modes: Vec<Mode> = sizes
+            .iter()
+            .flat_map(|&(width, height)| {
+                [hertz, 120, 60].map(|hertz| Mode {
+                    width,
+                    height,
+                    hertz,
+                })
+            })
+            .collect();
+        modes.dedup();
+        Monitor {
+            id,
+            device: String::from(device),
+            adapter,
+            place,
+            size,
+            primary: place == (0, 0),
+            refresh: (hertz, 1),
+            native: modes.first().copied(),
+            modes,
+            vrr: None,
+        }
+    }
+
+    /// The laptop's own panel, 2560x1600 at 240 Hz, which the Intel
+    /// graphics drive at the desktop.
+    pub(crate) fn panel() -> Monitor {
+        monitor(
+            MonitorId::new("NE160QDM-NZC", "BOE0CFB", "", None, "4&10a&0&UID1", true),
+            r"\\.\DISPLAY1",
+            INTEL,
+            (0, 0),
+            ((2560, 1600), 240),
+            &[(2560, 1600), (1920, 1200), (1920, 1080), (1280, 800)],
+        )
+    }
+
+    /// A made-up monitor of 3440x1440 at 100 Hz on a port of the RTX card,
+    /// to the panel's right.
+    #[expect(dead_code, reason = "the monitor rows' tests and previews use it next")]
+    pub(crate) fn studio() -> Monitor {
+        monitor(
+            MonitorId::new(
+                "Studio 27",
+                "ABC1234",
+                "A1B2C3D4",
+                None,
+                "5&20b&0&UID7",
+                false,
+            ),
+            r"\\.\DISPLAY2",
+            RTX,
+            (2560, 0),
+            ((3440, 1440), 100),
+            &[(3440, 1440), (2560, 1440), (1920, 1080)],
+        )
+    }
+
+    /// A made-up monitor of 1920x1080 at 75 Hz on a port of the Intel
+    /// graphics, to the panel's left.
+    #[expect(dead_code, reason = "the monitor rows' tests and previews use it next")]
+    pub(crate) fn desk() -> Monitor {
+        monitor(
+            MonitorId::new("Desk 24", "DEF5678", "", None, "5&20b&0&UID8", false),
+            r"\\.\DISPLAY3",
+            INTEL,
+            (-1920, 0),
+            ((1920, 1080), 75),
+            &[(1920, 1080), (1280, 720)],
+        )
+    }
+
     /// The laptop this was tested on: an 8 GB RTX 5070 and a 2560x1600
-    /// panel at 240 Hz.
+    /// panel at 240 Hz, its only monitor.
     pub(crate) fn laptop() -> Pc {
         Pc {
             card: Some(String::from("NVIDIA GeForce RTX 5070 Laptop GPU")),
             card_memory: 8 << 30,
+            card_luid: Some(RTX),
             driver: Some(String::from("621.47")),
             driver_old: false,
             display: Some((2560, 1600)),
             refresh: Some(240.0),
+            monitors: vec![panel()],
         }
     }
 

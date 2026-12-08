@@ -272,25 +272,25 @@ fn kept_ids_carry_their_tie_breaks() {
     let monitors = [
         monitor(
             read("Twin 24", "DEF5678", "S1", "3&ab&0&UID1", false),
-            r"\.\DISPLAY1",
+            r"\\.\DISPLAY1",
             7,
             (0, 0),
         ),
         monitor(
             read("Twin 24", "DEF5678", "S1", "3&ab&0&UID2", false),
-            r"\.\DISPLAY2",
+            r"\\.\DISPLAY2",
             7,
             (1920, 0),
         ),
         monitor(
             read("Studio 27", "ABC1234", "A1B2", "3&ab&0&UID3", false),
-            r"\.\DISPLAY3",
+            r"\\.\DISPLAY3",
             7,
             (3840, 0),
         ),
         monitor(
             read("Panel 16", "XYZ0F00", "", "4&10a&0&UID4", true),
-            r"\.\DISPLAY4",
+            r"\\.\DISPLAY4",
             9,
             (-2560, 0),
         ),
@@ -331,17 +331,17 @@ fn a_shared_serial_falls_through_to_the_port() {
         )
     };
     let monitors = [
-        twin("3&ab&0&UID1", r"\.\DISPLAY1", (0, 0)),
-        twin("3&ab&0&UID2", r"\.\DISPLAY2", (1920, 0)),
+        twin("3&ab&0&UID1", r"\\.\DISPLAY1", (0, 0)),
+        twin("3&ab&0&UID2", r"\\.\DISPLAY2", (1920, 0)),
     ];
     assert_eq!(resolved("Twin 24 (DEF5678#S1)", &monitors), None);
     assert_eq!(
         resolved("Twin 24 (DEF5678#S1@3&ab&0&UID2)", &monitors),
-        Some(r"\.\DISPLAY2")
+        Some(r"\\.\DISPLAY2")
     );
     assert_eq!(
         resolved("Twin 24 (DEF5678#S1)", &monitors[1..]),
-        Some(r"\.\DISPLAY2")
+        Some(r"\\.\DISPLAY2")
     );
 }
 

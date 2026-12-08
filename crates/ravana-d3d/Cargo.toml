@@ -9,6 +9,8 @@ publish.workspace = true
 authors.workspace = true
 
 [dependencies]
+ravana-core.workspace = true
+ravana-sys.workspace = true
 thiserror.workspace = true
 windows-core.workspace = true
 

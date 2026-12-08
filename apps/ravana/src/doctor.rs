@@ -161,11 +161,6 @@ pub(crate) fn run(config: &Config) -> Sheet {
 /// Reads what the checks need of the PC, the cards and the dump.
 fn probe(config: &Config) -> Facts {
     let cards = probe::adapters().map_err(|error| error.to_string());
-    let vendor = cards
-        .as_deref()
-        .ok()
-        .and_then(preferred)
-        .map_or(0, |(card, _)| card.vendor.pci_id());
     Facts {
         console: config.console.name().to_owned(),
         windows: os::version(),
@@ -183,7 +178,7 @@ fn probe(config: &Config) -> Facts {
         power: power::source(),
         sound: ravana_sys::audio::default_playback().map_err(|error| error.to_string()),
         cards,
-        monitors: crate::pc::monitors(vendor),
+        monitors: probe::monitors(),
         scheduling: registry::read_dword(GRAPHICS_DRIVERS_KEY, "HwSchMode"),
         game: game(config),
         home: words::shown_path(&config.home),
