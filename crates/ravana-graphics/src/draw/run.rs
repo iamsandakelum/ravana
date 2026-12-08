@@ -37,6 +37,7 @@ use windows::core::Interface;
 
 use super::backlog::Batch;
 use super::bake::{self, Ahead};
+use super::batch::RunRecord;
 use super::binder::{self, Bind, Call, DESCRIPTOR_BYTES, Fresh, Heaps, Inputs, Recorder};
 use super::buffers::{Copies, Held};
 use super::clamp::Records;
@@ -50,6 +51,7 @@ use super::heap_pass;
 use super::indirect::{DISPATCH, DRAW, INDEXED, MESH, signature};
 use super::plan::DESCRIPTOR_DWORDS;
 use super::primitive::{Element, Expansion};
+use super::runs::{OpenRun, Way};
 use super::stand_ins;
 use super::tables::{FreshKey, records_hash_at};
 use super::trail::{self, Note, What};
@@ -848,7 +850,21 @@ pub(crate) fn bind_call(
     pc: &mut HostList,
     (state, heaps): (&DrawState, [usize; 2]),
     made: &HostPipeline,
+    words: (Call, bool, u32, u32, u32),
+) -> bool {
+    bind_call_into(host, pc, (state, heaps), made, words, None)
+}
+
+/// As [`bind_call`], the root arguments, state and buffers the binder sets
+/// kept in `kept`, when given, to be recorded later, rather than recorded
+/// on the list; what binding does besides is done as it is.
+fn bind_call_into(
+    host: &Host,
+    pc: &mut HostList,
+    (state, heaps): (&DrawState, [usize; 2]),
+    made: &HostPipeline,
     (call, indexed, threads, fold, quad): (Call, bool, u32, u32, u32),
+    kept: Option<&mut super::runs::Captured>,
 ) -> bool {
     let compute = call == Call::Dispatch;
     let mut timing = Laps::begin(&BIND_SPENT, &BIND_HELD);
@@ -880,8 +896,14 @@ pub(crate) fn bind_call(
         pc.targets.begin();
     }
     timing.lap(BindPart::Ahead as usize);
-    let mut recorder = CardRecorder {
-        list: pc.list().clone(),
+    let mut on_card;
+    let recorder: &mut dyn Recorder = if let Some(kept) = kept {
+        kept
+    } else {
+        on_card = CardRecorder {
+            list: pc.list().clone(),
+        };
+        &mut on_card
     };
     let words = DrawWords {
         host,
@@ -895,11 +917,11 @@ pub(crate) fn bind_call(
         list: pc,
         title: heaps,
     };
-    let bound = binder::bind(made, &inputs, (&mut card, &words), &mut recorder);
+    let bound = binder::bind(made, &inputs, (&mut card, &words), recorder);
     timing.lap(BindPart::Binder as usize);
     let bound = bound
         && (call != Call::Draw
-            || binder::prepare_draw(made.vertex_slots, state, indexed, &mut card, &mut recorder));
+            || binder::prepare_draw(made.vertex_slots, state, indexed, &mut card, recorder));
     timing.lap(BindPart::Buffers as usize);
     if bound {
         card.list.twins_written();
@@ -2031,6 +2053,11 @@ unsafe fn run_indirect(
         return;
     }
     timed.part(Part::Found);
+    if most == 1 && counted.is_none() && place.is_none() && runs_take(pipeline, kind, arguments) {
+        let call = ((&*state, *heaps), (&made, pipeline, builds, quad));
+        let record = (kind, stride, arguments, source);
+        return run_together(host, pc, call.0, call.1, record, (made_signature, timed));
+    }
     let recording = pc.list().clone();
     let number = noted(pc, pipeline, &made, (kind, stride, most));
     if kind != DISPATCH && most == 1 && count.is_none() {
@@ -2081,6 +2108,233 @@ unsafe fn run_indirect(
         (&reading, if place.is_some() { 4 } else { 0 }),
     );
     after_indirect(host, pc, (state, *heaps), &made, kind);
+    timed.done();
+}
+
+/// Whether the indirect execution of one record of `kind` at title
+/// `arguments`, with no count and not folded, by the title's `pipeline`,
+/// may run together with others, `RAVANA_CLAMP_RUNS`: its record is
+/// clamped by the list's pass of many, not run as made, and no capture
+/// watches its pipeline.
+fn runs_take(pipeline: &Pipeline, kind: u32, arguments: u64) -> bool {
+    let as_made = super::clamp::made_for(kind)
+        || (kind == MESH && super::clamp::made_for(DRAW) && super::mesh_records::whole(arguments));
+    super::runs::on()
+        && super::batch::TOGETHER.on()
+        && !as_made
+        && crate::output::capture::at::watched(pipeline).is_none()
+}
+
+/// An indirect execution of one record on its way into a run: its
+/// pipelines, its record and what its bind set.
+struct Together<'a> {
+    /// The host pipeline.
+    made: &'a Arc<HostPipeline>,
+    /// The title's pipeline.
+    pipeline: &'a Pipeline,
+    /// The kind of its record, as D3D12 numbers the argument.
+    kind: u32,
+    /// The title's stride of its records.
+    stride: u32,
+    /// The record's title address.
+    arguments: u64,
+    /// The record's card address in its copy.
+    source: u64,
+    /// Its number, as the trail and a kept frame's calls name it.
+    number: u64,
+    /// The record as the pass asks for it: its copy's card address, its
+    /// byte there, its kind and the title's copies and clears counted.
+    asked: (u64, u64, u32, u64),
+    /// What its bind set, kept rather than recorded.
+    kept: super::runs::Captured,
+}
+
+/// Runs on `pc`, of `host`'s device, the indirect execution of the one
+/// record of `kind`, `stride` bytes long, at title `arguments`, at card
+/// address `source` in its copy, by `made` for the title's `pipeline`,
+/// from the list's draw `state` and title `heaps`, as part of a run,
+/// `RAVANA_CLAMP_RUNS`: bound first with what it sets kept, then joined to
+/// the list's open run where the runs' rules let it, recording nothing;
+/// else recorded as [`run_first`] says, `alone` the signature of one
+/// record. Its parts are timed on `timed`, done once it ran.
+fn run_together(
+    host: &Host,
+    pc: &mut HostList,
+    (state, heaps): (&DrawState, [usize; 2]),
+    (made, pipeline, builds, quad): (&Arc<HostPipeline>, &Pipeline, bool, u32),
+    (kind, stride, arguments, source): (u32, u32, u64, u64),
+    (alone, mut timed): (&ID3D12CommandSignature, Timed),
+) {
+    let call = call_of(kind);
+    let number = noted(pc, pipeline, made, (kind, stride, 1));
+    if kind != DISPATCH {
+        pc.targets.waited();
+    }
+    let base = table::find(host, arguments, 1).map(|copy| copy.shader_buffer().gpu);
+    let Some((base, offset)) = base.and_then(|base| Some((base, source.checked_sub(base)?))) else {
+        dropped(Why::Unclamped);
+        return;
+    };
+    let writes = super::clamp::epoch(pc);
+    pc.note_work();
+    let mut kept = super::runs::Captured::default();
+    let words = (call, kind == INDEXED, 0, 0, quad);
+    if !bind_call_into(host, pc, (state, heaps), made, words, Some(&mut kept)) {
+        if builds {
+            builder::rest(
+                crate::frames_begun(),
+                "an indirect execution of it found nothing to bind",
+            );
+        }
+        dropped(Why::Unbound);
+        return;
+    }
+    timed.part(Part::Bound);
+    let run = super::runs::signature(host.device(), made, kind);
+    let laid = run.and_then(|run| Some((run, kept.prefix(&run.layout)?)));
+    let together = Together {
+        made,
+        pipeline,
+        kind,
+        stride,
+        arguments,
+        source,
+        number,
+        asked: (base, offset, kind, writes),
+        kept,
+    };
+    if let Some((run, prefix)) = &laid {
+        let record = RunRecord {
+            prefix,
+            stride: run.layout.stride,
+        };
+        let key = Arc::as_ptr(made).addr();
+        let counts = (pc.title_calls(), pc.recorded());
+        let asked = together.asked;
+        match pc
+            .indirect
+            .join_run(asked, record, (key, &together.kept), counts)
+        {
+            Ok(()) => {
+                super::runs::count(Way::Joined);
+                timed.part(Part::Clamped);
+                after_indirect(host, pc, (state, heaps), made, kind);
+                timed.done();
+                return;
+            }
+            Err(apart) => super::runs::count(Way::Apart(apart)),
+        }
+    }
+    run_first(
+        host,
+        pc,
+        (state, heaps),
+        together,
+        laid.as_ref(),
+        (alone, timed),
+    );
+}
+
+/// Records on `pc`, of `host`'s device, from the list's draw `state` and
+/// title `heaps`, the execution `together` that joined no run: what its
+/// bind set, then its execution, at once, as the first record of a new run
+/// where its pipeline's records carry their root arguments as `laid` says,
+/// its record and the run's count read from the pass, which later
+/// executions may join; else by `alone`, the signature of one record, from
+/// its place as any record the pass clamps is. Its parts are timed on
+/// `timed`, done once it ran.
+fn run_first(
+    host: &Host,
+    pc: &mut HostList,
+    (state, heaps): (&DrawState, [usize; 2]),
+    together: Together<'_>,
+    laid: Option<&(&super::runs::RunSignature, Vec<u32>)>,
+    (alone, mut timed): (&ID3D12CommandSignature, Timed),
+) {
+    let Together {
+        made,
+        pipeline,
+        kind,
+        stride,
+        arguments,
+        source,
+        number,
+        asked,
+        kept,
+    } = together;
+    let recording = pc.list().clone();
+    stamp(host, pc, || {
+        crate::output::card_times::Program::Own("indirect clamp")
+    });
+    let head = laid.and_then(|(run, prefix)| {
+        let record = RunRecord {
+            prefix,
+            stride: run.layout.stride,
+        };
+        let trim = super::batch::EMPTY.on();
+        pc.indirect
+            .run_head(host, &recording, &mut pc.scratch, asked, (record, trim))
+            .map(|(places, at, fits)| {
+                let header = u64::from(super::runs::RUN_HEADER_BYTES);
+                let reading = Reading {
+                    arguments: places.clone(),
+                    offset: at,
+                    most: fits,
+                    count: Some((places, at - header)),
+                };
+                (*run, reading)
+            })
+    });
+    super::runs::count(if head.is_some() {
+        Way::Head
+    } else {
+        Way::Alone
+    });
+    let (run, reading) = match head {
+        Some((run, reading)) => (Some(run), Some(reading)),
+        None => (
+            None,
+            batched(host, pc, &recording, (arguments, source, kind)),
+        ),
+    };
+    let Some(reading) = reading else {
+        dropped(Why::Unclamped);
+        return;
+    };
+    timed.part(Part::Clamped);
+    kept.replay(&mut CardRecorder {
+        list: pc.list().clone(),
+    });
+    note_call(pc, pipeline, || {
+        format!("indirect {:?} most 1", call_of(kind))
+    });
+    stamp(host, pc, || {
+        crate::output::card_times::Program::Title(Arc::clone(made))
+    });
+    let (signature, skipped) = run.map_or((alone, 0), |run| {
+        (&run.signature, u64::from(run.layout.prefix) * 4)
+    });
+    execute(pc, signature, &reading);
+    timed.part(Part::Recorded);
+    if run.is_some() {
+        let (calls, recorded) = (pc.title_calls(), pc.recorded());
+        pc.indirect.run_opened(OpenRun {
+            pipeline: Arc::as_ptr(made).addr(),
+            kind,
+            bound: kept,
+            pass: 0,
+            calls,
+            recorded,
+        });
+    }
+    read_back(
+        host,
+        pc,
+        (number, kind, stride),
+        (arguments, source),
+        (&reading, skipped),
+    );
+    after_indirect(host, pc, (state, heaps), made, kind);
     timed.done();
 }
 

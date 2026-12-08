@@ -15,8 +15,9 @@
 //! device is told by, the calls dropped, counted by why, and the fill
 //! light for the bounced light the title's rays find nothing for while
 //! no structure is built for them, the tessellation pass's mesh records
-//! made whole, and the console's quad sample mask, which fades levels of
-//! detail into each other.
+//! made whole, the console's quad sample mask, which fades levels of
+//! detail into each other, and runs of indirect executions of one pipeline
+//! recorded as one.
 
 pub mod away;
 pub mod backlog;
@@ -43,6 +44,7 @@ pub mod plan;
 pub mod primitive;
 pub mod quad_mask;
 pub mod run;
+pub mod runs;
 pub mod scratch;
 pub mod stamps;
 pub mod stand_ins;

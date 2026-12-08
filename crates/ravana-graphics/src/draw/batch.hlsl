@@ -16,6 +16,13 @@
 // a count, at COUNT_BYTE, also a define: 1 when the record written there
 // runs anything, 0 when it runs nothing, so an execution reading its count
 // there does nothing for an empty record, as it would have running it.
+// A job whose fourth word has RUN_RECORD writes a record of a run instead:
+// the words of root arguments the table keeps from the dword the word's
+// low PREFIX_SHIFT bits name, as many as its next eight bits say, then
+// the record, no count after it; a run's first, RUN_HEAD, writes the
+// run's count RUN_HEADER_BYTES in front of it, from the dword before its
+// words, every record of the run or with RUN_TRIM those up to the last
+// asking for any work as asked, so a run counts no record with work out.
 
 #ifndef WIDEST
 #define WIDEST 65535
@@ -23,6 +30,15 @@
 
 #ifndef COUNT_BYTE
 #define COUNT_BYTE 28u
+#endif
+
+#ifndef RUN_RECORD
+#define RUN_RECORD 0x80000000u
+#define RUN_HEAD 0x40000000u
+#define RUN_TRIM 0x20000000u
+#define PREFIX_SHIFT 18u
+#define PREFIX_FIRST 0x3FFFFu
+#define RUN_HEADER_BYTES 8u
 #endif
 
 #define BUDGET (1u << 27)
@@ -84,6 +100,63 @@ bool runs_any(uint kind, uint record[MOST_WORDS])
         return record[1] != 0 && record[2] != 0 && record[3] != 0;
     }
     return record[0] != 0 && record[1] != 0 && record[2] != 0;
+}
+
+// How many of a run's records, its first the job at head, run: all
+// records of them, or with trim only up to the last whose record as asked
+// has any work, a mesh dispatch's Y and Z not read.
+uint run_count(uint head, uint records, bool trim)
+{
+    if (!trim)
+    {
+        return records;
+    }
+    uint counted = 0;
+    uint last = min(head + records, MOST_JOBS);
+    for (uint member = head; member < last; member++)
+    {
+        uint4 asked = table.Load4(16 + member * 16);
+        uint kind = (asked.x >> 4) & 15;
+        uint copy = asked.x & 3;
+        bool work = read_copy(copy, asked.y) != 0;
+        if (kind <= 2)
+        {
+            work = work && read_copy(copy, asked.y + 4) != 0;
+        }
+        if (kind == 2)
+        {
+            work = work && read_copy(copy, asked.y + 8) != 0;
+        }
+        if (work)
+        {
+            counted = member - head + 1;
+        }
+    }
+    return counted;
+}
+
+// Writes a record of a run, the job's at index, at its place: the words of
+// root arguments the table keeps for it, then the record; the run's first
+// writes the run's count in front of it.
+void store_run(uint index, uint4 job, uint words, uint record[MOST_WORDS])
+{
+    uint first = job.w & PREFIX_FIRST;
+    uint length = (job.w >> PREFIX_SHIFT) & 255u;
+    for (uint carried = 0; carried < length; carried++)
+    {
+        destination.Store(job.z + carried * 4, table.Load((first + carried) * 4));
+    }
+    uint arguments = job.z + length * 4;
+    for (uint stored = 0; stored < words; stored++)
+    {
+        destination.Store(arguments + stored * 4, record[stored]);
+    }
+    if ((job.w & RUN_HEAD) != 0)
+    {
+        uint records = table.Load((first - 1) * 4);
+        uint count = run_count(index, records, (job.w & RUN_TRIM) != 0);
+        destination.Store2(job.z - RUN_HEADER_BYTES, uint2(count, 0));
+    }
 }
 
 [RootSignature(SIGNATURE)]
@@ -286,6 +359,11 @@ void main(uint3 block : SV_GroupID, uint lane : SV_GroupIndex)
         {
             record[2] = 0;
         }
+    }
+    if ((job.w & RUN_RECORD) != 0)
+    {
+        store_run(index, job, words, record);
+        return;
     }
     for (uint stored = 0; stored < words; stored++)
     {

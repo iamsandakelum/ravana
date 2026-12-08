@@ -135,7 +135,7 @@ pub fn note(list: &HostList, note: Note) -> u64 {
     let number = keep(note);
     if crate::removal::kept() {
         mark_in(list.number(), number);
-        mark(list.list(), number);
+        mark(list.marker_list(), number);
     }
     number
 }

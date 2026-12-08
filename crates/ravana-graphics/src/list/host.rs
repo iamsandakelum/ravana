@@ -381,6 +381,10 @@ pub struct HostList {
     allocator: ID3D12CommandAllocator,
     /// The list.
     list: ID3D12GraphicsCommandList,
+    /// How many times anything took the list to record into, so a run of
+    /// indirect executions recorded at its first sees whether anything was
+    /// recorded since, `crate::draw::runs`.
+    recorded: AtomicU64,
     /// The list's newest interface, when the driver has it.
     newest: Option<ID3D12GraphicsCommandList6>,
     /// The writes done once it has run, in order.
@@ -741,6 +745,7 @@ impl HostList {
             number,
             allocator,
             list,
+            recorded: AtomicU64::new(0),
             newest,
             deferred: Vec::new(),
             worked: false,
@@ -1049,11 +1054,16 @@ impl HostList {
         for (texture, state) in wanted {
             let known = texture.swap_state(state);
             if known != state {
-                transition(&self.list, texture.texture(), known, state);
+                transition(
+                    counted(&self.list, &self.recorded),
+                    texture.texture(),
+                    known,
+                    state,
+                );
             }
             moved.push((texture, known));
         }
-        record_copies(&self.list, depth, into_twins);
+        record_copies(counted(&self.list, &self.recorded), depth, into_twins);
         self.worked = true;
         moved
     }
@@ -1073,7 +1083,7 @@ impl HostList {
         for texture in &to {
             self.want_plain(texture, COPY_DEST);
         }
-        record_copies(&self.list, depth, into_twins)
+        record_copies(counted(&self.list, &self.recorded), depth, into_twins)
     }
 
     /// Records the pass that draws the depth plane of `depth` from its
@@ -1086,8 +1096,12 @@ impl HostList {
         };
         self.want_plain(depth, DEPTH_WRITE);
         self.want_plain(&plane, PIXEL_SHADER_RESOURCE);
-        let drawn =
-            super::twins::draw_plane(host.device(), &self.list, depth.texture(), plane.texture());
+        let drawn = super::twins::draw_plane(
+            host.device(),
+            counted(&self.list, &self.recorded),
+            depth.texture(),
+            plane.texture(),
+        );
         self.want_plain(&plane, UNORDERED_ACCESS);
         if drawn {
             super::twins::count(if at_close {
@@ -1143,7 +1157,7 @@ impl HostList {
         for texture in to.iter().filter(|texture| !texture.by_title()) {
             self.want_plain(texture, COPY_DEST);
         }
-        let pass = record_copies(&self.list, depth, into_twins);
+        let pass = record_copies(counted(&self.list, &self.recorded), depth, into_twins);
         for texture in from.iter().chain(&to).filter(|texture| !texture.by_title()) {
             self.want_plain(texture, UNORDERED_ACCESS);
         }
@@ -1155,12 +1169,16 @@ impl HostList {
             return;
         };
         let [write, back] = crate::list::barrier::laid::depth_written(depth);
-        crate::list::barrier::laid::record_textures(&self.list, &[write]);
+        crate::list::barrier::laid::record_textures(counted(&self.list, &self.recorded), &[write]);
         self.want_plain(&plane, PIXEL_SHADER_RESOURCE);
-        let drawn =
-            super::twins::draw_plane(host.device(), &self.list, depth.texture(), plane.texture());
+        let drawn = super::twins::draw_plane(
+            host.device(),
+            counted(&self.list, &self.recorded),
+            depth.texture(),
+            plane.texture(),
+        );
         self.want_plain(&plane, UNORDERED_ACCESS);
-        crate::list::barrier::laid::record_textures(&self.list, &[back]);
+        crate::list::barrier::laid::record_textures(counted(&self.list, &self.recorded), &[back]);
         if drawn {
             super::twins::count(super::twins::Counted::DrawnBeforeCall);
             self.pass_left = true;
@@ -1210,7 +1228,7 @@ impl HostList {
         else {
             return;
         };
-        crate::list::barrier::laid::record_textures(&self.list, &[there]);
+        crate::list::barrier::laid::record_textures(counted(&self.list, &self.recorded), &[there]);
         crate::list::barrier::laid::tally(crate::list::barrier::laid::Counted::Brackets, 1);
         self.worked = true;
         self.laid.push(Lay {
@@ -1230,7 +1248,7 @@ impl HostList {
             return;
         }
         let barriers: Vec<_> = handed.iter().map(|(_, back)| *back).collect();
-        crate::list::barrier::laid::record_textures(&self.list, &barriers);
+        crate::list::barrier::laid::record_textures(counted(&self.list, &self.recorded), &barriers);
         for (copy, back) in handed {
             self.laid.push(Lay {
                 copy,
@@ -1337,7 +1355,12 @@ impl HostList {
             .and_then(|&place| self.states.get_mut(place))
         {
             if noted.end != wanted {
-                transition(&self.list, copy.texture(), noted.end, wanted);
+                transition(
+                    counted(&self.list, &self.recorded),
+                    copy.texture(),
+                    noted.end,
+                    wanted,
+                );
                 noted.end = wanted;
                 self.moves = self.moves.wrapping_add(1);
             }
@@ -2060,7 +2083,12 @@ impl HostList {
     /// card's clock stamped when the program changes, with
     /// `RAVANA_CARD_TIMES=1`.
     pub fn time_work(&mut self, host: &Host, program: crate::output::card_times::Program) {
-        crate::output::card_times::work(host, &self.list, &mut self.card_times, program);
+        crate::output::card_times::work(
+            host,
+            counted(&self.list, &self.recorded),
+            &mut self.card_times,
+            program,
+        );
     }
 
     /// Closes the list, the scratch slots of its last block its commands
@@ -2075,8 +2103,8 @@ impl HostList {
         self.backlog = None;
         self.planes_given_back();
         self.left_open = (0, 0);
-        self.indirect.close(&self.list);
-        crate::output::card_times::close(&self.list, &mut self.card_times);
+        self.indirect.close(counted(&self.list, &self.recorded));
+        crate::output::card_times::close(counted(&self.list, &self.recorded), &mut self.card_times);
         if let Some(last) = self.slots.last_mut() {
             last.trim();
         }
@@ -2166,14 +2194,31 @@ impl HostList {
         if crate::output::card_times::on()
             && let Some(host) = crate::host::made()
         {
-            crate::output::card_times::begun(host, &self.list, &mut self.card_times);
+            crate::output::card_times::begun(
+                host,
+                counted(&self.list, &self.recorded),
+                &mut self.card_times,
+            );
         }
         Ok(())
     }
 
-    /// The list, to record into.
+    /// The list, to record into, the use counted.
     pub fn list(&self) -> &ID3D12GraphicsCommandList {
+        counted(&self.list, &self.recorded)
+    }
+
+    /// The list, to set a marker on and nothing else: not counted as a
+    /// recording, as a marker changes nothing the card runs, so executions
+    /// marked one after another may still run together.
+    pub const fn marker_list(&self) -> &ID3D12GraphicsCommandList {
         &self.list
+    }
+
+    /// How many times anything took the list to record into so far: the
+    /// same count twice means nothing was recorded between.
+    pub fn recorded(&self) -> u64 {
+        self.recorded.load(Ordering::Relaxed)
     }
 
     /// Its number, which its name for the removal records holds.
@@ -2181,8 +2226,10 @@ impl HostList {
         self.number
     }
 
-    /// The list's newest interface, when the driver has it.
+    /// The list's newest interface, when the driver has it, the use
+    /// counted as the list's.
     pub fn newest(&self) -> Option<&ID3D12GraphicsCommandList6> {
+        counted(&self.list, &self.recorded);
         self.newest.as_ref()
     }
 
@@ -2269,6 +2316,16 @@ fn record_copies(
         Some(_) => !into_twins,
         None => false,
     }
+}
+
+/// `list`, its use counted in `recorded`: one writer at a time holds the
+/// list, so a load and a store count it with no locked instruction.
+fn counted<'a>(
+    list: &'a ID3D12GraphicsCommandList,
+    recorded: &AtomicU64,
+) -> &'a ID3D12GraphicsCommandList {
+    recorded.store(recorded.load(Ordering::Relaxed) + 1, Ordering::Relaxed);
+    list
 }
 
 impl Drop for HostList {
