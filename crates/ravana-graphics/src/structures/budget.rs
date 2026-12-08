@@ -30,7 +30,16 @@
 //! the title gives back takes the builds waiting in it, and a copy of a
 //! bottom level that waits has it built at once. The title's copies and
 //! Ravana's own compactions always go, their bytes' estimate counted
-//! against the frame's share.
+//! against the frame's share. Unless `RAVANA_RT_MEMORY_BOUND=0`, a bottom
+//! level whose memory, reckoned at 128 bytes a triangle and 64 KiB, would
+//! take the card past its target or host structures past a quarter of it
+//! waits for a later frame whatever the share, its inputs kept, and builds
+//! waiting stay while that holds, each counted, so structures never grow
+//! the card into paging long enough to pass the two seconds Windows
+//! allows; one whose inputs cannot be kept, the ring full or snapshots off,
+//! goes at its call past the bound, counted, as a build from inputs the
+//! game has since written again would stand wrong where a short overshoot
+//! is only paged through.
 
 use std::collections::VecDeque;
 use std::sync::{Mutex, PoisonError};
@@ -236,6 +245,10 @@ pub(super) trait Ways {
     /// since the sample's places written stood at `seen`, with `seen` moved
     /// on (`instances`).
     fn named_since(&self, seen: &mut u32) -> Vec<u64>;
+
+    /// Whether `bytes` more of host structures' memory stay within their
+    /// bound.
+    fn room(&self, bytes: u64) -> bool;
 }
 
 /// The builds waiting and what the frame gave.
@@ -256,6 +269,10 @@ pub(super) struct Queue {
     /// Waiting builds given first since the start: as top levels wanted
     /// them, and as they had waited [`AGED`] frames.
     first: [u64; 2],
+    /// Since the start: bottom levels held as their memory would pass its
+    /// bound, frames whose waiting builds stayed for it, and bottom levels
+    /// that went past it at their call, their inputs not to be kept.
+    memory: [u64; 3],
 }
 
 impl Queue {
@@ -274,6 +291,7 @@ impl Queue {
             wanted: Vec::new(),
             seen: 0,
             first: [0; 2],
+            memory: [0; 3],
         }
     }
 
@@ -323,19 +341,30 @@ impl Queue {
                 now.push(job);
             } else if costed && nanos > MOST_NANOS {
                 refused.push(job);
-            } else if self.waiting.is_empty() && self.given.admit(&job, caps, (nanos, refit)) {
-                now.push(job);
             } else {
+                let roomy = ways.room(memory_of(&job));
+                if roomy && self.waiting.is_empty() && self.given.admit(&job, caps, (nanos, refit))
+                {
+                    now.push(job);
+                    continue;
+                }
                 let kept = match ways.keep(&job) {
-                    Keeping::NoRoom => {
-                        frozen::went_past();
+                    Keeping::Frozen(kept) => Some(kept),
+                    Keeping::Plain if roomy => None,
+                    Keeping::NoRoom | Keeping::Plain => {
+                        if roomy {
+                            frozen::went_past();
+                        } else {
+                            self.memory[2] += 1;
+                        }
                         self.given.spent = self.given.spent.saturating_add(nanos);
                         now.push(job);
                         continue;
                     }
-                    Keeping::Frozen(kept) => Some(kept),
-                    Keeping::Plain => None,
                 };
+                if !roomy {
+                    self.memory[0] += 1;
+                }
                 self.held += 1;
                 self.waiting.push_back(((job, rehydrate, kept), frame));
             }
@@ -374,6 +403,10 @@ impl Queue {
                         continue;
                     }
                     Usable::Yes => {}
+                }
+                if !ways.room(memory_of(job)) {
+                    self.memory[1] += 1;
+                    return earlier;
                 }
                 if !self.given.admit(job, caps, ways.weigh(job)) {
                     return earlier;
@@ -496,6 +529,34 @@ pub(super) fn forget(start: u64, end: u64) {
         .forget(start, end);
 }
 
+/// Since the start: bottom levels held as their memory would pass its
+/// bound, frames whose waiting builds stayed for it, and bottom levels that
+/// went past it at their call as their inputs could not be kept.
+pub(super) fn memory_figures() -> [u64; 3] {
+    QUEUE.lock().unwrap_or_else(PoisonError::into_inner).memory
+}
+
+/// The bytes of card memory a bottom level of `job` is reckoned to take
+/// once built: 128 a triangle, its structure and its copy of triangles,
+/// and 64 KiB; none for another job.
+pub(super) fn memory_of(job: &Job) -> u64 {
+    let Ok(Inputs::Bottom(geometries)) = &job.inputs else {
+        return 0;
+    };
+    let triangles: u64 = geometries
+        .iter()
+        .map(|triangles| {
+            let indexed = triangles.index_format != 0;
+            u64::from(if indexed {
+                triangles.indices
+            } else {
+                triangles.vertices
+            }) / 3
+        })
+        .sum();
+    triangles * 128 + (64 << 10)
+}
+
 /// The builds waiting now, those held since the start, and those given
 /// first since the start as top levels wanted them and as they waited
 /// long.
@@ -526,6 +587,8 @@ mod tests {
         list: u64,
         /// The addresses top levels named and found no structure at.
         named: Vec<u64>,
+        /// Whether host structures' memory has room.
+        room: bool,
     }
 
     impl super::Ways for Calls<'_> {
@@ -545,6 +608,10 @@ mod tests {
             *seen = seen.wrapping_add(1);
             self.named.clone()
         }
+
+        fn room(&self, _: u64) -> bool {
+            self.room
+        }
     }
 
     /// Ways weighing each job by `weigh` and keeping nothing, on list 1,
@@ -555,6 +622,7 @@ mod tests {
             keep: Box::new(|_| Keeping::Plain),
             list: 1,
             named: Vec::new(),
+            room: true,
         }
     }
 
@@ -574,6 +642,7 @@ mod tests {
             }),
             list,
             named: Vec::new(),
+            room: true,
         }
     }
 
@@ -892,5 +961,38 @@ mod tests {
         let (earlier, _, _) = queue.split(30, (Vec::new(), false), plain, &mut unbuilt(vec![0x70]));
         assert_eq!(kept(&earlier), [(0x50, false), (0x60, false)]);
         assert_eq!(queue.figures().2, [0, 0]);
+    }
+
+    /// With no room left under the memory bound a bottom level whose inputs
+    /// are kept waits whatever the frame's share, counted, and waiting
+    /// builds stay, counted, until there is room again; one whose inputs
+    /// cannot be kept goes at its call past the bound, counted, as a build
+    /// from inputs written again would stand wrong; top levels go as ever.
+    #[test]
+    fn builds_past_the_memory_bound_wait() {
+        let mut queue = Queue::new();
+        let mut witnesses = Vec::new();
+        let mut full = Calls {
+            room: false,
+            ..freezing(&mut witnesses, 1)
+        };
+        let jobs = vec![bottom(0x10, 3, false), top(0x20, 4), bottom(0x30, 3, false)];
+        let (_, now, _) = queue.split(1, (jobs, false), CAPS, &mut full);
+        assert_eq!(at(&now), [0x20]);
+        assert_eq!((queue.figures().0, queue.memory), (2, [2, 0, 0]));
+        let (earlier, _, _) = queue.split(2, (Vec::new(), false), CAPS, &mut full);
+        assert_eq!(earlier.len(), 0);
+        assert_eq!(queue.memory, [2, 1, 0]);
+        let (earlier, _, _) = queue.split(3, (Vec::new(), false), CAPS, &mut plainly(flagged));
+        assert_eq!(kept(&earlier), [(0x10, true), (0x30, true)]);
+        assert_eq!(queue.figures().0, 0);
+        let mut unkept = Calls {
+            room: false,
+            ..plainly(flagged)
+        };
+        unkept.keep = Box::new(|_| Keeping::NoRoom);
+        let (_, now, _) = queue.split(4, (vec![bottom(0x40, 3, false)], false), CAPS, &mut unkept);
+        assert_eq!(at(&now), [0x40]);
+        assert_eq!(queue.memory, [2, 1, 1]);
     }
 }

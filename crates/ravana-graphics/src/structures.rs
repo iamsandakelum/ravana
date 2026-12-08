@@ -131,11 +131,18 @@ static STRUCTURES: Flag = Flag::new("RAVANA_HOST_STRUCTURES", Rule::OnlyIfOne);
 /// unless 0.
 static OWN_COMPACTION: Flag = Flag::new("RAVANA_RT_OWN_COMPACTION", Rule::OnUnlessZero);
 
+/// Whether host structures' memory is bound by the card's:
+/// `RAVANA_RT_MEMORY_BOUND`, on unless 0.
+static MEMORY_BOUND: Flag = Flag::new("RAVANA_RT_MEMORY_BOUND", Rule::OnUnlessZero);
+
 #[cfg(test)]
 thread_local! {
     /// Whether a test on this thread compacts on Ravana's own, as the
     /// switch says; off for every other test.
     static OWN_TESTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The bytes host structures' memory is bound to for a test on this
+    /// thread, in place of the card's; none for every other test.
+    static BOUND_TESTED: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
 }
 
 /// The bottom levels Ravana compacts on its own once the card writes their
@@ -319,8 +326,8 @@ pub enum Refusal {
     /// A bottom level estimated to keep the card past what it may run at
     /// once (`budget`).
     Costly,
-    /// A structure whose build once kept the card past 250 ms, never built
-    /// again (`timing`).
+    /// A structure whose build alone kept the card past 250 ms twice, or
+    /// past 1 s once, never built again (`timing`).
     Quarantined,
 }
 
@@ -476,6 +483,10 @@ static REFUSED: [AtomicU64; 13] = [const { AtomicU64::new(0) }; 13];
 /// Whether the structures' line was given to the meter.
 static TELLING: AtomicBool = AtomicBool::new(false);
 
+/// The most card memory host structures took since the structures' line
+/// last told it, as each level recorded left it.
+static PEAK: AtomicU64 = AtomicU64::new(0);
+
 /// Whether host structures are asked for: ray tracing on the card's
 /// hardware, or `RAVANA_HOST_STRUCTURES=1` and ray tracing not set off,
 /// whatever the card answers.
@@ -500,7 +511,8 @@ pub struct PanelCounts {
     pub slow: u64,
     /// Of those, the chunks measured past 250 ms.
     pub stuck: u64,
-    /// The addresses never built again after a build past 250 ms.
+    /// The addresses never built again after a lone build past 250 ms
+    /// twice, or past 1 s once.
     pub quarantined: u64,
     /// The instances that named a bottom level the card had not built yet
     /// in its order.
@@ -663,6 +675,28 @@ impl budget::Ways for Calling<'_> {
     fn named_since(&self, seen: &mut u32) -> Vec<u64> {
         instances::named_since(seen)
     }
+
+    fn room(&self, bytes: u64) -> bool {
+        room_for(bytes)
+    }
+}
+
+/// Whether `bytes` more of host structures' memory stay within their bound
+/// with `RAVANA_RT_MEMORY_BOUND`: the card's use with them at or under its
+/// target, and host structures' own memory with them within a quarter of
+/// it; always without the switch or a budget known.
+fn room_for(bytes: u64) -> bool {
+    #[cfg(test)]
+    if let Some(bound) = BOUND_TESTED.get() {
+        return card_bytes().saturating_add(bytes) <= bound;
+    }
+    if !MEMORY_BOUND.on() {
+        return true;
+    }
+    let target = crate::resource::room::target();
+    target == 0
+        || (crate::resource::room::stays_under_target(bytes)
+            && card_bytes().saturating_add(bytes) <= target / 4)
 }
 
 /// What `job`, about to be held for a later frame, is kept as on `list`
@@ -1098,6 +1132,7 @@ fn record_level(host: &Host, list: &mut HostList, jobs: &[Given<'_>], rehydrate:
         .collect();
     stamps::record(host, list, &stamped);
     copied(host, &newest, &placed);
+    PEAK.fetch_max(card_bytes(), Ordering::Relaxed);
     if !chunks.is_empty() {
         frozen::read_on(list.list(), &chunks, false);
     }
@@ -2553,7 +2588,10 @@ pub fn overlapping<T>(
 /// The report's lines past the structures' own, of `counts` as
 /// [`COUNTS`] holds them: the levels recorded, each with its waits, the
 /// bottom levels waiting and held, those given first as top levels named
-/// them unbuilt and as they waited long (`budget`), the snapshots of held
+/// them unbuilt and as they waited long, those held as their memory would
+/// pass its bound, the frames whose waiting builds stayed for it and those
+/// that went past it as their inputs could not be kept (`budget`), the
+/// snapshots of held
 /// builds' inputs taken, the builds that went past the frame's share for
 /// want of room in the ring, the held builds dropped as their call's list
 /// was never sent and the ring's free bytes (`frozen`), with the top
@@ -2562,6 +2600,7 @@ pub fn overlapping<T>(
 /// passing their count, those widened and the copies made.
 fn speak_levels_and_given(counts: &[u64; 22]) {
     let (waiting, held, [given_wanted, given_aged]) = budget::figures();
+    let [held_for_memory, memory_stops, over_bound] = budget::memory_figures();
     let ([snapshots, went_past, dropped_unsent], ring_free) = frozen::figures();
     if counts[LEVELS] > 0 {
         tracing::info!(
@@ -2571,6 +2610,9 @@ fn speak_levels_and_given(counts: &[u64; 22]) {
             held,
             given_wanted,
             given_aged,
+            held_for_memory,
+            memory_stops,
+            over_bound,
             snapshots,
             went_past,
             dropped_unsent,
@@ -2580,7 +2622,7 @@ fn speak_levels_and_given(counts: &[u64; 22]) {
             tops_alike = counts[TOP_ALIKE],
             tops_for_updates = counts[TOP_UPDATABLE],
             top_instances = counts[TOP_INSTANCES],
-            "host structures' levels recorded since the start, each with its waits, the bottom levels waiting for a later frame's budget now and held for one since the start, those given first as top levels named them unbuilt and as they waited 30 frames, the snapshots of held builds' inputs taken, the builds that went past the frame's share for want of room to keep their inputs and the held builds dropped as their call's list was never sent, the ring's free MiB, and the top levels: built whole, updated, built whole over one alike, built whole for updates, and their instances"
+            "host structures' levels recorded since the start, each with its waits, the bottom levels waiting for a later frame's budget now and held for one since the start, those given first as top levels named them unbuilt and as they waited 30 frames, those held as their memory would pass its bound, the frames whose waiting builds stayed for it and those that went past it as their inputs could not be kept, the snapshots of held builds' inputs taken, the builds that went past the frame's share for want of room to keep their inputs and the held builds dropped as their call's list was never sent, the ring's free MiB, and the top levels: built whole, updated, built whole over one alike, built whole for updates, and their instances"
         );
     }
     let given = GIVEN.each_ref().map(|count| count.load(Ordering::Relaxed));
@@ -2596,8 +2638,28 @@ fn speak_levels_and_given(counts: &[u64; 22]) {
     }
 }
 
-/// Tells, on the meter's longer lines, the builds, updates, rehydrates and
-/// copies recorded since the start, the instances naming no host
+/// Tells, where host structures took card memory since the last line, the
+/// most they took, with the bottom levels held as their memory would pass
+/// its bound and those that went past it since the start (`budget`).
+fn speak_peak() {
+    let peak = PEAK.swap(0, Ordering::Relaxed);
+    if peak == 0 {
+        return;
+    }
+    let [held_for_memory, _, over_bound] = budget::memory_figures();
+    tracing::info!(
+        target: "d3d12",
+        peak_mib = peak >> 20,
+        held_for_memory,
+        over_bound,
+        "host structures this second: the most card memory they took, and since the start the bottom levels held as their memory would pass its bound and those that went past it as their inputs could not be kept"
+    );
+}
+
+/// Tells each second the most card memory host structures took
+/// ([`speak_peak`]); and, on the meter's longer lines, the builds,
+/// updates, rehydrates and copies recorded since the start, the instances
+/// naming no host
 /// structure the card counted, those it found naming one it had not
 /// built yet in its order and those whose transform it found not finite
 /// or past 1e10, the bottom levels left out of top levels'
@@ -2609,7 +2671,8 @@ fn speak_levels_and_given(counts: &[u64; 22]) {
 /// size, the compactions of Ravana's own with their bytes, those not
 /// built by why, with the cost budget the ratio in thousandths the card's
 /// measured time taught, the chunks it measured past 100 ms, the
-/// addresses quarantined, the chunks past 250 ms and the longest chunk
+/// addresses quarantined and the first strikes towards that, the chunks
+/// past 250 ms and the longest chunk
 /// (`timing`), those in the book, the buffers they
 /// lie in, the scratch made and kept and the title's blocks of structure
 /// memory;
@@ -2617,6 +2680,7 @@ fn speak_levels_and_given(counts: &[u64; 22]) {
 /// builds were given ([`speak_levels_and_given`]); then the card's sample
 /// of the addresses instances naming none named, sorted by why.
 fn speak(_frames: u64, long: bool) {
+    speak_peak();
     if !long {
         return;
     }
@@ -2675,6 +2739,7 @@ fn speak(_frames: u64, long: bool) {
         learnt_thousandths,
         slow_chunks,
         quarantined,
+        first_strikes = timing::strikes(),
         stuck_chunks,
         longest_chunk_ms = timing::longest() / 1_000_000,
         standing,

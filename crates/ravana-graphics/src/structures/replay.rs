@@ -66,7 +66,7 @@ pub(super) struct Stretch {
 
 /// The stretch of `frames` frames with the counts given, in the order of
 /// [`Stretch`]'s fields after its frames.
-const fn stretch(frames: u32, counts: [u32; 7]) -> Stretch {
+pub(super) const fn stretch(frames: u32, counts: [u32; 7]) -> Stretch {
     let [
         builds,
         rehydrates,
@@ -146,6 +146,18 @@ pub(super) struct Sending {
     pub(super) heavy: bool,
     /// The wide builds of a burst, whose inputs fill the ring once held.
     pub(super) wide: usize,
+    /// How long a chunk may keep the card before the replay fails.
+    pub(super) watch: Watch,
+}
+
+/// How long a chunk may keep the card before a replay fails.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Watch {
+    /// A second: the card's clock also counts other processes' work
+    /// time-sliced into a chunk, so a chunk past 250 ms is only told.
+    Loose,
+    /// 250 ms, for runs by hand that hold every heavy slot.
+    Strict,
 }
 
 /// What a replay found.
@@ -344,6 +356,10 @@ const PER_BLOCK: u64 = 256;
 /// The title address of the first block.
 const FIRST_BLOCK: u64 = 0x7F00_0000_0000;
 
+/// The nanoseconds a chunk may keep the card before a replay that is not
+/// strict fails.
+const LONGEST_NANOS: u64 = 1_000_000_000;
+
 /// The title address of the first of the eight top levels built again
 /// frame after frame.
 const FIRST_TOP: u64 = 0x7E80_0000_0000;
@@ -453,9 +469,10 @@ pub(super) struct Replay<'a> {
     built: HashSet<u32>,
     /// Work of Ravana's own on the second queue, with the stress.
     beside: Option<Beside>,
-    /// The card's counts as the replay began: instances named before built,
-    /// chunks past 250 ms, and bottom levels held.
-    began: (u32, u64, u64),
+    /// The counts as the replay began: instances named before built, the
+    /// chunks weighed on its thread past 250 ms, bottom levels held, and the
+    /// longest chunk weighed on its thread.
+    began: (u32, u64, u64, u64),
     /// What it found.
     found: Found,
 }
@@ -486,8 +503,9 @@ impl<'a> Replay<'a> {
             beside: sending.beside.then(|| Beside::new(host)).flatten(),
             began: (
                 instances::unbuilt(),
-                timing::figures().3,
+                timing::here().0,
                 budget::figures().1,
+                timing::here().1,
             ),
             found: Found::default(),
         }
@@ -528,9 +546,9 @@ impl<'a> Replay<'a> {
     fn end(mut self) -> Found {
         budget::forget(FIRST_BLOCK, FIRST_BLOCK + BLOCKS * BLOCK_BYTES);
         afresh();
-        let (unbuilt, stuck, held) = self.began;
+        let (unbuilt, stuck, held, _) = self.began;
         self.found.named_before_built = instances::unbuilt().wrapping_sub(unbuilt);
-        self.found.stuck_chunks = timing::figures().3 - stuck;
+        self.found.stuck_chunks = timing::here().0 - stuck;
         self.found.held = budget::figures().1 - held;
         self.found
     }
@@ -579,8 +597,20 @@ impl<'a> Replay<'a> {
             list.recycle();
         }
         self.found.card_mib = self.found.card_mib.max(super::card_bytes() >> 20);
-        if timing::figures().3 > self.began.1 {
-            return Err(String::from("a chunk kept the card past 250 ms"));
+        let (stuck_here, longest) = timing::here();
+        let stuck = self.sending.watch == Watch::Strict && stuck_here > self.began.1;
+        if stuck || (longest > LONGEST_NANOS && longest > self.began.3) {
+            return Err(format!(
+                "a chunk kept the card past {} ms in frame {}, the longest {} ms, host structures at {} MiB",
+                if stuck {
+                    250
+                } else {
+                    LONGEST_NANOS / 1_000_000
+                },
+                self.found.frames,
+                longest / 1_000_000,
+                super::card_bytes() >> 20
+            ));
         }
         Ok(())
     }
