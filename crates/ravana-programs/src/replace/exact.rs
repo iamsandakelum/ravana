@@ -17,7 +17,7 @@
 
 use ravana_d3d::{BufferView, TexelFormat, TextureView};
 
-use super::card::{Inputs, Rule, exactly, raw};
+use super::card::{Inputs, Rule, both_written, compare, exactly, raw};
 use super::{NULL_SLOT, TITLE_SLOTS};
 use crate::lower::card::{HeapView, Held};
 
@@ -221,6 +221,47 @@ fn levels(noise: &mut Noise, size: u32) -> Vec<Vec<u8>> {
     made
 }
 
+/// How a decal scene's decal textures are filled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Texels {
+    /// Noise in every level of a square this many texels on a side.
+    Noise(u32),
+    /// One texel in every level of a square of [`WIDE_TEXELS`], so no
+    /// derivative changes a sample.
+    Flat,
+    /// The noise of `Noise(WIDE_TEXELS)` with its two coarsest levels black.
+    DarkTail,
+}
+
+/// The texels on a side of the decal textures of the scenes that tell
+/// derivatives apart.
+const WIDE_TEXELS: u32 = 64;
+
+/// The size on a side and the levels of a decal texture filled as `texels`.
+fn texture_levels(noise: &mut Noise, texels: Texels) -> (u32, Vec<Vec<u8>>) {
+    match texels {
+        Texels::Noise(size) => (size, levels(noise, size)),
+        Texels::Flat => {
+            let texel = [noise.byte(), noise.byte(), noise.byte(), noise.byte()];
+            let mut made = Vec::new();
+            let mut width = WIDE_TEXELS;
+            while width > 0 {
+                made.push(texel.repeat(usize::try_from(width * width).unwrap()));
+                width /= 2;
+            }
+            (WIDE_TEXELS, made)
+        }
+        Texels::DarkTail => {
+            let mut made = levels(noise, WIDE_TEXELS);
+            let count = made.len();
+            for level in &mut made[count - 2..] {
+                level.fill(0);
+            }
+            (WIDE_TEXELS, made)
+        }
+    }
+}
+
 /// The decal records of the scene: decal `index` at `index * 420`, its box cell and column `index`, its
 /// part 0 holding the scales, fades and tints the blend reads, its projection along x and down y; its box
 /// of radius 4, which holds every pixel, but decal `small`'s of 0.25, which holds 46 of a tile's 64.
@@ -290,11 +331,9 @@ fn packed_vertices() -> Words {
     vertices
 }
 
-/// The tiles along each side of a decal scene: 256 groups, enough for the card's time to tell.
+/// The tiles along each side of the square decal scene: 256 groups, enough for the card's time to
+/// tell.
 const SIDE: u32 = 16;
-
-/// The pixels along each side of a decal scene.
-const PIXELS: u32 = 8 * SIDE;
 
 /// A view of a buffer the scene binds: its slot, whether written, how it is seen and its dwords.
 type Table = (u32, bool, BufferView, Vec<u32>);
@@ -303,29 +342,35 @@ type Table = (u32, bool, BufferView, Vec<u32>);
 type Picture = (u32, bool, TexelFormat, [u32; 2], Vec<Vec<u8>>);
 
 /// The tables of the scene's tiles, view and decals: the rows of sizes and field masks, the list of
-/// tiles row by row and their masks `tile_mask`, the pass's constants, the two objects (the second of
-/// mask set 1), the instance and its key's view, the view whose mask sets 0 and 1 walk `walk0` and
-/// `walk1`, the class and tint, the decal records, decal `small`'s box small, the frame's constants and
-/// the material.
-fn scene_tables(walk0: u32, walk1: u32, tile_mask: u32, small: Option<usize>) -> Vec<Table> {
+/// `across` by `down` tiles row by row and their masks `tile_mask`, the pass's constants, the two
+/// objects (the second of mask set 1), the instance and its key's view, the view whose mask sets 0 and
+/// 1 walk `walk0` and `walk1`, the class and tint, the decal records, decal `small`'s box small, the
+/// frame's constants and the material.
+fn scene_tables(
+    (walk0, walk1, tile_mask): (u32, u32, u32),
+    small: Option<usize>,
+    [across, down]: [u32; 2],
+) -> Vec<Table> {
+    let (width, height) = (8 * across, 8 * down);
     let mut rows = Words::new(4096);
-    rows.put(0, PIXELS)
-        .put(4, PIXELS)
-        .put(8, SIDE)
-        .put(12, SIDE)
+    rows.put(0, width)
+        .put(4, height)
+        .put(8, across)
+        .put(12, down)
         .put(16, 0x3F)
         .put(20, 0x300);
-    let list: Vec<u32> = (0..SIDE * SIDE)
-        .map(|tile| ((tile / SIDE) << 16) | (tile % SIDE))
+    let list: Vec<u32> = (0..across * down)
+        .map(|tile| ((tile / across) << 16) | (tile % across))
         .collect();
-    let masks: Vec<u32> = (0..SIDE * SIDE)
+    let masks: Vec<u32> = (0..across * down)
         .flat_map(|_| [tile_mask, 0, 0, 0])
         .collect();
-    let side = f32::from(u16::try_from(PIXELS).unwrap());
+    let wide = f32::from(u16::try_from(width).unwrap());
+    let high = f32::from(u16::try_from(height).unwrap());
     let mut pass = Words::new(0x60);
     pass.floats(0x08, &[1.0, 0.0])
         .floats(0x10, &[0.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 0.0])
-        .floats(0x44, &[side, side, 1.0 / side, 1.0 / side]);
+        .floats(0x44, &[wide, high, 1.0 / wide, 1.0 / high]);
     let mut objects = Words::new(24);
     objects
         .put(0, word::INDICES)
@@ -416,10 +461,10 @@ fn object_tables() -> Vec<Table> {
     ]
 }
 
-/// The scene's textures: the decals' five, the visibility buffer whose pixels at x of `split` and past
-/// within each tile are on the second object, each pixel's barycentrics its place in the tile, the
-/// depth, the decals' box cells, and the six targets, the colour's material byte 0.
-fn scene_pictures(noise: &mut Noise, split: u32) -> Vec<Picture> {
+/// The scene's textures over `shape`: the decals' five, the visibility buffer whose pixels at x of
+/// `split` and past within each tile are on the second object, each pixel's barycentrics its place in
+/// the tile, the depth, the decals' box cells, and the six targets, the colour's material byte 0.
+fn scene_pictures(noise: &mut Noise, split: u32, shape: Shape) -> Vec<Picture> {
     let mut pictures: Vec<Picture> = [
         word::COLOUR,
         word::MAP,
@@ -429,20 +474,22 @@ fn scene_pictures(noise: &mut Noise, split: u32) -> Vec<Picture> {
     ]
     .into_iter()
     .map(|decal_word| {
+        let (size, made) = texture_levels(noise, shape.texels);
         (
             decal_word,
             false,
             TexelFormat::Rgba8Unorm,
-            [16, 16],
-            levels(noise, 16),
+            [size, size],
+            made,
         )
     })
     .collect();
-    let texels = usize::try_from(PIXELS * PIXELS).unwrap();
+    let [width, height] = shape.tiles.map(|tiles| 8 * tiles);
+    let texels = usize::try_from(width * height).unwrap();
     let mut visibility = Vec::with_capacity(texels * 16);
     let mut depth = Vec::with_capacity(texels * 4);
-    for y in 0..PIXELS {
-        for x in 0..PIXELS {
+    for y in 0..height {
+        for x in 0..width {
             let (inner_x, inner_y) = (x % 8, y % 8);
             let object = if inner_x >= split { 2 } else { 1 };
             for value in [
@@ -461,14 +508,14 @@ fn scene_pictures(noise: &mut Noise, split: u32) -> Vec<Picture> {
         slot(TABLE_1, 0x60),
         false,
         TexelFormat::Rgba32Uint,
-        [PIXELS, PIXELS],
+        [width, height],
         vec![visibility],
     ));
     pictures.push((
         slot(TABLE_0, 0x940),
         false,
         TexelFormat::R32Float,
-        [PIXELS, PIXELS],
+        [width, height],
         vec![depth],
     ));
     pictures.push((
@@ -493,33 +540,68 @@ fn scene_pictures(noise: &mut Noise, split: u32) -> Vec<Picture> {
             slot(TABLE_1, at),
             true,
             TexelFormat::Rgba32Float,
-            [PIXELS, PIXELS],
+            [width, height],
             vec![target],
         ));
     }
     pictures
 }
 
-/// A decal scene over a square of 16 x 16 tiles, every pixel inside the target and on one triangle of one
-/// of two objects, each object's mask set walking its own decals, every pixel inside every decal's box
-/// but the one the scene makes small.
+/// A decal scene's tiles along x and y and its decal textures.
+#[derive(Debug, Clone, Copy)]
+struct Shape {
+    /// Its tiles along x and y.
+    tiles: [u32; 2],
+    /// How its decal textures are filled.
+    texels: Texels,
+}
+
+/// The square scene: 16 by 16 tiles, its decal textures of noise 16 texels on a side.
+const SQUARE: Shape = Shape {
+    tiles: [SIDE, SIDE],
+    texels: Texels::Noise(16),
+};
+
+/// A scene `width` pixels wide and two tiles high, its decal textures `texels`.
+const fn wide(width: u32, texels: Texels) -> Shape {
+    Shape {
+        tiles: [width / 8, 2],
+        texels,
+    }
+}
+
+/// A decal scene over tiles, every pixel inside the target and on one triangle of one of two objects,
+/// each object's mask set walking its own decals, every pixel inside every decal's box but the one the
+/// scene makes small.
 struct DecalScene {
     /// The buffers' views, by slot.
     buffers: Vec<Table>,
     /// The textures, by slot.
     textures: Vec<Picture>,
+    /// Its tiles along x and y.
+    tiles: [u32; 2],
 }
 
 impl DecalScene {
-    /// The scene whose pixels at x of `split` and past within each tile are on object 1, its mask set
-    /// 1, the rest on object 0 and set 0; set 0 walks the decals of `walk0`, set 1 those of `walk1`,
-    /// both anded with every tile's mask `tile_mask`; decal `small`'s box holds some pixels only.
+    /// The square scene whose pixels at x of `split` and past within each tile are on object 1, its
+    /// mask set 1, the rest on object 0 and set 0; set 0 walks the decals of `walk0`, set 1 those of
+    /// `walk1`, both anded with every tile's mask `tile_mask`; decal `small`'s box holds some pixels
+    /// only.
     fn new(split: u32, walk0: u32, walk1: u32, tile_mask: u32, small: Option<usize>) -> Self {
+        Self::shaped(SQUARE, split, (walk0, walk1, tile_mask), small)
+    }
+
+    /// The scene of [`DecalScene::new`] over `shape`.
+    fn shaped(shape: Shape, split: u32, walks: (u32, u32, u32), small: Option<usize>) -> Self {
         let mut noise = Noise(0x5EED_1234);
-        let mut buffers = scene_tables(walk0, walk1, tile_mask, small);
+        let mut buffers = scene_tables(walks, small, shape.tiles);
         buffers.extend(object_tables());
-        let textures = scene_pictures(&mut noise, split);
-        Self { buffers, textures }
+        let textures = scene_pictures(&mut noise, split, shape);
+        Self {
+            buffers,
+            textures,
+            tiles: shape.tiles,
+        }
     }
 
     /// The scene's views of the heap.
@@ -548,17 +630,37 @@ impl DecalScene {
     }
 }
 
+/// The user data of a decal scene: its tables at 4 and 5.
+const SCENE_USER: [u32; 9] = [0, 0, 0, 0, TABLE_0, TABLE_1, 0, 0, 0];
+
 /// Runs the decal resolve `short` and its translation over `scene` and holds them to one another exactly.
 fn resolve(short: &str, scene: &DecalScene) {
     let views = scene.views();
-    let user = [0, 0, 0, 0, TABLE_0, TABLE_1, 0, 0, 0];
+    let [across, down] = scene.tiles;
     let inputs = Inputs {
-        user: &user,
+        user: &SCENE_USER,
         views: &views,
-        groups: [SIDE * SIDE, 1, 1],
+        groups: [across * down, 1, 1],
         ..Inputs::default()
     };
     exactly(short, &inputs, Rule::Exact);
+}
+
+/// What the decal resolve `short` and its translation each write over `scene`, in that order; none
+/// without the game's archive or a card whose waves have 32 lanes.
+fn written(
+    short: &str,
+    scene: &DecalScene,
+) -> Option<(super::card::Written, super::card::Written)> {
+    let views = scene.views();
+    let [across, down] = scene.tiles;
+    let inputs = Inputs {
+        user: &SCENE_USER,
+        views: &views,
+        groups: [across * down, 1, 1],
+        ..Inputs::default()
+    };
+    both_written(short, &inputs)
 }
 
 /// The vectorized resolve of projected decals.
@@ -578,10 +680,12 @@ fn decals_resolve_as_translated_in_uniform_rounds() {
 
 /// The uniform rounds again with decal 5's box holding 46 of each tile's 64 pixels, its edge crossing
 /// quads: a pixel outside it skips the decal, and its quad neighbours inside take zeros for its position
-/// and view vector and, for the round's samples, what its registers were left holding.
+/// and view vector, as translated; the decal textures one texel throughout, as a neighbour outside the
+/// box gives its own projected coordinate for the round's samples where the translation's registers
+/// hold what the round's head wrote.
 #[test]
 fn decals_resolve_as_translated_at_box_edges() {
-    resolve(VECTORIZED, &DecalScene::new(8, 0x29, 0x29, 0x2B, Some(5)));
+    resolve(VECTORIZED, &flat_edges(8, UNIFORM));
 }
 
 /// The same over tiles whose left halves walk decals 0, 3 and 5 and right halves 1, 3 and 5, every pixel
@@ -594,10 +698,10 @@ fn decals_resolve_as_translated_in_mixed_rounds() {
 }
 
 /// The mixed rounds with decal 5's box as small, its edge crossing quads of both halves in a uniform
-/// round.
+/// round, the decal textures one texel throughout.
 #[test]
 fn decals_resolve_as_translated_in_mixed_rounds_at_box_edges() {
-    resolve(VECTORIZED, &DecalScene::new(4, 0x29, 0x2A, 0x2B, Some(5)));
+    resolve(VECTORIZED, &flat_edges(4, (0x29, 0x2A, 0x2B)));
 }
 
 /// The mixed rounds where the right halves, walking decals 1 and 3, leave the loop a round before the
@@ -631,14 +735,82 @@ fn scalarized_decals_resolve_as_translated_over_two_objects() {
 
 /// The scalarized resolve with decal 5's box crossing quads: a pixel outside it skips the decal, and its
 /// quad neighbours take zeros for its position and view vector, as the console's swizzles read a lane
-/// outside the box.
+/// outside the box; the decal textures one texel throughout.
 #[test]
 fn scalarized_decals_resolve_as_translated_at_box_edges() {
-    resolve(SCALARIZED, &DecalScene::new(8, 0x29, 0x29, 0x2B, Some(5)));
+    resolve(SCALARIZED, &flat_edges(8, UNIFORM));
 }
 
-/// The scalarized resolve over two objects with decal 5's box as small.
+/// The scalarized resolve over two objects with decal 5's box as small, the decal textures one texel
+/// throughout.
 #[test]
 fn scalarized_decals_resolve_as_translated_over_two_objects_at_box_edges() {
-    resolve(SCALARIZED, &DecalScene::new(4, 0x29, 0x0A, 0x2B, Some(5)));
+    resolve(SCALARIZED, &flat_edges(4, (0x29, 0x0A, 0x2B)));
+}
+
+/// The walks of the scenes whose every pixel walks decals 0, 3 and 5 of one view.
+const UNIFORM: (u32, u32, u32) = (0x29, 0x29, 0x2B);
+
+/// The square scene of `split` and `walks` with decal 5's box crossing quads and decal textures of one
+/// texel throughout, so the coordinates a neighbour gives a derivative change no sample.
+fn flat_edges(split: u32, walks: (u32, u32, u32)) -> DecalScene {
+    let shape = Shape {
+        texels: Texels::Flat,
+        ..SQUARE
+    };
+    DecalScene::shaped(shape, split, walks, Some(5))
+}
+
+/// Each decal resolve writes the six targets as its translation does at render widths of 2560 and 1440
+/// pixels, two tiles high, where every pixel lies inside every decal's box.
+#[test]
+fn decals_resolve_as_translated_at_console_widths() {
+    for short in [VECTORIZED, SCALARIZED] {
+        for width in [2560, 1440] {
+            let scene = DecalScene::shaped(wide(width, Texels::Noise(16)), 8, UNIFORM, None);
+            resolve(short, &scene);
+        }
+    }
+}
+
+/// Where decal 5's box edge crosses quads, at render widths of 2560, 1440 and 1472, with decal textures
+/// of one texel throughout: each resolve writes as its translation does, the coordinate a neighbour
+/// outside the box gives the samples' derivatives being the only change.
+#[test]
+fn decal_box_edges_change_only_derivatives() {
+    for short in [VECTORIZED, SCALARIZED] {
+        for width in [2560, 1440, 1472] {
+            let scene = DecalScene::shaped(wide(width, Texels::Flat), 8, UNIFORM, Some(5));
+            resolve(short, &scene);
+        }
+    }
+}
+
+/// Where decal 5's box edge crosses quads at a render width of 1472, a multiple of 64 and not of 128,
+/// as DLSS's balanced width at 2560: each resolve writes the same with its decal textures' two coarsest
+/// levels black as with them of noise, a neighbour outside the box giving its own projected coordinate.
+/// Whether its translation, whose neighbours there give what the round's head wrote, reaches those
+/// levels is told, as it depends on what the head wrote.
+#[test]
+#[expect(
+    clippy::print_stdout,
+    reason = "whether the translation reaches the black levels is the test's record of the old form"
+)]
+fn decal_box_edges_never_reach_the_coarsest_levels() {
+    for short in [VECTORIZED, SCALARIZED] {
+        let bright =
+            DecalScene::shaped(wide(1472, Texels::Noise(WIDE_TEXELS)), 8, UNIFORM, Some(5));
+        let dark = DecalScene::shaped(wide(1472, Texels::DarkTail), 8, UNIFORM, Some(5));
+        let Some((replaced, translated)) = written(short, &bright) else {
+            return;
+        };
+        let (replaced_dark, translated_dark) = written(short, &dark).unwrap();
+        assert_eq!(
+            compare(&replaced, &replaced_dark, Rule::Exact),
+            Ok(()),
+            "{short}"
+        );
+        let reached = compare(&translated, &translated_dark, Rule::Exact).err();
+        println!("{short}: the translation at the black levels: {reached:?}");
+    }
 }

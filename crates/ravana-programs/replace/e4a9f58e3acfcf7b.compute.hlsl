@@ -369,43 +369,37 @@ float2 tile_coordinate(float2 uv, float2 tile, float2 scale)
     return coordinate;
 }
 
-// How a quad neighbour holds a sample's coordinate while every pixel inside the target is in the loop:
-// outside the target, as the sampling lane; in the loop outside the box, what the pass's head left in
-// the sample's registers; inside the box, its own coordinate.
-static const uint HOLDS_OWN = 0u;
-static const uint HOLDS_LEFT = 1u;
-static const uint HOLDS_MADE = 2u;
+// The quad's lanes 0, 1 and 2 for one decal, while every pixel inside the target is in the loop:
+// whether each is in the loop, and its decal coordinates there. A lane in the loop gives the coordinate
+// the decal projects at its own position, inside the box or not: the console's registers of a lane
+// outside the box hold what the pass's head wrote, world positions whose gradients black out the
+// ground's tiles at render widths that are no multiple of 128. A lane outside the target gives the
+// sampling lane's own.
+struct Quad { bool3 live; float2 uv0, uv1, uv2; };
 
-// The quad's lanes 0, 1 and 2 for one decal: what each holds and its decal coordinates.
-struct Quad { uint3 holds; float2 uv0, uv1, uv2; };
-
-// What lane `lane` holds for the box `box`.
-uint holds_of(Box box, uint lane)
-{
-    if ((shared_marks[lane] & MARK_LOOP) == 0u) return HOLDS_OWN;
-    return (1.0f > box_distance(box, shared_position[lane])) ? HOLDS_MADE : HOLDS_LEFT;
-}
+// Whether lane `lane` is in the decal loop.
+bool in_loop(uint lane) { return (shared_marks[lane] & MARK_LOOP) != 0u; }
 
 // Lane `lane`'s decal coordinates where it is in the loop, else `own`.
-float2 neighbour_uv(Projection frame, uint lane, float2 own) { return (shared_marks[lane] & MARK_LOOP) != 0u ? project(frame, shared_position[lane]) : own; }
+float2 neighbour_uv(Projection frame, uint lane, float2 own) { return in_loop(lane) ? project(frame, shared_position[lane]) : own; }
 
-// The coordinate a neighbour holding `holds` gives a sample.
-float2 held_coordinate(uint holds, float2 uv, float2 own, float2 left, float2 tile, float2 scale)
+// The coordinate a neighbour gives a sample: in the loop, its decal coordinates `uv` in the atlas tile;
+// else the sampling lane's `own`.
+float2 held_coordinate(bool live, float2 uv, float2 own, float2 tile, float2 scale)
 {
-    return holds == HOLDS_MADE ? tile_coordinate(uv, tile, scale) : (holds == HOLDS_LEFT ? left : own);
+    return live ? tile_coordinate(uv, tile, scale) : own;
 }
 
 // A sample of the decal texture of descriptor word `word` at `uv` in its atlas tile: with the quad's
-// coarse derivatives while every pixel inside the target is in the loop, else at level 0; `left` is what a neighbour outside the
-// box holds.
-float4 sample_decal(uint word, float2 uv, float2 tile, float2 scale, float2 left, bool full, Quad quad)
+// coarse derivatives while every pixel inside the target is in the loop, else at level 0.
+float4 sample_decal(uint word, float2 uv, float2 tile, float2 scale, bool full, Quad quad)
 {
     Texture2D<float4> texture = texture_at(word_slot(word));
     precise float2 coordinate = tile_coordinate(uv, tile, scale);
     [branch] if (full) {
-        precise float2 corner = held_coordinate(quad.holds.x, quad.uv0, coordinate, left, tile, scale);
-        precise float2 across = held_coordinate(quad.holds.y, quad.uv1, coordinate, left, tile, scale) - corner;
-        precise float2 down = held_coordinate(quad.holds.z, quad.uv2, coordinate, left, tile, scale) - corner;
+        precise float2 corner = held_coordinate(quad.live.x, quad.uv0, coordinate, tile, scale);
+        precise float2 across = held_coordinate(quad.live.y, quad.uv1, coordinate, tile, scale) - corner;
+        precise float2 down = held_coordinate(quad.live.z, quad.uv2, coordinate, tile, scale) - corner;
         return texture.SampleGrad(decal_sampler, coordinate, across, down);
     }
     return texture.SampleLevel(decal_sampler, coordinate, 0.0f);
@@ -591,10 +585,10 @@ void apply_decal(Choice choice, Pixel p, uint decal, inout Blend blend)
     coordinate_steps(frame, p, uv, step_x, step_y);
 
     Quad quad;
-    quad.holds = uint3(HOLDS_OWN, HOLDS_OWN, HOLDS_OWN);
+    quad.live = bool3(false, false, false);
     quad.uv0 = uv; quad.uv1 = uv; quad.uv2 = uv;
     [branch] if (choice.full) {
-        quad.holds = uint3(holds_of(box, p.quad), holds_of(box, p.quad + 1u), holds_of(box, p.quad + 2u));
+        quad.live = bool3(in_loop(p.quad), in_loop(p.quad + 1u), in_loop(p.quad + 2u));
         quad.uv0 = neighbour_uv(frame, p.quad, uv);
         quad.uv1 = neighbour_uv(frame, p.quad + 1u, uv);
         quad.uv2 = neighbour_uv(frame, p.quad + 2u, uv);
@@ -604,8 +598,7 @@ void apply_decal(Choice choice, Pixel p, uint decal, inout Blend blend)
     uint colour_tile = tiles & 0xffu, colour_shift = colour_layout & 31u;
     precise float2 colour_at = float2(float(colour_tile & ((1u << colour_shift) - 1u)), float(colour_tile >> colour_shift));
     precise float2 colour_scale = float2(BYTE_UNIT * byte_float(colour_layout, 2u), BYTE_UNIT * byte_float(colour_layout, 3u));
-    const float2 nothing = float2(0.0f, 0.0f);
-    precise float4 colour = sample_decal(textures.x, uv, colour_at, colour_scale, nothing, choice.full, quad);
+    precise float4 colour = sample_decal(textures.x, uv, colour_at, colour_scale, choice.full, quad);
 
     bool atlased = (word_at(slots.decals, record + 0x94u + at) & 1u) == 0u;
     uint mask_shift = mask_layout & 31u, mask_bits = (1u << mask_shift) - 1u;
@@ -614,11 +607,11 @@ void apply_decal(Choice choice, Pixel p, uint decal, inout Blend blend)
     if (atlased) {
         uint tile = (tiles >> 8u) & 0xffu;
         first_mask = sample_decal(more.x, uv, float2(float(tile & mask_bits), float(tile >> mask_shift)), mask_scale,
-                                  float2(0.0f, box.centre.z), choice.full, quad).x;
+                                  choice.full, quad).x;
     }
     uint second_tile = (tiles >> 16u) & 0xffu;
     precise float second_mask = sample_decal(more.x, uv, float2(float(second_tile & mask_bits), float(second_tile >> mask_shift)),
-                                             mask_scale, float2(box.centre.z, high_half(part.d.x)), choice.full, quad).x;
+                                             mask_scale, choice.full, quad).x;
     precise float first_low = low_half(part.b.x);
     precise float first_from = high_half(part.b.x), first_to = low_half(part.b.y);
     first_mask = saturate(legacy((-1.0f + first_low) + first_mask, 1.0f / first_low));
@@ -635,7 +628,7 @@ void apply_decal(Choice choice, Pixel p, uint decal, inout Blend blend)
     if (atlased) {
         uint tile = tiles >> 24u;
         fade_sample = sample_decal(more.x, uv, float2(float(tile & mask_bits), float(tile >> mask_shift)), mask_scale,
-                                   float2(box.centre.x, box.centre.y), choice.full, quad).x;
+                                   choice.full, quad).x;
     }
 
     precise float near_end = low_half(part.c.y);
@@ -650,10 +643,10 @@ void apply_decal(Choice choice, Pixel p, uint decal, inout Blend blend)
     if ((flags & 8u) != 0u)
         normal_gain = fused(float_at(slots.views, choice.view * VIEW_BYTES + choice.weight_at), low_half(part.c.w), 0.0f);
 
-    precise float2 detail = sample_decal(textures.z, uv, colour_at, colour_scale, nothing, choice.full, quad).xy;
+    precise float2 detail = sample_decal(textures.z, uv, colour_at, colour_scale, choice.full, quad).xy;
     precise float value_a = saturate(low_half(part.a.z) + detail.x);
     precise float value_b = saturate(high_half(part.a.z) + detail.y);
-    precise float2 map = sample_decal(textures.y, uv, colour_at, colour_scale, nothing, choice.full, quad).xy;
+    precise float2 map = sample_decal(textures.y, uv, colour_at, colour_scale, choice.full, quad).xy;
 
     precise float edge = distance + asfloat(0xbf266666u);
     precise float strength = fused(colour.w, high_half(part.b.y), 0.0f);
@@ -690,7 +683,7 @@ void apply_decal(Choice choice, Pixel p, uint decal, inout Blend blend)
     green_out = fused(green_tint, tint.w, green_out);
     red_out = fused(red_tint, tint.w, red_out);
 
-    precise float cover = sample_decal(more.y, uv, colour_at, colour_scale, nothing, choice.full, quad).x;
+    precise float cover = sample_decal(more.y, uv, colour_at, colour_scale, choice.full, quad).x;
     precise float uncovered = 1.0f - cover;
     precise float far_start = fused(asfloat(0x3f733333u), high_half(part.d.y), 0.0f);
     precise float least_scale = fused(coverage, high_half(part.c.y), 0.0f);

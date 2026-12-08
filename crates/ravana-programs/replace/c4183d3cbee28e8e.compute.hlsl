@@ -12,8 +12,8 @@
 // barrier publishes them. Quad neighbours' positions and view vectors are read each round from those of
 // them working on a decal inside its box, zero from the others, as the console's swizzles read; turned
 // normals cross at a third barrier after the loop, zero from a lane outside the loop. A neighbour's
-// coordinate a derivative takes is made here from its own decal for the round, or is what its registers
-// were left holding where it skips the sample.
+// coordinate a derivative takes is made here from its own decal for the round where it works inside that
+// decal's box, else from the sampling lane's decal at its position.
 //
 // Bindings as the translation declares them: user data 4 and 5 the tables, 8 the groups along X of a
 // folded dispatch; the immediate sampler s0; both heaps by index, a table's view at its byte offset over
@@ -701,33 +701,33 @@ struct Neighbour
 };
 
 // What a lane at `position` on `decal` holds at the round's samples: inside the box, its own
-// coordinates; outside it, what the round's head left in the registers, zero for the colour, its box
-// offset across x and the cell's z for the masks, and the raw tiles and part words for the fade; a
-// mask it skips as the record has no atlas, what the head left there. `corner` and `below` are the
-// positions the swizzles give from the quad's lanes 0 and 2.
-Held held_at(Decal decal, float3 position, float3 corner, float3 below)
+// coordinates; outside it, those `mine`, the sampling lane's decal, projects at its position, where the
+// console's registers hold what the round's head wrote, world positions and raw words whose gradients
+// black out the ground's tiles at render widths that are no multiple of 128; a mask it skips as the
+// record has no atlas, what the head left there. `corner` and `below` are the positions the swizzles
+// give from the quad's lanes 0 and 2.
+Held held_at(Decal decal, Decal mine, float3 position, float3 corner, float3 below)
 {
     Held held;
     held.inside = 1.0f > box_distance(decal.box, position);
-    precise float dx = legacy(position.x - decal.box.centre.x, decal.box.inverse);
-    precise float cell_z = float(decal.cell & 0x7ffu);
-    held.colour = float2(0.0f, 0.0f);
+    Decal made = mine;
+    if (held.inside) made = decal;
+    precise float dx = legacy(position.x - made.box.centre.x, made.box.inverse);
+    precise float cell_z = float(made.cell & 0x7ffu);
     held.first = float2(dx, cell_z);
-    held.second = held.first;
-    held.fade = float2(asfloat(decal.atlas.tiles), asfloat(decal.part.b.z));
-    if (!held.inside) return held;
-    precise float2 uv = project(decal.frame, position);
-    held.colour = tile_coordinate(uv, decal.atlas.colour_at, decal.atlas.colour_scale);
-    held.second = tile_coordinate(uv, mask_tile(decal.atlas, 2u), decal.atlas.mask_scale);
-    if (decal.atlas.atlased) {
-        held.first = tile_coordinate(uv, mask_tile(decal.atlas, 1u), decal.atlas.mask_scale);
-        held.fade = tile_coordinate(uv, mask_tile(decal.atlas, 3u), decal.atlas.mask_scale);
+    held.fade = float2(asfloat(made.atlas.tiles), asfloat(made.part.b.z));
+    precise float2 uv = project(made.frame, position);
+    held.colour = tile_coordinate(uv, made.atlas.colour_at, made.atlas.colour_scale);
+    held.second = tile_coordinate(uv, mask_tile(made.atlas, 2u), made.atlas.mask_scale);
+    if (made.atlas.atlased) {
+        held.first = tile_coordinate(uv, mask_tile(made.atlas, 1u), made.atlas.mask_scale);
+        held.fade = tile_coordinate(uv, mask_tile(made.atlas, 3u), made.atlas.mask_scale);
         return held;
     }
     precise float3 down = (below - corner) + position;
-    precise float bx = down.x - decal.frame.origin.x, by = down.y - decal.frame.origin.y, bz = down.z - decal.frame.origin.z;
-    precise float v_down = fused(decal.frame.v.z, bz, fused(decal.frame.v.x, bx, legacy(decal.frame.v.y, by)));
-    held.first = float2(v_down, decal.frame.v.z);
+    precise float bx = down.x - made.frame.origin.x, by = down.y - made.frame.origin.y, bz = down.z - made.frame.origin.z;
+    precise float v_down = fused(made.frame.v.z, bz, fused(made.frame.v.x, bx, legacy(made.frame.v.y, by)));
+    held.first = float2(v_down, made.frame.v.z);
     return held;
 }
 
@@ -756,9 +756,9 @@ Neighbour neighbour_of(uint lane, uint round, uint element, Choice choice, Decal
 Held neighbour_held(uint lane, Neighbour neighbour, Decal mine, float3 corner, float3 below)
 {
     if ((shared_marks[lane] & MARK_LOOP) == 0u) return (Held)0;
-    if (neighbour.same) return held_at(mine, neighbour.position, corner, below);
+    if (neighbour.same) return held_at(mine, mine, neighbour.position, corner, below);
     Decal decal = decal_of(choice_of(shared_key[lane], shared_walk[lane]), neighbour.element);
-    return held_at(decal, neighbour.position, corner, below);
+    return held_at(decal, mine, neighbour.position, corner, below);
 }
 
 // A sample of the texture of descriptor word `word` at `coordinate`: with the quad's coarse derivatives
