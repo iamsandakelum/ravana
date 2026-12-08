@@ -1597,6 +1597,12 @@ pub fn send(host: &Host) {
     send_queued(host);
 }
 
+/// Ahead of a submission's lists whose uploads the sender sends, the line
+/// promised its pass: the frame's sweep alone.
+pub fn ahead() {
+    sweep();
+}
+
 /// The turn of sends: one at a time, from taking the uploads to their
 /// send's fence, so uploads cut earlier never go up after later ones and a
 /// submission's send waits for one another thread has begun.
@@ -1608,6 +1614,20 @@ static SEND_TURN: Mutex<()> = Mutex::new(());
 /// has run, in the turn of sends; the sender's passes call it between
 /// submissions. Whether anything went.
 pub fn send_queued(host: &Host) -> bool {
+    send_waiting(|ups, own| copy_queue::send(host, ups, own))
+}
+
+/// What [`send_queued`] does, the uploads put on the copy queue in `pass`,
+/// the sender's pass of sends, whose value the pieces are noted taken by.
+pub fn send_in(pass: &mut copy_queue::Pass, host: &Host) -> bool {
+    send_waiting(|ups, own| copy_queue::send_in(pass, host, ups, own).then(|| pass.value()))
+}
+
+/// Every upload waiting, once its bytes are in, given to `send` in the
+/// order cut with the buffers of their own, in the turn of sends, the
+/// pieces of arenas noted taken by the value `send` gives. Whether
+/// anything went.
+fn send_waiting(send: impl FnOnce(&[Up], Vec<factory::Buffer>) -> Option<u64>) -> bool {
     let _turn = SEND_TURN.lock().unwrap_or_else(PoisonError::into_inner);
     if !QUEUED.swap(false, Ordering::AcqRel) {
         return false;
@@ -1628,7 +1648,7 @@ pub fn send_queued(host: &Host) -> bool {
         .filter(|upload| upload.piece.arena.is_none())
         .map(|upload| upload.piece.buffer.clone())
         .collect();
-    let value = copy_queue::send(host, &ups, own).unwrap_or(u64::MAX);
+    let value = send(&ups, own).unwrap_or(u64::MAX);
     let mut sends = SENDS.lock().unwrap_or_else(PoisonError::into_inner);
     for upload in &waiting {
         sends.arenas.taken(upload.piece.arena, value);

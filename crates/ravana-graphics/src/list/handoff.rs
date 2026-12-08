@@ -264,9 +264,10 @@ enum Ahead {
     Clamps = 0,
     /// The buffer objects its lists used under open locks taken.
     OpenUses = 1,
-    /// The buffer objects' uploads sent.
+    /// The buffer objects' uploads sent, or their sweep alone where the
+    /// sender sends them.
     Objects = 2,
-    /// The fed heap's copies sent.
+    /// The fed heap's copies sent, or the sender's next pass promised.
     Feed = 3,
     /// The streamed buffers' allotments' bytes sent.
     Allotments = 4,
@@ -364,7 +365,8 @@ fn speak_ahead(frames: u64, _long: bool) {
         OPEN_REPEATS.swap(0, Ordering::Relaxed) as f64 / frames.max(1) as f64
     );
     let early_passes = crate::memory::sender::passes_taken();
-    tracing::info!(target: "host", clamps_ms = ms(Ahead::Clamps), open_uses_ms = ms(Ahead::OpenUses), open_repeats = %open_repeats, objects_ms = ms(Ahead::Objects), objects_waited_ms = %objects_waited, feed_ms = ms(Ahead::Feed), feed_waited_ms = %feed_waited, allotments_ms = ms(Ahead::Allotments), registry_ms = ms(Ahead::Registry), tokens_ms = ms(Ahead::Tokens), structures_ms = ms(Ahead::Structures), early_passes, "what goes ahead of a submission's lists, a frame: the clamps' budgets, the buffer objects used under open locks taken and of those uses the ones repeating an object another list of the same preparation used, the objects' uploads and of them the wait for bytes other threads were taking, the fed heap's copies and of them the same wait, and the allotments' bytes sent, the texture registry's and the streamed levels' drains, and what the lists did to the book of ray-tracing structures sent with their top levels' tables filled; and the sender's passes between submissions that sent anything, in the second");
+    let aside = crate::memory::sender::aside();
+    tracing::info!(target: "host", aside, clamps_ms = ms(Ahead::Clamps), open_uses_ms = ms(Ahead::OpenUses), open_repeats = %open_repeats, objects_ms = ms(Ahead::Objects), objects_waited_ms = %objects_waited, feed_ms = ms(Ahead::Feed), feed_waited_ms = %feed_waited, allotments_ms = ms(Ahead::Allotments), registry_ms = ms(Ahead::Registry), tokens_ms = ms(Ahead::Tokens), structures_ms = ms(Ahead::Structures), early_passes, "what goes ahead of a submission's lists, a frame: the clamps' budgets, the buffer objects used under open locks taken and of those uses the ones repeating an object another list of the same preparation used, the objects' uploads and of them the wait for bytes other threads were taking, the fed heap's copies and of them the same wait, and the allotments' bytes sent, the texture registry's and the streamed levels' drains, and what the lists did to the book of ray-tracing structures sent with their top levels' tables filled; and the sender's passes between submissions that sent anything, in the second; with the sender doing all of the sending (RAVANA_SENDS_ASIDE), the objects' sweep alone, its pass promised in the fed heap's place, the waits its own and no allotments");
 }
 
 /// Sends what goes up ahead of a submission's lead-ins on `host`, the
@@ -372,12 +374,19 @@ fn speak_ahead(frames: u64, _long: bool) {
 /// objects' uploads, the fed heap's copies, the streamed buffers'
 /// allotments' bytes, the texture registry's drain
 /// and the tokens' drain, each timed for its line; the registry's drain
-/// list, when it copies anything, and the tokens' drain.
+/// list, when it copies anything, and the tokens' drain. Where the sender
+/// does all of the sending, the objects' sweep alone, and the sender's
+/// next pass promised and asked for in place of the fed heap's copies.
 fn send_ahead(host: &Host) -> (Option<HostList>, Option<crate::resource::tokens::Drained>) {
     crate::memory::sender::start();
-    timed_ahead(Ahead::Objects, || crate::memory::uploaded::send(host));
-    timed_ahead(Ahead::Feed, || crate::memory::feed::send(host));
-    timed_ahead(Ahead::Allotments, || crate::memory::allotted::send(host));
+    if crate::memory::sender::aside() {
+        timed_ahead(Ahead::Objects, crate::memory::uploaded::ahead);
+        timed_ahead(Ahead::Feed, || crate::memory::sender::promise(host));
+    } else {
+        timed_ahead(Ahead::Objects, || crate::memory::uploaded::send(host));
+        timed_ahead(Ahead::Feed, || crate::memory::feed::send(host));
+        timed_ahead(Ahead::Allotments, || crate::memory::allotted::send(host));
+    }
     let registry = timed_ahead(Ahead::Registry, || {
         crate::resource::events::placing::drain(host)
     });

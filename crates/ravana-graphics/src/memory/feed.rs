@@ -681,6 +681,20 @@ static SEND_TURN: Mutex<()> = Mutex::new(());
 /// own are kept until it has run. Copies cut while it waits are left for
 /// the next send. In the turn of sends; whether anything went.
 pub fn send(host: &Host) -> bool {
+    send_cut(|ups, own| copy_queue::send(host, ups, own))
+}
+
+/// What [`send`] does, the copies put on the copy queue in `pass`, the
+/// sender's pass of sends, whose value the pieces are noted taken by.
+pub fn send_in(pass: &mut copy_queue::Pass, host: &Host) -> bool {
+    send_cut(|ups, own| copy_queue::send_in(pass, host, ups, own).then(|| pass.value()))
+}
+
+/// Every copy cut so far, once its bytes are in, given to `send` in the
+/// order cut with the buffers of their own, in the turn of sends, the
+/// pieces of arenas noted taken by the value `send` gives. Whether
+/// anything went.
+fn send_cut(send: impl FnOnce(&[Up], Vec<factory::Buffer>) -> Option<u64>) -> bool {
     let _turn = SEND_TURN.lock().unwrap_or_else(PoisonError::into_inner);
     if !QUEUED.swap(false, Ordering::AcqRel) {
         return false;
@@ -705,7 +719,7 @@ pub fn send(host: &Host) -> bool {
         .filter(|waiting| waiting.piece.arena.is_none())
         .map(|waiting| waiting.piece.buffer.clone())
         .collect();
-    let value = copy_queue::send(host, &ups, own).unwrap_or(u64::MAX);
+    let value = send(&ups, own).unwrap_or(u64::MAX);
     let mut held = feed();
     for waiting in &queued {
         held.arenas.taken(waiting.piece.arena, value);
