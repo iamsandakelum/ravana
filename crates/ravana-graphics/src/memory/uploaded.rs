@@ -381,6 +381,10 @@ impl Object {
 /// The objects by start; they never overlap.
 static OBJECTS: RwLock<BTreeMap<usize, Arc<Object>>> = RwLock::new(BTreeMap::new());
 
+/// The span the objects cover, for lookups outside it to answer with no
+/// lock.
+static SPAN: super::span::Span = super::span::Span::new();
+
 /// Whether any object was registered, asked first on the busy paths.
 static ANY: AtomicBool = AtomicBool::new(false);
 
@@ -493,9 +497,19 @@ fn objects() -> std::sync::RwLockReadGuard<'static, BTreeMap<usize, Arc<Object>>
     OBJECTS.read().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// The objects, to change.
-fn objects_mut() -> std::sync::RwLockWriteGuard<'static, BTreeMap<usize, Arc<Object>>> {
-    OBJECTS.write().unwrap_or_else(PoisonError::into_inner)
+/// The objects, to change, their span set as the change ends.
+fn objects_mut() -> super::span::Changing<'static, Object> {
+    super::span::Changing::new(
+        OBJECTS.write().unwrap_or_else(PoisonError::into_inner),
+        &SPAN,
+    )
+}
+
+impl super::span::Spanned for Object {
+    /// The address past its last byte.
+    fn end(&self) -> usize {
+        self.start + self.length
+    }
 }
 
 /// Whether buffer objects are registered at all: `RAVANA_BUFFER_OBJECTS`,
@@ -1035,7 +1049,7 @@ pub fn unlocking(lock: &Lock) -> bool {
 
 /// The object of the class holding all of `[at, at + length)`, if any.
 fn holding(at: usize, length: usize) -> Option<Arc<Object>> {
-    if !ANY.load(Ordering::Acquire) {
+    if !ANY.load(Ordering::Acquire) || !SPAN.may_meet(at, length) {
         return None;
     }
     let map = objects();
@@ -1049,7 +1063,7 @@ fn holding(at: usize, length: usize) -> Option<Arc<Object>> {
 /// Whether an object of the class shares a byte with `[start, end)`: the
 /// last one starting before `end`, as objects never share a byte.
 pub fn meets_object(start: usize, end: usize) -> bool {
-    if start >= end || !ANY.load(Ordering::Acquire) {
+    if start >= end || !ANY.load(Ordering::Acquire) || !SPAN.may_meet(start, end - start) {
         return false;
     }
     objects()

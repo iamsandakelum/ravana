@@ -154,6 +154,10 @@ pub struct Object {
 /// The objects by start; they never overlap.
 static OBJECTS: RwLock<BTreeMap<usize, Arc<Object>>> = RwLock::new(BTreeMap::new());
 
+/// The span the objects cover, for lookups outside it to answer with no
+/// lock.
+static SPAN: super::span::Span = super::span::Span::new();
+
 /// Whether any was made.
 static ANY: AtomicBool = AtomicBool::new(false);
 
@@ -257,9 +261,19 @@ fn objects() -> std::sync::RwLockReadGuard<'static, BTreeMap<usize, Arc<Object>>
     OBJECTS.read().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// The objects, to change.
-fn objects_mut() -> std::sync::RwLockWriteGuard<'static, BTreeMap<usize, Arc<Object>>> {
-    OBJECTS.write().unwrap_or_else(PoisonError::into_inner)
+/// The objects, to change, their span set as the change ends.
+fn objects_mut() -> super::span::Changing<'static, Object> {
+    super::span::Changing::new(
+        OBJECTS.write().unwrap_or_else(PoisonError::into_inner),
+        &SPAN,
+    )
+}
+
+impl super::span::Spanned for Object {
+    /// The address past its last byte.
+    fn end(&self) -> usize {
+        self.start + self.length
+    }
 }
 
 /// Whether read-back objects are the card's: `RAVANA_READBACKS` only at
@@ -525,6 +539,9 @@ pub fn copy_holding(at: u64, length: u64) -> Option<Arc<Copy>> {
         return None;
     }
     let (at, length) = (usize::try_from(at).ok()?, usize::try_from(length).ok()?);
+    if !SPAN.may_meet(at, length) {
+        return None;
+    }
     let object = holding_in(&objects(), at, length)?;
     object
         .copy
@@ -542,6 +559,9 @@ pub fn copy_for(host: &Host, at: u64, length: u64) -> Option<Arc<Copy>> {
         return None;
     }
     let (start, bytes) = (usize::try_from(at).ok()?, usize::try_from(length).ok()?);
+    if !SPAN.may_meet(start, bytes) {
+        return None;
+    }
     let object = holding_in(&objects(), start, bytes)?;
     let mut held = object.copy.lock().unwrap_or_else(PoisonError::into_inner);
     if let Some(copy) = held.as_ref() {
