@@ -1,14 +1,15 @@
 //! Spec 05 cases 32 to 42: serving order and census, backing off a slot
 //! whose memory was not there, verdicts and rewrites, fingerprints and
 //! waits, slots held for room, verdicts told in one batch, the shadow,
-//! the dense invariants, the serving order at every limit, and batched
-//! writes and removals.
+//! the dense invariants, the serving order at every limit, batched
+//! writes and removals, and the frames to a slot's first look.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use super::{
-    Backlog, Batch, Census, Due, Entry, FINGERPRINTED, PARTLY, Print, Shadow, Verdict, serve,
+    Backlog, Batch, Census, Due, Entry, FINGERPRINTED, PARTLY, Print, Shadow, Verdict, Waited,
+    serve,
 };
 
 /// A backlog with a shadow of 64 slots.
@@ -227,6 +228,28 @@ fn counts_waits() {
         (1, 1, 15)
     );
     check(&mut backlog, 20);
+}
+
+/// The pass's slots made at their first look count the frames from their
+/// write to it as served, a slot made after an earlier look not among
+/// them, and the waits taken start afresh; the verdicts are taken in after.
+#[test]
+fn counts_the_frames_to_a_first_look() {
+    let mut backlog = backlog();
+    backlog.write(1, 2, 0, false);
+    backlog.write(2, 6, 0, false);
+    let (first, second) = (write_of(&backlog, 1), write_of(&backlog, 2));
+    backlog.tell(2, second, Verdict::NotYet { frame: 7, most: 4 });
+    let finished = [
+        (1, first, Verdict::Finished),
+        (2, second, Verdict::Finished),
+    ];
+    backlog.tell_served(&finished, &[(1, first), (2, second)], 9);
+    let [looked, later] = backlog.take_waited();
+    assert_eq!((looked.count, looked.sum, looked.most), (1, 7, 7));
+    assert_eq!((later.count, later.sum), (1, 3));
+    assert_eq!(backlog.take_waited(), [Waited::default(); 2]);
+    assert!(backlog.is_empty());
 }
 
 /// Spec 05 case 36: slots held for room are not handed out before their

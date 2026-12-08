@@ -8,8 +8,8 @@
 //! would, for programs that pick them by index. The texture pass takes the
 //! due slots in the backlog's order and makes each for a draw, its
 //! texture's copy made and an upload asked of the list, decided at
-//! submission, the slot showing the stand-in until the upload is in or the
-//! list has run, within its time and bytes; it looks again at
+//! submission, the slot keeping what it showed until the copy is on the
+//! card, within its time and bytes; it looks again at
 //! 4, 12, 40, 120 and 400 frames for memory the title fills later, and is
 //! done after the last look. Only textures the title fills itself are
 //! queued, a texture the card writes found nothing to bring up to date;
@@ -55,9 +55,9 @@ use super::stamps::{Stamps, Switches};
 use super::{away, notices};
 use crate::descriptor::VIEWS;
 use crate::descriptor::heap::{DescriptorHeap, Marked, heap_of};
-use crate::descriptor::pc::{PcHeap, null_slot, rebuild_slot, rebuild_slot_with};
+use crate::descriptor::pc::{PcHeap, null_slot, readied_by_list, rebuild_slot, rebuild_slot_with};
 use crate::descriptor::record::{self, VIEW_TAG};
-use crate::descriptor::standin::{self, Until};
+use crate::descriptor::standin;
 use crate::descriptor::view::TitleView;
 use crate::descriptor::write::view_at;
 use crate::host::Host;
@@ -498,27 +498,27 @@ fn refusal_rule() -> (bool, usize) {
 }
 
 /// Makes slot `slot` of the title heap on its PC heap, `heaps`, for a
-/// draw, a pass's slot with room: outside a bake under the stand-in rule
-/// until the submission of the list numbered `list` has run, its copy in
-/// the PC's memory when `in_pc`, as the reference's pass makes one once
-/// the card has no room. False, the pass to stop, when the PC's free
-/// commit does not admit a pass, or once an upload buffer was refused as
-/// the slot was made.
+/// draw, a pass's slot with room: for a bake readied by its list, whose own
+/// submission uploads the copy, else for programs that pick it by index, a
+/// slot whose copy is not on the card keeping what it showed until it is,
+/// as [`standin::holding`] says, its copy in the PC's memory
+/// when `in_pc`, as the reference's pass makes one once the card has no
+/// room. False, the pass to stop, when the PC's free commit does not admit
+/// a pass, or once an upload buffer was refused as the slot was made.
 fn make_admitted(
     host: &Host,
     (pc, title): (&PcHeap, &DescriptorHeap),
     slot: u32,
     (baking, in_pc): (bool, bool),
-    list: u64,
 ) -> bool {
     if !crate::resource::room::admit_texture_pass(baking) {
         return false;
     }
     let make = || {
         if baking {
-            rebuild_slot(host, pc, title, slot, true);
+            readied_by_list(|| rebuild_slot(host, pc, title, slot, true));
         } else {
-            standin::after(Until::List(list), false, || {
+            standin::holding(false, || {
                 rebuild_slot(host, pc, title, slot, true);
             });
         }
@@ -532,9 +532,8 @@ fn make_admitted(
 }
 
 /// Asks `list` for the upload of the title texture at `resource`, at once
-/// for a bake and ahead otherwise, a texture whose upload is on its way
-/// ahead showing its stand-in until it is there: the bytes asked, none
-/// when it was not asked.
+/// for a bake and ahead otherwise, the slots waiting for its copy made once
+/// it is on the card: the bytes asked, none when it was not asked.
 ///
 /// # Safety
 ///
@@ -545,18 +544,11 @@ unsafe fn ask_upload(list: &mut HostList, resource: usize, baking: bool) -> u64 
     } else {
         copies::ask_upload_ahead
     };
-    let bytes = if unsafe { ask(list, resource) } {
+    if unsafe { ask(list, resource) } {
         texture_bytes(resource)
     } else {
         0
-    };
-    if !baking
-        && let Some((copy, _)) = unsafe { copies::copy_of(resource, Ask::Peek) }
-        && crate::resource::ahead::on_way(&copy)
-    {
-        standin::ahead(&copy);
     }
-    bytes
 }
 
 /// The bytes a pass asked of `list` on `host` for the slot it made showing
@@ -941,15 +933,18 @@ static STATES: Mutex<Vec<Arc<HeapState>>> = Mutex::new(Vec::new());
 static TELLING: AtomicBool = AtomicBool::new(false);
 
 /// The slots the texture passes made, the uploads they asked and those
-/// uploads' bytes, and the slots made with copies small for want of room,
-/// since the backlogs' line last spoke.
-static PASSED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+/// uploads' bytes, the slots made with copies small for want of room, and
+/// the microseconds their making took, since the backlogs' line last
+/// spoke.
+static PASSED: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 
-/// Counts a slot a texture pass made, which asked an upload of `bytes`
-/// when they are not 0.
-fn count_made(bytes: u64, small: bool) {
+/// Counts a slot a texture pass made in `making`, which asked an upload of
+/// `bytes` when they are not 0.
+fn count_made(bytes: u64, small: bool, making: Duration) {
     PASSED[0].fetch_add(1, Ordering::Relaxed);
     PASSED[3].fetch_add(u64::from(small), Ordering::Relaxed);
+    let micros = u64::try_from(making.as_micros()).unwrap_or(u64::MAX);
+    PASSED[4].fetch_add(micros, Ordering::Relaxed);
     if bytes != 0 {
         PASSED[1].fetch_add(1, Ordering::Relaxed);
         PASSED[2].fetch_add(bytes, Ordering::Relaxed);
@@ -993,27 +988,32 @@ fn every_state() -> Vec<Arc<HeapState>> {
 /// memory, those uploaded in part and those uploaded whole and waiting to
 /// be looked at again; with the slots the texture passes made since the
 /// line before, those of them made small for want of room, the uploads
-/// they asked and those uploads' MiB; nothing while the backlogs hold none
-/// and the passes made none.
+/// they asked and those uploads' MiB, the microseconds a slot's making
+/// took on average, and of the slots made at their first look how many,
+/// and the frames from their write to it on average and at most; nothing
+/// while the backlogs hold none and the passes made none.
 #[expect(
     clippy::cast_precision_loss,
-    reason = "MiB told to a tenth, far below 2^52"
+    reason = "MiB and means told to a tenth, far below 2^52"
 )]
 fn speak_backlogs(_frames: u64, long: bool) {
     if !long {
         return;
     }
-    let [made, asked, bytes, small] = PASSED
+    let [made, asked, bytes, small, micros] = PASSED
         .each_ref()
         .map(|count| count.swap(0, Ordering::Relaxed));
     let frame = crate::frames_begun();
     let mut all = Census::default();
+    let mut first = super::backlog::Waited::default();
     for state in every_state() {
-        let census = state
-            .backlog
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .census(frame);
+        let mut backlog = state.backlog.lock().unwrap_or_else(PoisonError::into_inner);
+        let census = backlog.census(frame);
+        let [looked, _] = backlog.take_waited();
+        drop(backlog);
+        first.count += looked.count;
+        first.sum += looked.sum;
+        first.most = first.most.max(looked.most);
         all.entries += census.entries;
         all.due += census.due;
         all.waiting += census.waiting;
@@ -1024,6 +1024,7 @@ fn speak_backlogs(_frames: u64, long: bool) {
     if all.entries == 0 && made == 0 {
         return;
     }
+    let mean = |sum: u64, count: u64| sum as f64 / count.max(1) as f64;
     tracing::info!(
         target: "d3d12",
         slots = all.entries,
@@ -1036,6 +1037,10 @@ fn speak_backlogs(_frames: u64, long: bool) {
         small,
         asked,
         asked_mib = format_args!("{:.1}", bytes as f64 / f64::from(1_u32 << 20)),
+        making_us = format_args!("{:.1}", mean(micros, made)),
+        first_looks = first.count,
+        first_look_frames = format_args!("{:.1}", mean(first.sum, first.count)),
+        first_look_frames_most = first.most,
         "textures picked by index waiting for the texture pass"
     );
 }
@@ -1869,15 +1874,15 @@ pub fn note_open_objects(list: &mut HostList, heap: &DescriptorHeap) {
 
 /// Makes slot `slot` of the title view heap `heap` in `pc` on `host` from
 /// its record as the pass would, for programs that pick it by index, when
-/// a draw on `list` read it through a table made afresh, which took it out
-/// of the backlog, and it shows a texture the pass brings up to date: a
-/// copy made within the last second and not filled yet shows the stand-in
-/// until a lead-in fills it or the submission of the list numbered `list`
-/// has run. The slot's pick backlog change goes through the list's
-/// `batch` when there is one.
+/// a draw read it through a table made afresh, which took it out of the
+/// backlog, and it shows a texture the pass brings up to date: for a copy
+/// made within the last second, or one whose first upload is on its way,
+/// that is not on the card yet the slot keeps what it showed until it is,
+/// as [`standin::holding`] says, the draw's list bringing the copy up in
+/// its own submission. The slot's pick backlog change goes through the
+/// list's `batch` when there is one.
 pub fn mirror_tabled(
     host: &Host,
-    list: u64,
     (pc, heap): (&PcHeap, &DescriptorHeap),
     slot: u32,
     batch: Option<&mut Batch<'_>>,
@@ -1886,7 +1891,7 @@ pub fn mirror_tabled(
         .handle(slot)
         .and_then(|handle| unsafe { view_at(handle) });
     if shows_texture(view.as_ref()) {
-        standin::after(Until::List(list), true, || {
+        standin::holding(true, || {
             rebuild_slot_with(host, pc, heap, (slot, true), batch);
         });
     }
@@ -2081,6 +2086,7 @@ pub unsafe fn texture_pass(
         bytes: 0,
     };
     let mut told = Vec::with_capacity(due.len());
+    let mut made = Vec::with_capacity(due.len());
     let mut refusals = 0;
     let mut smalls = 0;
     let shown = crate::resource::room::shown_always();
@@ -2122,13 +2128,13 @@ pub unsafe fn texture_pass(
             continue;
         };
         let small = admitted == Admitted::Small;
+        let making = Instant::now();
         if (small && smalls >= SMALL_PER_PASS)
             || !make_admitted(
                 host,
                 (&pc, title),
                 slot.slot,
                 (baking, admitted == Admitted::Pc),
-                list.number(),
             )
         {
             served.complete = false;
@@ -2138,14 +2144,15 @@ pub unsafe fn texture_pass(
         let bytes = unsafe { upload_bytes(host, list, view.as_ref(), resource, (baking, small)) };
         served.bytes += bytes;
         SPENT_BYTES.fetch_add(bytes, Ordering::Relaxed);
-        count_made(bytes, small);
+        count_made(bytes, small, making.elapsed());
+        made.push((slot.slot, slot.write));
         told.push((slot.slot, slot.write, looked(slot.print, frame)));
     }
     state
         .backlog
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
-        .tell_all(&told);
+        .tell_served(&told, &made, frame);
     count_time(began, baking);
     served
 }

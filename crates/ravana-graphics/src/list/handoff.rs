@@ -1659,10 +1659,10 @@ fn written_by(list: &HostList) -> impl Iterator<Item = (u64, u64)> + '_ {
 
 /// Makes again on `host`, before a submission's lists run, the slots that
 /// waited for textures copied since, those of streamed levels' tokens
-/// whose newest texture is ahead of every reader now, those showing
-/// stand-ins whose copies are filled now and those made on the copies of
-/// buffer objects and of buffers taken as the card's that left their
-/// class.
+/// whose newest texture is ahead of every reader now, those kept on what
+/// they showed whose copies are on the card now and those made on the
+/// copies of buffer objects and of buffers taken as the card's that left
+/// their class.
 pub(super) fn remake_slots(host: &Host) {
     crate::resource::tokens::settle(host);
     crate::descriptor::waits::release();
@@ -1923,8 +1923,7 @@ impl Landing {
     /// no value was given and its list recycled, the copies of read-back
     /// objects written into title memory, what shaders wrote brought back
     /// unless the relay took its plan for its batch, and each list's
-    /// deferred writes done in the order the lists ran, its stand-ins told
-    /// it landed.
+    /// deferred writes done in the order the lists ran.
     fn land_shown(&mut self, host: &Host) {
         let finished = host.finished();
         for copy in self.firsts.drain(..) {
@@ -1945,7 +1944,6 @@ impl Landing {
         for &index in &self.order {
             if let Some(side) = self.sides.get(index) {
                 side.host.finish();
-                crate::descriptor::standin::landed(side.host.number());
             }
         }
     }
@@ -1988,7 +1986,8 @@ impl Landing {
 
 /// Whether `upload` may wait for a later submission once the staging
 /// window is spent: only the texture pass's first upload of a texture
-/// other than a video plane, whose views show a stand-in meanwhile. A
+/// other than a video plane, whose slots keep what they showed meanwhile.
+/// A
 /// draw's or a title copy's own upload never waits, as the spec records
 /// it in the list's prelude: the draw reads the texture in that very
 /// submission. A copy that was given a picture before still holds it, so
@@ -2009,7 +2008,7 @@ pub fn may_wait(upload: &copies::Upload) -> bool {
 /// that may not wait for the staging
 /// budget staged on the wide helpers together; a first upload that may
 /// wait sent ahead of the lists on the copy queue when it may go, as the
-/// spec sends first uploads, its stand-ins then waiting for it to land,
+/// spec sends first uploads, its slots then waiting for it to land,
 /// and else staged while the budget allows and the cap on lead-ins'
 /// staging, `RAVANA_STAGING_CAP_MB`, is not passed, the rest carried to
 /// the next submission, as all are when there is no list. With
@@ -2247,14 +2246,10 @@ fn landed_unfilled(upload: &copies::Upload) -> bool {
 }
 
 /// Whether `upload`, a first upload that may wait, went ahead of the lists
-/// on the copy queue, `crate::resource::ahead`, its stand-ins then waiting
-/// for it to land rather than for the list's submission.
+/// on the copy queue, `crate::resource::ahead`, the slots waiting for its
+/// copy made once it has landed.
 fn went_ahead(upload: &copies::Upload) -> bool {
-    let went = crate::resource::ahead::take(upload);
-    if went {
-        crate::descriptor::standin::ahead(&upload.copy);
-    }
-    went
+    crate::resource::ahead::take(upload)
 }
 
 /// The uploads of `named`, each with the list it is for, staged on the

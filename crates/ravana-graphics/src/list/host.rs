@@ -442,6 +442,9 @@ pub struct HostList {
     open: bool,
     /// Buffers its commands read, kept until its next reset.
     held: Vec<memory::factory::Buffer>,
+    /// The title textures' copies its own commands fill on the card, noted
+    /// on the card once it has run.
+    filled: Vec<Arc<PcTexture>>,
     /// The title textures' copies it moves, each with the state it takes
     /// the copy in and the one it leaves it in.
     states: Vec<Noted>,
@@ -805,6 +808,7 @@ impl HostList {
             card_times: None,
             open: true,
             held: Vec::new(),
+            filled: Vec::new(),
             states: Vec::new(),
             state_places: Places::default(),
             slots: Vec::new(),
@@ -2317,6 +2321,7 @@ impl HostList {
         crate::draw::trail::forget(self.number);
         self.deferred.clear();
         self.held.clear();
+        self.filled.clear();
         self.scratch.reset();
         self.tables.reset();
         self.live.end();
@@ -2539,10 +2544,26 @@ impl HostList {
         self.list.cast().ok()
     }
 
-    /// Does the writes deferred until it had run, in order.
+    /// Does the writes deferred until it had run, in order, and notes the
+    /// copies its own commands filled on the card as on the card.
     pub fn finish(&self) {
         for write in &self.deferred {
             unsafe { values::write(write.address, write.bytes, write.written) };
+        }
+        if !self.filled.is_empty() {
+            let finished = crate::host::made().map_or(1, Host::finished);
+            for copy in &self.filled {
+                copy.note_uploaded(finished);
+            }
+        }
+    }
+
+    /// Notes `copy`, a title texture's copy, filled on the card by its own
+    /// commands: once it has run every list after it finds the copy's
+    /// picture there, and the slots waiting for it are made.
+    pub fn fills(&mut self, copy: &Arc<PcTexture>) {
+        if !self.filled.iter().any(|known| Arc::ptr_eq(known, copy)) {
+            self.filled.push(Arc::clone(copy));
         }
     }
 

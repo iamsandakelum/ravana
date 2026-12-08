@@ -19,8 +19,8 @@
 //! the relay's, with the line's waits while the flights held as many lists
 //! as it lets fly; the host's two queues, a bar of their
 //! runs and the waits for each other; what goes up to the card and comes
-//! back, with the sends ahead of the lists and the game's reading from
-//! disk; what held a frame, the workers a hold added and the slots kept on
+//! back, with the texture views standing in for uploads to come, the sends
+//! ahead of the lists and the game's reading from disk; what held a frame, the workers a hold added and the slots kept on
 //! their old pictures; the draws, those left out, the staged views and the
 //! scratch slots refused; and, while the title's ray-tracing structures are
 //! built on the host, their work in the air and what the card's clock
@@ -39,7 +39,8 @@ use super::panel::{
 };
 use super::screen::Screen;
 use super::told::{
-    Asked, Holds, KeptHeaps, Pacing, Queues, Rays, Scratch, Sends, Staged, Sweep, Told, WHY_NAMES,
+    Asked, Holds, KeptHeaps, Pacing, Queues, Rays, Scratch, Sends, Staged, Standing, Sweep, Told,
+    WHY_NAMES,
 };
 use crate::output::costs::PARTS;
 use crate::video::VideoMemory;
@@ -59,6 +60,10 @@ const MEMORY_ROWS: usize = 2;
 
 /// A hold longer than this many milliseconds a frame is ember.
 pub(super) const HELD_LONG_MS: f64 = 0.5;
+
+/// Texture views standing in for uploads to come, a frame, from which the
+/// figure, told to a tenth, is ember.
+const STANDING_SHOWN: f64 = 0.05;
 
 /// Waiting for the line's room longer than this many milliseconds a frame
 /// is ember.
@@ -533,11 +538,19 @@ fn queues(panel: &mut Panel, queues: &Queues) {
 }
 
 /// Adds what goes up to the card and comes back a frame, each its size and
-/// its time, the game's reading from disk, the card's waited-for time, and
-/// the sends set aside, `sends`, where told: the sender's passes promised
-/// to submissions and the milliseconds the submitting thread still spent on
-/// the buffer objects' sweep and the promise.
-fn traffic(panel: &mut Panel, second: &Second, read: Option<f64>, sends: Option<Sends>) {
+/// its time, the texture views standing in for uploads to come a frame,
+/// ember with any, with the held slots made again once their copies were
+/// on the card, `standing`, where told; the game's reading from disk, the
+/// card's waited-for time, and the sends set aside, `sends`, where told:
+/// the sender's passes promised to submissions and the milliseconds the
+/// submitting thread still spent on the buffer objects' sweep and the
+/// promise.
+fn traffic(
+    panel: &mut Panel,
+    second: &Second,
+    read: Option<f64>,
+    (sends, standing): (Option<Sends>, Option<Standing>),
+) {
     panel.heading("TRAFFIC");
     panel.row(
         "MEMORY SENT UP",
@@ -547,6 +560,19 @@ fn traffic(panel: &mut Panel, second: &Second, read: Option<f64>, sends: Option<
         "TEXTURE UPLOADS",
         traffic_value(second.textures.1, second.textures.0),
     );
+    let right = standing.map_or_else(dash, |standing| {
+        let colour = if standing.shown >= STANDING_SHOWN {
+            EMBER
+        } else {
+            VALUE
+        };
+        value(
+            &format!("{:.1}", standing.shown),
+            colour,
+            &format!(" A FRAME · {:.1} MADE AGAIN", standing.made_again),
+        )
+    });
+    panel.row("STANDING IN", right);
     panel.row("BROUGHT BACK", traffic_value(second.back.1, second.back.0));
     if let Some(read) = read {
         panel.row(
@@ -758,7 +784,12 @@ pub(super) fn panel(figures: &Figures, beside: &[String]) -> Panel {
         queues(&mut panel, &two);
     }
     panel.rank(RANKS[5]);
-    traffic(&mut panel, &second, figures.read, told.sends);
+    traffic(
+        &mut panel,
+        &second,
+        figures.read,
+        (told.sends, told.standing),
+    );
     panel.rank(RANKS[2]);
     held(&mut panel, &second, told.workers, told.holds);
     panel.rank(RANKS[4]);
@@ -1041,6 +1072,7 @@ mod tests {
         for untold in [
             "ASKED AHEAD",
             "SENDS ASIDE",
+            "STANDING IN",
             "OLD PICTURES",
             "SCRATCH REFUSED",
         ] {
@@ -1280,7 +1312,9 @@ mod tests {
     /// runs, the runs on each and the waits with the two reasons most waited
     /// for; the sends ahead with the passes promised; the hold's workers
     /// beside the pipelines' hold, ember; the slots on their old pictures;
-    /// the scratch takes refused, plain with none; the pieces resting in the
+    /// the texture views standing in for uploads to come, plain at none and
+    /// ember with any, beside the held slots made again; the scratch takes
+    /// refused, plain with none; the pieces resting in the
     /// memory's bar and the clamps' buffers kept; and the structures' work
     /// in the air, their cost learnt and the slow chunks, ember with any.
     #[test]
@@ -1328,6 +1362,26 @@ mod tests {
         assert_eq!(joined(right_of(&panel, "PIPELINES")), "1.4 MS · 16 WORKERS");
         assert_eq!(right_of(&panel, "PIPELINES")[0].colour, EMBER);
         assert_eq!(joined(right_of(&panel, "OLD PICTURES")), "14 SLOTS");
+        assert_eq!(
+            (
+                joined(right_of(&panel, "STANDING IN")),
+                right_of(&panel, "STANDING IN")[0].colour
+            ),
+            (String::from("0.0 A FRAME · 2.1 MADE AGAIN"), VALUE)
+        );
+        let mut standing = told;
+        standing.told.standing = Some(super::Standing {
+            shown: 2.1,
+            made_again: 2.1,
+        });
+        let standing = super::panel(&standing, &[]);
+        assert_eq!(
+            (
+                joined(right_of(&standing, "STANDING IN")),
+                right_of(&standing, "STANDING IN")[0].colour
+            ),
+            (String::from("2.1 A FRAME · 2.1 MADE AGAIN"), EMBER)
+        );
         assert_eq!(
             joined(right_of(&panel, "STAGED VIEWS")),
             "1,412 FOUND · 3 MADE"

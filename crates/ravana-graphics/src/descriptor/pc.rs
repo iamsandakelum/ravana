@@ -104,6 +104,12 @@ thread_local! {
     static READIED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+/// Whether the slots this thread makes now are readied by the list it
+/// records, as [`readied_by_list`] has them.
+pub fn readied() -> bool {
+    READIED.get()
+}
+
 /// Runs `work` with the slots it makes readied by the list this thread
 /// records, which asks their copies' uploads in its own submission, a
 /// draw's or a bake's: a slot of a view the texture events serve shows its
@@ -968,7 +974,12 @@ fn staging_slot(
 /// again at its next asking. The slot is noted among the heap's first, its
 /// placed texture's span and first level with them, before its view or
 /// any copy is made, as the reference notes a slot as the title writes
-/// it, so a copy made for it starts at the level it views. The slot's gate
+/// it, so a copy made for it starts at the level it views. A slot whose
+/// view was held back for a copy not on the card yet keeps what it showed
+/// and is held until it is,
+/// [`standin::hold`]; one whose token has no texture for it yet waits for
+/// the token, as one made not for a draw waits for its texture's copy. The
+/// slot's gate
 /// is held from a second look at what it was made from to the store of
 /// the record it is made from now, so a thread that waited there while
 /// another made the same record leaves the slot as that one made it.
@@ -1025,10 +1036,10 @@ pub fn rebuild_slot_with(
     );
     let made = slot_now == Slot::Made;
     let interim = levels::take_interim();
-    let standing = standin::take_noted();
+    let held_back = standin::take_noted().and_then(|copy| copy.upgrade());
     if !made
-        && !for_draw
         && let Some(view) = &view
+        && (!for_draw || is_token_view(view))
     {
         super::waits::note_view(view, handle);
     }
@@ -1038,8 +1049,8 @@ pub fn rebuild_slot_with(
         _ => 0,
     };
     built.store(now, Ordering::Release);
-    if let Some(copy) = standing {
-        standin::wait(handle, copy);
+    if let Some(copy) = held_back.filter(|_| !made) {
+        standin::hold(handle, &copy);
     }
     drop(gate);
     for stale in stale {
@@ -1157,21 +1168,29 @@ pub fn make_slot_at(
     for_draw: bool,
 ) -> (bool, Option<Held>) {
     let _gate = pc.gate(pc_slot);
+    standin::take_noted();
     let mut shown = None;
-    let slot = make_slot_in(
-        host,
-        pc,
-        heap,
-        (title_slot, pc_slot),
-        (for_draw, None),
-        |held| shown = kept_by_owner(pc, pc_slot, held),
-    );
+    let made = |shown: &mut Option<Held>| {
+        make_slot_in(
+            host,
+            pc,
+            heap,
+            (title_slot, pc_slot),
+            (for_draw, None),
+            |held| *shown = kept_by_owner(pc, pc_slot, held),
+        )
+    };
+    let slot = if pc.is_scratch(pc_slot) {
+        standin::own(|| made(&mut shown))
+    } else {
+        made(&mut shown)
+    };
     (slot == Slot::Made, shown)
 }
 
 /// What [`make_slot_kept`] made of a scratch slot: what its view keeps
 /// alive, for the list that took the slot to keep, and, when it was made
-/// whole, with no stand-in and no levels in waiting, its stride word for
+/// whole, none held back and no levels in waiting, its stride word for
 /// the kept table's entry, none for a view the kept table cannot stand
 /// for.
 #[derive(Debug)]
@@ -1197,14 +1216,16 @@ pub fn make_slot_kept(
     levels::take_interim();
     standin::take_noted();
     let mut shown = None;
-    let made = make_slot_in(
-        host,
-        pc,
-        heap,
-        (title_slot, pc_slot),
-        (true, None),
-        |held| shown = kept_by_owner(pc, pc_slot, held),
-    ) == Slot::Made;
+    let made = standin::own(|| {
+        make_slot_in(
+            host,
+            pc,
+            heap,
+            (title_slot, pc_slot),
+            (true, None),
+            |held| shown = kept_by_owner(pc, pc_slot, held),
+        )
+    }) == Slot::Made;
     let interim = levels::take_interim();
     let standing = standin::take_noted();
     let device = host.device();
@@ -1217,8 +1238,9 @@ pub fn make_slot_kept(
 }
 
 /// [`make_slot_at`] for a record's staged view, into slot `pc_slot` of the
-/// staged region: whether it may be kept, made whole with no stand-in and no
-/// levels in waiting, and what its view keeps alive, for the region to keep.
+/// staged region: whether it may be kept, made whole, none held back and
+/// no levels in waiting, and what its view keeps alive, for the region to
+/// keep.
 pub fn make_slot_staged(
     host: &Host,
     pc: &PcHeap,
@@ -1229,14 +1251,16 @@ pub fn make_slot_staged(
     levels::take_interim();
     standin::take_noted();
     let mut shown = None;
-    let made = make_slot_in(
-        host,
-        pc,
-        heap,
-        (title_slot, pc_slot),
-        (true, None),
-        |held| shown = held,
-    ) == Slot::Made;
+    let made = standin::own(|| {
+        make_slot_in(
+            host,
+            pc,
+            heap,
+            (title_slot, pc_slot),
+            (true, None),
+            |held| shown = held,
+        )
+    }) == Slot::Made;
     let interim = levels::take_interim();
     let standing = standin::take_noted();
     (made && !interim && standing.is_none(), shown)
@@ -1274,10 +1298,11 @@ enum Slot {
 /// be made yet, not `for_draw`, leaves a slot showing `before` as it is
 /// where [`super::kin::keeps`] says so, spec 05 3.12, `keep` not called,
 /// as it is not when nothing is written. A slot of the title heap's own
-/// whose view the texture events serve keeps what it shows, any texture a
-/// shader reads alike or nothing, while that view's copy cannot be shown
-/// yet ([`events_wait`]); one that showed a view no shader reads alike
-/// shows the null until then.
+/// whose view the texture events serve, or whose view was held back for a
+/// copy not on the card yet ([`standin::holds_back`]), keeps what it
+/// shows, any texture a shader reads alike or nothing, while that view's
+/// copy cannot be shown yet ([`events_wait`]); one that showed a view no
+/// shader reads alike shows the null until then.
 fn make_slot_in(
     host: &Host,
     pc: &PcHeap,
@@ -1304,9 +1329,10 @@ fn make_slot_in(
         super::kept::make(host, staging, key, |at| make_view(host, at, view, for_draw))
     });
     let waits = !pc.is_scratch(pc_slot)
-        && view
-            .as_ref()
-            .is_some_and(|new| events_wait(shows.as_ref(), new, handle));
+        && (standin::noted()
+            || view
+                .as_ref()
+                .is_some_and(|new| events_wait(shows.as_ref(), new, handle)));
     if waits
         && before.is_none_or(|old| {
             view.as_ref()
@@ -1352,8 +1378,8 @@ fn make_slot_in(
 /// took the slot, however alike, as a slot held on another texture of the
 /// same description shows that texture, a normal map on a face, for as
 /// long as the new one waits; and the copy `new` shows one the title fills
-/// that no upload has filled yet, so the slot is held until it is, the
-/// hold noted. The draw that rewrote the slot still asks the new copy's
+/// that is not on the card yet, so the slot is held until it is, the hold
+/// noted. The draw that rewrote the slot still asks the new copy's
 /// upload from its record.
 fn held_for(shows: Option<&Shows>, old: &TitleView, new: &TitleView, handle: usize) -> bool {
     let Some(Shows {
@@ -1366,7 +1392,8 @@ fn held_for(shows: Option<&Shows>, old: &TitleView, new: &TitleView, handle: usi
         copy.flags() & (copies::RENDER_TARGET | copies::DEPTH_STENCIL | copies::UNORDERED) == 0;
     if !standin::holds()
         || !filled_by_title
-        || copies::shown_yet(copy)
+        || copy.card_held()
+        || copies::on_card(copy)
         || super::kin::kin(old, new) != super::kin::Kin::Same
     {
         return false;
@@ -1378,7 +1405,7 @@ fn held_for(shows: Option<&Shows>, old: &TitleView, new: &TitleView, handle: usi
 /// Whether the slot at title handle `handle`, made from `new`, a view the
 /// texture events serve, waits for its texture's copy: holds on, no list
 /// readying the slot and no bake making it, and the view not made for want
-/// of a copy, or made of a copy no upload has filled, whose hold is noted so
+/// of a copy, or made of a copy not on the card yet, whose hold is noted so
 /// the slot is made again once it is. Such a slot keeps what it showed, its
 /// old picture or nothing, as a list sent before may read it by index while
 /// the copy's upload is still on its way.
@@ -1394,7 +1421,7 @@ fn events_wait(shows: Option<&Shows>, new: &TitleView, handle: usize) -> bool {
         None => uncopied(new),
         Some(Shows {
             held: Some(Held::Texture(copy)),
-        }) if !copies::shown_yet(copy) => {
+        }) if !copies::on_card(copy) => {
             standin::hold(handle, copy);
             true
         }
@@ -1411,14 +1438,18 @@ fn uncopied(view: &TitleView) -> bool {
         .is_some_and(|object| unsafe { copies::copy_of(object, Ask::Peek) }.is_none())
 }
 
-/// Whether `new`, a view of a token's texture, `shows` a stand-in, the
-/// token having no texture ahead of its readers yet: a slot keeps what it
-/// showed where the two views read as one another, as a held slot does,
-/// and is made again at its next asking.
+/// Whether `new`, a view of a token's texture, `shows` nothing, the token
+/// having no texture its slot may show yet: a slot keeps what it showed
+/// where the two views read as one another, as a held slot does, and is
+/// made again once the token's texture is ahead of its readers.
 fn token_waits(shows: Option<&Shows>, new: &TitleView) -> bool {
-    matches!(shows, Some(Shows { held: None }))
-        && matches!(new, TitleView::Placed { unordered: false, resource, view }
-            if resource[0] != 1 && tokens::is_token(placed_address(view)))
+    shows.is_none() && is_token_view(new)
+}
+
+/// Whether `view` is a shader view of a token's texture.
+fn is_token_view(view: &TitleView) -> bool {
+    matches!(view, TitleView::Placed { unordered: false, resource, view }
+        if resource[0] != 1 && tokens::is_token(placed_address(view)))
 }
 
 /// The title address and bytes of the constant view recorded at the
@@ -2064,7 +2095,7 @@ fn make_view(
             resource,
             view,
         } if tokens::is_token(placed_address(&view)) && resource[0] != 1 => {
-            token_view(host, at, unordered, (&resource, &view), for_draw)
+            token_view(host, at, unordered, (&resource, &view))
         }
         TitleView::Placed {
             unordered,
@@ -2077,20 +2108,24 @@ fn make_view(
 
 /// A shader view of the token's texture the placed view `view` of the
 /// resource words `resource` names, its address words holding the token:
-/// over the newest of the token's textures whose copies are ahead of every
-/// list that can read the slot, the view's words moved to it, its format,
-/// or the resource's where it names none, the texture's own where it names
-/// that and its own where the texture is typeless of its family; one shown
-/// before the token's newest stands for it until that
-/// one is so, the slot then made again, as it is while none is, showing
-/// the grey stand-in for a draw and nothing otherwise. Tokens are never
-/// written through unordered views.
+/// for a slot only lists recorded from now on read, a draw's table made
+/// afresh, a staged view or a kept table, over the token's newest texture,
+/// its copies sent or queued for the drain ahead of those lists, made now
+/// if nothing made it before; for any other slot over the newest of the
+/// token's textures whose copies are ahead of every list that can read the
+/// slot, one shown before the token's newest standing for it until that
+/// one is so, the slot then made again; the view's words moved to it, its
+/// format, or the resource's where it names none, the texture's own where
+/// it names that and its own where the texture is typeless of its family.
+/// None while there is no such texture: the slot keeps what it showed
+/// where the views read alike, else reads nothing, and is made again once
+/// the token's texture is ahead of its readers, never showing a stand-in.
+/// Tokens are never written through unordered views.
 fn token_view(
     host: &Host,
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
     unordered: bool,
     (resource, view): (&[u32; 14], &[u32; 16]),
-    for_draw: bool,
 ) -> Option<Shows> {
     if unordered {
         return None;
@@ -2100,15 +2135,21 @@ fn token_view(
     let mut words = [0_u32; 10];
     words.copy_from_slice(&view[..10]);
     let layer = tokens::layer();
-    let showing = layer.readable(token, host.finished());
+    let own = standin::owned();
+    let showing = if own {
+        layer.newest(token, host)
+    } else {
+        layer.readable(token, host.finished())
+    };
     let texture = showing.as_ref().and_then(|showing| showing.levels.made());
     let (Some(showing), Some(texture)) = (showing.as_ref(), texture) else {
         levels::note_interim(true);
-        return (for_draw && standin::show(device, at, &words)).then_some(Shows { held: None });
+        return None;
     };
-    let newest = layer
-        .shown(token)
-        .is_some_and(|shown| Arc::ptr_eq(&shown.levels, &showing.levels));
+    let newest = own
+        || layer
+            .shown(token)
+            .is_some_and(|shown| Arc::ptr_eq(&shown.levels, &showing.levels));
     if !newest {
         levels::note_interim(true);
     }
@@ -2532,8 +2573,10 @@ fn make_constant_view(
 /// view's format the copy's own where it names that or nothing, its own
 /// where the copy is typeless of its family, and refused where of another
 /// family; a buffer object's views wait for a later slice. A shader view
-/// of a copy not filled yet shows the grey stand-in, except a video
-/// plane's, whose upload goes in the submission of the draw asking it.
+/// of a copy not on the card yet, made where its slot waits for it, as
+/// [`standin::holds_back`] says, writes nothing and is noted held back, so
+/// its slot keeps what it showed; never a video plane's, whose upload goes
+/// in the submission of the draw asking it.
 fn texture_view(
     device: &ID3D12Device,
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
@@ -2606,17 +2649,12 @@ fn texture_view(
         _ => return unfit(copy.format(), asked, unordered),
     };
     let plane = title.as_ref().is_some_and(ResourceDescription::is_plane);
-    if !unordered && !plane && standin::stands_in(&copy) {
-        let view = words.or_else(|| {
-            title
-                .zip(format)
-                .and_then(|(title, format)| undescribed(&title, format, false))
-        });
-        if view.is_some_and(|view| standin::show(device, at, &view)) {
-            levels::note_interim(true);
+    if !unordered && !plane && !copy.card_held() {
+        if standin::holds_back(&copy, READIED.get()) {
             standin::note(&copy);
             return Some(shows);
         }
+        standin::count_shown(&copy, READIED.get());
     }
     let Some(words) = words else {
         if unordered {
