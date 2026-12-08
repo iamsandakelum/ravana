@@ -852,23 +852,41 @@ fn past_facts(shown: bool) -> HostFacts {
     }
 }
 
+/// The switches with each descriptor's handle made once where `once`, as
+/// by default, else as before.
+fn handles(once: bool) -> LowerSwitches {
+    LowerSwitches {
+        handles_once: once,
+        ..LowerSwitches::default()
+    }
+}
+
 /// Spec 05 3.11.2 with a title heap larger than the card's: a descriptor
 /// picked from the heap at the slot root constant 1 names reads its own
-/// view below the title slots the host shows, and the null slot's at or
-/// past them, where the host keeps slots of its own, the stride following,
-/// as past the heap; told no title slots, the program reads the slot past
-/// them as it is.
+/// view below the title slots the host shows, and at or past them, where
+/// the host keeps slots of its own, the view of nothing at the first slot
+/// past them, or with handles made as before the null slot's, the stride
+/// following; past the heap it reads a view of nothing too. Told no title
+/// slots, the program reads the slots past them as they are, and with
+/// handles made once the null slot's past the heap, its stride with it.
 #[test]
-fn views_picked_past_the_title_slots_read_the_null_slot() {
+fn views_picked_past_the_title_slots_read_a_view_of_nothing() {
     let marked = |mark: u32| -> Vec<u32> { (0..256).map(|dword| mark | dword).collect() };
-    let [own, scratch, null] = [0xA000_0000, 0xB000_0000, 0xC000_0000].map(marked);
-    let views = [(5, &own), (40, &scratch), (PAST_NULL, &null)].map(|(slot, raw)| HeapView {
+    let [own, ending, scratch, null] =
+        [0xA000_0000, 0xE000_0000, 0xB000_0000, 0xC000_0000].map(marked);
+    let views = [
+        (5, &own),
+        (PAST_TITLE, &ending),
+        (40, &scratch),
+        (PAST_NULL, &null),
+    ]
+    .map(|(slot, raw)| HeapView {
         slot,
         writable: false,
         held: Held::Buffer(BufferView::Raw, raw),
     });
     let mut strides = vec![0; 64];
-    for slot in [5, 40, PAST_NULL] {
+    for slot in [5, PAST_TITLE, 40, PAST_NULL] {
         strides[usize::try_from(slot).unwrap()] = 16;
     }
     let body = [
@@ -887,12 +905,24 @@ fn views_picked_past_the_title_slots_read_the_null_slot() {
     let cases = [
         (
             true,
+            true,
+            vec![
+                (5, &own),
+                (PAST_TITLE, &ending),
+                (40, &ending),
+                (60, &ending),
+            ],
+        ),
+        (
+            true,
+            false,
             vec![(5, &own), (PAST_TITLE, &null), (40, &null), (60, &null)],
         ),
-        (false, vec![(5, &own), (40, &scratch)]),
+        (false, true, vec![(5, &own), (40, &scratch), (60, &null)]),
+        (false, false, vec![(5, &own), (40, &scratch)]),
     ];
-    for (shown, reads) in cases {
-        let output = validated_with(&native, past_facts(shown), LowerSwitches::default());
+    for (shown, once, reads) in cases {
+        let output = validated_with(&native, past_facts(shown), handles(once));
         for mut gpu in gpus() {
             for &(slot, read) in &reads {
                 let ran = lanes_ran_with_strides(
@@ -907,7 +937,7 @@ fn views_picked_past_the_title_slots_read_the_null_slot() {
                     assert_eq!(
                         got.as_slice(),
                         &read[first..first + 4],
-                        "slot {slot}, shown {shown}"
+                        "slot {slot}, shown {shown}, once {once}"
                     );
                 }
             }
@@ -915,21 +945,24 @@ fn views_picked_past_the_title_slots_read_the_null_slot() {
     }
 }
 
-/// Spec 05 3.11.2 for tables: a table starting among the title slots the
-/// host shows reads the null slot's view for an entry at or past them and
-/// its own below them; a table starting at or past them, as one made
-/// afresh in the host's own slots does, reads its own entries there; told
-/// no title slots, every entry is read as it is.
+/// Spec 05 3.11.2 for tables, their entries two slots apart: a table
+/// starting among the title slots the host shows reads its own entries
+/// below them, and for one at or past them the view of nothing at the
+/// first slot past them, or with handles made as before the null slot's;
+/// a table starting at or past them, as one made afresh in the host's own
+/// slots does, reads its own entries there, and the null slot's past the
+/// heap. Told no title slots, every entry in the heap is read as it is.
 #[test]
-fn tables_among_the_title_slots_read_the_null_slot_past_them() {
+fn tables_among_the_title_slots_read_a_view_of_nothing_past_them() {
     let elements = |shift: f32| -> Vec<u32> {
         float_elements(32)
             .into_iter()
             .map(|bits| (f32::from_bits(bits) + shift).to_bits())
             .collect()
     };
-    let held = [100.0, 200.0, 300.0, 400.0, 500.0].map(elements);
-    let views: Vec<HeapView<'_>> = [31, 32, 40, 41, PAST_NULL]
+    let slots = [31, PAST_TITLE, 33, 40, 42, 46, PAST_NULL];
+    let held = [100.0, 200.0, 300.0, 400.0, 500.0, 600.0, 700.0].map(elements);
+    let views: Vec<HeapView<'_>> = slots
         .iter()
         .zip(&held)
         .map(|(&slot, dwords)| HeapView {
@@ -938,9 +971,14 @@ fn tables_among_the_title_slots_read_the_null_slot_past_them() {
             held: Held::Buffer(BufferView::Typed(TexelFormat::Rgba32Float), dwords),
         })
         .collect();
-    let entries = [(ResourceKind::Srv, 0, 0), (ResourceKind::Srv, 8, 0)];
+    let entries = [(ResourceKind::Srv, 0, 0), (ResourceKind::Srv, 16, 0)];
     let body = [
-        loaded(2),
+        vec![
+            sop1("s_mov_b32", ADDRESS, 6),
+            sop1("s_mov_b32", ADDRESS + 1, int(0)),
+        ],
+        smem("s_load_dwordx4", LOADED_DESCRIPTORS, ADDRESS, 0).to_vec(),
+        smem("s_load_dwordx4", LOADED_DESCRIPTORS + 4, ADDRESS, 64).to_vec(),
         vec![vop2("v_and_b32", INDEX, int(31), LOADED)],
         indexed("buffer_load_format_xyzw", STORED, INDEX, 0).to_vec(),
         indexed("buffer_load_format_xyzw", STORED + 4, INDEX, 1).to_vec(),
@@ -949,13 +987,16 @@ fn tables_among_the_title_slots_read_the_null_slot_past_them() {
     let words = lane_program(&body, &[STORED, STORED + 4], None);
     let native = table_program(&words, &entries, false);
     let lanes = lanes();
-    let [at_31, at_32, at_40, at_41, at_null] = &held;
+    let [at_31, ending, at_33, at_40, at_42, at_46, null] = &held;
+    let host = [(40, at_40, at_42), (46, at_46, null)];
     let cases = [
-        (true, vec![(31, at_31, at_null), (40, at_40, at_41)]),
-        (false, vec![(31, at_31, at_32), (40, at_40, at_41)]),
+        (true, true, [(31, at_31, ending), host[0], host[1]]),
+        (true, false, [(31, at_31, null), host[0], host[1]]),
+        (false, true, [(31, at_31, at_33), host[0], host[1]]),
+        (false, false, [(31, at_31, at_33), host[0], host[1]]),
     ];
-    for (shown, tables) in cases {
-        let output = validated_with(&native, past_facts(shown), LowerSwitches::default());
+    for (shown, once, tables) in cases {
+        let output = validated_with(&native, past_facts(shown), handles(once));
         for mut gpu in gpus() {
             for &(start, first, second) in &tables {
                 let mut user_data = USER_DATA;
@@ -968,7 +1009,7 @@ fn tables_among_the_title_slots_read_the_null_slot_past_them() {
                     assert_eq!(
                         got.as_slice(),
                         wanted.as_slice(),
-                        "table at {start}, shown {shown}"
+                        "table at {start}, shown {shown}, once {once}"
                     );
                 }
             }
@@ -1127,20 +1168,29 @@ fn reads_past_the_declared_descriptors_keep_the_table_word() {
 /// key's place in the raw view below the null slot, those past the title
 /// slots kept apart, and leaves its key beside them, the rest of the view
 /// untouched; a view picked below it is not counted, and one between it
-/// and the title slots kept is read as it is.
+/// and the title slots kept is read as it is. A view past them reads the
+/// view of nothing at the first slot past them, or with handles made as
+/// before the null slot's, and counts the same.
 #[test]
 fn views_picked_past_the_first_reported_slot_are_counted() {
     use crate::emit::binding::{REPORT_BYTES, REPORTS};
     const KEY: u64 = 0x0123_4567_89AB_CDEF;
     let marked = |mark: u32| -> Vec<u32> { (0..256).map(|dword| mark | dword).collect() };
-    let [own, between, scratch, null] =
-        [0xA000_0000, 0xD000_0000, 0xB000_0000, 0xC000_0000].map(marked);
+    let [own, between, ending, scratch, null] = [
+        0xA000_0000,
+        0xD000_0000,
+        0xE000_0000,
+        0xB000_0000,
+        0xC000_0000,
+    ]
+    .map(marked);
     let report = vec![0; usize::try_from(REPORTS * REPORT_BYTES / 4).unwrap()];
     let place = usize::try_from(KEY % u64::from(REPORTS) * u64::from(REPORT_BYTES / 4)).unwrap();
     let key = [KEY & u64::from(u32::MAX), KEY >> 32].map(|half| u32::try_from(half).unwrap());
     let mut views: Vec<HeapView<'_>> = [
         (5, &own),
         (25, &between),
+        (PAST_TITLE, &ending),
         (40, &scratch),
         (PAST_NULL, &null),
     ]
@@ -1156,7 +1206,7 @@ fn views_picked_past_the_first_reported_slot_are_counted() {
         held: Held::Buffer(BufferView::Raw, &report),
     });
     let mut strides = vec![0; 64];
-    for slot in [5, 25, 40, PAST_NULL] {
+    for slot in [5, 25, PAST_TITLE, 40, PAST_NULL] {
         strides[usize::try_from(slot).unwrap()] = 16;
     }
     let body = [
@@ -1175,34 +1225,44 @@ fn views_picked_past_the_first_reported_slot_are_counted() {
         report_from: 24,
         ..past_facts(true)
     };
-    let output = validated_as(&native, (facts, LowerSwitches::default()), KEY);
     let lanes = lanes();
     let every = u32::try_from(lanes.len()).unwrap();
-    let cases = [
-        (5, &own, [0; 4]),
-        (25, &between, [every, 0, key[0], key[1]]),
-        (40, &null, [every, every, key[0], key[1]]),
-    ];
-    for mut gpu in gpus() {
-        for &(slot, read, wanted) in &cases {
-            let (ran, held) = lanes_ran_keeping(
-                &mut gpu,
-                &output,
-                &[0, slot * 32],
-                &lanes,
-                (&views, &strides),
-            );
-            for (got, &[_, lane, _, _]) in ran.iter().zip(&lanes) {
-                let first = usize::try_from(lane * 4).unwrap();
-                assert_eq!(got.as_slice(), &read[first..first + 4], "slot {slot}");
+    for (once, past) in [(true, &ending), (false, &null)] {
+        let output = validated_as(&native, (facts, handles(once)), KEY);
+        let cases = [
+            (5, &own, [0; 4]),
+            (25, &between, [every, 0, key[0], key[1]]),
+            (40, past, [every, every, key[0], key[1]]),
+        ];
+        for mut gpu in gpus() {
+            for &(slot, read, wanted) in &cases {
+                let (ran, held) = lanes_ran_keeping(
+                    &mut gpu,
+                    &output,
+                    &[0, slot * 32],
+                    &lanes,
+                    (&views, &strides),
+                );
+                for (got, &[_, lane, _, _]) in ran.iter().zip(&lanes) {
+                    let first = usize::try_from(lane * 4).unwrap();
+                    assert_eq!(
+                        got.as_slice(),
+                        &read[first..first + 4],
+                        "slot {slot}, once {once}"
+                    );
+                }
+                let reported = held.last().unwrap();
+                assert_eq!(
+                    &reported[place..place + 4],
+                    &wanted,
+                    "slot {slot}, once {once}"
+                );
+                let untouched = reported[..place]
+                    .iter()
+                    .chain(&reported[place + 4..])
+                    .all(|&dword| dword == 0);
+                assert!(untouched, "slot {slot}, once {once}");
             }
-            let reported = held.last().unwrap();
-            assert_eq!(&reported[place..place + 4], &wanted, "slot {slot}");
-            let untouched = reported[..place]
-                .iter()
-                .chain(&reported[place + 4..])
-                .all(|&dword| dword == 0);
-            assert!(untouched, "slot {slot}");
         }
     }
 }

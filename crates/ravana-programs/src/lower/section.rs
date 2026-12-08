@@ -1968,20 +1968,6 @@ impl Attempt<'_> {
         }
     }
 
-    /// The integer operation `operation` of the dwords `a` and `b`.
-    fn integer_binary(
-        &mut self,
-        operation: Operation,
-        a: dxil::Value,
-        b: dxil::Value,
-    ) -> dxil::Value {
-        let int = self.out.types.int;
-        let function = self.out.module.operation(operation, int, int, &[int, int]);
-        self.out
-            .module
-            .call_operation(self.current, function, operation, &[a, b])
-    }
-
     /// The prefix sum `reduction` makes of `x` below each lane, and of the
     /// lane itself where `inclusive`, over the host wave; where a console
     /// wave of 64 runs as two host waves that exchange, the upper half's

@@ -155,7 +155,11 @@ being comfortably playable:
 
 - **Memory.** The console gives the game 13.5 GB, and Windows needs its share
   beside it, so 16 GB machines run out. Ravana's target is 12 GB, and
-  `ravana doctor` watches it.
+  `ravana doctor` watches it. Windows also counts the card's memory in use,
+  about 7 GB on an 8 GB card, in the game's commit, the commit size Task
+  Manager shows, though it takes no RAM: it is room held to move that memory
+  off the card. So the doctor wants the card's memory left in the commit
+  beside the 12 GB.
 - **Video memory.** Windows grants one program about 7 GB of an 8 GB card.
   Ravana keeps the game's copies on the card within that, and the rest in the
   PC's memory the card reads.

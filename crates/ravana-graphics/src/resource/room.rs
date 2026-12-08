@@ -900,7 +900,9 @@ static TOLD: AtomicU64 = AtomicU64::new(0);
 const TELL_EVERY_MS: u64 = 5_000;
 
 /// Tells, at time `now` and at most every five seconds, where the
-/// process's memory goes: its working set, its private bytes and its peak;
+/// process's memory goes: its working set, its private bytes and its peak,
+/// the PC memory in use, the private bytes less the card's memory in use,
+/// and the card's charge in them (`crate::video::pc_in_use`);
 /// the accounts and whether the PC is short; and the copies: textures on
 /// the card and in the PC's memory, those waiting for room, buffer copies,
 /// windows, card sides, exact copies and the exact copies' pool; with the
@@ -918,6 +920,8 @@ fn tell(now: u64, short: bool) {
         return;
     }
     let process = ravana_sys::memory::process();
+    let charge = crate::video::card_charge();
+    let pc_in_use = crate::video::pc_in_use(process.private, charge);
     let [card, pc] = accounts();
     let textures = copies::totals();
     let registry = super::events::hosted::alive();
@@ -929,7 +933,7 @@ fn tell(now: u64, short: bool) {
     let blocks_bytes: u64 = blocks.iter().map(|pool| pool.0).sum();
     let blocks_free: u64 = blocks.iter().map(|pool| pool.2 + pool.3).sum();
     let mib = |bytes: u64| bytes >> 20;
-    tracing::info!(target: "d3d12", working_set_mib = mib(process.working_set), private_mib = mib(process.private), peak_set_mib = mib(process.peak_working_set), card_mib = mib(card.0), card_line_mib = mib(card.1), kept_for_buffers_mib = mib(ROOM_KEPT[0].load(Ordering::Relaxed)), kept_for_targets_mib = mib(ROOM_KEPT[1].load(Ordering::Relaxed)), filled_mib = mib(textures.filled), written_mib = mib(textures.written), pc_mib = mib(pc.0), pc_line_mib = mib(pc.1), short, card_textures = textures.card.0, card_textures_mib = mib(textures.card.1), pc_textures = textures.pc.0, pc_textures_mib = mib(textures.pc.1), over_line_textures = textures.over_line, registry_textures = registry.0, registry_textures_mib = mib(registry.1), buffer_copies = buffers[0].0, buffer_copies_mib = mib(buffers[0].1), windows = buffers[1].0, windows_mib = mib(buffers[1].1), card_sides_mib = mib(sides + window_sides), exact_copies = exact.0, exact_mib = mib(exact.1), exact_pool_mib = mib(pooled.2), blocks_mib = mib(blocks_bytes), blocks_free_mib = mib(blocks_free), card_levels_mib = mib(textures.card_levels.1), apart_textures_mib = mib(textures.apart.1), "where memory goes");
+    tracing::info!(target: "d3d12", working_set_mib = mib(process.working_set), private_mib = mib(process.private), pc_in_use_mib = mib(pc_in_use), card_charge_mib = mib(charge), peak_set_mib = mib(process.peak_working_set), card_mib = mib(card.0), card_line_mib = mib(card.1), kept_for_buffers_mib = mib(ROOM_KEPT[0].load(Ordering::Relaxed)), kept_for_targets_mib = mib(ROOM_KEPT[1].load(Ordering::Relaxed)), filled_mib = mib(textures.filled), written_mib = mib(textures.written), pc_mib = mib(pc.0), pc_line_mib = mib(pc.1), short, card_textures = textures.card.0, card_textures_mib = mib(textures.card.1), pc_textures = textures.pc.0, pc_textures_mib = mib(textures.pc.1), over_line_textures = textures.over_line, registry_textures = registry.0, registry_textures_mib = mib(registry.1), buffer_copies = buffers[0].0, buffer_copies_mib = mib(buffers[0].1), windows = buffers[1].0, windows_mib = mib(buffers[1].1), card_sides_mib = mib(sides + window_sides), exact_copies = exact.0, exact_mib = mib(exact.1), exact_pool_mib = mib(pooled.2), blocks_mib = mib(blocks_bytes), blocks_free_mib = mib(blocks_free), card_levels_mib = mib(textures.card_levels.1), apart_textures_mib = mib(textures.apart.1), "where memory goes");
     crate::memory::ledger::tell(card);
 }
 

@@ -33,8 +33,8 @@ const WINDOWS_11_FIRST_BUILD: u32 = 22_000;
 /// The registry key holding the hardware-accelerated GPU scheduling switch.
 const GRAPHICS_DRIVERS_KEY: &str = r"SYSTEM\CurrentControlSet\Control\GraphicsDrivers";
 
-/// The memory Ravana plans for the game and itself together; less commit
-/// left than this is a warning.
+/// The PC memory Ravana plans for the game and itself together; less
+/// commit left than this and the card's charge is a warning.
 const RAM_BUDGET: u64 = 12 << 30;
 
 /// Installed memory below which a warning is given: what Windows reports
@@ -274,7 +274,13 @@ fn report(facts: &Facts) -> Report {
         extensions(&facts.missing),
         amd_only(&facts.absent),
     ];
-    system.extend(memory_rows(&facts.memory));
+    let card_budget = facts
+        .cards
+        .as_deref()
+        .ok()
+        .and_then(preferred)
+        .and_then(|(card, _)| card.local_budget);
+    system.extend(memory_rows(&facts.memory, card_budget));
     system.push(power_row(facts.power));
     system.push(sound_row(&facts.sound));
     report.block(system);
@@ -423,8 +429,12 @@ fn amd_only(absent: &[Extension]) -> Row {
 
 /// The memory and commit gauges: memory in use of what is installed, a
 /// warning or failure when too little is installed, and commit in use of
-/// its limit, a warning when little is left.
-fn memory_rows(memory: &Result<MemoryStatus, String>) -> Vec<Row> {
+/// its limit, a warning when less is left than the game needs: the PC
+/// memory Ravana plans for it and itself, and the card's charge, as much
+/// commit as the card memory Windows grants the game, `card_budget`, as
+/// Windows keeps a backing store of every allocation on the card in the
+/// commit, though it takes no RAM.
+fn memory_rows(memory: &Result<MemoryStatus, String>, card_budget: Option<u64>) -> Vec<Row> {
     let figures = match memory {
         Ok(figures) => figures,
         Err(why) => {
@@ -461,10 +471,20 @@ fn memory_rows(memory: &Result<MemoryStatus, String>) -> Vec<Row> {
         dot(),
         plain(format!("{} GiB left", gib(left))),
     ];
-    let commit_mark = if left >= RAM_BUDGET {
+    let card = card_budget.unwrap_or(0);
+    let commit_mark = if left >= RAM_BUDGET.saturating_add(card) {
         Mark::Done
     } else {
-        commit.push(plain(": the game may stop when it is used up"));
+        let need = if card > 0 {
+            format!(
+                ": the game may stop: it needs {} GiB, and {} more for its card's memory",
+                gib(RAM_BUDGET),
+                gib(card)
+            )
+        } else {
+            format!(": the game may stop: it needs {} GiB", gib(RAM_BUDGET))
+        };
+        commit.push(plain(need));
         Mark::Warning
     };
     vec![
@@ -1146,6 +1166,43 @@ pub(crate) mod tests {
             })
     }
 
+    /// The commit left must hold the PC memory planned for the game and its
+    /// card's charge together: 15 GiB left beside a card granting 7 GiB is
+    /// short, and says the card's part, where 20 GiB is not.
+    #[test]
+    fn commit_left_counts_the_cards_charge() {
+        let with_left = |left: f64| {
+            let memory = Ok(MemoryStatus {
+                total_physical: gib(31.6),
+                available_physical: gib(14.3),
+                commit_limit: gib(67.6),
+                commit_available: gib(left),
+            });
+            match memory_rows(&memory, Some(gib(7.0))).get(1) {
+                Some(Row::Status { mark, text, .. }) => (
+                    *mark,
+                    text.iter()
+                        .map(|(_, words)| words.as_str())
+                        .collect::<String>(),
+                ),
+                other => panic!("{other:?}"),
+            }
+        };
+        let (mark, text) = with_left(15.0);
+        assert_eq!(mark, Mark::Warning);
+        assert!(
+            text.ends_with(
+                ": the game may stop: it needs 12.0 GiB, and 7.0 more for its card's memory"
+            ),
+            "{text}"
+        );
+        assert_eq!(with_left(20.0).0, Mark::Done);
+        assert_eq!(
+            row(&fixture(), "commit").map(|(mark, _)| mark),
+            Some(Mark::Done)
+        );
+    }
+
     /// Tables this program carries read as done, a start copying them in;
     /// an NVIDIA driver older than the oldest Ravana is known to work with
     /// warns with the release to update to, and the README's PC's does not.
@@ -1189,7 +1246,7 @@ pub(crate) mod tests {
                 String::from("17.3 of 31.6 GiB in use · 14.3 GiB free")
             ))
         );
-        match memory_rows(&facts.memory).first() {
+        match memory_rows(&facts.memory, Some(gib(7.0))).first() {
             Some(Row::Status {
                 bar: Some((fraction, tone)),
                 ..
