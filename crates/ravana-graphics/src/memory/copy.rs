@@ -1228,6 +1228,7 @@ impl Copy {
         ranges: &[(u64, u64)],
         budget: &mut usize,
     ) -> Option<Unmerged> {
+        let _caller = ravana_watch::ask::asking_for("merge");
         let mut marked = false;
         let mut stopped = None;
         for &(low, high) in ranges {
@@ -2101,6 +2102,7 @@ impl Copy {
                 }
             }
             let asking = std::time::Instant::now();
+            let _caller = ravana_watch::ask::asking_for("refresh");
             let mut written = WRITTEN.take();
             let asked = ravana_watch::ask::query(
                 usize::try_from(from).unwrap_or(0),

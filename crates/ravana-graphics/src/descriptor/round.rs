@@ -166,6 +166,7 @@ impl Seen {
     /// the whole range when the write log cannot answer, from then on.
     fn stale(&mut self, (from, to): (u64, u64)) -> Vec<(u64, u64)> {
         if !self.unwatched {
+            let _caller = ravana_watch::ask::asking_for("round");
             let mut written = Vec::new();
             let asked = ravana_watch::ask::query(
                 usize::try_from(from).unwrap_or(0),

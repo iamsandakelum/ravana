@@ -291,6 +291,7 @@ fn limit(panel: &mut Panel, sources: &Sources<'_>) {
         pools: &figures.pools,
         ram: figures.ram,
         drawn,
+        relay: sources.relay,
     };
     let Some((limit, cut)) = judge(&inputs) else {
         panel.row("LIMIT", dash());
@@ -614,6 +615,8 @@ pub(super) struct Sources<'a> {
     pub second: Option<&'a Second>,
     /// The list threads' last second.
     pub lists: Option<Lists>,
+    /// The relay's milliseconds a frame landing flights, when told.
+    pub relay: Option<f64>,
 }
 
 /// The full panel of `sources`.
@@ -835,6 +838,7 @@ mod tests {
             }),
             second: None,
             lists: None,
+            relay: None,
         })
     }
 
@@ -968,6 +972,7 @@ mod tests {
                 output: None,
                 second: None,
                 lists: None,
+                relay: None,
             });
             joined(right_of(&panel, "SHADERS"))
         };
@@ -1020,6 +1025,7 @@ mod tests {
             output: None,
             second: Some(&second),
             lists: None,
+            relay: None,
         });
         assert_eq!(joined(right_of(&panel, "WAITS FOR GPU")), "6.5 MS");
         assert_eq!(joined(right_of(&panel, "DRAWS A FRAME")), "3,412");

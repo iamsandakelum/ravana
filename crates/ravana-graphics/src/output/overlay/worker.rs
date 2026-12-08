@@ -361,6 +361,7 @@ impl Worker {
                 output: Some(output),
                 second: self.extended.0.second.as_ref(),
                 lists: self.extended.0.lists,
+                relay: self.extended.0.told.relay.map(|relay| relay.landing),
             })
         });
         let (full, measured) = if showing & STATUS != 0 {

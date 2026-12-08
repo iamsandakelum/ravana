@@ -283,6 +283,41 @@ fn focus_loss_finishes_holds() {
     assert_eq!(run.last, Pad::default());
 }
 
+/// The window losing the keyboard and mouse lets go of everything the
+/// keys held in the very next step, the game reading nothing meanwhile:
+/// the accelerator and the handbrake pressed a moment before, which would
+/// otherwise wait for the game to read them; a long press started still
+/// finishes.
+#[test]
+fn focus_loss_lets_go_at_once() {
+    let held = |run: &mut Run| {
+        run.wait(100_000);
+        run.reading = false;
+        run.step(&[Event::Down(key("W")), Event::Down(key("Space"))]);
+        let pulled = run.step(&[]);
+        assert!(is(pulled.right_trigger, 1.0));
+        assert_ne!(pulled.buttons, 0);
+    };
+    let mut waiting = Run::new(DRIVING);
+    held(&mut waiting);
+    let late = waiting.step(&[Event::Up(key("W")), Event::Up(key("Space"))]);
+    assert!(is(late.right_trigger, 1.0));
+    let mut run = Run::new(DRIVING);
+    held(&mut run);
+    run.mapper.let_go();
+    let after = run.step(&[Event::Up(key("W")), Event::Up(key("Space"))]);
+    assert!(is(after.right_trigger, 0.0));
+    assert_eq!(after.buttons, 0);
+    let mut resting = Run::new(ON_FOOT);
+    resting.step(&[Event::Down(key("X"))]);
+    resting.wait(100_000);
+    resting.mapper.let_go();
+    let rest = resting.step(&[Event::Up(key("X"))]);
+    assert_eq!(rest.buttons & pad::LEFT_STICK, pad::LEFT_STICK);
+    resting.wait(1_000_000);
+    assert_eq!(resting.last, Pad::default());
+}
+
 /// Keys held into a menu do nothing there until pressed again.
 #[test]
 fn menus_need_fresh_keys() {

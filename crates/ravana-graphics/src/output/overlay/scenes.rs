@@ -3,8 +3,8 @@
 //! most of each frame, on the reference laptop, its card's memory over its
 //! budget, with every figure the lines tell filled in: the line's thread by
 //! kind, the questions asked ahead, the two queues, the sends ahead, the
-//! holds, the scratch slots, the clamps' buffers and the ray-tracing
-//! structures built on the host.
+//! holds, the scratch slots, the clamps' buffers, the work off the line
+//! and the ray-tracing structures built on the host.
 
 use ravana_sys::machine::Modules;
 use ravana_sys::memory::MemoryStatus;
@@ -16,7 +16,10 @@ use super::panel::Panel;
 use super::screen::Screen;
 use super::sheets::Output;
 use super::status::{self, History, Sources};
-use super::told::{Asked, Holds, Pacing, Queues, Rays, Scratch, Sends, Staged, Told};
+use super::told::{
+    Asked, Holds, Landings, Pacing, Passes, Queues, Rays, Relay, Scratch, Sends, Staged, Told,
+    Watch,
+};
 use crate::output::costs::{PARTS, Part};
 use crate::video::VideoMemory;
 
@@ -100,6 +103,23 @@ pub(super) const fn told() -> Told {
             waited: 4.0,
         }),
         clamps: Some(58.0),
+        watch: Some(Watch {
+            ms: 4.6,
+            top: Some("DESCRIPTOR ROUNDS"),
+        }),
+        passes: Some(Passes {
+            ms: 31.5,
+            slots: 45_757.0,
+        }),
+        landings: Some(Landings {
+            count: 20.4,
+            ms: 1.3,
+        }),
+        relay: Some(Relay {
+            landing: 2.4,
+            lag: 0.3,
+            crowded: 0.0,
+        }),
         rays: Some(Rays {
             learnt: 1.42,
             slow: 2,
@@ -214,6 +234,7 @@ pub(super) fn full(output: Output) -> Panel {
         output: Some(output),
         second: Some(&second),
         lists: Some(lists()),
+        relay: Some(2.4),
     })
 }
 

@@ -9,6 +9,14 @@
 //! draws them above itself with [`rows`], wrapped to the console under their
 //! message.
 //!
+//! The log file is written by a thread of its own (`writer`): a thread that
+//! logs hands its line over through a bounded queue and never waits on the
+//! file, so a disk that holds up a write holds up no thread of the game's;
+//! a line that finds the queue full is left out and counted. As the process
+//! ends, panics or reports a crash, [`flush`] gives the lines handed over a
+//! short while to reach the file. `RAVANA_LOG_QUEUE=0` writes each line into
+//! the file where it is logged, under the file's lock.
+//!
 //! Logs stay small. A place in the code that logs the same line over and
 //! over is held back after a burst of 64 lines to four a second, and the
 //! next line it logs says how many were left out (`RAVANA_LOG_ALL=1` keeps
@@ -22,7 +30,7 @@ use std::fmt;
 use std::fmt::Write as _;
 use std::fs::{File, OpenOptions};
 use std::path::Path;
-use std::sync::{LazyLock, Mutex, PoisonError};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use tracing::callsite::Identifier;
@@ -32,13 +40,26 @@ use tracing_subscriber::EnvFilter;
 use tracing_subscriber::Layer as _;
 use tracing_subscriber::filter::LevelFilter;
 use tracing_subscriber::fmt::format::{DefaultFields, Writer};
-use tracing_subscriber::fmt::{FmtContext, FormatEvent, FormatFields};
+use tracing_subscriber::fmt::{FmtContext, FormatEvent, FormatFields, MakeWriter};
 use tracing_subscriber::layer::{Context, SubscriberExt};
 use tracing_subscriber::registry::LookupSpan;
 use tracing_subscriber::util::SubscriberInitExt;
 
 use crate::panel::{self, COLOURED, PLAIN, Palette, Piece, Tone};
+use crate::switches::{Flag, Rule};
 use crate::{CoreError, CoreResult, relay};
+
+mod writer;
+
+pub use writer::flush;
+
+/// How long the lines handed to the log file's writer are given to reach
+/// the file as the process ends, panics or reports a crash.
+pub const LAST_LINES: Duration = Duration::from_millis(500);
+
+/// Whether the log file is written by a thread of its own:
+/// `RAVANA_LOG_QUEUE`, on unless 0.
+static QUEUED: Flag = Flag::new("RAVANA_LOG_QUEUE", Rule::OnUnlessZero);
 
 /// The variable the launcher sets for the game: 1 when the console it hands
 /// the game takes colour, so that the game's lines there are coloured.
@@ -93,7 +114,7 @@ pub struct LogOptions<'a> {
 }
 
 /// The layer writing every line to the log file.
-type FileLayer<S> = tracing_subscriber::fmt::Layer<S, DefaultFields, Layout, Mutex<Capped>>;
+type FileLayer<S> = tracing_subscriber::fmt::Layer<S, DefaultFields, Layout, FileWriter>;
 
 /// Lines one place in the code may log at once before it is held back.
 const BURST: f64 = 64.0;
@@ -226,6 +247,92 @@ impl std::io::Write for Capped {
     fn flush(&mut self) -> std::io::Result<()> {
         self.file.flush()
     }
+}
+
+/// Where the log file's lines go.
+#[derive(Debug)]
+enum FileWriter {
+    /// Through a bounded queue to a thread of their own.
+    Queued(writer::Queue),
+    /// Into the file where they are logged, under its lock.
+    Direct(Mutex<Capped>),
+}
+
+impl FileWriter {
+    /// Through a bounded queue to a thread of their own that writes them to
+    /// `file`, its own lines timed from `start`; into `file` where they are
+    /// logged with `RAVANA_LOG_QUEUE=0` or when no thread can start.
+    fn new(file: Capped, start: Instant) -> Self {
+        if !QUEUED.on() {
+            return Self::Direct(Mutex::new(file));
+        }
+        match writer::Queue::start(file, writer::QUEUE, start) {
+            Ok(queue) => Self::Queued(queue),
+            Err(file) => Self::Direct(Mutex::new(file)),
+        }
+    }
+
+    /// The counts and thread of its writer, when it has one.
+    fn shared(&self) -> Option<Arc<writer::Shared>> {
+        match self {
+            Self::Queued(queue) => Some(queue.shared()),
+            Self::Direct(_) => None,
+        }
+    }
+}
+
+impl<'a> MakeWriter<'a> for FileWriter {
+    type Writer = FileLine<'a>;
+
+    /// The way of one line: handed over, or written under the file's lock.
+    fn make_writer(&'a self) -> FileLine<'a> {
+        match self {
+            Self::Queued(queue) => FileLine::Queued(queue),
+            Self::Direct(file) => {
+                FileLine::Direct(file.lock().unwrap_or_else(PoisonError::into_inner))
+            }
+        }
+    }
+}
+
+/// One line on its way to the log file.
+#[derive(Debug)]
+enum FileLine<'a> {
+    /// Handed to the writer's thread.
+    Queued(&'a writer::Queue),
+    /// Written into the file, its lock held.
+    Direct(MutexGuard<'a, Capped>),
+}
+
+impl std::io::Write for FileLine<'_> {
+    /// Hands `bytes` over without waiting, or writes them into the file.
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        match self {
+            Self::Queued(queue) => {
+                queue.hand(bytes.to_vec());
+                Ok(bytes.len())
+            }
+            Self::Direct(file) => file.write(bytes),
+        }
+    }
+
+    /// Flushes the file when the line is written into it.
+    fn flush(&mut self) -> std::io::Result<()> {
+        match self {
+            Self::Queued(_) => Ok(()),
+            Self::Direct(file) => file.flush(),
+        }
+    }
+}
+
+/// Has a panic, after its own report, give the log file's writer a short
+/// while to write the lines handed over, as the process may end at once.
+fn flush_on_panic() {
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        previous(info);
+        flush(LAST_LINES);
+    }));
 }
 
 /// Keeps the logs folder `dir` small before a run: its ten newest game
@@ -652,8 +759,9 @@ fn filter(default: &str) -> EnvFilter {
     EnvFilter::try_from_env("RAVANA_LOG").unwrap_or_else(|_| EnvFilter::new(default))
 }
 
-/// Installs the global tracing subscriber. A second call keeps the first
-/// subscriber and succeeds.
+/// Installs the global tracing subscriber, the log file written by a thread
+/// of its own unless `RAVANA_LOG_QUEUE=0`, and a panic's hook giving it its
+/// last lines. A second call keeps the first subscriber and succeeds.
 ///
 /// # Errors
 ///
@@ -672,11 +780,12 @@ pub fn init(options: &LogOptions<'_>) -> CoreResult<()> {
                     source,
                 })?;
             let written = file.metadata().map_or(0, |meta| meta.len());
-            Some(Capped::new(file, written))
+            Some(FileWriter::new(Capped::new(file, written), start))
         }
         None => None,
     };
-    let _already_installed = match &options.lines {
+    let shared = file.as_ref().and_then(FileWriter::shared);
+    let installed = match &options.lines {
         Lines::Console => {
             let console_layer = tracing_subscriber::fmt::layer()
                 .event_format(Layout {
@@ -701,13 +810,18 @@ pub fn init(options: &LogOptions<'_>) -> CoreResult<()> {
             .with(Throttle)
             .with(file_layer(file, start))
             .try_init(),
-    };
+    }
+    .is_ok();
+    if installed && let Some(shared) = shared {
+        writer::keep(shared);
+        flush_on_panic();
+    }
     Ok(())
 }
 
 /// The layer writing every line to `file`, when there is one, timed from
 /// `start`.
-fn file_layer<S>(file: Option<Capped>, start: Instant) -> Option<FileLayer<S>>
+fn file_layer<S>(file: Option<FileWriter>, start: Instant) -> Option<FileLayer<S>>
 where
     S: Subscriber + for<'span> LookupSpan<'span>,
 {
@@ -717,7 +831,7 @@ where
                 colour: false,
                 start,
             })
-            .with_writer(Mutex::new(file))
+            .with_writer(file)
     })
 }
 
@@ -728,8 +842,9 @@ mod tests {
     use tracing::Level;
 
     use super::{
-        BURST, Capped, FILE_MOST, KEEPING, LEFT_OUT, LEVEL, Logged, PER_SECOND, admit, again,
-        component, keeping_all, level_tone, level_word, line, prune, raw_rows, rows,
+        BURST, Capped, FILE_MOST, FileWriter, KEEPING, LEFT_OUT, LEVEL, Logged, PER_SECOND, admit,
+        again, component, file_layer, keeping_all, level_tone, level_word, line, prune, raw_rows,
+        rows, writer,
     };
     use crate::panel::{COLOURED, NARROWEST, PLAIN, Tone, WIDEST, visible_width};
 
@@ -963,6 +1078,46 @@ mod tests {
             "{text}"
         );
         assert!(!text.contains("more"));
+    }
+
+    /// Lines logged through the file's layer reach the file one line each,
+    /// in the order logged, both through the writer's queue and written
+    /// where they are logged.
+    #[test]
+    fn lines_reach_the_file_queued_or_not() {
+        use tracing_subscriber::layer::SubscriberExt as _;
+        for queued in [true, false] {
+            let path = std::env::temp_dir().join(format!(
+                "ravana-file-layer-{}-{queued}.log",
+                std::process::id()
+            ));
+            let capped = Capped::new(std::fs::File::create(&path).unwrap(), 0);
+            let start = std::time::Instant::now();
+            let file = if queued {
+                FileWriter::Queued(writer::Queue::start(capped, 64, start).unwrap())
+            } else {
+                FileWriter::Direct(std::sync::Mutex::new(capped))
+            };
+            let shared = file.shared();
+            assert_eq!(shared.is_some(), queued);
+            let subscriber = tracing_subscriber::registry().with(file_layer(Some(file), start));
+            tracing::subscriber::with_default(subscriber, || {
+                for index in 0..3 {
+                    tracing::info!(target: "bind", index, "a line");
+                }
+            });
+            if let Some(shared) = shared {
+                assert!(shared.caught_up(Duration::from_secs(10)));
+            }
+            let text = std::fs::read_to_string(&path).unwrap();
+            let _ = std::fs::remove_file(&path);
+            let lines: Vec<&str> = text.lines().collect();
+            assert_eq!(lines.len(), 3, "{text}");
+            for (index, line) in lines.iter().enumerate() {
+                assert!(line.contains("INFO") && line.contains("bind"), "{line}");
+                assert!(line.ends_with(&format!("index={index}")), "{line}");
+            }
+        }
     }
 
     /// Pruning keeps the newest game logs and leaves other files under the

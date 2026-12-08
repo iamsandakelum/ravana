@@ -3752,8 +3752,9 @@ fn signals_behind_flights_wait_for_them() {
 
 /// On the card, spec 03 3.7 with flights on for this thread and the most
 /// lists in the air set to 2: a submission of three lists, past the most,
-/// is in the line no more once it is sent, as sending waited for its
-/// landing; one of a single list, under it, lands with a drain.
+/// leaves the line uncrowded once it is sent, as sending waited until the
+/// card had run it and the relay took it to land, and it lands with a
+/// drain; one of a single list, under it, lands with a drain too.
 #[test]
 fn flights_past_the_most_lists_wait_for_landings() {
     use crate::list::flights;
@@ -3787,6 +3788,8 @@ fn flights_past_the_most_lists_wait_for_landings() {
     };
     flights::drain();
     run(3);
+    let crowded_past = flights::crowded();
+    flights::drain();
     let landed_past = flights::idle();
     run(1);
     flights::drain();
@@ -3794,10 +3797,10 @@ fn flights_past_the_most_lists_wait_for_landings() {
     flights::force_most(0);
     flights::force(false);
     assert!(
-        landed_past,
-        "a submission past the most lists was left in the air"
+        !crowded_past,
+        "a submission past the most lists left the line crowded once sent"
     );
-    assert!(landed_under);
+    assert!(landed_past && landed_under);
 }
 
 /// On the card, spec 01 case 19 with values of our own: a range stays

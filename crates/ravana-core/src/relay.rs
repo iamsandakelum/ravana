@@ -475,9 +475,12 @@ fn tick(start: Instant, card: Option<(u64, u64)>) -> Tick {
     }
 }
 
-/// Waits up to `timeout` for the relay's thread to write the events handed
-/// to it so far, before the process ends at once.
+/// Waits up to `timeout` for the log file's writer to write the lines
+/// handed to it so far (`logging::flush`), then up to `timeout` for the
+/// relay's thread to write the events handed to it, before the process ends
+/// at once.
 pub fn flush(timeout: Duration) {
+    crate::logging::flush(timeout);
     let Some(thread) = THREAD.get() else {
         return;
     };

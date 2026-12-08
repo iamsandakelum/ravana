@@ -1528,6 +1528,7 @@ fn cut_runs(
 /// may postdate it, noted in it for its next upload, and the pages found
 /// written with their stamps; none where the log cannot say.
 fn ask_log(object: &Object) -> Option<(u64, Vec<(u64, u64)>)> {
+    let _caller = ravana_watch::ask::asking_for("uploaded");
     let mut found = Vec::new();
     let end = object.start.saturating_add(object.length);
     let answer = ravana_watch::ask::query_now(object.start, end, &mut found);
