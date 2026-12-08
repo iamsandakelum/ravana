@@ -1,9 +1,10 @@
 //! A present's picture recorded into the back buffer (spec 04 3.11.3
 //! steps 12 to 14): one plane copied whole when it is the screen's size,
 //! else drawn scaled or copied at its own size into its place on a black
-//! screen; two planes drawn together. The planes are left in the states
-//! they came in; the back buffer goes from the present state to copy
-//! destination, and [`finish`] takes it back.
+//! screen; two planes drawn together, the interface at its own shape
+//! where it has another than the picture's. The planes are left in the
+//! states they came in; the back buffer goes from the present state to
+//! copy destination, and [`finish`] takes it back.
 
 use std::mem::ManuallyDrop;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -19,6 +20,7 @@ use windows::Win32::Graphics::Direct3D12::{
 };
 
 use super::composer::{Composer, Read};
+use super::fit::within;
 use super::plan::{Path, Plan};
 
 /// Opaque black, the screen around a picture.
@@ -26,6 +28,9 @@ pub const OPAQUE_BLACK: [f32; 4] = [0.0, 0.0, 0.0, 1.0];
 
 /// Whether two planes drawn together were said.
 static COMPOSED_SAID: AtomicBool = AtomicBool::new(false);
+
+/// Whether an interface plane drawn at its own shape was said.
+static OWN_SHAPE_SAID: AtomicBool = AtomicBool::new(false);
 
 /// A texture a present shows: its PC resource, the state it is in and is
 /// left in, and its width and height.
@@ -231,10 +236,12 @@ pub fn record_scaled(
 
 /// Records into `list` the base and the interface plane over it drawn
 /// together by `composer` at the plan's place (spec 04 3.11.3 step 12)
-/// for present slot `slot`, each read in its format: both readable by
-/// pixel shaders, the back buffer drawn into, cleared to black first
-/// unless the picture fills it, then both planes back in their states and
-/// the back buffer left a copy destination. The first time is said.
+/// for present slot `slot`, each read in its format, the interface at its
+/// own shape centred in that place where it has another than the base's:
+/// both readable by pixel shaders, the back buffer drawn into, cleared to
+/// black first unless the picture fills it, then both planes back in their
+/// states and the back buffer left a copy destination. The first time,
+/// and the first time the interface has a place of its own, are said.
 pub fn record_composed(
     list: &ID3D12GraphicsCommandList,
     plan: &Plan,
@@ -273,15 +280,31 @@ pub fn record_composed(
     if !fills {
         unsafe { list.ClearRenderTargetView(target.view, &OPAQUE_BLACK, None) };
     }
+    let own = within(interface.size, place);
+    if own != place && !OWN_SHAPE_SAID.swap(true, Ordering::Relaxed) {
+        tracing::info!(
+            target: "host",
+            scene = ?base.size,
+            interface = ?interface.size,
+            left = own.left,
+            top = own.top,
+            width = own.width,
+            height = own.height,
+            "the interface plane has another shape than the scene's: it is drawn at its own, centred over the scene"
+        );
+    }
     let planes = (
         Read {
             texture: &base.resource,
             format: base_format,
         },
-        Some(Read {
-            texture: &interface.resource,
-            format: interface_format,
-        }),
+        Some((
+            Read {
+                texture: &interface.resource,
+                format: interface_format,
+            },
+            own,
+        )),
     );
     match composer.record(list, slot, planes, target.view, place) {
         Ok(()) if !COMPOSED_SAID.swap(true, Ordering::Relaxed) => {
