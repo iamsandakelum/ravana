@@ -1,7 +1,8 @@
 //! The heap buffer pass as a job, `RAVANA_BUFFER_PASS_JOB=1`. Begun at the
 //! frame's first bind of a view heap's table of strides, the pass looks at
 //! the heap's buffer slots on a wide helper, the heap held meanwhile, while
-//! the binding list goes on with its calls. The ranges it finds are asked
+//! the binding list goes on with its calls; the looks of 1,024 slots or
+//! more are spread over the helpers free to help. The ranges it finds are asked
 //! of that list as its submission is prepared, before anything there reads
 //! its steps, at the place among them where the pass began, so its
 //! refreshes stand among the list's title copies as the pass in the call
@@ -142,7 +143,7 @@ pub(super) fn begin(heap: &DescriptorHeap, turn: Turn, switches: PassSwitches) -
                 return super::known_spans(state, switches.keeps());
             }
             *newest = Some(turn.number);
-            super::find_spans(host, (state, heap), turn, switches)
+            super::find_spans(host, (state, heap), turn, switches, Some((host, held.0)))
         });
         drop(held);
         count(WORKED, nanos_since(began));

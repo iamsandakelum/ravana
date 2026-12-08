@@ -1141,7 +1141,7 @@ pub fn buffer_pass(host: &Host, list: &mut HostList, heap: &DescriptorHeap) -> b
         list.pass_coming(coming);
         return true;
     }
-    let asked = find_spans(host, (state, heap), turn, switches);
+    let asked = find_spans(host, (state, heap), turn, switches, None);
     for (copy, from, to) in &asked.spans {
         if to > from {
             list.refresh(copy, *from, to - from);
@@ -1250,16 +1250,104 @@ pub struct Asked {
     pub objects: Vec<Arc<crate::memory::uploaded::Object>>,
 }
 
+/// The looks of a pass this many slots or more are spread over the helpers
+/// free to help, for a pass running as a job.
+const SPREAD_LOOKS: usize = 1024;
+
+/// The slots a range of looks spread over the helpers holds.
+const LOOKS_A_RANGE: usize = 256;
+
+/// What the buffer pass finds of slot `slot` of `heap` on `host`, its
+/// record words `record` read before, kept ranges found again for `again`:
+/// its view, decoded from the record words when ranges are kept (`keeps`)
+/// or read from the slot otherwise, the title memory it reads, the copy
+/// and bytes its slot shows, and what finding it rested on, the memory
+/// table's `answers` read before, when its range may be kept.
+fn seen_of(
+    host: &Host,
+    heap: &DescriptorHeap,
+    (slot, record, again): (u32, u64, Again),
+    (keeps, answers): (bool, u64),
+) -> Seen {
+    let view = match (keeps, record) {
+        (false, _) => heap
+            .handle(slot)
+            .and_then(|handle| unsafe { view_at(handle) }),
+        (true, 0) => None,
+        (true, _) => keep::view_of(record),
+    };
+    let memory = view.as_ref().and_then(buffer_memory);
+    let rests = memory.and_then(|memory| keep::rests_of(memory, answers));
+    let shown = view.as_ref().and_then(|view| shown_range(host, view));
+    let settled = shown.as_ref().is_some_and(|(_, settled)| *settled);
+    let looked = rests
+        .zip(memory)
+        .filter(|_| keeps && record != 0 && settled)
+        .map(|(rests, memory)| keep::Looked {
+            record,
+            rests,
+            memory,
+        });
+    Seen {
+        slot,
+        record,
+        looked,
+        again,
+        memory,
+        range: shown.map(|(range, _)| range),
+    }
+}
+
+/// The slots of `todo` found as [`seen_of`] finds them, over the heap
+/// object at `object`, which a pass running as a job holds, on its thread
+/// and the helpers free to help it, 256 slots a range, in `todo`'s order.
+fn seen_spread(
+    host: &'static Host,
+    object: usize,
+    todo: Vec<(u32, u64, Again)>,
+    looks: (bool, u64),
+) -> Vec<Seen> {
+    let count = todo.len();
+    let todo = Arc::new(todo);
+    let found: Arc<Vec<Mutex<Vec<Seen>>>> = Arc::new(
+        (0..count.div_ceil(LOOKS_A_RANGE))
+            .map(|_| Mutex::new(Vec::new()))
+            .collect(),
+    );
+    let (looking, filling) = (Arc::clone(&todo), Arc::clone(&found));
+    crate::memory::wide::spread(count, LOOKS_A_RANGE, move |range| {
+        let heap = unsafe { crate::descriptor::heap::held(object) };
+        let at = range.start / LOOKS_A_RANGE;
+        let seen: Vec<Seen> = looking
+            .get(range)
+            .unwrap_or_default()
+            .iter()
+            .map(|&item| seen_of(host, heap, item, looks))
+            .collect();
+        if let Some(cell) = filling.get(at) {
+            *cell.lock().unwrap_or_else(PoisonError::into_inner) = seen;
+        }
+    });
+    found
+        .iter()
+        .flat_map(|cell| std::mem::take(&mut *cell.lock().unwrap_or_else(PoisonError::into_inner)))
+        .collect()
+}
+
 /// The looks of a buffer pass over `heap` on `host`, which keeps `state`,
 /// in its `turn` with the `switches` read as it began: the slots made
 /// since the last pass and those of its turn found, or kept, their ranges
 /// joined by copy; the objects behind the joined copies kept for the lists
-/// noting open ones. What it found, to be asked of a list.
+/// noting open ones. The looks of 1,024 slots or more are spread over the
+/// helpers free to help when the pass runs as a job, `spread` then giving
+/// the host and the heap object the job holds. What it found, to be asked
+/// of a list.
 fn find_spans(
     host: &Host,
     (state, heap): (&HeapState, &DescriptorHeap),
     turn: Turn,
     switches: PassSwitches,
+    spread: Option<(&'static Host, usize)>,
 ) -> Asked {
     let mut look = state.changed_buffers.take_marked();
     look.extend(
@@ -1272,38 +1360,15 @@ fn find_spans(
     let keeps = switches.keeps();
     let answers = crate::memory::table::answers();
     let todo = to_find(state, heap, look, switches);
-    let found: Vec<Seen> = todo
-        .into_iter()
-        .map(|(slot, record, again)| {
-            let view = match (keeps, record) {
-                (false, _) => heap
-                    .handle(slot)
-                    .and_then(|handle| unsafe { view_at(handle) }),
-                (true, 0) => None,
-                (true, _) => keep::view_of(record),
-            };
-            let memory = view.as_ref().and_then(buffer_memory);
-            let rests = memory.and_then(|memory| keep::rests_of(memory, answers));
-            let shown = view.as_ref().and_then(|view| shown_range(host, view));
-            let settled = shown.as_ref().is_some_and(|(_, settled)| *settled);
-            let looked = rests
-                .zip(memory)
-                .filter(|_| keeps && record != 0 && settled)
-                .map(|(rests, memory)| keep::Looked {
-                    record,
-                    rests,
-                    memory,
-                });
-            Seen {
-                slot,
-                record,
-                looked,
-                again,
-                memory,
-                range: shown.map(|(range, _)| range),
-            }
-        })
-        .collect();
+    let found: Vec<Seen> = match spread {
+        Some((host, object)) if todo.len() >= SPREAD_LOOKS => {
+            seen_spread(host, object, todo, (keeps, answers))
+        }
+        _ => todo
+            .into_iter()
+            .map(|item| seen_of(host, heap, item, (keeps, answers)))
+            .collect(),
+    };
     let mut buffers = state.buffers.lock().unwrap_or_else(PoisonError::into_inner);
     for seen in found {
         let range = seen

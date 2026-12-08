@@ -212,6 +212,52 @@ fn buffer_pass_jobs_hold_their_heap() {
     drop(title);
 }
 
+/// With the pass run as a job over enough slots that its looks spread over
+/// the helpers free to help: the ranges its list's submission takes are
+/// those the pass in the call asks in the next frame, each buffer's once.
+#[test]
+fn buffer_pass_jobs_spread_their_looks_and_ask_alike() {
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let views = view_heap(2048);
+    let Some(host) = crate::host::host() else {
+        assert_eq!(unsafe { release::<DescriptorHeap>(views) }, 0);
+        return;
+    };
+    let heap = unsafe { Object::<DescriptorHeap>::state(views) };
+    let title = vec![0_u8; 16 * 4096];
+    let start = title.as_ptr().expose_provenance() as u64;
+    let buffers: Vec<*mut c_void> = (0..16_u64)
+        .map(|n| buffer_at(start + n * 4096, 4096))
+        .collect();
+    for slot in 0..2048_u32 {
+        show(heap, slot, buffers[usize::try_from(slot % 16).unwrap()]);
+    }
+    let every: Vec<(u64, u64)> = (0..16_u64)
+        .map(|n| (start + n * 4096, start + (n + 1) * 4096))
+        .collect();
+    crate::frame_begun();
+    JOB_TESTED.set(true);
+    let mut list = HostList::fresh(host).unwrap();
+    assert!(buffer_pass(host, &mut list, heap));
+    list.take_pass_finds();
+    JOB_TESTED.set(false);
+    assert_eq!(refreshed(&list), every);
+    drop(list);
+    crate::frame_begun();
+    let mut inline = HostList::fresh(host).unwrap();
+    assert!(buffer_pass(host, &mut inline, heap));
+    assert_eq!(refreshed(&inline), every);
+    drop(inline);
+    forget_heap(heap);
+    for buffer in buffers {
+        assert_eq!(unsafe { release::<Resource>(buffer) }, 0);
+    }
+    assert_eq!(unsafe { release::<DescriptorHeap>(views) }, 0);
+    drop(title);
+}
+
 /// Writes a view of the whole of `buffer` into slot `slot` of `heap` and
 /// tells it made, as the title would.
 fn show(heap: &DescriptorHeap, slot: u32, buffer: *mut c_void) {
