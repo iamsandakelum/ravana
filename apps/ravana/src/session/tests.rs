@@ -1723,3 +1723,35 @@ fn plain_ending_matches_the_panel() {
         )
     );
 }
+
+/// T8 F6: the warm before play leaves one line in the game's log after
+/// what the run starts with, its fields as the warm gave them, or why it
+/// could not go on.
+#[test]
+fn writes_the_warm_in_one_line() {
+    let folder = tempfile::tempdir().unwrap();
+    let log = folder.path().join("game.log");
+    let ready = crate::warm::Ahead::Ready {
+        ready: 4,
+        total: 5,
+        fields: vec![
+            ("ready", String::from("4")),
+            ("books", String::from("compute 4/5")),
+        ],
+    };
+    super::write_warm(&log, &ready).unwrap();
+    super::write_warm(&log, &crate::warm::Ahead::Failed(String::from("no card"))).unwrap();
+    let text = std::fs::read_to_string(&log).unwrap();
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), 2);
+    assert!(
+        lines[0].contains("the warm before play is done  ready=4  books=compute 4/5"),
+        "{}",
+        lines[0]
+    );
+    assert!(
+        lines[1].contains("the warm before play could not go on  reason=no card"),
+        "{}",
+        lines[1]
+    );
+}

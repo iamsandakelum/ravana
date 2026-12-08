@@ -328,9 +328,52 @@ struct Outcome {
     /// The one count of every book's pipelines, those ready and those
     /// taken in, when the books were counted together.
     counted: Option<(u64, u64)>,
+    /// How long the warm took from its start.
+    took: Duration,
+    /// How long translating the game's shaders took, beside the builds;
+    /// nothing when they were kept before.
+    translating: Duration,
+    /// How long writing, naming and building the books took.
+    building: Duration,
 }
 
 impl Outcome {
+    /// It, for a warm begun at `began` and ending now.
+    fn taking(self, began: Instant) -> Self {
+        Self {
+            took: began.elapsed(),
+            ..self
+        }
+    }
+
+    /// What it did as a line's fields for the logs, T8 F6: the records
+    /// ready of those it took in, those built, found by their names,
+    /// refused and set aside now and before, and those left, each book the
+    /// game's files give, and how long it took, translating and building.
+    fn fields(&self) -> Vec<(&'static str, String)> {
+        let (ready, total) = self.counted.unwrap_or((self.ready(), self.total));
+        let books: Vec<String> = self
+            .shipped
+            .iter()
+            .map(|book| format!("{} {}/{}", book.label, book.ready, book.total))
+            .collect();
+        let seconds = |time: Duration| format!("{:.1}", time.as_secs_f64());
+        vec![
+            ("ready", ready.to_string()),
+            ("total", total.to_string()),
+            ("built", self.built.to_string()),
+            ("identical", self.identical.to_string()),
+            ("refused", self.refused.to_string()),
+            ("set_aside", self.set_aside.to_string()),
+            ("set_aside_before", self.earlier.to_string()),
+            ("left", self.left().to_string()),
+            ("books", books.join(", ")),
+            ("took_s", seconds(self.took)),
+            ("translating_s", seconds(self.translating)),
+            ("building_s", seconds(self.building)),
+        ]
+    }
+
     /// The records ready for this game, driver and card.
     const fn ready(&self) -> u64 {
         self.before + self.built + self.identical + self.refused
@@ -627,6 +670,8 @@ pub(crate) enum Ahead {
         ready: u64,
         /// Those it took in.
         total: u64,
+        /// What it did, as the fields of its line in the logs.
+        fields: Vec<(&'static str, String)>,
     },
     /// The warm could not go on, for this reason.
     Failed(String),
@@ -635,15 +680,26 @@ pub(crate) enum Ahead {
 impl Ahead {
     /// What a warm that came to `warmed` did: the one count of every book
     /// when they were counted together, else the book of created
-    /// pipelines'.
-    const fn of(warmed: &Warmed) -> Self {
+    /// pipelines', with its line's fields.
+    fn of(warmed: &Warmed) -> Self {
         let outcome = warmed.outcome();
-        match outcome.counted {
-            Some((ready, total)) => Self::Ready { ready, total },
-            None => Self::Ready {
-                ready: outcome.ready(),
-                total: outcome.total,
-            },
+        let (ready, total) = outcome.counted.unwrap_or((outcome.ready(), outcome.total));
+        Self::Ready {
+            ready,
+            total,
+            fields: outcome.fields(),
+        }
+    }
+
+    /// Its line in the game's log, T8 F6: what it says and its fields, the
+    /// reason when the warm could not go on.
+    pub(crate) fn line(&self) -> (&'static str, Vec<(&'static str, String)>) {
+        match self {
+            Self::Ready { fields, .. } => ("the warm before play is done", fields.clone()),
+            Self::Failed(reason) => (
+                "the warm before play could not go on",
+                vec![("reason", reason.clone())],
+            ),
         }
     }
 }
@@ -875,8 +931,7 @@ impl Shared<'_> {
             set_aside: self.set_aside.load(Ordering::Relaxed),
             earlier,
             memory,
-            shipped: Vec::new(),
-            counted: None,
+            ..Outcome::default()
         }
     }
 
@@ -958,6 +1013,7 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 /// or the image cannot build pipelines; one a panel on a console showed as
 /// [`Shown`].
 fn warm(config: &Config, game: &Prepared, options: Options, shows: Shows<'_>) -> Result<Warmed> {
+    let began = Instant::now();
     let archive = game.game_dir.join(ARCHIVE);
     let card = Card::preferred();
     let face = Face::of(config, game, &card);
@@ -987,7 +1043,7 @@ fn warm(config: &Config, game: &Prepared, options: Options, shows: Shows<'_>) ->
         && crate::shaders::all_kept(&config.cache_dir(), gpu.as_ref())
     {
         mark_rt_cores(structures, &folder, &fingerprint);
-        let outcome = found(total, (&done, &bad), &shipped);
+        let outcome = found(total, (&done, &bad), &shipped).taking(began);
         return Ok(Warmed::Nothing(outcome, face));
     }
     let places = Places::of(shipped.len(), kept);
@@ -1037,6 +1093,7 @@ fn warm(config: &Config, game: &Prepared, options: Options, shows: Shows<'_>) ->
     };
     match work.build(&progress, &lines) {
         Ok(outcome) => {
+            let outcome = outcome.taking(began);
             let lines = progress.end(outcome.ending());
             Ok(Warmed::Done(outcome, lines))
         }
@@ -1114,7 +1171,8 @@ impl Work<'_> {
     /// naming and building translating what their records need first
     /// themselves, and ends before the warm does, so play finds every shader
     /// translated as before. A warm that records the book by starting the
-    /// game translates everything first, for the game to find.
+    /// game translates everything first, for the game to find. What it did
+    /// holds how long the translation and the books took.
     ///
     /// # Errors
     ///
@@ -1123,19 +1181,36 @@ impl Work<'_> {
     fn build(&self, progress: &Progress, lines: &[Arc<Line>; 2]) -> Result<Outcome> {
         let cache = self.config.cache_dir();
         let shaders = progress.stage(0);
+        let timed = |work: &dyn Fn() -> Result<()>| {
+            let started = Instant::now();
+            work().map(|()| started.elapsed())
+        };
         if self.records_book() {
-            crate::shaders::keep_all(&self.archive, &cache, &shaders, false)?;
-            return self.build_books(progress, lines);
+            let translating =
+                timed(&|| crate::shaders::keep_all(&self.archive, &cache, &shaders, false))?;
+            let started = Instant::now();
+            let outcome = self.build_books(progress, lines)?;
+            return Ok(Outcome {
+                translating,
+                building: started.elapsed(),
+                ..outcome
+            });
         }
         let archive = &self.archive;
         std::thread::scope(|scope| {
-            let translating =
-                scope.spawn(|| crate::shaders::keep_all(archive, &cache, &shaders, true));
+            let translating = scope
+                .spawn(|| timed(&|| crate::shaders::keep_all(archive, &cache, &shaders, true)));
+            let started = Instant::now();
             let built = self.build_books(progress, lines);
-            let translated = translating
+            let building = started.elapsed();
+            let translating = translating
                 .join()
-                .unwrap_or_else(|_| Err(anyhow::anyhow!("translating the shaders stopped")));
-            translated.and(built)
+                .unwrap_or_else(|_| Err(anyhow::anyhow!("translating the shaders stopped")))?;
+            Ok(Outcome {
+                translating,
+                building,
+                ..built?
+            })
         })
     }
 
@@ -2719,12 +2794,12 @@ pub(crate) mod tests {
     use ravana_core::sheet::{Row, Sheet};
 
     use super::{
-        BOOK_EARLY, BOOK_FOLDER, BOOK_PIPELINES, BOOK_SAMPLERS, BOOK_SHADERS, FIRST_PIPELINES,
-        FIRST_SAMPLERS, Face, Order, Outcome, Places, SLOW_FILE, Slot, Tally, book_bytes,
-        book_entries, book_keys, book_records, book_share, book_source, first_samplers, keys_of,
-        mark_rt_cores, nothing_sheet, play_tiers, records_taken, rt_cores_warmed, samplers_source,
-        shipped, slow_of, stages, structures_kept, tally_rows, time_left, warm_environment,
-        with_rays, with_structures,
+        Ahead, BOOK_EARLY, BOOK_FOLDER, BOOK_PIPELINES, BOOK_SAMPLERS, BOOK_SHADERS,
+        FIRST_PIPELINES, FIRST_SAMPLERS, Face, Order, Outcome, Places, SLOW_FILE, Slot, Tally,
+        book_bytes, book_entries, book_keys, book_records, book_share, book_source, first_samplers,
+        keys_of, mark_rt_cores, nothing_sheet, play_tiers, records_taken, rt_cores_warmed,
+        samplers_source, shipped, slow_of, stages, structures_kept, tally_rows, time_left,
+        warm_environment, with_rays, with_structures,
     };
     use crate::guard::WIDEST;
 
@@ -2741,6 +2816,54 @@ pub(crate) mod tests {
             .spawn()?;
         let _ = group.add(&child);
         Ok(child)
+    }
+
+    /// T8 F6: a warm's line in the logs tells the records ready of those it
+    /// took in, from the one count when its books were counted together,
+    /// what became of them and those left, each book the game's files give,
+    /// and how long it took, translating and building; one that could not
+    /// go on tells why.
+    #[test]
+    fn tells_a_warm_in_one_line() {
+        let outcome = Outcome {
+            total: 10,
+            before: 2,
+            built: 3,
+            identical: 1,
+            refused: 1,
+            set_aside: 1,
+            shipped: vec![shipped::Built {
+                label: "compute",
+                ready: 4,
+                total: 5,
+                set_aside: 0,
+            }],
+            counted: Some((12, 20)),
+            took: Duration::from_millis(66_600),
+            translating: Duration::from_millis(1_300),
+            building: Duration::from_secs(60),
+            ..Outcome::default()
+        };
+        let fields: HashMap<&str, String> = outcome.fields().into_iter().collect();
+        for (name, value) in [
+            ("ready", "12"),
+            ("total", "20"),
+            ("built", "3"),
+            ("identical", "1"),
+            ("refused", "1"),
+            ("set_aside", "1"),
+            ("set_aside_before", "0"),
+            ("left", "2"),
+            ("books", "compute 4/5"),
+            ("took_s", "66.6"),
+            ("translating_s", "1.3"),
+            ("building_s", "60.0"),
+        ] {
+            assert_eq!(fields[name], value, "{name}");
+        }
+        let (said, failed) = Ahead::Failed(String::from("no card")).line();
+        assert_eq!(said, "the warm before play could not go on");
+        assert_eq!(failed, [("reason", String::from("no card"))]);
     }
 
     /// The game a warm builds for keeps host structures with ray tracing on
