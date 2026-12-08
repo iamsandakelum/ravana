@@ -13,14 +13,15 @@
 //! runs and the waits for each other; what goes up to the card and comes
 //! back, with the sends ahead of the lists and the game's reading from
 //! disk; what held a frame, the workers a hold added and the slots kept on
-//! their old pictures; the draws, those left out and the scratch slots
-//! refused; and, while the title's ray-tracing structures are built on the
-//! host, their work in the air and what the card's clock taught. Each group
-//! ranked by how readily it goes when the panel must be shorter: the ray
-//! tracing first, then the traffic, the draws, the two queues, what held a
-//! frame, the line and the memory; the frame's split never. All from the
-//! meter's once-a-second line and the lines that speak with it, published
-//! by them while a panel of figures shows, and counters kept already.
+//! their old pictures; the draws, those left out, the staged views and the
+//! scratch slots refused; and, while the title's ray-tracing structures are
+//! built on the host, their work in the air and what the card's clock
+//! taught. Each group ranked by how readily it goes when the panel must be
+//! shorter: the ray tracing first, then the traffic, the draws, the two
+//! queues, what held a frame, the line and the memory; the frame's split
+//! never. All from the meter's once-a-second line and the lines that speak
+//! with it, published by them while a panel of figures shows, and counters
+//! kept already.
 
 use std::fmt::Write as _;
 
@@ -28,7 +29,7 @@ use super::figures::{Lists, Memory};
 use super::panel::{
     Colour, DIM, EMBER, GOLD, LABEL, MAROON, Panel, Part, SAND, SAPPHIRE, Span, VALUE, span, value,
 };
-use super::told::{Asked, Holds, Pacing, Queues, Rays, Scratch, Sends, Told, WHY_NAMES};
+use super::told::{Asked, Holds, Pacing, Queues, Rays, Scratch, Sends, Staged, Told, WHY_NAMES};
 use crate::output::costs::PARTS;
 use crate::video::VideoMemory;
 
@@ -519,10 +520,11 @@ fn held(panel: &mut Panel, second: &Second, workers: usize, holds: Option<Holds>
 }
 
 /// Adds the draws a frame, those left out, ember with any, with how many
-/// of those had their pipeline being made, the indirect executions, and
-/// the scratch slots' takes refused in the last minute, ember with any,
-/// with those that waited, `scratch`, where told.
-fn draws(panel: &mut Panel, second: &Second, scratch: Option<Scratch>) {
+/// of those had their pipeline being made, the indirect executions, the
+/// staged views found and made a frame, `staged`, while told, and the
+/// scratch slots' takes refused in the last minute, ember with any, with
+/// those that waited, `scratch`, where told.
+fn draws(panel: &mut Panel, second: &Second, (staged, scratch): (Option<Staged>, Option<Scratch>)) {
     panel.heading("DRAWS");
     let (draws, left_out, being_made, indirect) = second.draws;
     panel.row(
@@ -540,6 +542,16 @@ fn draws(panel: &mut Panel, second: &Second, scratch: Option<Scratch>) {
         ),
     );
     panel.row("INDIRECT", value(&count(indirect).to_string(), VALUE, ""));
+    if let Some(staged) = staged {
+        panel.row(
+            "STAGED VIEWS",
+            value(
+                &super::status::thousands(count(staged.found)),
+                VALUE,
+                &format!(" FOUND · {} MADE", count(staged.made)),
+            ),
+        );
+    }
     let right = scratch.map_or_else(dash, |scratch| {
         let refused = count(scratch.refused);
         let colour = if refused == 0 { VALUE } else { EMBER };
@@ -616,7 +628,7 @@ pub(super) fn panel(figures: &Figures) -> Panel {
     panel.rank(RANKS[2]);
     held(&mut panel, &second, told.workers, told.holds);
     panel.rank(RANKS[4]);
-    draws(&mut panel, &second, told.scratch);
+    draws(&mut panel, &second, (told.staged, told.scratch));
     if let Some(structures) = told.rays {
         panel.rank(RANKS[6]);
         rays(&mut panel, &structures, told.pacing);
@@ -891,7 +903,7 @@ mod tests {
         }
         assert!(panel.lines.iter().all(|line| !matches!(
             line,
-            Row::Text { left, .. } if joined(left) == "CLAMPS KEPT"
+            Row::Text { left, .. } if joined(left) == "CLAMPS KEPT" || joined(left) == "STAGED VIEWS"
         )));
         let titles = titles(&panel);
         assert!(
@@ -1045,6 +1057,10 @@ mod tests {
         assert_eq!(joined(right_of(&panel, "PIPELINES")), "1.4 MS · 16 WORKERS");
         assert_eq!(right_of(&panel, "PIPELINES")[0].colour, EMBER);
         assert_eq!(joined(right_of(&panel, "OLD PICTURES")), "14 SLOTS");
+        assert_eq!(
+            joined(right_of(&panel, "STAGED VIEWS")),
+            "1,412 FOUND · 3 MADE"
+        );
         assert_eq!(
             (
                 joined(right_of(&panel, "SCRATCH REFUSED")),

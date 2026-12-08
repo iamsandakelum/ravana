@@ -175,6 +175,15 @@ pub fn memory_told(figures: &[u64; MEMORY_FIGURES]) {
     }
 }
 
+/// The game's own memory in the PC: its private bytes, `ram`, less the
+/// card's memory in use as `video` tells it, which Windows also counts in
+/// the private commit as a store behind each allocation on the card that
+/// takes no memory while the allocation is there; the private bytes as they
+/// are without the card's figures.
+pub(super) fn game_ram(ram: u64, video: Option<VideoMemory>) -> u64 {
+    video.map_or(ram, |video| ram.saturating_sub(video.used))
+}
+
 /// The list threads' last second; none before the first told while a
 /// panel of figures showed.
 pub(super) fn lists() -> Option<Lists> {

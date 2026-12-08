@@ -438,13 +438,13 @@ fn card(panel: &mut Panel, figures: &Figures, summary: &Summary, told: Option<&T
     panel.row("DROPPED A FRAME", dropped);
 }
 
-/// Adds the game's memory and the card's: its use of its budget, crimson
-/// near or over it, and of the PC's memory it reaches, crimson over it.
+/// Adds the game's memory and the card's: the game's own memory in the
+/// PC, the card's memory Windows counts in its commit left out, the card's
+/// use of its budget, crimson near or over it, and of the PC's memory it
+/// reaches, crimson over it.
 fn memory(panel: &mut Panel, figures: &Figures) {
-    panel.row(
-        "GAME RAM",
-        value(&format!("{:.1}", gib(figures.ram)), VALUE, " GB"),
-    );
+    let ram = super::figures::game_ram(figures.ram, figures.video);
+    panel.row("GAME RAM", value(&format!("{:.1}", gib(ram)), VALUE, " GB"));
     let Some(video) = figures.video else {
         panel.row("VRAM", dash());
         panel.row("SHARED GPU MEMORY", dash());
@@ -913,7 +913,7 @@ mod tests {
             (row("DROPPED A FRAME"), tone("DROPPED A FRAME")),
             (String::from("0"), VALUE)
         );
-        assert_eq!(row("GAME RAM"), "11.4 GB");
+        assert_eq!(row("GAME RAM"), "1.4 GB");
         assert_eq!(
             (row("VRAM"), tone("VRAM")),
             (String::from("10.0/9.0 GB"), CRIMSON)

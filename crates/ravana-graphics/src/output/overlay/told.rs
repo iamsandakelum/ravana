@@ -3,7 +3,8 @@
 //! asked ahead of submissions, the pacing of ray-tracing structure work,
 //! the host's two queues, the sends ahead of a submission's lists and the
 //! passes promised to submissions, the slots kept on their old pictures,
-//! the scratch slots refused, and the clamps' buffers kept; each set written
+//! the staged views found and made, the scratch slots refused, and the
+//! clamps' buffers kept; each set written
 //! whole by the line that counts it, a few stores once a second, and read
 //! whole by the overlay's thread. The ray-tracing structures' counts and
 //! the workers a hold of the title added are read where they are kept,
@@ -33,6 +34,9 @@ static PROMISED: Whole<1> = Whole::new();
 
 /// The slots kept on what they showed now.
 static HOLDS: Whole<1> = Whole::new();
+
+/// The staged views made and found, a frame.
+static STAGED: Whole<2> = Whole::new();
 
 /// The scratch slots' takes refused and those that waited, in the last
 /// minute.
@@ -90,6 +94,14 @@ pub fn promised_second(promised: f64) {
 pub fn holds_second(held: f64) {
     if super::figures_shown() {
         HOLDS.write(&[held]);
+    }
+}
+
+/// Takes the staged views `made` and `found` a frame for the tables read
+/// through lists.
+pub fn staged_second(made: f64, found: f64) {
+    if super::figures_shown() {
+        STAGED.write(&[made, found]);
     }
 }
 
@@ -183,6 +195,15 @@ pub(super) struct Holds {
     pub held: f64,
 }
 
+/// The staged views of the tables read through lists, a frame.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub(super) struct Staged {
+    /// Made into the staged region.
+    pub made: f64,
+    /// Found standing there.
+    pub found: f64,
+}
+
 /// The scratch slots' takes in the last minute.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub(super) struct Scratch {
@@ -220,6 +241,8 @@ pub(super) struct Told {
     pub sends: Option<Sends>,
     /// The slots kept on their old pictures.
     pub holds: Option<Holds>,
+    /// The staged views.
+    pub staged: Option<Staged>,
     /// The scratch slots refused.
     pub scratch: Option<Scratch>,
     /// The clamps' buffers kept, in mebibytes.
@@ -254,6 +277,7 @@ pub(super) fn gather() -> Told {
             promised: PROMISED.read().map(|[promised]| promised),
         }),
         holds: HOLDS.read().map(|[held]| Holds { held }),
+        staged: STAGED.read().map(|[made, found]| Staged { made, found }),
         scratch: SCRATCH
             .read()
             .map(|[refused, waited]| Scratch { refused, waited }),

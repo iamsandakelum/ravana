@@ -98,7 +98,7 @@ pub(crate) use sheets::Output;
 pub(crate) use shown::{Recorded, Shown};
 pub use told::{
     asked_second, clamps_kept, holds_second, pacing_second, promised_second, queues_second,
-    scratch_minute, sends_second,
+    scratch_minute, sends_second, staged_second,
 };
 
 use handoff::Reader;

@@ -159,7 +159,7 @@ pub(super) fn judge(inputs: &Inputs<'_>) -> Option<(Limit, Option<Cut>)> {
     if inputs.pc.as_ref().is_some_and(short) {
         let cut = Cut {
             name: String::from("GAME RAM"),
-            figure: gigabytes(inputs.ram),
+            figure: gigabytes(super::figures::game_ram(inputs.ram, inputs.video)),
             unit: " GB",
         };
         return Some((Limit::PcMemory, Some(cut)));
@@ -289,7 +289,7 @@ mod tests {
         let (limit, cut) = judge(&short).unwrap();
         assert_eq!(
             (limit, cut.unwrap().figure),
-            (Limit::PcMemory, String::from("12.0"))
+            (Limit::PcMemory, String::from("6.0"))
         );
         let over = Inputs {
             video: Some(VideoMemory {
