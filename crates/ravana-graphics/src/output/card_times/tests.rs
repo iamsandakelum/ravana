@@ -6,10 +6,11 @@ use std::collections::HashMap;
 use std::sync::atomic::Ordering;
 
 use super::{
-    BETWEEN_BARRIERS, FIRST_BARRIERS, LEAD_IN, LIST_START, Longest, Program, STARTS, TESTED, TOLD,
-    barrier, barrier_program, begun, by_queue, leads, phased, queue_name, stretches, top,
-    window_lines, window_of, work,
+    BETWEEN_BARRIERS, FIRST_BARRIERS, LEAD_IN, LIST_START, Longest, Program, STARTS, Stamps,
+    TESTED, TOLD, barrier, barrier_program, begun, by_host, by_queue, host_of, leads, phased,
+    placed, queue_name, stretches, top, window_lines, window_of, work,
 };
+use crate::host::HostQueue;
 
 /// Each stretch between two stamps counts for its program with its calls;
 /// one whose first stamp was never written or whose stamps run backwards
@@ -331,4 +332,18 @@ fn the_longest_list_and_stretch_are_kept() {
     longest.take_in(&[10, 3_010], &[(String::from("compute 3"), 3_000, 1)]);
     assert_eq!(longest.list, 3_000);
     assert_eq!(longest.stretch.1, "compute 3");
+}
+
+/// The card's time by host queue comes a frame, each queue's milliseconds
+/// and lists over the second's frames; a list that stamped nothing has no
+/// host queue to note and counts as the main one's.
+#[test]
+fn tells_the_card_time_by_host_queue() {
+    let mut none: Option<Stamps> = None;
+    placed(&mut none, HostQueue::Second);
+    assert_eq!(host_of(none.as_ref()), HostQueue::Main);
+    let hosts = [(30_000, 60), (10_000, 20)];
+    let (main, second) = by_host(&hosts, 1_000.0, 2.0);
+    assert!((main.0 - 15.0).abs() < 1e-9 && (main.1 - 30.0).abs() < 1e-9);
+    assert!((second.0 - 5.0).abs() < 1e-9 && (second.1 - 10.0).abs() < 1e-9);
 }
