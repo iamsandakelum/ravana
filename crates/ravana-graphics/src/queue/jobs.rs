@@ -279,8 +279,13 @@ pub enum Stand {
 }
 
 impl LineJob {
-    /// A job of the queue at `queue`.
-    fn new(queue: usize, work: Work) -> Self {
+    /// A job of the queue at `queue`; a run's lists are noted as sent on
+    /// that queue, for the card's time by queue, before any other queue's
+    /// submission joins them.
+    fn new(queue: usize, mut work: Work) -> Self {
+        if let Work::Run(run) = &mut work {
+            run.sent_on(queue);
+        }
         Self { queue, work }
     }
 }
@@ -537,20 +542,18 @@ impl LineWork for LineJob {
         let holding = work.holding_since(last_done(queue));
         match work {
             Work::Fence { .. } | Work::Memory { .. } | Work::Lists { .. } => {}
-            Work::Run(mut run) => {
-                run.sent_on(queue);
+            Work::Run(run) => {
                 if let Some(host) = crate::host::made() {
                     run.run(host);
                 }
                 UNDONE.fetch_sub(1, Ordering::AcqRel);
             }
             Work::Joined {
-                mut run,
+                run,
                 parts,
                 signals,
                 others,
             } => {
-                run.sent_on(queue);
                 if let Some(host) = crate::host::made() {
                     run.run_parts(host, &parts);
                 }
