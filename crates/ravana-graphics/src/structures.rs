@@ -12,7 +12,8 @@
 //! was (`instances`). Bottom levels are recorded before top
 //! levels, a wait for every unordered access before and after each, as
 //! many a frame as the frame's budget gives the card, the rest waiting for
-//! a later frame (`budget`). An
+//! a later frame (`budget`) with the bytes they read copied on the card as
+//! they were at their call (`frozen`). An
 //! update of a structure built for updates and of its shape (as many
 //! instances, or geometries of the same flags, formats, counts and
 //! transforms) updates it, in place when the title updates in place; any
@@ -65,6 +66,7 @@ mod budget;
 pub(crate) mod chunks;
 mod cost;
 mod decode;
+mod frozen;
 mod instances;
 mod nameless;
 mod positions;
@@ -556,28 +558,101 @@ pub fn build(list: usize, jobs: Vec<Job>, rehydrate: bool) {
         for job in &quarantined {
             refuse(current, job.destination, Refusal::Quarantined);
         }
-        let runs_as_update = |job: &Job| {
-            job.flags & UPDATE != 0
-                && job.source != 0
-                && book::get(current, job.source)
-                    .is_some_and(|standing| standing.flags & ALLOW_UPDATE != 0)
-        };
-        let (earlier, now, costly) = budget::split(jobs, rehydrate, &runs_as_update);
+        let (earlier, now, costly) = budget::split(
+            (jobs, rehydrate),
+            &mut Calling {
+                host,
+                list: current,
+            },
+        );
         for job in &costly {
             refuse_costly(current, job);
         }
-        let (rehydrates, builds): (Vec<_>, Vec<_>) =
-            earlier.into_iter().partition(|(_, rehydrated)| *rehydrated);
+        let (rehydrates, builds): (Vec<_>, Vec<_>) = earlier
+            .into_iter()
+            .partition(|(_, rehydrated, _)| *rehydrated);
         for (waited, rehydrated) in [(builds, false), (rehydrates, true)] {
-            let waited: Vec<Job> = waited.into_iter().map(|(job, _)| job).collect();
             if !waited.is_empty() {
-                record_jobs(host, current, &waited, rehydrated);
+                let given = waited
+                    .iter()
+                    .map(|(job, _, frozen)| (job, frozen.as_ref()))
+                    .collect();
+                record_given(host, current, given, rehydrated);
             }
         }
         if !now.is_empty() {
             record_jobs(host, current, &now, rehydrate);
         }
     });
+}
+
+/// A call's jobs weighed and kept on the list it records on (`budget`).
+struct Calling<'a> {
+    /// The host.
+    host: &'a Host,
+    /// The list.
+    list: &'a mut HostList,
+}
+
+impl budget::Ways for Calling<'_> {
+    fn weigh(&self, job: &Job) -> (u64, bool) {
+        let refit = job.flags & UPDATE != 0
+            && job.source != 0
+            && book::get(self.list, job.source)
+                .is_some_and(|standing| standing.flags & ALLOW_UPDATE != 0);
+        budget::weighed(job, refit)
+    }
+
+    fn keep(&mut self, job: &Job) -> budget::Keeping {
+        keeping(self.host, self.list, job)
+    }
+
+    fn list(&self) -> u64 {
+        self.list.number()
+    }
+
+    fn named_since(&self, seen: &mut u32) -> Vec<u64> {
+        instances::named_since(seen)
+    }
+}
+
+/// What `job`, about to be held for a later frame, is kept as on `list`
+/// of `host`: made ready now, and the bytes it reads copied into the ring
+/// at this place of the list, the copy's estimate counted as the list's
+/// structure work and the list keeping them until its reset, its build to
+/// read them once recorded (`frozen`); none where the ring has no room for
+/// them, the build going now; nothing kept where it reads nothing, cannot
+/// be made ready now, or `RAVANA_RT_HELD_SNAPSHOTS=0` or the ring cannot be
+/// had, the build made ready from the title's memory once recorded.
+fn keeping(host: &Host, list: &mut HostList, job: &Job) -> budget::Keeping {
+    if !frozen::on() || !frozen::ready(host) {
+        return budget::Keeping::Plain;
+    }
+    let Ok(inputs) = &job.inputs else {
+        return budget::Keeping::Plain;
+    };
+    let keep = job.flags & (ALLOW_UPDATE | UPDATE) != 0;
+    let Ok(mut made) = prepared(host, list, inputs, keep) else {
+        return budget::Keeping::Plain;
+    };
+    let reads = made.reads();
+    if reads.is_empty() {
+        return budget::Keeping::Plain;
+    }
+    let Some((snapshot, witness)) = frozen::take(host, (list.list(), list.number()), &reads) else {
+        return budget::Keeping::NoRoom;
+    };
+    let bytes = reads
+        .iter()
+        .map(|&(_, len)| len)
+        .fold(0, u64::saturating_add);
+    list.add_structure_work(timing::learnt(cost::copy(bytes)), false);
+    list.keep_alive(Arc::clone(&snapshot) as Kept);
+    book::witness(list, witness);
+    if !made.moved_into(&snapshot) {
+        return budget::Keeping::Plain;
+    }
+    budget::Keeping::Frozen(frozen::Frozen { snapshot, made })
 }
 
 /// Refuses on `list` the bottom level `job`, estimated past what the card
@@ -690,7 +765,7 @@ unsafe fn recorded_at(this: *mut c_void, work: impl FnOnce(&Host, &mut HostList)
 }
 
 /// A job made ready to record.
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct Ready {
     /// A bottom level's geometries as the host builds them.
     geometries: Vec<D3D12_RAYTRACING_GEOMETRY_DESC>,
@@ -749,6 +824,46 @@ impl Ready {
             })
     }
 
+    /// The bytes of title memory's copies its passes and its build read as
+    /// it stands made ready, each a card address and its bytes: each pass's
+    /// and the positions its geometries read in place ([`plain_read`]).
+    fn reads(&self) -> Vec<(u64, u64)> {
+        let passes = self.unpacks.iter().map(|(_, unpack)| {
+            let read = unpack.read();
+            (read.at, read.len)
+        });
+        passes
+            .chain(self.geometries.iter().filter_map(plain_read))
+            .collect()
+    }
+
+    /// Points its passes and its build at the bytes they read where
+    /// `snapshot` keeps them; whether it holds them all, its reads as they
+    /// were where it does not.
+    fn moved_into(&mut self, snapshot: &frozen::Snapshot) -> bool {
+        let mut unpacks = self.unpacks.clone();
+        for (_, unpack) in &mut unpacks {
+            let read = unpack.read();
+            let Some(at) = snapshot.find(read.at, read.len) else {
+                return false;
+            };
+            *unpack = unpack.read_at(at);
+        }
+        let mut geometries = self.geometries.clone();
+        for geometry in &mut geometries {
+            let Some((at, len)) = plain_read(geometry) else {
+                continue;
+            };
+            let Some(kept) = snapshot.find(at, len) else {
+                return false;
+            };
+            geometry.Anonymous.Triangles.VertexBuffer.StartAddress = kept;
+        }
+        self.unpacks = unpacks;
+        self.geometries = geometries;
+        true
+    }
+
     /// The bytes of upload memory it takes.
     fn upload_bytes(&self) -> u64 {
         u64::try_from(self.transforms.len() + self.read.len()).unwrap_or(u64::MAX) * PIECE
@@ -787,6 +902,21 @@ impl Ready {
     }
 }
 
+/// The bytes a geometry made ready reads its positions from in place in
+/// title memory's copy, as a card address and its bytes: none where its
+/// positions are written out first, whose place is cut later
+/// ([`written`]), or where it has none.
+fn plain_read(geometry: &D3D12_RAYTRACING_GEOMETRY_DESC) -> Option<(u64, u64)> {
+    let triangles = unsafe { geometry.Anonymous.Triangles };
+    let start = triangles.VertexBuffer.StartAddress;
+    if start == 0 || triangles.VertexCount == 0 {
+        return None;
+    }
+    let (_, bytes) = vertex_format(triangles.VertexFormat.0.cast_unsigned())?;
+    let between = u64::from(triangles.VertexCount - 1) * triangles.VertexBuffer.StrideInBytes;
+    Some((start, between + bytes))
+}
+
 /// Writes `bytes` into the upload buffer `upload` at `at`, which it holds.
 fn write(upload: &Buffer, at: u64, bytes: &[u8]) {
     let Ok(offset) = usize::try_from(at) else {
@@ -796,33 +926,50 @@ fn write(upload: &Buffer, at: u64, bytes: &[u8]) {
     unsafe { into.copy_from_nonoverlapping(bytes.as_ptr(), bytes.len()) };
 }
 
-/// Records `jobs` on `list` of `host`, rehydrates when `rehydrate`: first
-/// the compactions of Ravana's own whose sizes the card wrote, then the
-/// bottom levels, then the top levels, which may name them, each cut where
-/// one job would meet another's work in place ([`apart`]).
+/// Records `jobs` on `list` of `host`, rehydrates when `rehydrate`, each
+/// made ready from the title's memory, as [`record_given`] does.
 fn record_jobs(host: &Host, list: &mut HostList, jobs: &[Job], rehydrate: bool) {
+    record_given(
+        host,
+        list,
+        jobs.iter().map(|job| (job, None)).collect(),
+        rehydrate,
+    );
+}
+
+/// A job given to the card, with its inputs as they were at its call
+/// where it was held with them kept (`frozen`).
+type Given<'a> = (&'a Job, Option<&'a frozen::Frozen>);
+
+/// Records the `jobs` given on `list` of `host`, rehydrates when
+/// `rehydrate`: first the compactions of Ravana's own whose sizes the card
+/// wrote, then the bottom levels, then the top levels, which may name
+/// them, each cut where one job would meet another's work in place
+/// ([`apart`]).
+fn record_given(host: &Host, list: &mut HostList, jobs: Vec<Given<'_>>, rehydrate: bool) {
     compact_own(host, list);
-    let top = |job: &&Job| matches!(job.inputs, Ok(Inputs::Top(_)));
-    let bottoms: Vec<&Job> = jobs.iter().filter(|job| !top(job)).collect();
-    let tops: Vec<&Job> = jobs.iter().filter(top).collect();
+    let (tops, bottoms): (Vec<Given<'_>>, Vec<Given<'_>>) = jobs
+        .into_iter()
+        .partition(|(job, _)| matches!(job.inputs, Ok(Inputs::Top(_))));
     for level in [bottoms, tops] {
-        for run in apart(&level) {
+        for run in apart(&level, |(job, _)| job) {
             record_level(host, list, &run, rehydrate);
         }
     }
 }
 
-/// `jobs`, in their order, cut into runs the card may do side by side,
-/// each recorded after the one before it has ended: a job begins a new run
-/// where it reads, as an update's source, a structure a job of the run
-/// updates in place, or updates in place one a job of the run reads or
-/// updates in place. Every other build writes a range of its own and an
-/// update reads its source as the list found it before the run, so no
-/// other pair meets.
-fn apart<'a>(jobs: &[&'a Job]) -> Vec<Vec<&'a Job>> {
-    let mut runs: Vec<Vec<&Job>> = Vec::new();
+/// `items`, each of the job `job` tells, in their order, cut into runs the
+/// card may do side by side, each recorded after the one before it has
+/// ended: a job begins a new run where it reads, as an update's source, a
+/// structure a job of the run updates in place, or updates in place one a
+/// job of the run reads or updates in place. Every other build writes a
+/// range of its own and an update reads its source as the list found it
+/// before the run, so no other pair meets.
+fn apart<'a, T: Copy>(items: &[T], job: impl Fn(T) -> &'a Job) -> Vec<Vec<T>> {
+    let mut runs: Vec<Vec<T>> = Vec::new();
     let (mut in_place, mut read) = (HashSet::new(), HashSet::new());
-    for &job in jobs {
+    for &item in items {
+        let job = job(item);
         let update = job.flags & UPDATE != 0 && job.source != 0;
         let writes = update && job.source == job.destination;
         let meets = (update && in_place.contains(&job.source))
@@ -839,38 +986,28 @@ fn apart<'a>(jobs: &[&'a Job]) -> Vec<Vec<&'a Job>> {
             read.insert(job.source);
         }
         if let Some(run) = runs.last_mut() {
-            run.push(job);
+            run.push(item);
         }
     }
     runs
 }
 
-/// Records `jobs`, all of one level, on `list` of `host`, rehydrates when
-/// `rehydrate`: the console's bytes unpacked and the host instances made
-/// first, then the builds, stamped on the card's clock as [`STAMPED`].
-fn record_level(host: &Host, list: &mut HostList, jobs: &[&Job], rehydrate: bool) {
+/// Records the `jobs` given, all of one level, on `list` of `host`,
+/// rehydrates when `rehydrate`, made ready as [`made_ready`] does: the
+/// console's bytes unpacked and the host instances made first, then the
+/// builds, stamped on the card's clock as [`STAMPED`], the ring readable
+/// meanwhile where a job reads it.
+fn record_level(host: &Host, list: &mut HostList, jobs: &[Given<'_>], rehydrate: bool) {
     let (Some(device), Some(newest)) = (crate::rays::dxr_1_1(), list.newest().cloned()) else {
         return;
     };
     let tops = jobs
         .first()
-        .is_some_and(|job| matches!(job.inputs, Ok(Inputs::Top(_))));
+        .is_some_and(|(job, _)| matches!(job.inputs, Ok(Inputs::Top(_))));
     let stamped = if tops { STAMPED_TOPS } else { STAMPED };
     list.time_work(host, crate::output::card_times::Program::Own(stamped));
     COUNTS[LEVELS].fetch_add(1, Ordering::Relaxed);
-    let mut ready: Vec<(&Job, Ready)> = Vec::new();
-    for job in jobs {
-        let keep = job.flags & (ALLOW_UPDATE | UPDATE) != 0;
-        let made = job
-            .inputs
-            .as_ref()
-            .map_err(|why| *why)
-            .and_then(|inputs| prepared(host, list, inputs, keep));
-        match made {
-            Ok(made) => ready.push((*job, made)),
-            Err(why) => refuse(list, job.destination, why),
-        }
-    }
+    let (mut ready, ringed) = made_ready(host, list, jobs);
     let table = standing_table(host, list, &mut ready);
     let upload = uploaded(host, list, &mut ready);
     let written = written(host, list, &mut ready);
@@ -895,6 +1032,9 @@ fn record_level(host: &Host, list: &mut HostList, jobs: &[&Job], rehydrate: bool
         }
         return;
     };
+    if ringed {
+        frozen::read_on(host, list.list(), true);
+    }
     record_built(
         host,
         (list, &newest),
@@ -908,6 +1048,9 @@ fn record_level(host: &Host, list: &mut HostList, jobs: &[&Job], rehydrate: bool
         .collect();
     stamps::record(host, list, &stamped);
     copied(host, &newest, &placed);
+    if ringed {
+        frozen::read_on(host, list.list(), false);
+    }
     drop(ready);
     list.hold_until_reset(scratch, slabs::scratch_back);
     if let Some((buffer, _)) = written {
@@ -948,6 +1091,38 @@ fn record_level(host: &Host, list: &mut HostList, jobs: &[&Job], rehydrate: bool
                 .push((one.destination, Arc::downgrade(&one.range)));
         }
     }
+}
+
+/// The `jobs` given made ready on `list` of `host`, each refused told
+/// where it cannot be: a job held with its inputs kept as made ready at its
+/// call, reading them in the ring, their snapshot kept by the list until
+/// its reset ([`frozen`]), any other made ready now; and whether any reads
+/// the ring.
+fn made_ready<'a>(
+    host: &Host,
+    list: &mut HostList,
+    jobs: &[Given<'a>],
+) -> (Vec<(&'a Job, Ready)>, bool) {
+    let mut ready = Vec::with_capacity(jobs.len());
+    let mut ringed = false;
+    for &(job, frozen) in jobs {
+        let made = if let Some(frozen) = frozen {
+            list.keep_alive(Arc::clone(&frozen.snapshot) as Kept);
+            ringed = true;
+            Ok(frozen.made.clone())
+        } else {
+            let keep = job.flags & (ALLOW_UPDATE | UPDATE) != 0;
+            job.inputs
+                .as_ref()
+                .map_err(|why| *why)
+                .and_then(|inputs| prepared(host, list, inputs, keep))
+        };
+        match made {
+            Ok(made) => ready.push((job, made)),
+            Err(why) => refuse(list, job.destination, why),
+        }
+    }
+    (ready, ringed)
 }
 
 /// Records on `newest`, of `host`, after the builds `placed`, the copies
@@ -1265,6 +1440,7 @@ fn written(host: &Host, list: &mut HostList, ready: &mut Vec<(&Job, Ready)>) -> 
                 decode::Pass::Floats | decode::Pass::Halves => {
                     GIVEN[COPIED_FLOATS].fetch_add(1, Ordering::Relaxed)
                 }
+                decode::Pass::Bytes => 0,
             };
             unpacks.push((*unpack, into));
             at += unpack.bytes();
@@ -2198,10 +2374,11 @@ fn compact_own(host: &Host, list: &mut HostList) {
 /// compacted again; else a clone in a range of its size, which keeps where
 /// its source's compacted size is written. Either takes the source's
 /// level, flags, span and bottom levels. A source still waiting for the
-/// frame's budget is built first, past it.
+/// frame's budget is built first, past it, from its inputs as kept at its
+/// call where this list may read them (`budget::take`).
 fn record_copy(host: &Host, list: &mut HostList, (to, from): (u64, u64), compact: bool) {
-    if let Some((job, rehydrate)) = budget::take(from) {
-        record_jobs(host, list, std::slice::from_ref(&job), rehydrate);
+    if let Some((job, rehydrate, frozen)) = budget::take(from, list.number()) {
+        record_given(host, list, vec![(&job, frozen.as_ref())], rehydrate);
     }
     let Some(newest) = list.newest().cloned() else {
         return;
@@ -2314,24 +2491,36 @@ pub fn overlapping<T>(
 }
 
 /// The report's lines past the structures' own, of `counts` as
-/// [`COUNTS`] holds them: the levels recorded, each with its waits, with
-/// the top levels built whole, updated, built over one alike and built for
-/// updates and their instances; and what the builds were given, the
-/// geometries passing their count, those widened and the copies made.
+/// [`COUNTS`] holds them: the levels recorded, each with its waits, the
+/// bottom levels waiting and held, those given first as top levels named
+/// them unbuilt and as they waited long (`budget`), the snapshots of held
+/// builds' inputs taken, the builds that went past the frame's share for
+/// want of room in the ring, the held builds dropped as their call's list
+/// was never sent and the ring's free bytes (`frozen`), with the top
+/// levels built whole, updated, built over one alike and built for updates
+/// and their instances; and what the builds were given, the geometries
+/// passing their count, those widened and the copies made.
 fn speak_levels_and_given(counts: &[u64; 22]) {
-    let (waiting, held) = budget::figures();
+    let (waiting, held, [given_wanted, given_aged]) = budget::figures();
+    let ([snapshots, went_past, dropped_unsent], ring_free) = frozen::figures();
     if counts[LEVELS] > 0 {
         tracing::info!(
             target: "d3d12",
             levels = counts[LEVELS],
             waiting,
             held,
+            given_wanted,
+            given_aged,
+            snapshots,
+            went_past,
+            dropped_unsent,
+            ring_free_mib = ring_free >> 20,
             tops_built = counts[TOP_BUILDS],
             tops_updated = counts[TOP_UPDATES],
             tops_alike = counts[TOP_ALIKE],
             tops_for_updates = counts[TOP_UPDATABLE],
             top_instances = counts[TOP_INSTANCES],
-            "host structures' levels recorded since the start, each with its waits, the bottom levels waiting for a later frame's budget now and held for one since the start, and the top levels: built whole, updated, built whole over one alike, built whole for updates, and their instances"
+            "host structures' levels recorded since the start, each with its waits, the bottom levels waiting for a later frame's budget now and held for one since the start, those given first as top levels named them unbuilt and as they waited 30 frames, the snapshots of held builds' inputs taken, the builds that went past the frame's share for want of room to keep their inputs and the held builds dropped as their call's list was never sent, the ring's free MiB, and the top levels: built whole, updated, built whole over one alike, built whole for updates, and their instances"
         );
     }
     let given = GIVEN.each_ref().map(|count| count.load(Ordering::Relaxed));

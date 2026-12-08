@@ -1,7 +1,7 @@
 //! The order between the host's two queues, with values of our own: what
 //! submissions reach and when they meet, and what a run waits behind.
 
-use super::{Order, Reach, Why};
+use super::{Order, Reach, Why, placed};
 use crate::host::HostQueue;
 
 /// A reach of `textures` and `memory`.
@@ -24,6 +24,38 @@ fn reaches_join_and_meet() {
     assert!(joined.meets(&reach(&[], &[(59, 61)])));
     assert!(!joined.meets(&reach(&[4], &[(20, 40), (60, 70)])));
     assert!(!joined.meets(&Reach::default()));
+}
+
+/// A run the line routed to the second queue goes to the main queue while
+/// it holds ray-tracing structure work, and stays where it was routed
+/// without; two runs holding structure work meet whatever else they reach,
+/// so a main run holding some goes behind an unfinished second-queue
+/// submission holding some, and one holding none does not.
+#[test]
+fn structure_work_keeps_one_order() {
+    let plain = reach(&[1], &[(0, 16)]);
+    let built = reach(&[], &[]).with_structures();
+    assert!(built.holds_structures() && !plain.holds_structures());
+    assert_eq!(placed(HostQueue::Second, &plain), HostQueue::Second);
+    assert_eq!(placed(HostQueue::Second, &built), HostQueue::Main);
+    assert_eq!(placed(HostQueue::Main, &built), HostQueue::Main);
+    assert!(built.meets(&reach(&[9], &[(100, 200)]).with_structures()));
+    assert!(!built.meets(&plain));
+    let mut order = Order::default();
+    order.sent(
+        0x300,
+        20,
+        HostQueue::Second,
+        reach(&[], &[]).with_structures(),
+    );
+    assert_eq!(
+        order.behind((10, 15), HostQueue::Main, 0x400, &built),
+        (20, Some(Why::Met))
+    );
+    assert_eq!(
+        order.behind((10, 15), HostQueue::Main, 0x400, &plain),
+        (0, None)
+    );
 }
 
 /// A run to the second queue waits behind the main queue's last submission

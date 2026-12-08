@@ -43,6 +43,10 @@
 //
 // COPY_HALVES: three 16-bit floats a vertex, or two with TWO set and z 0,
 // STEP bytes apart, written as three 32-bit floats a vertex.
+//
+// COPY_BYTES: COUNT dwords of bytes as they lie from BIAS, a dword a
+// thread, written from the start of u0 whatever BIAS's place in a dword:
+// a held build's inputs, kept as they were at its call.
 
 #define SIGNATURE "RootConstants(num32BitConstants = 6, b0), SRV(t0), UAV(u0)"
 
@@ -284,4 +288,21 @@ void copy_halves(uint3 id : SV_DispatchThreadID)
         return;
     }
     written.Store3(12u * vertex, bounded(halves(vertex), halves(0u)));
+}
+
+[RootSignature(SIGNATURE)]
+[numthreads(64, 1, 1)]
+void copy_bytes(uint3 id : SV_DispatchThreadID)
+{
+    uint word = id.x;
+    if (word >= COUNT)
+    {
+        return;
+    }
+    uint at = BIAS + 4u * word;
+    uint low = source.Load(safe(at & ~3u, 4u));
+    uint high = source.Load(safe((at & ~3u) + 4u, 4u));
+    uint shift = (at & 3u) * 8u;
+    uint value = shift == 0u ? low : (low >> shift) | (high << (32u - shift));
+    written.Store(4u * word, value);
 }

@@ -8,13 +8,17 @@
 //! threads counting on a compute queue of its own, about 2 ms a dispatch at
 //! full clocks and at most two in flight, takes one or two of the card's
 //! wave slots and leaves it never idle. Nothing is sent once no submission
-//! has gone for a quarter of a second, a title standing still.
+//! has gone for a quarter of a second, a title standing still, nor, with
+//! host ray-tracing structures and unless `RAVANA_CARD_AWAKE_ASIDE=0`,
+//! while structure work sent to the card has not landed, as work waiting on
+//! a queue of Ravana's beside a long build has Windows ask the card to give
+//! way, which a build may not do in time.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Once, OnceLock};
 use std::time::{Duration, Instant};
 
-use ravana_core::switches::Text;
+use ravana_core::switches::{Flag, Rule, Text};
 use windows::Win32::Foundation::CloseHandle;
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_COMMAND_LIST_TYPE_COMPUTE, D3D12_COMMAND_QUEUE_DESC, D3D12_COMMAND_QUEUE_PRIORITY_NORMAL,
@@ -31,6 +35,10 @@ use crate::memory::factory::{self, Buffer, Kind};
 /// How the card is kept awake: `RAVANA_CARD_AWAKE`, on unless 0, by turns
 /// with `turns`.
 static AWAKE: Text = Text::new("RAVANA_CARD_AWAKE");
+
+/// Whether nothing is sent while ray-tracing structure work is in flight:
+/// `RAVANA_CARD_AWAKE_ASIDE`, on unless 0.
+static ASIDE: Flag = Flag::new("RAVANA_CARD_AWAKE_ASIDE", Rule::OnUnlessZero);
 
 /// The counting program: each of 64 threads steps a number 400,000 times
 /// and stores it, about 2 ms at full clocks.
@@ -109,12 +117,32 @@ static LAST: AtomicU64 = AtomicU64::new(0);
 static STARTED: Once = Once::new();
 
 /// Whether the card is to be kept busy now: a submission went within the
-/// last quarter second, and, by turns, the turn is an odd one.
+/// last quarter second, by turns the turn is an odd one, and nothing
+/// stands it aside ([`aside`]).
 fn wanted() -> bool {
     let (last, now) = (LAST.load(Ordering::Relaxed), now_ms());
     last != 0
         && now + 1 < last + IDLE_AFTER_MS
         && (keeping() != Keeping::ByTurns || now / SWITCH_EVERY_MS % 2 == 1)
+        && !aside()
+}
+
+/// Whether the keep-awake work stands aside now: with
+/// `RAVANA_CARD_AWAKE_ASIDE` and host ray-tracing structures, while
+/// structure work sent to the card has not landed.
+fn aside() -> bool {
+    aside_for(
+        ASIDE.on(),
+        crate::structures::on(),
+        crate::list::flights::structure,
+    )
+}
+
+/// Whether the keep-awake work stands aside with the switch `on`, host
+/// structures `built` and `flying` telling the structure work in flight:
+/// while some is, where both hold; `flying` asked only then.
+fn aside_for(on: bool, built: bool, flying: impl FnOnce() -> u64) -> bool {
+    on && built && flying() > 0
 }
 
 /// Notes that a submission of the title's went to the card: the thread
