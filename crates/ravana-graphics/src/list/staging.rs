@@ -63,7 +63,11 @@ thread_local! {
 /// Whether a submission waits for room now, for a test that lets the
 /// flights land only once one does.
 #[cfg(test)]
-static WAITING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static WAITING: std::sync::Mutex<bool> = std::sync::Mutex::new(false);
+
+/// Woken as a wait for room begins or ends.
+#[cfg(test)]
+static WAITING_MOVED: std::sync::Condvar = std::sync::Condvar::new();
 
 /// Has the calling test's submissions take the cap of `cap` bytes,
 /// whatever the switch says; none goes back to it.
@@ -72,16 +76,35 @@ pub fn force(cap: Option<u64>) {
     FORCED.set(cap);
 }
 
-/// Whether a submission waits for room now.
+/// Waits until a submission waits for room, at most `within`; whether one
+/// does.
 #[cfg(test)]
-pub fn waiting() -> bool {
-    WAITING.load(Ordering::SeqCst)
+pub fn wait_until_waiting(within: std::time::Duration) -> bool {
+    let began = Instant::now();
+    let mut waiting = WAITING
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    while !*waiting {
+        let left = within.saturating_sub(began.elapsed());
+        if left.is_zero() {
+            break;
+        }
+        waiting = WAITING_MOVED
+            .wait_timeout(waiting, left)
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .0;
+    }
+    *waiting
 }
 
-/// Marks a wait for room begun, `true`, or ended.
+/// Marks a wait for room begun, `true`, or ended, and wakes a test
+/// waiting for one.
 #[cfg(test)]
 fn note_waiting(waiting: bool) {
-    WAITING.store(waiting, Ordering::SeqCst);
+    *WAITING
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = waiting;
+    WAITING_MOVED.notify_all();
 }
 
 /// Marks a wait for room begun or ended: nothing outside tests.

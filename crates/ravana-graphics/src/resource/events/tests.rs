@@ -46,7 +46,7 @@ fn events_find_their_kind() {
 /// unordered views and views of no memory are not, nor other views.
 #[test]
 fn placed_texture_views_are_events() {
-    super::TESTED.store(true, std::sync::atomic::Ordering::Relaxed);
+    super::TESTED.set(true);
     let view = placed(0x4_0000_0000, 9, 2);
     assert!(takes(&view));
     let TitleView::Placed { view: words, .. } = view else {

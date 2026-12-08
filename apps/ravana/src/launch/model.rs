@@ -77,7 +77,7 @@ impl Row {
                 "Microsoft's newer Direct3D 12 runtime, from nuget.org and checked by known hashes and Microsoft's signature. Windows 11 has a current one already."
             }
             Self::Tables => {
-                r"Microsoft's BCPack decoder tables, which the game's streamed textures need: without them faces, bodies and much of the world draw black. Put bcpack-tables.bin in %LOCALAPPDATA%\Ravana\data; ravana get bcpack FILE copies them there from anywhere."
+                r"Microsoft's BCPack decoder tables, which the game's streamed textures need: without them faces, bodies and much of the world draw black. Copied from ravana.exe, or downloaded, into %LOCALAPPDATA%\Ravana\data, checked by SHA-256."
             }
         }
     }
@@ -284,7 +284,8 @@ pub(crate) mod tests {
         Pc {
             card: Some(String::from("NVIDIA GeForce RTX 5070 Laptop GPU")),
             card_memory: 8 << 30,
-            driver: Some(String::from("591.44")),
+            driver: Some(String::from("621.47")),
+            driver_old: false,
             display: Some((2560, 1600)),
             refresh: Some(240.0),
         }
@@ -404,9 +405,9 @@ pub(crate) mod tests {
         );
         assert_eq!(Row::Tables.label(), "get BCPack");
         assert!(
-            Row::Tables
-                .about()
-                .contains(r"Put bcpack-tables.bin in %LOCALAPPDATA%\Ravana\data")
+            Row::Tables.about().contains(
+                r"Copied from ravana.exe, or downloaded, into %LOCALAPPDATA%\Ravana\data"
+            )
         );
         assert!(!Row::Tables.about().contains("Downloads"));
         assert!(Row::Tables.honoured());

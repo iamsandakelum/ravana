@@ -72,6 +72,12 @@ impl Translator {
         Self { options, cache }
     }
 
+    /// The folder its translations are kept in, its fingerprint's; none
+    /// when they cannot be kept.
+    pub(crate) fn folder(&self) -> Option<&Path> {
+        self.cache.as_ref().map(Cache::folder)
+    }
+
     /// The translation of the container `data`, or why it is refused, and
     /// whether it was kept before.
     pub(crate) fn translate(&self, data: &[u8]) -> (Result<HostProgram, String>, bool) {

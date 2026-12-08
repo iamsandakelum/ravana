@@ -15,6 +15,9 @@ pub(crate) struct Pc {
     pub(crate) card_memory: u64,
     /// Its driver's version, as its maker numbers it.
     pub(crate) driver: Option<String>,
+    /// Whether that driver is older than the oldest Ravana is known to
+    /// work with.
+    pub(crate) driver_old: bool,
     /// The main display's size in pixels.
     pub(crate) display: Option<(u32, u32)>,
     /// The main display's refresh rate in hertz.
@@ -38,6 +41,10 @@ impl Pc {
             driver: card.as_ref().and_then(|card| {
                 card.driver
                     .map(|driver| crate::words::driver(&card.name, driver))
+            }),
+            driver_old: card.as_ref().is_some_and(|card| {
+                card.driver
+                    .is_some_and(|driver| crate::words::driver_too_old(&card.name, driver))
             }),
             display: output.map(|output| (output.width, output.height)),
             refresh,

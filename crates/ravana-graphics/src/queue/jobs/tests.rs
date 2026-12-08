@@ -216,3 +216,81 @@ fn joined_queues_keep_their_own_for_card_times() {
     assert_eq!(taken, Some(true));
     assert_eq!(queues, [1, 2]);
 }
+
+/// On the card with flights on and questions asked ahead for this thread:
+/// a submission the line takes out lifts its lists' stamps to the last wait
+/// its queue let go; a wait taken along notes its queue's going first, so a
+/// submission taken along after it is lifted past it, while the lists taken
+/// out before keep theirs; a list its submit gave no stamp keeps none. The
+/// group then runs, its question answered from what was asked ahead, and
+/// leaves no query standing.
+#[test]
+fn submissions_taken_out_answer_only_past_their_queues_waits() {
+    let _turn = crate::tests::host::CARD
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    ravana_sys::probe::install();
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    flights::force(true);
+    crate::list::ahead::TESTED.set(true);
+    let mut fence = std::ptr::null_mut();
+    let id = ID3D12Fence::IID;
+    let made =
+        unsafe { crate::fence::create(std::ptr::null_mut(), 1, 0, &raw const id, &raw mut fence) };
+    assert_eq!(made, crate::object::S_OK);
+    let held = unsafe { FenceHold::take(fence) };
+    let mut first = empty_run(host, 2);
+    let put = crate::list::ahead::submitted();
+    for side in &mut first.sides {
+        side.host.given_at(put);
+    }
+    crate::list::ahead::wait_went(1);
+    let went_before = crate::list::ahead::went(1);
+    let mut later = empty_run(host, 1);
+    later.sides[0]
+        .host
+        .given_at(crate::list::ahead::submitted());
+    let unstamped = empty_run(host, 1);
+    let mut job = LineJob::new(1, Work::Run(first));
+    job.taken_out();
+    let wait = Work::Fence {
+        fence: held.clone(),
+        value: 0,
+        put: Instant::now(),
+    };
+    let taken = [
+        job.take_along(LineJob::new(1, wait)).ok(),
+        job.take_along(LineJob::new(1, Work::Run(later))).ok(),
+        job.take_along(LineJob::new(1, Work::Run(unstamped))).ok(),
+    ];
+    let went_after = crate::list::ahead::went(1);
+    let stamps: Vec<(u64, u64)> = match &job.work {
+        Work::Joined { run, .. } => run
+            .sides
+            .iter()
+            .map(|side| side.host.ask_stamps())
+            .collect(),
+        _ => Vec::new(),
+    };
+    UNDONE.fetch_add(3, Ordering::AcqRel);
+    job.run(false);
+    flights::drain();
+    let standing = ravana_watch::standing();
+    crate::list::ahead::TESTED.set(false);
+    flights::force(false);
+    drop(held);
+    unsafe { crate::fence::let_go(fence) };
+    assert_eq!(taken, [Some(false), Some(true), Some(true)]);
+    assert!(put != 0 && went_before > put && went_after > went_before);
+    assert_eq!(stamps.len(), 4);
+    assert_eq!(&stamps[..2], [(put, went_before), (put, went_before)]);
+    assert!(stamps[2].0 > went_before && stamps[2].0 < went_after);
+    assert_eq!(stamps[2].1, went_after);
+    assert_eq!(stamps[3], (0, 0));
+    assert!(
+        !standing,
+        "the preparation answered ahead left its query standing"
+    );
+}

@@ -12,8 +12,11 @@
 //! buffer of 32 MiB or less is cut from a named heap of its memory made
 //! resident and mapped long before, its piece cleared since its last
 //! buffer, so it holds zeros as a committed buffer does and its maker calls
-//! the kernel for nothing but the placed buffer; with no cleared room it is
-//! committed as before. Upload buffers for copies come from
+//! the kernel for nothing but the placed buffer, the ledger counting its
+//! piece at the line that asked for it as it counts a committed buffer;
+//! with no cleared room it is committed as before. A placed buffer takes no
+//! residency call or priority of its own: its heap took them. Upload
+//! buffers for copies come from
 //! a pool by size, spec 03 3.6: each of 64 KiB to 16 MiB in powers of two
 //! goes back to the pool once its list is reset, while the pool holds
 //! less than 256 MiB, the PC short of memory or not, as a buffer let go
@@ -247,33 +250,38 @@ pub fn make_for_lists(host: &Host, kind: Kind, size: u64) -> Option<Buffer> {
 pub fn cut(host: &Host, kind: Kind, size: u64) -> Option<Buffer> {
     let size = size.max(1);
     let taken = heaps::take(host, kind.place()?, size)?;
-    placed(host, kind, size, taken, "")
+    placed(host, kind, size, taken, None)
 }
 
 /// A named buffer of `kind` of `size` bytes cut from a named heap of its
 /// memory, made resident with its mappings waited for long before and its
 /// piece cleared since its last buffer (`super::keeper`): no allocation in
 /// the kernel, no residency call and no wait for the card's mappings, and
-/// zeros in it as in a committed buffer. None past 32 MiB, for the card's
-/// mapped memory, for a device other than the run's host, in a refused
-/// memory or with no cleared room; its caller then commits it.
-fn cut_named(host: &Host, kind: Kind, size: u64) -> Option<Buffer> {
+/// zeros in it as in a committed buffer. Its piece is counted in the
+/// ledger as `what` at the line that asked for it, as a committed buffer
+/// is. None past 32 MiB, for the card's mapped memory, for a device other
+/// than the run's host, in a refused memory or with no cleared room; its
+/// caller then commits it.
+#[track_caller]
+fn cut_named(host: &Host, kind: Kind, size: u64, what: &'static str) -> Option<Buffer> {
     let size = size.max(1);
     let taken = heaps::take_named(host, kind.place()?, size)?;
-    placed(host, kind, size, taken, "named ")
+    placed(host, kind, size, taken, Some(what))
 }
 
 /// A buffer of `kind` of `size` bytes placed at `cut` in `heap` on `host`,
-/// giving its piece back once destroyed, called a `what`buffer in a kept
-/// heap, mapped where the processor reaches its kind; none when the device
-/// refuses the placed buffer, its memory refused from then on, or when the
-/// buffer takes no tag.
+/// giving its piece back once destroyed, mapped where the processor reaches
+/// its kind; a named buffer, `named` naming what it is, counted in the
+/// ledger with its piece's bytes at the line that asked for it. None when
+/// the device refuses the placed buffer, its memory refused from then on,
+/// or when the buffer takes no tag.
+#[track_caller]
 fn placed(
     host: &Host,
     kind: Kind,
     size: u64,
     (cut, heap): (heaps::Cut, ID3D12Heap),
-    what: &'static str,
+    named: Option<&'static str>,
 ) -> Option<Buffer> {
     let (_, flags, state) = kind.shape();
     let description = description(size, flags);
@@ -296,7 +304,11 @@ fn placed(
     if !heaps::hold(&resource, cut) {
         return None;
     }
+    if let Some(what) = named {
+        super::ledger::hold(&resource, what, kind.on_card(), cut.bytes());
+    }
     crate::removal::name(&resource, || {
+        let what = if named.is_some() { "named " } else { "" };
         format!("Ravana's {kind:?} {what}buffer of {size} bytes in a kept heap")
     });
     finish(resource, kind, size)
@@ -311,7 +323,7 @@ fn placed(
 fn made(host: &Host, kind: Kind, size: u64, named: bool) -> Option<Buffer> {
     if named
         && super::keeper::on()
-        && let Some(buffer) = cut_named(host, kind, size)
+        && let Some(buffer) = cut_named(host, kind, size, maker_name(residency::Maker::Named))
     {
         return Some(buffer);
     }
@@ -330,7 +342,7 @@ fn made(host: &Host, kind: Kind, size: u64, named: bool) -> Option<Buffer> {
 #[track_caller]
 pub fn make_for(host: &Host, kind: Kind, size: u64, maker: residency::Maker) -> Option<Buffer> {
     if super::keeper::on()
-        && let Some(buffer) = cut_named(host, kind, size)
+        && let Some(buffer) = cut_named(host, kind, size, maker_name(maker))
     {
         return Some(buffer);
     }
@@ -359,7 +371,7 @@ pub fn committed(
 
 /// [`committed`], its residency counted under `maker`.
 #[track_caller]
-fn committed_as(
+pub fn committed_as(
     host: &Host,
     kind: Kind,
     size: u64,

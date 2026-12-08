@@ -1,12 +1,19 @@
 // What the host's builds read, written out on the card before them, one
 // dispatch a geometry: the console's formats the host builds from none of,
-// in formats it does, and the title's own indices and float positions,
-// copied. Each reads the geometry's bytes at BIAS bytes into t0 and writes
-// from the start of u0. Every index pass makes a triangle naming a vertex
-// at or past LIMIT, the geometry's vertex count, 0 0 0, and every position
-// pass makes a vertex with a component not finite or past 1e10 three NaNs,
-// which a build takes for an inactive triangle: a build is never given an
-// index past the vertices it is told of nor a position it cannot bound.
+// in formats it does, and the title's own indices and positions, copied.
+// Each reads the geometry's bytes at BIAS bytes into t0, never past LENGTH
+// bytes there, and writes from the start of u0. Every index pass makes a
+// triangle naming a vertex at or past LIMIT, the geometry's vertex count,
+// or one whose bytes it cannot read, 0 0 0. A position pass finds a vertex
+// out of bounds where a component is not finite or past 1e6, or where its
+// bytes cannot be read: with KEEP clear, a structure that takes no
+// updates, it writes three NaNs, which a build takes for an inactive
+// triangle; with KEEP set, a structure built for updates or an update, it
+// writes the geometry's first vertex, or the origin where that is out of
+// bounds too, so no triangle is inactive and none turns active or inactive
+// between a build and its updates, which DXR forbids. A build is never
+// given an index past the vertices it is told of nor a position it cannot
+// bound.
 //
 // UNPACK_INDICES: a packed index buffer. Its 12-byte head holds the count
 // of 16-byte block records in the low 17 bits of its first dword and the
@@ -15,8 +22,9 @@
 // bits 21-31), then 16-bit indices, of which a block's first is bit 14 of
 // its record's first dword over the low 16 bits of its second. Written as
 // 16-bit indices, two triangles a thread in three whole dwords so that no
-// two threads write one dword; a triangle past the dwords is 0 0 0, the
-// second of an odd last pair too, and SWAP turns corners 0 and 2.
+// two threads write one dword; a triangle past the dwords, or naming a
+// block past the records, is 0 0 0, the second of an odd last pair too,
+// and STEP turns corners 0 and 2.
 //
 // UNPACK_POSITIONS: quantised positions. A 32-byte head comes before the
 // vertices: the offset's three floats and an order, then the scale's three
@@ -32,14 +40,23 @@
 //
 // COPY_POSITIONS: three 32-bit floats a vertex, STEP bytes apart, written
 // as three floats a vertex.
+//
+// COPY_HALVES: three 16-bit floats a vertex, or two with TWO set and z 0,
+// STEP bytes apart, written as three 32-bit floats a vertex.
 
-#define SIGNATURE "RootConstants(num32BitConstants = 4, b0), SRV(t0), UAV(u0)"
+#define SIGNATURE "RootConstants(num32BitConstants = 6, b0), SRV(t0), UAV(u0)"
 
-// The bits of a float's magnitude past which it is not finite or past 1e10.
-#define FAR 0x501502F9u
+// The bits of a float's magnitude past which it is not finite or past 1e6.
+#define FAR 0x49742400u
 
 // A quiet NaN.
 #define QUIET_NAN 0x7FC00000u
+
+// MODE's bit asking a vertex out of bounds be kept, not made NaN.
+#define KEEP 1u
+
+// MODE's bit telling two 16-bit floats a vertex.
+#define TWO 2u
 
 cbuffer Asked : register(b0)
 {
@@ -47,60 +64,142 @@ cbuffer Asked : register(b0)
     uint STEP;
     uint BIAS;
     uint LIMIT;
+    uint MODE;
+    uint LENGTH;
 };
 
 ByteAddressBuffer source : register(t0);
 RWByteAddressBuffer written : register(u0);
+
+bool readable(uint at, uint bytes)
+{
+    return at <= LENGTH && bytes <= LENGTH - at;
+}
+
+uint safe(uint at, uint bytes)
+{
+    return readable(at, bytes) ? at : 0u;
+}
 
 uint3 within(uint3 corner)
 {
     return any(corner >= LIMIT) ? uint3(0u, 0u, 0u) : corner;
 }
 
-uint3 bounded(uint3 bits)
+bool far(uint3 bits)
 {
-    return any((bits & 0x7FFFFFFFu) > FAR) ? uint3(QUIET_NAN, QUIET_NAN, QUIET_NAN) : bits;
+    return any((bits & 0x7FFFFFFFu) > FAR);
+}
+
+uint3 bounded(uint3 bits, uint3 first)
+{
+    uint3 kept = far(first) ? uint3(0u, 0u, 0u) : first;
+    uint3 out_of_bounds = (MODE & KEEP) == 0u ? uint3(QUIET_NAN, QUIET_NAN, QUIET_NAN) : kept;
+    return far(bits) ? out_of_bounds : bits;
 }
 
 uint half_at(uint at)
 {
     uint place = BIAS + at;
-    return (source.Load(place & ~3u) >> ((place & 2u) * 8u)) & 0xFFFFu;
+    return (source.Load(safe(place & ~3u, 4u)) >> ((place & 2u) * 8u)) & 0xFFFFu;
 }
 
-uint3 corners(uint which, uint first, uint words)
+bool half_readable(uint at)
 {
-    if (which >= COUNT || which >= words)
+    return readable((BIAS + at) & ~3u, 4u);
+}
+
+uint3 corners(uint which, uint first, uint2 counts)
+{
+    uint blocks = counts.x;
+    uint words = counts.y;
+    uint3 found = uint3(0u, 0u, 0u);
+    [branch] if (which < COUNT && which < words && readable(BIAS + first + 4u * which, 4u))
     {
-        return uint3(0u, 0u, 0u);
+        uint word = source.Load(safe(BIAS + first + 4u * which, 4u));
+        uint block = word >> 21;
+        [branch] if (block < blocks && readable(BIAS + 12u + 16u * block, 8u))
+        {
+            uint2 record = source.Load2(safe(BIAS + 12u + 16u * block, 8u));
+            uint base = (((record.x >> 14) & 1u) << 16) | (record.y & 0xFFFFu);
+            uint indices = first + 4u * words;
+            uint3 corner = uint3(word & 0x7Fu, (word >> 7) & 0x7Fu, (word >> 14) & 0x7Fu);
+            if (STEP != 0u)
+            {
+                corner = corner.zyx;
+            }
+            uint3 at = indices + 2u * (base + corner);
+            [branch] if (half_readable(at.x) && half_readable(at.y) && half_readable(at.z))
+            {
+                found = within(uint3(half_at(at.x), half_at(at.y), half_at(at.z)));
+            }
+        }
     }
-    uint word = source.Load(BIAS + first + 4u * which);
-    uint2 record = source.Load2(BIAS + 12u + 16u * (word >> 21));
-    uint base = (((record.x >> 14) & 1u) << 16) | (record.y & 0xFFFFu);
-    uint indices = first + 4u * words;
-    uint3 corner = uint3(word & 0x7Fu, (word >> 7) & 0x7Fu, (word >> 14) & 0x7Fu);
-    if (STEP != 0u)
-    {
-        corner = corner.zyx;
-    }
-    return within(uint3(
-        half_at(indices + 2u * (base + corner.x)),
-        half_at(indices + 2u * (base + corner.y)),
-        half_at(indices + 2u * (base + corner.z))));
+    return found;
 }
 
 uint3 triangle16(uint which)
 {
-    if (which >= COUNT)
+    uint3 found = uint3(0u, 0u, 0u);
+    [branch] if (which < COUNT && readable(BIAS + 6u * which, 6u) && half_readable(6u * which + 4u))
     {
-        return uint3(0u, 0u, 0u);
+        found = within(uint3(half_at(6u * which), half_at(6u * which + 2u), half_at(6u * which + 4u)));
     }
-    return within(uint3(half_at(6u * which), half_at(6u * which + 2u), half_at(6u * which + 4u)));
+    return found;
 }
 
 void put_pair(uint pair, uint3 a, uint3 b)
 {
     written.Store3(12u * pair, uint3(a.x | (a.y << 16), a.z | (b.x << 16), b.y | (b.z << 16)));
+}
+
+uint3 quantised(uint vertex)
+{
+    uint3 found = uint3(QUIET_NAN, QUIET_NAN, QUIET_NAN);
+    [branch] if (readable(BIAS, 32u) && readable(BIAS + 32u + STEP * vertex, 8u))
+    {
+        uint4 head = source.Load4(safe(BIAS, 16u));
+        float3 offset = asfloat(head.xyz);
+        float3 scale = asfloat(source.Load3(safe(BIAS + 16u, 12u)));
+        uint2 bits = source.Load2(safe(BIAS + 32u + STEP * vertex, 8u));
+        float3 value = float3(
+            float(bits.x >> 8),
+            float(((bits.y & 0xFFFFu) << 8) | (bits.x & 0xFFu)),
+            float(bits.y >> 16));
+        float3 place = value * scale + offset;
+        float3 ordered = head.w == 0u ? place.zyx : (head.w == 1u ? place.yzx : place);
+        found = asuint(ordered);
+    }
+    return found;
+}
+
+uint3 floats(uint vertex)
+{
+    uint at = BIAS + STEP * vertex;
+    uint3 bits = uint3(QUIET_NAN, QUIET_NAN, QUIET_NAN);
+    [branch] if (readable(at, 12u))
+    {
+        bits = source.Load3(safe(at, 12u));
+    }
+    return bits;
+}
+
+uint3 halves(uint vertex)
+{
+    uint at = STEP * vertex;
+    bool two = (MODE & TWO) != 0u;
+    uint last = two ? at + 2u : at + 4u;
+    uint3 found = uint3(QUIET_NAN, QUIET_NAN, QUIET_NAN);
+    [branch] if (half_readable(at) && half_readable(at + 2u) && half_readable(last))
+    {
+        uint third = 0u;
+        [branch] if (!two)
+        {
+            third = asuint(f16tof32(half_at(at + 4u)));
+        }
+        found = uint3(asuint(f16tof32(half_at(at))), asuint(f16tof32(half_at(at + 2u))), third);
+    }
+    return found;
 }
 
 [RootSignature(SIGNATURE)]
@@ -112,10 +211,13 @@ void unpack_indices(uint3 id : SV_DispatchThreadID)
     {
         return;
     }
-    uint blocks = source.Load(BIAS) & 0x1FFFFu;
-    uint words = source.Load(BIAS + 4u);
-    uint first = 12u + 16u * blocks;
-    put_pair(pair, corners(2u * pair, first, words), corners(2u * pair + 1u, first, words));
+    uint2 counts = uint2(0u, 0u);
+    [branch] if (readable(BIAS, 8u))
+    {
+        counts = uint2(source.Load(safe(BIAS, 4u)) & 0x1FFFFu, source.Load(safe(BIAS + 4u, 4u)));
+    }
+    uint first = 12u + 16u * counts.x;
+    put_pair(pair, corners(2u * pair, first, counts), corners(2u * pair + 1u, first, counts));
 }
 
 [RootSignature(SIGNATURE)]
@@ -127,17 +229,7 @@ void unpack_positions(uint3 id : SV_DispatchThreadID)
     {
         return;
     }
-    uint4 head = source.Load4(BIAS);
-    float3 offset = asfloat(head.xyz);
-    float3 scale = asfloat(source.Load3(BIAS + 16u));
-    uint2 bits = source.Load2(BIAS + 32u + STEP * vertex);
-    float3 value = float3(
-        float(bits.x >> 8),
-        float(((bits.y & 0xFFFFu) << 8) | (bits.x & 0xFFu)),
-        float(bits.y >> 16));
-    float3 place = value * scale + offset;
-    float3 ordered = head.w == 0u ? place.zyx : (head.w == 1u ? place.yzx : place);
-    written.Store3(12u * vertex, bounded(asuint(ordered)));
+    written.Store3(12u * vertex, bounded(quantised(vertex), quantised(0u)));
 }
 
 [RootSignature(SIGNATURE)]
@@ -161,7 +253,13 @@ void copy_indices32(uint3 id : SV_DispatchThreadID)
     {
         return;
     }
-    written.Store3(12u * which, within(source.Load3(BIAS + 12u * which)));
+    uint at = BIAS + 12u * which;
+    uint3 corner = uint3(0u, 0u, 0u);
+    [branch] if (readable(at, 12u))
+    {
+        corner = within(source.Load3(safe(at, 12u)));
+    }
+    written.Store3(12u * which, corner);
 }
 
 [RootSignature(SIGNATURE)]
@@ -173,5 +271,17 @@ void copy_positions(uint3 id : SV_DispatchThreadID)
     {
         return;
     }
-    written.Store3(12u * vertex, bounded(source.Load3(BIAS + STEP * vertex)));
+    written.Store3(12u * vertex, bounded(floats(vertex), floats(0u)));
+}
+
+[RootSignature(SIGNATURE)]
+[numthreads(64, 1, 1)]
+void copy_halves(uint3 id : SV_DispatchThreadID)
+{
+    uint vertex = id.x;
+    if (vertex >= COUNT)
+    {
+        return;
+    }
+    written.Store3(12u * vertex, bounded(halves(vertex), halves(0u)));
 }

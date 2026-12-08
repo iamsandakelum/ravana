@@ -1088,3 +1088,62 @@ pub(super) fn guarded_as_made(got: &[u32], lane: u32, scrub: bool, packed: u32) 
     };
     got.len() == 4 && made(got[0]) && made(got[1]) && beside && got[3] == packed
 }
+
+/// The words making, in the four VGPRs from `channels`, the dwords the
+/// NaN guard's test of masked writes stores, with no branch round them:
+/// the integer -1 with 0 times infinity, a NaN, worked out over it in the
+/// lanes whose VGPR `lane` is even; 1 times infinity with that NaN worked
+/// out over it there; -1 with the NaN moved over it there; and `packed`'s
+/// two words put together by an integer or. The floats are made in the
+/// three VGPRs from `temps`.
+pub(super) fn kept_channels(
+    channels: u32,
+    temps: u32,
+    lane: u32,
+    [high, low]: [u32; 2],
+) -> Vec<u32> {
+    vec![
+        vop1("v_mov_b32", temps, LITERAL),
+        0x7F80_0000,
+        vop2("v_mul_f32", temps + 1, int(0), temps),
+        vop2("v_and_b32", temps + 2, int(1), lane),
+        vopc("v_cmp_eq_u32", int(0), temps + 2),
+        vop1("v_mov_b32", channels, LITERAL),
+        u32::MAX,
+        vop2("v_mul_f32", channels + 1, ONE, temps),
+        vop1("v_mov_b32", channels + 2, LITERAL),
+        u32::MAX,
+        vop1("v_mov_b32", channels + 3, LITERAL),
+        high,
+        vop2("v_or_b32", channels + 3, LITERAL, channels + 3),
+        low,
+        sop1("s_and_saveexec_b32", GUARD_SAVED, VCC_CODE),
+        vop2("v_mul_f32", channels, int(0), temps),
+        vop2("v_mul_f32", channels + 1, int(0), temps),
+        vop1("v_mov_b32", channels + 2, vgpr(temps + 1)),
+        sop2("s_or_b32", EXEC_CODE, EXEC_CODE, GUARD_SAVED),
+    ]
+}
+
+/// Whether `got`, the four floats a store of [`kept_channels`] wrote as
+/// read back, is what the lane of parity `lane` must hold: where the NaN
+/// went over -1, the NaN in even lanes and -1 in odd ones, scrubbing or
+/// not; where it went over the infinity, 0 where the switches `scrub`,
+/// else the NaN in even lanes and the infinity in odd ones; and the packed
+/// word `packed`.
+pub(super) fn kept_as_made(got: &[u32], lane: u32, scrub: bool, packed: u32) -> bool {
+    let &[over_marker, over_float, moved, packed_word] = got else {
+        return false;
+    };
+    let even = lane.is_multiple_of(2);
+    let nan = |dword: u32| f32::from_bits(dword).is_nan();
+    let kept = |dword: u32| if even { nan(dword) } else { dword == u32::MAX };
+    let float = if scrub {
+        over_float == 0
+    } else if even {
+        nan(over_float)
+    } else {
+        over_float == 0x7F80_0000
+    };
+    kept(over_marker) && float && kept(moved) && packed_word == packed
+}

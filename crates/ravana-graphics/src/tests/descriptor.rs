@@ -1776,7 +1776,7 @@ fn token_records_round_trip() {
 /// with success.
 #[test]
 fn token_views_are_recorded_whole() {
-    crate::resource::events::TESTED.store(true, std::sync::atomic::Ordering::Relaxed);
+    crate::resource::events::TESTED.set(true);
     let token = tokens::TOKEN_BIT | 3 << 24 | 9;
     let mut resource = [0_u32; 14];
     resource[0] = 3;

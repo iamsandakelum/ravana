@@ -1,12 +1,13 @@
 //! Translations kept on disk, so each container is translated once for a
 //! translator build, its switches and its host: one file a container, in
 //! 256 folders by the first byte of the container's digest,
-//! `host-programs/<byte>/<digest>.bin` under the cache, beside the earlier
-//! translator's own folders. `host-programs/translator.txt` names the
-//! fingerprint the kept translations were made under; a cache made under
-//! another is set aside and deleted on a thread of its own before use.
-//! Refusals are kept too, so a refused container is not translated again
-//! until the fingerprint changes.
+//! `shaders/<fingerprint>/<byte>/<digest>.bin` under the cache, the
+//! fingerprint's folder named by 16 hex digits of its hash and holding
+//! `translator.txt`, which names it whole. The folders of the three
+//! fingerprints opened last are kept side by side, so going back to an
+//! earlier build or switch finds its translations; older ones are set aside
+//! and deleted on a thread of their own. Refusals are kept too, so a
+//! refused container is not translated again under the same fingerprint.
 //!
 //! ```text
 //! "RVPG", u32 version, u8 status (0 translated, 1 refused)
@@ -67,6 +68,12 @@ pub const MARK: &str = "translator.txt";
 /// The suffix of folders set aside to be deleted.
 const ASIDE: &str = ".aside-";
 
+/// The fingerprints whose folders are kept side by side.
+const KEPT: usize = 3;
+
+/// The hex digits of a fingerprint's folder name.
+const NAME_DIGITS: usize = 16;
+
 /// The status byte of a translation.
 const TRANSLATED: u8 = 0;
 
@@ -85,44 +92,47 @@ pub struct Cache {
 }
 
 impl Cache {
-    /// The kept translations under `cache` made under `fingerprint`: where
-    /// the folder's mark names another fingerprint, or none, the folder and
-    /// what earlier starts set aside are deleted on a thread of their own,
-    /// and the mark names this one.
+    /// The kept translations under `cache` made under `fingerprint`, in
+    /// their fingerprint's folder, whose mark is touched so it counts as
+    /// opened last. A fingerprint first seen gets its folder, a folder of
+    /// its name whose mark names another is set aside or else deleted now,
+    /// and the folders past the newest three are set aside with anything
+    /// loose; what is set aside, as what earlier starts set aside, is
+    /// deleted on a thread of its own. Translations kept loose, as before
+    /// each fingerprint had a folder, first go into the folder of the
+    /// fingerprint they name.
     ///
     /// # Errors
     ///
     /// Returns the file system's error when the folder or its mark cannot
     /// be made.
     pub fn open(cache: &Path, fingerprint: &str) -> std::io::Result<Self> {
-        let root = cache.join(FOLDER);
-        let aside: Vec<PathBuf> = std::fs::read_dir(cache)
-            .into_iter()
-            .flatten()
-            .flatten()
-            .map(|entry| entry.path())
-            .filter(|path| {
-                path.file_name()
-                    .and_then(|name| name.to_str())
-                    .is_some_and(|name| name.starts_with(FOLDER) && name.contains(ASIDE))
-            })
-            .collect();
-        delete_later(aside);
+        let top = cache.join(FOLDER);
+        delete_later(set_aside_before(cache));
+        settle_loose(&top);
+        let root = top.join(folder_name(fingerprint));
         let mark = root.join(MARK);
         let named = std::fs::read_to_string(&mark).ok();
-        if named.as_deref().map(str::trim) != Some(fingerprint) {
-            if root.exists() {
-                let renamed = cache.join(format!("{FOLDER}{ASIDE}{}", std::process::id()));
-                if std::fs::rename(&root, &renamed).is_ok() {
-                    delete_later(vec![renamed]);
-                } else {
-                    std::fs::remove_dir_all(&root)?;
+        match named.as_deref().map(str::trim) {
+            Some(named) if named == fingerprint => touch(&mark),
+            named => {
+                if named.is_some() {
+                    match set_aside(cache, &root) {
+                        Some(aside) => delete_later(vec![aside]),
+                        None => std::fs::remove_dir_all(&root)?,
+                    }
                 }
+                std::fs::create_dir_all(&root)?;
+                std::fs::write(&mark, fingerprint)?;
+                delete_later(past_kept(cache, &top));
             }
-            std::fs::create_dir_all(&root)?;
-            std::fs::write(&mark, fingerprint)?;
         }
         Ok(Self { root })
+    }
+
+    /// The folder the translations are kept in.
+    pub fn folder(&self) -> &Path {
+        &self.root
     }
 
     /// The file the translation of the container `data` is kept in.
@@ -264,10 +274,123 @@ fn delete_later(aside: Vec<PathBuf>) {
     let _ = std::thread::Builder::new()
         .name(String::from("ravana programs clearing"))
         .spawn(move || {
-            for folder in aside {
-                let _ = std::fs::remove_dir_all(folder);
+            for path in aside {
+                if path.is_dir() {
+                    let _ = std::fs::remove_dir_all(path);
+                } else {
+                    let _ = std::fs::remove_file(path);
+                }
             }
         });
+}
+
+/// What earlier opens set aside under `cache`.
+fn set_aside_before(cache: &Path) -> Vec<PathBuf> {
+    std::fs::read_dir(cache)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with(FOLDER) && name.contains(ASIDE))
+        })
+        .collect()
+}
+
+/// The name of the folder the translations made under `fingerprint` are
+/// kept in: 16 hex digits of its hash.
+fn folder_name(fingerprint: &str) -> String {
+    let mut hash = Hash128::new();
+    hash.bytes(fingerprint.as_bytes());
+    let mut name = hash.hex();
+    name.truncate(NAME_DIGITS);
+    name
+}
+
+/// Whether `name` is a fingerprint's folder's.
+fn is_folder_name(name: &str) -> bool {
+    name.len() == NAME_DIGITS && name.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+/// Moves translations kept loose in `top`, as before each fingerprint had
+/// a folder, into the folder of the fingerprint their mark names, entry by
+/// entry and the mark last, so another process moving them at once finds
+/// each entry gone; an entry that cannot be moved stays loose.
+fn settle_loose(top: &Path) {
+    let Ok(named) = std::fs::read_to_string(top.join(MARK)) else {
+        return;
+    };
+    let into = top.join(folder_name(named.trim()));
+    if std::fs::create_dir_all(&into).is_err() {
+        return;
+    }
+    let loose: Vec<PathBuf> = std::fs::read_dir(top)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name != MARK && !is_folder_name(name))
+        })
+        .collect();
+    for path in loose {
+        if let Some(name) = path.file_name() {
+            let _ = std::fs::rename(&path, into.join(name));
+        }
+    }
+    let _ = std::fs::rename(top.join(MARK), into.join(MARK));
+}
+
+/// Marks `mark` as opened now.
+fn touch(mark: &Path) {
+    let _ = std::fs::File::options()
+        .write(true)
+        .open(mark)
+        .and_then(|file| file.set_modified(std::time::SystemTime::now()));
+}
+
+/// Moves `path` under `cache` with a name of the set-aside, to be deleted;
+/// where it went, none when it could not be moved.
+fn set_aside(cache: &Path, path: &Path) -> Option<PathBuf> {
+    let name = path.file_name()?.to_str()?;
+    let aside = cache.join(format!("{FOLDER}{ASIDE}{}-{name}", std::process::id()));
+    std::fs::rename(path, &aside).ok().map(|()| aside)
+}
+
+/// Sets aside, under `cache`, the fingerprints' folders in `top` past the
+/// newest three by when each was opened last, and anything else there but
+/// a mark of translations still loose; what was set aside.
+fn past_kept(cache: &Path, top: &Path) -> Vec<PathBuf> {
+    let mut folders = Vec::new();
+    let mut aside = Vec::new();
+    for path in std::fs::read_dir(top)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| entry.path())
+    {
+        let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+            continue;
+        };
+        if is_folder_name(name) && path.is_dir() {
+            let opened = std::fs::metadata(path.join(MARK))
+                .and_then(|meta| meta.modified())
+                .ok();
+            folders.push((opened, path));
+        } else if name != MARK {
+            aside.push(path);
+        }
+    }
+    folders.sort_by_key(|(opened, _)| std::cmp::Reverse(*opened));
+    aside.extend(folders.into_iter().skip(KEPT).map(|(_, path)| path));
+    aside
+        .iter()
+        .filter_map(|path| set_aside(cache, path))
+        .collect()
 }
 
 /// The digest a container is kept by: its header's, or for data that is no
@@ -755,28 +878,67 @@ mod tests {
         assert_eq!(decode(&encode(&made)), Some(made));
     }
 
-    /// B9, the cache keyed by its fingerprint: what is kept under one
-    /// fingerprint is found under it again, refusals too, and opening the
-    /// cache under another fingerprint renews it, so nothing is found.
+    /// B9 and T8 F3, the cache keyed by its fingerprint: what is kept under
+    /// one fingerprint is found under it again, refusals too, and nothing of
+    /// it under another; going back finds it still, as the three
+    /// fingerprints opened last keep their folders side by side, and a
+    /// fourth sets aside the one opened longest ago, which then starts
+    /// afresh.
     #[test]
-    fn renews_under_another_fingerprint() {
+    fn keeps_three_fingerprints_side_by_side() {
         let folder =
             std::env::temp_dir().join(format!("ravana-programs-cache-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&folder);
         let data = b"not a container, so kept by its bytes' hash".to_vec();
         let other = b"another".to_vec();
-        let cache = Cache::open(&folder, "first").unwrap();
+        let open = |fingerprint: &str| {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            Cache::open(&folder, fingerprint).unwrap()
+        };
+        let cache = open("first");
         cache.store(&data, &Ok(program())).unwrap();
         let refused: Result<HostProgram, String> = Err(String::from("a reason"));
         cache.store(&other, &refused).unwrap();
-        let again = Cache::open(&folder, "first").unwrap();
+        let again = open("first");
         assert_eq!(again.load(&data), Some(Ok(program())));
-        assert_eq!(again.load(&other), Some(refused));
-        let renewed = Cache::open(&folder, "second").unwrap();
-        assert_eq!(renewed.load(&data), None);
-        assert_eq!(renewed.load(&other), None);
-        let mark = std::fs::read_to_string(folder.join(FOLDER).join(MARK)).unwrap();
+        assert_eq!(again.load(&other), Some(refused.clone()));
+        let second = open("second");
+        assert_eq!(second.load(&data), None);
+        assert_eq!(second.load(&other), None);
+        let mark = std::fs::read_to_string(second.folder().join(MARK)).unwrap();
         assert_eq!(mark, "second");
+        second.store(&data, &refused).unwrap();
+        assert_eq!(open("first").load(&data), Some(Ok(program())));
+        assert_eq!(open("third").load(&data), None);
+        let fourth = open("fourth");
+        assert!(!second.folder().exists());
+        assert_eq!(fourth.load(&data), None);
+        assert_eq!(open("first").load(&other), Some(refused));
+        assert_eq!(open("second").load(&data), None);
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    /// Translations kept loose, as before each fingerprint had a folder,
+    /// go into the folder of the fingerprint their mark names with
+    /// whatever lay beside them, and are found under it.
+    #[test]
+    fn moves_loose_translations_into_their_folder() {
+        let folder =
+            std::env::temp_dir().join(format!("ravana-programs-loose-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        let data = b"kept loose".to_vec();
+        let loose = Cache {
+            root: folder.join(FOLDER),
+        };
+        std::fs::create_dir_all(&loose.root).unwrap();
+        std::fs::write(loose.root.join(MARK), "first").unwrap();
+        loose.store(&data, &Ok(program())).unwrap();
+        std::fs::write(loose.root.join("all-kept.txt"), "1\n").unwrap();
+        let cache = Cache::open(&folder, "first").unwrap();
+        assert_eq!(cache.load(&data), Some(Ok(program())));
+        assert!(cache.folder().join("all-kept.txt").is_file());
+        assert!(!folder.join(FOLDER).join(MARK).exists());
+        assert_eq!(std::fs::read_dir(folder.join(FOLDER)).unwrap().count(), 1);
         let _ = std::fs::remove_dir_all(&folder);
     }
 

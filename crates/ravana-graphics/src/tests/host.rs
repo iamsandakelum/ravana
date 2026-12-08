@@ -1083,10 +1083,10 @@ fn mapping_waits_share_runs() {
     assert_eq!(covered, asked);
 }
 
-/// On the card, new memory made resident by hand is counted by what it was
-/// made for: an upload buffer for lists under uploads, a write-back one for
-/// lists under buffers for lists, one descriptors may name under named, and
-/// a window's buffer under windows.
+/// On the card, new committed memory made resident by hand is counted by
+/// what it was made for: an upload buffer for lists under uploads, a
+/// write-back one for lists under buffers for lists, one descriptors may
+/// name under named, and a window's buffer under windows.
 #[test]
 fn residency_is_counted_by_maker() {
     use crate::memory::factory::{self, Kind};
@@ -1103,8 +1103,8 @@ fn residency_is_counted_by_maker() {
     let made = [
         factory::committed(host, Kind::Upload, 64 << 10, (false, true)),
         factory::committed(host, Kind::WriteBack, 64 << 10, (false, true)),
-        factory::make(host, Kind::Shared, 64 << 10),
-        factory::make_for(host, Kind::Shared, 64 << 10, Maker::Window),
+        factory::committed(host, Kind::Shared, 64 << 10, (true, true)),
+        factory::committed_as(host, Kind::Shared, 64 << 10, (true, true), Maker::Window),
     ];
     assert!(made.iter().all(Option::is_some));
     let after = makers.map(made_by);
@@ -1285,21 +1285,23 @@ fn fetches_go_on_a_copy_queue_while_flying() {
     crate::memory::table::unregister(start, object);
 }
 
-/// On the card, memory given a residency priority takes it: a block of
-/// texture copies given the low one and a target given the high one are
-/// each counted, and the device's own value for each is the system's low
-/// and high, the normal priority left to memory given none.
+/// On the card, committed memory given a residency priority takes it: a
+/// block of texture copies given the low one and a target given the high
+/// one are each counted, and the device's own value for each is the
+/// system's low and high, the normal priority left to memory given none.
+/// Only committed memory and heaps take a priority, never a buffer placed
+/// in a heap, so the buffers here are committed whatever named heaps hold.
 #[test]
 fn memory_takes_its_residency_priority() {
-    use crate::memory::factory::{Kind, make};
+    use crate::memory::factory::{Kind, committed};
     use crate::residency::{Priority, prioritise, prioritised};
     use windows::Win32::Graphics::Direct3D12::ID3D12Pageable;
     let _turn = CARD.lock().unwrap_or_else(PoisonError::into_inner);
     let Some(host) = crate::host::host() else {
         return;
     };
-    let low = make(host, Kind::Unordered, 1 << 16).unwrap();
-    let high = make(host, Kind::Unordered, 1 << 16).unwrap();
+    let low = committed(host, Kind::Unordered, 1 << 16, (true, true)).unwrap();
+    let high = committed(host, Kind::Unordered, 1 << 16, (true, true)).unwrap();
     let before = prioritised();
     for (buffer, priority) in [(&low, Priority::Low), (&high, Priority::High)] {
         let pageable: ID3D12Pageable = buffer.resource.cast().unwrap();

@@ -215,10 +215,17 @@ impl Attempt<'_> {
     /// zero sign, so is a product of factors that cannot be infinite or a
     /// NaN, or one with a nonzero number that is a constant, and a factor
     /// that cannot be infinite is the only one tested; with it, the factor
-    /// that is not such a constant is the only one tested.
-    pub(super) fn legacy(&mut self, a: dxil::Value, b: dxil::Value) -> dxil::Value {
+    /// that is not such a constant is the only one tested. Where no use can
+    /// show the product's sign of zero, `sign_dead`, it is made as without
+    /// an exact zero sign.
+    pub(super) fn legacy(
+        &mut self,
+        a: dxil::Value,
+        b: dxil::Value,
+        sign_dead: bool,
+    ) -> dxil::Value {
         let product = self.binary(Binary::FMul, a, b);
-        match self.legacy_zero(a, b) {
+        match self.legacy_zero(a, b, sign_dead) {
             Some(none) => {
                 let zero = self.float_constant(0);
                 self.select(none, zero, product)
@@ -232,14 +239,14 @@ impl Attempt<'_> {
     /// whatever the other, added to `c`. Both factors are taken as +0
     /// where the legacy product is +0, so the host's multiply-add adds
     /// exactly +0 to `c` there; elsewhere they go in as they are, as far as
-    /// the host facts allow as [`Self::legacy`] says.
+    /// the host facts allow as [`Self::legacy`] says, `sign_dead` where no
+    /// use can show the sum's sign of zero.
     pub(super) fn legacy_mad(
         &mut self,
-        a: dxil::Value,
-        b: dxil::Value,
-        c: dxil::Value,
+        [a, b, c]: [dxil::Value; 3],
+        sign_dead: bool,
     ) -> dxil::Value {
-        match self.legacy_zero(a, b) {
+        match self.legacy_zero(a, b, sign_dead) {
             Some(none) => {
                 let zero = self.float_constant(0);
                 let [first, second] = [a, b].map(|x| self.select(none, zero, x));
@@ -252,8 +259,13 @@ impl Attempt<'_> {
     /// Where the legacy product of `a` and `b` is +0 and the host's product
     /// may not be: a test that holds where a factor is 0, made as
     /// [`Self::legacy`] says; none where the host facts let the plain
-    /// product stand for it.
-    fn legacy_zero(&mut self, a: dxil::Value, b: dxil::Value) -> Option<dxil::Value> {
+    /// product stand for it, its zero's sign kept exact unless `sign_dead`.
+    fn legacy_zero(
+        &mut self,
+        a: dxil::Value,
+        b: dxil::Value,
+        sign_dead: bool,
+    ) -> Option<dxil::Value> {
         let zero = self.float_constant(0);
         let forms = self.host.float_forms;
         if forms & LEGACY == 0 {
@@ -271,7 +283,7 @@ impl Attempt<'_> {
                 .f32_value(x)
                 .is_some_and(|constant| constant != 0.0 && constant.is_finite())
         });
-        let tested = if forms & ZERO_SIGN != 0 {
+        let tested = if forms & ZERO_SIGN != 0 && !sign_dead {
             if number_a {
                 b
             } else if number_b {

@@ -426,13 +426,14 @@ impl LineWork for LineJob {
         )
     }
 
-    fn take_along(&mut self, next: Self) -> Result<bool, Self> {
+    fn take_along(&mut self, mut next: Self) -> Result<bool, Self> {
         let most = joins();
         let across = next.queue != self.queue;
         let allowed = !across || (across_on() && matches!(next.work, Work::Run(_)));
         if most.0 < 2 || !allowed || !self.work.takes(&next.work, most) {
             return Err(next);
         }
+        next.taken_out();
         if matches!(self.work, Work::Run(_)) {
             let placeholder = Work::Joined {
                 run: Run::default(),
@@ -504,6 +505,18 @@ impl LineWork for LineJob {
 
     fn marked(&mut self, mark: u64) {
         handoff::give_mark(mark);
+    }
+
+    fn taken_out(&mut self) {
+        match &mut self.work {
+            Work::Fence { .. } | Work::Memory { .. } => crate::list::ahead::wait_went(self.queue),
+            Work::Run(run) => run.waits_went(crate::list::ahead::went(self.queue)),
+            Work::Joined { .. }
+            | Work::Signal { .. }
+            | Work::Map(_)
+            | Work::Present(_)
+            | Work::Lists { .. } => {}
+        }
     }
 
     fn expand(self) -> Vec<Self> {
@@ -768,27 +781,30 @@ pub(crate) fn place() {
 /// their PC sides taken from the title's lists now and `host`'s fresh ones
 /// left in their place: the lists before the first one cut at a wait as
 /// one run, the rest part by part, each part behind the memory waits
-/// gathered before it; then waits for room. The first 8 submissions put
-/// in parts are logged.
+/// gathered before it, every side given the write log's stamp of the
+/// submit and a run with no parts asked ahead (`crate::list::ahead`); then
+/// waits for room. The first 8 submissions put in parts are logged.
 pub(crate) fn submit(queue: usize, titles: &[&List], host: &Host) {
     let Some(line) = line() else {
         return;
     };
+    let stamp = crate::list::ahead::submitted();
     let first = titles
         .iter()
         .position(|list| handoff::is_cut(list))
         .unwrap_or(titles.len());
     let put = Instant::now();
-    let run = if first > 0 {
+    let mut run = if first > 0 {
         handoff::whole(&titles[..first], host)
     } else {
         Run::default()
     };
-    let parts = if first < titles.len() {
+    let mut parts = if first < titles.len() {
         handoff::in_parts(&titles[first..], host)
     } else {
         Vec::new()
     };
+    crate::list::ahead::given(stamp, &mut run, &mut parts);
     if !parts.is_empty() && PARTS_LOGGED.fetch_add(1, Ordering::Relaxed) < PARTS_TOLD {
         let waits: usize = parts.iter().map(|(waits, _)| waits.len()).sum();
         tracing::debug!(target: "d3d12", lists = titles.len() - first, parts = parts.len(), waits, "a submission goes into the line part by part");
@@ -810,8 +826,10 @@ pub(crate) fn submit(queue: usize, titles: &[&List], host: &Host) {
 /// Puts into the line, for the queue at `queue`, a submission of the
 /// lists at `lists`, by address, whose calls are written down: each list's
 /// stream gives its PC side once the calls before are applied, on `host`,
-/// and the line holds the submission until every one has, counted as one
-/// submission until then; then waits for room as [`submit`] does.
+/// given the write log's stamp of the submit, and the line holds the
+/// submission until every one has, counted as one submission until then,
+/// the last asking ahead what they refresh; then waits for room as
+/// [`submit`] does.
 ///
 /// # Safety
 ///
@@ -820,7 +838,8 @@ pub(crate) unsafe fn submit_written(queue: usize, lists: &[usize], host: &'stati
     let Some(line) = line() else {
         return;
     };
-    let gathering = unsafe { handoff::gather(lists, host) };
+    let stamp = crate::list::ahead::submitted();
+    let gathering = unsafe { handoff::gather(lists, host, stamp) };
     let put = Instant::now();
     let before = UNDONE.fetch_add(1, Ordering::AcqRel);
     tally(Count::Depth, before);

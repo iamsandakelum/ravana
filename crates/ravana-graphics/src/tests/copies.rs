@@ -1366,11 +1366,7 @@ fn staging_past_its_cap_waits_for_flights() {
     ask_and_read(host, first.expose_provenance(), &backs[0].resource);
     let holding = staging::held();
     let watcher = std::thread::spawn(move || {
-        let began = std::time::Instant::now();
-        while !staging::waiting() && began.elapsed() < std::time::Duration::from_secs(5) {
-            std::thread::sleep(std::time::Duration::from_millis(1));
-        }
-        let seen = staging::waiting();
+        let seen = staging::wait_until_waiting(std::time::Duration::from_secs(5));
         drop(relay);
         seen
     });

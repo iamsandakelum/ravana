@@ -14,16 +14,18 @@ use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_CURRENT_SIZE,
-    D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC,
+    D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC, D3D12_RAYTRACING_GEOMETRY_DESC,
+    D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES,
 };
 
+use super::book::submitted;
 use super::nameless::Why;
 use super::slabs::{Need, beyond, fitting, give_range, let_go, scratch_size, take_range};
 use super::{
     ALLOW_COMPACTION, ALLOW_UPDATE, BLOCKS, BOOK, BUILDS, COMPACTED, COPIED_FLOATS, COPIED_INDICES,
-    COUNTS, GIVEN, Inputs, Instances, Job, PAST, Refusal, TOP_ALIKE, TOP_BUILDS, TOP_INSTANCES,
-    Triangles, UNCOMPACTED, UNPACKED_INDICES, UNPACKED_POSITIONS, UPDATE, UPDATES, at, block_made,
-    bounded_transform, given_back, overlapping, record_copy, record_jobs, shape_of,
+    COUNTS, GIVEN, Inputs, Instances, Job, PAST, Positions, Ready, Refusal, TOP_ALIKE, TOP_BUILDS,
+    TOP_INSTANCES, Triangles, UNCOMPACTED, UNPACKED_INDICES, UNPACKED_POSITIONS, UPDATE, UPDATES,
+    at, block_made, bounded_transform, given_back, overlapping, record_copy, record_jobs, shape_of,
 };
 use crate::list::host::HostList;
 use crate::memory::factory::{Kind, make};
@@ -155,9 +157,11 @@ fn transforms_past_bounds_become_zeros() {
 }
 
 /// The host builds from 16 and 32-bit indices or none, and from the
-/// position formats of DXR 1.1 with their components' bytes; the
-/// console's packed indices as 16-bit ones and its quantised positions of
-/// 8 bytes once unpacked; other formats are refused.
+/// position formats of DXR 1.1 with their components' bytes, positions of
+/// 32-bit floats copied as they are and of two or four 16-bit floats as
+/// three 32-bit ones; the console's packed indices as 16-bit ones and its
+/// quantised positions of 8 bytes once unpacked; other formats are
+/// refused.
 #[test]
 fn formats_the_host_builds_from() {
     let triangles = |index_format, vertex_format| Triangles {
@@ -171,7 +175,7 @@ fn formats_the_host_builds_from() {
             (
                 sizes,
                 (shape.component, shape.vertex_bytes),
-                (shape.packed, shape.quantised),
+                (shape.packed, shape.positions == Positions::Quantised),
             )
         })
     };
@@ -183,6 +187,31 @@ fn formats_the_host_builds_from() {
     assert_eq!(read(57, 16), Ok(((57, 2), (4, 8), (false, true))));
     assert_eq!(read(41, 6), Err(Refusal::Format));
     assert_eq!(read(57, 2), Err(Refusal::Format));
+    let copied =
+        |vertex_format| shape_of(&triangles(57, vertex_format)).map(|shape| shape.positions);
+    assert_eq!(copied(6), Ok(Positions::Floats));
+    assert_eq!(copied(10), Ok(Positions::Halves));
+    assert_eq!(copied(34), Ok(Positions::Halves));
+    assert_eq!(copied(35), Ok(Positions::Plain));
+}
+
+/// What an update must find alike holds the title address of each
+/// geometry's indices, spec 15 3.5.5: two bottom levels alike but for
+/// where their indices lie differ, so an update from one to the other is
+/// built whole; the same address gives the same shape.
+#[test]
+fn an_update_needs_its_indices_where_they_were() {
+    let geometry = D3D12_RAYTRACING_GEOMETRY_DESC {
+        Type: D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES,
+        ..D3D12_RAYTRACING_GEOMETRY_DESC::default()
+    };
+    let ready = |indices: u64| Ready {
+        geometries: vec![geometry],
+        topology: vec![indices],
+        ..Ready::default()
+    };
+    assert_eq!(ready(0x1000).shape(), ready(0x1000).shape());
+    assert_ne!(ready(0x1000).shape(), ready(0x2000).shape());
 }
 
 /// A structure whose bytes meet another's ends it: the one before it that
@@ -264,6 +293,27 @@ fn job(destination: u64, flags: u32, source: u64, inputs: Inputs) -> Job {
     }
 }
 
+/// Records `jobs` on `list` of `host`, rehydrates when `rehydrate`, as
+/// [`record_jobs`] does, and sends what they did to the book, as a
+/// submission does.
+fn recorded(host: &crate::host::Host, list: &mut HostList, jobs: &[Job], rehydrate: bool) {
+    record_jobs(host, list, jobs, rehydrate);
+    submitted(list);
+}
+
+/// Records on `list` of `host` a copy of the structure at title address
+/// `from` to `to`, a compaction when `compact`, as [`record_copy`] does,
+/// and sends it to the book, as a submission does.
+fn copied_now(
+    host: &crate::host::Host,
+    list: &mut HostList,
+    (to, from): (u64, u64),
+    compact: bool,
+) {
+    record_copy(host, list, (to, from), compact);
+    submitted(list);
+}
+
 /// The sizes the card gives the structures at title addresses `built`,
 /// asked at the end of `list`, which is run and let go.
 fn sizes_on_the_card(host: &crate::host::Host, mut list: HostList, built: &[u64]) -> Vec<u64> {
@@ -326,7 +376,7 @@ fn structures_are_built_on_the_card() {
         job(top, 0, 0, laid(&instances)),
         job(bottom, ALLOW_UPDATE, 0, Inputs::Bottom(vec![triangles])),
     ];
-    record_jobs(host, &mut list, &jobs, false);
+    recorded(host, &mut list, &jobs, false);
     assert_eq!(COUNTS[TOP_BUILDS].load(Ordering::Relaxed), tops + 1);
     assert_eq!(COUNTS[TOP_INSTANCES].load(Ordering::Relaxed), named + 2);
     assert_eq!(COUNTS[TOP_ALIKE].load(Ordering::Relaxed), alike);
@@ -334,8 +384,8 @@ fn structures_are_built_on_the_card() {
     assert!(!bottom_top && at(top).unwrap().1);
     {
         let book = BOOK.lock().unwrap_or_else(PoisonError::into_inner);
-        let holds = &book.get(&top).unwrap().holds;
-        assert!(holds.iter().any(|range| range.gpu() == bottom_gpu));
+        let held = book.get(&top).unwrap().held.clone().unwrap();
+        assert!(held.ranges().contains(&bottom_gpu));
     }
     let update = job(
         bottom,
@@ -343,7 +393,7 @@ fn structures_are_built_on_the_card() {
         bottom,
         Inputs::Bottom(vec![triangles]),
     );
-    record_jobs(host, &mut list, &[update], false);
+    recorded(host, &mut list, &[update], false);
     assert_eq!(at(bottom).unwrap().0, bottom_gpu);
     assert_eq!(COUNTS[UPDATES].load(Ordering::Relaxed), updates + 1);
     let builds = COUNTS[BUILDS].load(Ordering::Relaxed);
@@ -356,10 +406,10 @@ fn structures_are_built_on_the_card() {
             ..triangles
         }]),
     );
-    record_jobs(host, &mut list, &[reshaped], false);
+    recorded(host, &mut list, &[reshaped], false);
     assert_eq!(COUNTS[UPDATES].load(Ordering::Relaxed), updates + 1);
     assert_eq!(COUNTS[BUILDS].load(Ordering::Relaxed), builds + 1);
-    record_copy(host, &mut list, (copied, bottom), false);
+    copied_now(host, &mut list, (copied, bottom), false);
     let (copy_gpu, copy_top) = at(copied).unwrap();
     assert!(!copy_top && copy_gpu != bottom_gpu);
     let built = [bottom, top, copied];
@@ -382,9 +432,9 @@ fn structures_are_built_on_the_card() {
         inputs: Err(Refusal::PackedIndices),
         ..job(copied, 0, 0, Inputs::Bottom(Vec::new()))
     };
-    record_jobs(host, &mut list, &[refused], false);
+    recorded(host, &mut list, &[refused], false);
     assert_eq!(at(copied), None);
-    record_jobs(host, &mut list, &[job(top, 0, 0, laid(&instances))], false);
+    recorded(host, &mut list, &[job(top, 0, 0, laid(&instances))], false);
     assert_eq!(COUNTS[TOP_BUILDS].load(Ordering::Relaxed), tops + 2);
     assert_eq!(COUNTS[TOP_ALIKE].load(Ordering::Relaxed), alike + 1);
     assert!(list.close().is_ok());
@@ -441,7 +491,7 @@ fn packed_geometries_are_built_on_the_card() {
     let positions = COUNTS[UNPACKED_POSITIONS].load(Ordering::Relaxed);
     let mut list = HostList::fresh(host).unwrap();
     let built = job(destination, 0, 0, Inputs::Bottom(vec![triangles]));
-    record_jobs(host, &mut list, &[built], false);
+    recorded(host, &mut list, &[built], false);
     assert!(at(destination).is_some());
     assert_eq!(
         COUNTS[UNPACKED_INDICES].load(Ordering::Relaxed),
@@ -503,7 +553,7 @@ fn unsafe_geometries_are_built_safe_on_the_card() {
     let given = GIVEN.each_ref().map(|count| count.load(Ordering::Relaxed));
     let mut list = HostList::fresh(host).unwrap();
     let built = job(destination, 0, 0, Inputs::Bottom(vec![triangles]));
-    record_jobs(host, &mut list, &[built], false);
+    recorded(host, &mut list, &[built], false);
     assert!(at(destination).is_some());
     let now = GIVEN.each_ref().map(|count| count.load(Ordering::Relaxed));
     assert_eq!(now[PAST], given[PAST] + 1);
@@ -536,7 +586,7 @@ fn structures_end_with_their_memory() {
     block_made(block, 0x8000);
     let mut list = HostList::fresh(host).unwrap();
     let jobs = [first, second, apart].map(|at| job(at, 0, 0, Inputs::Bottom(vec![triangles])));
-    record_jobs(host, &mut list, &jobs, false);
+    recorded(host, &mut list, &jobs, false);
     assert!(
         [first, second, apart]
             .iter()
@@ -587,7 +637,7 @@ fn top_levels_bind_on_the_card() {
             Inputs::Bottom(vec![triangle(&vertices, &indices)]),
         ),
     ];
-    record_jobs(host, &mut list, &jobs, false);
+    recorded(host, &mut list, &jobs, false);
     let (top_gpu, is_top) = at(top).unwrap();
     assert!(is_top);
     let [built_before, empty_before] = super::binds();
@@ -633,8 +683,8 @@ fn triangles_are_copied_on_the_card() {
         job(top, 0, 0, laid(&instances)),
         job(bottom, ALLOW_UPDATE, 0, Inputs::Bottom(vec![triangles])),
     ];
-    record_jobs(host, &mut list, &jobs, false);
-    record_copy(host, &mut list, (copied, bottom), false);
+    recorded(host, &mut list, &jobs, false);
+    copied_now(host, &mut list, (copied, bottom), false);
     let pieces = {
         let book = BOOK.lock().unwrap_or_else(PoisonError::into_inner);
         [bottom, top, copied].map(|address| book.get(&address).unwrap().copy.clone().unwrap())
@@ -706,7 +756,7 @@ fn nameless_instances_are_sorted_by_why() {
         job(ended, 0, 0, Inputs::Bottom(vec![triangles])),
         job(top, 0, 0, Inputs::Top(Instances::default())),
     ];
-    record_jobs(host, &mut list, &jobs, false);
+    recorded(host, &mut list, &jobs, false);
     given_back(ended);
     let book = BOOK.lock().unwrap_or_else(PoisonError::into_inner);
     let blocks = BLOCKS.lock().unwrap_or_else(PoisonError::into_inner);
@@ -743,14 +793,14 @@ fn structures_are_compacted_on_the_card() {
     let (bottom, early, compacted) = (0x7E30_0000_0000_u64, 0x7E30_0010_0000, 0x7E30_0020_0000);
     let mut list = HostList::fresh(host).unwrap();
     let triangles = Inputs::Bottom(vec![triangle(&vertices, &indices)]);
-    record_jobs(
+    recorded(
         host,
         &mut list,
         &[job(bottom, ALLOW_COMPACTION, 0, triangles)],
         false,
     );
     let unread = COUNTS[UNCOMPACTED].load(Ordering::Relaxed);
-    record_copy(host, &mut list, (early, bottom), true);
+    copied_now(host, &mut list, (early, bottom), true);
     assert_eq!(COUNTS[UNCOMPACTED].load(Ordering::Relaxed), unread + 1);
     brought_up(
         host,
@@ -777,7 +827,7 @@ fn structures_are_compacted_on_the_card() {
     assert!(size > 0 && size <= len, "{size} {len}");
     let count = COUNTS[COMPACTED].load(Ordering::Relaxed);
     let mut list = HostList::fresh(host).unwrap();
-    record_copy(host, &mut list, (compacted, bottom), true);
+    copied_now(host, &mut list, (compacted, bottom), true);
     assert_eq!(COUNTS[COMPACTED].load(Ordering::Relaxed), count + 1);
     {
         let book = BOOK.lock().unwrap_or_else(PoisonError::into_inner);
@@ -813,7 +863,7 @@ fn structures_are_compacted_on_ravanas_own() {
     let (bottom, other) = (0x7E40_0000_0000_u64, 0x7E40_0010_0000);
     let mut list = HostList::fresh(host).unwrap();
     let triangles = || Inputs::Bottom(vec![triangle(&vertices, &indices)]);
-    record_jobs(host, &mut list, &[job(bottom, 0, 0, triangles())], false);
+    recorded(host, &mut list, &[job(bottom, 0, 0, triangles())], false);
     let built = {
         let book = BOOK.lock().unwrap_or_else(PoisonError::into_inner);
         let standing = book.get(&bottom).unwrap();
@@ -845,7 +895,7 @@ fn structures_are_compacted_on_ravanas_own() {
     };
     assert!(size > 0 && size <= built, "{size} {built}");
     let mut list = HostList::fresh(host).unwrap();
-    record_jobs(
+    recorded(
         host,
         &mut list,
         &[job(other, ALLOW_UPDATE, 0, triangles())],
@@ -872,21 +922,21 @@ fn ran(host: &crate::host::Host, mut list: HostList) {
     list.recycle();
 }
 
-/// The card address and the stamp of the structure standing at title
-/// address `at`.
-fn stamp_of(at: u64) -> (u64, u32) {
-    let book = BOOK.lock().unwrap_or_else(PoisonError::into_inner);
-    let structure = book.get(&at).unwrap();
+/// The card address and the stamp of the structure the work recorded next
+/// on `list` finds at title address `at`.
+fn stamp_of(list: &HostList, at: u64) -> (u64, u32) {
+    let structure = super::book::get(list, at).unwrap();
     (structure.range.gpu(), structure.stamp)
 }
 
-/// On the card: a top level whose list runs before the list building the
-/// bottom level its instance names finds another stamp in that bottom
-/// level's slot, so the instance names none and is counted as named
-/// before built; a top level recorded and run once the build has run
-/// names it, as do top levels built after the bottom level is updated in
-/// place and built again in its range, work that keeps its range and its
-/// stamp, and nothing more is counted.
+/// On the card: a top level whose list, sent after the list building the
+/// bottom level its instance names, runs before it finds another stamp in
+/// that bottom level's slot, so the instance names none and is counted as
+/// named before built; a top level recorded and run once the build has
+/// run names it. In one list, an update in place keeps the bottom level's
+/// range and stamp, a build again gives it a range and a stamp of its
+/// own, and the top level built after each names it; nothing more is
+/// counted.
 #[test]
 fn instances_named_before_built_name_none_on_the_card() {
     let _turn = crate::tests::host::CARD
@@ -904,7 +954,7 @@ fn instances_named_before_built_name_none_on_the_card() {
     let (bottom, top) = (0x7E50_0000_0000_u64, 0x7E50_0010_0000);
     let mut builds = HostList::fresh(host).unwrap();
     let built = job(bottom, ALLOW_UPDATE, 0, Inputs::Bottom(vec![triangles]));
-    record_jobs(host, &mut builds, &[built], false);
+    recorded(host, &mut builds, &[built], false);
     let instances = [instance(bottom)];
     brought_up(
         host,
@@ -913,29 +963,160 @@ fn instances_named_before_built_name_none_on_the_card() {
     );
     let early = super::instances::unbuilt();
     let mut tops = HostList::fresh(host).unwrap();
-    record_jobs(host, &mut tops, &[job(top, 0, 0, laid(&instances))], false);
+    recorded(host, &mut tops, &[job(top, 0, 0, laid(&instances))], false);
     ran(host, tops);
     assert_eq!(super::instances::unbuilt().wrapping_sub(early), 1);
     ran(host, builds);
     let mut again = HostList::fresh(host).unwrap();
-    record_jobs(host, &mut again, &[job(top, 0, 0, laid(&instances))], false);
+    recorded(host, &mut again, &[job(top, 0, 0, laid(&instances))], false);
     ran(host, again);
     assert_eq!(super::instances::unbuilt().wrapping_sub(early), 1);
-    let standing = stamp_of(bottom);
+    let mut kept = HostList::fresh(host).unwrap();
+    let standing = stamp_of(&kept, bottom);
     let update = job(
         bottom,
         ALLOW_UPDATE | UPDATE,
         bottom,
         Inputs::Bottom(vec![triangles]),
     );
+    record_jobs(host, &mut kept, &[update], false);
+    assert_eq!(stamp_of(&kept, bottom), standing);
+    record_jobs(host, &mut kept, &[job(top, 0, 0, laid(&instances))], false);
     let rebuilt = job(bottom, ALLOW_UPDATE, 0, Inputs::Bottom(vec![triangles]));
-    let mut kept = HostList::fresh(host).unwrap();
-    for work in [update, rebuilt] {
-        record_jobs(host, &mut kept, &[work], false);
-        assert_eq!(stamp_of(bottom), standing);
-        record_jobs(host, &mut kept, &[job(top, 0, 0, laid(&instances))], false);
-    }
+    record_jobs(host, &mut kept, &[rebuilt], false);
+    let renewed = stamp_of(&kept, bottom);
+    assert!(renewed.0 != standing.0 && renewed.1 != standing.1);
+    record_jobs(host, &mut kept, &[job(top, 0, 0, laid(&instances))], false);
+    submitted(&mut kept);
     ran(host, kept);
     assert_eq!(super::instances::unbuilt().wrapping_sub(early), 1);
     assert_eq!(crate::removal::layer_messages(host.device()), None);
+}
+
+/// The card addresses of the bottom levels the table of the top level at
+/// title address `top` was filled with, as the lists sent so far leave it.
+fn held_by(top: u64) -> Vec<u64> {
+    let book = BOOK.lock().unwrap_or_else(PoisonError::into_inner);
+    book.get(&top)
+        .and_then(|structure| structure.held.clone())
+        .map_or_else(Vec::new, |held| held.ranges())
+}
+
+/// What one list builds is not seen by another until it is sent: while a
+/// list building a bottom level again is not sent, the book keeps the old
+/// one, and a top level recorded meanwhile and sent first names the old
+/// range, as the card would run it first; once the building list is sent
+/// the book has the new range, a range of its own, and a top level sent
+/// after names it. A list let go unsent leaves the book as it was.
+#[test]
+fn what_a_list_builds_is_seen_once_it_is_sent() {
+    let _turn = crate::tests::host::CARD
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    if crate::rays::dxr_1_1().is_none() {
+        return;
+    }
+    let vertices = [0.0_f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+    let indices = [0_u16, 1, 2, 0];
+    let (bottom, top) = (0x7E60_0000_0000_u64, 0x7E60_0010_0000_u64);
+    let bottom_job = || {
+        job(
+            bottom,
+            0,
+            0,
+            Inputs::Bottom(vec![triangle(&vertices, &indices)]),
+        )
+    };
+    let instances = [instance(bottom)];
+    let mut first = HostList::fresh(host).unwrap();
+    recorded(host, &mut first, &[bottom_job()], false);
+    let old = at(bottom).unwrap().0;
+    let mut again = HostList::fresh(host).unwrap();
+    record_jobs(host, &mut again, &[bottom_job()], false);
+    assert_eq!(at(bottom).unwrap().0, old);
+    let mut tops = HostList::fresh(host).unwrap();
+    record_jobs(host, &mut tops, &[job(top, 0, 0, laid(&instances))], false);
+    submitted(&mut tops);
+    assert!(held_by(top).contains(&old));
+    submitted(&mut again);
+    let new = at(bottom).unwrap().0;
+    assert_ne!(new, old);
+    let mut after = HostList::fresh(host).unwrap();
+    recorded(host, &mut after, &[job(top, 0, 0, laid(&instances))], false);
+    let named = held_by(top);
+    assert!(named.contains(&new) && !named.contains(&old), "{named:x?}");
+    let mut unsent = HostList::fresh(host).unwrap();
+    record_jobs(host, &mut unsent, &[bottom_job()], false);
+    unsent.recycle();
+    assert_eq!(at(bottom).unwrap().0, new);
+    for list in [first, again, tops, after] {
+        list.recycle();
+    }
+    assert_eq!(crate::removal::layer_messages(host.device()), None);
+}
+
+/// With `RAVANA_ORDERED_NAMES=0` what a list builds is the book's as it is
+/// recorded, before the list is sent, and a top level's table is filled as
+/// it is recorded, from the book with the work recorded before it.
+#[test]
+fn what_a_list_builds_is_seen_at_once_with_the_switch_off() {
+    let _turn = crate::tests::host::CARD
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    if crate::rays::dxr_1_1().is_none() {
+        return;
+    }
+    super::book::UNORDERED_TESTED.set(true);
+    let vertices = [0.0_f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+    let indices = [0_u16, 1, 2, 0];
+    let (bottom, top) = (0x7E70_0000_0000_u64, 0x7E70_0010_0000_u64);
+    let built = job(
+        bottom,
+        0,
+        0,
+        Inputs::Bottom(vec![triangle(&vertices, &indices)]),
+    );
+    let mut list = HostList::fresh(host).unwrap();
+    record_jobs(host, &mut list, &[built], false);
+    let (gpu, is_top) = at(bottom).unwrap();
+    assert!(!is_top);
+    let instances = [instance(bottom)];
+    record_jobs(host, &mut list, &[job(top, 0, 0, laid(&instances))], false);
+    assert!(held_by(top).contains(&gpu));
+    assert!(list.structures().is_empty());
+    super::book::UNORDERED_TESTED.set(false);
+    list.recycle();
+    assert_eq!(crate::removal::layer_messages(host.device()), None);
+}
+
+/// A level is cut where one job meets another's work in place: an update
+/// reading a structure a job before it in the run updates in place, and
+/// an update in place of one a job before it in the run reads, begin runs
+/// of their own; builds and updates into other destinations share a run.
+#[test]
+fn work_in_place_is_cut_apart() {
+    let (x, y, z) = (0x7E80_0000_0000_u64, 0x7E80_0010_0000, 0x7E80_0020_0000);
+    let update = |destination, source| {
+        job(
+            destination,
+            ALLOW_UPDATE | UPDATE,
+            source,
+            Inputs::Bottom(Vec::new()),
+        )
+    };
+    let built = |destination| job(destination, 0, 0, Inputs::Bottom(Vec::new()));
+    let jobs = [update(x, x), update(y, x), built(z), update(x, x), built(z)];
+    let level: Vec<&Job> = jobs.iter().collect();
+    let runs: Vec<Vec<u64>> = super::apart(&level)
+        .iter()
+        .map(|run| run.iter().map(|job| job.destination).collect())
+        .collect();
+    assert_eq!(runs, [vec![x], vec![y, z], vec![x, z]]);
+    assert_eq!(super::apart(&[]).len(), 0);
 }

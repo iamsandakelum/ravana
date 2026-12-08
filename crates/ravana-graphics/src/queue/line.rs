@@ -118,6 +118,10 @@ pub trait LineWork: Send + Sized {
 
     /// Tells a submission the mark it needs, just before it is done.
     fn marked(&mut self, _mark: u64) {}
+
+    /// Tells the job a step took it out of the line to be done, before
+    /// anything is taken along into it.
+    fn taken_out(&mut self) {}
 }
 
 /// One entry of the line.
@@ -686,6 +690,7 @@ impl<W: LineWork> SubmitLine<W> {
             mark,
             ..
         } = entry;
+        work.taken_out();
         if work.condition().is_some() && work.raises() {
             state.raise(queue, W::mark_later());
         }

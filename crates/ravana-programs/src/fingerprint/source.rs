@@ -1,10 +1,14 @@
 //! What of a source file the translator's fingerprint keeps: its code with
 //! the comments left out and each run of whitespace made one space, and
-//! nothing of a file that holds tests only nor of the test module a file
-//! ends with. A change to a comment, a test or the layout so keeps the
-//! fingerprint, and the translations and pipelines kept under it, while
-//! any change to the code moves it. The build reads its sources through
-//! these, and the crate's tests check them.
+//! nothing of a file only tests compile, by its name or as a module a
+//! `#[cfg(test)]` line declares, nor of the test module a file ends with.
+//! A change to a comment, a test, a test's harness or the layout so keeps
+//! the fingerprint, and the translations and pipelines kept under it,
+//! while any change to the code moves it. The build reads its sources
+//! through these, and the crate's tests check them.
+
+/// The attribute that makes the item after it a test's.
+const TESTS_ONLY: &str = "#[cfg(test)]";
 
 /// Whether the source file at `name`, relative to `src`, holds tests only:
 /// a `tests.rs`, a file whose name ends in `_tests.rs`, or a file under a
@@ -15,6 +19,81 @@ pub(crate) fn is_tests_file(name: &str) -> bool {
         || file.ends_with("_tests.rs")
         || name.starts_with("tests/")
         || name.contains("/tests/")
+}
+
+/// The modules only tests compile, found from the crate's own
+/// declarations: each module a `#[cfg(test)]` line declares with a file of
+/// its own (`mod card;`), whose file is `<stem>.rs` or `<stem>/mod.rs`, and
+/// everything under its folder, where the modules it declares live.
+#[derive(Debug, Default)]
+pub(crate) struct TestModules {
+    /// Each such module's path relative to `src`, without `.rs`.
+    stems: Vec<String>,
+}
+
+impl TestModules {
+    /// The test-only modules `sources` declare, each a file's name
+    /// relative to `src` with its text.
+    pub(crate) fn of<'a>(sources: impl IntoIterator<Item = (&'a str, &'a str)>) -> Self {
+        let mut stems = Vec::new();
+        for (name, text) in sources {
+            let folder = module_folder(name);
+            let mut lines = text.lines().map(str::trim).peekable();
+            while let Some(line) = lines.next() {
+                if line != TESTS_ONLY {
+                    continue;
+                }
+                if let Some(module) = lines.peek().and_then(|next| declared_file_module(next)) {
+                    stems.push(format!("{folder}{module}"));
+                }
+            }
+        }
+        stems.sort();
+        stems.dedup();
+        Self { stems }
+    }
+
+    /// Whether the file at `name`, relative to `src`, is compiled for tests
+    /// only: a file of tests by its name, or one of a test-only module.
+    pub(crate) fn holds(&self, name: &str) -> bool {
+        is_tests_file(name)
+            || self.stems.iter().any(|stem| {
+                name.strip_prefix(stem.as_str())
+                    .is_some_and(|rest| rest == ".rs" || rest.starts_with('/'))
+            })
+    }
+}
+
+/// The folder, relative to `src` and ending in `/` unless it is `src`
+/// itself, where the modules the file at `name` declares live: its own
+/// folder for `lib.rs`, `main.rs` and `mod.rs`, else a folder named as the
+/// file.
+fn module_folder(name: &str) -> String {
+    let (folder, file) = name.rsplit_once('/').unwrap_or(("", name));
+    let stem = file.strip_suffix(".rs").unwrap_or(file);
+    let own = matches!(stem, "lib" | "main" | "mod");
+    match (folder.is_empty(), own) {
+        (true, true) => String::new(),
+        (true, false) => format!("{stem}/"),
+        (false, true) => format!("{folder}/"),
+        (false, false) => format!("{folder}/{stem}/"),
+    }
+}
+
+/// The module `line` declares with a file of its own, `mod <name>;` with
+/// any visibility before it; none for anything else.
+fn declared_file_module(line: &str) -> Option<&str> {
+    let declared = line.strip_suffix(';')?;
+    let after = match declared.split_once("mod ") {
+        Some((visibility, after))
+            if visibility.is_empty() || visibility.trim_end().starts_with("pub") =>
+        {
+            after
+        }
+        _ => return None,
+    };
+    let module = after.trim();
+    (!module.is_empty() && module.chars().all(naming)).then_some(module)
 }
 
 /// The part of `text` before its test module: up to a `#[cfg(test)]` line
@@ -191,7 +270,83 @@ pub(crate) fn code_of(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{code_of, is_tests_file, outside_tests};
+    use super::{TestModules, code_of, is_tests_file, outside_tests};
+
+    /// The fingerprint's own case: a module declared under `#[cfg(test)]`
+    /// with a file of its own is left out, as `replace/card.rs` and
+    /// `replace/exact.rs` are, at either of its file's places and with
+    /// every file under its folder, while modules declared without the
+    /// attribute, or under it with a body of their own, are kept.
+    #[test]
+    fn leaves_out_test_only_modules() {
+        let sources = [
+            (
+                "lib.rs",
+                "pub mod replace;\n#[cfg(test)]\nmod encode;\npub mod lower;\n",
+            ),
+            (
+                "replace.rs",
+                "#[cfg(test)]\nmod card;\n#[cfg(test)]\nmod exact;\nmod kept;\n",
+            ),
+            (
+                "lower/mod.rs",
+                "#[cfg(test)]\npub(crate) mod card;\nmod float;\n#[cfg(test)]\nmod inline {\n}\n",
+            ),
+        ];
+        let tests = TestModules::of(sources.iter().copied());
+        for name in [
+            "encode.rs",
+            "encode/mod.rs",
+            "replace/card.rs",
+            "replace/exact.rs",
+            "replace/card/scene.rs",
+            "lower/card.rs",
+            "lower/card/mod.rs",
+            "lower/float_tests.rs",
+        ] {
+            assert!(tests.holds(name), "{name}");
+        }
+        for name in [
+            "lib.rs",
+            "replace.rs",
+            "replace/kept.rs",
+            "replace/cards.rs",
+            "lower/mod.rs",
+            "lower/float.rs",
+            "lower/inline.rs",
+            "lower/cardinal.rs",
+        ] {
+            assert!(!tests.holds(name), "{name}");
+        }
+    }
+
+    /// The crate's own test-only harnesses are left out of the
+    /// fingerprint: the replacements' card and exactness harnesses, the
+    /// lowering's card harness and the build's own source reader.
+    #[test]
+    fn leaves_out_the_crates_harnesses() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let read = |name: &str| std::fs::read_to_string(root.join(name)).unwrap();
+        let sources = [
+            ("replace.rs", read("replace.rs")),
+            ("lower/mod.rs", read("lower/mod.rs")),
+            ("fingerprint.rs", read("fingerprint.rs")),
+            ("lib.rs", read("lib.rs")),
+        ];
+        let tests = TestModules::of(sources.iter().map(|(name, text)| (*name, text.as_str())));
+        for name in [
+            "replace/card.rs",
+            "replace/exact.rs",
+            "lower/card.rs",
+            "fingerprint/source.rs",
+            "encode.rs",
+        ] {
+            assert!(tests.holds(name), "{name}");
+        }
+        for name in ["replace.rs", "lower/float.rs", "fingerprint.rs", "cache.rs"] {
+            assert!(!tests.holds(name), "{name}");
+        }
+    }
 
     /// Files of tests are known by their names: `tests.rs`, `*_tests.rs`
     /// and anything under a `tests` folder; others are code.

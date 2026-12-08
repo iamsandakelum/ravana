@@ -330,7 +330,8 @@ impl Attempt<'_> {
             }
             Float::Legacy => {
                 let [a, b] = self.float_sources(op)?;
-                self.legacy(a, b)
+                let sign_dead = self.switches.zero_signs && self.zero_sign_dead(op);
+                self.legacy(a, b, sign_dead)
             }
             Float::Extreme { max, three } => {
                 let [a, b] = self.float_sources(op)?;
@@ -358,7 +359,8 @@ impl Attempt<'_> {
                 } else {
                     self.float_source(op, 2)?
                 };
-                self.multiply_add([a, b, c], fused, legacy)
+                let sign_dead = legacy && self.switches.zero_signs && self.zero_sign_dead(op);
+                self.multiply_add([a, b, c], (fused, legacy), sign_dead)
             }
             Float::Reciprocal => {
                 let a = self.float_source(op, 0)?;
@@ -503,19 +505,20 @@ impl Attempt<'_> {
 
     /// `a × b + c`: rounded once by the host's multiply-add when `fused`,
     /// the legacy product's where `legacy`; else the product, a legacy one
-    /// when `legacy`, then the sum.
+    /// when `legacy`, then the sum; a legacy product's sign of zero kept
+    /// exact unless `sign_dead`.
     fn multiply_add(
         &mut self,
         [a, b, c]: [dxil::Value; 3],
-        fused: bool,
-        legacy: bool,
+        (fused, legacy): (bool, bool),
+        sign_dead: bool,
     ) -> dxil::Value {
         match (fused, legacy) {
-            (true, true) => self.legacy_mad(a, b, c),
+            (true, true) => self.legacy_mad([a, b, c], sign_dead),
             (true, false) => self.mad(a, b, c),
             (false, _) => {
                 let product = if legacy {
-                    self.legacy(a, b)
+                    self.legacy(a, b, sign_dead)
                 } else {
                     self.binary(Binary::FMul, a, b)
                 };

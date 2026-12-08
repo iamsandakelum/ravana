@@ -8,7 +8,7 @@
 //! copies it names, or the pool's array of no instances, and the pool.
 
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock, PoisonError};
+use std::sync::{Arc, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC,
@@ -21,7 +21,7 @@ use windows::Win32::Graphics::Direct3D12::{
 use windows::core::Interface;
 
 use super::slabs::{self, Range};
-use super::{BOOK, Kept, on};
+use super::{Kept, book, on};
 use crate::host::Host;
 use crate::list::host::HostList;
 
@@ -33,9 +33,9 @@ static BINDS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 /// The card address of the top level a lifted program's structure view
 /// names, for a dispatch recorded on `list` of `host`: the host top level
-/// built at title address `address`, which `list` keeps alive with what it
-/// names, else the empty top level; none where host structures are not on
-/// or the empty top level cannot be had.
+/// `list` finds built at title address `address`, which it keeps alive
+/// with what it names, else the empty top level; none where host
+/// structures are not on or the empty top level cannot be had.
 pub fn bound(host: &Host, list: &mut HostList, address: Option<u64>) -> Option<u64> {
     if !on() {
         return None;
@@ -45,17 +45,15 @@ pub fn bound(host: &Host, list: &mut HostList, address: Option<u64>) -> Option<u
 
 /// [`bound`] once host structures are known to be on.
 pub(super) fn bound_on(host: &Host, list: &mut HostList, address: Option<u64>) -> Option<u64> {
-    let built = address.and_then(|address| {
-        BOOK.lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(&address)
-            .filter(|structure| structure.top)
-            .map(|structure| (Arc::clone(&structure.range), Arc::clone(&structure.holds)))
-    });
-    if let Some((range, holds)) = built {
-        let gpu = range.gpu();
-        list.keep_alive(range as Kept);
-        list.keep_alive(holds as Kept);
+    let built = address
+        .and_then(|address| book::get(list, address))
+        .filter(|structure| structure.top);
+    if let Some(structure) = built {
+        let gpu = structure.range.gpu();
+        list.keep_alive(structure.range as Kept);
+        if let Some(held) = structure.held {
+            list.keep_alive(held as Kept);
+        }
         BINDS[0].fetch_add(1, Ordering::Relaxed);
         return Some(gpu);
     }
@@ -66,24 +64,23 @@ pub(super) fn bound_on(host: &Host, list: &mut HostList, address: Option<u64>) -
 
 /// The card address of the instance array of the top level a lifted
 /// program's structure view names, for a dispatch recorded on `list`: the
-/// array of the host top level built at title address `address`, which
-/// `list` keeps alive with the copies it names, else the pool's array of
-/// no instances; none without the pool.
+/// array of the host top level `list` finds built at title address
+/// `address`, which it keeps alive with the copies it names, else the
+/// pool's array of no instances; none without the pool.
 pub fn array(list: &mut HostList, address: Option<u64>) -> Option<u64> {
     let pool = super::positions::address()?;
-    let held = address.and_then(|address| {
-        BOOK.lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(&address)
-            .filter(|structure| structure.top)
-            .and_then(|structure| Some((structure.copy.clone()?, Arc::clone(&structure.copies))))
-    });
-    let Some((copy, copies)) = held else {
+    let held = address
+        .and_then(|address| book::get(list, address))
+        .filter(|structure| structure.top)
+        .and_then(|structure| Some((structure.copy?, structure.held)));
+    let Some((copy, table)) = held else {
         return Some(pool);
     };
     let gpu = super::positions::gpu(&copy)?;
     list.keep_alive(copy as Kept);
-    list.keep_alive(copies as Kept);
+    if let Some(table) = table {
+        list.keep_alive(table as Kept);
+    }
     Some(gpu)
 }
 

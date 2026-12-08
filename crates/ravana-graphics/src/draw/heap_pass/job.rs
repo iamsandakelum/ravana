@@ -118,6 +118,12 @@ impl Coming {
         }
         asked.unwrap_or_default()
     }
+
+    /// `look` given what the pass found, when it has ended, without waiting
+    /// and leaving it for the submission to take; none while it runs.
+    pub fn peek<R>(&self, look: impl FnOnce(&Asked) -> R) -> Option<R> {
+        self.0.peek(look)
+    }
 }
 
 /// Begins the buffer pass over `heap` in its `turn`, with the `switches`

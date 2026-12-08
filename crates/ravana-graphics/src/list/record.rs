@@ -162,13 +162,13 @@ fn apply_topology(host: &HostList, topology: u32) {
         tracing::warn!(target: "d3d12", topology, "a topology the PC has not is drawn as a triangle list");
     }
     let pc = D3D_PRIMITIVE_TOPOLOGY(i32::try_from(pc).unwrap_or_default());
-    unsafe { host.list().IASetPrimitiveTopology(pc) };
+    unsafe { host.state_list().IASetPrimitiveTopology(pc) };
 }
 
 /// Sets `viewports` on `host`, when there are any.
 fn apply_viewports(host: &HostList, viewports: &[D3D12_VIEWPORT]) {
     if !viewports.is_empty() {
-        unsafe { host.list().RSSetViewports(viewports) };
+        unsafe { host.state_list().RSSetViewports(viewports) };
     }
 }
 
@@ -177,15 +177,15 @@ fn apply_viewports(host: &HostList, viewports: &[D3D12_VIEWPORT]) {
 /// target can hold.
 fn apply_scissors(host: &HostList, scissors: &[RECT]) {
     if scissors.is_empty() {
-        unsafe { host.list().RSSetScissorRects(&[WHOLE]) };
+        unsafe { host.state_list().RSSetScissorRects(&[WHOLE]) };
         return;
     }
     if SCISSOR_TEST.get() == Some("full") {
         let wide = [WHOLE; MOST_RECTANGLES];
         let count = scissors.len().min(MOST_RECTANGLES);
-        unsafe { host.list().RSSetScissorRects(&wide[..count]) };
+        unsafe { host.state_list().RSSetScissorRects(&wide[..count]) };
     } else {
-        unsafe { host.list().RSSetScissorRects(scissors) };
+        unsafe { host.state_list().RSSetScissorRects(scissors) };
     }
 }
 
@@ -203,18 +203,18 @@ fn apply_blend(host: &HostList, blend: Blend) {
         Blend::Default => DEFAULT_BLEND,
         Blend::Factor(factor) => factor,
     };
-    unsafe { host.list().OMSetBlendFactor(Some(&factor)) };
+    unsafe { host.state_list().OMSetBlendFactor(Some(&factor)) };
 }
 
 /// Sets the stencil reference on `host`.
 fn apply_stencil(host: &HostList, reference: u32) {
-    unsafe { host.list().OMSetStencilRef(reference) };
+    unsafe { host.state_list().OMSetStencilRef(reference) };
 }
 
 /// Sets the depth bounds on `host` when the card tests them.
 fn apply_depth_bounds(host: &HostList, (least, most): (f32, f32)) {
     if crate::host::made().is_some_and(crate::host::Host::depth_bounds)
-        && let Some(newest) = host.newest()
+        && let Some(newest) = host.state_newest()
     {
         unsafe { newest.OMSetDepthBounds(least, most) };
     }
