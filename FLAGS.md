@@ -138,6 +138,7 @@ the game is shown, how it starts, and what is logged.
 |---|---|---|---|
 | `RAVANA_LOG` | a filter, such as `debug` or `info,pipelines=debug` | `info` | How much the game's log file gets. Set it when a bug report asks; the panel stays as it is |
 | `RAVANA_LOG_ALL` | anything but `0` | off | Keeps every line. Otherwise a place that logs the same line over and over is held to four lines a second after a burst of 64 |
+| `RAVANA_LOG_QUEUE` | `0` | on | The game's log file is written by a thread of its own, fed through a queue of 65,536 lines, so a write the disk holds up (a Windows update installing, a scanner holding the file) holds up no thread of the game's; a line that finds the queue full is left out and counted, and a line says how many once the queue is empty again. As the process ends, panics or reports a crash, the lines handed over get half a second to reach the file. `0` writes each line into the file where it is logged, as before |
 | `RAVANA_PANEL_COPY` | a file | none | Writes each frame of the launcher's panel to that file without colour, for checking the panel from a script |
 
 ## The runtime
