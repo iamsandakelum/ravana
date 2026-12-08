@@ -3,8 +3,9 @@
 //! yaw and a pitch, their depth, the light they send out, the camera's rows
 //! as the miss program reads them and the glass's own depth, with the tiles
 //! and the memory kept from frame to frame as in a run. The stand-in holds
-//! still as the view turns past an opening, darkens before furniture and
-//! under a table but not behind it, keeps the sky only where the reflected
+//! still as the view turns past an opening, darkens before dark furniture
+//! and under a table but not behind it, mirrors a bike or a figure in the
+//! shade with no dark halo around it, keeps the sky only where the reflected
 //! way reaches it inside the picture, gives glass its own shading from its
 //! own depth, keeps a mirror's light whole, and the room's level settles
 //! where the room's own light lies however dark its furniture or bright its
@@ -807,6 +808,7 @@ const MAINS: Gloss = Gloss {
     room: false,
     shade: None,
     sky_kept: false,
+    held: false,
 };
 
 /// The mean luminance of the 3 by 3 texels of `light`, an image of
@@ -943,39 +945,59 @@ fn mean_at(light: &[[f32; 3]], eye: Eye, points: &[[f32; 3]]) -> f32 {
 }
 
 /// Scene 3's furniture: on a floor a block 2 metres wide, 0.8 high and 1
-/// deep stands 4 metres ahead, everything sending out the room's light;
-/// the floor 0.2 to 0.8 metres before its face, whose reflected ways meet
-/// the face within a metre, keeps at most 0.6 of the floor beside it at
-/// the same distance, which takes the room's light within a fifth; with no
-/// shading the two lie within a tenth.
+/// deep stands 4 metres ahead; the floor 0.2 to 0.8 metres before its
+/// face, whose reflected ways meet the face within a metre. With the
+/// holders' light off and everything sending out the room's light, it
+/// keeps at most 0.6 of the floor beside it at the same distance, which
+/// takes the room's light within a fifth, and with no shading the two lie
+/// within a tenth. With the holders' light it mirrors the block: at least
+/// 0.85 of beside before a block as bright as the room, at most 0.6
+/// before a dark one sending out a tenth of it.
 #[test]
 fn reflections_darken_before_furniture() {
     let Some((host, _turn)) = card() else {
         return;
     };
-    let room = hall(&[block([-1.0, 0.0, 4.0], [1.0, 0.8, 5.0], ROOM)]);
     let eye = Eye::new([0.0, EYE_HEIGHT, 0.0], 0.0, 15.0);
     let before = floor_points(&[3.3, 3.5, 3.7], &[-0.4, 0.0, 0.4]);
     let beside = floor_points(&[3.3, 3.5, 3.7], &[2.0, 2.1]);
-    let measured = |gloss: Gloss| {
+    let measured = |gloss: Gloss, sent: f32| {
+        let room = hall(&[block([-1.0, 0.0, 4.0], [1.0, 0.8, 5.0], sent)]);
         let passes = Passes::new(host).unwrap();
         let seen = Seen::new(host, (&room, eye), 1.0, 0.5);
         let light = seen.reflected(host, &passes, &asking(gloss), 20);
         (mean_at(&light, eye, &before), mean_at(&light, eye, &beside))
     };
-    let (front, side) = measured(Gloss::UNSET);
+    let unheld = Gloss {
+        held: false,
+        ..Gloss::UNSET
+    };
+    let (front, side) = measured(unheld, ROOM);
     assert!(
         front <= 0.6 * side,
         "before the face {front}, beside {side}"
     );
     assert!((side - ROOM).abs() <= 0.2 * ROOM, "beside {side}");
-    let (plain_front, plain_side) = measured(Gloss {
-        shade: None,
-        ..Gloss::UNSET
-    });
+    let (plain_front, plain_side) = measured(
+        Gloss {
+            shade: None,
+            ..Gloss::UNSET
+        },
+        ROOM,
+    );
     assert!(
         (plain_front - plain_side).abs() <= 0.1 * plain_side,
         "unshaded: before {plain_front}, beside {plain_side}"
+    );
+    let (bright_front, bright_side) = measured(Gloss::UNSET, ROOM);
+    assert!(
+        bright_front >= 0.85 * bright_side,
+        "before a block as bright as the room {bright_front}, beside {bright_side}"
+    );
+    let (dark_front, dark_side) = measured(Gloss::UNSET, 0.1 * ROOM);
+    assert!(
+        dark_front <= 0.6 * dark_side,
+        "before a dark block {dark_front}, beside {dark_side}"
     );
 }
 
@@ -1630,4 +1652,80 @@ fn the_rooms_give_ways_to_judge() {
         counts[0] >= 20 && counts[1] >= 100 && counts[2] >= 100 && counts[3] >= 20,
         "glass reaching and held, corridor held, street reaching: {counts:?}"
     );
+}
+
+/// A parking lot in shade: ground sending out 0.05 under a sky of 2, a
+/// pillar 3.5 metres wide whose face stands 6 metres ahead and 0.5 to the
+/// right, a figure 0.5 metres wide, 1.8 high and 0.35 deep leaning on that
+/// face and sending out `figure`, and a bike 2 metres long, 1 high and
+/// 0.4 deep 9 metres ahead on the left sending out `bike`.
+fn shaded_lot(bike: f32, figure: f32) -> Room {
+    Room {
+        blocks: vec![
+            block([-40.0, -0.1, -10.0], [40.0, 0.0, 80.0], 0.05),
+            block([0.5, 0.0, 6.0], [4.0, 7.5, 8.0], 0.05),
+            block([1.0, 0.0, 5.62], [1.5, 1.8, 5.97], figure),
+            block([-3.0, 0.0, 9.0], [-1.0, 1.0, 9.4], bike),
+        ],
+        sky: 2.0,
+        panes: Vec::new(),
+    }
+}
+
+/// The halo, scene 1: in the shaded lot, seen 5 degrees down, the ground
+/// 0.3 to 0.4 metres before the bike, whose reflected ways meet its face
+/// within a metre and a half. With the holders' light it keeps at least
+/// 0.75 of open ground nearer the eye before a bike a little darker than
+/// the ground, no more than open ground before a bright one, and at most
+/// 0.4 before a dark one; with it off, at most 0.4 before the bike a
+/// little darker than the ground, the dark blob around it.
+#[test]
+fn reflections_before_an_object_take_its_light() {
+    let Some((host, _turn)) = card() else {
+        return;
+    };
+    let eye = Eye::new([0.0, EYE_HEIGHT, 0.0], 0.0, 5.0);
+    let before = [[-2.3, 0.0, 8.6], [-2.0, 0.0, 8.7], [-1.7, 0.0, 8.6]];
+    let open = [[-2.3, 0.0, 6.0], [-2.0, 0.0, 6.2], [-1.7, 0.0, 6.0]];
+    let kept = |gloss: Gloss, bike: f32| {
+        let passes = Passes::new(host).unwrap();
+        let seen = Seen::new(host, (&shaded_lot(bike, 0.04), eye), 1.0, 0.5);
+        let light = seen.reflected(host, &passes, &asking(gloss), 20);
+        mean_at(&light, eye, &before) / mean_at(&light, eye, &open).max(1e-9)
+    };
+    let alike = kept(Gloss::UNSET, 0.04);
+    assert!(alike >= 0.75, "before a bike like the ground: {alike}");
+    let bright = kept(Gloss::UNSET, 0.2);
+    assert!(bright <= 1.05, "before a bright bike: {bright}");
+    let dark = kept(Gloss::UNSET, 0.005);
+    assert!(dark <= 0.4, "before a dark bike: {dark}");
+    let unheld = kept(
+        Gloss {
+            held: false,
+            ..Gloss::UNSET
+        },
+        0.04,
+    );
+    assert!(
+        unheld <= 0.4,
+        "before the bike, holders' light off: {unheld}"
+    );
+}
+
+/// The halo, scene 2: in the shaded lot, the pillar's face 0.12 to 0.2
+/// metres beside the leaning figure keeps at least 0.97 of the face 1.5
+/// metres from it in its reflections with the holders' light.
+#[test]
+fn a_wall_beside_a_figure_keeps_its_reflections() {
+    let Some((host, _turn)) = card() else {
+        return;
+    };
+    let eye = Eye::new([0.0, EYE_HEIGHT, 0.0], 0.0, 5.0);
+    let beside = [[1.62, 0.8, 6.0], [1.62, 1.2, 6.0], [1.7, 1.0, 6.0]];
+    let far = [[3.0, 0.8, 6.0], [3.0, 1.2, 6.0], [3.2, 1.0, 6.0]];
+    let passes = Passes::new(host).unwrap();
+    let seen = Seen::new(host, (&shaded_lot(0.04, 0.04), eye), 1.0, 0.5);
+    let light = seen.reflected(host, &passes, &asking(Gloss::UNSET), 20);
+    let kept = mean_at(&light, eye, &beside) / mean_at(&light, eye, &far).max(1e-9);
+    assert!(kept >= 0.97, "beside the figure: {kept}");
 }

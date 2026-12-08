@@ -153,6 +153,10 @@ pub const MODE_CAMERA: u32 = 32;
 /// above the picture from the memory.
 pub const MODE_SEEN: u32 = 64;
 
+/// The mode's bit for a shaded reflection's held way bringing the light
+/// of the surface holding it, the creases left out.
+pub const MODE_HELD: u32 = 128;
+
 /// What a reflections' dispatch is filled with.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Rays {
@@ -374,9 +378,9 @@ pub fn steps(
 
 /// The mode the passes run in over `targets` with `settings`, for
 /// reflection rays of `layer`: the room's light, the alpha layer, the sky
-/// kept, the shading and the share of the sky taken from the memory as the
-/// settings ask, and the glass's depth and the camera's rows as `targets`
-/// bind them.
+/// kept, the shading, the share of the sky taken from the memory and the
+/// holders' light as the settings ask, and the glass's depth and the
+/// camera's rows as `targets` bind them.
 pub fn mode(targets: &Targets, settings: &Settings, layer: u32) -> u32 {
     [
         (settings.gloss.room, MODE_ROOM),
@@ -386,6 +390,7 @@ pub fn mode(targets: &Targets, settings: &Settings, layer: u32) -> u32 {
         (targets.origin.is_some(), MODE_ORIGIN),
         (targets.camera.is_some(), MODE_CAMERA),
         (settings.sky_seen, MODE_SEEN),
+        (settings.gloss.held, MODE_HELD),
     ]
     .into_iter()
     .filter(|(on, _)| *on)

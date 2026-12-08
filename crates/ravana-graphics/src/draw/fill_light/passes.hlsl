@@ -102,6 +102,7 @@
 #define MODE_ORIGIN 16
 #define MODE_CAMERA 32
 #define MODE_SEEN 64
+#define MODE_HELD 128
 
 #define SIGNATURE "RootConstants(num32BitConstants = 16, b0), UAV(u1), UAV(u2), DescriptorTable(UAV(u0, flags = DESCRIPTORS_VOLATILE | DATA_VOLATILE)), DescriptorTable(SRV(t0, flags = DESCRIPTORS_VOLATILE | DATA_VOLATILE)), DescriptorTable(SRV(t1, flags = DESCRIPTORS_VOLATILE | DATA_VOLATILE)), DescriptorTable(SRV(t2, flags = DESCRIPTORS_VOLATILE | DATA_VOLATILE))"
 
@@ -625,12 +626,14 @@ float sky_seen(float3 centre, float3 normal)
 // step's own length, or HELD_LEAST metres where that is more, so a thin
 // part the way passes under or behind holds nothing; `reach` where none
 // does before the way leaves the picture, comes within the near plane, or
-// runs past `reach`.
-float held_at(float3 start, float3 way, float reach)
+// runs past `reach`. `where` is the texel showing the surface that holds
+// it, -1 across where none does.
+float held_at(float3 start, float3 way, float reach, out int2 where)
 {
     float2 picture = float2(depth_size);
     float travelled = MARCH_FIRST;
     float previous = 0.0;
+    where = int2(-1, -1);
     [loop]
     while (travelled <= reach)
     {
@@ -648,12 +651,46 @@ float held_at(float3 start, float3 way, float reach)
         float surface = near_plane / max(stored, 1e-7);
         if (!on_sky(stored) && ahead.z > surface && ahead.z - surface <= max(HELD_LEAST, travelled - previous))
         {
+            where = int2(at);
             return travelled;
         }
         previous = travelled;
         travelled *= MARCH_GROWTH;
     }
     return reach;
+}
+
+// What a way along `way` brings from the surface holding it, which the
+// texel `where` shows: with the holders' light asked for, the light that
+// texel's tile sent out the frame before, where the way meets the side of
+// the surface the picture shows; `blocked` where it meets the side turned
+// away, as under a table top seen from above, or nothing holds it.
+float3 holder_light(int2 where, float3 way, float3 blocked)
+{
+    if ((mode & MODE_HELD) == 0 || where.x < 0)
+    {
+        return blocked;
+    }
+    float3 holder = view_point(where);
+    if (dot(facing_normal(where, holder), way) >= 0.0)
+    {
+        return blocked;
+    }
+    uint2 tile = min(uint2((float2(where) + 0.5) / float2(depth_size) * float2(TILES_X, TILES_Y)), uint2(TILES_X - 1, TILES_Y - 1));
+    float3 sent = tiles[tile.y * TILES_X + tile.x].rgb;
+    return any(isnan(sent)) || any(isinf(sent)) ? blocked : max(sent, 0.0);
+}
+
+// `light` scaled so its luminance lies between those of `least` and
+// `most`, `least` where it has none: a held way's light is never darker
+// than the share of the stand-in a held way kept before, nor brighter
+// than what the open ways see.
+float3 within(float3 light, float3 least, float3 most)
+{
+    float has = dot(light, LUMINANCE);
+    float low = dot(least, LUMINANCE);
+    float wanted = clamp(has, low, max(dot(most, LUMINANCE), low));
+    return has > 1e-6 ? light * (wanted / has) : least;
 }
 
 // `way` turned by `angle` radians about the axis `axis`, one long.
@@ -669,10 +706,15 @@ float3 turned(float3 way, float3 axis, float angle)
 // twentieth each way about the normal, and it tilted half a radian towards
 // the normal unless it nearly lies along it, the mean of each one's
 // distance held at over the reach, squared, one for a way nothing holds.
-float visibility(float3 start, float3 normal, float3 mirrored)
+// `brought` is the mean of what each way brings from the surface holding
+// it, by how much less than one its own share is: the first row of
+// `bounds`, or its holder's light kept between the two rows, the second
+// what the open ways see.
+float visibility(float3 start, float3 normal, float3 mirrored, float2x3 bounds, out float3 brought)
 {
     float total = 0.0;
     float ways = 0.0;
+    brought = 0.0;
     float reach = max(spec_reach, 1e-3);
     float lying = abs(dot(normal, mirrored));
     for (int k = 0; k < 4; k++)
@@ -694,10 +736,13 @@ float visibility(float3 start, float3 normal, float3 mirrored)
             }
             way = turned(mirrored, normalize(cross(mirrored, normal)), 0.5);
         }
-        float held = held_at(start, way, reach) / reach;
+        int2 where;
+        float held = held_at(start, way, reach, where) / reach;
         total += held * held;
+        brought += (1.0 - held * held) * within(holder_light(where, way, bounds[0]), bounds[0], bounds[1]);
         ways += 1.0;
     }
+    brought /= max(ways, 1.0);
     return total / max(ways, 1.0);
 }
 
@@ -1165,17 +1210,29 @@ float3 sound(float3 light)
     return any(isnan(light)) || any(isinf(light)) ? 0.0 : max(light, 0.0);
 }
 
-// What a texel's reflection becomes from its stand-in `stand`, the sky the
-// program `left` there, whether its way `reaches` the sky inside the
-// picture, and how open its ways are, `open`: the sky made no brighter
-// than the stand-in, `even_level` of it kept, or the sky itself where the
-// way reaches it, and with the shading asked for, where its ways are held,
-// `spec_blocked` of the stand-in.
-float3 composed(float3 stand, float3 left, bool reaches, float open)
+// What a texel's reflection sees where its ways are open, from its
+// stand-in `stand`, the sky the program `left` there and whether its way
+// `reaches` the sky inside the picture: the sky made no brighter than the
+// stand-in, `even_level` of it kept, or the sky itself where the way
+// reaches it.
+float3 seen_light(float3 stand, float3 left, bool reaches)
 {
     float3 capped = left * min(1.0, dot(stand, LUMINANCE) / max(dot(left, LUMINANCE), 1e-6));
-    float3 seen = lerp(lerp(stand, capped, even_level), left, reaches ? 1.0 : 0.0);
-    return (mode & MODE_SHADE) != 0 ? open * seen + (1.0 - open) * spec_blocked * stand : seen;
+    return lerp(lerp(stand, capped, even_level), left, reaches ? 1.0 : 0.0);
+}
+
+// What a texel's reflection becomes from its stand-in `stand`, what it
+// sees where its ways are open, `seen`, how open they are, `open`, and
+// what its held ways bring, `brought`: with the shading asked for, where
+// its ways are held, `spec_blocked` of the stand-in, or with the holders'
+// light asked for, what they bring.
+float3 composed(float3 stand, float3 seen, float open, float3 brought)
+{
+    if ((mode & MODE_SHADE) == 0)
+    {
+        return seen;
+    }
+    return (mode & MODE_HELD) != 0 ? open * seen + brought : open * seen + (1.0 - open) * spec_blocked * stand;
 }
 
 // The nearest surface among the depth's texels a reflection texel covers,
@@ -1262,18 +1319,23 @@ void opaque(uint2 texel, uint2 size)
     }
     stand = sound(stand);
     float3 start = centre + normal * (0.05 + 0.002 * centre.z);
-    float open = 1.0;
-    if ((mode & MODE_SHADE) != 0)
+    if ((mode & MODE_SHADE) != 0 && (mode & MODE_HELD) == 0)
     {
         stand *= openness(at, centre, normal, texel_noise(at));
-        open = visibility(start, normal, mirrored);
     }
     bool reaches = false;
     if ((mode & MODE_SKY) != 0)
     {
         reaches = sky_inside(start, mirrored);
     }
-    reflections[texel] = composed(stand, left_at(texel), reaches, open);
+    float3 seen = seen_light(stand, left_at(texel), reaches);
+    float open = 1.0;
+    float3 brought = 0.0;
+    if ((mode & MODE_SHADE) != 0)
+    {
+        open = visibility(start, normal, mirrored, float2x3(spec_blocked * stand, seen), brought);
+    }
+    reflections[texel] = composed(stand, seen, open, brought);
 }
 
 // The glass's depth at a reflection texel, linear, where it is one: above
@@ -1343,7 +1405,8 @@ void glass(uint2 texel, uint2 size)
     float away = glass_depth(at, size);
     if (away <= 0.0)
     {
-        reflections[texel] = composed(sound(share * room_light()), left, false, 1.0);
+        float3 room = sound(share * room_light());
+        reflections[texel] = composed(room, seen_light(room, left, false), 1.0, 0.0);
         return;
     }
     float3 centre = glass_point(at, size, away);
@@ -1356,18 +1419,23 @@ void glass(uint2 texel, uint2 size)
     float3 stand = sound(share * room_towards(camera_basis(), mirrored));
     float3 start = centre + normal * (0.05 + 0.002 * centre.z);
     int2 under = int2((float2(at) + 0.5) * float2(depth_size) / float2(size));
-    float open = 1.0;
-    if ((mode & MODE_SHADE) != 0)
+    if ((mode & MODE_SHADE) != 0 && (mode & MODE_HELD) == 0)
     {
         stand *= openness(under, centre, normal, texel_noise(under));
-        open = visibility(start, normal, mirrored);
     }
     bool reaches = false;
     if ((mode & MODE_SKY) != 0)
     {
         reaches = sky_inside(start, mirrored);
     }
-    reflections[texel] = composed(stand, left, reaches, open);
+    float3 seen = seen_light(stand, left, reaches);
+    float open = 1.0;
+    float3 brought = 0.0;
+    if ((mode & MODE_SHADE) != 0)
+    {
+        open = visibility(start, normal, mirrored, float2x3(spec_blocked * stand, seen), brought);
+    }
+    reflections[texel] = composed(stand, seen, open, brought);
 }
 
 // One thread a texel of the reflections, half the picture's size. Without

@@ -14,8 +14,8 @@ use super::find::{
     Shape, depth_32, depth_like, light_place, raw_bytes, stencil_plane, suits, twice,
 };
 use super::passes::{
-    GAME_LENS, GRID_BYTES, Lens, MODE_ALPHA, MODE_CAMERA, MODE_ORIGIN, MODE_ROOM, MODE_SEEN,
-    MODE_SHADE, MODE_SKY, Passes, Rays, Step, TILE_BYTES, constants, steps,
+    GAME_LENS, GRID_BYTES, Lens, MODE_ALPHA, MODE_CAMERA, MODE_HELD, MODE_ORIGIN, MODE_ROOM,
+    MODE_SEEN, MODE_SHADE, MODE_SKY, Passes, Rays, Step, TILE_BYTES, constants, steps,
 };
 use super::{ALPHA_LAYER_RAYS, SHADE_UNSET, filled_by, read_shade, rows_described};
 use super::{
@@ -511,9 +511,9 @@ fn specular_shade_reads_its_parts() {
 
 /// The constants' last three words carry the mode, the room's light, the
 /// alpha layer, the sky kept, the shading, the glass's depth, the camera's
-/// rows and the memory's sky as the settings ask and the targets bind
-/// them, and the shading's share and reach, 1 and 0 without it; the first
-/// thirteen do not change with them.
+/// rows, the memory's sky and the holders' light as the settings ask and
+/// the targets bind them, and the shading's share and reach, 1 and 0
+/// without it; the first thirteen do not change with them.
 #[test]
 fn constants_carry_the_reflections_words() {
     let plain = Targets {
@@ -537,7 +537,14 @@ fn constants_carry_the_reflections_words() {
     let all = words(&bound, &asked, ALPHA_LAYER_RAYS);
     assert_eq!(
         all[13],
-        MODE_ROOM | MODE_ALPHA | MODE_SKY | MODE_SHADE | MODE_ORIGIN | MODE_CAMERA | MODE_SEEN
+        MODE_ROOM
+            | MODE_ALPHA
+            | MODE_SKY
+            | MODE_SHADE
+            | MODE_ORIGIN
+            | MODE_CAMERA
+            | MODE_SEEN
+            | MODE_HELD
     );
     assert_eq!(
         all[14..]
@@ -547,13 +554,17 @@ fn constants_carry_the_reflections_words() {
         [0.2, 2.0]
     );
     let opaque = words(&plain, &asked, OPAQUE_LAYER);
-    assert_eq!(opaque[13], MODE_ROOM | MODE_SKY | MODE_SHADE | MODE_SEEN);
+    assert_eq!(
+        opaque[13],
+        MODE_ROOM | MODE_SKY | MODE_SHADE | MODE_SEEN | MODE_HELD
+    );
     assert_eq!(opaque[..13], all[..13]);
     let off = Settings {
         gloss: Gloss {
             room: false,
             shade: None,
             sky_kept: false,
+            held: false,
         },
         sky_seen: false,
         ..asked

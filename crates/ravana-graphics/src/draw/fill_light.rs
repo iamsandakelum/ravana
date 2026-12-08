@@ -54,11 +54,14 @@
 //! room's level is where the logarithms of the surfaces' light settle, each
 //! held within a factor of two of it, moved most of the way at once where
 //! nearly all lie past that. The alpha layer's glass takes the stand-in from
-//! its own depth. Reflections are shaded in the lift's creases and by four
-//! ways marched along the reflected direction
-//! (`RAVANA_AMBIENT_SPECULAR_SHADE`), and keep the game's sky where the way
-//! reaches the sky inside the picture (`RAVANA_AMBIENT_SPECULAR_SKY`); each
-//! of these at 0 gives the reflections as they were before it.
+//! its own depth. Reflections are shaded by four ways marched along the
+//! reflected direction (`RAVANA_AMBIENT_SPECULAR_SHADE`), a held way
+//! bringing the light the surface holding it sent out where the picture
+//! shows the side it meets (`RAVANA_AMBIENT_SPECULAR_HELD`; at 0, the
+//! lift's creases and a share of the stand-in), and keep the game's sky
+//! where the way reaches the sky inside the picture
+//! (`RAVANA_AMBIENT_SPECULAR_SKY`); each of these at 0 gives the
+//! reflections as they were before it.
 //!
 //! `RAVANA_AMBIENT` is unset, `0` or `off` for the title's own light, a
 //! share of the estimate, or `constant:` and a level for an even light
@@ -130,6 +133,11 @@ static SPECULAR_SHADE: Text = Text::new("RAVANA_AMBIENT_SPECULAR_SHADE");
 /// Whether reflections keep the game's sky their way reaches inside the
 /// picture: `RAVANA_AMBIENT_SPECULAR_SKY`, on unless 0.
 static SKY_KEPT: Flag = Flag::new("RAVANA_AMBIENT_SPECULAR_SKY", Rule::OnUnlessZero);
+
+/// Whether a reflection's held way brings the light of the surface holding
+/// it, in place of a share of the stand-in and the creases:
+/// `RAVANA_AMBIENT_SPECULAR_HELD`, on unless 0.
+static HELD: Flag = Flag::new("RAVANA_AMBIENT_SPECULAR_HELD", Rule::OnUnlessZero);
 
 /// Whether the share of the sky a surface sees holds back a way above the
 /// picture where the memory saw a surface: `RAVANA_AMBIENT_SKY_SEEN`, on
@@ -423,15 +431,20 @@ pub struct Gloss {
     /// Whether they keep the game's sky where their way reaches the sky
     /// inside the picture.
     pub sky_kept: bool,
+    /// Whether, shaded, a held way brings the light of the surface holding
+    /// it where the picture shows the side it meets, and the creases are
+    /// left to the diffuse light.
+    pub held: bool,
 }
 
 impl Gloss {
     /// What the switches give unset: the room's light, the shading at
-    /// [`SHADE_UNSET`], and the sky kept.
+    /// [`SHADE_UNSET`], the sky kept, and the holders' light.
     pub const UNSET: Self = Self {
         room: true,
         shade: Some(SHADE_UNSET),
         sky_kept: true,
+        held: true,
     };
 }
 
@@ -478,6 +491,7 @@ impl Settings {
                 room: ROOM.on(),
                 shade: SPECULAR_SHADE.get().map_or(Some(SHADE_UNSET), read_shade),
                 sky_kept: SKY_KEPT.on(),
+                held: HELD.on(),
             },
             sky_seen: SKY_SEEN.on(),
         }
@@ -938,6 +952,7 @@ fn tally(outcome: Outcome, settings: &Settings) {
         room = settings.gloss.room,
         shade = ?settings.gloss.shade,
         sky_kept = settings.gloss.sky_kept,
+        held = settings.gloss.held,
         sky_seen = settings.sky_seen,
         "the fill light after the reflections in {seconds:.0} s: {} dispatches in {} frames of the world, layers {}, each followed before the screen-space resolve, {} with the camera's rows and {} of glass with its own depth; {} of water or a layer left out and {} early or without their views left as they were",
         counts.ran.swap(0, Ordering::Relaxed),
