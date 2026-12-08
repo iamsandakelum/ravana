@@ -44,39 +44,155 @@ fn group_gap() -> u64 {
     })
 }
 
+/// A kernel call outside submission queries kept among the slowest:
+/// nanoseconds, start, bytes and who made it.
+type Slow = (u64, usize, usize, String);
+
 /// The slowest kernel calls outside submission queries since they were
-/// last taken, at most [`SLOWEST`]: nanoseconds, start and bytes.
-static SLOWEST_OTHER: Mutex<Vec<(u64, usize, usize)>> = Mutex::new(Vec::new());
+/// last taken, at most [`SLOWEST`].
+static SLOWEST_OTHER: Mutex<Vec<Slow>> = Mutex::new(Vec::new());
 
 /// How many of the slowest calls outside submission queries are kept.
 const SLOWEST: usize = 3;
 
 /// The slowest kernel calls outside submission queries since this was last
-/// asked, slowest first: start, bytes and nanoseconds each; none kept from
-/// then on.
-pub fn take_slowest_other() -> Vec<(usize, usize, u64)> {
+/// asked, slowest first: start, bytes, nanoseconds and who made it, as
+/// [`ByCaller::who`] names it; none kept from then on.
+pub fn take_slowest_other() -> Vec<(usize, usize, u64, String)> {
     std::mem::take(&mut *SLOWEST_OTHER.lock().unwrap_or_else(PoisonError::into_inner))
         .into_iter()
-        .map(|(nanos, start, size)| (start, size, nanos))
+        .map(|(nanos, start, size, who)| (start, size, nanos, who))
         .collect()
 }
 
 /// Keeps a kernel call outside submission queries of `size` bytes at
-/// `start` that took `nanos` among the slowest.
-fn keep_slowest(nanos: u64, (start, size): (usize, usize)) {
+/// `start` that took `nanos` among the slowest, made by `who`.
+fn keep_slowest(nanos: u64, (start, size): (usize, usize), who: impl FnOnce() -> String) {
     let mut kept = SLOWEST_OTHER.lock().unwrap_or_else(PoisonError::into_inner);
-    ranked(&mut kept, (nanos, start, size));
+    if kept.len() == SLOWEST && kept.last().is_some_and(|&(least, ..)| least >= nanos) {
+        return;
+    }
+    ranked(&mut kept, (nanos, start, size, who()));
 }
 
 /// Puts `call`, its nanoseconds first, among `kept`, the slowest calls
 /// slowest first, keeping at most [`SLOWEST`].
-fn ranked(kept: &mut Vec<(u64, usize, usize)>, call: (u64, usize, usize)) {
+fn ranked(kept: &mut Vec<Slow>, call: Slow) {
     if kept.len() == SLOWEST && kept.last().is_some_and(|&(least, ..)| least >= call.0) {
         return;
     }
     kept.push(call);
     kept.sort_unstable_by_key(|&(nanos, ..)| std::cmp::Reverse(nanos));
     kept.truncate(SLOWEST);
+}
+
+/// The kernel calls outside submission queries of one caller on one kind
+/// of thread since they were last taken.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ByCaller {
+    /// Who they were for, as [`asking_for`] named it; empty for none.
+    pub caller: &'static str,
+    /// The kind of thread that made them: its name without the number
+    /// behind its last dash, `title` for a thread with no name.
+    pub thread: String,
+    /// The calls.
+    pub calls: u64,
+    /// Their nanoseconds.
+    pub nanos: u64,
+    /// The longest call's nanoseconds.
+    pub longest: u64,
+}
+
+impl ByCaller {
+    /// Who made them: the caller and the kind of thread, `caller@thread`,
+    /// the thread alone for no caller named.
+    pub fn who(&self) -> String {
+        who_of(self.caller, &self.thread)
+    }
+}
+
+/// `caller@thread`, or `thread` alone for no `caller`.
+fn who_of(caller: &str, thread: &str) -> String {
+    if caller.is_empty() {
+        thread.to_owned()
+    } else {
+        format!("{caller}@{thread}")
+    }
+}
+
+/// The kernel calls outside submission queries since they were last
+/// taken, by caller and kind of thread.
+static BY_CALLER: Mutex<Vec<ByCaller>> = Mutex::new(Vec::new());
+
+/// Names `caller` as who this thread's kernel calls outside submission
+/// queries are for until the guard goes, for the tally by caller; the
+/// caller named before is named again then.
+pub fn asking_for(caller: &'static str) -> AskingFor {
+    AskingFor(CALLER.replace(caller))
+}
+
+/// The caller named before [`asking_for`], named again as it goes.
+#[derive(Debug)]
+pub struct AskingFor(&'static str);
+
+impl Drop for AskingFor {
+    /// Names the caller named before again.
+    fn drop(&mut self) {
+        CALLER.set(self.0);
+    }
+}
+
+/// The kind of a thread named `name`: the name without a number behind
+/// its last dash, `title` for a thread with no name, as the title's own
+/// threads have none Ravana can read.
+fn kind_of(name: Option<&str>) -> &str {
+    let Some(name) = name else {
+        return "title";
+    };
+    match name.rsplit_once('-') {
+        Some((kind, number))
+            if !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit()) =>
+        {
+            kind
+        }
+        _ => name,
+    }
+}
+
+/// Counts a kernel call outside submission queries of `size` bytes at
+/// `start` that took `nanos` for this thread's caller and kind, and keeps
+/// it among the slowest.
+fn tally_caller(nanos: u64, (start, size): (usize, usize)) {
+    let caller = CALLER.get();
+    let current = std::thread::current();
+    let thread = kind_of(current.name());
+    keep_slowest(nanos, (start, size), || who_of(caller, thread));
+    let mut by = BY_CALLER.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(entry) = by
+        .iter_mut()
+        .find(|entry| entry.caller == caller && entry.thread == thread)
+    {
+        entry.calls += 1;
+        entry.nanos = entry.nanos.saturating_add(nanos);
+        entry.longest = entry.longest.max(nanos);
+        return;
+    }
+    by.push(ByCaller {
+        caller,
+        thread: thread.to_owned(),
+        calls: 1,
+        nanos,
+        longest: nanos,
+    });
+}
+
+/// The kernel calls outside submission queries since this was last asked,
+/// by caller and kind of thread, most nanoseconds first; none kept from
+/// then on.
+pub fn take_by_caller() -> Vec<ByCaller> {
+    let mut taken = std::mem::take(&mut *BY_CALLER.lock().unwrap_or_else(PoisonError::into_inner));
+    taken.sort_unstable_by_key(|entry| std::cmp::Reverse(entry.nanos));
+    taken
 }
 
 /// Pages a batch group may span at most.
@@ -97,6 +213,10 @@ thread_local! {
 
     /// Whether this thread is in a submission query, for the tally.
     static IN_SUBMISSION: Cell<bool> = const { Cell::new(false) };
+
+    /// Who this thread's kernel calls outside submission queries are for,
+    /// as [`asking_for`] names it; empty while none is named.
+    static CALLER: Cell<&'static str> = const { Cell::new("") };
 }
 
 /// What the questions to the write log did since the tally was last
@@ -346,7 +466,7 @@ fn note_call(
     if !IN_SUBMISSION.get() {
         tally(Tally::OtherCalls, 1);
         tally(Tally::OtherNs, nanos);
-        keep_slowest(nanos, (start, size));
+        tally_caller(nanos, (start, size));
         return;
     }
     tally(Tally::Calls, 1);

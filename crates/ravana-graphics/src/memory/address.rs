@@ -395,6 +395,7 @@ fn map(state: &mut State, host: &Host, page: u64) -> Option<Arc<Copy>> {
 /// title's processor touches it, as the spec's directory takes its book
 /// views for committed memory.
 fn title_memory(at: usize, len: usize) -> bool {
+    let _caller = ravana_watch::ask::asking_for("address");
     ravana_watch::hooks::mapped(at, len)
         && ravana_watch::ask::query(at, at.saturating_add(len), true, &mut Vec::new()).is_some()
 }
