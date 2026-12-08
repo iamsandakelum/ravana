@@ -14,7 +14,7 @@ use std::fs::File;
 use std::io::{Read as _, Write as _};
 use std::num::NonZero;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -29,6 +29,7 @@ use ravana_programs::emit::translate::HostProgram;
 use ravana_programs::isa::{self, Encoding};
 use ravana_programs::native::{self, Program, Stage};
 use ravana_sys::console::Stream;
+use ravana_sys::cpu::Priority;
 
 pub(crate) use self::show::show;
 use crate::translation::Translator;
@@ -87,11 +88,6 @@ const STAGES: [Spec; 5] = [
 
 /// The stack each worker gets: translation recurses through the blocks.
 const WORKER_STACK: usize = 64 << 20;
-
-/// The level a translation beside the warm's builders runs its workers
-/// at: a normal process's lowest, where a below-normal process's ordinary
-/// threads, the builders' compiles, run too.
-const BEHIND_LEVEL: i32 = -2;
 
 /// How many unknown opcodes, unread records and reasons of the pipeline
 /// check the sheets list; twice as many reasons for refusals.
@@ -1001,17 +997,23 @@ pub(crate) fn all_kept(cache: &Path, gpu: Option<&ravana_d3d::Gpu>) -> bool {
         .is_some_and(|folder| folder.join(ALL_KEPT).is_file())
 }
 
+/// Sets the calling thread's priority; whether Windows took it.
+fn set_priority(priority: Priority) -> bool {
+    ravana_sys::cpu::set_current_thread_priority(priority).is_ok()
+}
+
 /// Translates with the runtime's translator, for this PC's card, every
 /// container of the archive at `archive` not kept under `cache` yet, on
-/// every core, counting them on `stage`; when `behind`, at the lowest
-/// level of a normal process, the level of the builders working beside
-/// it, so each takes what the other leaves and neither starves. Once every
-/// one is kept, a mark
-/// among the kept translations says so with their count, and later calls
-/// only read it and show that count kept; another translator keeps its
-/// translations in a folder of its own, where its own mark goes. With no
-/// card to translate for, or no folder to keep translations in, nothing is
-/// translated, so the translations kept for the card stay where they are.
+/// every core, counting them on `stage`. Beside work it is `behind`, its
+/// workers run at idle priority, taking only the processors that work
+/// leaves, until the flag says that work is done, and at normal priority
+/// from then on, so nothing else can hold the translation back. Once every
+/// one is kept, a mark among the kept translations says so with their
+/// count, and later calls only read it and show that count kept; another
+/// translator keeps its translations in a folder of its own, where its
+/// own mark goes. With no card to translate for, or no folder to keep
+/// translations in, nothing is translated, so the translations kept for
+/// the card stay where they are.
 ///
 /// # Errors
 ///
@@ -1020,7 +1022,7 @@ pub(crate) fn keep_all(
     archive: &Path,
     cache: &Path,
     stage: &progress::Stage,
-    behind: bool,
+    behind: Option<&AtomicBool>,
 ) -> Result<()> {
     let Ok(gpu) = ravana_d3d::Gpu::new() else {
         stage.short("no graphics card to translate for");
@@ -1050,10 +1052,12 @@ pub(crate) fn keep_all(
                 std::thread::Builder::new()
                     .stack_size(WORKER_STACK)
                     .spawn_scoped(scope, || {
-                        if behind {
-                            let _ = ravana_sys::cpu::set_current_thread_level(BEHIND_LEVEL);
-                        }
+                        let mut idle = behind.is_some_and(|done| !done.load(Ordering::Acquire))
+                            && set_priority(Priority::Idle);
                         while let Some(record) = records.get(next.fetch_add(1, Ordering::Relaxed)) {
+                            if idle && behind.is_some_and(|done| done.load(Ordering::Acquire)) {
+                                idle = !set_priority(Priority::Normal);
+                            }
                             if let Ok(container) = record.unpack() {
                                 let _ = translator.translate(&container);
                             }

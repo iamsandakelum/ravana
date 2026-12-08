@@ -610,6 +610,10 @@ impl budget::Ways for Calling<'_> {
     fn list(&self) -> u64 {
         self.list.number()
     }
+
+    fn named_since(&self, seen: &mut u32) -> Vec<u64> {
+        instances::named_since(seen)
+    }
 }
 
 /// What `job`, about to be held for a later frame, is kept as on `list`
@@ -2488,15 +2492,16 @@ pub fn overlapping<T>(
 
 /// The report's lines past the structures' own, of `counts` as
 /// [`COUNTS`] holds them: the levels recorded, each with its waits, the
-/// bottom levels waiting and held, the snapshots of held builds' inputs
-/// taken, the builds that went past the frame's share for want of room in
-/// the ring, the held builds dropped as their call's list was never sent
-/// and the ring's free bytes (`frozen`), with the top levels built whole,
-/// updated, built over one alike and built for updates and their
-/// instances; and what the builds were given, the geometries passing their
-/// count, those widened and the copies made.
+/// bottom levels waiting and held, those given first as top levels named
+/// them unbuilt and as they waited long (`budget`), the snapshots of held
+/// builds' inputs taken, the builds that went past the frame's share for
+/// want of room in the ring, the held builds dropped as their call's list
+/// was never sent and the ring's free bytes (`frozen`), with the top
+/// levels built whole, updated, built over one alike and built for updates
+/// and their instances; and what the builds were given, the geometries
+/// passing their count, those widened and the copies made.
 fn speak_levels_and_given(counts: &[u64; 22]) {
-    let (waiting, held) = budget::figures();
+    let (waiting, held, [given_wanted, given_aged]) = budget::figures();
     let ([snapshots, went_past, dropped_unsent], ring_free) = frozen::figures();
     if counts[LEVELS] > 0 {
         tracing::info!(
@@ -2504,6 +2509,8 @@ fn speak_levels_and_given(counts: &[u64; 22]) {
             levels = counts[LEVELS],
             waiting,
             held,
+            given_wanted,
+            given_aged,
             snapshots,
             went_past,
             dropped_unsent,
@@ -2513,7 +2520,7 @@ fn speak_levels_and_given(counts: &[u64; 22]) {
             tops_alike = counts[TOP_ALIKE],
             tops_for_updates = counts[TOP_UPDATABLE],
             top_instances = counts[TOP_INSTANCES],
-            "host structures' levels recorded since the start, each with its waits, the bottom levels waiting for a later frame's budget now and held for one since the start, the snapshots of held builds' inputs taken, the builds that went past the frame's share for want of room to keep their inputs and the held builds dropped as their call's list was never sent, the ring's free MiB, and the top levels: built whole, updated, built whole over one alike, built whole for updates, and their instances"
+            "host structures' levels recorded since the start, each with its waits, the bottom levels waiting for a later frame's budget now and held for one since the start, those given first as top levels named them unbuilt and as they waited 30 frames, the snapshots of held builds' inputs taken, the builds that went past the frame's share for want of room to keep their inputs and the held builds dropped as their call's list was never sent, the ring's free MiB, and the top levels: built whole, updated, built whole over one alike, built whole for updates, and their instances"
         );
     }
     let given = GIVEN.each_ref().map(|count| count.load(Ordering::Relaxed));

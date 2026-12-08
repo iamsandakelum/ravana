@@ -33,19 +33,19 @@ fn slots_are_read_within_the_stamps() {
     assert!(SOURCE.contains(&format!("SLOTS = {}u;", stamps::SLOTS)));
 }
 
-/// The places written since a count of groups are read oldest first, and
-/// of more than the sample keeps only the last of them, the count
-/// wrapping as the card's does.
+/// The places written since a count of them are read oldest first, and of
+/// more than the sample keeps only the last of them, the count wrapping as
+/// the card's does.
 #[test]
 fn the_sample_reads_its_places_in_turn() {
     assert_eq!(fresh_places(0, 3).collect::<Vec<_>>(), [0, 1, 2]);
     assert_eq!(fresh_places(3, 3).count(), 0);
-    let around: Vec<usize> = fresh_places(250, 260).collect();
-    assert_eq!(around, [250, 251, 252, 253, 254, 255, 0, 1, 2, 3]);
-    let over: Vec<usize> = fresh_places(0, 600).collect();
-    assert_eq!((over.len(), over[0], over[255]), (256, 88, 87));
+    let around: Vec<usize> = fresh_places(4090, 4100).collect();
+    assert_eq!(around, [4090, 4091, 4092, 4093, 4094, 4095, 0, 1, 2, 3]);
+    let over: Vec<usize> = fresh_places(0, 5000).collect();
+    assert_eq!((over.len(), over[0], over[4095]), (4096, 904, 903));
     let wrapped: Vec<usize> = fresh_places(u32::MAX - 1, 1).collect();
-    assert_eq!(wrapped, [254, 255, 0]);
+    assert_eq!(wrapped, [4094, 4095, 0]);
 }
 
 /// The words of `bytes` bytes of the processor's view of `cpu`.
