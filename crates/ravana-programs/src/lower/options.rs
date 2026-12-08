@@ -69,6 +69,15 @@ pub struct HostFacts {
     /// The most lanes the host's waves have, 0 where unknown: at 32 a
     /// console wave of 64 lanes runs as two host waves.
     pub widest_wave: u32,
+    /// Whether the host binds the descriptor tables' lists, at root SRV
+    /// [`crate::emit::binding::LISTS_SLOT`], with a host word
+    /// [`crate::emit::binding::HostWord::TableList`] giving each table's
+    /// place among them: a view a table holds, read at a place the program
+    /// names outright, is then the heap slot the word at the table's place
+    /// names, rather than the heap slot at the table's place in the heap. A
+    /// read at a place the program computes, sampler tables and views
+    /// picked from the heap itself are read as before.
+    pub table_lists: bool,
 }
 
 /// The switches a lowering reads.
@@ -236,4 +245,11 @@ pub struct LowerModes {
     /// each host thread runs two console lanes, a host wave of 32 holding
     /// a whole console wave.
     pub lane_pairs: bool,
+    /// With local waves, the group's own barriers order its LDS, so a
+    /// console wave's halves never meet around it and exchange nothing: for
+    /// a program whose shared dwords one lane writes and another reads
+    /// between two of the console's barriers only by atomics or by one lane
+    /// alone; the dwords its own arrays take, short of what the console
+    /// allocates where it allocates more.
+    pub own_barriers: Option<u32>,
 }

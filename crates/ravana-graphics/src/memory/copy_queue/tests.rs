@@ -1,12 +1,13 @@
 //! The copy queue of bytes sent up: copies cut into runs that write no
 //! byte twice, copies whose bytes later ones write left out, copies that
 //! go on where the one before ended joined, lists put on the host's queue
-//! behind what was sent, and the buffers sent into kept until the copies
-//! into them have run.
+//! behind what was sent, the buffers sent into kept until the copies
+//! into them have run, and passes of sends promised to submissions whose
+//! lists wait for them on the card.
 
 use windows::core::Interface;
 
-use super::{Up, joins, runs, send};
+use super::{Handing, Up, joins, pass, promise, runs, send, send_in, waited};
 use crate::memory::arena::{Arenas, Want};
 use crate::memory::factory::{Buffer, Kind, make};
 
@@ -245,4 +246,107 @@ fn only_the_copy_queue_s_device_waits_for_it() {
     assert!(host.run_now(&[after.command_list()]).is_ok());
     after.recycle();
     assert!(super::finished() >= sent);
+}
+
+/// The fence's values: each handed out above the last; a promise hands out
+/// one value for the next pass, the same however often it is asked, which
+/// that pass takes as owed as it begins, the pass after it a new one.
+#[test]
+fn promises_go_to_the_next_pass() {
+    let mut handing = Handing {
+        last: 7,
+        promised: None,
+    };
+    assert_eq!(handing.begin(), (8, false));
+    assert_eq!(handing.promise(), 9);
+    assert_eq!(handing.promise(), 9);
+    assert_eq!(handing.begin(), (9, true));
+    assert_eq!(handing.begin(), (10, false));
+    assert_eq!(handing.promise(), 11);
+    assert_eq!(handing.begin(), (11, true));
+    assert_eq!(handing.hand(), 12);
+}
+
+/// On the card: a list put on the host's queue after a promise waits there
+/// for the pass promised, which another thread makes only once that queue
+/// was told to wait for it, and reads the bytes the pass sent up, the
+/// fence signalled to the value promised; a pass promised with nothing to
+/// send still signals its value, and one neither promised nor sending
+/// signals nothing.
+#[test]
+fn lists_wait_on_the_card_for_a_promised_pass() {
+    let _turn = crate::tests::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let target = make(host, Kind::Unordered, 4096).unwrap();
+    let mut arenas = Arenas::new();
+    let mut made = Some(
+        Want {
+            length: 256,
+            own: false,
+        }
+        .make(host)
+        .unwrap(),
+    );
+    let piece = arenas.cut_from(256, &mut made, 0).unwrap();
+    piece.fill(&[0x7c; 256]);
+    let (to, from, offset) = (
+        target.resource.clone(),
+        piece.buffer.resource.clone(),
+        piece.offset,
+    );
+    let back = make(host, Kind::ReadBack, 256).unwrap();
+    let mut list = crate::list::host::HostList::fresh(host).unwrap();
+    unsafe {
+        list.list()
+            .CopyBufferRegion(&back.resource, 0, &target.resource, 0, 256);
+    }
+    assert!(list.close().is_ok());
+    let promised = promise(host).unwrap();
+    let (told, went, signalled) = std::thread::scope(|scope| {
+        let passer = scope.spawn(move || {
+            let began = std::time::Instant::now();
+            while waited() < promised && began.elapsed() < std::time::Duration::from_secs(20) {
+                std::thread::yield_now();
+            }
+            let told = waited() >= promised;
+            let up = Up {
+                to,
+                at: 0,
+                from,
+                offset,
+                length: 256,
+            };
+            let mut went = false;
+            let signalled = pass(host, |pass| {
+                went = send_in(pass, host, &[up], Vec::new());
+            });
+            (told, went, signalled)
+        });
+        let ran = host.run_now(&[list.command_list()]).is_ok();
+        let outcome = passer.join().unwrap();
+        assert!(ran);
+        outcome
+    });
+    list.recycle();
+    assert!(told, "the host's queue was not told to wait for the pass");
+    assert!(went);
+    assert_eq!(signalled, Some(promised));
+    let read = unsafe {
+        std::slice::from_raw_parts(std::ptr::with_exposed_provenance::<u8>(back.cpu), 256)
+    };
+    assert!(read.iter().all(|&byte| byte == 0x7c), "{read:?}");
+    assert!(super::finished() >= promised);
+    let owed = promise(host).unwrap();
+    assert!(owed > promised);
+    assert_eq!(pass(host, |_| {}), Some(owed));
+    assert_eq!(pass(host, |_| {}), None);
+    let mut after = crate::list::host::HostList::fresh(host).unwrap();
+    assert!(after.close().is_ok());
+    assert!(host.run_now(&[after.command_list()]).is_ok());
+    after.recycle();
+    assert!(super::finished() >= owed);
 }

@@ -201,6 +201,9 @@ pub(super) struct Weighed<'a> {
     pub(super) unordered: &'a FastSet<Site>,
     /// Whether each console wave's halves meet on their own.
     pub(super) pairs: bool,
+    /// Whether the group's own barriers order its LDS, the halves never
+    /// meeting around it nor exchanging.
+    pub(super) own_barriers: bool,
     /// Whether the last resort's forms are taken: a region the halves
     /// cannot meet around while its atomics count as reads is met around
     /// with them counted as writes alone.
@@ -236,7 +239,7 @@ pub(super) fn decide(
             .map(|block| regions.every_lane(block))
             .collect()
     });
-    let split = weighed.shares && !small;
+    let split = weighed.shares && !small && !weighed.own_barriers;
     let mut plan = None;
     let crosses = weighed.crosses || weighed.first_lanes;
     if crosses || split {
@@ -292,6 +295,7 @@ pub(super) fn decide(
     };
     let exchange = match (crosses, pairs) {
         (false, _) => None,
+        (true, None) if weighed.own_barriers => None,
         (true, Some(pairs)) => Some(pairs.first),
         (true, None) => Some(reserve(out, 2 * waves)?),
     };
@@ -655,21 +659,25 @@ impl Attempt<'_> {
 
     /// The values the lower and the upper half give for `mine`, a dword the
     /// same in each host wave's lanes, in the current block: in a group
-    /// without an upper half, or a program whose halves do not exchange,
-    /// this host wave's and 0; in local waves this host wave's for its own
-    /// half and 0 for the other; else stored in the console wave's pair of
+    /// without an upper half, or a program whose halves do not exchange
+    /// outside local waves, this host wave's and 0; in local waves this
+    /// host wave's for its own half and 0 for the other, with shared dwords
+    /// for exchanges or without; else stored in the console wave's pair of
     /// shared dwords, the group meeting before both are read and again
     /// after.
     pub(super) fn exchange(&mut self, mine: dxil::Value) -> [dxil::Value; 2] {
         let zero = self.int(0);
-        let Some(first) = self
+        let Some(area) = self
             .halves
             .as_ref()
-            .filter(|halves| halves.exchanging())
-            .and_then(|halves| halves.exchange)
+            .filter(|halves| !halves.small)
+            .map(|halves| halves.exchange)
         else {
             return [mine, zero];
         };
+        if area.is_none() && !self.modes.local {
+            return [mine, zero];
+        }
         let Some(numbers) = self.numbers() else {
             return [mine, zero];
         };
@@ -679,6 +687,9 @@ impl Attempt<'_> {
             let high = self.select(lower, zero, mine);
             return [low, high];
         }
+        let Some(first) = area else {
+            return [mine, zero];
+        };
         if let Some(pairs) = self.halves.as_ref().and_then(|halves| halves.pairs) {
             let [values, _] = self.pair_exchange(pairs, numbers, [mine, zero]);
             return values;

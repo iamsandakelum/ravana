@@ -2,7 +2,8 @@
 //! card, lowered tidied and untidied, the host's heap holding the views at
 //! the slots a descriptor table names. Every lane must store the GFX10
 //! fields of a 2D texture's and a 2D array's descriptor rebuilt from the
-//! host view, the height a bit-field extract takes from them, and a raw
+//! host view, the first half of a texture's loaded alone, a null view's
+//! zeros, the height a bit-field extract takes from them, and a raw
 //! buffer's record count in elements of its stride; a texture's address
 //! dword joined with a number at a branch reads as the number on its path
 //! and as 0 on the address's, where its register is dead. What is refused
@@ -15,6 +16,7 @@ use super::card::{
     lanes_ran_in_heap, lowered, table_program, validated_with,
 };
 use super::options::{HostFacts, LowerSwitches};
+use super::sized::PRESENT;
 use crate::emit::binding::{HostWord, WordKind};
 use crate::encode::{LITERAL, int, mimg, mubuf, smem, sop1, sop2, sopc, sopp, vgpr, vop1};
 use crate::native::ResourceKind;
@@ -110,7 +112,7 @@ fn image_fields(levels: u32, layers: u32, array: bool) -> [u32; 4] {
     let kind = if array { 13 } else { 9 };
     let depth = if array { layers - 1 } else { 0 };
     [
-        w << 30,
+        (w << 30) | PRESENT,
         ((w >> 2) & 0x3FFF) | (h << 14),
         0xFAC | ((levels - 1) << 16) | (kind << 28),
         depth,
@@ -272,6 +274,91 @@ fn sizes_of_descriptors_nothing_uses() {
     let [first, second, third, _] = image_fields(LEVELS, 1, false);
     let mut expected = [0; 12];
     expected[..4].copy_from_slice(&[first, second, third, 16]);
+    check(&body, &entries, &views, expected);
+}
+
+/// The first half of a 2D texture's descriptor nothing uses, four dwords
+/// as the compiler loads them to take the sizes alone, dwords 1 to 3 read:
+/// they hold the texture's fields as the whole descriptor's do, and a 1x1
+/// texture's dword 1 is not 0, as programs tell a null descriptor by it;
+/// where the slot holds no view, every dword read is 0, as the console's
+/// null descriptor is.
+#[test]
+fn first_halves_of_texture_descriptors_and_null_views() {
+    let flat = levels(1);
+    let single = [vec![0; 16]];
+    let views = [
+        HeapView {
+            slot: TABLE,
+            writable: false,
+            held: Held::Levels(
+                TexelFormat::Rgba32Float,
+                [SIDE, SIDE, 1],
+                TextureView::Single,
+                &flat,
+            ),
+        },
+        HeapView {
+            slot: TABLE + 1,
+            writable: false,
+            held: Held::Levels(
+                TexelFormat::Rgba32Float,
+                [1, 1, 1],
+                TextureView::Single,
+                &single,
+            ),
+        },
+        HeapView {
+            slot: TABLE + 2,
+            writable: false,
+            held: Held::Nothing,
+        },
+    ];
+    let entries = [
+        (ResourceKind::Srv, 0, 0),
+        (ResourceKind::Srv, 8, 0),
+        (ResourceKind::Srv, 16, 0),
+    ];
+    let moves = [
+        (STORED, 1),
+        (STORED + 1, 2),
+        (STORED + 2, 3),
+        (STORED + 3, 9),
+        (SECOND, 10),
+        (SECOND + 1, 11),
+        (SECOND + 2, 17),
+        (SECOND + 3, 19),
+        (THIRD, 18),
+    ];
+    let body = [
+        vec![
+            sop1("s_mov_b32", ADDRESS, 6),
+            sop1("s_mov_b32", ADDRESS + 1, int(0)),
+        ],
+        (0..3)
+            .flat_map(|entry| {
+                smem(
+                    "s_load_dwordx4",
+                    DESCRIPTORS + 8 * entry,
+                    ADDRESS,
+                    32 * entry,
+                )
+            })
+            .collect(),
+        moves
+            .iter()
+            .map(|&(to, dword)| vop1("v_mov_b32", to, DESCRIPTORS + dword))
+            .collect(),
+        (1..4)
+            .map(|place| vop1("v_mov_b32", THIRD + place, int(0)))
+            .collect(),
+    ]
+    .concat();
+    let [first, second, third, _] = image_fields(LEVELS, 1, false);
+    let small = [PRESENT, 0, 0xFAC | (9 << 28)];
+    let expected = [
+        first, second, third, small[0], small[1], small[2], 0, 0, 0, 0, 0, 0,
+    ];
     check(&body, &entries, &views, expected);
 }
 

@@ -4,6 +4,7 @@
 mod address;
 mod aside;
 mod bake;
+mod beside;
 mod binds;
 mod clamps;
 mod copies;
@@ -43,6 +44,7 @@ mod scratch;
 mod standin;
 mod starts;
 mod steps;
+mod table_lists;
 mod targets;
 mod tokens;
 mod twin_draws;

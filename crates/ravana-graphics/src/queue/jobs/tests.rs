@@ -9,11 +9,12 @@ use std::time::Instant;
 use windows::Win32::Graphics::Direct3D12::ID3D12Fence;
 use windows::core::Interface;
 
-use super::{ACROSS_TESTED, FenceHold, LineJob, LineWork, UNDONE, Work};
+use super::{ACROSS_TESTED, Count, FenceHold, LineJob, LineWork, UNDONE, Work};
 use crate::host::Host;
 use crate::list::flights;
 use crate::list::handoff::{Run, Side};
 use crate::list::host::HostList;
+use crate::output::card_times::{Program, TESTED};
 
 /// A submission of `count` empty lists on `host`.
 fn empty_run(host: &Host, count: usize) -> Run {
@@ -30,6 +31,32 @@ fn empty_run(host: &Host, count: usize) -> Run {
     Run {
         sides,
         order: (0..count).collect(),
+    }
+}
+
+/// A submission of one empty list on `host` carrying `nanos` of estimated
+/// ray-tracing structure work, holding an item that goes to the card alone
+/// when `alone`.
+fn structure_run(host: &Host, nanos: u64, alone: bool) -> Run {
+    let mut run = empty_run(host, 1);
+    if let Some(side) = run.sides.first_mut() {
+        side.host.set_structure_work(nanos, alone);
+    }
+    run
+}
+
+/// A submission of one list on `host` that stamped the card's clock for a
+/// pass of Ravana's own, the card's time stamped for this thread.
+fn stamped_run(host: &Host) -> Run {
+    let mut list = HostList::fresh(host).unwrap();
+    list.time_work(host, Program::Own("joined"));
+    assert!(list.close().is_ok());
+    Run {
+        sides: vec![Side {
+            host: list,
+            uploads: Vec::new(),
+        }],
+        order: vec![0],
     }
 }
 
@@ -164,6 +191,43 @@ fn other_queues_join_only_their_submissions() {
     assert!(!joins_off);
 }
 
+/// On the card with flights on and the card's time stamped for this thread:
+/// a submission's lists carry its own queue from the moment it is a job,
+/// and with joins across queues on, another queue's submission taken along
+/// keeps that queue's, so the card's time by queue tells each queue's lists
+/// apart.
+#[test]
+fn joined_queues_keep_their_own_for_card_times() {
+    let _turn = crate::tests::host::CARD
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    ravana_sys::probe::install();
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    flights::force(true);
+    TESTED.set(true);
+    ACROSS_TESTED.set(true);
+    let mut job = LineJob::new(1, Work::Run(stamped_run(host)));
+    let taken = job
+        .take_along(LineJob::new(2, Work::Run(stamped_run(host))))
+        .ok();
+    let queues: Vec<usize> = match &job.work {
+        Work::Joined { run, .. } => run
+            .sides
+            .iter()
+            .map(|side| side.host.sent_queue())
+            .collect(),
+        _ => Vec::new(),
+    };
+    ACROSS_TESTED.set(false);
+    TESTED.set(false);
+    drop(job);
+    flights::force(false);
+    assert_eq!(taken, Some(true));
+    assert_eq!(queues, [1, 2]);
+}
+
 /// On the card with flights on and questions asked ahead for this thread:
 /// a submission the line takes out lifts its lists' stamps to the last wait
 /// its queue let go; a wait taken along notes its queue's going first, so a
@@ -239,5 +303,106 @@ fn submissions_taken_out_answer_only_past_their_queues_waits() {
     assert!(
         !standing,
         "the preparation answered ahead left its query standing"
+    );
+}
+
+/// On the card with flights on for this thread: a submission of 30 ms of
+/// estimated structure work takes along one of 15 ms but not one of 10 ms
+/// more, which would take the group past the 50 ms cap; one holding an item
+/// that goes to the card alone takes nothing along and is taken by
+/// nothing; with pacing off for the thread, the 10 ms one is taken.
+#[test]
+fn structure_work_caps_what_goes_together() {
+    const MS: u64 = 1_000_000;
+    let _turn = crate::tests::host::CARD
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    ravana_sys::probe::install();
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    flights::force(true);
+    let mut job = LineJob::new(1, Work::Run(structure_run(host, 30 * MS, false)));
+    let fifteen = job
+        .take_along(LineJob::new(
+            1,
+            Work::Run(structure_run(host, 15 * MS, false)),
+        ))
+        .ok();
+    let ten = job
+        .take_along(LineJob::new(
+            1,
+            Work::Run(structure_run(host, 10 * MS, false)),
+        ))
+        .is_err();
+    let mut alone = LineJob::new(1, Work::Run(structure_run(host, 60 * MS, true)));
+    let into_alone = alone
+        .take_along(LineJob::new(1, Work::Run(empty_run(host, 1))))
+        .is_err();
+    let mut plain = LineJob::new(1, Work::Run(empty_run(host, 1)));
+    let alone_taken = plain
+        .take_along(LineJob::new(
+            1,
+            Work::Run(structure_run(host, 60 * MS, true)),
+        ))
+        .is_err();
+    crate::list::pacing::force(Some(false));
+    let mut unpaced = LineJob::new(1, Work::Run(structure_run(host, 45 * MS, false)));
+    let off = unpaced
+        .take_along(LineJob::new(
+            1,
+            Work::Run(structure_run(host, 10 * MS, false)),
+        ))
+        .ok();
+    crate::list::pacing::force(None);
+    drop((job, alone, plain, unpaced));
+    flights::force(false);
+    assert_eq!(fifteen, Some(true));
+    assert!(ten, "a group past the cap was joined");
+    assert!(
+        into_alone && alone_taken,
+        "an item that goes alone was joined"
+    );
+    assert_eq!(off, Some(true));
+}
+
+/// On the card: what the line's thread spends on a job is counted apart by
+/// its kind, a submission's as submissions' and a signal's as fences', and
+/// nothing apart for a wait.
+#[test]
+fn line_time_is_counted_by_kind() {
+    let _turn = crate::tests::host::CARD
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    ravana_sys::probe::install();
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let mut fence = std::ptr::null_mut();
+    let id = ID3D12Fence::IID;
+    let made =
+        unsafe { crate::fence::create(std::ptr::null_mut(), 1, 0, &raw const id, &raw mut fence) };
+    assert_eq!(made, crate::object::S_OK);
+    let held = unsafe { FenceHold::take(fence) };
+    let run = Work::Run(empty_run(host, 1));
+    let signal = Work::Signal {
+        fence: held.clone(),
+        value: 1,
+    };
+    let wait = Work::Fence {
+        fence: held.clone(),
+        value: 0,
+        put: Instant::now(),
+    };
+    let kinds = [
+        run.kind_of_work(),
+        signal.kind_of_work(),
+        wait.kind_of_work(),
+    ];
+    drop((run, signal, wait, held));
+    unsafe { crate::fence::let_go(fence) };
+    assert!(
+        matches!(kinds, [Some(Count::OnRuns), Some(Count::OnSignals), None]),
+        "{kinds:?}"
     );
 }

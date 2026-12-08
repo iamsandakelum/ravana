@@ -97,6 +97,9 @@ pub(crate) enum Held<'a> {
     /// A texture of this format and first level's width, height and
     /// layers, its levels these texels, seen as the view says.
     Levels(TexelFormat, [u32; 3], TextureView, &'a [Vec<u8>]),
+    /// No texture: a 2D view for reading of nothing, which reads zero and
+    /// has no size.
+    Nothing,
 }
 
 /// What a lane program is bound to besides its root constants and its
@@ -110,6 +113,9 @@ pub(super) struct Bound<'a> {
     pub(super) views: &'a [HeapView<'a>],
     /// The stride table's dwords, bound as root SRV 255.
     pub(super) strides: Option<&'a [u32]>,
+    /// The tables' lists' dwords, bound as root SRV
+    /// [`crate::emit::binding::LISTS_SLOT`].
+    pub(super) lists: Option<&'a [u32]>,
     /// The samplers of the host's sampler heap, by slot.
     pub(super) samplers: &'a [SamplerState],
     /// The title memory the program reaches by address.
@@ -150,6 +156,8 @@ pub(crate) enum Resource {
     Buffer(Buffer),
     /// A texture.
     Texture(Texture),
+    /// None, for a view of nothing.
+    Nothing,
 }
 
 /// The dwords of such a block.
@@ -479,6 +487,7 @@ fn program_on(gpu: &Gpu, output: &LowerOutput, bound: Bound<'_>) -> ComputeProgr
         extras,
         views,
         strides,
+        lists,
         samplers,
         reached,
         groups: _,
@@ -515,6 +524,13 @@ fn program_on(gpu: &Gpu, output: &LowerOutput, bound: Bound<'_>) -> ComputeProgr
                 space: ROOT_SPACE,
             },
         ));
+    }
+    if lists.is_some() {
+        parameters.push(Root::View {
+            kind: RootView::Srv,
+            register: crate::emit::binding::LISTS_SLOT,
+            space: ROOT_SPACE,
+        });
     }
     ComputeProgram::from_dxil_sampled(
         gpu,
@@ -571,6 +587,39 @@ pub(crate) fn filled(gpu: &Gpu, dwords: &[u32], least: usize) -> Buffer {
     buffer
 }
 
+/// The view heap on `gpu` of `views`, each made over its resource of
+/// `viewed`, a slot past the highest; of one slot where there are none but
+/// `samplers` are bound; none without either.
+fn view_heap(
+    gpu: &Gpu,
+    (views, viewed): (&[HeapView<'_>], &[Resource]),
+    samplers: bool,
+) -> Option<DescriptorHeap> {
+    let slots = views.iter().map(|view| view.slot + 1).max();
+    let slots = slots.or_else(|| samplers.then_some(1));
+    slots.map(|count| {
+        let heap = DescriptorHeap::new(gpu, count).unwrap();
+        for (view, resource) in views.iter().zip(viewed) {
+            match (view.held, resource) {
+                (Held::Buffer(seen, _), Resource::Buffer(buffer)) => heap
+                    .buffer_view(gpu, view.slot, buffer, seen, view.writable)
+                    .unwrap(),
+                (
+                    Held::Texture(_, _, seen, _) | Held::Levels(_, _, seen, _),
+                    Resource::Texture(texture),
+                ) => heap
+                    .texture_view(gpu, view.slot, texture, seen, view.writable)
+                    .unwrap(),
+                (Held::Nothing, Resource::Nothing) => {
+                    heap.null_texture_view(gpu, view.slot).unwrap();
+                }
+                _ => unreachable!("each view holds what it was made of"),
+            }
+        }
+        heap
+    })
+}
+
 /// The buffer's dwords after one group of `program` runs on `gpu` with
 /// `user_data` as its first root constants, the rest 0, a buffer of
 /// `start`'s dwords as its root view, and what `bound` names; and the
@@ -586,12 +635,14 @@ fn run(
         extras,
         views,
         strides,
+        lists,
         samplers,
         reached,
         groups,
         rows,
     } = bound;
     let stride_table = strides.map(|dwords| filled(gpu, dwords, VIEW_BYTES));
+    let list_buffer = lists.map(|dwords| filled(gpu, dwords, VIEW_BYTES));
     let memory = reached.map(|reached| {
         (
             filled(gpu, reached.directory, VIEW_BYTES),
@@ -605,26 +656,7 @@ fn run(
         .map(|extra| filled(gpu, extra.dwords, EXTRA_BYTES))
         .collect();
     let viewed: Vec<Resource> = views.iter().map(|view| resource(gpu, view)).collect();
-    let slots = views.iter().map(|view| view.slot + 1).max();
-    let slots = slots.or_else(|| (!samplers.is_empty()).then_some(1));
-    let heap = slots.map(|count| {
-        let heap = DescriptorHeap::new(gpu, count).unwrap();
-        for (view, resource) in views.iter().zip(&viewed) {
-            match (view.held, resource) {
-                (Held::Buffer(seen, _), Resource::Buffer(buffer)) => heap
-                    .buffer_view(gpu, view.slot, buffer, seen, view.writable)
-                    .unwrap(),
-                (
-                    Held::Texture(_, _, seen, _) | Held::Levels(_, _, seen, _),
-                    Resource::Texture(texture),
-                ) => heap
-                    .texture_view(gpu, view.slot, texture, seen, view.writable)
-                    .unwrap(),
-                _ => unreachable!("each view holds what it was made of"),
-            }
-        }
-        heap
-    });
+    let heap = view_heap(gpu, (views, &viewed), !samplers.is_empty());
     let sampler_heap = (!samplers.is_empty()).then(|| {
         let count = u32::try_from(samplers.len()).unwrap();
         let heap = SamplerHeap::new(gpu, count).unwrap();
@@ -660,6 +692,10 @@ fn run(
         if let Some((directory, faults)) = &memory {
             commands.root_srv(index, directory);
             commands.root_uav(index + 1, faults);
+            index += 2;
+        }
+        if let Some(listed) = &list_buffer {
+            commands.root_srv(index, listed);
         }
         commands.dispatch(groups.max(1), rows.max(1), 1);
     })
@@ -769,6 +805,7 @@ pub(crate) fn resource(gpu: &mut Gpu, view: &HeapView<'_>) -> Resource {
             }
             Resource::Texture(texture)
         }
+        Held::Nothing => Resource::Nothing,
     }
 }
 
@@ -958,6 +995,22 @@ pub(super) fn lanes_ran_keeping(
         })
         .collect();
     (stored, held)
+}
+
+/// As [`lanes_ran_in_heap`], with the tables' lists of `lists`.
+pub(super) fn lanes_ran_listed(
+    gpu: &mut Gpu,
+    output: &LowerOutput,
+    user_data: &[u32],
+    (lanes, blocks): (&[[u32; 4]], usize),
+    (views, lists): (&[HeapView<'_>], &[u32]),
+) -> Vec<Vec<u32>> {
+    let bound = Bound {
+        views,
+        lists: Some(lists),
+        ..Bound::default()
+    };
+    lanes_ran_all(gpu, output, user_data, (lanes, blocks), bound)
 }
 
 /// As [`lanes_ran_in_heap`], with the host's stride table of `strides`.

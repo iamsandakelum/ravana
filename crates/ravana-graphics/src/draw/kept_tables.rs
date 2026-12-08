@@ -328,7 +328,7 @@ fn stands_in(rest: &Rest) -> bool {
 
 /// Whether `one` and `other` hold the same: the same texture's copy, copy
 /// of title memory or host texture, or nothing.
-fn same_held(one: Option<&Held>, other: Option<&Held>) -> bool {
+pub(crate) fn same_held(one: Option<&Held>, other: Option<&Held>) -> bool {
     match (one, other) {
         (None, None) => true,
         (Some(Held::Texture(a)), Some(Held::Texture(b))) => Arc::ptr_eq(a, b),
@@ -339,7 +339,7 @@ fn same_held(one: Option<&Held>, other: Option<&Held>) -> bool {
 }
 
 /// What `held` holds, for the check's line.
-fn told(held: Option<&Held>) -> &'static str {
+pub(crate) fn told(held: Option<&Held>) -> &'static str {
     match held {
         None => "nothing",
         Some(Held::Texture(_)) => "a texture's copy",

@@ -193,11 +193,28 @@ fn one_kind(geometries: &[Option<Geometry>]) -> bool {
         .is_none_or(|first| kinds.all(|boxes| boxes == first))
 }
 
+/// The sizes the host device gives a structure of `shape`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HostSizes {
+    /// Its most bytes.
+    pub result: u64,
+    /// The scratch of a build.
+    pub scratch: u64,
+    /// The scratch of an update.
+    pub update: u64,
+}
+
 /// The size the host device gives a structure of `shape`, up to a
-/// multiple of [`ALIGNMENT`], spec 15 3.5.3; none when the host device
-/// answers no DXR, or for a bottom level of triangles and boxes together,
-/// which it does not build.
+/// multiple of [`ALIGNMENT`], spec 15 3.5.3; none as [`host_sizes`] says.
 pub fn host_size(shape: &Shape) -> Option<u64> {
+    host_sizes(shape).map(|sizes| sizes.result)
+}
+
+/// The sizes the host device gives a structure of `shape`, its most bytes
+/// and the scratch of a build and of an update, each up to a multiple of
+/// [`ALIGNMENT`]; none when the host device answers no DXR, or for a
+/// bottom level of triangles and boxes together, which it does not build.
+pub fn host_sizes(shape: &Shape) -> Option<HostSizes> {
     if let Holds::Geometries(geometries) = &shape.holds
         && !one_kind(geometries)
     {
@@ -240,7 +257,11 @@ pub fn host_size(shape: &Shape) -> Option<u64> {
     unsafe {
         device.GetRaytracingAccelerationStructurePrebuildInfo(&raw const inputs, &raw mut info);
     }
-    Some(aligned(info.ResultDataMaxSizeInBytes))
+    Some(HostSizes {
+        result: aligned(info.ResultDataMaxSizeInBytes),
+        scratch: aligned(info.ScratchDataSizeInBytes),
+        update: aligned(info.UpdateScratchDataSizeInBytes),
+    })
 }
 
 #[cfg(test)]
