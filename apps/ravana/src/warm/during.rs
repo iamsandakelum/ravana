@@ -10,8 +10,12 @@
 //! its own pipelines or missing its frames' pace, nor for five seconds
 //! after, nor on battery; the builder is ended at once as the game ends, its
 //! records left for the next warm. What it did is one line of the game's
-//! log. Nothing is written during play but marks: a book the warm before
-//! play did not write waits for the next one.
+//! log. Then, T8 F7, on an RTX card whose run keeps no host structures,
+//! the RT cores' pipelines are built the same way ahead of their first
+//! start, unless `RAVANA_WARM_RT_AHEAD=0`, and once nothing of them is left
+//! their first start builds none. Nothing is written during play but marks
+//! and keys: a book the warm before play did not write waits for the next
+//! one.
 
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -21,20 +25,25 @@ use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use ravana_core::Config;
+use ravana_core::graphics::RayTracing;
 use ravana_core::progress::{Progress, Spec};
 use ravana_core::switches::{Flag, Rule};
 use ravana_sys::power::PowerSource;
 
 use super::{
     ARCHIVE, BOOK_FOLDER, BOOK_PIPELINES, Card, Mode, Options, Order, Places, SAMPLER_ORDER,
-    WARMING, WORDS, Work, book_records, book_source, fingerprint, marks_of, names, pending_of,
-    plans, runtime_fingerprint, shipped, stages, structures_kept, taken_keys, with_runtime,
-    with_structures,
+    WARMING, WORDS, Work, book_records, book_source, fingerprint, mark_rt_cores, marks_of, names,
+    pending_of, plans, runtime_fingerprint, shipped, stages, structures_kept, taken_keys,
+    with_runtime, with_structures,
 };
 use crate::run::Prepared;
 
 /// Builds what the warm before play left while the game plays: unless `0`.
 static DURING_PLAY: Flag = Flag::new("RAVANA_WARM_DURING_PLAY", Rule::OnUnlessZero);
+
+/// Builds the RT cores' pipelines ahead of their first start while the
+/// game plays: unless `0`.
+static RT_AHEAD: Flag = Flag::new("RAVANA_WARM_RT_AHEAD", Rule::OnUnlessZero);
 
 /// How long the game must stay calm before a record is given out.
 const CALM: Duration = Duration::from_secs(5);
@@ -103,7 +112,7 @@ impl Quiet {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct Played {
     /// Each book's label, its records ready and its records.
-    pub(crate) books: Vec<(&'static str, u64, u64)>,
+    pub(crate) books: Vec<(String, u64, u64)>,
     /// Whether the game's end ended it before it was done.
     pub(crate) cut: bool,
 }
@@ -153,21 +162,33 @@ impl During {
     }
 }
 
+/// One way of ray tracing a warm while the game plays builds for: the
+/// configuration its processes are given, its marks' translator
+/// fingerprint, and whether it keeps host structures.
+#[derive(Debug)]
+struct Way {
+    /// Ravana's configuration as the way's processes take it.
+    config: Config,
+    /// The translator's fingerprint as the way's marks take it.
+    translator: String,
+    /// Whether the way keeps host structures.
+    structures: bool,
+}
+
 /// A warm ready to go on while the game plays: what it knows of the
 /// game, the card and the translator, learnt before the game starts so that
-/// nothing makes a device of its own while the game plays.
+/// nothing makes a device of its own while the game plays, and the ways of
+/// ray tracing it builds for, in order: this run's, then the RT cores'.
 #[derive(Debug)]
 pub(crate) struct Ready {
-    /// Ravana's configuration.
-    config: Config,
     /// The game.
     game: Prepared,
     /// The card the pipelines are built on.
     card: Card,
-    /// The translator's fingerprint for the card.
-    translator: String,
     /// The fingerprint the runtime's translator gives.
     keyed: String,
+    /// The ways it builds for, in order.
+    ways: Vec<Way>,
 }
 
 impl Ready {
@@ -202,36 +223,81 @@ fn options() -> Options {
 }
 
 /// Readies the warm to go on while `game` plays, as `config` and the
-/// switches say, before the game starts; none when the switches leave it
-/// off or the warm before play left nothing of the books the game's files
-/// give nor of the book of created pipelines.
+/// switches say, before the game starts: for this run's way of ray
+/// tracing, then, T8 F7, on an RTX card whose run keeps no host
+/// structures, for the RT cores' way ahead of their first start, each when
+/// the books the game's files give or the book of created pipelines have
+/// records left in it; none when the switches leave it off or nothing is
+/// left.
 pub(crate) fn prepare(config: &Config, game: &Prepared) -> Option<Ready> {
     if !shipped::wanted() || !DURING_PLAY.on() {
         return None;
     }
     let card = Card::preferred();
-    let translator = crate::translation::fingerprint_on(ravana_d3d::Gpu::new().ok().as_ref());
-    let keyed = runtime_fingerprint(&translator);
+    let plain = crate::translation::fingerprint_on(ravana_d3d::Gpu::new().ok().as_ref());
+    let keyed = runtime_fingerprint(&plain);
     let kept = structures_kept(config.graphics.ray_tracing, |name| std::env::var(name).ok());
-    let translator = with_runtime(with_structures(translator, kept), game);
-    let folder = config.cache_dir().join(BOOK_FOLDER);
+    let this = Way {
+        config: config.clone(),
+        translator: with_runtime(with_structures(plain.clone(), kept), game),
+        structures: kept,
+    };
+    let forced = std::env::var_os("RAVANA_RAY_TRACING").is_some();
+    let rays =
+        (RT_AHEAD.on() && rays_ahead(kept, crate::pc::Pc::look().rtx(), forced)).then(|| {
+            let mut config = config.clone();
+            config.graphics.ray_tracing = RayTracing::Hardware;
+            Way {
+                config,
+                translator: with_runtime(with_structures(plain, true), game),
+                structures: true,
+            }
+        });
+    let ways: Vec<Way> = std::iter::once(this)
+        .chain(rays)
+        .filter(|way| left(way, game, &card))
+        .collect();
+    (!ways.is_empty()).then(|| Ready {
+        game: game.clone(),
+        card,
+        keyed,
+        ways,
+    })
+}
+
+/// Whether the RT cores' pipelines are built ahead of their first start,
+/// with `RAVANA_WARM_RT_AHEAD` on: on an RTX card, `rtx`, whose run keeps
+/// no host structures, `kept`, unless Ravana's own environment sets the way
+/// of ray tracing, `forced`, which the warm's processes would take in its
+/// place.
+pub(super) const fn rays_ahead(kept: bool, rtx: bool, forced: bool) -> bool {
+    rtx && !kept && !forced
+}
+
+/// Whether `way` has records left of `game`'s books on `card`: of the
+/// books the game's files give, or of the book of created pipelines.
+fn left(way: &Way, game: &Prepared, card: &Card) -> bool {
+    let folder = way.config.cache_dir().join(BOOK_FOLDER);
     let archive = game.game_dir.join(ARCHIVE);
-    let shipped_left = plans(&folder, (game, &archive), (&translator, &card), options())
-        .iter()
-        .any(|plan| plan.current && !pending_of(plan, None).is_empty());
-    let book_left = || {
-        let fingerprint = fingerprint(game, &translator, &book_source(SAMPLER_ORDER.on()), &card);
+    let shipped_left = plans(
+        &folder,
+        (game, &archive),
+        (&way.translator, card),
+        options(),
+    )
+    .iter()
+    .any(|plan| plan.current && !pending_of(plan, None).is_empty());
+    shipped_left || {
+        let fingerprint = fingerprint(
+            game,
+            &way.translator,
+            &book_source(SAMPLER_ORDER.on()),
+            card,
+        );
         let (_, (done, bad)) = marks_of(&folder, &fingerprint, false);
         let total = book_records(&folder.join(BOOK_PIPELINES)).unwrap_or(0);
         (0..total).any(|record| !done.contains(&record) && !bad.contains(&record))
-    };
-    (shipped_left || book_left()).then(|| Ready {
-        config: config.clone(),
-        game: game.clone(),
-        card,
-        translator,
-        keyed,
-    })
+    }
 }
 
 /// Builds what the warm before play left of the books the game's files
@@ -243,14 +309,39 @@ pub(crate) fn prepare(config: &Config, game: &Prepared) -> Option<Ready> {
 /// Returns an error when a mark cannot be written or the image cannot
 /// build pipelines.
 fn during(ready: &Ready, quiet: &Quiet) -> Result<Played> {
-    let (config, game, card, translator) =
-        (&ready.config, &ready.game, &ready.card, &ready.translator);
+    let mut played = Played::default();
+    for way in &ready.ways {
+        if quiet.stopped() {
+            break;
+        }
+        let books = during_way(ready, way, quiet)?;
+        let suffix = if way.structures { " rays" } else { "" };
+        played.books.extend(
+            books
+                .into_iter()
+                .map(|(label, ready, total)| (format!("{label}{suffix}"), ready, total)),
+        );
+    }
+    Ok(played)
+}
+
+/// Builds what is left for `way` of the books the game's files give, then
+/// of the book of created pipelines, for the game `ready` knows, as `quiet`
+/// lets it; each book's label, records ready and records. A way keeping
+/// host structures that leaves nothing marks the RT cores' pipelines built.
+///
+/// # Errors
+///
+/// Returns an error when a mark cannot be written or the image cannot
+/// build pipelines.
+fn during_way(ready: &Ready, way: &Way, quiet: &Quiet) -> Result<Vec<(String, u64, u64)>> {
+    let (config, game, card, translator) = (&way.config, &ready.game, &ready.card, &way.translator);
     let archive = game.game_dir.join(ARCHIVE);
     let folder = config.cache_dir().join(BOOK_FOLDER);
     let options = options();
     let shipped = plans(&folder, (game, &archive), (translator, card), options);
     if quiet.stopped() {
-        return Ok(Played::default());
+        return Ok(Vec::new());
     }
     let fingerprint = fingerprint(game, translator, &book_source(SAMPLER_ORDER.on()), card);
     let (marks, (done, bad)) = marks_of(&folder, &fingerprint, false);
@@ -272,7 +363,7 @@ fn during(ready: &Ready, quiet: &Quiet) -> Result<Played> {
         options,
         shipped,
         asked,
-        structures: structures_kept(config.graphics.ray_tracing, |name| std::env::var(name).ok()),
+        structures: way.structures,
         places,
         quiet: Some(quiet.clone()),
         together: false,
@@ -308,19 +399,20 @@ fn during(ready: &Ready, quiet: &Quiet) -> Result<Played> {
     }
     let _ = std::fs::remove_file(folder.join(WARMING));
     work.keep_keys(&taken);
-    let mut played = Played::default();
+    let mut books = Vec::new();
     for shipping in shipping {
         let built = work.end_ship(shipping);
-        played.books.push((built.label, built.ready, built.total));
+        books.push((built.label.to_owned(), built.ready, built.total));
     }
     if let Some(booking) = booking {
         let outcome = work.end_book(booking);
-        played
-            .books
-            .push(("created", outcome.ready(), outcome.total));
+        books.push((String::from("created"), outcome.ready(), outcome.total));
     }
+    let done =
+        way.structures && !quiet.stopped() && books.iter().all(|(_, ready, total)| ready >= total);
+    mark_rt_cores(done, &work.folder, &work.fingerprint);
     progress.clear();
-    Ok(played)
+    Ok(books)
 }
 
 #[cfg(test)]
@@ -329,7 +421,18 @@ mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::{Duration, Instant};
 
-    use super::{CALM, Played, Quiet};
+    use super::{CALM, Played, Quiet, rays_ahead};
+
+    /// T8 F7: the RT cores' pipelines are built ahead only on an RTX card, in
+    /// a run keeping no host structures, and when Ravana's own environment
+    /// leaves the way of ray tracing to the settings.
+    #[test]
+    fn builds_the_rt_cores_ahead_only_where_they_come_next() {
+        assert!(rays_ahead(false, true, false));
+        assert!(!rays_ahead(true, true, false));
+        assert!(!rays_ahead(false, false, false));
+        assert!(!rays_ahead(false, true, true));
+    }
 
     /// A warm while the game plays gives nothing out while the game is busy
     /// or the PC is on battery, nor until the game has been calm for five
@@ -361,7 +464,10 @@ mod tests {
     #[test]
     fn tells_the_play_warm_in_one_line() {
         let played = Played {
-            books: vec![("graphics", 20_000, 25_450), ("created", 88_612, 88_612)],
+            books: vec![
+                (String::from("graphics"), 20_000, 25_450),
+                (String::from("created"), 88_612, 88_612),
+            ],
             cut: true,
         };
         let (said, fields) = played.line();
