@@ -8,12 +8,16 @@
 //! least gives them. Integer work, loads, inputs and constants that read as
 //! a NaN or an infinity make neither, so the words a program packs or moves
 //! as integers, its markers among them, are stored as they are, and so are
-//! constants alone.
+//! constants alone. A write a lane may skip, or one writing part of its
+//! register, leaves the register's old word where it does not write, which
+//! must be made so too. A dword the lowering made as a float value's bits
+//! is scrubbed as well, unless a lane keeps an old word it did not make as
+//! a float.
 
-use super::attempt::Attempt;
+use super::attempt::{Attempt, Form};
 use super::operand::inline;
 use crate::dxil;
-use crate::front::ir::{Def, Op, Value};
+use crate::front::ir::{Def, Op, Site, Value};
 use crate::hash::FastSet;
 use crate::isa::effects::Register;
 use crate::isa::fields::{Field, NULL};
@@ -90,7 +94,8 @@ impl Made {
 impl Attempt<'_> {
     /// The dword `bits`, dword `dword` of the source `field` of `op`, as a
     /// store writes it: 0 where it is a NaN or an infinity, if the switches
-    /// scrub them and it is a float value's bits or float-made; as it is
+    /// scrub them and it is float-made, or a float value's bits whose lanes
+    /// keep no old word the lowering did not make as a float; as it is
     /// otherwise.
     pub(super) fn stored_dword(
         &mut self,
@@ -100,23 +105,26 @@ impl Attempt<'_> {
         bits: dxil::Value,
     ) -> dxil::Value {
         let made = self.switches.nan_scrub
-            && (self.out.module.bits_taken(bits).is_some() || self.float_made(op, field, dword));
+            && (self.float_made(op, field, dword)
+                || (self.out.module.bits_taken(bits).is_some()
+                    && !self.keeps_unfloated_word(op, field, dword)));
         if made { self.scrubbed(bits) } else { bits }
     }
 
     /// Whether dword `dword` of the source `field` of `op`, a store, is
-    /// float-made: every definition reaching it, through joins, moves and
-    /// choices, an operation giving a 32-bit float or a constant that is a
-    /// number, and at least one such an operation.
+    /// float-made: every definition reaching it, through joins, moves,
+    /// choices and the old words of writes that keep them, an operation
+    /// giving a 32-bit float or a constant that is a number, and at least
+    /// one such an operation.
     pub(super) fn float_made(&self, op: &Op, field: Field, dword: u8) -> bool {
         self.made_as(op, field, dword, Made::Float)
     }
 
     /// Whether dword `dword` of the source `field` of `op`, a 16-bit store,
     /// holds two float halves: every definition reaching it, through joins,
-    /// moves, choices and packs of halves, an operation giving two float
-    /// halves or a constant whose halves are numbers, and at least one such
-    /// an operation.
+    /// moves, choices, packs of halves and the old words of writes that keep
+    /// them, an operation giving two float halves or a constant whose halves
+    /// are numbers, and at least one such an operation.
     pub(super) fn half_floats_made(&self, op: &Op, field: Field, dword: u8) -> bool {
         self.made_as(op, field, dword, Made::Halves)
     }
@@ -139,8 +147,11 @@ impl Attempt<'_> {
                 Some(&Def::Phi { block, index }) => {
                     pending.extend(self.ir.blocks[block].phis[index].arguments.iter().copied());
                 }
-                Some(&Def::Op { site, .. }) => {
+                Some(&Def::Op { site, write }) => {
                     let writer = &self.ir.blocks[site.block].ops[site.op];
+                    if !self.old_word_followed(site, writer, write, &mut pending) {
+                        return false;
+                    }
                     if made.makes(writer) {
                         worked = true;
                         continue;
@@ -162,6 +173,79 @@ impl Attempt<'_> {
             }
         }
         worked
+    }
+
+    /// Whether lanes or bits of dword `dword` of the source `field` of `op`
+    /// keep an old word the lowering did not make as a float, through
+    /// moves, choices, joins and the writes that keep old words: a write a
+    /// lane may skip takes its float in the float's type, so a word of
+    /// integer work a skipped lane keeps passes for a float value's bits.
+    fn keeps_unfloated_word(&self, op: &Op, field: Field, dword: u8) -> bool {
+        let mut pending = Vec::new();
+        source(op, field, dword, Made::Float, &mut pending);
+        let mut seen = FastSet::default();
+        while let Some(value) = pending.pop() {
+            if !seen.insert(value) {
+                continue;
+            }
+            match self.defs.get(value.0 as usize) {
+                Some(&Def::Phi { block, index }) => {
+                    pending.extend(self.ir.blocks[block].phis[index].arguments.iter().copied());
+                }
+                Some(&Def::Op { site, write }) => {
+                    let writer = &self.ir.blocks[site.block].ops[site.op];
+                    let Some(&(register, _)) = writer.writes.get(write) else {
+                        return true;
+                    };
+                    if register.is_vector() && self.keeps_old(site, writer) {
+                        match writer.read(register) {
+                            Some(old) if self.lowered_as_float(old) => pending.push(old),
+                            _ => return true,
+                        }
+                    }
+                    for &index in Made::Float.passed(writer) {
+                        if let Some(field) = writer.fields.sources[index] {
+                            source(writer, field, 0, Made::Float, &mut pending);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        false
+    }
+
+    /// Whether the lowering made `value` as a float value's bits.
+    fn lowered_as_float(&self, value: Value) -> bool {
+        matches!(
+            self.values.get(value.0 as usize).copied().flatten(),
+            Some(Form::Number(bits)) if self.out.module.bits_taken(bits).is_some()
+        )
+    }
+
+    /// Puts among `pending` the old word of the VGPR of `writer`'s write
+    /// `write` where `writer`, at `site`, keeps it in the lanes or bits it
+    /// does not write; whether that word can be followed.
+    fn old_word_followed(
+        &self,
+        site: Site,
+        writer: &Op,
+        write: usize,
+        pending: &mut Vec<Value>,
+    ) -> bool {
+        let Some(&(register, _)) = writer.writes.get(write) else {
+            return false;
+        };
+        if !register.is_vector() || !self.keeps_old(site, writer) {
+            return true;
+        }
+        match writer.read(register) {
+            Some(old) => {
+                pending.push(old);
+                true
+            }
+            None => false,
+        }
     }
 }
 

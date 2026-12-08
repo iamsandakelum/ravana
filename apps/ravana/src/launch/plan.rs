@@ -130,18 +130,22 @@ pub(crate) fn settings(screen: &Screen) -> Vec<Plan> {
     }
 }
 
-/// What checking the BCPack tables does: where they belong and for what,
-/// the check, where they stay, and coming back here.
+/// What getting the BCPack tables does: where they belong, the download
+/// when they are not there, the check, where they stay, and coming back
+/// here.
 fn import() -> Plan {
     Plan {
         then: false,
-        does: String::from("checks the BCPack tables"),
+        does: String::from("gets the BCPack tables"),
         steps: vec![
             Step::plain(r"looks in Ravana's data folder, %LOCALAPPDATA%\Ravana\data"),
-            Step::plain("for bcpack-tables.bin, the file the BCPack tables come in"),
-            Step::plain("checked by its SHA-256"),
+            Step::plain(format!(
+                "else downloads bcpack-tables.bin from {}",
+                crate::get::TABLES_ORIGIN
+            )),
+            Step::plain("checked by its size and SHA-256"),
             Step::plain("kept there for every start"),
-            Step::plain("then back here saying they are ready, or where to put them"),
+            Step::plain("then back here saying they are ready, or what to do"),
         ],
     }
 }

@@ -255,17 +255,17 @@ the PC above:
 Download the newest `ravana.exe` from the
 [Releases page](https://github.com/iamsandakelum/ravana/releases). It is the
 whole program, built from this repository; each release lists its SHA-256, and
-`Get-FileHash .\ravana.exe` in PowerShell checks a download against it.
+`certutil -hashfile ravana.exe SHA256` checks a download against it.
 
 Or build it yourself in a few minutes:
 
-```powershell
-# One-time setup: Git, Rust, and Visual Studio's C++ build tools
+```cmd
+rem One-time setup: Git, Rust, and Visual Studio's C++ build tools
 winget install Git.Git
 winget install Rustlang.Rustup
 winget install Microsoft.VisualStudio.2022.BuildTools --override "--add Microsoft.VisualStudio.Workload.VCTools --includeRecommended --passive"
 
-# Then, in a new terminal so git and cargo are found, build the single-file program
+rem Then, in a new Command Prompt so git and cargo are found, build the single-file program
 git clone https://github.com/iamsandakelum/ravana
 cd ravana
 cargo xtask dist
@@ -279,13 +279,16 @@ into that folder; everything it makes goes to `%LOCALAPPDATA%\Ravana`.
 
 ### 2. Check your PC
 
-```powershell
-.\ravana doctor                                    # in the dump's folder
-.\ravana --game-dir "D:\Games\MyDump" doctor       # anywhere else
+```cmd
+rem In the dump's folder
+ravana doctor
+
+rem Anywhere else
+ravana --game-dir "D:\Games\MyDump" doctor
 ```
 
-The `.\` is how PowerShell runs a program from the folder it is in; in
-Command Prompt, or with Ravana's folder on your PATH, it is just `ravana doctor`.
+The commands here are for Command Prompt, in the folder that holds
+`ravana.exe`, or anywhere once that folder is on your PATH.
 
 `doctor` only reads. It reports:
 - your Windows version, processor and memory;
@@ -295,27 +298,35 @@ Command Prompt, or with Ravana's folder on your PATH, it is just `ravana doctor`
 
 Anything that needs attention is marked.
 
-### 3. Put the BCPack tables in place
+### 3. Get the BCPack tables
 
 The game's streamed textures are packed with Microsoft's BCPack, and Ravana
-cannot ship its decoder tables; without them faces, bodies and much of the
-world draw black. Put your own copy, `bcpack-tables.bin`, in Ravana's data
-folder, making the folders if they are not there yet:
+needs its decoder tables; without them faces, bodies and much of the world
+draw black. Let Ravana download them, or press <kbd>Enter</kbd> on the launch
+screen's get BCPack row:
+
+```cmd
+ravana get bcpack
+```
+
+They land in Ravana's data folder:
 
 ```text
 %LOCALAPPDATA%\Ravana\data\bcpack-tables.bin
 ```
 
-Or let Ravana copy it there from wherever it is:
+If you have your own copy, put it there yourself, or let Ravana copy it there
+from wherever it is:
 
-```powershell
-.\ravana get bcpack D:\Files\bcpack-tables.bin
+```cmd
+ravana get bcpack D:\Files\bcpack-tables.bin
 ```
 
-Ravana uses the file only when its SHA-256 matches the one it knows. A start
-without the tables is refused and says what to do. [Optional
-extras](#optional-extras) says what the file is. The launch screen's get
-BCPack row and `doctor` show whether the tables are in place.
+Ravana uses the file only when its size and SHA-256 match the ones it knows.
+A start without the tables is refused and says what to do; a start never
+downloads anything. [Optional extras](#optional-extras) says what the file
+is. The launch screen's get BCPack row and `doctor` show whether the tables
+are in place.
 
 ### 4. Run the game
 
@@ -391,10 +402,15 @@ shows what fits its height with a quiet "and N more" where it cuts, a lower
 window drops the facts first, and below 94 columns the right side folds under
 the list. `ravana run` starts the game at once:
 
-```powershell
-.\ravana                                           # the launch screen
-.\ravana run                                       # straight into the game
-.\ravana --game-dir "D:\Games\MyDump" run          # from anywhere else
+```cmd
+rem The launch screen
+ravana
+
+rem Straight into the game
+ravana run
+
+rem From anywhere else
+ravana --game-dir "D:\Games\MyDump" run
 ```
 
 Started by a double-click, its window stays open after an error or a crash,
@@ -510,7 +526,8 @@ move on.
 | `ravana paths` | Shows where Ravana reads the game, where it keeps its own files, and which settings file it read |
 | `ravana controls [--defaults]` | Prints the settings of `[controls]`, then every key of every situation and what it presses on the controller, with your changes from `[controls]` marked (`--defaults` leaves them out) |
 | `ravana get dlss` · `fsr` · `d3d12` · `aftermath` | Downloads an [optional extra](#optional-extras) from its maker |
-| `ravana get bcpack <file>` | Imports the [BCPack decoder tables](#optional-extras) the game's streamed textures need, from a file you have. Nothing is downloaded |
+| `ravana get bcpack` | Downloads the [BCPack decoder tables](#optional-extras) the game's streamed textures need from Ravana's GitHub into `%LOCALAPPDATA%\Ravana\data` |
+| `ravana get bcpack <file>` | Checks your own copy of the tables by its SHA-256 and copies it into `%LOCALAPPDATA%\Ravana\data`. Nothing is downloaded |
 
 Every command accepts these options:
 
@@ -737,16 +754,16 @@ The other environment variables Ravana reads are its [switches](#switches).
 
 A switch is an environment variable that changes one thing Ravana, or the game
 under it, does. The defaults are right for play, and switches are for testing
-and troubleshooting. Set one in the terminal you start Ravana from, and the
-`ravana run` that follows there takes it:
+and troubleshooting. Set one in the Command Prompt you start Ravana from, and
+the `ravana run` that follows there takes it:
 
-```powershell
-$env:RAVANA_LOGO = "0"          # in cmd: set "RAVANA_LOGO=0"
-.\ravana run
+```cmd
+set RAVANA_LOGO=0
+ravana run
 ```
 
-A switch lasts until that terminal is closed, and one you set wins over the
-setting in `ravana.toml` that does the same thing.
+A switch lasts until that Command Prompt is closed, and one you set wins over
+the setting in `ravana.toml` that does the same thing.
 
 <details>
 <summary><b>The launcher and the runtime</b></summary>
@@ -1007,7 +1024,7 @@ Ravana works out from the light the visible surfaces send out.
 | `RAVANA_UPLOAD_LOW` | `0` | on | Upload memory the game takes from its command allocators lies between 4 GiB and 128 GiB, where translated shaders read it by address: first in 512 MiB kept for it at start, then wherever that range has room, and past that higher up, said in the log, rather than failing the game. `0` lets it lie anywhere, and above 1 TiB it then reads as zeros. For diagnosis |
 | `RAVANA_DIRECTORY_ON_CARD` | `1` | off | The directory translated shaders look title memory up in by address, 16 MiB, lies in the card's own memory the processor maps, where the card has it, instead of upload memory in the PC's, which every lookup crosses the bus for; the processor keeps a copy of its own of every entry and reads that, as reading the card's memory back crosses the bus too, and writes each entry to both, one eight-byte store where the card reads it. A card without such memory keeps the directory in upload memory. The start line says where it lies. Off until runs show it right |
 | `RAVANA_PLACED_BUFFERS` | `0` | on | Buffers that only Ravana's later lists use and that are written before they are read (upload buffers, send memory, scratch, buffers copies pass through) are cut from heaps of 128 MiB that stay, each made resident once, in pieces of 64 KiB up to 32 MiB, instead of each being a committed buffer with its own allocation and residency call; a piece comes back when its buffer goes and is used again once the card is done with it. `0` makes each a committed buffer again |
-| `RAVANA_MEMORY_KEEPER` | `1` | off | A thread of its own makes memory ahead of need, so the threads that record and send the game's lists never make memory resident or wait for its mapping in play: it keeps half a heap or more free in every heap of buffers in use and a block's worth in the card's texture blocks, made resident and mapped there, and buffers descriptors may name are cut from heaps of their own instead of each being committed with its own residency call and mapping wait, their pieces cleared by the thread before they are used again, so each holds zeros as a committed buffer does. Nothing is made ahead for memory the sweep is giving back. A line a second tells what it made and cleared, and the residency line counts its calls as made ahead. |
+| `RAVANA_MEMORY_KEEPER` | `0` | on | A thread of its own makes memory ahead of need, so the threads that record and send the game's lists never make memory resident or wait for its mapping in play: it keeps half a heap or more free in every heap of buffers in use and a block's worth in the card's texture blocks, made resident and mapped there, and buffers descriptors may name are cut from heaps of their own instead of each being committed with its own residency call and mapping wait, their pieces cleared by the thread before they are used again, so each holds zeros as a committed buffer does. Nothing is made ahead for memory the sweep is giving back. A line a second tells what it made and cleared, and the residency line counts its calls as made ahead. |
 | `RAVANA_QUICK_IDLE` | `1` | off | Copies of the game's textures and windows on its memory that stand idle go after the shorter times of before: textures after a second and a half above the card's line, five seconds near it and five at most while the PC is short of memory, windows after two to ten seconds with under 12 GiB of memory free. By default those times are three times as long, so a look back finds them still there rather than making and uploading them again. For comparison |
 | `RAVANA_UPLOAD_TRIM` | `1` | off | The pool of upload buffers Ravana sends textures and buffers through is trimmed to 16 MiB while the PC is short of memory, rather than keeping up to 256 MiB; each buffer made again then costs a kernel allocation and a residency call. For comparison |
 | `RAVANA_WAIT_RESIDENT` | `0`, `heaps` | on | New card memory is made resident, and its mapping waited for, before anything names it, which stops faults on fresh memory. `heaps` does that only for heaps and for memory descriptors may name, and makes buffers that only Ravana's later lists use resident as they are made, with no residency call of their own; `0` skips it all, for diagnosis |
@@ -1024,7 +1041,7 @@ Ravana works out from the light the visible surfaces send out.
 | `RAVANA_MAP_LEAN` | `0` | on | Mapping skips the splits and commits it knows it does not need. `0` gives every view its own, as before |
 | `RAVANA_SECTION_WINDOW` | `0` | on | Keeps one standing view of each section of physical pages. `0` keeps none, and every DirectStorage page write maps a view of its own |
 | `RAVANA_STREAM_PRIORITY` | `0` | on | A thread at lowest or below-normal priority that maps memory, as the game's streaming thread does, is raised above normal. `0` leaves it where the game put it |
-| `RAVANA_STREAM_BUDGET_MB` | a number | the game's, lowered for a card with less memory than the console | The pool budget for streamed memory, in MiB, in place of the game's when lower, its category budgets lowered in the same ratio. Unset, a card whose memory budget is under the console's GPU memory lowers the game's in their ratio, so the game streams less rather than the card running over; `0` keeps the game's |
+| `RAVANA_STREAM_BUDGET_MB` | a number | the game's, lowered on a Series X for a card with less memory than its GPU memory | The pool budget for streamed memory, in MiB, in place of the game's when lower, its category budgets lowered in the same ratio. Unset, on a Series X a card whose memory budget is under the console's GPU-optimal memory lowers the game's in their ratio, so the game streams less rather than the card running over; a Series S keeps no memory apart for its GPU, so the game keeps its own budget, as on the console, and the band choice of streamed textures holds the card's copies under its budget; `0` keeps the game's |
 | `RAVANA_TITLE_USED` | `own` | the process's | What the game reads as its memory in use when it asks its memory budget, which it sizes its streaming by: by default the whole process's private commit, Ravana's and the driver's included, as the console's own count holds only the game's; with `own` the game's own committed memory alone, as a console counts it, from the walk of the process's address space every ten seconds (the line on the process's private memory). For a run that compares the two |
 | `RAVANA_LEVEL_COUNTS` | `1` | off | Watches the game's mip streaming without changing it: a line each second tells the swaps that load, drop or keep levels, reversals within 120 frames, job entries added or refused, eligibility answers, cap lowerings with what they saved, records, handles and bands, and the pool's use against its budget |
 | `RAVANA_STREAM_ARENA` | `0` | on, beside the card levels and loaded textures on the card | The game's streaming pager is replaced by one arena of plain memory that both of its windows name: memory for streamed resources is committed where the pager would map pool pages and given back where it would unmap them, never more than the pool the game asked for, with no page mapping at all, and a line each second tells what was handed out and given back. The arena's placed chunks are final (`RAVANA_STREAMED_FINALS`), as Windows would otherwise be asked about its plain memory page by page at every submission. With `RAVANA_CARD_LEVELS=0` or `RAVANA_LOADED_ON_CARD=0` the game keeps its own pager: the arena beside the game's own levels and textures stopped the game on an assertion of its own |
@@ -1061,6 +1078,7 @@ Ravana works out from the light the visible surfaces send out.
 | `RAVANA_TAKE_PARTS` | `0` | on | The trackers of the card's descriptor heaps hand out what was written by 4 KiB parts. `0` hands out whole 64 KiB pages |
 | `RAVANA_ASK_ONCE` | `0` | on | Every range a submission's refreshes cover is asked of the write log in one query, before its lists are prepared. `0` lets each refresh ask the kernel itself, at 30 to 70 µs a call |
 | `RAVANA_ASK_FIRST` | `0` | on | Begins a submission's query on a thread of its own; `0` runs it on the submitting thread. Only the bench tool and tests reach it so far |
+| `RAVANA_ASK_AHEAD` | `0` | on | A submission's ranges are asked of Windows' write watch on a thread of its own as the game submits it, once its lists are translated, and its preparation takes each range as answered when the question began after the game's last chance to write it: the submit, or a later wait of its queue's. What is left is asked as it is prepared. Takes the waits for that question, and the long kernel calls, off the submitting thread. `0` asks as the preparation begins |
 | `RAVANA_ASK_HOLD_ALL` | `1` | off | Each query of the write log holds all memory against other queries rather than only its pages, so queries run one at a time. For diagnosis |
 | `RAVANA_HELPER_PRIORITY` | -2 to 2 | 1: above normal | The priority Ravana's helper threads take: those that share a submission's preparing, a record round's or a landing's work, and those applying the game's list calls |
 | `RAVANA_FAST_CORES` | 0 to 3 | 2 | From 1 up, the threads serving the submission line and the record rounds keep to the performance cores of a hybrid processor; from 2 up, the helper threads too |
@@ -1567,7 +1585,7 @@ picture is sharpened by NVIDIA Image Scaling only when
 part of Ravana and needs no download. FSR upscaling runs from `ravana get
 fsr`'s files once you choose an FSR mode, and so does FSR frame generation,
 beside DLSS or FSR upscaling. The BCPack tables are different: the game
-needs them, and you put your own copy in `%LOCALAPPDATA%\Ravana\data`.
+needs them, and `ravana get bcpack` puts them in `%LOCALAPPDATA%\Ravana\data`.
 
 | Command | What you get | From | Size | Checked by |
 |---|---|---|---|---|
@@ -1575,14 +1593,16 @@ needs them, and you put your own copy in `%LOCALAPPDATA%\Ravana\data`.
 | `ravana get fsr` | AMD FSR upscaling and frame generation for any card: AMD's ML upscaling on Radeon RX 6000 and newer (ML frame generation on RX 9000 with Windows 11), FSR 3.1 on other cards | AMD's GitHub (FSR SDK v2.4.0) | ~83 MB | AMD's signature and a known SHA-256 hash on every file |
 | `ravana get d3d12` | Microsoft's newer Direct3D 12 runtime, only for older Windows builds | nuget.org (Agility SDK 1.614.1) | ~3 MB | Known SHA-256 hashes and Microsoft's signature |
 | `ravana get aftermath` | NVIDIA's Nsight Aftermath library, for [`RAVANA_AFTERMATH`](#switches)'s dumps of a lost graphics card; for bug reports, on NVIDIA cards only | NVIDIA's developer site (Nsight Aftermath SDK 2026.3.0), which asks no login | ~5 MB | Known SHA-256 hashes and NVIDIA's signature |
-| `ravana get bcpack <file>` | Microsoft's BCPack decoder tables, which the game's streamed textures need | A file you already have; nothing is downloaded | 76 KB | Its known SHA-256 hash |
+| `ravana get bcpack` | Microsoft's BCPack decoder tables, which the game's streamed textures need | Ravana's GitHub (release bcpack-tables) | 76 KB | Its known size and SHA-256 hash |
+| `ravana get bcpack <file>` | The same tables, from your own copy | The file you name; nothing is downloaded | 76 KB | Its known SHA-256 hash |
 
 The game streams textures packed as BCPack, the console's lossless texture
-packing. Its decoder tables are Microsoft's data, not part of Ravana, so you
-put your own copy, `bcpack-tables.bin`, in `%LOCALAPPDATA%\Ravana\data` once,
-or import it with `ravana get bcpack <file>`, which copies it there. Ravana
-uses it only when its SHA-256 hash matches the one it knows. The launch
-screen's row and `ravana doctor` tell you whether the tables are in place.
+packing. Its decoder tables are Microsoft's data, not part of Ravana's code:
+`ravana get bcpack` downloads them once into `%LOCALAPPDATA%\Ravana\data`.
+You can also put your own copy, `bcpack-tables.bin`, there, or import it with
+`ravana get bcpack <file>`, which copies it there. Ravana uses it only when
+its size and SHA-256 hash match the ones it knows. The launch screen's row and
+`ravana doctor` tell you whether the tables are in place.
 
 ```text
 > ravana get bcpack D:\Files\bcpack-tables.bin
@@ -1797,7 +1817,7 @@ the extra lines go to the log file and the panel stays as it is.
 When the graphics card is lost, the message says the card's device was
 removed, and the log holds what Direct3D's records say of it. For more, on an
 NVIDIA card, run `ravana get aftermath` once, set `RAVANA_AFTERMATH` to a folder
-(`$env:RAVANA_AFTERMATH = "C:\dumps"`) and play to the loss again. Send the
+(`set RAVANA_AFTERMATH=C:\dumps`) and play to the loss again. Send the
 newest log with everything that folder then holds: the `.nv-gpudmp` dump, its
 `.json` and the `.nvdbg` files. Unset it afterwards, as it slows shader builds.
 
@@ -1955,10 +1975,15 @@ Finally it runs the game's start-up code as normal.
 
 ### Building and checking
 
-```powershell
-cargo build --release        # ravana.exe and the runtime library, ravana_runtime.dll, for development
-cargo xtask dist             # the single-file ravana.exe
-cargo xtask ci               # formatting, lints, tests and docs, then licence and advisory checks when cargo-deny is installed
+```cmd
+rem ravana.exe and the runtime library, ravana_runtime.dll, for development
+cargo build --release
+
+rem The single-file ravana.exe
+cargo xtask dist
+
+rem Formatting, lints, tests and docs, then licence and advisory checks when cargo-deny is installed
+cargo xtask ci
 ```
 
 The tests check the programs Ravana writes with Microsoft's DXIL validator,
@@ -2022,7 +2047,8 @@ Microsoft, NVIDIA or AMD. Ravana decrypts nothing and holds no keys: it runs
 only a copy of the game you already have, and it names neither the game nor
 its makers. Forks are not covered by any of this; see [Forking](#forking). Optional downloads come directly from their makers under their
 own licences, which are saved beside the files. Microsoft's BCPack decoder
-tables are not part of Ravana either: you put your own copy in place.
+tables are not part of Ravana's code either: `ravana get bcpack` fetches them
+only when you ask, or you put your own copy in place.
 
 **Use at your own risk.** Ravana is an interpreter, not a key. It is a
 compatibility layer, written from scratch, that lets software built for one

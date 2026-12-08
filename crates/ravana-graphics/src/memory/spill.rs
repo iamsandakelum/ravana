@@ -216,11 +216,10 @@ fn card_of(host: &Host) -> Card {
     })
 }
 
-/// The bytes of the kept heaps of `place`.
+/// The bytes of the kept heaps of `place` the ledger's sites leave out:
+/// those for lists, and the named ones' room and resting pieces.
 fn heap_bytes(place: Place) -> u64 {
-    u64::try_from(heaps::figures(place).heaps)
-        .unwrap_or(u64::MAX)
-        .saturating_mul(heaps::HEAP)
+    heaps::kept_bytes(place)
 }
 
 /// What fills the card's memory of `host` and whether it spills, now:

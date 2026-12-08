@@ -15,7 +15,8 @@ use ravana_d3d::{TexelFormat, TextureView};
 
 use super::card::{
     Entry, HeapView, Held, LANES, LOADED, STORED, gpus, guard_channels, guarded_as_made,
-    lane_program, lanes_ran_in_heap, lowered, table_program, validated, validated_with,
+    kept_as_made, kept_channels, lane_program, lanes_ran_in_heap, lowered, table_program,
+    validated, validated_with,
 };
 use super::options::{HostFacts, LowerSwitches};
 use crate::encode::{LITERAL, int, mimg, smem, sop1, vgpr, vop1, vop2};
@@ -890,6 +891,62 @@ fn image_stores_scrub_joined_and_chosen_floats() {
             for (got, lane) in ran.iter().zip(0..) {
                 assert!(
                     guarded_as_made(got, lane, scrub, packed),
+                    "lane {lane}, scrubbing {scrub}: {got:08x?}"
+                );
+            }
+        }
+    }
+}
+
+/// Stores at a lane's texel of a four-float texture, read back, of what
+/// writes under the `EXEC` of the even lanes leave with no branch round
+/// them: a NaN worked out over the integer -1, over an infinity, and moved
+/// over -1, and a word of packed light. The lanes such a write skips keep
+/// the old word, so -1 stays beside the NaN, scrubbing or not, and only the
+/// NaN over the infinity, all float work, lands as 0 where the switches
+/// scrub.
+#[test]
+fn image_stores_keep_what_masked_writes_leave() {
+    let blank = vec![0; 16 * 64];
+    let views = [HeapView {
+        slot: TABLE,
+        writable: true,
+        held: Held::Texture(
+            TexelFormat::Rgba32Float,
+            [SIDE, SIDE, 1],
+            TextureView::Single,
+            &blank,
+        ),
+    }];
+    let entries = [(ResourceKind::Uav, 0, 0)];
+    let packed = PACKED_NAN[0] | PACKED_NAN[1];
+    let body = [
+        loaded(1),
+        coordinates(),
+        kept_channels(STORED, THIRD, LOADED + 1, PACKED_NAN),
+        image("image_store", [STORED, AT, 0], [FLAT, 0xF], (false, false)).to_vec(),
+        image(
+            "image_load",
+            [STORED + 4, AT, 0],
+            [FLAT, 0xF],
+            (false, false),
+        )
+        .to_vec(),
+    ]
+    .concat();
+    let words = lane_program(&body, &[STORED + 4], None);
+    let native = table_program(&words, &entries, false);
+    for scrub in [true, false] {
+        let switches = LowerSwitches {
+            nan_scrub: scrub,
+            ..LowerSwitches::default()
+        };
+        let output = validated_with(&native, HostFacts::default(), switches);
+        for mut gpu in gpus() {
+            let ran = lanes_ran_in_heap(&mut gpu, &output, &USER_DATA, (&lanes(), 1), &views);
+            for (got, lane) in ran.iter().zip(0..) {
+                assert!(
+                    kept_as_made(got, lane, scrub, packed),
                     "lane {lane}, scrubbing {scrub}: {got:08x?}"
                 );
             }

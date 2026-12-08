@@ -21,7 +21,7 @@
 
 use std::cell::Cell;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -279,9 +279,28 @@ pub fn heap_flags(flags: D3D12_HEAP_FLAGS) -> D3D12_HEAP_FLAGS {
     }
 }
 
+/// Whether a residency call or priority given a placed resource was told.
+static PLACED_TOLD: AtomicBool = AtomicBool::new(false);
+
+/// Whether `object` is a resource placed in memory Ravana keeps, a buffer
+/// cut from a kept heap or a texture cut from a block: it takes no
+/// residency call or priority of its own, as its heap took them, and the
+/// device is removed for an invalid call when it is given one. Warned of
+/// the first time.
+fn placed(object: &ID3D12Pageable) -> bool {
+    let placed = object.cast::<ID3D12Resource>().is_ok_and(|resource| {
+        crate::memory::heaps::is_cut(&resource) || crate::resource::pool::pooled(&resource)
+    });
+    if placed && !PLACED_TOLD.swap(true, Ordering::Relaxed) {
+        tracing::warn!(target: "d3d12", "a resource placed in memory Ravana keeps was given a residency call or priority of its own; its heap holds both, so the call is left out");
+    }
+    placed
+}
+
 /// Makes `object`, new memory made for `maker`, resident on `device` while
 /// the rule holds; counted and timed by maker, told every 1,000 calls and
-/// in a line each meter second that had any.
+/// in a line each meter second that had any. A resource placed in memory
+/// Ravana keeps is left out, as its heap was made resident.
 ///
 /// # Errors
 ///
@@ -291,7 +310,7 @@ pub fn make_resident(
     object: &ID3D12Pageable,
     maker: Maker,
 ) -> Result<(), GraphicsError> {
-    if !wanted() {
+    if !wanted() || placed(object) {
         return Ok(());
     }
     TELLING.call_once(|| crate::output::meter::add_speaker(speak));
@@ -349,8 +368,12 @@ const fn value_of(priority: Priority) -> D3D12_RESIDENCY_PRIORITY {
 }
 
 /// Gives `object`, new memory on `device`, `priority`, counted; nothing
-/// where the device takes no priorities or refuses.
+/// where the device takes no priorities or refuses, nor for a resource
+/// placed in memory Ravana keeps, whose heap takes the priority.
 pub fn prioritise(device: &ID3D12Device, object: &ID3D12Pageable, priority: Priority) {
+    if placed(object) {
+        return;
+    }
     let Ok(device) = device.cast::<ID3D12Device1>() else {
         return;
     };
