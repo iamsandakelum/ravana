@@ -5,7 +5,9 @@
 //! its range is, and one of 64 MiB no range of is taken let go once another
 //! such stands spare. A range is free again once nothing holds it: not the book
 //! of structures, no top level built over it and no list that built,
-//! copied or read it, until that list is reset. Structures take 1 GiB at
+//! copied or read it, until that list is reset. A range keeps a slot among
+//! the stamps that tell what the card built in it while it lives
+//! (`stamps`). Structures take 1 GiB at
 //! most. A call's builds share one scratch buffer of the card's own memory,
 //! taken from a pool, the smallest kept that takes it if at most twice
 //! what one made for it would be, else one made the next multiple over it
@@ -68,6 +70,9 @@ pub(super) struct Range {
     start: u64,
     /// Its bytes.
     len: u64,
+    /// Its slot among the stamps telling what the card built in it; none
+    /// past the slots.
+    slot: Option<super::stamps::Slot>,
 }
 
 impl Range {
@@ -79,6 +84,13 @@ impl Range {
     /// Its bytes.
     pub(super) const fn len(&self) -> u64 {
         self.len
+    }
+
+    /// Its slot among the stamps, or [`super::stamps::NO_SLOT`] for none.
+    pub(super) fn slot(&self) -> u32 {
+        self.slot
+            .as_ref()
+            .map_or(super::stamps::NO_SLOT, super::stamps::Slot::place)
     }
 }
 
@@ -110,18 +122,13 @@ unsafe impl Send for Slab {}
 unsafe impl Sync for Slab {}
 
 impl Slab {
-    /// A range of `len` bytes, a multiple of [`ALIGNMENT`], cut from the
-    /// first free range that takes it; none when none does.
-    fn take(self: &Arc<Self>, len: u64) -> Option<Arc<Range>> {
-        let start = take_range(
+    /// Where a range of `len` bytes, a multiple of [`ALIGNMENT`], starts,
+    /// cut from the first free range that takes it; none when none does.
+    fn cut(&self, len: u64) -> Option<u64> {
+        take_range(
             &mut self.free.lock().unwrap_or_else(PoisonError::into_inner),
             len,
-        )?;
-        Some(Arc::new(Range {
-            slab: Arc::clone(self),
-            start,
-            len,
-        }))
+        )
     }
 
     /// Takes back the range of `len` bytes at `start`.
@@ -184,14 +191,15 @@ pub(super) fn bytes() -> u64 {
     BYTES.load(Ordering::Relaxed)
 }
 
-/// A range of `len` bytes for a structure on `host`, on [`ALIGNMENT`]: of
-/// the first buffer with room, else of one made for it, the size of
-/// [`SLAB`], or its own past half of one; buffers made for one structure
-/// whose range went are let go first, and shared ones no range of is taken
-/// but the first such. None when [`MOST`] would be passed or the device
-/// refuses the buffer.
+/// A range of `len` bytes for a structure on `host`, on [`ALIGNMENT`], with
+/// a slot among the stamps where one is free: of the first buffer with
+/// room, else of one made for it, the size of [`SLAB`], or its own past
+/// half of one; buffers made for one structure whose range went are let go
+/// first, and shared ones no range of is taken but the first such. None
+/// when [`MOST`] would be passed or the device refuses the buffer.
 pub(super) fn take(host: &Host, len: u64) -> Option<Arc<Range>> {
     let len = len.max(1).div_ceil(ALIGNMENT) * ALIGNMENT;
+    let slot = super::stamps::take(host);
     let mut slabs = SLABS.lock().unwrap_or_else(PoisonError::into_inner);
     let mut spare = false;
     let (idle, kept): (Vec<_>, Vec<_>) = slabs
@@ -203,19 +211,42 @@ pub(super) fn take(host: &Host, len: u64) -> Option<Arc<Range>> {
         crate::resource::release::elsewhere(idle);
     }
     let own = len > SLAB / 2;
-    if !own && let Some(range) = slabs.iter().find_map(|slab| slab.take(len)) {
-        return Some(range);
-    }
+    let found = (!own)
+        .then(|| {
+            slabs
+                .iter()
+                .find_map(|slab| Some((Arc::clone(slab), slab.cut(len)?)))
+        })
+        .flatten();
+    let (slab, start) = found.or_else(|| made_for(host, &mut slabs, len, own))?;
+    Some(Arc::new(Range {
+        slab,
+        start,
+        len,
+        slot,
+    }))
+}
+
+/// A buffer of structures made on `host` for a range of `len` bytes, its
+/// own when `own`, else of [`SLAB`], put among `slabs`, with where the
+/// range starts in it; none when [`MOST`] would be passed or the device
+/// refuses the buffer.
+fn made_for(
+    host: &Host,
+    slabs: &mut Vec<Arc<Slab>>,
+    len: u64,
+    own: bool,
+) -> Option<(Arc<Slab>, u64)> {
     let size = if own { len } else { SLAB };
     let used: u64 = slabs.iter().map(|slab| slab.size).sum();
     if used + size > MOST {
         return None;
     }
     let slab = Arc::new(made(host, size, own)?);
-    let range = slab.take(len);
-    slabs.push(slab);
-    note_bytes(&slabs);
-    range
+    let start = slab.cut(len)?;
+    slabs.push(Arc::clone(&slab));
+    note_bytes(slabs);
+    Some((slab, start))
 }
 
 /// Whether a buffer of structures goes: `idle` when no range of it is

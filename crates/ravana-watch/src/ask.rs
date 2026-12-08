@@ -4,7 +4,8 @@
 //! other thread may ask about the same pages (query holds). View memory is
 //! asked of the guards. Nearby ranges are asked in one kernel call (batch
 //! queries), and a submission's refreshes all at once (the submission
-//! query), begun early on a thread of its own.
+//! query), begun early on a thread of its own, or answered from questions
+//! asked as the submission came (`ahead`).
 
 use std::cell::{Cell, RefCell};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -17,6 +18,10 @@ use ravana_core::switches::Number;
 use crate::log::LOG;
 use crate::quiet::{self, READ_ONLY, address_of};
 use crate::{guards, hooks, settings, views};
+
+mod ahead;
+
+pub use ahead::{Ahead, Wanted, ahead, cover, stamp, take_ahead_tally};
 
 /// Pages a batch group may reach past its end and still take a range in,
 /// unless `RAVANA_ASK_GAP_BLOCKS` names another count.
@@ -101,6 +106,10 @@ static TALLY: [AtomicU64; TALLIES] = [const { AtomicU64::new(0) }; TALLIES];
 /// The longest kernel call since the tally was last taken, in nanoseconds.
 static LONGEST: AtomicU64 = AtomicU64::new(0);
 
+/// Kernel calls in submission queries, their nanoseconds and the longest
+/// one's, since [`kernel_calls_for_record`] last took them.
+static RECORD_CALLS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
 /// The kinds the tally counts.
 const TALLIES: usize = 21;
 
@@ -164,6 +173,15 @@ fn tally(kind: Tally, amount: u64) {
 /// The nanoseconds since `since`.
 fn nanos_since(since: Instant) -> u64 {
     u64::try_from(since.elapsed().as_nanos()).unwrap_or(u64::MAX)
+}
+
+/// The kernel calls in submission queries since the last time asked,
+/// their nanoseconds and the longest one's, for a frame's record; all
+/// start again from nothing.
+pub fn kernel_calls_for_record() -> [u64; 3] {
+    RECORD_CALLS
+        .each_ref()
+        .map(|count| count.swap(0, Ordering::Relaxed))
 }
 
 /// The tally since it was last taken, in [`Tally`]'s order, and the
@@ -305,10 +323,10 @@ const STALLED: Duration = Duration::from_millis(100);
 static STALLS: AtomicU64 = AtomicU64::new(0);
 
 /// Counts a kernel call of `size` bytes that took `took` and answered
-/// `written` pages: a submission query's apart from the rest. One of 100 ms
-/// or more is said, the first 8 times and then at powers of two, with its
-/// address, size and pages, and whether a change of mapping came while it
-/// ran, `remapped`.
+/// `written` pages: a submission query's apart from the questions asked
+/// ahead and from the rest. One of 100 ms or more is said, the first 8
+/// times and then at powers of two, with its address, size and pages, and
+/// whether a change of mapping came while it ran, `remapped`.
 fn note_call(
     took: Duration,
     (start, size): (usize, usize),
@@ -319,8 +337,11 @@ fn note_call(
     if took >= STALLED {
         let stalls = STALLS.fetch_add(1, Ordering::Relaxed) + 1;
         if stalls <= 8 || stalls.is_power_of_two() {
-            tracing::warn!(target: "watch", stalls, ms = took.as_millis(), start = format_args!("{start:#x}"), mib = size >> 20, found = written, remapped, submission = IN_SUBMISSION.get(), "a question to the kernel's write watch stood a long time");
+            tracing::warn!(target: "watch", stalls, ms = took.as_millis(), start = format_args!("{start:#x}"), mib = size >> 20, found = written, remapped, submission = IN_SUBMISSION.get(), ahead = ahead::asking_here(), "a question to the kernel's write watch stood a long time");
         }
+    }
+    if ahead::counted(nanos) {
+        return;
     }
     if !IN_SUBMISSION.get() {
         tally(Tally::OtherCalls, 1);
@@ -330,6 +351,9 @@ fn note_call(
     }
     tally(Tally::Calls, 1);
     tally(Tally::KernelNs, nanos);
+    RECORD_CALLS[0].fetch_add(1, Ordering::Relaxed);
+    RECORD_CALLS[1].fetch_add(nanos, Ordering::Relaxed);
+    RECORD_CALLS[2].fetch_max(nanos, Ordering::Relaxed);
     tally(
         Tally::WalkedKib,
         u64::try_from(size >> 10).unwrap_or(u64::MAX),
@@ -661,24 +685,29 @@ pub fn end_standing() {
 }
 
 /// Notes our own writes into the game's memory while a submission query
-/// stands, so its coverage stays true: a new coverage stamp, every page
-/// of the range noted whole with it, and the other views of those pages.
+/// stands, so its coverage stays true, and at any time once a question was
+/// asked ahead, so an answer given before them leaves them seen: every page
+/// of the range noted whole under a new stamp, and the other views of those
+/// pages; a standing query's coverage takes the stamp.
 pub fn our_writes(at: usize, len: usize) {
-    if len == 0 || !LOG.standing() {
+    let always = ahead::used();
+    if len == 0 || !(always || LOG.standing()) {
         return;
     }
     let (first, last) = pages_of(at, at.saturating_add(len));
     let others: Vec<u64> = (first..last).flat_map(views::other_views).collect();
     let mut log = LOG.write();
-    if !log.standing() {
+    let standing = log.standing();
+    if !(always || standing) {
         return;
     }
     let stamp = LOG.next_stamp();
     for page in (first..last).chain(others) {
         log.note(page, crate::log::WHOLE, stamp);
     }
-    let spans = log.coverage().to_vec();
-    log.cover(spans, stamp);
+    if standing {
+        log.lift(stamp);
+    }
 }
 
 /// The early start of a submission query, waited for where the query was

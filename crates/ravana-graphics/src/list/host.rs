@@ -474,6 +474,13 @@ pub struct HostList {
     /// The heap buffer passes begun at its binds that run as jobs, each
     /// with the place among its steps where the ranges it finds are asked.
     coming: Vec<(usize, crate::draw::heap_pass::Coming)>,
+    /// The write log's stamp of the game's submit of the submission it goes
+    /// in; 0 for none since its last reset.
+    put: u64,
+    /// The write log's stamp an answer asked ahead must have begun after to
+    /// stand for it: its submit, or a later wait of its queue's that went
+    /// before its submission left the line.
+    after: u64,
     /// The value of the submit fence its last submission was given; 0 when
     /// it has gone in none since its last reset.
     sent_under: u64,
@@ -511,6 +518,9 @@ pub struct HostList {
     /// The laid copies Ravana's own work in the list took to layouts of its
     /// own, each with the barrier taking it back.
     handed: Vec<(Arc<PcTexture>, crate::list::barrier::scopes::TitleTexture)>,
+    /// What its work did to the book of ray-tracing structures, seen by
+    /// other lists once it is sent.
+    structures: crate::structures::book::Pending,
 }
 
 /// A layout the title's barriers in a list leave subresources of a laid
@@ -779,6 +789,8 @@ impl HostList {
             open_uses: Vec::new(),
             opened_seen: 0,
             coming: Vec::new(),
+            put: 0,
+            after: 0,
             sent_under: 0,
             uploads: Vec::new(),
             upload_places: Places::default(),
@@ -792,6 +804,7 @@ impl HostList {
             laid: Vec::new(),
             pass_left: false,
             handed: Vec::new(),
+            structures: crate::structures::book::Pending::default(),
         })
     }
 
@@ -1600,6 +1613,47 @@ impl HostList {
         self.refreshing.clear();
     }
 
+    /// Calls `each` with every span found by the heap buffer passes begun at
+    /// its binds as jobs that have ended, without waiting and leaving them
+    /// for [`HostList::take_pass_finds`]: the spans of the copies it would
+    /// make refresh steps of, the fed heap's left out.
+    pub fn ended_pass_finds(&self, mut each: impl FnMut(&Arc<memory::copy::Copy>, u64, u64)) {
+        for (_, coming) in &self.coming {
+            coming.peek(|asked| {
+                for (copy, from, to) in &asked.spans {
+                    if to > from && !copy.is_fed() {
+                        each(copy, *from, *to);
+                    }
+                }
+            });
+        }
+    }
+
+    /// Notes `put`, the write log's stamp of the game's submit of the
+    /// submission it goes in, which an answer asked ahead must have begun
+    /// after to stand for it.
+    pub fn given_at(&mut self, put: u64) {
+        self.put = put;
+        self.after = put;
+    }
+
+    /// Notes `went`, the write log's stamp of the last wait of its queue's
+    /// that went before its submission left the line: an answer asked ahead
+    /// stands for it only when begun after that too. Nothing for a list its
+    /// submit gave no stamp.
+    pub fn waits_went(&mut self, went: u64) {
+        if self.put != 0 {
+            self.after = self.after.max(went);
+        }
+    }
+
+    /// The write log's stamps of the game's submit of its submission and of
+    /// the moment an answer asked ahead must have begun after; both 0 for
+    /// none.
+    pub fn ask_stamps(&self) -> (u64, u64) {
+        (self.put, self.after)
+    }
+
     /// Whether a write lock opened on a buffer object since it last asked,
     /// noted as seen: the open objects its heaps show are to be noted
     /// again.
@@ -2148,6 +2202,8 @@ impl HostList {
     pub fn reset(&mut self) -> Result<(), GraphicsError> {
         self.wait_for_card(std::panic::Location::caller());
         self.sent_under = 0;
+        self.put = 0;
+        self.after = 0;
         let marks = std::mem::take(&mut self.left_open);
         let untouched = marks != (0, 0)
             && marks == (self.title_calls + 1, self.epoch + 1)
@@ -2192,6 +2248,7 @@ impl HostList {
         self.laid.clear();
         self.pass_left = false;
         self.handed.clear();
+        self.structures = crate::structures::book::Pending::default();
         self.give_back_pooled();
         self.give_back_slots();
         self.shown.clear();
@@ -2297,9 +2354,32 @@ impl HostList {
         self.uses.recorded.load(Ordering::Relaxed)
     }
 
+    /// Notes the game's queue at `queue` as the one it is sent on, for its
+    /// stamps of the card's clock.
+    pub fn sent_on(&mut self, queue: usize) {
+        crate::output::card_times::queued(&mut self.card_times, queue);
+    }
+
+    /// The game's queue it was noted as sent on, 0 for none.
+    pub fn sent_queue(&self) -> usize {
+        crate::output::card_times::queue_of(self.card_times.as_ref())
+    }
+
     /// Its number, which its name for the removal records holds.
     pub const fn number(&self) -> u64 {
         self.number
+    }
+
+    /// What its work did to the book of ray-tracing structures and has not
+    /// been sent yet.
+    pub(crate) const fn structures(&self) -> &crate::structures::book::Pending {
+        &self.structures
+    }
+
+    /// What its work did to the book of ray-tracing structures, to add to
+    /// or to send.
+    pub(crate) const fn structures_mut(&mut self) -> &mut crate::structures::book::Pending {
+        &mut self.structures
     }
 
     /// The list's newest interface, when the driver has it, the use

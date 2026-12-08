@@ -77,7 +77,7 @@ impl Row {
                 "Microsoft's newer Direct3D 12 runtime, from nuget.org and checked by known hashes and Microsoft's signature. Windows 11 has a current one already."
             }
             Self::Tables => {
-                r"Microsoft's BCPack decoder tables, which the game's streamed textures need: without them faces, bodies and much of the world draw black. Put bcpack-tables.bin in %LOCALAPPDATA%\Ravana\data; ravana get bcpack FILE copies them there from anywhere."
+                r"Microsoft's BCPack decoder tables, which the game's streamed textures need: without them faces, bodies and much of the world draw black. From Ravana's GitHub into %LOCALAPPDATA%\Ravana\data, checked by SHA-256; or put your own copy there."
             }
         }
     }
@@ -406,7 +406,7 @@ pub(crate) mod tests {
         assert!(
             Row::Tables
                 .about()
-                .contains(r"Put bcpack-tables.bin in %LOCALAPPDATA%\Ravana\data")
+                .contains(r"From Ravana's GitHub into %LOCALAPPDATA%\Ravana\data")
         );
         assert!(!Row::Tables.about().contains("Downloads"));
         assert!(Row::Tables.honoured());

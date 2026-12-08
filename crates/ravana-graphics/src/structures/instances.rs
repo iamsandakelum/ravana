@@ -3,16 +3,22 @@
 //! copy of title memory holding them, or, laid apart behind pointers or
 //! with no copy, as the processor read them into upload memory. Each
 //! names its bottom level by the title address it was built at, looked up
-//! in the table of the bottom levels standing in the book as the build was
-//! recorded, and is given the card address of the host structure there;
-//! one naming none is given no structure and a mask of 0, and counted on
-//! the card with a sample of the addresses such instances named, which the
-//! structures' report reads. The same pass writes the top level's instance
-//! array in the pool. A top level built so holds every bottom level the
-//! table names and their copies, as any of them may be named. The table is
-//! made again only once a bottom level in the book changed: made, ended,
-//! or given another range or copy.
+//! in the table of the bottom levels standing that the top level's list
+//! fills as it is sent, from the book as the card will find it then with
+//! the list's own work before the top level (`book`), and is given the
+//! card address of the host structure there; one naming none is given no
+//! structure and a mask of 0, and counted on the card with a sample of the
+//! addresses such instances named, which the structures' report reads. One
+//! naming a bottom level whose range's slot among the stamps does not hold
+//! the stamp the book gave it names none too, as the card has not built
+//! that structure yet in its order, and is counted apart, named before
+//! built (`stamps`). The same pass writes the top level's instance array
+//! in the pool. A top level built so holds every bottom level the table
+//! names and their copies, as any of them may be named. What a table holds
+//! is made again only once a bottom level in the book changed: made, ended,
+//! or given another range, copy or stamp.
 
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
@@ -20,9 +26,9 @@ use windows::Win32::Graphics::Direct3D12::{
     ID3D12GraphicsCommandList, ID3D12PipelineState, ID3D12RootSignature,
 };
 
+use super::Structure;
 use super::positions::{self, Piece};
 use super::slabs::Range;
-use super::{BOOK, Structure};
 use crate::host::Host;
 use crate::memory::factory::{self, Buffer, Kind};
 
@@ -44,6 +50,13 @@ const PLACES: u32 = 256;
 /// Where the tally's sample starts.
 const SAMPLE: usize = 16;
 
+/// The bytes of a table's head: its count of entries, then three dwords
+/// left 0.
+const HEAD: u64 = 16;
+
+/// The entries a table has room for at least.
+const ROOM_LEAST: usize = 1024;
+
 /// Changes of a bottom level in the book that the table shows, since the
 /// start.
 static CHANGES: AtomicU64 = AtomicU64::new(0);
@@ -51,8 +64,11 @@ static CHANGES: AtomicU64 = AtomicU64::new(0);
 /// The table made last, with the count of changes it was made at.
 static LAST: Mutex<Option<(u64, Arc<Standing>)>> = Mutex::new(None);
 
+/// Bottom levels left out of a table for want of room, since the start.
+static LEFT_OUT: AtomicU64 = AtomicU64::new(0);
+
 /// The bottom levels standing in the book, as the pass looks them up.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub(super) struct Standing {
     /// For each, in the order of the title addresses, its title address
     /// and the card address of its host structure.
@@ -60,22 +76,42 @@ pub(super) struct Standing {
     /// Beside each, the pool offset of its copy of triangles, or
     /// [`positions::NONE`].
     offsets: Vec<u32>,
+    /// Beside each, its range's slot among the stamps, or
+    /// [`super::stamps::NO_SLOT`], and the stamp the slot holds once the
+    /// card has built it.
+    expect: Vec<u32>,
     /// Their ranges, which a top level built from the table holds.
-    pub(super) holds: Arc<Vec<Arc<Range>>>,
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "held so that the ranges a filled table names live while a top level reads it"
+        )
+    )]
+    holds: Vec<Arc<Range>>,
     /// Their copies, which the top level's array may name.
-    pub(super) copies: Arc<Vec<Arc<Piece>>>,
+    #[expect(
+        dead_code,
+        reason = "held so that the copies a filled table names live while a top level's array names them"
+    )]
+    copies: Vec<Arc<Piece>>,
 }
 
 /// What the table shows of `structure`: for a bottom level, the card
-/// address of its host structure and its copy's pool offset; none for a
-/// top level.
-pub(super) fn shown(structure: &Structure) -> Option<(u64, u32)> {
+/// address of its host structure, its copy's pool offset, its range's slot
+/// and its stamp; none for a top level.
+pub(super) fn shown(structure: &Structure) -> Option<(u64, u32, u32, u32)> {
     (!structure.top).then(|| {
         let offset = structure
             .copy
             .as_ref()
             .map_or(positions::NONE, |piece| piece.offset());
-        (structure.range.gpu(), offset)
+        (
+            structure.range.gpu(),
+            offset,
+            structure.range.slot(),
+            structure.stamp,
+        )
     })
 }
 
@@ -85,11 +121,10 @@ pub(super) fn changed() {
     CHANGES.fetch_add(1, Ordering::Relaxed);
 }
 
-/// The bottom levels standing in the book now: the table made last while
-/// none changed since, else one made now.
-pub(super) fn standing() -> Arc<Standing> {
+/// The bottom levels standing in `book`, which the caller holds locked:
+/// the table made last while none changed since, else one made now.
+pub(super) fn standing(book: &BTreeMap<u64, Structure>) -> Arc<Standing> {
     let mut last = LAST.lock().unwrap_or_else(PoisonError::into_inner);
-    let book = BOOK.lock().unwrap_or_else(PoisonError::into_inner);
     let now = CHANGES.load(Ordering::Relaxed);
     if let Some((made_at, table)) = last.as_ref()
         && *made_at == now
@@ -115,49 +150,139 @@ pub(super) fn standing() -> Arc<Standing> {
                     .map_or(positions::NONE, |piece| piece.offset())
             })
             .collect(),
-        holds: Arc::new(
-            bottoms
-                .iter()
-                .map(|&(_, structure)| Arc::clone(&structure.range))
-                .collect(),
-        ),
-        copies: Arc::new(
-            bottoms
-                .iter()
-                .filter_map(|&(_, structure)| structure.copy.clone())
-                .collect(),
-        ),
+        expect: bottoms
+            .iter()
+            .flat_map(|&(_, structure)| [structure.range.slot(), structure.stamp])
+            .collect(),
+        holds: bottoms
+            .iter()
+            .map(|&(_, structure)| Arc::clone(&structure.range))
+            .collect(),
+        copies: bottoms
+            .iter()
+            .filter_map(|&(_, structure)| structure.copy.clone())
+            .collect(),
     });
-    drop(book);
     *last = Some((now, Arc::clone(&made)));
     made
 }
 
-/// A table of the bottom levels standing, in upload memory, which the
-/// passes of one call read.
+/// A table of the bottom levels standing that the instance passes of a
+/// list's top levels read, in upload memory the list holds until it is
+/// reset, filled as the list is sent; the top levels reading it hold what
+/// it was filled from once it is.
 #[derive(Debug)]
-pub(super) struct Table {
+pub(super) struct Fill {
+    /// The upload memory.
+    upload: Buffer,
+    /// The entries it has room for.
+    capacity: u32,
+    /// What it was filled from.
+    filled: OnceLock<Arc<Standing>>,
+}
+
+// SAFETY: D3D12 objects are free-threaded, and the upload memory is
+// written once, as the list holding it is sent, before the card reads it.
+unsafe impl Send for Fill {}
+// SAFETY: as above.
+unsafe impl Sync for Fill {}
+
+impl Fill {
     /// The upload memory, which the recording list holds.
-    pub(super) upload: Buffer,
-    /// Its entries.
-    entries: u32,
-}
-
-impl Table {
-    /// The card address of its names.
-    fn names(&self) -> u64 {
-        self.upload.gpu
+    pub(super) const fn upload(&self) -> &Buffer {
+        &self.upload
     }
 
-    /// The card address of the copies' offsets beside them.
-    fn offsets(&self) -> u64 {
-        self.upload.gpu + names_bytes(self.entries)
+    /// Fills it from the bottom levels standing in `book`, which the
+    /// caller holds locked, as many as it has room for, in the order of
+    /// their title addresses, those left out counted; once.
+    pub(super) fn fill(&self, book: &BTreeMap<u64, Structure>) {
+        self.write(standing(book));
+    }
+
+    /// Writes `standing` into it, as many entries as it has room for, the
+    /// rest counted as left out, and keeps it; once.
+    fn write(&self, standing: Arc<Standing>) {
+        if self.filled.get().is_some() {
+            return;
+        }
+        let entries = standing.offsets.len();
+        let room = usize::try_from(self.capacity).unwrap_or(0);
+        let kept = entries.min(room);
+        LEFT_OUT.fetch_add(
+            u64::try_from(entries - kept).unwrap_or(0),
+            Ordering::Relaxed,
+        );
+        let count = u32::try_from(kept).unwrap_or(0);
+        super::write(&self.upload, 0, &count.to_le_bytes());
+        let bytes = |words: &[u64]| -> Vec<u8> {
+            words.iter().flat_map(|word| word.to_le_bytes()).collect()
+        };
+        let dwords = |words: &[u32]| -> Vec<u8> {
+            words.iter().flat_map(|word| word.to_le_bytes()).collect()
+        };
+        let layout = Layout::of(self.capacity);
+        super::write(
+            &self.upload,
+            layout.names,
+            &bytes(&standing.names[..2 * kept]),
+        );
+        super::write(
+            &self.upload,
+            layout.offsets,
+            &dwords(&standing.offsets[..kept]),
+        );
+        super::write(
+            &self.upload,
+            layout.expect,
+            &dwords(&standing.expect[..2 * kept]),
+        );
+        let _ = self.filled.set(standing);
+    }
+
+    /// The card addresses of the bottom levels it was filled with, for the
+    /// tests.
+    #[cfg(test)]
+    pub(super) fn ranges(&self) -> Vec<u64> {
+        self.filled.get().map_or_else(Vec::new, |standing| {
+            standing.holds.iter().map(|range| range.gpu()).collect()
+        })
     }
 }
 
-/// The bytes of the names of a table of `entries`, 16 at least.
-fn names_bytes(entries: u32) -> u64 {
-    (16 * u64::from(entries)).max(16)
+/// Where the parts of a table lie from its start.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Layout {
+    /// The names, 16 bytes an entry.
+    names: u64,
+    /// The copies' offsets, 4 bytes an entry.
+    offsets: u64,
+    /// The slots and stamps, 8 bytes an entry.
+    expect: u64,
+    /// The bytes of the whole.
+    bytes: u64,
+}
+
+impl Layout {
+    /// The layout of a table with room for `capacity` entries: its head,
+    /// the names, the offsets, the slots and stamps, each part on 16 bytes.
+    fn of(capacity: u32) -> Self {
+        let capacity = u64::from(capacity);
+        let names = HEAD;
+        let offsets = names + 16 * capacity;
+        let expect = offsets + (4 * capacity).next_multiple_of(16);
+        Self {
+            names,
+            offsets,
+            expect,
+            bytes: expect + 8 * capacity,
+        }
+    }
+}
+
+/// The bottom levels left out of tables for want of room since the start.
+pub(super) fn left_out() -> u64 {
+    LEFT_OUT.load(Ordering::Relaxed)
 }
 
 /// The bytes of the tally: its counts, then its sample's places.
@@ -165,25 +290,19 @@ fn tally_bytes() -> u64 {
     16 + 8 * u64::from(PLACES)
 }
 
-/// `standing` written into upload memory on `host`; none when none can be
-/// had.
-pub(super) fn table(host: &Host, standing: &Standing) -> Option<Table> {
-    let entries = u32::try_from(standing.offsets.len()).ok()?;
-    let split = names_bytes(entries);
-    let upload = factory::upload(host, split + (4 * u64::from(entries)).max(16))?;
-    let names: Vec<u8> = standing
-        .names
-        .iter()
-        .flat_map(|word| word.to_le_bytes())
-        .collect();
-    super::write(&upload, 0, &names);
-    let offsets: Vec<u8> = standing
-        .offsets
-        .iter()
-        .flat_map(|word| word.to_le_bytes())
-        .collect();
-    super::write(&upload, split, &offsets);
-    Some(Table { upload, entries })
+/// A table in upload memory on `host` with room for `reach` entries and a
+/// quarter more, [`ROOM_LEAST`] at least, its head 0 until filled; none
+/// when none can be had.
+pub(super) fn table(host: &Host, reach: usize) -> Option<Fill> {
+    let room = reach.saturating_add(reach / 4).max(ROOM_LEAST);
+    let capacity = u32::try_from(room).ok()?;
+    let upload = factory::upload(host, Layout::of(capacity).bytes)?;
+    super::write(&upload, 0, &[0; 16]);
+    Some(Fill {
+        upload,
+        capacity,
+        filled: OnceLock::new(),
+    })
 }
 
 /// The pass on the host device and its tally.
@@ -267,7 +386,7 @@ pub(super) struct Making {
 pub(super) fn record(
     host: &Host,
     list: &ID3D12GraphicsCommandList,
-    table: &Table,
+    table: &Fill,
     making: &[Making],
 ) {
     let Some(pass) = pass(host) else {
@@ -275,29 +394,30 @@ pub(super) fn record(
     };
     unsafe { list.SetComputeRootSignature(&pass.root) };
     unsafe { list.SetPipelineState(&pass.pipeline) };
-    unsafe { list.SetComputeRootShaderResourceView(2, table.names()) };
-    unsafe { list.SetComputeRootShaderResourceView(3, table.offsets()) };
-    unsafe { list.SetComputeRootUnorderedAccessView(6, pass.tally.gpu) };
+    unsafe { list.SetComputeRootShaderResourceView(2, table.upload.gpu) };
+    unsafe { list.SetComputeRootUnorderedAccessView(5, pass.tally.gpu) };
+    let slots = super::stamps::address().unwrap_or(pass.tally.gpu);
+    unsafe { list.SetComputeRootUnorderedAccessView(6, slots) };
     for one in making {
         let (source, into) = if one.count == 0 {
             let Some(array) = one.array else {
                 continue;
             };
-            (table.names(), array)
+            (table.upload.gpu, array)
         } else {
             (one.source, one.into)
         };
         let groups = one.count.div_ceil(GROUP).clamp(1, MOST_GROUPS);
         let constants = [
             one.count,
-            table.entries,
+            table.capacity,
             u32::try_from(source & 15).unwrap_or(0),
             u32::from(one.array.is_some()),
         ];
         unsafe { list.SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0) };
         unsafe { list.SetComputeRootShaderResourceView(1, source & !15) };
-        unsafe { list.SetComputeRootUnorderedAccessView(4, into) };
-        unsafe { list.SetComputeRootUnorderedAccessView(5, one.array.unwrap_or(into)) };
+        unsafe { list.SetComputeRootUnorderedAccessView(3, into) };
+        unsafe { list.SetComputeRootUnorderedAccessView(4, one.array.unwrap_or(into)) };
         unsafe { list.Dispatch(groups, 1, 1) };
     }
 }
@@ -316,6 +436,13 @@ fn tally_word(index: usize) -> u32 {
 /// count numbers the sample's places in turn.
 pub(super) fn missed() -> (u32, u32) {
     (tally_word(0), tally_word(1))
+}
+
+/// The instances naming a bottom level the card had not built yet in its
+/// order, made to name none, that the passes counted since the start,
+/// wrapping past `u32::MAX`.
+pub(super) fn unbuilt() -> u32 {
+    tally_word(2)
 }
 
 /// The places of the sample the groups after the first `seen` of `turns`

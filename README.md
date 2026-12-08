@@ -255,17 +255,17 @@ the PC above:
 Download the newest `ravana.exe` from the
 [Releases page](https://github.com/iamsandakelum/ravana/releases). It is the
 whole program, built from this repository; each release lists its SHA-256, and
-`Get-FileHash .\ravana.exe` in PowerShell checks a download against it.
+`certutil -hashfile ravana.exe SHA256` checks a download against it.
 
 Or build it yourself in a few minutes:
 
-```powershell
-# One-time setup: Git, Rust, and Visual Studio's C++ build tools
+```cmd
+rem One-time setup: Git, Rust, and Visual Studio's C++ build tools
 winget install Git.Git
 winget install Rustlang.Rustup
 winget install Microsoft.VisualStudio.2022.BuildTools --override "--add Microsoft.VisualStudio.Workload.VCTools --includeRecommended --passive"
 
-# Then, in a new terminal so git and cargo are found, build the single-file program
+rem Then, in a new Command Prompt so git and cargo are found, build the single-file program
 git clone https://github.com/iamsandakelum/ravana
 cd ravana
 cargo xtask dist
@@ -279,13 +279,16 @@ into that folder; everything it makes goes to `%LOCALAPPDATA%\Ravana`.
 
 ### 2. Check your PC
 
-```powershell
-.\ravana doctor                                    # in the dump's folder
-.\ravana --game-dir "D:\Games\MyDump" doctor       # anywhere else
+```cmd
+rem In the dump's folder
+ravana doctor
+
+rem Anywhere else
+ravana --game-dir "D:\Games\MyDump" doctor
 ```
 
-The `.\` is how PowerShell runs a program from the folder it is in; in
-Command Prompt, or with Ravana's folder on your PATH, it is just `ravana doctor`.
+The commands here are for Command Prompt, in the folder that holds
+`ravana.exe`, or anywhere once that folder is on your PATH.
 
 `doctor` only reads. It reports:
 - your Windows version, processor and memory;
@@ -295,27 +298,35 @@ Command Prompt, or with Ravana's folder on your PATH, it is just `ravana doctor`
 
 Anything that needs attention is marked.
 
-### 3. Put the BCPack tables in place
+### 3. Get the BCPack tables
 
 The game's streamed textures are packed with Microsoft's BCPack, and Ravana
-cannot ship its decoder tables; without them faces, bodies and much of the
-world draw black. Put your own copy, `bcpack-tables.bin`, in Ravana's data
-folder, making the folders if they are not there yet:
+needs its decoder tables; without them faces, bodies and much of the world
+draw black. Let Ravana download them, or press <kbd>Enter</kbd> on the launch
+screen's get BCPack row:
+
+```cmd
+ravana get bcpack
+```
+
+They land in Ravana's data folder:
 
 ```text
 %LOCALAPPDATA%\Ravana\data\bcpack-tables.bin
 ```
 
-Or let Ravana copy it there from wherever it is:
+If you have your own copy, put it there yourself, or let Ravana copy it there
+from wherever it is:
 
-```powershell
-.\ravana get bcpack D:\Files\bcpack-tables.bin
+```cmd
+ravana get bcpack D:\Files\bcpack-tables.bin
 ```
 
-Ravana uses the file only when its SHA-256 matches the one it knows. A start
-without the tables is refused and says what to do. [Optional
-extras](#optional-extras) says what the file is. The launch screen's get
-BCPack row and `doctor` show whether the tables are in place.
+Ravana uses the file only when its size and SHA-256 match the ones it knows.
+A start without the tables is refused and says what to do; a start never
+downloads anything. [Optional extras](#optional-extras) says what the file
+is. The launch screen's get BCPack row and `doctor` show whether the tables
+are in place.
 
 ### 4. Run the game
 
@@ -391,10 +402,15 @@ shows what fits its height with a quiet "and N more" where it cuts, a lower
 window drops the facts first, and below 94 columns the right side folds under
 the list. `ravana run` starts the game at once:
 
-```powershell
-.\ravana                                           # the launch screen
-.\ravana run                                       # straight into the game
-.\ravana --game-dir "D:\Games\MyDump" run          # from anywhere else
+```cmd
+rem The launch screen
+ravana
+
+rem Straight into the game
+ravana run
+
+rem From anywhere else
+ravana --game-dir "D:\Games\MyDump" run
 ```
 
 Started by a double-click, its window stays open after an error or a crash,
@@ -510,7 +526,8 @@ move on.
 | `ravana paths` | Shows where Ravana reads the game, where it keeps its own files, and which settings file it read |
 | `ravana controls [--defaults]` | Prints the settings of `[controls]`, then every key of every situation and what it presses on the controller, with your changes from `[controls]` marked (`--defaults` leaves them out) |
 | `ravana get dlss` · `fsr` · `d3d12` · `aftermath` | Downloads an [optional extra](#optional-extras) from its maker |
-| `ravana get bcpack <file>` | Imports the [BCPack decoder tables](#optional-extras) the game's streamed textures need, from a file you have. Nothing is downloaded |
+| `ravana get bcpack` | Downloads the [BCPack decoder tables](#optional-extras) the game's streamed textures need from Ravana's GitHub into `%LOCALAPPDATA%\Ravana\data` |
+| `ravana get bcpack <file>` | Checks your own copy of the tables by its SHA-256 and copies it into `%LOCALAPPDATA%\Ravana\data`. Nothing is downloaded |
 
 Every command accepts these options:
 
@@ -737,16 +754,16 @@ The other environment variables Ravana reads are its [switches](#switches).
 
 A switch is an environment variable that changes one thing Ravana, or the game
 under it, does. The defaults are right for play, and switches are for testing
-and troubleshooting. Set one in the terminal you start Ravana from, and the
-`ravana run` that follows there takes it:
+and troubleshooting. Set one in the Command Prompt you start Ravana from, and
+the `ravana run` that follows there takes it:
 
-```powershell
-$env:RAVANA_LOGO = "0"          # in cmd: set "RAVANA_LOGO=0"
-.\ravana run
+```cmd
+set RAVANA_LOGO=0
+ravana run
 ```
 
-A switch lasts until that terminal is closed, and one you set wins over the
-setting in `ravana.toml` that does the same thing.
+A switch lasts until that Command Prompt is closed, and one you set wins over
+the setting in `ravana.toml` that does the same thing.
 
 <details>
 <summary><b>The launcher and the runtime</b></summary>
@@ -773,8 +790,8 @@ setting in `ravana.toml` that does the same thing.
 | `RAVANA_RAY_TRACING_OFF_DEEP` | `0` | on | With ray tracing off, the game's ray-tracing structures', global illumination's and reflections' quality go to its lowest level beside its traced shadows going off; `0` turns off the shadows alone, which leaves its global illumination and reflections on their traced paths, finding nothing |
 | `RAVANA_GAME_SETTINGS` | `key=value` pairs, apart by commas | the game's settings `[game]` holds, else none | Writes the game's own settings, by the keys and values of the tables under [Settings](#settings), into every block of settings it applies, before anything reads them; at the first block the log gives every setting as the game holds it, then each value put in beside the game's own. The launcher sets it from `[game]`. Ray tracing, the output size and the frame rate keep their own switches. A save of the game's settings made meanwhile may keep what was put in: name the game's own value to put it back |
 | `RAVANA_LIVE_SETTINGS` | `0` | on | The game's own settings change while it runs: a change made in the in-game menu is handed to the game's settings manager the way its own menu pages hand one over, on the game's own thread, as a copy of the settings in force with the change written in. A setting the game reads at once takes effect in the same frame; one it rebuilds its renderer for waits for the frame reset the game then asks for itself. The log says what was handed over and whether the game took it. With `0`, or a build whose settings code differs from the known one, changes wait for the next start |
-| `RAVANA_UPSCALING` | `game`, `dlaa`, `dlss-quality`, `dlss-balanced`, `dlss-performance`, `dlss-ultra-performance`, `fsr-native`, `fsr-quality`, `fsr-balanced`, `fsr-performance`, `fsr-ultra-performance` | `[graphics] upscaling`, else Ravana's choice for the card; `game` for the runtime started on its own | How the picture is brought to the output's size: the game's own upscaler, or DLSS or FSR in a mode. The launcher sets it from the file or, with `upscaling` left to Ravana, to `dlss-performance` on an NVIDIA RTX card with under 12 GB of its own memory whose DLSS files are here, `dlss-balanced` on one with 12 GB or more, and `game` otherwise, and the runtime runs a DLSS or FSR mode once its files are here, AMD's checked for AMD's signature and loaded from their own folder. With DLSS the level-of-detail bias the game's upscaler gives its textures is the one DLSS asks for, the log2 of the scene's width over the output's, where the game takes one more off it, as FSR asks: -0.8 at DLSS Balanced in place of -1.8, 0 with DLAA; FSR keeps the game's. A Series S upscales through the game's FidelityFX path at its own sizes, and there `game` runs AMD FSR in place of the console's network where AMD's files are here, else DLSS where its files are and the card runs it, and the network itself otherwise or with `RAVANA_CONSOLE_FSR4=1` |
-| `RAVANA_CONSOLE_FSR4` | `1` | off | On a Series S with `game` upscaling, runs the console's own upscaler as it is, its FidelityFX network on the card, where AMD's FSR would answer the game's upscale calls in its place, or DLSS without AMD's files, at the Series S's own sizes as with an FSR or DLSS mode chosen there |
+| `RAVANA_UPSCALING` | `game`, `dlaa`, `dlss-quality`, `dlss-balanced`, `dlss-performance`, `dlss-ultra-performance`, `fsr-native`, `fsr-quality`, `fsr-balanced`, `fsr-performance`, `fsr-ultra-performance` | `[graphics] upscaling`, else Ravana's choice for the card; `game` for the runtime started on its own | How the picture is brought to the output's size: the game's own upscaler, or DLSS or FSR in a mode. The launcher sets it from the file or, with `upscaling` left to Ravana, to `dlss-performance` on an NVIDIA RTX card with under 12 GB of its own memory whose DLSS files are here, `dlss-balanced` on one with 12 GB or more, and `game` otherwise, and the runtime runs a DLSS or FSR mode once its files are here, AMD's checked for AMD's signature and loaded from their own folder. With DLSS the level-of-detail bias the game's upscaler gives its textures is the one DLSS asks for, the log2 of the scene's width over the output's, where the game takes one more off it, as FSR asks: -0.8 at DLSS Balanced in place of -1.8, 0 with DLAA; FSR keeps the game's. A Series S upscales through the game's FidelityFX path at its own sizes, and there `game` runs DLSS in place of the console's network where its files are here and the card runs it, else AMD FSR where AMD's files are, and the network itself otherwise; `RAVANA_CONSOLE_FSR4` moves the network ahead of AMD FSR or keeps it always |
+| `RAVANA_CONSOLE_FSR4` | `1`, `2` | off | Where the console's own upscaler, its FidelityFX network run on the card as it is, answers `game` upscaling on a Series S. Unset, DLSS answers the game's upscale calls where its files are here and the card runs it, else AMD FSR where its files are, and the network only where neither starts. `1` puts the network after DLSS and ahead of AMD FSR, so FSR never answers. `2` keeps the network always, where DLSS would answer too, for comparing the two on one card. A start line tells why DLSS did not answer where something else does |
 | `RAVANA_SHARPENING` | a strength from 0 to 1 | `[graphics] sharpening`, `auto` coming to 0; 0 for the runtime started on its own | How much NVIDIA Image Scaling sharpens each picture DLSS makes: above 0, NIS's sharpen-only pass from NVIDIA's NIS SDK 1.0.3 runs behind DLSS in the same list, in its SDR mode at NVIDIA's constants for the strength; 0 runs nothing. The game's upscaler works in high dynamic range, before the game's exposure and tone mapping, where sunlit edges lie far past the 0 to 12.5 NIS's HDR mode is tuned for, so each value NIS reads there is bounded to 0 to 1, x / (1 + x), and each value it writes is opened again, y / (1 - y), held between the least and the most of the pixels around it: flat parts come back as they were and edges are made steeper without a brighter rim. The launcher sets it from the file, the in-game menu changes it as the game runs, and a pass the card refuses, a format it cannot write among them, is named once in the log and left off for the run, the picture staying as DLSS made it |
 | `RAVANA_SHARPENING_LINEAR` | `1` | off | NIS sharpens a picture of high dynamic range in NVIDIA's linear HDR mode, unclamped, on the values DLSS made, as before they were bounded, to compare the two |
 | `RAVANA_STREAMLINE_DIR` | a folder | `data\redist\nvidia-streamline-v2.14.16` in Ravana's home | Where DLSS's Streamline files are loaded from. `sl.interposer.dll` must carry NVIDIA's valid signature, checked without going online, or DLSS stays off and the game's own upscaler runs |
@@ -817,7 +834,8 @@ setting in `ravana.toml` that does the same thing.
 | `RAVANA_CAPTURE_WORLD_AFTER` | frame counts, comma-separated, such as `30,80` | none | Saves the frames that many frames after the first frame of 1,000 draws or more, so captures of two runs land at the same point of play whatever frame it starts at |
 | `RAVANA_CAPTURE_WORLD` | a number of frames | `0`: none | Saves the frame after every n-th frame of 1,000 draws or more, up to 24 of them, so captures land in play whatever frame it starts at |
 | `RAVANA_CAPTURE_BURST` | `seconds,frames`, such as `100,30` | none | Saves that many frames in a row as PNG files in the logs folder, from the first shown at or after that many seconds after the game opens its input, the clock `RAVANA_PRESS` counts from, at most 120, so a scene can be measured for flashing frame to frame with `ravana-bench flicker`. Each frame kept waits for the card |
-| `RAVANA_FRAME_WATCH` | `0` | on | Measures every picture the game presents, on the card in the present's own list, about 10 microseconds a frame: 64 columns by 36 rows of its pixels in six bands from the top, read back a few frames later and never waited for. A frame of 1,000 draws or more that turns mostly black, in the whole picture or in its upper third where the sky is, right after three normal ones, or that holds NaN or infinity right after three that held none, is logged in one warning: the frame, what fell and by how much, the bands' light before and now, and the exposure the game's upscale call gave. The first such frame in a minute, at most three a session, has the frame after next saved whole, as `RAVANA_CAPTURE_TARGETS` saves one, which stalls that frame. `0` turns the watch off |
+| `RAVANA_FRAME_RECORDS` | `1` | off | Keeps a record of what each frame cost, from one present to the next, and writes every frame shown 100 ms or more after the one before, with the two frames before it, each once, a line a frame, to `frames-<process>.tsv` in the logs folder: the frame, its present gap, and for the submitting line's work, the streams of the game's list calls applied on Ravana's threads, the relay's waits for the card, the draws and dispatches waiting for their pipelines, the scratch descriptor slots waited for, the memory made resident, the card's mappings waited for, the streamed levels' drains and the write watch's kernel calls in submissions, each the count, the milliseconds in all and the longest, then the calls dropped by why. For finding what makes a long frame; off, nothing is counted |
+| `RAVANA_FRAME_WATCH` | `0` | on | Measures every picture the game presents, on the card in the present's own list, about 10 microseconds a frame: 64 columns by 36 rows of its pixels in six bands from the top, read back a few frames later and never waited for. A frame of 1,000 draws or more that turns mostly black, in the whole picture or in its upper third where the sky is, right after three normal ones, or that holds NaN or infinity right after three that held none, is logged in one warning: the frame, what fell and by how much, the bands' light before and now, and the exposure the game's upscale call gave. The first such frame in a minute, at most three a session, has the frame after next saved whole, as `RAVANA_CAPTURE_TARGETS` saves one, which stalls that frame. While DLSS or FSR answers the game's upscaling, whose call names the game's depth, the watch reads that depth at the same points too: the sky is the points whose depth is exactly 0, the pixels the game's sky pass fills, and a frame whose sky keeps a fifth of its light or less while it holds its share of the picture, after three frames that showed it lit, is logged and saved as the sky's fall, whatever the light of the rest; each such fall within a minute of the one before lets the session save one more, up to ten. Every warning names the calls dropped by why since the frame before. `0` turns the watch off |
 
 **Input**
 
@@ -900,6 +918,7 @@ setting in `ravana.toml` that does the same thing.
 | `RAVANA_RT_POSITIONS_MB` | 1 to 4095 | 1024 | The most card memory, in MiB, Ravana's copies of the triangles of the structures it builds may take, which lifted programs read their hits' corners from, and of each top level's instances. The copies take it 4 MiB at a time as they need it: always up to a sixteenth of the line texture copies are kept under, which the texture copies give way to, and past that only while the card's use stays under that line; a structure whose copy finds no room is built without one, its hits' corners read as zeros |
 | `RAVANA_RT_BUILDS_PER_FRAME` | a count; `0` | 256 | With host structures, the most builds and rehydrates of bottom levels a frame gives the card, with at most 64 MiB of the indices and positions they read and at most 2,048 updates; the rest wait, oldest first, for the next frame's calls, the instances naming one name none meanwhile, so a whole area streaming in never makes one submission that keeps the card busy past the two seconds Windows allows once the game's window leaves the front. A frame's first build always goes, a copy of one waiting has it built at once, and top levels never wait. `0` gives every build at once |
 | `RAVANA_RT_OWN_COMPACTION` | `0` | on | With host structures, the bottom levels the game builds neither for updates nor to be compacted are built to be compacted and copied compacted once the card has written their compacted size, at most 64 a call; top levels built after that name the smaller copy and those built before keep the old one alive. `0` keeps them as built |
+| `RAVANA_ORDERED_NAMES` | `0` | on | With host structures, what a list does to them, a structure built, copied or compacted at an address or taken out there, is seen by other lists only once Ravana sends the list to the card, in the order it sends lists, and a top level's table of the bottom levels its instances name is filled then, so no top level names a bottom level the card builds after it; a dispatch recorded before the list building its top level again is sent reads the one standing before. Every full build and copy takes memory of its own, as lists sent before may still read the old. The line of what goes ahead of a submission tells the milliseconds a frame spent sending them. `0` changes them as the game records the work, as before |
 | `RAVANA_RAY_LIFT` | `0` | on | With ray tracing `hardware`, keeps every listed trace program's walks of the game's structures, the host structures still built and bound, to tell a fault in the builds from one in the queries |
 | `RAVANA_ACTIVATE_RAYS` | `0` | on | `0` leaves out the pass that activates the screen probes' rays, its dispatches dropped |
 | `RAVANA_WARM_LIBRARY` | `1` | off | A `ravana warm` process keeps the pipelines it builds in the pipeline library and saves it when it ends, so a start loads them from there. For the one process that fills the library |
@@ -996,6 +1015,7 @@ Ravana works out from the light the visible surfaces send out.
 | `RAVANA_JOIN_PARTS` | a number, 1 or more | `8`, with `RAVANA_LATE_WAIT` | How many of a queue's submissions, cut apart by its waits for values in memory, are prepared as one: a submission joins those before it when it reads nothing they write and copies nothing in the game's memory, and the waits and signals between them are met by them or already. Each still goes to the card in a call of its own. `1` prepares each alone |
 | `RAVANA_JOIN_COPIES` | `1` | off | A copy within the game's memory that goes on, at both ends, where the one before it in the same list ended is joined to it and done as one, with one call into the kernel where there were two. `0` does each on its own |
 | `RAVANA_JOIN_LISTS` | a number, 1 or more | `48` | With `RAVANA_JOIN_PARTS`, the most lists submissions prepared as one may hold |
+| `RAVANA_JOIN_QUEUES` | `0` | on | With `RAVANA_JOIN_PARTS`, a submission prepared with what follows it of its own queue also takes along, by the same rule, the first entries of the game's other queues that are submissions free to run and were given before the first present in the line, a queue's next entry offered once its first is taken, as every one of the game's queues runs on the one queue that draws; a queue whose work a group took along counts as being done until the group is, so a signal or mapping given meanwhile waits behind it. The submission line counts the submissions so taken as `across`. `0` joins a queue's own submissions only |
 | `RAVANA_SEND_CHANGED` | any value but `0` | off | Every copy with a card buffer takes and sends up only the dwords the game changed, as copies that shaders store into by address always do. Off, the others send up whole the pages the game wrote |
 | `RAVANA_SEND_OWN` | `0` | on | What goes up to the card buffers before each submission is taken out of the system memory copies into memory of its own as the submission is prepared, on several threads, and the card copies it from there, so it carries the bytes of that moment; runs of 256 bytes or less go up as single words. `0` has the card copy every run from the system memory copies when it gets to them |
 | `RAVANA_COPIES_IN_PLACE` | `0` | on | The game's buffer copies run on the card at their place in its command lists, so a copy of what a shader wrote earlier in the same submission takes what the shader wrote, and draws before and after it read the bytes as they stand there. `0` does every buffer copy on the processor before the submission's lists run, as before |
@@ -1005,7 +1025,7 @@ Ravana works out from the light the visible surfaces send out.
 | `RAVANA_UPLOAD_LOW` | `0` | on | Upload memory the game takes from its command allocators lies between 4 GiB and 128 GiB, where translated shaders read it by address: first in 512 MiB kept for it at start, then wherever that range has room, and past that higher up, said in the log, rather than failing the game. `0` lets it lie anywhere, and above 1 TiB it then reads as zeros. For diagnosis |
 | `RAVANA_DIRECTORY_ON_CARD` | `1` | off | The directory translated shaders look title memory up in by address, 16 MiB, lies in the card's own memory the processor maps, where the card has it, instead of upload memory in the PC's, which every lookup crosses the bus for; the processor keeps a copy of its own of every entry and reads that, as reading the card's memory back crosses the bus too, and writes each entry to both, one eight-byte store where the card reads it. A card without such memory keeps the directory in upload memory. The start line says where it lies. Off until runs show it right |
 | `RAVANA_PLACED_BUFFERS` | `0` | on | Buffers that only Ravana's later lists use and that are written before they are read (upload buffers, send memory, scratch, buffers copies pass through) are cut from heaps of 128 MiB that stay, each made resident once, in pieces of 64 KiB up to 32 MiB, instead of each being a committed buffer with its own allocation and residency call; a piece comes back when its buffer goes and is used again once the card is done with it. `0` makes each a committed buffer again |
-| `RAVANA_MEMORY_KEEPER` | `1` | off | A thread of its own makes memory ahead of need, so the threads that record and send the game's lists never make memory resident or wait for its mapping in play: it keeps half a heap or more free in every heap of buffers in use and a block's worth in the card's texture blocks, made resident and mapped there, and buffers descriptors may name are cut from heaps of their own instead of each being committed with its own residency call and mapping wait, their pieces cleared by the thread before they are used again, so each holds zeros as a committed buffer does. Nothing is made ahead for memory the sweep is giving back. A line a second tells what it made and cleared, and the residency line counts its calls as made ahead. |
+| `RAVANA_MEMORY_KEEPER` | `0` | on | A thread of its own makes memory ahead of need, so the threads that record and send the game's lists never make memory resident or wait for its mapping in play: it keeps half a heap or more free in every heap of buffers in use and a block's worth in the card's texture blocks, made resident and mapped there, and buffers descriptors may name are cut from heaps of their own instead of each being committed with its own residency call and mapping wait, their pieces cleared by the thread before they are used again, so each holds zeros as a committed buffer does. Nothing is made ahead for memory the sweep is giving back. A line a second tells what it made and cleared, and the residency line counts its calls as made ahead. |
 | `RAVANA_QUICK_IDLE` | `1` | off | Copies of the game's textures and windows on its memory that stand idle go after the shorter times of before: textures after a second and a half above the card's line, five seconds near it and five at most while the PC is short of memory, windows after two to ten seconds with under 12 GiB of memory free. By default those times are three times as long, so a look back finds them still there rather than making and uploading them again. For comparison |
 | `RAVANA_UPLOAD_TRIM` | `1` | off | The pool of upload buffers Ravana sends textures and buffers through is trimmed to 16 MiB while the PC is short of memory, rather than keeping up to 256 MiB; each buffer made again then costs a kernel allocation and a residency call. For comparison |
 | `RAVANA_WAIT_RESIDENT` | `0`, `heaps` | on | New card memory is made resident, and its mapping waited for, before anything names it, which stops faults on fresh memory. `heaps` does that only for heaps and for memory descriptors may name, and makes buffers that only Ravana's later lists use resident as they are made, with no residency call of their own; `0` skips it all, for diagnosis |
@@ -1022,7 +1042,7 @@ Ravana works out from the light the visible surfaces send out.
 | `RAVANA_MAP_LEAN` | `0` | on | Mapping skips the splits and commits it knows it does not need. `0` gives every view its own, as before |
 | `RAVANA_SECTION_WINDOW` | `0` | on | Keeps one standing view of each section of physical pages. `0` keeps none, and every DirectStorage page write maps a view of its own |
 | `RAVANA_STREAM_PRIORITY` | `0` | on | A thread at lowest or below-normal priority that maps memory, as the game's streaming thread does, is raised above normal. `0` leaves it where the game put it |
-| `RAVANA_STREAM_BUDGET_MB` | a number | the game's, lowered for a card with less memory than the console | The pool budget for streamed memory, in MiB, in place of the game's when lower, its category budgets lowered in the same ratio. Unset, a card whose memory budget is under the console's GPU memory lowers the game's in their ratio, so the game streams less rather than the card running over; `0` keeps the game's |
+| `RAVANA_STREAM_BUDGET_MB` | a number | the game's, lowered on a Series X for a card with less memory than its GPU memory | The pool budget for streamed memory, in MiB, in place of the game's when lower, its category budgets lowered in the same ratio. Unset, on a Series X a card whose memory budget is under the console's GPU-optimal memory lowers the game's in their ratio, so the game streams less rather than the card running over; a Series S keeps no memory apart for its GPU, so the game keeps its own budget, as on the console, and the band choice of streamed textures holds the card's copies under its budget; `0` keeps the game's |
 | `RAVANA_TITLE_USED` | `own` | the process's | What the game reads as its memory in use when it asks its memory budget, which it sizes its streaming by: by default the whole process's private commit, Ravana's and the driver's included, as the console's own count holds only the game's; with `own` the game's own committed memory alone, as a console counts it, from the walk of the process's address space every ten seconds (the line on the process's private memory). For a run that compares the two |
 | `RAVANA_LEVEL_COUNTS` | `1` | off | Watches the game's mip streaming without changing it: a line each second tells the swaps that load, drop or keep levels, reversals within 120 frames, job entries added or refused, eligibility answers, cap lowerings with what they saved, records, handles and bands, and the pool's use against its budget |
 | `RAVANA_STREAM_ARENA` | `0` | on, beside the card levels and loaded textures on the card | The game's streaming pager is replaced by one arena of plain memory that both of its windows name: memory for streamed resources is committed where the pager would map pool pages and given back where it would unmap them, never more than the pool the game asked for, with no page mapping at all, and a line each second tells what was handed out and given back. The arena's placed chunks are final (`RAVANA_STREAMED_FINALS`), as Windows would otherwise be asked about its plain memory page by page at every submission. With `RAVANA_CARD_LEVELS=0` or `RAVANA_LOADED_ON_CARD=0` the game keeps its own pager: the arena beside the game's own levels and textures stopped the game on an assertion of its own |
@@ -1059,6 +1079,7 @@ Ravana works out from the light the visible surfaces send out.
 | `RAVANA_TAKE_PARTS` | `0` | on | The trackers of the card's descriptor heaps hand out what was written by 4 KiB parts. `0` hands out whole 64 KiB pages |
 | `RAVANA_ASK_ONCE` | `0` | on | Every range a submission's refreshes cover is asked of the write log in one query, before its lists are prepared. `0` lets each refresh ask the kernel itself, at 30 to 70 µs a call |
 | `RAVANA_ASK_FIRST` | `0` | on | Begins a submission's query on a thread of its own; `0` runs it on the submitting thread. Only the bench tool and tests reach it so far |
+| `RAVANA_ASK_AHEAD` | `0` | on | A submission's ranges are asked of Windows' write watch on a thread of its own as the game submits it, once its lists are translated, and its preparation takes each range as answered when the question began after the game's last chance to write it: the submit, or a later wait of its queue's. What is left is asked as it is prepared. Takes the waits for that question, and the long kernel calls, off the submitting thread. `0` asks as the preparation begins |
 | `RAVANA_ASK_HOLD_ALL` | `1` | off | Each query of the write log holds all memory against other queries rather than only its pages, so queries run one at a time. For diagnosis |
 | `RAVANA_HELPER_PRIORITY` | -2 to 2 | 1: above normal | The priority Ravana's helper threads take: those that share a submission's preparing, a record round's or a landing's work, and those applying the game's list calls |
 | `RAVANA_FAST_CORES` | 0 to 3 | 2 | From 1 up, the threads serving the submission line and the record rounds keep to the performance cores of a hybrid processor; from 2 up, the helper threads too |
@@ -1129,7 +1150,7 @@ Ravana works out from the light the visible surfaces send out.
 | `RAVANA_HEAP_SPREAD` | `0` | on | The pass over buffers shaders pick by index looks at a sixteenth of them each frame, and at any new ones. `0` looks at all of them every frame |
 | `RAVANA_BUFFER_KEEP` | `0` | on | The pass over buffers shaders pick by index keeps the range of title memory a buffer slot reads, where it found it again each time it looked: while the slot's record is the one its range came from and still names a view, and what finding it rested on stands, the title's graphics heap while it is fed, else every answer the memory table gives; a range that fell back to the copy holding its buffer is never kept. The ranges are joined by copy as they change, where the pass joined them all each frame. |
 | `RAVANA_BUFFER_KEEP_CHECK` | `1` | off | With `RAVANA_BUFFER_KEEP`, the first of every 16 ranges a pass keeps is found again and compared, a difference counted on its line and said, the range found taken |
-| `RAVANA_BUFFER_PASS_JOB` | `0` | on | The pass over buffers shaders pick by index runs as a job on a helper thread from the frame's first bind of a heap's stride table, while the list that bound it goes on; the ranges it finds are brought up to date with that list's submission, at the place among its steps where the pass began, the submission waiting only while the job is unfinished. A line a second tells the jobs, their time and the waits. |
+| `RAVANA_BUFFER_PASS_JOB` | `0` | on | The pass over buffers shaders pick by index runs as a job on a helper thread from the frame's first bind of a heap's stride table, its looks over 1,024 slots or more spread over the helpers free to help, while the list that bound it goes on; the ranges it finds are brought up to date with that list's submission, at the place among its steps where the pass began, the submission waiting only while the job is unfinished. A line a second tells the jobs, their time and the waits. |
 | `RAVANA_DEPTH_TWINS` | `0` | on | Depth textures that shaders also write get a colour twin for those writes; one with a stencil plane gets one for each plane, the stencil copied through a buffer, a 32-bit float depth plane copied and a 24-bit one drawn back from its twin when the list closes. Only the list that wrote a twin gives it back. `0` makes none |
 | `RAVANA_TEXTURE_GUARD` | `0` | on | Textures whose guarded memory saw no write are still checked for changes every 8 frames, as the game also writes them through other views of their pages. `0` checks them only when a write was seen |
 | `RAVANA_TEXTURE_HOT` | `0` | on | Such textures are checked at every use for 64 frames from their first, and again after a change was found the guards missed. `0` keeps to every 8 frames |
@@ -1187,21 +1208,22 @@ Ravana works out from the light the visible surfaces send out.
 | `RAVANA_CARD_AWAKE` | `0`, `turns` | on | Keeps the card's clocks up between the game's submissions: while one went out in the last quarter second, a small counting program runs on a compute queue of its own, so the driver never sees the card idle and lowers its clocks. `turns` keeps it on and off by turns of 20 seconds, said in the log at each change, to compare the two in one run |
 | `RAVANA_CARD_STAMPS` | `1` | off | Stamps each submission with the card's own clock and tells a line a second of how long the card worked on our submissions and stood between them, a frame, apart from the time Windows takes to hand each over, which the frame line's card time holds |
 | `RAVANA_CARD_LEDGER` | `1` | off | Ravana counts each of its own buffers, textures made apart from the pool's blocks and colour twins by the line of code that asked for it, until it goes, whatever this says; with it, lines of their own tell every five seconds where the card's memory goes by each such line: the pool's blocks, each maker's mebibytes and objects, the descriptor heaps, ray tracing's slabs, frame generation's estimate and what none of them names (the driver's own, the libraries' and the swap chain's), beside the game's alias pool size; the alias pool's copies beside the title memory they stand for, and the allotments' buffers by how full they are; and what holds the texture blocks: blocks by how full they are, their largest free ranges, and the bytes copies in use, idle copies and streamed levels hold in them. For finding what holds the card's memory |
-| `RAVANA_CARD_TIMES` | `1` | off | Stamps the card's clock in the game's lists each time the program their work runs changes, and tells a line a second of the twenty programs the card spent longest on, by their stages' short hashes, with milliseconds and calls a frame and their share of the card time measured; Ravana's fill light counts as one. A list's start counts from its reset to what it records first, Ravana's lead-in lists, their uploads and the moves of the copies their lists name, count as `lead-in`, and the game's barriers before a list's first work count apart as `title barriers before work`, and those after it, up to the work after them, as `title barriers between work`; the line also tells the lists started and the lead-ins a frame. Read a frame or two late, for finding what holds the card |
+| `RAVANA_CARD_TIMES` | `1` | off | Stamps the card's clock in the game's lists each time the program their work runs changes, and tells a line a second of the forty programs the card spent longest on, by their stages' short hashes, with milliseconds and calls a frame and their share of the card time measured; Ravana's fill light counts as one. A list's start counts from its reset to what it records first, Ravana's lead-in lists, their uploads and the moves of the copies their lists name, count as `lead-in`, and the game's barriers before a list's first work count apart as `title barriers before work`, and those after it, up to the work after them, as `title barriers between work`; the line also tells the lists started and the lead-ins a frame. Each list carries the game's queue it was sent on, and a second line tells the card's time a frame by that queue, named by the kind of list it runs and its address, with its lists a frame. Read a frame or two late, for finding what holds the card |
+| `RAVANA_CARD_TIMES_WINDOW` | `seconds,length`, such as `140,150` | none | With `RAVANA_CARD_TIMES=1`, sums every program's card time by the game's render phase from that many seconds after the game opens its input, the clock `RAVANA_CAPTURE_BURST` counts from, for that long, and writes it at the window's end to `card-times-<process>.tsv` in the logs folder: a line a phase and program, the card's longest first, with its milliseconds and calls a frame and its share of the window's card time, where the line a second tells only the forty longest. Phases are told apart with `RAVANA_PHASE_TIMES=1`, `-` without |
 | `RAVANA_TITLE_WAITS` | `1` | off | Times where the game's own threads wait, on the supported build: at each frame's end for the frame before, for every frame in flight, at the present, in flushes that wait for the card, synchronous read-backs, drains and waits for all queues, and on a list ring with no list free; its submissions and async batches too, and every wait on the card's fences, inside those or outside them. A line a second tells the calls and milliseconds of each, a frame, and the faults taken on the console's monitor and wait instructions the card waits spin on, for finding what the game stands behind |
 | `RAVANA_FENCE_SLEEP` | `0` | on | The game's waits on its card fences sleep until the fence's value is reached, woken the moment it is set, instead of the game's own loop, which watches the value with the console's monitor and wait instructions, two faults Ravana answers on each pass, and never gives its processor core away for the whole wait, the frame-end wait included. A lost device still goes to the game's own wait, which reports it. On the supported build, its code checked first. |
 | `RAVANA_PHASE_TIMES` | `1` | off | Tells the game's render phases apart, on the supported build: each list call carries the phase the game was recording when it made it, and a line a second tells the phases that made the most calls, each with its calls, draws, dispatches and, with `RAVANA_CARD_TIMES=1`, card milliseconds a frame, `-` for calls made outside every phase |
 | `RAVANA_SKIP_PHASES` | phase numbers, comma-separated | none | For measured comparisons only: the phases named record nothing but their begin and end, as the game's own empty phases do, so what they would draw keeps what an earlier frame left. The picture changes |
 | `RAVANA_ML_GRAPH` | `skip`, `half` | the game's own | For measured comparisons only, on the supported build: the game's compute graph of small tensor operations, 300 to 1,400 tiny dispatches a frame in one render phase, records none of the jobs queued for it (`skip`) or every other frame's only (`half`), its waits kept; the models that queued the jobs read what the jobs last wrote. A line a second tells the jobs held back and recorded a frame. What reads the models' results is not known, so the picture may change |
 | `RAVANA_GAME_SPLIT` | `1` | off | Splits the game's own time for a run to read before any of it is cut. The game's render thread, the one longest in its render phases, else the busiest thread the game started, is sampled about 500 times a second: frozen for a few microseconds, its registers and stack words read, and run again. Each sample counts as the game's own code, a call into Ravana running or waiting, a fault being handled, a wait the game made by the place in its code, the system's code, other libraries or nothing known. The phases are timed without the phases they call, with the share entered on the processor's fastest cores. Every thread of the process is read once a second for its processor time, name, whose code started it and the kind of core it would rather run on. Two lines a second: the render thread's frame in milliseconds by what it did, its longest waits and phases, how many samples and how long each froze it; and every thread's processor time a frame, by the game's, Ravana's and others', the busiest named. It also times the game's waits as `RAVANA_TITLE_WAITS=1` does. Off, nothing samples |
-| `RAVANA_TITLE_PACE` | `0` | on | Lets the opening's movie cards play to their end below 30 frames a second, on the supported build: a silent card's movie moves one frame a game frame while the scene that shows it runs by the clock, so at 15 frames a second the card closed halfway, before the game's name. While a card plays, every timeline moves at most a thirtieth of a second a frame, so the card waits for its movie; at 30 frames a second or more nothing changes. A line a second tells the frames held and the card with its frame, and a card that stops is told with the frame it reached. Off until runs show it right |
+| `RAVANA_TITLE_PACE` | `0` | on | Lets the opening's movie cards play to their end below 30 frames a second, on the supported build: a silent card's movie moves one frame a game frame while the scene that shows it runs by the clock, so at 15 frames a second the card closed halfway, before the game's name. While a card the game's scenes show plays (a movie a scene made, or a timeline clip's movie), every timeline moves at most a thirtieth of a second a frame, so the card waits for its movie; at 30 frames a second or more nothing changes. The movies the game plays by itself in free play never hold the timelines, and neither does a card that has stood at its last frame for 90 frames. A line a second tells the frames held and the card that held them with its frame, and a card that stops is told with the frame it reached |
 | `RAVANA_TITLE_SYNC` | `0` | on | Keeps the opening's movie cards in time on the supported build, the game's name at the end of the name card among them: a silent card's movie moved one frame each time the movie thread ran, so below 30 frames a second the scene closed it halfway. Each card's movie is given a time source through the game's own call, as the game's other systems give theirs, and its player decodes forward to the frame that time asks for, dropping the frames it is late for: a timeline clip's movie keeps the time since the clip's window opened, and a movie the movie system plays for a scene the time since it first played. Every card is told as it ends, with the frame it reached against its frames, the states its player went through and the frame it showed each second. `0` leaves the movies at the game's own pace |
 | `RAVANA_HOLD` | `seconds,length`, such as `98,6` | none | Holds every timeline still for that many seconds from that many seconds after the game opens its input, so a cutscene's camera and people stop while its frames are still drawn, for measuring how the picture changes when nothing moves. The start and the end are logged. It works through the movie cards' pacing, so `RAVANA_TITLE_PACE=0` turns it off too |
 | `RAVANA_TITLE_SYNC_TRACE` | `1` | off | Traces the movie cards' playback for finding stutter: each pass the movie thread makes over a card in its first six seconds, with the frame, the frames it moved on and the pass's milliseconds, and a line a second while a card plays with its passes, their average and longest milliseconds, the frames they moved on, the most in one pass and the passes that moved it on by none |
 | `RAVANA_SCISSOR_TEST` | `full` | the game's scissors | Widens every scissor to the whole target, to tell geometry that is clipped from geometry never drawn |
 | `RAVANA_QUAD_MASK` | `0` | on | Draws keep to the pixels the game's quad sample mask keeps, as on the console: the game fades one level of an object's detail into the next by drawing both with complementary masks over each 2x2 block of pixels, a quarter more of the new one every few frames, and fades things in and out the same way. A draw under such a mask runs a copy of its pipeline whose pixel shader drops the pixels the mask leaves out, made the first time it is needed and drawn whole until then, and a draw keeping no pixel is skipped; every other draw is untouched. A line a second counts these draws. `0` draws them whole, both levels at once, which shows as speckled, flickering distant trees, railings and edges |
 | `RAVANA_COLOUR_EXPORTS` | `0` | on | Pixel shaders hand colour to render targets of 16 bits a channel or fewer as the console has them do: as 16-bit floats, each rounded toward zero, which an 8-bit or 10-bit target, the game's picture and many of its lighting inputs among them, then rounds to its nearest step, so such a target holds what the console's does, where the PC's own rounding of 32-bit values lands about one value in twenty of an 8-bit target's upper half, and one in four of a 10-bit one's, a step higher. Float targets hold the same either way. A pixel shader is translated once more for each set of target formats it draws into, a few dozen of the game's. `0` hands every target 32-bit values for the PC to convert, as before |
-| `RAVANA_NAN_SCRUB` | `0` | on | A pixel shader's float colours, and the floats any shader works out and stores to a texture, land as 0 where they are not a number or infinite, so one such value does not spread through the game's exposure, blurs and the upscaler's history into black patches that stay. The console has no such guard. Words a shader packs or moves as integers, the sky's packed light among them, are stored as they are. `0` stores every value as worked out |
+| `RAVANA_NAN_SCRUB` | `0` | on | A pixel shader's float colours, and the floats any shader works out and stores to a texture or a typed buffer, 16-bit ones too, also where they reach the store through a branch, a join or a choice of such floats, land as 0 where they are not a number or infinite, so one such value does not spread through the game's exposure, blurs and the upscaler's history into black patches that stay. The console has no such guard. Words a shader packs or moves as integers, the sky's packed light and its -1 markers among them, and what a shader stores to its own raw buffers, are stored as they are. `0` stores every value as worked out |
 | `RAVANA_LIST_POOL` | `0` | on | Command lists that have run are reset and kept, up to 512. `0` makes a new one every time, which costs tens of milliseconds a frame |
 | `RAVANA_FRESH_OPEN` | `0` | on | Each submission leaves a game list's fresh card list open and empty for the game's next reset. `0` closes it at once |
 | `RAVANA_QUEUE_WAIT` | `0` | on | Queues honour the game's fence waits and the memory waits its lists record. `0` ignores both, only for finding a hang |
@@ -1566,7 +1588,7 @@ picture is sharpened by NVIDIA Image Scaling only when
 part of Ravana and needs no download. FSR upscaling runs from `ravana get
 fsr`'s files once you choose an FSR mode, and so does FSR frame generation,
 beside DLSS or FSR upscaling. The BCPack tables are different: the game
-needs them, and you put your own copy in `%LOCALAPPDATA%\Ravana\data`.
+needs them, and `ravana get bcpack` puts them in `%LOCALAPPDATA%\Ravana\data`.
 
 | Command | What you get | From | Size | Checked by |
 |---|---|---|---|---|
@@ -1574,14 +1596,16 @@ needs them, and you put your own copy in `%LOCALAPPDATA%\Ravana\data`.
 | `ravana get fsr` | AMD FSR upscaling and frame generation for any card: AMD's ML upscaling on Radeon RX 6000 and newer (ML frame generation on RX 9000 with Windows 11), FSR 3.1 on other cards | AMD's GitHub (FSR SDK v2.4.0) | ~83 MB | AMD's signature and a known SHA-256 hash on every file |
 | `ravana get d3d12` | Microsoft's newer Direct3D 12 runtime, only for older Windows builds | nuget.org (Agility SDK 1.614.1) | ~3 MB | Known SHA-256 hashes and Microsoft's signature |
 | `ravana get aftermath` | NVIDIA's Nsight Aftermath library, for [`RAVANA_AFTERMATH`](#switches)'s dumps of a lost graphics card; for bug reports, on NVIDIA cards only | NVIDIA's developer site (Nsight Aftermath SDK 2026.3.0), which asks no login | ~5 MB | Known SHA-256 hashes and NVIDIA's signature |
-| `ravana get bcpack <file>` | Microsoft's BCPack decoder tables, which the game's streamed textures need | A file you already have; nothing is downloaded | 76 KB | Its known SHA-256 hash |
+| `ravana get bcpack` | Microsoft's BCPack decoder tables, which the game's streamed textures need | Ravana's GitHub (release bcpack-tables) | 76 KB | Its known size and SHA-256 hash |
+| `ravana get bcpack <file>` | The same tables, from your own copy | The file you name; nothing is downloaded | 76 KB | Its known SHA-256 hash |
 
 The game streams textures packed as BCPack, the console's lossless texture
-packing. Its decoder tables are Microsoft's data, not part of Ravana, so you
-put your own copy, `bcpack-tables.bin`, in `%LOCALAPPDATA%\Ravana\data` once,
-or import it with `ravana get bcpack <file>`, which copies it there. Ravana
-uses it only when its SHA-256 hash matches the one it knows. The launch
-screen's row and `ravana doctor` tell you whether the tables are in place.
+packing. Its decoder tables are Microsoft's data, not part of Ravana's code:
+`ravana get bcpack` downloads them once into `%LOCALAPPDATA%\Ravana\data`.
+You can also put your own copy, `bcpack-tables.bin`, there, or import it with
+`ravana get bcpack <file>`, which copies it there. Ravana uses it only when
+its size and SHA-256 hash match the ones it knows. The launch screen's row and
+`ravana doctor` tell you whether the tables are in place.
 
 ```text
 > ravana get bcpack D:\Files\bcpack-tables.bin
@@ -1796,7 +1820,7 @@ the extra lines go to the log file and the panel stays as it is.
 When the graphics card is lost, the message says the card's device was
 removed, and the log holds what Direct3D's records say of it. For more, on an
 NVIDIA card, run `ravana get aftermath` once, set `RAVANA_AFTERMATH` to a folder
-(`$env:RAVANA_AFTERMATH = "C:\dumps"`) and play to the loss again. Send the
+(`set RAVANA_AFTERMATH=C:\dumps`) and play to the loss again. Send the
 newest log with everything that folder then holds: the `.nv-gpudmp` dump, its
 `.json` and the `.nvdbg` files. Unset it afterwards, as it slows shader builds.
 
@@ -1954,10 +1978,15 @@ Finally it runs the game's start-up code as normal.
 
 ### Building and checking
 
-```powershell
-cargo build --release        # ravana.exe and the runtime library, ravana_runtime.dll, for development
-cargo xtask dist             # the single-file ravana.exe
-cargo xtask ci               # formatting, lints, tests and docs, then licence and advisory checks when cargo-deny is installed
+```cmd
+rem ravana.exe and the runtime library, ravana_runtime.dll, for development
+cargo build --release
+
+rem The single-file ravana.exe
+cargo xtask dist
+
+rem Formatting, lints, tests and docs, then licence and advisory checks when cargo-deny is installed
+cargo xtask ci
 ```
 
 The tests check the programs Ravana writes with Microsoft's DXIL validator,
@@ -2021,7 +2050,8 @@ Microsoft, NVIDIA or AMD. Ravana decrypts nothing and holds no keys: it runs
 only a copy of the game you already have, and it names neither the game nor
 its makers. Forks are not covered by any of this; see [Forking](#forking). Optional downloads come directly from their makers under their
 own licences, which are saved beside the files. Microsoft's BCPack decoder
-tables are not part of Ravana either: you put your own copy in place.
+tables are not part of Ravana's code either: `ravana get bcpack` fetches them
+only when you ask, or you put your own copy in place.
 
 **Use at your own risk.** Ravana is an interpreter, not a key. It is a
 compatibility layer, written from scratch, that lets software built for one

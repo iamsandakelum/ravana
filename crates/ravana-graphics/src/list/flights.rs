@@ -450,10 +450,28 @@ pub fn force_most(lists: usize) {
 }
 
 /// Holds the relay from landing anything, or lets it go on, for a test
-/// that needs flights landed in one batch.
+/// that needs flights landed in one batch: set under the line's lock,
+/// under which the relay looks at it before it takes anything, and the
+/// relay woken to look again.
 #[cfg(test)]
 pub fn hold_relay(held: bool) {
+    let line = line();
     HELD.store(held, Ordering::SeqCst);
+    drop(line);
+    MOVED.notify_all();
+}
+
+/// Whether a test holds the relay from landing anything.
+#[cfg(test)]
+fn relay_held() -> bool {
+    HELD.load(Ordering::SeqCst)
+}
+
+/// Whether a test holds the relay from landing anything: never outside
+/// tests.
+#[cfg(not(test))]
+const fn relay_held() -> bool {
+    false
 }
 
 /// `ranges` joined into `into`, which stays sorted and joined.
@@ -937,7 +955,8 @@ fn start() {
 /// The relay's life, spec 03 3.10: everything ahead of the first flight
 /// the card has not run is taken out of the line and landed in order, the
 /// flights first done, then the signals behind them set; with nothing to
-/// land it waits for the card on an event of its own.
+/// land it waits for the card on an event of its own, and while a test
+/// holds it, it takes nothing.
 fn relay() {
     RELAY.set(true);
     ravana_watch::place_helper();
@@ -949,14 +968,10 @@ fn relay() {
         crate::failure::fail("no event for the thread that lands flights");
     };
     loop {
-        #[cfg(test)]
-        while HELD.load(Ordering::SeqCst) {
-            std::thread::sleep(Duration::from_millis(1));
-        }
         let next = {
             let mut line = line();
             loop {
-                if line.items.is_empty() {
+                if line.items.is_empty() || relay_held() {
                     line = MOVED.wait(line).unwrap_or_else(PoisonError::into_inner);
                     continue;
                 }
@@ -1023,6 +1038,12 @@ fn relay() {
             u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX),
             Ordering::Relaxed,
         );
+        if slot == 4 {
+            crate::output::frame_records::add(
+                crate::output::frame_records::Event::Card,
+                started.elapsed(),
+            );
+        }
     }
 }
 
