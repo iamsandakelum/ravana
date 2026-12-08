@@ -194,3 +194,99 @@ fn packed_pieces_come_from_the_fullest_block() {
     assert_eq!(order(&free, 40, true), [3]);
     assert_eq!(order(&[None, None], 1, true), [] as [usize; 0]);
 }
+
+/// A piece given back by the card's progress may be cut again once the
+/// card has finished its value, whatever the clock says; one given back by
+/// the clock once its time has come, whatever the card has finished.
+#[test]
+fn pieces_rest_by_the_card_or_the_clock() {
+    let piece = super::Piece {
+        block: 0,
+        start: 0,
+        len: 64 << 10,
+    };
+    let by_card = super::Rest {
+        piece,
+        ready: 10_000,
+        stamp: Some(7),
+    };
+    assert!(!by_card.due(20_000, 6));
+    assert!(by_card.due(0, 7));
+    let by_clock = super::Rest {
+        piece,
+        ready: 10_000,
+        stamp: None,
+    };
+    assert!(!by_clock.due(9_999, u64::MAX));
+    assert!(by_clock.due(10_000, 0));
+}
+
+/// A texture of 512 by 512 texels of four bytes, a mebibyte, so the card's
+/// pool of larger textures takes it.
+fn mebibyte_texture() -> windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC {
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+    };
+    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
+    D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        Width: 512,
+        Height: 512,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        ..Default::default()
+    }
+}
+
+/// On the card, with pieces resting by the card's progress: a texture of
+/// the card's pool let go while a submission given a value before has not
+/// yet been signalled, as one published to be sent apart is, gives its
+/// piece back to rest until the card has finished that value; a sweep
+/// meanwhile leaves it resting, and one once a submission has taken that
+/// value and the card has run it frees it, long before the 2.5 seconds the
+/// clock would have kept it.
+#[test]
+fn pieces_rest_until_the_card_has_run_their_value() {
+    use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATE_COPY_DEST;
+    let _turn = crate::tests::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let Some(texture) = super::texture(host, &mebibyte_texture(), D3D12_RESOURCE_STATE_COPY_DEST)
+    else {
+        return;
+    };
+    let waiting = std::time::Instant::now();
+    while host.finished() < crate::host::signalled()
+        && waiting.elapsed() < std::time::Duration::from_secs(5)
+    {
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    let ahead = host.number_ahead();
+    let begun = std::time::Instant::now();
+    drop(texture);
+    let resting = || {
+        super::lock(&super::CARD)
+            .resting
+            .iter()
+            .any(|rest| rest.stamp == Some(ahead))
+    };
+    let given = resting();
+    let _ = super::sweep(None, false);
+    let kept = resting();
+    host.run_now(&[]).unwrap();
+    let _ = super::sweep(None, false);
+    let freed = !resting();
+    let elapsed = begun.elapsed();
+    assert!(given, "the piece did not rest until the value handed out");
+    assert!(kept, "a sweep freed the piece before its value ran");
+    assert!(freed, "the piece still rested once its value had run");
+    assert!(elapsed.as_millis() < u128::from(super::REST_MS));
+}

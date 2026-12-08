@@ -21,6 +21,7 @@ use std::time::Instant;
 
 use windows::Win32::Graphics::Direct3D12::{ID3D12CommandList, ID3D12Resource};
 
+use super::beside::Reach;
 use super::flights::{Reached, Why};
 use super::host::{HostList, Noted, Step};
 use super::object::List;
@@ -28,7 +29,7 @@ use super::pending::Phase;
 use super::upload::{self, Blocks};
 use super::wait::ValueWait;
 use crate::descriptor::aside::Ticket;
-use crate::host::Host;
+use crate::host::{Host, HostQueue};
 use crate::object::Object;
 use crate::output::card_times::Program;
 use crate::output::costs::{self, Cost, Part};
@@ -729,6 +730,7 @@ impl Run {
         let (plan, spans) =
             costs::timed_outer(Part::Plans, || self.plans(host, steps.as_mut(), handed));
         let (registry, drained) = costs::timed_outer(Part::Ahead, || self.ahead(host));
+        let ahead_on_main = super::beside::routing().1 == HostQueue::Second && host.has_second();
         let LeadIns {
             mut leads,
             mut lists,
@@ -739,35 +741,13 @@ impl Run {
             if let Some(overlay) = self.overlay_takes(host) {
                 leads.push(overlay);
             }
-            put_ahead(registry, &mut leads, &mut lists, &mut cuts);
+            if ahead_on_main {
+                send_on_main(host, registry, drained.as_ref(), &mut leads);
+            } else {
+                put_ahead(registry, &mut leads, &mut lists, &mut cuts);
+            }
         });
         let readbacks = costs::timed_outer(Part::Plans, || self.read_back(host, &spans));
-        if apart {
-            costs::add(Cost::Preparing, started.elapsed(), 0);
-            drop(awake);
-            let mut landing = Landing {
-                sides: self.sides,
-                order: self.order,
-                leads,
-                firsts,
-                plan: Some(plan),
-                steps,
-                tokens: drained,
-                readbacks,
-                spent: Vec::new(),
-            };
-            costs::timed_outer(Part::Queueing, || {
-                queue_stamped(host, &mut lists, &cuts, &mut landing);
-                landing.publish(host, round);
-            });
-            return;
-        }
-        costs::timed(Part::RoundWait, || round.wait());
-        costs::timed(Part::Remakes, || {
-            remake_slots(host);
-        });
-        costs::add(Cost::Preparing, started.elapsed(), 0);
-        drop(awake);
         let mut landing = Landing {
             sides: self.sides,
             order: self.order,
@@ -779,12 +759,29 @@ impl Run {
             readbacks,
             spent: Vec::new(),
         };
+        if apart {
+            costs::add(Cost::Preparing, started.elapsed(), 0);
+            drop(awake);
+            let place = place_run(host, ahead_on_main, &landing);
+            costs::timed_outer(Part::Queueing, || {
+                queue_stamped(host, &place, &mut lists, &cuts, &mut landing);
+                landing.publish(host, round, place);
+            });
+            return;
+        }
+        costs::timed(Part::RoundWait, || round.wait());
+        costs::timed(Part::Remakes, || {
+            remake_slots(host);
+        });
+        costs::add(Cost::Preparing, started.elapsed(), 0);
+        drop(awake);
         let running = Instant::now();
+        let place = place_run(host, ahead_on_main, &landing);
         costs::timed_outer(Part::Queueing, || {
-            queue_stamped(host, &mut lists, &cuts, &mut landing);
+            queue_stamped(host, &place, &mut lists, &cuts, &mut landing);
         });
         if flying {
-            costs::timed_outer(Part::Queueing, || landing.fly(host));
+            costs::timed_outer(Part::Queueing, || landing.fly(host, place));
             return;
         }
         if let Err(error) = host.run_now(&[]) {
@@ -1457,6 +1454,79 @@ fn snapshotted_by(list: &HostList) -> impl Iterator<Item = (u64, u64)> + '_ {
         })
 }
 
+/// Where a run goes: the game's queue it is of, by its address, the host
+/// queue, the number of the other queue's submission it waits behind, 0
+/// for none, what it reaches, and whether the streamed levels' drain ahead
+/// of it went on the main queue already.
+struct Place {
+    /// The game's queue.
+    title: usize,
+    /// The host queue.
+    queue: HostQueue,
+    /// The other queue's number it waits behind.
+    after: u64,
+    /// What it reaches.
+    reach: Reach,
+    /// Whether its drain went on the main queue.
+    drained: bool,
+}
+
+/// Puts Ravana's own sends ahead of a run going to the second queue on the
+/// main queue in its place, as its own work, counted: the registry's list,
+/// kept with the lead-ins until the run has landed, then the streamed
+/// levels' drain. The signal of the main queue the run goes behind comes
+/// after them.
+fn send_on_main(
+    host: &Host,
+    registry: Option<HostList>,
+    drained: Option<&crate::resource::tokens::Drained>,
+    leads: &mut Vec<HostList>,
+) {
+    if registry.is_some() || drained.is_some() {
+        super::beside::ahead_on_main();
+    }
+    if let Some(list) = registry {
+        host.queue_lists_on(HostQueue::Main, None, &[list.command_list()]);
+        leads.insert(0, list);
+    }
+    if let Some(drained) = drained {
+        host.queue_lists_on(HostQueue::Main, None, &[drained.command_list()]);
+    }
+}
+
+/// Where the run landing `landing` goes on `host`: the host queue the line
+/// chose for its game queue, the main one where the main queue refuses the
+/// signal a second-queue run goes behind, so it comes after everything the
+/// main queue was given; behind what [`super::beside::behind`] says,
+/// counted, what it reaches looked at only where the host has a second
+/// queue. Its drain went on the main queue already where `drained`.
+fn place_run(host: &Host, drained: bool, landing: &Landing) -> Place {
+    let (title, routed) = super::beside::routing();
+    let mut queue = routed;
+    if queue == HostQueue::Second && host.signal_next_on(HostQueue::Main).is_err() {
+        queue = HostQueue::Main;
+    }
+    let reach = if host.has_second() {
+        Reach::of(
+            landing.sides.iter().map(|side| &side.host),
+            &landing.written(),
+        )
+    } else {
+        Reach::default()
+    };
+    let (after, why) = super::beside::behind(host, queue, title, &reach);
+    if let Some(why) = why {
+        super::beside::waited(why);
+    }
+    Place {
+        title,
+        queue,
+        after,
+        reach,
+        drained,
+    }
+}
+
 /// Puts a submission's `lists` on `host`'s queue, the streamed levels'
 /// drain list first and the list of the steps
 /// `landing` did on the card next in the call of the first lists, with
@@ -1469,9 +1539,12 @@ fn snapshotted_by(list: &HostList) -> impl Iterator<Item = (u64, u64)> + '_ {
 /// the copies behind them of what they declared written in read-back
 /// objects in a call of its own after all of them, so the buffers those
 /// read have left the state of their writes. The upscalings frame
-/// generation noted from the lists are submitted with them.
+/// generation noted from the lists are submitted with them. Every call
+/// goes to the host queue `place` names, the first behind its wait for the
+/// other queue's submissions.
 fn queue_stamped(
     host: &Host,
+    place: &Place,
     lists: &mut Vec<Option<ID3D12CommandList>>,
     cuts: &[usize],
     landing: &mut Landing,
@@ -1486,6 +1559,7 @@ fn queue_stamped(
     let drain = landing
         .tokens
         .as_ref()
+        .filter(|_| !place.drained)
         .map(crate::resource::tokens::Drained::command_list);
     if let Some(drain) = &drain {
         lists.insert(0, drain.clone());
@@ -1502,19 +1576,20 @@ fn queue_stamped(
     }
     let shift =
         usize::from(stamps.is_some()) + usize::from(steps.is_some()) + usize::from(drain.is_some());
+    let (which, mut behind) = (place.queue, Some(place.after));
     let mut from = 0;
     for &cut in cuts {
         let at = (cut + shift).min(lists.len());
         if at > from {
-            host.queue_lists(&lists[from..at]);
+            host.queue_lists_on(which, behind.take().or(Some(0)), &lists[from..at]);
             from = at;
         }
     }
     if from < lists.len() {
-        host.queue_lists(&lists[from..]);
+        host.queue_lists_on(which, behind.take().or(Some(0)), &lists[from..]);
     }
     if let Some((list, _, _)) = &landing.readbacks {
-        host.queue_lists(&[list.command_list()]);
+        host.queue_lists_on(which, behind.take().or(Some(0)), &[list.command_list()]);
     }
     for side in &landing.sides {
         if let Some(number) = side.host.upscale() {
@@ -1686,11 +1761,14 @@ impl Landing {
     /// flight goes into the line behind that value, so the next submission
     /// finds it in the air, and while the line holds the most lists it lets
     /// fly the landings are waited for, counted as a flight wait.
-    fn publish(mut self, host: &Host, round: Ticket) {
+    fn publish(mut self, host: &Host, round: Ticket, place: Place) {
         let collected = super::send::finish();
         let written = self.written();
         let lists = self.leads.len() + self.order.len();
-        let value = host.publish(|value| super::send::Sending::new(value, round, collected));
+        let value = host.publish_on(place.queue, |value| {
+            super::send::Sending::new(value, round, collected, place.queue)
+        });
+        super::beside::sent(place.title, value, place.queue, place.reach);
         self.sent_under(value);
         super::flights::fly(value, &written, lists, Box::new(self));
         wait_for_flights(Why::Most, super::flights::crowded);
@@ -1725,9 +1803,10 @@ impl Landing {
     /// the submitting side, and while the line holds the most lists it lets
     /// fly the landings waited for, counted as a flight wait; landed at once
     /// when the queue refuses the signal.
-    fn fly(mut self, host: &Host) {
-        match host.signal_next() {
+    fn fly(mut self, host: &Host, place: Place) {
+        match host.signal_next_on(place.queue) {
             Ok(value) => {
+                super::beside::sent(place.title, value, place.queue, place.reach);
                 self.sent_under(value);
                 let written = self.written();
                 let lists = self.leads.len() + self.order.len();

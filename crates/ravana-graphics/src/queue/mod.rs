@@ -152,6 +152,7 @@ impl Drop for Queue {
         let address = Object::<Self>::address_of(self);
         fallback::remove(address);
         registry::forget(address);
+        crate::list::beside::forget(address);
         jobs::forget(address);
     }
 }

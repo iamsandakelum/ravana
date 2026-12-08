@@ -138,8 +138,9 @@ impl Pass {
     }
 }
 
-/// The value of the fence the host's queue was told to wait for last.
-static WAITED: Mutex<u64> = Mutex::new(0);
+/// The value of the fence each of the host's queues was told to wait for
+/// last, by the queue's address.
+static WAITED: Mutex<Vec<(usize, u64)>> = Mutex::new(Vec::new());
 
 /// The lists kept for later sends, each with its allocator and the value
 /// of the send it went in.
@@ -234,10 +235,17 @@ pub fn promise(host: &Host) -> Option<u64> {
     Some(value)
 }
 
-/// The value of the fence the host's queue was told to wait for last.
+/// The highest value of the fence any of the host's queues was told to
+/// wait for last.
 #[cfg(test)]
 pub(crate) fn waited() -> u64 {
-    *WAITED.lock().unwrap_or_else(PoisonError::into_inner)
+    WAITED
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .iter()
+        .map(|&(_, told)| told)
+        .max()
+        .unwrap_or(0)
 }
 
 /// A pass of sends on `host`'s copy queue: `sends` puts each memory's
@@ -376,10 +384,21 @@ pub fn behind(device: &ID3D12Device, queue: &ID3D12CommandQueue) {
         return;
     }
     let mut waited = WAITED.lock().unwrap_or_else(PoisonError::into_inner);
-    if value <= *waited {
+    let key = queue.as_raw().addr();
+    if !waited.iter().any(|&(queue, _)| queue == key) {
+        waited.push((key, 0));
+    }
+    let Some(told) = waited
+        .iter_mut()
+        .find(|(queue, _)| *queue == key)
+        .map(|(_, told)| told)
+    else {
+        return;
+    };
+    if value <= *told {
         return;
     }
-    *waited = value;
+    *told = value;
     if unsafe { copies.fence.GetCompletedValue() } >= value {
         return;
     }
