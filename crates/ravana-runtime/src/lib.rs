@@ -36,6 +36,7 @@ mod output;
 mod pager;
 mod phases;
 mod private;
+mod rain_range;
 mod rays;
 mod records;
 mod releases;
@@ -55,6 +56,7 @@ mod video;
 mod views;
 mod waits;
 mod watchdog;
+mod weather;
 
 #[cfg(test)]
 mod tests;
@@ -373,9 +375,10 @@ fn executable(image: LoadedImage, boot: &ravana_loader::BootRecord) -> Result<At
 
 /// Puts Ravana's hooks into the title's executable mapped at `base`, for
 /// the build it is: input, prompts, the pager, streamed levels, heaps,
-/// combined passes, rays, settings, render phases, structures, the
-/// pager's releases, the mouse's camera and the reader of the game's
-/// camera for frame generation.
+/// combined passes, rays, settings, render phases, the rain's height
+/// range, structures, the pager's releases, the mouse's camera, the
+/// reader of the game's camera for frame generation and the weather a test
+/// asks for.
 ///
 /// # Errors
 ///
@@ -392,6 +395,8 @@ fn install_hooks(base: usize) -> Result<(), String> {
     blur::install(BUILD.get());
     settings::install(base, BUILD.get());
     phases::install(base, BUILD.get());
+    rain_range::install(base, BUILD.get());
+    weather::install(base, BUILD.get());
     structures::install(base, BUILD.get());
     releases::install(base, BUILD.get());
     streamed::install(base, BUILD.get());

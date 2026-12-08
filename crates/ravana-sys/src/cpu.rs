@@ -13,8 +13,8 @@ use windows::Win32::System::Threading::{
     GetThreadGroupAffinity, GetThreadPriority, SetThreadInformation, SetThreadPriority,
     SetThreadSelectedCpuSets, THREAD_POWER_THROTTLING_CURRENT_VERSION,
     THREAD_POWER_THROTTLING_EXECUTION_SPEED, THREAD_POWER_THROTTLING_STATE, THREAD_PRIORITY,
-    THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_IDLE,
-    THREAD_PRIORITY_NORMAL, ThreadPowerThrottling,
+    THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_NORMAL,
+    ThreadPowerThrottling,
 };
 
 use crate::{SysError, SysResult};
@@ -297,8 +297,6 @@ pub fn times() -> Option<Times> {
 /// How eagerly the scheduler runs a thread.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Priority {
-    /// Only on processors nothing else wants.
-    Idle,
     /// Behind ordinary threads.
     BelowNormal,
     /// As ordinary threads.
@@ -314,7 +312,6 @@ pub enum Priority {
 /// Returns an error when Windows refuses it.
 pub fn set_current_thread_priority(priority: Priority) -> SysResult<()> {
     let level = match priority {
-        Priority::Idle => THREAD_PRIORITY_IDLE,
         Priority::BelowNormal => THREAD_PRIORITY_BELOW_NORMAL,
         Priority::Normal => THREAD_PRIORITY_NORMAL,
         Priority::AboveNormal => THREAD_PRIORITY_ABOVE_NORMAL,
@@ -624,7 +621,7 @@ mod tests {
     }
 
     /// A thread is told as Windows runs it: its id, the priority it was
-    /// given, idle's too, and processors to run on.
+    /// given and processors to run on.
     #[test]
     fn tells_where_a_thread_runs() {
         std::thread::spawn(|| {
@@ -633,8 +630,6 @@ mod tests {
             assert_ne!(thread.id, 0);
             assert_eq!(thread.priority, 1);
             assert_ne!(thread.processors, 0);
-            set_current_thread_priority(Priority::Idle).unwrap();
-            assert_eq!(current_thread().priority, -15);
         })
         .join()
         .unwrap();

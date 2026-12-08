@@ -340,9 +340,8 @@ static WARM_ONLY: Flag = Flag::new("RAVANA_WARM_ONLY", Rule::OnlyIfOne);
 /// written or the process cannot be started.
 fn plain(config: &Config, warm: bool, controls: &str) -> Result<ExitCode> {
     let game = prepare_game(config)?;
-    if warm
-        && let crate::warm::Ahead::Failed(reason) = crate::warm::before_play_in_lines(config, &game)
-    {
+    let ahead = warm.then(|| crate::warm::before_play_in_lines(config, &game));
+    if let Some(crate::warm::Ahead::Failed(reason)) = &ahead {
         crate::terminal::note(
             Mark::Warning,
             &format!("pipelines were not built ahead: {reason} · they are built as the game asks"),
@@ -365,6 +364,9 @@ fn plain(config: &Config, warm: bool, controls: &str) -> Result<ExitCode> {
         Err(error) => format!("not known ({error})"),
     };
     crate::session::write_session(&log, &game, config, [shown.clone(), heard])?;
+    if let Some(ahead) = &ahead {
+        crate::session::write_warm(&log, ahead)?;
+    }
     let start = Start {
         context: format!(
             "{} · {}",

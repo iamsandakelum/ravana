@@ -32,7 +32,7 @@ use windows::Win32::Graphics::Direct3D12::{
 };
 
 use crate::descriptor::aside::Ticket;
-use crate::host::Host;
+use crate::host::{Host, HostQueue};
 
 /// Whether submissions are sent apart while flights are on:
 /// `RAVANA_SUBMIT_SPLIT`, on unless 0.
@@ -65,21 +65,25 @@ pub struct Collected {
     signals: u64,
 }
 
-/// One thing that would have gone on the queue.
+/// One thing that would have gone on a queue.
 #[derive(Debug)]
 enum Put {
-    /// A call putting lists on it.
-    Lists(Vec<Option<ID3D12CommandList>>),
-    /// A signal of the submit fence to a value taken for a submission
-    /// prepared within this one, which goes with it.
-    Signal(u64),
+    /// A call putting lists on the queue named, behind a wait for the
+    /// other queue's submissions numbered up to the number given, or for
+    /// none, Ravana's own work, those before the submission's own.
+    Lists(HostQueue, Option<u64>, Vec<Option<ID3D12CommandList>>),
+    /// A signal of the queue named's fence to a value taken for a
+    /// submission prepared within this one, which goes with it.
+    Signal(HostQueue, u64),
 }
 
 /// A submission published, for the sender.
 #[derive(Debug)]
 pub struct Sending {
-    /// The value of the submit fence signalled behind its lists.
+    /// The value of its queue's fence signalled behind its lists.
     value: u64,
+    /// The queue its lists go to.
+    queue: HostQueue,
     /// The record round its lists wait for.
     round: Ticket,
     /// What it puts on the queue and points at.
@@ -91,11 +95,12 @@ pub struct Sending {
 unsafe impl Send for Sending {}
 
 impl Sending {
-    /// A submission published with `value`, waiting for `round` and
-    /// putting `collected` on the queue.
-    pub fn new(value: u64, round: Ticket, collected: Collected) -> Self {
+    /// A submission published with `value` to `queue`, waiting for `round`
+    /// and putting `collected` on the queues.
+    pub fn new(value: u64, round: Ticket, collected: Collected, queue: HostQueue) -> Self {
         Self {
             value,
+            queue,
             round,
             collected,
         }
@@ -120,9 +125,12 @@ impl Sending {
         super::handoff::remake_slots(host);
         for put in &self.collected.puts {
             match put {
-                Put::Lists(lists) => host.queue_lists(lists),
-                Put::Signal(value) => {
-                    if let Err(error) = host.signal_value(*value) {
+                Put::Lists(which, after, lists) => {
+                    let own = self.value.saturating_sub(1);
+                    host.queue_lists_on(*which, Some(after.unwrap_or(own)), lists);
+                }
+                Put::Signal(which, value) => {
+                    if let Err(error) = host.signal_value_on(*which, *value) {
                         crate::failure::fail(&format!("a published submission's signal: {error}"));
                     }
                     signaled();
@@ -130,7 +138,7 @@ impl Sending {
             }
         }
         crate::output::keepalive::submitted();
-        if let Err(error) = host.signal_value(self.value) {
+        if let Err(error) = host.signal_value_on(self.queue, self.value) {
             crate::failure::fail(&format!("a published submission's signal: {error}"));
         }
     }
@@ -214,12 +222,15 @@ pub fn begin(host: &Host) -> bool {
     })
 }
 
-/// Collects `lists` in place of putting them on the queue, when this
-/// thread collects; whether it did.
-pub fn collect(lists: &[Option<ID3D12CommandList>]) -> bool {
+/// Collects `lists` in place of putting them on the queue `which` behind
+/// a wait for the other's submissions numbered up to `after`, or for none,
+/// as Ravana's own work, when this thread collects; whether it did.
+pub fn collect(which: HostQueue, after: Option<u64>, lists: &[Option<ID3D12CommandList>]) -> bool {
     COLLECTED.with_borrow_mut(|collected| {
         collected.as_mut().is_some_and(|collected| {
-            collected.puts.push(Put::Lists(lists.to_vec()));
+            collected
+                .puts
+                .push(Put::Lists(which, after, lists.to_vec()));
             true
         })
     })
@@ -230,14 +241,15 @@ pub fn collecting() -> bool {
     COLLECTED.with_borrow(Option::is_some)
 }
 
-/// Collects the signal of `value`, taken under the host's submission lock
-/// for a submission prepared within the one this thread collects for, so
-/// it goes after the lists collected before it; every other submission to
-/// the queue waits for it as for one published. Called under that lock.
-pub fn collect_signal(value: u64) {
+/// Collects the signal of `value` on the queue `which`, taken under the
+/// host's submission lock for a submission prepared within the one this
+/// thread collects for, so it goes after the lists collected before it;
+/// every other submission waits for it as for one published. Called under
+/// that lock.
+pub fn collect_signal(value: u64, which: HostQueue) {
     COLLECTED.with_borrow_mut(|collected| {
         if let Some(collected) = collected.as_mut() {
-            collected.puts.push(Put::Signal(value));
+            collected.puts.push(Put::Signal(which, value));
             collected.signals += 1;
         }
     });

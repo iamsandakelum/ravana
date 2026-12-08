@@ -934,7 +934,12 @@ impl Laid {
         let console_lanes = native.stage == Stage::Cs && (held || reads_console(prepared, &alike));
         let lone = console_lanes && !held && ir.wave64 && !reads_wide_lanes(prepared);
         if native.lds_bytes >= 4 {
-            out.reserve_shared(native.lds_bytes / 4);
+            let own = input
+                .modes
+                .own_barriers
+                .filter(|_| input.modes.local)
+                .unwrap_or(u32::MAX);
+            out.reserve_shared((native.lds_bytes / 4).min(own));
         }
         let unlabelled = group.filter(|_| !console_lanes || lone);
         let mut exchanges = reserve_exchanges(out, (ir, lanes, defs), unlabelled);
@@ -1128,6 +1133,7 @@ fn waves(
             shares,
             unordered: &order.unordered,
             pairs: input.modes.pairs,
+            own_barriers: input.modes.local && input.modes.own_barriers.is_some(),
             last_resort: input.modes.last_resort,
             bounded: input.modes.bounded,
         };

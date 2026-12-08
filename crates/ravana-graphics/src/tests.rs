@@ -4,6 +4,7 @@
 mod address;
 mod aside;
 mod bake;
+mod beside;
 mod binds;
 mod clamps;
 mod copies;

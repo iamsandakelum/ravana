@@ -613,6 +613,70 @@ fn the_senders_pass_sends_uploads_between_submissions() {
     released(memory);
 }
 
+/// On the card, with the sender doing all of the sending: a submission
+/// promised the sender's next pass sends nothing itself, the close's
+/// upload left queued, and a list put on the host's queue after the
+/// promise waits there for the pass, made on another thread only once that
+/// queue was told to wait for it, the upload's bytes landing before the
+/// list reads them.
+#[test]
+fn lists_wait_for_the_senders_promised_pass() {
+    let _turn = crate::tests::host::CARD
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    ravana_sys::probe::install();
+    ravana_sys::safe::install();
+    let _tested = Raised::new(&TESTED);
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let length = 128 << 10;
+    let Some(memory) = combined_memory(0x1E_D000_0000, 1 << 20, 0x31) else {
+        return;
+    };
+    let made = buffer(memory, length);
+    assert!(make(asked(8, false, false), made, true));
+    let at = u64::try_from(memory).unwrap();
+    let copy = copy_for(host, at, 64).unwrap();
+    send(host);
+    assert!(locked(&lock(made, 2)));
+    let written = pattern(length, 11);
+    assert!(ravana_sys::safe::write(memory, &written));
+    assert!(unlocking(&lock(made, 2)));
+    let aside = Raised::new(&crate::memory::sender::ASIDE_TESTED);
+    super::ahead();
+    assert!(super::QUEUED.load(Ordering::Acquire));
+    let promised = crate::memory::sender::promise(host).unwrap();
+    let (read, told) = std::thread::scope(|scope| {
+        let passer = scope.spawn(|| {
+            let began = std::time::Instant::now();
+            while crate::memory::copy_queue::waited() < promised
+                && began.elapsed() < std::time::Duration::from_secs(20)
+            {
+                std::thread::yield_now();
+            }
+            let told = crate::memory::copy_queue::waited() >= promised;
+            crate::memory::sender::pass(host);
+            told
+        });
+        let read = read_back(
+            host,
+            &copy.shader_buffer().resource,
+            u64::try_from(length).unwrap(),
+        );
+        (read, passer.join().unwrap())
+    });
+    drop(aside);
+    assert!(told, "the host's queue was not told to wait for the pass");
+    assert!(!super::QUEUED.load(Ordering::Acquire));
+    assert!(
+        read == written,
+        "the promised pass did not send the close's upload"
+    );
+    assert!(crate::memory::copy_queue::finished() >= promised);
+    released(memory);
+}
+
 /// On the card, a send waits for the bytes of an upload cut before it that
 /// another thread is still taking, its lock let go meanwhile: the bytes
 /// that thread takes after the send began are the ones that land.

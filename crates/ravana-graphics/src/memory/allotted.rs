@@ -884,12 +884,27 @@ pub fn share(object: usize, at: u64) -> bool {
 /// is dropped; where every copy was, nothing is sent, and the upload
 /// memory they were cut from waits for no send before it is cut again.
 pub fn send(host: &Host) {
+    send_cut(|ups, own| copy_queue::send(host, ups, own));
+}
+
+/// What [`send`] does, the copies put on the copy queue in `pass`, the
+/// sender's pass of sends, whose value the pieces are noted taken by;
+/// whether any went.
+pub fn send_in(pass: &mut copy_queue::Pass, host: &Host) -> bool {
+    send_cut(|ups, own| copy_queue::send_in(pass, host, ups, own).then(|| pass.value()))
+}
+
+/// Every copy queued before now, once each has its bytes, given to `send`
+/// in the order cut with the buffers of their own, those of allotments
+/// made again or let go dropped, the pieces of arenas noted taken by the
+/// value `send` gives; whether any went.
+fn send_cut(send: impl FnOnce(&[Up], Vec<Buffer>) -> Option<u64>) -> bool {
     if RANGE[1].load(Ordering::Acquire) == 0 {
-        return;
+        return false;
     }
     let mut held = state();
     let Some(until) = held.as_ref().map(|state| state.next_number) else {
-        return;
+        return false;
     };
     while held.as_ref().is_some_and(|state| {
         state
@@ -900,7 +915,7 @@ pub fn send(host: &Host) {
         held = TAKEN.wait(held).unwrap_or_else(PoisonError::into_inner);
     }
     let Some(state) = held.as_mut() else {
-        return;
+        return false;
     };
     state.settle();
     let (sending, kept): (Vec<Queued>, Vec<Queued>) = std::mem::take(&mut state.queued)
@@ -932,12 +947,13 @@ pub fn send(host: &Host) {
         .filter(|queued| queued.piece.arena.is_none())
         .map(|queued| queued.piece.buffer.clone())
         .collect();
-    let value = copy_queue::send(host, &ups, own).unwrap_or(0);
+    let value = send(&ups, own).unwrap_or(0);
     for queued in &sending {
         state.arenas.taken(queued.piece.arena, value);
     }
     drop(held);
     count(Counted::Sent, u64::try_from(ups.len()).unwrap_or(0));
+    !ups.is_empty()
 }
 
 /// The buffers of allotments for the ledger: how many there are, their

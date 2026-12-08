@@ -11,7 +11,7 @@ use super::attempt::{Attempt, Form};
 use super::descriptor::Need;
 use super::image::Shape;
 use crate::dxil::op::properties;
-use crate::dxil::{self, Binary};
+use crate::dxil::{self, Binary, Predicate};
 use crate::emit::binding::HostWord;
 use crate::front::ir::{Op, Site, Value};
 use crate::isa::Encoding;
@@ -59,6 +59,11 @@ const CONSOLE_VIEW_BYTES: u32 = 32;
 
 /// The identity channel swizzle of an image descriptor's dword 3.
 const IDENTITY: u32 = 0xFAC;
+
+/// The bit a view's rebuilt dword 1 always has: no field of an image
+/// descriptor's dword 1 holds bit 29, and on the console a view's dword 1
+/// is never 0, its format being set, as only a null descriptor's is.
+pub(super) const PRESENT: u32 = 1 << 29;
 
 /// What a descriptor is, as its use says.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -373,10 +378,13 @@ impl<'a> Attempt<'a> {
     /// is when nothing uses it, which dwords of the load's `count` are
     /// `read` as numbers telling: a whole load of eight dwords, some of
     /// dwords 1 to 4 read but not dword 4, a 2D texture, the title reading
-    /// the sizes of 2D textures only; of four dwords with dword 2 read, a
-    /// raw buffer of its table entry's stride. None for a load each lane
-    /// copies, one a sampler is taken from, an entry of another kind than
-    /// a view, and anything else.
+    /// the sizes of 2D textures only; of four dwords with dword 3 read, the
+    /// first half of a 2D texture's, as the compiler loads it to take the
+    /// sizes alone, since dword 3 holds an image's levels and nothing a
+    /// buffer's size is made from; of four dwords with dword 2 read and not
+    /// dword 3, a raw buffer of its table entry's stride. None for a load
+    /// each lane copies, one a sampler is taken from, an entry of another
+    /// kind than a view, and anything else.
     fn unused_kind(&self, load: Site, first: u32, (count, read): (u8, &[bool])) -> Option<Sized> {
         if first != 0 || self.trace.lane_copied.contains(&load) {
             return None;
@@ -396,6 +404,10 @@ impl<'a> Attempt<'a> {
         let is_read = |dword: usize| read.get(dword).copied().unwrap_or(false);
         match u32::from(count) {
             IMAGE_DWORDS if (1..=3).any(is_read) && !is_read(4) => Some(Sized::Image {
+                shape: Shape::of(1, false)?,
+                unordered,
+            }),
+            BUFFER_DWORDS if is_read(3) => Some(Sized::Image {
                 shape: Shape::of(1, false)?,
                 unordered,
             }),
@@ -470,9 +482,12 @@ impl<'a> Attempt<'a> {
     /// An image's dwords 0 to 4 from the host view's `dimensions`, of
     /// `shape`, for writing where `unordered`: with w, h, d and L the
     /// width, height, depth or layers and levels less one, dword 1 holds
-    /// w's low two bits at its top, dword 2 the rest of w then h, dword 3
-    /// the identity swizzle, L and the type, dword 4 d. A view for writing
-    /// has one level; a kind without a height or depth has 1.
+    /// w's low two bits at its top and [`PRESENT`], dword 2 the rest of w
+    /// then h, dword 3 the identity swizzle, L and the type, dword 4 d. A
+    /// view for writing has one level; a kind without a height or depth
+    /// has a height or depth of one. Where the host's slot holds no view,
+    /// its width 0, every dword is 0, as the console's null descriptor is,
+    /// which programs tell by its dword 1.
     fn image_fields(
         &mut self,
         dimensions: dxil::Value,
@@ -489,6 +504,8 @@ impl<'a> Attempt<'a> {
         };
         let width = field(self, 0);
         let zero = self.int(0);
+        let whole = self.out.module.extract(self.current, dimensions, 0);
+        let present = self.compare(Predicate::Ne, whole, zero);
         let (height, depth, kind) = match shape.kind {
             1 => (zero, zero, 8),
             2 => (field(self, 1), zero, 9),
@@ -498,7 +515,9 @@ impl<'a> Attempt<'a> {
         };
         let levels = if unordered { zero } else { field(self, 3) };
         let thirty = self.int(30);
-        let dword1 = self.binary(Binary::Shl, width, thirty);
+        let low = self.binary(Binary::Shl, width, thirty);
+        let mark = self.int(PRESENT);
+        let dword1 = self.binary(Binary::Or, low, mark);
         let two = self.int(2);
         let high = self.binary(Binary::LShr, width, two);
         let high = self.masked(high, 0x3FFF);
@@ -509,7 +528,9 @@ impl<'a> Attempt<'a> {
         let last = self.binary(Binary::Shl, levels, sixteen);
         let fixed = self.int(IDENTITY | (kind << 28));
         let dword3 = self.binary(Binary::Or, fixed, last);
-        vec![None, Some(dword1), Some(dword2), Some(dword3), Some(depth)]
+        let words =
+            [dword1, dword2, dword3, depth].map(|word| Some(self.select(present, word, zero)));
+        [None].into_iter().chain(words).collect()
     }
 }
 

@@ -235,6 +235,9 @@ pub(crate) fn run(
                 heap.texture_view(gpu, view.slot, texture, seen, view.writable)
                     .unwrap();
             }
+            (Held::Nothing, Resource::Nothing) => {
+                heap.null_texture_view(gpu, view.slot).unwrap();
+            }
             _ => unreachable!("each view holds what it was made of"),
         }
     }
