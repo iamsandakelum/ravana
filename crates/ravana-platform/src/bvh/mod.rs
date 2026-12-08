@@ -122,8 +122,8 @@ unsafe extern "system" fn destruct(this: *mut u8) {
 /// A builder option, of no use where nothing is built.
 extern "system" fn morton_codes(_this: *mut u8, _on: u8) {}
 
-/// A prebuild: the size told for the inputs' shape, and scratch of 256
-/// bytes for a build and for an update.
+/// A prebuild: the size told for the inputs' shape, and the scratch told
+/// for a build and for an update ([`answers::scratch_told`]).
 ///
 /// # Safety
 ///
@@ -141,11 +141,12 @@ unsafe extern "system" fn prebuild(
     if out.is_null() {
         return;
     }
-    let result = answers::told(&unsafe { answers::shape(inputs) });
+    let sizes = answers::told_sizes(&unsafe { answers::shape(inputs) });
+    let (scratch, update) = answers::scratch_told(sizes);
     let told = Prebuild {
-        result,
-        scratch: answers::SCRATCH,
-        update: answers::SCRATCH,
+        result: sizes.result,
+        scratch,
+        update,
     };
     unsafe { out.write_unaligned(told) };
 }
