@@ -126,6 +126,7 @@ impl<'a> Here<'a> {
             refresh: self.pc.refresh,
             monitors: &self.pc.monitors,
             card: self.pc.card_luid,
+            routes: Some(&self.pc.routes),
             card_memory: self.pc.card_memory,
             series: self.pc.series(),
             known: self.known,
@@ -388,6 +389,7 @@ pub(crate) mod tests {
             display: Some((2560, 1600)),
             refresh: Some(240.0),
             monitors: vec![panel()],
+            routes: ravana_core::routes::Routes::default(),
         }
     }
 

@@ -489,7 +489,7 @@ fn open(config: &Config) -> (Screen, Receiver<Build>) {
     let tables = crate::tables::ensure(config) != Found::Missing;
     let screen = Screen {
         config: config.clone(),
-        pc: Pc::look(),
+        pc: Pc::look().with_routes(&config.cache_dir()),
         game: found.map(|(game, _)| game),
         build,
         shelf,

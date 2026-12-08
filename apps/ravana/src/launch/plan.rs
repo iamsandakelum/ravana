@@ -353,8 +353,10 @@ fn sharpening(screen: &Screen) -> String {
 /// The display's step: fullscreen on the chosen monitor at its mode, or a
 /// window on it, and in full screen how frames reach it from the card the
 /// game draws on: straight, handed over on the PC's own panel, or, in the
-/// warning tone, through another card; a saved monitor that is not
-/// connected said so. Without monitors read, the main display by its size.
+/// warning tone, through another card; then how they went at its last
+/// full-screen start, straight to the display or, in the warning tone,
+/// through Windows with what to do; a saved monitor that is not connected
+/// said so. Without monitors read, the main display by its size.
 fn display(screen: &Screen) -> Step {
     let context = screen.here().context();
     let placed = choices::placement(&screen.config, context.monitors);
@@ -393,6 +395,23 @@ fn display(screen: &Screen) -> Step {
             ": through another card, with no variable refresh; a port on the card drives it directly"
         };
         text.push_str(route);
+    }
+    if placed.gone.is_none()
+        && let Some(last) = choices::last_route(monitor, context)
+    {
+        if last.direct {
+            text.push_str("; last start: straight to the display");
+        } else {
+            tone = Tone::Warning;
+            text.push_str(if monitor.id.built_in {
+                "; last start: frames went through Windows: unplug other displays, or set the \
+                 laptop's GPU mode to the NVIDIA GPU in its maker's app or the NVIDIA Control \
+                 Panel (Manage Display Mode)"
+            } else {
+                "; last start: frames went through Windows: a port wired to the card drives it \
+                 directly"
+            });
+        }
     }
     Step {
         text,
@@ -690,9 +709,10 @@ mod tests {
     /// The display's step names the monitor a start goes on at the mode
     /// chosen and how frames reach it: straight from the card that drives
     /// it, and in the warning tone through another card; a saved monitor
-    /// that is not connected leaves the game on the main display, said so,
-    /// and so does a monitor the start does not know, with the main
-    /// display's size.
+    /// that is not connected leaves the game on the main display, said so;
+    /// the last full-screen start's route follows, through Windows in the
+    /// warning tone with what to do; and without monitors read, the main
+    /// display by its size.
     #[test]
     fn the_display_step_follows_the_monitor() {
         use crate::launch::model::tests::{desk, panel, studio};
@@ -742,6 +762,31 @@ mod tests {
             step(&chosen).0,
             "fullscreen on NE160QDM-NZC at 2560x1600 @ 240 Hz: the saved Gone 27 is not connected"
         );
+        chosen.config.monitor = None;
+        let route = |direct: bool| ravana_core::routes::Route {
+            monitor: ravana_core::routes::key(&panel().id),
+            card: String::from("NVIDIA GeForce RTX 5070 Laptop GPU"),
+            direct,
+            same_card: direct,
+            fills: true,
+        };
+        chosen.pc.routes = ravana_core::routes::Routes::default().with(route(true));
+        assert_eq!(
+            step(&chosen),
+            (
+                String::from(
+                    "fullscreen on NE160QDM-NZC at 2560x1600 @ 240 Hz: Advanced Optimus hands it to the card; last start: straight to the display"
+                ),
+                Tone::Plain
+            )
+        );
+        chosen.pc.routes = ravana_core::routes::Routes::default().with(route(false));
+        let (text, tone) = step(&chosen);
+        assert!(
+            text.ends_with("; last start: frames went through Windows: unplug other displays, or set the laptop's GPU mode to the NVIDIA GPU in its maker's app or the NVIDIA Control Panel (Manage Display Mode)"),
+            "{text}"
+        );
+        assert_eq!(tone, Tone::Warning);
         chosen.pc.monitors.clear();
         assert_eq!(step(&chosen).0, "fullscreen on the 2560x1600 display");
     }

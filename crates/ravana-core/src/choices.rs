@@ -19,6 +19,7 @@ use crate::graphics::{
 };
 use crate::monitor::{Mode, Monitor, Resolution, Wanted, resolve};
 use crate::panel;
+use crate::routes::{self, Route, Routes};
 use crate::settings::{Change, quoted};
 use crate::{Config, Console, Output};
 
@@ -357,6 +358,9 @@ pub struct Context<'a> {
     /// The locally unique id of the graphics card the game draws on, which
     /// the monitors it drives carry, when known.
     pub card: Option<u64>,
+    /// The routes frames took to the monitors at their last full-screen
+    /// starts, as the game's process kept them; none when not read.
+    pub routes: Option<&'a Routes>,
     /// The graphics card's own memory in bytes; zero when not known.
     pub card_memory: u64,
     /// The card's RTX series, which DLSS and its frame generation follow.
@@ -1284,12 +1288,27 @@ fn mode_words(mode: Mode) -> String {
     }
 }
 
-/// `monitor` as a list shows it: its name, with its desktop's mode and the
-/// route its frames take from the card the game draws on.
+/// The route frames took to `monitor` at its last full-screen start, as
+/// `context`'s routes keep it by the monitor's key; none when not kept.
+pub fn last_route<'a>(monitor: &Monitor, context: Context<'a>) -> Option<&'a Route> {
+    context.routes?.of(&routes::key(&monitor.id))
+}
+
+/// `monitor` as a list shows it: its name, with its desktop's mode, the
+/// route its frames take from the card the game draws on, and the route
+/// they took at its last full-screen start: straight to the display, or
+/// through Windows.
 fn monitor_listed(monitor: &Monitor, context: Context<'_>) -> Shown {
     let mode = mode_words(monitor.desktop());
     let mut note = vec![mode.clone()];
     note.extend(route(monitor, context.card).map(str::to_owned));
+    note.extend(last_route(monitor, context).map(|last| {
+        String::from(if last.direct {
+            "last start: straight to the display"
+        } else {
+            "last start: through Windows"
+        })
+    }));
     Shown {
         value: monitor_name(monitor),
         note,
@@ -2065,6 +2084,7 @@ mod tests {
         TextureDetail, Upscaling, VramLimit,
     };
     use crate::monitor::{Mode, Monitor, MonitorId, Resolution, Wanted};
+    use crate::routes::{Route, Routes, key};
     use crate::settings::Change;
     use crate::{Config, ConfigOverrides, Console, Output};
 
@@ -2109,6 +2129,7 @@ mod tests {
             refresh: Some(240.0),
             monitors: &[],
             card: None,
+            routes: None,
             card_memory: 8 << 30,
             series: RtxSeries::Fifty,
             known: true,
@@ -3528,6 +3549,37 @@ mod tests {
         }
         assert_eq!(config.monitor, None);
         assert_eq!(step(Setting::Monitor, &mut config, at, true), NONE);
+    }
+
+    /// A monitor's last full-screen start reads from the routes the game
+    /// kept, found by the monitor's key: straight to the display, or
+    /// through Windows; a monitor without one says nothing of it.
+    #[test]
+    fn last_starts_read_from_the_routes() {
+        let config = config(PathBuf::from("home"));
+        let monitors = [panel(), studio(), desk()];
+        let kept = |monitor: &Monitor, direct: bool| Route {
+            monitor: key(&monitor.id),
+            card: String::from("Card A"),
+            direct,
+            same_card: direct,
+            fills: true,
+        };
+        let routes = Routes::default()
+            .with(kept(&monitors[0], false))
+            .with(kept(&monitors[1], true));
+        let at = Context {
+            routes: Some(&routes),
+            ..with(&monitors)
+        };
+        assert_eq!(
+            read_out(&choices(Setting::Monitor, &config, at))[1..],
+            [
+                "Panel 16 | 2560x1600 @ 240 Hz · handed to the card in full screen · last start: through Windows",
+                "Studio 27 | 3440x1440 @ 100 Hz · straight from the card · last start: straight to the display",
+                "Desk 24 | 1920x1080 @ 75 Hz · through another card",
+            ]
+        );
     }
 
     /// A saved monitor that is not connected reads as auto on Windows' main

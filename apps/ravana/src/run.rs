@@ -483,8 +483,11 @@ impl Start {
 
 /// The output the game is to make, the size it makes its picture at, and
 /// what the run says of it: the setting made definite by the chosen
-/// monitor's mode, else the main display's. A Series S and a build Ravana
-/// does not know make their own.
+/// monitor's mode, else the main display's, for the run to say; auto
+/// itself handed to the game, whose process resolves it against the
+/// monitor it goes on as it opens, so a monitor unplugged after the
+/// launcher read it leaves no size made for it. A Series S and a build
+/// Ravana does not know make their own.
 pub(crate) fn output(config: &Config, known: bool) -> (Option<Output>, Output, String) {
     if config.console != Console::SeriesX {
         return (
@@ -513,7 +516,12 @@ pub(crate) fn output(config: &Config, known: bool) -> (Option<Output>, Output, S
         (Output::Auto, None) => String::from("as no display was found"),
         (setting, _) => format!("as set ({setting})"),
     };
-    (Some(output), output, format!("{width}x{height} {why}"))
+    let handed = if config.output == Output::Auto {
+        Output::Auto
+    } else {
+        output
+    };
+    (Some(handed), output, format!("{width}x{height} {why}"))
 }
 
 /// Where the game's sound will play, from Windows' default `playback`

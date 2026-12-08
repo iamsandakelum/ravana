@@ -164,6 +164,7 @@ fn context(known: bool) -> Context<'static> {
         refresh,
         monitors: MONITORS.get_or_init(ravana_d3d::probe::monitors),
         card: card.as_ref().map(|card| card.luid),
+        routes: None,
         series: card
             .as_ref()
             .map_or(RtxSeries::None, |card| RtxSeries::of_name(&card.name)),
@@ -647,6 +648,7 @@ mod tests {
                 refresh: None,
                 monitors: &[],
                 card: None,
+                routes: None,
                 card_memory: 0,
                 series: RtxSeries::None,
                 known: true,
