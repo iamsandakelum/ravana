@@ -1,10 +1,14 @@
 //! The game's memory budget. The console model sets how much GPU-optimal
 //! and standard memory the game may use; the game hands standard memory
 //! to the system at times, and sizes its streaming from what it reads as
-//! used, which is the whole process's private commit, Ravana's and the
-//! driver's included (decision 6.1.21). With `RAVANA_TITLE_USED=own` it
-//! reads its own committed memory alone, as a console counts it: what the
-//! last walk of the process's address space found committed in its
+//! used, which is the process's private commit, Ravana's and the driver's
+//! included (decision 6.1.21), less the card's memory in use, unless
+//! `RAVANA_TITLE_LESS_CARD=0`: Windows keeps a backing store of each of the
+//! process's allocations on the card in that commit, with no RAM behind it
+//! while the allocation lies there, and the console counts the game's
+//! graphics memory once, in its own. With `RAVANA_TITLE_USED=own` it reads
+//! its own committed memory alone, as a console counts it: what the last
+//! walk of the process's address space found committed in its
 //! reservations. A retail console has no tools memory.
 
 use std::ffi::c_void;
@@ -12,6 +16,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use ravana_core::console::Console;
+use ravana_core::switches::{Flag, Rule};
 
 /// Transfers are made in units of 2 MiB.
 const TRANSFER_UNIT: u64 = 2 << 20;
@@ -34,17 +39,44 @@ static TITLE_OWN: AtomicU64 = AtomicU64::new(0);
 static TITLE_USED: ravana_core::switches::Text =
     ravana_core::switches::Text::new("RAVANA_TITLE_USED");
 
+/// Whether the game reads as used the process's private commit less the
+/// card's memory in use: `RAVANA_TITLE_LESS_CARD`, on unless 0.
+static TITLE_LESS_CARD: Flag = Flag::new("RAVANA_TITLE_LESS_CARD", Rule::OnUnlessZero);
+
+/// What tells the card's memory in use in bytes, once given: the part of
+/// the process's private commit that is the backing stores of its
+/// allocations on the card.
+static CARD_CHARGE: OnceLock<fn() -> u64> = OnceLock::new();
+
+/// Takes what tells the card's memory in use, `provider`, once.
+pub fn card_charge_from(provider: fn() -> u64) {
+    let _ = CARD_CHARGE.set(provider);
+}
+
 /// Takes in the title's own committed memory, `bytes`, as a walk of the
 /// process's address space found it in the title's reservations.
 pub fn set_title_own(bytes: u64) {
     TITLE_OWN.store(bytes, Ordering::Relaxed);
 }
 
-/// What the game reads as used, given the process's `private` commit and
-/// the title's `own` committed memory, 0 before any walk, with its own
-/// memory asked for: its own once known, else the private commit.
-pub const fn used_as_read(private: u64, own: u64, asked_own: bool) -> u64 {
-    if asked_own && own > 0 { own } else { private }
+/// What the game reads as used, given the process's `private` commit, the
+/// card's memory in use, `card`, and the title's `own` committed memory, 0
+/// before any walk, with its own memory asked for: its own once known,
+/// else with the card's part left out, `less_card`, the commit less it,
+/// else the private commit.
+pub const fn used_as_read(
+    private: u64,
+    card: u64,
+    own: u64,
+    (asked_own, less_card): (bool, bool),
+) -> u64 {
+    if asked_own && own > 0 {
+        own
+    } else if less_card {
+        private.saturating_sub(card)
+    } else {
+        private
+    }
 }
 
 /// What the game reads as used now.
@@ -54,8 +86,9 @@ fn title_used() -> u64 {
         .is_some_and(|text| text.trim().eq_ignore_ascii_case("own"));
     used_as_read(
         ravana_sys::memory::process().private,
+        CARD_CHARGE.get().map_or(0, |charge| charge()),
         TITLE_OWN.load(Ordering::Relaxed),
-        asked_own,
+        (asked_own, TITLE_LESS_CARD.on()),
     )
 }
 
@@ -66,7 +99,7 @@ fn title_used() -> u64 {
 pub struct WorkingSet {
     /// What the game may use.
     pub title_limit: u64,
-    /// What the game uses: the process's private commit.
+    /// What the game uses: the process's private commit less the card's.
     pub title_used: u64,
     /// Tools memory's limit: none.
     pub tools_limit: u64,
@@ -115,7 +148,8 @@ pub fn title_limit() -> u64 {
 }
 
 /// `XMemGetWorkingSetStatistics(which, out)`: the budget and what the
-/// game reads as used, the process's private commit or with
+/// game reads as used, the process's private commit less the card's
+/// memory in use, the whole commit with `RAVANA_TITLE_LESS_CARD=0`, or with
 /// `RAVANA_TITLE_USED=own` its own; `which` names a layout, and every layout
 /// starts with these fields. Logged on the 1st call and every 1,024th
 /// after.
