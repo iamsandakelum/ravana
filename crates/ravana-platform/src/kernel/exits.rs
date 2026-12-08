@@ -21,6 +21,12 @@ static TITLE_FILTER: AtomicUsize = AtomicUsize::new(0);
 /// The current-process pseudo handle.
 const CURRENT_PROCESS: isize = -1;
 
+/// Gives the log's last lines a short while to reach its file, as the
+/// process ends.
+fn last_lines() {
+    ravana_core::logging::flush(ravana_core::logging::LAST_LINES);
+}
+
 /// Hands the game's debug text to the log and to the crash report's note.
 fn said(text: &str) {
     let text = text.trim_end();
@@ -69,6 +75,7 @@ fn crt_abort() -> ! {
 /// `exit`: logs the code and who called, then the C runtime's.
 pub extern "C" fn exit(code: i32) -> ! {
     tracing::warn!(code, callers = %ffi::callers(), "the game exits");
+    last_lines();
     if let Some(address) = runtime("exit") {
         let exit: extern "C" fn(i32) -> ! =
             unsafe { std::mem::transmute::<usize, extern "C" fn(i32) -> !>(address) };
@@ -80,12 +87,14 @@ pub extern "C" fn exit(code: i32) -> ! {
 /// `abort`: logs who called, then the C runtime's.
 pub extern "C" fn abort() -> ! {
     tracing::error!(callers = %ffi::callers(), "the game aborts");
+    last_lines();
     crt_abort()
 }
 
 /// `terminate` (C++): logs who called, then the C runtime's `abort`.
 pub extern "C" fn terminate() -> ! {
     tracing::error!(callers = %ffi::callers(), "the game terminates");
+    last_lines();
     crt_abort()
 }
 
@@ -93,6 +102,7 @@ pub extern "C" fn terminate() -> ! {
 /// runtime's `abort`.
 pub extern "C" fn invalid_parameter() -> ! {
     tracing::error!(callers = %ffi::callers(), "the game passed an invalid parameter");
+    last_lines();
     crt_abort()
 }
 
@@ -105,6 +115,7 @@ pub extern "C" fn invalid_parameter() -> ! {
 pub unsafe extern "system" fn terminate_process(process: HANDLE, code: u32) -> i32 {
     if process.0.addr() == CURRENT_PROCESS.cast_unsigned() {
         tracing::warn!(code, callers = %ffi::callers(), "the game ends its process");
+        last_lines();
     }
     i32::from(unsafe { TerminateProcess(process, code) }.is_ok())
 }

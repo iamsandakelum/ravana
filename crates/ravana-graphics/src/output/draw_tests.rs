@@ -31,7 +31,7 @@ use super::fit::{Place, within};
 use super::places::Checked;
 use super::plan::{self, Given, Overlay, Path, plan};
 use crate::host::Host;
-use crate::queue::present::Rects;
+use crate::queue::present::Placement;
 
 /// One drawing test at a time on a card.
 pub(super) static CARD: Mutex<()> = Mutex::new(());
@@ -671,10 +671,7 @@ fn draws_each_plane_from_its_part_into_its_place() {
         adapters.push(card.adapter);
     }
     let screen = (32, 18);
-    let rects = |source: Option<[i32; 4]>, destination: Option<[f32; 4]>| Rects {
-        source,
-        destination: destination.map(|shares| shares.map(f32::to_bits)),
-    };
+    let rects = |source: Option<[i32; 4]>, place: Option<[f32; 4]>| Placement { source, place };
     let checked = [
         Checked::of(rects(Some([16, 0, 48, 18]), None), (64, 18)),
         Checked::of(rects(None, Some([0.25, 0.0, 0.75, 1.0])), (16, 18)),

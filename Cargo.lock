@@ -468,6 +468,8 @@ dependencies = [
 name = "ravana-d3d"
 version = "0.3.0-beta1"
 dependencies = [
+ "ravana-core",
+ "ravana-sys",
  "thiserror",
  "windows",
  "windows-core",

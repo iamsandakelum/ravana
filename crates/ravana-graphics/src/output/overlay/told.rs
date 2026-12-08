@@ -3,8 +3,11 @@
 //! asked ahead of submissions, the pacing of ray-tracing structure work,
 //! the host's two queues, the sends ahead of a submission's lists and the
 //! passes promised to submissions, the slots kept on their old pictures,
-//! the staged views found and made, the scratch slots refused, and the
-//! clamps' buffers kept; each set written
+//! the staged views found and made, the scratch slots refused, the
+//! clamps' buffers kept, and the work beside the line: the write watch's
+//! kernel calls outside the submissions' queries with the caller that took
+//! most, the heap buffer passes, the read-back objects' landings and the
+//! relay's; each set written
 //! whole by the line that counts it, a few stores once a second, and read
 //! whole by the overlay's thread. The ray-tracing structures' counts and
 //! the workers a hold of the title added are read where they are kept,
@@ -44,6 +47,39 @@ static SCRATCH: Whole<2> = Whole::new();
 
 /// The mebibytes of the clamps' buffers kept for the next lists.
 static CLAMPS: Whole<1> = Whole::new();
+
+/// The write watch's kernel calls outside the submissions' queries, a
+/// frame: their milliseconds, and the place among [`WATCH_CALLERS`] of the
+/// caller whose calls took most, past the last for one not named there.
+static WATCH: Whole<2> = Whole::new();
+
+/// The heap buffer passes, a frame: their milliseconds whole and the slots
+/// they looked at.
+static PASSES: Whole<2> = Whole::new();
+
+/// The read-back objects' landings a frame and their milliseconds.
+static LANDINGS: Whole<2> = Whole::new();
+
+/// The relay's milliseconds a frame landing flights, the milliseconds from
+/// its taking a batch to a signal of it set, on average, and the
+/// milliseconds a frame the line waited while the flights held as many
+/// lists as it lets fly.
+static RELAY: Whole<3> = Whole::new();
+
+/// The callers of the write watch's kernel calls the panels name: as each
+/// names itself asking, and as the panels show it.
+pub(super) const WATCH_CALLERS: [(&str, &str); 10] = [
+    ("round", "DESCRIPTOR ROUNDS"),
+    ("address", "ADDRESSES"),
+    ("merge", "MERGES"),
+    ("refresh", "REFRESHES"),
+    ("uploaded", "UPLOADS"),
+    ("ahead read", "READS AHEAD"),
+    ("ahead check", "AHEAD CHECKS"),
+    ("texture due", "TEXTURES DUE"),
+    ("staged batch", "STAGED BATCHES"),
+    ("refresh batch", "REFRESH BATCHES"),
+];
 
 /// Takes the questions asked ahead of submissions, a frame: the spans that
 /// stood as `covered`, those asked `there`, and the milliseconds `waited`
@@ -121,6 +157,46 @@ pub fn scratch_minute(refused: f64, waited: f64) {
 pub fn clamps_kept(bytes: u64) {
     if super::figures_shown() {
         CLAMPS.write(&[(bytes >> 20) as f64]);
+    }
+}
+
+/// Takes the write watch's kernel calls outside the submissions' queries,
+/// a frame: their milliseconds `ms`, and `top`, the name of the caller
+/// whose calls took most as it named itself asking, empty for none.
+#[expect(clippy::cast_precision_loss, reason = "a place among ten callers")]
+pub fn watch_second(ms: f64, top: &str) {
+    if super::figures_shown() {
+        let place = WATCH_CALLERS
+            .iter()
+            .position(|&(name, _)| name == top)
+            .unwrap_or(WATCH_CALLERS.len());
+        WATCH.write(&[ms, place as f64]);
+    }
+}
+
+/// Takes the heap buffer passes a frame: their milliseconds whole `ms`
+/// and the `slots` they looked at.
+pub fn passes_second(ms: f64, slots: f64) {
+    if super::figures_shown() {
+        PASSES.write(&[ms, slots]);
+    }
+}
+
+/// Takes the read-back objects' `landings` a frame and their milliseconds
+/// `ms`.
+pub fn landings_second(landings: f64, ms: f64) {
+    if super::figures_shown() {
+        LANDINGS.write(&[landings, ms]);
+    }
+}
+
+/// Takes the relay's milliseconds a frame `landing` flights, the `lag`
+/// from its taking a batch to a signal of it set, on average, and the
+/// milliseconds a frame the line waited while the flights held as many
+/// lists as it lets fly, `crowded`.
+pub fn relay_second(landing: f64, lag: f64, crowded: f64) {
+    if super::figures_shown() {
+        RELAY.write(&[landing, lag, crowded]);
     }
 }
 
@@ -229,6 +305,48 @@ pub(super) struct Rays {
     pub unbuilt: u64,
 }
 
+/// The write watch's kernel calls outside the submissions' queries, a
+/// frame.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub(super) struct Watch {
+    /// Their milliseconds.
+    pub ms: f64,
+    /// The caller whose calls took most, as the panels name it; none for
+    /// one not named there.
+    pub top: Option<&'static str>,
+}
+
+/// The heap buffer passes, a frame.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub(super) struct Passes {
+    /// Their milliseconds whole.
+    pub ms: f64,
+    /// The slots they looked at.
+    pub slots: f64,
+}
+
+/// The read-back objects' landings, a frame.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub(super) struct Landings {
+    /// The landings.
+    pub count: f64,
+    /// Their milliseconds.
+    pub ms: f64,
+}
+
+/// The relay's landing of flights, a frame.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub(super) struct Relay {
+    /// Its milliseconds landing.
+    pub landing: f64,
+    /// The milliseconds from its taking a batch to a signal of it set, on
+    /// average.
+    pub lag: f64,
+    /// The milliseconds the line waited while the flights held as many
+    /// lists as it lets fly.
+    pub crowded: f64,
+}
+
 /// What the lines told and the counters kept give the panels, each part
 /// once told.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -249,6 +367,14 @@ pub(super) struct Told {
     pub scratch: Option<Scratch>,
     /// The clamps' buffers kept, in mebibytes.
     pub clamps: Option<f64>,
+    /// The write watch's calls outside the submissions' queries.
+    pub watch: Option<Watch>,
+    /// The heap buffer passes.
+    pub passes: Option<Passes>,
+    /// The read-back objects' landings.
+    pub landings: Option<Landings>,
+    /// The relay's landing of flights.
+    pub relay: Option<Relay>,
     /// The ray-tracing structures, while host structures are built.
     pub rays: Option<Rays>,
     /// The workers a hold of the title added, running now.
@@ -284,10 +410,34 @@ pub(super) fn gather() -> Told {
             .read()
             .map(|[refused, waited]| Scratch { refused, waited }),
         clamps: CLAMPS.read().map(|[mib]| mib),
+        watch: WATCH.read().map(|[ms, place]| Watch {
+            ms,
+            top: caller_at(place),
+        }),
+        passes: PASSES.read().map(|[ms, slots]| Passes { ms, slots }),
+        landings: LANDINGS.read().map(|[count, ms]| Landings { count, ms }),
+        relay: RELAY.read().map(|[landing, lag, crowded]| Relay {
+            landing,
+            lag,
+            crowded,
+        }),
         rays: rays(),
         workers: crate::pipeline::build_queue::hold_workers(),
         second_queue: crate::host::made().is_some_and(crate::host::Host::has_second),
     }
+}
+
+/// The panels' name of the write watch's caller at `place` among
+/// [`WATCH_CALLERS`]; none past them.
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "a place among ten callers, whole and not negative"
+)]
+fn caller_at(place: f64) -> Option<&'static str> {
+    WATCH_CALLERS
+        .get(place.max(0.0) as usize)
+        .map(|&(_, shown)| shown)
 }
 
 /// The host's ray-tracing structures' counts, while they are built on the
@@ -305,7 +455,7 @@ fn rays() -> Option<Rays> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Asked, Queues};
+    use super::{Asked, Queues, WATCH_CALLERS, caller_at};
 
     /// The share an answer asked ahead covered comes of the spans covered
     /// and asked there, none without any; the waits for the other queue
@@ -325,5 +475,20 @@ mod tests {
             waits: [1.0, 0.5, 0.25, 0.0, 0.25],
         };
         assert!((queues.all_waits() - 2.0).abs() < 1e-9);
+    }
+
+    /// The write watch's callers come back by their places as the panels
+    /// name them, none past the last.
+    #[test]
+    fn names_the_write_watch_callers() {
+        assert_eq!(caller_at(0.0), Some("DESCRIPTOR ROUNDS"));
+        assert_eq!(caller_at(3.0), Some("REFRESHES"));
+        assert_eq!(caller_at(9.0), Some("REFRESH BATCHES"));
+        assert_eq!(caller_at(10.0), None);
+        assert!(
+            WATCH_CALLERS
+                .iter()
+                .all(|&(name, shown)| !name.is_empty() && shown.len() <= 18)
+        );
     }
 }

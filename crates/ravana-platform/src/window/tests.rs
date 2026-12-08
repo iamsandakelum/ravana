@@ -1,14 +1,14 @@
 use std::sync::{Mutex, PoisonError};
 
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetPropW, GetWindowTextW, RegisterClassW,
     SC_KEYMENU, SC_MINIMIZE, SendMessageW, SetWindowTextW, WINDOW_EX_STYLE, WINDOW_STYLE,
-    WM_SYSCOMMAND, WNDCLASSW,
+    WM_SYSCOMMAND, WNDCLASSW, WS_OVERLAPPEDWINDOW,
 };
 use windows::core::{PCWSTR, w};
 
-use super::{PROPERTY, WINDOW, hook, set_caption, shrink};
+use super::{PROPERTY, WINDOW, frame_of, hook, placed, set_caption, shrink};
 
 /// The system commands the test window's own procedure received.
 static COMMANDS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
@@ -66,6 +66,48 @@ fn windows_fit() {
     assert_eq!(shrink(3840, 2160, (2540, 1500)), (2540, 1428));
     assert_eq!(shrink(3840, 2160, (1900, 1000)), (1777, 1000));
     assert_eq!(shrink(1280, 720, (2540, 1500)), (1280, 720));
+}
+
+/// A 1920 by 1080 client fits, centred and at its shape, into the work
+/// area of a monitor left of and above the main one, at negative places,
+/// inside its frame as Windows makes it at 96, 144 and 168 dots an inch,
+/// the frame larger at each larger scale; a smaller client keeps its size.
+#[test]
+fn windows_fit_another_monitor() {
+    let work = RECT {
+        left: -1920,
+        top: -200,
+        right: 0,
+        bottom: 840,
+    };
+    let style = WS_OVERLAPPEDWINDOW.0;
+    let mut smaller = (0, 0);
+    for dpi in [96, 144, 168] {
+        let frame = frame_of(style, 0, dpi);
+        assert!(
+            frame.0 > smaller.0 && frame.1 > smaller.1,
+            "{dpi}: {frame:?}"
+        );
+        smaller = frame;
+        let ((x, y, width, height), client) = placed((1920, 1080), work, frame);
+        assert_eq!((width - frame.0, height - frame.1), client, "{dpi}");
+        assert!(
+            (client.0 * 1080 - client.1 * 1920).abs() < 1920,
+            "{dpi}: {client:?}"
+        );
+        assert!(x >= work.left && x + width <= work.right, "{dpi}");
+        assert!(y >= work.top && y + height <= work.bottom, "{dpi}");
+        assert!(
+            ((x - work.left) - (work.right - x - width)).abs() <= 1,
+            "{dpi}"
+        );
+        assert!(
+            ((y - work.top) - (work.bottom - y - height)).abs() <= 1,
+            "{dpi}"
+        );
+    }
+    let (_, client) = placed((1280, 720), work, frame_of(style, 0, 96));
+    assert_eq!(client, (1280, 720));
 }
 
 /// Case 8.7.5: a hooked window's own procedure still handles its

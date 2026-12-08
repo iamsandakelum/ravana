@@ -79,6 +79,10 @@ const AHEAD: usize = 3;
 /// Whether presents may ask to go out between refreshes.
 static TEARING: Flag = Flag::new("RAVANA_TEARING", Rule::OnUnlessZero);
 
+/// Whether each plane is drawn from the part of its texture its entry
+/// names into the place it names: `RAVANA_PLANE_PLACES`, on unless 0.
+static PLANE_PLACES: Flag = Flag::new("RAVANA_PLANE_PLACES", Rule::OnUnlessZero);
+
 /// The title's window, once the runtime gives it, as an address.
 static WINDOW: AtomicUsize = AtomicUsize::new(0);
 
@@ -1192,16 +1196,21 @@ pub fn show_present(present: &Present) -> bool {
             view: *view,
         });
     let interface_size = overlay.as_ref().map(|plane| plane.shown.size);
-    places::tell(
-        (present.base_rects, shown.size),
-        interface_size.map(|size| (present.overlay_rects, size)),
+    let [base_placement, interface_placement] = present.placements;
+    places::publish(
+        (base_placement, shown.size),
+        interface_size.map(|size| (interface_placement, size)),
     );
-    let places = [
-        Checked::of(present.base_rects, shown.size),
-        interface_size.map_or_else(Checked::default, |size| {
-            Checked::of(present.overlay_rects, size)
-        }),
-    ];
+    let places = if PLANE_PLACES.on() {
+        [
+            Checked::of(base_placement, shown.size),
+            interface_size.map_or_else(Checked::default, |size| {
+                Checked::of(interface_placement, size)
+            }),
+        ]
+    } else {
+        [Checked::default(); 2]
+    };
     let picture = Picture {
         shown,
         format,

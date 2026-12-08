@@ -14,7 +14,7 @@ use windows::core::Interface;
 use crate::descriptor::heap::{DescriptorHeap, create};
 use crate::descriptor::write::{shader_resource, view_at};
 use crate::draw::heap_pass::{
-    JOB_TESTED, KEEP_TESTED, buffer_pass, forget_heap, kept_counted, slot_made,
+    JOB_TESTED, KEEP_TESTED, buffer_pass, forget_heap, kept_counted, phases_taken, slot_made,
 };
 use crate::host::Host;
 use crate::list::host::{HostList, Step};
@@ -419,6 +419,28 @@ const BENCH_CHANGED: u32 = 2048;
 /// Passes timed after the first.
 const BENCH_PASSES: u32 = 48;
 
+/// The phases a bench took over `passes` passes, `counts` by the places
+/// the passes' phases count them: the slots looked at and the milliseconds
+/// choosing them, looking, noting and joining, and of the passes whole,
+/// each a pass.
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "a bench's counts and nanoseconds are far below 2^52"
+)]
+fn phases_told(counts: [u64; 7], passes: u32) -> String {
+    let passes = f64::from(passes.max(1));
+    let ms = |nanos: u64| nanos as f64 / 1e6 / passes;
+    format!(
+        "{:.0} slots, choosing {:.2} ms, looking {:.2} ms, noting {:.2} ms, joining {:.2} ms, whole {:.2} ms",
+        counts[1] as f64 / passes,
+        ms(counts[2]),
+        ms(counts[3]),
+        ms(counts[4]),
+        ms(counts[5]),
+        ms(counts[6]),
+    )
+}
+
 /// The bench's cases over `kind`, buffers laid one after another from
 /// `base`: as before, with ranges kept, and with ranges kept and the
 /// memory table's answers moved ahead of each pass; each on a heap of its
@@ -429,7 +451,13 @@ fn bench_cases(host: &Host, kind: &str, base: u64) {
         .map(|n| buffer_at(base + u64::from(n) * BENCH_BYTES, BENCH_BYTES))
         .collect();
     let of = |n: u32| buffers[usize::try_from(n % BENCH_BUFFERS).unwrap()];
-    for (keeps, moves) in [(false, false), (true, false), (true, true)] {
+    for (keeps, moves, wide) in [
+        (false, false, false),
+        (true, false, false),
+        (true, true, false),
+        (true, false, true),
+    ] {
+        crate::draw::heap_pass::LOOKS_WIDE_TESTED.set(wide);
         let views = view_heap(BENCH_SLOTS);
         let heap = unsafe { Object::<DescriptorHeap>::state(views) };
         for slot in 0..BENCH_SLOTS {
@@ -439,9 +467,11 @@ fn bench_cases(host: &Host, kind: &str, base: u64) {
         let before = kept_counted();
         crate::frame_begun();
         let mut list = HostList::fresh(host).unwrap();
+        let _ = phases_taken();
         let at = Instant::now();
         assert!(buffer_pass(host, &mut list, heap));
         let first = at.elapsed();
+        let first_phases = phases_taken();
         drop(list);
         let mut times: Vec<Duration> = Vec::new();
         for pass in 0..BENCH_PASSES {
@@ -460,16 +490,18 @@ fn bench_cases(host: &Host, kind: &str, base: u64) {
             drop(list);
         }
         let after = kept_counted();
+        let later_phases = phases_taken();
         KEEP_TESTED.set((false, false));
         times.sort_unstable();
         let mean = times.iter().sum::<Duration>() / BENCH_PASSES;
         let passes = u64::from(BENCH_PASSES) + 1;
         println!(
             "{kind}, {}: first pass {:.2} ms, then median {:.2} ms, mean {:.2} ms, slowest {:.2} ms; kept {} and found {} a pass",
-            match (keeps, moves) {
-                (false, _) => "as before",
-                (true, false) => "ranges kept",
-                (true, true) => "ranges kept, answers moved each pass",
+            match (keeps, moves, wide) {
+                (false, ..) => "as before",
+                (true, false, false) => "ranges kept",
+                (true, true, _) => "ranges kept, answers moved each pass",
+                (true, false, true) => "ranges kept, looks spread",
             },
             first.as_secs_f64() * 1e3,
             times[times.len() / 2].as_secs_f64() * 1e3,
@@ -478,9 +510,15 @@ fn bench_cases(host: &Host, kind: &str, base: u64) {
             (after[0] - before[0]) / passes,
             (after[1] - before[1]) / passes,
         );
+        println!(
+            "  phases of the first pass: {}; of the later ones each: {}",
+            phases_told(first_phases, 1),
+            phases_told(later_phases, BENCH_PASSES),
+        );
         forget_heap(heap);
         assert_eq!(unsafe { release::<DescriptorHeap>(views) }, 0);
     }
+    crate::draw::heap_pass::LOOKS_WIDE_TESTED.set(false);
     for buffer in buffers {
         assert_eq!(unsafe { release::<Resource>(buffer) }, 0);
     }

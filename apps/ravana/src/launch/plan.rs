@@ -6,6 +6,8 @@
 //! thing, so the pane can keep the step of the setting chosen when it has
 //! room for only some.
 
+use std::fmt::Write as _;
+
 use ravana_core::choices::{self, Setting};
 use ravana_core::display::{DisplayMode, Vrr};
 use ravana_core::graphics::{
@@ -63,8 +65,8 @@ impl Topic {
             Setting::Sharpening => Some(Self::Sharpening),
             Setting::FrameGeneration => Some(Self::Frames),
             Setting::RayTracing => Some(Self::Rays),
-            Setting::FrameRate => Some(Self::Pace),
-            Setting::Display => Some(Self::Display),
+            Setting::FrameRate | Setting::RefreshRate => Some(Self::Pace),
+            Setting::Display | Setting::Monitor | Setting::Resolution => Some(Self::Display),
             Setting::CardMemory => Some(Self::CardMemory),
             Setting::DarkAreas => Some(Self::DarkAreas),
             Setting::Console => Some(Self::Memory),
@@ -205,7 +207,7 @@ pub(crate) fn start(screen: &Screen, then: bool) -> Plan {
             Step::of(Topic::Pipelines, pipelines(screen)),
             Step::of(Topic::Picture, picture(screen)),
             Step::of(Topic::Sharpening, sharpening(screen)),
-            Step::of(Topic::Display, display(screen)),
+            display(screen),
             Step::of(Topic::Pace, pace(screen)),
             Step::of(
                 Topic::Memory,
@@ -256,7 +258,8 @@ fn saves(screen: &Screen) -> Step {
 }
 
 /// The output's size a start makes: the Series S's own, the game's own for
-/// a build Ravana does not know, else the output setting for this display.
+/// a build Ravana does not know, else the output setting for the chosen
+/// monitor's mode.
 fn output_size(screen: &Screen) -> (u32, u32) {
     let config = &screen.config;
     let own = Output::P2160.size().unwrap_or((3840, 2160));
@@ -268,7 +271,7 @@ fn output_size(screen: &Screen) -> (u32, u32) {
     }
     config
         .output
-        .resolve(screen.pc.display)
+        .resolve(choices::screen_mode(config, screen.here().context()).0)
         .size()
         .unwrap_or(own)
 }
@@ -347,15 +350,73 @@ fn sharpening(screen: &Screen) -> String {
     }
 }
 
-/// The display's step: fullscreen or a window, on the main display.
-fn display(screen: &Screen) -> String {
-    let on = screen.pc.display.map_or_else(
-        || String::from("the main display"),
-        |(width, height)| format!("the {width}x{height} display"),
-    );
-    match screen.config.display {
-        DisplayMode::Windowed => format!("in a window on {on}"),
-        DisplayMode::Fullscreen | DisplayMode::Borderless => format!("fullscreen on {on}"),
+/// The display's step: fullscreen on the chosen monitor at its mode, or a
+/// window on it, and in full screen how frames reach it from the card the
+/// game draws on: straight, handed over on the PC's own panel, or, in the
+/// warning tone, through another card; then how they went at its last
+/// full-screen start, straight to the display or, in the warning tone,
+/// through Windows with what to do; a saved monitor that is not connected
+/// said so. Without monitors read, the main display by its size.
+fn display(screen: &Screen) -> Step {
+    let context = screen.here().context();
+    let placed = choices::placement(&screen.config, context.monitors);
+    let windowed = screen.config.display == DisplayMode::Windowed;
+    let Some(monitor) = placed.monitor else {
+        let on = screen.pc.display.map_or_else(
+            || String::from("the main display"),
+            |(width, height)| format!("the {width}x{height} display"),
+        );
+        let text = if windowed {
+            format!("in a window on {on}")
+        } else {
+            format!("fullscreen on {on}")
+        };
+        return Step::of(Topic::Display, text);
+    };
+    let name = choices::monitor_name(monitor);
+    if windowed {
+        return Step::of(Topic::Display, format!("in a window on {name}"));
+    }
+    let (width, height) = placed.size().unwrap_or(monitor.size);
+    let mut text = format!("fullscreen on {name} at {width}x{height}");
+    if let Some(hertz) = placed.hertz() {
+        let _ = write!(text, " @ {hertz:.0} Hz");
+    }
+    let mut tone = Tone::Plain;
+    if let Some(gone) = &placed.gone {
+        let _ = write!(text, ": the saved {gone} is not connected");
+    } else if let Some(card) = context.card {
+        let route = if monitor.adapter == card {
+            ": frames go straight to it"
+        } else if monitor.id.built_in {
+            ": Advanced Optimus hands it to the card"
+        } else {
+            tone = Tone::Warning;
+            ": through another card, with no variable refresh; a port on the card drives it directly"
+        };
+        text.push_str(route);
+    }
+    if placed.gone.is_none()
+        && let Some(last) = choices::last_route(monitor, context)
+    {
+        if last.direct {
+            text.push_str("; last start: straight to the display");
+        } else {
+            tone = Tone::Warning;
+            text.push_str(if monitor.id.built_in {
+                "; last start: frames went through Windows: unplug other displays, or set the \
+                 laptop's GPU mode to the NVIDIA GPU in its maker's app or the NVIDIA Control \
+                 Panel (Manage Display Mode)"
+            } else {
+                "; last start: frames went through Windows: a port wired to the card drives it \
+                 directly"
+            });
+        }
+    }
+    Step {
+        text,
+        tone,
+        topic: Some(Topic::Display),
     }
 }
 
@@ -364,7 +425,7 @@ fn display(screen: &Screen) -> String {
 /// where they do not divide its rate, as `vrr` asks.
 fn pace(screen: &Screen) -> String {
     let config = &screen.config;
-    let refresh = screen.pc.refresh;
+    let refresh = choices::screen_mode(config, screen.here().context()).1;
     let Some(frames) = config.frame_rate.per_second() else {
         return match config.vrr {
             Vrr::Off => String::from("unlimited frames, each waiting for a refresh"),
@@ -624,7 +685,7 @@ mod tests {
                 "the pipelines are built before play",
                 "the game's own upscaler makes 2560x1600 until D gets DLSS",
                 "no sharpening without DLSS",
-                "fullscreen on the 2560x1600 display",
+                "fullscreen on NE160QDM-NZC at 2560x1600 @ 240 Hz: Advanced Optimus hands it to the card",
                 "30 frames a second, each shown 8 times",
                 "13.5 GiB of memory, as on a Series X",
                 "this window becomes the game's panel",
@@ -643,6 +704,91 @@ mod tests {
                 .iter()
                 .all(|row| Topic::of(*row).is_none_or(|topic| topics.contains(&Some(topic))))
         );
+    }
+
+    /// The display's step names the monitor a start goes on at the mode
+    /// chosen and how frames reach it: straight from the card that drives
+    /// it, and in the warning tone through another card; a saved monitor
+    /// that is not connected leaves the game on the main display, said so;
+    /// the last full-screen start's route follows, through Windows in the
+    /// warning tone with what to do; and without monitors read, the main
+    /// display by its size.
+    #[test]
+    fn the_display_step_follows_the_monitor() {
+        use crate::launch::model::tests::{desk, panel, studio};
+        use ravana_core::monitor::{Resolution, Wanted};
+        let mut chosen = screen();
+        chosen.pc.monitors = vec![panel(), studio(), desk()];
+        let step = |screen: &Screen| {
+            let display = start(screen, false)
+                .steps
+                .into_iter()
+                .find(|step| step.topic == Some(Topic::Display))
+                .unwrap();
+            (display.text, display.tone)
+        };
+        chosen.config.monitor = Some(Wanted::Id("Studio 27 (ABC1234#A1B2C3D4)".parse().unwrap()));
+        assert_eq!(
+            step(&chosen),
+            (
+                String::from(
+                    "fullscreen on Studio 27 at 3440x1440 @ 100 Hz: frames go straight to it"
+                ),
+                Tone::Plain
+            )
+        );
+        chosen.config.resolution = Some(Resolution {
+            width: 2560,
+            height: 1440,
+        });
+        chosen.config.refresh = Some(60);
+        assert_eq!(
+            step(&chosen).0,
+            "fullscreen on Studio 27 at 2560x1440 @ 60 Hz: frames go straight to it"
+        );
+        chosen.config.resolution = None;
+        chosen.config.refresh = None;
+        chosen.config.monitor = Some(Wanted::Id(
+            "Desk 24 (DEF5678@5&20b&0&UID8)".parse().unwrap(),
+        ));
+        let (text, tone) = step(&chosen);
+        assert!(
+            text.contains(": through another card, with no variable refresh"),
+            "{text}"
+        );
+        assert_eq!(tone, Tone::Warning);
+        chosen.config.monitor = Some(Wanted::Id("Gone 27 (GHI1111#S9)".parse().unwrap()));
+        assert_eq!(
+            step(&chosen).0,
+            "fullscreen on NE160QDM-NZC at 2560x1600 @ 240 Hz: the saved Gone 27 is not connected"
+        );
+        chosen.config.monitor = None;
+        let route = |direct: bool| ravana_core::routes::Route {
+            monitor: ravana_core::routes::key(&panel().id),
+            card: String::from("NVIDIA GeForce RTX 5070 Laptop GPU"),
+            direct,
+            same_card: direct,
+            fills: true,
+        };
+        chosen.pc.routes = ravana_core::routes::Routes::default().with(route(true));
+        assert_eq!(
+            step(&chosen),
+            (
+                String::from(
+                    "fullscreen on NE160QDM-NZC at 2560x1600 @ 240 Hz: Advanced Optimus hands it to the card; last start: straight to the display"
+                ),
+                Tone::Plain
+            )
+        );
+        chosen.pc.routes = ravana_core::routes::Routes::default().with(route(false));
+        let (text, tone) = step(&chosen);
+        assert!(
+            text.ends_with("; last start: frames went through Windows: unplug other displays, or set the laptop's GPU mode to the NVIDIA GPU in its maker's app or the NVIDIA Control Panel (Manage Display Mode)"),
+            "{text}"
+        );
+        assert_eq!(tone, Tone::Warning);
+        chosen.pc.monitors.clear();
+        assert_eq!(step(&chosen).0, "fullscreen on the 2560x1600 display");
     }
 
     /// A start's steps follow the settings: DLSS rebuilding its smaller
@@ -677,7 +823,7 @@ mod tests {
             "DLSS rebuilds 1472x928 to 2560x1600 with model M"
         );
         assert_eq!(steps[3].text, "DLSS's picture is not sharpened");
-        assert_eq!(steps[4].text, "in a window on the 2560x1600 display");
+        assert_eq!(steps[4].text, "in a window on NE160QDM-NZC");
         assert_eq!(steps[5].text, "60 frames a second, each shown 4 times");
         assert_eq!(steps[8].text, "DLSS shows 3 frames for each drawn");
         assert_eq!(steps[9].text, "Ravana plans for 6 GB of the card");

@@ -404,6 +404,7 @@ fn read_rereads() {
 fn read_ahead(host: &crate::host::Host, upload: &Upload, asked: bool) -> Option<(Staged, u64)> {
     let (from, to) = copies::upload_span(upload)?;
     let (from, to) = (usize::try_from(from).ok()?, usize::try_from(to).ok()?);
+    let _caller = ravana_watch::ask::asking_for("ahead read");
     let mut written = Vec::new();
     let Some(stamp) = ravana_watch::ask::query_now(from, to, &mut written)
         .or_else(|| ravana_watch::ask::query(from, to, true, &mut written))
@@ -475,6 +476,7 @@ pub fn take_reread(upload: &Upload, (from, size): (usize, usize)) -> Option<Stag
 /// no write there since `stamp`; none where it answers nothing for that
 /// memory.
 fn untouched(stamp: u64, (from, size): (usize, usize)) -> Option<bool> {
+    let _caller = ravana_watch::ask::asking_for("ahead check");
     let mut written = Vec::new();
     ravana_watch::ask::query(from, from.saturating_add(size), true, &mut written)?;
     Some(!written.iter().any(|&(_, at)| at > stamp))

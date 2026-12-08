@@ -2095,6 +2095,7 @@ pub(crate) fn upload_spans(named: &[ListUpload]) -> Vec<(usize, usize)> {
 /// the batch ends; how many of them it covers, none where it asked nothing,
 /// as fewer than two needed the kernel.
 pub(crate) fn ask_staged_together(spans: &[(usize, usize)]) -> usize {
+    let _caller = ravana_watch::ask::asking_for("staged batch");
     ravana_watch::ask::batch(spans);
     spans
         .iter()

@@ -1,4 +1,4 @@
-//! The host's second queue beside the main one, `RAVANA_ASYNC_COMPUTE`: the
+//! The host's second queue beside the main one, `RAVANA_ASYNC_COMPUTE=1`: the
 //! game's compute queues' runs go there, beside its graphics queue's on the
 //! main queue, as they run on the console. A run to the second queue goes
 //! behind every submission to the main queue numbered before it; a run to
@@ -29,8 +29,8 @@ use super::host::{HostList, Step};
 use crate::host::{Host, HostQueue};
 
 /// Whether the game's compute queues' runs go to the host's second queue:
-/// `RAVANA_ASYNC_COMPUTE`, on unless 0.
-static ASYNC_COMPUTE: Flag = Flag::new("RAVANA_ASYNC_COMPUTE", Rule::OnUnlessZero);
+/// `RAVANA_ASYNC_COMPUTE`, only at 1.
+static ASYNC_COMPUTE: Flag = Flag::new("RAVANA_ASYNC_COMPUTE", Rule::OnlyIfOne);
 
 /// The list type of the game's compute queues.
 const COMPUTE: u32 = 2;

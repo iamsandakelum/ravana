@@ -13,7 +13,7 @@ use windows::core::{GUID, Interface};
 use super::{ask, method};
 use crate::device;
 use crate::object::{E_INVALIDARG, E_NOINTERFACE, S_OK};
-use crate::queue::present::{self, PLANE_BYTES, Rects};
+use crate::queue::present::{self, PLANE_BYTES, Placement};
 use crate::queue::{
     self, ConsoleDescription, Description, Present, TIMESTAMP_FREQUENCY, has_newer_layout,
     in_layout, presents, registry, slot,
@@ -271,15 +271,15 @@ fn plane_entry(count: u32, resources: *const usize) -> [u8; PLANE_BYTES] {
     entry
 }
 
-/// `entry` with the pointers to its source rectangles and its destination
-/// set to `source` and `destination`.
-fn with_rects(
+/// `entry` with the pointers after its prefix set: to its source
+/// rectangles `sources` and to its place on the screen `place`.
+fn placed(
     mut entry: [u8; PLANE_BYTES],
-    source: *const [i32; 4],
-    destination: *const [f32; 4],
+    sources: *const [i32; 4],
+    place: *const [f32; 4],
 ) -> [u8; PLANE_BYTES] {
-    entry[24..32].copy_from_slice(&(source.expose_provenance() as u64).to_le_bytes());
-    entry[32..40].copy_from_slice(&(destination.expose_provenance() as u64).to_le_bytes());
+    entry[24..32].copy_from_slice(&(sources.expose_provenance() as u64).to_le_bytes());
+    entry[32..40].copy_from_slice(&(place.expose_provenance() as u64).to_le_bytes());
     entry
 }
 
@@ -336,7 +336,7 @@ fn presents_give_the_output_their_planes() {
             base: Some(base),
             overlay: Some(overlay),
             parameters: 0x1234,
-            ..Present::default()
+            placements: [Placement::NONE; 2],
         }
     );
     assert_eq!(present::read(9, 1, at, 0).overlay, None);
@@ -362,6 +362,71 @@ fn presents_give_the_output_their_planes() {
     }
 }
 
+/// Where each plane is shown, read from the pointers after a retail
+/// entry's prefix: a source rectangle and a place that make sense read as
+/// given, the second plane's from its own entry; a null pointer, a rectangle with no area, starting below 0
+/// or past a texture's longest side, a place outside the screen, with no
+/// area or not a number, a pointer that cannot be read and a plane not
+/// presented read as none given.
+#[test]
+fn presents_give_where_their_planes_are_shown() {
+    let firsts = [0x1000_usize, 0x2000];
+    let scene = [0_i32, 0, 3440, 1440];
+    let whole = [0.0_f32, 0.0, 1.0, 1.0];
+    let interface = [0_i32, 0, 3840, 2160];
+    let centred = [0.125_f32, 0.0, 0.875, 1.0];
+    let mut entries = [0_u8; 2 * PLANE_BYTES];
+    let first = plane_entry(1, &raw const firsts[0]);
+    let second = plane_entry(1, &raw const firsts[1]);
+    entries[..PLANE_BYTES].copy_from_slice(&placed(first, &raw const scene, &raw const whole));
+    entries[PLANE_BYTES..].copy_from_slice(&placed(
+        second,
+        &raw const interface,
+        &raw const centred,
+    ));
+    let at = entries.as_ptr().expose_provenance();
+    let both = present::read(9, 2, at, 0);
+    let given = [
+        Placement {
+            source: Some(scene),
+            place: Some(whole),
+        },
+        Placement {
+            source: Some(interface),
+            place: Some(centred),
+        },
+    ];
+    assert_eq!(both.placements, given);
+    assert_eq!(
+        present::read(9, 1, at, 0).placements,
+        [given[0], Placement::NONE]
+    );
+    assert_eq!(present::read(9, 2, 0, 0).placements, [Placement::NONE; 2]);
+    for wrong in [
+        [0, 0, 0, 1440],
+        [-1, 0, 10, 10],
+        [0, 0, 16_385, 10],
+        [10, 0, 5, 10],
+    ] {
+        entries[..PLANE_BYTES].copy_from_slice(&placed(first, &raw const wrong, &raw const whole));
+        let read = present::read(9, 1, at, 0).placements[0];
+        assert_eq!((read.source, read.place), (None, Some(whole)), "{wrong:?}");
+    }
+    for wrong in [
+        [0.0, 0.0, 1.5, 1.0],
+        [-0.1, 0.0, 1.0, 1.0],
+        [0.5, 0.0, 0.5, 1.0],
+        [f32::NAN, 0.0, 1.0, 1.0],
+    ] {
+        entries[..PLANE_BYTES].copy_from_slice(&placed(first, &raw const scene, &raw const wrong));
+        let read = present::read(9, 1, at, 0).placements[0];
+        assert_eq!((read.source, read.place), (Some(scene), None), "{wrong:?}");
+    }
+    let unreadable = std::ptr::without_provenance::<[i32; 4]>(0x10);
+    entries[..PLANE_BYTES].copy_from_slice(&placed(first, unreadable, std::ptr::null()));
+    assert_eq!(present::read(9, 1, at, 0).placements[0], Placement::NONE);
+}
+
 /// The title presents frames, as staging's budget asks, only with two
 /// presents or more so far and the last within the last 100 ms: not
 /// before any present or after one alone, nor once 100 ms have passed
@@ -374,47 +439,4 @@ fn presenting_frames() {
     assert!(presenting_at(2, 500, 520));
     assert!(presenting_at(90, 500, 600));
     assert!(!presenting_at(90, 500, 601));
-}
-
-/// Each plane's source rectangle and destination come with the present:
-/// the first source rectangle the entry points at and its destination,
-/// four floats' bits; a null pointer, or one that cannot be read, gives
-/// none, and a plane that is not given reads none.
-#[test]
-fn presents_give_each_planes_rectangles() {
-    ravana_sys::probe::install();
-    ravana_sys::safe::install();
-    let base = texture_at(0x7700_0020_0000, 64);
-    let overlay = texture_at(0x7700_0030_0000, 32);
-    let firsts = [base, overlay];
-    let scene_part = [[8_i32, 4, 56, 40], [0, 0, 1, 1]];
-    let scene_place = [0.0_f32, 0.0, 1.0, 1.0];
-    let interface_place = [0.125_f32, 0.0, 0.875, 1.0];
-    let mut entries = [0_u8; 2 * PLANE_BYTES];
-    entries[..PLANE_BYTES].copy_from_slice(&with_rects(
-        plane_entry(1, &raw const firsts[0]),
-        &raw const scene_part[0],
-        &raw const scene_place,
-    ));
-    entries[PLANE_BYTES..].copy_from_slice(&with_rects(
-        plane_entry(1, &raw const firsts[1]),
-        std::ptr::null(),
-        &raw const interface_place,
-    ));
-    let at = entries.as_ptr().expose_provenance();
-    let given = present::read(3, 2, at, 0);
-    assert_eq!(given.base_rects.source, Some([8, 4, 56, 40]));
-    assert_eq!(
-        given.base_rects.destination,
-        Some(scene_place.map(f32::to_bits))
-    );
-    assert_eq!(given.overlay_rects.source, None);
-    assert_eq!(
-        given.overlay_rects.destination,
-        Some(interface_place.map(f32::to_bits))
-    );
-    let alone = present::read(3, 1, at, 0);
-    assert_eq!(alone.overlay_rects, Rects::default());
-    entries[24..32].copy_from_slice(&0x10_u64.to_le_bytes());
-    assert_eq!(present::read(3, 1, at, 0).base_rects.source, None);
 }

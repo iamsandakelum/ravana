@@ -7,7 +7,7 @@
 //! sender has begun before its lists go behind the copy queue's fence. On
 //! unless `RAVANA_EARLY_SENDS=0`; started at the first submission's sends.
 //!
-//! With `RAVANA_SENDS_ASIDE`, on unless 0, the sender does all of the
+//! With `RAVANA_SENDS_ASIDE=1`, the sender does all of the
 //! sending, the allotments' bytes too, in passes the copy queue's fence is
 //! signalled behind once: a submission sends nothing, is promised the
 //! value of the next pass and wakes the sender for it, and its lists wait
@@ -29,9 +29,9 @@ use crate::host::Host;
 )]
 static EARLY: Flag = Flag::new("RAVANA_EARLY_SENDS", Rule::OnUnlessZero);
 
-/// Whether the sender does all of the sending: `RAVANA_SENDS_ASIDE`, on
-/// unless 0.
-static ASIDE: Flag = Flag::new("RAVANA_SENDS_ASIDE", Rule::OnUnlessZero);
+/// Whether the sender does all of the sending: `RAVANA_SENDS_ASIDE`, only
+/// at 1.
+static ASIDE: Flag = Flag::new("RAVANA_SENDS_ASIDE", Rule::OnlyIfOne);
 
 /// The time between the sender's passes.
 const EVERY: Duration = Duration::from_millis(2);

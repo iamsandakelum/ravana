@@ -26,6 +26,7 @@ use super::panel::{
     CRIMSON, Colour, DIM, EMBER, GOLD, LABEL, Line, Panel, SAND, SAPPHIRE, Span, VALUE, label_of,
     span, value,
 };
+use super::screen::Screen;
 use super::sheets::Output;
 use crate::output::costs::Part;
 use crate::output::shapes::{Plane, Shapes};
@@ -291,6 +292,7 @@ fn limit(panel: &mut Panel, sources: &Sources<'_>) {
         pools: &figures.pools,
         ram: figures.ram,
         drawn,
+        relay: sources.relay,
     };
     let Some((limit, cut)) = judge(&inputs) else {
         panel.row("LIMIT", dash());
@@ -397,14 +399,23 @@ const fn tracing_name(setting: RayTracing) -> &'static str {
     }
 }
 
-/// Adds how the picture is made: the output, the upscaler that runs and
-/// the size it draws the scene at, frame generation and ray tracing.
-fn picture(panel: &mut Panel, output: Option<Output>, shapes: Shapes) {
+/// Adds how the picture is made and where it goes: the output and its
+/// shape, the monitor frames go to, its mode and their route, as `screen`
+/// last told it, the upscaler that runs and the size it draws the scene
+/// at, frame generation and ray tracing, then the shapes the game makes it
+/// in, `shapes`: the view's width over its height, the HUD's stage and
+/// where the scene and interface planes go.
+fn picture(panel: &mut Panel, output: Option<Output>, screen: Option<&Screen>, shapes: Shapes) {
     let effective = crate::effective::effective();
     let size = output.map_or_else(dash, |output| {
         value(&format!("{}X{}", output.width, output.height), VALUE, "")
     });
     panel.row("OUTPUT", size);
+    super::screen::rows(
+        panel,
+        screen,
+        output.map(|output| (output.width, output.height)),
+    );
     let upscaling = effective.upscaling.runs;
     panel.row("UPSCALER", value(&upscaler(upscaling), VALUE, ""));
     panel.row(
@@ -631,6 +642,8 @@ pub(super) struct Sources<'a> {
     pub second: Option<&'a Second>,
     /// The list threads' last second.
     pub lists: Option<Lists>,
+    /// The relay's milliseconds a frame landing flights, when told.
+    pub relay: Option<f64>,
     /// The shapes the picture is made in.
     pub shapes: Shapes,
 }
@@ -646,7 +659,12 @@ pub(super) fn full(sources: Sources<'_>) -> Panel {
     console(&mut panel, sources.machine);
     panel.rank(RANKS[3]);
     panel.heading("PICTURE");
-    picture(&mut panel, sources.output, sources.shapes);
+    picture(
+        &mut panel,
+        sources.output,
+        sources.figures.screen.as_ref(),
+        sources.shapes,
+    );
     panel.rank(RANKS[0]);
     panel.heading("GPU");
     card(&mut panel, sources.figures, summary, sources.second);
@@ -812,6 +830,7 @@ mod tests {
             ],
             left: 0,
             warming: None,
+            screen: None,
         }
     }
 
@@ -854,6 +873,7 @@ mod tests {
             }),
             second: None,
             lists: None,
+            relay: None,
             shapes: Shapes::default(),
         })
     }
@@ -884,6 +904,10 @@ mod tests {
                 "CONSOLE",
                 "BUILD",
                 "OUTPUT",
+                "SHAPE",
+                "MONITOR",
+                "MODE",
+                "ROUTE",
                 "UPSCALER",
                 "RESOLUTION DRAWN",
                 "FRAME GENERATION",
@@ -988,6 +1012,7 @@ mod tests {
                 output: None,
                 second: None,
                 lists: None,
+                relay: None,
                 shapes: Shapes::default(),
             });
             joined(right_of(&panel, "SHADERS"))
@@ -1041,6 +1066,7 @@ mod tests {
             output: None,
             second: Some(&second),
             lists: None,
+            relay: None,
             shapes: Shapes::default(),
         });
         assert_eq!(joined(right_of(&panel, "WAITS FOR GPU")), "6.5 MS");

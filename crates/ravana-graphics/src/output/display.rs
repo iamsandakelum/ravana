@@ -14,6 +14,21 @@ use windows::Win32::Graphics::Dxgi::{
 use windows::Win32::Graphics::Gdi::{DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW};
 use windows::core::HSTRING;
 
+/// Who the display at the end of `target` is across starts: made by
+/// ravana-core's one constructor of a monitor's identity from the plain
+/// values the display's record gives, as the launcher makes it.
+pub fn identity_of(target: &ravana_sys::display::Target) -> ravana_core::monitor::MonitorId {
+    let said = target.identity();
+    ravana_core::monitor::MonitorId::new(
+        said.name,
+        &said.product,
+        said.serial,
+        said.number,
+        said.port,
+        said.built_in,
+    )
+}
+
 /// One output of an adapter, as the PC shows it now.
 #[derive(Debug, Clone)]
 pub struct Display {

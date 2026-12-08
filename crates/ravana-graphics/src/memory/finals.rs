@@ -504,8 +504,8 @@ pub fn wanted() -> bool {
 }
 
 /// Whether a buffer made with initial data is final from its making's
-/// return, as the making wrote its bytes: `RAVANA_FINALS_INITIAL`, on
-/// unless 0; `RAVANA_FINALS_CHECK=1` tells a title write outside a lock.
+/// return, as the making wrote its bytes: `RAVANA_FINALS_INITIAL`, only
+/// at 1; `RAVANA_FINALS_CHECK=1` tells a title write outside a lock.
 #[cfg_attr(
     test,
     expect(
@@ -515,7 +515,7 @@ pub fn wanted() -> bool {
 )]
 static INITIAL: ravana_core::switches::Flag = ravana_core::switches::Flag::new(
     "RAVANA_FINALS_INITIAL",
-    ravana_core::switches::Rule::OnUnlessZero,
+    ravana_core::switches::Rule::OnlyIfOne,
 );
 
 /// Whether the tests make buffers with initial data final, whatever the
@@ -525,7 +525,7 @@ pub(crate) static INITIAL_TESTED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
 /// Whether a buffer made with initial data is final from its making's
-/// return: `RAVANA_FINALS_INITIAL` on unless 0; in tests only as a test
+/// return: `RAVANA_FINALS_INITIAL` only at 1; in tests only as a test
 /// says.
 fn initial_final() -> bool {
     #[cfg(test)]
@@ -668,7 +668,7 @@ pub fn unlocking(lock: Lock) {
 /// by the making, a buffer that is no texture and lies in write-combined
 /// memory is final from now on with a new generation, its origin its
 /// memory, until a write lock, its release or another making over it,
-/// unless `RAVANA_FINALS_INITIAL=0`. None is made for a buffer object,
+/// with `RAVANA_FINALS_INITIAL=1`. None is made for a buffer object,
 /// whose events answer for it.
 pub fn created(buffer: Buffer, initial: bool) {
     if buffer.memory == 0 || buffer.length == 0 || !buffer.owned_here() {

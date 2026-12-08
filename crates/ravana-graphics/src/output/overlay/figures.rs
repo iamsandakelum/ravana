@@ -611,6 +611,8 @@ pub(super) struct Figures {
     /// The records the warm beside the game has left to build, while it
     /// runs.
     pub warming: Option<u64>,
+    /// The display frames go to, as the route last looked at it.
+    pub screen: Option<super::screen::Screen>,
 }
 
 /// The file in the pipelines folder the warm beside the game keeps the
@@ -667,6 +669,7 @@ pub(super) fn gather(card: &mut Card, now: Instant) -> Figures {
         pools,
         left: crate::pipeline::build_queue::left_to_make(),
         warming: warming_left(),
+        screen: super::screen::told(),
     }
 }
 

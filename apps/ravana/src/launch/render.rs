@@ -850,14 +850,21 @@ fn note(shown: &Shown, room: usize, tone: Tone) -> Vec<Piece> {
 /// The row of setting `row` in the table, which reads as `shown`, `width`
 /// columns wide: a mark when `chosen`, the name, the value, and its note
 /// right after it. A chosen setting's value sits between marks that say
-/// the arrows change it; a chosen download's is bold, as Enter acts on it
-/// and the arrows do not; what a start does not honour, `honoured` false,
-/// is quiet.
-fn setting_row(row: Item, chosen: bool, honoured: bool, shown: &Shown, width: usize) -> Row {
+/// the arrows change it where it `steps`, having another value to go to;
+/// a chosen download's is bold, as Enter acts on it and the arrows do not,
+/// and so is a chosen setting's with nothing to step to; what a start does
+/// not honour, `honoured` false, is quiet.
+fn setting_row(
+    row: Item,
+    (chosen, steps): (bool, bool),
+    honoured: bool,
+    shown: &Shown,
+    width: usize,
+) -> Row {
     let get = matches!(row, Item::Get(_) | Item::Tables);
     let (name_tone, value_tone, value) = match (chosen, honoured, get) {
-        (true, true, false) => (Tone::Bold, Tone::Accent, format!("< {} >", shown.value)),
-        (true, true, true) => (Tone::Bold, Tone::Bold, format!("  {}", shown.value)),
+        (true, true, false) if steps => (Tone::Bold, Tone::Accent, format!("< {} >", shown.value)),
+        (true, true, _) => (Tone::Bold, Tone::Bold, format!("  {}", shown.value)),
         (false, true, _) => (Tone::Plain, Tone::Plain, format!("  {}", shown.value)),
         (_, false, _) => (Tone::Quiet, Tone::Quiet, format!("  {}", shown.value)),
     };
@@ -993,9 +1000,11 @@ fn settings_view(screen: &Screen, left: usize, right: usize) -> View {
             chosen = list.len();
         }
         let shown = model::shown(row, &screen.config, here);
+        let chosen = index == screen.row;
+        let steps = chosen && model::choices(row, &screen.config, here).len() > 1;
         list.push(Entry::Row(setting_row(
             row,
-            index == screen.row,
+            (chosen, steps),
             model::honoured(row, &screen.config, here),
             &shown,
             left,
@@ -1154,7 +1163,8 @@ const fn uses(extra: Extra) -> &'static str {
     }
 }
 
-/// The settings page's facts, two to a line: the card and the display, the
+/// The settings page's facts, two to a line: the card and the display the
+/// game goes on, named where there are several, at the mode chosen, the
 /// card's memory and driver, warned of when the driver is older than the
 /// oldest Ravana is known to work with, and the saves, the game and the
 /// backups, the settings file and the logs of the last start.
@@ -1164,12 +1174,19 @@ fn settings_facts(screen: &Screen) -> Vec<(Fact, Fact)> {
         Some(card) => vec![piece(Tone::Plain, card.as_str())],
         None => vec![piece(Tone::Quiet, "no graphics card found")],
     };
-    let display = match (pc.display, pc.refresh) {
-        (Some((width, height)), Some(hertz)) => panel::glued_parts(&[
-            piece(Tone::Plain, format!("{width}x{height}")),
-            piece(Tone::Plain, format!("{hertz:.0} Hz")),
-        ]),
-        (Some((width, height)), None) => vec![piece(Tone::Plain, format!("{width}x{height}"))],
+    let context = screen.here().context();
+    let mut shown = Vec::new();
+    if pc.monitors.len() > 1
+        && let Some(monitor) = choices::placement(&screen.config, context.monitors).monitor
+    {
+        shown.push(piece(Tone::Plain, choices::monitor_name(monitor)));
+    }
+    let display = match choices::screen_mode(&screen.config, context) {
+        (Some((width, height)), hertz) => {
+            shown.push(piece(Tone::Plain, format!("{width}x{height}")));
+            shown.extend(hertz.map(|hertz| piece(Tone::Plain, format!("{hertz:.0} Hz"))));
+            panel::glued_parts(&shown)
+        }
         (None, _) => vec![piece(Tone::Quiet, "none found")],
     };
     let mut memory = Vec::new();
@@ -2159,11 +2176,11 @@ mod tests {
 │   ray tracing         off · no rays                │   DLSS Balanced              1472x928 · 33% of the pixels    │
 │   frame rate          30 a second · as the console │   DLSS Performance           1280x800 · 25% of the pixels    │
 │   display             fullscreen                   │   DLSS Ultra Performance     853x533 · 11% of the pixels     │
-│   output              auto · 2560x1600             │   AMD FSR Native AA          2560x1600 · every pixel         │
-│   textures            auto · on demand             │   AMD FSR Quality            1696x1056 · 44% of the pixels   │
-│   card memory         auto · 8 GB on this card     │   AMD FSR Balanced           1504x928 · 34% of the pixels    │
-│   dark areas          0.8 · Ravana's default       │   AMD FSR Performance        1280x800 · 25% of the pixels    │
-│   and 6 more                                       │   AMD FSR Ultra Performance  848x528 · 11% of the pixels     │
+│   monitor             NE160QDM-NZC                 │   AMD FSR Native AA          2560x1600 · every pixel         │
+│   resolution          auto · 2560x1600             │   AMD FSR Quality            1696x1056 · 44% of the pixels   │
+│   refresh rate        auto · 240 Hz                │   AMD FSR Balanced           1504x928 · 34% of the pixels    │
+│   output              auto · 2560x1600             │   AMD FSR Performance        1280x800 · 25% of the pixels    │
+│   and 9 more                                       │   AMD FSR Ultra Performance  848x528 · 11% of the pixels     │
 ├────────────────────────────────────────────────────┴──────────────────────────────────────────────────────────────┤
 │ DLSS draws the scene smaller and NVIDIA's model rebuilds the detail at the output's size; the game's own upscaler │
 │ is the one the console uses.                                                                                      │
@@ -2190,10 +2207,10 @@ mod tests {
 │   ray tracing         off · no rays                │   DLSS Balanced              1472x928  │
 │   frame rate          30 a second · as the console │   DLSS Performance           1280x800  │
 │   display             fullscreen                   │   DLSS Ultra Performance     853x533   │
-│   output              auto · 2560x1600             │   AMD FSR Native AA          2560x1600 │
-│   textures            auto · on demand             │   AMD FSR Quality            1696x1056 │
-│   card memory         auto · 8 GB on this card     │   AMD FSR Balanced           1504x928  │
-│   and 7 more                                       │   and 2 more                           │
+│   monitor             NE160QDM-NZC                 │   AMD FSR Native AA          2560x1600 │
+│   resolution          auto · 2560x1600             │   AMD FSR Quality            1696x1056 │
+│   refresh rate        auto · 240 Hz                │   AMD FSR Balanced           1504x928  │
+│   and 10 more                                      │   and 2 more                           │
 ├────────────────────────────────────────────────────┴────────────────────────────────────────┤
 │ DLSS draws the scene smaller and NVIDIA's model rebuilds the detail at the output's size;   │
 │ the game's own upscaler is the one the console uses.                                        │
@@ -2214,6 +2231,70 @@ mod tests {
         let screen = designed();
         assert_eq!(render(&screen, 118, 32, &PLAIN).join("\n"), DESIGNED_WIDE);
         assert_eq!(render(&screen, 96, 26, &PLAIN).join("\n"), DESIGNED_NARROW);
+    }
+
+    /// The monitor's row with one, two and three made-up monitors: the one
+    /// monitor by its name, bold with nothing to step to; auto, Windows'
+    /// main display, then each monitor with its desktop's mode and the
+    /// route its frames take from the card the game draws on, the display
+    /// fact naming the monitor the game goes on; a saved monitor that is not
+    /// connected read as auto, its resolution kept for it, and what Enter
+    /// does saying so.
+    #[test]
+    fn draws_the_monitors() {
+        use crate::launch::model::tests::{desk, panel, studio};
+        use ravana_core::monitor::{Resolution, Wanted};
+        let mut screen = designed();
+        screen.row = row_of(choices::Setting::Monitor);
+        let one = render(&screen, 118, 32, &PLAIN).join("\n");
+        assert!(
+            one.contains("│ » monitor             NE160QDM-NZC "),
+            "{one}"
+        );
+        assert!(
+            one.contains("│ ● NE160QDM-NZC  2560x1600 @ 240 Hz "),
+            "{one}"
+        );
+        screen.pc.monitors = vec![panel(), studio()];
+        let two = render(&screen, 118, 32, &PLAIN).join("\n");
+        assert!(
+            two.contains("│ » monitor           < auto > · main display "),
+            "{two}"
+        );
+        assert!(
+            two.contains("│   Studio 27     3440x1440 @ 100 Hz · straight from the card "),
+            "{two}"
+        );
+        screen.pc.monitors = vec![panel(), studio(), desk()];
+        screen.config.monitor = Some(Wanted::Id(
+            "Desk 24 (DEF5678@5&20b&0&UID8)".parse().unwrap(),
+        ));
+        let three = render(&screen, 160, 40, &PLAIN).join("\n");
+        assert!(
+            three.contains("│ ● Desk 24       1920x1080 @ 75 Hz · through another card "),
+            "{three}"
+        );
+        assert!(
+            three.contains("display   Desk 24 · 1920x1080 · 75 Hz "),
+            "{three}"
+        );
+        assert!(
+            three.contains("· fullscreen on Desk 24 at 1920x1080 @ 75 Hz: through another card"),
+            "{three}"
+        );
+        screen.config.monitor = Some(Wanted::Id("Gone 27 (GHI1111#S9)".parse().unwrap()));
+        screen.config.resolution = Some(Resolution {
+            width: 1920,
+            height: 1080,
+        });
+        screen.row = row_of(choices::Setting::Resolution);
+        let gone = render(&screen, 160, 40, &PLAIN).join("\n");
+        assert!(
+            gone.contains("< auto > · 2560x1600 · kept for Gone 27"),
+            "{gone}"
+        );
+        assert!(gone.contains("the saved Gone 27 is not"), "{gone}");
+        aligned(&screen);
     }
 
     /// A driver older than the oldest Ravana is known to work with is
@@ -2347,35 +2428,36 @@ mod tests {
     /// With ray tracing on the RT cores, where the game's rays bring the
     /// light the dark areas' fill light stands in for, the ray tracing row
     /// reads the RT cores through DXR and the dark areas row is greyed like
-    /// the rows this build lacks and reads not with ray tracing, every
-    /// other line as the design draws it; chosen, its right pane says it
-    /// takes effect only with ray tracing off and what Enter does says the
-    /// game's rays light shaded places; chosen or not, the lines align at
-    /// every width.
+    /// the rows this build lacks and reads not with ray tracing, the rest
+    /// of the list as the design draws it at a height that shows the whole
+    /// list; chosen, its right pane says it takes effect only with ray
+    /// tracing off and what Enter does says the game's rays light shaded
+    /// places; chosen or not, the lines align at every width.
     #[test]
     fn dark_areas_step_aside_for_ray_tracing() {
         let mut screen = designed();
         screen.config.graphics.ray_tracing = RayTracing::Hardware;
-        let lines = render(&screen, 118, 32, &PLAIN);
-        let design: Vec<&str> = DESIGNED_WIDE.lines().collect();
+        let lines = render(&screen, 118, 41, &PLAIN);
+        let design = render(&designed(), 118, 41, &PLAIN);
         let at = |label: &str| design.iter().position(|line| line.contains(label)).unwrap();
         let (row, rays) = (at("dark areas"), at("ray tracing"));
+        let left = |line: &str| line.chars().take(54).collect::<String>();
         assert_eq!(
-            lines[row],
-            "│   dark areas          0.8 · not with ray tracing   │   AMD FSR Performance        1280x800 · 25% of the pixels    │"
+            left(&lines[row]),
+            "│   dark areas          0.8 · not with ray tracing   │"
         );
         assert_eq!(
-            lines[rays],
-            "│   ray tracing         on the RT cores · DXR        │   DLSS Balanced              1472x928 · 33% of the pixels    │"
+            left(&lines[rays]),
+            "│   ray tracing         on the RT cores · DXR        │"
         );
         for (index, line) in lines
             .iter()
             .enumerate()
             .filter(|&(index, _)| index != row && index != rays)
         {
-            assert_eq!(line, design[index], "{index}");
+            assert_eq!(left(line), left(&design[index]), "{index}");
         }
-        let coloured = render(&screen, 118, 32, &COLOURED);
+        let coloured = render(&screen, 118, 41, &COLOURED);
         assert!(
             coloured[row].contains("\x1b[90mdark areas"),
             "{}",
@@ -2492,7 +2574,7 @@ mod tests {
     /// lines, the one line of facts in the title's section at 23, with the
     /// band and what the row is by default at 24, then with a rule of their
     /// own two lines of facts at 25, three at 26 and all four from 27, the
-    /// band and the default again from 28, the whole list from 37, then the
+    /// band and the default again from 28, the whole list from 40, then the
     /// newest saves a line each, after which the frame ends at its last row.
     /// On a lower console the list scrolls around the row chosen, the keys
     /// stay, and the credits go only below nine lines.
@@ -2510,8 +2592,8 @@ mod tests {
             let shows = |text: &str| lines.iter().any(|line| line.starts_with(text));
             let has = |text: &str| lines.iter().any(|line| line.contains(text));
             let height = match room {
-                38 => 37,
-                43.. => 42,
+                41 => 40,
+                46.. => 45,
                 _ => room,
             };
             assert_eq!(lines.len(), height, "{room}: {lines:#?}");
@@ -2520,8 +2602,8 @@ mod tests {
                 23 => (1, false, false, 0),
                 24 => (1, true, true, 0),
                 25..=27 => (room - 23, false, false, 0),
-                28..=38 => (4, true, true, 0),
-                39..=42 => (4, true, true, room - 38),
+                28..=41 => (4, true, true, 0),
+                42..=45 => (4, true, true, room - 41),
                 _ => (4, true, true, 4),
             };
             let seen = facts.iter().filter(|fact| shows(fact)).count();
@@ -2549,7 +2631,7 @@ mod tests {
                 assert_eq!(has("Released under"), room >= 9, "{room}");
                 assert_eq!(
                     has(" more"),
-                    room == 8 || (10..37).contains(&room),
+                    room == 8 || (10..40).contains(&room),
                     "{room}: {lines:#?}"
                 );
             }
@@ -2973,8 +3055,8 @@ mod tests {
 │ game      D:\\Games\\MyDump                            backups   6 backups · last made today 13:50                  │
 │ settings  %LOCALAPPDATA%\\Ravana\\ravana.toml          logs      last start today 14:02 · 2 warnings                │
 ├────────────────────────────────────────────────────┬──────────────────────────────────────────────────────────────┤
-│   and 7 more above                                 │ get FSR                                   AMD FSR SDK v2.4.0 │
-│   display             fullscreen                   │ Enter fetches FSR                                            │
+│   and 10 more above                                │ get FSR                                   AMD FSR SDK v2.4.0 │
+│   refresh rate        auto · 240 Hz                │ Enter fetches FSR                                            │
 │   output              auto · 2560x1600             │ · about 83 MB from AMD's GitHub                              │
 │   textures            auto · on demand             │ · every file checked by AMD's signature                      │
 │   card memory         auto · 8 GB on this card     │ · kept in Ravana's data folder                               │
@@ -2984,8 +3066,8 @@ mod tests {
 ├────────────────────────────────────────────────────┤ · the pipelines are built before play                        │
 │   get BCPack          ready · tables checked       │ · DLSS rebuilds 1280x800 to 2560x1600 with model M           │
 │   get DLSS            ready · Streamline v2.14.16  │ · DLSS's picture is not sharpened                            │
-│ » get FSR             not here · about 83 MB       │ · fullscreen on the 2560x1600 display                        │
-│   get D3D12           not here · about 3 MB        │ · 30 frames a second, each shown 8 times                     │
+│ » get FSR             not here · about 83 MB       │ · fullscreen on NE160QDM-NZC at 2560x1600 @ 240 Hz: Advanced │
+│   get D3D12           not here · about 3 MB        │   Optimus hands it to the card                               │
 ├────────────────────────────────────────────────────┴──────────────────────────────────────────────────────────────┤
 │ AMD FSR Upscaling and Frame Generation for any card, machine-learned on recent Radeon cards, checked by AMD's     │
 │ signature. Both FSR settings use it.                                                                              │
@@ -3016,13 +3098,13 @@ mod tests {
 │   Particle shadows                        on · console       │ · the pipelines are built before play              │
 │   Soft shadows                            high · console     │ · DLSS rebuilds 1280x800 to 2560x1600 with model M │
 │   Height-map shadows                      0 · console        │ · DLSS's picture is not sharpened                  │
-│ Lighting                                                     │ · fullscreen on the 2560x1600 display              │
-│   Gamma                                   17                 │ · 30 frames a second, each shown 8 times           │
-│   Lighting                                medium · console   │ · 13.5 GiB of memory, as on a Series X             │
-│   Fog and light shafts                    max · console      │ · this window becomes the game's panel             │
-│   Light through thin surfaces             high · console     │ · no frames generated between the game's           │
-│   Lighting of fog                         medium · console   │ · Ravana plans for the card's 8 GB                 │
-│   and 69 more                                                │ · the game's light is drawn without rays           │
+│ Lighting                                                     │ · fullscreen on NE160QDM-NZC at 2560x1600 @ 240    │
+│   Gamma                                   17                 │   Hz: Advanced Optimus hands it to the card        │
+│   Lighting                                medium · console   │ · 30 frames a second, each shown 8 times           │
+│   Fog and light shafts                    max · console      │ · 13.5 GiB of memory, as on a Series X             │
+│   Light through thin surfaces             high · console     │ · this window becomes the game's panel             │
+│   Lighting of fog                         medium · console   │ · no frames generated between the game's           │
+│   and 69 more                                                │ · Ravana plans for the card's 8 GB                 │
 ├──────────────────────────────────────────────────────────────┴────────────────────────────────────────────────────┤
 │ Detail and reach of the shadows the sun casts.                                                                    │
 │ A change takes effect when the game next resets its picture, a short pause.                                       │

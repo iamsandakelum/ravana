@@ -1,14 +1,18 @@
 //! The title's window. The title makes an ordinary Windows window and pumps
-//! its messages itself. Ravana sees the screen in real pixels, shows the
-//! title's main window full screen and borderless on its display (or
-//! fitted to the screen at the title's shape with `RAVANA_WINDOWED=1`),
-//! switches between the two on Alt+Enter, paints it black until frames
-//! arrive and turns the input method off. Its own window procedure goes
-//! first: closing the window ends the title as the console would, the
-//! keyboard never opens the window menu (whose modal loop would freeze the
-//! title), and the system and display stay awake while the title runs.
-//! Whoever presents frames is told of the window, and whoever reads input
-//! sees its messages first.
+//! its messages itself. Ravana sees the screen in real pixels, makes the
+//! title's main window on the monitor `RAVANA_MONITOR` names (Windows' main
+//! display without one, or for one not there) and shows it full screen and
+//! borderless on its display, at the mode `RAVANA_RESOLUTION` and
+//! `RAVANA_REFRESH` ask of that monitor while the game is in front, or
+//! fitted to the screen at the title's shape, or the size asked, with
+//! `RAVANA_WINDOWED=1`; switches between the two on Alt+Enter, fills its
+//! display again as displays change, paints it black until frames arrive
+//! and turns the input method off. Its own window procedure goes first:
+//! closing the window ends the title as the console would, the keyboard
+//! never opens the window menu (whose modal loop would freeze the title),
+//! and the system and display stay awake while the title runs. Whoever
+//! presents frames is told of the window, and whoever reads input sees its
+//! messages first.
 
 use std::ffi::{c_char, c_void};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -23,18 +27,22 @@ use windows::Win32::System::Power::{
     ES_CONTINUOUS, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED, SetThreadExecutionState,
 };
 use windows::Win32::UI::HiDpi::{
-    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
+    AdjustWindowRectExForDpi, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+    SetProcessDpiAwarenessContext,
 };
 use windows::Win32::UI::Input::Ime::{HIMC, ImmAssociateContextEx};
 use windows::Win32::UI::WindowsAndMessaging::{
-    AdjustWindowRectEx, CW_USEDEFAULT, CallWindowProcW, CreateWindowExA, CreateWindowExW,
-    DefWindowProcW, GWL_STYLE, GWLP_WNDPROC, GetClientRect, GetPropW, GetWindowLongPtrW,
-    GetWindowRect, HMENU, HWND_TOP, RemovePropW, SC_CLOSE, SC_KEYMENU, SWP_FRAMECHANGED,
-    SWP_NOACTIVATE, SWP_NOOWNERZORDER, SetPropW, SetWindowLongPtrW, SetWindowPos, WINDOW_EX_STYLE,
-    WINDOW_STYLE, WM_ERASEBKGND, WM_NCDESTROY, WM_SETTEXT, WM_SYSCHAR, WM_SYSCOMMAND,
-    WM_SYSKEYDOWN, WNDPROC, WS_POPUP, WS_VISIBLE,
+    CW_USEDEFAULT, CallWindowProcW, CreateWindowExA, CreateWindowExW, DefWindowProcW, GWL_STYLE,
+    GWLP_WNDPROC, GetClientRect, GetPropW, GetWindowLongPtrW, GetWindowRect, HMENU, HWND_TOP,
+    KillTimer, RemovePropW, SC_CLOSE, SC_KEYMENU, SWP_FRAMECHANGED, SWP_NOACTIVATE,
+    SWP_NOOWNERZORDER, SetPropW, SetTimer, SetWindowLongPtrW, SetWindowPos, WINDOW_EX_STYLE,
+    WINDOW_STYLE, WM_ACTIVATEAPP, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ERASEBKGND, WM_NCDESTROY,
+    WM_SETTEXT, WM_SYSCHAR, WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_TIMER, WNDPROC, WS_POPUP, WS_VISIBLE,
 };
 use windows::core::{PCSTR, PCWSTR, w};
+
+mod mode;
+mod monitor;
 
 /// The caption Ravana last asked for, set by the window's own thread when
 /// the message asking it to arrives.
@@ -96,6 +104,24 @@ const COMMAND: usize = 0xFFF0;
 
 /// Whether the title's window fills its display.
 static FULL_SCREEN: AtomicBool = AtomicBool::new(false);
+
+/// Whether the game is in front, as the window was last activated or not.
+static IN_FRONT: AtomicBool = AtomicBool::new(true);
+
+/// Whether a mode asked of the monitor shows before the window fills it,
+/// else once the game has presented filling it: the order the laptop's
+/// switch of its panel to the card needs.
+const MODE_BEFORE_FILL: bool = true;
+
+/// The timer that shows the mode asked once the game presented filling
+/// its display, when [`MODE_BEFORE_FILL`] is false.
+const MODE_TIMER: usize = 0x5241;
+
+/// How often that timer looks, in milliseconds.
+const MODE_TIMER_MS: u32 = 50;
+
+/// The game's presents when the window filled its display, for that timer.
+static PRESENTS_AT_FILL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// The title's window as a window on the desktop: its style and place, to
 /// go back to from full screen.
@@ -177,6 +203,22 @@ fn keep_awake() {
     }
 }
 
+/// The monitor the game goes on, as Windows places it now; none when no
+/// monitor is chosen or it is not on the desktop.
+fn chosen_screen() -> Option<monitor::Screen> {
+    monitor::chosen().and_then(|chosen| monitor::screen(&chosen.monitor.device))
+}
+
+/// The client size asked for a window started on the desktop: the size
+/// asked of the monitor the game goes on, with `RAVANA_WINDOWED=1`.
+fn windowed_size() -> Option<(i32, i32)> {
+    if !starts_windowed() {
+        return None;
+    }
+    let (width, height) = monitor::chosen()?.asked.size?;
+    Some((i32::try_from(width).ok()?, i32::try_from(height).ok()?))
+}
+
 /// The primary monitor's work area.
 fn work_area() -> RECT {
     let monitor = unsafe { MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY) };
@@ -214,40 +256,68 @@ fn shrink(width: i32, height: i32, room: (i32, i32)) -> (i32, i32) {
     )
 }
 
+/// The width and height a window of `style` and `ex_style` adds around
+/// its client area at the scale `dpi`.
+fn frame_of(style: u32, ex_style: u32, dpi: u32) -> (i32, i32) {
+    let mut frame = RECT::default();
+    let _ = unsafe {
+        AdjustWindowRectExForDpi(
+            &raw mut frame,
+            WINDOW_STYLE(style),
+            false,
+            WINDOW_EX_STYLE(ex_style),
+            dpi,
+        )
+    };
+    (frame.right - frame.left, frame.bottom - frame.top)
+}
+
+/// The place and size of a window adding `frame` around a client area of
+/// `client`: the client shrunk at its shape to what `work` leaves inside
+/// the frame, centred in `work`; and that client area.
+fn placed(client: (i32, i32), work: RECT, frame: (i32, i32)) -> ((i32, i32, i32, i32), (i32, i32)) {
+    let (work_width, work_height) = (work.right - work.left, work.bottom - work.top);
+    let client = shrink(
+        client.0,
+        client.1,
+        (work_width - frame.0, work_height - frame.1),
+    );
+    let outer = (client.0 + frame.0, client.1 + frame.1);
+    (
+        (
+            work.left + (work_width - outer.0) / 2,
+            work.top + (work_height - outer.1) / 2,
+            outer.0,
+            outer.1,
+        ),
+        client,
+    )
+}
+
 /// The place and size of a window of `style` whose client area is
-/// `width` by `height`: fitted to the work area at that shape, centred.
+/// `width` by `height`, or the size asked of the monitor the game goes on
+/// for a window started on the desktop: fitted at that shape to the work
+/// area of that monitor, else of the primary one, with that monitor's
+/// frame at its scale, centred.
 fn fit(style: u32, ex_style: u32, width: i32, height: i32) -> (i32, i32, i32, i32) {
     let (width, height) = if width <= 0 || height <= 0 || width == CW_USEDEFAULT {
         DEFAULT_SIZE
     } else {
         (width, height)
     };
-    let work = work_area();
-    let mut frame = RECT::default();
-    let _ = unsafe {
-        AdjustWindowRectEx(
-            &raw mut frame,
-            WINDOW_STYLE(style),
-            false,
-            WINDOW_EX_STYLE(ex_style),
-        )
-    };
-    let frame_width = frame.right - frame.left;
-    let frame_height = frame.bottom - frame.top;
-    let (work_width, work_height) = (work.right - work.left, work.bottom - work.top);
-    let client = shrink(
-        width,
-        height,
-        (work_width - frame_width, work_height - frame_height),
-    );
-    let outer = (client.0 + frame_width, client.1 + frame_height);
+    let client = windowed_size().unwrap_or((width, height));
+    let screen = chosen_screen();
+    let work = screen.map_or_else(work_area, |screen| screen.work);
+    let dpi = screen.map_or_else(system_dpi, |screen| screen.dpi);
+    let (place, client) = placed(client, work, frame_of(style, ex_style, dpi));
     tracing::info!(target: "window", width = client.0, height = client.1, "the title's window");
-    (
-        work.left + (work_width - outer.0) / 2,
-        work.top + (work_height - outer.1) / 2,
-        outer.0,
-        outer.1,
-    )
+    place
+}
+
+/// The scale Windows gives the system, in dots an inch.
+fn system_dpi() -> u32 {
+    let dpi = unsafe { windows::Win32::UI::HiDpi::GetDpiForSystem() };
+    if dpi == 0 { monitor::PLAIN_DPI } else { dpi }
 }
 
 /// Puts Ravana's window procedure in front of `window`'s own, which is
@@ -328,17 +398,34 @@ fn put(window: HWND, style: isize, at: RECT) {
     }
 }
 
+/// The part of the desktop a window on the display Windows calls `here`
+/// fills: that display's as it lies now, found by its name, as a mode
+/// shown on it moves it; else that of the display `window` is on.
+fn filled_by(window: HWND, here: Option<&str>) -> Option<RECT> {
+    here.and_then(monitor::screen)
+        .map(|screen| screen.whole)
+        .or_else(|| display_of(window))
+}
+
 /// Makes `window` fill its display without a frame, keeping where it was
-/// on the desktop.
+/// on the desktop: on the monitor the game goes on, the mode asked of it
+/// shown first, a mode shown on another display given back.
 fn enter_full_screen(window: HWND) {
-    let Some(screen) = display_of(window) else {
-        return;
-    };
     let style = unsafe { GetWindowLongPtrW(window, GWL_STYLE) };
     let mut was = RECT::default();
     if unsafe { GetWindowRect(window, &raw mut was) }.is_err() {
         return;
     }
+    let here = monitor::device_of(window);
+    if MODE_BEFORE_FILL
+        && IN_FRONT.load(Ordering::Acquire)
+        && let Some(here) = &here
+    {
+        mode::at_fill(here);
+    }
+    let Some(screen) = filled_by(window, here.as_deref()) else {
+        return;
+    };
     *WINDOWED.lock().unwrap_or_else(PoisonError::into_inner) = Some(Windowed { style, place: was });
     put(window, long(WS_POPUP) | (style & long(WS_VISIBLE)), screen);
     FULL_SCREEN.store(true, Ordering::Release);
@@ -348,9 +435,105 @@ fn enter_full_screen(window: HWND) {
         height = screen.bottom - screen.top,
         "the title's window fills its display"
     );
+    if !MODE_BEFORE_FILL && here.as_deref().is_some_and(mode::wants) {
+        PRESENTS_AT_FILL.store(ravana_graphics::queue::presents(), Ordering::Release);
+        let _ = unsafe { SetTimer(Some(window), MODE_TIMER, MODE_TIMER_MS, None) };
+    }
 }
 
-/// Puts `window` back on the desktop where it was.
+/// Fills again, in full screen, the display `window` is on now: its modes
+/// given as they should be while the game is in front, a mode shown on a
+/// display no longer on the desktop forgotten.
+fn fill_again(window: HWND) {
+    if !full_screen() {
+        return;
+    }
+    mode::forget_gone();
+    let here = monitor::device_of(window);
+    if IN_FRONT.load(Ordering::Acquire)
+        && let Some(here) = &here
+    {
+        mode::at_fill(here);
+    }
+    put_again(window, here.as_deref());
+}
+
+/// Puts `window`, in full screen, over the display Windows calls `here`
+/// as it lies now, keeping its style; nothing where it lies there already.
+fn put_again(window: HWND, here: Option<&str>) {
+    let Some(screen) = filled_by(window, here) else {
+        return;
+    };
+    let mut now = RECT::default();
+    if unsafe { GetWindowRect(window, &raw mut now) }.is_ok() && now == screen {
+        return;
+    }
+    put(
+        window,
+        unsafe { GetWindowLongPtrW(window, GWL_STYLE) },
+        screen,
+    );
+}
+
+/// The game coming to the front of `window`, when `front`, or going to the
+/// back: in full screen, the mode asked shown again or the desktop's given
+/// back, and the window put over its display as it then lies.
+fn activated(window: HWND, front: bool) {
+    IN_FRONT.store(front, Ordering::Release);
+    if !full_screen() {
+        return;
+    }
+    let here = monitor::device_of(window);
+    let changed = if front {
+        here.as_deref().is_some_and(mode::at_wake)
+    } else {
+        mode::at_rest()
+    };
+    if changed {
+        put_again(window, here.as_deref());
+    }
+}
+
+/// The size of the monitor the game goes on, as `auto` output follows
+/// it: the size its full screen shows, the mode asked of it included, or
+/// for a start in a window its desktop's; none when Windows lists no
+/// display.
+pub fn chosen_size() -> Option<(u32, u32)> {
+    if starts_windowed() {
+        let chosen = monitor::chosen()?;
+        return Some(mode::desktop_size(
+            &chosen.monitor.device,
+            chosen.monitor.size,
+        ));
+    }
+    mode::full_screen_size()
+}
+
+/// Gives the desktops their modes back as the game ends.
+pub(crate) fn give_back_modes() {
+    mode::at_leave();
+}
+
+/// The desktop's mode of the display the title's window is on, whatever
+/// full screen shows on it: its width and height and its refresh rate,
+/// exact where the display shows that rate now; none before the window is
+/// made or where Windows does not say.
+pub fn shown_display() -> Option<((u32, u32), Option<f64>)> {
+    let window = WINDOW.load(Ordering::Acquire);
+    if window == 0 {
+        return None;
+    }
+    let device = monitor::device_of(HWND(std::ptr::with_exposed_provenance_mut(window)))?;
+    let desktop = ravana_sys::display::change::desktop_mode(&device)?;
+    let exact = ravana_sys::display::target(&device, "")
+        .and_then(|target| target.hertz())
+        .filter(|&hertz| (hertz - f64::from(desktop.hertz)).abs() < 1.0);
+    let hertz = exact.or_else(|| (desktop.hertz > 1).then(|| f64::from(desktop.hertz)));
+    Some(((desktop.width, desktop.height), hertz))
+}
+
+/// Puts `window` back on the desktop where it was, the desktop's mode given
+/// back first.
 fn leave_full_screen(window: HWND) {
     let Some(windowed) = WINDOWED
         .lock()
@@ -359,6 +542,8 @@ fn leave_full_screen(window: HWND) {
     else {
         return;
     };
+    let _ = unsafe { KillTimer(Some(window), MODE_TIMER) };
+    mode::at_leave();
     let visible = unsafe { GetWindowLongPtrW(window, GWL_STYLE) } & long(WS_VISIBLE);
     put(
         window,
@@ -551,6 +736,13 @@ unsafe fn ravana_first(
         }
         return Some(1);
     }
+    if title {
+        match unsafe { displays_changed(window, message, wparam) } {
+            Some(Handled::Answered(answer)) => return Some(answer),
+            Some(Handled::Passed) => return None,
+            None => {}
+        }
+    }
     let command = wparam.0 & COMMAND;
     match message {
         WM_SYSCOMMAND if command == usize::try_from(SC_CLOSE).unwrap_or(0) => {
@@ -569,6 +761,46 @@ unsafe fn ravana_first(
             Some(0)
         }
         WM_SYSCHAR if wparam.0 == ENTER && lparam.0 & ALT_HELD != 0 => Some(0),
+        _ => None,
+    }
+}
+
+/// What Ravana did with a message before the title sees it.
+enum Handled {
+    /// It goes on to the title.
+    Passed,
+    /// It goes no further, answered so.
+    Answered(isize),
+}
+
+/// What Ravana does with a message about the game going to the front or
+/// the back, the displays changing or the mode timer, before the title sees
+/// it; none for any other message.
+///
+/// # Safety
+///
+/// Called by Windows for the title's window.
+unsafe fn displays_changed(window: HWND, message: u32, wparam: WPARAM) -> Option<Handled> {
+    match message {
+        WM_ACTIVATEAPP => {
+            activated(window, wparam.0 != 0);
+            Some(Handled::Passed)
+        }
+        WM_DISPLAYCHANGE => {
+            fill_again(window);
+            Some(Handled::Passed)
+        }
+        WM_DPICHANGED if full_screen() => {
+            fill_again(window);
+            Some(Handled::Answered(0))
+        }
+        WM_TIMER if wparam.0 == MODE_TIMER => {
+            if ravana_graphics::queue::presents() > PRESENTS_AT_FILL.load(Ordering::Acquire) {
+                let _ = unsafe { KillTimer(Some(window), MODE_TIMER) };
+                fill_again(window);
+            }
+            Some(Handled::Answered(0))
+        }
         _ => None,
     }
 }

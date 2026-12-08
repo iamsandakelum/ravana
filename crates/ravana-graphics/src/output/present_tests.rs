@@ -29,6 +29,7 @@ use crate::host::Host;
 use crate::list::handoff::{Run, Side};
 use crate::list::host::HostList;
 use crate::queue::Present;
+use crate::queue::present::Placement;
 use crate::resource::copies::{Ask, RENDER_TARGET, copy_of};
 use crate::resource::formats::ResourceDescription;
 use crate::resource::objects::create_at;
@@ -259,7 +260,7 @@ fn shows_presents_through_copies() {
         base: Some(base),
         overlay: None,
         parameters: 0,
-        ..Present::default()
+        placements: [Placement::NONE; 2],
     };
     assert!(!present::show_present(&alone));
     assert!(unsafe { copy_of(base, Ask::Make) }.is_some());
@@ -286,7 +287,7 @@ fn shows_no_present_without_pc_copies() {
         base: None,
         overlay: None,
         parameters: 0,
-        ..Present::default()
+        placements: [Placement::NONE; 2],
     };
     assert!(!present::show_present(&given));
     assert!(!present::show_present(&Present { frame: 2, ..given }));
@@ -357,7 +358,7 @@ fn shows_the_start_screen_through_the_hook(host: &Host) {
         base: Some(screen),
         overlay: None,
         parameters: 0,
-        ..Present::default()
+        placements: [Placement::NONE; 2],
     };
     let looking = Instant::now();
     while present::logo_found() != Some(true) && looking.elapsed() < Duration::from_secs(10) {

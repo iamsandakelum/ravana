@@ -25,9 +25,12 @@ use crate::dxil::{
 const GROUP_SHARED: u32 = 3;
 
 /// Why a program other than a compute program of whole waves of 64 lanes
-/// using no shared memory is not paired.
+/// with a dword of shared memory to spare is not paired.
 const UNPAIRED: &str =
-    "lane pairs: not a compute program of whole waves of 64 lanes using no shared memory";
+    "lane pairs: not a compute program of whole waves of 64 lanes with a shared dword to spare";
+
+/// The dwords of memory the host gives a thread group to share.
+const SHARED_DWORDS: u32 = 8192;
 
 /// The lanes of a console wave lane pairs take.
 const PAIRED_WAVE: u32 = 64;
@@ -832,31 +835,38 @@ impl Program {
     /// waves of 32 whose threads each run console lanes n and n + 32: it
     /// then needs waves of 32 and declares half the console's threads in
     /// one row, and a group of several console waves takes one dword of
-    /// shared memory, where its host waves count themselves behind a
-    /// barrier of `mode`.
+    /// shared memory past the program's, where its host waves count
+    /// themselves behind a barrier of `mode`: in an array of its own where
+    /// the program's is made.
     ///
     /// # Errors
     ///
     /// Refuses a program other than a compute program of whole waves of 64
-    /// lanes using no shared memory, and what the rewrite refuses.
+    /// lanes, one of several console waves a group using all the shared
+    /// memory the host gives, and what the rewrite refuses.
     pub fn pair_lanes(&mut self, mode: u32) -> Result<(), &'static str> {
         let Shape::Compute { threads } = self.shape else {
             return Err(UNPAIRED);
         };
         let group: u32 = threads.iter().map(|&count| count.max(1)).product();
-        if self.wave_size != Some(PAIRED_WAVE)
-            || !group.is_multiple_of(PAIRED_WAVE)
-            || self.shared_dwords != 0
-            || self.shared.is_some()
-        {
+        if self.wave_size != Some(PAIRED_WAVE) || !group.is_multiple_of(PAIRED_WAVE) {
             return Err(UNPAIRED);
         }
         let counter = if group > PAIRED_WAVE {
-            self.shared_dwords = 1;
-            let shared = self.shared();
+            if self.shared_dwords >= SHARED_DWORDS {
+                return Err(UNPAIRED);
+            }
+            let (shared, dword) = if self.shared.is_some() {
+                let array = self.module.array(1, self.types.int);
+                (self.module.global("pairs", array, GROUP_SHARED, None), 0)
+            } else {
+                let dword = self.shared_dwords;
+                self.shared_dwords += 1;
+                (self.shared(), dword)
+            };
             Some(Counter {
                 shared,
-                dword: 0,
+                dword,
                 mode,
             })
         } else {

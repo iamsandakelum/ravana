@@ -1,39 +1,50 @@
 //! What a present gives the output, spec 08 3.9 and spec 04 3.11.1: the
-//! frame counted and the title's planes, read from its plane entries with
-//! the part of each plane's first resource shown and where the plane goes
-//! on the screen, and the output every present goes to once it is set.
+//! frame counted and the title's planes, read from its plane entries, with
+//! where each is shown as its entry says, the last present's kept for the
+//! game's shape readout, and the output every present goes to once it is
+//! set.
 
-use std::sync::OnceLock;
-
-use ravana_core::switches::{Flag, Rule};
+use std::sync::{Mutex, OnceLock, PoisonError};
 
 /// Bytes of a plane entry in the retail call; older callers pass only the
 /// first 24 for a single plane.
 pub const PLANE_BYTES: usize = 72;
 
-/// Where a plane entry keeps its pointer to its source rectangles, one for
-/// each resource, with its pointer to its destination right after.
-const RECTS_AT: usize = 24;
+/// Where in a retail plane entry the pointer to its source rectangles
+/// lies: one a resource, its left, top, right and bottom, four `i32`.
+const SOURCES_AT: usize = 24;
 
-/// Whether the planes' source rectangles and destinations are read, and
-/// each plane drawn from its source into its destination:
-/// `RAVANA_PLANE_PLACES`, on unless 0.
-static PLANE_PLACES: Flag = Flag::new("RAVANA_PLANE_PLACES", Rule::OnUnlessZero);
+/// Where in a retail plane entry the pointer to its place on the screen
+/// lies: its left, top, right and bottom in fractions of the screen, four
+/// floats.
+const PLACE_AT: usize = 32;
 
-/// The part of a plane's first resource the title shows and where the
-/// plane goes, as its entry gives them; none where it gives none or they
-/// cannot be read.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash)]
-pub struct Rects {
-    /// The part shown: left, top, right and bottom, in texels.
+/// The longest side a texture of the card may have.
+const LONGEST_SIDE: i32 = 16_384;
+
+/// Where a plane of a present is shown, as its entry gives it.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Placement {
+    /// Its first resource's source rectangle, in that texture's pixels:
+    /// left, top, right and bottom; none where the entry gives none, or one
+    /// with no area or past a texture's longest side.
     pub source: Option<[i32; 4]>,
-    /// Where the plane goes: left, top, right and bottom as shares of the
-    /// screen's width and height, each the bits of a 32-bit float.
-    pub destination: Option<[u32; 4]>,
+    /// Its place on the screen, in fractions of it: left, top, right and
+    /// bottom; none where the entry gives none, or one with no area or
+    /// outside the screen.
+    pub place: Option<[f32; 4]>,
+}
+
+impl Placement {
+    /// Neither a source rectangle nor a place given.
+    pub const NONE: Self = Self {
+        source: None,
+        place: None,
+    };
 }
 
 /// A present as the output is given it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Present {
     /// The frame: the presents so far, this one counted.
     pub frame: u64,
@@ -44,15 +55,16 @@ pub struct Present {
     pub overlay: Option<usize>,
     /// The title's present parameters as given; 0 for none.
     pub parameters: usize,
-    /// The base's source rectangle and destination, while
-    /// `RAVANA_PLANE_PLACES` is on.
-    pub base_rects: Rects,
-    /// The overlay's, likewise.
-    pub overlay_rects: Rects,
+    /// Where the first plane and the second are shown, as their entries
+    /// give it; none given for a plane not presented.
+    pub placements: [Placement; 2],
 }
 
 /// The output every present goes to, once set.
 static OUTPUT: OnceLock<fn(&Present) -> bool> = OnceLock::new();
+
+/// Where the last present's planes are shown, the first plane's first.
+static PLACED: Mutex<[Placement; 2]> = Mutex::new([Placement::NONE; 2]);
 
 /// Sets `show` as the output every present goes to: it is called on the
 /// title's thread once held work is released and the frame counted, and
@@ -68,13 +80,24 @@ pub fn show(present: &Present) -> bool {
     OUTPUT.get().is_some_and(|show| show(present))
 }
 
+/// Keeps where `present`'s planes are shown, as the last present's.
+pub fn keep_placements(present: &Present) {
+    *PLACED.lock().unwrap_or_else(PoisonError::into_inner) = present.placements;
+}
+
+/// Where the last present's planes are shown, the first plane's first;
+/// none given before any present.
+pub fn placements() -> [Placement; 2] {
+    *PLACED.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 /// The present of frame `frame` with `planes` plane entries at `entries`
 /// and its parameters at `parameters`: the base is the first entry's first
 /// resource; the overlay the second entry's, read from the 24-byte prefix
 /// at `entries + 72`, when it is one of Ravana's resources and differs
-/// from the base. While `RAVANA_PLANE_PLACES` is on, each plane's source
-/// rectangle and destination come with it. No entries give no planes, and
-/// nothing is read where it could fault.
+/// from the base; and where the first two planes are shown, as their
+/// entries give it. No entries give no planes, and nothing is read where
+/// it could fault.
 pub fn read(frame: u64, planes: u32, entries: usize, parameters: usize) -> Present {
     let shown = if entries == 0 { 0 } else { planes };
     let base = if shown > 0 {
@@ -88,68 +111,75 @@ pub fn read(frame: u64, planes: u32, entries: usize, parameters: usize) -> Prese
         None
     }
     .filter(|&overlay| Some(overlay) != base && crate::resource::objects::is_resource(overlay));
-    let reading = PLANE_PLACES.on();
-    let base_rects = if reading && base.is_some() {
-        rects(entries)
-    } else {
-        Rects::default()
-    };
-    let overlay_rects = match entries.checked_add(PLANE_BYTES) {
-        Some(entry) if reading && overlay.is_some() => rects(entry),
-        _ => Rects::default(),
+    let placed = |index: u32| {
+        if index >= shown {
+            return Placement::NONE;
+        }
+        usize::try_from(index)
+            .ok()
+            .and_then(|index| entries.checked_add(PLANE_BYTES * index))
+            .map_or(Placement::NONE, placement)
     };
     Present {
         frame,
         base,
         overlay,
         parameters,
-        base_rects,
-        overlay_rects,
+        placements: [placed(0), placed(1)],
     }
 }
 
-/// The source rectangle and destination of the plane entry at `entry`:
-/// the first of its source rectangles and its destination, 16 bytes each,
-/// where the pointers after its prefix are set and what they point at can
-/// be read.
-fn rects(entry: usize) -> Rects {
+/// Where the plane of the retail entry at `entry` is shown, from the
+/// pointers after its prefix: its first source rectangle and its place,
+/// each kept only where it has an area within a texture's longest side or
+/// within the screen; none given for a null pointer or anything that
+/// cannot be read.
+fn placement(entry: usize) -> Placement {
     let mut pointers = [0_u8; 16];
-    let readable = entry
-        .checked_add(RECTS_AT)
-        .is_some_and(|at| ravana_sys::safe::read(at, &mut pointers));
-    if !readable {
-        return Rects::default();
-    }
-    let pointer = |at: usize| {
-        pointers
-            .get(at..at + 8)
-            .and_then(|bytes| <[u8; 8]>::try_from(bytes).ok())
-            .and_then(|bytes| usize::try_from(u64::from_le_bytes(bytes)).ok())
-            .filter(|&address| address != 0)
+    let Some(at) = entry.checked_add(SOURCES_AT) else {
+        return Placement::NONE;
     };
-    Rects {
-        source: pointer(0)
-            .and_then(words)
-            .map(|found| found.map(u32::cast_signed)),
-        destination: pointer(8).and_then(words),
+    if !ravana_sys::safe::read(at, &mut pointers) {
+        return Placement::NONE;
+    }
+    let pointer =
+        |from: usize| u64::from_le_bytes(pointers[from..from + 8].try_into().unwrap_or_default());
+    let words = |at: u64| {
+        let mut bytes = [0_u8; 16];
+        let at = usize::try_from(at).ok().filter(|&at| at != 0)?;
+        ravana_sys::safe::read(at, &mut bytes).then(|| {
+            std::array::from_fn(|index: usize| {
+                u32::from_le_bytes([
+                    bytes[4 * index],
+                    bytes[4 * index + 1],
+                    bytes[4 * index + 2],
+                    bytes[4 * index + 3],
+                ])
+            })
+        })
+    };
+    let place_from = PLACE_AT - SOURCES_AT;
+    Placement {
+        source: words(pointer(0)).and_then(source_rectangle),
+        place: words(pointer(place_from)).and_then(screen_place),
     }
 }
 
-/// The four 32-bit words at `at`, little-endian; none where they cannot be
-/// read.
-fn words(at: usize) -> Option<[u32; 4]> {
-    let mut bytes = [0_u8; 16];
-    ravana_sys::safe::read(at, &mut bytes).then(|| {
-        std::array::from_fn(|index| {
-            let start = index * 4;
-            u32::from_le_bytes([
-                bytes[start],
-                bytes[start + 1],
-                bytes[start + 2],
-                bytes[start + 3],
-            ])
-        })
-    })
+/// The source rectangle the words `words` hold, left, top, right and
+/// bottom as `i32`: none without an area or past a texture's longest side.
+fn source_rectangle(words: [u32; 4]) -> Option<[i32; 4]> {
+    let [left, top, right, bottom] = words.map(u32::cast_signed);
+    let side = |from: i32, to: i32| 0 <= from && from < to && to <= LONGEST_SIDE;
+    (side(left, right) && side(top, bottom)).then_some([left, top, right, bottom])
+}
+
+/// The place on the screen the words `words` hold, left, top, right and
+/// bottom as floats in fractions of the screen: none without an area or
+/// outside the screen.
+fn screen_place(words: [u32; 4]) -> Option<[f32; 4]> {
+    let [left, top, right, bottom] = words.map(f32::from_bits);
+    let side = |from: f32, to: f32| (0.0..=1.0).contains(&from) && from < to && to <= 1.0;
+    (side(left, right) && side(top, bottom)).then_some([left, top, right, bottom])
 }
 
 /// The first resource of the plane entry at `entry`, from its prefix: the

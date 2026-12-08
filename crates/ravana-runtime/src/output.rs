@@ -16,7 +16,8 @@
 //! by 2160 stage, which the card draws centred at 16:9, while the view
 //! still widens to the output's shape.
 //! For a size the game's table of display modes does not list, the
-//! console's display then lists that size as its mode.
+//! console's display then lists that size as its mode. `auto` follows
+//! the monitor the game goes on, at the size its full screen shows.
 
 use std::ffi::c_void;
 
@@ -56,6 +57,7 @@ pub(crate) fn apply(image: LoadedImage, console: Console) {
     let Some(output) = OUTPUT.get().and_then(|value| value.parse::<Output>().ok()) else {
         return;
     };
+    let output = output.resolve(ravana_platform::window::chosen_size());
     let Some(size) = output.size() else {
         return;
     };

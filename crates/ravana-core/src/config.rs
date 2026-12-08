@@ -1,7 +1,7 @@
 //! Configuration: the game directory, Ravana's home with its cache, data and
 //! logs, the console a run imitates, the output the game makes, how its
-//! window is shown and how often it makes a frame, and whether pipelines are
-//! built before it starts.
+//! window is shown, the monitor it goes on with the mode asked of it, how
+//! often it makes a frame, and whether pipelines are built before it starts.
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -13,6 +13,7 @@ use crate::console::Console;
 use crate::display::{DisplayMode, FrameRate, Vrr};
 use crate::graphics::Graphics;
 use crate::guard;
+use crate::monitor::{Resolution, Wanted};
 use crate::output::Output;
 use crate::{CoreError, CoreResult};
 
@@ -76,6 +77,13 @@ pub struct Config {
     pub graphics: Graphics,
     /// How the game's window is shown.
     pub display: DisplayMode,
+    /// The monitor the game goes on; none for Windows' main display.
+    pub monitor: Option<Wanted>,
+    /// The resolution asked of that monitor; none for its desktop's.
+    pub resolution: Option<Resolution>,
+    /// The refresh rate asked of that monitor, in whole hertz; none for its
+    /// desktop's.
+    pub refresh: Option<u32>,
     /// How often the game makes a frame.
     pub frame_rate: FrameRate,
     /// Whether frames go to the display at a variable refresh.
@@ -120,6 +128,12 @@ struct FileGame {
     output: Option<Output>,
     /// How the game's window is shown.
     display: Option<DisplayMode>,
+    /// The monitor the game goes on.
+    monitor: Option<Wanted>,
+    /// The resolution asked of that monitor.
+    resolution: Option<AskedSize>,
+    /// The refresh rate asked of that monitor, in whole hertz.
+    refresh: Option<AskedRate>,
     /// How often the game makes a frame.
     frame_rate: Option<FrameRate>,
     /// Whether frames go to the display at a variable refresh.
@@ -216,8 +230,9 @@ impl Config {
     /// # Errors
     ///
     /// Returns [`CoreError::NoHome`] when no home directory can be determined
-    /// and [`CoreError::Environment`] for an unknown `RAVANA_CONSOLE` or
-    /// `RAVANA_OUTPUT`.
+    /// and [`CoreError::Environment`] for an unknown `RAVANA_CONSOLE`,
+    /// `RAVANA_OUTPUT`, `RAVANA_MONITOR`, `RAVANA_RESOLUTION` or
+    /// `RAVANA_REFRESH`.
     fn resolve(
         overrides: &ConfigOverrides,
         file: Option<(PathBuf, FileConfig)>,
@@ -266,6 +281,11 @@ impl Config {
             }
             None => game.output.unwrap_or_default(),
         };
+        let monitor = asked(&environment, "RAVANA_MONITOR", str::parse)?.or(game.monitor);
+        let resolution = asked(&environment, "RAVANA_RESOLUTION", asked_size)?
+            .unwrap_or_else(|| game.resolution.and_then(|size| size.0));
+        let refresh = asked(&environment, "RAVANA_REFRESH", asked_hertz)?
+            .unwrap_or_else(|| game.refresh.and_then(|rate| rate.0));
         let (game_dir, game_from) = overrides
             .game_dir
             .clone()
@@ -295,6 +315,9 @@ impl Config {
             output,
             graphics,
             display: game.display.unwrap_or_default(),
+            monitor,
+            resolution,
+            refresh,
             frame_rate: game.frame_rate.unwrap_or_default(),
             vrr: game.vrr.unwrap_or_default(),
             warm: play.warm.unwrap_or(true),
@@ -398,6 +421,99 @@ fn read_file(path: &Path) -> CoreResult<(PathBuf, FileConfig)> {
     Ok((path.to_path_buf(), parsed))
 }
 
+/// The value `environment` gives `variable`, read by `parse`; none when it
+/// is unset or empty.
+///
+/// # Errors
+///
+/// Returns [`CoreError::Environment`] when `parse` refuses it.
+fn asked<T>(
+    environment: &impl Fn(&str) -> Option<OsString>,
+    variable: &'static str,
+    parse: impl Fn(&str) -> Result<T, String>,
+) -> CoreResult<Option<T>> {
+    environment(variable)
+        .filter(|value| !value.is_empty())
+        .map(|value| parse(&value.to_string_lossy()))
+        .transpose()
+        .map_err(|reason| CoreError::Environment { variable, reason })
+}
+
+/// A resolution `[game] resolution` gives: none for `auto`, the
+/// desktop's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(try_from = "String")]
+struct AskedSize(Option<Resolution>);
+
+impl TryFrom<String> for AskedSize {
+    type Error = String;
+
+    /// Reads `text` as [`asked_size`] does.
+    fn try_from(text: String) -> Result<Self, Self::Error> {
+        asked_size(&text).map(Self)
+    }
+}
+
+/// The resolution `text` asks for: none for `auto`, else `WxH`.
+///
+/// # Errors
+///
+/// Returns why when it asks for neither.
+fn asked_size(text: &str) -> Result<Option<Resolution>, String> {
+    if text.trim().eq_ignore_ascii_case("auto") {
+        Ok(None)
+    } else {
+        text.parse().map(Some)
+    }
+}
+
+/// A refresh rate as `[game] refresh` writes it: whole hertz, or text.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(untagged)]
+enum RefreshText {
+    /// Whole hertz.
+    Whole(u32),
+    /// Text: `auto`, or whole hertz.
+    Text(String),
+}
+
+/// A refresh rate `[game] refresh` gives: none for `auto` or 0, the
+/// desktop's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(try_from = "RefreshText")]
+struct AskedRate(Option<u32>);
+
+impl TryFrom<RefreshText> for AskedRate {
+    type Error = String;
+
+    /// Reads a number as whole hertz, 0 as none, and text as
+    /// [`asked_hertz`] does.
+    fn try_from(rate: RefreshText) -> Result<Self, Self::Error> {
+        match rate {
+            RefreshText::Whole(hertz) => Ok(Self((hertz > 0).then_some(hertz))),
+            RefreshText::Text(text) => asked_hertz(&text).map(Self),
+        }
+    }
+}
+
+/// The refresh rate `text` asks for: none for `auto`, else whole hertz,
+/// more than none.
+///
+/// # Errors
+///
+/// Returns why when it asks for neither.
+fn asked_hertz(text: &str) -> Result<Option<u32>, String> {
+    if text.trim().eq_ignore_ascii_case("auto") {
+        return Ok(None);
+    }
+    text.trim()
+        .parse::<u32>()
+        .ok()
+        .filter(|hertz| *hertz > 0)
+        .map(Some)
+        .ok_or_else(|| format!("{text:?} is not a refresh rate in whole hertz, such as 120"))
+}
+
 /// Treats an empty environment value as unset and turns the rest into a path.
 fn non_empty(value: Option<OsString>) -> Option<PathBuf> {
     value.filter(|value| !value.is_empty()).map(PathBuf::from)
@@ -416,7 +532,9 @@ mod tests {
     use crate::console::Console;
     use crate::display::{DisplayMode, FrameRate, Vrr};
     use crate::graphics::Graphics;
+    use crate::monitor::{Mode, Monitor, MonitorId, Resolution, Wanted, resolve};
     use crate::output::Output;
+    use crate::settings::quoted;
 
     /// An environment with only `LOCALAPPDATA` set.
     fn local_app_data(key: &str) -> Option<OsString> {
@@ -478,6 +596,9 @@ mod tests {
                 console: Some(Console::SeriesS),
                 output: Some(Output::P1080),
                 display: Some(DisplayMode::Windowed),
+                monitor: None,
+                resolution: None,
+                refresh: None,
                 frame_rate: Some(FrameRate::Sixty),
                 vrr: None,
                 settings: BTreeMap::new(),
@@ -644,6 +765,177 @@ mod tests {
         assert_eq!(read.get("water").map(String::as_str), Some("extreme"));
         std::fs::write(&file, "").unwrap();
         assert!(game_settings(&file).unwrap().is_empty());
+    }
+
+    /// The monitor, its resolution and its refresh rate are Ravana's own
+    /// keys of `[game]`, never among the game's settings, and the
+    /// environment's beat the file's; a value either cannot read is an
+    /// error, and a refresh of none reads as the desktop's.
+    #[test]
+    fn the_monitor_keys_are_ravanas() {
+        let text = "[game]\nmonitor = \"Studio 27 (ABC1234#A1B2)\"\nresolution = \"1920x1080\"\n\
+                    refresh = 60\nwater = \"high\"\n";
+        let parsed = toml::from_str::<FileConfig>(text).unwrap();
+        assert_eq!(
+            super::game_settings_of(&parsed).keys().collect::<Vec<_>>(),
+            ["water"]
+        );
+        let file = || Some((PathBuf::from("ravana.toml"), toml::from_str(text).unwrap()));
+        let config = Config::resolve(&ConfigOverrides::default(), file(), local_app_data).unwrap();
+        assert_eq!(
+            config.monitor,
+            Some(Wanted::Id(MonitorId::new(
+                "Studio 27",
+                "ABC1234",
+                "A1B2",
+                None,
+                "",
+                false
+            )))
+        );
+        let size = |width, height| Some(Resolution { width, height });
+        assert_eq!(config.resolution, size(1920, 1080));
+        assert_eq!(config.refresh, Some(60));
+        let environment = |key: &str| match key {
+            "RAVANA_MONITOR" => Some(OsString::from("DISPLAY2")),
+            "RAVANA_RESOLUTION" => Some(OsString::from("2560x1440")),
+            "RAVANA_REFRESH" => Some(OsString::from("144")),
+            other => local_app_data(other),
+        };
+        let config = Config::resolve(&ConfigOverrides::default(), file(), environment).unwrap();
+        assert_eq!(
+            config.monitor,
+            Some(Wanted::Device(String::from(r"\\.\DISPLAY2")))
+        );
+        assert_eq!(config.resolution, size(2560, 1440));
+        assert_eq!(config.refresh, Some(144));
+        for (variable, value) in [
+            ("RAVANA_RESOLUTION", "abc"),
+            ("RAVANA_REFRESH", "0"),
+            ("RAVANA_REFRESH", "fast"),
+            ("RAVANA_MONITOR", "Studio 27"),
+        ] {
+            let wrong = |key: &str| {
+                if key == variable {
+                    Some(OsString::from(value))
+                } else {
+                    local_app_data(key)
+                }
+            };
+            assert!(
+                Config::resolve(&ConfigOverrides::default(), None, wrong).is_err(),
+                "{variable}={value}"
+            );
+        }
+        let autos = "[game]\nmonitor = \"auto\"\nresolution = \"auto\"\nrefresh = \"auto\"\n";
+        let config = Config::resolve(
+            &ConfigOverrides::default(),
+            Some((PathBuf::from("ravana.toml"), toml::from_str(autos).unwrap())),
+            local_app_data,
+        )
+        .unwrap();
+        assert_eq!(
+            (config.monitor, config.resolution, config.refresh),
+            (Some(Wanted::Main), None, None)
+        );
+        let texts = "[game]\nrefresh = \"75\"\n";
+        let config = Config::resolve(
+            &ConfigOverrides::default(),
+            Some((PathBuf::from("ravana.toml"), toml::from_str(texts).unwrap())),
+            local_app_data,
+        )
+        .unwrap();
+        assert_eq!(config.refresh, Some(75));
+        let auto = |key: &str| match key {
+            "RAVANA_RESOLUTION" | "RAVANA_REFRESH" => Some(OsString::from("auto")),
+            other => local_app_data(other),
+        };
+        let config = Config::resolve(&ConfigOverrides::default(), file(), auto).unwrap();
+        assert_eq!((config.resolution, config.refresh), (None, None));
+        assert!(toml::from_str::<FileConfig>("[game]\nresolution = \"wide\"\n").is_err());
+        assert!(toml::from_str::<FileConfig>("[game]\nrefresh = \"fast\"\n").is_err());
+        assert!(toml::from_str::<FileConfig>("[game]\nmonitor = \"(\"\n").is_err());
+        let none = "[game]\nrefresh = 0\n";
+        let config = Config::resolve(
+            &ConfigOverrides::default(),
+            Some((PathBuf::from("ravana.toml"), toml::from_str(none).unwrap())),
+            local_app_data,
+        )
+        .unwrap();
+        assert_eq!(config.refresh, None);
+    }
+
+    /// A made-up monitor with the identity `id`, called `device` now.
+    fn monitor(id: MonitorId, device: &str) -> Monitor {
+        Monitor {
+            id,
+            device: String::from(device),
+            adapter: 7,
+            place: (0, 0),
+            size: (1920, 1080),
+            primary: device.ends_with('1'),
+            refresh: (60, 1),
+            modes: vec![Mode {
+                width: 1920,
+                height: 1080,
+                hertz: 60,
+            }],
+            native: None,
+            vrr: None,
+        }
+    }
+
+    /// What `ravana.toml` keeps of each monitor, written into `[game]` as the
+    /// launch screen writes it and read back, finds that monitor again: two
+    /// of one model without serial numbers, two of one model with the same
+    /// serial number, and the PC's own panel.
+    #[test]
+    fn saved_monitors_round_trip_through_the_toml_text() {
+        let read = |name: &str, product: &str, serial: &str, port: &str, built_in: bool| {
+            MonitorId::new(name, product, serial, None, port, built_in)
+        };
+        let sets = [
+            vec![
+                monitor(
+                    read("Desk 24", "DEF5678", "", "3&ab&0&UID1", false),
+                    r"\\.\DISPLAY1",
+                ),
+                monitor(
+                    read("Desk 24", "DEF5678", "", "3&ab&0&UID2", false),
+                    r"\\.\DISPLAY2",
+                ),
+            ],
+            vec![
+                monitor(
+                    read("Twin 24", "DEF5678", "S1", "3&ab&0&UID1", false),
+                    r"\\.\DISPLAY1",
+                ),
+                monitor(
+                    read("Twin 24", "DEF5678", "S1", "3&ab&0&UID2", false),
+                    r"\\.\DISPLAY2",
+                ),
+            ],
+            vec![monitor(
+                read("Panel 16", "XYZ0F00", "", "4&10a&0&UID4", true),
+                r"\\.\DISPLAY1",
+            )],
+        ];
+        for monitors in &sets {
+            for monitor in monitors {
+                let kept = monitor.kept(monitors).to_string();
+                let text = format!("[game]\nmonitor = {}\n", quoted(&kept));
+                let file = Some((PathBuf::from("ravana.toml"), toml::from_str(&text).unwrap()));
+                let config =
+                    Config::resolve(&ConfigOverrides::default(), file, local_app_data).unwrap();
+                let wanted = config.monitor.unwrap();
+                assert_eq!(wanted.to_string(), kept);
+                assert_eq!(
+                    resolve(&wanted, monitors).map(|found| found.device.as_str()),
+                    Some(monitor.device.as_str()),
+                    "{text}"
+                );
+            }
+        }
     }
 
     /// Unknown keys in the file are rejected rather than silently ignored;

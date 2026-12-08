@@ -5,17 +5,15 @@
 //! display lays its planes over the screen. A source rectangle that is
 //! empty or reaches past its texture, a destination that is empty, reaches
 //! past the screen or is not a number, and none given at all, read as the
-//! whole: the whole texture over the whole place, as before. The planes'
-//! rectangles are told at the first present and whenever they change, and
-//! where each plane goes is published for the panels; a present that
-//! changes nothing costs a hash and one atomic step.
+//! whole: the whole texture over the whole place, as before. Where each
+//! plane goes is published for the panels when it changes.
 
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::fit::Place;
 use super::shapes::{self, Plane};
-use crate::queue::present::Rects;
+use crate::queue::present::Placement;
 
 /// How far a share may be from 0 or 1 and still read as the edge.
 const EDGE: f32 = 1e-6;
@@ -41,17 +39,17 @@ pub struct Drawn {
     pub to: Place,
 }
 
-/// The planes' rectangles and their textures' sizes last told, folded
-/// into a word that is never 0; 0 before the first.
+/// The planes' placements and their textures' sizes last published,
+/// folded into a word that is never 0; 0 before the first.
 static TOLD: AtomicU64 = AtomicU64::new(0);
 
 impl Checked {
-    /// `rects`, as a plane's entry gives them, checked against its texture
-    /// of `size`.
-    pub fn of(rects: Rects, size: (u32, u32)) -> Self {
+    /// `placement`, where a plane's entry shows it, checked against its
+    /// texture of `size`.
+    pub fn of(placement: Placement, size: (u32, u32)) -> Self {
         Self {
-            source: source(rects.source, size),
-            destination: destination(rects.destination),
+            source: source(placement.source, size),
+            destination: destination(placement.place),
         }
     }
 
@@ -107,40 +105,35 @@ fn source(rect: Option<[i32; 4]>, (width, height): (u32, u32)) -> Option<[u32; 4
         .then_some([left, top, right, bottom])
 }
 
-/// The part of the screen the floats' bits `words` name, when they name
-/// one: shares from 0 to 1, not empty and not the whole screen.
-fn destination(words: Option<[u32; 4]>) -> Option<[f32; 4]> {
-    let [left, top, right, bottom] = words?.map(f32::from_bits);
+/// The part of the screen `place` names, when it names one: shares from 0
+/// to 1, not empty and not the whole screen.
+fn destination(place: Option<[f32; 4]>) -> Option<[f32; 4]> {
+    let [left, top, right, bottom] = place?;
     let share = |value: f32| (0.0..=1.0).contains(&value);
     let fits = [left, top, right, bottom].into_iter().all(share) && left < right && top < bottom;
     let whole = left.max(top) <= EDGE && right.min(bottom) >= 1.0 - EDGE;
     (fits && !whole).then_some([left, top, right, bottom])
 }
 
-/// Tells the planes' rectangles as their entries give them, the base's
-/// `base` and the interface's `interface`, each with its texture's size,
-/// at the first present and whenever they change, and publishes where
-/// each goes for the panels.
-pub fn tell(base: (Rects, (u32, u32)), interface: Option<(Rects, (u32, u32))>) {
+/// Publishes where the base, `base`, and the interface plane, `interface`,
+/// go for the panels, each by where its entry shows it and its texture's
+/// size, when that changed; a present that changes nothing costs a hash
+/// and one atomic step.
+pub fn publish(base: (Placement, (u32, u32)), interface: Option<(Placement, (u32, u32))>) {
     let mut hasher = DefaultHasher::new();
-    (base, interface).hash(&mut hasher);
-    let key = hasher.finish() | 1;
-    if TOLD.swap(key, Ordering::Relaxed) == key {
-        return;
+    for (placement, size) in [Some(base), interface].into_iter().flatten() {
+        placement.source.hash(&mut hasher);
+        placement
+            .place
+            .map(|place| place.map(f32::to_bits))
+            .hash(&mut hasher);
+        size.hash(&mut hasher);
     }
-    shapes::set_planes(Some(plane(base)), interface.map(plane));
-    let floats = |rects: Rects| rects.destination.map(|words| words.map(f32::from_bits));
-    let ((base_rects, base_size), over) = (base, interface);
-    tracing::info!(
-        target: "host",
-        base = ?base_size,
-        base_source = ?base_rects.source,
-        base_destination = ?floats(base_rects),
-        interface = ?over.map(|(_, size)| size),
-        interface_source = ?over.and_then(|(rects, _)| rects.source),
-        interface_destination = ?over.and_then(|(rects, _)| floats(rects)),
-        "the title's planes: the part of each texture shown and where it goes (RAVANA_PLANE_PLACES)"
-    );
+    interface.is_some().hash(&mut hasher);
+    let key = hasher.finish() | 1;
+    if TOLD.swap(key, Ordering::Relaxed) != key {
+        shapes::set_planes(Some(plane(base)), interface.map(plane));
+    }
 }
 
 /// Where a plane goes, by its rectangles and its texture's size, for the
@@ -151,8 +144,8 @@ pub fn tell(base: (Rects, (u32, u32)), interface: Option<(Rects, (u32, u32))>) {
     clippy::cast_sign_loss,
     reason = "a share from 0 to 1 in thousandths"
 )]
-fn plane((rects, size): (Rects, (u32, u32))) -> Plane {
-    let checked = Checked::of(rects, size);
+fn plane((placement, size): (Placement, (u32, u32))) -> Plane {
+    let checked = Checked::of(placement, size);
     if checked.whole() {
         return Plane::Whole;
     }

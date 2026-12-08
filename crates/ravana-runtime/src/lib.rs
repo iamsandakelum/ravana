@@ -42,6 +42,7 @@ mod readout;
 mod records;
 mod releases;
 mod settings;
+mod shape;
 mod slots;
 mod split;
 mod stacks;
@@ -378,8 +379,8 @@ fn executable(image: LoadedImage, boot: &ravana_loader::BootRecord) -> Result<At
 /// the build it is: input, prompts, the pager, streamed levels, heaps,
 /// combined passes, rays, settings, render phases, the rain's height
 /// range, structures, the pager's releases, the mouse's camera, the
-/// reader of the game's camera for frame generation and the weather a test
-/// asks for.
+/// reader of the game's camera for frame generation, the weather a test
+/// asks for and the readout of the shape the game draws for.
 ///
 /// # Errors
 ///
@@ -414,6 +415,7 @@ fn install_hooks(base: usize) -> Result<(), String> {
     camera::install(base, BUILD.get());
     views::install(base, BUILD.get());
     graph::install(base, BUILD.get());
+    shape::install(base, BUILD.get());
     Ok(())
 }
 

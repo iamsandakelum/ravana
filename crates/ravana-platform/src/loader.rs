@@ -44,16 +44,20 @@ pub fn title_output(text: &str) {
     }
 }
 
-/// Reports an unhandled exception.
+/// Reports an unhandled exception, the log's last lines given a short
+/// while to reach its file.
 pub fn crash(pointers: usize) {
     if let Some(hooks) = HOOKS.get() {
         (hooks.crash)(pointers);
     }
+    ravana_core::logging::flush(ravana_core::logging::LAST_LINES);
 }
 
-/// Writes `text` to the crash log, and to the log as an error.
+/// Writes `text` to the crash log, and to the log as an error, which is
+/// given a short while to reach the log's file.
 pub fn crash_note(text: &str) {
     tracing::error!("{text}");
+    ravana_core::logging::flush(ravana_core::logging::LAST_LINES);
     if let Some(hooks) = HOOKS.get() {
         (hooks.crash_note)(text);
     }

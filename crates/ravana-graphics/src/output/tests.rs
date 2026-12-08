@@ -12,7 +12,7 @@ use super::hold::{Hold, LONGEST};
 use super::meter::{Figures, Meter};
 use super::places::{Checked, Drawn};
 use super::plan::{CANNOT_PRESENT, Composer, Given, Overlay, Path, plan};
-use crate::queue::present::Rects;
+use crate::queue::present::Placement;
 
 /// Spec 04 3.11.5: a picture is scaled to the largest size of its shape
 /// the screen holds, rounded, centred with integer halves; a picture with
@@ -516,13 +516,10 @@ const fn part(left: u32, top: u32, width: u32, height: u32) -> Place {
     }
 }
 
-/// The rectangles a plane entry gives: `source` in texels and
-/// `destination` as shares.
-fn rects(source: Option<[i32; 4]>, destination: Option<[f32; 4]>) -> Rects {
-    Rects {
-        source,
-        destination: destination.map(|shares| shares.map(f32::to_bits)),
-    }
+/// Where a plane entry shows its plane: `source` in texels and `place`
+/// as shares of the screen.
+const fn rects(source: Option<[i32; 4]>, place: Option<[f32; 4]>) -> Placement {
+    Placement { source, place }
 }
 
 /// Each plane is drawn from its source rectangle into its destination:
@@ -533,7 +530,7 @@ fn rects(source: Option<[i32; 4]>, destination: Option<[f32; 4]>) -> Rects {
 #[test]
 fn planes_are_drawn_from_their_source_into_their_place() {
     let place = part(0, 80, 2560, 1440);
-    let whole = Checked::of(Rects::default(), (2560, 1440));
+    let whole = Checked::of(Placement::NONE, (2560, 1440));
     assert!(whole.whole());
     assert_eq!(
         whole.drawn((2560, 1440), place),
