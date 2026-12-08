@@ -466,6 +466,18 @@ impl Run {
         self.order.is_empty()
     }
 
+    /// The card's nanoseconds its lists' ray-tracing structure work is
+    /// estimated to take, and whether any of it holds an item that goes to
+    /// the card only alone.
+    pub fn structure_work(&self) -> (u64, bool) {
+        self.sides
+            .iter()
+            .map(|side| side.host.structure_work())
+            .fold((0, false), |(nanos, alone), (more, one)| {
+                (nanos.saturating_add(more), alone || one)
+            })
+    }
+
     /// Notes on every list `went`, the write log's stamp of the last wait of
     /// their queue's that went before the line took them, which an answer
     /// asked ahead must have begun after to stand for them.
@@ -920,6 +932,17 @@ impl Run {
         must && super::staging::make_room(|still| wait_for_flights(Why::Staging, still))
     }
 
+    /// With structure work paced, `RAVANA_STRUCTURE_PACING`: the flights in
+    /// the air waited for while its ray-tracing structure work would pass
+    /// the cap beside theirs, or for all of them where it holds an item
+    /// that goes to the card alone, as [`super::pacing`] says; whether it
+    /// waited.
+    fn make_room_for_structures(&self) -> bool {
+        super::pacing::make_room(self.structure_work(), |still| {
+            wait_for_flights(Why::Structure, still)
+        })
+    }
+
     /// Its lists' lead-ins on `host`, each submission's uploads staged once,
     /// and the lists in the order they run, each behind its lead-in, a part
     /// of submissions prepared together beginning at each place of `order`
@@ -1035,7 +1058,9 @@ impl Run {
 
     /// Clears the way for a submission while flights are on, spec 03 3.9:
     /// first, while the cap on lead-ins' staging is passed, the flights
-    /// waited for until there is room, as [`Run::make_room_to_stage`] says;
+    /// waited for until there is room, as [`Run::make_room_to_stage`] says,
+    /// and while its ray-tracing structure work would crowd the card beside
+    /// theirs, as [`Run::make_room_for_structures`] says;
     /// the slots of grown copies the relay left due made again, rounds kept
     /// off meanwhile; then, while its lists reach title memory flights in
     /// the air may write, or a fill or title copy of theirs reaches a
@@ -1059,7 +1084,8 @@ impl Run {
             return (false, None, false);
         }
         let started = Instant::now();
-        let made_room = self.make_room_to_stage();
+        let staged = self.make_room_to_stage();
+        let made_room = self.make_room_for_structures() || staged;
         if super::flights::take_levels_due() {
             let calm = crate::descriptor::aside::hold_off();
             crate::resource::levels::settle(host);
@@ -1629,6 +1655,15 @@ impl super::flights::Lands for Landing {
         self.steps
             .as_ref()
             .map_or_else(Vec::new, |steps| steps.copied().to_vec())
+    }
+
+    /// Its lists' ray-tracing structure work, estimated, which the line
+    /// counts as in the air until it lands.
+    fn structure(&self) -> u64 {
+        self.sides
+            .iter()
+            .map(|side| side.host.structure_work().0)
+            .fold(0, u64::saturating_add)
     }
 }
 

@@ -34,6 +34,17 @@ fn empty_run(host: &Host, count: usize) -> Run {
     }
 }
 
+/// A submission of one empty list on `host` carrying `nanos` of estimated
+/// ray-tracing structure work, holding an item that goes to the card alone
+/// when `alone`.
+fn structure_run(host: &Host, nanos: u64, alone: bool) -> Run {
+    let mut run = empty_run(host, 1);
+    if let Some(side) = run.sides.first_mut() {
+        side.host.set_structure_work(nanos, alone);
+    }
+    run
+}
+
 /// A submission of one list on `host` that stamped the card's clock for a
 /// pass of Ravana's own, the card's time stamped for this thread.
 fn stamped_run(host: &Host) -> Run {
@@ -293,4 +304,64 @@ fn submissions_taken_out_answer_only_past_their_queues_waits() {
         !standing,
         "the preparation answered ahead left its query standing"
     );
+}
+
+/// On the card with flights on for this thread: a submission of 30 ms of
+/// estimated structure work takes along one of 15 ms but not one of 10 ms
+/// more, which would take the group past the 50 ms cap; one holding an item
+/// that goes to the card alone takes nothing along and is taken by
+/// nothing; with pacing off for the thread, the 10 ms one is taken.
+#[test]
+fn structure_work_caps_what_goes_together() {
+    const MS: u64 = 1_000_000;
+    let _turn = crate::tests::host::CARD
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    ravana_sys::probe::install();
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    flights::force(true);
+    let mut job = LineJob::new(1, Work::Run(structure_run(host, 30 * MS, false)));
+    let fifteen = job
+        .take_along(LineJob::new(
+            1,
+            Work::Run(structure_run(host, 15 * MS, false)),
+        ))
+        .ok();
+    let ten = job
+        .take_along(LineJob::new(
+            1,
+            Work::Run(structure_run(host, 10 * MS, false)),
+        ))
+        .is_err();
+    let mut alone = LineJob::new(1, Work::Run(structure_run(host, 60 * MS, true)));
+    let into_alone = alone
+        .take_along(LineJob::new(1, Work::Run(empty_run(host, 1))))
+        .is_err();
+    let mut plain = LineJob::new(1, Work::Run(empty_run(host, 1)));
+    let alone_taken = plain
+        .take_along(LineJob::new(
+            1,
+            Work::Run(structure_run(host, 60 * MS, true)),
+        ))
+        .is_err();
+    crate::list::pacing::force(Some(false));
+    let mut unpaced = LineJob::new(1, Work::Run(structure_run(host, 45 * MS, false)));
+    let off = unpaced
+        .take_along(LineJob::new(
+            1,
+            Work::Run(structure_run(host, 10 * MS, false)),
+        ))
+        .ok();
+    crate::list::pacing::force(None);
+    drop((job, alone, plain, unpaced));
+    flights::force(false);
+    assert_eq!(fifteen, Some(true));
+    assert!(ten, "a group past the cap was joined");
+    assert!(
+        into_alone && alone_taken,
+        "an item that goes alone was joined"
+    );
+    assert_eq!(off, Some(true));
 }
