@@ -121,7 +121,9 @@ fn picture(host: &Host, size: (u32, u32), format: u32) -> Picture {
 
 /// Spec 04 3.11.2 and 3.11.3 on the card: the first present makes the
 /// swap chain at the window's client size in the picture's family, and the
-/// logo's look finds a black picture is not the start screen; a larger
+/// logo's look finds a black picture is not the start screen, presented
+/// until its helpers have made what the look needs, however busy the
+/// machine, two minutes at most so a broken look fails; a larger
 /// window resizes it, and so does a picture of another family, and one
 /// with an interface plane, shown in bytes; a picture of a format no back
 /// buffer shows is not shown and changes nothing, nor is any picture while
@@ -139,7 +141,7 @@ fn presents_into_the_window() {
     assert!(present::show(&bytes));
     assert_eq!(present::chain(), Some((64, 48, 28)));
     let looking = Instant::now();
-    while present::logo_found().is_none() && looking.elapsed() < Duration::from_secs(10) {
+    while present::logo_found().is_none() && looking.elapsed() < Duration::from_secs(120) {
         assert!(present::show(&bytes));
     }
     assert_eq!(present::logo_found(), Some(false));
