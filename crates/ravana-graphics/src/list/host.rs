@@ -2110,13 +2110,31 @@ impl HostList {
 
     /// Before a piece of work of `program` recorded into it on `host`: the
     /// card's clock stamped when the program changes, with
-    /// `RAVANA_CARD_TIMES=1`.
+    /// `RAVANA_CARD_TIMES=1`; nothing, the list untouched, without.
     pub fn time_work(&mut self, host: &Host, program: crate::output::card_times::Program) {
+        if !crate::output::card_times::on() {
+            return;
+        }
         crate::output::card_times::work(
             host,
             counted(&self.list, &self.recorded, &self.work),
             &mut self.card_times,
             program,
+        );
+    }
+
+    /// Before a barrier of the title's recorded into it on `host`: the
+    /// card's clock stamped, with `RAVANA_CARD_TIMES=1`, as the barriers
+    /// before the list's first work or those between work; nothing, the
+    /// list untouched, without.
+    pub fn time_barrier(&mut self, host: &Host) {
+        if !crate::output::card_times::on() {
+            return;
+        }
+        crate::output::card_times::barrier(
+            host,
+            counted(&self.list, &self.recorded, &self.work),
+            &mut self.card_times,
         );
     }
 

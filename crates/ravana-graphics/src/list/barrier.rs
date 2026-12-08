@@ -599,15 +599,16 @@ unsafe fn laid_now(this: *mut c_void, kept: &[scopes::Scope], entries: &[scopes:
 }
 
 /// Stamps the card's clock ahead of a barrier of the title's about to be
-/// recorded on `host`, with `RAVANA_CARD_TIMES=1`, while the list did no
-/// work yet: the title's barriers before a list's first work stand as a
-/// stretch of their own (`crate::output::card_times::FIRST_BARRIERS`).
+/// recorded on `host`, with `RAVANA_CARD_TIMES=1`: the title's barriers
+/// before a list's first work stand as a stretch of their own
+/// (`crate::output::card_times::FIRST_BARRIERS`), and those after it as
+/// another up to the work after them
+/// (`crate::output::card_times::BETWEEN_BARRIERS`).
 fn time_barrier(host: &mut HostList) {
     if crate::output::card_times::on()
         && let Some(made) = crate::host::made()
     {
-        let leading = crate::output::card_times::FIRST_BARRIERS;
-        host.time_work(made, crate::output::card_times::Program::Leading(leading));
+        host.time_barrier(made);
     }
 }
 
