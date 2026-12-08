@@ -7,8 +7,9 @@
 //! fills as it is sent, from the book as the card will find it then with
 //! the list's own work before the top level (`book`), and is given the
 //! card address of the host structure there; one naming none is given no
-//! structure and a mask of 0, and counted on the card with a sample of the
-//! addresses such instances named, which the structures' report reads. One
+//! structure and a mask of 0, and counted on the card with the address it
+//! named, written in turn over the 4,096 places of a sample, which the
+//! structures' report sorts and the frame's budget builds first (`budget`). One
 //! naming a bottom level whose range's slot among the stamps does not hold
 //! the stamp the book gave it names none too, as the card has not built
 //! that structure yet in its order, and is counted apart, named before
@@ -45,7 +46,7 @@ const GROUP: u32 = 64;
 const MOST_GROUPS: u32 = 65_535;
 
 /// The places of the tally's sample, as the pass keeps them.
-const PLACES: u32 = 256;
+const PLACES: u32 = 4096;
 
 /// Where the tally's sample starts.
 const SAMPLE: usize = 16;
@@ -432,10 +433,20 @@ fn tally_word(index: usize) -> u32 {
 }
 
 /// The instances naming no host structure the passes counted since the
-/// start, wrapping past `u32::MAX`, and the groups that had one, whose
-/// count numbers the sample's places in turn.
+/// start, wrapping past `u32::MAX`, and the sample's places written, which
+/// count the same instances as they write their addresses in turn.
 pub(super) fn missed() -> (u32, u32) {
     (tally_word(0), tally_word(1))
+}
+
+/// The addresses instances naming no host structure named since the
+/// sample's places written stood at `seen`, the latest last, at most a
+/// place's worth of each, with `seen` moved to the places written now.
+pub(super) fn named_since(seen: &mut u32) -> Vec<u64> {
+    let (_, turns) = missed();
+    let named = sampled(*seen, turns);
+    *seen = turns;
+    named
 }
 
 /// The instances naming a bottom level the card had not built yet in its
@@ -452,8 +463,8 @@ pub(super) fn unbounded() -> u32 {
     tally_word(3)
 }
 
-/// The places of the sample the groups after the first `seen` of `turns`
-/// wrote, the latest last: those the pass has not written over since.
+/// The places of the sample written after the first `seen` of `turns`,
+/// the latest last: those the pass has not written over since.
 fn fresh_places(seen: u32, turns: u32) -> impl Iterator<Item = usize> {
     let fresh = turns.wrapping_sub(seen).min(PLACES);
     (0..fresh)
@@ -461,9 +472,9 @@ fn fresh_places(seen: u32, turns: u32) -> impl Iterator<Item = usize> {
         .map(move |back| usize::try_from(turns.wrapping_sub(back + 1) % PLACES).unwrap_or(0))
 }
 
-/// The addresses the sample holds of the groups after the first `seen` of
-/// `turns`, the latest last: one of each such group, those the pass has
-/// not written over since.
+/// The addresses the sample holds of the places written after the first
+/// `seen` of `turns`, the latest last: those the pass has not written over
+/// since.
 pub(super) fn sampled(seen: u32, turns: u32) -> Vec<u64> {
     fresh_places(seen, turns)
         .map(|place| {

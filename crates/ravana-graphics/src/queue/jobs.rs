@@ -393,7 +393,8 @@ fn joins() -> (usize, usize) {
 
 /// The jobs of a submission to the queue at `queue` made of `run`, the
 /// lists before the first one cut at a wait, and `parts`, the rest part by
-/// part, each behind its waits, which were put in at `put`.
+/// part, each behind its waits, which were put in at `put`; the uploads
+/// each run's lists ask handed to be read ahead of its lead-ins.
 fn jobs_of(
     queue: usize,
     (run, parts): (Run, Vec<(Vec<ValueWait>, Run)>),
@@ -401,6 +402,7 @@ fn jobs_of(
 ) -> Vec<LineJob> {
     let mut jobs = Vec::new();
     if !run.is_empty() {
+        run.read_uploads_ahead();
         jobs.push(LineJob::new(queue, Work::Run(run)));
     }
     for (waits, run) in parts {
@@ -409,6 +411,7 @@ fn jobs_of(
             .map(|wait| LineJob::new(queue, Work::Memory { wait, put }));
         jobs.extend(waiting);
         if !run.is_empty() {
+            run.read_uploads_ahead();
             jobs.push(LineJob::new(queue, Work::Run(run)));
         }
     }

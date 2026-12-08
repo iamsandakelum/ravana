@@ -3,14 +3,15 @@
 //! then root constant buffer views as root views, root shader-resource and
 //! unordered-access views as tables of one view or, direct, as root
 //! views; tables made afresh or from the mirrored slots; Ravana's own
-//! slots bound with title memory by address and the stride table; a
-//! table, root view or own slot that cannot be had drops the call, counted
-//! by program when it was for want of scratch slots.
+//! slots bound with title memory by address and the stride table; tables
+//! read through lists, their lists bound together; a table, list, root view
+//! or own slot that cannot be had drops the call, counted by program when it
+//! was for want of scratch slots.
 
 use std::sync::Arc;
 
 use ravana_programs::dxil::container::Kind;
-use ravana_programs::emit::binding::{HostWord, StructureView, UserWord, WordKind};
+use ravana_programs::emit::binding::{HostWord, LISTS_SLOT, StructureView, UserWord, WordKind};
 use ravana_programs::emit::program::Finished;
 use ravana_programs::emit::translate::HostProgram;
 use ravana_programs::native::{Binding, ResourceKind, RootKind};
@@ -48,6 +49,10 @@ const ARRAY: u64 = 0x6000_0000_0000;
 
 /// What the double gives the pool of copies.
 const POOL: u64 = 0x7000_0000_0000;
+
+/// Where the stand-ins write the first call's tables' lists on the card,
+/// each later call's 256 bytes on.
+const LISTS: u64 = 0x4C00_0000;
 
 /// The title view heap the stand-ins bind: its first descriptor's handle.
 const HEAP: u64 = 0x10_0000;
@@ -91,6 +96,15 @@ struct Slots {
     /// Whether a table it cannot make afresh was refused scratch slots, as
     /// a take of the ring notes it.
     refuses: bool,
+    /// Whether it gives tables' lists: the first table's words from 5,000
+    /// on, each later table's 100 on.
+    listing: bool,
+    /// The tables whose lists it gave: first handle and descriptors.
+    lists: Vec<(u64, u32)>,
+    /// Whether it writes calls' lists for the card.
+    placing: bool,
+    /// The calls' lists it wrote.
+    placed: Vec<Vec<u32>>,
 }
 
 /// What title memory by address was asked with.
@@ -154,6 +168,24 @@ impl Heaps for Slots {
             table.stores,
         ));
         Some(0x80_0000 + 0x1000 * (u32::try_from(self.made.len()).unwrap_or(0) - 1))
+    }
+
+    fn list(&mut self, table: &Fresh<'_>) -> Option<Arc<[u32]>> {
+        if !self.listing {
+            crate::descriptor::scratch::note_take(self.refuses);
+            return None;
+        }
+        let first = 5000 + 100 * u32::try_from(self.lists.len()).unwrap_or(0);
+        self.lists.push((table.handle, table.count));
+        Some((first..first + table.count).collect())
+    }
+
+    fn place_lists(&mut self, words: &[u32]) -> Option<u64> {
+        if !self.placing {
+            return None;
+        }
+        self.placed.push(words.to_vec());
+        Some(LISTS + 0x100 * (u64::try_from(self.placed.len()).unwrap_or(0) - 1))
     }
 
     fn strides(&mut self, _sweep: bool) -> Option<u64> {
@@ -863,6 +895,110 @@ fn reads_tables_past_the_mirrored_slots_as_the_null_slot() {
         )]
     };
     assert_eq!(words, [constants(999 * 32), constants(32 * 150 + 16)]);
+}
+
+/// Tables a program reads through lists: each listed table's list taken for
+/// the descriptors its bindings declare, the stage's lists written together
+/// and bound at the lists' root view, each table's list word the place of
+/// its list in steps of 32, and nothing of a listed table readied by the
+/// binder, as its list readies it; a table also read the plain way is made
+/// as before, its own word its offset. A stage whose listed table is not
+/// bound writes no lists and binds zeros there. A list that cannot be had,
+/// or the memory for the lists, drops the call, counted by the program only
+/// when it was for want of scratch slots.
+#[test]
+fn reads_tables_through_lists() {
+    let stage = StageBinding {
+        shader: intern("pixel", &[0x6D; 32]),
+        ..program_stage(
+            vec![
+                word(0, 1, WordKind::Host(HostWord::TableList), 0),
+                word(1, 2, WordKind::Host(HostWord::TableList), 0),
+                word(2, 2, WordKind::Table, 0),
+            ],
+            vec![
+                entry(1, 0, ResourceKind::Srv),
+                entry(1, 16, ResourceKind::Srv),
+                entry(2, 8, ResourceKind::Srv),
+            ],
+            (Vec::new(), vec![view(LISTS_SLOT, 6, false)], Vec::new()),
+            Vec::new(),
+        )
+    };
+    let mut roots = vec![Root::None; 3];
+    roots[1] = Root::Table(HEAP + 32 * 4);
+    roots[2] = Root::Table(HEAP + 32 * 10);
+    let inputs = inputs(&roots);
+    let mut heaps = Slots {
+        mirrored: Some(100),
+        listing: true,
+        placing: true,
+        ..Slots::default()
+    };
+    let mut kept = Kept::default();
+    assert!(bind_stage(
+        &stage,
+        &inputs,
+        [Some(BOUND), None],
+        (&mut heaps, &Zero),
+        &mut kept
+    ));
+    assert_eq!(heaps.lists, [(HEAP + 32 * 4, 3), (HEAP + 32 * 10, 2)]);
+    assert_eq!(heaps.placed, [vec![5000, 5001, 5002, 5100, 5101]]);
+    assert_eq!(heaps.readied, [(HEAP + 32 * 10, 8)]);
+    assert_eq!(heaps.made.len(), 0);
+    let words = Bind::Constants {
+        parameter: 0,
+        words: vec![0, 3 * 32, 32 * 10, 0],
+    };
+    assert_eq!(kept.0, [(false, words), root_view(6, ViewKind::Srv, LISTS)]);
+    let unbound = vec![Root::None; 3];
+    let mut quiet = Slots {
+        listing: true,
+        placing: true,
+        ..Slots::default()
+    };
+    let none = Bind::Constants {
+        parameter: 0,
+        words: vec![0; 4],
+    };
+    assert_eq!(
+        bound(&stage, &self::inputs(&unbound), &mut quiet),
+        Some(vec![(false, none), root_view(6, ViewKind::Srv, ZEROS)])
+    );
+    assert_eq!(quiet.placed.len(), 0);
+    let program = stage.shader.short.clone();
+    let before = dropped_for(&program);
+    let mut refusing = Slots {
+        mirrored: Some(100),
+        refuses: true,
+        placing: true,
+        ..Slots::default()
+    };
+    let mut unplaced = Slots {
+        mirrored: Some(100),
+        listing: true,
+        ..Slots::default()
+    };
+    let refused = bind_stage(
+        &stage,
+        &inputs,
+        [Some(BOUND), None],
+        (&mut refusing, &Zero),
+        &mut Kept::default(),
+    );
+    let counted = dropped_for(&program) - before;
+    let unwritten = bind_stage(
+        &stage,
+        &inputs,
+        [Some(BOUND), None],
+        (&mut unplaced, &Zero),
+        &mut Kept::default(),
+    );
+    let still = dropped_for(&program) - before;
+    assert!(!refused && !unwritten);
+    assert_eq!((counted, still), (1, 1));
+    assert_eq!(unplaced.lists.len(), 2);
 }
 
 /// A root view a draw binds at host `parameter`.

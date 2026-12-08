@@ -398,6 +398,12 @@ impl PcTexture {
         self.taken.load(Ordering::Acquire) != 0
     }
 
+    /// The write log's stamp its last upload read title memory under; 0
+    /// before the first.
+    pub fn taken_stamp(&self) -> u64 {
+        self.taken.load(Ordering::Acquire)
+    }
+
     /// Whether it was made within the last second.
     pub fn fresh(&self) -> bool {
         self.made.elapsed() < FRESH
@@ -2552,6 +2558,14 @@ impl Staged {
         self.stamp
     }
 
+    /// Lifts the stamp it notes to `stamp` where that is later: a stamp the
+    /// write log gave its memory before its bytes were read.
+    pub const fn lift_stamp(&mut self, stamp: u64) {
+        if stamp > self.stamp {
+            self.stamp = stamp;
+        }
+    }
+
     /// The fingerprint of the bytes staged; 0 for a video's bytes
     /// uploaded unread.
     pub const fn digest(&self) -> u64 {
@@ -2965,9 +2979,7 @@ pub fn staged(host: &Host, upload: &Upload) -> Option<Staged> {
         count_upload(LEFT_OUT);
         return None;
     }
-    if upload.changed
-        && let Some(read) = super::ahead::take_reread(upload, (from, size))
-    {
+    if let Some(read) = super::ahead::take_reread(upload, (from, size)) {
         return Some(read);
     }
     let unwatched = || {

@@ -24,6 +24,12 @@ pub const FAULTS_SLOT: u32 = 253;
 /// reached through descriptor tables.
 pub const TABLE_STRIDES_SLOT: u32 = 252;
 
+/// The root SRV register, in the root views' space, of the descriptor
+/// tables' lists: a dword for each entry of each table a call reads through
+/// its list, the heap slot of the entry's view, a table's list starting at
+/// the place its [`HostWord::TableList`] word gives in steps of 32.
+pub const LISTS_SLOT: u32 = 247;
+
 /// The root SRV register, in the root views' space, of the host top level
 /// of a program's first structure view, the one its ray queries trace.
 pub const FIRST_STRUCTURE: u32 = 248;
@@ -219,11 +225,16 @@ pub enum HostWord {
     /// row y. A pixel program's quad-mask form reads it, for the draws the
     /// console limits to some pixels of each quad.
     QuadMask,
+    /// The place of a descriptor table's list among the tables' lists the
+    /// host binds at root SRV [`LISTS_SLOT`], in steps of 32 as a table
+    /// word counts descriptors, for the program's reads of the table at
+    /// places it names outright when it reads tables through lists.
+    TableList,
 }
 
 impl HostWord {
     /// Every host word, by code.
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 12] = [
         Self::CopiesBase,
         Self::ViewAddressLow,
         Self::ViewAddressHigh,
@@ -235,6 +246,7 @@ impl HostWord {
         Self::TableAddressHigh,
         Self::DispatchFold,
         Self::QuadMask,
+        Self::TableList,
     ];
 
     /// Its code.
@@ -313,11 +325,11 @@ mod tests {
     #[test]
     fn numbers_host_words() {
         let codes: Vec<u32> = HostWord::ALL.iter().map(|word| word.code()).collect();
-        assert_eq!(codes, (0x100..=0x10A).collect::<Vec<_>>());
+        assert_eq!(codes, (0x100..=0x10B).collect::<Vec<_>>());
         for word in HostWord::ALL {
             assert_eq!(HostWord::of(word.code()), Some(word));
         }
-        assert_eq!(HostWord::of(0x10B), None);
+        assert_eq!(HostWord::of(0x10C), None);
         assert_eq!(HostWord::of(0xFF), None);
     }
 

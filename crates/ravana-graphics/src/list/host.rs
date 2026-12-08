@@ -133,6 +133,11 @@ const TRIM_FLOOR: usize = 32;
 /// Lists let go by the pool's trim since the start.
 static TRIMMED: AtomicU64 = AtomicU64::new(0);
 
+/// Whether the pool's trim lets go of the lists no submission took in its
+/// window whether or not the PC is short of memory: `RAVANA_LIST_TRIM`, on
+/// unless 0.
+static LIST_TRIM: Flag = Flag::new("RAVANA_LIST_TRIM", Rule::OnUnlessZero);
+
 /// The lists the pool holds now, and those its trim let go since the
 /// start.
 pub fn pooled() -> (usize, u64) {
@@ -140,6 +145,11 @@ pub fn pooled() -> (usize, u64) {
         IDLE.lock().unwrap_or_else(PoisonError::into_inner).len(),
         TRIMMED.load(Ordering::Relaxed),
     )
+}
+
+/// The lists made since the start, those the pool kept among them.
+pub fn lists_made() -> u64 {
+    LISTS_MADE.load(Ordering::Relaxed)
 }
 
 /// The lists of the pool to let go at the end of a window in which it held
@@ -151,11 +161,20 @@ pub const fn surplus(low: usize, now: usize) -> usize {
     spare.saturating_sub(TRIM_FLOOR)
 }
 
-/// While the PC is `short` of memory, once every ten seconds at `now`:
-/// lets go of the pool's lists no submission took in that time, the least
-/// recently used, keeping 32, as each list's allocator keeps the memory of
-/// the largest list it ever recorded until it goes; dropped on the
-/// releasing thread. The lists let go.
+/// Whether the pool's trim lets lists go: while the PC is `short` of
+/// memory, or `always`, as `RAVANA_LIST_TRIM` says.
+pub const fn trims(short: bool, always: bool) -> bool {
+    short || always
+}
+
+/// Once every ten seconds at `now`, whether or not the PC is `short` of
+/// memory, or with `RAVANA_LIST_TRIM=0` only while it is: lets go of the
+/// pool's lists no submission took in that time, the least recently used,
+/// keeping 32, as each list's allocator keeps the memory of the largest
+/// list it ever recorded until it goes, and the pool held 176 to 333 lists
+/// through a city drive with none let go; dropped on the releasing thread.
+/// The lists in the pool have run and were reset, so nothing the card runs
+/// names them. The lists let go.
 pub fn trim_pool(short: bool, now: u64) -> usize {
     let began = TRIM_BEGAN.load(Ordering::Relaxed);
     if began == 0 {
@@ -171,7 +190,7 @@ pub fn trim_pool(short: bool, now: u64) -> usize {
     let held = idle.len();
     let low = usize::try_from(low).unwrap_or(usize::MAX).min(held);
     IDLE_LOW.store(u64::try_from(held).unwrap_or(u64::MAX), Ordering::Relaxed);
-    if !short {
+    if !trims(short, LIST_TRIM.on()) {
         return 0;
     }
     let gone: Vec<HostList> = idle.drain(..surplus(low, held)).collect();
@@ -437,6 +456,12 @@ pub struct HostList {
     /// The tables its draws made afresh in scratch slots, until it is
     /// reset (spec 06 3.6.2).
     pub tables: crate::draw::tables::FreshTables,
+    /// Its place in the order of lists of the staged regions it asked for
+    /// views, ended once the card has run it or it is reset.
+    pub live: crate::descriptor::staged::Live,
+    /// The tables it read through lists and the words of its calls' lists,
+    /// until it is reset.
+    pub listed: crate::draw::lists::Listed,
     /// The copies of title memory its binds found by address, kept until
     /// it is reset or the table's answers move, `RAVANA_FIND_MEMO`.
     found: crate::list::found::Found,
@@ -781,6 +806,8 @@ impl HostList {
             indirect: crate::draw::clamp::ListIndirect::default(),
             scratch: crate::draw::scratch::Scratch::default(),
             tables: crate::draw::tables::FreshTables::default(),
+            live: crate::descriptor::staged::Live::default(),
+            listed: crate::draw::lists::Listed::default(),
             found: crate::list::found::Found::default(),
             backlog: None,
             readied: crate::draw::tables::Readied::default(),
@@ -2017,8 +2044,11 @@ impl HostList {
     }
 
     /// Hands every scratch slot the list took to `returns`, which gives
-    /// them back with the slots of other lists in one step a heap.
+    /// them back with the slots of other lists in one step a heap, and ends
+    /// its place in the order of lists, as the card has run it: the staged
+    /// views that ended while it was live and waited for it alone go back.
     pub fn hand_back_slots(&mut self, returns: &mut SlotReturns) {
+        self.live.end();
         for taken in self.slots.drain(..) {
             returns.add(taken);
         }
@@ -2242,6 +2272,8 @@ impl HostList {
         self.held.clear();
         self.scratch.reset();
         self.tables.reset();
+        self.live.end();
+        self.listed.reset();
         self.found.clear();
         self.readied.clear();
         self.moves = self.moves.wrapping_add(1);

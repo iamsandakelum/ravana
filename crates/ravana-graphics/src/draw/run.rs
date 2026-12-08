@@ -58,10 +58,11 @@ use super::trail::{self, Note, What};
 use super::words::{BoundHeap, HostWords};
 use crate::descriptor::heap::DescriptorHeap;
 use crate::descriptor::pc::{
-    PcHeap, constant_view, heaps_bound, make_slot_at, make_slot_kept, readable, readied_by_list,
-    rebuild_slot, stride_word, view_address,
+    PcHeap, constant_view, heaps_bound, make_slot_at, make_slot_kept, make_slot_staged, readable,
+    readied_by_list, rebuild_slot, stride_word, view_address,
 };
 use crate::descriptor::record::{self, VIEW_TAG};
+use crate::descriptor::staged;
 use crate::descriptor::view::TitleView;
 use crate::host::Host;
 use crate::list::host::{HostList, OneView};
@@ -80,6 +81,9 @@ use crate::pipeline::builder;
 use crate::pipeline::host_build::HostPipeline;
 use crate::pipeline::root::{self, ViewKind};
 use crate::resource::copies::PcTexture;
+
+/// Whether a staged view a check found to differ was said.
+static LIST_DIFFERED_SAID: AtomicBool = AtomicBool::new(false);
 
 /// Counts a dispatch flagged as counted in threads as groups at `0`.
 static THREAD_DIMENSIONS: Flag = Flag::new("RAVANA_THREAD_DIMENSIONS", Rule::OnUnlessZero);
@@ -453,6 +457,167 @@ impl CardHeaps<'_> {
         super::kept_tables::abandon(self.host, run);
     }
 
+    /// The words of the list of `table`, read through lists, from title slot
+    /// `first_title` of `heap`, `inside` of its descriptors lying in the
+    /// heap, each naming the slot of `pc` that shows the descriptor's view:
+    /// the null slot `null` past the heap and for a descriptor of no record;
+    /// a constant view the staged one over the copy holding it on 256 bytes
+    /// ([`CardHeaps::staged_constant`]), or one made into a scratch slot of
+    /// the list as a table made afresh makes it, over constants filled into
+    /// its scratch; a title slot the PC heap mirrors, itself; any other the
+    /// staged view of its record, made the first time a list asks for it, or
+    /// into a scratch slot of the list where it cannot be staged. None when
+    /// no scratch slot can be had.
+    fn list_words(
+        &mut self,
+        (pc, heap): (&PcHeap, &DescriptorHeap),
+        table: &Fresh<'_>,
+        (first_title, inside): (u32, u32),
+        null: u32,
+    ) -> Option<Arc<[u32]>> {
+        let mirrored = pc.sizing().mirrored;
+        let region = pc.staged();
+        let answers = table::answers();
+        let frame = crate::queue::presents();
+        let host = self.host;
+        let mut words = Vec::with_capacity(usize::try_from(table.count).ok()?);
+        for number in 0..table.count {
+            let title_slot = first_title + number;
+            let Some(handle) = heap.handle(title_slot).filter(|_| number < inside) else {
+                words.push(null);
+                continue;
+            };
+            let key = unsafe { record::read(handle, VIEW_TAG) }
+                .map_or(0, |(i, g)| u64::from(g) << 32 | u64::from(i));
+            let constant = unsafe { constant_view(handle) }.is_some();
+            if !constant && title_slot < mirrored {
+                words.push(title_slot);
+                continue;
+            }
+            if key == 0 {
+                words.push(null);
+                continue;
+            }
+            let found = if constant {
+                self.staged_constant((region, pc), handle, (key, frame, answers))
+            } else {
+                region.and_then(|region| {
+                    region.take(
+                        key,
+                        (&mut self.list.live, frame, answers, 0),
+                        |held, made_at| staged::stands(held, made_at, answers),
+                        |slot| {
+                            let (kept, shown) =
+                                make_slot_staged(host, pc, heap, (title_slot, slot));
+                            Some((shown, kept))
+                        },
+                    )
+                })
+            };
+            let slot = if let Some(slot) = found {
+                slot
+            } else {
+                let slot = self.list.take_from(pc, 1, || heap.made_card_side())?;
+                self.make_fresh_slot(pc, heap, (title_slot, slot), None);
+                slot
+            };
+            words.push(slot);
+        }
+        Some(words.into())
+    }
+
+    /// The staged slot showing the constant view at title `handle`, record
+    /// `key`, where its constants lie on 256 bytes in the copy this list
+    /// brings up to date for all of them, the list asking for that copy as a
+    /// table made afresh asks for it: made once into `region` of `pc` over
+    /// the copy, and found by every list whose own copy of them lies at the
+    /// same card address while the table's answers are those it was made at,
+    /// at `frame` with the answers at `answers`. None where they are filled
+    /// into the list's scratch instead, or no region or slot is free.
+    fn staged_constant(
+        &mut self,
+        (region, pc): (Option<&staged::Region>, &PcHeap),
+        handle: usize,
+        (key, frame, answers): (u64, u64, u64),
+    ) -> Option<u32> {
+        let region = region?;
+        let (address, size) = unsafe { constant_view(handle) }?;
+        let bytes = size.clamp(1, MOST_CONSTANT).next_multiple_of(256);
+        let length = u64::from(bytes);
+        let place = constants::place(self.locate(address), length, constants::aligned());
+        let found = match place {
+            constants::Place::InCopy(_) => self.list.find(self.host, address, length),
+            _ => None,
+        };
+        let constants::Place::InCopy(gpu) = constants::settled(place, found, length) else {
+            return None;
+        };
+        let device = self.host.device();
+        let stride = stride_word(Some(&TitleView::Constant { address, size }));
+        let slot = region.take(
+            key,
+            (&mut self.list.live, frame, answers, gpu),
+            |_, made_at| made_at == answers,
+            |slot| {
+                let description = D3D12_CONSTANT_BUFFER_VIEW_DESC {
+                    BufferLocation: gpu,
+                    SizeInBytes: bytes,
+                };
+                unsafe {
+                    device.CreateConstantBufferView(Some(&raw const description), pc.cpu(slot));
+                }
+                pc.set_stride(slot, stride);
+                Some((None, true))
+            },
+        )?;
+        constants::counted(constants::Place::InCopy(gpu));
+        Some(slot)
+    }
+
+    /// The staged views `words` name for the table from title slot
+    /// `first_title` of `heap`, checked, `RAVANA_TABLE_LISTS_CHECK=1`: each
+    /// made again into a scratch slot of the list as a table made afresh
+    /// makes it and compared with the staged view of its record, its stride
+    /// word and what it shows; a difference counted and said, and the
+    /// staged view ended, so the lists after make it again, the list's own
+    /// words naming it still, as the ended view waits for the list.
+    fn check_list(
+        &mut self,
+        (pc, heap): (&PcHeap, &DescriptorHeap),
+        words: &[u32],
+        first_title: u32,
+    ) {
+        let Some(region) = pc.staged() else {
+            return;
+        };
+        for (number, &word) in (0_u32..).zip(words) {
+            let title_slot = first_title + number;
+            let Some(handle) = heap.handle(title_slot).filter(|_| region.holds(word)) else {
+                continue;
+            };
+            let key = unsafe { record::read(handle, VIEW_TAG) }
+                .map_or(0, |(i, g)| u64::from(g) << 32 | u64::from(i));
+            let Some((_, held)) = region.shown(key).filter(|(slot, _)| *slot == word) else {
+                continue;
+            };
+            let Some(again) = self.list.take_from(pc, 1, || heap.made_card_side()) else {
+                return;
+            };
+            let (_, shown) = make_slot_at(self.host, pc, heap, title_slot, again, true);
+            let strides = (pc.stride(word), pc.stride(again));
+            let differs = strides.0 != strides.1
+                || !super::kept_tables::same_held(held.as_ref(), shown.as_ref());
+            staged::checked(differs);
+            if differs {
+                if !LIST_DIFFERED_SAID.swap(true, Ordering::Relaxed) {
+                    tracing::warn!(target: "d3d12", title_slot, staged = super::kept_tables::told(held.as_ref()), made = super::kept_tables::told(shown.as_ref()), staged_stride = strides.0, made_stride = strides.1, "a staged view differs from its view made afresh: it is let go (RAVANA_TABLE_LISTS_CHECK)");
+                }
+                region.end_key(key);
+            }
+            self.list.keep_shown(shown);
+        }
+    }
+
     /// The shader buffer of the PC copy holding title `address` for a raw
     /// view, unordered where it `writes`, all of the copy from there asked
     /// to be brought up to date at submission: the address of the buffer's
@@ -706,6 +871,92 @@ impl Heaps for CardHeaps<'_> {
         first.checked_mul(DESCRIPTOR_BYTES)
     }
 
+    fn list(&mut self, table: &Fresh<'_>) -> Option<Arc<[u32]>> {
+        let mut laps = Laps::begin(&FRESH_SPENT, &FRESH_HELD);
+        let (heap, pc) = self.view_heap()?;
+        let null = self.host.views().null_slot();
+        let count = usize::try_from(table.count).ok()?;
+        let start = usize::try_from(table.handle).ok()?;
+        let Some(first_title) = heap.slot(start) else {
+            return Some(std::iter::repeat_n(null, count).collect());
+        };
+        let inside = table.count.min(heap.count() - first_title);
+        if heap.handle(first_title) != Some(start) {
+            let mirrored = pc.sizing().mirrored;
+            let in_place = |number: u32| {
+                let slot = first_title + number;
+                if number < inside && slot < mirrored {
+                    slot
+                } else {
+                    null
+                }
+            };
+            return Some((0..table.count).map(in_place).collect());
+        }
+        let key = FreshKey {
+            handle: table.handle,
+            count: table.count,
+            hash: unsafe { records_hash_at(start, inside) },
+            written: self.list.scratch.written(),
+        };
+        let (words, made, ready) = if let Some((words, ready)) = self.list.listed.get(&key) {
+            (words, false, ready)
+        } else {
+            let words = self.list_words((pc, heap), table, (first_title, inside), null)?;
+            if staged::check_due() {
+                self.check_list((pc, heap), &words, first_title);
+            }
+            self.list.listed.insert(key, Arc::clone(&words));
+            (words, true, None)
+        };
+        laps.lap(FreshPart::Found as usize);
+        if made {
+            for number in (0..inside).filter(|&number| !table.reads(number)) {
+                let batch = self.list.backlog_batch(heap);
+                table_slot(heap, first_title + number, false, batch);
+            }
+        }
+        let read = (0..inside).filter(|&number| table.reads(number));
+        for number in read.clone() {
+            let batch = self.list.backlog_batch(heap);
+            table_slot(heap, first_title + number, true, batch);
+        }
+        laps.lap(FreshPart::Noted as usize);
+        let stamp = self.list.ready_stamp();
+        let readied = stamp.is_some() && ready == stamp.map(|stamp| (stamp, table.stores));
+        for number in read {
+            let slot = first_title + number;
+            let Some(handle) = heap.handle(slot) else {
+                continue;
+            };
+            let place = usize::try_from(number).unwrap_or(usize::MAX);
+            if words.get(place) == Some(&slot) {
+                readied_by_list(|| rebuild_slot(self.host, pc, heap, slot, true));
+            }
+            if !readied {
+                let record = unsafe { record::read(handle, VIEW_TAG) }
+                    .map_or(0, |(i, g)| u64::from(g) << 32 | u64::from(i));
+                if unsafe { constant_view(handle) }.is_none()
+                    && !self.list.readied(record, table.stores)
+                {
+                    readable(self.host, self.list, heap, slot, table.stores);
+                }
+            }
+            unsafe { views::slot(self.list.number(), handle) };
+        }
+        if !readied && let Some(stamp) = self.list.ready_stamp() {
+            self.list.listed.readied(&key, (stamp, table.stores));
+        }
+        self.list.listed.took(table.plan.slot, Arc::clone(&words));
+        laps.lap(FreshPart::Readied as usize);
+        Some(words)
+    }
+
+    fn place_lists(&mut self, words: &[u32]) -> Option<u64> {
+        let list = &mut *self.list;
+        list.listed.place(self.host, &mut list.scratch, words)
+    }
+
     fn strides(&mut self, sweep: bool) -> Option<u64> {
         let (heap, pc) = self.view_heap()?;
         if sweep {
@@ -869,6 +1120,7 @@ fn bind_call_into(
     let compute = call == Call::Dispatch;
     let mut timing = Laps::begin(&BIND_SPENT, &BIND_HELD);
     pc.tables.begin_bind();
+    pc.listed.begin_bind();
     let inputs = Inputs {
         roots: if compute {
             &state.compute

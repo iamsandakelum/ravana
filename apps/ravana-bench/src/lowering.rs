@@ -285,8 +285,10 @@ fn count_water(lowered: &mut Lowered, data: &[u8], program: &native::Program, op
 /// What the translation is told of this machine's card, an NVIDIA one:
 /// its float forms and waves of 32 lanes, with `--capped` its view heap's
 /// null slot and the title slots it keeps as a game run's are, with
-/// `--reports` besides the first title slot whose reads are reported, and
-/// the lowering's and the ladder's switches as the environment sets them,
+/// `--reports` besides the first title slot whose reads are reported,
+/// tables read through lists unless `RAVANA_TABLE_LISTS` is `0`, as a
+/// game run reads them, and the lowering's and the ladder's switches as the
+/// environment sets them,
 /// so a corpus can be taken in another order, with other forms or with a
 /// lowering switch on.
 pub(crate) fn card_options() -> Options {
@@ -308,6 +310,7 @@ pub(crate) fn card_options() -> Options {
             } else {
                 0
             },
+            table_lists: read("RAVANA_TABLE_LISTS").as_deref() != Some("0"),
             ..HostFacts::default()
         },
         switches: lower_switches(read),

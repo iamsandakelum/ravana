@@ -22,7 +22,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use ravana_core::switches::{Flag, Rule};
 
 use super::slabs::Range;
-use super::{Structure, instances, overlapping};
+use super::{Structure, frozen, instances, overlapping};
 use crate::list::host::HostList;
 
 /// The book as the card will find it once it has run the lists sent so far.
@@ -81,12 +81,15 @@ pub(crate) struct Pending {
     /// The tables its top levels read, each with the count of changes
     /// recorded before it, filled as the list is sent.
     tables: Vec<(usize, Arc<instances::Fill>)>,
+    /// The witnesses of the held builds' inputs it copies, marked as the
+    /// list is sent (`frozen`).
+    witnesses: Vec<frozen::Witness>,
 }
 
 impl Pending {
     /// Whether it holds nothing to send.
     pub(crate) fn is_empty(&self) -> bool {
-        self.changes.is_empty() && self.tables.is_empty()
+        self.changes.is_empty() && self.tables.is_empty() && self.witnesses.is_empty()
     }
 }
 
@@ -180,6 +183,13 @@ pub(super) fn table(list: &mut HostList, fill: Arc<instances::Fill>) {
     pending.tables.push((before, fill));
 }
 
+/// Keeps `witness`, of the held builds' inputs copied on `list`, until the
+/// list is sent, when it marks them good, or let go unsent, when it marks
+/// them never written.
+pub(super) fn witness(list: &mut HostList, witness: frozen::Witness) {
+    list.structures_mut().witnesses.push(witness);
+}
+
 /// The entries a table filled now may need at most: the book's bottom
 /// levels and the list's own changes.
 pub(super) fn reach(list: &HostList) -> usize {
@@ -189,11 +199,16 @@ pub(super) fn reach(list: &HostList) -> usize {
 /// Sends what `list` did to the book: each table it noted filled from the
 /// book with the list's changes made before it, then each change made the
 /// book's, in the order recorded; nothing after. The card runs the list
-/// after every list sent before it and before every list sent after.
+/// after every list sent before it and before every list sent after. The
+/// witnesses of the held builds' inputs it copies are marked first, those
+/// inputs good for the lists sent after it.
 pub(crate) fn submitted(list: &mut HostList) {
     let pending = std::mem::take(list.structures_mut());
     if pending.is_empty() {
         return;
+    }
+    for witness in &pending.witnesses {
+        witness.sent();
     }
     let mut book = locked();
     let mut tables = pending.tables.into_iter().peekable();

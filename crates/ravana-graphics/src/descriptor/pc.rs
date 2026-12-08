@@ -213,6 +213,12 @@ pub struct PcHeap {
     /// The scratch slots work recorded ahead of the title's submission
     /// leaves free for the work the submission line waits for.
     reserve: u32,
+    /// The staged region of its first scratch slots, where tables are read
+    /// through lists, `RAVANA_TABLE_LISTS`: views made once per record.
+    staged: Option<Arc<super::staged::Region>>,
+    /// The first slot of the ring lists take scratch slots of, past the
+    /// staged region, and the ring's slots.
+    ring: (u32, u32),
     /// A view heap's stride table, spec 05 3.14.7 and 3.27: a dword per
     /// slot in upload memory shaders read, as many as [`stride_bytes`]
     /// gives; none for samplers or when the host gave no memory.
@@ -375,7 +381,7 @@ impl PcHeap {
                 tracing::warn!(target: "d3d12", count, refused, in_use, on_the_card, reserve = self.reserve, slots = self.sizing.scratch, "no free scratch descriptor slots, and none came back in time: a table is not made");
             }
         }
-        taken.map(|first| self.sizing.ring + first)
+        taken.map(|first| self.ring.0 + first)
     }
 
     /// Takes `count` scratch slots in a row as [`PcHeap::take`] does, work
@@ -389,7 +395,7 @@ impl PcHeap {
         };
         self.scratch
             .take_leaving(count, leave)
-            .map(|first| self.sizing.ring + first)
+            .map(|first| self.ring.0 + first)
     }
 
     /// Counts `count` scratch slots a list took as held by it on the card,
@@ -436,10 +442,16 @@ impl PcHeap {
         unsafe { std::ptr::with_exposed_provenance::<u32>(at).read_volatile() }
     }
 
-    /// Whether `slot` is one of its scratch slots.
+    /// Whether `slot` is one of the scratch slots lists take, the ring past
+    /// the staged region.
     pub fn is_scratch(&self, slot: u32) -> bool {
-        slot.checked_sub(self.sizing.ring)
-            .is_some_and(|within| within < self.sizing.scratch)
+        slot.checked_sub(self.ring.0)
+            .is_some_and(|within| within < self.ring.1)
+    }
+
+    /// Its staged region, where tables are read through lists.
+    pub fn staged(&self) -> Option<&super::staged::Region> {
+        self.staged.as_deref()
     }
 
     /// Keeps `held` alive for as long as slot `slot` names it, letting go
@@ -587,7 +599,7 @@ impl PcHeap {
                 }
             }
         }
-        let ring = self.sizing.ring;
+        let ring = self.ring.0;
         let within = runs
             .iter()
             .filter_map(|&(first, count)| Some((first.checked_sub(ring)?, count)));
@@ -687,7 +699,21 @@ pub fn make_heap(host: &Host, kind: u32, count: u32) -> Option<PcHeap> {
     }
     HEAP_BYTES.fetch_add(heap_size(sizing.slots, increment), Ordering::Relaxed);
     let built = (0..sizing.mirrored).map(|_| AtomicU64::new(0)).collect();
-    let reserve = super::scratch::reserve_for(sizing.scratch);
+    let staged_slots = if views {
+        super::staged::slots_for(sizing.scratch)
+    } else {
+        0
+    };
+    let ring = (
+        sizing.ring + staged_slots,
+        sizing.scratch.saturating_sub(staged_slots),
+    );
+    let staged = (staged_slots > 0).then(|| {
+        let region = Arc::new(super::staged::Region::new(sizing.ring, staged_slots));
+        super::staged::register(&region);
+        region
+    });
+    let reserve = super::scratch::reserve_for(ring.1);
     Some(PcHeap {
         heap,
         kind: host_kind,
@@ -696,8 +722,10 @@ pub fn make_heap(host: &Host, kind: u32, count: u32) -> Option<PcHeap> {
         increment,
         sizing,
         built,
-        scratch: Scratch::new(sizing.scratch, reserve),
+        scratch: Scratch::new(ring.1, reserve),
         reserve,
+        staged,
+        ring,
         strides: if views {
             factory::make(host, Kind::Upload, stride_bytes(sizing.slots))
         } else {
@@ -1183,6 +1211,32 @@ pub fn make_slot_kept(
     unsafe { device.CopyDescriptorsSimple(1, kept, staging, pc.kind) };
     let whole = (made && !interim && standing.is_none()).then(|| pc.stride(pc_slot));
     KeptSlot { shown, whole }
+}
+
+/// [`make_slot_at`] for a record's staged view, into slot `pc_slot` of the
+/// staged region: whether it may be kept, made whole with no stand-in and no
+/// levels in waiting, and what its view keeps alive, for the region to keep.
+pub fn make_slot_staged(
+    host: &Host,
+    pc: &PcHeap,
+    heap: &DescriptorHeap,
+    (title_slot, pc_slot): (u32, u32),
+) -> (bool, Option<Held>) {
+    let _gate = pc.gate(pc_slot);
+    levels::take_interim();
+    standin::take_noted();
+    let mut shown = None;
+    let made = make_slot_in(
+        host,
+        pc,
+        heap,
+        (title_slot, pc_slot),
+        (true, None),
+        |held| shown = held,
+    ) == Slot::Made;
+    let interim = levels::take_interim();
+    let standing = standin::take_noted();
+    (made && !interim && standing.is_none(), shown)
 }
 
 /// Moved whenever an event makes slots again or null, as what a record's

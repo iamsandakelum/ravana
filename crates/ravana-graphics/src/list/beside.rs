@@ -9,8 +9,14 @@
 //! order, and Ravana's own work on the main queue goes behind every
 //! second-queue submission. Ravana's own sends ahead of a compute queue's
 //! run, the registry's, the streamed levels' and taken buffers' copies,
-//! go on the main queue, and the run behind them. A line a second tells the
-//! runs on each queue and the waits put, by reason.
+//! go on the main queue, and the run behind them. A run holding
+//! ray-tracing structure work, builds, updates, copies and the snapshots
+//! of held builds' inputs, goes to the main queue whatever its game queue,
+//! as a structure is read by later work in the one queue's order, and two
+//! runs holding structure work meet, so one goes behind the other where
+//! they lie on different queues. A line a second tells the runs on each
+//! queue, those kept on the main queue for their structure work, and the
+//! waits put, by reason.
 
 use std::cell::Cell;
 use std::collections::VecDeque;
@@ -67,25 +73,31 @@ pub fn queue_for(host: &Host, title: usize) -> HostQueue {
 }
 
 /// What a submission reaches: the textures its lists name, by the address
-/// of their copy, and the title memory its lists, steps and shaders reach,
-/// sorted and joined.
+/// of their copy, the title memory its lists, steps and shaders reach,
+/// sorted and joined, and whether its lists hold ray-tracing structure
+/// work.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Reach {
     /// The textures, sorted, each once.
     textures: Vec<usize>,
     /// The title memory, sorted and joined.
     memory: Vec<(u64, u64)>,
+    /// Whether its lists hold ray-tracing structure work.
+    structures: bool,
 }
 
 impl Reach {
     /// What `lists` reach, beside `written`, the title memory their
-    /// submission's shaders may write: the textures they name, and the title
+    /// submission's shaders may write: the textures they name, the title
     /// memory their refreshes, copies, fills and title copies on the card
-    /// reach, their declared writes and the buffer objects they use.
+    /// reach, their declared writes and the buffer objects they use, and
+    /// whether any holds ray-tracing structure work.
     pub fn of<'a>(lists: impl Iterator<Item = &'a HostList>, written: &[(u64, u64)]) -> Self {
         let mut textures = Vec::new();
         let mut memory = written.to_vec();
+        let mut structures = false;
         for list in lists {
+            structures |= list.structure_work().0 > 0;
             textures.extend(
                 list.noted()
                     .iter()
@@ -119,7 +131,21 @@ impl Reach {
                 memory.push((start, start.saturating_add(length)));
             }
         }
-        Self::new(textures, memory)
+        let mut reach = Self::new(textures, memory);
+        reach.structures = structures;
+        reach
+    }
+
+    /// It holding ray-tracing structure work too.
+    #[must_use]
+    pub fn with_structures(mut self) -> Self {
+        self.structures = true;
+        self
+    }
+
+    /// Whether its lists hold ray-tracing structure work.
+    pub const fn holds_structures(&self) -> bool {
+        self.structures
     }
 
     /// A reach of `textures` and `memory`, sorted, the memory joined.
@@ -138,12 +164,16 @@ impl Reach {
         Self {
             textures,
             memory: joined,
+            structures: false,
         }
     }
 
-    /// Whether it meets `other`: a texture both name, or title memory both
-    /// reach.
+    /// Whether it meets `other`: both holding ray-tracing structure work, a
+    /// texture both name, or title memory both reach.
     pub fn meets(&self, other: &Self) -> bool {
+        if self.structures && other.structures {
+            return true;
+        }
         let textures = self
             .textures
             .iter()
@@ -203,8 +233,13 @@ pub enum Why {
 }
 
 /// The counts a second: runs to the main and the second queue, compute runs
-/// whose own sends ahead went on the main queue, then waits by [`Why`].
-static COUNTS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+/// whose own sends ahead went on the main queue, then waits by [`Why`], then
+/// compute runs kept on the main queue for their structure work.
+static COUNTS: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
+
+/// Where [`COUNTS`] counts compute runs kept on the main queue for their
+/// structure work.
+const KEPT_FOR_STRUCTURES: usize = 8;
 
 /// Whether the line was given to the meter.
 static SPEAKING: AtomicBool = AtomicBool::new(false);
@@ -228,23 +263,36 @@ pub fn waited(why: Why) {
     count(3 + why as usize);
 }
 
+/// The host queue a run the line `routed` to a host queue goes to, reaching
+/// `reach`: the main queue for one holding ray-tracing structure work, as a
+/// structure built, updated, copied or snapshotted there is read by later
+/// work in the one queue's order, counted; else the queue routed.
+pub fn placed(routed: HostQueue, reach: &Reach) -> HostQueue {
+    if routed == HostQueue::Second && reach.holds_structures() {
+        count(KEPT_FOR_STRUCTURES);
+        return HostQueue::Main;
+    }
+    routed
+}
+
 /// Tells, a frame over the second's `frames`, the runs on each queue, the
-/// compute runs whose own sends went on the main one and the waits put by
-/// reason, when there were any; handed to Ravana's panels too while one
-/// shows.
+/// compute runs whose own sends went on the main one, those kept on the
+/// main queue for their structure work and the waits put by reason, when
+/// there were any; all but those kept handed to Ravana's panels too while
+/// one shows.
 #[expect(
     clippy::cast_precision_loss,
     reason = "a second's counts are far below 2^52"
 )]
 fn speak(frames: u64, _long: bool) {
-    let counts: [u64; 8] = std::array::from_fn(|at| COUNTS[at].swap(0, Ordering::Relaxed));
+    let counts: [u64; 9] = std::array::from_fn(|at| COUNTS[at].swap(0, Ordering::Relaxed));
     let frames = frames.max(1) as f64;
-    crate::output::overlay::queues_second(&counts.map(|amount| amount as f64 / frames));
+    crate::output::overlay::queues_second(&std::array::from_fn(|at| counts[at] as f64 / frames));
     if counts.iter().all(|&amount| amount == 0) {
         return;
     }
     let per = |at: usize| format!("{:.1}", counts[at] as f64 / frames);
-    tracing::info!(target: "host", main = per(0), second = per(1), sends_on_main = per(2), behind_main = per(3), met = per(4), passed = per(5), game_queue = per(6), own = per(7), "the host's two queues a frame: runs on the main and the second queue, compute runs whose own sends went on the main one ahead of them, and the waits put for the other queue by reason (RAVANA_ASYNC_COMPUTE)");
+    tracing::info!(target: "host", main = per(0), second = per(1), sends_on_main = per(2), kept_for_structures = per(KEPT_FOR_STRUCTURES), behind_main = per(3), met = per(4), passed = per(5), game_queue = per(6), own = per(7), "the host's two queues a frame: runs on the main and the second queue, compute runs whose own sends went on the main one ahead of them, compute runs kept on the main queue for their ray-tracing structure work, and the waits put for the other queue by reason (RAVANA_ASYNC_COMPUTE)");
 }
 
 impl Order {

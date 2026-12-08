@@ -1,0 +1,330 @@
+//! Tables read through lists on the card, `RAVANA_TABLE_LISTS`: a table's
+//! list names a title slot the PC heap mirrors where it lies, a constant
+//! view in a scratch slot of the list's own, the null slot for a descriptor
+//! of no record, and a view past the mirrored slots in the staged region,
+//! made once and found by a second list; a staged view that ended waits for
+//! every list that may have named it before its slot goes back; a call's
+//! words go into the list's upload memory, the same words found again; the
+//! check of a list's staged views keeps one as made afresh and lets one
+//! that differs go.
+
+use std::ffi::c_void;
+use std::sync::Arc;
+
+use ravana_programs::native::ResourceKind;
+use windows::Win32::Graphics::Direct3D12::{ID3D12DescriptorHeap, ID3D12Resource};
+use windows::core::Interface;
+
+use super::method;
+use crate::descriptor::heap::{DescriptorHeap, create};
+use crate::descriptor::pc::PcHeap;
+use crate::descriptor::record::{self, VIEW_TAG};
+use crate::descriptor::write::{constant, shader_resource};
+use crate::draw::binder::{Fresh, Heaps};
+use crate::draw::plan::{Entry, SlotPlan};
+use crate::draw::run::CardHeaps;
+use crate::host::Host;
+use crate::list::host::HostList;
+use crate::object::{Object, S_OK};
+use crate::resource::formats::ResourceDescription;
+use crate::resource::objects::create_at;
+
+/// A method taking only the object and giving a count.
+type Count = unsafe extern "system" fn(*mut c_void) -> u32;
+
+/// A shader-visible title view heap of `count` slots.
+fn view_heap(count: u32) -> *mut c_void {
+    ravana_sys::probe::install();
+    let description = [u64::from(count) << 32, 1, 0, 0];
+    let mut out = std::ptr::null_mut();
+    let id = ID3D12DescriptorHeap::IID;
+    let made = unsafe {
+        create(
+            std::ptr::null_mut(),
+            description.as_ptr().cast(),
+            &raw const id,
+            &raw mut out,
+        )
+    };
+    assert_eq!(made, S_OK);
+    out
+}
+
+/// A buffer of 8 KiB over title memory at `start`.
+fn buffer(start: u64) -> *mut c_void {
+    let description = ResourceDescription {
+        dimension: 1,
+        width: 8192,
+        height: 1,
+        depth_or_array: 1,
+        mips: 1,
+        samples: 1,
+        layout: 1,
+        ..ResourceDescription::default()
+    };
+    let mut object = std::ptr::null_mut();
+    let created = unsafe {
+        create_at(
+            std::ptr::null_mut(),
+            start,
+            &raw const description,
+            0,
+            std::ptr::null(),
+            &ID3D12Resource::IID,
+            &raw mut object,
+        )
+    };
+    assert_eq!(created, S_OK);
+    object
+}
+
+/// The plan of a table whose program reads `kinds`, a descriptor each.
+fn plan_of(kinds: &[ResourceKind]) -> SlotPlan {
+    let numbers = 0..u32::try_from(kinds.len()).unwrap();
+    SlotPlan {
+        slot: 1,
+        cbv: kinds.contains(&ResourceKind::Cbv),
+        uav: false,
+        highest: 8 * (numbers.end - 1),
+        entries: numbers
+            .clone()
+            .zip(kinds)
+            .map(|(number, &kind)| Entry {
+                offset: 8 * number,
+                kind,
+            })
+            .collect(),
+        views: Vec::new(),
+        descriptors: numbers.zip(0..).collect(),
+    }
+}
+
+/// Writes into `state`'s title slots `shown` a typed view of the buffer
+/// `object` over title memory at `start`, on 256 bytes, and into the slots
+/// `constants` constant views of 256 bytes of it, the first at its start,
+/// on 256 bytes, the second 16 bytes on, off them.
+fn write_views(
+    state: &DescriptorHeap,
+    (object, start): (*mut c_void, u64),
+    shown: [u32; 3],
+    constants: [u32; 2],
+) {
+    let typed: [u32; 10] = [41, 1, 0x1688, 0, 0, 0, 64, 0, 0, 0];
+    for slot in shown {
+        let handle = state.handle(slot).unwrap();
+        unsafe { shader_resource(std::ptr::null_mut(), object, &raw const typed, handle) };
+    }
+    for (slot, at) in constants.into_iter().zip([start, start + 16]) {
+        let words = [
+            u32::try_from(at & 0xFFFF_FFFF).unwrap(),
+            u32::try_from(at >> 32).unwrap(),
+            256,
+            0,
+        ];
+        let handle = state.handle(slot).unwrap();
+        unsafe { constant(std::ptr::null_mut(), &raw const words, handle) };
+    }
+}
+
+/// 8 KiB of title memory on 256 bytes inside `backing`, 256 bytes more
+/// than that: its start.
+fn on_256(backing: &[u8]) -> u64 {
+    (backing.as_ptr().expose_provenance() as u64).next_multiple_of(256)
+}
+
+/// A title heap as large as the card's view heap on `host`, its card side
+/// made with a staged region: the heap and its card side; none, the heap
+/// let go, on a card that shows every title slot.
+fn large_heap(host: &Host) -> Option<(*mut c_void, Arc<PcHeap>)> {
+    let count = host.views().views;
+    let views = view_heap(count);
+    let state = unsafe { Object::<DescriptorHeap>::state(views) };
+    crate::descriptor::staged::TESTED.set(true);
+    let pc = state.card_side();
+    crate::descriptor::staged::TESTED.set(false);
+    let pc = pc.filter(|pc| pc.sizing().mirrored < count && pc.staged().is_some());
+    if pc.is_none() {
+        let release: Count = unsafe { method(views, 0x10) };
+        assert_eq!(unsafe { release(views) }, 0);
+    }
+    Some((views, pc?))
+}
+
+/// A title heap as large as the card's view heap: a table there over a
+/// buffer view past the mirrored slots, a constant view whose constants lie
+/// on 256 bytes, one off them and a slot with nothing names the buffer's
+/// staged view, the first constant view's staged over the buffer's copy, a
+/// scratch slot of the list's own the second's constants are filled for,
+/// and the null slot; asked again by the list it is the same list, and a
+/// second list names the same staged slots, the buffer's showing the view
+/// the mirrored slots show of the same buffer, and a scratch slot of its own
+/// for the constants off 256 bytes. A table in
+/// the mirrored slots is named where it lies. Once the buffer's record is
+/// ended, its staged slot waits for both lists and goes back when the
+/// second ends. Each list's calls' words lie apart in its upload memory on
+/// 16 bytes, the words of the call before found again. A card that shows
+/// every title slot has no staged views, and the test ends there.
+#[test]
+fn lists_name_where_each_view_lies() {
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let Some((views, pc)) = large_heap(host) else {
+        return;
+    };
+    let release: Count = unsafe { method(views, 0x10) };
+    let state = unsafe { Object::<DescriptorHeap>::state(views) };
+    let past = pc.sizing().mirrored + 10;
+    let null = host.views().null_slot();
+    let title = vec![0_u8; 8192 + 256];
+    let start = on_256(&title);
+    let object = buffer(start);
+    write_views(state, (object, start), [5, 6, past], [past + 1, past + 2]);
+    let kinds = [
+        ResourceKind::Srv,
+        ResourceKind::Cbv,
+        ResourceKind::Cbv,
+        ResourceKind::Srv,
+    ];
+    let plan = plan_of(&kinds);
+    let table = Fresh {
+        handle: state.handle(past).unwrap() as u64,
+        count: 4,
+        plan: &plan,
+        selected: &[],
+        stores: false,
+    };
+    let in_place_plan = plan_of(&kinds[..1]);
+    let in_place = Fresh {
+        handle: state.handle(5).unwrap() as u64,
+        count: 1,
+        plan: &in_place_plan,
+        ..table
+    };
+    let title_heaps = [views.expose_provenance(), 0];
+    let mut first = HostList::fresh(host).unwrap();
+    let mut card = CardHeaps {
+        host,
+        list: &mut first,
+        title: title_heaps,
+    };
+    let named = card.list(&table).unwrap();
+    let again = card.list(&table).unwrap();
+    let mirrored_words = card.list(&in_place).unwrap();
+    let placed = card.place_lists(&named).unwrap();
+    let same = card.place_lists(&named).unwrap();
+    let other = card.place_lists(&mirrored_words).unwrap();
+    let mut second = HostList::fresh(host).unwrap();
+    let mut card = CardHeaps {
+        host,
+        list: &mut second,
+        title: title_heaps,
+    };
+    let seconds = card.list(&table).unwrap();
+    let region = pc.staged().unwrap();
+    let standing = region.standing();
+    let staged = region.holds(named[0]) && region.holds(named[1]);
+    let own = pc.is_scratch(named[2]) && pc.is_scratch(seconds[2]);
+    let key = unsafe { record::read(state.handle(past).unwrap(), VIEW_TAG) }
+        .map_or(0, |(i, g)| u64::from(g) << 32 | u64::from(i));
+    crate::descriptor::staged::end_key_everywhere(key);
+    let both = region.waiting();
+    assert!(first.reset().is_ok());
+    let one = region.waiting();
+    assert!(second.reset().is_ok());
+    let none = region.waiting();
+    drop((first, second));
+    let strides = (pc.stride(named[0]), pc.stride(6));
+    drop(pc);
+    let let_go: Count = unsafe { method(object, 0x10) };
+    assert_eq!(unsafe { let_go(object) }, 0);
+    assert_eq!(unsafe { release(views) }, 0);
+    drop(title);
+    assert!(staged && own);
+    assert_eq!(named[3], null);
+    assert_eq!(*named, *again);
+    assert_eq!(*mirrored_words, [5]);
+    assert_eq!(
+        (seconds[0], seconds[1], seconds[3]),
+        (named[0], named[1], null)
+    );
+    assert_ne!(seconds[2], named[2]);
+    assert_eq!(standing, 2);
+    assert_eq!((both, one, none), (1, 1, 0));
+    assert_eq!(strides.0, strides.1);
+    assert_ne!(strides.0, 0);
+    assert_eq!(same, placed);
+    assert_ne!(other, placed);
+    assert_eq!(other % 16, 0);
+}
+
+/// With the check on, a list made over a staged view that stands finds it
+/// as its view made afresh and keeps it; once the staged slot's stride word
+/// is changed under it, the next list made finds the difference and lets
+/// the view go, to wait for both lists that named it before its slot goes
+/// back.
+#[test]
+fn checks_let_staged_views_that_differ_go() {
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let Some((views, pc)) = large_heap(host) else {
+        return;
+    };
+    let release: Count = unsafe { method(views, 0x10) };
+    let state = unsafe { Object::<DescriptorHeap>::state(views) };
+    let past = pc.sizing().mirrored + 10;
+    let title = vec![0_u8; 8192 + 256];
+    let start = on_256(&title);
+    let object = buffer(start);
+    write_views(state, (object, start), [5, 6, past], [past + 1, past + 2]);
+    let plan = plan_of(&[ResourceKind::Srv]);
+    let table = Fresh {
+        handle: state.handle(past).unwrap() as u64,
+        count: 1,
+        plan: &plan,
+        selected: &[],
+        stores: false,
+    };
+    let title_heaps = [views.expose_provenance(), 0];
+    crate::descriptor::staged::CHECK_TESTED.set(true);
+    let mut first = HostList::fresh(host).unwrap();
+    let named = CardHeaps {
+        host,
+        list: &mut first,
+        title: title_heaps,
+    }
+    .list(&table)
+    .unwrap();
+    let region = pc.staged().unwrap();
+    let kept = (region.standing(), region.waiting());
+    pc.set_stride(named[0], 0);
+    let mut second = HostList::fresh(host).unwrap();
+    let again = CardHeaps {
+        host,
+        list: &mut second,
+        title: title_heaps,
+    }
+    .list(&table)
+    .unwrap();
+    crate::descriptor::staged::CHECK_TESTED.set(false);
+    let let_go = (region.standing(), region.waiting());
+    assert!(first.reset().is_ok() && second.reset().is_ok());
+    let back = region.waiting();
+    drop((first, second));
+    drop(pc);
+    let let_object_go: Count = unsafe { method(object, 0x10) };
+    assert_eq!(unsafe { let_object_go(object) }, 0);
+    assert_eq!(unsafe { release(views) }, 0);
+    drop(title);
+    assert_eq!(kept, (1, 0));
+    assert_eq!(again, named);
+    assert_eq!(let_go, (0, 1));
+    assert_eq!(back, 0);
+}

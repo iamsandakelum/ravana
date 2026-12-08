@@ -1,12 +1,12 @@
-//! The card kept awake: the switch's texts, the counting program sent
-//! while it is wanted and nothing while not, and the thread ending when
-//! told, once what it sent has run.
+//! The card kept awake: the switch's texts, standing aside while structure
+//! work flies, the counting program sent while it is wanted and nothing
+//! while not, and the thread ending when told, once what it sent has run.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use super::{Keeping, keep, keeping_of, program};
+use super::{Keeping, aside_for, keep, keeping_of, program};
 
 /// Unset and anything but 0 or `turns` keep the card awake always, 0
 /// never, `turns` by turns.
@@ -17,6 +17,20 @@ fn reads_the_switch() {
     }
     assert_eq!(keeping_of(Some("0")), Keeping::Never);
     assert_eq!(keeping_of(Some(" turns")), Keeping::ByTurns);
+}
+
+/// The keep-awake work stands aside only while structure work flies, with
+/// the switch on and host structures built, and asks what flies only then.
+#[test]
+fn stands_aside_while_structure_work_flies() {
+    assert!(aside_for(true, true, || 1));
+    assert!(!aside_for(true, true, || 0));
+    assert!(!aside_for(false, true, || panic!(
+        "asked with the switch off"
+    )));
+    assert!(!aside_for(true, false, || panic!(
+        "asked without host structures"
+    )));
 }
 
 /// On the card, in the tests' turn at it and with the program compiled

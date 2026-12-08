@@ -1116,13 +1116,16 @@ fn leave(
 
 /// Trims the exact copies' pool on `host`, drained while the PC is `short`
 /// of memory, and then at `now` lets go of the pooled lists no submission
-/// took in ten seconds, `crate::list::host::trim_pool`, told when any went.
+/// took in ten seconds, `crate::list::host::trim_pool`, told when any went
+/// with the lists made since the start, so lists made again after a trim
+/// show, and whether the PC was short.
 fn trim_pools(host: &Host, short: bool, now: u64) {
     crate::memory::exact::trim(host, short);
     let trimmed = crate::list::host::trim_pool(short, now);
     if trimmed > 0 {
         let (pooled, total) = crate::list::host::pooled();
-        tracing::info!(target: "d3d12", trimmed, pooled, total, "pooled lists no submission took in ten seconds let go, the PC short of memory");
+        let made = crate::list::host::lists_made();
+        tracing::info!(target: "d3d12", trimmed, pooled, total, made, short, "pooled lists no submission took in ten seconds let go");
     }
 }
 
