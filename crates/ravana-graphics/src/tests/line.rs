@@ -1,8 +1,9 @@
 //! Spec 08 cases 8.16 to 8.20: the line's rules on a kind of work of the
 //! tests' own (waits on a fence, runs, a slow run behind a gate, signals,
 //! presents, groups that join up to three, some across queues, and
-//! submissions still being gathered), with values of their own; and
-//! when the line counts as busy, sending what scratch slots wait for.
+//! submissions still being gathered), with values of their own; the jobs
+//! steps take out, told so; and when the line counts as busy, sending
+//! what scratch slots wait for.
 
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
@@ -35,12 +36,22 @@ struct Record {
     marks: Mutex<Vec<String>>,
     /// Waits passed by force.
     forced: AtomicUsize,
+    /// Names of the jobs steps took out, in order.
+    taken: Mutex<Vec<String>>,
 }
 
 impl Record {
     /// The names that ran.
     fn ran(&self) -> Vec<String> {
         self.ran
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// The names of the jobs steps took out.
+    fn taken(&self) -> Vec<String> {
+        self.taken
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
@@ -230,6 +241,23 @@ impl LineWork for Fake {
             *told = Some(mark);
         }
     }
+
+    fn taken_out(&mut self) {
+        let (name, record) = match self {
+            Self::Wait(_, _, record) => (String::from("wait"), record),
+            Self::Signal(_, value, record) => (format!("signal {value}"), record),
+            Self::Run(name, record, _)
+            | Self::Slow(name, record, _)
+            | Self::Present(name, record) => (name.clone(), record),
+            Self::Group(names, _, record, _, _) => (names.join("+"), record),
+            Self::Gathering(..) => return,
+        };
+        record
+            .taken
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(name);
+    }
 }
 
 /// Notes that `name` ran, with the mark it was told.
@@ -333,6 +361,26 @@ fn marks_follow_the_floor() {
     look(&line);
     assert_eq!(record.ran(), ["p", "q", "r", "s", "u+v", "shown"]);
     assert_eq!(record.marks(), ["p@11", "q@15", "r@13", "s@15", "u+v@22"]);
+}
+
+/// Each job a step takes out of the line is told so before anything is
+/// taken along into it, a wait and a present too; a job taken along is
+/// not, and a submission still gathering only through the parts it is
+/// turned into.
+#[test]
+fn steps_tell_the_jobs_they_take_out() {
+    let (line, record, fence) = parts();
+    let gathered = Fence::default();
+    line.put(1, vec![wait(&fence, 1, &record), group("a", &record)]);
+    line.put(1, vec![group("b", &record)]);
+    let becomes = vec![run("c", &record)];
+    line.put(2, vec![Fake::Gathering(Arc::clone(&gathered), becomes)]);
+    line.put(3, vec![present("shown", &record)]);
+    fence.store(1, Ordering::Release);
+    gathered.store(1, Ordering::Release);
+    look(&line);
+    assert_eq!(record.ran(), ["a+b", "c", "shown"]);
+    assert_eq!(record.taken(), ["wait", "a", "c", "shown"]);
 }
 
 /// Case 8.17: a signal put behind a queue with work in the line keeps its

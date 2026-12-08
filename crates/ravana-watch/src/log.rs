@@ -143,6 +143,12 @@ impl State {
         self.coverage_stamp
     }
 
+    /// Moves the coverage stamp up to `stamp`, the coverage kept, so answers
+    /// from it stay at least every stamp noted since.
+    pub(crate) fn lift(&mut self, stamp: u64) {
+        self.coverage_stamp = self.coverage_stamp.max(stamp);
+    }
+
     /// Makes `spans` (sorted, merged) the coverage under `stamp`.
     pub(crate) fn cover(&mut self, spans: Vec<(u64, u64)>, stamp: u64) {
         self.coverage = spans;

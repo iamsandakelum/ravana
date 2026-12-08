@@ -526,6 +526,21 @@ impl<T> Later<T> {
         )
     }
 
+    /// `look` given what it gave, when it has ended and gave something its
+    /// waiter has not taken yet, without waiting and leaving it for the
+    /// waiter; none otherwise.
+    pub fn peek<R>(&self, look: impl FnOnce(&T) -> R) -> Option<R> {
+        match &*self
+            .shared
+            .given
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+        {
+            Given::Gave(value) => Some(look(value)),
+            Given::Not | Given::Nothing => None,
+        }
+    }
+
     /// What it gave, once it has ended: run on this thread when no helper
     /// took it yet, else waited for; none when it panicked. Whether it ran
     /// here beside.

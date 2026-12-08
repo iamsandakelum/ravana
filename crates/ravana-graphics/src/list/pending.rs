@@ -199,7 +199,8 @@ pub fn tell_counts(frames: u64) {
 /// from a standing query's coverage, as quiet, by the kernel and by guards
 /// put on there and then with their milliseconds; the times a thread
 /// found the log's lock taken; and the slowest kernel calls outside the
-/// queries, each with its range and milliseconds.
+/// queries, each with its range and milliseconds. The questions asked
+/// ahead have a line of their own.
 #[expect(
     clippy::cast_precision_loss,
     reason = "a second's nanoseconds are far below 2^52"
@@ -211,6 +212,7 @@ fn tell_questions(frames: u64) {
     let slowest = ravana_watch::ask::take_slowest_other();
     let waits = ravana_watch::log_waits();
     let log_waits = waits.saturating_sub(LOG_WAITS.swap(waits, Ordering::Relaxed));
+    tell_ahead(frames);
     if tally.iter().all(|&count| count == 0) {
         return;
     }
@@ -248,6 +250,43 @@ fn tell_questions(frames: u64) {
             .collect::<Vec<_>>()
             .join(", "),
         "the write log's questions per frame: the submitting thread's queries, then every other kernel call, then the ranges asked one by one"
+    );
+}
+
+/// Tells, for a meter second of `frames` frames, what the questions asked
+/// ahead of submissions did a frame when any was asked or answered for:
+/// the questions, their ranges, their kernel calls with their milliseconds
+/// and the longest call, then the preparations answered from them, the
+/// spans that stood as covered and those asked there, the waits for
+/// answers still being asked with their milliseconds, and the questions
+/// taken back before they were begun.
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "a second's nanoseconds are far below 2^52"
+)]
+fn tell_ahead(frames: u64) {
+    use ravana_watch::ask::Ahead;
+    let (tally, longest) = ravana_watch::ask::take_ahead_tally();
+    if tally.iter().all(|&count| count == 0) {
+        return;
+    }
+    let of = |kind: Ahead| tally[kind as usize];
+    let per = |kind: Ahead| format!("{:.1}", per_frame(of(kind), frames));
+    let millis = |kind: Ahead| format!("{:.1}", per_frame(of(kind), frames) / 1e6);
+    tracing::info!(
+        target: "host",
+        questions = per(Ahead::Questions),
+        ranges = per(Ahead::Ranges),
+        calls = per(Ahead::Calls),
+        kernel_ms = millis(Ahead::KernelNs),
+        longest_ms = format!("{:.2}", longest as f64 / 1e6),
+        preparations = per(Ahead::Covers),
+        covered = per(Ahead::Covered),
+        asked_there = per(Ahead::Asked),
+        waits = per(Ahead::Waits),
+        waited_ms = millis(Ahead::WaitedNs),
+        taken_back = per(Ahead::TakenBack),
+        "the write log's questions asked ahead of submissions per frame, on a thread of their own, and the preparations answered from them (RAVANA_ASK_AHEAD)"
     );
 }
 
@@ -426,14 +465,43 @@ fn refresh(copy: &Copy, from: u64, to: u64, checked: bool) -> u64 {
 /// views show, as the kernel only refuses them, and the groups holding
 /// them with them; the guard batch takes those.
 pub fn asked(lists: &[&HostList]) -> Vec<(usize, usize)> {
+    asked_of(lists, true, false)
+}
+
+/// What [`asked`] gives for `lists`, left out of the census: the ranges
+/// one list of a submission being prepared wants answered.
+pub fn asked_quietly(lists: &[&HostList]) -> Vec<(usize, usize)> {
+    asked_of(lists, false, false)
+}
+
+/// What a submission of `lists` asks the write log about as it comes, for
+/// the question asked ahead of it: what [`asked`] gives, with the spans the
+/// heap buffer pass jobs of its lists that have ended found, which the
+/// submission takes as it is prepared; left out of the census.
+pub fn asked_ahead(lists: &[&HostList]) -> Vec<(usize, usize)> {
+    asked_of(lists, false, true)
+}
+
+/// What [`asked`] gives for `lists`, counted in the census when `counted`,
+/// with the spans their ended heap buffer pass jobs found when `finds`.
+fn asked_of(lists: &[&HostList], counted: bool, finds: bool) -> Vec<(usize, usize)> {
     let light = memory::copy::light();
+    let wanted = |copy: &Arc<Copy>| copy.watched() && !(light && copy.on_views());
     let mut pending = Pending::default();
-    for step in lists.iter().flat_map(|list| list.steps()) {
-        if let Step::Refresh { copy, from, to } = step
-            && copy.watched()
-            && !(light && copy.on_views())
-        {
-            pending.join(copy, *from, *to);
+    for list in lists {
+        for step in list.steps() {
+            if let Step::Refresh { copy, from, to } = step
+                && wanted(copy)
+            {
+                pending.join(copy, *from, *to);
+            }
+        }
+        if finds {
+            list.ended_pass_finds(|copy, from, to| {
+                if wanted(copy) {
+                    pending.join(copy, from, to);
+                }
+            });
         }
     }
     pending
@@ -441,7 +509,7 @@ pub fn asked(lists: &[&HostList]) -> Vec<(usize, usize)> {
         .iter()
         .flat_map(|(copy, from, to)| {
             let parts = not_final(*from, *to);
-            if !parts.is_empty() {
+            if counted && !parts.is_empty() {
                 memory::census::count(copy.class(), memory::census::Work::Asked, 1);
             }
             parts
