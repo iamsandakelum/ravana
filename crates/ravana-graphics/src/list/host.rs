@@ -2188,7 +2188,7 @@ impl HostList {
 
     /// Takes the indirect budget's words its last run left, as it is
     /// submitted again.
-    pub fn submitting(&self) -> [u32; 5] {
+    pub fn submitting(&self) -> [u32; crate::draw::clamp::BUDGET_LENGTH] {
         self.indirect.submitting()
     }
 

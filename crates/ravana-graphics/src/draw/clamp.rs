@@ -221,8 +221,12 @@ const LEAST_SCRATCH: u64 = 64 << 10;
 const BUDGET_BYTES: u64 = 256;
 
 /// The budget's words: spent, the largest mesh groups asked, the mesh
-/// groups asked, the records refused, the largest cost.
-const BUDGET_WORDS: u64 = 5;
+/// groups asked, the records refused, the largest cost, and the records
+/// passes of many wrote empty.
+pub const BUDGET_LENGTH: usize = 6;
+
+/// [`BUDGET_LENGTH`] as a count of the buffer's words.
+const BUDGET_WORDS: u64 = BUDGET_LENGTH as u64;
 
 /// Whether a clamp that could not be made was said.
 static UNMADE_SAID: AtomicBool = AtomicBool::new(false);
@@ -937,8 +941,8 @@ impl ListIndirect {
     /// At the list's submission: the budget's words its last run left,
     /// read and zeroed, for the frame line a run late; zeros when it never
     /// clamped.
-    pub fn submitting(&self) -> [u32; 5] {
-        let mut words = [0; 5];
+    pub fn submitting(&self) -> [u32; BUDGET_LENGTH] {
+        let mut words = [0; BUDGET_LENGTH];
         let Some(mapped) = self.mapped.as_ref().filter(|mapped| mapped.cpu != 0) else {
             return words;
         };

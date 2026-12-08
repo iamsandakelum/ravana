@@ -1604,8 +1604,9 @@ fn execute(pc: &HostList, signature: &ID3D12CommandSignature, reading: &Reading)
 
 /// Where the execution of the one record of `kind` at title `arguments`,
 /// at card address `source` in its copy, reads it clamped by the list's
-/// pass of many executions, recorded on `recording` when one opens; none
-/// when the copy's buffer cannot be had or no pass takes it.
+/// pass of many executions, recorded on `recording` when one opens, with
+/// the count the pass writes in its place where `RAVANA_CLAMP_EMPTY` reads
+/// it; none when the copy's buffer cannot be had or no pass takes it.
 fn batched(
     host: &Host,
     pc: &mut HostList,
@@ -1621,11 +1622,14 @@ fn batched(
         &mut pc.scratch,
         (base, offset, kind, writes),
     )?;
+    let count = super::batch::EMPTY
+        .on()
+        .then(|| (places.clone(), at + u64::from(super::batch::COUNT_BYTE)));
     Some(Reading {
         arguments: places,
         offset: at,
         most: 1,
-        count: None,
+        count,
     })
 }
 
