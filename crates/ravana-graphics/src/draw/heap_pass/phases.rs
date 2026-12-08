@@ -103,6 +103,15 @@ impl Phases {
     }
 }
 
+/// What the passes took since the line last spoke or a bench last asked,
+/// by the places of [`Counts`], taken.
+#[cfg(test)]
+pub(crate) fn taken() -> [u64; 7] {
+    COUNTS
+        .each_ref()
+        .map(|count| count.swap(0, Ordering::Relaxed))
+}
+
 /// The nanoseconds of `span`.
 fn nanos(span: std::time::Duration) -> u64 {
     u64::try_from(span.as_nanos()).unwrap_or(u64::MAX)

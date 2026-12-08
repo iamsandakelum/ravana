@@ -95,11 +95,18 @@ fn nanos_since(since: Instant) -> u64 {
     u64::try_from(since.elapsed().as_nanos()).unwrap_or(u64::MAX)
 }
 
-/// A reference to a title view heap taken for a job, given back when it
-/// goes: the heap stays while the job reads it, though the title may let
-/// it go meanwhile.
+/// A reference to a title view heap taken for a job, or for a pass in the
+/// call spreading its looks, given back when it goes: the heap stays while
+/// they read it, though the title may let it go meanwhile.
 #[derive(Debug)]
-struct Held(usize);
+pub(super) struct Held(pub(super) usize);
+
+impl Held {
+    /// A reference to `heap`.
+    pub(super) fn of(heap: &DescriptorHeap) -> Self {
+        Self(crate::descriptor::heap::hold(heap))
+    }
+}
 
 impl Drop for Held {
     /// Gives the reference back.
@@ -155,7 +162,7 @@ pub(super) fn begin(heap: &DescriptorHeap, turn: Turn, switches: PassSwitches) -
     if !SPEAKING.swap(true, Ordering::Relaxed) {
         crate::output::meter::add_speaker(speak);
     }
-    let held = Held(crate::descriptor::heap::hold(heap));
+    let held = Held::of(heap);
     count(BEGUN, 1);
     let bound = Instant::now();
     let job = wide::later(move || {
