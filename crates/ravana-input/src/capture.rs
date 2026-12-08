@@ -14,9 +14,9 @@ use windows::Win32::Foundation::{HWND, POINT, RECT};
 use windows::Win32::Foundation::{LPARAM, WPARAM};
 use windows::Win32::Graphics::Gdi::ClientToScreen;
 use windows::Win32::UI::WindowsAndMessaging::{
-    ClipCursor, GetClientRect, HTCLIENT, IDC_ARROW, LoadCursorW, SetCursor, WM_ACTIVATEAPP,
-    WM_DISPLAYCHANGE, WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE, WM_KEYDOWN, WM_KILLFOCUS, WM_MOVE,
-    WM_SETCURSOR, WM_SIZE,
+    ClipCursor, GetClientRect, HTCLIENT, IDC_ARROW, LoadCursorW, SIZE_MINIMIZED, SetCursor,
+    WM_ACTIVATEAPP, WM_DISPLAYCHANGE, WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE, WM_KEYDOWN, WM_KILLFOCUS,
+    WM_MOVE, WM_SETCURSOR, WM_SHOWWINDOW, WM_SIZE,
 };
 #[cfg(not(test))]
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -250,9 +250,11 @@ pub fn release() {
 }
 
 /// Handles a message of the game's window, on its thread: the cursor
-/// hidden while taken and the arrow otherwise, F9, and the clip set again
-/// when the window moves or the display changes. The answer when the
-/// message is handled here.
+/// hidden while taken and the arrow otherwise, F9, the clip set again
+/// when the window moves or the display changes, and a loss of the
+/// keyboard and mouse, the window deactivated, losing the focus,
+/// minimised or hidden, told to the input thread at once. The answer when
+/// the message is handled here.
 pub fn window_message(window: usize, message: u32, wparam: usize, lparam: isize) -> Option<isize> {
     match message {
         WM_SETCURSOR if lparam & 0xFFFF == isize::try_from(HTCLIENT).unwrap_or(1) => {
@@ -271,11 +273,22 @@ pub fn window_message(window: usize, message: u32, wparam: usize, lparam: isize)
             Some(0)
         }
         WM_KILLFOCUS => {
+            crate::focus::lost();
             release();
             None
         }
         WM_ACTIVATEAPP if wparam == 0 => {
+            crate::focus::lost();
             release();
+            None
+        }
+        WM_SIZE if wparam == usize::try_from(SIZE_MINIMIZED).unwrap_or(1) => {
+            crate::focus::lost();
+            release();
+            None
+        }
+        WM_SHOWWINDOW if wparam == 0 => {
+            crate::focus::lost();
             None
         }
         WM_ENTERSIZEMOVE => {

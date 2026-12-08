@@ -176,6 +176,19 @@ impl Presser {
             }
         }
     }
+
+    /// Lets go at `now`, `held` saying whether a key still holds it, as the
+    /// window loses the keyboard and mouse: presses owed are dropped, and it
+    /// comes up at once unless held or a long press started still has time
+    /// to run; the game is then not waited for.
+    fn drop_now(&mut self, held: bool, now: Micros) {
+        self.owed = 0;
+        self.lift = false;
+        if self.down && !held && now >= self.hold_until {
+            self.down = false;
+            self.change = Change::at(now);
+        }
+    }
 }
 
 /// A key's state.
@@ -227,6 +240,9 @@ pub struct Mapper {
     fired: Option<Micros>,
     /// The presses so far.
     presses: u64,
+    /// Whether the next step lets go of every control no key holds at
+    /// once, the window having lost the keyboard and mouse.
+    at_once: bool,
 }
 
 impl Default for Mapper {
@@ -240,6 +256,7 @@ impl Default for Mapper {
             aiming: None,
             fired: None,
             presses: 0,
+            at_once: false,
         }
     }
 }
@@ -360,8 +377,13 @@ impl Mapper {
         if let Some(control) = self.aiming {
             held[control.index()] = true;
         }
+        let at_once = std::mem::take(&mut self.at_once);
         for (presser, held) in self.pressers.iter_mut().zip(held) {
-            presser.advance(held, now, delivery);
+            if at_once {
+                presser.drop_now(held, now);
+            } else {
+                presser.advance(held, now, delivery);
+            }
         }
         self.pad(sticks.map(Pushes::value), walk)
     }
@@ -546,6 +568,15 @@ impl Mapper {
     /// press started still finishes.
     pub fn release_all(&mut self) {
         self.keys.fill(KeyState::UP);
+        self.aiming = None;
+    }
+
+    /// Has the next step let go at once of every control the keys no
+    /// longer hold, the presses owed dropped and the toggled aim let go,
+    /// as the window loses the keyboard and mouse: a long press started
+    /// still finishes.
+    pub fn let_go(&mut self) {
+        self.at_once = true;
         self.aiming = None;
     }
 
