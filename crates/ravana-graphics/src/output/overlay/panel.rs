@@ -190,6 +190,13 @@ pub(super) fn credit() -> Vec<Span> {
     ]
 }
 
+/// The label of a row whose left side is `left`: its text, any coloured
+/// mark before it left out.
+pub(super) fn label_of(left: &[Span]) -> String {
+    let text: String = left.iter().map(|span| span.text.as_str()).collect();
+    text.strip_prefix("● ").map_or(text.clone(), str::to_owned)
+}
+
 /// A panel: its lines top down, at least `columns` letters wide, every
 /// line's letters as large as the rows'; in groups each ranked by how
 /// readily it goes when the panel must be shorter, and in one column or
@@ -254,6 +261,27 @@ impl Panel {
             if own >= rank {
                 continue;
             }
+            if last != Some(own) {
+                kept.ranks.push((kept.lines.len(), own));
+                last = Some(own);
+            }
+            kept.lines.push(line.clone());
+        }
+        kept
+    }
+
+    /// It without its rows labelled as one of `labels`, its groups kept as
+    /// they were, in one column.
+    pub(super) fn without_rows(&self, labels: &[String]) -> Self {
+        let mut kept = Self::new(self.columns);
+        let mut last = None;
+        for (index, line) in self.lines.iter().enumerate() {
+            if let Line::Text { left, .. } = line
+                && labels.contains(&label_of(left))
+            {
+                continue;
+            }
+            let own = self.rank_of(index);
             if last != Some(own) {
                 kept.ranks.push((kept.lines.len(), own));
                 last = Some(own);

@@ -338,3 +338,51 @@ fn pieces_rest_behind_published_submissions() {
     assert!(kept, "a sweep let the piece go before its value ran");
     assert!(!resting(ahead));
 }
+
+/// A table keeps its empty heap only while the free room of its other
+/// heaps is under the reserve, when one is given: with half a heap free
+/// beside it the empty heap goes, with a step less it stays, and without a
+/// reserve it stays.
+#[test]
+fn an_empty_heap_stays_only_while_the_room_is_short() {
+    let mut roomy = table(2);
+    for _ in 0..2 {
+        roomy.cut(Place::Upload, MOST).unwrap();
+    }
+    assert_eq!(roomy.rest_keeping(0, 1, Some(RESERVE)).len(), 1);
+    let mut short = table(2);
+    for _ in 0..2 {
+        short.cut(Place::Upload, MOST).unwrap();
+    }
+    short.cut(Place::Upload, STEP).unwrap();
+    assert_eq!(short.rest_keeping(0, 1, Some(RESERVE)), Vec::<u32>::new());
+    assert_eq!(short.rest_keeping(0, 1, None), Vec::<u32>::new());
+}
+
+/// On the card: of a table of upload heaps, one holding a piece and half a
+/// heap free and the other empty, the rest that keeps a spare only while
+/// the room is short lets the empty heap go and keeps the other.
+#[test]
+fn an_empty_upload_heap_goes_while_the_room_holds() {
+    let _turn = crate::tests::host::CARD
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let (Some(first), Some(second)) = (
+        super::make(host, Place::Upload, false),
+        super::make(host, Place::Upload, false),
+    ) else {
+        return;
+    };
+    let mut kept: Table<windows::Win32::Graphics::Direct3D12::ID3D12Heap> = Table::new(false);
+    kept.add(first);
+    kept.add(second);
+    for _ in 0..2 {
+        kept.cut(Place::Upload, MOST).unwrap();
+    }
+    let gone = kept.rest_keeping(0, 1, Some(RESERVE));
+    assert_eq!(gone.len(), 1);
+    assert_eq!(kept.figures().heaps, 1);
+}

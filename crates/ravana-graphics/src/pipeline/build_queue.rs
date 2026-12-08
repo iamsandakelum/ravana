@@ -787,6 +787,11 @@ pub fn left_to_make() -> u64 {
     QUEUE.left()
 }
 
+/// The workers a hold of the title added running now, for Ravana's panels.
+pub fn hold_workers() -> usize {
+    HOLD_RUNNING.load(Ordering::Relaxed)
+}
+
 /// Host pipelines the workers made so far.
 pub fn made_so_far() -> u64 {
     MADE.load(Ordering::Relaxed)
@@ -800,10 +805,11 @@ fn waiting() -> usize {
 
 /// Starts `record` at its creation where it should be, spec 09 3.16: a
 /// record making the first scene's inputs as asked for, so it goes to the
-/// screen list; one an earlier run asked for, or any with
-/// `RAVANA_EARLY_ALL=1`, as early. Its quad-mask variant is started early
-/// too where an earlier run's draws asked for it. One without shaders or
-/// left out by choice is not started.
+/// screen list; one an earlier run asked for, one new since the warm built
+/// every record, [`super::built::lacks`], or any with `RAVANA_EARLY_ALL=1`,
+/// as early. Its quad-mask variant is started early too where an earlier
+/// run's draws asked for it. One without shaders or left out by choice is
+/// not started.
 pub fn created(record: &Arc<Record>) {
     if record.left_out().is_some() || record.stages().is_empty() {
         return;
@@ -812,7 +818,10 @@ pub fn created(record: &Arc<Record>) {
     if record.scene_input() {
         CREATED[1].fetch_add(1, Ordering::Relaxed);
         start(record, REQUESTED);
-    } else if EARLY_ALL.on() || super::history::wanted_early(&record.key_hex()) {
+    } else if EARLY_ALL.on() || {
+        let key = record.key_hex();
+        super::history::wanted_early(&key) || super::built::lacks(&key)
+    } {
         CREATED[1].fetch_add(1, Ordering::Relaxed);
         start(record, EARLY);
     }

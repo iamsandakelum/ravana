@@ -13,8 +13,8 @@
 //! behind submissions given a value before and not yet signalled.
 
 use super::{
-    SLOT, TESTED, UNIT, answer, ended, filled, give_units, holds, make, making, named, of_object,
-    send, share, system,
+    SLOT, TESTED, UNIT, UNITS, answer, ended, filled, fullest, give_units, holds, make, making,
+    named, of_object, send, share, system, to_let_go, whole,
 };
 use std::collections::BTreeMap;
 use std::sync::atomic::Ordering;
@@ -366,4 +366,106 @@ fn let_go_allotments_rest_behind_published_submissions() {
     assert_eq!(counted, 1);
     assert_ne!(meanwhile, first);
     assert_eq!(after, first);
+}
+
+/// A large buffer is empty when one run holds all its units; an allotment
+/// takes room in the card's buffers before the PC's, then in the one with
+/// the fewest units free whose longest run holds it; of the empty buffers,
+/// every one in the PC's memory goes and all but the lowest in the card's.
+#[test]
+fn emptied_buffers_go_and_the_fullest_is_cut_first() {
+    assert!(whole(&BTreeMap::from([(0, UNITS)])));
+    assert!(!whole(&BTreeMap::from([(1, UNITS - 1)])));
+    assert!(!whole(&BTreeMap::from([(0, 10), (20, UNITS - 20)])));
+    let holders = [
+        (0, false, 100, 100),
+        (1, true, 5_000, 4_000),
+        (2, true, 300, 300),
+        (3, true, 200, 50),
+    ];
+    assert_eq!(fullest(&holders, 64), Some(2));
+    assert_eq!(fullest(&holders, 40), Some(3));
+    assert_eq!(fullest(&holders, 1_000), Some(1));
+    assert_eq!(fullest(&holders[..1], 64), Some(0));
+    assert_eq!(fullest(&holders, 5_000), None);
+    assert_eq!(
+        to_let_go(&[(4, true), (2, false), (7, true), (3, true)]),
+        vec![4, 2, 7]
+    );
+    assert_eq!(to_let_go(&[(5, false)]), vec![5]);
+    assert_eq!(to_let_go(&[(6, true)]), Vec::<u32>::new());
+}
+
+/// On the card past four fifths of its budget: an allotment's buffer lies
+/// in the PC's memory, and once its buffer object has ended and the card
+/// has finished what was given a value before, the empty buffer is let go,
+/// the ledger's count of the allotments' buffers in the PC's memory falling
+/// by its 64 MiB as its last reference goes.
+#[test]
+fn an_emptied_buffer_in_the_pcs_memory_is_let_go() {
+    use crate::resource::room::{keep, read};
+    let _turn = crate::tests::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    ravana_sys::probe::install();
+    ravana_sys::safe::install();
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let reserved = ravana_sys::vm::Placement {
+        lowest: 0x68_0000_0000,
+        highest: (1 << 40) - 1,
+        alignment: usize::try_from(SLOT).unwrap(),
+        top_down: false,
+    };
+    let range_bytes = usize::try_from(2 * SLOT).unwrap();
+    let range = ravana_sys::vm::allocate(None, range_bytes, 0x2000, 0x01, reserved)
+        .expect("the tests' range of allotment addresses could not be reserved");
+    let placement = ravana_sys::vm::Placement {
+        lowest: 0x1F_E800_0000,
+        highest: (1 << 37) - 1,
+        alignment: 64 << 10,
+        top_down: false,
+    };
+    let memory = ravana_sys::vm::allocate(None, 64 << 10, 0x3000, 0x04, placement)
+        .expect("the tests' memory could not be had");
+    TESTED.store(true, Ordering::Relaxed);
+    super::open(range, range_bytes);
+    let gib = 1_u64 << 30;
+    read((7 * gib, 0), (0, 0), false);
+    keep(8 * gib, 0, 0, 0);
+    let object = 0xA110_0021;
+    let made = make(host, object, memory, 0x1000);
+    read((0, 0), (0, 0), false);
+    let holders = || {
+        super::state()
+            .as_ref()
+            .map_or(0, |state| state.holders.len())
+    };
+    let in_pc = super::state()
+        .as_ref()
+        .is_some_and(|state| state.holders.values().all(|holder| holder.buffer.cpu != 0));
+    let held = holders();
+    let before = crate::tests::host::pc_held_by("allotted");
+    ended(object);
+    settled(host);
+    if let Some(state) = super::state().as_mut() {
+        state.settle();
+    }
+    let after = crate::tests::host::pc_held_by("allotted");
+    let left = holders();
+    super::close();
+    TESTED.store(false, Ordering::Relaxed);
+    let _ = unsafe { ravana_sys::vm::free(memory, 0, 0x8000) };
+    let _ = unsafe { ravana_sys::vm::free(range, 0, 0x8000) };
+    assert!(made.is_some(), "no allotment was made");
+    assert!(
+        in_pc && held == 1,
+        "the allotment's buffer lies in the card's memory"
+    );
+    assert_eq!(left, 0);
+    assert!(
+        after + (48 << 20) <= before,
+        "allotments' buffers held {before} before, {after} after"
+    );
 }

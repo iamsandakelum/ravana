@@ -69,8 +69,9 @@ static WHOLE_SECOND: Whole<WHOLE_FIGURES> = Whole::new();
 
 /// The submission line's last second: its depth on average and at its
 /// most, its thread's working milliseconds and the milliseconds waited for
-/// room, a frame each.
-static LINE: Whole<4> = Whole::new();
+/// room, then its thread's milliseconds on submissions, presents, page
+/// mappings and fences, a frame each.
+static LINE: Whole<8> = Whole::new();
 
 /// The list threads' last second: the game's list calls they applied and
 /// their milliseconds applying them, a frame each, and how many threads
@@ -81,9 +82,10 @@ static LISTS: Whole<3> = Whole::new();
 /// use of the card and their line there, of the PC's memory the card
 /// reads and their line there, the texture pool's blocks on the card and
 /// the room in them, the textures made apart from them, Ravana's buffers
-/// on the card, the card's memory spilled into the PC's, and Ravana's own
-/// memory in the PC's memory the card reads.
-pub(crate) const MEMORY_FIGURES: usize = 10;
+/// on the card, the card's memory spilled into the PC's, Ravana's own
+/// memory in the PC's memory the card reads, and of the room in the
+/// blocks the pieces resting until the card is past them.
+pub(crate) const MEMORY_FIGURES: usize = 11;
 
 /// Where memory goes as last told.
 static MEMORY: Whole<MEMORY_FIGURES> = Whole::new();
@@ -131,15 +133,26 @@ pub fn second(figures: &meter::Figures, milliseconds: f64) {
 
 /// Takes the submission line's last second while the extended figures
 /// show: its `depth` on average and at its `deepest`, its thread's
-/// `working` milliseconds and the milliseconds waited for `room`, a frame
-/// each.
+/// `working` milliseconds, the milliseconds waited for `room`, and of its
+/// thread's those on submissions, presents, page mappings and fences,
+/// `kinds`, a frame each.
 #[expect(
     clippy::cast_precision_loss,
     reason = "the line's depth is far below 2^52"
 )]
-pub fn line_second(depth: f64, deepest: u64, working: f64, room: f64) {
+pub fn line_second(depth: f64, deepest: u64, working: f64, room: f64, kinds: [f64; 4]) {
     if super::extended() {
-        LINE.write(&[depth, deepest as f64, working, room]);
+        let [runs, presents, maps, fences] = kinds;
+        LINE.write(&[
+            depth,
+            deepest as f64,
+            working,
+            room,
+            runs,
+            presents,
+            maps,
+            fences,
+        ]);
     }
 }
 
@@ -160,6 +173,15 @@ pub fn memory_told(figures: &[u64; MEMORY_FIGURES]) {
     if super::figures_shown() {
         MEMORY.write(&figures.map(|mib| f64::from(u32::try_from(mib).unwrap_or(u32::MAX))));
     }
+}
+
+/// The game's own memory in the PC: its private bytes, `ram`, less the
+/// card's memory in use as `video` tells it, which Windows also counts in
+/// the private commit as a store behind each allocation on the card that
+/// takes no memory while the allocation is there; the private bytes as they
+/// are without the card's figures.
+pub(super) fn game_ram(ram: u64, video: Option<VideoMemory>) -> u64 {
+    video.map_or(ram, |video| crate::video::pc_in_use(ram, video.used))
 }
 
 /// The list threads' last second; none before the first told while a
@@ -187,6 +209,7 @@ pub(super) fn memory() -> Option<Memory> {
         buffers,
         spilled,
         pc_own,
+        resting,
     ] = MEMORY.read()?;
     Some(Memory {
         card,
@@ -199,6 +222,7 @@ pub(super) fn memory() -> Option<Memory> {
         buffers,
         spilled,
         pc_own,
+        resting,
     })
 }
 
@@ -250,6 +274,9 @@ pub(super) struct Memory {
     pub spilled: f64,
     /// Ravana's own memory in the PC's memory the card reads.
     pub pc_own: f64,
+    /// Of the room in the blocks, the pieces resting until the card is past
+    /// them.
+    pub resting: f64,
 }
 
 /// The meter's last whole second as the extended figures read it; none
@@ -279,12 +306,13 @@ pub(super) fn extended_second() -> Option<Second> {
     reason = "the deepest the line went, written from a whole number"
 )]
 pub(super) fn extended_line() -> Option<Line> {
-    let [depth, deepest, working, room] = LINE.read()?;
+    let [depth, deepest, working, room, runs, presents, maps, fences] = LINE.read()?;
     Some(Line {
         depth,
         deepest: deepest.max(0.0) as u64,
         working,
         room,
+        kinds: [runs, presents, maps, fences],
     })
 }
 

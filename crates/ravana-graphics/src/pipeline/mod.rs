@@ -22,6 +22,7 @@ pub mod admission;
 pub mod book;
 pub mod build_queue;
 pub mod builder;
+pub mod built;
 pub mod exports;
 pub mod history;
 pub mod host_build;
