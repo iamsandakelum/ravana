@@ -15,7 +15,8 @@ use super::find::{
 };
 use super::passes::{
     GAME_LENS, GRID_BYTES, Lens, MODE_ALPHA, MODE_CAMERA, MODE_CONES, MODE_HELD, MODE_ORIGIN,
-    MODE_ROOM, MODE_SEEN, MODE_SHADE, MODE_SKY, Passes, Rays, Step, TILE_BYTES, constants, steps,
+    MODE_ROOM, MODE_SEEN, MODE_SHADE, MODE_SKY, Passes, Rays, Step, TILE_BYTES, constants,
+    lens_from, rows_half_height, steps,
 };
 use super::{ALPHA_LAYER_RAYS, SHADE_UNSET, filled_by, read_shade, rows_described};
 use super::{
@@ -446,6 +447,38 @@ fn lenses_read_the_games_camera() {
     assert_eq!(Lens::named(f32::INFINITY, 0.66), None);
     assert_eq!(Lens::named(0.15, 0.0), None);
     assert_eq!(Lens::named(0.15, 3.2), None);
+}
+
+/// Where no upscale dispatch named the camera, as on the game's own
+/// upscaler on a Series X, the depth is read with the field of view the
+/// camera's rows give, the top's ray's length over the middle's, 0.414 for
+/// the 45 degrees of a camera on foot; a named camera wins, rows out of
+/// reason are passed over, and with the rows not asked the fixed lens
+/// stands.
+#[test]
+fn lenses_take_the_rows_where_none_is_named() {
+    let rows = [0.736, -0.0, 0.0, 0.0, 0.414, 0.0, 0.0, 0.0, 1.0];
+    let half = rows_half_height(&rows).unwrap();
+    assert!((half - 0.414).abs() < 1e-4);
+    let turned = [
+        -0.464, -0.073, -0.756, 0.572, -0.059, -0.614, -0.0, 0.403, -0.227,
+    ];
+    let half_turned = rows_half_height(&turned).unwrap();
+    assert!((half_turned - 0.414).abs() < 2e-3);
+    assert_eq!(rows_half_height(&[0.0; 9]), None);
+    assert_eq!(
+        rows_half_height(&[1.0, 50.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0]),
+        None
+    );
+    let bits = half.to_bits();
+    let from_rows = lens_from(0, bits, true);
+    assert!((from_rows.half_height - half).abs() < f32::EPSILON);
+    assert!((from_rows.near - GAME_LENS.near).abs() < f32::EPSILON);
+    assert_eq!(lens_from(0, bits, false), GAME_LENS);
+    assert_eq!(lens_from(0, 0, true), GAME_LENS);
+    let named = Lens::named(0.15, 0.7314).unwrap();
+    let packed = u64::from(named.near.to_bits()) << 32 | u64::from(named.half_height.to_bits());
+    assert_eq!(lens_from(packed, bits, true), named);
 }
 
 /// The constants hold the depth's size, the share and level, the lens's

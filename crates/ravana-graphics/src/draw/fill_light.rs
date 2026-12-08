@@ -28,7 +28,10 @@
 //! thin part or a far rim no point of the grid shows keeps the game's own
 //! light, and a tile of the sky lights a surface no more than it lights the
 //! eye. Depth is read with the near plane and field of view the game's
-//! upscale dispatches name. For the estimate, what lies off screen is taken
+//! upscale dispatches name, or where none does, as on the game's own
+//! upscaler on a Series X, with the field of view of the camera's rows the
+//! reflections' program reads (`RAVANA_AMBIENT_LENS_ROWS`; at 0 a fixed
+//! one). For the estimate, what lies off screen is taken
 //! to send out what is on it, and nothing occludes but the creases. A way
 //! from a point reaches the sky where it leads away from the eye to where
 //! the picture shows the sky, or above its top where the top row does and
@@ -146,6 +149,11 @@ static HELD: Flag = Flag::new("RAVANA_AMBIENT_SPECULAR_HELD", Rule::OnUnlessZero
 /// cones, which its final gather shades the lifted light in:
 /// `RAVANA_AMBIENT_GAME_CONES`, on unless 0.
 static GAME_CONES: Flag = Flag::new("RAVANA_AMBIENT_GAME_CONES", Rule::OnUnlessZero);
+
+/// Whether, where no upscale dispatch of the game's names the camera, the
+/// depth is read with the field of view the camera's rows give:
+/// `RAVANA_AMBIENT_LENS_ROWS`, on unless 0.
+static LENS_ROWS: Flag = Flag::new("RAVANA_AMBIENT_LENS_ROWS", Rule::OnUnlessZero);
 
 /// Whether the share of the sky a surface sees holds back a way above the
 /// picture where the memory saw a surface: `RAVANA_AMBIENT_SKY_SEEN`, on
@@ -726,6 +734,9 @@ pub(crate) fn after_dispatch(
         unfound(program, &tables, &made.name, settings);
         return;
     };
+    if let Some(rows) = camera.and_then(|(_, address)| rows_at(address)) {
+        passes::note_rows(&rows);
+    }
     if FOLLOWED.fetch_add(1, Ordering::Relaxed) < FOLLOWED_TOLD {
         let rows = camera.map_or_else(|| String::from("none"), |(_, address)| rows_told(address));
         tracing::info!(target: "d3d12", ?program, layer, size = ?targets.size, share, even, image = ?image.place, depth = ?depth.place, depth_size = ?targets.depth_size, depth_format = depth.shape.format, origin = targets.origin.is_some(), camera = %rows, "the fill light follows a program of the title's");
@@ -759,19 +770,26 @@ pub(crate) fn after_dispatch(
 /// byte of the view the miss program reads them from, for the lines telling
 /// the first programs followed; `unread` where the memory cannot be read.
 fn rows_told(address: u64) -> String {
+    rows_at(address).map_or_else(|| String::from("unread"), |rows| rows_described(&rows))
+}
+
+/// The camera's rows in the title's memory at `address`, the first byte of
+/// the view the miss program reads them from: nine floats from its byte
+/// 16; none where the memory cannot be read.
+fn rows_at(address: u64) -> Option<[f32; 9]> {
     let mut bytes = [0_u8; 36];
     let read = address
         .checked_add(16)
         .and_then(|at| usize::try_from(at).ok())
         .is_some_and(|at| ravana_sys::safe::read(at, &mut bytes));
     if !read {
-        return String::from("unread");
+        return None;
     }
     let mut rows = [0.0_f32; 9];
     for (row, word) in rows.iter_mut().zip(bytes.as_chunks::<4>().0) {
         *row = f32::from_le_bytes(*word);
     }
-    rows_described(&rows)
+    Some(rows)
 }
 
 /// The camera `rows` give, three rows of three as the miss program reads
@@ -818,7 +836,8 @@ fn follow(
     (share, even): (f32, f32),
     settings: &Settings,
 ) {
-    let constants = passes::constants((share, even), targets, settings, (passes::lens(), layer));
+    let lens = passes::lens(LENS_ROWS.on());
+    let constants = passes::constants((share, even), targets, settings, (lens, layer));
     let alone = even > 0.0 || share <= 0.0;
     let steps = passes::steps(program, targets, (alone, filled_by(settings, layer)));
     passes::record(list, passes, targets, &constants, &steps);

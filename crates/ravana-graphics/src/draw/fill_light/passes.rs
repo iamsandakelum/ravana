@@ -7,7 +7,7 @@
 
 use std::mem::ManuallyDrop;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_COMPUTE_PIPELINE_STATE_DESC, D3D12_GPU_DESCRIPTOR_HANDLE, D3D12_RESOURCE_BARRIER,
@@ -73,6 +73,14 @@ pub const GAME_LENS: Lens = Lens {
 /// keeps it; 0 before the first.
 static NAMED: AtomicU64 = AtomicU64::new(0);
 
+/// The tangent of half the vertical field of view the camera's rows gave
+/// at the reflections' last dispatch, as its bits; 0 before the first.
+static ROWS: AtomicU32 = AtomicU32::new(0);
+
+/// The least and the most tangent of half the vertical field of view the
+/// camera's rows are taken with.
+const ROWS_HALF_HEIGHT: (f32, f32) = (0.05, 5.0);
+
 impl Lens {
     /// The camera of a near plane `near` metres away and a vertical field
     /// of view of `fov_y` radians; none unless the plane is a finite
@@ -110,10 +118,52 @@ pub fn note_lens(near: f32, fov_y: f32) {
     }
 }
 
+/// Notes the camera's `rows` the reflections' program reads as it is
+/// recorded, three rows of three whose columns are the rays for the right
+/// edge, the top and the middle of the picture, for the passes after;
+/// rows out of reason are passed over.
+pub fn note_rows(rows: &[f32; 9]) {
+    if let Some(half_height) = rows_half_height(rows) {
+        ROWS.store(half_height.to_bits(), Ordering::Relaxed);
+    }
+}
+
+/// The tangent of half the vertical field of view `rows` give: the top's
+/// ray's length over the middle's; none unless finite and between the
+/// bounds of `ROWS_HALF_HEIGHT`.
+pub fn rows_half_height(rows: &[f32; 9]) -> Option<f32> {
+    let length = |at: usize| {
+        (rows[at] * rows[at] + rows[3 + at] * rows[3 + at] + rows[6 + at] * rows[6 + at]).sqrt()
+    };
+    let (top, middle) = (length(1), length(2));
+    let half_height = top / middle;
+    (half_height.is_finite() && (ROWS_HALF_HEIGHT.0..=ROWS_HALF_HEIGHT.1).contains(&half_height))
+        .then_some(half_height)
+}
+
 /// The camera the passes read depth by: the one the game's last upscale
-/// dispatch named, else [`GAME_LENS`].
-pub fn lens() -> Lens {
-    Lens::unpacked(NAMED.load(Ordering::Relaxed)).unwrap_or(GAME_LENS)
+/// dispatch named; else, with `rows` asked, [`GAME_LENS`]'s near plane and
+/// the field of view the camera's rows last gave, as on the game's own
+/// upscaler on a Series X, which names none; else [`GAME_LENS`].
+pub fn lens(rows: bool) -> Lens {
+    lens_from(
+        NAMED.load(Ordering::Relaxed),
+        ROWS.load(Ordering::Relaxed),
+        rows,
+    )
+}
+
+/// [`lens`] from the camera `named` keeps, the bits of the tangent the
+/// rows gave, 0 for none, and whether `rows` are asked.
+pub fn lens_from(named: u64, rows_bits: u32, rows: bool) -> Lens {
+    Lens::unpacked(named)
+        .or_else(|| {
+            (rows && rows_bits != 0).then(|| Lens {
+                near: GAME_LENS.near,
+                half_height: f32::from_bits(rows_bits),
+            })
+        })
+        .unwrap_or(GAME_LENS)
 }
 
 /// How far a frame's mean moves the slow mean.
