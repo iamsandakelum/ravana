@@ -2,8 +2,11 @@
 //! describes them: the mode each shows, its refresh rate as the exact
 //! fraction it runs at, how it is connected, down to the output technology
 //! Windows gives, the name and maker its EDID gives, and what its EDID says
-//! of variable refresh, read from Windows' copy of it in the registry; and
-//! whether the PC lets frames go out between refreshes. Nothing is changed.
+//! of variable refresh, read from Windows' copy of it in the registry; every
+//! display on the desktop with the modes it lists, as a start chooses among
+//! them; and whether the PC lets frames go out between refreshes. Nothing is
+//! changed but the mode a display shows while the game fills it, by
+//! [`change`].
 
 use windows::Win32::Devices::Display::{
     DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME,
@@ -24,7 +27,11 @@ use windows::core::Interface;
 
 use crate::wide::from_wide;
 
+pub mod change;
 pub mod edid;
+mod monitors;
+
+pub use monitors::{Mode, Modes, Monitor, monitors};
 
 /// Reads of the configuration tried while displays come and go between
 /// sizing the buffers and filling them.
@@ -79,6 +86,32 @@ pub struct Target {
     pub technology: u32,
     /// What its EDID says, when Windows keeps a copy.
     pub edid: Option<edid::Edid>,
+    /// Its monitor device path, such as
+    /// `\\?\DISPLAY#ACR091B#5&34be242&1&UID4352#{...}`; empty when Windows
+    /// does not say.
+    pub path: String,
+}
+
+/// What a display gives of who it is, as the plain values ravana-core's
+/// one constructor of a monitor's identity takes, read here once so the
+/// launcher and the game's process make one identity of a display.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Identity<'a> {
+    /// The name it goes by: Windows' name for it, else its EDID's; empty
+    /// without either.
+    pub name: &'a str,
+    /// Its maker and model as Windows knows them, such as `ACR091B`; empty
+    /// when neither its EDID nor its device path gives them.
+    pub product: String,
+    /// Its EDID's serial descriptor's text; empty without one.
+    pub serial: &'a str,
+    /// The serial number its EDID's base block gives.
+    pub number: Option<u32>,
+    /// The instance of its monitor device path, as [`Target::port`] reads
+    /// it.
+    pub port: &'a str,
+    /// Whether it is the PC's own panel, connected inside the PC.
+    pub built_in: bool,
 }
 
 impl Target {
@@ -86,6 +119,30 @@ impl Target {
     pub fn hertz(&self) -> Option<f64> {
         let (numerator, denominator) = self.refresh;
         (numerator != 0 && denominator != 0).then(|| f64::from(numerator) / f64::from(denominator))
+    }
+
+    /// The instance of its monitor device path, such as
+    /// `5&34be242&1&UID4352`, which tells apart displays of one model on two
+    /// ports; empty when its path has none.
+    pub fn port(&self) -> &str {
+        self.path.split('#').nth(2).unwrap_or_default()
+    }
+
+    /// What it gives of who it is, as [`Identity`] says.
+    pub fn identity(&self) -> Identity<'_> {
+        let edid = self.edid.as_ref();
+        Identity {
+            name: if self.name.is_empty() {
+                edid.map_or("", |edid| edid.name.as_str())
+            } else {
+                self.name.as_str()
+            },
+            product: self.product.as_ref().map_or_else(String::new, Product::id),
+            serial: edid.map_or("", |edid| edid.serial.as_str()),
+            number: edid.and_then(|edid| edid.number),
+            port: self.port(),
+            built_in: self.link == Link::Internal,
+        }
     }
 
     /// How it is wired, as variable refresh cares.
@@ -146,8 +203,15 @@ pub fn target(device: &str, name: &str) -> Option<Target> {
 /// Of `showing`, displays showing one desktop, the one named `name`, else
 /// the first connected from outside, else the first.
 fn pick(showing: Vec<Target>, name: &str) -> Option<Target> {
+    let index = pick_at(&showing, name);
+    showing.into_iter().nth(index)
+}
+
+/// Where [`pick`] finds its display among `showing`: the one named `name`,
+/// else the first connected from outside, else the first.
+fn pick_at(showing: &[Target], name: &str) -> usize {
     let name = name.trim();
-    let index = showing
+    showing
         .iter()
         .position(|target| !name.is_empty() && target.name.eq_ignore_ascii_case(name))
         .or_else(|| {
@@ -155,8 +219,7 @@ fn pick(showing: Vec<Target>, name: &str) -> Option<Target> {
                 .iter()
                 .position(|target| target.link == Link::External)
         })
-        .unwrap_or(0);
-    showing.into_iter().nth(index)
+        .unwrap_or(0)
 }
 
 /// Every active path from a desktop source to a display, and the modes the
@@ -281,6 +344,7 @@ fn describe(path: &DISPLAYCONFIG_PATH_INFO, modes: &[DISPLAYCONFIG_MODE_INFO]) -
         product: named.as_ref().and_then(product),
         technology: technology.0.cast_unsigned(),
         edid: named.as_ref().and_then(edid_of),
+        path: named.map_or_default(|named| from_wide(&named.monitorDevicePath)),
     }
 }
 
@@ -423,6 +487,7 @@ mod tests {
             }),
             technology: 0x8000_0000,
             edid: None,
+            path: String::new(),
         };
         assert!((panel.hertz().unwrap() - 240.0).abs() < 1e-9);
         panel.refresh = (60_000, 1001);
@@ -443,6 +508,7 @@ mod tests {
             product: None,
             technology: 10,
             edid: None,
+            path: String::new(),
         };
         let panel = display(Link::Internal, "NE160QDM-NZC");
         let monitor = display(Link::External, "XZ342CU P");
@@ -501,6 +567,27 @@ mod tests {
         assert_eq!(edid_key("nothing"), None);
     }
 
+    /// A display's port is the instance of its monitor device path, and
+    /// none without one.
+    #[test]
+    fn ports_come_from_device_paths() {
+        let at = |path: &str| Target {
+            size: (1920, 1080),
+            refresh: (60, 1),
+            link: Link::External,
+            name: String::new(),
+            product: None,
+            technology: 10,
+            edid: None,
+            path: String::from(path),
+        };
+        let path =
+            r"\\?\DISPLAY#ABC1234#7&1a2b3c4d&0&UID256#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}";
+        assert_eq!(at(path).port(), "7&1a2b3c4d&0&UID256");
+        assert_eq!(at(r"\\?\DISPLAY#ABC1234").port(), "");
+        assert_eq!(at("").port(), "");
+    }
+
     /// A target's connector comes from its output technology, and its
     /// verdict from its EDID's evidence on that connector: the built-in
     /// panel's continuous range counts on an NVIDIA card, while a FreeSync
@@ -517,6 +604,7 @@ mod tests {
             product: None,
             technology,
             edid: Some(read),
+            path: String::new(),
         };
         let panel = display(
             0x8000_0000,

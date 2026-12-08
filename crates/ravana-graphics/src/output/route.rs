@@ -4,7 +4,10 @@
 //! rate and range kept for the pacing, and the route frames take to it is
 //! logged when it changes: straight out of the swap chain, which needs the
 //! display on the adapter that draws, a window filling it and frames the
-//! desktop does not compose, or composed by the desktop first.
+//! desktop does not compose, or composed by the desktop first. A route
+//! taken in full screen is kept, by the monitor's identity, in the cache
+//! folder's routes file for the launch screen, written on a thread of its
+//! own, and every look is told to the panels' picture rows.
 
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::Graphics::Direct3D12::ID3D12Device;
@@ -14,6 +17,8 @@ use windows::Win32::Graphics::Dxgi::{
 };
 use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
 use windows::core::Interface;
+
+use ravana_core::routes::{self, Route as KeptRoute, Routes, key};
 
 use super::display::{self, Display};
 
@@ -100,6 +105,12 @@ impl Route {
         };
         let way = way(showing, &output, &description);
         let direct = way.direct();
+        super::overlay::screen::tell(super::overlay::screen::Screen {
+            name: screen.name.clone(),
+            size: screen.size,
+            refresh: screen.refresh,
+            direct,
+        });
         let known = self
             .logged
             .as_ref()
@@ -120,9 +131,50 @@ impl Route {
                 composition = ?way.composition,
                 "presented through: {route}"
             );
+            if way.fills {
+                keep_route(device.clone(), screen.adapter.clone(), way);
+            }
             self.logged = Some((direct, device));
         }
         self.screen = Some(screen);
+    }
+}
+
+/// The route frames took to a monitor [`key`] names `monitor` from the
+/// card `card`, as the routes file keeps it.
+fn kept(monitor: String, card: String, way: Way) -> KeptRoute {
+    KeptRoute {
+        monitor,
+        card,
+        direct: way.direct(),
+        same_card: way.same_adapter,
+        fills: way.fills,
+    }
+}
+
+/// Keeps the route `way` frames take from the card `card` to the display
+/// Windows calls `device`, by the monitor's identity, in the cache
+/// folder's routes file, on a thread of its own; nothing for a display
+/// whose record cannot be read.
+fn keep_route(device: String, card: String, way: Way) {
+    let writing = std::thread::Builder::new()
+        .name(String::from("ravana routes"))
+        .spawn(move || {
+            let Some(folder) = crate::pipeline::translation::cache_root() else {
+                return;
+            };
+            let Some(target) = ravana_sys::display::target(&device, "") else {
+                return;
+            };
+            let id = display::identity_of(&target);
+            let path = folder.join(routes::FILE);
+            let routes = Routes::read(&path).with(kept(key(&id), card, way));
+            if let Err(error) = routes.write(&path) {
+                tracing::debug!(target: "d3d12", %error, "the route to the display is not kept");
+            }
+        });
+    if let Err(error) = writing {
+        tracing::debug!(target: "d3d12", %error, "the route to the display is not kept");
     }
 }
 
@@ -161,7 +213,7 @@ mod tests {
         DXGI_FRAME_PRESENTATION_MODE_COMPOSED, DXGI_FRAME_PRESENTATION_MODE_OVERLAY,
     };
 
-    use super::Way;
+    use super::{Way, kept};
 
     /// Frames go straight out only from the adapter that draws to a display
     /// the window fills, and not once the swap chain says they were
@@ -204,5 +256,34 @@ mod tests {
             }
             .direct()
         );
+    }
+
+    /// A route is kept with the monitor and card it went between, whether
+    /// frames went straight out, from the card driving the display, and the
+    /// window covering it.
+    #[test]
+    fn routes_are_kept_as_taken() {
+        let straight = Way {
+            same_adapter: true,
+            fills: true,
+            composition: None,
+        };
+        let route = kept(
+            String::from("Studio 27 (ABC1234) #0a1b2c3d"),
+            String::from("Card A"),
+            straight,
+        );
+        assert_eq!(route.monitor, "Studio 27 (ABC1234) #0a1b2c3d");
+        assert_eq!(route.card, "Card A");
+        assert!(route.direct && route.same_card && route.fills);
+        let across = kept(
+            String::new(),
+            String::new(),
+            Way {
+                same_adapter: false,
+                ..straight
+            },
+        );
+        assert!(!across.direct && !across.same_card && across.fills);
     }
 }

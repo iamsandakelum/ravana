@@ -4,7 +4,9 @@
 //! ids; the DXGI device answers the graphics device's ids, `IUnknown`
 //! among them, with that device, so the two keep one identity. The
 //! adapter describes the console's memory, and the output lists the modes
-//! a console reports for the television it is plugged into.
+//! a console reports for the television it is plugged into: 3840x2160, or
+//! the game's output where Ravana changed the game to make a size its own
+//! table of display modes does not list.
 
 use std::ffi::c_void;
 use std::ops::RangeInclusive;
@@ -27,6 +29,10 @@ static MODE: Text = Text::new("RAVANA_DISPLAY_MODE");
 
 /// A second refresh rate listed besides 60 Hz.
 static REFRESH: Text = Text::new("RAVANA_DISPLAY_REFRESH");
+
+/// The game's output, where Ravana changed the game to make a size its
+/// table of display modes does not list.
+static GAME_OUTPUT: OnceLock<(u32, u32)> = OnceLock::new();
 
 /// The adapter's name.
 const NAME: &str = "Console graphics (Ravana)";
@@ -371,13 +377,30 @@ pub(crate) fn parse_size(text: &str) -> Option<(u32, u32)> {
     (WIDTHS.contains(&size.0) && HEIGHTS.contains(&size.1)).then_some(size)
 }
 
-/// The modes listed, made once: one size, `RAVANA_DISPLAY_MODE` when it
-/// names one within bounds, else 3840x2160, at 60 Hz and at the second
-/// rate `RAVANA_DISPLAY_REFRESH` names, when it is 61 to 240.
+/// Lists `size`, the game's output, as the display's mode: for an output
+/// the game's table of display modes does not list, set before the game
+/// first asks for its modes. A size set already stays.
+pub fn list_output(size: (u32, u32)) {
+    let _ = GAME_OUTPUT.set(size);
+}
+
+/// The size the display's modes list: the one `asked`, the text of
+/// `RAVANA_DISPLAY_MODE`, names when it is within bounds, else `output`,
+/// the game's output where one was listed, else 3840x2160.
+pub(crate) fn listed_size(asked: Option<&str>, output: Option<(u32, u32)>) -> (u32, u32) {
+    asked
+        .and_then(parse_size)
+        .or(output)
+        .unwrap_or(DEFAULT_SIZE)
+}
+
+/// The modes listed, made once: one size, `listed_size`'s, at 60 Hz and
+/// at the second rate `RAVANA_DISPLAY_REFRESH` names, when it is 61 to
+/// 240.
 pub(crate) fn mode_list() -> &'static [Mode] {
     static MODES: OnceLock<Vec<Mode>> = OnceLock::new();
     MODES.get_or_init(|| {
-        let (width, height) = MODE.get().and_then(parse_size).unwrap_or(DEFAULT_SIZE);
+        let (width, height) = listed_size(MODE.get(), GAME_OUTPUT.get().copied());
         let mut rates = vec![BASE_RATE];
         match REFRESH.get().map(|text| text.trim().parse::<u32>()) {
             Some(Ok(rate)) if RATES.contains(&rate) => rates.push(rate),

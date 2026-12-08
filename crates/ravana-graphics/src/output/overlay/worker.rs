@@ -287,6 +287,8 @@ impl Worker {
                 busy: self.figures.0.busy,
                 frame: None,
                 told: told::gather(),
+                screen: super::screen::told(),
+                output: output.map(|output| (output.width, output.height)),
             };
             self.extended = (gathered, Some(now));
         }
@@ -371,7 +373,7 @@ impl Worker {
             let beside = full.as_ref().map_or_default(status::facts);
             let figures = extended::Figures {
                 frame: summary.rate.map(|(_, mean)| mean),
-                ..self.extended.0
+                ..self.extended.0.clone()
             };
             extended::panel(&figures, &beside)
         });
@@ -816,13 +818,14 @@ mod tests {
 
     /// Every panel fits every output whole, alone and with the others, at
     /// every size the settings file offers, at the user's display's scale,
-    /// at a laptop's and at a desktop's: 2560 by 1600, 1920 by 1080, 1280
-    /// by 800, 1280 by 720 and 960 by 540, each inside the output, none
+    /// at a laptop's and at a desktop's: 2560 by 1600, 32:9's 5120 by 1440,
+    /// 21:9's 3440 by 1440 and 2560 by 1080, 1920 by 1080, 1280 by 800,
+    /// 1280 by 720 and 960 by 540, each inside the output, none
     /// over another, nothing cut off, with every figure the panels show
     /// filled in, the extended figures beside the full panel leaving out
-    /// what it shows; on the largest at 168 dots per inch and the medium
-    /// size all fit with every line, the full panel unfolded; and on the
-    /// largest, without the menu, the extended figures fold rather than
+    /// what it shows; on 2560 by 1600 at 168 dots per inch and the medium
+    /// size all fit with every line, the full panel unfolded; and on 2560
+    /// by 1600, without the menu, the extended figures fold rather than
     /// have their letters shrink below the size the full panel gets alone.
     #[test]
     fn fits_every_output() {
@@ -830,6 +833,9 @@ mod tests {
         let alone = scenes::more();
         let outputs = [
             (2_560, 1_600),
+            (5_120, 1_440),
+            (3_440, 1_440),
+            (2_560, 1_080),
             (1_920, 1_080),
             (1_280, 800),
             (1_280, 720),
@@ -889,7 +895,7 @@ mod tests {
                             assert!(apart, "{case}: {rect:?} {other:?}");
                         }
                     }
-                    if (width, dpi, size) == (2_560, 168, PanelSize::Medium) {
+                    if (width, height, dpi, size) == (2_560, 1_600, 168, PanelSize::Medium) {
                         for (panel, built) in [(&plan.full, &full), (&plan.more, more)] {
                             if let Some(panel) = panel {
                                 assert_eq!(panel.lines.len(), built.lines.len(), "{case}");
@@ -900,7 +906,7 @@ mod tests {
                             "{case}"
                         );
                     }
-                    if width == 2_560 && set & 4 != 0 && set & 8 == 0 {
+                    if (width, height) == (2_560, 1_600) && set & 4 != 0 && set & 8 == 0 {
                         assert!(letters >= fold_at, "{case}: {letters} under {fold_at}");
                     }
                 }

@@ -31,7 +31,7 @@ pub(crate) enum Row {
 impl Row {
     /// Every row, top to bottom: the settings, then the BCPack tables, as a
     /// start needs them, then the downloads.
-    pub(crate) const ALL: [Self; 18] = [
+    pub(crate) const ALL: [Self; 21] = [
         Self::Setting(Setting::Preset),
         Self::Setting(Setting::Upscaling),
         Self::Setting(Setting::DlssModel),
@@ -40,6 +40,9 @@ impl Row {
         Self::Setting(Setting::RayTracing),
         Self::Setting(Setting::FrameRate),
         Self::Setting(Setting::Display),
+        Self::Setting(Setting::Monitor),
+        Self::Setting(Setting::Resolution),
+        Self::Setting(Setting::RefreshRate),
         Self::Setting(Setting::Output),
         Self::Setting(Setting::Textures),
         Self::Setting(Setting::CardMemory),
@@ -108,7 +111,7 @@ pub(crate) struct Here<'a> {
     pub(crate) windows_d3d12: Option<u32>,
 }
 
-impl Here<'_> {
+impl<'a> Here<'a> {
     /// How this Windows' own D3D12 stands against the Agility runtime's,
     /// when it is as new or newer, which leaves the runtime nothing to add;
     /// none where it is older or does not read.
@@ -117,10 +120,13 @@ impl Here<'_> {
     }
 
     /// What the settings' values are read against here.
-    pub(crate) fn context(&self) -> Context {
+    pub(crate) fn context(&self) -> Context<'a> {
         Context {
             display: self.pc.display,
             refresh: self.pc.refresh,
+            monitors: &self.pc.monitors,
+            card: self.pc.card_luid,
+            routes: Some(&self.pc.routes),
             card_memory: self.pc.card_memory,
             series: self.pc.series(),
             known: self.known,
@@ -251,6 +257,7 @@ pub(crate) mod tests {
     use ravana_core::choices::{Choice, Setting};
     use ravana_core::display::{DisplayMode, FrameRate, Vrr};
     use ravana_core::graphics::Graphics;
+    use ravana_core::monitor::{Mode, Monitor, MonitorId};
     use ravana_core::settings::Change;
     use ravana_core::{Config, Console, Output};
 
@@ -272,22 +279,117 @@ pub(crate) mod tests {
             output: Output::Auto,
             graphics: Graphics::default(),
             display: DisplayMode::Fullscreen,
+            monitor: None,
+            resolution: None,
+            refresh: None,
             frame_rate: FrameRate::Thirty,
             vrr: Vrr::Auto,
             warm: true,
         }
     }
 
+    /// The LUID of the laptop's RTX card in these tests.
+    pub(crate) const RTX: u64 = 0xA000;
+
+    /// The LUID of the laptop's Intel graphics in these tests.
+    pub(crate) const INTEL: u64 = 0xA001;
+
+    /// A made-up monitor with the identity `id`, called `device` now,
+    /// driven by the card `adapter`, its part of the desktop at `place`, at
+    /// `size` and `hertz`, listing each of `sizes` at that rate, 120 and
+    /// 60 Hz, its native mode the first.
+    pub(crate) fn monitor(
+        id: MonitorId,
+        device: &str,
+        adapter: u64,
+        place: (i32, i32),
+        (size, hertz): ((u32, u32), u32),
+        sizes: &[(u32, u32)],
+    ) -> Monitor {
+        let mut modes: Vec<Mode> = sizes
+            .iter()
+            .flat_map(|&(width, height)| {
+                [hertz, 120, 60].map(|hertz| Mode {
+                    width,
+                    height,
+                    hertz,
+                })
+            })
+            .collect();
+        modes.dedup();
+        Monitor {
+            id,
+            device: String::from(device),
+            adapter,
+            place,
+            size,
+            primary: place == (0, 0),
+            refresh: (hertz, 1),
+            native: modes.first().copied(),
+            modes,
+            vrr: None,
+        }
+    }
+
+    /// The laptop's own panel, 2560x1600 at 240 Hz, which the Intel
+    /// graphics drive at the desktop.
+    pub(crate) fn panel() -> Monitor {
+        monitor(
+            MonitorId::new("NE160QDM-NZC", "BOE0CFB", "", None, "4&10a&0&UID1", true),
+            r"\\.\DISPLAY1",
+            INTEL,
+            (0, 0),
+            ((2560, 1600), 240),
+            &[(2560, 1600), (1920, 1200), (1920, 1080), (1280, 800)],
+        )
+    }
+
+    /// A made-up monitor of 3440x1440 at 100 Hz on a port of the RTX card,
+    /// to the panel's right.
+    pub(crate) fn studio() -> Monitor {
+        monitor(
+            MonitorId::new(
+                "Studio 27",
+                "ABC1234",
+                "A1B2C3D4",
+                None,
+                "5&20b&0&UID7",
+                false,
+            ),
+            r"\\.\DISPLAY2",
+            RTX,
+            (2560, 0),
+            ((3440, 1440), 100),
+            &[(3440, 1440), (2560, 1440), (1920, 1080)],
+        )
+    }
+
+    /// A made-up monitor of 1920x1080 at 75 Hz on a port of the Intel
+    /// graphics, to the panel's left.
+    pub(crate) fn desk() -> Monitor {
+        monitor(
+            MonitorId::new("Desk 24", "DEF5678", "", None, "5&20b&0&UID8", false),
+            r"\\.\DISPLAY3",
+            INTEL,
+            (-1920, 0),
+            ((1920, 1080), 75),
+            &[(1920, 1080), (1280, 720)],
+        )
+    }
+
     /// The laptop this was tested on: an 8 GB RTX 5070 and a 2560x1600
-    /// panel at 240 Hz.
+    /// panel at 240 Hz, its only monitor.
     pub(crate) fn laptop() -> Pc {
         Pc {
             card: Some(String::from("NVIDIA GeForce RTX 5070 Laptop GPU")),
             card_memory: 8 << 30,
+            card_luid: Some(RTX),
             driver: Some(String::from("621.47")),
             driver_old: false,
             display: Some((2560, 1600)),
             refresh: Some(240.0),
+            monitors: vec![panel()],
+            routes: ravana_core::routes::Routes::default(),
         }
     }
 
@@ -375,7 +477,7 @@ pub(crate) mod tests {
             assert_eq!(step(row, &mut config, at, true), NONE, "{row:?}");
         }
         assert_eq!(config, before);
-        assert_eq!(reset(&mut config).len(), 13);
+        assert_eq!(reset(&mut config).len(), 16);
     }
 
     /// The BCPack tables' row reads ready with what they are once they are

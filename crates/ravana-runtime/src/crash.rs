@@ -63,7 +63,7 @@ const ENDING: [(u32, &str); 6] = [
 
 /// Known stops of the supported build, by offset in the title's
 /// executable.
-const KNOWN: [(usize, &str); 8] = [
+const KNOWN: [(usize, &str); 9] = [
     (
         0x221_9650,
         "Series S with a 1920x1080 (DLAA) scene stops at boot",
@@ -88,6 +88,10 @@ const KNOWN: [(usize, &str); 8] = [
     (
         0x247_AF2D,
         "the game's UI pool had more than 2 MiB left after its UI targets: their size differs from the console's",
+    ),
+    (
+        0x56A_2AFD,
+        "the game's UI pool was too small for its UI targets and stage surfaces: their size differs from the one the pool was sized for",
     ),
     (
         0x23C_F683,

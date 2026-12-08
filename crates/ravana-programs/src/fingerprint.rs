@@ -247,6 +247,9 @@ mod tests {
             "RAVANA_OUTPUT",
             "RAVANA_WINDOWED",
             "RAVANA_AMBIENT",
+            "RAVANA_MONITOR",
+            "RAVANA_RESOLUTION",
+            "RAVANA_REFRESH",
         ] {
             assert!(!switch_names().any(|keyed| keyed == name), "{name}");
             let set = fingerprint_with(&options, |asked| {

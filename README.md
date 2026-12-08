@@ -188,17 +188,30 @@ being comfortably playable:
   rate, often 48 Hz, so each frame is shown twice or more, and the range should
   reach at least twice that lowest rate. Where none of this is possible, set
   the display to a multiple of the frame rate.
+- **Monitors.** The launch screen's monitor row picks the monitor the game goes
+  on, a laptop's own panel among them, and its resolution and refresh rate
+  rows that monitor's modes; auto is Windows' main display at its desktop's
+  mode. A monitor chosen is kept by who it is, never by the number Windows
+  gives it, so it is found again after Windows numbers its displays anew or a
+  laptop moves its panel to the other card. While it is not connected the game
+  goes on the main display at its desktop's mode, and the choice waits for it.
 - **Output size.** Like a Series X plugged into your display, the game makes
-  its picture at 2160p, 1440p or 1080p, whichever the display takes, shown
-  pixel for pixel with black bars where the display's shape differs.
-  `output` in `ravana.toml` picks one size for every display. With
-  `--console series-s`, the game makes the Series S's own 1080p picture on
-  every display, and `output` is not used.
+  its picture at the display's own size and shape, from 4:3 to 32:9, shown
+  pixel for pixel, its sides rounded down to whole multiples of 8. A display
+  taller than 2160 lines or with more pixels than 3840x2160 gets the largest
+  picture of its shape within both, scaled up. A display narrower than 4:3,
+  wider than 32:9 or under 720 lines gets 2160p, 1440p or 1080p, whichever it
+  takes, with black bars. `output` in `ravana.toml` picks one size for every
+  display: `2160p`, `1440p`, `1080p` or a size such as `3440x1440`.
+  [`RAVANA_OUTPUT_SHAPE=0`](FLAGS.md#folders-settings-and-the-game) keeps the
+  console's 16:9 sizes with bars. With `--console series-s`, the game makes
+  the Series S's own 1080p picture on every display, and `output` is not used.
 - **Laptops.** On battery, laptops slow their processor and graphics card down.
   With a MUX switch set to the NVIDIA card, or Advanced Optimus, which moves
   the display to the NVIDIA card for games its driver recognises, plugged in
   and with no external display, the NVIDIA card drives the display itself,
-  which is faster and smoother and lets G-SYNC work.
+  which is faster and smoother and lets G-SYNC work. `ravana doctor` and the
+  launch screen say which card drives each display.
 
 </details>
 
@@ -234,9 +247,12 @@ the PC above:
 │               within it                                                      │
 │ » scheduling  not set: Windows' default for this driver applies              │
 ├──────────────────────────────────────────────────────────────────────────────┤
-│ » display 1   2560x1600 @ 240 Hz · NE160QDM-NZC · on the NVIDIA GeForce RTX  │
+│ » display 1   NE160QDM-NZC (BOE0CFB@4&10a&0&UID1, built-in) · 2560x1600 @    │
+│               240 Hz · native 2560x1600 · 42 modes · on the Intel(R) UHD     │
+│               Graphics                                                       │
+│ » path        another card drives it at the desktop: in Ravana's full        │
+│               screen, Advanced Optimus hands it to the NVIDIA GeForce RTX    │
 │               5070 Laptop GPU                                                │
-│ √ path        the card drives a display itself: frames go straight to it     │
 ├──────────────────────────────────────────────────────────────────────────────┤
 │ √ game        D:\Games\MyDump · the folder ravana.exe is in · only read,     │
 │               never written                                                  │
@@ -298,7 +314,9 @@ The commands here are for Command Prompt, in the folder that holds
 
 `doctor` only reads. It reports:
 - your Windows version, processor and memory;
-- what your graphics card supports, and which card is driving your display;
+- what your graphics card supports;
+- each display with its id, its modes, the card driving it and whether
+  frames go straight to it;
 - which playback device the game's sound goes to;
 - whether your dump is the supported build.
 
@@ -382,15 +400,15 @@ saying what was kept, or why nothing was:
 │   preset              performance                  │ upscaling              auto by default │
 │ » upscaling         < auto > · DLSS Performance    │ ● auto                                 │
 │   DLSS model          auto · M                     │   the game's own                       │
-│   sharpening          auto · off · as the console  │   DLAA                       2560x1440 │
-│   frame generation    off                          │   DLSS Quality               1696x960  │
-│   ray tracing         off · no rays                │   DLSS Balanced              1472x832  │
-│   frame rate          30 a second · as the console │   DLSS Performance           1280x720  │
-│   display             fullscreen                   │   DLSS Ultra Performance     853x480   │
-│   output              auto · 2560x1440             │   AMD FSR Native AA          2560x1440 │
-│   textures            auto · on demand             │   AMD FSR Quality            1696x960  │
-│   card memory         auto · 8 GB on this card     │   AMD FSR Balanced           1504x832  │
-│   and 7 more                                       │   and 2 more                           │
+│   sharpening          auto · off · as the console  │   DLAA                       2560x1600 │
+│   frame generation    off                          │   DLSS Quality               1696x1056 │
+│   ray tracing         off · no rays                │   DLSS Balanced              1472x928  │
+│   frame rate          30 a second · as the console │   DLSS Performance           1280x800  │
+│   display             fullscreen                   │   DLSS Ultra Performance     853x533   │
+│   monitor             NE160QDM-NZC                 │   AMD FSR Native AA          2560x1600 │
+│   resolution          auto · 2560x1600             │   AMD FSR Quality            1696x1056 │
+│   refresh rate        auto · 240 Hz                │   AMD FSR Balanced           1504x928  │
+│   and 10 more                                      │   and 2 more                           │
 ├────────────────────────────────────────────────────┴────────────────────────────────────────┤
 │ DLSS draws the scene smaller and NVIDIA's model rebuilds the detail at the output's size;   │
 │ the game's own upscaler is the one the console uses.                                        │
@@ -566,8 +584,11 @@ game_dir = 'D:\Games\MyDump'      # your dump
 
 [game]
 console = "series-x"              # or "series-s"
-output = "auto"                   # or "2160p", "1440p", "1080p"
+output = "auto"                   # or "2160p", "1440p", "1080p", "3440x1440"
 display = "fullscreen"            # or "windowed"
+monitor = "auto"                  # or a monitor as ravana doctor lists it
+resolution = "auto"               # or one of its modes, such as "2560x1440"
+refresh = "auto"                  # or whole hertz, such as 60
 frame_rate = 30                   # or 40, 60, 90, 120, "unlimited"
 motion_blur = "off"               # every key of the game's settings below
 water_reflection_width = "1024"   # is taken here, each with one of its values
@@ -742,6 +763,9 @@ place wins:
 | Ravana's folder | `--home` | [`RAVANA_HOME`](FLAGS.md#folders-settings-and-the-game) | `[paths] home` |
 | Console | `--console` | [`RAVANA_CONSOLE`](FLAGS.md#folders-settings-and-the-game) | `[game] console` |
 | Output size | | [`RAVANA_OUTPUT`](FLAGS.md#folders-settings-and-the-game) | `[game] output` |
+| Monitor | | [`RAVANA_MONITOR`](FLAGS.md#the-window-and-the-picture) | `[game] monitor` |
+| Resolution | | [`RAVANA_RESOLUTION`](FLAGS.md#the-window-and-the-picture) | `[game] resolution` |
+| Refresh rate | | [`RAVANA_REFRESH`](FLAGS.md#the-window-and-the-picture) | `[game] refresh` |
 | Card memory to plan for | | [`RAVANA_VRAM_BUDGET_MB`](FLAGS.md#the-window-and-the-picture), in MB (6144 for 6 GB) | `[graphics] vram_limit`, in GB |
 | Light in dark areas | | [`RAVANA_AMBIENT`](FLAGS.md#light) | `[graphics] dark_areas` |
 | Sharpening of DLSS's picture | | [`RAVANA_SHARPENING`](FLAGS.md#the-window-and-the-picture), 0 to 1 | `[graphics] sharpening` |
@@ -903,7 +927,7 @@ the screen's edge.
 |---|---|
 | <kbd>F1</kbd> | Shows or hides the counter, a small pill in the top left corner: `30 FPS`, the frame rate the game draws, and only while frame generation makes frames `, 61 FG (x2)`, the rate it shows and the frames it shows for each one drawn; its dot is gold at 30 or more, ember below and crimson below 20 |
 | <kbd>F2</kbd> | Shows or hides the full panel |
-| <kbd>F3</kbd> | Shows or hides the extended figures, beside the full panel: where the frame goes, as a bar of the submitting thread's preparing with its longest parts in rows, a list thread's time, the list threads' shared among them, and a call's cost, and the card's busy time; where the card's memory goes, as a bar of textures, the room in their blocks and the pieces resting there until the card is past them, Ravana's buffers on the card, what was made apart and the rest against the budget, the clamps' buffers kept for the next lists, the card's memory Windows moved into the PC's memory for want of budget (spilled, which the card reads over the bus), Ravana's own memory in the PC's memory against all the card reads there, and the copies against Ravana's line on the card; the submission line, with a bar of its thread's time on submissions, presents, page mappings and fences against the frame and how much the questions asked ahead of submissions covered; with the second queue, a bar of the runs on each queue and the waits for each other by reason; what goes up to the card and comes back with the reading from disk and the sends ahead of the lists; what held a frame, with the workers added while the game waits for pipelines and the slots kept on their old pictures; the draws, any left out and the staged views found and made and the scratch slots refused; and with ray tracing on the RT cores, the structure work in the air, its measured cost against the estimate, the slow chunks and the instances that named a structure not built yet |
+| <kbd>F3</kbd> | Shows or hides the extended figures, beside the full panel: where the frame goes, as a bar of the submitting thread's preparing with its longest parts in rows, a list thread's time, the list threads' shared among them, and a call's cost, and the card's busy time; where the card's memory goes, as a bar of textures, the room in their blocks and the pieces resting there until the card is past them, Ravana's buffers on the card, what was made apart and the rest against the budget, the clamps' buffers kept for the next lists, the card's memory Windows moved into the PC's memory for want of budget (spilled, which the card reads over the bus), Ravana's own memory in the PC's memory against all the card reads there, and the copies against Ravana's line on the card; the submission line, with a bar of its thread's time on submissions, presents, page mappings and fences against the frame and how much the questions asked ahead of submissions covered; with the second queue, a bar of the runs on each queue and the waits for each other by reason; what goes up to the card and comes back with the reading from disk and the sends ahead of the lists; what held a frame, with the workers added while the game waits for pipelines and the slots kept on their old pictures; the draws, any left out and the staged views found and made and the scratch slots refused; and with ray tracing on the RT cores, the structure work in the air, its measured cost against the estimate, the slow chunks and the instances that named a structure not built yet; and while the full panel is not beside them, the picture: the output's shape, the monitor frames go to, the mode it shows and the route frames take |
 | <kbd>F4</kbd> | Opens or closes the settings menu, a panel like the others at the top in the middle of the picture, or beside the other panels when they show; on a controller, press both sticks together. While it is open the game gets no keys, mouse or controller |
 
 The full panel stands in the top left corner, about half as wide as it is
@@ -914,8 +938,10 @@ GPU, the submitting thread, the list threads, the card's memory or the PC's;
 the card's busy time, the submitting thread's preparing and one list thread's
 share of the list threads' time, each the time one worker had in the frame)
 and the one thing to cut first in it, such as the submitting thread's longest
-part or the card's largest pool; the console and the game's build; the output,
-the upscaler, the resolution it draws at, frame generation and ray tracing;
+part or the card's largest pool; the console and the game's build; the output
+and its shape, the monitor frames go to, the mode it shows and whether frames
+go straight out to it or Windows composes them first, the upscaler, the
+resolution it draws at, frame generation and ray tracing;
 the milliseconds a frame the card's 3D engine works and its load, how long the
 game waits for the card, the draws a frame and any dropped; the game's memory
 in the PC, without the card's memory Windows also counts in it, the card's

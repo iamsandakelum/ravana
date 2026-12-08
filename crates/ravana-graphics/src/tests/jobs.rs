@@ -18,6 +18,7 @@ use super::method;
 use crate::list::methods;
 use crate::object::S_OK;
 use crate::queue::pages::{self, Batch, Mappers, Range};
+use crate::queue::present::Placement;
 use crate::queue::{self, Description, Present, in_layout, jobs, slot};
 
 /// `ExecuteCommandLists`.
@@ -241,6 +242,7 @@ fn signals_and_waits_keep_their_places() {
         base: None,
         overlay: None,
         parameters: 0,
+        placements: [Placement::NONE; 2],
     };
     jobs::present(second.addr(), shown);
     assert!(
