@@ -174,7 +174,8 @@ fn slot_fills_read_what_their_views_read() {
 }
 
 /// On the card: a list whose submission's value is not on the queue yet
-/// is reset at once, counted as reset ahead of its sending, and one whose
+/// is set aside at once, a fresh list in its place, counted as reset
+/// ahead of its sending, and one whose
 /// value the card has passed is reset with nothing counted; a list taken
 /// for a submission while still recorded is closed and counted, one left
 /// open for the title's next reset is closed uncounted and a closed one is

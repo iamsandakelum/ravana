@@ -176,6 +176,118 @@ fn lists_hold_only_the_slots_their_commands_read() {
     assert_eq!(gone, ((0, 0), 0));
 }
 
+/// The pool the test of lists set aside gives its pooled buffers back to.
+static ASIDE_POOL: std::sync::Mutex<Vec<crate::memory::factory::Buffer>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// Gives `buffer` back to the test's pool, as a list's reset gives back
+/// the pooled buffers it held.
+fn to_aside_pool(buffer: crate::memory::factory::Buffer) {
+    ASIDE_POOL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push(buffer);
+}
+
+/// On the card: a list reset while its submission waits to be sent, its
+/// value handed out and not on the queue, is set aside whole. The pooled
+/// buffer its copy reads is not given back and its scratch slots stay
+/// held, so a new list taking from the same pool and heap meanwhile gets
+/// neither; run afterwards as the sender would, the first list's copy
+/// reads the bytes it was given. Once the card has run it, the next fresh
+/// list's making recycles it: the buffer goes back to the pool and the
+/// slots come back.
+#[test]
+fn lists_reset_before_their_sending_keep_what_they_hold() {
+    use crate::memory::factory::{Kind, make};
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let (made, views) = super::descriptor::heap(0, 1_000, 1, (0, 0));
+    assert_eq!(made, S_OK);
+    let Some(card) = (unsafe { heap_of(views.expose_provenance()) }) else {
+        panic!("no card side of a view heap");
+    };
+    let source = make(host, Kind::Upload, 256).unwrap();
+    unsafe { std::ptr::with_exposed_provenance_mut::<u8>(source.cpu).write_bytes(0x5A, 256) };
+    let back = make(host, Kind::ReadBack, 256).unwrap();
+    let mut first = HostList::fresh(host).unwrap();
+    unsafe {
+        first
+            .list()
+            .CopyBufferRegion(&back.resource, 0, &source.resource, 0, 256);
+    }
+    first.hold_until_reset(source, to_aside_pool);
+    let slot = first.take_slots(&card, 4).unwrap();
+    assert!(first.close().is_ok());
+    let commands = first.command_list();
+    let value = host.number_ahead();
+    first.sent_under(value);
+    let (aside, held) = (crate::list::host::set_aside_count(), card.scratch_held());
+    assert!(first.reset().is_ok());
+    let kept = (
+        crate::list::host::set_aside_count(),
+        card.scratch_held(),
+        ASIDE_POOL
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len(),
+    );
+    let mut second = HostList::fresh(host).unwrap();
+    let reused = ASIDE_POOL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .pop();
+    let other = second.take_slots(&card, 4).unwrap();
+    assert!(host.run_now(&[commands]).is_ok());
+    let read = unsafe {
+        std::slice::from_raw_parts(std::ptr::with_exposed_provenance::<u8>(back.cpu), 256)
+    }
+    .to_vec();
+    let third = HostList::fresh(host).unwrap();
+    let after = (
+        crate::list::host::set_aside_count(),
+        ASIDE_POOL
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len(),
+    );
+    for list in [first, second, third] {
+        list.recycle();
+    }
+    let returned = ASIDE_POOL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .drain(..)
+        .count();
+    drop(card);
+    let release: unsafe extern "system" fn(*mut std::ffi::c_void) -> u32 =
+        unsafe { super::method(views, 0x10) };
+    assert_eq!(unsafe { release(views) }, 0);
+    assert_eq!(
+        kept,
+        (aside + 1, held, 0),
+        "the list's holdings went at its reset"
+    );
+    assert!(
+        reused.is_none(),
+        "a new list took the pooled buffer a waiting submission reads"
+    );
+    assert!(
+        other >= slot + 4 || other + 4 <= slot,
+        "a new list took the waiting list's slots"
+    );
+    assert!(
+        read.iter().all(|&byte| byte == 0x5A),
+        "the first list read other bytes"
+    );
+    assert_eq!(after, (aside, 1));
+    assert_eq!(returned, 1);
+}
+
 /// A small generator of the numbers the ring tests draw from, the same
 /// every run.
 struct Draws(u64);
