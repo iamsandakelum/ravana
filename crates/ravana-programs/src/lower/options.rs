@@ -167,6 +167,11 @@ pub struct LowerSwitches {
     /// constant by a constant step, goes without the round counter that
     /// stops a loop at the stage's limit.
     pub counted_loops: bool,
+    /// Whether a lane boolean every path of which to one end passes last
+    /// through one node is made as that node's and the rest's, joined by
+    /// and for true and by or for false, so the guards of a region share
+    /// the region's part.
+    pub lane_split: bool,
     /// A pixel program's quad-mask form, for the draws the console limits
     /// to some pixels of each 2 by 2 quad: the row of the position the
     /// stage before writes, which the program takes its own in where its
@@ -212,6 +217,7 @@ impl Default for LowerSwitches {
             zero_signs: true,
             handles_once: true,
             counted_loops: true,
+            lane_split: true,
             quad_mask: None,
             colour_exports: ColourExports::default(),
             node_tests: NodeTests::Missed,

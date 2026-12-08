@@ -180,6 +180,7 @@ pub fn lower_switches(read: impl Fn(&str) -> Option<String>) -> LowerSwitches {
         zero_signs: read("RAVANA_ZERO_SIGNS").as_deref() != Some("0"),
         handles_once: read("RAVANA_HANDLES_ONCE").as_deref() != Some("0"),
         counted_loops: read("RAVANA_COUNTED_LOOPS").as_deref() != Some("0"),
+        lane_split: read("RAVANA_LANE_SPLIT").as_deref() != Some("0"),
         node_tests: if one("RAVANA_BVH_BUILDER")
             || read("RAVANA_NODES_MISS").as_deref() == Some("0")
         {

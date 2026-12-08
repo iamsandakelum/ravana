@@ -20,6 +20,7 @@ use super::order::{LdsOrder, lds_order, orders};
 use super::packed::{HalfRows, half_rows};
 use super::slots::Early;
 use super::smem::CodeTable;
+use super::split::Booleans;
 use super::weights::per_vertex_rows;
 use super::{LowerInput, LowerOutput, Refusal};
 use crate::dxil::MeshOutputs;
@@ -38,7 +39,6 @@ use crate::hash::{FastMap, FastSet};
 use crate::isa::Encoding;
 use crate::isa::effects::Register;
 use crate::isa::fields::EXEC;
-use crate::lanes::bdd::Node;
 use crate::lanes::form::LaneForm;
 use crate::lanes::regions::Regions;
 use crate::lift::query::QueryOp;
@@ -160,8 +160,8 @@ pub(super) struct Attempt<'a> {
     /// The place of each descriptor the trace gives, by the instruction
     /// reading it and how.
     pub(super) descriptors: FastMap<(Site, Role), usize>,
-    /// The lane booleans made, by the block made in and the boolean.
-    pub(super) booleans: FastMap<(Block, Node), dxil::Value>,
+    /// The lane booleans made, whole and split.
+    pub(super) booleans: Booleans,
     /// The lane's bit of each vector compare or carry result made, by the
     /// result's low dword.
     pub(super) lane_bits: FastMap<Value, dxil::Value>,
@@ -452,7 +452,7 @@ impl<'a> Attempt<'a> {
             blocks: vec![None; blocks],
             tails: vec![None; blocks],
             place: vec![usize::MAX; blocks],
-            booleans: FastMap::default(),
+            booleans: Booleans::default(),
             lane_bits: FastMap::default(),
             lane_failures: FastMap::default(),
             unchosen: FastMap::default(),
