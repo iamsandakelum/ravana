@@ -129,7 +129,7 @@ impl Output {
     /// This setting made definite, [`Output::Auto`] following `display` by
     /// its own shape when `shape` holds, else by the console's sizes.
     #[must_use]
-    pub fn resolve_shaped(self, display: Option<(u32, u32)>, shape: bool) -> Self {
+    fn resolve_shaped(self, display: Option<(u32, u32)>, shape: bool) -> Self {
         match (self, display) {
             (Self::Auto, Some((width, height))) if shape => Self::own(width, height),
             (Self::Auto, Some((width, height))) => Self::for_display(width, height),

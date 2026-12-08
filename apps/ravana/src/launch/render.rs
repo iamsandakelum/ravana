@@ -2152,18 +2152,18 @@ mod tests {
 │ settings  %LOCALAPPDATA%\\Ravana\\ravana.toml          logs      last start today 14:02 · 2 warnings                │
 ├────────────────────────────────────────────────────┬──────────────────────────────────────────────────────────────┤
 │   preset              performance                  │ upscaling                                    auto by default │
-│ » upscaling         < auto > · DLSS Performance    │ ● auto                       DLSS Performance · 1280x720     │
+│ » upscaling         < auto > · DLSS Performance    │ ● auto                       DLSS Performance · 1280x800     │
 │   DLSS model          auto · M                     │   the game's own             as the console                  │
-│   sharpening          auto · off · as the console  │   DLAA                       2560x1440 · every pixel         │
-│   frame generation    off                          │   DLSS Quality               1696x960 · 44% of the pixels    │
-│   ray tracing         off · no rays                │   DLSS Balanced              1472x832 · 33% of the pixels    │
-│   frame rate          30 a second · as the console │   DLSS Performance           1280x720 · 25% of the pixels    │
-│   display             fullscreen                   │   DLSS Ultra Performance     853x480 · 11% of the pixels     │
-│   output              auto · 2560x1440             │   AMD FSR Native AA          2560x1440 · every pixel         │
-│   textures            auto · on demand             │   AMD FSR Quality            1696x960 · 44% of the pixels    │
-│   card memory         auto · 8 GB on this card     │   AMD FSR Balanced           1504x832 · 34% of the pixels    │
-│   dark areas          0.8 · Ravana's default       │   AMD FSR Performance        1280x720 · 25% of the pixels    │
-│   and 6 more                                       │   AMD FSR Ultra Performance  848x480 · 11% of the pixels     │
+│   sharpening          auto · off · as the console  │   DLAA                       2560x1600 · every pixel         │
+│   frame generation    off                          │   DLSS Quality               1696x1056 · 44% of the pixels   │
+│   ray tracing         off · no rays                │   DLSS Balanced              1472x928 · 33% of the pixels    │
+│   frame rate          30 a second · as the console │   DLSS Performance           1280x800 · 25% of the pixels    │
+│   display             fullscreen                   │   DLSS Ultra Performance     853x533 · 11% of the pixels     │
+│   output              auto · 2560x1600             │   AMD FSR Native AA          2560x1600 · every pixel         │
+│   textures            auto · on demand             │   AMD FSR Quality            1696x1056 · 44% of the pixels   │
+│   card memory         auto · 8 GB on this card     │   AMD FSR Balanced           1504x928 · 34% of the pixels    │
+│   dark areas          0.8 · Ravana's default       │   AMD FSR Performance        1280x800 · 25% of the pixels    │
+│   and 6 more                                       │   AMD FSR Ultra Performance  848x528 · 11% of the pixels     │
 ├────────────────────────────────────────────────────┴──────────────────────────────────────────────────────────────┤
 │ DLSS draws the scene smaller and NVIDIA's model rebuilds the detail at the output's size; the game's own upscaler │
 │ is the one the console uses.                                                                                      │
@@ -2185,14 +2185,14 @@ mod tests {
 │   preset              performance                  │ upscaling              auto by default │
 │ » upscaling         < auto > · DLSS Performance    │ ● auto                                 │
 │   DLSS model          auto · M                     │   the game's own                       │
-│   sharpening          auto · off · as the console  │   DLAA                       2560x1440 │
-│   frame generation    off                          │   DLSS Quality               1696x960  │
-│   ray tracing         off · no rays                │   DLSS Balanced              1472x832  │
-│   frame rate          30 a second · as the console │   DLSS Performance           1280x720  │
-│   display             fullscreen                   │   DLSS Ultra Performance     853x480   │
-│   output              auto · 2560x1440             │   AMD FSR Native AA          2560x1440 │
-│   textures            auto · on demand             │   AMD FSR Quality            1696x960  │
-│   card memory         auto · 8 GB on this card     │   AMD FSR Balanced           1504x832  │
+│   sharpening          auto · off · as the console  │   DLAA                       2560x1600 │
+│   frame generation    off                          │   DLSS Quality               1696x1056 │
+│   ray tracing         off · no rays                │   DLSS Balanced              1472x928  │
+│   frame rate          30 a second · as the console │   DLSS Performance           1280x800  │
+│   display             fullscreen                   │   DLSS Ultra Performance     853x533   │
+│   output              auto · 2560x1600             │   AMD FSR Native AA          2560x1600 │
+│   textures            auto · on demand             │   AMD FSR Quality            1696x1056 │
+│   card memory         auto · 8 GB on this card     │   AMD FSR Balanced           1504x928  │
 │   and 7 more                                       │   and 2 more                           │
 ├────────────────────────────────────────────────────┴────────────────────────────────────────┤
 │ DLSS draws the scene smaller and NVIDIA's model rebuilds the detail at the output's size;   │
@@ -2362,11 +2362,11 @@ mod tests {
         let (row, rays) = (at("dark areas"), at("ray tracing"));
         assert_eq!(
             lines[row],
-            "│   dark areas          0.8 · not with ray tracing   │   AMD FSR Performance        1280x720 · 25% of the pixels    │"
+            "│   dark areas          0.8 · not with ray tracing   │   AMD FSR Performance        1280x800 · 25% of the pixels    │"
         );
         assert_eq!(
             lines[rays],
-            "│   ray tracing         on the RT cores · DXR        │   DLSS Balanced              1472x832 · 33% of the pixels    │"
+            "│   ray tracing         on the RT cores · DXR        │   DLSS Balanced              1472x928 · 33% of the pixels    │"
         );
         for (index, line) in lines
             .iter()
@@ -2975,14 +2975,14 @@ mod tests {
 ├────────────────────────────────────────────────────┬──────────────────────────────────────────────────────────────┤
 │   and 7 more above                                 │ get FSR                                   AMD FSR SDK v2.4.0 │
 │   display             fullscreen                   │ Enter fetches FSR                                            │
-│   output              auto · 2560x1440             │ · about 83 MB from AMD's GitHub                              │
+│   output              auto · 2560x1600             │ · about 83 MB from AMD's GitHub                              │
 │   textures            auto · on demand             │ · every file checked by AMD's signature                      │
 │   card memory         auto · 8 GB on this card     │ · kept in Ravana's data folder                               │
 │   dark areas          0.8 · Ravana's default       │ · then back here saying what was kept                        │
 │   console             Xbox Series X                │ then Enter starts the game                                   │
 │   pipelines           built before play            │ · the 4 saves are backed up first                            │
 ├────────────────────────────────────────────────────┤ · the pipelines are built before play                        │
-│   get BCPack          ready · tables checked       │ · DLSS rebuilds 1280x720 to 2560x1440 with model M           │
+│   get BCPack          ready · tables checked       │ · DLSS rebuilds 1280x800 to 2560x1600 with model M           │
 │   get DLSS            ready · Streamline v2.14.16  │ · DLSS's picture is not sharpened                            │
 │ » get FSR             not here · about 83 MB       │ · fullscreen on the 2560x1600 display                        │
 │   get D3D12           not here · about 3 MB        │ · 30 frames a second, each shown 8 times                     │
@@ -3014,7 +3014,7 @@ mod tests {
 │   Grass shadows                           medium · console   │ · the game is handed 2 of its settings as set here │
 │   Long shadows                            off · console      │ · the 4 saves are backed up first                  │
 │   Particle shadows                        on · console       │ · the pipelines are built before play              │
-│   Soft shadows                            high · console     │ · DLSS rebuilds 1280x720 to 2560x1440 with model M │
+│   Soft shadows                            high · console     │ · DLSS rebuilds 1280x800 to 2560x1600 with model M │
 │   Height-map shadows                      0 · console        │ · DLSS's picture is not sharpened                  │
 │ Lighting                                                     │ · fullscreen on the 2560x1600 display              │
 │   Gamma                                   17                 │ · 30 frames a second, each shown 8 times           │

@@ -174,15 +174,114 @@ mod tests {
 
     use ravana_core::Output;
     use ravana_core::graphics::{DlssMode, FsrMode, Upscaling};
-    use ravana_title::output::{Request, Scene, patches, takes};
+    use ravana_title::identity::KNOWN_BUILDS;
+    use ravana_title::output::{Request, Scene, patches, shape, takes};
     use ravana_title::upscaler::{changes, dlss_bias, holds};
+    use windows::Win32::System::Diagnostics::Debug::FlushInstructionCache;
+    use windows::Win32::System::Memory::{
+        MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READWRITE, PAGE_NOACCESS, VirtualAlloc,
+        VirtualFree,
+    };
+    use windows::Win32::System::Threading::GetCurrentProcess;
 
     use super::scene;
+
+    /// The view class's getter as the game calls it: nothing in, the class
+    /// in `xmm0`.
+    type Class = unsafe extern "system" fn() -> f32;
+
+    /// The 16:9 test as the game calls it: the class in `xmm0`, the answer
+    /// in `al`.
+    type Wide = unsafe extern "system" fn(f32) -> u8;
+
+    /// The span laid out as the known build's image for the class code:
+    /// past its screen's size.
+    const IMAGE_SPAN: usize = 0x0A00_0000;
+
+    /// Where the known build keeps its 16/9, as an offset from the image's
+    /// base.
+    const SIXTEEN_NINE: usize = 0x0615_A1C0;
 
     /// The bytes from `rva` over `length`.
     fn span(rva: u32, length: usize) -> Range<u64> {
         let start = u64::from(rva);
         start..start + u64::try_from(length).unwrap()
+    }
+
+    /// The view class's code and the 16:9 test, as written for a 3440x1440
+    /// output, run at their places in a span laid out as the known build's
+    /// image: the class is the screen's width over its height, read at
+    /// every call, and the game's 16/9 while the height is 0; the test
+    /// holds for a class of 16/9 or wider and fails for a narrower one.
+    #[test]
+    fn the_class_code_runs_as_written() {
+        let written = patches(&Request {
+            size: (3440, 1440),
+            buffers: 2,
+            scene: Scene::Whole,
+            view_shape: true,
+        })
+        .unwrap();
+        let code: Vec<_> = written
+            .iter()
+            .filter(|patch| ["view class getter", "view class", "16:9 test"].contains(&patch.what))
+            .collect();
+        assert_eq!(code.len(), 3);
+        let place = |what: &str| {
+            let patch = code.iter().find(|patch| patch.what == what).unwrap();
+            usize::try_from(patch.rva).unwrap()
+        };
+        let screen = shape(KNOWN_BUILDS[0].blake3).unwrap().screen;
+        let image = unsafe { VirtualAlloc(None, IMAGE_SPAN, MEM_RESERVE, PAGE_NOACCESS) };
+        assert!(!image.is_null());
+        let at = |offset: usize| image.cast::<u8>().wrapping_add(offset);
+        let pages = code
+            .iter()
+            .map(|patch| (usize::try_from(patch.rva).unwrap(), patch.bytes.len()))
+            .chain([(screen, 8), (SIXTEEN_NINE, 4)]);
+        for (offset, length) in pages {
+            let committed = unsafe {
+                VirtualAlloc(
+                    Some(at(offset).cast_const().cast()),
+                    length,
+                    MEM_COMMIT,
+                    PAGE_EXECUTE_READWRITE,
+                )
+            };
+            assert!(!committed.is_null());
+        }
+        for patch in &code {
+            let to = at(usize::try_from(patch.rva).unwrap());
+            unsafe { to.copy_from_nonoverlapping(patch.bytes.as_ptr(), patch.bytes.len()) };
+        }
+        let sixteen_nine = 16.0_f32 / 9.0;
+        unsafe { at(SIXTEEN_NINE).cast::<f32>().write_unaligned(sixteen_nine) };
+        let process = unsafe { GetCurrentProcess() };
+        unsafe { FlushInstructionCache(process, Some(image.cast_const()), IMAGE_SPAN) }.unwrap();
+        let class =
+            unsafe { std::mem::transmute::<usize, Class>(at(place("view class getter")).addr()) };
+        let wide = unsafe { std::mem::transmute::<usize, Wide>(at(place("16:9 test")).addr()) };
+        for (width, height, expected) in [
+            (3440_u32, 1440_u32, 3440.0_f32 / 1440.0),
+            (2560, 1600, 2560.0 / 1600.0),
+            (5120, 1440, 5120.0 / 1440.0),
+            (2560, 0, sixteen_nine),
+        ] {
+            let sides = [width.to_le_bytes(), height.to_le_bytes()].concat();
+            unsafe { at(screen).copy_from_nonoverlapping(sides.as_ptr(), sides.len()) };
+            let found = unsafe { class() };
+            assert_eq!(found.to_bits(), expected.to_bits(), "{width}x{height}");
+        }
+        for (shown, expected) in [
+            (3440.0_f32 / 1440.0, 1),
+            (sixteen_nine, 1),
+            (32.0 / 9.0, 1),
+            (1.6, 0),
+            (4.0 / 3.0, 0),
+        ] {
+            assert_eq!(unsafe { wide(shown) }, expected, "{shown}");
+        }
+        unsafe { VirtualFree(image, 0, MEM_RELEASE) }.unwrap();
     }
 
     /// Only the game's own upscaler has its scene capped, and only with the

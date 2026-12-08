@@ -27,6 +27,9 @@
 //! anything is written: data by its bytes, code by its BLAKE3 hash, so none
 //! of the game's code is kept here. The game's own 3840 by 2160 needs
 //! nothing.
+//!
+//! The places where the known build keeps what it makes of its screen's
+//! shape are listed as well, for a readout of them while it runs.
 
 use std::cmp::Ordering;
 use std::ops::RangeInclusive;
@@ -473,6 +476,57 @@ fn sixteen_nine_test() -> Option<Vec<u8>> {
         .then(&SET_AT_LEAST)
         .then(&[RET])
         .filled(SIXTEEN_NINE_BYTES, INT3)
+}
+
+/// Where a build keeps what it makes of its screen's shape, as offsets
+/// from the image's base.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Shape {
+    /// The screen's width and height, two `u32`s: the stage its menus and
+    /// HUD are laid out on.
+    pub screen: usize,
+    /// The view class as the game stored it, an `f32`.
+    pub stored_class: usize,
+    /// The view class's getter, which takes nothing and gives the class in
+    /// `xmm0`.
+    pub class: usize,
+    /// The output's width over its height as its device settings keep it,
+    /// an `f32`.
+    pub output_aspect: usize,
+    /// The width over the height the game's views are given, an `f32`.
+    pub view_aspect: usize,
+    /// The output size of its device settings, two `u32`s.
+    pub output: usize,
+    /// The size of its UI targets, two `u32`s.
+    pub targets: usize,
+    /// Whether its pillarbox, which brings a wider screen back to 16:9, is
+    /// on: a byte.
+    pub pillarbox: usize,
+    /// The pillarbox's bars, two `f32`s: nothing, then the share of the
+    /// width each side gives up.
+    pub bars: usize,
+}
+
+/// Build 1.0.2.1's.
+const SHAPE_1_0_2_1: Shape = Shape {
+    screen: 0x092D_7924,
+    stored_class: 0x06C3_2270,
+    class: 0x0073_C0D0,
+    output_aspect: 0x0A94_3960,
+    view_aspect: 0x0801_3340,
+    output: 0x0A94_38CC,
+    targets: 0x075E_6FE0,
+    pillarbox: 0x098C_16D5,
+    bars: 0x098C_16D8,
+};
+
+/// Where the build whose executable hashes to `blake3`, any case, keeps
+/// what it makes of its screen's shape; `None` for a build Ravana does not
+/// know.
+#[must_use]
+pub fn shape(blake3: &str) -> Option<&'static Shape> {
+    let build = crate::identity::identify(blake3)?;
+    (build.version == "1.0.2.1").then_some(&SHAPE_1_0_2_1)
 }
 
 /// The changes that give the known build the output `request` asks for:

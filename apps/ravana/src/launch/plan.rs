@@ -622,7 +622,7 @@ mod tests {
             [
                 "no saves to back up yet",
                 "the pipelines are built before play",
-                "the game's own upscaler makes 2560x1440 until D gets DLSS",
+                "the game's own upscaler makes 2560x1600 until D gets DLSS",
                 "no sharpening without DLSS",
                 "fullscreen on the 2560x1600 display",
                 "30 frames a second, each shown 8 times",
@@ -666,7 +666,7 @@ mod tests {
         let steps = start(&chosen, false).steps;
         assert_eq!(
             steps[2].text,
-            "the game's own upscaler makes 2560x1440 until D gets DLSS"
+            "the game's own upscaler makes 2560x1600 until D gets DLSS"
         );
         assert_eq!(steps[3].text, "no sharpening without DLSS");
         assert_eq!(steps[8].text, "no frames generated without DLSS's files");
@@ -674,7 +674,7 @@ mod tests {
         let steps = start(&chosen, false).steps;
         assert_eq!(
             steps[2].text,
-            "DLSS rebuilds 1472x832 to 2560x1440 with model M"
+            "DLSS rebuilds 1472x928 to 2560x1600 with model M"
         );
         assert_eq!(steps[3].text, "DLSS's picture is not sharpened");
         assert_eq!(steps[4].text, "in a window on the 2560x1600 display");
@@ -801,25 +801,25 @@ mod tests {
         chosen.kept = vec![Extra::Dlss];
         assert_eq!(
             start(&chosen, false).steps[2].text,
-            "DLSS rebuilds 1280x720 to 2560x1440 with model M"
+            "DLSS rebuilds 1280x800 to 2560x1600 with model M"
         );
         let mut large = screen();
         large.kept = vec![Extra::Dlss];
         large.pc.card_memory = 12 << 30;
         assert_eq!(
             start(&large, false).steps[2].text,
-            "DLSS rebuilds 1472x832 to 2560x1440 with model M"
+            "DLSS rebuilds 1472x928 to 2560x1600 with model M"
         );
         chosen.pc.card = Some(String::from("NVIDIA GeForce GTX 1660 SUPER"));
         assert_eq!(
             start(&chosen, false).steps[2].text,
-            "the game's own upscaler makes 2560x1440"
+            "the game's own upscaler makes 2560x1600"
         );
         let mut own = screen();
         own.config.graphics.upscaling = Some(Upscaling::Game);
         assert_eq!(
             start(&own, false).steps[2].text,
-            "the game's own upscaler makes 2560x1440"
+            "the game's own upscaler makes 2560x1600"
         );
     }
 

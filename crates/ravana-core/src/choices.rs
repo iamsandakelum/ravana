@@ -1573,18 +1573,18 @@ mod tests {
         assert_eq!(
             read_out(&listed)[..7],
             [
-                "auto | DLSS Performance · 1280x720 · 25% of the pixels",
+                "auto | DLSS Performance · 1280x800 · 25% of the pixels",
                 "the game's own | as the console",
-                "DLAA | 2560x1440 · every pixel",
-                "DLSS Quality | 1696x960 · 44% of the pixels",
-                "*DLSS Balanced | 1472x832 · 33% of the pixels",
-                "DLSS Performance | 1280x720 · 25% of the pixels",
-                "DLSS Ultra Performance | 853x480 · 11% of the pixels",
+                "DLAA | 2560x1600 · every pixel",
+                "DLSS Quality | 1696x1056 · 44% of the pixels",
+                "*DLSS Balanced | 1472x928 · 33% of the pixels",
+                "DLSS Performance | 1280x800 · 25% of the pixels",
+                "DLSS Ultra Performance | 853x533 · 11% of the pixels",
             ]
         );
         assert_eq!(listed.len(), 12);
         assert!(listed.iter().all(|choice| choice.honoured));
-        assert_eq!(listed[4].shown.brief, "1472x832");
+        assert_eq!(listed[4].shown.brief, "1472x928");
         let missing = choices(Setting::Upscaling, &config, laptop());
         assert_eq!(
             missing[3].shown.note_text(),
@@ -1600,11 +1600,11 @@ mod tests {
         assert_eq!(
             read_out(&listed)[7..],
             [
-                "AMD FSR Native AA | 2560x1440 · every pixel",
-                "*AMD FSR Quality | 1696x960 · 44% of the pixels",
-                "AMD FSR Balanced | 1504x832 · 34% of the pixels",
-                "AMD FSR Performance | 1280x720 · 25% of the pixels",
-                "AMD FSR Ultra Performance | 848x480 · 11% of the pixels",
+                "AMD FSR Native AA | 2560x1600 · every pixel",
+                "*AMD FSR Quality | 1696x1056 · 44% of the pixels",
+                "AMD FSR Balanced | 1504x928 · 34% of the pixels",
+                "AMD FSR Performance | 1280x800 · 25% of the pixels",
+                "AMD FSR Ultra Performance | 848x528 · 11% of the pixels",
             ]
         );
         assert!(listed.iter().all(|choice| choice.honoured));
@@ -1644,7 +1644,7 @@ mod tests {
             read(&config, fetched),
             (
                 String::from("auto"),
-                String::from("DLSS Performance · 1280x720 · 25% of the pixels"),
+                String::from("DLSS Performance · 1280x800 · 25% of the pixels"),
                 String::from("DLSS Performance")
             )
         );
@@ -1659,7 +1659,7 @@ mod tests {
         for context in [large, unknown] {
             assert_eq!(
                 read(&config, context).1,
-                "DLSS Balanced · 1472x832 · 33% of the pixels"
+                "DLSS Balanced · 1472x928 · 33% of the pixels"
             );
         }
         assert_eq!(
@@ -1780,7 +1780,7 @@ mod tests {
         assert_eq!(read(Setting::FrameGeneration).len(), 8);
         assert_eq!(
             read(Setting::Output)[0],
-            "*auto | 2560x1440 for this display"
+            "*auto | 2560x1600 for this display"
         );
         let words = |setting| default_words(setting, &config, at);
         assert_eq!(words(Setting::Upscaling), "auto by default");
@@ -1861,7 +1861,7 @@ mod tests {
         let config = config(PathBuf::from("home"));
         let old = laptop();
         let note = |setting| value(setting, &config, old).note_text();
-        assert_eq!(note(Setting::Output), "2560x1440 for this display");
+        assert_eq!(note(Setting::Output), "2560x1600 for this display");
         assert_eq!(note(Setting::Textures), "on demand on this 8 GB card");
         assert_eq!(note(Setting::CardMemory), "8 GB on this card");
         assert_eq!(note(Setting::DarkAreas), "Ravana's default");
@@ -1940,7 +1940,7 @@ mod tests {
         let fetched = Context { dlss: true, ..at };
         assert_eq!(
             shown(Setting::Upscaling, &config, fetched).note_text(),
-            "1696x960 · 44% of the pixels"
+            "1696x1056 · 44% of the pixels"
         );
         let mut fsr = config.clone();
         fsr.graphics.upscaling = Some(Upscaling::Fsr(FsrMode::Quality));
