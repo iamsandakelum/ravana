@@ -4,15 +4,30 @@
 //! time and the sweep runs on the thread that serves the submission line,
 //! which waited for every such release. Whatever is let go is held by
 //! nothing else by then, no list among them, so dropping it a little later
-//! changes nothing but when the memory goes. Past a bound of objects
-//! waiting there, or with no such thread, the caller drops its own.
+//! changes nothing but when the memory goes. With `RAVANA_SWEEP_IN_AIR`,
+//! on unless 0, it is dropped once the card has run every submission
+//! numbered when it was let go, so the sweep need not wait for the
+//! submissions in the air to land: none of them meets memory given back
+//! under it. Past a bound of objects waiting there, or with no such
+//! thread, the caller waits for the card as that thread would and drops
+//! its own.
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Sender};
 
-/// Something let go.
-type Gone = Box<dyn Send>;
+use ravana_core::switches::{Flag, Rule};
+
+use crate::residency::Event;
+
+/// Whether what is let go waits for the card to run every submission
+/// numbered by then, so the sweep runs with submissions in the air:
+/// `RAVANA_SWEEP_IN_AIR`, on unless 0.
+static IN_AIR: Flag = Flag::new("RAVANA_SWEEP_IN_AIR", Rule::OnUnlessZero);
+
+/// Something let go, and the number of the submission the card must have
+/// run before it is dropped, 0 for none.
+type Gone = (u64, Box<dyn Send>);
 
 /// The most objects let go and not dropped yet before callers drop their
 /// own.
@@ -25,9 +40,21 @@ static WAITING: AtomicU64 = AtomicU64::new(0);
 /// missing.
 static DROPPED_HERE: AtomicU64 = AtomicU64::new(0);
 
+/// The number of the submission the card must have run before the
+/// releasing thread drops what it holds now, 0 while that waits for none.
+static AWAITED: AtomicU64 = AtomicU64::new(0);
+
 /// The way to the releasing thread, made with it the first time anything
 /// is let go; none when no thread could be made.
 static RELEASER: OnceLock<Option<Sender<Gone>>> = OnceLock::new();
+
+/// Whether the sweep runs with submissions in the air, what it lets go
+/// waiting on the releasing thread for the card: `RAVANA_SWEEP_IN_AIR`;
+/// never in the tests, whose other hosts hand out numbers the shared
+/// host's card never runs.
+pub fn in_air() -> bool {
+    !cfg!(test) && IN_AIR.on()
+}
 
 /// The releasing thread's way in, the thread started the first time.
 fn releaser() -> Option<&'static Sender<Gone>> {
@@ -37,7 +64,11 @@ fn releaser() -> Option<&'static Sender<Gone>> {
             std::thread::Builder::new()
                 .name("ravana-release".into())
                 .spawn(move || {
-                    for gone in receiver {
+                    let event = Event::new().ok();
+                    for (number, gone) in receiver {
+                        AWAITED.store(number, Ordering::Release);
+                        card_past(number, event.as_ref());
+                        AWAITED.store(0, Ordering::Release);
                         drop(gone);
                         WAITING.fetch_sub(1, Ordering::Relaxed);
                     }
@@ -48,18 +79,45 @@ fn releaser() -> Option<&'static Sender<Gone>> {
         .as_ref()
 }
 
-/// Lets go of `gone` on the releasing thread; here and now while more than
-/// 65,536 objects wait there, or when there is no such thread.
+/// Waits on `event`, or on one made for the wait, until the card has run
+/// every submission up to the one numbered `number`; at once for 0, with
+/// no host, or once it has.
+fn card_past(number: u64, event: Option<&Event>) {
+    let Some(host) = crate::host::made().filter(|host| number > 0 && host.finished() < number)
+    else {
+        return;
+    };
+    let made = event.is_none().then(Event::new).and_then(Result::ok);
+    if let Some(event) = event.or(made.as_ref()) {
+        host.wait_for(number, event);
+    }
+}
+
+/// Lets go of `gone` on the releasing thread, with `RAVANA_SWEEP_IN_AIR`
+/// once the card has run every submission numbered now; past the bound of
+/// objects waiting there, or with no such thread, the caller waits for the
+/// card itself and drops it here and now.
 pub fn elsewhere(gone: impl Send + 'static) {
+    let number = if in_air() { crate::host::numbered() } else { 0 };
+    after(number, gone);
+}
+
+/// Lets go of `gone` on the releasing thread once the card has run every
+/// submission up to the one numbered `number`, 0 for none; while more than
+/// 65,536 objects wait there, or when there is no such thread, the caller
+/// waits for the card itself and drops it here and now.
+pub(crate) fn after(number: u64, gone: impl Send + 'static) {
     let Some(sender) = releaser().filter(|_| WAITING.load(Ordering::Relaxed) < MOST_WAITING) else {
         DROPPED_HERE.fetch_add(1, Ordering::Relaxed);
+        card_past(number, None);
         drop(gone);
         return;
     };
     WAITING.fetch_add(1, Ordering::Relaxed);
-    if let Err(back) = sender.send(Box::new(gone)) {
+    if let Err(back) = sender.send((number, Box::new(gone))) {
         WAITING.fetch_sub(1, Ordering::Relaxed);
         DROPPED_HERE.fetch_add(1, Ordering::Relaxed);
+        card_past(number, None);
         drop(back.0);
     }
 }
@@ -71,6 +129,13 @@ pub fn counts() -> (u64, u64) {
         WAITING.load(Ordering::Relaxed),
         DROPPED_HERE.load(Ordering::Relaxed),
     )
+}
+
+/// The number of the submission the card must have run before the
+/// releasing thread drops what it holds now, 0 while that waits for none.
+#[cfg(test)]
+pub(crate) fn awaited() -> u64 {
+    AWAITED.load(Ordering::Acquire)
 }
 
 #[cfg(test)]

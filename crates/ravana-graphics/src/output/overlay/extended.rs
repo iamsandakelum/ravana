@@ -667,9 +667,10 @@ fn draws(panel: &mut Panel, second: &Second, (staged, scratch): (Option<Staged>,
 /// took most; the heap buffer passes' milliseconds a frame with the slots
 /// they looked at; the read-back objects' landings a frame and their
 /// milliseconds; the relay's milliseconds a frame landing flights with the
-/// lag to their signals; and the line's milliseconds a frame waiting while
-/// the flights held as many lists as it lets fly. Milliseconds over
-/// [`OFF_LONG_MS`] are ember.
+/// lag to their signals; the line's milliseconds a frame waiting while
+/// the flights held as many lists as it lets fly; and those it waited for
+/// them to land for the sweep, with the objects let go and not dropped
+/// yet. Milliseconds over [`OFF_LONG_MS`] are ember.
 fn off_line(panel: &mut Panel, told: &Told) {
     panel.heading("OFF THE LINE");
     let tone = |ms: f64| if ms > OFF_LONG_MS { EMBER } else { VALUE };
@@ -708,6 +709,18 @@ fn off_line(panel: &mut Panel, told: &Told) {
         milliseconds(relay.crowded, tone(relay.crowded))
     });
     panel.row("CROWDED WAITS", crowded);
+    let sweep = told.relay.map_or_else(dash, |relay| {
+        let mut right = milliseconds(relay.sweep, tone(relay.sweep));
+        right.push(span(
+            &format!(
+                " · {} TO FREE",
+                super::status::thousands(count(relay.to_free))
+            ),
+            DIM,
+        ));
+        right
+    });
+    panel.row("SWEEP WAITS", sweep);
 }
 
 /// Adds the title's ray-tracing structures built on the host: the most
@@ -1273,9 +1286,10 @@ mod tests {
     /// The work off the line as its lines told it: the write watch's calls
     /// with the caller that took most, the buffer passes with their slots,
     /// the read-back landings a frame with their milliseconds, the relay's
-    /// landing with the lag to its signals, and the waits with the most
-    /// lists in the air, ember past two milliseconds; a dash for each part
-    /// not told, and no group while none is.
+    /// landing with the lag to its signals, the waits with the most lists
+    /// in the air, and the sweep's waits with the objects let go and not
+    /// dropped yet, ember past two milliseconds; a dash for each part not
+    /// told, and no group while none is.
     #[test]
     fn shows_the_work_off_the_line() {
         let told = panel(&told_figures(), &[]);
@@ -1296,13 +1310,29 @@ mod tests {
             "2.4 MS · LAG 0.3 MS"
         );
         assert_eq!(joined(right_of(&told, "CROWDED WAITS")), "0.0 MS");
+        assert_eq!(
+            joined(right_of(&told, "SWEEP WAITS")),
+            "0.0 MS · 214 TO FREE"
+        );
         assert_eq!(right_of(&told, "WRITE WATCH")[0].colour, EMBER);
         assert_eq!(right_of(&told, "CROWDED WAITS")[0].colour, VALUE);
+        let mut swept = told_figures();
+        if let Some(relay) = swept.told.relay.as_mut() {
+            relay.sweep = 23.5;
+            relay.to_free = 1_812.0;
+        }
+        let swept = panel(&swept, &[]);
+        assert_eq!(
+            joined(right_of(&swept, "SWEEP WAITS")),
+            "23.5 MS · 1,812 TO FREE"
+        );
+        assert_eq!(right_of(&swept, "SWEEP WAITS")[0].colour, EMBER);
         let mut one = figures();
         one.told.passes = scenes::told().passes;
         let one = panel(&one, &[]);
         assert_eq!(joined(right_of(&one, "WRITE WATCH")), "-");
         assert_eq!(joined(right_of(&one, "RELAY LANDING")), "-");
+        assert_eq!(joined(right_of(&one, "SWEEP WAITS")), "-");
         assert!(!titles(&panel(&figures(), &[])).contains(&String::from("OFF THE LINE")));
     }
 

@@ -304,6 +304,17 @@ pub enum Held {
     Registry(Arc<crate::resource::events::hosted::Hosted>),
 }
 
+impl Held {
+    /// Whether nothing but this holds what it keeps alive.
+    fn alone(&self) -> bool {
+        match self {
+            Self::Texture(texture) => Arc::strong_count(texture) == 1,
+            Self::Memory(memory) => Arc::strong_count(memory) == 1,
+            Self::Registry(hosted) => Arc::strong_count(hosted) == 1,
+        }
+    }
+}
+
 impl PcHeap {
     /// The host heap.
     pub fn heap(&self) -> &ID3D12DescriptorHeap {
@@ -464,10 +475,11 @@ impl PcHeap {
     }
 
     /// Keeps `held` alive for as long as slot `slot` names it, letting go
-    /// of what the slot held before, spec 05 3.12 step 7.6; nothing kept
-    /// for none. A list keeps what its own scratch slots show itself
-    /// ([`HostList::keep_shown`]); one held here is counted, so the slots'
-    /// give-back lets it go.
+    /// of what the slot held before, spec 05 3.12 step 7.6, on the
+    /// releasing thread when nothing else holds it, as a submission in the
+    /// air may read it still; nothing kept for none. A list keeps what its
+    /// own scratch slots show itself ([`HostList::keep_shown`]); one held
+    /// here is counted, so the slots' give-back lets it go.
     pub fn hold(&self, slot: u32, held: Option<Held>) {
         let Some(map) = self.held.get(shard(slot)) else {
             return;
@@ -491,7 +503,9 @@ impl PcHeap {
                 _ => {}
             }
         }
-        drop(before);
+        if let Some(before) = before.filter(Held::alone) {
+            crate::resource::release::elsewhere(before);
+        }
     }
 
     /// The gate of slot `slot`, held while the slot is made or made null;

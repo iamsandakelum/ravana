@@ -124,6 +124,8 @@ pub(super) const fn told() -> Told {
             landing: 2.4,
             lag: 0.3,
             crowded: 0.0,
+            sweep: 0.0,
+            to_free: 214.0,
         }),
         sweep: Some(Sweep {
             sweeps: 2.0,
