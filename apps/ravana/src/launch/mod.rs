@@ -464,7 +464,9 @@ fn start(config: &Config) -> Result<ExitCode> {
 }
 
 /// The screen for `config`, the game found, its saves and the downloads
-/// here read, its first setting this build honours chosen; and where the
+/// here read, the BCPack tables put in place as a start would put them,
+/// from the copy this program carries or a file left where a download
+/// lands, its first setting this build honours chosen; and where the
 /// game's build comes once read.
 fn open(config: &Config) -> (Screen, Receiver<Build>) {
     let found = find_game(config);
@@ -480,7 +482,7 @@ fn open(config: &Config) -> (Screen, Receiver<Build>) {
         Some((_, executable)) => (Build::Reading, read_build(executable.clone())),
         None => (Build::Unread, mpsc::channel().1),
     };
-    let tables = crate::tables::ready(config);
+    let tables = crate::tables::ensure(config) != Found::Missing;
     let screen = Screen {
         config: config.clone(),
         pc: Pc::look(),
