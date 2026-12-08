@@ -104,9 +104,45 @@ fn per_frame<const N: usize>(totals: [u64; N], last: &[AtomicU64; N], frames: u6
     })
 }
 
-/// The counts the speaker reads: those of [`Why`] but the unmade, then the
-/// build queue's calls left out, still being made and refused.
-fn spoken() -> [u64; WHYS + 2] {
+/// The names of the counts [`spoken`] gives, in its order.
+pub const SPOKEN: [&str; WHYS + 2] = [
+    "builder",
+    "no_pipeline",
+    "misfit",
+    "uncopied",
+    "unclamped",
+    "unbound",
+    "unrecorded",
+    "unsigned",
+    "indirect_mesh",
+    "left_out",
+    "being_made",
+    "refused",
+];
+
+/// The calls dropped between the totals `before` and `after`, as
+/// [`spoken`] gives them, in words: each why that dropped any, with how
+/// many; `none` where none did.
+pub fn dropped_words(before: &[u64; WHYS + 2], after: &[u64; WHYS + 2]) -> String {
+    let words: Vec<String> = SPOKEN
+        .iter()
+        .zip(before.iter().zip(after))
+        .filter_map(|(name, (&before, &after))| {
+            let dropped = after.saturating_sub(before);
+            (dropped > 0).then(|| format!("{name}={dropped}"))
+        })
+        .collect();
+    if words.is_empty() {
+        String::from("none")
+    } else {
+        words.join(" ")
+    }
+}
+
+/// The counts the speaker reads, and the frame records and the frame watch
+/// take: those of [`Why`] but the unmade, then the build queue's calls left
+/// out, still being made and refused, each since the run began.
+pub fn spoken() -> [u64; WHYS + 2] {
     let counts = totals();
     let [left_out, being_made, refused] = [
         build_queue::dropped_left_out(),
@@ -157,7 +193,20 @@ fn speak(frames: u64, _long: bool) {
 mod tests {
     use std::sync::atomic::AtomicU64;
 
-    use super::{ALL, Why, per_frame};
+    use super::{ALL, SPOKEN, Why, dropped_words, per_frame};
+
+    /// The calls dropped between two totals read as each why that dropped
+    /// any with how many, in the order spoken; none reads as none.
+    #[test]
+    fn drops_between_totals_read_as_words() {
+        let before = [0_u64; SPOKEN.len()];
+        let mut after = before;
+        assert_eq!(dropped_words(&before, &after), "none");
+        after[5] = 407;
+        after[10] = 3;
+        assert_eq!(dropped_words(&before, &after), "unbound=407 being_made=3");
+        assert_eq!(dropped_words(&after, &after), "none");
+    }
 
     /// Each why has a place of its own, in the order of the type.
     #[test]

@@ -362,7 +362,15 @@ fn send_ahead(host: &Host) -> (Option<HostList>, Option<crate::resource::tokens:
     });
     (
         registry,
-        timed_ahead(Ahead::Tokens, || crate::resource::tokens::send(host)),
+        timed_ahead(Ahead::Tokens, || {
+            let started = Instant::now();
+            let sent = crate::resource::tokens::send(host);
+            crate::output::frame_records::add(
+                crate::output::frame_records::Event::Drain,
+                started.elapsed(),
+            );
+            sent
+        }),
     )
 }
 
@@ -418,6 +426,39 @@ impl Run {
     /// Whether nothing is to run.
     pub fn is_empty(&self) -> bool {
         self.order.is_empty()
+    }
+
+    /// Notes the game's queue at `queue` as the one its lists are sent on,
+    /// for the card's time by queue; nothing while the card's time is not
+    /// stamped.
+    pub fn sent_on(&mut self, queue: usize) {
+        if !crate::output::card_times::on() {
+            return;
+        }
+        for side in &mut self.sides {
+            side.host.sent_on(queue);
+        }
+    }
+
+    /// The game's queue its lists were noted as sent on, 0 for none.
+    fn sent_queue(&self) -> usize {
+        self.sides
+            .iter()
+            .map(|side| side.host.sent_queue())
+            .find(|&queue| queue != 0)
+            .unwrap_or(0)
+    }
+
+    /// Notes the game's queue its lists were sent on for `lists`, Ravana's
+    /// own sent for them; nothing while the card's time is not stamped.
+    fn sent_with(&self, lists: &mut [HostList]) {
+        if !crate::output::card_times::on() {
+            return;
+        }
+        let queue = self.sent_queue();
+        for list in lists {
+            list.sent_on(queue);
+        }
     }
 
     /// Runs the lists in order on `host`'s queue and waits for them: what
@@ -668,7 +709,7 @@ impl Run {
     /// each list did to the book of ray-tracing structures, sent in the
     /// order they go to the queue; each list's budget of clamps, the buffer
     /// objects its lists used under open locks, each taken once for all of
-    /// them with `RAVANA_OPEN_USES_ONCE=1`, else once for each list, the
+    /// them, or once for each list with `RAVANA_OPEN_USES_ONCE=0`, the
     /// repeats counted either way, and the registry's and the streamed
     /// levels' sends, as [`send_ahead`] gives them.
     fn ahead(
@@ -744,8 +785,9 @@ impl Run {
     /// submission's lists, so the buffers take it from their common
     /// states, copies each take's part from its copy into the buffer
     /// shaders bind of the copy refreshed, each part once, counted. The
-    /// list, to keep with the lead-ins until the submission has landed;
-    /// none when there is nothing to copy or no list can be had.
+    /// list, to keep with the lead-ins until the submission has landed,
+    /// noted as sent on its lists' queue; none when there is nothing to copy
+    /// or no list can be had.
     fn overlay_takes(&self, host: &Host) -> Option<HostList> {
         let mut parts: Vec<Overlay> = Vec::new();
         for step in self.sides.iter().flat_map(|side| side.host.steps()) {
@@ -792,6 +834,7 @@ impl Run {
         list.close().ok()?;
         host.queue_lists(&[list.command_list()]);
         crate::memory::taken::overlaid(count, bytes);
+        self.sent_with(std::slice::from_mut(&mut list));
         Some(list)
     }
 
@@ -817,7 +860,8 @@ impl Run {
     /// of submissions prepared together beginning at each place of `order`
     /// in `parts`. With `RAVANA_JOIN_LEAD_INS` a part's lead-ins go into
     /// one list in front of its first list where the order lets them,
-    /// [`Shared`]; any other stays in front of its own list.
+    /// [`Shared`]; any other stays in front of its own list. The lead-ins
+    /// are noted as sent on its lists' queue.
     fn lead_ins(&self, host: &Host, parts: &[usize]) -> LeadIns {
         let mut made = LeadIns::default();
         let placed: Vec<(usize, &HostList)> = self
@@ -867,6 +911,7 @@ impl Run {
             (recording - staging, recording.elapsed()),
             (leads, placed.len(), joined),
         );
+        self.sent_with(&mut made.leads);
         made
     }
 

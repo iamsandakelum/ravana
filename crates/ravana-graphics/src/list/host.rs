@@ -2181,6 +2181,17 @@ impl HostList {
         &self.list
     }
 
+    /// Notes the game's queue at `queue` as the one it is sent on, for its
+    /// stamps of the card's clock.
+    pub fn sent_on(&mut self, queue: usize) {
+        crate::output::card_times::queued(&mut self.card_times, queue);
+    }
+
+    /// The game's queue it was noted as sent on, 0 for none.
+    pub fn sent_queue(&self) -> usize {
+        crate::output::card_times::queue_of(self.card_times.as_ref())
+    }
+
     /// Its number, which its name for the removal records holds.
     pub const fn number(&self) -> u64 {
         self.number

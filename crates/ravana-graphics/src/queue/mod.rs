@@ -559,8 +559,9 @@ unsafe extern "system" fn execute(this: *mut c_void, count: u32, lists: *const *
             .unwrap_or(titles.len())
     };
     if first > 0 {
-        let run = handoff::whole(&titles[..first], host);
+        let mut run = handoff::whole(&titles[..first], host);
         if !run.is_empty() {
+            run.sent_on(this.addr());
             run.run(host);
         }
     }
@@ -571,9 +572,10 @@ unsafe extern "system" fn execute(this: *mut c_void, count: u32, lists: *const *
             tracing::debug!(target: "d3d12", lists = titles.len() - first, parts = entries.len(), waits, "a submission goes behind its waits");
         }
         let mut held = queue.held.lock().unwrap_or_else(PoisonError::into_inner);
-        for (waits, run) in entries {
+        for (waits, mut run) in entries {
             held.extend(waits.into_iter().map(fallback::memory));
             if !run.is_empty() {
+                run.sent_on(this.addr());
                 held.push(Held::Run(run));
             }
         }

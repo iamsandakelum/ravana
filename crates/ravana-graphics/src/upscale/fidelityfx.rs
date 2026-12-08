@@ -103,8 +103,17 @@ const CALL_RESET: usize = 0x198;
 /// The near plane, then the far plane and the vertical field of view.
 const CALL_NEAR: usize = 0x19C;
 
+/// The vertical field of view, in radians.
+const CALL_FOV: usize = 0x1A4;
+
+/// How far the vertical field of view may move from one upscaling to the
+/// next, in radians, before the history starts again: the rule of the
+/// Series X console's own temporal upscaler, which its FidelityFX path
+/// lacks.
+const FOV_JUMP: f32 = 0.2;
+
 /// An upscaler the game made.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 struct Made {
     /// Its creation flags.
     flags: u32,
@@ -115,6 +124,27 @@ struct Made {
     /// Made at the shipped sizes instead, for DLSS: the game's own must
     /// not run on it at the sizes asked.
     fitted: bool,
+    /// The vertical field of view of its last upscaling, 0 before the
+    /// first, as the console's temporal upscaler starts.
+    fov: f32,
+}
+
+/// Upscalings whose history the console's field-of-view rule started
+/// again, the game asking for no reset, since the last time asked.
+static FOV_RESETS: AtomicU64 = AtomicU64::new(0);
+
+/// Whether the history starts again by the console's own rule on a Series
+/// X: the vertical field of view moved from `last` to `fov` by more than
+/// [`FOV_JUMP`]; a move to or from NaN never does, as the console's
+/// unordered compare.
+pub(super) fn fov_jumped(last: f32, fov: f32) -> bool {
+    (last - fov).abs() > FOV_JUMP
+}
+
+/// Upscalings whose history the console's field-of-view rule started again
+/// since the last time asked.
+pub fn fov_resets_since() -> u64 {
+    FOV_RESETS.swap(0, Ordering::Relaxed)
 }
 
 /// The upscalers the game made, by context.
@@ -302,6 +332,7 @@ unsafe extern "C" fn create(
                 render,
                 output,
                 fitted,
+                fov: 0.0,
             },
         )
     });
@@ -366,7 +397,12 @@ unsafe extern "C" fn query(context: *mut *mut c_void, description: *mut u64) -> 
 /// it at this place of the game's list and the game's own does not run;
 /// one it refuses on an upscaler made at the shipped sizes is a plain scale
 /// instead, as the game's own cannot run at the sizes asked; any other
-/// runs the game's own.
+/// runs the game's own. On a Series X, whose console upscales through its
+/// own temporal upscaler, that upscaler's rule is kept: the history starts
+/// again when the field of view moved more than [`FOV_JUMP`] since the
+/// upscaler's last upscaling, for DLSS in its constants and for FSR in the
+/// copied dispatch's reset. The dispatch's depth is noted for the frame
+/// watch, which finds the sky in it.
 unsafe extern "C" fn dispatch(context: *mut *mut c_void, description: *mut u64) -> u32 {
     let Some(theirs) = theirs(4) else {
         return BAD_PARAMETER;
@@ -379,10 +415,22 @@ unsafe extern "C" fn dispatch(context: *mut *mut c_void, description: *mut u64) 
         return unsafe { theirs(context, description) };
     }
     let handle = unsafe { context.read() }.addr();
-    let Some(upscaler) = made(|made| made.get(&handle).copied()) else {
+    let fov = unsafe { real(description, CALL_FOV) };
+    let Some((upscaler, last_fov)) = made(|made| {
+        made.get_mut(&handle)
+            .map(|held| (*held, std::mem::replace(&mut held.fov, fov)))
+    }) else {
         return unsafe { theirs(context, description) };
     };
-    let request = unsafe { request_at(description, upscaler) };
+    let mut request = unsafe { request_at(description, upscaler) };
+    unsafe { crate::output::frame_watch::note_depth(request.textures[record::DEPTH].0) };
+    let jumped = crate::console() == ravana_core::Console::SeriesX
+        && !request.view.reset
+        && fov_jumped(last_fov, fov);
+    if jumped {
+        request.view.reset = true;
+        FOV_RESETS.fetch_add(1, Ordering::Relaxed);
+    }
     let lens = request.view.planes_in_order();
     crate::draw::fill_light::passes::note_lens(lens.near, lens.fov_y);
     PRE_EXPOSURE.store(
@@ -390,7 +438,10 @@ unsafe extern "C" fn dispatch(context: *mut *mut c_void, description: *mut u64) 
         Ordering::Relaxed,
     );
     let outcome = if fsr_runs() {
-        let call = unsafe { ffx::UpscaleCall::of_game(description) };
+        let mut call = unsafe { ffx::UpscaleCall::of_game(description) };
+        if jumped {
+            call.set_reset();
+        }
         let asked = (upscaler.flags, upscaler.render, upscaler.output);
         fsr::take(&request, handle, asked, &call)
     } else {
@@ -437,7 +488,7 @@ unsafe fn request_at(call: *const u64, upscaler: Made) -> Request {
         },
         near,
         far,
-        fov_y: unsafe { real(call, CALL_NEAR + 8) },
+        fov_y: unsafe { real(call, CALL_FOV) },
         reset: unsafe { call.cast::<u8>().wrapping_add(CALL_RESET).read() } != 0,
         flags: upscaler.flags,
     };

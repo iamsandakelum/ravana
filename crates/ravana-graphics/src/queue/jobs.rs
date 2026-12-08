@@ -24,7 +24,11 @@
 //! fence waits met already or by a signal taken along, signals, set once
 //! it has run, and submissions that read nothing it writes, up to
 //! `RAVANA_JOIN_PARTS` submissions (8) and `RAVANA_JOIN_LISTS` lists (48),
-//! prepared as one and each still sent in a call of its own. The line
+//! prepared as one and each still sent in a call of its own; with
+//! `RAVANA_JOIN_QUEUES` on unless 0 it then takes along, by the same rule, the first
+//! entries of other queues that are free submissions given before the
+//! first present in the line, as every title queue runs on the one host
+//! queue that draws. The line
 //! runs while `RAVANA_SUBMIT_LINE` is not 0 and waits are honoured and cut
 //! at; otherwise the title's threads run their work, holding it behind
 //! waits queue by queue.
@@ -82,6 +86,36 @@ static JOIN_LISTS: Number = Number::new("RAVANA_JOIN_LISTS");
 
 /// [`JOIN_LISTS`] when unset.
 const JOIN_LISTS_DEFAULT: usize = 48;
+
+/// Whether a submission also takes along the first entries of other title
+/// queues that are free submissions given before the first present in the
+/// line, under the same rule as its own queue's: `RAVANA_JOIN_QUEUES`, on
+/// unless 0. Every title queue runs on the one host queue that draws.
+#[cfg_attr(
+    test,
+    expect(dead_code, reason = "tests join other queues only as each test says")
+)]
+static JOIN_QUEUES: Flag = Flag::new("RAVANA_JOIN_QUEUES", Rule::OnUnlessZero);
+
+#[cfg(test)]
+thread_local! {
+    /// What the tests take [`across_on`] to say on their thread.
+    pub(crate) static ACROSS_TESTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether submissions take along other queues' first entries,
+/// `RAVANA_JOIN_QUEUES` on unless 0; in tests only as the test on the
+/// thread says.
+fn across_on() -> bool {
+    #[cfg(test)]
+    {
+        ACROSS_TESTED.get()
+    }
+    #[cfg(not(test))]
+    {
+        JOIN_QUEUES.on()
+    }
+}
 
 /// Which of Ravana's threads keep to the fast cores of a processor that
 /// mixes core kinds: `RAVANA_FAST_CORES`.
@@ -149,10 +183,13 @@ enum Count {
     Groups,
     /// Calls putting lists on the queue that draws.
     QueueCalls,
+    /// Submissions of another queue than their group's first prepared
+    /// together with it, `RAVANA_JOIN_QUEUES`.
+    Across,
 }
 
 /// The kinds counted.
-const COUNTS: usize = 13;
+const COUNTS: usize = 14;
 
 /// Counts a call that put lists on the queue that draws, for the line.
 pub fn note_queue_call() {
@@ -193,9 +230,11 @@ enum Work {
     },
     /// PC lists to run in order.
     Run(Run),
-    /// Submissions of one queue prepared as one, spec 03's joined parts:
+    /// Submissions prepared as one, spec 03's joined parts, of one queue
+    /// and, with `RAVANA_JOIN_QUEUES` on, of the first entries of others:
     /// their lists, where in their order each part after the first begins,
-    /// and the signals taken along, set once they have run.
+    /// the signals taken along, set once they have run, and the other
+    /// queues whose submissions were taken along.
     Joined {
         /// The lists.
         run: Run,
@@ -203,6 +242,9 @@ enum Work {
         parts: Vec<usize>,
         /// The signals taken along.
         signals: Vec<(FenceHold, u64)>,
+        /// The other queues whose submissions were taken along, by
+        /// address.
+        others: Vec<usize>,
     },
     /// A signal of a fence to a value.
     Signal {
@@ -261,12 +303,13 @@ impl Work {
         }
     }
 
-    /// Whether `next`, the following work of the same queue, may be taken
-    /// along into this submission, spec 03's joined parts, at most `most`
-    /// parts and `most_lists` lists: a memory wait this one's lists meet
-    /// once they have run, or memory and flights meet already; a fence
-    /// wait met already or by a signal taken along; a signal; a submission
-    /// this one may be prepared with. Nothing for anything else.
+    /// Whether `next`, the following work of the same queue or the first
+    /// entry of another, may be taken along into this submission, spec
+    /// 03's joined parts, at most `most` parts and `most_lists` lists: a
+    /// memory wait this one's lists meet once they have run, or memory and
+    /// flights meet already; a fence wait met already or by a signal taken
+    /// along; a signal; a submission this one may be prepared with.
+    /// Nothing for anything else.
     fn takes(&self, next: &Self, (most, most_lists): (usize, usize)) -> bool {
         let (run, parts, signals): (&Run, usize, &[(FenceHold, u64)]) = match self {
             Self::Run(run) => (run, 0, &[]),
@@ -274,6 +317,7 @@ impl Work {
                 run,
                 parts,
                 signals,
+                ..
             } => (run, parts.len(), signals),
             _ => return false,
         };
@@ -379,7 +423,9 @@ impl LineWork for LineJob {
 
     fn take_along(&mut self, next: Self) -> Result<bool, Self> {
         let most = joins();
-        if most.0 < 2 || next.queue != self.queue || !self.work.takes(&next.work, most) {
+        let across = next.queue != self.queue;
+        let allowed = !across || (across_on() && matches!(next.work, Work::Run(_)));
+        if most.0 < 2 || !allowed || !self.work.takes(&next.work, most) {
             return Err(next);
         }
         if matches!(self.work, Work::Run(_)) {
@@ -387,12 +433,14 @@ impl LineWork for LineJob {
                 run: Run::default(),
                 parts: Vec::new(),
                 signals: Vec::new(),
+                others: Vec::new(),
             };
             if let Work::Run(run) = std::mem::replace(&mut self.work, placeholder) {
                 self.work = Work::Joined {
                     run,
                     parts: Vec::new(),
                     signals: Vec::new(),
+                    others: Vec::new(),
                 };
             }
         }
@@ -400,6 +448,7 @@ impl LineWork for LineJob {
             run,
             parts,
             signals,
+            others,
         } = &mut self.work
         else {
             return Err(next);
@@ -408,6 +457,12 @@ impl LineWork for LineJob {
             Work::Run(more) => {
                 parts.push(run.join(more));
                 tally(Count::Joined, 1);
+                if across {
+                    tally(Count::Across, 1);
+                    if !others.contains(&next.queue) {
+                        others.push(next.queue);
+                    }
+                }
                 Ok(true)
             }
             Work::Signal { fence, value } => {
@@ -417,6 +472,10 @@ impl LineWork for LineJob {
             Work::Fence { .. } | Work::Memory { .. } => Ok(false),
             work => Err(Self::new(next.queue, work)),
         }
+    }
+
+    fn joins_queues(&self) -> bool {
+        across_on() && joins().0 > 1 && matches!(self.work, Work::Run(_) | Work::Joined { .. })
     }
 
     fn is_placeholder(&self) -> bool {
@@ -478,17 +537,20 @@ impl LineWork for LineJob {
         let holding = work.holding_since(last_done(queue));
         match work {
             Work::Fence { .. } | Work::Memory { .. } | Work::Lists { .. } => {}
-            Work::Run(run) => {
+            Work::Run(mut run) => {
+                run.sent_on(queue);
                 if let Some(host) = crate::host::made() {
                     run.run(host);
                 }
                 UNDONE.fetch_sub(1, Ordering::AcqRel);
             }
             Work::Joined {
-                run,
+                mut run,
                 parts,
                 signals,
+                others,
             } => {
+                run.sent_on(queue);
                 if let Some(host) = crate::host::made() {
                     run.run_parts(host, &parts);
                 }
@@ -499,6 +561,10 @@ impl LineWork for LineJob {
                 UNDONE.fetch_sub(joined.saturating_add(1), Ordering::AcqRel);
                 for (held, value) in signals {
                     unsafe { fence::set(held.at(), value) };
+                }
+                let done = Instant::now();
+                for other in others {
+                    note_done(other, done);
                 }
             }
             Work::Signal { fence: held, value } => unsafe { fence::set(held.at(), value) },
@@ -515,6 +581,10 @@ impl LineWork for LineJob {
         }
         note_done(queue, done);
         tally_since(Count::Working, began);
+        crate::output::frame_records::add(
+            crate::output::frame_records::Event::Line,
+            began.elapsed(),
+        );
     }
 }
 
@@ -875,9 +945,10 @@ pub(crate) fn drain() {
 /// average and at its most, the time its thread worked, the time the
 /// title's threads waited for room, at presents and in drains, the
 /// drains, the waits passed at presents, and the submissions prepared
-/// alone, those others were joined to and those joined to them, the depth
-/// and the times handed to Ravana's extended figures while they show;
-/// nothing when nothing went.
+/// alone, those others were joined to and those joined to them, of those
+/// the ones of another queue than their group's first, the depth and the
+/// times handed to Ravana's extended figures while they show; nothing when
+/// nothing went.
 #[expect(
     clippy::cast_precision_loss,
     reason = "a second's counts and microseconds are far below 2^52"
@@ -921,6 +992,7 @@ fn speak(frames: u64, _long: bool) {
         ),
         groups = format_args!("{:.1}", per(Count::Groups)),
         joined = format_args!("{:.1}", per(Count::Joined)),
+        across = format_args!("{:.1}", per(Count::Across)),
         queue_calls = format_args!("{:.1}", per(Count::QueueCalls)),
         "the submission line, a frame"
     );

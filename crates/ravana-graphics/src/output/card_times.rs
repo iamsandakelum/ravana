@@ -13,14 +13,22 @@
 //! itself as such, apart from the start of the title's lists, and the
 //! title's barriers before a list's first work stand as a stretch of their
 //! own, so a list's start tells only what is left. The line counts the
-//! lists started and the lead-ins a frame. Off, a call of work costs one
+//! lists started and the lead-ins a frame. Each list's stamps carry the
+//! game's queue it was sent on, and a second line tells the card's time by
+//! queue, its kind and address, with the lists a frame. With
+//! `RAVANA_CARD_TIMES_WINDOW=seconds,length`, every program's card time by
+//! the game's render phase, phases told apart with `RAVANA_PHASE_TIMES=1`,
+//! is summed from that many seconds after the game opens its input for that
+//! long and written at the window's end to `card-times-<process>.tsv` in the
+//! logs folder, a line a phase and program. Off, a call of work costs one
 //! load of the switch.
 
 use std::collections::HashMap;
+use std::io::Write as _;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
-use ravana_core::switches::{Flag, Rule};
+use ravana_core::switches::{Flag, Rule, Text};
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_QUERY_HEAP_DESC, D3D12_QUERY_HEAP_TYPE_TIMESTAMP, D3D12_QUERY_TYPE_TIMESTAMP,
     ID3D12GraphicsCommandList, ID3D12QueryHeap,
@@ -33,6 +41,14 @@ use crate::pipeline::host_build::HostPipeline;
 /// Whether lists stamp the card's clock by program: `RAVANA_CARD_TIMES`,
 /// only when 1.
 static TIMES: Flag = Flag::new("RAVANA_CARD_TIMES", Rule::OnlyIfOne);
+
+/// From when, in seconds after the game opens its input, and for how long
+/// every program's card time by phase is summed and written out:
+/// `RAVANA_CARD_TIMES_WINDOW`, as `seconds,length`.
+static WINDOW: Text = Text::new("RAVANA_CARD_TIMES_WINDOW");
+
+/// The window [`WINDOW`] asks for, once read.
+static ASKED: OnceLock<Option<(f64, f64)>> = OnceLock::new();
 
 #[cfg(test)]
 thread_local! {
@@ -127,6 +143,8 @@ pub struct Stamps {
     phases: Vec<u16>,
     /// Whether the stamps were resolved as the list closed.
     resolved: bool,
+    /// The game's queue the list was sent on, by address; 0 before it was.
+    queue: usize,
 }
 
 /// Slabs given back.
@@ -134,6 +152,26 @@ static SLABS: Mutex<Vec<Slab>> = Mutex::new(Vec::new());
 
 /// Ticks and calls by program since the last line.
 static TOTALS: Mutex<Option<HashMap<String, (u64, u64)>>> = Mutex::new(None);
+
+/// Ticks and lists by the game's queue they were sent on, by address,
+/// since the last line.
+static QUEUES: Mutex<Option<HashMap<usize, (u64, u64)>>> = Mutex::new(None);
+
+/// What the window of `RAVANA_CARD_TIMES_WINDOW` has summed.
+#[derive(Debug, Default)]
+struct Window {
+    /// Whether it has begun.
+    begun: bool,
+    /// Whether it is over and written out.
+    over: bool,
+    /// The frames it held.
+    frames: u64,
+    /// Ticks and calls by phase and program.
+    totals: HashMap<(u16, String), (u64, u64)>,
+}
+
+/// The window's sums.
+static WINDOWED: Mutex<Option<Window>> = Mutex::new(None);
 
 /// The longest list and the longest stretch of one program the card ran
 /// since the last line, as [`Longest`] keeps them.
@@ -260,6 +298,7 @@ pub fn work(
             stretches: Vec::new(),
             phases: Vec::new(),
             resolved: false,
+            queue: 0,
         });
         if !TELLING.swap(true, Ordering::Relaxed) {
             crate::output::meter::add_speaker(speak);
@@ -318,6 +357,37 @@ pub fn close(list: &ID3D12GraphicsCommandList, stamps: &mut Option<Stamps>) {
     stamps.resolved = true;
 }
 
+/// Notes that the list whose stamps are `stamps` is sent on the game's
+/// queue at `queue`; nothing for a list that stamped nothing.
+pub fn queued(stamps: &mut Option<Stamps>, queue: usize) {
+    if let Some(stamps) = stamps.as_mut() {
+        stamps.queue = queue;
+    }
+}
+
+/// The game's queue the list whose stamps are `stamps` was noted as sent
+/// on, 0 for none.
+pub fn queue_of(stamps: Option<&Stamps>) -> usize {
+    stamps.map_or(0, |stamps| stamps.queue)
+}
+
+/// The ticks of each stretch between the stamps `ticks`, with its phase
+/// from `phases` and its program and calls from `stretches`, as
+/// [`stretches`] counts them.
+pub fn phased(
+    ticks: &[u64],
+    stretches: &[(String, u64)],
+    phases: &[u16],
+) -> Vec<(u16, String, u64, u64)> {
+    stretches
+        .iter()
+        .zip(phases)
+        .zip(ticks.windows(2))
+        .filter(|(_, pair)| pair[0] != 0 && pair[1] >= pair[0])
+        .map(|(((name, calls), &phase), pair)| (phase, name.clone(), pair[1] - pair[0], *calls))
+        .collect()
+}
+
 /// The ticks of each stretch between the stamps `ticks`, the stretch's
 /// program and calls from `stretches`: a stretch whose stamps were never
 /// written or run backwards counts nothing.
@@ -350,12 +420,37 @@ pub fn landed(stamps: Stamps) {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .take_in(&ticks, &spans);
-        let mut totals = TOTALS.lock().unwrap_or_else(PoisonError::into_inner);
-        let totals = totals.get_or_insert_with(HashMap::new);
-        for (name, spent, calls) in spans {
-            let total = totals.entry(name).or_default();
-            total.0 += spent;
-            total.1 += calls;
+        let worked: u64 = spans.iter().map(|(_, spent, _)| spent).sum();
+        {
+            let mut queues = QUEUES.lock().unwrap_or_else(PoisonError::into_inner);
+            let queue = queues
+                .get_or_insert_with(HashMap::new)
+                .entry(stamps.queue)
+                .or_default();
+            queue.0 += worked;
+            queue.1 += 1;
+        }
+        {
+            let mut totals = TOTALS.lock().unwrap_or_else(PoisonError::into_inner);
+            let totals = totals.get_or_insert_with(HashMap::new);
+            for (name, spent, calls) in spans {
+                let total = totals.entry(name).or_default();
+                total.0 += spent;
+                total.1 += calls;
+            }
+        }
+        if window_asked().is_some() {
+            let mut windowed = WINDOWED.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(window) = windowed
+                .as_mut()
+                .filter(|window| window.begun && !window.over)
+            {
+                for (phase, name, spent, calls) in phased(&ticks, &named, &stamps.phases) {
+                    let total = window.totals.entry((phase, name)).or_default();
+                    total.0 += spent;
+                    total.1 += calls;
+                }
+            }
         }
         phase_ticks(&ticks, &stamps.phases);
     }
@@ -401,16 +496,23 @@ pub fn top<S: std::hash::BuildHasher>(
 
 /// Says, a frame over the second's `frames`, the forty programs the card
 /// spent longest on with their milliseconds, calls and share of the card
-/// time measured, and the lists started and lead-ins stamped; nothing in a
-/// second with none.
+/// time measured, and the lists started and lead-ins stamped, then the
+/// card's time by the game's queue; nothing in a second with none. The
+/// window of `RAVANA_CARD_TIMES_WINDOW` is followed first.
 #[expect(
     clippy::cast_precision_loss,
     reason = "a second's ticks, calls and frames are far below 2^52"
 )]
 fn speak(frames: u64, _long: bool) {
+    follow_window(frames);
     let counted = STARTS
         .each_ref()
         .map(|count| count.swap(0, Ordering::Relaxed));
+    let queues = QUEUES
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .take()
+        .unwrap_or_default();
     let Some(totals) = TOTALS.lock().unwrap_or_else(PoisonError::into_inner).take() else {
         return;
     };
@@ -436,6 +538,165 @@ fn speak(frames: u64, _long: bool) {
     let longest = std::mem::take(&mut *LONGEST.lock().unwrap_or_else(PoisonError::into_inner));
     let (stretch, program, calls) = longest.stretch;
     tracing::info!(target: "d3d12", list_ms = format_args!("{:.1}", longest.list as f64 / ticks_in_a_ms), stretch_ms = format_args!("{:.1}", stretch as f64 / ticks_in_a_ms), program = %program, calls, "the card's longest list and longest stretch of one program in the second (RAVANA_CARD_TIMES)");
+    if !queues.is_empty() {
+        let rows: Vec<String> = by_queue(&queues)
+            .into_iter()
+            .map(|(address, ticks, lists)| {
+                format!(
+                    "{}: {:.2} ms {:.1} lists",
+                    queue_name(address, crate::queue::registry::kind(address)),
+                    ticks as f64 / ticks_in_a_ms / frames,
+                    lists as f64 / frames
+                )
+            })
+            .collect();
+        tracing::info!(target: "d3d12", queues = %rows.join("; "), "the card's time by the game's queue its lists were sent on, a frame (RAVANA_CARD_TIMES)");
+    }
+}
+
+/// The queues of `queues`, each with its ticks and lists, the card's
+/// longest first, ties by address.
+pub fn by_queue<S: std::hash::BuildHasher>(
+    queues: &HashMap<usize, (u64, u64), S>,
+) -> Vec<(usize, u64, u64)> {
+    let mut all: Vec<(usize, u64, u64)> = queues
+        .iter()
+        .map(|(&address, &(ticks, lists))| (address, ticks, lists))
+        .collect();
+    all.sort_unstable_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+    all
+}
+
+/// The game's queue at `address` in words: the kind of list it runs, `kind`
+/// as the registry knows it, and its address; lists sent on none of the
+/// game's queues as such, and a queue let go since as gone.
+pub fn queue_name(address: usize, kind: Option<u32>) -> String {
+    if address == 0 {
+        return String::from("on no queue of the game's");
+    }
+    let kind = match kind {
+        Some(0) => "direct",
+        Some(1) => "bundle",
+        Some(2) => "compute",
+        Some(3) => "copy",
+        Some(_) => "other",
+        None => "gone",
+    };
+    format!("{kind} {address:#x}")
+}
+
+/// The start and the length, in seconds, `text` asks a window for, as
+/// `seconds,length`; none for anything else or for no length.
+pub fn window_of(text: &str) -> Option<(f64, f64)> {
+    let (from, length) = text.split_once(',')?;
+    let from = from.trim().parse::<f64>().ok()?;
+    let length = length.trim().parse::<f64>().ok()?;
+    (from.is_finite() && from >= 0.0 && length.is_finite() && length > 0.0)
+        .then_some((from, length))
+}
+
+/// The window `RAVANA_CARD_TIMES_WINDOW` asks for, read once.
+fn window_asked() -> Option<(f64, f64)> {
+    *ASKED.get_or_init(|| WINDOW.get().and_then(window_of))
+}
+
+/// The window's lines, `frames` frames over, the card's clock at
+/// `ticks_in_a_ms`: the first naming the fields, then a line a phase and
+/// program, the card's longest first, with milliseconds and calls a frame
+/// and the share of the window's card time; `-` for no phase.
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "a window's ticks, calls and frames are far below 2^52"
+)]
+pub fn window_lines<S: std::hash::BuildHasher>(
+    totals: &HashMap<(u16, String), (u64, u64), S>,
+    frames: u64,
+    ticks_in_a_ms: f64,
+) -> Vec<String> {
+    let all: u64 = totals.values().map(|&(ticks, _)| ticks).sum();
+    let frames = frames.max(1) as f64;
+    let mut rows: Vec<(u16, &str, u64, u64)> = totals
+        .iter()
+        .map(|((phase, program), &(ticks, calls))| (*phase, program.as_str(), ticks, calls))
+        .collect();
+    rows.sort_unstable_by(|a, b| b.2.cmp(&a.2).then(a.0.cmp(&b.0)).then(a.1.cmp(b.1)));
+    let mut lines = vec![String::from("phase\tprogram\tms\tcalls\tshare")];
+    for (phase, program, ticks, calls) in rows {
+        let phase = if phase == crate::phase::NONE {
+            String::from("-")
+        } else {
+            phase.to_string()
+        };
+        lines.push(format!(
+            "{phase}\t{program}\t{:.3}\t{:.1}\t{:.2}",
+            ticks as f64 / ticks_in_a_ms / frames,
+            calls as f64 / frames,
+            ticks as f64 * 100.0 / all.max(1) as f64
+        ));
+    }
+    lines
+}
+
+/// Each meter second of `frames` frames: the window begun once its time
+/// came, its frames counted while it runs, and written out once it is over;
+/// nothing without a window asked for.
+fn follow_window(frames: u64) {
+    let Some((from, length)) = window_asked() else {
+        return;
+    };
+    let Some(since) = crate::output::capture::since_opened().map(|since| since.as_secs_f64())
+    else {
+        return;
+    };
+    let mut windowed = WINDOWED.lock().unwrap_or_else(PoisonError::into_inner);
+    let window = windowed.get_or_insert_with(Window::default);
+    if window.over || since < from {
+        return;
+    }
+    if !window.begun {
+        window.begun = true;
+        tracing::info!(target: "d3d12", from, length, "every program's card time by phase is summed from here (RAVANA_CARD_TIMES_WINDOW)");
+        return;
+    }
+    window.frames += frames;
+    if since < from + length {
+        return;
+    }
+    window.over = true;
+    let totals = std::mem::take(&mut window.totals);
+    let frames = window.frames;
+    drop(windowed);
+    write_window(&window_lines(&totals, frames, ticks_in_a_ms()), frames);
+}
+
+/// Writes the window's `lines`, of `frames` frames, to
+/// `card-times-<process>.tsv` in the logs folder, said either way.
+fn write_window(lines: &[String], frames: u64) {
+    let config = match ravana_core::Config::load(&ravana_core::ConfigOverrides::default()) {
+        Ok(config) => config,
+        Err(error) => {
+            tracing::warn!(target: "d3d12", %error, "the card times of the window could not be written");
+            return;
+        }
+    };
+    let path = config
+        .logs_dir()
+        .join(format!("card-times-{}.tsv", std::process::id()));
+    let written = std::fs::File::create(&path).and_then(|file| {
+        let mut out = std::io::BufWriter::new(file);
+        for line in lines {
+            writeln!(out, "{line}")?;
+        }
+        out.flush()
+    });
+    match written {
+        Ok(()) => {
+            tracing::info!(target: "d3d12", path = %path.display(), frames, rows = lines.len().saturating_sub(1), "every program's card time by phase over the window is written (RAVANA_CARD_TIMES_WINDOW)");
+        }
+        Err(error) => {
+            tracing::warn!(target: "d3d12", %error, path = %path.display(), "the card times of the window could not be written");
+        }
+    }
 }
 
 /// The card's clock ticks in a millisecond, read from the host's queue

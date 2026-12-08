@@ -156,6 +156,25 @@ fn the_game_s_dispatch_is_copied_whole() {
     assert_eq!(call.sharpening().0, before[0x188] != 0);
 }
 
+/// A copied dispatch's history started again sets its reset byte at
+/// 0x198 to 1 and no other byte, and reads back as starting again.
+#[test]
+fn a_copied_dispatch_starts_its_history_again() {
+    let game = vec![0_u64; UPSCALE_BYTES / 8];
+    let mut call = unsafe { UpscaleCall::of_game(game.as_ptr()) };
+    assert!(!call.reset());
+    call.set_reset();
+    assert!(call.reset());
+    let after = call.bytes();
+    assert_eq!(after[0x198], 1);
+    assert!(
+        after
+            .iter()
+            .enumerate()
+            .all(|(at, &byte)| at == 0x198 || byte == 0)
+    );
+}
+
 /// DXGI's formats read as AMD's DX12 header pairs them, a depth format as
 /// the colour its depth reads as and one the header leaves out as unknown,
 /// each format once.
