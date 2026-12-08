@@ -14,7 +14,7 @@ use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
 
 use super::copy_slots::{pattern, title_texture};
 use super::method;
-use crate::list::handoff::{Run, Side, last_lead_ins, last_state_only};
+use crate::list::handoff::{Run, Side, WHOLE_TESTED, last_lead_ins, last_state_only};
 use crate::list::host::HostList;
 use crate::memory::factory::{Kind, make};
 use crate::resource::copies::{Ask, PcTexture, ask_upload, copy_of};
@@ -145,6 +145,87 @@ fn a_submission_shares_the_lead_ins_its_order_lets_it() {
     drop((one, two));
     assert_eq!((release(first), release(second)), (0, 0));
     drop((first_memory, second_memory));
+}
+
+/// The lead-ins of a submission of two parts on `host`, joined across them
+/// as `whole` says: the first part's lists read a texture each, the second
+/// part's first list a third texture and its second the first again; the
+/// lead-in lists made, the lists that might have had one and those joined,
+/// and the rows each list read.
+fn two_parts(host: &crate::host::Host, whole: bool) -> ((usize, usize, usize), Vec<Vec<u8>>) {
+    let rows = [pattern(5), pattern(60), pattern(120)];
+    let titles = rows.clone().map(|rows| title_texture(&rows));
+    let bytes = u64::from(PITCH * ROWS);
+    let backs = [0; 4].map(|_| make(host, Kind::ReadBack, bytes).unwrap());
+    let mut lists: Vec<HostList> = (0..4).map(|_| HostList::fresh(host).unwrap()).collect();
+    for (list, (_, texture)) in lists.iter_mut().zip(&titles) {
+        assert!(unsafe { ask_upload(list, texture.expose_provenance()) });
+    }
+    let copies = titles.each_ref().map(|(_, texture)| {
+        unsafe { copy_of(texture.expose_provenance(), Ask::Peek) }
+            .map(|(copy, _)| copy)
+            .unwrap()
+    });
+    for (at, which) in [0, 1, 2, 0].into_iter().enumerate() {
+        copy_out(&mut lists[at], &copies[which], &backs[at].resource);
+    }
+    let sides = lists
+        .into_iter()
+        .map(|mut list| {
+            assert!(list.close().is_ok());
+            Side {
+                host: list,
+                uploads: Vec::new(),
+            }
+        })
+        .collect();
+    WHOLE_TESTED.set(Some(whole));
+    Run {
+        sides,
+        order: vec![0, 1, 2, 3],
+    }
+    .run_parts(host, &[2]);
+    WHOLE_TESTED.set(None);
+    let made = last_lead_ins();
+    let read = backs
+        .iter()
+        .map(|back| {
+            let from = std::ptr::with_exposed_provenance::<u8>(back.cpu);
+            unsafe { std::slice::from_raw_parts(from, usize::try_from(bytes).unwrap()) }.to_vec()
+        })
+        .collect();
+    drop(copies);
+    for (memory, texture) in titles {
+        assert_eq!(release(texture), 0);
+        drop(memory);
+    }
+    (made, read)
+}
+
+/// On WARP or the card, a submission of two parts, its first part's lists
+/// reading a texture each, its second's first list a third texture and
+/// its second the first again: with the lead-ins joined across the parts,
+/// the three lists' uploads go into one lead-in list in front of the whole
+/// submission, as no list before them names their textures, where one
+/// went in front of each part before; either way every list reads its
+/// texture's rows.
+#[test]
+fn lead_ins_join_across_a_submissions_parts() {
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    ravana_sys::probe::install();
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    crate::list::flights::force(false);
+    let expected = [pattern(5), pattern(60), pattern(120), pattern(5)].to_vec();
+    let (whole, read_whole) = two_parts(host, true);
+    let (apart, read_apart) = two_parts(host, false);
+    assert_eq!(whole, (1, 4, 3));
+    assert_eq!(apart, (2, 4, 3));
+    assert_eq!(read_whole, expected);
+    assert_eq!(read_apart, expected);
 }
 
 /// On WARP or the card, a submission of three lists, the second given

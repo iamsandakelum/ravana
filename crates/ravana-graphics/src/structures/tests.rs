@@ -3,8 +3,9 @@
 //! the card, levels built, updated, copied and refused, built from the
 //! console's packed indices and quantised positions, ended as the title
 //! gives their memory back, compacted, the reasons an instance names
-//! none, and instances named before the card built their bottom level;
-//! each card test ends with the debug layer, when it is on, having said
+//! none, instances named before the card built their bottom level, and
+//! held builds built from their inputs as they were at their call; each
+//! card test ends with the debug layer, when it is on, having said
 //! nothing.
 
 use std::collections::BTreeMap;
@@ -13,19 +14,25 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::{
+    D3D12_GPU_VIRTUAL_ADDRESS_AND_STRIDE,
     D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_CURRENT_SIZE,
     D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC, D3D12_RAYTRACING_GEOMETRY_DESC,
-    D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES,
+    D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC, D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES,
 };
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
 
 use super::book::submitted;
+use super::budget::Keeping;
+use super::decode::{Read, Unpack};
+use super::frozen::Snapshot;
 use super::nameless::Why;
 use super::slabs::{Need, beyond, fitting, give_range, let_go, scratch_size, take_range};
 use super::{
     ALLOW_COMPACTION, ALLOW_UPDATE, BLOCKS, BOOK, BUILDS, COMPACTED, COPIED_FLOATS, COPIED_INDICES,
     COUNTS, GIVEN, Inputs, Instances, Job, PAST, Positions, Ready, Refusal, TOP_ALIKE, TOP_BUILDS,
     TOP_INSTANCES, Triangles, UNCOMPACTED, UNPACKED_INDICES, UNPACKED_POSITIONS, UPDATE, UPDATES,
-    at, block_made, bounded_transform, given_back, overlapping, record_copy, record_jobs, shape_of,
+    at, block_made, bounded_transform, given_back, keeping, overlapping, record_copy, record_given,
+    record_jobs, shape_of,
 };
 use crate::list::host::HostList;
 use crate::memory::factory::{Kind, make};
@@ -728,6 +735,132 @@ fn triangles_are_copied_on_the_card() {
     assert_eq!(crate::removal::layer_messages(host.device()), None);
 }
 
+/// A build made ready reads its passes' bytes and the positions it reads
+/// in place; moved into a snapshot holding them, each reads them where the
+/// snapshot keeps them, in the same place of a dword, and a snapshot
+/// missing one leaves it as it was.
+#[test]
+fn a_build_made_ready_moves_into_its_snapshot() {
+    let mut plain = D3D12_RAYTRACING_GEOMETRY_DESC::default();
+    plain.Anonymous.Triangles = D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC {
+        VertexFormat: DXGI_FORMAT(13),
+        VertexCount: 3,
+        VertexBuffer: D3D12_GPU_VIRTUAL_ADDRESS_AND_STRIDE {
+            StartAddress: 0x1_0000,
+            StrideInBytes: 8,
+        },
+        ..Default::default()
+    };
+    let indices = Unpack::copied_indices(
+        Read {
+            at: 0x2_0006,
+            len: 6,
+        },
+        1,
+        2,
+        3,
+    );
+    let made = Ready {
+        geometries: vec![plain, D3D12_RAYTRACING_GEOMETRY_DESC::default()],
+        unpacks: vec![(1, indices)],
+        ..Ready::default()
+    };
+    assert_eq!(made.reads(), [(0x2_0006, 6), (0x1_0000, 24)]);
+    let parts = vec![(0x1_0000, 24, 0x9_0000), (0x2_0004, 8, 0x9_0104)];
+    let (snapshot, _witness) = Snapshot::written((0, 512), parts, 1);
+    let mut moved = made.clone();
+    assert!(moved.moved_into(&snapshot));
+    let start = |made: &Ready| unsafe { made.geometries[0].Anonymous.Triangles }.VertexBuffer;
+    assert_eq!(start(&moved).StartAddress, 0x9_0000);
+    let read = moved.unpacks[0].1.read();
+    assert_eq!((read.at, read.len), (0x9_0106, 6));
+    assert_eq!(moved.reads(), [(0x9_0106, 6), (0x9_0000, 24)]);
+    let (partial, _witness) = Snapshot::written((0, 256), vec![(0x1_0000, 24, 0x9_0000)], 1);
+    let mut kept = made.clone();
+    assert!(!kept.moved_into(&partial));
+    assert_eq!(kept.reads(), made.reads());
+    assert_eq!(start(&kept).StartAddress, 0x1_0000);
+}
+
+/// On the card: a bottom level held for a later frame is built from its
+/// inputs as they were at its call though the title wrote them again
+/// before it was recorded: the bytes it reads were copied into the ring on
+/// the calling list, counted as its structure work, and the held build,
+/// recorded on a later list, reads that copy, while a build made ready
+/// from the title's memory then reads what it holds now. Each build's copy
+/// of its triangles shows what it read.
+#[test]
+fn held_builds_read_their_inputs_as_at_their_call_on_the_card() {
+    let _turn = crate::tests::host::CARD
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    if crate::rays::dxr_1_1().is_none() || !super::frozen::ready(host) {
+        return;
+    }
+    let mut vertices = [0.0_f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+    let indices = [2_u16, 0, 1, 0];
+    let triangles = triangle(&vertices, &indices);
+    let (held, plain) = (0x7E30_0000_0000_u64, 0x7E30_0010_0000);
+    let held_job = job(held, 0, 0, Inputs::Bottom(vec![triangles]));
+    let mut calling = HostList::fresh(host).unwrap();
+    let Keeping::Frozen(frozen) = keeping(host, &mut calling, &held_job) else {
+        panic!("a held build's inputs are kept where the ring has room");
+    };
+    let (work, alone) = calling.structure_work();
+    assert!(work > 0 && !alone);
+    let bring_up = |vertices: &[f32]| {
+        brought_up(
+            host,
+            vertices.as_ptr().expose_provenance(),
+            size_of_val(vertices),
+        );
+        brought_up(
+            host,
+            indices.as_ptr().expose_provenance(),
+            size_of_val(&indices),
+        );
+    };
+    bring_up(&vertices);
+    submitted(&mut calling);
+    assert!(calling.close().is_ok());
+    assert!(host.run_now(&[calling.command_list()]).is_ok());
+    assert_eq!(host.removed(), None);
+    calling.recycle();
+    vertices = vertices.map(|value| value * 5.0);
+    bring_up(&vertices);
+    let plain_job = job(plain, 0, 0, Inputs::Bottom(vec![triangles]));
+    let mut later = HostList::fresh(host).unwrap();
+    let given = vec![(&held_job, Some(&frozen)), (&plain_job, None)];
+    record_given(host, &mut later, given, false);
+    submitted(&mut later);
+    let pieces = {
+        let book = BOOK.lock().unwrap_or_else(PoisonError::into_inner);
+        [held, plain].map(|address| book.get(&address).unwrap().copy.clone().unwrap())
+    };
+    assert!(later.close().is_ok());
+    assert!(host.run_now(&[later.command_list()]).is_ok());
+    assert_eq!(host.removed(), None);
+    later.recycle();
+    drop(frozen);
+    let [then, now] = pieces
+        .each_ref()
+        .map(|piece| super::positions::read_back(host, piece));
+    let floats =
+        |words: &[u32]| -> Vec<f32> { words.iter().map(|&word| f32::from_bits(word)).collect() };
+    assert_eq!(
+        floats(&then[3..12]),
+        [0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0]
+    );
+    assert_eq!(
+        floats(&now[3..12]),
+        [0.0, 5.0, 0.0, 0.0, 0.0, 0.0, 5.0, 0.0, 0.0]
+    );
+    assert_eq!(crate::removal::layer_messages(host.device()), None);
+}
+
 /// On the card: an address an instance names with no structure there is
 /// sorted by why: 0, a top level's, a bottom level's standing there by then,
 /// inside a bottom level past its start, a structure's ended as its memory
@@ -1113,12 +1246,12 @@ fn work_in_place_is_cut_apart() {
     let built = |destination| job(destination, 0, 0, Inputs::Bottom(Vec::new()));
     let jobs = [update(x, x), update(y, x), built(z), update(x, x), built(z)];
     let level: Vec<&Job> = jobs.iter().collect();
-    let runs: Vec<Vec<u64>> = super::apart(&level)
+    let runs: Vec<Vec<u64>> = super::apart(&level, |job| job)
         .iter()
         .map(|run| run.iter().map(|job| job.destination).collect())
         .collect();
     assert_eq!(runs, [vec![x], vec![y, z], vec![x, z]]);
-    assert_eq!(super::apart(&[]).len(), 0);
+    assert_eq!(super::apart(&[], |job: &Job| job).len(), 0);
 }
 
 /// A level's builds are cut into chunks of at most 64; with the cost
