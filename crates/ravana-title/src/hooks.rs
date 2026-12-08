@@ -20,6 +20,7 @@ mod phases;
 mod rain;
 mod releases;
 mod settings;
+mod shape;
 mod slots;
 mod streamed;
 mod structures;
@@ -59,6 +60,7 @@ pub use releases::{MAP_CHUNK_BYTES, MAP_CHUNKS, PagerReleases};
 pub use settings::{
     BLOCK_SIZE, LOWEST_QUALITY, LightGates, LiveChanges, RayFields, SettingsManager,
 };
+pub use shape::ShapeGlobals;
 pub use slots::SlotFree;
 pub use streamed::VertexCopyFills;
 pub use structures::StructureMemory;
@@ -252,6 +254,8 @@ pub struct Hooks {
     pub rain_range: RainRange,
     /// The weather manager's globals.
     pub weather: Weather,
+    /// The globals that tell the shape the game draws for.
+    pub shape_globals: ShapeGlobals,
 }
 
 /// Four pushes: r15, r14, r13 and r12.
@@ -367,6 +371,7 @@ const HOOKS_1_0_2_1: Hooks = Hooks {
     view_records: views::VIEW_RECORDS_1_0_2_1,
     rain_range: rain::RAIN_RANGE_1_0_2_1,
     weather: weather::WEATHER_1_0_2_1,
+    shape_globals: shape::SHAPE_GLOBALS_1_0_2_1,
 };
 
 /// The functions and globals of the build whose executable hashes to

@@ -13,6 +13,7 @@ use super::extended::{self, Line, PART_NAMES, Second};
 use super::figures::{Figures, Lists, Machine, Memory, Pool, Preparing};
 use super::frames::Summary;
 use super::panel::Panel;
+use super::screen::Screen;
 use super::sheets::Output;
 use super::status::{self, History, Sources};
 use super::told::{
@@ -20,6 +21,7 @@ use super::told::{
     Sweep, Told, Watch,
 };
 use crate::output::costs::{PARTS, Part};
+use crate::output::shapes::{Plane, Shapes};
 use crate::video::VideoMemory;
 
 /// Eighteen frames a second.
@@ -193,6 +195,18 @@ pub(super) fn figures() -> Figures {
         ],
         left: 0,
         warming: None,
+        screen: Some(screen()),
+    }
+}
+
+/// The display the reference laptop's frames go to: its own panel, frames
+/// straight out to it.
+pub(super) fn screen() -> Screen {
+    Screen {
+        name: String::from("NE160QDM-NZC"),
+        size: (2_560, 1_600),
+        refresh: 240,
+        direct: true,
     }
 }
 
@@ -232,7 +246,20 @@ pub(super) fn full(output: Output) -> Panel {
         second: Some(&second),
         lists: Some(lists()),
         relay: Some(2.4),
+        shapes: shapes(),
     })
+}
+
+/// A 21:9 picture: the view 2.39 wide for its height, the HUD laid out on
+/// a stage of 5160 by 2160, the scene whole and the interface in three
+/// quarters of the width.
+pub(super) const fn shapes() -> Shapes {
+    Shapes {
+        view: Some(2.39),
+        stage: Some((5160, 2160)),
+        scene: Some(Plane::Whole),
+        interface: Some(Plane::Placed(750, 1000)),
+    }
 }
 
 /// The extended figures under the counter alone.
@@ -271,6 +298,8 @@ pub(super) fn more_beside(beside: &[String]) -> Panel {
         busy: Some(62.0),
         frame: summary().rate.map(|(_, mean)| mean),
         told: told(),
+        screen: Some(screen()),
+        output: Some((2_560, 1_600)),
     };
     extended::panel(&figures, beside)
 }

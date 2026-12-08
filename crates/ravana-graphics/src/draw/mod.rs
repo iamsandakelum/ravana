@@ -16,8 +16,8 @@
 //! light for the bounced light the title's rays find nothing for while
 //! no structure is built for them, the tessellation pass's mesh records
 //! made whole, the console's quad sample mask, which fades levels of
-//! detail into each other, and runs of indirect executions of one pipeline
-//! recorded as one.
+//! detail into each other, runs of indirect executions of one pipeline
+//! recorded as one, and the readout of the game's interface composite.
 
 pub mod away;
 pub mod backlog;
@@ -25,6 +25,7 @@ pub mod bake;
 pub mod batch;
 pub mod binder;
 pub mod buffers;
+pub mod canvas;
 pub mod census;
 pub mod clamp;
 pub mod clamped;

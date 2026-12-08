@@ -22,7 +22,7 @@
 
 pub mod at;
 pub mod indirect;
-mod pixels;
+pub(crate) mod pixels;
 pub mod targets;
 #[cfg(test)]
 mod tests;

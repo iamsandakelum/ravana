@@ -1,9 +1,10 @@
 //! A present's picture recorded into the back buffer (spec 04 3.11.3
 //! steps 12 to 14): one plane copied whole when it is the screen's size,
 //! else drawn scaled or copied at its own size into its place on a black
-//! screen; two planes drawn together. The planes are left in the states
-//! they came in; the back buffer goes from the present state to copy
-//! destination, and [`finish`] takes it back.
+//! screen; two planes drawn together, the interface at its own shape
+//! where it has another than the picture's. The planes are left in the
+//! states they came in; the back buffer goes from the present state to
+//! copy destination, and [`finish`] takes it back.
 
 use std::mem::ManuallyDrop;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -18,7 +19,9 @@ use windows::Win32::Graphics::Direct3D12::{
     D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, ID3D12GraphicsCommandList, ID3D12Resource,
 };
 
-use super::composer::{Composer, Read};
+use super::composer::{Composer, Over, Read};
+use super::fit::{Place, within};
+use super::places::Checked;
 use super::plan::{Path, Plan};
 
 /// Opaque black, the screen around a picture.
@@ -26,6 +29,12 @@ pub const OPAQUE_BLACK: [f32; 4] = [0.0, 0.0, 0.0, 1.0];
 
 /// Whether two planes drawn together were said.
 static COMPOSED_SAID: AtomicBool = AtomicBool::new(false);
+
+/// Whether an interface plane drawn at its own shape was said.
+static OWN_SHAPE_SAID: AtomicBool = AtomicBool::new(false);
+
+/// Whether planes drawn each from its part into its place were said.
+static PLACED_SAID: AtomicBool = AtomicBool::new(false);
 
 /// A texture a present shows: its PC resource, the state it is in and is
 /// left in, and its width and height.
@@ -231,16 +240,22 @@ pub fn record_scaled(
 
 /// Records into `list` the base and the interface plane over it drawn
 /// together by `composer` at the plan's place (spec 04 3.11.3 step 12)
-/// for present slot `slot`, each read in its format: both readable by
+/// for present slot `slot`, each read in its format, the interface at its
+/// own shape centred in that place where it has another than the base's,
+/// and each from the part of its texture into the part of the place its
+/// checked rectangles `checked` name where they name any: both readable by
 /// pixel shaders, the back buffer drawn into, cleared to black first
 /// unless the picture fills it, then both planes back in their states and
-/// the back buffer left a copy destination. The first time is said.
+/// the back buffer left a copy destination. The first time, the first
+/// time the interface has a place of its own and the first time planes
+/// are placed apart are said.
 pub fn record_composed(
     list: &ID3D12GraphicsCommandList,
     plan: &Plan,
     [(base, base_format), (interface, interface_format)]: [(&Shown, u32); 2],
     target: Target<'_>,
     (composer, slot): (&mut Composer, usize),
+    checked: [Checked; 2],
 ) {
     let mut before = vec![transition(
         target.resource,
@@ -273,15 +288,44 @@ pub fn record_composed(
     if !fills {
         unsafe { list.ClearRenderTargetView(target.view, &OPAQUE_BLACK, None) };
     }
+    let own = within(interface.size, place);
+    let over = lying(checked, [base.size, interface.size], place);
+    if let Over::Placed([scene_drawn, interface_drawn]) = over
+        && !PLACED_SAID.swap(true, Ordering::Relaxed)
+    {
+        tracing::info!(
+            target: "host",
+            scene_part = ?scene_drawn.from,
+            scene_place = ?scene_drawn.to,
+            interface_part = ?interface_drawn.from,
+            interface_place = ?interface_drawn.to,
+            "the planes are drawn each from the part of its texture the title names into its place (RAVANA_PLANE_PLACES)"
+        );
+    }
+    if own != place && !OWN_SHAPE_SAID.swap(true, Ordering::Relaxed) {
+        tracing::info!(
+            target: "host",
+            scene = ?base.size,
+            interface = ?interface.size,
+            left = own.left,
+            top = own.top,
+            width = own.width,
+            height = own.height,
+            "the interface plane has another shape than the scene's: it is drawn at its own, centred over the scene"
+        );
+    }
     let planes = (
         Read {
             texture: &base.resource,
             format: base_format,
         },
-        Some(Read {
-            texture: &interface.resource,
-            format: interface_format,
-        }),
+        Some((
+            Read {
+                texture: &interface.resource,
+                format: interface_format,
+            },
+            over,
+        )),
     );
     match composer.record(list, slot, planes, target.view, place) {
         Ok(()) if !COMPOSED_SAID.swap(true, Ordering::Relaxed) => {
@@ -293,4 +337,34 @@ pub fn record_composed(
         }
     }
     unsafe { list.ResourceBarrier(&after) };
+}
+
+/// How an interface plane lies over a scene at `place`, given the planes'
+/// checked rectangles and their textures' sizes, the scene's first: each
+/// from its part into its place where either names one, the interface
+/// without a destination at its own shape within `place`; else at its own
+/// shape where that differs from the picture's, and over the whole picture
+/// where it does not.
+pub fn lying(
+    [below, over]: [Checked; 2],
+    [scene, interface]: [(u32, u32); 2],
+    place: Place,
+) -> Over {
+    let own = within(interface, place);
+    if below.whole() && over.whole() {
+        return if own == place {
+            Over::Whole
+        } else {
+            Over::Own(own)
+        };
+    }
+    let interface_place = if over.destination.is_none() {
+        own
+    } else {
+        place
+    };
+    Over::Placed([
+        below.drawn(scene, place),
+        over.drawn(interface, interface_place),
+    ])
 }

@@ -1,9 +1,14 @@
 //! What Ravana knows of this PC when it shows the settings: the graphics
-//! card the game runs on, its memory and driver, and the main display with
-//! its refresh rate. What a setting at `auto` comes to on this PC is read
-//! from them, as the game's process reads it.
+//! card the game runs on, its memory and driver, the main display with its
+//! refresh rate, and every monitor on the desktop as a start chooses among
+//! them. What a setting at `auto` comes to on this PC is read from them, as
+//! the game's process reads it.
+
+use std::path::Path;
 
 use ravana_core::graphics::RtxSeries;
+use ravana_core::monitor::Monitor;
+use ravana_core::routes::{self, Routes};
 use ravana_d3d::probe;
 
 /// This PC, as the settings see it.
@@ -13,6 +18,9 @@ pub(crate) struct Pc {
     pub(crate) card: Option<String>,
     /// Its own memory, in bytes; zero when not known.
     pub(crate) card_memory: u64,
+    /// Its locally unique id, which the monitors it drives carry, when
+    /// known.
+    pub(crate) card_luid: Option<u64>,
     /// Its driver's version, as its maker numbers it.
     pub(crate) driver: Option<String>,
     /// Whether that driver is older than the oldest Ravana is known to
@@ -22,6 +30,11 @@ pub(crate) struct Pc {
     pub(crate) display: Option<(u32, u32)>,
     /// The main display's refresh rate in hertz.
     pub(crate) refresh: Option<f64>,
+    /// Every monitor on the desktop, the main one first.
+    pub(crate) monitors: Vec<Monitor>,
+    /// The routes frames took to the monitors at their last full-screen
+    /// starts, as the game's process keeps them; none until read.
+    pub(crate) routes: Routes,
 }
 
 impl Pc {
@@ -38,6 +51,7 @@ impl Pc {
                 .as_ref()
                 .map(|card| ravana_core::panel::clean(&card.name)),
             card_memory: card.as_ref().map_or(0, |card| card.memory),
+            card_luid: card.as_ref().map(|card| card.luid),
             driver: card.as_ref().and_then(|card| {
                 card.driver
                     .map(|driver| crate::words::driver(&card.name, driver))
@@ -48,7 +62,18 @@ impl Pc {
             }),
             display: output.map(|output| (output.width, output.height)),
             refresh,
+            monitors: probe::monitors(),
+            routes: Routes::default(),
         }
+    }
+
+    /// This PC with the routes frames took to its monitors at their last
+    /// full-screen starts, as the routes file in the cache folder `cache`
+    /// keeps them; none where it holds none.
+    #[must_use]
+    pub(crate) fn with_routes(mut self, cache: &Path) -> Self {
+        self.routes = Routes::read(&cache.join(routes::FILE));
+        self
     }
 
     /// The card's memory in whole gigabytes, as cards are sold; `None`
@@ -75,6 +100,7 @@ impl Pc {
 #[cfg(test)]
 mod tests {
     use ravana_core::graphics::RtxSeries;
+    use ravana_core::routes::{FILE, Route, Routes};
 
     use super::Pc;
 
@@ -123,8 +149,29 @@ mod tests {
         assert!(!Pc::default().rtx());
     }
 
+    /// The routes the game kept in the cache folder are read with this PC,
+    /// and none where the folder holds no routes file.
+    #[test]
+    fn reads_the_routes_kept() {
+        let folder = tempfile::tempdir().unwrap();
+        assert_eq!(
+            Pc::default().with_routes(folder.path()).routes,
+            Routes::default()
+        );
+        let routes = Routes::default().with(Route {
+            monitor: String::from("Studio 27 (ABC1234) #0123abcd"),
+            card: String::from("Card A"),
+            direct: true,
+            same_card: true,
+            fills: true,
+        });
+        routes.write(&folder.path().join(FILE)).unwrap();
+        assert_eq!(Pc::default().with_routes(folder.path()).routes, routes);
+    }
+
     /// This PC is looked up without a device, and what it finds has a
-    /// size and a name where it is found at all.
+    /// size and a name where it is found at all, and its monitors with it,
+    /// the card that draws driving one of them or none.
     #[test]
     fn looks_at_this_pc() {
         let here = Pc::look();
@@ -132,5 +179,11 @@ mod tests {
             assert!(width > 0 && height > 0);
         }
         assert!(here.card.as_ref().is_none_or(|name| !name.is_empty()));
+        assert!(here.card_luid.is_none_or(|luid| luid != 0));
+        assert!(
+            here.monitors
+                .iter()
+                .all(|monitor| monitor.size.0 > 0 && monitor.size.1 > 0)
+        );
     }
 }

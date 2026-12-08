@@ -2,7 +2,11 @@
 //! the system compiler, that draws the title's interface plane over its
 //! scene plane, the interface's colour premultiplied by its alpha as the
 //! console's display blends it, or one plane alone scaled into its place.
-//! Each present slot has two views of its own, written at each use.
+//! An interface plane of another shape than the scene's is drawn at its
+//! own shape in a place of its own, centred over the scene and never
+//! stretched, the scene alone around it; planes the title gives source
+//! rectangles or destinations are each drawn from their part into their
+//! place. Each present slot has two views of its own, written at each use.
 
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
@@ -19,17 +23,27 @@ use windows::Win32::Graphics::Direct3D12::{
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_SAMPLE_DESC};
 
 use super::fit::Place;
+use super::places::Drawn;
 
 /// The composer's program: a triangle over the target from the vertex id
-/// alone, one pixel entry for two planes and one for a plane alone, with
-/// its root signature: two plane views in a pixel table and a clamped
-/// linear sampler.
+/// alone, one pixel entry for two planes over one place, one for the
+/// interface plane at a place of its own within the scene's, one for each
+/// plane from its own part into its own place and one for a plane alone,
+/// with its root signature: two plane views in a pixel table, the planes'
+/// places and parts in sixteen constants and a clamped linear sampler. A
+/// place is its left and top in the target and one over its width and
+/// height; a part its left and top, width and height as shares of the
+/// plane's texture.
 const SOURCE: &str = r#"
-#define LAYOUT "DescriptorTable(SRV(t0, numDescriptors = 2), visibility = SHADER_VISIBILITY_PIXEL), StaticSampler(s0, filter = FILTER_MIN_MAG_MIP_LINEAR, addressU = TEXTURE_ADDRESS_CLAMP, addressV = TEXTURE_ADDRESS_CLAMP, visibility = SHADER_VISIBILITY_PIXEL)"
+#define LAYOUT "DescriptorTable(SRV(t0, numDescriptors = 2), visibility = SHADER_VISIBILITY_PIXEL), RootConstants(num32BitConstants = 16, b0, visibility = SHADER_VISIBILITY_PIXEL), StaticSampler(s0, filter = FILTER_MIN_MAG_MIP_LINEAR, addressU = TEXTURE_ADDRESS_CLAMP, addressV = TEXTURE_ADDRESS_CLAMP, visibility = SHADER_VISIBILITY_PIXEL)"
 Texture2D<float4> scene : register(t0);
 Texture2D<float4> overlay : register(t1);
 SamplerState linear_clamp : register(s0);
+cbuffer Places : register(b0) { float4 over_at; float4 over_from; float4 scene_at; float4 scene_from; };
 struct Corner { float4 position : SV_Position; float2 uv : TEXCOORD0; };
+float4 laid(float4 over, float4 below) {
+    return float4(saturate(over.rgb + below.rgb * (1 - saturate(over.a))), 1);
+}
 [RootSignature(LAYOUT)]
 Corner corner(uint id : SV_VertexID) {
     Corner made;
@@ -41,13 +55,47 @@ Corner corner(uint id : SV_VertexID) {
 float4 both(Corner at) : SV_Target {
     float4 below = scene.SampleLevel(linear_clamp, at.uv, 0);
     float4 over = overlay.SampleLevel(linear_clamp, at.uv, 0);
-    return float4(saturate(over.rgb + below.rgb * (1 - saturate(over.a))), 1);
+    return laid(over, below);
+}
+[RootSignature(LAYOUT)]
+float4 boxed(Corner at) : SV_Target {
+    float4 below = scene.SampleLevel(linear_clamp, at.uv, 0);
+    float2 within = (at.position.xy - over_at.xy) * over_at.zw;
+    float4 over = overlay.SampleLevel(linear_clamp, within, 0);
+    return laid(all(within == saturate(within)) ? over : (float4)0, below);
+}
+float4 part(Texture2D<float4> plane, float4 place, float4 from, float2 position, float4 outside) {
+    float2 within = (position - place.xy) * place.zw;
+    float4 found = plane.SampleLevel(linear_clamp, from.xy + within * from.zw, 0);
+    return all(within == saturate(within)) ? found : outside;
+}
+[RootSignature(LAYOUT)]
+float4 placed(Corner at) : SV_Target {
+    float4 below = part(scene, scene_at, scene_from, at.position.xy, float4(0, 0, 0, 1));
+    float4 over = part(overlay, over_at, over_from, at.position.xy, (float4)0);
+    return laid(over, below);
 }
 [RootSignature(LAYOUT)]
 float4 alone(Corner at) : SV_Target {
     return float4(scene.SampleLevel(linear_clamp, at.uv, 0).rgb, 1);
 }
 "#;
+
+/// The root parameter of the planes' places and parts.
+const PLACES: u32 = 1;
+
+/// How the interface plane lies over the scene.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Over {
+    /// Over the whole scene, at the picture's place.
+    Whole,
+    /// At a place of its own within the picture's, the scene alone around
+    /// it.
+    Own(Place),
+    /// The scene and then the interface, each from its own part of its
+    /// texture into its own place.
+    Placed([Drawn; 2]),
+}
 
 /// The composer for one back-buffer format.
 #[derive(Debug)]
@@ -56,8 +104,12 @@ pub struct Composer {
     device: ID3D12Device,
     /// The root signature.
     root: ID3D12RootSignature,
-    /// The pipeline drawing both planes.
+    /// The pipeline drawing both planes over one place.
     both: ID3D12PipelineState,
+    /// The pipeline drawing the interface plane at a place of its own.
+    boxed: ID3D12PipelineState,
+    /// The pipeline drawing each plane from its part into its place.
+    placed: ID3D12PipelineState,
     /// The pipeline drawing one plane alone.
     alone: ID3D12PipelineState,
     /// Each slot's two views, made on first use.
@@ -129,10 +181,14 @@ impl Composer {
         };
         let vertex = compiled("corner", "vs_5_1")?;
         let both = compiled("both", "ps_5_1")?;
+        let boxed = compiled("boxed", "ps_5_1")?;
+        let placed = compiled("placed", "ps_5_1")?;
         let alone = compiled("alone", "ps_5_1")?;
         let root: ID3D12RootSignature =
             unsafe { device.CreateRootSignature(0, &vertex) }.map_err(|error| error.to_string())?;
         let both = pipeline(device, &root, (&vertex, &both), format)?;
+        let boxed = pipeline(device, &root, (&vertex, &boxed), format)?;
+        let placed = pipeline(device, &root, (&vertex, &placed), format)?;
         let alone = pipeline(device, &root, (&vertex, &alone), format)?;
         let step = usize::try_from(unsafe {
             device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
@@ -142,6 +198,8 @@ impl Composer {
             device: device.clone(),
             root,
             both,
+            boxed,
+            placed,
             alone,
             slots: Vec::new(),
             step,
@@ -185,8 +243,10 @@ impl Composer {
 
     /// Records into `list`, for present slot `slot`, the planes drawn into
     /// the render target `target` at `place`: `scene` alone, or
-    /// `interface` over it. The planes must be readable by pixel shaders
-    /// and the target a render target.
+    /// `interface` over it as it lies: over all of the scene, at a place
+    /// of its own within `place` with the scene alone around it, or each
+    /// plane from its own part into its own place. The planes must be
+    /// readable by pixel shaders and the target a render target.
     ///
     /// # Errors
     ///
@@ -195,13 +255,14 @@ impl Composer {
         &mut self,
         list: &ID3D12GraphicsCommandList,
         slot: usize,
-        (scene, interface): (Read<'_>, Option<Read<'_>>),
+        (scene, interface): (Read<'_>, Option<(Read<'_>, Over)>),
         target: D3D12_CPU_DESCRIPTOR_HANDLE,
         place: Place,
     ) -> Result<(), String> {
         let heap = self.heap(slot)?;
         let start = unsafe { heap.GetCPUDescriptorHandleForHeapStart() };
-        for (index, read) in [Some(scene), interface].into_iter().enumerate() {
+        let over = interface.map(|(read, _)| read);
+        for (index, read) in [Some(scene), over].into_iter().enumerate() {
             let Some(read) = read else {
                 continue;
             };
@@ -242,16 +303,25 @@ impl Composer {
             right: edge(place.left.saturating_add(place.width)),
             bottom: edge(place.top.saturating_add(place.height)),
         };
-        let pipeline = if interface.is_some() {
-            &self.both
-        } else {
-            &self.alone
+        let (pipeline, constants) = match interface {
+            None => (&self.alone, None),
+            Some((_, Over::Whole)) => (&self.both, None),
+            Some((_, Over::Own(own))) => (&self.boxed, Some(laid_out(at(own), None))),
+            Some((_, Over::Placed([below, over]))) => (
+                &self.placed,
+                Some(laid_out(at(over.to), Some((over, below)))),
+            ),
         };
         let table = unsafe { heap.GetGPUDescriptorHandleForHeapStart() };
         unsafe { list.SetDescriptorHeaps(&[Some(heap.clone())]) };
         unsafe { list.SetGraphicsRootSignature(&self.root) };
         unsafe { list.SetPipelineState(pipeline) };
         unsafe { list.SetGraphicsRootDescriptorTable(0, table) };
+        if let Some(constants) = constants {
+            unsafe {
+                list.SetGraphicsRoot32BitConstants(PLACES, 16, constants.as_ptr().cast(), 0);
+            }
+        }
         unsafe { list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST) };
         unsafe { list.RSSetViewports(&[viewport]) };
         unsafe { list.RSSetScissorRects(&[scissor]) };
@@ -259,4 +329,30 @@ impl Composer {
         unsafe { list.DrawInstanced(3, 1, 0, 0) };
         Ok(())
     }
+}
+
+/// The program's place for `own`: its left and top in the target, and one
+/// over its width and over its height.
+fn at(own: Place) -> [f32; 4] {
+    let side = |value: u32| f32::from(u16::try_from(value).unwrap_or(u16::MAX));
+    [
+        side(own.left),
+        side(own.top),
+        1.0 / side(own.width.max(1)),
+        1.0 / side(own.height.max(1)),
+    ]
+}
+
+/// The program's sixteen constants: the interface's place `over_at`, then,
+/// for planes each drawn from its part, the interface's part and the
+/// scene's place and part from `parts`, the interface's drawing first.
+fn laid_out(over_at: [f32; 4], parts: Option<(Drawn, Drawn)>) -> [f32; 16] {
+    let mut constants = [0.0; 16];
+    constants[..4].copy_from_slice(&over_at);
+    if let Some((over, below)) = parts {
+        constants[4..8].copy_from_slice(&over.from);
+        constants[8..12].copy_from_slice(&at(below.to));
+        constants[12..].copy_from_slice(&below.from);
+    }
+    constants
 }

@@ -32,7 +32,7 @@ use std::time::{Duration, SystemTime};
 
 use anyhow::Result;
 use ravana_core::Config;
-use ravana_core::choices::{Handed, State};
+use ravana_core::choices::{Handed, Setting, State};
 use ravana_core::panel::{Mark, Redraw, Surface, Tone};
 use ravana_core::settings::{self, Change};
 use ravana_formats::bcpack::{TABLES_BYTES, TABLES_SHA256};
@@ -61,6 +61,10 @@ const KEPT: &str = "Not in this build yet: the setting stays as ravana.toml hold
 /// What the screen says of a setting that takes effect only with ray tracing
 /// off when asked to change it with ray tracing on.
 const RAYS_KEPT: &str = "Only with ray tracing off: the setting stays as ravana.toml holds it, and the game's rays light dark areas.";
+
+/// What the screen says of the refresh rate when asked to change it while
+/// the game goes in a window.
+const FULL_SCREEN_KEPT: &str = "Only in full screen: the refresh rate stays as ravana.toml holds it, and a window keeps the desktop's.";
 
 /// The work of fetching a download into Ravana's extras as the screen asks
 /// it: what was kept, in words, or why nothing was.
@@ -485,7 +489,7 @@ fn open(config: &Config) -> (Screen, Receiver<Build>) {
     let tables = crate::tables::ensure(config) != Found::Missing;
     let screen = Screen {
         config: config.clone(),
-        pc: Pc::look(),
+        pc: Pc::look().with_routes(&config.cache_dir()),
         game: found.map(|(game, _)| game),
         build,
         shelf,
@@ -837,9 +841,9 @@ fn game_key(screen: &mut Screen, key: Key) -> Next {
 }
 
 /// Moves the setting chosen one value on, or back when `back`, and writes
-/// it; a setting this build cannot honour yet stays, and so does one that
-/// takes effect only with ray tracing off while it is on, the news saying
-/// which.
+/// it; a setting this build cannot honour yet stays, and so do one that
+/// takes effect only with ray tracing off while it is on and the refresh
+/// rate while the game goes in a window, the news saying which.
 fn change(screen: &mut Screen, back: bool) {
     let Some(&row) = Row::ALL.get(screen.row) else {
         return;
@@ -849,7 +853,12 @@ fn change(screen: &mut Screen, back: bool) {
         return;
     }
     if model::why_not(row, &screen.config, screen.here()).is_some() {
-        screen.news = Some((Tone::Warning, String::from(RAYS_KEPT)));
+        let news = if row == Row::Setting(Setting::RefreshRate) {
+            FULL_SCREEN_KEPT
+        } else {
+            RAYS_KEPT
+        };
+        screen.news = Some((Tone::Warning, String::from(news)));
         return;
     }
     let before = screen.config.clone();

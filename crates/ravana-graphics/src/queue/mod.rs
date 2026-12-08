@@ -647,7 +647,8 @@ pub const fn presenting_at(presents: u64, last: u64, now: u64) -> bool {
 
 /// `PresentX(planes, plane parameters, parameters)`: the present is
 /// counted and its time noted, told at frames that are powers of two, and
-/// its planes read now. On a queue on the line it goes behind everything
+/// its planes read now, where they are shown kept as the last present's.
+/// On a queue on the line it goes behind everything
 /// given before it, in every queue, for the line's thread to give to the
 /// output, the call returning once no more presents than the line allows
 /// are in it; the line passes waits nothing meets itself. With the line
@@ -678,6 +679,7 @@ unsafe extern "system" fn present_x(
         tracing::info!(target: "d3d12", frame, "the title presents");
     }
     let given = present::read(frame, planes, plane_parameters.addr(), parameters.addr());
+    present::keep_placements(&given);
     crate::upscale::markers::game_presents(frame);
     if on_line {
         jobs::present(this.addr(), given);

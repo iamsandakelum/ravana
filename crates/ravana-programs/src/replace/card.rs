@@ -500,6 +500,34 @@ pub(crate) fn exactly(short: &str, inputs: &Inputs<'_>, rule: Rule) {
     }
 }
 
+/// What the built-in replacement of the program of short hash `short` and
+/// its translation each write over `inputs` on the card, in that order;
+/// none without the game's archive or a card whose waves have 32 lanes.
+///
+/// # Panics
+///
+/// Panics when the program does not translate or has no built-in
+/// replacement.
+pub(crate) fn both_written(short: &str, inputs: &Inputs<'_>) -> Option<(Written, Written)> {
+    let container = console(short)?;
+    let mut gpu = gpus_of_wave(CARD_WAVE).into_iter().last()?;
+    let translation = translate(&container, &card_options())
+        .unwrap_or_else(|error| panic!("{short} does not translate: {error}"));
+    let entry = super::BUILT_IN
+        .iter()
+        .find(|entry| entry.0 == short)
+        .unwrap_or_else(|| panic!("{short} has no built-in replacement"));
+    let (_, replacement) = read_built_in(entry).unwrap();
+    let (replaced, _) = run(&mut gpu, &translation, &replacement.container, inputs);
+    let (translated, _) = run(
+        &mut gpu,
+        &translation,
+        &translation.finished.container,
+        inputs,
+    );
+    Some((replaced, translated))
+}
+
 /// A raw view of `dwords` at `slot`, written when `writable`.
 pub(crate) const fn raw(slot: u32, dwords: &[u32], writable: bool) -> HeapView<'_> {
     HeapView {

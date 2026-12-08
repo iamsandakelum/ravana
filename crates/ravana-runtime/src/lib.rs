@@ -38,9 +38,11 @@ mod phases;
 mod private;
 mod rain_range;
 mod rays;
+mod readout;
 mod records;
 mod releases;
 mod settings;
+mod shape;
 mod slots;
 mod split;
 mod stacks;
@@ -377,8 +379,8 @@ fn executable(image: LoadedImage, boot: &ravana_loader::BootRecord) -> Result<At
 /// the build it is: input, prompts, the pager, streamed levels, heaps,
 /// combined passes, rays, settings, render phases, the rain's height
 /// range, structures, the pager's releases, the mouse's camera, the
-/// reader of the game's camera for frame generation and the weather a test
-/// asks for.
+/// reader of the game's camera for frame generation, the weather a test
+/// asks for and the readout of the shape the game draws for.
 ///
 /// # Errors
 ///
@@ -413,6 +415,7 @@ fn install_hooks(base: usize) -> Result<(), String> {
     camera::install(base, BUILD.get());
     views::install(base, BUILD.get());
     graph::install(base, BUILD.get());
+    shape::install(base, BUILD.get());
     Ok(())
 }
 
@@ -494,6 +497,7 @@ fn bootstrap() -> Result<u32, String> {
     changes::write_sites(image);
     changes::frame_rate(image);
     watchdog::quiet(image);
+    readout::start(image);
     private::schedule();
     ravana_platform::xmem::budget::card_charge_from(ravana_graphics::video::card_charge);
     let paced = ravana_platform::process::pace::pace();

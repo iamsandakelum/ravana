@@ -6,7 +6,7 @@
 use ravana_title::hooks::{BLOCK_SIZE, GameSetting, LiveChanges};
 use ravana_title::identity::KNOWN_BUILDS;
 
-use super::{Handed, Live, change, changed, chosen, hand_over, held, live, put};
+use super::{Handed, Live, change, changed, chosen, hand_over, held, live, put, with_async_off};
 
 /// The settings the known build offers.
 fn offered() -> &'static [GameSetting] {
@@ -238,4 +238,28 @@ fn a_change_waits_for_the_next_start_without_the_live_path() {
     assert!(!live());
     let refused = change("water", Some("low")).unwrap_err();
     assert!(refused.contains("next start"));
+}
+
+/// The game's own async compute is set off when wanted and not named, kept
+/// as named when the settings name it, and left alone when not wanted.
+#[test]
+fn async_compute_goes_off_unless_named_or_unwanted() {
+    let offered = offered();
+    let off = |picked: &super::Picked| {
+        picked
+            .iter()
+            .find(|(setting, _)| setting.key == "async_compute")
+            .map(|(setting, choice)| setting.choice("off") == Some(*choice))
+    };
+    let mut picked = chosen("water=low", offered).0;
+    with_async_off(&mut picked, offered, true);
+    assert_eq!(off(&picked), Some(true));
+    assert_eq!(picked.len(), 2);
+    let mut named = chosen("async_compute=on", offered).0;
+    with_async_off(&mut named, offered, true);
+    assert_eq!(off(&named), Some(false));
+    assert_eq!(named.len(), 1);
+    let mut unwanted = chosen("water=low", offered).0;
+    with_async_off(&mut unwanted, offered, false);
+    assert_eq!(off(&unwanted), None);
 }

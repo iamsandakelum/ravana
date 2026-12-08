@@ -5,11 +5,13 @@
 //! The start screen is a flat slate with its prompts along the bottom.
 //! Every pixel above the bottom 7% of the picture must be the slate's colour
 //! to within 2 a channel, and the right half of that bottom band must hold
-//! one lit pixel of the prompts' white text for every 4096 of the
-//! picture's. Once the start screen was seen, the bare slate passes too, as
-//! the game leaves its prompts out for a frame when it lays them out again.
-//! The look counts both on the card, a thread a pixel, and a single thread
-//! then writes the verdict where the logo's draw is predicated on it.
+//! one lit pixel of the prompts' white text for every 4096 of the largest
+//! 16:9 part of the picture, as the prompts keep their 16:9 size on wider
+//! and taller pictures. Once the start screen was seen, the bare slate
+//! passes too, as the game leaves its prompts out for a frame when it lays
+//! them out again. The look counts both on the card, a thread a pixel, and
+//! a single thread then writes the verdict where the logo's draw is
+//! predicated on it.
 
 /// The start screen's slate: red, green and blue.
 pub(super) const FIELD: [u8; 3] = [32, 32, 44];
@@ -45,9 +47,16 @@ pub(super) fn band(height: u32) -> u32 {
 }
 
 /// The lit pixels the band's right half needs in a picture of `width` by
-/// `height` pixels.
+/// `height` pixels: one for every 4096 of the largest 16:9 part of it, the
+/// whole height of a wider picture and the whole width of a taller one.
 pub(super) fn need(width: u32, height: u32) -> u32 {
-    u32::try_from(u64::from(width) * u64::from(height) / 4096).unwrap_or(u32::MAX)
+    let (across, down) = (u64::from(width), u64::from(height));
+    let pixels = if across * 9 >= down * 16 {
+        down * down * 16 / 9
+    } else {
+        across * across * 9 / 16
+    };
+    u32::try_from(pixels / 4096).unwrap_or(u32::MAX)
 }
 
 /// What the look made of a picture.
@@ -223,6 +232,20 @@ mod tests {
         assert_eq!(band(1440), 1339);
         assert_eq!(need(3840, 2160), 2025);
         assert_eq!(need(2560, 1440), 900);
+    }
+
+    /// Wide start screens show the logo: a wider or taller picture needs
+    /// the lit pixels of its largest 16:9 part, as its prompts keep their
+    /// 16:9 size, so 5120x1440, 3440x1440 and 2560x1600 need what
+    /// 2560x1440 does.
+    #[test]
+    fn wide_start_screens_show_the_logo() {
+        let console = need(2560, 1440);
+        assert_eq!(need(5120, 1440), console);
+        assert_eq!(need(3440, 1440), console);
+        assert_eq!(need(2560, 1600), console);
+        assert_eq!(need(3840, 2400), need(3840, 2160));
+        assert_eq!(need(0, 1440), 0);
     }
 
     /// A verdict reads as the card writes it, little-endian.
