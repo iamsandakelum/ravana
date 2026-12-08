@@ -787,6 +787,11 @@ pub fn left_to_make() -> u64 {
     QUEUE.left()
 }
 
+/// The workers a hold of the title added running now, for Ravana's panels.
+pub fn hold_workers() -> usize {
+    HOLD_RUNNING.load(Ordering::Relaxed)
+}
+
 /// Host pipelines the workers made so far.
 pub fn made_so_far() -> u64 {
     MADE.load(Ordering::Relaxed)

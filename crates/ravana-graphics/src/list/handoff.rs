@@ -342,13 +342,16 @@ fn timed_ahead<T>(piece: Ahead, work: impl FnOnce() -> T) -> T {
 /// with the parts of the objects' and the fed heap's sends spent waiting
 /// for bytes other threads were still taking, the uses under open locks
 /// that repeated an object another list of the same preparation used, and
-/// the sender's passes that sent anything in the second.
+/// the sender's passes that sent anything in the second; the objects' and
+/// the fed heap's handed to Ravana's panels too while one shows.
 #[expect(
     clippy::cast_precision_loss,
     reason = "a second's microseconds are far below 2^52"
 )]
 fn speak_ahead(frames: u64, _long: bool) {
     let spent: [u64; AHEADS] = std::array::from_fn(|at| AHEAD[at].swap(0, Ordering::Relaxed));
+    let millis = |piece: Ahead| spent[piece as usize] as f64 / frames.max(1) as f64 / 1000.0;
+    crate::output::overlay::sends_second(millis(Ahead::Objects), millis(Ahead::Feed));
     if spent.iter().all(|&micros| micros == 0) {
         return;
     }

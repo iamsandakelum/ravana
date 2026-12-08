@@ -28,8 +28,13 @@
 //! ([`ended`]) or until the arena takes back memory its bytes lie in
 //! ([`released`]); its units are free again once the card has finished
 //! every submission given a value before then, those published to be sent
-//! and not yet on its queue among them. A line a second counts what was
-//! made, sent again and let go, and what lives.
+//! and not yet on its queue among them. Unless `RAVANA_ALLOTTED_TRIM=0`, a
+//! large buffer whose units are all free again then is let go, but for one
+//! on the card kept for the next, and an allotment takes room in the
+//! card's buffers before those in the PC's memory, the fullest first, so
+//! the buffers in the PC's memory and the nearly empty drain and go. A
+//! line a second counts what was made, sent again and let go, and what
+//! lives.
 
 use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap, VecDeque};
@@ -54,6 +59,11 @@ use crate::host::Host;
     )
 )]
 static STREAMED_BUFFERS: Flag = Flag::new("RAVANA_STREAMED_BUFFERS", Rule::OnUnlessZero);
+
+/// Whether large buffers whose units are all free again are let go, all
+/// but one on the card, and allotments take room in the card's buffers
+/// first and the fullest first: `RAVANA_ALLOTTED_TRIM`, on unless 0.
+static ALLOTTED_TRIM: Flag = Flag::new("RAVANA_ALLOTTED_TRIM", Rule::OnUnlessZero);
 
 /// Whether the tests make allotments whatever the switch says.
 #[cfg(test)]
@@ -144,10 +154,12 @@ enum Counted {
     /// Allotments let go while a submission given a value before was not
     /// yet signalled, resting until the card has finished it too.
     Behind = 10,
+    /// Large buffers let go once their units were all free again.
+    LetGo = 11,
 }
 
 /// How many kinds [`COUNTS`] counts.
-const COUNTED: usize = 11;
+const COUNTED: usize = 12;
 
 /// What was counted since the meter last spoke.
 static COUNTS: [AtomicU64; COUNTED] = [const { AtomicU64::new(0) }; COUNTED];
@@ -371,6 +383,40 @@ fn take_units(free: &mut BTreeMap<u32, u32>, units: u32) -> Option<u32> {
     Some(first)
 }
 
+/// Whether `free`, a large buffer's free units, holds them all.
+fn whole(free: &BTreeMap<u32, u32>) -> bool {
+    free.len() == 1 && free.get(&0) == Some(&UNITS)
+}
+
+/// The large buffer an allotment of `units` units takes room in, of
+/// `holders`, each its first slot, whether it lies in the card's memory
+/// and its free units, the longest run among them: one in the card's
+/// memory before one in the PC's, then the one with the fewest units
+/// free, then the first; none where no run is long enough.
+fn fullest(holders: &[(u32, bool, u32, u32)], units: u32) -> Option<u32> {
+    holders
+        .iter()
+        .filter(|&&(_, _, _, longest)| longest >= units)
+        .min_by_key(|&&(slot, on_card, free, _)| (!on_card, free, slot))
+        .map(|&(slot, ..)| slot)
+}
+
+/// The empty large buffers to let go of `empty`, each its first slot and
+/// whether it lies in the card's memory: every one in the PC's memory, and
+/// those in the card's but the one of the lowest slot.
+fn to_let_go(empty: &[(u32, bool)]) -> Vec<u32> {
+    let kept = empty
+        .iter()
+        .filter(|&&(_, on_card)| on_card)
+        .map(|&(slot, _)| slot)
+        .min();
+    empty
+        .iter()
+        .map(|&(slot, _)| slot)
+        .filter(|&slot| Some(slot) != kept)
+        .collect()
+}
+
 /// Gives `units` units from `first` back to `free`, joined with the runs
 /// they touch.
 fn give_units(free: &mut BTreeMap<u32, u32>, first: u32, units: u32) {
@@ -417,11 +463,14 @@ impl State {
         found
     }
 
-    /// Frees what waited for submissions the card has now finished.
+    /// Frees what waited for submissions the card has now finished, and
+    /// with `RAVANA_ALLOTTED_TRIM` lets go of the large buffers that left
+    /// empty, as [`to_let_go`] chooses.
     fn settle(&mut self) {
         let Some(finished) = crate::host::made().map(Host::finished) else {
             return;
         };
+        let mut emptied = false;
         while self
             .resting
             .front()
@@ -438,20 +487,37 @@ impl State {
                         .and_then(|holder| holder.free.as_mut())
                     {
                         give_units(free, first, units);
+                        emptied |= whole(free);
                     }
                 }
-                Rest::Own(slot) => {
-                    if let Some(holder) = self.holders.remove(&slot) {
-                        let mut copies = COPIES.write().unwrap_or_else(PoisonError::into_inner);
-                        for place in slot..slot + holder.slots {
-                            if let Some(taken) = self.taken_slots.get_mut(place as usize) {
-                                *taken = false;
-                            }
-                            if let Some(copy) = copies.get_mut(place as usize) {
-                                *copy = None;
-                            }
-                        }
-                    }
+                Rest::Own(slot) => self.drop_holder(slot),
+            }
+        }
+        if emptied && ALLOTTED_TRIM.on() {
+            let empty: Vec<(u32, bool)> = self
+                .holders
+                .iter()
+                .filter(|(_, holder)| holder.free.as_ref().is_some_and(whole))
+                .map(|(&slot, holder)| (slot, holder.buffer.cpu == 0))
+                .collect();
+            for slot in to_let_go(&empty) {
+                self.drop_holder(slot);
+                count(Counted::LetGo, 1);
+            }
+        }
+    }
+
+    /// Lets go of the buffer at `slot`, its slots free and answering no
+    /// more.
+    fn drop_holder(&mut self, slot: u32) {
+        if let Some(holder) = self.holders.remove(&slot) {
+            let mut copies = COPIES.write().unwrap_or_else(PoisonError::into_inner);
+            for place in slot..slot + holder.slots {
+                if let Some(taken) = self.taken_slots.get_mut(place as usize) {
+                    *taken = false;
+                }
+                if let Some(copy) = copies.get_mut(place as usize) {
+                    *copy = None;
                 }
             }
         }
@@ -525,11 +591,33 @@ impl State {
                 .ok_or((size, false));
         }
         let units = u32::try_from(length / UNIT).unwrap_or(u32::MAX);
-        for (&slot, holder) in &mut self.holders {
-            if let Some(free) = holder.free.as_mut()
-                && let Some(first) = take_units(free, units)
+        if ALLOTTED_TRIM.on() {
+            let figures: Vec<(u32, bool, u32, u32)> = self
+                .holders
+                .iter()
+                .filter_map(|(&slot, holder)| {
+                    let free = holder.free.as_ref()?;
+                    let longest = free.values().copied().max().unwrap_or(0);
+                    let units_free = free.values().copied().sum();
+                    Some((slot, holder.buffer.cpu == 0, units_free, longest))
+                })
+                .collect();
+            if let Some(slot) = fullest(&figures, units)
+                && let Some(first) = self
+                    .holders
+                    .get_mut(&slot)
+                    .and_then(|holder| holder.free.as_mut())
+                    .and_then(|free| take_units(free, units))
             {
                 return Ok((slot, u64::from(first) * UNIT));
+            }
+        } else {
+            for (&slot, holder) in &mut self.holders {
+                if let Some(free) = holder.free.as_mut()
+                    && let Some(first) = take_units(free, units)
+                {
+                    return Ok((slot, u64::from(first) * UNIT));
+                }
             }
         }
         let slot = made
@@ -996,8 +1084,8 @@ pub fn holders_filled() -> (u64, u64, u64, u64, [u64; 5]) {
 /// their kibibytes, those let go by a release and by their object's end
 /// and those of them resting behind a submission published and not yet
 /// signalled, the makings refused, the copies sent and the kibibytes that
-/// could not be read; and the allotments living, their mebibytes and the
-/// buffers.
+/// could not be read, the large buffers let go; and the allotments living,
+/// their mebibytes and the buffers.
 fn speak(_frames: u64, _long: bool) {
     let counts: [u64; COUNTED] = std::array::from_fn(|at| COUNTS[at].swap(0, Ordering::Relaxed));
     if counts.iter().all(|&amount| amount == 0) {
@@ -1028,6 +1116,7 @@ fn speak(_frames: u64, _long: bool) {
         sent = at(Counted::Sent),
         unread_kib = at(Counted::Unread) >> 10,
         in_pc = at(Counted::InPc),
+        let_go = at(Counted::LetGo),
         live,
         live_mib = live_bytes >> 20,
         buffers,

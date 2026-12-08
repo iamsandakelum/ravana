@@ -115,3 +115,51 @@ fn fills_at_submission() {
     assert_eq!(bytes_at(fills[1].1, 400), after);
     assert_eq!(bytes_at(fills[2].1, 64), [0; 64]);
 }
+
+/// The trim lets go of as many spare bytes as the spare never went below
+/// in its window, keeping 16 MiB: none when it went down to that or below.
+#[test]
+fn the_spare_lets_go_of_what_no_list_took() {
+    use super::surplus;
+    assert_eq!(surplus(64 << 20, 96 << 20), 48 << 20);
+    assert_eq!(surplus(128 << 20, 96 << 20), 80 << 20);
+    assert_eq!(surplus(16 << 20, 96 << 20), 0);
+    assert_eq!(surplus(0, 0), 0);
+}
+
+/// On the card: 48 MiB of chunks given back to the spare and taken by no
+/// list through a whole window, timed by the test, go at the window's end
+/// down to 16 MiB of spare and a chunk, and the ledger's count of the
+/// scratch in the PC's memory falls by what went: each chunk let go.
+#[test]
+fn spare_chunks_no_list_took_go() {
+    let _turn = crate::tests::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    for _ in 0..12 {
+        let chunk = super::make(host, CHUNK).unwrap();
+        super::give_back(super::device_of(host), chunk);
+    }
+    let (held, _) = super::spare_figures();
+    assert!(held >= 48 << 20, "{held} spare bytes");
+    let before = crate::tests::host::pc_held_by("scratch");
+    let first = u64::MAX / 4;
+    let gone = super::trim_spare(first)
+        + super::trim_spare(first + 10_001)
+        + super::trim_spare(first + 20_002);
+    let after = crate::tests::host::pc_held_by("scratch");
+    let (left, _) = super::spare_figures();
+    super::TRIM_BEGAN.store(0, std::sync::atomic::Ordering::Relaxed);
+    assert!(left <= 20 << 20, "{left} spare bytes left");
+    assert!(
+        gone >= held - (16 << 20) - (4 << 20),
+        "{gone} bytes went of {held}"
+    );
+    assert!(
+        after + gone <= before + (4 << 20),
+        "scratch held {before} before, {after} after, {gone} gone"
+    );
+}

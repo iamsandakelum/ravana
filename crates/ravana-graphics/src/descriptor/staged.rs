@@ -583,7 +583,8 @@ pub fn end_holding_everywhere(picked: impl Fn(&Held) -> bool) {
 /// The line each meter second, after the idle views of every region ended:
 /// staged views made, found and ended a frame, those found standing no
 /// more, those waiting for lists now, and with checks on those checked and
-/// found to differ in the second.
+/// found to differ in the second; the views made and found handed to
+/// Ravana's panels while one shows.
 #[expect(
     clippy::cast_precision_loss,
     reason = "a second's counts are far below 2^52"
@@ -596,10 +597,12 @@ fn speak(frames: u64, _long: bool) {
     let [made, found, ended, stale, checked, differed] = COUNTS
         .each_ref()
         .map(|counted| counted.swap(0, Ordering::Relaxed));
+    let frame_of = |amount: u64| amount as f64 / frames.max(1) as f64;
+    crate::output::overlay::staged_second(frame_of(made), frame_of(found));
     if made + found + ended == 0 {
         return;
     }
-    let per = |amount: u64| format!("{:.1}", amount as f64 / frames.max(1) as f64);
+    let per = |amount: u64| format!("{:.1}", frame_of(amount));
     tracing::info!(target: "d3d12", made = per(made), found = per(found), ended = per(ended), stale = per(stale), waiting = WAITING.load(Ordering::Relaxed), checked, differed, "staged views a frame: made, found, ended, found standing no more, those waiting for lists now, and checked and differing in the second (RAVANA_TABLE_LISTS)");
 }
 

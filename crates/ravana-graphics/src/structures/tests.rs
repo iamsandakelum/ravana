@@ -839,7 +839,7 @@ fn a_build_made_ready_moves_into_its_snapshot() {
     };
     assert_eq!(made.reads(), [(0x2_0006, 6), (0x1_0000, 24)]);
     let parts = vec![(0x1_0000, 24, 0x9_0000), (0x2_0004, 8, 0x9_0104)];
-    let (snapshot, _witness) = Snapshot::written((0, 512), parts, 1);
+    let (snapshot, _witness) = Snapshot::written(parts, 1);
     let mut moved = made.clone();
     assert!(moved.moved_into(&snapshot));
     let start = |made: &Ready| unsafe { made.geometries[0].Anonymous.Triangles }.VertexBuffer;
@@ -847,7 +847,7 @@ fn a_build_made_ready_moves_into_its_snapshot() {
     let read = moved.unpacks[0].1.read();
     assert_eq!((read.at, read.len), (0x9_0106, 6));
     assert_eq!(moved.reads(), [(0x9_0106, 6), (0x9_0000, 24)]);
-    let (partial, _witness) = Snapshot::written((0, 256), vec![(0x1_0000, 24, 0x9_0000)], 1);
+    let (partial, _witness) = Snapshot::written(vec![(0x1_0000, 24, 0x9_0000)], 1);
     let mut kept = made.clone();
     assert!(!kept.moved_into(&partial));
     assert_eq!(kept.reads(), made.reads());

@@ -14,7 +14,10 @@
 //! runtime destroys its buffer, a tag the buffer holds telling so, and is
 //! cut again once the card has finished every submission given a value by
 //! then, those published to be sent and not yet signalled among them. Each
-//! memory keeps one empty heap and lets the rest go. A memory whose heap
+//! memory keeps one empty heap and lets the rest go; one of the PC's memory
+//! keeps it only while the free room of its other heaps is under
+//! [`RESERVE`], unless `RAVANA_PC_HEAPS_TRIM=0`, as the keeper makes a heap
+//! ahead once the room falls under that. A memory whose heap
 //! the device refused asks again half a second later; one whose placed
 //! buffer the device refused stays refused, its buffers committed again.
 //! Placed buffers are not zeroed: their bytes are what the memory last
@@ -69,6 +72,11 @@ pub const RESERVE: u64 = HEAP / 2;
 
 /// The empty heaps each memory keeps.
 const SPARES: usize = 1;
+
+/// Whether a memory of the PC's keeps its empty heap only while the free
+/// room of its other heaps is under [`RESERVE`]: `RAVANA_PC_HEAPS_TRIM`, on
+/// unless 0.
+static PC_HEAPS_TRIM: Flag = Flag::new("RAVANA_PC_HEAPS_TRIM", Rule::OnUnlessZero);
 
 /// The milliseconds a memory waits to make a heap after the device
 /// refused one.
@@ -250,13 +258,14 @@ impl<H: Clone> Table<H> {
     /// to `finished` being finished, and takes the empty heaps past one out
     /// of the table: those taken out, to be let go with no lock held.
     fn rest(&mut self, finished: u64) -> Vec<H> {
-        self.rest_keeping(finished, SPARES)
+        self.rest_keeping(finished, SPARES, None)
     }
 
-    /// [`Table::rest`], the empty heaps past `spares` taken out. In a table
-    /// that clears, the pieces the card is done with wait to be cleared
-    /// instead of joining the free ranges.
-    fn rest_keeping(&mut self, finished: u64, spares: usize) -> Vec<H> {
+    /// [`Table::rest`], the empty heaps past `spares` taken out, and every
+    /// one while the free room of the others holds `reserve`, when given.
+    /// In a table that clears, the pieces the card is done with wait to be
+    /// cleared instead of joining the free ranges.
+    fn rest_keeping(&mut self, finished: u64, spares: usize, reserve: Option<u64>) -> Vec<H> {
         while let Some(&(stamp, cut)) = self.resting.front()
             && stamp <= finished
         {
@@ -269,6 +278,17 @@ impl<H: Clone> Table<H> {
                 kept.free.give(cut.start, cut.len);
             }
         }
+        let room: u64 = self
+            .heaps
+            .iter()
+            .flatten()
+            .filter(|kept| !kept.free.whole(HEAP))
+            .map(|kept| kept.free.bytes())
+            .sum();
+        let spares = match reserve {
+            Some(reserve) if room >= reserve => 0,
+            _ => spares,
+        };
         let mut empty = 0;
         let mut gone = Vec::new();
         for slot in &mut self.heaps {
@@ -626,7 +646,9 @@ pub fn refuse(cut: Cut) {
 }
 
 /// Joins the resting pieces the card on `host` is done with, and lets go
-/// of the empty heaps past one in each memory, every empty heap of the
+/// of the empty heaps past one in each memory, and of the PC's memory the
+/// one too while the others' free room holds [`RESERVE`], every empty heap
+/// of the
 /// card's own while its use stands past the kept textures' target, `over`,
 /// and every empty heap of the PC's memory while the PC is `short` of it,
 /// as the sweep does once a second, the named tables' among them, keeping
@@ -644,8 +666,9 @@ pub fn sweep(host: &Host, (over, short): (bool, bool)) {
             } else {
                 SPARES
             };
+            let reserve = (place != Place::Card && PC_HEAPS_TRIM.on()).then_some(RESERVE);
             let gone = match tables[place as usize].try_lock() {
-                Ok(mut table) => table.rest_keeping(finished, spares),
+                Ok(mut table) => table.rest_keeping(finished, spares, reserve),
                 Err(_) => Vec::new(),
             };
             let_go(gone);

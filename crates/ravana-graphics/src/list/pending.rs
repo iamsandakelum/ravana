@@ -259,7 +259,8 @@ fn tell_questions(frames: u64) {
 /// and the longest call, then the preparations answered from them, the
 /// spans that stood as covered and those asked there, the waits for
 /// answers still being asked with their milliseconds, and the questions
-/// taken back before they were begun.
+/// taken back before they were begun; the spans and the time waited
+/// handed to Ravana's panels too while one shows.
 #[expect(
     clippy::cast_precision_loss,
     reason = "a second's nanoseconds are far below 2^52"
@@ -267,10 +268,15 @@ fn tell_questions(frames: u64) {
 fn tell_ahead(frames: u64) {
     use ravana_watch::ask::Ahead;
     let (tally, longest) = ravana_watch::ask::take_ahead_tally();
+    let of = |kind: Ahead| tally[kind as usize];
+    crate::output::overlay::asked_second(
+        per_frame(of(Ahead::Covered), frames),
+        per_frame(of(Ahead::Asked), frames),
+        per_frame(of(Ahead::WaitedNs), frames) / 1e6,
+    );
     if tally.iter().all(|&count| count == 0) {
         return;
     }
-    let of = |kind: Ahead| tally[kind as usize];
     let per = |kind: Ahead| format!("{:.1}", per_frame(of(kind), frames));
     let millis = |kind: Ahead| format!("{:.1}", per_frame(of(kind), frames) / 1e6);
     tracing::info!(

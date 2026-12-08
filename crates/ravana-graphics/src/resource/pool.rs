@@ -55,7 +55,10 @@
 //! the textures in it move to the others (`super::tokens`, `super::copies`),
 //! and it goes once whole, a block not whole within 20 seconds staying and
 //! not chosen again for a minute;
-//! neither pool keeps an empty block then. So the free space textures leave
+//! neither pool keeps an empty block then. Under the target, unless
+//! `RAVANA_POOL_TIDY=0`, once more than 256 MiB lie free in the card's
+//! blocks and none is leaving, one block half full or less is chosen to
+//! leave a sweep on the same terms. So the free space textures leave
 //! behind as the game drops them is given back to the card rather than
 //! standing in blocks some pieces still hold. The meter's longer line tells
 //! the blocks and what lies in them.
@@ -1376,6 +1379,15 @@ pub fn sweep(card: Option<(u64, u64)>, short: bool) -> Vec<Spot> {
 /// past the kept textures' target: `RAVANA_POOL_LEAVE`, on unless 0.
 static POOL_LEAVE: Flag = Flag::new("RAVANA_POOL_LEAVE", Rule::OnUnlessZero);
 
+/// Whether a block leaves under the kept textures' target too while more
+/// than [`TIDY_ROOM`] lie free in the card's blocks: `RAVANA_POOL_TIDY`, on
+/// unless 0.
+static POOL_TIDY: Flag = Flag::new("RAVANA_POOL_TIDY", Rule::OnUnlessZero);
+
+/// The bytes lying free in the card's blocks past which one leaves under
+/// the target: four blocks of the default size.
+pub const TIDY_ROOM: u64 = 256 << 20;
+
 /// How long a block chosen to leave may take to empty before it stays
 /// after all, a copy in use or a texture that cannot move holding a piece
 /// of it, in milliseconds.
@@ -1413,6 +1425,17 @@ pub type Spot = (usize, usize);
 /// A block that may be chosen to leave: where it is, the bytes its pieces
 /// hold and the bytes lying free in it.
 pub type Candidate = (Spot, u64, u64);
+
+/// The blocks to choose in one sweep: [`leave_each`] of `past`, the bytes
+/// the card's use stands past its target, when it does, as many as
+/// `leaving` now allow; else with `tidy` one while none is leaving and more
+/// than [`TIDY_ROOM`] lie free in the card's blocks, `lying`; else none.
+pub fn leave_most(past: Option<u64>, lying: u64, leaving: usize, tidy: bool) -> usize {
+    match past {
+        Some(past) => leave_each(past).min(LEAVING_MOST.saturating_sub(leaving)),
+        None => usize::from(tidy && leaving == 0 && lying > TIDY_ROOM),
+    }
+}
 
 /// The card's pool a texture was cut from and its block's place; none for
 /// one of the PC's pool or one made apart.
@@ -1539,7 +1562,9 @@ impl Pool {
 /// Chooses, while the card's use `card`, its bytes used and budget, stands
 /// past the kept textures' target, the card's blocks to leave at `now`,
 /// [`to_leave`] choosing them, [`leave_each`] a sweep and eight leaving at
-/// once at most:
+/// once at most, and under the target with `RAVANA_POOL_TIDY` one a sweep
+/// while more than [`TIDY_ROOM`] lie free in them and none is leaving
+/// ([`leave_most`]):
 /// no piece is cut from them from then on, the textures in them move to
 /// the other blocks, and each goes once whole; one not whole in 20 seconds
 /// stays, counted. Every block leaving now, for the textures in them to
@@ -1552,9 +1577,12 @@ fn leave(card: Option<(u64, u64)>, now: u64) -> Vec<Spot> {
         tracing::info!(target: "d3d12", stayed, "blocks of textures chosen to leave the card stay, pieces still held in them");
     }
     let leaving: usize = pools.iter().map(|pool| lock(pool).leaving().len()).sum();
-    let over = card.filter(|&(used, budget)| POOL_LEAVE.on() && over(used, budget));
-    if let Some((used, budget)) = over
+    let known = card.filter(|_| POOL_LEAVE.on());
+    let past = known.filter(|&(used, budget)| over(used, budget));
+    let tidy = POOL_TIDY.on();
+    if let Some((used, budget)) = known
         && leaving < LEAVING_MOST
+        && (past.is_some() || (tidy && leaving == 0))
     {
         let mut candidates = Vec::new();
         let mut free = [0_u64; 2];
@@ -1564,17 +1592,18 @@ fn leave(card: Option<(u64, u64)>, now: u64) -> Vec<Spot> {
             free[index] = lying;
         }
         let (target, reserve) = aims(budget);
-        let chosen = to_leave(
-            candidates,
-            free,
-            reserve,
-            leave_each(used.saturating_sub(target)).min(LEAVING_MOST - leaving),
+        let most = leave_most(
+            past.map(|_| used.saturating_sub(target)),
+            free.iter().sum(),
+            leaving,
+            tidy,
         );
+        let chosen = to_leave(candidates, free, reserve, most);
         for &(index, at) in &chosen {
             lock(pools[index]).mark(at, now);
         }
         if !chosen.is_empty() {
-            tracing::info!(target: "d3d12", chosen = chosen.len(), leaving = leaving + chosen.len(), used_mib = used >> 20, target_mib = target >> 20, free_mib = free[0] >> 20, small_free_mib = free[1] >> 20, reserve_mib = reserve >> 20, "blocks of textures chosen to leave the card, their textures moved to the other blocks");
+            tracing::info!(target: "d3d12", chosen = chosen.len(), leaving = leaving + chosen.len(), used_mib = used >> 20, target_mib = target >> 20, free_mib = free[0] >> 20, small_free_mib = free[1] >> 20, reserve_mib = reserve >> 20, under_target = past.is_none(), "blocks of textures chosen to leave the card, their textures moved to the other blocks");
         }
     }
     pools

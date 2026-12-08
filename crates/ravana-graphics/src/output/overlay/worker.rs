@@ -41,6 +41,7 @@ use super::pill;
 use super::ring::Reading;
 use super::sheets::{self, Output, Placed, Slot};
 use super::status::{Counter, History, Sources};
+use super::told;
 use super::{
     BYTES, COUNTER, EXTENDED, LAYER_WANTED, LONGEST, MENU, NANOS, OUTPUT, PRESENTS, RING, SHOWING,
     SPENT, STATUS, UPLOADS, status,
@@ -282,6 +283,8 @@ impl Worker {
                 memory: figures::memory(),
                 video: self.figures.0.video,
                 busy: self.figures.0.busy,
+                frame: None,
+                told: told::gather(),
             };
             self.extended = (gathered, Some(now));
         }
@@ -325,7 +328,9 @@ impl Worker {
     }
 
     /// The panels of `showing` for `output` on `host`: the counter's line,
-    /// the full panel and the extended figures, any absent.
+    /// the full panel and the extended figures, any absent; the extended
+    /// figures leave out what the full panel shows beside them, and read the
+    /// frame time it reads.
     fn panels(
         &mut self,
         host: &Host,
@@ -351,7 +356,14 @@ impl Worker {
                 lists: self.extended.0.lists,
             })
         });
-        let more = (showing & EXTENDED != 0).then(|| extended::panel(&self.extended.0));
+        let more = (showing & EXTENDED != 0).then(|| {
+            let beside = full.as_ref().map_or_default(status::facts);
+            let figures = extended::Figures {
+                frame: summary.rate.map(|(_, mean)| mean),
+                ..self.extended.0
+            };
+            extended::panel(&figures, &beside)
+        });
         (counter, [full, more])
     }
 
@@ -706,29 +718,44 @@ mod tests {
     }
 
     /// Every panel fits every output whole, alone and with the others, at
-    /// the user's display's scale and at a desktop's: 2560 by 1600, 1920
-    /// by 1080, 1280 by 720 and 960 by 540, each inside the output, none
-    /// over another, nothing cut off; on the largest at 168 dots per inch
-    /// all fit with every line, unfolded.
+    /// every size the settings file offers, at the user's display's scale,
+    /// at a laptop's and at a desktop's: 2560 by 1600, 1920 by 1080, 1280
+    /// by 800, 1280 by 720 and 960 by 540, each inside the output, none
+    /// over another, nothing cut off, with every figure the panels show
+    /// filled in, the extended figures beside the full panel leaving out
+    /// what it shows; on the largest at 168 dots per inch and the medium
+    /// size all fit with every line, unfolded.
     #[test]
     fn fits_every_output() {
         let mut kept = Vec::new();
-        let more = scenes::more();
-        for (width, height) in [(2_560, 1_600), (1_920, 1_080), (1_280, 720), (960, 540)] {
+        let alone = scenes::more();
+        let outputs = [
+            (2_560, 1_600),
+            (1_920, 1_080),
+            (1_280, 800),
+            (1_280, 720),
+            (960, 540),
+        ];
+        for (width, height) in outputs {
             let output = Output {
                 width,
                 height,
                 format: 28,
             };
             let full = scenes::full(output);
-            for dpi in [168, 96] {
-                let start = letter_height(dpi, PanelSize::Medium);
+            let beside = scenes::more_beside(&crate::output::overlay::status::facts(&full));
+            for (dpi, size) in [168, 144, 96]
+                .into_iter()
+                .flat_map(|dpi| PanelSize::ALL.map(|size| (dpi, size)))
+            {
+                let start = letter_height(dpi, size);
                 let readable = least_height(dpi).min(start);
                 for set in 1_u8..16 {
                     let counter = (set & 1 != 0).then_some(((150, 40), 30));
+                    let more = if set & 2 == 0 { &alone } else { &beside };
                     let panels = (
                         (set & 2 != 0).then_some(&full),
-                        (set & 4 != 0).then_some(&more),
+                        (set & 4 != 0).then_some(more),
                     );
                     let menu = (set & 8 != 0).then_some(72);
                     let (letters, plan) =
@@ -736,7 +763,8 @@ mod tests {
                             .unwrap();
                     let at = inset(letters);
                     let look = Look::of(letters_for(&mut kept, letters).unwrap());
-                    assert!(plan.fits, "{width}x{height} at {dpi} dpi, set {set}");
+                    let case = format!("{width}x{height} at {dpi} dpi, {size:?}, set {set}");
+                    assert!(plan.fits, "{case}");
                     let counter = counter.map(|(size, drawn)| scaled(size, drawn, letters));
                     let placed = rectangles(&plan, &look, ((width, height), at), counter);
                     for (index, rect) in placed.iter().enumerate() {
@@ -745,24 +773,21 @@ mod tests {
                                 && rect[1] >= at
                                 && rect[2] + at <= width
                                 && rect[3] + at <= height,
-                            "{width}x{height} at {dpi}, set {set}: {rect:?}"
+                            "{case}: {rect:?}"
                         );
                         for other in &placed[index + 1..] {
                             let apart = rect[2] <= other[0]
                                 || other[2] <= rect[0]
                                 || rect[3] <= other[1]
                                 || other[3] <= rect[1];
-                            assert!(
-                                apart,
-                                "{width}x{height} at {dpi}, set {set}: {rect:?} {other:?}"
-                            );
+                            assert!(apart, "{case}: {rect:?} {other:?}");
                         }
                     }
-                    if (width, dpi) == (2_560, 168) {
-                        for (panel, built) in [(&plan.full, &full), (&plan.more, &more)] {
+                    if (width, dpi, size) == (2_560, 168, PanelSize::Medium) {
+                        for (panel, built) in [(&plan.full, &full), (&plan.more, more)] {
                             if let Some(panel) = panel {
-                                assert_eq!(panel.lines.len(), built.lines.len(), "set {set}");
-                                assert_eq!(panel.fold, 0, "set {set}");
+                                assert_eq!(panel.lines.len(), built.lines.len(), "{case}");
+                                assert_eq!(panel.fold, 0, "{case}");
                             }
                         }
                     }
