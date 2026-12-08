@@ -505,6 +505,9 @@ pub struct HostList {
     /// The laid copies Ravana's own work in the list took to layouts of its
     /// own, each with the barrier taking it back.
     handed: Vec<(Arc<PcTexture>, crate::list::barrier::scopes::TitleTexture)>,
+    /// What its work did to the book of ray-tracing structures, seen by
+    /// other lists once it is sent.
+    structures: crate::structures::book::Pending,
 }
 
 /// A layout the title's barriers in a list leave subresources of a laid
@@ -785,6 +788,7 @@ impl HostList {
             laid: Vec::new(),
             pass_left: false,
             handed: Vec::new(),
+            structures: crate::structures::book::Pending::default(),
         })
     }
 
@@ -2144,6 +2148,7 @@ impl HostList {
         self.laid.clear();
         self.pass_left = false;
         self.handed.clear();
+        self.structures = crate::structures::book::Pending::default();
         self.give_back_pooled();
         self.give_back_slots();
         self.shown.clear();
@@ -2179,6 +2184,18 @@ impl HostList {
     /// Its number, which its name for the removal records holds.
     pub const fn number(&self) -> u64 {
         self.number
+    }
+
+    /// What its work did to the book of ray-tracing structures and has not
+    /// been sent yet.
+    pub(crate) const fn structures(&self) -> &crate::structures::book::Pending {
+        &self.structures
+    }
+
+    /// What its work did to the book of ray-tracing structures, to add to
+    /// or to send.
+    pub(crate) const fn structures_mut(&mut self) -> &mut crate::structures::book::Pending {
+        &mut self.structures
     }
 
     /// The list's newest interface, when the driver has it.
