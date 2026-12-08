@@ -31,7 +31,7 @@ use windows::Win32::Graphics::Dxgi::Common::{
 use windows::core::Interface;
 
 use super::passes::{GAME_LENS, Passes, constants, record, steps};
-use super::{Amount, Program, Reflected, Settings, Targets};
+use super::{Amount, Gloss, OPAQUE_LAYER, Program, Reflected, Settings, Targets, filled_by};
 use crate::host::Host;
 use crate::output::draw::transition;
 
@@ -77,7 +77,7 @@ fn stored(above: Above, column: u32, row: u32) -> f32 {
 }
 
 /// A committed resource of `description` in `heap`, in `state`.
-fn committed(
+pub(super) fn committed(
     host: &Host,
     description: &D3D12_RESOURCE_DESC,
     heap: D3D12_HEAP_TYPE,
@@ -103,7 +103,7 @@ fn committed(
 }
 
 /// A buffer of `bytes` in `heap`, in `state`.
-fn buffer(
+pub(super) fn buffer(
     host: &Host,
     bytes: u64,
     heap: D3D12_HEAP_TYPE,
@@ -126,7 +126,11 @@ fn buffer(
 }
 
 /// A 2D texture's description of `format`, `size`, `writable` or not.
-fn described(format: DXGI_FORMAT, size: [u32; 2], writable: bool) -> D3D12_RESOURCE_DESC {
+pub(super) fn described(
+    format: DXGI_FORMAT,
+    size: [u32; 2],
+    writable: bool,
+) -> D3D12_RESOURCE_DESC {
     D3D12_RESOURCE_DESC {
         Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
         Width: u64::from(size[0]),
@@ -148,7 +152,7 @@ fn described(format: DXGI_FORMAT, size: [u32; 2], writable: bool) -> D3D12_RESOU
 }
 
 /// The copyable footprint of `description` on `host`, and its bytes.
-fn footprint(
+pub(super) fn footprint(
     host: &Host,
     description: &D3D12_RESOURCE_DESC,
 ) -> (D3D12_PLACED_SUBRESOURCE_FOOTPRINT, u64) {
@@ -171,7 +175,7 @@ fn footprint(
 
 /// The two places a copy goes between: a texture's only level and a
 /// buffer laid out as `layout`.
-fn places(
+pub(super) fn places(
     texture: &ID3D12Resource,
     buffer: &ID3D12Resource,
     layout: D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
@@ -195,14 +199,14 @@ fn places(
 }
 
 /// Lets go of the references `places` hold.
-fn release(places: [D3D12_TEXTURE_COPY_LOCATION; 2]) {
+pub(super) fn release(places: [D3D12_TEXTURE_COPY_LOCATION; 2]) {
     for mut place in places {
         unsafe { ManuallyDrop::drop(&mut place.pResource) };
     }
 }
 
 /// An open direct list of `host`, with its allocator.
-fn open_list(host: &Host) -> (ID3D12CommandAllocator, ID3D12GraphicsCommandList) {
+pub(super) fn open_list(host: &Host) -> (ID3D12CommandAllocator, ID3D12GraphicsCommandList) {
     let kind = D3D12_COMMAND_LIST_TYPE_DIRECT;
     let allocator: ID3D12CommandAllocator =
         unsafe { host.device().CreateCommandAllocator(kind) }.unwrap();
@@ -212,14 +216,14 @@ fn open_list(host: &Host) -> (ID3D12CommandAllocator, ID3D12GraphicsCommandList)
 }
 
 /// Closes `list`, runs it on `host` and waits.
-fn run(host: &Host, list: &ID3D12GraphicsCommandList) {
+pub(super) fn run(host: &Host, list: &ID3D12GraphicsCommandList) {
     unsafe { list.Close() }.unwrap();
     host.run_now(&[Some(list.cast().unwrap())]).unwrap();
 }
 
 /// A texture of `format` and `size` holding `words`, a dword a texel, row
 /// by row, in `state`, made on `host` for writing where `writable`.
-fn texture(
+pub(super) fn texture(
     host: &Host,
     (format, size, writable): (DXGI_FORMAT, [u32; 2], bool),
     words: &[u32],
@@ -262,7 +266,7 @@ fn texture(
 /// The dwords of `texture`, of `description`, `texel` dwords a texel, row
 /// by row, taken back from the unordered access state on `list`, which is
 /// then run on `host`.
-fn read_back(
+pub(super) fn read_back(
     host: &Host,
     list: &ID3D12GraphicsCommandList,
     (texture, description): (&ID3D12Resource, &D3D12_RESOURCE_DESC),
@@ -398,6 +402,8 @@ fn after_passes(
         size,
         layers: 1,
         depth_size: PICTURE,
+        origin: None,
+        camera: None,
     };
     let settings = Settings {
         amount: Amount::Estimate(share),
@@ -407,16 +413,24 @@ fn after_passes(
         floor: 0.0,
         own_only: false,
         alpha_too: true,
+        gloss: Gloss::UNSET,
+        sky_seen: true,
     };
     let (_allocator, list) = open_list(host);
     unsafe { list.SetDescriptorHeaps(&[Some(heap.clone())]) };
-    let given = constants((share, even), &targets, &settings, GAME_LENS);
+    let given = constants(
+        (share, even),
+        &targets,
+        &settings,
+        (GAME_LENS, OPAQUE_LAYER),
+    );
+    let fill = filled_by(&settings, OPAQUE_LAYER);
     record(
         &list,
         &passes,
         &targets,
         &given,
-        &steps(program, &targets, false),
+        &steps(program, &targets, (false, fill)),
     );
     let description = described(format, size, true);
     read_back(host, &list, (&image, &description), texel)

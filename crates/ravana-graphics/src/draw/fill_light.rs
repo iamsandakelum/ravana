@@ -26,12 +26,14 @@
 //! thin part or a far rim no point of the grid shows keeps the game's own
 //! light, and a tile of the sky lights a surface no more than it lights the
 //! eye. Depth is read with the near plane and field of view the game's
-//! upscale dispatches name. What lies off screen is taken to send out what
-//! is on it, and nothing occludes but the creases. A way from a point
-//! reaches the sky where it leads away from the eye to where the picture
-//! shows the sky, or above its top where the top row does, passing behind no
-//! surface; each grid point keeps the share of eight ways over its surface
-//! that do, a way toward the eye taken as its like away from it over ground.
+//! upscale dispatches name. For the estimate, what lies off screen is taken
+//! to send out what is on it, and nothing occludes but the creases. A way
+//! from a point reaches the sky where it leads away from the eye to where
+//! the picture shows the sky, or above its top where the top row does and
+//! the memory below saw no surface that way (`RAVANA_AMBIENT_SKY_SEEN`),
+//! passing behind no surface; each grid point keeps the share of eight ways
+//! over its surface that do, a way toward the eye taken as its like away
+//! from it over ground.
 //!
 //! It follows four programs of the title's, known by the length and FNV-1a
 //! 64 of names their containers hold: the diffuse resolve; the keeper of the
@@ -40,9 +42,23 @@
 //! rays fills a room's air with the sky's light too, a dull orange haze
 //! indoors at dusk, held under `RAVANA_AMBIENT_AIR` times the light around;
 //! and the miss program of the reflection rays, whose rays of opaque and
-//! alpha surfaces get `RAVANA_AMBIENT_SPECULAR` of the estimate along the
-//! reflected direction in place of the sky's cube maps, before the
-//! screen-space resolve writes what it found over them.
+//! alpha surfaces get `RAVANA_AMBIENT_SPECULAR` of a stand-in in place of
+//! the sky's cube maps, before the screen-space resolve writes what it
+//! found over them. The stand-in is the room's light along the reflected
+//! direction (`RAVANA_AMBIENT_SPECULAR_ROOM`): a memory, by the world's
+//! direction around the eye, of the light the surfaces seen that way sent
+//! out, the camera taken from the rows the miss program forms its view
+//! rays by, with the sky and whatever sends out over twice the room's level
+//! left out, as windows, doorways, lamps and sunlit patches do, so the
+//! stand-in neither takes their light nor changes as the view turns. The
+//! room's level is where the logarithms of the surfaces' light settle, each
+//! held within a factor of two of it, moved most of the way at once where
+//! nearly all lie past that. The alpha layer's glass takes the stand-in from
+//! its own depth. Reflections are shaded in the lift's creases and by four
+//! ways marched along the reflected direction
+//! (`RAVANA_AMBIENT_SPECULAR_SHADE`), and keep the game's sky where the way
+//! reaches the sky inside the picture (`RAVANA_AMBIENT_SPECULAR_SKY`); each
+//! of these at 0 gives the reflections as they were before it.
 //!
 //! `RAVANA_AMBIENT` is unset, `0` or `off` for the title's own light, a
 //! share of the estimate, or `constant:` and a level for an even light
@@ -103,6 +119,27 @@ static ALPHA_LAYER: Text = Text::new("RAVANA_AMBIENT_SPECULAR_ALPHA");
 
 /// The creases' strength and reach.
 static CREASES: Text = Text::new("RAVANA_AMBIENT_SHADE");
+
+/// Whether reflections take the room's light by direction:
+/// `RAVANA_AMBIENT_SPECULAR_ROOM`, on unless 0.
+static ROOM: Flag = Flag::new("RAVANA_AMBIENT_SPECULAR_ROOM", Rule::OnUnlessZero);
+
+/// How reflections are shaded: `RAVANA_AMBIENT_SPECULAR_SHADE`.
+static SPECULAR_SHADE: Text = Text::new("RAVANA_AMBIENT_SPECULAR_SHADE");
+
+/// Whether reflections keep the game's sky their way reaches inside the
+/// picture: `RAVANA_AMBIENT_SPECULAR_SKY`, on unless 0.
+static SKY_KEPT: Flag = Flag::new("RAVANA_AMBIENT_SPECULAR_SKY", Rule::OnUnlessZero);
+
+/// Whether the share of the sky a surface sees holds back a way above the
+/// picture where the memory saw a surface: `RAVANA_AMBIENT_SKY_SEEN`, on
+/// unless 0.
+static SKY_SEEN: Flag = Flag::new("RAVANA_AMBIENT_SKY_SEEN", Rule::OnUnlessZero);
+
+/// The reflections' shading where `RAVANA_AMBIENT_SPECULAR_SHADE` gives
+/// none: a held way keeps a fifth of the stand-in, and the ways reach 2
+/// metres.
+pub const SHADE_UNSET: [f32; 2] = [0.2, 2.0];
 
 /// The floor of light every place gets.
 static FLOOR: Text = Text::new("RAVANA_AMBIENT_FLOOR");
@@ -355,6 +392,49 @@ pub fn read_creases(text: &str) -> [f32; 2] {
     creases
 }
 
+/// The reflections' shading `text` gives, `<blocked share>,<reach
+/// metres>`: none for `0`; else each part that reads as a finite number in
+/// place of [`SHADE_UNSET`]'s, the share held to 0 to 1 and the reach to a
+/// quarter of a metre to 8 metres.
+pub fn read_shade(text: &str) -> Option<[f32; 2]> {
+    if text.trim() == "0" {
+        return None;
+    }
+    let mut shade = SHADE_UNSET;
+    for (kept, part) in shade.iter_mut().zip(text.split(',')) {
+        if let Ok(value) = part.trim().parse::<f32>()
+            && value.is_finite()
+        {
+            *kept = value;
+        }
+    }
+    Some([shade[0].clamp(0.0, 1.0), shade[1].clamp(0.25, 8.0)])
+}
+
+/// What reflections' stand-ins are made of and how they are shaded.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Gloss {
+    /// Whether they take the room's light by direction, the alpha layer's
+    /// from the glass's own depth.
+    pub room: bool,
+    /// Their shading: the share of the stand-in a held way keeps and the
+    /// ways' reach in metres; none for none.
+    pub shade: Option<[f32; 2]>,
+    /// Whether they keep the game's sky where their way reaches the sky
+    /// inside the picture.
+    pub sky_kept: bool,
+}
+
+impl Gloss {
+    /// What the switches give unset: the room's light, the shading at
+    /// [`SHADE_UNSET`], and the sky kept.
+    pub const UNSET: Self = Self {
+        room: true,
+        shade: Some(SHADE_UNSET),
+        sky_kept: true,
+    };
+}
+
 /// The fill light's settings.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Settings {
@@ -374,6 +454,11 @@ pub struct Settings {
     pub own_only: bool,
     /// Whether the alpha layer's reflections are followed.
     pub alpha_too: bool,
+    /// What reflections' stand-ins are made of and how they are shaded.
+    pub gloss: Gloss,
+    /// Whether the share of the sky a surface sees holds back a way above
+    /// the picture where the memory saw a surface that way.
+    pub sky_seen: bool,
 }
 
 impl Settings {
@@ -389,6 +474,12 @@ impl Settings {
             floor: FLOOR.get().map_or(0.0, read_floor),
             own_only: OWN_ONLY.on(),
             alpha_too: ALPHA_LAYER.get().is_none_or(|text| text.trim() != "0"),
+            gloss: Gloss {
+                room: ROOM.on(),
+                shade: SPECULAR_SHADE.get().map_or(Some(SHADE_UNSET), read_shade),
+                sky_kept: SKY_KEPT.on(),
+            },
+            sky_seen: SKY_SEEN.on(),
         }
         .under(
             crate::structures::on()
@@ -501,6 +592,12 @@ pub struct Targets {
     pub layers: u32,
     /// The depth's width and height.
     pub depth_size: [u32; 2],
+    /// The glass's own depth, linear, at the image's size, for the alpha
+    /// layer's reflections; none where the passes read none.
+    pub origin: Option<u64>,
+    /// The camera's rows the reflections' program reads, a raw buffer
+    /// view; none where the passes read none.
+    pub camera: Option<u64>,
 }
 
 /// Whether the ray-tracing structure builder runs, so the title's rays
@@ -584,12 +681,24 @@ pub(crate) fn after_dispatch(
         }
         Err(Left::Unasked | Left::Haze) => return,
     };
-    let Some(targets) = find::bound(host, pc, (roots, heaps), (image, depth)) else {
+    let layer = if program == Program::Reflections {
+        rays
+    } else {
+        OPAQUE_LAYER
+    };
+    let room = program == Program::Reflections && settings.gloss.room;
+    let origin = (room && layer == ALPHA_LAYER_RAYS)
+        .then(|| tables.origin(&image.shape))
+        .flatten();
+    let camera = room.then(|| tables.camera()).flatten();
+    let extras = (origin, camera.map(|(place, _)| place));
+    let Some(targets) = find::bound(host, pc, (roots, heaps), (image, depth), extras) else {
         unfound(program, &tables, &made.name, settings);
         return;
     };
     if FOLLOWED.fetch_add(1, Ordering::Relaxed) < FOLLOWED_TOLD {
-        tracing::info!(target: "d3d12", ?program, size = ?targets.size, share, even, image = ?image.place, depth = ?depth.place, depth_size = ?targets.depth_size, depth_format = depth.shape.format, "the fill light follows a program of the title's");
+        let rows = camera.map_or_else(|| String::from("none"), |(_, address)| rows_told(address));
+        tracing::info!(target: "d3d12", ?program, layer, size = ?targets.size, share, even, image = ?image.place, depth = ?depth.place, depth_size = ?targets.depth_size, depth_format = depth.shape.format, origin = targets.origin.is_some(), camera = %rows, "the fill light follows a program of the title's");
     }
     if crate::output::card_times::on() {
         pc.time_work(host, crate::output::card_times::Program::Own("fill light"));
@@ -597,29 +706,91 @@ pub(crate) fn after_dispatch(
     follow(
         pc.list(),
         passes,
-        program,
+        (program, layer),
         &targets,
         (share, even),
         settings,
     );
     if program == Program::Reflections {
+        if let Some((_, address)) = camera
+            && targets.camera.is_some()
+        {
+            TALLY.cameras.fetch_add(1, Ordering::Relaxed);
+            LAST_CAMERA.store(address, Ordering::Relaxed);
+        }
+        if targets.origin.is_some() {
+            TALLY.origins.fetch_add(1, Ordering::Relaxed);
+        }
         tally(Outcome::Ran(rays), settings);
     }
 }
 
-/// Records on `list` the passes after `program` over `targets`, giving
-/// `share` of the estimate or an `even` level with `settings`' floor,
-/// counted; after the keeper, a frame's light is sampled.
+/// The camera's rows read from the title's memory at `address`, the first
+/// byte of the view the miss program reads them from, for the lines telling
+/// the first programs followed; `unread` where the memory cannot be read.
+fn rows_told(address: u64) -> String {
+    let mut bytes = [0_u8; 36];
+    let read = address
+        .checked_add(16)
+        .and_then(|at| usize::try_from(at).ok())
+        .is_some_and(|at| ravana_sys::safe::read(at, &mut bytes));
+    if !read {
+        return String::from("unread");
+    }
+    let mut rows = [0.0_f32; 9];
+    for (row, word) in rows.iter_mut().zip(bytes.as_chunks::<4>().0) {
+        *row = f32::from_le_bytes(*word);
+    }
+    rows_described(&rows)
+}
+
+/// The camera `rows` give, three rows of three as the miss program reads
+/// them: its columns, the rays for the right edge, the top and the middle,
+/// each with its length, and the dot products of the first two with each
+/// other and of each with the third over their lengths.
+pub fn rows_described(rows: &[f32; 9]) -> String {
+    let column = |at: usize| [rows[at], rows[3 + at], rows[6 + at]];
+    let [right, up, ahead] = [column(0), column(1), column(2)];
+    let dot = |a: [f32; 3], b: [f32; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    let length = |a: [f32; 3]| dot(a, a).sqrt();
+    let cosine = |a: [f32; 3], b: [f32; 3]| dot(a, b) / (length(a) * length(b)).max(1e-9);
+    let told = |a: [f32; 3]| format!("({:.3}, {:.3}, {:.3}) {:.3}", a[0], a[1], a[2], length(a));
+    format!(
+        "right {}, up {}, ahead {}, cosines {:.3} {:.3} {:.3}",
+        told(right),
+        told(up),
+        told(ahead),
+        cosine(right, up),
+        cosine(right, ahead),
+        cosine(up, ahead)
+    )
+}
+
+/// What reflections of `layer` are filled with under `settings`: the room's
+/// light, the opaque layer's passes keeping it, or the estimate as before.
+pub fn filled_by(settings: &Settings, layer: u32) -> passes::Rays {
+    match (settings.gloss.room, layer) {
+        (false, _) => passes::Rays::Estimate,
+        (true, ALPHA_LAYER_RAYS) => passes::Rays::AlphaRoom,
+        (true, _) => passes::Rays::OpaqueRoom,
+    }
+}
+
+/// Records on `list` the passes after `program` over `targets`, for rays of
+/// `layer` after the reflections, giving `share` of the estimate or an
+/// `even` level with `settings`' floor, counted; after the keeper, a
+/// frame's light is sampled.
 fn follow(
     list: &ID3D12GraphicsCommandList,
     passes: &passes::Passes,
-    program: Program,
+    (program, layer): (Program, u32),
     targets: &Targets,
     (share, even): (f32, f32),
     settings: &Settings,
 ) {
-    let constants = passes::constants((share, even), targets, settings, passes::lens());
-    let steps = passes::steps(program, targets, even > 0.0 || share <= 0.0);
+    let constants = passes::constants((share, even), targets, settings, (passes::lens(), layer));
+    let alone = even > 0.0 || share <= 0.0;
+    let steps = passes::steps(program, targets, (alone, filled_by(settings, layer)));
     passes::record(list, passes, targets, &constants, &steps);
     count(program, true);
     if program == Program::Emitted {
@@ -679,6 +850,10 @@ struct Tally {
     early: AtomicU64,
     /// The layers it ran for: bit 0 opaque, 1 alpha, 2 water, 3 others.
     layers: AtomicU64,
+    /// Dispatches it ran after with the camera's rows bound.
+    cameras: AtomicU64,
+    /// Alpha dispatches it ran after with the glass's own depth bound.
+    origins: AtomicU64,
 }
 
 /// The reflections' tally.
@@ -687,11 +862,17 @@ static TALLY: Tally = Tally {
     water: AtomicU64::new(0),
     early: AtomicU64::new(0),
     layers: AtomicU64::new(0),
+    cameras: AtomicU64::new(0),
+    origins: AtomicU64::new(0),
 };
 
 /// When the last tally line was told, with the frames of the world then;
 /// none before the first count.
 static TALLY_TOLD: Mutex<Option<(Instant, u64)>> = Mutex::new(None);
+
+/// The title address of the camera's rows the last reflections' dispatch
+/// followed bound, for the tally line; 0 for none since the last line.
+static LAST_CAMERA: AtomicU64 = AtomicU64::new(0);
 
 /// The layers bits `layers` names, opaque, alpha, water and others, as a
 /// list; `none` for none.
@@ -711,7 +892,10 @@ pub fn layer_names(layers: u64) -> String {
 /// Counts `outcome` while the reflections are asked for; once ten seconds
 /// have passed since the first count or the last line, an info line tells
 /// the counts beside the frames of the world, so a run shows the fill
-/// light ran after the reflections, twice a frame, and for which layers.
+/// light ran after the reflections, twice a frame, and for which layers,
+/// how many had the camera's rows and the glass's own depth, the rows the
+/// last of them read as the title's memory holds them now, and the
+/// stand-in, shading and sky the settings ask for.
 fn tally(outcome: Outcome, settings: &Settings) {
     let Some(reflected) = settings.reflected else {
         return;
@@ -742,14 +926,25 @@ fn tally(outcome: Outcome, settings: &Settings) {
     }
     *told = Some((now, world));
     drop(told);
+    let rows = match LAST_CAMERA.swap(0, Ordering::Relaxed) {
+        0 => String::from("none"),
+        address => rows_told(address),
+    };
     tracing::info!(
         target: "d3d12",
+        camera = %rows,
         share = reflected.share,
         sky = reflected.sky,
-        "the fill light after the reflections in {seconds:.0} s: {} dispatches in {} frames of the world, layers {}, each followed before the screen-space resolve; {} of water or a layer left out and {} early or without their views left as they were",
+        room = settings.gloss.room,
+        shade = ?settings.gloss.shade,
+        sky_kept = settings.gloss.sky_kept,
+        sky_seen = settings.sky_seen,
+        "the fill light after the reflections in {seconds:.0} s: {} dispatches in {} frames of the world, layers {}, each followed before the screen-space resolve, {} with the camera's rows and {} of glass with its own depth; {} of water or a layer left out and {} early or without their views left as they were",
         counts.ran.swap(0, Ordering::Relaxed),
         world.saturating_sub(from),
         layer_names(counts.layers.swap(0, Ordering::Relaxed)),
+        counts.cameras.swap(0, Ordering::Relaxed),
+        counts.origins.swap(0, Ordering::Relaxed),
         counts.water.swap(0, Ordering::Relaxed),
         counts.early.swap(0, Ordering::Relaxed),
     );
@@ -807,6 +1002,9 @@ pub fn counted(counts: &[[u64; 2]; 4]) -> String {
         .collect::<Vec<_>>()
         .join("; ")
 }
+
+#[cfg(test)]
+mod rooms;
 
 #[cfg(test)]
 mod scenes;
