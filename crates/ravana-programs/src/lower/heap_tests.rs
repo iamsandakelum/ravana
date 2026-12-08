@@ -12,17 +12,19 @@
 //! entry for writing makes that entry's view globally coherent. A scalar
 //! load of eight dwords at a computed byte through a picked descriptor
 //! reads the same with wide loads and with constant rows. What a
-//! translation reads of its tables is noted where it is collected.
+//! translation reads of its tables is noted where it is collected. Read
+//! through lists, a table's entry is the heap slot its list's word names.
 
 use ravana_d3d::{BufferView, TexelFormat};
 
 use super::card::{
     DESCRIPTOR, Entry, HeapView, Held, LANES, LOADED, STORED, TABLE_SLOT, UAV_VIEW, gpus,
-    lane_program, lanes_ran_in_heap, lanes_ran_keeping, lanes_ran_with_strides, lowered,
-    table_program, validated_as, validated_with, viewing,
+    lane_program, lanes_ran_in_heap, lanes_ran_keeping, lanes_ran_listed, lanes_ran_with_strides,
+    lowered, table_program, validated_as, validated_with, viewing,
 };
 use super::options::{HostFacts, LowerSwitches};
 use super::reads::{IndexSource, PickedIndex, TableRead, ViewNeed, collected};
+use crate::emit::binding::{HostWord, LISTS_SLOT, WordKind};
 use crate::emit::switches::lower_switches;
 use crate::encode::{int, mubuf, smem, smem_offset, sop1, sop2, vgpr, vop1, vop2};
 use crate::native::ResourceKind;
@@ -878,6 +880,152 @@ fn tables_among_the_title_slots_read_the_null_slot_past_them() {
                     );
                 }
             }
+        }
+    }
+}
+
+/// Tables read through lists: a view of a table read at a place the program
+/// names outright is the heap slot its word in the lists the host binds
+/// names, at the place the table's list word gives in steps of 32 plus the
+/// entry's, whatever the title slots the host shows, as the host made every
+/// word; a word at or past the null slot reads the null slot's view. The
+/// list form declares the lists' root view and reads the list word, not the
+/// table word; the plain form does neither.
+#[test]
+fn tables_read_through_lists_read_the_slots_their_words_name() {
+    let elements = |shift: f32| -> Vec<u32> {
+        float_elements(32)
+            .into_iter()
+            .map(|bits| (f32::from_bits(bits) + shift).to_bits())
+            .collect()
+    };
+    let held = [100.0, 200.0, 300.0, 400.0].map(elements);
+    let views: Vec<HeapView<'_>> = [31, 40, 41, PAST_NULL]
+        .iter()
+        .zip(&held)
+        .map(|(&slot, dwords)| HeapView {
+            slot,
+            writable: false,
+            held: Held::Buffer(BufferView::Typed(TexelFormat::Rgba32Float), dwords),
+        })
+        .collect();
+    let entries = [(ResourceKind::Srv, 0, 0), (ResourceKind::Srv, 8, 0)];
+    let body = [
+        loaded(2),
+        vec![vop2("v_and_b32", INDEX, int(31), LOADED)],
+        indexed("buffer_load_format_xyzw", STORED, INDEX, 0).to_vec(),
+        indexed("buffer_load_format_xyzw", STORED + 4, INDEX, 1).to_vec(),
+    ]
+    .concat();
+    let words = lane_program(&body, &[STORED, STORED + 4], None);
+    let native = table_program(&words, &entries, false);
+    let listed = HostFacts {
+        table_lists: true,
+        ..past_facts(true)
+    };
+    let output = validated_with(&native, listed, LowerSwitches::default());
+    let plain = validated_with(&native, past_facts(true), LowerSwitches::default());
+    let list_word = output
+        .user_data
+        .iter()
+        .find(|word| word.kind == WordKind::Host(HostWord::TableList))
+        .map(|word| usize::try_from(word.index).unwrap());
+    let table_words = |words: &[crate::emit::binding::UserWord]| {
+        words
+            .iter()
+            .filter(|word| word.kind == WordKind::Table)
+            .count()
+    };
+    assert!(output.finished.root_srvs.contains(&LISTS_SLOT));
+    assert!(!plain.finished.root_srvs.contains(&LISTS_SLOT));
+    assert_eq!(table_words(&output.user_data), 0);
+    assert_eq!(table_words(&plain.user_data), 1);
+    let list_word = list_word.expect("the list form reads the table's list word");
+    let lanes = lanes();
+    let [at_31, at_40, at_41, at_null] = &held;
+    let lists = [0, 40, 31, 999, 41];
+    for mut gpu in gpus() {
+        for &(place, first, second) in &[(1, at_40, at_31), (3, at_null, at_41)] {
+            let mut user_data = vec![0; list_word + 1];
+            user_data[list_word] = place * 32;
+            let ran =
+                lanes_ran_listed(&mut gpu, &output, &user_data, (&lanes, 2), (&views, &lists));
+            for (got, &[index, _, _, _]) in ran.iter().zip(&lanes) {
+                let element = usize::try_from(index & 31).unwrap() * 4;
+                let mut wanted = first[element..element + 4].to_vec();
+                wanted.extend_from_slice(&second[element..element + 4]);
+                assert_eq!(got.as_slice(), wanted.as_slice(), "list at {place}");
+            }
+        }
+    }
+}
+/// Tables read through lists: a read at a place the program names outright
+/// past the last descriptor the program's bindings declare in the table is
+/// read the plain way, at the table's place in the heap through its table
+/// word, as the host's list of a table holds only the declared descriptors;
+/// the declared descriptor of the same table is read through the list.
+#[test]
+fn reads_past_the_declared_descriptors_keep_the_table_word() {
+    let elements = |shift: f32| -> Vec<u32> {
+        float_elements(32)
+            .into_iter()
+            .map(|bits| (f32::from_bits(bits) + shift).to_bits())
+            .collect()
+    };
+    let held = [100.0, 200.0].map(elements);
+    let views: Vec<HeapView<'_>> = [11, 40]
+        .iter()
+        .zip(&held)
+        .map(|(&slot, dwords)| HeapView {
+            slot,
+            writable: false,
+            held: Held::Buffer(BufferView::Typed(TexelFormat::Rgba32Float), dwords),
+        })
+        .collect();
+    let entries = [(ResourceKind::Srv, 0, 0)];
+    let body = [
+        loaded(2),
+        vec![vop2("v_and_b32", INDEX, int(31), LOADED)],
+        indexed("buffer_load_format_xyzw", STORED, INDEX, 0).to_vec(),
+        indexed("buffer_load_format_xyzw", STORED + 4, INDEX, 1).to_vec(),
+    ]
+    .concat();
+    let words = lane_program(&body, &[STORED, STORED + 4], None);
+    let native = table_program(&words, &entries, false);
+    let facts = HostFacts {
+        table_lists: true,
+        ..past_facts(true)
+    };
+    let output = validated_with(&native, facts, LowerSwitches::default());
+    let found = |kind: WordKind| {
+        output
+            .user_data
+            .iter()
+            .find(|word| word.kind == kind)
+            .map(|word| usize::try_from(word.index).unwrap())
+    };
+    assert!(output.finished.root_srvs.contains(&LISTS_SLOT));
+    assert_eq!(found(WordKind::Table), Some(6));
+    let list_word = found(WordKind::Host(HostWord::TableList))
+        .expect("the declared descriptor is read through the list");
+    let lanes = lanes();
+    let [at_11, at_40] = &held;
+    let mut user_data = vec![0; (list_word + 1).max(USER_DATA.len())];
+    user_data[6] = 10 * 32;
+    user_data[list_word] = 32;
+    for mut gpu in gpus() {
+        let ran = lanes_ran_listed(
+            &mut gpu,
+            &output,
+            &user_data,
+            (&lanes, 2),
+            (&views, &[0, 40]),
+        );
+        for (got, &[index, _, _, _]) in ran.iter().zip(&lanes) {
+            let element = usize::try_from(index & 31).unwrap() * 4;
+            let mut wanted = at_40[element..element + 4].to_vec();
+            wanted.extend_from_slice(&at_11[element..element + 4]);
+            assert_eq!(got.as_slice(), wanted.as_slice());
         }
     }
 }

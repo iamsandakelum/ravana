@@ -84,6 +84,9 @@ pub struct Bound<'a> {
     pub heaps: [Option<BoundHeap>; 2],
     /// The tables made afresh for this draw: root slot and byte offset.
     pub fresh: &'a [(u32, u32)],
+    /// The tables read through lists for this draw: root slot and the place
+    /// of the table's list among the draw's, in steps of 32.
+    pub lists: &'a [(u32, u32)],
 }
 
 /// The low and high halves of `value`.
@@ -158,6 +161,11 @@ fn host_word(
         (HostWord::DispatchThreads, _) => host.dispatch_threads(),
         (HostWord::DispatchFold, _) => host.dispatch_fold(),
         (HostWord::QuadMask, _) => host.quad_mask(),
+        (HostWord::TableList, _) => bound
+            .lists
+            .iter()
+            .find(|&&(slot, _)| slot == word.slot)
+            .map_or(0, |&(_, place)| place),
         (HostWord::TableAddressLow | HostWord::TableAddressHigh, Root::Table(table)) => {
             let start = bound
                 .heaps
@@ -233,7 +241,8 @@ mod tests {
 
     /// Constants give their dword or 0 past the end; tables their offset
     /// in the heap holding them, a fresh table's own, 0 where no heap holds
-    /// them; host words as worked out; unset arguments and unread places 0.
+    /// them; a table's list word the place of its list; host words as worked
+    /// out; unset arguments and unread places 0.
     #[test]
     fn fills_user_data() {
         let roots = [
@@ -260,6 +269,7 @@ mod tests {
             roots: &roots,
             heaps,
             fresh: &[(4, 96)],
+            lists: &[(2, 64)],
         };
         let words = [
             word(0, 0, WordKind::Constants, 1),
@@ -276,6 +286,7 @@ mod tests {
             word(11, 1, WordKind::Host(HostWord::TableAddressLow), 0),
             word(12, 5, WordKind::Constants, 0),
             word(13, 0, WordKind::Host(HostWord::QuadMask), 0),
+            word(14, 2, WordKind::Host(HostWord::TableList), 0),
             word(40, 0, WordKind::Constants, 0),
         ];
         let data = user_data(&words, 16, &bound, &Known);
@@ -284,11 +295,12 @@ mod tests {
         assert_eq!(data[5..8], [0x2345_6789, 1, 9]);
         assert_eq!(data[8], 0x5000_0000 + 7 * 32 + 0x20_0000);
         assert_eq!(data[9..12], [0x0020_0000, 74, 0x5000_0000 + 7 * 32]);
-        assert_eq!(data[12..], [0, 0b1111, 0, 0]);
+        assert_eq!(data[12..], [0, 0b1111, 64, 0]);
         let unheld = Bound {
             roots: &[Root::Table(0x4000)],
             heaps: [None, None],
             fresh: &[],
+            lists: &[],
         };
         assert_eq!(
             user_data(&[word(0, 0, WordKind::Table, 0)], 4, &unheld, &Known),

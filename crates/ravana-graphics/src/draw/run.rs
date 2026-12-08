@@ -56,10 +56,11 @@ use super::trail::{self, Note, What};
 use super::words::{BoundHeap, HostWords};
 use crate::descriptor::heap::DescriptorHeap;
 use crate::descriptor::pc::{
-    PcHeap, constant_view, heaps_bound, make_slot_at, make_slot_kept, readable, rebuild_slot,
-    stride_word, view_address,
+    PcHeap, constant_view, heaps_bound, make_slot_at, make_slot_kept, make_slot_staged, readable,
+    rebuild_slot, stride_word, view_address,
 };
 use crate::descriptor::record::{self, VIEW_TAG};
+use crate::descriptor::staged;
 use crate::descriptor::view::TitleView;
 use crate::host::Host;
 use crate::list::host::{HostList, OneView};
@@ -451,6 +452,68 @@ impl CardHeaps<'_> {
         super::kept_tables::abandon(self.host, run);
     }
 
+    /// The words of the list of `table`, read through lists, from title slot
+    /// `first_title` of `heap`, `inside` of its descriptors lying in the
+    /// heap, each naming the slot of `pc` that shows the descriptor's view:
+    /// the null slot `null` past the heap and for a descriptor of no record;
+    /// a constant view made into a scratch slot of the list as a table made
+    /// afresh makes it; a title slot the PC heap mirrors, itself; any other
+    /// the staged view of its record, made the first time a list asks for
+    /// it, or into a scratch slot of the list where it cannot be staged. None
+    /// when no scratch slot can be had.
+    fn list_words(
+        &mut self,
+        (pc, heap): (&PcHeap, &DescriptorHeap),
+        table: &Fresh<'_>,
+        (first_title, inside): (u32, u32),
+        null: u32,
+    ) -> Option<Arc<[u32]>> {
+        let mirrored = pc.sizing().mirrored;
+        let region = pc.staged();
+        let answers = table::answers();
+        let frame = crate::queue::presents();
+        let host = self.host;
+        let mut words = Vec::with_capacity(usize::try_from(table.count).ok()?);
+        for number in 0..table.count {
+            let title_slot = first_title + number;
+            let Some(handle) = heap.handle(title_slot).filter(|_| number < inside) else {
+                words.push(null);
+                continue;
+            };
+            let key = unsafe { record::read(handle, VIEW_TAG) }
+                .map_or(0, |(i, g)| u64::from(g) << 32 | u64::from(i));
+            let constant = unsafe { constant_view(handle) }.is_some();
+            if !constant && title_slot < mirrored {
+                words.push(title_slot);
+                continue;
+            }
+            if key == 0 {
+                words.push(null);
+                continue;
+            }
+            let found = region.filter(|_| !constant).and_then(|region| {
+                region.take(
+                    key,
+                    (&mut self.list.live, frame, answers),
+                    |held, made_at| staged::stands(held, made_at, answers),
+                    |slot| {
+                        let (kept, shown) = make_slot_staged(host, pc, heap, (title_slot, slot));
+                        Some((shown, kept))
+                    },
+                )
+            });
+            let slot = if let Some(slot) = found {
+                slot
+            } else {
+                let slot = self.list.take_from(pc, 1, || heap.made_card_side())?;
+                self.make_fresh_slot(pc, heap, (title_slot, slot), None);
+                slot
+            };
+            words.push(slot);
+        }
+        Some(words.into())
+    }
+
     /// The shader buffer of the PC copy holding title `address` for a raw
     /// view, unordered where it `writes`, all of the copy from there asked
     /// to be brought up to date at submission: the address of the buffer's
@@ -704,6 +767,89 @@ impl Heaps for CardHeaps<'_> {
         first.checked_mul(DESCRIPTOR_BYTES)
     }
 
+    fn list(&mut self, table: &Fresh<'_>) -> Option<Arc<[u32]>> {
+        let mut laps = Laps::begin(&FRESH_SPENT, &FRESH_HELD);
+        let (heap, pc) = self.view_heap()?;
+        let null = self.host.views().null_slot();
+        let count = usize::try_from(table.count).ok()?;
+        let start = usize::try_from(table.handle).ok()?;
+        let Some(first_title) = heap.slot(start) else {
+            return Some(std::iter::repeat_n(null, count).collect());
+        };
+        let inside = table.count.min(heap.count() - first_title);
+        if heap.handle(first_title) != Some(start) {
+            let mirrored = pc.sizing().mirrored;
+            let in_place = |number: u32| {
+                let slot = first_title + number;
+                if number < inside && slot < mirrored {
+                    slot
+                } else {
+                    null
+                }
+            };
+            return Some((0..table.count).map(in_place).collect());
+        }
+        let key = FreshKey {
+            handle: table.handle,
+            count: table.count,
+            hash: unsafe { records_hash_at(start, inside) },
+            written: self.list.scratch.written(),
+        };
+        let (words, made, ready) = if let Some((words, ready)) = self.list.listed.get(&key) {
+            (words, false, ready)
+        } else {
+            let words = self.list_words((pc, heap), table, (first_title, inside), null)?;
+            self.list.listed.insert(key, Arc::clone(&words));
+            (words, true, None)
+        };
+        laps.lap(FreshPart::Found as usize);
+        if made {
+            for number in (0..inside).filter(|&number| !table.reads(number)) {
+                let batch = self.list.backlog_batch(heap);
+                table_slot(heap, first_title + number, false, batch);
+            }
+        }
+        let read = (0..inside).filter(|&number| table.reads(number));
+        for number in read.clone() {
+            let batch = self.list.backlog_batch(heap);
+            table_slot(heap, first_title + number, true, batch);
+        }
+        laps.lap(FreshPart::Noted as usize);
+        let stamp = self.list.ready_stamp();
+        let readied = stamp.is_some() && ready == stamp.map(|stamp| (stamp, table.stores));
+        for number in read {
+            let slot = first_title + number;
+            let Some(handle) = heap.handle(slot) else {
+                continue;
+            };
+            let place = usize::try_from(number).unwrap_or(usize::MAX);
+            if words.get(place) == Some(&slot) {
+                rebuild_slot(self.host, pc, heap, slot, true);
+            }
+            if !readied {
+                let record = unsafe { record::read(handle, VIEW_TAG) }
+                    .map_or(0, |(i, g)| u64::from(g) << 32 | u64::from(i));
+                if unsafe { constant_view(handle) }.is_none()
+                    && !self.list.readied(record, table.stores)
+                {
+                    readable(self.host, self.list, heap, slot, table.stores);
+                }
+            }
+            unsafe { views::slot(self.list.number(), handle) };
+        }
+        if !readied && let Some(stamp) = self.list.ready_stamp() {
+            self.list.listed.readied(&key, (stamp, table.stores));
+        }
+        self.list.listed.took(table.plan.slot, Arc::clone(&words));
+        laps.lap(FreshPart::Readied as usize);
+        Some(words)
+    }
+
+    fn place_lists(&mut self, words: &[u32]) -> Option<u64> {
+        let list = &mut *self.list;
+        list.listed.place(self.host, &mut list.scratch, words)
+    }
+
     fn strides(&mut self, sweep: bool) -> Option<u64> {
         let (heap, pc) = self.view_heap()?;
         if sweep {
@@ -853,6 +999,7 @@ pub(crate) fn bind_call(
     let compute = call == Call::Dispatch;
     let mut timing = Laps::begin(&BIND_SPENT, &BIND_HELD);
     pc.tables.begin_bind();
+    pc.listed.begin_bind();
     let inputs = Inputs {
         roots: if compute {
             &state.compute
