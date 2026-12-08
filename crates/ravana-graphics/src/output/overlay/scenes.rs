@@ -17,8 +17,8 @@ use super::screen::Screen;
 use super::sheets::Output;
 use super::status::{self, History, Sources};
 use super::told::{
-    Asked, Detail, Holds, KeptHeaps, Landings, Pacing, Passes, Queues, Rays, Relay, Scratch, Sends,
-    Staged, Standing, States, Sweep, Told, Watch,
+    Asked, Closes, Detail, Holds, KeptHeaps, Landings, Pacing, Passes, Queues, Rays, Relay,
+    Scratch, Sends, Staged, Standing, States, Sweep, Told, Watch,
 };
 use crate::output::costs::{PARTS, Part};
 use crate::output::shapes::{Plane, Shapes};
@@ -117,6 +117,12 @@ pub(super) const fn told() -> Told {
             ms: 31.5,
             slots: 45_757.0,
             everywhere: 0.4,
+        }),
+        closes: Some(Closes {
+            aside: 68.2,
+            helper_ms: 6.1,
+            game_ms: 0.4,
+            line_ms: 0.6,
         }),
         landings: Some(Landings {
             count: 20.4,

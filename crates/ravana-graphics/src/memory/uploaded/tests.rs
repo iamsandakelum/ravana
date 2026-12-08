@@ -1,17 +1,17 @@
 //! Buffer objects with reservations and memory of the tests' own, far from
 //! any other test's: the class decided as a buffer is made, its leaving,
 //! and its copy sent up whole at first use and at a close, or with the
-//! parts write locks reached alone.
+//! parts write locks reached alone, a close's upload handed to a helper.
 
 use std::sync::PoisonError;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::{
-    CHECK_TESTED, COUNTS, Counted, Creating, Heap, Leave, Out, PARTS_TESTED, TESTED,
-    WRITTEN_TESTED, buffer_released, copy_for, create_ended, created, creating, cut_read, decide,
-    destination, hear_borrowed_releases, holding, locked, mark_taken, meets_object, opened,
-    our_write, registering, released, send, submitting, sweep_from, take_bytes, take_left,
-    unlocking,
+    ASIDE_TESTED, CHECK_TESTED, COUNTS, Counted, Creating, Heap, Leave, Out, PARTS_TESTED, TESTED,
+    WRITTEN_TESTED, buffer_released, closes_ahead, copy_for, create_ended, created, creating,
+    cut_read, decide, destination, hear_borrowed_releases, holding, locked, mark_taken,
+    meets_object, opened, our_write, registering, released, send, submitting, sweep_from,
+    take_bytes, take_left, unlocking,
 };
 use crate::memory::finals::{Buffer, Lock};
 
@@ -720,4 +720,62 @@ fn sends_wait_for_bytes_still_being_taken() {
     );
     assert!(read == late, "the send did not wait for the late bytes");
     released(memory);
+}
+
+/// With closes handed aside, a write lock's close lists its object and a
+/// helper takes its upload: the closes ahead of a submission's sends take
+/// it where no helper has, so the send carries what was written under the
+/// lock; a lock on the object takes a close still waiting first, so what
+/// the game writes under the new lock reaches the copy only at that lock's
+/// own close; and the release of the object's memory leaves no close
+/// waiting.
+#[test]
+fn closes_aside_land_before_the_next_lock_and_the_sends() {
+    let _turn = crate::tests::host::CARD
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    ravana_sys::probe::install();
+    ravana_sys::safe::install();
+    TESTED.store(true, Ordering::Relaxed);
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let Some(memory) = combined_memory(0x1F_3000_0000, 64 << 10, 0x31) else {
+        return;
+    };
+    let made = buffer(memory, 0x2000);
+    assert!(make(asked(8, false, false), made, true));
+    let at = u64::try_from(memory).unwrap();
+    let copy = copy_for(host, at + 16, 64).unwrap();
+    send(host);
+    let object = copy.object().unwrap();
+    let aside = Raised::new(&ASIDE_TESTED);
+    let read = || read_back(host, &copy.shader_buffer().resource, 0x2000);
+    assert!(locked(&lock(made, 2)));
+    assert!(ravana_sys::safe::write(memory + 0x100, &[0x42; 0x100]));
+    assert!(unlocking(&lock(made, 2)));
+    closes_ahead();
+    assert!(!super::closing::waits(&object));
+    send(host);
+    let first = read();
+    assert!(first[..0x100].iter().all(|&byte| byte == 0x31));
+    assert!(first[0x100..0x200].iter().all(|&byte| byte == 0x42));
+    assert!(locked(&lock(made, 2)));
+    assert!(ravana_sys::safe::write(memory + 0x300, &[0x43; 0x100]));
+    assert!(unlocking(&lock(made, 2)));
+    assert!(locked(&lock(made, 2)));
+    assert!(!super::closing::waits(&object));
+    assert!(ravana_sys::safe::write(memory + 0x300, &[0x44; 0x100]));
+    send(host);
+    assert!(read()[0x300..0x400].iter().all(|&byte| byte == 0x43));
+    assert!(unlocking(&lock(made, 2)));
+    closes_ahead();
+    send(host);
+    assert!(read()[0x300..0x400].iter().all(|&byte| byte == 0x44));
+    assert!(locked(&lock(made, 2)));
+    assert!(unlocking(&lock(made, 2)));
+    released(memory);
+    assert!(!super::closing::waits(&object));
+    drop(aside);
+    let _ = unsafe { ravana_sys::vm::free(memory, 0, 0x8000) };
 }
