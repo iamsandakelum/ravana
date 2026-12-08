@@ -181,7 +181,7 @@ pub fn memory_told(figures: &[u64; MEMORY_FIGURES]) {
 /// takes no memory while the allocation is there; the private bytes as they
 /// are without the card's figures.
 pub(super) fn game_ram(ram: u64, video: Option<VideoMemory>) -> u64 {
-    video.map_or(ram, |video| ram.saturating_sub(video.used))
+    video.map_or(ram, |video| crate::video::pc_in_use(ram, video.used))
 }
 
 /// The list threads' last second; none before the first told while a

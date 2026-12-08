@@ -917,12 +917,15 @@ and the one thing to cut first in it, such as the submitting thread's longest
 part or the card's largest pool; the console and the game's build; the output,
 the upscaler, the resolution it draws at, frame generation and ray tracing;
 the milliseconds a frame the card's 3D engine works and its load, how long the
-game waits for the card, the second queue's runs a frame, the draws a frame and
-any dropped; the game's memory in the PC, without the card's memory Windows also counts in it,
-the card's memory against its budget and the shared GPU memory; the
-processors, the PC's free memory, the commit left, whether the pipelines are
-ready and how long draws waited for theirs; the PC itself in lines of its own; and history strips of the frame
-rate, the processors and both memories. At its foot, as at the foot of the
+game waits for the card, the draws a frame and any dropped; the game's memory
+in the PC, without the card's memory Windows also counts in it, the card's
+memory against its budget and the shared GPU memory; the processors, the PC's
+free memory, the commit left and whether the pipelines are ready; the PC itself
+in lines of its own; and history strips of the frame rate, the processors and
+both memories. Each figure has one home: while both panels show, the extended
+figures leave out every row the full panel shows, its frame time, the card's
+busy time, the waits for the card and the draws among them, and what its cut
+first names. At its foot, as at the foot of the
 extended figures and the menu, stand Ravana's name and version and, at the
 right where the line has room, MADE WITH ♥ IN SRI LANKA. Every line's text is
 as large as a row's, titles and names included, and the rows' text is as

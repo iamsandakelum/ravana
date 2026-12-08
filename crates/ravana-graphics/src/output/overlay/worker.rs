@@ -283,6 +283,7 @@ impl Worker {
                 memory: figures::memory(),
                 video: self.figures.0.video,
                 busy: self.figures.0.busy,
+                frame: None,
                 told: told::gather(),
             };
             self.extended = (gathered, Some(now));
@@ -327,7 +328,9 @@ impl Worker {
     }
 
     /// The panels of `showing` for `output` on `host`: the counter's line,
-    /// the full panel and the extended figures, any absent.
+    /// the full panel and the extended figures, any absent; the extended
+    /// figures leave out what the full panel shows beside them, and read the
+    /// frame time it reads.
     fn panels(
         &mut self,
         host: &Host,
@@ -351,10 +354,16 @@ impl Worker {
                 output: Some(output),
                 second: self.extended.0.second.as_ref(),
                 lists: self.extended.0.lists,
-                told: Some(&self.extended.0.told),
             })
         });
-        let more = (showing & EXTENDED != 0).then(|| extended::panel(&self.extended.0));
+        let more = (showing & EXTENDED != 0).then(|| {
+            let beside = full.as_ref().map_or_default(status::facts);
+            let figures = extended::Figures {
+                frame: summary.rate.map(|(_, mean)| mean),
+                ..self.extended.0
+            };
+            extended::panel(&figures, &beside)
+        });
         (counter, [full, more])
     }
 
@@ -713,12 +722,13 @@ mod tests {
     /// at a laptop's and at a desktop's: 2560 by 1600, 1920 by 1080, 1280
     /// by 800, 1280 by 720 and 960 by 540, each inside the output, none
     /// over another, nothing cut off, with every figure the panels show
-    /// filled in; on the largest at 168 dots per inch and the medium size
-    /// all fit with every line, unfolded.
+    /// filled in, the extended figures beside the full panel leaving out
+    /// what it shows; on the largest at 168 dots per inch and the medium
+    /// size all fit with every line, unfolded.
     #[test]
     fn fits_every_output() {
         let mut kept = Vec::new();
-        let more = scenes::more();
+        let alone = scenes::more();
         let outputs = [
             (2_560, 1_600),
             (1_920, 1_080),
@@ -733,6 +743,7 @@ mod tests {
                 format: 28,
             };
             let full = scenes::full(output);
+            let beside = scenes::more_beside(&crate::output::overlay::status::facts(&full));
             for (dpi, size) in [168, 144, 96]
                 .into_iter()
                 .flat_map(|dpi| PanelSize::ALL.map(|size| (dpi, size)))
@@ -741,9 +752,10 @@ mod tests {
                 let readable = least_height(dpi).min(start);
                 for set in 1_u8..16 {
                     let counter = (set & 1 != 0).then_some(((150, 40), 30));
+                    let more = if set & 2 == 0 { &alone } else { &beside };
                     let panels = (
                         (set & 2 != 0).then_some(&full),
-                        (set & 4 != 0).then_some(&more),
+                        (set & 4 != 0).then_some(more),
                     );
                     let menu = (set & 8 != 0).then_some(72);
                     let (letters, plan) =
@@ -772,7 +784,7 @@ mod tests {
                         }
                     }
                     if (width, dpi, size) == (2_560, 168, PanelSize::Medium) {
-                        for (panel, built) in [(&plan.full, &full), (&plan.more, &more)] {
+                        for (panel, built) in [(&plan.full, &full), (&plan.more, more)] {
                             if let Some(panel) = panel {
                                 assert_eq!(panel.lines.len(), built.lines.len(), "{case}");
                                 assert_eq!(panel.fold, 0, "{case}");

@@ -106,7 +106,7 @@ const fn pool_name(pool: Pool) -> &'static str {
     match pool {
         Pool::BlocksFree => "ROOM IN BLOCKS",
         Pool::Textures => "TEXTURES",
-        Pool::TitleCopies => "TITLE COPIES",
+        Pool::TitleCopies => "MEMORY COPIES",
         Pool::FedHeap => "FED HEAP",
         Pool::RayTracing => "RAY TRACING",
         Pool::FrameGeneration => "FRAME GENERATION",

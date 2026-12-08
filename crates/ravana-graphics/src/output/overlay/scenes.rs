@@ -16,7 +16,7 @@ use super::panel::Panel;
 use super::sheets::Output;
 use super::status::{self, History, Sources};
 use super::told::{Asked, Holds, Pacing, Queues, Rays, Scratch, Sends, Staged, Told};
-use crate::output::costs::PARTS;
+use crate::output::costs::{PARTS, Part};
 use crate::video::VideoMemory;
 
 /// Eighteen frames a second.
@@ -27,25 +27,39 @@ pub(super) fn summary() -> Summary {
     }
 }
 
-/// The meter's second: a frame of 55 ms, 44 of them preparing.
+/// The meter's second: a frame of 55 ms, 41 of them preparing, the sends
+/// set aside as by default, so the submitting thread sends next to nothing
+/// itself.
 pub(super) fn second() -> Second {
     let mut parts = [0.0; PART_NAMES.len()];
-    parts[6] = 14.2;
-    parts[1] = 9.0;
-    parts[11] = 6.5;
-    parts[2] = 4.1;
-    parts[9] = 3.3;
-    parts[14] = 2.0;
-    parts[PARTS] = 4.9;
+    for (part, ms) in [
+        (Part::Sweep, 0.4),
+        (Part::WatchAsk, 9.0),
+        (Part::Refresh, 4.1),
+        (Part::TitleCopies, 6.0),
+        (Part::Fills, 1.0),
+        (Part::RoundWait, 3.5),
+        (Part::Send, 0.1),
+        (Part::Rehash, 0.2),
+        (Part::LeadIns, 3.3),
+        (Part::FlightWaits, 6.5),
+        (Part::Clearing, 1.2),
+        (Part::Plans, 0.6),
+        (Part::Ahead, 0.4),
+        (Part::Queueing, 2.2),
+    ] {
+        parts[part as usize] = ms;
+    }
+    parts[PARTS] = 2.5;
     Second {
         frame: 55.0,
-        preparing: 44.0,
+        preparing: 41.0,
         parts,
         copies: (2.5, 1.2),
         textures: (0.8, 4.0),
         card: 18.0,
         back: (0.3, 0.1),
-        draws: (3_400.0, 12.0, 3.0, 40.0),
+        draws: (3_412.0, 12.0, 3.0, 40.0),
         held: (0.2, 2.0, 1.4),
     }
 }
@@ -119,9 +133,9 @@ pub(super) const fn video() -> VideoMemory {
 pub(super) fn figures() -> Figures {
     Figures {
         busy: Some(62.0),
-        draws: Some((3_412.0, 0.0)),
+        draws: Some((3_412.0, 12.0)),
         preparing: Some(Preparing {
-            all: 44.0,
+            all: 41.0,
             watch: 9.0,
             lead_ins: 3.3,
             flights: 6.5,
@@ -138,7 +152,7 @@ pub(super) fn figures() -> Figures {
         video: Some(video()),
         pools: vec![
             (Pool::BlocksFree, 400 << 20),
-            (Pool::Textures, 1_969 << 20),
+            (Pool::Textures, 2_089 << 20),
             (Pool::TitleCopies, 843 << 20),
             (Pool::FedHeap, 256 << 20),
             (Pool::RayTracing, 0),
@@ -172,7 +186,7 @@ pub(super) fn machine() -> Machine {
 
 /// The full panel for `output`, with a minute of history.
 pub(super) fn full(output: Output) -> Panel {
-    let (figures, machine, second, told) = (figures(), machine(), second(), told());
+    let (figures, machine, second) = (figures(), machine(), second());
     let mut history = History::default();
     for _ in 0..60 {
         history.add(&summary(), &figures);
@@ -185,13 +199,18 @@ pub(super) fn full(output: Output) -> Panel {
         output: Some(output),
         second: Some(&second),
         lists: Some(lists()),
-        told: Some(&told),
     })
 }
 
-/// The extended figures.
+/// The extended figures under the counter alone.
 pub(super) fn more() -> Panel {
-    extended::panel(&extended::Figures {
+    more_beside(&[])
+}
+
+/// The extended figures beside a full panel showing the rows labelled
+/// `beside`, reading the frame time it reads.
+pub(super) fn more_beside(beside: &[String]) -> Panel {
+    let figures = extended::Figures {
         second: Some(second()),
         line: Some(Line {
             depth: 1.4,
@@ -217,6 +236,8 @@ pub(super) fn more() -> Panel {
         }),
         video: Some(video()),
         busy: Some(62.0),
+        frame: summary().rate.map(|(_, mean)| mean),
         told: told(),
-    })
+    };
+    extended::panel(&figures, beside)
 }
