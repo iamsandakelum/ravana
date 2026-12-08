@@ -36,6 +36,15 @@ static GAME_SETTINGS: Text = Text::new("RAVANA_GAME_SETTINGS");
 /// `RAVANA_LIVE_SETTINGS`, on unless 0.
 static LIVE_SETTINGS: Flag = Flag::new("RAVANA_LIVE_SETTINGS", Rule::OnUnlessZero);
 
+/// Whether the game's own async compute is set off, unless
+/// `RAVANA_GAME_SETTINGS` names it, while Ravana's second queue is off:
+/// `RAVANA_GAME_ASYNC_OFF`, on unless 0.
+static GAME_ASYNC_OFF: Flag = Flag::new("RAVANA_GAME_ASYNC_OFF", Rule::OnUnlessZero);
+
+/// Ravana's second queue for the game's compute, as the graphics layer
+/// reads it: `RAVANA_ASYNC_COMPUTE`, off unless 1.
+static SECOND_QUEUE: Flag = Flag::new("RAVANA_ASYNC_COMPUTE", Rule::OnlyIfOne);
+
 /// Code that writes into a block the game is about to apply.
 pub(crate) type Writer = fn(&mut [u8]);
 
@@ -140,6 +149,23 @@ pub(crate) fn chosen(text: &str, offered: &[GameSetting]) -> (Picked, Vec<String
         }
     }
     (chosen, refused)
+}
+
+/// Adds the game's own async compute set off to `picked` when `wanted` and
+/// `picked` does not name it already: the game then records its compute
+/// beside its drawing instead of in lists of its own that wait on each
+/// other, which one host queue runs one after another anyway.
+pub(crate) fn with_async_off(picked: &mut Picked, offered: &[GameSetting], wanted: bool) {
+    if !wanted
+        || picked
+            .iter()
+            .any(|(setting, _)| setting.key == "async_compute")
+    {
+        return;
+    }
+    if let Ok(pair) = ravana_title::hooks::checked(offered, "async_compute", "off") {
+        picked.push(pair);
+    }
 }
 
 /// The bits `block` holds for `setting`; 0 where the block is too short.
@@ -439,7 +465,8 @@ pub(crate) fn install(base: usize, build: Option<&str>) {
     let asked = GAME_SETTINGS.get().filter(|text| !text.trim().is_empty());
     let writers = lock(&WRITERS).len();
     let changing = LIVE_SETTINGS.on();
-    if asked.is_none() && writers == 0 && !changing {
+    let async_off = GAME_ASYNC_OFF.on() && !SECOND_QUEUE.on();
+    if asked.is_none() && writers == 0 && !changing && !async_off {
         return;
     }
     let Some(settings) = build
@@ -449,8 +476,13 @@ pub(crate) fn install(base: usize, build: Option<&str>) {
         tracing::info!(target: "d3d12", "this build is unknown to Ravana; RAVANA_GAME_SETTINGS is not written");
         return;
     };
-    let (picked, refused) =
+    let (mut picked, refused) =
         asked.map_or_else(Default::default, |text| chosen(text, settings.offered));
+    let before = picked.len();
+    with_async_off(&mut picked, settings.offered, async_off);
+    if picked.len() > before {
+        tracing::info!(target: "d3d12", "the game's own async compute is set off: its compute goes in line with its drawing on the one host queue (RAVANA_GAME_ASYNC_OFF)");
+    }
     for why in &refused {
         tracing::warn!(target: "d3d12", why = %why, "RAVANA_GAME_SETTINGS names what the game's settings do not take; it is left out");
     }
