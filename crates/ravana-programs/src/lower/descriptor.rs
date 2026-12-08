@@ -11,7 +11,7 @@ use super::options::HostFacts;
 use super::reads::{self, IndexSource, PickedIndex, PickedRead, TableRead, ViewNeed};
 use crate::dxil::op::{Operation, properties};
 use crate::dxil::{self, Binary, Cast, Predicate};
-use crate::emit::binding::{HostWord, REPORT_BYTES, REPORTS, report_slot};
+use crate::emit::binding::{HostWord, LISTS_SLOT, REPORT_BYTES, REPORTS, report_slot};
 use crate::emit::program::HeapAccess;
 use crate::front::ir::{Def, Op, Site, Value};
 use crate::isa::effects::Register;
@@ -767,7 +767,9 @@ impl<'a> Attempt<'a> {
     /// from its dword `first`, in the current block: the byte its table
     /// starts at in the heap, 0 for a heap, with the load's address and
     /// the dwords before the descriptor, in console descriptors of 32
-    /// bytes a view and 16 a sampler, as `pick` says. A view index of a
+    /// bytes a view and 16 a sampler, as `pick` says; read through the
+    /// table's list where tables are read so ([`Attempt::listed_index`]).
+    /// A view index of a
     /// title slot past those the host shows, as [`Attempt::past_title`]
     /// finds, is the null slot's, and a view picked for its handle reports
     /// its reads there where the host takes reports.
@@ -799,6 +801,9 @@ impl<'a> Attempt<'a> {
         ) {
             return Err(OUTSIDE_HEAPS);
         }
+        if let Some(listed) = self.listed_index((kind, place), address, first, sampler) {
+            return Ok(listed);
+        }
         let start = match self.parameter_word(place, 0) {
             Some(Form::Number(start)) => start,
             Some(Form::Bit(bit)) => self.widen(bit),
@@ -829,6 +834,68 @@ impl<'a> Attempt<'a> {
         }
         let null = self.int(self.host.null_slot);
         Ok(self.select(past, null, index))
+    }
+
+    /// The heap index of the view a load at `address` reads from its dword
+    /// `first` of the table at `place` in the layout, a parameter of `kind`,
+    /// where tables are read through lists: for a view table read at a place
+    /// the program names outright, no further than the last descriptor its
+    /// bindings declare in the table, as the host's list of a table holds
+    /// those, the word the tables' lists give at the table's place, as its
+    /// [`HostWord::TableList`] word gives it in steps of 32, plus the
+    /// descriptor's; none for a sampler, a heap, a place the program
+    /// computes or one past the declared descriptors, or with lists off.
+    fn listed_index(
+        &mut self,
+        (kind, place): (RootKind, usize),
+        address: Address,
+        first: u32,
+        sampler: bool,
+    ) -> Option<dxil::Value> {
+        if !self.host.table_lists
+            || sampler
+            || kind != RootKind::Table
+            || address.computed.is_some()
+        {
+            return None;
+        }
+        let slot = self.native.layout.get(place)?.slot;
+        let byte = address.offset.wrapping_add(4 * first);
+        let declared = self
+            .native
+            .bindings
+            .iter()
+            .filter(|binding| binding.root == RootKind::Table && binding.slot == slot)
+            .map(|binding| binding.table_offset.saturating_mul(4) >> VIEW_SHIFT)
+            .max()?;
+        if byte >> VIEW_SHIFT > declared {
+            return None;
+        }
+        let start = self.host_word(HostWord::TableList, u32::from(slot), 0);
+        let skip = self.int(byte);
+        let byte = self.binary(Binary::Add, start, skip);
+        let shift = self.int(VIEW_SHIFT);
+        let index = self.binary(Binary::LShr, byte, shift);
+        Some(self.listed(index))
+    }
+
+    /// The heap slot the word at `place` of the tables' lists names, read
+    /// from the lists the host binds at root SRV [`LISTS_SLOT`]; a word at or
+    /// past the null slot is the null slot's, so no read reaches past the
+    /// host's heap. The host made every word, so no title slot is tested.
+    fn listed(&mut self, place: dxil::Value) -> dxil::Value {
+        let four = self.int(4);
+        let byte = self.binary(Binary::Mul, place, four);
+        let lists = self.out.root_srv(LISTS_SLOT);
+        let undefined = self.out.module.undef(self.out.types.int);
+        let word = self.load_raw(lists, [byte, undefined], 1)[0];
+        let null_slot = self.host.null_slot;
+        if null_slot == 0 {
+            return word;
+        }
+        let null = self.int(null_slot);
+        let inside = self.compare(Predicate::ULt, word, null);
+        self.select(inside, word, null)
     }
 
     /// Whether the view heap index `index`, of a parameter of `kind` whose

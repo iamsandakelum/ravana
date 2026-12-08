@@ -351,6 +351,21 @@ impl Program {
         !matches!(self.shape, Shape::Pixel { early_depth: false })
     }
 
+    /// The user words whose reads matter now, as the module's liveness
+    /// finds them before it is tidied: a word read only into values nothing
+    /// uses is left out.
+    pub fn live_user_words(&self) -> BTreeSet<u32> {
+        let live = self.module.live();
+        self.user_words
+            .iter()
+            .filter(|&(_, &value)| match value {
+                Value::Instruction(at) => live.get(at as usize).copied().unwrap_or(false),
+                _ => true,
+            })
+            .map(|(&index, _)| index)
+            .collect()
+    }
+
     /// User word `index`, read once, in the entry block.
     pub fn user_word(&mut self, index: u32) -> Value {
         if let Some(&word) = self.user_words.get(&index) {

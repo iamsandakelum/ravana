@@ -69,6 +69,15 @@ pub struct HostFacts {
     /// The most lanes the host's waves have, 0 where unknown: at 32 a
     /// console wave of 64 lanes runs as two host waves.
     pub widest_wave: u32,
+    /// Whether the host binds the descriptor tables' lists, at root SRV
+    /// [`crate::emit::binding::LISTS_SLOT`], with a host word
+    /// [`crate::emit::binding::HostWord::TableList`] giving each table's
+    /// place among them: a view a table holds, read at a place the program
+    /// names outright, is then the heap slot the word at the table's place
+    /// names, rather than the heap slot at the table's place in the heap. A
+    /// read at a place the program computes, sampler tables and views
+    /// picked from the heap itself are read as before.
+    pub table_lists: bool,
 }
 
 /// The switches a lowering reads.
