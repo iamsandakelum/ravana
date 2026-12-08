@@ -109,6 +109,7 @@ mod own_bits_tests;
 mod packed;
 #[cfg(test)]
 mod packed_tests;
+mod partial;
 mod pixel;
 #[cfg(test)]
 mod pixels;
