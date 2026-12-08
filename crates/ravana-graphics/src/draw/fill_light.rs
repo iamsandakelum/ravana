@@ -5,7 +5,9 @@
 //! the sky's light outdoors, black indoors wherever no lamp or sun reaches,
 //! and in blocks of tiles whatever the probes' memory held. Right after it
 //! the light is raised to an estimate taken from the frame, and what the
-//! program left is held under a few times that estimate.
+//! program left is held under a few times that estimate, though never
+//! below the share of the sky the place sees, so open ground keeps the
+//! game's own light under the sky however dark what is around it.
 //!
 //! The estimate begins from the light the visible surfaces send out, which
 //! the title keeps for its screen traces: the frame before is sampled in 64
@@ -17,13 +19,19 @@
 //! nothing, as rays leaving it would never reach them, and ground seen at a
 //! slant counts for all it covers; and each texel takes those of the
 //! grid's four points around it that show its own surface, along the
-//! normal the depth gives, shaded in creases. The sky, where nothing was
+//! normal the depth gives, shaded in creases; each texel's interleaved
+//! gradient noise turns the creases' ring and moves where the grid is read,
+//! so neither leaves one pattern fixed on the screen. The sky, where nothing was
 //! drawn, is never raised and lends no light to what stands before it: a
 //! thin part or a far rim no point of the grid shows keeps the game's own
 //! light, and a tile of the sky lights a surface no more than it lights the
 //! eye. Depth is read with the near plane and field of view the game's
 //! upscale dispatches name. What lies off screen is taken to send out what
-//! is on it, and nothing occludes but the creases.
+//! is on it, and nothing occludes but the creases. A way from a point
+//! reaches the sky where it leads away from the eye to where the picture
+//! shows the sky, or above its top where the top row does, passing behind no
+//! surface; each grid point keeps the share of eight ways over its surface
+//! that do, a way toward the eye taken as its like away from it over ground.
 //!
 //! It follows four programs of the title's, known by the length and FNV-1a
 //! 64 of names their containers hold: the diffuse resolve; the keeper of the
@@ -799,6 +807,9 @@ pub fn counted(counts: &[[u64; 2]; 4]) -> String {
         .collect::<Vec<_>>()
         .join("; ")
 }
+
+#[cfg(test)]
+mod scenes;
 
 #[cfg(test)]
 mod tests;
