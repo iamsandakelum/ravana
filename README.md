@@ -15,7 +15,7 @@ game's own code on your PC.
 <img alt="NVIDIA RTX 40 and 50 series" src="https://img.shields.io/badge/NVIDIA%20RTX-40%20%C2%B7%2050%20series-76B900?style=flat-square&logo=nvidia&logoColor=white">
 <img alt="Works offline" src="https://img.shields.io/badge/works-offline-2EA043?style=flat-square">
 <img alt="Licence GPL-3.0 or later" src="https://img.shields.io/badge/licence-GPL--3.0--or--later-A42E2B?style=flat-square">
-<a href="https://github.com/iamsandakelum/ravana/releases"><img alt="Latest release" src="https://img.shields.io/github/v/release/iamsandakelum/ravana?include_prereleases&style=flat-square&label=download&color=2EA043"></a>
+<a href="https://github.com/iamsandakelum/ravana/releases"><img alt="Download the latest release" src="https://img.shields.io/badge/download-latest%20release-2EA043?style=flat-square"></a>
 
 <sub><b>WORKS TODAY</b></sub><br>
 <img alt="DLSS 4.5 Super Resolution and DLAA" src="https://img.shields.io/badge/DLSS%204.5-Super%20Resolution%20%C2%B7%20DLAA-2EA043?style=flat-square&logo=nvidia&logoColor=white">
