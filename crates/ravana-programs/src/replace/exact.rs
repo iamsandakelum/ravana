@@ -15,10 +15,11 @@
 //! and where some leave before others, which the console writes as every
 //! other lane once EXEC comes back after the loop.
 
-use ravana_d3d::{BufferView, TexelFormat, TextureView};
+use ravana_d3d::{BufferView, RootView, TexelFormat, TextureView};
 
-use super::card::{Inputs, Rule, both_written, compare, exactly, raw};
-use super::{NULL_SLOT, TITLE_SLOTS};
+use super::NULL_SLOT;
+use super::card::{Inputs, RootBuffer, Rule, both_written, compare, exactly, raw};
+use crate::emit::binding::LISTS_SLOT;
 use crate::lower::card::{HeapView, Held};
 
 /// The byte offset in the view heap of the test's table 0, in the
@@ -32,6 +33,23 @@ const TABLE_1: u32 = 0x2_0000;
 const fn slot(table: u32, at: u32) -> u32 {
     (table + at) >> 5
 }
+
+/// The tables' lists the host binds at root SRV 247 for the tables at the
+/// byte offsets `tables`, `entries` descriptors each: a list a table, each
+/// word the heap slot of its table's descriptor; and each table's place
+/// among them in steps of 32, as its table-list user word gives it.
+fn lists(tables: &[u32], entries: u32) -> (Vec<u32>, Vec<u32>) {
+    let mut words = Vec::new();
+    let mut starts = Vec::new();
+    for &table in tables {
+        starts.push(u32::try_from(words.len()).unwrap() << 5);
+        words.extend((0..entries).map(|entry| slot(table, entry << 5)));
+    }
+    (words, starts)
+}
+
+/// The descriptors of each test table its list holds.
+const ENTRIES: u32 = 128;
 
 /// A typed view of four 32-bit floats an element over `dwords` at `slot`,
 /// read and written.
@@ -69,11 +87,12 @@ const TILE_WORDS: u32 = 90;
 
 /// Runs the radix sort of the scattering's ray tiles, a1bf269d5b19f025,
 /// and its translation over one list of [`tile_words`] in the views of
-/// table 1 at byte `table_1`, where `null` another list in its place and in
-/// the null slot's view, and holds them to one another exactly. The counts are
-/// read raw, the lists as typed views of four floats both written, and the
-/// stride from row 151 of a constant view in table 0.
-fn sorts_as_translated(table_1: u32, null: bool) {
+/// table 1, each table's views reached through its list, where `past` the
+/// unsorted list's word in table 1's list names a slot past the heap and
+/// the null slot's view holds another list, and holds them to one another
+/// exactly. The counts are read raw, the lists as typed views of four floats
+/// both written, and the stride from row 151 of a constant view in table 0.
+fn sorts_as_translated(past: bool) {
     let mut counts = vec![0_u32; 8];
     counts[0] = TILE_WORDS;
     let mut constants = vec![0_u32; 1024];
@@ -82,24 +101,31 @@ fn sorts_as_translated(table_1: u32, null: bool) {
     let unsorted = tile_words(0);
     let other = tile_words(41);
     let sorted_side = vec![0_u32; 4 * 256];
-    let listed = if null { &other } else { &unsorted };
     let mut views = vec![
-        raw(slot(table_1, 0), &counts, true),
-        typed(slot(table_1, 0x20), &sorted_side),
-        typed(slot(table_1, 0x40), listed),
+        raw(slot(TABLE_1, 0), &counts, true),
+        typed(slot(TABLE_1, 0x20), &sorted_side),
+        typed(slot(TABLE_1, 0x40), &unsorted),
         HeapView {
             slot: slot(TABLE_0, 0xCA0),
             writable: false,
             held: Held::Buffer(BufferView::Constant, &constants),
         },
     ];
-    if null {
+    let (mut words, starts) = lists(&[TABLE_0, TABLE_1], ENTRIES);
+    if past {
         views.push(typed(NULL_SLOT, &other));
+        words[usize::try_from(starts[1] >> 5).unwrap() + 2] = NULL_SLOT + 7;
     }
-    let user = [0, 0, 0, 0, TABLE_0, table_1, 0];
+    let user = [0, 0, 0, 0, 0, 0, 0, starts[1], starts[0]];
+    let roots = [RootBuffer {
+        kind: RootView::Srv,
+        register: LISTS_SLOT,
+        dwords: &words,
+    }];
     let inputs = Inputs {
         user: &user,
         views: &views,
+        roots: &roots,
         groups: [1, 1, 1],
         ..Inputs::default()
     };
@@ -110,17 +136,15 @@ fn sorts_as_translated(table_1: u32, null: bool) {
 /// one list as its translation does.
 #[test]
 fn ray_tiles_sort_as_translated() {
-    sorts_as_translated(TABLE_1, false);
+    sorts_as_translated(false);
 }
 
-/// The same with table 1 two slots below the title slots the card's heap
-/// keeps, so its unsorted list's view is the first past them, where the
-/// card keeps a view of nothing: the translation reads that slot, which
-/// holds another list here, as the null slot does, and the replacement
-/// reads it too.
+/// The same with the unsorted list's word in table 1's list past the
+/// heap: the translation reads the null slot's view there, which holds
+/// another list, and the replacement reads it too.
 #[test]
-fn ray_tiles_sort_past_the_title_slots_as_translated() {
-    sorts_as_translated((TITLE_SLOTS - 2) << 5, true);
+fn ray_tiles_sort_past_the_heap_as_translated() {
+    sorts_as_translated(true);
 }
 
 /// The view-heap slot of each bindless resource the decal scene's records name by word.
@@ -630,16 +654,24 @@ impl DecalScene {
     }
 }
 
-/// The user data of a decal scene: its tables at 4 and 5.
-const SCENE_USER: [u32; 9] = [0, 0, 0, 0, TABLE_0, TABLE_1, 0, 0, 0];
+/// The user data of a decal scene: the places of its tables 1 and 0 among
+/// the tables' lists at 9 and 10, as [`lists`] lays them out.
+const SCENE_USER: [u32; 11] = [0, 0, 0, 0, 0, 0, 0, 0, 0, ENTRIES << 5, 0];
 
 /// Runs the decal resolve `short` and its translation over `scene` and holds them to one another exactly.
 fn resolve(short: &str, scene: &DecalScene) {
     let views = scene.views();
     let [across, down] = scene.tiles;
+    let (words, _) = lists(&[TABLE_0, TABLE_1], ENTRIES);
+    let roots = [RootBuffer {
+        kind: RootView::Srv,
+        register: LISTS_SLOT,
+        dwords: &words,
+    }];
     let inputs = Inputs {
         user: &SCENE_USER,
         views: &views,
+        roots: &roots,
         groups: [across * down, 1, 1],
         ..Inputs::default()
     };
@@ -654,9 +686,16 @@ fn written(
 ) -> Option<(super::card::Written, super::card::Written)> {
     let views = scene.views();
     let [across, down] = scene.tiles;
+    let (words, _) = lists(&[TABLE_0, TABLE_1], ENTRIES);
+    let roots = [RootBuffer {
+        kind: RootView::Srv,
+        register: LISTS_SLOT,
+        dwords: &words,
+    }];
     let inputs = Inputs {
         user: &SCENE_USER,
         views: &views,
+        roots: &roots,
         groups: [across * down, 1, 1],
         ..Inputs::default()
     };

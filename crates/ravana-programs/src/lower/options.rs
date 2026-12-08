@@ -172,6 +172,9 @@ pub struct LowerSwitches {
     /// and for true and by or for false, so the guards of a region share
     /// the region's part.
     pub lane_split: bool,
+    /// Whether an LDS access whose place's making shows it inside the
+    /// title's LDS goes without the test of its place.
+    pub lds_inside: bool,
     /// A pixel program's quad-mask form, for the draws the console limits
     /// to some pixels of each 2 by 2 quad: the row of the position the
     /// stage before writes, which the program takes its own in where its
@@ -218,6 +221,7 @@ impl Default for LowerSwitches {
             handles_once: true,
             counted_loops: true,
             lane_split: true,
+            lds_inside: true,
             quad_mask: None,
             colour_exports: ColourExports::default(),
             node_tests: NodeTests::Missed,

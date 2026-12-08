@@ -20,16 +20,16 @@ const RDNA_FLOAT: u32 = 15;
 
 /// What the emitter does beyond the plain translation: the clean-up passes
 /// in the low five bits, then the lowering's first-lane shortcut, wide
-/// loads and constant rows.
+/// loads and constant rows, then the clean-up pass of fixed reads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Optimisation(u32);
 
 impl Optimisation {
     /// Every pass, the first-lane shortcut, wide loads and constant rows.
-    pub const DEFAULT: Self = Self(255);
+    pub const DEFAULT: Self = Self(511);
 
     /// The bits that mean something.
-    const BITS: u32 = 255;
+    const BITS: u32 = 511;
 
     /// The first-lane shortcut's bit.
     const FIRST_LANE: u32 = 32;
@@ -85,6 +85,12 @@ impl Optimisation {
     #[must_use]
     pub const fn without_constant_rows(self) -> Self {
         Self(self.0 & !Self::CONSTANT_ROWS)
+    }
+
+    /// The same without the clean-up pass of fixed reads.
+    #[must_use]
+    pub const fn without_fixed_reads(self) -> Self {
+        Self(self.0 & !Passes::FIXED.bits())
     }
 }
 
@@ -159,6 +165,9 @@ pub fn lower_switches(read: impl Fn(&str) -> Option<String>) -> LowerSwitches {
     if read("RAVANA_CONSTANT_ROWS").as_deref() == Some("0") {
         optimisation = optimisation.without_constant_rows();
     }
+    if read("RAVANA_FIXED_READS").as_deref() == Some("0") {
+        optimisation = optimisation.without_fixed_reads();
+    }
     LowerSwitches {
         optimisation,
         strict_joins: read("RAVANA_STRICT_JOINS").is_some(),
@@ -181,6 +190,7 @@ pub fn lower_switches(read: impl Fn(&str) -> Option<String>) -> LowerSwitches {
         handles_once: read("RAVANA_HANDLES_ONCE").as_deref() != Some("0"),
         counted_loops: read("RAVANA_COUNTED_LOOPS").as_deref() != Some("0"),
         lane_split: read("RAVANA_LANE_SPLIT").as_deref() != Some("0"),
+        lds_inside: read("RAVANA_LDS_INSIDE").as_deref() != Some("0"),
         node_tests: if one("RAVANA_BVH_BUILDER")
             || read("RAVANA_NODES_MISS").as_deref() == Some("0")
         {
@@ -451,26 +461,26 @@ mod tests {
     use crate::dxil::container::Kind;
 
     /// The optimisation setting is trimmed, decimal or `0x` hexadecimal
-    /// and masked to 255; unset or unreadable, it is 255.
+    /// and masked to 511; unset or unreadable, it is 511.
     #[test]
     fn reads_the_optimisation() {
         let cases = [
-            (None, 255),
+            (None, 511),
             (Some("0"), 0),
             (Some(" 1 "), 1),
             (Some("0x1"), 1),
             (Some("127"), 127),
-            (Some("0xffffffff"), 255),
-            (Some("on"), 255),
+            (Some("0xffffffff"), 511),
+            (Some("on"), 511),
         ];
         for (text, bits) in cases {
             assert_eq!(Optimisation::parse(text).bits(), bits, "{text:?}");
         }
     }
 
-    /// The low five bits are the passes; 32 is the first-lane shortcut, 64
-    /// wide loads and 128 constant rows, all on by default, the last two
-    /// each taken out alone.
+    /// The low five bits and 256 are the passes; 32 is the first-lane
+    /// shortcut, 64 wide loads and 128 constant rows, all on by default,
+    /// wide loads, constant rows and fixed reads each taken out alone.
     #[test]
     fn names_what_the_bits_turn_on() {
         let default = Optimisation::DEFAULT;
@@ -479,8 +489,11 @@ mod tests {
         assert!(Optimisation::parse(Some("127")).wide_loads());
         assert!(!Optimisation::parse(Some("127")).constant_rows());
         assert!(!Optimisation::parse(Some("63")).wide_loads());
-        assert_eq!(default.without_wide_loads().bits(), 191);
-        assert_eq!(default.without_constant_rows().bits(), 127);
+        assert_eq!(default.without_wide_loads().bits(), 447);
+        assert_eq!(default.without_constant_rows().bits(), 383);
+        assert_eq!(default.without_fixed_reads().bits(), 255);
+        let unfixed = default.without_fixed_reads().passes();
+        assert!(!unfixed.contains(Passes::FIXED));
         let some = Optimisation::parse(Some("0x12"));
         assert_eq!(some.passes(), Passes::LOADS | Passes::FOLD);
         assert!(!some.first_lane_shortcut());
@@ -556,7 +569,11 @@ mod tests {
             }))
         });
         assert_eq!(set.optimisation.bits(), 3);
-        for (name, bits) in [("RAVANA_WIDE_LOADS", 191), ("RAVANA_CONSTANT_ROWS", 127)] {
+        for (name, bits) in [
+            ("RAVANA_WIDE_LOADS", 447),
+            ("RAVANA_CONSTANT_ROWS", 383),
+            ("RAVANA_FIXED_READS", 255),
+        ] {
             let alone = lower_switches(|asked| (asked == name).then(|| String::from("0")));
             assert_eq!(alone.optimisation.bits(), bits, "{name}");
         }
