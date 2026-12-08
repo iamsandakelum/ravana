@@ -1,6 +1,6 @@
 //! Why instances name no host structure: the bottom-level addresses the
-//! card's tally sampled of such instances, one of each group of the
-//! instance pass that had one, sorted when the structures' report speaks
+//! card's tally sampled of such instances, each one's in turn over the
+//! sample's places, sorted when the structures' report speaks
 //! by what the book of host structures, the title's blocks of structure
 //! memory and the structures ended lately say of each, counted since the
 //! start with the last address of each reason, for a line of the report.
@@ -49,7 +49,7 @@ static COUNTS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 /// The last address counted for each reason.
 static LAST: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 
-/// The groups of the card's tally whose sampled addresses were sorted.
+/// The places of the card's tally whose sampled addresses were sorted.
 static SEEN: AtomicU32 = AtomicU32::new(0);
 
 /// The addresses of structures ended as the title gave their memory back,

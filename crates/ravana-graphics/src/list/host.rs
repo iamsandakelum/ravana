@@ -115,6 +115,12 @@ static LISTS_MADE: AtomicU64 = AtomicU64::new(0);
 /// recently used last.
 static IDLE: Mutex<Vec<HostList>> = Mutex::new(Vec::new());
 
+/// Lists reset while their submission waited to be sent, each set aside
+/// whole with the value of the submit fence it was sent under: its
+/// recording, its allocator and everything it holds for the card kept
+/// untouched until the card has run that value, then recycled.
+static ASIDE: Mutex<Vec<(u64, HostList)>> = Mutex::new(Vec::new());
+
 /// The fewest lists the pool held since the window of its trim began: as
 /// many as no list was taken from the whole window.
 static IDLE_LOW: AtomicU64 = AtomicU64::new(u64::MAX);
@@ -133,6 +139,11 @@ const TRIM_FLOOR: usize = 32;
 /// Lists let go by the pool's trim since the start.
 static TRIMMED: AtomicU64 = AtomicU64::new(0);
 
+/// Whether the pool's trim lets go of the lists no submission took in its
+/// window whether or not the PC is short of memory: `RAVANA_LIST_TRIM`, on
+/// unless 0.
+static LIST_TRIM: Flag = Flag::new("RAVANA_LIST_TRIM", Rule::OnUnlessZero);
+
 /// The lists the pool holds now, and those its trim let go since the
 /// start.
 pub fn pooled() -> (usize, u64) {
@@ -140,6 +151,11 @@ pub fn pooled() -> (usize, u64) {
         IDLE.lock().unwrap_or_else(PoisonError::into_inner).len(),
         TRIMMED.load(Ordering::Relaxed),
     )
+}
+
+/// The lists made since the start, those the pool kept among them.
+pub fn lists_made() -> u64 {
+    LISTS_MADE.load(Ordering::Relaxed)
 }
 
 /// The lists of the pool to let go at the end of a window in which it held
@@ -151,11 +167,20 @@ pub const fn surplus(low: usize, now: usize) -> usize {
     spare.saturating_sub(TRIM_FLOOR)
 }
 
-/// While the PC is `short` of memory, once every ten seconds at `now`:
-/// lets go of the pool's lists no submission took in that time, the least
-/// recently used, keeping 32, as each list's allocator keeps the memory of
-/// the largest list it ever recorded until it goes; dropped on the
-/// releasing thread. The lists let go.
+/// Whether the pool's trim lets lists go: while the PC is `short` of
+/// memory, or `always`, as `RAVANA_LIST_TRIM` says.
+pub const fn trims(short: bool, always: bool) -> bool {
+    short || always
+}
+
+/// Once every ten seconds at `now`, whether or not the PC is `short` of
+/// memory, or with `RAVANA_LIST_TRIM=0` only while it is: lets go of the
+/// pool's lists no submission took in that time, the least recently used,
+/// keeping 32, as each list's allocator keeps the memory of the largest
+/// list it ever recorded until it goes, and the pool held 176 to 333 lists
+/// through a city drive with none let go; dropped on the releasing thread.
+/// The lists in the pool have run and were reset, so nothing the card runs
+/// names them. The lists let go.
 pub fn trim_pool(short: bool, now: u64) -> usize {
     let began = TRIM_BEGAN.load(Ordering::Relaxed);
     if began == 0 {
@@ -171,7 +196,7 @@ pub fn trim_pool(short: bool, now: u64) -> usize {
     let held = idle.len();
     let low = usize::try_from(low).unwrap_or(usize::MAX).min(held);
     IDLE_LOW.store(u64::try_from(held).unwrap_or(u64::MAX), Ordering::Relaxed);
-    if !short {
+    if !trims(short, LIST_TRIM.on()) {
         return 0;
     }
     let gone: Vec<HostList> = idle.drain(..surplus(low, held)).collect();
@@ -827,6 +852,7 @@ impl HostList {
     ///
     /// As [`HostList::make`].
     pub fn fresh(host: &Host) -> Result<Self, GraphicsError> {
+        recycle_set_aside(host);
         let kept = {
             let mut idle = IDLE.lock().unwrap_or_else(PoisonError::into_inner);
             let kept = idle.pop();
@@ -1698,6 +1724,40 @@ impl HostList {
             || crate::host::made().is_some_and(|host| host.finished() >= self.sent_under)
     }
 
+    /// When its last submission's value is published to be sent and not on
+    /// the queue yet, so the card has not run it and its reset could wait
+    /// for nothing: swaps a fresh list in for it, open as a reset leaves a
+    /// list, and sets this one aside whole, its recording, its allocator
+    /// and everything it holds for the card untouched, until the card has
+    /// run that value, when a later fresh list's making recycles it; the
+    /// reset counted and told, the first sixteen times and then at powers
+    /// of two, naming `caller`. Whether it was set aside: not when no fresh
+    /// list can be had, the reset then going on as before.
+    fn set_aside(&mut self, caller: &std::panic::Location<'static>) -> bool {
+        let value = self.sent_under;
+        let Some(host) = crate::host::made().filter(|_| value != 0) else {
+            return false;
+        };
+        let finished = host.finished();
+        let signalled = crate::host::signalled();
+        if finished >= value || value <= signalled {
+            return false;
+        }
+        let Ok(fresh) = Self::fresh(host) else {
+            return false;
+        };
+        let count = early_reset(UNSENT);
+        if told(count) {
+            tracing::warn!(target: "d3d12", count, list = self.number, value, signalled, finished, %caller, "a list is reset while its submission waits to be sent: its recording and all it holds for the card are set aside until the card has run it, and the list goes on in a fresh one");
+        }
+        let aside = std::mem::replace(self, fresh);
+        ASIDE
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push((value, aside));
+        true
+    }
+
     /// Before its allocator is reset: when its last submission's value is
     /// on the queue and the card has not reached it, waits until it has,
     /// counted and warned of the first time; when that value is published
@@ -2210,7 +2270,9 @@ impl HostList {
         check("Close", unsafe { self.list.Close() })
     }
 
-    /// Resets the list once its last submission has finished: nothing is
+    /// Resets the list once its last submission has finished, or, while
+    /// that submission waits to be sent, sets it aside whole and goes on in
+    /// a fresh one, as `set_aside` says: nothing is
     /// done in the driver when it was left open and nothing was recorded
     /// since, no buffer held among it, its stamps of the card's clock kept,
     /// as the start recorded at its last reset names their query heap and
@@ -2226,7 +2288,11 @@ impl HostList {
     /// [`GraphicsError::Call`] when the driver refuses.
     #[track_caller]
     pub fn reset(&mut self) -> Result<(), GraphicsError> {
-        self.wait_for_card(std::panic::Location::caller());
+        let caller = std::panic::Location::caller();
+        if self.set_aside(caller) {
+            return Ok(());
+        }
+        self.wait_for_card(caller);
         if self.ran_on_card() {
             self.indirect.give_back();
         }
@@ -2482,6 +2548,32 @@ impl HostList {
             idle.push(self);
         }
     }
+}
+
+/// Recycles, on `host`, the lists set aside whose submission the card has
+/// run, each reset then as any list that has run is.
+fn recycle_set_aside(host: &Host) {
+    let ready: Vec<HostList> = {
+        let mut aside = ASIDE.lock().unwrap_or_else(PoisonError::into_inner);
+        if aside.is_empty() {
+            return;
+        }
+        let finished = host.finished();
+        let (ready, waiting): (Vec<_>, Vec<_>) = std::mem::take(&mut *aside)
+            .into_iter()
+            .partition(|&(value, _)| value <= finished);
+        *aside = waiting;
+        ready.into_iter().map(|(_, list)| list).collect()
+    };
+    for list in ready {
+        list.recycle();
+    }
+}
+
+/// The lists set aside whose submission the card has not run yet.
+#[cfg(test)]
+pub(crate) fn set_aside_count() -> usize {
+    ASIDE.lock().unwrap_or_else(PoisonError::into_inner).len()
 }
 
 /// The textures a copy between the sides of the depth copy `depth` reads

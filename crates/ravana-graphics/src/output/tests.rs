@@ -97,9 +97,13 @@ fn meters_a_second_of_presents() {
 /// What the test's caption setter was given.
 static SET: Mutex<Vec<(usize, String)>> = Mutex::new(Vec::new());
 
-/// Records a caption as set.
+/// Woken as the test's caption setter is given a caption.
+static SET_MOVED: std::sync::Condvar = std::sync::Condvar::new();
+
+/// Records a caption as set, waking a test waiting for one.
 fn record(window: usize, text: &str) -> bool {
     SET.lock().unwrap().push((window, text.to_owned()));
+    SET_MOVED.notify_all();
     true
 }
 
@@ -107,9 +111,12 @@ fn record(window: usize, text: &str) -> bool {
 /// name and Ravana's, then the frame rate without decimals, the
 /// milliseconds a frame with one and the draws a frame, 0 while nothing
 /// gives them; parked captions are set by the caption thread, the newest
-/// replacing one not yet set. Only the test's own window is looked at, as
-/// another test's meter may park a caption of its own window meanwhile,
-/// which then replaces the test's: parked again until one is set.
+/// replacing one not yet set: the two captions are parked while the
+/// caption thread is held from setting any, so only the newer is set
+/// however the threads are scheduled. Only the test's own window is
+/// looked at, as another test's meter may park a caption of its own window
+/// meanwhile, which then replaces the test's: parked again, at each half
+/// second with none of the test's set, until one is.
 #[test]
 fn sets_the_caption_from_its_thread() {
     assert_eq!(
@@ -125,28 +132,39 @@ fn sets_the_caption_from_its_thread() {
         "Americas | Ravana (30 fps, 33.3 ms/frame 0 draws/frame)"
     );
     let window = 0x5A0;
-    let ours = || -> Vec<String> {
-        SET.lock()
-            .unwrap()
-            .iter()
+    let ours = |set: &[(usize, String)]| -> Vec<String> {
+        set.iter()
             .filter(|(at, _)| *at == window)
             .map(|(_, text)| text.clone())
             .collect()
     };
     caption::set_setter(record);
+    let parking = caption::PARKING
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     caption::park(window, 12.0, 83.3, 10.0);
     caption::park(window, 25.0, 40.0, 20.0);
+    drop(parking);
     let waited = Instant::now();
-    let mut parked = Instant::now();
-    while ours().is_empty() && waited.elapsed() < Duration::from_secs(5) {
-        std::thread::sleep(Duration::from_millis(20));
-        if parked.elapsed() > Duration::from_millis(500) {
+    let mut held = SET
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    while ours(&held).is_empty() && waited.elapsed() < Duration::from_secs(5) {
+        let (back, timeout) = SET_MOVED
+            .wait_timeout(held, Duration::from_millis(500))
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        held = back;
+        if timeout.timed_out() && ours(&held).is_empty() {
+            drop(held);
             caption::park(window, 25.0, 40.0, 20.0);
-            parked = Instant::now();
+            held = SET
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
         }
     }
+    let set = ours(&held);
+    drop(held);
     let newest = "Americas | Ravana (25 fps, 40.0 ms/frame 20 draws/frame)";
-    let set = ours();
     assert_eq!(set.last().map(String::as_str), Some(newest));
     assert!(set.iter().all(|text| text == newest));
 }

@@ -563,8 +563,14 @@ pub fn joins(copies: &[Shape]) -> Vec<(usize, u64)> {
 /// anything or was promised a pass: sends, copies, kibibytes, calls, the
 /// waits of the host's queue behind them, the copies joined to the one
 /// before them, the values promised to passes, and the passes that
-/// signalled a promised value with nothing to send.
-fn speak(_frames: u64, _long: bool) {
+/// signalled a promised value with nothing to send; the passes promised a
+/// frame of the second's `frames` handed to Ravana's panels while one
+/// shows.
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "a second's passes are far below 2^52"
+)]
+fn speak(frames: u64, _long: bool) {
     let [
         sends,
         copies,
@@ -577,6 +583,7 @@ fn speak(_frames: u64, _long: bool) {
     ] = COUNTS
         .each_ref()
         .map(|count| count.swap(0, Ordering::Relaxed));
+    crate::output::overlay::promised_second(promised as f64 / frames.max(1) as f64);
     if sends == 0 && promised == 0 {
         return;
     }

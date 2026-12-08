@@ -342,13 +342,16 @@ fn timed_ahead<T>(piece: Ahead, work: impl FnOnce() -> T) -> T {
 /// with the parts of the objects' and the fed heap's sends spent waiting
 /// for bytes other threads were still taking, the uses under open locks
 /// that repeated an object another list of the same preparation used, and
-/// the sender's passes that sent anything in the second.
+/// the sender's passes that sent anything in the second; the objects' and
+/// the fed heap's handed to Ravana's panels too while one shows.
 #[expect(
     clippy::cast_precision_loss,
     reason = "a second's microseconds are far below 2^52"
 )]
 fn speak_ahead(frames: u64, _long: bool) {
     let spent: [u64; AHEADS] = std::array::from_fn(|at| AHEAD[at].swap(0, Ordering::Relaxed));
+    let millis = |piece: Ahead| spent[piece as usize] as f64 / frames.max(1) as f64 / 1000.0;
+    crate::output::overlay::sends_second(millis(Ahead::Objects), millis(Ahead::Feed));
     if spent.iter().all(|&micros| micros == 0) {
         return;
     }
@@ -434,6 +437,31 @@ static JOIN_LEAD_INS: ravana_core::switches::Flag = ravana_core::switches::Flag:
     ravana_core::switches::Rule::OnUnlessZero,
 );
 
+/// Whether the lead-ins joined go into one list in front of the whole
+/// submission, all its parts' together, rather than one in front of each
+/// part: `RAVANA_LEAD_INS_WHOLE`, on unless 0.
+static LEAD_INS_WHOLE: ravana_core::switches::Flag = ravana_core::switches::Flag::new(
+    "RAVANA_LEAD_INS_WHOLE",
+    ravana_core::switches::Rule::OnUnlessZero,
+);
+
+#[cfg(test)]
+thread_local! {
+    /// A test's word on joining lead-ins across a submission's parts, for
+    /// its own thread alone; none as the switch says.
+    pub(crate) static WHOLE_TESTED: Cell<Option<bool>> = const { Cell::new(None) };
+}
+
+/// Whether the lead-ins joined go into one list in front of the whole
+/// submission, `RAVANA_LEAD_INS_WHOLE`, a test's word first.
+fn lead_ins_whole() -> bool {
+    #[cfg(test)]
+    if let Some(whole) = WHOLE_TESTED.with(Cell::get) {
+        return whole;
+    }
+    LEAD_INS_WHOLE.on()
+}
+
 /// Whether a list that recorded nothing but state stays out of its
 /// submission's queue call, as it does nothing on the card:
 /// `RAVANA_STATE_LISTS_OUT`, on unless 0.
@@ -465,6 +493,18 @@ impl Run {
     /// Whether nothing is to run.
     pub fn is_empty(&self) -> bool {
         self.order.is_empty()
+    }
+
+    /// Hands the uploads its lists ask, each copy once, to be read ahead
+    /// of its lead-ins where their copies hold a picture, as
+    /// `crate::resource::ahead::read_asked` says.
+    pub fn read_uploads_ahead(&self) {
+        let mut seen = HashSet::new();
+        for upload in self.sides.iter().flat_map(|side| side.host.uploads()) {
+            if seen.insert(upload.copy.serial()) {
+                crate::resource::ahead::read_asked(upload);
+            }
+        }
     }
 
     /// The card's nanoseconds its lists' ray-tracing structure work is
@@ -718,7 +758,9 @@ impl Run {
         let (plan, spans) =
             costs::timed_outer(Part::Plans, || self.plans(host, steps.as_mut(), handed));
         let (registry, drained) = costs::timed_outer(Part::Ahead, || self.ahead(host));
-        let ahead_on_main = super::beside::routing().1 == HostQueue::Second && host.has_second();
+        let ahead_on_main = super::beside::routing().1 == HostQueue::Second
+            && host.has_second()
+            && self.structure_work().0 == 0;
         let LeadIns {
             mut leads,
             mut lists,
@@ -945,9 +987,13 @@ impl Run {
     /// of submissions prepared together beginning at each place of `order`
     /// in `parts`. With `RAVANA_JOIN_LEAD_INS` a part's lead-ins go into
     /// one list in front of its first list where the order lets them,
-    /// [`Shared`]; any other stays in front of its own list. The lead-ins
-    /// are noted as sent on its lists' queue. A list that recorded nothing
-    /// but state is left out, its lead-in kept, unless
+    /// [`Shared`], and with `RAVANA_LEAD_INS_WHOLE` too those of every
+    /// part into one list in front of the whole submission, as no list
+    /// before one that joins names what it uploads, brings up or moves,
+    /// whatever part it is in, each part still beginning a queue call of
+    /// its own behind it; any other stays in front of its own list. The
+    /// lead-ins are noted as sent on its lists' queue. A list that
+    /// recorded nothing but state is left out, its lead-in kept, unless
     /// `RAVANA_STATE_LISTS_OUT=0`.
     fn lead_ins(&self, host: &Host, parts: &[usize]) -> LeadIns {
         let mut made = LeadIns::default();
@@ -962,14 +1008,17 @@ impl Run {
         let staged = stage_once(host, copies::carried(), &running);
         let recording = Instant::now();
         let joining = joins_lead_ins();
+        let whole = joining && lead_ins_whole();
         let leaving = STATE_LISTS_OUT.on();
         let mut shared = Shared::at(0);
         let (mut leads, mut joined, mut state_only) = (0, 0, 0);
         for (&(position, side), staged) in placed.iter().zip(staged) {
             if parts.contains(&position) {
-                let ended = std::mem::replace(&mut shared, Shared::at(0));
-                leads += ended.finish(&mut made);
-                shared.at = made.lists.len();
+                if !whole {
+                    let ended = std::mem::replace(&mut shared, Shared::at(0));
+                    leads += ended.finish(&mut made);
+                    shared.at = made.lists.len();
+                }
                 made.cuts.push(made.lists.len());
             }
             let needs = Needs::of(side, staged);
@@ -999,7 +1048,13 @@ impl Run {
             made.lists.push(side.command_list());
         }
         state_only_left_out(state_only);
-        leads += shared.finish(&mut made);
+        let last = shared.finish(&mut made);
+        if whole && last > 0 {
+            for cut in &mut made.cuts {
+                *cut += last;
+            }
+        }
+        leads += last;
         lead_ins_spent(
             (recording - staging, recording.elapsed()),
             (leads, placed.len(), joined),
@@ -1487,13 +1542,11 @@ fn send_on_main(
 /// signal a second-queue run goes behind, so it comes after everything the
 /// main queue was given; behind what [`super::beside::behind`] says,
 /// counted, what it reaches looked at only where the host has a second
-/// queue. Its drain went on the main queue already where `drained`.
+/// queue; the main queue for a run holding ray-tracing structure work, as
+/// [`super::beside::placed`] says. Its drain went on the main queue already
+/// where `drained`.
 fn place_run(host: &Host, drained: bool, landing: &Landing) -> Place {
     let (title, routed) = super::beside::routing();
-    let mut queue = routed;
-    if queue == HostQueue::Second && host.signal_next_on(HostQueue::Main).is_err() {
-        queue = HostQueue::Main;
-    }
     let reach = if host.has_second() {
         Reach::of(
             landing.sides.iter().map(|side| &side.host),
@@ -1502,6 +1555,10 @@ fn place_run(host: &Host, drained: bool, landing: &Landing) -> Place {
     } else {
         Reach::default()
     };
+    let mut queue = super::beside::placed(routed, &reach);
+    if queue == HostQueue::Second && host.signal_next_on(HostQueue::Main).is_err() {
+        queue = HostQueue::Main;
+    }
     let (after, why) = super::beside::behind(host, queue, title, &reach);
     if let Some(why) = why {
         super::beside::waited(why);

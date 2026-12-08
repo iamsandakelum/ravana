@@ -208,7 +208,8 @@ pub fn counts() -> [u64; 4] {
 
 /// Says for the second just measured the buffers lists' clamps took from
 /// here and made for want of one, those given back and kept and let go,
-/// and the bytes kept; nothing in a second with none.
+/// and the bytes kept, handed to Ravana's panels too while one shows;
+/// nothing in a second with none.
 fn speak(_frames: u64, _long: bool) {
     static TOLD: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
     let now = counts();
@@ -217,7 +218,9 @@ fn speak(_frames: u64, _long: bool) {
     if taken + made + kept + let_go == 0 {
         return;
     }
-    tracing::info!(target: "d3d12", taken, made, kept, let_go, kept_mib = kept_bytes() >> 20, "clamps' buffers taken from those lists gave back, made, and given back, in the last second");
+    let bytes = kept_bytes();
+    crate::output::overlay::clamps_kept(bytes);
+    tracing::info!(target: "d3d12", taken, made, kept, let_go, kept_mib = bytes >> 20, "clamps' buffers taken from those lists gave back, made, and given back, in the last second");
 }
 
 #[cfg(test)]

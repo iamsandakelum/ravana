@@ -345,18 +345,28 @@ pub fn set_by_switch() {
 /// What [`HOLD_COUNTS`] held when the line last told them.
 static HOLDS_TOLD: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
+/// The slots held when the line last counted them, which no second without
+/// a hold begun or ended changes.
+static HELD_TOLD: AtomicU64 = AtomicU64::new(0);
+
 /// Tells the holds of the last second when there were any: slots held,
 /// those made again once their copies were filled, those made again as
-/// their time ran out or their copies went, and the slots held now.
+/// their time ran out or their copies went, and the slots held now; the
+/// slots held handed to Ravana's panels every second while one shows.
 fn speak_holds() {
     let [begun, filled, out] = hold_counts();
     let begun = begun.saturating_sub(HOLDS_TOLD[0].swap(begun, Ordering::Relaxed));
     let filled = filled.saturating_sub(HOLDS_TOLD[1].swap(filled, Ordering::Relaxed));
     let out = out.saturating_sub(HOLDS_TOLD[2].swap(out, Ordering::Relaxed));
+    let slots = |held: u64| f64::from(u32::try_from(held).unwrap_or(u32::MAX));
     if begun + filled + out == 0 {
+        crate::output::overlay::holds_second(slots(HELD_TOLD.load(Ordering::Relaxed)));
         return;
     }
     let held = HELD.lock().unwrap_or_else(PoisonError::into_inner).len();
+    let counted = u64::try_from(held).unwrap_or(u64::MAX);
+    HELD_TOLD.store(counted, Ordering::Relaxed);
+    crate::output::overlay::holds_second(slots(counted));
     tracing::info!(target: "d3d12", begun, filled, given_up = out, held, "slots kept on what they showed while their new copies wait to be filled, in the last second");
 }
 

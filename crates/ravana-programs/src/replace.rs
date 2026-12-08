@@ -63,9 +63,9 @@ pub const BUILT_IN: &[BuiltIn] = include!(concat!(env!("OUT_DIR"), "/replacement
 /// for: a million views, the most a capping card gives.
 pub const NULL_SLOT: u32 = 999_999;
 
-/// The title slots that heap keeps by default, its scratch past them: the
-/// built-in replacements read a title slot at or past them as the null
-/// slot, as translations do.
+/// The title slots that heap keeps by default, a view of nothing and its
+/// scratch past them: the built-in replacements read a title slot at or
+/// past them as that view of nothing, as translations do.
 pub const TITLE_SLOTS: u32 = 737_855;
 
 /// The stages a replacement can be for, with their programs' kind in a

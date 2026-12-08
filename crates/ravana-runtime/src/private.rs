@@ -1,5 +1,9 @@
 //! What holds the process's private memory, told every ten seconds by a
-//! thread of its own: the process's private commit and working set; a walk
+//! thread of its own: the process's private commit and working set, the
+//! PC memory in use, the commit less the card's memory in use, and the
+//! card's charge apart, as Windows keeps a backing store of each of the
+//! process's allocations on the card in its commit, untouched while the
+//! allocation lies on the card (`ravana_graphics::video`); a walk
 //! over its address space, the committed memory of the title's
 //! reservations, private and of sections, and outside them, private, of
 //! sections and of images; Ravana's own heap, the bytes of its blocks
@@ -89,8 +93,10 @@ fn look_and_tell() {
     let arena = ravana_platform::xmem::pager::committed();
     let (pooled, trimmed) = ravana_graphics::list::host::pooled();
     let rest = walked.other_private.saturating_sub(heap);
+    let card = ravana_graphics::video::card_charge();
+    let in_use = ravana_graphics::video::pc_in_use(process.private, card);
     let mib = |bytes: u64| bytes >> 20;
-    tracing::info!(target: "host", private_mib = mib(process.private), working_set_mib = mib(process.working_set), title_private_mib = mib(walked.title_private), title_mapped_mib = mib(walked.title_mapped), other_private_mib = mib(walked.other_private), other_mapped_mib = mib(walked.other_mapped), image_mib = mib(walked.image), ravana_heap_mib = mib(heap), ravana_pc_d3d12_mib = mib(pc), arena_mib = mib(arena), lists_pooled = pooled, lists_trimmed = trimmed, other_private_less_heap_mib = mib(rest), largest = %told(&walked.largest), "the process's private memory: who holds it");
+    tracing::info!(target: "host", private_mib = mib(process.private), pc_in_use_mib = mib(in_use), card_charge_mib = mib(card), working_set_mib = mib(process.working_set), title_private_mib = mib(walked.title_private), title_mapped_mib = mib(walked.title_mapped), other_private_mib = mib(walked.other_private), other_mapped_mib = mib(walked.other_mapped), image_mib = mib(walked.image), ravana_heap_mib = mib(heap), ravana_pc_d3d12_mib = mib(pc), arena_mib = mib(arena), lists_pooled = pooled, lists_trimmed = trimmed, other_private_less_heap_mib = mib(rest), largest = %told(&walked.largest), "the process's private memory: who holds it");
 }
 
 /// Starts the thread that tells the line every ten seconds.

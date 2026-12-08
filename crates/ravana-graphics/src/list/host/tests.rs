@@ -174,7 +174,8 @@ fn slot_fills_read_what_their_views_read() {
 }
 
 /// On the card: a list whose submission's value is not on the queue yet
-/// is reset at once, counted as reset ahead of its sending, and one whose
+/// is set aside at once, a fresh list in its place, counted as reset
+/// ahead of its sending, and one whose
 /// value the card has passed is reset with nothing counted; a list taken
 /// for a submission while still recorded is closed and counted, one left
 /// open for the title's next reset is closed uncounted and a closed one is
@@ -255,6 +256,46 @@ fn untouched_resets_keep_their_stamps() {
     assert!(others.is_some());
     assert_ne!(others, heap);
     assert_eq!(given, kept + 1);
+}
+
+/// The pool's trim lets lists go while the PC is short of memory, and
+/// whatever the PC's memory as `RAVANA_LIST_TRIM` has it.
+#[test]
+fn the_pool_trims_short_or_always() {
+    use super::trims;
+    assert!(trims(true, false));
+    assert!(trims(false, true));
+    assert!(trims(true, true));
+    assert!(!trims(false, false));
+}
+
+/// On the card, with lists trimmed whatever the PC's memory: 40 lists made
+/// count among the lists made since the start, and at the end of a whole
+/// window in which no submission took a list from the pool, timed by the
+/// test, the pool lets go of its lists past 32 though the PC is not short.
+#[test]
+fn idle_lists_go_though_the_pc_is_not_short() {
+    let _turn = crate::tests::host::CARD
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let made = super::lists_made();
+    for _ in 0..40 {
+        HostList::make(host).unwrap().recycle();
+    }
+    assert!(super::lists_made() >= made + 40);
+    let (held, trimmed) = super::pooled();
+    assert!(held >= 40);
+    let first = u64::MAX / 4;
+    let _ = super::trim_pool(false, first);
+    let _ = super::trim_pool(false, first + 10_001);
+    let _ = super::trim_pool(false, first + 20_002);
+    let (left, trimmed_now) = super::pooled();
+    super::TRIM_BEGAN.store(0, Ordering::Relaxed);
+    assert!(left <= 32, "{left} lists left in the pool");
+    assert!(trimmed_now >= trimmed + u64::try_from(held - 32).unwrap());
 }
 
 /// The pool's trim lets go of the lists no submission took the whole

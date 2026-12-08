@@ -8,13 +8,16 @@
 //! were filled, reads memory there. Chunks are shared through spare ones,
 //! the last given back handed out first, at most 128 MiB kept, and go
 //! back when the list is reset; `RAVANA_SCRATCH_POOL=0` keeps a list's
-//! chunks for its life instead. They lie in write-back memory, so the
+//! chunks for its life instead. Every ten seconds the spare chunks no list
+//! took in that time go, the least recently given back first, all but
+//! 16 MiB, unless `RAVANA_SCRATCH_TRIM=0`. They lie in write-back memory, so the
 //! processor's fills hit its cache, or in the upload heap with
 //! `RAVANA_SCRATCH_WB=0` or where write-back memory is refused. The list
 //! remembers what it filled from title memory, so the same bytes are
 //! filled once until it next writes title memory.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError};
 
 use ravana_core::switches::{Flag, Rule};
@@ -43,6 +46,27 @@ const MOST_SPARE: u64 = 128 << 20;
 /// Whether chunks are shared through spare ones: `RAVANA_SCRATCH_POOL`,
 /// on unless 0.
 static SCRATCH_POOL: Flag = Flag::new("RAVANA_SCRATCH_POOL", Rule::OnUnlessZero);
+
+/// Whether the spare chunks no list took in ten seconds go:
+/// `RAVANA_SCRATCH_TRIM`, on unless 0.
+static SCRATCH_TRIM: Flag = Flag::new("RAVANA_SCRATCH_TRIM", Rule::OnUnlessZero);
+
+/// The window over which spare chunks no list took are found, in
+/// milliseconds.
+const TRIM_WINDOW_MS: u64 = 10_000;
+
+/// The spare bytes the trim keeps whatever it finds.
+const TRIM_FLOOR: u64 = 16 << 20;
+
+/// The fewest spare bytes since the trim's window began.
+static SPARE_LOW: AtomicU64 = AtomicU64::new(u64::MAX);
+
+/// When the trim's window began, in the room's milliseconds; 0 before the
+/// first.
+static TRIM_BEGAN: AtomicU64 = AtomicU64::new(0);
+
+/// Spare bytes the trim let go since the start.
+static TRIMMED: AtomicU64 = AtomicU64::new(0);
 
 /// Whether chunks lie in write-back memory: `RAVANA_SCRATCH_WB`, on
 /// unless 0.
@@ -118,7 +142,63 @@ fn take_spare(device: usize, bytes: u64) -> Option<Buffer> {
         .rposition(|(made_on, chunk)| *made_on == device && chunk.size == bytes)?;
     let (_, chunk) = spare.chunks.remove(at);
     spare.bytes -= chunk.size;
+    SPARE_LOW.fetch_min(spare.bytes, Ordering::Relaxed);
     Some(chunk)
+}
+
+/// The spare bytes to let go at the end of a window in which the spare
+/// held `low` bytes at its fewest and holds `now`: those no list took the
+/// whole window, keeping 16 MiB.
+pub const fn surplus(low: u64, now: u64) -> u64 {
+    let spare = if low < now { low } else { now };
+    spare.saturating_sub(TRIM_FLOOR)
+}
+
+/// Once every ten seconds at `now`, unless `RAVANA_SCRATCH_TRIM=0`: lets
+/// go of the spare chunks no list took in that time, the least recently
+/// given back first, as many bytes as the spare never went below, keeping
+/// 16 MiB. The spare chunks are no list's, so nothing the card runs reads
+/// them. The bytes let go.
+pub fn trim_spare(now: u64) -> u64 {
+    let began = TRIM_BEGAN.load(Ordering::Relaxed);
+    if began == 0 {
+        TRIM_BEGAN.store(now.max(1), Ordering::Relaxed);
+        return 0;
+    }
+    if now < began.saturating_add(TRIM_WINDOW_MS) {
+        return 0;
+    }
+    TRIM_BEGAN.store(now.max(1), Ordering::Relaxed);
+    let low = SPARE_LOW.swap(u64::MAX, Ordering::Relaxed);
+    let mut spare = SPARE.lock().unwrap_or_else(PoisonError::into_inner);
+    let held = spare.bytes;
+    SPARE_LOW.store(held, Ordering::Relaxed);
+    if !SCRATCH_TRIM.on() {
+        return 0;
+    }
+    let mut over = surplus(low.min(held), held);
+    let mut gone = Vec::new();
+    while over > 0
+        && let Some((_, chunk)) = spare.chunks.first()
+        && chunk.size <= over
+    {
+        let (_, chunk) = spare.chunks.remove(0);
+        spare.bytes -= chunk.size;
+        over -= chunk.size;
+        gone.push(chunk);
+    }
+    drop(spare);
+    let bytes: u64 = gone.iter().map(|chunk| chunk.size).sum();
+    TRIMMED.fetch_add(bytes, Ordering::Relaxed);
+    bytes
+}
+
+/// The spare bytes held now and those the trim let go since the start.
+pub fn spare_figures() -> (u64, u64) {
+    (
+        SPARE.lock().unwrap_or_else(PoisonError::into_inner).bytes,
+        TRIMMED.load(Ordering::Relaxed),
+    )
 }
 
 /// A chunk of `bytes` on `host`: a spare one when they are shared, else a

@@ -14,19 +14,30 @@
 //! 256 unless set, with at most 64 MiB of the indices and positions they
 //! read, and at most 2,048 updates, at least one build always given;
 //! `RAVANA_RT_BUILDS_PER_FRAME=0` gives every one at once either way. What
-//! waits goes, oldest first, at the next calls of a later frame, and the
-//! instances naming a bottom level that waits name none meanwhile, as for
-//! any not built. A build asked again for the same address replaces the
-//! one waiting there, memory the title gives back takes the builds waiting
-//! in it, and a copy of a bottom level that waits has it built at once.
-//! The title's copies and Ravana's own compactions always go, their bytes'
-//! estimate counted against the frame's share.
+//! waits goes at the next calls of a later frame, in order of need unless
+//! `RAVANA_RT_WANTED_FIRST=0`: first, oldest first, the bottom levels top
+//! levels' instances named and found unbuilt since the last frame began
+//! (`instances`) and those waiting 30 frames or more, so none waits for
+//! ever, then the rest oldest first; the instances naming a bottom level
+//! that waits name none meanwhile, as for any not built. Those wanted are
+//! read from the card's sample of what instances named and found none at,
+//! each such instance's address written in turn over its 4,096 places. A
+//! bottom level held keeps the bytes it reads as they were
+//! at its call (`frozen`): one the ring has no room for goes at its call
+//! past the share, counted; one whose call's list is not sent yet is passed
+//! over, and one whose list was let go unsent is dropped, counted. A build
+//! asked again for the same address replaces the one waiting there, memory
+//! the title gives back takes the builds waiting in it, and a copy of a
+//! bottom level that waits has it built at once. The title's copies and
+//! Ravana's own compactions always go, their bytes' estimate counted
+//! against the frame's share.
 
 use std::collections::VecDeque;
 use std::sync::{Mutex, PoisonError};
 
 use ravana_core::switches::{Flag, Number, Rule};
 
+use super::frozen::{self, Frozen, Usable};
 use super::{Inputs, Job, UPDATE, cost, index_format, timing};
 
 /// `RAVANA_RT_BUILDS_PER_FRAME`: the builds and rehydrates of bottom
@@ -36,6 +47,13 @@ static BUILDS: Number = Number::new("RAVANA_RT_BUILDS_PER_FRAME");
 /// Whether a frame's share is counted in the card's time its work is
 /// estimated to take: `RAVANA_RT_COST_BUDGET`, on unless 0.
 static COSTED: Flag = Flag::new("RAVANA_RT_COST_BUDGET", Rule::OnUnlessZero);
+
+/// Whether the builds top levels named unbuilt, and those waiting long, go
+/// before the rest: `RAVANA_RT_WANTED_FIRST`, on unless 0.
+static WANTED_FIRST: Flag = Flag::new("RAVANA_RT_WANTED_FIRST", Rule::OnUnlessZero);
+
+/// The frames a build waits before it goes with those wanted.
+const AGED: u64 = 30;
 
 /// The builds a frame gives unless set.
 const BUILDS_UNSET: u32 = 256;
@@ -69,6 +87,9 @@ pub(super) struct Caps {
     /// The nanoseconds of estimate, which stand for the three counts above
     /// where they are given.
     pub(super) nanos: Option<u64>,
+    /// Whether the builds top levels named unbuilt, and those waiting long,
+    /// go before the rest.
+    pub(super) wanted: bool,
 }
 
 /// What a frame gives as the switches say: none where they ask for all.
@@ -88,6 +109,7 @@ pub(super) fn caps() -> Option<Caps> {
                 FRAME_NANOS
             }
         }),
+        wanted: WANTED_FIRST.on(),
     })
 }
 
@@ -180,21 +202,60 @@ fn held(job: &Job) -> bool {
     matches!(job.inputs, Ok(Inputs::Bottom(_)))
 }
 
-/// What a call gives the card: the builds waiting that now fit, each with
-/// whether it is a rehydrate, the call's own jobs that go now, and those
-/// refused as estimated past [`MOST_NANOS`].
-pub(super) type Split = (Vec<(Job, bool)>, Vec<Job>, Vec<Job>);
+/// A job held: the job, whether it is a rehydrate, and its inputs as they
+/// were at its call where they were kept (`frozen`).
+pub(super) type Held = (Job, bool, Option<Frozen>);
+
+/// What a call gives the card: the builds waiting that now fit, the call's
+/// own jobs that go now, and those refused as estimated past
+/// [`MOST_NANOS`].
+pub(super) type Split = (Vec<Held>, Vec<Job>, Vec<Job>);
+
+/// What a job about to be held is kept as.
+pub(super) enum Keeping {
+    /// Its inputs as they are at its call.
+    Frozen(Frozen),
+    /// Nothing: it reads the title's memory once recorded.
+    Plain,
+    /// Nothing, for want of room: it is not held but goes at its call.
+    NoRoom,
+}
+
+/// How a call's jobs are weighed and kept, on the list it records on.
+pub(super) trait Ways {
+    /// The estimate of `job`'s card time and whether it runs as an update.
+    fn weigh(&self, job: &Job) -> (u64, bool);
+
+    /// What `job`, about to be held for a later frame, is kept as.
+    fn keep(&mut self, job: &Job) -> Keeping;
+
+    /// The number of the list the call records on.
+    fn list(&self) -> u64;
+
+    /// The addresses top levels' instances named and found no structure at
+    /// since the sample's places written stood at `seen`, with `seen` moved
+    /// on (`instances`).
+    fn named_since(&self, seen: &mut u32) -> Vec<u64>;
+}
 
 /// The builds waiting and what the frame gave.
 #[derive(Debug, Default)]
 pub(super) struct Queue {
     /// What the current frame gave.
     given: Given,
-    /// The bottom levels waiting, oldest first, each with whether it is a
-    /// rehydrate.
-    waiting: VecDeque<(Job, bool)>,
+    /// The bottom levels waiting, oldest first, each with the frame it was
+    /// held at.
+    waiting: VecDeque<(Held, u64)>,
     /// Builds and updates held for a later frame since the start.
     held: u64,
+    /// The addresses top levels named and found no structure at, read as
+    /// the frame began, sorted.
+    wanted: Vec<u64>,
+    /// The sample's places written as they were last read.
+    seen: u32,
+    /// Waiting builds given first since the start: as top levels wanted
+    /// them, and as they had waited [`AGED`] frames.
+    first: [u64; 2],
 }
 
 impl Queue {
@@ -210,42 +271,51 @@ impl Queue {
             },
             waiting: VecDeque::new(),
             held: 0,
+            wanted: Vec::new(),
+            seen: 0,
+            first: [0; 2],
         }
     }
 
     /// What a call at `frame` asking `jobs`, rehydrates when `rehydrate`,
-    /// gives the card under `caps`, `weigh` telling each job's estimate and
-    /// whether it runs as an update:
-    /// the builds waiting that now fit, oldest first, each with whether it
-    /// is a rehydrate, then this call's jobs that fit, its top levels,
-    /// counted, and refused jobs among them; with an estimate, the bottom
-    /// levels past [`MOST_NANOS`] apart, refused; the rest wait. A job
-    /// asked for an address replaces one waiting there.
+    /// gives the card under `caps`, weighed and kept in the `ways` given:
+    /// the builds waiting that now fit, oldest first, each held with its
+    /// inputs as they were at its call where they were kept, then this
+    /// call's jobs that fit, its top levels, counted, and refused jobs
+    /// among them; with an estimate, the bottom levels past [`MOST_NANOS`]
+    /// apart, refused; the rest wait, each kept as it is about to be held,
+    /// or going now, past the share and counted, where there is no room to
+    /// keep it. The builds waiting are given as [`Queue::release`] tells,
+    /// the addresses top levels named unbuilt read as a frame begins where
+    /// `caps` asks it. A job asked for an address replaces one waiting
+    /// there.
     pub(super) fn split(
         &mut self,
         frame: u64,
         (jobs, rehydrate): (Vec<Job>, bool),
         caps: Caps,
-        weigh: &dyn Fn(&Job) -> (u64, bool),
+        ways: &mut dyn Ways,
     ) -> Split {
+        if frame != self.given.frame {
+            self.wanted.clear();
+            if caps.wanted {
+                self.wanted = ways.named_since(&mut self.seen);
+                self.wanted.sort_unstable();
+                self.wanted.dedup();
+            }
+        }
         self.given.roll(frame);
-        self.waiting.retain(|(waiting, _)| {
+        self.waiting.retain(|((waiting, _, _), _)| {
             !jobs
                 .iter()
                 .any(|job| job.destination == waiting.destination)
         });
         let costed = caps.nanos.is_some();
-        let mut earlier = Vec::new();
-        while let Some((job, _)) = self.waiting.front() {
-            if !self.given.admit(job, caps, weigh(job)) {
-                break;
-            }
-            earlier.extend(self.waiting.pop_front());
-        }
+        let earlier = self.release(frame, caps, ways);
         let mut now = Vec::with_capacity(jobs.len());
         let mut refused = Vec::new();
         for job in jobs {
-            let (nanos, refit) = weigh(&job);
+            let (nanos, refit) = ways.weigh(&job);
             if !held(&job) {
                 if costed {
                     self.given.spent = self.given.spent.saturating_add(nanos);
@@ -256,20 +326,104 @@ impl Queue {
             } else if self.waiting.is_empty() && self.given.admit(&job, caps, (nanos, refit)) {
                 now.push(job);
             } else {
+                let kept = match ways.keep(&job) {
+                    Keeping::NoRoom => {
+                        frozen::went_past();
+                        self.given.spent = self.given.spent.saturating_add(nanos);
+                        now.push(job);
+                        continue;
+                    }
+                    Keeping::Frozen(kept) => Some(kept),
+                    Keeping::Plain => None,
+                };
                 self.held += 1;
-                self.waiting.push_back((job, rehydrate));
+                self.waiting.push_back(((job, rehydrate, kept), frame));
             }
         }
         (earlier, now, refused)
     }
 
-    /// Takes out the build waiting at `destination`, to be given at once.
-    pub(super) fn take(&mut self, destination: u64) -> Option<(Job, bool)> {
+    /// The builds waiting that fit what `caps` leaves of the frame `frame`,
+    /// weighed in the `ways` given: first, oldest first, those that go
+    /// first ([`Queue::first_for`]), then the rest, oldest first; none past
+    /// the first that does not fit. A waiting build whose inputs' list is
+    /// not sent yet is passed over, unless the call records on that very
+    /// list, and one whose list was let go unsent is dropped, counted.
+    fn release(&mut self, frame: u64, caps: Caps, ways: &dyn Ways) -> Vec<Held> {
+        let list = ways.list();
+        let mut earlier = Vec::new();
+        for first in [true, false] {
+            let mut place = 0;
+            while let Some(((job, _, kept), since)) = self.waiting.get(place) {
+                let why = self.first_for(job.destination, frame.saturating_sub(*since), caps);
+                if why.is_some() != first {
+                    place += 1;
+                    continue;
+                }
+                match kept
+                    .as_ref()
+                    .map_or(Usable::Yes, |kept| kept.usable_on(list))
+                {
+                    Usable::NotYet => {
+                        place += 1;
+                        continue;
+                    }
+                    Usable::Never => {
+                        frozen::dropped();
+                        self.waiting.remove(place);
+                        continue;
+                    }
+                    Usable::Yes => {}
+                }
+                if !self.given.admit(job, caps, ways.weigh(job)) {
+                    return earlier;
+                }
+                if let Some(why) = why {
+                    self.first[why] += 1;
+                }
+                earlier.extend(self.waiting.remove(place).map(|(held, _)| held));
+            }
+        }
+        earlier
+    }
+
+    /// Whether the build waiting at `destination` for `waited` frames goes
+    /// before the others, as `caps` asks: as top levels named it and found
+    /// none there since the last frame, 0, or as it waited [`AGED`] frames
+    /// or more, 1, so none waits for ever behind those wanted; none for
+    /// neither.
+    fn first_for(&self, destination: u64, waited: u64, caps: Caps) -> Option<usize> {
+        if !caps.wanted {
+            None
+        } else if self.wanted.binary_search(&destination).is_ok() {
+            Some(0)
+        } else {
+            (waited >= AGED).then_some(1)
+        }
+    }
+
+    /// Takes out the build waiting at `destination`, to be given at once on
+    /// the list numbered `list`: where its inputs' list is another not sent
+    /// yet, without them, made ready from the title's memory as recorded;
+    /// none, the build dropped and counted, where that list was let go
+    /// unsent.
+    pub(super) fn take(&mut self, destination: u64, list: u64) -> Option<Held> {
         let place = self
             .waiting
             .iter()
-            .position(|(job, _)| job.destination == destination)?;
-        self.waiting.remove(place)
+            .position(|((job, _, _), _)| job.destination == destination)?;
+        let ((job, rehydrate, kept), _) = self.waiting.remove(place)?;
+        match kept
+            .as_ref()
+            .map_or(Usable::Yes, |kept| kept.usable_on(list))
+        {
+            Usable::Yes => Some((job, rehydrate, kept)),
+            Usable::NotYet => Some((job, rehydrate, None)),
+            Usable::Never => {
+                frozen::dropped();
+                None
+            }
+        }
     }
 
     /// Drops the builds waiting at addresses from `start` up to `end`, the
@@ -277,13 +431,15 @@ impl Queue {
     pub(super) fn forget(&mut self, start: u64, end: u64) -> usize {
         let before = self.waiting.len();
         self.waiting
-            .retain(|(job, _)| job.destination < start || job.destination >= end);
+            .retain(|((job, _, _), _)| job.destination < start || job.destination >= end);
         before - self.waiting.len()
     }
 
-    /// The builds waiting now and those held since the start.
-    pub(super) fn figures(&self) -> (usize, u64) {
-        (self.waiting.len(), self.held)
+    /// The builds waiting now, those held since the start, and those given
+    /// first since the start as top levels wanted them and as they waited
+    /// long.
+    pub(super) fn figures(&self) -> (usize, u64, [u64; 2]) {
+        (self.waiting.len(), self.held, self.first)
     }
 }
 
@@ -291,31 +447,33 @@ impl Queue {
 static QUEUE: Mutex<Queue> = Mutex::new(Queue::new());
 
 /// What a call asking `jobs`, rehydrates when `rehydrate`, gives the card
-/// this frame, `refits` telling which run as updates, each estimate times
-/// the ratio the card's measured time taught (`timing`), as
-/// [`Queue::split`] tells; every job where the switch asks for all.
-pub(super) fn split(jobs: Vec<Job>, rehydrate: bool, refits: &dyn Fn(&Job) -> bool) -> Split {
+/// this frame, weighed and kept in the `ways` given, as [`Queue::split`]
+/// tells; every job where the switch asks for all.
+pub(super) fn split((jobs, rehydrate): (Vec<Job>, bool), ways: &mut dyn Ways) -> Split {
     let Some(caps) = caps() else {
         return (Vec::new(), jobs, Vec::new());
-    };
-    let weigh = |job: &Job| {
-        let refit = refits(job);
-        (timing::learnt(cost::of_job(job, refit)), refit)
     };
     QUEUE.lock().unwrap_or_else(PoisonError::into_inner).split(
         crate::frames_begun(),
         (jobs, rehydrate),
         caps,
-        &weigh,
+        ways,
     )
 }
 
-/// Takes out the build waiting at `destination`, to be given at once.
-pub(super) fn take(destination: u64) -> Option<(Job, bool)> {
+/// The estimate of `job`'s card time, an update where `refit`, times the
+/// ratio the card's measured time taught (`timing`), and `refit`.
+pub(super) fn weighed(job: &Job, refit: bool) -> (u64, bool) {
+    (timing::learnt(cost::of_job(job, refit)), refit)
+}
+
+/// Takes out the build waiting at `destination`, to be given at once on
+/// the list numbered `list`, as [`Queue::take`] tells.
+pub(super) fn take(destination: u64, list: u64) -> Option<Held> {
     QUEUE
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
-        .take(destination)
+        .take(destination, list)
 }
 
 /// Counts `nanos` of estimate against the frame's share for work that
@@ -338,8 +496,10 @@ pub(super) fn forget(start: u64, end: u64) {
         .forget(start, end);
 }
 
-/// The builds waiting now and those held since the start.
-pub(super) fn figures() -> (usize, u64) {
+/// The builds waiting now, those held since the start, and those given
+/// first since the start as top levels wanted them and as they waited
+/// long.
+pub(super) fn figures() -> (usize, u64, [u64; 2]) {
     QUEUE
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
@@ -348,8 +508,81 @@ pub(super) fn figures() -> (usize, u64) {
 
 #[cfg(test)]
 mod tests {
-    use super::{Caps, FRAME_NANOS, MOST_NANOS, Queue, input_bytes};
-    use crate::structures::{Inputs, Instances, Job, Refusal, Triangles, UPDATE};
+    use std::sync::Arc;
+
+    use super::{Caps, FRAME_NANOS, Held, Keeping, MOST_NANOS, Queue, input_bytes};
+    use crate::structures::frozen::{Frozen, Snapshot, Witness};
+    use crate::structures::{Inputs, Instances, Job, Ready, Refusal, Triangles, UPDATE};
+
+    /// A call's ways for the tests: each job weighed by `weigh`, kept by
+    /// `keep`, on the list numbered `list`, top levels having named
+    /// `named` unbuilt.
+    struct Calls<'a> {
+        /// Each job's estimate and whether it runs as an update.
+        weigh: fn(&Job) -> (u64, bool),
+        /// What a job about to be held is kept as.
+        keep: Box<dyn FnMut(&Job) -> Keeping + 'a>,
+        /// The list.
+        list: u64,
+        /// The addresses top levels named and found no structure at.
+        named: Vec<u64>,
+    }
+
+    impl super::Ways for Calls<'_> {
+        fn weigh(&self, job: &Job) -> (u64, bool) {
+            (self.weigh)(job)
+        }
+
+        fn keep(&mut self, job: &Job) -> Keeping {
+            (self.keep)(job)
+        }
+
+        fn list(&self) -> u64 {
+            self.list
+        }
+
+        fn named_since(&self, seen: &mut u32) -> Vec<u64> {
+            *seen = seen.wrapping_add(1);
+            self.named.clone()
+        }
+    }
+
+    /// Ways weighing each job by `weigh` and keeping nothing, on list 1,
+    /// top levels having named nothing unbuilt.
+    fn plainly(weigh: fn(&Job) -> (u64, bool)) -> Calls<'static> {
+        Calls {
+            weigh,
+            keep: Box::new(|_| Keeping::Plain),
+            list: 1,
+            named: Vec::new(),
+        }
+    }
+
+    /// Ways weighing each job as [`flagged`] does and keeping each job
+    /// about to be held in a snapshot copied on list `list`, its witness
+    /// put in `witnesses`.
+    fn freezing(witnesses: &mut Vec<Witness>, list: u64) -> Calls<'_> {
+        Calls {
+            weigh: flagged,
+            keep: Box::new(move |_| {
+                let (snapshot, witness) = Snapshot::written(Vec::new(), list);
+                witnesses.push(witness);
+                Keeping::Frozen(Frozen {
+                    snapshot: Arc::new(snapshot),
+                    made: Ready::default(),
+                })
+            }),
+            list,
+            named: Vec::new(),
+        }
+    }
+
+    /// The addresses of `held` and whether each kept its inputs.
+    fn kept(held: &[Held]) -> Vec<(u64, bool)> {
+        held.iter()
+            .map(|(job, _, frozen)| (job.destination, frozen.is_some()))
+            .collect()
+    }
 
     /// A bottom level of one geometry of `indices` 16-bit indices and 12
     /// vertices 16 bytes apart at `destination`, an update when `update`.
@@ -392,6 +625,7 @@ mod tests {
         bytes: 1 << 20,
         refits: 1,
         nanos: None,
+        wanted: true,
     };
 
     /// The frame's estimate given in place of the counts.
@@ -432,22 +666,21 @@ mod tests {
             bottom(0x50, 3, true),
             refused,
         ];
-        let (earlier, now, _) = queue.split(1, (jobs, true), CAPS, &flagged);
+        let ways = &mut plainly(flagged);
+        let (earlier, now, _) = queue.split(1, (jobs, true), CAPS, ways);
         assert_eq!(earlier.len(), 0);
         assert_eq!(at(&now), [0x10, 0x20, 0x40, 0x60]);
-        assert_eq!(queue.figures(), (2, 2));
-        let (earlier, now, _) =
-            queue.split(1, (vec![bottom(0x70, 3, false)], false), CAPS, &flagged);
+        assert_eq!(queue.figures(), (2, 2, [0, 0]));
+        let (earlier, now, _) = queue.split(1, (vec![bottom(0x70, 3, false)], false), CAPS, ways);
         assert!(earlier.is_empty() && now.is_empty());
-        let (earlier, now, _) =
-            queue.split(2, (vec![bottom(0x80, 3, false)], false), CAPS, &flagged);
+        let (earlier, now, _) = queue.split(2, (vec![bottom(0x80, 3, false)], false), CAPS, ways);
         let earlier: Vec<(u64, bool)> = earlier
             .into_iter()
-            .map(|(job, rehydrate)| (job.destination, rehydrate))
+            .map(|(job, rehydrate, _)| (job.destination, rehydrate))
             .collect();
         assert_eq!(earlier, [(0x30, true), (0x50, true), (0x70, false)]);
         assert_eq!(now.len(), 0);
-        assert_eq!(queue.figures(), (1, 4));
+        assert_eq!(queue.figures(), (1, 4, [0, 0]));
     }
 
     /// By the counts, a frame's first build is given whatever its bytes,
@@ -457,7 +690,7 @@ mod tests {
         let mut queue = Queue::new();
         let caps = Caps { bytes: 64, ..CAPS };
         let jobs = vec![bottom(0x10, 300, false), bottom(0x20, 3, false)];
-        let (_, now, _) = queue.split(5, (jobs, false), caps, &flagged);
+        let (_, now, _) = queue.split(5, (jobs, false), caps, &mut plainly(flagged));
         assert_eq!(at(&now), [0x10]);
     }
 
@@ -477,15 +710,17 @@ mod tests {
             bottom(0x50, big, false),
             bottom(0x60, 3, false),
         ];
-        let (earlier, now, refused) = queue.split(1, (jobs, false), COSTED, &flagged);
+        let (earlier, now, refused) = queue.split(1, (jobs, false), COSTED, &mut plainly(flagged));
         assert!(earlier.is_empty() && refused.is_empty());
         assert_eq!(at(&now), [0x10, 0x20, 0x30, 0x40]);
-        assert_eq!(queue.figures(), (2, 2));
+        assert_eq!(queue.figures(), (2, 2, [0, 0]));
         let updates = || (1..=4).map(|at| bottom(at * 0x100, big, true)).collect();
-        let (_, now, _) = Queue::new().split(1, (updates(), false), COSTED, &flagged);
+        let (_, now, _) = Queue::new().split(1, (updates(), false), COSTED, &mut plainly(flagged));
         assert_eq!(now.len(), 4);
-        let as_builds = |job: &Job| (crate::structures::cost::of_job(job, false), false);
-        let (_, now, _) = Queue::new().split(1, (updates(), false), COSTED, &as_builds);
+        let as_builds: fn(&Job) -> (u64, bool) =
+            |job| (crate::structures::cost::of_job(job, false), false);
+        let (_, now, _) =
+            Queue::new().split(1, (updates(), false), COSTED, &mut plainly(as_builds));
         assert_eq!(now.len(), 3);
     }
 
@@ -504,24 +739,18 @@ mod tests {
             bottom(0x30, 3, false),
             bottom(0x40, greater, false),
         ];
-        let (_, now, refused) = queue.split(1, (jobs, false), COSTED, &flagged);
+        let ways = &mut plainly(flagged);
+        let (_, now, refused) = queue.split(1, (jobs, false), COSTED, ways);
         assert_eq!(at(&now), [0x10, 0x20]);
         assert_eq!(at(&refused), [0x40]);
         assert_eq!(queue.figures().0, 1);
-        let (earlier, now, _) = queue.split(
-            1,
-            (vec![bottom(0x50, great, false)], false),
-            COSTED,
-            &flagged,
-        );
+        let (earlier, now, _) =
+            queue.split(1, (vec![bottom(0x50, great, false)], false), COSTED, ways);
         assert!(earlier.is_empty() && now.is_empty());
-        let waited = |given: Vec<(Job, bool)>| -> Vec<u64> {
-            given.into_iter().map(|(job, _)| job.destination).collect()
-        };
-        let (earlier, _, _) = queue.split(2, (Vec::new(), false), COSTED, &flagged);
-        assert_eq!(waited(earlier), [0x30]);
-        let (earlier, _, _) = queue.split(3, (Vec::new(), false), COSTED, &flagged);
-        assert_eq!(waited(earlier), [0x50]);
+        let (earlier, _, _) = queue.split(2, (Vec::new(), false), COSTED, ways);
+        assert_eq!(kept(&earlier), [(0x30, false)]);
+        let (earlier, _, _) = queue.split(3, (Vec::new(), false), COSTED, ways);
+        assert_eq!(kept(&earlier), [(0x50, false)]);
         assert_eq!(queue.figures().0, 0);
     }
 
@@ -531,16 +760,137 @@ mod tests {
     #[test]
     fn waiting_builds_are_replaced_taken_and_forgotten() {
         let mut queue = Queue::new();
+        let ways = &mut plainly(flagged);
         let jobs = (1..=6).map(|at| bottom(at * 0x10, 3, false)).collect();
-        let (_, now, _) = queue.split(1, (jobs, false), CAPS, &flagged);
+        let (_, now, _) = queue.split(1, (jobs, false), CAPS, ways);
         assert_eq!(at(&now), [0x10, 0x20]);
         assert_eq!(queue.figures().0, 4);
-        let (_, now, _) = queue.split(1, (vec![bottom(0x30, 6, false)], false), CAPS, &flagged);
+        let (_, now, _) = queue.split(1, (vec![bottom(0x30, 6, false)], false), CAPS, ways);
         assert_eq!(now.len(), 0);
         assert_eq!(queue.figures().0, 4);
-        assert_eq!(queue.take(0x40).map(|(job, _)| job.destination), Some(0x40));
-        assert_eq!(queue.take(0x40), None);
+        let taken = queue.take(0x40, 1).map(|(job, _, _)| job.destination);
+        assert_eq!(taken, Some(0x40));
+        assert!(queue.take(0x40, 1).is_none());
         assert_eq!(queue.forget(0x50, 0x60), 1);
         assert_eq!(queue.figures().0, 2);
+    }
+
+    /// A build held keeps its inputs where they are kept: it waits until
+    /// the list that copied them is sent, passed over meanwhile by a call
+    /// on another list but given to one on that list, and is dropped where
+    /// the list is let go unsent; a build with no room to keep its inputs
+    /// goes at its call past the frame's share instead, counted.
+    #[test]
+    fn held_builds_wait_for_the_list_that_kept_their_inputs() {
+        let mut queue = Queue::new();
+        let mut witnesses = Vec::new();
+        let jobs = (1..=4).map(|at| bottom(at * 0x10, 3, false)).collect();
+        let (_, now, _) = queue.split(1, (jobs, false), CAPS, &mut freezing(&mut witnesses, 7));
+        assert_eq!(at(&now), [0x10, 0x20]);
+        assert_eq!((queue.figures().0, witnesses.len()), (2, 2));
+        let (earlier, _, _) = queue.split(2, (Vec::new(), false), CAPS, &mut plainly(flagged));
+        assert_eq!(earlier.len(), 0);
+        let (earlier, _, _) = queue.split(
+            2,
+            (Vec::new(), false),
+            CAPS,
+            &mut freezing(&mut Vec::new(), 7),
+        );
+        assert_eq!(kept(&earlier), [(0x30, true), (0x40, true)]);
+        let jobs = (5..=7).map(|at| bottom(at * 0x10, 3, false)).collect();
+        let mut later = Vec::new();
+        let (_, now, _) = queue.split(3, (jobs, false), CAPS, &mut freezing(&mut later, 8));
+        assert_eq!(at(&now), [0x50, 0x60]);
+        let mut unsent = Vec::new();
+        let jobs = vec![bottom(0x80, 3, false)];
+        let (_, now, _) = queue.split(3, (jobs, false), CAPS, &mut freezing(&mut unsent, 9));
+        assert_eq!(now.len(), 0);
+        assert_eq!(queue.figures().0, 2);
+        drop(unsent);
+        let (earlier, _, _) = queue.split(4, (Vec::new(), false), CAPS, &mut plainly(flagged));
+        assert_eq!(earlier.len(), 0);
+        assert_eq!(queue.figures().0, 1);
+        later.iter().for_each(Witness::sent);
+        let (earlier, _, _) = queue.split(4, (Vec::new(), false), CAPS, &mut plainly(flagged));
+        assert_eq!(kept(&earlier), [(0x70, true)]);
+        let mut full = plainly(flagged);
+        full.keep = Box::new(|_| Keeping::NoRoom);
+        let great = 3 * 1_000_000;
+        let jobs = vec![
+            bottom(0x90, great, false),
+            bottom(0xA0, great, false),
+            bottom(0xB0, 3, false),
+        ];
+        let ([_, before, _], _) = crate::structures::frozen::figures();
+        let (_, now, _) = queue.split(5, (jobs, false), COSTED, &mut full);
+        let ([_, after, _], _) = crate::structures::frozen::figures();
+        assert_eq!(at(&now), [0x90, 0xA0, 0xB0]);
+        assert_eq!(queue.figures().0, 0);
+        assert!(after >= before + 2);
+    }
+
+    /// A build taken for a copy keeps its inputs on their own list or once
+    /// that list is sent, is made ready from the title's memory where that
+    /// list is another not sent yet, and is dropped where it was let go
+    /// unsent.
+    #[test]
+    fn a_held_build_taken_keeps_its_inputs_where_it_may() {
+        let mut queue = Queue::new();
+        let mut witnesses = Vec::new();
+        let jobs = (1..=5).map(|at| bottom(at * 0x10, 3, false)).collect();
+        let (_, now, _) = queue.split(1, (jobs, false), CAPS, &mut freezing(&mut witnesses, 7));
+        assert_eq!(at(&now), [0x10, 0x20]);
+        let taken =
+            |held: Option<Held>| held.map(|(job, _, frozen)| (job.destination, frozen.is_some()));
+        assert_eq!(taken(queue.take(0x30, 7)), Some((0x30, true)));
+        assert_eq!(taken(queue.take(0x40, 8)), Some((0x40, false)));
+        witnesses.clear();
+        assert_eq!(taken(queue.take(0x50, 8)), None);
+        assert_eq!(queue.figures().0, 0);
+    }
+
+    /// Builds at addresses top levels named and found unbuilt go first,
+    /// oldest first among them, and so do those waiting 30 frames or more,
+    /// so none waits for ever behind them; the rest go oldest first. With
+    /// the switch off all go oldest first.
+    #[test]
+    fn builds_top_levels_want_go_first() {
+        let waiting = || {
+            let mut queue = Queue::new();
+            let jobs = (1..=5).map(|at| bottom(at * 0x10, 3, false)).collect();
+            queue.split(1, (jobs, false), CAPS, &mut plainly(flagged));
+            let jobs = vec![bottom(0x60, 3, false), bottom(0x70, 3, false)];
+            let (earlier, now, _) = queue.split(2, (jobs, false), CAPS, &mut plainly(flagged));
+            assert_eq!(
+                (kept(&earlier), now.len()),
+                (vec![(0x30, false), (0x40, false)], 0)
+            );
+            queue
+        };
+        let unbuilt = |named: Vec<u64>| Calls {
+            named,
+            ..plainly(flagged)
+        };
+        let mut queue = waiting();
+        let (earlier, _, _) = queue.split(
+            30,
+            (Vec::new(), false),
+            CAPS,
+            &mut unbuilt(vec![0x70, 0x9999]),
+        );
+        assert_eq!(kept(&earlier), [(0x70, false), (0x50, false)]);
+        assert_eq!(queue.figures().2, [1, 0]);
+        let mut queue = waiting();
+        let (earlier, _, _) = queue.split(31, (Vec::new(), false), CAPS, &mut unbuilt(vec![0x70]));
+        assert_eq!(kept(&earlier), [(0x50, false), (0x70, false)]);
+        assert_eq!(queue.figures().2, [1, 1]);
+        let mut queue = waiting();
+        let plain = Caps {
+            wanted: false,
+            ..CAPS
+        };
+        let (earlier, _, _) = queue.split(30, (Vec::new(), false), plain, &mut unbuilt(vec![0x70]));
+        assert_eq!(kept(&earlier), [(0x50, false), (0x60, false)]);
+        assert_eq!(queue.figures().2, [0, 0]);
     }
 }

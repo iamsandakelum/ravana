@@ -181,6 +181,10 @@ pub(super) fn read(place: u32) -> u32 {
 /// every unordered access; the pairs read from upload memory `list` holds.
 /// Nothing without the pass or upload memory.
 pub(super) fn record(host: &Host, list: &mut HostList, written: &[(u32, u32)]) {
+    #[cfg(test)]
+    for &pair in written {
+        super::ledger::note(list.number(), true, pair);
+    }
     let pairs: Vec<u8> = written
         .iter()
         .filter(|(place, _)| *place < SLOTS)
