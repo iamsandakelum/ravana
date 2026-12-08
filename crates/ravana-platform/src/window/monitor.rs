@@ -174,7 +174,7 @@ pub(crate) fn choose(
 }
 
 /// A monitor's identity as a log tells it: its name and its maker and
-/// model, never its serial number or port.
+/// model, never its serial number or connector.
 pub(crate) fn told(id: &MonitorId) -> String {
     match (id.name.is_empty(), id.product.is_empty()) {
         (false, false) => format!("{} ({})", id.name, id.product),
@@ -191,24 +191,17 @@ pub(crate) fn monitors() -> Vec<Monitor> {
     display::monitors().iter().map(monitor).collect()
 }
 
-/// The display `seen` as ravana-core knows a monitor.
+/// The display `seen` as ravana-core knows a monitor, its identity made as
+/// the launcher makes it.
 fn monitor(seen: &display::Monitor) -> Monitor {
     let target = &seen.target;
-    let said = target.identity();
     let mode = |mode: display::Mode| Mode {
         width: mode.width,
         height: mode.height,
         hertz: mode.hertz,
     };
     Monitor {
-        id: MonitorId::new(
-            said.name,
-            &said.product,
-            said.serial,
-            said.number,
-            said.port,
-            said.built_in,
-        ),
+        id: ravana_graphics::output::display::identity_of(target),
         device: seen.device.clone(),
         adapter: seen.adapter,
         place: seen.place,

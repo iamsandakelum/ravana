@@ -3,7 +3,7 @@
 //! to read: straight out of the card to the display, or composed by the
 //! desktop first, with the card that drew and what decided it. A start in
 //! a window says nothing of a monitor's route and writes none. A monitor
-//! is named by [`key`], never by its serial number or port.
+//! is named by [`key`], never by its serial number or its connector.
 
 use std::io;
 use std::path::Path;
@@ -17,7 +17,7 @@ pub const FILE: &str = "routes.toml";
 
 /// How the routes file names the monitor `id`: its name and its maker and
 /// model, and a short hash of its whole identity, so each monitor keeps a
-/// name of its own while the file holds no serial number or port.
+/// name of its own while the file holds no serial number or connector.
 pub fn key(id: &MonitorId) -> String {
     let mut hash: u32 = 0x811C_9DC5;
     for byte in id.to_string().bytes() {
@@ -143,20 +143,20 @@ mod tests {
     }
 
     /// A monitor's key names it by its name and model with a hash, never
-    /// its serial number or port; twins told apart by serial or port alone
+    /// its serial number or connector; twins told apart by those alone
     /// keep keys of their own, and one monitor always gets the same key.
     #[test]
     fn keys_name_monitors_without_their_serials() {
         let one = MonitorId::new("Studio 27", "ABC1234", "A1B2C3D4", None, "", false);
         let twin = MonitorId::new("Studio 27", "ABC1234", "E5F6A7B8", None, "", false);
-        let ported = MonitorId::new("Studio 27", "ABC1234", "", None, "5&20b&0&UID7", false);
+        let plugged = MonitorId::new("Studio 27", "ABC1234", "", None, "5&20b&0&UID7", false);
         let said = key(&one);
         assert!(said.starts_with("Studio 27 (ABC1234) #"), "{said}");
         assert_eq!(said.len(), "Studio 27 (ABC1234) #".len() + 8);
         assert!(!said.contains("A1B2C3D4"));
-        assert!(!key(&ported).contains("UID7"));
+        assert!(!key(&plugged).contains("UID7"));
         assert_ne!(said, key(&twin));
-        assert_ne!(said, key(&ported));
+        assert_ne!(said, key(&plugged));
         assert_eq!(said, key(&one.clone()));
     }
 }

@@ -18,7 +18,6 @@ use windows::Win32::Graphics::Dxgi::{
 use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
 use windows::core::Interface;
 
-use ravana_core::monitor::MonitorId;
 use ravana_core::routes::{self, Route as KeptRoute, Routes, key};
 
 use super::display::{self, Display};
@@ -161,15 +160,7 @@ fn keep_route(device: String, card: String, way: Way) {
             let Some(target) = ravana_sys::display::target(&device, "") else {
                 return;
             };
-            let said = target.identity();
-            let id = MonitorId::new(
-                said.name,
-                &said.product,
-                said.serial,
-                said.number,
-                said.port,
-                said.built_in,
-            );
+            let id = display::identity_of(&target);
             let path = folder.join(routes::FILE);
             let routes = Routes::read(&path).with(kept(key(&id), card, way));
             if let Err(error) = routes.write(&path) {
