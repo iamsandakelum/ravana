@@ -1,5 +1,5 @@
-//! Memory made ahead of need, off the threads that need it, behind
-//! `RAVANA_MEMORY_KEEPER=1`. Making memory resident and waiting for the
+//! Memory made ahead of need, off the threads that need it, unless
+//! `RAVANA_MEMORY_KEEPER=0`. Making memory resident and waiting for the
 //! card's mappings of it took from 0.3 ms to over 20 ms a call on whichever
 //! thread needed the memory first: in play the line's and the list
 //! threads', where named buffers, those descriptors may name, were made
@@ -55,8 +55,8 @@ use crate::host::Host;
 use crate::residency::{self, Event};
 
 /// Whether memory is made ahead and named buffers cut from heaps:
-/// `RAVANA_MEMORY_KEEPER`, only with 1.
-static KEEPER: Flag = Flag::new("RAVANA_MEMORY_KEEPER", Rule::OnlyIfOne);
+/// `RAVANA_MEMORY_KEEPER`, on unless 0.
+static KEEPER: Flag = Flag::new("RAVANA_MEMORY_KEEPER", Rule::OnUnlessZero);
 
 /// How long the keeper rests between passes when nothing wakes it.
 const EVERY: Duration = Duration::from_millis(250);
@@ -72,7 +72,7 @@ const CLEAR_MOST: u64 = 256 << 20;
 /// The longest the keeper waits for its clearing copies, in milliseconds.
 const WAIT_LIMIT_MS: u64 = 10_000;
 
-/// Whether the keeper is wanted: `RAVANA_MEMORY_KEEPER=1`.
+/// Whether the keeper is wanted: unless `RAVANA_MEMORY_KEEPER=0`.
 pub fn on() -> bool {
     KEEPER.on()
 }
@@ -86,16 +86,19 @@ static WOKEN: Condvar = Condvar::new();
 /// Whether the keeper's thread was started, once asked.
 static STARTED: OnceLock<bool> = OnceLock::new();
 
-/// Whether a test drives the keeper's passes itself, no thread started.
+/// Whether a test lets the keeper's thread start; else the tests of a run
+/// drive its passes themselves, so no heap or block is made behind the
+/// back of a test counting them.
 #[cfg(test)]
-pub(crate) static DRIVEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub(crate) static THREADED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
-/// Whether the keeper's thread is to be started: not while a test drives
-/// the passes.
+/// Whether the keeper's thread is to be started: in a test run only where
+/// a test lets it.
 fn threaded() -> bool {
     #[cfg(test)]
     {
-        !DRIVEN.load(Ordering::Relaxed)
+        THREADED.load(Ordering::Relaxed)
     }
     #[cfg(not(test))]
     {

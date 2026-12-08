@@ -1,8 +1,9 @@
 //! What Ravana's own allocations hold of the card's memory and of the PC's
 //! memory the card reads, by the place in the code that made them: each
-//! committed buffer, texture made apart from the pool's blocks and colour
-//! twin is counted as it is made, under what it is and the line that asked
-//! for it, and taken off once its last reference goes, through a tag it
+//! committed buffer, named buffer cut from a named heap, texture made apart
+//! from the pool's blocks and colour twin is counted as it is made, under
+//! what it is and the line that asked for it, and taken off once its last
+//! reference goes, through a tag it
 //! holds, a few hundred nanoseconds beside the kernel's allocation. The
 //! line on where the card's memory lies and whether it spills
 //! (`super::spill`) sums them by maker every five seconds; with
@@ -205,9 +206,7 @@ pub fn tell(card: (u64, u64)) {
     let descriptors = crate::descriptor::pc::heap_bytes();
     let structures = crate::structures::card_bytes();
     let generation = crate::upscale::generation::card_bytes();
-    let heaps = u64::try_from(super::heaps::figures(super::heaps::Place::Card).heaps)
-        .unwrap_or(0)
-        .saturating_mul(super::heaps::HEAP);
+    let heaps = super::heaps::kept_bytes(super::heaps::Place::Card);
     let named = blocks + ledger_card + descriptors + structures + generation + heaps;
     let unnamed = card.0.saturating_sub(named);
     let shown: Vec<(Site, u64, u64)> = sites.iter().copied().take(MOST_SITES).collect();

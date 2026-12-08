@@ -606,6 +606,13 @@ pub fn hold(buffer: &ID3D12Resource, cut: Cut) -> bool {
     false
 }
 
+/// Whether `resource` was placed in a kept heap, as the tag that gives its
+/// piece back tells.
+pub fn is_cut(resource: &ID3D12Resource) -> bool {
+    let mut size = 0_u32;
+    unsafe { resource.GetPrivateData(&KEY, &raw mut size, None) }.is_ok()
+}
+
 /// Takes back `cut`, which the device refused to place a buffer at, and
 /// keeps its memory refused from now on, its buffers committed again.
 pub fn refuse(cut: Cut) {
@@ -725,6 +732,18 @@ pub fn figures(place: Place) -> Figures {
 /// What the table of named buffers of `place` holds.
 pub fn named_figures(place: Place) -> Figures {
     lock_in(place, true).figures()
+}
+
+/// The bytes of the kept heaps of `place` the ledger does not count: every
+/// heap for lists whole, and the named heaps less the pieces named buffers
+/// hold, which the ledger counts at the lines that asked for them.
+pub fn kept_bytes(place: Place) -> u64 {
+    let lists = figures(place);
+    let named = named_figures(place);
+    u64::try_from(lists.heaps + named.heaps)
+        .unwrap_or(u64::MAX)
+        .saturating_mul(HEAP)
+        .saturating_sub(named.held)
 }
 
 /// Heaps made and let go so far, buffers the device refused to place, and
