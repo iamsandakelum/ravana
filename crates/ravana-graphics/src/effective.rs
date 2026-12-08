@@ -262,7 +262,7 @@ fn lines(effective: &Effective) -> Vec<Line> {
             "upscaling: the game's own, its FidelityFX upscaling answered by DLSS at the Series S's own sizes, through NVIDIA Streamline",
         ),
         (None, Upscaling::Game, Upscaling::Fsr(_)) => Line::tells(
-            "upscaling: the game's own, its FidelityFX upscaling answered by AMD FSR at the Series S's own sizes, through AMD's FidelityFX",
+            "upscaling: the game's own, its FidelityFX upscaling answered by AMD FSR at the Series S's own sizes, through AMD's FidelityFX, as DLSS does not run here",
         ),
         (None, _, Upscaling::Dlss(mode)) => Line::tells(format!(
             "upscaling: DLSS {}, through NVIDIA Streamline",
@@ -557,7 +557,7 @@ mod tests {
         assert_eq!(
             lines(&fsr),
             [Line::tells(
-                "upscaling: the game's own, its FidelityFX upscaling answered by AMD FSR at the Series S's own sizes, through AMD's FidelityFX"
+                "upscaling: the game's own, its FidelityFX upscaling answered by AMD FSR at the Series S's own sizes, through AMD's FidelityFX, as DLSS does not run here"
             )]
         );
         let dlss = game(Some(Upscaling::Dlss(DlssMode::Quality)));

@@ -1138,8 +1138,9 @@ fn closed(
 }
 
 /// Shows the title's present `present`, as platform's `PresentX` hook gives
-/// it (spec 04 3.11.1), counting it in the frame meter first, shown or not,
-/// and noting its moment for the panels while one shows:
+/// it (spec 04 3.11.1), counting it in the frame meter and the frame records
+/// first, shown or not, and noting its moment for the panels while one
+/// shows:
 /// its base's PC copy, with its interface plane's when it has one, each
 /// read in the state its tracking gives and left in it, the copies kept
 /// until the card is past the present's list. A base without a PC copy shows
@@ -1149,6 +1150,7 @@ fn closed(
 pub fn show_present(present: &Present) -> bool {
     let now = Instant::now();
     meter::count(now, WINDOW.load(Ordering::Acquire));
+    super::frame_records::presented(present.frame, now);
     overlay::presented(now);
     let Some((base, shown, format, view)) = present.base.and_then(plane) else {
         if !NO_COPY_SAID.swap(true, Ordering::Relaxed) {

@@ -16,10 +16,11 @@
 //! AMD's libraries are loaded beside DLSS's too, and AMD's frame generation
 //! runs on its own swap chain from the inputs of either's upscalings,
 //! [`fsr_frames`]. With the game's own upscaler asked on a Series S, whose
-//! game takes its FidelityFX path, AMD's FSR answers those dispatches in
-//! place of the console's network where AMD's files are here, else DLSS
-//! where its files are and the card runs it, both at the console's own
-//! sizes; `RAVANA_CONSOLE_FSR4=1` keeps the network.
+//! game takes its FidelityFX path, DLSS answers those dispatches in place
+//! of the console's network where its files are here and the card runs it,
+//! else AMD's FSR where AMD's files are, both at the console's own sizes;
+//! `RAVANA_CONSOLE_FSR4=1` puts the network ahead of AMD's FSR, and `2`
+//! keeps it where DLSS would answer too.
 
 pub mod generation;
 
@@ -46,7 +47,7 @@ use std::sync::OnceLock;
 
 use ravana_core::Console;
 use ravana_core::graphics::{DlssMode, FrameGeneration, FrameKind, FsrMode, Upscaling};
-use ravana_core::switches::{Flag, Rule};
+use ravana_core::switches::Number;
 use windows::Win32::Graphics::Direct3D12::{ID3D12CommandQueue, ID3D12Device};
 use windows::Win32::Graphics::Dxgi::IDXGISwapChain3;
 use windows::core::Interface;
@@ -75,9 +76,34 @@ static STARTED: OnceLock<Result<(), &'static str>> = OnceLock::new();
 /// to: nothing in the way, or the reason.
 static GENERATING: OnceLock<Result<(), &'static str>> = OnceLock::new();
 
-/// Keeps the console's own FidelityFX upscaling on a Series S, its network
-/// run on the card, where AMD FSR or DLSS would answer it.
-static CONSOLE_NETWORK: Flag = Flag::new("RAVANA_CONSOLE_FSR4", Rule::OnlyIfOne);
+/// `RAVANA_CONSOLE_FSR4`: where the console's own FidelityFX upscaling, its
+/// network run on the card, answers on a Series S: unset, last; 1, where
+/// DLSS does not run, ahead of AMD FSR; 2, always.
+static CONSOLE_NETWORK: Number = Number::new("RAVANA_CONSOLE_FSR4");
+
+/// Where the console's own network stands among the answers to a Series
+/// S's own upscaling.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Network {
+    /// Only where neither DLSS nor AMD FSR starts.
+    Last,
+    /// Where DLSS does not run, ahead of AMD FSR.
+    BeforeFsr,
+    /// Always, where DLSS would answer too, for comparing the two.
+    Always,
+}
+
+impl Network {
+    /// The place `RAVANA_CONSOLE_FSR4` set to `value` asks for: 1 ahead of
+    /// AMD FSR, 2 always, anything else last.
+    const fn of(value: Option<i64>) -> Self {
+        match value {
+            Some(1) => Self::BeforeFsr,
+            Some(2) => Self::Always,
+            _ => Self::Last,
+        }
+    }
+}
 
 /// What answers the game's own upscaling in place of the console's
 /// network, once started.
@@ -116,20 +142,32 @@ pub fn start(home: &Path, asked: Upscaling, frames: FrameGeneration) {
 
 /// The game's own upscaling asked: what answers it on this console, from
 /// the files under `home`, DLSS with its frame generation when `wanted`
-/// names it, and how its start went; the game's own with [`NOT_ASKED`]
-/// where nothing does.
+/// names it, and how its start went, with a line on a Series S saying why
+/// DLSS did not answer where something else does; the game's own with
+/// [`NOT_ASKED`] where nothing does.
 fn game_answered(home: &Path, wanted: Option<FrameKind>) -> (Upscaling, Result<(), &'static str>) {
     let amd = ffx::folder(home);
     let nvidia = library::folder(home);
+    let console = crate::console();
+    let network = Network::of(CONSOLE_NETWORK.get());
+    let passed = std::cell::Cell::new(None);
     let answer = answer(
-        crate::console(),
-        CONSOLE_NETWORK.on(),
-        || ffx::fetched(&amd) && ffx::start(&amd).is_ok(),
+        console,
+        network,
         || {
-            library::fetched(&nvidia)
-                && library::start(&nvidia, wanted == Some(FrameKind::Dlss)).is_ok()
+            let started = if library::fetched(&nvidia) {
+                library::start(&nvidia, wanted == Some(FrameKind::Dlss))
+            } else {
+                Err(library::NOT_FETCHED)
+            };
+            passed.set(started.err());
+            started.is_ok()
         },
+        || ffx::fetched(&amd) && ffx::start(&amd).is_ok(),
     );
+    if console == Console::SeriesS {
+        tell_answer(answer, network, passed.get());
+    }
     match answer {
         Some(upscaling) => {
             let _ = ANSWERED.set(upscaling);
@@ -139,31 +177,57 @@ fn game_answered(home: &Path, wanted: Option<FrameKind>) -> (Upscaling, Result<(
     }
 }
 
+/// Tells on a Series S why its own upscaling is answered by `answer` rather
+/// than DLSS, with the console's network at `network` and DLSS passed over
+/// for `passed`: nothing where DLSS answers.
+fn tell_answer(answer: Option<Upscaling>, network: Network, passed: Option<&'static str>) {
+    let dlss = passed.unwrap_or("not tried");
+    match (answer, network) {
+        (Some(Upscaling::Dlss(_)), _) => {}
+        (Some(_), _) => {
+            tracing::info!(target: "d3d12", dlss, "the game's own upscaling on a Series S: DLSS does not answer it here, so AMD FSR does");
+        }
+        (None, Network::Always) => {
+            tracing::info!(target: "d3d12", "the game's own upscaling on a Series S: the console's own network runs on the card, as RAVANA_CONSOLE_FSR4=2 asks");
+        }
+        (None, Network::BeforeFsr) => {
+            tracing::info!(target: "d3d12", dlss, "the game's own upscaling on a Series S: DLSS does not answer it here, so the console's own network runs on the card, ahead of AMD FSR as RAVANA_CONSOLE_FSR4=1 asks");
+        }
+        (None, Network::Last) => {
+            tracing::info!(target: "d3d12", dlss, "the game's own upscaling on a Series S: neither DLSS nor AMD FSR answers it here, so the console's own network runs on the card");
+        }
+    }
+}
+
 /// What answers the game's own upscaling on `console` in place of the
 /// console's network: on a Series S, whose game takes its FidelityFX path
 /// at its own sizes, a render of two thirds of its output each way at
-/// most, AMD FSR where its start, `fsr`, goes through, else DLSS where its
-/// start, `dlss`, does, each in its mode for that share; none where `keep`
-/// holds the console's network, where neither starts, and on a Series X,
-/// whose game draws through its own upscaler there. Nothing is started
-/// that is not needed.
+/// most, DLSS where its start, `dlss`, goes through, as the card runs it;
+/// else, with the network last, AMD FSR where its start, `fsr`, does, each
+/// in its mode for that share; none where the network stands ahead of AMD
+/// FSR and DLSS does not start, where the network is kept always, where
+/// neither starts, and on a Series X, whose game draws through its own
+/// upscaler there. Nothing is started that is not needed.
 fn answer(
     console: Console,
-    keep: bool,
-    fsr: impl FnOnce() -> bool,
+    network: Network,
     dlss: impl FnOnce() -> bool,
+    fsr: impl FnOnce() -> bool,
 ) -> Option<Upscaling> {
-    if console != Console::SeriesS || keep {
+    if console != Console::SeriesS || network == Network::Always {
         return None;
     }
-    if fsr() {
-        return Some(Upscaling::Fsr(FsrMode::Quality));
+    if dlss() {
+        return Some(Upscaling::Dlss(DlssMode::Quality));
     }
-    dlss().then_some(Upscaling::Dlss(DlssMode::Quality))
+    if network == Network::BeforeFsr {
+        return None;
+    }
+    fsr().then_some(Upscaling::Fsr(FsrMode::Quality))
 }
 
 /// What answers the game's own upscaling in place of the console's
-/// network, AMD FSR or DLSS at the console's own sizes; none where the
+/// network, DLSS or AMD FSR at the console's own sizes; none where the
 /// game's own runs as it is or another was asked.
 pub fn answered() -> Option<Upscaling> {
     ANSWERED.get().copied()
@@ -257,18 +321,22 @@ pub fn shut_down() {
 /// Tells, over `frames` frames, the upscalings DLSS recorded, those of them
 /// with the scene jittered, with the card over its budget and sharpened by
 /// NIS, those it failed to record and scaled plainly, and those left to the
-/// game's own; with FSR, the upscalings AMD's recorded, failed, scaled
-/// plainly and left, and the errors AMD's runtime said; then the presents
-/// of the frame generation that runs; nothing while neither runs and none
-/// were left.
+/// game's own, with the second's resets, the jitter's least and most and the
+/// dispatches' frame times' least and most; with FSR, the upscalings AMD's recorded, failed, scaled
+/// plainly and left, and the errors AMD's runtime said; with either, the
+/// upscalings whose history the Series X console's field-of-view rule
+/// started again; then the presents of the frame generation that runs;
+/// nothing while neither runs and none were left.
 #[expect(
     clippy::cast_precision_loss,
     reason = "counts of upscalings a few seconds long are exact in a float"
 )]
 pub fn line(frames: u64) {
     let [taken, failed, scaled, over_budget, jittered] = record::counts_since();
+    let spread = record::spread_since();
     let sharpened = sharpen::sharpened_since();
     let left = fidelityfx::left_since();
+    let fov_resets = fidelityfx::fov_resets_since();
     if started().is_err() && left == 0 {
         return;
     }
@@ -284,6 +352,7 @@ pub fn line(frames: u64) {
             failed = format_args!("{:.2}", per(fsr_failed + failed)),
             scaled = format_args!("{:.2}", per(scaled)),
             left_to_the_game = format_args!("{:.2}", per(left)),
+            fov_resets,
             amd_errors = ffx::errors_since(),
             "FSR upscalings per frame"
         );
@@ -297,6 +366,10 @@ pub fn line(frames: u64) {
             failed = format_args!("{:.2}", per(failed)),
             scaled = format_args!("{:.2}", per(scaled)),
             left_to_the_game = format_args!("{:.2}", per(left)),
+            resets = spread.resets,
+            fov_resets,
+            jitter = %spread.jitter_words(),
+            frame_ms = %spread.frame_ms_words(),
             "DLSS upscalings per frame"
         );
     }

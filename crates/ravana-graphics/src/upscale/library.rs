@@ -233,7 +233,9 @@ fn wide(path: &Path) -> Vec<u16> {
 /// Loads Streamline from `folder`, starts it for DLSS, and with
 /// `generation` for frame generation too, and asks whether the chosen card
 /// runs them, spec 09 3.20 steps 2 to 9; the reason when DLSS cannot run.
-/// Called once, before the host device is made.
+/// Streamline started on a card that does not run DLSS is shut down again,
+/// so nothing of it takes the device another upscaler runs on. Called once,
+/// before the host device is made.
 ///
 /// # Errors
 ///
@@ -269,7 +271,10 @@ pub fn start(folder: &Path, generation: bool) -> Result<(), &'static str> {
     let library = LIBRARY.get_or_init(|| library);
     let supported = card_runs(library, abi::DLSS, "DLSS Super Resolution");
     tell_needs(library, supported.is_ok());
-    supported?;
+    if let Err(why) = supported {
+        shut_down();
+        return Err(why);
+    }
     if generation {
         let runs = card_runs(library, abi::GENERATION, "DLSS Frame Generation").is_ok()
             && card_runs(library, abi::REFLEX, "Reflex").is_ok();

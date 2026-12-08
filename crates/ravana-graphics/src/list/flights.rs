@@ -1023,6 +1023,12 @@ fn relay() {
             u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX),
             Ordering::Relaxed,
         );
+        if slot == 4 {
+            crate::output::frame_records::add(
+                crate::output::frame_records::Event::Card,
+                started.elapsed(),
+            );
+        }
     }
 }
 

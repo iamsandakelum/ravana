@@ -300,6 +300,10 @@ pub fn make_resident(
         device.MakeResident(&[Some(object.clone())])
     })?;
     let micros = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+    crate::output::frame_records::add(
+        crate::output::frame_records::Event::Resident,
+        started.elapsed(),
+    );
     let (calls, total, longest) = RESIDENT.add(micros);
     MADE[maker as usize].fetch_add(1, Ordering::Relaxed);
     SECOND[maker as usize][0].fetch_add(1, Ordering::Relaxed);
@@ -581,6 +585,10 @@ impl MappedWait {
             SHARED.fetch_add(1, Ordering::Relaxed);
         }
         let micros = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+        crate::output::frame_records::add(
+            crate::output::frame_records::Event::Mapping,
+            started.elapsed(),
+        );
         SECOND_MAPPED[0].fetch_add(1, Ordering::Relaxed);
         SECOND_MAPPED[1].fetch_add(micros, Ordering::Relaxed);
         count_ahead(1);

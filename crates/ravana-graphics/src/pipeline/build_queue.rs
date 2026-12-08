@@ -930,6 +930,12 @@ fn within<'a>(
         record.wait(Some(left))
     };
     settle(cell, frame, (reserved, started.elapsed().min(left)), shared);
+    if !left.is_zero() {
+        crate::output::frame_records::add(
+            crate::output::frame_records::Event::Pipeline,
+            started.elapsed(),
+        );
+    }
     if made.is_none() {
         BEING_MADE[kind.index()].fetch_add(1, Ordering::Relaxed);
         if !BEING_MADE_SAID.swap(true, Ordering::Relaxed) {
