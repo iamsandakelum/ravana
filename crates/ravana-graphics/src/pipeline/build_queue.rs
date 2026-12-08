@@ -143,6 +143,22 @@ static BURSTS: AtomicUsize = AtomicUsize::new(0);
 /// Workers for bursts started so far, which numbers them.
 static BURSTS_STARTED: AtomicU64 = AtomicU64::new(0);
 
+/// Adds workers while the title is held for pipelines: unless `0`.
+static HOLD_WORKERS: Flag = Flag::new("RAVANA_HOLD_WORKERS", Rule::OnUnlessZero);
+
+/// Holds until built going on now.
+static HOLDS: AtomicUsize = AtomicUsize::new(0);
+
+/// Workers added for a hold of the title running now.
+static HOLD_RUNNING: AtomicUsize = AtomicUsize::new(0);
+
+/// Workers added for holds started so far, which numbers them.
+static HOLD_STARTED: AtomicU64 = AtomicU64::new(0);
+
+/// How often a worker added for a hold that finds nothing to make looks
+/// again.
+const HOLD_LOOK: Duration = Duration::from_millis(20);
+
 /// What a frame spent of a wait budget.
 #[derive(Debug, Clone, Copy)]
 struct Spent {
@@ -551,7 +567,7 @@ fn workers() -> usize {
         crate::output::meter::add_speaker(speak);
         super::history::keep_written();
         if super::history::cold_start() {
-            crate::output::hold::hold_on_first_start(waiting);
+            crate::output::hold::hold_on_first_start(waiting, raise_for_hold);
         }
         started
     })
@@ -628,6 +644,91 @@ fn add_burst() -> bool {
         BURSTS.fetch_sub(1, Ordering::AcqRel);
     }
     spawned.is_ok()
+}
+
+/// Workers a hold of the title adds to `general` ones on `logical`
+/// processors: as many as bring them to three quarters of the processors,
+/// none where the general workers are as many already.
+pub const fn hold_workers_wanted(logical: usize, general: usize) -> usize {
+    (logical * 3 / 4).saturating_sub(general)
+}
+
+/// The most slow records the workers added for a hold make at once on
+/// `logical` processors: a quarter of them, never fewer than the general
+/// workers' `base`.
+pub fn hold_slow_limit(logical: usize, base: usize) -> usize {
+    (logical / 4).max(base)
+}
+
+/// Whether the title is held for pipelines now: a hold until built going
+/// on, or a first start's frames held.
+fn title_held() -> bool {
+    HOLDS.load(Ordering::Acquire) > 0 || crate::output::hold::holding()
+}
+
+/// T9 F7: starts the workers a hold of the title adds, as many as are
+/// wanted and not running yet, at the general workers' priority; each
+/// makes queued records, slow ones while fewer than its own limit are
+/// made, as long as the title is held, and then ends. None with
+/// `RAVANA_HOLD_WORKERS=0`.
+fn raise_for_hold() {
+    if !HOLD_WORKERS.on() {
+        return;
+    }
+    let logical = std::thread::available_parallelism().map_or(1, usize::from);
+    let wanted = hold_workers_wanted(logical, GENERAL.load(Ordering::Acquire));
+    let slow = hold_slow_limit(logical, slow_limit(logical, SLOW.on()));
+    let level = if LOWEST.on() { -2 } else { -1 };
+    let mut started = 0_usize;
+    while HOLD_RUNNING
+        .try_update(Ordering::AcqRel, Ordering::Acquire, |running| {
+            (running < wanted).then_some(running + 1)
+        })
+        .is_ok()
+    {
+        let number = HOLD_STARTED.fetch_add(1, Ordering::Relaxed);
+        let spawned = std::thread::Builder::new()
+            .name(format!("ravana pipelines hold {number}"))
+            .spawn(move || {
+                let _ = ravana_sys::cpu::set_current_thread_level(level);
+                serve_hold(
+                    title_held,
+                    || QUEUE.pop(false, slow),
+                    |record| make_taken(&record),
+                    HOLD_LOOK,
+                );
+                HOLD_RUNNING.fetch_sub(1, Ordering::AcqRel);
+            });
+        if spawned.is_err() {
+            HOLD_RUNNING.fetch_sub(1, Ordering::AcqRel);
+            break;
+        }
+        started += 1;
+    }
+    if started > 0 {
+        tracing::info!(target: "pipelines", started, slow = slow.min(64), "workers added while the title is held for pipelines");
+    }
+}
+
+/// Makes what `pop` gives with `make` while `held` says the title is held,
+/// looking again every `look` while it gives nothing; how many it made.
+fn serve_hold<T>(
+    held: impl Fn() -> bool,
+    pop: impl Fn() -> Option<T>,
+    make: impl Fn(T),
+    look: Duration,
+) -> usize {
+    let mut count = 0;
+    while held() {
+        match pop() {
+            Some(item) => {
+                make(item);
+                count += 1;
+            }
+            None => std::thread::sleep(look),
+        }
+    }
+    count
 }
 
 /// Publishes `result` as `record`'s and ends its slow build if it was one;
@@ -745,14 +846,19 @@ pub struct Hold {
 }
 
 /// Holds the calling thread until no record is queued for making, or
-/// `longest` has passed, looking again every 50 ms.
+/// `longest` has passed, looking again every 50 ms; the title counts as
+/// held meanwhile, so workers are added while it lasts.
 pub fn hold_until_built(longest: Duration) -> Hold {
-    hold_with(
+    HOLDS.fetch_add(1, Ordering::AcqRel);
+    raise_for_hold();
+    let hold = hold_with(
         queued,
         made_so_far,
         longest,
         (HOLD_STEP, std::thread::sleep),
-    )
+    );
+    HOLDS.fetch_sub(1, Ordering::AcqRel);
+    hold
 }
 
 /// [`hold_until_built`] on the counts `queued` and `made` give, sleeping
@@ -1057,8 +1163,9 @@ mod tests {
     use std::time::Instant;
 
     use super::{
-        Held, Kind, MOST_HELD, Queue, Spent, burst_wanted, general_workers, hold_left, hold_with,
-        per_frame, reserve, settle, slow_limit, within,
+        Held, Kind, MOST_HELD, Queue, Spent, burst_wanted, general_workers, hold_left,
+        hold_slow_limit, hold_with, hold_workers_wanted, per_frame, reserve, serve_hold, settle,
+        slow_limit, within,
     };
     use crate::list::object::{List, make_list};
     use crate::list::state::{draw, set_pipeline};
@@ -1137,6 +1244,53 @@ mod tests {
         assert_eq!(slow_limit(32, true), 4);
         assert_eq!(slow_limit(2, true), 1);
         assert_eq!(slow_limit(2, false), usize::MAX);
+    }
+
+    /// T9 F7: a hold of the title adds workers until three quarters of the
+    /// logical processors make pipelines, 16 beside 8 on 32, none where the
+    /// general workers are as many; they make slow records while fewer than
+    /// a quarter of the processors are, never fewer than the general rule.
+    #[test]
+    fn counts_workers_added_for_a_hold() {
+        assert_eq!(hold_workers_wanted(32, 8), 16);
+        assert_eq!(hold_workers_wanted(16, 8), 4);
+        assert_eq!(hold_workers_wanted(8, 6), 0);
+        assert_eq!(hold_workers_wanted(4, 20), 0);
+        assert_eq!(hold_slow_limit(32, slow_limit(32, true)), 8);
+        assert_eq!(hold_slow_limit(8, 4), 4);
+        assert_eq!(hold_slow_limit(32, usize::MAX), usize::MAX);
+    }
+
+    /// A worker added for a hold makes what it is given while the title is
+    /// held, waits while nothing is queued, and ends once the hold does,
+    /// leaving the rest queued.
+    #[test]
+    fn workers_added_for_a_hold_end_with_it() {
+        use std::sync::atomic::Ordering;
+
+        let queued = Mutex::new((0..5).collect::<Vec<u32>>());
+        let made = Mutex::new(Vec::new());
+        let looks = AtomicU64::new(0);
+        let count = serve_hold(
+            || looks.fetch_add(1, Ordering::Relaxed) < 4,
+            || queued.lock().unwrap().pop(),
+            |item| made.lock().unwrap().push(item),
+            Duration::from_millis(1),
+        );
+        assert_eq!(count, 4);
+        assert_eq!(*made.lock().unwrap(), [4, 3, 2, 1]);
+        assert_eq!(*queued.lock().unwrap(), [0]);
+        let empty: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+        let looks = AtomicU64::new(0);
+        let started = Instant::now();
+        let none = serve_hold(
+            || looks.fetch_add(1, Ordering::Relaxed) < 3,
+            || empty.lock().unwrap().pop(),
+            |_| {},
+            Duration::from_millis(5),
+        );
+        assert_eq!(none, 0);
+        assert!(started.elapsed() >= Duration::from_millis(15));
     }
 
     /// Spec 09 case 10: a promotion leaves the early entry behind; pops
