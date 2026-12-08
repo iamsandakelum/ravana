@@ -26,9 +26,9 @@ use ravana_core::switches::{Flag, Rule};
 use ravana_sys::power::PowerSource;
 
 use super::{
-    ARCHIVE, BOOK_FOLDER, BOOK_PIPELINES, Card, Mode, Options, Order, Places, SAMPLER_ORDER, WORDS,
-    Work, book_records, book_source, fingerprint, marks_of, names, pending_of, plans, shipped,
-    stages, structures_kept, taken_keys, with_runtime, with_structures,
+    ARCHIVE, BOOK_FOLDER, BOOK_PIPELINES, Card, Mode, Options, Order, Places, SAMPLER_ORDER,
+    WARMING, WORDS, Work, book_records, book_source, fingerprint, marks_of, names, pending_of,
+    plans, shipped, stages, structures_kept, taken_keys, with_runtime, with_structures,
 };
 use crate::run::Prepared;
 
@@ -300,6 +300,7 @@ fn during(ready: &Ready, quiet: &Quiet) -> Result<Played> {
     if !quiet.stopped() {
         work.build_ready(&readies, &lines)?;
     }
+    let _ = std::fs::remove_file(folder.join(WARMING));
     let mut played = Played::default();
     for shipping in shipping {
         let built = work.end_ship(shipping);

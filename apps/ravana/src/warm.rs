@@ -233,6 +233,11 @@ const BOOK_EARLY: &str = "early-pipelines.txt";
 /// processes makes them.
 const BOOK_SAMPLERS: &str = "static-samplers.txt";
 
+/// The file in the pipelines folder the warm while the game plays keeps the
+/// count of its records left in, for the game's figures: a number and a
+/// line's end, written whole every two seconds, gone once the warm ends.
+const WARMING: &str = "warming.txt";
+
 /// The mark a warm keeping host structures leaves once it has nothing
 /// left to build, the fingerprint it built for in it: ray tracing on the
 /// RT cores has had its pipelines built in this home.
@@ -1339,6 +1344,7 @@ impl Work<'_> {
         let start = |threads: usize, priority: u32| {
             start_builder(self.game, self.config, &group, (threads, priority, quiet))
         };
+        let warming = self.folder.join(WARMING);
         let pass = builders::Pass {
             books: readies.iter().map(|ready| &ready.shared).collect(),
             sizing,
@@ -1347,6 +1353,7 @@ impl Work<'_> {
             most: self.options.most.unwrap_or(usize::MAX),
             until: self.options.limit.map(|limit| Instant::now() + limit),
             quiet: self.quiet.as_ref(),
+            status: self.quiet.is_some().then_some(warming.as_path()),
         };
         match builders::run(&pass, items) {
             Some(why) => bail!(why),
