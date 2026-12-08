@@ -116,6 +116,7 @@ pub(super) const fn told() -> Told {
         passes: Some(Passes {
             ms: 31.5,
             slots: 45_757.0,
+            everywhere: 0.4,
         }),
         landings: Some(Landings {
             count: 20.4,

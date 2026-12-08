@@ -712,7 +712,9 @@ fn draws(
 /// for each not told: the write watch's kernel calls outside the
 /// submissions' queries, milliseconds a frame with the caller whose calls
 /// took most; the heap buffer passes' milliseconds a frame with the slots
-/// they looked at; the read-back objects' landings a frame and their
+/// they looked at, and the memory table's moves over all memory a second,
+/// after each of which a pass by events looks at a sixteenth; the
+/// read-back objects' landings a frame and their
 /// milliseconds, and the closes of locks on them the game's threads judged
 /// a frame with theirs; the relay's milliseconds a frame landing flights with the
 /// lag to their signals; the line's milliseconds a frame waiting while
@@ -739,6 +741,10 @@ fn off_line(panel: &mut Panel, told: &Told) {
         right
     });
     panel.row("BUFFER PASS", passes);
+    let everywhere = told.passes.map_or_else(dash, |passes| {
+        value(&format!("{:.1}", passes.everywhere), VALUE, " A SECOND")
+    });
+    panel.row("MOVES EVERYWHERE", everywhere);
     let landings = told.landings.map_or_else(dash, |landings| {
         value(
             &format!("{:.1}", landings.count),
@@ -1377,6 +1383,7 @@ mod tests {
             joined(right_of(&told, "BUFFER PASS")),
             "31.5 MS · 45,757 SLOTS"
         );
+        assert_eq!(joined(right_of(&told, "MOVES EVERYWHERE")), "0.4 A SECOND");
         assert_eq!(
             joined(right_of(&told, "READ-BACKS")),
             "20.4 A FRAME · 1.3 MS"

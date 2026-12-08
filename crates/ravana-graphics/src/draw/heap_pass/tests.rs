@@ -413,3 +413,83 @@ fn part_masks_pick_their_parts() {
         }
     }
 }
+
+/// The slots by memory: a move names the slots whose memory it meets and
+/// no other, one ending where a slot's memory starts or starting where it
+/// ends naming none; several moves at once name what each meets; a slot
+/// that reads other memory is named by that and not by what it read, one
+/// reading none by nothing; a row's bounds widen as its slots read memory
+/// further out and narrow to what they read now once a move looks through
+/// it, a row reading none met by nothing; a slot past the last reading
+/// none adds no row.
+#[test]
+fn slots_by_memory_name_what_moves_meet() {
+    let mut by = super::by_memory::ByMemory::default();
+    for slot in 0..130_u32 {
+        by.place(slot, Some((0x10_0000 + u64::from(slot) * 0x1000, 0x1000)));
+    }
+    assert_eq!(by.named_by(&[(0x10_3000, 0x1000)]), [3]);
+    assert_eq!(by.named_by(&[(0x10_3800, 1)]), [3]);
+    assert_eq!(by.named_by(&[(0x10_3fff, 2)]), [3, 4]);
+    assert_eq!(
+        by.named_by(&[(0x10_0000 + 130 * 0x1000, 0x1000)]),
+        Vec::<u32>::new()
+    );
+    assert_eq!(by.named_by(&[(0x0f_f000, 0x1000)]), Vec::<u32>::new());
+    assert_eq!(
+        by.named_by(&[
+            (0x10_1000, 0x1000),
+            (0x10_2000, 0x1000),
+            (0x10_4000 + 64 * 0x1000, 1)
+        ]),
+        [1, 2, 68]
+    );
+    by.place(3, Some((0x90_0000, 0x100)));
+    by.place(70, None);
+    assert_eq!(by.named_by(&[(0x10_3000, 0x1000)]), Vec::<u32>::new());
+    assert_eq!(by.named_by(&[(0x90_0080, 4)]), [3]);
+    assert_eq!(
+        by.named_by(&[(0x10_0000 + 70 * 0x1000, 0x1000)]),
+        Vec::<u32>::new()
+    );
+    assert_eq!(by.rows()[0], (0x10_0000, 0x90_0100));
+    by.place(3, Some((0x10_3000, 0x1000)));
+    assert_eq!(by.rows()[0], (0x10_0000, 0x90_0100));
+    assert_eq!(by.named_by(&[(0x10_0000, 0x40_0000)]).len(), 129);
+    assert_eq!(by.rows()[0], (0x10_0000, 0x10_0000 + 64 * 0x1000));
+    by.place(200, None);
+    assert_eq!(by.rows().len(), 3);
+    by.place(128, None);
+    by.place(129, None);
+    assert_eq!(
+        by.named_by(&[(0x10_0000 + 129 * 0x1000, 1)]),
+        Vec::<u32>::new()
+    );
+    assert_eq!(by.rows()[2], (u64::MAX, 0));
+    assert_eq!(by.named_by(&[(0, u64::MAX)]).len(), 127);
+}
+
+/// Changes handed over are named by the next move whether a helper placed
+/// them yet or not, in the order handed: a slot that moved is named by
+/// what it reads now and not by what it read, one that reads none by
+/// nothing, over many hands placed meanwhile.
+#[test]
+fn handed_changes_are_named_in_order() {
+    let placing = Arc::new(super::by_memory::Placing::default());
+    placing.hand(vec![
+        (5, Some((0x20_0000, 0x1000))),
+        (9, Some((0x30_0000, 0x1000))),
+    ]);
+    placing.hand(vec![(5, Some((0x40_0000, 0x1000))), (9, None)]);
+    assert_eq!(placing.named_by(&[(0x20_0000, 0x1000)]), Vec::<u32>::new());
+    assert_eq!(placing.named_by(&[(0x40_0000, 1)]), [5]);
+    assert_eq!(placing.named_by(&[(0x30_0000, 0x1000)]), Vec::<u32>::new());
+    for round in 0..64_u64 {
+        placing.hand(vec![(7, Some((0x50_0000 + round * 0x1000, 0x1000)))]);
+    }
+    assert_eq!(placing.named_by(&[(0x50_0000 + 63 * 0x1000, 1)]), [7]);
+    assert_eq!(
+        placing.named_by(&[(0x50_0000, 62 * 0x1000)]),
+        Vec::<u32>::new()
+    );
+}

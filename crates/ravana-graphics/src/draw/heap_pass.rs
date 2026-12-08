@@ -20,7 +20,7 @@
 //! the list for every range it knows, joined by copy, to be brought up to
 //! date; `RAVANA_HEAP_SPREAD=0` looks at all of them every time, and
 //! `RAVANA_BUFFER_KEEP=1` keeps a slot's range while what it rests on
-//! stands. With `RAVANA_PASS_EVENTS=1` it looks only at the
+//! stands. With `RAVANA_PASS_EVENTS`, on unless 0, it looks only at the
 //! slots something named since its last pass: the title wrote them, or
 //! the memory table's answers moved over the memory their views read, a
 //! buffer object made or released among them; at all of them at the
@@ -42,7 +42,7 @@
 //! that fit 256 KiB, 512 a pass, and grow once there is room, and a cut's
 //! burst of due slots takes three times the pass's time and bytes.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
@@ -128,7 +128,7 @@ fn looks_wide() -> bool {
 static HEAP_SPREAD: Flag = Flag::new("RAVANA_HEAP_SPREAD", Rule::OnUnlessZero);
 
 /// Whether the buffer pass looks only at the slots events named since its
-/// last pass: `RAVANA_PASS_EVENTS`, only with 1; else a sixteenth in turn
+/// last pass: `RAVANA_PASS_EVENTS`, on unless 0; else a sixteenth in turn
 /// besides those made.
 #[cfg_attr(
     test,
@@ -137,7 +137,7 @@ static HEAP_SPREAD: Flag = Flag::new("RAVANA_HEAP_SPREAD", Rule::OnUnlessZero);
         reason = "tests look by events unless each test says otherwise"
     )
 )]
-static PASS_EVENTS: Flag = Flag::new("RAVANA_PASS_EVENTS", Rule::OnlyIfOne);
+static PASS_EVENTS: Flag = Flag::new("RAVANA_PASS_EVENTS", Rule::OnUnlessZero);
 
 /// Whether a pass looking by events looks at a sixteenth in turn as well
 /// and counts each change it finds there that no event named:
@@ -157,8 +157,8 @@ thread_local! {
         const { std::cell::Cell::new((true, false)) };
 }
 
-/// Whether the buffer pass looks by events, `RAVANA_PASS_EVENTS` only with
-/// 1; in tests as the test on the thread says.
+/// Whether the buffer pass looks by events, `RAVANA_PASS_EVENTS` on unless
+/// 0; in tests as the test on the thread says.
 fn by_events() -> bool {
     #[cfg(test)]
     {
@@ -671,34 +671,29 @@ struct BufferSlots {
     looked: HashMap<u32, keep::Looked>,
     /// While ranges are kept, the ranges joined by copy.
     joined: Option<keep::Joined>,
-    /// The title memory each slot's view reads, `[start, end)`, where it
-    /// reads any.
-    memory_of: HashMap<u32, (u64, u64)>,
-    /// The slots by the title memory their views read, by its first
-    /// address and the slot, with the address past its end: those to look
-    /// at again where the answers move over that memory.
-    by_memory: BTreeMap<(u64, u32), u64>,
-    /// The most title memory a slot's view reads, so a move is looked up
-    /// that far back.
-    longest: u64,
+    /// The slots whose views read other memory than when last found, with
+    /// that memory, in the order found, for the heap's slots by memory;
+    /// kept only while the pass looks by events.
+    unplaced: Vec<by_memory::Change>,
 }
 
 impl BufferSlots {
     /// Notes that slot `slot` reads `range`, its view reading the title
     /// memory `memory`, `(start, bytes)`, from the record and rest `looked`
-    /// when it may be kept: the joined ranges kept in step, and the slot
-    /// kept by the memory its view reads.
+    /// when it may be kept: the joined ranges kept in step, and, while the
+    /// pass looks by events, `indexed`, the slot listed to be kept by the
+    /// memory its view reads, unless what it was last found from read that
+    /// memory, by which it was kept then.
     fn put(
         &mut self,
         (slot, memory): (u32, Option<(u64, u64)>),
-        range: Option<Range>,
-        looked: Option<keep::Looked>,
+        (range, looked): (Option<Range>, Option<keep::Looked>),
+        indexed: bool,
     ) {
         let old = match range {
             Some(range) => self.ranges.insert(slot, range),
             None => self.ranges.remove(&slot),
         };
-        self.place(slot, memory);
         if let Some(joined) = self.joined.as_mut() {
             let new = self.ranges.get(&slot);
             if !keep::same_range(old.as_ref(), new) {
@@ -710,63 +705,13 @@ impl BufferSlots {
                 }
             }
         }
-        match looked {
-            Some(looked) => {
-                self.looked.insert(slot, looked);
-            }
-            None => {
-                self.looked.remove(&slot);
-            }
-        }
-    }
-
-    /// Keeps slot `slot` by the title memory its view reads, `(start,
-    /// bytes)`, none where it reads none, when it read other memory before.
-    fn place(&mut self, slot: u32, memory: Option<(u64, u64)>) {
-        let new = memory.map(|(start, bytes)| (start, start.saturating_add(bytes.max(1))));
-        let old = match new {
-            Some(span) => self.memory_of.insert(slot, span),
-            None => self.memory_of.remove(&slot),
+        let before = match looked {
+            Some(looked) => self.looked.insert(slot, looked),
+            None => self.looked.remove(&slot),
         };
-        if old == new {
-            return;
+        if indexed && before.is_none_or(|before| Some(before.memory) != memory) {
+            self.unplaced.push((slot, memory));
         }
-        if let Some((start, _)) = old {
-            self.by_memory.remove(&(start, slot));
-        }
-        if let Some((start, end)) = new {
-            self.by_memory.insert((start, slot), end);
-            self.longest = self.longest.max(end - start);
-        }
-    }
-
-    /// The slots the answers' moves over `moved`, `(start, bytes)` each,
-    /// name: those whose views read memory one meets, looked up by the
-    /// memory's first address from as far back as the most a view reads.
-    fn named_by(&self, moved: &[(u64, u64)]) -> Vec<u32> {
-        let mut spans: Vec<(u64, u64)> = moved
-            .iter()
-            .map(|&(start, bytes)| (start, start.saturating_add(bytes.max(1))))
-            .collect();
-        spans.sort_unstable();
-        let mut joined: Vec<(u64, u64)> = Vec::with_capacity(spans.len());
-        for (start, end) in spans {
-            match joined.last_mut() {
-                Some(last) if start <= last.1 => last.1 = last.1.max(end),
-                _ => joined.push((start, end)),
-            }
-        }
-        let mut named = Vec::new();
-        for (start, end) in joined {
-            let from = (start.saturating_sub(self.longest), 0);
-            named.extend(
-                self.by_memory
-                    .range(from..(end, 0))
-                    .filter(|&(_, &ends)| ends > start)
-                    .map(|(&(_, slot), _)| slot),
-            );
-        }
-        named
     }
 
     /// The ranges joined by copy, kept in step while `keeps`, else joined
@@ -804,6 +749,9 @@ pub struct HeapState {
     pub stamps: Stamps,
     /// What its buffer pass learnt, locked by the pass alone.
     buffers: Mutex<BufferSlots>,
+    /// Its buffer slots by the title memory their views read, for the pass
+    /// looking by events, placed on a helper.
+    placing: Arc<by_memory::Placing>,
     /// The frame of its last buffer pass, `u64::MAX` before the first.
     pass_frame: AtomicU64,
     /// The buffer passes begun.
@@ -843,6 +791,7 @@ impl HeapState {
             shadow,
             stamps: Stamps::new(slots),
             buffers: Mutex::new(BufferSlots::default()),
+            placing: Arc::default(),
             pass_frame: AtomicU64::new(u64::MAX),
             passes: AtomicU32::new(0),
             moves_heard: AtomicU64::new(0),
@@ -1396,6 +1345,10 @@ pub struct PassSwitches {
     /// `RAVANA_ANSWERS_BY_REGION`, and those trusted by their regions alone
     /// found again, `RAVANA_ANSWERS_BY_REGION_CHECK`.
     region: Checked,
+    /// Whether the pass looks by events, `RAVANA_PASS_EVENTS`, the slots
+    /// then kept by the memory their views read, and checks the events with
+    /// a sixteenth in turn, `RAVANA_PASS_EVENTS_CHECK`.
+    events: Checked,
 }
 
 impl PassSwitches {
@@ -1409,6 +1362,10 @@ impl PassSwitches {
             region: Checked {
                 on: crate::memory::table::by_region(),
                 checks: crate::memory::table::checks_by_region(),
+            },
+            events: Checked {
+                on: by_events(),
+                checks: events_checked(),
             },
         }
     }
@@ -1517,16 +1474,16 @@ fn seen_spread(
 
 /// The slots the buffer pass over the heap keeping `state` looks at in its
 /// `turn`, sorted, and of them those only the check of the events adds,
-/// sorted: by events, as `RAVANA_PASS_EVENTS` has it, the slots made since
-/// the last pass and those the memory table's moves since name, every
-/// buffer slot at a whole turn, and a sixteenth in turn when the moves
-/// since are not all known, a move everywhere among them, with the check a
-/// sixteenth in turn beside them; else those made and those of its turn.
+/// sorted: by events, as `events` says, the slots made since the last pass
+/// and those the memory table's moves since name, every buffer slot at a
+/// whole turn, and a sixteenth in turn when the moves since are not all
+/// known, a move everywhere among them, with the check a sixteenth in turn
+/// beside them; else those made and those of its turn.
 /// The moves are taken before anything is looked at, so one during the
 /// pass names its slots at the next.
-fn chosen_slots(state: &HeapState, turn: Turn) -> (Vec<u32>, Vec<u32>) {
+fn chosen_slots(state: &HeapState, turn: Turn, events: Checked) -> (Vec<u32>, Vec<u32>) {
     let mut look = state.changed_buffers.take_marked();
-    if !by_events() {
+    if !events.on {
         look.extend(
             state
                 .buffer_slots
@@ -1543,11 +1500,7 @@ fn chosen_slots(state: &HeapState, turn: Turn) -> (Vec<u32>, Vec<u32>) {
         _ if turn.whole => look.extend(state.buffer_slots.marked_in(u64::MAX)),
         Some(moved) if moved.is_empty() => {}
         Some(moved) => {
-            let named = state
-                .buffers
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .named_by(&moved);
+            let named = state.placing.named_by(&moved);
             phases::named(named.len());
             look.extend(named);
         }
@@ -1556,7 +1509,7 @@ fn chosen_slots(state: &HeapState, turn: Turn) -> (Vec<u32>, Vec<u32>) {
     look.sort_unstable();
     look.dedup();
     let mut swept = Vec::new();
-    if events_checked() && !turn.whole {
+    if events.checks && !turn.whole {
         swept = state
             .buffer_slots
             .marked_in(part_mask(false, turn.part))
@@ -1585,7 +1538,7 @@ fn find_spans(
     spread: Option<(&'static Host, usize)>,
 ) -> Asked {
     let mut phases = phases::Phases::begin();
-    let (look, swept) = chosen_slots(state, turn);
+    let (look, swept) = chosen_slots(state, turn, switches.events);
     let keeps = switches.keeps();
     let answers = crate::memory::table::answers();
     let todo = to_find(state, heap, (look, &swept), switches);
@@ -1621,11 +1574,17 @@ fn find_spans(
             phases::unheard(seen.slot);
         }
         let looked = seen.looked.filter(|_| range.is_some());
-        buffers.put((seen.slot, seen.memory), range, looked);
+        buffers.put(
+            (seen.slot, seen.memory),
+            (range, looked),
+            switches.events.on,
+        );
     }
     phases.noted();
     let spans = buffers.spans(keeps);
+    let unplaced = std::mem::take(&mut buffers.unplaced);
     drop(buffers);
+    state.placing.hand(unplaced);
     let mut objects: Vec<Arc<crate::memory::uploaded::Object>> = Vec::new();
     let mut seen: HashSet<usize> = HashSet::new();
     for (copy, _, _) in &spans {
@@ -2129,6 +2088,7 @@ pub unsafe fn texture_pass(
     served
 }
 
+mod by_memory;
 mod job;
 mod keep;
 mod phases;

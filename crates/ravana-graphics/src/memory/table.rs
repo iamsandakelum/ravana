@@ -136,12 +136,23 @@ fn regions(start: u64, length: u64) -> (u64, u64) {
     (start >> REGION_BITS, last >> REGION_BITS)
 }
 
+/// The moves of the answers over all memory since the buffer pass's line
+/// last took them.
+static MOVES_EVERYWHERE: AtomicU64 = AtomicU64::new(0);
+
 /// Notes that what [`find`] answers may have changed anywhere, right after
-/// the change is seen, which it orders before itself.
+/// the change is seen, which it orders before itself; counted.
 pub fn answers_moved() {
     let _moves = moves();
     let moved = ANSWERS.fetch_add(1, Ordering::AcqRel) + 1;
     EVERYWHERE.fetch_max(moved, Ordering::Release);
+    MOVES_EVERYWHERE.fetch_add(1, Ordering::Relaxed);
+}
+
+/// The moves of the answers over all memory since the last take, those
+/// over more regions than are kept apart among them.
+pub fn moves_everywhere() -> u64 {
+    MOVES_EVERYWHERE.swap(0, Ordering::Relaxed)
 }
 
 /// Notes that what [`find`] answers may have changed for title memory
@@ -155,6 +166,7 @@ pub fn answers_moved_over(start: u64, length: u64) {
     let (first, last) = regions(start, length);
     if last - first >= MOST_REGIONS {
         EVERYWHERE.fetch_max(moved, Ordering::Release);
+        MOVES_EVERYWHERE.fetch_add(1, Ordering::Relaxed);
         return;
     }
     for region in first..=last {
