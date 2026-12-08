@@ -14,8 +14,9 @@ use super::find::{
     Shape, depth_32, depth_like, light_place, raw_bytes, stencil_plane, suits, twice,
 };
 use super::passes::{
-    GAME_LENS, GRID_BYTES, Lens, MODE_ALPHA, MODE_CAMERA, MODE_ORIGIN, MODE_ROOM, MODE_SEEN,
-    MODE_SHADE, MODE_SKY, Passes, Rays, Step, TILE_BYTES, constants, steps,
+    GAME_LENS, GRID_BYTES, Lens, MODE_ALPHA, MODE_CAMERA, MODE_CONES, MODE_FAR, MODE_HELD,
+    MODE_ORIGIN, MODE_ROOM, MODE_SEEN, MODE_SHADE, MODE_SKY, Passes, Rays, Step, TILE_BYTES,
+    constants, lens_from, rows_half_height, steps,
 };
 use super::{ALPHA_LAYER_RAYS, SHADE_UNSET, filled_by, read_shade, rows_described};
 use super::{
@@ -58,6 +59,8 @@ fn asking(amount: Amount, reflected: Option<Reflected>) -> Settings {
         alpha_too: true,
         gloss: Gloss::UNSET,
         sky_seen: true,
+        game_cones: true,
+        sky_far: true,
     }
 }
 
@@ -447,6 +450,38 @@ fn lenses_read_the_games_camera() {
     assert_eq!(Lens::named(0.15, 3.2), None);
 }
 
+/// Where no upscale dispatch named the camera, as on the game's own
+/// upscaler on a Series X, the depth is read with the field of view the
+/// camera's rows give, the top's ray's length over the middle's, 0.414 for
+/// the 45 degrees of a camera on foot; a named camera wins, rows out of
+/// reason are passed over, and with the rows not asked the fixed lens
+/// stands.
+#[test]
+fn lenses_take_the_rows_where_none_is_named() {
+    let rows = [0.736, -0.0, 0.0, 0.0, 0.414, 0.0, 0.0, 0.0, 1.0];
+    let half = rows_half_height(&rows).unwrap();
+    assert!((half - 0.414).abs() < 1e-4);
+    let turned = [
+        -0.464, -0.073, -0.756, 0.572, -0.059, -0.614, -0.0, 0.403, -0.227,
+    ];
+    let half_turned = rows_half_height(&turned).unwrap();
+    assert!((half_turned - 0.414).abs() < 2e-3);
+    assert_eq!(rows_half_height(&[0.0; 9]), None);
+    assert_eq!(
+        rows_half_height(&[1.0, 50.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0]),
+        None
+    );
+    let bits = half.to_bits();
+    let from_rows = lens_from(0, bits, true);
+    assert!((from_rows.half_height - half).abs() < f32::EPSILON);
+    assert!((from_rows.near - GAME_LENS.near).abs() < f32::EPSILON);
+    assert_eq!(lens_from(0, bits, false), GAME_LENS);
+    assert_eq!(lens_from(0, 0, true), GAME_LENS);
+    let named = Lens::named(0.15, 0.7314).unwrap();
+    let packed = u64::from(named.near.to_bits()) << 32 | u64::from(named.half_height.to_bits());
+    assert_eq!(lens_from(packed, bits, true), named);
+}
+
 /// The constants hold the depth's size, the share and level, the lens's
 /// near plane and field of view, the creases, the slow mean's rate, the
 /// ceiling, the haze's ceiling and the switch for the fill light's own
@@ -511,9 +546,9 @@ fn specular_shade_reads_its_parts() {
 
 /// The constants' last three words carry the mode, the room's light, the
 /// alpha layer, the sky kept, the shading, the glass's depth, the camera's
-/// rows and the memory's sky as the settings ask and the targets bind
-/// them, and the shading's share and reach, 1 and 0 without it; the first
-/// thirteen do not change with them.
+/// rows, the memory's sky, the holders' light and the game's cones as the
+/// settings ask and the targets bind them, and the shading's share and
+/// reach, 1 and 0 without it; the first thirteen do not change with them.
 #[test]
 fn constants_carry_the_reflections_words() {
     let plain = Targets {
@@ -537,7 +572,16 @@ fn constants_carry_the_reflections_words() {
     let all = words(&bound, &asked, ALPHA_LAYER_RAYS);
     assert_eq!(
         all[13],
-        MODE_ROOM | MODE_ALPHA | MODE_SKY | MODE_SHADE | MODE_ORIGIN | MODE_CAMERA | MODE_SEEN
+        MODE_ROOM
+            | MODE_ALPHA
+            | MODE_SKY
+            | MODE_SHADE
+            | MODE_ORIGIN
+            | MODE_CAMERA
+            | MODE_SEEN
+            | MODE_HELD
+            | MODE_CONES
+            | MODE_FAR
     );
     assert_eq!(
         all[14..]
@@ -547,15 +591,21 @@ fn constants_carry_the_reflections_words() {
         [0.2, 2.0]
     );
     let opaque = words(&plain, &asked, OPAQUE_LAYER);
-    assert_eq!(opaque[13], MODE_ROOM | MODE_SKY | MODE_SHADE | MODE_SEEN);
+    assert_eq!(
+        opaque[13],
+        MODE_ROOM | MODE_SKY | MODE_SHADE | MODE_SEEN | MODE_HELD | MODE_CONES | MODE_FAR
+    );
     assert_eq!(opaque[..13], all[..13]);
     let off = Settings {
         gloss: Gloss {
             room: false,
             shade: None,
             sky_kept: false,
+            held: false,
         },
         sky_seen: false,
+        game_cones: false,
+        sky_far: false,
         ..asked
     };
     let none = words(&plain, &off, OPAQUE_LAYER);
@@ -732,6 +782,8 @@ fn host_structures_keep_the_fill_light_off() {
         alpha_too: true,
         gloss: Gloss::UNSET,
         sky_seen: true,
+        game_cones: true,
+        sky_far: true,
     };
     let built = asked.under(true);
     assert_eq!(built.amount, Amount::Off);

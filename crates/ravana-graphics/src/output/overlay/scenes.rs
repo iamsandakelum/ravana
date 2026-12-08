@@ -17,8 +17,8 @@ use super::screen::Screen;
 use super::sheets::Output;
 use super::status::{self, History, Sources};
 use super::told::{
-    Asked, Holds, KeptHeaps, Landings, Pacing, Passes, Queues, Rays, Relay, Scratch, Sends, Staged,
-    Standing, States, Sweep, Told, Watch,
+    Asked, Detail, Holds, KeptHeaps, Landings, Pacing, Passes, Queues, Rays, Relay, Scratch, Sends,
+    Staged, Standing, States, Sweep, Told, Watch,
 };
 use crate::output::costs::{PARTS, Part};
 use crate::output::shapes::{Plane, Shapes};
@@ -71,8 +71,9 @@ pub(super) fn second() -> Second {
 
 /// What the lines beside the meter's told: most spans covered by the
 /// questions asked ahead, a fifth of the runs on the second queue, a
-/// hold's workers making pipelines, slots on their old pictures and the
-/// structures' cost learnt past their estimate.
+/// hold's workers making pipelines, slots on their old pictures, streamed
+/// textures a level down for the card's memory, and the structures' cost
+/// learnt past their estimate.
 pub(super) const fn told() -> Told {
     Told {
         asked: Some(Asked {
@@ -142,6 +143,10 @@ pub(super) const fn told() -> Told {
         states: Some(States {
             sets: 31_402.0,
             unsent: 18_212.0,
+        }),
+        detail: Some(Detail {
+            below: 1.0,
+            earned: 430.0,
         }),
         rays: Some(Rays {
             learnt: 1.42,

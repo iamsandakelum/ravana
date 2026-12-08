@@ -19,19 +19,26 @@
 //! nothing, as rays leaving it would never reach them, and ground seen at a
 //! slant counts for all it covers; and each texel takes those of the
 //! grid's four points around it that show its own surface, along the
-//! normal the depth gives, shaded in creases; each texel's interleaved
-//! gradient noise turns the creases' ring and moves where the grid is read,
-//! so neither leaves one pattern fixed on the screen. The sky, where nothing was
+//! normal the depth gives, left to the game's final gather to shade in its
+//! own screen-space cones (`RAVANA_AMBIENT_GAME_CONES`; at 0 shaded in
+//! creases as before); each texel's interleaved gradient noise turns the
+//! creases' ring and moves where the grid is read, so neither leaves one
+//! pattern fixed on the screen. The sky, where nothing was
 //! drawn, is never raised and lends no light to what stands before it: a
 //! thin part or a far rim no point of the grid shows keeps the game's own
 //! light, and a tile of the sky lights a surface no more than it lights the
 //! eye. Depth is read with the near plane and field of view the game's
-//! upscale dispatches name. For the estimate, what lies off screen is taken
+//! upscale dispatches name, or where none does, as on the game's own
+//! upscaler on a Series X, with the field of view of the camera's rows the
+//! reflections' program reads (`RAVANA_AMBIENT_LENS_ROWS`; at 0 a fixed
+//! one). For the estimate, what lies off screen is taken
 //! to send out what is on it, and nothing occludes but the creases. A way
 //! from a point reaches the sky where it leads away from the eye to where
 //! the picture shows the sky, or above its top where the top row does and
 //! the memory below saw no surface that way (`RAVANA_AMBIENT_SKY_SEEN`),
-//! passing behind no surface; each grid point keeps the share of eight ways
+//! passing behind no surface, none nearer than two metres with
+//! `RAVANA_AMBIENT_SKY_FAR`, as the game's own cones shade what stands
+//! that near; each grid point keeps the share of eight ways
 //! over its surface that do, a way toward the eye taken as its like away
 //! from it over ground.
 //!
@@ -54,18 +61,22 @@
 //! room's level is where the logarithms of the surfaces' light settle, each
 //! held within a factor of two of it, moved most of the way at once where
 //! nearly all lie past that. The alpha layer's glass takes the stand-in from
-//! its own depth. Reflections are shaded in the lift's creases and by four
-//! ways marched along the reflected direction
-//! (`RAVANA_AMBIENT_SPECULAR_SHADE`), and keep the game's sky where the way
-//! reaches the sky inside the picture (`RAVANA_AMBIENT_SPECULAR_SKY`); each
-//! of these at 0 gives the reflections as they were before it.
+//! its own depth. Reflections are shaded by four ways marched along the
+//! reflected direction (`RAVANA_AMBIENT_SPECULAR_SHADE`), a held way
+//! bringing the light the surface holding it sent out where the picture
+//! shows the side it meets (`RAVANA_AMBIENT_SPECULAR_HELD`; at 0, the
+//! lift's creases and a share of the stand-in), and keep the game's sky
+//! where the way reaches the sky inside the picture
+//! (`RAVANA_AMBIENT_SPECULAR_SKY`); each of these at 0 gives the
+//! reflections as they were before it.
 //!
 //! `RAVANA_AMBIENT` is unset, `0` or `off` for the title's own light, a
-//! share of the estimate, or `constant:` and a level for an even light
-//! shaded in creases; the launcher gives it from `[graphics] dark_areas`.
+//! share of the estimate, or `constant:` and a level for an even light,
+//! shaded in creases only with `RAVANA_AMBIENT_GAME_CONES` at 0; the
+//! launcher gives it from `[graphics] dark_areas`.
 //! `RAVANA_AMBIENT_FLOOR=<level>` gives every place the resolve leaves a
-//! floor of an even, slightly warm light of that level, shaded in creases
-//! as the estimate is, which the estimate then adds to, so a room no lamp
+//! floor of an even, slightly warm light of that level, shaded as the
+//! estimate is, which the estimate then adds to, so a room no lamp
 //! on screen lights, at night, is still seen in its shapes; only while the
 //! title's structures are not built on the host, as with ray tracing off,
 //! and off unless set.
@@ -131,10 +142,30 @@ static SPECULAR_SHADE: Text = Text::new("RAVANA_AMBIENT_SPECULAR_SHADE");
 /// picture: `RAVANA_AMBIENT_SPECULAR_SKY`, on unless 0.
 static SKY_KEPT: Flag = Flag::new("RAVANA_AMBIENT_SPECULAR_SKY", Rule::OnUnlessZero);
 
+/// Whether a reflection's held way brings the light of the surface holding
+/// it, in place of a share of the stand-in and the creases:
+/// `RAVANA_AMBIENT_SPECULAR_HELD`, on unless 0.
+static HELD: Flag = Flag::new("RAVANA_AMBIENT_SPECULAR_HELD", Rule::OnUnlessZero);
+
+/// Whether the lift leaves its creases to the game's own screen-space
+/// cones, which its final gather shades the lifted light in:
+/// `RAVANA_AMBIENT_GAME_CONES`, on unless 0.
+static GAME_CONES: Flag = Flag::new("RAVANA_AMBIENT_GAME_CONES", Rule::OnUnlessZero);
+
+/// Whether, where no upscale dispatch of the game's names the camera, the
+/// depth is read with the field of view the camera's rows give:
+/// `RAVANA_AMBIENT_LENS_ROWS`, on unless 0.
+static LENS_ROWS: Flag = Flag::new("RAVANA_AMBIENT_LENS_ROWS", Rule::OnUnlessZero);
+
 /// Whether the share of the sky a surface sees holds back a way above the
 /// picture where the memory saw a surface: `RAVANA_AMBIENT_SKY_SEEN`, on
 /// unless 0.
 static SKY_SEEN: Flag = Flag::new("RAVANA_AMBIENT_SKY_SEEN", Rule::OnUnlessZero);
+
+/// Whether the share of the sky a surface sees counts a way held only by
+/// a surface at least two metres off, nearer ones left to the game's own
+/// cones: `RAVANA_AMBIENT_SKY_FAR`, on unless 0.
+static SKY_FAR: Flag = Flag::new("RAVANA_AMBIENT_SKY_FAR", Rule::OnUnlessZero);
 
 /// The reflections' shading where `RAVANA_AMBIENT_SPECULAR_SHADE` gives
 /// none: a held way keeps a fifth of the stand-in, and the ways reach 2
@@ -317,7 +348,7 @@ pub enum Amount {
     Off,
     /// This share of the estimate.
     Estimate(f32),
-    /// An even light of this level, shaded in creases.
+    /// An even light of this level, shaded as the estimate is.
     Even(f32),
 }
 
@@ -423,20 +454,29 @@ pub struct Gloss {
     /// Whether they keep the game's sky where their way reaches the sky
     /// inside the picture.
     pub sky_kept: bool,
+    /// Whether, shaded, a held way brings the light of the surface holding
+    /// it where the picture shows the side it meets, and the creases are
+    /// left to the diffuse light.
+    pub held: bool,
 }
 
 impl Gloss {
     /// What the switches give unset: the room's light, the shading at
-    /// [`SHADE_UNSET`], and the sky kept.
+    /// [`SHADE_UNSET`], the sky kept, and the holders' light.
     pub const UNSET: Self = Self {
         room: true,
         shade: Some(SHADE_UNSET),
         sky_kept: true,
+        held: true,
     };
 }
 
 /// The fill light's settings.
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each is a switch of its own that the passes read apart"
+)]
 pub struct Settings {
     /// How much light dark areas get.
     pub amount: Amount,
@@ -459,6 +499,13 @@ pub struct Settings {
     /// Whether the share of the sky a surface sees holds back a way above
     /// the picture where the memory saw a surface that way.
     pub sky_seen: bool,
+    /// Whether the lift leaves its creases out, as the game's final gather
+    /// shades the lifted light in its own screen-space cones.
+    pub game_cones: bool,
+    /// Whether the share of the sky a surface sees counts a way held only
+    /// by a surface at least two metres off, as the game's own cones shade
+    /// what stands nearer.
+    pub sky_far: bool,
 }
 
 impl Settings {
@@ -478,8 +525,11 @@ impl Settings {
                 room: ROOM.on(),
                 shade: SPECULAR_SHADE.get().map_or(Some(SHADE_UNSET), read_shade),
                 sky_kept: SKY_KEPT.on(),
+                held: HELD.on(),
             },
             sky_seen: SKY_SEEN.on(),
+            game_cones: GAME_CONES.on(),
+            sky_far: SKY_FAR.on(),
         }
         .under(
             crate::structures::on()
@@ -696,6 +746,9 @@ pub(crate) fn after_dispatch(
         unfound(program, &tables, &made.name, settings);
         return;
     };
+    if let Some(rows) = camera.and_then(|(_, address)| rows_at(address)) {
+        passes::note_rows(&rows);
+    }
     if FOLLOWED.fetch_add(1, Ordering::Relaxed) < FOLLOWED_TOLD {
         let rows = camera.map_or_else(|| String::from("none"), |(_, address)| rows_told(address));
         tracing::info!(target: "d3d12", ?program, layer, size = ?targets.size, share, even, image = ?image.place, depth = ?depth.place, depth_size = ?targets.depth_size, depth_format = depth.shape.format, origin = targets.origin.is_some(), camera = %rows, "the fill light follows a program of the title's");
@@ -729,19 +782,26 @@ pub(crate) fn after_dispatch(
 /// byte of the view the miss program reads them from, for the lines telling
 /// the first programs followed; `unread` where the memory cannot be read.
 fn rows_told(address: u64) -> String {
+    rows_at(address).map_or_else(|| String::from("unread"), |rows| rows_described(&rows))
+}
+
+/// The camera's rows in the title's memory at `address`, the first byte of
+/// the view the miss program reads them from: nine floats from its byte
+/// 16; none where the memory cannot be read.
+fn rows_at(address: u64) -> Option<[f32; 9]> {
     let mut bytes = [0_u8; 36];
     let read = address
         .checked_add(16)
         .and_then(|at| usize::try_from(at).ok())
         .is_some_and(|at| ravana_sys::safe::read(at, &mut bytes));
     if !read {
-        return String::from("unread");
+        return None;
     }
     let mut rows = [0.0_f32; 9];
     for (row, word) in rows.iter_mut().zip(bytes.as_chunks::<4>().0) {
         *row = f32::from_le_bytes(*word);
     }
-    rows_described(&rows)
+    Some(rows)
 }
 
 /// The camera `rows` give, three rows of three as the miss program reads
@@ -788,7 +848,8 @@ fn follow(
     (share, even): (f32, f32),
     settings: &Settings,
 ) {
-    let constants = passes::constants((share, even), targets, settings, (passes::lens(), layer));
+    let lens = passes::lens(LENS_ROWS.on());
+    let constants = passes::constants((share, even), targets, settings, (lens, layer));
     let alone = even > 0.0 || share <= 0.0;
     let steps = passes::steps(program, targets, (alone, filled_by(settings, layer)));
     passes::record(list, passes, targets, &constants, &steps);
@@ -938,7 +999,9 @@ fn tally(outcome: Outcome, settings: &Settings) {
         room = settings.gloss.room,
         shade = ?settings.gloss.shade,
         sky_kept = settings.gloss.sky_kept,
+        held = settings.gloss.held,
         sky_seen = settings.sky_seen,
+        sky_far = settings.sky_far,
         "the fill light after the reflections in {seconds:.0} s: {} dispatches in {} frames of the world, layers {}, each followed before the screen-space resolve, {} with the camera's rows and {} of glass with its own depth; {} of water or a layer left out and {} early or without their views left as they were",
         counts.ran.swap(0, Ordering::Relaxed),
         world.saturating_sub(from),

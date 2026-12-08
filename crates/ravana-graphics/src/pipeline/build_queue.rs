@@ -33,7 +33,14 @@
 //! watchdog; a draw
 //! whose pipeline is still being made when the budget runs out is dropped
 //! for that frame and counted by kind, a line a second saying how many
-//! when any were. A record first asked for 30 seconds ago with no result
+//! when any were. With `RAVANA_PASSES_WAIT` (on unless 0) a pass over the
+//! screen and a compute dispatch are never dropped so: whatever the
+//! budgets, in any frame, the record goes to the front of the workers'
+//! queue at once, with a worker more for the burst while every general
+//! worker is busy, and the call waits for it as long as the frame's hold
+//! leaves, as a pass the title runs once at a scene's start, a sky's or a
+//! light's cache it then carries from frame to frame, stays wrong all run
+//! when it is lost once. A record first asked for 30 seconds ago with no result
 //! yet goes to the front of the list it waits in, unless a worker is
 //! making it, with a worker more for the burst while every general worker
 //! is busy, one that ends when no draw's record waits, four at most; its
@@ -95,6 +102,12 @@ static WAIT_FIRST: Flag = Flag::new("RAVANA_PIPELINE_WAIT_FIRST", Rule::OnlyIfOn
 /// Records draws found late go to the front of the workers' queue, their
 /// calls dropped until made, unless `0`, which has the draw make them.
 static RUSH: Flag = Flag::new("RAVANA_PIPELINE_RUSH", Rule::OnUnlessZero);
+
+/// Whether passes over the screen and compute dispatches wait for their
+/// pipelines within the frame's hold, at the front of the workers' queue,
+/// never dropped while their budgets would: `RAVANA_PASSES_WAIT`, on
+/// unless 0.
+static PASSES_WAIT: Flag = Flag::new("RAVANA_PASSES_WAIT", Rule::OnUnlessZero);
 
 /// The screen wait by default.
 const SCREEN_WAIT_DEFAULT: i64 = 10_000;
@@ -197,16 +210,23 @@ enum Kind {
 }
 
 impl Kind {
-    /// The kind of `record`, screen passes ordinary when they have no
-    /// budget of their own, and compute pipelines unless theirs is set.
+    /// The kind of `record`: screen passes and compute pipelines ordinary
+    /// unless they have a budget of their own or passes wait.
     fn of(record: &Record) -> Self {
-        Self::by(record, COMPUTE_WAIT_MS.get().is_some())
+        let passes = PASSES_WAIT.on();
+        Self::by(
+            record,
+            (
+                screen_waits() || passes,
+                COMPUTE_WAIT_MS.get().is_some() || passes,
+            ),
+        )
     }
 
-    /// The kind of `record` where compute pipelines have a budget of
-    /// their own as `own_compute` says.
-    fn by(record: &Record, own_compute: bool) -> Self {
-        if record.screen() && screen_waits() {
+    /// The kind of `record` where screen passes and compute pipelines are
+    /// kinds of their own as `own_screen` and `own_compute` say.
+    fn by(record: &Record, (own_screen, own_compute): (bool, bool)) -> Self {
+        if record.screen() && own_screen {
             Self::Screen
         } else if own_compute
             && record
@@ -909,18 +929,26 @@ pub fn request(record: &Arc<Record>) {
 /// this thread with `RAVANA_PIPELINE_RUSH=0`; none when it is refused or
 /// the budget ran out first.
 pub fn ask(record: &Arc<Record>) -> Option<Arc<HostPipeline>> {
-    ask_patiently(record, ASK_PATIENCE, RUSH.on(), budget)
+    ask_patiently(
+        record,
+        ASK_PATIENCE,
+        (RUSH.on(), PASSES_WAIT.on()),
+        (budget, &HELD),
+    )
 }
 
 /// [`ask`] on the budgets `budget` gives each kind, a record without a
 /// result `patience` after its first ask late: with `rush`, moved to the
 /// front of the workers' queue and its call dropped, else made on this
 /// thread, the first result published standing; said for the first few.
+/// With `passes`, a pass over the screen or a compute pipeline goes to the
+/// front at once and is waited for within the frame's hold instead. The
+/// frame's hold is kept in `held`.
 fn ask_patiently(
     record: &Arc<Record>,
     patience: Duration,
-    rush: bool,
-    budget: fn(Kind) -> Duration,
+    (rush, passes): (bool, bool),
+    (budget, held): (fn(Kind) -> Duration, &Mutex<Held>),
 ) -> Option<Arc<HostPipeline>> {
     if record.left_out().is_some() {
         LEFT_OUT.fetch_add(1, Ordering::Relaxed);
@@ -932,17 +960,22 @@ fn ask_patiently(
     }
     request(record);
     let asked = record.first_asked();
-    let made = record
-        .result()
-        .or_else(|| {
-            let kind = Kind::of(record);
-            within(record, kind, budget(kind), (&SPENT[kind.index()], &HELD))
-        })
-        .or_else(|| {
-            (asked.elapsed() >= patience)
-                .then(|| late(record, patience, rush))
-                .flatten()
-        })?;
+    let kind = Kind::of(record);
+    let made = if passes && kind != Kind::Ordinary {
+        record.result().or_else(|| {
+            to_the_front(record);
+            within_hold(record, kind, held)
+        })?
+    } else {
+        record
+            .result()
+            .or_else(|| within(record, kind, budget(kind), (&SPENT[kind.index()], held)))
+            .or_else(|| {
+                (asked.elapsed() >= patience)
+                    .then(|| late(record, patience, rush))
+                    .flatten()
+            })?
+    };
     let made = made.as_ref().ok().map(Arc::clone);
     if made.is_none() {
         REFUSED.fetch_add(1, Ordering::Relaxed);
@@ -1049,6 +1082,50 @@ fn within<'a>(
     let waited = started.elapsed().min(left);
     costs::add(Cost::PipelineHold, waited, 0);
     settle(cell, frame, (reserved, waited), shared);
+    if !left.is_zero() {
+        crate::output::frame_records::add(
+            crate::output::frame_records::Event::Pipeline,
+            started.elapsed(),
+        );
+    }
+    if made.is_none() {
+        BEING_MADE[kind.index()].fetch_add(1, Ordering::Relaxed);
+        if !BEING_MADE_SAID.swap(true, Ordering::Relaxed) {
+            tracing::info!(target: "pipelines", "calls whose pipelines are still being made are dropped until they are made");
+        }
+    }
+    made
+}
+
+/// Moves `record`, a pass's or a dispatch's that waits for it, to the front
+/// of the list it waits in the first time, unless a worker is making it,
+/// with a worker more for the burst while every general worker is busy.
+fn to_the_front(record: &Arc<Record>) {
+    if record.note_late() && QUEUE.rush(record) {
+        add_burst();
+    }
+}
+
+/// The result of `record`, a pass over the screen or a compute pipeline,
+/// of `kind`, waited for as long as the frame's hold in `held` leaves,
+/// whatever the frame's budgets and in any frame: none only once waits
+/// have held the frame 20 s, the call then dropped for the frame, counted
+/// by kind and said once. The time waited counts as the frame's pipeline
+/// hold.
+fn within_hold<'a>(
+    record: &'a Record,
+    kind: Kind,
+    held: &Mutex<Held>,
+) -> Option<&'a super::record::Made> {
+    let frame = crate::frames_begun();
+    let started = Instant::now();
+    let left = hold_left(held, frame, started);
+    let made = if left.is_zero() {
+        record.result()
+    } else {
+        record.wait(Some(left))
+    };
+    costs::add(Cost::PipelineHold, started.elapsed().min(left), 0);
     if !left.is_zero() {
         crate::output::frame_records::add(
             crate::output::frame_records::Event::Pipeline,
@@ -1185,6 +1262,14 @@ mod tests {
     use crate::pipeline::{Bytecode, GraphicsHead, Pipeline, create_graphics, intern};
     use crate::pipeline::{Shader, host_build, left_out};
     use std::sync::atomic::AtomicU64;
+
+    /// A frame's hold no wait has used.
+    fn fresh_hold() -> Mutex<Held> {
+        Mutex::new(Held {
+            frame: u64::MAX,
+            since: None,
+        })
+    }
 
     /// A record of a compute shader of `tag`'s bytes.
     fn record(tag: u8) -> Arc<Record> {
@@ -1403,10 +1488,13 @@ mod tests {
         let dropped = super::dropped_being_made();
         let small = |_| Duration::from_millis(20);
         let patient = Duration::from_secs(3_600);
-        assert!(super::ask_patiently(&record, patient, false, small).is_none());
+        let held = fresh_hold();
+        assert!(super::ask_patiently(&record, patient, (false, false), (small, &held)).is_none());
         assert!(record.result().is_none());
         assert!(super::dropped_being_made() > dropped);
-        assert!(super::ask_patiently(&record, Duration::ZERO, false, small).is_none());
+        assert!(
+            super::ask_patiently(&record, Duration::ZERO, (false, false), (small, &held)).is_none()
+        );
         assert!(record.result().is_some_and(Result::is_err));
         assert_eq!(record.priority(), MAKING);
     }
@@ -1422,14 +1510,62 @@ mod tests {
         let record = Arc::new(Record::new(Vec::new(), None));
         record.set_priority(MAKING);
         let small = |_| Duration::from_millis(20);
-        assert!(super::ask_patiently(&record, Duration::from_secs(3_600), true, small).is_none());
+        let held = fresh_hold();
+        let patient = Duration::from_secs(3_600);
+        assert!(super::ask_patiently(&record, patient, (true, false), (small, &held)).is_none());
         let late = super::LATE_CALLS.load(Ordering::Relaxed);
-        assert!(super::ask_patiently(&record, Duration::ZERO, true, small).is_none());
-        assert!(super::ask_patiently(&record, Duration::ZERO, true, small).is_none());
+        assert!(
+            super::ask_patiently(&record, Duration::ZERO, (true, false), (small, &held)).is_none()
+        );
+        assert!(
+            super::ask_patiently(&record, Duration::ZERO, (true, false), (small, &held)).is_none()
+        );
         assert!(record.result().is_none());
         assert!(super::LATE_CALLS.load(Ordering::Relaxed) >= late + 2);
         assert!(!record.note_late());
         assert_eq!(record.priority(), MAKING);
+    }
+
+    /// With passes waiting, a compute dispatch whose pipeline a worker
+    /// finishes 60 ms on waits for it, whatever its budget of 1 ms says, and
+    /// is not dropped, its record moved to the front of the workers' queue
+    /// once; an ordinary draw on the same budget is dropped at once, and
+    /// without passes waiting so is the dispatch.
+    #[test]
+    fn passes_wait_for_their_pipelines() {
+        let tiny = |_| Duration::from_millis(1);
+        let patient = Duration::from_secs(3_600);
+        let finished = |record: &Arc<Record>| {
+            let record = Arc::clone(record);
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(60));
+                record.publish(Err(Arc::from("made")));
+            })
+        };
+        let held = fresh_hold();
+        let dispatch = record(0xC1);
+        dispatch.set_priority(MAKING);
+        let worker = finished(&dispatch);
+        let dropped = super::dropped_being_made();
+        let started = Instant::now();
+        assert!(super::ask_patiently(&dispatch, patient, (true, true), (tiny, &held)).is_none());
+        assert!(started.elapsed() >= Duration::from_millis(40));
+        assert!(dispatch.result().is_some());
+        assert!(!dispatch.note_late());
+        worker.join().unwrap();
+        let draw = Arc::new(Record::new(Vec::new(), None));
+        draw.set_priority(MAKING);
+        assert!(super::ask_patiently(&draw, patient, (true, true), (tiny, &held)).is_none());
+        assert!(draw.result().is_none());
+        assert!(super::dropped_being_made() > dropped);
+        let unwaited = record(0xC2);
+        unwaited.set_priority(MAKING);
+        let worker = finished(&unwaited);
+        let before = super::dropped_being_made();
+        assert!(super::ask_patiently(&unwaited, patient, (true, false), (tiny, &held)).is_none());
+        assert!(unwaited.result().is_none());
+        assert!(super::dropped_being_made() > before);
+        worker.join().unwrap();
     }
 
     /// A pass over the screen of shaders of `tag`'s bytes.
@@ -1526,7 +1662,8 @@ mod tests {
     /// Spec 09 3.8's budgets: half a second for ordinary pipelines, compute
     /// ones among them unless their switch gives them a budget of their
     /// own, and ten for passes over the screen, a switch set standing over
-    /// each.
+    /// each; a pass over the screen or a compute pipeline is a kind of its
+    /// own only as its own budget or passes waiting make it one.
     #[test]
     fn budgets_by_kind() {
         assert_eq!(Kind::Ordinary.milliseconds(None), 500);
@@ -1534,8 +1671,10 @@ mod tests {
         assert_eq!(Kind::Compute.milliseconds(None), 500);
         assert_eq!(Kind::Compute.milliseconds(Some(40)), 40);
         assert_eq!(Kind::Ordinary.milliseconds(Some(0)), 0);
-        assert_eq!(Kind::by(&record(91), false), Kind::Ordinary);
-        assert_eq!(Kind::by(&record(91), true), Kind::Compute);
+        assert_eq!(Kind::by(&record(91), (true, false)), Kind::Ordinary);
+        assert_eq!(Kind::by(&record(91), (false, true)), Kind::Compute);
+        assert_eq!(Kind::by(&pass(92), (false, true)), Kind::Ordinary);
+        assert_eq!(Kind::by(&pass(92), (true, false)), Kind::Screen);
         let empty = Record::new(Vec::new(), None);
         assert_eq!(Kind::of(&empty), Kind::Ordinary);
     }

@@ -5,11 +5,12 @@
 //! passes promised to submissions, the slots kept on their old pictures,
 //! the texture views standing in for uploads to come and the held slots
 //! made again, the staged views found and made, the scratch slots refused, the
-//! clamps' buffers kept, and the work beside the line: the write watch's
-//! kernel calls outside the submissions' queries with the caller that took
-//! most, the heap buffer passes, the read-back objects' landings, the
-//! relay's and the sweep's waits, the room's sweeps and the kept heaps
-//! made and let go; each set written
+//! clamps' buffers kept, the levels streamed textures are asked below the
+//! game's choice with what their drop earned, and the work beside the line:
+//! the write watch's kernel calls outside the submissions' queries with the
+//! caller that took most, the heap buffer passes, the read-back objects'
+//! landings, the relay's and the sweep's waits, the room's sweeps and the
+//! kept heaps made and let go; each set written
 //! whole by the line that counts it, a few stores once a second, and read
 //! whole by the overlay's thread. The ray-tracing structures' counts and
 //! the workers a hold of the title added are read where they are kept,
@@ -135,6 +136,10 @@ pub fn heaps_second(made: u64, gone: u64) {
         HEAPS.write(&[made as f64, gone as f64]);
     }
 }
+
+/// The levels streamed textures are asked below the game's choice and the
+/// mebibytes their drop earned.
+static DETAIL: Whole<2> = Whole::new();
 
 /// Takes the questions asked ahead of submissions, a frame: the spans that
 /// stood as `covered`, those asked `there`, and the milliseconds `waited`
@@ -268,6 +273,18 @@ pub fn relay_second(landing: f64, lag: f64, crowded: f64, sweep: f64, to_free: f
     }
 }
 
+/// Takes the levels streamed textures are asked `below` the game's choice
+/// and the mebibytes `earned` by their drop, the fall of the card's use or
+/// what it emptied inside the blocks textures are cut from.
+pub fn detail_second(below: u32, earned: u64) {
+    if super::figures_shown() {
+        DETAIL.write(&[
+            f64::from(below),
+            f64::from(u32::try_from(earned >> 20).unwrap_or(u32::MAX)),
+        ]);
+    }
+}
+
 /// The questions asked ahead of submissions, a frame.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub(super) struct Asked {
@@ -347,6 +364,16 @@ pub(super) struct Standing {
     pub shown: f64,
     /// Held slots made again once their copies were on the card.
     pub made_again: f64,
+}
+
+/// The levels streamed textures are asked below the game's choice, while
+/// the card's memory asks for fewer.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub(super) struct Detail {
+    /// The levels taken off.
+    pub below: f64,
+    /// The mebibytes the drop earned.
+    pub earned: f64,
 }
 
 /// The staged views of the tables read through lists, a frame.
@@ -510,6 +537,8 @@ pub(super) struct Told {
     pub heaps: Option<KeptHeaps>,
     /// The state sets of the binds and fixed-function calls.
     pub states: Option<States>,
+    /// The streamed textures' levels below the game's choice.
+    pub detail: Option<Detail>,
     /// The ray-tracing structures, while host structures are built.
     pub rays: Option<Rays>,
     /// The workers a hold of the title added, running now.
@@ -578,6 +607,9 @@ pub(super) fn gather() -> Told {
         }),
         heaps: HEAPS.read().map(|[made, gone]| KeptHeaps { made, gone }),
         states: STATES.read().map(|[sets, unsent]| States { sets, unsent }),
+        detail: DETAIL
+            .read()
+            .map(|[below, earned]| Detail { below, earned }),
         rays: rays(),
         workers: crate::pipeline::build_queue::hold_workers(),
         second_queue: crate::host::made().is_some_and(crate::host::Host::has_second),
