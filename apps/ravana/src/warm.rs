@@ -35,7 +35,7 @@ use std::io::{BufRead as _, BufReader, Write as _};
 use std::os::windows::process::CommandExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitCode, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -1165,11 +1165,11 @@ struct Work<'a> {
 impl Work<'_> {
     /// Translates every shader of the game on `progress` and, beside that,
     /// builds the books as [`Work::build_books`] does, keeping its `lines` up
-    /// to date; what it did. T9 F5: the translation runs level with the
-    /// builders while the books are written, named and built, the processes
-    /// naming and building translating what their records need first
-    /// themselves, and ends before the warm does, so play finds every shader
-    /// translated as before. A warm that records the book by starting the
+    /// to date; what it did. T9 F5: the translation runs at idle priority
+    /// while the books are written, named and built, the processes naming
+    /// and building translating what their records need first themselves,
+    /// then at normal priority once the books are done, and ends before the
+    /// warm does, so play finds every shader translated as before. A warm that records the book by starting the
     /// game translates everything first, for the game to find. What it did
     /// holds how long the translation and the books took. The translation
     /// makes a device of its own, which waits for any other thread's turn
@@ -1189,7 +1189,7 @@ impl Work<'_> {
         };
         if self.records_book() {
             let translating =
-                timed(&|| crate::shaders::keep_all(&self.archive, &cache, &shaders, false))?;
+                timed(&|| crate::shaders::keep_all(&self.archive, &cache, &shaders, None))?;
             let started = Instant::now();
             let outcome = self.build_books(progress, lines)?;
             return Ok(Outcome {
@@ -1199,12 +1199,15 @@ impl Work<'_> {
             });
         }
         let archive = &self.archive;
+        let books_done = AtomicBool::new(false);
         std::thread::scope(|scope| {
-            let translating = scope
-                .spawn(|| timed(&|| crate::shaders::keep_all(archive, &cache, &shaders, true)));
+            let translating = scope.spawn(|| {
+                timed(&|| crate::shaders::keep_all(archive, &cache, &shaders, Some(&books_done)))
+            });
             let started = Instant::now();
             let built = self.build_books(progress, lines);
             let building = started.elapsed();
+            books_done.store(true, Ordering::Release);
             let translating = translating
                 .join()
                 .unwrap_or_else(|_| Err(anyhow::anyhow!("translating the shaders stopped")))?;
