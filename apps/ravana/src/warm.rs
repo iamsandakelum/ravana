@@ -233,6 +233,47 @@ const BOOK_EARLY: &str = "early-pipelines.txt";
 /// processes makes them.
 const BOOK_SAMPLERS: &str = "static-samplers.txt";
 
+/// The file beside the library the warm keeps the keys it built in for
+/// the runtime, without host structures: the translator's fingerprint, then
+/// `complete` once every record of the book of created pipelines is built,
+/// refused or built by another book, else `partial`, then a key a line.
+const BUILT_KEYS: &str = "built-keys.txt";
+
+/// The file of the keys built with host structures, as [`BUILT_KEYS`].
+const BUILT_KEYS_RAYS: &str = "built-keys-rays.txt";
+
+/// The fingerprint the runtime's translator gives of the warm's
+/// `translator`'s: its first line, without the replacements' digest.
+fn runtime_fingerprint(translator: &str) -> String {
+    translator.lines().next().unwrap_or_default().to_owned()
+}
+
+/// Writes to `path`, whole, `translator`'s fingerprint, whether every
+/// record of `keys` is `ready`, and the key of each ready one, a line each.
+///
+/// # Errors
+///
+/// Returns the file system's error.
+fn write_built_keys(
+    path: &Path,
+    translator: &str,
+    keys: &[String],
+    ready: impl Fn(usize) -> bool,
+) -> std::io::Result<()> {
+    let complete = (0..keys.len()).all(&ready);
+    let state = if complete { "complete" } else { "partial" };
+    let mut text = format!("{translator}\n{state}\n");
+    for (record, key) in keys.iter().enumerate() {
+        if ready(record) {
+            text.push_str(key);
+            text.push('\n');
+        }
+    }
+    let part = path.with_extension("part");
+    std::fs::write(&part, text)?;
+    std::fs::rename(part, path)
+}
+
 /// The file in the pipelines folder the warm while the game plays keeps the
 /// count of its records left in, for the game's figures: a number and a
 /// line's end, written whole every two seconds, gone once the warm ends.
@@ -1024,6 +1065,7 @@ fn warm(config: &Config, game: &Prepared, options: Options, shows: Shows<'_>) ->
     let face = Face::of(config, game, &card);
     let folder = config.cache_dir().join(BOOK_FOLDER);
     let translator = crate::translation::fingerprint_on(ravana_d3d::Gpu::new().ok().as_ref());
+    let keyed = runtime_fingerprint(&translator);
     let structures = structures_kept(config.graphics.ray_tracing, |name| std::env::var(name).ok());
     let translator = with_runtime(with_structures(translator, structures), game);
     let fingerprint = fingerprint(game, &translator, &book_source(SAMPLER_ORDER.on()), &card);
@@ -1093,6 +1135,7 @@ fn warm(config: &Config, game: &Prepared, options: Options, shows: Shows<'_>) ->
         set_aside: AtomicU64::new(0),
         planned_book: OnceLock::new(),
         naming,
+        keyed,
         named,
     };
     match work.build(&progress, &lines) {
@@ -1159,6 +1202,9 @@ struct Work<'a> {
     set_aside: AtomicU64,
     /// The book of created pipelines' share of the one count, once planned.
     planned_book: OnceLock<u64>,
+    /// The fingerprint the runtime's translator gives, heading the keys the
+    /// warm writes for it.
+    keyed: String,
     /// The key the names of pipelines built on this card, driver and image
     /// are kept under, [`names::key_of`].
     named: String,
@@ -1300,7 +1346,31 @@ impl Work<'_> {
         }
         let done = self.structures && outcome.left() == 0;
         mark_rt_cores(done, &self.folder, &self.fingerprint);
+        self.keep_keys(&taken);
         Ok(outcome)
+    }
+
+    /// Writes beside the library, for the runtime, the keys of the book of
+    /// created pipelines' records built, refused or found built by another
+    /// book, those of `taken`, as its marks now say, headed by the
+    /// runtime's translator's fingerprint and whether every record is so;
+    /// in the file of this warm's way of ray tracing. A book of no records
+    /// writes nothing.
+    fn keep_keys(&self, taken: &HashSet<String>) {
+        let keys = book_keys(&self.folder.join(BOOK_PIPELINES)).unwrap_or_default();
+        if keys.is_empty() {
+            return;
+        }
+        let (_, (done, bad)) = marks_of(&self.folder, &self.fingerprint, false);
+        let elsewhere = records_taken(&keys, taken);
+        let name = if self.structures {
+            BUILT_KEYS_RAYS
+        } else {
+            BUILT_KEYS
+        };
+        let _ = write_built_keys(&self.folder.join(name), &self.keyed, &keys, |record| {
+            done.contains(&record) || bad.contains(&record) || elsewhere.contains(&record)
+        });
     }
 
     /// Builds the records of `readies` in one pass, the longest expected
@@ -2810,10 +2880,34 @@ pub(crate) mod tests {
         FIRST_PIPELINES, FIRST_SAMPLERS, Face, Order, Outcome, Places, SLOW_FILE, Slot, Tally,
         book_bytes, book_entries, book_keys, book_records, book_share, book_source, first_samplers,
         keys_of, mark_rt_cores, nothing_sheet, play_tiers, records_taken, rt_cores_warmed,
-        samplers_source, shipped, slow_of, stages, structures_kept, tally_rows, time_left,
-        warm_environment, with_rays, with_structures,
+        runtime_fingerprint, samplers_source, shipped, slow_of, stages, structures_kept,
+        tally_rows, time_left, warm_environment, with_rays, with_structures, write_built_keys,
     };
     use crate::guard::WIDEST;
+
+    /// The keys the warm built go beside the library for the runtime: the
+    /// fingerprint its translator gives, without the replacements' digest,
+    /// then whether every record is built, refused or built by another
+    /// book, then the keys of those that are, a line each, each time whole.
+    #[test]
+    fn writes_the_keys_built() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("built-keys.txt");
+        let keys: Vec<String> = ["aa", "bb", "cc"].map(String::from).to_vec();
+        write_built_keys(&path, "f00d", &keys, |record| record != 1).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "f00d\npartial\naa\ncc\n"
+        );
+        write_built_keys(&path, "f00d", &keys, |_| true).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "f00d\ncomplete\naa\nbb\ncc\n"
+        );
+        assert!(!path.with_extension("part").exists());
+        assert_eq!(runtime_fingerprint("f00d\nreplacements 12"), "f00d");
+        assert_eq!(runtime_fingerprint("f00d"), "f00d");
+    }
 
     /// A stand-in for a serving process of the image, in `group`: it says it
     /// serves on two threads and then tells of nothing for two minutes.

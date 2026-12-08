@@ -28,7 +28,8 @@ use ravana_sys::power::PowerSource;
 use super::{
     ARCHIVE, BOOK_FOLDER, BOOK_PIPELINES, Card, Mode, Options, Order, Places, SAMPLER_ORDER,
     WARMING, WORDS, Work, book_records, book_source, fingerprint, marks_of, names, pending_of,
-    plans, shipped, stages, structures_kept, taken_keys, with_runtime, with_structures,
+    plans, runtime_fingerprint, shipped, stages, structures_kept, taken_keys, with_runtime,
+    with_structures,
 };
 use crate::run::Prepared;
 
@@ -165,6 +166,8 @@ pub(crate) struct Ready {
     card: Card,
     /// The translator's fingerprint for the card.
     translator: String,
+    /// The fingerprint the runtime's translator gives.
+    keyed: String,
 }
 
 impl Ready {
@@ -208,6 +211,7 @@ pub(crate) fn prepare(config: &Config, game: &Prepared) -> Option<Ready> {
     }
     let card = Card::preferred();
     let translator = crate::translation::fingerprint_on(ravana_d3d::Gpu::new().ok().as_ref());
+    let keyed = runtime_fingerprint(&translator);
     let kept = structures_kept(config.graphics.ray_tracing, |name| std::env::var(name).ok());
     let translator = with_runtime(with_structures(translator, kept), game);
     let folder = config.cache_dir().join(BOOK_FOLDER);
@@ -226,6 +230,7 @@ pub(crate) fn prepare(config: &Config, game: &Prepared) -> Option<Ready> {
         game: game.clone(),
         card,
         translator,
+        keyed,
     })
 }
 
@@ -274,6 +279,7 @@ fn during(ready: &Ready, quiet: &Quiet) -> Result<Played> {
         set_aside: AtomicU64::new(0),
         planned_book: std::sync::OnceLock::new(),
         naming: names::wanted().then(|| names::Naming::read(&folder, &named)),
+        keyed: ready.keyed.clone(),
         named,
     };
     let mut shipping = Vec::new();
@@ -301,6 +307,7 @@ fn during(ready: &Ready, quiet: &Quiet) -> Result<Played> {
         work.build_ready(&readies, &lines)?;
     }
     let _ = std::fs::remove_file(folder.join(WARMING));
+    work.keep_keys(&taken);
     let mut played = Played::default();
     for shipping in shipping {
         let built = work.end_ship(shipping);
