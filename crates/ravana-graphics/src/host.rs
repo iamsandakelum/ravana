@@ -8,6 +8,7 @@
 //! title records runs. Making it also probes the view limit and works out
 //! what the translator is told of the card.
 
+use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
@@ -75,6 +76,60 @@ fn number(submitted: &mut u64) -> u64 {
     *submitted
 }
 
+/// A queue of the host's: the main one, which runs Ravana's own work and
+/// the game's graphics queues', and the second, beside it, for the game's
+/// compute queues' work.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum HostQueue {
+    /// The main queue.
+    #[default]
+    Main,
+    /// The second queue.
+    Second,
+}
+
+impl HostQueue {
+    /// Its place among the two.
+    const fn index(self) -> usize {
+        match self {
+            Self::Main => 0,
+            Self::Second => 1,
+        }
+    }
+
+    /// The other queue.
+    #[must_use]
+    pub const fn other(self) -> Self {
+        match self {
+            Self::Main => Self::Second,
+            Self::Second => Self::Main,
+        }
+    }
+}
+
+/// The host's second queue and the fence its submissions signal, at the
+/// numbers of the one count of submissions the submit fence's take too.
+#[derive(Debug)]
+struct Second {
+    /// The queue.
+    queue: ID3D12CommandQueue,
+    /// Its fence.
+    fence: ID3D12Fence,
+}
+
+/// The numbers of submissions by queue, with two queues: those each queue
+/// was given that the card was not yet seen past, in order, the last each
+/// was given, and the number of the other queue's each waits behind.
+#[derive(Debug, Default)]
+struct Numbers {
+    /// By queue, the numbers given not yet seen run, in order.
+    open: [VecDeque<u64>; 2],
+    /// By queue, the last number given.
+    last: [u64; 2],
+    /// By queue, the other queue's number it was told to wait for last.
+    waited: [u64; 2],
+}
+
 /// The exit code of a run whose card cannot run the translated programs.
 const UNFIT: u32 = 3;
 
@@ -135,6 +190,10 @@ pub struct Host {
     mapped: MappedWait,
     /// The fence the runtime's submissions signal.
     submit_fence: ID3D12Fence,
+    /// The second queue, when the host has one.
+    second: Option<Second>,
+    /// The numbers of submissions by queue, kept with a second queue.
+    numbers: Mutex<Numbers>,
     /// The submission lock, holding the last value signalled on the fence.
     submitted: Mutex<u64>,
     /// Set when the fence reaches a value waited for; only the holder of
@@ -151,6 +210,99 @@ impl Host {
     /// The queue the runtime's work runs on.
     pub fn queue(&self) -> &ID3D12CommandQueue {
         &self.queue
+    }
+
+    /// Whether the host has a second queue.
+    pub const fn has_second(&self) -> bool {
+        self.second.is_some()
+    }
+
+    /// The value the card set the fence of `which` to, for the tests.
+    #[cfg(test)]
+    pub(crate) fn completed_on(&self, which: HostQueue) -> u64 {
+        unsafe { self.fence_of(which).GetCompletedValue() }
+    }
+
+    /// The queue `which` names: the main queue for the second where the
+    /// host has none.
+    pub fn queue_on(&self, which: HostQueue) -> &ID3D12CommandQueue {
+        match (which, &self.second) {
+            (HostQueue::Second, Some(second)) => &second.queue,
+            _ => &self.queue,
+        }
+    }
+
+    /// The fence the submissions to `which` signal.
+    fn fence_of(&self, which: HostQueue) -> &ID3D12Fence {
+        match (which, &self.second) {
+            (HostQueue::Second, Some(second)) => &second.fence,
+            _ => &self.submit_fence,
+        }
+    }
+
+    /// The next number of the one count of submissions after `submitted`,
+    /// the submission lock's count, given to a submission to `which` and
+    /// kept by queue with a second queue.
+    fn number_on(&self, submitted: &mut u64, which: HostQueue) -> u64 {
+        let value = number(submitted);
+        if self.second.is_some() {
+            let mut numbers = self.numbers.lock().unwrap_or_else(PoisonError::into_inner);
+            let at = which.index();
+            numbers.open[at].push_back(value);
+            numbers.last[at] = value;
+        }
+        value
+    }
+
+    /// The last number given to a submission to `which`, 0 for none or
+    /// with no second queue.
+    pub fn last_on(&self, which: HostQueue) -> u64 {
+        self.numbers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .last[which.index()]
+    }
+
+    /// Puts a wait on `which`, on the card, for the other queue to run its
+    /// submissions numbered up to `after`, under the submission lock, so
+    /// what goes there after it runs behind it, as `order_locked` puts it.
+    /// Whether a wait was put.
+    pub fn order(&self, which: HostQueue, after: u64) -> bool {
+        let _turn = self.turn();
+        self.order_locked(which, after)
+    }
+
+    /// Puts a wait on `which`, on the card, for the other queue to run its
+    /// submissions numbered up to `after`: for the other queue's fence at
+    /// the highest of its numbers not above `after` the card has not run
+    /// yet, left out where `which` waits behind it already or the host has
+    /// no second queue. Whether a wait was put. Called under the
+    /// submission lock, as lists go to `which`, so they run behind it.
+    fn order_locked(&self, which: HostQueue, after: u64) -> bool {
+        if self.second.is_none() {
+            return false;
+        }
+        let other = which.other();
+        let fence = self.fence_of(other);
+        let mut numbers = self.numbers.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(&target) = numbers.open[other.index()]
+            .iter()
+            .rev()
+            .find(|&&value| value <= after)
+        else {
+            return false;
+        };
+        if target <= numbers.waited[which.index()] || unsafe { fence.GetCompletedValue() } >= target
+        {
+            return false;
+        }
+        if let Err(error) = unsafe { self.queue_on(which).Wait(fence, target) } {
+            failure::fail(&format!(
+                "a host queue could not be told to wait for the other: {error}"
+            ));
+        }
+        numbers.waited[which.index()] = target;
+        true
     }
 
     /// The adapter the device is on, when DXGI finds it.
@@ -205,13 +357,33 @@ impl Host {
     /// submission waited for among it, runs behind them and the card's
     /// implicit states of their resources decay between the two; they run
     /// behind every send of bytes up on the copy queue so far.
+    /// Ravana's own work goes on the main queue behind every submission
+    /// to the second queue numbered before it.
     pub fn queue_lists(&self, lists: &[Option<ID3D12CommandList>]) {
-        if crate::list::send::collect(lists) {
+        self.queue_lists_on(HostQueue::Main, None, lists);
+    }
+
+    /// As [`Host::queue_lists`], on the queue `which` names, behind a wait
+    /// for the other queue's submissions numbered up to `after`, or for
+    /// `None`, Ravana's own work, every second-queue submission numbered so
+    /// far, as `order_locked` puts it; collected in their place on a thread
+    /// that collects a submission to be sent apart.
+    pub fn queue_lists_on(
+        &self,
+        which: HostQueue,
+        after: Option<u64>,
+        lists: &[Option<ID3D12CommandList>],
+    ) {
+        if crate::list::send::collect(which, after, lists) {
             return;
         }
         let _turn = self.turn();
-        crate::memory::copy_queue::behind(&self.device, &self.queue);
-        unsafe { self.queue.ExecuteCommandLists(lists) };
+        if self.order_locked(which, after.unwrap_or_else(numbered)) && after.is_none() {
+            crate::list::beside::waited(crate::list::beside::Why::Own);
+        }
+        let queue = self.queue_on(which);
+        crate::memory::copy_queue::behind(&self.device, queue);
+        unsafe { queue.ExecuteCommandLists(lists) };
         self.sent(lists, "a submission");
     }
 
@@ -259,18 +431,28 @@ impl Host {
     /// comes after it. The value, which the sender signals behind the
     /// submission's lists.
     pub fn publish(&self, sending: impl FnOnce(u64) -> crate::list::send::Sending) -> u64 {
+        self.publish_on(HostQueue::Main, sending)
+    }
+
+    /// As [`Host::publish`], for a submission to the queue `which` names.
+    pub fn publish_on(
+        &self,
+        which: HostQueue,
+        sending: impl FnOnce(u64) -> crate::list::send::Sending,
+    ) -> u64 {
         let mut submitted = self
             .submitted
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        let value = number(&mut submitted);
+        let value = self.number_on(&mut submitted, which);
         crate::list::send::push(sending(value));
         value
     }
 
     /// The value of the submit fence the next submission will be given,
-    /// noted handed out ahead of it as a published submission's is before
-    /// its signal goes on the queue, for the tests.
+    /// noted handed out ahead of it, kept as the main queue's with a second
+    /// queue, as a published submission's is before its signal goes on the
+    /// queue, for the tests.
     #[cfg(test)]
     pub(crate) fn number_ahead(&self) -> u64 {
         let submitted = self
@@ -279,6 +461,13 @@ impl Host {
             .unwrap_or_else(PoisonError::into_inner);
         let value = *submitted + 1;
         NUMBERED.fetch_max(value, std::sync::atomic::Ordering::AcqRel);
+        if self.second.is_some() {
+            self.numbers
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .open[HostQueue::Main.index()]
+            .push_back(value);
+        }
         value
     }
 
@@ -289,9 +478,18 @@ impl Host {
     ///
     /// [`GraphicsError::Call`] when the queue refuses the signal.
     pub fn signal_value(&self, value: u64) -> Result<(), GraphicsError> {
+        self.signal_value_on(HostQueue::Main, value)
+    }
+
+    /// As [`Host::signal_value`], on the queue `which` names and its fence.
+    ///
+    /// # Errors
+    ///
+    /// [`GraphicsError::Call`] when the queue refuses the signal.
+    pub fn signal_value_on(&self, which: HostQueue, value: u64) -> Result<(), GraphicsError> {
         let _turn = self.turn();
         check("Signal", unsafe {
-            self.queue.Signal(&self.submit_fence, value)
+            self.queue_on(which).Signal(self.fence_of(which), value)
         })?;
         SIGNALLED.fetch_max(value, std::sync::atomic::Ordering::AcqRel);
         Ok(())
@@ -307,47 +505,98 @@ impl Host {
     ///
     /// [`GraphicsError::Call`] when the queue refuses the signal.
     pub fn signal_next(&self) -> Result<u64, GraphicsError> {
+        self.signal_next_on(HostQueue::Main)
+    }
+
+    /// As [`Host::signal_next`], on the queue `which` names and its fence.
+    ///
+    /// # Errors
+    ///
+    /// [`GraphicsError::Call`] when the queue refuses the signal.
+    pub fn signal_next_on(&self, which: HostQueue) -> Result<u64, GraphicsError> {
         if crate::list::send::collecting() {
             let mut submitted = self
                 .submitted
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            let value = number(&mut submitted);
-            crate::list::send::collect_signal(value);
+            let value = self.number_on(&mut submitted, which);
+            crate::list::send::collect_signal(value, which);
             return Ok(value);
         }
         let mut submitted = self.turn();
-        let value = number(&mut submitted);
+        let value = self.number_on(&mut submitted, which);
         check("Signal", unsafe {
-            self.queue.Signal(&self.submit_fence, value)
+            self.queue_on(which).Signal(self.fence_of(which), value)
         })?;
         SIGNALLED.fetch_max(value, std::sync::atomic::Ordering::AcqRel);
         Ok(value)
     }
 
-    /// Waits on `event` until the card has finished the submission the
-    /// submit fence's `value` stands for; whether it could wait.
+    /// Waits on `event` until the card has finished every submission up
+    /// to the one numbered `value`, on whichever queue each went: for each
+    /// queue's fence at the highest of its numbers not above `value`;
+    /// whether it could wait.
     pub(crate) fn wait_for(&self, value: u64, event: &Event) -> bool {
         if self.finished() >= value {
             return true;
         }
-        if unsafe { self.submit_fence.SetEventOnCompletion(value, event.0) }.is_err() {
-            return false;
+        let targets: Vec<(HostQueue, u64)> = if self.second.is_some() {
+            let numbers = self.numbers.lock().unwrap_or_else(PoisonError::into_inner);
+            [HostQueue::Main, HostQueue::Second]
+                .into_iter()
+                .filter_map(|which| {
+                    numbers.open[which.index()]
+                        .iter()
+                        .rev()
+                        .find(|&&open| open <= value)
+                        .map(|&open| (which, open))
+                })
+                .collect()
+        } else {
+            vec![(HostQueue::Main, value)]
+        };
+        for (which, target) in targets {
+            let fence = self.fence_of(which);
+            if unsafe { fence.GetCompletedValue() } >= target {
+                continue;
+            }
+            if unsafe { fence.SetEventOnCompletion(target, event.0) }.is_err() {
+                return false;
+            }
+            let _ = unsafe { WaitForSingleObject(event.0, INFINITE) };
         }
-        let _ = unsafe { WaitForSingleObject(event.0, INFINITE) };
         true
     }
 
-    /// The last submission the card finished, by the submit fence's value.
+    /// The highest number of the one count of submissions below which the
+    /// card has finished every submission, on whichever queue each went: the
+    /// submit fence's value with no second queue.
     pub fn finished(&self) -> u64 {
-        unsafe { self.submit_fence.GetCompletedValue() }
+        let main = unsafe { self.submit_fence.GetCompletedValue() };
+        let Some(second) = &self.second else {
+            return main;
+        };
+        let done = [main, unsafe { second.fence.GetCompletedValue() }];
+        let mut numbers = self.numbers.lock().unwrap_or_else(PoisonError::into_inner);
+        for (open, done) in numbers.open.iter_mut().zip(done) {
+            while open.front().is_some_and(|&value| value <= done) {
+                open.pop_front();
+            }
+        }
+        numbers
+            .open
+            .iter()
+            .filter_map(|open| open.front().copied())
+            .min()
+            .map_or_else(numbered, |first| first - 1)
     }
 
-    /// Runs `lists` on the queue and waits for the card to finish them,
-    /// under the submission lock, behind every send of bytes up on the copy
-    /// queue so far: a submission with nothing in flight. One the card took
-    /// over 250 ms with is warned of, and a device lost meanwhile ends the
-    /// run.
+    /// Runs `lists` on the main queue and waits for the card to finish them,
+    /// and with a second queue every submission numbered before them on
+    /// either queue, under the submission lock, behind every send of bytes
+    /// up on the copy queue so far: a submission with nothing in flight. One
+    /// the card took over 250 ms with is warned of, and a device lost
+    /// meanwhile ends the run.
     ///
     /// # Errors
     ///
@@ -355,7 +604,10 @@ impl Host {
     pub fn run_now(&self, lists: &[Option<ID3D12CommandList>]) -> Result<(), GraphicsError> {
         let mut submitted = self.turn();
         let started = Instant::now();
-        let value = number(&mut submitted);
+        let value = self.number_on(&mut submitted, HostQueue::Main);
+        if self.order_locked(HostQueue::Main, value - 1) {
+            crate::list::beside::waited(crate::list::beside::Why::Own);
+        }
         crate::memory::copy_queue::behind(&self.device, &self.queue);
         unsafe { self.queue.ExecuteCommandLists(lists) };
         self.sent(lists, "a host submission");
@@ -363,7 +615,14 @@ impl Host {
             self.queue.Signal(&self.submit_fence, value)
         })?;
         SIGNALLED.fetch_max(value, std::sync::atomic::Ordering::AcqRel);
-        if unsafe { self.submit_fence.GetCompletedValue() } < value {
+        if self.second.is_some() {
+            if !self.wait_for(value, &self.submit_event) {
+                return Err(GraphicsError::Call {
+                    call: "SetEventOnCompletion",
+                    source: windows::core::Error::empty(),
+                });
+            }
+        } else if unsafe { self.submit_fence.GetCompletedValue() } < value {
             check("SetEventOnCompletion", unsafe {
                 self.submit_fence
                     .SetEventOnCompletion(value, self.submit_event.0)
@@ -403,6 +662,20 @@ impl Host {
     /// programs, and [`GraphicsError::Call`] when no device or queue can be
     /// made.
     pub fn on(adapter: Option<&IDXGIAdapter1>) -> Result<Self, GraphicsError> {
+        Self::with_queues(adapter, false)
+    }
+
+    /// As [`Host::on`], with a second queue beside the main one, of the
+    /// same type, and its fence, when `second`.
+    ///
+    /// # Errors
+    ///
+    /// As [`Host::on`], and [`GraphicsError::Call`] when the second queue
+    /// or its fence cannot be made.
+    pub fn with_queues(
+        adapter: Option<&IDXGIAdapter1>,
+        second: bool,
+    ) -> Result<Self, GraphicsError> {
         failure::note_timeout_policy();
         let kept = crate::removal::turn_on();
         let debug_layer = crate::removal::turn_on_layer();
@@ -455,6 +728,11 @@ impl Host {
             device.CreateFence(0, D3D12_FENCE_FLAG_NONE)
         })?;
         let submit_event = Event::new()?;
+        let second = if second {
+            Some(second_queue(&device)?)
+        } else {
+            None
+        };
         if let Some(adapter) = &adapter {
             let _ = video::video_memory(adapter);
         }
@@ -471,10 +749,34 @@ impl Host {
             views,
             mapped: MappedWait::default(),
             submit_fence,
+            second,
+            numbers: Mutex::new(Numbers::default()),
             submitted: Mutex::new(0),
             submit_event,
         })
     }
+}
+
+/// A second direct queue on `device`, beside the main one, named, with a
+/// fence of its own: a direct queue takes the host's lists as they are
+/// made, every one a direct list, and every state Ravana moves textures to.
+///
+/// # Errors
+///
+/// [`GraphicsError::Call`] when the queue or the fence cannot be made.
+fn second_queue(device: &ID3D12Device) -> Result<Second, GraphicsError> {
+    let direct = D3D12_COMMAND_QUEUE_DESC {
+        Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+        ..Default::default()
+    };
+    let queue: ID3D12CommandQueue = check("CreateCommandQueue", unsafe {
+        device.CreateCommandQueue(&raw const direct)
+    })?;
+    crate::removal::name(&queue, || String::from("the host's second queue"));
+    let fence = check("CreateFence", unsafe {
+        device.CreateFence(0, D3D12_FENCE_FLAG_NONE)
+    })?;
+    Ok(Second { queue, fence })
 }
 
 /// A device at feature level `12_0` on `adapter`, or on the default
@@ -660,7 +962,8 @@ fn unfit(error: &GraphicsError) -> ! {
 pub fn host() -> Option<&'static Host> {
     let made = HOST.get_or_init(|| {
         let card = adapter::chosen();
-        match Host::on(card.as_ref().map(|card| &card.adapter)) {
+        let second = crate::list::beside::wanted();
+        match Host::with_queues(card.as_ref().map(|card| &card.adapter), second) {
             Ok(host) => {
                 ravana_core::vitals::card_from(card_memory);
                 Some(host)
