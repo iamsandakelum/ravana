@@ -580,8 +580,8 @@ fn draws(panel: &mut Panel, second: &Second, (staged, scratch): (Option<Staged>,
 /// structure work found in the air before a submission with the time
 /// waited for room, `pacing`, where told; the card's measured time over the
 /// estimate as learnt; the chunks measured past 100 ms, ember with any,
-/// with the addresses quarantined; and the instances that named a bottom
-/// level not built yet.
+/// with those past 250 ms and the addresses quarantined; and the instances
+/// that named a bottom level not built yet.
 fn rays(panel: &mut Panel, rays: &Rays, pacing: Option<Pacing>) {
     panel.heading("RT STRUCTURES");
     if let Some(pacing) = pacing {
@@ -604,7 +604,10 @@ fn rays(panel: &mut Panel, rays: &Rays, pacing: Option<Pacing>) {
         value(
             &rays.slow.to_string(),
             colour,
-            &format!(" · {} QUARANTINED", rays.quarantined),
+            &format!(
+                " · {} OVER 250 MS · {} QUARANTINED",
+                rays.stuck, rays.quarantined
+            ),
         ),
     );
     panel.row(
@@ -1105,7 +1108,7 @@ mod tests {
                 joined(right_of(&panel, "SLOW CHUNKS")),
                 right_of(&panel, "SLOW CHUNKS")[0].colour
             ),
-            (String::from("2 · 0 QUARANTINED"), EMBER)
+            (String::from("2 · 1 OVER 250 MS · 0 QUARANTINED"), EMBER)
         );
         assert_eq!(joined(right_of(&panel, "NAMED BEFORE BUILT")), "1,284");
     }

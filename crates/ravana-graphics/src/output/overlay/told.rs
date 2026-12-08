@@ -220,6 +220,8 @@ pub(super) struct Rays {
     pub learnt: f64,
     /// The chunks of structure work measured past 100 ms.
     pub slow: u64,
+    /// Of those, the chunks measured past 250 ms.
+    pub stuck: u64,
     /// The addresses never built again after a build past 250 ms.
     pub quarantined: u64,
     /// The instances that named a bottom level the card had not built yet
@@ -291,12 +293,13 @@ pub(super) fn gather() -> Told {
 /// The host's ray-tracing structures' counts, while they are built on the
 /// host; none otherwise.
 fn rays() -> Option<Rays> {
-    let (learnt, slow, quarantined, unbuilt) = crate::structures::panel_counts()?;
+    let counts = crate::structures::panel_counts()?;
     Some(Rays {
-        learnt,
-        slow,
-        quarantined,
-        unbuilt,
+        learnt: counts.learnt,
+        slow: counts.slow,
+        stuck: counts.stuck,
+        quarantined: counts.quarantined,
+        unbuilt: counts.unbuilt,
     })
 }
 

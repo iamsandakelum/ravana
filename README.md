@@ -932,8 +932,10 @@ as large as a row's, titles and names included, and the rows' text is as
 large as text at the display's own scale in Windows: on a 16-inch 2560x1600
 laptop at 150 to 175 per cent a line is about 3.5 mm tall. `[overlay] size` in `ravana.toml`
 makes it a little smaller or larger. When the panels would not fit the screen
-they shrink together to ten points; then a panel too tall folds into two
-columns where the width allows, the panels and the menu narrow to their lines,
+the extended figures fold into two columns first, where the width allows,
+rather than have the letters shrink below the size the full panel gets on its
+own; then they shrink together to ten points; then a panel too tall folds into
+two columns where the width allows, the panels and the menu narrow to their lines,
 and the least useful sections give way, the PC's lines first, then the
 history, the game, the picture and the system, the frames and the limit never;
 only past that do the letters get smaller still. The colours are Ravana's own,

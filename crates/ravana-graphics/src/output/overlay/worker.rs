@@ -12,7 +12,9 @@
 //! letters' size follows the display's scale, as text there does: thirteen
 //! points at the medium size, smaller or larger as the settings file says,
 //! and the panels shrink together until all fit the output beside each
-//! other, the menu with them; at ten points and below they are narrowed,
+//! other, the menu with them, the extended figures folded into two columns
+//! before the letters would shrink below the size the full panel gets
+//! alone; at ten points and below they are narrowed,
 //! folded and shortened as the fit module says, down to the least the
 //! letters are ever drawn at, and only an output too small even then cuts
 //! off what does not fit. While the settings menu shows, each press wakes
@@ -330,21 +332,24 @@ impl Worker {
     /// The panels of `showing` for `output` on `host`: the counter's line,
     /// the full panel and the extended figures, any absent; the extended
     /// figures leave out what the full panel shows beside them, and read the
-    /// frame time it reads.
+    /// frame time it reads. With the extended figures alone, the full panel
+    /// as it would be drawn too, its size measuring theirs.
     fn panels(
         &mut self,
         host: &Host,
         showing: u32,
         output: Output,
-    ) -> (Option<Counter>, [Option<Panel>; 2]) {
+    ) -> (Option<Counter>, [Option<Panel>; 2], Option<Panel>) {
         let summary = self.frames.summary();
         let generated = crate::upscale::shown_per_frame();
         let counter = (showing & COUNTER != 0).then(|| {
             let setting = crate::effective::effective().frame_generation.runs;
             status::counter(&summary, generated, setting)
         });
-        let full = (showing & STATUS != 0).then(|| {
-            self.history.add(&summary, &self.figures.0);
+        let built = (showing & (STATUS | EXTENDED) != 0).then(|| {
+            if showing & STATUS != 0 {
+                self.history.add(&summary, &self.figures.0);
+            }
             let card = self.card.get_or_insert_with(|| Card::of(host));
             status::full(Sources {
                 summary: &summary,
@@ -356,6 +361,11 @@ impl Worker {
                 lists: self.extended.0.lists,
             })
         });
+        let (full, measured) = if showing & STATUS != 0 {
+            (built, None)
+        } else {
+            (None, built)
+        };
         let more = (showing & EXTENDED != 0).then(|| {
             let beside = full.as_ref().map_or_default(status::facts);
             let figures = extended::Figures {
@@ -364,7 +374,7 @@ impl Worker {
             };
             extended::panel(&figures, &beside)
         });
-        (counter, [full, more])
+        (counter, [full, more], measured)
     }
 
     /// The counter's pill for `counter` with the rows' letters `height`
@@ -415,7 +425,7 @@ impl Worker {
     /// the fit module places them, the letters as large as lets all fit,
     /// and hands them over once the card is past the place they go into.
     fn draw(&mut self, host: &Host, showing: u32, output: Output, now: Instant) {
-        let (counter, panels) = self.panels(host, showing, output);
+        let (counter, panels, measured) = self.panels(host, showing, output);
         let blender = if counter.is_some() {
             self.blender(host, output)
         } else {
@@ -435,11 +445,11 @@ impl Worker {
             None => None,
         };
         let menu = (showing & MENU != 0).then(|| self.menu.columns());
-        let Some((height, plan)) = choose(
+        let Some((height, plan)) = choose_panels(
             &mut self.letters,
             (output, start, readable),
             drawn_pill,
-            (panels[0].as_ref(), panels[1].as_ref()),
+            [&panels[0], &panels[1], &measured],
             menu,
         ) else {
             return;
@@ -590,6 +600,89 @@ fn choose(
     best.map(|(_, chosen, plan)| (chosen, plan))
 }
 
+/// The letters' height and the plan for the full panel, the extended
+/// figures and the menu as [`choose_folding`] gives them, the extended
+/// figures folding before the letters would shrink below the size the full
+/// panel, shown or else `measured`, gets alone: of `panels`, the full panel,
+/// the extended figures and the full panel measured.
+fn choose_panels(
+    kept: &mut Vec<(u32, Letters)>,
+    sizes: (Output, u32, u32),
+    counted: Option<(Pair, u32)>,
+    [full, more, measured]: [&Option<Panel>; 3],
+    menu: Option<usize>,
+) -> Option<(u32, Plan)> {
+    let fold_at = more.as_ref().map_or(sizes.1, |_| {
+        fold_height(kept, sizes, counted, full.as_ref().or(measured.as_ref()))
+    });
+    choose_folding(
+        kept,
+        sizes,
+        counted,
+        (full.as_ref(), more.as_ref()),
+        (menu, fold_at),
+    )
+}
+
+/// The letters' height the full panel `full` gets alone in `output`, the
+/// counter's pill `counted` above it, as [`choose`] gives it, below which
+/// the extended figures fold rather than shrink; `start` without one.
+fn fold_height(
+    kept: &mut Vec<(u32, Letters)>,
+    (output, start, readable): (Output, u32, u32),
+    counted: Option<(Pair, u32)>,
+    full: Option<&Panel>,
+) -> u32 {
+    full.and_then(|full| {
+        choose(
+            kept,
+            (output, start, readable),
+            counted,
+            (Some(full), None),
+            None,
+        )
+    })
+    .map_or(start, |(height, _)| height)
+}
+
+/// The letters' height and the plan for the panels `full` and `more`, the
+/// counter's pill `counted` at the height it was drawn at, and the menu
+/// `menu` letters across, in `output`, the letters drawn into `kept`, as
+/// [`choose`] gives them with the extended figures `more` folded into two
+/// columns before the letters would shrink below `fold_at`: the largest
+/// height from `start` down to `fold_at` at which all fit whole as built,
+/// else the largest there at which they fit with the extended figures
+/// folded, else as [`choose`] gives; none when Windows draws no letters.
+fn choose_folding(
+    kept: &mut Vec<(u32, Letters)>,
+    (output, start, readable): (Output, u32, u32),
+    counted: Option<(Pair, u32)>,
+    (full, more): (Option<&Panel>, Option<&Panel>),
+    (menu, fold_at): (Option<usize>, u32),
+) -> Option<(u32, Plan)> {
+    if let Some(more) = more {
+        let top = start.max(LEAST_HEIGHT);
+        for folding in [false, true] {
+            for height in (fold_at.clamp(LEAST_HEIGHT, top)..=top).rev() {
+                let look = Look::of(letters_for(kept, height)?);
+                let folded = folding.then(|| look.folded(more));
+                let wanted = Wanted {
+                    counter: counted.map(|(size, drawn)| scaled(size, drawn, height)),
+                    full,
+                    more: Some(folded.as_ref().unwrap_or(more)),
+                    menu,
+                };
+                let room = (output.width, output.height);
+                let plan = fit::plan(room, inset(height), &look, &wanted, false);
+                if plan.fits {
+                    return Some((height, plan));
+                }
+            }
+        }
+    }
+    choose(kept, (output, start, readable), counted, (full, more), menu)
+}
+
 /// Cuts each of `pictures` placed at `corners` to what of it fits `output`
 /// `at` from its edges, letting go of the place of one with nothing left:
 /// only on an output too small for anything else.
@@ -664,7 +757,10 @@ fn tell() {
 mod tests {
     use ravana_core::overlay::PanelSize;
 
-    use super::{LEAST_HEIGHT, choose, inset, least_height, letter_height, letters_for, scaled};
+    use super::{
+        LEAST_HEIGHT, choose_folding, fold_height, inset, least_height, letter_height, letters_for,
+        scaled,
+    };
     use crate::output::overlay::fit::Pair;
     use crate::output::overlay::paint::Look;
     use crate::output::overlay::scenes;
@@ -724,7 +820,9 @@ mod tests {
     /// over another, nothing cut off, with every figure the panels show
     /// filled in, the extended figures beside the full panel leaving out
     /// what it shows; on the largest at 168 dots per inch and the medium
-    /// size all fit with every line, unfolded.
+    /// size all fit with every line, the full panel unfolded; and on the
+    /// largest, without the menu, the extended figures fold rather than
+    /// have their letters shrink below the size the full panel gets alone.
     #[test]
     fn fits_every_output() {
         let mut kept = Vec::new();
@@ -758,9 +856,16 @@ mod tests {
                         (set & 4 != 0).then_some(more),
                     );
                     let menu = (set & 8 != 0).then_some(72);
-                    let (letters, plan) =
-                        choose(&mut kept, (output, start, readable), counter, panels, menu)
-                            .unwrap();
+                    let fold_at =
+                        fold_height(&mut kept, (output, start, readable), counter, Some(&full));
+                    let (letters, plan) = choose_folding(
+                        &mut kept,
+                        (output, start, readable),
+                        counter,
+                        panels,
+                        (menu, fold_at),
+                    )
+                    .unwrap();
                     let at = inset(letters);
                     let look = Look::of(letters_for(&mut kept, letters).unwrap());
                     let case = format!("{width}x{height} at {dpi} dpi, {size:?}, set {set}");
@@ -787,9 +892,15 @@ mod tests {
                         for (panel, built) in [(&plan.full, &full), (&plan.more, more)] {
                             if let Some(panel) = panel {
                                 assert_eq!(panel.lines.len(), built.lines.len(), "{case}");
-                                assert_eq!(panel.fold, 0, "{case}");
                             }
                         }
+                        assert!(
+                            plan.full.as_ref().is_none_or(|full| full.fold == 0),
+                            "{case}"
+                        );
+                    }
+                    if width == 2_560 && set & 4 != 0 && set & 8 == 0 {
+                        assert!(letters >= fold_at, "{case}: {letters} under {fold_at}");
                     }
                 }
             }
