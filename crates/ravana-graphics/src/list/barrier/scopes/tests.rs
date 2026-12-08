@@ -7,7 +7,8 @@ use windows::Win32::Graphics::Direct3D12::ID3D12GraphicsCommandList7;
 use windows::core::Interface;
 
 use super::{
-    FULL, Read, Scope, TitleBuffer, TitleGroup, TitleTexture, orders_arguments, read, record,
+    FULL, MOST_MERGED, Read, Scope, TitleBuffer, TitleGroup, TitleTexture, merged,
+    orders_arguments, read, record,
 };
 use crate::list::handoff::{Run, Side};
 use crate::list::host::HostList;
@@ -16,6 +17,51 @@ use crate::memory::factory::{Kind, make};
 /// A scope of `sync` and `access`.
 const fn scope(sync: [u32; 2], access: [u32; 2]) -> Scope {
     Scope { sync, access }
+}
+
+/// Two calls merged keep both calls' scopes and, where the first call's
+/// work after meets the second's work before, the scope from the first's
+/// before to the second's after: compute writes then copies after, and
+/// copies then pixel reads after, chain into compute writes then pixel
+/// reads; a pixel scope after and a compute scope before do not chain, nor
+/// do all shading and copies; all shading meets compute; a call holding a
+/// full barrier makes the merge one full barrier, as do too many scopes.
+#[test]
+fn merged_calls_keep_their_chains() {
+    let (compute, copy, pixel, shading) = (0x80, 0x200, 0x10, 0x1000);
+    let (write, copy_source, read) = (0x10, 0x800, 0x80);
+    let first = scope([compute, copy], [write, copy_source]);
+    let second = scope([copy, pixel], [copy_source, read]);
+    assert_eq!(
+        merged(&[first], &[second]),
+        [first, second, scope([compute, pixel], [write, read])]
+    );
+    let apart = scope([compute, pixel], [write, read]);
+    let after_compute = scope([compute, copy], [write, copy_source]);
+    assert_eq!(merged(&[apart], &[after_compute]), [apart, after_compute]);
+    let shaded = scope([copy, shading], [copy_source, read]);
+    assert_eq!(
+        merged(&[shaded], &[after_compute]),
+        [
+            shaded,
+            after_compute,
+            scope([copy, copy], [copy_source, copy_source])
+        ]
+    );
+    assert_eq!(
+        merged(&[shaded], &[scope([copy, pixel], [copy_source, read])]).len(),
+        2
+    );
+    assert_eq!(merged(&[first], &[first]), [first]);
+    assert_eq!(merged(&[first], &[FULL, second]), [FULL]);
+    assert_eq!(merged(&[FULL], &[second]), [FULL]);
+    let syncs = [0x4, 0x8, 0x10, 0x20, 0x40, 0x80];
+    let many: Vec<Scope> = syncs
+        .iter()
+        .flat_map(|&before| syncs.map(|after| scope([before, after], [0, 0])))
+        .collect();
+    assert!(many.len() > MOST_MERGED);
+    assert_eq!(merged(&many, &[second]), [FULL]);
 }
 
 /// A scope orders the argument fetch after shaders' writes when it waits
