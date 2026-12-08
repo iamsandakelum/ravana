@@ -154,8 +154,9 @@ fn nanos(span: std::time::Duration) -> u64 {
 /// the passes that looked, the slots they looked at a frame, and the
 /// milliseconds a frame choosing them, looking, noting what they found,
 /// joining it by copy, and of the passes whole; the slots the moves named
-/// a frame and the changes no event named; the whole and the slots handed
-/// to Ravana's panels too while one shows.
+/// a frame, the changes no event named and the moves of the memory table's
+/// answers over all memory in the second; the whole, the slots and the
+/// moves over all memory handed to Ravana's panels too while one shows.
 #[expect(
     clippy::cast_precision_loss,
     reason = "a second's counts and nanoseconds are far below 2^52"
@@ -168,12 +169,17 @@ fn speak(frames: u64, _long: bool) {
     let [named, unheard] = EVENTS
         .each_ref()
         .map(|count| count.swap(0, Ordering::Relaxed));
-    crate::output::overlay::passes_second(whole as f64 / 1e6 / frames, slots as f64 / frames);
+    let everywhere = crate::memory::table::moves_everywhere();
+    crate::output::overlay::passes_second(
+        whole as f64 / 1e6 / frames,
+        slots as f64 / frames,
+        everywhere as f64,
+    );
     if passes == 0 {
         return;
     }
     let ms = |nanos: u64| format!("{:.2}", nanos as f64 / 1e6 / frames);
-    tracing::info!(target: "d3d12", passes, slots = format_args!("{:.0}", slots as f64 / frames), choose_ms = %ms(choosing), look_ms = %ms(looking), note_ms = %ms(noting), join_ms = %ms(joining), pass_ms = %ms(whole), named = format_args!("{:.0}", named as f64 / frames), unheard, "the heap buffer passes a frame, on whichever thread ran them: the passes that looked, the slots they looked at, the milliseconds choosing them, looking, noting what they found and joining it by copy, and the passes whole; the slots the memory table's moves named a frame, and the changes in the last second the check of the events found that no event named (RAVANA_PASS_EVENTS)");
+    tracing::info!(target: "d3d12", passes, slots = format_args!("{:.0}", slots as f64 / frames), choose_ms = %ms(choosing), look_ms = %ms(looking), note_ms = %ms(noting), join_ms = %ms(joining), pass_ms = %ms(whole), named = format_args!("{:.0}", named as f64 / frames), unheard, moves_everywhere = everywhere, "the heap buffer passes a frame, on whichever thread ran them: the passes that looked, the slots they looked at, the milliseconds choosing them, looking, noting what they found and joining it by copy, and the passes whole; the slots the memory table's moves named a frame, the changes in the last second the check of the events found that no event named (RAVANA_PASS_EVENTS), and the moves of the memory table's answers over all memory in the last second, after each of which a pass by events looks at a sixteenth in turn");
 }
 
 #[cfg(test)]

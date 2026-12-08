@@ -17,7 +17,9 @@
 //! no structure is built for them, the tessellation pass's mesh records
 //! made whole, the console's quad sample mask, which fades levels of
 //! detail into each other, runs of indirect executions of one pipeline
-//! recorded as one, and the readout of the game's interface composite.
+//! recorded as one, the readout of the game's interface composite, and
+//! what a PC list was given last of the bind state, so a bind sends only
+//! what changed.
 
 pub mod away;
 pub mod backlog;
@@ -48,6 +50,7 @@ pub mod quad_mask;
 pub mod run;
 pub mod runs;
 pub mod scratch;
+pub mod sent;
 pub mod stamps;
 pub mod stand_ins;
 pub mod tables;

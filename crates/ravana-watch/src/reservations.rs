@@ -25,6 +25,14 @@ const CLASSES: usize = usize::BITS as usize;
 /// The reservations noted, by size class.
 static RESERVATIONS: RwLock<Kept> = RwLock::new(Kept::new());
 
+/// The game's heaps committed whole as they were reserved, read-write,
+/// by first byte with the byte past each one's end: the write-combined
+/// heap and the coherent ones, which the runtime answers with plain
+/// committed memory and no view, and which the game frees only as it
+/// ends, so their bytes are readable for the run with nothing asked of
+/// Windows.
+static COMMITTED: RwLock<BTreeMap<usize, usize>> = RwLock::new(BTreeMap::new());
+
 /// Reservations by size class, each by its first byte and turn.
 #[derive(Debug)]
 struct Kept {
@@ -191,6 +199,37 @@ pub(crate) fn forget(at: usize, len: usize) {
         .write()
         .unwrap_or_else(PoisonError::into_inner)
         .forget(at, len);
+    let mut committed = COMMITTED.write().unwrap_or_else(PoisonError::into_inner);
+    if len == 0 {
+        committed.remove(&at);
+    } else {
+        let end = at.saturating_add(len);
+        committed.retain(|&start, &mut heap_end| heap_end <= at || start >= end);
+    }
+}
+
+/// Notes `[at, at + len)` one of the game's heaps committed whole as it
+/// was reserved.
+pub(crate) fn add_committed(at: usize, len: usize) {
+    if len > 0 {
+        COMMITTED
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(at, at.saturating_add(len));
+    }
+}
+
+/// Whether `[at, at + len)`, a length of 0 taken as 1, lies wholly in one
+/// of the game's heaps committed whole as it was reserved, so it reads
+/// with nothing asked of Windows.
+pub fn in_committed_heap(at: usize, len: usize) -> bool {
+    let end = at.saturating_add(len.max(1));
+    COMMITTED
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .range(..=at)
+        .next_back()
+        .is_some_and(|(_, &heap_end)| end <= heap_end)
 }
 
 /// The reservations made with exactly `flags` as runs `[start, end)` in
@@ -214,8 +253,8 @@ pub fn holding(at: usize, len: usize) -> Option<(u64, u32)> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Kept, holding, with_flags};
-    use crate::notices::{freed, reserved};
+    use super::{Kept, holding, in_committed_heap, with_flags};
+    use crate::notices::{committed_heap, freed, reserved};
 
     /// A reservation as a list of them in the order noted holds it: its
     /// first byte, the byte past its end, its flags and protection.
@@ -360,5 +399,20 @@ mod tests {
             assert_eq!(kept.with_flags(flags), runs);
         }
         assert!(listed.len() > 64);
+    }
+
+    /// A heap committed whole holds every range wholly inside it and none
+    /// that runs past it; freed, it holds none.
+    #[test]
+    fn committed_heaps_hold_their_ranges() {
+        let base = 0x7D_0000_0000;
+        let size = 1 << 20;
+        committed_heap(base, size);
+        assert!(in_committed_heap(base, size));
+        assert!(in_committed_heap(base + 64, 0));
+        assert!(!in_committed_heap(base + size - 8, 16));
+        assert!(!in_committed_heap(base - 8, 16));
+        freed(base + 4096, 4096);
+        assert!(!in_committed_heap(base, 16));
     }
 }

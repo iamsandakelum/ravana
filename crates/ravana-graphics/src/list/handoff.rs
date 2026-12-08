@@ -1333,7 +1333,9 @@ fn ask_write_log(
 
 /// Sweeps idle memory on `host`, spec 03 3.7 step 11, as [`sweep_turn`]
 /// says when submissions fly, `flying`, as the sweep may let go of what
-/// flights in the air use.
+/// flights in the air use; with `RAVANA_SWEEP_IN_AIR` the turn that would
+/// wait for them to land sweeps at once, what it lets go waiting on the
+/// releasing thread for the card instead.
 fn sweep(host: &Host, flying: bool) {
     let idle = super::flights::idle();
     let now = crate::resource::room::now_ms();
@@ -1346,7 +1348,9 @@ fn sweep(host: &Host, flying: bool) {
     match sweep_turn(flying, idle, super::flights::stage(), due) {
         Turn::Not => return,
         Turn::Landed => {
-            wait_for_flights(Why::Sweep, || true);
+            if !crate::resource::release::in_air() {
+                wait_for_flights(Why::Sweep, || true);
+            }
             SETTLED_AT.store(now.max(1), Ordering::Relaxed);
         }
         Turn::Now => {}

@@ -121,6 +121,10 @@ pub struct Taken {
 /// The takes by start; they never overlap.
 static TAKEN: RwLock<BTreeMap<usize, Arc<Taken>>> = RwLock::new(BTreeMap::new());
 
+/// The span the takes cover, for lookups outside it to answer with no
+/// lock.
+static SPAN: super::span::Span = super::span::Span::new();
+
 /// Whether any buffer was taken, asked first on the busy paths.
 static ANY: AtomicBool = AtomicBool::new(false);
 
@@ -212,8 +216,15 @@ fn taken() -> std::sync::RwLockReadGuard<'static, BTreeMap<usize, Arc<Taken>>> {
 }
 
 /// The takes, to change.
-fn taken_mut() -> std::sync::RwLockWriteGuard<'static, BTreeMap<usize, Arc<Taken>>> {
-    TAKEN.write().unwrap_or_else(PoisonError::into_inner)
+fn taken_mut() -> super::span::Changing<'static, Taken> {
+    super::span::Changing::new(TAKEN.write().unwrap_or_else(PoisonError::into_inner), &SPAN)
+}
+
+impl super::span::Spanned for Taken {
+    /// The address past its last byte.
+    fn end(&self) -> usize {
+        self.start + self.length
+    }
 }
 
 /// Whether card-written buffers are taken: `RAVANA_TAKEN_BUFFERS`, on
@@ -300,7 +311,7 @@ pub fn registering(asked: Creating, start: usize, length: usize) -> bool {
             .collect();
         let mut span = (start, start + length);
         for gone in &over {
-            if let Some(old) = map.remove(gone) {
+            if let Some(old) = map.remove(*gone) {
                 span = (span.0.min(old.start), span.1.max(old.start + old.length));
             }
         }
@@ -334,7 +345,7 @@ pub fn let_go_over(start: usize, length: usize) {
         .collect();
     let mut span: Option<(usize, usize)> = None;
     for gone in &over {
-        if let Some(old) = map.remove(gone) {
+        if let Some(old) = map.remove(*gone) {
             let (from, to) = span.unwrap_or((old.start, old.start + old.length));
             span = Some((from.min(old.start), to.max(old.start + old.length)));
         }
@@ -352,7 +363,7 @@ fn take_out(memory: usize) -> bool {
     if memory == 0 || !ANY.load(Ordering::Acquire) {
         return false;
     }
-    let Some(take) = taken_mut().remove(&memory) else {
+    let Some(take) = taken_mut().remove(memory) else {
         return false;
     };
     super::table::answers_moved_between(take.start, take.start + take.length);
@@ -583,9 +594,10 @@ pub fn meets(at: u64, length: u64) -> bool {
     let (Ok(at), Ok(length)) = (usize::try_from(at), usize::try_from(length)) else {
         return false;
     };
-    meeting(&taken(), (at, at.saturating_add(length.max(1))))
-        .next()
-        .is_some()
+    SPAN.may_meet(at, length)
+        && meeting(&taken(), (at, at.saturating_add(length.max(1))))
+            .next()
+            .is_some()
 }
 
 /// Counts a read of `reader`'s of title memory `[at, at + length)` when a
@@ -606,6 +618,9 @@ pub fn copies_meeting(at: u64, length: u64) -> Vec<(u64, u64, Arc<Copy>)> {
     let (Ok(at), Ok(length)) = (usize::try_from(at), usize::try_from(length)) else {
         return Vec::new();
     };
+    if !SPAN.may_meet(at, length) {
+        return Vec::new();
+    }
     meeting(&taken(), (at, at.saturating_add(length.max(1))))
         .filter_map(|take| {
             let copy = take
@@ -635,6 +650,9 @@ pub fn copy_holding(at: u64, length: u64) -> Option<Arc<Copy>> {
         return None;
     }
     let (at, length) = (usize::try_from(at).ok()?, usize::try_from(length).ok()?);
+    if !SPAN.may_meet(at, length) {
+        return None;
+    }
     let take = holding_in(&taken(), at, length)?;
     take.copy
         .lock()
@@ -652,6 +670,9 @@ pub fn copy_for(host: &Host, at: u64, length: u64) -> Option<Arc<Copy>> {
         return None;
     }
     let (start, bytes) = (usize::try_from(at).ok()?, usize::try_from(length).ok()?);
+    if !SPAN.may_meet(start, bytes) {
+        return None;
+    }
     let take = holding_in(&taken(), start, bytes)?;
     let mut held = take.copy.lock().unwrap_or_else(PoisonError::into_inner);
     if let Some(copy) = held.as_ref() {

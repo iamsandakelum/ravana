@@ -39,8 +39,8 @@ use super::panel::{
 };
 use super::screen::Screen;
 use super::told::{
-    Asked, Holds, KeptHeaps, Pacing, Queues, Rays, Scratch, Sends, Staged, Standing, Sweep, Told,
-    WHY_NAMES,
+    Asked, Detail, Holds, KeptHeaps, Pacing, Queues, Rays, Scratch, Sends, Staged, Standing,
+    States, Sweep, Told, WHY_NAMES,
 };
 use crate::output::costs::PARTS;
 use crate::video::VideoMemory;
@@ -332,11 +332,18 @@ fn split(panel: &mut Panel, second: &Second, figures: &Figures, beside: &[String
 
 /// Adds where the card's memory goes, `memory` as told against `video`'s
 /// budget: a bar of its parts, the largest in rows of their own, the
-/// clamps' buffers kept, `clamps` mebibytes, where told, then the card's
+/// clamps' buffers kept, `clamps` mebibytes, where told, the levels
+/// streamed textures are asked below the game's choice with what their
+/// drop earned, `detail`, ember with any, where told, then the card's
 /// memory spilled into the PC's, crimson with any, Ravana's own memory in
 /// the PC's memory the card reads against that memory's use, and the
 /// copies against their line on the card.
-fn memory(panel: &mut Panel, memory: &Memory, video: Option<VideoMemory>, clamps: Option<f64>) {
+fn memory(
+    panel: &mut Panel,
+    memory: &Memory,
+    video: Option<VideoMemory>,
+    (clamps, detail): (Option<f64>, Option<Detail>),
+) {
     panel.heading("WHERE MEMORY GOES");
     let mib = |bytes: u64| f64::from(u32::try_from(bytes >> 20).unwrap_or(u32::MAX));
     let used = video.map_or(memory.card, |video| mib(video.used).max(memory.card));
@@ -378,6 +385,9 @@ fn memory(panel: &mut Panel, memory: &Memory, video: Option<VideoMemory>, clamps
     }
     if let Some(clamps) = clamps {
         panel.row("CLAMPS KEPT", value(&format!("{clamps:.0}"), VALUE, " MB"));
+    }
+    if let Some(detail) = detail {
+        panel.row("TEXTURE DETAIL", detail_value(detail));
     }
     let spilled = if memory.spilled >= 1.0 {
         super::panel::CRIMSON
@@ -435,6 +445,27 @@ fn upkeep(panel: &mut Panel, sweep: Option<Sweep>, heaps: Option<KeptHeaps>) {
             ),
         );
     }
+}
+
+/// The texture detail's value: every level the game chose while none is
+/// taken off, else the levels down, ember, and the mebibytes their drop
+/// earned.
+fn detail_value(detail: Detail) -> Vec<Span> {
+    if detail.below < 0.5 {
+        return value("ALL", VALUE, " LEVELS");
+    }
+    let levels = if detail.below < 1.5 {
+        "LEVEL"
+    } else {
+        "LEVELS"
+    };
+    let mut right = value(
+        &format!("{:.0}", detail.below),
+        EMBER,
+        &format!(" {levels} DOWN"),
+    );
+    right.push(span(&format!(" · {:.0} MB", detail.earned), DIM));
+    right
 }
 
 /// Adds the submission line: a bar of its thread's time by the kind of
@@ -618,10 +649,16 @@ fn held(panel: &mut Panel, second: &Second, workers: usize, holds: Option<Holds>
 
 /// Adds the draws a frame, those dropped, ember with any, with how many
 /// of those had their pipeline being made, the indirect executions, the
+/// state sets of the binds and fixed-function calls a frame with the share
+/// left unsent as the list held them already, `states`, while told, the
 /// staged views found and made a frame, `staged`, while told, and the
 /// scratch slots' takes refused in the last minute, ember with any, with
 /// those that waited, `scratch`, where told.
-fn draws(panel: &mut Panel, second: &Second, (staged, scratch): (Option<Staged>, Option<Scratch>)) {
+fn draws(
+    panel: &mut Panel,
+    second: &Second,
+    (states, staged, scratch): (Option<States>, Option<Staged>, Option<Scratch>),
+) {
     panel.heading("DRAWS");
     let (draws, left_out, being_made, indirect) = second.draws;
     panel.row(
@@ -639,6 +676,16 @@ fn draws(panel: &mut Panel, second: &Second, (staged, scratch): (Option<Staged>,
         ),
     );
     panel.row("INDIRECT", value(&count(indirect).to_string(), VALUE, ""));
+    if let Some(states) = states {
+        panel.row(
+            "STATE SETS",
+            value(
+                &super::status::thousands(count(states.sets)),
+                VALUE,
+                &format!(" · {:.0}% UNSENT", states.unsent_share().unwrap_or(0.0)),
+            ),
+        );
+    }
     if let Some(staged) = staged {
         panel.row(
             "STAGED VIEWS",
@@ -665,11 +712,15 @@ fn draws(panel: &mut Panel, second: &Second, (staged, scratch): (Option<Staged>,
 /// for each not told: the write watch's kernel calls outside the
 /// submissions' queries, milliseconds a frame with the caller whose calls
 /// took most; the heap buffer passes' milliseconds a frame with the slots
-/// they looked at; the read-back objects' landings a frame and their
-/// milliseconds; the relay's milliseconds a frame landing flights with the
-/// lag to their signals; and the line's milliseconds a frame waiting while
-/// the flights held as many lists as it lets fly. Milliseconds over
-/// [`OFF_LONG_MS`] are ember.
+/// they looked at, and the memory table's moves over all memory a second,
+/// after each of which a pass by events looks at a sixteenth; the
+/// read-back objects' landings a frame and their
+/// milliseconds, and the closes of locks on them the game's threads judged
+/// a frame with theirs; the relay's milliseconds a frame landing flights with the
+/// lag to their signals; the line's milliseconds a frame waiting while
+/// the flights held as many lists as it lets fly; and those it waited for
+/// them to land for the sweep, with the objects let go and not dropped
+/// yet. Milliseconds over [`OFF_LONG_MS`] are ember.
 fn off_line(panel: &mut Panel, told: &Told) {
     panel.heading("OFF THE LINE");
     let tone = |ms: f64| if ms > OFF_LONG_MS { EMBER } else { VALUE };
@@ -690,6 +741,10 @@ fn off_line(panel: &mut Panel, told: &Told) {
         right
     });
     panel.row("BUFFER PASS", passes);
+    let everywhere = told.passes.map_or_else(dash, |passes| {
+        value(&format!("{:.1}", passes.everywhere), VALUE, " A SECOND")
+    });
+    panel.row("MOVES EVERYWHERE", everywhere);
     let landings = told.landings.map_or_else(dash, |landings| {
         value(
             &format!("{:.1}", landings.count),
@@ -698,6 +753,14 @@ fn off_line(panel: &mut Panel, told: &Told) {
         )
     });
     panel.row("READ-BACKS", landings);
+    let closes = told.landings.map_or_else(dash, |landings| {
+        value(
+            &format!("{:.1}", landings.closes),
+            tone(landings.close_ms),
+            &format!(" A FRAME · {:.1} MS", landings.close_ms),
+        )
+    });
+    panel.row("READ-BACK CLOSES", closes);
     let relay = told.relay.map_or_else(dash, |relay| {
         let mut right = milliseconds(relay.landing, tone(relay.landing));
         right.push(span(&format!(" · LAG {:.1} MS", relay.lag), DIM));
@@ -708,6 +771,18 @@ fn off_line(panel: &mut Panel, told: &Told) {
         milliseconds(relay.crowded, tone(relay.crowded))
     });
     panel.row("CROWDED WAITS", crowded);
+    let sweep = told.relay.map_or_else(dash, |relay| {
+        let mut right = milliseconds(relay.sweep, tone(relay.sweep));
+        right.push(span(
+            &format!(
+                " · {} TO FREE",
+                super::status::thousands(count(relay.to_free))
+            ),
+            DIM,
+        ));
+        right
+    });
+    panel.row("SWEEP WAITS", sweep);
 }
 
 /// Adds the title's ray-tracing structures built on the host: the most
@@ -763,7 +838,12 @@ pub(super) fn panel(figures: &Figures, beside: &[String]) -> Panel {
     let told = &figures.told;
     if let Some(memory_told) = figures.memory {
         panel.rank(RANKS[0]);
-        memory(&mut panel, &memory_told, figures.video, told.clamps);
+        memory(
+            &mut panel,
+            &memory_told,
+            figures.video,
+            (told.clamps, told.detail),
+        );
         upkeep(&mut panel, told.sweep, told.heaps);
     }
     if let Some(submission) = figures.line {
@@ -793,7 +873,11 @@ pub(super) fn panel(figures: &Figures, beside: &[String]) -> Panel {
     panel.rank(RANKS[2]);
     held(&mut panel, &second, told.workers, told.holds);
     panel.rank(RANKS[4]);
-    draws(&mut panel, &second, (told.staged, told.scratch));
+    draws(
+        &mut panel,
+        &second,
+        (told.states, told.staged, told.scratch),
+    );
     if let Some(structures) = told.rays {
         panel.rank(RANKS[7]);
         rays(&mut panel, &structures, told.pacing);
@@ -1258,6 +1342,16 @@ mod tests {
         );
     }
 
+    /// The state sets a frame with the share left unsent as the list held
+    /// them, under the indirect executions, while told.
+    #[test]
+    fn shows_the_state_sets() {
+        let told = panel(&told_figures(), &[]);
+        assert_eq!(joined(right_of(&told, "STATE SETS")), "31,402 · 58% UNSENT");
+        let quiet = rows_titled(&panel(&figures(), &[]));
+        assert!(!quiet.iter().any(|title| title == "STATE SETS"));
+    }
+
     /// The left sides of `panel`'s rows.
     fn rows_titled(panel: &Panel) -> Vec<String> {
         panel
@@ -1272,10 +1366,12 @@ mod tests {
 
     /// The work off the line as its lines told it: the write watch's calls
     /// with the caller that took most, the buffer passes with their slots,
-    /// the read-back landings a frame with their milliseconds, the relay's
-    /// landing with the lag to its signals, and the waits with the most
-    /// lists in the air, ember past two milliseconds; a dash for each part
-    /// not told, and no group while none is.
+    /// the read-back landings and closes a frame with their milliseconds,
+    /// the relay's
+    /// landing with the lag to its signals, the waits with the most lists
+    /// in the air, and the sweep's waits with the objects let go and not
+    /// dropped yet, ember past two milliseconds; a dash for each part not
+    /// told, and no group while none is.
     #[test]
     fn shows_the_work_off_the_line() {
         let told = panel(&told_figures(), &[]);
@@ -1287,22 +1383,43 @@ mod tests {
             joined(right_of(&told, "BUFFER PASS")),
             "31.5 MS · 45,757 SLOTS"
         );
+        assert_eq!(joined(right_of(&told, "MOVES EVERYWHERE")), "0.4 A SECOND");
         assert_eq!(
             joined(right_of(&told, "READ-BACKS")),
             "20.4 A FRAME · 1.3 MS"
+        );
+        assert_eq!(
+            joined(right_of(&told, "READ-BACK CLOSES")),
+            "17.2 A FRAME · 0.4 MS"
         );
         assert_eq!(
             joined(right_of(&told, "RELAY LANDING")),
             "2.4 MS · LAG 0.3 MS"
         );
         assert_eq!(joined(right_of(&told, "CROWDED WAITS")), "0.0 MS");
+        assert_eq!(
+            joined(right_of(&told, "SWEEP WAITS")),
+            "0.0 MS · 214 TO FREE"
+        );
         assert_eq!(right_of(&told, "WRITE WATCH")[0].colour, EMBER);
         assert_eq!(right_of(&told, "CROWDED WAITS")[0].colour, VALUE);
+        let mut swept = told_figures();
+        if let Some(relay) = swept.told.relay.as_mut() {
+            relay.sweep = 23.5;
+            relay.to_free = 1_812.0;
+        }
+        let swept = panel(&swept, &[]);
+        assert_eq!(
+            joined(right_of(&swept, "SWEEP WAITS")),
+            "23.5 MS · 1,812 TO FREE"
+        );
+        assert_eq!(right_of(&swept, "SWEEP WAITS")[0].colour, EMBER);
         let mut one = figures();
         one.told.passes = scenes::told().passes;
         let one = panel(&one, &[]);
         assert_eq!(joined(right_of(&one, "WRITE WATCH")), "-");
         assert_eq!(joined(right_of(&one, "RELAY LANDING")), "-");
+        assert_eq!(joined(right_of(&one, "SWEEP WAITS")), "-");
         assert!(!titles(&panel(&figures(), &[])).contains(&String::from("OFF THE LINE")));
     }
 

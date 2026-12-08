@@ -323,6 +323,27 @@ fn times(intervals: &mut [f64]) -> Times {
     }
 }
 
+/// The binds' sets a frame over `frames` frames and those left unsent,
+/// then the title's fixed-function sets and those left unsent, from the
+/// lists closed in the second, the share left unsent handed to the
+/// extended panel while it shows.
+fn state_sets(frames: u64) -> [f64; 4] {
+    let [binds, binds_unsent] = crate::draw::sent::calls();
+    let [fixed, fixed_unsent] = crate::list::record::fixed_calls();
+    let per = |count: u64| {
+        f64::from(u32::try_from(count).unwrap_or(u32::MAX))
+            / f64::from(u32::try_from(frames.max(1)).unwrap_or(1))
+    };
+    let sets = [
+        per(binds + binds_unsent),
+        per(binds_unsent),
+        per(fixed + fixed_unsent),
+        per(fixed_unsent),
+    ];
+    super::overlay::states_second(sets[0] + sets[2], sets[1] + sets[3]);
+    sets
+}
+
 /// Speaks `second`: its frame times and frame rate with what its
 /// submissions cost a frame and their preparing in parts, handed to
 /// Ravana's panels too while one shows, then every other part's line, and
@@ -338,6 +359,7 @@ pub fn speak(second: &Second, window: usize) {
         super::overlay::second(&figures, milliseconds);
     }
     let times = &second.times;
+    let sets = state_sets(second.presents);
     tracing::info!(
         target: "frame_times",
         frames = times.frames,
@@ -368,6 +390,10 @@ pub fn speak(second: &Second, window: usize) {
         held_uploads_ms = format_args!("{:.1}", figures.held.0),
         held_signals_ms = format_args!("{:.1}", figures.held.1),
         held_pipelines_ms = format_args!("{:.1}", figures.held.2),
+        bind_sets = format_args!("{:.0}", sets[0]),
+        bind_sets_unsent = format_args!("{:.0}", sets[1]),
+        fixed_sets = format_args!("{:.0}", sets[2]),
+        fixed_sets_unsent = format_args!("{:.0}", sets[3]),
         "frame costs"
     );
     let ms = |part| figures.part(part);

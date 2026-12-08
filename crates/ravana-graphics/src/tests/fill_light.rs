@@ -110,6 +110,8 @@ fn settings(share: f32, reflected: Option<Reflected>) -> Settings {
         alpha_too: true,
         gloss: Gloss::UNSET,
         sky_seen: true,
+        game_cones: true,
+        sky_far: true,
     }
 }
 
@@ -770,17 +772,27 @@ fn floors_dark_texels() {
 }
 
 /// The floor alone over a black resolve before a box standing 20 cm out
-/// from the wall over the picture's right half: shaded in the crease where
-/// the wall meets the box, at the box's edge, darker but not black, and
-/// whole on the open wall far from it.
+/// from the wall over the picture's right half: with the creases asked
+/// for, the game's cones off, shaded in the crease where the wall meets
+/// the box, at the box's edge, darker but not black, and whole on the open
+/// wall far from it; with the game's cones, as on the open wall within a
+/// twentieth.
 #[test]
 fn floors_in_creases() {
     let _turn = super::host::CARD
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
+    for cones in [false, true] {
+        floor_beside_a_box(cones);
+    }
+}
+
+/// [`floors_in_creases`] with the game's cones `cones`.
+fn floor_beside_a_box(cones: bool) {
     let alone = Settings {
         amount: Amount::Off,
         floor: 0.25,
+        game_cones: cones,
         ..settings(0.8, None)
     };
     let [width, height] = PICTURE;
@@ -825,10 +837,17 @@ fn floors_in_creases() {
         let open = light_of(word_at(&back, (width / 8, middle, 0), height));
         let crease = light_of(word_at(&back, (width / 2 - 1, middle, 0), height));
         assert!(near(open, 0.25, 0.03), "the open wall: {open:?}");
-        assert!(
-            crease[0] < 0.95 * open[0] && crease[0] > 0.5 * open[0],
-            "the crease: {crease:?}, the open wall {open:?}"
-        );
+        if cones {
+            assert!(
+                (crease[0] - open[0]).abs() <= 0.05 * open[0],
+                "the game's cones, the crease: {crease:?}, the open wall {open:?}"
+            );
+        } else {
+            assert!(
+                crease[0] < 0.95 * open[0] && crease[0] > 0.5 * open[0],
+                "the crease: {crease:?}, the open wall {open:?}"
+            );
+        }
     }
 }
 

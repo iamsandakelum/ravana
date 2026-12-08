@@ -294,7 +294,8 @@ impl Store {
 
     /// The kept textures lying in `spots`, blocks leaving the card, leave
     /// the store, their bytes going as of the submissions started and frame
-    /// `at`, counted: how many, and their bytes.
+    /// `at`, dropped on the releasing thread, counted: how many, and their
+    /// bytes.
     pub(super) fn drop_in(
         &mut self,
         spots: &[Spot],
@@ -316,6 +317,7 @@ impl Store {
             .map(|(&since, _)| since)
             .collect();
         let mut dropped = (0, 0);
+        let mut gone = Vec::new();
         for since in lying {
             let Some(name) = self.kept.remove(&since) else {
                 continue;
@@ -331,6 +333,10 @@ impl Store {
             });
             dropped.0 += 1;
             dropped.1 += stored.bytes;
+            gone.push(stored);
+        }
+        if !gone.is_empty() {
+            crate::resource::release::elsewhere(gone);
         }
         counts.add(Count::KeptLeft, dropped.0);
         counts.add(Count::KeptLeftBytes, dropped.1);

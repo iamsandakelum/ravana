@@ -262,7 +262,8 @@ fn buffer_pass_jobs_spread_their_looks_and_ask_alike() {
 /// pass with nothing named since the last looks at no slot, though it asks
 /// every range it knows; once the answers move over the second buffer's
 /// memory the next looks at the 16 slots reading it and finds them again;
-/// once they move everywhere the next looks at all 64; and the check's
+/// once they move everywhere the next looks at a sixteenth in turn, 4 of
+/// them; and the check's
 /// sixteenth in turn finds a slot written with no event naming it, which
 /// it counts, the slot written over each pass with the three buffers in
 /// turn but the one it showed. Moves other tests make meanwhile may name
@@ -334,7 +335,10 @@ fn buffer_passes_look_where_events_name() {
     drop(title);
     assert!(quiet, "every pass with nothing named looked at slots");
     assert!(named, "no move over one buffer named just its 16 slots");
-    assert_eq!(everywhere, 64, "the move everywhere named every slot");
+    assert_eq!(
+        everywhere, 4,
+        "the move everywhere did not look at a sixteenth"
+    );
     assert!(
         swept,
         "the check never counted the slot written with no event"
@@ -535,50 +539,169 @@ enum BenchMoves {
     OneBuffer,
 }
 
-/// The bench's cases over `kind`, buffers laid one after another from
-/// `base`: as before; with ranges kept, the pass looking by events or a
-/// sixteenth in turn, the memory table's answers still, moved everywhere
-/// or over one buffer ahead of each pass; and with the looks spread; each
-/// on a heap of its own, its slots showing the buffers in turn, said on
-/// one line each.
+/// The buffer of `count` slot `slot` shows: the buffers in turn, or,
+/// `scattered`, in an order that puts far apart buffers in every 64 slots
+/// in a row.
+fn bench_buffer(slot: u32, count: u32, scattered: bool) -> usize {
+    let at = if scattered {
+        slot.wrapping_mul(0x9E37_79B9) >> 7
+    } else {
+        slot
+    };
+    usize::try_from(at % count).unwrap()
+}
+
+/// How a bench heap's passes look: spread over the helpers free to help,
+/// and by events.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct BenchLooks {
+    /// Whether the looks are spread.
+    wide: bool,
+    /// Whether the pass looks by events.
+    events: bool,
+}
+
+/// A sixteenth in turn.
+const SIXTEENTH: BenchLooks = BenchLooks {
+    wide: false,
+    events: false,
+};
+
+/// By events.
+const BY_EVENTS: BenchLooks = BenchLooks {
+    wide: false,
+    events: true,
+};
+
+/// By events, the looks spread.
+const SPREAD: BenchLooks = BenchLooks {
+    wide: true,
+    events: true,
+};
+
+/// A heap of the bench and what its passes took.
+struct BenchHeap {
+    /// How its passes look.
+    looks: BenchLooks,
+    /// The title heap.
+    views: *mut c_void,
+    /// The first pass's time and phases.
+    first: (Duration, [u64; 7]),
+    /// The later passes' times.
+    times: Vec<Duration>,
+    /// The later passes' phases, summed.
+    phases: [u64; 7],
+    /// The slots kept and found over every pass.
+    kept: [u64; 2],
+}
+
+/// One pass of the bench over the heap of `views` on `host`, looking as
+/// `looks`, ranges kept as `keeps`: its time, its phases, and the slots it
+/// kept and found.
+fn bench_pass(
+    host: &Host,
+    views: *mut c_void,
+    looks: BenchLooks,
+    keeps: bool,
+) -> (Duration, [u64; 7], [u64; 2]) {
+    crate::draw::heap_pass::LOOKS_WIDE_TESTED.set(looks.wide);
+    crate::draw::heap_pass::EVENTS_TESTED.set((looks.events, false));
+    KEEP_TESTED.set((keeps, false));
+    let heap = unsafe { Object::<DescriptorHeap>::state(views) };
+    let before = kept_counted();
+    let _ = phases_taken();
+    let mut list = HostList::fresh(host).unwrap();
+    let at = Instant::now();
+    assert!(buffer_pass(host, &mut list, heap));
+    let took = at.elapsed();
+    let phases = phases_taken();
+    drop(list);
+    let after = kept_counted();
+    (took, phases, [after[0] - before[0], after[1] - before[1]])
+}
+
+/// What the passes over `bench` took, said in two lines under `case`.
 #[expect(clippy::print_stdout, reason = "a bench tells its numbers")]
+fn bench_told(case: &str, bench: &mut BenchHeap) {
+    let looked = match (bench.looks.wide, bench.looks.events) {
+        (true, _) => ", looks spread",
+        (false, true) => ", by events",
+        (false, false) => ", a sixteenth in turn",
+    };
+    bench.times.sort_unstable();
+    let times = &bench.times;
+    let mean = times.iter().sum::<Duration>() / BENCH_PASSES;
+    let passes = u64::from(BENCH_PASSES) + 1;
+    println!(
+        "{case}{looked}: first pass {:.2} ms, then median {:.2} ms, mean {:.2} ms, slowest {:.2} ms; kept {} and found {} a pass",
+        bench.first.0.as_secs_f64() * 1e3,
+        times[times.len() / 2].as_secs_f64() * 1e3,
+        mean.as_secs_f64() * 1e3,
+        times[times.len() - 1].as_secs_f64() * 1e3,
+        bench.kept[0] / passes,
+        bench.kept[1] / passes,
+    );
+    println!(
+        "  phases of the first pass: {}; of the later ones each: {}",
+        phases_told(bench.first.1, 1),
+        phases_told(bench.phases, BENCH_PASSES),
+    );
+}
+
+/// The bench's cases over `kind`, buffers laid one after another from
+/// `base`: as before; with ranges kept, a sixteenth in turn and by events
+/// side by side, the memory table's answers still, moved everywhere or
+/// over one buffer ahead of each pass, the last with the slots showing the
+/// buffers in order or scattered; and with the looks spread. Each look has
+/// a heap of its own, its slots showing the buffers in turn unless
+/// scattered; looks side by side have the same slots made and the same
+/// moves, their passes taking turns at going first in every frame, so
+/// both run as the machine is then. Said on two lines each.
 fn bench_cases(host: &Host, kind: &str, base: u64) {
     let buffers: Vec<*mut c_void> = (0..BENCH_BUFFERS)
         .map(|n| buffer_at(base + u64::from(n) * BENCH_BYTES, BENCH_BYTES))
         .collect();
-    let of = |n: u32| buffers[usize::try_from(n % BENCH_BUFFERS).unwrap()];
-    for (keeps, moves, wide, events) in [
-        (false, BenchMoves::Still, false, false),
-        (true, BenchMoves::Still, false, false),
-        (true, BenchMoves::Still, false, true),
-        (true, BenchMoves::Everywhere, false, false),
-        (true, BenchMoves::Everywhere, false, true),
-        (true, BenchMoves::OneBuffer, false, false),
-        (true, BenchMoves::OneBuffer, false, true),
-        (true, BenchMoves::Still, true, true),
+    let pair: &[BenchLooks] = &[SIXTEENTH, BY_EVENTS];
+    for (keeps, moves, scattered, group) in [
+        (false, BenchMoves::Still, false, &[SIXTEENTH][..]),
+        (true, BenchMoves::Still, false, pair),
+        (true, BenchMoves::Everywhere, false, pair),
+        (true, BenchMoves::OneBuffer, false, pair),
+        (true, BenchMoves::OneBuffer, true, pair),
+        (true, BenchMoves::Still, false, &[SPREAD][..]),
     ] {
-        crate::draw::heap_pass::LOOKS_WIDE_TESTED.set(wide);
-        crate::draw::heap_pass::EVENTS_TESTED.set((events, false));
-        let views = view_heap(BENCH_SLOTS);
-        let heap = unsafe { Object::<DescriptorHeap>::state(views) };
-        for slot in 0..BENCH_SLOTS {
-            show(heap, slot, of(slot));
-        }
-        KEEP_TESTED.set((keeps, false));
-        let before = kept_counted();
+        let of = |n: u32| buffers[bench_buffer(n, BENCH_BUFFERS, scattered)];
+        let mut heaps: Vec<BenchHeap> = group
+            .iter()
+            .map(|&looks| {
+                let views = view_heap(BENCH_SLOTS);
+                let heap = unsafe { Object::<DescriptorHeap>::state(views) };
+                for slot in 0..BENCH_SLOTS {
+                    show(heap, slot, of(slot));
+                }
+                BenchHeap {
+                    looks,
+                    views,
+                    first: (Duration::ZERO, [0; 7]),
+                    times: Vec::new(),
+                    phases: [0; 7],
+                    kept: [0; 2],
+                }
+            })
+            .collect();
         crate::frame_begun();
-        let mut list = HostList::fresh(host).unwrap();
-        let _ = phases_taken();
-        let at = Instant::now();
-        assert!(buffer_pass(host, &mut list, heap));
-        let first = at.elapsed();
-        let first_phases = phases_taken();
-        drop(list);
-        let mut times: Vec<Duration> = Vec::new();
+        for bench in &mut heaps {
+            let (took, phases, kept) = bench_pass(host, bench.views, bench.looks, keeps);
+            bench.first = (took, phases);
+            bench.kept = kept;
+        }
         for pass in 0..BENCH_PASSES {
-            for n in 0..BENCH_CHANGED {
-                let slot = (pass * BENCH_CHANGED + n * 127) % BENCH_SLOTS;
-                show(heap, slot, of(slot + pass + 1));
+            for bench in &heaps {
+                let heap = unsafe { Object::<DescriptorHeap>::state(bench.views) };
+                for n in 0..BENCH_CHANGED {
+                    let slot = (pass * BENCH_CHANGED + n * 127) % BENCH_SLOTS;
+                    show(heap, slot, of(slot + pass + 1));
+                }
             }
             match moves {
                 BenchMoves::Still => {}
@@ -589,45 +712,32 @@ fn bench_cases(host: &Host, kind: &str, base: u64) {
                 ),
             }
             crate::frame_begun();
-            let mut list = HostList::fresh(host).unwrap();
-            let at = Instant::now();
-            assert!(buffer_pass(host, &mut list, heap));
-            times.push(at.elapsed());
-            drop(list);
+            let first = usize::try_from(pass).unwrap() % heaps.len();
+            for turn in 0..heaps.len() {
+                let at = (first + turn) % heaps.len();
+                let bench = &mut heaps[at];
+                let (took, phases, kept) = bench_pass(host, bench.views, bench.looks, keeps);
+                bench.times.push(took);
+                for (sum, add) in bench.phases.iter_mut().zip(phases) {
+                    *sum += add;
+                }
+                bench.kept[0] += kept[0];
+                bench.kept[1] += kept[1];
+            }
         }
-        let after = kept_counted();
-        let later_phases = phases_taken();
         KEEP_TESTED.set((false, false));
-        times.sort_unstable();
-        let mean = times.iter().sum::<Duration>() / BENCH_PASSES;
-        let passes = u64::from(BENCH_PASSES) + 1;
         let kept_or_not = if keeps { "ranges kept" } else { "as before" };
         let moved = match moves {
             BenchMoves::Still => "",
             BenchMoves::Everywhere => ", answers moved everywhere each pass",
             BenchMoves::OneBuffer => ", answers moved over a buffer each pass",
         };
-        let looked = match (wide, events) {
-            (true, _) => ", looks spread",
-            (false, true) => ", by events",
-            (false, false) => ", a sixteenth in turn",
-        };
-        println!(
-            "{kind}, {kept_or_not}{moved}{looked}: first pass {:.2} ms, then median {:.2} ms, mean {:.2} ms, slowest {:.2} ms; kept {} and found {} a pass",
-            first.as_secs_f64() * 1e3,
-            times[times.len() / 2].as_secs_f64() * 1e3,
-            mean.as_secs_f64() * 1e3,
-            times[times.len() - 1].as_secs_f64() * 1e3,
-            (after[0] - before[0]) / passes,
-            (after[1] - before[1]) / passes,
-        );
-        println!(
-            "  phases of the first pass: {}; of the later ones each: {}",
-            phases_told(first_phases, 1),
-            phases_told(later_phases, BENCH_PASSES),
-        );
-        forget_heap(heap);
-        assert_eq!(unsafe { release::<DescriptorHeap>(views) }, 0);
+        let order = if scattered { ", buffers scattered" } else { "" };
+        for mut bench in heaps {
+            bench_told(&format!("{kind}, {kept_or_not}{moved}{order}"), &mut bench);
+            forget_heap(unsafe { Object::<DescriptorHeap>::state(bench.views) });
+            assert_eq!(unsafe { release::<DescriptorHeap>(bench.views) }, 0);
+        }
     }
     crate::draw::heap_pass::LOOKS_WIDE_TESTED.set(false);
     crate::draw::heap_pass::EVENTS_TESTED.set((true, false));
@@ -639,10 +749,11 @@ fn bench_cases(host: &Host, kind: &str, base: u64) {
 /// Bench, run alone in release: the heap buffer pass over 262,144 buffer
 /// slots showing 4,096 buffers of 4 KiB, 2,048 slots made over another
 /// buffer ahead of each pass, as before and with ranges kept, the memory
-/// table's answers still or moved ahead of each pass, first over buffer
-/// objects in title memory and then over the fed heap, which this bench
-/// makes for the rest of its process: the first pass's time, the median,
-/// mean and slowest of 48 more, and the slots kept and found a pass.
+/// table's answers still or moved ahead of each pass, a sixteenth in turn
+/// and by events taking turns, first over buffer objects in title memory
+/// and then over the fed heap, which this bench makes for the rest of its
+/// process: the first pass's time, the median, mean and slowest of 48
+/// more, and the slots kept and found a pass.
 #[test]
 #[ignore = "bench: cargo test --release -p ravana-graphics buffer_passes_of_many_slots -- --ignored --nocapture"]
 fn buffer_passes_of_many_slots() {
