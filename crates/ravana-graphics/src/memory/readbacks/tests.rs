@@ -202,3 +202,58 @@ fn spans_land_behind_their_submission() {
     assert!(copy_holding(at, 0x2000).is_none());
     assert!(copy_for(host, at, 0x2000).is_none());
 }
+
+/// On the card, the copies of two objects behind one submission land side
+/// by side on the landing helpers: each object's title memory then holds
+/// what its copy held, a read lock finds it current, a close finds title
+/// memory as its landing left it, and the submission is counted as landed
+/// side by side.
+#[test]
+fn copies_land_side_by_side() {
+    let _turn = crate::tests::host::CARD
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    TESTED.set(true);
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let Some(memory) = memory(0x1F_1000_0000, 0x5C) else {
+        return;
+    };
+    let objects = [buffer(memory, 0x2000), buffer(memory + 0x8000, 0x2000)];
+    let mut spans = Vec::new();
+    for made in objects {
+        assert!(make(asked(0x80, 0x10), made));
+        let at = u64::try_from(made.memory).unwrap();
+        let copy = copy_for(host, at, 0x2000).unwrap();
+        crate::memory::uploaded::send(host);
+        assert!(ravana_sys::safe::write(made.memory, &[0x22; 0x100]));
+        spans.push(declared(&copy, at, 0x100).unwrap());
+    }
+    let (back, landings, _) = behind(host, &spans, Vec::new()).unwrap();
+    assert!(host.run_now(&[back.command_list()]).is_ok());
+    back.recycle();
+    let wide = counted(Counted::WideLandings);
+    super::WIDE_TESTED.store(2, Ordering::Relaxed);
+    land(landings);
+    super::WIDE_TESTED.store(0, Ordering::Relaxed);
+    let landed_wide = counted(Counted::WideLandings) > wide;
+    let mut held = Vec::new();
+    for made in objects {
+        let mut title = vec![0_u8; 0x100];
+        assert!(ravana_sys::safe::read(made.memory, &mut title));
+        let current = counted(Counted::ReadCurrent);
+        assert!(locked(&lock(made, 1)));
+        let read_current = counted(Counted::ReadCurrent) > current;
+        let unchanged = counted(Counted::CloseUnchanged);
+        assert!(unlocking(&lock(made, 1)));
+        let closed_unchanged = counted(Counted::CloseUnchanged) > unchanged;
+        held.push((title, read_current, closed_unchanged));
+        released(made.memory);
+    }
+    assert!(landed_wide, "the copies did not land side by side");
+    for (title, read_current, closed_unchanged) in held {
+        assert!(title.iter().all(|&byte| byte == 0x5C));
+        assert!(read_current && closed_unchanged);
+    }
+}

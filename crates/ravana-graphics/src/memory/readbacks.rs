@@ -17,7 +17,11 @@
 //! close is judged: where title memory differs from what Ravana last left
 //! there, the making's bytes, the last upload or the last landing, the
 //! processor wrote it, and the whole object goes up ahead of the next
-//! submission, or when its copy is made.
+//! submission, or when its copy is made. With `RAVANA_READBACKS_WIDE`,
+//! on unless 0, the copies of a submission land side by side on the
+//! landing helpers, an object's on one of them, the write log told of them
+//! all at once after; the line a second tells what a landing's parts
+//! took: the write, the notes and the digest.
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -42,6 +46,26 @@ use crate::list::host::HostList;
     )
 )]
 static READBACKS: Flag = Flag::new("RAVANA_READBACKS", Rule::OnlyIfOne);
+
+/// Whether a submission's copies land side by side on the landing helpers:
+/// `RAVANA_READBACKS_WIDE`, on unless 0.
+static WIDE: Flag = Flag::new("RAVANA_READBACKS_WIDE", Rule::OnUnlessZero);
+
+/// A test's word on landing side by side: 0 as the switch says, 1 one at a
+/// time, 2 side by side.
+#[cfg(test)]
+pub(crate) static WIDE_TESTED: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Whether a submission's copies land side by side, a test's word first.
+fn wide() -> bool {
+    #[cfg(test)]
+    match WIDE_TESTED.load(Ordering::Relaxed) {
+        1 => return false,
+        2 => return true,
+        _ => {}
+    }
+    WIDE.on()
+}
 
 #[cfg(test)]
 thread_local! {
@@ -173,10 +197,19 @@ enum Counted {
     CloseNotJudged = 16,
     /// Uploads that could not be had.
     NoMemory = 17,
+    /// Microseconds landings took writing title memory.
+    WriteMicros = 18,
+    /// Microseconds they took telling the fed heap, the final ranges, the
+    /// buffer objects and the write log.
+    NotesMicros = 19,
+    /// Microseconds they took digesting title memory.
+    DigestMicros = 20,
+    /// Submissions whose copies landed side by side.
+    WideLandings = 21,
 }
 
 /// How many kinds [`COUNTS`] counts.
-const COUNTED: usize = 18;
+const COUNTED: usize = 22;
 
 /// What was counted since the meter last spoke.
 static COUNTS: [AtomicU64; COUNTED] = [const { AtomicU64::new(0) }; COUNTED];
@@ -642,24 +675,79 @@ pub fn behind(
 /// Lands `landings` once their submission has run: each object still
 /// alive takes its span at its title address as Ravana's own write, told to
 /// the write log, the fed heap, the final ranges and the buffer objects,
-/// and its digest is taken anew; each read-back buffer is free again.
+/// and its digest is taken anew; each read-back buffer is free again. With
+/// more than one and `RAVANA_READBACKS_WIDE`, they land side by side on the
+/// landing helpers and this thread, each object's on one as a submission's
+/// copies are of distinct objects, the write log told of every span written
+/// once they all have, under one hold of its lock.
 pub fn land(landings: Vec<Landing>) {
-    for landing in landings {
-        let object = &landing.object;
-        if object.alive.load(Ordering::Acquire) {
-            write_back(&landing);
+    if landings.len() < 2 || !wide() {
+        for landing in landings {
+            if let Some(span) = land_one(&landing) {
+                let noting = std::time::Instant::now();
+                ravana_watch::ask::our_writes(span.0, span.1);
+                tally(Counted::NotesMicros, micros_since(noting));
+            }
+            release_landing(&landing);
         }
-        free(object, &landing.buffer);
-        object.landed.fetch_add(1, Ordering::AcqRel);
+        return;
     }
+    tally(Counted::WideLandings, 1);
+    let written: Arc<Mutex<Vec<(usize, usize)>>> = Arc::new(Mutex::new(Vec::new()));
+    let jobs: Vec<crate::memory::wide::Job> = landings
+        .into_iter()
+        .map(|landing| {
+            let written = Arc::clone(&written);
+            Box::new(move || {
+                if let Some(span) = land_one(&landing) {
+                    written
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .push(span);
+                }
+                release_landing(&landing);
+            }) as crate::memory::wide::Job
+        })
+        .collect();
+    crate::memory::wide::run_landing(jobs);
+    let spans = std::mem::take(&mut *written.lock().unwrap_or_else(PoisonError::into_inner));
+    let noting = std::time::Instant::now();
+    ravana_watch::ask::our_writes_all(&spans);
+    tally(Counted::NotesMicros, micros_since(noting));
+}
+
+/// Lands `landing` when its object is still alive, as [`land`] says, but
+/// for the write log's note: the title span written, `(at, length)`, which
+/// is still to be told to it; none when nothing was written.
+fn land_one(landing: &Landing) -> Option<(usize, usize)> {
+    landing
+        .object
+        .alive
+        .load(Ordering::Acquire)
+        .then(|| write_back(landing))
+        .flatten()
+}
+
+/// Notes the read-back buffer of `landing` free again and its copy landed.
+fn release_landing(landing: &Landing) {
+    free(&landing.object, &landing.buffer);
+    landing.object.landed.fetch_add(1, Ordering::AcqRel);
+}
+
+/// The microseconds since `since`.
+fn micros_since(since: std::time::Instant) -> u64 {
+    u64::try_from(since.elapsed().as_micros()).unwrap_or(u64::MAX)
 }
 
 /// Writes the span of `landing` from its read-back buffer into its
-/// object's title memory, the object's digest taken anew.
-fn write_back(landing: &Landing) {
+/// object's title memory, told to the fed heap, the final ranges and the
+/// buffer objects, the object's digest taken anew, each part timed for the
+/// line: the title span written, which the write log is still to be told
+/// of; none when it could not be written.
+fn write_back(landing: &Landing) -> Option<(usize, usize)> {
     let object = &landing.object;
     let (Ok(from), Ok(to)) = (usize::try_from(landing.from), usize::try_from(landing.to)) else {
-        return;
+        return None;
     };
     let bytes = unsafe {
         std::slice::from_raw_parts(
@@ -669,20 +757,27 @@ fn write_back(landing: &Landing) {
     };
     let at = object.start + from;
     object.seq.fetch_add(1, Ordering::AcqRel);
-    if ravana_sys::safe::write(at, bytes) {
-        ravana_watch::ask::our_writes(at, bytes.len());
+    let writing = std::time::Instant::now();
+    let wrote = ravana_sys::safe::write(at, bytes);
+    tally(Counted::WriteMicros, micros_since(writing));
+    if wrote {
+        let noting = std::time::Instant::now();
         super::feed::layer_wrote(at, bytes.len());
         super::finals::written(at, bytes.len(), true);
         super::uploaded::our_write(at, bytes.len());
+        tally(Counted::NotesMicros, micros_since(noting));
         tally(Counted::Landed, 1);
         tally(
             Counted::LandedBytes,
             u64::try_from(bytes.len()).unwrap_or(0),
         );
     }
+    let digesting = std::time::Instant::now();
     let left = title_digest(object.start, object.length).unwrap_or(0);
+    tally(Counted::DigestMicros, micros_since(digesting));
     object.digest.store(left, Ordering::Release);
     object.seq.fetch_add(1, Ordering::AcqRel);
+    wrote.then_some((at, bytes.len()))
 }
 
 /// Tells the read-back objects of the last second when there are any.
@@ -719,7 +814,11 @@ fn speak(_frames: u64, _long: bool) {
         cpu_writes = at(Counted::CpuWrites),
         close_not_judged = at(Counted::CloseNotJudged),
         no_memory = at(Counted::NoMemory),
-        "read-back objects in the last second"
+        write_us = at(Counted::WriteMicros) / at(Counted::Landed).max(1),
+        notes_us = at(Counted::NotesMicros) / at(Counted::Landed).max(1),
+        digest_us = at(Counted::DigestMicros) / at(Counted::Landed).max(1),
+        wide = at(Counted::WideLandings),
+        "read-back objects in the last second, a landing's write, notes and digest in microseconds on average, and the submissions whose copies landed side by side (RAVANA_READBACKS_WIDE)"
     );
 }
 

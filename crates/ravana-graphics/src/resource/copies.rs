@@ -3776,6 +3776,7 @@ fn due(
     now: bool,
 ) -> Option<(u64, Check)> {
     let taken = copy.taken.load(Ordering::Acquire);
+    let _caller = ravana_watch::ask::asking_for("texture due");
     let mut written = Vec::new();
     let Some(stamp) = ravana_watch::ask::query(from, to, true, &mut written) else {
         return Some((taken.max(1), Check::Unwatched));

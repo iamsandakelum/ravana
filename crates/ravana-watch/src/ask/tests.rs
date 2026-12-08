@@ -2,8 +2,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::{
-    Tally, batch, begin_submission, end_standing, hold, kernel_calls_for_record, merged, more,
-    query, query_now, rest_of_submission, submission, take_tally,
+    Tally, asking_for, batch, begin_submission, end_standing, hold, kernel_calls_for_record,
+    merged, more, query, query_now, rest_of_submission, submission, take_by_caller, take_tally,
 };
 use crate::log::LOG;
 use crate::quiet::block_of;
@@ -158,7 +158,8 @@ fn early_queries_and_more() {
 /// blocks and found the page written, their time within the query's, and
 /// the frame's record takes the same calls with their time and the longest;
 /// a query outside a submission counts as another thread's kernel call and
-/// no query, and nothing of the frame's.
+/// no query, and nothing of the frame's, and is tallied for the caller
+/// named and this thread's kind, the longest within their time.
 #[test]
 fn questions_are_tallied() {
     let _serial = serial();
@@ -187,12 +188,37 @@ fn questions_are_tallied() {
     assert_eq!(calls, of(Tally::Calls));
     assert_eq!(nanos, of(Tally::KernelNs));
     assert_eq!(slowest, longest);
+    let _ = take_by_caller();
     let mut found = Vec::new();
-    assert!(query(memory.at(100, 0), memory.at(101, 0), false, &mut found).is_some());
+    {
+        let _asking = asking_for("tally test");
+        assert!(query(memory.at(100, 0), memory.at(101, 0), false, &mut found).is_some());
+    }
     let (other, _) = take_tally();
     assert_eq!(other[Tally::Submissions as usize], 0);
     assert!(other[Tally::OtherCalls as usize] >= 1, "{other:?}");
     assert_eq!(kernel_calls_for_record(), [0, 0, 0]);
+    let current = std::thread::current();
+    let by = take_by_caller();
+    let ours = by
+        .iter()
+        .find(|entry| entry.caller == "tally test")
+        .unwrap_or_else(|| panic!("{by:?}"));
+    assert_eq!(ours.thread, super::kind_of(current.name()));
+    assert!(ours.calls >= 1 && ours.longest <= ours.nanos, "{ours:?}");
+    assert_eq!(ours.who(), format!("tally test@{}", ours.thread));
+}
+
+/// A thread's kind is its name without a number behind its last dash, the
+/// whole name without one, and the title's for a thread with no name.
+#[test]
+fn threads_are_tallied_by_kind() {
+    assert_eq!(super::kind_of(Some("ravana-helper-3")), "ravana-helper");
+    assert_eq!(super::kind_of(Some("ravana-land-12")), "ravana-land");
+    assert_eq!(super::kind_of(Some("ravana-relay")), "ravana-relay");
+    assert_eq!(super::kind_of(Some("worker-")), "worker-");
+    assert_eq!(super::kind_of(Some("main")), "main");
+    assert_eq!(super::kind_of(None), "title");
 }
 
 /// Case 8.8.48: ranges merge in order and drop empty ones; touching
@@ -228,13 +254,21 @@ fn holds() {
 fn the_slowest_calls_are_kept_slowest_first() {
     let mut kept = Vec::new();
     for (nanos, start) in [(5, 0x10), (9, 0x20), (1, 0x30), (7, 0x40), (5, 0x50)] {
-        super::ranked(&mut kept, (nanos, start, 0x1000));
+        super::ranked(&mut kept, (nanos, start, 0x1000, format!("{start}")));
     }
+    let starts: Vec<(u64, usize, String)> = kept
+        .iter()
+        .map(|(nanos, start, _, who)| (*nanos, *start, who.clone()))
+        .collect();
     assert_eq!(
-        kept,
-        [(9, 0x20, 0x1000), (7, 0x40, 0x1000), (5, 0x10, 0x1000)]
+        starts,
+        [
+            (9, 0x20, "32".to_owned()),
+            (7, 0x40, "64".to_owned()),
+            (5, 0x10, "16".to_owned())
+        ]
     );
-    super::ranked(&mut kept, (5, 0x60, 0x1000));
-    assert_eq!(kept[2], (5, 0x10, 0x1000));
+    super::ranked(&mut kept, (5, 0x60, 0x1000, String::new()));
+    assert_eq!(kept[2].1, 0x10);
     assert_eq!(super::group_gap(), super::GROUP_GAP);
 }
