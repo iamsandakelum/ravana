@@ -14,8 +14,8 @@
 use ravana_d3d::{TexelFormat, TextureView};
 
 use super::card::{
-    Entry, HeapView, Held, LANES, LOADED, STORED, gpus, lane_program, lanes_ran_in_heap, lowered,
-    table_program, validated, validated_with,
+    Entry, HeapView, Held, LANES, LOADED, STORED, gpus, guard_channels, guarded_as_made,
+    lane_program, lanes_ran_in_heap, lowered, table_program, validated, validated_with,
 };
 use super::options::{HostFacts, LowerSwitches};
 use crate::encode::{LITERAL, int, mimg, smem, sop1, vgpr, vop1, vop2};
@@ -842,6 +842,129 @@ fn image_stores_scrub_worked_out_floats() {
     }
 }
 
+/// Stores at a lane's texel of a four-float texture, read back: an
+/// infinity joined with a NaN made in a branch the even lanes take, a
+/// choice of the two by lane, a choice of the NaN and the integer -1, and
+/// a word of packed light. Where the switches scrub them the joined and the
+/// chosen floats land as 0, the -1, the NaN chosen beside it and the packed
+/// word as made; where they do not, all land as made.
+#[test]
+fn image_stores_scrub_joined_and_chosen_floats() {
+    let blank = vec![0; 16 * 64];
+    let views = [HeapView {
+        slot: TABLE,
+        writable: true,
+        held: Held::Texture(
+            TexelFormat::Rgba32Float,
+            [SIDE, SIDE, 1],
+            TextureView::Single,
+            &blank,
+        ),
+    }];
+    let entries = [(ResourceKind::Uav, 0, 0)];
+    let packed = PACKED_NAN[0] | PACKED_NAN[1];
+    let body = [
+        loaded(1),
+        coordinates(),
+        guard_channels(STORED, THIRD, LOADED + 1, PACKED_NAN),
+        image("image_store", [STORED, AT, 0], [FLAT, 0xF], (false, false)).to_vec(),
+        image(
+            "image_load",
+            [STORED + 4, AT, 0],
+            [FLAT, 0xF],
+            (false, false),
+        )
+        .to_vec(),
+    ]
+    .concat();
+    let words = lane_program(&body, &[STORED + 4], None);
+    let native = table_program(&words, &entries, false);
+    for scrub in [true, false] {
+        let switches = LowerSwitches {
+            nan_scrub: scrub,
+            ..LowerSwitches::default()
+        };
+        let output = validated_with(&native, HostFacts::default(), switches);
+        for mut gpu in gpus() {
+            let ran = lanes_ran_in_heap(&mut gpu, &output, &USER_DATA, (&lanes(), 1), &views);
+            for (got, lane) in ran.iter().zip(0..) {
+                assert!(
+                    guarded_as_made(got, lane, scrub, packed),
+                    "lane {lane}, scrubbing {scrub}: {got:08x?}"
+                );
+            }
+        }
+    }
+}
+
+/// Stores of halves at a lane's texel of a texture of 16-bit floats, read
+/// back: an infinity and a NaN a float conversion packs from worked-out
+/// floats, and the same halves as an integer constant. Where the switches
+/// scrub them the converted halves land as 0 and the constant's as they
+/// are; where they do not, all four land as made.
+#[test]
+fn half_image_stores_scrub_float_halves() {
+    let blank = vec![0; 8 * 64];
+    let views = [HeapView {
+        slot: TABLE,
+        writable: true,
+        held: Held::Texture(
+            TexelFormat::Rgba16Float,
+            [SIDE, SIDE, 1],
+            TextureView::Single,
+            &blank,
+        ),
+    }];
+    let entries = [(ResourceKind::Uav, 0, 0)];
+    let [infinity, _] = INFINITIES;
+    let body = [
+        loaded(1),
+        coordinates(),
+        vec![
+            vop1("v_mov_b32", THIRD, LITERAL),
+            infinity,
+            vop2("v_mul_f32", THIRD + 1, INLINE_ONE, THIRD),
+            vop2("v_mul_f32", THIRD + 2, int(0), THIRD),
+            vop2("v_cvt_pkrtz_f16_f32", STORED, vgpr(THIRD + 1), THIRD + 2),
+            vop1("v_mov_b32", STORED + 1, LITERAL),
+            0x7E00_7C00,
+        ],
+        image("image_store", [STORED, AT, 0], [FLAT, 0xF], (true, false)).to_vec(),
+        image(
+            "image_load",
+            [STORED + 4, AT, 0],
+            [FLAT, 0xF],
+            (false, false),
+        )
+        .to_vec(),
+    ]
+    .concat();
+    let words = lane_program(&body, &[STORED + 4], None);
+    let native = table_program(&words, &entries, false);
+    for scrub in [true, false] {
+        let switches = LowerSwitches {
+            nan_scrub: scrub,
+            ..LowerSwitches::default()
+        };
+        let output = validated_with(&native, HostFacts::default(), switches);
+        for mut gpu in gpus() {
+            let ran = lanes_ran_in_heap(&mut gpu, &output, &USER_DATA, (&lanes(), 1), &views);
+            for got in &ran {
+                let nan = |dword: u32| f32::from_bits(dword).is_nan();
+                let converted = if scrub {
+                    got[0] == 0 && got[1] == 0
+                } else {
+                    got[0] == infinity && nan(got[1])
+                };
+                assert!(
+                    converted && got[2] == infinity && nan(got[3]),
+                    "scrubbing {scrub}: {got:08x?}"
+                );
+            }
+        }
+    }
+}
+
 /// The words setting each of `registers` to 0.
 fn set_zero(registers: &[u32]) -> Vec<u32> {
     registers
@@ -890,4 +1013,335 @@ fn packed_light_keeps_its_bits() {
     check(&body, &entries, &counters(&blank), |_| {
         [packed, packed, packed, packed, packed, 0, 0, 0, 0, 0, 0, 0]
     });
+}
+
+/// A float format narrower than 32 bits that a typed store may write: its
+/// exponent and mantissa bits, and whether it has a sign bit.
+#[derive(Debug, Clone, Copy)]
+struct Narrow {
+    /// The exponent's bits.
+    exponent: u32,
+    /// The mantissa's bits.
+    mantissa: u32,
+    /// Whether it has a sign bit.
+    signed: bool,
+}
+
+/// A 16-bit float (D3D11.3 functional spec 3.1.5).
+const HALF_FLOAT: Narrow = Narrow {
+    exponent: 5,
+    mantissa: 10,
+    signed: true,
+};
+
+/// An 11-bit float (D3D11.3 functional spec 3.1.6).
+const ELEVEN_FLOAT: Narrow = Narrow {
+    exponent: 5,
+    mantissa: 6,
+    signed: false,
+};
+
+/// A 10-bit float (D3D11.3 functional spec 3.1.6).
+const TEN_FLOAT: Narrow = Narrow {
+    exponent: 5,
+    mantissa: 5,
+    signed: false,
+};
+
+impl Narrow {
+    /// The bits D3D's conversion from a 32-bit float gives `x` (D3D11.3
+    /// functional spec 3.2.2): rounded toward zero, the largest finite value
+    /// of its sign past the range, a NaN and an infinity kept, denormals
+    /// kept, the sign kept where the format has one and anything below zero
+    /// 0 where it has none.
+    fn narrowed(self, x: f32) -> u32 {
+        let bits = x.to_bits();
+        let negative = bits >> 31 == 1;
+        let infinity = ((1 << self.exponent) - 1) << self.mantissa;
+        if x.is_nan() {
+            return infinity | (1 << (self.mantissa - 1));
+        }
+        if negative && !self.signed {
+            return 0;
+        }
+        let sign = if negative {
+            1 << (self.exponent + self.mantissa)
+        } else {
+            0
+        };
+        if x.is_infinite() {
+            return sign | infinity;
+        }
+        let field = (bits >> 23) & 0xFF;
+        if field == 0 {
+            return sign;
+        }
+        let excess = (1 << (self.exponent - 1)) - 1;
+        let exponent = i32::try_from(field).unwrap() - 127;
+        let significand = (1 << 23) | (bits & 0x7F_FFFF);
+        if exponent > excess {
+            return sign | (infinity - 1);
+        }
+        if exponent >= 1 - excess {
+            let biased = u32::try_from(exponent + excess).unwrap();
+            let kept = (significand >> (23 - self.mantissa)) & ((1 << self.mantissa) - 1);
+            return sign | (biased << self.mantissa) | kept;
+        }
+        let shift = (1 - excess - i32::try_from(self.mantissa).unwrap()) - (exponent - 23);
+        if shift >= 32 {
+            return sign;
+        }
+        sign | (significand >> shift)
+    }
+
+    /// The bits round to nearest, ties to even, with infinity past the
+    /// range, give `x`: the IEEE rule, to tell which way the card goes.
+    fn nearest(self, x: f32) -> u32 {
+        let down = self.narrowed(x);
+        if x.is_nan() || x.is_infinite() || (x.to_bits() >> 31 == 1 && !self.signed) {
+            return down;
+        }
+        let magnitude = f64::from(x.abs());
+        let low = f64::from(self.widened(down)).abs();
+        let up = (down & !(1 << (self.exponent + self.mantissa))) + 1;
+        let high = f64::from(self.widened(up));
+        let sign = down & (1 << (self.exponent + self.mantissa));
+        let infinity = ((1 << self.exponent) - 1) << self.mantissa;
+        if (down & !sign) == infinity - 1 && magnitude > low {
+            let largest = f64::from(self.widened(infinity - 1));
+            let step = largest - f64::from(self.widened(infinity - 2));
+            return if magnitude >= largest + step / 2.0 {
+                sign | infinity
+            } else {
+                down
+            };
+        }
+        if magnitude - low > high - magnitude
+            || ((magnitude - low).to_bits() == (high - magnitude).to_bits() && down & 1 == 1)
+        {
+            sign | up
+        } else {
+            down
+        }
+    }
+
+    /// The 32-bit float the bits `narrow` of this format hold, exactly.
+    fn widened(self, narrow: u32) -> f32 {
+        let mantissa = narrow & ((1 << self.mantissa) - 1);
+        let field = (narrow >> self.mantissa) & ((1 << self.exponent) - 1);
+        let negative = self.signed && narrow >> (self.exponent + self.mantissa) & 1 == 1;
+        let excess = (1 << (self.exponent - 1)) - 1;
+        let magnitude = if field == (1 << self.exponent) - 1 {
+            if mantissa == 0 {
+                f32::INFINITY
+            } else {
+                f32::NAN
+            }
+        } else if field == 0 {
+            f32::from(u16::try_from(mantissa).unwrap())
+                * 2.0_f32.powi(1 - excess - i32::try_from(self.mantissa).unwrap())
+        } else {
+            (1.0 + f32::from(u16::try_from(mantissa).unwrap())
+                / f32::from(u16::try_from(1 << self.mantissa).unwrap()))
+                * 2.0_f32.powi(i32::try_from(field).unwrap() - excess)
+        };
+        if negative { -magnitude } else { magnitude }
+    }
+}
+
+/// The floats the typed stores are held to: around each format's largest
+/// value and past it, ties and near-ties between two values of each, the
+/// formats' denormals, a NaN, the infinities, zeros and negatives; then
+/// numbers of every size.
+fn narrowing_values() -> Vec<f32> {
+    let power = |exponent: i32| 2.0_f32.powi(exponent);
+    let mut values = vec![
+        65504.0,
+        65519.996,
+        65520.0,
+        65535.996,
+        65536.0,
+        1e5,
+        3.4e38,
+        f32::MAX,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        f32::NAN,
+        f32::from_bits(0xFFC0_0000),
+        -65520.0,
+        -1e5,
+        -0.0,
+        0.0,
+        1.0,
+        1.0 + power(-11),
+        1.0 + 3.0 * power(-11),
+        1.0 + power(-11) + power(-23),
+        1.0 - power(-12),
+        2049.0,
+        2051.0,
+        power(-15),
+        power(-24),
+        power(-25),
+        1.5 * power(-24),
+        power(-26),
+        f32::from_bits(1),
+        -power(-25),
+        -1.5 * power(-24),
+        6.1e-5,
+        65024.0,
+        65023.0,
+        65280.0,
+        64512.0,
+        64000.0,
+        1.0 + power(-7),
+        1.0 + 3.0 * power(-7),
+        1.0 + power(-6),
+        1.0 + 3.0 * power(-6),
+        power(-20),
+        power(-19),
+        power(-21),
+        1.5 * power(-20),
+        1.5 * power(-19),
+        -1.0,
+        -1e-30,
+    ];
+    let mut seed: u32 = 0x1234_5678;
+    while values.len() < 4 * LANES as usize {
+        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        let exponent = (seed >> 24) % 48;
+        let bits = ((exponent + 127 - 30) << 23) | (seed & 0x7F_FFFF) | (seed & 0x8000_0000);
+        values.push(f32::from_bits(bits));
+    }
+    values
+}
+
+/// What each lane of [`narrowing_values`] stores to a texture of `format`,
+/// whose channels are `channels`, reads back: the store's four floats, and
+/// for each channel whether D3D's conversion and the nearest rounding give
+/// what was read; the lanes where the read departs from D3D's rule, named.
+fn narrowing_departures(
+    format: TexelFormat,
+    channels: [Option<Narrow>; 4],
+    d16: bool,
+) -> Vec<String> {
+    let values = narrowing_values();
+    let lanes: Vec<[u32; 4]> = values
+        .chunks(4)
+        .map(|four| {
+            let dwords = four.iter().map(|value| value.to_bits());
+            let mut lane = [0; 4];
+            for (place, dword) in lane.iter_mut().zip(dwords) {
+                *place = dword;
+            }
+            if d16 {
+                let halves = lane.map(|dword| HALF_FLOAT.narrowed(f32::from_bits(dword)));
+                [
+                    halves[0] | (halves[1] << 16),
+                    halves[2] | (halves[3] << 16),
+                    0,
+                    0,
+                ]
+            } else {
+                lane
+            }
+        })
+        .collect();
+    let blank = vec![0; usize::try_from(format.bytes() * SIDE * SIDE).unwrap()];
+    let views = [HeapView {
+        slot: TABLE,
+        writable: true,
+        held: Held::Texture(format, [SIDE, SIDE, 1], TextureView::Single, &blank),
+    }];
+    let entries = [(ResourceKind::Uav, 0, 0)];
+    let body = [
+        loaded(1),
+        vec![
+            vop2("v_and_b32", AT, int(SIDE - 1), 0),
+            vop2("v_lshrrev_b32", AT + 1, int(3), 0),
+        ],
+        image("image_store", [LOADED, AT, 0], [FLAT, 0xF], (d16, false)).to_vec(),
+        image("image_load", [STORED, AT, 0], [FLAT, 0xF], (false, false)).to_vec(),
+    ]
+    .concat();
+    let words = lane_program(&body, &[STORED], None);
+    let native = table_program(&words, &entries, false);
+    let output = validated_with(&native, HostFacts::default(), LowerSwitches::default());
+    let mut departures = Vec::new();
+    for mut gpu in gpus() {
+        let vendor = gpu.vendor().ok();
+        let ran = lanes_ran_in_heap(&mut gpu, &output, &USER_DATA, (&lanes, 1), &views);
+        for (lane, got) in ran.iter().enumerate() {
+            for (channel, (&read, narrow)) in got.iter().zip(channels).enumerate() {
+                let value = values[4 * lane + channel];
+                let read_float = f32::from_bits(read);
+                let Some(narrow) = narrow else {
+                    let absent = if channel == 3 { 1.0_f32 } else { 0.0 };
+                    if read != absent.to_bits() {
+                        departures.push(format!("{vendor:?} {format:?} lane {lane} channel {channel}: absent read {read:08x}"));
+                    }
+                    continue;
+                };
+                let source = if d16 {
+                    HALF_FLOAT.widened(HALF_FLOAT.narrowed(value))
+                } else {
+                    value
+                };
+                let rule = narrow.widened(narrow.narrowed(source));
+                let near = narrow.widened(narrow.nearest(source));
+                let same =
+                    |want: f32| want.to_bits() == read || (want.is_nan() && read_float.is_nan());
+                if !same(rule) {
+                    departures.push(format!(
+                        "{vendor:?} {format:?}{} lane {lane} channel {channel}: {:08x} ({value:e}) read {read:08x} ({read_float:e}), D3D {:08x}, nearest {:08x}{}",
+                        if d16 { " d16" } else { "" },
+                        value.to_bits(),
+                        rule.to_bits(),
+                        near.to_bits(),
+                        if same(near) { " = nearest" } else { "" }
+                    ));
+                }
+            }
+        }
+    }
+    departures
+}
+
+/// D3D11.3 functional spec 3.2.2, 3.1.5 and 3.1.6: typed stores of 32-bit
+/// floats to 16-bit float textures of one, two and four channels and to an
+/// 11/10-bit float one, and of halves to a 16-bit one, read back, give D3D's
+/// conversion, which the console meets as a D3D12 device: rounded toward
+/// zero, the largest finite value of the sign past the range and never an
+/// infinity, a NaN and an infinity kept, denormals kept, and below zero 0
+/// where the format has no sign; the host's own conversion gives it on
+/// every card, so the translation stores the floats as they are. Each lane
+/// departing is named.
+#[test]
+fn typed_stores_narrow_as_d3d_converts() {
+    let formats = [
+        (TexelFormat::R16Float, [Some(HALF_FLOAT), None, None, None]),
+        (
+            TexelFormat::Rg16Float,
+            [Some(HALF_FLOAT), Some(HALF_FLOAT), None, None],
+        ),
+        (TexelFormat::Rgba16Float, [Some(HALF_FLOAT); 4]),
+        (
+            TexelFormat::R11g11b10Float,
+            [
+                Some(ELEVEN_FLOAT),
+                Some(ELEVEN_FLOAT),
+                Some(TEN_FLOAT),
+                None,
+            ],
+        ),
+    ];
+    let mut departures = Vec::new();
+    for (format, channels) in formats {
+        departures.extend(narrowing_departures(format, channels, false));
+    }
+    departures.extend(narrowing_departures(
+        TexelFormat::Rgba16Float,
+        [Some(HALF_FLOAT); 4],
+        true,
+    ));
+    assert!(departures.is_empty(), "{}", departures.join("\n"));
 }

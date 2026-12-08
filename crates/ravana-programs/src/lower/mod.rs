@@ -127,6 +127,7 @@ mod sample;
 #[cfg(test)]
 mod sample_tests;
 mod scalar;
+mod scrub;
 pub(crate) mod section;
 #[cfg(test)]
 mod section_tests;

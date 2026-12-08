@@ -138,8 +138,9 @@ pub struct LowerSwitches {
     /// taking it.
     pub section_joins: bool,
     /// Whether a pixel program's float colours, and the floats any program
-    /// works out and stores to an image, are 0 where they are a NaN or an
-    /// infinity, so one such value does not spread through the game's
+    /// works out and stores to an image or a typed buffer, halves too,
+    /// through joins, moves and choices of them, are 0 where they are a NaN
+    /// or an infinity, so one such value does not spread through the game's
     /// blurs, exposure and histories. Not what the console does.
     pub nan_scrub: bool,
     /// A pixel program's quad-mask form, for the draws the console limits

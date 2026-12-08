@@ -410,7 +410,10 @@ impl<'a> Attempt<'a> {
     /// channels are halves two a dword, low first: a float format's taken
     /// from and given as halves, an integer format's, where the host's
     /// table says the view has one, as the value's low 16 bits, extended
-    /// by its sign for a signed format.
+    /// by its sign for a signed format. A stored channel the program's
+    /// float work made, a float value's bits or a float-made dword, or a
+    /// half of float halves going to a float format, is stored as 0 where
+    /// it is a NaN or an infinity and the switches scrub them.
     ///
     /// # Errors
     ///
@@ -456,9 +459,12 @@ impl<'a> Attempt<'a> {
             for channel in 0..4 {
                 let value = if access.d16 {
                     let dword = self.dword(op, data, channel / 2)?;
-                    self.stored_half(dword, channel & 1 == 1, integer)
+                    let scrub =
+                        self.switches.nan_scrub && self.half_floats_made(op, data, channel / 2);
+                    self.stored_half(dword, (channel & 1 == 1, scrub), integer)
                 } else {
                     let bits = self.dword(op, data, channel)?;
+                    let bits = self.stored_dword(op, data, channel, bits);
                     self.float_of(bits)
                 };
                 channels.push(value);
@@ -514,13 +520,14 @@ impl<'a> Attempt<'a> {
     }
 
     /// The channel a 16-bit typed store gives from the high half of
-    /// `dword` where `high`, else its low half: the half widened, or where
-    /// `integer` says the view has an integer format the half as an
-    /// integer, extended by its sign for a signed one, as a float's bits.
+    /// `dword` where `high`, else its low half: the half widened, as 0
+    /// where it is a NaN or an infinity and `scrub`, or where `integer`
+    /// says the view has an integer format the half as an integer, extended
+    /// by its sign for a signed one, as a float's bits.
     fn stored_half(
         &mut self,
         dword: dxil::Value,
-        high: bool,
+        (high, scrub): (bool, bool),
         integer: Option<[dxil::Value; 2]>,
     ) -> dxil::Value {
         let sixteen = self.int(16);
@@ -530,6 +537,13 @@ impl<'a> Attempt<'a> {
             self.masked(dword, HALF_BITS)
         };
         let widened = self.widened(half);
+        let widened = if scrub {
+            let bits = self.bits_of(widened);
+            let bits = self.scrubbed(bits);
+            self.float_of(bits)
+        } else {
+            widened
+        };
         let Some([integer, signed]) = integer else {
             return widened;
         };
