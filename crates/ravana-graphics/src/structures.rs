@@ -47,15 +47,17 @@
 //! A geometry in the console's packed index format or of its quantised
 //! positions is unpacked on the card first into 16-bit indices or 32-bit
 //! float positions, which its build reads (`decode`), and a geometry's own
-//! 16 or 32-bit indices and float positions are copied there first: every
-//! triangle naming a vertex at or past the geometry's count made empty and
-//! every vertex with a coordinate not finite or past 1e10 made NaN, so a
-//! build never reads past its vertices nor meets a position it cannot
-//! bound, either of which can keep the card's builder from ending until
-//! Windows takes the card back. Where the processor reads a geometry's
-//! indices naming a vertex past its count and the copy on the card holds
-//! the vertices to the furthest, it is built with them, counted and the
-//! first said. Geometries of boxes are not built: their structure is not,
+//! 16 or 32-bit indices and 32 and 16-bit float positions are copied there
+//! first, never read past the bytes the copy holds: every triangle naming a
+//! vertex at or past the geometry's count made empty and every vertex with
+//! a coordinate not finite or past 1e6 made NaN, or, for a structure built
+//! for updates and an update, the geometry's first vertex, as an update may
+//! not turn a triangle active or inactive; so a build never reads past its
+//! vertices nor meets a position it cannot bound, either of which can keep
+//! the card's builder from ending until Windows takes the card back. Where
+//! the processor reads a geometry's indices naming a vertex past its count
+//! and the copy on the card holds the vertices to the furthest, it is built
+//! with them, counted and the first said. Geometries of boxes are not built: their structure is not,
 //! counted.
 
 pub(crate) mod book;
@@ -179,8 +181,16 @@ const STAMPED_TOPS: &str = "ray-tracing top levels";
 /// The console's format of positions of three 32-bit floats.
 const FLOATS: u32 = 6;
 
-/// The bits of 1e10's magnitude as a float: a value whose magnitude's bits
-/// are above them is not finite or past 1e10, as `decode.hlsl` tells too.
+/// The console's format of positions of four 16-bit floats, the fourth
+/// not read.
+const FOUR_HALVES: u32 = 10;
+
+/// The console's format of positions of two 16-bit floats.
+const TWO_HALVES: u32 = 34;
+
+/// The bits of 1e10's magnitude as a float: a value of a transform whose
+/// magnitude's bits are above them is not finite or past 1e10, as the
+/// instance pass tells of a top level's instances too (`instances.hlsl`).
 const FAR_BITS: u32 = 0x5015_02F9;
 
 /// What host builds were given since the start: geometries whose indices
@@ -550,16 +560,22 @@ pub fn copy(list: usize, to: u64, from: u64, mode: u32) {
 
 /// What the report of a loss found at `now` tells of host structures, with
 /// them on: the instances the card found naming a bottom level it had not
-/// built yet in its order, then the chunks of structure work recorded last
-/// (`chunks`).
+/// built yet in its order and those whose transform it found not finite or
+/// past 1e10, then the chunks of structure work recorded last (`chunks`).
 pub(crate) fn told_at_loss(now: std::time::Instant) -> Vec<String> {
     if !on() {
         return Vec::new();
     }
-    let mut lines = vec![format!(
-        "instances the card found naming a structure it had not built yet in its order, since the start: {}",
-        instances::unbuilt()
-    )];
+    let mut lines = vec![
+        format!(
+            "instances the card found naming a structure it had not built yet in its order, since the start: {}",
+            instances::unbuilt()
+        ),
+        format!(
+            "instances the card found with a transform not finite or past 1e10, since the start: {}",
+            instances::unbounded()
+        ),
+    ];
     lines.extend(chunks::report(now));
     lines
 }
@@ -644,13 +660,16 @@ struct Ready {
     held: Option<Arc<instances::Fill>>,
     /// The console's bytes its geometries unpack first, by geometry.
     unpacks: Vec<(usize, decode::Unpack)>,
+    /// The title address of each geometry's indices, 0 for none.
+    topology: Vec<u64>,
 }
 
 impl Ready {
     /// What an update must find alike in the structure it starts from, as
     /// one number: a top level's instances; a bottom level's geometries,
-    /// each with its flags, its formats, its counts and whether it has a
-    /// transform, as its build is given them.
+    /// each with its flags, its formats, its counts, whether it has a
+    /// transform and the title address of its indices, as its build is
+    /// given them, spec 15 3.5.5: an update may change no index.
     fn shape(&self) -> u64 {
         if self.top {
             return u64::from(self.instances) | 1 << 63;
@@ -669,6 +688,7 @@ impl Ready {
                     u64::from(triangles.IndexCount),
                     u64::from(triangles.VertexCount),
                     u64::from(transformed),
+                    self.topology.get(place).copied().unwrap_or(0),
                 ]
                 .into_iter()
                 .fold(key, mix)
@@ -752,11 +772,12 @@ fn record_level(host: &Host, list: &mut HostList, jobs: &[&Job], rehydrate: bool
     COUNTS[LEVELS].fetch_add(1, Ordering::Relaxed);
     let mut ready: Vec<(&Job, Ready)> = Vec::new();
     for job in jobs {
+        let keep = job.flags & (ALLOW_UPDATE | UPDATE) != 0;
         let made = job
             .inputs
             .as_ref()
             .map_err(|why| *why)
-            .and_then(|inputs| prepared(host, list, inputs));
+            .and_then(|inputs| prepared(host, list, inputs, keep));
         match made {
             Ok(made) => ready.push((*job, made)),
             Err(why) => refuse(list, job.destination, why),
@@ -1037,7 +1058,9 @@ fn written(host: &Host, list: &mut HostList, ready: &mut Vec<(&Job, Ready)>) -> 
                 decode::Pass::Indices16 | decode::Pass::Indices32 => {
                     GIVEN[COPIED_INDICES].fetch_add(1, Ordering::Relaxed)
                 }
-                decode::Pass::Floats => GIVEN[COPIED_FLOATS].fetch_add(1, Ordering::Relaxed),
+                decode::Pass::Floats | decode::Pass::Halves => {
+                    GIVEN[COPIED_FLOATS].fetch_add(1, Ordering::Relaxed)
+                }
             };
             unpacks.push((*unpack, into));
             at += unpack.bytes();
@@ -1347,12 +1370,19 @@ fn inputs_of(
 }
 
 /// `inputs` made ready on `list` of `host`: a bottom level's geometries
-/// as the host builds them, or where the card reads a top level's
+/// as the host builds them, each with its index buffer's title address,
+/// their vertices out of bounds kept active when `keep`, for a structure
+/// built for updates or an update; or where the card reads a top level's
 /// instances as the title wrote them, in the copy of title memory holding
 /// them, asked to be brought up to date at submission, else as the
 /// processor read them, at the call where they lie apart or now where no
 /// copy holds them.
-fn prepared(host: &Host, list: &mut HostList, inputs: &Inputs) -> Result<Ready, Refusal> {
+fn prepared(
+    host: &Host,
+    list: &mut HostList,
+    inputs: &Inputs,
+    keep: bool,
+) -> Result<Ready, Refusal> {
     let mut made = Ready::default();
     match inputs {
         Inputs::Bottom(geometries) => {
@@ -1360,8 +1390,9 @@ fn prepared(host: &Host, list: &mut HostList, inputs: &Inputs) -> Result<Ready, 
                 return Err(Refusal::Empty);
             }
             for (place, triangles) in geometries.iter().enumerate() {
-                let (described, unpacks) = geometry(host, list, triangles)?;
+                let (described, unpacks) = geometry(host, list, triangles, keep)?;
                 made.geometries.push(described);
+                made.topology.push(triangles.index_buffer);
                 made.unpacks
                     .extend(unpacks.into_iter().flatten().map(|unpack| (place, unpack)));
                 if let Some(bytes) = triangles.transform {
@@ -1399,7 +1430,7 @@ fn prepared(host: &Host, list: &mut HostList, inputs: &Inputs) -> Result<Ready, 
 
 /// A geometry's 3x4 transform of `bytes` as its build is given it: zeros,
 /// which gather its triangles at one point, where a value is not finite or
-/// past 1e10, as the positions passes take such a vertex out.
+/// past 1e10, as the instance pass takes such an instance out.
 fn bounded_transform(bytes: [u8; 48]) -> [u8; 48] {
     let unbounded = bytes
         .as_chunks::<4>()
@@ -1451,14 +1482,16 @@ pub const fn vertex_format(format: u32) -> Option<(u64, u64)> {
 
 /// The host's description of `triangles`, its vertices and indices read
 /// through their copies on the card on `list` of `host`, asked to be
-/// brought up to date at submission, with the console's bytes it unpacks
-/// first, its indices and its positions, whose addresses it is given once
-/// the buffer they are unpacked into is cut, as its transform is once the
-/// upload memory is.
+/// brought up to date at submission, never past the bytes found there,
+/// with the console's bytes it unpacks first, its indices and its
+/// positions, a vertex out of bounds kept active when `keep`, whose
+/// addresses it is given once the buffer they are unpacked into is cut, as
+/// its transform is once the upload memory is.
 fn geometry(
     host: &Host,
     list: &mut HostList,
     triangles: &Triangles,
+    keep: bool,
 ) -> Result<(D3D12_RAYTRACING_GEOMETRY_DESC, [Option<decode::Unpack>; 2]), Refusal> {
     let shape = shape(host, triangles)?;
     let indices = if shape.index_bytes == 0 {
@@ -1480,36 +1513,22 @@ fn geometry(
     let vertices = vertices_named(host, list, triangles, &shape, indices, vertices);
     let (vertex_gpu, positions) = if vertices == 0 {
         (0, None)
-    } else if shape.quantised {
-        let head = triangles
-            .vertex_buffer
-            .checked_sub(decode::HEAD)
-            .ok_or(Refusal::Unreadable)?;
-        let len = decode::HEAD + u64::from(vertices - 1) * triangles.stride + shape.vertex_bytes;
-        let at = found(host, list, head, len, 4)?;
-        let stride = u32::try_from(triangles.stride).map_err(|_| Refusal::Alignment)?;
-        (0, Some(decode::Unpack::positions(at, vertices, stride)))
     } else {
-        let len = u64::from(vertices - 1) * triangles.stride + shape.vertex_bytes;
-        let at = found(host, list, triangles.vertex_buffer, len, shape.component)?;
-        if shape.floats {
-            let stride = u32::try_from(triangles.stride).map_err(|_| Refusal::Alignment)?;
-            (0, Some(decode::Unpack::copied_floats(at, vertices, stride)))
-        } else {
-            (at, None)
-        }
+        positions_read(host, list, triangles, (&shape, vertices, keep))?
     };
     let (index_gpu, packed) = if indices == 0 {
         (0, None)
     } else if shape.packed {
         let len = decode::packed_len(triangles.index_buffer).ok_or(Refusal::Unreadable)?;
         let at = found(host, list, triangles.index_buffer, len, 4)?;
-        let unpack = decode::Unpack::indices(at, indices / 3, triangles.swap, vertices);
+        let read = decode::Read { at, len };
+        let unpack = decode::Unpack::indices(read, indices / 3, triangles.swap, vertices);
         (0, Some(unpack))
     } else {
         let len = u64::from(indices) * shape.index_bytes;
         let at = found(host, list, triangles.index_buffer, len, shape.index_bytes)?;
-        let copied = decode::Unpack::copied_indices(at, indices / 3, shape.index_bytes, vertices);
+        let read = decode::Read { at, len };
+        let copied = decode::Unpack::copied_indices(read, indices / 3, shape.index_bytes, vertices);
         (0, Some(copied))
     };
     let unpacks = [packed, positions];
@@ -1520,13 +1539,13 @@ fn geometry(
     {
         return Err(Refusal::Format);
     }
-    let (vertex_format, stride) = if shape.quantised || shape.floats {
-        (DXGI_FORMAT_R32G32B32_FLOAT, 12)
-    } else {
+    let (vertex_format, stride) = if shape.positions == Positions::Plain {
         (
             DXGI_FORMAT(triangles.vertex_format.cast_signed()),
             triangles.stride,
         )
+    } else {
+        (DXGI_FORMAT_R32G32B32_FLOAT, 12)
     };
     let described = D3D12_RAYTRACING_GEOMETRY_DESC {
         Type: D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES,
@@ -1553,6 +1572,49 @@ fn geometry(
     Ok((described, unpacks))
 }
 
+/// Where the build of `triangles`, read as `shape`, finds its `vertices`
+/// positions through the copy on `list` of `host`, never past the bytes
+/// found there: the card address of the copy for a format read as it is,
+/// else 0 and the pass that writes them out first, a vertex out of bounds
+/// kept active when `keep`.
+fn positions_read(
+    host: &Host,
+    list: &mut HostList,
+    triangles: &Triangles,
+    (shape, vertices, keep): (&Shape, u32, bool),
+) -> Result<(u64, Option<decode::Unpack>), Refusal> {
+    if shape.positions == Positions::Quantised {
+        let head = triangles
+            .vertex_buffer
+            .checked_sub(decode::HEAD)
+            .ok_or(Refusal::Unreadable)?;
+        let len = decode::HEAD + u64::from(vertices - 1) * triangles.stride + shape.vertex_bytes;
+        let at = found(host, list, head, len, 4)?;
+        let stride = u32::try_from(triangles.stride).map_err(|_| Refusal::Alignment)?;
+        let read = decode::Read { at, len };
+        return Ok((
+            0,
+            Some(decode::Unpack::positions(read, vertices, stride, keep)),
+        ));
+    }
+    let len = u64::from(vertices - 1) * triangles.stride + shape.vertex_bytes;
+    let at = found(host, list, triangles.vertex_buffer, len, shape.component)?;
+    let read = decode::Read { at, len };
+    let unpack = match shape.positions {
+        Positions::Plain | Positions::Quantised => return Ok((at, None)),
+        Positions::Floats => {
+            let stride = u32::try_from(triangles.stride).map_err(|_| Refusal::Alignment)?;
+            decode::Unpack::copied_floats(read, vertices, stride, keep)
+        }
+        Positions::Halves => {
+            let stride = u32::try_from(triangles.stride).map_err(|_| Refusal::Alignment)?;
+            let two = triangles.vertex_format == TWO_HALVES;
+            decode::Unpack::copied_halves(read, vertices, stride, (two, keep))
+        }
+    };
+    Ok((0, Some(unpack)))
+}
+
 /// How the host reads a geometry's indices and vertices.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Shape {
@@ -1567,11 +1629,22 @@ struct Shape {
     vertex_bytes: u64,
     /// Whether its indices are the console's packed ones, unpacked first.
     packed: bool,
-    /// Whether its positions are the console's quantised ones, unpacked
-    /// first.
-    quantised: bool,
-    /// Whether its positions are three 32-bit floats, copied first.
-    floats: bool,
+    /// How its positions reach its build.
+    positions: Positions,
+}
+
+/// How a geometry's positions reach its build.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Positions {
+    /// Read as the title wrote them, in a format with no value out of
+    /// bounds.
+    Plain,
+    /// The console's quantised ones, unpacked first.
+    Quantised,
+    /// Three 32-bit floats, copied first.
+    Floats,
+    /// Two or three 16-bit floats, copied first as three 32-bit floats.
+    Halves,
 }
 
 /// How the host reads the indices and vertices of `triangles` on `host`,
@@ -1583,10 +1656,11 @@ fn shape(host: &Host, triangles: &Triangles) -> Result<Shape, Refusal> {
     if shape.packed && !decode::ready(host) {
         return Err(Refusal::PackedIndices);
     }
-    if shape.quantised && !decode::ready(host) {
+    if shape.positions == Positions::Quantised && !decode::ready(host) {
         return Err(Refusal::QuantisedPositions);
     }
-    if (shape.index_bytes != 0 || shape.floats) && !decode::ready(host) {
+    let copied = matches!(shape.positions, Positions::Floats | Positions::Halves);
+    if (shape.index_bytes != 0 || copied) && !decode::ready(host) {
         return Err(Refusal::Format);
     }
     Ok(shape)
@@ -1615,8 +1689,12 @@ fn shape_of(triangles: &Triangles) -> Result<Shape, Refusal> {
         component,
         vertex_bytes,
         packed,
-        quantised,
-        floats: triangles.vertex_format == FLOATS,
+        positions: match triangles.vertex_format {
+            _ if quantised => Positions::Quantised,
+            FLOATS => Positions::Floats,
+            FOUR_HALVES | TWO_HALVES => Positions::Halves,
+            _ => Positions::Plain,
+        },
     })
 }
 
@@ -1644,7 +1722,7 @@ fn vertices_named(
         return vertices;
     }
     let len = u64::from(furthest) * triangles.stride + shape.vertex_bytes;
-    let widened = !shape.quantised
+    let widened = shape.positions != Positions::Quantised
         && found(host, list, triangles.vertex_buffer, len, shape.component).is_ok();
     let seen = GIVEN[PAST].fetch_add(1, Ordering::Relaxed);
     if widened {
@@ -2033,15 +2111,16 @@ fn speak_levels_and_given(counts: &[u64; 22]) {
             widened = given[WIDENED],
             indices_copied = given[COPIED_INDICES],
             floats_copied = given[COPIED_FLOATS],
-            "what host builds were given since the start: geometries whose indices name a vertex past their count as the processor read them, those built with the vertices to the furthest, indices copied with triangles past the count made empty, and float positions copied with those not finite or past 1e10 made NaN"
+            "what host builds were given since the start: geometries whose indices name a vertex past their count as the processor read them, those built with the vertices to the furthest, indices copied with triangles past the count made empty, and float positions copied with those not finite or past 1e6 made NaN or kept"
         );
     }
 }
 
 /// Tells, on the meter's longer lines, the builds, updates, rehydrates and
 /// copies recorded since the start, the instances naming no host
-/// structure the card counted and those it found naming one it had not
-/// built yet in its order, the bottom levels left out of top levels'
+/// structure the card counted, those it found naming one it had not
+/// built yet in its order and those whose transform it found not finite
+/// or past 1e10, the bottom levels left out of top levels'
 /// tables for want of room, the top levels whose instances the
 /// processor read, the calls on no list of Ravana's, the geometries whose
 /// indices or positions were unpacked, the structures ended as the title
@@ -2080,6 +2159,7 @@ fn speak(_frames: u64, long: bool) {
         copies = counts[COPIES],
         instances_nameless = nameless,
         named_before_built = instances::unbuilt(),
+        transforms_unbounded = instances::unbounded(),
         tables_left_out = instances::left_out(),
         tops_read_here = counts[READ_HERE],
         no_list = counts[NO_LIST],

@@ -445,6 +445,13 @@ pub(super) fn unbuilt() -> u32 {
     tally_word(2)
 }
 
+/// The instances whose transform held a word not finite or past 1e10,
+/// made to name none with their transform zeros, that the passes counted
+/// since the start, wrapping past `u32::MAX`.
+pub(super) fn unbounded() -> u32 {
+    tally_word(3)
+}
+
 /// The places of the sample the groups after the first `seen` of `turns`
 /// wrote, the latest last: those the pass has not written over since.
 fn fresh_places(seen: u32, turns: u32) -> impl Iterator<Item = usize> {

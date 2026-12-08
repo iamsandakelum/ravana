@@ -2,14 +2,18 @@
 //! `decode.hlsl`: the console's geometry formats the host builds from none
 //! of, packed indices as 16-bit indices, three a triangle, and quantised
 //! positions as three 32-bit floats a vertex, and the title's own 16 and
-//! 32-bit indices and float positions, copied. A triangle naming a vertex
-//! at or past the geometry's count is written 0 0 0 and a vertex with a
-//! component not finite or past 1e10 as three NaNs, an inactive triangle,
-//! so no build is given an index past its vertices nor a position it
-//! cannot bound, either of which can keep the card's builder from ever
-//! ending. Each geometry's bytes are read through the copy on the card
-//! holding them, what is written put into a buffer of the card's own the
-//! call's builds share.
+//! 32-bit indices and 32 and 16-bit float positions, copied. A triangle
+//! naming a vertex at or past the geometry's count is written 0 0 0. A
+//! vertex with a component not finite or past 1e6 is written as three
+//! NaNs, an inactive triangle, for a structure that takes no updates, and
+//! as the geometry's first vertex, or the origin, for one built for
+//! updates and for an update, as DXR forbids a triangle turning active or
+//! inactive in an update; so no build is given an index past its vertices
+//! nor a position it cannot bound, either of which can keep the card's
+//! builder from ever ending. Each geometry's bytes are read through the
+//! copy on the card holding them, never past the bytes the copy was found
+//! to hold, what is written put into a buffer of the card's own the call's
+//! builds share.
 
 use std::mem::ManuallyDrop;
 use std::sync::OnceLock;
@@ -54,16 +58,17 @@ struct Passes {
     /// The root signature they all declare.
     root: ID3D12RootSignature,
     /// The passes, as [`Pass`] orders them.
-    pipelines: [ID3D12PipelineState; 5],
+    pipelines: [ID3D12PipelineState; 6],
 }
 
 /// The passes' entry points, as [`Pass`] orders them.
-const ENTRIES: [&str; 5] = [
+const ENTRIES: [&str; 6] = [
     "unpack_indices",
     "unpack_positions",
     "copy_indices16",
     "copy_indices32",
     "copy_positions",
+    "copy_halves",
 ];
 
 /// What a pass reads and writes.
@@ -79,6 +84,30 @@ pub(super) enum Pass {
     Indices32,
     /// Three 32-bit floats a vertex, copied.
     Floats,
+    /// Two or three 16-bit floats a vertex, written as three 32-bit floats.
+    Halves,
+}
+
+/// The bit of a pass's mode asking a vertex out of bounds be kept, as the
+/// geometry's first vertex or the origin, not made NaN.
+const KEEP: u32 = 1;
+
+/// The bit of a pass's mode telling two 16-bit floats a vertex.
+const TWO: u32 = 2;
+
+/// The mode bit [`KEEP`] when `keep`, else none.
+const fn kept(keep: bool) -> u32 {
+    if keep { KEEP } else { 0 }
+}
+
+/// What a pass reads: `len` bytes of a copy on the card from card address
+/// `at`, which the copy holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Read {
+    /// The card address.
+    pub(super) at: u64,
+    /// The bytes.
+    pub(super) len: u64,
 }
 
 /// A geometry's bytes to write out before its build.
@@ -97,54 +126,81 @@ pub(super) struct Unpack {
     pub(super) step: u32,
     /// The geometry's vertices, which no index written reaches.
     pub(super) limit: u32,
+    /// How a vertex out of bounds is written, [`KEEP`], and whether a
+    /// vertex is two 16-bit floats, [`TWO`].
+    pub(super) mode: u32,
+    /// The bytes from `source` the pass may read, on 4.
+    pub(super) length: u32,
 }
 
 impl Unpack {
-    /// Indices of `triangles` triangles packed at card address `at`, their
-    /// corners 0 and 2 swapped when `swap`, under `vertices`.
-    pub(super) fn indices(at: u64, triangles: u32, swap: bool, vertices: u32) -> Self {
-        Self::of(Pass::Packed, at, triangles, u32::from(swap), vertices)
+    /// Indices of `triangles` triangles packed in `read`, their corners 0
+    /// and 2 swapped when `swap`, under `vertices`.
+    pub(super) fn indices(read: Read, triangles: u32, swap: bool, vertices: u32) -> Self {
+        Self::of(
+            Pass::Packed,
+            read,
+            (triangles, u32::from(swap), vertices),
+            0,
+        )
     }
 
     /// `vertices` quantised positions `stride` bytes apart behind their
-    /// head at card address `at`.
-    pub(super) fn positions(at: u64, vertices: u32, stride: u32) -> Self {
-        Self::of(Pass::Quantised, at, vertices, stride, 0)
+    /// head in `read`, kept when `keep`.
+    pub(super) fn positions(read: Read, vertices: u32, stride: u32, keep: bool) -> Self {
+        Self::of(Pass::Quantised, read, (vertices, stride, 0), kept(keep))
     }
 
-    /// The indices of `triangles` triangles of `bytes` bytes each at card
-    /// address `at`, copied under `vertices`.
-    pub(super) fn copied_indices(at: u64, triangles: u32, bytes: u64, vertices: u32) -> Self {
+    /// The indices of `triangles` triangles of `bytes` bytes each in
+    /// `read`, copied under `vertices`.
+    pub(super) fn copied_indices(read: Read, triangles: u32, bytes: u64, vertices: u32) -> Self {
         let pass = if bytes == 4 {
             Pass::Indices32
         } else {
             Pass::Indices16
         };
-        Self::of(pass, at, triangles, 0, vertices)
+        Self::of(pass, read, (triangles, 0, vertices), 0)
     }
 
-    /// `vertices` positions of three floats `stride` bytes apart at card
-    /// address `at`, copied.
-    pub(super) fn copied_floats(at: u64, vertices: u32, stride: u32) -> Self {
-        Self::of(Pass::Floats, at, vertices, stride, 0)
+    /// `vertices` positions of three floats `stride` bytes apart in `read`,
+    /// copied, kept when `keep`.
+    pub(super) fn copied_floats(read: Read, vertices: u32, stride: u32, keep: bool) -> Self {
+        Self::of(Pass::Floats, read, (vertices, stride, 0), kept(keep))
     }
 
-    /// What `pass` writes of `count` triangles or vertices at card address
-    /// `at`, with `step` and `limit` as the pass takes them.
-    fn of(pass: Pass, at: u64, count: u32, step: u32, limit: u32) -> Self {
+    /// `vertices` positions of 16-bit floats `stride` bytes apart in `read`,
+    /// two a vertex when `two`, else three, written as three 32-bit floats,
+    /// kept when `keep`.
+    pub(super) fn copied_halves(
+        read: Read,
+        vertices: u32,
+        stride: u32,
+        (two, keep): (bool, bool),
+    ) -> Self {
+        let mode = kept(keep) | if two { TWO } else { 0 };
+        Self::of(Pass::Halves, read, (vertices, stride, 0), mode)
+    }
+
+    /// What `pass` writes of `count` triangles or vertices from `read`,
+    /// with `step`, `limit` and `mode` as the pass takes them.
+    fn of(pass: Pass, read: Read, (count, step, limit): (u32, u32, u32), mode: u32) -> Self {
+        let bias = read.at & 15;
+        let length = bias.saturating_add(read.len).next_multiple_of(4);
         Self {
             pass,
-            source: at & !15,
-            bias: u32::try_from(at & 15).unwrap_or(0),
+            source: read.at & !15,
+            bias: u32::try_from(bias).unwrap_or(0),
             count,
             step,
             limit,
+            mode,
+            length: u32::try_from(length).unwrap_or(u32::MAX - 3),
         }
     }
 
     /// Whether it writes positions; else indices.
     pub(super) const fn writes_positions(&self) -> bool {
-        matches!(self.pass, Pass::Quantised | Pass::Floats)
+        matches!(self.pass, Pass::Quantised | Pass::Floats | Pass::Halves)
     }
 
     /// Its threads: a vertex each, a triangle each of 32-bit indices, a
@@ -152,7 +208,7 @@ impl Unpack {
     const fn threads(&self) -> u32 {
         match self.pass {
             Pass::Packed | Pass::Indices16 => self.count.div_ceil(2),
-            Pass::Quantised | Pass::Indices32 | Pass::Floats => self.count,
+            Pass::Quantised | Pass::Indices32 | Pass::Floats | Pass::Halves => self.count,
         }
     }
 
@@ -265,6 +321,7 @@ impl Pass {
             Self::Indices16 => 2,
             Self::Indices32 => 3,
             Self::Floats => 4,
+            Self::Halves => 5,
         }
     }
 }
@@ -306,8 +363,15 @@ pub(super) fn record(host: &Host, list: &ID3D12GraphicsCommandList, unpacks: &[(
             unsafe { list.SetPipelineState(&passes.pipelines[unpack.pass.place()]) };
             bound = Some(unpack.pass);
         }
-        let constants = [unpack.count, unpack.step, unpack.bias, unpack.limit];
-        unsafe { list.SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0) };
+        let constants = [
+            unpack.count,
+            unpack.step,
+            unpack.bias,
+            unpack.limit,
+            unpack.mode,
+            unpack.length,
+        ];
+        unsafe { list.SetComputeRoot32BitConstants(0, 6, constants.as_ptr().cast(), 0) };
         unsafe { list.SetComputeRootShaderResourceView(1, unpack.source) };
         unsafe { list.SetComputeRootUnorderedAccessView(2, *into) };
         unsafe { list.Dispatch(groups, 1, 1) };

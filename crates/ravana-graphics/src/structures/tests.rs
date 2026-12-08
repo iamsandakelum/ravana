@@ -14,7 +14,8 @@ use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_CURRENT_SIZE,
-    D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC,
+    D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC, D3D12_RAYTRACING_GEOMETRY_DESC,
+    D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES,
 };
 
 use super::book::submitted;
@@ -22,9 +23,9 @@ use super::nameless::Why;
 use super::slabs::{Need, beyond, fitting, give_range, let_go, scratch_size, take_range};
 use super::{
     ALLOW_COMPACTION, ALLOW_UPDATE, BLOCKS, BOOK, BUILDS, COMPACTED, COPIED_FLOATS, COPIED_INDICES,
-    COUNTS, GIVEN, Inputs, Instances, Job, PAST, Refusal, TOP_ALIKE, TOP_BUILDS, TOP_INSTANCES,
-    Triangles, UNCOMPACTED, UNPACKED_INDICES, UNPACKED_POSITIONS, UPDATE, UPDATES, at, block_made,
-    bounded_transform, given_back, overlapping, record_copy, record_jobs, shape_of,
+    COUNTS, GIVEN, Inputs, Instances, Job, PAST, Positions, Ready, Refusal, TOP_ALIKE, TOP_BUILDS,
+    TOP_INSTANCES, Triangles, UNCOMPACTED, UNPACKED_INDICES, UNPACKED_POSITIONS, UPDATE, UPDATES,
+    at, block_made, bounded_transform, given_back, overlapping, record_copy, record_jobs, shape_of,
 };
 use crate::list::host::HostList;
 use crate::memory::factory::{Kind, make};
@@ -156,9 +157,11 @@ fn transforms_past_bounds_become_zeros() {
 }
 
 /// The host builds from 16 and 32-bit indices or none, and from the
-/// position formats of DXR 1.1 with their components' bytes; the
-/// console's packed indices as 16-bit ones and its quantised positions of
-/// 8 bytes once unpacked; other formats are refused.
+/// position formats of DXR 1.1 with their components' bytes, positions of
+/// 32-bit floats copied as they are and of two or four 16-bit floats as
+/// three 32-bit ones; the console's packed indices as 16-bit ones and its
+/// quantised positions of 8 bytes once unpacked; other formats are
+/// refused.
 #[test]
 fn formats_the_host_builds_from() {
     let triangles = |index_format, vertex_format| Triangles {
@@ -172,7 +175,7 @@ fn formats_the_host_builds_from() {
             (
                 sizes,
                 (shape.component, shape.vertex_bytes),
-                (shape.packed, shape.quantised),
+                (shape.packed, shape.positions == Positions::Quantised),
             )
         })
     };
@@ -184,6 +187,31 @@ fn formats_the_host_builds_from() {
     assert_eq!(read(57, 16), Ok(((57, 2), (4, 8), (false, true))));
     assert_eq!(read(41, 6), Err(Refusal::Format));
     assert_eq!(read(57, 2), Err(Refusal::Format));
+    let copied =
+        |vertex_format| shape_of(&triangles(57, vertex_format)).map(|shape| shape.positions);
+    assert_eq!(copied(6), Ok(Positions::Floats));
+    assert_eq!(copied(10), Ok(Positions::Halves));
+    assert_eq!(copied(34), Ok(Positions::Halves));
+    assert_eq!(copied(35), Ok(Positions::Plain));
+}
+
+/// What an update must find alike holds the title address of each
+/// geometry's indices, spec 15 3.5.5: two bottom levels alike but for
+/// where their indices lie differ, so an update from one to the other is
+/// built whole; the same address gives the same shape.
+#[test]
+fn an_update_needs_its_indices_where_they_were() {
+    let geometry = D3D12_RAYTRACING_GEOMETRY_DESC {
+        Type: D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES,
+        ..D3D12_RAYTRACING_GEOMETRY_DESC::default()
+    };
+    let ready = |indices: u64| Ready {
+        geometries: vec![geometry],
+        topology: vec![indices],
+        ..Ready::default()
+    };
+    assert_eq!(ready(0x1000).shape(), ready(0x1000).shape());
+    assert_ne!(ready(0x1000).shape(), ready(0x2000).shape());
 }
 
 /// A structure whose bytes meet another's ends it: the one before it that
