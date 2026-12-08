@@ -11,8 +11,9 @@
 //!   Windows for full speed rather than efficiency; on battery a quarter of
 //!   them, Windows left to choose; `--jobs` sets the count. The warm while
 //!   the game plays stays quiet: one builder of two threads at idle
-//!   priority, on the efficiency cores at their lowest clocks, given nothing
-//!   while the game's frames fall behind.
+//!   priority, held to the efficiency cores at their lowest clocks, none of
+//!   its builds on the performance cores, given nothing while the game is
+//!   busy.
 //! - Ending: past `--for`, or once the game ends the warm while it plays,
 //!   every builder is ended at once, its records in flight left for the next
 //!   warm; past `--most`, or when the image cannot build, nothing more is
@@ -416,7 +417,11 @@ pub(super) fn run(pass: &Pass<'_, '_>, items: Vec<Item>) -> Option<String> {
         handed: 0,
         waiting: false,
         failed: None,
-        long_most: long_slots(fast.len()),
+        long_most: if pass.quiet.is_some() {
+            0
+        } else {
+            long_slots(fast.len())
+        },
     };
     let began = Instant::now();
     loop {
@@ -797,7 +802,7 @@ fn tally(pass: &Pass<'_, '_>, state: &State, began: Instant) -> Tally {
 mod tests {
     use std::process::Child;
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::Ordering;
     use std::time::{Duration, Instant};
 
     use ravana_core::progress::Progress;
@@ -829,10 +834,7 @@ mod tests {
                 asked: false,
             })
             .collect();
-        let quiet = Quiet {
-            stop: Arc::new(AtomicBool::new(false)),
-            behind: Arc::new(|| false),
-        };
+        let quiet = Quiet::new(Arc::new(|| false));
         let began = Instant::now();
         let mut pass = Pass {
             books: Vec::new(),

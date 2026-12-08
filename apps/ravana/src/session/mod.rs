@@ -33,7 +33,7 @@ use ravana_core::relay::{self, Level, Record};
 use ravana_core::{Config, Output};
 
 use ending::Ending;
-use model::{Header, Lines, Model, Sample, Step, Taken, Window};
+use model::{Header, Lines, Model, Phase, Sample, Step, Taken, Window};
 use render::View;
 
 use crate::run::Prepared;
@@ -478,12 +478,21 @@ pub(crate) fn write_session(
 ///
 /// Returns an error when the log cannot be opened or written.
 pub(crate) fn write_warm(log: &Path, ahead: &crate::warm::Ahead) -> Result<()> {
+    let (said, fields) = ahead.line();
+    append_line(log, said, &fields)
+}
+
+/// Appends the warm's line saying `said` with `fields` to the log at `log`.
+///
+/// # Errors
+///
+/// Returns an error when the log cannot be opened or written.
+fn append_line(log: &Path, said: &str, fields: &[(&'static str, String)]) -> Result<()> {
     let mut file = OpenOptions::new()
         .create(true)
         .append(true)
         .open(log)
         .with_context(|| format!("opening {}", log.display()))?;
-    let (said, fields) = ahead.line();
     let line = logging::line(
         Duration::ZERO,
         Level::INFO,
@@ -493,6 +502,26 @@ pub(crate) fn write_warm(log: &Path, ahead: &crate::warm::Ahead) -> Result<()> {
         false,
     );
     writeln!(file, "{line}").with_context(|| format!("writing {}", log.display()))
+}
+
+/// Disk reads a second from which the game streams hard, in bytes.
+const STREAMING_READS: f64 = 64.0 * 1_048_576.0;
+
+/// Uploads to the card a second from which the game streams hard, in bytes.
+const STREAMING_UPLOADS: f64 = 256.0 * 1_048_576.0;
+
+/// Pipelines of its own waiting from which the game builds them.
+const BUILDING_OWN: u64 = 4;
+
+/// Whether the game `model` tells of is busy, for the warm while it plays:
+/// loading, before its start screen or with no frames yet, streaming hard,
+/// building pipelines of its own, or missing its frames' pace.
+fn play_busy(model: &Model) -> bool {
+    let loading =
+        matches!(model.phase, Phase::Preparing | Phase::Starting) || model.frames.rate().is_none();
+    let streaming =
+        model.read.per_second >= STREAMING_READS || model.uploaded.per_second >= STREAMING_UPLOADS;
+    loading || streaming || model.pipelines.1 > BUILDING_OWN || !model.frames.on_time()
 }
 
 /// Restores the console when Ravana panics, before it ends.
@@ -648,10 +677,7 @@ fn play(config: &Config, shared: &Arc<Shared>, warm: bool, log: &Path) -> Result
     shared.model().happened(Step::Started, now);
     let during = during.and_then(|ready| {
         let shared = Arc::clone(shared);
-        ready.start(move || {
-            let model = shared.model();
-            model.frames.rate().is_some() && !model.frames.on_time()
-        })
+        ready.start(move || play_busy(&shared.model()))
     });
     let (done, finished) = std::sync::mpsc::channel();
     {
@@ -663,12 +689,14 @@ fn play(config: &Config, shared: &Arc<Shared>, warm: bool, log: &Path) -> Result
     let status = child
         .wait()
         .with_context(|| format!("waiting for {}", game.image.display()));
-    if let Some(during) = during {
-        during.stop();
-    }
+    let played = during.map(crate::warm::during::During::stop);
     ravana_sys::accessibility::restore(&ravana_input::accessibility_record(&config.home));
     let code = status?.code().unwrap_or(-1);
     close(shared, &finished, log, code);
+    if let Some(played) = &played {
+        let (said, fields) = played.line();
+        append_line(log, said, &fields)?;
+    }
     Ok(if code == 0 {
         ExitCode::SUCCESS
     } else {
