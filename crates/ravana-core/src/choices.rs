@@ -1339,7 +1339,7 @@ pub fn writes(setting: Setting, config: &Config) -> Vec<Change> {
         },
         Setting::Output => match config.output {
             Output::Auto => Change::clear("game", "output"),
-            output => Change::set("game", "output", quoted(output.key())),
+            output => Change::set("game", "output", quoted(&output.key())),
         },
         Setting::Textures => match graphics.texture_detail {
             TextureDetail::Auto => Change::clear("graphics", "texture_detail"),

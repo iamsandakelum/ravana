@@ -12,7 +12,7 @@ use windows::core::Interface;
 
 use super::{Enumerate, ask, method};
 use crate::device;
-use crate::dxgi::{self, Description, Mode, parse_size};
+use crate::dxgi::{self, Description, Mode, listed_size, parse_size};
 use crate::object::{E_INVALIDARG, E_NOINTERFACE, MORE_DATA, NOT_FOUND, S_OK};
 
 /// `GetDesc`.
@@ -182,4 +182,19 @@ fn sizes_asked_for() {
     assert_eq!(parse_size("639x480"), None);
     assert_eq!(parse_size("1280x359"), None);
     assert_eq!(parse_size("wide"), None);
+}
+
+/// The display lists 3840x2160 for an output the game's table lists, the
+/// output's own size for one it does not, and a size asked for in bounds
+/// above both.
+#[test]
+fn the_listed_size_follows_an_unlisted_output() {
+    assert_eq!(listed_size(None, None), (3840, 2160));
+    assert_eq!(listed_size(None, Some((3440, 1440))), (3440, 1440));
+    assert_eq!(
+        listed_size(Some("2560x1600"), Some((3440, 1440))),
+        (2560, 1600)
+    );
+    assert_eq!(listed_size(Some("wide"), Some((3440, 1440))), (3440, 1440));
+    assert_eq!(listed_size(Some("wide"), None), (3840, 2160));
 }
