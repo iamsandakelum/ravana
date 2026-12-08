@@ -889,7 +889,7 @@ struct Shared<'a> {
     /// before anything was built.
     planned: Option<u64>,
     /// The panel, which counts the records refused and set aside as
-    /// warnings.
+    /// warnings, but for those left out by choice.
     panel: &'a Progress,
     /// Ends the processes with this one.
     group: ravana_sys::process::Group,
@@ -898,8 +898,8 @@ struct Shared<'a> {
 impl Shared<'_> {
     /// Records what became of `record`, which took `ms` milliseconds and
     /// `mib` of memory at its most, and of the records sharing its name; a
-    /// slow build's time is kept by its key, a refusal counts as a warning,
-    /// and a pipeline built is noted by its name as made, and by the name
+    /// slow build's time is kept by its key, a refusal counts as a warning
+    /// unless it was left out by choice, and a pipeline built is noted by its name as made, and by the name
     /// it was asked under where that differs.
     fn told(&self, record: usize, ms: u32, mib: u32, outcome: &str, rest: &str) {
         lock(&self.memory).push(mib);
@@ -926,7 +926,7 @@ impl Shared<'_> {
         let counter = if built { &self.built } else { &self.refused };
         let mut marks = lock(&self.marks);
         for told in std::iter::once(record).chain(twins) {
-            if !built {
+            if !built && !chosen(rest) {
                 self.panel.warn(1);
             }
             counter.fetch_add(1, Ordering::Relaxed);
@@ -949,9 +949,12 @@ impl Shared<'_> {
     }
 
     /// Marks `record` refused for `why`, found so by its naming with
-    /// nothing built, counting it as a warning.
+    /// nothing built, counting it as a warning unless it was left out by
+    /// choice.
     fn unbuilt(&self, record: usize, why: &str) {
-        self.panel.warn(1);
+        if !chosen(why) {
+            self.panel.warn(1);
+        }
         self.refused.fetch_add(1, Ordering::Relaxed);
         self.left.fetch_sub(1, Ordering::Relaxed);
         self.stage.advance(1);
@@ -994,6 +997,13 @@ impl Shared<'_> {
             let _ = writeln!(bad, "{} {aside} {why}", self.fingerprint);
         }
     }
+}
+
+/// Whether a refusal for `why` is a record left out by choice, as the
+/// hit resolves of traced rays are while no structures are built: no
+/// warning, as nothing went wrong.
+fn chosen(why: &str) -> bool {
+    why.starts_with("never built, by choice")
 }
 
 /// How long `left` records are likely to take after `told` were told of
@@ -2878,12 +2888,28 @@ pub(crate) mod tests {
     use super::{
         Ahead, BOOK_EARLY, BOOK_FOLDER, BOOK_PIPELINES, BOOK_SAMPLERS, BOOK_SHADERS,
         FIRST_PIPELINES, FIRST_SAMPLERS, Face, Order, Outcome, Places, SLOW_FILE, Slot, Tally,
-        book_bytes, book_entries, book_keys, book_records, book_share, book_source, first_samplers,
-        keys_of, mark_rt_cores, nothing_sheet, play_tiers, records_taken, rt_cores_warmed,
-        runtime_fingerprint, samplers_source, shipped, slow_of, stages, structures_kept,
-        tally_rows, time_left, warm_environment, with_rays, with_structures, write_built_keys,
+        book_bytes, book_entries, book_keys, book_records, book_share, book_source, chosen,
+        first_samplers, keys_of, mark_rt_cores, nothing_sheet, play_tiers, records_taken,
+        rt_cores_warmed, runtime_fingerprint, samplers_source, shipped, slow_of, stages,
+        structures_kept, tally_rows, time_left, warm_environment, with_rays, with_structures,
+        write_built_keys,
     };
     use crate::guard::WIDEST;
+
+    /// A record left out by choice, as the hit resolves of traced rays are
+    /// while no structures are built, is no warning; a pipeline the device
+    /// refuses and a program with no lowering are.
+    #[test]
+    fn records_left_out_by_choice_warn_of_nothing() {
+        assert!(chosen(
+            "never built, by choice: a resolve of traced rays' hits while no structures are built"
+        ));
+        assert!(chosen("never built, by choice"));
+        assert!(!chosen("a pipeline the device refuses"));
+        assert!(!chosen(
+            "refused at byte 0x0: no wave32 lowering for this wave64 program"
+        ));
+    }
 
     /// The keys the warm built go beside the library for the runtime: the
     /// fingerprint its translator gives, without the replacements' digest,
