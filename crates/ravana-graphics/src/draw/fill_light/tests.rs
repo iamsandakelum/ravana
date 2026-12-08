@@ -11,7 +11,7 @@ use windows::Win32::Graphics::Direct3D12::{
 };
 
 use super::find::{Shape, depth_32, depth_like, light_place, stencil_plane, suits, twice};
-use super::passes::{GAME_LENS, GRID_BYTES, Lens, Step, TILE_BYTES, constants, steps};
+use super::passes::{GAME_LENS, GRID_BYTES, Lens, Passes, Step, TILE_BYTES, constants, steps};
 use super::{
     Amount, FLOOR_MOST, Known, Left, Program, Reflected, Settings, Targets, counted, layer,
     layer_names, plan, program_among, read_amount, read_creases, read_floor, read_haze,
@@ -417,7 +417,7 @@ fn passes_and_groups() {
         steps(Program::Reflections, &targets, false)[2],
         (Step::Reflect, [161, 90, 1])
     );
-    assert_eq!((TILE_BYTES, GRID_BYTES), (1_032_224, 691_200));
+    assert_eq!((TILE_BYTES, GRID_BYTES), (1_032_224, 921_600));
 }
 
 /// A camera reads from a near plane above zero and a vertical field of
@@ -563,4 +563,21 @@ fn the_fallback_light_keeps_the_fill_light_off() {
     assert!(!under_fallback(Some(true), true));
     assert!(!under_fallback(Some(false), false));
     assert!(!under_fallback(None, false));
+}
+
+/// On the card, every pass compiles and makes its pipeline over the root
+/// signature the first declares, the reflections' and the lift's marches
+/// to the sky and the grid's share of it among them.
+#[test]
+fn the_passes_compile_on_the_card() {
+    let _turn = crate::tests::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    ravana_sys::probe::install();
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    if let Err(error) = Passes::new(host) {
+        panic!("{error}");
+    }
 }

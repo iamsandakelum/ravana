@@ -37,8 +37,9 @@ const TILE_COUNT: u64 = 64 * 36;
 /// show surfaces, and every tile's normal over how far it faces the eye.
 pub const TILE_BYTES: u64 = (2 * TILE_COUNT + 1 + 25 * TILE_COUNT + 1 + TILE_COUNT) * 16;
 
-/// The grid's bytes: three float4 a point.
-pub const GRID_BYTES: u64 = 160 * 90 * 3 * 16;
+/// The grid's bytes: four float4 a point, the light around it by colour
+/// and the share of the sky its surface sees.
+pub const GRID_BYTES: u64 = 160 * 90 * 4 * 16;
 
 /// The camera the passes read the title's depth by: the near plane its
 /// depth is reversed about, in metres, and the tangent of half its vertical
