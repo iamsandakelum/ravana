@@ -14,6 +14,7 @@ pub mod capture;
 pub mod context;
 pub mod defaults;
 pub mod device;
+mod focus;
 mod follow;
 pub mod game;
 mod gameinput;

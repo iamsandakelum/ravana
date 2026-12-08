@@ -1,5 +1,5 @@
-//! Buffers the card writes and the processor reads back, unless
-//! `RAVANA_READBACKS=0`: a buffer whose making allocates it all in the
+//! Buffers the card writes and the processor reads back, with
+//! `RAVANA_READBACKS=1`: a buffer whose making allocates it all in the
 //! write-combined heap or in one reservation the card reads coherently,
 //! bound for unordered access, marked as read back by the processor and
 //! no texture, as the members of the game's read-back rings are. The card
@@ -43,8 +43,8 @@ use super::uploaded::Creating;
 use crate::host::Host;
 use crate::list::host::HostList;
 
-/// Whether read-back objects are the card's: `RAVANA_READBACKS`, on unless
-/// 0.
+/// Whether read-back objects are the card's: `RAVANA_READBACKS`, only at
+/// 1, as each landing on the relay holds the signals behind it.
 #[cfg_attr(
     test,
     expect(
@@ -52,7 +52,7 @@ use crate::list::host::HostList;
         reason = "tests make read-back objects only as each test says"
     )
 )]
-static READBACKS: Flag = Flag::new("RAVANA_READBACKS", Rule::OnUnlessZero);
+static READBACKS: Flag = Flag::new("RAVANA_READBACKS", Rule::OnlyIfOne);
 
 /// Whether a submission's copies land side by side on the landing helpers:
 /// `RAVANA_READBACKS_WIDE`, on unless 0.
@@ -262,8 +262,8 @@ fn objects_mut() -> std::sync::RwLockWriteGuard<'static, BTreeMap<usize, Arc<Obj
     OBJECTS.write().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Whether read-back objects are the card's: `RAVANA_READBACKS` on unless
-/// 0; in tests only as the test on the thread says.
+/// Whether read-back objects are the card's: `RAVANA_READBACKS` only at
+/// 1; in tests only as the test on the thread says.
 pub fn wanted() -> bool {
     #[cfg(test)]
     {

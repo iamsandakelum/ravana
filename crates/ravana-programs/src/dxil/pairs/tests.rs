@@ -2,11 +2,15 @@
 //! at a lane, a sum over the wave and a store in a branch the odd lanes
 //! take are carried, every lane storing for itself and the ballot's high
 //! dword taken from the second lanes; a group of several console waves
-//! counts its host waves in its dword; a wave operation in the branch, a
-//! barrier, memory the group shares and a loop a lane goes round alone are
-//! refused.
+//! counts its host waves in its dword; memory the group shares is written
+//! and read once a lane and a barrier met once, and one write of it in the
+//! branch runs once a lane; a wave operation or a barrier in the branch,
+//! that memory written and read there, stack memory and a loop a lane goes
+//! round alone are refused.
 
-use super::{Counter, IN_REGION, LOOPS, MEMORY, operation_code};
+use super::{
+    BARRIER_IN_REGION, Counter, IN_REGION, LOOPS, MEMORY, SHARED_IN_REGION, operation_code,
+};
 use crate::dxil::module::Op;
 use crate::dxil::op::Operation;
 use crate::dxil::{Binary, Module, Predicate};
@@ -23,13 +27,25 @@ enum Twist {
     WaveInBranch,
     /// A barrier before the branch.
     Barrier,
+    /// A barrier inside the branch.
+    BarrierInBranch,
+    /// Each lane's flat id stored to the group's memory at its own dword,
+    /// a barrier, and the dword past it read, before the branch.
+    Shared,
+    /// A store of the flat id to the group's memory inside the branch.
+    StoreInBranch,
+    /// A store to the group's memory and a read of it inside the branch.
+    SharedInBranch,
+    /// Stack memory before the branch.
+    Stack,
 }
 
 /// A module for waves of 64 lanes: each lane's number and flat id, the
 /// ballot of the lanes below 40, the flat id at lane 33 and the sum of the
 /// flat ids over the wave; then, in the odd lanes alone, a store of the
 /// ballot's two dwords, the read and the sum at the flat id. `twist` adds
-/// a ballot in that branch or a barrier before it.
+/// a ballot or a barrier in that branch or a barrier before it, uses of
+/// the group's memory of 64 dwords before it or in it, or stack memory.
 fn body(twist: Twist) -> Module {
     let mut module = Module::new();
     let int = module.int(32);
@@ -71,16 +87,49 @@ fn body(twist: Twist) -> Module {
         Operation::WaveActiveOp,
         &[flat, sum, unsigned],
     );
-    if twist == Twist::Barrier {
-        let mode = module.i32(MODE);
-        module.call_operation(entry, barrier, Operation::Barrier, &[mode]);
+    let array = module.array(64, int);
+    let shared = module.global("lds", array, 3, None);
+    let zero = module.i32(0);
+    let mode = module.i32(MODE);
+    match twist {
+        Twist::Barrier => {
+            module.call_operation(entry, barrier, Operation::Barrier, &[mode]);
+        }
+        Twist::Shared => {
+            let own = module.element(entry, shared, &[zero, flat]);
+            module.store(entry, own, flat);
+            module.call_operation(entry, barrier, Operation::Barrier, &[mode]);
+            let one = module.i32(1);
+            let mask = module.i32(63);
+            let past = module.binary(entry, Binary::Add, flat, one);
+            let past = module.binary(entry, Binary::And, past, mask);
+            let next = module.element(entry, shared, &[zero, past]);
+            module.load(entry, next, false);
+        }
+        Twist::Stack => {
+            module.alloca(entry, int);
+        }
+        _ => {}
     }
     let one = module.i32(1);
     let parity = module.binary(entry, Binary::And, lane, one);
     let odd = module.compare(entry, Predicate::Eq, parity, one);
     module.branch(entry, odd, inside, after);
-    if twist == Twist::WaveInBranch {
-        module.call_operation(inside, ballot, Operation::WaveActiveBallot, &[below]);
+    match twist {
+        Twist::WaveInBranch => {
+            module.call_operation(inside, ballot, Operation::WaveActiveBallot, &[below]);
+        }
+        Twist::BarrierInBranch => {
+            module.call_operation(inside, barrier, Operation::Barrier, &[mode]);
+        }
+        Twist::StoreInBranch | Twist::SharedInBranch => {
+            let own = module.element(inside, shared, &[zero, flat]);
+            module.store(inside, own, flat);
+            if twist == Twist::SharedInBranch {
+                module.load(inside, own, false);
+            }
+        }
+        _ => {}
     }
     let target = module.undef(handle);
     let undef = module.undef(int);
@@ -179,17 +228,44 @@ fn groups_of_several_waves_count_their_host_waves() {
     assert_eq!(counted(&module, |op| matches!(op, Op::Store(..))), 1);
 }
 
-/// A wave operation inside the branch the odd lanes take, a barrier,
-/// memory the group shares that is not the counter, and a loop a lane
+/// The group's memory written at each lane's own dword is written once a
+/// lane, the barrier after it met once, and the dword past each lane's read
+/// once a lane; a barrier before the branch is met once.
+#[test]
+fn carries_the_groups_memory_and_barriers() {
+    let mut module = body(Twist::Shared);
+    assert_eq!(module.pair_lanes(None), Ok(()));
+    assert_eq!(counted(&module, |op| matches!(op, Op::Store(..))), 2);
+    assert_eq!(counted(&module, |op| matches!(op, Op::Load(..))), 2);
+    assert_eq!(calls(&module, Operation::Barrier), 1);
+    let mut met = body(Twist::Barrier);
+    assert_eq!(met.pair_lanes(None), Ok(()));
+    assert_eq!(calls(&met, Operation::Barrier), 1);
+}
+
+/// One store to the group's memory in the branch the odd lanes take runs
+/// once for each lane, in the branch's two runs.
+#[test]
+fn carries_one_write_of_the_groups_memory_in_a_branch() {
+    let mut module = body(Twist::StoreInBranch);
+    assert_eq!(module.pair_lanes(None), Ok(()));
+    assert_eq!(counted(&module, |op| matches!(op, Op::Store(..))), 2);
+}
+
+/// A wave operation or a barrier inside the branch the odd lanes take, the
+/// group's memory written and read there, stack memory, and a loop a lane
 /// goes round alone are refused.
 #[test]
 fn refuses_what_two_lanes_a_thread_cannot_carry() {
     assert_eq!(body(Twist::WaveInBranch).pair_lanes(None), Err(IN_REGION));
-    assert_eq!(body(Twist::Barrier).pair_lanes(None), Err(MEMORY));
-    let mut shared = body(Twist::None);
-    let int = shared.int(32);
-    let array = shared.array(4, int);
-    shared.global("lds", array, 3, None);
-    assert_eq!(shared.pair_lanes(None), Err(MEMORY));
+    assert_eq!(
+        body(Twist::BarrierInBranch).pair_lanes(None),
+        Err(BARRIER_IN_REGION)
+    );
+    assert_eq!(
+        body(Twist::SharedInBranch).pair_lanes(None),
+        Err(SHARED_IN_REGION)
+    );
+    assert_eq!(body(Twist::Stack).pair_lanes(None), Err(MEMORY));
     assert_eq!(looping().pair_lanes(None), Err(LOOPS));
 }

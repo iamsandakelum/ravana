@@ -1,9 +1,14 @@
 //! The input system's own thread: it reads the PC's controllers through
 //! XInput, and the keyboard and mouse through Raw Input on a window of its
-//! own that only takes messages, waking for every report and at least
-//! every 4 ms. Keys count only while the game's window is in front, and
-//! are never kept or logged otherwise. What the keys do follows the
-//! situation the game shows; the merged pad goes to the game.
+//! own that only takes messages, waking for every report, at every loss of
+//! the focus the game's window tells of, and at least every 4 ms, above
+//! the game's own threads so a wake never waits for them
+//! (`RAVANA_INPUT_PRIORITY`, on unless 0). Keys
+//! count only while the game's window is in front, shown and not
+//! minimised, and are never kept or logged otherwise: at a loss every key
+//! and button the game sees is let go at once, and on the way back those
+//! down then wait to go up ([`crate::focus`]). What the keys do follows
+//! the situation the game shows; the merged pad goes to the game.
 
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::{Duration, Instant};
@@ -11,6 +16,9 @@ use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::ScreenToClient;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::{
+    GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_TIME_CRITICAL,
+};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, MAPVK_VSC_TO_VK_EX, MapVirtualKeyW,
 };
@@ -24,9 +32,10 @@ use windows::Win32::UI::Input::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DispatchMessageW, GetClientRect, GetCursorPos,
-    GetForegroundWindow, GetSystemMetrics, HWND_MESSAGE, MSG, MsgWaitForMultipleObjects, PM_REMOVE,
-    PeekMessageW, QS_ALLINPUT, RI_MOUSE_HWHEEL, RI_MOUSE_WHEEL, RegisterClassW, SM_SWAPBUTTON,
-    WINDOW_EX_STYLE, WINDOW_STYLE, WM_INPUT, WNDCLASSW,
+    GetForegroundWindow, GetSystemMetrics, HWND_MESSAGE, IsIconic, IsWindowVisible, MSG,
+    MsgWaitForMultipleObjects, PM_REMOVE, PeekMessageW, QS_ALLINPUT, RI_MOUSE_HWHEEL,
+    RI_MOUSE_WHEEL, RegisterClassW, SM_SWAPBUTTON, WINDOW_EX_STYLE, WINDOW_STYLE, WM_INPUT,
+    WNDCLASSW,
 };
 use windows::core::w;
 
@@ -35,6 +44,7 @@ use crate::camera;
 use crate::capture;
 use crate::context::{self, Context, Micros};
 use crate::device::{self, Device};
+use crate::focus::{self, Gate, Switch};
 use crate::game::GameView;
 use crate::key::{self, KEYS, Key, Stroke};
 use crate::layer::{Layer, Stack};
@@ -69,6 +79,13 @@ const PROBE: Duration = Duration::from_secs(1);
 
 /// XInput's controller slots.
 const SLOTS: usize = 4;
+
+/// The virtual keys of the mouse's buttons 1 to 5 as Windows numbers them,
+/// before any swap of the first two.
+const BUTTON_KEYS: [u32; 5] = [0x01, 0x02, 0x04, 0x05, 0x06];
+
+/// How many losses and returns of the keyboard and mouse are logged.
+const SWITCHES_TOLD: u32 = 8;
 
 /// The number of Ravana's key for its menu, F4, which both sticks pressed
 /// together press too.
@@ -134,8 +151,9 @@ struct Input {
     pointer: Pointer,
     /// The trace.
     trace: Trace,
-    /// The keys held, as the keyboard and mouse say.
-    real: Vec<bool>,
+    /// The keys held as the game sees them, and those waiting to go up
+    /// after a return to the game.
+    gate: Gate,
     /// The keys held, as `RAVANA_PRESS` says.
     asked: Vec<bool>,
     /// The wheel's leftover units.
@@ -144,8 +162,6 @@ struct Input {
     buffer: Vec<u64>,
     /// The last pad the keys made.
     keys_pad: Pad,
-    /// Whether the game's window was in front last read.
-    focused: bool,
     /// The wheel overlay was up last read.
     wheel_up: bool,
     /// When the controls file was last looked at.
@@ -164,10 +180,26 @@ struct Input {
     /// How many keys were let go for Windows saying they were up, for the
     /// log.
     let_go: u32,
+    /// How many losses and returns of the keyboard and mouse were logged.
+    switches: u32,
+}
+
+/// Puts the input thread above the game's own threads, unless
+/// `RAVANA_INPUT_PRIORITY=0`: it waits for reports nearly all the time and
+/// reads each in a fraction of a millisecond, and at the game's priority a
+/// report could wait for a busy core while the game's threads ran.
+fn lift() {
+    if std::env::var_os("RAVANA_INPUT_PRIORITY").is_some_and(|value| value == "0") {
+        return;
+    }
+    let thread = unsafe { GetCurrentThread() };
+    let lifted = unsafe { SetThreadPriority(thread, THREAD_PRIORITY_TIME_CRITICAL) };
+    tracing::info!(target: "input", lifted = lifted.is_ok(), "the input thread runs above the game's threads");
 }
 
 /// Reads the devices for as long as the process runs.
 fn run(publish: &dyn Fn(Pad) -> Option<u64>) {
+    lift();
     let mut input = Input {
         window: window(),
         schedule: Schedule::asked(),
@@ -179,12 +211,11 @@ fn run(publish: &dyn Fn(Pad) -> Option<u64>) {
         speed: Speed::default(),
         pointer: Pointer::default(),
         trace: Trace::from_environment(),
-        real: vec![false; KEYS],
+        gate: Gate::new(),
         asked: vec![false; KEYS],
         wheel: Wheel::default(),
         buffer: vec![0; 2048],
         keys_pad: Pad::default(),
-        focused: false,
         wheel_up: false,
         watched: 0,
         unread: None,
@@ -192,8 +223,12 @@ fn run(publish: &dyn Fn(Pad) -> Option<u64>) {
         menu: Feed::default(),
         lost: Lost::new(),
         let_go: 0,
+        switches: 0,
         phone: context::Phone::default(),
     };
+    if let Some(window) = input.window {
+        focus::wake_through(window.0.addr());
+    }
     context::publish(START, 0);
     loop {
         let reports = if let Some(window) = input.window {
@@ -232,29 +267,31 @@ impl Input {
             self.trace.device(device.current(), device.generation());
         }
         let window = crate::game_window();
-        let focused = window.is_some_and(in_front);
-        let context = self.situation(now, open);
-        let held = self.real[Key::mouse(1).index()];
-        let menu = table.settings().menu_cursor;
-        let captured = capture::follow(window, focused, context, menu, held, now);
-        let over = captured || window.is_some_and(over_client);
+        let told = self.gate.told_away(focus::losses());
+        let front = !told && window.is_some_and(shown_in_front);
+        let swapped = unsafe { GetSystemMetrics(SM_SWAPBUTTON) } != 0;
         let mut events = Vec::with_capacity(reports.strokes.len() + 4);
-        if focused {
-            self.take_reports(reports, over, now, &mut events);
-            self.let_go_of_lost(now, &mut events);
-        } else if self.focused {
-            for (index, held) in self.real.iter_mut().enumerate() {
-                if std::mem::take(held)
-                    && !self.asked[index]
-                    && let Some(key) = Key::from_index(index)
-                {
-                    events.push(Event::Up(key));
-                }
-            }
+        let down = |key: Key| windows_down(key, swapped) == Some(true);
+        let switch = self.gate.follow(front, down, &self.asked, &mut events);
+        match switch {
+            Switch::Lost => self.lose(events.len()),
+            Switch::Back => self.come_back(),
+            Switch::Same => {}
         }
-        self.focused = focused;
-        if let Some(window) = window.filter(|_| open && focused) {
-            self.menu.keys(&reports.strokes, &self.real, window);
+        let takes = front && switch == Switch::Same;
+        let context = self.situation(now, open);
+        let held = self.gate.holds(Key::mouse(1));
+        let menu = table.settings().menu_cursor;
+        let captured = capture::follow(window, front, context, menu, held, now);
+        let over = captured || window.is_some_and(over_client);
+        if takes {
+            self.take_reports(reports, over, now, &mut events);
+            self.gate
+                .wake_up(|key| windows_down(key, swapped) == Some(false));
+            self.let_go_of_lost(now, &mut events);
+        }
+        if let Some(window) = window.filter(|_| open && takes) {
+            self.menu.keys(&reports.strokes, self.gate.held(), window);
             self.menu
                 .mouse(&reports.strokes, &reports.notches, window, over);
         }
@@ -264,7 +301,7 @@ impl Input {
         let mut keys = self
             .mapper
             .step(&events, context, table, now, crate::gameinput::delivery());
-        let felt = if focused { reports.motion } else { (0, 0) };
+        let felt = if takes { reports.motion } else { (0, 0) };
         let asked = self.schedule.motion(elapsed);
         let motion = (felt.0 + asked.0, felt.1 + asked.1);
         let aiming = motion::aims(keys.left_trigger.max(controllers.left_trigger));
@@ -312,22 +349,22 @@ impl Input {
             {
                 capture::released(number);
             }
-            match *stroke {
-                Stroke::Down(key) if key.is_mouse_button() && (!over || masked(key)) => {}
-                Stroke::Down(key) if !self.real[key.index()] => {
-                    self.real[key.index()] = true;
-                    if !self.asked[key.index()] {
-                        events.push(Event::Down(key));
-                    }
-                    self.note_key(key);
-                }
-                Stroke::Up(key) if self.real[key.index()] => {
-                    self.real[key.index()] = false;
-                    if !self.asked[key.index()] {
-                        events.push(Event::Up(key));
-                    }
-                }
-                _ => {}
+            if let Stroke::Down(key) = *stroke
+                && key.is_mouse_button()
+                && (!over || masked(key))
+            {
+                continue;
+            }
+            let Some(event) = self.gate.stroke(*stroke) else {
+                continue;
+            };
+            if let Event::Down(key) | Event::Up(key) = event
+                && !self.asked[key.index()]
+            {
+                events.push(event);
+            }
+            if let Event::Down(key) = event {
+                self.note_key(key);
             }
         }
         if over {
@@ -347,8 +384,9 @@ impl Input {
     /// as a release Raw Input lost would leave them held; the first few
     /// are logged.
     fn let_go_of_lost(&mut self, now: Micros, events: &mut Vec<Event>) {
-        for key in self.lost.released(&self.real, says_up, now) {
-            self.real[key.index()] = false;
+        let released = self.lost.released(self.gate.held(), says_up, now);
+        for key in released {
+            self.gate.let_go(key);
             if !self.asked[key.index()] {
                 events.push(Event::Up(key));
             }
@@ -363,6 +401,34 @@ impl Input {
         }
     }
 
+    /// The game's window lost the keyboard and mouse, `released` keys and
+    /// buttons it held let go: every control the keys held comes up in this
+    /// step, the mouse's motion and the wheel's leftover start again, and the
+    /// first few losses are logged.
+    fn lose(&mut self, released: usize) {
+        self.mapper.let_go();
+        self.speed.reset();
+        self.pointer.reset();
+        camera::clear();
+        self.wheel = Wheel::default();
+        self.lost = Lost::new();
+        self.switches = self.switches.saturating_add(1);
+        if self.switches <= SWITCHES_TOLD {
+            tracing::info!(target: "input", released, "the game's window lost the keyboard and mouse; every key and button it held is let go");
+        }
+    }
+
+    /// The game's window has the keyboard and mouse again: the keys and
+    /// buttons down now wait to go up, the first few returns logged with
+    /// them.
+    fn come_back(&mut self) {
+        self.switches = self.switches.saturating_add(1);
+        if self.switches <= SWITCHES_TOLD {
+            let waiting: Vec<&str> = self.gate.waiting().map(Key::name).collect();
+            tracing::info!(target: "input", waiting = ?waiting, "the game's window has the keyboard and mouse again; keys down now count once they go up");
+        }
+    }
+
     /// Feeds the keys `RAVANA_PRESS` holds at `elapsed` and the notches it
     /// turns as events; they count as the keyboard and mouse.
     fn press_asked(&mut self, elapsed: Duration, events: &mut Vec<Event>) {
@@ -374,7 +440,7 @@ impl Input {
                 continue;
             }
             self.asked[index] = held;
-            if self.real[index] {
+            if self.gate.holds(key) {
                 continue;
             }
             if held {
@@ -552,6 +618,41 @@ impl Input {
 fn in_front(window: usize) -> bool {
     let front = unsafe { GetForegroundWindow() };
     front.0.addr() == window && window != 0
+}
+
+/// Whether `window` is the window in front, shown and not minimised.
+fn shown_in_front(window: usize) -> bool {
+    let handle = HWND(std::ptr::with_exposed_provenance_mut(window));
+    in_front(window)
+        && unsafe { IsWindowVisible(handle) }.as_bool()
+        && !unsafe { IsIconic(handle) }.as_bool()
+}
+
+/// Whether Windows says `key` is down now, the mouse's first two buttons
+/// swapped when `swapped`; none for a key Windows names no virtual key
+/// for, nor for Pause or the wheel. A key of the numeric keypad is down
+/// when its number or the arrow or other key it is with Num Lock off is.
+fn windows_down(key: Key, swapped: bool) -> Option<bool> {
+    let async_down = |virtual_key: u32| {
+        let state = unsafe { GetAsyncKeyState(i32::try_from(virtual_key).unwrap_or(0)) };
+        state < 0
+    };
+    if let Some(number) = key.mouse_number() {
+        let physical = match (swapped, number) {
+            (true, 1) => 2,
+            (true, 2) => 1,
+            (_, number) => number,
+        };
+        let virtual_key = BUTTON_KEYS.get(usize::from(physical).checked_sub(1)?)?;
+        return Some(async_down(*virtual_key));
+    }
+    let (code, extended) = key.scan_code()?;
+    let scan = u32::from(code) | if extended { 0xE000 } else { 0 };
+    let virtual_key = unsafe { MapVirtualKeyW(scan, MAPVK_VSC_TO_VK_EX) };
+    if virtual_key == 0 {
+        return None;
+    }
+    Some(async_down(virtual_key) || key::keypad_number(code, extended).is_some_and(async_down))
 }
 
 /// Whether the cursor is over the client area of `window`.

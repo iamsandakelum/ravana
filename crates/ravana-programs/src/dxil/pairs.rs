@@ -15,10 +15,15 @@
 //! Every other value, and every effect, is computed once a lane. A branch
 //! on a value of the lane must open a region of one way in and one join,
 //! which runs twice in a row, under each lane's condition, the values it
-//! joins joined once a lane. A wave operation inside such a region, a lane
-//! ending there, a loop a lane goes round alone, a switch on a value of the
-//! lane, memory the group shares, stack memory and a barrier are refused,
-//! each with its reason.
+//! joins joined once a lane. Memory the group shares is read and written
+//! once a lane, the first lane's access before the second's, and a barrier
+//! is met once, as the console's wave meets it. A wave operation or a
+//! barrier inside such a region, memory the group shares read and written
+//! or written twice there, a lane ending there, a loop a lane goes round
+//! alone, a switch on a value of the lane and stack memory are refused,
+//! each with its reason: a region runs its first lane's pass before its
+//! second's, so one lane's write there would reach the other's reads, or
+//! outlast its later writes, in an order the console's wave never has.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -56,7 +61,21 @@ const SWITCHED: &str = "lane pairs: a switch on a value of the lane";
 
 /// Why a program using memory the group shares, stack memory or a barrier
 /// is refused.
-const MEMORY: &str = "lane pairs: memory the group shares, stack memory or a barrier";
+const MEMORY: &str = "lane pairs: stack memory";
+
+/// Why a program with a barrier inside a branch a lane takes alone is
+/// refused.
+const BARRIER_IN_REGION: &str = "lane pairs: a barrier inside a branch a lane takes alone";
+
+/// Why a program reading and writing memory the group shares, or writing
+/// it twice, inside a branch a lane takes alone is refused.
+const SHARED_IN_REGION: &str = "lane pairs: memory the group shares read and written, or written twice, inside a branch a lane takes alone";
+
+/// The address space of the memory a group shares.
+const GROUP_SHARED: u32 = 3;
+
+/// The code of [`Operation::Barrier`].
+const BARRIER: u32 = Operation::Barrier as u32;
 
 /// Why a program reading a ballot other than by its two low dwords is
 /// refused.
@@ -106,11 +125,10 @@ const ACTIVE_BIT: u32 = Operation::WaveActiveBit as u32;
 /// The code of [`Operation::WavePrefixOp`].
 const PREFIX: u32 = Operation::WavePrefixOp as u32;
 
-/// The codes of the operations the pairing refuses: a barrier, the thread's
-/// ids other than its flat one, the wave's lane count, quad reads and bit
-/// counts over the wave.
-const REFUSED: [u32; 8] = [
-    Operation::Barrier as u32,
+/// The codes of the operations the pairing refuses: the thread's ids other
+/// than its flat one, the wave's lane count, quad reads and bit counts over
+/// the wave.
+const REFUSED: [u32; 7] = [
     Operation::ThreadId as u32,
     Operation::ThreadIdInGroup as u32,
     Operation::WaveGetLaneCount as u32,
@@ -259,13 +277,6 @@ impl Module {
     /// Returns why the module cannot be paired, the module then left part
     /// rewritten where the pairing had begun.
     pub(crate) fn pair_lanes(&mut self, counter: Option<Counter>) -> Result<(), &'static str> {
-        let own = counter.map(|counter| counter.shared);
-        let shared = (0_u32..)
-            .zip(&self.globals)
-            .any(|(at, global)| global.initializer.is_none() && own != Some(Value::Global(at)));
-        if shared {
-            return Err(MEMORY);
-        }
         let graph = Graph::of(self);
         let Apart {
             varying,
@@ -273,6 +284,7 @@ impl Module {
             join,
         } = apart(self, &graph)?;
         checked(self, &graph, &head)?;
+        memory_checked(self, &graph, &head)?;
         let (prologue, lane, flat) = prologue(self, counter);
         let mut twins = HashMap::new();
         for &block in &graph.order {
@@ -675,6 +687,10 @@ impl Pairing<'_> {
     fn instruction(&mut self, at: u32, out: &mut Vec<u32>) -> Result<(), &'static str> {
         let code = operation_code(self.module, at);
         if matches!(code, Some(LANE_INDEX | FLAT)) {
+            return Ok(());
+        }
+        if code == Some(BARRIER) {
+            out.push(at);
             return Ok(());
         }
         let instruction = self.module.instructions[at as usize].clone();
@@ -1090,10 +1106,9 @@ fn differs(module: &Module, at: u32, varying: &[bool]) -> bool {
 }
 
 /// Checks that the pairing can carry every instruction control reaches in
-/// `module`, whose regions `head` gives: no memory a pointer reaches, stack
-/// memory or barrier; no wave or thread operation it does not know, nor a
-/// wave operation inside a region; reductions it combines; and ballots
-/// read by their two low dwords alone.
+/// `module`, whose regions `head` gives: no wave or thread operation it
+/// does not know, nor a wave operation or barrier inside a region;
+/// reductions it combines; and ballots read by their two low dwords alone.
 ///
 /// # Errors
 ///
@@ -1103,12 +1118,6 @@ fn checked(module: &Module, graph: &Graph, head: &[Option<usize>]) -> Result<(),
     for &block in &graph.order {
         for &at in &module.blocks[block].instructions {
             let instruction = &module.instructions[at as usize];
-            if matches!(
-                instruction.op,
-                Op::Store(..) | Op::Atomic(..) | Op::CompareExchange(..) | Op::Alloca(..)
-            ) {
-                return Err(MEMORY);
-            }
             let (Some(code), Op::Call(_, arguments)) =
                 (operation_code(module, at), &instruction.op)
             else {
@@ -1126,8 +1135,11 @@ fn checked(module: &Module, graph: &Graph, head: &[Option<usize>]) -> Result<(),
                     | ACTIVE_BIT
                     | PREFIX
             );
-            if code == Operation::Barrier as u32 {
-                return Err(MEMORY);
+            if code == BARRIER {
+                if head[block].is_some() {
+                    return Err(BARRIER_IN_REGION);
+                }
+                continue;
             }
             if REFUSED.contains(&code)
                 || (module.effect(&instruction.op) == Effect::Lanes && !known)
@@ -1170,6 +1182,55 @@ fn checked(module: &Module, graph: &Graph, head: &[Option<usize>]) -> Result<(),
                 return Err(BALLOT_USE);
             }
         }
+    }
+    Ok(())
+}
+
+/// Checks the memory `module` reaches through pointers, whose regions
+/// `head` gives: no stack memory, and writes to the memory the group shares
+/// alone; inside each region, reads of that memory alone or one write and
+/// nothing else, an atomic both.
+///
+/// # Errors
+///
+/// Returns why not.
+fn memory_checked(
+    module: &Module,
+    graph: &Graph,
+    head: &[Option<usize>],
+) -> Result<(), &'static str> {
+    let mut tallies: BTreeMap<usize, (usize, usize)> = BTreeMap::new();
+    for &block in &graph.order {
+        for &at in &module.blocks[block].instructions {
+            let (pointer, reads, writes) = match module.instructions[at as usize].op {
+                Op::Alloca(..) => return Err(MEMORY),
+                Op::Load(pointer, _) => (pointer, 1, 0),
+                Op::Store(pointer, _) => (pointer, 0, 1),
+                Op::Atomic(_, pointer, _) | Op::CompareExchange(pointer, ..) => (pointer, 1, 1),
+                _ => continue,
+            };
+            let shared = matches!(
+                module.definition(module.type_of(pointer)),
+                &TypeDef::Pointer(_, GROUP_SHARED)
+            );
+            if !shared {
+                if writes > 0 {
+                    return Err(MEMORY);
+                }
+                continue;
+            }
+            if let Some(opener) = head[block] {
+                let tally = tallies.entry(opener).or_default();
+                tally.0 += reads;
+                tally.1 += writes;
+            }
+        }
+    }
+    if tallies
+        .values()
+        .any(|&(reads, writes)| writes > 1 || (writes > 0 && reads > 0))
+    {
+        return Err(SHARED_IN_REGION);
     }
     Ok(())
 }
