@@ -3,8 +3,9 @@
 //! asked ahead of submissions, the pacing of ray-tracing structure work,
 //! the host's two queues, the sends ahead of a submission's lists and the
 //! passes promised to submissions, the slots kept on their old pictures,
-//! the texture views standing in for uploads to come and the held slots
-//! made again, the staged views found and made, the scratch slots refused, the
+//! the texture views standing in for uploads to come, the held slots
+//! made again and the slots blank for want of a copy that submissions
+//! met, the staged views found and made, the scratch slots refused, the
 //! clamps' buffers kept, the levels streamed textures are asked below the
 //! game's choice with what their drop earned, and the work beside the line:
 //! the write watch's kernel calls outside the submissions' queries with the
@@ -42,8 +43,10 @@ static PROMISED: Whole<1> = Whole::new();
 static HOLDS: Whole<1> = Whole::new();
 
 /// The texture views standing in for uploads to come and the held slots
-/// made again once their copies were on the card, a frame.
-static STANDING: Whole<2> = Whole::new();
+/// made again once their copies were on the card, a frame, and the slots
+/// showing nothing for want of their texture's copy a submission met on
+/// average and at most, and the tokens' among them on average.
+static STANDING: Whole<5> = Whole::new();
 
 /// The staged views made and found, a frame.
 static STAGED: Whole<2> = Whole::new();
@@ -196,11 +199,14 @@ pub fn holds_second(held: f64) {
 
 /// Takes the texture views made a frame over copies not on the card where
 /// other lists may read them, `shown`, which the slots waiting for their
-/// copies keep at none, and the held slots made again a frame once their
-/// copies were on the card, `made_again`.
-pub fn standing_second(shown: f64, made_again: f64) {
+/// copies keep at none, the held slots made again a frame once their
+/// copies were on the card, `made_again`, and the slots showing nothing
+/// for want of their texture's copy that a submission going to the card
+/// met, on average and at most, and the streamed levels' tokens among them
+/// on average, `blank`.
+pub fn standing_second(shown: f64, made_again: f64, blank: (f64, f64, f64)) {
     if super::figures_shown() {
-        STANDING.write(&[shown, made_again]);
+        STANDING.write(&[shown, made_again, blank.0, blank.1, blank.2]);
     }
 }
 
@@ -366,6 +372,13 @@ pub(super) struct Standing {
     pub shown: f64,
     /// Held slots made again once their copies were on the card.
     pub made_again: f64,
+    /// Slots showing nothing for want of their texture's copy that a
+    /// submission going to the card met, on average.
+    pub blank: f64,
+    /// The most such slots one submission met.
+    pub blank_most: f64,
+    /// Those of streamed levels' tokens among them, on average.
+    pub blank_tokens: f64,
 }
 
 /// The levels streamed textures are asked below the game's choice, while
@@ -575,7 +588,15 @@ pub(super) fn gather() -> Told {
         holds: HOLDS.read().map(|[held]| Holds { held }),
         standing: STANDING
             .read()
-            .map(|[shown, made_again]| Standing { shown, made_again }),
+            .map(
+                |[shown, made_again, blank, blank_most, blank_tokens]| Standing {
+                    shown,
+                    made_again,
+                    blank,
+                    blank_most,
+                    blank_tokens,
+                },
+            ),
         staged: STAGED.read().map(|[made, found]| Staged { made, found }),
         scratch: SCRATCH
             .read()
