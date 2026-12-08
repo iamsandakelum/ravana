@@ -524,6 +524,7 @@ pub fn fly(value: u64, written: &[(u64, u64)], lists: usize, land: Land) {
         join(&mut line.written, written);
         line.lists += lists.max(1);
         line.structure = line.structure.saturating_add(structure);
+        IN_FLIGHT.store(line.structure, Ordering::Relaxed);
         line.items.push_back(Item::Flight(Flown {
             value,
             land,
@@ -548,10 +549,15 @@ pub fn crowded() -> bool {
 }
 
 /// The card's nanoseconds of ray-tracing structure work estimated for the
-/// flights in the line and those being landed.
+/// flights in the line and those being landed, as the line last noted it:
+/// read without its lock, for a thread that asks often.
 pub fn structure() -> u64 {
-    line().structure
+    IN_FLIGHT.load(Ordering::Relaxed)
 }
+
+/// The line's structure work in the air as it last changed, at a flight's
+/// sending or a landing, for [`structure`].
+static IN_FLIGHT: AtomicU64 = AtomicU64::new(0);
 
 /// The most PC lists in the air, read once: `RAVANA_LATE_WAIT_LISTS`, 256
 /// unless set, at least 1.
@@ -1202,6 +1208,7 @@ fn land(host: &Host, mut items: Vec<Item>, taken: Instant) {
         line.written = written;
         line.lists = lists;
         line.structure = structure;
+        IN_FLIGHT.store(structure, Ordering::Relaxed);
     }
     LANDED.notify_all();
     *POKED.lock().unwrap_or_else(PoisonError::into_inner) = true;

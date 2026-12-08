@@ -1840,15 +1840,40 @@ fn reread_past(before: u64) {
     }
 }
 
-/// On the card: the re-upload of a filled copy whose memory changed, handed
-/// to the reading thread, is read ahead and taken by its submission's
-/// lead-in, the copy then holding the new rows; one whose memory changed
-/// again after the read is found changed, let go, and the lead-in reads
-/// the texture itself, the copy holding the newest rows, never the ones
-/// read ahead.
+/// Memory of this test's own, at its placement from `lowest`, that the
+/// kernel watches for writes, as the write log answers for the title's,
+/// holding `image` from its start, and the title texture of `description`
+/// there.
+fn watched_texture(
+    lowest: usize,
+    description: &ResourceDescription,
+    image: &[u8],
+) -> (usize, *mut c_void) {
+    let placement = ravana_sys::vm::Placement {
+        lowest,
+        highest: (1 << 37) - 1,
+        alignment: 64 << 10,
+        top_down: false,
+    };
+    let size = image.len().next_multiple_of(64 << 10);
+    let memory = ravana_sys::vm::allocate(None, size, 0x20_3000, 0x04, placement)
+        .expect("the tests' memory could not be had");
+    assert!(ravana_sys::safe::write(memory, image));
+    (
+        memory,
+        super::copy_slots::title_texture_at(memory, description),
+    )
+}
+
+/// On the card, in memory the kernel watches for writes: the re-upload of
+/// a filled copy whose memory changed, handed to the reading thread, is
+/// read ahead and taken by its submission's lead-in, the copy then holding
+/// the new rows; one whose memory changed again after the read is found
+/// changed, let go, and the lead-in reads the texture itself, the copy
+/// holding the newest rows, never the ones read ahead.
 #[test]
 fn rereads_are_taken_only_while_memory_holds_them() {
-    use super::copy_slots::{pattern, read_back, title_image, title_texture};
+    use super::copy_slots::{pattern, read_back, title_image};
     use crate::resource::ahead::{reread, reread_totals};
     use crate::resource::copies::{Ask, Upload};
     let _turn = super::host::CARD
@@ -1860,24 +1885,21 @@ fn rereads_are_taken_only_while_memory_holds_them() {
         return;
     };
     crate::resource::ahead::REREAD_TESTED.store(true, std::sync::atomic::Ordering::Relaxed);
-    let (mut memory, texture) = title_texture(&pattern(51));
+    let (description, image) = title_image(&pattern(51));
+    let (memory, texture) = watched_texture(0x1F_A000_0000, &description, &image);
     let resource = texture.expose_provenance();
-    let start = memory.as_ptr().expose_provenance();
-    let base = start.next_multiple_of(64 << 10);
-    let skip = base - start;
     let mut list = HostList::fresh(host).unwrap();
     assert!(unsafe { ask_upload(&mut list, resource) });
     run_alone(host, list);
     let (copy, _) = unsafe { copy_of(resource, Ask::Peek) }.unwrap();
     assert!(copy.filled());
-    let mut write = |rows: &[u8]| {
+    let write = |rows: &[u8]| {
         let (_, image) = title_image(rows);
-        memory[skip..skip + image.len()].copy_from_slice(&image);
+        assert!(ravana_sys::safe::write(memory, &image));
     };
-    let (description, _) = title_image(&pattern(52));
     let upload = Upload {
         copy: Arc::clone(&copy),
-        address: base as u64,
+        address: memory as u64,
         description,
         now: false,
         source: false,
@@ -1905,6 +1927,188 @@ fn rereads_are_taken_only_while_memory_holds_them() {
     crate::resource::ahead::REREAD_TESTED.store(false, std::sync::atomic::Ordering::Relaxed);
     drop(copy);
     assert_eq!(super::copy_slots::release(texture), 0);
+    let _ = unsafe { ravana_sys::vm::free(memory, 0, 0x8000) };
+}
+
+/// The side of the first level of [`chain_image`]'s texture.
+const CHAIN: u32 = 256;
+
+/// A title texture of three levels from [`CHAIN`] square in the console's
+/// 4 KiB standard swizzle, and its memory with each level's rows made of
+/// its seed of `seeds`, [`chain_rows`].
+fn chain_image(seeds: [u8; 3]) -> (ResourceDescription, Vec<u8>) {
+    let description = ResourceDescription {
+        dimension: 3,
+        width: u64::from(CHAIN),
+        height: CHAIN,
+        depth_or_array: 1,
+        mips: 3,
+        format: 28,
+        samples: 1,
+        layout: 0x105,
+        ..ResourceDescription::default()
+    };
+    let texture = formats::layout(&description).unwrap();
+    let layer = &texture.planes[0];
+    let start = usize::try_from(layer.offset).unwrap();
+    let mut image = vec![0_u8; usize::try_from(texture.size).unwrap()];
+    for (level, seed) in (0_u32..).zip(seeds) {
+        let rows = chain_rows(level, seed);
+        let pitch = (CHAIN >> level) as usize * 4;
+        layer
+            .layout
+            .tile(&mut image[start..], level, 0, &rows, pitch, rows.len())
+            .unwrap();
+    }
+    (description, image)
+}
+
+/// The rows of level `level` of [`chain_image`]'s texture made of `seed`.
+fn chain_rows(level: u32, seed: u8) -> Vec<u8> {
+    let side = (CHAIN >> level) as usize;
+    (0..side * side * 4)
+        .map(|at| u8::try_from(at % 251).unwrap_or(0).wrapping_add(seed))
+        .collect()
+}
+
+/// The rows of level `level` of `copy`, the copy of a [`chain_image`]
+/// texture, read back on `host` by a PC list of its own.
+fn read_level(host: &Host, copy: &Arc<PcTexture>, level: u32) -> Vec<u8> {
+    let side = CHAIN >> level;
+    let row = side as usize * 4;
+    let pitch = row.next_multiple_of(256);
+    let bytes = pitch * side as usize;
+    let back = make(host, Kind::ReadBack, bytes as u64).unwrap();
+    let mut list = HostList::fresh(host).unwrap();
+    list.want(copy, 0x800);
+    let target = D3D12_TEXTURE_COPY_LOCATION {
+        pResource: ManuallyDrop::new(Some(back.resource.clone())),
+        Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+            PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                Offset: 0,
+                Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                    Format: DXGI_FORMAT(28),
+                    Width: side,
+                    Height: side,
+                    Depth: 1,
+                    RowPitch: u32::try_from(pitch).unwrap(),
+                },
+            },
+        },
+    };
+    let source = D3D12_TEXTURE_COPY_LOCATION {
+        pResource: ManuallyDrop::new(Some(copy.texture().clone())),
+        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+            SubresourceIndex: level,
+        },
+    };
+    unsafe {
+        list.list()
+            .CopyTextureRegion(&raw const target, 0, 0, 0, &raw const source, None);
+    }
+    drop(ManuallyDrop::into_inner(target.pResource));
+    drop(ManuallyDrop::into_inner(source.pResource));
+    run_alone(host, list);
+    let read = std::ptr::with_exposed_provenance::<u8>(back.cpu);
+    let all = unsafe { std::slice::from_raw_parts(read, bytes) };
+    all.chunks(pitch)
+        .flat_map(|line| &line[..row])
+        .copied()
+        .collect()
+}
+
+/// On the card, in memory the kernel watches for writes: the upload of a
+/// filled copy of a texture of three levels, asked by a list after its
+/// memory was written, is read ahead and taken
+/// by the submission's lead-in, its middle level as written; read ahead
+/// again after another write, and its middle level alone written once
+/// more after that read, it is refused at its take, as the write log noted
+/// a write there since the read's stamp, and the lead-in reads the texture
+/// itself: the copy's middle level holds the bytes written after the read
+/// ahead, the levels around it those written before.
+#[test]
+fn reads_ahead_are_refused_once_written_after() {
+    use crate::resource::ahead::{read_asked, reread_totals};
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    ravana_sys::probe::install();
+    ravana_sys::safe::install();
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    crate::resource::ahead::REREAD_TESTED.store(true, std::sync::atomic::Ordering::Relaxed);
+    let (description, image) = chain_image([11, 12, 13]);
+    let (memory, texture) = watched_texture(0x1F_A800_0000, &description, &image);
+    let resource = texture.expose_provenance();
+    let mut list = HostList::fresh(host).unwrap();
+    assert!(unsafe { ask_upload(&mut list, resource) });
+    run_alone(host, list);
+    let (copy, _) = unsafe { copy_of(resource, Ask::Peek) }.unwrap();
+    assert!(copy.filled() && copy.base() == 0);
+    let upload = Upload {
+        copy: Arc::clone(&copy),
+        address: memory as u64,
+        description,
+        now: false,
+        source: false,
+        kept: false,
+        changed: false,
+    };
+    let mut held = image;
+    let mut write = |seeds: [u8; 3]| {
+        let (_, image) = chain_image(seeds);
+        let mut at = 0;
+        while at < image.len() {
+            if held[at] == image[at] {
+                at += 1;
+                continue;
+            }
+            let end = (at..image.len())
+                .find(|&place| held[place] == image[place])
+                .unwrap_or(image.len());
+            assert!(ravana_sys::safe::write(memory + at, &image[at..end]));
+            at = end;
+        }
+        held = image;
+    };
+    write([21, 22, 23]);
+    let before = reread_totals();
+    read_asked(&upload);
+    reread_past(before[0]);
+    let mut list = HostList::fresh(host).unwrap();
+    list.ask_upload(upload.clone());
+    run_alone(host, list);
+    let taken = reread_totals();
+    let first = read_level(host, &copy, 1);
+    write([31, 32, 33]);
+    read_asked(&upload);
+    reread_past(taken[0]);
+    write([31, 42, 33]);
+    let mut list = HostList::fresh(host).unwrap();
+    list.ask_upload(upload);
+    run_alone(host, list);
+    let refused = reread_totals();
+    let levels = [0, 1, 2].map(|level| read_level(host, &copy, level));
+    crate::resource::ahead::REREAD_TESTED.store(false, std::sync::atomic::Ordering::Relaxed);
+    drop(copy);
+    assert_eq!(super::copy_slots::release(texture), 0);
+    let _ = unsafe { ravana_sys::vm::free(memory, 0, 0x8000) };
+    assert!(
+        taken[0] > before[0] && taken[1] > before[1],
+        "the read ahead was not taken"
+    );
+    assert_eq!(first, chain_rows(1, 22));
+    assert!(
+        refused[2] > taken[2],
+        "a read ahead was taken after a write since it"
+    );
+    assert_eq!(
+        levels,
+        [chain_rows(0, 31), chain_rows(1, 42), chain_rows(2, 33)]
+    );
 }
 
 /// On the card: a copy of 16 KiB cut from a block is placed on 4 KiB where

@@ -25,17 +25,21 @@
 //! records zeros into its copy, and once 120 frames have passed since it
 //! first landed so its stand-ins show its copy whatever it holds.
 //!
-//! With `RAVANA_REUPLOAD_AHEAD=1`, off otherwise, a re-upload the pass
-//! finds, the memory of a filled copy changed, is read ahead too: a thread
-//! of its own reads and detiles it as a lead-in would while the lists are
-//! recorded, up to 64 MiB, and the lead-in of the submission that asked it
-//! takes that staging rather than read the texture itself, but only while
-//! the write log tells no write to its memory since the read and the
-//! memory's fingerprint is still that of the bytes read; else it reads the
-//! texture as before. The copy is still made in the lead-in, on the
-//! lists' own queue, so no list ever reads the copy while it is written or
-//! shows what memory held before. A staging no lead-in took within 8
-//! frames is let go.
+//! With `RAVANA_REUPLOAD_AHEAD`, on unless 0, a re-upload the pass finds,
+//! the memory of a filled copy changed, is read ahead too, and so is the
+//! upload of a filled copy a submission's lists must have in it, handed as
+//! the submission goes into the line, where the write log saw its memory
+//! written since the copy's last upload: a thread of its own stamps each
+//! with the write log's answer for the texture's memory, then reads and
+//! detiles it as a lead-in would while the lists are recorded and the
+//! line works, up to 64 MiB, and the lead-in of the submission that asked
+//! it takes that staging rather than read the texture itself, but only
+//! where the write log answers for that memory and noted no write there
+//! since the read's stamp; else it reads the texture as before, the
+//! refusal counted. The copy is still made in the lead-in, on the lists'
+//! own queue, so no list ever reads the copy while it is written or shows
+//! what memory held before. A staging no lead-in took within 8 frames is
+//! let go.
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -132,48 +136,64 @@ struct Parked {
 /// The uploads ahead that landed with their copies unfilled.
 static PARKED: Mutex<Vec<Parked>> = Mutex::new(Vec::new());
 
-/// Whether re-uploads the pass finds are read ahead of the lists:
-/// `RAVANA_REUPLOAD_AHEAD`, only when set to 1.
-static REUPLOAD_AHEAD: Flag = Flag::new("RAVANA_REUPLOAD_AHEAD", Rule::OnlyIfOne);
+/// Whether re-uploads are read ahead of the lists: `RAVANA_REUPLOAD_AHEAD`,
+/// on unless 0.
+#[cfg_attr(
+    test,
+    expect(dead_code, reason = "tests read ahead only where they say so")
+)]
+static REUPLOAD_AHEAD: Flag = Flag::new("RAVANA_REUPLOAD_AHEAD", Rule::OnUnlessZero);
 
 /// Whether a test has re-uploads read ahead whatever the switch says.
 #[cfg(test)]
 pub(crate) static REREAD_TESTED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
-/// Whether re-uploads are read ahead, as `RAVANA_REUPLOAD_AHEAD` says or a
-/// test has them.
+/// Whether re-uploads are read ahead, as `RAVANA_REUPLOAD_AHEAD` says; in
+/// tests only where a test has them, so no other test's uploads race a
+/// read ahead.
 fn rereads_on() -> bool {
     #[cfg(test)]
-    if REREAD_TESTED.load(Ordering::Relaxed) {
-        return true;
+    {
+        REREAD_TESTED.load(Ordering::Relaxed)
     }
-    REUPLOAD_AHEAD.on()
+    #[cfg(not(test))]
+    {
+        REUPLOAD_AHEAD.on()
+    }
 }
 
-/// The most bytes of re-uploads waiting to be read, being read, or read
-/// and not taken.
+/// The most bytes of re-uploads being read, or read and not taken.
 const MOST_REREAD: u64 = 64 << 20;
 
 /// The frames a re-upload read ahead waits for a lead-in to take it.
 const REREAD_FRAMES: u64 = 8;
 
-/// A re-upload read ahead: its copy, what was staged, its bytes and the
-/// frame it was read in.
+/// A re-upload read ahead: its copy, what was staged, the write log's
+/// stamp taken before the read, its bytes and the frame it was read in.
 #[derive(Debug)]
 struct Reread {
     /// The copy, let go of when nothing else holds it.
     copy: Weak<PcTexture>,
     /// The staging read and detiled.
     staged: Staged,
+    /// The write log's stamp of its memory taken before the read: a write
+    /// noted there after it is one the bytes read may lack.
+    stamp: u64,
     /// The bytes of title memory read.
     bytes: u64,
     /// The frame it was read in.
     frame: u64,
 }
 
-/// Re-uploads waiting for the reading thread, with their bytes.
-static REREAD_QUEUE: Mutex<VecDeque<(Upload, u64)>> = Mutex::new(VecDeque::new());
+/// Re-uploads waiting for the reading thread, with whether the write log
+/// is to be asked first whether their memory was written since their
+/// copy's last upload.
+static REREAD_QUEUE: Mutex<VecDeque<(Upload, bool)>> = Mutex::new(VecDeque::new());
+
+/// The most copies whose re-upload waits for the reading thread or is
+/// read at once.
+const MOST_WAITING: usize = 256;
 
 /// Told when a re-upload waits for the reading thread.
 static REREAD_QUEUED: Condvar = Condvar::new();
@@ -184,13 +204,31 @@ static REREADING: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 /// The re-uploads read ahead and not taken, by copy.
 static REREAD: Mutex<Vec<(usize, Reread)>> = Mutex::new(Vec::new());
 
-/// The bytes of re-uploads waiting, being read, or read and not taken.
+/// The bytes of re-uploads being read, or read and not taken.
 static REREAD_BYTES: AtomicU64 = AtomicU64::new(0);
 
 /// Since the meter last spoke: re-uploads handed to the reading thread,
 /// read, taken by lead-ins, found changed since their read, let go
-/// untaken, and turned down for want of room.
-static REREADS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+/// untaken, turned down for want of room, refused at their take as the
+/// write log could not answer for their memory, not read as it could not
+/// stamp it, and asked by a lead-in while still being read.
+static REREADS: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
+
+/// Where [`REREADS`] counts a refusal at the take for want of the write
+/// log's answer.
+const UNTOLD: usize = 6;
+
+/// Where [`REREADS`] counts a re-upload not read for want of a stamp.
+const UNSTAMPED: usize = 7;
+
+/// Where [`REREADS`] counts a lead-in that asked while the read went on.
+const LATE: usize = 8;
+
+thread_local! {
+    /// Whether this thread is the one reading ahead, whose own staging
+    /// never takes what it read.
+    static READER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
 
 /// Re-uploads read, taken by lead-ins and found changed since their read,
 /// since the start.
@@ -207,18 +245,38 @@ pub fn reread_totals() -> [u64; 3] {
 /// Hands `upload`, the re-upload of a filled copy whose memory the pass
 /// found changed, to the thread that reads and detiles it ahead of the
 /// lists, so the lead-in of its submission takes the staging rather than
-/// read the texture: not when re-uploads are not read ahead, it is asked
-/// to go now, its copy is unfilled or written by the card, its re-upload
-/// waits or was read already, or 64 MiB are.
+/// read the texture: not when it is asked to go now, nor as `hand`
+/// says.
 pub fn reread(upload: &Upload) {
-    let copy = &upload.copy;
-    if !rereads_on() || upload.now || !copy.filled() || copy.is_written() {
+    if upload.now {
         return;
     }
-    let Some((from, to)) = copies::upload_span(upload) else {
+    hand(upload, false);
+}
+
+/// Hands `upload`, one a submission's lists ask of a filled copy, to the
+/// thread that reads ahead, which asks the write log whether its memory
+/// was written since the copy's last upload and reads it only then: not
+/// for a video plane or an upload treated as a bake's source, nor as
+/// `hand` says.
+pub fn read_asked(upload: &Upload) {
+    if upload.description.is_plane() || upload.for_bake() {
         return;
-    };
-    let bytes = to - from;
+    }
+    hand(upload, true);
+}
+
+/// Hands `upload` to the thread that reads ahead, the write log asked
+/// there first when `asked`: not when re-uploads are not read ahead, its
+/// copy is unfilled or written by the card, or its re-upload waits or was
+/// read already; turned down, counted, while 256 copies' wait or are read.
+/// Its bytes are reckoned by the thread, so a submission handing its
+/// uploads works out no layout.
+fn hand(upload: &Upload, asked: bool) {
+    let copy = &upload.copy;
+    if !rereads_on() || !copy.filled() || copy.is_written() {
+        return;
+    }
     let at = key(copy);
     {
         let mut reading = REREADING.lock().unwrap_or_else(PoisonError::into_inner);
@@ -230,7 +288,7 @@ pub fn reread(upload: &Upload) {
         if read || reading.contains(&at) {
             return;
         }
-        if REREAD_BYTES.load(Ordering::Relaxed) + bytes > MOST_REREAD {
+        if reading.len() >= MOST_WAITING {
             REREADS[5].fetch_add(1, Ordering::Relaxed);
             return;
         }
@@ -242,13 +300,28 @@ pub fn reread(upload: &Upload) {
     if !SPEAKING.swap(true, Ordering::Relaxed) {
         crate::output::meter::add_speaker(speak);
     }
-    REREAD_BYTES.fetch_add(bytes, Ordering::Relaxed);
     REREADS[0].fetch_add(1, Ordering::Relaxed);
     REREAD_QUEUE
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
-        .push_back((upload.clone(), bytes));
+        .push_back((upload.clone(), asked));
     REREAD_QUEUED.notify_one();
+}
+
+/// The bytes of title memory `upload` reads, taken from what may be read
+/// ahead at once; none, turned down and counted, when 64 MiB would be
+/// passed, or when its texture has no layout.
+fn reserve(upload: &Upload) -> Option<u64> {
+    let (from, to) = copies::upload_span(upload)?;
+    let bytes = to - from;
+    let reserved = REREAD_BYTES.try_update(Ordering::AcqRel, Ordering::Acquire, |held| {
+        (held + bytes <= MOST_REREAD).then_some(held + bytes)
+    });
+    if reserved.is_err() {
+        REREADS[5].fetch_add(1, Ordering::Relaxed);
+        return None;
+    }
+    Some(bytes)
 }
 
 /// Whether the thread that reads re-uploads ahead runs, started the first
@@ -263,12 +336,15 @@ fn reader() -> bool {
     })
 }
 
-/// Reads the re-uploads handed to it, for ever, each staged as a lead-in
-/// stages it and kept for the lead-in that takes it when it staged bytes
-/// with their fingerprint, else let go.
+/// Reads the re-uploads handed to it, for ever, each within the bytes
+/// that may be read ahead at once, [`reserve`], staged as a lead-in
+/// stages it under the write log's stamp taken before, [`read_ahead`],
+/// and kept for the lead-in that takes it when it staged bytes with their
+/// fingerprint, else let go.
 fn read_rereads() {
+    READER.with(|reader| reader.set(true));
     loop {
-        let (upload, bytes) = {
+        let (upload, asked) = {
             let mut queue = REREAD_QUEUE.lock().unwrap_or_else(PoisonError::into_inner);
             loop {
                 if let Some(job) = queue.pop_front() {
@@ -280,14 +356,22 @@ fn read_rereads() {
             }
         };
         let at = key(&upload.copy);
-        let staged = crate::host::made().and_then(|host| copies::staged(host, &upload));
+        let Some(bytes) = reserve(&upload) else {
+            REREADING
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .retain(|&known| known != at);
+            continue;
+        };
+        let staged = crate::host::made().and_then(|host| read_ahead(host, &upload, asked));
         match staged {
-            Some(staged) if staged.digest() != 0 => {
+            Some((staged, stamp)) if staged.digest() != 0 => {
                 REREADS[1].fetch_add(1, Ordering::Relaxed);
                 REREAD_TOTALS[0].fetch_add(1, Ordering::Relaxed);
                 let reread = Reread {
                     copy: Arc::downgrade(&upload.copy),
                     staged,
+                    stamp,
                     bytes,
                     frame: crate::queue::presents(),
                 };
@@ -297,7 +381,7 @@ fn read_rereads() {
                     .push((at, reread));
             }
             other => {
-                if let Some(staged) = other {
+                if let Some((staged, _)) = other {
                     factory::give_back(staged.buffer);
                 }
                 REREAD_BYTES.fetch_sub(bytes, Ordering::Relaxed);
@@ -310,46 +394,90 @@ fn read_rereads() {
     }
 }
 
+/// The staging of `upload`, read on `host` as a lead-in stages it, with
+/// the write log's stamp of the texture's memory taken before the read,
+/// the kernel asked where it watches that memory and the log otherwise,
+/// the stamp the staging notes lifted to it: none where the log answers
+/// nothing for that memory, counted; where `asked` and the log noted no
+/// write there since the copy's last upload, which its lead-in then
+/// decides as before; or where the staging stages nothing.
+fn read_ahead(host: &crate::host::Host, upload: &Upload, asked: bool) -> Option<(Staged, u64)> {
+    let (from, to) = copies::upload_span(upload)?;
+    let (from, to) = (usize::try_from(from).ok()?, usize::try_from(to).ok()?);
+    let mut written = Vec::new();
+    let Some(stamp) = ravana_watch::ask::query_now(from, to, &mut written)
+        .or_else(|| ravana_watch::ask::query(from, to, true, &mut written))
+    else {
+        REREADS[UNSTAMPED].fetch_add(1, Ordering::Relaxed);
+        return None;
+    };
+    let taken = upload.copy.taken_stamp();
+    if asked && taken != 0 && !written.iter().any(|&(_, at)| at > taken) {
+        return None;
+    }
+    let mut staged = copies::staged(host, upload)?;
+    staged.lift_stamp(stamp);
+    Some((staged, stamp))
+}
+
 /// The staging of `upload`'s re-upload read ahead, for the lead-in about
 /// to stage it: taken when the reading thread read it for the same copy
-/// and the title memory `(from, size)` holds what was read, as
-/// `unchanged` says; let go when it changed since; none when there is
-/// none.
+/// and the write log, asked about title memory `(from, size)`, noted no
+/// write there since the read's stamp, as `untouched` says; let go and
+/// counted when it noted one, or when it answers nothing for that memory;
+/// none when there is none, counted when the thread still reads it, and
+/// never on the reading thread itself.
 pub fn take_reread(upload: &Upload, (from, size): (usize, usize)) -> Option<Staged> {
+    if READER.with(std::cell::Cell::get) {
+        return None;
+    }
     let at = key(&upload.copy);
-    let reread = {
+    let found = {
         let mut read = REREAD.lock().unwrap_or_else(PoisonError::into_inner);
-        let place = read.iter().position(|(known, _)| *known == at)?;
-        read.swap_remove(place).1
+        read.iter()
+            .position(|(known, _)| *known == at)
+            .map(|place| read.swap_remove(place).1)
+    };
+    let Some(reread) = found else {
+        if REREADING
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains(&at)
+        {
+            REREADS[LATE].fetch_add(1, Ordering::Relaxed);
+        }
+        return None;
     };
     REREAD_BYTES.fetch_sub(reread.bytes, Ordering::Relaxed);
     let same = reread
         .copy
         .upgrade()
         .is_some_and(|copy| Arc::ptr_eq(&copy, &upload.copy));
-    if same && unchanged(&reread.staged, (from, size)) {
-        REREADS[2].fetch_add(1, Ordering::Relaxed);
-        REREAD_TOTALS[1].fetch_add(1, Ordering::Relaxed);
-        return Some(reread.staged);
+    match same.then(|| untouched(reread.stamp, (from, size))) {
+        Some(Some(true)) => {
+            REREADS[2].fetch_add(1, Ordering::Relaxed);
+            REREAD_TOTALS[1].fetch_add(1, Ordering::Relaxed);
+            return Some(reread.staged);
+        }
+        Some(None) => {
+            REREADS[UNTOLD].fetch_add(1, Ordering::Relaxed);
+        }
+        _ => {
+            REREADS[3].fetch_add(1, Ordering::Relaxed);
+            REREAD_TOTALS[2].fetch_add(1, Ordering::Relaxed);
+        }
     }
-    REREADS[3].fetch_add(1, Ordering::Relaxed);
-    REREAD_TOTALS[2].fetch_add(1, Ordering::Relaxed);
     factory::give_back(reread.staged.buffer);
     None
 }
 
-/// Whether title memory `(from, size)` holds what `staged` was read from:
-/// no page of it written since the read as the write log tells, where it
-/// can tell, and its fingerprint where it lies that of the bytes staged.
-fn unchanged(staged: &Staged, (from, size): (usize, usize)) -> bool {
+/// Whether the write log, asked about title memory `(from, size)`, noted
+/// no write there since `stamp`; none where it answers nothing for that
+/// memory.
+fn untouched(stamp: u64, (from, size): (usize, usize)) -> Option<bool> {
     let mut written = Vec::new();
-    let to = from.saturating_add(size);
-    if ravana_watch::ask::query(from, to, true, &mut written).is_some()
-        && written.iter().any(|&(_, at)| at > staged.stamp())
-    {
-        return false;
-    }
-    crate::resource::prints::in_place(from, size) == Some(staged.digest())
+    ravana_watch::ask::query(from, from.saturating_add(size), true, &mut written)?;
+    Some(!written.iter().any(|&(_, at)| at > stamp))
 }
 
 /// Lets go of the re-uploads read ahead that no lead-in took within 8
@@ -724,7 +852,10 @@ pub fn retry() {
 /// room, and of those landed unfilled, how many, how many went again and
 /// how many had their stand-ins show their copies, with those parked; and
 /// of the re-uploads read ahead, those handed, read, taken, found changed,
-/// let go untaken and turned down for room.
+/// let go untaken, turned down for room, refused for want of the write
+/// log's answer, not read for want of a stamp, and asked while still read,
+/// with the refusals at the take, the changed and the unanswered,
+/// together.
 fn speak(_frames: u64, _long: bool) {
     let [uploads, bytes, micros, longest, turned] = COUNTS
         .each_ref()
@@ -732,12 +863,22 @@ fn speak(_frames: u64, _long: bool) {
     let [unfilled, again, released] = PARKING
         .each_ref()
         .map(|count| count.swap(0, Ordering::Relaxed));
-    let [handed, read, taken, changed, dropped, refused] = REREADS
+    let [
+        handed,
+        read,
+        taken,
+        changed,
+        dropped,
+        refused,
+        untold,
+        unstamped,
+        late,
+    ] = REREADS
         .each_ref()
         .map(|count| count.swap(0, Ordering::Relaxed));
     if uploads + turned + unfilled + again + released + handed + refused == 0 {
         return;
     }
     let parked = PARKED.lock().unwrap_or_else(PoisonError::into_inner).len();
-    tracing::info!(target: "d3d12", uploads, mb = bytes >> 20, mean_ms = micros / uploads.max(1) / 1000, longest_ms = longest / 1000, turned_down = turned, unfilled, again, released, parked, rereads = handed, reread = read, reread_taken = taken, reread_changed = changed, reread_dropped = dropped, reread_turned_down = refused, "textures uploaded ahead of the lists in the last second");
+    tracing::info!(target: "d3d12", uploads, mb = bytes >> 20, mean_ms = micros / uploads.max(1) / 1000, longest_ms = longest / 1000, turned_down = turned, unfilled, again, released, parked, rereads = handed, reread = read, reread_taken = taken, reread_changed = changed, reread_dropped = dropped, reread_turned_down = refused, reread_untold = untold, reread_unstamped = unstamped, reread_late = late, guard_refused = changed + untold, "textures uploaded ahead of the lists in the last second, and the re-uploads read ahead (RAVANA_REUPLOAD_AHEAD)");
 }

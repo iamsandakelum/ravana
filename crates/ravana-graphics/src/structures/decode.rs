@@ -2,7 +2,8 @@
 //! `decode.hlsl`: the console's geometry formats the host builds from none
 //! of, packed indices as 16-bit indices, three a triangle, and quantised
 //! positions as three 32-bit floats a vertex, and the title's own 16 and
-//! 32-bit indices and 32 and 16-bit float positions, copied. A triangle
+//! 32-bit indices and 32 and 16-bit float positions, copied, and a held
+//! build's inputs copied as their bytes lie (`frozen`). A triangle
 //! naming a vertex at or past the geometry's count is written 0 0 0. A
 //! vertex with a component not finite or past 1e6 is written as three
 //! NaNs, an inactive triangle, for a structure that takes no updates, and
@@ -58,17 +59,18 @@ struct Passes {
     /// The root signature they all declare.
     root: ID3D12RootSignature,
     /// The passes, as [`Pass`] orders them.
-    pipelines: [ID3D12PipelineState; 6],
+    pipelines: [ID3D12PipelineState; 7],
 }
 
 /// The passes' entry points, as [`Pass`] orders them.
-const ENTRIES: [&str; 6] = [
+const ENTRIES: [&str; 7] = [
     "unpack_indices",
     "unpack_positions",
     "copy_indices16",
     "copy_indices32",
     "copy_positions",
     "copy_halves",
+    "copy_bytes",
 ];
 
 /// What a pass reads and writes.
@@ -86,6 +88,8 @@ pub(super) enum Pass {
     Floats,
     /// Two or three 16-bit floats a vertex, written as three 32-bit floats.
     Halves,
+    /// Bytes as they lie, copied a dword a thread.
+    Bytes,
 }
 
 /// The bit of a pass's mode asking a vertex out of bounds be kept, as the
@@ -168,6 +172,13 @@ impl Unpack {
         Self::of(Pass::Floats, read, (vertices, stride, 0), kept(keep))
     }
 
+    /// The bytes of `read` as they lie, copied a dword a thread from the
+    /// start of where they are written; none of more than 4 GiB.
+    pub(super) fn copied_bytes(read: Read) -> Option<Self> {
+        let dwords = u32::try_from(read.len.div_ceil(4)).ok()?;
+        Some(Self::of(Pass::Bytes, read, (dwords, 0, 0), 0))
+    }
+
     /// `vertices` positions of 16-bit floats `stride` bytes apart in `read`,
     /// two a vertex when `two`, else three, written as three 32-bit floats,
     /// kept when `keep`.
@@ -198,6 +209,29 @@ impl Unpack {
         }
     }
 
+    /// The bytes it may read: from the first it reads to the end of what
+    /// it may.
+    pub(super) fn read(&self) -> Read {
+        Read {
+            at: self.source + u64::from(self.bias),
+            len: u64::from(self.length.saturating_sub(self.bias)),
+        }
+    }
+
+    /// It reading the same bytes where they lie from card address `at`.
+    pub(super) fn read_at(&self, at: u64) -> Self {
+        let read = Read {
+            at,
+            len: self.read().len,
+        };
+        Self::of(
+            self.pass,
+            read,
+            (self.count, self.step, self.limit),
+            self.mode,
+        )
+    }
+
     /// Whether it writes positions; else indices.
     pub(super) const fn writes_positions(&self) -> bool {
         matches!(self.pass, Pass::Quantised | Pass::Floats | Pass::Halves)
@@ -208,13 +242,16 @@ impl Unpack {
     const fn threads(&self) -> u32 {
         match self.pass {
             Pass::Packed | Pass::Indices16 => self.count.div_ceil(2),
-            Pass::Quantised | Pass::Indices32 | Pass::Floats | Pass::Halves => self.count,
+            Pass::Quantised | Pass::Indices32 | Pass::Floats | Pass::Halves | Pass::Bytes => {
+                self.count
+            }
         }
     }
 
-    /// The bytes it writes, on 256: twelve a thread.
+    /// The bytes it writes, on 256: twelve a thread, four for bytes copied.
     pub(super) fn bytes(&self) -> u64 {
-        (u64::from(self.threads()) * 12)
+        let each = if self.pass == Pass::Bytes { 4 } else { 12 };
+        (u64::from(self.threads()) * each)
             .max(1)
             .next_multiple_of(256)
     }
@@ -322,6 +359,7 @@ impl Pass {
             Self::Indices32 => 3,
             Self::Floats => 4,
             Self::Halves => 5,
+            Self::Bytes => 6,
         }
     }
 }
