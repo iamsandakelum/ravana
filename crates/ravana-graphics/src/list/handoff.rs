@@ -1451,17 +1451,22 @@ fn send_on_main(
 /// chose for its game queue, the main one where the main queue refuses the
 /// signal a second-queue run goes behind, so it comes after everything the
 /// main queue was given; behind what [`super::beside::behind`] says,
-/// counted. Its drain went on the main queue already where `drained`.
+/// counted, what it reaches looked at only where the host has a second
+/// queue. Its drain went on the main queue already where `drained`.
 fn place_run(host: &Host, drained: bool, landing: &Landing) -> Place {
     let (title, routed) = super::beside::routing();
     let mut queue = routed;
     if queue == HostQueue::Second && host.signal_next_on(HostQueue::Main).is_err() {
         queue = HostQueue::Main;
     }
-    let reach = Reach::of(
-        landing.sides.iter().map(|side| &side.host),
-        &landing.written(),
-    );
+    let reach = if host.has_second() {
+        Reach::of(
+            landing.sides.iter().map(|side| &side.host),
+            &landing.written(),
+        )
+    } else {
+        Reach::default()
+    };
     let (after, why) = super::beside::behind(host, queue, title, &reach);
     if let Some(why) = why {
         super::beside::waited(why);
