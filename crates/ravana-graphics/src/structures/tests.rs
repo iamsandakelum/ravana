@@ -1120,3 +1120,32 @@ fn work_in_place_is_cut_apart() {
     assert_eq!(runs, [vec![x], vec![y, z], vec![x, z]]);
     assert_eq!(super::apart(&[]).len(), 0);
 }
+
+/// A level's builds are cut into chunks of at most 64; with the cost
+/// budget also of at most 32 MiB of scratch and 8 ms of estimate, a build
+/// past either alone, the level then taking its largest chunk's scratch,
+/// as each chunk starts at the buffer's start once the one before ended;
+/// without it every build's, in chunks of 64 alone.
+#[test]
+fn chunks_hold_their_count_scratch_and_estimate() {
+    let mib = 1_u64 << 20;
+    let sizes = [
+        (10 * mib, 1_000_000),
+        (10 * mib, 1_000_000),
+        (20 * mib, 1_000_000),
+        (40 * mib, 100),
+        (mib, 7_000_000),
+        (mib, 2_000_000),
+    ];
+    let cuts = super::chunked(&sizes, true);
+    assert_eq!(cuts, [0..2, 2..3, 3..4, 4..5, 5..6]);
+    assert_eq!(super::scratch_of(&sizes, &cuts, true), 40 * mib);
+    let plain = super::chunked(&sizes, false);
+    assert_eq!((plain.len(), plain.first()), (1, Some(&(0..6))));
+    assert_eq!(super::scratch_of(&sizes, &plain, false), 82 * mib);
+    let many = [(0, 0); 130];
+    for costed in [true, false] {
+        assert_eq!(super::chunked(&many, costed), [0..64, 64..128, 128..130]);
+    }
+    assert_eq!(super::chunked(&[], true).len(), 0);
+}
