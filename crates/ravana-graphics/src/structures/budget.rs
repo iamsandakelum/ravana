@@ -14,9 +14,15 @@
 //! 256 unless set, with at most 64 MiB of the indices and positions they
 //! read, and at most 2,048 updates, at least one build always given;
 //! `RAVANA_RT_BUILDS_PER_FRAME=0` gives every one at once either way. What
-//! waits goes, oldest first, at the next calls of a later frame, and the
-//! instances naming a bottom level that waits name none meanwhile, as for
-//! any not built. A bottom level held keeps the bytes it reads as they were
+//! waits goes at the next calls of a later frame, in order of need unless
+//! `RAVANA_RT_WANTED_FIRST=0`: first, oldest first, the bottom levels top
+//! levels' instances named and found unbuilt since the last frame began
+//! (`instances`) and those waiting 30 frames or more, so none waits for
+//! ever, then the rest oldest first; the instances naming a bottom level
+//! that waits name none meanwhile, as for any not built. Those wanted are
+//! read from the card's sample of what instances named and found none at,
+//! each such instance's address written in turn over its 4,096 places. A
+//! bottom level held keeps the bytes it reads as they were
 //! at its call (`frozen`): one the ring has no room for goes at its call
 //! past the share, counted; one whose call's list is not sent yet is passed
 //! over, and one whose list was let go unsent is dropped, counted. A build
@@ -41,6 +47,13 @@ static BUILDS: Number = Number::new("RAVANA_RT_BUILDS_PER_FRAME");
 /// Whether a frame's share is counted in the card's time its work is
 /// estimated to take: `RAVANA_RT_COST_BUDGET`, on unless 0.
 static COSTED: Flag = Flag::new("RAVANA_RT_COST_BUDGET", Rule::OnUnlessZero);
+
+/// Whether the builds top levels named unbuilt, and those waiting long, go
+/// before the rest: `RAVANA_RT_WANTED_FIRST`, on unless 0.
+static WANTED_FIRST: Flag = Flag::new("RAVANA_RT_WANTED_FIRST", Rule::OnUnlessZero);
+
+/// The frames a build waits before it goes with those wanted.
+const AGED: u64 = 30;
 
 /// The builds a frame gives unless set.
 const BUILDS_UNSET: u32 = 256;
@@ -74,6 +87,9 @@ pub(super) struct Caps {
     /// The nanoseconds of estimate, which stand for the three counts above
     /// where they are given.
     pub(super) nanos: Option<u64>,
+    /// Whether the builds top levels named unbuilt, and those waiting long,
+    /// go before the rest.
+    pub(super) wanted: bool,
 }
 
 /// What a frame gives as the switches say: none where they ask for all.
@@ -93,6 +109,7 @@ pub(super) fn caps() -> Option<Caps> {
                 FRAME_NANOS
             }
         }),
+        wanted: WANTED_FIRST.on(),
     })
 }
 
@@ -214,6 +231,11 @@ pub(super) trait Ways {
 
     /// The number of the list the call records on.
     fn list(&self) -> u64;
+
+    /// The addresses top levels' instances named and found no structure at
+    /// since the sample's places written stood at `seen`, with `seen` moved
+    /// on (`instances`).
+    fn named_since(&self, seen: &mut u32) -> Vec<u64>;
 }
 
 /// The builds waiting and what the frame gave.
@@ -221,10 +243,19 @@ pub(super) trait Ways {
 pub(super) struct Queue {
     /// What the current frame gave.
     given: Given,
-    /// The bottom levels waiting, oldest first.
-    waiting: VecDeque<Held>,
+    /// The bottom levels waiting, oldest first, each with the frame it was
+    /// held at.
+    waiting: VecDeque<(Held, u64)>,
     /// Builds and updates held for a later frame since the start.
     held: u64,
+    /// The addresses top levels named and found no structure at, read as
+    /// the frame began, sorted.
+    wanted: Vec<u64>,
+    /// The sample's places written as they were last read.
+    seen: u32,
+    /// Waiting builds given first since the start: as top levels wanted
+    /// them, and as they had waited [`AGED`] frames.
+    first: [u64; 2],
 }
 
 impl Queue {
@@ -240,6 +271,9 @@ impl Queue {
             },
             waiting: VecDeque::new(),
             held: 0,
+            wanted: Vec::new(),
+            seen: 0,
+            first: [0; 2],
         }
     }
 
@@ -251,10 +285,10 @@ impl Queue {
     /// among them; with an estimate, the bottom levels past [`MOST_NANOS`]
     /// apart, refused; the rest wait, each kept as it is about to be held,
     /// or going now, past the share and counted, where there is no room to
-    /// keep it. A waiting build whose inputs' list is not sent yet is passed
-    /// over, unless the call records on that very list, and one whose list
-    /// was let go unsent is dropped, counted. A job asked for an address
-    /// replaces one waiting there.
+    /// keep it. The builds waiting are given as [`Queue::release`] tells,
+    /// the addresses top levels named unbuilt read as a frame begins where
+    /// `caps` asks it. A job asked for an address replaces one waiting
+    /// there.
     pub(super) fn split(
         &mut self,
         frame: u64,
@@ -262,37 +296,22 @@ impl Queue {
         caps: Caps,
         ways: &mut dyn Ways,
     ) -> Split {
+        if frame != self.given.frame {
+            self.wanted.clear();
+            if caps.wanted {
+                self.wanted = ways.named_since(&mut self.seen);
+                self.wanted.sort_unstable();
+                self.wanted.dedup();
+            }
+        }
         self.given.roll(frame);
-        self.waiting.retain(|(waiting, _, _)| {
+        self.waiting.retain(|((waiting, _, _), _)| {
             !jobs
                 .iter()
                 .any(|job| job.destination == waiting.destination)
         });
         let costed = caps.nanos.is_some();
-        let list = ways.list();
-        let mut earlier = Vec::new();
-        let mut place = 0;
-        while let Some((job, _, kept)) = self.waiting.get(place) {
-            match kept
-                .as_ref()
-                .map_or(Usable::Yes, |kept| kept.usable_on(list))
-            {
-                Usable::NotYet => {
-                    place += 1;
-                    continue;
-                }
-                Usable::Never => {
-                    frozen::dropped();
-                    self.waiting.remove(place);
-                    continue;
-                }
-                Usable::Yes => {}
-            }
-            if !self.given.admit(job, caps, ways.weigh(job)) {
-                break;
-            }
-            earlier.extend(self.waiting.remove(place));
-        }
+        let earlier = self.release(frame, caps, ways);
         let mut now = Vec::with_capacity(jobs.len());
         let mut refused = Vec::new();
         for job in jobs {
@@ -318,10 +337,69 @@ impl Queue {
                     Keeping::Plain => None,
                 };
                 self.held += 1;
-                self.waiting.push_back((job, rehydrate, kept));
+                self.waiting.push_back(((job, rehydrate, kept), frame));
             }
         }
         (earlier, now, refused)
+    }
+
+    /// The builds waiting that fit what `caps` leaves of the frame `frame`,
+    /// weighed in the `ways` given: first, oldest first, those that go
+    /// first ([`Queue::first_for`]), then the rest, oldest first; none past
+    /// the first that does not fit. A waiting build whose inputs' list is
+    /// not sent yet is passed over, unless the call records on that very
+    /// list, and one whose list was let go unsent is dropped, counted.
+    fn release(&mut self, frame: u64, caps: Caps, ways: &dyn Ways) -> Vec<Held> {
+        let list = ways.list();
+        let mut earlier = Vec::new();
+        for first in [true, false] {
+            let mut place = 0;
+            while let Some(((job, _, kept), since)) = self.waiting.get(place) {
+                let why = self.first_for(job.destination, frame.saturating_sub(*since), caps);
+                if why.is_some() != first {
+                    place += 1;
+                    continue;
+                }
+                match kept
+                    .as_ref()
+                    .map_or(Usable::Yes, |kept| kept.usable_on(list))
+                {
+                    Usable::NotYet => {
+                        place += 1;
+                        continue;
+                    }
+                    Usable::Never => {
+                        frozen::dropped();
+                        self.waiting.remove(place);
+                        continue;
+                    }
+                    Usable::Yes => {}
+                }
+                if !self.given.admit(job, caps, ways.weigh(job)) {
+                    return earlier;
+                }
+                if let Some(why) = why {
+                    self.first[why] += 1;
+                }
+                earlier.extend(self.waiting.remove(place).map(|(held, _)| held));
+            }
+        }
+        earlier
+    }
+
+    /// Whether the build waiting at `destination` for `waited` frames goes
+    /// before the others, as `caps` asks: as top levels named it and found
+    /// none there since the last frame, 0, or as it waited [`AGED`] frames
+    /// or more, 1, so none waits for ever behind those wanted; none for
+    /// neither.
+    fn first_for(&self, destination: u64, waited: u64, caps: Caps) -> Option<usize> {
+        if !caps.wanted {
+            None
+        } else if self.wanted.binary_search(&destination).is_ok() {
+            Some(0)
+        } else {
+            (waited >= AGED).then_some(1)
+        }
     }
 
     /// Takes out the build waiting at `destination`, to be given at once on
@@ -333,8 +411,8 @@ impl Queue {
         let place = self
             .waiting
             .iter()
-            .position(|(job, _, _)| job.destination == destination)?;
-        let (job, rehydrate, kept) = self.waiting.remove(place)?;
+            .position(|((job, _, _), _)| job.destination == destination)?;
+        let ((job, rehydrate, kept), _) = self.waiting.remove(place)?;
         match kept
             .as_ref()
             .map_or(Usable::Yes, |kept| kept.usable_on(list))
@@ -353,13 +431,15 @@ impl Queue {
     pub(super) fn forget(&mut self, start: u64, end: u64) -> usize {
         let before = self.waiting.len();
         self.waiting
-            .retain(|(job, _, _)| job.destination < start || job.destination >= end);
+            .retain(|((job, _, _), _)| job.destination < start || job.destination >= end);
         before - self.waiting.len()
     }
 
-    /// The builds waiting now and those held since the start.
-    pub(super) fn figures(&self) -> (usize, u64) {
-        (self.waiting.len(), self.held)
+    /// The builds waiting now, those held since the start, and those given
+    /// first since the start as top levels wanted them and as they waited
+    /// long.
+    pub(super) fn figures(&self) -> (usize, u64, [u64; 2]) {
+        (self.waiting.len(), self.held, self.first)
     }
 }
 
@@ -416,8 +496,10 @@ pub(super) fn forget(start: u64, end: u64) {
         .forget(start, end);
 }
 
-/// The builds waiting now and those held since the start.
-pub(super) fn figures() -> (usize, u64) {
+/// The builds waiting now, those held since the start, and those given
+/// first since the start as top levels wanted them and as they waited
+/// long.
+pub(super) fn figures() -> (usize, u64, [u64; 2]) {
     QUEUE
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
@@ -433,7 +515,8 @@ mod tests {
     use crate::structures::{Inputs, Instances, Job, Ready, Refusal, Triangles, UPDATE};
 
     /// A call's ways for the tests: each job weighed by `weigh`, kept by
-    /// `keep`, on the list numbered `list`.
+    /// `keep`, on the list numbered `list`, top levels having named
+    /// `named` unbuilt.
     struct Calls<'a> {
         /// Each job's estimate and whether it runs as an update.
         weigh: fn(&Job) -> (u64, bool),
@@ -441,6 +524,8 @@ mod tests {
         keep: Box<dyn FnMut(&Job) -> Keeping + 'a>,
         /// The list.
         list: u64,
+        /// The addresses top levels named and found no structure at.
+        named: Vec<u64>,
     }
 
     impl super::Ways for Calls<'_> {
@@ -455,14 +540,21 @@ mod tests {
         fn list(&self) -> u64 {
             self.list
         }
+
+        fn named_since(&self, seen: &mut u32) -> Vec<u64> {
+            *seen = seen.wrapping_add(1);
+            self.named.clone()
+        }
     }
 
-    /// Ways weighing each job by `weigh` and keeping nothing, on list 1.
+    /// Ways weighing each job by `weigh` and keeping nothing, on list 1,
+    /// top levels having named nothing unbuilt.
     fn plainly(weigh: fn(&Job) -> (u64, bool)) -> Calls<'static> {
         Calls {
             weigh,
             keep: Box::new(|_| Keeping::Plain),
             list: 1,
+            named: Vec::new(),
         }
     }
 
@@ -481,6 +573,7 @@ mod tests {
                 })
             }),
             list,
+            named: Vec::new(),
         }
     }
 
@@ -532,6 +625,7 @@ mod tests {
         bytes: 1 << 20,
         refits: 1,
         nanos: None,
+        wanted: true,
     };
 
     /// The frame's estimate given in place of the counts.
@@ -576,7 +670,7 @@ mod tests {
         let (earlier, now, _) = queue.split(1, (jobs, true), CAPS, ways);
         assert_eq!(earlier.len(), 0);
         assert_eq!(at(&now), [0x10, 0x20, 0x40, 0x60]);
-        assert_eq!(queue.figures(), (2, 2));
+        assert_eq!(queue.figures(), (2, 2, [0, 0]));
         let (earlier, now, _) = queue.split(1, (vec![bottom(0x70, 3, false)], false), CAPS, ways);
         assert!(earlier.is_empty() && now.is_empty());
         let (earlier, now, _) = queue.split(2, (vec![bottom(0x80, 3, false)], false), CAPS, ways);
@@ -586,7 +680,7 @@ mod tests {
             .collect();
         assert_eq!(earlier, [(0x30, true), (0x50, true), (0x70, false)]);
         assert_eq!(now.len(), 0);
-        assert_eq!(queue.figures(), (1, 4));
+        assert_eq!(queue.figures(), (1, 4, [0, 0]));
     }
 
     /// By the counts, a frame's first build is given whatever its bytes,
@@ -619,7 +713,7 @@ mod tests {
         let (earlier, now, refused) = queue.split(1, (jobs, false), COSTED, &mut plainly(flagged));
         assert!(earlier.is_empty() && refused.is_empty());
         assert_eq!(at(&now), [0x10, 0x20, 0x30, 0x40]);
-        assert_eq!(queue.figures(), (2, 2));
+        assert_eq!(queue.figures(), (2, 2, [0, 0]));
         let updates = || (1..=4).map(|at| bottom(at * 0x100, big, true)).collect();
         let (_, now, _) = Queue::new().split(1, (updates(), false), COSTED, &mut plainly(flagged));
         assert_eq!(now.len(), 4);
@@ -753,5 +847,50 @@ mod tests {
         witnesses.clear();
         assert_eq!(taken(queue.take(0x50, 8)), None);
         assert_eq!(queue.figures().0, 0);
+    }
+
+    /// Builds at addresses top levels named and found unbuilt go first,
+    /// oldest first among them, and so do those waiting 30 frames or more,
+    /// so none waits for ever behind them; the rest go oldest first. With
+    /// the switch off all go oldest first.
+    #[test]
+    fn builds_top_levels_want_go_first() {
+        let waiting = || {
+            let mut queue = Queue::new();
+            let jobs = (1..=5).map(|at| bottom(at * 0x10, 3, false)).collect();
+            queue.split(1, (jobs, false), CAPS, &mut plainly(flagged));
+            let jobs = vec![bottom(0x60, 3, false), bottom(0x70, 3, false)];
+            let (earlier, now, _) = queue.split(2, (jobs, false), CAPS, &mut plainly(flagged));
+            assert_eq!(
+                (kept(&earlier), now.len()),
+                (vec![(0x30, false), (0x40, false)], 0)
+            );
+            queue
+        };
+        let unbuilt = |named: Vec<u64>| Calls {
+            named,
+            ..plainly(flagged)
+        };
+        let mut queue = waiting();
+        let (earlier, _, _) = queue.split(
+            30,
+            (Vec::new(), false),
+            CAPS,
+            &mut unbuilt(vec![0x70, 0x9999]),
+        );
+        assert_eq!(kept(&earlier), [(0x70, false), (0x50, false)]);
+        assert_eq!(queue.figures().2, [1, 0]);
+        let mut queue = waiting();
+        let (earlier, _, _) = queue.split(31, (Vec::new(), false), CAPS, &mut unbuilt(vec![0x70]));
+        assert_eq!(kept(&earlier), [(0x50, false), (0x70, false)]);
+        assert_eq!(queue.figures().2, [1, 1]);
+        let mut queue = waiting();
+        let plain = Caps {
+            wanted: false,
+            ..CAPS
+        };
+        let (earlier, _, _) = queue.split(30, (Vec::new(), false), plain, &mut unbuilt(vec![0x70]));
+        assert_eq!(kept(&earlier), [(0x50, false), (0x60, false)]);
+        assert_eq!(queue.figures().2, [0, 0]);
     }
 }
