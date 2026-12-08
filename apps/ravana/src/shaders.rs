@@ -1098,7 +1098,7 @@ pub(crate) mod tests {
     /// in the square set.
     const HEAD: &str = "\
 ┌──────────────────────────────────────────────────────────────────────────────┐
-│ RAVANA 0.2.0-beta1 · shader census                   shaders.rpf · 392.6 MiB │
+│ RAVANA 0.3.0-beta1 · shader census                   shaders.rpf · 392.6 MiB │
 ├──────────────────────────────────────────────────────────────────────────────┤
 │ archive   shaders.rpf · 392.6 MiB · 26,503 records                           │
 │ time      2:13 on 32 threads                                                 │
@@ -1273,7 +1273,7 @@ pub(crate) mod tests {
         let lines = sheet.lines();
         assert_eq!(
             lines[0],
-            "RAVANA 0.2.0-beta1 · shader census · shaders.rpf · 392.6 MiB"
+            "RAVANA 0.3.0-beta1 · shader census · shaders.rpf · 392.6 MiB"
         );
         let counted = lines
             .iter()

@@ -348,7 +348,7 @@ pub(crate) mod tests {
     /// square set.
     const HEAD: &str = "\
 ┌──────────────────────────────────────────────────────────────────────────────┐
-│ RAVANA 0.2.0-beta1 · controls                                       defaults │
+│ RAVANA 0.3.0-beta1 · controls                                       defaults │
 ├──────────────────────────────────────────────────────────────────────────────┤
 │ prompts   the device used last                                               │
 │ pointer   hidden in menus and kept in the window · F9 lets it go             │
@@ -475,7 +475,7 @@ pub(crate) mod tests {
         let lines = drawn.lines();
         assert_eq!(
             lines[0],
-            "RAVANA 0.2.0-beta1 · controls · defaults + 1 change"
+            "RAVANA 0.3.0-beta1 · controls · defaults + 1 change"
         );
         assert!(lines.contains(&String::from(
             r"settings  D:\Games\MyDump\ravana.toml · 1 change"

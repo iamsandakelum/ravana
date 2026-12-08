@@ -210,7 +210,7 @@ the PC above:
 
 ```text
 ╭──────────────────────────────────────────────────────────────────────────────╮
-│ RAVANA 0.2.0-beta1 · doctor                          1.0.2.1 · Xbox Series X │
+│ RAVANA 0.3.0-beta1 · doctor                          1.0.2.1 · Xbox Series X │
 ├──────────────────────────────────────────────────────────────────────────────┤
 │ √ windows     Windows 11 Pro 26H2 · build 26300.10075                        │
 │ » processor   Intel(R) Core(TM) i9-14900HX · 16 performance and 16           │
@@ -376,7 +376,7 @@ saying what was kept, or why nothing was:
 
 ```text
 ╭─────────────────────────────────────────────────────────────────────────────────────────────╮
-│ RAVANA 0.2.0-beta1 · ready to play                                  1.0.2.1 · Xbox Series X │
+│ RAVANA 0.3.0-beta1 · ready to play                                  1.0.2.1 · Xbox Series X │
 │ graphics  NVIDIA GeForce RTX 5070 Laptop GPU         display   2560x1600 · 240 Hz           │
 ├────────────────────────────────────────────────────┬────────────────────────────────────────┤
 │   preset              performance                  │ upscaling              auto by default │
@@ -435,7 +435,7 @@ shows how far it is:
 
 ```text
 ╭──────────────────────────────────────────────────────────────────────────────╮
-│ RAVANA 0.2.0-beta1 · warming pipelines               1.0.2.1 · Xbox Series X │
+│ RAVANA 0.3.0-beta1 · warming pipelines               1.0.2.1 · Xbox Series X │
 ├──────────────────────────────────────────────────────────────────────────────┤
 │ graphics  NVIDIA GeForce RTX 5070 Laptop GPU · driver 621.47                 │
 ├──────────────────────────────────────────────────────────────────────────────┤
@@ -468,7 +468,7 @@ stopped. Then the game starts, and the window becomes its panel:
 
 ```text
 ╭──────────────────────────────────────────────────────────────────────────────╮
-│ RAVANA 0.2.0-beta1 · start screen                    1.0.2.1 · Xbox Series X │
+│ RAVANA 0.3.0-beta1 · start screen                    1.0.2.1 · Xbox Series X │
 ├──────────────────────────────────────────────────────────────────────────────┤
 │ graphics  NVIDIA GeForce RTX 5070 Laptop GPU · driver 621.47                 │
 │ display   2560x1600 @ 240 Hz · ASUS ROG Strix G16 display · 1440p output     │
@@ -1060,7 +1060,7 @@ its size and SHA-256 hash match the ones it knows. The launch screen's row and
 ```text
 > ravana get bcpack D:\Files\bcpack-tables.bin
 ╭──────────────────────────────────────────────────────────────────────────────╮
-│ RAVANA 0.2.0-beta1 · get bcpack                        BCPack decoder tables │
+│ RAVANA 0.3.0-beta1 · get bcpack                        BCPack decoder tables │
 ├──────────────────────────────────────────────────────────────────────────────┤
 │ from      D:\Files\bcpack-tables.bin                                         │
 │ into      %LOCALAPPDATA%\Ravana\data                                         │
