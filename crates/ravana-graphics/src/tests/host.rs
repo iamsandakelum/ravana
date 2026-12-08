@@ -33,6 +33,17 @@ use crate::{residency, video};
 /// on a queue of its own, now and then never finishes.
 pub(crate) static CARD: Mutex<()> = Mutex::new(());
 
+/// The bytes Ravana's own allocations in the PC's memory hold that the
+/// sites of `maker` made, as the ledger counts them: an allocation leaves
+/// the count once its last reference goes.
+pub(crate) fn pc_held_by(maker: &str) -> u64 {
+    let sites = crate::memory::ledger::held();
+    crate::memory::ledger::by_maker(&sites, false)
+        .iter()
+        .find(|&&(name, _)| name == maker)
+        .map_or(0, |&(_, bytes)| bytes)
+}
+
 /// The card is chosen by a name it holds, in any case, else by the most
 /// memory of its own, the first of equals; a name nothing holds falls
 /// back to memory, and no cards choose nothing.
