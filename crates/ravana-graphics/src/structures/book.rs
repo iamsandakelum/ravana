@@ -1,0 +1,263 @@
+//! The book of host structures, by the title address each was built at,
+//! as the card finds them in the order it runs lists. The card runs the
+//! lists Ravana sends to its queue in the order they are sent, so what a
+//! list does to the book, a structure built, copied or compacted at an
+//! address or taken out there, is kept with the list (`Pending`) and seen
+//! by that list alone, in the order it recorded its work, until the list
+//! is sent; then it becomes the book's, seen by every list recorded after,
+//! which the card runs after it. A list reset without being sent drops
+//! what it did. The tables of the bottom levels standing that a list's top
+//! levels read are filled as it is sent (`instances`), each from the book
+//! with the list's own changes made before that top level, so a top level
+//! names no bottom level the card has not built yet in its order. Lists
+//! Ravana records and runs at once are sent so by [`submitted`] before
+//! they run. Where the title gives its memory back the book changes at
+//! once, as the title does so only once the card has run every list that
+//! used it. With `RAVANA_ORDERED_NAMES=0` the book changes as the work is
+//! recorded and a table is filled as its top level is, as before.
+
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex, PoisonError};
+
+use ravana_core::switches::{Flag, Rule};
+
+use super::slabs::Range;
+use super::{Structure, instances, overlapping};
+use crate::list::host::HostList;
+
+/// The book as the card will find it once it has run the lists sent so far.
+pub(super) static BOOK: Mutex<BTreeMap<u64, Structure>> = Mutex::new(BTreeMap::new());
+
+/// Whether what a list does to the book is seen by other lists only once
+/// the list is sent: `RAVANA_ORDERED_NAMES`, on unless 0.
+static ORDERED: Flag = Flag::new("RAVANA_ORDERED_NAMES", Rule::OnUnlessZero);
+
+#[cfg(test)]
+thread_local! {
+    /// Whether a test on this thread has the book change as the work is
+    /// recorded, as the switch at 0 has it; off for every other test.
+    pub(super) static UNORDERED_TESTED: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
+/// Whether what a list does to the book waits for the list to be sent:
+/// the switch, and in a test unless its thread turned it off.
+fn ordered() -> bool {
+    #[cfg(test)]
+    if UNORDERED_TESTED.get() {
+        return false;
+    }
+    ORDERED.on()
+}
+
+/// The book, locked.
+fn locked() -> std::sync::MutexGuard<'static, BTreeMap<u64, Structure>> {
+    BOOK.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// A change a list made to the book.
+#[derive(Debug)]
+enum Change {
+    /// A structure put at a title address.
+    Put(u64, Structure),
+    /// What stood at a title address taken out.
+    Remove(u64),
+    /// The bottom level at a title address, while it still lies in the
+    /// first range, given the second with the stamp its slot takes.
+    Swap(u64, Arc<Range>, Arc<Range>, u32),
+}
+
+/// What a list did to the book and has not sent yet.
+#[derive(Debug, Default)]
+pub(crate) struct Pending {
+    /// The changes, in the order recorded.
+    changes: Vec<Change>,
+    /// What they leave at each title address they reached: a structure, or
+    /// none where one was taken out.
+    view: BTreeMap<u64, Option<Structure>>,
+    /// The bytes from the title of each structure its view holds, by title
+    /// address.
+    spans: BTreeMap<u64, u64>,
+    /// The tables its top levels read, each with the count of changes
+    /// recorded before it, filled as the list is sent.
+    tables: Vec<(usize, Arc<instances::Fill>)>,
+}
+
+impl Pending {
+    /// Whether it holds nothing to send.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.changes.is_empty() && self.tables.is_empty()
+    }
+}
+
+/// The structure the work recorded next on `list` finds at title address
+/// `at`: the list's own last change there, else the book's.
+pub(super) fn get(list: &HostList, at: u64) -> Option<Structure> {
+    match list.structures().view.get(&at) {
+        Some(own) => own.clone(),
+        None => locked().get(&at).cloned(),
+    }
+}
+
+/// Puts `structure` at title address `at` for the work recorded next on
+/// `list`, the structures whose bytes meet its own taken out there too,
+/// those at addresses the list's own work reached judged as that work
+/// left them; the book's once the list is sent, or at once with the
+/// switch at 0.
+pub(super) fn put(list: &mut HostList, at: u64, structure: Structure) {
+    if !ordered() {
+        put_in(&mut locked(), at, structure);
+        return;
+    }
+    let span = (at, structure.span);
+    let pending = list.structures_mut();
+    let mut gone = overlapping(&*locked(), |other| other.span, span);
+    gone.retain(|other| !pending.view.contains_key(other));
+    gone.extend(overlapping(&pending.spans, |&span| span, span));
+    for other in gone {
+        pending.view.insert(other, None);
+        pending.spans.remove(&other);
+    }
+    pending.spans.insert(at, structure.span);
+    pending.view.insert(at, Some(structure.clone()));
+    pending.changes.push(Change::Put(at, structure));
+}
+
+/// Takes out what stands at title address `at` for the work recorded next
+/// on `list`; out of the book once the list is sent, or at once with the
+/// switch at 0.
+pub(super) fn remove(list: &mut HostList, at: u64) {
+    if !ordered() {
+        apply(&mut locked(), Change::Remove(at));
+        return;
+    }
+    let pending = list.structures_mut();
+    pending.view.insert(at, None);
+    pending.spans.remove(&at);
+    pending.changes.push(Change::Remove(at));
+}
+
+/// Gives the bottom level the work recorded next on `list` finds at title
+/// address `at`, while it lies in `built`, the range `compacted` with
+/// `stamp`, in the book once the list is sent, or at once with the switch
+/// at 0; whether it lay there.
+pub(super) fn swap(
+    list: &mut HostList,
+    at: u64,
+    built: &Arc<Range>,
+    (compacted, stamp): (Arc<Range>, u32),
+) -> bool {
+    if !ordered() {
+        return swap_in(&mut locked(), at, built, (compacted, stamp));
+    }
+    let Some(mut structure) =
+        get(list, at).filter(|structure| Arc::ptr_eq(&structure.range, built))
+    else {
+        return false;
+    };
+    structure.range = Arc::clone(&compacted);
+    structure.compacted = None;
+    structure.stamp = stamp;
+    let pending = list.structures_mut();
+    pending.spans.insert(at, structure.span);
+    pending.view.insert(at, Some(structure));
+    pending
+        .changes
+        .push(Change::Swap(at, Arc::clone(built), compacted, stamp));
+    true
+}
+
+/// Notes `fill`, a table a top level recorded next on `list` reads, to be
+/// filled as the list is sent from the book with the list's changes so
+/// far; filled from the book now with the switch at 0.
+pub(super) fn table(list: &mut HostList, fill: Arc<instances::Fill>) {
+    if !ordered() {
+        fill.fill(&locked());
+        return;
+    }
+    let pending = list.structures_mut();
+    let before = pending.changes.len();
+    pending.tables.push((before, fill));
+}
+
+/// The entries a table filled now may need at most: the book's bottom
+/// levels and the list's own changes.
+pub(super) fn reach(list: &HostList) -> usize {
+    locked().len() + list.structures().view.len()
+}
+
+/// Sends what `list` did to the book: each table it noted filled from the
+/// book with the list's changes made before it, then each change made the
+/// book's, in the order recorded; nothing after. The card runs the list
+/// after every list sent before it and before every list sent after.
+pub(crate) fn submitted(list: &mut HostList) {
+    let pending = std::mem::take(list.structures_mut());
+    if pending.is_empty() {
+        return;
+    }
+    let mut book = locked();
+    let mut tables = pending.tables.into_iter().peekable();
+    for (place, change) in pending.changes.into_iter().enumerate() {
+        while let Some((_, fill)) = tables.next_if(|(before, _)| *before <= place) {
+            fill.fill(&book);
+        }
+        apply(&mut book, change);
+    }
+    for (_, fill) in tables {
+        fill.fill(&book);
+    }
+}
+
+/// Makes `change` the book's.
+fn apply(book: &mut BTreeMap<u64, Structure>, change: Change) {
+    match change {
+        Change::Put(at, structure) => put_in(book, at, structure),
+        Change::Remove(at) => {
+            if book.remove(&at).is_some_and(|structure| !structure.top) {
+                instances::changed();
+            }
+        }
+        Change::Swap(at, built, compacted, stamp) => {
+            swap_in(book, at, &built, (compacted, stamp));
+        }
+    }
+}
+
+/// Gives the bottom level in `book` at title address `at`, while it lies
+/// in `built`, the range `compacted` with `stamp`, compacted for good, and
+/// notes the change for the instances' tables; whether it lay there.
+fn swap_in(
+    book: &mut BTreeMap<u64, Structure>,
+    at: u64,
+    built: &Arc<Range>,
+    (compacted, stamp): (Arc<Range>, u32),
+) -> bool {
+    let Some(structure) = book
+        .get_mut(&at)
+        .filter(|structure| Arc::ptr_eq(&structure.range, built))
+    else {
+        return false;
+    };
+    structure.range = compacted;
+    structure.compacted = None;
+    structure.stamp = stamp;
+    instances::changed();
+    true
+}
+
+/// Puts `structure` in `book` under title address `at`, the structures
+/// whose bytes from the title meet its own taken out, so those in the book
+/// lie apart; a bottom level made, ended or changed so noted for the
+/// instances' tables.
+fn put_in(book: &mut BTreeMap<u64, Structure>, at: u64, structure: Structure) {
+    let shown = instances::shown(&structure);
+    for gone in overlapping(book, |other| other.span, (at, structure.span)) {
+        if book.remove(&gone).is_some_and(|other| !other.top) {
+            instances::changed();
+        }
+    }
+    let replaced = book.insert(at, structure);
+    if replaced.as_ref().and_then(instances::shown) != shown {
+        instances::changed();
+    }
+}

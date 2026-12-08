@@ -2165,9 +2165,9 @@ fn found(
 
 /// The `translator`'s fingerprint as a warm's marks take it with names on:
 /// with the runtime beside `game`'s image, which makes the root signatures
-/// and states its pipelines' names are made of, so a new runtime names each
-/// record again, with nothing compiled, and builds only the pipelines whose
-/// names it changed; with names off, as it is.
+/// and states its pipelines' names are made of, so another build of the
+/// runtime names each record again, with nothing compiled, and builds only
+/// the pipelines whose names it changed; with names off, as it is.
 fn with_runtime(translator: String, game: &Prepared) -> String {
     if names::wanted() {
         format!("{translator}\nruntime {}", names::runtime_of(game))
@@ -3256,7 +3256,7 @@ pub(crate) mod tests {
     fn nothing() -> Sheet {
         let face = Face {
             context: String::from("1.0.2.1 · Xbox Series X"),
-            card: String::from("NVIDIA GeForce RTX 5070 Laptop GPU · driver 591.44"),
+            card: String::from("NVIDIA GeForce RTX 5070 Laptop GPU · driver 621.47"),
         };
         let outcome = Outcome {
             total: 2_526,
@@ -3291,7 +3291,7 @@ pub(crate) mod tests {
 ╭──────────────────────────────────────────────────────────────────────────────╮
 │ RAVANA 0.2.0-beta1 · warming pipelines               1.0.2.1 · Xbox Series X │
 ├──────────────────────────────────────────────────────────────────────────────┤
-│ graphics  NVIDIA GeForce RTX 5070 Laptop GPU · driver 591.44                 │
+│ graphics  NVIDIA GeForce RTX 5070 Laptop GPU · driver 621.47                 │
 ├──────────────────────────────────────────────────────────────────────────────┤
 │ √ pipelines   ━━━━━━━━━━━━━━━━━━━━━━ 2,526 of 2,526 ready · none to build    │
 ├──────────────────────────────────────────────────────────────────────────────┤

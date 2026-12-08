@@ -28,8 +28,8 @@ use super::{heap, increment};
 static SAME_RECORDS: Flag = Flag::new("RAVANA_SAME_RECORDS", Rule::OnUnlessZero);
 
 /// Whether copies leave the card side to the rounds and the draws:
-/// `RAVANA_COPIES_TO_ROUNDS`, only with 1.
-static TO_ROUNDS: Flag = Flag::new("RAVANA_COPIES_TO_ROUNDS", Rule::OnlyIfOne);
+/// `RAVANA_COPIES_TO_ROUNDS`, on unless 0.
+static TO_ROUNDS: Flag = Flag::new("RAVANA_COPIES_TO_ROUNDS", Rule::OnUnlessZero);
 
 #[cfg(test)]
 thread_local! {

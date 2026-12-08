@@ -40,7 +40,7 @@ use super::VIEWS;
 use super::heap::DescriptorHeap;
 use super::record::{self, VIEW_TAG};
 use super::sampler::pc_sampler;
-use super::scratch::Scratch;
+use super::scratch::{Patience, Scratch};
 use super::standin;
 use super::table;
 use super::view::TitleView;
@@ -98,6 +98,21 @@ thread_local! {
     /// This thread's staging slots: a processor-only heap of one view
     /// slot, and one of one sampler slot, made at first use.
     static STAGING: RefCell<Option<[ID3D12DescriptorHeap; 2]>> = const { RefCell::new(None) };
+
+    /// Whether the slots this thread makes now are readied by the list it
+    /// records, which asks their copies' uploads in its own submission.
+    static READIED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `work` with the slots it makes readied by the list this thread
+/// records, which asks their copies' uploads in its own submission, a
+/// draw's or a bake's: a slot of a view the texture events serve shows its
+/// copy at once, as every list from that submission on reads it filled.
+pub fn readied_by_list<T>(work: impl FnOnce() -> T) -> T {
+    let before = READIED.replace(true);
+    let done = work();
+    READIED.set(before);
+    done
 }
 
 /// How a PC view heap is laid out.
@@ -195,6 +210,9 @@ pub struct PcHeap {
     built: Box<[AtomicU64]>,
     /// Its scratch slots.
     scratch: Scratch,
+    /// The scratch slots work recorded ahead of the title's submission
+    /// leaves free for the work the submission line waits for.
+    reserve: u32,
     /// A view heap's stride table, spec 05 3.14.7 and 3.27: a dword per
     /// slot in upload memory shaders read, as many as [`stride_bytes`]
     /// gives; none for samplers or when the host gave no memory.
@@ -317,38 +335,60 @@ impl PcHeap {
         }
     }
 
-    /// Takes `count` scratch slots in a row, spec 05 3.25.1 and 3.25.4: the
-    /// first of them as a slot of the heap, from its first scratch slot; where
-    /// no such run is free while lists on the card hold enough slots, they
-    /// are waited for as the card runs those lists, for as long as
-    /// `RAVANA_SCRATCH_WAIT` lets, never on the threads that give them
-    /// back; none when no run is free by then, told at counts of refusals
-    /// that are powers of two with the slots taken and those lists on the
-    /// card hold. A list that takes them holds them until the card has run
-    /// it.
+    /// Takes `count` scratch slots in a row, spec 05 3.25.1 and 3.25.4
+    /// widened: the first of them as a slot of the heap, from its first
+    /// scratch slot. Work recorded ahead of the title's submission leaves
+    /// the reserve free. Where no such run is free, the take waits, for as
+    /// long as `RAVANA_SCRATCH_WAIT` lets, while room can come back without
+    /// it: lists on the card holding enough slots, the submission line at
+    /// work, unless this is the line's own thread, and, for work ahead,
+    /// work the line waits for being applied; never on the threads that
+    /// give slots back. Work ahead takes reserve slots when nothing more can
+    /// come. None when no run is free by then, told at counts of refusals
+    /// that are powers of two with the slots taken, those lists on the card
+    /// hold and the reserve, and noted for the call it drops. A list that
+    /// takes them holds them until the card has run it.
     pub fn take(&self, count: u32) -> Option<u32> {
+        let ahead = crate::list::thin::applying_ahead();
+        let serving = crate::queue::line::serves_here();
         let most = if crate::list::flights::lands_here() {
             Duration::ZERO
         } else {
             super::scratch::wait_most()
         };
-        let taken = self.scratch.take_waiting(count, most);
+        let coming = || {
+            (!serving && crate::queue::jobs::line_busy())
+                || (ahead && crate::list::thin::due_applying())
+        };
+        let patience = Patience {
+            most,
+            leave: if ahead { self.reserve } else { 0 },
+            coming: &coming,
+        };
+        let taken = self.scratch.take_waiting(count, patience);
+        super::scratch::note_take(taken.is_none());
         if taken.is_none() {
             static REFUSED: AtomicU64 = AtomicU64::new(0);
             let refused = REFUSED.fetch_add(1, Ordering::Relaxed) + 1;
             if refused.is_power_of_two() {
                 let (in_use, on_the_card) = self.scratch.held();
-                tracing::warn!(target: "d3d12", count, refused, in_use, on_the_card, slots = self.sizing.scratch, "no free scratch descriptor slots: a table is not made");
+                tracing::warn!(target: "d3d12", count, refused, in_use, on_the_card, reserve = self.reserve, slots = self.sizing.scratch, "no free scratch descriptor slots, and none came back in time: a table is not made");
             }
         }
         taken.map(|first| self.sizing.ring + first)
     }
 
-    /// Takes `count` scratch slots in a row as [`PcHeap::take`] does,
+    /// Takes `count` scratch slots in a row as [`PcHeap::take`] does, work
+    /// recorded ahead of the title's submission leaving the reserve free,
     /// waiting for none and saying nothing when none are free.
     pub fn take_quietly(&self, count: u32) -> Option<u32> {
+        let leave = if crate::list::thin::applying_ahead() {
+            self.reserve
+        } else {
+            0
+        };
         self.scratch
-            .take(count)
+            .take_leaving(count, leave)
             .map(|first| self.sizing.ring + first)
     }
 
@@ -647,6 +687,7 @@ pub fn make_heap(host: &Host, kind: u32, count: u32) -> Option<PcHeap> {
     }
     HEAP_BYTES.fetch_add(heap_size(sizing.slots, increment), Ordering::Relaxed);
     let built = (0..sizing.mirrored).map(|_| AtomicU64::new(0)).collect();
+    let reserve = super::scratch::reserve_for(sizing.scratch);
     Some(PcHeap {
         heap,
         kind: host_kind,
@@ -655,7 +696,8 @@ pub fn make_heap(host: &Host, kind: u32, count: u32) -> Option<PcHeap> {
         increment,
         sizing,
         built,
-        scratch: Scratch::new(sizing.scratch),
+        scratch: Scratch::new(sizing.scratch, reserve),
+        reserve,
         strides: if views {
             factory::make(host, Kind::Upload, stride_bytes(sizing.slots))
         } else {
@@ -1174,7 +1216,11 @@ enum Slot {
 /// written, to be kept alive while the slot names it. A view that cannot
 /// be made yet, not `for_draw`, leaves a slot showing `before` as it is
 /// where [`super::kin::keeps`] says so, spec 05 3.12, `keep` not called,
-/// as it is not when nothing is written.
+/// as it is not when nothing is written. A slot of the title heap's own
+/// whose view the texture events serve keeps what it shows, any texture a
+/// shader reads alike or nothing, while that view's copy cannot be shown
+/// yet ([`events_wait`]); one that showed a view no shader reads alike
+/// shows the null until then.
 fn make_slot_in(
     host: &Host,
     pc: &PcHeap,
@@ -1200,6 +1246,19 @@ fn make_slot_in(
     let shows = view.as_ref().and_then(|view| {
         super::kept::make(host, staging, key, |at| make_view(host, at, view, for_draw))
     });
+    let waits = !pc.is_scratch(pc_slot)
+        && view
+            .as_ref()
+            .is_some_and(|new| events_wait(shows.as_ref(), new, handle));
+    if waits
+        && before.is_none_or(|old| {
+            view.as_ref()
+                .is_some_and(|new| super::kin::kin(old, new) != super::kin::Kin::Unlike)
+        })
+    {
+        return Slot::Kept;
+    }
+    let shows = if waits { None } else { shows };
     let made = shows.is_some();
     if let (Some(old), Some(new)) = (before, view.as_ref()) {
         let kept = if !made && registry_waits_for(new) {
@@ -1257,6 +1316,42 @@ fn held_for(shows: Option<&Shows>, old: &TitleView, new: &TitleView, handle: usi
     }
     standin::hold(handle, copy);
     true
+}
+
+/// Whether the slot at title handle `handle`, made from `new`, a view the
+/// texture events serve, waits for its texture's copy: holds on, no list
+/// readying the slot and no bake making it, and the view not made for want
+/// of a copy, or made of a copy no upload has filled, whose hold is noted so
+/// the slot is made again once it is. Such a slot keeps what it showed, its
+/// old picture or nothing, as a list sent before may read it by index while
+/// the copy's upload is still on its way.
+fn events_wait(shows: Option<&Shows>, new: &TitleView, handle: usize) -> bool {
+    if READIED.get()
+        || copies::baking()
+        || !standin::holds()
+        || !crate::resource::events::takes(new)
+    {
+        return false;
+    }
+    match shows {
+        None => uncopied(new),
+        Some(Shows {
+            held: Some(Held::Texture(copy)),
+        }) if !copies::shown_yet(copy) => {
+            standin::hold(handle, copy);
+            true
+        }
+        Some(_) => false,
+    }
+}
+
+/// Whether the placed view `view` names a texture with no copy yet.
+fn uncopied(view: &TitleView) -> bool {
+    let TitleView::Placed { resource, view, .. } = view else {
+        return false;
+    };
+    placed_texture(placed_address(view), resource)
+        .is_some_and(|object| unsafe { copies::copy_of(object, Ask::Peek) }.is_none())
 }
 
 /// Whether `new`, a view of a token's texture, `shows` a stand-in, the

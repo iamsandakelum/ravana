@@ -109,6 +109,7 @@ mod own_bits_tests;
 mod packed;
 #[cfg(test)]
 mod packed_tests;
+mod partial;
 mod pixel;
 #[cfg(test)]
 mod pixels;
@@ -127,6 +128,7 @@ mod sample;
 #[cfg(test)]
 mod sample_tests;
 mod scalar;
+mod scrub;
 pub(crate) mod section;
 #[cfg(test)]
 mod section_tests;
@@ -155,6 +157,7 @@ mod waterfall_tests;
 mod weights;
 #[cfg(test)]
 mod widen_tests;
+mod zero_sign;
 
 use std::collections::{BTreeMap, BTreeSet};
 

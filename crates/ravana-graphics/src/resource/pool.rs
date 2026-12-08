@@ -33,7 +33,12 @@
 //! still finds no free piece, a small copy or one with no smaller form as
 //! the card levels of streamed textures, has a block made for it all the
 //! same, counted, as a texture the title shows, never an allocation of
-//! its own, which takes 64 KiB however small the texture. With
+//! its own, which takes 64 KiB however small the texture. With the memory
+//! keeper on (`crate::memory::keeper`), each pool of the card's memory that
+//! holds a block and has less than a block's bytes free is made one ahead
+//! on the keeper's thread, while the sweep keeps an empty block and one
+//! more stays under the card's line, so a texture rarely makes one for
+//! itself on the thread that needs it; one that does is counted. With
 //! `RAVANA_POOL_GIVE_BACK=1`, while the card stands past its line, each
 //! sweep gives back the two emptiest card blocks whose pieces only idle
 //! copies hold, those copies let go as the idle sweep lets copies go, so
@@ -201,6 +206,54 @@ fn fresh_block() -> bool {
 #[cfg(not(test))]
 const fn fresh_block() -> bool {
     false
+}
+
+/// Card blocks textures made for themselves while the memory keeper ran,
+/// since the start.
+static BY_TEXTURES: AtomicU64 = AtomicU64::new(0);
+
+/// Card blocks textures made for themselves while the memory keeper ran,
+/// since the start.
+pub fn made_by_textures_while_kept() -> u64 {
+    BY_TEXTURES.load(Ordering::Relaxed)
+}
+
+/// Whether `pool` holds a block, has less than a block's bytes free, and
+/// may make one, the host having refused none lately.
+fn short_of_blocks(pool: &'static Mutex<Pool>) -> bool {
+    let pool = lock(pool);
+    let (blocks, free, _, _) = pool.figures();
+    blocks > 0 && free < pool.block_size() && now_ms() >= pool.retry_at
+}
+
+/// Makes each pool of the card's memory, the one of textures placed on
+/// 4 KiB among them, a block ahead on `host` when it holds a block already,
+/// has less than a block's bytes free, the sweep keeps an empty block, and
+/// one more block stays under the card's line: the memory keeper's turn
+/// (`crate::memory::keeper`). The blocks made. A block a texture made for
+/// itself meanwhile may leave one empty block more than the sweep keeps,
+/// which it lets go.
+pub fn keep_room(host: &Host) -> u64 {
+    if !POOL.on() || SPARES.load(Ordering::Relaxed) == 0 {
+        return 0;
+    }
+    let mut made = 0;
+    for pool in [&CARD, &SMALL_POOL] {
+        if !short_of_blocks(pool) {
+            continue;
+        }
+        let size = lock(pool).block_size();
+        if !block_fits(budget(), super::room::accounts()[0], size) {
+            continue;
+        }
+        let Some(heap) = make_block(host, size, false) else {
+            lock(pool).retry_at = now_ms() + RETRY_MS;
+            continue;
+        };
+        lock(pool).add(heap, size);
+        made += 1;
+    }
+    made
 }
 
 /// The card blocks made past the card's line all the same, since the start.
@@ -1184,9 +1237,15 @@ fn texture_in(
             if past && made.is_some() {
                 COUNTS[6].fetch_add(1, Ordering::Relaxed);
             }
+            if made.is_some() && !in_pc && crate::memory::keeper::on() {
+                BY_TEXTURES.fetch_add(1, Ordering::Relaxed);
+            }
             made
         }),
     );
+    if !in_pc && crate::memory::keeper::on() && short_of_blocks(pool) {
+        crate::memory::keeper::wake();
+    }
     let Some((piece, heap)) = taken else {
         if grows && past && !may_pass {
             COUNTS[2].fetch_add(1, Ordering::Relaxed);

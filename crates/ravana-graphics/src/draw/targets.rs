@@ -180,5 +180,8 @@ pub unsafe fn bind_targets(host: &Host, list: &mut HostList, handles: &[usize], 
     let count = u32::try_from(views.len()).unwrap_or(0);
     let colours = (!views.is_empty()).then_some(views.as_ptr());
     let depth = depth.as_ref().map(|target| &raw const target.at);
-    unsafe { list.list().OMSetRenderTargets(count, colours, false, depth) };
+    unsafe {
+        list.state_list()
+            .OMSetRenderTargets(count, colours, false, depth);
+    }
 }

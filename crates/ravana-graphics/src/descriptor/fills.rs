@@ -18,13 +18,13 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use ravana_core::switches::{Flag, Rule};
 
-/// Whether the game's table fills are heard: `RAVANA_TABLE_FILLS`, only
-/// with 1.
-static TABLE_FILLS: Flag = Flag::new("RAVANA_TABLE_FILLS", Rule::OnlyIfOne);
+/// Whether the game's table fills are heard: `RAVANA_TABLE_FILLS`, on
+/// unless 0.
+static TABLE_FILLS: Flag = Flag::new("RAVANA_TABLE_FILLS", Rule::OnUnlessZero);
 
 /// Whether rounds leave the slots of tables the fills told to the draws:
-/// `RAVANA_TABLE_FILLS_ROUNDS`, only with 1, with the fills heard.
-static ROUNDS: Flag = Flag::new("RAVANA_TABLE_FILLS_ROUNDS", Rule::OnlyIfOne);
+/// `RAVANA_TABLE_FILLS_ROUNDS`, on unless 0, with the fills heard.
+static ROUNDS: Flag = Flag::new("RAVANA_TABLE_FILLS_ROUNDS", Rule::OnUnlessZero);
 
 /// The offset in a layout of its slot count, two bytes, as the runtime
 /// gives it from the hook table.

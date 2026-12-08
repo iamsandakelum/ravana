@@ -73,6 +73,13 @@ pub struct MovieClips {
     /// clips' movies and those the movie system plays itself come through
     /// it with none.
     pub make: Function,
+    /// The call of [`MovieClips::make`] that makes the movies the game's
+    /// scenes show, the opening's cards among them, as an offset from the
+    /// image's base; the movies the movie system plays by itself in free
+    /// play come through its other calls.
+    pub scene_call: usize,
+    /// The bytes of that call, checked.
+    pub scene_call_bytes: &'static [u8],
     /// `slot_of(handle) -> slot`: the movie slot a handle names, 0 for none,
     /// as an offset from the image's base.
     pub slot_of: usize,
@@ -136,8 +143,8 @@ pub const PLAYER_RATE: usize = 0x204;
 pub const PLAYER_SYNC: usize = 0x1D4;
 
 /// Build 1.0.2.1's: the clip update's three pushes and frame, the clip
-/// end's two pushes and frame, the handle lookup's frame and the time
-/// source setter's pushes.
+/// end's two pushes and frame, the scenes' call of the movie create, the
+/// handle lookup's frame and the time source setter's pushes.
 pub(super) const MOVIE_CLIPS_1_0_2_1: MovieClips = MovieClips {
     update: Function {
         offset: 0x234_8ED0,
@@ -154,6 +161,8 @@ pub(super) const MOVIE_CLIPS_1_0_2_1: MovieClips = MovieClips {
         start: &[0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x48],
         moved: &[],
     },
+    scene_call: 0x184_FDCB,
+    scene_call_bytes: &[0xE8, 0x10, 0x04, 0x00, 0x00],
     slot_of: 0x5_1B60,
     slot_of_bytes: &[0x48, 0x83, 0xEC, 0x28, 0x48, 0x8D, 0x54, 0x24, 0x24],
     set_time_source: 0x3A1_B5F0,
@@ -167,15 +176,24 @@ pub(super) const MOVIE_CLIPS_1_0_2_1: MovieClips = MovieClips {
 };
 
 impl MovieClips {
-    /// Checks the clip update, the clip end, the handle lookup, the time
-    /// source setter and the player's sync calls in the image at `base`
-    /// with `holds`: the first that differs, as its offset from the base, or
-    /// `None` when all are as expected.
+    /// The return address of the scenes' call of the movie create, as an
+    /// offset from the image's base: the call's end.
+    #[must_use]
+    pub const fn scene_return(&self) -> usize {
+        self.scene_call + self.scene_call_bytes.len()
+    }
+
+    /// Checks the clip update, the clip end, the movie create and the
+    /// scenes' call of it, the handle lookup, the time source setter and the
+    /// player's sync calls in the image at `base` with `holds`: the first
+    /// that differs, as its offset from the base, or `None` when all are as
+    /// expected.
     pub fn verify(&self, base: usize, holds: impl Fn(usize, &[u8]) -> bool) -> Option<usize> {
         [
             (self.update.offset, self.update.start),
             (self.end.offset, self.end.start),
             (self.make.offset, self.make.start),
+            (self.scene_call, self.scene_call_bytes),
             (self.slot_of, self.slot_of_bytes),
             (self.set_time_source, self.set_time_source_bytes),
             (self.enable_sync, self.enable_sync_bytes),
@@ -294,6 +312,29 @@ mod tests {
         assert_eq!(
             clips.verify(base, |at, _| at != setter),
             Some(clips.set_time_source)
+        );
+    }
+
+    /// The scenes' call lies in the code, goes to the movie create, returns
+    /// at its own end, and the check names it when it differs.
+    #[test]
+    fn the_scenes_call_the_movie_create() {
+        let clips = MOVIE_CLIPS_1_0_2_1;
+        let call = clips.scene_call_bytes;
+        assert!(clips.scene_call < CODE_END);
+        assert_eq!(call.len(), 5);
+        assert_eq!(call[0], 0xE8);
+        let rel = i32::from_le_bytes([call[1], call[2], call[3], call[4]]);
+        assert_eq!(clips.scene_return(), clips.scene_call + 5);
+        let target = clips
+            .scene_return()
+            .wrapping_add_signed(isize::try_from(rel).unwrap());
+        assert_eq!(target, clips.make.offset);
+        let base = 0x1_4000_0000;
+        let at = base + clips.scene_call;
+        assert_eq!(
+            clips.verify(base, |address, _| address != at),
+            Some(clips.scene_call)
         );
     }
 }

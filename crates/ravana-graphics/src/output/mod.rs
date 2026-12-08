@@ -18,6 +18,7 @@ pub mod display;
 pub mod draw;
 pub mod fit;
 pub mod formats;
+pub mod frame_records;
 pub mod frame_watch;
 pub mod hold;
 pub mod keepalive;

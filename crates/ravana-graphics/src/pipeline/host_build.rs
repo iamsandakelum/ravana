@@ -157,6 +157,11 @@ pub struct HostPipeline {
     /// The command signature of its folded dispatches, made at the first
     /// one; none where the device refused it.
     pub folded: OnceLock<Option<ID3D12CommandSignature>>,
+    /// The command signatures of its runs of indirect executions, by kind:
+    /// draws, indexed draws, dispatches and mesh dispatches, each made at
+    /// the kind's first run; none where its records cannot carry their root
+    /// arguments or the device refused, `crate::draw::runs`.
+    pub runs: [OnceLock<Option<crate::draw::runs::RunSignature>>; 4],
 }
 
 /// Says `reason` the first time.
@@ -620,6 +625,7 @@ fn assemble(
         key,
         summary: state.as_ref().map_or_else(String::new, summary),
         folded: OnceLock::new(),
+        runs: Default::default(),
     })
 }
 

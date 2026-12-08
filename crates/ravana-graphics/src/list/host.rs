@@ -20,9 +20,12 @@ use std::sync::{Arc, Mutex, PoisonError};
 use ravana_core::switches::{Flag, Rule};
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_COMMAND_LIST_TYPE_DIRECT, ID3D12CommandAllocator, ID3D12CommandList,
-    ID3D12GraphicsCommandList, ID3D12GraphicsCommandList6, ID3D12Resource,
+    ID3D12GraphicsCommandList, ID3D12GraphicsCommandList6, ID3D12GraphicsCommandList7,
+    ID3D12Resource,
 };
 use windows::core::Interface;
+
+use super::barrier::scopes::Scope;
 
 use crate::descriptor::pc::{Held, PcHeap};
 use crate::error::{GraphicsError, check};
@@ -381,6 +384,9 @@ pub struct HostList {
     allocator: ID3D12CommandAllocator,
     /// The list.
     list: ID3D12GraphicsCommandList,
+    /// What its recording is counted by, and the title's barriers held
+    /// back to be merged.
+    uses: Uses,
     /// The list's newest interface, when the driver has it.
     newest: Option<ID3D12GraphicsCommandList6>,
     /// The writes done once it has run, in order.
@@ -465,6 +471,16 @@ pub struct HostList {
     /// The write locks opened on buffer objects as it last looked for the
     /// open ones its heaps show.
     opened_seen: u64,
+    /// The heap buffer passes begun at its binds that run as jobs, each
+    /// with the place among its steps where the ranges it finds are asked.
+    coming: Vec<(usize, crate::draw::heap_pass::Coming)>,
+    /// The write log's stamp of the game's submit of the submission it goes
+    /// in; 0 for none since its last reset.
+    put: u64,
+    /// The write log's stamp an answer asked ahead must have begun after to
+    /// stand for it: its submit, or a later wait of its queue's that went
+    /// before its submission left the line.
+    after: u64,
     /// The value of the submit fence its last submission was given; 0 when
     /// it has gone in none since its last reset.
     sent_under: u64,
@@ -502,6 +518,9 @@ pub struct HostList {
     /// The laid copies Ravana's own work in the list took to layouts of its
     /// own, each with the barrier taking it back.
     handed: Vec<(Arc<PcTexture>, crate::list::barrier::scopes::TitleTexture)>,
+    /// What its work did to the book of ray-tracing structures, seen by
+    /// other lists once it is sent.
+    structures: crate::structures::book::Pending,
 }
 
 /// A layout the title's barriers in a list leave subresources of a laid
@@ -674,13 +693,7 @@ fn refresh_in(
     copy: &Arc<memory::copy::Copy>,
     (address, length): (u64, u64),
 ) {
-    if copy.is_fed() {
-        if let Some(object) = copy.object().filter(|object| object.lock_open())
-            && !open_uses.iter().any(|known| Arc::ptr_eq(known, &object))
-        {
-            memory::uploaded::used_open();
-            open_uses.push(object);
-        }
+    if fed_use(open_uses, copy) {
         return;
     }
     let end = address.saturating_add(length);
@@ -691,13 +704,35 @@ fn refresh_in(
         *to = (*to).max(end);
         return;
     }
-    memory::owned::note_read(memory::taken::Reader::Refresh, address, length);
     refreshing.insert(copy.serial(), steps.len());
-    steps.push(Step::Refresh {
+    steps.push(refresh_step(copy, (address, length)));
+}
+
+/// Whether `copy` is the title's graphics heap fed on the card, which no
+/// refresh brings up: then the buffer object behind it, when a write lock
+/// on it is open, is noted among `open_uses`, once.
+fn fed_use(open_uses: &mut Vec<Arc<memory::uploaded::Object>>, copy: &memory::copy::Copy) -> bool {
+    if !copy.is_fed() {
+        return false;
+    }
+    if let Some(object) = copy.object().filter(|object| object.lock_open())
+        && !open_uses.iter().any(|known| Arc::ptr_eq(known, &object))
+    {
+        memory::uploaded::used_open();
+        open_uses.push(object);
+    }
+    true
+}
+
+/// A new step bringing `length` bytes of `copy` from `address` up to date,
+/// the read noted as a refresh's.
+fn refresh_step(copy: &Arc<memory::copy::Copy>, (address, length): (u64, u64)) -> Step {
+    memory::owned::note_read(memory::taken::Reader::Refresh, address, length);
+    Step::Refresh {
         copy: Arc::clone(copy),
         from: address,
-        to: end,
-    });
+        to: address.saturating_add(length),
+    }
 }
 
 impl HostList {
@@ -722,6 +757,7 @@ impl HostList {
             number,
             allocator,
             list,
+            uses: Uses::default(),
             newest,
             deferred: Vec::new(),
             worked: false,
@@ -752,6 +788,9 @@ impl HostList {
             read_back: Vec::new(),
             open_uses: Vec::new(),
             opened_seen: 0,
+            coming: Vec::new(),
+            put: 0,
+            after: 0,
             sent_under: 0,
             uploads: Vec::new(),
             upload_places: Places::default(),
@@ -765,6 +804,7 @@ impl HostList {
             laid: Vec::new(),
             pass_left: false,
             handed: Vec::new(),
+            structures: crate::structures::book::Pending::default(),
         })
     }
 
@@ -1029,11 +1069,16 @@ impl HostList {
         for (texture, state) in wanted {
             let known = texture.swap_state(state);
             if known != state {
-                transition(&self.list, texture.texture(), known, state);
+                transition(
+                    counted(&self.list, &self.uses),
+                    texture.texture(),
+                    known,
+                    state,
+                );
             }
             moved.push((texture, known));
         }
-        record_copies(&self.list, depth, into_twins);
+        record_copies(counted(&self.list, &self.uses), depth, into_twins);
         self.worked = true;
         moved
     }
@@ -1053,7 +1098,7 @@ impl HostList {
         for texture in &to {
             self.want_plain(texture, COPY_DEST);
         }
-        record_copies(&self.list, depth, into_twins)
+        record_copies(counted(&self.list, &self.uses), depth, into_twins)
     }
 
     /// Records the pass that draws the depth plane of `depth` from its
@@ -1066,8 +1111,12 @@ impl HostList {
         };
         self.want_plain(depth, DEPTH_WRITE);
         self.want_plain(&plane, PIXEL_SHADER_RESOURCE);
-        let drawn =
-            super::twins::draw_plane(host.device(), &self.list, depth.texture(), plane.texture());
+        let drawn = super::twins::draw_plane(
+            host.device(),
+            counted(&self.list, &self.uses),
+            depth.texture(),
+            plane.texture(),
+        );
         self.want_plain(&plane, UNORDERED_ACCESS);
         if drawn {
             super::twins::count(if at_close {
@@ -1123,7 +1172,7 @@ impl HostList {
         for texture in to.iter().filter(|texture| !texture.by_title()) {
             self.want_plain(texture, COPY_DEST);
         }
-        let pass = record_copies(&self.list, depth, into_twins);
+        let pass = record_copies(counted(&self.list, &self.uses), depth, into_twins);
         for texture in from.iter().chain(&to).filter(|texture| !texture.by_title()) {
             self.want_plain(texture, UNORDERED_ACCESS);
         }
@@ -1135,12 +1184,16 @@ impl HostList {
             return;
         };
         let [write, back] = crate::list::barrier::laid::depth_written(depth);
-        crate::list::barrier::laid::record_textures(&self.list, &[write]);
+        crate::list::barrier::laid::record_textures(counted(&self.list, &self.uses), &[write]);
         self.want_plain(&plane, PIXEL_SHADER_RESOURCE);
-        let drawn =
-            super::twins::draw_plane(host.device(), &self.list, depth.texture(), plane.texture());
+        let drawn = super::twins::draw_plane(
+            host.device(),
+            counted(&self.list, &self.uses),
+            depth.texture(),
+            plane.texture(),
+        );
         self.want_plain(&plane, UNORDERED_ACCESS);
-        crate::list::barrier::laid::record_textures(&self.list, &[back]);
+        crate::list::barrier::laid::record_textures(counted(&self.list, &self.uses), &[back]);
         if drawn {
             super::twins::count(super::twins::Counted::DrawnBeforeCall);
             self.pass_left = true;
@@ -1190,7 +1243,7 @@ impl HostList {
         else {
             return;
         };
-        crate::list::barrier::laid::record_textures(&self.list, &[there]);
+        crate::list::barrier::laid::record_textures(counted(&self.list, &self.uses), &[there]);
         crate::list::barrier::laid::tally(crate::list::barrier::laid::Counted::Brackets, 1);
         self.worked = true;
         self.laid.push(Lay {
@@ -1210,7 +1263,7 @@ impl HostList {
             return;
         }
         let barriers: Vec<_> = handed.iter().map(|(_, back)| *back).collect();
-        crate::list::barrier::laid::record_textures(&self.list, &barriers);
+        crate::list::barrier::laid::record_textures(counted(&self.list, &self.uses), &barriers);
         for (copy, back) in handed {
             self.laid.push(Lay {
                 copy,
@@ -1317,7 +1370,12 @@ impl HostList {
             .and_then(|&place| self.states.get_mut(place))
         {
             if noted.end != wanted {
-                transition(&self.list, copy.texture(), noted.end, wanted);
+                transition(
+                    counted(&self.list, &self.uses),
+                    copy.texture(),
+                    noted.end,
+                    wanted,
+                );
                 noted.end = wanted;
                 self.moves = self.moves.wrapping_add(1);
             }
@@ -1508,6 +1566,92 @@ impl HostList {
             memory::uploaded::used_open();
             self.open_uses.push(object);
         }
+    }
+
+    /// Notes a heap buffer pass begun at this place among its calls that
+    /// runs as a job: the ranges it finds are asked at this place among its
+    /// steps once its submission is prepared, [`HostList::take_pass_finds`].
+    pub fn pass_coming(&mut self, coming: crate::draw::heap_pass::Coming) {
+        self.coming.push((self.steps.len(), coming));
+    }
+
+    /// Whether a heap buffer pass begun at its binds still runs as a job.
+    pub fn has_coming(&self) -> bool {
+        !self.coming.is_empty()
+    }
+
+    /// Asks what the heap buffer passes begun at its binds as jobs found,
+    /// each waited for only while its job runs, as its submission is
+    /// prepared and before anything reads its steps: the ranges asked at
+    /// the place among its steps where the pass began, as
+    /// [`HostList::refresh`] asks them, those of the fed heap noting their
+    /// open objects instead, and the open buffer objects behind them noted.
+    /// Refreshes asked after this join no step asked before. Nothing when no
+    /// pass was begun.
+    pub fn take_pass_finds(&mut self) {
+        if self.coming.is_empty() {
+            return;
+        }
+        let mut added = 0;
+        for (at, coming) in std::mem::take(&mut self.coming) {
+            let asked = coming.wait();
+            let mut found = Vec::with_capacity(asked.spans.len());
+            for (copy, from, to) in &asked.spans {
+                if to > from && !fed_use(&mut self.open_uses, copy) {
+                    found.push(refresh_step(copy, (*from, to - from)));
+                }
+            }
+            for object in asked.objects {
+                if object.in_class() && object.lock_open() {
+                    self.note_open_use(object);
+                }
+            }
+            let place = (at + added).min(self.steps.len());
+            added += found.len();
+            self.steps.splice(place..place, found);
+        }
+        self.refreshing.clear();
+    }
+
+    /// Calls `each` with every span found by the heap buffer passes begun at
+    /// its binds as jobs that have ended, without waiting and leaving them
+    /// for [`HostList::take_pass_finds`]: the spans of the copies it would
+    /// make refresh steps of, the fed heap's left out.
+    pub fn ended_pass_finds(&self, mut each: impl FnMut(&Arc<memory::copy::Copy>, u64, u64)) {
+        for (_, coming) in &self.coming {
+            coming.peek(|asked| {
+                for (copy, from, to) in &asked.spans {
+                    if to > from && !copy.is_fed() {
+                        each(copy, *from, *to);
+                    }
+                }
+            });
+        }
+    }
+
+    /// Notes `put`, the write log's stamp of the game's submit of the
+    /// submission it goes in, which an answer asked ahead must have begun
+    /// after to stand for it.
+    pub fn given_at(&mut self, put: u64) {
+        self.put = put;
+        self.after = put;
+    }
+
+    /// Notes `went`, the write log's stamp of the last wait of its queue's
+    /// that went before its submission left the line: an answer asked ahead
+    /// stands for it only when begun after that too. Nothing for a list its
+    /// submit gave no stamp.
+    pub fn waits_went(&mut self, went: u64) {
+        if self.put != 0 {
+            self.after = self.after.max(went);
+        }
+    }
+
+    /// The write log's stamps of the game's submit of its submission and of
+    /// the moment an answer asked ahead must have begun after; both 0 for
+    /// none.
+    pub fn ask_stamps(&self) -> (u64, u64) {
+        (self.put, self.after)
     }
 
     /// Whether a write lock opened on a buffer object since it last asked,
@@ -1993,9 +2137,32 @@ impl HostList {
 
     /// Before a piece of work of `program` recorded into it on `host`: the
     /// card's clock stamped when the program changes, with
-    /// `RAVANA_CARD_TIMES=1`.
+    /// `RAVANA_CARD_TIMES=1`; nothing, the list untouched, without.
     pub fn time_work(&mut self, host: &Host, program: crate::output::card_times::Program) {
-        crate::output::card_times::work(host, &self.list, &mut self.card_times, program);
+        if !crate::output::card_times::on() {
+            return;
+        }
+        crate::output::card_times::work(
+            host,
+            counted(&self.list, &self.uses),
+            &mut self.card_times,
+            program,
+        );
+    }
+
+    /// Before a barrier of the title's recorded into it on `host`: the
+    /// card's clock stamped, with `RAVANA_CARD_TIMES=1`, as the barriers
+    /// before the list's first work or those between work; nothing, the
+    /// list untouched, without.
+    pub fn time_barrier(&mut self, host: &Host) {
+        if !crate::output::card_times::on() {
+            return;
+        }
+        crate::output::card_times::barrier(
+            host,
+            counted(&self.list, &self.uses),
+            &mut self.card_times,
+        );
     }
 
     /// Closes the list, the scratch slots of its last block its commands
@@ -2010,8 +2177,8 @@ impl HostList {
         self.backlog = None;
         self.planes_given_back();
         self.left_open = (0, 0);
-        self.indirect.close(&self.list);
-        crate::output::card_times::close(&self.list, &mut self.card_times);
+        self.indirect.close(set_on(&self.list, &self.uses));
+        crate::output::card_times::close(set_on(&self.list, &self.uses), &mut self.card_times);
         if let Some(last) = self.slots.last_mut() {
             last.trim();
         }
@@ -2035,6 +2202,8 @@ impl HostList {
     pub fn reset(&mut self) -> Result<(), GraphicsError> {
         self.wait_for_card(std::panic::Location::caller());
         self.sent_under = 0;
+        self.put = 0;
+        self.after = 0;
         let marks = std::mem::take(&mut self.left_open);
         let untouched = marks != (0, 0)
             && marks == (self.title_calls + 1, self.epoch + 1)
@@ -2042,6 +2211,7 @@ impl HostList {
             && self.states.is_empty()
             && self.slots.is_empty()
             && self.steps.is_empty()
+            && self.coming.is_empty()
             && self.declared.is_empty()
             && self.read_back.is_empty()
             && self.uploads.is_empty()
@@ -2066,6 +2236,7 @@ impl HostList {
         self.read_back.clear();
         self.open_uses.clear();
         self.opened_seen = 0;
+        self.coming.clear();
         self.uploads.clear();
         self.upload_places.clear();
         self.kept.clear();
@@ -2077,10 +2248,12 @@ impl HostList {
         self.laid.clear();
         self.pass_left = false;
         self.handed.clear();
+        self.structures = crate::structures::book::Pending::default();
         self.give_back_pooled();
         self.give_back_slots();
         self.shown.clear();
         self.worked = false;
+        self.uses.clear();
         self.upscale = None;
         self.hudless = None;
         if untouched {
@@ -2099,14 +2272,97 @@ impl HostList {
         if crate::output::card_times::on()
             && let Some(host) = crate::host::made()
         {
-            crate::output::card_times::begun(host, &self.list, &mut self.card_times);
+            crate::output::card_times::begun(
+                host,
+                counted(&self.list, &self.uses),
+                &mut self.card_times,
+            );
         }
         Ok(())
     }
 
-    /// The list, to record into.
+    /// The list, to record into, the use counted as work.
     pub fn list(&self) -> &ID3D12GraphicsCommandList {
+        counted(&self.list, &self.uses)
+    }
+
+    /// The list, to set state on and nothing else: descriptor heaps, root
+    /// signature, pipeline, root arguments, buffer views, topology,
+    /// viewports, scissors, blend factor, stencil reference and targets.
+    /// The use is counted, not as work: a list given nothing else does
+    /// nothing on the card.
+    pub fn state_list(&self) -> &ID3D12GraphicsCommandList {
+        set_on(&self.list, &self.uses)
+    }
+
+    /// Takes the scopes `kept` of a call of the title's global barriers:
+    /// with `RAVANA_MERGE_BARRIERS` on, held back until anything else is
+    /// recorded into the list, a call coming while scopes are held merged
+    /// into them, [`crate::list::barrier::scopes::merged`], so calls back
+    /// to back go to the card as one; recorded at once with it off. Whether
+    /// the call was merged.
+    pub fn title_barrier(&mut self, kept: &[Scope]) -> bool {
+        if kept.is_empty() {
+            return false;
+        }
+        self.uses.work.store(true, Ordering::Relaxed);
+        if !MERGE_BARRIERS.on() {
+            let list = counted(&self.list, &self.uses);
+            if let Ok(newer) = list.cast::<ID3D12GraphicsCommandList7>() {
+                crate::list::barrier::scopes::record(&newer, kept);
+            }
+            return false;
+        }
+        let holding = self.uses.holding.load(Ordering::Relaxed);
+        let held = self
+            .uses
+            .held
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner);
+        if holding {
+            *held = crate::list::barrier::scopes::merged(held, kept);
+            crate::list::barrier::scopes::merged_call();
+            return true;
+        }
+        held.clear();
+        held.extend_from_slice(kept);
+        self.uses.holding.store(true, Ordering::Relaxed);
+        false
+    }
+
+    /// Whether scopes of the title's barriers are held back, so a call of
+    /// global barriers coming now is merged into them.
+    pub fn holds_barriers(&self) -> bool {
+        self.uses.holding.load(Ordering::Relaxed)
+    }
+
+    /// Whether anything but state was recorded into it since it was opened.
+    pub fn card_work(&self) -> bool {
+        self.uses.work.load(Ordering::Relaxed)
+    }
+
+    /// The list, to set a marker on and nothing else: not counted as a
+    /// recording, as a marker changes nothing the card runs, so executions
+    /// marked one after another may still run together.
+    pub const fn marker_list(&self) -> &ID3D12GraphicsCommandList {
         &self.list
+    }
+
+    /// How many times anything took the list to record into so far: the
+    /// same count twice means nothing was recorded between.
+    pub fn recorded(&self) -> u64 {
+        self.uses.recorded.load(Ordering::Relaxed)
+    }
+
+    /// Notes the game's queue at `queue` as the one it is sent on, for its
+    /// stamps of the card's clock.
+    pub fn sent_on(&mut self, queue: usize) {
+        crate::output::card_times::queued(&mut self.card_times, queue);
+    }
+
+    /// The game's queue it was noted as sent on, 0 for none.
+    pub fn sent_queue(&self) -> usize {
+        crate::output::card_times::queue_of(self.card_times.as_ref())
     }
 
     /// Its number, which its name for the removal records holds.
@@ -2114,14 +2370,35 @@ impl HostList {
         self.number
     }
 
-    /// The list's newest interface, when the driver has it.
+    /// What its work did to the book of ray-tracing structures and has not
+    /// been sent yet.
+    pub(crate) const fn structures(&self) -> &crate::structures::book::Pending {
+        &self.structures
+    }
+
+    /// What its work did to the book of ray-tracing structures, to add to
+    /// or to send.
+    pub(crate) const fn structures_mut(&mut self) -> &mut crate::structures::book::Pending {
+        &mut self.structures
+    }
+
+    /// The list's newest interface, when the driver has it, the use
+    /// counted as the list's, as work.
     pub fn newest(&self) -> Option<&ID3D12GraphicsCommandList6> {
+        counted(&self.list, &self.uses);
+        self.newest.as_ref()
+    }
+
+    /// The list's newest interface, when the driver has it, to set state on
+    /// and nothing else, as [`HostList::state_list`].
+    pub fn state_newest(&self) -> Option<&ID3D12GraphicsCommandList6> {
+        set_on(&self.list, &self.uses);
         self.newest.as_ref()
     }
 
     /// Takes the indirect budget's words its last run left, as it is
     /// submitted again.
-    pub fn submitting(&self) -> [u32; 5] {
+    pub fn submitting(&self) -> [u32; crate::draw::clamp::BUDGET_LENGTH] {
         self.indirect.submitting()
     }
 
@@ -2202,6 +2479,64 @@ fn record_copies(
         Some(_) => !into_twins,
         None => false,
     }
+}
+
+/// Whether the title's back-to-back calls of global barriers go to the
+/// card as one: `RAVANA_MERGE_BARRIERS`, on unless 0.
+static MERGE_BARRIERS: Flag = Flag::new("RAVANA_MERGE_BARRIERS", Rule::OnUnlessZero);
+
+/// What a list's recording is counted by: one writer at a time holds the
+/// list, so its counts are loaded and stored with no locked instruction.
+#[derive(Debug, Default)]
+struct Uses {
+    /// How many times anything took the list to record into, so a run of
+    /// indirect executions recorded at its first sees whether anything was
+    /// recorded since, `crate::draw::runs`.
+    recorded: AtomicU64,
+    /// Whether anything but state was recorded into it since it was opened:
+    /// one that recorded nothing else does nothing on the card and stays
+    /// out of its submission's queue call, `RAVANA_STATE_LISTS_OUT`.
+    work: AtomicBool,
+    /// The scopes of the title's global barriers held back until anything
+    /// else is recorded, `RAVANA_MERGE_BARRIERS`.
+    held: Mutex<Vec<Scope>>,
+    /// Whether any scopes are held.
+    holding: AtomicBool,
+}
+
+impl Uses {
+    /// Starts again with no work and nothing held, as the list is reset.
+    fn clear(&mut self) {
+        self.work.store(false, Ordering::Relaxed);
+        self.held
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
+        self.holding.store(false, Ordering::Relaxed);
+    }
+}
+
+/// `list`, its use counted in `uses` and noted there as work.
+fn counted<'a>(list: &'a ID3D12GraphicsCommandList, uses: &Uses) -> &'a ID3D12GraphicsCommandList {
+    uses.work.store(true, Ordering::Relaxed);
+    set_on(list, uses)
+}
+
+/// `list`, its use counted in `uses`, the scopes held there recorded first
+/// as one call of global barriers.
+fn set_on<'a>(list: &'a ID3D12GraphicsCommandList, uses: &Uses) -> &'a ID3D12GraphicsCommandList {
+    if uses.holding.load(Ordering::Relaxed) {
+        let held = std::mem::take(&mut *uses.held.lock().unwrap_or_else(PoisonError::into_inner));
+        uses.holding.store(false, Ordering::Relaxed);
+        if let Ok(newer) = list.cast::<ID3D12GraphicsCommandList7>() {
+            crate::list::barrier::scopes::record(&newer, &held);
+        }
+        uses.recorded
+            .store(uses.recorded.load(Ordering::Relaxed) + 1, Ordering::Relaxed);
+    }
+    uses.recorded
+        .store(uses.recorded.load(Ordering::Relaxed) + 1, Ordering::Relaxed);
+    list
 }
 
 impl Drop for HostList {

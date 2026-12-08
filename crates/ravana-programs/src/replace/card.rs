@@ -182,7 +182,7 @@ fn root_views(program: &HostProgram) -> Vec<(RootView, u32)> {
 /// How the texels of `format` read as elements.
 const fn element_of(format: TexelFormat) -> Element {
     match format {
-        TexelFormat::Rgba16Float => Element::Half,
+        TexelFormat::Rgba16Float | TexelFormat::R16Float | TexelFormat::Rg16Float => Element::Half,
         TexelFormat::R32Float | TexelFormat::Rgba32Float => Element::Word,
         TexelFormat::R32Uint
         | TexelFormat::R32Sint

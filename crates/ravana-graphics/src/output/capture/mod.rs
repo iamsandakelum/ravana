@@ -99,6 +99,12 @@ pub fn time_bursts_by(clock: fn() -> Option<Duration>) {
     let _ = CLOCK.set(clock);
 }
 
+/// The time since the game opened its input, by the clock the runtime
+/// gave; none before it gave one or while the input is not open.
+pub fn since_opened() -> Option<Duration> {
+    CLOCK.get().and_then(|clock| clock())
+}
+
 /// The seconds and the frames `text` asks a burst for, as
 /// `seconds,frames`, the frames held to [`MOST_BURST`]; none for anything
 /// else or for no frames.

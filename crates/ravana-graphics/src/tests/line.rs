@@ -1,6 +1,9 @@
 //! Spec 08 cases 8.16 to 8.20: the line's rules on a kind of work of the
 //! tests' own (waits on a fence, runs, a slow run behind a gate, signals,
-//! presents, groups that join up to three), with values of their own.
+//! presents, groups that join up to three, some across queues, and
+//! submissions still being gathered), with values of their own; the jobs
+//! steps take out, told so; and when the line counts as busy, sending
+//! what scratch slots wait for.
 
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
@@ -33,12 +36,22 @@ struct Record {
     marks: Mutex<Vec<String>>,
     /// Waits passed by force.
     forced: AtomicUsize,
+    /// Names of the jobs steps took out, in order.
+    taken: Mutex<Vec<String>>,
 }
 
 impl Record {
     /// The names that ran.
     fn ran(&self) -> Vec<String> {
         self.ran
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// The names of the jobs steps took out.
+    fn taken(&self) -> Vec<String> {
+        self.taken
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
@@ -84,9 +97,19 @@ enum Fake {
     Signal(Fence, u64, Arc<Record>),
     /// A present.
     Present(String, Arc<Record>),
-    /// Runs joined, the signals they took along to set after, and the
-    /// mark they were told.
-    Group(Vec<String>, Vec<(Fence, u64)>, Arc<Record>, Option<u64>),
+    /// Runs joined, the signals they took along to set after, the mark
+    /// they were told, and whether the group joins other queues' first
+    /// entries.
+    Group(
+        Vec<String>,
+        Vec<(Fence, u64)>,
+        Arc<Record>,
+        Option<u64>,
+        bool,
+    ),
+    /// A submission whose parts are known once its fence reaches 1, as a
+    /// submission's lists are gathered: its parts.
+    Gathering(Fence, Vec<Fake>),
 }
 
 /// What the tests' work stands at: a fence reaching a value.
@@ -99,6 +122,7 @@ impl LineWork for Fake {
     fn condition(&self) -> Option<Reaches> {
         match self {
             Self::Wait(fence, value, _) => Some(Reaches(Arc::clone(fence), *value)),
+            Self::Gathering(fence, _) => Some(Reaches(Arc::clone(fence), 1)),
             _ => None,
         }
     }
@@ -112,11 +136,25 @@ impl LineWork for Fake {
     }
 
     fn is_submission(&self) -> bool {
-        matches!(self, Self::Run(..) | Self::Slow(..) | Self::Group(..))
+        matches!(
+            self,
+            Self::Run(..) | Self::Slow(..) | Self::Group(..) | Self::Gathering(..)
+        )
+    }
+
+    fn is_placeholder(&self) -> bool {
+        matches!(self, Self::Gathering(..))
+    }
+
+    fn expand(self) -> Vec<Self> {
+        match self {
+            Self::Gathering(_, parts) => parts,
+            other => vec![other],
+        }
     }
 
     fn take_along(&mut self, next: Self) -> Result<bool, Self> {
-        let Self::Group(names, signals, _, _) = self else {
+        let Self::Group(names, signals, _, _, _) = self else {
             return Err(next);
         };
         if names.iter().any(|name| name.starts_with(LAGGING)) {
@@ -137,7 +175,7 @@ impl LineWork for Fake {
                 signals.push((fence, value));
                 Ok(false)
             }
-            Self::Group(more, more_signals, record, mark) if names.len() + more.len() <= 3 => {
+            Self::Group(more, more_signals, record, mark, _) if names.len() + more.len() <= 3 => {
                 names.extend(more);
                 signals.extend(more_signals);
                 drop((record, mark));
@@ -172,13 +210,22 @@ impl LineWork for Fake {
                 record.note(format!("signal {value}"));
             }
             Self::Present(name, record) => record.note(name),
-            Self::Group(names, signals, record, mark) => {
+            Self::Group(names, signals, record, mark, _) => {
                 finish(&record, names.join("+"), mark);
                 for (fence, value) in signals {
                     fence.fetch_max(value, Ordering::AcqRel);
                 }
             }
+            Self::Gathering(_, parts) => {
+                for part in parts {
+                    part.run(forced);
+                }
+            }
         }
+    }
+
+    fn joins_queues(&self) -> bool {
+        matches!(self, Self::Group(.., true))
     }
 
     fn mark_now() -> u64 {
@@ -190,9 +237,26 @@ impl LineWork for Fake {
     }
 
     fn marked(&mut self, mark: u64) {
-        if let Self::Run(_, _, told) | Self::Group(_, _, _, told) = self {
+        if let Self::Run(_, _, told) | Self::Group(_, _, _, told, _) = self {
             *told = Some(mark);
         }
+    }
+
+    fn taken_out(&mut self) {
+        let (name, record) = match self {
+            Self::Wait(_, _, record) => (String::from("wait"), record),
+            Self::Signal(_, value, record) => (format!("signal {value}"), record),
+            Self::Run(name, record, _)
+            | Self::Slow(name, record, _)
+            | Self::Present(name, record) => (name.clone(), record),
+            Self::Group(names, _, record, _, _) => (names.join("+"), record),
+            Self::Gathering(..) => return,
+        };
+        record
+            .taken
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(name);
     }
 }
 
@@ -215,7 +279,24 @@ fn run(name: &str, record: &Arc<Record>) -> Fake {
 
 /// A group named `name`.
 fn group(name: &str, record: &Arc<Record>) -> Fake {
-    Fake::Group(vec![name.to_owned()], Vec::new(), Arc::clone(record), None)
+    Fake::Group(
+        vec![name.to_owned()],
+        Vec::new(),
+        Arc::clone(record),
+        None,
+        false,
+    )
+}
+
+/// A group named `name` that joins other queues' first entries.
+fn wide(name: &str, record: &Arc<Record>) -> Fake {
+    Fake::Group(
+        vec![name.to_owned()],
+        Vec::new(),
+        Arc::clone(record),
+        None,
+        true,
+    )
 }
 
 /// A wait for `fence` to reach `value`.
@@ -280,6 +361,26 @@ fn marks_follow_the_floor() {
     look(&line);
     assert_eq!(record.ran(), ["p", "q", "r", "s", "u+v", "shown"]);
     assert_eq!(record.marks(), ["p@11", "q@15", "r@13", "s@15", "u+v@22"]);
+}
+
+/// Each job a step takes out of the line is told so before anything is
+/// taken along into it, a wait and a present too; a job taken along is
+/// not, and a submission still gathering only through the parts it is
+/// turned into.
+#[test]
+fn steps_tell_the_jobs_they_take_out() {
+    let (line, record, fence) = parts();
+    let gathered = Fence::default();
+    line.put(1, vec![wait(&fence, 1, &record), group("a", &record)]);
+    line.put(1, vec![group("b", &record)]);
+    let becomes = vec![run("c", &record)];
+    line.put(2, vec![Fake::Gathering(Arc::clone(&gathered), becomes)]);
+    line.put(3, vec![present("shown", &record)]);
+    fence.store(1, Ordering::Release);
+    gathered.store(1, Ordering::Release);
+    look(&line);
+    assert_eq!(record.ran(), ["a+b", "c", "shown"]);
+    assert_eq!(record.taken(), ["wait", "a", "c", "shown"]);
 }
 
 /// Case 8.17: a signal put behind a queue with work in the line keeps its
@@ -473,4 +574,182 @@ fn taking_along_lets_the_line_be_put_to() {
     assert!(waited < TAKING / 2, "the put waited {waited:?}");
     look(&line);
     assert_eq!(record.ran(), ["lagging-a+lagging-b", "free"]);
+}
+
+/// The line is busy, so takes of scratch slots wait for what it sends,
+/// from a step that finds work until a look finds nothing more: while a
+/// slow run behind a gate is done, and neither once the look is over nor
+/// while all it holds stands at a fence that is not there.
+#[test]
+fn busy_from_free_work_until_none_is_left() {
+    let (line, record, fence) = parts();
+    let gate = Arc::new(Gate::default());
+    let slow = Fake::Slow(String::from("slow"), Arc::clone(&record), Arc::clone(&gate));
+    line.put(1, vec![slow]);
+    let idle_at_first = !line.busy();
+    let line = Arc::new(line);
+    let looking = {
+        let line = Arc::clone(&line);
+        std::thread::spawn(move || look(&line))
+    };
+    within_a_second(|| gate.state.lock().unwrap_or_else(PoisonError::into_inner).0);
+    let working = line.busy();
+    gate.state.lock().unwrap_or_else(PoisonError::into_inner).1 = true;
+    gate.opened.notify_all();
+    assert!(looking.join().is_ok());
+    let done = !line.busy();
+    line.put(1, vec![wait(&fence, 1, &record), run("held", &record)]);
+    look(&line);
+    let standing = !line.busy();
+    assert!(idle_at_first && working && done && standing);
+    assert_eq!(record.ran(), ["slow"]);
+}
+
+/// Joins across queues: a submission that joins other queues takes along,
+/// after what follows it of its own queue, the first entries of other
+/// queues that are free submissions, in the line's order and up to its
+/// group's size, a queue's next entry offered once its first is taken; a
+/// queue whose first entry is a wait is passed over and held as before; a
+/// submission that does not join other queues takes none of theirs.
+#[test]
+fn submissions_join_heads_of_other_queues() {
+    for (joins, order) in [
+        (true, vec!["a+b+c", "d", "held"]),
+        (false, vec!["a", "b+c", "d", "held"]),
+    ] {
+        let (line, record, fence) = parts();
+        let first = if joins {
+            wide("a", &record)
+        } else {
+            group("a", &record)
+        };
+        line.put(1, vec![first]);
+        line.put(2, vec![wait(&fence, 9, &record), group("held", &record)]);
+        line.put(3, vec![group("b", &record), group("c", &record)]);
+        line.put(4, vec![group("d", &record)]);
+        look(&line);
+        assert_eq!(line.counts(), (0, 1, 2));
+        fence.store(9, Ordering::Release);
+        look(&line);
+        assert_eq!(record.ran(), order);
+        assert_eq!(record.forced.load(Ordering::Acquire), 0);
+        assert_eq!(line.counts(), (0, 0, 0));
+    }
+}
+
+/// Joins across queues stop at the first present in the line: what was
+/// given after it, the next frame's, waits behind the present.
+#[test]
+fn joins_across_queues_stop_at_a_present() {
+    let (line, record, _) = parts();
+    line.put(1, vec![wide("a", &record)]);
+    line.put(2, vec![group("b", &record)]);
+    line.put(3, vec![present("shown", &record)]);
+    line.put(2, vec![group("next", &record)]);
+    line.put(4, vec![group("later", &record)]);
+    look(&line);
+    assert_eq!(record.ran(), ["a+b", "shown", "next", "later"]);
+    assert_eq!(line.counts(), (0, 0, 0));
+}
+
+/// A queue whose first entry a group took along counts as being done until
+/// the group is: a signal put behind that queue while the group takes it
+/// along goes into the line behind the group, its action left alone, and is
+/// set once the group has run.
+#[test]
+fn a_signal_behind_a_queue_taken_along_waits_for_the_group() {
+    let (line, record, fence) = parts();
+    line.put(1, vec![wide("lagging-a", &record)]);
+    line.put(2, vec![group("b", &record)]);
+    let line = Arc::new(line);
+    let serving = {
+        let line = Arc::clone(&line);
+        std::thread::spawn(move || look(&line))
+    };
+    std::thread::sleep(Duration::from_millis(40));
+    let actions = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&actions);
+    line.put_behind(2, signal(&fence, 1, &record), false, move || {
+        counted.fetch_add(1, Ordering::AcqRel);
+    });
+    assert!(serving.join().is_ok());
+    look(&line);
+    assert_eq!(actions.load(Ordering::Acquire), 0);
+    assert_eq!(record.ran(), ["lagging-a+b", "signal 1"]);
+    assert_eq!(fence.load(Ordering::Acquire), 1);
+    assert_eq!(line.counts(), (0, 0, 0));
+}
+
+/// Two queues signalling each other's waits, each group joining the other
+/// queue's free first entries, served by the line's thread: every run is
+/// done once, in an order the fences allow, with nothing passed by force
+/// and no stall.
+#[test]
+fn queues_signalling_each_other_finish_with_joins_across() {
+    let line = Arc::new(SubmitLine::new(true));
+    let record = Arc::new(Record::default());
+    let (one, two) = (Fence::default(), Fence::default());
+    line.put(
+        1,
+        vec![
+            wide("a1", &record),
+            signal(&one, 1, &record),
+            wait(&two, 1, &record),
+            wide("a2", &record),
+        ],
+    );
+    line.put(
+        2,
+        vec![
+            wide("b1", &record),
+            wait(&one, 1, &record),
+            signal(&two, 1, &record),
+            wide("b2", &record),
+        ],
+    );
+    let server = Arc::clone(&line);
+    std::thread::spawn(move || server.serve());
+    line.wake();
+    within_a_second(|| record.ran().len() == 3);
+    line.drain();
+    assert_eq!(record.ran(), ["a1+b1", "signal 1", "a2+b2"]);
+    assert_eq!(record.forced.load(Ordering::Acquire), 0);
+    assert_eq!(
+        (one.load(Ordering::Acquire), two.load(Ordering::Acquire)),
+        (1, 1)
+    );
+    assert_eq!(line.counts(), (0, 0, 0));
+}
+
+/// A group joining other queues turns another queue's first entry that is
+/// a submission gathered by now into its parts and takes them along; one
+/// still gathering is passed over, holds its own queue alone, and runs once
+/// gathered.
+#[test]
+fn joins_across_queues_take_gathered_submissions() {
+    let (line, record, fence) = parts();
+    let gathered = Fence::default();
+    gathered.store(1, Ordering::Release);
+    line.put(1, vec![wide("a", &record)]);
+    line.put(
+        2,
+        vec![Fake::Gathering(
+            Arc::clone(&gathered),
+            vec![group("b", &record)],
+        )],
+    );
+    line.put(
+        3,
+        vec![Fake::Gathering(
+            Arc::clone(&fence),
+            vec![group("c", &record)],
+        )],
+    );
+    look(&line);
+    assert_eq!(record.ran(), ["a+b"]);
+    assert_eq!(line.counts(), (0, 1, 1));
+    fence.store(1, Ordering::Release);
+    look(&line);
+    assert_eq!(record.ran(), ["a+b", "c"]);
+    assert_eq!(line.counts(), (0, 0, 0));
 }

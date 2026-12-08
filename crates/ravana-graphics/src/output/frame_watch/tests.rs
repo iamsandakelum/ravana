@@ -1,6 +1,6 @@
 //! The frame watch: what the judge tells and keeps, apart from the card,
-//! and the measures the program takes on WARP and the card, with what
-//! taking them costs on the card.
+//! and the measures the programs take on WARP and the card, the picture's
+//! and the sky's, with what taking them costs on the card.
 
 use std::ffi::c_void;
 use std::mem::ManuallyDrop;
@@ -12,10 +12,10 @@ use windows::Win32::Graphics::Direct3D12::{
     D3D12_QUERY_HEAP_DESC, D3D12_QUERY_HEAP_TYPE_TIMESTAMP, D3D12_QUERY_TYPE_TIMESTAMP,
     D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_RESOURCE_DIMENSION_TEXTURE2D,
     D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_GENERIC_READ,
-    D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATES, D3D12_TEXTURE_COPY_LOCATION,
-    D3D12_TEXTURE_COPY_LOCATION_0, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-    D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, D3D12_TEXTURE_LAYOUT_ROW_MAJOR, ID3D12QueryHeap,
-    ID3D12Resource,
+    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+    D3D12_RESOURCE_STATES, D3D12_TEXTURE_COPY_LOCATION, D3D12_TEXTURE_COPY_LOCATION_0,
+    D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+    D3D12_TEXTURE_LAYOUT_ROW_MAJOR, ID3D12QueryHeap, ID3D12Resource,
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_SAMPLE_DESC};
 use windows::Win32::Graphics::Dxgi::{
@@ -23,7 +23,8 @@ use windows::Win32::Graphics::Dxgi::{
 };
 
 use super::{
-    BANDS, Band, Fell, Judge, Measure, Reading, Region, UPPER, WHOLE, Watch, measure_into,
+    BANDS, Band, DROPS, Fell, Judge, Measure, Reading, Region, Sky, SkyBand, UPPER, WHOLE, Watch,
+    depth_view, measure_into,
 };
 use crate::host::Host;
 use crate::output::draw::transition;
@@ -60,14 +61,56 @@ fn lit(light: f32) -> Measure {
     measured([(light, 0.1); BANDS])
 }
 
-/// A frame of the world, frame `frame` of 5,000 draws, measuring `measure`.
+/// A frame of the world, frame `frame` of 5,000 draws, measuring `measure`,
+/// its depth not read.
 const fn world(frame: u64, measure: Measure) -> Reading {
     Reading {
         frame,
         measure,
         draws: 5000,
         exposure: Some(1.5),
+        sky: None,
+        dropped: [0; DROPS],
     }
+}
+
+/// A frame of the world, as [`world`], whose depth read `sky`.
+const fn under(frame: u64, measure: Measure, sky: Sky) -> Reading {
+    Reading {
+        sky: Some(sky),
+        ..world(frame, measure)
+    }
+}
+
+/// A sky of `share` of the points, every band alike, at `light` on
+/// average.
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::cast_precision_loss,
+    reason = "shares within [0, 1] of 384 points"
+)]
+fn sky(share: f32, light: f32) -> Sky {
+    let points = (share * BAND_SAMPLES as f32).round() as u32;
+    Sky {
+        bands: [SkyBand {
+            points,
+            light: light * points as f32,
+        }; BANDS],
+    }
+}
+
+/// A dusk skyline: the upper bands a third to two fifths dark under the
+/// sky, the rest mostly dark buildings.
+fn dusk() -> Measure {
+    measured([
+        (0.05, 0.3),
+        (0.04, 0.4),
+        (0.01, 0.7),
+        (0.01, 0.8),
+        (0.01, 0.8),
+        (0.01, 0.8),
+    ])
 }
 
 /// The judge's verdict on frames `from` on, one a frame, each of
@@ -165,6 +208,124 @@ fn a_fall_after_normal_frames_is_told_and_kept() {
         assert!(verdict.say);
         assert_eq!(verdict.capture, minute < 3, "{minute}");
     }
+}
+
+/// The words the sky's program stores read back as its bands, two a band,
+/// its points then their light; its share is of the 2,304 points measured,
+/// its light the average over its points, none without any; depth formats
+/// read as their first plane's float, colours not at all.
+#[test]
+fn skies_read_as_their_program_stores_them() {
+    let mut words = [0_u32; BANDS * 2];
+    words[0] = 384;
+    words[1] = 96.0_f32.to_bits();
+    words[2] = 192;
+    words[3] = 48.0_f32.to_bits();
+    let read = Sky::of_words(&words);
+    assert_eq!(
+        read.bands[0],
+        SkyBand {
+            points: 384,
+            light: 96.0,
+        }
+    );
+    assert_eq!(read.points(), 576);
+    assert!((read.share() - 0.25).abs() < 1e-6);
+    assert!((read.mean() - 0.25).abs() < 1e-6);
+    assert!(Sky::default().mean().abs() < f32::EPSILON);
+    assert_eq!(
+        [19, 20, 39, 40, 41, 44, 45, 53, 55].map(depth_view),
+        [
+            Some(21),
+            Some(21),
+            Some(41),
+            Some(41),
+            Some(41),
+            Some(46),
+            Some(46),
+            Some(56),
+            Some(56)
+        ]
+    );
+    assert_eq!([10, 28, 54, 2].map(depth_view), [None; 4]);
+}
+
+/// The sky turning dark while it holds its share, after three frames that
+/// showed it lit, is told as its fall and kept, whatever the light of the
+/// rest, here a dusk skyline of dark buildings under a third of sky. Not
+/// falls: a sky keeping more than a fifth of its light; one that lost its
+/// share, as when the camera looks down; a sky never lit, or too small to
+/// count; and frames whose depth was not read.
+#[test]
+fn the_sky_falls_while_its_share_holds() {
+    let now = Instant::now();
+    let lit_sky = sky(0.3, 0.2);
+    let fall = |judge: &mut Judge, before: Sky, after: Sky| {
+        for frame in 1..=3 {
+            assert_eq!(judge.judge(under(frame, dusk(), before), now), None);
+        }
+        judge
+            .judge(under(4, dusk(), after), now)
+            .map(|verdict| verdict.fell)
+    };
+    let mut judge = Judge::default();
+    for frame in 1..=3 {
+        assert_eq!(judge.judge(under(frame, dusk(), lit_sky), now), None);
+    }
+    let verdict = judge.judge(under(4, dusk(), sky(0.29, 0.03)), now).unwrap();
+    assert_eq!(verdict.fell, Fell::Sky);
+    assert!(verdict.say && verdict.capture);
+    assert_eq!(verdict.before.len(), 3);
+    assert_eq!(fall(&mut Judge::default(), lit_sky, sky(0.3, 0.05)), None);
+    assert_eq!(fall(&mut Judge::default(), lit_sky, sky(0.1, 0.0)), None);
+    assert_eq!(
+        fall(&mut Judge::default(), sky(0.3, 0.005), sky(0.3, 0.0)),
+        None
+    );
+    assert_eq!(
+        fall(&mut Judge::default(), sky(0.02, 0.5), sky(0.02, 0.0)),
+        None
+    );
+    let mut judge = Judge::default();
+    assert_eq!(judged(&mut judge, 1, &[dusk(), dusk(), dusk()], now), None);
+    assert_eq!(judge.judge(under(4, dusk(), sky(0.3, 0.0)), now), None);
+}
+
+/// The sky's falls keep more frames whole while they repeat: falls every
+/// half minute keep a frame a minute, past the three of any other fall,
+/// one more for each fall within a minute of the one before, up to ten in
+/// all; sky falls a minute and a half apart keep three, as do the
+/// picture's own falls every half minute.
+#[test]
+fn repeated_sky_falls_keep_more_frames() {
+    let start = Instant::now();
+    let kept = |gap: u64, dark: Reading| {
+        let mut judge = Judge::default();
+        let mut kept = 0;
+        for fall in 0..40_u64 {
+            let at = start + Duration::from_secs(gap * fall);
+            let first = 10 * fall + 1;
+            for frame in first..first + 3 {
+                assert_eq!(judge.judge(under(frame, dusk(), sky(0.3, 0.2)), at), None);
+            }
+            let verdict = judge
+                .judge(
+                    Reading {
+                        frame: first + 3,
+                        ..dark
+                    },
+                    at,
+                )
+                .unwrap();
+            kept += u32::from(verdict.capture);
+        }
+        kept
+    };
+    let dark_sky = under(0, dusk(), sky(0.3, 0.01));
+    assert_eq!(kept(30, dark_sky), 10);
+    assert_eq!(kept(90, dark_sky), 3);
+    let black = under(0, measured([(0.0, 1.0); BANDS]), sky(0.3, 0.2));
+    assert_eq!(kept(30, black), 3);
 }
 
 /// The upper third alone turning mostly black is told as the upper third;
@@ -421,6 +582,91 @@ fn picture(host: &Host, size: (u32, u32), texel: impl Fn(u32, u32) -> [u16; 4]) 
 /// One, as a 16-bit float.
 const ONE_HALF: u16 = 0x3800;
 
+/// A quarter, as a 16-bit float.
+const QUARTER_HALF: u16 = 0x3400;
+
+/// A depth of `size` in 32-bit floats whose value at each column and row
+/// `value` gives, in the state compute programs read it in.
+fn depth(host: &Host, size: (u32, u32), value: impl Fn(u32, u32) -> f32) -> ID3D12Resource {
+    let description = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        Width: u64::from(size.0),
+        Height: size.1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        Format: DXGI_FORMAT(41),
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        ..Default::default()
+    };
+    let made = committed(
+        host,
+        &description,
+        D3D12_HEAP_TYPE_DEFAULT,
+        D3D12_RESOURCE_STATE_COPY_DEST,
+    );
+    let mut layout = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+    let mut total = 0_u64;
+    unsafe {
+        host.device().GetCopyableFootprints(
+            &raw const description,
+            0,
+            1,
+            0,
+            Some(&raw mut layout),
+            None,
+            None,
+            Some(&raw mut total),
+        );
+    }
+    let upload = buffer(
+        host,
+        total,
+        D3D12_HEAP_TYPE_UPLOAD,
+        D3D12_RESOURCE_STATE_GENERIC_READ,
+    );
+    let mut mapped: *mut c_void = std::ptr::null_mut();
+    unsafe { upload.Map(0, None, Some(&raw mut mapped)) }.unwrap();
+    let pitch = usize::try_from(layout.Footprint.RowPitch).unwrap();
+    for row in 0..size.1 {
+        for column in 0..size.0 {
+            let bytes = value(column, row).to_le_bytes();
+            let at = usize::try_from(row).unwrap() * pitch + usize::try_from(column).unwrap() * 4;
+            let place = unsafe { mapped.cast::<u8>().add(at) };
+            unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), place, 4) };
+        }
+    }
+    unsafe { upload.Unmap(0, None) };
+    let (_allocator, list) = open_list(host);
+    let mut destination = D3D12_TEXTURE_COPY_LOCATION {
+        pResource: ManuallyDrop::new(Some(made.clone())),
+        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+            SubresourceIndex: 0,
+        },
+    };
+    let mut source = D3D12_TEXTURE_COPY_LOCATION {
+        pResource: ManuallyDrop::new(Some(upload.clone())),
+        Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+            PlacedFootprint: layout,
+        },
+    };
+    let readable = transition(
+        &made,
+        D3D12_RESOURCE_STATE_COPY_DEST,
+        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+    );
+    unsafe { list.CopyTextureRegion(&raw const destination, 0, 0, 0, &raw const source, None) };
+    unsafe { list.ResourceBarrier(&[readable]) };
+    run(host, &list);
+    unsafe { ManuallyDrop::drop(&mut destination.pResource) };
+    unsafe { ManuallyDrop::drop(&mut source.pResource) };
+    made
+}
+
 /// A NaN, as a 16-bit float.
 const NAN_HALF: u16 = 0x7E00;
 
@@ -486,6 +732,56 @@ fn measures_pictures_on_the_card() {
     }
 }
 
+/// On WARP and the card, a picture of 128 by 72 measured with a depth of
+/// 64 by 36 whose upper third is 0, the sky: the two upper bands read every
+/// point sky and the picture's light there, a half, the bands below none;
+/// read once its list is waited for, a third of the points at a half on
+/// average; the same picture measured with no depth reads no sky.
+#[test]
+fn measures_the_sky_on_the_card() {
+    let _turn = CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    for (host, _) in hosts() {
+        let texture = picture(&host, (128, 72), |_, row| {
+            if row < 24 {
+                [ONE_HALF, ONE_HALF, ONE_HALF, 0x3C00]
+            } else {
+                [QUARTER_HALF, QUARTER_HALF, QUARTER_HALF, 0x3C00]
+            }
+        });
+        let ground = depth(&host, (64, 36), |_, row| if row < 12 { 0.0 } else { 0.5 });
+        let mut watch = Watch::default();
+        let (_allocator, list) = open_list(&host);
+        let shown = (&texture, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, 10);
+        let entry = watch
+            .record_with(&host, &list, (shown, Some((&ground, 41))), (1, 78, 4321))
+            .unwrap();
+        run(&host, &list);
+        watch.sent(Some(entry), None);
+        let read = watch.read(0);
+        assert_eq!(read.len(), 1);
+        let seen = read[0].sky.unwrap();
+        for band in &seen.bands[..2] {
+            assert_eq!(band.points, BAND_SAMPLES);
+            assert!((band.light - 192.0).abs() < 0.5, "{band:?}");
+        }
+        for band in &seen.bands[2..] {
+            assert_eq!(band.points, 0);
+            assert!(band.light.abs() < 1e-6);
+        }
+        assert!((seen.share() - 1.0 / 3.0).abs() < 1e-6);
+        assert!((seen.mean() - 0.5).abs() < 1e-3);
+        let (_allocator, list) = open_list(&host);
+        let entry = watch.record(&host, &list, shown, (1, 79, 4321)).unwrap();
+        run(&host, &list);
+        watch.sent(Some(entry), None);
+        let read = watch.read(0);
+        assert_eq!(read.len(), 1);
+        assert_eq!(read[0].sky, None);
+    }
+}
+
 /// On the card, measuring a 2560 by 1440 picture of 16-bit floats takes
 /// well under a tenth of a millisecond, timed by the card's own clock
 /// around the program, the best of five.
@@ -532,7 +828,10 @@ fn measuring_costs_little_on_the_card() {
             let (_allocator, list) = open_list(&host);
             unsafe { list.EndQuery(&queries, D3D12_QUERY_TYPE_TIMESTAMP, 0) };
             let shown = (&texture, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, 10);
-            assert!(measure_into(&made, &list, shown, (0, 0)));
+            assert_eq!(
+                measure_into(&made, &list, (shown, None), (0, 0)),
+                Some(false)
+            );
             unsafe { list.EndQuery(&queries, D3D12_QUERY_TYPE_TIMESTAMP, 1) };
             unsafe {
                 list.ResolveQueryData(&queries, D3D12_QUERY_TYPE_TIMESTAMP, 0, 2, &stamps, 0);

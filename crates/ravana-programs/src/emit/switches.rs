@@ -144,7 +144,9 @@ impl LoopLimit {
 /// `RAVANA_LDS_FIRST_THREAD` is `0`; node tests read their nodes where
 /// `RAVANA_BVH_BUILDER` is `1`, as the title's structure builder then runs,
 /// or `RAVANA_NODES_MISS` is `0`, and miss otherwise; NaNs and infinities
-/// in float colours and image stores made 0 unless `RAVANA_NAN_SCRUB` is
+/// in float colours and in image and typed buffer stores of float work
+/// made 0 unless `RAVANA_NAN_SCRUB` is `0`; legacy products whose sign of
+/// zero no use shows made as plain products unless `RAVANA_ZERO_SIGNS` is
 /// `0`. The loop limit keeps its default, as only a diagnostics build reads
 /// it.
 pub fn lower_switches(read: impl Fn(&str) -> Option<String>) -> LowerSwitches {
@@ -174,6 +176,7 @@ pub fn lower_switches(read: impl Fn(&str) -> Option<String>) -> LowerSwitches {
         start_masks: read("RAVANA_START_MASKS").as_deref() != Some("0"),
         section_joins: read("RAVANA_SECTION_JOINS").as_deref() != Some("0"),
         nan_scrub: read("RAVANA_NAN_SCRUB").as_deref() != Some("0"),
+        zero_signs: read("RAVANA_ZERO_SIGNS").as_deref() != Some("0"),
         node_tests: if one("RAVANA_BVH_BUILDER")
             || read("RAVANA_NODES_MISS").as_deref() == Some("0")
         {

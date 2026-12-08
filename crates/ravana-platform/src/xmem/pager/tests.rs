@@ -8,7 +8,7 @@ use std::sync::{Mutex, PoisonError};
 use ravana_sys::vm::{self, Placement};
 
 use super::arena::{Arena, Calls, first_fit, longest_free, slot_bits};
-use super::budget::{CATEGORIES, from_card, lower_to};
+use super::budget::{CATEGORIES, from_card, gpu_memory, lower_to};
 use super::{
     BREACHES, Count, GAME, Locked, ResourceMap, SECOND, Title, block_back, block_out, estimate,
     map_chunks, unmap_chunks,
@@ -316,6 +316,17 @@ fn the_card_gives_its_ratio() {
     let budget = from_card(6236 << 20, 7270 << 20, gib(10)).unwrap();
     assert_eq!(budget & 0xFFFF, 0);
     assert!(budget > 4400 << 20 && budget < 4440 << 20);
+}
+
+/// A Series X is set against the card by its GPU-optimal memory; a Series
+/// S keeps no memory apart for its GPU, so no card is set against it and
+/// the game keeps its pool budget.
+#[test]
+fn only_a_console_keeping_gpu_memory_apart_meets_the_card() {
+    use ravana_core::console::Console;
+    assert_eq!(gpu_memory(Console::SeriesX.title_memory()), Some(10 << 30));
+    assert_eq!(gpu_memory(Console::SeriesS.title_memory()), None);
+    assert_eq!(gpu_memory((0, 1 << 30)), None);
 }
 
 /// A block for texture levels goes out committed and aligned to its size,

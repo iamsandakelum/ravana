@@ -4,11 +4,17 @@
 //! first; a present goes only once everything before it, in every queue,
 //! has gone; and when nothing is free while a present waits, the oldest
 //! wait is passed by force, as the title would otherwise stand at its
-//! present for ever. The rules live here, generic over the work, so that
-//! tests can run them on a kind of work of their own.
+//! present for ever. A submission takes along what follows it of its own
+//! queue, and, when the work says so, the first entries of other queues
+//! that are free submissions given before the first present in the line,
+//! each queue it took from counted as being done until the group is, so
+//! that a signal or mapping put meanwhile goes behind it. The rules live
+//! here, generic over the work, so that tests can run them on a kind of
+//! work of their own.
 
 use std::cell::Cell;
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -20,6 +26,14 @@ thread_local! {
     /// Whether this thread must never wait for the line: the line's own
     /// thread and the threads it waits for.
     static NEVER_DRAIN: Cell<bool> = const { Cell::new(false) };
+
+    /// Whether this thread serves a line.
+    static SERVING: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Whether the calling thread serves a line, whose work it alone does.
+pub fn serves_here() -> bool {
+    SERVING.get()
 }
 
 /// Marks the calling thread as one that never waits for the line: a
@@ -77,6 +91,13 @@ pub trait LineWork: Send + Sized {
         Err(next)
     }
 
+    /// Whether this submission is offered, once what follows it of its own
+    /// queue is taken, the first entries of other queues that are free
+    /// submissions, [`LineWork::take_along`] deciding each.
+    fn joins_queues(&self) -> bool {
+        false
+    }
+
     /// Does the job; `forced` when what it stood at was not met.
     fn run(self, forced: bool);
 
@@ -97,6 +118,10 @@ pub trait LineWork: Send + Sized {
 
     /// Tells a submission the mark it needs, just before it is done.
     fn marked(&mut self, _mark: u64) {}
+
+    /// Tells the job a step took it out of the line to be done, before
+    /// anything is taken along into it.
+    fn taken_out(&mut self) {}
 }
 
 /// One entry of the line.
@@ -132,8 +157,9 @@ struct State<W> {
     entries: VecDeque<Entry<W>>,
     /// The next entry's number.
     next: u64,
-    /// The queue whose entry is being done now.
-    running: Option<usize>,
+    /// The queues whose entries are being done now: the one whose entry
+    /// was chosen, and those whose entries its group took along.
+    running: Vec<usize>,
     /// Looks asked for.
     asked: u64,
     /// The last ask a whole look has followed.
@@ -170,11 +196,70 @@ impl<W: LineWork> State<W> {
             .map_or(0, |&(_, mark)| mark)
     }
 
+    /// The highest floor of the queues being done.
+    fn running_floor(&self) -> u64 {
+        self.running
+            .iter()
+            .map(|&queue| self.floor(queue))
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// Whether `queue`'s work is being done.
+    fn runs(&self, queue: usize) -> bool {
+        self.running.contains(&queue)
+    }
+
     /// Raises `queue`'s floor to at least `mark`.
     fn raise(&mut self, queue: usize, mark: u64) {
         match self.floors.iter_mut().find(|(owner, _)| *owner == queue) {
             Some((_, floor)) => *floor = (*floor).max(mark),
             None => self.floors.push((queue, mark)),
+        }
+    }
+
+    /// The place of the entry a group joining other queues is offered
+    /// next: the first, in the line's order, numbered below `limit` and
+    /// before the first present in the line, that is the first entry of
+    /// its queue, of no queue in `passed`, and a free submission; a done
+    /// translation met on the way is turned into its parts first, and a
+    /// queue whose first entry is anything else joins `passed`.
+    fn head_to_offer(&mut self, limit: u64, passed: &mut Vec<usize>) -> Option<usize> {
+        loop {
+            let mut heads: Vec<usize> = Vec::new();
+            let mut done = None;
+            let mut found = None;
+            for (index, entry) in self.entries.iter().enumerate() {
+                if entry.number >= limit || entry.work.is_present() {
+                    break;
+                }
+                if heads.contains(&entry.queue) {
+                    continue;
+                }
+                heads.push(entry.queue);
+                if passed.contains(&entry.queue) {
+                    continue;
+                }
+                let condition = entry.work.condition();
+                if entry.work.is_placeholder() {
+                    if condition.is_some_and(|condition| W::is_met(&condition)) {
+                        done = Some(index);
+                        break;
+                    }
+                    passed.push(entry.queue);
+                    continue;
+                }
+                if entry.work.is_submission() && condition.is_none() {
+                    found = Some(index);
+                    break;
+                }
+                passed.push(entry.queue);
+            }
+            let Some(index) = done else {
+                return found;
+            };
+            let entry = self.entries.remove(index)?;
+            self.expand_at(index, entry);
         }
     }
 
@@ -214,6 +299,9 @@ pub struct SubmitLine<W> {
     moved: Condvar,
     /// Whether the oldest wait is passed by force when a present waits.
     forcing: bool,
+    /// Whether the serving thread is doing work it found free, from a step
+    /// that found some to a look that found nothing more.
+    busy: AtomicBool,
 }
 
 impl<W: LineWork> SubmitLine<W> {
@@ -224,7 +312,7 @@ impl<W: LineWork> SubmitLine<W> {
             state: Mutex::new(State {
                 entries: VecDeque::new(),
                 next: 0,
-                running: None,
+                running: Vec::new(),
                 asked: 0,
                 served: 0,
                 presents: 0,
@@ -234,7 +322,15 @@ impl<W: LineWork> SubmitLine<W> {
             work: Condvar::new(),
             moved: Condvar::new(),
             forcing,
+            busy: AtomicBool::new(false),
         }
+    }
+
+    /// Whether the line has work it can do without waiting for anything
+    /// more: its thread is doing work it found free, and has not yet
+    /// looked and found nothing more.
+    pub fn busy(&self) -> bool {
+        self.busy.load(Ordering::Acquire)
     }
 
     /// The state, locked.
@@ -270,9 +366,8 @@ impl<W: LineWork> SubmitLine<W> {
     /// queue can come in between.
     pub fn put_behind(&self, queue: usize, job: W, always: bool, now: impl FnOnce()) {
         let mut state = self.lock();
-        let behind = always
-            || state.running == Some(queue)
-            || state.entries.iter().any(|entry| entry.queue == queue);
+        let behind =
+            always || state.runs(queue) || state.entries.iter().any(|entry| entry.queue == queue);
         if behind {
             state.append(queue, job, 0);
         } else {
@@ -291,8 +386,7 @@ impl<W: LineWork> SubmitLine<W> {
         make: impl FnOnce(T) -> W,
     ) -> Option<T> {
         let mut state = self.lock();
-        let behind =
-            state.running == Some(queue) || state.entries.iter().any(|entry| entry.queue == queue);
+        let behind = state.runs(queue) || state.entries.iter().any(|entry| entry.queue == queue);
         if !behind {
             return Some(held);
         }
@@ -379,6 +473,66 @@ impl<W: LineWork> SubmitLine<W> {
         (state, mark, submissions)
     }
 
+    /// Takes along into `work`, the submission of `queue` being done, once
+    /// what follows it of its own queue is taken, the first entries of
+    /// other queues that are free submissions, as
+    /// [`State::head_to_offer`] finds them, one by one in the line's order,
+    /// until none is left: each taken out under the lock `state`, its
+    /// queue counted among those being done before the lock is let go for
+    /// the offer, so a signal or mapping put for it meanwhile goes behind
+    /// it; given back, it is put back where it was, its queue counted no
+    /// more unless it was before, and its queue passed over from then on.
+    /// The lock again, the highest of `mark` and the marks taken, and the
+    /// submissions taken along.
+    fn join_across<'a>(
+        &'a self,
+        mut state: MutexGuard<'a, State<W>>,
+        (queue, limit): (usize, u64),
+        work: &mut W,
+        mut mark: u64,
+    ) -> (MutexGuard<'a, State<W>>, u64, usize) {
+        let mut submissions = 0;
+        let mut passed = vec![queue];
+        while let Some(next) = state.head_to_offer(limit, &mut passed) {
+            let Some(entry) = state.entries.remove(next) else {
+                break;
+            };
+            let Entry {
+                number,
+                queue: from,
+                work: taken,
+                mark: taken_mark,
+            } = entry;
+            let counted = state.runs(from);
+            if !counted {
+                state.running.push(from);
+            }
+            drop(state);
+            let outcome = work.take_along(taken);
+            state = self.lock();
+            match outcome {
+                Ok(took_submission) => {
+                    mark = mark.max(taken_mark);
+                    submissions += usize::from(took_submission);
+                }
+                Err(back) => {
+                    if !counted {
+                        state.running.retain(|&running| running != from);
+                    }
+                    let entry = Entry {
+                        number,
+                        queue: from,
+                        work: back,
+                        mark: taken_mark,
+                    };
+                    state.entries.insert(next, entry);
+                    passed.push(from);
+                }
+            }
+        }
+        (state, mark, submissions)
+    }
+
     /// Waits until everything in the line that is free to run has been
     /// done; work put after the call may not be. Translations still going
     /// are waited for first, outside the lock. Returns at once on a thread
@@ -398,7 +552,7 @@ impl<W: LineWork> SubmitLine<W> {
             W::wait_until_free(condition);
         }
         let mut state = self.lock();
-        if state.entries.is_empty() && state.running.is_none() {
+        if state.entries.is_empty() && state.running.is_empty() {
             return;
         }
         state.asked += 1;
@@ -450,9 +604,11 @@ impl<W: LineWork> SubmitLine<W> {
     }
 
     /// Looks: steps among the entries numbered below `limit` until a step
-    /// finds nothing to do. Only one thread looks.
+    /// finds nothing to do, the line busy from the first step that finds
+    /// work until then. Only one thread looks.
     pub fn look(&self, limit: u64) {
         while self.step(limit) {}
+        self.busy.store(false, Ordering::Release);
     }
 
     /// The first entry of each queue below `limit`, whether a present is
@@ -501,12 +657,14 @@ impl<W: LineWork> SubmitLine<W> {
 
     /// One step: the first free head is taken out and done, a translation
     /// turned into its parts, a submission joined with what follows it of
-    /// its queue; whether anything was done.
+    /// its queue and, when it joins other queues, with their first entries
+    /// that are free submissions; whether anything was done.
     fn step(&self, limit: u64) -> bool {
         let (heads, present_waits) = self.heads(limit);
         let Some((number, forced)) = self.choose(&heads, present_waits) else {
             return false;
         };
+        self.busy.store(true, Ordering::Release);
         let mut state = self.lock();
         let Some(index) = state
             .entries
@@ -524,23 +682,31 @@ impl<W: LineWork> SubmitLine<W> {
             self.moved.notify_all();
             return true;
         }
-        state.running = Some(entry.queue);
+        state.running.clear();
+        state.running.push(entry.queue);
         let Entry {
             queue,
             mut work,
             mark,
             ..
         } = entry;
+        work.taken_out();
         if work.condition().is_some() && work.raises() {
             state.raise(queue, W::mark_later());
         }
-        let (state, mark, joined) = if work.is_submission() && !forced {
+        let joining = work.is_submission() && !forced;
+        let (state, mark, joined) = if joining {
             self.join(state, (queue, limit), &mut work, mark)
         } else {
             (state, mark, 0)
         };
-        let submissions = usize::from(work.is_submission()) + joined;
-        let floor = state.floor(queue);
+        let (state, mark, across) = if joining && work.joins_queues() {
+            self.join_across(state, (queue, limit), &mut work, mark)
+        } else {
+            (state, mark, 0)
+        };
+        let submissions = usize::from(work.is_submission()) + joined + across;
+        let floor = state.running_floor();
         drop(state);
         if submissions > 0 {
             work.marked(mark.max(floor));
@@ -548,7 +714,7 @@ impl<W: LineWork> SubmitLine<W> {
         let presents = usize::from(work.is_present());
         work.run(forced);
         let mut state = self.lock();
-        state.running = None;
+        state.running.clear();
         state.presents -= presents;
         state.submissions -= submissions;
         drop(state);
@@ -562,6 +728,7 @@ impl<W: LineWork> SubmitLine<W> {
     /// the title threads waiting.
     pub fn serve(&self) -> ! {
         never_drain_here();
+        SERVING.set(true);
         loop {
             let (asked, limit) = {
                 let mut state = self.lock();

@@ -8,7 +8,9 @@
 //! helpers awake a little while after their last job. The relay lands
 //! flights on helpers of its own, as the spec keeps threads for landing,
 //! so a landing never queues behind a submission's work nor it behind a
-//! landing.
+//! landing. A job begun to be waited for later goes to the helpers alone,
+//! never to a thread giving jobs together, and is run by its waiter when
+//! no helper took it by then.
 
 use std::collections::VecDeque;
 use std::ops::Range;
@@ -50,10 +52,26 @@ const TURNS_TO_YIELD: u32 = 16;
 /// A piece of work.
 pub type Job = Box<dyn FnOnce() + Send>;
 
+/// The jobs not taken yet.
+#[derive(Default)]
+struct Queues {
+    /// Jobs given together, which their giver takes too.
+    now: VecDeque<Job>,
+    /// Jobs begun to be waited for later, which only helpers take.
+    later: VecDeque<Job>,
+}
+
+impl Queues {
+    /// The next job for a helper: one given together first.
+    fn pop_any(&mut self) -> Option<Job> {
+        self.now.pop_front().or_else(|| self.later.pop_front())
+    }
+}
+
 /// The helpers' shared state.
 struct Helpers {
     /// The jobs not taken yet.
-    queue: Mutex<VecDeque<Job>>,
+    queue: Mutex<Queues>,
     /// Signalled when jobs come or hot mode begins.
     woken: Condvar,
     /// How many jobs are queued, read without the lock.
@@ -130,12 +148,13 @@ impl Helpers {
             && self.now().saturating_sub(self.busy.load(Ordering::Relaxed)) < hot
     }
 
-    /// The next job, taken from the queue.
+    /// The next job given together, taken from the queue.
     fn take(&self) -> Option<Job> {
         let job = self
             .queue
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
+            .now
             .pop_front()?;
         self.queued.fetch_sub(1, Ordering::AcqRel);
         Some(job)
@@ -157,7 +176,7 @@ impl Helpers {
                 }
             }
             let mut queue = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
-            if let Some(job) = queue.pop_front() {
+            if let Some(job) = queue.pop_any() {
                 self.queued.fetch_sub(1, Ordering::AcqRel);
                 return job;
             }
@@ -168,7 +187,7 @@ impl Helpers {
                 .woken
                 .wait(queue)
                 .unwrap_or_else(PoisonError::into_inner);
-            if let Some(job) = queue.pop_front() {
+            if let Some(job) = queue.pop_any() {
                 self.queued.fetch_sub(1, Ordering::AcqRel);
                 return job;
             }
@@ -222,7 +241,7 @@ fn started(kept: &'static OnceLock<Helpers>, count: usize, name: &str) -> &'stat
     let helpers = kept.get_or_init(|| {
         fresh = true;
         Helpers {
-            queue: Mutex::new(VecDeque::new()),
+            queue: Mutex::new(Queues::default()),
             woken: Condvar::new(),
             queued: AtomicUsize::new(0),
             holders: AtomicUsize::new(0),
@@ -287,7 +306,7 @@ fn run_on(helpers: &'static Helpers, jobs: Vec<Job>) {
         for job in jobs {
             let done = Done(Arc::clone(&countdown));
             helpers.queued.fetch_add(1, Ordering::AcqRel);
-            queue.push_back(Box::new(move || {
+            queue.now.push_back(Box::new(move || {
                 let _done = done;
                 job();
             }));
@@ -347,6 +366,229 @@ pub fn in_chunks(count: usize, chunk: usize, work: impl Fn(Range<usize>) + Send 
     run(jobs);
 }
 
+/// Ranges of numbers shared out between a thread and the helpers free to
+/// help it, [`spread`].
+struct Spread {
+    /// The work for each range.
+    work: Box<dyn Fn(Range<usize>) + Send + Sync>,
+    /// The numbers, from 0.
+    count: usize,
+    /// The numbers to a range.
+    chunk: usize,
+    /// The first number of the next range not taken.
+    next: AtomicUsize,
+    /// The ranges done.
+    done: Mutex<usize>,
+    /// Woken as the last range is done.
+    ended: Condvar,
+}
+
+impl Spread {
+    /// Takes ranges and does them until none is left, each counted done.
+    fn take_all(&self) {
+        loop {
+            let first = self.next.fetch_add(self.chunk, Ordering::Relaxed);
+            if first >= self.count {
+                break;
+            }
+            let range = first..first.saturating_add(self.chunk).min(self.count);
+            let _ = std::panic::catch_unwind(AssertUnwindSafe(|| (self.work)(range)));
+            let mut done = self.done.lock().unwrap_or_else(PoisonError::into_inner);
+            *done += 1;
+            if *done == self.count.div_ceil(self.chunk) {
+                self.ended.notify_all();
+            }
+        }
+    }
+
+    /// Waits until every range is done.
+    fn wait(&self) {
+        let ranges = self.count.div_ceil(self.chunk);
+        let mut done = self.done.lock().unwrap_or_else(PoisonError::into_inner);
+        while *done < ranges {
+            done = self
+                .ended
+                .wait(done)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+}
+
+/// Calls `work` with the ranges of `chunk` numbers below `count`, on this
+/// thread and on the helpers free to help it, each taking the next range
+/// when free, and returns once every range is done. The helpers' share is
+/// queued where only helpers take jobs, so no thread giving jobs together
+/// is ever held by it, and this thread takes ranges whatever the helpers
+/// do: a helper that comes late finds none left. For work begun on a
+/// helper, as [`later`] begins it.
+pub fn spread(count: usize, chunk: usize, work: impl Fn(Range<usize>) + Send + Sync + 'static) {
+    let chunk = chunk.max(1);
+    let ranges = count.div_ceil(chunk);
+    if ranges == 0 {
+        return;
+    }
+    let shared = Arc::new(Spread {
+        work: Box::new(work),
+        count,
+        chunk,
+        next: AtomicUsize::new(0),
+        done: Mutex::new(0),
+        ended: Condvar::new(),
+    });
+    let helpers = helpers();
+    let others = helpers.count.min(ranges - 1);
+    if others > 0 {
+        let mut queue = helpers.queue.lock().unwrap_or_else(PoisonError::into_inner);
+        for _ in 0..others {
+            let helping = Arc::clone(&shared);
+            helpers.queued.fetch_add(1, Ordering::AcqRel);
+            queue.later.push_back(Box::new(move || helping.take_all()));
+        }
+        drop(queue);
+        for _ in 0..others {
+            helpers.woken.notify_one();
+        }
+    }
+    shared.take_all();
+    shared.wait();
+}
+
+/// The work of a job begun to be waited for later, until a helper or its
+/// waiter takes it.
+type LaterWork<T> = Box<dyn FnOnce() -> T + Send>;
+
+/// What a job begun to be waited for later has given.
+enum Given<T> {
+    /// Nothing yet: it has not ended.
+    Not,
+    /// What it gave as it ended, until its waiter takes it.
+    Gave(T),
+    /// It ended in a panic, or its waiter took what it gave.
+    Nothing,
+}
+
+/// What a job begun to be waited for later and the thread running it
+/// share.
+struct LaterShared<T> {
+    /// The work, until a helper or the waiter takes it.
+    work: Mutex<Option<LaterWork<T>>>,
+    /// What it gave.
+    given: Mutex<Given<T>>,
+    /// Woken as it ends.
+    ended: Condvar,
+}
+
+impl<T> LaterShared<T> {
+    /// Runs the work here when nobody took it yet, what it gives kept and
+    /// its waiter woken; whether it ran here.
+    fn run(&self) -> bool {
+        let Some(work) = self
+            .work
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+        else {
+            return false;
+        };
+        let given =
+            std::panic::catch_unwind(AssertUnwindSafe(work)).map_or(Given::Nothing, Given::Gave);
+        *self.given.lock().unwrap_or_else(PoisonError::into_inner) = given;
+        self.ended.notify_all();
+        true
+    }
+}
+
+/// A job begun on the helpers to be waited for later.
+pub struct Later<T> {
+    /// What it shares with the thread running it.
+    shared: Arc<LaterShared<T>>,
+}
+
+impl<T> std::fmt::Debug for Later<T> {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("Later")
+            .field("ended", &self.ended())
+            .finish()
+    }
+}
+
+impl<T> Later<T> {
+    /// Whether it has ended.
+    pub fn ended(&self) -> bool {
+        !matches!(
+            *self
+                .shared
+                .given
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+            Given::Not
+        )
+    }
+
+    /// `look` given what it gave, when it has ended and gave something its
+    /// waiter has not taken yet, without waiting and leaving it for the
+    /// waiter; none otherwise.
+    pub fn peek<R>(&self, look: impl FnOnce(&T) -> R) -> Option<R> {
+        match &*self
+            .shared
+            .given
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+        {
+            Given::Gave(value) => Some(look(value)),
+            Given::Not | Given::Nothing => None,
+        }
+    }
+
+    /// What it gave, once it has ended: run on this thread when no helper
+    /// took it yet, else waited for; none when it panicked. Whether it ran
+    /// here beside.
+    pub fn wait(self) -> (Option<T>, bool) {
+        let here = self.shared.run();
+        let mut given = self
+            .shared
+            .given
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        while matches!(*given, Given::Not) {
+            given = self
+                .shared
+                .ended
+                .wait(given)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+        match std::mem::replace(&mut *given, Given::Nothing) {
+            Given::Gave(value) => (Some(value), here),
+            Given::Not | Given::Nothing => (None, here),
+        }
+    }
+}
+
+/// Begins `work` on a helper and returns at once, for its waiter to take
+/// what it gives later with [`Later::wait`]: queued where only helpers
+/// take jobs, behind those given together, and one helper woken. A thread
+/// giving jobs together never takes it, so a long job never holds a giver;
+/// its waiter runs it itself when no helper took it by then.
+pub fn later<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Later<T> {
+    let shared = Arc::new(LaterShared {
+        work: Mutex::new(Some(Box::new(work))),
+        given: Mutex::new(Given::Not),
+        ended: Condvar::new(),
+    });
+    let helpers = helpers();
+    let running = Arc::clone(&shared);
+    {
+        let mut queue = helpers.queue.lock().unwrap_or_else(PoisonError::into_inner);
+        helpers.queued.fetch_add(1, Ordering::AcqRel);
+        queue.later.push_back(Box::new(move || {
+            running.run();
+        }));
+    }
+    helpers.woken.notify_one();
+    Later { shared }
+}
+
 /// Hot mode held while a submission is prepared, spec 01 3.20.
 #[derive(Debug)]
 pub struct Hot(bool);
@@ -383,7 +625,84 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use super::{Job, each, helpers_for, hot, in_chunks, landers_for, run, run_landing};
+    use super::{
+        Job, each, helpers_for, hot, in_chunks, landers_for, later, run, run_landing, spread,
+    };
+
+    /// Work spread over the helpers free to help visits every number once
+    /// and returns only once all are done, its own thread taking ranges too;
+    /// a spread from inside a job begun to be waited for later does the
+    /// same.
+    #[test]
+    fn spread_work_visits_every_number_once() {
+        for count in [0_usize, 1, 7, 300, 1025] {
+            let seen: Arc<Vec<AtomicUsize>> =
+                Arc::new((0..count).map(|_| AtomicUsize::new(0)).collect());
+            let marks = Arc::clone(&seen);
+            spread(count, 16, move |range| {
+                for index in range {
+                    marks[index].fetch_add(1, Ordering::Relaxed);
+                }
+            });
+            assert!(seen.iter().all(|mark| mark.load(Ordering::Relaxed) == 1));
+        }
+        let inside = later(|| {
+            let total = Arc::new(AtomicUsize::new(0));
+            let adding = Arc::clone(&total);
+            spread(1000, 10, move |range| {
+                adding.fetch_add(range.len(), Ordering::Relaxed);
+            });
+            total.load(Ordering::Relaxed)
+        });
+        assert_eq!(inside.wait().0, Some(1000));
+    }
+
+    /// A job begun to be waited for later runs on a helper while its
+    /// beginner goes on, and its waiter takes what it gave once it ends;
+    /// one waited for while a helper still runs it is waited for, not run
+    /// twice; one that panics gives nothing and still lets its waiter go.
+    #[test]
+    fn later_jobs_run_aside_and_are_waited_for() {
+        let (go, gate) = std::sync::mpsc::channel::<()>();
+        let ran = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&ran);
+        let job = later(move || {
+            let _ = gate.recv();
+            counted.fetch_add(1, Ordering::Relaxed);
+            7_u32
+        });
+        assert!(!job.ended());
+        assert_eq!(ran.load(Ordering::Relaxed), 0);
+        go.send(()).unwrap();
+        let (given, _) = job.wait();
+        assert_eq!(given, Some(7));
+        assert_eq!(ran.load(Ordering::Relaxed), 1);
+        let (given, _) = later(|| -> u32 { panic!("a job that fails") }).wait();
+        assert_eq!(given, None);
+        let many: Vec<_> = (0..64_u32).map(|n| later(move || n * 2)).collect();
+        let sum: u32 = many.into_iter().filter_map(|job| job.wait().0).sum();
+        assert_eq!(sum, (0..64).map(|n| n * 2).sum());
+    }
+
+    /// A giver of jobs together never takes a job begun to be waited for
+    /// later: with every helper held, its jobs still end, and the later job
+    /// is run by its waiter.
+    #[test]
+    fn givers_leave_later_jobs_to_helpers_or_their_waiter() {
+        let job = later(|| 5_u32);
+        let ran = Arc::new(AtomicUsize::new(0));
+        let jobs = (0..3)
+            .map(|_| {
+                let ran = Arc::clone(&ran);
+                Box::new(move || {
+                    ran.fetch_add(1, Ordering::Relaxed);
+                }) as Job
+            })
+            .collect();
+        run(jobs);
+        assert_eq!(ran.load(Ordering::Relaxed), 3);
+        assert_eq!(job.wait().0, Some(5));
+    }
 
     /// Spec 01 case 20 with counts of our own: every job runs once, and
     /// the runner returns only once all have.

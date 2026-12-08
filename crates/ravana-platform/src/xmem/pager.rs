@@ -37,8 +37,8 @@
 //! small page is refused while the count stands at the budget. The peak is
 //! kept.
 //!
-//! The pool's budget is lowered when the card has less memory than the
-//! console the game sized it for.
+//! The pool's budget is lowered when the card has less memory than the GPU
+//! memory of a console that keeps it apart, the Series X (`budget`).
 //!
 //! A storage read still writing a block or an emptied small page keeps it
 //! from the free ones until it is done, as the pager's count of a block's
@@ -398,8 +398,9 @@ pub fn reserve(len: usize) -> Option<usize> {
 /// The arena `[base, base + len)` was reserved in the place of the pager's
 /// windows, for a pool of `pool` bytes: hand-outs come from it from now on,
 /// under a pool budget lowered for the card when it has less memory than
-/// the console, and no more by the arena's own count than the pool the
-/// game asked for or that budget, as the pool held no more pages.
+/// a Series X keeps for its GPU, and no more by the arena's own count than
+/// the pool the game asked for or that budget, as the pool held no more
+/// pages.
 pub fn open(base: usize, len: usize, pool: u64) {
     let pages = len / arena::PAGE;
     let mut arena_now = Arena::new(base, pages, GAME);

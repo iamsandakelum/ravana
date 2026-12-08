@@ -142,8 +142,11 @@ enum Build {
 /// What the checks found of the BCPack tables.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Tables {
-    /// Not imported.
+    /// Not imported, and this program carries none.
     Missing,
+    /// Not imported yet, but this program carries them, so a start copies
+    /// them in.
+    Carried,
     /// Imported: the tables Ravana knows.
     Known,
     /// Imported, but not the tables Ravana knows.
@@ -193,7 +196,10 @@ fn probe(config: &Config) -> Facts {
         home_refused: ravana_core::guard::ensure_writable(&config.home, config.game_dir.as_deref())
             .err()
             .map(|error| error.to_string()),
-        tables: tables(&config.data_dir().join(TABLES_FILE)),
+        tables: tables(
+            &config.data_dir().join(TABLES_FILE),
+            crate::tables::carried().is_some(),
+        ),
     }
 }
 
@@ -235,10 +241,15 @@ fn build(path: &Path) -> Build {
     }
 }
 
-/// Whether the BCPack tables at `path` are imported and unaltered.
-fn tables(path: &Path) -> Tables {
+/// Whether the BCPack tables at `path` are imported and unaltered, or, when
+/// they are not there, whether this program `carried` them.
+fn tables(path: &Path, carried: bool) -> Tables {
     let Ok(bytes) = std::fs::read(path) else {
-        return Tables::Missing;
+        return if carried {
+            Tables::Carried
+        } else {
+            Tables::Missing
+        };
     };
     let digest = Sha256::digest(&bytes)
         .iter()
@@ -536,9 +547,10 @@ fn card_text(card: &Adapter) -> Vec<Piece> {
     text
 }
 
-/// The graphics rows: the card the game runs on, the other cards, what
-/// the card's device supports against what Ravana needs, and the
-/// scheduling switch. Software cards are left out.
+/// The graphics rows: the card the game runs on, warned of when its
+/// driver is older than the oldest Ravana is known to work with, the other
+/// cards, what the card's device supports against what Ravana needs, and
+/// the scheduling switch. Software cards are left out.
 fn graphics_rows(cards: &Result<Vec<Adapter>, String>, scheduling: Option<u32>) -> Vec<Row> {
     let cards = match cards {
         Ok(cards) => cards,
@@ -555,9 +567,17 @@ fn graphics_rows(cards: &Result<Vec<Adapter>, String>, scheduling: Option<u32>) 
     };
     let chosen = preferred(cards);
     let mut rows = vec![match chosen {
-        Some((card, _)) if card.vendor == Vendor::Nvidia => {
-            Row::status(Mark::Done, "card", card_text(card))
-        }
+        Some((card, _)) if card.vendor == Vendor::Nvidia => match card.driver {
+            Some(version) if words::driver_too_old(&card.name, version) => {
+                let mut text = card_text(card);
+                text.push(plain(format!(
+                    ": update the driver to {} or newer",
+                    words::NVIDIA_LEAST
+                )));
+                Row::status(Mark::Warning, "card", text)
+            }
+            _ => Row::status(Mark::Done, "card", card_text(card)),
+        },
         Some((card, _)) => {
             let mut text = card_text(card);
             text.push(plain(": only NVIDIA cards are tested so far"));
@@ -883,7 +903,8 @@ fn home_row(home: &str, refused: Option<&str>) -> Row {
     }
 }
 
-/// The BCPack row: the tables imported and checked, missing, or changed.
+/// The BCPack row: the tables imported and checked, built into this
+/// program for a start to copy in, missing, or changed.
 fn tables_row(tables: Tables) -> Row {
     match tables {
         Tables::Known => Row::status(
@@ -891,20 +912,29 @@ fn tables_row(tables: Tables) -> Row {
             "BCPack",
             vec![plain("tables imported and checked")],
         ),
+        Tables::Carried => Row::status(
+            Mark::Done,
+            "BCPack",
+            vec![
+                plain("tables built into ravana.exe"),
+                dot(),
+                plain("a start copies them in"),
+            ],
+        ),
         Tables::Missing => Row::status(
             Mark::Warning,
             "BCPack",
             vec![
                 plain("not imported: streamed textures need the tables"),
                 dot(),
-                plain("ravana get bcpack FILE imports them"),
+                plain("ravana get bcpack downloads them"),
             ],
         ),
         Tables::Changed => Row::status(
             Mark::Failed,
             "BCPack",
             vec![plain(
-                "not the tables Ravana knows: ravana get bcpack FILE imports them again",
+                "not the tables Ravana knows: ravana get bcpack replaces them",
             )],
         ),
     }
@@ -1010,7 +1040,7 @@ pub(crate) mod tests {
                 "NVIDIA GeForce RTX 5070 Laptop GPU",
                 Vendor::Nvidia,
                 gib(7.7),
-                [32, 0, 15, 9144],
+                [32, 0, 16, 2147],
                 true,
                 vec![display()],
             ),
@@ -1116,6 +1146,35 @@ pub(crate) mod tests {
             })
     }
 
+    /// Tables this program carries read as done, a start copying them in;
+    /// an NVIDIA driver older than the oldest Ravana is known to work with
+    /// warns with the release to update to, and the README's PC's does not.
+    #[test]
+    fn words_carried_tables_and_old_drivers() {
+        let mut carried = fixture();
+        carried.tables = Tables::Carried;
+        let (mark, text) = row(&carried, "BCPack").unwrap();
+        assert_eq!(mark, Mark::Done);
+        assert!(
+            text.contains("tables built into ravana.exe · a start copies them in"),
+            "{text}"
+        );
+        let mut old = fixture();
+        if let Some(card) = old.cards.as_mut().ok().and_then(|cards| cards.first_mut()) {
+            card.driver = Some(DriverVersion([32, 0, 16, 1714]));
+        }
+        let (mark, text) = row(&old, "card").unwrap();
+        assert_eq!(mark, Mark::Warning);
+        assert!(
+            text.contains("driver 617.14: update the driver to 621.47 or newer"),
+            "{text}"
+        );
+        assert_eq!(
+            row(&fixture(), "card").map(|(mark, _)| mark),
+            Some(Mark::Done)
+        );
+    }
+
     /// The rows word the facts: memory in use of what is installed on a
     /// bar filled as far, an NVIDIA driver's release, the software card
     /// left out, no game a failure, and too little memory and commit, a
@@ -1144,7 +1203,7 @@ pub(crate) mod tests {
             row(&facts, "card"),
             Some((
                 Mark::Done,
-                String::from("NVIDIA GeForce RTX 5070 Laptop GPU · 7.7 GiB · driver 591.44")
+                String::from("NVIDIA GeForce RTX 5070 Laptop GPU · 7.7 GiB · driver 621.47")
             ))
         );
         let shown = lines(&facts);

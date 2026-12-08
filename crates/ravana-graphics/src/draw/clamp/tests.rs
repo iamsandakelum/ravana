@@ -324,7 +324,7 @@ fn keeps_budget_and_scratch_per_recording() {
         let spent = indirect.submitting();
         assert_eq!(spent[0], BUDGET);
         assert_eq!(spent[3], 4);
-        assert_eq!(indirect.submitting(), [0; 5]);
+        assert_eq!(indirect.submitting(), [0; super::BUDGET_LENGTH]);
         list.reset().unwrap();
         let kept = indirect
             .clamp_with(&host, list.list(), &clamp, &draws(&small, 1))
@@ -803,8 +803,8 @@ fn quiet_passes_run_what_the_dispatch_wrote() {
 }
 
 /// `RAVANA_CLAMP_MADE` runs every kind but mesh dispatches as made unset
-/// or with 1, only dispatches with `dispatches`, and none with `0` or any
-/// other text.
+/// or with 1, only dispatches with `dispatches`, every kind with `all`, and
+/// none with `0` or any other text.
 #[test]
 fn reads_which_kinds_run_as_made() {
     let kinds = [DRAW, INDEXED, DISPATCH, MESH];
@@ -812,7 +812,191 @@ fn reads_which_kinds_run_as_made() {
     assert_eq!(made(Some("1")), [true, true, true, false]);
     assert_eq!(made(None), [true, true, true, false]);
     assert_eq!(made(Some("dispatches")), [false, false, true, false]);
-    for switch in [Some("0"), Some(""), Some("2"), Some("Dispatches")] {
+    assert_eq!(made(Some("all")), [true; 4]);
+    for switch in [
+        Some("0"),
+        Some(""),
+        Some("2"),
+        Some("Dispatches"),
+        Some("All"),
+    ] {
         assert_eq!(made(switch), [false; 4], "{switch:?}");
     }
+}
+
+/// An execution reading its count from a pass's place runs what it runs
+/// reading the record alone, `RAVANA_CLAMP_EMPTY`: over dispatch records of
+/// two groups, none along X, one, none along Y and two along Y, each
+/// executed from its place once with its count and once without, both
+/// ways run five groups, the empty records skipped.
+#[test]
+fn counted_executions_run_what_the_records_run() {
+    use crate::draw::batch::{self, BatchClamp, COPIES, COUNT_BYTE, JOB_LIST_BYTES, JobList};
+    use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATE_COMMON;
+    let records = [[2, 1, 1], [0, 1, 1], [1, 1, 1], [3, 0, 1], [1, 2, 1]];
+    let flat: Vec<u32> = records
+        .iter()
+        .flat_map(|record| record.iter().copied().chain([0]))
+        .collect();
+    for (host, _) in hosts() {
+        let pass = BatchClamp::new(host.device(), widest(&host)).unwrap();
+        let (root, pipeline) = counter(&host);
+        let signature = dispatches(&host, 12);
+        let source = buffer(&host, Kind::Upload, 256, 0, &flat);
+        let table_memory = buffer(&host, Kind::Upload, JOB_LIST_BYTES, 0, &[]);
+        let destination = factory::make(&host, Kind::Unordered, batch::DESTINATION_BYTES).unwrap();
+        let budget = buffer(&host, Kind::Shared, 256, 0, &[0; 5]);
+        let tallies = [
+            buffer(&host, Kind::Shared, 256, 0, &[0]),
+            buffer(&host, Kind::Shared, 256, 0, &[0]),
+        ];
+        let copies: [u64; COPIES] = [source.gpu; COPIES];
+        let mut table = unsafe { JobList::new(table_memory.cpu, copies) };
+        let places: Vec<u64> = (0..records.len())
+            .map(|index| {
+                let offset = u64::try_from(index * 16).unwrap();
+                u64::from(table.slot_of(source.gpu, offset, DISPATCH).unwrap())
+            })
+            .collect();
+        let mut list = HostList::make(&host).unwrap();
+        batch::record(
+            list.list(),
+            &pass,
+            (&destination.resource, D3D12_RESOURCE_STATE_COMMON),
+            (copies, table_memory.gpu, budget.gpu),
+        );
+        unsafe { list.list().SetComputeRootSignature(&root) };
+        unsafe { list.list().SetPipelineState(&pipeline) };
+        for (counted, tally) in [true, false].into_iter().zip(&tallies) {
+            unsafe { list.list().SetComputeRootUnorderedAccessView(0, tally.gpu) };
+            for &place in &places {
+                let count = counted.then_some(&destination.resource);
+                let at = if counted {
+                    place + u64::from(COUNT_BYTE)
+                } else {
+                    0
+                };
+                unsafe {
+                    list.list().ExecuteIndirect(
+                        &signature,
+                        1,
+                        &destination.resource,
+                        place,
+                        count,
+                        at,
+                    );
+                }
+            }
+        }
+        ran(&host, &mut list);
+        assert_eq!(
+            (words(&tallies[0], 1), words(&tallies[1], 1)),
+            (vec![5], vec![5])
+        );
+    }
+}
+
+/// On the run's host, an execution joins the list's open run only as the
+/// runs' rules let it: none before a run opens; a title call or a
+/// recording since the run's last execution, another pipeline or kind,
+/// other bindings, and a pass the title's writes closed each keep it apart
+/// and close the run; one that follows the run's last with nothing
+/// between joins, and the next after it too.
+#[test]
+fn executions_join_runs_by_the_rules() {
+    use crate::draw::batch::RunRecord;
+    use crate::draw::binder::{Bind, Recorder};
+    use crate::draw::runs::{Apart, Captured, OpenRun, RUNS_TESTED};
+    let _turn = crate::tests::host::CARD
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    RUNS_TESTED.set(true);
+    let arguments = factory::make(host, Kind::Upload, 4096).unwrap();
+    let mut list = HostList::make(host).unwrap();
+    let recording = list.list().clone();
+    let prefix = [1, 2];
+    let record = RunRecord {
+        prefix: &prefix,
+        stride: 24,
+    };
+    let none = Captured::default();
+    let mut other = Captured::default();
+    other.bind(
+        false,
+        Bind::Table {
+            parameter: 3,
+            gpu: 0x40,
+        },
+    );
+    let asked = |offset: u64, writes: u64| (arguments.gpu, offset, MESH, writes);
+    assert_eq!(
+        list.indirect
+            .join_run(asked(0, 0), record, (7, &none), (1, 5)),
+        Err(Apart::Unopened)
+    );
+    let open = |list: &mut HostList, offset: u64, writes: u64| {
+        let (_, _, fits) = list
+            .indirect
+            .run_head(
+                host,
+                &recording,
+                &mut list.scratch,
+                asked(offset, writes),
+                (record, false),
+            )
+            .unwrap();
+        assert!(fits > 100);
+        list.indirect.run_opened(OpenRun {
+            pipeline: 7,
+            kind: MESH,
+            bound: Captured::default(),
+            pass: 0,
+            calls: 1,
+            recorded: 5,
+        });
+    };
+    let refused = [
+        ((7, &none), (3, 5), MESH, Apart::Called),
+        ((7, &none), (2, 6), MESH, Apart::Recorded),
+        ((8, &none), (2, 5), MESH, Apart::Other),
+        ((7, &none), (2, 5), DISPATCH, Apart::Other),
+        ((7, &other), (2, 5), MESH, Apart::Bound),
+    ];
+    for (index, (pipeline, counts, kind, apart)) in refused.into_iter().enumerate() {
+        let offset = u64::try_from(index * 16).unwrap();
+        open(&mut list, offset, 0);
+        let asked_kind = (arguments.gpu, offset + 512, kind, 0);
+        assert_eq!(
+            list.indirect.join_run(asked_kind, record, pipeline, counts),
+            Err(apart)
+        );
+        assert_eq!(
+            list.indirect
+                .join_run(asked(offset + 1024, 0), record, (7, &none), (2, 5)),
+            Err(Apart::Unopened)
+        );
+    }
+    open(&mut list, 2048, 0);
+    assert_eq!(
+        list.indirect
+            .join_run(asked(2064, 0), record, (7, &none), (2, 5)),
+        Ok(())
+    );
+    assert_eq!(
+        list.indirect
+            .join_run(asked(2080, 0), record, (7, &none), (3, 5)),
+        Ok(())
+    );
+    open(&mut list, 3072, 0);
+    assert_eq!(
+        list.indirect
+            .join_run(asked(3088, 1), record, (7, &none), (2, 5)),
+        Err(Apart::Pass)
+    );
+    RUNS_TESTED.set(false);
+    list.indirect.close(&recording);
+    ran(host, &mut list);
 }

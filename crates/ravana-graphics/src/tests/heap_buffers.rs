@@ -1,7 +1,9 @@
 //! Spec 06 3.20's heap buffer pass on the card: a view heap's buffer
 //! slots, as the slots made tell them, have their copies' ranges asked of
 //! the list once a frame, kept with `RAVANA_BUFFER_KEEP=1` while what they
-//! rest on stands; and a bench of the pass over many slots.
+//! rest on stands, and with `RAVANA_BUFFER_PASS_JOB=1` found by a job and
+//! asked where the pass began once the list's submission takes them; and a
+//! bench of the pass over many slots.
 
 use std::ffi::c_void;
 use std::time::{Duration, Instant};
@@ -11,7 +13,9 @@ use windows::core::Interface;
 
 use crate::descriptor::heap::{DescriptorHeap, create};
 use crate::descriptor::write::{shader_resource, view_at};
-use crate::draw::heap_pass::{KEEP_TESTED, buffer_pass, forget_heap, kept_counted, slot_made};
+use crate::draw::heap_pass::{
+    JOB_TESTED, KEEP_TESTED, buffer_pass, forget_heap, kept_counted, slot_made,
+};
 use crate::host::Host;
 use crate::list::host::{HostList, Step};
 use crate::object::{Object, S_OK, release};
@@ -101,6 +105,155 @@ fn sweeps_buffer_slots() {
     drop(list);
     forget_heap(heap);
     assert_eq!(unsafe { release::<Resource>(buffer) }, 0);
+    assert_eq!(unsafe { release::<DescriptorHeap>(views) }, 0);
+    drop(title);
+}
+
+/// The steps of `list` in order: each refresh's range, and each title
+/// copy as its first address with a length of 0.
+fn step_ranges(list: &HostList) -> Vec<(u64, u64)> {
+    list.steps()
+        .iter()
+        .filter_map(|step| match *step {
+            Step::Refresh { from, to, .. } => Some((from, to)),
+            Step::Copy { to, .. } => Some((to, 0)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// With the pass run as a job: the frame's first bind begins it and the
+/// list goes on, its steps untouched until its submission takes what the
+/// job found; then the ranges stand at the place among its steps where the
+/// pass began, between the title copies asked before and after it, as the
+/// pass in the call puts them, and the list has no job left; a second pass
+/// in the frame begins none; the pass in the call in the next frame asks
+/// the same range.
+#[test]
+fn buffer_pass_jobs_ask_their_ranges_where_they_began() {
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let views = view_heap(16);
+    let Some(host) = crate::host::host() else {
+        assert_eq!(unsafe { release::<DescriptorHeap>(views) }, 0);
+        return;
+    };
+    let heap = unsafe { Object::<DescriptorHeap>::state(views) };
+    let title = vec![0_u8; 8192];
+    let start = title.as_ptr().expose_provenance() as u64;
+    let buffer = buffer_at(start, 8192);
+    show(heap, 2, buffer);
+    crate::frame_begun();
+    JOB_TESTED.set(true);
+    let mut list = HostList::fresh(host).unwrap();
+    list.defer_copy(0x1000, 0x2000, 16);
+    assert!(buffer_pass(host, &mut list, heap));
+    assert!(list.has_coming());
+    assert_eq!(step_ranges(&list), [(0x1000, 0)]);
+    list.defer_copy(0x3000, 0x4000, 16);
+    assert!(!buffer_pass(host, &mut list, heap));
+    list.take_pass_finds();
+    assert!(!list.has_coming());
+    assert_eq!(
+        step_ranges(&list),
+        [(0x1000, 0), (start, start + 8192), (0x3000, 0)]
+    );
+    JOB_TESTED.set(false);
+    drop(list);
+    crate::frame_begun();
+    let mut inline = HostList::fresh(host).unwrap();
+    assert!(buffer_pass(host, &mut inline, heap));
+    assert!(!inline.has_coming());
+    assert_eq!(refreshed(&inline), [(start, start + 8192)]);
+    drop(inline);
+    forget_heap(heap);
+    assert_eq!(unsafe { release::<Resource>(buffer) }, 0);
+    assert_eq!(unsafe { release::<DescriptorHeap>(views) }, 0);
+    drop(title);
+}
+
+/// With the pass run as a job, the title letting its heap go while the
+/// job may still run leaves the job its heap: the list's submission still
+/// takes the heap's range, and the heap goes once both have let it go; a
+/// list reset with a job begun forgets it.
+#[test]
+fn buffer_pass_jobs_hold_their_heap() {
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let views = view_heap(16);
+    let Some(host) = crate::host::host() else {
+        assert_eq!(unsafe { release::<DescriptorHeap>(views) }, 0);
+        return;
+    };
+    let heap = unsafe { Object::<DescriptorHeap>::state(views) };
+    let title = vec![0_u8; 8192];
+    let start = title.as_ptr().expose_provenance() as u64;
+    let buffer = buffer_at(start, 8192);
+    show(heap, 5, buffer);
+    crate::frame_begun();
+    JOB_TESTED.set(true);
+    let mut reset = HostList::fresh(host).unwrap();
+    assert!(buffer_pass(host, &mut reset, heap));
+    assert!(reset.has_coming());
+    reset.reset().unwrap();
+    assert!(!reset.has_coming());
+    drop(reset);
+    crate::frame_begun();
+    let mut list = HostList::fresh(host).unwrap();
+    assert!(buffer_pass(host, &mut list, heap));
+    assert!(unsafe { release::<DescriptorHeap>(views) } <= 2);
+    list.take_pass_finds();
+    JOB_TESTED.set(false);
+    assert_eq!(refreshed(&list), [(start, start + 8192)]);
+    drop(list);
+    assert_eq!(unsafe { release::<Resource>(buffer) }, 0);
+    drop(title);
+}
+
+/// With the pass run as a job over enough slots that its looks spread over
+/// the helpers free to help: the ranges its list's submission takes are
+/// those the pass in the call asks in the next frame, each buffer's once.
+#[test]
+fn buffer_pass_jobs_spread_their_looks_and_ask_alike() {
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let views = view_heap(2048);
+    let Some(host) = crate::host::host() else {
+        assert_eq!(unsafe { release::<DescriptorHeap>(views) }, 0);
+        return;
+    };
+    let heap = unsafe { Object::<DescriptorHeap>::state(views) };
+    let title = vec![0_u8; 16 * 4096];
+    let start = title.as_ptr().expose_provenance() as u64;
+    let buffers: Vec<*mut c_void> = (0..16_u64)
+        .map(|n| buffer_at(start + n * 4096, 4096))
+        .collect();
+    for slot in 0..2048_u32 {
+        show(heap, slot, buffers[usize::try_from(slot % 16).unwrap()]);
+    }
+    let every: Vec<(u64, u64)> = (0..16_u64)
+        .map(|n| (start + n * 4096, start + (n + 1) * 4096))
+        .collect();
+    crate::frame_begun();
+    JOB_TESTED.set(true);
+    let mut list = HostList::fresh(host).unwrap();
+    assert!(buffer_pass(host, &mut list, heap));
+    list.take_pass_finds();
+    JOB_TESTED.set(false);
+    assert_eq!(refreshed(&list), every);
+    drop(list);
+    crate::frame_begun();
+    let mut inline = HostList::fresh(host).unwrap();
+    assert!(buffer_pass(host, &mut inline, heap));
+    assert_eq!(refreshed(&inline), every);
+    drop(inline);
+    forget_heap(heap);
+    for buffer in buffers {
+        assert_eq!(unsafe { release::<Resource>(buffer) }, 0);
+    }
     assert_eq!(unsafe { release::<DescriptorHeap>(views) }, 0);
     drop(title);
 }

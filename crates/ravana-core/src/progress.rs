@@ -1584,7 +1584,7 @@ mod tests {
                 vec![
                     plain("NVIDIA GeForce RTX 5070 Laptop GPU"),
                     (Tone::Quiet, String::from(" · ")),
-                    plain("driver 591.44"),
+                    plain("driver 621.47"),
                 ],
             )],
             stages: vec![Arc::new(shaders), Arc::new(book), Arc::new(pipelines)],
