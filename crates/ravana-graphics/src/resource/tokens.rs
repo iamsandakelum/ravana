@@ -6,8 +6,8 @@
 //! reads of the levels land in transient buffers of the layer's; once every
 //! byte of a buffer has landed, the worker that brought the last bytes
 //! detiles the levels it holds into upload memory and queues their upload
-//! into a texture made for that change, made there and then with
-//! `RAVANA_LEVELS_AHEAD=1` while the card has room, else by the drain that
+//! into a texture made for that change, made there and then while the
+//! card has room unless `RAVANA_LEVELS_AHEAD=0`, else by the drain that
 //! sends the upload; at the change's completion card
 //! copies bring over the levels it keeps from the token's texture, and the
 //! token shows the new texture from the drain that sends its copies. The
@@ -474,7 +474,7 @@ impl Layer {
     }
 
     /// The layer, the texture levels are uploaded into made by the worker
-    /// that detiled them when `ahead`, [`Layer::make_ahead`].
+    /// that detiled them when `ahead`, as `Layer::make_ahead` makes them.
     #[must_use]
     pub fn making_ahead(mut self, ahead: bool) -> Self {
         self.ahead = ahead;
@@ -1342,7 +1342,7 @@ pub struct Gauges {
 /// The run's layer, keeping complete textures unless
 /// `RAVANA_KEPT_LEVELS=0`, comparing the levels a kept texture answered
 /// with it at `RAVANA_KEPT_CHECK=1`, and making the textures levels go
-/// into where they were detiled at `RAVANA_LEVELS_AHEAD=1`; tokens are
+/// into where they were detiled unless `RAVANA_LEVELS_AHEAD=0`; tokens are
 /// handed out only with the card levels.
 static LAYER: LazyLock<Layer> = LazyLock::new(|| {
     Layer::new(KEPT_LEVELS.on())

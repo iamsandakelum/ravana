@@ -1122,11 +1122,11 @@ pub fn slot_made_with(
 /// then every range known, joined by copy and cut to the copy's end, asked
 /// of the list to be brought up to date at submission; the buffer objects
 /// behind the joined copies noted once each, by a set of their addresses.
-/// With `RAVANA_BUFFER_PASS_JOB=1` the slots are looked at by a job on a
-/// helper, the list going on, and the ranges are asked of it as its
+/// Unless `RAVANA_BUFFER_PASS_JOB=0`, the slots are looked at by a job on
+/// a helper, the list going on, and the ranges are asked of it as its
 /// submission is prepared, at the place among its steps where the pass
-/// began, [`job`]. Whether it ran, or began, the first time this frame
-/// for the heap.
+/// began, as `job` says. Whether it ran, or began, the first time this
+/// frame for the heap.
 pub fn buffer_pass(host: &Host, list: &mut HostList, heap: &DescriptorHeap) -> bool {
     let Some(state) = state_of(heap) else {
         return false;

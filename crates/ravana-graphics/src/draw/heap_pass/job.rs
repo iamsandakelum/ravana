@@ -1,4 +1,4 @@
-//! The heap buffer pass as a job, `RAVANA_BUFFER_PASS_JOB=1`. Begun at the
+//! The heap buffer pass as a job, unless `RAVANA_BUFFER_PASS_JOB=0`. Begun at the
 //! frame's first bind of a view heap's table of strides, the pass looks at
 //! the heap's buffer slots on a wide helper, the heap held meanwhile, while
 //! the binding list goes on with its calls; the looks of 1,024 slots or
@@ -38,8 +38,8 @@ thread_local! {
     pub(crate) static TESTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// Whether the buffer pass runs as a job, `RAVANA_BUFFER_PASS_JOB=1`; in
-/// tests only as the test on the thread says.
+/// Whether the buffer pass runs as a job, `RAVANA_BUFFER_PASS_JOB` on
+/// unless 0; in tests only as the test on the thread says.
 pub(super) fn on() -> bool {
     #[cfg(test)]
     {
