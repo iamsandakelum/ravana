@@ -1118,12 +1118,19 @@ fn leave(
 }
 
 /// Trims the exact copies' pool on `host`, drained while the PC is `short`
-/// of memory, and then at `now` lets go of the pooled lists no submission
+/// of memory, at `now` the spare scratch no list took in ten seconds,
+/// `crate::draw::scratch::trim_spare`, told when any went, and then lets
+/// go of the pooled lists no submission
 /// took in ten seconds, `crate::list::host::trim_pool`, told when any went
 /// with the lists made since the start, so lists made again after a trim
 /// show, and whether the PC was short.
 fn trim_pools(host: &Host, short: bool, now: u64) {
     crate::memory::exact::trim(host, short);
+    let scratch = crate::draw::scratch::trim_spare(now);
+    if scratch > 0 {
+        let (spare, total) = crate::draw::scratch::spare_figures();
+        tracing::info!(target: "d3d12", let_go_mib = scratch >> 20, spare_mib = spare >> 20, total_mib = total >> 20, "spare scratch no list took in ten seconds let go");
+    }
     let trimmed = crate::list::host::trim_pool(short, now);
     if trimmed > 0 {
         let (pooled, total) = crate::list::host::pooled();
