@@ -45,12 +45,12 @@ pub struct HostFacts {
     /// the heap read; 0 for none.
     pub null_slot: u32,
     /// The slots, from 0, a capped card's view heap keeps for the title's
-    /// own, the host's scratch slots lying past them whatever the title's
-    /// heap: a view index of a title slot at or past it, as a program
-    /// computes one into the heap or into a table starting among the
-    /// title's slots, reads the null slot rather than one of the slots the
-    /// host keeps there for itself; 0 for none, on a card that does not cap
-    /// its heaps.
+    /// own, a view of nothing at the slot past them and the host's scratch
+    /// slots past that whatever the title's heap: a view index of a title
+    /// slot at or past it, as a program computes one into the heap or into
+    /// a table starting among the title's slots, reads a view of nothing
+    /// rather than one of the slots the host keeps there for itself; 0 for
+    /// none, on a card that does not cap its heaps.
     pub title_slots: u32,
     /// The first title slot whose reads a program reports, where the host
     /// takes reports: the lanes of each wave that pick a view at or past
@@ -157,6 +157,16 @@ pub struct LowerSwitches {
     /// the host's float forms keep: the plain product, or the plain fused
     /// multiply-add, where its factors allow it.
     pub zero_signs: bool,
+    /// Whether the handle of a descriptor at a place no value of the
+    /// program moves is made once, at the program's start, and each view
+    /// index is clamped by one minimum: past the title slots a capped
+    /// card's heap shows to the slot of nothing that ends them, elsewhere
+    /// to the null slot.
+    pub handles_once: bool,
+    /// Whether a loop whose rounds its code states, from a constant to a
+    /// constant by a constant step, goes without the round counter that
+    /// stops a loop at the stage's limit.
+    pub counted_loops: bool,
     /// A pixel program's quad-mask form, for the draws the console limits
     /// to some pixels of each 2 by 2 quad: the row of the position the
     /// stage before writes, which the program takes its own in where its
@@ -200,6 +210,8 @@ impl Default for LowerSwitches {
             section_joins: true,
             nan_scrub: true,
             zero_signs: true,
+            handles_once: true,
+            counted_loops: true,
             quad_mask: None,
             colour_exports: ColourExports::default(),
             node_tests: NodeTests::Missed,

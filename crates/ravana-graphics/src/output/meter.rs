@@ -102,9 +102,18 @@ struct Counted {
 /// The title's presents counted so far.
 static COUNTED: Mutex<Option<Counted>> = Mutex::new(None);
 
+/// Whether a test has the meter speak as presents pass its seconds: none
+/// does unless it says, as the meter takes every part's counts when it
+/// speaks, so a test presenting beside another that reads counts it made
+/// would take them from under it.
+#[cfg(test)]
+pub(crate) static SPEAKS_TESTED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 /// Counts a present the title made at `now` in the meter and the
 /// launcher's live panel's vitals; once a second has passed the meter
-/// speaks, the caption of `window` (an address; 0 for none) following it.
+/// speaks, the caption of `window` (an address; 0 for none) following it,
+/// in tests only where one asks, `SPEAKS_TESTED`.
 pub fn count(now: Instant, window: usize) {
     let spoken = {
         let mut counted = COUNTED.lock().unwrap_or_else(PoisonError::into_inner);
@@ -124,6 +133,10 @@ pub fn count(now: Instant, window: usize) {
         spoken
     };
     if let Some(second) = spoken {
+        #[cfg(test)]
+        if !SPEAKS_TESTED.load(std::sync::atomic::Ordering::Relaxed) {
+            return;
+        }
         speak(&second, window);
     }
 }

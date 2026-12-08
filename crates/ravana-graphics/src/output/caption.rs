@@ -30,6 +30,11 @@ static PENDING: Mutex<Option<(usize, String)>> = Mutex::new(None);
 /// What sets the captions in place of `SetWindowTextW`, once one is given.
 static SETTER: Mutex<Option<Setter>> = Mutex::new(None);
 
+/// Held by a test while it parks captions one after another, so the
+/// caption thread sets none of them before the last is parked.
+#[cfg(test)]
+pub(crate) static PARKING: Mutex<()> = Mutex::new(());
+
 /// The caption at `fps` frames a second, `milliseconds` a frame and
 /// `draws` draws a frame.
 pub fn caption(fps: f64, milliseconds: f64, draws: f64) -> String {
@@ -90,6 +95,8 @@ fn set_window_text(window: usize, text: &str) -> bool {
 /// Sets the caption waiting, if any, with the setter given, else through
 /// the window's own text.
 fn set_pending() {
+    #[cfg(test)]
+    let _parking = PARKING.lock().unwrap_or_else(PoisonError::into_inner);
     let setter = SETTER
         .lock()
         .unwrap_or_else(PoisonError::into_inner)

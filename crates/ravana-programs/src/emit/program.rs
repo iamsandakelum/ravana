@@ -183,8 +183,8 @@ pub struct HeapAccess {
     pub non_uniform: bool,
     /// The resource properties the handle is annotated with.
     pub properties: [u32; 2],
-    /// Whether the index is known to be inside the view heap, so it needs
-    /// no clamp.
+    /// Whether the index is known to be inside its heap, so it needs no
+    /// clamp.
     pub bounded: bool,
 }
 
@@ -730,14 +730,16 @@ impl Program {
     }
 
     /// A handle to the descriptor at `index` of a heap, made in `block` as
-    /// `access` says. A sampler index is clamped to the last sampler a
-    /// program reaches; a view index not known to be inside the heap, to
-    /// the null slot when there is one.
+    /// `access` says. An index not known to be inside its heap is clamped:
+    /// a sampler index to the last sampler a program reaches, a view index
+    /// to the null slot when there is one.
     pub fn heap(&mut self, block: Block, index: Value, access: HeapAccess) -> Value {
-        let limit = if access.sampler {
+        let limit = if access.bounded {
+            None
+        } else if access.sampler {
             Some(LAST_SAMPLER)
         } else {
-            (!access.bounded && self.null_slot != 0).then_some(self.null_slot)
+            (self.null_slot != 0).then_some(self.null_slot)
         };
         let index = match limit {
             Some(limit) => self.at_most(block, index, limit),
