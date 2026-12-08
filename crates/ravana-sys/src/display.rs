@@ -90,6 +90,28 @@ pub struct Target {
     pub path: String,
 }
 
+/// What a display gives of who it is, as the plain values ravana-core's
+/// one constructor of a monitor's identity takes, read here once so the
+/// launcher and the game's process make one identity of a display.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Identity<'a> {
+    /// The name it goes by: Windows' name for it, else its EDID's; empty
+    /// without either.
+    pub name: &'a str,
+    /// Its maker and model as Windows knows them, such as `ACR091B`; empty
+    /// when neither its EDID nor its device path gives them.
+    pub product: String,
+    /// Its EDID's serial descriptor's text; empty without one.
+    pub serial: &'a str,
+    /// The serial number its EDID's base block gives.
+    pub number: Option<u32>,
+    /// The instance of its monitor device path, as [`Target::port`] reads
+    /// it.
+    pub port: &'a str,
+    /// Whether it is the PC's own panel, connected inside the PC.
+    pub built_in: bool,
+}
+
 impl Target {
     /// Its refresh rate in hertz, when known.
     pub fn hertz(&self) -> Option<f64> {
@@ -102,6 +124,23 @@ impl Target {
     /// ports; empty when its path has none.
     pub fn port(&self) -> &str {
         self.path.split('#').nth(2).unwrap_or_default()
+    }
+
+    /// What it gives of who it is, as [`Identity`] says.
+    pub fn identity(&self) -> Identity<'_> {
+        let edid = self.edid.as_ref();
+        Identity {
+            name: if self.name.is_empty() {
+                edid.map_or("", |edid| edid.name.as_str())
+            } else {
+                self.name.as_str()
+            },
+            product: self.product.as_ref().map_or_else(String::new, Product::id),
+            serial: edid.map_or("", |edid| edid.serial.as_str()),
+            number: edid.and_then(|edid| edid.number),
+            port: self.port(),
+            built_in: self.link == Link::Internal,
+        }
     }
 
     /// How it is wired, as variable refresh cares.

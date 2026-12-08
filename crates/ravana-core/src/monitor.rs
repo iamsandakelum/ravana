@@ -69,7 +69,9 @@ impl MonitorId {
     /// `built_in`. Its serial is the descriptor's letters, digits, dots,
     /// dashes and underscores, else the number in eight hex digits, and
     /// none without a maker and model to go with it; its port is kept as
-    /// [`MonitorId`] says.
+    /// [`MonitorId`] says. The one way a display's identity is made: the
+    /// launcher and the game's process both give it the plain values the
+    /// display's record gives, so both make one identity of a display.
     pub fn new(
         name: &str,
         product: &str,

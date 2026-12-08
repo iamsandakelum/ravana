@@ -7,7 +7,7 @@
 use ravana_core::graphics::RtxSeries;
 use ravana_core::monitor::{Mode, Monitor, MonitorId};
 use ravana_d3d::probe;
-use ravana_sys::display::{self, Link, Product};
+use ravana_sys::display;
 
 /// This PC, as the settings see it.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -87,15 +87,11 @@ pub(crate) fn monitors(vendor: u32) -> Vec<Monitor> {
 }
 
 /// The display `seen`, its variable refresh judged for a card of PCI
-/// vendor `vendor`: known by the name Windows gives it, else its EDID's.
+/// vendor `vendor`, its identity made by ravana-core's one constructor
+/// from the plain values its record gives, as the game's process makes it.
 fn monitor(seen: &display::Monitor, vendor: u32) -> Monitor {
     let target = &seen.target;
-    let edid = target.edid.as_ref();
-    let name = if target.name.is_empty() {
-        edid.map_or("", |edid| edid.name.as_str())
-    } else {
-        target.name.as_str()
-    };
+    let said = target.identity();
     let mode = |mode: display::Mode| Mode {
         width: mode.width,
         height: mode.height,
@@ -103,15 +99,12 @@ fn monitor(seen: &display::Monitor, vendor: u32) -> Monitor {
     };
     Monitor {
         id: MonitorId::new(
-            name,
-            &target
-                .product
-                .as_ref()
-                .map_or_else(String::new, Product::id),
-            edid.map_or("", |edid| edid.serial.as_str()),
-            edid.and_then(|edid| edid.number),
-            target.port(),
-            target.link == Link::Internal,
+            said.name,
+            &said.product,
+            said.serial,
+            said.number,
+            said.port,
+            said.built_in,
         ),
         device: seen.device.clone(),
         adapter: seen.adapter,
@@ -128,8 +121,105 @@ fn monitor(seen: &display::Monitor, vendor: u32) -> Monitor {
 #[cfg(test)]
 mod tests {
     use ravana_core::graphics::RtxSeries;
+    use ravana_core::monitor::MonitorId;
+    use ravana_sys::display::edid::{Edid, NVIDIA};
+    use ravana_sys::display::{self, Link, Modes, Product, Target};
 
-    use super::{Pc, monitors};
+    use super::{Pc, monitor, monitors};
+
+    /// A made-up display's record: `Studio 27` to Windows and its EDID, of
+    /// maker and model `ABC1234`, connected from outside on a made-up port,
+    /// its EDID giving no serial number.
+    fn record() -> display::Monitor {
+        display::Monitor {
+            device: String::from(r"\\.\DISPLAY2"),
+            place: (0, 0),
+            rotation: 0,
+            adapter: 0xA001,
+            primary: true,
+            target: Target {
+                size: (2560, 1440),
+                refresh: (144, 1),
+                link: Link::External,
+                name: String::from("Studio 27"),
+                product: Some(Product {
+                    maker: String::from("ABC"),
+                    code: 0x1234,
+                }),
+                technology: 10,
+                edid: Some(Edid {
+                    name: String::from("Studio 27"),
+                    ..Edid::default()
+                }),
+                path: String::from(
+                    r"\\?\DISPLAY#ABC1234#5&20b&0&UID7#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}",
+                ),
+            },
+            modes: Modes::default(),
+        }
+    }
+
+    /// The launcher's monitor and the identity ravana-core's one
+    /// constructor makes from the plain values a display's record gives, as
+    /// the game's process makes it, are one and read back from their text:
+    /// for a serial descriptor, a serial number alone, a port without
+    /// either, the PC's own panel, a display Windows gives no name, which
+    /// goes by its EDID's, and one without an EDID.
+    #[test]
+    fn the_launcher_and_the_game_make_one_id_of_a_display() {
+        let with = |change: fn(&mut display::Monitor)| {
+            let mut seen = record();
+            change(&mut seen);
+            seen
+        };
+        let cases = [
+            (
+                with(|seen| {
+                    seen.target.edid.as_mut().unwrap().serial = String::from("A1B2C3D4");
+                }),
+                "Studio 27 (ABC1234#A1B2C3D4)",
+            ),
+            (
+                with(|seen| seen.target.edid.as_mut().unwrap().number = Some(42)),
+                "Studio 27 (ABC1234#0000002A)",
+            ),
+            (record(), "Studio 27 (ABC1234@5&20b&0&UID7)"),
+            (
+                with(|seen| seen.target.link = Link::Internal),
+                "Studio 27 (ABC1234, built-in)",
+            ),
+            (
+                with(|seen| {
+                    seen.target.name.clear();
+                    seen.target.edid.as_mut().unwrap().name = String::from("Panel EDID");
+                }),
+                "Panel EDID (ABC1234@5&20b&0&UID7)",
+            ),
+            (
+                with(|seen| {
+                    seen.target.name.clear();
+                    seen.target.product = None;
+                    seen.target.edid = None;
+                }),
+                "@5&20b&0&UID7",
+            ),
+        ];
+        for (seen, text) in cases {
+            let said = seen.target.identity();
+            let game = MonitorId::new(
+                said.name,
+                &said.product,
+                said.serial,
+                said.number,
+                said.port,
+                said.built_in,
+            );
+            let launcher = monitor(&seen, NVIDIA).id;
+            assert_eq!(launcher, game, "{text}");
+            assert_eq!(launcher.to_string(), text);
+            assert_eq!(text.parse::<MonitorId>(), Ok(game), "{text}");
+        }
+    }
 
     /// A PC with a card of `gigabytes`.
     fn pc(gigabytes: u64) -> Pc {
@@ -192,7 +282,7 @@ mod tests {
     /// its native mode among its modes.
     #[test]
     fn reads_this_pcs_monitors() {
-        for monitor in monitors(ravana_sys::display::edid::NVIDIA) {
+        for monitor in monitors(NVIDIA) {
             let text = monitor.id.to_string();
             assert_eq!(text.parse().ok(), Some(monitor.id.clone()), "{text}");
             assert_eq!(
