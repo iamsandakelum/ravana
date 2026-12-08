@@ -68,6 +68,11 @@ static WATCH: Whole<2> = Whole::new();
 /// memory a second.
 static PASSES: Whole<3> = Whole::new();
 
+/// The write locks' closes on buffer objects handed to helpers a frame
+/// and the helpers' milliseconds a frame taking them, then those of the
+/// game's threads and of the submissions taking or waiting for them.
+static CLOSES: Whole<4> = Whole::new();
+
 /// The read-back objects' landings a frame and their milliseconds, then
 /// the closes of locks on them the game's threads judged a frame and their
 /// milliseconds.
@@ -260,6 +265,16 @@ pub fn passes_second(ms: f64, slots: f64, everywhere: f64) {
     }
 }
 
+/// Takes the write locks' closes on buffer objects handed to helpers a
+/// frame, `aside`, the helpers' milliseconds a frame taking them,
+/// `helper_ms`, and those of the game's threads and of the submissions
+/// taking or waiting for them, `(game_ms, line_ms)`.
+pub fn closes_second(aside: f64, helper_ms: f64, (game_ms, line_ms): (f64, f64)) {
+    if super::figures_shown() {
+        CLOSES.write(&[aside, helper_ms, game_ms, line_ms]);
+    }
+}
+
 /// Takes the read-back objects' landings a frame and their milliseconds,
 /// `(landings, ms)`, and the closes of locks on them the game's threads
 /// judged a frame and their milliseconds, `(closes, close_ms)`.
@@ -447,6 +462,21 @@ pub(super) struct Passes {
     pub everywhere: f64,
 }
 
+/// The write locks' closes on buffer objects handed to helpers, a frame.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub(super) struct Closes {
+    /// The closes handed to helpers.
+    pub aside: f64,
+    /// The helpers' milliseconds taking them.
+    pub helper_ms: f64,
+    /// The game's threads' milliseconds taking or waiting for them at a
+    /// lock or a release.
+    pub game_ms: f64,
+    /// The submissions' milliseconds taking or waiting for them before
+    /// their sends.
+    pub line_ms: f64,
+}
+
 /// The read-back objects' landings and the closes of locks on them, a
 /// frame.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -544,6 +574,8 @@ pub(super) struct Told {
     pub watch: Option<Watch>,
     /// The heap buffer passes.
     pub passes: Option<Passes>,
+    /// The write locks' closes on buffer objects handed to helpers.
+    pub closes: Option<Closes>,
     /// The read-back objects' landings.
     pub landings: Option<Landings>,
     /// The relay's landing of flights.
@@ -611,6 +643,14 @@ pub(super) fn gather() -> Told {
             slots,
             everywhere,
         }),
+        closes: CLOSES
+            .read()
+            .map(|[aside, helper_ms, game_ms, line_ms]| Closes {
+                aside,
+                helper_ms,
+                game_ms,
+                line_ms,
+            }),
         landings: LANDINGS
             .read()
             .map(|[count, ms, closes, close_ms]| Landings {

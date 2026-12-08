@@ -737,8 +737,11 @@ fn draws(
 /// submissions' queries, milliseconds a frame with the caller whose calls
 /// took most; the heap buffer passes' milliseconds a frame with the slots
 /// they looked at, and the memory table's moves over all memory a second,
-/// after each of which a pass by events looks at a sixteenth; the
-/// read-back objects' landings a frame and their
+/// after each of which a pass by events looks at a sixteenth; the write
+/// locks' closes on buffer objects handed to helpers a frame with the
+/// helpers' milliseconds, and the milliseconds the game's threads and the
+/// submissions took or waited for them; the read-back objects' landings a
+/// frame and their
 /// milliseconds, and the closes of locks on them the game's threads judged
 /// a frame with theirs; the relay's milliseconds a frame landing flights with the
 /// lag to their signals; the line's milliseconds a frame waiting while
@@ -769,6 +772,20 @@ fn off_line(panel: &mut Panel, told: &Told) {
         value(&format!("{:.1}", passes.everywhere), VALUE, " A SECOND")
     });
     panel.row("MOVES EVERYWHERE", everywhere);
+    let aside = told.closes.map_or_else(dash, |closes| {
+        value(
+            &format!("{:.1}", closes.aside),
+            VALUE,
+            &format!(" A FRAME · {:.1} MS", closes.helper_ms),
+        )
+    });
+    panel.row("CLOSES ASIDE", aside);
+    let waited = told.closes.map_or_else(dash, |closes| {
+        let mut right = milliseconds(closes.game_ms, tone(closes.game_ms));
+        right.push(span(&format!(" GAME · {:.1} MS LINE", closes.line_ms), DIM));
+        right
+    });
+    panel.row("CLOSES WAITED", waited);
     let landings = told.landings.map_or_else(dash, |landings| {
         value(
             &format!("{:.1}", landings.count),
@@ -877,6 +894,7 @@ pub(super) fn panel(figures: &Figures, beside: &[String]) -> Panel {
     }
     if told.watch.is_some()
         || told.passes.is_some()
+        || told.closes.is_some()
         || told.landings.is_some()
         || told.relay.is_some()
     {
@@ -1392,6 +1410,8 @@ mod tests {
 
     /// The work off the line as its lines told it: the write watch's calls
     /// with the caller that took most, the buffer passes with their slots,
+    /// the buffer objects' closes handed to helpers with the helpers' time
+    /// and the game's and the submissions' waits for them,
     /// the read-back landings and closes a frame with their milliseconds,
     /// the relay's
     /// landing with the lag to its signals, the waits with the most lists
@@ -1410,6 +1430,14 @@ mod tests {
             "31.5 MS · 45,757 SLOTS"
         );
         assert_eq!(joined(right_of(&told, "MOVES EVERYWHERE")), "0.4 A SECOND");
+        assert_eq!(
+            joined(right_of(&told, "CLOSES ASIDE")),
+            "68.2 A FRAME · 6.1 MS"
+        );
+        assert_eq!(
+            joined(right_of(&told, "CLOSES WAITED")),
+            "0.4 MS GAME · 0.6 MS LINE"
+        );
         assert_eq!(
             joined(right_of(&told, "READ-BACKS")),
             "20.4 A FRAME · 1.3 MS"

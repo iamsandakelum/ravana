@@ -278,10 +278,13 @@ enum Ahead {
     Tokens = 6,
     /// What the lists did to the book of ray-tracing structures sent.
     Structures = 7,
+    /// The uploads of the buffer objects' write locks' closes made so far
+    /// taken or waited for.
+    Closes = 8,
 }
 
 /// How many pieces [`AHEAD`] times.
-const AHEADS: usize = 8;
+const AHEADS: usize = 9;
 
 /// Since its line last spoke, the microseconds each piece of what goes
 /// ahead of a submission's lists took.
@@ -370,7 +373,7 @@ fn speak_ahead(frames: u64, _long: bool) {
     );
     let early_passes = crate::memory::sender::passes_taken();
     let aside = crate::memory::sender::aside();
-    tracing::info!(target: "host", aside, clamps_ms = ms(Ahead::Clamps), open_uses_ms = ms(Ahead::OpenUses), open_repeats = %open_repeats, objects_ms = ms(Ahead::Objects), objects_waited_ms = %objects_waited, feed_ms = ms(Ahead::Feed), feed_waited_ms = %feed_waited, allotments_ms = ms(Ahead::Allotments), registry_ms = ms(Ahead::Registry), tokens_ms = ms(Ahead::Tokens), structures_ms = ms(Ahead::Structures), early_passes, "what goes ahead of a submission's lists, a frame: the clamps' budgets, the buffer objects used under open locks taken and of those uses the ones repeating an object another list of the same preparation used, the objects' uploads and of them the wait for bytes other threads were taking, the fed heap's copies and of them the same wait, and the allotments' bytes sent, the texture registry's and the streamed levels' drains, and what the lists did to the book of ray-tracing structures sent with their top levels' tables filled; and the sender's passes between submissions that sent anything, in the second; with the sender doing all of the sending (RAVANA_SENDS_ASIDE), the objects' sweep alone, its pass promised in the fed heap's place, the waits its own and no allotments");
+    tracing::info!(target: "host", aside, clamps_ms = ms(Ahead::Clamps), open_uses_ms = ms(Ahead::OpenUses), open_repeats = %open_repeats, objects_ms = ms(Ahead::Objects), objects_waited_ms = %objects_waited, feed_ms = ms(Ahead::Feed), feed_waited_ms = %feed_waited, allotments_ms = ms(Ahead::Allotments), registry_ms = ms(Ahead::Registry), tokens_ms = ms(Ahead::Tokens), structures_ms = ms(Ahead::Structures), closes_ms = ms(Ahead::Closes), early_passes, "what goes ahead of a submission's lists, a frame: the clamps' budgets, the buffer objects used under open locks taken and of those uses the ones repeating an object another list of the same preparation used, the objects' uploads and of them the wait for bytes other threads were taking, the fed heap's copies and of them the same wait, and the allotments' bytes sent, the texture registry's and the streamed levels' drains, and what the lists did to the book of ray-tracing structures sent with their top levels' tables filled, and the buffer objects' closes made so far that helpers had not taken, taken or waited for (RAVANA_CLOSES_ASIDE); and the sender's passes between submissions that sent anything, in the second; with the sender doing all of the sending (RAVANA_SENDS_ASIDE), the objects' sweep alone, its pass promised in the fed heap's place, the waits its own and no allotments");
 }
 
 /// Sends what goes up ahead of a submission's lead-ins on `host`, the
@@ -823,9 +826,11 @@ impl Run {
         landing.land(host);
     }
 
-    /// What goes ahead of its lists on `host` before their lead-ins: what
-    /// each list did to the book of ray-tracing structures, sent in the
-    /// order they go to the queue; each list's budget of clamps, the buffer
+    /// What goes ahead of its lists on `host` before their lead-ins: the
+    /// uploads of the buffer objects' write locks' closes made so far,
+    /// taken or waited for; what each list did to the book of ray-tracing
+    /// structures, sent in the order they go to the queue; each list's
+    /// budget of clamps, the buffer
     /// objects its lists used under open locks, each taken once for all of
     /// them, or once for each list with `RAVANA_OPEN_USES_ONCE=0`, the
     /// repeats counted either way, and the registry's and the streamed
@@ -834,6 +839,7 @@ impl Run {
         &mut self,
         host: &Host,
     ) -> (Option<HostList>, Option<crate::resource::tokens::Drained>) {
+        timed_ahead(Ahead::Closes, crate::memory::uploaded::closes_ahead);
         timed_ahead(Ahead::Structures, || self.send_structures());
         timed_ahead(Ahead::Clamps, || {
             for side in &self.sides {
