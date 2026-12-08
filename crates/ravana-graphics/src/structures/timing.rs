@@ -9,9 +9,10 @@
 //! ([`learnt`]); a chunk past 100 ms halves the frame's share of structure
 //! work for 10 s and is told with what it held; and a chunk of one build
 //! past 250 ms keeps that build's title address from being built again for
-//! the run ([`quarantined`]), the instances naming it naming none. A list
-//! reset without having run leaves its stamps unwritten, which read as
-//! none.
+//! the run ([`quarantined`]), the instances naming it naming none. Chunks
+//! past 250 ms are counted and the longest measured kept, for the
+//! structures' line. A list reset without having run leaves its stamps
+//! unwritten, which read as none.
 
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -57,8 +58,12 @@ static HALVED: Mutex<Option<Instant>> = Mutex::new(None);
 /// The title addresses never built again.
 static QUARANTINED: Mutex<Option<HashSet<u64>>> = Mutex::new(None);
 
-/// Chunks measured past [`SLOW`] and addresses quarantined since the start.
-static COUNTS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+/// Chunks measured past [`SLOW`], addresses quarantined and chunks measured
+/// past [`STUCK`] since the start.
+static COUNTS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// The longest chunk measured since the start, in nanoseconds.
+static LONGEST: AtomicU64 = AtomicU64::new(0);
 
 /// Heaps given back.
 static SLABS: Mutex<Vec<Slab>> = Mutex::new(Vec::new());
@@ -227,9 +232,11 @@ fn made(host: &Host) -> Option<Slab> {
 
 /// Weighs `chunk`, measured at `measured` nanoseconds: learnt from where
 /// its estimate is large enough, halving the frame's share where it ran
-/// past [`SLOW`], and quarantining its build's address where it holds one
-/// alone and ran past [`STUCK`].
+/// past [`SLOW`], counted where it ran past [`STUCK`], quarantining its
+/// build's address where it holds one alone, and kept where it is the
+/// longest yet.
 fn weigh(chunk: &Chunk, measured: u64) {
+    LONGEST.fetch_max(measured, Ordering::Relaxed);
     if chunk.nanos >= LEARNT_FROM {
         let ratio = u128::from(measured) * u128::from(THOUSAND) / u128::from(chunk.nanos);
         let ratio = u64::try_from(ratio).unwrap_or(u64::MAX).max(THOUSAND);
@@ -243,6 +250,9 @@ fn weigh(chunk: &Chunk, measured: u64) {
         let count = COUNTS[0].fetch_add(1, Ordering::Relaxed) + 1;
         let held = chunks::manifest(chunk.number).unwrap_or_default();
         tracing::warn!(target: "d3d12", ms = took.as_millis(), estimated_ms = chunk.nanos / 1_000_000, count, %held, "a chunk of structure work kept the card past 100 ms: the frame's share of structure work is halved for 10 s");
+    }
+    if took > STUCK {
+        COUNTS[2].fetch_add(1, Ordering::Relaxed);
     }
     if let Some(at) = chunk.alone.filter(|_| took > STUCK) {
         let newly = QUARANTINED
@@ -281,14 +291,21 @@ pub(super) fn quarantined(at: u64) -> bool {
         .is_some_and(|addresses| addresses.contains(&at))
 }
 
-/// The learnt ratio in thousandths, the chunks measured past 100 ms and
-/// the addresses quarantined since the start.
-pub(super) fn figures() -> (u64, u64, u64) {
+/// The learnt ratio in thousandths, the chunks measured past 100 ms, the
+/// addresses quarantined and the chunks measured past 250 ms since the
+/// start.
+pub(super) fn figures() -> (u64, u64, u64, u64) {
     (
         LEARNT.load(Ordering::Relaxed),
         COUNTS[0].load(Ordering::Relaxed),
         COUNTS[1].load(Ordering::Relaxed),
+        COUNTS[2].load(Ordering::Relaxed),
     )
+}
+
+/// The longest chunk measured since the start, in nanoseconds.
+pub(super) fn longest() -> u64 {
+    LONGEST.load(Ordering::Relaxed)
 }
 
 #[cfg(test)]

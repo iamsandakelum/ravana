@@ -78,6 +78,10 @@ mod timing;
 mod top;
 
 #[cfg(test)]
+mod ledger;
+#[cfg(test)]
+mod replay;
+#[cfg(test)]
 mod tests;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -552,38 +556,45 @@ pub fn build(list: usize, jobs: Vec<Job>, rehydrate: bool) {
         crate::output::meter::add_speaker(speak);
     }
     at_place(list, move |host, current| {
-        let (quarantined, jobs): (Vec<Job>, Vec<Job>) = jobs
-            .into_iter()
-            .partition(|job| timing::quarantined(job.destination));
-        for job in &quarantined {
-            refuse(current, job.destination, Refusal::Quarantined);
-        }
-        let (earlier, now, costly) = budget::split(
-            (jobs, rehydrate),
-            &mut Calling {
-                host,
-                list: current,
-            },
-        );
-        for job in &costly {
-            refuse_costly(current, job);
-        }
-        let (rehydrates, builds): (Vec<_>, Vec<_>) = earlier
-            .into_iter()
-            .partition(|(_, rehydrated, _)| *rehydrated);
-        for (waited, rehydrated) in [(builds, false), (rehydrates, true)] {
-            if !waited.is_empty() {
-                let given = waited
-                    .iter()
-                    .map(|(job, _, frozen)| (job, frozen.as_ref()))
-                    .collect();
-                record_given(host, current, given, rehydrated);
-            }
-        }
-        if !now.is_empty() {
-            record_jobs(host, current, &now, rehydrate);
-        }
+        called(host, current, jobs, rehydrate);
     });
+}
+
+/// Records on `current` of `host` what a call asking `jobs`, rehydrates
+/// when `rehydrate`, gives the card, as [`build`] tells: the quarantined
+/// refused, the rest split by the frame's budget.
+fn called(host: &Host, current: &mut HostList, jobs: Vec<Job>, rehydrate: bool) {
+    let (quarantined, jobs): (Vec<Job>, Vec<Job>) = jobs
+        .into_iter()
+        .partition(|job| timing::quarantined(job.destination));
+    for job in &quarantined {
+        refuse(current, job.destination, Refusal::Quarantined);
+    }
+    let (earlier, now, costly) = budget::split(
+        (jobs, rehydrate),
+        &mut Calling {
+            host,
+            list: current,
+        },
+    );
+    for job in &costly {
+        refuse_costly(current, job);
+    }
+    let (rehydrates, builds): (Vec<_>, Vec<_>) = earlier
+        .into_iter()
+        .partition(|(_, rehydrated, _)| *rehydrated);
+    for (waited, rehydrated) in [(builds, false), (rehydrates, true)] {
+        if !waited.is_empty() {
+            let given = waited
+                .iter()
+                .map(|(job, _, frozen)| (job, frozen.as_ref()))
+                .collect();
+            record_given(host, current, given, rehydrated);
+        }
+    }
+    if !now.is_empty() {
+        record_jobs(host, current, &now, rehydrate);
+    }
 }
 
 /// A call's jobs weighed and kept on the list it records on (`budget`).
@@ -1653,6 +1664,10 @@ fn placed(
     let standing = (!rehydrate && job.flags & UPDATE != 0)
         .then(|| updatable(list, job.source, (top, flags, shape)))
         .flatten();
+    #[cfg(test)]
+    if let Some((source, stamp)) = &standing {
+        ledger::note(list.number(), false, (source.slot(), *stamp));
+    }
     let alike = top && standing.is_none() && over_alike(list, job.destination, flags, shape);
     let in_place = standing.is_some() && job.source == job.destination;
     let kept = standing
@@ -2388,6 +2403,8 @@ fn record_copy(host: &Host, list: &mut HostList, (to, from): (u64, u64), compact
         refuse(list, to, Refusal::NoSource);
         return;
     };
+    #[cfg(test)]
+    ledger::note(list.number(), false, (source.range.slot(), source.stamp));
     let compacted = compact.then(|| compacted_len(&source)).flatten();
     if compact && compacted.is_none() {
         COUNTS[UNCOMPACTED].fetch_add(1, Ordering::Relaxed);
@@ -2548,8 +2565,9 @@ fn speak_levels_and_given(counts: &[u64; 22]) {
 /// ranges from and to and those made as clones for want of a compacted
 /// size, the compactions of Ravana's own with their bytes, those not
 /// built by why, with the cost budget the ratio in thousandths the card's
-/// measured time taught, the chunks it measured past 100 ms and the
-/// addresses quarantined (`timing`), those in the book, the buffers they
+/// measured time taught, the chunks it measured past 100 ms, the
+/// addresses quarantined, the chunks past 250 ms and the longest chunk
+/// (`timing`), those in the book, the buffers they
 /// lie in, the scratch made and kept and the title's blocks of structure
 /// memory;
 /// then the levels recorded with the top levels' counts and what the
@@ -2564,7 +2582,7 @@ fn speak(_frames: u64, long: bool) {
         .each_ref()
         .map(|count| count.load(Ordering::Relaxed));
     let (nameless, _) = instances::missed();
-    let (learnt_thousandths, slow_chunks, quarantined) = timing::figures();
+    let (learnt_thousandths, slow_chunks, quarantined, stuck_chunks) = timing::figures();
     let (standing, blocks_bytes) = {
         let book = BOOK.lock().unwrap_or_else(PoisonError::into_inner);
         let blocks = BLOCKS.lock().unwrap_or_else(PoisonError::into_inner);
@@ -2614,6 +2632,8 @@ fn speak(_frames: u64, long: bool) {
         learnt_thousandths,
         slow_chunks,
         quarantined,
+        stuck_chunks,
+        longest_chunk_ms = timing::longest() / 1_000_000,
         standing,
         bound_built,
         bound_empty,
