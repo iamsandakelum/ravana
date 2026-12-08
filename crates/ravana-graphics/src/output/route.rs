@@ -7,7 +7,7 @@
 //! desktop does not compose, or composed by the desktop first. A route
 //! taken in full screen is kept, by the monitor's identity, in the cache
 //! folder's routes file for the launch screen, written on a thread of its
-//! own.
+//! own, and every look is told to the panels' picture rows.
 
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::Graphics::Direct3D12::ID3D12Device;
@@ -105,6 +105,12 @@ impl Route {
         };
         let way = way(showing, &output, &description);
         let direct = way.direct();
+        super::overlay::screen::tell(super::overlay::screen::Screen {
+            name: screen.name.clone(),
+            size: screen.size,
+            refresh: screen.refresh,
+            direct,
+        });
         let known = self
             .logged
             .as_ref()

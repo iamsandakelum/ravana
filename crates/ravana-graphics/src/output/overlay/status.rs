@@ -26,6 +26,7 @@ use super::panel::{
     CRIMSON, Colour, DIM, EMBER, GOLD, LABEL, Line, Panel, SAND, SAPPHIRE, Span, VALUE, label_of,
     span, value,
 };
+use super::screen::Screen;
 use super::sheets::Output;
 use crate::output::costs::Part;
 
@@ -396,14 +397,21 @@ const fn tracing_name(setting: RayTracing) -> &'static str {
     }
 }
 
-/// Adds how the picture is made: the output, the upscaler that runs and
-/// the size it draws the scene at, frame generation and ray tracing.
-fn picture(panel: &mut Panel, output: Option<Output>) {
+/// Adds how the picture is made and where it goes: the output and its
+/// shape, the monitor frames go to, its mode and their route, as `screen`
+/// last told it, the upscaler that runs and the size it draws the scene
+/// at, frame generation and ray tracing.
+fn picture(panel: &mut Panel, output: Option<Output>, screen: Option<&Screen>) {
     let effective = crate::effective::effective();
     let size = output.map_or_else(dash, |output| {
         value(&format!("{}X{}", output.width, output.height), VALUE, "")
     });
     panel.row("OUTPUT", size);
+    super::screen::rows(
+        panel,
+        screen,
+        output.map(|output| (output.width, output.height)),
+    );
     let upscaling = effective.upscaling.runs;
     panel.row("UPSCALER", value(&upscaler(upscaling), VALUE, ""));
     panel.row(
@@ -619,7 +627,7 @@ pub(super) fn full(sources: Sources<'_>) -> Panel {
     console(&mut panel, sources.machine);
     panel.rank(RANKS[3]);
     panel.heading("PICTURE");
-    picture(&mut panel, sources.output);
+    picture(&mut panel, sources.output, sources.figures.screen.as_ref());
     panel.rank(RANKS[0]);
     panel.heading("GPU");
     card(&mut panel, sources.figures, summary, sources.second);
@@ -784,6 +792,7 @@ mod tests {
             ],
             left: 0,
             warming: None,
+            screen: None,
         }
     }
 
@@ -855,6 +864,10 @@ mod tests {
                 "CONSOLE",
                 "BUILD",
                 "OUTPUT",
+                "SHAPE",
+                "MONITOR",
+                "MODE",
+                "ROUTE",
                 "UPSCALER",
                 "RESOLUTION DRAWN",
                 "FRAME GENERATION",

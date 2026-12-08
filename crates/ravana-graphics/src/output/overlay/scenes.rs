@@ -13,6 +13,7 @@ use super::extended::{self, Line, PART_NAMES, Second};
 use super::figures::{Figures, Lists, Machine, Memory, Pool, Preparing};
 use super::frames::Summary;
 use super::panel::Panel;
+use super::screen::Screen;
 use super::sheets::Output;
 use super::status::{self, History, Sources};
 use super::told::{Asked, Holds, Pacing, Queues, Rays, Scratch, Sends, Staged, Told};
@@ -163,6 +164,18 @@ pub(super) fn figures() -> Figures {
         ],
         left: 0,
         warming: None,
+        screen: Some(screen()),
+    }
+}
+
+/// The display the reference laptop's frames go to: its own panel, frames
+/// straight out to it.
+pub(super) fn screen() -> Screen {
+    Screen {
+        name: String::from("NE160QDM-NZC"),
+        size: (2_560, 1_600),
+        refresh: 240,
+        direct: true,
     }
 }
 
@@ -240,6 +253,8 @@ pub(super) fn more_beside(beside: &[String]) -> Panel {
         busy: Some(62.0),
         frame: summary().rate.map(|(_, mean)| mean),
         told: told(),
+        screen: Some(screen()),
+        output: Some((2_560, 1_600)),
     };
     extended::panel(&figures, beside)
 }

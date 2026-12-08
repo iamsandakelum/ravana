@@ -470,7 +470,7 @@ fn asked_size(text: &str) -> Result<Option<Resolution>, String> {
 /// A refresh rate as `[game] refresh` writes it: whole hertz, or text.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(untagged)]
-enum RateText {
+enum RefreshText {
     /// Whole hertz.
     Whole(u32),
     /// Text: `auto`, or whole hertz.
@@ -480,18 +480,18 @@ enum RateText {
 /// A refresh rate `[game] refresh` gives: none for `auto` or 0, the
 /// desktop's.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
-#[serde(try_from = "RateText")]
+#[serde(try_from = "RefreshText")]
 struct AskedRate(Option<u32>);
 
-impl TryFrom<RateText> for AskedRate {
+impl TryFrom<RefreshText> for AskedRate {
     type Error = String;
 
     /// Reads a number as whole hertz, 0 as none, and text as
     /// [`asked_hertz`] does.
-    fn try_from(rate: RateText) -> Result<Self, Self::Error> {
+    fn try_from(rate: RefreshText) -> Result<Self, Self::Error> {
         match rate {
-            RateText::Whole(hertz) => Ok(Self((hertz > 0).then_some(hertz))),
-            RateText::Text(text) => asked_hertz(&text).map(Self),
+            RefreshText::Whole(hertz) => Ok(Self((hertz > 0).then_some(hertz))),
+            RefreshText::Text(text) => asked_hertz(&text).map(Self),
         }
     }
 }

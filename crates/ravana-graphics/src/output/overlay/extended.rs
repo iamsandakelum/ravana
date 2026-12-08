@@ -33,6 +33,7 @@ use super::figures::{Lists, Memory};
 use super::panel::{
     Colour, DIM, EMBER, GOLD, LABEL, MAROON, Panel, Part, SAND, SAPPHIRE, Span, VALUE, span, value,
 };
+use super::screen::Screen;
 use super::told::{Asked, Holds, Pacing, Queues, Rays, Scratch, Sends, Staged, Told, WHY_NAMES};
 use crate::output::costs::PARTS;
 use crate::video::VideoMemory;
@@ -61,6 +62,10 @@ const ROOM_LONG_MS: f64 = 1.0;
 /// a frame, the two queues, the draws, the traffic, and the ray tracing,
 /// which goes first.
 const RANKS: [u8; 7] = [1, 2, 3, 4, 5, 6, 7];
+
+/// The picture group's rank: the first to go, before the ray tracing, as
+/// it tells where frames go rather than what holds one up.
+const PICTURE_RANK: u8 = 8;
 
 /// The submission line's thread's time by the kind of job, in its line's
 /// order, then its other work: the name inside the bar and the colour.
@@ -166,7 +171,7 @@ pub(super) struct Line {
 }
 
 /// What the extended panel shows.
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub(super) struct Figures {
     /// The meter's last second, once told.
     pub second: Option<Second>,
@@ -187,6 +192,10 @@ pub(super) struct Figures {
     pub frame: Option<f64>,
     /// What the lines beside the meter's told.
     pub told: Told,
+    /// The display frames go to, as the route last looked at it.
+    pub screen: Option<Screen>,
+    /// The game's output, its width and height in pixels, once known.
+    pub output: Option<(u32, u32)>,
 }
 
 /// `share` of `whole` as 65,535ths of a bar.
@@ -650,6 +659,11 @@ pub(super) fn panel(figures: &Figures, beside: &[String]) -> Panel {
         panel.rank(RANKS[6]);
         rays(&mut panel, &structures, told.pacing);
     }
+    if !beside.iter().any(|shown| shown == "MONITOR") {
+        panel.rank(PICTURE_RANK);
+        panel.heading("PICTURE");
+        super::screen::rows(&mut panel, figures.screen.as_ref(), figures.output);
+    }
     panel.rank(0);
     panel.foot();
     if beside.is_empty() {
@@ -758,6 +772,8 @@ mod tests {
             busy: Some(50.0),
             frame: None,
             told: Told::default(),
+            screen: None,
+            output: None,
         }
     }
 
@@ -867,7 +883,8 @@ mod tests {
                 "SUBMISSION LINE",
                 "TRAFFIC",
                 "HELD",
-                "DRAWS"
+                "DRAWS",
+                "PICTURE"
             ]
         );
         assert_eq!(joined(right_of(&panel, "LINE DEPTH")), "1.4 / 3");
@@ -974,10 +991,10 @@ mod tests {
         assert_eq!(right_of(&panel, "COPIES' LINE")[0].colour, CRIMSON);
     }
 
-    /// The groups go in their order when the panel must be shorter: the ray
-    /// tracing first, then the traffic, the draws, the two queues, what held
-    /// a frame, the line and the memory, never the frame's split nor
-    /// Ravana's name.
+    /// The groups go in their order when the panel must be shorter: the
+    /// picture first, then the ray tracing, the traffic, the draws, the two
+    /// queues, what held a frame, the line and the memory, never the
+    /// frame's split nor Ravana's name.
     #[test]
     fn ranks_its_groups() {
         let panel = panel(&told_figures(), &[]);
@@ -990,10 +1007,23 @@ mod tests {
                 "TRAFFIC",
                 "HELD",
                 "DRAWS",
+                "RT STRUCTURES",
+                "PICTURE"
+            ]
+        );
+        assert_eq!(panel.least_useful(), 8);
+        assert_eq!(
+            titles(&panel.without(8)),
+            [
+                "WHERE MEMORY GOES",
+                "SUBMISSION LINE",
+                "ASYNC COMPUTE",
+                "TRAFFIC",
+                "HELD",
+                "DRAWS",
                 "RT STRUCTURES"
             ]
         );
-        assert_eq!(panel.least_useful(), 7);
         assert_eq!(
             titles(&panel.without(7)),
             [

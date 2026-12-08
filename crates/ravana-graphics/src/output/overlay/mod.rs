@@ -75,6 +75,7 @@ mod pill;
 mod ring;
 #[cfg(test)]
 mod scenes;
+pub(crate) mod screen;
 mod sheets;
 mod shown;
 mod status;
