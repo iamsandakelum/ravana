@@ -1,6 +1,6 @@
 use std::ptr::{null, null_mut};
 
-use ravana_graphics::rays::{Geometry as Held, Holds, Shape};
+use ravana_graphics::rays::{Geometry as Held, Holds, HostSizes, Shape};
 use ravana_graphics::structures::{Inputs as Read, Instances, Refusal};
 
 use super::layout::{
@@ -232,21 +232,71 @@ fn pointer_arrays_keep_places() {
     assert_eq!(answers::formula(&shape), 5_888);
 }
 
-/// A shape's size is told once and then remembered, whatever the host
-/// answers later.
+/// A shape's sizes are told once and then remembered, whatever the host
+/// answers later; with no answer, the formula's size and 256 bytes of
+/// scratch for a build and an update.
 #[test]
 fn sizes_are_remembered() {
     let shape = Shape {
         flags: 0x5EED_0000,
         holds: Holds::Instances(3),
     };
-    assert_eq!(answers::told_by(&shape, |_| Some(70_144)), 70_144);
-    assert_eq!(answers::told_by(&shape, |_| Some(256)), 70_144);
+    let sized = |result| HostSizes {
+        result,
+        scratch: 1 << 20,
+        update: 4_096,
+    };
+    assert_eq!(
+        answers::told_by(&shape, |_| Some(sized(70_144))),
+        sized(70_144)
+    );
+    assert_eq!(
+        answers::told_by(&shape, |_| Some(sized(256))),
+        sized(70_144)
+    );
     let other = Shape {
         flags: 0x5EED_0001,
         holds: Holds::Instances(3),
     };
-    assert_eq!(answers::told_by(&other, |_| None), 4_864);
+    let formula = HostSizes {
+        result: 4_864,
+        scratch: 256,
+        update: 256,
+    };
+    assert_eq!(answers::told_by(&other, |_| None), formula);
+}
+
+/// Where the host answers a shape, a prebuild of it tells the host's own
+/// scratch for a build and for an update beside its size, so the game's
+/// batching by the scratch it holds paces its builds; where it answers
+/// none, spec 15 case 13's 256 bytes stay.
+#[test]
+fn prebuild_tells_the_hosts_scratch() {
+    let geometries = [triangles(3_003, 1_111)];
+    let inputs = Inputs {
+        kind: 1,
+        flags: 0,
+        count: 1,
+        layout: ARRAY,
+        descriptions: address(geometries.as_ptr()),
+    };
+    let host = HostSizes {
+        result: 300_032,
+        scratch: 1 << 20,
+        update: 4_096,
+    };
+    assert_eq!(
+        answers::told_by(&unsafe { answers::shape(&inputs) }, |_| Some(host)),
+        host
+    );
+    assert_eq!(
+        told(&inputs),
+        Prebuild {
+            result: 300_032,
+            scratch: 1 << 20,
+            update: 4_096,
+        }
+    );
 }
 
 /// All twelve exports are served, each under its own name.
