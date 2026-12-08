@@ -341,7 +341,9 @@ fn waits_four_frames_for_a_draw() {
 /// copied over a made slot a draw reads through a table is left too, the
 /// slot showing what it was made from until the draw makes it from the new
 /// record. Each slot is stamped before its record is copied, so a round
-/// run aside in between finds it a table's too.
+/// run aside in between finds it a table's too. Unasked rounds are kept
+/// off meanwhile: one running beside the test's own takes the record it
+/// copied, and makes the slot only after the test looks.
 #[test]
 fn rounds_leave_draws_tables() {
     let _turn = super::host::CARD
@@ -350,6 +352,7 @@ fn rounds_leave_draws_tables() {
     let Some(host) = crate::host::host() else {
         return;
     };
+    let _calm = hold_off();
     let textures = [title_texture(&pattern(23)), title_texture(&pattern(24))];
     let (made, scratch) = heap(0, 4, 0, (0, 0));
     assert_eq!(made, S_OK);
