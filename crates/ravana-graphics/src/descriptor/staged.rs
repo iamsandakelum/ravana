@@ -152,15 +152,19 @@ const IDLE_FRAMES: u64 = 8;
 /// it may be kept, made whole with no stand-in and no levels in waiting.
 pub type Made = (Option<Held>, bool);
 
-/// A staged view: its slot, what it shows, for a view of title memory the
-/// table's answers it was made at, and the frame a list last asked for it.
+/// A staged view: its slot, what it shows, the card address a constant
+/// view reads, for a view of title memory or a constant view the table's
+/// answers it was made at, and the frame a list last asked for it.
 #[derive(Debug)]
 struct Entry {
     /// Its slot, a slot of the heap.
     slot: u32,
+    /// The card address a constant view reads, 0 for any other view.
+    at: u64,
     /// What it shows.
     held: Option<Held>,
-    /// The table's answers it was made at, 0 for a view of anything else.
+    /// The table's answers it was made at, 0 for a view of anything but
+    /// title memory or constants.
     answers: u64,
     /// The frame a list last asked for it in.
     used: u64,
@@ -391,10 +395,11 @@ impl Region {
 
     /// The slot of the view of record `key` for the list whose place in the
     /// order is `live`, made live now if it is not, at `frame`, with the
-    /// table's answers at `answers`: the one that stands, where one does and
-    /// what it shows stands (`stands` says so of what it holds, given the
-    /// answers it was made at); else made by `make` into a free slot and
-    /// kept where it may be. Nothing is locked while `make` makes, as making
+    /// table's answers at `answers`, a constant view reading card address
+    /// `at` (0 for any other view): the one that stands, where one made at
+    /// that address does and what it shows stands (`stands` says so of what
+    /// it holds, given the answers it was made at); else made by `make` into
+    /// a free slot and kept where it may be. Nothing is locked while `make` makes, as making
     /// a view may end others: two lists making the same record at once each
     /// name their own slot, the one not kept ending at once to wait for the
     /// list that named it. None when no slot is free, `make` makes nothing,
@@ -403,7 +408,7 @@ impl Region {
     pub fn take(
         &self,
         key: u64,
-        (live, frame, answers): (&mut Live, u64, u64),
+        (live, frame, answers, at): (&mut Live, u64, u64, u64),
         stands: impl Fn(Option<&Held>, u64) -> bool,
         make: impl FnOnce(u32) -> Option<Made>,
     ) -> Option<u32> {
@@ -414,7 +419,7 @@ impl Region {
         let stale = {
             let mut shard = locked(self.shard(key));
             match shard.get_mut(&key) {
-                Some(entry) if stands(entry.held.as_ref(), entry.answers) => {
+                Some(entry) if entry.at == at && stands(entry.held.as_ref(), entry.answers) => {
                     entry.used = frame;
                     count(FOUND);
                     return Some(entry.slot);
@@ -432,13 +437,14 @@ impl Region {
             locked(&self.free).given.push(slot);
             return None;
         };
-        let answers = if matches!(held, Some(Held::Memory(_))) {
+        let answers = if at != 0 || matches!(held, Some(Held::Memory(_))) {
             answers
         } else {
             0
         };
         let entry = Entry {
             slot,
+            at,
             held,
             answers,
             used: frame,

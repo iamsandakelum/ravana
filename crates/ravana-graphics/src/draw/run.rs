@@ -461,11 +461,13 @@ impl CardHeaps<'_> {
     /// `first_title` of `heap`, `inside` of its descriptors lying in the
     /// heap, each naming the slot of `pc` that shows the descriptor's view:
     /// the null slot `null` past the heap and for a descriptor of no record;
-    /// a constant view made into a scratch slot of the list as a table made
-    /// afresh makes it; a title slot the PC heap mirrors, itself; any other
-    /// the staged view of its record, made the first time a list asks for
-    /// it, or into a scratch slot of the list where it cannot be staged. None
-    /// when no scratch slot can be had.
+    /// a constant view the staged one over the copy holding it on 256 bytes
+    /// ([`CardHeaps::staged_constant`]), or one made into a scratch slot of
+    /// the list as a table made afresh makes it, over constants filled into
+    /// its scratch; a title slot the PC heap mirrors, itself; any other the
+    /// staged view of its record, made the first time a list asks for it, or
+    /// into a scratch slot of the list where it cannot be staged. None when
+    /// no scratch slot can be had.
     fn list_words(
         &mut self,
         (pc, heap): (&PcHeap, &DescriptorHeap),
@@ -496,17 +498,22 @@ impl CardHeaps<'_> {
                 words.push(null);
                 continue;
             }
-            let found = region.filter(|_| !constant).and_then(|region| {
-                region.take(
-                    key,
-                    (&mut self.list.live, frame, answers),
-                    |held, made_at| staged::stands(held, made_at, answers),
-                    |slot| {
-                        let (kept, shown) = make_slot_staged(host, pc, heap, (title_slot, slot));
-                        Some((shown, kept))
-                    },
-                )
-            });
+            let found = if constant {
+                self.staged_constant((region, pc), handle, (key, frame, answers))
+            } else {
+                region.and_then(|region| {
+                    region.take(
+                        key,
+                        (&mut self.list.live, frame, answers, 0),
+                        |held, made_at| staged::stands(held, made_at, answers),
+                        |slot| {
+                            let (kept, shown) =
+                                make_slot_staged(host, pc, heap, (title_slot, slot));
+                            Some((shown, kept))
+                        },
+                    )
+                })
+            };
             let slot = if let Some(slot) = found {
                 slot
             } else {
@@ -517,6 +524,54 @@ impl CardHeaps<'_> {
             words.push(slot);
         }
         Some(words.into())
+    }
+
+    /// The staged slot showing the constant view at title `handle`, record
+    /// `key`, where its constants lie on 256 bytes in the copy this list
+    /// brings up to date for all of them, the list asking for that copy as a
+    /// table made afresh asks for it: made once into `region` of `pc` over
+    /// the copy, and found by every list whose own copy of them lies at the
+    /// same card address while the table's answers are those it was made at,
+    /// at `frame` with the answers at `answers`. None where they are filled
+    /// into the list's scratch instead, or no region or slot is free.
+    fn staged_constant(
+        &mut self,
+        (region, pc): (Option<&staged::Region>, &PcHeap),
+        handle: usize,
+        (key, frame, answers): (u64, u64, u64),
+    ) -> Option<u32> {
+        let region = region?;
+        let (address, size) = unsafe { constant_view(handle) }?;
+        let bytes = size.clamp(1, MOST_CONSTANT).next_multiple_of(256);
+        let length = u64::from(bytes);
+        let place = constants::place(self.locate(address), length, constants::aligned());
+        let found = match place {
+            constants::Place::InCopy(_) => self.list.find(self.host, address, length),
+            _ => None,
+        };
+        let constants::Place::InCopy(gpu) = constants::settled(place, found, length) else {
+            return None;
+        };
+        let device = self.host.device();
+        let stride = stride_word(Some(&TitleView::Constant { address, size }));
+        let slot = region.take(
+            key,
+            (&mut self.list.live, frame, answers, gpu),
+            |_, made_at| made_at == answers,
+            |slot| {
+                let description = D3D12_CONSTANT_BUFFER_VIEW_DESC {
+                    BufferLocation: gpu,
+                    SizeInBytes: bytes,
+                };
+                unsafe {
+                    device.CreateConstantBufferView(Some(&raw const description), pc.cpu(slot));
+                }
+                pc.set_stride(slot, stride);
+                Some((None, true))
+            },
+        )?;
+        constants::counted(constants::Place::InCopy(gpu));
+        Some(slot)
     }
 
     /// The staged views `words` name for the table from title slot

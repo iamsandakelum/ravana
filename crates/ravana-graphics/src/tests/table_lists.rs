@@ -100,27 +100,36 @@ fn plan_of(kinds: &[ResourceKind]) -> SlotPlan {
 }
 
 /// Writes into `state`'s title slots `shown` a typed view of the buffer
-/// `object` over title memory at `start`, and into slot `constants` a
-/// constant view of its first 256 bytes.
+/// `object` over title memory at `start`, on 256 bytes, and into the slots
+/// `constants` constant views of 256 bytes of it, the first at its start,
+/// on 256 bytes, the second 16 bytes on, off them.
 fn write_views(
     state: &DescriptorHeap,
     (object, start): (*mut c_void, u64),
     shown: [u32; 3],
-    constants: u32,
+    constants: [u32; 2],
 ) {
     let typed: [u32; 10] = [41, 1, 0x1688, 0, 0, 0, 64, 0, 0, 0];
     for slot in shown {
         let handle = state.handle(slot).unwrap();
         unsafe { shader_resource(std::ptr::null_mut(), object, &raw const typed, handle) };
     }
-    let words = [
-        u32::try_from(start & 0xFFFF_FFFF).unwrap(),
-        u32::try_from(start >> 32).unwrap(),
-        256,
-        0,
-    ];
-    let handle = state.handle(constants).unwrap();
-    unsafe { constant(std::ptr::null_mut(), &raw const words, handle) };
+    for (slot, at) in constants.into_iter().zip([start, start + 16]) {
+        let words = [
+            u32::try_from(at & 0xFFFF_FFFF).unwrap(),
+            u32::try_from(at >> 32).unwrap(),
+            256,
+            0,
+        ];
+        let handle = state.handle(slot).unwrap();
+        unsafe { constant(std::ptr::null_mut(), &raw const words, handle) };
+    }
+}
+
+/// 8 KiB of title memory on 256 bytes inside `backing`, 256 bytes more
+/// than that: its start.
+fn on_256(backing: &[u8]) -> u64 {
+    (backing.as_ptr().expose_provenance() as u64).next_multiple_of(256)
 }
 
 /// A title heap as large as the card's view heap on `host`, its card side
@@ -142,11 +151,14 @@ fn large_heap(host: &Host) -> Option<(*mut c_void, Arc<PcHeap>)> {
 }
 
 /// A title heap as large as the card's view heap: a table there over a
-/// buffer view past the mirrored slots, a constant view and a slot with
-/// nothing names the buffer's staged view, a scratch slot of the list's own
+/// buffer view past the mirrored slots, a constant view whose constants lie
+/// on 256 bytes, one off them and a slot with nothing names the buffer's
+/// staged view, the first constant view's staged over the buffer's copy, a
+/// scratch slot of the list's own the second's constants are filled for,
 /// and the null slot; asked again by the list it is the same list, and a
-/// second list names the same staged slot, showing the view the mirrored
-/// slots show of the same buffer, and a scratch slot of its own. A table in
+/// second list names the same staged slots, the buffer's showing the view
+/// the mirrored slots show of the same buffer, and a scratch slot of its own
+/// for the constants off 256 bytes. A table in
 /// the mirrored slots is named where it lies. Once the buffer's record is
 /// ended, its staged slot waits for both lists and goes back when the
 /// second ends. Each list's calls' words lie apart in its upload memory on
@@ -167,15 +179,20 @@ fn lists_name_where_each_view_lies() {
     let state = unsafe { Object::<DescriptorHeap>::state(views) };
     let past = pc.sizing().mirrored + 10;
     let null = host.views().null_slot();
-    let title = vec![0_u8; 8192];
-    let start = title.as_ptr().expose_provenance() as u64;
+    let title = vec![0_u8; 8192 + 256];
+    let start = on_256(&title);
     let object = buffer(start);
-    write_views(state, (object, start), [5, 6, past], past + 1);
-    let kinds = [ResourceKind::Srv, ResourceKind::Cbv, ResourceKind::Srv];
+    write_views(state, (object, start), [5, 6, past], [past + 1, past + 2]);
+    let kinds = [
+        ResourceKind::Srv,
+        ResourceKind::Cbv,
+        ResourceKind::Cbv,
+        ResourceKind::Srv,
+    ];
     let plan = plan_of(&kinds);
     let table = Fresh {
         handle: state.handle(past).unwrap() as u64,
-        count: 3,
+        count: 4,
         plan: &plan,
         selected: &[],
         stores: false,
@@ -209,8 +226,8 @@ fn lists_name_where_each_view_lies() {
     let seconds = card.list(&table).unwrap();
     let region = pc.staged().unwrap();
     let standing = region.standing();
-    let staged = region.holds(named[0]);
-    let own = pc.is_scratch(named[1]) && pc.is_scratch(seconds[1]);
+    let staged = region.holds(named[0]) && region.holds(named[1]);
+    let own = pc.is_scratch(named[2]) && pc.is_scratch(seconds[2]);
     let key = unsafe { record::read(state.handle(past).unwrap(), VIEW_TAG) }
         .map_or(0, |(i, g)| u64::from(g) << 32 | u64::from(i));
     crate::descriptor::staged::end_key_everywhere(key);
@@ -227,12 +244,15 @@ fn lists_name_where_each_view_lies() {
     assert_eq!(unsafe { release(views) }, 0);
     drop(title);
     assert!(staged && own);
-    assert_eq!(named[2], null);
+    assert_eq!(named[3], null);
     assert_eq!(*named, *again);
     assert_eq!(*mirrored_words, [5]);
-    assert_eq!((seconds[0], seconds[2]), (named[0], null));
-    assert_ne!(seconds[1], named[1]);
-    assert_eq!(standing, 1);
+    assert_eq!(
+        (seconds[0], seconds[1], seconds[3]),
+        (named[0], named[1], null)
+    );
+    assert_ne!(seconds[2], named[2]);
+    assert_eq!(standing, 2);
     assert_eq!((both, one, none), (1, 1, 0));
     assert_eq!(strides.0, strides.1);
     assert_ne!(strides.0, 0);
@@ -260,10 +280,10 @@ fn checks_let_staged_views_that_differ_go() {
     let release: Count = unsafe { method(views, 0x10) };
     let state = unsafe { Object::<DescriptorHeap>::state(views) };
     let past = pc.sizing().mirrored + 10;
-    let title = vec![0_u8; 8192];
-    let start = title.as_ptr().expose_provenance() as u64;
+    let title = vec![0_u8; 8192 + 256];
+    let start = on_256(&title);
     let object = buffer(start);
-    write_views(state, (object, start), [5, 6, past], past + 1);
+    write_views(state, (object, start), [5, 6, past], [past + 1, past + 2]);
     let plan = plan_of(&[ResourceKind::Srv]);
     let table = Fresh {
         handle: state.handle(past).unwrap() as u64,
