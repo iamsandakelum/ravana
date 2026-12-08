@@ -50,12 +50,17 @@ game's own code on your PC.
 <br>
 
 > [!IMPORTANT]
-> **Ravana is in early development and the story does not play smoothly yet.**
+> **Ravana is in early development: the story plays, but not smoothly yet.**
 > Ravana's runtime is built to play the story at a steady 30 frames per second,
-> with less memory and no stutter. Today it loads the story and draws it on the
-> graphics card, upscaled by DLSS, with sound, a controller or the keyboard and
-> mouse. The frame rate, still well short of 30, and the last faults in the
-> picture are what is being fixed now. The badges above show what works today.
+> with less memory and no stutter. Today it plays the story on the graphics
+> card, upscaled by DLSS (AMD FSR is in testing), with DLSS Frame Generation on
+> RTX cards, sound, and a controller or the keyboard and mouse. On the reference
+> laptop (RTX 5070 Laptop GPU) it runs at about 12 to 17 frames per second;
+> reaching 30 without frame generation is the main work now. Faults still being
+> fixed: dark patches in shade with ray tracing off, smoke that flickers, wet
+> roads' reflections in rain, the sky going dark while driving fast, and the
+> card stopping with ray tracing on the RT cores (see
+> [Troubleshooting](#troubleshooting)). The badges above show what works today.
 
 > [!WARNING]
 > **Graphics card with 8 GB of memory or less? Use the Series S profile.** Pick
@@ -1775,7 +1780,7 @@ When the game stops, Ravana says why in plain words and keeps the full log in
 | *no game found* | `ravana.exe` is not in your dump's folder, it wasn't started from there, and no folder is named | Put `ravana.exe` in the dump's folder (the one with `MicrosoftGame.Config`) and start it there, or pass `--game-dir`, or set `game_dir` in `ravana.toml` |
 | *does not hold the game* | The folder you named has no `MicrosoftGame.Config`, lacks the program it names, or holds another title | Name the folder that holds the game's `MicrosoftGame.Config`; the message says which place named it |
 | The game stops at the story's loading screen, and the panel says `no sound device` | Windows has no playback device, and the game's sound code waits for one for ever | Plug in or turn on any output in Windows' *Sound* settings (a virtual one will do), then start again |
-| With `ray_tracing = "hardware"`, the game stops with *the card's device was removed* after its window loses focus | A known fault of ray tracing on the RT cores in this version: when another window takes the focus (a click elsewhere, Alt+Tab), the graphics card can stop answering | Keep the game's window in front while ray tracing runs on the RT cores, or use `off` or `software` until a fix is out |
+| With `ray_tracing = "hardware"`, the game stops with *the card's device was removed* | A known fault of ray tracing on the RT cores in this version: a build of the ray-tracing structures can stop the graphics card, most often at the first frames of the world, when a new area streams in, or after the window loses focus | Use `off` or `software` until a fix is out |
 | Graphics look corrupted, or textures are missing | The game is drawing with shaders or pipelines not built yet | Run `ravana warm` once: it builds every shader and pipeline the game draws with. Then start again |
 | Every start builds pipelines again | The graphics driver keeps a limited cache and drops the oldest | In the NVIDIA Control Panel set *Shader Cache Size* to *Unlimited* (*Manage 3D settings*), then run `ravana warm` once |
 | The picture tears | Your display runs at a rate that is not a multiple of the frame rate, so each frame goes out the moment it is ready, but the graphics card is not using variable refresh on it | Set the display to a multiple of the frame rate, such as 60 or 120 Hz at 30 (Windows' *Display* settings, *Advanced display*), which needs nothing else. Or turn on variable refresh. On an NVIDIA card, turn on G-SYNC in the NVIDIA app (*System* > *Displays*; for a display NVIDIA has not validated, turn it on for that display), or in the NVIDIA Control Panel (*Display* > *Set up G-SYNC*) on drivers older than 610, and if the game's program settings set *Monitor Technology* to *Fixed Refresh*, set it to *G-SYNC Compatible*; a FreeSync display needs DisplayPort, or HDMI on an RTX 30 or newer where the display has HDMI 2.1 variable refresh, as FreeSync over HDMI works only with AMD cards. On AMD turn on FreeSync in AMD Software, on Intel Adaptive Sync over DisplayPort. Windows' *Advanced display* page (*Display information*) says whether the driver offers variable refresh for the display. |
