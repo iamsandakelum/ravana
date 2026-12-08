@@ -504,7 +504,7 @@ pub fn panel_counts() -> Option<(f64, u64, u64, u64)> {
     if !on() {
         return None;
     }
-    let (learnt, slow, quarantined) = timing::figures();
+    let (learnt, slow, quarantined, _) = timing::figures();
     Some((
         learnt as f64 / 1_000.0,
         slow,
