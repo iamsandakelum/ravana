@@ -9,7 +9,7 @@ use std::time::Instant;
 use windows::Win32::Graphics::Direct3D12::ID3D12Fence;
 use windows::core::Interface;
 
-use super::{ACROSS_TESTED, FenceHold, LineJob, LineWork, UNDONE, Work};
+use super::{ACROSS_TESTED, Count, FenceHold, LineJob, LineWork, UNDONE, Work};
 use crate::host::Host;
 use crate::list::flights;
 use crate::list::handoff::{Run, Side};
@@ -364,4 +364,45 @@ fn structure_work_caps_what_goes_together() {
         "an item that goes alone was joined"
     );
     assert_eq!(off, Some(true));
+}
+
+/// On the card: what the line's thread spends on a job is counted apart by
+/// its kind, a submission's as submissions' and a signal's as fences', and
+/// nothing apart for a wait.
+#[test]
+fn line_time_is_counted_by_kind() {
+    let _turn = crate::tests::host::CARD
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    ravana_sys::probe::install();
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let mut fence = std::ptr::null_mut();
+    let id = ID3D12Fence::IID;
+    let made =
+        unsafe { crate::fence::create(std::ptr::null_mut(), 1, 0, &raw const id, &raw mut fence) };
+    assert_eq!(made, crate::object::S_OK);
+    let held = unsafe { FenceHold::take(fence) };
+    let run = Work::Run(empty_run(host, 1));
+    let signal = Work::Signal {
+        fence: held.clone(),
+        value: 1,
+    };
+    let wait = Work::Fence {
+        fence: held.clone(),
+        value: 0,
+        put: Instant::now(),
+    };
+    let kinds = [
+        run.kind_of_work(),
+        signal.kind_of_work(),
+        wait.kind_of_work(),
+    ];
+    drop((run, signal, wait, held));
+    unsafe { crate::fence::let_go(fence) };
+    assert!(
+        matches!(kinds, [Some(Count::OnRuns), Some(Count::OnSignals), None]),
+        "{kinds:?}"
+    );
 }
