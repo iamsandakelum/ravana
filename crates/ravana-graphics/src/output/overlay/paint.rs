@@ -187,8 +187,18 @@ impl Look {
         };
         (
             2 * self.margin + across,
-            self.edge + self.margin + first.max(second) + below,
+            self.edge + self.margin + first.max(second) + self.foot_apart(panel) + below,
         )
+    }
+
+    /// The height of `panel`'s foot where it stands apart, across both its
+    /// columns under them: its last line, a foot, in a panel of two
+    /// columns; 0 otherwise.
+    fn foot_apart(&self, panel: &Panel) -> u32 {
+        match panel.lines.last() {
+            Some(foot @ Line::Foot { .. }) if panel.fold != 0 => self.height(foot),
+            _ => 0,
+        }
     }
 
     /// The width of `panel`'s column of lines: its least width or the
@@ -203,23 +213,31 @@ impl Look {
     }
 
     /// The heights of `panel`'s first column of lines and its second, the
-    /// second 0 in one column.
+    /// second 0 in one column, a foot standing apart under both left out.
     fn columns_of(&self, panel: &Panel) -> (u32, u32) {
-        let fold = if panel.fold == 0 {
-            panel.lines.len()
+        let lines = if self.foot_apart(panel) == 0 {
+            &panel.lines[..]
         } else {
-            panel.fold.min(panel.lines.len())
+            &panel.lines[..panel.lines.len() - 1]
         };
-        let (first, second) = panel.lines.split_at(fold);
+        let fold = if panel.fold == 0 {
+            lines.len()
+        } else {
+            panel.fold.min(lines.len())
+        };
+        let (first, second) = lines.split_at(fold);
         let sum = |lines: &[Line]| lines.iter().map(|line| self.height(line)).sum::<u32>();
         (sum(first), sum(second))
     }
 
     /// `panel` in two columns, the second starting at the group or section
-    /// that leaves the taller of the two lowest; as it is in one column
-    /// when it has neither.
+    /// that leaves the taller of the two lowest, its foot across both under
+    /// them; as it is in one column when it has neither.
     pub(super) fn folded(&self, panel: &Panel) -> Panel {
-        let best = panel.starts().into_iter().min_by_key(|&start| {
+        let foot = usize::from(matches!(panel.lines.last(), Some(Line::Foot { .. })));
+        let last = panel.lines.len().saturating_sub(foot);
+        let starts = panel.starts().into_iter().filter(|&start| start < last);
+        let best = starts.min_by_key(|&start| {
             let mut tried = panel.clone();
             tried.fold = start;
             let (first, second) = self.columns_of(&tried);
@@ -378,16 +396,24 @@ fn lightness(colour: Colour) -> u32 {
     (u32::from(colour[0]) * 299 + u32::from(colour[1]) * 587 + u32::from(colour[2]) * 114) / 1000
 }
 
-/// Draws `panel` with `letters` spaced as `look` says into `picture`.
+/// Draws `panel` with `letters` spaced as `look` says into `picture`; in
+/// two columns, the foot across both under them.
 pub(super) fn paint(panel: &Panel, letters: &Letters, look: &Look, picture: &mut Picture) {
-    picture.reset(look.size(panel));
+    let size = look.size(panel);
+    picture.reset(size);
     let inner = look.inner(panel);
     let mut sides = (look.margin, look.margin + inner);
     let mut top = look.edge + look.margin;
+    let apart = look.foot_apart(panel);
     for (index, line) in panel.lines.iter().enumerate() {
         if panel.fold != 0 && index == panel.fold {
             sides = (sides.1 + look.margin, sides.1 + look.margin + inner);
             top = look.edge + look.margin;
+        }
+        if apart != 0 && index + 1 == panel.lines.len() {
+            let (first, second) = look.columns_of(panel);
+            sides = (look.margin, size.0.saturating_sub(look.margin));
+            top = look.edge + look.margin + first.max(second);
         }
         match line {
             Line::Text { left, right } => {
@@ -707,6 +733,44 @@ mod tests {
     /// The colour at `x`, `y` of `picture`.
     fn at(picture: &Picture, x: u32, y: u32) -> [u8; 3] {
         picture.pixels[usize::try_from(y * picture.width + x).unwrap()]
+    }
+
+    /// A panel in two columns has its foot across both, under the taller,
+    /// its name at the panel's left edge and its credit at the right; the
+    /// columns are balanced without it, and it takes one line of its own.
+    #[test]
+    fn puts_the_foot_of_two_columns_under_both() {
+        let letters = letters();
+        let look = Look::of(&letters);
+        let mut panel = Panel::new(24);
+        for _ in 0..6 {
+            panel.note("ABCDEFGH", LABEL);
+        }
+        panel.rank(1);
+        for _ in 0..4 {
+            panel.note("ABCDEFGH", LABEL);
+        }
+        panel.foot();
+        let folded = look.folded(&panel);
+        assert_eq!(folded.fold, 6);
+        let (first, second) = look.columns_of(&folded);
+        assert_eq!((first, second), (6 * look.line(), 4 * look.line()));
+        let (width, height) = look.size(&folded);
+        assert_eq!(height, look.size(&panel).1 - 4 * look.line());
+        let mut picture = Picture::default();
+        paint(&folded, &letters, &look, &mut picture);
+        let row = look.edge + look.margin() + first + 1;
+        assert_eq!(at(&picture, look.margin(), row), SAND, "the name");
+        assert_eq!(
+            at(&picture, width - look.margin() - 1, row),
+            DIM,
+            "the credit at the right edge"
+        );
+        assert_ne!(
+            at(&picture, look.margin(), row - look.line()),
+            SAND,
+            "the left column above it"
+        );
     }
 
     /// Capitals are measured from an H's ink, the rows of its cell from its

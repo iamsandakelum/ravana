@@ -483,7 +483,8 @@ fn memory(panel: &mut Panel, figures: &Figures) {
 /// Adds the processors and the PC's memory: the game's and the PC's share
 /// of the processors, the memory free, ember under a tenth, the memory and
 /// page file left to commit, ember under 4 GiB and crimson under one, and
-/// the pipelines: ready, or how many are left to make.
+/// the pipelines: how many are left to make, else the records the warm
+/// beside the game has left while it runs, else ready.
 fn pc(panel: &mut Panel, figures: &Figures) {
     let (game, busy) = figures
         .processors
@@ -513,13 +514,14 @@ fn pc(panel: &mut Panel, figures: &Figures) {
         panel.row("PC RAM FREE", dash());
         panel.row("COMMIT LEFT", dash());
     }
-    let shaders = if figures.left == 0 {
-        value("READY", VALUE, "")
-    } else {
-        vec![
-            span("BUILDING ", DIM),
-            span(&thousands(figures.left), EMBER),
-        ]
+    let shaders = match (figures.left, figures.warming) {
+        (0, None) => value("READY", VALUE, ""),
+        (0, Some(left)) => vec![
+            span("WARMING ", DIM),
+            span(&thousands(left), EMBER),
+            span(" LEFT", DIM),
+        ],
+        (left, _) => vec![span("BUILDING ", DIM), span(&thousands(left), EMBER)],
     };
     panel.row("SHADERS", shaders);
 }
@@ -781,6 +783,7 @@ mod tests {
                 (Pool::Unnamed, 5 << 30),
             ],
             left: 0,
+            warming: None,
         }
     }
 
@@ -937,6 +940,26 @@ mod tests {
             (String::from("3.0 GB"), EMBER)
         );
         assert_eq!(row("SHADERS"), "READY");
+        let shaders = |left: u64, warming: Option<u64>| {
+            let figures = Figures {
+                left,
+                warming,
+                ..figures()
+            };
+            let (summary, machine, history) = (summary(), machine(), History::default());
+            let panel = full(Sources {
+                summary: &summary,
+                figures: &figures,
+                machine: &machine,
+                history: &history,
+                output: None,
+                second: None,
+                lists: None,
+            });
+            joined(right_of(&panel, "SHADERS"))
+        };
+        assert_eq!(shaders(0, Some(1_234)), "WARMING 1,234 LEFT");
+        assert_eq!(shaders(12, Some(1_234)), "BUILDING 12");
         let Line::Text { left, .. } = &panel.lines[0] else {
             panic!("a row");
         };
