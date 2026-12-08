@@ -177,16 +177,16 @@ mod tests {
                 with(|seen| {
                     seen.target.edid.as_mut().unwrap().serial = String::from("A1B2C3D4");
                 }),
-                "Studio 27 (ABC1234#A1B2C3D4)",
+                "Studio 27 (ABC1234#A1B2C3D4@5&20b&0&UID7)",
             ),
             (
                 with(|seen| seen.target.edid.as_mut().unwrap().number = Some(42)),
-                "Studio 27 (ABC1234#0000002A)",
+                "Studio 27 (ABC1234#0000002A@5&20b&0&UID7)",
             ),
             (record(), "Studio 27 (ABC1234@5&20b&0&UID7)"),
             (
                 with(|seen| seen.target.link = Link::Internal),
-                "Studio 27 (ABC1234, built-in)",
+                "Studio 27 (ABC1234@5&20b&0&UID7, built-in)",
             ),
             (
                 with(|seen| {

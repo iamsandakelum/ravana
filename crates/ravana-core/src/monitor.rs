@@ -1,13 +1,16 @@
-//! The monitors a start can put the game on, and who each is across starts.
-//! A monitor is known by what its EDID says of it, its maker, model and
-//! serial number, and between twins of one model without serial numbers by
-//! the port it is on; never by Windows' `DISPLAYn` names, which change as
-//! displays come and go, nor by the card driving it, which a laptop's MUX
-//! changes. Pure: the monitors come from Windows' display configuration
-//! through the launcher or the game's process, or from a test.
+//! The monitors a start can put the game on, who each is across starts,
+//! and the mode asked of it. A monitor is known by what its EDID says of
+//! it, its maker, model and serial number, and between monitors of one
+//! model whose serial numbers are missing or alike by the port it is on;
+//! never by Windows' `DISPLAYn` names, which change as displays come and
+//! go, nor by the card driving it, which a laptop's MUX changes. Pure: the
+//! monitors come from Windows' display configuration through the launcher
+//! or the game's process, or from a test.
 
 use std::fmt;
 use std::str::FromStr;
+
+use serde::Deserialize;
 
 /// What a built-in panel's identity says after its maker and model.
 const BUILT_IN: &str = "built-in";
@@ -40,12 +43,14 @@ impl fmt::Display for Mode {
     }
 }
 
-/// Who a monitor is across starts, written `Name (PRODUCT#SERIAL)`, such as
-/// `Studio 27 (ABC1234#A1B2C3D4)`: the name it goes by, which no match
-/// reads, its maker and model, and its serial number; a monitor without one
-/// gives the port it is on instead, `Name (PRODUCT@PORT)`. The PC's own
-/// panel says so, `Name (PRODUCT, built-in)`, and keeps no port, as the MUX
-/// gives it another when it moves the panel between cards.
+/// Who a monitor is across starts: the name it goes by, which no match
+/// reads, its maker and model, its serial number and the port it is on, and
+/// whether it is the PC's own panel. `ravana.toml` keeps it as
+/// [`Monitor::kept`] writes it: `Name (PRODUCT#SERIAL)`, such as
+/// `Studio 27 (ABC1234#A1B2C3D4)`, where no other monitor connected has its
+/// serial number, else `Name (PRODUCT@PORT)`, and `, built-in` after either
+/// on the PC's own panel. A monitor read now holds both its serial number
+/// and its port, written `PRODUCT#SERIAL@PORT`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
 pub struct MonitorId {
     /// The name it goes by, such as `Studio 27`; empty when not known.
@@ -55,8 +60,8 @@ pub struct MonitorId {
     pub product: String,
     /// Its serial number from its EDID; empty without one.
     pub serial: String,
-    /// The instance of its monitor device path, kept only for a monitor
-    /// that is neither a built-in panel nor has a serial number.
+    /// The instance of its monitor device path, such as
+    /// `5&20b&0&UID7`; empty when not known or not kept.
     pub port: String,
     /// Whether it is the PC's own panel.
     pub built_in: bool,
@@ -68,10 +73,10 @@ impl MonitorId {
     /// serial number `number`, on the port `port`, the PC's own panel when
     /// `built_in`. Its serial is the descriptor's letters, digits, dots,
     /// dashes and underscores, else the number in eight hex digits, and
-    /// none without a maker and model to go with it; its port is kept as
-    /// [`MonitorId`] says. The one way a display's identity is made: the
-    /// launcher and the game's process both give it the plain values the
-    /// display's record gives, so both make one identity of a display.
+    /// none without a maker and model to go with it; its port keeps what
+    /// can stand in its text. The one way a display's identity is made:
+    /// the launcher and the game's process both give it the plain values
+    /// the display's record gives, so both make one identity of a display.
     pub fn new(
         name: &str,
         product: &str,
@@ -93,30 +98,28 @@ impl MonitorId {
         if product.is_empty() {
             serial.clear();
         }
-        let port = if serial.is_empty() && !built_in {
-            port.chars().filter(|&glyph| portable(glyph)).collect()
-        } else {
-            String::new()
-        };
         Self {
             name: name.trim().to_owned(),
             product,
             serial,
-            port,
+            port: port.chars().filter(|&glyph| portable(glyph)).collect(),
             built_in,
         }
     }
 
-    /// Its maker and model with its serial number or port, as written
+    /// Its maker and model with its serial number and port, as written
     /// inside the parentheses before any `built-in`.
     fn key(&self) -> String {
+        let mut key = self.product.clone();
         if !self.serial.is_empty() {
-            format!("{}#{}", self.product, self.serial)
-        } else if !self.port.is_empty() {
-            format!("{}@{}", self.product, self.port)
-        } else {
-            self.product.clone()
+            key.push('#');
+            key.push_str(&self.serial);
         }
+        if !self.port.is_empty() {
+            key.push('@');
+            key.push_str(&self.port);
+        }
+        key
     }
 }
 
@@ -155,8 +158,8 @@ impl fmt::Display for MonitorId {
 impl FromStr for MonitorId {
     type Err = String;
 
-    /// Parses an identity as [`MonitorId`] writes it, with or without its
-    /// name; the maker and model in any case.
+    /// Parses an identity in any of the forms [`MonitorId`] writes, with or
+    /// without its name; the maker and model in any case.
     fn from_str(text: &str) -> Result<Self, Self::Err> {
         let text = text.trim();
         let wrong = || format!("{text:?} is not a monitor as ravana doctor lists it");
@@ -170,13 +173,8 @@ impl FromStr for MonitorId {
             None if inner == BUILT_IN => ("", true),
             None => (inner, false),
         };
-        let (product, serial, port) = if let Some((product, serial)) = key.split_once('#') {
-            (product, serial, "")
-        } else if let Some((product, port)) = key.split_once('@') {
-            (product, "", port)
-        } else {
-            (key, "", "")
-        };
+        let (head, port) = key.split_once('@').unwrap_or((key, ""));
+        let (product, serial) = head.split_once('#').unwrap_or((head, ""));
         let product = product.to_ascii_uppercase();
         let serial_fits = serial
             .chars()
@@ -201,8 +199,10 @@ impl FromStr for MonitorId {
     }
 }
 
-/// The monitor a setting names.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+/// The monitor a setting names, as `[game] monitor` and `RAVANA_MONITOR`
+/// write it.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Deserialize)]
+#[serde(try_from = "String")]
 pub enum Wanted {
     /// Windows' main display, written `main`.
     Main,
@@ -239,6 +239,15 @@ impl FromStr for Wanted {
     }
 }
 
+impl TryFrom<String> for Wanted {
+    type Error = String;
+
+    /// Parses `text` as [`Wanted::from_str`] does, for `ravana.toml`.
+    fn try_from(text: String) -> Result<Self, Self::Error> {
+        text.parse()
+    }
+}
+
 impl fmt::Display for Wanted {
     /// Writes it as it parses: `main`, `DISPLAYn` or the identity.
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -249,6 +258,63 @@ impl fmt::Display for Wanted {
             }
             Self::Id(id) => id.fmt(formatter),
         }
+    }
+}
+
+/// A mode's size a monitor is asked for, written `WxH`, as
+/// `[game] resolution` and `RAVANA_RESOLUTION` hold it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize)]
+#[serde(try_from = "String")]
+pub struct Resolution {
+    /// Its width in pixels.
+    pub width: u32,
+    /// Its height in pixels.
+    pub height: u32,
+}
+
+impl Resolution {
+    /// The size of `mode`.
+    pub const fn of(mode: Mode) -> Self {
+        Self {
+            width: mode.width,
+            height: mode.height,
+        }
+    }
+
+    /// Whether `mode` is of this size.
+    pub const fn holds(self, mode: Mode) -> bool {
+        self.width == mode.width && self.height == mode.height
+    }
+}
+
+impl FromStr for Resolution {
+    type Err = String;
+
+    /// Parses `WxH`, such as `1920x1080`, both sides more than none.
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        let wrong = || format!("{text:?} is not a resolution such as 1920x1080");
+        let (width, height) = text.trim().split_once(['x', 'X']).ok_or_else(wrong)?;
+        let side = |side: &str| side.trim().parse::<u32>().ok().filter(|side| *side > 0);
+        match (side(width), side(height)) {
+            (Some(width), Some(height)) => Ok(Self { width, height }),
+            _ => Err(wrong()),
+        }
+    }
+}
+
+impl TryFrom<String> for Resolution {
+    type Error = String;
+
+    /// Parses `text` as [`Resolution::from_str`] does, for `ravana.toml`.
+    fn try_from(text: String) -> Result<Self, Self::Error> {
+        text.parse()
+    }
+}
+
+impl fmt::Display for Resolution {
+    /// Writes it as `1920x1080`.
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "{}x{}", self.width, self.height)
     }
 }
 
@@ -284,6 +350,26 @@ pub struct Monitor {
 }
 
 impl Monitor {
+    /// Who it is as `ravana.toml` keeps it while `monitors` are connected:
+    /// by its serial number where no other of them of its maker and model
+    /// has the same, else by its port; the PC's own panel marked as such.
+    pub fn kept(&self, monitors: &[Self]) -> MonitorId {
+        let same = |one: &str, other: &str| one.eq_ignore_ascii_case(other);
+        let twins = monitors
+            .iter()
+            .filter(|other| {
+                same(&other.id.product, &self.id.product) && same(&other.id.serial, &self.id.serial)
+            })
+            .count();
+        let mut id = self.id.clone();
+        if !id.serial.is_empty() && twins <= 1 {
+            id.port.clear();
+        } else {
+            id.serial.clear();
+        }
+        id
+    }
+
     /// Its refresh rate in hertz, when known.
     pub fn hertz(&self) -> Option<f64> {
         let (numerator, denominator) = self.refresh;
@@ -328,10 +414,11 @@ fn whole(hertz: f64) -> u32 {
 /// The monitor among `monitors` that `wanted` names; none when it is not
 /// there, and the caller then takes Windows' main display at its desktop
 /// mode. `main` names Windows' main display, else the first; a GDI name
-/// the display Windows calls so now; an identity, in turn, the monitor of
-/// the same maker, model and serial number, the only one of that maker and
-/// model, the one of that maker and model on the same port, and, for a
-/// built-in panel, the built-in panel. Names are never read.
+/// the display Windows calls so now; an identity, in turn, the one monitor
+/// of the same maker, model and serial number, two or more of them passed
+/// over, the only one of that maker and model, the one of that maker and
+/// model on the same port, and, for a built-in panel, the built-in panel.
+/// Names are never read.
 pub fn resolve<'a>(wanted: &Wanted, monitors: &'a [Monitor]) -> Option<&'a Monitor> {
     match wanted {
         Wanted::Main => monitors
@@ -353,13 +440,8 @@ fn find<'a>(id: &MonitorId, monitors: &'a [Monitor]) -> Option<&'a Monitor> {
             .iter()
             .filter(|monitor| same(&id.product, &monitor.id.product))
     };
-    of_product()
-        .find(|monitor| same(&id.serial, &monitor.id.serial))
-        .or_else(|| {
-            let mut found = of_product();
-            let only = found.next()?;
-            found.next().is_none().then_some(only)
-        })
+    only(of_product().filter(|monitor| same(&id.serial, &monitor.id.serial)))
+        .or_else(|| only(of_product()))
         .or_else(|| {
             monitors.iter().find(|monitor| {
                 monitor.id.product.eq_ignore_ascii_case(&id.product)
@@ -371,6 +453,12 @@ fn find<'a>(id: &MonitorId, monitors: &'a [Monitor]) -> Option<&'a Monitor> {
                 .iter()
                 .find(|monitor| id.built_in && monitor.id.built_in)
         })
+}
+
+/// The one item `found` yields; none when it yields none or more than one.
+fn only<T>(mut found: impl Iterator<Item = T>) -> Option<T> {
+    let first = found.next()?;
+    found.next().is_none().then_some(first)
 }
 
 #[cfg(test)]

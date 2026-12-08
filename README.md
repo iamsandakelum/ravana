@@ -234,8 +234,9 @@ the PC above:
 │               within it                                                      │
 │ » scheduling  not set: Windows' default for this driver applies              │
 ├──────────────────────────────────────────────────────────────────────────────┤
-│ » display 1   NE160QDM-NZC (BOE0CFB, built-in) · 2560x1600 @ 240 Hz · native │
-│               2560x1600 · 42 modes · on the Intel(R) UHD Graphics            │
+│ » display 1   NE160QDM-NZC (BOE0CFB@4&10a&0&UID1, built-in) · 2560x1600 @    │
+│               240 Hz · native 2560x1600 · 42 modes · on the Intel(R) UHD     │
+│               Graphics                                                       │
 │ » path        another card drives it at the desktop: in Ravana's full        │
 │               screen, Advanced Optimus hands it to the NVIDIA GeForce RTX    │
 │               5070 Laptop GPU                                                │

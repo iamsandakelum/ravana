@@ -757,7 +757,7 @@ fn display_rows(cards: &Result<Vec<Adapter>, String>, monitors: &[Monitor]) -> V
     let mut rows = Vec::new();
     for monitor in monitors {
         let driver = cards.iter().find(|card| card.luid == monitor.adapter);
-        rows.push(display_row(monitor, driver));
+        rows.push(display_row(monitor, monitors, driver));
         if let Some(game) = game {
             rows.push(path_row(monitor, game, monitors.len() > 1));
         }
@@ -777,9 +777,10 @@ fn display_number(device: &str) -> Option<&str> {
 }
 
 /// A display's row, named by the number Windows gives it now: who it is
-/// across starts, its desktop's mode, its native size, how many modes it
+/// across starts as `ravana.toml` keeps it beside the other `monitors`
+/// connected, its desktop's mode, its native size, how many modes it
 /// lists, and `driver`, the card that drives it.
-fn display_row(monitor: &Monitor, driver: Option<&Adapter>) -> Row {
+fn display_row(monitor: &Monitor, monitors: &[Monitor], driver: Option<&Adapter>) -> Row {
     let name = display_number(&monitor.device).map_or_else(
         || String::from("display"),
         |number| format!("display {number}"),
@@ -790,7 +791,7 @@ fn display_row(monitor: &Monitor, driver: Option<&Adapter>) -> Row {
         let _ = write!(mode, " @ {} Hz", desktop.hertz);
     }
     let mut text = vec![
-        plain(panel::clean(&monitor.id.to_string())),
+        plain(panel::clean(&monitor.kept(monitors).to_string())),
         dot(),
         plain(mode),
     ];

@@ -1,4 +1,4 @@
-use super::{Mode, Monitor, MonitorId, Wanted, resolve};
+use super::{Mode, Monitor, MonitorId, Resolution, Wanted, resolve};
 
 /// The mode `width` by `height` at `hertz`.
 const fn mode(width: u32, height: u32, hertz: u32) -> Mode {
@@ -37,12 +37,12 @@ fn resolved<'a>(text: &str, monitors: &'a [Monitor]) -> Option<&'a str> {
     resolve(&Wanted::Id(id(text)), monitors).map(|monitor| monitor.device.as_str())
 }
 
-/// An identity writes as `Name (PRODUCT#SERIAL)`, with the port in place
-/// of a serial number it lacks or cannot pair with a maker and model, and
-/// `built-in` on the PC's own panel, the serial descriptor's text before
-/// the base block's number; each reads back as written, with or without
-/// its name, and `main` and GDI names read as such. Text that is none of
-/// these is refused.
+/// An identity writes its maker and model, its serial number after `#` and
+/// its port after `@`, the serial descriptor's text before the base
+/// block's number and no serial number without a maker and model, and
+/// `built-in` on the PC's own panel; each form reads back as written, with
+/// or without its name, and `main` and GDI names read as such. Text that is
+/// none of these is refused.
 #[test]
 fn identities_round_trip_through_their_text() {
     let written = [
@@ -55,7 +55,7 @@ fn identities_round_trip_through_their_text() {
                 "1&aa&0&UID1",
                 false,
             ),
-            "Studio 27 (ABC1234#A1B2-C3D4)",
+            "Studio 27 (ABC1234#A1B2-C3D4@1&aa&0&UID1)",
         ),
         (
             MonitorId::new("Studio 27", "ABC1234", "", Some(0x1234_ABCD), "", false),
@@ -67,6 +67,10 @@ fn identities_round_trip_through_their_text() {
         ),
         (
             MonitorId::new("Panel 16", "XYZ0F00", "", None, "1&bb&0&UID2", true),
+            "Panel 16 (XYZ0F00@1&bb&0&UID2, built-in)",
+        ),
+        (
+            MonitorId::new("Panel 16", "XYZ0F00", "", None, "", true),
             "Panel 16 (XYZ0F00, built-in)",
         ),
         (
@@ -116,6 +120,8 @@ fn identities_round_trip_through_their_text() {
         "ABC1234@",
         "Studio 27 (ABC1234#A1B2, spare)",
         "Odd (#SN1)",
+        "Odd (ABC1234@1&aa#S1)",
+        "Odd (ABC1234@)",
         "DISPLAY",
     ] {
         assert!(wrong.parse::<Wanted>().is_err(), "{wrong}");
@@ -253,4 +259,104 @@ fn the_desktop_mode_reads_the_listed_rate() {
     assert_eq!(panel.hertz(), None);
     assert_eq!(panel.desktop(), mode(1920, 1080, 0));
     assert_eq!(mode(2560, 1440, 144).to_string(), "2560x1440 @ 144 Hz");
+}
+
+/// What `ravana.toml` keeps of each monitor: its serial number where no
+/// other connected monitor of its model has it, else its port; the PC's
+/// own panel marked. Each kept identity finds its own monitor again.
+#[test]
+fn kept_ids_carry_their_tie_breaks() {
+    let read = |name: &str, product: &str, serial: &str, port: &str, built_in: bool| {
+        MonitorId::new(name, product, serial, None, port, built_in)
+    };
+    let monitors = [
+        monitor(
+            read("Twin 24", "DEF5678", "S1", "3&ab&0&UID1", false),
+            r"\.\DISPLAY1",
+            7,
+            (0, 0),
+        ),
+        monitor(
+            read("Twin 24", "DEF5678", "S1", "3&ab&0&UID2", false),
+            r"\.\DISPLAY2",
+            7,
+            (1920, 0),
+        ),
+        monitor(
+            read("Studio 27", "ABC1234", "A1B2", "3&ab&0&UID3", false),
+            r"\.\DISPLAY3",
+            7,
+            (3840, 0),
+        ),
+        monitor(
+            read("Panel 16", "XYZ0F00", "", "4&10a&0&UID4", true),
+            r"\.\DISPLAY4",
+            9,
+            (-2560, 0),
+        ),
+    ];
+    let kept: Vec<String> = monitors
+        .iter()
+        .map(|monitor| monitor.kept(&monitors).to_string())
+        .collect();
+    assert_eq!(
+        kept,
+        [
+            "Twin 24 (DEF5678@3&ab&0&UID1)",
+            "Twin 24 (DEF5678@3&ab&0&UID2)",
+            "Studio 27 (ABC1234#A1B2)",
+            "Panel 16 (XYZ0F00@4&10a&0&UID4, built-in)",
+        ]
+    );
+    for (monitor, text) in monitors.iter().zip(&kept) {
+        assert_eq!(resolved(text, &monitors), Some(monitor.device.as_str()));
+    }
+    assert_eq!(
+        monitors[0].kept(&monitors[..1]).to_string(),
+        "Twin 24 (DEF5678#S1)"
+    );
+}
+
+/// A serial number two connected monitors share finds neither by itself:
+/// the match falls through to the port, and to none without one; with one
+/// of them connected, that one.
+#[test]
+fn a_shared_serial_falls_through_to_the_port() {
+    let twin = |port: &str, device: &str, place| {
+        monitor(
+            MonitorId::new("Twin 24", "DEF5678", "S1", None, port, false),
+            device,
+            7,
+            place,
+        )
+    };
+    let monitors = [
+        twin("3&ab&0&UID1", r"\.\DISPLAY1", (0, 0)),
+        twin("3&ab&0&UID2", r"\.\DISPLAY2", (1920, 0)),
+    ];
+    assert_eq!(resolved("Twin 24 (DEF5678#S1)", &monitors), None);
+    assert_eq!(
+        resolved("Twin 24 (DEF5678#S1@3&ab&0&UID2)", &monitors),
+        Some(r"\.\DISPLAY2")
+    );
+    assert_eq!(
+        resolved("Twin 24 (DEF5678#S1)", &monitors[1..]),
+        Some(r"\.\DISPLAY2")
+    );
+}
+
+/// A resolution reads `WxH` in either case of x, with spaces around, and
+/// writes back plainly; anything else, or a side of none, is refused.
+#[test]
+fn resolutions_read_their_text() {
+    let size = |width, height| Resolution { width, height };
+    assert_eq!("1920x1080".parse(), Ok(size(1920, 1080)));
+    assert_eq!(" 2560 X 1440 ".parse(), Ok(size(2560, 1440)));
+    assert_eq!(size(3440, 1440).to_string(), "3440x1440");
+    for wrong in ["", "abc", "1920", "1920x", "0x1080", "1920x-1", "x1080"] {
+        assert!(wrong.parse::<Resolution>().is_err(), "{wrong}");
+    }
+    let mode = mode(2560, 1440, 144);
+    assert_eq!(Resolution::of(mode), size(2560, 1440));
+    assert!(size(2560, 1440).holds(mode) && !size(2560, 1600).holds(mode));
 }
