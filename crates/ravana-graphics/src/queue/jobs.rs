@@ -550,18 +550,20 @@ impl LineWork for LineJob {
         let holding = work.holding_since(last_done(queue));
         match work {
             Work::Fence { .. } | Work::Memory { .. } | Work::Lists { .. } => {}
-            Work::Run(run) => {
+            Work::Run(mut run) => {
+                run.sent_on(queue);
                 if let Some(host) = crate::host::made() {
                     run.run(host);
                 }
                 UNDONE.fetch_sub(1, Ordering::AcqRel);
             }
             Work::Joined {
-                run,
+                mut run,
                 parts,
                 signals,
                 others,
             } => {
+                run.sent_on(queue);
                 if let Some(host) = crate::host::made() {
                     run.run_parts(host, &parts);
                 }
@@ -592,6 +594,10 @@ impl LineWork for LineJob {
         }
         note_done(queue, done);
         tally_since(Count::Working, began);
+        crate::output::frame_records::add(
+            crate::output::frame_records::Event::Line,
+            began.elapsed(),
+        );
     }
 }
 

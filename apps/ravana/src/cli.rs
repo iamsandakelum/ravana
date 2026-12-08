@@ -333,17 +333,18 @@ pub(crate) enum Command {
         #[arg(long)]
         defaults: bool,
     },
-    /// downloads dlss, fsr, d3d12 or aftermath from its maker, or imports
-    /// bcpack FILE.
+    /// downloads dlss, fsr, d3d12 or aftermath from its maker and bcpack
+    /// from Ravana's GitHub, or imports bcpack FILE.
     ///
     /// downloads an optional extra from its maker into Ravana's home,
-    /// keeping each file once its checks pass, or imports the BCPack tables
-    /// from a file you have, with nothing downloaded.
+    /// keeping each file once its checks pass, or the BCPack tables from
+    /// Ravana's own release into its data folder; bcpack FILE imports them
+    /// from a file you have instead, with nothing downloaded.
     Get {
         /// what to get.
         #[arg(value_enum)]
         what: Download,
-        /// the file bcpack imports.
+        /// the file bcpack imports in place of the download.
         #[arg(value_name = "FILE")]
         file: Option<PathBuf>,
     },
@@ -409,8 +410,9 @@ pub(crate) enum Download {
     /// NVIDIA's Nsight Aftermath library, for the graphics driver's dumps of
     /// a lost card.
     Aftermath,
-    /// FILE: Microsoft's BCPack decoder tables, which the game's streamed
-    /// textures need, from a file you have, checked by their SHA-256 hash.
+    /// Microsoft's BCPack decoder tables, which the game's streamed textures
+    /// need, from Ravana's GitHub or a FILE you have, checked by their
+    /// SHA-256 hash.
     Bcpack,
 }
 

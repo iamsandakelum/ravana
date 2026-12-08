@@ -1,12 +1,13 @@
 //! Microsoft's BCPack decoder tables, which the game's streamed textures
 //! need: whether they are imported and checked in Ravana's data folder,
-//! where every message tells a person to put them, the files that may be
-//! them in the places a person leaves a download (beside `ravana.exe`, then
-//! Downloads, then the Desktop), taken in quietly, and importing one as
-//! `ravana get bcpack FILE` does. Every start looks for them when they are
-//! missing and is refused, with what to do, while they still are; the
-//! launch screen and the run view read the file itself, and nothing of this
-//! is logged.
+//! what every message tells a person to do for them (run `ravana get
+//! bcpack`, which downloads them there, or put a copy there), the files
+//! that may be them in the places a person leaves a download (beside
+//! `ravana.exe`, then Downloads, then the Desktop), taken in quietly, and
+//! keeping them as `ravana get bcpack` does. Every start looks for them
+//! when they are missing and is refused, with what to do, while they still
+//! are; a start never downloads them. The launch screen and the run view
+//! read the file itself, and nothing of this is logged.
 
 use std::path::{Path, PathBuf};
 
@@ -36,8 +37,14 @@ pub(crate) fn put(config: &Config) -> String {
     )
 }
 
-/// How to copy the tables there from anywhere else.
-pub(crate) const ANYWHERE: &str = "ravana get bcpack FILE copies them there from anywhere";
+/// What to do for `config`'s starts to have the tables: download them into
+/// its data folder, or put a copy there, as views show a path.
+pub(crate) fn get(config: &Config) -> String {
+    format!(
+        "run ravana get bcpack, which downloads them into {}, or put your own {TABLES_FILE} there",
+        crate::words::shown_path(&config.data_dir())
+    )
+}
 
 /// The tables as a start or Enter on their row finds them.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -104,8 +111,8 @@ pub(crate) fn find_in(folders: &[PathBuf], bytes: usize, hash: &str) -> Option<P
 }
 
 /// Keeps `bytes`, the tables, in `config`'s data folder, written beside
-/// them first and renamed into place, as `ravana get bcpack FILE` keeps
-/// them; where they are kept.
+/// them first and renamed into place, as `ravana get bcpack` keeps them;
+/// where they are kept.
 ///
 /// # Errors
 ///
@@ -158,8 +165,8 @@ pub(crate) fn ensure(config: &Config) -> Found {
 /// to do.
 pub(crate) fn refused(config: &Config) -> String {
     format!(
-        "The BCPack tables are not here, and {WHY}. To start, {}; {ANYWHERE}.",
-        put(config)
+        "The BCPack tables are not here, and {WHY}. To start, {}.",
+        get(config)
     )
 }
 
@@ -186,11 +193,15 @@ pub(crate) fn refusal(config: &Config, alone: bool) -> Sheet {
             vec![plain("not here: "), plain(WHY)],
         )])
         .block(vec![
-            Row::item(Mark::Waiting, &put(config), "then start again"),
             Row::item(
                 Mark::Waiting,
-                "or run ravana get bcpack FILE",
-                "copies them there",
+                "run ravana get bcpack",
+                "downloads them, then start again",
+            ),
+            Row::item(
+                Mark::Waiting,
+                &format!("or {}", put(config)),
+                "your own copy",
             ),
         ])
         .footer(vec![plain("the game was not started")], hint)
@@ -246,8 +257,8 @@ mod tests {
     }
 
     /// A start refused says why and what to do, on its sheet and in its
-    /// words: put the file in the home's data folder, or copy it there from
-    /// anywhere; neither names the places a download is taken in from.
+    /// words: run the download into the home's data folder, or put the file
+    /// there; neither names the places a download is taken in from.
     #[test]
     fn a_start_without_the_tables_says_what_to_do() {
         let home = tempfile::tempdir().unwrap();
@@ -256,11 +267,10 @@ mod tests {
         let words = refused(&settings);
         assert!(words.contains("streamed textures"), "{words}");
         assert!(
-            words.contains(&format!("put bcpack-tables.bin in {folder};")),
-            "{words}"
-        );
-        assert!(
-            words.contains("ravana get bcpack FILE copies them there"),
+            words.contains(&format!(
+                "run ravana get bcpack, which downloads them into {folder}, or put your own \
+                 bcpack-tables.bin there."
+            )),
             "{words}"
         );
         assert!(!words.contains("Downloads"), "{words}");
@@ -271,8 +281,13 @@ mod tests {
             drawn.contains("not here: the game's streamed textures"),
             "{drawn}"
         );
+        assert!(drawn.contains("run ravana get bcpack"), "{drawn}");
         assert!(
-            drawn.contains(&format!("put bcpack-tables.bin in {folder}")),
+            drawn.contains("downloads them, then start again"),
+            "{drawn}"
+        );
+        assert!(
+            drawn.contains(&format!("or put bcpack-tables.bin in {folder}")),
             "{drawn}"
         );
         assert!(!drawn.contains("Downloads"), "{drawn}");

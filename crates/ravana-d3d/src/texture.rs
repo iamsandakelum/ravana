@@ -14,10 +14,10 @@ use windows::Win32::Graphics::Direct3D12::{
     D3D12_TEXTURE_LAYOUT_UNKNOWN, ID3D12Resource,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
-    DXGI_FORMAT, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R11G11B10_FLOAT,
-    DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R32_SINT,
-    DXGI_FORMAT_R32_UINT, DXGI_FORMAT_R32G32_UINT, DXGI_FORMAT_R32G32B32A32_FLOAT,
-    DXGI_FORMAT_R32G32B32A32_UINT, DXGI_SAMPLE_DESC,
+    DXGI_FORMAT, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R11G11B10_FLOAT, DXGI_FORMAT_R16_FLOAT,
+    DXGI_FORMAT_R16G16_FLOAT, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R32_FLOAT,
+    DXGI_FORMAT_R32_SINT, DXGI_FORMAT_R32_UINT, DXGI_FORMAT_R32G32_UINT,
+    DXGI_FORMAT_R32G32B32A32_FLOAT, DXGI_FORMAT_R32G32B32A32_UINT, DXGI_SAMPLE_DESC,
 };
 
 use crate::error::check;
@@ -39,6 +39,10 @@ pub enum TexelFormat {
     Rg32Uint,
     /// Four 8-bit channels read as 0 to 1.
     Rgba8Unorm,
+    /// One 16-bit float.
+    R16Float,
+    /// Two 16-bit floats.
+    Rg16Float,
     /// Four 16-bit floats.
     Rgba16Float,
     /// Four 32-bit floats.
@@ -59,6 +63,8 @@ impl TexelFormat {
             Self::R32Sint => DXGI_FORMAT_R32_SINT,
             Self::Rg32Uint => DXGI_FORMAT_R32G32_UINT,
             Self::Rgba8Unorm => DXGI_FORMAT_R8G8B8A8_UNORM,
+            Self::R16Float => DXGI_FORMAT_R16_FLOAT,
+            Self::Rg16Float => DXGI_FORMAT_R16G16_FLOAT,
             Self::Rgba16Float => DXGI_FORMAT_R16G16B16A16_FLOAT,
             Self::Rgba32Float => DXGI_FORMAT_R32G32B32A32_FLOAT,
             Self::Rgba32Uint => DXGI_FORMAT_R32G32B32A32_UINT,
@@ -73,7 +79,9 @@ impl TexelFormat {
             | Self::R32Uint
             | Self::R32Sint
             | Self::Rgba8Unorm
+            | Self::Rg16Float
             | Self::R11g11b10Float => 4,
+            Self::R16Float => 2,
             Self::Rg32Uint | Self::Rgba16Float => 8,
             Self::Rgba32Float | Self::Rgba32Uint => 16,
         }

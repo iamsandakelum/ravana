@@ -226,10 +226,157 @@ fn ahead_child() {
     let _turn = crate::tests::host::CARD
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
-    super::DRIVEN.store(true, std::sync::atomic::Ordering::Relaxed);
     let host = crate::host::host().unwrap();
     assert!(super::on());
     named_buffers_come_cleared(host);
     heaps_come_ahead(host);
     blocks_come_ahead(host);
+}
+
+/// The whole path of [`thread_child`], which [`the_keepers_thread_works`]
+/// runs in a process of its own.
+const THREAD_CHILD: &str = "memory::keeper::tests::thread_child";
+
+/// The longest a test waits for the keeper's thread to do its part.
+const THREAD_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Waits until `done` holds, looking every 10 ms, at most [`THREAD_WAIT`]:
+/// whether it held.
+fn wait_for(done: impl Fn() -> bool) -> bool {
+    let end = std::time::Instant::now() + THREAD_WAIT;
+    while !done() {
+        if std::time::Instant::now() >= end {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    true
+}
+
+/// The keeper's own thread at the switch's default, in [`thread_child`] in
+/// a process of its own, as the thread is started once a run: it passes.
+#[test]
+fn the_keepers_thread_works() {
+    if crate::host::host().is_some() {
+        crate::tests::in_own_process_with(THREAD_CHILD, &[]);
+    }
+}
+
+/// Run by [`the_keepers_thread_works`] alone, on the card with the switch
+/// unset and the keeper's thread let start: a named buffer finding no named
+/// heap is committed and starts the thread, which makes the table a heap on
+/// its own; the next is cut from that heap with no residency call of its
+/// own, reads zero, and once it held a pattern and was destroyed and the
+/// card ran everything sent before, the thread clears its piece, the next
+/// named buffer cut there reading zero again. It fails without a host, as
+/// its parent starts it only where there is one. In any other run, nothing
+/// runs.
+#[test]
+fn thread_child() {
+    if !crate::tests::own_process(THREAD_CHILD) {
+        return;
+    }
+    let _turn = crate::tests::host::CARD
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    super::THREADED.store(true, std::sync::atomic::Ordering::Relaxed);
+    let host = crate::host::host().unwrap();
+    assert!(super::on());
+    let piece = piece_len(BYTES).unwrap();
+    let back = factory::committed(host, Kind::ReadBack, piece, (false, false)).unwrap();
+    let source = factory::committed(host, Kind::Upload, BYTES, (false, false)).unwrap();
+    write(&source, &pattern(BYTES));
+    let first = factory::make(host, Kind::Unordered, BYTES).unwrap();
+    assert!(wait_for(|| heaps::named_figures(Place::Card).heaps >= 1));
+    let committed_before = residency::made_by(Maker::Named);
+    let cut = factory::make(host, Kind::Unordered, BYTES).unwrap();
+    assert_eq!(residency::made_by(Maker::Named), committed_before);
+    assert!(heaps::named_figures(Place::Card).held >= piece);
+    assert!(bytes_of(host, &cut, &back).iter().all(|&byte| byte == 0));
+    fill(host, Kind::Unordered, &cut, &source);
+    assert_eq!(bytes_of(host, &cut, &back), pattern(BYTES));
+    let address = cut.gpu;
+    let cleared = super::counts()[2];
+    drop(cut);
+    host.run_now(&[]).unwrap();
+    super::wake();
+    assert!(wait_for(|| super::counts()[2] > cleared));
+    let again = factory::make(host, Kind::Unordered, BYTES).unwrap();
+    assert_eq!(again.gpu, address);
+    assert!(bytes_of(host, &again, &back).iter().all(|&byte| byte == 0));
+    drop((first, again));
+}
+
+/// The whole path of [`placed_child`], which
+/// [`placed_memory_takes_no_residency_calls`] runs in a process of its own.
+const PLACED_CHILD: &str = "memory::keeper::tests::placed_child";
+
+/// Memory placed in heaps Ravana keeps given residency calls, in
+/// [`placed_child`] in a process of its own, as a device removed there
+/// would end every test after it: it passes.
+#[test]
+fn placed_memory_takes_no_residency_calls() {
+    if crate::host::host().is_some() {
+        crate::tests::in_own_process_with(PLACED_CHILD, &[]);
+    }
+}
+
+/// A small texture of 256 by 256 texels of four bytes.
+fn small_texture() -> D3D12_RESOURCE_DESC {
+    D3D12_RESOURCE_DESC {
+        Width: 256,
+        Height: 256,
+        ..half_block()
+    }
+}
+
+/// Run by [`placed_memory_takes_no_residency_calls`] alone, on the card
+/// with the keeper's passes driven here: two named buffers cut from a named
+/// heap of the card's memory and a texture cut from a block, given the low
+/// or the high residency priority and a residency call each, are left out of
+/// both, none counted, where the device takes such a call as invalid and is
+/// removed; the device stays, and a list sent after them runs. It fails
+/// without a host, as its parent starts it only where there is one. In any
+/// other run, nothing runs.
+#[test]
+fn placed_child() {
+    use crate::residency::Priority;
+    use windows::Win32::Graphics::Direct3D12::ID3D12Pageable;
+    if !crate::tests::own_process(PLACED_CHILD) {
+        return;
+    }
+    let _turn = crate::tests::host::CARD
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let host = crate::host::host().unwrap();
+    let mut clearer = None;
+    assert!(heaps::take_named(host, Place::Card, BYTES).is_none());
+    super::pass(host, &mut clearer);
+    let low = factory::make(host, Kind::Unordered, STEP).unwrap();
+    let high = factory::make(host, Kind::Unordered, STEP).unwrap();
+    assert!(heaps::named_figures(Place::Card).held >= 2 * STEP);
+    let texture =
+        crate::resource::pool::texture(host, &small_texture(), D3D12_RESOURCE_STATE_COPY_DEST)
+            .unwrap();
+    assert!(crate::resource::pool::pooled(&texture));
+    let prioritised = residency::prioritised();
+    let resident = [Maker::Named, Maker::Texture].map(residency::made_by);
+    let objects: [(ID3D12Pageable, Priority, Maker); 3] = [
+        (low.resource.cast().unwrap(), Priority::Low, Maker::Named),
+        (high.resource.cast().unwrap(), Priority::High, Maker::Named),
+        (texture.cast().unwrap(), Priority::High, Maker::Texture),
+    ];
+    for (object, priority, maker) in &objects {
+        residency::prioritise(host.device(), object, *priority);
+        residency::make_resident(host.device(), object, *maker).unwrap();
+    }
+    assert_eq!(residency::prioritised(), prioritised);
+    assert_eq!(
+        [Maker::Named, Maker::Texture].map(residency::made_by),
+        resident
+    );
+    assert_eq!(host.removed(), None);
+    drop((objects, low, high, texture));
+    host.run_now(&[]).unwrap();
+    assert_eq!(host.removed(), None);
 }
