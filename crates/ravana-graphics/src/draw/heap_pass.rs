@@ -86,7 +86,7 @@ static SPANS_QUICK: Flag = Flag::new("RAVANA_SPANS_QUICK", Rule::OnUnlessZero);
 
 /// Whether a buffer pass in the call spreads its looks of 1,024 slots or
 /// more over the helpers free to help, as a pass run as a job does:
-/// `RAVANA_PASS_LOOKS_WIDE`, on unless 0.
+/// `RAVANA_PASS_LOOKS_WIDE`, only with 1.
 #[cfg_attr(
     test,
     expect(
@@ -94,7 +94,7 @@ static SPANS_QUICK: Flag = Flag::new("RAVANA_SPANS_QUICK", Rule::OnUnlessZero);
         reason = "tests spread a pass's looks only as each test says"
     )
 )]
-static LOOKS_WIDE: Flag = Flag::new("RAVANA_PASS_LOOKS_WIDE", Rule::OnUnlessZero);
+static LOOKS_WIDE: Flag = Flag::new("RAVANA_PASS_LOOKS_WIDE", Rule::OnlyIfOne);
 
 #[cfg(test)]
 thread_local! {
@@ -103,7 +103,7 @@ thread_local! {
 }
 
 /// Whether a buffer pass in the call spreads its looks,
-/// `RAVANA_PASS_LOOKS_WIDE` on unless 0; in tests only as the test on the
+/// `RAVANA_PASS_LOOKS_WIDE` only with 1; in tests only as the test on the
 /// thread says.
 fn looks_wide() -> bool {
     #[cfg(test)]
@@ -1157,7 +1157,7 @@ pub fn slot_made_with(
 /// Unless `RAVANA_BUFFER_PASS_JOB=0`, the slots are looked at by a job on
 /// a helper, the list going on, and the ranges are asked of it as its
 /// submission is prepared, at the place among its steps where the pass
-/// began, as `job` says; in the call, unless `RAVANA_PASS_LOOKS_WIDE=0`,
+/// began, as `job` says; in the call, with `RAVANA_PASS_LOOKS_WIDE=1`,
 /// looks of 1,024 slots or more are spread over the helpers free to help,
 /// the heap held meanwhile. Whether it ran, or began, the first time this
 /// frame for the heap.
