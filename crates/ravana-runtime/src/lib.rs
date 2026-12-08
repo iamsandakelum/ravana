@@ -38,6 +38,7 @@ mod phases;
 mod private;
 mod rain_range;
 mod rays;
+mod readout;
 mod records;
 mod releases;
 mod settings;
@@ -496,6 +497,7 @@ fn bootstrap() -> Result<u32, String> {
     changes::write_sites(image);
     changes::frame_rate(image);
     watchdog::quiet(image);
+    readout::start(image);
     private::schedule();
     ravana_platform::xmem::budget::card_charge_from(ravana_graphics::video::card_charge);
     let paced = ravana_platform::process::pace::pace();
