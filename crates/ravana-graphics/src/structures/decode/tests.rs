@@ -3,7 +3,8 @@
 //! dispatches, and, on the card, packed indices and quantised positions
 //! written out as the host builds from them, checked against the console's
 //! formats as a decoder of the processor's reads them, reads bounded by the
-//! bytes found, and positions out of bounds made NaN or kept.
+//! bytes found, positions out of bounds made NaN or kept, and bytes copied
+//! as they lie.
 
 use std::sync::PoisonError;
 
@@ -115,6 +116,33 @@ fn unpacks_size_what_they_write() {
     );
     assert!(floats.writes_positions() && positions.writes_positions() && two.writes_positions());
     assert!(!pairs.writes_positions() && !indices.writes_positions());
+}
+
+/// A pass reads from the first byte it was given to the end of what it
+/// may, and moved to another place reads as many bytes from there, the
+/// rest of it alike; bytes as they lie are copied a dword a thread, four
+/// bytes written each.
+#[test]
+fn passes_read_the_same_bytes_moved() {
+    let floats = Unpack::copied_floats(read(0x2006, 1197), 100, 12, true);
+    assert_eq!(floats.read(), read(0x2006, 1198));
+    let moved = floats.read_at(0x9_000A);
+    assert_eq!(moved.read(), read(0x9_000A, 1198));
+    assert_eq!(
+        (moved.source, moved.bias, moved.length),
+        (0x9_0000, 10, 1208)
+    );
+    assert_eq!(
+        (moved.pass, moved.count, moved.step, moved.mode),
+        (floats.pass, floats.count, floats.step, floats.mode)
+    );
+    let bytes = Unpack::copied_bytes(read(0x3002, 1030)).unwrap();
+    assert_eq!(
+        (bytes.pass, bytes.count, bytes.bias, bytes.length),
+        (Pass::Bytes, 258, 2, 1032)
+    );
+    assert_eq!((bytes.bytes(), bytes.groups()), (1280, Some(5)));
+    assert!(!bytes.writes_positions());
 }
 
 /// The 32-byte head and one vertex of quantised positions with the offset
@@ -338,6 +366,42 @@ fn what_builds_read_is_copied_safe_on_the_card() {
     assert_eq!(at(512, 5), [1.0e6_f32, 0.0, 0.0].map(f32::to_bits));
     assert_eq!(at(1024, 0), first);
     assert_eq!(at(1024, 1), [QUIET_NAN; 3]);
+    assert_eq!(crate::removal::layer_messages(host.device()), None);
+}
+
+/// On the card: bytes are copied as they lie from any place in a dword,
+/// written from the start of where they go, never read past the bytes
+/// given.
+#[test]
+fn bytes_are_copied_as_they_lie_on_the_card() {
+    let _turn = crate::tests::host::CARD
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    assert!(ready(host));
+    let source = make(host, Kind::Shared, 4096).unwrap();
+    let written = make(host, Kind::Shared, 4096).unwrap();
+    let words: Vec<u32> = (1..=64)
+        .map(|word| 0x0403_0201_u32.wrapping_mul(word))
+        .collect();
+    put(&source, 0, &words);
+    let copies = [
+        (
+            Unpack::copied_bytes(read(source.gpu + 6, 10)).unwrap(),
+            written.gpu,
+        ),
+        (
+            Unpack::copied_bytes(read(source.gpu + 64, 64)).unwrap(),
+            written.gpu + 256,
+        ),
+    ];
+    ran(host, &copies);
+    let bytes = bytes_of(&words);
+    let landed = bytes_of(&words_at(&written, 0, 3));
+    assert_eq!(landed[..10], bytes[6..16]);
+    assert_eq!(words_at(&written, 256, 16), words[16..32]);
     assert_eq!(crate::removal::layer_messages(host.device()), None);
 }
 
