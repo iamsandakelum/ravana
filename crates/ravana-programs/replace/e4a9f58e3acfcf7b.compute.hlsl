@@ -8,14 +8,16 @@
 // coarse derivatives from the coordinates its neighbours make while every pixel inside the target runs
 // the loop, and level 0 otherwise.
 //
-// Bindings as the translation declares them: user data 4 and 5 the tables, 8 the groups along X of a
-// folded dispatch; the immediate sampler s0; both heaps by index, a table's view at its byte offset over
-// 32 and a loaded descriptor word's at the word; a title slot at or past those the card's heap keeps
-// reads the view of nothing that ends them, as in translations.
+// Bindings as the translation declares them: user data 8 the groups along X of a folded dispatch, 9 and 10
+// the places of tables 1 and 0 among the tables' lists the host binds at t247 of space 1; the immediate
+// sampler s0; both heaps by index, a table's view at the slot its list's word names, at most the null
+// slot, and a loaded descriptor word's at the word, where a title slot at or past those the card's heap
+// keeps reads the view of nothing that ends them, as in translations.
 //
-// interface: user data b0 space0 9 dwords [4:table/0/0 5:table/1/0 8:DispatchFold/0/0]; constant buffers b space1 []; raw views t space1 []; raw views u space1 []; structures t space1 []; ordered views from u0 of spaces []; samplers s0 to s0 space0 [0:00000092/00c00000/14500000/00000000]
+// interface: user data b0 space0 11 dwords [8:DispatchFold/0/0 9:TableList/1/0 10:TableList/0/0]; constant buffers b space1 []; raw views t space1 [247]; raw views u space1 []; structures t space1 []; ordered views from u0 of spaces []; samplers s0 to s0 space0 [0:00000092/00c00000/14500000/00000000]
 
 cbuffer UserData : register(b0, space0) { uint4 user[3]; };
+ByteAddressBuffer lists : register(t247, space1);
 
 // The console's fused multiply-add, compiled apart and linked in, so precise leaves it to the
 // card as a translation's.
@@ -43,14 +45,10 @@ struct Slots
 
 static Slots slots;
 
-// The heap slot of the descriptor at byte `at` of the table whose user word is `table`: at most the view
-// of nothing that ends the title slots the card's heap keeps, for a table starting below them, else at
-// most the null slot.
-uint table_slot(uint table, uint at)
-{
-    uint index = (table + at) >> 5u;
-    return min(index, (table >> 5u) < TITLE_SLOTS ? TITLE_SLOTS : NULL_SLOT);
-}
+// The heap slot the tables' lists name for the descriptor at byte `at` of the table whose list starts at
+// byte `list` of the lists, both in the console's descriptor bytes: the list's word there, at most the null
+// slot.
+uint listed_slot(uint list, uint at) { return min(lists.Load(((list + at) >> 5u) << 2u), NULL_SLOT); }
 
 // The heap slot of a descriptor word the program loads, its heap byte `word << 5`: at most the view of
 // nothing that ends the title slots the card's heap keeps.
@@ -60,32 +58,32 @@ uint word_slot(uint word)
     return min(index, TITLE_SLOTS);
 }
 
-// Fills `slots` from the tables' user words.
+// Fills `slots` from the tables' lists.
 void read_slots()
 {
-    uint first = user[1].x, second = user[1].y;
-    slots.class_records = table_slot(first, 0x20u);
-    slots.tints = table_slot(first, 0x180u);
-    slots.decals = table_slot(first, 0x220u);
-    slots.frame = table_slot(first, 0x2e0u);
-    slots.materials = table_slot(first, 0x300u);
-    slots.key_views = table_slot(first, 0x3c0u);
-    slots.views = table_slot(first, 0x500u);
-    slots.instances = table_slot(first, 0x560u);
-    slots.boxes = table_slot(first, 0x760u);
-    slots.depth = table_slot(first, 0x940u);
-    slots.objects = table_slot(first, 0xd80u);
-    slots.pass = table_slot(second, 0x40u);
-    slots.visibility = table_slot(second, 0x60u);
-    slots.tile_masks = table_slot(second, 0x80u);
-    slots.tiles = table_slot(second, 0xa0u);
-    slots.target_code = table_slot(second, 0xc0u);
-    slots.target_reflect = table_slot(second, 0xe0u);
-    slots.target_signed = table_slot(second, 0x100u);
-    slots.target_shade = table_slot(second, 0x120u);
-    slots.target_normal = table_slot(second, 0x140u);
-    slots.target_colour = table_slot(second, 0x160u);
-    slots.rows = table_slot(second, 0x1a0u);
+    uint first = user[2].z, second = user[2].y;
+    slots.class_records = listed_slot(first, 0x20u);
+    slots.tints = listed_slot(first, 0x180u);
+    slots.decals = listed_slot(first, 0x220u);
+    slots.frame = listed_slot(first, 0x2e0u);
+    slots.materials = listed_slot(first, 0x300u);
+    slots.key_views = listed_slot(first, 0x3c0u);
+    slots.views = listed_slot(first, 0x500u);
+    slots.instances = listed_slot(first, 0x560u);
+    slots.boxes = listed_slot(first, 0x760u);
+    slots.depth = listed_slot(first, 0x940u);
+    slots.objects = listed_slot(first, 0xd80u);
+    slots.pass = listed_slot(second, 0x40u);
+    slots.visibility = listed_slot(second, 0x60u);
+    slots.tile_masks = listed_slot(second, 0x80u);
+    slots.tiles = listed_slot(second, 0xa0u);
+    slots.target_code = listed_slot(second, 0xc0u);
+    slots.target_reflect = listed_slot(second, 0xe0u);
+    slots.target_signed = listed_slot(second, 0x100u);
+    slots.target_shade = listed_slot(second, 0x120u);
+    slots.target_normal = listed_slot(second, 0x140u);
+    slots.target_colour = listed_slot(second, 0x160u);
+    slots.rows = listed_slot(second, 0x1a0u);
 }
 
 // Views of a heap slot, typed as the translation types them.
@@ -1118,7 +1116,7 @@ void main(uint3 group : SV_GroupID, uint thread : SV_GroupIndex)
 {
     uint tile;
     if (!tile_of(group, tile)) return;
-    uint word = rw_bytes_at(table_slot(user[1].y, 0xa0u)).Load(tile * 4u);
+    uint word = rw_bytes_at(listed_slot(user[2].y, 0xa0u)).Load(tile * 4u);
     if (word == 0xffffffffu) return;
     read_slots();
 
