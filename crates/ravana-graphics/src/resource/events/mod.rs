@@ -40,7 +40,6 @@ use ravana_core::switches::{Flag, Rule};
 
 use super::copies::{self, Ask, PcTexture};
 use crate::descriptor::pc::{readied_by_list, rebuild_slot};
-use crate::descriptor::standin;
 use crate::descriptor::view::TitleView;
 use crate::host::Host;
 use crate::list::host::HostList;
@@ -259,7 +258,7 @@ fn serve(host: &Host, list: &mut HostList, event: Event, baking: bool) {
     if unsafe { super::alias::fill(host, list, object, event.address) } {
         return;
     }
-    if ask(list, object, &copy, baking) && !copy.filled() {
+    if ask(list, object, baking) && !copy.filled() {
         UNFILLED
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -267,12 +266,11 @@ fn serve(host: &Host, list: &mut HostList, event: Event, baking: bool) {
     }
 }
 
-/// Asks `list` for the upload of `copy`, the copy of the title texture at
+/// Asks `list` for the upload of the copy of the title texture at
 /// `object`: in the list's own submission for a bake, else ahead of the
 /// lists where it may, the slots naming it held on what they showed until
-/// it has landed, and any stand-in the texture pass made of it waiting for
-/// that landing. Whether it was asked.
-fn ask(list: &mut HostList, object: usize, copy: &Arc<PcTexture>, baking: bool) -> bool {
+/// it is on the card. Whether it was asked.
+fn ask(list: &mut HostList, object: usize, baking: bool) -> bool {
     let asked = if baking {
         unsafe { copies::ask_upload_now(list, object) }
     } else {
@@ -280,9 +278,6 @@ fn ask(list: &mut HostList, object: usize, copy: &Arc<PcTexture>, baking: bool) 
     };
     if asked {
         COUNTS[ASKED].fetch_add(1, Ordering::Relaxed);
-        if !baking && super::ahead::on_way(copy) {
-            standin::ahead(copy);
-        }
     }
     asked
 }
@@ -303,7 +298,7 @@ fn ask_again(list: &mut HostList, baking: bool) {
         }
         if asked < MOST_AGAIN && !super::ahead::on_way(&copy) {
             asked += 1;
-            ask(list, object, &copy, baking);
+            ask(list, object, baking);
         }
         kept.push((object, weak));
     }

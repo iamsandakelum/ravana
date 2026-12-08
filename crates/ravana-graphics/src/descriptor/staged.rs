@@ -15,8 +15,8 @@
 //! is reset, and an ended view waits for every live list whose serial is at
 //! or below the count when it ended. A list made live later cannot find it.
 //! So a slot a live list named shows the same view until the list ends, with
-//! nothing held per list. A full region, or a view that cannot be kept (a
-//! stand-in shown, levels in waiting), is the caller's to make in a slot of
+//! nothing held per list. A full region, or a view that cannot be kept
+//! (one held back, levels in waiting), is the caller's to make in a slot of
 //! its own. With `RAVANA_TABLE_LISTS_CHECK=1` one table list in 16 a list
 //! makes has its staged views checked against views made afresh. A line a
 //! second counts the views made, found, ended, checked and waiting.
@@ -134,12 +134,10 @@ pub fn slots_for(scratch: u32) -> u32 {
 
 /// Whether a staged view showing `held`, made at the table's answers
 /// `made_at` (0 for a view of anything but title memory), stands with the
-/// answers at `answers`: what it shows is still there, its copy of title
-/// memory still answers for its memory, and its texture's copy shows no
-/// stand-in now.
+/// answers at `answers`: what it shows is still there and its copy of
+/// title memory still answers for its memory.
 pub fn stands(held: Option<&Held>, made_at: u64, answers: u64) -> bool {
-    let stand_in = matches!(held, Some(Held::Texture(copy)) if super::standin::stands_in(copy));
-    !super::kept::gone_from(held) && (made_at == 0 || made_at == answers) && !stand_in
+    !super::kept::gone_from(held) && (made_at == 0 || made_at == answers)
 }
 
 /// The shards of a region's index, by record.
@@ -149,7 +147,7 @@ const SHARDS: usize = 64;
 const IDLE_FRAMES: u64 = 8;
 
 /// What a region's maker made of a record: what its view shows, and whether
-/// it may be kept, made whole with no stand-in and no levels in waiting.
+/// it may be kept, made whole, none held back and no levels in waiting.
 pub type Made = (Option<Held>, bool);
 
 /// A staged view: its slot, what it shows, the card address a constant

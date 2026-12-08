@@ -14,7 +14,7 @@ use windows::core::Interface;
 
 use super::descriptor::heap;
 use crate::descriptor::heap::{DescriptorHeap, heap_of};
-use crate::descriptor::pc::rebuild_slot;
+use crate::descriptor::pc::{Held, make_slot_at, rebuild_slot};
 use crate::descriptor::record::{self, Named, VIEW_TAG};
 use crate::descriptor::write::{placed_resource, shader_resource};
 use crate::host::Host;
@@ -398,9 +398,9 @@ fn levels_taken_off_and_given_back_keep_their_texels() {
 }
 
 /// On the card: a slot of a token's view shows nothing while the token has
-/// no texture, a stand-in for a draw while its texture's copies are not
-/// ahead of every reader, and the texture once a drain sent them and the
-/// card ran every submission before it.
+/// no texture, nothing for a draw too while its texture's copies are not
+/// ahead of every reader, never a stand-in, and the texture once a drain
+/// sent them and the card ran every submission before it.
 #[test]
 fn token_slots_show_their_texture_once_sent() {
     let _turn = super::host::CARD
@@ -445,6 +445,71 @@ fn token_slots_show_their_texture_once_sent() {
     let levels = tokens.shown(token).unwrap().levels;
     assert!(Arc::ptr_eq(&shown, levels.made().unwrap()));
     assert!(shown.card_held());
+    tokens.release(token);
+    drop(card);
+    let release: unsafe extern "system" fn(*mut std::ffi::c_void) -> u32 =
+        unsafe { super::method(views, 0x10) };
+    assert_eq!(unsafe { release(views) }, 0);
+}
+
+/// On the card: a slot only lists recorded from now on read, a scratch
+/// slot of a table made afresh for a draw, reads nothing while a token has
+/// no texture, then shows its newest texture as soon as the change that
+/// made it is exchanged, its copies queued for the drain ahead of those
+/// lists, never a stand-in; the title's own slot, which lists already on
+/// the card may read, shows nothing for a draw until a drain sent them and
+/// the card ran every submission before it, then the same texture.
+#[test]
+fn own_slots_show_a_token_texture_once_queued() {
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    ravana_sys::probe::install();
+    let (made, views) = heap(0, 4, 1, (0, 0));
+    assert_eq!(made, S_OK);
+    let Some(card) = (unsafe { heap_of(views.expose_provenance()) }) else {
+        return;
+    };
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let state = unsafe { Object::<DescriptorHeap>::state(views) };
+    let tokens = tokens::layer();
+    let token = tokens.hand_out(&range(tokens::Kind::Whole, 0));
+    let mut view = [0_u32; 16];
+    view[..6].copy_from_slice(&[28, 4, 0x1688, 0, 0, u32::MAX]);
+    view[10] = u32::try_from(token & 0xFFFF_FFFF).unwrap();
+    view[11] = u32::try_from(token >> 32).unwrap();
+    let words = description();
+    let handle = state.handle(1).unwrap();
+    unsafe {
+        placed_resource(
+            std::ptr::null_mut(),
+            &raw const words,
+            &raw const view,
+            handle,
+        );
+    }
+    let scratch = card.take(1).unwrap();
+    let (shown_none, nothing) = make_slot_at(host, &card, state, 1, scratch, true);
+    assert!(!shown_none && nothing.is_none());
+    read(tokens, token, 0, &image());
+    tokens.issued(token);
+    let levels = tokens.shown(token).unwrap().levels;
+    let (shown_queued, queued) = make_slot_at(host, &card, state, 1, scratch, true);
+    assert!(shown_queued);
+    let texture = Arc::clone(levels.made().unwrap());
+    assert!(matches!(&queued, Some(Held::Texture(held)) if Arc::ptr_eq(held, &texture)));
+    rebuild_slot(host, &card, state, 1, true);
+    assert!(card.held_texture(1).is_none());
+    drain(tokens, host);
+    rebuild_slot(host, &card, state, 1, true);
+    assert!(
+        card.held_texture(1)
+            .is_some_and(|held| Arc::ptr_eq(&held, &texture))
+    );
+    card.give_back(scratch, 1);
+    drop((queued, texture, levels));
     tokens.release(token);
     drop(card);
     let release: unsafe extern "system" fn(*mut std::ffi::c_void) -> u32 =

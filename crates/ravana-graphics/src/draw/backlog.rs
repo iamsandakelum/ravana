@@ -422,6 +422,12 @@ impl Backlog {
         self.waited
     }
 
+    /// The frames slots waited until served since the last taking, at
+    /// their first look and after looks, counted afresh from here.
+    pub fn take_waited(&mut self) -> [Waited; 2] {
+        std::mem::take(&mut self.waited)
+    }
+
     /// The entry of `slot`.
     fn entry(&self, slot: u32) -> Option<&Entry> {
         self.index.get(&slot).map(|&at| &self.entries[at])
@@ -582,6 +588,16 @@ impl Backlog {
         for &(slot, write, verdict) in told {
             self.tell(slot, write, verdict);
         }
+    }
+
+    /// Takes in what the pass tells of several slots, `told`, as
+    /// [`Backlog::tell_all`] does, those it made, `made` by slot and write,
+    /// counted as served in `frame` first.
+    pub fn tell_served(&mut self, told: &[(u32, u64, Verdict)], made: &[(u32, u64)], frame: u64) {
+        for &(slot, write) in made {
+            self.served(slot, write, frame);
+        }
+        self.tell_all(told);
     }
 
     /// There is room on the card again in `frame`: every slot held for

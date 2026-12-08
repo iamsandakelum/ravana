@@ -1,14 +1,14 @@
 //! First uploads ahead of the lists, spec 07's uploads on a copy queue of
-//! their own (`RAVANA_UPLOAD_AHEAD`, on unless 0): while stand-ins show for
-//! textures not filled yet, the first upload the pass over textures picked
-//! by index asks for of a game-filled texture no list has used, in the
-//! common state and never uploaded, is not left to the list's lead-in: two
-//! threads of Ravana's stage it and copy it on a copy queue of their own,
-//! up to 16 MiB or 64 textures a batch, and once the copy has run the
-//! texture is noted filled, so the slots that showed its stand-in are made
-//! again before the next submission's lists, where before every first
-//! upload was staged on the submitting thread within the staging budget
-//! and the rest carried. Such a first upload that reaches a submission's
+//! their own (`RAVANA_UPLOAD_AHEAD`, on unless 0): while slots wait for
+//! their copies to be on the card, the first upload the pass over textures
+//! picked by index asks for of a game-filled texture no list has used, in
+//! the common state and never uploaded, is not left to the list's
+//! lead-in: two threads of Ravana's stage it and copy it on a copy queue
+//! of their own, up to 16 MiB or 64 textures a batch, and once the copy
+//! has run the texture is noted filled and on the card, so the slots that
+//! kept what they showed for it are made again before the next
+//! submission's lists, where before every first upload was staged on the
+//! submitting thread within the staging budget and the rest carried. Such a first upload that reaches a submission's
 //! lead-in still free to wait, turned down for room when it was asked or
 //! carried from a submission before, goes ahead from there the same way.
 //! At most 96 MiB are on their way; past that uploads go into the lists
@@ -18,12 +18,13 @@
 //! in the common state, from which the lists take it.
 //!
 //! An upload ahead that lands with its copy unfilled, its memory not all
-//! there or all zero, keeps its stand-ins and goes again after 4 frames,
-//! then 8, 16 and 32, and then every 64, 64 a frame at most, until its
-//! copy is filled, let go, or taken out for a coarser one whose memory is
-//! there. With `RAVANA_PARTIAL_UPLOADS` set, as before, such an upload
+//! there or all zero, keeps its slots waiting and goes again after 4
+//! frames, then 8, 16 and 32, and then every 64, 64 a frame at most, until
+//! its copy is filled, let go, or taken out for a coarser one whose memory
+//! is there. With `RAVANA_PARTIAL_UPLOADS` set, as before, such an upload
 //! records zeros into its copy, and once 120 frames have passed since it
-//! first landed so its stand-ins show its copy whatever it holds.
+//! first landed so its copy is taken as on the card whatever it holds, so
+//! its slots show it.
 //!
 //! With `RAVANA_REUPLOAD_AHEAD`, on unless 0, a re-upload the pass finds,
 //! the memory of a filled copy changed, is read ahead too, and so is the
@@ -67,7 +68,7 @@ static AHEAD: Flag = Flag::new("RAVANA_UPLOAD_AHEAD", Rule::OnUnlessZero);
 /// The most bytes of title memory on their way.
 const MOST: u64 = 96 << 20;
 
-/// The frames the stand-ins of an upload ahead that landed with its copy
+/// The frames the slots of an upload ahead that landed with its copy
 /// unfilled wait, with `RAVANA_PARTIAL_UPLOADS` set, before they show its
 /// copy whatever it holds.
 const KEEP_STANDING: u64 = 120;
@@ -129,7 +130,7 @@ struct Parked {
     next: u64,
     /// The goes it had since.
     tries: u32,
-    /// Whether its stand-ins show its copy whatever it holds.
+    /// Whether its slots show its copy whatever it holds.
     released: bool,
 }
 
@@ -501,16 +502,16 @@ fn sweep_rereads(frame: u64) {
     }
 }
 
-/// Uploads that landed unfilled, sent again, and whose stand-ins were let
+/// Uploads that landed unfilled, sent again, and whose slots were let
 /// show their copies, since the meter last spoke.
 static PARKING: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
-/// Copies whose stand-ins were let show them still unfilled, since the
+/// Copies whose slots were let show them still unfilled, since the
 /// start.
 static RELEASED_UNFILLED: AtomicU64 = AtomicU64::new(0);
 
-/// The copies whose stand-ins were let show them still unfilled 120
-/// frames after their upload ahead first landed so, since the start.
+/// The copies whose slots were let show them still unfilled 120 frames
+/// after their upload ahead first landed so, since the start.
 pub fn released_unfilled() -> u64 {
     RELEASED_UNFILLED.load(Ordering::Relaxed)
 }
@@ -528,8 +529,8 @@ pub fn on_way(copy: &PcTexture) -> bool {
         .contains(&key(copy))
 }
 
-/// Takes `upload` ahead of the lists when it may go: stand-ins on, not
-/// asked to go now, its texture never filled nor uploaded nor written by
+/// Takes `upload` ahead of the lists when it may go: slots waiting for
+/// their copies, as `RAVANA_SHOW_AFTER` has them, not asked to go now, its texture never filled nor uploaded nor written by
 /// the card, in the common state, with room on the way and the threads
 /// started; true too when it is on its way already. False leaves it to the
 /// list.
@@ -739,17 +740,16 @@ fn next_batch() -> Vec<Job> {
 }
 
 /// The uploads of `batch` have landed: off the way, their bytes given
-/// back, counted, and those waiting for them told; the stand-ins of those
-/// that filled their copies let show them, the others parked to go again.
+/// back, counted, and those waiting for them told; those that did not fill
+/// their copies parked to go again, the slots of the others made at the
+/// next submission, their copies now on the card.
 fn land(batch: &[Job]) {
     {
         let mut way = ON_WAY.lock().unwrap_or_else(PoisonError::into_inner);
         way.retain(|at| !batch.iter().any(|(upload, _, _)| key(&upload.copy) == *at));
     }
     for (upload, bytes, asked) in batch {
-        if upload.copy.filled() {
-            crate::descriptor::standin::landed_ahead(&upload.copy);
-        } else {
+        if !upload.copy.filled() {
             park(upload);
         }
         let micros = u64::try_from(asked.elapsed().as_micros()).unwrap_or(u64::MAX);
@@ -796,9 +796,9 @@ fn park(upload: &Upload) {
 }
 
 /// Sends again, ahead of this frame's passes, the parked uploads whose gap
-/// has passed, 64 at most; with `RAVANA_PARTIAL_UPLOADS` set, lets the
-/// stand-ins of those still unfilled 120 frames after they first landed
-/// show their copies whatever they hold; and forgets those filled, let go
+/// has passed, 64 at most; with `RAVANA_PARTIAL_UPLOADS` set, takes the
+/// copies of those still unfilled 120 frames after they first landed as on
+/// the card whatever they hold, so their slots show them; and forgets those filled, let go
 /// or due to be taken out for coarser copies. The re-uploads read ahead
 /// that no lead-in took in time are let go first.
 pub fn retry() {
@@ -819,7 +819,7 @@ pub fn retry() {
             continue;
         }
         if partial && !entry.released && frame >= entry.first + KEEP_STANDING {
-            crate::descriptor::standin::landed_ahead(&copy);
+            copy.note_uploaded(crate::host::made().map_or(1, crate::host::Host::finished));
             entry.released = true;
             PARKING[2].fetch_add(1, Ordering::Relaxed);
             RELEASED_UNFILLED.fetch_add(1, Ordering::Relaxed);
@@ -852,7 +852,7 @@ pub fn retry() {
 /// anything: uploads landed, their megabytes, the mean and longest
 /// milliseconds from asking to landing, askings turned down for want of
 /// room, and of those landed unfilled, how many, how many went again and
-/// how many had their stand-ins show their copies, with those parked; and
+/// how many had their slots show their copies, with those parked; and
 /// of the re-uploads read ahead, those handed, read, taken, found changed,
 /// let go untaken, turned down for room, refused for want of the write
 /// log's answer, not read for want of a stamp, and asked while still read,

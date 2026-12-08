@@ -6,7 +6,7 @@
 //! record later copies it from there with the copy it shows, where making
 //! it again would look up its copy in the tables of copies the threads
 //! recording lists meet on and make it anew. Only a view made whole is
-//! kept: one showing its texture's own copy, with no stand-in, and of a
+//! kept: one showing its texture's own copy, none held back, and of a
 //! record. A kept view goes when what it shows can change: its texture's
 //! copy giving way or leaving the registry, which remakes the slots
 //! showing it, its copy of title memory leaving its class or another copy
@@ -271,7 +271,7 @@ fn answers_of(held: Option<&Held>) -> u64 {
 /// Makes at `at` the view of the record `key`, as `make` makes it on
 /// `host`: the kept one copied there with what it shows, where views are
 /// kept and one of the record stands; else made by `make` and kept where
-/// it shows its own copy whole, with no stand-in, the thread's notes of
+/// it shows its own copy whole, none held back, the thread's notes of
 /// both left as `make` left them for the slot's maker. A record of 0 is
 /// made and never kept.
 pub(super) fn make(
@@ -307,8 +307,9 @@ pub(super) fn make(
 /// Copies the kept view of record `key` to `at` on `host`, under its
 /// shard's lock so its slot is not taken for another meanwhile: what it
 /// shows; none where no view of the record stands, where what it shows
-/// stands no longer, which lets it go ([`gone_from`]), or where its copy
-/// shows a stand-in now, which the record's maker shows and never keeps.
+/// stands no longer, which lets it go ([`gone_from`]), or where its slot
+/// waits for its copy to be on the card now, which the record's maker
+/// holds back and never keeps.
 fn copied(host: &Host, views: &Views, key: u64, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<Shows> {
     let mut shard = views
         .shard(key)
@@ -320,7 +321,7 @@ fn copied(host: &Host, views: &Views, key: u64, at: D3D12_CPU_DESCRIPTOR_HANDLE)
         count(GONE);
         return None;
     }
-    if matches!(&entry.held, Some(Held::Texture(copy)) if crate::descriptor::standin::stands_in(copy))
+    if matches!(&entry.held, Some(Held::Texture(copy)) if crate::descriptor::standin::holds_back(copy, super::pc::readied()))
     {
         return None;
     }

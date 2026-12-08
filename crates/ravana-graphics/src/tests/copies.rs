@@ -644,11 +644,12 @@ fn a_submission_uploads_a_texture_once() {
     drop(title);
 }
 
-/// On the card, spec 07's uploads ahead of the lists: with stand-ins on,
-/// the first upload the pass over textures picked by index asks for of a
-/// texture never used goes ahead of the list instead of into its uploads, and once it has landed the copy
-/// is filled, uploaded once and left in the common state, and a list after
-/// it reads back the rows its title memory was tiled from.
+/// On the card, spec 07's uploads ahead of the lists: with slots waiting
+/// for their copies, the first upload the pass over textures picked by
+/// index asks for of a texture never used goes ahead of the list instead
+/// of into its uploads, and once it has landed the copy is filled, on the
+/// card, uploaded once and left in the common state, and a list after it
+/// reads back the rows its title memory was tiled from.
 #[test]
 fn first_uploads_go_ahead_of_the_lists() {
     let _turn = super::host::CARD
@@ -706,7 +707,7 @@ fn first_uploads_go_ahead_of_the_lists() {
     crate::descriptor::standin::set_on(false);
     asking.recycle();
     assert!(asked && went);
-    assert!(copy.filled());
+    assert!(copy.filled() && crate::resource::copies::on_card(&copy));
     assert_eq!((copy.uploads(), copy.state()), (1, 0));
     let back = make(host, Kind::ReadBack, 256 * 16).unwrap();
     let mut list = HostList::fresh(host).unwrap();
@@ -893,7 +894,7 @@ fn the_pass_asks_only_changed_textures() {
 }
 
 /// On the card, spec 07's first uploads ahead at submission: a first
-/// upload the pass asked while it could not go ahead, stand-ins off,
+/// upload the pass asked while it could not go ahead, the waits off,
 /// reaches the submission still free to wait and goes ahead of the lists
 /// there, the copy queue leaving its copy filled in the common state; one
 /// a later list of the same submission also asks, reading it there, is
@@ -1544,11 +1545,11 @@ fn staging_budget() {
 /// On the card: an upload carried over from a submission whose staging
 /// budget ran out is staged by the next submission's first lead-in, with
 /// no list of that submission asking for it; its copy, not shown before,
-/// is filled and shown once that submission has run, which it names as
-/// the one that ran its first upload.
+/// is filled and on the card once that submission has run, which it names
+/// as the one that ran its first upload.
 #[test]
 fn carried_uploads_run_next() {
-    use crate::resource::copies::{carried, carry, shown_yet};
+    use crate::resource::copies::{carried, carry, on_card};
     let _turn = super::host::CARD
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1564,7 +1565,7 @@ fn carried_uploads_run_next() {
     drop(carried());
     carry(&upload);
     drop(asking);
-    assert!(!copy.filled() && !shown_yet(&copy) && copy.uploaded_in() == 0);
+    assert!(!copy.filled() && !on_card(&copy) && copy.uploaded_in() == 0);
     let mut list = HostList::fresh(host).unwrap();
     assert!(list.close().is_ok());
     Run {
@@ -1576,7 +1577,7 @@ fn carried_uploads_run_next() {
     }
     .run(host);
     assert!(carried().is_empty());
-    assert!(copy.filled() && copy.uploaded_in() != 0 && shown_yet(&copy));
+    assert!(copy.filled() && copy.uploaded_in() != 0 && on_card(&copy));
     drop((copy, upload));
     let release: unsafe extern "system" fn(*mut c_void) -> u32 = unsafe { method(texture, 0x10) };
     assert_eq!(unsafe { release(texture) }, 0);
@@ -1587,11 +1588,11 @@ fn carried_uploads_run_next() {
 /// in its own submission whatever the window has spent once any ask says
 /// so; a draw's own ask is never left to wait, the texture pass's first
 /// one may; and an upload given up for good, here for a texture without a
-/// console layout, notes its copy as uploaded, so views show it as it is
-/// once a submission has finished rather than a stand-in for ever.
+/// console layout, notes its copy as uploaded, so it is on the card as it
+/// is once a submission has finished, its slots no longer waiting for it.
 #[test]
 fn urgent_and_given_up_uploads() {
-    use crate::resource::copies::{ask_bake_source, ask_upload_now, shown_yet};
+    use crate::resource::copies::{ask_bake_source, ask_upload_now, on_card};
     let _turn = super::host::CARD
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1632,7 +1633,7 @@ fn urgent_and_given_up_uploads() {
         order: vec![0],
     }
     .run(host);
-    assert!(shown_yet(&upload.copy));
+    assert!(on_card(&upload.copy));
     drop(upload);
     let release: unsafe extern "system" fn(*mut c_void) -> u32 = unsafe { method(texture, 0x10) };
     assert_eq!(unsafe { release(texture) }, 0);

@@ -3,7 +3,8 @@
 //! asked ahead of submissions, the pacing of ray-tracing structure work,
 //! the host's two queues, the sends ahead of a submission's lists and the
 //! passes promised to submissions, the slots kept on their old pictures,
-//! the staged views found and made, the scratch slots refused, the
+//! the texture views standing in for uploads to come and the held slots
+//! made again, the staged views found and made, the scratch slots refused, the
 //! clamps' buffers kept, and the work beside the line: the write watch's
 //! kernel calls outside the submissions' queries with the caller that took
 //! most, the heap buffer passes, the read-back objects' landings and the
@@ -37,6 +38,10 @@ static PROMISED: Whole<1> = Whole::new();
 
 /// The slots kept on what they showed now.
 static HOLDS: Whole<1> = Whole::new();
+
+/// The texture views standing in for uploads to come and the held slots
+/// made again once their copies were on the card, a frame.
+static STANDING: Whole<2> = Whole::new();
 
 /// The staged views made and found, a frame.
 static STAGED: Whole<2> = Whole::new();
@@ -130,6 +135,16 @@ pub fn promised_second(promised: f64) {
 pub fn holds_second(held: f64) {
     if super::figures_shown() {
         HOLDS.write(&[held]);
+    }
+}
+
+/// Takes the texture views made a frame over copies not on the card where
+/// other lists may read them, `shown`, which the slots waiting for their
+/// copies keep at none, and the held slots made again a frame once their
+/// copies were on the card, `made_again`.
+pub fn standing_second(shown: f64, made_again: f64) {
+    if super::figures_shown() {
+        STANDING.write(&[shown, made_again]);
     }
 }
 
@@ -271,6 +286,16 @@ pub(super) struct Holds {
     pub held: f64,
 }
 
+/// The texture views standing in for uploads to come, a frame.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub(super) struct Standing {
+    /// Views made over copies not on the card where other lists may read
+    /// them.
+    pub shown: f64,
+    /// Held slots made again once their copies were on the card.
+    pub made_again: f64,
+}
+
 /// The staged views of the tables read through lists, a frame.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub(super) struct Staged {
@@ -361,6 +386,8 @@ pub(super) struct Told {
     pub sends: Option<Sends>,
     /// The slots kept on their old pictures.
     pub holds: Option<Holds>,
+    /// The texture views standing in for uploads to come.
+    pub standing: Option<Standing>,
     /// The staged views.
     pub staged: Option<Staged>,
     /// The scratch slots refused.
@@ -405,6 +432,9 @@ pub(super) fn gather() -> Told {
             promised: PROMISED.read().map(|[promised]| promised),
         }),
         holds: HOLDS.read().map(|[held]| Holds { held }),
+        standing: STANDING
+            .read()
+            .map(|[shown, made_again]| Standing { shown, made_again }),
         staged: STAGED.read().map(|[made, found]| Staged { made, found }),
         scratch: SCRATCH
             .read()
