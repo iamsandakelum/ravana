@@ -18,7 +18,7 @@
 // Bindings as the translation declares them: user data 4 and 5 the tables, 8 the groups along X of a
 // folded dispatch; the immediate sampler s0; both heaps by index, a table's view at its byte offset over
 // 32 and a loaded descriptor word's at the word; a title slot at or past those the card's heap keeps
-// reads its null slot, as in translations.
+// reads the view of nothing that ends them, as in translations.
 //
 // interface: user data b0 space0 9 dwords [4:table/0/0 5:table/1/0 8:DispatchFold/0/0]; constant buffers b space1 []; raw views t space1 []; raw views u space1 []; structures t space1 []; ordered views from u0 of spaces []; samplers s0 to s0 space0 [0:00000092/00c00000/14500000/00000000]
 
@@ -50,20 +50,21 @@ struct Slots
 
 static Slots slots;
 
-// The heap slot of the descriptor at byte `at` of the table whose user word is `table`: the null slot at
-// or past the title slots the card's heap keeps, of a table starting below them.
+// The heap slot of the descriptor at byte `at` of the table whose user word is `table`: at most the view
+// of nothing that ends the title slots the card's heap keeps, for a table starting below them, else at
+// most the null slot.
 uint table_slot(uint table, uint at)
 {
     uint index = (table + at) >> 5u;
-    return ((table >> 5u) < TITLE_SLOTS && TITLE_SLOTS <= index) ? NULL_SLOT : min(index, NULL_SLOT);
+    return min(index, (table >> 5u) < TITLE_SLOTS ? TITLE_SLOTS : NULL_SLOT);
 }
 
-// The heap slot of a descriptor word the program loads, its heap byte `word << 5`: the null slot at or
-// past the title slots the card's heap keeps.
+// The heap slot of a descriptor word the program loads, its heap byte `word << 5`: at most the view of
+// nothing that ends the title slots the card's heap keeps.
 uint word_slot(uint word)
 {
     uint index = (word << 5u) >> 5u;
-    return TITLE_SLOTS <= index ? NULL_SLOT : index;
+    return min(index, TITLE_SLOTS);
 }
 
 // Fills `slots` from the tables' user words.

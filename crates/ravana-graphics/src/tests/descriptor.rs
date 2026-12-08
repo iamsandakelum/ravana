@@ -841,7 +841,8 @@ fn ranges_poured() {
 }
 
 /// Spec 05 3.11.2's sizes with numbers of our own: a capped card keeps
-/// 262,144 scratch slots just below its null slot and mirrors what is
+/// 262,144 slots just below its null slot, the first a view of nothing
+/// that ends the title slots and the rest scratch, and mirrors what is
 /// left below them, cutting a larger title heap, a smaller one leaving
 /// null slots between its own and the scratch; an uncapped card with twins
 /// keeps up to 2^20 right past the title's slots in a heap of 2^22; an
@@ -858,12 +859,12 @@ fn view_heaps_are_sized() {
             capped.cut,
             capped.ring
         ),
-        (1_000_000, 262_144, 737_855, true, 737_855)
+        (1_000_000, 262_143, 737_855, true, 737_856)
     );
     let small = view_sizing(40_000, Some(999_999), false, None);
     assert_eq!(
         (small.scratch, small.mirrored, small.cut, small.ring),
-        (262_144, 40_000, false, 737_855)
+        (262_143, 40_000, false, 737_856)
     );
     let twins = view_sizing(700_000, Some(2_097_151), true, None);
     assert_eq!(
@@ -878,10 +879,10 @@ fn view_heaps_are_sized() {
     );
     assert_eq!(
         view_sizing(1_000, Some(999_999), false, Some(12_345)).scratch,
-        262_144
+        262_143
     );
     let asked = view_sizing(1_000, Some(999_999), false, Some(600_001));
-    assert_eq!((asked.scratch, asked.ring), (499_998, 500_001));
+    assert_eq!((asked.scratch, asked.ring), (499_997, 500_002));
     let none = view_sizing(640, None, false, None);
     assert_eq!(
         (none.slots, none.mirrored, none.ring),
@@ -891,9 +892,10 @@ fn view_heaps_are_sized() {
 
 /// Translated programs are told the title slots a capped card's view heap
 /// keeps for the title's own as the heap is laid out, with or without
-/// scratch asked: the mirrored slots of a heap cut, and the first scratch
-/// slot of every heap, however large its title heap, so no title slot below
-/// them is ever scratch; an uncapped card's programs are told none.
+/// scratch asked: the mirrored slots of a heap cut, and the slot of every
+/// heap left a view of nothing before its first scratch slot, however
+/// large its title heap, so no title slot below them is ever scratch; an
+/// uncapped card's programs are told none.
 #[test]
 fn programs_are_told_the_title_slots_heaps_show() {
     use ravana_programs::emit::binding::title_slots;
@@ -901,11 +903,12 @@ fn programs_are_told_the_title_slots_heaps_show() {
         let shown = title_slots(999_999, asked);
         let cut = view_sizing(u32::MAX, Some(999_999), false, asked);
         assert!(cut.cut);
-        assert_eq!((cut.mirrored, cut.ring), (shown, shown), "{asked:?}");
+        assert_eq!((cut.mirrored, cut.ring), (shown, shown + 1), "{asked:?}");
         for count in [1_000, 40_000, 600_000, 737_855, 900_000] {
             let laid = view_sizing(count, Some(999_999), false, asked);
-            assert_eq!(laid.ring, shown, "{count} {asked:?}");
-            assert!(laid.mirrored <= shown);
+            assert_eq!(laid.ring, shown + 1, "{count} {asked:?}");
+            assert_eq!(laid.ring + laid.scratch, 999_999, "{count} {asked:?}");
+            assert!(laid.mirrored <= shown && laid.ring > shown);
         }
         for twins in [false, true] {
             assert_eq!(title_slots(2_097_151, asked), 0);
