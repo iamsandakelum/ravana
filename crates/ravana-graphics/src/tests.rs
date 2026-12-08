@@ -6,6 +6,7 @@ mod aside;
 mod bake;
 mod beside;
 mod binds;
+mod charge;
 mod clamps;
 mod copies;
 mod copy_slots;

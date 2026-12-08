@@ -5,10 +5,11 @@
 //! a table or a heap is the view at its index in the host's heap, which
 //! keeps the title's order, or the raw twin of that slot.
 
-use super::attempt::{Attempt, Form};
+use super::attempt::Attempt;
 use super::operand::inline;
 use super::options::HostFacts;
 use super::reads::{self, IndexSource, PickedIndex, PickedRead, TableRead, ViewNeed};
+use super::slots::HeapSlot;
 use crate::dxil::op::{Operation, properties};
 use crate::dxil::{self, Binary, Cast, Predicate};
 use crate::emit::binding::{HostWord, LISTS_SLOT, REPORT_BYTES, REPORTS, report_slot};
@@ -37,7 +38,7 @@ const TYPED_ROOT: &str = "a typed root view";
 const CONSTANT_RESOURCE: &str = "a constant resource descriptor";
 
 /// Why a descriptor loaded from anything but a table or a heap is refused.
-const OUTSIDE_HEAPS: &str = "a descriptor outside the heaps";
+pub(super) const OUTSIDE_HEAPS: &str = "a descriptor outside the heaps";
 
 /// Why a check on made-up views cannot give a program a view read from a
 /// place no table or heap gives.
@@ -47,10 +48,10 @@ const UNPLACED: &str = "a view read outside the tables and heaps";
 const ORDERED_READ: &str = "an ordered view";
 
 /// The bytes of a console view descriptor, as a shift.
-const VIEW_SHIFT: u32 = 5;
+pub(super) const VIEW_SHIFT: u32 = 5;
 
 /// The bytes of a console sampler descriptor, as a shift.
-const SAMPLER_SHIFT: u32 = 4;
+pub(super) const SAMPLER_SHIFT: u32 = 4;
 
 /// The bytes of a constant buffer a handle declares.
 const CONSTANT_BYTES: u32 = 65_536;
@@ -356,11 +357,12 @@ impl<'a> Attempt<'a> {
 
     /// The sampler at the index in the host's sampler heap of the
     /// descriptor the scalar load at `load` reads from its dword `first`,
-    /// one that compares where `comparison`, made once a block.
+    /// one that compares where `comparison`, made once a block, or once for
+    /// the program where [`Attempt::heap_slot`] makes its slot so.
     ///
     /// # Errors
     ///
-    /// As [`Attempt::heap_index`].
+    /// As [`Attempt::heap_slot`].
     fn heap_sampler(
         &mut self,
         load: Site,
@@ -377,17 +379,14 @@ impl<'a> Attempt<'a> {
         if let Some(&made) = self.heap_handles.get(&key) {
             return Ok(made);
         }
-        let index = self.heap_index(load, first, Pick::Sampler)?;
-        let handle = self.out.heap(
-            self.current,
-            index,
-            HeapAccess {
-                sampler: true,
-                non_uniform: self.trace.waterfall.loads.contains(&load),
-                properties: described,
-                bounded: false,
-            },
-        );
+        let slot = self.heap_slot(load, first, Pick::Sampler)?;
+        let access = HeapAccess {
+            sampler: true,
+            non_uniform: self.trace.waterfall.loads.contains(&load),
+            properties: described,
+            bounded: false,
+        };
+        let handle = self.slot_handle(slot, access, false);
         self.heap_handles.insert(key, handle);
         self.note_read(load, first, ViewNeed::Sampler { comparison });
         Ok(handle)
@@ -523,7 +522,8 @@ impl<'a> Attempt<'a> {
     }
 
     /// The handle of the view a descriptor loaded by `load` from its dword
-    /// `first` names, for an access needing `need`: made once a block,
+    /// `first` names, for an access needing `need`: made once a block, or
+    /// once for the program where [`Attempt::heap_slot`] makes its slot so,
     /// from the descriptor's heap index, or the raw twin of that slot where
     /// the host keeps raw twins and the access reads raw bytes, or a
     /// constant buffer from the view heap; an ordered view at that index of
@@ -548,13 +548,13 @@ impl<'a> Attempt<'a> {
         if let Some(&made) = self.heap_handles.get(&key) {
             return Ok(made);
         }
-        let index = self.heap_index(load, first, Pick::Reported)?;
+        let slot = self.heap_slot(load, first, Pick::Reported)?;
+        let non_uniform = self.trace.waterfall.loads.contains(&load);
         if let Need::Texture { ordered: true, .. } = need {
             reads::unseen(ORDERED_READ);
-            let non_uniform = self.trace.waterfall.loads.contains(&load);
             let handle = self
                 .out
-                .ordered_view(self.current, index, described, non_uniform)
+                .ordered_view(self.current, slot.index, described, non_uniform)
                 .ok_or(ORDERED_KINDS)?;
             self.heap_handles.insert(key, handle);
             return Ok(handle);
@@ -565,17 +565,13 @@ impl<'a> Attempt<'a> {
                 Need::Constant => self.heap_loaded(load),
                 Need::Typed { .. } | Need::Texture { .. } | Need::Structured { .. } => false,
             };
-        let index = if twinned { self.twin(index) } else { index };
-        let handle = self.out.heap(
-            self.current,
-            index,
-            HeapAccess {
-                sampler: false,
-                non_uniform: self.trace.waterfall.loads.contains(&load),
-                properties: described,
-                bounded: twinned,
-            },
-        );
+        let access = HeapAccess {
+            sampler: false,
+            non_uniform,
+            properties: described,
+            bounded: false,
+        };
+        let handle = self.slot_handle(slot, access, twinned);
         self.heap_handles.insert(key, handle);
         self.note_read(load, first, ViewNeed::of(need));
         Ok(handle)
@@ -764,52 +760,58 @@ impl<'a> Attempt<'a> {
     }
 
     /// The heap index of the descriptor the scalar load at `load` reads
-    /// from its dword `first`, in the current block: the byte its table
-    /// starts at in the heap, 0 for a heap, with the load's address and
-    /// the dwords before the descriptor, in console descriptors of 32
-    /// bytes a view and 16 a sampler, as `pick` says; read through the
-    /// table's list where tables are read so ([`Attempt::listed_index`]).
-    /// A view index of a
-    /// title slot past those the host shows, as [`Attempt::past_title`]
-    /// finds, is the null slot's, and a view picked for its handle reports
-    /// its reads there where the host takes reports.
+    /// from its dword `first`, picked as `pick` says, as
+    /// [`Attempt::heap_slot`] gives it.
     ///
     /// # Errors
     ///
-    /// Refuses a load from anything but a table or a heap, and returns why
-    /// the table's start or the address's computed part is missing.
+    /// As [`Attempt::heap_slot`].
     pub(super) fn heap_index(
         &mut self,
         load: Site,
         first: u32,
         pick: Pick,
     ) -> Result<dxil::Value, &'static str> {
+        Ok(self.heap_slot(load, first, pick)?.index)
+    }
+
+    /// The heap slot of the descriptor the scalar load at `load` reads
+    /// from its dword `first`: made once and clamped as
+    /// [`Attempt::slot_once`] makes it where handles are made once, else
+    /// in the current block: read through the table's list where tables
+    /// are read so ([`Attempt::listed_index`]), else from the byte its
+    /// table starts at in the heap, 0 for a heap, with the load's address
+    /// and the dwords before the descriptor, in console descriptors of 32
+    /// bytes a view and 16 a sampler, as `pick` says. There a view index of
+    /// a title slot past those the host shows, as [`Attempt::past_title`]
+    /// finds, is the null slot's, a view picked for its handle reporting its
+    /// reads there where the host takes reports, and the index is left for
+    /// the handle to clamp.
+    ///
+    /// # Errors
+    ///
+    /// Refuses a load from anything but a table or a heap, and returns why
+    /// the table's start or the address's computed part is missing.
+    pub(super) fn heap_slot(
+        &mut self,
+        load: Site,
+        first: u32,
+        pick: Pick,
+    ) -> Result<HeapSlot, &'static str> {
+        if self.switches.handles_once {
+            return self.slot_once(load, first, pick);
+        }
         let sampler = pick == Pick::Sampler;
         let address = *self.trace.accesses.get(&load).ok_or(OUTSIDE_HEAPS)?;
-        let Base::Parameter(place) = address.base else {
-            return Err(OUTSIDE_HEAPS);
-        };
-        let kind = self
-            .native
-            .layout
-            .get(place)
-            .map(|parameter| parameter.kind)
-            .ok_or(OUTSIDE_HEAPS)?;
-        if !matches!(
-            kind,
-            RootKind::Table | RootKind::ResourceHeap | RootKind::SamplerHeap
-        ) {
-            return Err(OUTSIDE_HEAPS);
-        }
+        let (place, kind) = self.heap_parameter(&address)?;
         if let Some(listed) = self.listed_index((kind, place), address, first, sampler) {
-            return Ok(listed);
+            return Ok(HeapSlot {
+                index: listed,
+                early: None,
+                bounded: false,
+            });
         }
-        let start = match self.parameter_word(place, 0) {
-            Some(Form::Number(start)) => start,
-            Some(Form::Bit(bit)) => self.widen(bit),
-            Some(Form::Missing(reason)) => return Err(reason),
-            None => return Err(OUTSIDE_HEAPS),
-        };
+        let start = self.table_start(place)?;
         let skip = self.int(address.offset.wrapping_add(4 * first));
         let mut byte = self.binary(Binary::Add, start, skip);
         if let Some(computed) = address.computed {
@@ -818,11 +820,16 @@ impl<'a> Attempt<'a> {
         }
         let shift = self.int(if sampler { SAMPLER_SHIFT } else { VIEW_SHIFT });
         let index = self.binary(Binary::LShr, byte, shift);
+        let slot = |index| HeapSlot {
+            index,
+            early: None,
+            bounded: false,
+        };
         if sampler {
-            return Ok(index);
+            return Ok(slot(index));
         }
         let Some(past) = self.past_title(kind, start, index) else {
-            return Ok(index);
+            return Ok(slot(index));
         };
         let reported = if pick == Pick::Reported {
             self.reported_title(kind, start, index)
@@ -833,18 +840,15 @@ impl<'a> Attempt<'a> {
             self.report_reads(reported, past);
         }
         let null = self.int(self.host.null_slot);
-        Ok(self.select(past, null, index))
+        Ok(slot(self.select(past, null, index)))
     }
 
     /// The heap index of the view a load at `address` reads from its dword
     /// `first` of the table at `place` in the layout, a parameter of `kind`,
-    /// where tables are read through lists: for a view table read at a place
-    /// the program names outright, no further than the last descriptor its
-    /// bindings declare in the table, as the host's list of a table holds
-    /// those, the word the tables' lists give at the table's place, as its
-    /// [`HostWord::TableList`] word gives it in steps of 32, plus the
-    /// descriptor's; none for a sampler, a heap, a place the program
-    /// computes or one past the declared descriptors, or with lists off.
+    /// where tables are read through lists, as [`Attempt::listed_entry`]
+    /// finds: the word [`Attempt::list_word`] reads, a word at or past the
+    /// null slot the null slot's, so no read reaches past the host's heap.
+    /// The host made every word, so no title slot is tested.
     fn listed_index(
         &mut self,
         (kind, place): (RootKind, usize),
@@ -852,6 +856,31 @@ impl<'a> Attempt<'a> {
         first: u32,
         sampler: bool,
     ) -> Option<dxil::Value> {
+        let entry = self.listed_entry((kind, place), address, first, sampler)?;
+        let word = self.list_word(entry);
+        let null_slot = self.host.null_slot;
+        if null_slot == 0 {
+            return Some(word);
+        }
+        let null = self.int(null_slot);
+        let inside = self.compare(Predicate::ULt, word, null);
+        Some(self.select(inside, word, null))
+    }
+
+    /// The table slot and byte of the view a load at `address` reads from
+    /// its dword `first` of the table at `place` in the layout, a parameter
+    /// of `kind`, where tables are read through lists: a view table read at
+    /// a place the program names outright, no further than the last
+    /// descriptor its bindings declare in the table, as the host's list of
+    /// a table holds those; none for a sampler, a heap, a place the program
+    /// computes or one past the declared descriptors, or with lists off.
+    pub(super) fn listed_entry(
+        &self,
+        (kind, place): (RootKind, usize),
+        address: Address,
+        first: u32,
+        sampler: bool,
+    ) -> Option<(u8, u32)> {
         if !self.host.table_lists
             || sampler
             || kind != RootKind::Table
@@ -868,34 +897,25 @@ impl<'a> Attempt<'a> {
             .filter(|binding| binding.root == RootKind::Table && binding.slot == slot)
             .map(|binding| binding.table_offset.saturating_mul(4) >> VIEW_SHIFT)
             .max()?;
-        if byte >> VIEW_SHIFT > declared {
-            return None;
-        }
+        (byte >> VIEW_SHIFT <= declared).then_some((slot, byte))
+    }
+
+    /// The heap slot the tables' lists give the entry at byte `byte` of the
+    /// table of root parameter slot `slot`, in the current block: the word
+    /// of the lists the host binds at root SRV [`LISTS_SLOT`] at the
+    /// table's place, as its [`HostWord::TableList`] word gives it in steps
+    /// of 32, plus the descriptor's.
+    pub(super) fn list_word(&mut self, (slot, byte): (u8, u32)) -> dxil::Value {
         let start = self.host_word(HostWord::TableList, u32::from(slot), 0);
         let skip = self.int(byte);
         let byte = self.binary(Binary::Add, start, skip);
         let shift = self.int(VIEW_SHIFT);
-        let index = self.binary(Binary::LShr, byte, shift);
-        Some(self.listed(index))
-    }
-
-    /// The heap slot the word at `place` of the tables' lists names, read
-    /// from the lists the host binds at root SRV [`LISTS_SLOT`]; a word at or
-    /// past the null slot is the null slot's, so no read reaches past the
-    /// host's heap. The host made every word, so no title slot is tested.
-    fn listed(&mut self, place: dxil::Value) -> dxil::Value {
+        let place = self.binary(Binary::LShr, byte, shift);
         let four = self.int(4);
         let byte = self.binary(Binary::Mul, place, four);
         let lists = self.out.root_srv(LISTS_SLOT);
         let undefined = self.out.module.undef(self.out.types.int);
-        let word = self.load_raw(lists, [byte, undefined], 1)[0];
-        let null_slot = self.host.null_slot;
-        if null_slot == 0 {
-            return word;
-        }
-        let null = self.int(null_slot);
-        let inside = self.compare(Predicate::ULt, word, null);
-        self.select(inside, word, null)
+        self.load_raw(lists, [byte, undefined], 1)[0]
     }
 
     /// Whether the view heap index `index`, of a parameter of `kind` whose
@@ -905,7 +925,7 @@ impl<'a> Attempt<'a> {
     /// title's slots is; never one of a table starting at or past them, as
     /// a table made afresh in the host's own slots reads its own there.
     /// None where the host shows every title slot or has no null slot.
-    fn past_title(
+    pub(super) fn past_title(
         &mut self,
         kind: RootKind,
         start: dxil::Value,
@@ -940,7 +960,7 @@ impl<'a> Attempt<'a> {
     /// program's stage cannot write a view without moving the depth test, or
     /// where the program is lowered for lane pairs, whose rewrite takes no
     /// wave operation a lane reaches alone.
-    fn reported_title(
+    pub(super) fn reported_title(
         &mut self,
         kind: RootKind,
         start: dxil::Value,
@@ -983,7 +1003,7 @@ impl<'a> Attempt<'a> {
     /// its first lane adds them at the program's place in the raw view of
     /// the reports below the null slot and leaves the program's key beside
     /// them, every other lane writing past the view's end, which drops it.
-    fn report_reads(&mut self, reported: dxil::Value, past: dxil::Value) {
+    pub(super) fn report_reads(&mut self, reported: dxil::Value, past: dxil::Value) {
         let slot = report_slot(self.host.null_slot);
         let program = self.program;
         let place = u32::try_from(program % u64::from(REPORTS)).unwrap_or(0) * REPORT_BYTES;
@@ -1100,9 +1120,14 @@ impl<'a> Attempt<'a> {
             return Ok(made);
         }
         let index = self.heap_index(load, first, Pick::Unreported)?;
-        let last = self.int(LAST_STRIDE);
-        let inside = self.compare(Predicate::ULt, index, last);
-        let slot = self.select(inside, index, last);
+        let null_slot = self.host.null_slot;
+        let slot = if self.switches.handles_once && null_slot != 0 && null_slot <= LAST_STRIDE {
+            index
+        } else {
+            let last = self.int(LAST_STRIDE);
+            let inside = self.compare(Predicate::ULt, index, last);
+            self.select(inside, index, last)
+        };
         let four = self.int(4);
         let byte = self.binary(Binary::Mul, slot, four);
         let table = self.out.root_srv(register);
