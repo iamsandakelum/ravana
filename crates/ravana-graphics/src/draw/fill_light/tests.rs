@@ -14,9 +14,9 @@ use super::find::{
     Shape, depth_32, depth_like, light_place, raw_bytes, stencil_plane, suits, twice,
 };
 use super::passes::{
-    GAME_LENS, GRID_BYTES, Lens, MODE_ALPHA, MODE_CAMERA, MODE_CONES, MODE_HELD, MODE_ORIGIN,
-    MODE_ROOM, MODE_SEEN, MODE_SHADE, MODE_SKY, Passes, Rays, Step, TILE_BYTES, constants,
-    lens_from, rows_half_height, steps,
+    GAME_LENS, GRID_BYTES, Lens, MODE_ALPHA, MODE_CAMERA, MODE_CONES, MODE_FAR, MODE_HELD,
+    MODE_ORIGIN, MODE_ROOM, MODE_SEEN, MODE_SHADE, MODE_SKY, Passes, Rays, Step, TILE_BYTES,
+    constants, lens_from, rows_half_height, steps,
 };
 use super::{ALPHA_LAYER_RAYS, SHADE_UNSET, filled_by, read_shade, rows_described};
 use super::{
@@ -60,6 +60,7 @@ fn asking(amount: Amount, reflected: Option<Reflected>) -> Settings {
         gloss: Gloss::UNSET,
         sky_seen: true,
         game_cones: true,
+        sky_far: true,
     }
 }
 
@@ -580,6 +581,7 @@ fn constants_carry_the_reflections_words() {
             | MODE_SEEN
             | MODE_HELD
             | MODE_CONES
+            | MODE_FAR
     );
     assert_eq!(
         all[14..]
@@ -591,7 +593,7 @@ fn constants_carry_the_reflections_words() {
     let opaque = words(&plain, &asked, OPAQUE_LAYER);
     assert_eq!(
         opaque[13],
-        MODE_ROOM | MODE_SKY | MODE_SHADE | MODE_SEEN | MODE_HELD | MODE_CONES
+        MODE_ROOM | MODE_SKY | MODE_SHADE | MODE_SEEN | MODE_HELD | MODE_CONES | MODE_FAR
     );
     assert_eq!(opaque[..13], all[..13]);
     let off = Settings {
@@ -603,6 +605,7 @@ fn constants_carry_the_reflections_words() {
         },
         sky_seen: false,
         game_cones: false,
+        sky_far: false,
         ..asked
     };
     let none = words(&plain, &off, OPAQUE_LAYER);
@@ -780,6 +783,7 @@ fn host_structures_keep_the_fill_light_off() {
         gloss: Gloss::UNSET,
         sky_seen: true,
         game_cones: true,
+        sky_far: true,
     };
     let built = asked.under(true);
     assert_eq!(built.amount, Amount::Off);

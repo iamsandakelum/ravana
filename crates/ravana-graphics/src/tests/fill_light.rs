@@ -111,6 +111,7 @@ fn settings(share: f32, reflected: Option<Reflected>) -> Settings {
         gloss: Gloss::UNSET,
         sky_seen: true,
         game_cones: true,
+        sky_far: true,
     }
 }
 

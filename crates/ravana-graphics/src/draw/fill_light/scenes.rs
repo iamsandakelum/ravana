@@ -416,6 +416,7 @@ fn after_passes(
         gloss: Gloss::UNSET,
         sky_seen: true,
         game_cones: true,
+        sky_far: true,
     };
     let (_allocator, list) = open_list(host);
     unsafe { list.SetDescriptorHeaps(&[Some(heap.clone())]) };

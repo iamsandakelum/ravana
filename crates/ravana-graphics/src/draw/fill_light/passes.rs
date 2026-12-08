@@ -211,6 +211,10 @@ pub const MODE_HELD: u32 = 128;
 /// screen-space cones.
 pub const MODE_CONES: u32 = 256;
 
+/// The mode's bit for the share of the sky a surface sees counting a way
+/// held only by a surface at least two metres off.
+pub const MODE_FAR: u32 = 512;
+
 /// What a reflections' dispatch is filled with.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Rays {
@@ -433,8 +437,8 @@ pub fn steps(
 /// The mode the passes run in over `targets` with `settings`, for
 /// reflection rays of `layer`: the room's light, the alpha layer, the sky
 /// kept, the shading, the share of the sky taken from the memory, the
-/// holders' light and the game's cones as the settings ask, and the
-/// glass's depth and the camera's rows as `targets` bind them.
+/// holders' light, the game's cones and the far sky as the settings ask,
+/// and the glass's depth and the camera's rows as `targets` bind them.
 pub fn mode(targets: &Targets, settings: &Settings, layer: u32) -> u32 {
     [
         (settings.gloss.room, MODE_ROOM),
@@ -446,6 +450,7 @@ pub fn mode(targets: &Targets, settings: &Settings, layer: u32) -> u32 {
         (settings.sky_seen, MODE_SEEN),
         (settings.gloss.held, MODE_HELD),
         (settings.game_cones, MODE_CONES),
+        (settings.sky_far, MODE_FAR),
     ]
     .into_iter()
     .filter(|(on, _)| *on)

@@ -36,7 +36,9 @@
 //! from a point reaches the sky where it leads away from the eye to where
 //! the picture shows the sky, or above its top where the top row does and
 //! the memory below saw no surface that way (`RAVANA_AMBIENT_SKY_SEEN`),
-//! passing behind no surface; each grid point keeps the share of eight ways
+//! passing behind no surface, none nearer than two metres with
+//! `RAVANA_AMBIENT_SKY_FAR`, as the game's own cones shade what stands
+//! that near; each grid point keeps the share of eight ways
 //! over its surface that do, a way toward the eye taken as its like away
 //! from it over ground.
 //!
@@ -159,6 +161,11 @@ static LENS_ROWS: Flag = Flag::new("RAVANA_AMBIENT_LENS_ROWS", Rule::OnUnlessZer
 /// picture where the memory saw a surface: `RAVANA_AMBIENT_SKY_SEEN`, on
 /// unless 0.
 static SKY_SEEN: Flag = Flag::new("RAVANA_AMBIENT_SKY_SEEN", Rule::OnUnlessZero);
+
+/// Whether the share of the sky a surface sees counts a way held only by
+/// a surface at least two metres off, nearer ones left to the game's own
+/// cones: `RAVANA_AMBIENT_SKY_FAR`, on unless 0.
+static SKY_FAR: Flag = Flag::new("RAVANA_AMBIENT_SKY_FAR", Rule::OnUnlessZero);
 
 /// The reflections' shading where `RAVANA_AMBIENT_SPECULAR_SHADE` gives
 /// none: a held way keeps a fifth of the stand-in, and the ways reach 2
@@ -495,6 +502,10 @@ pub struct Settings {
     /// Whether the lift leaves its creases out, as the game's final gather
     /// shades the lifted light in its own screen-space cones.
     pub game_cones: bool,
+    /// Whether the share of the sky a surface sees counts a way held only
+    /// by a surface at least two metres off, as the game's own cones shade
+    /// what stands nearer.
+    pub sky_far: bool,
 }
 
 impl Settings {
@@ -518,6 +529,7 @@ impl Settings {
             },
             sky_seen: SKY_SEEN.on(),
             game_cones: GAME_CONES.on(),
+            sky_far: SKY_FAR.on(),
         }
         .under(
             crate::structures::on()
@@ -989,6 +1001,7 @@ fn tally(outcome: Outcome, settings: &Settings) {
         sky_kept = settings.gloss.sky_kept,
         held = settings.gloss.held,
         sky_seen = settings.sky_seen,
+        sky_far = settings.sky_far,
         "the fill light after the reflections in {seconds:.0} s: {} dispatches in {} frames of the world, layers {}, each followed before the screen-space resolve, {} with the camera's rows and {} of glass with its own depth; {} of water or a layer left out and {} early or without their views left as they were",
         counts.ran.swap(0, Ordering::Relaxed),
         world.saturating_sub(from),

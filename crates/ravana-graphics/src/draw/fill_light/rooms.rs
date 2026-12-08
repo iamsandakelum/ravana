@@ -800,6 +800,7 @@ fn asking(gloss: Gloss) -> Settings {
         gloss,
         sky_seen: true,
         game_cones: true,
+        sky_far: true,
     }
 }
 
@@ -1768,4 +1769,46 @@ fn a_wall_beside_a_figure_keeps_its_diffuse_light() {
     );
     let creased = kept(false);
     assert!(creased <= 0.88, "in the creases: {creased}");
+}
+
+/// The halo, scene 4: in deep shade, where the game's own light stands far
+/// over the estimate and the share of the sky a place sees floors it, the
+/// ground 0.3 to 0.4 metres before the bike keeps at least 0.85 of open
+/// ground's light with surfaces nearer than two metres left to the game's
+/// cones, and at most 0.8 with the bike holding its ways.
+#[test]
+fn ground_before_a_bike_in_deep_shade_keeps_its_light() {
+    let Some((host, _turn)) = card() else {
+        return;
+    };
+    let eye = Eye::new([0.0, EYE_HEIGHT, 0.0], 0.0, 5.0);
+    let before = [[-2.3, 0.0, 8.6], [-2.0, 0.0, 8.7], [-1.7, 0.0, 8.6]];
+    let open = [[-2.3, 0.0, 6.0], [-2.0, 0.0, 6.2], [-1.7, 0.0, 6.0]];
+    let kept = |far: bool| {
+        let passes = Passes::new(host).unwrap();
+        let seen = Seen::new(host, (&shaded_lot(0.04, 0.04), eye), 1.0, 8.0);
+        let settings = Settings {
+            sky_far: far,
+            ..asking(Gloss::UNSET)
+        };
+        let light = seen.lifted(host, &passes, &settings, 20);
+        let mean = |points: &[[f32; 3]]| {
+            points
+                .iter()
+                .map(|&point| around_point(&light, (eye, PICTURE), point))
+                .sum::<f32>()
+                / 3.0
+        };
+        mean(&before) / mean(&open).max(1e-9)
+    };
+    let far = kept(true);
+    let near = kept(false);
+    assert!(
+        far >= 0.85,
+        "near surfaces left to the game's cones: {far}, all holding: {near}"
+    );
+    assert!(
+        near <= 0.8,
+        "the bike holding its ways: {near}, left to the cones: {far}"
+    );
 }

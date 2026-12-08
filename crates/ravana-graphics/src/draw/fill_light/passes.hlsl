@@ -94,6 +94,7 @@
 #define FULL_CELL 16.0
 #define FORGET 0.998
 #define HELD_LEAST 0.3
+#define FAR_LEAST 2.0
 
 #define MODE_ROOM 1
 #define MODE_ALPHA 2
@@ -104,6 +105,7 @@
 #define MODE_SEEN 64
 #define MODE_HELD 128
 #define MODE_CONES 256
+#define MODE_FAR 512
 
 #define SIGNATURE "RootConstants(num32BitConstants = 16, b0), UAV(u1), UAV(u2), DescriptorTable(UAV(u0, flags = DESCRIPTORS_VOLATILE | DATA_VOLATILE)), DescriptorTable(SRV(t0, flags = DESCRIPTORS_VOLATILE | DATA_VOLATILE)), DescriptorTable(SRV(t1, flags = DESCRIPTORS_VOLATILE | DATA_VOLATILE)), DescriptorTable(SRV(t2, flags = DESCRIPTORS_VOLATILE | DATA_VOLATILE))"
 
@@ -332,10 +334,10 @@ bool sky_at(float2 at)
 // How a march along the way from `start` along `direction` ends, at
 // MARCH_STEPS distances along it, from MARCH_FIRST metres each
 // MARCH_GROWTH times the last: -1 where it passes behind a surface by no
-// more than a surface may be deep, 1 where it leaves the picture through
-// its top, at `exit`, 2 through a side or the bottom, and 0 where it runs
-// its steps out.
-int marched(float3 start, float3 direction, out float2 exit)
+// more than a surface may be deep, that surface at least `least` metres
+// from `start`, 1 where it leaves the picture through its top, at `exit`,
+// 2 through a side or the bottom, and 0 where it runs its steps out.
+int marched(float3 start, float3 direction, float least, out float2 exit)
 {
     float2 picture = float2(depth_size);
     float travelled = MARCH_FIRST;
@@ -356,7 +358,8 @@ int marched(float3 start, float3 direction, out float2 exit)
         }
         float stored = stored_at(int2(at));
         float surface = near_plane / max(stored, 1e-7);
-        if (!on_sky(stored) && ahead.z > surface && ahead.z - surface <= allowed_at(surface))
+        if (!on_sky(stored) && ahead.z > surface && ahead.z - surface <= allowed_at(surface)
+            && length(point_at(int2(at), surface) - start) >= least)
         {
             return -1;
         }
@@ -548,7 +551,9 @@ int sky_remembered(float3 direction, float column)
 // heading for a surface or off the picture's sides or bottom below its
 // top. The memory only ever holds a way back, so the sky it saw that way
 // before, from a place since left, never stands for a roof the top row
-// shows now.
+// shows now. With the far sky asked for, a surface nearer than FAR_LEAST
+// metres holds no way: the game's own screen-space cones shade a place
+// that near a surface after the lift.
 bool reaches_sky(float3 start, float3 direction)
 {
     if (direction.z <= 0.0)
@@ -565,7 +570,7 @@ bool reaches_sky(float3 start, float3 direction)
         return false;
     }
     float2 exit;
-    int end = marched(start, direction, exit);
+    int end = marched(start, direction, (mode & MODE_FAR) != 0 ? FAR_LEAST : 0.0, exit);
     if (end < 0)
     {
         return false;
@@ -595,7 +600,7 @@ bool sky_inside(float3 start, float3 direction)
         return false;
     }
     float2 exit;
-    return marched(start, direction, exit) >= 0;
+    return marched(start, direction, 0.0, exit) >= 0;
 }
 
 // The share of the sky the surface at `centre` facing `normal` sees: of
