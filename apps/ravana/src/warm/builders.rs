@@ -128,7 +128,7 @@ const EXPECTED_MS: [u32; 3] = [4_000, 1_000, 150];
 
 /// The expected milliseconds from which a record is built on a thread held
 /// on the performance cores.
-const LONG_MS: u32 = 8_000;
+const PERFORMANCE_CORE_MS: u32 = 8_000;
 
 /// How many compiles run at once, in how many builders, at which priority.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -590,7 +590,7 @@ fn feed(pass: &Pass<'_, '_>, state: &mut State) {
                 state.waiting = true;
                 return;
             }
-            let long = item.ms >= LONG_MS && longs < state.long_most;
+            let long = item.ms >= PERFORMANCE_CORE_MS && longs < state.long_most;
             let word = word_of(&pass.books, item.book);
             if !state.builders[index].give(word, item, long) {
                 break;
