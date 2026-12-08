@@ -6,8 +6,8 @@ use std::collections::HashMap;
 use std::sync::atomic::Ordering;
 
 use super::{
-    FIRST_BARRIERS, LEAD_IN, LIST_START, Longest, Program, STARTS, TESTED, TOLD, begun, leads,
-    stretches, top, work,
+    FIRST_BARRIERS, LEAD_IN, LIST_START, Longest, Program, STARTS, TESTED, TOLD, begun, by_queue,
+    leads, phased, queue_name, stretches, top, window_lines, window_of, work,
 };
 
 /// Each stretch between two stamps counts for its program with its calls;
@@ -33,6 +33,88 @@ fn stretches_count_for_their_programs() {
         ]
     );
     assert_eq!(stretches(&[0, 500], &named[..1]), Vec::new());
+}
+
+/// Each stretch counts for its phase as for its program: one whose first
+/// stamp was never written or whose stamps run backwards counts nothing.
+#[test]
+fn stretches_count_for_their_phases() {
+    let ticks = [0, 1_000, 1_600, 2_500, 2_400];
+    let named = [
+        (String::from("compute 0b3c2a11"), 2),
+        (String::from("compute 6d7fe774"), 3),
+        (String::from("mesh 89d510b4 pixel b15ba489"), 1),
+        (String::from("compute f22a76fc"), 1),
+    ];
+    let counted = phased(&ticks, &named, &[5, 1, 67, crate::phase::NONE]);
+    assert_eq!(
+        counted,
+        vec![
+            (1, String::from("compute 6d7fe774"), 600, 3),
+            (67, String::from("mesh 89d510b4 pixel b15ba489"), 900, 1),
+        ]
+    );
+}
+
+/// The game's queues come with the card's longest first, ties by address,
+/// each named by the kind of list it runs and its address; lists sent on
+/// no queue of the game's and a queue let go are named so.
+#[test]
+fn queues_are_told_longest_first_by_kind() {
+    let queues: HashMap<usize, (u64, u64)> = [
+        (0x2000, (500, 4)),
+        (0x1000, (9_000, 120)),
+        (0x3000, (500, 2)),
+        (0, (10, 1)),
+    ]
+    .into_iter()
+    .collect();
+    assert_eq!(
+        by_queue(&queues),
+        vec![
+            (0x1000, 9_000, 120),
+            (0x2000, 500, 4),
+            (0x3000, 500, 2),
+            (0, 10, 1)
+        ]
+    );
+    assert_eq!(queue_name(0x1000, Some(0)), "direct 0x1000");
+    assert_eq!(queue_name(0x2000, Some(2)), "compute 0x2000");
+    assert_eq!(queue_name(0x3000, Some(3)), "copy 0x3000");
+    assert_eq!(queue_name(0x4000, None), "gone 0x4000");
+    assert_eq!(queue_name(0, None), "on no queue of the game's");
+}
+
+/// A window reads as a start and a length in seconds; nothing else reads.
+/// Its lines name their fields first, then each phase and program with the
+/// card's longest first, milliseconds and calls a frame and its share, `-`
+/// for no phase.
+#[test]
+fn windows_read_and_write_every_program_by_phase() {
+    assert_eq!(window_of("140,150"), Some((140.0, 150.0)));
+    assert_eq!(window_of(" 12.5 , 3 "), Some((12.5, 3.0)));
+    assert_eq!(window_of("140"), None);
+    assert_eq!(window_of("140,0"), None);
+    assert_eq!(window_of("-1,5"), None);
+    assert_eq!(window_of("a,5"), None);
+    let totals: HashMap<(u16, String), (u64, u64)> = [
+        ((1, String::from("compute 6d7fe774")), (3_000, 40)),
+        (
+            (crate::phase::NONE, String::from("list start")),
+            (1_000, 20),
+        ),
+    ]
+    .into_iter()
+    .collect();
+    let lines = window_lines(&totals, 10, 100.0);
+    assert_eq!(
+        lines,
+        vec![
+            String::from("phase\tprogram\tms\tcalls\tshare"),
+            String::from("1\tcompute 6d7fe774\t3.000\t4.0\t75.00"),
+            String::from("-\tlist start\t1.000\t2.0\t25.00"),
+        ]
+    );
 }
 
 /// The programs come longest first, ties by name, as many as asked.
