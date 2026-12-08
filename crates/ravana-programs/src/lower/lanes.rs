@@ -31,8 +31,9 @@ const HOST_LANES: u32 = 32;
 
 impl Attempt<'_> {
     /// The lane boolean `node` as a bit in the current block, made once
-    /// per block: the fact its top variable stands for, combined with its
-    /// two branches.
+    /// per block: split where its paths meet when lane booleans split,
+    /// else the fact its top variable stands for, combined with its two
+    /// branches.
     ///
     /// # Errors
     ///
@@ -42,7 +43,13 @@ impl Attempt<'_> {
             return Ok(self.out.module.bool(node == Node::TRUE));
         }
         let key = (self.current, node);
-        if let Some(&made) = self.booleans.get(&key) {
+        if let Some(&made) = self.booleans.made.get(&key) {
+            return Ok(made);
+        }
+        if self.switches.lane_split
+            && let Some(made) = self.split_lane(node)?
+        {
+            self.booleans.made.insert(key, made);
             return Ok(made);
         }
         let lanes = self.lanes;
@@ -67,7 +74,7 @@ impl Attempt<'_> {
                 self.out.module.select(block, fact, high, low)
             }
         };
-        self.booleans.insert(key, made);
+        self.booleans.made.insert(key, made);
         Ok(made)
     }
 
@@ -141,7 +148,7 @@ impl Attempt<'_> {
     /// the quad is in a mask, as the host runs a quad's helper lanes
     /// itself; where the host lanes are the console's, the lane's own bit of
     /// a mask held as a number or of a constant set of lanes.
-    fn fact(&mut self, variable: u32) -> Result<dxil::Value, &'static str> {
+    pub(super) fn fact(&mut self, variable: u32) -> Result<dxil::Value, &'static str> {
         let Some((atom, _)) = self.lanes.store.atom_of(variable) else {
             return Err(UNKNOWN_FACT);
         };

@@ -130,8 +130,8 @@ impl LoopLimit {
 /// `RAVANA_SHADER_OPT` the optimisation, without wide loads where
 /// `RAVANA_WIDE_LOADS` is `0` and without constant rows where
 /// `RAVANA_CONSTANT_ROWS` is; `RAVANA_STRICT_JOINS` and `RAVANA_MESH_OUTPUT_STRICT` on at any
-/// value; `RAVANA_F16_NEAREST`, `RAVANA_FILTER_3D`, `RAVANA_FIRSTLANE_OWN`
-/// and `RAVANA_MESH_RECORDS` on at `1`; `RAVANA_EARLY_DEPTH` on unless `0`;
+/// value; `RAVANA_F16_NEAREST`, `RAVANA_FILTER_3D` and `RAVANA_FIRSTLANE_OWN`
+/// on at `1`; `RAVANA_MESH_RECORDS` and `RAVANA_EARLY_DEPTH` on unless `0`;
 /// `RAVANA_GROUP_SYNC` how far barriers wait; the atomics of loops fenced
 /// unless `RAVANA_LDS_LOOP_ATOMICS` is `0`; first-lane reads of values alike
 /// in every lane taken as each lane's own unless `RAVANA_FIRSTLANE_ALIKE` is
@@ -171,7 +171,7 @@ pub fn lower_switches(read: impl Fn(&str) -> Option<String>) -> LowerSwitches {
         firstlane_own: one("RAVANA_FIRSTLANE_OWN"),
         firstlane_alike: read("RAVANA_FIRSTLANE_ALIKE").as_deref() != Some("0"),
         wave_bases: read("RAVANA_WAVE_BASES").as_deref() != Some("0"),
-        mesh_records: one("RAVANA_MESH_RECORDS"),
+        mesh_records: read("RAVANA_MESH_RECORDS").as_deref() != Some("0"),
         fold_groups: read("RAVANA_INDIRECT_FOLD").as_deref() != Some("0"),
         first_thread_setup: read("RAVANA_LDS_FIRST_THREAD").as_deref() != Some("0"),
         start_masks: read("RAVANA_START_MASKS").as_deref() != Some("0"),
@@ -180,6 +180,7 @@ pub fn lower_switches(read: impl Fn(&str) -> Option<String>) -> LowerSwitches {
         zero_signs: read("RAVANA_ZERO_SIGNS").as_deref() != Some("0"),
         handles_once: read("RAVANA_HANDLES_ONCE").as_deref() != Some("0"),
         counted_loops: read("RAVANA_COUNTED_LOOPS").as_deref() != Some("0"),
+        lane_split: read("RAVANA_LANE_SPLIT").as_deref() != Some("0"),
         node_tests: if one("RAVANA_BVH_BUILDER")
             || read("RAVANA_NODES_MISS").as_deref() == Some("0")
         {
@@ -194,9 +195,10 @@ pub fn lower_switches(read: impl Fn(&str) -> Option<String>) -> LowerSwitches {
 /// The ladder's switches as `read` gives each one's text by name:
 /// `RAVANA_WAVE_LOCAL`, `RAVANA_WAVE_WIDE`, `RAVANA_LOOPS_WAVE` and
 /// `RAVANA_WAVE_FORMS` as their settings read; the form without skips
-/// with scalars followed tried unless `RAVANA_WAVE_DEEP_SKIPS` is `0`, and
-/// the exact forms in place of an inexact first emission unless
-/// `RAVANA_EXACT_FIRST` is `0`.
+/// with scalars followed tried unless `RAVANA_WAVE_DEEP_SKIPS` is `0`, the
+/// exact forms in place of an inexact first emission unless
+/// `RAVANA_EXACT_FIRST` is `0`, and lane pairs unless `RAVANA_LANE_PAIRS`
+/// is `0`.
 pub fn ladder_switches(read: impl Fn(&str) -> Option<String>) -> LadderSwitches {
     LadderSwitches {
         local: WaveLocal::parse(read("RAVANA_WAVE_LOCAL").as_deref()),
@@ -205,6 +207,7 @@ pub fn ladder_switches(read: impl Fn(&str) -> Option<String>) -> LadderSwitches 
         loops: LoopsWave::parse(read("RAVANA_LOOPS_WAVE").as_deref()),
         exact_first: read("RAVANA_EXACT_FIRST").as_deref() != Some("0"),
         forms: WaveForms::parse(read("RAVANA_WAVE_FORMS").as_deref()),
+        lane_pairs: read("RAVANA_LANE_PAIRS").as_deref() != Some("0"),
     }
 }
 
@@ -360,9 +363,6 @@ pub struct WaveForms {
     /// under the same guard, and for the programs whose group shares a
     /// counter in LDS a reservation there.
     pub idiom: bool,
-    /// The programs ruled to run two console lanes a host thread do so
-    /// before any other form, a host wave holding a whole console wave.
-    pub pairs: bool,
     /// The stripped forms of the programs ruled so keep the branches they
     /// leave out as marks: a console wave with no lane left ends at an
     /// early-out or walks the region inert, and the skips whose loops it
@@ -374,13 +374,12 @@ impl WaveForms {
     /// Every form.
     pub const ALL: Self = Self {
         idiom: true,
-        pairs: true,
         marks: true,
     };
 
     /// The setting `text` makes, spaces around each name ignored: `1` or
     /// `all` every form, else the forms of the names it holds, commas
-    /// between, `idiom`, `pairs` and `marks`; none unset or for other names.
+    /// between, `idiom` and `marks`; none unset or for other names.
     pub fn parse(text: Option<&str>) -> Self {
         let names: Vec<&str> = text.unwrap_or_default().split(',').map(str::trim).collect();
         if names.iter().any(|&name| matches!(name, "1" | "all")) {
@@ -388,7 +387,6 @@ impl WaveForms {
         }
         Self {
             idiom: names.contains(&"idiom"),
-            pairs: names.contains(&"pairs"),
             marks: names.contains(&"marks"),
         }
     }
@@ -412,6 +410,10 @@ pub struct LadderSwitches {
     pub exact_first: bool,
     /// The spec's forms taken besides the ladder's own.
     pub forms: WaveForms,
+    /// Whether the programs ruled to run two console lanes a host thread
+    /// do so before any other form, a host wave holding a whole console
+    /// wave.
+    pub lane_pairs: bool,
 }
 
 impl Default for LadderSwitches {
@@ -423,6 +425,7 @@ impl Default for LadderSwitches {
             loops: LoopsWave::Halves,
             exact_first: true,
             forms: WaveForms::default(),
+            lane_pairs: true,
         }
     }
 }
@@ -534,9 +537,9 @@ mod tests {
     /// The lowering's switches read by name: the optimisation's number,
     /// without wide loads or constant rows where their own switches are 0,
     /// strict joins and strict mesh outputs at any value, the 16-bit
-    /// rounding, the hand filter, the host wave's own first lane and the
-    /// mesh records only at 1, the group sync as it reads, early depth,
-    /// the atomics of loops, the first-lane reads of values alike in every
+    /// rounding, the hand filter and the host wave's own first lane only
+    /// at 1, the group sync as it reads, the mesh records, early depth, the
+    /// atomics of loops, the first-lane reads of values alike in every
     /// lane, the claimed console thread numbers, folded dispatches and the
     /// first thread's LDS set-up on but at 0; node tests missed unless the
     /// structure builder runs or their switch is 0; nothing set gives the
@@ -565,12 +568,13 @@ mod tests {
         let other = lower_switches(|name| (name != "RAVANA_SHADER_OPT").then(|| String::from("2")));
         assert!(!other.f16_nearest && other.early_depth && !other.filter_3d);
         assert!(other.strict_joins && other.loop_atomics && !other.firstlane_own);
-        assert!(other.firstlane_alike && other.wave_bases && !other.mesh_records);
+        assert!(other.firstlane_alike && other.wave_bases && other.mesh_records);
         assert_eq!(other.group_sync, GroupSync::Every);
         assert!(set.fold_groups && set.first_thread_setup);
         let off = lower_switches(|_| Some(String::from("0")));
         assert!(!off.loop_atomics && !off.fold_groups && !off.first_thread_setup);
         assert!(!off.early_depth && !off.firstlane_alike && !off.wave_bases);
+        assert!(!off.mesh_records);
         assert_eq!(off.node_tests, super::NodeTests::Read);
         assert_eq!(other.node_tests, super::NodeTests::Missed);
         assert_eq!(set.node_tests, super::NodeTests::Read);
@@ -600,12 +604,14 @@ mod tests {
             loops: LoopsWave::Compute,
             exact_first: false,
             forms: WaveForms::default(),
+            lane_pairs: false,
         };
         assert_eq!(set, expected);
         let other = ladder_switches(|_| Some(String::from("1")));
         assert_eq!(other.wide, WaveWide::Every);
         assert!(other.deep_skips);
         assert_eq!(other.forms, WaveForms::ALL);
+        assert!(other.lane_pairs);
     }
 
     /// The spec's forms: none unset or for names that mean nothing; every
@@ -626,12 +632,22 @@ mod tests {
             }
         );
         assert_eq!(
-            WaveForms::parse(Some("pairs")),
+            WaveForms::parse(Some("marks")),
             WaveForms {
-                pairs: true,
+                marks: true,
                 ..WaveForms::default()
             }
         );
+        assert_eq!(WaveForms::parse(Some("pairs")), WaveForms::default());
+    }
+
+    /// Lane pairs are on unless `RAVANA_LANE_PAIRS` is `0`.
+    #[test]
+    fn lane_pairs_are_on_unless_switched_off() {
+        assert!(LadderSwitches::default().lane_pairs);
+        assert!(ladder_switches(|_| None).lane_pairs);
+        let off = ladder_switches(|name| (name == "RAVANA_LANE_PAIRS").then(|| String::from("0")));
+        assert!(!off.lane_pairs);
     }
 
     /// The host float forms: NVIDIA's all four exact bits by default, masked

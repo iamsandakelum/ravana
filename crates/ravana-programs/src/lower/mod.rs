@@ -149,6 +149,9 @@ mod slots_tests;
 mod smem;
 #[cfg(test)]
 mod smem_tests;
+mod split;
+#[cfg(test)]
+mod split_tests;
 mod stage;
 #[cfg(test)]
 mod stage_tests;

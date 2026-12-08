@@ -7,11 +7,12 @@
 //! engines left out as Ravana's keep-awake work runs on a compute engine
 //! of its own and would show the card busy however idle the frames leave
 //! it, the card memory each of Ravana's pools holds from its own counters,
-//! the pipelines left to make, and once, the machine: the console and the
-//! game's build, the processor's cores, clock and threads, the memory and
-//! its modules, and the card. While the full panel or the extended figures
-//! show, the lines that count them publish whole the meter's second, the
-//! list threads' second and where memory goes.
+//! the pipelines left to make and the records the warm beside the game has
+//! left, read from its file once a second, and once, the machine: the
+//! console and the game's build, the processor's cores, clock and threads,
+//! the memory and its modules, and the card. While the full panel or the
+//! extended figures show, the lines that count them publish whole the
+//! meter's second, the list threads' second and where memory goes.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
@@ -607,6 +608,20 @@ pub(super) struct Figures {
     pub pools: Vec<(Pool, u64)>,
     /// Pipelines queued and not made yet.
     pub left: u64,
+    /// The records the warm beside the game has left to build, while it
+    /// runs.
+    pub warming: Option<u64>,
+}
+
+/// The file in the pipelines folder the warm beside the game keeps the
+/// count of its records left in, a number and a line's end, while it runs.
+const WARMING: &str = "warming.txt";
+
+/// The records the warm beside the game has left to build, as its file in
+/// the pipelines folder says; none while it does not run.
+fn warming_left() -> Option<u64> {
+    let path = crate::pipeline::book::folder()?.join(WARMING);
+    std::fs::read_to_string(path).ok()?.trim().parse().ok()
 }
 
 /// The 3D engines of the card `luid` names, by the numbers their running
@@ -651,6 +666,7 @@ pub(super) fn gather(card: &mut Card, now: Instant) -> Figures {
         video,
         pools,
         left: crate::pipeline::build_queue::left_to_make(),
+        warming: warming_left(),
     }
 }
 

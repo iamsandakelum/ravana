@@ -218,7 +218,7 @@ the PC above:
 
 ```text
 ╭──────────────────────────────────────────────────────────────────────────────╮
-│ RAVANA 0.2.0-beta1 · doctor                          1.0.2.1 · Xbox Series X │
+│ RAVANA 0.3.0-beta1 · doctor                          1.0.2.1 · Xbox Series X │
 ├──────────────────────────────────────────────────────────────────────────────┤
 │ √ windows     Windows 11 Pro 26H2 · build 26300.10075                        │
 │ » processor   Intel(R) Core(TM) i9-14900HX · 16 performance and 16           │
@@ -389,7 +389,7 @@ saying what was kept, or why nothing was:
 
 ```text
 ╭─────────────────────────────────────────────────────────────────────────────────────────────╮
-│ RAVANA 0.2.0-beta1 · ready to play                                  1.0.2.1 · Xbox Series X │
+│ RAVANA 0.3.0-beta1 · ready to play                                  1.0.2.1 · Xbox Series X │
 │ graphics  NVIDIA GeForce RTX 5070 Laptop GPU         display   2560x1600 · 240 Hz           │
 ├────────────────────────────────────────────────────┬────────────────────────────────────────┤
 │   preset              performance                  │ upscaling              auto by default │
@@ -448,7 +448,7 @@ shows how far it is:
 
 ```text
 ╭──────────────────────────────────────────────────────────────────────────────╮
-│ RAVANA 0.2.0-beta1 · warming pipelines               1.0.2.1 · Xbox Series X │
+│ RAVANA 0.3.0-beta1 · warming pipelines               1.0.2.1 · Xbox Series X │
 ├──────────────────────────────────────────────────────────────────────────────┤
 │ graphics  NVIDIA GeForce RTX 5070 Laptop GPU · driver 621.47                 │
 ├──────────────────────────────────────────────────────────────────────────────┤
@@ -481,7 +481,7 @@ stopped. Then the game starts, and the window becomes its panel:
 
 ```text
 ╭──────────────────────────────────────────────────────────────────────────────╮
-│ RAVANA 0.2.0-beta1 · start screen                    1.0.2.1 · Xbox Series X │
+│ RAVANA 0.3.0-beta1 · start screen                    1.0.2.1 · Xbox Series X │
 ├──────────────────────────────────────────────────────────────────────────────┤
 │ graphics  NVIDIA GeForce RTX 5070 Laptop GPU · driver 621.47                 │
 │ display   2560x1600 @ 240 Hz · ASUS ROG Strix G16 display · 1440p output     │
@@ -939,12 +939,13 @@ the milliseconds a frame the card's 3D engine works and its load, how long the
 game waits for the card, the draws a frame and any dropped; the game's memory
 in the PC, without the card's memory Windows also counts in it, the card's
 memory against its budget and the shared GPU memory; the processors, the PC's
-free memory, the commit left and whether the pipelines are ready; the PC itself
-in lines of its own; and history strips of the frame rate, the processors and
-both memories. Each figure has one home: while both panels show, the extended
-figures leave out every row the full panel shows, its frame time, the card's
-busy time, the waits for the card and the draws among them, and what its cut
-first names. At its foot, as at the foot of the
+free memory, the commit left and whether the pipelines are ready, or how many
+the warm beside the game still has to build; the PC itself in lines of its own;
+and history strips of the frame rate, the processors and both memories. Each
+figure has one home: while both panels show, the extended figures leave out
+every row the full panel shows, its frame time, the card's busy time, the waits
+for the card and the draws among them, and what its cut first names. At its
+foot, as at the foot of the
 extended figures and the menu, stand Ravana's name and version and, at the
 right where the line has room, MADE WITH ♥ IN SRI LANKA. Every line's text is
 as large as a row's, titles and names included, and the rows' text is as
@@ -1078,7 +1079,7 @@ its size and SHA-256 hash match the ones it knows. The launch screen's row and
 ```text
 > ravana get bcpack D:\Files\bcpack-tables.bin
 ╭──────────────────────────────────────────────────────────────────────────────╮
-│ RAVANA 0.2.0-beta1 · get bcpack                        BCPack decoder tables │
+│ RAVANA 0.3.0-beta1 · get bcpack                        BCPack decoder tables │
 ├──────────────────────────────────────────────────────────────────────────────┤
 │ from      D:\Files\bcpack-tables.bin                                         │
 │ into      %LOCALAPPDATA%\Ravana\data                                         │

@@ -1,0 +1,1633 @@
+//! The reflections' stand-in and the lift's share of the sky on the card
+//! over rooms drawn on the processor: boxes of light seen from an eye at a
+//! yaw and a pitch, their depth, the light they send out, the camera's rows
+//! as the miss program reads them and the glass's own depth, with the tiles
+//! and the memory kept from frame to frame as in a run. The stand-in holds
+//! still as the view turns past an opening, darkens before furniture and
+//! under a table but not behind it, keeps the sky only where the reflected
+//! way reaches it inside the picture, gives glass its own shading from its
+//! own depth, keeps a mirror's light whole, and the room's level settles
+//! where the room's own light lies however dark its furniture or bright its
+//! windows, and follows a cut within a few frames.
+
+use std::ffi::c_void;
+use std::sync::PoisonError;
+
+use windows::Win32::Graphics::Direct3D12::{
+    D3D12_BUFFER_SRV, D3D12_BUFFER_SRV_FLAG_RAW, D3D12_CPU_DESCRIPTOR_HANDLE,
+    D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING, D3D12_DESCRIPTOR_HEAP_DESC,
+    D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+    D3D12_HEAP_TYPE_READBACK, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_COPY_DEST,
+    D3D12_RESOURCE_STATE_GENERIC_READ, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+    D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_SHADER_RESOURCE_VIEW_DESC,
+    D3D12_SHADER_RESOURCE_VIEW_DESC_0, D3D12_SRV_DIMENSION_BUFFER, D3D12_SRV_DIMENSION_TEXTURE2D,
+    D3D12_TEX2D_SRV, ID3D12DescriptorHeap, ID3D12GraphicsCommandList, ID3D12Resource,
+};
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_FORMAT, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R32_TYPELESS,
+    DXGI_FORMAT_R32_UINT, DXGI_FORMAT_R32G32B32A32_FLOAT,
+};
+
+use super::passes::{GAME_LENS, Passes, Step, constants, record, steps};
+use super::scenes::{buffer, described, open_list, read_back, run, texture};
+use super::{
+    ALPHA_LAYER_RAYS, Amount, CREASES_UNSET, Gloss, OPAQUE_LAYER, Program, Reflected, Settings,
+    Targets, filled_by, plan,
+};
+use crate::host::Host;
+
+/// The picture's depth, in texels across and down.
+const PICTURE: [u32; 2] = [640, 360];
+
+/// The light surfaces send out and the reflections, half the picture's size.
+const HALF: [u32; 2] = [320, 180];
+
+/// What the game's misses leave in the reflections: the sky's light.
+const MISSED: f32 = 20.0;
+
+/// The light the rooms' surfaces send out.
+const ROOM: f32 = 0.05;
+
+/// How high the eye stands over the floor, in metres.
+const EYE_HEIGHT: f32 = 1.6;
+
+/// The byte the room's level starts at in the tiles: past every tile's
+/// light, the slow mean, every tile's point, 25 marks a tile, the slow mean
+/// of the surfaces and every tile's normal.
+const ROOM_MEAN_BYTE: u64 = (2 * 2304 + 1 + 25 * 2304 + 1 + 2304) * 16;
+
+/// The view heap's slot of the null 2D shader view.
+const NULL_VIEW: u32 = 0;
+
+/// The slot of the depth's shader view.
+const DEPTH: u32 = 1;
+
+/// The slot of the emitted light's unordered view.
+const EMITTED: u32 = 2;
+
+/// The slot of the opaque layer's reflections.
+const REFLECTIONS: u32 = 3;
+
+/// The slot of the camera's rows, a raw buffer view.
+const CAMERA: u32 = 4;
+
+/// The slot of the glass's depth.
+const ORIGIN: u32 = 5;
+
+/// The slot of the glass's reflections.
+const GLASS: u32 = 6;
+
+/// The slot of the diffuse light.
+const DIFFUSE: u32 = 7;
+
+/// The view heap's slots.
+const SLOTS: u32 = 8;
+
+/// `value`, a small whole number, as a float.
+fn whole(value: u32) -> f32 {
+    f32::from(u16::try_from(value).unwrap())
+}
+
+/// The dot product of `a` and `b`.
+fn dot(a: [f32; 3], b: [f32; 3]) -> f32 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+/// `a` and `b` times `scale` added.
+fn along(a: [f32; 3], b: [f32; 3], scale: f32) -> [f32; 3] {
+    [
+        a[0] + b[0] * scale,
+        a[1] + b[1] * scale,
+        a[2] + b[2] * scale,
+    ]
+}
+
+/// `a` less `b`.
+fn less(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    along(a, b, -1.0)
+}
+
+/// The luminance of `light`.
+fn luminance(light: [f32; 3]) -> f32 {
+    0.2126 * light[0] + 0.7152 * light[1] + 0.0722 * light[2]
+}
+
+/// A box of a room: its lowest and highest corners in metres, x right, y
+/// up and z ahead of an eye with no yaw, and the light it sends out.
+#[derive(Debug, Clone, Copy)]
+struct Block {
+    /// The lowest corner.
+    low: [f32; 3],
+    /// The highest corner.
+    high: [f32; 3],
+    /// The light it sends out.
+    light: f32,
+}
+
+/// A box from `low` to `high` sending out `light`.
+const fn block(low: [f32; 3], high: [f32; 3], light: f32) -> Block {
+    Block { low, high, light }
+}
+
+/// A flat pane of glass `height` metres up, over x and z between its
+/// corners.
+#[derive(Debug, Clone, Copy)]
+struct Pane {
+    /// Its height.
+    height: f32,
+    /// Its lowest x and z.
+    low: [f32; 2],
+    /// Its highest x and z.
+    high: [f32; 2],
+}
+
+/// A room: its boxes, the light of the sky where a ray meets none, and its
+/// panes of glass, which the opaque depth does not hold.
+#[derive(Debug, Clone)]
+struct Room {
+    /// The boxes.
+    blocks: Vec<Block>,
+    /// The sky's light.
+    sky: f32,
+    /// The panes.
+    panes: Vec<Pane>,
+}
+
+impl Room {
+    /// The nearest box the ray from `from` along `way` meets, at what
+    /// multiple of `way` and with its light.
+    fn hit(&self, from: [f32; 3], way: [f32; 3]) -> Option<(f32, f32)> {
+        self.nearest(from, way).map(|(away, sent, _)| (away, sent))
+    }
+
+    /// The nearest box the ray from `from` along `way` meets, at what
+    /// multiple of `way`, with its light and its place among the boxes.
+    fn nearest(&self, from: [f32; 3], way: [f32; 3]) -> Option<(f32, f32, usize)> {
+        let mut nearest: Option<(f32, f32, usize)> = None;
+        for (number, found) in self.blocks.iter().enumerate() {
+            let mut enter = f32::NEG_INFINITY;
+            let mut leave = f32::INFINITY;
+            for axis in 0..3 {
+                if way[axis].abs() < 1e-9 {
+                    if from[axis] < found.low[axis] || from[axis] > found.high[axis] {
+                        enter = f32::INFINITY;
+                    }
+                    continue;
+                }
+                let first = (found.low[axis] - from[axis]) / way[axis];
+                let second = (found.high[axis] - from[axis]) / way[axis];
+                enter = enter.max(first.min(second));
+                leave = leave.min(first.max(second));
+            }
+            if enter <= leave && enter > 1e-4 && nearest.is_none_or(|(at, _, _)| enter < at) {
+                nearest = Some((enter, found.light, number));
+            }
+        }
+        nearest
+    }
+
+    /// The nearest pane the ray from `from` along `way` meets before
+    /// `before`, at what multiple of `way`.
+    fn glass(&self, from: [f32; 3], way: [f32; 3], before: f32) -> Option<f32> {
+        self.panes
+            .iter()
+            .filter(|_| way[1].abs() > 1e-9)
+            .map(|pane| ((pane.height - from[1]) / way[1], pane))
+            .filter(|(at, pane)| {
+                let x = from[0] + way[0] * at;
+                let z = from[2] + way[2] * at;
+                *at > 1e-4
+                    && *at < before
+                    && (pane.low[0]..=pane.high[0]).contains(&x)
+                    && (pane.low[1]..=pane.high[1]).contains(&z)
+            })
+            .map(|(at, _)| at)
+            .reduce(f32::min)
+    }
+}
+
+/// The eye: where it stands, and its yaw to the left and pitch down in
+/// radians.
+#[derive(Debug, Clone, Copy)]
+struct Eye {
+    /// Where it stands.
+    at: [f32; 3],
+    /// Its yaw to the left.
+    yaw: f32,
+    /// Its pitch down.
+    pitch: f32,
+}
+
+impl Eye {
+    /// An eye at `at`, turned `yaw` degrees to the left and `pitch`
+    /// degrees down.
+    fn new(at: [f32; 3], yaw: f32, pitch: f32) -> Self {
+        Self {
+            at,
+            yaw: yaw.to_radians(),
+            pitch: pitch.to_radians(),
+        }
+    }
+
+    /// Its right, up and ahead in the world.
+    fn axes(self) -> [[f32; 3]; 3] {
+        let (sin_yaw, cos_yaw) = self.yaw.sin_cos();
+        let (sin_pitch, cos_pitch) = self.pitch.sin_cos();
+        [
+            [cos_yaw, 0.0, sin_yaw],
+            [-sin_yaw * sin_pitch, cos_pitch, cos_yaw * sin_pitch],
+            [-sin_yaw * cos_pitch, -sin_pitch, cos_yaw * cos_pitch],
+        ]
+    }
+
+    /// The tangents of half its field of view across and down.
+    fn spread() -> [f32; 2] {
+        let height = GAME_LENS.half_height;
+        [height * whole(PICTURE[0]) / whole(PICTURE[1]), height]
+    }
+
+    /// The ray through the middle of `texel` of an image of `size`, its
+    /// part ahead one long, so the multiple a box is met at is its depth.
+    fn ray(self, texel: [u32; 2], size: [u32; 2]) -> [f32; 3] {
+        let [right, up, ahead] = self.axes();
+        let [across, down] = Self::spread();
+        let x = ((whole(texel[0]) + 0.5) / whole(size[0]) * 2.0 - 1.0) * across;
+        let y = (1.0 - (whole(texel[1]) + 0.5) / whole(size[1]) * 2.0) * down;
+        along(along(ahead, right, x), up, y)
+    }
+
+    /// Where `point` lies in an image of `size`, in texels; none behind
+    /// the eye or off the image.
+    fn seen(self, point: [f32; 3], size: [u32; 2]) -> Option<[u32; 2]> {
+        let [right, up, ahead] = self.axes();
+        let [across, down] = Self::spread();
+        let apart = less(point, self.at);
+        let depth = dot(apart, ahead);
+        if depth <= 0.0 {
+            return None;
+        }
+        let x = f32::midpoint(dot(apart, right) / depth / across, 1.0) * whole(size[0]);
+        let y = (1.0 - dot(apart, up) / depth / down) / 2.0 * whole(size[1]);
+        if !(x >= 0.0 && y >= 0.0 && x < whole(size[0]) && y < whole(size[1])) {
+            return None;
+        }
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "a place checked to lie inside a small image"
+        )]
+        let texel = [x as u32, y as u32];
+        Some(texel)
+    }
+
+    /// Where the vanishing point of `way` lies across and up the picture,
+    /// -1 to 1 inside it; none for a way not ahead of the eye.
+    fn vanishing(self, way: [f32; 3]) -> Option<[f32; 2]> {
+        let [right, up, ahead] = self.axes();
+        let [across, down] = Self::spread();
+        let depth = dot(way, ahead);
+        (depth > 1e-6).then(|| {
+            [
+                dot(way, right) / depth / across,
+                dot(way, up) / depth / down,
+            ]
+        })
+    }
+
+    /// The camera's rows the miss program reads for this eye, 72 words:
+    /// from word 4 three rows of three, whose columns are the rays for the
+    /// right edge, the top and the middle of the picture.
+    fn rows(self) -> Vec<u32> {
+        let [right, up, ahead] = self.axes();
+        let [across, down] = Self::spread();
+        let mut words = vec![0_u32; 72];
+        for row in 0..3 {
+            let at = 4 + row * 3;
+            words[at] = (right[row] * across).to_bits();
+            words[at + 1] = (up[row] * down).to_bits();
+            words[at + 2] = ahead[row].to_bits();
+        }
+        words
+    }
+}
+
+/// What `room` shows from `eye` in an image of `size`: at each texel, row
+/// by row, the depth stored, reversed about the game's near plane and 0 for
+/// the sky, and the light sent out.
+fn drawn(room: &Room, eye: Eye, size: [u32; 2]) -> (Vec<f32>, Vec<f32>) {
+    let mut depth = Vec::new();
+    let mut light = Vec::new();
+    for y in 0..size[1] {
+        for x in 0..size[0] {
+            if let Some((away, sent)) = room.hit(eye.at, eye.ray([x, y], size)) {
+                depth.push(GAME_LENS.near / away);
+                light.push(sent);
+            } else {
+                depth.push(0.0);
+                light.push(room.sky);
+            }
+        }
+    }
+    (depth, light)
+}
+
+/// The glass's depth at each texel of the reflections of `room` from
+/// `eye`, the nearest pane before every box, -1 where no pane is.
+fn glass_depth(room: &Room, eye: Eye) -> Vec<f32> {
+    let mut depth = Vec::new();
+    for y in 0..HALF[1] {
+        for x in 0..HALF[0] {
+            let way = eye.ray([x, y], HALF);
+            let before = room
+                .hit(eye.at, way)
+                .map_or(f32::INFINITY, |(away, _)| away);
+            depth.push(room.glass(eye.at, way, before).unwrap_or(-1.0));
+        }
+    }
+    depth
+}
+
+/// Grey `light` at each place as R32G32B32A32 words.
+fn grey_words(light: &[f32]) -> Vec<u32> {
+    light
+        .iter()
+        .flat_map(|&level| [level, level, level, 1.0].map(f32::to_bits))
+        .collect()
+}
+
+/// The light at each texel of R32G32B32A32 `words`.
+fn light_of(words: &[u32]) -> Vec<[f32; 3]> {
+    words
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|texel| [texel[0], texel[1], texel[2]].map(f32::from_bits))
+        .collect()
+}
+
+/// The light an R9G9B9E5 word holds.
+fn shared_light(word: u32) -> [f32; 3] {
+    let scale = (whole(word >> 27) - 24.0).exp2();
+    [word, word >> 9, word >> 18].map(|part| whole(part & 511) * scale)
+}
+
+/// Grey `level` as R9G9B9E5, a power of two from a quarter to two.
+fn shared_grey(level: f32) -> u32 {
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "a small exponent"
+    )]
+    let exponent = (level.log2().floor() + 16.0) as u32;
+    let mantissa = 256_u32;
+    mantissa | mantissa << 9 | mantissa << 18 | exponent << 27
+}
+
+/// A room seen from one eye on a card: its images and the views the
+/// passes take them by.
+struct Seen {
+    /// The heap of the views.
+    heap: ID3D12DescriptorHeap,
+    /// The bytes between views.
+    step: u64,
+    /// The depth.
+    depth: ID3D12Resource,
+    /// The light the surfaces send out.
+    emitted: ID3D12Resource,
+    /// The opaque layer's reflections, the misses' sky to begin with.
+    reflections: ID3D12Resource,
+    /// The camera's rows.
+    camera: ID3D12Resource,
+    /// The glass's depth.
+    origin: ID3D12Resource,
+    /// The glass's reflections, the misses' sky to begin with.
+    glass: ID3D12Resource,
+    /// The diffuse light the resolve left.
+    diffuse: ID3D12Resource,
+}
+
+/// What a frame records after the keeper's passes.
+#[derive(Debug, Clone, Copy, Default)]
+struct Frame {
+    /// Whether the opaque layer's reflections are filled, not only kept
+    /// up.
+    fill: bool,
+    /// Whether the glass's reflections are filled, and with its depth.
+    glass: Option<bool>,
+    /// Whether the diffuse light is lifted.
+    lift: bool,
+}
+
+impl Seen {
+    /// `room` from `eye` on `host`: the emitted light scaled by `lit`, the
+    /// diffuse light the resolve left `left`.
+    fn new(host: &Host, (room, eye): (&Room, Eye), lit: f32, left: f32) -> Self {
+        let (depth, _) = drawn(room, eye, PICTURE);
+        let (_, light) = drawn(room, eye, HALF);
+        let light: Vec<f32> = light.iter().map(|sent| sent * lit).collect();
+        let origin = glass_depth(room, eye);
+        Self::made(host, (&depth, &light), (&eye.rows(), &origin), left)
+    }
+
+    /// The images on `host` of `depth`, `light` the surfaces send out, the
+    /// camera's `rows` and the glass's `origin`, the resolve leaving `left`.
+    fn made(
+        host: &Host,
+        (depth, light): (&[f32], &[f32]),
+        (rows, origin): (&[u32], &[f32]),
+        left: f32,
+    ) -> Self {
+        let device = host.device();
+        let read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+        let written = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+        let float = |values: &[f32]| {
+            values
+                .iter()
+                .map(|value| value.to_bits())
+                .collect::<Vec<_>>()
+        };
+        let missed = grey_words(&vec![MISSED; (HALF[0] * HALF[1]) as usize]);
+        let depth = texture(
+            host,
+            (DXGI_FORMAT_R32_FLOAT, PICTURE, false),
+            &float(depth),
+            read,
+        );
+        let rgba = (DXGI_FORMAT_R32G32B32A32_FLOAT, HALF, true);
+        let emitted = texture(host, rgba, &grey_words(light), written);
+        let reflections = texture(host, rgba, &missed, written);
+        let glass = texture(host, rgba, &missed, written);
+        let origin = texture(
+            host,
+            (DXGI_FORMAT_R32_FLOAT, HALF, false),
+            &float(origin),
+            read,
+        );
+        let resolved = vec![shared_grey(left); (PICTURE[0] * PICTURE[1]) as usize];
+        let diffuse = texture(
+            host,
+            (DXGI_FORMAT_R32_UINT, PICTURE, true),
+            &resolved,
+            written,
+        );
+        let camera = buffer(
+            host,
+            288,
+            D3D12_HEAP_TYPE_UPLOAD,
+            D3D12_RESOURCE_STATE_GENERIC_READ,
+        );
+        let mut mapped: *mut c_void = std::ptr::null_mut();
+        unsafe { camera.Map(0, None, Some(&raw mut mapped)) }.unwrap();
+        unsafe { std::ptr::copy_nonoverlapping(rows.as_ptr().cast::<u8>(), mapped.cast(), 288) };
+        unsafe { camera.Unmap(0, None) };
+        let description = D3D12_DESCRIPTOR_HEAP_DESC {
+            Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+            NumDescriptors: SLOTS,
+            Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+            NodeMask: 0,
+        };
+        let heap: ID3D12DescriptorHeap =
+            unsafe { device.CreateDescriptorHeap(&raw const description) }.unwrap();
+        let step = u64::from(unsafe {
+            device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
+        });
+        let seen = Self {
+            heap,
+            step,
+            depth,
+            emitted,
+            reflections,
+            camera,
+            origin,
+            glass,
+            diffuse,
+        };
+        seen.views(host);
+        seen
+    }
+
+    /// Makes the views of every image in its heap on `host`.
+    fn views(&self, host: &Host) {
+        let device = host.device();
+        let view_of = |format: DXGI_FORMAT| D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: format,
+            ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Texture2D: D3D12_TEX2D_SRV {
+                    MostDetailedMip: 0,
+                    MipLevels: 1,
+                    PlaneSlice: 0,
+                    ResourceMinLODClamp: 0.0,
+                },
+            },
+        };
+        let raw = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: DXGI_FORMAT_R32_TYPELESS,
+            ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Buffer: D3D12_BUFFER_SRV {
+                    FirstElement: 0,
+                    NumElements: 72,
+                    StructureByteStride: 0,
+                    Flags: D3D12_BUFFER_SRV_FLAG_RAW,
+                },
+            },
+        };
+        let null = view_of(DXGI_FORMAT_R8G8B8A8_UNORM);
+        let single = view_of(DXGI_FORMAT_R32_FLOAT);
+        let shader = |resource: Option<&ID3D12Resource>,
+                      view: &D3D12_SHADER_RESOURCE_VIEW_DESC,
+                      slot| {
+            unsafe {
+                device.CreateShaderResourceView(resource, Some(&raw const *view), self.cpu(slot));
+            }
+        };
+        let unordered = |resource: &ID3D12Resource, slot| {
+            unsafe { device.CreateUnorderedAccessView(resource, None, None, self.cpu(slot)) };
+        };
+        shader(None, &null, NULL_VIEW);
+        shader(Some(&self.depth), &single, DEPTH);
+        unordered(&self.emitted, EMITTED);
+        unordered(&self.reflections, REFLECTIONS);
+        shader(Some(&self.camera), &raw, CAMERA);
+        shader(Some(&self.origin), &single, ORIGIN);
+        unordered(&self.glass, GLASS);
+        unordered(&self.diffuse, DIFFUSE);
+    }
+
+    /// The processor handle of view `slot`.
+    fn cpu(&self, slot: u32) -> D3D12_CPU_DESCRIPTOR_HANDLE {
+        let start = unsafe { self.heap.GetCPUDescriptorHandleForHeapStart() };
+        D3D12_CPU_DESCRIPTOR_HANDLE {
+            ptr: start.ptr + usize::try_from(u64::from(slot) * self.step).unwrap(),
+        }
+    }
+
+    /// The card handle of view `slot`.
+    fn gpu(&self, slot: u32) -> u64 {
+        let start = unsafe { self.heap.GetGPUDescriptorHandleForHeapStart() };
+        start.ptr + u64::from(slot) * self.step
+    }
+
+    /// Records on `list` one frame with `settings` over `passes`: the
+    /// keeper's sampling and slow means, the opaque layer's reflections'
+    /// passes, their image filled as `frame` says, and as it says the
+    /// glass's reflections and the diffuse lift.
+    fn frame(
+        &self,
+        list: &ID3D12GraphicsCommandList,
+        passes: &Passes,
+        settings: &Settings,
+        frame: Frame,
+    ) {
+        unsafe { list.SetDescriptorHeaps(&[Some(self.heap.clone())]) };
+        let kept = Targets {
+            image: self.gpu(EMITTED),
+            depth: self.gpu(NULL_VIEW),
+            size: HALF,
+            layers: 1,
+            depth_size: HALF,
+            origin: None,
+            camera: None,
+        };
+        followed(
+            list,
+            passes,
+            (Program::Emitted, OPAQUE_LAYER),
+            &kept,
+            settings,
+            true,
+        );
+        let filled = Targets {
+            image: self.gpu(REFLECTIONS),
+            depth: self.gpu(DEPTH),
+            size: HALF,
+            layers: 1,
+            depth_size: PICTURE,
+            origin: None,
+            camera: Some(self.gpu(CAMERA)),
+        };
+        let opaque = (Program::Reflections, OPAQUE_LAYER);
+        followed(list, passes, opaque, &filled, settings, frame.fill);
+        if let Some(with_depth) = frame.glass {
+            let glass = Targets {
+                image: self.gpu(GLASS),
+                origin: with_depth.then(|| self.gpu(ORIGIN)),
+                ..filled
+            };
+            let alpha = (Program::Reflections, ALPHA_LAYER_RAYS);
+            followed(list, passes, alpha, &glass, settings, true);
+        }
+        if frame.lift {
+            let lifted = Targets {
+                image: self.gpu(DIFFUSE),
+                depth: self.gpu(DEPTH),
+                size: PICTURE,
+                layers: 1,
+                depth_size: PICTURE,
+                origin: None,
+                camera: None,
+            };
+            followed(
+                list,
+                passes,
+                (Program::Diffuse, OPAQUE_LAYER),
+                &lifted,
+                settings,
+                true,
+            );
+        }
+    }
+
+    /// The opaque layer's reflections after `frames` frames on `host` with
+    /// `settings` over `passes`, the last filling them.
+    fn reflected(
+        &self,
+        host: &Host,
+        passes: &Passes,
+        settings: &Settings,
+        frames: u32,
+    ) -> Vec<[f32; 3]> {
+        let (_allocator, list) = open_list(host);
+        for number in 0..frames {
+            let fill = number + 1 == frames;
+            self.frame(
+                &list,
+                passes,
+                settings,
+                Frame {
+                    fill,
+                    ..Frame::default()
+                },
+            );
+        }
+        let description = described(DXGI_FORMAT_R32G32B32A32_FLOAT, HALF, true);
+        light_of(&read_back(
+            host,
+            &list,
+            (&self.reflections, &description),
+            4,
+        ))
+    }
+
+    /// The glass's reflections, with its depth or without, after `frames`
+    /// frames on `host` with `settings` over `passes`.
+    fn glazed(
+        &self,
+        host: &Host,
+        (passes, settings): (&Passes, &Settings),
+        frames: u32,
+        with_depth: bool,
+    ) -> Vec<[f32; 3]> {
+        let (_allocator, list) = open_list(host);
+        for number in 0..frames {
+            let glass = (number + 1 == frames).then_some(with_depth);
+            self.frame(
+                &list,
+                passes,
+                settings,
+                Frame {
+                    glass,
+                    ..Frame::default()
+                },
+            );
+        }
+        let description = described(DXGI_FORMAT_R32G32B32A32_FLOAT, HALF, true);
+        light_of(&read_back(host, &list, (&self.glass, &description), 4))
+    }
+
+    /// The diffuse light after `frames` frames on `host` with `settings`
+    /// over `passes`, the last lifting it.
+    fn lifted(
+        &self,
+        host: &Host,
+        passes: &Passes,
+        settings: &Settings,
+        frames: u32,
+    ) -> Vec<[f32; 3]> {
+        let (_allocator, list) = open_list(host);
+        for number in 0..frames {
+            let lifting = number + 1 == frames;
+            self.frame(
+                &list,
+                passes,
+                settings,
+                Frame {
+                    lift: lifting,
+                    ..Frame::default()
+                },
+            );
+        }
+        let description = described(DXGI_FORMAT_R32_UINT, PICTURE, true);
+        read_back(host, &list, (&self.diffuse, &description), 1)
+            .into_iter()
+            .map(shared_light)
+            .collect()
+    }
+
+    /// Records `frames` frames on `host` with `settings` over `passes`,
+    /// nothing filled, and runs them.
+    fn settle(&self, host: &Host, passes: &Passes, settings: &Settings, frames: u32) {
+        let (_allocator, list) = open_list(host);
+        for _ in 0..frames {
+            self.frame(&list, passes, settings, Frame::default());
+        }
+        run(host, &list);
+    }
+}
+
+/// Records on `list` the passes of `passes` after `program` over `targets`
+/// for rays of `layer` with `settings`, the reflections' own pass left out
+/// unless `fill`; none for a program nothing is asked of after.
+fn followed(
+    list: &ID3D12GraphicsCommandList,
+    passes: &Passes,
+    (program, layer): (Program, u32),
+    targets: &Targets,
+    settings: &Settings,
+    fill: bool,
+) {
+    let Ok((share, even)) = plan(program, settings, true) else {
+        return;
+    };
+    let given = constants((share, even), targets, settings, (GAME_LENS, layer));
+    let alone = even > 0.0 || share <= 0.0;
+    let mut chosen = steps(program, targets, (alone, filled_by(settings, layer)));
+    if !fill {
+        chosen.retain(|(step, _)| *step != Step::Reflect && *step != Step::Lift);
+    }
+    record(list, passes, targets, &given, &chosen);
+}
+
+/// The room's level the tiles of `passes` hold on `host`: its light's hue
+/// at a luminance of 1 and the level's logarithm.
+fn room_level(host: &Host, passes: &Passes) -> [f32; 4] {
+    let back = buffer(
+        host,
+        256,
+        D3D12_HEAP_TYPE_READBACK,
+        D3D12_RESOURCE_STATE_COPY_DEST,
+    );
+    let (_allocator, list) = open_list(host);
+    unsafe { list.CopyBufferRegion(&back, 0, &passes.tiles().resource, ROOM_MEAN_BYTE, 16) };
+    run(host, &list);
+    let mut mapped: *mut c_void = std::ptr::null_mut();
+    unsafe { back.Map(0, None, Some(&raw mut mapped)) }.unwrap();
+    let words = unsafe { std::slice::from_raw_parts(mapped.cast::<f32>(), 4) };
+    let level = [words[0], words[1], words[2], words[3]];
+    unsafe { back.Unmap(0, None) };
+    level
+}
+
+/// Settings asking only for reflections, `share` 1 and no sky kept, with
+/// `gloss`, the creases as the launcher leaves them and an estimate of 0.8
+/// for the diffuse light.
+fn asking(gloss: Gloss) -> Settings {
+    Settings {
+        amount: Amount::Estimate(0.8),
+        reflected: Some(Reflected {
+            share: 1.0,
+            sky: 0.0,
+        }),
+        haze: 0.0,
+        creases: CREASES_UNSET,
+        floor: 0.0,
+        own_only: false,
+        alpha_too: true,
+        gloss,
+        sky_seen: true,
+    }
+}
+
+/// Main's stand-in: the estimate along the reflected direction, unshaded,
+/// keeping no sky.
+const MAINS: Gloss = Gloss {
+    room: false,
+    shade: None,
+    sky_kept: false,
+};
+
+/// The mean luminance of the 3 by 3 texels of `light`, an image of
+/// `size`, around where `eye` sees `point`.
+fn around_point(light: &[[f32; 3]], (eye, size): (Eye, [u32; 2]), point: [f32; 3]) -> f32 {
+    let [x, y] = eye
+        .seen(point, size)
+        .unwrap_or_else(|| panic!("{point:?} is not seen"));
+    let mut total = 0.0;
+    for row in y.saturating_sub(1)..=(y + 1).min(size[1] - 1) {
+        for column in x.saturating_sub(1)..=(x + 1).min(size[0] - 1) {
+            total += luminance(light[(row * size[0] + column) as usize]);
+        }
+    }
+    total / 9.0
+}
+
+/// The card's host, the test holding the card, or none without a card.
+fn card() -> Option<(&'static Host, std::sync::MutexGuard<'static, ()>)> {
+    let turn = crate::tests::host::CARD
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    ravana_sys::probe::install();
+    crate::host::host().map(|host| (host, turn))
+}
+
+/// A closed hall around the eye: a floor, a ceiling 4 metres up, walls 10
+/// metres to each side, 15 ahead and 5 behind, all sending out the room's
+/// light, with `more` boxes in it.
+fn hall(more: &[Block]) -> Room {
+    let mut blocks = vec![
+        block([-10.0, -0.1, -5.0], [10.0, 0.0, 15.0], ROOM),
+        block([-10.0, 4.0, -5.0], [10.0, 4.1, 15.0], ROOM),
+        block([-10.1, 0.0, -5.0], [-10.0, 4.0, 15.0], ROOM),
+        block([10.0, 0.0, -5.0], [10.1, 4.0, 15.0], ROOM),
+        block([-10.0, 0.0, 15.0], [10.0, 4.0, 15.1], ROOM),
+        block([-10.0, 0.0, -5.1], [10.0, 4.0, -5.0], ROOM),
+    ];
+    blocks.extend_from_slice(more);
+    Room {
+        blocks,
+        sky: 0.0,
+        panes: Vec::new(),
+    }
+}
+
+/// The living room: 8 metres wide, 2.6 high and 9 deep, the eye 3 metres
+/// from its back wall; its walls send out 0.05, its floor 0.04 and its
+/// ceiling 0.03; an opening in its left wall shows an outside wall 30
+/// metres off sending out 16, so no sky shows anywhere; beside the opening
+/// the wall nearer the back sends out three times the room's light and the
+/// wall nearer the front three tenths of it.
+fn living_room() -> Room {
+    Room {
+        blocks: vec![
+            block([-4.0, -0.1, -3.0], [4.0, 0.0, 6.0], 0.04),
+            block([-4.0, 2.6, -3.0], [4.0, 2.7, 6.0], 0.03),
+            block([-4.0, 0.0, 6.0], [4.0, 2.6, 6.1], ROOM),
+            block([-4.0, 0.0, -3.1], [4.0, 2.6, -3.0], ROOM),
+            block([4.0, 0.0, -3.0], [4.1, 2.6, 6.0], ROOM),
+            block([-4.1, 0.0, -3.0], [-4.0, 2.6, 1.5], 3.0 * ROOM),
+            block([-4.1, 0.0, 3.5], [-4.0, 2.6, 6.0], 0.3 * ROOM),
+            block([-4.1, 0.0, 1.5], [-4.0, 0.8, 3.5], ROOM),
+            block([-4.1, 2.2, 1.5], [-4.0, 2.6, 3.5], ROOM),
+            block([-34.1, -50.0, -50.0], [-34.0, 50.0, 50.0], 16.0),
+        ],
+        sky: 0.0,
+        panes: Vec::new(),
+    }
+}
+
+/// RC3, scene 1: in the living room, a floor point's reflection seen
+/// looking ahead, the opening off screen, and after the view turns 35
+/// degrees left, the opening and the walls beside it on screen, 90 frames
+/// later on the same passes, differ by no more than a quarter, and neither
+/// passes twice the walls' light; with main's estimate the two differ more
+/// than twice, as the opening on screen brightens it.
+#[test]
+fn reflections_hold_still_as_the_view_turns() {
+    let Some((host, _turn)) = card() else {
+        return;
+    };
+    let room = living_room();
+    let point = [-0.5, 0.0, 3.0];
+    let ahead = Eye::new([0.0, EYE_HEIGHT, 0.0], 0.0, 15.0);
+    let turned = Eye::new([0.0, EYE_HEIGHT, 0.0], 35.0, 15.0);
+    let held = |gloss: Gloss| {
+        let passes = Passes::new(host).unwrap();
+        let settings = asking(gloss);
+        let first = Seen::new(host, (&room, ahead), 1.0, 0.5);
+        let before = first.reflected(host, &passes, &settings, 30);
+        let second = Seen::new(host, (&room, turned), 1.0, 0.5);
+        let after = second.reflected(host, &passes, &settings, 90);
+        (
+            around_point(&before, (ahead, HALF), point),
+            around_point(&after, (turned, HALF), point),
+        )
+    };
+    let (before, after) = held(Gloss::UNSET);
+    let ratio = before.max(after) / before.min(after).max(1e-9);
+    assert!(
+        ratio <= 1.25,
+        "turning moved it {ratio}: {before} then {after}"
+    );
+    assert!(
+        before <= 2.0 * ROOM && after <= 2.0 * ROOM,
+        "{before}, {after}"
+    );
+    let (old_before, old_after) = held(MAINS);
+    let old_ratio = old_before.max(old_after) / old_before.min(old_after).max(1e-9);
+    assert!(
+        old_ratio > 2.0,
+        "main's estimate moved {old_ratio}: {old_before} then {old_after}"
+    );
+}
+
+/// The floor points before a block's face, `rows` metres ahead and the
+/// given metres across, and those at the same distances `side` metres
+/// across.
+fn floor_points(rows: &[f32], across: &[f32]) -> Vec<[f32; 3]> {
+    rows.iter()
+        .flat_map(|&ahead| across.iter().map(move |&x| [x, 0.0, ahead]))
+        .collect()
+}
+
+/// The mean of the 3 by 3 means around each of `points` in `light`, seen
+/// from `eye` at half size.
+fn mean_at(light: &[[f32; 3]], eye: Eye, points: &[[f32; 3]]) -> f32 {
+    let total: f32 = points
+        .iter()
+        .map(|&point| around_point(light, (eye, HALF), point))
+        .sum();
+    total / whole(u32::try_from(points.len()).unwrap())
+}
+
+/// Scene 3's furniture: on a floor a block 2 metres wide, 0.8 high and 1
+/// deep stands 4 metres ahead, everything sending out the room's light;
+/// the floor 0.2 to 0.8 metres before its face, whose reflected ways meet
+/// the face within a metre, keeps at most 0.6 of the floor beside it at
+/// the same distance, which takes the room's light within a fifth; with no
+/// shading the two lie within a tenth.
+#[test]
+fn reflections_darken_before_furniture() {
+    let Some((host, _turn)) = card() else {
+        return;
+    };
+    let room = hall(&[block([-1.0, 0.0, 4.0], [1.0, 0.8, 5.0], ROOM)]);
+    let eye = Eye::new([0.0, EYE_HEIGHT, 0.0], 0.0, 15.0);
+    let before = floor_points(&[3.3, 3.5, 3.7], &[-0.4, 0.0, 0.4]);
+    let beside = floor_points(&[3.3, 3.5, 3.7], &[2.0, 2.1]);
+    let measured = |gloss: Gloss| {
+        let passes = Passes::new(host).unwrap();
+        let seen = Seen::new(host, (&room, eye), 1.0, 0.5);
+        let light = seen.reflected(host, &passes, &asking(gloss), 20);
+        (mean_at(&light, eye, &before), mean_at(&light, eye, &beside))
+    };
+    let (front, side) = measured(Gloss::UNSET);
+    assert!(
+        front <= 0.6 * side,
+        "before the face {front}, beside {side}"
+    );
+    assert!((side - ROOM).abs() <= 0.2 * ROOM, "beside {side}");
+    let (plain_front, plain_side) = measured(Gloss {
+        shade: None,
+        ..Gloss::UNSET
+    });
+    assert!(
+        (plain_front - plain_side).abs() <= 0.1 * plain_side,
+        "unshaded: before {plain_front}, beside {plain_side}"
+    );
+}
+
+/// RC4, scene 3: under a table top 0.75 metres up over 3 to 3.9 metres
+/// ahead, from the eye pitched 15 degrees down, the floor seen under the
+/// top but behind the table keeps at least 0.9 of its light without the
+/// table, its reflected ways going away from it; from an eye 2.5 metres
+/// ahead pitched 60 degrees down, the floor just under the top's front
+/// edge, whose ways meet the top, keeps at most 0.6 of it.
+#[test]
+fn a_table_darkens_only_the_floor_under_it() {
+    let Some((host, _turn)) = card() else {
+        return;
+    };
+    let top = block([-0.8, 0.71, 3.0], [0.8, 0.75, 3.9], ROOM);
+    let tabled = hall(&[top]);
+    let open = hall(&[]);
+    let kept = |eye: Eye, points: &[[f32; 3]]| {
+        let light = |room: &Room| {
+            let passes = Passes::new(host).unwrap();
+            let seen = Seen::new(host, (room, eye), 1.0, 0.5);
+            mean_at(
+                &seen.reflected(host, &passes, &asking(Gloss::UNSET), 20),
+                eye,
+                points,
+            )
+        };
+        light(&tabled) / light(&open).max(1e-9)
+    };
+    let low = Eye::new([0.0, EYE_HEIGHT, 0.0], 0.0, 15.0);
+    let behind = kept(low, &floor_points(&[4.6, 5.0, 5.4], &[-0.3, 0.0, 0.3]));
+    assert!(behind >= 0.9, "behind the table: {behind}");
+    let steep = Eye::new([0.0, EYE_HEIGHT, 2.5], 0.0, 60.0);
+    let under = kept(steep, &floor_points(&[3.1, 3.15], &[-0.3, 0.0, 0.3]));
+    assert!(under <= 0.6, "under the top: {under}");
+}
+
+/// A room with a glass wall of `deep` metres ahead from floor to ceiling,
+/// 2.6 metres up, and ground outside under the sky.
+fn glass_room(deep: f32) -> Room {
+    Room {
+        blocks: vec![
+            block([-4.0, -0.1, -3.0], [4.0, 0.0, deep], ROOM),
+            block([-4.0, 2.6, -3.0], [4.0, 2.7, deep], ROOM),
+            block([-4.0, 0.0, -3.1], [4.0, 2.6, -3.0], ROOM),
+            block([-4.1, 0.0, -3.0], [-4.0, 2.6, deep], ROOM),
+            block([4.0, 0.0, -3.0], [4.1, 2.6, deep], ROOM),
+            block([-400.0, -0.1, deep], [400.0, 0.0, 800.0], ROOM),
+        ],
+        sky: 2.0,
+        panes: Vec::new(),
+    }
+}
+
+/// A corridor 2.4 metres wide and 30 deep whose end wall has a doorway 1.2
+/// metres wide and 2.4 high onto ground under the sky.
+fn corridor() -> Room {
+    Room {
+        blocks: vec![
+            block([-1.2, -0.1, -2.0], [1.2, 0.0, 30.0], ROOM),
+            block([-1.2, 2.8, -2.0], [1.2, 2.9, 30.0], ROOM),
+            block([-1.3, 0.0, -2.0], [-1.2, 2.8, 30.0], ROOM),
+            block([1.2, 0.0, -2.0], [1.3, 2.8, 30.0], ROOM),
+            block([-1.2, 0.0, -2.1], [1.2, 2.8, -2.0], ROOM),
+            block([-1.2, 0.0, 30.0], [-0.6, 2.8, 30.1], ROOM),
+            block([0.6, 0.0, 30.0], [1.2, 2.8, 30.1], ROOM),
+            block([-0.6, 2.4, 30.0], [0.6, 2.8, 30.1], ROOM),
+            block([-400.0, -0.1, 30.0], [400.0, 0.0, 800.0], ROOM),
+        ],
+        sky: 2.0,
+        panes: Vec::new(),
+    }
+}
+
+/// The farthest ground whose reflections are judged, in metres: further
+/// off, in a picture this small, a texel of ground spans more depth than a
+/// surface may and the depth gives it no slope.
+const NEAR_GROUND: f32 = 35.0;
+
+/// Which box of `room` each texel of the picture seen from `eye` shows,
+/// row by row; none for the sky.
+fn shown(room: &Room, eye: Eye) -> Vec<Option<usize>> {
+    (0..PICTURE[1])
+        .flat_map(|y| (0..PICTURE[0]).map(move |x| [x, y]))
+        .map(|texel| {
+            room.nearest(eye.at, eye.ray(texel, PICTURE))
+                .map(|(_, _, number)| number)
+        })
+        .collect()
+}
+
+/// The distance from `point` to the box `found`, 0 inside it.
+fn box_distance(point: [f32; 3], found: &Block) -> f32 {
+    let outside: [f32; 3] = std::array::from_fn(|axis| {
+        (found.low[axis] - point[axis])
+            .max(point[axis] - found.high[axis])
+            .max(0.0)
+    });
+    dot(outside, outside).sqrt()
+}
+
+/// Whether the way from `from` along `way` keeps clear of every box of
+/// `room` but the ground's, those numbered `grounds`, by 0.3 metres and a
+/// sixtieth of its distance from `eye`, over 2 km: so no step of the
+/// passes' march along it lands on a texel showing a box it passes behind.
+fn clear_way(room: &Room, eye: Eye, (from, way): ([f32; 3], [f32; 3]), grounds: &[usize]) -> bool {
+    let length = dot(way, way).sqrt();
+    let mut travelled = 0.1_f32;
+    while travelled < 2000.0 {
+        let point = along(from, way, travelled / length);
+        let margin = 0.3
+            + less(point, eye.at)
+                .iter()
+                .map(|part| part * part)
+                .sum::<f32>()
+                .sqrt()
+                / 60.0;
+        let near = room.blocks.iter().enumerate().any(|(number, found)| {
+            !grounds.contains(&number) && box_distance(point, found) < margin
+        });
+        if near {
+            return false;
+        }
+        travelled *= 1.05;
+    }
+    true
+}
+
+/// Whether every texel of the picture within `reach` of `centre` shows
+/// what `fits` takes, none of them past its edges.
+fn all_within(
+    map: &[Option<usize>],
+    centre: [i64; 2],
+    reach: i64,
+    fits: impl Fn(Option<usize>) -> bool,
+) -> bool {
+    let [width, height] = PICTURE.map(i64::from);
+    (centre[1] - reach..=centre[1] + reach).all(|y| {
+        (centre[0] - reach..=centre[0] + reach).all(|x| {
+            (0..width).contains(&x)
+                && (0..height).contains(&y)
+                && fits(map[usize::try_from(y * width + x).unwrap()])
+        })
+    })
+}
+
+/// The texels of the ground of `room`, the boxes numbered `grounds`, seen
+/// from `eye` at half size, by where their reflected way heads, each as
+/// its place in the image: those heading for the sky inside the picture,
+/// every texel within 2 of the way's vanishing point showing the sky and
+/// every texel the creases' ring around the ground's own place may reach
+/// showing that ground or the sky, ground within [`NEAR_GROUND`] metres,
+/// the way itself keeping clear of every other box; and those heading
+/// above the picture's top, or for a surface every texel within 2 of the
+/// vanishing point shows. Texels near the sky's edges are in neither, nor
+/// ground further off, which lies so near the horizon that the depth gives
+/// it no slope.
+fn by_reflected_way(room: &Room, eye: Eye, grounds: &[usize]) -> (Vec<usize>, Vec<usize>) {
+    let map = shown(room, eye);
+    let mut reaching = Vec::new();
+    let mut held = Vec::new();
+    for y in 0..HALF[1] {
+        for x in 0..HALF[0] {
+            let way = eye.ray([x, y], HALF);
+            let Some((away, _, number)) = room.nearest(eye.at, way) else {
+                continue;
+            };
+            if !grounds.contains(&number) {
+                continue;
+            }
+            let at = (y * HALF[0] + x) as usize;
+            let mirrored = [way[0], -way[1], way[2]];
+            let Some([across, up]) = eye.vanishing(mirrored) else {
+                continue;
+            };
+            if up > 1.02 {
+                held.push(at);
+                continue;
+            }
+            if across.abs() > 0.98 || up < -0.98 || up > 0.98 {
+                continue;
+            }
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "a place inside the picture"
+            )]
+            let vanishing = [
+                (f32::midpoint(across, 1.0) * whole(PICTURE[0])) as i64,
+                ((1.0 - up) / 2.0 * whole(PICTURE[1])) as i64,
+            ];
+            if all_within(&map, vanishing, 2, |shows| shows.is_some()) {
+                held.push(at);
+                continue;
+            }
+            if away > NEAR_GROUND || !all_within(&map, vanishing, 2, |shows| shows.is_none()) {
+                continue;
+            }
+            let ring = (CREASES_UNSET[1] * whole(PICTURE[1])
+                / (2.0 * GAME_LENS.half_height * away))
+                .min(128.0);
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "a ring of under 130 texels"
+            )]
+            let ring = ring.ceil() as i64 + 2;
+            let own = [i64::from(2 * x + 1), i64::from(2 * y + 1)];
+            let point = along(eye.at, way, away);
+            if all_within(&map, own, ring, |shows| {
+                shows.is_none_or(|box_number| grounds.contains(&box_number))
+            }) && clear_way(room, eye, (point, mirrored), grounds)
+            {
+                reaching.push(at);
+            }
+        }
+    }
+    (reaching, held)
+}
+
+/// RC1, scenes 1 and 6: in a room whose glass wall 6 metres ahead shows
+/// the sky in the picture's top row while its ceiling lies just above the
+/// picture, pitched 10 degrees down, and down a corridor to a doorway onto
+/// the sky, every floor texel whose reflected way leaves through the top or
+/// meets a surface holds at most twice the room's light, the doorway's
+/// light none of it; under the glass wall every texel whose way heads for
+/// the sky inside the picture, the ground outside, keeps the sky the misses
+/// left within a twentieth, and with the sky not kept takes the room's
+/// light. Past the doorway the ground lies too far for the picture to give
+/// it a slope, so only its hold is judged.
+#[test]
+fn reflections_keep_the_sky_only_inside_the_picture() {
+    let Some((host, _turn)) = card() else {
+        return;
+    };
+    for (room, eye, grounds, least) in [
+        (
+            glass_room(6.0),
+            Eye::new([0.0, EYE_HEIGHT, 0.0], 0.0, 10.0),
+            [0, 5],
+            20,
+        ),
+        (
+            corridor(),
+            Eye::new([0.0, EYE_HEIGHT, 0.0], 0.0, 0.0),
+            [0, 8],
+            0,
+        ),
+    ] {
+        let (reaching, leaving) = by_reflected_way(&room, eye, &grounds);
+        assert!(
+            reaching.len() >= least && leaving.len() >= 100,
+            "{} reaching, {} held",
+            reaching.len(),
+            leaving.len()
+        );
+        let passes = Passes::new(host).unwrap();
+        let seen = Seen::new(host, (&room, eye), 1.0, 0.5);
+        let light = seen.reflected(host, &passes, &asking(Gloss::UNSET), 20);
+        for &at in &leaving {
+            let bright = luminance(light[at]);
+            assert!(
+                bright <= 2.0 * ROOM,
+                "texel {at} whose way is held or leaves the top: {bright}"
+            );
+        }
+        for &at in &reaching {
+            let bright = luminance(light[at]);
+            assert!(
+                (bright - MISSED).abs() <= 0.05 * MISSED,
+                "texel {at} reaching the sky: {bright}"
+            );
+        }
+        let passes = Passes::new(host).unwrap();
+        let seen = Seen::new(host, (&room, eye), 1.0, 0.5);
+        let unkept = Gloss {
+            sky_kept: false,
+            ..Gloss::UNSET
+        };
+        let light = seen.reflected(host, &passes, &asking(unkept), 20);
+        for &at in &reaching {
+            let bright = luminance(light[at]);
+            assert!(
+                bright <= 2.0 * ROOM,
+                "texel {at} with no sky kept: {bright}"
+            );
+        }
+    }
+}
+
+/// RC1, scene 5: down a street between walls 6 metres to each side and 30
+/// high, from the eye pitched level, the road texels whose reflected way
+/// heads for the sky between the walls keep the sky the misses left within
+/// a twentieth.
+#[test]
+fn a_wet_street_keeps_the_sky_between_its_walls() {
+    let Some((host, _turn)) = card() else {
+        return;
+    };
+    let street = Room {
+        blocks: vec![
+            block([-6.0, -0.1, -50.0], [6.0, 0.0, 600.0], ROOM),
+            block([-6.1, 0.0, -50.0], [-6.0, 30.0, 600.0], ROOM),
+            block([6.0, 0.0, -50.0], [6.1, 30.0, 600.0], ROOM),
+        ],
+        sky: 2.0,
+        panes: Vec::new(),
+    };
+    let eye = Eye::new([0.0, EYE_HEIGHT, 0.0], 0.0, 0.0);
+    let (reaching, held) = by_reflected_way(&street, eye, &[0]);
+    assert!(
+        reaching.len() >= 20,
+        "{} road texels reach the sky",
+        reaching.len()
+    );
+    let passes = Passes::new(host).unwrap();
+    let seen = Seen::new(host, (&street, eye), 1.0, 0.5);
+    let light = seen.reflected(host, &passes, &asking(Gloss::UNSET), 20);
+    for &at in &reaching {
+        let bright = luminance(light[at]);
+        assert!(
+            (bright - MISSED).abs() <= 0.05 * MISSED,
+            "texel {at}: {bright}"
+        );
+    }
+    for &at in &held {
+        let bright = luminance(light[at]);
+        assert!(
+            bright <= 2.0 * ROOM,
+            "texel {at} whose way meets a wall: {bright}"
+        );
+    }
+}
+
+/// Scene 5's wet ground: under the open sky, with the surfaces lit 0.5,
+/// the ground's reflections keep the sky the misses left; before a wall 8
+/// metres ahead, which holds their ways, they take the room's light within
+/// a fifth, and so does the open ground with the sky not kept; with the
+/// surfaces dark the wall's case reads next to nothing.
+#[test]
+fn wet_ground_keeps_the_sky_under_the_open_sky() {
+    let Some((host, _turn)) = card() else {
+        return;
+    };
+    let ground = block([-400.0, -0.1, -50.0], [400.0, 0.0, 800.0], 1.0);
+    let open = Room {
+        blocks: vec![ground],
+        sky: 1.0,
+        panes: Vec::new(),
+    };
+    let walled = Room {
+        blocks: vec![ground, block([-400.0, 0.0, 8.0], [400.0, 40.0, 8.1], 1.0)],
+        sky: 1.0,
+        panes: Vec::new(),
+    };
+    let eye = Eye::new([0.0, EYE_HEIGHT, 0.0], 0.0, 0.0);
+    let points = floor_points(&[5.0, 5.5, 6.0], &[-1.0, 0.0, 1.0]);
+    let measured = |room: &Room, gloss: Gloss, lit: f32| {
+        let passes = Passes::new(host).unwrap();
+        let seen = Seen::new(host, (room, eye), lit, 0.5);
+        mean_at(
+            &seen.reflected(host, &passes, &asking(gloss), 20),
+            eye,
+            &points,
+        )
+    };
+    let kept = measured(&open, Gloss::UNSET, 0.5);
+    assert!(
+        (kept - MISSED).abs() <= 0.05 * MISSED,
+        "open ground: {kept}"
+    );
+    let held = measured(&walled, Gloss::UNSET, 0.5);
+    assert!((held - 0.5).abs() <= 0.1, "before the wall: {held}");
+    let unkept = Gloss {
+        sky_kept: false,
+        ..Gloss::UNSET
+    };
+    let plain = measured(&open, unkept, 0.5);
+    assert!(
+        (plain - 0.5).abs() <= 0.1,
+        "open ground with no sky kept: {plain}"
+    );
+    let dark = measured(&walled, Gloss::UNSET, 0.0);
+    assert!(dark <= 0.01, "dark before the wall: {dark}");
+}
+
+/// The coffee table: in the hall a couch 2.4 metres wide, 0.8 high and 0.9
+/// deep, in shade, stands 4 metres ahead, and before it a pane of glass
+/// 0.45 metres up over 2.6 to 3.8 metres ahead, 1.2 metres wide.
+fn coffee_table() -> Room {
+    let mut room = hall(&[block([-1.2, 0.0, 4.0], [1.2, 0.8, 4.9], 0.02)]);
+    room.panes.push(Pane {
+        height: 0.45,
+        low: [-0.6, 2.6],
+        high: [0.6, 3.8],
+    });
+    room
+}
+
+/// RC5, scene 2: the glass table's reflections from its own depth: the
+/// glass near the couch, whose ways meet it, keeps at most 0.7 of the glass
+/// nearer the eye, no glass passes twice the room's light, a glass point
+/// seen looking ahead and 20 degrees to the left holds within a quarter,
+/// and without the glass's depth every glass texel takes the room's light
+/// at its level within a tenth.
+#[test]
+fn glass_takes_its_own_shading_from_its_own_depth() {
+    let Some((host, _turn)) = card() else {
+        return;
+    };
+    let room = coffee_table();
+    let ahead = Eye::new([0.0, EYE_HEIGHT, 0.0], 0.0, 20.0);
+    let passes = Passes::new(host).unwrap();
+    let settings = asking(Gloss::UNSET);
+    let seen = Seen::new(host, (&room, ahead), 1.0, 0.5);
+    let glass = seen.glazed(host, (&passes, &settings), 20, true);
+    let near = mean_at(
+        &glass,
+        ahead,
+        &[[-0.2, 0.45, 3.65], [0.0, 0.45, 3.65], [0.2, 0.45, 3.65]],
+    );
+    let far = mean_at(
+        &glass,
+        ahead,
+        &[[-0.2, 0.45, 2.75], [0.0, 0.45, 2.75], [0.2, 0.45, 2.75]],
+    );
+    assert!(
+        near <= 0.7 * far,
+        "by the couch {near}, nearer the eye {far}"
+    );
+    let origin = glass_depth(&room, ahead);
+    for (at, light) in glass.iter().enumerate() {
+        if origin[at] > 0.0 {
+            assert!(
+                luminance(*light) <= 2.0 * ROOM,
+                "glass texel {at}: {light:?}"
+            );
+        }
+    }
+    let point = [0.0, 0.45, 3.0];
+    let left = Eye::new([0.0, EYE_HEIGHT, 0.0], 20.0, 20.0);
+    let turned = Seen::new(host, (&room, left), 1.0, 0.5);
+    let after = turned.glazed(host, (&passes, &settings), 60, true);
+    let first = around_point(&glass, (ahead, HALF), point);
+    let second = around_point(&after, (left, HALF), point);
+    let ratio = first.max(second) / first.min(second).max(1e-9);
+    assert!(
+        ratio <= 1.25,
+        "turning moved the glass {ratio}: {first} then {second}"
+    );
+    let flat = seen.glazed(host, (&passes, &settings), 1, false);
+    let [red, green, blue, logged] = room_level(host, &passes);
+    let level = luminance([red, green, blue]) * logged.exp();
+    for (at, light) in flat.iter().enumerate() {
+        if origin[at] > 0.0 {
+            let bright = luminance(*light);
+            assert!(
+                (bright - level).abs() <= 0.1 * level,
+                "flat glass texel {at}: {bright}, level {level}"
+            );
+        }
+    }
+}
+
+/// F9, scene 7: a figure 0.5 metres wide stands 2.5 metres before a mirror
+/// wall 6 metres ahead; the wall's reflections beside the figure, whose
+/// ways toward the eye pass behind it, keep at least 0.85 of their light
+/// with no figure there, leaving no dark ghost of it.
+#[test]
+fn a_mirror_keeps_no_ghost_of_a_figure_before_it() {
+    let Some((host, _turn)) = card() else {
+        return;
+    };
+    let figure = block([-0.25, 0.0, 2.5], [0.25, 1.8, 2.9], ROOM);
+    let walled = |more: &[Block]| {
+        let mut room = hall(more);
+        room.blocks
+            .push(block([-10.0, 0.0, 6.0], [10.0, 4.0, 6.1], ROOM));
+        room
+    };
+    let eye = Eye::new([0.0, 1.7, 0.0], 0.0, 0.0);
+    let points: Vec<[f32; 3]> = [-1.4, -1.1, 1.1, 1.4]
+        .iter()
+        .flat_map(|&x| [1.0, 1.4, 2.0].map(|y| [x, y, 6.0]))
+        .collect();
+    let light = |room: &Room| {
+        let passes = Passes::new(host).unwrap();
+        let seen = Seen::new(host, (room, eye), 1.0, 0.5);
+        mean_at(
+            &seen.reflected(host, &passes, &asking(Gloss::UNSET), 20),
+            eye,
+            &points,
+        )
+    };
+    let kept = light(&walled(&[figure])) / light(&walled(&[])).max(1e-9);
+    assert!(kept >= 0.85, "beside the figure: {kept}");
+}
+
+/// The surfaces' light for the room's level's tests: a wall 10 metres ahead
+/// filling the picture, its upper `rows` tile rows of 36 sending out
+/// `upper` and the rest `lower`.
+fn wall_lit(rows: u32, upper: f32, lower: f32) -> (Vec<f32>, Vec<f32>) {
+    let depth = vec![GAME_LENS.near / 10.0; (PICTURE[0] * PICTURE[1]) as usize];
+    let light = (0..HALF[1])
+        .flat_map(|y| (0..HALF[0]).map(move |_| if y < rows * 5 { upper } else { lower }))
+        .collect();
+    (depth, light)
+}
+
+/// The room's level, as a luminance, after `frames` frames of the wall lit
+/// `rows`, `upper` and `lower`, on `passes`.
+fn level_after(
+    host: &Host,
+    passes: &Passes,
+    (rows, upper, lower): (u32, f32, f32),
+    frames: u32,
+) -> f32 {
+    let (depth, light) = wall_lit(rows, upper, lower);
+    let eye = Eye::new([0.0, EYE_HEIGHT, 0.0], 0.0, 0.0);
+    let origin = vec![-1.0_f32; (HALF[0] * HALF[1]) as usize];
+    let seen = Seen::made(host, (&depth, &light), (&eye.rows(), &origin), 0.5);
+    seen.settle(host, passes, &asking(Gloss::UNSET), frames);
+    let [red, green, blue, logged] = room_level(host, passes);
+    assert!(
+        (luminance([red, green, blue]) - 1.0).abs() < 0.01,
+        "the hue's luminance"
+    );
+    logged.exp()
+}
+
+/// RC2, scene 4: with three tenths of the surfaces 20 and 50 times darker
+/// than the room's 0.1, the room's level settles near three quarters of
+/// the room's light, so the room's own surfaces, under twice the level,
+/// are kept whole.
+#[test]
+fn dark_furniture_leaves_the_room_its_level() {
+    let Some((host, _turn)) = card() else {
+        return;
+    };
+    for darker in [20.0, 50.0] {
+        let passes = Passes::new(host).unwrap();
+        let level = level_after(host, &passes, (11, 0.1 / darker, 0.1), 240);
+        assert!(
+            (0.065..=0.085).contains(&level),
+            "{darker} times darker: {level}"
+        );
+    }
+}
+
+/// RC2: the room's level settled over a wall of 0.1 stays under twice it
+/// through 60 frames before a window over 21 of the 36 tile rows, as bright
+/// as the sampling counts at most.
+#[test]
+fn a_window_wall_moves_the_level_slowly() {
+    let Some((host, _turn)) = card() else {
+        return;
+    };
+    let passes = Passes::new(host).unwrap();
+    let settled = level_after(host, &passes, (0, 0.1, 0.1), 30);
+    assert!((settled - 0.1).abs() <= 0.002, "settled {settled}");
+    let level = level_after(host, &passes, (21, 32.0, 0.1), 60);
+    assert!(level < 0.2, "before the window: {level}");
+}
+
+/// RC2: after a cut to a room a hundred times brighter or darker, the
+/// room's level comes within twice the new light in 7 frames.
+#[test]
+fn the_level_follows_a_cut() {
+    let Some((host, _turn)) = card() else {
+        return;
+    };
+    for after in [10.0_f32, 0.001] {
+        let passes = Passes::new(host).unwrap();
+        level_after(host, &passes, (0, 0.1, 0.1), 30);
+        let level = level_after(host, &passes, (0, after, after), 7);
+        let ratio = level.max(after) / level.min(after);
+        assert!(ratio <= 2.0, "cut to {after}: {level}");
+    }
+}
+
+/// F11: in the glass room the eye looks around level, 45 degrees left,
+/// ahead and 45 degrees right, and the ceiling and walls just under the
+/// picture's top are kept in the memory; pitched 10 degrees down, the
+/// ceiling above the picture, the floor's ways above the picture take the
+/// ceiling and walls the memory holds, not the sky the top row shows, so
+/// with a dark estimate the floor's diffuse light is held down as under any
+/// roof; with the memory not asked, as before, the top row's sky keeps the
+/// game's light on it.
+#[test]
+fn the_memory_keeps_the_sky_above_the_picture_honest() {
+    let Some((host, _turn)) = card() else {
+        return;
+    };
+    let room = glass_room(6.0);
+    let level = Eye::new([0.0, EYE_HEIGHT, 0.0], 0.0, 0.0);
+    let down = Eye::new([0.0, EYE_HEIGHT, 0.0], 0.0, 10.0);
+    let points = floor_points(&[3.5, 4.0, 4.5], &[-1.0, 0.0, 1.0]);
+    let floor = |seen_asked: bool| {
+        let passes = Passes::new(host).unwrap();
+        let settings = Settings {
+            sky_seen: seen_asked,
+            ..asking(Gloss::UNSET)
+        };
+        for yaw in [45.0, 0.0, -45.0] {
+            let around = Eye {
+                yaw: f32::to_radians(yaw),
+                ..level
+            };
+            Seen::new(host, (&room, around), 0.0, 0.5).settle(host, &passes, &settings, 12);
+        }
+        let second = Seen::new(host, (&room, down), 0.0, 0.5);
+        let light = second.lifted(host, &passes, &settings, 10);
+        let total: f32 = points
+            .iter()
+            .map(|&point| {
+                let [x, y] = down.seen(point, PICTURE).unwrap();
+                luminance(light[(y * PICTURE[0] + x) as usize])
+            })
+            .sum();
+        total / whole(u32::try_from(points.len()).unwrap())
+    };
+    let remembered = floor(true);
+    assert!(remembered <= 0.1, "with the memory: {remembered}");
+    let top_row = floor(false);
+    assert!(top_row >= 0.4, "as before: {top_row}");
+}
+
+/// The rooms the sky's tests judge give enough texels each way: the glass
+/// room's ground and the street's road heading for the sky inside the
+/// picture, and the glass room's and the corridor's floors held.
+#[test]
+fn the_rooms_give_ways_to_judge() {
+    let level = Eye::new([0.0, EYE_HEIGHT, 0.0], 0.0, 0.0);
+    let down = Eye::new([0.0, EYE_HEIGHT, 0.0], 0.0, 10.0);
+    let street = Room {
+        blocks: vec![
+            block([-6.0, -0.1, -50.0], [6.0, 0.0, 600.0], ROOM),
+            block([-6.1, 0.0, -50.0], [-6.0, 30.0, 600.0], ROOM),
+            block([6.0, 0.0, -50.0], [6.1, 30.0, 600.0], ROOM),
+        ],
+        sky: 2.0,
+        panes: Vec::new(),
+    };
+    let (glass_reaching, glass_held) = by_reflected_way(&glass_room(6.0), down, &[0, 5]);
+    let (_, corridor_held) = by_reflected_way(&corridor(), level, &[0, 8]);
+    let (street_reaching, _) = by_reflected_way(&street, level, &[0]);
+    let counts = [
+        glass_reaching.len(),
+        glass_held.len(),
+        corridor_held.len(),
+        street_reaching.len(),
+    ];
+    assert!(
+        counts[0] >= 20 && counts[1] >= 100 && counts[2] >= 100 && counts[3] >= 20,
+        "glass reaching and held, corridor held, street reaching: {counts:?}"
+    );
+}

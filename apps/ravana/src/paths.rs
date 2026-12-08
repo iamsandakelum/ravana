@@ -234,7 +234,7 @@ pub(crate) mod tests {
     /// no settings file, 80 columns wide and without colour.
     const DRAWN: &str = "\
 ╭──────────────────────────────────────────────────────────────────────────────╮
-│ RAVANA 0.2.0-beta1 · paths                                                   │
+│ RAVANA 0.3.0-beta1 · paths                                                   │
 ├──────────────────────────────────────────────────────────────────────────────┤
 │ home      C:\\Users\\you\\AppData\\Local\\Ravana                                  │
 │ cache     C:\\Users\\you\\AppData\\Local\\Ravana\\cache                            │
@@ -303,7 +303,7 @@ pub(crate) mod tests {
     fn paths_sheet() {
         let missing = facts(&config(None, None), None);
         let lines = layout(&missing).lines();
-        assert_eq!(lines[0], "RAVANA 0.2.0-beta1 · paths");
+        assert_eq!(lines[0], "RAVANA 0.3.0-beta1 · paths");
         assert_eq!(lines[2], format!("home      {HOME}"));
         assert!(lines.contains(&format!(r"saves     {HOME}\data\7952987A\saves")));
         assert!(lines.contains(&format!(r"pipelines {HOME}\cache\pipelines")));

@@ -41,7 +41,9 @@ use windows::Win32::Graphics::Dxgi::{
 };
 
 use crate::draw::fill_light::passes::{self, GAME_LENS, Lens, Passes};
-use crate::draw::fill_light::{Amount, Program, Reflected, Settings, Targets, plan};
+use crate::draw::fill_light::{
+    Amount, Gloss, OPAQUE_LAYER, Program, Reflected, Settings, Targets, filled_by, plan,
+};
 use crate::host::Host;
 use crate::list::host::HostList;
 use crate::memory::factory::{self, Buffer, Kind};
@@ -106,6 +108,8 @@ fn settings(share: f32, reflected: Option<Reflected>) -> Settings {
         floor: 0.0,
         own_only: false,
         alpha_too: true,
+        gloss: Gloss::UNSET,
+        sky_seen: true,
     }
 }
 
@@ -501,6 +505,8 @@ impl Room {
             size: HALF,
             layers: 1,
             depth_size: HALF,
+            origin: None,
+            camera: None,
         };
         self.follow(list, Program::Emitted, &kept, settings);
     }
@@ -531,8 +537,9 @@ fn follow(
     let Ok((share, even)) = plan(program, settings, true) else {
         return;
     };
-    let constants = passes::constants((share, even), targets, settings, lens);
-    let steps = passes::steps(program, targets, even > 0.0 || share <= 0.0);
+    let constants = passes::constants((share, even), targets, settings, (lens, OPAQUE_LAYER));
+    let alone = even > 0.0 || share <= 0.0;
+    let steps = passes::steps(program, targets, (alone, filled_by(settings, OPAQUE_LAYER)));
     passes::record(list, passes, targets, &constants, &steps);
 }
 
@@ -608,6 +615,8 @@ fn lifts_dark_texels() {
             size: PICTURE,
             layers: 1,
             depth_size: PICTURE,
+            origin: None,
+            camera: None,
         };
         room.follow(&pc, Program::Diffuse, &lifted, &settings);
         let back = factory::make(&host, Kind::ReadBack, u64::from(ROW_PITCH * height)).unwrap();
@@ -676,6 +685,8 @@ fn lifted_quarters(host: &Host, settings: &Settings) -> [[f32; 3]; 4] {
         size: PICTURE,
         layers: 1,
         depth_size: PICTURE,
+        origin: None,
+        camera: None,
     };
     room.follow(&pc, Program::Diffuse, &lifted, settings);
     let back = factory::make(host, Kind::ReadBack, u64::from(ROW_PITCH * height)).unwrap();
@@ -797,6 +808,8 @@ fn floors_in_creases() {
             size: PICTURE,
             layers: 1,
             depth_size: PICTURE,
+            origin: None,
+            camera: None,
         };
         room.follow(&pc, Program::Diffuse, &lifted, &alone);
         let back = factory::make(&host, Kind::ReadBack, u64::from(ROW_PITCH * height)).unwrap();
@@ -848,6 +861,8 @@ fn caps_the_haze() {
             size: PICTURE,
             layers: 1,
             depth_size: PICTURE,
+            origin: None,
+            camera: None,
         };
         room.follow(&pc, Program::Diffuse, &lifted, &settings);
         let capped = Targets {
@@ -856,6 +871,8 @@ fn caps_the_haze() {
             size: volume,
             layers: u32::from(slices),
             depth_size: volume,
+            origin: None,
+            camera: None,
         };
         room.follow(&pc, Program::Haze, &capped, &settings);
         let rows = volume[1] * u32::from(slices);
@@ -905,6 +922,8 @@ fn fills_reflections() {
             size: HALF,
             layers: 1,
             depth_size: PICTURE,
+            origin: None,
+            camera: None,
         };
         room.follow(&pc, Program::Reflections, &filled, &settings);
         let back = factory::make(&host, Kind::ReadBack, u64::from(ROW_PITCH * HALF[1])).unwrap();
@@ -1072,6 +1091,8 @@ impl SkyEdge {
             size: WIDE_HALF,
             layers: 1,
             depth_size: WIDE_HALF,
+            origin: None,
+            camera: None,
         };
         follow(list, passes, (Program::Emitted, &kept), settings, lens);
         let lifted = Targets {
@@ -1080,6 +1101,8 @@ impl SkyEdge {
             size: WIDE,
             layers: 1,
             depth_size: WIDE,
+            origin: None,
+            camera: None,
         };
         follow(list, passes, (Program::Diffuse, &lifted), settings, lens);
         let filled = Targets {
@@ -1088,6 +1111,8 @@ impl SkyEdge {
             size: WIDE_HALF,
             layers: 1,
             depth_size: WIDE,
+            origin: None,
+            camera: None,
         };
         follow(
             list,
@@ -1324,6 +1349,8 @@ impl Hall {
             size: WIDE_HALF,
             layers: 1,
             depth_size: WIDE_HALF,
+            origin: None,
+            camera: None,
         };
         follow(&pc, passes, (Program::Emitted, &kept), settings, lens);
         let lifted = Targets {
@@ -1332,6 +1359,8 @@ impl Hall {
             size: WIDE,
             layers: 1,
             depth_size: WIDE,
+            origin: None,
+            camera: None,
         };
         follow(&pc, passes, (Program::Diffuse, &lifted), settings, lens);
         let pitch = WIDE[0] * 4;

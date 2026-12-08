@@ -10,12 +10,18 @@ use windows::Win32::Graphics::Direct3D12::{
     D3D12_RESOURCE_DIMENSION_TEXTURE3D,
 };
 
-use super::find::{Shape, depth_32, depth_like, light_place, stencil_plane, suits, twice};
-use super::passes::{GAME_LENS, GRID_BYTES, Lens, Passes, Step, TILE_BYTES, constants, steps};
+use super::find::{
+    Shape, depth_32, depth_like, light_place, raw_bytes, stencil_plane, suits, twice,
+};
+use super::passes::{
+    GAME_LENS, GRID_BYTES, Lens, MODE_ALPHA, MODE_CAMERA, MODE_ORIGIN, MODE_ROOM, MODE_SEEN,
+    MODE_SHADE, MODE_SKY, Passes, Rays, Step, TILE_BYTES, constants, steps,
+};
+use super::{ALPHA_LAYER_RAYS, SHADE_UNSET, filled_by, read_shade, rows_described};
 use super::{
-    Amount, FLOOR_MOST, Known, Left, Program, Reflected, Settings, Targets, counted, layer,
-    layer_names, plan, program_among, read_amount, read_creases, read_floor, read_haze,
-    read_reflected, under_fallback,
+    Amount, FLOOR_MOST, Gloss, Known, Left, OPAQUE_LAYER, Program, Reflected, Settings, Targets,
+    counted, layer, layer_names, plan, program_among, read_amount, read_creases, read_floor,
+    read_haze, read_reflected, under_fallback,
 };
 use crate::descriptor::view::TitleView;
 use crate::list::state::Root;
@@ -50,6 +56,8 @@ fn asking(amount: Amount, reflected: Option<Reflected>) -> Settings {
         floor: 0.0,
         own_only: false,
         alpha_too: true,
+        gloss: Gloss::UNSET,
+        sky_seen: true,
     }
 }
 
@@ -392,32 +400,34 @@ fn passes_and_groups() {
         size: [1281, 719],
         layers: 33,
         depth_size: [1281, 719],
+        origin: None,
+        camera: None,
     };
     assert_eq!(
-        steps(Program::Emitted, &targets, false),
+        steps(Program::Emitted, &targets, (false, Rays::Estimate)),
         [(Step::Sample, [8, 9, 1]), (Step::Settle, [1, 1, 1])]
     );
     assert_eq!(
-        steps(Program::Haze, &targets, false),
+        steps(Program::Haze, &targets, (false, Rays::Estimate)),
         [(Step::Haze, [161, 90, 17])]
     );
     assert_eq!(
-        steps(Program::Diffuse, &targets, false),
+        steps(Program::Diffuse, &targets, (false, Rays::Estimate)),
         [
             (Step::Locate, [8, 9, 1]),
-            (Step::Spread, [20, 45, 1]),
+            (Step::Spread, [5, 45, 1]),
             (Step::Lift, [161, 90, 1])
         ]
     );
     assert_eq!(
-        steps(Program::Diffuse, &targets, true),
+        steps(Program::Diffuse, &targets, (true, Rays::Estimate)),
         [(Step::Lift, [161, 90, 1])]
     );
     assert_eq!(
-        steps(Program::Reflections, &targets, false)[2],
+        steps(Program::Reflections, &targets, (false, Rays::Estimate))[2],
         (Step::Reflect, [161, 90, 1])
     );
-    assert_eq!((TILE_BYTES, GRID_BYTES), (1_032_224, 921_600));
+    assert_eq!((TILE_BYTES, GRID_BYTES), (1_081_440, 921_600));
 }
 
 /// A camera reads from a near plane above zero and a vertical field of
@@ -449,6 +459,8 @@ fn constants_in_order() {
         size: [960, 540],
         layers: 1,
         depth_size: [1920, 1080],
+        origin: None,
+        camera: None,
     };
     let settings = Settings {
         creases: [0.5, 2.0],
@@ -462,12 +474,15 @@ fn constants_in_order() {
             floor: 0.25,
             ..settings
         },
-        Lens {
-            near: 0.15,
-            half_height: 0.5,
-        },
+        (
+            Lens {
+                near: 0.15,
+                half_height: 0.5,
+            },
+            OPAQUE_LAYER,
+        ),
     );
-    let floats: Vec<f32> = words[2..]
+    let floats: Vec<f32> = words[2..13]
         .iter()
         .map(|&word| f32::from_bits(word))
         .collect();
@@ -476,6 +491,180 @@ fn constants_in_order() {
         floats,
         [0.7, 0.0, 0.15, 0.5, 0.5, 2.0, 0.04, 4.0, 1.5, 1.0, 0.25]
     );
+}
+
+/// The reflections' shading reads a held way's share of the stand-in and
+/// the ways' reach, 0.2 and 2 metres unset, none for `0`, each part that
+/// is no number kept at its default and each held to its bounds.
+#[test]
+fn specular_shade_reads_its_parts() {
+    assert_eq!(SHADE_UNSET, [0.2, 2.0]);
+    assert_eq!(read_shade("0"), None);
+    assert_eq!(read_shade(" 0 "), None);
+    assert_eq!(read_shade("0.3,1.5"), Some([0.3, 1.5]));
+    assert_eq!(read_shade("x"), Some(SHADE_UNSET));
+    assert_eq!(read_shade("0.5"), Some([0.5, 2.0]));
+    assert_eq!(read_shade("-1,20"), Some([0.0, 8.0]));
+    assert_eq!(read_shade("2,0.1"), Some([1.0, 0.25]));
+    assert_eq!(read_shade("nan,inf"), Some(SHADE_UNSET));
+}
+
+/// The constants' last three words carry the mode, the room's light, the
+/// alpha layer, the sky kept, the shading, the glass's depth, the camera's
+/// rows and the memory's sky as the settings ask and the targets bind
+/// them, and the shading's share and reach, 1 and 0 without it; the first
+/// thirteen do not change with them.
+#[test]
+fn constants_carry_the_reflections_words() {
+    let plain = Targets {
+        image: 1,
+        depth: 2,
+        size: [736, 416],
+        layers: 1,
+        depth_size: [1472, 832],
+        origin: None,
+        camera: None,
+    };
+    let bound = Targets {
+        origin: Some(7),
+        camera: Some(9),
+        ..plain
+    };
+    let asked = asking(Amount::Off, None);
+    let words = |targets: &Targets, settings: &Settings, layer: u32| {
+        constants((1.0, 0.0), targets, settings, (GAME_LENS, layer))
+    };
+    let all = words(&bound, &asked, ALPHA_LAYER_RAYS);
+    assert_eq!(
+        all[13],
+        MODE_ROOM | MODE_ALPHA | MODE_SKY | MODE_SHADE | MODE_ORIGIN | MODE_CAMERA | MODE_SEEN
+    );
+    assert_eq!(
+        all[14..]
+            .iter()
+            .map(|&word| f32::from_bits(word))
+            .collect::<Vec<_>>(),
+        [0.2, 2.0]
+    );
+    let opaque = words(&plain, &asked, OPAQUE_LAYER);
+    assert_eq!(opaque[13], MODE_ROOM | MODE_SKY | MODE_SHADE | MODE_SEEN);
+    assert_eq!(opaque[..13], all[..13]);
+    let off = Settings {
+        gloss: Gloss {
+            room: false,
+            shade: None,
+            sky_kept: false,
+        },
+        sky_seen: false,
+        ..asked
+    };
+    let none = words(&plain, &off, OPAQUE_LAYER);
+    assert_eq!(none[13], 0);
+    assert_eq!(
+        none[14..]
+            .iter()
+            .map(|&word| f32::from_bits(word))
+            .collect::<Vec<_>>(),
+        [1.0, 0.0]
+    );
+    assert_eq!(none[..13], all[..13]);
+}
+
+/// With the room's light the opaque layer's reflections find the tiles'
+/// points, keep the room's level and memory and its lobe, then fill their
+/// image, and the alpha layer's only fill theirs; without it both layers'
+/// make the grid and fill as before; the diffuse resolve's are the same
+/// either way, the spread in its groups of 32 by 2.
+#[test]
+fn steps_by_layer() {
+    let targets = Targets {
+        image: 1,
+        depth: 2,
+        size: [736, 416],
+        layers: 1,
+        depth_size: [1472, 832],
+        origin: None,
+        camera: None,
+    };
+    let over = [92, 52, 1];
+    assert_eq!(
+        steps(Program::Reflections, &targets, (false, Rays::OpaqueRoom)),
+        [
+            (Step::Locate, [8, 9, 1]),
+            (Step::Remember, [1, 1, 1]),
+            (Step::Blur, [16, 1, 1]),
+            (Step::Reflect, over)
+        ]
+    );
+    assert_eq!(
+        steps(Program::Reflections, &targets, (false, Rays::AlphaRoom)),
+        [(Step::Reflect, over)]
+    );
+    assert_eq!(
+        steps(Program::Reflections, &targets, (false, Rays::Estimate)),
+        [
+            (Step::Locate, [8, 9, 1]),
+            (Step::Spread, [5, 45, 1]),
+            (Step::Reflect, over)
+        ]
+    );
+    let room = asking(Amount::Off, None);
+    let before = Settings {
+        gloss: Gloss {
+            room: false,
+            ..Gloss::UNSET
+        },
+        ..room
+    };
+    assert_eq!(filled_by(&room, OPAQUE_LAYER), Rays::OpaqueRoom);
+    assert_eq!(filled_by(&room, ALPHA_LAYER_RAYS), Rays::AlphaRoom);
+    assert_eq!(filled_by(&before, OPAQUE_LAYER), Rays::Estimate);
+    assert_eq!(filled_by(&before, ALPHA_LAYER_RAYS), Rays::Estimate);
+    assert_eq!(
+        steps(Program::Diffuse, &targets, (false, Rays::OpaqueRoom)),
+        steps(Program::Diffuse, &targets, (false, Rays::Estimate))
+    );
+    assert_eq!(Step::ALL.len(), 9);
+}
+
+/// The camera's rows are told by their columns, the rays for the right
+/// edge, the top and the middle, each with its length, and by the cosines
+/// between them.
+#[test]
+fn camera_rows_are_told_by_their_columns() {
+    let rows = [0.6, 0.0, 0.0, 0.0, 0.34, 0.0, 0.0, 0.0, 1.0];
+    assert_eq!(
+        rows_described(&rows),
+        "right (0.600, 0.000, 0.000) 0.600, up (0.000, 0.340, 0.000) 0.340, ahead (0.000, 0.000, 1.000) 1.000, cosines 0.000 0.000 0.000"
+    );
+    let turned = [0.0, 0.0, 1.0, 0.0, 0.34, 0.0, -0.6, 0.0, 0.0];
+    assert!(rows_described(&turned).starts_with("right (0.000, 0.000, -0.600) 0.600"));
+}
+
+/// A raw buffer view reads its elements' bytes, four a word; a buffer view
+/// that does not read raw words, an unordered one and a texture's read
+/// none.
+#[test]
+fn raw_buffer_views_give_their_bytes() {
+    let placed = |raw: u32, dimension: u32, unordered: bool| TitleView::Placed {
+        unordered,
+        resource: [dimension, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        view: [39, 1, 0, 0, 0, 0, 72, 0, raw, 0, 0x2040, 0xe15e, 0, 0, 0, 0],
+    };
+    assert_eq!(raw_bytes(&placed(1, 1, false)), Some(288));
+    assert_eq!(raw_bytes(&placed(0, 1, false)), None);
+    assert_eq!(raw_bytes(&placed(1, 3, false)), None);
+    assert_eq!(raw_bytes(&placed(1, 1, true)), None);
+    let described = TitleView::Resource {
+        resource: 0x40,
+        description: Some([39, 1, 0, 0, 0, 0, 16, 0, 1, 0]),
+    };
+    assert_eq!(raw_bytes(&described), Some(64));
+    let texture = TitleView::Resource {
+        resource: 0x40,
+        description: Some([41, 4, 0, 0, 0, 0, 16, 0, 1, 0]),
+    };
+    assert_eq!(raw_bytes(&texture), None);
 }
 
 /// The light each wall settles at, frame after frame, as the sampling and
@@ -541,6 +730,8 @@ fn host_structures_keep_the_fill_light_off() {
         floor: 0.2,
         own_only: false,
         alpha_too: true,
+        gloss: Gloss::UNSET,
+        sky_seen: true,
     };
     let built = asked.under(true);
     assert_eq!(built.amount, Amount::Off);

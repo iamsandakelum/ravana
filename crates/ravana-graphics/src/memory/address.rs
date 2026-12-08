@@ -12,12 +12,12 @@
 //! stores by address was given it as a written root view, spec 02 3.7.10;
 //! until then a buffer's entries are read-only and its stores dropped. A
 //! buffer of at most 256 KiB opened so comes back to title memory as
-//! shaders' writes do. The directory lives in upload memory, the PC's,
-//! which every read of a program crosses the bus for; with
-//! `RAVANA_DIRECTORY_ON_CARD=1` it lives in the card's own memory the
-//! processor maps, where the card has such memory, and the processor
-//! reads a copy of its own, as reading the card's memory back crosses the
-//! bus too.
+//! shaders' writes do. The directory lives in the card's own memory the
+//! processor maps, where the card has such memory, unless
+//! `RAVANA_DIRECTORY_ON_CARD=0`, and the processor reads a copy of its
+//! own, as reading the card's memory back crosses the bus too; otherwise
+//! it lives in upload memory, the PC's, which every read of a program
+//! crosses the bus for.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -131,8 +131,8 @@ pub struct Ready {
 
 /// Whether the directory lives in the card's own memory the processor
 /// maps, the processor reading a copy of its own:
-/// `RAVANA_DIRECTORY_ON_CARD`, only with 1.
-static DIRECTORY_ON_CARD: Flag = Flag::new("RAVANA_DIRECTORY_ON_CARD", Rule::OnlyIfOne);
+/// `RAVANA_DIRECTORY_ON_CARD`, on unless 0.
+static DIRECTORY_ON_CARD: Flag = Flag::new("RAVANA_DIRECTORY_ON_CARD", Rule::OnUnlessZero);
 
 /// The directory: two dwords a page in memory the card reads, the
 /// processor writing it, and with it in the card's memory the processor's
@@ -152,7 +152,7 @@ impl Directory {
     /// card has such memory, else in upload memory; none when the host
     /// gives no memory.
     fn make(host: &Host, on_card: bool) -> Option<Self> {
-        let carded = on_card
+        let carded = (on_card && host.card_mapped())
             .then(|| factory::make(host, Kind::CardMapped, ENTRIES * 8))
             .flatten()
             .filter(|buffer| buffer.cpu != 0);
@@ -298,7 +298,7 @@ unsafe fn store_entry(at: usize, value: u32, offset: u32) {
 }
 
 /// Makes the state on `host`: the directory, [`Directory::make`], in the
-/// card's memory with `RAVANA_DIRECTORY_ON_CARD=1` where the card has it,
+/// card's memory unless `RAVANA_DIRECTORY_ON_CARD=0`, where the card has it,
 /// and the fault buffer in memory the card writes and the processor
 /// reads, both zeroed; none, said once, when the host gives no memory.
 fn make(host: &Host) -> Option<State> {
