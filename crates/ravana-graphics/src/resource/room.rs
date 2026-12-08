@@ -958,6 +958,7 @@ fn tell_spill(host: &Host) {
         mib(look.parts.buffers),
         mib(look.spilled_bytes().unwrap_or(0)),
         mib(look.parts.pc_own),
+        mib(look.blocks.resting),
     ]);
 }
 

@@ -6,8 +6,8 @@
 //! full panel: a row for each fact, its title in full at the left and one
 //! value at the right, in sections under gold titles: the frames, what holds
 //! their rate down and what to cut first in it; the console and the game's
-//! build; how the picture is made; the card's work; the game's and the
-//! card's memory; the processors, the PC's memory and the pipelines left
+//! build; how the picture is made; the card's work; the game's own memory
+//! and the card's; the processors, the PC's memory and the pipelines left
 //! to make; the machine in lines of its own; history strips of the frame
 //! rate, the processors and both memories across the panel; and Ravana's
 //! name at its foot. The sections go when the panel must be shorter, the
@@ -23,9 +23,11 @@ use super::figures::{Figures, Lists, Machine};
 use super::frames::Summary;
 use super::limit::{Inputs, Limit, judge};
 use super::panel::{
-    CRIMSON, Colour, DIM, EMBER, GOLD, LABEL, Panel, SAND, SAPPHIRE, Span, VALUE, span, value,
+    CRIMSON, Colour, DIM, EMBER, GOLD, LABEL, Line, Panel, SAND, SAPPHIRE, Span, VALUE, label_of,
+    span, value,
 };
 use super::sheets::Output;
+use crate::output::costs::Part;
 
 /// The full panel's least width, in the rows' letters: about half as wide
 /// as it is tall.
@@ -297,9 +299,36 @@ fn limit(panel: &mut Panel, sources: &Sources<'_>) {
     let colour = if limit == Limit::Held { VALUE } else { EMBER };
     panel.row("LIMIT", value(limit.name(), colour, ""));
     let cut = cut.map_or_else(dash, |cut| {
-        value(&format!("{} {}", cut.name, cut.figure), VALUE, cut.unit)
+        let mut spans = vec![
+            span(&cut.name, VALUE),
+            span(&format!(" {}", cut.figure), VALUE),
+        ];
+        if !cut.unit.is_empty() {
+            spans.push(span(cut.unit, DIM));
+        }
+        spans
     });
     panel.row("CUT FIRST", cut);
+}
+
+/// What `panel`, the full panel, shows: the labels of its rows, and the
+/// name of what its cut first names, which the extended figures beside it
+/// leave out.
+pub(super) fn facts(panel: &Panel) -> Vec<String> {
+    let mut facts = Vec::new();
+    for line in &panel.lines {
+        if let Line::Text { left, right } = line {
+            let label = label_of(left);
+            if label == "CUT FIRST"
+                && right.len() > 1
+                && let Some(named) = right.first()
+            {
+                facts.push(named.text.clone());
+            }
+            facts.push(label);
+        }
+    }
+    facts
 }
 
 /// Adds the console the game believes it runs on and the game's build.
@@ -400,14 +429,20 @@ fn card_busy(figures: &Figures, summary: &Summary) -> Option<f64> {
 
 /// Adds the card's work: the milliseconds a frame its 3D engine was busy
 /// and that share of the time, the milliseconds the submitting thread
-/// waited for it, and the draws a frame and those dropped, ember with
-/// any.
-fn card(panel: &mut Panel, figures: &Figures, summary: &Summary) {
+/// waited for it, and the draws a frame and those dropped, ember with any;
+/// the waits and the draws from the meter's whole `second`, the counter the
+/// extended figures read, where it is known.
+fn card(panel: &mut Panel, figures: &Figures, summary: &Summary, second: Option<&Second>) {
     panel.row("GPU BUSY", milliseconds(card_busy(figures, summary)));
     panel.row("GPU LOAD", percent(figures.busy));
-    let waits = figures.preparing.map(|preparing| preparing.flights);
+    let waits = second
+        .map(|second| second.parts[Part::FlightWaits as usize])
+        .or_else(|| figures.preparing.map(|preparing| preparing.flights));
     panel.row("WAITS FOR GPU", milliseconds(waits));
-    let (draws, dropped) = match figures.draws {
+    let draws = second
+        .map(|second| (second.draws.0, second.draws.1))
+        .or(figures.draws);
+    let (draws, dropped) = match draws {
         Some((draws, dropped)) => {
             let dropped = whole(dropped);
             let colour = if dropped == 0 { VALUE } else { EMBER };
@@ -422,13 +457,13 @@ fn card(panel: &mut Panel, figures: &Figures, summary: &Summary) {
     panel.row("DROPPED A FRAME", dropped);
 }
 
-/// Adds the game's memory and the card's: its use of its budget, crimson
-/// near or over it, and of the PC's memory it reaches, crimson over it.
+/// Adds the game's memory and the card's: the game's own memory in the
+/// PC, the card's memory Windows counts in its commit left out, the card's
+/// use of its budget, crimson near or over it, and of the PC's memory it
+/// reaches, crimson over it.
 fn memory(panel: &mut Panel, figures: &Figures) {
-    panel.row(
-        "GAME RAM",
-        value(&format!("{:.1}", gib(figures.ram)), VALUE, " GB"),
-    );
+    let ram = super::figures::game_ram(figures.ram, figures.video);
+    panel.row("GAME RAM", value(&format!("{:.1}", gib(ram)), VALUE, " GB"));
     let Some(video) = figures.video else {
         panel.row("VRAM", dash());
         panel.row("SHARED GPU MEMORY", dash());
@@ -585,7 +620,7 @@ pub(super) fn full(sources: Sources<'_>) -> Panel {
     picture(&mut panel, sources.output);
     panel.rank(RANKS[0]);
     panel.heading("GPU");
-    card(&mut panel, sources.figures, summary);
+    card(&mut panel, sources.figures, summary, sources.second);
     panel.rank(RANKS[1]);
     panel.heading("MEMORY");
     memory(&mut panel, sources.figures);
@@ -885,7 +920,7 @@ mod tests {
             (row("DROPPED A FRAME"), tone("DROPPED A FRAME")),
             (String::from("0"), VALUE)
         );
-        assert_eq!(row("GAME RAM"), "11.4 GB");
+        assert_eq!(row("GAME RAM"), "1.4 GB");
         assert_eq!(
             (row("VRAM"), tone("VRAM")),
             (String::from("10.0/9.0 GB"), CRIMSON)
@@ -930,6 +965,38 @@ mod tests {
                 &format!("{}|", ravana_core::panel::BRAND),
             ]
         );
+    }
+
+    /// With the meter's whole second known, the waits for the card and the
+    /// draws come from it, the counter the extended figures read, not from
+    /// the figures gathered apart; the full panel's facts are its rows'
+    /// labels and what its cut first names.
+    #[test]
+    fn reads_one_counter_for_each_figure() {
+        let (figures, machine) = (figures(), machine());
+        let history = History::default();
+        let second = crate::output::overlay::scenes::second();
+        let panel = full(Sources {
+            summary: &summary(),
+            figures: &figures,
+            machine: &machine,
+            history: &history,
+            output: None,
+            second: Some(&second),
+            lists: None,
+        });
+        assert_eq!(joined(right_of(&panel, "WAITS FOR GPU")), "6.5 MS");
+        assert_eq!(joined(right_of(&panel, "DRAWS A FRAME")), "3,412");
+        assert_eq!(
+            (
+                joined(right_of(&panel, "DROPPED A FRAME")),
+                right_of(&panel, "DROPPED A FRAME")[0].colour
+            ),
+            (String::from("12"), EMBER)
+        );
+        let facts = super::facts(&panel);
+        assert!(facts.contains(&String::from("WAITS FOR GPU")));
+        assert!(facts.contains(&String::from("CUT FIRST")));
     }
 
     /// The panel's lower part: four strips, each with its label and colour.

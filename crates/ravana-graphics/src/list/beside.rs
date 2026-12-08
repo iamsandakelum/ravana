@@ -278,17 +278,19 @@ pub fn placed(routed: HostQueue, reach: &Reach) -> HostQueue {
 /// Tells, a frame over the second's `frames`, the runs on each queue, the
 /// compute runs whose own sends went on the main one, those kept on the
 /// main queue for their structure work and the waits put by reason, when
-/// there were any.
+/// there were any; all but those kept handed to Ravana's panels too while
+/// one shows.
 #[expect(
     clippy::cast_precision_loss,
     reason = "a second's counts are far below 2^52"
 )]
 fn speak(frames: u64, _long: bool) {
     let counts: [u64; 9] = std::array::from_fn(|at| COUNTS[at].swap(0, Ordering::Relaxed));
+    let frames = frames.max(1) as f64;
+    crate::output::overlay::queues_second(&std::array::from_fn(|at| counts[at] as f64 / frames));
     if counts.iter().all(|&amount| amount == 0) {
         return;
     }
-    let frames = frames.max(1) as f64;
     let per = |at: usize| format!("{:.1}", counts[at] as f64 / frames);
     tracing::info!(target: "host", main = per(0), second = per(1), sends_on_main = per(2), kept_for_structures = per(KEPT_FOR_STRUCTURES), behind_main = per(3), met = per(4), passed = per(5), game_queue = per(6), own = per(7), "the host's two queues a frame: runs on the main and the second queue, compute runs whose own sends went on the main one ahead of them, compute runs kept on the main queue for their ray-tracing structure work, and the waits put for the other queue by reason (RAVANA_ASYNC_COMPUTE)");
 }

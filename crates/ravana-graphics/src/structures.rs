@@ -490,6 +490,29 @@ pub fn on() -> bool {
     wanted() && crate::rays::dxr_1_1().is_some()
 }
 
+/// What the structures' line tells of the cost budget and the instances,
+/// read without a lock, for Ravana's panels while the title's structures
+/// are built on the host: the card's measured time over the estimate as
+/// learnt, the chunks measured past 100 ms, the addresses quarantined and
+/// the instances that named a bottom level the card had not built yet, all
+/// since the start; none otherwise.
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "the learnt ratio's thousandths are far below 2^52"
+)]
+pub fn panel_counts() -> Option<(f64, u64, u64, u64)> {
+    if !on() {
+        return None;
+    }
+    let (learnt, slow, quarantined) = timing::figures();
+    Some((
+        learnt as f64 / 1_000.0,
+        slow,
+        quarantined,
+        u64::from(instances::unbuilt()),
+    ))
+}
+
 /// The card memory host structures take, read without their locks, for
 /// Ravana's panels: the buffers they lie in, the pool of their copies of
 /// triangles and the scratch made for their builds.
