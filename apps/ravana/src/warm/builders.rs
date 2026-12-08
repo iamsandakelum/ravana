@@ -11,8 +11,9 @@
 //!   Windows for full speed rather than efficiency; on battery a quarter of
 //!   them, Windows left to choose; `--jobs` sets the count. The warm while
 //!   the game plays stays quiet: one builder of two threads at idle
-//!   priority, on the efficiency cores at their lowest clocks, given nothing
-//!   while the game's frames fall behind.
+//!   priority, held to the efficiency cores at their lowest clocks, none of
+//!   its builds on the performance cores, given nothing while the game is
+//!   busy.
 //! - Ending: past `--for`, or once the game ends the warm while it plays,
 //!   every builder is ended at once, its records in flight left for the next
 //!   warm; past `--most`, or when the image cannot build, nothing more is
@@ -43,6 +44,7 @@
 
 use std::collections::VecDeque;
 use std::io::{BufRead as _, BufReader, Write as _};
+use std::path::Path;
 use std::process::{Child, ChildStdin};
 use std::sync::Arc;
 use std::sync::mpsc::Sender;
@@ -357,6 +359,9 @@ pub(super) struct Pass<'p, 'a> {
     pub(super) until: Option<Instant>,
     /// What a warm while the game plays shares with its builders.
     pub(super) quiet: Option<&'p super::during::Quiet>,
+    /// The file the count of records left goes in every two seconds, for
+    /// the game's figures; none but for the warm while the game plays.
+    pub(super) status: Option<&'p Path>,
 }
 
 /// The word requests name the book at `place` among `books` by.
@@ -416,9 +421,14 @@ pub(super) fn run(pass: &Pass<'_, '_>, items: Vec<Item>) -> Option<String> {
         handed: 0,
         waiting: false,
         failed: None,
-        long_most: long_slots(fast.len()),
+        long_most: if pass.quiet.is_some() {
+            0
+        } else {
+            long_slots(fast.len())
+        },
     };
     let began = Instant::now();
+    let mut told = None;
     loop {
         if due(pass) {
             while let Ok(event) = events.try_recv() {
@@ -454,7 +464,9 @@ pub(super) fn run(pass: &Pass<'_, '_>, items: Vec<Item>) -> Option<String> {
             Err(_) => {}
         }
         watch(&mut state);
-        show(&tally(pass, &state, began), pass.lines);
+        let counted = tally(pass, &state, began);
+        tell_left(pass.status, counted.queued, &mut told);
+        show(&counted, pass.lines);
     }
     show(&tally(pass, &state, began), pass.lines);
     for builder in &mut state.builders {
@@ -469,6 +481,40 @@ pub(super) fn run(pass: &Pass<'_, '_>, items: Vec<Item>) -> Option<String> {
         let _ = builder.child.wait();
     }
     state.failed
+}
+
+/// How often the count of records left is written for the game's figures.
+const STATUS_EVERY: Duration = Duration::from_secs(2);
+
+/// Writes `left`, the records left, to `status` when it is given and two
+/// seconds have passed since it was last written, at `told`.
+fn tell_left(status: Option<&Path>, left: u64, told: &mut Option<Instant>) {
+    let Some(path) = status else {
+        return;
+    };
+    if told.is_some_and(|at| at.elapsed() < STATUS_EVERY) {
+        return;
+    }
+    *told = Some(Instant::now());
+    let _ = write_left(path, left);
+}
+
+/// Writes `left` to `path` whole: to a file beside it, then in its place,
+/// so a reader never finds half a number.
+///
+/// # Errors
+///
+/// Returns the file system's error.
+pub(super) fn write_left(path: &Path, left: u64) -> std::io::Result<()> {
+    let part = path.with_extension("part");
+    std::fs::write(
+        &part,
+        format!(
+            "{left}
+"
+        ),
+    )?;
+    std::fs::rename(part, path)
 }
 
 /// Whether `pass` is due to end now: past its time, or a warm while the
@@ -797,7 +843,7 @@ fn tally(pass: &Pass<'_, '_>, state: &State, began: Instant) -> Tally {
 mod tests {
     use std::process::Child;
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::Ordering;
     use std::time::{Duration, Instant};
 
     use ravana_core::progress::Progress;
@@ -805,7 +851,7 @@ mod tests {
 
     use super::{
         BELOW_NORMAL_PRIORITY_CLASS, IDLE_PRIORITY_CLASS, Item, Pass, Sizing, admits, expected,
-        long_slots, order, run, sizing,
+        long_slots, order, run, sizing, write_left,
     };
     use crate::warm::during::Quiet;
     use crate::warm::tests::silent_server;
@@ -829,10 +875,7 @@ mod tests {
                 asked: false,
             })
             .collect();
-        let quiet = Quiet {
-            stop: Arc::new(AtomicBool::new(false)),
-            behind: Arc::new(|| false),
-        };
+        let quiet = Quiet::new(Arc::new(|| false));
         let began = Instant::now();
         let mut pass = Pass {
             books: Vec::new(),
@@ -842,6 +885,7 @@ mod tests {
             most: usize::MAX,
             until: Some(began + Duration::from_secs(1)),
             quiet: None,
+            status: None,
         };
         assert_eq!(run(&pass, items.clone()), None);
         assert!(began.elapsed() < Duration::from_secs(6));
@@ -856,6 +900,27 @@ mod tests {
         assert_eq!(run(&pass, items), None);
         assert!(began.elapsed() < Duration::from_secs(6));
         stopper.join().unwrap();
+    }
+
+    /// The count of records left for the game's figures is written whole, a
+    /// number and a line's end, each time in place of the last.
+    #[test]
+    fn writes_the_count_left_whole() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("warming.txt");
+        write_left(&path, 1_234).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "1234
+"
+        );
+        write_left(&path, 7).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "7
+"
+        );
+        assert!(!path.with_extension("part").exists());
     }
 
     /// T9 F1 and F4: on mains power three quarters of the logical
