@@ -290,3 +290,22 @@ fn pieces_rest_until_the_card_has_run_their_value() {
     assert!(freed, "the piece still rested once its value had run");
     assert!(elapsed.as_millis() < u128::from(super::REST_MS));
 }
+
+/// Past the target as many blocks leave a sweep as before, as the blocks
+/// leaving allow; under it, with tidying on, one leaves while none is
+/// leaving and more than 256 MiB lie free in the card's blocks, and none
+/// otherwise or with tidying off.
+#[test]
+fn a_block_leaves_under_the_target_once_much_lies_free() {
+    use super::{TIDY_ROOM, leave_each, leave_most};
+    let mib = 1_u64 << 20;
+    assert_eq!(
+        leave_most(Some(300 * mib), 0, 0, true),
+        leave_each(300 * mib)
+    );
+    assert_eq!(leave_most(Some(300 * mib), 0, 7, true), 1);
+    assert_eq!(leave_most(None, TIDY_ROOM + mib, 0, true), 1);
+    assert_eq!(leave_most(None, TIDY_ROOM, 0, true), 0);
+    assert_eq!(leave_most(None, TIDY_ROOM + mib, 1, true), 0);
+    assert_eq!(leave_most(None, TIDY_ROOM + mib, 0, false), 0);
+}

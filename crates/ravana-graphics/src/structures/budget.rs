@@ -565,7 +565,7 @@ mod tests {
         Calls {
             weigh: flagged,
             keep: Box::new(move |_| {
-                let (snapshot, witness) = Snapshot::written((0, 256), Vec::new(), list);
+                let (snapshot, witness) = Snapshot::written(Vec::new(), list);
                 witnesses.push(witness);
                 Keeping::Frozen(Frozen {
                     snapshot: Arc::new(snapshot),

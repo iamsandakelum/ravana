@@ -570,12 +570,18 @@ fn windows_on_pages() {
     free(&b);
 }
 
-/// The game reads the process's private commit as its use, unless asked
-/// to read its own committed memory, which it reads once a walk has found
-/// any.
+/// The game reads the process's private commit less the card's memory in
+/// use as its use, or the whole commit with that left in, unless asked to
+/// read its own committed memory, which it reads once a walk has found
+/// any; a card's figure past the commit reads as nothing used.
 #[test]
 fn the_titles_use_is_its_own_where_asked() {
-    assert_eq!(budget::used_as_read(21 << 30, 9 << 30, false), 21 << 30);
-    assert_eq!(budget::used_as_read(21 << 30, 9 << 30, true), 9 << 30);
-    assert_eq!(budget::used_as_read(21 << 30, 0, true), 21 << 30);
+    let gib = 1_u64 << 30;
+    let read = budget::used_as_read;
+    assert_eq!(read(21 * gib, 6 * gib, 9 * gib, (false, false)), 21 * gib);
+    assert_eq!(read(21 * gib, 6 * gib, 9 * gib, (false, true)), 15 * gib);
+    assert_eq!(read(21 * gib, 6 * gib, 9 * gib, (true, true)), 9 * gib);
+    assert_eq!(read(21 * gib, 6 * gib, 0, (true, true)), 15 * gib);
+    assert_eq!(read(21 * gib, 6 * gib, 0, (true, false)), 21 * gib);
+    assert_eq!(read(gib, 2 * gib, 0, (false, true)), 0);
 }

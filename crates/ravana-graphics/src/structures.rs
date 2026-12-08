@@ -671,8 +671,9 @@ impl budget::Ways for Calling<'_> {
 /// structure work and the list keeping them until its reset, its build to
 /// read them once recorded (`frozen`); none where the ring has no room for
 /// them, the build going now; nothing kept where it reads nothing, cannot
-/// be made ready now, or `RAVANA_RT_HELD_SNAPSHOTS=0` or the ring cannot be
-/// had, the build made ready from the title's memory once recorded.
+/// be made ready now, or `RAVANA_RT_HELD_SNAPSHOTS=0` or the copy pass
+/// cannot be had, the build made ready from the title's memory once
+/// recorded.
 fn keeping(host: &Host, list: &mut HostList, job: &Job) -> budget::Keeping {
     if !frozen::on() || !frozen::ready(host) {
         return budget::Keeping::Plain;
@@ -688,7 +689,7 @@ fn keeping(host: &Host, list: &mut HostList, job: &Job) -> budget::Keeping {
     if reads.is_empty() {
         return budget::Keeping::Plain;
     }
-    let Some((snapshot, witness)) = frozen::take(host, (list.list(), list.number()), &reads) else {
+    let Some((snapshot, witness)) = frozen::take(host, list, &reads) else {
         return budget::Keeping::NoRoom;
     };
     let bytes = reads
@@ -1044,8 +1045,8 @@ fn apart<'a, T: Copy>(items: &[T], job: impl Fn(T) -> &'a Job) -> Vec<Vec<T>> {
 /// Records the `jobs` given, all of one level, on `list` of `host`,
 /// rehydrates when `rehydrate`, made ready as [`made_ready`] does: the
 /// console's bytes unpacked and the host instances made first, then the
-/// builds, stamped on the card's clock as [`STAMPED`], the ring readable
-/// meanwhile where a job reads it.
+/// builds, stamped on the card's clock as [`STAMPED`], the chunks of the
+/// ring its jobs read readable meanwhile.
 fn record_level(host: &Host, list: &mut HostList, jobs: &[Given<'_>], rehydrate: bool) {
     let (Some(device), Some(newest)) = (crate::rays::dxr_1_1(), list.newest().cloned()) else {
         return;
@@ -1056,7 +1057,7 @@ fn record_level(host: &Host, list: &mut HostList, jobs: &[Given<'_>], rehydrate:
     let stamped = if tops { STAMPED_TOPS } else { STAMPED };
     list.time_work(host, crate::output::card_times::Program::Own(stamped));
     COUNTS[LEVELS].fetch_add(1, Ordering::Relaxed);
-    let (mut ready, ringed) = made_ready(host, list, jobs);
+    let (mut ready, chunks) = made_ready(host, list, jobs);
     let table = standing_table(host, list, &mut ready);
     let upload = uploaded(host, list, &mut ready);
     let written = written(host, list, &mut ready);
@@ -1081,8 +1082,8 @@ fn record_level(host: &Host, list: &mut HostList, jobs: &[Given<'_>], rehydrate:
         }
         return;
     };
-    if ringed {
-        frozen::read_on(host, list.list(), true);
+    if !chunks.is_empty() {
+        frozen::read_on(list.list(), &chunks, true);
     }
     record_built(
         host,
@@ -1097,8 +1098,8 @@ fn record_level(host: &Host, list: &mut HostList, jobs: &[Given<'_>], rehydrate:
         .collect();
     stamps::record(host, list, &stamped);
     copied(host, &newest, &placed);
-    if ringed {
-        frozen::read_on(host, list.list(), false);
+    if !chunks.is_empty() {
+        frozen::read_on(list.list(), &chunks, false);
     }
     drop(ready);
     list.hold_until_reset(scratch, slabs::scratch_back);
@@ -1145,19 +1146,23 @@ fn record_level(host: &Host, list: &mut HostList, jobs: &[Given<'_>], rehydrate:
 /// The `jobs` given made ready on `list` of `host`, each refused told
 /// where it cannot be: a job held with its inputs kept as made ready at its
 /// call, reading them in the ring, their snapshot kept by the list until
-/// its reset ([`frozen`]), any other made ready now; and whether any reads
-/// the ring.
+/// its reset ([`frozen`]), any other made ready now; and the chunks of the
+/// ring they read, each once.
 fn made_ready<'a>(
     host: &Host,
     list: &mut HostList,
     jobs: &[Given<'a>],
-) -> (Vec<(&'a Job, Ready)>, bool) {
+) -> (Vec<(&'a Job, Ready)>, Vec<Arc<frozen::Chunk>>) {
     let mut ready = Vec::with_capacity(jobs.len());
-    let mut ringed = false;
+    let mut chunks: Vec<Arc<frozen::Chunk>> = Vec::new();
     for &(job, frozen) in jobs {
         let made = if let Some(frozen) = frozen {
             list.keep_alive(Arc::clone(&frozen.snapshot) as Kept);
-            ringed = true;
+            if let Some(chunk) = frozen.snapshot.chunk()
+                && !chunks.iter().any(|kept| Arc::ptr_eq(kept, chunk))
+            {
+                chunks.push(Arc::clone(chunk));
+            }
             Ok(frozen.made.clone())
         } else {
             let keep = job.flags & (ALLOW_UPDATE | UPDATE) != 0;
@@ -1171,7 +1176,7 @@ fn made_ready<'a>(
             Err(why) => refuse(list, job.destination, why),
         }
     }
-    (ready, ringed)
+    (ready, chunks)
 }
 
 /// Records on `newest`, of `host`, after the builds `placed`, the copies

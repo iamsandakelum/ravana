@@ -84,6 +84,9 @@ pub(crate) struct Pending {
     /// The witnesses of the held builds' inputs it copies, marked as the
     /// list is sent (`frozen`).
     witnesses: Vec<frozen::Witness>,
+    /// The chunk of the ring its snapshots are carved from while it is
+    /// recorded, let go as it is sent or reset (`frozen`).
+    chunk: Option<Arc<frozen::Chunk>>,
 }
 
 impl Pending {
@@ -188,6 +191,13 @@ pub(super) fn table(list: &mut HostList, fill: Arc<instances::Fill>) {
 /// them never written.
 pub(super) fn witness(list: &mut HostList, witness: frozen::Witness) {
     list.structures_mut().witnesses.push(witness);
+}
+
+/// The chunk of the ring the snapshots `list` takes are carved from while
+/// it is recorded: none before its first, let go once it is sent or reset,
+/// so no chunk is written by another recording.
+pub(super) fn open_chunk(list: &mut HostList) -> &mut Option<Arc<frozen::Chunk>> {
+    &mut list.structures_mut().chunk
 }
 
 /// The entries a table filled now may need at most: the book's bottom
