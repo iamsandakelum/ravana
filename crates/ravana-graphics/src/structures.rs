@@ -25,7 +25,11 @@
 //! be compacted, and once the card wrote its compacted size Ravana copies
 //! it compacted into a range of that size at the start of a later call,
 //! where its entry in the book then lies, unless
-//! `RAVANA_RT_OWN_COMPACTION=0`. A build's scratch is Ravana's own.
+//! `RAVANA_RT_OWN_COMPACTION=0`. A build's scratch is Ravana's own. Each
+//! chunk of this work, a level's passes, at most 64 of its builds, a copy
+//! or Ravana's compactions, sits inside an event naming it for the removal
+//! records and keeps its manifest (`chunks`), so a lost card is told by the
+//! chunk and the item it stopped in.
 //!
 //! A structure lies in Ravana's own memory, in the book of
 //! structures under the title address it was built at, with the bytes the
@@ -52,6 +56,7 @@
 //! counted.
 
 mod budget;
+pub(crate) mod chunks;
 mod decode;
 mod instances;
 mod nameless;
@@ -59,6 +64,7 @@ mod positions;
 mod posted;
 mod reserved;
 mod slabs;
+mod stamps;
 mod top;
 
 #[cfg(test)]
@@ -150,6 +156,9 @@ const ARRAY_ENTRY: u64 = 13;
 /// What a cut of the buffer the passes before a call's builds write is a
 /// multiple of.
 const CUT: u64 = 256;
+
+/// The most builds a chunk of a level's builds holds.
+const CHUNK_BUILDS: usize = 64;
 
 /// What a list keeps alive.
 type Kept = Arc<dyn std::any::Any + Send + Sync>;
@@ -331,6 +340,9 @@ struct Structure {
     /// Where the card writes its compacted size, for a structure built to
     /// be compacted and not compacted yet.
     compacted: Option<Arc<posted::Slot>>,
+    /// The stamp its range's slot holds once the card has built it
+    /// (`stamps`).
+    stamp: u32,
 }
 
 /// The host structures by the title address they were built at.
@@ -532,6 +544,22 @@ pub fn copy(list: usize, to: u64, from: u64, mode: u32) {
     at_place(list, move |host, current| {
         record_copy(host, current, (to, from), mode == COMPACT);
     });
+}
+
+/// What the report of a loss found at `now` tells of host structures, with
+/// them on: the instances the card found naming a bottom level it had not
+/// built yet in its order, then the chunks of structure work recorded last
+/// (`chunks`).
+pub(crate) fn told_at_loss(now: std::time::Instant) -> Vec<String> {
+    if !on() {
+        return Vec::new();
+    }
+    let mut lines = vec![format!(
+        "instances the card found naming a structure it had not built yet in its order, since the start: {}",
+        instances::unbuilt()
+    )];
+    lines.extend(chunks::report(now));
+    lines
 }
 
 /// The host structure built at title address `address`: its card address
@@ -757,10 +785,16 @@ fn record_level(host: &Host, list: &mut HostList, jobs: &[&Job], rehydrate: bool
     };
     built(
         host,
-        &newest,
+        (&newest, list.number()),
         &placed,
         (&scratch, written.as_ref(), table.as_ref()),
     );
+    let stamped: Vec<(u32, u32)> = placed
+        .iter()
+        .filter(|one| one.stamp.1)
+        .map(|one| (one.range.slot(), one.stamp.0))
+        .collect();
+    stamps::record(host, list, &stamped);
     copied(host, &newest, &placed);
     drop(ready);
     list.hold_until_reset(scratch, slabs::scratch_back);
@@ -817,27 +851,33 @@ fn copied(host: &Host, newest: &ID3D12GraphicsCommandList4, placed: &[Placed]) {
     }
 }
 
-/// Records on `newest`, of `host`, the builds `placed` with `scratch`:
-/// first, after a wait for every unordered access, as the top levels'
-/// arrays are written in place, the passes writing what the builds read,
-/// the console's bytes `written` unpacks and the host instances the top
-/// levels make from `table`, then another wait, the builds, and another.
+/// Records on `newest`, of `host`, the PC list numbered `number`, the
+/// builds `placed` with `scratch`: first, after a wait for every unordered
+/// access, as the top levels' arrays are written in place, the passes
+/// writing what the builds read, the console's bytes `written` unpacks and
+/// the host instances the top levels make from `table`, as one chunk, then
+/// another wait, the builds in chunks of at most [`CHUNK_BUILDS`], each
+/// named for the removal records, and another wait.
 fn built(
     host: &Host,
-    newest: &ID3D12GraphicsCommandList4,
+    (newest, number): (&ID3D12GraphicsCommandList4, u64),
     placed: &[Placed],
     (scratch, written, table): (&Buffer, Option<&Written>, Option<&instances::Table>),
 ) {
     let wait = crate::list::barrier::every_access();
     let making: Vec<instances::Making> = placed.iter().filter_map(|one| one.making).collect();
-    if written.is_some() || (table.is_some() && !making.is_empty()) {
+    let tops = placed.first().is_some_and(|one| one.top);
+    let passes = pass_items(written, table.map(|_| making.as_slice()));
+    if !passes.is_empty() {
         unsafe { newest.ResourceBarrier(std::slice::from_ref(&wait)) };
-    }
-    if let Some((_, unpacks)) = written {
-        decode::record(host, newest, unpacks);
-    }
-    if let Some(table) = table {
-        instances::record(host, newest, table, &making);
+        chunks::begin(newest, number, (chunks::Kind::Passes, (1, 1)), passes);
+        if let Some((_, unpacks)) = written {
+            decode::record(host, newest, unpacks);
+        }
+        if let Some(table) = table {
+            instances::record(host, newest, table, &making);
+        }
+        chunks::end(newest);
     }
     match written {
         Some((buffer, _)) => {
@@ -851,33 +891,94 @@ fn built(
         }
         None => unsafe { newest.ResourceBarrier(std::slice::from_ref(&wait)) },
     }
+    let kind = if tops {
+        chunks::Kind::Tops
+    } else {
+        chunks::Kind::Bottoms
+    };
+    let count = placed.len().div_ceil(CHUNK_BUILDS);
     let mut at = 0;
-    for one in placed {
-        let description = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
-            DestAccelerationStructureData: one.range.gpu(),
-            Inputs: one.inputs,
-            SourceAccelerationStructureData: one.from.as_ref().map_or(0, |from| from.gpu()),
-            ScratchAccelerationStructureData: scratch.gpu + at,
-        };
-        let posted = one
-            .compacted
-            .as_ref()
-            .and_then(|slot| slot.gpu())
-            .map(
-                |at| D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC {
-                    DestBuffer: at,
-                    InfoType: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE,
-                },
-            );
-        unsafe {
-            newest.BuildRaytracingAccelerationStructure(
-                &raw const description,
-                posted.as_ref().map(std::slice::from_ref),
-            );
-        };
-        at += one.scratch;
+    for (place, chunk) in placed.chunks(CHUNK_BUILDS).enumerate() {
+        let items = chunk.iter().map(Placed::item).collect();
+        chunks::begin(newest, number, (kind, (place + 1, count)), items);
+        for one in chunk {
+            record_build(newest, one, scratch.gpu + at);
+            at += one.scratch;
+        }
+        chunks::end(newest);
     }
     unsafe { newest.ResourceBarrier(std::slice::from_ref(&wait)) };
+}
+
+/// Records on `newest` the build `one` with its scratch at card address
+/// `scratch`, its compacted size written as it ends where it is built to
+/// be compacted.
+fn record_build(newest: &ID3D12GraphicsCommandList4, one: &Placed, scratch: u64) {
+    let description = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
+        DestAccelerationStructureData: one.range.gpu(),
+        Inputs: one.inputs,
+        SourceAccelerationStructureData: one.from.as_ref().map_or(0, |from| from.gpu()),
+        ScratchAccelerationStructureData: scratch,
+    };
+    let posted = one
+        .compacted
+        .as_ref()
+        .and_then(|slot| slot.gpu())
+        .map(
+            |at| D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC {
+                DestBuffer: at,
+                InfoType: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE,
+            },
+        );
+    unsafe {
+        newest.BuildRaytracingAccelerationStructure(
+            &raw const description,
+            posted.as_ref().map(std::slice::from_ref),
+        );
+    };
+}
+
+/// The items of the chunk of passes before a level's builds: each unpack
+/// or copy `written` writes, by the card address it writes and its
+/// threads, then each top level's instances made from a table, by the
+/// card address they are made at and their count; `making` none without a
+/// table.
+fn pass_items(
+    written: Option<&Written>,
+    making: Option<&[instances::Making]>,
+) -> Vec<chunks::Item> {
+    let unpacks = written.map_or(&[][..], |(_, unpacks)| unpacks.as_slice());
+    let made = making.unwrap_or_default();
+    unpacks
+        .iter()
+        .map(|(unpack, into)| chunks::Item {
+            destination: *into,
+            count: u64::from(unpack.count),
+            ..chunks::Item::default()
+        })
+        .chain(made.iter().map(|one| chunks::Item {
+            destination: one.into,
+            count: u64::from(one.count),
+            ..chunks::Item::default()
+        }))
+        .collect()
+}
+
+/// The triangles `geometries` hold: each one's indices over three, or its
+/// vertices over three without indices.
+fn triangles_of(geometries: &[D3D12_RAYTRACING_GEOMETRY_DESC]) -> u64 {
+    geometries
+        .iter()
+        .map(|geometry| {
+            let triangles = unsafe { geometry.Anonymous.Triangles };
+            let corners = if triangles.IndexFormat == DXGI_FORMAT_UNKNOWN {
+                triangles.VertexCount
+            } else {
+                triangles.IndexCount
+            };
+            u64::from(corners / 3)
+        })
+        .sum()
 }
 
 /// The bytes the passes before `made`'s build write for it: the console's
@@ -1016,6 +1117,8 @@ struct Placed {
     range: Arc<Range>,
     /// The structure it updates; none for a full build.
     from: Option<Arc<Range>>,
+    /// The title address of the structure it updates; 0 for a full build.
+    source: u64,
     /// Its host inputs, which point into its [`Ready`].
     inputs: D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS,
     /// The bytes of scratch it takes, on 256.
@@ -1037,9 +1140,32 @@ struct Placed {
     /// Whether Ravana built it to be compacted and compacts it on its own
     /// once that size is written.
     own: bool,
+    /// The stamp its range's slot holds once the card has built it, and
+    /// whether the range is new at its title address, so the stamps pass
+    /// writes the stamp once the card has built it; one written in the
+    /// range standing there keeps that structure's stamp ([`stamp_for`]).
+    stamp: (u32, bool),
 }
 
 impl Placed {
+    /// What the removal records' chunk of it tells of it.
+    fn item(&self) -> chunks::Item {
+        let (count, geometries) = if self.top {
+            (u64::from(self.count), 0)
+        } else {
+            (triangles_of(&self.geometries), self.count)
+        };
+        chunks::Item {
+            destination: self.destination,
+            source: self.source,
+            update: self.from.is_some(),
+            count,
+            geometries,
+            flags: self.inputs.Flags.0.cast_unsigned(),
+            scratch: self.scratch,
+        }
+    }
+
     /// The book's record of it once built.
     fn structure(&self) -> Structure {
         Structure {
@@ -1052,6 +1178,7 @@ impl Placed {
             copy: self.copy.clone(),
             copies: Arc::clone(&self.copies),
             compacted: self.compacted.clone(),
+            stamp: self.stamp.0,
         }
     }
 }
@@ -1117,6 +1244,7 @@ fn placed(
     let compacted = (built & ALLOW_COMPACTION != 0)
         .then(|| posted::take(host))
         .flatten();
+    let stamp = stamp_for(job.destination, &range);
     Some(Placed {
         destination: job.destination,
         top,
@@ -1125,6 +1253,7 @@ fn placed(
         alike,
         shape,
         span: job.span,
+        source: if from.is_some() { job.source } else { 0 },
         range,
         from,
         inputs,
@@ -1136,7 +1265,24 @@ fn placed(
         copies: Arc::clone(&made.copies),
         compacted,
         own,
+        stamp,
     })
+}
+
+/// The stamp of a structure written into `range` at title address `at`,
+/// and whether it is new: the stamp of the structure standing there when
+/// the work lies in that very range, which holds a structure the card can
+/// read before the work and after it, else the next, which the stamps
+/// pass writes once the card has done the work (`stamps`).
+fn stamp_for(at: u64, range: &Arc<Range>) -> (u32, bool) {
+    BOOK.lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(&at)
+        .filter(|structure| Arc::ptr_eq(&structure.range, range))
+        .map_or_else(
+            || (stamps::next(), true),
+            |structure| (structure.stamp, false),
+        )
 }
 
 /// The piece of the pool on `host` that `job`, made ready as `made`,
@@ -1704,6 +1850,18 @@ fn compact_own(host: &Host, list: &mut HostList) {
     let list4: &ID3D12GraphicsCommandList4 = &newest;
     let wait = [crate::list::barrier::every_access()];
     unsafe { list4.ResourceBarrier(&wait) };
+    let items = ready
+        .iter()
+        .map(|(at, built, _)| chunks::Item {
+            destination: *at,
+            source: *at,
+            count: built.len(),
+            ..chunks::Item::default()
+        })
+        .collect();
+    let kind = (chunks::Kind::Compactions, (1, 1));
+    chunks::begin(list4, list.number(), kind, items);
+    let mut stamped = Vec::new();
     for (at, built, len) in ready {
         let Some(range) = slabs::take(host, len) else {
             continue;
@@ -1712,20 +1870,25 @@ fn compact_own(host: &Host, list: &mut HostList) {
         unsafe { list4.CopyRaytracingAccelerationStructure(range.gpu(), built.gpu(), mode) };
         list.keep_alive(Arc::clone(&built) as Kept);
         list.keep_alive(Arc::clone(&range) as Kept);
-        if swap_compacted(at, &built, range) {
+        let stamp = stamps::next();
+        stamped.push((range.slot(), stamp));
+        if swap_compacted(at, &built, (range, stamp)) {
             COUNTS[OWN_COMPACTED].fetch_add(1, Ordering::Relaxed);
             COUNTS[OWN_FROM].fetch_add(built.len(), Ordering::Relaxed);
             COUNTS[OWN_TO].fetch_add(len, Ordering::Relaxed);
         }
     }
+    chunks::end(list4);
     unsafe { list4.ResourceBarrier(&wait) };
+    stamps::record(host, list, &stamped);
 }
 
 /// Gives the bottom level at title address `at`, while it still lies in
 /// `built`, the range `compacted` its compacted copy lies in, compacted
-/// for good, and notes the change for the instances' table; whether it
-/// still lay there.
-fn swap_compacted(at: u64, built: &Arc<Range>, compacted: Arc<Range>) -> bool {
+/// for good, with the stamp that range's slot takes once the copy is
+/// made, and notes the change for the instances' table; whether it still
+/// lay there.
+fn swap_compacted(at: u64, built: &Arc<Range>, (compacted, stamp): (Arc<Range>, u32)) -> bool {
     let mut book = BOOK.lock().unwrap_or_else(PoisonError::into_inner);
     let Some(structure) = book
         .get_mut(&at)
@@ -1735,6 +1898,7 @@ fn swap_compacted(at: u64, built: &Arc<Range>, compacted: Arc<Range>) -> bool {
     };
     structure.range = compacted;
     structure.compacted = None;
+    structure.stamp = stamp;
     instances::changed();
     true
 }
@@ -1769,6 +1933,7 @@ fn record_copy(host: &Host, list: &mut HostList, (to, from): (u64, u64), compact
             copy: structure.copy.clone(),
             copies: Arc::clone(&structure.copies),
             compacted: structure.compacted.clone(),
+            stamp: structure.stamp,
         });
     let Some(source) = source else {
         refuse(to, Refusal::NoSource);
@@ -1789,6 +1954,19 @@ fn record_copy(host: &Host, list: &mut HostList, (to, from): (u64, u64), compact
         D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_CLONE
     };
     unsafe { list4.ResourceBarrier(&wait) };
+    let item = chunks::Item {
+        destination: to,
+        source: from,
+        count: source.range.len(),
+        flags: source.flags,
+        ..chunks::Item::default()
+    };
+    chunks::begin(
+        list4,
+        list.number(),
+        (chunks::Kind::Copies, (1, 1)),
+        vec![item],
+    );
     unsafe { list4.CopyRaytracingAccelerationStructure(range.gpu(), source.range.gpu(), mode) };
     let copy = source.copy.as_ref().and_then(|from| {
         let into = positions::take(host, from.len())?;
@@ -1797,7 +1975,12 @@ fn record_copy(host: &Host, list: &mut HostList, (to, from): (u64, u64), compact
         list.keep_alive(Arc::clone(&into) as Kept);
         Some(into)
     });
+    chunks::end(list4);
     unsafe { list4.ResourceBarrier(&wait) };
+    let (stamp, fresh) = stamp_for(to, &range);
+    if fresh {
+        stamps::record(host, list, &[(range.slot(), stamp)]);
+    }
     COUNTS[COPIES].fetch_add(1, Ordering::Relaxed);
     if compacted.is_some() {
         COUNTS[COMPACTED].fetch_add(1, Ordering::Relaxed);
@@ -1819,6 +2002,7 @@ fn record_copy(host: &Host, list: &mut HostList, (to, from): (u64, u64), compact
             range,
             copy,
             compacted: kept,
+            stamp,
             ..source
         },
     );
@@ -1915,7 +2099,8 @@ fn speak_levels_and_given(counts: &[u64; 22]) {
 
 /// Tells, on the meter's longer lines, the builds, updates, rehydrates and
 /// copies recorded since the start, the instances naming no host
-/// structure the card counted, the top levels whose instances the
+/// structure the card counted and those it found naming one it had not
+/// built yet in its order, the top levels whose instances the
 /// processor read, the calls on no list of Ravana's, the geometries whose
 /// indices or positions were unpacked, the structures ended as the title
 /// gave their memory back, the compactions with the bytes they took the
@@ -1952,6 +2137,7 @@ fn speak(_frames: u64, long: bool) {
         rehydrates = counts[REHYDRATES],
         copies = counts[COPIES],
         instances_nameless = nameless,
+        named_before_built = instances::unbuilt(),
         tops_read_here = counts[READ_HERE],
         no_list = counts[NO_LIST],
         unpacked_indices = counts[UNPACKED_INDICES],
