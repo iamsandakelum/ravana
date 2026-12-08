@@ -13,16 +13,18 @@
 //! this build cannot honour yet shows as the file holds it and does not
 //! change, and one that takes hold only with ray tracing off says so while
 //! the game's structures are built. Names and values start with a capital,
-//! as the menu's other rows do. The file, the main display and the
-//! card are read the first time the menu opens, on the overlay's thread,
-//! so a game that never opens it pays nothing.
+//! as the menu's other rows do. The file, the main display, the monitors
+//! and the card are read the first time the menu opens, on the overlay's
+//! thread, so a game that never opens it pays nothing.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::sync::OnceLock;
 
 use ravana_core::choices::{self, Context, Handed, Setting, State};
 use ravana_core::config::{Config, ConfigOverrides};
 use ravana_core::graphics::RtxSeries;
+use ravana_core::monitor::Monitor;
 use ravana_core::settings;
 use ravana_graphics::output::overlay::menu::{Applies, Book, Outcome, Page, Row};
 use ravana_title::hooks::{Group, Takes, offered};
@@ -41,12 +43,22 @@ const CONSOLE_MARK: &str = "console";
 /// What a heading of the game's own settings' names starts with.
 const GROUP_KEY: &str = "group.";
 
+/// Every monitor on the desktop, read the first time the menu opens.
+static MONITORS: OnceLock<Vec<Monitor>> = OnceLock::new();
+
 /// The pages Ravana's own settings are listed on, each with its settings in
 /// order.
 const PAGES: [(&str, &[Setting]); 4] = [
     (
         "Display",
-        &[Setting::Display, Setting::Output, Setting::FrameRate],
+        &[
+            Setting::Display,
+            Setting::Monitor,
+            Setting::Resolution,
+            Setting::RefreshRate,
+            Setting::Output,
+            Setting::FrameRate,
+        ],
     ),
     (
         "Graphics",
@@ -129,11 +141,11 @@ fn took_line(label: &str, value: &str, took: Option<Takes>) -> String {
 }
 
 /// What the settings' values are read against in the game's process: the
-/// main display and its refresh, the card's memory, its RTX series by its
-/// name, whether Ravana knows the build, `known`, whether the game's
-/// ray-tracing structures are built, whether DLSS started and whether
-/// AMD's FidelityFX libraries loaded.
-fn context(known: bool) -> Context {
+/// main display and its refresh, the monitors on the desktop, the card's
+/// memory, LUID and RTX series by its name, whether Ravana knows the
+/// build, `known`, whether the game's ray-tracing structures are built,
+/// whether DLSS started and whether AMD's FidelityFX libraries loaded.
+fn context(known: bool) -> Context<'static> {
     let card = ravana_d3d::probe::preferred_card().ok();
     let output = ravana_d3d::probe::main_output();
     let refresh = output
@@ -143,6 +155,8 @@ fn context(known: bool) -> Context {
     Context {
         display: output.map(|output| (output.width, output.height)),
         refresh,
+        monitors: MONITORS.get_or_init(ravana_d3d::probe::monitors),
+        card: card.as_ref().map(|card| card.luid),
         series: card
             .as_ref()
             .map_or(RtxSeries::None, |card| RtxSeries::of_name(&card.name)),
@@ -160,7 +174,7 @@ struct Read {
     /// The settings.
     config: Config,
     /// What their values are read against.
-    context: Context,
+    context: Context<'static>,
     /// The file changes are written to; none when Ravana may write none.
     file: Option<PathBuf>,
     /// The game's own settings offered.
@@ -624,6 +638,8 @@ mod tests {
             context: Context {
                 display: None,
                 refresh: None,
+                monitors: &[],
+                card: None,
                 card_memory: 0,
                 series: RtxSeries::None,
                 known: true,

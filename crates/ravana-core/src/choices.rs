@@ -17,6 +17,7 @@ use crate::graphics::{
     RayTracing, RtxSeries, SHARPENING_AUTO, Sharpening, TextureDetail, Upscaling, VRAM_LIMIT_LEAST,
     VRAM_LIMIT_MOST, VramLimit, auto_model, auto_upscaling,
 };
+use crate::monitor::{Mode, Monitor, Resolution, Wanted, resolve};
 use crate::panel;
 use crate::settings::{Change, quoted};
 use crate::{Config, Console, Output};
@@ -34,6 +35,13 @@ const RAYS_ONLY: &str = "only with ray tracing off";
 
 /// [`RAYS_ONLY`] made short, for a list of settings.
 const RAYS_ONLY_BRIEF: &str = "not with ray tracing";
+
+/// What a setting that takes hold only in full screen reads while the game
+/// is in a window, in place of what it comes to.
+const FULL_SCREEN_ONLY: &str = "only in full screen";
+
+/// [`FULL_SCREEN_ONLY`] made short, for a list of settings.
+const FULL_SCREEN_ONLY_BRIEF: &str = "full screen only";
 
 /// What the value the game gives a setting on its own reads, while it is
 /// not known.
@@ -81,6 +89,12 @@ pub enum Setting {
     FrameRate,
     /// How the window is shown.
     Display,
+    /// The monitor the game goes on.
+    Monitor,
+    /// The mode's size asked of that monitor.
+    Resolution,
+    /// The refresh rate asked of that monitor.
+    RefreshRate,
     /// The size of the picture the game makes.
     Output,
     /// How textures come onto the card.
@@ -97,7 +111,7 @@ pub enum Setting {
 
 impl Setting {
     /// Every setting, top to bottom.
-    pub const ALL: [Self; 14] = [
+    pub const ALL: [Self; 17] = [
         Self::Preset,
         Self::Upscaling,
         Self::DlssModel,
@@ -106,6 +120,9 @@ impl Setting {
         Self::RayTracing,
         Self::FrameRate,
         Self::Display,
+        Self::Monitor,
+        Self::Resolution,
+        Self::RefreshRate,
         Self::Output,
         Self::Textures,
         Self::CardMemory,
@@ -125,6 +142,9 @@ impl Setting {
             Self::RayTracing => "ray tracing",
             Self::FrameRate => "frame rate",
             Self::Display => "display",
+            Self::Monitor => "monitor",
+            Self::Resolution => "resolution",
+            Self::RefreshRate => "refresh rate",
             Self::Output => "output",
             Self::Textures => "textures",
             Self::CardMemory => "card memory",
@@ -160,6 +180,15 @@ impl Setting {
             }
             Self::Display => {
                 "Fullscreen sends frames straight to the display, so a laptop's panel can switch to the graphics card. A window keeps the desktop around the game."
+            }
+            Self::Monitor => {
+                "The monitor the game goes on. Auto is Windows' main display, where the game also goes while the monitor set is not connected."
+            }
+            Self::Resolution => {
+                "The monitor's mode in full screen, or the window's size. Auto keeps the desktop's; a mode belongs to the monitor it was chosen for."
+            }
+            Self::RefreshRate => {
+                "How often the monitor refreshes in full screen. A multiple of 30 shows each frame evenly; other rates want variable refresh."
             }
             Self::Output => {
                 "The size of the picture the game makes. Auto takes the largest of 2160p, 1440p and 1080p that fits the display."
@@ -201,6 +230,9 @@ impl Setting {
             | Self::DlssModel
             | Self::FrameRate
             | Self::Display
+            | Self::Monitor
+            | Self::Resolution
+            | Self::RefreshRate
             | Self::Output
             | Self::CardMemory
             | Self::DarkAreas
@@ -288,7 +320,7 @@ impl Preset {
     /// The preset `config` comes to against `context`, the upscaling left
     /// to Ravana read as what it chooses there and the textures as whether
     /// they come on demand on this card; `None` when it comes to none.
-    pub fn of(config: &Config, context: Context) -> Option<Self> {
+    pub fn of(config: &Config, context: Context<'_>) -> Option<Self> {
         let graphics = &config.graphics;
         let textures = |detail: TextureDetail| context.textures_on_demand(detail);
         let now = (
@@ -303,19 +335,28 @@ impl Preset {
     }
 }
 
-/// What the settings' values are read against: the PC's main display and
-/// card, the card's RTX series, the game's build, whether its ray-tracing
-/// structures are built and whether DLSS's and AMD FSR's files are here.
+/// What the settings' values are read against: the PC's main display, its
+/// monitors and card, the card's RTX series, the game's build, whether its
+/// ray-tracing structures are built and whether DLSS's and AMD FSR's files
+/// are here.
 #[expect(
     clippy::struct_excessive_bools,
     reason = "independent facts about the PC, the build and the files here"
 )]
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
-pub struct Context {
-    /// The main display's size in pixels, when known.
+pub struct Context<'a> {
+    /// The main display's size in pixels, when known, for where no monitor
+    /// is.
     pub display: Option<(u32, u32)>,
-    /// The main display's refresh rate in hertz, when known.
+    /// The main display's refresh rate in hertz, when known, for where no
+    /// monitor is.
     pub refresh: Option<f64>,
+    /// Every monitor on the desktop, the main one first; none when they are
+    /// not known.
+    pub monitors: &'a [Monitor],
+    /// The locally unique id of the graphics card the game draws on, which
+    /// the monitors it drives carry, when known.
+    pub card: Option<u64>,
     /// The graphics card's own memory in bytes; zero when not known.
     pub card_memory: u64,
     /// The card's RTX series, which DLSS and its frame generation follow.
@@ -331,7 +372,7 @@ pub struct Context {
     pub fsr: bool,
 }
 
-impl Context {
+impl Context<'_> {
     /// The card's memory in whole gigabytes, as cards are sold; `None`
     /// when not known.
     pub fn card_gigabytes(&self) -> Option<u64> {
@@ -471,7 +512,7 @@ fn frames_held(frames: FrameGeneration) -> String {
 /// their files where they are not here, and FSR's an upscaling of DLSS or
 /// FSR, whose depth and motion vectors it reads, where the game's own
 /// upscaler runs.
-fn frames_shown(config: &Config, context: Context) -> Shown {
+fn frames_shown(config: &Config, context: Context<'_>) -> Shown {
     let asked = config.graphics.frame_generation;
     let words = frames_words(asked);
     let runs = context.series.caps(asked);
@@ -503,7 +544,7 @@ fn frames_shown(config: &Config, context: Context) -> Shown {
 /// `context`: what a start cannot honour yet reads "not yet" in
 /// place of its note, DLSS choosing its frames and a borderless window
 /// among it.
-pub fn shown(setting: Setting, config: &Config, context: Context) -> Shown {
+pub fn shown(setting: Setting, config: &Config, context: Context<'_>) -> Shown {
     let mut shown = value(setting, config, context);
     let frames = setting == Setting::FrameGeneration && {
         let asked = config.graphics.frame_generation;
@@ -514,24 +555,37 @@ pub fn shown(setting: Setting, config: &Config, context: Context) -> Shown {
         shown.note = vec![NOT_YET_BRIEF.to_owned()];
         NOT_YET_BRIEF.clone_into(&mut shown.brief);
     } else if !applies(setting, config, context) {
-        shown.note = vec![RAYS_ONLY.to_owned()];
-        RAYS_ONLY_BRIEF.clone_into(&mut shown.brief);
+        let (why, brief) = held_by(setting);
+        shown.note = vec![why.to_owned()];
+        brief.clone_into(&mut shown.brief);
     }
     shown
+}
+
+/// Why `setting` does not take effect where it does not, in full and made
+/// short: the refresh rate only in full screen, the dark areas' share only
+/// with ray tracing off.
+const fn held_by(setting: Setting) -> (&'static str, &'static str) {
+    match setting {
+        Setting::RefreshRate => (FULL_SCREEN_ONLY, FULL_SCREEN_ONLY_BRIEF),
+        _ => (RAYS_ONLY, RAYS_ONLY_BRIEF),
+    }
 }
 
 /// Whether `setting` takes effect with `config` against `context`: the
 /// dark areas' fill light stands in for the light the game's rays would
 /// bring where they find nothing, so only with ray tracing off, or on the
-/// shader cores while the game's structures are not built; every other
-/// setting whenever this build has it.
-pub fn applies(setting: Setting, config: &Config, context: Context) -> bool {
+/// shader cores while the game's structures are not built; the refresh
+/// rate only in full screen; every other setting whenever this build has
+/// it.
+pub fn applies(setting: Setting, config: &Config, context: Context<'_>) -> bool {
     match setting {
         Setting::DarkAreas => match config.graphics.ray_tracing {
             RayTracing::Off => true,
             RayTracing::Software => !context.structures,
             RayTracing::Hardware => false,
         },
+        Setting::RefreshRate => config.display != DisplayMode::Windowed,
         Setting::Preset
         | Setting::Upscaling
         | Setting::DlssModel
@@ -540,6 +594,8 @@ pub fn applies(setting: Setting, config: &Config, context: Context) -> bool {
         | Setting::RayTracing
         | Setting::FrameRate
         | Setting::Display
+        | Setting::Monitor
+        | Setting::Resolution
         | Setting::Output
         | Setting::Textures
         | Setting::CardMemory
@@ -550,25 +606,25 @@ pub fn applies(setting: Setting, config: &Config, context: Context) -> bool {
 
 /// Whether a start honours `setting` with `config` against `context`: this
 /// build has it, and it takes effect with the settings it depends on.
-pub fn honoured(setting: Setting, config: &Config, context: Context) -> bool {
+pub fn honoured(setting: Setting, config: &Config, context: Context<'_>) -> bool {
     setting.honoured() && applies(setting, config, context)
 }
 
 /// Why a start does not honour `setting` with `config` against `context`,
-/// in words: not in this build yet, or only with ray tracing off; none when
-/// it does.
-pub fn why_not(setting: Setting, config: &Config, context: Context) -> Option<&'static str> {
+/// in words: not in this build yet, only with ray tracing off, or only in
+/// full screen; none when it does.
+pub fn why_not(setting: Setting, config: &Config, context: Context<'_>) -> Option<&'static str> {
     if !setting.honoured() {
         Some(NOT_YET)
     } else if !applies(setting, config, context) {
-        Some(RAYS_ONLY)
+        Some(held_by(setting).0)
     } else {
         None
     }
 }
 
 /// What `setting` is by default, in words, for the head of its choices.
-pub fn default_words(setting: Setting, config: &Config, context: Context) -> String {
+pub fn default_words(setting: Setting, config: &Config, context: Context<'_>) -> String {
     let mut defaults = config.clone();
     let _ = reset(&mut defaults);
     defaults.graphics.texture_detail = TextureDetail::default();
@@ -580,7 +636,7 @@ pub fn default_words(setting: Setting, config: &Config, context: Context) -> Str
 /// value set among them, marked, and added at the end when it is not
 /// offered, as one a start cannot honour; card memory and the dark areas'
 /// share listed only around the value set.
-pub fn choices(setting: Setting, config: &Config, context: Context) -> Vec<Choice> {
+pub fn choices(setting: Setting, config: &Config, context: Context<'_>) -> Vec<Choice> {
     let fixed = setting != Setting::Output || config.console != Console::SeriesS;
     let mut all: Vec<Choice> = offered(Lister {
         setting,
@@ -645,6 +701,9 @@ fn offered(list: Lister<'_>) -> Vec<Choice> {
         Setting::Display => list.of(&display_choices(), config.display, |copy, value| {
             copy.display = value;
         }),
+        Setting::Monitor => monitor_choices(config, list.context),
+        Setting::Resolution => resolution_choices(config, list.context),
+        Setting::RefreshRate => refresh_choices(config, list.context),
         Setting::Output => list.of(&Output::ALL, config.output, |copy, value| {
             copy.output = value;
         }),
@@ -686,7 +745,7 @@ struct Lister<'a> {
     /// The settings as they are.
     config: &'a Config,
     /// What the values are read against.
-    context: Context,
+    context: Context<'a>,
 }
 
 impl Lister<'_> {
@@ -792,7 +851,7 @@ pub fn strength_words(strength: f32) -> String {
 /// choice as auto with what it comes to, off as on the console, whatever
 /// the upscaling; a strength set as it is, noted as working only with DLSS
 /// while another upscaler runs.
-fn sharpening_shown(config: &Config, context: Context) -> Shown {
+fn sharpening_shown(config: &Config, context: Context<'_>) -> Shown {
     let dlss = matches!(
         config
             .graphics
@@ -855,7 +914,7 @@ fn model_choices() -> Vec<Option<DlssModel>> {
 /// model it comes to and why, M on an RTX 40 or 50 and DLSS's own on any
 /// other card; a model set as itself, M on an RTX 20 or 30 saying what it
 /// costs there.
-fn model_shown(config: &Config, context: Context) -> Shown {
+fn model_shown(config: &Config, context: Context<'_>) -> Shown {
     match config.graphics.dlss_preset {
         None => {
             let runs = auto_model(context.series).name();
@@ -879,7 +938,7 @@ fn model_shown(config: &Config, context: Context) -> Shown {
 /// and Balanced from 12 GB on, with the size DLSS draws at; else the
 /// game's own, for want of the files, which the mode the card would take
 /// needs, or of an RTX card.
-fn auto_shown(config: &Config, context: Context) -> Shown {
+fn auto_shown(config: &Config, context: Context<'_>) -> Shown {
     let runs = auto_upscaling(context.series.rtx(), context.dlss, context.card_memory);
     let words = upscaling_words(runs);
     let wanted = upscaling_words(auto_upscaling(true, true, context.card_memory));
@@ -910,7 +969,7 @@ fn auto_shown(config: &Config, context: Context) -> Shown {
 /// the console; DLSS's or AMD FSR's mode with the size the game then draws
 /// its scene at for the output and that size's share of the output's
 /// pixels, or that its files are not here yet.
-fn upscaling_shown(upscaling: Upscaling, config: &Config, context: Context) -> Shown {
+fn upscaling_shown(upscaling: Upscaling, config: &Config, context: Context<'_>) -> Shown {
     let words = upscaling_words(upscaling);
     let (here, get) = match upscaling {
         Upscaling::Game => return Shown::parts(words, &["as the console"], ""),
@@ -923,7 +982,7 @@ fn upscaling_shown(upscaling: Upscaling, config: &Config, context: Context) -> S
     if config.console == Console::SeriesS {
         return Shown::parts(words, &["at the Series S's own sizes"], "");
     }
-    let output = config.output.resolve(context.display).size();
+    let output = config.output.resolve(screen_mode(config, context).0).size();
     let Some((output, render)) =
         output.and_then(|output| upscaling.render_size(output).map(|render| (output, render)))
     else {
@@ -950,7 +1009,7 @@ fn pixel_share(render: (u32, u32), output: (u32, u32)) -> u64 {
 
 /// How `setting`'s value reads with `config` against `context`, and what it
 /// comes to there.
-pub fn value(setting: Setting, config: &Config, context: Context) -> Shown {
+pub fn value(setting: Setting, config: &Config, context: Context<'_>) -> Shown {
     let graphics = &config.graphics;
     match setting {
         Setting::Preset => match Preset::of(config, context) {
@@ -981,7 +1040,10 @@ pub fn value(setting: Setting, config: &Config, context: Context) -> Shown {
                 "DXR",
             ),
         },
-        Setting::FrameRate => rate_shown(config.frame_rate, context.refresh),
+        Setting::FrameRate => rate_shown(config.frame_rate, screen_mode(config, context).1),
+        Setting::Monitor => monitor_shown(config, context),
+        Setting::Resolution => resolution_shown(config, context),
+        Setting::RefreshRate => refresh_shown(config, context),
         Setting::Display => match config.display {
             DisplayMode::Fullscreen => Shown::parts("fullscreen", &["straight to the display"], ""),
             DisplayMode::Borderless => Shown::parts("borderless window", &[NOT_YET], NOT_YET_BRIEF),
@@ -1044,8 +1106,8 @@ pub fn console_gib(console: Console) -> String {
 }
 
 /// How the output reads, as a start makes it: a Series S and a build Ravana
-/// does not know make their own; auto follows the main display.
-fn output(config: &Config, context: Context) -> Shown {
+/// does not know make their own; auto follows the chosen monitor's mode.
+fn output(config: &Config, context: Context<'_>) -> Shown {
     if config.console == Console::SeriesS {
         return Shown::parts(
             "1920x1080",
@@ -1067,9 +1129,10 @@ fn output(config: &Config, context: Context) -> Shown {
             "3840x2160",
         );
     }
-    match (config.output, context.display) {
+    let display = screen_mode(config, context).0;
+    match (config.output, display) {
         (Output::Auto, Some(_)) => {
-            let size = size_words(config.output.resolve(context.display));
+            let size = size_words(config.output.resolve(display));
             Shown::parts(setting, &[&format!("{size} for this display")], size)
         }
         (Output::Auto, None) => {
@@ -1086,6 +1149,493 @@ fn size_words(output: Output) -> String {
         .map_or_else(String::new, |(width, height)| format!("{width}x{height}"))
 }
 
+/// Where a start puts the game: the monitor, and the mode asked of it that
+/// a start honours.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Placement<'a> {
+    /// The monitor: the one `[game] monitor` names while it is connected,
+    /// else Windows' main display; none while no monitor is known.
+    pub monitor: Option<&'a Monitor>,
+    /// The name of the monitor `[game] monitor` names while it is not
+    /// connected.
+    pub gone: Option<String>,
+    /// The resolution asked of the monitor: the one set, while the monitor
+    /// it was chosen for is connected and has it; none for the desktop's.
+    pub resolution: Option<Resolution>,
+    /// The refresh rate asked of the monitor in full screen: the one set,
+    /// while that monitor is connected and lists it at the resolution; none
+    /// for the desktop's.
+    pub refresh: Option<u32>,
+}
+
+impl Placement<'_> {
+    /// The size the picture goes out at: the resolution asked, else the
+    /// monitor's desktop's; none without a monitor.
+    pub fn size(&self) -> Option<(u32, u32)> {
+        self.resolution
+            .map(|size| (size.width, size.height))
+            .or_else(|| self.monitor.map(|monitor| monitor.size))
+    }
+
+    /// The refresh rate the monitor runs at, in hertz: the one asked, else
+    /// the desktop's; none without a monitor or a rate known.
+    pub fn hertz(&self) -> Option<f64> {
+        self.refresh
+            .map(f64::from)
+            .or_else(|| self.monitor.and_then(Monitor::hertz))
+    }
+}
+
+/// Where a start puts the game with `config` among `monitors`: the monitor
+/// `[game] monitor` names while it is connected, else Windows' main display;
+/// the resolution and refresh rate set asked only of the monitor they were
+/// chosen for while it is connected, and only where it has them: in full
+/// screen a mode it lists, in a window, which takes no refresh rate, any
+/// size within its desktop.
+pub fn placement<'a>(config: &Config, monitors: &'a [Monitor]) -> Placement<'a> {
+    let wanted = config.monitor.clone().unwrap_or(Wanted::Main);
+    let Some(monitor) = resolve(&wanted, monitors) else {
+        return Placement {
+            monitor: resolve(&Wanted::Main, monitors),
+            gone: (!monitors.is_empty()).then(|| named(&wanted)),
+            resolution: None,
+            refresh: None,
+        };
+    };
+    let windowed = config.display == DisplayMode::Windowed;
+    let resolution = config.resolution.filter(|size| {
+        if windowed {
+            size.width <= monitor.size.0 && size.height <= monitor.size.1
+        } else {
+            monitor.modes.iter().any(|mode| size.holds(*mode))
+        }
+    });
+    let size = resolution.map_or(monitor.size, |size| (size.width, size.height));
+    let refresh = config
+        .refresh
+        .filter(|hertz| !windowed && rates(monitor, size).contains(hertz));
+    Placement {
+        monitor: Some(monitor),
+        gone: None,
+        resolution,
+        refresh,
+    }
+}
+
+/// The name of the monitor `wanted` names, as a note gives it: its own,
+/// else its identity; Windows' name for a display.
+fn named(wanted: &Wanted) -> String {
+    match wanted {
+        Wanted::Id(id) if !id.name.is_empty() => panel::clean(&id.name),
+        Wanted::Main => String::from("main display"),
+        other => panel::clean(&other.to_string()),
+    }
+}
+
+/// The size and the refresh rate the picture goes out at with `config`
+/// against `context`: the chosen monitor's chosen mode, else the main
+/// display's as `context` gives it.
+pub fn screen_mode(config: &Config, context: Context<'_>) -> (Option<(u32, u32)>, Option<f64>) {
+    let placed = placement(config, context.monitors);
+    (
+        placed.size().or(context.display),
+        placed.hertz().or(context.refresh),
+    )
+}
+
+/// `monitor`'s name as a screen shows it: the name it goes by, else its
+/// maker and model.
+pub fn monitor_name(monitor: &Monitor) -> String {
+    let id = &monitor.id;
+    let name = if id.name.is_empty() {
+        &id.product
+    } else {
+        &id.name
+    };
+    if name.is_empty() {
+        String::from("a display")
+    } else {
+        panel::clean(name)
+    }
+}
+
+/// How frames reach `monitor` from the card the game draws on, `card`, in
+/// words for a note, when that card is known: straight where it drives the
+/// monitor; to the PC's own panel, which Advanced Optimus hands to it in
+/// full screen; else through the other card.
+pub fn route(monitor: &Monitor, card: Option<u64>) -> Option<&'static str> {
+    let card = card?;
+    Some(if monitor.adapter == card {
+        "straight from the card"
+    } else if monitor.id.built_in {
+        "handed to the card in full screen"
+    } else {
+        "through another card"
+    })
+}
+
+/// `mode` in words, such as `2560x1600 @ 240 Hz`, its rate left out when
+/// not known.
+fn mode_words(mode: Mode) -> String {
+    if mode.hertz == 0 {
+        format!("{}x{}", mode.width, mode.height)
+    } else {
+        mode.to_string()
+    }
+}
+
+/// `monitor` as a list shows it: its name, with its desktop's mode and the
+/// route its frames take from the card the game draws on.
+fn monitor_listed(monitor: &Monitor, context: Context<'_>) -> Shown {
+    let mode = mode_words(monitor.desktop());
+    let mut note = vec![mode.clone()];
+    note.extend(route(monitor, context.card).map(str::to_owned));
+    Shown {
+        value: monitor_name(monitor),
+        note,
+        brief: mode,
+    }
+}
+
+/// Whether `config` chooses a monitor, connected, rather than leaving the
+/// game on Windows' main display.
+fn chooses(config: &Config, placed: &Placement<'_>) -> bool {
+    placed.gone.is_none() && matches!(config.monitor, Some(Wanted::Id(_) | Wanted::Device(_)))
+}
+
+/// Auto as the monitor's list shows it: Windows' main display, by name.
+fn monitor_auto(context: Context<'_>) -> Shown {
+    let name = resolve(&Wanted::Main, context.monitors).map_or_else(String::new, monitor_name);
+    Shown::parts("auto", &["main display", &name], name.as_str())
+}
+
+/// How the monitor reads with `config` against `context`: the one monitor
+/// by its name, with nothing to choose; auto, Windows' main display by
+/// name, the saved monitor that is not connected named as such; a monitor
+/// chosen by its name, with its desktop's mode and its frames' route.
+fn monitor_shown(config: &Config, context: Context<'_>) -> Shown {
+    let placed = placement(config, context.monitors);
+    let Some(monitor) = placed.monitor else {
+        return Shown::new("auto", "no monitor was found");
+    };
+    if let Some(gone) = &placed.gone {
+        let name = monitor_name(monitor);
+        let note = format!("the saved {gone} is not connected");
+        return Shown::parts("auto", &[&name, &note], name.as_str());
+    }
+    if context.monitors.len() > 1 && !chooses(config, &placed) {
+        return monitor_auto(context);
+    }
+    monitor_listed(monitor, context)
+}
+
+/// The monitors offered with `config` against `context`, as [`choices`]
+/// reads them: auto, then each monitor, the one a start goes on current;
+/// the one monitor alone where there is one.
+fn monitor_choices(config: &Config, context: Context<'_>) -> Vec<Choice> {
+    let placed = placement(config, context.monitors);
+    if context.monitors.len() <= 1 {
+        return vec![Choice {
+            shown: monitor_shown(config, context),
+            current: true,
+            honoured: true,
+        }];
+    }
+    let chosen = chooses(config, &placed);
+    let auto = Choice {
+        shown: monitor_auto(context),
+        current: !chosen,
+        honoured: true,
+    };
+    std::iter::once(auto)
+        .chain(context.monitors.iter().map(|monitor| Choice {
+            shown: monitor_listed(monitor, context),
+            current: chosen && placed.monitor == Some(monitor),
+            honoured: true,
+        }))
+        .collect()
+}
+
+/// Moves `config`'s monitor one on among auto and each monitor `context`
+/// gives, or back when `back`, its resolution and refresh rate back to
+/// auto, as they belong to the monitor they were chosen for: the changes
+/// to write; none past either end or with one monitor.
+fn step_monitor(config: &mut Config, context: Context<'_>, back: bool) -> Vec<Change> {
+    let monitors = context.monitors;
+    if monitors.len() <= 1 {
+        return Vec::new();
+    }
+    let placed = placement(config, monitors);
+    let at = if chooses(config, &placed) {
+        placed
+            .monitor
+            .and_then(|monitor| monitors.iter().position(|other| other == monitor))
+            .map_or(0, |at| at + 1)
+    } else {
+        0
+    };
+    let positions: Vec<usize> = (0..=monitors.len()).collect();
+    let Some(next) = stepped(&positions, at, back) else {
+        return Vec::new();
+    };
+    config.monitor = next
+        .checked_sub(1)
+        .and_then(|at| monitors.get(at))
+        .map(|monitor| Wanted::Id(monitor.kept(monitors)));
+    config.resolution = None;
+    config.refresh = None;
+    mode_writes(config)
+}
+
+/// The changes storing `config`'s monitor, resolution and refresh rate.
+fn mode_writes(config: &Config) -> Vec<Change> {
+    [Setting::Monitor, Setting::Resolution, Setting::RefreshRate]
+        .into_iter()
+        .flat_map(|setting| writes(setting, config))
+        .collect()
+}
+
+/// `config` with the mode now asked tied to `monitor`, among `monitors`:
+/// a resolution or refresh rate set names the monitor it was chosen for.
+fn tie(config: &mut Config, monitor: &Monitor, monitors: &[Monitor]) {
+    if config.resolution.is_some() || config.refresh.is_some() {
+        config.monitor = Some(Wanted::Id(monitor.kept(monitors)));
+    }
+}
+
+/// The sizes a resolution can be set to on `monitor`: in full screen each
+/// size its modes list, the largest first; in a window, `windowed`, those
+/// smaller than its desktop both ways.
+fn sizes(monitor: &Monitor, windowed: bool) -> Vec<Resolution> {
+    let (width, height) = monitor.size;
+    let mut sizes: Vec<Resolution> = Vec::new();
+    for mode in &monitor.modes {
+        let size = Resolution::of(*mode);
+        let fits = !windowed || (size.width < width && size.height < height);
+        if fits && !sizes.contains(&size) {
+            sizes.push(size);
+        }
+    }
+    sizes
+}
+
+/// `size` as a list shows it on `monitor`: noted as its native size.
+fn size_shown(size: Resolution, monitor: &Monitor) -> Shown {
+    let native = monitor.native.is_some_and(|native| size.holds(native));
+    Shown::new(size.to_string(), if native { "native" } else { "" })
+}
+
+/// Auto as the resolution's list shows it: `monitor`'s desktop's size.
+fn resolution_auto(monitor: &Monitor) -> Shown {
+    let desktop = format!("{}x{}", monitor.size.0, monitor.size.1);
+    Shown::parts("auto", &[&desktop, "the desktop's"], desktop.as_str())
+}
+
+/// How the resolution reads with `config` against `context`: auto, the
+/// desktop's size; one set, noted as native where it is; one set for a
+/// monitor not connected, or one the monitor does not have, as auto with
+/// why.
+fn resolution_shown(config: &Config, context: Context<'_>) -> Shown {
+    let placed = placement(config, context.monitors);
+    let Some(monitor) = placed.monitor else {
+        return Shown::new(
+            config
+                .resolution
+                .map_or_else(|| String::from("auto"), |size| size.to_string()),
+            "",
+        );
+    };
+    let desktop = format!("{}x{}", monitor.size.0, monitor.size.1);
+    match (config.resolution, placed.resolution, &placed.gone) {
+        (Some(_), _, Some(gone)) => Shown::parts(
+            "auto",
+            &[&desktop, &format!("kept for {gone}")],
+            desktop.as_str(),
+        ),
+        (None, _, _) => resolution_auto(monitor),
+        (Some(_), Some(size), None) => size_shown(size, monitor),
+        (Some(size), None, None) => Shown::parts(
+            "auto",
+            &[&desktop, &format!("{size} is not listed")],
+            desktop.as_str(),
+        ),
+    }
+}
+
+/// The resolutions offered with `config` against `context`, as [`choices`]
+/// reads them: auto, then the sizes of the monitor a start goes on.
+fn resolution_choices(config: &Config, context: Context<'_>) -> Vec<Choice> {
+    let placed = placement(config, context.monitors);
+    let Some(monitor) = placed.monitor else {
+        return Vec::new();
+    };
+    let auto = Choice {
+        shown: resolution_auto(monitor),
+        current: placed.resolution.is_none(),
+        honoured: true,
+    };
+    let windowed = config.display == DisplayMode::Windowed;
+    std::iter::once(auto)
+        .chain(sizes(monitor, windowed).into_iter().map(|size| Choice {
+            shown: size_shown(size, monitor),
+            current: placed.resolution == Some(size),
+            honoured: true,
+        }))
+        .collect()
+}
+
+/// Moves `config`'s resolution one on among auto and the sizes of the
+/// monitor a start goes on, or back when `back`, the monitor named with
+/// it and a refresh rate that size does not list back to auto: the
+/// changes to write; none past either end.
+fn step_resolution(config: &mut Config, context: Context<'_>, back: bool) -> Vec<Change> {
+    let placed = placement(config, context.monitors);
+    let Some(monitor) = placed.monitor else {
+        return Vec::new();
+    };
+    let windowed = config.display == DisplayMode::Windowed;
+    let offered: Vec<Option<Resolution>> = std::iter::once(None)
+        .chain(sizes(monitor, windowed).into_iter().map(Some))
+        .collect();
+    let Some(next) = stepped(&offered, placed.resolution, back) else {
+        return Vec::new();
+    };
+    config.resolution = next;
+    let size = next.map_or(monitor.size, |size| (size.width, size.height));
+    config.refresh = placed
+        .refresh
+        .filter(|hertz| rates(monitor, size).contains(hertz));
+    tie(config, monitor, context.monitors);
+    mode_writes(config)
+}
+
+/// The refresh rates `monitor` lists at `size`, the fastest first.
+fn rates(monitor: &Monitor, size: (u32, u32)) -> Vec<u32> {
+    let mut rates: Vec<u32> = monitor
+        .modes
+        .iter()
+        .filter(|mode| (mode.width, mode.height) == size)
+        .map(|mode| mode.hertz)
+        .collect();
+    rates.dedup();
+    rates
+}
+
+/// The refresh rate auto comes to on `monitor` at `size`: the desktop's
+/// where that size lists it, else the fastest listed there, else the
+/// desktop's; none when no rate is known.
+fn auto_rate(monitor: &Monitor, size: (u32, u32)) -> Option<u32> {
+    let listed = rates(monitor, size);
+    let desktop = monitor.desktop().hertz;
+    if listed.contains(&desktop) {
+        Some(desktop)
+    } else {
+        listed
+            .first()
+            .copied()
+            .or_else(|| (desktop > 0).then_some(desktop))
+    }
+}
+
+/// What a refresh rate of `hertz` comes to for the game's 30 frames a
+/// second: frames dropped below 30; each frame shown evenly at a multiple
+/// of 30; else variable refresh wanted.
+const fn rate_note(hertz: u32) -> &'static str {
+    if hertz < 30 {
+        "below 30: frames are dropped"
+    } else if hertz.is_multiple_of(30) {
+        "even at 30 a second"
+    } else {
+        "wants variable refresh"
+    }
+}
+
+/// Auto as the refresh rate's list shows it: the rate it comes to on
+/// `monitor` at `size`.
+fn refresh_auto(monitor: &Monitor, size: (u32, u32)) -> Shown {
+    match auto_rate(monitor, size) {
+        Some(hertz) => {
+            let rate = format!("{hertz} Hz");
+            Shown::parts("auto", &[&rate, rate_note(hertz)], rate.as_str())
+        }
+        None => Shown::new("auto", ""),
+    }
+}
+
+/// How the refresh rate reads with `config` against `context`: auto, the
+/// rate it comes to; one set, with what it comes to; one set for a monitor
+/// not connected, or one the monitor does not list at the resolution, as
+/// auto with why.
+fn refresh_shown(config: &Config, context: Context<'_>) -> Shown {
+    let placed = placement(config, context.monitors);
+    let Some(monitor) = placed.monitor else {
+        return Shown::new(
+            config
+                .refresh
+                .map_or_else(|| String::from("auto"), |hertz| format!("{hertz} Hz")),
+            "",
+        );
+    };
+    let size = placed.size().unwrap_or(monitor.size);
+    let auto = auto_rate(monitor, size).map_or_else(String::new, |hertz| format!("{hertz} Hz"));
+    match (config.refresh, placed.refresh, &placed.gone) {
+        (Some(_), _, Some(gone)) => {
+            Shown::parts("auto", &[&auto, &format!("kept for {gone}")], auto.as_str())
+        }
+        (None, _, _) => refresh_auto(monitor, size),
+        (Some(_), Some(hertz), None) => Shown::new(format!("{hertz} Hz"), rate_note(hertz)),
+        (Some(hertz), None, None) => Shown::parts(
+            "auto",
+            &[&auto, &format!("{hertz} Hz is not listed")],
+            auto.as_str(),
+        ),
+    }
+}
+
+/// The refresh rates offered with `config` against `context`, as
+/// [`choices`] reads them: auto, then the rates the monitor a start goes on
+/// lists at the resolution, the fastest first.
+fn refresh_choices(config: &Config, context: Context<'_>) -> Vec<Choice> {
+    let placed = placement(config, context.monitors);
+    let Some(monitor) = placed.monitor else {
+        return Vec::new();
+    };
+    let size = placed.size().unwrap_or(monitor.size);
+    let auto = Choice {
+        shown: refresh_auto(monitor, size),
+        current: placed.refresh.is_none(),
+        honoured: true,
+    };
+    std::iter::once(auto)
+        .chain(rates(monitor, size).into_iter().map(|hertz| Choice {
+            shown: Shown::new(format!("{hertz} Hz"), rate_note(hertz)),
+            current: placed.refresh == Some(hertz),
+            honoured: true,
+        }))
+        .collect()
+}
+
+/// Moves `config`'s refresh rate one on among auto and the rates the
+/// monitor a start goes on lists at the resolution, or back when `back`,
+/// the monitor named with it: the changes to write; none past either end.
+fn step_refresh(config: &mut Config, context: Context<'_>, back: bool) -> Vec<Change> {
+    let placed = placement(config, context.monitors);
+    let Some(monitor) = placed.monitor else {
+        return Vec::new();
+    };
+    let size = placed.size().unwrap_or(monitor.size);
+    let offered: Vec<Option<u32>> = std::iter::once(None)
+        .chain(rates(monitor, size).into_iter().map(Some))
+        .collect();
+    let Some(next) = stepped(&offered, placed.refresh, back) else {
+        return Vec::new();
+    };
+    config.resolution = placed.resolution;
+    config.refresh = next;
+    tie(config, monitor, context.monitors);
+    mode_writes(config)
+}
+
 /// The display modes this build offers: fullscreen and a window, its
 /// fullscreen being a borderless window already.
 fn display_choices() -> Vec<DisplayMode> {
@@ -1097,7 +1647,7 @@ fn display_choices() -> Vec<DisplayMode> {
 
 /// The card memory limits offered against `context`: auto, then whole
 /// gigabytes up to the card's own.
-fn card_memory_choices(context: Context) -> Vec<VramLimit> {
+fn card_memory_choices(context: Context<'_>) -> Vec<VramLimit> {
     let most = context
         .card_gigabytes()
         .map_or(VRAM_LIMIT_MOST, |gigabytes| {
@@ -1155,16 +1705,25 @@ pub fn uneven(frames: u32, refresh: Option<f64>) -> bool {
 /// Moves `setting` of `config` one value on, or back when `back`, against
 /// `context`; the changes to write, empty when the value stayed, as it does
 /// for a setting a start does not honour with these settings.
-pub fn step(setting: Setting, config: &mut Config, context: Context, back: bool) -> Vec<Change> {
+pub fn step(
+    setting: Setting,
+    config: &mut Config,
+    context: Context<'_>,
+    back: bool,
+) -> Vec<Change> {
     if !honoured(setting, config, context) {
         return Vec::new();
     }
-    if setting == Setting::Preset {
-        return step_preset(config, context, back);
+    match setting {
+        Setting::Preset => return step_preset(config, context, back),
+        Setting::Monitor => return step_monitor(config, context, back),
+        Setting::Resolution => return step_resolution(config, context, back),
+        Setting::RefreshRate => return step_refresh(config, context, back),
+        _ => {}
     }
     let graphics = &mut config.graphics;
     let moved = match setting {
-        Setting::Preset => false,
+        Setting::Preset | Setting::Monitor | Setting::Resolution | Setting::RefreshRate => false,
         Setting::FrameGeneration => stepped(
             &frames_offered(context.series),
             graphics.frame_generation,
@@ -1244,7 +1803,7 @@ const PRESET_PARTS: [Setting; 3] = [
 /// generation the card offers, from a mix of no preset to the first, or
 /// the last going back: the changes the three settings it sets write,
 /// none past either end.
-fn step_preset(config: &mut Config, context: Context, back: bool) -> Vec<Change> {
+fn step_preset(config: &mut Config, context: Context<'_>, back: bool) -> Vec<Change> {
     let offered: Vec<Preset> = Preset::ALL
         .into_iter()
         .filter(|preset| context.series.frames().contains(&preset.values().1))
@@ -1283,6 +1842,9 @@ pub fn reset(config: &mut Config) -> Vec<Change> {
             Setting::RayTracing => config.graphics.ray_tracing = RayTracing::default(),
             Setting::FrameRate => config.frame_rate = FrameRate::default(),
             Setting::Display => config.display = DisplayMode::default(),
+            Setting::Monitor => config.monitor = None,
+            Setting::Resolution => config.resolution = None,
+            Setting::RefreshRate => config.refresh = None,
             Setting::Output => config.output = Output::default(),
             Setting::Textures => config.graphics.texture_detail = TextureDetail::default(),
             Setting::CardMemory => config.graphics.vram_limit = VramLimit::default(),
@@ -1336,6 +1898,18 @@ pub fn writes(setting: Setting, config: &Config) -> Vec<Change> {
         Setting::Display => match config.display {
             DisplayMode::Fullscreen => Change::clear("game", "display"),
             mode => Change::set("game", "display", quoted(mode.key())),
+        },
+        Setting::Monitor => match &config.monitor {
+            None | Some(Wanted::Main) => Change::clear("game", "monitor"),
+            Some(wanted) => Change::set("game", "monitor", quoted(&wanted.to_string())),
+        },
+        Setting::Resolution => match config.resolution {
+            None => Change::clear("game", "resolution"),
+            Some(size) => Change::set("game", "resolution", quoted(&size.to_string())),
+        },
+        Setting::RefreshRate => match config.refresh {
+            None => Change::clear("game", "refresh"),
+            Some(hertz) => Change::set("game", "refresh", hertz.to_string()),
         },
         Setting::Output => match config.output {
             Output::Auto => Change::clear("game", "output"),
@@ -1490,13 +2064,14 @@ mod tests {
         DlssMode, DlssModel, FrameGeneration, FsrMode, Graphics, RayTracing, RtxSeries, Sharpening,
         TextureDetail, Upscaling, VramLimit,
     };
+    use crate::monitor::{Mode, Monitor, MonitorId, Resolution, Wanted};
     use crate::settings::Change;
     use crate::{Config, ConfigOverrides, Console, Output};
 
     use super::{
         CONSOLE, Choice, Context, GAME_OWN, Handed, NOT_KNOWN, NOT_YET_BRIEF, Preset, RAYS_ONLY,
-        Setting, State, applies, card_gigabytes, choices, default_words, honoured, reset, shown,
-        step, strength_words, value, why_not, writes,
+        Setting, State, applies, card_gigabytes, choices, default_words, honoured, placement,
+        reset, shown, step, strength_words, value, why_not, writes,
     };
 
     /// No change to write.
@@ -1526,11 +2101,14 @@ mod tests {
     }
 
     /// The laptop this was tested on: an 8 GB NVIDIA RTX card and a
-    /// 2560x1600 panel at 240 Hz, the build known, DLSS's files not here.
-    fn laptop() -> Context {
+    /// 2560x1600 panel at 240 Hz, the build known, DLSS's files not here,
+    /// its monitors not read.
+    fn laptop() -> Context<'static> {
         Context {
             display: Some((2560, 1600)),
             refresh: Some(240.0),
+            monitors: &[],
+            card: None,
             card_memory: 8 << 30,
             series: RtxSeries::Fifty,
             known: true,
@@ -2144,9 +2722,19 @@ mod tests {
         config.frame_rate = FrameRate::Sixty;
         config.console = Console::SeriesS;
         config.warm = false;
+        config.monitor = Some(Wanted::Main);
+        config.resolution = Some(Resolution {
+            width: 1920,
+            height: 1080,
+        });
+        config.refresh = Some(60);
         let cleared = reset(&mut config);
         assert!(cleared.iter().all(|change| change.value.is_none()));
-        assert_eq!(cleared.len(), 13);
+        assert_eq!(cleared.len(), 16);
+        assert_eq!(
+            (config.monitor.clone(), config.resolution, config.refresh),
+            (None, None, None)
+        );
         assert_eq!(config.graphics.dark_areas, None);
         assert_eq!(config.graphics.sharpening, Sharpening::Auto);
         assert_eq!(config.graphics.dlss_preset, None);
@@ -2231,7 +2819,7 @@ mod tests {
         let at = laptop();
         let fetched = Context { dlss: true, ..at };
         let mut config = config(PathBuf::from("home"));
-        let read = |config: &Config, context: Context| {
+        let read = |config: &Config, context: Context<'_>| {
             let read = shown(Setting::Sharpening, config, context);
             format!("{} | {}", read.value, read.note_text())
         };
@@ -2755,5 +3343,391 @@ mod tests {
             scale.writes(State::Set("1")),
             Change::set("game", "render_scale", "\"1\"")
         );
+    }
+
+    /// The locally unique id of the made-up RTX card the game draws on.
+    const RTX: u64 = 0xA000;
+
+    /// The locally unique id of the made-up Intel graphics.
+    const INTEL: u64 = 0xA001;
+
+    /// A made-up monitor with the identity `id`, called `device` now, driven
+    /// by the card `adapter`, its part of the desktop at `place`, listing
+    /// `modes` as width, height and hertz, the first its desktop's and
+    /// native one.
+    fn monitor(
+        id: MonitorId,
+        device: &str,
+        adapter: u64,
+        place: (i32, i32),
+        modes: &[(u32, u32, u32)],
+    ) -> Monitor {
+        let modes: Vec<Mode> = modes
+            .iter()
+            .map(|&(width, height, hertz)| Mode {
+                width,
+                height,
+                hertz,
+            })
+            .collect();
+        Monitor {
+            id,
+            device: String::from(device),
+            adapter,
+            place,
+            size: (modes[0].width, modes[0].height),
+            primary: place == (0, 0),
+            refresh: (modes[0].hertz, 1),
+            native: modes.first().copied(),
+            modes,
+            vrr: None,
+        }
+    }
+
+    /// A made-up laptop panel the Intel graphics drive at the desktop,
+    /// 2560x1600 at 240, 165 and 60 Hz, and two smaller sizes at 60 Hz.
+    fn panel() -> Monitor {
+        monitor(
+            MonitorId::new("Panel 16", "XYZ0F00", "", None, "4&10a&0&UID1", true),
+            r"\\.\DISPLAY1",
+            INTEL,
+            (0, 0),
+            &[
+                (2560, 1600, 240),
+                (2560, 1600, 165),
+                (2560, 1600, 60),
+                (1920, 1200, 60),
+                (1920, 1080, 60),
+            ],
+        )
+    }
+
+    /// A made-up 3440x1440 monitor at 100 Hz on a port of the RTX card.
+    fn studio() -> Monitor {
+        monitor(
+            MonitorId::new(
+                "Studio 27",
+                "ABC1234",
+                "A1B2C3D4",
+                None,
+                "5&20b&0&UID7",
+                false,
+            ),
+            r"\\.\DISPLAY2",
+            RTX,
+            (2560, 0),
+            &[
+                (3440, 1440, 100),
+                (3440, 1440, 60),
+                (2560, 1440, 100),
+                (2560, 1440, 60),
+                (1920, 1080, 60),
+            ],
+        )
+    }
+
+    /// A made-up 1920x1080 monitor at 75 Hz on a port of the Intel
+    /// graphics.
+    fn desk() -> Monitor {
+        monitor(
+            MonitorId::new("Desk 24", "DEF5678", "", None, "5&20b&0&UID8", false),
+            r"\\.\DISPLAY3",
+            INTEL,
+            (-1920, 0),
+            &[(1920, 1080, 75), (1920, 1080, 60), (1280, 720, 60)],
+        )
+    }
+
+    /// The laptop's context with `monitors` on its desktop, the RTX card
+    /// drawing.
+    fn with(monitors: &[Monitor]) -> Context<'_> {
+        Context {
+            monitors,
+            card: Some(RTX),
+            ..laptop()
+        }
+    }
+
+    /// How `setting` reads with `config` against `context`, its value and
+    /// its note in one line.
+    fn read(setting: Setting, config: &Config, context: Context<'_>) -> String {
+        let shown = shown(setting, config, context);
+        format!("{} | {}", shown.value, shown.note_text())
+    }
+
+    /// The keys and values `changes` write.
+    fn written(changes: &[Change]) -> Vec<(&'static str, Option<String>)> {
+        changes
+            .iter()
+            .map(|change| (change.key, change.value.clone()))
+            .collect()
+    }
+
+    /// The monitor offers auto, Windows' main display by name, then each
+    /// monitor with its desktop's mode and the route its frames take from
+    /// the card the game draws on, with one, two and three made-up
+    /// monitors; the one monitor reads by its name with nothing to step
+    /// to, and the arrows step through auto and each monitor, writing what
+    /// `ravana.toml` keeps of it.
+    #[test]
+    fn monitors_list_their_choices() {
+        let mut config = config(PathBuf::from("home"));
+        let one = [panel()];
+        assert_eq!(
+            read_out(&choices(Setting::Monitor, &config, with(&one))),
+            ["*Panel 16 | 2560x1600 @ 240 Hz · handed to the card in full screen"]
+        );
+        assert_eq!(step(Setting::Monitor, &mut config, with(&one), false), NONE);
+        let two = [panel(), studio()];
+        assert_eq!(
+            read_out(&choices(Setting::Monitor, &config, with(&two))),
+            [
+                "*auto | main display · Panel 16",
+                "Panel 16 | 2560x1600 @ 240 Hz · handed to the card in full screen",
+                "Studio 27 | 3440x1440 @ 100 Hz · straight from the card",
+            ]
+        );
+        let three = [panel(), studio(), desk()];
+        let at = with(&three);
+        let listed = read_out(&choices(Setting::Monitor, &config, at));
+        assert_eq!(
+            listed.last().map(String::as_str),
+            Some("Desk 24 | 1920x1080 @ 75 Hz · through another card")
+        );
+        assert_eq!(
+            read(Setting::Monitor, &config, at),
+            "auto | main display · Panel 16"
+        );
+        let changes = step(Setting::Monitor, &mut config, at, false);
+        assert_eq!(
+            written(&changes),
+            [
+                (
+                    "monitor",
+                    Some(String::from(
+                        "\"Panel 16 (XYZ0F00@4&10a&0&UID1, built-in)\""
+                    ))
+                ),
+                ("resolution", None),
+                ("refresh", None),
+            ]
+        );
+        step(Setting::Monitor, &mut config, at, false);
+        assert_eq!(
+            read(Setting::Monitor, &config, at),
+            "Studio 27 | 3440x1440 @ 100 Hz · straight from the card"
+        );
+        let changes = step(Setting::Monitor, &mut config, at, false);
+        assert_eq!(
+            changes[0].value.as_deref(),
+            Some("\"Desk 24 (DEF5678@5&20b&0&UID8)\"")
+        );
+        assert_eq!(step(Setting::Monitor, &mut config, at, false), NONE);
+        for _ in 0..3 {
+            step(Setting::Monitor, &mut config, at, true);
+        }
+        assert_eq!(config.monitor, None);
+        assert_eq!(step(Setting::Monitor, &mut config, at, true), NONE);
+    }
+
+    /// A saved monitor that is not connected reads as auto on Windows' main
+    /// display, saying so, and its resolution and refresh rate read as auto
+    /// kept for it, a start asking neither of the main display though it
+    /// lists both; a resolution a connected monitor does not have reads its
+    /// desktop's.
+    #[test]
+    fn a_saved_monitor_gone_reads_as_the_main_display() {
+        let mut config = config(PathBuf::from("home"));
+        config.monitor = Some(Wanted::Id("Studio 27 (ABC1234#A1B2C3D4)".parse().unwrap()));
+        config.resolution = Some(Resolution {
+            width: 1920,
+            height: 1080,
+        });
+        config.refresh = Some(60);
+        let alone = [panel()];
+        let at = with(&alone);
+        assert_eq!(
+            read(Setting::Monitor, &config, at),
+            "auto | Panel 16 · the saved Studio 27 is not connected"
+        );
+        assert_eq!(
+            read(Setting::Resolution, &config, at),
+            "auto | 2560x1600 · kept for Studio 27"
+        );
+        assert_eq!(
+            read(Setting::RefreshRate, &config, at),
+            "auto | 240 Hz · kept for Studio 27"
+        );
+        let placed = placement(&config, &alone);
+        assert_eq!(placed.monitor, Some(&alone[0]));
+        assert_eq!((placed.resolution, placed.refresh), (None, None));
+        assert!(honoured(Setting::Monitor, &config, at));
+        let both = [panel(), studio()];
+        config.monitor = None;
+        config.resolution = Some(Resolution {
+            width: 1280,
+            height: 1024,
+        });
+        assert_eq!(
+            read(Setting::Resolution, &config, with(&both)),
+            "auto | 2560x1600 · 1280x1024 is not listed"
+        );
+    }
+
+    /// The resolution lists the monitor's sizes in full screen, its native
+    /// one noted, and in a window only those smaller than its desktop; the
+    /// refresh rate lists the rates at the resolution, each noted for the
+    /// game's 30 frames a second, and in a window takes hold only in full
+    /// screen.
+    #[test]
+    fn modes_list_by_display_mode() {
+        let mut config = config(PathBuf::from("home"));
+        let monitors = [panel(), studio()];
+        let at = with(&monitors);
+        assert_eq!(
+            read_out(&choices(Setting::Resolution, &config, at)),
+            [
+                "*auto | 2560x1600 · the desktop's",
+                "2560x1600 | native",
+                "1920x1200 | ",
+                "1920x1080 | ",
+            ]
+        );
+        assert_eq!(
+            read_out(&choices(Setting::RefreshRate, &config, at)),
+            [
+                "*auto | 240 Hz · even at 30 a second",
+                "240 Hz | even at 30 a second",
+                "165 Hz | wants variable refresh",
+                "60 Hz | even at 30 a second",
+            ]
+        );
+        config.display = DisplayMode::Windowed;
+        assert_eq!(
+            read_out(&choices(Setting::Resolution, &config, at)),
+            [
+                "*auto | 2560x1600 · the desktop's",
+                "1920x1200 | ",
+                "1920x1080 | ",
+            ]
+        );
+        assert_eq!(
+            shown(Setting::RefreshRate, &config, at).note_text(),
+            "only in full screen"
+        );
+        assert_eq!(
+            why_not(Setting::RefreshRate, &config, at),
+            Some("only in full screen")
+        );
+        assert!(
+            choices(Setting::RefreshRate, &config, at)
+                .iter()
+                .all(|choice| !choice.honoured)
+        );
+        assert_eq!(step(Setting::RefreshRate, &mut config, at, false), NONE);
+    }
+
+    /// A resolution or refresh rate chosen names the monitor it was chosen
+    /// for, a refresh rate the next resolution does not list going back to
+    /// auto; changing the monitor puts both back to auto; and while the
+    /// saved monitor is not connected, a step names the main display.
+    #[test]
+    fn modes_belong_to_their_monitor() {
+        let mut config = config(PathBuf::from("home"));
+        let monitors = [panel(), studio()];
+        let at = with(&monitors);
+        let panel_kept = Some(String::from(
+            "\"Panel 16 (XYZ0F00@4&10a&0&UID1, built-in)\"",
+        ));
+        assert_eq!(
+            written(&step(Setting::Resolution, &mut config, at, false)),
+            [
+                ("monitor", panel_kept.clone()),
+                ("resolution", Some(String::from("\"2560x1600\""))),
+                ("refresh", None),
+            ]
+        );
+        step(Setting::RefreshRate, &mut config, at, false);
+        step(Setting::RefreshRate, &mut config, at, false);
+        assert_eq!(config.refresh, Some(165));
+        assert_eq!(
+            read(Setting::RefreshRate, &config, at),
+            "165 Hz | wants variable refresh"
+        );
+        step(Setting::Resolution, &mut config, at, false);
+        assert_eq!(
+            (config.resolution, config.refresh),
+            (
+                Some(Resolution {
+                    width: 1920,
+                    height: 1200
+                }),
+                None
+            )
+        );
+        step(Setting::Monitor, &mut config, at, false);
+        assert_eq!(
+            read(Setting::Monitor, &config, at).split(' ').next(),
+            Some("Studio")
+        );
+        assert_eq!((config.resolution, config.refresh), (None, None));
+        config.monitor = Some(Wanted::Id("Old 24 (GHI1111#S9)".parse().unwrap()));
+        assert_eq!(
+            written(&step(Setting::Resolution, &mut config, at, false))[0],
+            ("monitor", panel_kept)
+        );
+    }
+
+    /// The monitor, its resolution and its refresh rate, written to
+    /// `ravana.toml` as the arrows change them and read again as a start
+    /// reads them, give the settings shown; reset takes all three out.
+    #[test]
+    fn monitor_keys_round_trip() {
+        let folder = tempfile::tempdir().unwrap();
+        let file = folder.path().join("ravana.toml");
+        std::fs::write(&file, "# mine\n").unwrap();
+        let mut config = config(folder.path().to_path_buf());
+        let monitors = [panel(), studio()];
+        let at = with(&monitors);
+        let steps = [
+            Setting::Monitor,
+            Setting::Monitor,
+            Setting::Resolution,
+            Setting::Resolution,
+            Setting::RefreshRate,
+            Setting::RefreshRate,
+        ];
+        for setting in steps {
+            let changes = step(setting, &mut config, at, false);
+            assert!(!changes.is_empty(), "{setting:?}");
+            crate::settings::save(&file, &changes, None).unwrap();
+        }
+        let read = Config::load(&ConfigOverrides {
+            config_file: Some(file.clone()),
+            home: Some(folder.path().to_path_buf()),
+            ..ConfigOverrides::default()
+        })
+        .unwrap();
+        if std::env::var_os("RAVANA_MONITOR").is_none() {
+            assert_eq!(read.monitor, config.monitor);
+            assert_eq!(read.resolution, config.resolution);
+            assert_eq!(read.refresh, config.refresh);
+        }
+        assert_eq!(
+            (config.resolution, config.refresh),
+            (
+                Some(Resolution {
+                    width: 2560,
+                    height: 1440
+                }),
+                Some(60)
+            )
+        );
+        let cleared = reset(&mut config);
+        crate::settings::save(&file, &cleared, None).unwrap();
+        let text = std::fs::read_to_string(&file).unwrap();
+        for key in ["monitor", "resolution", "refresh"] {
+            assert!(!text.contains(key), "{text}");
+        }
     }
 }

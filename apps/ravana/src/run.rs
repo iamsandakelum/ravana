@@ -9,8 +9,10 @@ use std::process::{Command, ExitCode};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
+use ravana_core::choices;
 use ravana_core::display::DisplayMode;
 use ravana_core::graphics::RtxSeries;
+use ravana_core::monitor::Monitor;
 use ravana_core::panel::{self, Mark, Piece, Surface, Tone};
 use ravana_core::sheet::{Row, Sheet};
 use ravana_core::switches::{Flag, Rule};
@@ -176,8 +178,8 @@ pub(crate) fn run(config: &Config, options: Options, alone: bool) -> Result<Exit
 /// The game's command: the prepared image `game` in its folder, told where
 /// Ravana's home and the game are, its build, the settings file read, the
 /// console to imitate, the `output` to make unless it makes its own, the
-/// variables of [`settings_environment`] where Ravana's own environment
-/// does not set them, the folder of NVIDIA's crash dump library when it
+/// variables of [`settings_environment`] and [`monitor_environment`] where
+/// Ravana's own environment does not set them, the folder of NVIDIA's crash dump library when it
 /// lies beside `ravana.exe`, [`aftermath_beside`], the log `log` to write,
 /// and whether its lines on the console are in `colour`.
 pub(crate) fn game_command(
@@ -206,10 +208,9 @@ pub(crate) fn game_command(
         None => command.env_remove("RAVANA_CONFIG"),
     };
     let (series, dlss, card_bytes) = dlss_facts(config);
-    let given = unset(
-        settings_environment(config, series, dlss, card_bytes),
-        |variable| std::env::var_os(variable).is_some(),
-    );
+    let mut asked = settings_environment(config, series, dlss, card_bytes);
+    asked.extend(monitor_environment(config, &ravana_d3d::probe::monitors()));
+    let given = unset(asked, |variable| std::env::var_os(variable).is_some());
     command.envs(given);
     let program = std::env::current_exe().ok();
     let environment = |name: &str| std::env::var_os(name);
@@ -303,6 +304,33 @@ pub(crate) fn settings_environment(
             FILL_LIGHT
                 .iter()
                 .map(|&(variable, value)| (variable, value.to_owned())),
+        )
+        .collect()
+}
+
+/// The variables the game's process takes for `config`'s monitor among
+/// `monitors`: the monitor `[game] monitor` names, and the resolution and
+/// refresh rate asked of it only while it is connected and has them, as
+/// they belong to the monitor they were chosen for.
+pub(crate) fn monitor_environment(
+    config: &Config,
+    monitors: &[Monitor],
+) -> Vec<(&'static str, String)> {
+    let placed = choices::placement(config, monitors);
+    config
+        .monitor
+        .as_ref()
+        .map(|wanted| ("RAVANA_MONITOR", wanted.to_string()))
+        .into_iter()
+        .chain(
+            placed
+                .resolution
+                .map(|size| ("RAVANA_RESOLUTION", size.to_string())),
+        )
+        .chain(
+            placed
+                .refresh
+                .map(|hertz| ("RAVANA_REFRESH", hertz.to_string())),
         )
         .collect()
 }
@@ -454,8 +482,9 @@ impl Start {
 }
 
 /// The output the game is to make, the size it makes its picture at, and
-/// what the run says of it: the setting made definite by the main
-/// display. A Series S and a build Ravana does not know make their own.
+/// what the run says of it: the setting made definite by the chosen
+/// monitor's mode, else the main display's. A Series S and a build Ravana
+/// does not know make their own.
 pub(crate) fn output(config: &Config, known: bool) -> (Option<Output>, Output, String) {
     if config.console != Console::SeriesX {
         return (
@@ -471,7 +500,10 @@ pub(crate) fn output(config: &Config, known: bool) -> (Option<Output>, Output, S
             String::from("3840x2160, the game's own: Ravana does not know this build"),
         );
     }
-    let display = ravana_d3d::probe::main_display();
+    let monitors = ravana_d3d::probe::monitors();
+    let display = choices::placement(config, &monitors)
+        .size()
+        .or_else(ravana_d3d::probe::main_display);
     let output = config.output.resolve(display);
     let (width, height) = output.size().unwrap_or((3840, 2160));
     let why = match (config.output, display) {
@@ -630,15 +662,19 @@ pub(crate) fn unix_seconds() -> u64 {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use std::path::PathBuf;
+
     use ravana_core::graphics::RtxSeries;
+    use ravana_core::monitor::{Resolution, Wanted};
     use ravana_core::panel::{COLOURED, NARROWEST, PLAIN, Tone, bottom, visible_width};
     use ravana_core::sheet::Sheet;
 
     use super::{
-        IMAGE_FORMAT, Start, aftermath_beside, game_settings, image_folder, settings_environment,
-        sound, unset,
+        IMAGE_FORMAT, Start, aftermath_beside, game_settings, image_folder, monitor_environment,
+        settings_environment, sound, unset,
     };
     use crate::guard::WIDEST;
+    use crate::launch::model::tests::{config, panel, studio};
 
     /// The game is told `ravana.exe`'s folder for NVIDIA's crash dump
     /// library only when the dumps are asked for, no folder of the library
@@ -762,6 +798,70 @@ pub(crate) mod tests {
             let kept = unset(given.clone(), |variable| variable == "RAVANA_GAME_SETTINGS");
             assert_eq!(kept.len(), given.len() - 1);
         }
+    }
+
+    /// The game is handed the monitor `[game] monitor` names, and the
+    /// resolution and refresh rate set for it while it is connected and
+    /// lists them; nothing for the game left on Windows' main display at its
+    /// desktop mode; and a variable already set in Ravana's own environment
+    /// wins.
+    #[test]
+    fn hands_the_game_its_monitor() {
+        let monitors = [panel(), studio()];
+        let mut config = config(PathBuf::from("home"));
+        assert_eq!(monitor_environment(&config, &monitors), []);
+        let studio = "Studio 27 (ABC1234#A1B2C3D4)";
+        config.monitor = Some(Wanted::Id(studio.parse().unwrap()));
+        config.resolution = Some(Resolution {
+            width: 2560,
+            height: 1440,
+        });
+        config.refresh = Some(60);
+        let given = monitor_environment(&config, &monitors);
+        assert_eq!(
+            given,
+            [
+                ("RAVANA_MONITOR", String::from(studio)),
+                ("RAVANA_RESOLUTION", String::from("2560x1440")),
+                ("RAVANA_REFRESH", String::from("60")),
+            ]
+        );
+        assert_eq!(
+            unset(given, |variable| variable == "RAVANA_RESOLUTION").len(),
+            2
+        );
+        config.refresh = Some(144);
+        assert!(
+            monitor_environment(&config, &monitors)
+                .iter()
+                .all(|(variable, _)| *variable != "RAVANA_REFRESH")
+        );
+    }
+
+    /// A monitor saved with its mode, then not connected, hands the game its
+    /// identity alone, so the game goes on the main display at its desktop
+    /// mode, though the main display lists the saved 1920x1080 at 60 Hz.
+    #[test]
+    fn a_saved_monitor_gone_drops_its_mode() {
+        let monitors = [panel()];
+        assert!(
+            monitors[0]
+                .modes
+                .iter()
+                .any(|mode| (mode.width, mode.height, mode.hertz) == (1920, 1080, 60))
+        );
+        let mut config = config(PathBuf::from("home"));
+        let studio = "Studio 27 (ABC1234#A1B2C3D4)";
+        config.monitor = Some(Wanted::Id(studio.parse().unwrap()));
+        config.resolution = Some(Resolution {
+            width: 1920,
+            height: 1080,
+        });
+        config.refresh = Some(60);
+        assert_eq!(
+            monitor_environment(&config, &monitors),
+            [("RAVANA_MONITOR", String::from(studio))]
+        );
     }
 
     /// Case 4 of spec 15, the game's part: `[game] vrr = "off"` gives the

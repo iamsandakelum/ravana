@@ -31,7 +31,7 @@ pub(crate) enum Row {
 impl Row {
     /// Every row, top to bottom: the settings, then the BCPack tables, as a
     /// start needs them, then the downloads.
-    pub(crate) const ALL: [Self; 18] = [
+    pub(crate) const ALL: [Self; 21] = [
         Self::Setting(Setting::Preset),
         Self::Setting(Setting::Upscaling),
         Self::Setting(Setting::DlssModel),
@@ -40,6 +40,9 @@ impl Row {
         Self::Setting(Setting::RayTracing),
         Self::Setting(Setting::FrameRate),
         Self::Setting(Setting::Display),
+        Self::Setting(Setting::Monitor),
+        Self::Setting(Setting::Resolution),
+        Self::Setting(Setting::RefreshRate),
         Self::Setting(Setting::Output),
         Self::Setting(Setting::Textures),
         Self::Setting(Setting::CardMemory),
@@ -108,7 +111,7 @@ pub(crate) struct Here<'a> {
     pub(crate) windows_d3d12: Option<u32>,
 }
 
-impl Here<'_> {
+impl<'a> Here<'a> {
     /// How this Windows' own D3D12 stands against the Agility runtime's,
     /// when it is as new or newer, which leaves the runtime nothing to add;
     /// none where it is older or does not read.
@@ -117,10 +120,12 @@ impl Here<'_> {
     }
 
     /// What the settings' values are read against here.
-    pub(crate) fn context(&self) -> Context {
+    pub(crate) fn context(&self) -> Context<'a> {
         Context {
             display: self.pc.display,
             refresh: self.pc.refresh,
+            monitors: &self.pc.monitors,
+            card: self.pc.card_luid,
             card_memory: self.pc.card_memory,
             series: self.pc.series(),
             known: self.known,
@@ -340,7 +345,6 @@ pub(crate) mod tests {
 
     /// A made-up monitor of 3440x1440 at 100 Hz on a port of the RTX card,
     /// to the panel's right.
-    #[expect(dead_code, reason = "the monitor rows' tests and previews use it next")]
     pub(crate) fn studio() -> Monitor {
         monitor(
             MonitorId::new(
@@ -361,7 +365,6 @@ pub(crate) mod tests {
 
     /// A made-up monitor of 1920x1080 at 75 Hz on a port of the Intel
     /// graphics, to the panel's left.
-    #[expect(dead_code, reason = "the monitor rows' tests and previews use it next")]
     pub(crate) fn desk() -> Monitor {
         monitor(
             MonitorId::new("Desk 24", "DEF5678", "", None, "5&20b&0&UID8", false),
@@ -472,7 +475,7 @@ pub(crate) mod tests {
             assert_eq!(step(row, &mut config, at, true), NONE, "{row:?}");
         }
         assert_eq!(config, before);
-        assert_eq!(reset(&mut config).len(), 13);
+        assert_eq!(reset(&mut config).len(), 16);
     }
 
     /// The BCPack tables' row reads ready with what they are once they are

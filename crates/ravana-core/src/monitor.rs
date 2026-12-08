@@ -217,11 +217,11 @@ pub enum Wanted {
 impl FromStr for Wanted {
     type Err = String;
 
-    /// Parses `main`, a GDI name with or without its `\\.\`, or an
-    /// identity, in any case.
+    /// Parses `main` or `auto`, a GDI name with or without its `\\.\`, or
+    /// an identity, in any case.
     fn from_str(text: &str) -> Result<Self, Self::Err> {
         let text = text.trim();
-        if text.eq_ignore_ascii_case("main") {
+        if text.eq_ignore_ascii_case("main") || text.eq_ignore_ascii_case("auto") {
             return Ok(Self::Main);
         }
         let bare = text.strip_prefix(GDI_PREFIX).unwrap_or(text);

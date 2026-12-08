@@ -131,9 +131,9 @@ struct FileGame {
     /// The monitor the game goes on.
     monitor: Option<Wanted>,
     /// The resolution asked of that monitor.
-    resolution: Option<Resolution>,
+    resolution: Option<AskedSize>,
     /// The refresh rate asked of that monitor, in whole hertz.
-    refresh: Option<u32>,
+    refresh: Option<AskedRate>,
     /// How often the game makes a frame.
     frame_rate: Option<FrameRate>,
     /// Whether frames go to the display at a variable refresh.
@@ -282,10 +282,10 @@ impl Config {
             None => game.output.unwrap_or_default(),
         };
         let monitor = asked(&environment, "RAVANA_MONITOR", str::parse)?.or(game.monitor);
-        let resolution = asked(&environment, "RAVANA_RESOLUTION", str::parse)?.or(game.resolution);
-        let refresh = asked(&environment, "RAVANA_REFRESH", hertz)?
-            .or(game.refresh)
-            .filter(|hertz| *hertz > 0);
+        let resolution = asked(&environment, "RAVANA_RESOLUTION", asked_size)?
+            .unwrap_or_else(|| game.resolution.and_then(|size| size.0));
+        let refresh = asked(&environment, "RAVANA_REFRESH", asked_hertz)?
+            .unwrap_or_else(|| game.refresh.and_then(|rate| rate.0));
         let (game_dir, game_from) = overrides
             .game_dir
             .clone()
@@ -439,16 +439,78 @@ fn asked<T>(
         .map_err(|reason| CoreError::Environment { variable, reason })
 }
 
-/// A refresh rate `text` gives in whole hertz, more than none.
+/// A resolution `[game] resolution` gives: none for `auto`, the
+/// desktop's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(try_from = "String")]
+struct AskedSize(Option<Resolution>);
+
+impl TryFrom<String> for AskedSize {
+    type Error = String;
+
+    /// Reads `text` as [`asked_size`] does.
+    fn try_from(text: String) -> Result<Self, Self::Error> {
+        asked_size(&text).map(Self)
+    }
+}
+
+/// The resolution `text` asks for: none for `auto`, else `WxH`.
 ///
 /// # Errors
 ///
-/// Returns why when it gives none.
-fn hertz(text: &str) -> Result<u32, String> {
+/// Returns why when it asks for neither.
+fn asked_size(text: &str) -> Result<Option<Resolution>, String> {
+    if text.trim().eq_ignore_ascii_case("auto") {
+        Ok(None)
+    } else {
+        text.parse().map(Some)
+    }
+}
+
+/// A refresh rate as `[game] refresh` writes it: whole hertz, or text.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(untagged)]
+enum RateText {
+    /// Whole hertz.
+    Whole(u32),
+    /// Text: `auto`, or whole hertz.
+    Text(String),
+}
+
+/// A refresh rate `[game] refresh` gives: none for `auto` or 0, the
+/// desktop's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(try_from = "RateText")]
+struct AskedRate(Option<u32>);
+
+impl TryFrom<RateText> for AskedRate {
+    type Error = String;
+
+    /// Reads a number as whole hertz, 0 as none, and text as
+    /// [`asked_hertz`] does.
+    fn try_from(rate: RateText) -> Result<Self, Self::Error> {
+        match rate {
+            RateText::Whole(hertz) => Ok(Self((hertz > 0).then_some(hertz))),
+            RateText::Text(text) => asked_hertz(&text).map(Self),
+        }
+    }
+}
+
+/// The refresh rate `text` asks for: none for `auto`, else whole hertz,
+/// more than none.
+///
+/// # Errors
+///
+/// Returns why when it asks for neither.
+fn asked_hertz(text: &str) -> Result<Option<u32>, String> {
+    if text.trim().eq_ignore_ascii_case("auto") {
+        return Ok(None);
+    }
     text.trim()
         .parse::<u32>()
         .ok()
         .filter(|hertz| *hertz > 0)
+        .map(Some)
         .ok_or_else(|| format!("{text:?} is not a refresh rate in whole hertz, such as 120"))
 }
 
@@ -765,7 +827,33 @@ mod tests {
                 "{variable}={value}"
             );
         }
+        let autos = "[game]\nmonitor = \"auto\"\nresolution = \"auto\"\nrefresh = \"auto\"\n";
+        let config = Config::resolve(
+            &ConfigOverrides::default(),
+            Some((PathBuf::from("ravana.toml"), toml::from_str(autos).unwrap())),
+            local_app_data,
+        )
+        .unwrap();
+        assert_eq!(
+            (config.monitor, config.resolution, config.refresh),
+            (Some(Wanted::Main), None, None)
+        );
+        let texts = "[game]\nrefresh = \"75\"\n";
+        let config = Config::resolve(
+            &ConfigOverrides::default(),
+            Some((PathBuf::from("ravana.toml"), toml::from_str(texts).unwrap())),
+            local_app_data,
+        )
+        .unwrap();
+        assert_eq!(config.refresh, Some(75));
+        let auto = |key: &str| match key {
+            "RAVANA_RESOLUTION" | "RAVANA_REFRESH" => Some(OsString::from("auto")),
+            other => local_app_data(other),
+        };
+        let config = Config::resolve(&ConfigOverrides::default(), file(), auto).unwrap();
+        assert_eq!((config.resolution, config.refresh), (None, None));
         assert!(toml::from_str::<FileConfig>("[game]\nresolution = \"wide\"\n").is_err());
+        assert!(toml::from_str::<FileConfig>("[game]\nrefresh = \"fast\"\n").is_err());
         assert!(toml::from_str::<FileConfig>("[game]\nmonitor = \"(\"\n").is_err());
         let none = "[game]\nrefresh = 0\n";
         let config = Config::resolve(

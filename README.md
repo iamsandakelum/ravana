@@ -188,6 +188,13 @@ being comfortably playable:
   rate, often 48 Hz, so each frame is shown twice or more, and the range should
   reach at least twice that lowest rate. Where none of this is possible, set
   the display to a multiple of the frame rate.
+- **Monitors.** The launch screen's monitor row picks the monitor the game goes
+  on, a laptop's own panel among them, and its resolution and refresh rate
+  rows that monitor's modes; auto is Windows' main display at its desktop's
+  mode. A monitor chosen is kept by who it is, never by the number Windows
+  gives it, so it is found again after Windows numbers its displays anew or a
+  laptop moves its panel to the other card. While it is not connected the game
+  goes on the main display at its desktop's mode, and the choice waits for it.
 - **Output size.** Like a Series X plugged into your display, the game makes
   its picture at 2160p, 1440p or 1080p, whichever the display takes, shown
   pixel for pixel with black bars where the display's shape differs.
@@ -198,7 +205,8 @@ being comfortably playable:
   With a MUX switch set to the NVIDIA card, or Advanced Optimus, which moves
   the display to the NVIDIA card for games its driver recognises, plugged in
   and with no external display, the NVIDIA card drives the display itself,
-  which is faster and smoother and lets G-SYNC work.
+  which is faster and smoother and lets G-SYNC work. `ravana doctor` and the
+  launch screen say which card drives each display.
 
 </details>
 
@@ -392,10 +400,10 @@ saying what was kept, or why nothing was:
 │   ray tracing         off · no rays                │   DLSS Balanced              1472x832  │
 │   frame rate          30 a second · as the console │   DLSS Performance           1280x720  │
 │   display             fullscreen                   │   DLSS Ultra Performance     853x480   │
-│   output              auto · 2560x1440             │   AMD FSR Native AA          2560x1440 │
-│   textures            auto · on demand             │   AMD FSR Quality            1696x960  │
-│   card memory         auto · 8 GB on this card     │   AMD FSR Balanced           1504x832  │
-│   and 7 more                                       │   and 2 more                           │
+│   monitor             NE160QDM-NZC                 │   AMD FSR Native AA          2560x1440 │
+│   resolution          auto · 2560x1600             │   AMD FSR Quality            1696x960  │
+│   refresh rate        auto · 240 Hz                │   AMD FSR Balanced           1504x832  │
+│   and 10 more                                      │   and 2 more                           │
 ├────────────────────────────────────────────────────┴────────────────────────────────────────┤
 │ DLSS draws the scene smaller and NVIDIA's model rebuilds the detail at the output's size;   │
 │ the game's own upscaler is the one the console uses.                                        │
@@ -573,6 +581,9 @@ game_dir = 'D:\Games\MyDump'      # your dump
 console = "series-x"              # or "series-s"
 output = "auto"                   # or "2160p", "1440p", "1080p"
 display = "fullscreen"            # or "windowed"
+monitor = "auto"                  # or a monitor as ravana doctor lists it
+resolution = "auto"               # or one of its modes, such as "2560x1440"
+refresh = "auto"                  # or whole hertz, such as 60
 frame_rate = 30                   # or 40, 60, 90, 120, "unlimited"
 motion_blur = "off"               # every key of the game's settings below
 water_reflection_width = "1024"   # is taken here, each with one of its values
@@ -747,6 +758,9 @@ place wins:
 | Ravana's folder | `--home` | [`RAVANA_HOME`](FLAGS.md#folders-settings-and-the-game) | `[paths] home` |
 | Console | `--console` | [`RAVANA_CONSOLE`](FLAGS.md#folders-settings-and-the-game) | `[game] console` |
 | Output size | | [`RAVANA_OUTPUT`](FLAGS.md#folders-settings-and-the-game) | `[game] output` |
+| Monitor | | [`RAVANA_MONITOR`](FLAGS.md#the-window-and-the-picture) | `[game] monitor` |
+| Resolution | | [`RAVANA_RESOLUTION`](FLAGS.md#the-window-and-the-picture) | `[game] resolution` |
+| Refresh rate | | [`RAVANA_REFRESH`](FLAGS.md#the-window-and-the-picture) | `[game] refresh` |
 | Card memory to plan for | | [`RAVANA_VRAM_BUDGET_MB`](FLAGS.md#the-window-and-the-picture), in MB (6144 for 6 GB) | `[graphics] vram_limit`, in GB |
 | Light in dark areas | | [`RAVANA_AMBIENT`](FLAGS.md#light) | `[graphics] dark_areas` |
 | Sharpening of DLSS's picture | | [`RAVANA_SHARPENING`](FLAGS.md#the-window-and-the-picture), 0 to 1 | `[graphics] sharpening` |
