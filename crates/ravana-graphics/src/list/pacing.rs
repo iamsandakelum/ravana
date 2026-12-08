@@ -182,7 +182,8 @@ fn tell() {
 /// found in the air before a submission, the waits for room a frame with
 /// their milliseconds a frame and the longest, those of submissions
 /// holding an item alone, and the submissions not prepared together a
-/// frame.
+/// frame; the most in the air and the time waited handed to Ravana's
+/// panels while one shows.
 #[expect(
     clippy::cast_precision_loss,
     reason = "a second's counts and microseconds are far below 2^52"
@@ -194,10 +195,11 @@ fn speak(frames: u64, _long: bool) {
     let longest = LONGEST.swap(0, Ordering::Relaxed);
     let alone = ALONE.swap(0, Ordering::Relaxed);
     let cut = CUT.swap(0, Ordering::Relaxed);
+    let frames = frames.max(1) as f64;
+    crate::output::overlay::pacing_second(most as f64 / 1e6, waited as f64 / 1e3 / frames);
     if most == 0 && waits == 0 && cut == 0 {
         return;
     }
-    let frames = frames.max(1) as f64;
     tracing::info!(
         target: "host",
         most_in_air_ms = format_args!("{:.1}", most as f64 / 1e6),

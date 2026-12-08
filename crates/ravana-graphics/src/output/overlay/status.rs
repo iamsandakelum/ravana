@@ -6,9 +6,10 @@
 //! full panel: a row for each fact, its title in full at the left and one
 //! value at the right, in sections under gold titles: the frames, what holds
 //! their rate down and what to cut first in it; the console and the game's
-//! build; how the picture is made; the card's work; the game's and the
-//! card's memory; the processors, the PC's memory and the pipelines left
-//! to make; the machine in lines of its own; history strips of the frame
+//! build; how the picture is made; the card's work and the second queue's
+//! runs; the game's and the card's memory; the processors, the PC's memory,
+//! the pipelines left to make and the time draws were held for them; the
+//! machine in lines of its own; history strips of the frame
 //! rate, the processors and both memories across the panel; and Ravana's
 //! name at its foot. The sections go when the panel must be shorter, the
 //! machine first, then the history, the game, the picture, the system, the
@@ -18,7 +19,7 @@ use std::collections::VecDeque;
 
 use ravana_core::graphics::{DlssMode, FrameGeneration, RayTracing, Upscaling};
 
-use super::extended::Second;
+use super::extended::{HELD_LONG_MS, Second};
 use super::figures::{Figures, Lists, Machine};
 use super::frames::Summary;
 use super::limit::{Inputs, Limit, judge};
@@ -26,6 +27,7 @@ use super::panel::{
     CRIMSON, Colour, DIM, EMBER, GOLD, LABEL, Panel, SAND, SAPPHIRE, Span, VALUE, span, value,
 };
 use super::sheets::Output;
+use super::told::Told;
 
 /// The full panel's least width, in the rows' letters: about half as wide
 /// as it is tall.
@@ -398,15 +400,29 @@ fn card_busy(figures: &Figures, summary: &Summary) -> Option<f64> {
     Some(busy / 100.0 * mean)
 }
 
+/// The second queue's runs a frame, as `told`; off where the host has
+/// none, a dash before the first told.
+fn async_compute(told: Option<&Told>) -> Vec<Span> {
+    match told {
+        Some(told) if !told.second_queue => value("OFF", VALUE, ""),
+        Some(Told {
+            queues: Some(queues),
+            ..
+        }) => value(&format!("{:.0}", queues.second), VALUE, " RUNS"),
+        _ => dash(),
+    }
+}
+
 /// Adds the card's work: the milliseconds a frame its 3D engine was busy
 /// and that share of the time, the milliseconds the submitting thread
-/// waited for it, and the draws a frame and those dropped, ember with
-/// any.
-fn card(panel: &mut Panel, figures: &Figures, summary: &Summary) {
+/// waited for it, the second queue's runs a frame, as `told`, and the
+/// draws a frame and those dropped, ember with any.
+fn card(panel: &mut Panel, figures: &Figures, summary: &Summary, told: Option<&Told>) {
     panel.row("GPU BUSY", milliseconds(card_busy(figures, summary)));
     panel.row("GPU LOAD", percent(figures.busy));
     let waits = figures.preparing.map(|preparing| preparing.flights);
     panel.row("WAITS FOR GPU", milliseconds(waits));
+    panel.row("ASYNC COMPUTE", async_compute(told));
     let (draws, dropped) = match figures.draws {
         Some((draws, dropped)) => {
             let dropped = whole(dropped);
@@ -447,9 +463,10 @@ fn memory(panel: &mut Panel, figures: &Figures) {
 
 /// Adds the processors and the PC's memory: the game's and the PC's share
 /// of the processors, the memory free, ember under a tenth, the memory and
-/// page file left to commit, ember under 4 GiB and crimson under one, and
-/// the pipelines: ready, or how many are left to make.
-fn pc(panel: &mut Panel, figures: &Figures) {
+/// page file left to commit, ember under 4 GiB and crimson under one, the
+/// pipelines: ready, or how many are left to make, and the milliseconds a
+/// frame draws were held for theirs, `held`, ember when long.
+fn pc(panel: &mut Panel, figures: &Figures, held: Option<f64>) {
     let (game, busy) = figures
         .processors
         .map_or((None, None), |(game, busy)| (Some(game), Some(busy)));
@@ -487,6 +504,11 @@ fn pc(panel: &mut Panel, figures: &Figures) {
         ]
     };
     panel.row("SHADERS", shaders);
+    let right = held.map_or_else(dash, |ms| {
+        let colour = if ms > HELD_LONG_MS { EMBER } else { VALUE };
+        value(&format!("{ms:.1}"), colour, " MS")
+    });
+    panel.row("HELD FOR SHADERS", right);
 }
 
 /// The memory's line: its size, its speed and its modules where the
@@ -569,6 +591,8 @@ pub(super) struct Sources<'a> {
     pub second: Option<&'a Second>,
     /// The list threads' last second.
     pub lists: Option<Lists>,
+    /// What the lines beside the meter's told.
+    pub told: Option<&'a Told>,
 }
 
 /// The full panel of `sources`.
@@ -585,13 +609,14 @@ pub(super) fn full(sources: Sources<'_>) -> Panel {
     picture(&mut panel, sources.output);
     panel.rank(RANKS[0]);
     panel.heading("GPU");
-    card(&mut panel, sources.figures, summary);
+    card(&mut panel, sources.figures, summary, sources.told);
     panel.rank(RANKS[1]);
     panel.heading("MEMORY");
     memory(&mut panel, sources.figures);
     panel.rank(RANKS[2]);
     panel.heading("SYSTEM");
-    pc(&mut panel, sources.figures);
+    let held = sources.second.map(|second| second.held.2);
+    pc(&mut panel, sources.figures, held);
     panel.rank(RANKS[6]);
     panel.heading("MACHINE");
     machine(&mut panel, sources.machine);
@@ -788,6 +813,7 @@ mod tests {
             }),
             second: None,
             lists: None,
+            told: None,
         })
     }
 
@@ -824,6 +850,7 @@ mod tests {
                 "GPU BUSY",
                 "GPU LOAD",
                 "WAITS FOR GPU",
+                "ASYNC COMPUTE",
                 "DRAWS A FRAME",
                 "DROPPED A FRAME",
                 "GAME RAM",
@@ -834,6 +861,7 @@ mod tests {
                 "PC RAM FREE",
                 "COMMIT LEFT",
                 "SHADERS",
+                "HELD FOR SHADERS",
             ]
         );
         assert!(rows.iter().all(|row| !row.contains('·')), "{rows:#?}");
@@ -902,6 +930,11 @@ mod tests {
             (String::from("3.0 GB"), EMBER)
         );
         assert_eq!(row("SHADERS"), "READY");
+        assert_eq!(
+            (row("ASYNC COMPUTE"), tone("ASYNC COMPUTE")),
+            (String::from("-"), DIM)
+        );
+        assert_eq!(row("HELD FOR SHADERS"), "-");
         let Line::Text { left, .. } = &panel.lines[0] else {
             panic!("a row");
         };
@@ -930,6 +963,42 @@ mod tests {
                 &format!("{}|", ravana_core::panel::BRAND),
             ]
         );
+    }
+
+    /// What the lines told: the second queue's runs a frame, or off where
+    /// the host has none; the time draws were held for their pipelines,
+    /// ember when long; each one value.
+    #[test]
+    fn tells_the_second_queue_and_the_held_draws() {
+        let (figures, machine) = (figures(), machine());
+        let history = History::default();
+        let mut second = crate::output::overlay::scenes::second();
+        let told = crate::output::overlay::scenes::told();
+        let with = |second: &crate::output::overlay::extended::Second,
+                    told: &crate::output::overlay::told::Told| {
+            full(Sources {
+                summary: &summary(),
+                figures: &figures,
+                machine: &machine,
+                history: &history,
+                output: None,
+                second: Some(second),
+                lists: None,
+                told: Some(told),
+            })
+        };
+        let panel = with(&second, &told);
+        assert_eq!(joined(right_of(&panel, "ASYNC COMPUTE")), "11 RUNS");
+        assert_eq!(joined(right_of(&panel, "HELD FOR SHADERS")), "1.4 MS");
+        assert_eq!(right_of(&panel, "HELD FOR SHADERS")[0].colour, EMBER);
+        second.held.2 = 0.3;
+        let off = crate::output::overlay::told::Told {
+            second_queue: false,
+            ..told
+        };
+        let panel = with(&second, &off);
+        assert_eq!(joined(right_of(&panel, "ASYNC COMPUTE")), "OFF");
+        assert_eq!(right_of(&panel, "HELD FOR SHADERS")[0].colour, VALUE);
     }
 
     /// The panel's lower part: four strips, each with its label and colour.

@@ -644,7 +644,8 @@ pub fn take_said() -> Said {
 }
 
 /// Says, once a minute, what the scratch slots of every view heap hold
-/// and did.
+/// and did, the takes refused and those that waited handed to Ravana's
+/// panels too while one shows.
 fn speak(_frames: u64, _long: bool) {
     {
         let mut said = SAID.lock().unwrap_or_else(PoisonError::into_inner);
@@ -655,6 +656,8 @@ fn speak(_frames: u64, _long: bool) {
         *said = Some(now);
     }
     let said = take_said();
+    let figure = |count: u64| f64::from(u32::try_from(count).unwrap_or(u32::MAX));
+    crate::output::overlay::scratch_minute(figure(said.refused), figure(said.waited));
     tracing::info!(target: "d3d12", slots = said.kept, reserve = said.reserve, in_use = said.in_use, peak = said.peak, peak_off_the_card = said.peak_off, on_the_card = said.on_the_card, refused = said.refused, waited = said.waited, waits_met = said.met, waited_ms = format_args!("{:.1}", milliseconds(said.waited_us)), waits_for_the_line = said.for_the_line, waits_spent = said.spent, held_back = said.held_back, given_reserve = said.dipped, wait_most_ms = wait_most().as_millis(), "scratch descriptor slots in the last minute: those kept and kept back for work the line waits for (RAVANA_SCRATCH_RESERVE), taken now, the most taken at once and off the card, those lists on the card hold; the takes refused, those that waited for slots to come back, at most wait_most_ms each (RAVANA_SCRATCH_WAIT), those of them begun for the submission line and those that waited out their time; takes of work ahead the reserve held back and those given reserve slots");
 }
 

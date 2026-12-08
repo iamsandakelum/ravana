@@ -1038,6 +1038,12 @@ fn speak(frames: u64, _long: bool) {
         of(Count::Deepest),
         ms(Count::Working),
         ms(Count::Room),
+        [
+            ms(Count::OnRuns),
+            ms(Count::OnPresents),
+            ms(Count::OnMaps),
+            ms(Count::OnSignals),
+        ],
     );
     tracing::info!(
         target: "d3d12",

@@ -1,7 +1,10 @@
 //! The panels of a busy second for the tests of how they fit and the
 //! looks by eye: a game at 18 frames a second whose submitting thread takes
 //! most of each frame, on the reference laptop, its card's memory over its
-//! budget.
+//! budget, with every figure the lines tell filled in: the line's thread by
+//! kind, the questions asked ahead, the two queues, the sends ahead, the
+//! holds, the scratch slots, the clamps' buffers and the ray-tracing
+//! structures built on the host.
 
 use ravana_sys::machine::Modules;
 use ravana_sys::memory::MemoryStatus;
@@ -12,6 +15,7 @@ use super::frames::Summary;
 use super::panel::Panel;
 use super::sheets::Output;
 use super::status::{self, History, Sources};
+use super::told::{Asked, Holds, Pacing, Queues, Rays, Scratch, Sends, Told};
 use crate::output::costs::PARTS;
 use crate::video::VideoMemory;
 
@@ -42,7 +46,49 @@ pub(super) fn second() -> Second {
         card: 18.0,
         back: (0.3, 0.1),
         draws: (3_400.0, 12.0, 3.0, 40.0),
-        held: (0.2, 2.0, 0.0),
+        held: (0.2, 2.0, 1.4),
+    }
+}
+
+/// What the lines beside the meter's told: most spans covered by the
+/// questions asked ahead, a fifth of the runs on the second queue, a
+/// hold's workers making pipelines, slots on their old pictures and the
+/// structures' cost learnt past their estimate.
+pub(super) const fn told() -> Told {
+    Told {
+        asked: Some(Asked {
+            covered: 41.0,
+            there: 6.0,
+            waited: 0.4,
+        }),
+        pacing: Some(Pacing {
+            in_air: 18.5,
+            waited: 0.9,
+        }),
+        queues: Some(Queues {
+            main: 34.0,
+            second: 11.0,
+            waits: [11.0, 1.2, 0.3, 0.0, 0.4],
+        }),
+        sends: Some(Sends {
+            objects: 0.3,
+            feed: 0.1,
+            promised: Some(1.0),
+        }),
+        holds: Some(Holds { held: 14.0 }),
+        scratch: Some(Scratch {
+            refused: 0.0,
+            waited: 4.0,
+        }),
+        clamps: Some(58.0),
+        rays: Some(Rays {
+            learnt: 1.42,
+            slow: 2,
+            quarantined: 0,
+            unbuilt: 1_284,
+        }),
+        workers: 16,
+        second_queue: true,
     }
 }
 
@@ -122,7 +168,7 @@ pub(super) fn machine() -> Machine {
 
 /// The full panel for `output`, with a minute of history.
 pub(super) fn full(output: Output) -> Panel {
-    let (figures, machine, second) = (figures(), machine(), second());
+    let (figures, machine, second, told) = (figures(), machine(), second(), told());
     let mut history = History::default();
     for _ in 0..60 {
         history.add(&summary(), &figures);
@@ -135,6 +181,7 @@ pub(super) fn full(output: Output) -> Panel {
         output: Some(output),
         second: Some(&second),
         lists: Some(lists()),
+        told: Some(&told),
     })
 }
 
@@ -145,8 +192,9 @@ pub(super) fn more() -> Panel {
         line: Some(Line {
             depth: 1.4,
             deepest: 3,
-            working: 6.5,
+            working: 24.0,
             room: 0.0,
+            kinds: [17.5, 3.6, 1.1, 0.4],
         }),
         read: Some(120.0),
         lists: Some(lists()),
@@ -161,8 +209,10 @@ pub(super) fn more() -> Panel {
             buffers: 1_900.0,
             spilled: 0.0,
             pc_own: 2_300.0,
+            resting: 160.0,
         }),
         video: Some(video()),
         busy: Some(62.0),
+        told: told(),
     })
 }

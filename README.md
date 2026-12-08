@@ -1489,7 +1489,7 @@ the screen's edge.
 |---|---|
 | <kbd>F1</kbd> | Shows or hides the counter, a small pill in the top left corner: `30 FPS`, the frame rate the game draws, and only while frame generation makes frames `, 61 FG (x2)`, the rate it shows and the frames it shows for each one drawn; its dot is gold at 30 or more, ember below and crimson below 20 |
 | <kbd>F2</kbd> | Shows or hides the full panel |
-| <kbd>F3</kbd> | Shows or hides the extended figures, beside the full panel: where the frame goes, as a bar of the submitting thread's preparing with its longest parts in rows, a list thread's time, the list threads' shared among them, and a call's cost, and the card's busy time; where the card's memory goes, as a bar of textures, the room in their blocks, Ravana's buffers on the card, what was made apart and the rest against the budget, the card's memory Windows moved into the PC's memory for want of budget (spilled, which the card reads over the bus), Ravana's own memory in the PC's memory against all the card reads there, and the copies against Ravana's line on the card; the submission line, what goes up to the card and comes back with the reading from disk, what held a frame, and the draws and any left out |
+| <kbd>F3</kbd> | Shows or hides the extended figures, beside the full panel: where the frame goes, as a bar of the submitting thread's preparing with its longest parts in rows, a list thread's time, the list threads' shared among them, and a call's cost, and the card's busy time; where the card's memory goes, as a bar of textures, the room in their blocks and the pieces resting there until the card is past them, Ravana's buffers on the card, what was made apart and the rest against the budget, the clamps' buffers kept for the next lists, the card's memory Windows moved into the PC's memory for want of budget (spilled, which the card reads over the bus), Ravana's own memory in the PC's memory against all the card reads there, and the copies against Ravana's line on the card; the submission line, with a bar of its thread's time on submissions, presents, page mappings and fences against the frame and how much the questions asked ahead of submissions covered; with the second queue, a bar of the runs on each queue and the waits for each other by reason; what goes up to the card and comes back with the reading from disk and the sends ahead of the lists; what held a frame, with the workers added while the game waits for pipelines and the slots kept on their old pictures; the draws, any left out and the scratch slots refused; and with ray tracing on the RT cores, the structure work in the air, its measured cost against the estimate, the slow chunks and the instances that named a structure not built yet |
 | <kbd>F4</kbd> | Opens or closes the settings menu, a panel like the others at the top in the middle of the picture, or beside the other panels when they show; on a controller, press both sticks together. While it is open the game gets no keys, mouse or controller |
 
 The full panel stands in the top left corner, about half as wide as it is
@@ -1503,10 +1503,11 @@ and the one thing to cut first in it, such as the submitting thread's longest
 part or the card's largest pool; the console and the game's build; the output,
 the upscaler, the resolution it draws at, frame generation and ray tracing;
 the milliseconds a frame the card's 3D engine works and its load, how long the
-game waits for the card, the draws a frame and any dropped; the game's memory,
+game waits for the card, the second queue's runs a frame, the draws a frame and
+any dropped; the game's memory,
 the card's memory against its budget and the shared GPU memory; the
-processors, the PC's free memory, the commit left and whether the pipelines
-are ready; the PC itself in lines of its own; and history strips of the frame
+processors, the PC's free memory, the commit left, whether the pipelines are
+ready and how long draws waited for theirs; the PC itself in lines of its own; and history strips of the frame
 rate, the processors and both memories. At its foot, as at the foot of the
 extended figures and the menu, stand Ravana's name and version and, at the
 right where the line has room, MADE WITH ♥ IN SRI LANKA. Every line's text is
