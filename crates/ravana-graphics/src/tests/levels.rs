@@ -246,7 +246,7 @@ pub(super) fn release(object: *mut c_void) {
 /// `address`, if one does: the tests that place a texture in memory of
 /// their own call it first, as their memory may land where an earlier
 /// test's was, with a copy of its own levels, and last, with their memory.
-fn placed_gone(address: u64, words: &[u32; 14]) {
+pub(super) fn placed_gone(address: u64, words: &[u32; 14]) {
     let Some(made) = crate::resource::placed::take(address, words) else {
         return;
     };
