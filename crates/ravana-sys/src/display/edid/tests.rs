@@ -323,3 +323,18 @@ fn words() {
     assert_eq!(Connector::Hdmi.words(), "HDMI");
     assert_eq!(Connector::Panel.words(), "built-in panel");
 }
+
+/// A display's serial number is its serial descriptor's text, else the
+/// base block's number when it is not zero, else nothing.
+#[test]
+fn reads_the_serial() {
+    let mut block = base(4, 1, (0x0C, 48, 240), 0);
+    assert_eq!(parse(&block).unwrap().serial, "");
+    block[12..16].copy_from_slice(&0x0102_0304_u32.to_le_bytes());
+    assert_eq!(parse(&block).unwrap().serial, "16909060");
+    let mut descriptor = [0_u8; 18];
+    descriptor[3] = 0xFF;
+    descriptor[5..13].copy_from_slice(b"SN12345\n");
+    block[108..126].copy_from_slice(&descriptor);
+    assert_eq!(parse(&block).unwrap().serial, "SN12345");
+}

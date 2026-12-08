@@ -27,6 +27,10 @@ use windows::core::Interface;
 
 use crate::{D3dError, D3dResult};
 
+mod monitor;
+
+pub use monitor::{Driver, Identity, Monitor, Reason, Resolved, monitors, resolve};
+
 /// A graphics vendor, identified by its PCI vendor id.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Vendor {

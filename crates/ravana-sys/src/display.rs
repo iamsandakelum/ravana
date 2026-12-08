@@ -20,7 +20,11 @@ use windows::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, LUID};
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory1, DXGI_FEATURE_PRESENT_ALLOW_TEARING, IDXGIFactory1, IDXGIFactory5,
 };
-use windows::core::Interface;
+use windows::Win32::Graphics::Gdi::{
+    DEVMODEW, ENUM_CURRENT_SETTINGS, ENUM_DISPLAY_SETTINGS_FLAGS, ENUM_DISPLAY_SETTINGS_MODE,
+    EnumDisplaySettingsExW,
+};
+use windows::core::{HSTRING, Interface};
 
 use crate::wide::from_wide;
 
@@ -32,6 +36,10 @@ const TRIES: usize = 3;
 
 /// The bit of a target's name flags set when its EDID's codes are valid.
 const EDID_IDS_VALID: u32 = 1 << 2;
+
+/// The bit of a mode's display flags set when it is interlaced,
+/// `DM_INTERLACED` of a `DEVMODE`'s `dmDisplayFlags`.
+const INTERLACED: u32 = 2;
 
 /// How a display is connected.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -79,6 +87,100 @@ pub struct Target {
     pub technology: u32,
     /// What its EDID says, when Windows keeps a copy.
     pub edid: Option<edid::Edid>,
+    /// Its monitor device path, such as
+    /// `\\?\DISPLAY#ACR091B#5&34be242&1&UID4352#{...}`; empty when Windows
+    /// does not say.
+    pub path: String,
+}
+
+/// A mode a display can show: its size in pixels and its refresh rate in
+/// whole hertz, as Windows' display settings list it, and whether the
+/// desktop shows it now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Mode {
+    /// Its width in pixels.
+    pub width: u32,
+    /// Its height in pixels.
+    pub height: u32,
+    /// Its refresh rate in whole hertz.
+    pub hertz: u32,
+    /// Whether the desktop shows it now.
+    pub desktop: bool,
+}
+
+/// A mode as Windows' display settings list it, before [`tidy`]: its size,
+/// whole hertz, colour depth in bits and whether it is interlaced.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Listed {
+    /// Its width in pixels.
+    pub width: u32,
+    /// Its height in pixels.
+    pub height: u32,
+    /// Its refresh rate in whole hertz.
+    pub hertz: u32,
+    /// Its colour depth in bits a pixel.
+    pub bits: u32,
+    /// Whether it is interlaced.
+    pub interlaced: bool,
+}
+
+/// The modes the display Windows calls `device`, such as `\\.\DISPLAY1`,
+/// can show, as its display settings list them, tidied by [`tidy`] with
+/// the desktop's own marked; none when Windows lists none.
+pub fn modes(device: &str) -> Vec<Mode> {
+    let name = HSTRING::from(device);
+    let listed = (0..).map_while(|index| setting(&name, ENUM_DISPLAY_SETTINGS_MODE(index)));
+    let desktop =
+        setting(&name, ENUM_CURRENT_SETTINGS).map(|mode| (mode.width, mode.height, mode.hertz));
+    tidy(listed, desktop)
+}
+
+/// The mode Windows' display settings list for the display `name` at
+/// `index`, or the desktop's own at `ENUM_CURRENT_SETTINGS`.
+fn setting(name: &HSTRING, index: ENUM_DISPLAY_SETTINGS_MODE) -> Option<Listed> {
+    let mut mode = DEVMODEW {
+        dmSize: u16::try_from(size_of::<DEVMODEW>()).ok()?,
+        ..Default::default()
+    };
+    let found = unsafe {
+        EnumDisplaySettingsExW(name, index, &raw mut mode, ENUM_DISPLAY_SETTINGS_FLAGS(0))
+    };
+    found.as_bool().then_some(Listed {
+        width: mode.dmPelsWidth,
+        height: mode.dmPelsHeight,
+        hertz: mode.dmDisplayFrequency,
+        bits: mode.dmBitsPerPel,
+        interlaced: unsafe { mode.Anonymous2.dmDisplayFlags } & INTERLACED != 0,
+    })
+}
+
+/// Of the modes `listed`, those in 32-bit colour and not interlaced, each
+/// size and rate once, the largest first and the fastest first within a
+/// size; the one `desktop` names by its width, height and whole hertz is
+/// marked.
+pub fn tidy(
+    listed: impl IntoIterator<Item = Listed>,
+    desktop: Option<(u32, u32, u32)>,
+) -> Vec<Mode> {
+    let mut modes: Vec<Mode> = listed
+        .into_iter()
+        .filter(|mode| mode.bits == 32 && !mode.interlaced && mode.width > 0 && mode.height > 0)
+        .map(|mode| Mode {
+            width: mode.width,
+            height: mode.height,
+            hertz: mode.hertz,
+            desktop: desktop == Some((mode.width, mode.height, mode.hertz)),
+        })
+        .collect();
+    modes.sort_by_key(|mode| {
+        std::cmp::Reverse((
+            u64::from(mode.width) * u64::from(mode.height),
+            mode.width,
+            mode.hertz,
+        ))
+    });
+    modes.dedup_by_key(|mode| (mode.width, mode.height, mode.hertz));
+    modes
 }
 
 impl Target {
@@ -281,6 +383,7 @@ fn describe(path: &DISPLAYCONFIG_PATH_INFO, modes: &[DISPLAYCONFIG_MODE_INFO]) -
         product: named.as_ref().and_then(product),
         technology: technology.0.cast_unsigned(),
         edid: named.as_ref().and_then(edid_of),
+        path: named.map_or_default(|named| from_wide(&named.monitorDevicePath)),
     }
 }
 
@@ -370,9 +473,52 @@ mod tests {
     };
 
     use super::{
-        Link, Product, Target, active, edid, edid_key, from_path, letters, link, pick, source_name,
-        target,
+        Link, Listed, Mode, Product, Target, active, edid, edid_key, from_path, letters, link,
+        pick, source_name, target, tidy,
     };
+
+    /// A display's modes keep only progressive 32-bit ones, each size and
+    /// rate once, the largest first and the fastest first within a size,
+    /// with the desktop's own marked.
+    #[test]
+    fn tidies_modes() {
+        let listed = |width, height, hertz, bits, interlaced| Listed {
+            width,
+            height,
+            hertz,
+            bits,
+            interlaced,
+        };
+        let modes = tidy(
+            [
+                listed(1920, 1080, 60, 32, false),
+                listed(2560, 1600, 60, 32, false),
+                listed(2560, 1600, 240, 32, false),
+                listed(2560, 1600, 240, 32, false),
+                listed(1920, 1080, 60, 16, false),
+                listed(1920, 1080, 120, 32, true),
+                listed(3840, 2160, 30, 8, false),
+                listed(1920, 1200, 60, 32, false),
+            ],
+            Some((2560, 1600, 240)),
+        );
+        let mode = |width, height, hertz, desktop| Mode {
+            width,
+            height,
+            hertz,
+            desktop,
+        };
+        assert_eq!(
+            modes,
+            [
+                mode(2560, 1600, 240, true),
+                mode(2560, 1600, 60, false),
+                mode(1920, 1200, 60, false),
+                mode(1920, 1080, 60, false),
+            ]
+        );
+        assert_eq!(tidy([], None), Vec::<Mode>::new());
+    }
 
     /// PNP ids come out of the codes in the byte order Windows gives.
     #[test]
@@ -423,6 +569,7 @@ mod tests {
             }),
             technology: 0x8000_0000,
             edid: None,
+            path: String::new(),
         };
         assert!((panel.hertz().unwrap() - 240.0).abs() < 1e-9);
         panel.refresh = (60_000, 1001);
@@ -443,6 +590,7 @@ mod tests {
             product: None,
             technology: 10,
             edid: None,
+            path: String::new(),
         };
         let panel = display(Link::Internal, "NE160QDM-NZC");
         let monitor = display(Link::External, "XZ342CU P");
@@ -517,6 +665,7 @@ mod tests {
             product: None,
             technology,
             edid: Some(read),
+            path: String::new(),
         };
         let panel = display(
             0x8000_0000,

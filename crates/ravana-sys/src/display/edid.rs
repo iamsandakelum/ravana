@@ -19,6 +19,9 @@ const RANGE_LIMITS: u8 = 0xFD;
 /// The tag of a display descriptor giving the display's name.
 const NAME: u8 = 0xFC;
 
+/// The tag of a display descriptor giving the display's serial number.
+const SERIAL: u8 = 0xFF;
+
 /// The tag of a CTA-861 extension block.
 const CTA: u8 = 0x02;
 
@@ -98,6 +101,9 @@ pub struct Found {
 pub struct Edid {
     /// The display's name from its name descriptor; empty without one.
     pub name: String,
+    /// The display's serial number: its serial descriptor's text, else the
+    /// base block's number when it is not zero; empty without either.
+    pub serial: String,
     /// The lowest and highest vertical rates its range limits give, in
     /// hertz.
     pub limits: Option<(u32, u32)>,
@@ -226,6 +232,10 @@ pub fn parse(bytes: &[u8]) -> Option<Edid> {
     for descriptor in base[54..126].as_chunks::<18>().0 {
         read_descriptor(descriptor, &mut edid);
     }
+    let number = u32::from_le_bytes([base[12], base[13], base[14], base[15]]);
+    if edid.serial.is_empty() && number != 0 {
+        edid.serial = number.to_string();
+    }
     for index in 1..=usize::from(base[126]) {
         let Some(block) = bytes
             .get(index * BLOCK..(index + 1) * BLOCK)
@@ -242,23 +252,15 @@ pub fn parse(bytes: &[u8]) -> Option<Edid> {
     Some(edid)
 }
 
-/// Takes the name or the range limits from the 18-byte display descriptor
-/// `descriptor` into `edid`.
+/// Takes the name, the serial number or the range limits from the 18-byte
+/// display descriptor `descriptor` into `edid`.
 fn read_descriptor(descriptor: &[u8], edid: &mut Edid) {
     let [0, 0, 0, tag, flags, lowest, highest, ..] = *descriptor else {
         return;
     };
     match tag {
-        NAME => {
-            let raw: String = descriptor
-                .get(5..)
-                .unwrap_or_default()
-                .iter()
-                .take_while(|&&byte| byte != b'\n')
-                .map(|&byte| char::from(byte))
-                .collect();
-            raw.trim().clone_into(&mut edid.name);
-        }
+        NAME => edid.name = descriptor_text(descriptor),
+        SERIAL => edid.serial = descriptor_text(descriptor),
         RANGE_LIMITS => {
             let lowest = u32::from(lowest) + if flags & 3 == 3 { 255 } else { 0 };
             let highest = u32::from(highest) + if flags & 2 == 2 { 255 } else { 0 };
@@ -266,6 +268,19 @@ fn read_descriptor(descriptor: &[u8], edid: &mut Edid) {
         }
         _ => {}
     }
+}
+
+/// The text of the display descriptor `descriptor`: its bytes from the
+/// fifth to a line's end, trimmed.
+fn descriptor_text(descriptor: &[u8]) -> String {
+    let raw: String = descriptor
+        .get(5..)
+        .unwrap_or_default()
+        .iter()
+        .take_while(|&&byte| byte != b'\n')
+        .map(|&byte| char::from(byte))
+        .collect();
+    raw.trim().to_owned()
 }
 
 /// Takes the variable refresh blocks of the CTA-861 extension `block` into
