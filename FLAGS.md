@@ -58,7 +58,7 @@ the game is shown, how it starts, and what is logged.
 | `RAVANA_HOME` | a folder | `[paths] home`, else `%LOCALAPPDATA%\Ravana` | Ravana's own folder for caches, saves and logs, as `--home` names it |
 | `RAVANA_CONFIG` | a file | the first `ravana.toml` found | The settings file, as `--config` names it. The game is handed the file read, for its keys |
 | `RAVANA_CONSOLE` | `series-x`, `series-s` | `[game] console`, else `series-x` | The console the game is told it runs on, as `--console` names it: its memory budget, output size and texture layouts follow. An unknown name is refused |
-| `RAVANA_OUTPUT` | `auto`, `2160p`, `1440p`, `1080p` | `[game] output`, else `auto` | The size the game makes its picture at; `auto` is the largest the display takes. Only a Series X on the supported build changes size: a Series S keeps its own 1080p |
+| `RAVANA_OUTPUT` | `auto`, `2160p`, `1440p`, `1080p` | `[game] output`, else `auto` | The size the game makes its picture at; `auto` is the largest the monitor the game goes on takes (`RAVANA_MONITOR`), at the size its full screen shows, `RAVANA_RESOLUTION` included. Only a Series X on the supported build changes size: a Series S keeps its own 1080p |
 | `RAVANA_SAVES` | a folder | `data` in Ravana's folder | Keeps the game's saves there instead, and its stored settings too, so test runs never touch your own. The launch screen lists the saves of the same folder |
 
 ### The window and the picture

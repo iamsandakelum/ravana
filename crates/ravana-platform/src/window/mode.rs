@@ -255,6 +255,22 @@ fn wanted_on(here: &str) -> Option<Mode> {
     }
 }
 
+/// The size the monitor the game goes on shows while full screen fills
+/// it: the mode asked of it where full screen changes to it, else its
+/// desktop's; none when Windows lists no display.
+pub(crate) fn full_screen_size() -> Option<(u32, u32)> {
+    let chosen = monitor::chosen()?;
+    let device = &chosen.monitor.device;
+    let shown = wanted_on(device).map(|mode| (mode.width, mode.height));
+    Some(shown.unwrap_or_else(|| desktop_size(device, chosen.monitor.size)))
+}
+
+/// The size the desktop keeps for the display Windows calls `device`, else
+/// `listed`, the size its record gave.
+pub(crate) fn desktop_size(device: &str, listed: (u32, u32)) -> (u32, u32) {
+    change::desktop_mode(device).map_or(listed, |mode| (mode.width, mode.height))
+}
+
 /// Whether full screen on the display Windows calls `here` shows a mode
 /// asked of it.
 pub(crate) fn wants(here: &str) -> bool {

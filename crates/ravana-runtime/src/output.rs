@@ -2,7 +2,8 @@
 //! on a Series X, the known build's changes for a 1440p or 1080p output are
 //! written over its mapped image before any of its code runs, once every
 //! place has been checked to hold what that build has there. A Series S
-//! keeps its own 1080p output, and 2160p is the Series X's own.
+//! keeps its own 1080p output, and 2160p is the Series X's own. `auto`
+//! follows the monitor the game goes on, at the size its full screen shows.
 
 use std::ffi::c_void;
 
@@ -26,6 +27,7 @@ pub(crate) fn apply(image: LoadedImage, console: Console) {
     let Some(output) = OUTPUT.get().and_then(|value| value.parse::<Output>().ok()) else {
         return;
     };
+    let output = output.resolve(ravana_platform::window::chosen_size());
     let Some((width, height)) = output.size() else {
         return;
     };

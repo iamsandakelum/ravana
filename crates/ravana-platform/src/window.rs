@@ -494,6 +494,21 @@ fn activated(window: HWND, front: bool) {
     }
 }
 
+/// The size of the monitor the game goes on, as `auto` output follows
+/// it: the size its full screen shows, the mode asked of it included, or
+/// for a start in a window its desktop's; none when Windows lists no
+/// display.
+pub fn chosen_size() -> Option<(u32, u32)> {
+    if starts_windowed() {
+        let chosen = monitor::chosen()?;
+        return Some(mode::desktop_size(
+            &chosen.monitor.device,
+            chosen.monitor.size,
+        ));
+    }
+    mode::full_screen_size()
+}
+
 /// Gives the desktops their modes back as the game ends.
 pub(crate) fn give_back_modes() {
     mode::at_leave();
