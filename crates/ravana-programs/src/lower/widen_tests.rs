@@ -1134,6 +1134,61 @@ fn runs_ruled_programs_two_console_lanes_a_host_thread() {
     }
 }
 
+/// A ruled program sharing memory runs two console lanes a host thread
+/// too: each lane writes its value at its own dword, the group meets, and
+/// each reads the value of the lane 32 away, besides a wave OR inside a
+/// branch, in a group of one console wave and of two; each thread stores
+/// the OR as before and its partner's value. With lane pairs off it takes
+/// another form.
+#[test]
+fn runs_ruled_programs_sharing_memory_two_console_lanes_a_host_thread() {
+    let body = [
+        vec![
+            vop2("v_lshlrev_b32", OWN, int(2), 0),
+            vop2("v_xor_b32", OTHER, LITERAL, 0),
+            32,
+            vop2("v_lshlrev_b32", OTHER, int(2), OTHER),
+        ],
+        shared("ds_write_b32", 0, OWN, VALUE).to_vec(),
+        vec![sopp("s_waitcnt", 0), sopp("s_barrier", 0)],
+        shared("ds_read_b32", GOT, OTHER, 0).to_vec(),
+        vec![sopp("s_waitcnt", 0)],
+        ored_below(true),
+        vec![vop1("v_mov_b32", RESULTS + 1, vgpr(GOT))],
+    ]
+    .concat();
+    for threads in [WAVE, THREADS] {
+        let native = program(&words(&body), threads, 4 * threads);
+        let (made, rung) = laddered_keyed(&native, LadderSwitches::default(), PAIRED);
+        assert_eq!(rung, Rung::LanePairs, "{threads} threads");
+        let made = made.unwrap();
+        assert_eq!(made.finished.wave_size, Some(32));
+        for below in [0, 1, 10, 33, 40, 64] {
+            for found in stored_by(&made, threads, below) {
+                for (thread, got) in (0..threads).zip(found) {
+                    let ors = if thread % WAVE < below {
+                        ored(below)
+                    } else {
+                        0
+                    };
+                    let partner = 3 * (thread ^ 32) + 1;
+                    assert_eq!(
+                        got,
+                        [ors, partner, 0, 0],
+                        "thread {thread}, below {below}, {threads} threads"
+                    );
+                }
+            }
+        }
+        let unpaired = LadderSwitches {
+            lane_pairs: false,
+            ..LadderSwitches::default()
+        };
+        let (_, rung) = laddered_keyed(&native, unpaired, PAIRED);
+        assert_ne!(rung, Rung::LanePairs, "{threads} threads");
+    }
+}
+
 /// With the switch's marks, a program ruled to keep them, a wave OR inside
 /// a branch skipped by `s_cbranch_execz`, is translated without the skip,
 /// kept as a mark: as the region holds the halves' exchange, the group
