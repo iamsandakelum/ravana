@@ -629,9 +629,11 @@ fn title_orders(host: &mut HostList, kept: &[scopes::Scope]) {
     }
 }
 
-/// The scopes `kept` of the title's barriers recorded on the PC list of the
-/// list at `this` as one call of global barriers, the title's wait noted
-/// by the clamp and the targets as any of its barriers is.
+/// The scopes `kept` of the title's barriers given to the PC list of the
+/// list at `this` as one call of global barriers, held there with
+/// `RAVANA_MERGE_BARRIERS` until anything else is recorded and merged with
+/// a call held before it, [`HostList::title_barrier`]; the title's wait
+/// noted by the clamp and the targets as any of its barriers is.
 ///
 /// # Safety
 ///
