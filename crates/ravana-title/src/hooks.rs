@@ -28,6 +28,7 @@ mod unbuilt;
 mod video;
 mod views;
 mod waits;
+mod weather;
 
 pub use allotments::{AllotmentSites, Rewrite};
 pub use camera::{
@@ -70,6 +71,10 @@ pub use video::{
 pub use views::{MATRIX as VIEW_MATRIX, PLANES as VIEW_PLANES, ViewRecords};
 pub use waits::{
     DEVICE_LOST, FENCE_VALUE_METHOD, ID_VALUE_MASK, REACHED_BIT, RING_ONE_FREE, Waits,
+};
+pub use weather::{
+    DATA_RAIN as WEATHER_DATA_RAIN, DATA_SECOND as WEATHER_DATA_SECOND,
+    TYPE_BYTES as WEATHER_TYPE_BYTES, TYPE_DATA as WEATHER_TYPE_DATA, Weather,
 };
 
 /// A function of the game's that Ravana's code takes the place of.
@@ -245,6 +250,8 @@ pub struct Hooks {
     /// The rain collision phase's prepare and the height map build's
     /// reads of the phase's height range.
     pub rain_range: RainRange,
+    /// The weather manager's globals.
+    pub weather: Weather,
 }
 
 /// Four pushes: r15, r14, r13 and r12.
@@ -359,6 +366,7 @@ const HOOKS_1_0_2_1: Hooks = Hooks {
     allotment_sites: allotments::ALLOTMENT_SITES_1_0_2_1,
     view_records: views::VIEW_RECORDS_1_0_2_1,
     rain_range: rain::RAIN_RANGE_1_0_2_1,
+    weather: weather::WEATHER_1_0_2_1,
 };
 
 /// The functions and globals of the build whose executable hashes to
