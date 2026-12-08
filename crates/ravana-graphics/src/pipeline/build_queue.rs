@@ -55,6 +55,7 @@ use ravana_core::switches::{Flag, Number, Rule, Text};
 
 use super::host_build::{self, HostPipeline};
 use super::record::{EARLY, MAKING, NOT_QUEUED, REQUESTED, Record};
+use crate::output::costs::{self, Cost};
 
 /// The general workers asked for, 1 to 64.
 static WORKERS: Number = Number::new("RAVANA_PIPELINE_WORKERS");
@@ -904,9 +905,10 @@ pub const fn waits_in(frame: u64, first: u64, first_only: bool) -> bool {
 /// frame, spec 09 3.8, what the frame spent of it kept in `spent` and the
 /// frame's hold in `held`; nothing is waited once waits have held the
 /// frame 20 s, nor with `RAVANA_PIPELINE_WAIT_FIRST=1` in a frame after
-/// the one the record was first asked for in. None when the budget ran
-/// out first or no wait was due, the call then dropped for the frame,
-/// counted by kind and said once.
+/// the one the record was first asked for in. The time waited counts as
+/// the frame's pipeline hold. None when the budget ran out first or no
+/// wait was due, the call then dropped for the frame, counted by kind and
+/// said once.
 fn within<'a>(
     record: &'a Record,
     kind: Kind,
@@ -929,7 +931,9 @@ fn within<'a>(
     } else {
         record.wait(Some(left))
     };
-    settle(cell, frame, (reserved, started.elapsed().min(left)), shared);
+    let waited = started.elapsed().min(left);
+    costs::add(Cost::PipelineHold, waited, 0);
+    settle(cell, frame, (reserved, waited), shared);
     if made.is_none() {
         BEING_MADE[kind.index()].fetch_add(1, Ordering::Relaxed);
         if !BEING_MADE_SAID.swap(true, Ordering::Relaxed) {
@@ -943,8 +947,9 @@ fn within<'a>(
 /// first ask: with `rush`, counts its call dropped and, the first time,
 /// moves it to the front of the workers' queue unless one is making it,
 /// with a worker more for the burst while every general worker is busy,
-/// making nothing here; without, makes it on this thread and publishes
-/// what came of it. Said for the first few records.
+/// making nothing here; without, makes it on this thread, the making
+/// counted as the frame's pipeline hold, and publishes what came of it.
+/// Said for the first few records.
 fn late(record: &Arc<Record>, patience: Duration, rush: bool) -> Option<&super::record::Made> {
     if rush {
         LATE_CALLS.fetch_add(1, Ordering::Relaxed);
@@ -962,7 +967,9 @@ fn late(record: &Arc<Record>, patience: Duration, rush: bool) -> Option<&super::
     if count <= LATE_TOLD {
         tracing::warn!(target: "pipelines", pipeline = %record.key_hex(), seconds = patience.as_secs(), count, "a pipeline the workers did not make in time is made by the draw asking for it");
     }
+    let making = Instant::now();
     record.publish(host_build::make(record));
+    costs::add(Cost::PipelineHold, making.elapsed(), 0);
     record.result()
 }
 
