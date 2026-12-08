@@ -4,12 +4,13 @@
 //! its place, hold; a count stored as data does not. With the further
 //! rules a place times a size by a 24-bit multiply-add, a guarded write
 //! read under its own guard and, for a group sharing a counter in LDS, a
-//! reservation there hold too.
+//! reservation there hold too, also in a loop each lane leaves on its own,
+//! whose masks are control.
 
 use super::{Rules, check_local_idiom};
 use crate::encode::{int, mubuf, sop1, sopp, vgpr, vop1, vop2, vop3, vop3_three, vopc};
 use crate::lower::card::{Around, DESCRIPTOR, MINUS_ONE, UAV_VIEW, descriptor, viewing};
-use crate::lower::halves_tests::shared;
+use crate::lower::halves_tests::{looped_appends, shared};
 use crate::lower::sections_tests::reduction;
 use crate::native;
 use crate::prepare::prepare;
@@ -293,4 +294,26 @@ fn lanes_elected_by_their_number_hold_with_the_further_rules() {
     );
     assert_eq!(checked_by(&words, FURTHER), Ok(()));
     assert!(checked(&words).is_err());
+}
+
+/// A loop each lane leaves on its own, its lanes kept in a mask that each
+/// round narrows and `EXEC` saved, restored and anded with it, whose rounds
+/// reserve on a counter in LDS for the wave's kept lanes, as the triangle
+/// collections walk their triangles: the masks are control, and the old
+/// words the loop's writes keep no operand, so with the further rules and
+/// the counter the idiom holds; without the counter the first lane's add
+/// there is a write other than its reservation.
+#[test]
+fn looped_reservations_hold_with_their_masks_as_control() {
+    let words = looped_appends();
+    let counter = Rules {
+        further: true,
+        lds_counter: true,
+    };
+    assert_eq!(checked_by(&words, counter), Ok(()));
+    let refused = checked_by(&words, FURTHER).unwrap_err();
+    assert_eq!(
+        refused.1,
+        "a write by the wave's first lane other than its reservation"
+    );
 }

@@ -236,4 +236,11 @@ pub struct LowerModes {
     /// each host thread runs two console lanes, a host wave of 32 holding
     /// a whole console wave.
     pub lane_pairs: bool,
+    /// With local waves, the group's own barriers order its LDS, so a
+    /// console wave's halves never meet around it and exchange nothing: for
+    /// a program whose shared dwords one lane writes and another reads
+    /// between two of the console's barriers only by atomics or by one lane
+    /// alone; the dwords its own arrays take, short of what the console
+    /// allocates where it allocates more.
+    pub own_barriers: Option<u32>,
 }
