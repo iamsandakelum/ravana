@@ -4,7 +4,9 @@
 //! submitted lists become runs of PC lists done in order, each part
 //! behind the waits gathered before it. At submission each list does what
 //! it asked of title memory and gets a lead-in list with the uploads that
-//! are due and the moves of the copies it names. A run done gives its
+//! are due and the moves of the copies it names, and what it did to the
+//! book of ray-tracing structures is sent, in the order the lists go to
+//! the queue (`structures::book`). A run done gives its
 //! lists' writes when they have run, its upload memory back, and its PC
 //! lists to the pool. With `RAVANA_THIN` a submission's lists give their
 //! PC sides from their streams, once the calls before it are applied, into
@@ -251,10 +253,12 @@ enum Ahead {
     Registry = 5,
     /// The streamed levels' tokens' drain.
     Tokens = 6,
+    /// What the lists did to the book of ray-tracing structures sent.
+    Structures = 7,
 }
 
 /// How many pieces [`AHEAD`] times.
-const AHEADS: usize = 7;
+const AHEADS: usize = 8;
 
 /// Since its line last spoke, the microseconds each piece of what goes
 /// ahead of a submission's lists took.
@@ -339,7 +343,7 @@ fn speak_ahead(frames: u64, _long: bool) {
         OPEN_REPEATS.swap(0, Ordering::Relaxed) as f64 / frames.max(1) as f64
     );
     let early_passes = crate::memory::sender::passes_taken();
-    tracing::info!(target: "host", clamps_ms = ms(Ahead::Clamps), open_uses_ms = ms(Ahead::OpenUses), open_repeats = %open_repeats, objects_ms = ms(Ahead::Objects), objects_waited_ms = %objects_waited, feed_ms = ms(Ahead::Feed), feed_waited_ms = %feed_waited, allotments_ms = ms(Ahead::Allotments), registry_ms = ms(Ahead::Registry), tokens_ms = ms(Ahead::Tokens), early_passes, "what goes ahead of a submission's lists, a frame: the clamps' budgets, the buffer objects used under open locks taken and of those uses the ones repeating an object another list of the same preparation used, the objects' uploads and of them the wait for bytes other threads were taking, the fed heap's copies and of them the same wait, and the allotments' bytes sent, the texture registry's and the streamed levels' drains; and the sender's passes between submissions that sent anything, in the second");
+    tracing::info!(target: "host", clamps_ms = ms(Ahead::Clamps), open_uses_ms = ms(Ahead::OpenUses), open_repeats = %open_repeats, objects_ms = ms(Ahead::Objects), objects_waited_ms = %objects_waited, feed_ms = ms(Ahead::Feed), feed_waited_ms = %feed_waited, allotments_ms = ms(Ahead::Allotments), registry_ms = ms(Ahead::Registry), tokens_ms = ms(Ahead::Tokens), structures_ms = ms(Ahead::Structures), early_passes, "what goes ahead of a submission's lists, a frame: the clamps' budgets, the buffer objects used under open locks taken and of those uses the ones repeating an object another list of the same preparation used, the objects' uploads and of them the wait for bytes other threads were taking, the fed heap's copies and of them the same wait, and the allotments' bytes sent, the texture registry's and the streamed levels' drains, and what the lists did to the book of ray-tracing structures sent with their top levels' tables filled; and the sender's passes between submissions that sent anything, in the second");
 }
 
 /// Sends what goes up ahead of a submission's lead-ins on `host`, the
@@ -728,13 +732,18 @@ impl Run {
         landing.land(host);
     }
 
-    /// What goes ahead of its lists on `host` before their lead-ins: each
-    /// list's budget of clamps, the buffer objects its lists used under
-    /// open locks, each taken once for all of them, or once for each list
-    /// with `RAVANA_OPEN_USES_ONCE=0`, the repeats counted either way, and
-    /// the registry's and the streamed levels'
-    /// sends, as [`send_ahead`] gives them.
-    fn ahead(&self, host: &Host) -> (Option<HostList>, Option<crate::resource::tokens::Drained>) {
+    /// What goes ahead of its lists on `host` before their lead-ins: what
+    /// each list did to the book of ray-tracing structures, sent in the
+    /// order they go to the queue; each list's budget of clamps, the buffer
+    /// objects its lists used under open locks, each taken once for all of
+    /// them, or once for each list with `RAVANA_OPEN_USES_ONCE=0`, the
+    /// repeats counted either way, and the registry's and the streamed
+    /// levels' sends, as [`send_ahead`] gives them.
+    fn ahead(
+        &mut self,
+        host: &Host,
+    ) -> (Option<HostList>, Option<crate::resource::tokens::Drained>) {
+        timed_ahead(Ahead::Structures, || self.send_structures());
         timed_ahead(Ahead::Clamps, || {
             for side in &self.sides {
                 crate::draw::clamped::budget(side.host.submitting());
@@ -940,6 +949,22 @@ impl Run {
             .filter_map(|&index| self.sides.get(index))
             .map(|side| &side.host)
             .collect()
+    }
+
+    /// Sends what each of its lists did to the book of ray-tracing
+    /// structures, in the order they go to the queue, each once: the lists
+    /// recorded after then find it, and the card runs them after these.
+    fn send_structures(&mut self) {
+        let mut sent = Vec::with_capacity(self.order.len());
+        for &index in &self.order {
+            if sent.contains(&index) {
+                continue;
+            }
+            sent.push(index);
+            if let Some(side) = self.sides.get_mut(index) {
+                crate::structures::book::submitted(&mut side.host);
+            }
+        }
     }
 
     /// The record round the submission waits on: `early`, asked as the

@@ -88,10 +88,10 @@ fn instances_are_made_on_the_card() {
             unstamped.place(),
             other,
         ],
-        holds: Arc::default(),
-        copies: Arc::default(),
+        ..Standing::default()
     };
-    let table = table(host, &standing).unwrap();
+    let table = table(host, 3).unwrap();
+    table.write(Arc::new(standing));
     let mut written = [[0_u8; 64]; 4];
     let named = [
         (0x2000_u64, 0x0F_u8),
@@ -131,7 +131,7 @@ fn instances_are_made_on_the_card() {
     assert_eq!(host.removed(), None);
     list.recycle();
     factory::give_back(source);
-    factory::give_back(table.upload);
+    factory::give_back(table.upload().clone());
     assert_eq!(stamps::read(stamped.place()), stamp);
     let instances = words(made.cpu, 256);
     let transform: Vec<u32> = (1..=12).collect();
