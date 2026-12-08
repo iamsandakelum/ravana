@@ -4,7 +4,44 @@
 use std::sync::PoisonError;
 use std::sync::atomic::Ordering;
 
+use windows::Win32::Graphics::Direct3D12::D3D12_VIEWPORT;
+
 use super::{EARLY_EVER, HostList, Step, UNFINISHED, UNSENT, WAITED, goes_on};
+
+/// On the card: state set on a list's state side is counted as recorded
+/// but is no work, so a list given nothing else does nothing on the card;
+/// any use of the list itself to record into is work, and a reset starts
+/// again with none.
+#[test]
+fn state_alone_is_no_work() {
+    let _turn = crate::tests::host::CARD
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let mut list = HostList::fresh(host).unwrap();
+    assert!(!list.card_work());
+    let viewport = D3D12_VIEWPORT {
+        Width: 64.0,
+        Height: 16.0,
+        MaxDepth: 1.0,
+        ..Default::default()
+    };
+    let before = list.recorded();
+    unsafe { list.state_list().RSSetViewports(&[viewport]) };
+    unsafe { list.state_list().OMSetStencilRef(3) };
+    assert!(!list.card_work());
+    assert_eq!(list.recorded(), before + 2);
+    unsafe {
+        list.list()
+            .ResourceBarrier(&[crate::list::barrier::every_access()]);
+    }
+    assert!(list.card_work());
+    assert!(list.close().is_ok());
+    assert!(list.reset().is_ok());
+    assert!(!list.card_work());
+}
 
 /// A copy goes on from the one before only when both its ends do and the
 /// two as one read none of the bytes they write.

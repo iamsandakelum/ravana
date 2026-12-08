@@ -901,7 +901,7 @@ fn bind_call_into(
         kept
     } else {
         on_card = CardRecorder {
-            list: pc.list().clone(),
+            list: pc.state_list().clone(),
         };
         &mut on_card
     };
@@ -2325,7 +2325,7 @@ fn run_first(
     };
     timed.part(Part::Clamped);
     kept.replay(&mut CardRecorder {
-        list: pc.list().clone(),
+        list: pc.state_list().clone(),
     });
     note_call(pc, pipeline, || {
         format!("indirect {:?} most 1", call_of(kind))

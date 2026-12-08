@@ -128,9 +128,10 @@ fn speak_clearing(frames: u64, _long: bool) {
 /// Since its line last spoke: the microseconds the lead-ins spent staging
 /// their uploads and recording their lists, the lead-in lists made, the
 /// lists that might have had one, the uploads to stage, those one batched
-/// question to the write log answered for, and the lists whose lead-in
-/// went into the one their part shares.
-static LEAD_INS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+/// question to the write log answered for, the lists whose lead-in went
+/// into the one their part shares, and the lists left out of their queue
+/// call as they recorded nothing but state.
+static LEAD_INS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
 
 /// Whether the lead-ins' line was given to the meter.
 static LEAD_INS_SPEAKING: AtomicBool = AtomicBool::new(false);
@@ -160,6 +161,25 @@ thread_local! {
     /// The lead-ins of the last submission this thread ran, as
     /// [`lead_ins_spent`] takes them.
     static LAST_LEAD_INS: Cell<(usize, usize, usize)> = const { Cell::new((0, 0, 0)) };
+
+    /// The lists the last submission this thread ran left out of its queue
+    /// call as they recorded nothing but state.
+    static LAST_STATE_ONLY: Cell<usize> = const { Cell::new(0) };
+}
+
+/// Adds `count` lists a submission left out of its queue call as they
+/// recorded nothing but state.
+fn state_only_left_out(count: usize) {
+    LEAD_INS[7].fetch_add(u64::try_from(count).unwrap_or(0), Ordering::Relaxed);
+    #[cfg(test)]
+    LAST_STATE_ONLY.with(|last| last.set(count));
+}
+
+/// The lists the last submission this thread ran left out of its queue
+/// call as they recorded nothing but state.
+#[cfg(test)]
+pub(crate) fn last_state_only() -> usize {
+    LAST_STATE_ONLY.with(Cell::get)
 }
 
 /// The lead-in lists made, the lists that might have had one and those
@@ -180,21 +200,22 @@ fn staging_asked(uploads: usize, batched: usize) {
 /// Tells once a meter second, a frame of `frames`, the milliseconds the
 /// lead-ins spent staging and recording, the lead-in lists made of the
 /// lists that might have had one, the uploads to stage with those one
-/// batched question answered for, and the lists whose lead-in went into
-/// the one their part shares, when there were any.
+/// batched question answered for, the lists whose lead-in went into the
+/// one their part shares, and the lists left out of their queue call as
+/// they recorded nothing but state, when there were any.
 #[expect(
     clippy::cast_precision_loss,
     reason = "a second's counts are far below 2^52"
 )]
 fn speak_lead_ins(frames: u64, _long: bool) {
-    let counts: [u64; 7] = std::array::from_fn(|at| LEAD_INS[at].swap(0, Ordering::Relaxed));
+    let counts: [u64; 8] = std::array::from_fn(|at| LEAD_INS[at].swap(0, Ordering::Relaxed));
     if counts[3] == 0 {
         return;
     }
     let frames = frames.max(1) as f64;
     let ms = |at: usize| format!("{:.1}", counts[at] as f64 / frames / 1000.0);
     let per = |at: usize| format!("{:.1}", counts[at] as f64 / frames);
-    tracing::info!(target: "host", staging_ms = ms(0), recording_ms = ms(1), made = per(2), lists = per(3), uploads = per(4), batched = per(5), joined = per(6), "the lead-ins, a frame: staging their uploads, recording their lists, the lead-in lists made of the lists that might have had one, the uploads with those one batched question to the write log answered for, and the lists whose lead-in went into the one their part shares");
+    tracing::info!(target: "host", staging_ms = ms(0), recording_ms = ms(1), made = per(2), lists = per(3), uploads = per(4), batched = per(5), joined = per(6), state_only = per(7), "the lead-ins, a frame: staging their uploads, recording their lists, the lead-in lists made of the lists that might have had one, the uploads with those one batched question to the write log answered for, the lists whose lead-in went into the one their part shares, and the lists left out of their queue call as they recorded nothing but state");
 }
 
 /// Since its line last spoke, the microseconds the rest of the landings
@@ -388,6 +409,14 @@ static LEAD_REFUSED_SAID: AtomicBool = AtomicBool::new(false);
 /// unless 0.
 static JOIN_LEAD_INS: ravana_core::switches::Flag = ravana_core::switches::Flag::new(
     "RAVANA_JOIN_LEAD_INS",
+    ravana_core::switches::Rule::OnUnlessZero,
+);
+
+/// Whether a list that recorded nothing but state stays out of its
+/// submission's queue call, as it does nothing on the card:
+/// `RAVANA_STATE_LISTS_OUT`, on unless 0.
+static STATE_LISTS_OUT: ravana_core::switches::Flag = ravana_core::switches::Flag::new(
+    "RAVANA_STATE_LISTS_OUT",
     ravana_core::switches::Rule::OnUnlessZero,
 );
 
@@ -808,7 +837,9 @@ impl Run {
     /// of submissions prepared together beginning at each place of `order`
     /// in `parts`. With `RAVANA_JOIN_LEAD_INS` a part's lead-ins go into
     /// one list in front of its first list where the order lets them,
-    /// [`Shared`]; any other stays in front of its own list.
+    /// [`Shared`]; any other stays in front of its own list. A list that
+    /// recorded nothing but state is left out, its lead-in kept, unless
+    /// `RAVANA_STATE_LISTS_OUT=0`.
     fn lead_ins(&self, host: &Host, parts: &[usize]) -> LeadIns {
         let mut made = LeadIns::default();
         let placed: Vec<(usize, &HostList)> = self
@@ -822,8 +853,9 @@ impl Run {
         let staged = stage_once(host, copies::carried(), &running);
         let recording = Instant::now();
         let joining = joins_lead_ins();
+        let leaving = STATE_LISTS_OUT.on();
         let mut shared = Shared::at(0);
-        let (mut leads, mut joined) = (0, 0);
+        let (mut leads, mut joined, mut state_only) = (0, 0, 0);
         for (&(position, side), staged) in placed.iter().zip(staged) {
             if parts.contains(&position) {
                 let ended = std::mem::replace(&mut shared, Shared::at(0));
@@ -851,8 +883,13 @@ impl Run {
                 Lead::Unneeded => {}
                 Lead::LeftOut => continue,
             }
+            if leaving && !side.card_work() {
+                state_only += 1;
+                continue;
+            }
             made.lists.push(side.command_list());
         }
+        state_only_left_out(state_only);
         leads += shared.finish(&mut made);
         lead_ins_spent(
             (recording - staging, recording.elapsed()),

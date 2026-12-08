@@ -385,6 +385,10 @@ pub struct HostList {
     /// indirect executions recorded at its first sees whether anything was
     /// recorded since, `crate::draw::runs`.
     recorded: AtomicU64,
+    /// Whether anything but state was recorded into it since it was opened:
+    /// one that recorded nothing else does nothing on the card and stays
+    /// out of its submission's queue call, `RAVANA_STATE_LISTS_OUT`.
+    work: AtomicBool,
     /// The list's newest interface, when the driver has it.
     newest: Option<ID3D12GraphicsCommandList6>,
     /// The writes done once it has run, in order.
@@ -746,6 +750,7 @@ impl HostList {
             allocator,
             list,
             recorded: AtomicU64::new(0),
+            work: AtomicBool::new(false),
             newest,
             deferred: Vec::new(),
             worked: false,
@@ -1055,7 +1060,7 @@ impl HostList {
             let known = texture.swap_state(state);
             if known != state {
                 transition(
-                    counted(&self.list, &self.recorded),
+                    counted(&self.list, &self.recorded, &self.work),
                     texture.texture(),
                     known,
                     state,
@@ -1063,7 +1068,11 @@ impl HostList {
             }
             moved.push((texture, known));
         }
-        record_copies(counted(&self.list, &self.recorded), depth, into_twins);
+        record_copies(
+            counted(&self.list, &self.recorded, &self.work),
+            depth,
+            into_twins,
+        );
         self.worked = true;
         moved
     }
@@ -1083,7 +1092,11 @@ impl HostList {
         for texture in &to {
             self.want_plain(texture, COPY_DEST);
         }
-        record_copies(counted(&self.list, &self.recorded), depth, into_twins)
+        record_copies(
+            counted(&self.list, &self.recorded, &self.work),
+            depth,
+            into_twins,
+        )
     }
 
     /// Records the pass that draws the depth plane of `depth` from its
@@ -1098,7 +1111,7 @@ impl HostList {
         self.want_plain(&plane, PIXEL_SHADER_RESOURCE);
         let drawn = super::twins::draw_plane(
             host.device(),
-            counted(&self.list, &self.recorded),
+            counted(&self.list, &self.recorded, &self.work),
             depth.texture(),
             plane.texture(),
         );
@@ -1157,7 +1170,11 @@ impl HostList {
         for texture in to.iter().filter(|texture| !texture.by_title()) {
             self.want_plain(texture, COPY_DEST);
         }
-        let pass = record_copies(counted(&self.list, &self.recorded), depth, into_twins);
+        let pass = record_copies(
+            counted(&self.list, &self.recorded, &self.work),
+            depth,
+            into_twins,
+        );
         for texture in from.iter().chain(&to).filter(|texture| !texture.by_title()) {
             self.want_plain(texture, UNORDERED_ACCESS);
         }
@@ -1169,16 +1186,22 @@ impl HostList {
             return;
         };
         let [write, back] = crate::list::barrier::laid::depth_written(depth);
-        crate::list::barrier::laid::record_textures(counted(&self.list, &self.recorded), &[write]);
+        crate::list::barrier::laid::record_textures(
+            counted(&self.list, &self.recorded, &self.work),
+            &[write],
+        );
         self.want_plain(&plane, PIXEL_SHADER_RESOURCE);
         let drawn = super::twins::draw_plane(
             host.device(),
-            counted(&self.list, &self.recorded),
+            counted(&self.list, &self.recorded, &self.work),
             depth.texture(),
             plane.texture(),
         );
         self.want_plain(&plane, UNORDERED_ACCESS);
-        crate::list::barrier::laid::record_textures(counted(&self.list, &self.recorded), &[back]);
+        crate::list::barrier::laid::record_textures(
+            counted(&self.list, &self.recorded, &self.work),
+            &[back],
+        );
         if drawn {
             super::twins::count(super::twins::Counted::DrawnBeforeCall);
             self.pass_left = true;
@@ -1228,7 +1251,10 @@ impl HostList {
         else {
             return;
         };
-        crate::list::barrier::laid::record_textures(counted(&self.list, &self.recorded), &[there]);
+        crate::list::barrier::laid::record_textures(
+            counted(&self.list, &self.recorded, &self.work),
+            &[there],
+        );
         crate::list::barrier::laid::tally(crate::list::barrier::laid::Counted::Brackets, 1);
         self.worked = true;
         self.laid.push(Lay {
@@ -1248,7 +1274,10 @@ impl HostList {
             return;
         }
         let barriers: Vec<_> = handed.iter().map(|(_, back)| *back).collect();
-        crate::list::barrier::laid::record_textures(counted(&self.list, &self.recorded), &barriers);
+        crate::list::barrier::laid::record_textures(
+            counted(&self.list, &self.recorded, &self.work),
+            &barriers,
+        );
         for (copy, back) in handed {
             self.laid.push(Lay {
                 copy,
@@ -1356,7 +1385,7 @@ impl HostList {
         {
             if noted.end != wanted {
                 transition(
-                    counted(&self.list, &self.recorded),
+                    counted(&self.list, &self.recorded, &self.work),
                     copy.texture(),
                     noted.end,
                     wanted,
@@ -2085,7 +2114,7 @@ impl HostList {
     pub fn time_work(&mut self, host: &Host, program: crate::output::card_times::Program) {
         crate::output::card_times::work(
             host,
-            counted(&self.list, &self.recorded),
+            counted(&self.list, &self.recorded, &self.work),
             &mut self.card_times,
             program,
         );
@@ -2103,8 +2132,8 @@ impl HostList {
         self.backlog = None;
         self.planes_given_back();
         self.left_open = (0, 0);
-        self.indirect.close(counted(&self.list, &self.recorded));
-        crate::output::card_times::close(counted(&self.list, &self.recorded), &mut self.card_times);
+        self.indirect.close(set_on(&self.list, &self.recorded));
+        crate::output::card_times::close(set_on(&self.list, &self.recorded), &mut self.card_times);
         if let Some(last) = self.slots.last_mut() {
             last.trim();
         }
@@ -2176,6 +2205,7 @@ impl HostList {
         self.give_back_slots();
         self.shown.clear();
         self.worked = false;
+        self.work.store(false, Ordering::Relaxed);
         self.upscale = None;
         self.hudless = None;
         if untouched {
@@ -2196,16 +2226,30 @@ impl HostList {
         {
             crate::output::card_times::begun(
                 host,
-                counted(&self.list, &self.recorded),
+                counted(&self.list, &self.recorded, &self.work),
                 &mut self.card_times,
             );
         }
         Ok(())
     }
 
-    /// The list, to record into, the use counted.
+    /// The list, to record into, the use counted as work.
     pub fn list(&self) -> &ID3D12GraphicsCommandList {
-        counted(&self.list, &self.recorded)
+        counted(&self.list, &self.recorded, &self.work)
+    }
+
+    /// The list, to set state on and nothing else: descriptor heaps, root
+    /// signature, pipeline, root arguments, buffer views, topology,
+    /// viewports, scissors, blend factor, stencil reference and targets.
+    /// The use is counted, not as work: a list given nothing else does
+    /// nothing on the card.
+    pub fn state_list(&self) -> &ID3D12GraphicsCommandList {
+        set_on(&self.list, &self.recorded)
+    }
+
+    /// Whether anything but state was recorded into it since it was opened.
+    pub fn card_work(&self) -> bool {
+        self.work.load(Ordering::Relaxed)
     }
 
     /// The list, to set a marker on and nothing else: not counted as a
@@ -2227,9 +2271,16 @@ impl HostList {
     }
 
     /// The list's newest interface, when the driver has it, the use
-    /// counted as the list's.
+    /// counted as the list's, as work.
     pub fn newest(&self) -> Option<&ID3D12GraphicsCommandList6> {
-        counted(&self.list, &self.recorded);
+        counted(&self.list, &self.recorded, &self.work);
+        self.newest.as_ref()
+    }
+
+    /// The list's newest interface, when the driver has it, to set state on
+    /// and nothing else, as [`HostList::state_list`].
+    pub fn state_newest(&self) -> Option<&ID3D12GraphicsCommandList6> {
+        set_on(&self.list, &self.recorded);
         self.newest.as_ref()
     }
 
@@ -2318,9 +2369,19 @@ fn record_copies(
     }
 }
 
+/// `list`, its use counted in `recorded` and noted in `work` as work.
+fn counted<'a>(
+    list: &'a ID3D12GraphicsCommandList,
+    recorded: &AtomicU64,
+    work: &AtomicBool,
+) -> &'a ID3D12GraphicsCommandList {
+    work.store(true, Ordering::Relaxed);
+    set_on(list, recorded)
+}
+
 /// `list`, its use counted in `recorded`: one writer at a time holds the
 /// list, so a load and a store count it with no locked instruction.
-fn counted<'a>(
+fn set_on<'a>(
     list: &'a ID3D12GraphicsCommandList,
     recorded: &AtomicU64,
 ) -> &'a ID3D12GraphicsCommandList {
