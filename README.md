@@ -539,7 +539,7 @@ upscaling = "dlss-balanced"
 | `[graphics] ray_tracing` | `off`, `software`, `hardware` | `off` turns off the game's traced shadows and lowers its global illumination and reflections. `software` gives the console's picture on the shader cores, slowly. `hardware` uses DXR 1.1 on the RT cores. |
 | `[graphics] texture_detail` | `auto`, `all`, `on-demand` | `auto` keeps all detail from 12 GB of VRAM and loads it on demand below. On demand saves VRAM, but textures can blur until their detail arrives. |
 | `[graphics] vram_limit` | `auto`, `6` to `24` | `auto` uses what Windows reports. Lower it, in GB, to leave VRAM for other programs. |
-| `[graphics] dark_areas` | `0` to `4` | `0.8`. Light added to shaded areas without hardware ray tracing. `0` leaves black or blocky patches indoors. |
+| `[graphics] dark_areas` | `0` to `4` | `0.8`. Estimated light added to shaded areas without hardware ray tracing, less smooth than the console's traced light. `0` leaves black or blocky patches indoors. |
 | `[play] warm` | `true`, `false` | `true` builds missing pipelines before each start. |
 | `[overlay] size` | `small`, `medium`, `large` | `medium` |
 
