@@ -820,48 +820,11 @@ pub(super) fn gather() -> Told {
             slots,
             everywhere,
         }),
-        closes: CLOSES
-            .read()
-            .map(|[aside, helper_ms, game_ms, line_ms]| Closes {
-                aside,
-                helper_ms,
-                game_ms,
-                line_ms,
-            }),
-        queued: QUEUED.read().map(|[all, title, leads, calls]| Queued {
-            all,
-            title,
-            leads,
-            calls,
-            call_ms: EXECUTES.read().map_or(0.0, |[ms]| ms),
-        }),
-        staging: STAGING.read().map(|[ms, checks, longest]| {
-            let [due_ms, stage_ms] = CHECKS.read().unwrap_or([0.0, 0.0]);
-            Staging {
-                ms,
-                checks,
-                longest,
-                due_ms,
-                stage_ms,
-            }
-        }),
-        landings: LANDINGS
-            .read()
-            .map(|[count, ms, closes, close_ms]| Landings {
-                count,
-                ms,
-                closes,
-                close_ms,
-            }),
-        relay: RELAY
-            .read()
-            .map(|[landing, lag, crowded, sweep, to_free]| Relay {
-                landing,
-                lag,
-                crowded,
-                sweep,
-                to_free,
-            }),
+        closes: read_closes(),
+        queued: read_queued(),
+        staging: read_staging(),
+        landings: read_landings(),
+        relay: read_relay(),
         sweep: SWEEP.read().map(|[sweeps, each, frame, place]| Sweep {
             sweeps,
             each,
@@ -880,6 +843,68 @@ pub(super) fn gather() -> Told {
         workers: crate::pipeline::build_queue::hold_workers(),
         second_queue: crate::host::made().is_some_and(crate::host::Host::has_second),
     }
+}
+
+/// The write-lock closes handed to the helpers, as last told.
+fn read_closes() -> Option<Closes> {
+    CLOSES
+        .read()
+        .map(|[aside, helper_ms, game_ms, line_ms]| Closes {
+            aside,
+            helper_ms,
+            game_ms,
+            line_ms,
+        })
+}
+
+/// The lists queued a frame and the queue calls' time, as last told.
+fn read_queued() -> Option<Queued> {
+    QUEUED.read().map(|[all, title, leads, calls]| Queued {
+        all,
+        title,
+        leads,
+        calls,
+        call_ms: EXECUTES.read().map_or(0.0, |[ms]| ms),
+    })
+}
+
+/// The lead-in staging and its checks, as last told.
+fn read_staging() -> Option<Staging> {
+    STAGING.read().map(|[ms, checks, longest]| {
+        let [due_ms, stage_ms] = CHECKS.read().unwrap_or([0.0, 0.0]);
+        Staging {
+            ms,
+            checks,
+            longest,
+            due_ms,
+            stage_ms,
+        }
+    })
+}
+
+/// The read-back landings and their lock closes, as last told.
+fn read_landings() -> Option<Landings> {
+    LANDINGS
+        .read()
+        .map(|[count, ms, closes, close_ms]| Landings {
+            count,
+            ms,
+            closes,
+            close_ms,
+        })
+}
+
+/// The relay's landing figures, as last told.
+fn read_relay() -> Option<Relay> {
+    RELAY
+        .read()
+        .map(|[landing, lag, crowded, sweep, to_free]| Relay {
+            landing,
+            lag,
+            crowded,
+            sweep,
+            to_free,
+        })
 }
 
 /// The panels' name of the write watch's caller at `place` among
