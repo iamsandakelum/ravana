@@ -11,10 +11,11 @@
 //! a draw, as the title writes it or a round follows it, looks nothing up:
 //! no copy of title memory is found or made, nor its window on the card,
 //! and the slot shows the null of its kind until a draw that reads it
-//! makes it, as spec 05 3.12 leaves such views. On an AMD card a sampler
-//! record in a slot of a view heap shows the null view, unless
-//! `RAVANA_AMD_NULL_SAMPLERS=0`: D3D12 makes no sampler in a view heap's
-//! slot, and AMD's driver faulted later on one made there.
+//! makes it, as spec 05 3.12 leaves such views. A sampler record in a
+//! slot of a view heap shows the null view on every card, unless
+//! `RAVANA_NULL_SAMPLER_VIEWS=0` or the older `RAVANA_AMD_NULL_SAMPLERS=0`:
+//! D3D12 makes no sampler in a view heap's slot, and AMD's driver faulted
+//! later on one made there.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -90,8 +91,12 @@ static DYNAMIC_SLOTS: Number = Number::new("RAVANA_DYNAMIC_SLOTS");
 /// that read them: `RAVANA_BUFFER_VIEWS_FOR_DRAWS`, only with 1.
 static BUFFER_VIEWS_FOR_DRAWS: Flag = Flag::new("RAVANA_BUFFER_VIEWS_FOR_DRAWS", Rule::OnlyIfOne);
 
-/// Whether a sampler record in a view heap's slot shows the null view on
-/// an AMD card: on unless `0`.
+/// Whether a sampler record in a view heap's slot shows the null view:
+/// `RAVANA_NULL_SAMPLER_VIEWS`, on unless `0`.
+static NULL_SAMPLER_VIEWS: Flag = Flag::new("RAVANA_NULL_SAMPLER_VIEWS", Rule::OnUnlessZero);
+
+/// The older name of [`NULL_SAMPLER_VIEWS`], kept for one release: its `0`
+/// turns the null sampler views off too.
 static AMD_NULL_SAMPLERS: Flag = Flag::new("RAVANA_AMD_NULL_SAMPLERS", Rule::OnUnlessZero);
 
 #[cfg(test)]
@@ -1446,7 +1451,7 @@ fn make_slot_in(
     };
     let shows = view
         .as_ref()
-        .filter(|view| !sampler_in_views(pc.kind, view, host.amd()))
+        .filter(|view| !sampler_in_views(pc.kind, view))
         .and_then(|view| {
             super::kept::make(host, staging, key, |at| make_view(host, at, view, for_draw))
         });
@@ -2324,12 +2329,12 @@ fn reads_buffer_memory(view: &TitleView) -> bool {
 }
 
 /// Whether `view`, the record of a slot of a heap of `kind`, is a sampler
-/// in a heap of views that shows the null view instead, on a card that is
-/// an AMD card where `amd`, unless `RAVANA_AMD_NULL_SAMPLERS=0`.
-fn sampler_in_views(kind: D3D12_DESCRIPTOR_HEAP_TYPE, view: &TitleView, amd: bool) -> bool {
+/// in a heap of views that shows the null view instead, on every card,
+/// unless `RAVANA_NULL_SAMPLER_VIEWS=0` or `RAVANA_AMD_NULL_SAMPLERS=0`.
+fn sampler_in_views(kind: D3D12_DESCRIPTOR_HEAP_TYPE, view: &TitleView) -> bool {
     kind != D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER
         && matches!(view, TitleView::PcSampler(_) | TitleView::ConsoleSampler(_))
-        && amd
+        && NULL_SAMPLER_VIEWS.on()
         && AMD_NULL_SAMPLERS.on()
 }
 
@@ -3112,27 +3117,28 @@ mod tests {
     use crate::resource::formats::ResourceDescription;
     use crate::resource::objects::create_at;
 
-    /// On an AMD card a sampler record in a slot of a view heap shows the
-    /// null view, as D3D12 makes no sampler there; in a sampler heap, and
-    /// on any other card, it is made, and a view's record is never taken
-    /// for one.
+    /// On every card a sampler record in a slot of a view heap shows the
+    /// null view, as D3D12 makes no sampler there; in a sampler heap it is
+    /// made, and a view's record is never taken for one.
     #[test]
-    fn an_amd_card_nulls_samplers_in_view_heaps() {
+    fn samplers_in_view_heaps_show_the_null_view() {
         let views = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
         let samplers = D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER;
         let pc = TitleView::PcSampler([0; 13]);
         let console = TitleView::ConsoleSampler([0; 27]);
-        if std::env::var_os("RAVANA_AMD_NULL_SAMPLERS").is_none() {
-            assert!(sampler_in_views(views, &pc, true));
-            assert!(sampler_in_views(views, &console, true));
+        if std::env::var_os("RAVANA_NULL_SAMPLER_VIEWS").is_none()
+            && std::env::var_os("RAVANA_AMD_NULL_SAMPLERS").is_none()
+        {
+            assert!(sampler_in_views(views, &pc));
+            assert!(sampler_in_views(views, &console));
         }
-        assert!(!sampler_in_views(views, &pc, false));
-        assert!(!sampler_in_views(samplers, &pc, true));
+        assert!(!sampler_in_views(samplers, &pc));
+        assert!(!sampler_in_views(samplers, &console));
         let constant = TitleView::Constant {
             address: 0x1_0000,
             size: 256,
         };
-        assert!(!sampler_in_views(views, &constant, true));
+        assert!(!sampler_in_views(views, &constant));
     }
 
     /// A slot found stale or away is made null only while its built key is
