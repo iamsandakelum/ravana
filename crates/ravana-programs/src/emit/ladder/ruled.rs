@@ -28,7 +28,8 @@ pub(super) enum Ruled {
 /// its list together, the irradiance cache's two shades, the local
 /// lights' transmission tiles, the light atlas sprites, the sky probe
 /// fallbacks, the light clusters, the six tiled shadow renderers whose
-/// wave-wide tests pick one filter for a block, and the triangle heap's
+/// wave-wide tests pick one filter for a block and which no exact local
+/// form takes, and the triangle heap's
 /// relocations, whose scan reads the whole group's counts; then the seven
 /// other tiled cascade and misc shadow renderers, whose local forms are
 /// not exact, so that every tile of the sun's shadow takes its filter as
@@ -151,22 +152,20 @@ const OWN_BARRIERS: [(u64, u32); 2] =
 /// The programs that run two console lanes a host thread before any other
 /// form unless lane pairs are switched off: the tiled shadow renderers
 /// widened first with them off, two or four console waves a group using
-/// no LDS, whose wave-wide tests pick one filter for a block: the six the
-/// spec runs so, then the seven other cascade and misc renderers and the
-/// five misc renderers of the local lights' shadows; then
-/// eight widened programs of one console wave a group that run faster so
-/// on the card: the two light clusterings, the two ray bin offsets, the
-/// diffusion and density gathers, the water's optical depth and the BVH
-/// fallback of the indirect light; then the raster shadows' tile clear,
-/// four console waves a group sharing memory, and the shadow masks that
-/// sample hair on screen, one console wave a group sharing memory.
-const LANE_PAIRS: [u64; 28] = [
-    0xF133_E35E_FED2_A48A,
-    0x20B7_8EE1_2ECD_B57D,
-    0xCE79_E9EB_A7AE_0348,
-    0xFA0B_D10A_35BF_EF3C,
-    0x922E_1D0E_E1E1_9A85,
-    0xBE6C_E5D8_49D5_1127,
+/// no LDS, whose wave-wide tests pick one filter for a block: seven
+/// cascade and misc renderers and the five misc renderers of the local
+/// lights' shadows; then the two light clusterings, widened programs of
+/// one console wave a group that run faster so on the card. None of them
+/// moves a value between lanes but by first-lane reads. Programs whose
+/// code moves values between lanes by DPP rows, permlanes and lane reads
+/// are left to their own rules, as two lanes a thread are the lead for
+/// dark blocks the size of a tile on hosts of 32-lane waves: the two ray
+/// bin offsets, the diffusion and density gathers, the water's optical
+/// depth, the BVH fallback of the indirect light, the raster shadows'
+/// tile clear, the shadow masks that sample hair on screen, and six
+/// cascade and misc renderers taken off with them, four of which move
+/// values so.
+const LANE_PAIRS: [u64; 14] = [
     0xD7DB_5773_1ADA_919B,
     0xAB54_55FC_6ABB_804F,
     0x191E_CAED_66EE_A3B1,
@@ -181,25 +180,18 @@ const LANE_PAIRS: [u64; 28] = [
     0x56F3_BF2D_9388_E5A7,
     0xD3E5_B737_EA7C_C150,
     0x55D2_BCE9_1EC9_ABCC,
-    0x2809_DB6C_31DE_483D,
-    0x9D1D_228B_02E5_6A96,
-    0xCE23_78E5_E871_1AAD,
-    0x1369_8681_2880_CEAD,
-    0xA929_1095_52CE_1E84,
-    0xF8F7_1293_0C60_6707,
-    0x0C02_8454_B585_43F0,
-    0x2889_C213_28C6_9E58,
 ];
 
 /// The programs whose stripped forms keep the branches they leave out as
 /// marks when the switch takes marks: those whose console code skips, when
 /// no lane of the wave is left, scalar code a wave walking it would run on
 /// the scalars it held, loads at offsets taken from records the console
-/// never reads and loops on what they load: the tiled shadow renderers, the
+/// never reads and loops on what they load: the tiled shadow renderers,
+/// the six widened first among them, the
 /// tile and ray classifiers, the decal and particle passes, the irradiance
 /// cache's requests, the tree culls and the other compute programs of the
 /// title whose stripped forms walk such code.
-const MARKED: [u64; 51] = [
+const MARKED: [u64; 57] = [
     0xE75A_B410_050A_E3E0,
     0x5C62_24A6_BC3A_4066,
     0x9BDD_33D7_7FB8_CA0F,
@@ -228,6 +220,12 @@ const MARKED: [u64; 51] = [
     0x03E3_E267_83A5_799B,
     0xD2B1_69B8_2F67_EC5B,
     0x7168_DD78_1CA7_EFB9,
+    0xF133_E35E_FED2_A48A,
+    0x20B7_8EE1_2ECD_B57D,
+    0xCE79_E9EB_A7AE_0348,
+    0xFA0B_D10A_35BF_EF3C,
+    0x922E_1D0E_E1E1_9A85,
+    0xBE6C_E5D8_49D5_1127,
     0xD7DB_5773_1ADA_919B,
     0xAB54_55FC_6ABB_804F,
     0x191E_CAED_66EE_A3B1,
@@ -298,6 +296,78 @@ pub(super) fn ruled(key: u64) -> Option<Ruled> {
 mod tests {
     use super::{Ruled, lane_paired, lds_counter, marked, own_barriers, ruled};
 
+    /// The six tiled shadow renderers taken off lane pairs.
+    const UNPAIRED_RENDERERS: [u64; 6] = [
+        0xF133_E35E_FED2_A48A,
+        0x20B7_8EE1_2ECD_B57D,
+        0xCE79_E9EB_A7AE_0348,
+        0xFA0B_D10A_35BF_EF3C,
+        0x922E_1D0E_E1E1_9A85,
+        0xBE6C_E5D8_49D5_1127,
+    ];
+
+    /// The twelve tiled shadow renderers that stay paired.
+    const PAIRED_RENDERERS: [u64; 12] = [
+        0x804B_342C_B4B9_D1E9,
+        0x65DE_113E_23FA_4FDD,
+        0x466E_C41D_3F9D_24C0,
+        0x56F3_BF2D_9388_E5A7,
+        0x31D7_0320_7B51_549A,
+        0x240C_B516_C1AF_0BC3,
+        0x1D44_A723_BDEB_BF27,
+        0xB4B0_4272_3270_7598,
+        0xABD7_A221_0689_8C66,
+        0xAB54_55FC_6ABB_804F,
+        0xD7DB_5773_1ADA_919B,
+        0x191E_CAED_66EE_A3B1,
+    ];
+
+    /// The six tiled shadow renderers taken off lane pairs are widened
+    /// first and never run two console lanes a host thread; the twelve
+    /// others run so and are widened first with lane pairs off; all
+    /// eighteen keep marks in their stripped forms.
+    #[test]
+    fn six_tiled_shadow_renderers_are_widened_rather_than_paired() {
+        for key in UNPAIRED_RENDERERS {
+            assert!(!lane_paired(key), "{key:016x}");
+            assert_eq!(ruled(key), Some(Ruled::WaveFirst), "{key:016x}");
+            assert!(marked(key), "{key:016x}");
+        }
+        for key in PAIRED_RENDERERS {
+            assert!(lane_paired(key), "{key:016x}");
+            assert_eq!(ruled(key), Some(Ruled::WaveFirst), "{key:016x}");
+            assert!(marked(key), "{key:016x}");
+        }
+    }
+
+    /// The programs that move values between lanes by DPP rows,
+    /// permlanes and lane reads run on their own rules, not two console
+    /// lanes a host thread: the ray bin offsets, the water's optical
+    /// depth, the BVH fallback and the raster shadows' tile clear widened
+    /// first, the density and diffusion gathers widened after their exact
+    /// forms, and the hair shadow masks in the order every other program
+    /// takes.
+    #[test]
+    fn lane_crossing_programs_keep_their_own_rules() {
+        let widened = [
+            0x2809_DB6C_31DE_483D,
+            0x9D1D_228B_02E5_6A96,
+            0xA929_1095_52CE_1E84,
+            0xF8F7_1293_0C60_6707,
+            0x0C02_8454_B585_43F0,
+        ];
+        for key in widened {
+            assert!(!lane_paired(key), "{key:016x}");
+            assert_eq!(ruled(key), Some(Ruled::WaveFirst), "{key:016x}");
+        }
+        for key in [0x1369_8681_2880_CEAD, 0xCE23_78E5_E871_1AAD] {
+            assert!(!lane_paired(key), "{key:016x}");
+            assert_eq!(ruled(key), Some(Ruled::AfterExact), "{key:016x}");
+        }
+        assert!(!lane_paired(0x2889_C213_28C6_9E58));
+        assert_eq!(ruled(0x2889_C213_28C6_9E58), None);
+    }
+
     /// The programs sharing a counter in LDS are found by their short keys,
     /// and no other.
     #[test]
@@ -323,10 +393,8 @@ mod tests {
     /// short keys, each also widened first, and no other.
     #[test]
     fn lane_pairs_are_found_by_short_key() {
-        assert!(lane_paired(0xF133_E35E_FED2_A48A));
-        assert!(lane_paired(0xBE6C_E5D8_49D5_1127));
         assert!(lane_paired(0x191E_CAED_66EE_A3B1));
-        assert_eq!(ruled(0xF133_E35E_FED2_A48A), Some(Ruled::WaveFirst));
+        assert_eq!(ruled(0x191E_CAED_66EE_A3B1), Some(Ruled::WaveFirst));
         assert!(lane_paired(0x804B_342C_B4B9_D1E9));
         assert_eq!(ruled(0x804B_342C_B4B9_D1E9), Some(Ruled::WaveFirst));
         assert!(lane_paired(0x65DE_113E_23FA_4FDD));
@@ -334,9 +402,7 @@ mod tests {
         assert_eq!(ruled(0x240C_B516_C1AF_0BC3), Some(Ruled::WaveFirst));
         assert_eq!(ruled(0x466E_C41D_3F9D_24C0), Some(Ruled::WaveFirst));
         assert!(lane_paired(0xD3E5_B737_EA7C_C150));
-        assert!(lane_paired(0xF8F7_1293_0C60_6707));
-        assert!(lane_paired(0x0C02_8454_B585_43F0));
-        assert!(lane_paired(0x2889_C213_28C6_9E58));
+        assert!(lane_paired(0x55D2_BCE9_1EC9_ABCC));
         assert!(!lane_paired(0xBC76_C37F_9FA3_672B));
         assert!(!lane_paired(0xEAB9_6ED5_D168_4967));
         assert!(!lane_paired(0x40BC_5FD0_52AC_FDF4));

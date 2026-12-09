@@ -294,7 +294,7 @@ const SKY_PROBE: u64 = 0xB795_3A05_B189_DFC1;
 
 /// The short key of a tiled shadow renderer, a program lane pairs run two
 /// console lanes a host thread.
-const PAIRED: u64 = 0xF133_E35E_FED2_A48A;
+const PAIRED: u64 = 0x804B_342C_B4B9_D1E9;
 
 /// The short key of a tree cull, a program whose stripped forms the
 /// switch's marks keep marks in.
