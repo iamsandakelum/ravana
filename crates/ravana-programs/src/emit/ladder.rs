@@ -38,7 +38,7 @@ use crate::lower::local::{Rules, check_local_idiom};
 use crate::lower::options::{HostFacts, LowerModes};
 use crate::native::{self, Stage, StageIo};
 use crate::prepare::{Prepared, prepare_form};
-use ruled::{Ruled, lane_paired, lds_counter, marked, own_barriers, ruled};
+use ruled::{Ruled, fetch_widened, lane_paired, lds_counter, marked, own_barriers, ruled};
 
 mod ruled;
 
@@ -923,9 +923,10 @@ impl Ladder<'_> {
 
     /// Where `result`, the result so far on `rung`, is a compute program's
     /// refusal of a lane mask read as data, or of a fetch of inactive lanes
-    /// where not every lane runs while every stuck program is widened, the
-    /// program widened around the blocks that needed every lane where that
-    /// lowers; else `result`.
+    /// where not every lane runs while every stuck program is widened or
+    /// the program is ruled to be widened for it, the program widened
+    /// around the blocks that needed every lane where that lowers; else
+    /// `result`.
     fn mask_widened(
         &self,
         prepared: &Prepared,
@@ -935,7 +936,9 @@ impl Ladder<'_> {
         let wide = self.options.ladder.wide;
         let widened_rung = match &result {
             Err(refusal) if refusal.mask_as_data() && wide != WaveWide::Never => Rung::MaskWidened,
-            Err(refusal) if refusal.outside_branch() && wide == WaveWide::Every => {
+            Err(refusal)
+                if refusal.outside_branch() && (wide == WaveWide::Every || self.fetch_ruled()) =>
+            {
                 Rung::FetchWidened
             }
             _ => return (result, rung),
@@ -967,6 +970,13 @@ impl Ladder<'_> {
     /// the whole-wave table and the exact widenings.
     fn taken_out(&self) -> bool {
         taken_out_keys().contains(&self.key)
+    }
+
+    /// Whether the default order widens the program where it fetches
+    /// inactive lanes in a block not every lane runs: one ruled so, unless
+    /// `RAVANA_WAVE_WIDE_SKIP` takes it out.
+    fn fetch_ruled(&self) -> bool {
+        self.options.ladder.wide == WaveWide::Ruled && fetch_widened(self.key) && !self.taken_out()
     }
 
     /// Whether the program is a scene kernel, which the ladder widens when
