@@ -37,7 +37,9 @@
 //! replaced, each check named in the reason a program keeps its walks. A
 //! walk without a body becomes one query at E, which may split its
 //! non-opaque candidates by facing: one facing away commits, one facing the
-//! ray only lowers a distance the walk keeps; one with a body becomes a
+//! ray only lowers a distance the walk keeps; where the code after X reads
+//! the committed instance, hit kind, weights or fields, the query reads them
+//! as a body's committed step does. One with a body becomes a
 //! per-lane loop of query steps around the body, which stays as it is.
 
 mod checks;
@@ -72,8 +74,18 @@ const CULL_BACK_FACING_TRIANGLES: u32 = 0x10;
 /// The ray flag that skips triangles facing the ray.
 const CULL_FRONT_FACING_TRIANGLES: u32 = 0x20;
 
+/// The ray flag that skips opaque triangles.
+const CULL_OPAQUE: u32 = 0x40;
+
 /// The ray flag that skips triangles not opaque.
 const CULL_NON_OPAQUE: u32 = 0x80;
+
+/// The ray flag that skips procedural primitives, which no title structure
+/// holds.
+const SKIP_PROCEDURAL_PRIMITIVES: u32 = 0x200;
+
+/// The ray flags of a triangle's opacity, of which D3D12 takes one a query.
+pub(crate) const OPACITY: u32 = FORCE_OPAQUE | FORCE_NON_OPAQUE | CULL_OPAQUE | CULL_NON_OPAQUE;
 
 pub use crate::emit::binding::{FIRST_STRUCTURE, STRUCTURE_VIEWS};
 
@@ -338,6 +350,11 @@ pub(crate) struct Walk {
     pub(crate) roots: &'static [u32],
     /// The query's ray flags.
     pub(crate) flags: u32,
+    /// The VGPR holding each lane's own ray flags, which the walk reads as
+    /// D3D12's and the query traces with besides `flags`, an opacity flag
+    /// there taking the place of one in `flags`; none where every lane
+    /// traces with `flags` alone.
+    pub(crate) lane_flags: Option<u8>,
     /// The query's instance mask.
     pub(crate) mask: Mask,
     /// The query's least distance.
@@ -403,6 +420,19 @@ impl Walk {
             )
     }
 
+    /// Whether its query reads its committed hit beyond whether it hit and
+    /// how far: the instance, the hit kind or a weight is an output, or a
+    /// field load follows X.
+    pub(crate) fn reads_committed(&self) -> bool {
+        !self.loads.is_empty()
+            || self.outputs.iter().any(|&(_, meaning)| {
+                matches!(
+                    meaning,
+                    Meaning::Instance | Meaning::HitKind | Meaning::WeightI | Meaning::WeightJ
+                )
+            })
+    }
+
     /// The registers the query's trace reads besides EXEC: the ray, the
     /// least distance's register and the instance mask's.
     fn ray_inputs(&self) -> Vec<Register> {
@@ -416,6 +446,9 @@ impl Walk {
         }
         if let Mask::Register(sgpr) = self.mask {
             registers.push(Register::scalar(u16::from(sgpr)));
+        }
+        if let Some(vgpr) = self.lane_flags {
+            registers.push(vector(vgpr));
         }
         unique(registers)
     }
@@ -557,6 +590,46 @@ fn program_views(walks: &[Walk]) -> Vec<u32> {
     views
 }
 
+/// The ray flags a query of the walk of ordinal `ordinal`, whose walk's
+/// flags are `flags`, traces with: the walk's, or where `opaque` holds
+/// and its program walks candidates not opaque that hang the card in play
+/// ([`table::OPAQUE`]), every triangle taken as opaque in their place; a
+/// query that culls triangles not opaque keeps its flags, as D3D12 takes
+/// one flag of a triangle's opacity a query.
+pub(crate) fn query_flags(ordinal: u32, flags: u32, opaque: bool) -> u32 {
+    let forced = opaque
+        && flags & CULL_NON_OPAQUE == 0
+        && program_of(ordinal).is_some_and(|listed| table::OPAQUE.contains(&listed.key));
+    if forced {
+        (flags & !FORCE_NON_OPAQUE) | FORCE_OPAQUE
+    } else {
+        flags
+    }
+}
+
+/// The flags a query of the walk of ordinal `ordinal`, whose walk's flags
+/// are `flags`, is made with: [`query_flags`]'s, without an opacity flag
+/// where the walk takes each lane's flags from a register, as a lane may
+/// name its own.
+pub(crate) fn made_flags(ordinal: u32, flags: u32, opaque: bool) -> u32 {
+    let traced = query_flags(ordinal, flags, opaque);
+    if walk(ordinal).is_some_and(|held| held.lane_flags.is_some()) {
+        traced & !OPACITY
+    } else {
+        traced
+    }
+}
+
+/// The listed program holding the walk of ordinal `ordinal`.
+fn program_of(ordinal: u32) -> Option<&'static Listed> {
+    let mut first = 0_usize;
+    let wanted = usize::try_from(ordinal).ok()?;
+    table::TABLE.iter().find(|listed| {
+        first += listed.walks.len();
+        wanted < first
+    })
+}
+
 /// The ordinal of the first walk of the program of key `key`.
 fn first_ordinal(key: u64) -> u32 {
     let walks: usize = table::TABLE
@@ -613,11 +686,15 @@ pub(crate) enum Outcome {
 }
 
 /// The program of key `key`, readied as `prepared`, its walks kept and
-/// every listed load of a walk's root made the constant `root`: a listed
-/// program's when every check of the lift passes, or when another check
-/// fails, when each listed root is a load of a root; none otherwise.
+/// every listed load of a walk's root made the constant `root`: a program
+/// of the rooted list's ([`table::ROOTED`]) when every check of the lift
+/// passes, or when another check fails, when each listed root is a load of
+/// a root; none otherwise.
 pub(crate) fn rooted(key: u64, prepared: &Prepared, root: u8) -> Option<Program> {
     let program = &prepared.program;
+    if !table::ROOTED.contains(&key) {
+        return None;
+    }
     let listed = table::TABLE.iter().find(|listed| listed.key == key)?;
     let roots: Vec<u32> = listed
         .walks

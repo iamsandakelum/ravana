@@ -19,7 +19,8 @@ use crate::front::ir::Op;
 use crate::isa::effects::Register;
 use crate::lift::query::{QueryOp, Step};
 use crate::lift::{
-    Commit, Mask, Meaning, Minimum, STRUCTURE_VIEWS, Walk, pair_view, vector, view_slot,
+    Commit, Mask, Meaning, Minimum, OPACITY, STRUCTURE_VIEWS, Walk, made_flags, pair_view,
+    query_flags, vector, view_slot,
 };
 use crate::native::RootKind;
 use crate::trace::Base;
@@ -83,6 +84,9 @@ struct Ray {
     minimum: dxil::Value,
     /// The instance mask.
     mask: dxil::Value,
+    /// Each lane's own ray flags, where the walk takes them from a
+    /// register.
+    lane_flags: Option<dxil::Value>,
 }
 
 /// What a whole query found: whether it hit, false in lanes that did not
@@ -97,7 +101,26 @@ struct Found {
     /// facing the ray, the value at E where none came nearer or the query
     /// did not run.
     front: Option<dxil::Value>,
+    /// For a walk that reads its committed hit, what it read, 0 where it
+    /// missed or did not run: [`HELD_FRONT`], the weights from
+    /// [`HELD_WEIGHTS`] and the field registers' values from
+    /// [`HELD_FIELDS`].
+    held: Option<[dxil::Value; HELD]>,
 }
+
+/// The words a whole query reads of its committed hit: the front face, two
+/// weights and five field registers' values.
+const HELD: usize = 8;
+
+/// Among them, 1 where the committed triangle faces the ray.
+const HELD_FRONT: usize = 0;
+
+/// Among them, the first of the weights of vertices 1 and 2, as bits.
+const HELD_WEIGHTS: usize = 1;
+
+/// Among them, the first of the field registers' values, in field-slot
+/// order.
+const HELD_FIELDS: usize = 3;
 
 impl Attempt<'_> {
     /// Lowers the query step `query`, at `op`.
@@ -121,6 +144,20 @@ impl Attempt<'_> {
                 for &(output, meaning) in walk.outputs {
                     let made = self.query_output(op, output, meaning, found)?;
                     self.write_vgpr(op, vector(output), made, guard);
+                }
+                if !walk.loads.is_empty() {
+                    let held = found.held.ok_or("field loads without the query's fields")?;
+                    let zero = self.int(0);
+                    for (register, &field) in query
+                        .committed_fields()
+                        .into_iter()
+                        .zip(&held[HELD_FIELDS..])
+                    {
+                        let value = self.select(found.hit, field, zero);
+                        self.write_vgpr(op, register, value, guard);
+                    }
+                    let view = self.int(view_slot(query.walk).ok_or(UNLISTED)?);
+                    self.write_vgpr(op, query.committed_view(), view, guard);
                 }
                 Ok(())
             }
@@ -150,7 +187,7 @@ impl Attempt<'_> {
     ) -> Result<dxil::Value, &'static str> {
         let (one, zero) = (self.int(1), self.int(0));
         Ok(match meaning {
-            Meaning::Hit => self.select(found.hit, one, zero),
+            Meaning::Hit | Meaning::Instance => self.select(found.hit, one, zero),
             Meaning::Zero => zero,
             Meaning::Distance => {
                 let entry = self.query_read(op, output)?;
@@ -163,6 +200,21 @@ impl Attempt<'_> {
             Meaning::FrontDistance => {
                 let front = found.front.ok_or("a front distance without the query's")?;
                 self.bits_of(front)
+            }
+            Meaning::HitKind => {
+                let entry = self.query_read(op, output)?;
+                let held = found
+                    .held
+                    .ok_or("a committed hit kind without the query's")?;
+                let front = self.compare(Predicate::Eq, held[HELD_FRONT], one);
+                let kind = self.hit_kind(front);
+                self.select(found.hit, kind, entry)
+            }
+            Meaning::WeightI | Meaning::WeightJ => {
+                let entry = self.query_read(op, output)?;
+                let held = found.held.ok_or("committed weights without the query's")?;
+                let second = usize::from(meaning == Meaning::WeightJ);
+                self.select(found.hit, held[HELD_WEIGHTS + second], entry)
             }
             _ => return Err("an output a query without a body cannot give"),
         })
@@ -194,11 +246,16 @@ impl Attempt<'_> {
         self.ray_operation(Operation::AllocateRayQuery, (void, int), &[int], &[flags])
     }
 
-    /// Traces `ray` with `query` and `flags`, in the current block.
+    /// Traces `ray` with `query` and `flags`, and each lane's own flags
+    /// where the ray has them, in the current block.
     fn trace_ray(&mut self, query: dxil::Value, flags: u32, ray: &Ray) {
         let types = self.out.types;
         let (void, int, float) = (types.void, types.int, types.float);
-        let (flags, mask) = (self.int(flags), ray.mask);
+        let flags = match ray.lane_flags {
+            Some(lane) => self.lane_flags(flags, lane),
+            None => self.int(flags),
+        };
+        let mask = ray.mask;
         let parameters = [
             int,
             types.handle,
@@ -233,6 +290,20 @@ impl Attempt<'_> {
             &parameters,
             &arguments,
         );
+    }
+
+    /// The flags a lane traces with: `flags` and its own `lane`, the
+    /// opacity flag of `flags` only where `lane` names none.
+    fn lane_flags(&mut self, flags: u32, lane: dxil::Value) -> dxil::Value {
+        let opacity = self.int(OPACITY);
+        let named = self.binary(Binary::And, lane, opacity);
+        let zero = self.int(0);
+        let unnamed = self.compare(Predicate::Eq, named, zero);
+        let own = self.int(flags & OPACITY);
+        let kept = self.select(unnamed, own, zero);
+        let rest = self.int(flags & !OPACITY);
+        let both = self.binary(Binary::Or, lane, rest);
+        self.binary(Binary::Or, both, kept)
     }
 
     /// Whether `query` has a candidate, its next step taken, in the
@@ -353,6 +424,10 @@ impl Attempt<'_> {
                 self.binary(Binary::And, word, low)
             }
         };
+        let lane_flags = match walk.lane_flags {
+            Some(vgpr) => Some(self.query_read(op, vgpr)?),
+            None => None,
+        };
         Ok(Ray {
             structure,
             extent: values[0],
@@ -360,6 +435,7 @@ impl Attempt<'_> {
             direction: [values[4], values[5], values[6]],
             minimum,
             mask,
+            lane_flags,
         })
     }
 
@@ -403,8 +479,13 @@ impl Attempt<'_> {
         let join = self.out.module.block();
         self.out.module.branch(start, valid, trace, join);
         self.current = trace;
-        let made = self.allocate_query(walk.flags);
-        self.trace_ray(made, walk.flags, &ray);
+        let flags = query_flags(query.walk, walk.flags, self.switches.opaque_rays);
+        let made = self.allocate_query(made_flags(
+            query.walk,
+            walk.flags,
+            self.switches.opaque_rays,
+        ));
+        self.trace_ray(made, flags, &ray);
         let entered = self.current;
         self.out.module.jump(entered, walking);
         let front = self.walking_loop(made, [entered, walking, done], front_entry);
@@ -414,20 +495,29 @@ impl Attempt<'_> {
         let hit = self.compare(Predicate::Eq, status, triangle);
         let distance =
             needs_distance.then(|| self.query_float(Operation::RayQueryCommittedRayT, made));
-        self.out.module.jump(self.current, join);
-        let hit_join = self.join_of(join, types.bit, [(hit, done), (no, start)]);
+        let held = walk
+            .reads_committed()
+            .then(|| self.committed_reads(made, walk));
+        let ended = self.current;
+        self.out.module.jump(ended, join);
+        let hit_join = self.join_of(join, types.bit, [(hit, ended), (no, start)]);
         let distance_join = distance.map(|distance| {
-            self.join_of(join, types.float, [(distance, done), (no_distance, start)])
+            self.join_of(join, types.float, [(distance, ended), (no_distance, start)])
         });
-        let front_join = front
-            .zip(front_entry)
-            .map(|(front, entry)| self.join_of(join, types.float, [(front, done), (entry, start)]));
+        let front_join = front.zip(front_entry).map(|(front, entry)| {
+            self.join_of(join, types.float, [(front, ended), (entry, start)])
+        });
+        let zero = self.int(0);
+        let held_join = held.map(|words| {
+            words.map(|word| self.join_of(join, types.int, [(word, ended), (zero, start)]))
+        });
         self.current = join;
         let Some(after) = after else {
             return Ok(Found {
                 hit: hit_join,
                 distance: distance_join,
                 front: front_join,
+                held: held_join,
             });
         };
         self.out.module.jump(join, after);
@@ -438,11 +528,46 @@ impl Attempt<'_> {
         let front_after = front_join.zip(front_entry).map(|(joined, entry)| {
             self.join_of(after, types.float, [(joined, join), (entry, outer)])
         });
+        let held_after = held_join.map(|words| {
+            words.map(|word| self.join_of(after, types.int, [(word, join), (zero, outer)]))
+        });
         Ok(Found {
             hit: hit_after,
             distance: distance_after,
             front: front_after,
+            held: held_after,
         })
+    }
+
+    /// What a whole query `query` of `walk` reads of its committed hit in
+    /// the current block, as [`Found::held`] orders it: the front face as 1
+    /// or 0, the weights' bits where the walk gives a weight, else 0, and the
+    /// five field registers' values.
+    fn committed_reads(&mut self, query: dxil::Value, walk: &Walk) -> [dxil::Value; HELD] {
+        let front = self.query_bit(Operation::RayQueryCommittedTriangleFrontFace, query);
+        let front = self.widen(front);
+        let weights = walk
+            .outputs
+            .iter()
+            .any(|(_, meaning)| matches!(meaning, Meaning::WeightI | Meaning::WeightJ));
+        let [first, second] = if weights {
+            let pair = self.query_weights(Operation::RayQueryCommittedTriangleBarycentrics, query);
+            pair.map(|weight| self.bits_of(weight))
+        } else {
+            [self.int(0), self.int(0)]
+        };
+        let [instance_id, contribution, index, geometry, primitive] =
+            self.query_fields(query, true);
+        [
+            front,
+            first,
+            second,
+            instance_id,
+            contribution,
+            index,
+            geometry,
+            primitive,
+        ]
     }
 
     /// A join at `block` of type `ty` of each value coming from its block.
@@ -509,14 +634,19 @@ impl Attempt<'_> {
     fn trace_step(&mut self, op: &Op, query: QueryOp, walk: &Walk) -> Result<(), &'static str> {
         let guard = self.guard()?;
         let ray = self.walk_ray(op, query, walk)?;
-        let made = self.allocate_query(walk.flags);
+        let flags = query_flags(query.walk, walk.flags, self.switches.opaque_rays);
+        let made = self.allocate_query(made_flags(
+            query.walk,
+            walk.flags,
+            self.switches.opaque_rays,
+        ));
         let valid = self.ray_valid(&ray);
         let traced = match guard {
             Some(guard) => self.binary(Binary::And, guard, valid),
             None => valid,
         };
         self.guarded(Some(traced), |attempt| {
-            attempt.trace_ray(made, walk.flags, &ray);
+            attempt.trace_ray(made, flags, &ray);
         });
         self.queries.insert(
             query.walk,

@@ -1,5 +1,7 @@
 //! The replacement itself, on the program form the checks passed: a walk
-//! without a body becomes one query step at E, which goes straight to X; a
+//! without a body becomes one query step at E, which goes straight to X,
+//! its listed field loads after X copies of the committed field registers
+//! the step fills; a
 //! walk with a body becomes a loop of query steps around the body, which
 //! stays as it is: E traces the ray and goes to the loop's head, the head
 //! steps the query and, where it has a candidate, goes through the
@@ -114,6 +116,7 @@ fn edit(
             let x = position(blocks, walk.exit).ok_or("X")?;
             blocks[e].ops = vec![planned.query(Step::Query).op(walk.entry, wave64)];
             blocks[e].exit = Exit::Jump(x);
+            field_loads(planned, blocks, wave64, vgprs)?;
             for &root in walk.roots {
                 replace_load(blocks, root, Source::Constant(1), wave64, vgprs)?;
             }
