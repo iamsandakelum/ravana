@@ -124,11 +124,10 @@ const AFTER_EXACT: [u64; 6] = [
 ];
 
 /// The programs widened where they fetch inactive lanes in a block not
-/// every lane runs: the distant shadows' two temporal upsamples, plain
-/// and with the leak plug, whose quad reads of the cells around each
-/// traced one fetch the lanes their early-outs left, those of cells or
-/// samples off the target.
-const FETCH_WIDENED: [u64; 2] = [0x1782_9AC7_1AAB_4E8D, 0xAFEE_A48B_BB99_13AD];
+/// every lane runs: the distant shadows' temporal upsample, whose quad
+/// reads of the cells around each traced one fetch the lanes its
+/// early-outs left, those of cells or samples off the target.
+const FETCH_WIDENED: [u64; 1] = [0x1782_9AC7_1AAB_4E8D];
 
 /// The programs taken in local waves first: the water's tile lists, whose
 /// first lane is elected by a lane number counted of a constant mask.
@@ -313,15 +312,13 @@ pub(super) fn ruled(key: u64) -> Option<Ruled> {
 mod tests {
     use super::{Ruled, fetch_widened, lane_paired, lds_counter, marked, own_barriers, ruled};
 
-    /// The distant shadows' two temporal upsamples are widened where they
-    /// fetch inactive lanes and take the order every other program takes
+    /// The distant shadows' temporal upsample is widened where it fetches
+    /// inactive lanes and takes the order every other program takes
     /// otherwise; the checkerboard shadow tracer is not so widened.
     #[test]
-    fn the_distant_upsamples_are_widened_for_their_fetch() {
-        for key in [0x1782_9AC7_1AAB_4E8D, 0xAFEE_A48B_BB99_13AD] {
-            assert!(fetch_widened(key), "{key:016x}");
-            assert_eq!(ruled(key), None, "{key:016x}");
-        }
+    fn the_distant_upsample_is_widened_for_its_fetch() {
+        assert!(fetch_widened(0x1782_9AC7_1AAB_4E8D));
+        assert_eq!(ruled(0x1782_9AC7_1AAB_4E8D), None);
         assert!(!fetch_widened(0x559D_9F01_84E1_5FE3));
     }
 
