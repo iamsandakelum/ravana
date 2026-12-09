@@ -309,3 +309,219 @@ fn a_block_leaves_under_the_target_once_much_lies_free() {
     assert_eq!(leave_most(None, TIDY_ROOM + mib, 1, true), 0);
     assert_eq!(leave_most(None, TIDY_ROOM + mib, 0, false), 0);
 }
+
+/// Repeatable random draws for the bench (xorshift).
+struct Draws {
+    /// The state, never 0.
+    state: u64,
+}
+
+impl Draws {
+    /// Draws starting from `seed`, which must not be 0.
+    const fn new(seed: u64) -> Self {
+        Self { state: seed }
+    }
+
+    /// The next draw.
+    fn next(&mut self) -> u64 {
+        self.state ^= self.state << 13;
+        self.state ^= self.state >> 7;
+        self.state ^= self.state << 17;
+        self.state
+    }
+
+    /// A draw below `bound`.
+    fn below(&mut self, bound: u64) -> u64 {
+        self.next() % bound.max(1)
+    }
+}
+
+/// A piece size for the small pool: 4 to 128 KiB, mostly small.
+fn small_piece(draws: &mut Draws) -> u64 {
+    let pick = draws.below(100);
+    let kib = match pick {
+        0..30 => 4,
+        30..55 => 8,
+        55..75 => 16,
+        75..87 => 32,
+        87..95 => 64,
+        _ => 128,
+    };
+    kib << 10
+}
+
+/// A piece size for a small pool of mostly the smallest pieces: half of
+/// them 4 KiB, the rest up to 128 KiB.
+fn tiny_piece(draws: &mut Draws) -> u64 {
+    if draws.below(2) == 0 {
+        4 << 10
+    } else {
+        small_piece(draws)
+    }
+}
+
+/// A piece size for the VRAM pool: 128 KiB to 16 MiB, rounded up to 64 KiB.
+/// Each power of two is drawn equally often.
+fn card_piece(draws: &mut Draws) -> u64 {
+    let shift = 17 + draws.below(8);
+    let base = 1_u64 << shift;
+    (base + draws.below(base)).next_multiple_of(64 << 10)
+}
+
+/// Churns `blocks` blocks of 64 MiB for `steps` steps, keeping them about
+/// three quarters full. Each step takes a piece sized by `piece` at
+/// `align`, or gives a random held piece back. A take uses the fullest
+/// block with room, as the pool does. Prints the median, 99th percentile
+/// and slowest take of the last quarter of the steps. Returns the blocks
+/// and the number of pieces held.
+#[expect(
+    clippy::print_stdout,
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "a bench tells its numbers, its counts far below 2^52"
+)]
+fn churned(
+    blocks: usize,
+    piece: fn(&mut Draws) -> u64,
+    align: u64,
+    steps: usize,
+) -> (Vec<Ranges>, usize) {
+    let size = 64 * MIB;
+    let total = size * blocks as u64;
+    let mut ranges: Vec<Ranges> = (0..blocks).map(|_| Ranges::new(size)).collect();
+    let mut held: Vec<(usize, u64, u64)> = Vec::new();
+    let mut draws = Draws::new(0x9E37_79B9_7F4A_7C15);
+    let mut bytes = 0;
+    let mut takes = Vec::new();
+    for step in 0..steps {
+        if bytes * 4 < total * 3 || held.is_empty() {
+            let len = piece(&mut draws);
+            let begun = std::time::Instant::now();
+            let free: Vec<Option<u64>> = ranges.iter().map(|block| Some(block.bytes())).collect();
+            let found = order(&free, len, true)
+                .into_iter()
+                .find_map(|at| Some((at, ranges[at].take(len, align)?)));
+            if step * 4 >= steps * 3 {
+                takes.push(begun.elapsed().as_nanos());
+            }
+            if let Some((at, start)) = found {
+                held.push((at, start, len));
+                bytes += len;
+            }
+        } else {
+            let index = usize::try_from(draws.below(held.len() as u64)).unwrap();
+            let (at, start, len) = held.swap_remove(index);
+            ranges[at].give(start, len);
+            bytes -= len;
+        }
+    }
+    takes.sort_unstable();
+    let at = |share: f64| takes[((takes.len() - 1) as f64 * share) as usize];
+    println!(
+        "  takes while churning: median {} ns, 99th percentile {} ns, slowest {} ns, of {}",
+        at(0.5),
+        at(0.99),
+        takes.last().copied().unwrap_or(0),
+        takes.len()
+    );
+    (ranges, held.len())
+}
+
+/// The mean nanoseconds per call of `work`, over `calls` calls.
+fn timed(calls: u32, mut work: impl FnMut()) -> f64 {
+    let begun = std::time::Instant::now();
+    for _ in 0..calls {
+        work();
+    }
+    begun.elapsed().as_secs_f64() * 1e9 / f64::from(calls)
+}
+
+/// Prints what a take costs over `ranges`, for pieces sized by `piece` at
+/// `align`. It reports the free ranges per block, the time to find a
+/// place in a block, the time a block takes to refuse a piece wider than
+/// its widest free range, and the time of a take across all blocks,
+/// fullest first.
+#[expect(
+    clippy::print_stdout,
+    clippy::cast_precision_loss,
+    reason = "a bench tells its numbers, its counts far below 2^52"
+)]
+fn tell(
+    name: &str,
+    (ranges, pieces): (Vec<Ranges>, usize),
+    piece: fn(&mut Draws) -> u64,
+    align: u64,
+) {
+    let counts: Vec<usize> = ranges.iter().map(|block| block.free.len()).collect();
+    let mean = counts.iter().sum::<usize>() as f64 / counts.len() as f64;
+    let most = counts.iter().copied().max().unwrap_or(0);
+    let mut draws = Draws::new(0xD1B5_4A32_D192_ED03);
+    let sizes: Vec<u64> = (0..64).map(|_| piece(&mut draws)).collect();
+    let mut found = Vec::new();
+    let mut refused = Vec::new();
+    for block in &ranges {
+        let mut next = 0;
+        found.push(timed(4_096, || {
+            let len = sizes[next % sizes.len()];
+            next += 1;
+            std::hint::black_box(block.place(std::hint::black_box(len), align));
+        }));
+        let widest = block.free.values().copied().max().unwrap_or(0);
+        let wide = widest + align;
+        if wide <= block.bytes() {
+            refused.push(timed(1_024, || {
+                std::hint::black_box(block.place(std::hint::black_box(wide), align));
+            }));
+        }
+    }
+    let free: Vec<Option<u64>> = ranges.iter().map(|block| Some(block.bytes())).collect();
+    let mut next = 0;
+    let take = timed(4_096, || {
+        let len = sizes[next % sizes.len()];
+        next += 1;
+        std::hint::black_box(
+            order(&free, len, true)
+                .into_iter()
+                .find_map(|at| ranges[at].place(len, align)),
+        );
+    });
+    let average = |times: &[f64]| times.iter().sum::<f64>() / times.len().max(1) as f64;
+    let slowest = |times: &[f64]| times.iter().copied().fold(0.0, f64::max);
+    println!(
+        "{name}: {} blocks, {pieces} pieces, free ranges a block {mean:.0} (most {most}); place found {:.0} ns (slowest block {:.0}), refused {:.0} ns (slowest {:.0}, {} blocks); a take over the blocks {take:.0} ns",
+        ranges.len(),
+        average(&found),
+        slowest(&found),
+        average(&refused),
+        slowest(&refused),
+        refused.len(),
+    );
+}
+
+/// Times takes from fragmented blocks. It churns 7 small-pool blocks and
+/// 20 VRAM-pool blocks, the counts a ride's pool line shows, to about three
+/// quarters full. Then it times finding a place, a refusal, and a take
+/// across the blocks.
+#[test]
+#[ignore = "bench: cargo test --release -p ravana-graphics pool_walks -- --ignored --nocapture"]
+fn pool_walks() {
+    tell(
+        "small pool",
+        churned(7, small_piece, 4 << 10, 400_000),
+        small_piece,
+        4 << 10,
+    );
+    tell(
+        "small pool, mostly 4 KiB, long churn",
+        churned(7, tiny_piece, 4 << 10, 2_000_000),
+        tiny_piece,
+        4 << 10,
+    );
+    tell(
+        "card pool",
+        churned(20, card_piece, 64 << 10, 100_000),
+        card_piece,
+        64 << 10,
+    );
+}
