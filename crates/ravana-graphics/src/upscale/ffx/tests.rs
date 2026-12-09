@@ -315,8 +315,17 @@ fn fsr_child() {
     let offered = super::versions(api, &device, super::MAKE_UPSCALER);
     assert!(!offered.is_empty(), "AMD offers no upscaler on the card");
     let flags = plan::HDR | plan::INVERTED_DEPTH | plan::OWN_EXPOSURE;
-    let mut context = super::make_upscaler(api, &device, flags, [1505, 847], [2560, 1440]).unwrap();
+    let sizes = ([1505, 847], [2560, 1440]);
+    let mut context = super::make_upscaler(api, &device, flags, sizes, None).unwrap();
     assert!(super::provider(api, &mut context).is_some());
+    let versions = super::offered(api, &device, super::MAKE_UPSCALER);
+    let (id, name) = versions.last().cloned().unwrap();
+    let mut pinned = super::make_upscaler(api, &device, flags, sizes, Some(id)).unwrap();
+    assert_eq!(
+        super::provider(api, &mut pinned).as_deref(),
+        Some(name.as_str())
+    );
+    assert_eq!(super::destroy(api, &mut pinned), super::OK);
     let phases = super::jitter_phases(api, &mut context, 1505, 2560).unwrap();
     assert!((23..=24).contains(&phases), "{phases}");
     let render = [1505, 847];
@@ -337,4 +346,49 @@ fn fsr_child() {
     run_and_wait(&device, &list);
     assert_eq!(super::errors_since(), 0);
     assert_eq!(super::destroy(api, &mut context), super::OK);
+}
+
+/// A pin names the version it asks for: the upscaler's by the version, or
+/// the version and a dot and more, so 3 and 3.1 find 3.1.6 and 4.10 none;
+/// frame generation's by any part of its name; a pin of `default`, an empty
+/// one and none name no version.
+#[test]
+fn pins_name_their_versions() {
+    let offered: Vec<(u64, String)> = [(41, "4.1.2"), (40, "4.0.2"), (31, "3.1.6"), (23, "2.3.4")]
+        .into_iter()
+        .map(|(id, name)| (id, name.to_owned()))
+        .collect();
+    let id = |text: Option<&str>, starting: bool| {
+        super::pinned(&offered, text, starting).map(|(id, _)| id)
+    };
+    assert_eq!(id(Some("3"), true), Some(31));
+    assert_eq!(id(Some(" 3.1 "), true), Some(31));
+    assert_eq!(id(Some("4.1.2"), true), Some(41));
+    assert_eq!(id(Some("4.10"), true), None);
+    assert_eq!(id(Some("3.1"), false), Some(31));
+    assert_eq!(id(Some("4.0"), false), Some(40));
+    assert_eq!(id(Some("Default"), false), None);
+    assert_eq!(id(Some(""), true), None);
+    assert_eq!(id(None, true), None);
+}
+
+/// The exposure switches: the upscaler's own exposure turned on or off in
+/// the game's creation flags, or left as the game asked; the exposure an
+/// upscaling is told only a positive, finite number.
+#[test]
+fn exposure_switches_read() {
+    use crate::upscale::fsr::{exposure_flags, pre_exposure};
+    let game = 0b1001;
+    assert_eq!(exposure_flags(game, Some("1")), game | super::AUTO_EXPOSURE);
+    assert_eq!(
+        exposure_flags(game | super::AUTO_EXPOSURE, Some(" off ")),
+        game
+    );
+    assert_eq!(exposure_flags(game, None), game);
+    assert_eq!(exposure_flags(game, Some("maybe")), game);
+    assert_eq!(pre_exposure(Some(" 0.25 ")), Some(0.25));
+    for refused in ["0", "-1", "inf", "NaN", "dark"] {
+        assert_eq!(pre_exposure(Some(refused)), None, "{refused}");
+    }
+    assert_eq!(pre_exposure(None), None);
 }

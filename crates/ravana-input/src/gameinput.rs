@@ -249,6 +249,9 @@ static READ: AtomicBool = AtomicBool::new(false);
 /// Who hears of the buttons the game sees pressed.
 static PRESSED: OnceLock<fn(u32)> = OnceLock::new();
 
+/// What runs just before the game takes a reading.
+static BEFORE_READING: OnceLock<fn()> = OnceLock::new();
+
 /// The newest reading the game has read.
 static DELIVERED: AtomicU64 = AtomicU64::new(0);
 
@@ -337,6 +340,19 @@ impl Hub {
 /// one before did not. Only the first listener counts.
 pub(crate) fn on_press(listener: fn(u32)) {
     let _ = PRESSED.set(listener);
+}
+
+/// Has `hook` run on the game's thread just before it takes each reading.
+/// Only the first hook counts.
+pub(crate) fn before_reading(hook: fn()) {
+    let _ = BEFORE_READING.set(hook);
+}
+
+/// Runs the hook set to run before the game takes a reading, if any.
+fn reading_now() {
+    if let Some(hook) = BEFORE_READING.get() {
+        hook();
+    }
 }
 
 /// Keeps the merged pad the input thread read, and runs the device
@@ -527,6 +543,7 @@ extern "system" fn timestamp(_this: This) -> u64 {
 
 /// `GetCurrentReading`: the pad's newest reading.
 unsafe extern "system" fn current_reading(_this: This, kind: u32, device: This, out: Out) -> i32 {
+    reading_now();
     if !the_pad(device) {
         return unsafe { fail(out, DEVICE_NOT_FOUND) };
     }
@@ -546,6 +563,7 @@ unsafe extern "system" fn current_reading(_this: This, kind: u32, device: This, 
 /// `reference` is null or a reading the game holds; `out` as for
 /// [`hand`].
 unsafe fn beside(reference: *const Reading, kind: u32, device: This, out: Out, later: bool) -> i32 {
+    reading_now();
     if reference.is_null() || !the_pad(device) {
         return unsafe { fail(out, E_INVALIDARG) };
     }

@@ -15,7 +15,11 @@
 //! from the game's, which are what Ravana paces. Frame generation let go,
 //! before the swap chain is resized or when it is made again, is switched
 //! off and every present AMD's swap chain holds waited for first, so none
-//! calls it after.
+//! calls it after. `RAVANA_FSR_FG_VERSION` pins the version of frame
+//! generation and of its swap chain among those AMD offers, by any part of
+//! the name, as `3.1`; where AMD refuses the newest frame generation, the
+//! older ones it offers of the swap chain's major version are tried in
+//! turn.
 
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -23,6 +27,7 @@ use std::sync::{Mutex, PoisonError};
 use std::time::Instant;
 
 use ravana_core::graphics::FrameGeneration;
+use ravana_core::switches::Text;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Direct3D12::{ID3D12CommandQueue, ID3D12GraphicsCommandList};
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_R16G16B16A16_FLOAT};
@@ -39,6 +44,12 @@ mod tests;
 
 /// AMD's swap chain context's address; 0 while there is none.
 static SWAP_CHAIN: Mutex<usize> = Mutex::new(0);
+
+/// The frame generation version asked for, by any part of its name.
+static FG_VERSION: Text = Text::new("RAVANA_FSR_FG_VERSION");
+
+/// The version AMD's swap chain runs, as it names it; empty before one.
+static CHAIN_VERSION: Mutex<String> = Mutex::new(String::new());
 
 /// AMD's frame generation, once made.
 static FRAMES: Mutex<Option<Made>> = Mutex::new(None);
@@ -121,12 +132,16 @@ pub(crate) fn swap_chain(
         return None;
     }
     let api = ffx::api()?;
+    let pin = crate::host::made().and_then(|host| {
+        let offered = ffx::offered(api, host.device(), ffx::MAKE_SWAP_CHAIN);
+        ffx::pinned(&offered, FG_VERSION.get(), false)
+    });
     let made = ffx::make_swap_chain(
         api,
-        factory.as_raw(),
-        queue.as_raw(),
+        (factory.as_raw(), queue.as_raw()),
         window.0,
         std::ptr::from_ref(description).cast(),
+        pin.as_ref().map(|&(id, _)| id),
     );
     let (mut context, chain) = match made {
         Ok(made) => made,
@@ -135,6 +150,9 @@ pub(crate) fn swap_chain(
             return None;
         }
     };
+    let version = ffx::provider(api, &mut context).unwrap_or_default();
+    tracing::info!(target: "d3d12", %version, pinned = pin.is_some(), "AMD's swap chain is made");
+    *CHAIN_VERSION.lock().unwrap_or_else(PoisonError::into_inner) = version;
     let tuned = ffx::tune_pacing(api, &mut context, ffx::RAVANA_PACING);
     *SWAP_CHAIN.lock().unwrap_or_else(PoisonError::into_inner) = context.expose_provenance();
     let chain = unsafe { IDXGISwapChain4::from_raw(chain) };
@@ -208,17 +226,25 @@ fn frames_for(
     }
     let render = [render[0].max(back[0]), render[1].max(back[1])];
     let surface = ffx::surface_format(format_read);
-    let context = match ffx::make_frames(api, host.device(), flags, (back, render), surface) {
-        Ok(mut context) => {
-            let version = ffx::provider(api, &mut context).unwrap_or_default();
-            tracing::info!(target: "d3d12", ?back, format, flags, version, "AMD's FSR frame generation is made");
-            context.expose_provenance()
+    let mut context = 0;
+    for pin in tries(api, host) {
+        let named = pin.as_ref().map_or("the newest", |(_, name)| name.as_str());
+        let id = pin.as_ref().map(|&(id, _)| id);
+        match ffx::make_frames(api, host.device(), (flags, surface), (back, render), id) {
+            Ok(mut made) => {
+                let version = ffx::provider(api, &mut made).unwrap_or_default();
+                tracing::info!(target: "d3d12", ?back, format, flags, version, "AMD's FSR frame generation is made");
+                context = made.expose_provenance();
+                break;
+            }
+            Err(code) => {
+                tracing::warn!(target: "d3d12", code, ?back, format, version = named, "AMD refused to make FSR frame generation of this version");
+            }
         }
-        Err(code) => {
-            tracing::warn!(target: "d3d12", code, ?back, format, "AMD refused to make FSR frame generation; frames are shown alone");
-            0
-        }
-    };
+    }
+    if context == 0 {
+        tracing::warn!(target: "d3d12", ?back, format, "AMD refused to make FSR frame generation; frames are shown alone");
+    }
     *frames = Some(Made {
         context,
         display: back,
@@ -227,6 +253,34 @@ fn frames_for(
         flags,
     });
     (context != 0).then_some(context)
+}
+
+/// The frame generation versions to try in turn on `host`'s card, each by
+/// its identity and name, `None` for AMD's own pick, the newest: the one
+/// `RAVANA_FSR_FG_VERSION` names first where it names one offered, then the
+/// newest, then each older one offered whose major version is the swap
+/// chain's.
+fn tries(api: &ffx::Api, host: &Host) -> Vec<Option<(u64, String)>> {
+    let offered = ffx::offered(api, host.device(), ffx::MAKE_FRAMES);
+    let chain = CHAIN_VERSION
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone();
+    let major = |name: &str| name.split('.').next().unwrap_or_default().to_owned();
+    let pinned = ffx::pinned(&offered, FG_VERSION.get(), false);
+    let mut tries: Vec<Option<(u64, String)>> = Vec::new();
+    tries.extend(pinned.clone().map(Some));
+    tries.push(None);
+    tries.extend(
+        offered
+            .iter()
+            .skip(1)
+            .filter(|(_, name)| !chain.is_empty() && major(name) == major(&chain))
+            .filter(|version| pinned.as_ref() != Some(version))
+            .cloned()
+            .map(Some),
+    );
+    tries
 }
 
 /// The milliseconds since the last present configured, and now noted.
