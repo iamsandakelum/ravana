@@ -551,3 +551,25 @@ fn both_sticks_press_together() {
     on_foot.wait(300_000);
     assert_eq!(on_foot.last.buttons & BOTH, 0);
 }
+
+/// In the weapon wheel at the wheel of a car, where the left mouse button
+/// is swallowed, the middle button and E reach RB, its next panel, and Q
+/// reaches LB.
+#[test]
+fn the_wheel_turns_its_panels_while_driving() {
+    let wheel = Stack::Base(Layer::Driving, Some(Layer::Wheel));
+    for (name, bit) in [
+        ("Mouse3", pad::RIGHT_SHOULDER),
+        ("E", pad::RIGHT_SHOULDER),
+        ("Q", pad::LEFT_SHOULDER),
+    ] {
+        let mut run = Run::new(wheel);
+        run.step(&[Event::Down(key(name))]);
+        run.wait(200_000);
+        assert_eq!(run.last.buttons & bit, bit, "{name}");
+    }
+    let mut run = Run::new(wheel);
+    run.step(&[Event::Down(key("Mouse1"))]);
+    run.wait(200_000);
+    assert_eq!(run.last.buttons & pad::RIGHT_SHOULDER, 0);
+}

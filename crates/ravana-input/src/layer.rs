@@ -347,6 +347,8 @@ fn own_actions(layer: Layer) -> Vec<Action> {
         Layer::Wheel => vec![
             press("next_item", Control::RightTrigger),
             press("previous_item", Control::LeftTrigger),
+            press("next_panel", Control::RightShoulder),
+            press("previous_panel", Control::LeftShoulder),
             action("ignore", Target::Nothing),
         ],
         Layer::Phone => vec![
