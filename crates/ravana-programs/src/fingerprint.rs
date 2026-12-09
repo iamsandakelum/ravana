@@ -204,6 +204,8 @@ mod tests {
         reports.host.report_from = 606_783;
         let mut twins = options;
         twins.host.raw_twins = 1 << 21;
+        let mut events = options;
+        events.host.events = true;
         let mut early = options;
         early.switches.early_depth = !options.switches.early_depth;
         let mut nearest = options;
@@ -221,6 +223,7 @@ mod tests {
             ("title slots", title),
             ("report from", reports),
             ("raw twins", twins),
+            ("events", events),
             ("early depth", early),
             ("f16 nearest", nearest),
             ("quad mask", quad),

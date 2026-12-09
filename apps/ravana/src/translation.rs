@@ -176,6 +176,7 @@ fn host_facts(gpu: &Gpu) -> HostFacts {
         widest_wave: host_wave(lanes, switch("RAVANA_HOST_WAVE").as_deref()),
         table_lists: switch("RAVANA_TABLE_LISTS").as_deref() != Some("0"),
         amd,
+        events: false,
     }
 }
 

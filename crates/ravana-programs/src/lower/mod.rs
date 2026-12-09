@@ -40,6 +40,9 @@ mod double;
 mod double_tests;
 #[cfg(test)]
 mod early_depth_tests;
+mod events;
+#[cfg(test)]
+mod events_tests;
 mod exact;
 mod exchange;
 #[cfg(test)]

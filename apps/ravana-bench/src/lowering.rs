@@ -68,12 +68,18 @@ static CAPPED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::ne
 /// game run's do with `RAVANA_PAST_READS=1`.
 static REPORTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// Whether translations on that heap also report their events, as
+/// `--events` asks, as a game run's do with `RAVANA_SHADER_EVENTS=1`.
+static EVENTS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// Has every later translation told the view heap of a capped card, as
 /// the game's own on this machine are, reporting the views it picks past
-/// the title slots a smaller mirror would show where `reports`.
-pub(crate) fn tell_capped(reports: bool) {
+/// the title slots a smaller mirror would show where `reports`, and its
+/// events where `events`.
+pub(crate) fn tell_capped(reports: bool, events: bool) {
     CAPPED.store(true, std::sync::atomic::Ordering::Relaxed);
     REPORTED.store(reports, std::sync::atomic::Ordering::Relaxed);
+    EVENTS.store(events, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// How many of the validator's refusals the report keeps.
@@ -330,8 +336,9 @@ fn count_water(lowered: &mut Lowered, data: &[u8], program: &native::Program, op
 /// its float forms and waves of 32 lanes, or with `--rdna` an AMD RDNA
 /// card's float forms and waves of up to 64 lanes, with `--capped` its view heap's
 /// null slot and the title slots it keeps as a game run's are, with
-/// `--reports` besides the first title slot whose reads are reported,
-/// tables read through lists unless `RAVANA_TABLE_LISTS` is `0`, as a
+/// `--reports` besides the first title slot whose reads are reported and
+/// with `--events` that programs report their events, tables read through
+/// lists unless `RAVANA_TABLE_LISTS` is `0`, as a
 /// game run reads them, and the lowering's and the ladder's switches as the
 /// environment sets them,
 /// so a corpus can be taken in another order, with other forms or with a
@@ -340,6 +347,7 @@ pub(crate) fn card_options() -> Options {
     let read = |name: &str| std::env::var(name).ok();
     let capped = CAPPED.load(std::sync::atomic::Ordering::Relaxed);
     let reported = capped && REPORTED.load(std::sync::atomic::Ordering::Relaxed);
+    let events = capped && EVENTS.load(std::sync::atomic::Ordering::Relaxed);
     let amd = RDNA_CARD.load(std::sync::atomic::Ordering::Relaxed);
     let (float_forms, widest_wave) = if amd {
         (RDNA, RDNA_WAVE)
@@ -363,6 +371,7 @@ pub(crate) fn card_options() -> Options {
                 0
             },
             table_lists: read("RAVANA_TABLE_LISTS").as_deref() != Some("0"),
+            events,
             ..HostFacts::default()
         },
         switches: lower_switches(read),
@@ -459,8 +468,11 @@ pub(crate) fn report(out: &mut String, lowered: &Lowered, reference: Option<&Pat
     if host.null_slot != 0 {
         let _ = writeln!(
             out,
-            "  told a capped card's view heap: null slot {}, title slots {}, reads reported from {}",
-            host.null_slot, host.title_slots, host.report_from
+            "  told a capped card's view heap: null slot {}, title slots {}, reads reported from {}{}",
+            host.null_slot,
+            host.title_slots,
+            host.report_from,
+            if host.events { ", events reported" } else { "" }
         );
     }
     let [light_writers, tile_append, local_plain, lowering] = lowered.water;
