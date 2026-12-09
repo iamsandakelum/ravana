@@ -10,17 +10,37 @@
 //! processor and the GPU, so no card is set against it: the game keeps its
 //! own budget, as on the console, and is never refused for a budget it did
 //! not set, the card's copies held under the card's budget by the band
-//! choice of streamed textures. `RAVANA_STREAM_BUDGET_MB` names the pool's
-//! budget in MiB instead, on either console, and `0` keeps the game's.
-//! Only ever lower.
+//! choice of streamed textures. Set against a Series X, a card with less
+//! than 10 GiB of its own memory gives the pool no more than a third of the
+//! smaller of that and its budget (`RAVANA_STREAM_BUDGET_CARD`, on unless
+//! 0): the ratio sets the console's memory against the card's whole budget,
+//! but beside what the game streams the card holds the game's targets and
+//! buffers at the PC's sizes and Ravana's own memory, which on an 8 GB card
+//! leave the streamed copies about a third, so the game's fit thins its
+//! streaming from the start rather than the texture detail taking levels
+//! off every streamed texture once the card stands over its target. The
+//! budget is set once, before the game hands anything out, and never moved
+//! while the world runs: a budget stepped down under a running world has
+//! the game retry the hand-outs it refuses many times a frame and shed what
+//! it holds slowly. `RAVANA_STREAM_BUDGET_MB` names the pool's budget in
+//! MiB instead, on either console, and `0` keeps the game's. Only ever
+//! lower.
 
-use ravana_core::switches::Number;
+use ravana_core::switches::{Flag, Number, Rule};
 
 use super::Title;
 
 /// `RAVANA_STREAM_BUDGET_MB`: the pool's budget in MiB, in place of the
 /// game's when lower; `0` keeps the game's.
 static STREAM_BUDGET_MB: Number = Number::new("RAVANA_STREAM_BUDGET_MB");
+
+/// `RAVANA_STREAM_BUDGET_CARD`, on unless 0: a card with less than 10 GiB of
+/// its own memory gives the pool no more than a third of it
+/// ([`from_card_memory`]).
+static STREAM_BUDGET_CARD: Flag = Flag::new("RAVANA_STREAM_BUDGET_CARD", Rule::OnUnlessZero);
+
+/// The memory of its own under which a card gives the pool a third of it.
+const SMALL_CARD: u64 = 10 << 30;
 
 /// The game's streaming categories.
 pub(super) const CATEGORIES: usize = 10;
@@ -35,15 +55,20 @@ const PAGE_MASK: u64 = !0xFFFF;
 pub(super) fn lower(title: &Title) {
     let own = peek(title.budget);
     let card = card_budget();
+    let card_own = card_own_memory();
     let console = gpu_memory(super::super::budget::console().title_memory());
+    let third = STREAM_BUDGET_CARD.on();
     let asked = match STREAM_BUDGET_MB.get() {
         Some(mib) => u64::try_from(mib)
             .ok()
             .map(|mib| mib.saturating_mul(1 << 20))
             .filter(|&bytes| bytes != 0),
-        None => card
-            .zip(console)
-            .and_then(|(card, console)| from_card(own, card, console)),
+        None => card.zip(console).and_then(|(card, console)| {
+            let by_card = card_own
+                .filter(|_| third)
+                .and_then(|card_own| from_card_memory(card, card_own));
+            lower_of(from_card(own, card, console), by_card)
+        }),
     };
     let card_mib = card.map(|bytes| bytes >> 20);
     let console_mib = console.map(|bytes| bytes >> 20);
@@ -61,7 +86,8 @@ pub(super) fn lower(title: &Title) {
             .map(|category| category[which] >> 20)
             .collect::<Vec<_>>()
     };
-    tracing::info!(target: "xmem", own_mib = own >> 20, lowered_mib = peek(title.budget) >> 20, card_mib, console_mib, categories_mib = ?mib(0), lowered_categories_mib = ?mib(1), "the game's pool budget for streamed memory lowered, its category budgets in the same ratio");
+    let card_own_mib = card_own.map(|bytes| bytes >> 20);
+    tracing::info!(target: "xmem", own_mib = own >> 20, lowered_mib = peek(title.budget) >> 20, card_mib, card_own_mib, console_mib, categories_mib = ?mib(0), lowered_categories_mib = ?mib(1), "the game's pool budget for streamed memory lowered, its category budgets in the same ratio");
 }
 
 /// Lowers the game's pool budget to `asked` on 64 KiB and each category's
@@ -92,6 +118,22 @@ pub(super) fn from_card(own: u64, card: u64, console: u64) -> Option<u64> {
     (card < console).then(|| scale(own, card, console))
 }
 
+/// The pool budget a card of `budget` bytes with `card_own` bytes of its own
+/// memory gives with `RAVANA_STREAM_BUDGET_CARD`: a third of the smaller,
+/// rounded down to 64 KiB, on a card with less than 10 GiB of its own; none
+/// on a larger one, or one whose memory is not known.
+pub(super) fn from_card_memory(budget: u64, card_own: u64) -> Option<u64> {
+    (card_own != 0 && card_own < SMALL_CARD).then(|| (budget.min(card_own) / 3) & PAGE_MASK)
+}
+
+/// The lower of the budgets `a` and `b` that are given; none with neither.
+pub(super) fn lower_of(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    }
+}
+
 /// `bytes` in the ratio `to` to `from`, rounded down to 64 KiB.
 fn scale(bytes: u64, to: u64, from: u64) -> u64 {
     let scaled = u128::from(bytes) * u128::from(to) / u128::from(from.max(1));
@@ -112,6 +154,12 @@ fn card_budget() -> Option<u64> {
     let host = ravana_graphics::host::host()?;
     let adapter = host.adapter()?;
     ravana_graphics::video::video_memory(adapter).map(|memory| memory.budget)
+}
+
+/// The card's memory of its own, once the card is up.
+fn card_own_memory() -> Option<u64> {
+    let host = ravana_graphics::host::host()?;
+    ravana_graphics::video::own_memory(host.adapter()?)
 }
 
 /// Eight bytes of the game's at `at`.
