@@ -629,20 +629,23 @@ pub struct Program {
     pub code: Vec<u8>,
 }
 
-/// The bytes the console allocates a group's memory in.
+/// The block size, in bytes, in which the console allocates group shared
+/// memory.
 const LDS_GRANULE: u32 = 512;
 
 impl Program {
-    /// The bytes of group memory the console gives a group of the program:
-    /// a compute program's allocation, in granules of 512 bytes, never less
-    /// than its record names or its dispatch allocates; another's as its
-    /// record names.
+    /// The group shared memory the console gives one thread group of the
+    /// program, in bytes. The console allocates it in 512-byte blocks. A
+    /// compute program gets at least what its record and its dispatch
+    /// register ask for, rounded up. A mesh program gets its record's size,
+    /// rounded up. Other programs get their record's size.
     pub fn lds_allocated(&self) -> u32 {
         match &self.io {
             StageIo::Compute(dispatch) => self
                 .lds_bytes
                 .max(dispatch.lds_bytes())
                 .next_multiple_of(LDS_GRANULE),
+            StageIo::Mesh(_) => self.lds_bytes.next_multiple_of(LDS_GRANULE),
             _ => self.lds_bytes,
         }
     }

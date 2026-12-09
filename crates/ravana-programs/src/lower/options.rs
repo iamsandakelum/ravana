@@ -175,9 +175,9 @@ pub struct LowerSwitches {
     /// Whether a byte permute of a constant pattern moves the bytes each
     /// source gives together by one shift and mask.
     pub byte_moves: bool,
-    /// Whether a compute program's group memory reaches the console's
-    /// allocation, in 512-byte granules, rather than the bytes its record
-    /// names.
+    /// Whether compute and mesh programs get the full group shared memory
+    /// the console allocates, in 512-byte blocks, instead of only the size
+    /// their record names.
     pub lds_allocation: bool,
     /// Whether an LDS access whose place's making shows it inside the
     /// title's LDS goes without the test of its place.
