@@ -24,9 +24,10 @@
 //! list sent before the title wrote such a slot names it. The slots left
 //! showing nothing for want of their texture's copy are kept by title
 //! handle until they show something, 120 frames at most, and counted as
-//! each submission goes to the card, as its lists may read them, those of
-//! streamed levels' tokens apart; one whose heap went or that shows
-//! something by then is let go. A line a second tells the views made over
+//! each submission goes to the card, as its lists may read them. Slots of
+//! streamed textures whose first texture is not made yet are counted apart,
+//! not as misses: the console reads unloaded memory there too. One whose
+//! heap went or that shows something by then is let go. A line a second tells the views made over
 //! copies not on the card where other lists may read them, which holds
 //! keep at none, the slots made again and the blank slots a submission met;
 //! another the holds.
@@ -78,9 +79,9 @@ fn blank_bit(handle: usize) -> (usize, u64) {
     (bucket >> 6, 1 << (bucket & 63))
 }
 
-/// Since the line last told them: the submissions that went to the card,
-/// the blank slots they met summed, the most one met, and those of tokens
-/// among them summed.
+/// Since the line last told them: the submissions sent to the GPU, the
+/// missed slots they met in total, the most missed slots one submission
+/// met, and the blank slots of streamed textures they met in total.
 static SENDS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
 thread_local! {
@@ -235,11 +236,12 @@ pub fn is_blank(handle: usize) -> bool {
             .contains_key(&handle)
 }
 
-/// Counts, as a submission goes to the card, the slots showing nothing for
-/// want of their texture's copy, which its lists may read, and the tokens'
-/// among them; one left so 120 frames or more, as a hold that ran out, one
-/// whose heap went and one that shows something by now are let go first,
-/// each looked at with no lock of the blank slots held.
+/// Counts the blank slots a submission meets as it goes to the GPU. Slots
+/// waiting for a texture copy are counted as misses. Slots of streamed
+/// textures whose first texture is not made yet are counted apart: the
+/// console reads unloaded memory there too. Slots left blank for 120 frames
+/// or more, slots whose heap is gone and slots that show something now are
+/// dropped first. The set's lock is not held while the slots are checked.
 pub fn note_send() {
     let (met, tokens) = if BLANK_NOW.load(Ordering::Acquire) == 0 {
         (0, 0)
@@ -267,7 +269,7 @@ pub fn note_send() {
         }
         let tokens = still.iter().filter(|&&(.., token)| token).count();
         (
-            u64::try_from(still.len()).unwrap_or(u64::MAX),
+            u64::try_from(still.len() - tokens).unwrap_or(u64::MAX),
             u64::try_from(tokens).unwrap_or(u64::MAX),
         )
     };
@@ -377,14 +379,12 @@ fn speak_holds() {
     tracing::info!(target: "d3d12", begun, on_the_card = filled, mean_ms = format_args!("{mean_ms:.1}"), most_ms = format_args!("{most_ms:.1}"), given_up = out, held, "slots kept on what they showed while their new copies go up to the card, in the last second");
 }
 
-/// Tells, a frame over the second's `frames`, the views made over copies
-/// not on the card where other lists may read them and the held slots made
-/// again once their copies were on the card, and, over the submissions
-/// that went to the card, the slots showing nothing for want of their
-/// texture's copy each met on average, the most one met and the tokens'
-/// among them on average, handing them to Ravana's panels every second
-/// while one shows, and the line of holds; no line in a second without
-/// any.
+/// Logs the second's figures and hands them to the panels while one shows.
+/// Per frame: views made over copies not yet on the GPU where other lists
+/// may read them, and held slots made again. Per submission: missed slots
+/// on average and at most, and blank slots of streamed textures on
+/// average. Also logs the holds. Writes no line in a second with nothing
+/// to tell.
 #[expect(
     clippy::cast_precision_loss,
     reason = "a second's views are far below 2^52"
