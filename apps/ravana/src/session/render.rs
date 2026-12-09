@@ -206,7 +206,7 @@ fn warm_extra(model: &Model, inner: usize, palette: &Palette) -> usize {
     if !warm_shown(model) {
         return 0;
     }
-    let stages = model.warm_rows.len().saturating_sub(1);
+    let stages = model.warm_rows.len().saturating_sub(1) + usize::from(model.warm_doing.is_some());
     let lines: usize = model
         .warm_lines
         .iter()
@@ -245,6 +245,12 @@ fn warm_ranked(view: &View<'_>, inner: usize, cells: usize) -> Option<Vec<(u8, S
             })
             .collect()
     };
+    if let Some(doing) = &model.warm_doing {
+        let tick = usize::try_from(view.now.as_millis() / FRAME.as_millis()).unwrap_or(0);
+        let taken = view.now.saturating_sub(doing.since);
+        let row = progress::activity_row(doing.label, &doing.what, taken, inner, tick, palette);
+        ranked.push((5, row));
+    }
     for line in &model.warm_lines {
         let rank = if matches!(line, SheetRow::Workers { .. }) {
             5
@@ -766,13 +772,21 @@ fn feed(view: &View<'_>, inner: usize, rows: usize) -> Vec<String> {
         .rev()
         .collect();
     let long = view.now >= HOUR;
+    let live = shown.iter().rposition(|row| row.mark == Mark::Busy);
     let mut lines: Vec<String> = shown
         .iter()
-        .map(|row| {
+        .enumerate()
+        .map(|(index, row)| {
+            let taken = view.now.saturating_sub(row.since);
+            let text = if live == Some(index) && taken >= Duration::from_millis(100) {
+                format!("{} · {}", row.text, step_clock(taken))
+            } else {
+                row.text.clone()
+            };
             panel::timed_row(
                 row.mark,
                 &panel::feed_clock(row.at, long),
-                &row.text,
+                &text,
                 &row.detail,
                 inner,
                 view.palette,
@@ -783,6 +797,19 @@ fn feed(view: &View<'_>, inner: usize, rows: usize) -> Vec<String> {
         lines.push(" ".repeat(inner));
     }
     lines
+}
+
+/// How long the step under way has taken, `taken`, to a tenth of a second
+/// so that it moves at every redraw: 4.2 s, then 1:05.3. Shown from a
+/// tenth of a second up.
+fn step_clock(taken: Duration) -> String {
+    let tenths = taken.as_millis() / 100;
+    let seconds = tenths / 10;
+    if seconds < 60 {
+        format!("{seconds}.{} s", tenths % 10)
+    } else {
+        format!("{}:{:02}.{}", seconds / 60, seconds % 60, tenths % 10)
+    }
 }
 
 /// The footer, `width` columns wide: its left and its hint on the right,

@@ -395,7 +395,7 @@ fn during_way(ready: &Ready, way: &Way, quiet: &Quiet) -> Result<Vec<(String, u6
         .chain(booking.as_ref().and_then(|booking| booking.ready.as_ref()))
         .collect();
     if !quiet.stopped() {
-        work.build_ready(&readies, &lines)?;
+        work.build_ready(&progress, &readies, &lines)?;
     }
     let _ = std::fs::remove_file(folder.join(WARMING));
     work.keep_keys(&taken);

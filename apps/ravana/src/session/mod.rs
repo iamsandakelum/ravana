@@ -28,7 +28,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use ravana_core::logging;
 use ravana_core::panel::{Mark, PLAIN, Redraw, Surface, clean};
-use ravana_core::progress::{Glance, StageRow, Watch};
+use ravana_core::progress::{Activity, Glance, StageRow, Watch};
 use ravana_core::relay::{self, Level, Record};
 use ravana_core::sheet::Row;
 use ravana_core::{Config, Output};
@@ -167,6 +167,16 @@ impl Shared {
             .unwrap_or_else(PoisonError::into_inner)
             .as_ref()
             .map(|watch| watch.rows(glances))
+    }
+
+    /// What the warm before play does between its stages now, while it
+    /// runs.
+    fn warm_doing(&self) -> Option<Activity> {
+        self.watch
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .and_then(Watch::doing)
     }
 
     /// The warm before play's lines under its stages now, while it runs:
@@ -343,10 +353,16 @@ fn paint(shared: &Shared, surface: Surface, state: &AtomicU8, copy: Option<File>
             .as_deref()
             .and_then(|glances| shared.warm_rows(glances));
         let warm_lines = shared.warm_lines();
+        let doing = shared.warm_doing();
         let now = shared.now();
         let (lines, taken, plain) = {
             let mut model = shared.model();
             model.sample(figures, now);
+            model.warm_doing = doing.map(|activity| model::Doing {
+                label: activity.label,
+                what: activity.what,
+                since: now.saturating_sub(activity.taken),
+            });
             if let Some(glances) = &glances {
                 model.warming(glances, now);
             }
@@ -649,6 +665,10 @@ pub(crate) fn run(config: &Config, surface: Surface, options: Options) -> Result
 fn play(config: &Config, shared: &Arc<Shared>, warm: bool, log: &Path) -> Result<ExitCode> {
     config.create_dir(&config.logs_dir())?;
     logging::prune(&config.logs_dir());
+    {
+        let now = shared.now();
+        shared.model().happened(Step::Preparing, now);
+    }
     let game = crate::run::prepare_game(config)?;
     let (output, made, shown) = crate::run::output(config, game.known);
     {
@@ -657,6 +677,9 @@ fn play(config: &Config, shared: &Arc<Shared>, warm: bool, log: &Path) -> Result
         model.header.output = format!("{} output", made.key());
         let now = shared.now();
         model.happened(Step::Prepared(now), now);
+        if warm {
+            model.happened(Step::Warming, now);
+        }
     }
     let ahead = warm.then(|| {
         let ahead = crate::warm::before_play(config, &game, |watch| shared.watch(Some(watch)));
@@ -669,7 +692,11 @@ fn play(config: &Config, shared: &Arc<Shared>, warm: bool, log: &Path) -> Result
         None => Step::NoWarm,
     };
     let now = shared.now();
-    shared.model().happened(step, now);
+    {
+        let mut model = shared.model();
+        model.happened(step, now);
+        model.happened(Step::Launching, now);
+    }
     shared.wake();
     let during = warm
         .then(|| crate::warm::during::prepare(config, &game))

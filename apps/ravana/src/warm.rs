@@ -1100,10 +1100,13 @@ struct Tally {
     pace: Option<f64>,
     /// Whether the builders still start, no record given out yet.
     starting: bool,
+    /// How long the builders have been at it.
+    taken: Duration,
 }
 
 impl Tally {
     /// Builders about to start, `jobs` workers of them, nothing told yet.
+    #[cfg(test)]
     fn starting(jobs: usize) -> Self {
         Self {
             slots: vec![Slot::Starting; jobs],
@@ -1294,7 +1297,10 @@ impl Work<'_> {
     /// core, then builds the books as [`Work::build_books`] does; what it
     /// did, with how long each took. The workers graph on the first of
     /// `lines` follows the translation as [`follow_translation`] draws it,
-    /// then turns to the builders at once. Where the books count together,
+    /// then the builders. Before, between and after them, `progress` says
+    /// what the warm does, so a live row shows each hand-off from its first
+    /// instant: reading the archive, getting the builders ready, reading
+    /// keys, naming records, keeping the library. Where the books count together,
     /// the pipelines' stage holds what is ready and what is left to build
     /// while the shaders are translated. The translation makes a device of
     /// its own, which waits for any other thread's turn at the card, so the
@@ -1313,9 +1319,16 @@ impl Work<'_> {
         let translators = crate::shaders::Translators::default();
         let translated = AtomicBool::new(false);
         let started = Instant::now();
+        progress.doing(TRANSLATING, "reading the shader archive");
         let translating = std::thread::scope(|scope| {
-            scope
-                .spawn(|| follow_translation(&shaders, &translators, &lines[0], &translated, span));
+            scope.spawn(|| {
+                follow_translation(
+                    (&shaders, &translators, progress),
+                    &lines[0],
+                    &translated,
+                    span,
+                );
+            });
             let done =
                 crate::shaders::keep_all(&self.archive, &cache, &shaders, Some(&translators))
                     .map(|()| started.elapsed());
@@ -1323,18 +1336,16 @@ impl Work<'_> {
             done
         })?;
         progress.stage(self.places.pipelines).go();
+        lines[0].set(Vec::new());
         if left == Some(0) {
-            lines[0].set(Vec::new());
+            progress.done_doing();
         } else {
-            lines[0].put(building_row(
-                &Tally::starting(self.slots()),
-                span,
-                Instant::now(),
-            ));
+            progress.doing(BUILDING, "getting the builders ready");
         }
         let started = Instant::now();
         let built = self.build_books(progress, lines);
         lines[0].set(Vec::new());
+        progress.done_doing();
         Ok(Outcome {
             translating,
             building: started.elapsed(),
@@ -1418,7 +1429,7 @@ impl Work<'_> {
             .filter_map(|shipping| shipping.ready.as_ref())
             .chain(booking.ready.as_ref())
             .collect();
-        self.build_ready(&readies, lines)?;
+        self.build_ready(progress, &readies, lines)?;
         let shipped: Vec<shipped::Built> = shipping
             .into_iter()
             .map(|shipping| self.end_ship(shipping))
@@ -1440,12 +1451,20 @@ impl Work<'_> {
             };
             let group =
                 ravana_sys::process::Group::new().context("grouping the build processes")?;
+            progress.doing(
+                LIBRARY,
+                format!(
+                    "keeping {} pipelines in the library",
+                    progress::grouped(pipelines.len() as u64)
+                ),
+            );
             keep::keep(
                 &self.folder,
                 (&self.named, &pipelines),
                 (&progress.stage(place), again),
                 |request| start_request(self.game, self.config, &group, (request, false)),
             )?;
+            progress.done_doing();
         }
         let done = self.structures && outcome.left() == 0;
         mark_rt_cores(done, &self.folder, &self.fingerprint);
@@ -1485,7 +1504,12 @@ impl Work<'_> {
     ///
     /// Returns an error when the builders cannot be grouped or the image
     /// cannot build pipelines.
-    fn build_ready(&self, readies: &[&Ready<'_>], lines: &[Arc<Line>; LINES]) -> Result<()> {
+    fn build_ready(
+        &self,
+        progress: &Progress,
+        readies: &[&Ready<'_>],
+        lines: &[Arc<Line>; LINES],
+    ) -> Result<()> {
         if readies.iter().all(|ready| ready.records.is_empty()) {
             return Ok(());
         }
@@ -1529,6 +1553,7 @@ impl Work<'_> {
             quiet: self.quiet.as_ref(),
             status: self.quiet.is_some().then_some(warming.as_path()),
         };
+        progress.done_doing();
         match builders::run(&pass, items) {
             Some(why) => bail!(why),
             None => Ok(()),
@@ -1555,6 +1580,7 @@ impl Work<'_> {
         let recorded = progress.stage(self.places.record);
         let known = book_records(&self.folder.join(BOOK_PIPELINES)).unwrap_or(0);
         if known == 0 && self.options.mode == Mode::Alone {
+            progress.done_doing();
             record_book(self.config, self.game, &self.folder, &recorded)?;
         } else {
             recorded.kept(known as u64);
@@ -1617,7 +1643,15 @@ impl Work<'_> {
             (None, &self.fingerprint, &self.marks),
             pending.len(),
         )?;
+        progress.doing(BUILDING, "reading the keys of the book of pipelines");
         let (keys, rays) = greet(&shared, total)?;
+        progress.doing(
+            BUILDING,
+            format!(
+                "naming {} pipelines of the book",
+                progress::grouped(pending.len() as u64)
+            ),
+        );
         let (records, shown) = line_up(
             &shared,
             pending,
@@ -1835,7 +1869,19 @@ impl Work<'_> {
             (Some(plan.source.folder), &plan.fingerprint, &plan.marks),
             pending.len(),
         )?;
+        let name = plan.source.stage.name;
+        progress.doing(
+            BUILDING,
+            format!("reading the keys of the {name} pipelines"),
+        );
         let (keys, _) = greet(&shared, total)?;
+        progress.doing(
+            BUILDING,
+            format!(
+                "naming {} {name} pipelines",
+                progress::grouped(pending.len() as u64)
+            ),
+        );
         let tiers = book_entries(&plan.folder.join(BOOK_PIPELINES))
             .map(|entries| play_tiers(&entries, &self.asked));
         let (records, shown) = line_up(
@@ -3065,6 +3111,10 @@ fn building_row(tally: &Tally, span: usize, now: Instant) -> Row {
     if tally.starting {
         text.push(quiet(DOT));
         text.push(quiet("starting"));
+        if tally.taken >= Duration::from_millis(100) {
+            text.push(quiet(DOT));
+            text.push(plain(progress::duration(tally.taken)));
+        }
     } else if told + tally.queued > 0 {
         text.push(quiet(DOT));
         text.push(plain(done_of(told, told + tally.queued)));
@@ -3093,18 +3143,23 @@ struct Translation {
 
 /// Keeps the workers graph on `graph` up to date while `stage` translates
 /// on `translators`, every [`TRANSLATION_EVERY`], until `ended` holds, on
-/// a grid with room for `span` workers.
+/// a grid with room for `span` workers. The hand-off `progress` says is
+/// over once a worker starts.
 fn follow_translation(
-    stage: &Stage,
-    translators: &crate::shaders::Translators,
+    (stage, translators, progress): (&Stage, &crate::shaders::Translators, &Progress),
     graph: &Line,
     ended: &AtomicBool,
     span: usize,
 ) {
     let began = Instant::now();
+    let mut started = false;
     while !ended.load(Ordering::Acquire) {
         let (done, total) = stage.amounts();
         let (workers, busy) = translators.now();
+        if !started && workers > 0 && total > 0 {
+            started = true;
+            progress.done_doing();
+        }
         let at = Translation {
             done,
             total,

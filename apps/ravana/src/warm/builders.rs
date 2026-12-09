@@ -874,6 +874,7 @@ fn tally(pass: &Pass<'_, '_>, state: &State, began: Instant) -> Tally {
         slots,
         pace: (seconds >= 1.0).then(|| f64_of(now_told) / seconds),
         starting: state.handed == 0,
+        taken,
     }
 }
 
