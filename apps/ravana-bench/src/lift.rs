@@ -1,7 +1,9 @@
 //! `ravana-bench lift <game folder>`: the programs the lift lists, found in
 //! the shader archive by key, each translated for this machine's card with
 //! the lift on and with it off: what the lift did, the structure views its
-//! queries trace, whether the validator takes the program, and its size.
+//! queries trace, whether the validator takes the program, its size, and
+//! each form's digest as the corpus folds it into its lowered bytes digest,
+//! so two runs name the programs whose bytes moved.
 //! With `RAVANA_BENCH_LIST` naming a folder, each listed program's machine
 //! code is written there as a listing, `<key>.txt`, and so is that of each
 //! program whose key `RAVANA_BENCH_KEYS` names, a comma list of 16 hex
@@ -85,6 +87,7 @@ pub(crate) fn run(game_dir: &Path) -> Result<()> {
             f64::from(u32::try_from(program.finished.container.len()).unwrap_or(u32::MAX)) / 1024.0
         };
         let plain_size = plain.as_ref().map_or(0.0, size);
+        let digested = digests(container, plain.as_ref().ok(), made.as_ref().ok());
         let line = match &made {
             Ok(program) => {
                 let lift = match &program.lift {
@@ -117,7 +120,7 @@ pub(crate) fn run(game_dir: &Path) -> Result<()> {
             }
             Err(error) => format!("does not translate: {error}"),
         };
-        let _ = writeln!(out, "{key:016x}: {line}");
+        let _ = writeln!(out, "{key:016x}: {line}; {digested}");
         if let Some(folder) = std::env::var_os("RAVANA_BENCH_LIST") {
             write_listing(Path::new(&folder), *key, container);
         }
@@ -153,6 +156,32 @@ fn write_listing(folder: &Path, key: u64, data: &[u8]) {
             return;
         }
     }
+}
+
+/// The digests of `plain` and `made`, the translations of the container
+/// `data` with its walks kept and lifted, each as [`digest`] gives it.
+fn digests(data: &[u8], plain: Option<&HostProgram>, made: Option<&HostProgram>) -> String {
+    format!(
+        "digests: walks kept {}, lifted {}",
+        digest(data, plain),
+        digest(data, made)
+    )
+}
+
+/// The digest of `program`, translated from the container `data`, as the
+/// corpus folds each program into its lowered bytes digest: the first 16
+/// bytes of the BLAKE3 of both, in hex; `none` where it does not
+/// translate.
+fn digest(data: &[u8], program: Option<&HostProgram>) -> String {
+    program.map_or_else(
+        || String::from("none"),
+        |made| {
+            let mut both = blake3::Hasher::new();
+            both.update(data);
+            both.update(&made.finished.container);
+            both.finalize().to_hex()[..32].to_string()
+        },
+    )
 }
 
 /// The first line of the validator's `messages` holding an error.
