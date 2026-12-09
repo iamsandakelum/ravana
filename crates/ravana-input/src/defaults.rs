@@ -136,7 +136,8 @@ const PHONE: &[(&str, &[&str])] = &[
     ("right", &["Right"]),
 ];
 
-/// Menus and the front end.
+/// Menus and the front end. I, K, J and L hold the right stick, which
+/// scrolls and turns previews, where the wheel only nudges it.
 const MENU: &[(&str, &[&str])] = &[
     ("accept", &["Enter", "Mouse1"]),
     ("back", &["Esc", "Backspace", "Mouse2"]),
@@ -158,17 +159,17 @@ const MENU: &[(&str, &[&str])] = &[
     ("move_back", &["S"]),
     ("move_left", &["A"]),
     ("move_right", &["D"]),
-    ("scroll_up", &["WheelUp"]),
-    ("scroll_down", &["WheelDown"]),
-    ("scroll_left", &["WheelLeft"]),
-    ("scroll_right", &["WheelRight"]),
+    ("scroll_up", &["WheelUp", "I"]),
+    ("scroll_down", &["WheelDown", "K"]),
+    ("scroll_left", &["WheelLeft", "J"]),
+    ("scroll_right", &["WheelRight", "L"]),
 ];
 
 /// The full map: as menus, with the wheel on the triggers, the middle
 /// button for the extra option, the side buttons on the shoulders, M to
-/// close it, and Home and End where the wheel was. With the mouse on the
-/// map the wheel zooms around the pointer instead, and the left and middle
-/// buttons press only when clicked, as a drag pans.
+/// close it, and Home and End where the wheel was, beside I and K. With
+/// the mouse on the map the wheel zooms around the pointer instead, and
+/// the left and middle buttons press only when clicked, as a drag pans.
 const MAP: &[(&str, &[&str])] = &[
     ("back", &["Esc", "Backspace", "Mouse2", "M"]),
     ("extra", &["Tab", "Mouse3"]),
@@ -176,6 +177,6 @@ const MAP: &[(&str, &[&str])] = &[
     ("tab_right", &["E", "Mouse5"]),
     ("page_left", &["PageDown", "WheelDown"]),
     ("page_right", &["PageUp", "WheelUp"]),
-    ("scroll_up", &["Home"]),
-    ("scroll_down", &["End"]),
+    ("scroll_up", &["Home", "I"]),
+    ("scroll_down", &["End", "K"]),
 ];

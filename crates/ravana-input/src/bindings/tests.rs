@@ -332,10 +332,10 @@ fn overlays_shadow() {
 /// keys given, and refused for anything else.
 #[test]
 fn menu_fallbacks() {
-    let table = built("[controls.menu]\naccept = [\"K\"]\nback = []\n");
+    let table = built("[controls.menu]\naccept = [\"N\"]\nback = []\n");
     let menu = Stack::Exclusive(Layer::Menu);
     let accept: Vec<Key> = table.keycaps(menu, Control::A, Kind::Tap).iter().collect();
-    assert_eq!(accept, vec![key("K"), key("Enter")]);
+    assert_eq!(accept, vec![key("N"), key("Enter")]);
     assert_eq!(
         table.slot(menu, key("Esc")).map(|slot| slot.output),
         Some(Output::Button(Control::B))
@@ -389,13 +389,38 @@ fn the_map_takes_m_and_the_mouse_buttons() {
     }
 }
 
+/// In menus I, K, J and L hold the right stick up, down, left and right,
+/// and on the full map I and K do, beside Home and End.
+#[test]
+fn menus_hold_the_right_stick_on_i_j_k_l() {
+    let table = built("");
+    for (name, control) in [
+        ("I", Control::RightStickUp),
+        ("K", Control::RightStickDown),
+        ("J", Control::RightStickLeft),
+        ("L", Control::RightStickRight),
+    ] {
+        for layer in [Layer::Menu, Layer::Map] {
+            assert_eq!(
+                table.output(layer, key(name)),
+                Some(Output::Axis(control)),
+                "{layer:?} {name}"
+            );
+        }
+    }
+    assert_eq!(
+        table.output(Layer::Map, key("Home")),
+        Some(Output::Axis(Control::RightStickUp))
+    );
+}
+
 /// A changed key counts as a change and leaves the rest as they were.
 #[test]
 fn changes_are_counted() {
-    let table = built("[controls.menu]\naccept = [\"Enter\", \"K\"]\n");
+    let table = built("[controls.menu]\naccept = [\"Enter\", \"N\"]\n");
     assert_eq!(table.changes(), 1);
     assert_eq!(
-        table.output(Layer::Menu, key("K")),
+        table.output(Layer::Menu, key("N")),
         Some(Output::Button(Control::A))
     );
     assert_eq!(built("").changes(), 0);
@@ -485,7 +510,7 @@ fn random_changes_stay_sound() {
 #[test]
 fn publishes() {
     let first = publish(built(""));
-    let second = publish(built("[controls.menu]\naccept = [\"Enter\", \"K\"]\n"));
+    let second = publish(built("[controls.menu]\naccept = [\"Enter\", \"N\"]\n"));
     assert!(second > first);
     assert!(current().generation() >= second);
 }
