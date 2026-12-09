@@ -570,7 +570,7 @@ struct Taken<'a> {
 /// Input `place`, `input` in `state`, as the pass can take it on `device`:
 /// a plain 2D texture in a state compute shaders read, of a format the pass
 /// reads and writes; none otherwise.
-fn take_input<'a>(
+fn admitted<'a>(
     device: &ID3D12Device,
     place: usize,
     (input, state): (&'a ID3D12Resource, u32),
@@ -611,7 +611,7 @@ fn record_on(
         .iter()
         .enumerate()
         .filter_map(|(place, input)| {
-            let found = input.and_then(|input| take_input(device, place, input));
+            let found = input.and_then(|input| admitted(device, place, input));
             if input.is_some() && found.is_none() {
                 COUNTS[LEFT + place].fetch_add(1, Ordering::Relaxed);
             }
