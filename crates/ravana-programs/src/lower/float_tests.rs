@@ -20,8 +20,9 @@ use super::checks::{
     is_nan, medians, narrow, program, turned,
 };
 use super::options::LowerSwitches;
+use crate::emit::switches::lower_switches;
 use crate::encode::{
-    Random, SDWA, int, sdwa, sop1, vgpr, vop1, vop2, vop3, vop3_carry, vop3_three, vopc,
+    LITERAL, Random, SDWA, int, sdwa, sop1, vgpr, vop1, vop2, vop3, vop3_carry, vop3_three, vopc,
 };
 
 /// The first VGPR of those a case writes and does not store.
@@ -41,6 +42,9 @@ const INLINE_ONE: u32 = 242;
 
 /// The inline constant 2.0.
 const INLINE_TWO: u32 = 244;
+
+/// The inline constant -0.5.
+const INLINE_MINUS_HALF: u32 = 241;
 
 /// The inline constant 4.0.
 const INLINE_FOUR: u32 = 246;
@@ -891,6 +895,95 @@ fn zero_signs_off_keeps_every_test() {
     assert!(size(true) < size(false));
 }
 
+/// Lanes for the unsigned-factor test: two 16-bit integers, zeros among
+/// them, and the word that unwritten registers keep.
+fn unsigned_lanes() -> Vec<[u32; 4]> {
+    let mut lanes = vec![
+        [0, 5, 7, 7],
+        [5, 0, 7, 7],
+        [0, 0, 7, 7],
+        [255, 3, 7, 7],
+        [0xFFFF, 0xFFFF, 7, 7],
+    ];
+    let mut random = Random(0x0BAD_5EED_0000_1511);
+    while lanes.len() < 2 * GROUP {
+        let bits = random.next();
+        let word = |shift: u32, zero: u32| {
+            let kept = (bits >> zero) & 3 != 0;
+            u32::try_from((bits >> shift) & 0xFFFF).unwrap() * u32::from(kept)
+        };
+        lanes.push([word(0, 40), word(16, 42), 7, 7]);
+    }
+    lanes
+}
+
+/// A positive constant times an unsigned integer converted to a float, and
+/// two such floats, are stored, so the sign of a zero result is visible.
+/// Both are made without a test for 0. A negative constant times the same
+/// float keeps its test. All three match the console in every lane,
+/// including +0 when a factor is 0.
+#[test]
+fn legacy_products_of_unsigned_factors() {
+    let scale = 1.0_f32 / 255.0;
+    let body = vec![
+        vop1("v_cvt_f32_u32", SCRATCH, vgpr(LOADED)),
+        vop1("v_cvt_f32_u32", SCRATCH + 1, vgpr(LOADED + 1)),
+        vop2("v_mul_legacy_f32", STORED, LITERAL, SCRATCH),
+        scale.to_bits(),
+        vop2("v_mul_legacy_f32", STORED + 1, vgpr(SCRATCH), SCRATCH + 1),
+        vop2("v_mul_legacy_f32", STORED + 2, LITERAL, SCRATCH),
+        (-0.5_f32).to_bits(),
+    ];
+    check_all(&[Case::dwords(
+        "legacy products of unsigned factors",
+        body,
+        unsigned_lanes(),
+        move |[a, b, _, d]| {
+            let float = |x: u32| f32::from(u16::try_from(x).unwrap());
+            [
+                Want::of(legacy(scale, float(a))),
+                Want::of(legacy(float(a), float(b))),
+                Want::of(legacy(-0.5, float(a))),
+                Want::Bits(d),
+            ]
+        },
+    )]);
+}
+
+/// On an NVIDIA host, the stored product of a positive constant and an
+/// unsigned integer converted to a float is the plain product, which
+/// makes a smaller program. Turning `unsigned_factors` off keeps the test
+/// for 0.
+#[test]
+fn unsigned_factors_off_keeps_the_test() {
+    let native = program(&[
+        vop1("v_cvt_f32_u32", SCRATCH, vgpr(LOADED)),
+        vop2("v_mul_legacy_f32", STORED, LITERAL, SCRATCH),
+        (1.0_f32 / 255.0).to_bits(),
+    ]);
+    let size = |unsigned_factors| {
+        let switches = LowerSwitches {
+            unsigned_factors,
+            ..LowerSwitches::default()
+        };
+        validated_with(&native, host(NVIDIA), switches)
+            .finished
+            .container
+            .len()
+    };
+    assert!(size(true) < size(false));
+}
+
+/// Legacy products of factors that are never negative are plain unless
+/// `RAVANA_UNSIGNED_FACTORS` is `0`.
+#[test]
+fn unsigned_factors_are_on_unless_switched_off() {
+    assert!(LowerSwitches::default().unsigned_factors);
+    assert!(lower_switches(|_| None).unsigned_factors);
+    let off = lower_switches(|name| (name == "RAVANA_UNSIGNED_FACTORS").then(|| String::from("0")));
+    assert!(!off.unsigned_factors);
+}
+
 /// `v_fmamk_f32`, `v_madak_f32` and the long forms with source and output
 /// modifiers.
 fn literal_adds(lanes: Vec<[u32; 4]>) -> Case {
@@ -1380,8 +1473,8 @@ fn division_helpers() {
 /// The host forms make shorter programs where they stand in: an NVIDIA
 /// host's maximum, median of a value and two constants and product of a
 /// value with itself; an RDNA host's fraction and legacy product of two
-/// bounded factors or with a nonzero constant, where an NVIDIA host keeps
-/// the zero test that gives +0.
+/// bounded factors, one of them possibly negative, or with a nonzero
+/// constant, where an NVIDIA host keeps the zero test that gives +0.
 #[test]
 fn host_forms_are_shorter() {
     let size = |body: &[u32], forms: u32| {
@@ -1398,7 +1491,7 @@ fn host_forms_are_shorter() {
     }
     let bounded = [
         vop3_three("v_med3_f32", SCRATCH, A, INLINE_ONE, INLINE_FOUR).to_vec(),
-        vop3_three("v_med3_f32", SCRATCH + 1, B, INLINE_HALF, INLINE_TWO).to_vec(),
+        vop3_three("v_med3_f32", SCRATCH + 1, B, INLINE_MINUS_HALF, INLINE_TWO).to_vec(),
         vec![vop2("v_mul_legacy_f32", STORED, vgpr(SCRATCH), SCRATCH + 1)],
     ]
     .concat();

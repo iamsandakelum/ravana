@@ -209,15 +209,20 @@ impl Attempt<'_> {
         self.select(zeroed, zero, made)
     }
 
-    /// The legacy product of `a` and `b`: +0 where either is 0, whatever
-    /// the other, else the product. Where the host facts allow it, a
-    /// value's product with itself is the plain product; without an exact
-    /// zero sign, so is a product of factors that cannot be infinite or a
-    /// NaN, or one with a nonzero number that is a constant, and a factor
-    /// that cannot be infinite is the only one tested; with it, the factor
-    /// that is not such a constant is the only one tested. Where no use can
-    /// show the product's sign of zero, `sign_dead`, it is made as without
-    /// an exact zero sign.
+    /// The legacy product of `a` and `b`: +0 when either factor is 0,
+    /// otherwise the plain product. The test for 0 is left out where the
+    /// host's facts allow it:
+    /// - a value times itself is always the plain product;
+    /// - without an exact sign of zero, a product of two finite factors, or
+    ///   one with a nonzero constant, is plain, and otherwise only a factor
+    ///   that may be infinite is tested;
+    /// - with an exact sign of zero, a product of two finite factors that
+    ///   are never negative, or of a positive constant and a factor that is
+    ///   never negative, is plain, as its zero is always +0; next to a
+    ///   nonzero constant, only the other factor is tested.
+    ///
+    /// Where no use can show the sign of the product's zero (`sign_dead`),
+    /// the product is made as without an exact sign of zero.
     pub(super) fn legacy(
         &mut self,
         a: dxil::Value,
@@ -283,7 +288,20 @@ impl Attempt<'_> {
                 .f32_value(x)
                 .is_some_and(|constant| constant != 0.0 && constant.is_finite())
         });
+        let [unsigned_a, unsigned_b] =
+            [a, b].map(|x| self.switches.unsigned_factors && module.never_negative(x, BOUND_DEPTH));
+        let [positive_a, positive_b] = [a, b].map(|x| {
+            module
+                .f32_value(x)
+                .is_some_and(|constant| constant > 0.0 && constant.is_finite())
+        });
         let tested = if forms & ZERO_SIGN != 0 && !sign_dead {
+            if bounded_a && bounded_b && unsigned_a && unsigned_b
+                || positive_a && unsigned_b
+                || positive_b && unsigned_a
+            {
+                return None;
+            }
             if number_a {
                 b
             } else if number_b {
