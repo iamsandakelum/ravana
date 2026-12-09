@@ -538,15 +538,41 @@ fn mode(
 /// by their places in a request.
 type Readied = [Option<(Arc<PcTexture>, u32)>; 7];
 
-/// Records DLSS for `request` into `list` on `host`, spec 09 3.24: the
+/// The places in a request of the inputs [`super::finite`] makes finite,
+/// in its order.
+const FINITE_INPUTS: [usize; super::finite::INPUTS] = [COLOUR, DEPTH, MOTION];
+
+/// Ravana's finite copies of the colour, depth and motion vectors, each
+/// with the state DLSS is told, where the pass made one.
+type Finite = super::finite::Swapped;
+
+/// The colour, depth and motion vectors of `textures` made finite in
+/// `list` on `host` for an upscaling of `view`, [`super::finite`], the
+/// depth's values that are not finite replaced by its far plane's.
+fn made_finite(host: &Host, list: &mut HostList, textures: &Readied, view: &View) -> Finite {
+    let far = if view.inverted() { 0.0 } else { 1.0 };
+    let inputs = FINITE_INPUTS.map(|index| {
+        textures[index]
+            .as_ref()
+            .map(|(copy, state)| (&**copy, *state))
+    });
+    super::finite::textures(host, list, inputs, far)
+}
+
+/// Records DLSS for `request` into `list` on `host`, spec 09 3.24: its
+/// jitter, motion scale and exposure made finite, [`super::finite`], the
 /// textures readied in the order colour, depth, motion vectors, exposure,
-/// reactive mask, output, then the mode, options, constants and tags, and
-/// the evaluation, which NIS's sharpening follows when it is asked,
+/// reactive mask, output, then the mode, options and constants, the
+/// colour, depth and motion vectors copied finite, the tags, and the
+/// evaluation, which NIS's sharpening follows when it is asked,
 /// [`super::sharpen`].
 fn evaluate(host: &Host, list: &mut HostList, request: &Request) -> Result<(), Failure> {
     let (Some(library), Some(dlss)) = (library::library(), library::dlss()) else {
         return Err("Streamline is not ready".into());
     };
+    let mut finite = *request;
+    super::finite::scalars(&mut finite.view, &mut finite.pre_exposure);
+    let request = &finite;
     let mut textures: Readied = Default::default();
     for index in [COLOUR, DEPTH, MOTION, EXPOSURE, REACTIVE, OUTPUT] {
         if given(request, index) {
@@ -590,7 +616,8 @@ fn evaluate(host: &Host, list: &mut HostList, request: &Request) -> Result<(), F
     if crate::output::card_times::on() {
         list.time_work(host, crate::output::card_times::Program::Own("dlss"));
     }
-    run_tagged(library, list, token, &viewport, &textures, &view)?;
+    let own = made_finite(host, list, &textures, &view);
+    run_tagged(library, list, token, &viewport, (&textures, &own), &view)?;
     if let Some((output, state)) = &textures[OUTPUT] {
         super::sharpen::after_dlss(host, list, output, *state, view.flags & plan::HDR != 0);
     }
@@ -680,15 +707,16 @@ fn set_options(
 }
 
 /// Tags `textures` for frame `token` on `viewport`, each with the extent
-/// `view` gives it, and evaluates DLSS into `list`: recorded too when the
-/// library finds the card over its budget after, which it says with its
-/// own result.
+/// `view` gives it, the colour, depth and motion vectors as Ravana's finite
+/// copies in `own` where it holds them, and evaluates DLSS into `list`:
+/// recorded too when the library finds the card over its budget after,
+/// which it says with its own result.
 fn run_tagged(
     library: &library::Library,
     list: &HostList,
     token: *mut abi::Token,
     viewport: &abi::Viewport,
-    textures: &Readied,
+    (textures, own): (&Readied, &Finite),
     view: &View,
 ) -> Result<(), Failure> {
     let parts = [
@@ -702,13 +730,17 @@ fn run_tagged(
     let mut resources: Vec<(abi::Resource, u32, [u32; 2])> = parts
         .iter()
         .filter_map(|&(index, buffer, size)| {
-            textures[index].as_ref().map(|(copy, state)| {
-                (
-                    abi::Resource::texture(copy.texture().as_raw(), *state),
-                    buffer,
-                    size,
-                )
-            })
+            let made = FINITE_INPUTS
+                .iter()
+                .position(|&input| input == index)
+                .and_then(|place| own[place].as_ref());
+            let (raw, state) = if let Some((texture, state)) = made {
+                (texture.as_raw(), *state)
+            } else {
+                let (copy, state) = textures[index].as_ref()?;
+                (copy.texture().as_raw(), *state)
+            };
+            Some((abi::Resource::texture(raw, state), buffer, size))
         })
         .collect();
     let tags: Vec<abi::Tag> = resources
