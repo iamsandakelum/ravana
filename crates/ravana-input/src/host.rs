@@ -39,11 +39,13 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::w;
 
+use crate::action::Stick;
 use crate::bindings;
 use crate::camera;
 use crate::capture;
 use crate::context::{self, Context, Micros};
 use crate::device::{self, Device};
+use crate::drag::Drag;
 use crate::focus::{self, Gate, Switch};
 use crate::game::GameView;
 use crate::key::{self, KEYS, Key, Stroke};
@@ -147,6 +149,8 @@ struct Input {
     device: Option<device::Tracker>,
     /// The mouse's speed on a stick.
     speed: Speed,
+    /// The stick a held drag key has the mouse place.
+    drag: Drag,
     /// The wheels' pointer.
     pointer: Pointer,
     /// The trace.
@@ -209,6 +213,7 @@ fn run(publish: &dyn Fn(Pad) -> Option<u64>) {
         context: context::Tracker::new(START),
         device: None,
         speed: Speed::default(),
+        drag: Drag::default(),
         pointer: Pointer::default(),
         trace: Trace::from_environment(),
         gate: Gate::new(),
@@ -305,7 +310,8 @@ impl Input {
         let asked = self.schedule.motion(elapsed);
         let motion = (felt.0 + asked.0, felt.1 + asked.1);
         let aiming = motion::aims(keys.left_trigger.max(controllers.left_trigger));
-        self.move_sticks(&mut keys, motion, (context, aiming), now, table);
+        let dragging = self.mapper.dragging();
+        self.move_sticks(&mut keys, motion, (context, aiming, dragging), now, table);
         let merged = if open {
             Pad::default()
         } else {
@@ -566,16 +572,17 @@ impl Input {
     }
 
     /// Hands the mouse's `motion` on where the situation gives it a place,
-    /// the situation being `context` and whether the player aims: on the
-    /// wheels the pointer on the right stick; in play the game's camera
-    /// while it takes the motion, else the right stick by the mouse's
-    /// speed over the frame the game is in; in menus and soft menus
-    /// nowhere.
+    /// the situation being `context`, whether the player aims, and the
+    /// stick a held drag key asks for: on the wheels the pointer on the
+    /// right stick; in play, while a drag key is held, that stick placed by
+    /// the mouse, the camera left still; else the game's camera while it
+    /// takes the motion, else the right stick by the mouse's speed over the
+    /// frame the game is in; in menus and soft menus nowhere.
     fn move_sticks(
         &mut self,
         keys: &mut Pad,
         motion: (i32, i32),
-        (context, aiming): (Context, bool),
+        (context, aiming, dragging): (Context, bool, Option<Stick>),
         now: Micros,
         table: &bindings::Table,
     ) {
@@ -585,12 +592,31 @@ impl Input {
             self.pointer.reset();
             self.wheel_up = wheel;
         }
-        let (x, y) = match context.stack {
-            Stack::Base(_, Some(Layer::Wheel)) => {
+        let further = |a: f32, b: f32| if b.abs() > a.abs() { b } else { a };
+        let in_play = matches!(context.stack, Stack::Base(_, overlay) if overlay != Some(Layer::Wheel))
+            && !context.soft_menu;
+        let dragged = dragging.filter(|_| in_play);
+        if dragged.is_none() {
+            self.drag.release();
+        }
+        let (x, y) = match (context.stack, dragged) {
+            (Stack::Base(_, Some(Layer::Wheel)), _) => {
                 camera::clear();
                 self.pointer.step(motion, mouse.wheel_cursor)
             }
-            Stack::Base(base, _) if !context.soft_menu => {
+            (Stack::Base(..), Some(stick)) => {
+                self.speed.reset();
+                camera::clear();
+                let placed = self.drag.step(stick, motion);
+                if stick == Stick::Left {
+                    keys.left_x = further(keys.left_x, placed.0);
+                    keys.left_y = further(keys.left_y, placed.1);
+                    (0.0, 0.0)
+                } else {
+                    placed
+                }
+            }
+            (Stack::Base(base, _), None) if !context.soft_menu => {
                 let look = Look::new(&mouse, base, aiming);
                 if camera::takes(now) {
                     self.speed.reset();
@@ -608,7 +634,6 @@ impl Input {
                 (0.0, 0.0)
             }
         };
-        let further = |a: f32, b: f32| if b.abs() > a.abs() { b } else { a };
         keys.right_x = further(keys.right_x, x);
         keys.right_y = further(keys.right_y, y);
     }

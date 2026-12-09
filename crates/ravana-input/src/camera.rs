@@ -7,9 +7,13 @@
 //! what came since. The game counts the player as looking around while
 //! the mouse moves, and in a vehicle the camera stays where the mouse put
 //! it, its swing back held, for as long as the recentre setting says.
-//! While the game's cameras stop asking, the mouse pushes the stick again.
+//! While the game's cameras stop asking, the mouse pushes the stick again,
+//! and so it does, unless `RAVANA_MOUSE_PUZZLES=0`, while the game draws a
+//! prompt for the right stick's movement, as its stick puzzles do, or keeps
+//! reading the pad while its cameras no longer ask for a turn.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use crate::context::Micros;
@@ -21,6 +25,16 @@ use crate::settings::{Mouse, Recentre};
 /// the mouse's motion: longer than a frame at the lowest frame rates and
 /// than the game's longest stalls.
 const LIVE: Micros = 2_000_000;
+
+/// How long after the game last drew a prompt for the right stick's
+/// movement the mouse still pushes the stick: the game draws a prompt
+/// shown again every frame.
+const PROMPT_LIVE: Micros = 400_000;
+
+/// How much later than its cameras last asked for a turn the game may read
+/// the pad before its cameras count as not looking: three frames at 30 a
+/// second.
+const IDLE: Micros = 100_000;
 
 /// The least zoom factor the game means; below it, or past
 /// [`GREATEST_ZOOM`], a factor counts as 1.
@@ -147,8 +161,9 @@ struct Shared {
     latch: Latch,
     /// When the game last asked for a turn.
     asked_at: Option<Micros>,
-    /// Whether the camera took the mouse's motion when last looked at.
-    taking: bool,
+    /// Whether the camera took the mouse's motion when last looked at,
+    /// and why not.
+    taking: Taking,
     /// The turn since the last report.
     report: Report,
     /// When the turn was last reported.
@@ -157,6 +172,10 @@ struct Shared {
 
 /// Whether the game's look input has Ravana's code after it.
 static HOOKED: AtomicBool = AtomicBool::new(false);
+
+/// When the game last drew a prompt for the right stick's movement, in
+/// microseconds; 0 for never.
+static PROMPT_AT: AtomicU64 = AtomicU64::new(0);
 
 /// The shared state.
 static SHARED: Mutex<Shared> = Mutex::new(Shared {
@@ -177,7 +196,7 @@ static SHARED: Mutex<Shared> = Mutex::new(Shared {
         },
     },
     asked_at: None,
-    taking: false,
+    taking: Taking::NotAsked,
     report: Report {
         counts: (0, 0),
         frames: 0,
@@ -299,22 +318,89 @@ impl Shared {
     }
 
     /// Whether the recentre setting holds a vehicle's camera where the mouse
-    /// put it at `now`, the look input `hooked` or not: while the camera
-    /// takes the motion, for ever when it never recentres, until the wait
-    /// after the mouse last moved when it does after one, never when the
-    /// game decides.
-    fn holds(&self, hooked: bool, now: Micros) -> bool {
-        self.takes(hooked, now) && self.held(now)
+    /// put it at `now`, the look input `hooked` or not, as `signs` say:
+    /// while the camera takes the motion, for ever when it never recentres,
+    /// until the wait after the mouse last moved when it does after one,
+    /// never when the game decides.
+    fn holds(&self, hooked: bool, now: Micros, signs: Signs) -> bool {
+        self.taking(hooked, now, signs) == Taking::Takes && self.held(now)
     }
 
     /// Whether the game's camera takes the mouse's motion at `now`, the
-    /// look input `hooked` or not.
-    fn takes(&self, hooked: bool, now: Micros) -> bool {
-        hooked
-            && self
-                .asked_at
-                .is_some_and(|at| now.saturating_sub(at) <= LIVE)
+    /// look input `hooked` or not, and why not: its cameras asked for a
+    /// turn in the last two seconds, and, as `signs` say, no prompt for the
+    /// right stick's movement shows and the game has not read the pad for
+    /// [`IDLE`] past its cameras' last ask.
+    fn taking(&self, hooked: bool, now: Micros, signs: Signs) -> Taking {
+        let Some(asked) = self
+            .asked_at
+            .filter(|&at| hooked && now.saturating_sub(at) <= LIVE)
+        else {
+            return Taking::NotAsked;
+        };
+        if !signs.puzzles {
+            return Taking::Takes;
+        }
+        if signs.prompt_at != 0 && now.saturating_sub(signs.prompt_at) <= PROMPT_LIVE {
+            return Taking::Prompt;
+        }
+        if signs.read_at.saturating_sub(asked) > IDLE {
+            return Taking::Idle;
+        }
+        Taking::Takes
     }
+}
+
+/// Whether the game's camera takes the mouse's motion, or why it does not.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Taking {
+    /// It takes it.
+    Takes,
+    /// Its look input has no code of Ravana's after it, or no camera asked
+    /// for a turn in the last two seconds.
+    NotAsked,
+    /// A prompt for the right stick's movement shows, as the game's stick
+    /// puzzles draw.
+    Prompt,
+    /// The game reads the pad while its cameras no longer ask for a turn.
+    Idle,
+}
+
+/// What besides its cameras' asking decides whether the game's camera
+/// takes the mouse's motion.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Signs {
+    /// When the game last read the pad, in microseconds.
+    read_at: Micros,
+    /// When the game last drew a prompt for the right stick's movement, in
+    /// microseconds; 0 for never.
+    prompt_at: Micros,
+    /// Whether prompts and the game's reads count, `RAVANA_MOUSE_PUZZLES`.
+    puzzles: bool,
+}
+
+/// Whether a prompt for the right stick's movement, or the game reading the
+/// pad while its cameras do not ask, hands the mouse to the stick:
+/// `RAVANA_MOUSE_PUZZLES`, on unless 0.
+fn puzzles() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("RAVANA_MOUSE_PUZZLES").is_none_or(|value| value != "0"))
+}
+
+/// The signs as they stand now.
+fn signs() -> Signs {
+    Signs {
+        read_at: crate::gameinput::delivery().at,
+        prompt_at: PROMPT_AT.load(Ordering::Acquire),
+        puzzles: puzzles(),
+    }
+}
+
+/// Notes that the game drew a prompt for the right stick's movement: for
+/// 0.4 seconds after, the mouse pushes the right stick, as the game's
+/// stick puzzles read it, rather than turning the camera.
+pub fn stick_prompt() {
+    PROMPT_AT.store(crate::gameinput::now().max(1), Ordering::Release);
 }
 
 /// Has the input system know the game's look input has Ravana's code after
@@ -325,20 +411,33 @@ pub fn hooked() {
 }
 
 /// Whether the game's camera takes the mouse's motion at `now`: its look
-/// input has Ravana's code after it, and a camera asked for a turn in the
-/// last two seconds. The change either way is logged.
+/// input has Ravana's code after it, a camera asked for a turn in the last
+/// two seconds, no prompt for the right stick's movement shows, and the
+/// game does not read the pad on while its cameras stopped asking. Each
+/// change is logged with its reason.
 pub(crate) fn takes(now: Micros) -> bool {
     let mut shared = shared();
-    let taking = shared.takes(HOOKED.load(Ordering::Acquire), now);
+    let taking = shared.taking(HOOKED.load(Ordering::Acquire), now, signs());
     let changed = taking != shared.taking;
     shared.taking = taking;
     drop(shared);
-    if changed && taking {
-        tracing::info!(target: "input", "the game's camera takes the mouse's motion, one to one");
-    } else if changed {
-        tracing::info!(target: "input", "the game's camera stopped asking for a turn; the mouse pushes the stick");
+    if changed {
+        match taking {
+            Taking::Takes => {
+                tracing::info!(target: "input", "the game's camera takes the mouse's motion, one to one");
+            }
+            Taking::NotAsked => {
+                tracing::info!(target: "input", "the game's camera stopped asking for a turn; the mouse pushes the stick");
+            }
+            Taking::Prompt => {
+                tracing::info!(target: "input", "a prompt for the right stick shows; the mouse pushes the stick");
+            }
+            Taking::Idle => {
+                tracing::info!(target: "input", "the game reads the pad while its camera does not look; the mouse pushes the stick");
+            }
+        }
     }
-    taking
+    taking == Taking::Takes
 }
 
 /// Adds the motion `(dx, dy)`, right and down, at `now`, as `look` turns,
@@ -363,7 +462,12 @@ pub fn take(block: usize, frame: Option<u32>) -> Turn {
 /// swing back held: called by Ravana's code in place of the swing back, on
 /// the game's thread.
 pub fn holds() -> bool {
-    shared().holds(HOOKED.load(Ordering::Acquire), crate::gameinput::now())
+    let signs = signs();
+    shared().holds(
+        HOOKED.load(Ordering::Acquire),
+        crate::gameinput::now(),
+        signs,
+    )
 }
 
 /// Notes the turn a camera was given, `heading` and `pitch` in radians
@@ -400,7 +504,10 @@ pub(crate) fn report(now: Micros, trace: bool) {
 
 #[cfg(test)]
 mod tests {
-    use super::{Hold, LIVE, Shared, Turn, clear, feed, hooked, report, take, takes, turned};
+    use super::{
+        Hold, IDLE, LIVE, PROMPT_LIVE, Shared, Signs, Taking, Turn, clear, feed, hooked, report,
+        take, takes, turned,
+    };
     use crate::layer::Layer;
     use crate::motion::Look;
     use crate::settings::{Mouse, Recentre};
@@ -415,7 +522,7 @@ mod tests {
             zoom_slows: true,
             latch: super::Latch::default(),
             asked_at: None,
-            taking: false,
+            taking: Taking::NotAsked,
             report: super::Report::default(),
             reported_at: 0,
         }
@@ -569,7 +676,7 @@ mod tests {
             let mut shared = fresh();
             shared.take(0x1000, Some(1), 1_000_000);
             shared.feed((5, 0), look, (layer, &mouse), 1_000_000);
-            shared.holds(true, 1_000_000 + after)
+            shared.holds(true, 1_000_000 + after, Signs::default())
         };
         assert!(held(Recentre::AfterIdle, Layer::Driving, 1_000_000));
         assert!(!held(Recentre::AfterIdle, Layer::Driving, 1_600_000));
@@ -589,9 +696,10 @@ mod tests {
             (Layer::Driving, &mouse),
             1_000,
         );
-        assert!(shared.holds(true, 2_000) && !shared.holds(false, 2_000));
+        let signs = Signs::default();
+        assert!(shared.holds(true, 2_000, signs) && !shared.holds(false, 2_000, signs));
         shared.clear();
-        assert!(!shared.holds(true, 3_000));
+        assert!(!shared.holds(true, 3_000, signs));
     }
 
     /// The camera takes the motion only once hooked and while it asked in
@@ -600,11 +708,14 @@ mod tests {
     fn the_camera_takes_while_it_asks() {
         let (look, mouse) = on_foot();
         let mut shared = fresh();
-        assert!(!shared.takes(true, 1_000));
+        let takes = |shared: &Shared, hooked, now| {
+            shared.taking(hooked, now, Signs::default()) == Taking::Takes
+        };
+        assert!(!takes(&shared, true, 1_000));
         shared.take(0x1000, Some(1), 1_000);
-        assert!(shared.takes(true, 1_000 + LIVE));
-        assert!(!shared.takes(false, 1_000));
-        assert!(!shared.takes(true, 2_000 + LIVE));
+        assert!(takes(&shared, true, 1_000 + LIVE));
+        assert!(!takes(&shared, false, 1_000));
+        assert!(!takes(&shared, true, 2_000 + LIVE));
         shared.feed((100, 0), look, (Layer::OnFoot, &mouse), 3_000);
         shared.clear();
         assert!(!shared.take(0x1000, Some(2), 4_000).turns());
@@ -629,6 +740,65 @@ mod tests {
         clear();
         assert!(!take(0x1000, Some(3)).turns());
         report(now + 2 * super::REPORT, true);
+    }
+
+    /// While a prompt for the right stick's movement was drawn in the last
+    /// [`PROMPT_LIVE`], the mouse pushes the stick, as the game's stick
+    /// puzzles read it; the camera takes it again once the prompt is gone,
+    /// and always with the puzzles switched off.
+    #[test]
+    fn a_stick_prompt_hands_the_mouse_to_the_stick() {
+        let mut shared = fresh();
+        shared.take(0x1000, Some(1), 1_000_000);
+        let signs = |prompt_at| Signs {
+            read_at: 1_000_000,
+            prompt_at,
+            puzzles: true,
+        };
+        assert_eq!(shared.taking(true, 1_010_000, signs(0)), Taking::Takes);
+        assert_eq!(
+            shared.taking(true, 1_010_000, signs(1_000_000)),
+            Taking::Prompt
+        );
+        assert_eq!(
+            shared.taking(true, 1_000_000 + PROMPT_LIVE, signs(1_000_000)),
+            Taking::Prompt
+        );
+        shared.take(0x1000, Some(2), 1_000_000 + PROMPT_LIVE);
+        assert_eq!(
+            shared.taking(true, 1_001_000 + PROMPT_LIVE, signs(1_000_000)),
+            Taking::Takes
+        );
+        let off = Signs {
+            puzzles: false,
+            ..signs(1_010_000)
+        };
+        assert_eq!(shared.taking(true, 1_010_000, off), Taking::Takes);
+    }
+
+    /// While the game reads the pad more than [`IDLE`] past its cameras'
+    /// last ask, the cameras count as not looking and the mouse pushes the
+    /// stick; a stalled game, reading nothing, keeps the camera, and so does
+    /// a read within [`IDLE`] of the ask.
+    #[test]
+    fn a_camera_that_stops_looking_hands_the_mouse_to_the_stick() {
+        let mut shared = fresh();
+        shared.take(0x1000, Some(1), 1_000_000);
+        let read = |read_at| Signs {
+            read_at,
+            prompt_at: 0,
+            puzzles: true,
+        };
+        assert_eq!(
+            shared.taking(true, 1_500_000, read(1_000_000 + IDLE)),
+            Taking::Takes
+        );
+        assert_eq!(
+            shared.taking(true, 1_500_000, read(1_001_000 + IDLE)),
+            Taking::Idle
+        );
+        assert_eq!(shared.taking(true, 1_500_000, read(900_000)), Taking::Takes);
+        assert!(!shared.holds(true, 1_500_000, read(1_001_000 + IDLE)));
     }
 
     /// The turn waiting never passes a whole turn each way.

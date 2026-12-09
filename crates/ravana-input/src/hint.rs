@@ -259,7 +259,7 @@ fn probe(input: &Input) -> Probe {
                 .find(|action| action.name == *name)
                 .and_then(|action| match action.target {
                     Target::Press(control, _) | Target::Axis(control) => Some(control),
-                    Target::Walk | Target::Nothing => None,
+                    Target::Walk | Target::Drag(_) | Target::Nothing => None,
                 });
         }
     }
@@ -310,7 +310,7 @@ fn action_key(
     let (control, kind) = match actions[index].target {
         Target::Press(control, Side::Hold) => (control, Kind::Hold),
         Target::Press(control, _) | Target::Axis(control) => (control, Kind::Tap),
-        Target::Walk | Target::Nothing => return None,
+        Target::Walk | Target::Drag(_) | Target::Nothing => return None,
     };
     let key = table.bound(layer, index).iter().copied().find(|key| {
         let output = match stack {

@@ -10,7 +10,7 @@ use anyhow::{Context as _, Result};
 use ravana_core::Config;
 use ravana_core::panel::{self, Mark, Piece, Tone};
 use ravana_core::sheet::{Row, Sheet};
-use ravana_input::action::Kind;
+use ravana_input::action::{Kind, Stick};
 use ravana_input::bindings::{Output, Table};
 use ravana_input::key::Key;
 use ravana_input::layer::{LAYERS, Layer, ViewButton};
@@ -110,6 +110,8 @@ fn does(output: Output) -> String {
         Output::Tap(control) => format!("{} tap", control.name()),
         Output::HoldOnly(control) => format!("{} hold", control.name()),
         Output::Walk => String::from("half the left stick"),
+        Output::Drag(Stick::Right) => String::from("drags the right stick"),
+        Output::Drag(Stick::Left) => String::from("drags the left stick"),
         Output::Nothing => String::from("nothing"),
     }
 }
@@ -358,7 +360,7 @@ pub(crate) mod tests {
 │ mouse     sensitivity 4.0 · aiming 1.0 · vehicles 1.0 · not inverted         │
 │ settings  none: the defaults apply                                           │
 ├──────────────────────────────────────────────────────────────────────────────┤
-│ √ on foot     32 actions · defaults · [controls.on_foot]                     │
+│ √ on foot     34 actions · defaults · [controls.on_foot]                     │
 │               view              V (View)                                     │
 │               holster           Tab (LB)                                     │
 │               loadout           Tab (LB)                                     │
@@ -390,6 +392,8 @@ pub(crate) mod tests {
 │               look_left         none                                         │
 │               look_right        none                                         │
 │               map               M (Menu)                                     │
+│               right_stick_drag  Mouse5 (drags the right stick)               │
+│               left_stick_drag   Mouse4 (drags the left stick)                │
 │               walk              none                                         │
 │               look              the mouse                                    │
 ├──────────────────────────────────────────────────────────────────────────────┤";
@@ -481,7 +485,7 @@ pub(crate) mod tests {
             r"settings  D:\Games\MyDump\ravana.toml · 1 change"
         )));
         assert!(lines.contains(&String::from(
-            "» on foot     32 actions · 1 changed · [controls.on_foot]"
+            "» on foot     34 actions · 1 changed · [controls.on_foot]"
         )));
         assert!(lines.contains(&String::from(
             "              jump              Space (A) · Mouse4 (A)  changed"

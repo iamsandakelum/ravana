@@ -8,7 +8,7 @@
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
 
-use crate::action::{self, ALL_CONTROLS, Action, CONTROLS, Control, Kind, Side, Target};
+use crate::action::{self, ALL_CONTROLS, Action, CONTROLS, Control, Kind, Side, Stick, Target};
 use crate::defaults;
 use crate::key::{self, KEYS, Key};
 use crate::layer::{self, Inherit, LAYERS, Layer, STACKS, Stack};
@@ -29,6 +29,8 @@ pub enum Output {
     Axis(Control),
     /// Halves how far keys push the left stick while held.
     Walk,
+    /// While held, the mouse moves the stick instead of the camera.
+    Drag(Stick),
     /// Nothing: the key is swallowed.
     Nothing,
 }
@@ -53,7 +55,7 @@ impl Output {
             | Self::Tap(control)
             | Self::HoldOnly(control)
             | Self::Axis(control) => Some(control),
-            Self::Walk | Self::Nothing => None,
+            Self::Walk | Self::Drag(_) | Self::Nothing => None,
         }
     }
 }
@@ -426,7 +428,9 @@ fn check_change(change: &Change, actions: &[Action], problems: &mut Vec<Problem>
 }
 
 /// The keys of `layer`'s `action`: as `changes` say, else the default,
-/// else inherited from the parent layer.
+/// else inherited from the parent layer. A stick drag's default or
+/// inherited keys leave out any key `changes` bind in the layer or a layer
+/// it inherits from, so a file that already uses a mouse button keeps it.
 fn keys_of(
     layer: Layer,
     action: &Action,
@@ -440,6 +444,27 @@ fn keys_of(
     {
         return change.keys.iter().map(|(key, _)| *key).collect();
     }
+    let mut keys = given_keys(layer, action, actions, resolved);
+    if matches!(action.target, Target::Drag(_)) {
+        keys.retain(|key| {
+            !lineage(layer).any(|bound_in| {
+                changes.iter().any(|change| {
+                    change.layer == bound_in && change.keys.iter().any(|(bound, _)| bound == key)
+                })
+            })
+        });
+    }
+    keys
+}
+
+/// The keys of `layer`'s `action` the file does not change: the default,
+/// else inherited from the parent layer.
+fn given_keys(
+    layer: Layer,
+    action: &Action,
+    actions: &[Vec<Action>],
+    resolved: &[Resolved],
+) -> Vec<Key> {
     if let Some((_, names)) = defaults::of(layer)
         .iter()
         .find(|(name, _)| *name == action.name)
@@ -623,6 +648,7 @@ fn outputs_of(
             Target::Press(control, _) => press(layer, layout, control, &bound),
             Target::Axis(control) => Output::Axis(control),
             Target::Walk => Output::Walk,
+            Target::Drag(stick) => Output::Drag(stick),
             Target::Nothing => Output::Nothing,
         };
         if key.is_wheel() && matches!(output, Output::HoldOnly(_)) {

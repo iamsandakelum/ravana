@@ -243,6 +243,9 @@ pub struct Mapper {
     /// Whether the next step lets go of every control no key holds at
     /// once, the window having lost the keyboard and mouse.
     at_once: bool,
+    /// The stick a held drag key has the mouse move, the right one when
+    /// both are held.
+    dragging: Option<Stick>,
 }
 
 impl Default for Mapper {
@@ -257,6 +260,7 @@ impl Default for Mapper {
             fired: None,
             presses: 0,
             at_once: false,
+            dragging: None,
         }
     }
 }
@@ -311,7 +315,9 @@ const fn situation(stack: Stack) -> (Layer, bool) {
 const fn analog(output: Output) -> bool {
     matches!(
         output,
-        Output::Axis(_) | Output::Button(Control::LeftTrigger | Control::RightTrigger)
+        Output::Axis(_)
+            | Output::Drag(_)
+            | Output::Button(Control::LeftTrigger | Control::RightTrigger)
     )
 }
 
@@ -339,6 +345,7 @@ impl Mapper {
         let mut reached = [false; CONTROLS];
         let mut sticks = [Pushes::default(); 2];
         let mut walk = false;
+        let mut dragging = None;
         for (index, state) in self.keys.iter().enumerate() {
             if !state.down || state.arms_at.is_some() {
                 continue;
@@ -366,9 +373,13 @@ impl Mapper {
                     }
                 }
                 Some(Output::Walk) => walk = true,
+                Some(Output::Drag(stick)) => {
+                    dragging = dragging.max(Some(stick == Stick::Right));
+                }
                 _ => {}
             }
         }
+        self.dragging = dragging.map(|right| if right { Stick::Right } else { Stick::Left });
         if BOTH_STICKS.iter().all(|stick| reached[stick.index()]) {
             for stick in BOTH_STICKS {
                 held[stick.index()] = true;
@@ -499,7 +510,7 @@ impl Mapper {
                 presser.owe(now);
                 presser.hold_until = presser.hold_until.max(now + micros(hold) + FRAME);
             }
-            Output::Axis(_) | Output::Walk | Output::Nothing => {}
+            Output::Axis(_) | Output::Walk | Output::Drag(_) | Output::Nothing => {}
         }
     }
 
@@ -569,6 +580,13 @@ impl Mapper {
     pub fn release_all(&mut self) {
         self.keys.fill(KeyState::UP);
         self.aiming = None;
+    }
+
+    /// The stick a drag key held at the last step has the mouse move: the
+    /// right one when keys of both are held.
+    #[must_use]
+    pub(crate) const fn dragging(&self) -> Option<Stick> {
+        self.dragging
     }
 
     /// Has the next step let go at once of every control the keys no
