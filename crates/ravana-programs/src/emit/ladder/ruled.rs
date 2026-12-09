@@ -23,14 +23,17 @@ pub(super) enum Ruled {
     LocalFirst,
 }
 
-/// The programs widened before any other form: the hair shadow masks, the
-/// irradiance cache's two shades, the local lights' transmission tiles,
-/// the light atlas sprites, the sky probe fallbacks, the light clusters,
-/// the six tiled shadow renderers whose wave-wide tests pick one filter
-/// for a block, and the triangle heap's relocations, whose scan reads the
-/// whole group's counts; then the seven other tiled cascade and misc
-/// shadow renderers, whose local forms are not exact, so that every tile
-/// of the sun's shadow takes its filter as the console does; then the
+/// The programs widened before any other form: the shadow masks, hair
+/// only, plain and traced, whose 64 lanes make one tile's box and test
+/// its list together, the irradiance cache's two shades, the local
+/// lights' transmission tiles, the light atlas sprites, the sky probe
+/// fallbacks, the light clusters, the six tiled shadow renderers whose
+/// wave-wide tests pick one filter for a block, and the triangle heap's
+/// relocations, whose scan reads the whole group's counts; then the seven
+/// other tiled cascade and misc shadow renderers, whose local forms are
+/// not exact, so that every tile of the sun's shadow takes its filter as
+/// the console does, and the checkerboard misc renderer, whose wave-wide
+/// counts choose a tile's further depth samples; then the
 /// programs of the whole-wave table whose local forms are not exact and
 /// whose lanes choose a whole tile's, cell's or box's result: the shadow
 /// cascades' two tile clears, the traced shadows' tile classification and
@@ -43,8 +46,10 @@ pub(super) enum Ruled {
 /// two fire resolves and the four liquid trail decal spawns. The table's
 /// distant vehicle light culls and lens flare scans, which choose sprites
 /// and no tile, take the order every other program takes.
-const WAVE_FIRST: [u64; 49] = [
+const WAVE_FIRST: [u64; 52] = [
     0x0A5E_CFEE_6B79_E13B,
+    0xBC76_C37F_9FA3_672B,
+    0x12B0_005A_30BC_18A9,
     0xA53A_7977_FE76_2268,
     0xBE14_E72D_8636_2031,
     0x6F22_5B64_1C5B_0708,
@@ -65,6 +70,7 @@ const WAVE_FIRST: [u64; 49] = [
     0xABD7_A221_0689_8C66,
     0x1D44_A723_BDEB_BF27,
     0xB4B0_4272_3270_7598,
+    0x804B_342C_B4B9_D1E9,
     0xEAB9_6ED5_D168_4967,
     0x0C02_8454_B585_43F0,
     0x2620_6188_6907_2A85,
@@ -140,14 +146,15 @@ const OWN_BARRIERS: [(u64, u32); 2] =
 /// form unless lane pairs are switched off: the tiled shadow renderers
 /// widened first with them off, two or four console waves a group using
 /// no LDS, whose wave-wide tests pick one filter for a block: the six the
-/// spec runs so, then the seven other cascade and misc renderers; then
+/// spec runs so, then the seven other cascade and misc renderers and the
+/// checkerboard misc renderer; then
 /// eight widened programs of one console wave a group that run faster so
 /// on the card: the two light clusterings, the two ray bin offsets, the
 /// diffusion and density gathers, the water's optical depth and the BVH
 /// fallback of the indirect light; then the raster shadows' tile clear,
 /// four console waves a group sharing memory, and the shadow masks that
 /// sample hair on screen, one console wave a group sharing memory.
-const LANE_PAIRS: [u64; 23] = [
+const LANE_PAIRS: [u64; 24] = [
     0xF133_E35E_FED2_A48A,
     0x20B7_8EE1_2ECD_B57D,
     0xCE79_E9EB_A7AE_0348,
@@ -161,6 +168,7 @@ const LANE_PAIRS: [u64; 23] = [
     0xABD7_A221_0689_8C66,
     0x1D44_A723_BDEB_BF27,
     0xB4B0_4272_3270_7598,
+    0x804B_342C_B4B9_D1E9,
     0xD3E5_B737_EA7C_C150,
     0x55D2_BCE9_1EC9_ABCC,
     0x2809_DB6C_31DE_483D,
@@ -309,6 +317,8 @@ mod tests {
         assert!(lane_paired(0xBE6C_E5D8_49D5_1127));
         assert!(lane_paired(0x191E_CAED_66EE_A3B1));
         assert_eq!(ruled(0xF133_E35E_FED2_A48A), Some(Ruled::WaveFirst));
+        assert!(lane_paired(0x804B_342C_B4B9_D1E9));
+        assert_eq!(ruled(0x804B_342C_B4B9_D1E9), Some(Ruled::WaveFirst));
         assert!(lane_paired(0xD3E5_B737_EA7C_C150));
         assert!(lane_paired(0xF8F7_1293_0C60_6707));
         assert!(lane_paired(0x0C02_8454_B585_43F0));
@@ -336,6 +346,8 @@ mod tests {
         assert_eq!(ruled(0x1AA2_47ED_3653_B616), Some(Ruled::LocalFirst));
         assert_eq!(ruled(0x191E_CAED_66EE_A3B1), Some(Ruled::WaveFirst));
         assert_eq!(ruled(0xBAD0_1F53_F532_48E5), Some(Ruled::WaveFirst));
+        assert_eq!(ruled(0xBC76_C37F_9FA3_672B), Some(Ruled::WaveFirst));
+        assert_eq!(ruled(0x12B0_005A_30BC_18A9), Some(Ruled::WaveFirst));
         assert_eq!(ruled(0x3C19_6D81_ECA7_FF15), None);
     }
 }
