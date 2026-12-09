@@ -77,6 +77,14 @@ static QUEUED: Whole<4> = Whole::new();
 /// Milliseconds per frame spent inside `ExecuteCommandLists`.
 static EXECUTES: Whole<1> = Whole::new();
 
+/// Lead-in staging per frame: milliseconds, checks on the wide helpers,
+/// and the longest check of the second in milliseconds.
+static STAGING: Whole<3> = Whole::new();
+
+/// Staging checks per frame: milliseconds in the write-log check, and
+/// milliseconds reading and staging.
+static CHECKS: Whole<2> = Whole::new();
+
 /// The read-back objects' landings a frame and their milliseconds, then
 /// the closes of locks on them the game's threads judged a frame and their
 /// milliseconds.
@@ -284,6 +292,23 @@ pub fn queued_second((queued, title, leads): (f64, f64, f64), calls: f64) {
     }
 }
 
+/// Takes the lead-in staging milliseconds per frame `ms`, the checks per
+/// frame on the wide helpers `checks`, and the longest check of the
+/// second in milliseconds `longest`.
+pub fn staging_second(ms: f64, checks: f64, longest: f64) {
+    if super::figures_shown() {
+        STAGING.write(&[ms, checks, longest]);
+    }
+}
+
+/// Takes the staging checks' milliseconds per frame in the write-log
+/// check `due_ms` and reading and staging `stage_ms`.
+pub fn checks_second(due_ms: f64, stage_ms: f64) {
+    if super::figures_shown() {
+        CHECKS.write(&[due_ms, stage_ms]);
+    }
+}
+
 /// Takes the milliseconds per frame spent inside `ExecuteCommandLists`.
 pub fn executes_second(ms: f64) {
     if super::figures_shown() {
@@ -471,6 +496,21 @@ pub(super) struct Passes {
     pub everywhere: f64,
 }
 
+/// Lead-in staging, per frame.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub(super) struct Staging {
+    /// Milliseconds staging.
+    pub ms: f64,
+    /// Checks on the wide helpers.
+    pub checks: f64,
+    /// The longest check of the second, in milliseconds.
+    pub longest: f64,
+    /// Milliseconds in the write-log check; 0 until told.
+    pub due_ms: f64,
+    /// Milliseconds reading and staging; 0 until told.
+    pub stage_ms: f64,
+}
+
 /// Lists queued and queue calls, per frame.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub(super) struct Queued {
@@ -602,6 +642,8 @@ pub(super) struct Told {
     pub closes: Option<Closes>,
     /// Lists queued and queue calls.
     pub queued: Option<Queued>,
+    /// Lead-in staging.
+    pub staging: Option<Staging>,
     /// The read-back objects' landings.
     pub landings: Option<Landings>,
     /// The relay's landing of flights.
@@ -675,6 +717,16 @@ pub(super) fn gather() -> Told {
             leads,
             calls,
             call_ms: EXECUTES.read().map_or(0.0, |[ms]| ms),
+        }),
+        staging: STAGING.read().map(|[ms, checks, longest]| {
+            let [due_ms, stage_ms] = CHECKS.read().unwrap_or([0.0, 0.0]);
+            Staging {
+                ms,
+                checks,
+                longest,
+                due_ms,
+                stage_ms,
+            }
         }),
         landings: LANDINGS
             .read()

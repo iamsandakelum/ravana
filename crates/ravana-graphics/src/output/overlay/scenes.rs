@@ -18,7 +18,7 @@ use super::sheets::Output;
 use super::status::{self, History, Sources};
 use super::told::{
     Asked, Closes, Detail, Holds, KeptHeaps, Landings, Pacing, Passes, Queued, Queues, Rays, Relay,
-    Scratch, Sends, Staged, Standing, States, Sweep, Told, Watch,
+    Scratch, Sends, Staged, Staging, Standing, States, Sweep, Told, Watch,
 };
 use crate::output::costs::{PARTS, Part};
 use crate::output::shapes::{Plane, Shapes};
@@ -69,6 +69,32 @@ pub(super) fn second() -> Second {
     }
 }
 
+/// The buffer objects' closes the scenes show.
+const CLOSES_TOLD: Closes = Closes {
+    aside: 68.2,
+    helper_ms: 6.1,
+    game_ms: 0.4,
+    line_ms: 0.6,
+};
+
+/// The lead-in staging the scenes show.
+const STAGING_TOLD: Staging = Staging {
+    ms: 9.1,
+    checks: 24.1,
+    longest: 6.6,
+    due_ms: 6.2,
+    stage_ms: 0.9,
+};
+
+/// The lists queued the scenes show.
+const QUEUED_TOLD: Queued = Queued {
+    all: 236.4,
+    title: 151.5,
+    leads: 49.3,
+    calls: 32.3,
+    call_ms: 0.8,
+};
+
 /// What the lines beside the meter's told: most spans covered by the
 /// questions asked ahead, a fifth of the runs on the second queue, a
 /// hold's workers making pipelines, slots on their old pictures, streamed
@@ -118,19 +144,9 @@ pub(super) const fn told() -> Told {
             slots: 45_757.0,
             everywhere: 0.4,
         }),
-        closes: Some(Closes {
-            aside: 68.2,
-            helper_ms: 6.1,
-            game_ms: 0.4,
-            line_ms: 0.6,
-        }),
-        queued: Some(Queued {
-            all: 236.4,
-            title: 151.5,
-            leads: 49.3,
-            calls: 32.3,
-            call_ms: 0.8,
-        }),
+        closes: Some(CLOSES_TOLD),
+        staging: Some(STAGING_TOLD),
+        queued: Some(QUEUED_TOLD),
         landings: Some(Landings {
             count: 20.4,
             ms: 1.3,

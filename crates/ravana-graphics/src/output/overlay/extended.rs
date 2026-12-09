@@ -39,7 +39,7 @@ use super::panel::{
 };
 use super::screen::Screen;
 use super::told::{
-    Asked, Detail, Holds, KeptHeaps, Pacing, Queued, Queues, Rays, Scratch, Sends, Staged,
+    Asked, Detail, Holds, KeptHeaps, Pacing, Queued, Queues, Rays, Scratch, Sends, Staged, Staging,
     Standing, States, Sweep, Told, WHY_NAMES,
 };
 use crate::output::costs::PARTS;
@@ -474,12 +474,15 @@ fn detail_value(detail: Detail) -> Vec<Span> {
 /// ember when long, and the share of the spans the questions asked ahead
 /// covered with the time waited for their answers, `asked`, where told.
 /// Then the lists queued per frame with the title lists and lead-ins
-/// among them, and the queue calls with their time, from `queued`.
+/// among them, and the queue calls with their time, from `queued`. Then
+/// the lead-in staging time with its checks and the longest check, and the
+/// checks' time in the write-log check and in reading and staging, from
+/// `staging`.
 fn line(
     panel: &mut Panel,
     line: &Line,
     frame: f64,
-    (asked, queued): (Option<Asked>, Option<Queued>),
+    (asked, queued, staging): (Option<Asked>, Option<Queued>, Option<Staging>),
 ) {
     panel.heading("SUBMISSION LINE");
     let named: f64 = line.kinds.iter().sum();
@@ -547,6 +550,26 @@ fn line(
         )
     });
     panel.row("QUEUE CALLS", calls);
+    let staged = staging.map_or_else(dash, |staging| {
+        value(
+            &format!("{:.1}", staging.ms),
+            VALUE,
+            &format!(
+                " MS · {} CHECKS · LONGEST {:.1} MS",
+                count(staging.checks),
+                staging.longest
+            ),
+        )
+    });
+    panel.row("LEAD-IN STAGING", staged);
+    let checks = staging.map_or_else(dash, |staging| {
+        value(
+            &format!("{:.1}", staging.due_ms),
+            VALUE,
+            &format!(" MS DUE · {:.1} MS STAGING", staging.stage_ms),
+        )
+    });
+    panel.row("STAGING CHECKS", checks);
 }
 
 /// Adds the host's two queues: a bar of their runs, the runs a frame on
@@ -893,7 +916,12 @@ pub(super) fn panel(figures: &Figures, beside: &[String]) -> Panel {
     if let Some(submission) = figures.line {
         panel.rank(RANKS[1]);
         let frame = figures.frame.unwrap_or(second.frame);
-        line(&mut panel, &submission, frame, (told.asked, told.queued));
+        line(
+            &mut panel,
+            &submission,
+            frame,
+            (told.asked, told.queued, told.staging),
+        );
     }
     if told.watch.is_some()
         || told.passes.is_some()
@@ -1478,6 +1506,31 @@ mod tests {
         assert!(!titles(&panel(&figures(), &[])).contains(&String::from("OFF THE LINE")));
     }
 
+    /// The submission line shows the lists queued per frame with the title
+    /// lists and lead-ins, the queue calls with their time, the lead-in
+    /// staging with its checks and the longest check, and the checks' time
+    /// in the write-log check and in staging.
+    #[test]
+    fn shows_the_lists_queued_and_the_staging() {
+        let panel = panel(&told_figures(), &[]);
+        assert_eq!(
+            joined(right_of(&panel, "LISTS A FRAME")),
+            "236 · 152 TITLE · 49 LEAD-INS"
+        );
+        assert_eq!(
+            joined(right_of(&panel, "QUEUE CALLS")),
+            "32.3 A FRAME · 0.8 MS"
+        );
+        assert_eq!(
+            joined(right_of(&panel, "LEAD-IN STAGING")),
+            "9.1 MS · 24 CHECKS · LONGEST 6.6 MS"
+        );
+        assert_eq!(
+            joined(right_of(&panel, "STAGING CHECKS")),
+            "6.2 MS DUE · 0.9 MS STAGING"
+        );
+    }
+
     /// What the lines beside the meter's told: a bar of the line thread's
     /// time by kind against the frame, its work outside them last; the share
     /// the questions asked ahead covered; the two queues as a bar of their
@@ -1517,14 +1570,6 @@ mod tests {
         assert_eq!(
             joined(right_of(&panel, "ASKED AHEAD")),
             "87% COVERED · 0.4 MS WAITED"
-        );
-        assert_eq!(
-            joined(right_of(&panel, "LISTS A FRAME")),
-            "236 · 152 TITLE · 49 LEAD-INS"
-        );
-        assert_eq!(
-            joined(right_of(&panel, "QUEUE CALLS")),
-            "32.3 A FRAME · 0.8 MS"
         );
         assert_eq!(bar_under(&panel, "ASYNC COMPUTE"), ["MAIN", "SECOND"]);
         assert_eq!(
