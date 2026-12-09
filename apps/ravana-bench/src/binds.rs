@@ -6,11 +6,12 @@
 use std::hint::black_box;
 use std::time::{Duration, Instant};
 
-use ravana_graphics::descriptor::pc::constant_view;
+use ravana_graphics::descriptor::pc::{Rests, constant_view};
 use ravana_graphics::descriptor::record::{self, VIEW_TAG};
 use ravana_graphics::descriptor::table;
 use ravana_graphics::descriptor::view::TitleView;
 use ravana_graphics::descriptor::write::view_at;
+use ravana_graphics::draw::tables::Readied;
 
 /// How many times each way is timed. The median is printed.
 const ROUNDS: usize = 101;
@@ -24,6 +25,13 @@ const SLOTS: usize = 64;
 /// The bytes between two slots of a title heap.
 const SLOT_BYTES: usize = 32;
 
+/// How many binds of the table one readied round times. Each follows a
+/// texture state change.
+const BINDS: usize = 20_000;
+
+/// How many times each readied way is timed. The median is printed.
+const READIED_ROUNDS: usize = 11;
+
 /// Runs the benchmark.
 pub(crate) fn run() {
     let slots = filled_slots();
@@ -36,6 +44,11 @@ pub(crate) fn run() {
         "table records readied: {:.1} ns per entry before, {:.1} ns with RAVANA_RECORDS_ONCE",
         per_entry(before),
         per_entry(after),
+    );
+    let (old, old_again) = readied_median(&handles, false);
+    let (new, new_again) = readied_median(&handles, true);
+    println!(
+        "readied binds after a texture state change: {old:.1} ns per bind and {old_again:.0} of {SLOTS} entries readied again before, {new:.1} ns and {new_again:.0} with RAVANA_READY_BY_KIND",
     );
     drop(slots);
 }
@@ -132,4 +145,47 @@ fn median(mut round: impl FnMut() -> Duration) -> Duration {
 fn per_entry(spent: Duration) -> f64 {
     let entries = f64::from(u32::try_from(PASSES * SLOTS).unwrap_or(u32::MAX));
     spent.as_secs_f64() * 1e9 / entries
+}
+
+/// Times [`BINDS`] binds of the table at `handles`, readied by kind as
+/// `by_kind` says. Before each bind the stamp's first word, the list's
+/// texture state changes, moves on and the rest stay. An entry that is not
+/// readied is decoded again and noted: one in four as a texture view, the
+/// rest as views of title memory. Returns the time and how many entries
+/// were readied again.
+fn readied_binds(handles: &[usize], by_kind: bool) -> (Duration, usize) {
+    let mut readied = Readied::default();
+    let mut again = 0;
+    let began = Instant::now();
+    for bind in 0..BINDS {
+        let stamp = [u64::try_from(bind).unwrap_or(0) + 1, 2, 3, 4];
+        for (entry, &handle) in handles.iter().enumerate() {
+            let words = unsafe { record::read(handle, VIEW_TAG) };
+            let key = words.map_or(0, |(i, g)| u64::from(g) << 32 | u64::from(i));
+            if readied.again(stamp, (key, false), by_kind).is_none() {
+                again += 1;
+                black_box(words.and_then(|(i, g)| table::decode(i, g)));
+                let rests = if entry % 4 == 3 {
+                    Rests::Textures
+                } else {
+                    Rests::Memory
+                };
+                readied.rests((key, false), rests);
+            }
+        }
+    }
+    (began.elapsed(), again)
+}
+
+/// The median of [`READIED_ROUNDS`] rounds of [`readied_binds`]: the
+/// nanoseconds per bind, and the entries readied again per bind.
+fn readied_median(handles: &[usize], by_kind: bool) -> (f64, f64) {
+    let mut rounds: Vec<(Duration, usize)> = (0..READIED_ROUNDS)
+        .map(|_| readied_binds(handles, by_kind))
+        .collect();
+    rounds.sort_unstable();
+    let (spent, again) = rounds[READIED_ROUNDS / 2];
+    let binds = f64::from(u32::try_from(BINDS).unwrap_or(u32::MAX));
+    let again = f64::from(u32::try_from(again).unwrap_or(u32::MAX));
+    (spent.as_secs_f64() * 1e9 / binds, again / binds)
 }

@@ -1772,6 +1772,17 @@ pub const SHADER_READ: u32 = 0x40 | 0x80;
 /// The unordered-access state.
 pub const UNORDERED_ACCESS: u32 = 0x8;
 
+/// What a readied view depends on besides title memory, the memory table
+/// and slots rebuilt by events. Constant and buffer views depend on nothing
+/// more. Texture views also depend on the list's texture state changes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Rests {
+    /// Title memory only.
+    Memory,
+    /// The list's texture state changes too.
+    Textures,
+}
+
 /// Makes the view in slot `slot` of the title heap `heap` readable by the
 /// commands of `list`, spec 06 3.6.5 at its plainest: a constant view's
 /// range, and the whole buffer behind a buffer view, asked to be brought
@@ -1780,10 +1791,17 @@ pub const UNORDERED_ACCESS: u32 = 0x8;
 /// shader-resource view of a texture asks for the texture's upload and
 /// wants its copy in the shader-read states; an unordered view of a
 /// texture marks its copy written by the card and wants it in unordered
-/// access. Nothing for a slot with no view, or a view of nothing.
-pub fn readable(host: &Host, list: &mut HostList, heap: &DescriptorHeap, slot: u32, stores: bool) {
+/// access. Nothing for a slot with no view, or a view of nothing. Returns
+/// what the readied view depends on.
+pub fn readable(
+    host: &Host,
+    list: &mut HostList,
+    heap: &DescriptorHeap,
+    slot: u32,
+    stores: bool,
+) -> Rests {
     let Some(handle) = heap.handle(slot) else {
-        return;
+        return Rests::Memory;
     };
     readable_view(
         host,
@@ -1791,47 +1809,45 @@ pub fn readable(host: &Host, list: &mut HostList, heap: &DescriptorHeap, slot: u
         (heap, slot),
         unsafe { view_at(handle) }.as_ref(),
         stores,
-    );
+    )
 }
 
 /// Makes `view`, the decoded view of the record in slot `slot` of `heap`,
 /// readable by the commands of `list`, as [`readable`] does. Does nothing
-/// for `None`.
+/// for `None`. Returns what the readied view depends on.
 pub fn readable_view(
     host: &Host,
     list: &mut HostList,
     (heap, slot): (&DescriptorHeap, u32),
     view: Option<&TitleView>,
     stores: bool,
-) {
+) -> Rests {
     match view {
         Some(&TitleView::Constant { address, size }) => {
             list.find(host, address, u64::from(size));
+            Rests::Memory
         }
         Some(&TitleView::Resource {
             resource,
             description,
-        }) => unsafe {
-            read_resource(host, list, resource, description, None);
-        },
+        }) => unsafe { read_resource(host, list, resource, description, None) },
         Some(&TitleView::Unordered {
             resource,
             description,
             ..
-        }) => unsafe {
-            read_resource(host, list, resource, description, Some(stores));
-        },
+        }) => unsafe { read_resource(host, list, resource, description, Some(stores)) },
         Some(TitleView::Placed { resource, view, .. })
             if tokens::is_token(placed_address(view)) && resource[0] != 1 =>
         {
             read_token(list, heap, slot);
+            Rests::Textures
         }
         Some(TitleView::Placed {
             unordered,
             resource,
             view,
         }) => read_placed(host, list, resource, view, unordered.then_some(stores)),
-        _ => {}
+        _ => Rests::Memory,
     }
 }
 
@@ -1912,47 +1928,49 @@ fn read_token(list: &mut HostList, heap: &DescriptorHeap, slot: u32) {
 /// of its copy over the width its resource words give, the view's first
 /// ten words saying which copy an unordered one writes, a texture the
 /// registry serves held for the list with no upload asked, and any other
-/// texture through the resource object standing for it.
+/// texture through the resource object standing for it. Returns
+/// [`Rests::Memory`] for buffer memory and [`Rests::Textures`] otherwise.
 fn read_placed(
     host: &Host,
     list: &mut HostList,
     resource: &[u32; 14],
     view: &[u32; 16],
     unordered: Option<bool>,
-) {
+) -> Rests {
     let address = placed_address(view);
     if resource[0] == 1 {
         let width = u64::from(resource[4]) | u64::from(resource[5]) << 32;
         let mut words = [0_u32; 10];
         words.copy_from_slice(&view[..10]);
         read_buffer(host, list, (address, width), Some(words), unordered);
-        return;
+        return Rests::Memory;
     }
     if unordered.is_none()
         && let Some((hosted, _)) = crate::resource::events::placing::lookup(resource, view)
     {
         crate::resource::events::placing::hold_for(list, hosted);
-        return;
+        return Rests::Textures;
     }
     if registry_waits(unordered.is_some(), resource, view) {
-        return;
+        return Rests::Textures;
     }
     let Some(object) = placed_texture(address, resource) else {
-        return;
+        return Rests::Textures;
     };
     if unordered.is_none() && unsafe { crate::resource::alias::fill(host, list, object, address) } {
         if let Some((copy, _)) = unsafe { copies::copy_of(object, Ask::Make) } {
             list.want(&copy, SHADER_READ);
         }
-        return;
+        return Rests::Textures;
     }
-    unsafe { read_resource(host, list, object, None, unordered) };
+    unsafe { read_resource(host, list, object, None, unordered) }
 }
 
 /// Makes the resource object at `resource` readable by the commands of
 /// `list` through a shader-resource view, or through an unordered view
 /// described by `description` that stores or not when `unordered` is
-/// given, as [`readable`] says.
+/// given, as [`readable`] says. Returns [`Rests::Memory`] for a buffer and
+/// [`Rests::Textures`] otherwise.
 ///
 /// # Safety
 ///
@@ -1964,10 +1982,10 @@ unsafe fn read_resource(
     resource: usize,
     description: Option<[u32; 10]>,
     unordered: Option<bool>,
-) {
+) -> Rests {
     if let Some(memory) = unsafe { buffer_memory_at(resource) } {
         read_buffer(host, list, memory, description, unordered);
-        return;
+        return Rests::Memory;
     }
     if unordered.is_some() {
         if let Some((copy, _)) = unsafe { copies::copy_of(resource, Ask::Make) } {
@@ -1975,13 +1993,14 @@ unsafe fn read_resource(
             let written = copies::written_side(&copy, description.as_ref());
             list.want(&written, UNORDERED_ACCESS);
         }
-        return;
+        return Rests::Textures;
     }
     unsafe { copies::ask_upload(list, resource) };
     if let Some((copy, _)) = unsafe { copies::copy_of(resource, Ask::Make) } {
         let state = list.targets.read_state(&copy);
         list.want(&copy, state);
     }
+    Rests::Textures
 }
 
 /// The bytes of the `width` bytes of title memory at `address` a buffer

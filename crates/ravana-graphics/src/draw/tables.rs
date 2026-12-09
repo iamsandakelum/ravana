@@ -12,8 +12,11 @@
 //! title filled them.
 
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 
 use ravana_core::switches::{Flag, Rule};
+
+use crate::descriptor::pc::Rests;
 
 /// Up to `N` items held inline, more on the heap.
 #[derive(Debug, Clone)]
@@ -178,27 +181,85 @@ pub fn records_once() -> bool {
     }
 }
 
-/// The records whose views a list made readable, each with whether a
-/// stage that stores read it, at one stamp of what they rest on; a new
-/// stamp forgets them.
+/// Whether a texture state change keeps constant and buffer views readied:
+/// `RAVANA_READY_BY_KIND`, on unless 0.
+#[cfg_attr(
+    test,
+    expect(dead_code, reason = "tests ready views by kind only as each test says")
+)]
+static READY_BY_KIND: Flag = Flag::new("RAVANA_READY_BY_KIND", Rule::OnUnlessZero);
+
+#[cfg(test)]
+thread_local! {
+    /// What [`ready_by_kind`] returns on this test thread.
+    pub(crate) static KIND_TESTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether a texture state change keeps constant and buffer views readied:
+/// `RAVANA_READY_BY_KIND`, on unless 0. In tests, the test thread decides.
+pub fn ready_by_kind() -> bool {
+    #[cfg(test)]
+    {
+        KIND_TESTED.get()
+    }
+    #[cfg(not(test))]
+    {
+        READY_BY_KIND.on()
+    }
+}
+
+/// Whether views readied at stamp `at` are still ready at `stamp`. They are
+/// when the stamps match. With `by_kind`, views that depend on no texture
+/// also stay ready when only the first word, the list's texture state
+/// changes, differs.
+pub fn stands(at: [u64; 4], stamp: [u64; 4], (textures, by_kind): (bool, bool)) -> bool {
+    at == stamp || (by_kind && !textures && at[1..] == stamp[1..])
+}
+
+/// The records whose views a list readied at one stamp, with whether a
+/// storing stage reads each and what each depends on. A new stamp forgets
+/// them all. With by kind, a stamp that differs only in texture state
+/// changes forgets only the texture views.
 #[derive(Debug, Default)]
 pub struct Readied {
-    /// What they rest on: the list's moves and writes of title memory, the
-    /// table's answers, the slots made again by events.
+    /// The stamp: the list's texture state changes and title memory
+    /// writes, the memory table's answers, and slots rebuilt by events.
     stamp: [u64; 4],
-    /// The records and whether a storing stage read them.
-    records: std::collections::HashSet<(u64, bool)>,
+    /// Each record, whether a storing stage reads it, and what it depends
+    /// on. A new record counts as a texture view until
+    /// [`Readied::rests`] says otherwise.
+    records: HashMap<(u64, bool), Rests>,
 }
 
 impl Readied {
-    /// Whether `record` was made readable at `stamp`, noting it so when
-    /// not; a stamp other than the last forgets every record first.
-    pub fn again(&mut self, stamp: [u64; 4], record: (u64, bool)) -> bool {
+    /// What the readied view of `record` depends on, if it was readied at
+    /// `stamp`. Otherwise notes it as readied, as a texture view, and
+    /// returns `None`. A new stamp first forgets every record, or with
+    /// `by_kind`, only the texture views when only texture state changes
+    /// differ.
+    pub fn again(&mut self, stamp: [u64; 4], record: (u64, bool), by_kind: bool) -> Option<Rests> {
         if stamp != self.stamp {
-            self.records.clear();
+            if stands(self.stamp, stamp, (false, by_kind)) {
+                self.records.retain(|_, rests| *rests == Rests::Memory);
+            } else {
+                self.records.clear();
+            }
             self.stamp = stamp;
         }
-        !self.records.insert(record)
+        match self.records.entry(record) {
+            Entry::Occupied(found) => Some(*found.get()),
+            Entry::Vacant(free) => {
+                free.insert(Rests::Textures);
+                None
+            }
+        }
+    }
+
+    /// Notes what the readied view of `record` depends on.
+    pub fn rests(&mut self, record: (u64, bool), rests: Rests) {
+        if let Some(kept) = self.records.get_mut(&record) {
+            *kept = rests;
+        }
     }
 
     /// Forgets every record.
@@ -256,9 +317,10 @@ pub struct FreshKey {
     pub written: u64,
 }
 
-/// What a list readied a table's views at: the stamp of what they rest
-/// on, as [`Readied`] keeps it, and whether a storing stage read them.
-pub type ReadyAt = ([u64; 4], bool);
+/// When a list readied a table's views: the stamp, as [`Readied`] keeps it,
+/// whether a storing stage reads them, and whether any of them depends on
+/// texture state.
+pub type ReadyAt = ([u64; 4], bool, bool);
 
 /// The tables a list made afresh, each with the first of the scratch
 /// slots it took, the title handle it was made from and what its views
@@ -630,7 +692,7 @@ mod tests {
         let mut tables = FreshTables::default();
         tables.begin_bind();
         tables.insert(key, (640, 0x4000));
-        tables.readied(&key, ([1, 2, 3, 4], true));
+        tables.readied(&key, ([1, 2, 3, 4], true, false));
         tables.took(2, 640, 9);
         tables.took(0, 700, 3);
         assert_eq!(tables.taken(2), Some((640, 9)));
@@ -640,7 +702,7 @@ mod tests {
         assert_eq!(tables.taken(2), None);
         assert_eq!(
             tables.get(&key),
-            Some((640, 0x4000, Some(([1, 2, 3, 4], true))))
+            Some((640, 0x4000, Some(([1, 2, 3, 4], true, false))))
         );
         tables.took(2, 640, 9);
         tables.reset();
