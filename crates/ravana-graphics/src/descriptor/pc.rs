@@ -19,7 +19,7 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Duration;
 
@@ -256,6 +256,11 @@ pub struct PcHeap {
     /// every list keeps what its scratch slots show itself, so slots given
     /// back are let go of with no look at `held`.
     scratch_holds: AtomicU64,
+    /// Per slot of a view heap, with `RAVANA_NULL_READS=1`, why it shows
+    /// the null view, 0 while it shows a view, as [`crate::draw::null_reads`]
+    /// names the reasons; never written until a making says otherwise. None
+    /// without the switch.
+    nulls: Option<Box<[AtomicU8]>>,
 }
 
 /// What a shard of a heap's slots keeps alive, by slot, hashed through
@@ -566,6 +571,27 @@ impl PcHeap {
         }
     }
 
+    /// Notes why slot `slot` shows the null view, 0 once it shows a view,
+    /// with `RAVANA_NULL_READS=1`; nothing without it.
+    pub fn note_null(&self, slot: u32, why: u8) {
+        if let Some(place) = self
+            .nulls
+            .as_ref()
+            .and_then(|nulls| nulls.get(usize::try_from(slot).ok()?))
+        {
+            place.store(why, Ordering::Relaxed);
+        }
+    }
+
+    /// Why slot `slot` shows the null view, 0 while it shows a view or
+    /// without `RAVANA_NULL_READS=1`.
+    pub fn null_why(&self, slot: u32) -> u8 {
+        self.nulls
+            .as_ref()
+            .and_then(|nulls| nulls.get(usize::try_from(slot).ok()?))
+            .map_or(0, |place| place.load(Ordering::Relaxed))
+    }
+
     /// Whether slot `slot` keeps something alive.
     pub fn holds(&self, slot: u32) -> bool {
         self.held.get(shard(slot)).is_some_and(|map| {
@@ -787,6 +813,18 @@ pub fn make_heap(host: &Host, kind: u32, count: u32) -> Option<PcHeap> {
             .collect(),
         gates: (0..HELD_SHARDS).map(|_| Mutex::new(())).collect(),
         scratch_holds: AtomicU64::new(0),
+        nulls: null_reasons(views, sizing.slots),
+    })
+}
+
+/// The reasons a view heap's `slots` show the null view, each never
+/// written until a making says otherwise, with `RAVANA_NULL_READS=1`;
+/// none for a sampler heap or without the switch.
+fn null_reasons(views: bool, slots: u32) -> Option<Box<[AtomicU8]>> {
+    (views && crate::draw::null_reads::on()).then(|| {
+        (0..slots)
+            .map(|_| AtomicU8::new(crate::draw::null_reads::UNWRITTEN))
+            .collect()
     })
 }
 
@@ -1211,6 +1249,7 @@ pub fn null_slot(host: &Host, pc: &PcHeap, slot: u32, view: Option<&TitleView>, 
     }
     pc.set_stride(slot, 0);
     pc.hold(slot, None);
+    pc.note_null(slot, crate::draw::null_reads::STALE);
 }
 
 /// What a view made into a PC slot keeps alive goes where its slot's
@@ -1427,6 +1466,9 @@ fn make_slot_in(
             !pc.holds(pc_slot),
             view.as_ref(),
         );
+        if !pc.holds(pc_slot) {
+            pc.note_null(pc_slot, crate::draw::null_reads::HELD);
+        }
         return Slot::Kept;
     }
     let shows = if waits { None } else { shows };
@@ -1473,6 +1515,10 @@ fn make_slot_in(
     unsafe { device.CopyDescriptorsSimple(1, pc.cpu(pc_slot), staging, pc.kind) };
     if pc.kind != D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER {
         pc.set_stride(pc_slot, if made { stride_word(view.as_ref()) } else { 0 });
+        pc.note_null(
+            pc_slot,
+            crate::draw::null_reads::why(made, view.is_some(), waits),
+        );
     }
     keep(shows.and_then(|shows| shows.held));
     if made { Slot::Made } else { Slot::Null }
