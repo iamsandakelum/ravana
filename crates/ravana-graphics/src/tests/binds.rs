@@ -587,6 +587,9 @@ struct Ways {
     /// (`RAVANA_READY_BY_KIND`) and the memory table's answers kept by region
     /// (`RAVANA_ANSWERS_BY_REGION`).
     lists: bool,
+    /// With main's newer ways, staged views looked up through their
+    /// region's front first, with no lock.
+    front: bool,
 }
 
 impl Ways {
@@ -600,6 +603,7 @@ impl Ways {
         marks: false,
         kept_tables: false,
         lists: false,
+        front: true,
     };
 
     /// No way on.
@@ -612,6 +616,7 @@ impl Ways {
         marks: false,
         kept_tables: false,
         lists: false,
+        front: true,
     };
 
     /// Every way main binds with: every way on but the marks and kept
@@ -636,12 +641,17 @@ impl Ways {
         crate::draw::tables::RECORDS_TESTED.set(self.lists);
         crate::draw::tables::KIND_TESTED.set(self.lists);
         crate::memory::table::BY_REGION_TESTED.set((self.lists, false));
+        crate::descriptor::staged::FRONT_TESTED.set(self.front);
     }
 
     /// What the ways are called on the bench's lines.
     fn told(self) -> &'static str {
         if self.lists {
-            return "as main binds";
+            return if self.front {
+                "as main binds"
+            } else {
+                "as main binds, views looked up under their shards' locks"
+            };
         }
         match (
             self.unlocked,
@@ -921,14 +931,24 @@ fn binds_frames_through_lists() {
             (mirrored, RING.min(slots - mirrored)),
         ),
     ];
-    for crowded in [false, true] {
+    let unfronted = Ways {
+        front: false,
+        ..Ways::MAIN
+    };
+    for (crowded, ways) in [false, true].into_iter().flat_map(|crowded| {
+        [
+            (crowded, Ways::MAIN),
+            (crowded, unfronted),
+            (crowded, Ways::MAIN),
+            (crowded, unfronted),
+        ]
+    }) {
         for (name, span) in spans {
             if span.1 < RECORDS * u32::try_from(THREADS).unwrap_or(1) {
                 continue;
             }
             let _ = crate::draw::binder::take_parts();
             let _ = crate::draw::run::take_fresh_parts();
-            let ways = Ways::MAIN;
             if crowded {
                 tell(
                     &format!(
