@@ -536,7 +536,7 @@ fn default_keys_land_on_their_actions() {
                 };
                 let wanted = match action.target {
                     Target::Press(control, _) | Target::Axis(control) => control,
-                    Target::Walk | Target::Drag(_) | Target::Nothing => continue,
+                    Target::Walk | Target::Nothing => continue,
                 };
                 for key_name in *keys {
                     assert_eq!(

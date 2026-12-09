@@ -52,8 +52,6 @@ const ON_FOOT: &[(&str, &[&str])] = &[
     ("phone_scanner", &["Up"]),
     ("radio_toggle", &["Left"]),
     ("radio_menu", &["Left"]),
-    ("right_stick_drag", &["Mouse5"]),
-    ("left_stick_drag", &["Mouse4"]),
 ];
 
 /// Aiming, as the game says: G throws, the wheel zooms the scope.

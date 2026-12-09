@@ -256,8 +256,6 @@ pub fn actions(layer: Layer, layout: Layout, view: ViewButton) -> Vec<Action> {
             ViewButton::Camera => Control::Menu,
         };
         actions.push(action("map", Target::Press(map, Side::Both)));
-        actions.push(action("right_stick_drag", Target::Drag(Stick::Right)));
-        actions.push(action("left_stick_drag", Target::Drag(Stick::Left)));
     }
     if matches!(
         layer,

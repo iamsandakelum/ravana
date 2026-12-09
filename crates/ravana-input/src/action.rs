@@ -89,7 +89,7 @@ pub const ALL_CONTROLS: [Control; CONTROLS] = [
 ];
 
 /// A stick of the pad.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Stick {
     /// The left stick.
     Left,
@@ -233,9 +233,6 @@ pub enum Target {
     Axis(Control),
     /// Halves how far keys push the left stick.
     Walk,
-    /// While held, the mouse moves a stick instead of the camera, from the
-    /// stick's centre; let go, the stick centres again.
-    Drag(Stick),
     /// Nothing: its keys are swallowed.
     Nothing,
 }
@@ -246,7 +243,7 @@ impl Target {
     pub const fn control(self) -> Option<Control> {
         match self {
             Self::Press(control, _) | Self::Axis(control) => Some(control),
-            Self::Walk | Self::Drag(_) | Self::Nothing => None,
+            Self::Walk | Self::Nothing => None,
         }
     }
 }

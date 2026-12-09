@@ -11,7 +11,6 @@
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 
-use ravana_input::action::Stick;
 use ravana_input::bindings;
 use ravana_input::context;
 use ravana_input::device::{self, Device};
@@ -169,27 +168,13 @@ pub(crate) fn tell_layout(number: i32, input: Option<u32>) {
     }
 }
 
-/// Whether the game's icon `number` shows the right stick's movement, as
-/// the prompts of its stick puzzles do; the stick pressed is no movement.
-pub(crate) fn moves_right_stick(number: i32) -> bool {
-    icon::controls(number).is_some_and(|controls| {
-        controls
-            .iter()
-            .any(|control| matches!(control.stick(), Some((Stick::Right, _))))
-    })
-}
-
 /// The picture to draw for the game's icon `number` of a prompt for the
 /// game's input named by the hash `input`, when the game says: its
 /// action's key when the action presses the icon's one button, else the
 /// key bound to the button in the situation in effect, else the game's
-/// own. An icon of the right stick's movement tells input that such a
-/// prompt shows, so the mouse pushes the stick the prompt asks for.
+/// own.
 #[must_use]
 pub(crate) fn shown(number: i32, input: Option<u32>) -> Shown {
-    if moves_right_stick(number) {
-        ravana_input::camera::stick_prompt();
-    }
     let kept = Shown {
         number,
         how: How::Game,
@@ -236,7 +221,7 @@ pub(crate) fn shown(number: i32, input: Option<u32>) -> Shown {
 
 #[cfg(test)]
 mod tests {
-    use super::{How, Shown, joined, keep, keys_of, moves_right_stick, served, shown};
+    use super::{How, Shown, joined, keep, keys_of, served, shown};
     use crate::art::{self, Picture};
     use crate::catalogue::Catalogue;
     use crate::layout::tests::Squares;
@@ -339,18 +324,5 @@ mod tests {
                 how: How::Game
             }
         );
-    }
-
-    /// The right stick's movement icons, one way, two ways or all four,
-    /// count as a stick prompt; the stick pressed, the left stick and the
-    /// buttons do not.
-    #[test]
-    fn right_stick_movement_icons_count_as_stick_prompts() {
-        for number in [21, 22, 23, 24, 26, 27, 28, 29, 59] {
-            assert!(moves_right_stick(number), "icon {number}");
-        }
-        for number in [4, 12, 17, 25, 30, 58, -1, 60] {
-            assert!(!moves_right_stick(number), "icon {number}");
-        }
     }
 }
