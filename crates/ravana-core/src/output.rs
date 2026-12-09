@@ -1,6 +1,7 @@
 //! The output the game makes its picture at, as a console's display output
 //! would set it: 2160p, 1440p or 1080p, a size of its own, or the
-//! display's own.
+//! display's own; and where the menus and HUD go on an output of another
+//! shape than 16:9.
 //!
 //! Auto is the display's own size and shape while `RAVANA_OUTPUT_SHAPE` is
 //! not 0: its sides rounded down to whole multiples of 8, brought within
@@ -232,9 +233,61 @@ impl fmt::Display for Output {
     }
 }
 
+/// Where the menus and HUD go on an output of another shape than 16:9;
+/// on a 16:9 output both are the same.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Hud {
+    /// Out to the picture's own edges, laid out by the game for its shape.
+    #[default]
+    Wide,
+    /// At the console's 16:9 in the middle, unstretched, the view still the
+    /// output's own shape: `RAVANA_HUD_SHAPE=0`.
+    Console,
+}
+
+impl Hud {
+    /// Every setting, in the order they are offered.
+    pub const ALL: [Self; 2] = [Self::Wide, Self::Console];
+
+    /// The name used in `ravana.toml`.
+    pub const fn key(self) -> &'static str {
+        match self {
+            Self::Wide => "wide",
+            Self::Console => "16:9",
+        }
+    }
+}
+
+impl FromStr for Hud {
+    type Err = String;
+
+    /// Parses a [`Hud::key`] in any case, spaces trimmed.
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        Self::ALL
+            .into_iter()
+            .find(|hud| hud.key().eq_ignore_ascii_case(text.trim()))
+            .ok_or_else(|| format!("unknown HUD `{text}`: use wide or 16:9"))
+    }
+}
+
+impl<'de> Deserialize<'de> for Hud {
+    /// Reads a [`Hud::key`] from text.
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let text = String::deserialize(deserializer)?;
+        text.parse().map_err(serde::de::Error::custom)
+    }
+}
+
+impl fmt::Display for Hud {
+    /// Writes the setting's name.
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.key())
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{Output, same_shape, shaped};
+    use super::{Hud, Output, same_shape, shaped};
 
     /// Keys parse back to their setting, in any case, and sizes as `WxH`
     /// with either x and spaces about it; a size of a named setting reads
@@ -284,6 +337,20 @@ mod tests {
         assert!(!same_shape((2560, 1600), (2560, 1440)));
         assert!(!same_shape((3440, 1440), (2560, 1440)));
         assert!(!same_shape((1080, 1920), (1920, 1080)));
+    }
+
+    /// The HUD's keys parse back to their setting in any case, and nothing
+    /// else does.
+    #[test]
+    fn hud_keys_round_trip() {
+        for hud in Hud::ALL {
+            assert_eq!(hud.key().parse::<Hud>(), Ok(hud));
+            assert_eq!(hud.to_string(), hud.key());
+        }
+        assert_eq!(" WIDE ".parse::<Hud>(), Ok(Hud::Wide));
+        assert_eq!(Hud::default(), Hud::Wide);
+        assert!("16:10".parse::<Hud>().is_err());
+        assert!("console".parse::<Hud>().is_err());
     }
 
     /// With the display's own shape off, a display gets the largest of the

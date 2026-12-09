@@ -13,17 +13,28 @@
 //! whose first upload is on its way; a draw's own slots, a bake's and those
 //! a list readies for itself show their copies at once, as their lists'
 //! own submissions fill them before they run. A held slot is made again
-//! before the next submission's lists once its copy is on the card, gone,
-//! or held 120 frames. The runtime holds slots so unless
-//! `RAVANA_SHOW_AFTER=0`, which shows every copy at once, before it is
-//! filled; until it starts, as in tests, nothing is held. A line a second
-//! tells the views made over copies not on the card where other lists may
-//! read them, which holds keep at none, and the slots made again; another
-//! the holds.
+//! as its upload ahead lands, on the thread that saw it land, or before
+//! the next submission's lists once its copy is on the card, gone, or held
+//! 120 frames. The runtime holds slots so unless `RAVANA_SHOW_AFTER=0`,
+//! which shows every copy at once, before it is filled; until it starts,
+//! as in tests, nothing is held. A held slot that shows nothing, nothing
+//! alike shown before, is made over its copy as soon as the copy's first
+//! upload is ahead of every list sent from then on: the moment the
+//! submission whose lead-in records that upload goes to the card, as no
+//! list sent before the title wrote such a slot names it. The slots left
+//! showing nothing for want of their texture's copy are kept by title
+//! handle until they show something, 120 frames at most, and counted as
+//! each submission goes to the card, as its lists may read them, those of
+//! streamed levels' tokens apart; one whose heap went or that shows
+//! something by then is let go. A line a second tells the views made over
+//! copies not on the card where other lists may read them, which holds
+//! keep at none, the slots made again and the blank slots a submission met;
+//! another the holds.
 
 use std::cell::{Cell, RefCell};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError, Weak};
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError, Weak};
 use std::time::Instant;
 
 use ravana_core::switches::{Flag, Rule};
@@ -45,6 +56,32 @@ static COUNTS: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
 
 /// What [`COUNTS`] held when the line last told them.
 static TOLD: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+
+/// The slots showing nothing for want of their texture's copy, by title
+/// handle, with the frame each was first left so and whether it is a view
+/// of a streamed levels' token.
+static BLANK: LazyLock<Mutex<HashMap<usize, (u64, bool)>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// How many slots [`BLANK`] holds, read with no lock.
+static BLANK_NOW: AtomicUsize = AtomicUsize::new(0);
+
+/// A bit for each of 4,096 buckets of title handles, set as a slot of the
+/// bucket is noted blank and cleared, all of them, once none is: a making
+/// whose bucket's bit is clear takes no lock to find its slot not blank.
+static BLANK_BITS: [AtomicU64; 64] = [const { AtomicU64::new(0) }; 64];
+
+/// The word of [`BLANK_BITS`] and the bit in it for title handle `handle`,
+/// slots 32 bytes apart spread over the buckets.
+fn blank_bit(handle: usize) -> (usize, u64) {
+    let bucket = ((handle >> 5) ^ (handle >> 17)) & 4_095;
+    (bucket >> 6, 1 << (bucket & 63))
+}
+
+/// Since the line last told them: the submissions that went to the card,
+/// the blank slots they met summed, the most one met, and those of tokens
+/// among them summed.
+static SENDS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
 thread_local! {
     /// The copy the view this thread made last was held back for.
@@ -142,6 +179,145 @@ pub fn count_shown(copy: &PcTexture, readied: bool) {
     }
 }
 
+/// Notes the slot at title handle `handle` left showing nothing for want
+/// of its texture's copy: one that waits for a copy not on the card and
+/// showed nothing alike, one the title wrote with a texture no copy is
+/// made of yet, or a token's with no texture for it yet, `token`; it stays
+/// noted from the first frame it was left so until it shows something.
+pub fn blank(handle: usize, token: bool) {
+    let frame = crate::queue::presents();
+    let mut blank = BLANK.lock().unwrap_or_else(PoisonError::into_inner);
+    blank.entry(handle).or_insert((frame, token));
+    let (word, bit) = blank_bit(handle);
+    if let Some(word) = BLANK_BITS.get(word) {
+        word.fetch_or(bit, Ordering::Release);
+    }
+    BLANK_NOW.store(blank.len(), Ordering::Release);
+}
+
+/// Stores how many slots `blank` holds, the set of blank slots locked,
+/// clearing every bucket's bit once it holds none.
+fn note_count(blank: &HashMap<usize, (u64, bool)>) {
+    if blank.is_empty() {
+        for word in &BLANK_BITS {
+            word.store(0, Ordering::Release);
+        }
+    }
+    BLANK_NOW.store(blank.len(), Ordering::Release);
+}
+
+/// Notes the slot at title handle `handle` made showing something, or
+/// nothing for no want of a copy: no longer blank. Two atomic loads and no
+/// lock while no slot of its bucket is blank.
+pub fn settled(handle: usize) {
+    if BLANK_NOW.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    let (word, bit) = blank_bit(handle);
+    if BLANK_BITS
+        .get(word)
+        .is_none_or(|word| word.load(Ordering::Acquire) & bit == 0)
+    {
+        return;
+    }
+    let mut blank = BLANK.lock().unwrap_or_else(PoisonError::into_inner);
+    if blank.remove(&handle).is_some() {
+        note_count(&blank);
+    }
+}
+
+/// Whether the slot at title handle `handle` is noted blank.
+pub fn is_blank(handle: usize) -> bool {
+    BLANK_NOW.load(Ordering::Acquire) != 0
+        && BLANK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains_key(&handle)
+}
+
+/// Counts, as a submission goes to the card, the slots showing nothing for
+/// want of their texture's copy, which its lists may read, and the tokens'
+/// among them; one left so 120 frames or more, as a hold that ran out, one
+/// whose heap went and one that shows something by now are let go first,
+/// each looked at with no lock of the blank slots held.
+pub fn note_send() {
+    let (met, tokens) = if BLANK_NOW.load(Ordering::Acquire) == 0 {
+        (0, 0)
+    } else {
+        let frame = crate::queue::presents();
+        let blanks: Vec<(usize, u64, bool)> = BLANK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .map(|(&handle, &(since, token))| (handle, since, token))
+            .collect();
+        let (still, gone): (Vec<_>, Vec<_>) =
+            blanks.into_iter().partition(|&(handle, since, _)| {
+                frame < since.saturating_add(HOLD_FRAMES)
+                    && super::heap::holding(handle, |heap, slot| {
+                        heap.made_card_side().is_some_and(|card| !card.holds(slot))
+                    }) == Some(true)
+            });
+        if !gone.is_empty() {
+            let mut blank = BLANK.lock().unwrap_or_else(PoisonError::into_inner);
+            for (handle, ..) in gone {
+                blank.remove(&handle);
+            }
+            note_count(&blank);
+        }
+        let tokens = still.iter().filter(|&&(.., token)| token).count();
+        (
+            u64::try_from(still.len()).unwrap_or(u64::MAX),
+            u64::try_from(tokens).unwrap_or(u64::MAX),
+        )
+    };
+    SENDS[0].fetch_add(1, Ordering::Relaxed);
+    SENDS[1].fetch_add(met, Ordering::Relaxed);
+    SENDS[2].fetch_max(met, Ordering::Relaxed);
+    SENDS[3].fetch_add(tokens, Ordering::Relaxed);
+}
+
+/// Makes over its copy on `host` each held slot showing nothing whose copy
+/// is among `copies`, those whose first upload the lead-ins of the
+/// submission going to the card now record: its lists, and every list sent
+/// after them, run behind those lead-ins, and no list sent before the
+/// title wrote such a slot names it, so the slot is made readied, as a
+/// draw's own slot is. Each such hold ends as made again once its copy was
+/// on the card, its time counted.
+pub fn sent(copies: &[Arc<PcTexture>], host: &Host) {
+    if copies.is_empty() || BLANK_NOW.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    let ready: Vec<usize> = {
+        let mut held = HELD.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut ready = Vec::new();
+        held.retain(|entry| {
+            let sent = entry
+                .copy
+                .upgrade()
+                .is_some_and(|copy| copies.iter().any(|carried| Arc::ptr_eq(carried, &copy)))
+                && is_blank(entry.handle);
+            if sent {
+                HOLD_COUNTS[1].fetch_add(1, Ordering::Relaxed);
+                COUNTS[1].fetch_add(1, Ordering::Relaxed);
+                let micros = u64::try_from(entry.began.elapsed().as_micros()).unwrap_or(u64::MAX);
+                HELD_FOR[0].fetch_add(micros, Ordering::Relaxed);
+                HELD_FOR[1].fetch_max(micros, Ordering::Relaxed);
+                ready.push(entry.handle);
+            }
+            !sent
+        });
+        ready
+    };
+    for handle in ready {
+        super::heap::holding(handle, |heap, slot| {
+            if let Some(card) = heap.made_card_side() {
+                pc::readied_by_list(|| pc::rebuild_slot(host, &card, heap, slot, true));
+            }
+        });
+    }
+}
+
 /// Notes that the view this thread made was held back for `copy`.
 pub fn note(copy: &Arc<PcTexture>) {
     NOTED.with(|noted| *noted.borrow_mut() = Some(Arc::downgrade(copy)));
@@ -203,9 +379,12 @@ fn speak_holds() {
 
 /// Tells, a frame over the second's `frames`, the views made over copies
 /// not on the card where other lists may read them and the held slots made
-/// again once their copies were on the card, handing both to Ravana's
-/// panels every second while one shows, and the line of holds; no line in
-/// a second without either.
+/// again once their copies were on the card, and, over the submissions
+/// that went to the card, the slots showing nothing for want of their
+/// texture's copy each met on average, the most one met and the tokens'
+/// among them on average, handing them to Ravana's panels every second
+/// while one shows, and the line of holds; no line in a second without
+/// any.
 #[expect(
     clippy::cast_precision_loss,
     reason = "a second's views are far below 2^52"
@@ -215,16 +394,24 @@ fn speak(frames: u64, _long: bool) {
     let (shown, remade) = counts();
     let shown = shown.saturating_sub(TOLD[0].swap(shown, Ordering::Relaxed));
     let remade = remade.saturating_sub(TOLD[1].swap(remade, Ordering::Relaxed));
+    let [sends, met, most, tokens] = SENDS
+        .each_ref()
+        .map(|count| count.swap(0, Ordering::Relaxed));
     let frames = frames.max(1) as f64;
     let (shown, remade) = (shown as f64 / frames, remade as f64 / frames);
-    crate::output::overlay::standing_second(shown, remade);
-    if shown + remade == 0.0 {
+    let sends = sends.max(1) as f64;
+    let (blank, tokens) = (met as f64 / sends, tokens as f64 / sends);
+    crate::output::overlay::standing_second(shown, remade, (blank, most as f64, tokens));
+    if shown + remade + blank == 0.0 {
         return;
     }
     tracing::info!(
         target: "d3d12",
         shown = format_args!("{shown:.1}"),
         made_again = format_args!("{remade:.1}"),
+        blank_at_sends = format_args!("{blank:.2}"),
+        blank_most = most,
+        blank_tokens = format_args!("{tokens:.2}"),
         "texture views standing in for uploads to come, a frame"
     );
 }
@@ -325,10 +512,11 @@ fn holds_over() -> Vec<usize> {
     over
 }
 
-/// Makes again for a draw on `host`, before a submission's lists run, the
-/// held slots whose copies are on the card now, gone or held too long,
-/// from their records, each in the first registered heap holding it while
-/// it has its card side.
+/// Makes again for a draw on `host`, before a submission's lists run or as
+/// uploads ahead land, the held slots whose copies are on the card now,
+/// gone or held too long, from their records, each in the first registered
+/// heap holding it while it has its card side; each hold is taken by one
+/// caller alone.
 pub fn swap(host: &Host) {
     let over = holds_over();
     for handle in over {

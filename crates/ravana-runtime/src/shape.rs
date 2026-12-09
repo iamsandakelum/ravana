@@ -1,11 +1,14 @@
 //! The shape the game draws for, told in one line once it presents and
 //! again whenever that shape changes, on the build Ravana knows: the
-//! screen size its frame resets write, its view class, its interface
-//! targets' aspect and the class picked from them, the vertical field of
-//! view and aspect of the view records its frames take, and where each
-//! plane of its last present is shown. A change of the field of view alone
-//! is not told again. Every read is guarded, so memory the game has not
-//! set up reads as none.
+//! screen size its frame resets write, its view class as stored and as its
+//! getter gives it to the cameras, its interface targets' aspect and the
+//! class picked from them, the output size of its device settings and its
+//! interface targets' size, its pillarbox and the bars it gives, the
+//! vertical field of view and aspect of the view records its frames take,
+//! and where each plane of its last present is shown. A change of the field
+//! of view alone is not told again. Each meter second the view's shape and
+//! the screen are also given to the panels. Every read is guarded, so
+//! memory the game has not set up reads as none.
 
 use std::fmt::Write as _;
 use std::sync::{Mutex, OnceLock, PoisonError};
@@ -13,8 +16,13 @@ use std::sync::{Mutex, OnceLock, PoisonError};
 use ravana_graphics::queue::present::{self, Placement};
 use ravana_title::hooks::{ShapeGlobals, VIEW_PLANES as PLANES, ViewRecords};
 
-/// The shape globals, the view records and the image's base, once placed.
-static AT: OnceLock<(ShapeGlobals, ViewRecords, usize)> = OnceLock::new();
+/// The view class's getter: it takes nothing and gives the class in
+/// `xmm0`.
+type Getter = unsafe extern "system" fn() -> f32;
+
+/// The shape globals, the view records, the image's base and the class's
+/// getter there, once placed.
+static AT: OnceLock<(ShapeGlobals, ViewRecords, usize, Getter)> = OnceLock::new();
 
 /// The readout last told.
 static TOLD: Mutex<Option<Readout>> = Mutex::new(None);
@@ -24,12 +32,23 @@ static TOLD: Mutex<Option<Readout>> = Mutex::new(None);
 struct Readout {
     /// The screen size the frame resets write.
     screen: Option<[i32; 2]>,
-    /// The view class.
+    /// The view class as stored.
     class: Option<f32>,
+    /// The view class as its getter gives it to the cameras.
+    live_class: Option<f32>,
     /// The interface targets' width over their height.
     interface_aspect: Option<f32>,
     /// The class picked from the interface targets' size.
     interface_class: Option<f32>,
+    /// The output size of the device settings.
+    output: Option<[i32; 2]>,
+    /// The interface targets' size.
+    targets: Option<[i32; 2]>,
+    /// Whether the pillarbox is on.
+    pillarbox: Option<u8>,
+    /// The two bars of the pillarbox's record: the first, which a
+    /// cutscene's letterbox sets, and the pillarbox's share at each side.
+    bars: Option<[f32; 2]>,
     /// The vertical field of view in degrees and the aspect of the record
     /// each of the two view globals names.
     views: [Option<[f32; 2]>; 2],
@@ -44,8 +63,13 @@ impl Readout {
         let aspects = |readout: &Self| readout.views.map(|view| view.map(|[_, aspect]| aspect));
         self.screen == other.screen
             && self.class == other.class
+            && self.live_class == other.live_class
             && self.interface_aspect == other.interface_aspect
             && self.interface_class == other.interface_class
+            && self.output == other.output
+            && self.targets == other.targets
+            && self.pillarbox == other.pillarbox
+            && self.bars == other.bars
             && aspects(self) == aspects(other)
             && self.planes == other.planes
     }
@@ -57,20 +81,31 @@ pub(crate) fn install(base: usize, build: Option<&str>) {
     let Some(hooks) = build.and_then(ravana_title::hooks::hooks) else {
         return;
     };
-    if AT
-        .set((hooks.shape_globals, hooks.view_records, base))
-        .is_ok()
-    {
+    let globals = hooks.shape_globals;
+    let getter = unsafe { std::mem::transmute::<usize, Getter>(base + globals.getter) };
+    if AT.set((globals, hooks.view_records, base, getter)).is_ok() {
         ravana_graphics::output::meter::add_speaker(speak);
     }
 }
 
-/// Tells the shape each meter second it differs from the one last told.
+/// Gives the panels the view's shape and the screen each meter second, and
+/// tells the shape when it differs from the one last told.
 fn speak(_frames: u64, _long: bool) {
-    let Some((globals, records, base)) = AT.get() else {
+    let Some((globals, records, base, getter)) = AT.get() else {
         return;
     };
-    let now = read_at(globals, records, *base, present::placements());
+    let now = read_at(
+        globals,
+        records,
+        *base,
+        (present::placements(), Some(*getter)),
+    );
+    if let (Some(view), Some([width, height])) = (now.live_class.or(now.class), now.screen) {
+        ravana_graphics::output::shapes::set_view(
+            view,
+            (width.cast_unsigned(), height.cast_unsigned()),
+        );
+    }
     {
         let mut told = TOLD.lock().unwrap_or_else(PoisonError::into_inner);
         if told.is_some_and(|last| last.same_shape(&now)) {
@@ -84,8 +119,13 @@ fn speak(_frames: u64, _long: bool) {
         target: "display",
         screen = %now.screen.map_or_else(none, |[width, height]| format!("{width}x{height}")),
         class = %number(now.class),
+        live_class = %number(now.live_class),
         interface_aspect = %number(now.interface_aspect),
         interface_class = %number(now.interface_class),
+        output = %now.output.map_or_else(none, |[width, height]| format!("{width}x{height}")),
+        targets = %now.targets.map_or_else(none, |[width, height]| format!("{width}x{height}")),
+        pillarbox = %now.pillarbox.map_or_else(none, |on| on.to_string()),
+        bars = %now.bars.map_or_else(none, |[first, side]| format!("{first:.4} {side:.4}")),
         %view,
         %other_view,
         %scene_plane,
@@ -105,15 +145,27 @@ fn float(at: usize) -> Option<f32> {
     word(at).map(f32::from_bits)
 }
 
+/// The byte at `at`, none where it cannot be read.
+fn byte(at: usize) -> Option<u8> {
+    let mut bytes = [0_u8; 1];
+    ravana_sys::safe::read(at, &mut bytes).then_some(u8::from_le_bytes(bytes))
+}
+
 /// The readout of the image at `base` through `globals` and `records`, the
-/// last present's planes shown at `planes`.
+/// last present's planes shown at `planes` and the class's getter `getter`
+/// called where it is given.
 fn read_at(
     globals: &ShapeGlobals,
     records: &ViewRecords,
     base: usize,
-    planes: [Placement; 2],
+    (planes, getter): ([Placement; 2], Option<Getter>),
 ) -> Readout {
     let side = |at: usize| word(at).map(u32::cast_signed);
+    let pair = |at: usize| {
+        side(base + at)
+            .zip(side(base + at + 4))
+            .map(|(width, height)| [width, height])
+    };
     let screen = side(base + globals.screen).zip(side(base + globals.screen + 4));
     let view = |global: usize| {
         let number = word(base + global)?.cast_signed();
@@ -123,8 +175,15 @@ fn read_at(
     Readout {
         screen: screen.map(|(width, height)| [width, height]),
         class: float(base + globals.class),
+        live_class: getter.map(|getter| unsafe { getter() }),
         interface_aspect: float(base + globals.interface_aspect),
         interface_class: float(base + globals.interface_class),
+        output: pair(globals.output),
+        targets: pair(globals.targets),
+        pillarbox: byte(base + globals.pillarbox),
+        bars: float(base + globals.bars)
+            .zip(float(base + globals.bars + 4))
+            .map(|(first, side)| [first, side]),
         views: records.index.map(view),
         planes,
     }
@@ -179,9 +238,19 @@ mod tests {
     const GLOBALS: ShapeGlobals = ShapeGlobals {
         screen: 0x40,
         class: 0x48,
+        getter: 0,
         interface_aspect: 0x4C,
         interface_class: 0x50,
+        output: 0x58,
+        targets: 0x60,
+        pillarbox: 0x68,
+        bars: 0x6C,
     };
+
+    /// A getter of the class that gives 2.5.
+    extern "system" fn live() -> f32 {
+        2.5
+    }
 
     /// Two records from 0x100, the numbers naming them at 0x10 and 0x14.
     const RECORDS: ViewRecords = ViewRecords {
@@ -217,6 +286,12 @@ mod tests {
             GLOBALS.interface_class,
             (16.0_f32 / 9.0).to_bits(),
         );
+        put(&mut image, GLOBALS.output, 3440);
+        put(&mut image, GLOBALS.output + 4, 1440);
+        put(&mut image, GLOBALS.targets, 3440);
+        put(&mut image, GLOBALS.targets + 4, 1440);
+        image[GLOBALS.pillarbox] = 1;
+        put(&mut image, GLOBALS.bars + 4, 0.125_f32.to_bits());
         put(&mut image, RECORDS.index[0], 0);
         put(&mut image, RECORDS.index[1], 1);
         for (number, fov) in [(0, 50.0_f32), (1, 40.0)] {
@@ -241,9 +316,19 @@ mod tests {
             },
             Placement::NONE,
         ];
-        let read = read_at(&GLOBALS, &RECORDS, image.as_ptr().addr(), planes);
+        let read = read_at(
+            &GLOBALS,
+            &RECORDS,
+            image.as_ptr().addr(),
+            (planes, Some(live)),
+        );
         assert_eq!(read.screen, Some([3440, 1440]));
         assert_eq!(read.class, Some(16.0 / 9.0));
+        assert_eq!(read.live_class, Some(2.5));
+        assert_eq!(read.output, Some([3440, 1440]));
+        assert_eq!(read.targets, Some([3440, 1440]));
+        assert_eq!(read.pillarbox, Some(1));
+        assert_eq!(read.bars, Some([0.0, 0.125]));
         assert_eq!(read.interface_aspect, Some(43.0 / 18.0));
         assert_eq!(read.interface_class, Some(16.0 / 9.0));
         assert_eq!(
@@ -252,16 +337,21 @@ mod tests {
         );
         assert_eq!(read.planes, planes);
         put(&mut image, RECORDS.index[1], 7);
-        let past = read_at(&GLOBALS, &RECORDS, image.as_ptr().addr(), planes);
+        let past = read_at(&GLOBALS, &RECORDS, image.as_ptr().addr(), (planes, None));
         assert_eq!(past.views[1], None);
-        let lost = read_at(&GLOBALS, &RECORDS, 0x10, [Placement::NONE; 2]);
+        let lost = read_at(&GLOBALS, &RECORDS, 0x10, ([Placement::NONE; 2], None));
         assert_eq!(
             lost,
             Readout {
                 screen: None,
                 class: None,
+                live_class: None,
                 interface_aspect: None,
                 interface_class: None,
+                output: None,
+                targets: None,
+                pillarbox: None,
+                bars: None,
                 views: [None; 2],
                 planes: [Placement::NONE; 2],
             }
@@ -277,7 +367,7 @@ mod tests {
             &GLOBALS,
             &RECORDS,
             image.as_ptr().addr(),
-            [Placement::NONE; 2],
+            ([Placement::NONE; 2], None),
         );
         let zoomed = Readout {
             views: [Some([30.0, 43.0 / 18.0]), read.views[1]],

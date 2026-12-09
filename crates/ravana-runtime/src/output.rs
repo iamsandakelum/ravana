@@ -184,7 +184,7 @@ mod tests {
     use ravana_core::Output;
     use ravana_core::graphics::{DlssMode, FsrMode, Upscaling};
     use ravana_title::identity::KNOWN_BUILDS;
-    use ravana_title::output::{Request, Scene, patches, scene_scale, shape, takes};
+    use ravana_title::output::{Request, Scene, patches, scene_scale, takes};
     use ravana_title::upscaler::{changes, dlss_bias, holds};
     use windows::Win32::System::Diagnostics::Debug::FlushInstructionCache;
     use windows::Win32::System::Memory::{
@@ -250,7 +250,10 @@ mod tests {
             let patch = code.iter().find(|patch| patch.what == what).unwrap();
             usize::try_from(patch.rva).unwrap()
         };
-        let screen = shape(KNOWN_BUILDS[0].blake3).unwrap().screen;
+        let screen = ravana_title::hooks::hooks(KNOWN_BUILDS[0].blake3)
+            .unwrap()
+            .shape_globals
+            .screen;
         let image = unsafe { VirtualAlloc(None, IMAGE_SPAN, MEM_RESERVE, PAGE_NOACCESS) };
         assert!(!image.is_null());
         let at = |offset: usize| image.cast::<u8>().wrapping_add(offset);

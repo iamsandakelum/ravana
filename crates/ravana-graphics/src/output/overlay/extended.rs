@@ -19,8 +19,8 @@
 //! the relay's, with the line's waits while the flights held as many lists
 //! as it lets fly; the host's two queues, a bar of their
 //! runs and the waits for each other; what goes up to the card and comes
-//! back, with the texture views standing in for uploads to come, the sends
-//! ahead of the lists and the game's reading from disk; what held a frame, the workers a hold added and the slots kept on
+//! back, with the texture views standing in for uploads to come, the slots
+//! blank for want of a copy that submissions met, the sends ahead of the lists and the game's reading from disk; what held a frame, the workers a hold added and the slots kept on
 //! their old pictures; the draws, those left out, the staged views and the
 //! scratch slots refused; and, while the title's ray-tracing structures are
 //! built on the host, their work in the air and what the card's clock
@@ -571,7 +571,10 @@ fn queues(panel: &mut Panel, queues: &Queues) {
 /// Adds what goes up to the card and comes back a frame, each its size and
 /// its time, the texture views standing in for uploads to come a frame,
 /// ember with any, with the held slots made again once their copies were
-/// on the card, `standing`, where told; the game's reading from disk, the
+/// on the card, and the slots showing nothing for want of their texture's
+/// copy a submission going to the card met, on average and at most, ember
+/// once one met any, with the streamed levels' tokens among them,
+/// `standing`, where told; the game's reading from disk, the
 /// card's waited-for time, and the sends set aside, `sends`, where told:
 /// the sender's passes promised to submissions and the milliseconds the
 /// submitting thread still spent on the buffer objects' sweep and the
@@ -604,6 +607,27 @@ fn traffic(
         )
     });
     panel.row("STANDING IN", right);
+    let blank = standing.map_or_else(dash, |standing| {
+        let colour = if standing.blank_most >= 1.0 {
+            EMBER
+        } else {
+            VALUE
+        };
+        value(
+            &format!("{:.1}", standing.blank),
+            colour,
+            &format!(" A SUBMISSION · {:.0} MOST", standing.blank_most),
+        )
+    });
+    panel.row("LEFT BLANK", blank);
+    let tokens = standing.map_or_else(dash, |standing| {
+        value(
+            &format!("{:.1}", standing.blank_tokens),
+            VALUE,
+            " A SUBMISSION",
+        )
+    });
+    panel.row("BLANK TOKENS", tokens);
     panel.row("BROUGHT BACK", traffic_value(second.back.1, second.back.0));
     if let Some(read) = read {
         panel.row(
@@ -713,8 +737,11 @@ fn draws(
 /// submissions' queries, milliseconds a frame with the caller whose calls
 /// took most; the heap buffer passes' milliseconds a frame with the slots
 /// they looked at, and the memory table's moves over all memory a second,
-/// after each of which a pass by events looks at a sixteenth; the
-/// read-back objects' landings a frame and their
+/// after each of which a pass by events looks at a sixteenth; the write
+/// locks' closes on buffer objects handed to helpers a frame with the
+/// helpers' milliseconds, and the milliseconds the game's threads and the
+/// submissions took or waited for them; the read-back objects' landings a
+/// frame and their
 /// milliseconds, and the closes of locks on them the game's threads judged
 /// a frame with theirs; the relay's milliseconds a frame landing flights with the
 /// lag to their signals; the line's milliseconds a frame waiting while
@@ -745,6 +772,20 @@ fn off_line(panel: &mut Panel, told: &Told) {
         value(&format!("{:.1}", passes.everywhere), VALUE, " A SECOND")
     });
     panel.row("MOVES EVERYWHERE", everywhere);
+    let aside = told.closes.map_or_else(dash, |closes| {
+        value(
+            &format!("{:.1}", closes.aside),
+            VALUE,
+            &format!(" A FRAME · {:.1} MS", closes.helper_ms),
+        )
+    });
+    panel.row("CLOSES ASIDE", aside);
+    let waited = told.closes.map_or_else(dash, |closes| {
+        let mut right = milliseconds(closes.game_ms, tone(closes.game_ms));
+        right.push(span(&format!(" GAME · {:.1} MS LINE", closes.line_ms), DIM));
+        right
+    });
+    panel.row("CLOSES WAITED", waited);
     let landings = told.landings.map_or_else(dash, |landings| {
         value(
             &format!("{:.1}", landings.count),
@@ -853,6 +894,7 @@ pub(super) fn panel(figures: &Figures, beside: &[String]) -> Panel {
     }
     if told.watch.is_some()
         || told.passes.is_some()
+        || told.closes.is_some()
         || told.landings.is_some()
         || told.relay.is_some()
     {
@@ -1157,6 +1199,8 @@ mod tests {
             "ASKED AHEAD",
             "SENDS ASIDE",
             "STANDING IN",
+            "LEFT BLANK",
+            "BLANK TOKENS",
             "OLD PICTURES",
             "SCRATCH REFUSED",
         ] {
@@ -1366,6 +1410,8 @@ mod tests {
 
     /// The work off the line as its lines told it: the write watch's calls
     /// with the caller that took most, the buffer passes with their slots,
+    /// the buffer objects' closes handed to helpers with the helpers' time
+    /// and the game's and the submissions' waits for them,
     /// the read-back landings and closes a frame with their milliseconds,
     /// the relay's
     /// landing with the lag to its signals, the waits with the most lists
@@ -1384,6 +1430,14 @@ mod tests {
             "31.5 MS · 45,757 SLOTS"
         );
         assert_eq!(joined(right_of(&told, "MOVES EVERYWHERE")), "0.4 A SECOND");
+        assert_eq!(
+            joined(right_of(&told, "CLOSES ASIDE")),
+            "68.2 A FRAME · 6.1 MS"
+        );
+        assert_eq!(
+            joined(right_of(&told, "CLOSES WAITED")),
+            "0.4 MS GAME · 0.6 MS LINE"
+        );
         assert_eq!(
             joined(right_of(&told, "READ-BACKS")),
             "20.4 A FRAME · 1.3 MS"
@@ -1423,15 +1477,66 @@ mod tests {
         assert!(!titles(&panel(&figures(), &[])).contains(&String::from("OFF THE LINE")));
     }
 
+    /// The texture views standing in for uploads to come, plain at none and
+    /// ember with any, beside the held slots made again; and the slots blank
+    /// for want of a copy that submissions met, on average and at most,
+    /// plain at none and ember once one met any, with the tokens' among
+    /// them.
+    #[test]
+    fn tells_what_stood_in_and_what_was_blank() {
+        let told = told_figures();
+        let panel = panel(&told, &[]);
+        assert_eq!(
+            (
+                joined(right_of(&panel, "STANDING IN")),
+                right_of(&panel, "STANDING IN")[0].colour
+            ),
+            (String::from("0.0 A FRAME · 2.1 MADE AGAIN"), VALUE)
+        );
+        assert_eq!(
+            (
+                joined(right_of(&panel, "LEFT BLANK")),
+                right_of(&panel, "LEFT BLANK")[0].colour
+            ),
+            (String::from("0.0 A SUBMISSION · 0 MOST"), VALUE)
+        );
+        assert_eq!(joined(right_of(&panel, "BLANK TOKENS")), "0.0 A SUBMISSION");
+        let mut standing = told;
+        standing.told.standing = Some(super::Standing {
+            shown: 2.1,
+            made_again: 2.1,
+            blank: 0.3,
+            blank_most: 2.0,
+            blank_tokens: 0.2,
+        });
+        let standing = super::panel(&standing, &[]);
+        assert_eq!(
+            (
+                joined(right_of(&standing, "STANDING IN")),
+                right_of(&standing, "STANDING IN")[0].colour
+            ),
+            (String::from("2.1 A FRAME · 2.1 MADE AGAIN"), EMBER)
+        );
+        assert_eq!(
+            (
+                joined(right_of(&standing, "LEFT BLANK")),
+                right_of(&standing, "LEFT BLANK")[0].colour
+            ),
+            (String::from("0.3 A SUBMISSION · 2 MOST"), EMBER)
+        );
+        assert_eq!(
+            joined(right_of(&standing, "BLANK TOKENS")),
+            "0.2 A SUBMISSION"
+        );
+    }
+
     /// What the lines beside the meter's told: a bar of the line thread's
     /// time by kind against the frame, its work outside them last; the share
     /// the questions asked ahead covered; the two queues as a bar of their
     /// runs, the runs on each and the waits with the two reasons most waited
     /// for; the sends ahead with the passes promised; the hold's workers
     /// beside the pipelines' hold, ember; the slots on their old pictures;
-    /// the texture views standing in for uploads to come, plain at none and
-    /// ember with any, beside the held slots made again; the scratch takes
-    /// refused, plain with none; the pieces resting in the
+    /// the scratch takes refused, plain with none; the pieces resting in the
     /// memory's bar and the clamps' buffers kept; and the structures' work
     /// in the air, their cost learnt and the slow chunks, ember with any.
     #[test]
@@ -1479,26 +1584,6 @@ mod tests {
         assert_eq!(joined(right_of(&panel, "PIPELINES")), "1.4 MS · 16 WORKERS");
         assert_eq!(right_of(&panel, "PIPELINES")[0].colour, EMBER);
         assert_eq!(joined(right_of(&panel, "OLD PICTURES")), "14 SLOTS");
-        assert_eq!(
-            (
-                joined(right_of(&panel, "STANDING IN")),
-                right_of(&panel, "STANDING IN")[0].colour
-            ),
-            (String::from("0.0 A FRAME · 2.1 MADE AGAIN"), VALUE)
-        );
-        let mut standing = told;
-        standing.told.standing = Some(super::Standing {
-            shown: 2.1,
-            made_again: 2.1,
-        });
-        let standing = super::panel(&standing, &[]);
-        assert_eq!(
-            (
-                joined(right_of(&standing, "STANDING IN")),
-                right_of(&standing, "STANDING IN")[0].colour
-            ),
-            (String::from("2.1 A FRAME · 2.1 MADE AGAIN"), EMBER)
-        );
         assert_eq!(
             joined(right_of(&panel, "STAGED VIEWS")),
             "1,412 FOUND · 3 MADE"
