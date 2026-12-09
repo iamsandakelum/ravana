@@ -74,6 +74,14 @@ static PASSES: Whole<3> = Whole::new();
 /// game's threads and of the submissions taking or waiting for them.
 static CLOSES: Whole<4> = Whole::new();
 
+/// The lists submissions put on the queue a frame, of them the title's
+/// lists and the lead-ins, then the calls that put them there a frame.
+static QUEUED: Whole<4> = Whole::new();
+
+/// The milliseconds a frame the calls putting lists on the queue that
+/// draws spent inside the queue's call.
+static EXECUTES: Whole<1> = Whole::new();
+
 /// The read-back objects' landings a frame and their milliseconds, then
 /// the closes of locks on them the game's threads judged a frame and their
 /// milliseconds.
@@ -277,6 +285,23 @@ pub fn passes_second(ms: f64, slots: f64, everywhere: f64) {
 pub fn closes_second(aside: f64, helper_ms: f64, (game_ms, line_ms): (f64, f64)) {
     if super::figures_shown() {
         CLOSES.write(&[aside, helper_ms, game_ms, line_ms]);
+    }
+}
+
+/// Takes the lists submissions put on the queue a frame and of them the
+/// title's lists and the lead-ins, `(queued, title, leads)`, and the calls
+/// that put them there a frame, `calls`.
+pub fn queued_second((queued, title, leads): (f64, f64, f64), calls: f64) {
+    if super::figures_shown() {
+        QUEUED.write(&[queued, title, leads, calls]);
+    }
+}
+
+/// Takes the milliseconds a frame the calls putting lists on the queue
+/// that draws spent inside the queue's call, `ms`.
+pub fn executes_second(ms: f64) {
+    if super::figures_shown() {
+        EXECUTES.write(&[ms]);
     }
 }
 
@@ -484,6 +509,23 @@ pub(super) struct Passes {
     pub everywhere: f64,
 }
 
+/// The lists submissions put on the queue and the calls that put them
+/// there, a frame.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub(super) struct Queued {
+    /// The lists put on the queue.
+    pub all: f64,
+    /// Of them the title's.
+    pub title: f64,
+    /// Of them the lead-ins.
+    pub leads: f64,
+    /// The calls that put them there.
+    pub calls: f64,
+    /// The milliseconds the calls putting lists on the queue that draws
+    /// spent inside the queue's call; 0 until told.
+    pub call_ms: f64,
+}
+
 /// The write locks' closes on buffer objects handed to helpers, a frame.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub(super) struct Closes {
@@ -598,6 +640,9 @@ pub(super) struct Told {
     pub passes: Option<Passes>,
     /// The write locks' closes on buffer objects handed to helpers.
     pub closes: Option<Closes>,
+    /// The lists submissions put on the queue and the calls that put them
+    /// there.
+    pub queued: Option<Queued>,
     /// The read-back objects' landings.
     pub landings: Option<Landings>,
     /// The relay's landing of flights.
@@ -675,6 +720,13 @@ pub(super) fn gather() -> Told {
                 game_ms,
                 line_ms,
             }),
+        queued: QUEUED.read().map(|[all, title, leads, calls]| Queued {
+            all,
+            title,
+            leads,
+            calls,
+            call_ms: EXECUTES.read().map_or(0.0, |[ms]| ms),
+        }),
         landings: LANDINGS
             .read()
             .map(|[count, ms, closes, close_ms]| Landings {
