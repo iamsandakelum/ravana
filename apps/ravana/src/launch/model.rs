@@ -156,6 +156,7 @@ pub(crate) fn shown(row: Row, config: &Config, here: Here<'_>) -> Shown {
                 value: String::from("not needed"),
                 note: vec![String::from(note)],
                 brief: String::from(NEEDLESS_BRIEF),
+                warning: false,
             };
         }
         Row::Get(extra) => ("not here", format!("about {} MB", extra.megabytes())),
@@ -166,6 +167,7 @@ pub(crate) fn shown(row: Row, config: &Config, here: Here<'_>) -> Shown {
         value: value.to_owned(),
         note: vec![note.clone()],
         brief: note,
+        warning: false,
     }
 }
 

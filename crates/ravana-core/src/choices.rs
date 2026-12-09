@@ -423,6 +423,9 @@ pub struct Shown {
     /// The note made short, for where not even its first part fits; empty
     /// for none.
     pub brief: String,
+    /// Whether the note is a warning: the value works against its purpose
+    /// here, such as a refresh rate that drops frames or judders.
+    pub warning: bool,
 }
 
 impl Shown {
@@ -438,7 +441,14 @@ impl Shown {
             } else {
                 vec![note]
             },
+            warning: false,
         }
+    }
+
+    /// This value with its note marked as a warning.
+    fn warned(mut self) -> Self {
+        self.warning = true;
+        self
     }
 
     /// `value` with the note of `parts`, made short as `brief`.
@@ -447,6 +457,7 @@ impl Shown {
             value: value.into(),
             note: parts.iter().map(|part| (*part).to_owned()).collect(),
             brief: brief.into(),
+            warning: false,
         }
     }
 
@@ -982,6 +993,7 @@ fn auto_shown(config: &Config, context: Context<'_>) -> Shown {
                 value: String::from("auto"),
                 note,
                 brief: words,
+                warning: false,
             }
         }
         (true, false) => Shown::parts(
@@ -1071,6 +1083,7 @@ pub fn value(setting: Setting, config: &Config, context: Context<'_>) -> Shown {
                 value: preset.name().to_owned(),
                 note: preset.sets(),
                 brief: String::new(),
+                warning: false,
             },
             None => Shown::new("custom", "the settings below"),
         },
@@ -1477,6 +1490,7 @@ fn monitor_listed(monitor: &Monitor, context: Context<'_>) -> Shown {
         value: monitor_name(monitor),
         note,
         brief: mode,
+        warning: false,
     }
 }
 
@@ -1720,26 +1734,105 @@ fn auto_rate(monitor: &Monitor, size: (u32, u32)) -> Option<u32> {
     }
 }
 
-/// What a refresh rate of `hertz` comes to for the game's 30 frames a
-/// second: frames dropped below 30; each frame shown evenly at a multiple
-/// of 30; else variable refresh wanted.
-const fn rate_note(hertz: u32) -> &'static str {
-    if hertz < 30 {
-        "below 30: frames are dropped"
-    } else if hertz.is_multiple_of(30) {
-        "even at 30 a second"
-    } else {
-        "wants variable refresh"
+/// The console's frame rate, 30 a second. Unlimited frames are read
+/// against it.
+const CONSOLE_RATE: u32 = 30;
+
+/// What a monitor's refresh rates are read against: the frames a second
+/// shown, whether its last full-screen start went through Windows (which
+/// keeps the refresh fixed), and the fastest listed rate that shows each
+/// frame evenly.
+#[derive(Debug, Clone, Copy)]
+struct Pace {
+    /// The frames a second shown.
+    frames: u32,
+    /// Whether frames went through Windows at its last full-screen start.
+    composed: bool,
+    /// The fastest rate listed that shows each frame evenly.
+    even: Option<u32>,
+}
+
+/// How refresh rates read on `monitor` at `size`, for `config` and
+/// `context`.
+fn pace(config: &Config, context: Context<'_>, monitor: &Monitor, size: (u32, u32)) -> Pace {
+    let frames = shown_rate(config, context);
+    Pace {
+        frames,
+        composed: last_route(monitor, context).is_some_and(|last| !last.direct),
+        even: rates(monitor, size)
+            .into_iter()
+            .find(|hertz| *hertz >= frames && hertz.is_multiple_of(frames)),
     }
 }
 
+/// The frames a second the display shows: the frame rate set (30 when
+/// unlimited) times the frames frame generation adds where it runs.
+fn shown_rate(config: &Config, context: Context<'_>) -> u32 {
+    config
+        .frame_rate
+        .per_second()
+        .unwrap_or(CONSOLE_RATE)
+        .max(1)
+        .saturating_mul(frames_made(config, context))
+}
+
+/// The frames frame generation shows for each frame the game draws. It
+/// is one when frame generation does not run: off, DLSS's own choice
+/// (not in this build), DLSS frames without DLSS files or a DLSS
+/// upscaling, or FSR frames without FSR files or beside the game's own
+/// upscaler.
+fn frames_made(config: &Config, context: Context<'_>) -> u32 {
+    let runs = context.series.caps(config.graphics.frame_generation);
+    let upscaler =
+        config
+            .graphics
+            .upscaling_runs(context.series, context.dlss, context.card_memory);
+    let made = match runs.kind() {
+        None => false,
+        Some(FrameKind::Fsr) => context.fsr && upscaler != Upscaling::Game,
+        Some(FrameKind::Dlss) => {
+            runs != FrameGeneration::DlssDynamic
+                && context.dlss
+                && matches!(upscaler, Upscaling::Dlss(_))
+        }
+    };
+    if made { runs.count() } else { 1 }
+}
+
+/// How a refresh rate of `hertz` (shown as `rate`) reads at `pace`.
+/// Below the frames a second, frames are dropped: a warning. At a whole
+/// multiple, each frame shows evenly. Otherwise the rate needs variable
+/// refresh, unless the monitor's last full-screen start went through
+/// Windows, which keeps the refresh fixed. Then it judders: a warning
+/// that names the even rate the monitor lists.
+fn rate_note(rate: String, hertz: u32, pace: Pace) -> Shown {
+    let frames = pace.frames;
+    if hertz < frames {
+        return Shown::new(rate, format!("below {frames}: frames are dropped")).warned();
+    }
+    if hertz.is_multiple_of(frames) {
+        return Shown::new(rate, format!("even at {frames} a second"));
+    }
+    if pace.composed {
+        let even = pace.even.map(|even| format!("{even} Hz is even"));
+        let mut parts = vec!["judders here: no variable refresh"];
+        parts.extend(even.as_deref());
+        return Shown::parts(rate, &parts, "judders here").warned();
+    }
+    Shown::new(rate, "wants variable refresh")
+}
+
 /// Auto as the refresh rate's list shows it: the rate it comes to on
-/// `monitor` at `size`.
-fn refresh_auto(monitor: &Monitor, size: (u32, u32)) -> Shown {
+/// `monitor` at `size`, read at `pace`.
+fn refresh_auto(monitor: &Monitor, size: (u32, u32), pace: Pace) -> Shown {
     match auto_rate(monitor, size) {
         Some(hertz) => {
             let rate = format!("{hertz} Hz");
-            Shown::parts("auto", &[&rate, rate_note(hertz)], rate.as_str())
+            let read = rate_note(rate.clone(), hertz, pace);
+            let mut parts = vec![rate.as_str()];
+            parts.extend(read.note.iter().map(String::as_str));
+            let shown = Shown::parts("auto", &parts, rate.as_str());
+            if read.warning { shown.warned() } else { shown }
         }
         None => Shown::new("auto", ""),
     }
@@ -1760,13 +1853,14 @@ fn refresh_shown(config: &Config, context: Context<'_>) -> Shown {
         );
     };
     let size = placed.size().unwrap_or(monitor.size);
+    let at = pace(config, context, monitor, size);
     let auto = auto_rate(monitor, size).map_or_else(String::new, |hertz| format!("{hertz} Hz"));
     match (config.refresh, placed.refresh, &placed.gone) {
         (Some(_), _, Some(gone)) => {
             Shown::parts("auto", &[&auto, &format!("kept for {gone}")], auto.as_str())
         }
-        (None, _, _) => refresh_auto(monitor, size),
-        (Some(_), Some(hertz), None) => Shown::new(format!("{hertz} Hz"), rate_note(hertz)),
+        (None, _, _) => refresh_auto(monitor, size, at),
+        (Some(_), Some(hertz), None) => rate_note(format!("{hertz} Hz"), hertz, at),
         (Some(hertz), None, None) => Shown::parts(
             "auto",
             &[&auto, &format!("{hertz} Hz is not listed")],
@@ -1784,14 +1878,15 @@ fn refresh_choices(config: &Config, context: Context<'_>) -> Vec<Choice> {
         return Vec::new();
     };
     let size = placed.size().unwrap_or(monitor.size);
+    let at = pace(config, context, monitor, size);
     let auto = Choice {
-        shown: refresh_auto(monitor, size),
+        shown: refresh_auto(monitor, size, at),
         current: placed.refresh.is_none(),
         honoured: true,
     };
     std::iter::once(auto)
         .chain(rates(monitor, size).into_iter().map(|hertz| Choice {
-            shown: Shown::new(format!("{hertz} Hz"), rate_note(hertz)),
+            shown: rate_note(format!("{hertz} Hz"), hertz, at),
             current: placed.refresh == Some(hertz),
             honoured: true,
         }))
@@ -4158,6 +4253,111 @@ mod tests {
                 "DLSS Balanced | 1104x624 · 33% of the pixels",
                 "DLSS Performance | 960x540 · 25% of the pixels",
                 "DLSS Ultra Performance | 640x360 · 11% of the pixels",
+            ]
+        );
+    }
+
+    /// Each choice of `listed` as its words and its note, a warning marked
+    /// with an exclamation mark.
+    fn warned_out(listed: &[Choice]) -> Vec<String> {
+        listed
+            .iter()
+            .map(|choice| {
+                let mark = if choice.shown.warning { "!" } else { "" };
+                format!(
+                    "{mark}{} | {}",
+                    choice.shown.value,
+                    choice.shown.note_text()
+                )
+            })
+            .collect()
+    }
+
+    /// A TV's refresh rates against the frames a second shown. At 30 a
+    /// second, 120, 60 and 30 Hz are even, 50 Hz needs variable refresh, and
+    /// 25 and 24 Hz drop frames (a warning). With DLSS frame generation at
+    /// 2x the display shows 60 a second, so 50 and 30 Hz drop frames too.
+    /// On an Intel-driven 100 Hz monitor whose last full-screen start went
+    /// through Windows, 100 Hz judders (a warning) and the note names the
+    /// 60 Hz it lists.
+    #[test]
+    fn refresh_rates_read_against_the_frames_shown() {
+        let tv = monitor(
+            MonitorId::new("Lounge 65", "TVS0001", "", None, "5&20b&0&UID9", false),
+            r"\\.\DISPLAY4",
+            RTX,
+            (0, 0),
+            &[
+                (3840, 2160, 120),
+                (3840, 2160, 60),
+                (3840, 2160, 50),
+                (3840, 2160, 30),
+                (3840, 2160, 25),
+                (3840, 2160, 24),
+            ],
+        );
+        let screens = [tv];
+        let mut set = config(PathBuf::from("home"));
+        assert_eq!(
+            warned_out(&choices(Setting::RefreshRate, &set, with(&screens))),
+            [
+                "auto | 120 Hz · even at 30 a second",
+                "120 Hz | even at 30 a second",
+                "60 Hz | even at 30 a second",
+                "50 Hz | wants variable refresh",
+                "30 Hz | even at 30 a second",
+                "!25 Hz | below 30: frames are dropped",
+                "!24 Hz | below 30: frames are dropped",
+            ]
+        );
+        set.graphics.upscaling = Some(Upscaling::Dlss(DlssMode::Performance));
+        set.graphics.frame_generation = FrameGeneration::Dlss2x;
+        let fetched = Context {
+            dlss: true,
+            ..with(&screens)
+        };
+        assert_eq!(
+            warned_out(&choices(Setting::RefreshRate, &set, fetched))[1..5],
+            [
+                "120 Hz | even at 60 a second",
+                "60 Hz | even at 60 a second",
+                "!50 Hz | below 60: frames are dropped",
+                "!30 Hz | below 60: frames are dropped",
+            ]
+        );
+        let office = monitor(
+            MonitorId::new(
+                "Office 34",
+                "OFC0034",
+                "B2C3D4E5",
+                None,
+                "5&20b&0&UID10",
+                false,
+            ),
+            r"\\.\DISPLAY5",
+            INTEL,
+            (0, 0),
+            &[(3440, 1440, 100), (3440, 1440, 60)],
+        );
+        let routes = Routes::default().with(Route {
+            monitor: key(&office.id),
+            card: String::from("Card B"),
+            direct: false,
+            same_card: true,
+            fills: true,
+        });
+        let desk = [office];
+        let composed = Context {
+            routes: Some(&routes),
+            ..with(&desk)
+        };
+        let plain = config(PathBuf::from("home"));
+        assert_eq!(
+            warned_out(&choices(Setting::RefreshRate, &plain, composed)),
+            [
+                "!auto | 100 Hz · judders here: no variable refresh · 60 Hz is even",
+                "!100 Hz | judders here: no variable refresh · 60 Hz is even",
+                "60 Hz | even at 30 a second",
             ]
         );
     }

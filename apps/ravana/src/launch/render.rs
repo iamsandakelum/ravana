@@ -826,9 +826,10 @@ fn more(count: usize, place: &str) -> Entry {
 }
 
 /// `shown`'s note after its value, behind a quiet dot, in `room` columns
-/// with the dot: as many of its parts as fit in `tone`, else its brief,
-/// else none.
+/// with the dot. It shows as many parts as fit, in `tone`, or in the
+/// warning tone where the note warns; else its brief; else nothing.
 fn note(shown: &Shown, room: usize, tone: Tone) -> Vec<Piece> {
+    let tone = if shown.warning { Tone::Warning } else { tone };
     let room = room.saturating_sub(3);
     let parts: Vec<Piece> = shown
         .note
@@ -853,7 +854,8 @@ fn note(shown: &Shown, room: usize, tone: Tone) -> Vec<Piece> {
 /// the arrows change it where it `steps`, having another value to go to;
 /// a chosen download's is bold, as Enter acts on it and the arrows do not,
 /// and so is a chosen setting's with nothing to step to; what a start does
-/// not honour, `honoured` false, is quiet.
+/// not honour, `honoured` false, is quiet. A note that warns uses the
+/// warning tone where the value is honoured.
 fn setting_row(
     row: Item,
     (chosen, steps): (bool, bool),
@@ -874,8 +876,23 @@ fn setting_row(
         piece(value_tone, value),
     ];
     let used = panel::pieces_width(&pieces);
-    pieces.extend(note(shown, width.saturating_sub(used), Tone::Quiet));
+    let room = width.saturating_sub(used);
+    pieces.extend(if honoured {
+        note(shown, room, Tone::Quiet)
+    } else {
+        quiet_note(shown, room)
+    });
     Row::text(pieces)
+}
+
+/// `shown`'s note as [`note`] draws it, but quiet even where it warns,
+/// for a value a start does not honour.
+fn quiet_note(shown: &Shown, room: usize) -> Vec<Piece> {
+    let quiet = Shown {
+        warning: false,
+        ..shown.clone()
+    };
+    note(&quiet, room, Tone::Quiet)
 }
 
 /// The mark at the start of a row of a list: the accent's when `chosen`.
@@ -900,13 +917,20 @@ fn listed(chosen: bool, text: String, shown: &Shown, width: usize) -> Row {
 }
 
 /// The row of `choice` among choices whose words take `column` columns,
-/// `width` columns wide: the one set marked and in accent, its note plain;
-/// the rest plain, their notes quiet; one a start does not honour quiet.
+/// `width` columns wide. The value set is marked and in the accent, its
+/// note plain. Other values are plain, their notes quiet. A note that
+/// warns uses the warning tone. A value a start does not honour is
+/// quiet.
 fn choice_row(choice: &Choice, column: usize, width: usize) -> Row {
     let (mark_tone, words_tone, note_tone) = match (choice.current, choice.honoured) {
         (true, true) => (Tone::Accent, Tone::Accent, Tone::Plain),
         (false, true) => (Tone::Plain, Tone::Plain, Tone::Quiet),
         (_, false) => (Tone::Quiet, Tone::Quiet, Tone::Quiet),
+    };
+    let note_tone = if choice.honoured && choice.shown.warning {
+        Tone::Warning
+    } else {
+        note_tone
     };
     let mark = if choice.current { "● " } else { "  " };
     let words = format!("{:<column$}", choice.shown.value);
@@ -1726,6 +1750,7 @@ fn action_row(screen: &Screen, action: Action, chosen: bool, width: usize) -> Ro
         value: String::new(),
         note: Vec::new(),
         brief: String::new(),
+        warning: false,
     };
     match action {
         Action::BackUp => listed(chosen, String::from("back up the saves now"), &none, width),
@@ -1786,6 +1811,7 @@ fn saves_pane(screen: &Screen, action: Action, width: usize) -> Pane {
                         value: save.name.clone(),
                         note: parts,
                         brief: String::new(),
+                        warning: false,
                     },
                     current: false,
                     honoured: true,
@@ -1843,6 +1869,7 @@ fn backup_words(backup: &Backup, today: Option<Local>) -> (String, Shown) {
             value: String::new(),
             note: vec![how.to_owned(), panel::counted(count, "save", "saves")],
             brief: String::new(),
+            warning: false,
         },
     )
 }
@@ -1924,6 +1951,7 @@ fn opening_row(screen: &Screen, opening: Opening, chosen: bool, width: usize) ->
         } else {
             vec![size]
         },
+        warning: false,
     };
     listed(chosen, text, &shown, width)
 }
