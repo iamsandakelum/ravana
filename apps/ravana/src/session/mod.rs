@@ -27,9 +27,10 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use ravana_core::logging;
-use ravana_core::panel::{Mark, PLAIN, Piece, Redraw, Surface, clean};
+use ravana_core::panel::{Mark, PLAIN, Redraw, Surface, clean};
 use ravana_core::progress::{Glance, StageRow, Watch};
 use ravana_core::relay::{self, Level, Record};
+use ravana_core::sheet::Row;
 use ravana_core::{Config, Output};
 
 use ending::Ending;
@@ -169,9 +170,8 @@ impl Shared {
     }
 
     /// The warm before play's lines under its stages now, while it runs:
-    /// the translation's counts and workers, and the pipelines' counts and
-    /// workers.
-    fn warm_lines(&self) -> Option<Vec<Vec<Piece>>> {
+    /// its workers graph and its build's notes.
+    fn warm_lines(&self) -> Option<Vec<Row>> {
         self.watch
             .lock()
             .unwrap_or_else(PoisonError::into_inner)

@@ -36,6 +36,14 @@ const SIZE: (usize, usize) = (80, 40);
 /// What a stage kept from before says after its amount.
 const KEPT: &str = " kept from an earlier warm";
 
+/// What the row of a stage under way says before it has done anything
+/// and while its total still grows.
+const UNDER_WAY: &str = "under way";
+
+/// The shortest time a stage's row tells it took: anything shorter would
+/// read 0.0 s.
+const SHORTEST: Duration = Duration::from_millis(100);
+
 /// The binary units [`bytes`] writes, from bytes up.
 const BYTE_UNITS: [&str; 6] = ["B", "KiB", "MiB", "GiB", "TiB", "PiB"];
 
@@ -148,7 +156,7 @@ impl StageRow {
             self.mark,
             self.name,
             Some(&drawn),
-            &shortened(self.text.clone(), room),
+            &panel::shortened(self.text.clone(), room),
             inner,
             palette,
         )
@@ -215,6 +223,24 @@ pub struct Stage {
     lines: Option<Arc<Lines>>,
     /// Whether it is also told at each tenth of the way, there.
     tenths: AtomicBool,
+    /// How much of what is done was ready before the work now began.
+    ready: AtomicU64,
+    /// What a held stage waits for; none while it is not held.
+    held: Mutex<Option<Hold>>,
+    /// The words a stage that ended well shows in place of its figures;
+    /// none for its figures.
+    said: Mutex<Vec<Piece>>,
+    /// Whether its row leaves its rate out, another row showing it.
+    rate_elsewhere: AtomicBool,
+}
+
+/// What a held stage waits for, and the words for what is left to do.
+#[derive(Debug, Clone)]
+struct Hold {
+    /// What is left, after its count: "to build".
+    todo: String,
+    /// What it waits for: "waiting for the shaders".
+    reason: String,
 }
 
 impl Stage {
@@ -230,6 +256,10 @@ impl Stage {
             times: Mutex::new(Times::default()),
             item: Mutex::new(String::new()),
             note: Mutex::new(String::new()),
+            ready: AtomicU64::new(0),
+            held: Mutex::new(None),
+            said: Mutex::new(Vec::new()),
+            rate_elsewhere: AtomicBool::new(false),
             lines,
             tenths: AtomicBool::new(false),
         }
@@ -283,6 +313,42 @@ impl Stage {
         self.tenths.store(true, Ordering::Relaxed);
     }
 
+    /// Counts the first `count` done as ready before the work now began.
+    /// The row shows them apart, "7,674 ready", before the work's own
+    /// figures, and its bar counts them as done.
+    pub fn ready(&self, count: u64) {
+        self.ready.store(count, Ordering::Relaxed);
+    }
+
+    /// Holds the stage while it waits for other work. Its row shows it
+    /// waiting, its bar at what is done, then what is ready, what is left
+    /// with `todo` after the count, and `reason`: "7,674 ready · 1,510 to
+    /// build · waiting for the shaders".
+    pub fn hold(&self, todo: &str, reason: &str) {
+        *lock(&self.held) = Some(Hold {
+            todo: todo.to_owned(),
+            reason: reason.to_owned(),
+        });
+    }
+
+    /// Lets a held stage go on.
+    pub fn go(&self) {
+        *lock(&self.held) = None;
+    }
+
+    /// Ends the stage well, its row saying `words` in place of its
+    /// figures, such as "nothing to do".
+    pub fn finish_saying(&self, words: Vec<Piece>) {
+        *lock(&self.said) = words;
+        self.end(State::Done);
+    }
+
+    /// Leaves the rate out of the stage's row, for a panel that shows it
+    /// on another row.
+    pub fn rate_elsewhere(&self) {
+        self.rate_elsewhere.store(true, Ordering::Relaxed);
+    }
+
     /// Names the item at hand; skipped while another thread names one.
     pub fn show(&self, item: &str) {
         if let Ok(mut current) = self.item.try_lock() {
@@ -325,6 +391,7 @@ impl Stage {
             times.ended = Some(now);
         }
         self.open.store(false, Ordering::Relaxed);
+        *lock(&self.held) = None;
         self.state.store(state as u8, Ordering::Release);
         if let Some(lines) = &self.lines {
             let (mark, _, text) = self.words(None, Instant::now());
@@ -356,11 +423,12 @@ impl Stage {
         State::from_raw(self.state.load(Ordering::Acquire))
     }
 
-    /// Its mark: waiting, busy, done or kept, short of its work, or
-    /// failed.
+    /// Its mark: waiting, also while held, busy, done or kept, short of its
+    /// work, or failed.
     fn mark(&self) -> Mark {
         match self.state() {
             State::Waiting => Mark::Waiting,
+            State::Running if lock(&self.held).is_some() => Mark::Waiting,
             State::Running => Mark::Busy,
             State::Done | State::Kept => Mark::Done,
             State::Short => Mark::Warning,
@@ -385,11 +453,19 @@ impl Stage {
 
     /// What its row shows at `now`, at `rate` a second: its mark, its
     /// graphic and its text, figures plain and the words around them quiet.
+    /// A held stage shows what it waits for; a rate shows only where it
+    /// is more than none and no other row shows it.
     fn words(&self, rate: Option<f64>, now: Instant) -> (Mark, Graphic, Vec<Piece>) {
         let unit = self.spec.unit;
         let total = self.total.load(Ordering::Relaxed);
         let done = self.done.load(Ordering::Relaxed);
+        let rate = rate.filter(|_| !self.rate_elsewhere.load(Ordering::Relaxed));
         let state = self.state();
+        let held = lock(&self.held).clone();
+        if let Some(hold) = held.filter(|_| matches!(state, State::Waiting | State::Running)) {
+            let text = self.held_text(&hold, done, total);
+            return (Mark::Waiting, Graphic::Bar(ratio(done, total)), text);
+        }
         match state {
             State::Waiting => (
                 Mark::Waiting,
@@ -397,31 +473,15 @@ impl Stage {
                 vec![quiet(self.spec.waits)],
             ),
             State::Running if total == 0 || self.open.load(Ordering::Relaxed) => {
+                if done == 0 {
+                    return (Mark::Busy, Graphic::Sweep, vec![quiet(UNDER_WAY)]);
+                }
                 let mut text = vec![plain(amount(unit, done)), quiet(" so far")];
                 with_rate(&mut text, unit, rate);
                 (Mark::Busy, Graphic::Sweep, text)
             }
-            State::Running => {
-                let fraction = ratio(done, total);
-                let mut text = vec![plain(part(unit, done, total))];
-                self.did(&mut text);
-                with_rate(&mut text, unit, rate);
-                text.push(quiet(" · "));
-                text.push(plain(format!("{}%", percentage(fraction))));
-                (Mark::Busy, Graphic::Bar(fraction), text)
-            }
-            State::Done | State::Short => {
-                let mut text = vec![plain(amount(unit, done))];
-                self.did(&mut text);
-                text.push(quiet(" in "));
-                text.push(plain(duration(self.taken(now))));
-                if state == State::Done {
-                    return (Mark::Done, Graphic::Bar(1.0), text);
-                }
-                text.push(quiet(" · "));
-                text.push((Tone::Warning, lock(&self.note).clone()));
-                (Mark::Warning, Graphic::Bar(1.0), text)
-            }
+            State::Running => self.running(done, total, rate),
+            State::Done | State::Short => self.ended(state, done, now),
             State::Kept => (
                 Mark::Done,
                 Graphic::Bar(1.0),
@@ -440,6 +500,92 @@ impl Stage {
                 (Mark::Failed, Graphic::Bar(fraction), text)
             }
         }
+    }
+
+    /// The words of a stage held by `hold`, `done` of `total` done: what
+    /// is ready, what is left with the hold's word for it, and what the
+    /// stage waits for.
+    fn held_text(&self, hold: &Hold, done: u64, total: u64) -> Vec<Piece> {
+        let unit = self.spec.unit;
+        let ready = self.ready.load(Ordering::Relaxed).min(done);
+        let mut text = Vec::new();
+        if ready > 0 {
+            text.push(plain(amount(unit, ready)));
+            text.push(quiet(" ready"));
+        }
+        let left = total.saturating_sub(done);
+        if left > 0 {
+            if !text.is_empty() {
+                text.push(quiet(" · "));
+            }
+            text.push(plain(amount(unit, left)));
+            text.push(quiet(format!(" {}", hold.todo)));
+        }
+        if !text.is_empty() {
+            text.push(quiet(" · "));
+        }
+        text.push(quiet(hold.reason.clone()));
+        text
+    }
+
+    /// The row of a stage under way, `done` of a whole `total` at `rate` a
+    /// second: done of the total, the rate and the share done. With a part
+    /// ready before, the row shows that part, then the work now, done of
+    /// its own total, and the rate; its bar counts that part as done.
+    fn running(&self, done: u64, total: u64, rate: Option<f64>) -> (Mark, Graphic, Vec<Piece>) {
+        let unit = self.spec.unit;
+        let fraction = ratio(done, total);
+        let ready = self.ready.load(Ordering::Relaxed).min(done);
+        let mut text = Vec::new();
+        if ready > 0 {
+            text.push(plain(amount(unit, ready)));
+            text.push(quiet(" ready"));
+            text.push(quiet(" · "));
+        }
+        text.push(plain(part(unit, done - ready, total - ready)));
+        self.did(&mut text);
+        with_rate(&mut text, unit, rate);
+        if ready == 0 {
+            text.push(quiet(" · "));
+            text.push(plain(format!("{}%", percentage(fraction))));
+        }
+        (Mark::Busy, Graphic::Bar(fraction), text)
+    }
+
+    /// The row of a stage ended in `state`, well or short, `done` done at
+    /// `now`: the words it was given in place of its figures, or what it
+    /// did and how long that took, from a tenth of a second up. A part
+    /// ready before comes first, alone where nothing was done now.
+    fn ended(&self, state: State, done: u64, now: Instant) -> (Mark, Graphic, Vec<Piece>) {
+        let unit = self.spec.unit;
+        let said = lock(&self.said).clone();
+        if state == State::Done && !said.is_empty() {
+            return (Mark::Done, Graphic::Bar(1.0), said);
+        }
+        let ready = self.ready.load(Ordering::Relaxed).min(done);
+        let mut text = Vec::new();
+        if ready > 0 {
+            text.push(plain(amount(unit, ready)));
+            text.push(quiet(" ready"));
+        }
+        if done > ready || ready == 0 {
+            if ready > 0 {
+                text.push(quiet(" · "));
+            }
+            text.push(plain(amount(unit, done - ready)));
+            self.did(&mut text);
+            let taken = self.taken(now);
+            if taken >= SHORTEST {
+                text.push(quiet(" in "));
+                text.push(plain(duration(taken)));
+            }
+        }
+        if state == State::Done {
+            return (Mark::Done, Graphic::Bar(1.0), text);
+        }
+        text.push(quiet(" · "));
+        text.push((Tone::Warning, lock(&self.note).clone()));
+        (Mark::Warning, Graphic::Bar(1.0), text)
     }
 }
 
@@ -935,17 +1081,10 @@ impl Watch {
             .collect()
     }
 
-    /// The work's lines under its stages now, top to bottom, as pieces: a
-    /// line of free pieces as it is, any other row as its plain text.
-    pub fn lines(&self) -> Vec<Vec<Piece>> {
-        self.shared
-            .lines
-            .iter()
-            .map(|line| match line.row() {
-                Row::Text(pieces) => pieces,
-                row => vec![(Tone::Plain, row.lines().join(" "))],
-            })
-            .collect()
+    /// The work's lines under its stages now, top to bottom, each drawn
+    /// with [`live`] as the work's own panel draws it.
+    pub fn lines(&self) -> Vec<Row> {
+        self.shared.lines.iter().map(|line| line.row()).collect()
     }
 }
 
@@ -1193,23 +1332,11 @@ fn stage_row(
     StageRow::of(stage, rate, now).draw(inner, view.tick, view.palette)
 }
 
-/// A stage's `text` within `room` columns: whole where it fits, else
-/// without its last parts behind quiet dots, the percentage and then the
-/// rate, until it fits or only its first part is left.
-fn shortened(mut text: Vec<Piece>, room: usize) -> Vec<Piece> {
-    while panel::pieces_width(&text) > room {
-        match text.iter().rposition(|(_, words)| words == " · ") {
-            Some(at) if at > 0 => text.truncate(at),
-            _ => break,
-        }
-    }
-    text
-}
-
 /// `row` as a live panel draws it, `inner` columns wide: each of its lines
 /// cut to fit, a detail left out whole when it does not fit; none for an
-/// empty line.
-fn live(row: &Row, inner: usize, palette: &Palette) -> Vec<String> {
+/// empty line. Another view that shows a [`Progress`]'s lines through its
+/// [`Watch`] draws them with it, so they look the same there.
+pub fn live(row: &Row, inner: usize, palette: &Palette) -> Vec<String> {
     let under = |more: &[crate::sheet::Under]| -> Vec<String> {
         more.iter()
             .map(|line| panel::continued(&line.text, inner, palette))
@@ -1250,6 +1377,15 @@ fn live(row: &Row, inner: usize, palette: &Palette) -> Vec<String> {
         Row::Item { mark, text, detail } => {
             vec![panel::item_row(*mark, text, detail, inner, palette)]
         }
+        Row::Workers {
+            mark,
+            name,
+            cells,
+            span,
+            text,
+        } => vec![panel::workers_row(
+            *mark, name, cells, *span, text, inner, palette,
+        )],
         Row::Text(pieces) if pieces.is_empty() => Vec::new(),
         Row::Text(pieces) => vec![panel::fit(pieces, inner, palette)],
         Row::Line(line) => vec![panel::spread(
@@ -1298,13 +1434,18 @@ fn footer_row(
 }
 
 /// The time the running stages with whole totals need at their `rates`,
-/// the longest of them.
+/// the longest of them; a stage whose rate another row shows is left to
+/// that row, which says its own time left.
 fn remaining(shared: &Shared, rates: &[Option<f64>]) -> Option<Duration> {
     shared
         .stages
         .iter()
         .zip(rates)
-        .filter(|(stage, _)| stage.state() == State::Running && !stage.open.load(Ordering::Relaxed))
+        .filter(|(stage, _)| {
+            stage.state() == State::Running
+                && !stage.open.load(Ordering::Relaxed)
+                && !stage.rate_elsewhere.load(Ordering::Relaxed)
+        })
         .filter_map(|(stage, rate)| {
             let total = stage.total.load(Ordering::Relaxed);
             let done = stage.done.load(Ordering::Relaxed);
@@ -1386,6 +1527,18 @@ fn flat(row: &Row) -> Vec<Piece> {
             ..
         } => marked(mark, format!(" {field:>FIELD$}  {text}"), detail),
         Row::Item { mark, text, detail } => marked(mark, format!(" {text}"), detail),
+        Row::Workers {
+            mark,
+            name,
+            cells,
+            text,
+            ..
+        } => {
+            let mut pieces = cells.clone();
+            pieces.push(plain("  "));
+            pieces.extend(text.iter().cloned());
+            headed(*mark, name, pieces)
+        }
         Row::Text(pieces) => pieces.clone(),
         Row::Line(line) => {
             let mut pieces = line.text.clone();
@@ -1446,9 +1599,10 @@ fn quiet(text: impl Into<String>) -> Piece {
     (Tone::Quiet, text.into())
 }
 
-/// Adds `rate` a second in `unit` to `text` after a dot, once it is known.
+/// Adds `rate` a second in `unit` to `text` after a dot, once it is known
+/// and shows more than none.
 fn with_rate(text: &mut Vec<Piece>, unit: Unit, rate: Option<f64>) {
-    if let Some(rate) = rate {
+    if let Some(rate) = rate.filter(|rate| rate.round() >= 1.0) {
         text.push(quiet(" · "));
         text.push(plain(per_second(unit, rate)));
     }
@@ -1544,12 +1698,12 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use super::{
-        EMPTY, Ending, FILLED, Glance, Line, Progress, Shared, Spec, Stage, StageRow, Times, Tone,
-        Unit, View, Watch, blank, render, shortened, stage_row,
+        EMPTY, Ending, FILLED, Glance, Graphic, Line, Progress, Shared, Spec, Stage, StageRow,
+        Times, Tone, Unit, View, Watch, blank, live, quiet, render, stage_row,
     };
     use crate::panel::{
         BRAND, COLOURED, Glyphs, LOWEST, Mark, NARROWEST, PLAIN, Palette, Piece, Surface, WIDEST,
-        base, square_glyph, stray_glyphs, visible_width,
+        base, shortened, square_glyph, stray_glyphs, visible_width,
     };
     use crate::sheet::Row;
 
@@ -1703,34 +1857,44 @@ mod tests {
         (progress, captured)
     }
 
-    /// The warm the README shows, with the shaders still translated beside
-    /// the pipelines built: the warm sample's stages, the shaders part
-    /// done, and over its two lines of the pipelines two of the
-    /// translation, its counts and its workers.
-    fn both_sample(now: Instant) -> Shared {
+    /// The warm the README shows: the warm sample's shaders translated and
+    /// book read, then its pipelines built, those ready before apart from
+    /// those built now, the rate left to the workers graph of the builders,
+    /// and no notes.
+    fn building_sample(now: Instant) -> Shared {
         let mut shared = warm_sample(now);
-        let shaders = Stage::new(SHADERS, None);
-        shaders.begin(26_503);
-        shaders.reach(14_207);
-        shared.stages[0] = Arc::new(shaders);
-        let counts = Arc::new(Line::default());
-        counts.set(vec![plain(
-            "translated 14,207 of 26,503 · 202 a second · about 1:00 left",
-        )]);
-        let workers = Arc::new(Line::default());
-        workers.set(vec![
-            plain("translators "),
-            (Tone::Done, FILLED.repeat(24)),
-            (Tone::Quiet, EMPTY.repeat(8)),
-            plain("  24 of 32 busy"),
-        ]);
-        shared.lines.insert(0, workers);
-        shared.lines.insert(0, counts);
+        let pipelines = Stage::new(PIPELINES, None);
+        pipelines.begin(9_184);
+        pipelines.reach(8_874);
+        pipelines.ready(7_674);
+        pipelines.rate_elsewhere();
+        shared.stages[2] = Arc::new(pipelines);
+        let quiet = |words: &str| (Tone::Quiet, String::from(words));
+        let graph = Arc::new(Line::default());
+        graph.put(Row::workers(
+            Mark::Busy,
+            "building",
+            vec![(Tone::Done, FILLED.to_owned()); 24],
+            32,
+            vec![
+                plain("24 of 24 busy"),
+                quiet(" · "),
+                plain("1,200 of 1,510"),
+                quiet(" built"),
+                quiet(" · "),
+                plain("6/s"),
+                quiet(" · "),
+                quiet("about "),
+                plain("52 s"),
+                quiet(" left"),
+            ],
+        ));
+        shared.lines = vec![graph, Arc::new(Line::default())];
         shared
     }
 
-    /// The rates of [`both_sample`]'s stages.
-    const BOTH_RATES: [Option<f64>; 3] = [Some(202.0), None, Some(5.8)];
+    /// The rates of [`building_sample`]'s stages: the pipelines'.
+    const BUILDING_RATES: [Option<f64>; 3] = [None, None, Some(6.2)];
 
     /// The warm panel as consoles of the usual sizes draw it, for a look by
     /// eye: with `RAVANA_PREVIEW_DIR` set, each is written there as
@@ -1744,7 +1908,7 @@ mod tests {
             return;
         };
         let now = Instant::now();
-        let shared = both_sample(now);
+        let shared = building_sample(now);
         for (columns, rows) in [(81, 40), (WIDEST + 1, 50), (81, 24), (60, 30)] {
             let view = View {
                 columns,
@@ -1752,24 +1916,22 @@ mod tests {
                 palette: &PLAIN,
                 tick: 2,
             };
-            let drawn = render(&shared, &view, &BOTH_RATES, now).join("\n");
+            let drawn = render(&shared, &view, &BUILDING_RATES, now).join("\n");
             std::fs::write(folder.join(format!("warm-{columns}x{rows}.txt")), drawn).unwrap();
         }
-        let mut left_out = both_sample(now);
-        let line = Arc::new(Line::default());
-        line.set(vec![
+        let left_out = building_sample(now);
+        left_out.lines[1].set(vec![
             (Tone::Quiet, String::from("left out ")),
             plain("1,000"),
             (Tone::Quiet, String::from(" (ray tracing off)")),
         ]);
-        left_out.lines.insert(3, line);
         let view = View {
             columns: 81,
             rows: 40,
             palette: &PLAIN,
             tick: 2,
         };
-        let drawn = render(&left_out, &view, &BOTH_RATES, now).join("\n");
+        let drawn = render(&left_out, &view, &BUILDING_RATES, now).join("\n");
         std::fs::write(folder.join("warm-left-out-81x40.txt"), drawn).unwrap();
     }
 
@@ -1812,6 +1974,149 @@ mod tests {
             stage_row(&pipelines, Some(5.8), 76, &view, Instant::now())
         );
         progress.clear();
+    }
+
+    /// A stage with a part ready before shows that part apart from its
+    /// work now, its bar counting it as done. Held, it waits, with what is
+    /// left and why. Ended with words, it says them. A rate that rounds to
+    /// none, a rate another row shows and a time under a tenth of a second
+    /// stay out of its row.
+    #[test]
+    fn stages_tell_what_was_ready_and_what_waits() {
+        let now = Instant::now();
+        let text = |stage: &Stage, rate: Option<f64>| {
+            let (mark, graphic, pieces) = stage.words(rate, now);
+            let words: String = pieces.iter().map(|(_, words)| words.as_str()).collect();
+            (mark, graphic, words)
+        };
+        let pipelines = Stage::new(PIPELINES, None);
+        pipelines.begin(9_184);
+        pipelines.reach(7_674);
+        pipelines.ready(7_674);
+        pipelines.hold("to build", "waiting for the shaders");
+        assert_eq!(pipelines.mark(), Mark::Waiting);
+        assert_eq!(
+            text(&pipelines, Some(6.2)),
+            (
+                Mark::Waiting,
+                Graphic::Bar(7_674.0 / 9_184.0),
+                String::from("7,674 ready · 1,510 to build · waiting for the shaders")
+            )
+        );
+        pipelines.go();
+        pipelines.reach(8_874);
+        assert_eq!(pipelines.mark(), Mark::Busy);
+        assert_eq!(
+            text(&pipelines, Some(6.2)).2,
+            "7,674 ready · 1,200 of 1,510 built · 6/s"
+        );
+        assert_eq!(
+            text(&pipelines, Some(0.3)).2,
+            "7,674 ready · 1,200 of 1,510 built"
+        );
+        pipelines.rate_elsewhere();
+        assert_eq!(
+            text(&pipelines, Some(6.2)).2,
+            "7,674 ready · 1,200 of 1,510 built"
+        );
+        pipelines.reach(9_184);
+        pipelines.finish();
+        assert_eq!(text(&pipelines, None).2, "7,674 ready · 1,510 built");
+        let ready = Stage::new(PIPELINES, None);
+        ready.begin(9_184);
+        ready.reach(9_184);
+        ready.ready(9_184);
+        ready.finish();
+        assert_eq!(text(&ready, None).2, "9,184 ready");
+        let nothing = Stage::new(PIPELINES, None);
+        nothing.finish_saying(vec![quiet("nothing to do")]);
+        assert_eq!(
+            text(&nothing, None),
+            (Mark::Done, Graphic::Bar(1.0), String::from("nothing to do"))
+        );
+        let quick = Stage::new(BOOK, None);
+        quick.begin(48_339_763);
+        quick.reach(48_339_763);
+        quick.finish();
+        assert_eq!(text(&quick, None).2, "46.1 MiB read");
+        let starting = Stage::new(SHADERS, None);
+        starting.begin(26_503);
+        assert_eq!(text(&starting, Some(0.2)).2, "0 of 26,503 translated · 0%");
+        let writing = Stage::new(PIPELINES, None);
+        writing.open();
+        writing.begin(0);
+        assert_eq!(
+            text(&writing, None),
+            (Mark::Busy, Graphic::Sweep, String::from("under way"))
+        );
+    }
+
+    /// A row of workers draws its cells in the graphic column: a cell for
+    /// each worker where the column holds them all, else two or more to a
+    /// cell, filled where half of its workers are. Its text starts where
+    /// the stage rows' text does, and gives way from its end.
+    #[test]
+    fn workers_rows_keep_to_the_grid() {
+        let cells = |busy: usize, workers: usize| -> Vec<Piece> {
+            (0..workers)
+                .map(|index| {
+                    if index < busy {
+                        (Tone::Done, FILLED.to_owned())
+                    } else {
+                        (Tone::Quiet, EMPTY.to_owned())
+                    }
+                })
+                .collect()
+        };
+        let words = vec![
+            plain("24 of 32 busy"),
+            quiet(" · "),
+            plain("16,816 of 26,503"),
+            quiet(" · "),
+            plain("533/s"),
+        ];
+        let row = Row::workers(Mark::Busy, "translating", cells(24, 32), 32, words);
+        let wide = live(&row, 296, &PLAIN).join("");
+        assert_eq!(
+            wide.trim_end(),
+            format!(
+                "● translating {}{}{} 24 of 32 busy · 16,816 of 26,503 · 533/s",
+                FILLED.repeat(24),
+                EMPTY.repeat(8),
+                " ".repeat(14)
+            )
+        );
+        let narrow = live(&row, 76, &PLAIN).join("");
+        assert_eq!(
+            narrow.trim_end(),
+            format!(
+                "● translating {}{}{} 24 of 32 busy · 16,816 of 26,503",
+                FILLED.repeat(12),
+                EMPTY.repeat(4),
+                " ".repeat(6)
+            )
+        );
+        let stage = Stage::new(SHADERS, None);
+        stage.begin(26_503);
+        stage.reach(16_816);
+        let view = View {
+            columns: 297,
+            rows: 50,
+            palette: &PLAIN,
+            tick: 0,
+        };
+        let stage_line = stage_row(&stage, None, 296, &view, Instant::now());
+        let start = |line: &str, word: &str| {
+            line.char_indices()
+                .position(|(at, _)| line[at..].starts_with(word))
+        };
+        assert_eq!(start(&wide, "24 of"), start(&stage_line, "16,816 of"));
+        let shared = Row::workers(Mark::Busy, "building", cells(1, 2), 32, Vec::new());
+        assert!(
+            live(&shared, 76, &PLAIN)[0].starts_with(&format!("● building    {FILLED} ")),
+            "{:?}",
+            live(&shared, 76, &PLAIN)
+        );
     }
 
     /// A stage's row too wide for its room leaves out its percentage, then
@@ -1860,8 +2165,8 @@ mod tests {
     }
 
     /// The README shows the warm panel exactly as it is drawn: 80 columns
-    /// wide in a console of 81 columns and 40 rows, without colour, with
-    /// the shaders still translated beside the pipelines built.
+    /// wide in a console of 81 columns and 40 rows, without colour, its
+    /// pipelines being built once the shaders were translated.
     #[test]
     fn readme_shows_the_warm_panel() {
         let now = Instant::now();
@@ -1871,7 +2176,7 @@ mod tests {
             palette: &PLAIN,
             tick: 2,
         };
-        let block = render(&both_sample(now), &view, &BOTH_RATES, now).join("\n");
+        let block = render(&building_sample(now), &view, &BUILDING_RATES, now).join("\n");
         let readme = include_str!("../../../README.md").replace("\r\n", "\n");
         assert!(
             readme.contains(&block),
@@ -2182,7 +2487,7 @@ mod tests {
             ]
         );
         assert!(
-            lines[5].starts_with("√ pipelines   5,633 built in "),
+            lines[5].starts_with("√ pipelines   5,633 built"),
             "{}",
             lines[5]
         );
