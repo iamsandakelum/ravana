@@ -3,8 +3,10 @@
 //! the game reads, and on the weapon and radio wheels a pointer whose
 //! direction picks the slot.
 
+use crate::action::Control;
 use crate::context::Micros;
 use crate::layer::Layer;
+use crate::pad::Pad;
 use crate::settings::Mouse;
 
 /// The speed that pushes a stick fully at sensitivity 1, in counts a
@@ -120,6 +122,15 @@ impl Look {
     #[must_use]
     pub(crate) fn upright(self, (dx, dy): (f32, f32)) -> (f32, f32) {
         if self.invert_y { (dx, dy) } else { (dx, -dy) }
+    }
+}
+
+/// How far `pad` pulls the trigger `trigger`: the right one's pull for
+/// the right trigger, the left one's for any other.
+pub(crate) const fn pull(pad: &Pad, trigger: Control) -> f32 {
+    match trigger {
+        Control::RightTrigger => pad.right_trigger,
+        _ => pad.left_trigger,
     }
 }
 
@@ -240,9 +251,11 @@ fn counts_f32(counts: i32) -> f32 {
 
 #[cfg(test)]
 mod tests {
-    use super::{Look, Pointer, Speed, Wheel, aims};
+    use super::{Look, Pointer, Speed, Wheel, aims, pull};
+    use crate::action::Control;
     use crate::context::Micros;
     use crate::layer::Layer;
+    use crate::pad::Pad;
     use crate::settings::Mouse;
 
     /// The input thread's step, 4 ms.
@@ -449,5 +462,18 @@ mod tests {
         );
         pointer.reset();
         assert_eq!(pointer.step((0, 0), 1.0), (0.0, 0.0));
+    }
+
+    /// The pull read is the aim trigger's: the right trigger's for the
+    /// right one, the left trigger's otherwise.
+    #[test]
+    fn the_pull_is_the_aim_triggers() {
+        let pad = Pad {
+            left_trigger: 0.25,
+            right_trigger: 0.75,
+            ..Pad::default()
+        };
+        assert!((pull(&pad, Control::RightTrigger) - 0.75).abs() < f32::EPSILON);
+        assert!((pull(&pad, Control::LeftTrigger) - 0.25).abs() < f32::EPSILON);
     }
 }

@@ -573,3 +573,36 @@ fn the_wheel_turns_its_panels_while_driving() {
     run.wait(200_000);
     assert_eq!(run.last.buttons & pad::RIGHT_SHOULDER, 0);
 }
+
+/// While aiming, a wheel notch up zooms the scope in on the d-pad's up,
+/// and G throws at once with a long press of RB.
+#[test]
+fn aiming_zooms_on_the_wheel_and_throws_on_g() {
+    let aiming = Stack::Base(Layer::Aiming, None);
+    let mut zoom = Run::new(aiming);
+    zoom.step(&[Event::Notch(key("WheelUp"))]);
+    zoom.wait(200_000);
+    assert_eq!(zoom.presses(pad::UP).len(), 1);
+    let mut throw = Run::new(aiming);
+    throw.step(&[Event::Down(key("G"))]);
+    throw.wait(100_000);
+    throw.step(&[Event::Up(key("G"))]);
+    throw.wait(800_000);
+    let held = throw.presses(pad::RIGHT_SHOULDER);
+    assert_eq!(held.len(), 1, "{held:?}");
+    assert!(held[0] >= 500_000, "{held:?}");
+}
+
+/// Starting to aim lets no held key go: the buttons a key held on foot
+/// presses stay pressed once the aiming layer comes in.
+#[test]
+fn starting_to_aim_lets_no_held_key_go() {
+    let mut run = Run::new(ON_FOOT);
+    run.step(&[Event::Down(key("Space"))]);
+    run.wait(100_000);
+    let held = run.last.buttons;
+    assert_ne!(held, 0);
+    run.switch(Stack::Base(Layer::Aiming, None));
+    run.wait(200_000);
+    assert_eq!(run.last.buttons & held, held);
+}

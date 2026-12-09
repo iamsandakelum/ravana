@@ -135,6 +135,20 @@ pub fn derive(signals: &Signals, text_entry: bool, overlay: bool) -> Context {
     }
 }
 
+/// `context` with the player `aiming`: on foot, the aiming layer, whose
+/// keys zoom a scope on the mouse wheel and throw at once; elsewhere as it
+/// is.
+#[must_use]
+pub(crate) fn aimed(context: Context, aiming: bool) -> Context {
+    match context.stack {
+        Stack::Base(Layer::OnFoot, overlay) if aiming => Context {
+            stack: Stack::Base(Layer::Aiming, overlay),
+            ..context
+        },
+        _ => context,
+    }
+}
+
 /// Follows the context over time: settles base layers, keeps the last
 /// context when the game cannot be read, and counts changes.
 #[derive(Debug, Clone)]
@@ -292,8 +306,8 @@ pub fn current() -> (Context, u32) {
 #[cfg(test)]
 mod tests {
     use super::{
-        Context, PHONE_TOLD, Phone, Seat, Signals, Tracker, Vehicle, current, derive, publish,
-        stack_words,
+        Context, PHONE_TOLD, Phone, Seat, Signals, Tracker, Vehicle, aimed, current, derive,
+        publish, stack_words,
     };
     use crate::layer::{Layer, Stack};
 
@@ -489,5 +503,30 @@ mod tests {
             "on foot with the wheel"
         );
         assert_eq!(stack_words(Stack::Exclusive(Layer::Menu)), "menu");
+    }
+
+    /// Aiming on foot takes the aiming layer, the wheel kept over it; not
+    /// aiming, in a seat or in a menu the situation stays as it is.
+    #[test]
+    fn aiming_on_foot_takes_the_aiming_layer() {
+        let at = |stack| Context {
+            stack,
+            soft_menu: false,
+        };
+        let on_foot = at(Stack::Base(Layer::OnFoot, None));
+        assert_eq!(aimed(on_foot, true).stack, Stack::Base(Layer::Aiming, None));
+        assert_eq!(aimed(on_foot, false), on_foot);
+        let wheel = at(Stack::Base(Layer::OnFoot, Some(Layer::Wheel)));
+        assert_eq!(
+            aimed(wheel, true).stack,
+            Stack::Base(Layer::Aiming, Some(Layer::Wheel))
+        );
+        for other in [
+            at(Stack::Base(Layer::Driving, None)),
+            at(Stack::Base(Layer::Passenger, None)),
+            at(Stack::Exclusive(Layer::Menu)),
+        ] {
+            assert_eq!(aimed(other, true), other);
+        }
     }
 }

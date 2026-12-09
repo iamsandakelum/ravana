@@ -8,7 +8,7 @@
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
 
-use crate::action::{self, ALL_CONTROLS, Action, CONTROLS, Control, Kind, Side, Target};
+use crate::action::{self, ALL_CONTROLS, Action, CONTROLS, Control, Kind, Side, Stick, Target};
 use crate::defaults;
 use crate::key::{self, KEYS, Key};
 use crate::layer::{self, Inherit, LAYERS, Layer, STACKS, Stack};
@@ -307,6 +307,26 @@ impl Table {
             keycaps.push(Key::MOTION);
         }
         keycaps
+    }
+
+    /// The stick the game looks with and the trigger it aims with in
+    /// `stack`, as the game's own layout in effect for its base layer
+    /// places them: the left stick and the right trigger in the left-handed
+    /// layout; the right stick and the left trigger elsewhere, menus
+    /// included.
+    #[must_use]
+    pub(crate) fn look_controls(&self, stack: Stack) -> (Stick, Control) {
+        let Stack::Base(base, _) = stack else {
+            return (Stick::Right, Control::LeftTrigger);
+        };
+        let Some(situation) = base.situation() else {
+            return (Stick::Right, Control::LeftTrigger);
+        };
+        let laid = self.settings.layout_for(base);
+        (
+            layout::look_stick(laid, situation),
+            layout::aim_trigger(laid, situation),
+        )
     }
 
     /// The settings.
