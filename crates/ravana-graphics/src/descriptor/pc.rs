@@ -1861,6 +1861,25 @@ pub fn readable_decoded(
     }
 }
 
+/// The title memory a buffer view reads, as address and bytes: the range
+/// [`readable_decoded`] asks to bring up to date for `view`. That is a
+/// constant view's range, a placed buffer view's address and width, or the
+/// memory of a buffer object a resource view names. 0 bytes for any other
+/// view and for `None`.
+pub fn memory_span(view: Option<&TitleView>) -> (u64, u64) {
+    match view {
+        Some(&TitleView::Constant { address, size }) => (address, u64::from(size)),
+        Some(&(TitleView::Resource { resource, .. } | TitleView::Unordered { resource, .. })) => {
+            unsafe { buffer_memory_at(resource) }.unwrap_or((0, 0))
+        }
+        Some(TitleView::Placed { resource, view, .. }) if resource[0] == 1 => (
+            placed_address(view),
+            u64::from(resource[4]) | u64::from(resource[5]) << 32,
+        ),
+        _ => (0, 0),
+    }
+}
+
 /// The views a clear of the title's unordered view `view` on `list` reads,
 /// as D3D12 asks for them: the view made in this thread's staging slot,
 /// which the clear reads as it is recorded, and copied into scratch slot

@@ -63,8 +63,9 @@ static HOLDS: Whole<1> = Whole::new();
 /// slots of streamed textures on average.
 static STANDING: Whole<5> = Whole::new();
 
-/// The staged views made and found, a frame.
-static STAGED: Whole<2> = Whole::new();
+/// The staged views made, found and ended, those ended idle and those ended
+/// as the memory table's answers moved, a frame.
+static STAGED: Whole<5> = Whole::new();
 
 /// The scratch slots' takes refused and those that waited, in the last
 /// minute.
@@ -298,10 +299,11 @@ pub fn standing_second(shown: f64, made_again: f64, blank: (f64, f64, f64)) {
 }
 
 /// Takes the staged views `made` and `found` a frame for the tables read
-/// through lists.
-pub fn staged_second(made: f64, found: f64) {
+/// through lists, and those ended: all of them, those no list asked for in
+/// eight frames and those whose memory table answers moved.
+pub fn staged_second(made: f64, found: f64, [ended, idle, moved]: [f64; 3]) {
     if super::figures_shown() {
-        STAGED.write(&[made, found]);
+        STAGED.write(&[made, found, ended, idle, moved]);
     }
 }
 
@@ -582,6 +584,12 @@ pub(super) struct Staged {
     pub made: f64,
     /// Found standing there.
     pub found: f64,
+    /// Ended, for any reason.
+    pub ended: f64,
+    /// Ended as no list asked for them in eight frames.
+    pub idle: f64,
+    /// Found standing no more as the memory table's answers moved.
+    pub moved: f64,
 }
 
 /// The scratch slots' takes in the last minute.
@@ -878,7 +886,7 @@ pub(super) fn gather() -> Told {
                     blank_tokens,
                 },
             ),
-        staged: STAGED.read().map(|[made, found]| Staged { made, found }),
+        staged: read_staged(),
         scratch: SCRATCH
             .read()
             .map(|[refused, waited]| Scratch { refused, waited }),
@@ -925,6 +933,19 @@ fn read_closes() -> Option<Closes> {
         game_ms,
         line_ms,
     })
+}
+
+/// The staged views made, found and ended a frame, as last told.
+fn read_staged() -> Option<Staged> {
+    STAGED
+        .read()
+        .map(|[made, found, ended, idle, moved]| Staged {
+            made,
+            found,
+            ended,
+            idle,
+            moved,
+        })
 }
 
 /// The lists queued a frame, the lead-ins among them and the queue calls,

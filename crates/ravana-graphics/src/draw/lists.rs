@@ -4,7 +4,10 @@
 //! call's lists written into the list's upload memory for the card to read,
 //! cut a few at a time from one piece, the words of the call before found
 //! again where a call's are the same; and the lists the latest bind took,
-//! by root slot, for the passes that bind what a call's tables hold.
+//! by root slot, for the passes that bind what a call's tables hold. With
+//! `RAVANA_THIN_COSTS=1` it also keeps the place each list was made for, by
+//! the table's records, so the parts line can count lists made again for
+//! the same records at another place.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -46,6 +49,10 @@ pub struct Listed {
     last_at: u64,
     /// The lists the latest bind took, by root slot.
     latest: Vec<(u8, Arc<[u32]>)>,
+    /// With `RAVANA_THIN_COSTS=1`, the place of the table each list was
+    /// made for last, by the table's count, records' hash and the list's
+    /// writes of title memory.
+    by_records: HashMap<(u32, u64, u64), u64>,
 }
 
 impl Listed {
@@ -111,6 +118,15 @@ impl Listed {
         Some(at)
     }
 
+    /// Notes the place of the table `key` names, a list just made for it,
+    /// by its records alone, with `RAVANA_THIN_COSTS=1`: whether this list
+    /// made a list for the same records at another place before.
+    pub fn made_elsewhere(&mut self, key: &FreshKey) -> bool {
+        self.by_records
+            .insert((key.count, key.hash, key.written), key.handle)
+            .is_some_and(|handle| handle != key.handle)
+    }
+
     /// Begins a bind: no list taken yet.
     pub fn begin_bind(&mut self) {
         self.latest.clear();
@@ -138,6 +154,7 @@ impl Listed {
         self.piece = None;
         self.last.clear();
         self.latest.clear();
+        self.by_records.clear();
     }
 }
 
@@ -146,3 +163,6 @@ fn write_words(at: usize, words: &[u32]) {
     let out = std::ptr::with_exposed_provenance_mut::<u32>(at);
     unsafe { std::ptr::copy_nonoverlapping(words.as_ptr(), out, words.len()) };
 }
+
+#[cfg(test)]
+mod tests;

@@ -879,7 +879,8 @@ fn held(panel: &mut Panel, second: &Second, workers: usize, holds: Option<Holds>
 /// of those had their pipeline being made, the indirect executions, the
 /// state sets of the binds and fixed-function calls a frame with the share
 /// left unsent as the list held them already, `states`, while told, the
-/// staged views found and made a frame, `staged`, while told, and the
+/// staged views found and made a frame, with those ended, ended idle and
+/// ended as the memory table's answers moved, `staged`, while told, and the
 /// scratch slots' takes refused in the last minute, ember with any, with
 /// those that waited, `scratch`, where told.
 fn draws(
@@ -921,6 +922,18 @@ fn draws(
                 &super::status::thousands(count(staged.found)),
                 VALUE,
                 &format!(" FOUND · {} MADE", count(staged.made)),
+            ),
+        );
+        panel.row(
+            "STAGED ENDED",
+            value(
+                &count(staged.ended).to_string(),
+                VALUE,
+                &format!(
+                    " · {} IDLE · {} MOVED",
+                    count(staged.idle),
+                    count(staged.moved)
+                ),
             ),
         );
     }
@@ -1446,6 +1459,7 @@ mod tests {
             line,
             Row::Text { left, .. } if joined(left) == "CLAMPS KEPT"
                 || joined(left) == "STAGED VIEWS"
+                || joined(left) == "STAGED ENDED"
                 || joined(left) == "LEVEL DROPS"
         )));
         let titles = titles(&panel);
@@ -1980,6 +1994,10 @@ mod tests {
         assert_eq!(
             joined(right_of(&panel, "STAGED VIEWS")),
             "1,412 FOUND · 3 MADE"
+        );
+        assert_eq!(
+            joined(right_of(&panel, "STAGED ENDED")),
+            "5 · 2 IDLE · 1 MOVED"
         );
         assert_eq!(
             (
