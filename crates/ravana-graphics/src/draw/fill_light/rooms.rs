@@ -919,6 +919,7 @@ fn asking(gloss: Gloss) -> Settings {
         sky_far: true,
         sky_floor: true,
         sky_steady: true,
+        cover: true,
     }
 }
 
@@ -2088,9 +2089,9 @@ fn the_sky_share_holds_still_under_the_jitter() {
     assert!(steady[0] <= 0.1 && steady[1] <= 0.05, "{steady:?}");
 }
 
-/// The card's time for each pass over the shaded lot, the poles and the
-/// hall, with the steady share of the sky off and on: a bench, its times
-/// printed.
+/// The card's time for each pass over the porch, the shaded lot, the poles
+/// and the hall, without the steady share and the covered places, with
+/// the steady share, and with both: a bench, its times printed.
 #[test]
 #[ignore = "bench: cargo test -p ravana-graphics the_passes_take_their_time -- --ignored --nocapture"]
 #[expect(clippy::print_stdout, reason = "the times are the bench's record")]
@@ -2100,6 +2101,7 @@ fn the_passes_take_their_time_on_the_card() {
     };
     let passes = Passes::new(host).unwrap();
     let scenes = [
+        ("porch", porch(), Eye::new([0.0, EYE_HEIGHT, 2.0], 0.0, 0.0)),
         (
             "shaded lot",
             shaded_lot(0.04, 0.04),
@@ -2114,9 +2116,10 @@ fn the_passes_take_their_time_on_the_card() {
     ];
     for (name, room, eye) in &scenes {
         let seen = Seen::new(host, (room, *eye), 2.0, 1.0);
-        for sky_steady in [false, true] {
+        for (sky_steady, cover) in [(false, false), (true, false), (true, true)] {
             let settings = Settings {
                 sky_steady,
+                cover,
                 ..asking(Gloss::UNSET)
             };
             seen.settle(host, &passes, &settings, 4);
@@ -2125,11 +2128,79 @@ fn the_passes_take_their_time_on_the_card() {
                 .iter()
                 .map(|(step, micros)| format!("{step:?} {micros:.1}"))
                 .collect();
+            let on = |asked: bool| if asked { "on" } else { "off" };
             println!(
-                "{name}, steady share {}: {} us",
-                if sky_steady { "on" } else { "off" },
+                "{name}, steady share {}, covered places {}: {} us",
+                on(sky_steady),
+                on(cover),
                 told.join(", ")
             );
         }
     }
+}
+
+/// A porch seen from the street: the street sending out the light of sun on
+/// stone up to 12 metres ahead, the porch floor beyond it in shade, a
+/// building's front wall 20 metres ahead and 6 high, and a canopy 3 metres
+/// up over the porch from 12 metres ahead to the wall.
+fn porch() -> Room {
+    Room {
+        blocks: vec![
+            block([-40.0, -0.1, -10.0], [40.0, 0.0, 12.0], 1.0),
+            block([-40.0, -0.1, 12.0], [40.0, 0.0, 30.0], 0.15),
+            block([-8.0, 3.0, 12.0], [8.0, 3.2, 20.0], 0.1),
+            block([-40.0, 0.0, 20.0], [40.0, 6.0, 20.5], 0.3),
+        ],
+        sky: 2.0,
+        panes: Vec::new(),
+    }
+}
+
+/// Under a canopy: from the street, where the game's own light is the
+/// sky's light its rays all finding nothing, as flat under the canopy as in
+/// the street, the porch floor 5 to 6 metres under the canopy falls to at
+/// most 0.6 of the street with covered places and the wall under it to at
+/// most half, toward the estimate, as rays meeting the canopy would leave
+/// them, and the street keeps its light; without them the floor keeps the
+/// street's light, the flat grey.
+#[test]
+#[expect(
+    clippy::print_stdout,
+    reason = "the light under the canopy is the test's record"
+)]
+fn a_porch_under_a_canopy_darkens() {
+    let Some((host, _turn)) = card() else {
+        return;
+    };
+    let eye = Eye::new([0.0, EYE_HEIGHT, 2.0], 0.0, 0.0);
+    let floor = [[-1.0, 0.0, 17.5], [0.0, 0.0, 18.0], [1.0, 0.0, 17.5]];
+    let wall = [[-1.0, 1.0, 20.0], [0.0, 1.5, 20.0], [1.0, 1.0, 20.0]];
+    let street = [[-1.0, 0.0, 8.0], [0.0, 0.0, 8.5], [1.0, 0.0, 8.0]];
+    let lit = |cover: bool| {
+        let passes = Passes::new(host).unwrap();
+        let seen = Seen::new(host, (&porch(), eye), 2.0, 1.0);
+        let settings = Settings {
+            cover,
+            ..asking(Gloss::UNSET)
+        };
+        let light = seen.lifted(host, &passes, &settings, 20);
+        let mean = |points: &[[f32; 3]]| {
+            points
+                .iter()
+                .map(|&point| around_point(&light, (eye, PICTURE), point))
+                .sum::<f32>()
+                / 3.0
+        };
+        [mean(&floor), mean(&wall), mean(&street)]
+    };
+    let [floor, wall, street] = lit(true);
+    let [floor_before, wall_before, street_before] = lit(false);
+    let told = format!(
+        "covered: floor {floor}, wall {wall}, street {street}; before: floor {floor_before}, wall {wall_before}, street {street_before}"
+    );
+    println!("{told}");
+    assert!(floor <= 0.6 * street, "{told}");
+    assert!(wall <= 0.5 * street, "{told}");
+    assert!(street >= 0.97 * street_before, "{told}");
+    assert!(floor_before >= 0.9 * street_before, "{told}");
 }
