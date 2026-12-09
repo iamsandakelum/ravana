@@ -275,6 +275,28 @@ pub fn arguments_after_clamps(device: &ID3D12Device, list: &ID3D12GraphicsComman
     )
 }
 
+/// Records on `list` that what compute wrote before it is seen by the
+/// compute after it: one global barrier from compute's unordered accesses
+/// to compute's, where `device` takes enhanced barriers, else a wait for
+/// every unordered access.
+pub fn compute_after_compute(device: &ID3D12Device, list: &ID3D12GraphicsCommandList) {
+    let recorded = global(
+        device,
+        list,
+        (
+            D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+            D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+        ),
+        (
+            D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+            D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+        ),
+    );
+    if !recorded {
+        unsafe { list.ResourceBarrier(&[every_access()]) };
+    }
+}
+
 /// Records on `list` one global barrier from the work and accesses
 /// `before` names to those `after` names, where `device` takes enhanced
 /// barriers. Whether it was recorded.
