@@ -251,6 +251,13 @@ impl Record {
         !self.late.swap(true, Ordering::AcqRel)
     }
 
+    /// Whether it was noted late, as [`Record::note_late`] notes it,
+    /// without noting it.
+    #[cfg(test)]
+    pub fn is_late(&self) -> bool {
+        self.late.load(Ordering::Acquire)
+    }
+
     /// Notes that a draw or dispatch asked for it while it is left out:
     /// whether this is the first time.
     pub fn note_left_out_ask(&self) -> bool {

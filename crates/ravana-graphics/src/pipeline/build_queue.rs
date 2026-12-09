@@ -1340,9 +1340,23 @@ mod tests {
         })
     }
 
+    /// The bytes of a test shader of `stage`: the stage's name, then 24
+    /// bytes of `tag`. Shaders are interned by their bytes alone, so the
+    /// name keeps a compute shader and a vertex shader of one tag apart.
+    /// Without it, whichever test interned the bytes first decided the
+    /// stage the other test's record found.
+    fn shader_bytes(stage: &str, tag: u8) -> Vec<u8> {
+        let mut bytes = stage.as_bytes().to_vec();
+        bytes.extend([tag; 24]);
+        bytes
+    }
+
     /// A record of a compute shader of `tag`'s bytes.
     fn record(tag: u8) -> Arc<Record> {
-        Arc::new(Record::new(vec![intern("compute", &[tag; 24])], None))
+        Arc::new(Record::new(
+            vec![intern("compute", &shader_bytes("compute", tag))],
+            None,
+        ))
     }
 
     /// Whether `left` is the record `right`.
@@ -1599,25 +1613,32 @@ mod tests {
     }
 
     /// With passes waiting, a compute dispatch whose pipeline a worker
-    /// finishes 60 ms on waits for it, whatever its budget of 1 ms says, and
-    /// is not dropped, its record moved to the front of the workers' queue
-    /// once; an ordinary draw on the same budget is dropped at once, and
-    /// without passes waiting so is the dispatch.
+    /// finishes 60 ms after the dispatch moved it to the front waits for it,
+    /// whatever its budget of 1 ms says, and is not dropped, its record
+    /// moved to the front of the workers' queue once; an ordinary draw on
+    /// the same budget is dropped at once, and without passes waiting so is
+    /// the dispatch, long before its worker finishes 2 s on. The first
+    /// worker starts its 60 ms only once the record is at the front, so a
+    /// test thread held up by a loaded machine still finds no result before
+    /// it asks.
     #[test]
     fn passes_wait_for_their_pipelines() {
         let tiny = |_| Duration::from_millis(1);
         let patient = Duration::from_secs(3_600);
-        let finished = |record: &Arc<Record>| {
-            let record = Arc::clone(record);
+        let held = fresh_hold();
+        let dispatch = record(0xC1);
+        dispatch.set_priority(MAKING);
+        let worker = {
+            let record = Arc::clone(&dispatch);
             std::thread::spawn(move || {
+                let begun = Instant::now();
+                while !record.is_late() && begun.elapsed() < Duration::from_secs(10) {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
                 std::thread::sleep(Duration::from_millis(60));
                 record.publish(Err(Arc::from("made")));
             })
         };
-        let held = fresh_hold();
-        let dispatch = record(0xC1);
-        dispatch.set_priority(MAKING);
-        let worker = finished(&dispatch);
         let dropped = super::dropped_being_made();
         let started = Instant::now();
         assert!(super::ask_patiently(&dispatch, patient, (true, true), (tiny, &held)).is_none());
@@ -1632,7 +1653,13 @@ mod tests {
         assert!(super::dropped_being_made() > dropped);
         let unwaited = record(0xC2);
         unwaited.set_priority(MAKING);
-        let worker = finished(&unwaited);
+        let worker = {
+            let record = Arc::clone(&unwaited);
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_secs(2));
+                record.publish(Err(Arc::from("made")));
+            })
+        };
         let before = super::dropped_being_made();
         assert!(super::ask_patiently(&unwaited, patient, (true, false), (tiny, &held)).is_none());
         assert!(unwaited.result().is_none());
@@ -1644,8 +1671,8 @@ mod tests {
     fn pass(tag: u8) -> Arc<Record> {
         Arc::new(Record::new(
             vec![
-                intern("vertex", &[tag; 24]),
-                intern("pixel", &[tag ^ 0xFF; 24]),
+                intern("vertex", &shader_bytes("vertex", tag)),
+                intern("pixel", &shader_bytes("pixel", tag)),
             ],
             Some(GraphicsState {
                 target_count: 1,
