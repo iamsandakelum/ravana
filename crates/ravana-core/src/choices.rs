@@ -1802,10 +1802,7 @@ fn shown_rate(config: &Config, context: Context<'_>) -> u32 {
 /// upscaler.
 fn frames_made(config: &Config, context: Context<'_>) -> u32 {
     let runs = context.series.caps(config.graphics.frame_generation);
-    let upscaler =
-        config
-            .graphics
-            .upscaling_runs(context.series, context.dlss, context.card_memory);
+    let upscaler = config.graphics.upscaling_runs(context.card_facts());
     let made = match runs.kind() {
         None => false,
         Some(FrameKind::Fsr) => context.fsr && upscaler != Upscaling::Game,
