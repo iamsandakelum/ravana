@@ -297,10 +297,13 @@ const fn later(now: Option<(i8, u64)>, way: i8, order: u64) -> Option<(i8, u64)>
     }
 }
 
-/// What a stack is, as far as held keys care: its base layer, and
-/// whether it takes every key.
+/// What a stack is, as far as held keys care: its base layer, aiming
+/// counting as on foot, as the aiming layer only adds keys to those on
+/// foot, so starting or stopping to aim lets no held key go and keeps a
+/// latched aim; and whether it takes every key.
 const fn situation(stack: Stack) -> (Layer, bool) {
     match stack {
+        Stack::Base(Layer::Aiming, _) => (Layer::OnFoot, false),
         Stack::Base(base, _) => (base, false),
         Stack::Exclusive(layer) => (layer, true),
     }

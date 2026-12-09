@@ -578,3 +578,28 @@ fn halves_take_their_own_layouts() {
         Some(Control::Y)
     );
 }
+
+/// The mouse looks with the right stick and aims with the left trigger
+/// under the game's own layout, and with the left stick and the right
+/// trigger under the left-handed one, on foot; menus keep the right stick
+/// and the left trigger.
+#[test]
+fn the_look_stick_and_aim_trigger_follow_the_layout_in_effect() {
+    let on_foot = Stack::Base(Layer::OnFoot, None);
+    let table = Table::build(&Controls::default()).unwrap();
+    assert_eq!(
+        table.look_controls(on_foot),
+        (Stick::Right, Control::LeftTrigger)
+    );
+    let mut left = Controls::default();
+    left.settings.layout = Layout::LeftHanded;
+    let left = Table::build(&left).unwrap();
+    assert_eq!(
+        left.look_controls(on_foot),
+        (Stick::Left, Control::RightTrigger)
+    );
+    assert_eq!(
+        left.look_controls(Stack::Exclusive(Layer::Menu)),
+        (Stick::Right, Control::LeftTrigger)
+    );
+}

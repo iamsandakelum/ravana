@@ -39,7 +39,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::w;
 
-use crate::action::{Control, Stick};
+use crate::action::Stick;
 use crate::bindings;
 use crate::camera;
 use crate::capture;
@@ -49,7 +49,6 @@ use crate::focus::{self, Gate, Switch};
 use crate::game::GameView;
 use crate::key::{self, KEYS, Key, Stroke};
 use crate::layer::{Layer, Stack};
-use crate::layout;
 use crate::lost::Lost;
 use crate::mapper::{Event, Mapper};
 use crate::menu::{self, Feed};
@@ -166,6 +165,9 @@ struct Input {
     keys_pad: Pad,
     /// The wheel overlay was up last read.
     wheel_up: bool,
+    /// Whether the player aimed at the last read: the aim key held or
+    /// latched, or the aim trigger pulled at least halfway.
+    aiming: bool,
     /// When the controls file was last looked at.
     watched: Micros,
     /// Since when the game's state has not read, and whether that was
@@ -219,6 +221,7 @@ fn run(publish: &dyn Fn(Pad) -> Option<u64>) {
         buffer: vec![0; 2048],
         keys_pad: Pad::default(),
         wheel_up: false,
+        aiming: false,
         watched: 0,
         unread: None,
         read_yet: false,
@@ -306,8 +309,10 @@ impl Input {
         let felt = if takes { reports.motion } else { (0, 0) };
         let asked = self.schedule.motion(elapsed);
         let motion = (felt.0 + asked.0, felt.1 + asked.1);
-        let (looks_with, aims_with) = look_controls(table, context.stack);
-        let aiming = motion::aims(pull(&keys, aims_with).max(pull(&controllers, aims_with)));
+        let (looks_with, aims_with) = table.look_controls(context.stack);
+        let aiming =
+            motion::aims(motion::pull(&keys, aims_with).max(motion::pull(&controllers, aims_with)));
+        self.aiming = aiming;
         self.move_sticks(&mut keys, motion, (context, aiming, looks_with), now, table);
         let merged = if open {
             Pad::default()
@@ -509,8 +514,10 @@ impl Input {
             (Some(menu), None)
         } else if let Some(game) = crate::game_view() {
             let signals = game.signals();
+            let aiming = self.aiming;
             (
-                signals.map(|signals| context::derive(&signals, false, false)),
+                signals
+                    .map(|signals| context::aimed(context::derive(&signals, false, false), aiming)),
                 signals,
             )
         } else {
@@ -618,32 +625,6 @@ impl Input {
         };
         *stick_x = further(*stick_x, x);
         *stick_y = further(*stick_y, y);
-    }
-}
-
-/// The stick the game looks with and the trigger it aims with in `stack`,
-/// as the game's own layout in effect for its base layer places them:
-/// the left stick and the right trigger in the left-handed layout; the
-/// right stick and the left trigger elsewhere, menus included.
-fn look_controls(table: &bindings::Table, stack: Stack) -> (Stick, Control) {
-    let Stack::Base(base, _) = stack else {
-        return (Stick::Right, Control::LeftTrigger);
-    };
-    let Some(situation) = base.situation() else {
-        return (Stick::Right, Control::LeftTrigger);
-    };
-    let laid = table.settings().layout_for(base);
-    (
-        layout::look_stick(laid, situation),
-        layout::aim_trigger(laid, situation),
-    )
-}
-
-/// How far `pad` pulls the trigger `trigger`.
-const fn pull(pad: &Pad, trigger: Control) -> f32 {
-    match trigger {
-        Control::RightTrigger => pad.right_trigger,
-        _ => pad.left_trigger,
     }
 }
 
@@ -996,47 +977,4 @@ fn read_report(
     };
     reports.motion.0 = reports.motion.0.saturating_add(x);
     reports.motion.1 = reports.motion.1.saturating_add(y);
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{look_controls, pull};
-    use crate::action::{Control, Stick};
-    use crate::bindings::Table;
-    use crate::layer::{Layer, Stack};
-    use crate::layout::Layout;
-    use crate::pad::Pad;
-    use crate::settings::Controls;
-
-    /// The mouse looks with the right stick and aims with the left trigger
-    /// under the game's own layout, and with the left stick and the right
-    /// trigger under the left-handed one, on foot; menus keep the right
-    /// stick, and the pull read is the aim trigger's.
-    #[test]
-    fn the_mouse_follows_the_layouts_look_and_aim() {
-        let on_foot = Stack::Base(Layer::OnFoot, None);
-        let table = Table::build(&Controls::default()).unwrap();
-        assert_eq!(
-            look_controls(&table, on_foot),
-            (Stick::Right, Control::LeftTrigger)
-        );
-        let mut left = Controls::default();
-        left.settings.layout = Layout::LeftHanded;
-        let left = Table::build(&left).unwrap();
-        assert_eq!(
-            look_controls(&left, on_foot),
-            (Stick::Left, Control::RightTrigger)
-        );
-        assert_eq!(
-            look_controls(&left, Stack::Exclusive(Layer::Menu)),
-            (Stick::Right, Control::LeftTrigger)
-        );
-        let pad = Pad {
-            left_trigger: 0.25,
-            right_trigger: 0.75,
-            ..Pad::default()
-        };
-        assert_eq!(pull(&pad, Control::RightTrigger), 0.75);
-        assert_eq!(pull(&pad, Control::LeftTrigger), 0.25);
-    }
 }
