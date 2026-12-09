@@ -32,8 +32,10 @@ pub(super) enum Ruled {
 /// relocations, whose scan reads the whole group's counts; then the seven
 /// other tiled cascade and misc shadow renderers, whose local forms are
 /// not exact, so that every tile of the sun's shadow takes its filter as
-/// the console does, and the checkerboard misc renderer, whose wave-wide
-/// counts choose a tile's further depth samples; then the
+/// the console does, and the five misc renderers of the local lights'
+/// shadows, plain, checkerboard, with hair, and the two with their
+/// further paths, whose wave-wide counts choose a tile's further depth
+/// samples; then the
 /// programs of the whole-wave table whose local forms are not exact and
 /// whose lanes choose a whole tile's, cell's or box's result: the shadow
 /// cascades' two tile clears, the traced shadows' tile classification and
@@ -46,7 +48,7 @@ pub(super) enum Ruled {
 /// two fire resolves and the four liquid trail decal spawns. The table's
 /// distant vehicle light culls and lens flare scans, which choose sprites
 /// and no tile, take the order every other program takes.
-const WAVE_FIRST: [u64; 52] = [
+const WAVE_FIRST: [u64; 56] = [
     0x0A5E_CFEE_6B79_E13B,
     0xBC76_C37F_9FA3_672B,
     0x12B0_005A_30BC_18A9,
@@ -71,6 +73,10 @@ const WAVE_FIRST: [u64; 52] = [
     0x1D44_A723_BDEB_BF27,
     0xB4B0_4272_3270_7598,
     0x804B_342C_B4B9_D1E9,
+    0x65DE_113E_23FA_4FDD,
+    0x240C_B516_C1AF_0BC3,
+    0x466E_C41D_3F9D_24C0,
+    0x56F3_BF2D_9388_E5A7,
     0xEAB9_6ED5_D168_4967,
     0x0C02_8454_B585_43F0,
     0x2620_6188_6907_2A85,
@@ -147,14 +153,14 @@ const OWN_BARRIERS: [(u64, u32); 2] =
 /// widened first with them off, two or four console waves a group using
 /// no LDS, whose wave-wide tests pick one filter for a block: the six the
 /// spec runs so, then the seven other cascade and misc renderers and the
-/// checkerboard misc renderer; then
+/// five misc renderers of the local lights' shadows; then
 /// eight widened programs of one console wave a group that run faster so
 /// on the card: the two light clusterings, the two ray bin offsets, the
 /// diffusion and density gathers, the water's optical depth and the BVH
 /// fallback of the indirect light; then the raster shadows' tile clear,
 /// four console waves a group sharing memory, and the shadow masks that
 /// sample hair on screen, one console wave a group sharing memory.
-const LANE_PAIRS: [u64; 24] = [
+const LANE_PAIRS: [u64; 28] = [
     0xF133_E35E_FED2_A48A,
     0x20B7_8EE1_2ECD_B57D,
     0xCE79_E9EB_A7AE_0348,
@@ -169,6 +175,10 @@ const LANE_PAIRS: [u64; 24] = [
     0x1D44_A723_BDEB_BF27,
     0xB4B0_4272_3270_7598,
     0x804B_342C_B4B9_D1E9,
+    0x65DE_113E_23FA_4FDD,
+    0x240C_B516_C1AF_0BC3,
+    0x466E_C41D_3F9D_24C0,
+    0x56F3_BF2D_9388_E5A7,
     0xD3E5_B737_EA7C_C150,
     0x55D2_BCE9_1EC9_ABCC,
     0x2809_DB6C_31DE_483D,
@@ -319,6 +329,10 @@ mod tests {
         assert_eq!(ruled(0xF133_E35E_FED2_A48A), Some(Ruled::WaveFirst));
         assert!(lane_paired(0x804B_342C_B4B9_D1E9));
         assert_eq!(ruled(0x804B_342C_B4B9_D1E9), Some(Ruled::WaveFirst));
+        assert!(lane_paired(0x65DE_113E_23FA_4FDD));
+        assert!(lane_paired(0x56F3_BF2D_9388_E5A7));
+        assert_eq!(ruled(0x240C_B516_C1AF_0BC3), Some(Ruled::WaveFirst));
+        assert_eq!(ruled(0x466E_C41D_3F9D_24C0), Some(Ruled::WaveFirst));
         assert!(lane_paired(0xD3E5_B737_EA7C_C150));
         assert!(lane_paired(0xF8F7_1293_0C60_6707));
         assert!(lane_paired(0x0C02_8454_B585_43F0));
