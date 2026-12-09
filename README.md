@@ -441,6 +441,7 @@ Xbox controllers work as on the console. Up to four controllers and the keyboard
 | Pause · map | <kbd>Esc</kbd> or <kbd>P</kbd> · <kbd>M</kbd> |  |  |
 | D-pad | Arrow keys |  |  |
 | Look around (for stick prompts) | <kbd>I</kbd> <kbd>J</kbd> <kbd>K</kbd> <kbd>L</kbd> |  |  |
+| Special ability (both sticks) | <kbd>Caps Lock</kbd> |  |  |
 
 | Flying | | Menus | |
 |---|---|---|---|

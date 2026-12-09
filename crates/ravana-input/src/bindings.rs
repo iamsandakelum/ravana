@@ -29,6 +29,8 @@ pub enum Output {
     Axis(Control),
     /// Halves how far keys push the left stick while held.
     Walk,
+    /// Presses both sticks while the key is held, at least a frame.
+    Sticks,
     /// Nothing: the key is swallowed.
     Nothing,
 }
@@ -53,7 +55,7 @@ impl Output {
             | Self::Tap(control)
             | Self::HoldOnly(control)
             | Self::Axis(control) => Some(control),
-            Self::Walk | Self::Nothing => None,
+            Self::Walk | Self::Sticks | Self::Nothing => None,
         }
     }
 }
@@ -757,6 +759,7 @@ fn outputs_of(
             Target::Press(control, _) => press(layer, layout, control, &bound),
             Target::Axis(control) => Output::Axis(control),
             Target::Walk => Output::Walk,
+            Target::Sticks => Output::Sticks,
             Target::Nothing => Output::Nothing,
         };
         if key.is_wheel() && matches!(output, Output::HoldOnly(_)) {
