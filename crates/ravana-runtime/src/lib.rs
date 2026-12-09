@@ -14,6 +14,7 @@
 
 mod allocator;
 mod allotted;
+mod audio;
 mod bind;
 mod blur;
 mod book;
@@ -497,6 +498,7 @@ fn bootstrap() -> Result<u32, String> {
     changes::frame_rate(image);
     watchdog::quiet(image);
     private::schedule();
+    audio::install();
     ravana_platform::xmem::budget::card_charge_from(ravana_graphics::video::card_charge);
     let paced = ravana_platform::process::pace::pace();
     tracing::info!(target: "host", ?paced, "the process's pace");

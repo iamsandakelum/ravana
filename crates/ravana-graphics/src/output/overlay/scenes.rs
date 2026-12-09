@@ -19,8 +19,9 @@ use super::screen::Screen;
 use super::sheets::Output;
 use super::status::{self, History, Sources};
 use super::told::{
-    Asked, Closes, Console, Detail, Drops, Fed, Holds, KeptHeaps, Landings, Pacing, Passes, Queued,
-    Queues, Rays, Relay, Scratch, Sends, Staged, Standing, States, Sweep, Told, Watch,
+    Asked, AudioWork, Closes, Console, Detail, Drops, Fed, Holds, KeptHeaps, Landings, Pacing,
+    Passes, Queued, Queues, Rays, Relay, Scratch, Sends, Staged, Standing, States, Sweep, Told,
+    Watch,
 };
 use crate::output::costs::{PARTS, Part};
 use crate::output::shapes::{Plane, Shapes};
@@ -75,7 +76,8 @@ pub(super) fn second() -> Second {
 /// questions asked ahead, a fifth of the runs on the second queue, a
 /// hold's workers making pipelines, slots on their old pictures, streamed
 /// textures a level down for the card's memory, the structures' cost
-/// learnt past their estimate, and a few console instructions emulated.
+/// learnt past their estimate, a few console instructions emulated, and
+/// the audio workers busy for about a third of a second.
 pub(super) const fn told() -> Told {
     Told {
         asked: Some(Asked {
@@ -161,6 +163,10 @@ pub(super) const fn told() -> Told {
         console: Some(Console {
             faults: 4.2,
             ms: 0.03,
+        }),
+        audio: Some(AudioWork {
+            ms: 312.0,
+            late: 0.0,
         }),
         rays: Some(Rays {
             learnt: 1.42,

@@ -577,6 +577,7 @@ version = "0.3.0-beta1"
 dependencies = [
  "blake3",
  "mimalloc",
+ "ravana-audio",
  "ravana-core",
  "ravana-d3d",
  "ravana-graphics",

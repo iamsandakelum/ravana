@@ -13,8 +13,8 @@
 //! the write watch's kernel calls outside the submissions' queries with the
 //! caller that took most, the heap buffer passes, the read-back objects'
 //! landings, the relay's and the sweep's waits, the room's sweeps and the
-//! kept heaps made and let go, and the console instructions emulated for
-//! the game; each set written
+//! kept heaps made and let go, the console instructions emulated for the
+//! game, and the audio workers' time; each set written
 //! whole by the line that counts it, a few stores once a second, and read
 //! whole by the overlay's thread. The ray-tracing structures' counts and
 //! the workers a hold of the title added are read where they are kept,
@@ -176,6 +176,19 @@ static CONSOLE: Whole<2> = Whole::new();
 pub fn console_second(faults: f64, milliseconds: f64) {
     if super::figures_shown() {
         CONSOLE.write(&[faults, milliseconds]);
+    }
+}
+
+/// The audio workers in the last second: busy milliseconds and late DSP
+/// blocks.
+static AUDIO: Whole<2> = Whole::new();
+
+/// Takes the audio workers' busy `milliseconds` in the last second and the
+/// DSP blocks that completed `late`.
+#[expect(clippy::cast_precision_loss, reason = "a second's late blocks are few")]
+pub fn audio_second(milliseconds: f64, late: u64) {
+    if super::figures_shown() {
+        AUDIO.write(&[milliseconds, late as f64]);
     }
 }
 
@@ -641,6 +654,15 @@ pub(super) struct Relay {
     pub to_free: f64,
 }
 
+/// The audio workers in the last second.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct AudioWork {
+    /// Busy milliseconds.
+    pub ms: f64,
+    /// DSP blocks that completed late.
+    pub late: f64,
+}
+
 /// Console instructions emulated for the game, per frame.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) struct Console {
@@ -698,6 +720,8 @@ pub(super) struct Told {
     pub drops: Option<Drops>,
     /// The console instructions emulated for the game.
     pub console: Option<Console>,
+    /// The audio workers.
+    pub audio: Option<AudioWork>,
     /// The ray-tracing structures, while host structures are built.
     pub rays: Option<Rays>,
     /// The workers a hold of the title added, running now.
@@ -799,6 +823,7 @@ pub(super) fn gather() -> Told {
             .map(|[below, earned]| Detail { below, earned }),
         drops: DROPS.read().map(|[ahead, left]| Drops { ahead, left }),
         console: CONSOLE.read().map(|[faults, ms]| Console { faults, ms }),
+        audio: AUDIO.read().map(|[ms, late]| AudioWork { ms, late }),
         rays: rays(),
         workers: crate::pipeline::build_queue::hold_workers(),
         second_queue: crate::host::made().is_some_and(crate::host::Host::has_second),
