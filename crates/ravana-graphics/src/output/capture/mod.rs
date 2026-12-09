@@ -74,6 +74,10 @@ static FOUND: Mutex<Vec<u64>> = Mutex::new(Vec::new());
 /// calls with them, whatever `RAVANA_CAPTURE_TARGETS` says.
 static WHOLE: Mutex<Vec<u64>> = Mutex::new(Vec::new());
 
+/// The latest frame [`WHOLE`] holds, 0 while it holds none. A frame past
+/// it is not kept whole, which [`whole`] answers with no lock.
+static WHOLE_LAST: AtomicU64 = AtomicU64::new(0);
+
 /// Whether a frame kept has shown more than one colour yet.
 static SHOWN_SOMETHING: AtomicBool = AtomicBool::new(false);
 
@@ -175,6 +179,7 @@ pub fn keep_whole(number: u64) {
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .push(number);
+    WHOLE_LAST.fetch_max(number, Ordering::Release);
     FOUND
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
@@ -182,7 +187,13 @@ pub fn keep_whole(number: u64) {
 }
 
 /// Whether the title's frame `number` is one the frame watch keeps whole.
+/// A frame past the latest one kept is answered with no lock, so the
+/// checks made at every call and every view readied cost one load while
+/// no frame is kept.
 pub(super) fn whole(number: u64) -> bool {
+    if number > WHOLE_LAST.load(Ordering::Acquire) {
+        return false;
+    }
     WHOLE
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
