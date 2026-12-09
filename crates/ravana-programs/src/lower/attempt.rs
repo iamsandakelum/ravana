@@ -292,6 +292,9 @@ pub(super) struct Attempt<'a> {
     /// The values some use can show the sign of zero of, made once asked
     /// for.
     pub(super) zero_signs: OnceCell<FastSet<Value>>,
+    /// The sites of the reciprocals a rounding to a whole number reads
+    /// soon after, made once asked for.
+    pub(super) quantized: OnceCell<FastSet<Site>>,
     /// Whether every thread of the group runs each block alike, made once
     /// asked for; none where a block leaves by an address in registers.
     pub(super) group_alike: OnceCell<Option<Vec<bool>>>,
@@ -395,7 +398,6 @@ impl<'a> Attempt<'a> {
         let (outputs, output_halves) = declared(&signatures.outputs);
         let (primitives, primitive_halves) = declared(&signatures.primitives);
         (out.inputs, out.outputs, out.primitives) = (inputs, outputs, primitives);
-        let blocks = ir.blocks.len();
         Ok(Self {
             native,
             ir,
@@ -447,12 +449,13 @@ impl<'a> Attempt<'a> {
             read_later: OnceCell::new(),
             joins_read: OnceCell::new(),
             zero_signs: OnceCell::new(),
+            quantized: OnceCell::new(),
             group_alike: OnceCell::new(),
             section_reads: FastMap::default(),
             minima: FastMap::default(),
-            blocks: vec![None; blocks],
-            tails: vec![None; blocks],
-            place: vec![usize::MAX; blocks],
+            blocks: vec![None; ir.blocks.len()],
+            tails: vec![None; ir.blocks.len()],
+            place: vec![usize::MAX; ir.blocks.len()],
             booleans: Booleans::default(),
             lane_bits: FastMap::default(),
             lane_failures: FastMap::default(),
