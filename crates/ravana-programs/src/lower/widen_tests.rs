@@ -1202,7 +1202,7 @@ fn walks_skips_kept_as_marks_inert() {
     let ladder = LadderSwitches {
         forms: WaveForms {
             marks: true,
-            ..WaveForms::default()
+            ..WaveForms::NONE
         },
         ..LadderSwitches::default()
     };

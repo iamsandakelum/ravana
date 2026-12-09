@@ -208,7 +208,8 @@ pub fn lower_switches(read: impl Fn(&str) -> Option<String>) -> LowerSwitches {
 
 /// The ladder's switches as `read` gives each one's text by name:
 /// `RAVANA_WAVE_LOCAL`, `RAVANA_WAVE_WIDE`, `RAVANA_LOOPS_WAVE` and
-/// `RAVANA_WAVE_FORMS` as their settings read; the form without skips
+/// `RAVANA_WAVE_FORMS` as their settings read, the marks unless the
+/// last says otherwise; the form without skips
 /// with scalars followed tried unless `RAVANA_WAVE_DEEP_SKIPS` is `0`, the
 /// exact forms in place of an inexact first emission unless
 /// `RAVANA_EXACT_FIRST` is `0`, and lane pairs unless `RAVANA_LANE_PAIRS`
@@ -370,7 +371,7 @@ impl LoopsWave {
 
 /// The forms of the spec the ladder takes besides its own for console
 /// waves of 64 lanes on a host of 32, each on its own or all together.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct WaveForms {
     /// The allocation idiom's further rules: a place times a plain size by
     /// a 24-bit multiply-add, a guarded write held plain to what reads it
@@ -380,7 +381,7 @@ pub struct WaveForms {
     /// The stripped forms of the programs ruled so keep the branches they
     /// leave out as marks: a console wave with no lane left ends at an
     /// early-out or walks the region inert, and the skips whose loops it
-    /// would leave by their ways are left out too.
+    /// would leave by their ways are left out too. On by default.
     pub marks: bool,
 }
 
@@ -391,11 +392,27 @@ impl WaveForms {
         marks: true,
     };
 
-    /// The setting `text` makes, spaces around each name ignored: `1` or
-    /// `all` every form, else the forms of the names it holds, commas
-    /// between, `idiom` and `marks`; none unset or for other names.
+    /// No form.
+    pub const NONE: Self = Self {
+        idiom: false,
+        marks: false,
+    };
+
+    /// The forms taken unless the switch names others: the marks.
+    pub const DEFAULT: Self = Self {
+        idiom: false,
+        marks: true,
+    };
+
+    /// The setting `text` makes, spaces around each name ignored: unset,
+    /// [`Self::DEFAULT`]; `1` or `all` every form; else the forms of the
+    /// names it holds, commas between, `idiom` and `marks`, so none for
+    /// `0`, `none` or other names.
     pub fn parse(text: Option<&str>) -> Self {
-        let names: Vec<&str> = text.unwrap_or_default().split(',').map(str::trim).collect();
+        let Some(text) = text else {
+            return Self::DEFAULT;
+        };
+        let names: Vec<&str> = text.split(',').map(str::trim).collect();
         if names.iter().any(|&name| matches!(name, "1" | "all")) {
             return Self::ALL;
         }
@@ -438,7 +455,7 @@ impl Default for LadderSwitches {
             deep_skips: true,
             loops: LoopsWave::Halves,
             exact_first: true,
-            forms: WaveForms::default(),
+            forms: WaveForms::DEFAULT,
             lane_pairs: true,
         }
     }
@@ -624,7 +641,7 @@ mod tests {
             deep_skips: false,
             loops: LoopsWave::Compute,
             exact_first: false,
-            forms: WaveForms::default(),
+            forms: WaveForms::NONE,
             lane_pairs: false,
         };
         assert_eq!(set, expected);
@@ -635,31 +652,34 @@ mod tests {
         assert!(other.lane_pairs);
     }
 
-    /// The spec's forms: none unset or for names that mean nothing; every
-    /// one at `1` or `all`; else each one named, spaces around the names
-    /// ignored.
+    /// The spec's forms: the marks alone unset; none at `0`, `none` or for
+    /// names that mean nothing; every one at `1` or `all`; else each one
+    /// named, spaces around the names ignored.
     #[test]
     fn reads_the_wave_forms() {
-        assert_eq!(WaveForms::parse(None), WaveForms::default());
-        assert_eq!(WaveForms::parse(Some("0")), WaveForms::default());
-        assert_eq!(WaveForms::parse(Some("other")), WaveForms::default());
+        assert_eq!(WaveForms::parse(None), WaveForms::DEFAULT);
+        assert_eq!(WaveForms::DEFAULT, WaveForms::parse(Some("marks")));
+        assert_eq!(LadderSwitches::default().forms, WaveForms::DEFAULT);
+        assert_eq!(WaveForms::parse(Some("0")), WaveForms::NONE);
+        assert_eq!(WaveForms::parse(Some("none")), WaveForms::NONE);
+        assert_eq!(WaveForms::parse(Some("other")), WaveForms::NONE);
         assert_eq!(WaveForms::parse(Some("1")), WaveForms::ALL);
         assert_eq!(WaveForms::parse(Some(" all ")), WaveForms::ALL);
         assert_eq!(
             WaveForms::parse(Some("other, idiom ")),
             WaveForms {
                 idiom: true,
-                ..WaveForms::default()
+                ..WaveForms::NONE
             }
         );
         assert_eq!(
             WaveForms::parse(Some("marks")),
             WaveForms {
                 marks: true,
-                ..WaveForms::default()
+                ..WaveForms::NONE
             }
         );
-        assert_eq!(WaveForms::parse(Some("pairs")), WaveForms::default());
+        assert_eq!(WaveForms::parse(Some("pairs")), WaveForms::NONE);
     }
 
     /// Lane pairs are on unless `RAVANA_LANE_PAIRS` is `0`.
