@@ -1845,7 +1845,9 @@ type Watched = (Option<Watch>, Vec<Arc<PcTexture>>);
 /// Binds `made` for `call` on `pc` as [`bind_call`] does, noting the
 /// copies it names when the call of the title's `pipeline` is watched:
 /// the watch with them; none when the call cannot be bound. A bound call
-/// gets the full barrier `RAVANA_BARRIER_EVERY` puts before it, if any.
+/// gets the full barrier `RAVANA_BARRIER_EVERY` puts before it, if any,
+/// and a dispatch of the exposure histogram's sums the barrier the title
+/// leaves out before it, [`super::exposure`].
 fn bind_watched(
     host: &Host,
     pc: &mut HostList,
@@ -1859,6 +1861,7 @@ fn bind_watched(
     let named = watched_copies(pc, watch.as_ref(), call == Call::Dispatch);
     if bound {
         super::barrier_every::before(host, pc, call, made);
+        super::exposure::before(host, pc, call, made);
     }
     bound.then_some((watch, named))
 }
