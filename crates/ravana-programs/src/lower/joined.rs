@@ -101,7 +101,10 @@ impl<'a> Attempt<'a> {
             && match need {
                 Need::Raw { .. } => true,
                 Need::Constant => self.reads_view_heap(source),
-                Need::Typed { .. } | Need::Texture { .. } | Need::Structured { .. } => false,
+                Need::Typed { .. }
+                | Need::TypedWord { .. }
+                | Need::Texture { .. }
+                | Need::Structured { .. } => false,
             };
         let index = if twinned { self.twin(index) } else { index };
         Ok(self.out.heap(

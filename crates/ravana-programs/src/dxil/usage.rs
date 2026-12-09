@@ -193,6 +193,7 @@ impl Module {
                 }
                 if (name.starts_with("dx.op.textureLoad") || name.starts_with("dx.op.bufferLoad"))
                     && self.writable_view(arguments.get(1))
+                    && self.many_channels(arguments.get(1))
                 {
                     usage.add(Need::TypedUavLoad);
                 }
@@ -244,6 +245,26 @@ impl Module {
         };
         self.properties_kind(arguments)
             .is_some_and(|kind| kind & 0x1000 != 0)
+    }
+
+    /// Whether an annotated `handle`'s element has more than one channel,
+    /// as a typed load through a view for writing needs the further
+    /// formats for; a view of one 32-bit channel needs none. True where
+    /// the element cannot be read.
+    fn many_channels(&self, handle: Option<&Value>) -> bool {
+        let Some(Op::Call(_, arguments)) = handle.and_then(|&handle| self.op_of(handle)) else {
+            return true;
+        };
+        let Some(&Value::Constant(at)) = arguments.get(2) else {
+            return true;
+        };
+        let Some((_, Constant::Aggregate(fields))) = self.constants.get(at as usize) else {
+            return true;
+        };
+        fields
+            .get(1)
+            .and_then(|&element| self.int_value(element))
+            .is_none_or(|element| (element >> 8) & 0xFF != 1)
     }
 
     /// Whether an `annotateHandle` call with `arguments` makes a raw or

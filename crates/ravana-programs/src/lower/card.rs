@@ -11,7 +11,7 @@ use ravana_d3d::{
     TextureView,
 };
 
-use super::options::{HostFacts, LowerSwitches};
+use super::options::{HostFacts, LowerModes, LowerSwitches};
 use super::{LowerInput, LowerOutput, Refusal, lower_program};
 use crate::dxil::tests::signed;
 use crate::emit::binding::ROOT_SPACE;
@@ -390,8 +390,18 @@ pub(super) fn lowered_with(
 pub(super) fn lowered_as(
     native: &native::Program,
     untidied: bool,
-    (host, mut switches): (HostFacts, LowerSwitches),
+    told: (HostFacts, LowerSwitches),
     program: u64,
+) -> Result<LowerOutput, Refusal> {
+    lowered_in(native, untidied, told, (program, LowerModes::default()))
+}
+
+/// As [`lowered_as`], in the lowering modes `modes`.
+pub(super) fn lowered_in(
+    native: &native::Program,
+    untidied: bool,
+    (host, mut switches): (HostFacts, LowerSwitches),
+    (program, modes): (u64, LowerModes),
 ) -> Result<LowerOutput, Refusal> {
     let prepared = prepare(native).unwrap();
     if untidied {
@@ -404,7 +414,7 @@ pub(super) fn lowered_as(
         signatures: &ConsoleSignatures::default(),
         host,
         switches,
-        modes: crate::lower::options::LowerModes::default(),
+        modes,
     })
 }
 
@@ -441,6 +451,24 @@ pub(super) fn validated_as(
     let raw = lowered_as(native, true, told, program).unwrap();
     assert_eq!(signed(&raw.finished.container), raw.finished.container);
     let tidied = lowered_as(native, false, told, program).unwrap();
+    assert_eq!(
+        signed(&tidied.finished.container),
+        tidied.finished.container
+    );
+    tidied
+}
+
+/// `native` lowered for the host facts and switches `told` in the
+/// lowering modes `modes`, tidied and untidied, each program as the
+/// validator takes it; the tidied one.
+pub(super) fn validated_in(
+    native: &native::Program,
+    told: (HostFacts, LowerSwitches),
+    modes: LowerModes,
+) -> LowerOutput {
+    let raw = lowered_in(native, true, told, (0, modes)).unwrap();
+    assert_eq!(signed(&raw.finished.container), raw.finished.container);
+    let tidied = lowered_in(native, false, told, (0, modes)).unwrap();
     assert_eq!(
         signed(&tidied.finished.container),
         tidied.finished.container

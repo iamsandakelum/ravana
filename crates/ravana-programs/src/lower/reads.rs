@@ -61,7 +61,7 @@ impl ViewNeed {
             Need::Raw { unordered } => Self::Raw {
                 writable: unordered,
             },
-            Need::Typed { unordered } => Self::Typed {
+            Need::Typed { unordered } | Need::TypedWord { unordered } => Self::Typed {
                 writable: unordered,
             },
             Need::Structured { stride, unordered } => Self::Structured {

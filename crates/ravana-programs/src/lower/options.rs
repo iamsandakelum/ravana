@@ -294,4 +294,9 @@ pub struct LowerModes {
     /// alone; the dwords its own arrays take, short of what the console
     /// allocates where it allocates more.
     pub own_barriers: Option<u32>,
+    /// The place of the program's typed view of one unsigned 32-bit
+    /// channel, whose typed loads and stores go as integers: the
+    /// user-data dword holding its table's start and its dword in that
+    /// table; none where it has none.
+    pub word_view: Option<(u8, u32)>,
 }

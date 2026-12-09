@@ -18,13 +18,14 @@
 use ravana_d3d::{BufferView, TexelFormat};
 
 use super::card::{
-    DESCRIPTOR, Entry, HeapView, Held, LANES, LOADED, STORED, TABLE_SLOT, UAV_VIEW, gpus,
-    guard_channels, guarded_as_made, lane_program, lanes_ran_in_heap, lanes_ran_keeping,
-    lanes_ran_listed, lanes_ran_with_strides, lowered, table_program, validated_as, validated_with,
-    viewing,
+    DESCRIPTOR, Entry, HeapView, Held, LANES, LOADED, STORED, TABLE_SLOT, TABLE_WORD, UAV_VIEW,
+    gpus, guard_channels, guarded_as_made, lane_program, lanes_ran_in_heap, lanes_ran_keeping,
+    lanes_ran_listed, lanes_ran_with_strides, lowered, table_program, validated_as, validated_in,
+    validated_with, viewing,
 };
-use super::options::{HostFacts, LowerSwitches};
+use super::options::{HostFacts, LowerModes, LowerSwitches};
 use super::reads::{IndexSource, PickedIndex, TableRead, ViewNeed, collected};
+use super::word_views::word_view;
 use crate::emit::binding::{HostWord, LISTS_SLOT, WordKind};
 use crate::emit::switches::lower_switches;
 use crate::encode::{LITERAL, int, mubuf, smem, smem_offset, sop1, sop2, vgpr, vop1, vop2};
@@ -224,6 +225,120 @@ fn typed_loads_and_stores_through_a_table() {
             widened(half),
         ]
     });
+}
+
+/// The short key of the cascade shadows' tile classifier, whose flag
+/// words lie in a view of one unsigned 32-bit channel.
+const CLASSIFIER: u64 = 0x9991_E29F_EAA2_6E3E;
+
+/// The table dword the one-word view test's view lies at, the one the
+/// shadow tile classifier's lies at.
+const WORD_DWORD: u32 = 480;
+
+/// The words the one-word view test stores, one a lane: small numbers
+/// whose bits read as subnormal floats, NaNs quiet and signalling with
+/// payloads, infinities, signed zeros and other patterns.
+const WORDS: [u32; 32] = [
+    0,
+    1,
+    5,
+    0xFF,
+    0x007F_FFFF,
+    0x8000_0000,
+    0x8000_0001,
+    0x7F80_0000,
+    0xFF80_0000,
+    0x7FC0_0000,
+    0x7FC0_0001,
+    0x7F80_0001,
+    0x7FA0_0000,
+    0xFFC0_0000,
+    0xFFFF_FFFF,
+    0xFFFF_0000,
+    0x0000_FFFF,
+    0x0040_0000,
+    0x3F80_0000,
+    0x4000_0000,
+    0xDEAD_BEEF,
+    0x1234_5678,
+    0x0F0F_0F0F,
+    0xF0F0_F0F0,
+    0x7FFF_FFFF,
+    0x0080_0000,
+    0x00FF_FFFF,
+    0x7F7F_FFFF,
+    0xFF7F_FFFF,
+    0x8000_FFFF,
+    0x0001_0000,
+    0x7F81_2345,
+];
+
+/// The words of the one-word view test, its view through the table in
+/// user dword 6 at dword 480: the table's address, its descriptor, the
+/// lane's index, a typed store of four channels of the lane's first
+/// dwords, and loads of four channels and of one.
+fn word_view_body() -> Vec<u32> {
+    [
+        vec![
+            sop1("s_mov_b32", ADDRESS, 6),
+            sop1("s_mov_b32", ADDRESS + 1, int(0)),
+        ],
+        smem(
+            "s_load_dwordx4",
+            LOADED_DESCRIPTORS,
+            ADDRESS,
+            4 * WORD_DWORD,
+        )
+        .to_vec(),
+        vec![vop2("v_and_b32", INDEX, int(31), LOADED + 1)],
+        indexed("buffer_store_format_xyzw", LOADED, INDEX, 0).to_vec(),
+        indexed("buffer_load_format_xyzw", STORED, INDEX, 0).to_vec(),
+        indexed("buffer_load_format_x", STORED + 4, INDEX, 0).to_vec(),
+        vec![
+            vop1("v_mov_b32", STORED + 5, vgpr(INDEX)),
+            vop1("v_mov_b32", STORED + 6, int(0)),
+            vop1("v_mov_b32", STORED + 7, int(0)),
+        ],
+    ]
+    .concat()
+}
+
+/// A typed store of four channels and loads of four and of one through a
+/// view of one unsigned 32-bit channel at dword 480 of a table, the
+/// lowering told the view's place: each lane's word comes back bit for
+/// bit, NaNs and subnormals included, and the channels past the first as
+/// the format gives them, 0, 0 and 1. The shadow tile classifier's view
+/// lies at that dword of the table in user data 4, and no other program's
+/// is taken so.
+#[test]
+fn word_views_pass_words_bit_for_bit() {
+    assert_eq!(word_view(CLASSIFIER), Some((4, WORD_DWORD)));
+    assert_eq!(word_view(0x3C19_6D81_ECA7_FF15), None);
+    let written = vec![0; 32];
+    let views = [HeapView {
+        slot: TABLE + WORD_DWORD / 8,
+        writable: true,
+        held: Held::Buffer(BufferView::Typed(TexelFormat::R32Uint), &written),
+    }];
+    let words = lane_program(&word_view_body(), &[STORED, STORED + 4], None);
+    let native = table_program(&words, &[(ResourceKind::Uav, WORD_DWORD, 0)], false);
+    let modes = LowerModes {
+        word_view: Some((TABLE_WORD, WORD_DWORD)),
+        ..LowerModes::default()
+    };
+    let told = (HostFacts::default(), LowerSwitches::default());
+    let output = validated_in(&native, told, modes);
+    let lanes: Vec<[u32; 4]> = (0..LANES)
+        .zip(WORDS)
+        .map(|(lane, word)| [word, lane, 0, 0])
+        .collect();
+    for mut gpu in gpus() {
+        let ran = lanes_ran_in_heap(&mut gpu, &output, &USER_DATA, (&lanes, 2), &views);
+        for (got, &[word, lane, _, _]) in ran.iter().zip(&lanes) {
+            let expected = [word, 0, 0, 1, word, lane, 0, 0];
+            assert_eq!(got.as_slice(), expected.as_slice(), "lane {lane}");
+        }
+    }
 }
 
 /// The VGPRs the NaN guard's typed store test makes its floats in, past
