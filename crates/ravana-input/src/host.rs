@@ -50,6 +50,7 @@ use crate::game::GameView;
 use crate::key::{self, KEYS, Key, Stroke};
 use crate::layer::{Layer, Stack};
 use crate::lost::Lost;
+use crate::map;
 use crate::mapper::{Event, Mapper};
 use crate::menu::{self, Feed};
 use crate::motion::{self, Look, Pointer, Speed, Wheel};
@@ -150,6 +151,8 @@ struct Input {
     speed: Speed,
     /// The wheels' pointer.
     pointer: Pointer,
+    /// The pointer on the world map.
+    map: map::Pointer,
     /// The trace.
     trace: Trace,
     /// The keys held as the game sees them, and those waiting to go up
@@ -214,6 +217,7 @@ fn run(publish: &dyn Fn(Pad) -> Option<u64>) {
         device: None,
         speed: Speed::default(),
         pointer: Pointer::default(),
+        map: map::Pointer::default(),
         trace: Trace::from_environment(),
         gate: Gate::new(),
         asked: vec![false; KEYS],
@@ -287,7 +291,9 @@ impl Input {
         let context = self.situation(now, open);
         let held = self.gate.holds(Key::mouse(1));
         let menu = table.settings().menu_cursor;
-        let captured = capture::follow(window, front, context, menu, held, now);
+        let on_map = front && context.stack == Stack::Exclusive(Layer::Map) && map::live(now);
+        let pointing = on_map && map::wanted();
+        let captured = capture::follow(window, front, context, menu, held, now, pointing);
         let over = captured || window.is_some_and(over_client);
         if takes {
             self.take_reports(reports, over, now, &mut events);
@@ -303,6 +309,12 @@ impl Input {
         self.menu.pad(&controllers, open, now);
         let controllers = self.menu.pass(controllers, open);
         self.press_asked(elapsed, &mut events);
+        let point = if on_map {
+            window.and_then(pointer_in)
+        } else {
+            None
+        };
+        self.map.step(on_map, point, &mut events);
         let mut keys = self
             .mapper
             .step(&events, context, table, now, crate::gameinput::delivery());
@@ -684,6 +696,28 @@ pub(crate) fn over_client(window: usize) -> bool {
         return false;
     }
     point.x >= area.left && point.x < area.right && point.y >= area.top && point.y < area.bottom
+}
+
+/// Where the cursor is over the client area of `window`: its pixel and
+/// its share of the area's width and height; none outside it.
+fn pointer_in(window: usize) -> Option<((i32, i32), [f32; 2])> {
+    let window = HWND(std::ptr::with_exposed_provenance_mut(window));
+    let mut point = POINT::default();
+    let mut area = RECT::default();
+    unsafe { GetCursorPos(&raw mut point) }.ok()?;
+    if !unsafe { ScreenToClient(window, &raw mut point) }.as_bool() {
+        return None;
+    }
+    unsafe { GetClientRect(window, &raw mut area) }.ok()?;
+    let (width, height) = (area.right - area.left, area.bottom - area.top);
+    let inside = (0..width).contains(&point.x) && (0..height).contains(&point.y);
+    if !inside {
+        return None;
+    }
+    let share = |at: i32, of: i32| f64::from(at) / f64::from(of);
+    #[expect(clippy::cast_possible_truncation, reason = "a share from 0 to 1")]
+    let shares = [share(point.x, width) as f32, share(point.y, height) as f32];
+    Some(((point.x, point.y), shares))
 }
 
 /// What the thread knows of a controller slot.

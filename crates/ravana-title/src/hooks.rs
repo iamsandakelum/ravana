@@ -15,6 +15,7 @@ mod heap;
 mod interface;
 mod levels;
 mod loaded;
+mod map;
 mod movies;
 mod passes;
 mod phases;
@@ -49,6 +50,16 @@ pub use heap::{FrameHeaps, HeapEvents, MaterialInstances, RecordPool, TransientP
 pub use interface::{InterfaceMovies, NAME_CHARS, NO_BORDER, SCALE_MODES, VIEWPORT_WORDS};
 pub use levels::{LevelCalls, LevelGlobals, MipLevels, READ_BACK_HASH};
 pub use loaded::{LoadedCalls, LoadedGlobals, LoadedTextures};
+pub use map::{
+    CAMERA_CURSOR_MODE as MAP_CAMERA_CURSOR_MODE, CAMERA_DEPTH as MAP_CAMERA_DEPTH,
+    CAMERA_EASE as MAP_CAMERA_EASE, CAMERA_HEADING as MAP_CAMERA_HEADING,
+    CAMERA_INTERIOR as MAP_CAMERA_INTERIOR, CAMERA_OPENING as MAP_CAMERA_OPENING,
+    CAMERA_VIEWPORT as MAP_CAMERA_VIEWPORT, CAMERA_ZOOM as MAP_CAMERA_ZOOM,
+    HANDLER_ACTIVE as MAP_HANDLER_ACTIVE, HANDLER_BINDING as MAP_HANDLER_BINDING,
+    HANDLER_CURSOR as MAP_HANDLER_CURSOR, HANDLER_HOLDER as MAP_HANDLER_HOLDER,
+    HOLDER_WIDGET as MAP_HOLDER_WIDGET, MANAGER_LOCKED as MAP_MANAGER_LOCKED, MapCall, MapCalls,
+    MapSites, WIDGET_FLAGS as MAP_WIDGET_FLAGS, WIDGET_SHOWN as MAP_WIDGET_SHOWN,
+};
 pub use movies::{
     CLIP_HANDLE, CLIP_HASH, CLIP_PLAYER, MAKE_HASH, MAKE_KIND, MAKE_SOURCE, MovieCards, MovieClips,
     NOT_CARDS, PLAYER_FRAME, PLAYER_FRAMES, PLAYER_RATE, PLAYER_STATE as CARD_STATE, PLAYER_SYNC,
@@ -246,6 +257,8 @@ pub struct Hooks {
     /// The look input both player cameras fill their turn from, and the
     /// vehicles' cameras' swing back.
     pub look_input: LookInput,
+    /// The world map's input update, camera and cursor.
+    pub map: MapSites,
     /// The game's code a streamed buffer's allotment needs changed.
     pub allotment_sites: AllotmentSites,
     /// The view records the game's post-processing takes the camera of
@@ -371,6 +384,7 @@ const HOOKS_1_0_2_1: Hooks = Hooks {
     movie_clips: movies::MOVIE_CLIPS_1_0_2_1,
     copy_back: copy_back::COPY_BACK_1_0_2_1,
     look_input: camera::LOOK_INPUT_1_0_2_1,
+    map: map::MAP_1_0_2_1,
     allotment_sites: allotments::ALLOTMENT_SITES_1_0_2_1,
     view_records: views::VIEW_RECORDS_1_0_2_1,
     rain_range: rain::RAIN_RANGE_1_0_2_1,
