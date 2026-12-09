@@ -129,7 +129,7 @@ impl Output {
     /// This setting made definite, [`Output::Auto`] following `display` by
     /// its own shape when `shape` holds, else by the console's sizes.
     #[must_use]
-    fn resolve_shaped(self, display: Option<(u32, u32)>, shape: bool) -> Self {
+    pub(crate) fn resolve_shaped(self, display: Option<(u32, u32)>, shape: bool) -> Self {
         match (self, display) {
             (Self::Auto, Some((width, height))) if shape => Self::own(width, height),
             (Self::Auto, Some((width, height))) => Self::for_display(width, height),
@@ -137,6 +137,29 @@ impl Output {
             (output, _) => output,
         }
     }
+
+    /// Whether auto follows the display's own shape: unless
+    /// `RAVANA_OUTPUT_SHAPE=0`.
+    pub(crate) fn by_shape() -> bool {
+        SHAPE.on()
+    }
+
+    /// Whether the game can be made to take an output of `size`: sides on
+    /// whole multiples of 8, 720 to 2160 lines, no more pixels than
+    /// 3840x2160 and a shape from 4:3 to 32:9.
+    pub fn takes(size: (u32, u32)) -> bool {
+        shaped(size)
+    }
+}
+
+/// Whether pictures of `one` and `other` pixels have one shape: widths over
+/// heights within a hundredth of each other, as a display's own size and
+/// the same size on whole multiples of 8 are, and 21:9's 3440x1440 and
+/// 2560x1080.
+pub fn same_shape(one: (u32, u32), other: (u32, u32)) -> bool {
+    let across = u64::from(one.0) * u64::from(other.1);
+    let down = u64::from(other.0) * u64::from(one.1);
+    across.abs_diff(down) * 100 <= across.max(down)
 }
 
 /// The largest size of an `across` by `down` display's shape within 2160
@@ -211,7 +234,7 @@ impl fmt::Display for Output {
 
 #[cfg(test)]
 mod tests {
-    use super::{Output, shaped};
+    use super::{Output, same_shape, shaped};
 
     /// Keys parse back to their setting, in any case, and sizes as `WxH`
     /// with either x and spaces about it; a size of a named setting reads
@@ -241,6 +264,26 @@ mod tests {
         assert!("1080x1920".parse::<Output>().is_err());
         assert!("5760x1080".parse::<Output>().is_err());
         assert!("wide".parse::<Output>().is_err());
+    }
+
+    /// The game takes the sizes a setting may name and no other, and two
+    /// sizes share a shape within a hundredth: a display's own size and
+    /// the size auto rounds it to, 21:9's sizes among themselves, but not
+    /// 16:10 and 16:9, 21:9 and 16:9, or a portrait display and 16:9.
+    #[test]
+    fn takes_sizes_and_reads_shapes() {
+        assert!(Output::takes((3440, 1440)));
+        assert!(Output::takes((1920, 1200)));
+        assert!(!Output::takes((1680, 1050)));
+        assert!(!Output::takes((3840, 2400)));
+        assert!(same_shape((2560, 1600), (1920, 1200)));
+        assert!(same_shape((5120, 1440), (3840, 1080)));
+        assert!(same_shape((5120, 2160), (4416, 1864)));
+        assert!(same_shape((1366, 768), (1360, 768)));
+        assert!(same_shape((3440, 1440), (2560, 1080)));
+        assert!(!same_shape((2560, 1600), (2560, 1440)));
+        assert!(!same_shape((3440, 1440), (2560, 1440)));
+        assert!(!same_shape((1080, 1920), (1920, 1080)));
     }
 
     /// With the display's own shape off, a display gets the largest of the

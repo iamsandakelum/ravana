@@ -202,7 +202,14 @@ being comfortably playable:
   picture of its shape within both, scaled up. A display narrower than 4:3,
   wider than 32:9 or under 720 lines gets 2160p, 1440p or 1080p, whichever it
   takes, with black bars. `output` in `ravana.toml` picks one size for every
-  display: `2160p`, `1440p`, `1080p` or a size such as `3440x1440`.
+  display: `2160p`, `1440p`, `1080p` or a size such as `3440x1440`. The launch
+  screen's output row says what auto comes to on the monitor chosen, such as
+  3440x1440, this display's own, and offers that monitor's sizes of its own
+  shape from 1080 lines up beside 2160p, 1440p and 1080p, noting those shown
+  with bars. Its start plan names the scene drawn for that size: DLSS's and
+  FSR's at their share of each side, and the game's own upscaler's, no more
+  pixels than the console's 2560x1440 on a larger picture
+  ([`RAVANA_SCENE_CAP`](FLAGS.md#the-card-and-the-display)).
   [`RAVANA_OUTPUT_SHAPE=0`](FLAGS.md#folders-settings-and-the-game) keeps the
   console's 16:9 sizes with bars. With `--console series-s`, the game makes
   the Series S's own 1080p picture on every display, and `output` is not used.
