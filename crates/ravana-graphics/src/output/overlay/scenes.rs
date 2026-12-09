@@ -109,6 +109,7 @@ const BARRIERS_TOLD: Barriers = Barriers {
     dropped: 140.0,
     recorded: 512.0,
     after_state: 37.0,
+    past_state: 21.0,
     gpu: Some((1.98, 0.31)),
 };
 

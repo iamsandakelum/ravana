@@ -258,9 +258,9 @@ fn traffic_value(mb: f64, ms: f64) -> Vec<Span> {
 
 /// Adds the title's barriers per frame, `title`: calls with the PC barrier
 /// calls recorded for them, UAV waits, transitions, full and aliasing
-/// barriers, calls merged and entries dropped, held barriers released by a
-/// state call, and the GPU time at barriers when the card-time stamps are
-/// on.
+/// barriers, calls merged and entries dropped, held barriers that met a
+/// state call with the calls merged into them after it, and the GPU time at
+/// barriers when the card-time stamps are on.
 fn barriers(panel: &mut Panel, title: &Barriers) {
     panel.heading("BARRIERS");
     let whole = |figure: f64| super::status::thousands(count(figure));
@@ -291,8 +291,12 @@ fn barriers(panel: &mut Panel, title: &Barriers) {
         ),
     );
     panel.row(
-        "RELEASED BY STATE",
-        value(&whole(title.after_state), VALUE, ""),
+        "STATE IN BETWEEN",
+        value(
+            &whole(title.after_state),
+            VALUE,
+            &format!(" · {} MERGED ACROSS", whole(title.past_state)),
+        ),
     );
     let gpu = title.gpu.map_or_else(dash, |(between, first)| {
         value(
@@ -1572,7 +1576,7 @@ mod tests {
         assert_eq!(read("TRANSITIONS"), "61");
         assert_eq!(read("FULL"), "23 · 0 ALIASING");
         assert_eq!(read("MERGED"), "130 · 140 DROPPED");
-        assert_eq!(read("RELEASED BY STATE"), "37");
+        assert_eq!(read("STATE IN BETWEEN"), "37 · 21 MERGED ACROSS");
         assert_eq!(read("GPU AT BARRIERS"), "1.98 MS · 0.31 BEFORE WORK");
         let mut unstamped = told_figures();
         if let Some(title) = unstamped.told.barriers.as_mut() {

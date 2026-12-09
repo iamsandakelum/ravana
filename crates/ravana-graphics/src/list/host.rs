@@ -25,6 +25,7 @@ use windows::Win32::Graphics::Direct3D12::{
 };
 use windows::core::Interface;
 
+use super::barrier::counts::{self, Counted};
 use super::barrier::scopes::Scope;
 
 use crate::descriptor::pc::{Held, PcHeap, Rests};
@@ -2412,16 +2413,25 @@ impl HostList {
     /// signature, pipeline, root arguments, buffer views, topology,
     /// viewports, scissors, blend factor, stencil reference and targets.
     /// The use is counted, not as work: a list given nothing else does
-    /// nothing on the card. Held title barriers released here, before any
-    /// work, are counted.
+    /// nothing on the card. Held title barriers stay held with
+    /// `RAVANA_BARRIERS_PAST_STATE` on, as these calls read and write no
+    /// memory: the title's root views and tables are volatile, so their
+    /// data is read when the work runs. With it off they are recorded
+    /// here. Held barriers that meet a state call are counted once.
     pub fn state_list(&self) -> &ID3D12GraphicsCommandList {
-        if self.uses.holding.load(Ordering::Relaxed) {
-            crate::list::barrier::counts::count(
-                crate::list::barrier::counts::Counted::AfterState,
-                1,
-            );
+        if !self.uses.holding.load(Ordering::Relaxed) {
+            return set_on(&self.list, &self.uses);
         }
-        set_on(&self.list, &self.uses)
+        if !self.uses.passed_state.load(Ordering::Relaxed) {
+            self.uses.passed_state.store(true, Ordering::Relaxed);
+            counts::count(Counted::AfterState, 1);
+        }
+        if !PAST_STATE.on() {
+            return set_on(&self.list, &self.uses);
+        }
+        let recorded = &self.uses.recorded;
+        recorded.store(recorded.load(Ordering::Relaxed) + 1, Ordering::Relaxed);
+        &self.list
     }
 
     /// The list, to record a call of the title's into right after its
@@ -2441,10 +2451,11 @@ impl HostList {
 
     /// Takes the scopes `kept` of a call of the title's global barriers:
     /// with `RAVANA_MERGE_BARRIERS` on, held back until anything else is
-    /// recorded into the list, a call coming while scopes are held merged
-    /// into them, [`crate::list::barrier::scopes::merged`], so calls back
-    /// to back go to the card as one; recorded at once with it off. Whether
-    /// the call was merged.
+    /// recorded into the list, state calls aside with
+    /// `RAVANA_BARRIERS_PAST_STATE` on, a call coming while scopes are held
+    /// merged into them, [`crate::list::barrier::scopes::merged`], so calls
+    /// back to back go to the card as one; recorded at once with it off.
+    /// Whether the call was merged.
     pub fn title_barrier(&mut self, kept: &[Scope]) -> bool {
         if kept.is_empty() {
             return false;
@@ -2466,11 +2477,15 @@ impl HostList {
         if holding {
             *held = crate::list::barrier::scopes::merged(held, kept);
             crate::list::barrier::scopes::merged_call();
+            if self.uses.passed_state.load(Ordering::Relaxed) {
+                counts::count(Counted::PastState, 1);
+            }
             return true;
         }
         held.clear();
         held.extend_from_slice(kept);
         self.uses.holding.store(true, Ordering::Relaxed);
+        self.uses.passed_state.store(false, Ordering::Relaxed);
         false
     }
 
@@ -2705,6 +2720,11 @@ fn record_copies(
 /// card as one: `RAVANA_MERGE_BARRIERS`, on unless 0.
 static MERGE_BARRIERS: Flag = Flag::new("RAVANA_MERGE_BARRIERS", Rule::OnUnlessZero);
 
+/// Whether held title barriers stay held across state calls, so a call of
+/// global barriers after them still merges: `RAVANA_BARRIERS_PAST_STATE`,
+/// on unless 0.
+static PAST_STATE: Flag = Flag::new("RAVANA_BARRIERS_PAST_STATE", Rule::OnUnlessZero);
+
 /// What a list's recording is counted by: one writer at a time holds the
 /// list, so its counts are loaded and stored with no locked instruction.
 #[derive(Debug, Default)]
@@ -2725,6 +2745,8 @@ struct Uses {
     held: Mutex<Vec<Scope>>,
     /// Whether any scopes are held.
     holding: AtomicBool,
+    /// Whether a state call came while the scopes held now were held.
+    passed_state: AtomicBool,
 }
 
 impl Uses {
@@ -2736,6 +2758,7 @@ impl Uses {
             .unwrap_or_else(PoisonError::into_inner)
             .clear();
         self.holding.store(false, Ordering::Relaxed);
+        self.passed_state.store(false, Ordering::Relaxed);
     }
 }
 
@@ -2754,6 +2777,7 @@ fn set_on<'a>(list: &'a ID3D12GraphicsCommandList, uses: &Uses) -> &'a ID3D12Gra
     if uses.holding.load(Ordering::Relaxed) {
         let held = std::mem::take(&mut *uses.held.lock().unwrap_or_else(PoisonError::into_inner));
         uses.holding.store(false, Ordering::Relaxed);
+        uses.passed_state.store(false, Ordering::Relaxed);
         if let Ok(newer) = list.cast::<ID3D12GraphicsCommandList7>() {
             crate::list::barrier::scopes::record(&newer, &held);
         }

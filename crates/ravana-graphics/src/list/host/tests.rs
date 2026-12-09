@@ -82,6 +82,94 @@ fn state_alone_is_no_work() {
     assert!(!list.card_work());
 }
 
+/// The test [`held_barriers_pass_state_calls`] runs in a process of its own
+/// with `RAVANA_BARRIERS_PAST_STATE=0`.
+const PAST_STATE_OFF: &str = "list::host::tests::barriers_past_state_off_child";
+
+/// On the card, with the title's barriers merged: 256 bytes copied up,
+/// then copied back after a held call of global barriers, two state calls
+/// and a second call, arrive as written. With `RAVANA_BARRIERS_PAST_STATE`
+/// on, the state calls leave the barriers held and the second call merges
+/// into them. With it off, in a process of its own, the first state call
+/// records them and the second call is held alone. The bytes are the same
+/// either way, and the debug layer, when on, stays silent.
+#[test]
+fn held_barriers_pass_state_calls() {
+    copies_across_state(super::PAST_STATE.on());
+    crate::tests::in_own_process_with(PAST_STATE_OFF, &[("RAVANA_BARRIERS_PAST_STATE", "0")]);
+}
+
+/// The body of [`held_barriers_pass_state_calls`] with the switch off.
+#[test]
+fn barriers_past_state_off_child() {
+    if !crate::tests::own_process(PAST_STATE_OFF) {
+        return;
+    }
+    assert!(!super::PAST_STATE.on());
+    copies_across_state(false);
+}
+
+/// Copies 256 bytes up to the card's memory and back on a fresh list, with
+/// a held call of the title's global barriers, two state calls and a
+/// second call between the copies. Checks that the second call merged only
+/// when `past_state`, and that the bytes came back as written.
+fn copies_across_state(past_state: bool) {
+    use crate::list::barrier::scopes::Scope;
+    use crate::memory::factory::{self, Kind};
+    let _turn = crate::tests::host::CARD
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    if !super::MERGE_BARRIERS.on() || !crate::list::barrier::takes_enhanced(host.device()) {
+        return;
+    }
+    let written: Vec<u8> = (0..=255).collect();
+    let up = factory::make(host, Kind::Upload, 256).unwrap();
+    let into = std::ptr::with_exposed_provenance_mut::<u8>(up.cpu);
+    unsafe { std::ptr::copy_nonoverlapping(written.as_ptr(), into, written.len()) };
+    let card = factory::make(host, Kind::Unordered, 256).unwrap();
+    let back = factory::make(host, Kind::ReadBack, 256).unwrap();
+    let copied = Scope {
+        sync: [0x200, 0x200],
+        access: [0x400, 0x800],
+    };
+    let read = Scope {
+        sync: [0x200, 0x80],
+        access: [0x400, 0x80],
+    };
+    let viewport = D3D12_VIEWPORT {
+        Width: 64.0,
+        Height: 16.0,
+        MaxDepth: 1.0,
+        ..Default::default()
+    };
+    let mut list = HostList::fresh(host).unwrap();
+    unsafe {
+        list.list()
+            .CopyBufferRegion(&card.resource, 0, &up.resource, 0, 256);
+    }
+    assert!(!list.title_barrier(&[copied]));
+    unsafe { list.state_list().RSSetViewports(&[viewport]) };
+    unsafe { list.state_list().OMSetStencilRef(3) };
+    assert_eq!(list.holds_barriers(), past_state);
+    assert_eq!(list.title_barrier(&[read]), past_state);
+    unsafe {
+        list.list()
+            .CopyBufferRegion(&back.resource, 0, &card.resource, 0, 256);
+    }
+    assert!(!list.holds_barriers());
+    list.close().unwrap();
+    host.run_now(&[list.command_list()]).unwrap();
+    assert_eq!(crate::removal::layer_messages(host.device()), None);
+    let from = std::ptr::with_exposed_provenance::<u8>(back.cpu);
+    let landed: Vec<u8> = (0..written.len())
+        .map(|at| unsafe { from.wrapping_add(at).read_volatile() })
+        .collect();
+    assert_eq!(landed, written);
+}
+
 /// A copy goes on from the one before only when both its ends do and the
 /// two as one read none of the bytes they write.
 #[test]

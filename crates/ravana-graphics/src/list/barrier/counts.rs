@@ -4,8 +4,9 @@
 //! aliasing barriers and full barriers. Ravana's handling is counted too:
 //! calls merged into barriers already held, entries dropped because they
 //! order nothing, and the barrier calls recorded on the PC lists. Held
-//! barriers that a state call released, with no work after them yet, are
-//! counted apart. The counts are logged once a second and passed to F3.
+//! barriers that met a state call before any work are counted apart, with
+//! the calls merged into them after it. The counts are logged once a
+//! second and passed to F3.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
@@ -29,12 +30,15 @@ pub(crate) enum Counted {
     Dropped = 6,
     /// Barrier calls recorded on the PC lists for the title's barriers.
     Recorded = 7,
-    /// Held barriers released by a state call before any work.
+    /// Held barriers that met a state call before any work: kept held
+    /// with `RAVANA_BARRIERS_PAST_STATE` on, recorded there with it off.
     AfterState = 8,
+    /// Calls merged into held barriers after a state call.
+    PastState = 9,
 }
 
 /// How many things are counted.
-pub(crate) const COUNTED: usize = 9;
+pub(crate) const COUNTED: usize = 10;
 
 /// The counts since the last log line.
 static COUNTS: [AtomicU64; COUNTED] = [const { AtomicU64::new(0) }; COUNTED];
@@ -83,6 +87,7 @@ fn speak(frames: u64, _long: bool) {
         dropped = %shown(Counted::Dropped),
         recorded = %shown(Counted::Recorded),
         after_state = %shown(Counted::AfterState),
+        past_state = %shown(Counted::PastState),
         "title barriers per frame: calls, by kind, merged, dropped and recorded"
     );
 }
@@ -104,6 +109,7 @@ mod tests {
             Counted::Dropped,
             Counted::Recorded,
             Counted::AfterState,
+            Counted::PastState,
         ]
         .map(|what| what as usize);
         assert_eq!(places, std::array::from_fn::<usize, COUNTED, _>(|at| at));

@@ -22,6 +22,7 @@
 //! atomics and the card's tally, never under a lock.
 
 use super::whole::Whole;
+use crate::list::barrier::counts::COUNTED;
 
 /// The questions asked ahead, a frame: the spans that stood as covered,
 /// those asked there, and the milliseconds waited for answers.
@@ -48,7 +49,7 @@ static FED: Whole<2> = Whole::new();
 
 /// Title barrier counts per frame, in the order of
 /// [`crate::list::barrier::counts::Counted`].
-static BARRIERS: Whole<9> = Whole::new();
+static BARRIERS: Whole<COUNTED> = Whole::new();
 
 /// GPU milliseconds per frame at the title's barriers, between work and
 /// before a list's first work, from the card-time stamps.
@@ -262,7 +263,7 @@ pub fn fed_second(taken: f64, sent: f64) {
 }
 
 /// Stores the title barrier counts per frame, `per`.
-pub fn barriers_second(per: [f64; 9]) {
+pub fn barriers_second(per: [f64; COUNTED]) {
     if super::figures_shown() {
         BARRIERS.write(&per);
     }
@@ -502,8 +503,10 @@ pub(super) struct Barriers {
     pub dropped: f64,
     /// Barrier calls recorded on the PC lists.
     pub recorded: f64,
-    /// Held barriers released by a state call before any work.
+    /// Held barriers that met a state call before any work.
     pub after_state: f64,
+    /// Calls merged into held barriers after a state call.
+    pub past_state: f64,
     /// GPU milliseconds at barriers between work and before a list's first
     /// work, when the card-time stamps are on.
     pub gpu: Option<(f64, f64)>,
@@ -856,6 +859,7 @@ pub(super) fn gather() -> Told {
             dropped: counts[6],
             recorded: counts[7],
             after_state: counts[8],
+            past_state: counts[9],
             gpu: BARRIER_GPU.read().map(|[between, first]| (between, first)),
         }),
         holds: HOLDS.read().map(|[held]| Holds { held }),
