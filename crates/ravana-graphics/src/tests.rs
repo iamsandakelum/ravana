@@ -131,7 +131,7 @@ pub(crate) fn own_process(name: &str) -> bool {
     std::env::var(OWN_PROCESS).is_ok_and(|asked| asked == name)
 }
 
-/// Whether a test holds WARP's turn, [`warp_turn`].
+/// Whether a test holds WARP's turn, [`hold_warp`].
 static WARP_HELD: Mutex<bool> = Mutex::new(false);
 
 /// Told when a test gives WARP's turn back.
@@ -160,7 +160,7 @@ impl Drop for WarpTurn {
 /// faults when it compiles for one test while another test works on the
 /// device, destroying shaders or compiling its own, so the tests on WARP
 /// run one after another.
-pub(crate) fn warp_turn() {
+pub(crate) fn hold_warp() {
     WARP_TURN.with(|turn| {
         let mut turn = turn.borrow_mut();
         if turn.is_some() {
