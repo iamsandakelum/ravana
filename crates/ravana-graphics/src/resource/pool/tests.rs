@@ -362,7 +362,7 @@ fn tiny_piece(draws: &mut Draws) -> u64 {
 
 /// A piece size for the VRAM pool: 128 KiB to 16 MiB, rounded up to 64 KiB.
 /// Each power of two is drawn equally often.
-fn card_piece(draws: &mut Draws) -> u64 {
+fn vram_piece(draws: &mut Draws) -> u64 {
     let shift = 17 + draws.below(8);
     let base = 1_u64 << shift;
     (base + draws.below(base)).next_multiple_of(64 << 10)
@@ -520,8 +520,8 @@ fn pool_walks() {
     );
     tell(
         "card pool",
-        churned(20, card_piece, 64 << 10, 100_000),
-        card_piece,
+        churned(20, vram_piece, 64 << 10, 100_000),
+        vram_piece,
         64 << 10,
     );
 }
