@@ -18,9 +18,14 @@
 //! levels a drop lets go leave holes in blocks the card keeps until the
 //! blocks leave it, and a scene still loading raises the use meanwhile. A
 //! drop that freed less than [`EARNS`] is given back as that ends and its
-//! level is not taken again for the run, so a second level follows only a
-//! first that freed memory, while the use stands past halfway from the
-//! target to the budget, before it reaches the budget. A drop that freed
+//! level is barred, so a second level follows only a first that freed
+//! memory, while the use stands past halfway from the target to the
+//! budget, before it reaches the budget. A barred level is taken again
+//! [`BARRED_MS`] on at the earliest, while the use stands past halfway from
+//! the target to the budget and [`RISE`] above where it stood as the level
+//! was barred: a level that freed too little as a scene loaded may free
+//! enough in a fuller one, and a use that stands still never tries it
+//! again, so the detail does not swing back and forth. A drop that freed
 //! memory is given back once it held [`HOLD_MS`] and the use, with what it
 //! freed, fits under the target with room to spare; until then the blocks
 //! it emptied leave the card as the pool's sweep moves their textures to
@@ -54,6 +59,14 @@ pub const MOST_BELOW: u32 = 2;
 /// How long a drop that freed memory holds before it is given back, in
 /// milliseconds.
 pub const HOLD_MS: u64 = 20_000;
+
+/// How long a level barred for freeing too little stays barred at the
+/// least, in milliseconds.
+pub const BARRED_MS: u64 = 60_000;
+
+/// How far the use must stand above where it stood as a level was barred
+/// before that level is taken again.
+pub const RISE: u64 = 128 << 20;
 
 /// How long a drop is measured: the window after it in which the fall of
 /// the use is what it freed, and before which no second level follows.
@@ -92,6 +105,9 @@ pub struct Drops {
     /// The most levels that may be taken off: one less than a drop that
     /// freed under [`EARNS`] took.
     pub most: u32,
+    /// When the last level barred was barred, in milliseconds, and the use
+    /// then; none for no level barred.
+    pub barred: (u64, u64),
     /// When the levels last changed, in milliseconds.
     pub since: u64,
     /// Whether the last drop's measure has ended, or no drop is measured.
@@ -160,8 +176,12 @@ pub enum Change {
     /// A level given back: the use has room for what its drop freed.
     Back,
     /// A level given back as its measure ended: its drop freed under
-    /// [`EARNS`], and it is not taken again for the run.
+    /// [`EARNS`], and it is barred.
     Futile,
+    /// A barred level taken again: [`BARRED_MS`] on, the use stands past
+    /// [`Look::second_line`] and [`RISE`] above where it stood as the level
+    /// was barred.
+    Retried,
 }
 
 impl Drops {
@@ -170,6 +190,7 @@ impl Drops {
         Self {
             below: 0,
             most: MOST_BELOW,
+            barred: (0, 0),
             since: 0,
             settled: true,
             began: (0, 0),
@@ -201,13 +222,13 @@ impl Drops {
     /// that as it began. At the first look past that the measure ends: a
     /// drop that earned less than [`EARNS`] ([`Drops::earned`], with
     /// `by_blocks` counting the blocks' free space) is given back and its
-    /// level barred for the run, and one that earned more is kept. One
-    /// level more is taken while the use stands over the target with none
-    /// taken off, or past [`Look::second_line`] with one off whose measure
-    /// ended at an earlier look having earned [`EARNS`], up to the most not
-    /// barred; one less once the last held [`HOLD_MS`] and the use, with
-    /// what that drop earned, fits [`MARGIN`] under the target. No target
-    /// known changes nothing.
+    /// level barred, and one that earned more is kept. One level more is
+    /// taken while the use stands over the target with none taken off, or
+    /// past [`Look::second_line`] with one off whose measure ended at an
+    /// earlier look having earned [`EARNS`], up to the most not barred; a
+    /// barred level is taken again as [`Drops::retries`] says. One less once
+    /// the last held [`HOLD_MS`] and the use, with what that drop earned,
+    /// fits [`MARGIN`] under the target. No target known changes nothing.
     #[must_use]
     pub const fn after(self, look: Look, by_blocks: bool) -> (Self, Change) {
         if look.target == 0 {
@@ -246,16 +267,8 @@ impl Drops {
         if ends && measured.earned(self.below, by_blocks) < EARNS {
             let below = self.below - 1;
             let given = Self {
-                below,
-                most: below,
-                since: look.now,
-                settled: true,
-                began: (look.used, held),
-                least: (look.used, held),
-                freed,
-                emptied,
-                free: (look.free, look.free),
-                opened,
+                barred: (look.now, look.used),
+                ..measured.moved(below, below, look, false)
             };
             return (given, Change::Futile);
         }
@@ -265,20 +278,15 @@ impl Drops {
                 && self.settled
                 && look.used > look.second_line()
                 && measured.earned(1, by_blocks) >= EARNS);
-        if deeper && self.below < self.most {
-            let taken = Self {
-                below: self.below + 1,
-                most: self.most,
-                since: look.now,
-                settled: false,
-                began: (look.used, held),
-                least: (look.used, held),
-                freed,
-                emptied,
-                free: (look.free, look.free),
-                opened,
+        let retried = self.retries(look);
+        let most = if retried { self.most + 1 } else { self.most };
+        if deeper && self.below < most {
+            let change = if retried {
+                Change::Retried
+            } else {
+                Change::Dropped
             };
-            return (taken, Change::Dropped);
+            return (measured.moved(self.below + 1, most, look, true), change);
         }
         let fits = look
             .used
@@ -286,30 +294,50 @@ impl Drops {
             .saturating_add(MARGIN)
             <= look.target;
         if self.below > 0 && settled && elapsed >= HOLD_MS && fits {
-            let given = Self {
-                below: self.below - 1,
-                most: self.most,
-                since: look.now,
-                settled: true,
-                began: (look.used, held),
-                least: (look.used, held),
-                freed,
-                emptied,
-                free: (look.free, look.free),
-                opened,
-            };
+            let given = measured.moved(self.below - 1, self.most, look, false);
             return (given, Change::Back);
         }
         let kept = Self {
             settled,
             least,
-            freed,
-            emptied,
             free,
-            opened,
-            ..self
+            ..measured
         };
         (kept, if ends { Change::Measured } else { Change::Same })
+    }
+
+    /// Whether the level barred next below the levels taken off is taken
+    /// again at `look`: [`BARRED_MS`] after it was barred at the earliest,
+    /// no drop being measured, while the use stands past
+    /// [`Look::second_line`] and [`RISE`] above where it stood as the level
+    /// was barred. A level that freed too little as a scene loaded may free
+    /// enough in a fuller one, and a use that stands still never tries it
+    /// again.
+    #[must_use]
+    pub const fn retries(&self, look: Look) -> bool {
+        self.below == self.most
+            && self.most < MOST_BELOW
+            && self.settled
+            && look.now >= self.barred.0.saturating_add(BARRED_MS)
+            && look.used > look.second_line()
+            && look.used >= self.barred.1.saturating_add(RISE)
+    }
+
+    /// These drops moved at `look` to `below` levels taken off, `most` the
+    /// most that may be, a fresh measure beginning there, ended at once
+    /// unless `measured`.
+    const fn moved(self, below: u32, most: u32, look: Look, measured: bool) -> Self {
+        let held = look.held();
+        Self {
+            below,
+            most,
+            since: look.now,
+            settled: !measured,
+            began: (look.used, held),
+            least: (look.used, held),
+            free: (look.free, look.free),
+            ..self
+        }
     }
 }
 
@@ -447,7 +475,10 @@ fn tell(change: Change, before: Drops, after: Drops, look: Look) {
             "streamed textures are given a level back: the card's use has room for what its drop freed"
         }
         Change::Futile => {
-            "streamed textures are given a level back: its drop freed too little of the card's use to keep, and it is not taken again this run"
+            "streamed textures are given a level back: its drop freed too little of the card's use to keep, and it is barred until the card fills further"
+        }
+        Change::Retried => {
+            "streamed textures are asked again for a level below the game's choice that freed too little before: a minute on, the card's use stands 128 MiB higher and past halfway from its target to its budget"
         }
     };
     let of = slot(before.below);
@@ -457,7 +488,9 @@ fn tell(change: Change, before: Drops, after: Drops, look: Look) {
 
 #[cfg(test)]
 mod tests {
-    use super::{Change, Drops, HOLD_MS, Look, MARGIN, MOST_BELOW, SETTLE_MS, on_demand};
+    use super::{
+        BARRED_MS, Change, Drops, HOLD_MS, Look, MARGIN, MOST_BELOW, SETTLE_MS, on_demand,
+    };
     use ravana_core::graphics::TextureDetail;
 
     /// A look at the card using `used` MiB with `free` MiB lying free in
@@ -562,17 +595,17 @@ mod tests {
 
     /// A drop whose use falls less than it must is given back as its
     /// measure ends, though the card stays over its target and its budget,
-    /// and its level is not taken again; so no second level follows a
-    /// first that freed nothing, and a second that freed nothing goes back
-    /// to the first and stays there.
+    /// and its level is barred; so no second level follows a first that
+    /// freed nothing, and a second that freed nothing goes back to the
+    /// first and stays there while the bar holds.
     #[test]
-    fn drops_that_free_nothing_go_back_for_good() {
+    fn drops_that_free_nothing_go_back() {
         let steps = walk(&[
             look(6_500, 0, 0),
             look(6_500 - 255, 0, SETTLE_MS - 1),
             look(7_400, 0, SETTLE_MS),
             look(7_400, 0, 2 * SETTLE_MS),
-            look(9_000, 0, 10 * SETTLE_MS),
+            look(9_000, 0, SETTLE_MS + BARRED_MS - 1),
         ]);
         assert_eq!(
             changes(&steps),
@@ -585,6 +618,7 @@ mod tests {
             ]
         );
         assert_eq!((steps[2].0.most, steps[2].0.freed[1]), (0, 255 << 20));
+        assert_eq!(steps[2].0.barred, (SETTLE_MS, 7_400 << 20));
         let deeper = walk(&[
             look(6_600, 0, 0),
             look(5_000, 0, SETTLE_MS - 1),
@@ -609,6 +643,55 @@ mod tests {
         assert_eq!(
             (deeper[5].0.most, deeper[5].0.freed[1], deeper[5].0.freed[2]),
             (1, 1_600 << 20, 10 << 20)
+        );
+    }
+
+    /// A barred level is taken again a minute on at the earliest, past
+    /// halfway to the budget, once the use stands 128 MiB above where it
+    /// stood as the level was barred: not before the minute, not with the
+    /// use risen less, and not under halfway; a retry that frees too little
+    /// is barred again from where the use then stands, and a second level
+    /// barred comes back the same way over a first that holds.
+    #[test]
+    fn barred_levels_come_back_in_a_fuller_scene() {
+        let barred = walk(&[look(6_500, 0, 0), look(6_800, 0, SETTLE_MS)]);
+        assert_eq!(
+            changes(&barred),
+            [(1, Change::Dropped), (0, Change::Futile)]
+        );
+        let state = barred[1].0;
+        assert_eq!((state.most, state.barred), (0, (SETTLE_MS, 6_800 << 20)));
+        let at = SETTLE_MS + BARRED_MS;
+        for early in [
+            look(7_000, 0, at - 1),
+            look(6_927, 0, at),
+            look(6_700, 0, 10 * at),
+        ] {
+            assert_eq!(state.after(early, true), (state, Change::Same));
+        }
+        let (again, change) = state.after(look(6_928, 0, at), true);
+        assert_eq!(
+            (again.below, again.most, again.barred, change),
+            (1, 1, state.barred, Change::Retried)
+        );
+        let (barred_again, change) = again.after(look(7_000, 0, at + SETTLE_MS), true);
+        assert_eq!(
+            (barred_again.below, barred_again.most, change),
+            (0, 0, Change::Futile)
+        );
+        assert_eq!(barred_again.barred, (at + SETTLE_MS, 7_000 << 20));
+        let second = walk(&[
+            look(6_600, 0, 0),
+            look(5_000, 0, SETTLE_MS - 1),
+            look(7_200, 0, SETTLE_MS),
+            look(7_200, 0, SETTLE_MS + 1),
+            look(7_190, 0, 2 * SETTLE_MS + 1),
+            look(7_400, 0, 2 * SETTLE_MS + BARRED_MS),
+            look(7_318, 0, 2 * SETTLE_MS + 1 + BARRED_MS),
+        ]);
+        assert_eq!(
+            changes(&second)[4..],
+            [(1, Change::Futile), (1, Change::Same), (2, Change::Retried)]
         );
     }
 
