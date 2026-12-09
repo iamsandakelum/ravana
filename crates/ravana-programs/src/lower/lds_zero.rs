@@ -1,12 +1,14 @@
-//! A group's own shared memory zeroed before a compute or mesh program
+//! A group's own shared memory zeroed before a program [`ZEROED`] names
 //! reads it. The console hands a group its shared memory as the last group
 //! on its unit left it, and a program that reads dwords it never writes,
 //! as the ambient map's sky pass does in the gaps of its tile layout, takes
 //! whatever is there; on the host that is another program's data, one run
-//! to the next. Before anything else each thread stores 0 in every dword of
-//! the title's shared memory its flat id names, stepping by the group's
-//! threads, and the group meets, so such a read gives 0 every time. A
-//! program [`STARTS`] names starts some dwords with a word of its own.
+//! to the next. Before anything else each thread of such a program stores
+//! 0 in every dword of the title's shared memory its flat id names,
+//! stepping by the group's threads, and the group meets, so such a read
+//! gives 0 every time. A program [`STARTS`] names starts some dwords with a
+//! word of its own. Every other program's group takes its shared memory as
+//! the host hands it over, as a group of the console does.
 
 use super::attempt::Attempt;
 use super::lds::{SHARED_FENCE, WAIT};
@@ -23,16 +25,28 @@ use crate::native::{Stage, StageIo};
 /// far, which the fill's depth test never takes.
 const STARTS: [(u64, u32, u32, u32); 1] = [(0x559D_9F01_84E1_5FE3, 509, 4, 0x7C00_7C00)];
 
+/// The programs whose groups zero their own shared memory, by short key:
+/// those shown to read dwords they never write. The ambient map's sky
+/// pass, 070a5e1b3f1bd670, reads the gaps of its tile layout, where
+/// leftovers gave some texels of the sky's ambient light values such as
+/// -65504 from run to run; the checkerboard shadow ray tracer,
+/// 559d9f0184e15fe3, reads its edge dwords, which [`STARTS`] gives. No
+/// other program is zeroed: in a frame a program whose filter reads
+/// leftovers took a neighbouring group's real values, where 0 darkens it.
+const ZEROED: [u64; 2] = [0x070A_5E1B_3F1B_D670, 0x559D_9F01_84E1_5FE3];
+
 impl Attempt<'_> {
     /// Zeroes the title's shared memory in the entry block where the switch
-    /// is on and the program is a compute or mesh program with any: each
+    /// is on and the program is one [`ZEROED`] names, a compute or mesh
+    /// program with any: each
     /// thread stores 0 at its flat id and every step of the group's threads
     /// past it, a place past the last dword taking the last, and the group
     /// meets.
     pub(super) fn zero_shared(&mut self) {
         let threads = self.shared_threads();
         let dwords = self.title_lds() / 4;
-        if !self.switches.lds_zero || threads == 0 || dwords == 0 {
+        if !self.switches.lds_zero || !ZEROED.contains(&self.program) || threads == 0 || dwords == 0
+        {
             return;
         }
         let entry = self.out.entry;
