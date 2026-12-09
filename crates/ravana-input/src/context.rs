@@ -104,7 +104,8 @@ fn base(seat: Seat) -> Layer {
 /// The context `signals` give, Ravana's own text entry and menu first:
 /// the map over the pause menu; menus on the front end, with no player,
 /// paused, or with the pause menu or a shop shown; the wheel over the
-/// base layer; a soft menu for modal screens and further pauses.
+/// base layer; for modal screens and further pauses a soft menu, with the
+/// dialog's keys over the base layer.
 #[must_use]
 pub fn derive(signals: &Signals, text_entry: bool, overlay: bool) -> Context {
     let exclusive = |layer| Context {
@@ -128,10 +129,15 @@ pub fn derive(signals: &Signals, text_entry: bool, overlay: bool) -> Context {
     {
         return exclusive(Layer::Menu);
     }
-    let overlay = signals.quick_select.then_some(Layer::Wheel);
+    let soft_menu = !signals.quick_select && (signals.modal || signals.extra_pause);
+    let overlay = if signals.quick_select {
+        Some(Layer::Wheel)
+    } else {
+        soft_menu.then_some(Layer::Dialog)
+    };
     Context {
         stack: Stack::Base(base(signals.seat), overlay),
-        soft_menu: !signals.quick_select && (signals.modal || signals.extra_pause),
+        soft_menu,
     }
 }
 
@@ -366,10 +372,11 @@ mod tests {
         );
     }
 
-    /// Signals not known to mean a menu only free the mouse; the phone,
-    /// the home menu and the credits change nothing yet.
+    /// A modal screen and a further pause free the mouse and put the
+    /// dialog's keys over the base layer; the phone, the home menu and the
+    /// credits change nothing yet.
     #[test]
-    fn unproven_signals_keep_keys() {
+    fn dialogs_take_accept_and_back() {
         for signals in [
             Signals {
                 modal: true,
@@ -381,7 +388,10 @@ mod tests {
             },
         ] {
             let context = derive(&signals, false, false);
-            assert_eq!(context.stack, Stack::Base(Layer::OnFoot, None));
+            assert_eq!(
+                context.stack,
+                Stack::Base(Layer::OnFoot, Some(Layer::Dialog))
+            );
             assert!(context.soft_menu);
         }
         for signals in [

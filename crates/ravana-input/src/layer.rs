@@ -33,6 +33,10 @@ pub enum Layer {
     Wheel,
     /// The phone, over a base layer.
     Phone,
+    /// A dialog or one of the game's further pauses, over a base layer:
+    /// its keys accept and go back, every other key does what it does
+    /// beneath.
+    Dialog,
     /// A menu or the front end: takes every key.
     Menu,
     /// The full map: takes every key.
@@ -45,7 +49,7 @@ pub enum Layer {
 
 /// Every layer, in the order `ravana.toml` and `ravana controls` list
 /// them.
-pub const LAYERS: [Layer; 16] = [
+pub const LAYERS: [Layer; 17] = [
     Layer::OnFoot,
     Layer::Aiming,
     Layer::Passenger,
@@ -58,6 +62,7 @@ pub const LAYERS: [Layer; 16] = [
     Layer::Unknown,
     Layer::Wheel,
     Layer::Phone,
+    Layer::Dialog,
     Layer::Menu,
     Layer::Map,
     Layer::TextEntry,
@@ -117,6 +122,7 @@ impl Layer {
             Self::Unknown => "unknown",
             Self::Wheel => "wheel",
             Self::Phone => "phone",
+            Self::Dialog => "dialog",
             Self::Menu => "menu",
             Self::Map => "map",
             Self::TextEntry => "text_entry",
@@ -142,6 +148,7 @@ impl Layer {
             Self::Unknown => "unsure",
             Self::Wheel => "wheel",
             Self::Phone => "phone",
+            Self::Dialog => "dialog",
             Self::Menu => "menu",
             Self::Map => "map",
             Self::TextEntry => "typing",
@@ -165,7 +172,7 @@ impl Layer {
     #[must_use]
     pub const fn kind(self) -> Kind {
         match self {
-            Self::Wheel | Self::Phone => Kind::Overlay,
+            Self::Wheel | Self::Phone | Self::Dialog => Kind::Overlay,
             Self::Menu | Self::Map | Self::TextEntry | Self::Overlay => Kind::Exclusive,
             _ => Kind::Base,
         }
@@ -361,6 +368,7 @@ fn own_actions(layer: Layer) -> Vec<Action> {
             press("left", Control::Left),
             press("right", Control::Right),
         ],
+        Layer::Dialog => vec![press("accept", Control::A), press("back", Control::B)],
         _ => Vec::new(),
     }
 }
@@ -376,7 +384,7 @@ pub enum Stack {
 }
 
 /// How many stacks there are.
-pub const STACKS: usize = BASES.len() * 3 + 4;
+pub const STACKS: usize = BASES.len() * 4 + 4;
 
 impl Stack {
     /// Its place among the [`STACKS`].
@@ -387,12 +395,13 @@ impl Stack {
                 let row = match overlay {
                     Some(Layer::Wheel) => 1,
                     Some(Layer::Phone) => 2,
+                    Some(Layer::Dialog) => 3,
                     _ => 0,
                 };
                 row * BASES.len() + base.index().min(BASES.len() - 1)
             }
             Self::Exclusive(layer) => {
-                BASES.len() * 3
+                BASES.len() * 4
                     + match layer {
                         Layer::Map => 1,
                         Layer::TextEntry => 2,
@@ -407,7 +416,12 @@ impl Stack {
     #[must_use]
     pub fn all() -> Vec<Self> {
         let mut stacks = Vec::with_capacity(STACKS);
-        for overlay in [None, Some(Layer::Wheel), Some(Layer::Phone)] {
+        for overlay in [
+            None,
+            Some(Layer::Wheel),
+            Some(Layer::Phone),
+            Some(Layer::Dialog),
+        ] {
             stacks.extend(BASES.iter().map(|base| Self::Base(*base, overlay)));
         }
         stacks.extend(
