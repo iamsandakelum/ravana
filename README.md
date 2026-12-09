@@ -43,6 +43,8 @@ game's own code on your PC.
 <img alt="AMD Radeon Anti-Lag 2, in testing" src="https://img.shields.io/badge/AMD%20Radeon%20Anti--Lag%202-in%20testing-ED1C24?style=flat-square&logo=amd&logoColor=white">
 <img alt="AMD Ryzen X3D, fast-core threads on the cache die, in testing" src="https://img.shields.io/badge/Ryzen%20X3D-cache%20die%20threads%20%C2%B7%20in%20testing-ED1C24?style=flat-square&logo=amd&logoColor=white">
 <img alt="NVIDIA Reflex, planned" src="https://img.shields.io/badge/NVIDIA%20Reflex-planned-6E7681?style=flat-square&logo=nvidia&logoColor=white">
+<img alt="Native DualSense, DualSense Edge and DualShock 4 over USB and Bluetooth, planned" src="https://img.shields.io/badge/DualSense%20%C2%B7%20DualSense%20Edge%20%C2%B7%20DualShock%204-native%20HID%20%C2%B7%20USB%20%26%20Bluetooth%20%C2%B7%20planned-6E7681?style=flat-square&logo=playstation&logoColor=white">
+<img alt="DualSense rumble, lightbar and adaptive triggers, planned" src="https://img.shields.io/badge/DualSense-rumble%20%C2%B7%20lightbar%20%C2%B7%20adaptive%20triggers%20%C2%B7%20planned-6E7681?style=flat-square&logo=playstation&logoColor=white">
 
 <b><a href="#getting-started">Get started</a></b> ·
 <a href="#what-you-need">What you need</a> ·
