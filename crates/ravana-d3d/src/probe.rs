@@ -585,7 +585,7 @@ mod tests {
         let radeon = "AMD Radeon RX 7900 XTX";
         assert_eq!(Vendor::of_adapter(0x1002, radeon), Vendor::Amd);
         assert_eq!(
-            Vendor::of_adapter(0x1002, "NVIDIA GeForce GTX 1080 Ti"),
+            Vendor::of_adapter(0x1002, "NVIDIA GeForce GTX 1660 SUPER"),
             Vendor::Nvidia
         );
         assert_eq!(
