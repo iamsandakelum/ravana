@@ -580,9 +580,19 @@ pub(super) fn walked_on<R>(
     native: &native::Program,
     check: impl FnOnce(&Prepared, &Attempt<'_>) -> R,
 ) -> R {
+    walked_as(native, 0, check)
+}
+
+/// What `check` makes of the attempt that walked `native` as the program
+/// of short key `key` and the program it walked.
+pub(super) fn walked_as<R>(
+    native: &native::Program,
+    key: u64,
+    check: impl FnOnce(&Prepared, &Attempt<'_>) -> R,
+) -> R {
     let prepared = prepare(native).unwrap();
     let input = LowerInput {
-        program: 0,
+        program: key,
         native,
         prepared: &prepared,
         signatures: &ConsoleSignatures::default(),
