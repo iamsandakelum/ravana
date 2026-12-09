@@ -630,12 +630,13 @@ pub struct Program {
 }
 
 /// The block size, in bytes, in which the console allocates group shared
-/// memory.
-const LDS_GRANULE: u32 = 512;
+/// memory. Its register counts 512-byte units, but the GPU allocates whole
+/// 1 KiB blocks.
+const LDS_GRANULE: u32 = 1024;
 
 impl Program {
     /// The group shared memory the console gives one thread group of the
-    /// program, in bytes. The console allocates it in 512-byte blocks. A
+    /// program, in bytes. The console allocates it in 1 KiB blocks. A
     /// compute program gets at least what its record and its dispatch
     /// register ask for, rounded up. A mesh program gets its record's size,
     /// rounded up. Other programs get their record's size.

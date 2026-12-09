@@ -916,11 +916,11 @@ fn mesh_program(words: &[u32], threads: u32) -> native::Program {
 }
 
 /// A mesh program's group shared memory is its record's size rounded up
-/// to 512 bytes.
+/// to 1 KiB.
 #[test]
 fn mesh_group_memory_rounds_to_granules() {
     let mut native = mesh_program(&[], 32);
-    for (recorded, allocated) in [(0, 0), (3072, 3072), (10_368, 10_752)] {
+    for (recorded, allocated) in [(0, 0), (3072, 3072), (10_368, 11_264)] {
         native.lds_bytes = recorded;
         assert_eq!(native.lds_allocated(), allocated, "{recorded}");
     }
