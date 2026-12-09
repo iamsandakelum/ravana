@@ -154,23 +154,38 @@ impl Drop for WarpTurn {
     }
 }
 
+/// The longest a test waits for WARP's turn before it fails.
+const WARP_WAIT: std::time::Duration = std::time::Duration::from_secs(180);
+
 /// Waits until no other test runs on WARP, then holds WARP's turn for the
 /// rest of the test on this thread; a thread that holds it goes on. Every
 /// WARP host of the process shares one device, and WARP's shader compiler
 /// faults when it compiles for one test while another test works on the
 /// device, destroying shaders or compiling its own, so the tests on WARP
 /// run one after another.
+///
+/// # Panics
+///
+/// After [`WARP_WAIT`] without the turn: the holder is likely waiting for
+/// something this test holds, and a failure beats a hung suite.
 pub(crate) fn hold_warp() {
     WARP_TURN.with(|turn| {
         let mut turn = turn.borrow_mut();
         if turn.is_some() {
             return;
         }
+        let began = std::time::Instant::now();
         let mut held = WARP_HELD.lock().unwrap_or_else(PoisonError::into_inner);
         while *held {
+            let left = WARP_WAIT.saturating_sub(began.elapsed());
+            assert!(
+                !left.is_zero(),
+                "no WARP turn after {WARP_WAIT:?}: the test holding it may wait for a lock or queue this test holds"
+            );
             held = WARP_GIVEN_BACK
-                .wait(held)
-                .unwrap_or_else(PoisonError::into_inner);
+                .wait_timeout(held, left)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
         }
         *held = true;
         *turn = Some(WarpTurn);

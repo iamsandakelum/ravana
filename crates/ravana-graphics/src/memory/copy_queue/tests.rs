@@ -183,7 +183,9 @@ fn sends_keep_what_they_write_until_they_have_run() {
 /// of a host made on WARP runs and is waited for, its queue not told to
 /// wait for the copy queue's fence, which WARP's device would refuse and
 /// the run end on; once the fence is signalled, a submission of the card's
-/// host waits for the copies, which then have run.
+/// host waits for the copies, which then have run. The WARP host is made
+/// before the copy queue is held: making it waits for WARP's turn, and a
+/// test holding that turn may itself wait for the copy queue.
 #[test]
 fn only_the_copy_queue_s_device_waits_for_it() {
     use windows::Win32::Graphics::Direct3D12::{
@@ -211,18 +213,6 @@ fn only_the_copy_queue_s_device_waits_for_it() {
     );
     let piece = arenas.cut_from(256, &mut made, 0).unwrap();
     piece.fill(&[0x66; 256]);
-    let copies = super::queue(host).unwrap();
-    let gate: ID3D12Fence = unsafe { host.device().CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap();
-    unsafe { copies.queue.Wait(&gate, 1) }.unwrap();
-    let up = Up {
-        to: target.resource.clone(),
-        at: 0,
-        from: piece.buffer.resource.clone(),
-        offset: piece.offset,
-        length: 256,
-    };
-    let sent = send(host, &[up], Vec::new()).unwrap();
-    assert!(super::finished() < sent);
     let factory: IDXGIFactory4 =
         unsafe { CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)) }.unwrap();
     let adapter: IDXGIAdapter1 = unsafe { factory.EnumWarpAdapter() }.unwrap();
@@ -238,6 +228,18 @@ fn only_the_copy_queue_s_device_waits_for_it() {
     }
     .unwrap();
     unsafe { list.Close() }.unwrap();
+    let copies = super::queue(host).unwrap();
+    let gate: ID3D12Fence = unsafe { host.device().CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap();
+    unsafe { copies.queue.Wait(&gate, 1) }.unwrap();
+    let up = Up {
+        to: target.resource.clone(),
+        at: 0,
+        from: piece.buffer.resource.clone(),
+        offset: piece.offset,
+        length: 256,
+    };
+    let sent = send(host, &[up], Vec::new()).unwrap();
+    assert!(super::finished() < sent);
     assert!(warp.run_now(&[Some(list.cast().unwrap())]).is_ok());
     assert!(super::finished() < sent);
     unsafe { gate.Signal(1) }.unwrap();
