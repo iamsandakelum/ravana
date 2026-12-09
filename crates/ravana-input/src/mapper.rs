@@ -369,6 +369,12 @@ impl Mapper {
                     }
                 }
                 Some(Output::Walk) => walk = true,
+                Some(Output::Sticks) => {
+                    for stick in BOTH_STICKS {
+                        held[stick.index()] = true;
+                        reached[stick.index()] = true;
+                    }
+                }
                 _ => {}
             }
         }
@@ -501,6 +507,11 @@ impl Mapper {
                 let presser = &mut self.pressers[control.index()];
                 presser.owe(now);
                 presser.hold_until = presser.hold_until.max(now + micros(hold) + FRAME);
+            }
+            Output::Sticks => {
+                for stick in BOTH_STICKS {
+                    self.pressers[stick.index()].owe(now);
+                }
             }
             Output::Axis(_) | Output::Walk | Output::Nothing => {}
         }

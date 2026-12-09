@@ -233,6 +233,8 @@ pub enum Target {
     Axis(Control),
     /// Halves how far keys push the left stick.
     Walk,
+    /// Presses both sticks at once, as the special ability asks.
+    Sticks,
     /// Nothing: its keys are swallowed.
     Nothing,
 }
@@ -243,7 +245,7 @@ impl Target {
     pub const fn control(self) -> Option<Control> {
         match self {
             Self::Press(control, _) | Self::Axis(control) => Some(control),
-            Self::Walk | Self::Nothing => None,
+            Self::Walk | Self::Sticks | Self::Nothing => None,
         }
     }
 }

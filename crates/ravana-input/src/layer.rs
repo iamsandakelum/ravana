@@ -269,6 +269,7 @@ pub fn actions(layer: Layer, layout: Layout, view: ViewButton) -> Vec<Action> {
         Layer::OnFoot | Layer::Aiming | Layer::Passenger | Layer::Melee | Layer::Unknown
     ) {
         actions.push(action("walk", Target::Walk));
+        actions.push(action("special", Target::Sticks));
     }
     if layer == Layer::Unknown {
         actions.push(action("back", Target::Press(Control::B, Side::Both)));

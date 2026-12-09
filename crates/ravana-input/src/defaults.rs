@@ -58,6 +58,7 @@ const ON_FOOT: &[(&str, &[&str])] = &[
     ("look_down", &["K"]),
     ("look_left", &["J"]),
     ("look_right", &["L"]),
+    ("special", &["CapsLock"]),
 ];
 
 /// Aiming, as the game says: G throws, the wheel zooms the scope.
