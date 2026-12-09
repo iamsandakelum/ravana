@@ -8,6 +8,7 @@ use super::rounds::stated_rounds;
 use super::sized::stale;
 use crate::dxil::container::Kind;
 use crate::dxil::{self, Binary, Block, Predicate};
+use crate::emit::binding::CUT_OFF;
 use crate::front::ir::{Def, Site, Value};
 use crate::hash::FastSet;
 use crate::lanes::bdd::Node;
@@ -245,12 +246,15 @@ impl Attempt<'_> {
     }
 
     /// The block a lane cut off at a loop's limit leaves by, made once: it
-    /// returns.
+    /// returns, the lane reported where the program reports its events.
     fn abort(&mut self) -> Block {
         if let Some(abort) = self.abort {
             return abort;
         }
         let abort = self.out.module.block();
+        if self.reports_events() {
+            self.report_event(abort, CUT_OFF, None);
+        }
         self.out.module.ret(abort);
         self.abort = Some(abort);
         abort

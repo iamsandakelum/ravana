@@ -376,6 +376,7 @@ impl Host {
             widest_wave: self.widest,
             table_lists: crate::descriptor::staged::lists_on(),
             amd: self.amd(),
+            events: false,
         }
     }
 

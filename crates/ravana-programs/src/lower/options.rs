@@ -82,6 +82,13 @@ pub struct HostFacts {
     /// its own forms of some of the console's code, as the switches keep
     /// them.
     pub amd: bool,
+    /// Whether a program reports its events at its place in the raw view
+    /// at [`crate::emit::binding::events_slot`] of the null slot: each lane
+    /// cut off at a loop's limit, and each meeting of a console wave's
+    /// halves that one host wave gives up waiting for the other; never in
+    /// a pixel program whose depth test does not come before it. Off, a
+    /// program carries none of it.
+    pub events: bool,
 }
 
 impl HostFacts {

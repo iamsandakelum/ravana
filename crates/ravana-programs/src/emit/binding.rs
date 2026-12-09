@@ -124,6 +124,32 @@ pub const fn report_slot(null_slot: u32) -> u32 {
     null_slot.saturating_sub(1)
 }
 
+/// The events kept apart, one a program: a program reports its events at
+/// its key's place among them, its key taken modulo their number.
+pub const EVENTS: u32 = 4096;
+
+/// The bytes of a program's events: the lanes cut off at a loop's limit,
+/// the meetings of a console wave's halves given up, and the program's
+/// key, its short hash, low dword then high.
+pub const EVENT_BYTES: u32 = 16;
+
+/// The byte of a program's events that counts the lanes cut off at a
+/// loop's limit.
+pub const CUT_OFF: u32 = 0;
+
+/// The byte of a program's events that counts the meetings given up.
+pub const GIVEN_UP: u32 = 4;
+
+/// The byte of a program's events where its key begins.
+pub const EVENT_KEY: u32 = 8;
+
+/// The view heap slot of the raw view the programs' events land in: two
+/// below the null slot, which the host's view heaps keep out of their
+/// scratch while programs report events.
+pub const fn events_slot(null_slot: u32) -> u32 {
+    null_slot.saturating_sub(2)
+}
+
 /// The first title slot whose reads programs report on a capped card whose
 /// view heaps have their null slot at `null_slot` and keep `asked` scratch
 /// slots: the first a heap keeping the spec's scratch would not show, or
