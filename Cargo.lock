@@ -445,6 +445,7 @@ dependencies = [
  "anyhow",
  "blake3",
  "ravana-d3d",
+ "ravana-graphics",
  "ravana-programs",
  "ravana-sys",
  "ravana-watch",

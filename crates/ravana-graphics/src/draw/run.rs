@@ -57,6 +57,7 @@ use super::tables::{FreshKey, records_hash_at};
 use super::trail::{self, Note, What};
 use super::words::{BoundHeap, HostWords};
 use crate::descriptor::heap::DescriptorHeap;
+use crate::descriptor::pc::readable_view;
 use crate::descriptor::pc::{
     PcHeap, constant_view, heaps_bound, make_slot_at, make_slot_kept, make_slot_staged, readable,
     readied_by_list, rebuild_slot, stride_word, view_address,
@@ -518,6 +519,33 @@ impl CardHeaps<'_> {
         super::kept_tables::abandon(self.host, run);
     }
 
+    /// Makes the view of title slot `slot` of `heap` readable by the list's
+    /// commands. `handle` is the slot's record, and `stores` says whether a
+    /// storing stage reads it. Constant views are skipped, because their
+    /// table fills them. So are views the list readied since their inputs
+    /// last changed. With `RAVANA_RECORDS_ONCE=1` the record is read and
+    /// decoded once. Otherwise it is read again for the constant check and
+    /// again for the view.
+    fn ready_entry(&mut self, (heap, slot): (&DescriptorHeap, u32), handle: usize, stores: bool) {
+        if super::tables::records_once() {
+            let words = unsafe { record::read(handle, VIEW_TAG) };
+            let key = words.map_or(0, |(i, g)| u64::from(g) << 32 | u64::from(i));
+            if words.is_some_and(|(i, g)| record::constant_of(i, g).is_some())
+                || self.list.readied(key, stores)
+            {
+                return;
+            }
+            let view = words.and_then(|(i, g)| crate::descriptor::table::decode(i, g));
+            readable_view(self.host, self.list, (heap, slot), view.as_ref(), stores);
+            return;
+        }
+        let key = unsafe { record::read(handle, VIEW_TAG) }
+            .map_or(0, |(i, g)| u64::from(g) << 32 | u64::from(i));
+        if unsafe { constant_view(handle) }.is_none() && !self.list.readied(key, stores) {
+            readable(self.host, self.list, heap, slot, stores);
+        }
+    }
+
     /// The words of the list of `table`, read through lists, from title slot
     /// `first_title` of `heap`, `inside` of its descriptors lying in the
     /// heap, each naming the slot of `pc` that shows the descriptor's view:
@@ -548,10 +576,14 @@ impl CardHeaps<'_> {
                 words.push(null);
                 continue;
             };
-            let key = unsafe { record::read(handle, VIEW_TAG) }
-                .map_or(0, |(i, g)| u64::from(g) << 32 | u64::from(i));
-            let constant = unsafe { constant_view(handle) }.is_some();
-            if !constant && title_slot < mirrored {
+            let read = unsafe { record::read(handle, VIEW_TAG) };
+            let key = read.map_or(0, |(i, g)| u64::from(g) << 32 | u64::from(i));
+            let constant = if super::tables::records_once() {
+                read.and_then(|(i, g)| record::constant_of(i, g))
+            } else {
+                unsafe { constant_view(handle) }
+            };
+            if constant.is_none() && title_slot < mirrored {
                 words.push(title_slot);
                 continue;
             }
@@ -559,8 +591,13 @@ impl CardHeaps<'_> {
                 words.push(null);
                 continue;
             }
-            let found = if constant {
-                self.staged_constant((region, pc), handle, (key, frame, answers))
+            let found = if let Some(view) = constant {
+                let view = if super::tables::records_once() {
+                    Some(view)
+                } else {
+                    unsafe { constant_view(handle) }
+                };
+                self.staged_constant((region, pc), view, (key, frame, answers))
             } else {
                 region.and_then(|region| {
                     region.take(
@@ -587,8 +624,9 @@ impl CardHeaps<'_> {
         Some(words.into())
     }
 
-    /// The staged slot showing the constant view at title `handle`, record
-    /// `key`, where its constants lie on 256 bytes in the copy this list
+    /// The staged slot for the constant view `view` (address and size) of
+    /// record `key`, where its constants lie on 256 bytes in the copy this
+    /// list
     /// brings up to date for all of them, the list asking for that copy as a
     /// table made afresh asks for it: made once into `region` of `pc` over
     /// the copy, and found by every list whose own copy of them lies at the
@@ -598,11 +636,11 @@ impl CardHeaps<'_> {
     fn staged_constant(
         &mut self,
         (region, pc): (Option<&staged::Region>, &PcHeap),
-        handle: usize,
+        view: Option<(u64, u32)>,
         (key, frame, answers): (u64, u64, u64),
     ) -> Option<u32> {
         let region = region?;
-        let (address, size) = unsafe { constant_view(handle) }?;
+        let (address, size) = view?;
         let bytes = size.clamp(1, MOST_CONSTANT).next_multiple_of(256);
         let length = u64::from(bytes);
         let place = constants::place(self.locate(address), length, constants::aligned());
@@ -830,10 +868,15 @@ impl Heaps for CardHeaps<'_> {
             if let Some(pc) = heap.card_ref() {
                 readied_by_list(|| rebuild_slot(self.host, pc, heap, slot, true));
             }
-            let key = unsafe { record::read(address, VIEW_TAG) }
-                .map_or(0, |(i, g)| u64::from(g) << 32 | u64::from(i));
+            let words = unsafe { record::read(address, VIEW_TAG) };
+            let key = words.map_or(0, |(i, g)| u64::from(g) << 32 | u64::from(i));
             if !self.list.readied(key, stores) {
-                readable(self.host, self.list, heap, slot, stores);
+                if super::tables::records_once() {
+                    let view = words.and_then(|(i, g)| crate::descriptor::table::decode(i, g));
+                    readable_view(self.host, self.list, (heap, slot), view.as_ref(), stores);
+                } else {
+                    readable(self.host, self.list, heap, slot, stores);
+                }
             }
             table_slot(heap, slot, true, self.list.backlog_batch(heap));
             unsafe { views::slot(self.list.number(), address) };
@@ -914,13 +957,7 @@ impl Heaps for CardHeaps<'_> {
                 continue;
             };
             if !readied {
-                let record = unsafe { record::read(handle, VIEW_TAG) }
-                    .map_or(0, |(i, g)| u64::from(g) << 32 | u64::from(i));
-                if unsafe { constant_view(handle) }.is_none()
-                    && !self.list.readied(record, table.stores)
-                {
-                    readable(self.host, self.list, heap, slot, table.stores);
-                }
+                self.ready_entry((heap, slot), handle, table.stores);
             }
             unsafe { views::slot(self.list.number(), handle) };
         }
@@ -994,13 +1031,7 @@ impl Heaps for CardHeaps<'_> {
                 readied_by_list(|| rebuild_slot(self.host, pc, heap, slot, true));
             }
             if !readied {
-                let record = unsafe { record::read(handle, VIEW_TAG) }
-                    .map_or(0, |(i, g)| u64::from(g) << 32 | u64::from(i));
-                if unsafe { constant_view(handle) }.is_none()
-                    && !self.list.readied(record, table.stores)
-                {
-                    readable(self.host, self.list, heap, slot, table.stores);
-                }
+                self.ready_entry((heap, slot), handle, table.stores);
             }
             unsafe { views::slot(self.list.number(), handle) };
         }

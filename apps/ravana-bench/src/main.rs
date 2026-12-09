@@ -1,5 +1,6 @@
 //! Measurements on the local machine: `ravana-bench memory`; `ravana-bench
-//! memory frame`, write tracking over a synthetic frame;
+//! memory frame`, write tracking over a synthetic frame; `ravana-bench
+//! binds`, the binder's work for each table entry;
 //! `ravana-bench guards`, the lane form's guard runs; `ravana-bench corpus
 //! <game folder>`, every shader the game ships read through the
 //! translator's crate and lowered, beside the reference's cache in
@@ -34,6 +35,7 @@
     reason = "command line tool"
 )]
 
+mod binds;
 mod card_memory;
 mod compare;
 mod corpus;
@@ -72,6 +74,10 @@ fn main() -> ExitCode {
         Some("memory") if args.get(1).map(String::as_str) == Some("frame") => tracking::run(),
         Some("memory") => memory::run(),
         Some("guards") => guards::run(),
+        Some("binds") => {
+            binds::run();
+            Ok(())
+        }
         Some("corpus") if (2..=3).contains(&args.len()) => corpus::run(
             std::path::Path::new(&args[1]),
             args.get(2).map(std::path::Path::new),

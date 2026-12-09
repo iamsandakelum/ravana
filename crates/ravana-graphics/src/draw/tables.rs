@@ -151,6 +151,33 @@ pub fn ready_once() -> bool {
     }
 }
 
+/// Whether each table record is read and decoded only once:
+/// `RAVANA_RECORDS_ONCE`, on unless 0.
+#[cfg_attr(
+    test,
+    expect(dead_code, reason = "tests read records once only as each test says")
+)]
+static RECORDS_ONCE: Flag = Flag::new("RAVANA_RECORDS_ONCE", Rule::OnUnlessZero);
+
+#[cfg(test)]
+thread_local! {
+    /// What [`records_once`] returns on this test thread.
+    pub(crate) static RECORDS_TESTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether each table record is read and decoded only once:
+/// `RAVANA_RECORDS_ONCE`, on unless 0. In tests, the test thread decides.
+pub fn records_once() -> bool {
+    #[cfg(test)]
+    {
+        RECORDS_TESTED.get()
+    }
+    #[cfg(not(test))]
+    {
+        RECORDS_ONCE.on()
+    }
+}
+
 /// The records whose views a list made readable, each with whether a
 /// stage that stores read it, at one stamp of what they rest on; a new
 /// stamp forgets them.

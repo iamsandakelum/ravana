@@ -1698,17 +1698,36 @@ pub fn readable(host: &Host, list: &mut HostList, heap: &DescriptorHeap, slot: u
     let Some(handle) = heap.handle(slot) else {
         return;
     };
-    match unsafe { view_at(handle) } {
-        Some(TitleView::Constant { address, size }) => {
+    readable_view(
+        host,
+        list,
+        (heap, slot),
+        unsafe { view_at(handle) }.as_ref(),
+        stores,
+    );
+}
+
+/// Makes `view`, the decoded view of the record in slot `slot` of `heap`,
+/// readable by the commands of `list`, as [`readable`] does. Does nothing
+/// for `None`.
+pub fn readable_view(
+    host: &Host,
+    list: &mut HostList,
+    (heap, slot): (&DescriptorHeap, u32),
+    view: Option<&TitleView>,
+    stores: bool,
+) {
+    match view {
+        Some(&TitleView::Constant { address, size }) => {
             list.find(host, address, u64::from(size));
         }
-        Some(TitleView::Resource {
+        Some(&TitleView::Resource {
             resource,
             description,
         }) => unsafe {
             read_resource(host, list, resource, description, None);
         },
-        Some(TitleView::Unordered {
+        Some(&TitleView::Unordered {
             resource,
             description,
             ..
@@ -1716,7 +1735,7 @@ pub fn readable(host: &Host, list: &mut HostList, heap: &DescriptorHeap, slot: u
             read_resource(host, list, resource, description, Some(stores));
         },
         Some(TitleView::Placed { resource, view, .. })
-            if tokens::is_token(placed_address(&view)) && resource[0] != 1 =>
+            if tokens::is_token(placed_address(view)) && resource[0] != 1 =>
         {
             read_token(list, heap, slot);
         }
@@ -1724,7 +1743,7 @@ pub fn readable(host: &Host, list: &mut HostList, heap: &DescriptorHeap, slot: u
             unordered,
             resource,
             view,
-        }) => read_placed(host, list, &resource, &view, unordered.then_some(stores)),
+        }) => read_placed(host, list, resource, view, unordered.then_some(stores)),
         _ => {}
     }
 }
