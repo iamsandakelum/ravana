@@ -172,6 +172,9 @@ pub struct LowerSwitches {
     /// and for true and by or for false, so the guards of a region share
     /// the region's part.
     pub lane_split: bool,
+    /// Whether a byte permute of a constant pattern moves the bytes each
+    /// source gives together by one shift and mask.
+    pub byte_moves: bool,
     /// Whether a compute program's group memory reaches the console's
     /// allocation, in 512-byte granules, rather than the bytes its record
     /// names.
@@ -225,6 +228,7 @@ impl Default for LowerSwitches {
             handles_once: true,
             counted_loops: true,
             lane_split: true,
+            byte_moves: true,
             lds_allocation: true,
             lds_inside: true,
             quad_mask: None,
