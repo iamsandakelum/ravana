@@ -1837,17 +1837,18 @@ impl HostList {
 
     /// The card address of title `address` in the copy of title memory
     /// holding it on `host`, with the bytes from there to the copy's end
-    /// and to its shader buffer's end, the copy the list keeps borrowed;
-    /// nothing asked to be brought up to date. None when no copy holds it.
+    /// and those the card may read from there in its shader buffer's
+    /// memory, a piece's to its shelf buffer's end, the copy the list keeps
+    /// borrowed; nothing asked to be brought up to date. None when no copy
+    /// holds it.
     pub fn held_at(&mut self, host: &Host, address: u64) -> Option<(u64, u64, u64)> {
         let copy = self.found.answer(host, address, 1)?;
         let gpu = copy.gpu_at(address)?;
         let (start, bytes) = copy.range();
-        let buffer = copy.shader_buffer();
         Some((
             gpu,
             (start + bytes).checked_sub(address)?,
-            (buffer.gpu + buffer.size).checked_sub(gpu)?,
+            copy.shader_buffer().room_from(gpu)?,
         ))
     }
 
@@ -1868,7 +1869,7 @@ impl HostList {
             (address, rest),
         );
         let buffer = copy.shader_buffer();
-        let offset = gpu.checked_sub(buffer.gpu)?;
+        let offset = gpu.checked_sub(buffer.gpu)? + buffer.at;
         let flags = unsafe { buffer.resource.GetDesc() }.Flags;
         let writable = (flags
             & windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)

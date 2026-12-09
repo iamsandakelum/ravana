@@ -901,11 +901,12 @@ fn send_cut(holding: bool, send: impl FnOnce(&[Up], Vec<factory::Buffer>) -> Opt
         QUEUED.store(true, Ordering::Release);
     }
     let to = copy.shader_buffer().resource.clone();
+    let base = copy.shader_buffer().at;
     let ups: Vec<Up> = outs
         .iter()
         .map(|(at, length, piece)| Up {
             to: to.clone(),
-            at: *at,
+            at: base + *at,
             from: piece.buffer.resource.clone(),
             offset: piece.offset,
             length: *length,

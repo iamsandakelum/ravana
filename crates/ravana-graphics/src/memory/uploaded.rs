@@ -10,7 +10,8 @@
 //! destination; a member of the ring of buffer objects is judged without
 //! its copy-destination bit); and it is not marked as read back by the
 //! processor. An object's copy is made in the card's memory at its first
-//! use, the whole object then taken from title memory and queued before the
+//! use, a piece of the objects' shelf when it is small (`super::shelf`),
+//! the whole object then taken from title memory and queued before the
 //! copy can be found, and taken again at every close of a write lock on it;
 //! the uploads go up on the copy queue ahead of the next submission, and
 //! nothing asks the write log about the object, brings it up, compares it
@@ -58,6 +59,7 @@ use super::copy::Copy;
 use super::copy_queue::{self, Up};
 use super::factory::{self, Kind};
 use super::finals::{Buffer, Lock};
+use super::shelf::Shelf;
 use crate::host::Host;
 
 /// Whether buffer objects are registered: `RAVANA_BUFFER_OBJECTS`, on
@@ -168,6 +170,9 @@ const COHERENT: u32 = 0x2_0000;
 
 /// The step a copy's bytes are made on.
 const COPY_STEP: u64 = 64 << 10;
+
+/// The shelf the objects' small copies are cut from, in the card's memory.
+static SHELF: Shelf = Shelf::new(Kind::Unordered);
 
 /// The bit of a buffer's memory flags its making sets when it allocated
 /// the memory.
@@ -1152,12 +1157,15 @@ pub fn copy_holding(at: u64, length: u64) -> Option<Arc<Copy>> {
 }
 
 /// The copy of the object of the class holding title memory `[at, at +
-/// length)`, made on `host` when it has none: the whole object is taken
-/// from title memory and queued for the next submission before the copy
-/// can be found, so no list reads it before its bytes are there, and a
-/// close on another thread queues behind it. None where no object holds
-/// the range, objects are counted only, or the card gives no buffer or no
-/// upload memory, when the object leaves the class.
+/// length)`, made on `host` when it has none, cut from the objects' shelf
+/// where it is small enough (`super::shelf`), else a buffer of its own:
+/// the whole object is taken from title memory and queued for the next
+/// submission before the copy can be found, so no list reads it before its
+/// bytes are there, the bytes of a piece past the object's end zeroed with
+/// it where another piece held them, and a close on another thread queues
+/// behind it. None where no object holds the range, objects are counted
+/// only, or the card gives no buffer or no upload memory, when the object
+/// leaves the class.
 pub fn copy_for(host: &Host, at: u64, length: u64) -> Option<Arc<Copy>> {
     if !ANY.load(Ordering::Acquire) || !copies_on() {
         return None;
@@ -1168,25 +1176,29 @@ pub fn copy_for(host: &Host, at: u64, length: u64) -> Option<Arc<Copy>> {
     if let Some(copy) = held.as_ref() {
         return Some(Arc::clone(copy));
     }
-    let size = u64::try_from(object.length)
-        .ok()?
-        .next_multiple_of(COPY_STEP);
-    let Some(buffer) = factory::make(host, Kind::Unordered, size) else {
+    let length = u64::try_from(object.length).ok()?;
+    let made = SHELF.cut(host, length).or_else(|| {
+        let size = length.next_multiple_of(COPY_STEP);
+        Some((factory::make(host, Kind::Unordered, size)?, true))
+    });
+    let Some((buffer, zeroed)) = made else {
         drop(held);
         object.leave(Leave::NoMemory);
         return None;
     };
-    crate::removal::name(&buffer.resource, || {
-        format!(
-            "the copy of the buffer object at {:#x}, {} bytes",
-            object.start, object.length
-        )
-    });
+    if buffer.lease.is_none() {
+        crate::removal::name(&buffer.resource, || {
+            format!(
+                "the copy of the buffer object at {:#x}, {} bytes",
+                object.start, object.length
+            )
+        });
+    }
     let base = u64::try_from(object.start).ok()?;
-    let length = u64::try_from(object.length).ok()?;
     let weak = Arc::downgrade(&object);
     let copy = Arc::new_cyclic(|myself| Copy::uploaded(base, length, buffer, weak, myself.clone()));
-    if !queue_whole(&object, &copy, Counted::FirstUploads) {
+    if !queue_whole(&object, &copy, Counted::FirstUploads) || (!zeroed && !zero_tail(&copy, length))
+    {
         drop(held);
         object.leave(Leave::NoMemory);
         return None;
@@ -1194,6 +1206,28 @@ pub fn copy_for(host: &Host, at: u64, length: u64) -> Option<Arc<Copy>> {
     *held = Some(Arc::clone(&copy));
     drop(held);
     Some(copy)
+}
+
+/// Zeros queued into the bytes of `copy`'s piece of a shelf past its
+/// object's `length`, ahead of the next submission, as a buffer of its own
+/// holds zeros there when made: a constant view rounded up to 256 bytes
+/// past the object's end reads them. Whether they were queued, or none
+/// were wanted: not without a host or upload memory.
+fn zero_tail(copy: &Copy, length: u64) -> bool {
+    let buffer = copy.shader_buffer();
+    if buffer.lease.is_none() || buffer.size <= length {
+        return true;
+    }
+    let Ok(tail) = usize::try_from(buffer.size - length) else {
+        return false;
+    };
+    let Some(cut) = cut_read(0, tail, (copy, length)) else {
+        return false;
+    };
+    let into = std::ptr::with_exposed_provenance_mut::<u8>(cut.into);
+    unsafe { into.write_bytes(0, cut.length) };
+    mark_taken(&[cut]);
+    true
 }
 
 /// The objects of the class sharing a byte with `[at, at + length)` leave
@@ -1405,6 +1439,7 @@ fn piece_bytes(cut: &Cut) -> &[u8] {
 fn cut_read(start: usize, length: usize, (copy, at): (&Copy, u64)) -> Option<Cut> {
     let bytes = u64::try_from(length).unwrap_or(0);
     let to = copy.shader_buffer().resource.clone();
+    let at = copy.shader_buffer().at + at;
     let mut made: Option<Made> = None;
     loop {
         let mut sends = SENDS.lock().unwrap_or_else(PoisonError::into_inner);
@@ -1514,15 +1549,17 @@ pub(crate) fn queue_range(start: usize, length: usize, copy: &Copy) -> bool {
     queue_read(start, length, copy, |_| {})
 }
 
-/// Whether an upload into `copy` waits for a submission.
+/// Whether an upload into `copy` waits for a submission: one into its
+/// buffer's bytes, not those of another piece of the same shelf buffer.
 pub(crate) fn waiting_into(copy: &Copy) -> bool {
-    let to = &copy.shader_buffer().resource;
+    let buffer = copy.shader_buffer();
+    let bytes = buffer.at..buffer.at + buffer.size;
     SENDS
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .waiting
         .iter()
-        .any(|upload| upload.to == *to)
+        .any(|upload| upload.to == buffer.resource && bytes.contains(&upload.at))
 }
 
 /// What `object` holds new since its last upload taken from title memory
@@ -1799,15 +1836,16 @@ fn speak(frames: u64, _long: bool) {
         }
         alive[object.heap as usize] += 1;
         alive_bytes[object.heap as usize] += length;
-        if object.copy().is_some() {
+        if let Some(copy) = object.copy() {
             copies += 1;
-            copy_bytes += length.next_multiple_of(COPY_STEP);
+            copy_bytes += copy.shader_buffer().size;
         }
     }
     if alive.iter().sum::<u64>() + left == 0 && counts.iter().all(|&amount| amount == 0) {
         return;
     }
     let at = |what: Counted| counts[what as usize];
+    let shelf = SHELF.figures();
     tracing::info!(
         target: "d3d12",
         combined = alive[0],
@@ -1817,6 +1855,9 @@ fn speak(frames: u64, _long: bool) {
         left,
         copies,
         copy_kib = copy_bytes >> 10,
+        shelf_buffers = shelf[0],
+        shelf_kib = shelf[1] >> 10,
+        shelf_resting_kib = shelf[2] >> 10,
         registered = at(Counted::Registered),
         registered_coherent = at(Counted::RegisteredCoherent),
         registered_kib = at(Counted::RegisteredBytes) >> 10,

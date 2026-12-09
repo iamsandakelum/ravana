@@ -1182,7 +1182,7 @@ fn record(
             let copy = &reads.get(span.copy)?.copy;
             let source = copy.shader_buffer();
             states.to(commands, &source.resource, COPY_SOURCE);
-            let offset = span.from - copy.range().0;
+            let offset = source.at + span.from - copy.range().0;
             unsafe {
                 commands.CopyBufferRegion(
                     &between.resource,
@@ -1201,7 +1201,7 @@ fn record(
             let destination = target.shader_buffer();
             states.to(commands, &destination.resource, COPY_DEST);
             let at = places.get(op.place)?.at;
-            let offset = to - target.range().0;
+            let offset = destination.at + to - target.range().0;
             unsafe {
                 commands.CopyBufferRegion(
                     &destination.resource,

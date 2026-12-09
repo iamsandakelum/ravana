@@ -422,9 +422,9 @@ pub fn from_pc_side(list: &HostList, copy: &Copy, runs: &[(u64, u64)]) {
         unsafe {
             list.list().CopyBufferRegion(
                 &card.card.resource,
-                from,
+                card.card.at + from,
                 &copy.buffer().resource,
-                from,
+                copy.buffer().at + from,
                 to - from,
             );
         }

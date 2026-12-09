@@ -1021,9 +1021,9 @@ impl Run {
             unsafe {
                 list.list().CopyBufferRegion(
                     &into.shader_buffer().resource,
-                    *at,
+                    into.shader_buffer().at + *at,
                     &take.shader_buffer().resource,
-                    *offset,
+                    take.shader_buffer().at + *offset,
                     *length,
                 );
             }

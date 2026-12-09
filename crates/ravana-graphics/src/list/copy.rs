@@ -515,7 +515,7 @@ fn footprint_copy(
     let Some(memory_copy) = crate::memory::table::find(running, start, bytes) else {
         return false;
     };
-    let offset = start.saturating_sub(memory_copy.range().0);
+    let offset = memory_copy.shader_buffer().at + start.saturating_sub(memory_copy.range().0);
     if offset % PLACEMENT != 0 {
         return false;
     }

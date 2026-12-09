@@ -2125,7 +2125,8 @@ fn as_made(
     let buffer = table::find(host, arguments, 1)?.shader_buffer().clone();
     let offset = source
         .checked_sub(buffer.gpu)
-        .filter(|offset| offset.is_multiple_of(4))?;
+        .filter(|offset| offset.is_multiple_of(4))?
+        + buffer.at;
     let writes = super::clamp::epoch(pc);
     pc.indirect.made(host, recording, (kind, writes))?;
     Some(Reading {

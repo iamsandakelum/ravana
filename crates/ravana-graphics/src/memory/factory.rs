@@ -28,7 +28,7 @@
 
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use ravana_core::switches::{Flag, Rule};
 use windows::Win32::Graphics::Direct3D12::{
@@ -66,17 +66,41 @@ pub enum Kind {
     CardMapped,
 }
 
-/// A PC buffer.
+/// A PC buffer: a buffer of its own, or a piece of a shelf's buffer
+/// (`super::shelf`), whose addresses and bytes are the piece's.
 #[derive(Debug, Clone)]
 pub struct Buffer {
-    /// The buffer.
+    /// The buffer, or the shelf's buffer the piece lies in.
     pub resource: ID3D12Resource,
+    /// Where its bytes start in `resource`: 0 but for a piece, whose start
+    /// every copy into or out of `resource` and every view over it adds.
+    pub at: u64,
     /// Its address on the card.
     pub gpu: u64,
     /// Where the processor reaches it; 0 when it cannot.
     pub cpu: usize,
     /// Its bytes.
     pub size: u64,
+    /// A piece's hold on its place, given back once the last clone goes.
+    pub lease: Option<Arc<super::shelf::Lease>>,
+}
+
+impl Buffer {
+    /// The bytes the card may read from its address `gpu` on without
+    /// leaving the memory that holds it: to its end, or for a piece of a
+    /// shelf's buffer to that buffer's end, whose last 64 KiB no piece
+    /// takes (`super::shelf`). None before its start or past its end.
+    pub fn room_from(&self, gpu: u64) -> Option<u64> {
+        if gpu < self.gpu {
+            return None;
+        }
+        let end = if self.lease.is_some() {
+            self.gpu - self.at + super::shelf::BLOCK
+        } else {
+            self.gpu + self.size
+        };
+        end.checked_sub(gpu)
+    }
 }
 
 impl Kind {
@@ -191,9 +215,11 @@ fn finish(resource: ID3D12Resource, kind: Kind, size: u64) -> Option<Buffer> {
     let gpu = unsafe { resource.GetGPUVirtualAddress() };
     Some(Buffer {
         resource,
+        at: 0,
         gpu,
         cpu,
         size,
+        lease: None,
     })
 }
 
@@ -569,12 +595,13 @@ pub fn trim_uploads(floor: u64) -> u64 {
 }
 
 /// Gives the upload buffer `buffer`, its list done with it, back to the
-/// pool when it is of a bucket's size and the pool stays within 256 MiB,
-/// or 16 MiB while the PC is short of memory with `RAVANA_UPLOAD_TRIM=1`;
-/// else it goes, dropped on the releasing thread.
+/// pool when it is a buffer of its own of a bucket's size and the pool
+/// stays within 256 MiB, or 16 MiB while the PC is short of memory with
+/// `RAVANA_UPLOAD_TRIM=1`; else it goes, dropped on the releasing thread.
 pub fn give_back(buffer: Buffer) {
     let most = pool_limit(crate::resource::room::short(), trims_when_short());
-    if bucket(buffer.size) != Some(buffer.size)
+    if buffer.lease.is_some()
+        || bucket(buffer.size) != Some(buffer.size)
         || POOLED.load(Ordering::Relaxed) + buffer.size > most
     {
         crate::resource::release::elsewhere(buffer);
