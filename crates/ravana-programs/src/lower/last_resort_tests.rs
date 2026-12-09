@@ -57,9 +57,10 @@ const LANE_SWAP: u32 = (LOADED + 1) | (0xB1 << 8) | (0xF << 24) | (0xF << 28);
 /// [`LANE_SWAP`] fetching inactive lanes.
 const LANE_FETCH: u32 = LANE_SWAP | (1 << 18);
 
-/// The short key of the distant shadows' temporal upsample, a program
-/// ruled to be widened where it fetches inactive lanes.
-const DISTANT_UPSAMPLE: u64 = 0x1782_9AC7_1AAB_4E8D;
+/// The short keys of the distant shadows' two temporal upsamples, plain
+/// and with the leak plug, programs ruled to be widened where they fetch
+/// inactive lanes.
+const DISTANT_UPSAMPLES: [u64; 2] = [0x1782_9AC7_1AAB_4E8D, 0xAFEE_A48B_BB99_13AD];
 
 /// The VGPR a lane program makes before its branch and again in it.
 const KEPT: u32 = STORED + 4;
@@ -535,41 +536,44 @@ fn read_as_the_console(lanes: &[[u32; 4]], lane: usize) -> [u32; 4] {
 
 /// A wave of 32 that reads its quad neighbours through DPP, fetching
 /// inactive lanes, in a branch some lanes skip, as the distant shadows'
-/// temporal upsample reads the cells around each traced one: keyed as that
-/// program, the ladder widens it for the fetch, nothing named inexact, and
+/// temporal upsamples read the cells around each traced one: keyed as
+/// either, the ladder widens it for the fetch, nothing named inexact, and
 /// on the card each lane of the branch reads a neighbour outside it as the
 /// console holds it, with what that neighbour made before the branch,
 /// under every mask; keyed as another program, or with widening switched
 /// off, it lowers in the last resort, named inexact.
 #[test]
-fn the_distant_upsample_reads_quad_lanes_outside_its_branch_as_the_console_holds_them() {
+fn the_distant_upsamples_read_quad_lanes_outside_their_branch_as_the_console_holds_them() {
     let native = quad_reads();
     let off = LadderSwitches {
         wide: WaveWide::Never,
         ..LadderSwitches::default()
     };
-    for (ladder, key) in [(LadderSwitches::default(), 0), (off, DISTANT_UPSAMPLE)] {
-        let (made, rung) = laddered_keyed(&native, ladder, key);
+    let (made, rung) = laddered_keyed(&native, LadderSwitches::default(), 0);
+    assert_eq!(made.unwrap().finished.inexact, [FETCH_ELSEWHERE]);
+    assert_eq!(rung, Rung::Plain);
+    for key in DISTANT_UPSAMPLES {
+        let (made, rung) = laddered_keyed(&native, off, key);
         assert_eq!(made.unwrap().finished.inexact, [FETCH_ELSEWHERE]);
         assert_eq!(rung, Rung::Plain);
-    }
-    let (made, rung) = laddered_keyed(&native, LadderSwitches::default(), DISTANT_UPSAMPLE);
-    let made = made.unwrap();
-    assert_eq!(rung, Rung::FetchWidened);
-    assert_eq!(made.finished.inexact, [] as [&str; 0]);
-    let output = output_of(&made);
-    for mut gpu in gpus_of_wave(LANES) {
-        for mask in QUAD_MASKS {
-            let lanes: Vec<[u32; 4]> = (0..LANES)
-                .map(|lane| [1000 + 7 * lane, (mask >> lane) & 1, 0, 0xDEAD_0000 | lane])
-                .collect();
-            let ran = lanes_ran(&mut gpu, &output, [0; 4], &lanes, 1);
-            for (lane, got) in ran.iter().enumerate() {
-                assert_eq!(
-                    got.as_slice(),
-                    read_as_the_console(&lanes, lane).as_slice(),
-                    "EXEC {mask:#010x}, lane {lane}"
-                );
+        let (made, rung) = laddered_keyed(&native, LadderSwitches::default(), key);
+        let made = made.unwrap();
+        assert_eq!(rung, Rung::FetchWidened);
+        assert_eq!(made.finished.inexact, [] as [&str; 0]);
+        let output = output_of(&made);
+        for mut gpu in gpus_of_wave(LANES) {
+            for mask in QUAD_MASKS {
+                let lanes: Vec<[u32; 4]> = (0..LANES)
+                    .map(|lane| [1000 + 7 * lane, (mask >> lane) & 1, 0, 0xDEAD_0000 | lane])
+                    .collect();
+                let ran = lanes_ran(&mut gpu, &output, [0; 4], &lanes, 1);
+                for (lane, got) in ran.iter().enumerate() {
+                    assert_eq!(
+                        got.as_slice(),
+                        read_as_the_console(&lanes, lane).as_slice(),
+                        "key {key:016x}, EXEC {mask:#010x}, lane {lane}"
+                    );
+                }
             }
         }
     }
