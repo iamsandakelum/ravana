@@ -1602,10 +1602,10 @@ fn movies_are_boxed_beside_a_depth_target() {
 
 /// On the card: the copy of a game-filled texture lying in a block that
 /// leaves the card is taken out of its texture even while a view still
-/// holds it. The texture's next lookup makes a copy of its own, and the old
-/// copy goes, and its piece of the block with it, once that view lets it
-/// go. Before, a copy anything else held stayed, and kept its block on the
-/// card.
+/// holds it, as `RAVANA_LEAVE_HELD` has it. The texture's next lookup makes
+/// a copy of its own, and the old copy goes, and its piece of the block
+/// with it, once that view lets it go. With the switch off the held copy
+/// stays, as before, and keeps its block on the card.
 #[test]
 fn held_copies_leave_blocks_leaving_the_card() {
     use std::sync::Arc;
@@ -1637,10 +1637,13 @@ fn held_copies_leave_blocks_leaving_the_card() {
     leaving_tested(spot, true);
     let elsewhere = (spot.0, spot.1 + 1_000);
     let past = u64::MAX / 2;
-    let missed = crate::resource::copies::leave(host, &[elsewhere], past, past);
-    let (count, bytes) = crate::resource::copies::leave(host, &[spot], past, past);
+    let missed = crate::resource::copies::leave_as(host, &[elsewhere], (past, past), true);
+    let _ = crate::resource::copies::leave_as(host, &[spot], (past, past), false);
+    let stayed = !held.is_taken_out();
+    let (count, bytes) = crate::resource::copies::leave_as(host, &[spot], (past, past), true);
     leaving_tested(spot, false);
     assert_eq!(missed, (0, 0));
+    assert!(stayed, "a held copy left with RAVANA_LEAVE_HELD off");
     assert!(count >= 1 && bytes > 0);
     assert!(held.is_taken_out());
     let again = unsafe { copy_of(made, Ask::Make) }.unwrap().0;

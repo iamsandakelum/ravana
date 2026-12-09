@@ -19,6 +19,7 @@
 //! as the title's tiled lighting writes material classes and masks
 //! through such views. The lists keep the sides in step.
 
+use std::collections::HashSet;
 use std::ffi::c_void;
 use std::mem::ManuallyDrop;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
@@ -843,7 +844,7 @@ pub fn holders(before: u64, frame: u64) -> Vec<(Arc<PcTexture>, Holder)> {
         .into_iter()
         .map(|(_, copy)| (copy, Holder::IdleCopy))
         .collect();
-    let idle: std::collections::HashSet<u64> = found.iter().map(|(copy, _)| copy.serial).collect();
+    let idle: HashSet<u64> = found.iter().map(|(copy, _)| copy.serial).collect();
     let live = LIVE.lock().unwrap_or_else(PoisonError::into_inner);
     found.extend(
         live.iter()
@@ -892,17 +893,41 @@ const LEAVE_IDLE: (u64, u64) = (2_000, 60);
 /// more than a frame's uploads; a copy nothing else holds goes as before.
 const LEAVE_MOST: u64 = 16 << 20;
 
+/// Whether copies in blocks leaving the card are taken out while slots or
+/// views still hold them, those slots and views made again:
+/// `RAVANA_LEAVE_HELD`, on unless 0, which lets go only copies nothing else
+/// holds, as before.
+static LEAVE_HELD: ravana_core::switches::Flag = ravana_core::switches::Flag::new(
+    "RAVANA_LEAVE_HELD",
+    ravana_core::switches::Rule::OnUnlessZero,
+);
+
 /// Takes the copies of game-filled textures lying in the card's blocks
 /// leaving, `spots`, unasked two seconds and 60 frames at `now` and frame
-/// `frame`, out of their textures' slots, whatever else still holds them,
-/// those still held 16 MiB a sweep at most: each texture makes a copy of
-/// its own at its next use, in a block that stays. The PC slots on `host`
-/// whose views show such a copy are made again from their records, and
-/// the kept and staged views holding one end, so the copy goes once the
-/// lists still reading it are done and its piece of the block with it.
-/// Before, a copy a slot or a view still held stayed, and with it the
-/// block. The copies taken out and their bytes.
+/// `frame`, out of their textures' slots, as `leave_as` takes them,
+/// those still held too while `RAVANA_LEAVE_HELD` is on. The copies taken
+/// out and their bytes.
 pub fn leave(host: &Host, spots: &[super::pool::Spot], now: u64, frame: u64) -> (u64, u64) {
+    leave_as(host, spots, (now, frame), LEAVE_HELD.on())
+}
+
+/// Takes the copies of game-filled textures lying in the card's blocks
+/// leaving, `spots`, unasked two seconds and 60 frames at `now` and frame
+/// `frame`, out of their textures' slots: when `held_too`, whatever else
+/// still holds them, those still held 16 MiB a sweep at most, else only
+/// those nothing else holds. Each texture makes a copy of its own at its
+/// next use, in a block that stays. The PC slots on `host` whose views
+/// show a held copy taken out are made again from their records, and the
+/// kept and staged views holding one end, so the copy goes once the lists
+/// still reading it are done and its piece of the block with it; a copy
+/// nothing else holds is dropped on the releasing thread. The copies taken
+/// out and their bytes.
+pub(crate) fn leave_as(
+    host: &Host,
+    spots: &[super::pool::Spot],
+    (now, frame): (u64, u64),
+    held_too: bool,
+) -> (u64, u64) {
     if spots.is_empty() {
         return (0, 0);
     }
@@ -911,10 +936,18 @@ pub fn leave(host: &Host, spots: &[super::pool::Spot], now: u64, frame: u64) -> 
         frame.saturating_sub(LEAVE_IDLE.1),
     );
     let mut gone = (0, 0);
-    let mut out = Vec::new();
+    let mut out = HashSet::new();
     let mut remade = 0;
     for (resource, copy) in idle {
         if !copy.spot.is_some_and(|spot| spots.contains(&spot)) {
+            continue;
+        }
+        let bytes = copy.bytes;
+        if !held_too {
+            if unsafe { let_go(resource, copy) } {
+                gone.0 += 1;
+                gone.1 += bytes;
+            }
             continue;
         }
         let held = Arc::strong_count(&copy) > 2;
@@ -923,10 +956,10 @@ pub fn leave(host: &Host, spots: &[super::pool::Spot], now: u64, frame: u64) -> 
         }
         if unsafe { take_out_of(resource, &copy) } || copy.is_taken_out() {
             gone.0 += 1;
-            gone.1 += copy.bytes;
+            gone.1 += bytes;
             if held {
-                remade += copy.bytes;
-                out.push(Arc::as_ptr(&copy).addr());
+                remade += bytes;
+                out.insert(Arc::as_ptr(&copy).addr());
             }
         }
     }
