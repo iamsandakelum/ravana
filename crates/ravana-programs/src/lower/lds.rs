@@ -12,6 +12,7 @@
 
 use super::attempt::Attempt;
 use super::halves::Halves;
+use super::options::LowerSwitches;
 use super::quad::swizzle_lanes;
 use super::shuffle::Read;
 use crate::dxil::op::Operation;
@@ -21,6 +22,7 @@ use crate::front::ir::Op;
 use crate::isa::Encoding;
 use crate::isa::effects::Register;
 use crate::isa::fields::{Field, Memory};
+use crate::native;
 
 /// Why a global data share access is refused.
 const GDS: &str = "GDS";
@@ -63,6 +65,17 @@ struct Layout {
     /// Bytes an offset counts: 1 for one element, else the element's
     /// bytes, times 64 for the stride-64 forms.
     scale: u32,
+}
+
+/// The bytes of group memory a program of `native` lowered with `switches`
+/// may reach: the console's allocation where the switch is on
+/// ([`native::Program::lds_allocated`]), else what its record names.
+pub(super) fn lds_reach(native: &native::Program, switches: LowerSwitches) -> u32 {
+    if switches.lds_allocation {
+        native.lds_allocated()
+    } else {
+        native.lds_bytes
+    }
 }
 
 /// The layout of the dword access `name`, a `ds_read` or `ds_write` of
@@ -176,7 +189,7 @@ impl Attempt<'_> {
             "ds_bpermute_b32" => return self.bpermute(op, &memory),
             _ => {}
         }
-        if self.native.lds_bytes < 4 {
+        if self.title_lds() < 4 {
             return Err(UNALLOCATED);
         }
         if let Some(rest) = name.strip_prefix("ds_read") {
@@ -236,6 +249,12 @@ impl Attempt<'_> {
             .collect()
     }
 
+    /// The bytes of group memory the program's code may reach: as
+    /// [`lds_reach`] gives them.
+    pub(super) fn title_lds(&self) -> u32 {
+        lds_reach(self.native, self.switches)
+    }
+
     /// Whether the dword at `byte` is known inside the title's LDS, where
     /// the switch is on: the greatest byte its making can give lies in it.
     fn known_inside(&self, byte: dxil::Value) -> bool {
@@ -244,7 +263,7 @@ impl Attempt<'_> {
                 .out
                 .module
                 .greatest(byte, self.out.group(), MAKING)
-                .is_some_and(|most| most / 4 < u64::from(self.native.lds_bytes / 4))
+                .is_some_and(|most| most / 4 < u64::from(self.title_lds() / 4))
     }
 
     /// The pointer to the shared dword at `byte` and, unless it is known
@@ -256,7 +275,7 @@ impl Attempt<'_> {
         let (index, inside) = if self.known_inside(byte) {
             (index, None)
         } else {
-            let dwords = self.native.lds_bytes / 4;
+            let dwords = self.title_lds() / 4;
             let limit = self.int(dwords);
             let inside = self.compare(Predicate::ULt, index, limit);
             let last = self.int(dwords - 1);
@@ -672,7 +691,7 @@ impl Attempt<'_> {
     /// allocation request, past which lanes the console counts out may have
     /// left: a host's wait some thread never reaches holds the group.
     pub(super) fn barrier(&mut self, offset: u32) {
-        if self.mesh.is_some() && (self.native.lds_bytes < 4 || self.allocated_before(offset)) {
+        if self.mesh.is_some() && (self.title_lds() < 4 || self.allocated_before(offset)) {
             return;
         }
         let writes = self

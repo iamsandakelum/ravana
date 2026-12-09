@@ -629,7 +629,24 @@ pub struct Program {
     pub code: Vec<u8>,
 }
 
+/// The bytes the console allocates a group's memory in.
+const LDS_GRANULE: u32 = 512;
+
 impl Program {
+    /// The bytes of group memory the console gives a group of the program:
+    /// a compute program's allocation, in granules of 512 bytes, never less
+    /// than its record names or its dispatch allocates; another's as its
+    /// record names.
+    pub fn lds_allocated(&self) -> u32 {
+        match &self.io {
+            StageIo::Compute(dispatch) => self
+                .lds_bytes
+                .max(dispatch.lds_bytes())
+                .next_multiple_of(LDS_GRANULE),
+            _ => self.lds_bytes,
+        }
+    }
+
     /// The code with each render target's export made for the format
     /// chosen for it, four 32-bit values unless [`Program::export_as`]
     /// chose another, as the console's driver patches it when it builds a

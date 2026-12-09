@@ -172,6 +172,10 @@ pub struct LowerSwitches {
     /// and for true and by or for false, so the guards of a region share
     /// the region's part.
     pub lane_split: bool,
+    /// Whether a compute program's group memory reaches the console's
+    /// allocation, in 512-byte granules, rather than the bytes its record
+    /// names.
+    pub lds_allocation: bool,
     /// Whether an LDS access whose place's making shows it inside the
     /// title's LDS goes without the test of its place.
     pub lds_inside: bool,
@@ -221,6 +225,7 @@ impl Default for LowerSwitches {
             handles_once: true,
             counted_loops: true,
             lane_split: true,
+            lds_allocation: true,
             lds_inside: true,
             quad_mask: None,
             colour_exports: ColourExports::default(),
