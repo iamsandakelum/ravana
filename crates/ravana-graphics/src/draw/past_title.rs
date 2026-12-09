@@ -22,15 +22,11 @@ use std::time::{Duration, Instant};
 
 use ravana_core::switches::{Flag, Rule};
 use ravana_programs::emit::binding::{REPORT_BYTES, REPORTS, SPEC_SCRATCH, title_slots};
-use windows::Win32::Graphics::Direct3D12::{
-    D3D12_BUFFER_UAV, D3D12_BUFFER_UAV_FLAG_RAW, D3D12_CPU_DESCRIPTOR_HANDLE,
-    D3D12_UAV_DIMENSION_BUFFER, D3D12_UNORDERED_ACCESS_VIEW_DESC,
-    D3D12_UNORDERED_ACCESS_VIEW_DESC_0,
-};
-use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_TYPELESS;
+use windows::Win32::Graphics::Direct3D12::D3D12_CPU_DESCRIPTOR_HANDLE;
 
+use super::tallies;
 use crate::host::Host;
-use crate::memory::factory::{self, Buffer, Kind};
+use crate::memory::factory::Buffer;
 
 /// What a table reaching title slots past the mirrored ones was made as,
 /// or that it reaches those a smaller mirror would not show.
@@ -162,45 +158,9 @@ fn hand_on(held: &mut Held) {
 /// first time; nothing where the buffer cannot be had. The line starts
 /// with the first.
 pub fn report_view(host: &Host, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
-    let made = REPORTS_BUFFER.get_or_init(|| {
-        let buffer = factory::make(host, Kind::Shared, u64::from(REPORTS * REPORT_BYTES))?;
-        if buffer.cpu != 0 {
-            let bytes = usize::try_from(buffer.size).unwrap_or(0);
-            unsafe {
-                std::ptr::write_bytes(
-                    std::ptr::with_exposed_provenance_mut::<u8>(buffer.cpu),
-                    0,
-                    bytes,
-                );
-            }
-        }
-        Some(buffer)
-    });
-    let Some(buffer) = made else {
-        return;
-    };
-    let description = D3D12_UNORDERED_ACCESS_VIEW_DESC {
-        Format: DXGI_FORMAT_R32_TYPELESS,
-        ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
-        Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
-            Buffer: D3D12_BUFFER_UAV {
-                FirstElement: 0,
-                NumElements: REPORTS * REPORT_BYTES / 4,
-                StructureByteStride: 0,
-                CounterOffsetInBytes: 0,
-                Flags: D3D12_BUFFER_UAV_FLAG_RAW,
-            },
-        },
-    };
-    unsafe {
-        host.device().CreateUnorderedAccessView(
-            &buffer.resource,
-            None,
-            Some(&raw const description),
-            at,
-        );
+    if tallies::view(host, at, &REPORTS_BUFFER, REPORTS * REPORT_BYTES) {
+        SPEAKING.call_once(|| crate::output::meter::add_speaker(speak));
     }
-    SPEAKING.call_once(|| crate::output::meter::add_speaker(speak));
 }
 
 /// The reads each program reported since `seen`, the reports' dwords at
@@ -225,23 +185,6 @@ pub fn reported(reports: &[u32], seen: &mut Vec<u32>) -> Vec<(u64, [u64; 2])> {
     seen.clear();
     seen.extend_from_slice(reports);
     moved
-}
-
-/// The reports' dwords now; none without the buffer.
-fn reports_now() -> Option<Vec<u32>> {
-    let buffer = REPORTS_BUFFER
-        .get()?
-        .as_ref()
-        .filter(|buffer| buffer.cpu != 0)?;
-    let dwords = usize::try_from(REPORTS * REPORT_BYTES / 4).ok()?;
-    Some(
-        (0..dwords)
-            .map(|dword| {
-                let at = std::ptr::with_exposed_provenance::<u32>(buffer.cpu + dword * 4);
-                unsafe { at.read_volatile() }
-            })
-            .collect(),
-    )
 }
 
 /// The tables of each kind since the last taking, and the programs that
@@ -298,12 +241,13 @@ fn named(programs: &[(u64, [u64; COUNTS])]) -> String {
 /// the programs reported, and the programs that made the most of them.
 fn speak(_frames: u64, _long: bool) {
     let ([afresh, null, in_place, between], tables) = take();
-    let reads = reports_now().map_or_else(Vec::new, |now| {
-        reported(
-            &now,
-            &mut SEEN.lock().unwrap_or_else(PoisonError::into_inner),
-        )
-    });
+    let reads =
+        tallies::now(&REPORTS_BUFFER, REPORTS * REPORT_BYTES).map_or_else(Vec::new, |now| {
+            reported(
+                &now,
+                &mut SEEN.lock().unwrap_or_else(PoisonError::into_inner),
+            )
+        });
     let [lanes, past] = reads
         .iter()
         .fold([0, 0], |[lanes, past], &(_, [more, beyond])| {
