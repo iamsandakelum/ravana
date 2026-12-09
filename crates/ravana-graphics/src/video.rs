@@ -25,6 +25,15 @@ use windows::Win32::Graphics::Dxgi::{
 };
 use windows::Win32::System::Threading::WaitForSingleObject;
 
+/// The card's memory of its own on `adapter`, as Windows describes the
+/// adapter; none where it does not say.
+pub fn own_memory(adapter: &IDXGIAdapter3) -> Option<u64> {
+    let description = unsafe { adapter.GetDesc1() }.ok()?;
+    u64::try_from(description.DedicatedVideoMemory)
+        .ok()
+        .filter(|&bytes| bytes > 0)
+}
+
 /// The most of the card's own memory used everywhere, in MiB.
 static CAP: Number = Number::new("RAVANA_VRAM_BUDGET_MB");
 
