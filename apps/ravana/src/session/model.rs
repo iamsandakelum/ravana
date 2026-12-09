@@ -41,6 +41,12 @@ const FOLD_AFTER: Duration = Duration::from_secs(1);
 /// how it ended.
 const WARM: &str = "warm";
 
+/// The feed row of the game's program being prepared, done once it is.
+const PREPARE: &str = "prepare";
+
+/// The feed row of the game being started, gone once it started.
+const LAUNCH: &str = "launch";
+
 /// How long without a new frame, or without word from the game, before the
 /// panel says so.
 const QUIET: Duration = Duration::from_secs(3);
@@ -173,6 +179,9 @@ pub(crate) struct Row {
     pub(crate) text: String,
     /// A figure, shown on the right.
     pub(crate) detail: String,
+    /// When its text last changed, from which a row under way counts its
+    /// time.
+    pub(crate) since: Duration,
     /// What a row that comes again is known by.
     key: Option<String>,
     /// How many times it came.
@@ -207,10 +216,20 @@ impl Feed {
             at,
             text: text.into(),
             detail,
+            since: at,
             key: None,
             count: 1,
             moved: at,
         });
+    }
+
+    /// Takes away the row known by `key`, where there is one.
+    fn remove(&mut self, key: &str) {
+        let before = self.rows.len();
+        self.rows.retain(|row| row.key.as_deref() != Some(key));
+        if self.rows.len() != before {
+            self.changes += 1;
+        }
     }
 
     /// Counts one more of the row known by `key`, adding it the first
@@ -273,6 +292,9 @@ impl Feed {
             return;
         };
         if row.mark != mark || row.text != text || row.detail != detail {
+            if row.text != text {
+                row.since = at;
+            }
             row.mark = mark;
             row.text = text;
             row.detail = detail;
@@ -516,6 +538,9 @@ pub(crate) struct Model {
     /// The warm before play's stages while it runs, as its own panel draws
     /// them: each stage's mark, bar and words.
     pub(crate) warm_rows: Vec<StageRow>,
+    /// What the warm before play does between its stages, while it does,
+    /// with the run's time it began at.
+    pub(crate) warm_doing: Option<Doing>,
     /// The console window the panel is drawn in.
     pub(crate) window: Window,
     /// Things already told.
@@ -668,8 +693,14 @@ impl Warm {
 /// A step the launcher takes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Step {
+    /// The game's program is being prepared.
+    Preparing,
     /// The game's program was prepared in this long.
     Prepared(Duration),
+    /// The warm before play gets ready, before it says what it does.
+    Warming,
+    /// The game is being started.
+    Launching,
     /// Pipelines were built ahead: so many of so many are ready.
     Warmed(u64, u64),
     /// Pipelines could not be built ahead, for this reason.
@@ -709,14 +740,41 @@ impl Model {
     /// Takes a step of the launcher's at `now`.
     pub(crate) fn happened(&mut self, step: Step, now: Duration) {
         match step {
+            Step::Preparing => {
+                self.feed.set(
+                    PREPARE,
+                    Mark::Busy,
+                    now,
+                    "preparing the game's program",
+                    String::new(),
+                );
+            }
             Step::Prepared(taken) => {
                 let detail = if taken >= Duration::from_secs(1) {
                     panel::duration(taken)
                 } else {
                     String::new()
                 };
+                self.feed.set(
+                    PREPARE,
+                    Mark::Done,
+                    now,
+                    "the game's program is prepared",
+                    detail,
+                );
+            }
+            Step::Warming => {
+                self.feed.set(
+                    WARM,
+                    Mark::Busy,
+                    now,
+                    "getting the warm before play ready",
+                    String::new(),
+                );
+            }
+            Step::Launching => {
                 self.feed
-                    .push(Mark::Done, now, "the game's program is prepared", detail);
+                    .set(LAUNCH, Mark::Busy, now, "starting the game", String::new());
             }
             Step::Warmed(ready, total) => {
                 if total == 0 {
@@ -774,6 +832,7 @@ impl Model {
                 );
             }
             Step::Started => {
+                self.feed.remove(LAUNCH);
                 self.started = Some(now);
                 self.frames.start(now);
                 self.reach(Phase::Starting);
@@ -1513,7 +1572,10 @@ impl Model {
                 _ => {}
             }
         }
-        if let Some(busy) = glances.iter().find(|glance| glance.mark == Mark::Busy) {
+        if let Some(doing) = &self.warm_doing {
+            self.feed
+                .set(WARM, Mark::Busy, now, doing.what.clone(), String::new());
+        } else if let Some(busy) = glances.iter().find(|glance| glance.mark == Mark::Busy) {
             let text = match busy.name {
                 crate::warm::SHADERS => "translating shaders ahead of play",
                 crate::warm::RECORD => "recording the book of pipelines",
@@ -1535,6 +1597,18 @@ impl Model {
     pub(crate) const fn warming_now(&self) -> bool {
         self.warm.under_way()
     }
+}
+
+/// What the warm before play does between its stages: the step it leads
+/// to, what it does, and the run's time it began at.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Doing {
+    /// The step it leads to.
+    pub(crate) label: &'static str,
+    /// What it does.
+    pub(crate) what: String,
+    /// The run's time it began at.
+    pub(crate) since: Duration,
 }
 
 /// How the card's memory reads against its budget.

@@ -18,7 +18,7 @@ use ravana_core::vitals::bucket;
 
 use super::catalogue::{self, KEYS, Meaning};
 use super::ending::Ending;
-use super::model::{Above, Header, Lines, Mark, Model, Phase, Sample, Step, Taken, Window};
+use super::model::{Above, Doing, Header, Lines, Mark, Model, Phase, Sample, Step, Taken, Window};
 use super::render::{View, above, above_lines, render};
 use super::{Drawn, Options, WIPE};
 use crate::guard::WIDEST;
@@ -1267,7 +1267,7 @@ const WARMING: &str = "\
 │ · output      frames known once shown                                        │
 ├──────────────────────────────────────────────────────────────────────────────┤
 │ √ 00:00  the game's program is prepared                                      │
-│ ● 00:01  building pipelines ahead of play                     1,186 of 2,526 │
+│ ● 00:01  building pipelines ahead of play · 4:16.5            1,186 of 2,526 │
 │                                                                              │
 │                                                                              │
 │                                                                              │
@@ -1455,6 +1455,114 @@ fn has_row(drawn: &[String], start: &str, part: &str) -> bool {
 fn column(line: &str, word: &str) -> Option<usize> {
     line.char_indices()
         .position(|(at, _)| line[at..].starts_with(word))
+}
+
+/// The run's panel through a warm before play driven step by step, every
+/// 250 ms: the game's program prepared, the warm getting ready, the shader
+/// archive read, the translation, getting the builders ready, naming
+/// records, the builders starting, building, keeping the library, and the
+/// game started. Each frame differs from the one before it, so no frame
+/// stands still through any hand-off. With `RAVANA_PREVIEW_DIR` set the
+/// frames are written to `run-timelapse.txt`.
+#[test]
+fn the_preparing_view_never_stands_still() {
+    let (progress, watch) = Progress::silent("", "", Vec::new(), &WARM_STAGES, 0);
+    let stage = |place: usize| progress.stage(place);
+    let mut model = Model::new(header(), Some(PANEL_VIEW));
+    let mut frames = Vec::new();
+    let mut previous: Option<Vec<String>> = None;
+    for step in 0..=44_u32 {
+        let t = f64::from(step) / 4.0;
+        let now = at(t);
+        match step {
+            0 => model.happened(Step::Preparing, now),
+            4 => {
+                model.happened(Step::Prepared(now), now);
+                model.happened(Step::Warming, now);
+            }
+            12 => {
+                stage(0).begin(26_503);
+                stage(5).begin(9_184);
+                stage(5).reach(7_674);
+                stage(5).ready(7_674);
+            }
+            20 => {
+                stage(0).reach(26_503);
+                stage(0).finish();
+                for (place, count) in [(1, "1,804"), (2, "5,870")] {
+                    stage(place).finish_saying(vec![
+                        (Tone::Plain, String::from(count)),
+                        (Tone::Quiet, String::from(" counted with the pipelines")),
+                    ]);
+                }
+                stage(3).kept(9_184);
+                stage(4).begin(48_339_763);
+                stage(4).reach(48_339_763);
+                stage(4).finish();
+            }
+            36 => {
+                stage(5).reach(9_184);
+                stage(5).finish();
+                stage(6).begin(1_510);
+            }
+            40 => {
+                stage(6).reach(1_510);
+                stage(6).finish();
+                model.happened(Step::Warmed(9_184, 9_184), now);
+                model.happened(Step::Launching, now);
+            }
+            44 => model.happened(Step::Started, now),
+            _ => {}
+        }
+        let doing = |label: &'static str, what: &str, since: f64| Doing {
+            label,
+            what: String::from(what),
+            since: at(since),
+        };
+        model.warm_doing = match step {
+            8..12 => Some(doing("translating", "reading the shader archive", 2.0)),
+            20..24 => Some(doing("building", "getting the builders ready", 5.0)),
+            24..28 => Some(doing("building", "naming 1,510 pipelines of the book", 6.0)),
+            36..40 => Some(doing(
+                "library",
+                "keeping 1,510 pipelines in the library",
+                9.0,
+            )),
+            _ => None,
+        };
+        if (8..40).contains(&step) {
+            if (12..20).contains(&step) {
+                stage(0).reach(u64::from(step - 11) * 3_000);
+            }
+            if (30..36).contains(&step) {
+                stage(5).reach(7_674 + u64::from(step - 29) * 200);
+            }
+            let glances = watch.snapshot();
+            model.warming(&glances, now);
+            model.warm_rows = watch.rows(&glances);
+            model.warm_lines = match step {
+                12..20 => lines_at(Moment::Translating),
+                28..30 => lines_at(Moment::Switching),
+                30..36 => lines_at(Moment::Building),
+                _ => Vec::new(),
+            };
+        }
+        let frame = draw(&model, now, 81, 40, &PLAIN);
+        if let Some(previous) = &previous {
+            assert_ne!(
+                &frame,
+                previous,
+                "the frame at {t} s is the one at {} s",
+                t - 0.25
+            );
+        }
+        frames.push(format!("--- {t:.2} s ---\n{}", frame.join("\n")));
+        previous = Some(frame);
+    }
+    progress.clear();
+    if let Some(folder) = std::env::var_os("RAVANA_PREVIEW_DIR").map(std::path::PathBuf::from) {
+        std::fs::write(folder.join("run-timelapse.txt"), frames.join("\n")).unwrap();
+    }
 }
 
 /// The run's panel at each moment of the warm before play, written out

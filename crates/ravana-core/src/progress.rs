@@ -699,6 +699,32 @@ struct Shared {
     began: Instant,
     /// What the painter draws last, once the work ends.
     last: Mutex<Option<Last>>,
+    /// What the work does between its stages, where no stage counts it.
+    doing: Mutex<Option<Doing>>,
+}
+
+/// What a work does between its stages: the step it leads to, what it
+/// does, and when it began.
+#[derive(Debug, Clone)]
+struct Doing {
+    /// The step it leads to, which its row names.
+    label: &'static str,
+    /// What it does: "naming 1,510 records".
+    what: String,
+    /// When it began.
+    since: Instant,
+}
+
+/// What a work does between its stages, as a [`Watch`] sees it: the step
+/// it leads to, what it does, and how long that has taken.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Activity {
+    /// The step it leads to, which its row names.
+    pub label: &'static str,
+    /// What it does: "naming 1,510 records".
+    pub what: String,
+    /// How long it has taken.
+    pub taken: Duration,
 }
 
 impl Shared {
@@ -727,6 +753,7 @@ impl Shared {
             hint: Mutex::new(String::new()),
             began: Instant::now(),
             last: Mutex::new(None),
+            doing: Mutex::new(None),
         })
     }
 
@@ -915,6 +942,22 @@ impl Progress {
         Arc::clone(&self.shared.stages[index])
     }
 
+    /// Says what the work does now between its stages, `what`, leading to
+    /// the step `label` names. A live row shows it above the lines, with how
+    /// long it has taken, until [`Progress::done_doing`] or another.
+    pub fn doing(&self, label: &'static str, what: impl Into<String>) {
+        *lock(&self.shared.doing) = Some(Doing {
+            label,
+            what: what.into(),
+            since: Instant::now(),
+        });
+    }
+
+    /// Says the work's hand-off between its stages is over.
+    pub fn done_doing(&self) {
+        *lock(&self.shared.doing) = None;
+    }
+
     /// Shows `hint` quietly on the footer's right, in place of the item at
     /// hand.
     pub fn hint(&self, hint: &str) {
@@ -1079,6 +1122,15 @@ impl Watch {
             .zip(glances)
             .map(|(stage, glance)| StageRow::of(stage, glance.rate, now))
             .collect()
+    }
+
+    /// What the work does between its stages now, if anything.
+    pub fn doing(&self) -> Option<Activity> {
+        lock(&self.shared.doing).as_ref().map(|doing| Activity {
+            label: doing.label,
+            what: doing.what.clone(),
+            taken: doing.since.elapsed(),
+        })
     }
 
     /// The work's lines under its stages now, top to bottom, each drawn
@@ -1247,6 +1299,11 @@ fn render(shared: &Shared, view: &View<'_>, rates: &[Option<f64>], now: Instant)
         .iter()
         .flat_map(|line| live(&line.row(), inner, palette))
         .collect();
+    if let Some(doing) = lock(&shared.doing).as_ref() {
+        let taken = now.saturating_duration_since(doing.since);
+        let row = activity_row(doing.label, &doing.what, taken, inner, view.tick, palette);
+        lines.insert(0, row);
+    }
     let footer = vec![footer_row(shared, rates, inner, palette, now)];
     let mut ending = panel::bottom(width, palette);
     let room = view.rows - 1;
@@ -1318,6 +1375,38 @@ fn cut_path(value: &[Piece], room: usize) -> Vec<Piece> {
             }
         })
         .collect()
+}
+
+/// The live row of what a work does between its stages, `inner` columns
+/// wide at `tick`: busy, the step it leads to, `label`, as its name, a
+/// block sweeping its graphic column, then `what` it does and how long it
+/// has taken, `taken`, from a tenth of a second up, the time given way
+/// first where it does not fit.
+/// Another view showing a [`Progress`] through its [`Watch`] draws it with
+/// this, so it looks the same there.
+pub fn activity_row(
+    label: &str,
+    what: &str,
+    taken: Duration,
+    inner: usize,
+    tick: usize,
+    palette: &Palette,
+) -> String {
+    let cells = panel::graphic_cells(inner);
+    let drawn = sweep(cells, tick, Tone::Accent, palette);
+    let room = inner.saturating_sub(panel::NAME + cells + 1);
+    let mut text = vec![plain(what)];
+    if taken >= SHORTEST {
+        text.extend([quiet(" · "), plain(duration(taken))]);
+    }
+    panel::status_row(
+        Mark::Busy,
+        label,
+        Some(&drawn),
+        &panel::shortened(text, room),
+        inner,
+        palette,
+    )
 }
 
 /// `stage`'s row at `rate`, `inner` columns wide, as [`StageRow::draw`]
@@ -1476,6 +1565,19 @@ fn compact(shared: &Shared, view: &View<'_>, rates: &[Option<f64>], now: Instant
         let (mark, _, text) = stage.words(*rate, now);
         lines.push(panel::fit(
             &headed(mark, stage.spec.name, text),
+            width,
+            palette,
+        ));
+    }
+    if let Some(doing) = lock(&shared.doing).as_ref() {
+        let taken = now.saturating_duration_since(doing.since);
+        let text = vec![
+            plain(doing.what.clone()),
+            quiet(" · "),
+            plain(duration(taken)),
+        ];
+        lines.push(panel::fit(
+            &headed(Mark::Busy, doing.label, text),
             width,
             palette,
         ));
@@ -1699,7 +1801,7 @@ mod tests {
 
     use super::{
         EMPTY, Ending, FILLED, Glance, Graphic, Line, Progress, Shared, Spec, Stage, StageRow,
-        Times, Tone, Unit, View, Watch, blank, live, quiet, render, stage_row,
+        Times, Tone, Unit, View, Watch, activity_row, blank, live, quiet, render, stage_row,
     };
     use crate::panel::{
         BRAND, COLOURED, Glyphs, LOWEST, Mark, NARROWEST, PLAIN, Palette, Piece, Surface, WIDEST,
@@ -1827,6 +1929,7 @@ mod tests {
             hint: Mutex::new(String::from("Ctrl+C here stops; the next warm goes on")),
             began,
             last: Mutex::new(None),
+            doing: Mutex::new(None),
         }
     }
 
@@ -2117,6 +2220,44 @@ mod tests {
             "{:?}",
             live(&shared, 76, &PLAIN)
         );
+    }
+
+    /// What a work does between its stages shows as a live row: busy, the
+    /// step it leads to as its name, a sweep that moves with the frames,
+    /// then what it does and how long it has taken. A watch sees it until
+    /// it is done.
+    #[test]
+    fn a_hand_off_shows_as_a_live_row() {
+        let (progress, watch) = Progress::silent("", "", Vec::new(), &[SHADERS], 1);
+        progress.doing("translating", "reading the shader archive");
+        let seen = watch.doing().unwrap();
+        assert_eq!(
+            (seen.label, seen.what.as_str()),
+            ("translating", "reading the shader archive")
+        );
+        let row = |taken: u64, tick: usize| {
+            activity_row(
+                "translating",
+                "reading the shader archive",
+                Duration::from_millis(taken),
+                76,
+                tick,
+                &PLAIN,
+            )
+        };
+        let first = row(1_200, 0);
+        assert!(first.starts_with("● translating "), "{first}");
+        assert!(
+            first
+                .trim_end()
+                .ends_with("reading the shader archive · 1.2 s"),
+            "{first}"
+        );
+        assert_ne!(first, row(1_200, 1));
+        assert_ne!(first, row(1_450, 0));
+        progress.done_doing();
+        assert_eq!(watch.doing(), None);
+        progress.clear();
     }
 
     /// A stage's row too wide for its room leaves out its percentage, then
