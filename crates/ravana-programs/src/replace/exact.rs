@@ -14,9 +14,9 @@
 //! over scenes where every pixel leaves the decal loop in the same round
 //! and where some leave before others, which the console writes as every
 //! other lane once EXEC comes back after the loop. The decals'
-//! scalarized classification over tiles, 1f1fbd86759b3da2, is held over
-//! a scene of its own, whose tiles take every path to the masks and the
-//! list it writes.
+//! classifications over tiles, the scalarized 1f1fbd86759b3da2 and the
+//! vectorized b96880482a17f632, are held over a scene of their own, whose
+//! tiles take every path to the masks and the list they write.
 
 use ravana_d3d::{BufferView, RootView, TexelFormat, TextureView};
 
@@ -863,6 +863,9 @@ fn decal_box_edges_never_reach_the_coarsest_levels() {
 /// The scalarized classification of projected decals over tiles.
 const CLASSIFIER: &str = "1f1fbd86759b3da2";
 
+/// The vectorized classification of projected decals over tiles.
+const VECTOR_CLASSIFIER: &str = "b96880482a17f632";
+
 /// The user data of the classification scene: the places of its tables 1 and 0 among the tables' lists
 /// at 8 and 9, as [`lists`] lays them out.
 const CLASSIFY_USER: [u32; 10] = [0, 0, 0, 0, 0, 0, 0, 0, ENTRIES << 5, 0];
@@ -1323,4 +1326,12 @@ fn classifies_as_translated(short: &str) {
 #[test]
 fn scalarized_decal_tiles_classify_as_translated() {
     classifies_as_translated(CLASSIFIER);
+}
+
+/// The vectorized classification of projected decals over tiles writes the tiles' masks and takes tiles
+/// out of the list as its translation does, over the same scene, its list read from the end and each
+/// pixel's normal facing some decals and not others.
+#[test]
+fn vectorized_decal_tiles_classify_as_translated() {
+    classifies_as_translated(VECTOR_CLASSIFIER);
 }
