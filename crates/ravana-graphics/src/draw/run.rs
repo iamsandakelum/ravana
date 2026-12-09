@@ -1715,7 +1715,8 @@ unsafe fn run(
     }
     timed.part(Part::Bound);
     super::canvas::tell(pc, state, recorded, made.composite);
-    let fitted = super::canvas::fit_stage(pc, recorded, made.composite);
+    let fitted = super::canvas::fit_stage(pc, recorded, made.composite)
+        || super::canvas::fit_movie(pc, recorded, made.movie);
     let recorded_call = record(pc, state, recorded.topology, &made);
     super::canvas::after(pc, recorded, fitted);
     timed.part(Part::Recorded);
