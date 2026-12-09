@@ -497,7 +497,7 @@ pub(super) struct Barriers {
     pub full: f64,
     /// Calls merged into held barriers.
     pub merged: f64,
-    /// Entries dropped as ordering nothing.
+    /// Entries dropped as ordering nothing, and cache syncs passed over.
     pub dropped: f64,
     /// Barrier calls recorded on the PC lists.
     pub recorded: f64,

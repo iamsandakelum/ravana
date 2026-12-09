@@ -120,25 +120,32 @@ pub fn known_or_any(entry: &TitleTexture) -> TitleTexture {
 /// copied there, as one `Barrier` call of global and texture barriers, the
 /// twins of depth copies brought up ahead of and behind it, and the
 /// layouts the texture barriers leave kept by the list for its submission.
+/// The title barrier counts get the call recorded, and the texture entries
+/// given as global barriers that were dropped or made full.
 ///
 /// # Safety
 ///
 /// Every resource `entries` names is 0 or a live resource.
 pub unsafe fn record(host: &mut HostList, kept: &[Scope], entries: &[TitleTexture]) {
+    use super::counts::{Counted as Frame, count};
     let mut read = Read {
         kept: kept.to_vec(),
         ..Read::default()
     };
     let mut barriers: Vec<TitleTexture> = Vec::with_capacity(entries.len());
     let mut twins: Vec<(Arc<PcTexture>, bool)> = Vec::new();
+    let (mut dropped, mut made_full) = (0, 0);
     for entry in entries {
         let found = unsafe { copies::copy_of(entry.resource, Ask::Make) };
         let Some((copy, _)) = found.filter(|(copy, _)| copy.laid().is_some()) else {
             tally(Counted::Globals, 1);
+            let (were_dropped, were_full) = (read.dropped, read.full);
             read.take(Scope {
                 sync: entry.sync,
                 access: entry.access,
             });
+            dropped += read.dropped - were_dropped;
+            made_full += read.full - were_full;
             continue;
         };
         if copy.twin().is_some() {
@@ -169,7 +176,12 @@ pub unsafe fn record(host: &mut HostList, kept: &[Scope], entries: &[TitleTextur
     }
     if let Ok(newer) = host.list().cast::<ID3D12GraphicsCommandList7>() {
         record_on(&newer, &read.kept, &barriers);
+        if !read.kept.is_empty() || !barriers.is_empty() {
+            count(Frame::Recorded, 1);
+        }
     }
+    count(Frame::Dropped, dropped);
+    count(Frame::Full, made_full);
     for (depth, _) in twins.iter().filter(|(_, into)| *into) {
         tally(Counted::TwinsIn, 1);
         host.twins_at_entry(depth, true);

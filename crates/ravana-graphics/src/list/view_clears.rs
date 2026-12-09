@@ -138,7 +138,8 @@ unsafe fn clear(
 /// the title bound, or of the heap holding the title's card handle `card`,
 /// that heap bound with the title's sampler heap, and the clear recorded.
 /// Nothing without a PC list; a clear with no such heap, or of a view the
-/// PC cannot clear, is left out and said once.
+/// PC cannot clear, is left out and said once. The card's clock is stamped
+/// for the title's clears before the view is made, with card times on.
 ///
 /// # Safety
 ///
@@ -176,6 +177,7 @@ unsafe fn clear_now(
         crate::descriptor::scratch::note_if_refused("unordered view clears");
         return;
     };
+    pc.time_title(crate::output::card_times::TITLE_CLEARS);
     let Some((processor, resource)) = pc::clear_view(host, pc, view, (card_side, slot)) else {
         if !UNCLEARED_SAID.swap(true, Ordering::Relaxed) {
             tracing::warn!(target: "d3d12", ?view, "a clear of an unordered view the PC cannot clear is left out");

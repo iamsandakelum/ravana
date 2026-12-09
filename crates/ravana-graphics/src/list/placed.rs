@@ -247,7 +247,9 @@ pub fn copy(list: &mut HostList, to: u64, from: u64, length: u64) {
 /// nothing, where copies are not done in place, there is no host, no copy
 /// holds the destination yet, or the source is memory shaders never wrote
 /// and the copy is over 8 MiB or no scratch can be had; one into memory
-/// no copy holds is counted, with whether shaders write its source.
+/// no copy holds is counted, with whether shaders write its source. The
+/// card's clock is stamped for the title's copies first, with card times
+/// on.
 fn place(list: &mut HostList, to: u64, from: u64, length: u64) -> bool {
     if !IN_PLACE.on() {
         return false;
@@ -291,6 +293,7 @@ fn place(list: &mut HostList, to: u64, from: u64, length: u64) -> bool {
         _ => None,
     };
     let device = host.device();
+    list.time_title(crate::output::card_times::TITLE_COPIES);
     list.refresh(&target, to, length);
     super::barrier::everything(device, list.list());
     let written = if let Some(source) = &source {
