@@ -13,7 +13,7 @@
 //! they have run, for the next list that clamps, where another device's
 //! keep theirs.
 
-use std::sync::PoisonError;
+use std::sync::{Arc, PoisonError};
 
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter1, IDXGIFactory4,
@@ -1091,4 +1091,30 @@ fn other_devices_keep_their_clamps_buffers() {
         assert!(list.indirect.card.is_some() && list.indirect.scratch.is_some());
     }
     spare::SHARED_TESTED.set(false);
+}
+
+/// Each item is kept once, in first-kept order, with `once` set or not:
+/// repeats of the same item, an item kept earlier, and new ones. Clear
+/// releases them, and keeping works again after it.
+#[test]
+fn kept_once_either_way() {
+    let first = Arc::new(1_u32);
+    let second = Arc::new(2_u32);
+    let third = Arc::new(3_u32);
+    for once in [false, true] {
+        let mut kept = super::Kept::default();
+        for item in [&first, &first, &second, &first, &third, &third, &second] {
+            kept.keep(item, once);
+        }
+        let held: Vec<u32> = kept.items().iter().map(|item| **item).collect();
+        assert_eq!(held, [1, 2, 3], "once {once}");
+        assert_eq!(Arc::strong_count(&first), 2, "once {once}");
+        kept.clear();
+        assert_eq!(kept.items(), []);
+        assert_eq!(Arc::strong_count(&first), 1);
+        kept.keep(&second, once);
+        kept.keep(&first, once);
+        let held: Vec<u32> = kept.items().iter().map(|item| **item).collect();
+        assert_eq!(held, [2, 1], "once {once}");
+    }
 }

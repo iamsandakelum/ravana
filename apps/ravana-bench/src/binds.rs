@@ -4,6 +4,7 @@
 //! the median nanoseconds per entry.
 
 use std::hint::black_box;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use ravana_graphics::descriptor::pc::{Rests, constant_view};
@@ -11,6 +12,7 @@ use ravana_graphics::descriptor::record::{self, VIEW_TAG};
 use ravana_graphics::descriptor::table;
 use ravana_graphics::descriptor::view::TitleView;
 use ravana_graphics::descriptor::write::view_at;
+use ravana_graphics::draw::clamp::Kept;
 use ravana_graphics::draw::tables::Readied;
 
 /// How many times each way is timed. The median is printed.
@@ -32,6 +34,21 @@ const BINDS: usize = 20_000;
 /// How many times each readied way is timed. The median is printed.
 const READIED_ROUNDS: usize = 11;
 
+/// The draws in one recording of the keeping bench.
+const DRAWS: usize = 4_000;
+
+/// The pipelines those draws bind, in runs of [`RUN`].
+const PIPELINES: usize = 48;
+
+/// How many draws in a row bind the same pipeline.
+const RUN: usize = 4;
+
+/// How many recordings one keeping round times.
+const RECORDINGS: usize = 100;
+
+/// The threads of the crowded keeping bench.
+const THREADS: usize = 4;
+
 /// Runs the benchmark.
 pub(crate) fn run() {
     let slots = filled_slots();
@@ -49,6 +66,16 @@ pub(crate) fn run() {
     let (new, new_again) = readied_median(&handles, true);
     println!(
         "readied binds after a texture state change: {old:.1} ns per bind and {old_again:.0} of {SLOTS} entries readied again before, {new:.1} ns and {new_again:.0} with RAVANA_READY_BY_KIND",
+    );
+    let pipelines: Vec<Arc<u64>> = (0..PIPELINES)
+        .map(|number| Arc::new(u64::try_from(number).unwrap_or(0)))
+        .collect();
+    let old = per_draw(median(|| keeping(&pipelines, false)));
+    let new = per_draw(median(|| keeping(&pipelines, true)));
+    let old_crowded = per_draw(median(|| keeping_crowded(&pipelines, false)));
+    let new_crowded = per_draw(median(|| keeping_crowded(&pipelines, true)));
+    println!(
+        "draws keeping their pipelines: {old:.1} ns per draw before, {new:.1} ns with RAVANA_KEEP_ONCE; on {THREADS} threads at once, {old_crowded:.1} ns and {new_crowded:.1} ns",
     );
     drop(slots);
 }
@@ -188,4 +215,41 @@ fn readied_median(handles: &[usize], by_kind: bool) -> (f64, f64) {
     let binds = f64::from(u32::try_from(BINDS).unwrap_or(u32::MAX));
     let again = f64::from(u32::try_from(again).unwrap_or(u32::MAX));
     (spent.as_secs_f64() * 1e9 / binds, again / binds)
+}
+
+/// Times [`RECORDINGS`] recordings of [`DRAWS`] draws that keep
+/// `pipelines`, kept once as `once` says. Each recording starts with
+/// nothing kept.
+fn keeping(pipelines: &[Arc<u64>], once: bool) -> Duration {
+    let began = Instant::now();
+    for _ in 0..RECORDINGS {
+        let mut kept = Kept::default();
+        for draw in 0..DRAWS {
+            kept.keep(&pipelines[draw / RUN % PIPELINES], once);
+        }
+        black_box(kept.items().len());
+    }
+    began.elapsed()
+}
+
+/// Times [`keeping`] on [`THREADS`] threads at once over the same
+/// `pipelines`, whose reference counts they share. Returns the longest time
+/// a thread took.
+fn keeping_crowded(pipelines: &[Arc<u64>], once: bool) -> Duration {
+    std::thread::scope(|scope| {
+        let threads: Vec<_> = (0..THREADS)
+            .map(|_| scope.spawn(|| keeping(pipelines, once)))
+            .collect();
+        threads
+            .into_iter()
+            .filter_map(|thread| thread.join().ok())
+            .max()
+            .unwrap_or_default()
+    })
+}
+
+/// The nanoseconds per draw of a keeping round that took `spent`.
+fn per_draw(spent: Duration) -> f64 {
+    let draws = f64::from(u32::try_from(RECORDINGS * DRAWS).unwrap_or(u32::MAX));
+    spent.as_secs_f64() * 1e9 / draws
 }

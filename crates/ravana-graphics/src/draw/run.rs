@@ -1704,7 +1704,7 @@ unsafe fn run(
         dropped(Why::Unbound);
         return;
     };
-    pc.indirect.keep(Arc::clone(&made));
+    pc.indirect.keep(&made);
     note_call(pc, pipeline, || format!("{call:?}"));
     snap(host, pc, &watched, "before");
     if crate::output::card_times::on() {
@@ -2819,7 +2819,7 @@ fn after_indirect(
     } else if stores(made) {
         pc.indirect.close_batch(Closed::Store);
     }
-    pc.indirect.keep(Arc::clone(made));
+    pc.indirect.keep(made);
     count_ran(true);
     crate::phase::ran(kind == DISPATCH);
     if kind == DISPATCH {
