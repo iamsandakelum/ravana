@@ -19,7 +19,8 @@
 //! detail into each other, runs of indirect executions of one pipeline
 //! recorded as one, the readout of the game's interface composite, what a
 //! PC list was given last of the bind state, so a bind sends only what
-//! changed, and a full barrier before the title's calls for diagnosis.
+//! changed, and, for diagnosis, a full barrier before the title's calls
+//! and a count of the null views programs read.
 
 pub mod away;
 pub mod backlog;
@@ -44,6 +45,7 @@ pub mod kept_tables;
 pub mod lists;
 pub mod mesh_records;
 pub mod notices;
+pub mod null_reads;
 pub mod past_title;
 pub mod plan;
 pub mod primitive;

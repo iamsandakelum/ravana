@@ -11,15 +11,16 @@
 //! a draw, as the title writes it or a round follows it, looks nothing up:
 //! no copy of title memory is found or made, nor its window on the card,
 //! and the slot shows the null of its kind until a draw that reads it
-//! makes it, as spec 05 3.12 leaves such views. On an AMD card a sampler
-//! record in a slot of a view heap shows the null view, unless
-//! `RAVANA_AMD_NULL_SAMPLERS=0`: D3D12 makes no sampler in a view heap's
-//! slot, and AMD's driver faulted later on one made there.
+//! makes it, as spec 05 3.12 leaves such views. A sampler record in a
+//! slot of a view heap shows the null view on every card, unless
+//! `RAVANA_NULL_SAMPLER_VIEWS=0` or the older `RAVANA_AMD_NULL_SAMPLERS=0`:
+//! D3D12 makes no sampler in a view heap's slot, and AMD's driver faulted
+//! later on one made there.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Duration;
 
@@ -90,8 +91,12 @@ static DYNAMIC_SLOTS: Number = Number::new("RAVANA_DYNAMIC_SLOTS");
 /// that read them: `RAVANA_BUFFER_VIEWS_FOR_DRAWS`, only with 1.
 static BUFFER_VIEWS_FOR_DRAWS: Flag = Flag::new("RAVANA_BUFFER_VIEWS_FOR_DRAWS", Rule::OnlyIfOne);
 
-/// Whether a sampler record in a view heap's slot shows the null view on
-/// an AMD card: on unless `0`.
+/// Whether a sampler record in a view heap's slot shows the null view:
+/// `RAVANA_NULL_SAMPLER_VIEWS`, on unless `0`.
+static NULL_SAMPLER_VIEWS: Flag = Flag::new("RAVANA_NULL_SAMPLER_VIEWS", Rule::OnUnlessZero);
+
+/// The older name of [`NULL_SAMPLER_VIEWS`], kept for one release: its `0`
+/// turns the null sampler views off too.
 static AMD_NULL_SAMPLERS: Flag = Flag::new("RAVANA_AMD_NULL_SAMPLERS", Rule::OnUnlessZero);
 
 #[cfg(test)]
@@ -256,6 +261,11 @@ pub struct PcHeap {
     /// every list keeps what its scratch slots show itself, so slots given
     /// back are let go of with no look at `held`.
     scratch_holds: AtomicU64,
+    /// Per slot of a view heap, with `RAVANA_NULL_READS=1`, why it shows
+    /// the null view, 0 while it shows a view, as [`crate::draw::null_reads`]
+    /// names the reasons; never written until a making says otherwise. None
+    /// without the switch.
+    nulls: Option<Box<[AtomicU8]>>,
 }
 
 /// What a shard of a heap's slots keeps alive, by slot, hashed through
@@ -566,6 +576,27 @@ impl PcHeap {
         }
     }
 
+    /// Notes why slot `slot` shows the null view, 0 once it shows a view,
+    /// with `RAVANA_NULL_READS=1`; nothing without it.
+    pub fn note_null(&self, slot: u32, why: u8) {
+        if let Some(place) = self
+            .nulls
+            .as_ref()
+            .and_then(|nulls| nulls.get(usize::try_from(slot).ok()?))
+        {
+            place.store(why, Ordering::Relaxed);
+        }
+    }
+
+    /// Why slot `slot` shows the null view, 0 while it shows a view or
+    /// without `RAVANA_NULL_READS=1`.
+    pub fn null_why(&self, slot: u32) -> u8 {
+        self.nulls
+            .as_ref()
+            .and_then(|nulls| nulls.get(usize::try_from(slot).ok()?))
+            .map_or(0, |place| place.load(Ordering::Relaxed))
+    }
+
     /// Whether slot `slot` keeps something alive.
     pub fn holds(&self, slot: u32) -> bool {
         self.held.get(shard(slot)).is_some_and(|map| {
@@ -787,6 +818,18 @@ pub fn make_heap(host: &Host, kind: u32, count: u32) -> Option<PcHeap> {
             .collect(),
         gates: (0..HELD_SHARDS).map(|_| Mutex::new(())).collect(),
         scratch_holds: AtomicU64::new(0),
+        nulls: null_reasons(views, sizing.slots),
+    })
+}
+
+/// The reasons a view heap's `slots` show the null view, each never
+/// written until a making says otherwise, with `RAVANA_NULL_READS=1`;
+/// none for a sampler heap or without the switch.
+fn null_reasons(views: bool, slots: u32) -> Option<Box<[AtomicU8]>> {
+    (views && crate::draw::null_reads::on()).then(|| {
+        (0..slots)
+            .map(|_| AtomicU8::new(crate::draw::null_reads::UNWRITTEN))
+            .collect()
     })
 }
 
@@ -1211,6 +1254,7 @@ pub fn null_slot(host: &Host, pc: &PcHeap, slot: u32, view: Option<&TitleView>, 
     }
     pc.set_stride(slot, 0);
     pc.hold(slot, None);
+    pc.note_null(slot, crate::draw::null_reads::STALE);
 }
 
 /// What a view made into a PC slot keeps alive goes where its slot's
@@ -1407,7 +1451,7 @@ fn make_slot_in(
     };
     let shows = view
         .as_ref()
-        .filter(|view| !sampler_in_views(pc.kind, view, host.amd()))
+        .filter(|view| !sampler_in_views(pc.kind, view))
         .and_then(|view| {
             super::kept::make(host, staging, key, |at| make_view(host, at, view, for_draw))
         });
@@ -1427,6 +1471,9 @@ fn make_slot_in(
             !pc.holds(pc_slot),
             view.as_ref(),
         );
+        if !pc.holds(pc_slot) {
+            pc.note_null(pc_slot, crate::draw::null_reads::HELD);
+        }
         return Slot::Kept;
     }
     let shows = if waits { None } else { shows };
@@ -1473,6 +1520,10 @@ fn make_slot_in(
     unsafe { device.CopyDescriptorsSimple(1, pc.cpu(pc_slot), staging, pc.kind) };
     if pc.kind != D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER {
         pc.set_stride(pc_slot, if made { stride_word(view.as_ref()) } else { 0 });
+        pc.note_null(
+            pc_slot,
+            crate::draw::null_reads::why(made, view.is_some(), waits),
+        );
     }
     keep(shows.and_then(|shows| shows.held));
     if made { Slot::Made } else { Slot::Null }
@@ -2278,12 +2329,12 @@ fn reads_buffer_memory(view: &TitleView) -> bool {
 }
 
 /// Whether `view`, the record of a slot of a heap of `kind`, is a sampler
-/// in a heap of views that shows the null view instead, on a card that is
-/// an AMD card where `amd`, unless `RAVANA_AMD_NULL_SAMPLERS=0`.
-fn sampler_in_views(kind: D3D12_DESCRIPTOR_HEAP_TYPE, view: &TitleView, amd: bool) -> bool {
+/// in a heap of views that shows the null view instead, on every card,
+/// unless `RAVANA_NULL_SAMPLER_VIEWS=0` or `RAVANA_AMD_NULL_SAMPLERS=0`.
+fn sampler_in_views(kind: D3D12_DESCRIPTOR_HEAP_TYPE, view: &TitleView) -> bool {
     kind != D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER
         && matches!(view, TitleView::PcSampler(_) | TitleView::ConsoleSampler(_))
-        && amd
+        && NULL_SAMPLER_VIEWS.on()
         && AMD_NULL_SAMPLERS.on()
 }
 
@@ -3066,27 +3117,28 @@ mod tests {
     use crate::resource::formats::ResourceDescription;
     use crate::resource::objects::create_at;
 
-    /// On an AMD card a sampler record in a slot of a view heap shows the
-    /// null view, as D3D12 makes no sampler there; in a sampler heap, and
-    /// on any other card, it is made, and a view's record is never taken
-    /// for one.
+    /// On every card a sampler record in a slot of a view heap shows the
+    /// null view, as D3D12 makes no sampler there; in a sampler heap it is
+    /// made, and a view's record is never taken for one.
     #[test]
-    fn an_amd_card_nulls_samplers_in_view_heaps() {
+    fn samplers_in_view_heaps_show_the_null_view() {
         let views = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
         let samplers = D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER;
         let pc = TitleView::PcSampler([0; 13]);
         let console = TitleView::ConsoleSampler([0; 27]);
-        if std::env::var_os("RAVANA_AMD_NULL_SAMPLERS").is_none() {
-            assert!(sampler_in_views(views, &pc, true));
-            assert!(sampler_in_views(views, &console, true));
+        if std::env::var_os("RAVANA_NULL_SAMPLER_VIEWS").is_none()
+            && std::env::var_os("RAVANA_AMD_NULL_SAMPLERS").is_none()
+        {
+            assert!(sampler_in_views(views, &pc));
+            assert!(sampler_in_views(views, &console));
         }
-        assert!(!sampler_in_views(views, &pc, false));
-        assert!(!sampler_in_views(samplers, &pc, true));
+        assert!(!sampler_in_views(samplers, &pc));
+        assert!(!sampler_in_views(samplers, &console));
         let constant = TitleView::Constant {
             address: 0x1_0000,
             size: 256,
         };
-        assert!(!sampler_in_views(views, &constant, true));
+        assert!(!sampler_in_views(views, &constant));
     }
 
     /// A slot found stale or away is made null only while its built key is

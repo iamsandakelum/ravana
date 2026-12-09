@@ -453,6 +453,14 @@ impl CardHeaps<'_> {
         unsafe { device.CreateConstantBufferView(described, pc.cpu(pc_slot)) };
         let stride = stride_word(Some(&TitleView::Constant { address, size }));
         pc.set_stride(pc_slot, stride);
+        pc.note_null(
+            pc_slot,
+            if described.is_some() {
+                0
+            } else {
+                super::null_reads::UNFIT
+            },
+        );
         let at = kept.filter(|_| in_copy)?;
         unsafe { device.CreateConstantBufferView(described, at) };
         Some(super::kept_tables::Rest {
@@ -480,6 +488,7 @@ impl CardHeaps<'_> {
         let copied = kept.is_some_and(|key| {
             super::kept_tables::copy_into(host, key, (pc, first), |number, rest| {
                 pc.set_stride(first + number, rest.stride);
+                pc.note_null(first + number, 0);
                 list.keep_shown(rest.held.clone());
             })
         });
@@ -709,6 +718,7 @@ impl CardHeaps<'_> {
                     device.CreateConstantBufferView(Some(&raw const description), pc.cpu(slot));
                 }
                 pc.set_stride(slot, stride);
+                pc.note_null(slot, 0);
                 Some((None, true, (address, length)))
             },
         )?;
@@ -937,6 +947,26 @@ impl Heaps for CardHeaps<'_> {
 
     fn mirrored(&self) -> Option<u32> {
         self.view_heap().map(|(_, pc)| pc.sizing().mirrored)
+    }
+
+    fn null_read(&self, handle: u64, dword: u32, pc_slot: Option<u32>) -> u8 {
+        let Some((heap, pc)) = self.view_heap() else {
+            return 0;
+        };
+        let address = handle.saturating_add(u64::from(dword) * 4);
+        let address = usize::try_from(address).unwrap_or(usize::MAX);
+        let title_slot = heap.slot(address);
+        match pc_slot {
+            Some(slot) if slot == self.host.views().null_slot() => {
+                if title_slot.is_some() && unsafe { record::read(address, VIEW_TAG) }.is_none() {
+                    super::null_reads::UNWRITTEN
+                } else {
+                    super::null_reads::PAST
+                }
+            }
+            Some(slot) => pc.null_why(slot),
+            None => title_slot.map_or(super::null_reads::PAST, |slot| pc.null_why(slot)),
+        }
     }
 
     fn null_slot(&self) -> Option<u32> {
