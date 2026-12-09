@@ -1599,3 +1599,58 @@ fn movies_are_boxed_beside_a_depth_target() {
         assert_eq!(unsafe { release(object) }, 0);
     }
 }
+
+/// On the card: the copy of a game-filled texture lying in a block that
+/// leaves the card is taken out of its texture even while a view still
+/// holds it. The texture's next lookup makes a copy of its own, and the old
+/// copy goes, and its piece of the block with it, once that view lets it
+/// go. Before, a copy anything else held stayed, and kept its block on the
+/// card.
+#[test]
+fn held_copies_leave_blocks_leaving_the_card() {
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    use crate::resource::pool::leaving_tested;
+
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    ravana_sys::probe::install();
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let texture = resource(0x7720_0140_0000, 28, 0, 3);
+    let made = texture.expose_provenance();
+    let release = |object: *mut c_void| {
+        let release: unsafe extern "system" fn(*mut c_void) -> u32 =
+            unsafe { method(object, 0x10) };
+        unsafe { release(object) }
+    };
+    let copy = unsafe { copy_of(made, Ask::Make) }.map(|copies| copies.0);
+    let Some((copy, spot)) = copy.and_then(|copy| copy.spot().map(|spot| (copy, spot))) else {
+        assert_eq!(release(texture), 0);
+        return;
+    };
+    let gone = Arc::downgrade(&copy);
+    let held = copy;
+    leaving_tested(spot, true);
+    let elsewhere = (spot.0, spot.1 + 1_000);
+    let past = u64::MAX / 2;
+    let missed = crate::resource::copies::leave(host, &[elsewhere], past, past);
+    let (count, bytes) = crate::resource::copies::leave(host, &[spot], past, past);
+    leaving_tested(spot, false);
+    assert_eq!(missed, (0, 0));
+    assert!(count >= 1 && bytes > 0);
+    assert!(held.is_taken_out());
+    let again = unsafe { copy_of(made, Ask::Make) }.unwrap().0;
+    assert!(!Arc::ptr_eq(&again, &held));
+    drop(held);
+    let waited = Instant::now();
+    while gone.upgrade().is_some() && waited.elapsed() < Duration::from_secs(10) {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(gone.upgrade().is_none());
+    drop(again);
+    assert_eq!(release(texture), 0);
+}

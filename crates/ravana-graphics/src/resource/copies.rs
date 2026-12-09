@@ -886,11 +886,23 @@ pub fn idle(before: u64, frame: u64) -> Vec<(usize, Arc<PcTexture>)> {
 /// copy idle.
 const LEAVE_IDLE: (u64, u64) = (2_000, 60);
 
-/// Lets go of the copies of game-filled textures lying in the card's
-/// blocks leaving, `spots`, unasked two seconds and 60 frames at `now` and
-/// frame `frame`, as the idle sweep lets copies go: each is made again at
-/// its next use, in a block that stays. The copies let go and their bytes.
-pub fn leave(spots: &[super::pool::Spot], now: u64, frame: u64) -> (u64, u64) {
+/// The bytes of copies a sweep takes out of blocks leaving the card at
+/// most while slots or views still hold them: the slots made again make
+/// each texture a copy at once, from title memory, so a sweep moves no
+/// more than a frame's uploads; a copy nothing else holds goes as before.
+const LEAVE_MOST: u64 = 16 << 20;
+
+/// Takes the copies of game-filled textures lying in the card's blocks
+/// leaving, `spots`, unasked two seconds and 60 frames at `now` and frame
+/// `frame`, out of their textures' slots, whatever else still holds them,
+/// those still held 16 MiB a sweep at most: each texture makes a copy of
+/// its own at its next use, in a block that stays. The PC slots on `host`
+/// whose views show such a copy are made again from their records, and
+/// the kept and staged views holding one end, so the copy goes once the
+/// lists still reading it are done and its piece of the block with it.
+/// Before, a copy a slot or a view still held stayed, and with it the
+/// block. The copies taken out and their bytes.
+pub fn leave(host: &Host, spots: &[super::pool::Spot], now: u64, frame: u64) -> (u64, u64) {
     if spots.is_empty() {
         return (0, 0);
     }
@@ -899,17 +911,64 @@ pub fn leave(spots: &[super::pool::Spot], now: u64, frame: u64) -> (u64, u64) {
         frame.saturating_sub(LEAVE_IDLE.1),
     );
     let mut gone = (0, 0);
+    let mut out = Vec::new();
+    let mut remade = 0;
     for (resource, copy) in idle {
         if !copy.spot.is_some_and(|spot| spots.contains(&spot)) {
             continue;
         }
-        let bytes = copy.bytes;
-        if unsafe { let_go(resource, copy) } {
+        let held = Arc::strong_count(&copy) > 2;
+        if held && remade >= LEAVE_MOST {
+            continue;
+        }
+        if unsafe { take_out_of(resource, &copy) } || copy.is_taken_out() {
             gone.0 += 1;
-            gone.1 += bytes;
+            gone.1 += copy.bytes;
+            if held {
+                remade += copy.bytes;
+                out.push(Arc::as_ptr(&copy).addr());
+            }
         }
     }
+    if !out.is_empty() {
+        crate::descriptor::pc::remake_holding(host, |copy| out.contains(&Arc::as_ptr(copy).addr()));
+    }
     gone
+}
+
+/// Takes `copy`, the copy of the title texture at `resource`, out of the
+/// texture's slot when the slot still names it, whatever else holds it:
+/// the texture's next use makes a copy of its own, the levels its views
+/// asked for forgotten with this one, and every view still showing this
+/// one finds it taken out. The slot's own hold goes on the releasing
+/// thread. Whether it was taken out.
+///
+/// # Safety
+///
+/// `resource` is 0, a live object, or memory that is no object of
+/// Ravana's.
+unsafe fn take_out_of(resource: usize, copy: &Arc<PcTexture>) -> bool {
+    if !is_resource(resource) {
+        return false;
+    }
+    let object = std::ptr::with_exposed_provenance::<c_void>(resource);
+    let state = unsafe { Object::<Resource>::state(object) };
+    let Some(side) = state.pc_side() else {
+        return false;
+    };
+    let mut slot = side.slot.lock().unwrap_or_else(PoisonError::into_inner);
+    let named = slot
+        .as_ref()
+        .is_some_and(|(held, _)| Arc::ptr_eq(held, copy));
+    if !named {
+        return false;
+    }
+    let taken = slot.take();
+    side.wanted.store(u32::MAX, Ordering::Release);
+    drop(slot);
+    copy.take_out();
+    super::release::elsewhere(taken);
+    true
 }
 
 /// Lets go of `copy`, the copy of the title texture at `resource`, when
