@@ -114,6 +114,46 @@ struct Resolved {
     /// number: the set of actions the file changed, not those inheriting a
     /// change.
     changed: Vec<bool>,
+    /// Whether the file gave each of each action's keys, as `keys` lists
+    /// them, itself or through the layer this one inherits from.
+    given: Vec<Vec<bool>>,
+}
+
+/// A key the file binds that a default of another action had in the same
+/// situation: the default gives it up, so a file written before a default
+/// key was added still builds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Taken {
+    /// The key.
+    pub key: Key,
+    /// The situation.
+    pub layer: Layer,
+    /// The action the file binds it to.
+    pub by: &'static str,
+    /// The action whose default had it.
+    pub from: &'static str,
+    /// Whether that action is left with no key.
+    pub emptied: bool,
+}
+
+impl std::fmt::Display for Taken {
+    /// Writes the line the log gives it, as `K: your accept binding takes
+    /// it from scroll_down in menu`, saying when the action is left with no
+    /// key.
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            out,
+            "{}: your {} binding takes it from {} in {}",
+            self.key.name(),
+            self.by,
+            self.from,
+            self.layer.name()
+        )?;
+        if self.emptied {
+            write!(out, ", which now has no key")?;
+        }
+        Ok(())
+    }
 }
 
 /// The table.
@@ -127,6 +167,8 @@ pub struct Table {
     generation: u64,
     /// Every layer, by [`Layer::index`].
     layers: Vec<Resolved>,
+    /// The keys the file took from defaults, layer by layer.
+    taken: Vec<Taken>,
     /// Each key's slot in every stack, by [`Stack::index`] and then
     /// [`Key::index`].
     forward: Vec<Option<Slot>>,
@@ -154,11 +196,17 @@ impl Table {
             check_change(change, &actions[change.layer.index()], &mut problems);
         }
         let mut layers: Vec<Resolved> = Vec::with_capacity(LAYERS.len());
+        let mut taken = Vec::new();
         for layer in LAYERS {
             let own = &actions[layer.index()];
-            let mut keys: Vec<Vec<Key>> = own
+            let mut found: Vec<Vec<(Key, bool)>> = own
                 .iter()
                 .map(|action| keys_of(layer, action, &controls.changes, &actions, &layers))
+                .collect();
+            yield_defaults(layer, own, &mut found, &mut taken);
+            let mut keys: Vec<Vec<Key>> = found
+                .iter()
+                .map(|keys| keys.iter().map(|(key, _)| *key).collect())
                 .collect();
             if matches!(layer, Layer::Menu | Layer::Map) {
                 keep_fallback(
@@ -197,11 +245,21 @@ impl Table {
                         .any(|change| change.layer == layer && change.action == action.name)
                 })
                 .collect();
+            let given = keys
+                .iter()
+                .zip(&found)
+                .map(|(keys, found)| {
+                    keys.iter()
+                        .map(|key| found.iter().any(|(bound, file)| bound == key && *file))
+                        .collect()
+                })
+                .collect();
             layers.push(Resolved {
                 actions: own.clone(),
                 keys,
                 outputs,
                 changed,
+                given,
             });
         }
         if !problems.is_empty() {
@@ -212,6 +270,7 @@ impl Table {
             changes: controls.changes.len(),
             generation: 0,
             layers,
+            taken,
             forward: vec![None; STACKS * KEYS],
             reverse: vec![[Keycaps::default(); 2]; STACKS * CONTROLS],
         };
@@ -234,8 +293,10 @@ impl Table {
                     keys: Vec::new(),
                     outputs: vec![None; KEYS],
                     changed: Vec::new(),
+                    given: Vec::new(),
                 })
                 .collect(),
+            taken: Vec::new(),
             forward: vec![None; STACKS * KEYS],
             reverse: vec![[Keycaps::default(); 2]; STACKS * CONTROLS],
         }
@@ -339,6 +400,12 @@ impl Table {
     #[must_use]
     pub const fn changes(&self) -> usize {
         self.changes
+    }
+
+    /// The keys the file took from other actions' defaults.
+    #[must_use]
+    pub(crate) fn taken(&self) -> &[Taken] {
+        &self.taken
     }
 
     /// Its place among the tables published.
@@ -445,26 +512,30 @@ fn check_change(change: &Change, actions: &[Action], problems: &mut Vec<Problem>
     problems.push(Problem::at(change.span.clone(), message));
 }
 
-/// The keys of `layer`'s `action`: as `changes` say, else the default,
-/// else inherited from the parent layer.
+/// The keys of `layer`'s `action`, each with whether the file gave it: as
+/// `changes` say, else the default, else inherited from the parent layer.
 fn keys_of(
     layer: Layer,
     action: &Action,
     changes: &[Change],
     actions: &[Vec<Action>],
     resolved: &[Resolved],
-) -> Vec<Key> {
+) -> Vec<(Key, bool)> {
     if let Some(change) = changes
         .iter()
         .find(|change| change.layer == layer && change.action == action.name)
     {
-        return change.keys.iter().map(|(key, _)| *key).collect();
+        return change.keys.iter().map(|(key, _)| (*key, true)).collect();
     }
     if let Some((_, names)) = defaults::of(layer)
         .iter()
         .find(|(name, _)| *name == action.name)
     {
-        return names.iter().filter_map(|name| Key::named(name)).collect();
+        return names
+            .iter()
+            .filter_map(|name| Key::named(name))
+            .map(|key| (key, false))
+            .collect();
     }
     let Some((parent, mode)) = layer.parent() else {
         return Vec::new();
@@ -475,9 +546,52 @@ fn keys_of(
         return Vec::new();
     };
     inherited(action, mode, parent_actions)
-        .and_then(|index| parent_resolved.keys.get(index))
-        .cloned()
+        .and_then(|index| {
+            let keys = parent_resolved.keys.get(index)?;
+            let given = parent_resolved.given.get(index)?;
+            Some(keys.iter().copied().zip(given.iter().copied()).collect())
+        })
         .unwrap_or_default()
+}
+
+/// Takes each key the file gives an action of `layer`, among `actions`,
+/// off the defaults of the layer's other actions in `found`, noting each
+/// in `taken`; Enter and Esc stay in menus, where they always accept and
+/// go back.
+fn yield_defaults(
+    layer: Layer,
+    actions: &[Action],
+    found: &mut [Vec<(Key, bool)>],
+    taken: &mut Vec<Taken>,
+) {
+    let menu = matches!(layer, Layer::Menu | Layer::Map);
+    let given: Vec<(usize, Key)> = found
+        .iter()
+        .enumerate()
+        .flat_map(|(index, keys)| {
+            keys.iter()
+                .filter(|(_, file)| *file)
+                .map(move |(key, _)| (index, *key))
+        })
+        .filter(|(_, key)| !(menu && (*key == key::ENTER || *key == key::ESC)))
+        .collect();
+    for (taker, key) in given {
+        for (index, keys) in found.iter_mut().enumerate() {
+            let before = keys.len();
+            keys.retain(|(bound, file)| index == taker || *file || *bound != key);
+            if keys.len() < before
+                && let (Some(by), Some(from)) = (actions.get(taker), actions.get(index))
+            {
+                taken.push(Taken {
+                    key,
+                    layer,
+                    by: by.name,
+                    from: from.name,
+                    emptied: keys.is_empty(),
+                });
+            }
+        }
+    }
 }
 
 /// The parent's action whose keys `action` takes: by control first when

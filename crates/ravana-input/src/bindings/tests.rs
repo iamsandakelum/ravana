@@ -356,9 +356,9 @@ fn refusals() {
             "line 2, column 1: \"handbrak\" is not an action of driving (did you mean \"handbrake\"?)"
         ]
     );
-    let twice = refused("[controls.on_foot]\njump = [\"Q\"]\n");
+    let twice = refused("[controls.on_foot]\njump = [\"Q\"]\ncover = [\"Q\"]\n");
     assert_eq!(twice.len(), 1);
-    assert!(twice[0].starts_with("line 2, column 9: Q does two things in on_foot"));
+    assert!(twice[0].starts_with("line 3, column 10: Q does two things in on_foot"));
     let reserved = refused("[controls.on_foot]\njump = [\"F1\"]\n");
     assert!(reserved[0].contains("F1 is Ravana's own key"));
     let wheel = refused("[controls.on_foot]\nrest = [\"WheelUp\"]\n");
@@ -412,6 +412,34 @@ fn menus_hold_the_right_stick_on_i_j_k_l() {
         table.output(Layer::Map, key("Home")),
         Some(Output::Axis(Control::RightStickUp))
     );
+}
+
+/// A key the file binds takes it from another action's default in that
+/// situation, and says so, with whether that action is left with no key;
+/// the defaults inheriting it give it up too.
+#[test]
+fn a_bound_key_takes_it_from_a_default() {
+    let lines =
+        |table: &Table| -> Vec<String> { table.taken().iter().map(ToString::to_string).collect() };
+    let foot = built("[controls.on_foot]\njump = [\"Q\"]\n");
+    assert!(foot.output(Layer::OnFoot, key("Q")).is_some());
+    assert!(
+        lines(&foot).contains(&String::from(
+            "Q: your jump binding takes it from cover in on_foot, which now has no key"
+        )),
+        "{:?}",
+        lines(&foot)
+    );
+    let menu = built("[controls.menu]\naccept = [\"K\"]\n");
+    assert_eq!(
+        menu.output(Layer::Menu, key("K")),
+        Some(Output::Button(Control::A))
+    );
+    for layer in ["menu", "map"] {
+        let line = format!("K: your accept binding takes it from scroll_down in {layer}");
+        assert!(lines(&menu).contains(&line), "{:?}", lines(&menu));
+    }
+    assert_eq!(lines(&built("")), Vec::<String>::new());
 }
 
 /// A changed key counts as a change and leaves the rest as they were.
