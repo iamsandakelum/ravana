@@ -265,12 +265,17 @@ impl Attempt<'_> {
     /// may not be: a test that holds where a factor is 0, made as
     /// [`Self::legacy`] says; none where the host facts let the plain
     /// product stand for it, its zero's sign kept exact unless `sign_dead`.
+    /// None at all where the switches ask for plain products, for
+    /// measurement.
     fn legacy_zero(
         &mut self,
         a: dxil::Value,
         b: dxil::Value,
         sign_dead: bool,
     ) -> Option<dxil::Value> {
+        if self.switches.legacy_plain {
+            return None;
+        }
         let zero = self.float_constant(0);
         let forms = self.host.float_forms;
         if forms & LEGACY == 0 {

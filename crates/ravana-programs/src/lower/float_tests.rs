@@ -974,6 +974,35 @@ fn unsigned_factors_off_keeps_the_test() {
     assert!(size(true) < size(false));
 }
 
+/// On an NVIDIA host, the stored product of two values read from memory
+/// keeps its test for 0, unless the measurement switch asks for plain
+/// products, which makes a smaller program.
+#[test]
+fn legacy_plain_drops_every_test() {
+    let native = program(&[vop2("v_mul_legacy_f32", STORED, A, LOADED + 1)]);
+    let size = |legacy_plain| {
+        let switches = LowerSwitches {
+            legacy_plain,
+            ..LowerSwitches::default()
+        };
+        validated_with(&native, host(NVIDIA), switches)
+            .finished
+            .container
+            .len()
+    };
+    assert!(size(true) < size(false));
+}
+
+/// The plain products for measurement are off unless
+/// `RAVANA_LEGACY_PLAIN` is `1`.
+#[test]
+fn legacy_plain_is_off_unless_switched_on() {
+    assert!(!LowerSwitches::default().legacy_plain);
+    assert!(!lower_switches(|_| None).legacy_plain);
+    let on = lower_switches(|name| (name == "RAVANA_LEGACY_PLAIN").then(|| String::from("1")));
+    assert!(on.legacy_plain);
+}
+
 /// Legacy products of factors that are never negative are plain unless
 /// `RAVANA_UNSIGNED_FACTORS` is `0`.
 #[test]

@@ -162,6 +162,10 @@ pub struct LowerSwitches {
     /// and never negative, or a positive constant times a factor that is
     /// never negative.
     pub unsigned_factors: bool,
+    /// Measurement only, not exact: whether every legacy product is the
+    /// plain product, without the test that gives the console's +0. It
+    /// exists to time what those tests cost.
+    pub legacy_plain: bool,
     /// Whether the handle of a descriptor at a place no value of the
     /// program moves is made once, at the program's start, and each view
     /// index is clamped by one minimum: past the title slots a capped
@@ -231,6 +235,7 @@ impl Default for LowerSwitches {
             nan_scrub: true,
             zero_signs: true,
             unsigned_factors: true,
+            legacy_plain: false,
             handles_once: true,
             counted_loops: true,
             lane_split: true,
