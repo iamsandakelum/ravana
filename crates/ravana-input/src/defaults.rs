@@ -23,7 +23,8 @@ pub fn of(layer: Layer) -> &'static [(&'static str, &'static [&'static str])] {
 }
 
 /// On foot; aiming, in a passenger seat, swimming, under a parachute and
-/// in a fist fight inherit it.
+/// in a fist fight inherit it. I, K, J and L push the stick the camera
+/// looks with, for puzzles and prompts the mouse does not reach.
 const ON_FOOT: &[(&str, &[&str])] = &[
     ("move_forward", &["W"]),
     ("move_back", &["S"]),
@@ -52,6 +53,10 @@ const ON_FOOT: &[(&str, &[&str])] = &[
     ("phone_scanner", &["Up"]),
     ("radio_toggle", &["Left"]),
     ("radio_menu", &["Left"]),
+    ("look_up", &["I"]),
+    ("look_down", &["K"]),
+    ("look_left", &["J"]),
+    ("look_right", &["L"]),
 ];
 
 /// Aiming, as the game says: G throws, the wheel zooms the scope.
@@ -94,7 +99,8 @@ const BICYCLE: &[(&str, &[&str])] = &[
     ("bell", &["E"]),
 ];
 
-/// Flying; what it shares with driving is inherited.
+/// Flying; what it shares with driving is inherited, but I, K, J and L
+/// pitch and roll here, so the camera's look keys are none.
 const AIRCRAFT: &[(&str, &[&str])] = &[
     ("throttle_up", &["W"]),
     ("throttle_down", &["S"]),
@@ -107,6 +113,10 @@ const AIRCRAFT: &[(&str, &[&str])] = &[
     ("attack", &["Mouse1", "Space"]),
     ("landing_gear", &["G"]),
     ("radio_toggle", &["Left"]),
+    ("look_up", &[]),
+    ("look_down", &[]),
+    ("look_left", &[]),
+    ("look_right", &[]),
 ];
 
 /// A situation Ravana cannot read: the keys on foot, and Backspace to go

@@ -331,12 +331,21 @@ impl Table {
     }
 
     /// The keys standing for `control` pressed as `kind` in a stack of
-    /// `layers`, top first: a layer's keys that a higher layer takes are
-    /// left out; actions of exactly that press come first, then those of
-    /// every press, then any whose key reaches it; the mouse stands for a
-    /// stick the camera reads.
+    /// `layers`, top first: the mouse first for a stick the camera reads,
+    /// as it is what looks; then a layer's keys that a higher layer does not
+    /// take, actions of exactly that press first, then those of every
+    /// press, then any whose key reaches it.
     fn keycaps_for(&self, layers: &[Layer], control: Control, kind: Kind) -> Keycaps {
         let mut keycaps = Keycaps::default();
+        let looks = layers.iter().any(|layer| {
+            layer.kind() != layer::Kind::Exclusive
+                && self.layers[layer.index()].actions.iter().any(|action| {
+                    action.name.starts_with("look_") && action.target == Target::Axis(control)
+                })
+        });
+        if looks {
+            keycaps.push(Key::MOTION);
+        }
         for pass in 0..3 {
             for (depth, layer) in layers.iter().enumerate() {
                 let resolved = &self.layers[layer.index()];
@@ -357,15 +366,6 @@ impl Table {
                     }
                 }
             }
-        }
-        let looks = layers.iter().any(|layer| {
-            layer.kind() != layer::Kind::Exclusive
-                && self.layers[layer.index()].actions.iter().any(|action| {
-                    action.name.starts_with("look_") && action.target == Target::Axis(control)
-                })
-        });
-        if looks {
-            keycaps.push(Key::MOTION);
         }
         keycaps
     }

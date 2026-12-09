@@ -385,10 +385,10 @@ pub(crate) mod tests {
 │               rest              X (B hold)                                   │
 │               jump              Space (A)                                    │
 │               look_behind       C (RS)                                       │
-│               look_up           none                                         │
-│               look_down         none                                         │
-│               look_left         none                                         │
-│               look_right        none                                         │
+│               look_up           I (RS-Up)                                    │
+│               look_down         K (RS-Down)                                  │
+│               look_left         J (RS-Left)                                  │
+│               look_right        L (RS-Right)                                 │
 │               map               M (Menu)                                     │
 │               walk              none                                         │
 │               look              the mouse                                    │
