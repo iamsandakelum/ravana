@@ -2639,6 +2639,15 @@ pub unsafe fn ask_upload(list: &mut HostList, resource: usize) -> bool {
     unsafe { ask(list, resource, (false, false, true, false)) }
 }
 
+/// Whether `copy`, a title texture's copy found through what a view kept,
+/// is still its texture's with nothing a lookup of it would change: not
+/// taken out of its texture's slot, as every copy leaving one is, and not
+/// one a lookup would take out for a coarser copy, being unfilled and
+/// unwritten with a coarser one asked for.
+pub fn current(copy: &PcTexture) -> bool {
+    !copy.is_taken_out() && (copy.filled() || copy.is_written() || copy.coarser().is_none())
+}
+
 /// [`ask_upload`] for the title texture at `resource` whose copy, `copy`,
 /// the caller has just had of [`copy_of`], so the texture's copy is not
 /// looked up again under its lock; whether it was asked.
