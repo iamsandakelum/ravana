@@ -74,8 +74,18 @@ const CULL_BACK_FACING_TRIANGLES: u32 = 0x10;
 /// The ray flag that skips triangles facing the ray.
 const CULL_FRONT_FACING_TRIANGLES: u32 = 0x20;
 
+/// The ray flag that skips opaque triangles.
+const CULL_OPAQUE: u32 = 0x40;
+
 /// The ray flag that skips triangles not opaque.
 const CULL_NON_OPAQUE: u32 = 0x80;
+
+/// The ray flag that skips procedural primitives, which no title structure
+/// holds.
+const SKIP_PROCEDURAL_PRIMITIVES: u32 = 0x200;
+
+/// The ray flags of a triangle's opacity, of which D3D12 takes one a query.
+pub(crate) const OPACITY: u32 = FORCE_OPAQUE | FORCE_NON_OPAQUE | CULL_OPAQUE | CULL_NON_OPAQUE;
 
 pub use crate::emit::binding::{FIRST_STRUCTURE, STRUCTURE_VIEWS};
 
@@ -340,6 +350,11 @@ pub(crate) struct Walk {
     pub(crate) roots: &'static [u32],
     /// The query's ray flags.
     pub(crate) flags: u32,
+    /// The VGPR holding each lane's own ray flags, which the walk reads as
+    /// D3D12's and the query traces with besides `flags`, an opacity flag
+    /// there taking the place of one in `flags`; none where every lane
+    /// traces with `flags` alone.
+    pub(crate) lane_flags: Option<u8>,
     /// The query's instance mask.
     pub(crate) mask: Mask,
     /// The query's least distance.
@@ -431,6 +446,9 @@ impl Walk {
         }
         if let Mask::Register(sgpr) = self.mask {
             registers.push(Register::scalar(u16::from(sgpr)));
+        }
+        if let Some(vgpr) = self.lane_flags {
+            registers.push(vector(vgpr));
         }
         unique(registers)
     }
@@ -586,6 +604,19 @@ pub(crate) fn query_flags(ordinal: u32, flags: u32, opaque: bool) -> u32 {
         (flags & !FORCE_NON_OPAQUE) | FORCE_OPAQUE
     } else {
         flags
+    }
+}
+
+/// The flags a query of the walk of ordinal `ordinal`, whose walk's flags
+/// are `flags`, is made with: [`query_flags`]'s, without an opacity flag
+/// where the walk takes each lane's flags from a register, as a lane may
+/// name its own.
+pub(crate) fn made_flags(ordinal: u32, flags: u32, opaque: bool) -> u32 {
+    let traced = query_flags(ordinal, flags, opaque);
+    if walk(ordinal).is_some_and(|held| held.lane_flags.is_some()) {
+        traced & !OPACITY
+    } else {
+        traced
     }
 }
 

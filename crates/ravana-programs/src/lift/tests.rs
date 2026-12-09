@@ -4,8 +4,8 @@ use super::checks::meanings;
 use super::query::{LANE_VIEW, QueryOp, Step};
 use super::table::{OPAQUE, ROOTED, TABLE};
 use super::{
-    CULL_NON_OPAQUE, FORCE_NON_OPAQUE, FORCE_OPAQUE, Meaning, STRUCTURE_VIEWS, key, keys, listed,
-    pair_view, program_views, query_flags, vector, view_slot, walk,
+    CULL_NON_OPAQUE, FORCE_NON_OPAQUE, FORCE_OPAQUE, Meaning, OPACITY, STRUCTURE_VIEWS, key, keys,
+    listed, made_flags, pair_view, program_views, query_flags, vector, view_slot, walk,
 };
 use crate::isa::effects::Register;
 
@@ -311,4 +311,40 @@ fn whole_queries_fill_the_fields_their_loads_read() {
         .map(|&(output, _)| vector(output))
         .collect();
     assert_eq!(step.effects(false).1, outputs);
+}
+
+/// A walk that takes each lane's ray flags from a register reads it with
+/// the ray in the step that traces, and its query is made without an
+/// opacity flag, which a lane may name; every other walk's query is made
+/// with the flags it traces with.
+#[test]
+fn lane_flags_are_read_with_the_ray() {
+    let mut ordinal = 0_u32;
+    let mut taken = 0;
+    for listed in TABLE {
+        for held in listed.walks {
+            let made = made_flags(ordinal, held.flags, true);
+            let traced = query_flags(ordinal, held.flags, true);
+            if let Some(vgpr) = held.lane_flags {
+                taken += 1;
+                assert_eq!(made, traced & !OPACITY);
+                let step = QueryOp {
+                    step: if held.body.is_some() {
+                        Step::Trace
+                    } else {
+                        Step::Query
+                    },
+                    walk: ordinal,
+                    spare: 64,
+                    fields: 70,
+                    target: 0,
+                };
+                assert!(step.operand_reads(false).contains(&vector(vgpr)));
+            } else {
+                assert_eq!(made, traced);
+            }
+            ordinal += 1;
+        }
+    }
+    assert!(taken > 0);
 }

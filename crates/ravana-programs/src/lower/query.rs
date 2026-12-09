@@ -19,8 +19,8 @@ use crate::front::ir::Op;
 use crate::isa::effects::Register;
 use crate::lift::query::{QueryOp, Step};
 use crate::lift::{
-    Commit, Mask, Meaning, Minimum, STRUCTURE_VIEWS, Walk, pair_view, query_flags, vector,
-    view_slot,
+    Commit, Mask, Meaning, Minimum, OPACITY, STRUCTURE_VIEWS, Walk, made_flags, pair_view,
+    query_flags, vector, view_slot,
 };
 use crate::native::RootKind;
 use crate::trace::Base;
@@ -84,6 +84,9 @@ struct Ray {
     minimum: dxil::Value,
     /// The instance mask.
     mask: dxil::Value,
+    /// Each lane's own ray flags, where the walk takes them from a
+    /// register.
+    lane_flags: Option<dxil::Value>,
 }
 
 /// What a whole query found: whether it hit, false in lanes that did not
@@ -243,11 +246,16 @@ impl Attempt<'_> {
         self.ray_operation(Operation::AllocateRayQuery, (void, int), &[int], &[flags])
     }
 
-    /// Traces `ray` with `query` and `flags`, in the current block.
+    /// Traces `ray` with `query` and `flags`, and each lane's own flags
+    /// where the ray has them, in the current block.
     fn trace_ray(&mut self, query: dxil::Value, flags: u32, ray: &Ray) {
         let types = self.out.types;
         let (void, int, float) = (types.void, types.int, types.float);
-        let (flags, mask) = (self.int(flags), ray.mask);
+        let flags = match ray.lane_flags {
+            Some(lane) => self.lane_flags(flags, lane),
+            None => self.int(flags),
+        };
+        let mask = ray.mask;
         let parameters = [
             int,
             types.handle,
@@ -282,6 +290,20 @@ impl Attempt<'_> {
             &parameters,
             &arguments,
         );
+    }
+
+    /// The flags a lane traces with: `flags` and its own `lane`, the
+    /// opacity flag of `flags` only where `lane` names none.
+    fn lane_flags(&mut self, flags: u32, lane: dxil::Value) -> dxil::Value {
+        let opacity = self.int(OPACITY);
+        let named = self.binary(Binary::And, lane, opacity);
+        let zero = self.int(0);
+        let unnamed = self.compare(Predicate::Eq, named, zero);
+        let own = self.int(flags & OPACITY);
+        let kept = self.select(unnamed, own, zero);
+        let rest = self.int(flags & !OPACITY);
+        let both = self.binary(Binary::Or, lane, rest);
+        self.binary(Binary::Or, both, kept)
     }
 
     /// Whether `query` has a candidate, its next step taken, in the
@@ -402,6 +424,10 @@ impl Attempt<'_> {
                 self.binary(Binary::And, word, low)
             }
         };
+        let lane_flags = match walk.lane_flags {
+            Some(vgpr) => Some(self.query_read(op, vgpr)?),
+            None => None,
+        };
         Ok(Ray {
             structure,
             extent: values[0],
@@ -409,6 +435,7 @@ impl Attempt<'_> {
             direction: [values[4], values[5], values[6]],
             minimum,
             mask,
+            lane_flags,
         })
     }
 
@@ -453,7 +480,11 @@ impl Attempt<'_> {
         self.out.module.branch(start, valid, trace, join);
         self.current = trace;
         let flags = query_flags(query.walk, walk.flags, self.switches.opaque_rays);
-        let made = self.allocate_query(flags);
+        let made = self.allocate_query(made_flags(
+            query.walk,
+            walk.flags,
+            self.switches.opaque_rays,
+        ));
         self.trace_ray(made, flags, &ray);
         let entered = self.current;
         self.out.module.jump(entered, walking);
@@ -604,7 +635,11 @@ impl Attempt<'_> {
         let guard = self.guard()?;
         let ray = self.walk_ray(op, query, walk)?;
         let flags = query_flags(query.walk, walk.flags, self.switches.opaque_rays);
-        let made = self.allocate_query(flags);
+        let made = self.allocate_query(made_flags(
+            query.walk,
+            walk.flags,
+            self.switches.opaque_rays,
+        ));
         let valid = self.ray_valid(&ray);
         let traced = match guard {
             Some(guard) => self.binary(Binary::And, guard, valid),

@@ -1269,6 +1269,17 @@ fn node_tests(walk: &Walk, program: &Program, inside: &[bool]) -> Result<(), Str
             ));
         }
     }
+    if let Some(vgpr) = walk.lane_flags {
+        let register = vector(vgpr);
+        if walk_ops().any(|op| written(op, register).is_some()) {
+            return Err(String::from("lane flags: the walk writes their register"));
+        }
+        if !walk_ops().any(|op| op.read(register).is_some()) {
+            return Err(String::from(
+                "lane flags: the walk does not read their register",
+            ));
+        }
+    }
     Ok(())
 }
 

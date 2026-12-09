@@ -5,7 +5,7 @@
 use super::{
     ACCEPT_FIRST_HIT_AND_END_SEARCH, Body, CULL_BACK_FACING_TRIANGLES, CULL_FRONT_FACING_TRIANGLES,
     CULL_NON_OPAQUE, Commit, FORCE_NON_OPAQUE, FORCE_OPAQUE, Listed, Mask, Meaning, Minimum,
-    NodeField, Walk,
+    NodeField, SKIP_PROCEDURAL_PRIMITIVES, Walk,
 };
 
 /// The irradiance probes' shadow rays: a near query, then a far one from
@@ -24,6 +24,7 @@ const PROBE_SHADOWS: Listed = Listed {
             view: 0x5c,
             roots: &[0x384],
             flags: FORCE_OPAQUE | ACCEPT_FIRST_HIT_AND_END_SEARCH,
+            lane_flags: None,
             mask: Mask::Bits(0x40),
             minimum: Minimum::Constant(0.0),
             outputs: &[(7, Meaning::Hit)],
@@ -41,6 +42,7 @@ const PROBE_SHADOWS: Listed = Listed {
             view: 0xb58,
             roots: &[0xbc4],
             flags: FORCE_OPAQUE | ACCEPT_FIRST_HIT_AND_END_SEARCH | CULL_FRONT_FACING_TRIANGLES,
+            lane_flags: None,
             mask: Mask::Bits(0x40),
             minimum: Minimum::Constant(0.0),
             outputs: &[(7, Meaning::Hit)],
@@ -68,6 +70,7 @@ const PIXEL_SHADOWS: Listed = Listed {
             view: 0x62c,
             roots: &[0x6b0],
             flags: FORCE_OPAQUE | ACCEPT_FIRST_HIT_AND_END_SEARCH,
+            lane_flags: None,
             mask: Mask::Bits(0x80),
             minimum: Minimum::Register {
                 register: 7,
@@ -88,6 +91,7 @@ const PIXEL_SHADOWS: Listed = Listed {
             view: 0x5dc,
             roots: &[0xec0],
             flags: FORCE_OPAQUE | ACCEPT_FIRST_HIT_AND_END_SEARCH | CULL_BACK_FACING_TRIANGLES,
+            lane_flags: None,
             mask: Mask::Bits(0x40),
             minimum: Minimum::Register {
                 register: 7,
@@ -108,6 +112,7 @@ const PIXEL_SHADOWS: Listed = Listed {
             view: 0x5dc,
             roots: &[0xe30],
             flags: FORCE_OPAQUE | ACCEPT_FIRST_HIT_AND_END_SEARCH | CULL_BACK_FACING_TRIANGLES,
+            lane_flags: None,
             mask: Mask::Bits(0x40),
             minimum: Minimum::Register {
                 register: 7,
@@ -136,6 +141,7 @@ const BEAM_SHADOWS: Listed = Listed {
         view: 0x74,
         roots: &[0xc4],
         flags: FORCE_OPAQUE | CULL_BACK_FACING_TRIANGLES,
+        lane_flags: None,
         mask: Mask::Bits(0xd5),
         minimum: Minimum::Constant(0.0),
         outputs: &[
@@ -164,6 +170,7 @@ const CHECKERBOARD_SHADOWS: Listed = Listed {
         view: 0x13d8,
         roots: &[0x143c],
         flags: FORCE_OPAQUE | ACCEPT_FIRST_HIT_AND_END_SEARCH | CULL_BACK_FACING_TRIANGLES,
+        lane_flags: None,
         mask: Mask::Bits(0xc0),
         minimum: Minimum::Constant(0.0),
         outputs: &[
@@ -194,6 +201,7 @@ const DISTANT_SHADOWS: Listed = Listed {
             view: 0x780,
             roots: &[0x7f8],
             flags: ACCEPT_FIRST_HIT_AND_END_SEARCH | CULL_BACK_FACING_TRIANGLES,
+            lane_flags: None,
             mask: Mask::Bits(0xa0),
             minimum: Minimum::Register {
                 register: 22,
@@ -235,6 +243,7 @@ const DISTANT_SHADOWS: Listed = Listed {
             view: 0x790,
             roots: &[0x1934],
             flags: ACCEPT_FIRST_HIT_AND_END_SEARCH | CULL_BACK_FACING_TRIANGLES,
+            lane_flags: None,
             mask: Mask::Bits(0xa0),
             minimum: Minimum::Register {
                 register: 20,
@@ -272,6 +281,7 @@ const DISTANT_SHADOWS: Listed = Listed {
             view: 0x780,
             roots: &[0x2c10],
             flags: ACCEPT_FIRST_HIT_AND_END_SEARCH | CULL_BACK_FACING_TRIANGLES,
+            lane_flags: None,
             mask: Mask::Bits(0xa0),
             minimum: Minimum::Register {
                 register: 23,
@@ -313,6 +323,7 @@ const DISTANT_SHADOWS: Listed = Listed {
             view: 0x790,
             roots: &[0x3d40],
             flags: ACCEPT_FIRST_HIT_AND_END_SEARCH | CULL_BACK_FACING_TRIANGLES,
+            lane_flags: None,
             mask: Mask::Bits(0xa0),
             minimum: Minimum::Register {
                 register: 21,
@@ -362,6 +373,7 @@ const PLUGGED_DISTANT_SHADOWS: Listed = Listed {
             view: 0x7d0,
             roots: &[0x810],
             flags: ACCEPT_FIRST_HIT_AND_END_SEARCH | CULL_NON_OPAQUE,
+            lane_flags: None,
             mask: Mask::Bits(0x10),
             minimum: Minimum::Constant(0.0),
             outputs: &[(31, Meaning::Hit), (32, Meaning::Zero)],
@@ -379,6 +391,7 @@ const PLUGGED_DISTANT_SHADOWS: Listed = Listed {
             view: 0x1554,
             roots: &[0x15c4],
             flags: ACCEPT_FIRST_HIT_AND_END_SEARCH | CULL_BACK_FACING_TRIANGLES,
+            lane_flags: None,
             mask: Mask::Bits(0xa0),
             minimum: Minimum::Register {
                 register: 24,
@@ -420,6 +433,7 @@ const PLUGGED_DISTANT_SHADOWS: Listed = Listed {
             view: 0x1564,
             roots: &[0x26f4],
             flags: ACCEPT_FIRST_HIT_AND_END_SEARCH | CULL_BACK_FACING_TRIANGLES,
+            lane_flags: None,
             mask: Mask::Bits(0xa0),
             minimum: Minimum::Register {
                 register: 23,
@@ -457,6 +471,7 @@ const PLUGGED_DISTANT_SHADOWS: Listed = Listed {
             view: 0x1554,
             roots: &[0x39cc],
             flags: ACCEPT_FIRST_HIT_AND_END_SEARCH | CULL_BACK_FACING_TRIANGLES,
+            lane_flags: None,
             mask: Mask::Bits(0xa0),
             minimum: Minimum::Register {
                 register: 23,
@@ -498,6 +513,7 @@ const PLUGGED_DISTANT_SHADOWS: Listed = Listed {
             view: 0x1564,
             roots: &[0x4ae8],
             flags: ACCEPT_FIRST_HIT_AND_END_SEARCH | CULL_BACK_FACING_TRIANGLES,
+            lane_flags: None,
             mask: Mask::Bits(0xa0),
             minimum: Minimum::Register {
                 register: 21,
@@ -545,6 +561,7 @@ const UPSAMPLED_DISTANT_SHADOWS: Listed = Listed {
             view: 0x7ec,
             roots: &[0x88c],
             flags: ACCEPT_FIRST_HIT_AND_END_SEARCH | CULL_BACK_FACING_TRIANGLES,
+            lane_flags: None,
             mask: Mask::Bits(0xa0),
             minimum: Minimum::Register {
                 register: 25,
@@ -586,6 +603,7 @@ const UPSAMPLED_DISTANT_SHADOWS: Listed = Listed {
             view: 0x19c4,
             roots: &[0x1a28],
             flags: ACCEPT_FIRST_HIT_AND_END_SEARCH | CULL_BACK_FACING_TRIANGLES,
+            lane_flags: None,
             mask: Mask::Bits(0xa0),
             minimum: Minimum::Register {
                 register: 24,
@@ -635,6 +653,7 @@ const PLUGGED_UPSAMPLED_SHADOWS: Listed = Listed {
             view: 0x830,
             roots: &[0x870],
             flags: ACCEPT_FIRST_HIT_AND_END_SEARCH | CULL_NON_OPAQUE,
+            lane_flags: None,
             mask: Mask::Bits(0x10),
             minimum: Minimum::Constant(0.0),
             outputs: &[(33, Meaning::Hit), (35, Meaning::Zero), (8, Meaning::Zero)],
@@ -652,6 +671,7 @@ const PLUGGED_UPSAMPLED_SHADOWS: Listed = Listed {
             view: 0x160c,
             roots: &[0x1698],
             flags: ACCEPT_FIRST_HIT_AND_END_SEARCH | CULL_BACK_FACING_TRIANGLES,
+            lane_flags: None,
             mask: Mask::Bits(0xa0),
             minimum: Minimum::Register {
                 register: 28,
@@ -693,6 +713,7 @@ const PLUGGED_UPSAMPLED_SHADOWS: Listed = Listed {
             view: 0x27b8,
             roots: &[0x281c],
             flags: ACCEPT_FIRST_HIT_AND_END_SEARCH | CULL_BACK_FACING_TRIANGLES,
+            lane_flags: None,
             mask: Mask::Bits(0xa0),
             minimum: Minimum::Register {
                 register: 27,
@@ -740,6 +761,7 @@ const GRID_GATHER: Listed = Listed {
             view: 0x260,
             roots: &[0x470],
             flags: FORCE_NON_OPAQUE,
+            lane_flags: None,
             mask: Mask::Bits(0x48),
             minimum: Minimum::Constant(0.0),
             outputs: &[
@@ -792,6 +814,7 @@ const GRID_GATHER: Listed = Listed {
             view: 0x248,
             roots: &[0x1360],
             flags: FORCE_NON_OPAQUE,
+            lane_flags: None,
             mask: Mask::Bits(0x48),
             minimum: Minimum::Constant(0.0),
             outputs: &[
@@ -847,6 +870,7 @@ const GRID_GATHER: Listed = Listed {
             view: 0x260,
             roots: &[0x1fb0],
             flags: FORCE_NON_OPAQUE,
+            lane_flags: None,
             mask: Mask::Bits(0x48),
             minimum: Minimum::Constant(0.0),
             outputs: &[
@@ -890,6 +914,7 @@ const GRID_GATHER: Listed = Listed {
             view: 0x248,
             roots: &[0x39cc],
             flags: CULL_BACK_FACING_TRIANGLES,
+            lane_flags: None,
             mask: Mask::Bits(0x58),
             minimum: Minimum::Constant(0.0),
             outputs: &[(23, Meaning::Hit), (4, Meaning::Distance)],
@@ -935,6 +960,7 @@ const PROBE_GATHER: Listed = Listed {
             view: 0x34c,
             roots: &[0x8d8],
             flags: FORCE_NON_OPAQUE,
+            lane_flags: None,
             mask: Mask::Bits(0x58),
             minimum: Minimum::Constant(0.0),
             outputs: &[
@@ -990,6 +1016,7 @@ const PROBE_GATHER: Listed = Listed {
             view: 0x344,
             roots: &[0xb38],
             flags: FORCE_NON_OPAQUE,
+            lane_flags: None,
             mask: Mask::Bits(0x58),
             minimum: Minimum::Constant(0.0),
             outputs: &[
@@ -1042,6 +1069,7 @@ const PROBE_GATHER: Listed = Listed {
             view: 0x344,
             roots: &[0x2ab4],
             flags: FORCE_NON_OPAQUE,
+            lane_flags: None,
             mask: Mask::Bits(0x58),
             minimum: Minimum::Constant(0.0),
             outputs: &[
@@ -1094,6 +1122,7 @@ const PROBE_GATHER: Listed = Listed {
             view: 0x34c,
             roots: &[0x39a8],
             flags: FORCE_NON_OPAQUE,
+            lane_flags: None,
             mask: Mask::Bits(0x58),
             minimum: Minimum::Constant(0.0),
             outputs: &[
@@ -1149,6 +1178,7 @@ const PROBE_GATHER: Listed = Listed {
             view: 0x34c,
             roots: &[0xd48],
             flags: FORCE_NON_OPAQUE,
+            lane_flags: None,
             mask: Mask::Bits(0x58),
             minimum: Minimum::Constant(0.0),
             outputs: &[
@@ -1204,6 +1234,7 @@ const PROBE_GATHER: Listed = Listed {
             view: 0x344,
             roots: &[0x45d4],
             flags: FORCE_NON_OPAQUE,
+            lane_flags: None,
             mask: Mask::Bits(0x58),
             minimum: Minimum::Constant(0.0),
             outputs: &[
@@ -1247,6 +1278,7 @@ const PROBE_GATHER: Listed = Listed {
             view: 0x7724,
             roots: &[0x779c],
             flags: FORCE_NON_OPAQUE,
+            lane_flags: None,
             mask: Mask::Bits(0xff),
             minimum: Minimum::Constant(0.0),
             outputs: &[
@@ -1281,6 +1313,7 @@ const PROBE_GATHER: Listed = Listed {
             view: 0x344,
             roots: &[0x51d8],
             flags: FORCE_NON_OPAQUE,
+            lane_flags: None,
             mask: Mask::Bits(0x58),
             minimum: Minimum::Constant(0.0),
             outputs: &[
@@ -1333,6 +1366,7 @@ const CACHE_GATHER: Listed = Listed {
             view: 0x98,
             roots: &[0x7f0],
             flags: FORCE_NON_OPAQUE,
+            lane_flags: None,
             mask: Mask::Bits(0x58),
             minimum: Minimum::Constant(0.0),
             outputs: &[
@@ -1388,6 +1422,7 @@ const CACHE_GATHER: Listed = Listed {
             view: 0x7c,
             roots: &[0xa54],
             flags: FORCE_NON_OPAQUE,
+            lane_flags: None,
             mask: Mask::Bits(0x58),
             minimum: Minimum::Constant(0.0),
             outputs: &[
@@ -1440,6 +1475,7 @@ const CACHE_GATHER: Listed = Listed {
             view: 0x7c,
             roots: &[0x29d4],
             flags: FORCE_NON_OPAQUE,
+            lane_flags: None,
             mask: Mask::Bits(0x58),
             minimum: Minimum::Constant(0.0),
             outputs: &[
@@ -1492,6 +1528,7 @@ const CACHE_GATHER: Listed = Listed {
             view: 0x98,
             roots: &[0x38c8],
             flags: FORCE_NON_OPAQUE,
+            lane_flags: None,
             mask: Mask::Bits(0x58),
             minimum: Minimum::Constant(0.0),
             outputs: &[
@@ -1547,6 +1584,7 @@ const CACHE_GATHER: Listed = Listed {
             view: 0x98,
             roots: &[0xc64],
             flags: FORCE_NON_OPAQUE,
+            lane_flags: None,
             mask: Mask::Bits(0x58),
             minimum: Minimum::Constant(0.0),
             outputs: &[
@@ -1602,6 +1640,7 @@ const CACHE_GATHER: Listed = Listed {
             view: 0x7c,
             roots: &[0x44f4],
             flags: FORCE_NON_OPAQUE,
+            lane_flags: None,
             mask: Mask::Bits(0x58),
             minimum: Minimum::Constant(0.0),
             outputs: &[
@@ -1645,6 +1684,7 @@ const CACHE_GATHER: Listed = Listed {
             view: 0x6f90,
             roots: &[0x7010],
             flags: FORCE_NON_OPAQUE,
+            lane_flags: None,
             mask: Mask::Bits(0xff),
             minimum: Minimum::Constant(0.0),
             outputs: &[
@@ -1679,6 +1719,7 @@ const CACHE_GATHER: Listed = Listed {
             view: 0x7c,
             roots: &[0x50f8],
             flags: FORCE_NON_OPAQUE,
+            lane_flags: None,
             mask: Mask::Bits(0x58),
             minimum: Minimum::Constant(0.0),
             outputs: &[
@@ -1733,6 +1774,7 @@ const SCREEN_PROBE_RAYS: Listed = Listed {
             view: 0x600,
             roots: &[0x7e8],
             flags: CULL_BACK_FACING_TRIANGLES,
+            lane_flags: None,
             mask: Mask::Bits(0xda),
             minimum: Minimum::Constant(0.0),
             outputs: &[
@@ -1784,6 +1826,7 @@ const SCREEN_PROBE_RAYS: Listed = Listed {
             view: 0x1620,
             roots: &[0x16c4],
             flags: CULL_BACK_FACING_TRIANGLES,
+            lane_flags: None,
             mask: Mask::Bits(0xda),
             minimum: Minimum::Constant(0.0),
             outputs: &[
@@ -1838,6 +1881,7 @@ const SCREEN_PROBE_RAYS: Listed = Listed {
             view: 0x600,
             roots: &[0x2280],
             flags: CULL_BACK_FACING_TRIANGLES,
+            lane_flags: None,
             mask: Mask::Bits(0xda),
             minimum: Minimum::Constant(0.0),
             outputs: &[
@@ -1880,6 +1924,7 @@ const SCREEN_PROBE_RAYS: Listed = Listed {
             view: 0x2ef4,
             roots: &[0x2f6c],
             flags: FORCE_NON_OPAQUE,
+            lane_flags: None,
             mask: Mask::Bits(0xff),
             minimum: Minimum::Constant(0.0),
             outputs: &[
@@ -1914,6 +1959,7 @@ const SCREEN_PROBE_RAYS: Listed = Listed {
             view: 0x2ef4,
             roots: &[0x3974],
             flags: FORCE_NON_OPAQUE,
+            lane_flags: None,
             mask: Mask::Bits(0xff),
             minimum: Minimum::Constant(0.0),
             outputs: &[
@@ -1965,6 +2011,7 @@ const TRACED_VBUFFER: Listed = Listed {
             view: 0x5fc,
             roots: &[0x834],
             flags: CULL_BACK_FACING_TRIANGLES,
+            lane_flags: None,
             mask: Mask::Register(52),
             minimum: Minimum::Constant(0.0),
             outputs: &[
@@ -2033,6 +2080,7 @@ const TRACED_VBUFFER: Listed = Listed {
             view: 0x604,
             roots: &[0x2458],
             flags: CULL_BACK_FACING_TRIANGLES,
+            lane_flags: None,
             mask: Mask::Register(52),
             minimum: Minimum::Constant(0.0),
             outputs: &[
@@ -2104,6 +2152,7 @@ const TRACED_VBUFFER: Listed = Listed {
             view: 0x5fc,
             roots: &[0xab8],
             flags: CULL_BACK_FACING_TRIANGLES,
+            lane_flags: None,
             mask: Mask::Register(52),
             minimum: Minimum::Constant(0.0),
             outputs: &[
@@ -2169,6 +2218,7 @@ const TRACED_VBUFFER: Listed = Listed {
             view: 0x604,
             roots: &[0x4ff4],
             flags: CULL_BACK_FACING_TRIANGLES,
+            lane_flags: None,
             mask: Mask::Register(52),
             minimum: Minimum::Constant(0.0),
             outputs: &[
@@ -2237,6 +2287,7 @@ const TRACED_VBUFFER: Listed = Listed {
             view: 0x5fc,
             roots: &[0x37a8],
             flags: CULL_BACK_FACING_TRIANGLES,
+            lane_flags: None,
             mask: Mask::Register(52),
             minimum: Minimum::Constant(0.0),
             outputs: &[
@@ -2287,6 +2338,7 @@ const TRACED_VBUFFER: Listed = Listed {
             view: 0x5fc,
             roots: &[0x6238],
             flags: CULL_BACK_FACING_TRIANGLES,
+            lane_flags: None,
             mask: Mask::Register(52),
             minimum: Minimum::Constant(0.0),
             outputs: &[
@@ -2334,6 +2386,7 @@ const TRACED_VBUFFER: Listed = Listed {
             view: 0xa274,
             roots: &[0xa2f4],
             flags: 0,
+            lane_flags: None,
             mask: Mask::Bits(0xff),
             minimum: Minimum::Constant(0.0),
             outputs: &[
@@ -2368,6 +2421,7 @@ const COLLISION_RAYS: Listed = Listed {
         view: 0x227c,
         roots: &[0x233c],
         flags: 0,
+        lane_flags: None,
         mask: Mask::Register(41),
         minimum: Minimum::Constant(0.0),
         outputs: &[
@@ -2435,6 +2489,7 @@ const REFLECTION_VBUFFER: Listed = Listed {
             view: 0x600,
             roots: &[0x81c],
             flags: CULL_BACK_FACING_TRIANGLES,
+            lane_flags: None,
             mask: Mask::Register(40),
             minimum: Minimum::Constant(0.0),
             outputs: &[
@@ -2506,6 +2561,7 @@ const REFLECTION_VBUFFER: Listed = Listed {
             view: 0x600,
             roots: &[0xa68],
             flags: CULL_BACK_FACING_TRIANGLES,
+            lane_flags: None,
             mask: Mask::Register(40),
             minimum: Minimum::Constant(0.0),
             outputs: &[
@@ -2572,6 +2628,7 @@ const REFLECTION_VBUFFER: Listed = Listed {
             view: 0x4c5c,
             roots: &[0x4cdc],
             flags: 0,
+            lane_flags: None,
             mask: Mask::Bits(0xff),
             minimum: Minimum::Constant(0.0),
             outputs: &[
@@ -2605,6 +2662,7 @@ const GRID_GATHER_NEAR: Listed = Listed {
             view: 0xd4,
             roots: &[0x468],
             flags: FORCE_NON_OPAQUE,
+            lane_flags: None,
             mask: Mask::Bits(0x48),
             minimum: Minimum::Constant(0.0),
             outputs: &[
@@ -2660,6 +2718,7 @@ const GRID_GATHER_NEAR: Listed = Listed {
             view: 0xd4,
             roots: &[0x1fcc],
             flags: CULL_BACK_FACING_TRIANGLES,
+            lane_flags: None,
             mask: Mask::Bits(0x58),
             minimum: Minimum::Constant(0.0),
             outputs: &[(21, Meaning::Hit), (4, Meaning::Distance)],
@@ -2704,6 +2763,7 @@ const PROBE_GATHER_NEAR: Listed = Listed {
             view: 0x70,
             roots: &[0x8bc],
             flags: FORCE_NON_OPAQUE,
+            lane_flags: None,
             mask: Mask::Bits(0x58),
             minimum: Minimum::Constant(0.0),
             outputs: &[
@@ -2759,6 +2819,7 @@ const PROBE_GATHER_NEAR: Listed = Listed {
             view: 0x70,
             roots: &[0x1948],
             flags: FORCE_NON_OPAQUE,
+            lane_flags: None,
             mask: Mask::Bits(0x58),
             minimum: Minimum::Constant(0.0),
             outputs: &[
@@ -2814,6 +2875,7 @@ const PROBE_GATHER_NEAR: Listed = Listed {
             view: 0x3fb0,
             roots: &[0x4030],
             flags: FORCE_NON_OPAQUE,
+            lane_flags: None,
             mask: Mask::Bits(0xff),
             minimum: Minimum::Constant(0.0),
             outputs: &[
@@ -2856,6 +2918,7 @@ const CACHE_GATHER_NEAR: Listed = Listed {
             view: 0x22c,
             roots: &[0x7d4],
             flags: FORCE_NON_OPAQUE,
+            lane_flags: None,
             mask: Mask::Bits(0x58),
             minimum: Minimum::Constant(0.0),
             outputs: &[
@@ -2911,6 +2974,7 @@ const CACHE_GATHER_NEAR: Listed = Listed {
             view: 0x22c,
             roots: &[0x1864],
             flags: FORCE_NON_OPAQUE,
+            lane_flags: None,
             mask: Mask::Bits(0x58),
             minimum: Minimum::Constant(0.0),
             outputs: &[
@@ -2966,6 +3030,7 @@ const CACHE_GATHER_NEAR: Listed = Listed {
             view: 0x3810,
             roots: &[0x3890],
             flags: FORCE_NON_OPAQUE,
+            lane_flags: None,
             mask: Mask::Bits(0xff),
             minimum: Minimum::Constant(0.0),
             outputs: &[
@@ -3008,6 +3073,7 @@ const PROBE_SHADOWS_NEAR: Listed = Listed {
         view: 0x5c,
         roots: &[0x17c],
         flags: FORCE_OPAQUE | ACCEPT_FIRST_HIT_AND_END_SEARCH,
+        lane_flags: None,
         mask: Mask::Bits(0x40),
         minimum: Minimum::Constant(0.0),
         outputs: &[(10, Meaning::Hit)],
@@ -3034,6 +3100,7 @@ const SCREEN_PROBE_RAYS_NEAR: Listed = Listed {
             view: 0x7b4,
             roots: &[0x84c],
             flags: CULL_BACK_FACING_TRIANGLES,
+            lane_flags: None,
             mask: Mask::Bits(0xda),
             minimum: Minimum::Constant(0.0),
             outputs: &[
@@ -3088,6 +3155,7 @@ const SCREEN_PROBE_RAYS_NEAR: Listed = Listed {
             view: 0x1714,
             roots: &[0x1790],
             flags: FORCE_NON_OPAQUE,
+            lane_flags: None,
             mask: Mask::Bits(0xff),
             minimum: Minimum::Constant(0.0),
             outputs: &[
@@ -3122,6 +3190,7 @@ const SCREEN_PROBE_RAYS_NEAR: Listed = Listed {
             view: 0x1714,
             roots: &[0x2178],
             flags: FORCE_NON_OPAQUE,
+            lane_flags: None,
             mask: Mask::Bits(0xff),
             minimum: Minimum::Constant(0.0),
             outputs: &[
@@ -3167,6 +3236,7 @@ const SCREEN_PROBE_RAYS_WIDE: Listed = Listed {
             view: 0xfc,
             roots: &[0x798],
             flags: CULL_BACK_FACING_TRIANGLES,
+            lane_flags: None,
             mask: Mask::Bits(0xda),
             minimum: Minimum::Constant(0.0),
             outputs: &[
@@ -3218,6 +3288,7 @@ const SCREEN_PROBE_RAYS_WIDE: Listed = Listed {
             view: 0x15d8,
             roots: &[0x167c],
             flags: CULL_BACK_FACING_TRIANGLES,
+            lane_flags: None,
             mask: Mask::Bits(0xda),
             minimum: Minimum::Constant(0.0),
             outputs: &[
@@ -3272,6 +3343,7 @@ const SCREEN_PROBE_RAYS_WIDE: Listed = Listed {
             view: 0xfc,
             roots: &[0x2240],
             flags: CULL_BACK_FACING_TRIANGLES,
+            lane_flags: None,
             mask: Mask::Bits(0xda),
             minimum: Minimum::Constant(0.0),
             outputs: &[
@@ -3314,6 +3386,7 @@ const SCREEN_PROBE_RAYS_WIDE: Listed = Listed {
             view: 0xec,
             roots: &[0x2f1c],
             flags: FORCE_NON_OPAQUE,
+            lane_flags: None,
             mask: Mask::Bits(0xff),
             minimum: Minimum::Constant(0.0),
             outputs: &[
@@ -3348,6 +3421,7 @@ const SCREEN_PROBE_RAYS_WIDE: Listed = Listed {
             view: 0xec,
             roots: &[0x3864],
             flags: FORCE_NON_OPAQUE,
+            lane_flags: None,
             mask: Mask::Bits(0xff),
             minimum: Minimum::Constant(0.0),
             outputs: &[
@@ -3400,6 +3474,7 @@ const SCREEN_PROBE_RAYS_WIDE_NEAR: Listed = Listed {
             view: 0x744,
             roots: &[0x7ec],
             flags: CULL_BACK_FACING_TRIANGLES,
+            lane_flags: None,
             mask: Mask::Bits(0xda),
             minimum: Minimum::Constant(0.0),
             outputs: &[
@@ -3454,6 +3529,7 @@ const SCREEN_PROBE_RAYS_WIDE_NEAR: Listed = Listed {
             view: 0x108,
             roots: &[0x15e4],
             flags: FORCE_NON_OPAQUE,
+            lane_flags: None,
             mask: Mask::Bits(0xff),
             minimum: Minimum::Constant(0.0),
             outputs: &[
@@ -3488,6 +3564,7 @@ const SCREEN_PROBE_RAYS_WIDE_NEAR: Listed = Listed {
             view: 0x108,
             roots: &[0x1f34],
             flags: FORCE_NON_OPAQUE,
+            lane_flags: None,
             mask: Mask::Bits(0xff),
             minimum: Minimum::Constant(0.0),
             outputs: &[
@@ -3542,6 +3619,7 @@ const REFLECTION_RAYS: Listed = Listed {
             view: 0x948,
             roots: &[0xafc],
             flags: CULL_BACK_FACING_TRIANGLES,
+            lane_flags: None,
             mask: Mask::Bits(0xd8),
             minimum: Minimum::Constant(0.0),
             outputs: &[
@@ -3580,6 +3658,7 @@ const REFLECTION_RAYS: Listed = Listed {
             view: 0x163c,
             roots: &[0x16e0],
             flags: CULL_BACK_FACING_TRIANGLES,
+            lane_flags: None,
             mask: Mask::Bits(0xd8),
             minimum: Minimum::Constant(0.0),
             outputs: &[
@@ -3618,6 +3697,7 @@ const REFLECTION_RAYS: Listed = Listed {
             view: 0x948,
             roots: &[0x208c],
             flags: CULL_BACK_FACING_TRIANGLES,
+            lane_flags: None,
             mask: Mask::Bits(0xd8),
             minimum: Minimum::Constant(0.0),
             outputs: &[
@@ -3665,6 +3745,7 @@ const LIGHT_SHADOWS: Listed = Listed {
         view: 0x138c,
         roots: &[0x1414],
         flags: FORCE_OPAQUE | ACCEPT_FIRST_HIT_AND_END_SEARCH | CULL_BACK_FACING_TRIANGLES,
+        lane_flags: None,
         mask: Mask::Bits(0xc0),
         minimum: Minimum::Constant(0.0),
         outputs: &[
@@ -3694,6 +3775,7 @@ const DEFERRED_GATHER_RAYS: Listed = Listed {
         view: 0x610,
         roots: &[0x6b4],
         flags: FORCE_OPAQUE | CULL_BACK_FACING_TRIANGLES,
+        lane_flags: None,
         mask: Mask::Bits(0xc0),
         minimum: Minimum::Constant(0.0),
         outputs: &[
@@ -3732,6 +3814,7 @@ const DEFERRED_GATHER_RAYS_WIDE: Listed = Listed {
         view: 0x610,
         roots: &[0x6b4],
         flags: FORCE_OPAQUE | CULL_BACK_FACING_TRIANGLES,
+        lane_flags: None,
         mask: Mask::Bits(0xc0),
         minimum: Minimum::Constant(0.0),
         outputs: &[
@@ -3778,6 +3861,7 @@ const DEFERRED_GATHER_RAYS_NARROW: Listed = Listed {
         view: 0x608,
         roots: &[0x664],
         flags: FORCE_OPAQUE | CULL_BACK_FACING_TRIANGLES,
+        lane_flags: None,
         mask: Mask::Bits(0xc0),
         minimum: Minimum::Constant(0.0),
         outputs: &[
@@ -3818,6 +3902,7 @@ const CLOSEST_DEPTH_RAYS: Listed = Listed {
         view: 0x98,
         roots: &[0x374],
         flags: CULL_NON_OPAQUE,
+        lane_flags: None,
         mask: Mask::Bits(0xd5),
         minimum: Minimum::Register {
             register: 26,
@@ -3854,6 +3939,7 @@ const PIXEL_SHADOWS_NARROW: Listed = Listed {
             view: 0x620,
             roots: &[0x66c],
             flags: FORCE_OPAQUE | ACCEPT_FIRST_HIT_AND_END_SEARCH,
+            lane_flags: None,
             mask: Mask::Bits(0x80),
             minimum: Minimum::Register {
                 register: 7,
@@ -3874,6 +3960,7 @@ const PIXEL_SHADOWS_NARROW: Listed = Listed {
             view: 0x5dc,
             roots: &[0x1250],
             flags: FORCE_OPAQUE | ACCEPT_FIRST_HIT_AND_END_SEARCH | CULL_BACK_FACING_TRIANGLES,
+            lane_flags: None,
             mask: Mask::Bits(0x40),
             minimum: Minimum::Register {
                 register: 7,
@@ -3894,6 +3981,7 @@ const PIXEL_SHADOWS_NARROW: Listed = Listed {
             view: 0x5dc,
             roots: &[0x1efc],
             flags: FORCE_OPAQUE | ACCEPT_FIRST_HIT_AND_END_SEARCH | CULL_BACK_FACING_TRIANGLES,
+            lane_flags: None,
             mask: Mask::Bits(0x40),
             minimum: Minimum::Register {
                 register: 7,
@@ -3901,6 +3989,148 @@ const PIXEL_SHADOWS_NARROW: Listed = Listed {
             },
             outputs: &[(12, Meaning::Hit)],
             loads: &[],
+            body: None,
+            pair: None,
+        },
+    ],
+};
+
+/// The distant lights' shadow rays over a segment toward the light, in the
+/// 32-bit form, the top level walked by the whole wave and the bottom
+/// level by each lane: one structure's query, then a second's where it
+/// missed, and the same again over a second segment. Each ends at its
+/// first hit and takes every triangle it reaches, its front faces culled
+/// and, where a lane's flags say so, its triangles not opaque; after each,
+/// the hit's contribution and geometry name the record whose bit decides
+/// the shadow.
+const DISTANT_LIGHT_SHADOWS: Listed = Listed {
+    key: 0xb0f7_1128_0e29_8008,
+    walks: &[
+        Walk {
+            entry: 0x1ab0,
+            exit: 0x2660,
+            test: 0x1b08,
+            bottom: Some(0x21b8),
+            ray: [40, 70, 71, 72, 73, 74, 75],
+            copies: &[],
+            view: 0x1990,
+            roots: &[0x1a40],
+            flags: FORCE_OPAQUE
+                | ACCEPT_FIRST_HIT_AND_END_SEARCH
+                | CULL_FRONT_FACING_TRIANGLES
+                | SKIP_PROCEDURAL_PRIMITIVES,
+            lane_flags: Some(15),
+            mask: Mask::Bits(0xc0),
+            minimum: Minimum::Register {
+                register: 79,
+                test: 0x2474,
+            },
+            outputs: &[
+                (35, Meaning::Hit),
+                (36, Meaning::Instance),
+                (39, Meaning::Zero),
+            ],
+            loads: &[
+                (0x26e0, NodeField::Contribution),
+                (0x2708, NodeField::Base),
+                (0x2738, NodeField::Geometry),
+            ],
+            body: None,
+            pair: None,
+        },
+        Walk {
+            entry: 0x2808,
+            exit: 0x33b0,
+            test: 0x2860,
+            bottom: Some(0x2f10),
+            ray: [33, 70, 71, 72, 73, 74, 75],
+            copies: &[],
+            view: 0x2758,
+            roots: &[0x27a0],
+            flags: FORCE_OPAQUE
+                | ACCEPT_FIRST_HIT_AND_END_SEARCH
+                | CULL_FRONT_FACING_TRIANGLES
+                | SKIP_PROCEDURAL_PRIMITIVES,
+            lane_flags: Some(15),
+            mask: Mask::Bits(0xc0),
+            minimum: Minimum::Register {
+                register: 32,
+                test: 0x31cc,
+            },
+            outputs: &[
+                (35, Meaning::Hit),
+                (36, Meaning::Instance),
+                (37, Meaning::Zero),
+            ],
+            loads: &[
+                (0x3428, NodeField::Contribution),
+                (0x344c, NodeField::Base),
+                (0x3480, NodeField::Geometry),
+            ],
+            body: None,
+            pair: None,
+        },
+        Walk {
+            entry: 0x3af8,
+            exit: 0x46a8,
+            test: 0x3b50,
+            bottom: Some(0x4208),
+            ray: [79, 70, 71, 72, 73, 74, 75],
+            copies: &[],
+            view: 0x1990,
+            roots: &[0x3a64],
+            flags: FORCE_OPAQUE
+                | ACCEPT_FIRST_HIT_AND_END_SEARCH
+                | CULL_FRONT_FACING_TRIANGLES
+                | SKIP_PROCEDURAL_PRIMITIVES,
+            lane_flags: Some(15),
+            mask: Mask::Bits(0xc0),
+            minimum: Minimum::Register {
+                register: 18,
+                test: 0x44c4,
+            },
+            outputs: &[
+                (19, Meaning::Hit),
+                (20, Meaning::Instance),
+                (36, Meaning::Zero),
+            ],
+            loads: &[
+                (0x4710, NodeField::Contribution),
+                (0x4738, NodeField::Base),
+                (0x4768, NodeField::Geometry),
+            ],
+            body: None,
+            pair: None,
+        },
+        Walk {
+            entry: 0x4828,
+            exit: 0x53d8,
+            test: 0x4880,
+            bottom: Some(0x4f38),
+            ray: [17, 70, 71, 72, 73, 74, 75],
+            copies: &[],
+            view: 0x2758,
+            roots: &[0x47c0],
+            flags: FORCE_OPAQUE
+                | ACCEPT_FIRST_HIT_AND_END_SEARCH
+                | CULL_FRONT_FACING_TRIANGLES
+                | SKIP_PROCEDURAL_PRIMITIVES,
+            lane_flags: Some(15),
+            mask: Mask::Bits(0xc0),
+            minimum: Minimum::Register {
+                register: 16,
+                test: 0x51f4,
+            },
+            outputs: &[
+                (19, Meaning::Hit),
+                (20, Meaning::Instance),
+                (35, Meaning::Zero),
+            ],
+            loads: &[
+                (0x5438, NodeField::Contribution),
+                (0x545c, NodeField::Base),
+                (0x5490, NodeField::Geometry),
+            ],
             body: None,
             pair: None,
         },
@@ -3986,4 +4216,5 @@ pub(super) const TABLE: &[Listed] = &[
     DEFERRED_GATHER_RAYS_NARROW,
     CLOSEST_DEPTH_RAYS,
     PIXEL_SHADOWS_NARROW,
+    DISTANT_LIGHT_SHADOWS,
 ];
