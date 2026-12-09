@@ -903,6 +903,11 @@ impl Attempt<'_> {
                             attempt.bits_of(weight)
                         }
                         Meaning::Zero => attempt.int(0),
+                        Meaning::Facing => {
+                            let towards = attempt.int(1.0_f32.to_bits());
+                            let away = attempt.int((-1.0_f32).to_bits());
+                            attempt.select(front, towards, away)
+                        }
                         Meaning::Distance | Meaning::FrontDistance | Meaning::Offset => {
                             return Err("a candidate register the query cannot give");
                         }
@@ -920,7 +925,7 @@ impl Attempt<'_> {
         for &(sgpr, meaning) in body.scalars {
             let made = match meaning {
                 Meaning::Instance => self.int(1),
-                Meaning::Offset => self.int(0),
+                Meaning::Offset | Meaning::Zero => self.int(0),
                 _ => return Err("a candidate scalar register the query cannot give"),
             };
             self.write_scalar(op, Register::scalar(u16::from(sgpr)), made);
@@ -1068,7 +1073,10 @@ impl Attempt<'_> {
                     };
                     self.select(hit, weight, entry)
                 }
-                Meaning::CandidateDistance | Meaning::FrontDistance | Meaning::Offset => {
+                Meaning::CandidateDistance
+                | Meaning::FrontDistance
+                | Meaning::Offset
+                | Meaning::Facing => {
                     return Err("an output the committed hit cannot give");
                 }
             };
