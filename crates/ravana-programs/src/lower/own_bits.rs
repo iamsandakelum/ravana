@@ -71,7 +71,7 @@ pub(super) struct OwnBits {
 
 /// Where a value is read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum Use {
+pub(super) enum Use {
     /// By the instruction at a site.
     Op(Site),
     /// By a join: its block, its place among the block's phis, the edge.
@@ -120,7 +120,7 @@ pub(super) fn prove_own_bits(
 }
 
 /// Where each value of `ir` is read.
-fn users(ir: &Program) -> BTreeMap<Value, Vec<Use>> {
+pub(super) fn users(ir: &Program) -> BTreeMap<Value, Vec<Use>> {
     let mut users: BTreeMap<Value, Vec<Use>> = BTreeMap::new();
     for (block, body) in ir.blocks.iter().enumerate() {
         for (index, phi) in body.phis.iter().enumerate() {
