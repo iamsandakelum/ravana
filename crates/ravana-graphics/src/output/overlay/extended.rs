@@ -20,7 +20,7 @@
 //! as it lets fly; the host's two queues, a bar of their
 //! runs and the waits for each other; what goes up to the card and comes
 //! back, with the texture views standing in for uploads to come, the slots
-//! blank for want of a copy that submissions met, the sends ahead of the lists and the game's reading from disk; what held a frame, the workers a hold added and the slots kept on
+//! missed and the blank streamed-texture slots submissions met, the sends ahead of the lists and the game's reading from disk; what held a frame, the workers a hold added and the slots kept on
 //! their old pictures; the draws, those left out, the staged views and the
 //! scratch slots refused; and, while the title's ray-tracing structures are
 //! built on the host, their work in the air and what the card's clock
@@ -583,10 +583,9 @@ fn queues(panel: &mut Panel, queues: &Queues) {
 /// Adds what goes up to the card and comes back a frame, each its size and
 /// its time, the texture views standing in for uploads to come a frame,
 /// ember with any, with the held slots made again once their copies were
-/// on the card, and the slots showing nothing for want of their texture's
-/// copy a submission going to the card met, on average and at most, ember
-/// once one met any, with the streamed levels' tokens among them,
-/// `standing`, where told; the game's reading from disk, the
+/// on the card, the missed slots a submission met, on average and at most,
+/// ember once one met any, and the blank streamed-texture slots counted
+/// apart, `standing`, where told; the game's reading from disk, the
 /// card's waited-for time, and the sends set aside, `sends`, where told:
 /// the sender's passes promised to submissions and the milliseconds the
 /// submitting thread still spent on the buffer objects' sweep and the
