@@ -2066,9 +2066,10 @@ fn stamp(
 /// it for its kind, or the record is a mesh record the tessellation pass
 /// made whole, as [`super::mesh_records::whole`] says and as [`as_made`]
 /// says; else clamped by the list's pass of many when it
-/// runs one record with no count, else alone, the card's clock stamped for
-/// the clamp first. None, recording nothing more, when neither can clamp
-/// them.
+/// runs one record with no count, else alone, the card's clock stamped as
+/// a pass opens or before a clamp alone, not for a record joining an open
+/// pass, which records nothing. None, recording nothing more, when neither
+/// can clamp them.
 fn clamped_reading(
     host: &Host,
     pc: &mut HostList,
@@ -2084,9 +2085,6 @@ fn clamped_reading(
     {
         return Some(reading);
     }
-    stamp(host, pc, || {
-        crate::output::card_times::Program::Own("indirect clamp")
-    });
     let job = if place.is_some() { fold::FOLDED } else { kind };
     let batched = (most == 1 && counted.is_none() && super::batch::TOGETHER.on())
         .then(|| batched(host, pc, recording, (arguments, source, job)))
@@ -2102,7 +2100,13 @@ fn clamped_reading(
         trail: trail::trail(host).map(|gpu| (gpu, trail::mark_of(number))),
         fold: place.is_some(),
     };
-    batched.or_else(|| clamped(host, pc, recording, &records))
+    if batched.is_some() {
+        return batched;
+    }
+    stamp(host, pc, || {
+        crate::output::card_times::Program::Own(super::clamp::STAMPED)
+    });
+    clamped(host, pc, recording, &records)
 }
 
 /// Where the execution of the one record of `kind` at title `arguments`,
@@ -2165,11 +2169,13 @@ fn batched(
     let base = table::find(host, arguments, 1)?.shader_buffer().gpu;
     let offset = source.checked_sub(base)?;
     let writes = super::clamp::epoch(pc);
-    let (places, at) = pc.indirect.batched(
+    let (indirect, scratch, mut stamp) = pc.clamp_parts(host);
+    let (places, at) = indirect.batched(
         host,
         recording,
-        &mut pc.scratch,
+        scratch,
         (base, offset, kind, writes),
+        &mut stamp,
     )?;
     let count = super::batch::EMPTY
         .on()
@@ -2824,17 +2830,15 @@ fn run_first(
         kept,
     } = together;
     let recording = pc.list().clone();
-    stamp(host, pc, || {
-        crate::output::card_times::Program::Own("indirect clamp")
-    });
     let head = laid.and_then(|(run, prefix)| {
         let record = RunRecord {
             prefix,
             stride: run.layout.stride,
         };
         let trim = super::batch::EMPTY.on();
-        pc.indirect
-            .run_head(host, &recording, &mut pc.scratch, asked, (record, trim))
+        let (indirect, scratch, mut stamp) = pc.clamp_parts(host);
+        indirect
+            .run_head(host, &recording, scratch, asked, (record, trim), &mut stamp)
             .map(|(places, at, fits)| {
                 let header = u64::from(super::runs::RUN_HEADER_BYTES);
                 let reading = Reading {

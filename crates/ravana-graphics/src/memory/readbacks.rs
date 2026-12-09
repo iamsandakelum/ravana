@@ -714,6 +714,7 @@ pub fn behind(
         tally(Counted::NoBuffer, u64::try_from(joined.len()).unwrap_or(0));
         return None;
     };
+    list.time_work(host, crate::output::card_times::Program::Own("read-backs"));
     unsafe {
         list.list()
             .ResourceBarrier(&[crate::draw::clamp::all_written()]);
