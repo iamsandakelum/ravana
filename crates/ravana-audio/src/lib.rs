@@ -7,6 +7,9 @@
 //!   message queues, with the XMA decoder behind them;
 //! - `xapu.dll`: the Opus decoder and sample-rate converter;
 //! - `chad.dll`: the DSP that convolves reverb and in-world speakers.
+//!
+//! Opus decoding and DSP convolution run on worker threads of their own,
+//! not on the game's audio mixer thread.
 
 mod acp;
 mod apu;
@@ -14,7 +17,10 @@ mod dsp;
 mod heap;
 mod shape;
 mod stats;
+mod workers;
 mod xma;
+
+pub use workers::take as take_audio_work;
 
 /// `S_OK`.
 const S_OK: i32 = 0;

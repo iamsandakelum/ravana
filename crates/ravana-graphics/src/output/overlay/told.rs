@@ -2,18 +2,19 @@
 //! the full panel or the extended figures show: the write log's questions
 //! asked ahead of submissions, the pacing of ray-tracing structure work,
 //! the host's two queues, the sends ahead of a submission's lists and the
-//! passes promised to submissions, the slots kept on their old pictures,
-//! the texture views standing in for uploads to come, the held slots
-//! made again and the slots blank for want of a copy that submissions
-//! met, the staged views found and made, the scratch slots refused, the
+//! passes promised to submissions, the fed heap's copies before and after
+//! merging, the slots kept on their old pictures, the texture views
+//! standing in for uploads to come, the held slots made again and the
+//! slots blank for want of a copy that submissions met, the staged views
+//! found and made, the scratch slots refused, the
 //! clamps' buffers kept, the levels streamed textures are asked below the
 //! game's choice with what their drop earned, the level drops' textures
 //! made ahead of the drain and left to it, and the work beside the line:
 //! the write watch's kernel calls outside the submissions' queries with the
 //! caller that took most, the heap buffer passes, the read-back objects'
 //! landings, the relay's and the sweep's waits, the room's sweeps and the
-//! kept heaps made and let go, and the console instructions emulated for
-//! the game; each set written
+//! kept heaps made and let go, the console instructions emulated for the
+//! game, and the audio workers' time; each set written
 //! whole by the line that counts it, a few stores once a second, and read
 //! whole by the overlay's thread. The ray-tracing structures' counts and
 //! the workers a hold of the title added are read where they are kept,
@@ -40,6 +41,9 @@ static SENDS: Whole<2> = Whole::new();
 
 /// The passes of sends promised to submissions, a frame.
 static PROMISED: Whole<1> = Whole::new();
+
+/// Fed heap copies per frame: taken by sends, and uploaded after merging.
+static FED: Whole<2> = Whole::new();
 
 /// The slots kept on what they showed now.
 static HOLDS: Whole<1> = Whole::new();
@@ -75,12 +79,11 @@ static PASSES: Whole<3> = Whole::new();
 /// game's threads and of the submissions taking or waiting for them.
 static CLOSES: Whole<4> = Whole::new();
 
-/// The lists submissions put on the queue a frame, of them the title's
-/// lists and the lead-ins, then the calls that put them there a frame.
+/// Lists queued per frame: all of them, the title lists and the lead-ins.
+/// Then the queue calls per frame.
 static QUEUED: Whole<4> = Whole::new();
 
-/// The milliseconds a frame the calls putting lists on the queue that
-/// draws spent inside the queue's call.
+/// Milliseconds per frame spent inside `ExecuteCommandLists`.
 static EXECUTES: Whole<1> = Whole::new();
 
 /// The read-back objects' landings a frame and their milliseconds, then
@@ -176,6 +179,19 @@ pub fn console_second(faults: f64, milliseconds: f64) {
     }
 }
 
+/// The audio workers in the last second: busy milliseconds and late DSP
+/// blocks.
+static AUDIO: Whole<2> = Whole::new();
+
+/// Takes the audio workers' busy `milliseconds` in the last second and the
+/// DSP blocks that completed `late`.
+#[expect(clippy::cast_precision_loss, reason = "a second's late blocks are few")]
+pub fn audio_second(milliseconds: f64, late: u64) {
+    if super::figures_shown() {
+        AUDIO.write(&[milliseconds, late as f64]);
+    }
+}
+
 /// Takes the questions asked ahead of submissions, a frame: the spans that
 /// stood as `covered`, those asked `there`, and the milliseconds `waited`
 /// for answers still being asked.
@@ -217,6 +233,14 @@ pub fn sends_second(objects: f64, feed: f64) {
 pub fn promised_second(promised: f64) {
     if super::figures_shown() {
         PROMISED.write(&[promised]);
+    }
+}
+
+/// Stores fed heap copies per frame: `taken` by sends, and `sent` after
+/// merging.
+pub fn fed_second(taken: f64, sent: f64) {
+    if super::figures_shown() {
+        FED.write(&[taken, sent]);
     }
 }
 
@@ -301,17 +325,15 @@ pub fn closes_second(aside: f64, helper_ms: f64, (game_ms, line_ms): (f64, f64))
     }
 }
 
-/// Takes the lists submissions put on the queue a frame and of them the
-/// title's lists and the lead-ins, `(queued, title, leads)`, and the calls
-/// that put them there a frame, `calls`.
+/// Takes the lists queued per frame, `(queued, title, leads)`, and the
+/// queue calls per frame, `calls`.
 pub fn queued_second((queued, title, leads): (f64, f64, f64), calls: f64) {
     if super::figures_shown() {
         QUEUED.write(&[queued, title, leads, calls]);
     }
 }
 
-/// Takes the milliseconds a frame the calls putting lists on the queue
-/// that draws spent inside the queue's call, `ms`.
+/// Takes the milliseconds per frame spent inside `ExecuteCommandLists`.
 pub fn executes_second(ms: f64) {
     if super::figures_shown() {
         EXECUTES.write(&[ms]);
@@ -410,6 +432,15 @@ impl Queues {
     pub(super) fn all_waits(&self) -> f64 {
         self.waits.iter().sum()
     }
+}
+
+/// Fed heap copies per frame, before and after merging.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub(super) struct Fed {
+    /// Copies taken by sends.
+    pub taken: f64,
+    /// Copies uploaded after merging.
+    pub sent: f64,
 }
 
 /// The sends ahead of a submission's lists and the passes promised.
@@ -522,20 +553,18 @@ pub(super) struct Passes {
     pub everywhere: f64,
 }
 
-/// The lists submissions put on the queue and the calls that put them
-/// there, a frame.
+/// Lists queued and queue calls, per frame.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub(super) struct Queued {
-    /// The lists put on the queue.
+    /// All lists queued.
     pub all: f64,
-    /// Of them the title's.
+    /// The title lists among them.
     pub title: f64,
-    /// Of them the lead-ins.
+    /// The lead-in lists among them.
     pub leads: f64,
-    /// The calls that put them there.
+    /// The queue calls.
     pub calls: f64,
-    /// The milliseconds the calls putting lists on the queue that draws
-    /// spent inside the queue's call; 0 until told.
+    /// Milliseconds spent inside `ExecuteCommandLists`; 0 until told.
     pub call_ms: f64,
 }
 
@@ -625,6 +654,15 @@ pub(super) struct Relay {
     pub to_free: f64,
 }
 
+/// The audio workers in the last second.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct AudioWork {
+    /// Busy milliseconds.
+    pub ms: f64,
+    /// DSP blocks that completed late.
+    pub late: f64,
+}
+
 /// Console instructions emulated for the game, per frame.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) struct Console {
@@ -646,6 +684,8 @@ pub(super) struct Told {
     pub queues: Option<Queues>,
     /// The sends ahead of the lists.
     pub sends: Option<Sends>,
+    /// Fed heap copies before and after merging.
+    pub fed: Option<Fed>,
     /// The slots kept on their old pictures.
     pub holds: Option<Holds>,
     /// The texture views standing in for uploads to come.
@@ -662,8 +702,7 @@ pub(super) struct Told {
     pub passes: Option<Passes>,
     /// The write locks' closes on buffer objects handed to helpers.
     pub closes: Option<Closes>,
-    /// The lists submissions put on the queue and the calls that put them
-    /// there.
+    /// Lists queued and queue calls.
     pub queued: Option<Queued>,
     /// The read-back objects' landings.
     pub landings: Option<Landings>,
@@ -681,6 +720,8 @@ pub(super) struct Told {
     pub drops: Option<Drops>,
     /// The console instructions emulated for the game.
     pub console: Option<Console>,
+    /// The audio workers.
+    pub audio: Option<AudioWork>,
     /// The ray-tracing structures, while host structures are built.
     pub rays: Option<Rays>,
     /// The workers a hold of the title added, running now.
@@ -710,6 +751,7 @@ pub(super) fn gather() -> Told {
             feed,
             promised: PROMISED.read().map(|[promised]| promised),
         }),
+        fed: FED.read().map(|[taken, sent]| Fed { taken, sent }),
         holds: HOLDS.read().map(|[held]| Holds { held }),
         standing: STANDING
             .read()
@@ -781,6 +823,7 @@ pub(super) fn gather() -> Told {
             .map(|[below, earned]| Detail { below, earned }),
         drops: DROPS.read().map(|[ahead, left]| Drops { ahead, left }),
         console: CONSOLE.read().map(|[faults, ms]| Console { faults, ms }),
+        audio: AUDIO.read().map(|[ms, late]| AudioWork { ms, late }),
         rays: rays(),
         workers: crate::pipeline::build_queue::hold_workers(),
         second_queue: crate::host::made().is_some_and(crate::host::Host::has_second),

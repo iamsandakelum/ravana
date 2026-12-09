@@ -5,7 +5,10 @@
 
 use std::sync::{Arc, PoisonError};
 
-use super::{Cut, Event, Feed, HEAP_FLAGS, cards_own, holds, hooked, made, send, written};
+use super::{
+    Cut, Event, Feed, HEAP_FLAGS, Scratch, cards_own, holds, hooked, made, send, send_early,
+    written,
+};
 use crate::list::host::HostList;
 use crate::memory::arena::{Arenas, Want};
 use crate::memory::factory::{Kind, make};
@@ -129,6 +132,9 @@ fn copies_go_up_in_the_order_cut() {
         next: 0,
         front: 0,
         waiting: 0,
+        scratch: Scratch::new(),
+        held: Vec::new(),
+        smalls: 0,
     };
     let start = 0x1000_usize;
     let cuts: Vec<Cut> = (0..3)
@@ -158,4 +164,92 @@ fn copies_go_up_in_the_order_cut() {
     assert!(feed.taken_before(3));
     assert_eq!(feed.take_before(3).len(), 1);
     assert_eq!((feed.front, feed.next), (3, 3));
+}
+
+/// The child test for merged small writes. It runs in its own process
+/// because the fed heap's GPU buffer can be made only once per process.
+const MERGED_CHILD: &str = "memory::feed::tests::merged_child";
+
+/// On the GPU: small writes and large copies that overlap, touch and nest
+/// arrive byte for byte as applied in cut order, including writes held by
+/// a sender pass.
+#[test]
+fn small_writes_go_up_merged_byte_for_byte() {
+    crate::tests::in_own_process(MERGED_CHILD);
+}
+
+/// The body of [`small_writes_go_up_merged_byte_for_byte`]. It makes the
+/// fed heap over a 256 KiB reservation filled with 0x11 and announces
+/// writes of one byte value each. It runs a sender pass, which holds the
+/// trailing small writes, then a submission send. The GPU buffer must
+/// match every write applied in cut order.
+#[test]
+fn merged_child() {
+    if !crate::tests::own_process(MERGED_CHILD) {
+        return;
+    }
+    let _turn = crate::tests::host::CARD
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    ravana_sys::probe::install();
+    ravana_sys::safe::install();
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let size = 256 << 10;
+    let placement = ravana_sys::vm::Placement {
+        lowest: 0x1D_0000_0000,
+        highest: (1 << 37) - 1,
+        alignment: 64 << 10,
+        top_down: false,
+    };
+    let Ok(memory) = ravana_sys::vm::allocate(None, size, 0x3000, 0x04, placement) else {
+        return;
+    };
+    let base = u64::try_from(memory).unwrap();
+    assert!(ravana_sys::safe::write(memory, &vec![0x11; size]));
+    ravana_watch::notices::reserved(memory, size, (HEAP_FLAGS, 0x04));
+    super::TESTED.store(true, std::sync::atomic::Ordering::Relaxed);
+    hooked();
+    let copy = crate::memory::table::find(host, base + 0x1000, 0x100).unwrap();
+    let mut wanted = vec![0x11_u8; size];
+    let mut announce = |at: usize, length: usize, byte: u8| {
+        assert!(ravana_sys::safe::write(memory + at, &vec![byte; length]));
+        written(memory + at, length, Event::WriteBack);
+        wanted[at..at + length].fill(byte);
+    };
+    announce(0x1000, 0x100, 0xA1);
+    announce(0x1080, 0x100, 0xA2);
+    announce(0x3000, 0x2000, 0xB1);
+    announce(0x3100, 0x40, 0xA3);
+    announce(0x5000, 0x100, 0xA4);
+    announce(0x5100, 0x100, 0xA5);
+    announce(0x5200, 0x100, 0xA6);
+    announce(0x5180, 0x1800, 0xB2);
+    announce(0x6000, 0x80, 0xA7);
+    announce(0x8000, 0x10, 0xA8);
+    announce(0x8010, 0x30, 0xA9);
+    send_early(host);
+    announce(0x8008, 0x10, 0xAA);
+    announce(0x7FF0, 0x2000, 0xB3);
+    announce(0x8800, 0x20, 0xAB);
+    announce(0x9000, 0xFF0, 0xAC);
+    announce(0x9FF0, 0x10, 0xAD);
+    send(host);
+    let read = read_back(
+        host,
+        &copy.shader_buffer().resource,
+        0,
+        u64::try_from(size).unwrap(),
+    );
+    let first = read
+        .iter()
+        .zip(&wanted)
+        .position(|(found, want)| found != want);
+    assert_eq!(
+        first,
+        None,
+        "{:?}",
+        first.map(|at| (at, read[at], wanted[at]))
+    );
 }

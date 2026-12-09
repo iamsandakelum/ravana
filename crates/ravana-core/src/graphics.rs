@@ -53,6 +53,24 @@ pub fn scene_capped() -> bool {
 /// The scene a Series X draws behind its own 2160p output, 2560 by 1440.
 pub const CONSOLE_SCENE: (u32, u32) = (2560, 1440);
 
+/// The Series S's own output, 1920x1080. A start does not change it.
+pub const SERIES_S_OUTPUT: (u32, u32) = (1920, 1080);
+
+/// The largest scene a Series S draws, 1280x720. The game's render
+/// targets have no room for more, and a larger scene stops the game
+/// while it loads.
+pub const SERIES_S_MOST: (u32, u32) = (1280, 720);
+
+/// `RAVANA_S_SCENE`, on unless 0: on a Series S the scene is the DLSS or
+/// AMD FSR mode's share of the output, at most [`SERIES_S_MOST`].
+static S_SCENE: Flag = Flag::new("RAVANA_S_SCENE", Rule::OnUnlessZero);
+
+/// Whether a Series S scene is the mode's share of the output: unless
+/// `RAVANA_S_SCENE=0`.
+pub fn s_scene_shared() -> bool {
+    S_SCENE.on()
+}
+
 /// The Series X's own output, 3840 by 2160, whose scene the game draws at
 /// two thirds of each side.
 const CONSOLE_OUTPUT: (u32, u32) = (3840, 2160);
@@ -582,6 +600,21 @@ impl Upscaling {
             if lined { on_grid(drawn) } else { drawn }
         };
         Some((side(output.0), side(output.1)))
+    }
+
+    /// The scene a Series S draws with this upscaling for its 1920x1080
+    /// output. With `shared`, it is the mode's share as
+    /// [`Upscaling::render_size_on`] gives it with `grid`, at most
+    /// [`SERIES_S_MOST`]. Without `shared`, it is [`SERIES_S_MOST`] in every
+    /// mode. The game's own upscaler has none.
+    pub fn series_s_size_on(self, grid: bool, shared: bool) -> Option<(u32, u32)> {
+        let size = self.render_size_on(SERIES_S_OUTPUT, grid)?;
+        let within = size.0 <= SERIES_S_MOST.0 && size.1 <= SERIES_S_MOST.1;
+        Some(if shared && within {
+            size
+        } else {
+            SERIES_S_MOST
+        })
     }
 }
 
@@ -1176,8 +1209,8 @@ impl Graphics {
 mod tests {
     use super::{
         CONSOLE_SCENE, CardFacts, DlssMode, DlssModel, FrameGeneration, FrameKind, FsrMode,
-        Graphics, RayTracing, RtxSeries, Sharpening, TextureDetail, Upscaling, VramLimit, amd_card,
-        auto_upscaling, on_grid, own_scene, small_card,
+        Graphics, RayTracing, RtxSeries, SERIES_S_MOST, Sharpening, TextureDetail, Upscaling,
+        VramLimit, amd_card, auto_upscaling, on_grid, own_scene, small_card,
     };
 
     /// Limits parse from `auto` and numbers of gigabytes in range only.
@@ -1808,6 +1841,40 @@ mod tests {
         assert_eq!(own_scene((2560, 1600), false), None);
         assert_eq!(own_scene((2560, 1440), true), None);
         assert_eq!(own_scene((2560, 1080), true), None);
+    }
+
+    /// A Series S draws each mode's share of 1920x1080, on the grid where
+    /// the mode uses it: 960x540 for DLSS Performance, 1104x624 for
+    /// Balanced. No mode draws more than 1280x720, which Quality, DLAA and
+    /// native AA draw. Unshared, every mode draws 1280x720. The game's own
+    /// upscaler has no share.
+    #[test]
+    fn a_series_s_draws_its_share() {
+        let sizes: Vec<Option<(u32, u32)>> = Upscaling::ALL
+            .iter()
+            .map(|setting| setting.series_s_size_on(true, true))
+            .collect();
+        assert_eq!(
+            sizes,
+            [
+                None,
+                Some(SERIES_S_MOST),
+                Some((1280, 720)),
+                Some((1104, 624)),
+                Some((960, 540)),
+                Some((640, 360)),
+                Some(SERIES_S_MOST),
+                Some((1280, 720)),
+                Some((1120, 624)),
+                Some((960, 528)),
+                Some((640, 352)),
+            ]
+        );
+        assert!(
+            Upscaling::ALL[1..]
+                .iter()
+                .all(|setting| setting.series_s_size_on(true, false) == Some(SERIES_S_MOST))
+        );
     }
 
     /// Spec 15 3.6.2's quality modes: DLAA and FSR's native anti-aliasing

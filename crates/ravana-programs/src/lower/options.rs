@@ -232,6 +232,11 @@ pub struct LowerSwitches {
     /// the host's float forms keep: the plain product, or the plain fused
     /// multiply-add, where its factors allow it.
     pub zero_signs: bool,
+    /// Whether a legacy product whose sign of zero is visible is made as
+    /// the plain product when its zero is always +0: both factors finite
+    /// and never negative, or a positive constant times a factor that is
+    /// never negative.
+    pub unsigned_factors: bool,
     /// Whether the handle of a descriptor at a place no value of the
     /// program moves is made once, at the program's start, and each view
     /// index is clamped by one minimum: past the title slots a capped
@@ -303,6 +308,7 @@ impl Default for LowerSwitches {
             section_joins: true,
             nan_scrub: true,
             zero_signs: true,
+            unsigned_factors: true,
             handles_once: true,
             counted_loops: true,
             lane_split: true,

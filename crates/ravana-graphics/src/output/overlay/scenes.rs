@@ -19,8 +19,9 @@ use super::screen::Screen;
 use super::sheets::Output;
 use super::status::{self, History, Sources};
 use super::told::{
-    Asked, Closes, Console, Detail, Drops, Holds, KeptHeaps, Landings, Pacing, Passes, Queued,
-    Queues, Rays, Relay, Scratch, Sends, Staged, Standing, States, Sweep, Told, Watch,
+    Asked, AudioWork, Closes, Console, Detail, Drops, Fed, Holds, KeptHeaps, Landings, Pacing,
+    Passes, Queued, Queues, Rays, Relay, Scratch, Sends, Staged, Standing, States, Sweep, Told,
+    Watch,
 };
 use crate::output::costs::{PARTS, Part};
 use crate::output::shapes::{Plane, Shapes};
@@ -75,7 +76,8 @@ pub(super) fn second() -> Second {
 /// questions asked ahead, a fifth of the runs on the second queue, a
 /// hold's workers making pipelines, slots on their old pictures, streamed
 /// textures a level down for the card's memory, the structures' cost
-/// learnt past their estimate, and a few console instructions emulated.
+/// learnt past their estimate, a few console instructions emulated, and
+/// the audio workers busy for about a third of a second.
 pub(super) const fn told() -> Told {
     Told {
         asked: Some(Asked {
@@ -96,6 +98,10 @@ pub(super) const fn told() -> Told {
             objects: 0.3,
             feed: 0.1,
             promised: Some(1.0),
+        }),
+        fed: Some(Fed {
+            taken: 9_858.0,
+            sent: 1_903.0,
         }),
         holds: Some(Holds { held: 14.0 }),
         standing: Some(Standing {
@@ -125,12 +131,7 @@ pub(super) const fn told() -> Told {
         }),
         closes: Some(told_closes()),
         queued: Some(told_queued()),
-        landings: Some(Landings {
-            count: 20.4,
-            ms: 1.3,
-            closes: 17.2,
-            close_ms: 0.4,
-        }),
+        landings: Some(told_landings()),
         relay: Some(told_relay()),
         sweep: Some(Sweep {
             sweeps: 2.0,
@@ -158,6 +159,10 @@ pub(super) const fn told() -> Told {
             faults: 4.2,
             ms: 0.03,
         }),
+        audio: Some(AudioWork {
+            ms: 312.0,
+            late: 0.0,
+        }),
         rays: Some(Rays {
             learnt: 1.42,
             slow: 2,
@@ -167,6 +172,16 @@ pub(super) const fn told() -> Told {
         }),
         workers: 16,
         second_queue: true,
+    }
+}
+
+/// The read-back landings and their lock closes in the preview.
+const fn told_landings() -> Landings {
+    Landings {
+        count: 20.4,
+        ms: 1.3,
+        closes: 17.2,
+        close_ms: 0.4,
     }
 }
 

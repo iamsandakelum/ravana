@@ -198,6 +198,7 @@ pub fn lower_switches(read: impl Fn(&str) -> Option<String>) -> LowerSwitches {
         section_joins: read("RAVANA_SECTION_JOINS").as_deref() != Some("0"),
         nan_scrub: read("RAVANA_NAN_SCRUB").as_deref() != Some("0"),
         zero_signs: read("RAVANA_ZERO_SIGNS").as_deref() != Some("0"),
+        unsigned_factors: read("RAVANA_UNSIGNED_FACTORS").as_deref() != Some("0"),
         handles_once: read("RAVANA_HANDLES_ONCE").as_deref() != Some("0"),
         counted_loops: read("RAVANA_COUNTED_LOOPS").as_deref() != Some("0"),
         lane_split: read("RAVANA_LANE_SPLIT").as_deref() != Some("0"),

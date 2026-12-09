@@ -4,8 +4,10 @@
 //! gone up already and sends only what came since, ahead of its lists as
 //! before. Each memory's sends take their turn, the bytes of one cut
 //! before another going up no later, and a submission waits for a send the
-//! sender has begun before its lists go behind the copy queue's fence. On
-//! unless `RAVANA_EARLY_SENDS=0`; started at the first submission's sends.
+//! sender has begun before its lists go behind the copy queue's fence.
+//! Its passes can hold the fed heap's small writes until the next
+//! submission's send, so more of them merge (`RAVANA_FEED_HOLD`). On unless
+//! `RAVANA_EARLY_SENDS=0`; started at the first submission's sends.
 //!
 //! With `RAVANA_SENDS_ASIDE=1`, the sender does all of the
 //! sending, the allotments' bytes too, in passes the copy queue's fence is
@@ -160,7 +162,7 @@ fn pass_as(host: &Host, aside: bool) {
         went
     } else {
         let objects = super::uploaded::send_queued(host);
-        let fed = super::feed::send(host);
+        let fed = super::feed::send_early(host);
         objects || fed
     };
     if went {
