@@ -7,7 +7,10 @@
 //! thread's preparing of it, a bar of preparing's parts against the frame
 //! with their names inside, a row for each of its longest parts, marked in
 //! the part's colour, and the rest in one row, then the list threads'
-//! applying and the card's busy time; where the card's memory goes, a bar
+//! applying and the card's busy time; the card's clocks, heat and power
+//! as its driver last told them, with what holds its clocks down, ember
+//! while something does, blank for cards not NVIDIA's; where the card's
+//! memory goes, a bar
 //! of its parts against the budget, the pieces resting until the card is
 //! past them among them, with the largest in rows of their own, the
 //! clamps' buffers kept, the copies against their line and those in the
@@ -26,12 +29,14 @@
 //! built on the host, their work in the air and what the card's clock
 //! taught. Each group ranked by how readily it goes when the panel must be
 //! shorter: the ray tracing first, then the work off the line, the
-//! traffic, the draws, the two queues, what held a frame, the line and the
-//! memory; the frame's split never. All from the meter's once-a-second line and the lines that speak
+//! traffic, the draws, the two queues, what held a frame, the line, the
+//! card's clocks and the memory; the frame's split never. All from the meter's once-a-second line and the lines that speak
 //! with it, published by them while a panel of figures shows, and counters
 //! kept already.
 
 use std::fmt::Write as _;
+
+use ravana_sys::nvml::Reading;
 
 use super::figures::{Lists, Memory};
 use super::panel::{
@@ -75,14 +80,14 @@ const OFF_LONG_MS: f64 = 2.0;
 /// The room's sweeps longer than this many milliseconds a frame are ember.
 const SWEEP_LONG_MS: f64 = 2.0;
 
-/// The ranks of the groups, each its own: the memory, the line, what held
-/// a frame, the two queues, the draws, the traffic, the work off the line,
-/// and the ray tracing, which goes first.
-const RANKS: [u8; 8] = [1, 2, 3, 4, 5, 6, 7, 8];
+/// The ranks of the groups, each its own: the memory, the card's clocks,
+/// the line, what held a frame, the two queues, the draws, the traffic,
+/// the work off the line, and the ray tracing, which goes first.
+const RANKS: [u8; 9] = [1, 2, 3, 4, 5, 6, 7, 8, 9];
 
 /// The picture group's rank: the first to go, before the ray tracing, as
 /// it tells where frames go rather than what holds one up.
-const PICTURE_RANK: u8 = 9;
+const PICTURE_RANK: u8 = 10;
 
 /// The submission line's thread's time by the kind of job, in its line's
 /// order, then its other work: the name inside the bar and the colour.
@@ -213,6 +218,9 @@ pub(super) struct Figures {
     pub screen: Option<Screen>,
     /// The game's output, its width and height in pixels, once known.
     pub output: Option<(u32, u32)>,
+    /// The card's clocks, heat and power as its driver last told them;
+    /// none on cards not NVIDIA's.
+    pub card_state: Option<Reading>,
 }
 
 /// `share` of `whole` as 65,535ths of a bar.
@@ -238,6 +246,52 @@ fn milliseconds(ms: f64, colour: Colour) -> Vec<Span> {
 /// `mb` megabytes to a tenth and `ms` milliseconds after it, dim.
 fn traffic_value(mb: f64, ms: f64) -> Vec<Span> {
     value(&format!("{mb:.1}"), VALUE, &format!(" MB · {ms:.1} MS"))
+}
+
+/// `milliwatts` in whole watts.
+fn whole_watts(milliwatts: u32) -> String {
+    format!("{:.0}", f64::from(milliwatts) / 1_000.0)
+}
+
+/// Adds the card's clocks, heat and power as its driver last told them,
+/// `reading`: the graphics clock with the memory clock after it, the
+/// temperature, the power drawn against the limit the driver holds it to,
+/// and what holds the clocks down, ember while anything does; a dash for
+/// each figure not told, every one on cards not NVIDIA's.
+fn card(panel: &mut Panel, reading: Option<Reading>) {
+    panel.heading("GPU");
+    let reading = reading.unwrap_or_default();
+    let shown = |figure: Option<u32>| figure.map_or_else(|| String::from("-"), |n| n.to_string());
+    let clock = if reading.clock.is_none() && reading.memory_clock.is_none() {
+        dash()
+    } else {
+        value(
+            &shown(reading.clock),
+            VALUE,
+            &format!(" MHZ · {} MHZ MEM", shown(reading.memory_clock)),
+        )
+    };
+    panel.row("CLOCK", clock);
+    let heat = reading
+        .celsius
+        .map_or_else(dash, |celsius| value(&celsius.to_string(), VALUE, " C"));
+    panel.row("TEMP", heat);
+    let power = reading.milliwatts.map_or_else(dash, |drawn| {
+        let limit = reading
+            .limit_milliwatts
+            .map_or_else(String::new, |limit| format!(" OF {} W", whole_watts(limit)));
+        value(&whole_watts(drawn), VALUE, &format!(" W{limit}"))
+    });
+    panel.row("POWER", power);
+    let held = reading.reasons.map_or_else(dash, |reasons| {
+        let names = crate::output::card_state::held_names(reasons);
+        if names.is_empty() {
+            value("NONE", VALUE, "")
+        } else {
+            value(&names.join(", "), EMBER, "")
+        }
+    });
+    panel.row("THROTTLED BY", held);
 }
 
 /// `mib` mebibytes in gigabytes to a tenth.
@@ -835,6 +889,8 @@ pub(super) fn panel(figures: &Figures, beside: &[String]) -> Panel {
         return panel;
     };
     split(&mut panel, &second, figures, beside);
+    panel.rank(RANKS[1]);
+    card(&mut panel, figures.card_state);
     let told = &figures.told;
     if let Some(memory_told) = figures.memory {
         panel.rank(RANKS[0]);
@@ -847,7 +903,7 @@ pub(super) fn panel(figures: &Figures, beside: &[String]) -> Panel {
         upkeep(&mut panel, told.sweep, told.heaps);
     }
     if let Some(submission) = figures.line {
-        panel.rank(RANKS[1]);
+        panel.rank(RANKS[2]);
         let frame = figures.frame.unwrap_or(second.frame);
         line(&mut panel, &submission, frame, told.asked);
     }
@@ -856,30 +912,30 @@ pub(super) fn panel(figures: &Figures, beside: &[String]) -> Panel {
         || told.landings.is_some()
         || told.relay.is_some()
     {
-        panel.rank(RANKS[6]);
+        panel.rank(RANKS[7]);
         off_line(&mut panel, told);
     }
     if let Some(two) = told.queues {
-        panel.rank(RANKS[3]);
+        panel.rank(RANKS[4]);
         queues(&mut panel, &two);
     }
-    panel.rank(RANKS[5]);
+    panel.rank(RANKS[6]);
     traffic(
         &mut panel,
         &second,
         figures.read,
         (told.sends, told.standing),
     );
-    panel.rank(RANKS[2]);
+    panel.rank(RANKS[3]);
     held(&mut panel, &second, told.workers, told.holds);
-    panel.rank(RANKS[4]);
+    panel.rank(RANKS[5]);
     draws(
         &mut panel,
         &second,
         (told.states, told.staged, told.scratch),
     );
     if let Some(structures) = told.rays {
-        panel.rank(RANKS[7]);
+        panel.rank(RANKS[8]);
         rays(&mut panel, &structures, told.pacing);
     }
     if !beside.iter().any(|shown| shown == "MONITOR") {
@@ -999,6 +1055,7 @@ mod tests {
             told: Told::default(),
             screen: None,
             output: None,
+            card_state: None,
         }
     }
 
@@ -1104,6 +1161,7 @@ mod tests {
         assert_eq!(
             titles,
             [
+                "GPU",
                 "WHERE MEMORY GOES",
                 "SUBMISSION LINE",
                 "TRAFFIC",
@@ -1219,54 +1277,32 @@ mod tests {
 
     /// The groups go in their order when the panel must be shorter: the
     /// picture first, then the ray tracing, the work off the line, the
-    /// traffic, the draws, the two queues, what held a frame, the line and
-    /// the memory, never the frame's split nor Ravana's name.
+    /// traffic, the draws, the two queues, what held a frame, the line, the
+    /// card's clocks and the memory, never the frame's split nor Ravana's
+    /// name.
     #[test]
     fn ranks_its_groups() {
         let panel = panel(&told_figures(), &[]);
-        assert_eq!(
-            titles(&panel),
-            [
-                "WHERE MEMORY GOES",
-                "SUBMISSION LINE",
-                "OFF THE LINE",
-                "ASYNC COMPUTE",
-                "TRAFFIC",
-                "HELD",
-                "DRAWS",
-                "RT STRUCTURES",
-                "PICTURE"
-            ]
-        );
-        assert_eq!(panel.least_useful(), 9);
-        assert_eq!(
-            titles(&panel.without(9)),
-            [
-                "WHERE MEMORY GOES",
-                "SUBMISSION LINE",
-                "OFF THE LINE",
-                "ASYNC COMPUTE",
-                "TRAFFIC",
-                "HELD",
-                "DRAWS",
-                "RT STRUCTURES"
-            ]
-        );
+        let all = [
+            "GPU",
+            "WHERE MEMORY GOES",
+            "SUBMISSION LINE",
+            "OFF THE LINE",
+            "ASYNC COMPUTE",
+            "TRAFFIC",
+            "HELD",
+            "DRAWS",
+            "RT STRUCTURES",
+            "PICTURE",
+        ];
+        assert_eq!(titles(&panel), all);
+        assert_eq!(panel.least_useful(), 10);
+        assert_eq!(titles(&panel.without(10)), all[..9]);
+        assert_eq!(titles(&panel.without(9)), all[..8]);
         assert_eq!(
             titles(&panel.without(8)),
             [
-                "WHERE MEMORY GOES",
-                "SUBMISSION LINE",
-                "OFF THE LINE",
-                "ASYNC COMPUTE",
-                "TRAFFIC",
-                "HELD",
-                "DRAWS"
-            ]
-        );
-        assert_eq!(
-            titles(&panel.without(7)),
-            [
+                "GPU",
                 "WHERE MEMORY GOES",
                 "SUBMISSION LINE",
                 "ASYNC COMPUTE",
@@ -1276,8 +1312,9 @@ mod tests {
             ]
         );
         assert_eq!(
-            titles(&panel.without(5)),
+            titles(&panel.without(6)),
             [
+                "GPU",
                 "WHERE MEMORY GOES",
                 "SUBMISSION LINE",
                 "ASYNC COMPUTE",
@@ -1285,9 +1322,10 @@ mod tests {
             ]
         );
         assert_eq!(
-            titles(&panel.without(3)),
-            ["WHERE MEMORY GOES", "SUBMISSION LINE"]
+            titles(&panel.without(4)),
+            ["GPU", "WHERE MEMORY GOES", "SUBMISSION LINE"]
         );
+        assert_eq!(titles(&panel.without(3)), ["GPU", "WHERE MEMORY GOES"]);
         assert_eq!(titles(&panel.without(2)), ["WHERE MEMORY GOES"]);
         let shortest = panel.without(1);
         assert_eq!(titles(&shortest), Vec::<String>::new());
@@ -1296,6 +1334,61 @@ mod tests {
             Some(Row::Foot { left, .. }) if joined(left) == ravana_core::panel::BRAND
         ));
         assert_eq!(joined(right_of(&shortest, "FRAME TIME")), "40.0 MS");
+    }
+
+    /// The card's clocks, heat and power read as its driver told them: the
+    /// graphics clock with the memory clock dim after it, the degrees, the
+    /// watts drawn of the limit, and what holds the clocks down named in
+    /// ember, NONE where nothing does; each row a dash where the driver
+    /// told nothing, as on cards not NVIDIA's.
+    #[test]
+    fn shows_the_card_clocks_heat_and_power() {
+        let held = Figures {
+            card_state: Some(scenes::card_state()),
+            ..figures()
+        };
+        let shown = panel(&held, &[]);
+        let read = |title: &str| {
+            (
+                joined(right_of(&shown, title)),
+                right_of(&shown, title)[0].colour,
+            )
+        };
+        assert_eq!(
+            read("CLOCK"),
+            (String::from("2130 MHZ · 12001 MHZ MEM"), VALUE)
+        );
+        assert_eq!(right_of(&shown, "CLOCK")[1].colour, DIM);
+        assert_eq!(read("TEMP"), (String::from("87 C"), VALUE));
+        assert_eq!(read("POWER"), (String::from("115 W OF 115 W"), VALUE));
+        assert_eq!(
+            read("THROTTLED BY"),
+            (String::from("POWER, HEAT, SLOWDOWN"), EMBER)
+        );
+        let mut cool = scenes::card_state();
+        cool.reasons = Some(ravana_sys::nvml::Reasons(0x1));
+        cool.limit_milliwatts = None;
+        let cool = panel(
+            &Figures {
+                card_state: Some(cool),
+                ..figures()
+            },
+            &[],
+        );
+        assert_eq!(joined(right_of(&cool, "THROTTLED BY")), "NONE");
+        assert_eq!(right_of(&cool, "THROTTLED BY")[0].colour, VALUE);
+        assert_eq!(joined(right_of(&cool, "POWER")), "115 W");
+        let blank = panel(&figures(), &[]);
+        for title in ["CLOCK", "TEMP", "POWER", "THROTTLED BY"] {
+            assert_eq!(
+                (
+                    joined(right_of(&blank, title)),
+                    right_of(&blank, title)[0].colour
+                ),
+                (String::from("-"), DIM),
+                "{title}"
+            );
+        }
     }
 
     /// How the room is kept as its lines told it, under where memory goes:

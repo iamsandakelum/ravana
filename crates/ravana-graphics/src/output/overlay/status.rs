@@ -293,6 +293,7 @@ fn limit(panel: &mut Panel, sources: &Sources<'_>) {
         ram: figures.ram,
         drawn,
         relay: sources.relay,
+        held: figures.card_state.and_then(|state| state.reasons),
     };
     let Some((limit, cut)) = judge(&inputs) else {
         panel.row("LIMIT", dash());
@@ -831,6 +832,7 @@ mod tests {
             left: 0,
             warming: None,
             screen: None,
+            card_state: None,
         }
     }
 

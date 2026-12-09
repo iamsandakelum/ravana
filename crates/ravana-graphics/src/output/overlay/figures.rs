@@ -7,7 +7,8 @@
 //! engines left out as Ravana's keep-awake work runs on a compute engine
 //! of its own and would show the card busy however idle the frames leave
 //! it, the card memory each of Ravana's pools holds from its own counters,
-//! the pipelines left to make and the records the warm beside the game has
+//! the card's clocks, heat and power as its driver last told them, the
+//! pipelines left to make and the records the warm beside the game has
 //! left, read from its file once a second, and once, the machine: the
 //! console and the game's build, the processor's cores, clock and threads,
 //! the memory and its modules, and the card. While the full panel or the
@@ -20,6 +21,7 @@ use std::time::Instant;
 use ravana_sys::cpu::Times;
 use ravana_sys::machine::Modules;
 use ravana_sys::memory::MemoryStatus;
+use ravana_sys::nvml::Reading;
 use windows::Win32::Graphics::Dxgi::IDXGIAdapter3;
 
 use super::extended::{Line, Second};
@@ -613,6 +615,9 @@ pub(super) struct Figures {
     pub warming: Option<u64>,
     /// The display frames go to, as the route last looked at it.
     pub screen: Option<super::screen::Screen>,
+    /// The card's clocks, heat and power as its driver last told them;
+    /// none on cards not NVIDIA's.
+    pub card_state: Option<Reading>,
 }
 
 /// The file in the pipelines folder the warm beside the game keeps the
@@ -670,6 +675,7 @@ pub(super) fn gather(card: &mut Card, now: Instant) -> Figures {
         left: crate::pipeline::build_queue::left_to_make(),
         warming: warming_left(),
         screen: super::screen::told(),
+        card_state: crate::output::card_state::latest(),
     }
 }
 

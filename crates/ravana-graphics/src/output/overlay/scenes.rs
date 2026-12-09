@@ -3,11 +3,13 @@
 //! most of each frame, on the reference laptop, its card's memory over its
 //! budget, with every figure the lines tell filled in: the line's thread by
 //! kind, the questions asked ahead, the two queues, the sends ahead, the
-//! holds, the scratch slots, the clamps' buffers, the work off the line
-//! and the ray-tracing structures built on the host.
+//! holds, the scratch slots, the clamps' buffers, the work off the line,
+//! the ray-tracing structures built on the host and the card's clocks,
+//! heat and power, held down by all three of the driver's reasons.
 
 use ravana_sys::machine::Modules;
 use ravana_sys::memory::MemoryStatus;
+use ravana_sys::nvml::{Reading, Reasons};
 
 use super::extended::{self, Line, PART_NAMES, Second};
 use super::figures::{Figures, Lists, Machine, Memory, Pool, Preparing};
@@ -214,6 +216,21 @@ pub(super) fn figures() -> Figures {
         left: 0,
         warming: None,
         screen: Some(screen()),
+        card_state: Some(card_state()),
+    }
+}
+
+/// The card at a hot moment: its clock at 2130 MHz and its memory's at
+/// 12001, 87 degrees, at its 115 W limit, its clocks held for power, for
+/// heat and by the hardware's slowdown.
+pub(super) const fn card_state() -> Reading {
+    Reading {
+        clock: Some(2_130),
+        memory_clock: Some(12_001),
+        celsius: Some(87),
+        milliwatts: Some(115_000),
+        limit_milliwatts: Some(115_000),
+        reasons: Some(Reasons(0x4 | 0x8 | 0x20)),
     }
 }
 
@@ -318,6 +335,7 @@ pub(super) fn more_beside(beside: &[String]) -> Panel {
         told: told(),
         screen: Some(screen()),
         output: Some((2_560, 1_600)),
+        card_state: Some(card_state()),
     };
     extended::panel(&figures, beside)
 }
