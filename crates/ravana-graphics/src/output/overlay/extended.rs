@@ -741,7 +741,9 @@ fn draws(
 /// lag to their signals; the line's milliseconds a frame waiting while
 /// the flights held as many lists as it lets fly; and those it waited for
 /// them to land for the sweep, with the objects let go and not dropped
-/// yet. Milliseconds over [`OFF_LONG_MS`] are ember.
+/// yet. Milliseconds over [`OFF_LONG_MS`] are ember. Last come the audio
+/// workers' busy milliseconds a second and the DSP blocks they completed
+/// late, ember with any, when reported.
 fn off_line(panel: &mut Panel, told: &Told) {
     panel.heading("OFF THE LINE");
     let tone = |ms: f64| if ms > OFF_LONG_MS { EMBER } else { VALUE };
@@ -804,6 +806,17 @@ fn off_line(panel: &mut Panel, told: &Told) {
         right
     });
     panel.row("SWEEP WAITS", sweep);
+    if let Some(audio) = told.audio {
+        let colour = if audio.late >= 1.0 { EMBER } else { VALUE };
+        panel.row(
+            "AUDIO WORKERS",
+            value(
+                &format!("{:.1}", audio.ms),
+                colour,
+                &format!(" MS A SECOND · {} LATE", count(audio.late)),
+            ),
+        );
+    }
 }
 
 /// Adds the title's ray-tracing structures built on the host: the most
@@ -876,6 +889,7 @@ pub(super) fn panel(figures: &Figures, beside: &[String]) -> Panel {
         || told.passes.is_some()
         || told.landings.is_some()
         || told.relay.is_some()
+        || told.audio.is_some()
     {
         panel.rank(RANKS[6]);
         off_line(&mut panel, told);
@@ -927,7 +941,7 @@ mod tests {
         CRIMSON, DIM, EMBER, GOLD, LABEL, Line as Row, MAROON, Panel, SAND, Span, VALUE, label_of,
     };
     use crate::output::overlay::scenes;
-    use crate::output::overlay::told::{Console, Told};
+    use crate::output::overlay::told::{AudioWork, Console, Told};
     use crate::video::VideoMemory;
 
     /// The text of `spans`, joined.
@@ -1474,6 +1488,31 @@ mod tests {
         assert_eq!(joined(right_of(&one, "RELAY LANDING")), "-");
         assert_eq!(joined(right_of(&one, "SWEEP WAITS")), "-");
         assert!(!titles(&panel(&figures(), &[])).contains(&String::from("OFF THE LINE")));
+    }
+
+    /// The audio workers' row closes the work off the line: busy
+    /// milliseconds a second and late DSP blocks, ember with any late. The
+    /// group shows with the audio workers alone.
+    #[test]
+    fn shows_the_audio_workers() {
+        let told = panel(&told_figures(), &[]);
+        assert_eq!(
+            joined(right_of(&told, "AUDIO WORKERS")),
+            "312.0 MS A SECOND · 0 LATE"
+        );
+        assert_eq!(right_of(&told, "AUDIO WORKERS")[0].colour, VALUE);
+        let mut alone = figures();
+        alone.told.audio = Some(AudioWork {
+            ms: 40.5,
+            late: 3.0,
+        });
+        let alone = panel(&alone, &[]);
+        assert!(titles(&alone).contains(&String::from("OFF THE LINE")));
+        assert_eq!(
+            joined(right_of(&alone, "AUDIO WORKERS")),
+            "40.5 MS A SECOND · 3 LATE"
+        );
+        assert_eq!(right_of(&alone, "AUDIO WORKERS")[0].colour, EMBER);
     }
 
     /// What the lines beside the meter's told: a bar of the line thread's
