@@ -104,8 +104,9 @@ fn base(seat: Seat) -> Layer {
 /// The context `signals` give, Ravana's own text entry and menu first:
 /// the map over the pause menu; menus on the front end, with no player,
 /// paused, or with the pause menu or a shop shown; the wheel over the
-/// base layer; for modal screens and further pauses a soft menu, with the
-/// dialog's keys over the base layer.
+/// base layer, else the phone while its screen shows; for modal screens
+/// and further pauses a soft menu, with the dialog's keys over the base
+/// layer when nothing else is.
 #[must_use]
 pub fn derive(signals: &Signals, text_entry: bool, overlay: bool) -> Context {
     let exclusive = |layer| Context {
@@ -132,6 +133,8 @@ pub fn derive(signals: &Signals, text_entry: bool, overlay: bool) -> Context {
     let soft_menu = !signals.quick_select && (signals.modal || signals.extra_pause);
     let overlay = if signals.quick_select {
         Some(Layer::Wheel)
+    } else if signals.cellphone {
+        Some(Layer::Phone)
     } else {
         soft_menu.then_some(Layer::Dialog)
     };
@@ -373,8 +376,9 @@ mod tests {
     }
 
     /// A modal screen and a further pause free the mouse and put the
-    /// dialog's keys over the base layer; the phone, the home menu and the
-    /// credits change nothing yet.
+    /// dialog's keys over the base layer, the phone's screen puts the
+    /// phone's keys there, and the home menu and the credits change nothing
+    /// yet.
     #[test]
     fn dialogs_take_accept_and_back() {
         for signals in [
@@ -394,11 +398,17 @@ mod tests {
             );
             assert!(context.soft_menu);
         }
-        for signals in [
-            Signals {
+        let phone = derive(
+            &Signals {
                 cellphone: true,
                 ..playing()
             },
+            false,
+            false,
+        );
+        assert_eq!(phone.stack, Stack::Base(Layer::OnFoot, Some(Layer::Phone)));
+        assert!(!phone.soft_menu);
+        for signals in [
             Signals {
                 home_menu: true,
                 ..playing()

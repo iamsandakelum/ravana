@@ -141,8 +141,8 @@ const PHONE: &[(&str, &[&str])] = &[
     ("back", &["Backspace", "Esc", "Mouse2"]),
     ("option", &["Space", "Mouse3"]),
     ("extra", &["Delete"]),
-    ("up", &["Up"]),
-    ("down", &["Down"]),
+    ("up", &["Up", "WheelUp"]),
+    ("down", &["Down", "WheelDown"]),
     ("left", &["Left"]),
     ("right", &["Right"]),
 ];
