@@ -2504,8 +2504,10 @@ fn slow_of(text: &str) -> HashMap<String, (u32, u32)> {
 /// Ravana's own environment, as `set` says of each, does not set, so that
 /// the warm builds what the game runs.
 fn warm_environment(config: &Config, set: impl Fn(&str) -> bool) -> Vec<(&'static str, String)> {
-    let (series, dlss, card_bytes) = crate::run::dlss_facts(config);
-    crate::run::unset(config.graphics.environment(series, dlss, card_bytes), set)
+    crate::run::unset(
+        config.graphics.environment(crate::run::card_facts(config)),
+        set,
+    )
 }
 
 /// A process of the image telling the keys of the records of `shared`'s

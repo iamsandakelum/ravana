@@ -822,6 +822,34 @@ impl RtxSeries {
     }
 }
 
+/// Whether `name`, a card's name as Windows gives it, is an AMD card's: it
+/// says Radeon, or AMD as a word of its own, as no other maker's does.
+pub fn amd_card(name: &str) -> bool {
+    let name = name.to_ascii_uppercase();
+    name.contains("RADEON")
+        || name
+            .split(|letter: char| !letter.is_ascii_alphanumeric())
+            .any(|word| word == "AMD")
+}
+
+/// What the upscaling left to Ravana is chosen by: the card's RTX series,
+/// whether it is an AMD card, its own memory in bytes, 0 when not known,
+/// and whether DLSS's and AMD FSR's files are here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct CardFacts {
+    /// The card's RTX series, which DLSS and its frame generation follow.
+    pub series: RtxSeries,
+    /// Whether the card is an AMD card, which Ravana's choice takes AMD FSR
+    /// on.
+    pub amd: bool,
+    /// The card's own memory in bytes; zero when not known.
+    pub memory: u64,
+    /// Whether DLSS's files are here.
+    pub dlss: bool,
+    /// Whether AMD FSR's files are here.
+    pub fsr: bool,
+}
+
 /// The model DLSS rebuilds the picture with, one of NVIDIA's presets:
 /// DLSS's own choice for each mode, or one named by its letter. M, the
 /// second-generation transformer, is the sharpest; it is cheap on RTX 40
@@ -936,17 +964,27 @@ pub struct Graphics {
     pub frame_generation: FrameGeneration,
 }
 
-/// The upscaling Ravana chooses where none is set: on an NVIDIA RTX card,
-/// `rtx`, whose DLSS files are here, `dlss`, DLSS Performance where the
-/// card has under 12 GB of its own, `card_bytes`, and DLSS Balanced from
-/// 12 GB on or where its memory is not known, 0; else the game's own.
-pub(crate) const fn auto_upscaling(rtx: bool, dlss: bool, card_bytes: u64) -> Upscaling {
-    if !(rtx && dlss) {
-        Upscaling::Game
-    } else if small_card(card_bytes) {
-        Upscaling::Dlss(DlssMode::Performance)
+/// The upscaling Ravana chooses on `card` where none is set: DLSS on an
+/// NVIDIA RTX card whose DLSS files are here and AMD FSR on an AMD card
+/// whose FSR files are here, each in Performance where the card has under
+/// 12 GB of its own and in Balanced from 12 GB on or where its memory is
+/// not known, 0; else the game's own.
+pub(crate) const fn auto_upscaling(card: CardFacts) -> Upscaling {
+    let small = small_card(card.memory);
+    if card.series.rtx() && card.dlss {
+        Upscaling::Dlss(if small {
+            DlssMode::Performance
+        } else {
+            DlssMode::Balanced
+        })
+    } else if card.amd && card.fsr {
+        Upscaling::Fsr(if small {
+            FsrMode::Performance
+        } else {
+            FsrMode::Balanced
+        })
     } else {
-        Upscaling::Dlss(DlssMode::Balanced)
+        Upscaling::Game
     }
 }
 
@@ -1009,20 +1047,15 @@ fn dark_share<'de, D: serde::Deserializer<'de>>(reader: D) -> Result<Option<f32>
 }
 
 impl Graphics {
-    /// The upscaling a start runs with these settings on a card of
-    /// `series` with `card_bytes` of its own, 0 when not known: the one
-    /// set, else Ravana's choice, on an NVIDIA RTX card whose DLSS files are
-    /// here, `dlss`, DLSS Performance under 12 GB and Balanced from 12 GB
-    /// on or with its memory not known, and the game's own otherwise.
-    pub const fn upscaling_runs(
-        &self,
-        series: RtxSeries,
-        dlss: bool,
-        card_bytes: u64,
-    ) -> Upscaling {
+    /// The upscaling a start runs with these settings on `card`: the one
+    /// set, else Ravana's choice, DLSS on an NVIDIA RTX card whose DLSS
+    /// files are here and AMD FSR on an AMD card whose FSR files are here,
+    /// in Performance under 12 GB and Balanced from 12 GB on or with its
+    /// memory not known, and the game's own otherwise.
+    pub const fn upscaling_runs(&self, card: CardFacts) -> Upscaling {
         match self.upscaling {
             Some(upscaling) => upscaling,
-            None => auto_upscaling(series.rtx(), dlss, card_bytes),
+            None => auto_upscaling(card),
         }
     }
 
@@ -1057,15 +1090,9 @@ impl Graphics {
     /// settings, with their values: the card's memory when it is limited,
     /// and spec 15's three, the sharpening and the dark areas' share always,
     /// so the game never falls back on a default of its own, the upscaling,
-    /// DLSS's model, the sharpening and frame generation as a card of
-    /// `series` with `card_bytes` of its own, 0 when not known, and with
-    /// DLSS's files here or not, `dlss`, runs them.
-    pub fn environment(
-        &self,
-        series: RtxSeries,
-        dlss: bool,
-        card_bytes: u64,
-    ) -> Vec<(&'static str, String)> {
+    /// DLSS's model, the sharpening and frame generation as `card` runs
+    /// them.
+    pub fn environment(&self, card: CardFacts) -> Vec<(&'static str, String)> {
         let mut variables: Vec<(&'static str, String)> = self
             .vram_limit
             .mebibytes()
@@ -1076,18 +1103,16 @@ impl Graphics {
             ("RAVANA_RAY_TRACING", self.ray_tracing.key().to_owned()),
             (
                 "RAVANA_UPSCALING",
-                self.upscaling_runs(series, dlss, card_bytes)
-                    .key()
-                    .to_owned(),
+                self.upscaling_runs(card).key().to_owned(),
             ),
             ("RAVANA_SHARPENING", self.sharpening_runs().to_string()),
             (
                 "RAVANA_FRAME_GENERATION",
-                self.frames_runs(series).key().to_owned(),
+                self.frames_runs(card.series).key().to_owned(),
             ),
             (
                 "RAVANA_DLSS_PRESET",
-                self.model_runs(series).key().to_owned(),
+                self.model_runs(card.series).key().to_owned(),
             ),
             (
                 "RAVANA_TEXTURE_DETAIL",
@@ -1111,8 +1136,9 @@ impl Graphics {
 #[cfg(test)]
 mod tests {
     use super::{
-        DlssMode, DlssModel, FrameGeneration, FrameKind, FsrMode, Graphics, RayTracing, RtxSeries,
-        Sharpening, TextureDetail, Upscaling, VramLimit, auto_upscaling, on_grid, small_card,
+        CardFacts, DlssMode, DlssModel, FrameGeneration, FrameKind, FsrMode, Graphics, RayTracing,
+        RtxSeries, Sharpening, TextureDetail, Upscaling, VramLimit, amd_card, auto_upscaling,
+        on_grid, small_card,
     };
 
     /// Limits parse from `auto` and numbers of gigabytes in range only.
@@ -1212,7 +1238,11 @@ mod tests {
         assert!((saved.sharpening_runs() - 0.75).abs() < f32::EPSILON);
         let told = |graphics: &Graphics, series: RtxSeries, dlss: bool| {
             graphics
-                .environment(series, dlss, 0)
+                .environment(CardFacts {
+                    series,
+                    dlss,
+                    ..CardFacts::default()
+                })
                 .into_iter()
                 .find(|(variable, _)| *variable == "RAVANA_SHARPENING")
                 .map(|(_, value)| value)
@@ -1269,26 +1299,43 @@ mod tests {
     /// are here is DLSS Performance on an 8 GB laptop card and an 11 GB one,
     /// and DLSS Balanced on a 12 GB card, one whose memory reads a little
     /// under 12 GB, a larger one or one whose memory is not known; the
-    /// game's own on one whose files are not, or on any other card; one set
-    /// wins on every card, and the game's process is told what runs.
+    /// game's own on one whose files are not, AMD FSR's changing nothing,
+    /// or on a card that is not an RTX card; one set wins on every card, and
+    /// the game's process is told what runs.
     #[test]
     fn upscaling_left_to_ravana() {
         let performance = Upscaling::Dlss(DlssMode::Performance);
         let balanced = Upscaling::Dlss(DlssMode::Balanced);
-        assert_eq!(auto_upscaling(true, true, 8 << 30), performance);
-        assert_eq!(auto_upscaling(true, true, 11 << 30), performance);
-        assert_eq!(auto_upscaling(true, true, 12 << 30), balanced);
-        assert_eq!(auto_upscaling(true, true, (12 << 30) - (6 << 20)), balanced);
-        assert_eq!(auto_upscaling(true, true, 16 << 30), balanced);
-        assert_eq!(auto_upscaling(true, true, 0), balanced);
-        assert_eq!(auto_upscaling(true, false, 8 << 30), Upscaling::Game);
-        assert_eq!(auto_upscaling(false, true, 8 << 30), Upscaling::Game);
-        assert_eq!(auto_upscaling(false, false, 0), Upscaling::Game);
+        let rtx = |dlss: bool, memory: u64| CardFacts {
+            series: RtxSeries::Fifty,
+            memory,
+            dlss,
+            ..CardFacts::default()
+        };
+        assert_eq!(auto_upscaling(rtx(true, 8 << 30)), performance);
+        assert_eq!(auto_upscaling(rtx(true, 11 << 30)), performance);
+        assert_eq!(auto_upscaling(rtx(true, 12 << 30)), balanced);
+        assert_eq!(auto_upscaling(rtx(true, (12 << 30) - (6 << 20))), balanced);
+        assert_eq!(auto_upscaling(rtx(true, 16 << 30)), balanced);
+        assert_eq!(auto_upscaling(rtx(true, 0)), balanced);
+        assert_eq!(auto_upscaling(rtx(false, 8 << 30)), Upscaling::Game);
+        assert_eq!(
+            auto_upscaling(CardFacts {
+                fsr: true,
+                ..rtx(false, 8 << 30)
+            }),
+            Upscaling::Game
+        );
         assert!(small_card(8 << 30) && !small_card(12 << 30) && !small_card(0));
         let left = Graphics::default();
         let told = |graphics: &Graphics, series: RtxSeries, dlss: bool, card_bytes: u64| {
             graphics
-                .environment(series, dlss, card_bytes)
+                .environment(CardFacts {
+                    series,
+                    memory: card_bytes,
+                    dlss,
+                    ..CardFacts::default()
+                })
                 .into_iter()
                 .find(|(variable, _)| *variable == "RAVANA_UPSCALING")
                 .map(|(_, value)| value)
@@ -1317,10 +1364,7 @@ mod tests {
             upscaling: Some(Upscaling::Game),
             ..Graphics::default()
         };
-        assert_eq!(
-            game.upscaling_runs(RtxSeries::Fifty, true, 8 << 30),
-            Upscaling::Game
-        );
+        assert_eq!(game.upscaling_runs(rtx(true, 8 << 30)), Upscaling::Game);
         let quality = Graphics {
             upscaling: Some(Upscaling::Dlss(DlssMode::Quality)),
             ..Graphics::default()
@@ -1333,6 +1377,58 @@ mod tests {
             told(&quality, RtxSeries::None, false, 0).as_deref(),
             Some("dlss-quality")
         );
+    }
+
+    /// Left to Ravana, the upscaling on an AMD card whose FSR files are here
+    /// is AMD FSR by DLSS's sizes, Performance on an 8 GB card and an 11 GB
+    /// one and Balanced on a 12 GB card, one whose memory reads a little
+    /// under 12 GB, a larger one or one whose memory is not known; the
+    /// game's own on one whose FSR files are not here, DLSS's changing
+    /// nothing, and on a card of another maker whatever files are here; one
+    /// set wins, and the game's process is told what runs.
+    #[test]
+    fn upscaling_left_to_ravana_on_an_amd_card() {
+        let amd = |fsr: bool, memory: u64| CardFacts {
+            amd: true,
+            memory,
+            fsr,
+            ..CardFacts::default()
+        };
+        let performance = Upscaling::Fsr(FsrMode::Performance);
+        let balanced = Upscaling::Fsr(FsrMode::Balanced);
+        assert_eq!(auto_upscaling(amd(true, 8 << 30)), performance);
+        assert_eq!(auto_upscaling(amd(true, 11 << 30)), performance);
+        assert_eq!(auto_upscaling(amd(true, 12 << 30)), balanced);
+        assert_eq!(auto_upscaling(amd(true, (12 << 30) - (6 << 20))), balanced);
+        assert_eq!(auto_upscaling(amd(true, 16 << 30)), balanced);
+        assert_eq!(auto_upscaling(amd(true, 0)), balanced);
+        assert_eq!(auto_upscaling(amd(false, 8 << 30)), Upscaling::Game);
+        assert_eq!(
+            auto_upscaling(CardFacts {
+                dlss: true,
+                ..amd(false, 16 << 30)
+            }),
+            Upscaling::Game
+        );
+        let other = CardFacts {
+            memory: 16 << 30,
+            dlss: true,
+            fsr: true,
+            ..CardFacts::default()
+        };
+        assert_eq!(auto_upscaling(other), Upscaling::Game);
+        let left = Graphics::default();
+        for (memory, key) in [(8 << 30, "fsr-performance"), (16 << 30, "fsr-balanced")] {
+            assert!(
+                left.environment(amd(true, memory))
+                    .contains(&("RAVANA_UPSCALING", String::from(key)))
+            );
+        }
+        let game = Graphics {
+            upscaling: Some(Upscaling::Game),
+            ..Graphics::default()
+        };
+        assert_eq!(game.upscaling_runs(amd(true, 8 << 30)), Upscaling::Game);
     }
 
     /// A card's name tells its series, desktop and laptop alike: RTX 50 and
@@ -1364,6 +1460,31 @@ mod tests {
         assert!(RtxSeries::Older.rtx() && !RtxSeries::None.rtx());
     }
 
+    /// An AMD card is told by its name, Radeon or AMD as a word of its own,
+    /// desktop, laptop and workstation cards alike, in any case; NVIDIA's
+    /// and Intel's names, and a word that only holds the letters, are not.
+    #[test]
+    fn amd_cards_by_name() {
+        for name in [
+            "AMD Radeon RX 9070 XT",
+            "AMD Radeon RX 7900 XTX",
+            "AMD Radeon(TM) RX 6800M",
+            "Radeon RX 580 Series",
+            "amd radeon pro w7900",
+            "AMD FirePro W9100",
+        ] {
+            assert!(amd_card(name), "{name}");
+        }
+        for name in [
+            "NVIDIA GeForce RTX 5070 Laptop GPU",
+            "Intel(R) Arc(TM) A770 Graphics",
+            "CAMDEN Display Adapter",
+            "",
+        ] {
+            assert!(!amd_card(name), "{name}");
+        }
+    }
+
     /// Left to Ravana, DLSS's model is M on an RTX 40 or 50 and DLSS's own
     /// on an RTX 20 or 30 and any other card, and the game is told it; a
     /// model set wins on every card; `auto` leaves it to Ravana, letters
@@ -1380,7 +1501,11 @@ mod tests {
         assert_eq!(left.model_runs(RtxSeries::None), DlssModel::Default);
         let told = |graphics: &Graphics, series: RtxSeries| {
             graphics
-                .environment(series, true, 0)
+                .environment(CardFacts {
+                    series,
+                    dlss: true,
+                    ..CardFacts::default()
+                })
                 .into_iter()
                 .find(|(variable, _)| *variable == "RAVANA_DLSS_PRESET")
                 .map(|(_, value)| value)
@@ -1438,10 +1563,14 @@ mod tests {
             ..Graphics::default()
         };
         let told = |series: RtxSeries| {
-            six.environment(series, true, 0)
-                .into_iter()
-                .find(|(variable, _)| *variable == "RAVANA_FRAME_GENERATION")
-                .map(|(_, value)| value)
+            six.environment(CardFacts {
+                series,
+                dlss: true,
+                ..CardFacts::default()
+            })
+            .into_iter()
+            .find(|(variable, _)| *variable == "RAVANA_FRAME_GENERATION")
+            .map(|(_, value)| value)
         };
         assert_eq!(told(RtxSeries::Forty).as_deref(), Some("dlss-2x"));
         assert_eq!(told(RtxSeries::Fifty).as_deref(), Some("dlss-6x"));
@@ -1669,7 +1798,11 @@ mod tests {
             frame_generation: FrameGeneration::Dlss2x,
         };
         assert_eq!(
-            graphics.environment(RtxSeries::Forty, true, 0),
+            graphics.environment(CardFacts {
+                series: RtxSeries::Forty,
+                dlss: true,
+                ..CardFacts::default()
+            }),
             vec![
                 ("RAVANA_VRAM_BUDGET_MB", String::from("6144")),
                 ("RAVANA_RAY_TRACING", String::from("hardware")),
@@ -1682,7 +1815,7 @@ mod tests {
             ]
         );
         assert_eq!(
-            Graphics::default().environment(RtxSeries::None, false, 0),
+            Graphics::default().environment(CardFacts::default()),
             vec![
                 ("RAVANA_RAY_TRACING", String::from("off")),
                 ("RAVANA_UPSCALING", String::from("game")),
@@ -1699,7 +1832,7 @@ mod tests {
         };
         assert!(
             brighter
-                .environment(RtxSeries::None, false, 0)
+                .environment(CardFacts::default())
                 .contains(&("RAVANA_AMBIENT", String::from("1.3")))
         );
     }

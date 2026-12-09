@@ -129,6 +129,7 @@ impl<'a> Here<'a> {
             routes: Some(&self.pc.routes),
             card_memory: self.pc.card_memory,
             series: self.pc.series(),
+            amd: self.pc.amd(),
             known: self.known,
             structures: false,
             dlss: self.kept.contains(&Extra::Dlss),

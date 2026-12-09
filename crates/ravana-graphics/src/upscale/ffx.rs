@@ -637,6 +637,27 @@ pub fn pinned(
         .cloned()
 }
 
+/// The versions of `offered`, each with its identity, newest first, an
+/// upscaler is made with in turn on an AMD card: the one a pin's `text`
+/// names, then the newest FSR 4, which the card and the files offer
+/// together, then the newest 3.1, each once.
+pub fn upscaler_order(offered: &[(u64, String)], text: Option<&str>) -> Vec<(u64, String)> {
+    let mut order: Vec<(u64, String)> = Vec::new();
+    for found in [
+        pinned(offered, text, true),
+        pinned(offered, Some("4"), true),
+        pinned(offered, Some("3.1"), true),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if order.iter().all(|(id, _)| *id != found.0) {
+            order.push(found);
+        }
+    }
+    order
+}
+
 /// The versions `api` offers on `device` of the effect made by
 /// `create_kind`, each with its identity, newest first.
 pub fn offered(api: &Api, device: &ID3D12Device, create_kind: u64) -> Vec<(u64, String)> {

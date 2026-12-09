@@ -372,6 +372,41 @@ fn pins_name_their_versions() {
     assert_eq!(id(None, true), None);
 }
 
+/// On an AMD card an upscaler is made with the version a pin names first,
+/// then the newest FSR 4 the card and the files offer, then the newest 3.1,
+/// each once; a card offered no FSR 4 goes to 3.1 at once, and nothing is
+/// tried where nothing is offered.
+#[test]
+fn upscalers_take_fsr_4_then_3_1() {
+    let offered = |names: &[&str]| -> Vec<(u64, String)> {
+        (0_u64..)
+            .zip(names)
+            .map(|(id, name)| (id, (*name).to_owned()))
+            .collect()
+    };
+    let names = |order: Vec<(u64, String)>| -> Vec<String> {
+        order.into_iter().map(|(_, name)| name).collect()
+    };
+    let rdna = offered(&["4.1.2", "4.0.3", "3.1.5", "3.1.4"]);
+    assert_eq!(
+        names(super::upscaler_order(&rdna, None)),
+        ["4.1.2", "3.1.5"]
+    );
+    assert_eq!(
+        names(super::upscaler_order(&rdna, Some("3.1.4"))),
+        ["3.1.4", "4.1.2", "3.1.5"]
+    );
+    assert_eq!(
+        names(super::upscaler_order(&rdna, Some("4.1"))),
+        ["4.1.2", "3.1.5"]
+    );
+    let other = offered(&["3.1.5", "3.1.4"]);
+    assert_eq!(names(super::upscaler_order(&other, None)), ["3.1.5"]);
+    assert_eq!(names(super::upscaler_order(&other, Some("4"))), ["3.1.5"]);
+    let none: [(u64, String); 0] = [];
+    assert_eq!(super::upscaler_order(&[], None), none);
+}
+
 /// The exposure switches: the upscaler's own exposure turned on or off in
 /// the game's creation flags, or left as the game asked; the exposure an
 /// upscaling is told only a positive, finite number.

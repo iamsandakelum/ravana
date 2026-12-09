@@ -6,10 +6,12 @@
 
 use std::path::Path;
 
-use ravana_core::graphics::RtxSeries;
+use ravana_core::graphics::{CardFacts, RtxSeries, amd_card};
 use ravana_core::monitor::Monitor;
 use ravana_core::routes::{self, Routes};
 use ravana_d3d::probe;
+
+use crate::get::Extra;
 
 /// This PC, as the settings see it.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -95,6 +97,24 @@ impl Pc {
     pub(crate) fn rtx(&self) -> bool {
         self.series().rtx()
     }
+
+    /// Whether the card is an AMD card, which Ravana's choice of upscaling
+    /// takes AMD FSR on: its name says so, as no other maker's does.
+    pub(crate) fn amd(&self) -> bool {
+        self.card.as_deref().is_some_and(amd_card)
+    }
+
+    /// What the upscaling left to Ravana is chosen by on this PC with the
+    /// downloads `kept` here.
+    pub(crate) fn facts(&self, kept: &[Extra]) -> CardFacts {
+        CardFacts {
+            series: self.series(),
+            amd: self.amd(),
+            memory: self.card_memory,
+            dlss: kept.contains(&Extra::Dlss),
+            fsr: kept.contains(&Extra::Fsr),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -103,6 +123,7 @@ mod tests {
     use ravana_core::routes::{FILE, Route, Routes};
 
     use super::Pc;
+    use crate::get::Extra;
 
     /// A PC with a card of `gigabytes`.
     fn pc(gigabytes: u64) -> Pc {
@@ -167,6 +188,28 @@ mod tests {
         });
         routes.write(&folder.path().join(FILE)).unwrap();
         assert_eq!(Pc::default().with_routes(folder.path()).routes, routes);
+    }
+
+    /// An AMD card is told by its name, desktop and laptop alike, and is no
+    /// RTX card; the facts the upscaling is chosen by follow the card and
+    /// the downloads here.
+    #[test]
+    fn amd_cards_by_name() {
+        let named = |name: &str| Pc {
+            card: Some(String::from(name)),
+            card_memory: 16 << 30,
+            ..Pc::default()
+        };
+        let amd = named("AMD Radeon RX 7900 XTX");
+        assert!(amd.amd() && !amd.rtx());
+        assert!(named("AMD Radeon RX 7600M XT").amd());
+        assert!(!pc(8).amd() && !Pc::default().amd());
+        let facts = amd.facts(&[Extra::Fsr]);
+        assert!(facts.amd && facts.fsr && !facts.dlss);
+        assert_eq!((facts.series, facts.memory), (RtxSeries::None, 16 << 30));
+        let laptop = pc(8).facts(&[Extra::Dlss, Extra::D3d12]);
+        assert!(laptop.dlss && !laptop.fsr && !laptop.amd);
+        assert_eq!(laptop.series, RtxSeries::Fifty);
     }
 
     /// This PC is looked up without a device, and what it finds has a
