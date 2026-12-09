@@ -220,7 +220,7 @@ pub const MODE_FAR: u32 = 512;
 /// the share of the sky a place sees.
 pub const MODE_FLOOR: u32 = 1024;
 
-/// The mode's bit for the steady share of the sky, of sixteen ways.
+/// The mode's bit for the steady share of the sky.
 pub const MODE_STEADY: u32 = 2048;
 
 /// The mode's bit for the game's own light cut to the share of the sky a

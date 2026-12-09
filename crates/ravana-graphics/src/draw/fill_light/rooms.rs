@@ -2067,7 +2067,7 @@ fn shares_moved(host: &Host, steady: bool) -> [f32; 4] {
 /// standing before a low wall under the sky, at the points of the grid
 /// that show the same depth every frame, the share of the sky the lift
 /// reads moves from one frame to the next at most a tenth, and a twentieth
-/// at the 99th hundredth of them (on the card 0.052 and 0.027), where each
+/// at the 99th hundredth of them (on the card 0.042 and 0.028), where each
 /// point's own share of eight ways flips by an eighth and more (0.375 and
 /// 0.25).
 #[test]

@@ -79,7 +79,6 @@
 #define MARCH_FIRST 0.25
 #define MARCH_GROWTH 1.6
 #define SKY_WAYS 8
-#define STEADY_WAYS 16
 #define STEADY_RATE 0.125
 #define STEADY_DEPTH 0.03
 #define STEADY_SAME_METRES 0.5
@@ -1098,8 +1097,8 @@ float facing(float4 turned, float3 toward)
 // more than it lights the eye: near the far clamp the sky's tiles and a
 // far surface's points would otherwise lie side by side. Then the share of
 // the sky the surface the point shows sees, whole for a point on the sky,
-// of STEADY_WAYS ways where the steady share is asked for, else SKY_WAYS,
-// and where covered places are asked for, whether a ceiling stands over it.
+// of SKY_WAYS ways, and where covered places are asked for, whether a
+// ceiling stands over it.
 [RootSignature(SIGNATURE)]
 [numthreads(32, 2, 1)]
 void spread_grid(uint3 node : SV_DispatchThreadID)
@@ -1141,7 +1140,7 @@ void spread_grid(uint3 node : SV_DispatchThreadID)
     grid[first] = float4(red / weights - light.r * heading, light.r);
     grid[first + 1] = float4(green / weights - light.g * heading, light.g);
     grid[first + 2] = float4(blue / weights - light.b * heading, light.b);
-    uint ways = (mode & MODE_STEADY) != 0 ? STEADY_WAYS : SKY_WAYS;
+    uint ways = SKY_WAYS;
     float2 sky = float2(1.0, 0.0);
     if (!here_sky)
     {
