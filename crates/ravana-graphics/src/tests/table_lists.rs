@@ -6,7 +6,9 @@
 //! every list that may have named it before its slot goes back; a call's
 //! words go into the list's upload memory, the same words found again; the
 //! check of a list's staged views keeps one as made afresh and lets one
-//! that differs go.
+//! that differs go; with `RAVANA_STAGED_MIRRORED`, a mirrored slot whose
+//! card view was made from an older record is named by its record's staged
+//! view, and the draw does not make the slot.
 
 use std::ffi::c_void;
 use std::sync::Arc;
@@ -327,4 +329,74 @@ fn checks_let_staged_views_that_differ_go() {
     assert_eq!(again, named);
     assert_eq!(let_go, (0, 1));
     assert_eq!(back, 0);
+}
+
+/// Staged views for mirrored slots, `RAVANA_STAGED_MIRRORED`: records copied
+/// into mirrored slots, the copies left to the rounds, leave those slots'
+/// card views made from older records. With the switch on, a list names the
+/// records' staged views and the draw does not make the slots; with it off
+/// the list names the slots and the draw makes them from their records; and
+/// a list over slots whose card views are made from their records names the
+/// slots with the switch on too.
+#[test]
+fn mirrored_slots_on_older_records_name_staged_views() {
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let Some((views, pc)) = large_heap(host) else {
+        return;
+    };
+    let release: Count = unsafe { method(views, 0x10) };
+    let state = unsafe { Object::<DescriptorHeap>::state(views) };
+    let title = vec![0_u8; 8192 + 256];
+    let start = on_256(&title);
+    let object = buffer(start);
+    write_views(state, (object, start), [20, 21, 22], [23, 24]);
+    crate::descriptor::copy::TESTED.set(true);
+    for to in [40, 60] {
+        let (to, from) = (state.handle(to).unwrap(), state.handle(20).unwrap());
+        unsafe { crate::descriptor::copy::simple(std::ptr::null_mut(), 2, to, from, 0) };
+    }
+    crate::descriptor::copy::TESTED.set(false);
+    let plan = plan_of(&[ResourceKind::Srv, ResourceKind::Srv]);
+    let table_at = |slot: u32| Fresh {
+        handle: state.handle(slot).unwrap() as u64,
+        count: 2,
+        plan: &plan,
+        selected: &[],
+        stores: false,
+    };
+    let key = |slot: u32| {
+        unsafe { record::read(state.handle(slot).unwrap(), VIEW_TAG) }
+            .map_or(0, |(i, g)| u64::from(g) << 32 | u64::from(i))
+    };
+    let title_heaps = [views.expose_provenance(), 0];
+    let mut named = Vec::new();
+    for (mirrored, slot) in [(true, 40), (false, 60), (true, 60)] {
+        crate::descriptor::staged::MIRRORED_TESTED.set(mirrored);
+        let mut list = HostList::fresh(host).unwrap();
+        let words = CardHeaps {
+            host,
+            list: &mut list,
+            title: title_heaps,
+        }
+        .list(&table_at(slot))
+        .unwrap();
+        named.push((words, pc.built_key(slot) == key(slot)));
+        assert!(list.reset().is_ok());
+    }
+    crate::descriptor::staged::MIRRORED_TESTED.set(false);
+    let region = pc.staged().unwrap();
+    let staged = region.holds(named[0].0[0]) && region.holds(named[0].0[1]);
+    drop(pc);
+    let let_go: Count = unsafe { method(object, 0x10) };
+    assert_eq!(unsafe { let_go(object) }, 0);
+    assert_eq!(unsafe { release(views) }, 0);
+    drop(title);
+    assert!(staged && !named[0].1);
+    assert_eq!((&*named[1].0, named[1].1), (&[60, 61][..], true));
+    assert_eq!((&*named[2].0, named[2].1), (&[60, 61][..], true));
 }

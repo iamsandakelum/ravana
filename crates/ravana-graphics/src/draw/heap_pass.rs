@@ -1827,18 +1827,23 @@ pub fn table_slot_held(heap: &DescriptorHeap, slot: u32, read: bool, batch: &mut
 /// reads of them when `read`, as [`table_slot`] and [`table_slot_held`] note
 /// each, the ways out of the pick backlog held in `batch` when there is one:
 /// the heap's pass state, the frame and the switches are read once for the
-/// table.
+/// table. With `keep`, the slots stay in the backlog, as their draws read
+/// other views of their records and do not make them.
 pub fn table_slots(
     heap: &DescriptorHeap,
     slots: impl Iterator<Item = u32>,
-    read: bool,
+    (read, keep): (bool, bool),
     batch: Option<&mut Batch<'_>>,
 ) {
     let Some(state) = state_of(heap) else {
         return;
     };
     let frame = crate::frames_begun();
-    let switches = Switches::chosen();
+    let chosen = Switches::chosen();
+    let switches = Switches {
+        kept: chosen.kept || keep,
+        ..chosen
+    };
     match batch {
         Some(batch) => {
             for slot in slots {

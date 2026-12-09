@@ -596,7 +596,13 @@ impl CardHeaps<'_> {
             } else {
                 unsafe { constant_view(handle) }
             };
-            if constant.is_none() && title_slot < mirrored {
+            let in_slot = constant.is_none() && title_slot < mirrored;
+            if in_slot
+                && (key == 0
+                    || region.is_none()
+                    || !staged::mirrored()
+                    || pc.built_key(title_slot) == key)
+            {
                 words.push(title_slot);
                 continue;
             }
@@ -627,12 +633,19 @@ impl CardHeaps<'_> {
                     )
                 })
             };
-            let slot = if let Some(slot) = found {
-                slot
-            } else {
-                let slot = self.list.take_from(pc, 1, || heap.made_card_side())?;
-                self.make_fresh_slot(pc, heap, (title_slot, slot), None);
-                slot
+            let slot = match found {
+                Some(slot) => {
+                    if in_slot {
+                        staged::named_for_mirrored();
+                    }
+                    slot
+                }
+                None if in_slot => title_slot,
+                None => {
+                    let slot = self.list.take_from(pc, 1, || heap.made_card_side())?;
+                    self.make_fresh_slot(pc, heap, (title_slot, slot), None);
+                    slot
+                }
             };
             words.push(slot);
         }
@@ -944,14 +957,16 @@ impl Heaps for CardHeaps<'_> {
             let made_slots = (0..table.count)
                 .filter(|&number| !table.reads(number))
                 .map(|number| first_title + number);
-            heap_pass::table_slots(heap, made_slots, false, self.list.backlog_batch(heap));
+            let batch = self.list.backlog_batch(heap);
+            heap_pass::table_slots(heap, made_slots, (false, false), batch);
         }
         constants::table(made);
         self.list.tables.took(table.plan.slot, first, table.count);
         let read = (0..table.count)
             .filter(|&number| table.reads(number))
             .map(|number| first_title + number);
-        heap_pass::table_slots(heap, read.clone(), true, self.list.backlog_batch(heap));
+        let batch = self.list.backlog_batch(heap);
+        heap_pass::table_slots(heap, read.clone(), (true, false), batch);
         laps.lap(FreshPart::Noted as usize);
         if made || moved {
             for slot in read.clone() {
@@ -1028,10 +1043,31 @@ impl Heaps for CardHeaps<'_> {
             let made_slots = (0..inside)
                 .filter(|&number| !table.reads(number))
                 .map(|number| first_title + number);
-            heap_pass::table_slots(heap, made_slots, false, self.list.backlog_batch(heap));
+            let batch = self.list.backlog_batch(heap);
+            heap_pass::table_slots(heap, made_slots, (false, false), batch);
         }
-        let read_slots = read.clone().map(|number| first_title + number);
-        heap_pass::table_slots(heap, read_slots, true, self.list.backlog_batch(heap));
+        let mirrored = pc.sizing().mirrored;
+        let staged_for = |number: u32| {
+            let slot = first_title + number;
+            let place = usize::try_from(number).unwrap_or(usize::MAX);
+            staged::mirrored() && slot < mirrored && words.get(place) != Some(&slot)
+        };
+        let in_place = read.clone().filter(|&number| !staged_for(number));
+        let batch = self.list.backlog_batch(heap);
+        heap_pass::table_slots(
+            heap,
+            in_place.map(|n| first_title + n),
+            (true, false),
+            batch,
+        );
+        let elsewhere = read.clone().filter(|&number| staged_for(number));
+        let batch = self.list.backlog_batch(heap);
+        heap_pass::table_slots(
+            heap,
+            elsewhere.map(|n| first_title + n),
+            (true, true),
+            batch,
+        );
         laps.lap(FreshPart::Noted as usize);
         let readied = readied_at(self.list.ready_stamp(), ready, table.stores);
         let mut textures = false;

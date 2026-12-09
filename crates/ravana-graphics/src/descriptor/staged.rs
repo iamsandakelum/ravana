@@ -11,7 +11,10 @@
 //! for it for eight frames. With `RAVANA_STAGED_BY_REGION`, on unless 0, a
 //! view of title memory or constants stands while no move of the memory
 //! table's answers came over its own memory; without it, any move of the
-//! answers ends it. A view that stands no more leaves the index
+//! answers ends it. With `RAVANA_STAGED_MIRRORED`, on unless 0, a list also
+//! names a record's staged view for a slot the card's heap mirrors when
+//! that slot's card view was made from another record, so the draw does
+//! not make the slot again. A view that stands no more leaves the index
 //! first and then waits, its slot and what it shows with it, until every
 //! list that may have named it has ended: a list is live from its first ask,
 //! with a serial of a count that only grows, until the card has run it or it
@@ -75,6 +78,18 @@ thread_local! {
 )]
 static BY_REGION: Flag = Flag::new("RAVANA_STAGED_BY_REGION", Rule::OnUnlessZero);
 
+/// Whether a list names a record's staged view for a mirrored slot whose
+/// card view was made from another record: `RAVANA_STAGED_MIRRORED`, on
+/// unless 0.
+#[cfg_attr(
+    test,
+    expect(
+        dead_code,
+        reason = "tests stage views for mirrored slots only as each test says"
+    )
+)]
+static MIRRORED: Flag = Flag::new("RAVANA_STAGED_MIRRORED", Rule::OnUnlessZero);
+
 /// The slots a view heap's staged region takes of its scratch slots:
 /// `RAVANA_STAGED_SLOTS`.
 static STAGED_SLOTS: Number = Number::new("RAVANA_STAGED_SLOTS");
@@ -92,6 +107,8 @@ thread_local! {
     pub(crate) static CHECK_TESTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// What the tests take [`by_region`] to say on their thread.
     pub(crate) static BY_REGION_TESTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// What the tests take [`mirrored`] to say on their thread.
+    pub(crate) static MIRRORED_TESTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Whether descriptor tables read at places programs name outright are read
@@ -164,6 +181,26 @@ pub fn by_region() -> bool {
     {
         BY_REGION.on()
     }
+}
+
+/// Whether a list names a record's staged view for a mirrored slot whose
+/// card view was made from another record: `RAVANA_STAGED_MIRRORED`, on
+/// unless 0. In tests, the test thread decides.
+pub fn mirrored() -> bool {
+    #[cfg(test)]
+    {
+        MIRRORED_TESTED.get()
+    }
+    #[cfg(not(test))]
+    {
+        MIRRORED.on()
+    }
+}
+
+/// Counts a staged view a list named for a mirrored slot whose card view
+/// was made from another record.
+pub fn named_for_mirrored() {
+    count(FOR_MIRRORED);
 }
 
 /// Whether a staged view showing `held`, made at the table's answers
@@ -332,7 +369,7 @@ fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 /// How many kinds of count the line takes.
-const KINDS: usize = 17;
+const KINDS: usize = 18;
 
 /// Views made, found, ended, found standing no more, checked and found by a
 /// check to differ, since the line, by [`MADE`], [`FOUND`], [`ENDED`],
@@ -402,6 +439,10 @@ const MADE_TEXTURE: usize = 15;
 
 /// Where [`COUNTS`] counts views made that show nothing kept.
 const MADE_OTHER: usize = 16;
+
+/// Where [`COUNTS`] counts staged views lists named for mirrored slots
+/// whose card views were made from other records.
+const FOR_MIRRORED: usize = 17;
 
 /// Whether the line was given to the meter.
 static SPEAKING: AtomicBool = AtomicBool::new(false);
@@ -759,8 +800,10 @@ pub fn end_holding_everywhere(picked: impl Fn(&Held) -> bool) {
 /// more, those waiting for lists now, and with checks on those checked and
 /// found to differ in the second; then the views made by kind, the views
 /// found standing no more by reason and the views ended by reason, a
-/// frame. The views made, found and ended, with those ended idle and those
-/// ended as the answers moved, go to Ravana's panels while one shows.
+/// frame, and the staged views named for mirrored slots whose card views
+/// were made from other records. The views made, found and ended, with
+/// those ended idle and those ended as the answers moved, go to Ravana's
+/// panels while one shows.
 #[expect(
     clippy::cast_precision_loss,
     reason = "a second's counts are far below 2^52"
@@ -809,7 +852,7 @@ fn speak(frames: u64, _long: bool) {
         ("holding", ENDED_HOLDING),
         ("raced", ENDED_RACED),
     ]);
-    tracing::info!(target: "d3d12", made = per(made), found = per(found), ended = per(ended), stale = per(stale), waiting = WAITING.load(Ordering::Relaxed), checked, differed, made_by = %made_by, stale_by = %stale_by, ended_by = %ended_by, by_region = by_region(), "staged views a frame: made, found, ended, found standing no more, those waiting for lists now, and checked and differing in the second; the views made by kind, found standing no more by reason and ended by reason (RAVANA_TABLE_LISTS, RAVANA_STAGED_BY_REGION)");
+    tracing::info!(target: "d3d12", made = per(made), found = per(found), ended = per(ended), stale = per(stale), waiting = WAITING.load(Ordering::Relaxed), checked, differed, made_by = %made_by, stale_by = %stale_by, ended_by = %ended_by, for_mirrored = per(counts[FOR_MIRRORED]), by_region = by_region(), mirrored = mirrored(), "staged views a frame: made, found, ended, found standing no more, those waiting for lists now, and checked and differing in the second; the views made by kind, found standing no more by reason and ended by reason, and those named for mirrored slots whose card views showed other records (RAVANA_TABLE_LISTS, RAVANA_STAGED_BY_REGION, RAVANA_STAGED_MIRRORED)");
 }
 
 #[cfg(test)]
