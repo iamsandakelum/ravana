@@ -290,10 +290,13 @@ impl Module {
         successors
     }
 
-    /// The latches folded away, with the block each jumps to and the block
-    /// that goes to it: blocks that only jump back to an earlier block,
-    /// write nothing, and are gone to from one edge alone, of a block that
-    /// does not also go to the same target.
+    /// The blocks folded away, with the block each jumps to and the block
+    /// that goes to it: blocks that only jump back to an earlier block, or
+    /// with `fold_edges` on to any block not folded itself, write nothing,
+    /// and are gone to from one edge alone, of a block that does not also
+    /// go to the same target; with `fold_edges` on, of the blocks that would
+    /// fold between the same two blocks only the first is folded, so the
+    /// target's phis never name the block before them twice.
     fn folded_latches(&self, layout: &[usize], live: &[bool]) -> Vec<Option<(usize, usize)>> {
         let mut positions = vec![usize::MAX; self.blocks.len()];
         let mut predecessors: Vec<Vec<usize>> = vec![Vec::new(); self.blocks.len()];
@@ -313,10 +316,27 @@ impl Module {
             let empty = data.instructions.iter().all(|&at| !live[at as usize]);
             if let [from] = predecessors[block][..]
                 && empty
-                && positions[target] < positions[block]
+                && (positions[target] < positions[block] || self.fold_edges)
                 && !self.successors(from).contains(&target)
             {
                 folded[block] = Some((target, from));
+            }
+        }
+        if self.fold_edges {
+            for block in 0..folded.len() {
+                if let Some((target, from)) = folded[block]
+                    && (folded[target].is_some() || folded[from].is_some())
+                {
+                    folded[block] = None;
+                }
+            }
+            let mut edges = std::collections::HashSet::new();
+            for &block in layout {
+                if let Some(edge) = folded[block]
+                    && !edges.insert(edge)
+                {
+                    folded[block] = None;
+                }
             }
         }
         folded
@@ -814,6 +834,86 @@ mod tests {
         assert_eq!(numbering.order, [0, 1, 3]);
         assert_eq!(numbering.folded[2], Some((1, 1)));
         assert_eq!(plain.bitcode(), looping(true).bitcode());
+    }
+
+    /// A diamond whose one arm only jumps on to the join: the arm, an empty
+    /// edge, is folded away as the module is written where edges are
+    /// folded, the branch going straight to the join and the join's phi
+    /// naming the branch's block; without folding the arm is written, and
+    /// a block whose one predecessor also goes to its target is kept.
+    #[test]
+    fn folds_empty_edges_where_asked() {
+        let diamond = |fold: bool| {
+            let mut module = Module::new();
+            let int = module.int(32);
+            let array = module.array(4, int);
+            let shared = module.global("lds", array, 3, None);
+            module.entry("main");
+            let [entry, edge, other, join] = [(); 4].map(|()| module.block());
+            let zero = module.i32(0);
+            let place = module.element(entry, shared, &[zero, zero]);
+            let read = module.load(entry, place, false);
+            let one = module.i32(1);
+            let less = module.compare(entry, Predicate::ULt, read, one);
+            module.branch(entry, less, edge, other);
+            module.jump(edge, join);
+            let more = module.binary(other, Binary::Add, read, one);
+            module.jump(other, join);
+            let joined = module.phi(join, int);
+            module.incoming(joined, zero, edge);
+            module.incoming(joined, more, other);
+            module.store(join, place, joined);
+            module.ret(join);
+            module.fold_edges = fold;
+            module
+        };
+        let folded = diamond(true).numbering();
+        assert_eq!(folded.folded[1], Some((3, 0)));
+        assert_eq!(folded.order, [0, 2, 3]);
+        let kept = diamond(false).numbering();
+        assert_eq!(kept.folded[1], None);
+        assert_eq!(kept.order.len(), 4);
+        let mut both = diamond(true);
+        let condition = both.bool(true);
+        both.branch(Block(0), condition, Block(1), Block(3));
+        assert_eq!(both.numbering().folded[1], None);
+    }
+
+    /// Twin arms of one branch that only jump on to the same join: one is
+    /// folded away where edges are folded and the other written, so the
+    /// join's phi names the branch's block once, beside the arm kept.
+    #[test]
+    fn folds_one_of_twin_edges() {
+        let mut module = Module::new();
+        let int = module.int(32);
+        let array = module.array(4, int);
+        let shared = module.global("lds", array, 3, None);
+        module.entry("main");
+        let [entry, left, right, join] = [(); 4].map(|()| module.block());
+        let zero = module.i32(0);
+        let place = module.element(entry, shared, &[zero, zero]);
+        let read = module.load(entry, place, false);
+        let one = module.i32(1);
+        let less = module.compare(entry, Predicate::ULt, read, one);
+        module.branch(entry, less, left, right);
+        module.jump(left, join);
+        module.jump(right, join);
+        let joined = module.phi(join, int);
+        module.incoming(joined, zero, left);
+        module.incoming(joined, one, right);
+        module.store(join, place, joined);
+        module.ret(join);
+        module.fold_edges = true;
+        let numbering = module.numbering();
+        let folded: Vec<Option<(usize, usize)>> = [1, 2]
+            .into_iter()
+            .map(|arm| numbering.folded[arm])
+            .collect();
+        assert!(
+            folded == [Some((3, 0)), None] || folded == [None, Some((3, 0))],
+            "{folded:?}"
+        );
+        assert_eq!(numbering.order.len(), 3);
     }
 
     /// A latch is kept when the block before it also goes to its target,

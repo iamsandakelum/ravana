@@ -8,9 +8,12 @@
 //! frame; the card's taken where the submitting thread spent most of its
 //! preparing waiting for it. The relay's landing of flights holds it down
 //! when it is longer than each of them, the signals behind the flights
-//! waiting for it.
+//! waiting for it. Where the card's work holds it down while its driver
+//! says the card's heat or its power limit holds its clocks, the heat or
+//! the power is named in its place.
 
 use ravana_sys::memory::MemoryStatus;
+use ravana_sys::nvml::Reasons;
 
 use super::extended::{PART_NAMES, Second};
 use super::figures::{Lists, Pool};
@@ -40,6 +43,10 @@ pub(super) enum Limit {
     CardMemory,
     /// The card's work.
     Card,
+    /// The card's work, its clocks held down by its heat.
+    Heat,
+    /// The card's work, its clocks held to its power limit.
+    Power,
     /// The submitting thread's preparing.
     Submitting,
     /// The list threads' applying of the game's calls.
@@ -56,6 +63,8 @@ impl Limit {
             Self::PcMemory => "PC MEMORY",
             Self::CardMemory => "CARD MEMORY",
             Self::Card => "GPU",
+            Self::Heat => "GPU HEAT",
+            Self::Power => "GPU POWER",
             Self::Submitting => "SUBMITTING THREAD",
             Self::Lists => "LIST THREADS",
             Self::Relay => "RELAY THREAD",
@@ -86,6 +95,8 @@ pub(super) struct Inputs<'a> {
     pub drawn: Option<[u32; 2]>,
     /// The relay's milliseconds a frame landing flights, when told.
     pub relay: Option<f64>,
+    /// What the card's driver says holds its clocks down, where it says.
+    pub held: Option<Reasons>,
 }
 
 /// What to cut first: a name and a figure with its unit.
@@ -204,7 +215,12 @@ pub(super) fn judge(inputs: &Inputs<'_>) -> Option<(Limit, Option<Cut>)> {
         }
     };
     if waiting || card.is_some_and(|card| card >= preparing && card >= applying) {
-        return Some((Limit::Card, Some(card_cut())));
+        let limit = match inputs.held {
+            Some(held) if held.heat() => Limit::Heat,
+            Some(held) if held.power() => Limit::Power,
+            _ => Limit::Card,
+        };
+        return Some((limit, Some(card_cut())));
     }
     if applying > preparing {
         let cut = inputs
@@ -224,6 +240,7 @@ pub(super) fn judge(inputs: &Inputs<'_>) -> Option<(Limit, Option<Cut>)> {
 #[cfg(test)]
 mod tests {
     use ravana_sys::memory::MemoryStatus;
+    use ravana_sys::nvml::Reasons;
 
     use super::{Inputs, Limit, judge};
     use crate::output::overlay::extended::{PART_NAMES, Second};
@@ -286,6 +303,7 @@ mod tests {
             ram: 12 << 30,
             drawn: Some([1706, 960]),
             relay: None,
+            held: None,
         };
         let held = Inputs {
             rate: Some((30.0, 33.3)),
@@ -375,6 +393,53 @@ mod tests {
         }
     }
 
+    /// Where the card holds the frame rate down its heat is named in its
+    /// place where the driver says heat holds its clocks, its power where
+    /// the power limit does, with the card's cut, but not where the clocks
+    /// idle, nor where the card is not the limit.
+    #[test]
+    fn names_the_cards_heat_and_power() {
+        let sends = second("SENDS");
+        let pools = [(Pool::Textures, 2 << 30)];
+        let busy = Inputs {
+            rate: Some((20.0, 50.0)),
+            busy: Some(90.0),
+            second: Some(&sends),
+            lists: Some(Lists {
+                applied: 70.0,
+                applying: 10.0,
+                threads: 1.0,
+            }),
+            video: None,
+            pc: Some(pc(10 << 30)),
+            pools: &pools,
+            ram: 12 << 30,
+            drawn: Some([1706, 960]),
+            relay: None,
+            held: Some(Reasons(0x4 | 0x20)),
+        };
+        let (limit, cut) = judge(&busy).unwrap();
+        assert_eq!(
+            (limit.name(), cut.unwrap().figure),
+            ("GPU HEAT", String::from("1706X960"))
+        );
+        let capped = Inputs {
+            held: Some(Reasons(0x4)),
+            ..busy
+        };
+        assert_eq!(judge(&capped).unwrap().0.name(), "GPU POWER");
+        let idle = Inputs {
+            held: Some(Reasons(0x1)),
+            ..busy
+        };
+        assert_eq!(judge(&idle).unwrap().0, Limit::Card);
+        let behind = Inputs {
+            busy: Some(40.0),
+            ..capped
+        };
+        assert_eq!(judge(&behind).unwrap().0, Limit::Submitting);
+    }
+
     /// Like with like, a frame each: the card's busy share of the frame,
     /// the submitting thread's preparing, and one list thread's applying,
     /// the threads' time shared among eight. Under the palms of the run at
@@ -406,6 +471,7 @@ mod tests {
             ram: 21 << 30,
             drawn: Some([1280, 720]),
             relay: None,
+            held: None,
         };
         assert_eq!(judge(&base).unwrap().0, Limit::Card);
         let low_second = preparing(58.9, 28.5);

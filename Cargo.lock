@@ -445,6 +445,7 @@ dependencies = [
  "anyhow",
  "blake3",
  "ravana-d3d",
+ "ravana-graphics",
  "ravana-programs",
  "ravana-sys",
  "ravana-watch",
@@ -577,6 +578,7 @@ version = "0.3.0-beta1"
 dependencies = [
  "blake3",
  "mimalloc",
+ "ravana-audio",
  "ravana-core",
  "ravana-d3d",
  "ravana-graphics",

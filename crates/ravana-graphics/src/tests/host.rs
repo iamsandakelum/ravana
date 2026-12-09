@@ -7,7 +7,7 @@
 
 use std::ffi::c_void;
 use std::sync::{Mutex, PoisonError};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_FENCE_FLAG_NONE, D3D12_HEAP_FLAG_NONE,
@@ -94,6 +94,29 @@ fn the_view_limit() {
         (capped.views, capped.null_slot(), capped.twins),
         (1_000_000, 999_999, false)
     );
+}
+
+/// An AMD card's view heap is held to the 1,000,000 views NVIDIA's take,
+/// whatever heap the card makes, so translations bind there as on the
+/// cards they are tested on; here WARP and this card stand in for one.
+#[test]
+fn an_amd_card_takes_the_capped_heap() {
+    if std::env::var_os("RAVANA_AMD_CAPPED_VIEWS").is_some() {
+        return;
+    }
+    for gpu in [ravana_d3d::Gpu::warp(), ravana_d3d::Gpu::new()]
+        .into_iter()
+        .flatten()
+    {
+        let held = crate::views::probe(gpu.device(), true);
+        assert_eq!(
+            held,
+            ViewLimit {
+                views: CAPPED,
+                twins: false
+            }
+        );
+    }
 }
 
 /// The float forms follow the card's vendor: an RDNA card's waves of 32
@@ -286,6 +309,32 @@ fn the_host_device_on_the_card() {
     let host = Host::on(Some(&card.adapter)).unwrap();
     assert!(!host.software(), "{}", card.name);
     check_host(&host);
+}
+
+/// Tests take turns on WARP: a host made there on another test's thread
+/// while one holds WARP waits until that thread has ended, and the thread
+/// holding the turn makes another at once.
+#[test]
+fn warp_hosts_take_turns() {
+    let (held, told) = std::sync::mpsc::channel();
+    let first = std::thread::spawn(move || {
+        let host = Host::on(Some(&warp())).unwrap();
+        held.send(()).unwrap();
+        std::thread::sleep(Duration::from_millis(200));
+        drop(host);
+        Instant::now()
+    });
+    told.recv().unwrap();
+    let second = std::thread::spawn(|| {
+        let host = Host::on(Some(&warp())).unwrap();
+        let got = Instant::now();
+        let again = Host::on(Some(&warp())).unwrap();
+        drop((again, host));
+        got
+    });
+    let left = first.join().unwrap();
+    let got = second.join().unwrap();
+    assert!(got >= left);
 }
 
 /// On the card, a PC list the title resets again without closing it

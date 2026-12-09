@@ -156,8 +156,20 @@ static BURSTS: AtomicUsize = AtomicUsize::new(0);
 /// Workers for bursts started so far, which numbers them.
 static BURSTS_STARTED: AtomicU64 = AtomicU64::new(0);
 
+/// Workers started in the places of those AMD's driver stopped, which
+/// numbers them.
+static REPLACED: AtomicU64 = AtomicU64::new(0);
+
 /// Adds workers while the title is held for pipelines: unless `0`.
 static HOLD_WORKERS: Flag = Flag::new("RAVANA_HOLD_WORKERS", Rule::OnUnlessZero);
+
+/// Holds an AMD card's pipeline workers to [`AMD_MOST`]: unless `0`.
+static AMD_WORKERS: Flag = Flag::new("RAVANA_AMD_WORKERS", Rule::OnUnlessZero);
+
+/// The most workers that build pipelines at once on an AMD card, the
+/// screen passes' own aside, where `RAVANA_PIPELINE_WORKERS` does not set
+/// their count: its driver's compiler fails under more compiles at once.
+const AMD_MOST: usize = 8;
 
 /// Holds until built going on now.
 static HOLDS: AtomicUsize = AtomicUsize::new(0);
@@ -527,6 +539,21 @@ pub fn general_workers(logical: usize, asked: Option<i64>, limited: bool) -> usi
     }
 }
 
+/// `count` workers held to `AMD_MOST`, eight, where `amd`.
+pub const fn amd_held(count: usize, amd: bool) -> usize {
+    if amd && count > AMD_MOST {
+        AMD_MOST
+    } else {
+        count
+    }
+}
+
+/// Whether the workers are held to [`AMD_MOST`]: on an AMD card whose
+/// worker count no switch sets, unless `RAVANA_AMD_WORKERS=0`.
+fn amd_bound() -> bool {
+    WORKERS.get().is_none() && AMD_WORKERS.on() && crate::host::amd_card()
+}
+
 /// The most slow records made at once by `logical` processors: unlimited
 /// with the throttle off, else a quarter of two thirds of them, 2 to 16,
 /// at least 1.
@@ -561,7 +588,8 @@ fn workers() -> usize {
     static STARTED: OnceLock<usize> = OnceLock::new();
     *STARTED.get_or_init(|| {
         let logical = std::thread::available_parallelism().map_or(1, usize::from);
-        let general = general_workers(logical, WORKERS.get(), limited());
+        let amd = amd_bound();
+        let general = amd_held(general_workers(logical, WORKERS.get(), limited()), amd);
         let slow = slow_limit(logical, SLOW.on());
         let level = if LOWEST.on() { -2 } else { -1 };
         let screens = if screen_waits() { SCREEN_WORKERS } else { 0 };
@@ -583,7 +611,8 @@ fn workers() -> usize {
                 GENERAL.fetch_add(usize::from(!screens_only), Ordering::Relaxed);
             }
         }
-        tracing::info!(target: "pipelines", general, screens, slow = slow.min(64), started, "pipeline workers started");
+        let guarded = super::guard::place(replace_worker);
+        tracing::info!(target: "pipelines", general, screens, slow = slow.min(64), started, amd_held = amd, guarded, "pipeline workers started");
         crate::output::meter::add_speaker(speak);
         super::history::keep_written();
         if super::history::cold_start() {
@@ -608,21 +637,55 @@ fn work(screens_only: bool, slow_limit: usize) {
 
 /// Makes `record`, taken from the queue, within the room the PC's free
 /// commit leaves, unless a draw made it meanwhile, and publishes what came
-/// of it.
-fn make_taken(record: &Record) {
+/// of it; the compiler guard watches the making where it is in place.
+fn make_taken(record: &Arc<Record>) {
     let result = record.result().cloned().unwrap_or_else(|| {
         let ticket = super::admission::admit();
         if let Some(made) = record.result() {
             return made.clone();
         }
         let started = Instant::now();
-        let made = host_build::make(record);
+        let made = super::guard::making(record, || host_build::make(record));
         super::admission::end(ticket);
         let ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
         super::history::note_made(&record.key_hex(), ms);
         made
     });
     made(record, result);
+}
+
+/// Tells the waiters of `record`, whose worker AMD's driver stopped inside
+/// its compiler, that it was refused, so its draws are dropped.
+pub(super) fn refused_by_driver(record: &Record) {
+    made(
+        record,
+        Err(Arc::from(
+            "AMD's driver failed inside its compiler making it",
+        )),
+    );
+}
+
+/// Whether records wait to be made.
+pub(super) fn records_waiting() -> bool {
+    QUEUE.queued() > 0
+}
+
+/// Starts a general worker in the place of one AMD's driver stopped, at
+/// the general workers' priority.
+fn replace_worker() {
+    let logical = std::thread::available_parallelism().map_or(1, usize::from);
+    let slow = slow_limit(logical, SLOW.on());
+    let level = if LOWEST.on() { -2 } else { -1 };
+    let number = REPLACED.fetch_add(1, Ordering::Relaxed);
+    let spawned = std::thread::Builder::new()
+        .name(format!("ravana pipelines again {number}"))
+        .spawn(move || {
+            let _ = ravana_sys::cpu::set_current_thread_level(level);
+            work(false, slow);
+        });
+    if let Err(error) = spawned {
+        tracing::warn!(target: "pipelines", %error, "no worker took the stopped one's place");
+    }
 }
 
 /// A worker for a burst of late records: makes the records draws asked
@@ -696,7 +759,13 @@ fn raise_for_hold() {
         return;
     }
     let logical = std::thread::available_parallelism().map_or(1, usize::from);
-    let wanted = hold_workers_wanted(logical, GENERAL.load(Ordering::Acquire));
+    let general = GENERAL.load(Ordering::Acquire);
+    let wanted = hold_workers_wanted(logical, general);
+    let wanted = if amd_bound() {
+        wanted.min(AMD_MOST.saturating_sub(general))
+    } else {
+        wanted
+    };
     let slow = hold_slow_limit(logical, slow_limit(logical, SLOW.on()));
     let level = if LOWEST.on() { -2 } else { -1 };
     let mut started = 0_usize;
@@ -1249,7 +1318,7 @@ mod tests {
     use std::time::Instant;
 
     use super::{
-        Held, Kind, MOST_HELD, Queue, Spent, burst_wanted, general_workers, hold_left,
+        Held, Kind, MOST_HELD, Queue, Spent, amd_held, burst_wanted, general_workers, hold_left,
         hold_slow_limit, hold_with, hold_workers_wanted, per_frame, reserve, serve_hold, settle,
         slow_limit, within,
     };
@@ -1322,7 +1391,7 @@ mod tests {
         assert_eq!((empty.left, slept.load(Ordering::Relaxed)), (0, 0));
     }
 
-    /// Spec 09 case 6: worker counts.
+    /// Spec 09 case 6: worker counts; an AMD card's held to eight.
     #[test]
     fn counts_workers() {
         assert_eq!(general_workers(1, None, false), 2);
@@ -1335,6 +1404,9 @@ mod tests {
         assert_eq!(general_workers(24, None, true), 8);
         assert_eq!(general_workers(8, Some(12), true), 12);
         assert_eq!(general_workers(32, None, true), 8);
+        assert_eq!(amd_held(general_workers(24, None, false), true), 8);
+        assert_eq!(amd_held(general_workers(24, None, false), false), 16);
+        assert_eq!(amd_held(general_workers(8, None, false), true), 5);
         assert_eq!(slow_limit(32, true), 4);
         assert_eq!(slow_limit(2, true), 1);
         assert_eq!(slow_limit(2, false), usize::MAX);

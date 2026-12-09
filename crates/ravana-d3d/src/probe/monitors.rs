@@ -36,7 +36,7 @@ fn monitor(seen: &display::Monitor, vendor: u32) -> Monitor {
             &said.product,
             said.serial,
             said.number,
-            said.port,
+            said.connector,
             said.built_in,
         ),
         device: seen.device.clone(),
@@ -60,8 +60,8 @@ mod tests {
     use super::{monitor, monitors};
 
     /// A made-up display's record: `Studio 27` to Windows and its EDID, of
-    /// maker and model `ABC1234`, connected from outside on a made-up port,
-    /// its EDID giving no serial number.
+    /// maker and model `ABC1234`, connected from outside on a made-up
+    /// connector, its EDID giving no serial number.
     fn record() -> display::Monitor {
         display::Monitor {
             device: String::from(r"\\.\DISPLAY2"),
@@ -94,9 +94,9 @@ mod tests {
     /// A display's monitor carries the identity ravana-core's one
     /// constructor makes from the plain values its record gives, as anything
     /// else making one from the record would, and it reads back from its
-    /// text: for a serial descriptor, a serial number alone, a port without
-    /// either, the PC's own panel, a display Windows gives no name, which
-    /// goes by its EDID's, and one without an EDID.
+    /// text: for a serial descriptor, a serial number alone, a connector
+    /// without either, the PC's own panel, a display Windows gives no name,
+    /// which goes by its EDID's, and one without an EDID.
     #[test]
     fn a_display_makes_one_id() {
         let with = |change: fn(&mut display::Monitor)| {
@@ -143,7 +143,7 @@ mod tests {
                 &said.product,
                 said.serial,
                 said.number,
-                said.port,
+                said.connector,
                 said.built_in,
             );
             let read = monitor(&seen, NVIDIA).id;

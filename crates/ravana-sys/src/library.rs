@@ -7,9 +7,11 @@ use std::path::Path;
 
 use windows::Win32::Foundation::HMODULE;
 use windows::Win32::System::LibraryLoader::{
-    GetModuleFileNameW, GetProcAddress, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR,
+    GetModuleFileNameW, GetModuleHandleA, GetProcAddress, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR,
     LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExA, LoadLibraryExW,
 };
+use windows::Win32::System::ProcessStatus::{GetModuleInformation, MODULEINFO};
+use windows::Win32::System::Threading::GetCurrentProcess;
 use windows::core::{PCSTR, PCWSTR};
 
 /// The module handle of the address `module`.
@@ -37,6 +39,27 @@ pub fn load_from(path: &Path) -> Option<usize> {
     Some(module.0.expose_provenance())
 }
 
+/// The handle of DLL `name` where the process has it loaded already,
+/// never loading it; `None` where it is not loaded.
+pub fn loaded(name: &str) -> Option<usize> {
+    let mut text = name.as_bytes().to_vec();
+    text.push(0);
+    let module = unsafe { GetModuleHandleA(PCSTR(text.as_ptr())) }.ok()?;
+    Some(module.0.expose_provenance())
+}
+
+/// The span the module at `module` takes in the process's memory, from its
+/// first byte to past its last; `None` when Windows does not say.
+pub fn image_span(module: usize) -> Option<(usize, usize)> {
+    let mut information = MODULEINFO::default();
+    let size = u32::try_from(size_of::<MODULEINFO>()).ok()?;
+    let process = unsafe { GetCurrentProcess() };
+    unsafe { GetModuleInformation(process, handle(module), &raw mut information, size) }.ok()?;
+    let start = information.lpBaseOfDll.expose_provenance();
+    let length = usize::try_from(information.SizeOfImage).ok()?;
+    Some((start, start.checked_add(length)?))
+}
+
 /// The function `name` the module at `module` exports.
 pub fn procedure(module: usize, name: &str) -> Option<usize> {
     let mut text = name.as_bytes().to_vec();
@@ -62,7 +85,24 @@ pub fn file_name(module: usize) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{file_name, load_from, load_system32, procedure, procedure_ordinal};
+    use super::{
+        file_name, image_span, load_from, load_system32, loaded, procedure, procedure_ordinal,
+    };
+
+    /// A DLL the process has loaded is found without loading it, and one
+    /// it has not, as the AMD driver's library on another card, is not; a
+    /// loaded one's span holds its own exports.
+    #[test]
+    fn finds_loaded_libraries() {
+        let kernel = loaded("kernel32.dll").unwrap();
+        assert!(loaded("no-such-library-anywhere.dll").is_none());
+        let (start, end) = image_span(kernel).unwrap();
+        let tick = procedure(kernel, "GetTickCount").unwrap();
+        assert!(
+            (start..end).contains(&tick),
+            "{start:#x}..{end:#x} {tick:#x}"
+        );
+    }
 
     /// System32's `kernel32.dll` loads, exports `GetTickCount` and names its
     /// own file; a DLL that is not there does not load.

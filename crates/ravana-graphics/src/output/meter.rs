@@ -1,10 +1,11 @@
 //! The frame meter (spec 03 3.16, spec 04 3.11.7). Each present is counted
 //! with the milliseconds since the one before. Once a second has passed
-//! the meter speaks: the frames presented with their rate and times, what
-//! a frame cost, its preparing in parts, then the line each other part of
-//! the runtime gives for the second, with its longer line every five
-//! seconds; and the window's
-//! caption follows the frame rate. The lines are written as the old
+//! the meter speaks: the frames presented with their rate and times and
+//! the card's clocks, heat and power as its driver last told them
+//! ([`super::card_state`]), what a frame cost, its preparing in parts,
+//! then the line each other part of the runtime gives for the second,
+//! with its longer line every five seconds; and the window's caption
+//! follows the frame rate. The lines are written as the old
 //! runtime's heartbeat is, a message and named figures. Every present the
 //! title makes is counted, whether a picture shows or not, so the frame
 //! rate is the title's own.
@@ -344,16 +345,29 @@ fn state_sets(frames: u64) -> [f64; 4] {
     sets
 }
 
-/// Speaks `second`: its frame times and frame rate with what its
-/// submissions cost a frame and their preparing in parts, handed to
-/// Ravana's panels too while one shows, then every other part's line, and
-/// parks the caption of `window` (an address; 0 for none). The frame line
-/// also gives the present age: the mean and the most time from the
-/// title's present call until the work before it had landed.
+/// The present age since the last take: the mean and the most
+/// milliseconds from the title's present call until the work before it had
+/// landed, handed to Ravana's panels too while one shows.
 #[expect(
     clippy::cast_precision_loss,
     reason = "a second's microseconds and presents are far below 2^52"
 )]
+fn present_age() -> (f64, f64) {
+    let [summed, aged, oldest] = crate::list::flights::take_present_ages();
+    let mean_ms = summed as f64 / 1000.0 / aged.max(1) as f64;
+    let most_ms = oldest as f64 / 1000.0;
+    if aged > 0 {
+        super::overlay::ages_second(mean_ms, most_ms);
+    }
+    (mean_ms, most_ms)
+}
+
+/// Speaks `second`: its frame times and frame rate with the card's last
+/// reading, what its submissions cost a frame and their preparing in
+/// parts, handed to Ravana's panels too while one shows, then every other
+/// part's line, and parks the caption of `window` (an address; 0 for
+/// none). The frame line also gives the present age, as `present_age`
+/// takes it.
 pub fn speak(second: &Second, window: usize) {
     let mut figures = FIGURES
         .lock()
@@ -366,12 +380,8 @@ pub fn speak(second: &Second, window: usize) {
     }
     let times = &second.times;
     let sets = state_sets(second.presents);
-    let [summed, aged, oldest] = crate::list::flights::take_present_ages();
-    let mean_ms = summed as f64 / 1000.0 / aged.max(1) as f64;
-    let most_ms = oldest as f64 / 1000.0;
-    if aged > 0 {
-        super::overlay::ages_second(mean_ms, most_ms);
-    }
+    let card = super::card_state::told(super::card_state::latest());
+    let (mean_ms, most_ms) = present_age();
     tracing::info!(
         target: "frame_times",
         frames = times.frames,
@@ -382,6 +392,12 @@ pub fn speak(second: &Second, window: usize) {
         frame_ms_max = format_args!("{:.1}", times.longest),
         over_50_ms = times.over_50,
         over_100_ms = times.over_100,
+        gpu_mhz = %card.clock,
+        gpu_memory_mhz = %card.memory_clock,
+        gpu_c = %card.celsius,
+        gpu_w = %card.watts,
+        gpu_limit_w = %card.limit,
+        gpu_held = %card.held,
         present_age_ms = format_args!("{mean_ms:.1}"),
         present_age_max_ms = format_args!("{most_ms:.1}"),
         "frames presented"

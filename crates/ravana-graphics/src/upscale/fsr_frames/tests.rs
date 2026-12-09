@@ -244,10 +244,10 @@ fn frames_child() {
     let description = description();
     let (mut swap_chain, made) = ffx::make_swap_chain(
         api,
-        factory.as_raw(),
-        queue.as_raw(),
+        (factory.as_raw(), queue.as_raw()),
         window.0,
         std::ptr::from_ref(&description).cast(),
+        None,
     )
     .unwrap();
     let chain = unsafe { IDXGISwapChain4::from_raw(made) };
@@ -257,7 +257,7 @@ fn frames_child() {
     );
     let flags = plan::INVERTED_DEPTH & ffx::FRAMES_FLAGS_SHARED;
     let format = ffx::surface_format(DXGI_FORMAT_R8G8B8A8_UNORM);
-    let mut context = ffx::make_frames(api, &device, flags, (SIZE, SIZE), format).unwrap();
+    let mut context = ffx::make_frames(api, &device, (flags, format), (SIZE, SIZE), None).unwrap();
     assert!(ffx::provider(api, &mut context).is_some());
     let depth = stand_in(&device, SIZE, 41, 0, 0xC0);
     let motion = stand_in(&device, SIZE, 34, 0, 0xC0);

@@ -17,6 +17,11 @@
 //! Ravana's code follows the game's to put the scene's size on 16-pixel
 //! lines.
 //!
+//! On a Series S where neither DLSS nor AMD FSR answers the game's own
+//! upscaling, [`temporal_pass`] makes the renderer the game's own temporal
+//! upscaler, renderer 6, as on a Series X. This replaces the FidelityFX
+//! path, whose network would run translated on the GPU.
+//!
 //! With DLSS, on either console, [`dlss_bias`] makes the level-of-detail
 //! bias the FidelityFX path gives the game's samplers the log2 of the
 //! scene's width over the output's, as DLSS asks, where the game takes one
@@ -60,6 +65,16 @@ pub struct Write {
 
 /// The renderer's choice: an eight-byte instruction.
 const RENDERER: u32 = 0x007E_9421;
+
+/// The renderer's choice as the known build holds it, by its BLAKE3 hash.
+const RENDERER_STOCK: Stock =
+    Stock::Hash("f0633abf37df17124108b1e37be64645bd4b2412b0524c2f89334f22bd948464");
+
+/// The game's own temporal upscaler, the renderer a Series X takes.
+const TEMPORAL: u8 = 6;
+
+/// The FidelityFX path, the renderer a Series S takes.
+const FIDELITYFX: u8 = 7;
 
 /// The upscaler's sizing: fourteen bytes from the console check on.
 const SIZING: u32 = 0x028E_F69A;
@@ -107,7 +122,7 @@ pub fn changes(mode: u32, scale: f32) -> (Vec<Check>, Vec<Write>) {
         Check {
             rva: RENDERER,
             length: 8,
-            stock: Stock::Hash("f0633abf37df17124108b1e37be64645bd4b2412b0524c2f89334f22bd948464"),
+            stock: RENDERER_STOCK,
         },
         Check {
             rva: SIZING,
@@ -139,7 +154,7 @@ pub fn changes(mode: u32, scale: f32) -> (Vec<Check>, Vec<Write>) {
     let mut writes = vec![
         Write {
             rva: RENDERER,
-            bytes: vec![0xB8, 7, 0, 0, 0, 0x90, 0x90, 0x90],
+            bytes: renderer(FIDELITYFX),
         },
         Write {
             rva: SIZING,
@@ -166,6 +181,30 @@ pub fn changes(mode: u32, scale: f32) -> (Vec<Check>, Vec<Write>) {
         bytes: scale.to_le_bytes().to_vec(),
     });
     (checks, writes)
+}
+
+/// The renderer's choice made `renderer`: a move of it into `eax`, then
+/// three instructions that do nothing.
+fn renderer(renderer: u8) -> Vec<u8> {
+    vec![0xB8, renderer, 0, 0, 0, 0x90, 0x90, 0x90]
+}
+
+/// The check and the write that make the renderer the game's own
+/// temporal upscaler, renderer 6. It draws the scene at the stock two
+/// thirds of the output and scales it up itself, without loading the
+/// FidelityFX upscaler.
+pub fn temporal_pass() -> (Check, Write) {
+    (
+        Check {
+            rva: RENDERER,
+            length: 8,
+            stock: RENDERER_STOCK,
+        },
+        Write {
+            rva: RENDERER,
+            bytes: renderer(TEMPORAL),
+        },
+    )
 }
 
 /// The check and the write that make the level-of-detail bias the
@@ -199,7 +238,7 @@ pub fn holds(bytes: &[u8], stock: &Stock) -> bool {
 mod tests {
     use std::ops::Range;
 
-    use super::{SIZING, SIZING_FUNCTION, Stock, changes, dlss_bias, holds};
+    use super::{SIZING, SIZING_FUNCTION, Stock, changes, dlss_bias, holds, temporal_pass};
 
     /// The sizing function's start, which a jump covers, ends before the
     /// first byte the path change writes in it.
@@ -272,6 +311,19 @@ mod tests {
                 assert!(place.end <= bias.start || bias.end <= place.start);
             }
         }
+    }
+
+    /// The temporal pass checks the renderer's choice as the path change
+    /// does and writes a move of renderer 6 where the path change moves 7,
+    /// eight bytes either way.
+    #[test]
+    fn the_temporal_pass_takes_renderer_six() {
+        let (check, write) = temporal_pass();
+        let (checks, writes) = changes(2, 0.58);
+        assert_eq!(check, checks[0]);
+        assert_eq!(write.rva, writes[0].rva);
+        assert_eq!(write.bytes, [0xB8, 6, 0, 0, 0, 0x90, 0x90, 0x90]);
+        assert_eq!(writes[0].bytes, [0xB8, 7, 0, 0, 0, 0x90, 0x90, 0x90]);
     }
 
     /// A scale reads against its allowed values; a hash against the bytes'.

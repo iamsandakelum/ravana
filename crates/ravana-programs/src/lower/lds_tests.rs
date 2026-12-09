@@ -11,17 +11,24 @@
 
 use super::card::{
     Around, DESCRIPTOR, LANES, LOADED, STORED, UAV_VIEW, descriptor, gpus, gpus_of_wave,
-    lane_program, lanes_ran, lowered, ran, validated, viewing,
+    lane_program, lanes_ran, lowered, lowered_with, ran, validated, validated_with, viewing,
 };
 use super::global_tests::{console_pick, pick_cases};
+use super::options::{HostFacts, LowerSwitches};
+use crate::emit::switches::lower_switches;
 use crate::encode::{LITERAL, ds, int, mubuf, sopp, vgpr, vop1, vop2, vopc};
 use crate::native;
 
-/// The bytes of LDS the program has.
-const LDS_BYTES: u32 = 512;
+/// The bytes of LDS the program has: one 1 KiB block.
+const LDS_BYTES: u32 = 1024;
 
 /// The second block of VGPRs stored.
 const SECOND: u32 = STORED + 4;
+
+/// The bytes of group memory the shadow-mask denoiser's record names,
+/// short of the 1 KiB block the console allocates and its code reaches
+/// into.
+const RECORDED: u32 = 88;
 
 /// The third block of VGPRs stored.
 const THIRD: u32 = 16;
@@ -440,4 +447,142 @@ fn float_extremes_meet_on_one_dword() {
             );
         }
     }
+}
+
+/// The switches with LDS places known inside going untested where
+/// `known`.
+fn knowing(known: bool) -> LowerSwitches {
+    LowerSwitches {
+        lds_inside: known,
+        ..LowerSwitches::default()
+    }
+}
+
+/// Each lane writes its value at its thread's dword and its data 32
+/// dwords on, places made from its thread's id, and after a barrier reads
+/// its neighbour's value and data, wrapping round the wave, and its own
+/// pair: every place known inside the LDS.
+fn known_places() -> Vec<u32> {
+    [
+        vec![
+            vop2("v_lshlrev_b32", BYTE, int(2), 0),
+            vop2("v_add_nc_u32", OTHER, int(4), BYTE),
+            vop2("v_and_b32", OTHER, LITERAL, OTHER),
+            0x7F,
+        ],
+        data_share("ds_write_b32", [0, BYTE], [VALUE, 0], 0),
+        data_share("ds_write_b32", [0, BYTE], [DATA, 0], 128),
+        vec![sopp("s_barrier", 0)],
+        data_share("ds_read_b32", [STORED, OTHER], [0, 0], 0),
+        data_share("ds_read2_b32", [STORED + 1, BYTE], [0, 0], 32 << 8),
+        data_share("ds_read_b32", [STORED + 3, OTHER], [0, 0], 128),
+    ]
+    .concat()
+}
+
+/// Places known inside the LDS read and write as tested ones do, on WARP
+/// and the card, and make a smaller program.
+#[test]
+fn places_known_inside_go_untested() {
+    let native = program(&known_places(), &[STORED]);
+    let lanes = lanes();
+    for known in [true, false] {
+        let output = validated_with(&native, HostFacts::default(), knowing(known));
+        for mut gpu in gpus() {
+            let ran = lanes_ran(&mut gpu, &output, [0; 4], &lanes, 1);
+            for (got, lane) in ran.iter().zip(0..) {
+                let next = (lane + 1) % LANES;
+                assert_eq!(
+                    got,
+                    &[value(next), value(lane), data(lane), data(next)],
+                    "known {known}, lane {lane}"
+                );
+            }
+        }
+    }
+    let size = |known| {
+        lowered_with(&native, false, HostFacts::default(), knowing(known))
+            .unwrap()
+            .finished
+            .container
+            .len()
+    };
+    assert!(size(true) < size(false), "{} {}", size(true), size(false));
+}
+
+/// Places known inside go untested unless `RAVANA_LDS_INSIDE` is `0`.
+#[test]
+fn known_places_are_on_unless_switched_off() {
+    assert!(LowerSwitches::default().lds_inside);
+    assert!(lower_switches(|_| None).lds_inside);
+    let off = lower_switches(|name| (name == "RAVANA_LDS_INSIDE").then(|| String::from("0")));
+    assert!(!off.lds_inside);
+}
+
+/// A compute program's group memory is its allocation in 512-byte
+/// granules, never less than its record names.
+#[test]
+fn allocations_round_to_granules() {
+    let mut native = program(&[], &[STORED]);
+    let cases = [(0, 0), (RECORDED, 1024), (LDS_BYTES, 1024), (1025, 2048)];
+    for (recorded, allocated) in cases {
+        native.lds_bytes = recorded;
+        assert_eq!(native.lds_allocated(), allocated, "{recorded}");
+    }
+}
+
+/// A compute program whose record names 88 bytes of group shared memory,
+/// as the shadow-mask denoiser's does. Each lane writes its value past
+/// those 88 bytes but inside the 1 KiB block. After a barrier it reads its
+/// own and its neighbour's values back, and 0 from 1 KiB further on, past
+/// the allocation. With the switch off, every place past the 88 bytes
+/// reads 0 and takes no write, as before.
+#[test]
+fn group_memory_reaches_the_allocation() {
+    let body = [
+        vec![
+            byte_of_lane(),
+            vop2("v_add_nc_u32", OTHER, int(4), BYTE),
+            vop2("v_and_b32", OTHER, LITERAL, OTHER),
+            0x7F,
+        ],
+        data_share("ds_write_b32", [0, BYTE], [VALUE, 0], RECORDED),
+        vec![sopp("s_barrier", 0)],
+        data_share("ds_read_b32", [STORED, BYTE], [0, 0], RECORDED),
+        data_share("ds_read_b32", [STORED + 1, OTHER], [0, 0], RECORDED),
+        data_share("ds_read_b32", [STORED + 2, BYTE], [0, 0], 1024),
+    ]
+    .concat();
+    let mut native = program(&body, &[STORED]);
+    native.lds_bytes = RECORDED;
+    let lanes = lanes();
+    for allocated in [true, false] {
+        let switches = LowerSwitches {
+            lds_allocation: allocated,
+            ..LowerSwitches::default()
+        };
+        let output = validated_with(&native, HostFacts::default(), switches);
+        for mut gpu in gpus() {
+            let ran = lanes_ran(&mut gpu, &output, [0; 4], &lanes, 1);
+            for (got, lane) in ran.iter().zip(0..) {
+                let next = (lane + 1) % LANES;
+                let want = if allocated {
+                    [value(lane), value(next), 0, 0]
+                } else {
+                    [0; 4]
+                };
+                assert_eq!(got, &want, "allocated {allocated}, lane {lane}");
+            }
+        }
+    }
+}
+
+/// Group memory reaches the console's allocation unless
+/// `RAVANA_LDS_ALLOCATION` is `0`.
+#[test]
+fn allocation_reach_is_on_unless_switched_off() {
+    assert!(LowerSwitches::default().lds_allocation);
+    assert!(lower_switches(|_| None).lds_allocation);
+    let off = lower_switches(|name| (name == "RAVANA_LDS_ALLOCATION").then(|| String::from("0")));
+    assert!(!off.lds_allocation);
 }

@@ -8,7 +8,18 @@
 use crate::dxil::Passes;
 use crate::dxil::container::Kind;
 use crate::emit::early_depth::early_depth_switch;
-use crate::lower::options::{LowerSwitches, NodeTests};
+use crate::lower::options::{AmdForms, LowerSwitches, NodeTests};
+
+/// The AMD card's forms by the switch that leaves each out with `0`.
+const AMD_SWITCHES: [(AmdForms, &str); 7] = [
+    (AmdForms::SIZE_HANDLES, "RAVANA_AMD_SIZE_HANDLES"),
+    (AmdForms::HEAP_FIRST_LANE, "RAVANA_AMD_HEAP_FIRST_LANE"),
+    (AmdForms::COHERENT_VIEWS, "RAVANA_AMD_COHERENT_VIEWS"),
+    (AmdForms::WHOLE_WAVES, "RAVANA_AMD_WHOLE_WAVES"),
+    (AmdForms::BVH_FENCES, "RAVANA_AMD_BVH_FENCES"),
+    (AmdForms::JOIN_EDGES, "RAVANA_AMD_JOIN_EDGES"),
+    (AmdForms::HALF_WAVES, "RAVANA_AMD_HALF_WAVES"),
+];
 
 /// The float forms an NVIDIA host takes by default, and the bits that
 /// mean something there.
@@ -20,16 +31,16 @@ const RDNA_FLOAT: u32 = 15;
 
 /// What the emitter does beyond the plain translation: the clean-up passes
 /// in the low five bits, then the lowering's first-lane shortcut, wide
-/// loads and constant rows.
+/// loads and constant rows, then the clean-up pass of fixed reads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Optimisation(u32);
 
 impl Optimisation {
     /// Every pass, the first-lane shortcut, wide loads and constant rows.
-    pub const DEFAULT: Self = Self(255);
+    pub const DEFAULT: Self = Self(511);
 
     /// The bits that mean something.
-    const BITS: u32 = 255;
+    const BITS: u32 = 511;
 
     /// The first-lane shortcut's bit.
     const FIRST_LANE: u32 = 32;
@@ -85,6 +96,12 @@ impl Optimisation {
     #[must_use]
     pub const fn without_constant_rows(self) -> Self {
         Self(self.0 & !Self::CONSTANT_ROWS)
+    }
+
+    /// The same without the clean-up pass of fixed reads.
+    #[must_use]
+    pub const fn without_fixed_reads(self) -> Self {
+        Self(self.0 & !Passes::FIXED.bits())
     }
 }
 
@@ -159,6 +176,9 @@ pub fn lower_switches(read: impl Fn(&str) -> Option<String>) -> LowerSwitches {
     if read("RAVANA_CONSTANT_ROWS").as_deref() == Some("0") {
         optimisation = optimisation.without_constant_rows();
     }
+    if read("RAVANA_FIXED_READS").as_deref() == Some("0") {
+        optimisation = optimisation.without_fixed_reads();
+    }
     LowerSwitches {
         optimisation,
         strict_joins: read("RAVANA_STRICT_JOINS").is_some(),
@@ -178,9 +198,22 @@ pub fn lower_switches(read: impl Fn(&str) -> Option<String>) -> LowerSwitches {
         section_joins: read("RAVANA_SECTION_JOINS").as_deref() != Some("0"),
         nan_scrub: read("RAVANA_NAN_SCRUB").as_deref() != Some("0"),
         zero_signs: read("RAVANA_ZERO_SIGNS").as_deref() != Some("0"),
+        unsigned_factors: read("RAVANA_UNSIGNED_FACTORS").as_deref() != Some("0"),
         handles_once: read("RAVANA_HANDLES_ONCE").as_deref() != Some("0"),
         counted_loops: read("RAVANA_COUNTED_LOOPS").as_deref() != Some("0"),
         lane_split: read("RAVANA_LANE_SPLIT").as_deref() != Some("0"),
+        byte_moves: read("RAVANA_BYTE_MOVES").as_deref() != Some("0"),
+        lds_allocation: read("RAVANA_LDS_ALLOCATION").as_deref() != Some("0"),
+        lds_inside: read("RAVANA_LDS_INSIDE").as_deref() != Some("0"),
+        amd: AMD_SWITCHES
+            .iter()
+            .fold(AmdForms::ALL, |forms, &(form, name)| {
+                if read(name).as_deref() == Some("0") {
+                    forms.without(form)
+                } else {
+                    forms
+                }
+            }),
         node_tests: if one("RAVANA_BVH_BUILDER")
             || read("RAVANA_NODES_MISS").as_deref() == Some("0")
         {
@@ -224,6 +257,15 @@ pub fn host_float(text: Option<&str>) -> u32 {
 pub fn rdna_float(text: Option<&str>) -> u32 {
     text.and_then(number)
         .map_or(RDNA_FLOAT, |bits| bits & RDNA_FLOAT)
+}
+
+/// The widest wave programs are lowered for on a card whose waves have
+/// `least` to `most` lanes, as `RAVANA_HOST_WAVE`'s `text` asks: a power
+/// of two among them, else the most.
+pub fn host_wave((least, most): (u32, u32), text: Option<&str>) -> u32 {
+    text.and_then(number)
+        .filter(|&lanes| lanes.is_power_of_two() && (least..=most).contains(&lanes))
+        .unwrap_or(most)
 }
 
 /// How far barriers wait for the whole thread group.
@@ -445,32 +487,49 @@ fn number(text: &str) -> Option<u32> {
 mod tests {
     use super::{
         GroupSync, LadderSwitches, LoopLimit, LoopsWave, Optimisation, WaveForms, WaveLocal,
-        WaveWide, host_float, ladder_switches, lower_switches, rdna_float,
+        WaveWide, host_float, host_wave, ladder_switches, lower_switches, rdna_float,
     };
     use crate::dxil::Passes;
     use crate::dxil::container::Kind;
 
+    /// The host wave is the card's widest unless the switch names a power
+    /// of two the card's waves can have: an RDNA card's 32 is taken, an
+    /// NVIDIA card's 32 keeps 32 whatever is asked.
+    #[test]
+    fn reads_the_host_wave() {
+        let rdna = (32, 64);
+        assert_eq!(host_wave(rdna, None), 64);
+        assert_eq!(host_wave(rdna, Some(" 32 ")), 32);
+        assert_eq!(host_wave(rdna, Some("0x20")), 32);
+        assert_eq!(host_wave(rdna, Some("48")), 64);
+        assert_eq!(host_wave(rdna, Some("128")), 64);
+        assert_eq!(host_wave(rdna, Some("wide")), 64);
+        assert_eq!(host_wave((32, 32), Some("64")), 32);
+        assert_eq!(host_wave((32, 32), Some("16")), 32);
+        assert_eq!(host_wave((0, 0), None), 0);
+    }
+
     /// The optimisation setting is trimmed, decimal or `0x` hexadecimal
-    /// and masked to 255; unset or unreadable, it is 255.
+    /// and masked to 511; unset or unreadable, it is 511.
     #[test]
     fn reads_the_optimisation() {
         let cases = [
-            (None, 255),
+            (None, 511),
             (Some("0"), 0),
             (Some(" 1 "), 1),
             (Some("0x1"), 1),
             (Some("127"), 127),
-            (Some("0xffffffff"), 255),
-            (Some("on"), 255),
+            (Some("0xffffffff"), 511),
+            (Some("on"), 511),
         ];
         for (text, bits) in cases {
             assert_eq!(Optimisation::parse(text).bits(), bits, "{text:?}");
         }
     }
 
-    /// The low five bits are the passes; 32 is the first-lane shortcut, 64
-    /// wide loads and 128 constant rows, all on by default, the last two
-    /// each taken out alone.
+    /// The low five bits and 256 are the passes; 32 is the first-lane
+    /// shortcut, 64 wide loads and 128 constant rows, all on by default,
+    /// wide loads, constant rows and fixed reads each taken out alone.
     #[test]
     fn names_what_the_bits_turn_on() {
         let default = Optimisation::DEFAULT;
@@ -479,8 +538,11 @@ mod tests {
         assert!(Optimisation::parse(Some("127")).wide_loads());
         assert!(!Optimisation::parse(Some("127")).constant_rows());
         assert!(!Optimisation::parse(Some("63")).wide_loads());
-        assert_eq!(default.without_wide_loads().bits(), 191);
-        assert_eq!(default.without_constant_rows().bits(), 127);
+        assert_eq!(default.without_wide_loads().bits(), 447);
+        assert_eq!(default.without_constant_rows().bits(), 383);
+        assert_eq!(default.without_fixed_reads().bits(), 255);
+        let unfixed = default.without_fixed_reads().passes();
+        assert!(!unfixed.contains(Passes::FIXED));
         let some = Optimisation::parse(Some("0x12"));
         assert_eq!(some.passes(), Passes::LOADS | Passes::FOLD);
         assert!(!some.first_lane_shortcut());
@@ -556,7 +618,11 @@ mod tests {
             }))
         });
         assert_eq!(set.optimisation.bits(), 3);
-        for (name, bits) in [("RAVANA_WIDE_LOADS", 191), ("RAVANA_CONSTANT_ROWS", 127)] {
+        for (name, bits) in [
+            ("RAVANA_WIDE_LOADS", 447),
+            ("RAVANA_CONSTANT_ROWS", 383),
+            ("RAVANA_FIXED_READS", 255),
+        ] {
             let alone = lower_switches(|asked| (asked == name).then(|| String::from("0")));
             assert_eq!(alone.optimisation.bits(), bits, "{name}");
         }

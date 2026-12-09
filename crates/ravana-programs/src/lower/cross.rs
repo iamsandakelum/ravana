@@ -7,11 +7,15 @@
 //! wave's ballot, below the host lane, and reads the host lane `s_ff1`
 //! found in one or its host wave's first lane; a mesh program counts below its
 //! console lane, its flat id's place in its console wave. A program in
-//! waves of 64 lanes waits for the halves' exchange.
+//! waves of 64 lanes waits for the halves' exchange; on an AMD card whose
+//! waves have 64 lanes, one whose lanes are not lowered as the console's
+//! asks for waves of 64 where it reads a first lane, so that lane is the
+//! console wave's.
 
 use super::alike::Alike;
 use super::attempt::{Attempt, Form};
 use super::halves::{HALF_FIRST_LANE, LOCAL_WRITE};
+use super::options::AmdForms;
 use super::scalar::field;
 use crate::dxil::op::Operation;
 use crate::dxil::{self, Binary, Predicate};
@@ -22,6 +26,9 @@ use crate::native::{Stage, StageIo};
 
 /// Why a cross-lane operation of a program other than compute is refused.
 const OUTSIDE_COMPUTE: &str = "a cross-lane operation outside compute";
+
+/// The lanes of a host wave that runs a console wave of 64 whole.
+const WHOLE_WAVE: u32 = 64;
 
 /// Why a cross-lane operation of a program in waves of 64 is refused.
 const WIDE_WAVE: &str = "a cross-lane operation in a wave of 64";
@@ -162,7 +169,13 @@ impl Attempt<'_> {
             && self.ir.wave64
             && !self.console_lanes
         {
-            self.out.inexact.insert(HALF_FIRST_LANE);
+            if self.host.widest_wave == WHOLE_WAVE
+                && self.host.takes(&self.switches, AmdForms::WHOLE_WAVES)
+            {
+                self.out.wave_size = Some(WHOLE_WAVE);
+            } else {
+                self.out.inexact.insert(HALF_FIRST_LANE);
+            }
             return Some(self.read_first_lane(op));
         }
         if let Err(reason) = self.lanes_allowed() {
@@ -244,6 +257,9 @@ impl Attempt<'_> {
     /// Returns why the source or the guard is missing.
     fn host_first_lane(&mut self, op: &Op) -> Result<(), &'static str> {
         let value = self.dword(op, field(op, 0)?, 0)?;
+        if self.half_waves() {
+            return self.half_first_lane(op, value);
+        }
         let first = self.wave_operation(Operation::WaveReadLaneFirst, &[value]);
         let read = match self.guard()? {
             None => first,
@@ -305,11 +321,76 @@ impl Attempt<'_> {
     fn host_read_lane(&mut self, op: &Op) -> Result<(), &'static str> {
         let value = self.dword(op, field(op, 0)?, 0)?;
         let lane = self.dword(op, field(op, 1)?, 0)?;
-        let count = self.wave_operation(Operation::WaveGetLaneCount, &[]);
-        let one = self.int(1);
-        let last = self.binary(Binary::Sub, count, one);
-        let lane = self.binary(Binary::And, lane, last);
+        let lane = if self.half_waves() {
+            let within = self.masked(lane, DWORD_LANES - 1);
+            let base = self.half_base();
+            self.binary(Binary::Add, within, base)
+        } else {
+            let count = self.wave_operation(Operation::WaveGetLaneCount, &[]);
+            let one = self.int(1);
+            let last = self.binary(Binary::Sub, count, one);
+            self.binary(Binary::And, lane, last)
+        };
         let read = self.read_lane_at(value, lane);
+        self.write_scalars(op, read);
+        Ok(())
+    }
+
+    /// Whether a vertex or pixel program in waves of 32 reads the lanes of
+    /// its own half of a host wave of 64, each half standing for a console
+    /// wave: on an AMD card, whose driver may run such programs in waves of
+    /// 64, with the form kept.
+    pub(super) fn half_waves(&self) -> bool {
+        matches!(self.native.stage, Stage::Vs | Stage::Ps)
+            && !self.ir.wave64
+            && self.host.widest_wave > DWORD_LANES
+            && self.host.takes(&self.switches, AmdForms::HALF_WAVES)
+    }
+
+    /// The first host lane of the half of the host wave the lane is in, 0
+    /// or 32, in the current block.
+    pub(super) fn half_base(&mut self) -> dxil::Value {
+        let lane = self.lane_index();
+        self.masked(lane, DWORD_LANES)
+    }
+
+    /// Of the host's ballot words `low` and `high`, the one of the half of
+    /// the host wave the lane is in, in the current block.
+    pub(super) fn half_word(&mut self, [low, high]: [dxil::Value; 2]) -> dxil::Value {
+        let base = self.half_base();
+        let none = self.int(0);
+        let upper = self.compare(Predicate::Ne, base, none);
+        self.select(upper, high, low)
+    }
+
+    /// [`Attempt::host_first_lane`] of a program reading its half of a host
+    /// wave of 64, `value` read: the value of the half's first lane under
+    /// the guard, else of the half's first lane; a pixel program's helper
+    /// lanes their own value.
+    ///
+    /// # Errors
+    ///
+    /// Returns why the guard is missing.
+    fn half_first_lane(&mut self, op: &Op, value: dxil::Value) -> Result<(), &'static str> {
+        let every = self.out.module.bool(true);
+        let bit = self.guard()?.unwrap_or(every);
+        let guarded = self.ballot_words(bit);
+        let word = self.half_word(guarded);
+        let running = self.ballot_words(every);
+        let all = self.half_word(running);
+        let none = self.int(0);
+        let any = self.compare(Predicate::Ne, word, none);
+        let word = self.select(any, word, all);
+        let lowest = self.unary(Operation::FirstbitLo, word);
+        let base = self.half_base();
+        let lane = self.binary(Binary::Add, lowest, base);
+        let read = self.read_lane_at(value, lane);
+        let read = if self.native.stage == Stage::Ps {
+            let helper = self.helper_lane();
+            self.select(helper, value, read)
+        } else {
+            read
+        };
         self.write_scalars(op, read);
         Ok(())
     }
@@ -391,6 +472,11 @@ impl Attempt<'_> {
             return Err(NO_BALLOT);
         }
         let lane = self.lane_index();
+        let lane = if self.half_waves() {
+            self.masked(lane, DWORD_LANES - 1)
+        } else {
+            lane
+        };
         self.counted_below(op, low, lane)
     }
 

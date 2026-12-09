@@ -267,6 +267,9 @@ impl Attempt<'_> {
             self.host_ballots.insert(low, words);
             words
         };
+        if self.half_waves() && !high {
+            return Ok(self.half_word(words));
+        }
         Ok(words[usize::from(high)])
     }
 

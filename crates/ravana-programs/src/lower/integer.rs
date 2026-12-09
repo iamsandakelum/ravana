@@ -19,6 +19,9 @@ const LOW_24: u32 = 0xFF_FFFF;
 /// The bits of a byte.
 const BYTE: u32 = 0xFF;
 
+/// The bits each byte of a dword starts at.
+const BYTE_PLACES: [i32; 4] = [0, 8, 16, 24];
+
 /// An integer operation of two dwords.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Two {
@@ -471,6 +474,11 @@ impl Attempt<'_> {
             .module
             .int_value(c)
             .and_then(|bits| u32::try_from(bits.cast_unsigned() & u64::from(u32::MAX)).ok());
+        if self.switches.byte_moves
+            && let Some(selectors) = selectors
+        {
+            return Ok(Produced::one(self.bytes_moved(a, b, selectors)));
+        }
         let mut made = self.int(0);
         for at in [0, 8, 16, 24] {
             let byte = match selectors {
@@ -482,6 +490,82 @@ impl Attempt<'_> {
             made = self.binary(Binary::Or, made, placed);
         }
         Ok(Produced::one(made))
+    }
+
+    /// `v_perm_b32` of the constant selector bytes `selectors`, its parts
+    /// joined by or: the bytes one source gives moved by one distance, a
+    /// shift and a mask, the mask left out where the shift clears every
+    /// other bit; the sign bytes of one half, its sign spread across the
+    /// dword and masked; the 0xFF bytes, one constant.
+    fn bytes_moved(&mut self, a: dxil::Value, b: dxil::Value, selectors: u32) -> dxil::Value {
+        let mut shifts: Vec<(bool, i32, u32)> = Vec::new();
+        let mut signs: Vec<(bool, bool, u32)> = Vec::new();
+        let mut ones = 0;
+        for place in BYTE_PLACES {
+            let mask = BYTE << place;
+            let selector = (selectors >> place) & BYTE;
+            match selector {
+                0..=7 => {
+                    let from = BYTE_PLACES[usize::try_from(selector % 4).unwrap_or(0)];
+                    let key = (selector >= 4, place - from);
+                    match shifts.iter_mut().find(|made| (made.0, made.1) == key) {
+                        Some(made) => made.2 |= mask,
+                        None => shifts.push((key.0, key.1, mask)),
+                    }
+                }
+                8..=11 => {
+                    let key = (selector >= 10, selector % 2 == 1);
+                    match signs.iter_mut().find(|made| (made.0, made.1) == key) {
+                        Some(made) => made.2 |= mask,
+                        None => signs.push((key.0, key.1, mask)),
+                    }
+                }
+                12 => {}
+                _ => ones |= mask,
+            }
+        }
+        let mut parts = Vec::with_capacity(shifts.len() + signs.len() + 1);
+        for (from_a, distance, mask) in shifts {
+            let source = if from_a { a } else { b };
+            let by = self.int(distance.unsigned_abs());
+            let (placed, kept) = match distance {
+                0 => (source, u32::MAX),
+                up if up > 0 => (self.binary(Binary::Shl, source, by), u32::MAX << up),
+                down => (
+                    self.binary(Binary::LShr, source, by),
+                    u32::MAX >> down.unsigned_abs(),
+                ),
+            };
+            parts.push(if kept & !mask == 0 {
+                placed
+            } else {
+                self.masked(placed, mask)
+            });
+        }
+        for (from_a, top, mask) in signs {
+            let source = if from_a { a } else { b };
+            let raised = if top {
+                source
+            } else {
+                let sixteen = self.int(16);
+                self.binary(Binary::Shl, source, sixteen)
+            };
+            let thirty_one = self.int(31);
+            let spread = self.binary(Binary::AShr, raised, thirty_one);
+            parts.push(if mask == u32::MAX {
+                spread
+            } else {
+                self.masked(spread, mask)
+            });
+        }
+        if ones != 0 || parts.is_empty() {
+            parts.push(self.int(ones));
+        }
+        let mut made = parts[0];
+        for &part in &parts[1..] {
+            made = self.binary(Binary::Or, made, part);
+        }
+        made
     }
 
     /// The byte the constant selector `selector` picks: 0 to 3 a byte of

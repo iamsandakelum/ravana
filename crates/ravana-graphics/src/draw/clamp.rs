@@ -44,6 +44,7 @@
 //! comes. How each execution was clamped is counted for a line a second,
 //! `draw::clamped`.
 
+use std::collections::HashSet;
 use std::mem::ManuallyDrop;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -125,6 +126,70 @@ pub fn epoch(pc: &crate::list::host::HostList) -> u64 {
     )
 )]
 static UNFOLDED: Flag = Flag::new("RAVANA_UNFOLDED_INDIRECT", Rule::OnUnlessZero);
+
+/// Whether a list keeps each bound pipeline only once, with no reference
+/// count change for a pipeline it already holds: `RAVANA_KEEP_ONCE`, on
+/// unless 0.
+static KEEP_ONCE: Flag = Flag::new("RAVANA_KEEP_ONCE", Rule::OnUnlessZero);
+
+/// Items a list keeps alive until it has run, each held once. With `once`,
+/// a lookup by address finds an item already held, checking the last one
+/// first, so a repeat costs no reference count change and no list scan.
+/// Without it, every call clones the reference and scans the whole list,
+/// as before.
+#[derive(Debug)]
+pub struct Kept<T> {
+    /// The items held, each once.
+    items: Vec<Arc<T>>,
+    /// The addresses of the items held, used with `once`.
+    places: HashSet<usize>,
+    /// The address of the item kept last; 0 for none.
+    last: usize,
+}
+
+impl<T> Default for Kept<T> {
+    fn default() -> Self {
+        Self {
+            items: Vec::new(),
+            places: HashSet::new(),
+            last: 0,
+        }
+    }
+}
+
+impl<T> Kept<T> {
+    /// Keeps `item` until [`Kept::clear`]. See [`Kept`] for what `once`
+    /// changes.
+    pub fn keep(&mut self, item: &Arc<T>, once: bool) {
+        if !once {
+            let item = Arc::clone(item);
+            if !self.items.iter().any(|kept| Arc::ptr_eq(kept, &item)) {
+                self.items.push(item);
+            }
+            return;
+        }
+        let place = Arc::as_ptr(item).addr();
+        if place == self.last {
+            return;
+        }
+        self.last = place;
+        if self.places.insert(place) {
+            self.items.push(Arc::clone(item));
+        }
+    }
+
+    /// Releases every item held.
+    pub fn clear(&mut self) {
+        self.items.clear();
+        self.places.clear();
+        self.last = 0;
+    }
+
+    /// The items held, in the order they were first kept.
+    pub fn items(&self) -> &[Arc<T>] {
+        &self.items
+    }
+}
 
 /// Whether the tests run indirect dispatches unfolded whatever the switch
 /// says.
@@ -542,7 +607,7 @@ pub struct ListIndirect {
     /// Whether the scratch is readable as arguments now; else common.
     readable: bool,
     /// The host pipelines the list's draws bound, kept until it has run.
-    pipelines: Vec<Arc<HostPipeline>>,
+    pipelines: Kept<HostPipeline>,
     /// The pass of clamps open in this recording, with the title's copies
     /// and clears the list had counted when it opened.
     batch: Option<(batch::JobList, u64)>,
@@ -1087,19 +1152,15 @@ impl ListIndirect {
 
     /// Keeps `pipeline`, which a draw recorded on the list binds, until
     /// the list has run: those of a recording go when the list records
-    /// again, as it does only once reset after its run.
-    pub fn keep(&mut self, pipeline: Arc<HostPipeline>) {
+    /// again, as it does only once reset after its run. With
+    /// `RAVANA_KEEP_ONCE=1`, a pipeline the list already holds costs no
+    /// reference count change.
+    pub fn keep(&mut self, pipeline: &Arc<HostPipeline>) {
         if self.closed {
             self.pipelines.clear();
             self.closed = false;
         }
-        if !self
-            .pipelines
-            .iter()
-            .any(|kept| Arc::ptr_eq(kept, &pipeline))
-        {
-            self.pipelines.push(pipeline);
-        }
+        self.pipelines.keep(pipeline, KEEP_ONCE.on());
     }
 
     /// At the list's close: the scratch back to common, and the budget's

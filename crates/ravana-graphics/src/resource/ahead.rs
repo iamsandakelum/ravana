@@ -6,8 +6,8 @@
 //! lead-in: two threads of Ravana's stage it and copy it on a copy queue
 //! of their own, up to 16 MiB or 64 textures a batch, and once the copy
 //! has run the texture is noted filled and on the card, so the slots that
-//! kept what they showed for it are made again before the next
-//! submission's lists, where before every first upload was staged on the
+//! kept what they showed for it are made again at once by the thread that
+//! saw the copy land, where before every first upload was staged on the
 //! submitting thread within the staging budget and the rest carried. Such a first upload that reaches a submission's
 //! lead-in still free to wait, turned down for room when it was asked or
 //! carried from a submission before, goes ahead from there the same way.
@@ -675,7 +675,9 @@ impl Worker {
     /// each texture filled; an upload with nothing staged of a copy never
     /// filled records the copy's blank, a neutral surface, or zeros with
     /// `RAVANA_PARTIAL_UPLOADS` set, as before, and lands unfilled, as does
-    /// one the queue refused.
+    /// one the queue refused. Once the batch has landed and those waiting
+    /// for it were told, the slots held for the copies it filled are made
+    /// again here, so they show the copies the moment they are on the card.
     fn run(&self, batch: &[Job], value: u64) {
         let Some(host) = crate::host::made() else {
             land(batch);
@@ -710,13 +712,18 @@ impl Worker {
             let _ = unsafe { WaitForSingleObject(self.event.0, INFINITE) };
         }
         crate::failure::if_lost(|| String::from("an uploads-ahead list, waited for"));
+        let mut noted = false;
         for (copy, buffer, held, filled) in recorded {
             if ran && filled {
                 copies::note_ahead(&copy, held);
+                noted = true;
             }
             factory::give_back(buffer);
         }
         land(batch);
+        if noted {
+            crate::descriptor::standin::swap(host);
+        }
     }
 }
 
@@ -741,8 +748,8 @@ fn next_batch() -> Vec<Job> {
 
 /// The uploads of `batch` have landed: off the way, their bytes given
 /// back, counted, and those waiting for them told; those that did not fill
-/// their copies parked to go again, the slots of the others made at the
-/// next submission, their copies now on the card.
+/// their copies parked to go again, the slots of the others made again by
+/// the caller, their copies now on the card.
 fn land(batch: &[Job]) {
     {
         let mut way = ON_WAY.lock().unwrap_or_else(PoisonError::into_inner);

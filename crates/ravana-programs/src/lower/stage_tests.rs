@@ -915,6 +915,17 @@ fn mesh_program(words: &[u32], threads: u32) -> native::Program {
     }
 }
 
+/// A mesh program's group shared memory is its record's size rounded up
+/// to 1 KiB.
+#[test]
+fn mesh_group_memory_rounds_to_granules() {
+    let mut native = mesh_program(&[], 32);
+    for (recorded, allocated) in [(0, 0), (3072, 3072), (10_368, 11_264)] {
+        native.lds_bytes = recorded;
+        assert_eq!(native.lds_allocated(), allocated, "{recorded}");
+    }
+}
+
 /// A mesh group of 32 threads, more than the three vertices and the one
 /// primitive it writes, exporting each lane's position and parameter row
 /// and a triangle of vertices 0, 1 and 2: its prologue sets the counts and

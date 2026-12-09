@@ -3,7 +3,13 @@
 //! make it draw its scene at the mode's share of the output through its
 //! FidelityFX path are written over its mapped image after the output's,
 //! once every place has been checked to hold what that build has there. A
-//! Series S takes that path already, at its own sizes. Unless
+//! Series S takes that path already, at two thirds of its 1920x1080. The
+//! same changes give it a smaller mode's share, unless `RAVANA_S_SCENE=0`,
+//! but never a larger scene: its render targets have no room for one.
+//! Where neither DLSS nor AMD FSR answers a Series S's own upscaling, its
+//! renderer becomes the game's own temporal upscaler, as on a Series X,
+//! unless `RAVANA_S_TEMPORAL=0` or `RAVANA_CONSOLE_FSR4` asks for the
+//! console's network. Unless
 //! `RAVANA_RENDER_GRID=0`, Ravana's code then follows the upscaler's sizing
 //! function for a mode whose scene goes on 16-pixel lines, writing the size
 //! [`Upscaling::render_size_on`] puts there over the one the game worked
@@ -23,7 +29,7 @@ use ravana_core::Console;
 use ravana_core::graphics::{self, Upscaling};
 use ravana_core::switches::Text;
 use ravana_sys::patch::detour;
-use ravana_title::upscaler::{Check, SIZING_FUNCTION, changes, dlss_bias, holds};
+use ravana_title::upscaler::{Check, SIZING_FUNCTION, changes, dlss_bias, holds, temporal_pass};
 
 use crate::image::LoadedImage;
 
@@ -47,48 +53,104 @@ static TOLD: AtomicU64 = AtomicU64::new(0);
 type Sizing = extern "system" fn(u64, u64, u64, i32, i32) -> i32;
 
 /// Changes the game in `image` to upscale through DLSS or FSR where one
-/// runs, on `console`, and logs what it made of it.
+/// runs, on `console`, and logs the result. On a Series S where nothing
+/// answers the game's own upscaling, it switches to the game's own
+/// temporal upscaler.
 pub(crate) fn apply(image: LoadedImage, console: Console) {
     let upscaling = ravana_graphics::effective::effective().upscaling.runs;
-    let mode = match upscaling {
-        Upscaling::Dlss(mode) => format!("DLSS {}", mode.name()),
-        Upscaling::Fsr(mode) => format!("FSR {}", mode.name()),
-        Upscaling::Game => return,
-    };
     let known = BUILD
         .get()
         .and_then(ravana_title::identity::identify)
         .is_some();
-    if console != Console::SeriesX {
-        tracing::info!(target: "display", "the Series S upscales through its own path, which Ravana's upscaler takes as it is");
-        if takes_dlss_bias(upscaling) {
-            unbias(image, known);
-        }
-        return;
-    }
-    let (Some(quality), Some(scale)) = (upscaling.quality_mode(), upscaling.scale()) else {
-        return;
-    };
-    let (checks, writes) = changes(quality, scale);
-    let differs = checks.iter().find(|check| !holds_at(image, check));
-    if !known || differs.is_some() {
-        let rva = differs.map(|check| check.rva);
-        tracing::warn!(target: "display", known, ?rva, "the game's image is not the known build here; its own upscaler runs");
-        return;
-    }
-    for write in &writes {
-        if let Err(error) = crate::output::write_bytes(image, write.rva, &write.bytes) {
-            tracing::error!(target: "display", rva = format_args!("{:#x}", write.rva), %error, "a change for Ravana's upscaler could not be written");
+    let mode = match upscaling {
+        Upscaling::Dlss(mode) => format!("DLSS {}", mode.name()),
+        Upscaling::Fsr(mode) => format!("FSR {}", mode.name()),
+        Upscaling::Game => {
+            if console == Console::SeriesS && ravana_graphics::upscale::own_temporal() {
+                temporal(image, known);
+            }
             return;
         }
+    };
+    if console != Console::SeriesX {
+        series_s(image, upscaling, &mode, known);
+        return;
     }
-    tracing::info!(target: "display", mode, scale, "the game draws its scene for Ravana's upscaler at this share of the output");
+    if !share(image, upscaling, &mode, known) {
+        return;
+    }
     if takes_dlss_bias(upscaling) {
         unbias(image, known);
     }
     if graphics::render_grid() && upscaling.on_grid_lines() {
         follow_sizing(image, upscaling);
     }
+}
+
+/// Writes the changes that make the game in `image` draw its scene at
+/// `upscaling`'s share of the output through its FidelityFX path (`mode`
+/// in words). It writes only when the image is the known build (`known`)
+/// and every place holds that build's bytes. Returns whether it wrote
+/// them, and logs either way.
+fn share(image: LoadedImage, upscaling: Upscaling, mode: &str, known: bool) -> bool {
+    let (Some(quality), Some(scale)) = (upscaling.quality_mode(), upscaling.scale()) else {
+        return false;
+    };
+    let (checks, writes) = changes(quality, scale);
+    let differs = checks.iter().find(|check| !holds_at(image, check));
+    if !known || differs.is_some() {
+        let rva = differs.map(|check| check.rva);
+        tracing::warn!(target: "display", known, ?rva, "the game's image is not the known build here; its own upscaler runs");
+        return false;
+    }
+    for write in &writes {
+        if let Err(error) = crate::output::write_bytes(image, write.rva, &write.bytes) {
+            tracing::error!(target: "display", rva = format_args!("{:#x}", write.rva), %error, "a change for Ravana's upscaler could not be written");
+            return false;
+        }
+    }
+    tracing::info!(target: "display", mode, scale, "the game draws its scene for Ravana's upscaler at this share of the output");
+    true
+}
+
+/// The Series S path with `upscaling` running (`mode` in words). The game
+/// takes its FidelityFX path at two thirds of the output. A mode with a
+/// smaller share draws its scene at that share, on the grid as on a
+/// Series X, unless `RAVANA_S_SCENE=0`. A larger scene is never drawn:
+/// the render targets have no room for it. With DLSS, the DLSS bias
+/// applies either way.
+fn series_s(image: LoadedImage, upscaling: Upscaling, mode: &str, known: bool) {
+    let drawn = upscaling.series_s_size_on(graphics::render_grid(), graphics::s_scene_shared());
+    let smaller = drawn.is_some_and(|size| size != graphics::SERIES_S_MOST);
+    if smaller && share(image, upscaling, mode, known) {
+        if graphics::render_grid() && upscaling.on_grid_lines() {
+            follow_sizing(image, upscaling);
+        }
+    } else {
+        tracing::info!(target: "display", "the Series S upscales through its own path at two thirds of its output, which Ravana's upscaler takes as it is");
+    }
+    if takes_dlss_bias(upscaling) {
+        unbias(image, known);
+    }
+}
+
+/// Switches a Series S game in `image` to its own temporal upscaler, as
+/// on a Series X, when neither DLSS nor AMD FSR answers its upscaling.
+/// This replaces the FidelityFX path, whose network would run translated
+/// on the GPU. It writes only when the image is the known build (`known`)
+/// and the place holds that build's bytes, and logs either way. A refusal
+/// leaves the network.
+fn temporal(image: LoadedImage, known: bool) {
+    let (check, write) = temporal_pass();
+    if !known || !holds_at(image, &check) {
+        tracing::warn!(target: "display", known, "the game's choice of upscaler is not the known build's here; the console's network upscales on the card");
+        return;
+    }
+    if let Err(error) = crate::output::write_bytes(image, write.rva, &write.bytes) {
+        tracing::error!(target: "display", rva = format_args!("{:#x}", write.rva), %error, "the change to the game's own temporal upscaler could not be written");
+        return;
+    }
+    tracing::info!(target: "display", "the Series S's own upscaling runs the game's temporal upscaler, as a Series X does, in place of the console's network (RAVANA_S_TEMPORAL)");
 }
 
 /// Whether `image` holds at `check`'s place what it asks.

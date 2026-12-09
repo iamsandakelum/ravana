@@ -1,15 +1,22 @@
 //! Buffer atomics: an operation on a dword of a raw view for writing, made
 //! in a block only the lanes the guard holds in enter. With `glc` the old
 //! value comes back into the data VGPR, whose own value lanes outside the
-//! guard keep. Image atomics name their operations alike.
+//! guard keep. Image atomics name their operations alike. On an AMD card
+//! the structure builder's memory atomics come after a fence of the
+//! memory every group writes.
 
 use super::attempt::Attempt;
+use super::options::AmdForms;
 use crate::dxil::op::Operation;
 use crate::dxil::{self, Binary};
 use crate::front::ir::Op;
 use crate::isa::effects::Register;
 use crate::isa::fields::{Field, Memory};
 use crate::trace::Source;
+
+/// The barrier mode that fences the memory every group writes, waiting
+/// for nothing else.
+const GLOBAL_FENCE: u32 = 2;
 
 /// What a buffer atomic does: the host's operation code, the value
 /// negated for a difference, or a compare-swap.
@@ -74,6 +81,7 @@ impl<'a> Attempt<'a> {
         atomic: Atomic,
     ) -> Result<(), &'static str> {
         let name = op.machine.name();
+        self.builder_fence();
         let (handle, at) = self.raw_place(op, memory, source, true)?;
         let data = memory.data.ok_or(name)?;
         let Field::Vector { register, .. } = data else {
@@ -104,6 +112,26 @@ impl<'a> Attempt<'a> {
             self.write_vgpr(op, register, old, None);
         }
         Ok(())
+    }
+
+    /// A fence of the memory every group writes, in the current block,
+    /// ahead of a memory atomic of the structure builder's programs on an
+    /// AMD card: what a group wrote reaches memory before another group
+    /// sees the atomic that hands it on.
+    pub(super) fn builder_fence(&mut self) {
+        if !self.spilled || !self.host.takes(&self.switches, AmdForms::BVH_FENCES) {
+            return;
+        }
+        let int = self.out.types.int;
+        let void = self.out.types.void;
+        let function = self
+            .out
+            .module
+            .operation(Operation::Barrier, void, void, &[int]);
+        let mode = self.int(GLOBAL_FENCE);
+        self.out
+            .module
+            .call_operation(self.current, function, Operation::Barrier, &[mode]);
     }
 
     /// The old value of the element of `handle` at `at`, of the type of

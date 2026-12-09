@@ -826,9 +826,10 @@ fn more(count: usize, place: &str) -> Entry {
 }
 
 /// `shown`'s note after its value, behind a quiet dot, in `room` columns
-/// with the dot: as many of its parts as fit in `tone`, else its brief,
-/// else none.
+/// with the dot. It shows as many parts as fit, in `tone`, or in the
+/// warning tone where the note warns; else its brief; else nothing.
 fn note(shown: &Shown, room: usize, tone: Tone) -> Vec<Piece> {
+    let tone = if shown.warning { Tone::Warning } else { tone };
     let room = room.saturating_sub(3);
     let parts: Vec<Piece> = shown
         .note
@@ -853,7 +854,8 @@ fn note(shown: &Shown, room: usize, tone: Tone) -> Vec<Piece> {
 /// the arrows change it where it `steps`, having another value to go to;
 /// a chosen download's is bold, as Enter acts on it and the arrows do not,
 /// and so is a chosen setting's with nothing to step to; what a start does
-/// not honour, `honoured` false, is quiet.
+/// not honour, `honoured` false, is quiet. A note that warns uses the
+/// warning tone where the value is honoured.
 fn setting_row(
     row: Item,
     (chosen, steps): (bool, bool),
@@ -874,8 +876,23 @@ fn setting_row(
         piece(value_tone, value),
     ];
     let used = panel::pieces_width(&pieces);
-    pieces.extend(note(shown, width.saturating_sub(used), Tone::Quiet));
+    let room = width.saturating_sub(used);
+    pieces.extend(if honoured {
+        note(shown, room, Tone::Quiet)
+    } else {
+        quiet_note(shown, room)
+    });
     Row::text(pieces)
+}
+
+/// `shown`'s note as [`note`] draws it, but quiet even where it warns,
+/// for a value a start does not honour.
+fn quiet_note(shown: &Shown, room: usize) -> Vec<Piece> {
+    let quiet = Shown {
+        warning: false,
+        ..shown.clone()
+    };
+    note(&quiet, room, Tone::Quiet)
 }
 
 /// The mark at the start of a row of a list: the accent's when `chosen`.
@@ -900,13 +917,20 @@ fn listed(chosen: bool, text: String, shown: &Shown, width: usize) -> Row {
 }
 
 /// The row of `choice` among choices whose words take `column` columns,
-/// `width` columns wide: the one set marked and in accent, its note plain;
-/// the rest plain, their notes quiet; one a start does not honour quiet.
+/// `width` columns wide. The value set is marked and in the accent, its
+/// note plain. Other values are plain, their notes quiet. A note that
+/// warns uses the warning tone. A value a start does not honour is
+/// quiet.
 fn choice_row(choice: &Choice, column: usize, width: usize) -> Row {
     let (mark_tone, words_tone, note_tone) = match (choice.current, choice.honoured) {
         (true, true) => (Tone::Accent, Tone::Accent, Tone::Plain),
         (false, true) => (Tone::Plain, Tone::Plain, Tone::Quiet),
         (_, false) => (Tone::Quiet, Tone::Quiet, Tone::Quiet),
+    };
+    let note_tone = if choice.honoured && choice.shown.warning {
+        Tone::Warning
+    } else {
+        note_tone
     };
     let mark = if choice.current { "● " } else { "  " };
     let words = format!("{:<column$}", choice.shown.value);
@@ -1372,8 +1396,9 @@ fn keys(screen: &Screen) -> Row {
 /// that do the most first, and how to move quietly on the right. On the
 /// settings page Enter fetches the download chosen when its files are not
 /// here and gets the BCPack tables when their row is chosen and they are
-/// not, D fetches DLSS's files where the RTX card lacks them, and the
-/// arrows change no download.
+/// not, D fetches the files of the upscaler the card lacks, DLSS's on an
+/// RTX card and AMD FSR's on an AMD card, and the arrows change no
+/// download.
 fn keys_at(screen: &Screen, row: usize) -> Row {
     let key = |name: &str, does: &str, last: bool| {
         [
@@ -1397,10 +1422,17 @@ fn keys_at(screen: &Screen, row: usize) -> Row {
             } else {
                 "play"
             };
-            let dlss = screen.wants_dlss().then(|| key("D", "get DLSS", false));
+            let upscaler = screen.missing_upscaler().map(|extra| {
+                let get = if extra == Extra::Fsr {
+                    "get FSR"
+                } else {
+                    "get DLSS"
+                };
+                key("D", get, false)
+            });
             Row::line(
                 std::iter::once(key("Enter", enter, false))
-                    .chain(dlss)
+                    .chain(upscaler)
                     .chain([
                         key("Esc", "quit", false),
                         key("G", "game", false),
@@ -1726,6 +1758,7 @@ fn action_row(screen: &Screen, action: Action, chosen: bool, width: usize) -> Ro
         value: String::new(),
         note: Vec::new(),
         brief: String::new(),
+        warning: false,
     };
     match action {
         Action::BackUp => listed(chosen, String::from("back up the saves now"), &none, width),
@@ -1786,6 +1819,7 @@ fn saves_pane(screen: &Screen, action: Action, width: usize) -> Pane {
                         value: save.name.clone(),
                         note: parts,
                         brief: String::new(),
+                        warning: false,
                     },
                     current: false,
                     honoured: true,
@@ -1843,6 +1877,7 @@ fn backup_words(backup: &Backup, today: Option<Local>) -> (String, Shown) {
             value: String::new(),
             note: vec![how.to_owned(), panel::counted(count, "save", "saves")],
             brief: String::new(),
+            warning: false,
         },
     )
 }
@@ -1924,6 +1959,7 @@ fn opening_row(screen: &Screen, opening: Opening, chosen: bool, width: usize) ->
         } else {
             vec![size]
         },
+        warning: false,
     };
     listed(chosen, text, &shown, width)
 }
@@ -2180,7 +2216,7 @@ mod tests {
 │   resolution          auto · 2560x1600             │   AMD FSR Quality            1696x1056 · 44% of the pixels   │
 │   refresh rate        auto · 240 Hz                │   AMD FSR Balanced           1504x928 · 34% of the pixels    │
 │   output              auto · 2560x1600             │   AMD FSR Performance        1280x800 · 25% of the pixels    │
-│   and 9 more                                       │   AMD FSR Ultra Performance  848x528 · 11% of the pixels     │
+│   and 10 more                                      │   AMD FSR Ultra Performance  848x528 · 11% of the pixels     │
 ├────────────────────────────────────────────────────┴──────────────────────────────────────────────────────────────┤
 │ DLSS draws the scene smaller and NVIDIA's model rebuilds the detail at the output's size; the game's own upscaler │
 │ is the one the console uses.                                                                                      │
@@ -2210,7 +2246,7 @@ mod tests {
 │   monitor             NE160QDM-NZC                 │   AMD FSR Native AA          2560x1600 │
 │   resolution          auto · 2560x1600             │   AMD FSR Quality            1696x1056 │
 │   refresh rate        auto · 240 Hz                │   AMD FSR Balanced           1504x928  │
-│   and 10 more                                      │   and 2 more                           │
+│   and 11 more                                      │   and 2 more                           │
 ├────────────────────────────────────────────────────┴────────────────────────────────────────┤
 │ DLSS draws the scene smaller and NVIDIA's model rebuilds the detail at the output's size;   │
 │ the game's own upscaler is the one the console uses.                                        │
@@ -2574,7 +2610,7 @@ mod tests {
     /// lines, the one line of facts in the title's section at 23, with the
     /// band and what the row is by default at 24, then with a rule of their
     /// own two lines of facts at 25, three at 26 and all four from 27, the
-    /// band and the default again from 28, the whole list from 40, then the
+    /// band and the default again from 28, the whole list from 41, then the
     /// newest saves a line each, after which the frame ends at its last row.
     /// On a lower console the list scrolls around the row chosen, the keys
     /// stay, and the credits go only below nine lines.
@@ -2592,8 +2628,8 @@ mod tests {
             let shows = |text: &str| lines.iter().any(|line| line.starts_with(text));
             let has = |text: &str| lines.iter().any(|line| line.contains(text));
             let height = match room {
-                41 => 40,
-                46.. => 45,
+                42 => 41,
+                47.. => 46,
                 _ => room,
             };
             assert_eq!(lines.len(), height, "{room}: {lines:#?}");
@@ -2602,8 +2638,8 @@ mod tests {
                 23 => (1, false, false, 0),
                 24 => (1, true, true, 0),
                 25..=27 => (room - 23, false, false, 0),
-                28..=41 => (4, true, true, 0),
-                42..=45 => (4, true, true, room - 41),
+                28..=42 => (4, true, true, 0),
+                43..=46 => (4, true, true, room - 42),
                 _ => (4, true, true, 4),
             };
             let seen = facts.iter().filter(|fact| shows(fact)).count();
@@ -2631,7 +2667,7 @@ mod tests {
                 assert_eq!(has("Released under"), room >= 9, "{room}");
                 assert_eq!(
                     has(" more"),
-                    room == 8 || (10..40).contains(&room),
+                    room == 8 || (10..41).contains(&room),
                     "{room}: {lines:#?}"
                 );
             }
@@ -3055,9 +3091,9 @@ mod tests {
 │ game      D:\\Games\\MyDump                            backups   6 backups · last made today 13:50                  │
 │ settings  %LOCALAPPDATA%\\Ravana\\ravana.toml          logs      last start today 14:02 · 2 warnings                │
 ├────────────────────────────────────────────────────┬──────────────────────────────────────────────────────────────┤
-│   and 10 more above                                │ get FSR                                   AMD FSR SDK v2.4.0 │
-│   refresh rate        auto · 240 Hz                │ Enter fetches FSR                                            │
-│   output              auto · 2560x1600             │ · about 83 MB from AMD's GitHub                              │
+│   and 11 more above                                │ get FSR                                   AMD FSR SDK v2.4.0 │
+│   output              auto · 2560x1600             │ Enter fetches FSR                                            │
+│   HUD and menus       wide · to the edges          │ · about 83 MB from AMD's GitHub                              │
 │   textures            auto · on demand             │ · every file checked by AMD's signature                      │
 │   card memory         auto · 8 GB on this card     │ · kept in Ravana's data folder                               │
 │   dark areas          0.8 · Ravana's default       │ · then back here saying what was kept                        │

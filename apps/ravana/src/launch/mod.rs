@@ -231,10 +231,18 @@ impl Screen {
         }
     }
 
-    /// Whether D fetches DLSS's files on the settings page: the card is an
-    /// NVIDIA RTX card, which would use them, and they are not here.
-    pub(crate) fn wants_dlss(&self) -> bool {
-        self.pc.rtx() && !self.kept.contains(&Extra::Dlss)
+    /// The download D fetches on the settings page: DLSS's files on an
+    /// NVIDIA RTX card and AMD FSR's on an AMD card, the upscaler Ravana's
+    /// choice takes there, when they are not here.
+    pub(crate) fn missing_upscaler(&self) -> Option<Extra> {
+        let extra = if self.pc.rtx() {
+            Extra::Dlss
+        } else if self.pc.amd() {
+            Extra::Fsr
+        } else {
+            return None;
+        };
+        (!self.kept.contains(&extra)).then_some(extra)
     }
 
     /// What the saves page offers, top to bottom.
@@ -779,7 +787,8 @@ fn turn(screen: &mut Screen, page: Page) {
 /// Does what `key` asks on the settings page: Enter fetches the download
 /// chosen when its files are not here, looks for the BCPack tables when
 /// their row is chosen and they are not here, and starts the game
-/// otherwise; D fetches DLSS's files where the RTX card lacks them.
+/// otherwise; D fetches the files of the upscaler the card lacks, DLSS's
+/// on an RTX card and AMD FSR's on an AMD card.
 fn settings_key(screen: &mut Screen, key: Key) -> Next {
     if let Some(row) = moved(screen.row, Row::ALL.len() - 1, key) {
         screen.row = row;
@@ -788,7 +797,9 @@ fn settings_key(screen: &mut Screen, key: Key) -> Next {
     match key {
         Key::Enter if screen.imports() => return Next::Import,
         Key::Enter => return screen.fetches().map_or(Next::Play, Next::Fetch),
-        Key::Char('d' | 'D') if screen.wants_dlss() => return Next::Fetch(Extra::Dlss),
+        Key::Char('d' | 'D') => {
+            return screen.missing_upscaler().map_or(Next::Stay, Next::Fetch);
+        }
         Key::Escape | Key::Char('q' | 'Q') => return Next::Quit,
         Key::Left | Key::Right => change(screen, key == Key::Left),
         Key::Char('g' | 'G') | Key::Tab => turn(screen, Page::Game),
@@ -1111,24 +1122,32 @@ pub(crate) mod tests {
             .context("reading the release archive"))
     }
 
-    /// D asks for DLSS's files from any row while the RTX card lacks them,
-    /// as Enter on their row does; once they are here, or on a card that is
-    /// not an RTX card, D does nothing and nothing is fetched.
+    /// D asks for the files of the upscaler the card would use from any
+    /// row while they are not here, as Enter on their row does: DLSS's on
+    /// the RTX card and AMD FSR's on an AMD card; once they are here, or on
+    /// a card of another maker, D does nothing and nothing is fetched.
     #[test]
-    fn d_gets_dlss_where_the_rtx_card_lacks_it() {
+    fn d_gets_the_upscaler_the_card_lacks() {
         let home = tempfile::tempdir().unwrap();
         let mut screen = screen_in(home.path());
-        assert!(screen.wants_dlss());
+        assert_eq!(screen.missing_upscaler(), Some(Extra::Dlss));
         assert_eq!(
             answer(&mut screen, Key::Char('d')),
             Next::Fetch(Extra::Dlss)
         );
         fetched(&mut screen, Extra::Dlss, placed);
-        assert!(!screen.wants_dlss());
+        assert_eq!(screen.missing_upscaler(), None);
         assert_eq!(answer(&mut screen, Key::Char('D')), Next::Stay);
+        let mut amd = screen_in(home.path());
+        amd.pc.card = Some(String::from("AMD Radeon RX 7900 XTX"));
+        assert_eq!(amd.missing_upscaler(), Some(Extra::Fsr));
+        assert_eq!(answer(&mut amd, Key::Char('D')), Next::Fetch(Extra::Fsr));
+        fetched(&mut amd, Extra::Fsr, placed);
+        assert_eq!(amd.missing_upscaler(), None);
+        assert_eq!(answer(&mut amd, Key::Char('d')), Next::Stay);
         let mut other = screen_in(home.path());
-        other.pc.card = Some(String::from("AMD Radeon RX 7900 XTX"));
-        assert!(!other.wants_dlss());
+        other.pc.card = Some(String::from("Intel(R) Arc(TM) A770 Graphics"));
+        assert_eq!(other.missing_upscaler(), None);
         assert_eq!(answer(&mut other, Key::Char('d')), Next::Stay);
     }
 

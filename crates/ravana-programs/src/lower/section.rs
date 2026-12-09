@@ -57,12 +57,15 @@ const PREFIX_OPERATION: &str = "a wave prefix of an operation other than a sum";
 /// every lane runs is refused.
 const WHERE_NOT_EVERY: &str = "a wave reduction where not every lane runs";
 
-/// Why a wave sum of 16-bit floats on host waves of other than 32 lanes,
-/// or of a console wave of 64 a host wave holds whole, is refused.
+/// Why a wave sum of 16-bit floats on host waves of neither 32 lanes nor
+/// the 64 of a whole console wave of 64 is refused.
 const HALF_SUM: &str = "a wave sum of 16-bit floats";
 
 /// The lanes of the host waves the 16-bit float tree sum is made for.
 const HALF_LANES: u32 = 32;
+
+/// The lanes of a console wave of 64 a host wave runs whole.
+const WHOLE_LANES: u32 = 64;
 
 /// The source code of the inline constant -1.
 const MINUS_ONE: u16 = 193;
@@ -1870,14 +1873,16 @@ impl Attempt<'_> {
     /// steps adds to each lane's part the part of the aligned group beside
     /// its own, read from that group's lowest running lane; a console wave
     /// of 64 run as two host waves adds the lower half's sum and the
-    /// upper's. The high half is the console wave's lane 0's, the
-    /// identity's where that lane is elsewhere.
+    /// upper's, and one a host wave of 64 runs whole takes a sixth step over
+    /// the two halves of the wave. The high half is the console wave's lane
+    /// 0's, the identity's where that lane is elsewhere.
     ///
     /// # Errors
     ///
-    /// Refuses the sum where the host's waves are not of 32 lanes, and
-    /// where a console wave of 64 runs as two host waves that exchange but
-    /// not every lane runs `block`, its block needed.
+    /// Refuses the sum where the host's waves are of neither 32 lanes nor
+    /// the 64 of a whole console wave of 64, and where a console wave of 64
+    /// runs as two host waves that exchange but not every lane runs
+    /// `block`, its block needed.
     fn half_summed(
         &mut self,
         block: usize,
@@ -1886,7 +1891,12 @@ impl Attempt<'_> {
     ) -> Result<dxil::Value, &'static str> {
         let exchanging = !self.modes.local && self.halves.as_ref().is_some_and(Halves::exchanging);
         let halves = self.halves.is_some();
-        if (self.ir.wave64 && !halves) || self.host.widest_wave != HALF_LANES {
+        let whole = self.ir.wave64 && !halves && self.out.wave_size == Some(WHOLE_LANES);
+        if whole {
+            return Ok(self.half_summed_whole(x, identity));
+        }
+        let narrow = self.host.widest_wave == HALF_LANES || self.out.wave_size == Some(HALF_LANES);
+        if (self.ir.wave64 && !halves) || !narrow {
             return Err(HALF_SUM);
         }
         if exchanging && !self.every_lane(block) {
@@ -1928,6 +1938,52 @@ impl Attempt<'_> {
             top = self.exchange(top)[0];
         }
         Ok(self.binary(Binary::Or, top, sum))
+    }
+
+    /// [`Attempt::half_summed`] over a console wave of 64 a host wave of 64
+    /// runs whole: six steps over the wave's two ballot dwords, each lane
+    /// adding the part of the aligned group beside its own, read from that
+    /// group's lowest running lane, the identity where none runs; the high
+    /// half lane 0's, the identity's where it does not run.
+    fn half_summed_whole(&mut self, x: dxil::Value, identity: u32) -> dxil::Value {
+        let every = self.out.module.bool(true);
+        let [low, high] = self.ballot_words(every);
+        let lane = self.lane_index();
+        let low_half = self.int(0xFFFF);
+        let whole = self.int(identity);
+        let identity = self.int(identity & 0xFFFF);
+        let zero = self.int(0);
+        let one = self.int(1);
+        let word_lanes = self.int(HALF_LANES);
+        let within_word = self.int(HALF_LANES - 1);
+        let mut sum = self.binary(Binary::And, x, low_half);
+        for step in 0..6_u32 {
+            let shift = self.int(step);
+            let group = self.binary(Binary::LShr, lane, shift);
+            let partner = self.binary(Binary::Xor, group, one);
+            let start = self.binary(Binary::Shl, partner, shift);
+            let upper = self.compare(Predicate::UGe, start, word_lanes);
+            let word = self.select(upper, high, low);
+            let ones = self.int(u32::MAX >> (HALF_LANES - (1_u32 << step)));
+            let at = self.binary(Binary::And, start, within_word);
+            let span = self.binary(Binary::Shl, ones, at);
+            let present = self.binary(Binary::And, word, span);
+            let any = self.compare(Predicate::Ne, present, zero);
+            let lowest = self.unary(Operation::FirstbitLo, present);
+            let base = self.select(upper, word_lanes, zero);
+            let lowest = self.binary(Binary::Add, lowest, base);
+            let from = self.select(any, lowest, lane);
+            let read = self.read_at(sum, from);
+            let part = self.select(any, read, identity);
+            sum = self.half_added(sum, part);
+        }
+        let lane_zero = self.masked(low, 1);
+        let zero_runs = self.compare(Predicate::Ne, lane_zero, zero);
+        let first = self.read_at(x, zero);
+        let first = self.select(zero_runs, first, whole);
+        let high_half = self.int(0xFFFF_0000);
+        let top = self.binary(Binary::And, first, high_half);
+        self.binary(Binary::Or, top, sum)
     }
 
     /// The 16-bit float sum of the halves in the low bits of `a` and `b`,

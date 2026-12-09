@@ -2,15 +2,19 @@
 //! the full panel or the extended figures show: the write log's questions
 //! asked ahead of submissions, the pacing of ray-tracing structure work,
 //! the host's two queues, the sends ahead of a submission's lists and the
-//! passes promised to submissions, the slots kept on their old pictures,
-//! the texture views standing in for uploads to come and the held slots
-//! made again, the staged views found and made, the scratch slots refused, the
+//! passes promised to submissions, the fed heap's copies before and after
+//! merging, the slots kept on their old pictures, the texture views
+//! standing in for uploads to come, the held slots made again, the missed
+//! slots and the blank streamed-texture slots that submissions met, the
+//! staged views found and made, the scratch slots refused, the
 //! clamps' buffers kept, the levels streamed textures are asked below the
-//! game's choice with what their drop earned, and the work beside the line:
+//! game's choice with what their drop earned, the level drops' textures
+//! made ahead of the drain and left to it, and the work beside the line:
 //! the write watch's kernel calls outside the submissions' queries with the
 //! caller that took most, the heap buffer passes, the read-back objects'
 //! landings, the relay's and the sweep's waits, the room's sweeps and the
-//! kept heaps made and let go; each set written
+//! kept heaps made and let go, the console instructions emulated for the
+//! game, and the audio workers' time; each set written
 //! whole by the line that counts it, a few stores once a second, and read
 //! whole by the overlay's thread. The ray-tracing structures' counts and
 //! the workers a hold of the title added are read where they are kept,
@@ -38,12 +42,16 @@ static SENDS: Whole<2> = Whole::new();
 /// The passes of sends promised to submissions, a frame.
 static PROMISED: Whole<1> = Whole::new();
 
+/// Fed heap copies per frame: taken by sends, and uploaded after merging.
+static FED: Whole<2> = Whole::new();
+
 /// The slots kept on what they showed now.
 static HOLDS: Whole<1> = Whole::new();
 
-/// The texture views standing in for uploads to come and the held slots
-/// made again once their copies were on the card, a frame.
-static STANDING: Whole<2> = Whole::new();
+/// Per frame: texture views standing in for uploads and held slots made
+/// again. Per submission: missed slots on average and at most, and blank
+/// slots of streamed textures on average.
+static STANDING: Whole<5> = Whole::new();
 
 /// The staged views made and found, a frame.
 static STAGED: Whole<2> = Whole::new();
@@ -163,6 +171,35 @@ pub fn heaps_second(made: u64, gone: u64) {
 /// mebibytes their drop earned.
 static DETAIL: Whole<2> = Whole::new();
 
+/// The level drops' textures made ahead of the drain and those left to it,
+/// a second.
+static DROPS: Whole<2> = Whole::new();
+
+/// Console instructions emulated for the game, per frame: faults and
+/// handler milliseconds.
+static CONSOLE: Whole<2> = Whole::new();
+
+/// Takes the console instructions emulated per frame: `faults` and the
+/// handler's `milliseconds`.
+pub fn console_second(faults: f64, milliseconds: f64) {
+    if super::figures_shown() {
+        CONSOLE.write(&[faults, milliseconds]);
+    }
+}
+
+/// The audio workers in the last second: busy milliseconds and late DSP
+/// blocks.
+static AUDIO: Whole<2> = Whole::new();
+
+/// Takes the audio workers' busy `milliseconds` in the last second and the
+/// DSP blocks that completed `late`.
+#[expect(clippy::cast_precision_loss, reason = "a second's late blocks are few")]
+pub fn audio_second(milliseconds: f64, late: u64) {
+    if super::figures_shown() {
+        AUDIO.write(&[milliseconds, late as f64]);
+    }
+}
+
 /// Takes the questions asked ahead of submissions, a frame: the spans that
 /// stood as `covered`, those asked `there`, and the milliseconds `waited`
 /// for answers still being asked.
@@ -207,6 +244,14 @@ pub fn promised_second(promised: f64) {
     }
 }
 
+/// Stores fed heap copies per frame: `taken` by sends, and `sent` after
+/// merging.
+pub fn fed_second(taken: f64, sent: f64) {
+    if super::figures_shown() {
+        FED.write(&[taken, sent]);
+    }
+}
+
 /// Takes the slots kept on their old pictures while their new copies wait
 /// to be filled, `held` now.
 pub fn holds_second(held: f64) {
@@ -217,11 +262,13 @@ pub fn holds_second(held: f64) {
 
 /// Takes the texture views made a frame over copies not on the card where
 /// other lists may read them, `shown`, which the slots waiting for their
-/// copies keep at none, and the held slots made again a frame once their
-/// copies were on the card, `made_again`.
-pub fn standing_second(shown: f64, made_again: f64) {
+/// copies keep at none, the held slots made again a frame once their
+/// copies were on the card, `made_again`, and `blank`: the missed slots a
+/// submission met, on average and at most, and the blank slots of
+/// streamed textures it met, on average.
+pub fn standing_second(shown: f64, made_again: f64, blank: (f64, f64, f64)) {
     if super::figures_shown() {
-        STANDING.write(&[shown, made_again]);
+        STANDING.write(&[shown, made_again, blank.0, blank.1, blank.2]);
     }
 }
 
@@ -338,6 +385,14 @@ pub fn relay_second(landing: f64, lag: f64, crowded: f64, sweep: f64, to_free: f
     }
 }
 
+/// Takes the level drops' textures made ahead of the drain in the last
+/// second, `ahead`, and those left to it, `left`.
+pub fn drops_second(ahead: f64, left: f64) {
+    if super::figures_shown() {
+        DROPS.write(&[ahead, left]);
+    }
+}
+
 /// Takes the levels streamed textures are asked `below` the game's choice
 /// and the mebibytes `earned` by their drop, the fall of the card's use or
 /// what it emptied inside the blocks textures are cut from.
@@ -403,6 +458,15 @@ impl Queues {
     }
 }
 
+/// Fed heap copies per frame, before and after merging.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub(super) struct Fed {
+    /// Copies taken by sends.
+    pub taken: f64,
+    /// Copies uploaded after merging.
+    pub sent: f64,
+}
+
 /// The sends ahead of a submission's lists and the passes promised.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub(super) struct Sends {
@@ -429,6 +493,14 @@ pub(super) struct Standing {
     pub shown: f64,
     /// Held slots made again once their copies were on the card.
     pub made_again: f64,
+    /// Slots a submission met showing nothing while they wait for a texture
+    /// copy, on average.
+    pub blank: f64,
+    /// The most such slots one submission met.
+    pub blank_most: f64,
+    /// Slots of streamed textures with no texture made yet that a
+    /// submission met, on average, counted apart from the misses.
+    pub blank_tokens: f64,
 }
 
 /// The levels streamed textures are asked below the game's choice, while
@@ -439,6 +511,15 @@ pub(super) struct Detail {
     pub below: f64,
     /// The mebibytes the drop earned.
     pub earned: f64,
+}
+
+/// The level drops' textures, a second.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub(super) struct Drops {
+    /// Made ahead of the drain on the drops' thread.
+    pub ahead: f64,
+    /// Left to the drain.
+    pub left: f64,
 }
 
 /// The staged views of the tables read through lists, a frame.
@@ -615,6 +696,24 @@ pub(super) struct Relay {
     pub to_free: f64,
 }
 
+/// The audio workers in the last second.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct AudioWork {
+    /// Busy milliseconds.
+    pub ms: f64,
+    /// DSP blocks that completed late.
+    pub late: f64,
+}
+
+/// Console instructions emulated for the game, per frame.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct Console {
+    /// The faults handled.
+    pub faults: f64,
+    /// The handler's milliseconds.
+    pub ms: f64,
+}
+
 /// What the lines told and the counters kept give the panels, each part
 /// once told.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -627,6 +726,8 @@ pub(super) struct Told {
     pub queues: Option<Queues>,
     /// The sends ahead of the lists.
     pub sends: Option<Sends>,
+    /// Fed heap copies before and after merging.
+    pub fed: Option<Fed>,
     /// The slots kept on their old pictures.
     pub holds: Option<Holds>,
     /// The texture views standing in for uploads to come.
@@ -661,6 +762,12 @@ pub(super) struct Told {
     pub states: Option<States>,
     /// The streamed textures' levels below the game's choice.
     pub detail: Option<Detail>,
+    /// The level drops' textures made ahead and left to the drain.
+    pub drops: Option<Drops>,
+    /// The console instructions emulated for the game.
+    pub console: Option<Console>,
+    /// The audio workers.
+    pub audio: Option<AudioWork>,
     /// The ray-tracing structures, while host structures are built.
     pub rays: Option<Rays>,
     /// The workers a hold of the title added, running now.
@@ -690,10 +797,19 @@ pub(super) fn gather() -> Told {
             feed,
             promised: PROMISED.read().map(|[promised]| promised),
         }),
+        fed: FED.read().map(|[taken, sent]| Fed { taken, sent }),
         holds: HOLDS.read().map(|[held]| Holds { held }),
         standing: STANDING
             .read()
-            .map(|[shown, made_again]| Standing { shown, made_again }),
+            .map(
+                |[shown, made_again, blank, blank_most, blank_tokens]| Standing {
+                    shown,
+                    made_again,
+                    blank,
+                    blank_most,
+                    blank_tokens,
+                },
+            ),
         staged: STAGED.read().map(|[made, found]| Staged { made, found }),
         scratch: SCRATCH
             .read()
@@ -708,38 +824,12 @@ pub(super) fn gather() -> Told {
             slots,
             everywhere,
         }),
-        closes: CLOSES.read().map(|[aside, game_ms, line_ms]| Closes {
-            aside,
-            game_ms,
-            line_ms,
-        }),
-        queued: QUEUED
-            .read()
-            .map(|[all, leads, calls]| Queued { all, leads, calls }),
+        closes: read_closes(),
+        queued: read_queued(),
         ages: AGES.read().map(|[mean, most]| Ages { mean, most }),
-        staging: STAGING.read().map(|[ms, checks, longest]| Staging {
-            ms,
-            checks,
-            longest,
-            due_ms: CHECKS.read().map_or(0.0, |[due_ms]| due_ms),
-        }),
-        landings: LANDINGS
-            .read()
-            .map(|[count, ms, closes, close_ms]| Landings {
-                count,
-                ms,
-                closes,
-                close_ms,
-            }),
-        relay: RELAY
-            .read()
-            .map(|[landing, lag, crowded, sweep, to_free]| Relay {
-                landing,
-                lag,
-                crowded,
-                sweep,
-                to_free,
-            }),
+        staging: read_staging(),
+        landings: read_landings(),
+        relay: read_relay(),
         sweep: SWEEP.read().map(|[sweeps, each, frame, place]| Sweep {
             sweeps,
             each,
@@ -751,10 +841,65 @@ pub(super) fn gather() -> Told {
         detail: DETAIL
             .read()
             .map(|[below, earned]| Detail { below, earned }),
+        drops: DROPS.read().map(|[ahead, left]| Drops { ahead, left }),
+        console: CONSOLE.read().map(|[faults, ms]| Console { faults, ms }),
+        audio: AUDIO.read().map(|[ms, late]| AudioWork { ms, late }),
         rays: rays(),
         workers: crate::pipeline::build_queue::hold_workers(),
         second_queue: crate::host::made().is_some_and(crate::host::Host::has_second),
     }
+}
+
+/// The write-lock closes handed to the helpers, as last told.
+fn read_closes() -> Option<Closes> {
+    CLOSES.read().map(|[aside, game_ms, line_ms]| Closes {
+        aside,
+        game_ms,
+        line_ms,
+    })
+}
+
+/// The lists queued a frame, the lead-ins among them and the queue calls,
+/// as last told.
+fn read_queued() -> Option<Queued> {
+    QUEUED
+        .read()
+        .map(|[all, leads, calls]| Queued { all, leads, calls })
+}
+
+/// The lead-in staging and its checks, as last told.
+fn read_staging() -> Option<Staging> {
+    STAGING.read().map(|[ms, checks, longest]| Staging {
+        ms,
+        checks,
+        longest,
+        due_ms: CHECKS.read().map_or(0.0, |[due_ms]| due_ms),
+    })
+}
+
+/// The read-back landings and their lock closes, as last told.
+fn read_landings() -> Option<Landings> {
+    LANDINGS
+        .read()
+        .map(|[count, ms, closes, close_ms]| Landings {
+            count,
+            ms,
+            closes,
+            close_ms,
+        })
+}
+
+/// The relay's landing figures, as last told.
+fn read_relay() -> Option<Relay> {
+    RELAY
+        .read()
+        .map(|[landing, lag, crowded, sweep, to_free]| Relay {
+            landing,
+            lag,
+            crowded,
+            sweep,
+            to_free,
+        })
 }
 
 /// The panels' name of the write watch's caller at `place` among

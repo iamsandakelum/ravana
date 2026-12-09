@@ -27,7 +27,7 @@ use windows::core::Interface;
 
 use super::barrier::scopes::Scope;
 
-use crate::descriptor::pc::{Held, PcHeap};
+use crate::descriptor::pc::{Held, PcHeap, Rests};
 use crate::error::{GraphicsError, check};
 use crate::host::Host;
 use crate::memory;
@@ -1037,20 +1037,29 @@ impl HostList {
         }
     }
 
-    /// Whether the view of record `key`, read by a stage that `stores` or
-    /// not, was made readable by this list's binds since anything it rests
-    /// on moved, with `RAVANA_READY_ONCE=1`: the list's copies' states and
-    /// writes of title memory, the table's answers and slots made again by
-    /// events; noted so when not. Always false for a record of 0 or with
-    /// the switch off.
-    pub fn readied(&mut self, key: u64, stores: bool) -> bool {
+    /// What the view of record `key` depends on, if this list readied it
+    /// since its inputs last changed (`RAVANA_READY_ONCE=1`). `stores` says
+    /// whether a storing stage reads it. The inputs are the list's texture
+    /// state changes and title memory writes, the memory table's answers,
+    /// and slots rebuilt by events. With `RAVANA_READY_BY_KIND=1`, texture
+    /// state changes do not count for views that depend on no texture.
+    /// Otherwise notes the view as readied and returns `None`. Always
+    /// `None` for record 0 or with the switch off.
+    pub fn readied(&mut self, key: u64, stores: bool) -> Option<Rests> {
         if key == 0 {
-            return false;
+            return None;
         }
-        let Some(stamp) = self.ready_stamp() else {
-            return false;
-        };
-        self.readied.again(stamp, (key, stores))
+        let stamp = self.ready_stamp()?;
+        let by_kind = crate::draw::tables::ready_by_kind();
+        self.readied.again(stamp, (key, stores), by_kind)
+    }
+
+    /// Notes what the readied view of record `key`, read by a storing
+    /// stage or not as `stores` says, depends on.
+    pub fn rests(&mut self, key: u64, stores: bool, rests: Rests) {
+        if key != 0 {
+            self.readied.rests((key, stores), rests);
+        }
     }
 
     /// The stamp of what the views this list's binds made readable rest

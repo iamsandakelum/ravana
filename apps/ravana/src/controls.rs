@@ -521,6 +521,7 @@ pub(crate) mod tests {
             source: Some(source.to_path_buf()),
             console: Console::default(),
             output: Output::default(),
+            hud: ravana_core::output::Hud::default(),
             graphics: ravana_core::graphics::Graphics::default(),
             display: ravana_core::display::DisplayMode::default(),
             monitor: None,

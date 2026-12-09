@@ -264,6 +264,54 @@ fn textures_are_made_where_their_levels_were_detiled() {
     }
 }
 
+/// On the card: with drops made ahead a token's level drop, which reads
+/// nothing, has its texture made by the drops' thread before any drain, so
+/// the drain makes none for it and only records the copy of the levels it
+/// keeps; without, the drain makes it; either way the texture holds the
+/// levels kept, each the texels it was tiled from.
+#[test]
+fn drops_are_made_ahead_of_the_drain() {
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    ravana_sys::probe::install();
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    for ahead in [true, false] {
+        let tokens: &'static Layer =
+            Box::leak(Box::new(Layer::new(false).making_drops_ahead(ahead)));
+        let token = tokens.hand_out(&range(tokens::Kind::InPlace, 0));
+        read(tokens, token, 0, &image());
+        tokens.issued(token);
+        drain(tokens, host);
+        let [made, _] = tokens::drop_counts();
+        tokens.set_levels(token, 1);
+        tokens.issued(token);
+        if ahead {
+            let waited = (0..2_000).any(|_| {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+                tokens::drop_counts()[0] > made
+            });
+            assert!(waited);
+        }
+        let by_drain = tokens.count(Count::MadeByDrain);
+        drain(tokens, host);
+        assert_eq!(
+            tokens.count(Count::MadeByDrain) - by_drain,
+            u64::from(!ahead)
+        );
+        let fewer = tokens.shown(token).unwrap();
+        assert_eq!(fewer.first, 1);
+        let texture = Arc::clone(fewer.levels.made().unwrap());
+        assert_eq!(
+            read_back(host, &texture, 0, (32, 32)),
+            texels(1, 32 * 32 * 4)
+        );
+        tokens.release(token);
+    }
+}
+
 /// On the card, as a block of the texture pool leaves the card: a token
 /// whose texture lies in it is moved, and after a drain shows a texture of
 /// its own outside the block, from the same first level, whose levels hold
@@ -398,11 +446,13 @@ fn levels_taken_off_and_given_back_keep_their_texels() {
 }
 
 /// On the card: a slot of a token's view shows nothing while the token has
-/// no texture, nothing for a draw too while its texture's copies are not
-/// ahead of every reader, never a stand-in, and the texture once a drain
-/// sent them and the card ran every submission before it.
+/// no texture, never a stand-in; once the token has a texture whose copies
+/// are not ahead of every reader yet, the slot, which showed nothing alike,
+/// shows that newest texture at once, its copies queued for the drain
+/// ahead of every list sent after, as no list sent before the title wrote
+/// the slot names it; and the same texture once a drain sent them.
 #[test]
-fn token_slots_show_their_texture_once_sent() {
+fn token_slots_with_nothing_alike_show_the_newest_texture() {
     let _turn = super::host::CARD
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -438,11 +488,14 @@ fn token_slots_show_their_texture_once_sent() {
     read(tokens, token, 0, &image());
     tokens.issued(token);
     rebuild_slot(host, &card, state, 1, true);
-    assert!(card.held_texture(1).is_none());
+    let levels = tokens.shown(token).unwrap().levels;
+    assert!(
+        card.held_texture(1)
+            .is_some_and(|shown| Arc::ptr_eq(&shown, levels.made().unwrap()))
+    );
     drain(tokens, host);
     rebuild_slot(host, &card, state, 1, true);
     let shown = card.held_texture(1).unwrap();
-    let levels = tokens.shown(token).unwrap().levels;
     assert!(Arc::ptr_eq(&shown, levels.made().unwrap()));
     assert!(shown.card_held());
     tokens.release(token);
@@ -456,9 +509,9 @@ fn token_slots_show_their_texture_once_sent() {
 /// slot of a table made afresh for a draw, reads nothing while a token has
 /// no texture, then shows its newest texture as soon as the change that
 /// made it is exchanged, its copies queued for the drain ahead of those
-/// lists, never a stand-in; the title's own slot, which lists already on
-/// the card may read, shows nothing for a draw until a drain sent them and
-/// the card ran every submission before it, then the same texture.
+/// lists, never a stand-in; the title's own slot, which showed nothing
+/// alike, shows the same texture at once, as no list sent before the
+/// title wrote it names it, and still after a drain sent the copies.
 #[test]
 fn own_slots_show_a_token_texture_once_queued() {
     let _turn = super::host::CARD
@@ -501,7 +554,10 @@ fn own_slots_show_a_token_texture_once_queued() {
     let texture = Arc::clone(levels.made().unwrap());
     assert!(matches!(&queued, Some(Held::Texture(held)) if Arc::ptr_eq(held, &texture)));
     rebuild_slot(host, &card, state, 1, true);
-    assert!(card.held_texture(1).is_none());
+    assert!(
+        card.held_texture(1)
+            .is_some_and(|held| Arc::ptr_eq(&held, &texture))
+    );
     drain(tokens, host);
     rebuild_slot(host, &card, state, 1, true);
     assert!(

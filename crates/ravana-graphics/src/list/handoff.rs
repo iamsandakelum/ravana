@@ -875,7 +875,7 @@ impl Run {
         }
         costs::timed(Part::RoundWait, || round.wait());
         costs::timed(Part::Remakes, || {
-            remake_slots(host);
+            remake_slots_sending(host, &landing.firsts);
         });
         costs::add(Cost::Preparing, started.elapsed(), 0);
         drop(awake);
@@ -1751,11 +1751,13 @@ fn written_by(list: &HostList) -> impl Iterator<Item = (u64, u64)> + '_ {
 /// whose newest texture is ahead of every reader now, those kept on what
 /// they showed whose copies are on the card now and those made on the
 /// copies of buffer objects and of buffers taken as the card's that left
-/// their class.
+/// their class; then counts the slots still showing nothing for want of
+/// their texture's copy, which the submission's lists may read.
 pub(super) fn remake_slots(host: &Host) {
     crate::resource::tokens::settle(host);
     crate::descriptor::waits::release();
     crate::descriptor::standin::swap(host);
+    crate::descriptor::standin::note_send();
     let mut left = crate::memory::uploaded::take_left();
     left.extend(crate::memory::taken::take_left());
     if !left.is_empty() {
@@ -1763,6 +1765,15 @@ pub(super) fn remake_slots(host: &Host) {
             left.iter().any(|gone| Arc::ptr_eq(gone, copy))
         });
     }
+}
+
+/// [`remake_slots`] on `host` for a submission whose lead-ins record the
+/// first uploads of `firsts`, then the held slots showing nothing whose
+/// copies those are made over them, as its lists run behind those
+/// lead-ins.
+pub(super) fn remake_slots_sending(host: &Host, firsts: &[Arc<PcTexture>]) {
+    remake_slots(host);
+    crate::descriptor::standin::sent(firsts, host);
 }
 
 /// A submission's lead-ins and lists as [`Run::lead_ins`] makes them.
@@ -1892,8 +1903,9 @@ impl super::flights::Lands for Landing {
 
 impl Landing {
     /// Publishes the submission collected on this thread to be sent apart,
-    /// spec 03 3.11: what it collected and its record round, `round`, go to
-    /// the sender with the value of the submit fence taken for it; then its
+    /// spec 03 3.11: what it collected, its record round, `round`, and the
+    /// copies whose first upload its lead-ins record go to the sender with
+    /// the value of the submit fence taken for it; then its
     /// flight goes into the line behind that value, so the next submission
     /// finds it in the air, and while the line holds the most lists it lets
     /// fly the landings are waited for, counted as a flight wait.
@@ -1901,8 +1913,9 @@ impl Landing {
         let collected = super::send::finish();
         let written = self.written();
         let lists = self.lists_in_air();
+        let firsts = self.firsts.clone();
         let value = host.publish_on(place.queue, |value| {
-            super::send::Sending::new(value, round, collected, place.queue)
+            super::send::Sending::new((value, place.queue), round, collected, firsts)
         });
         super::beside::sent(place.title, value, place.queue, place.reach);
         self.sent_under(value);

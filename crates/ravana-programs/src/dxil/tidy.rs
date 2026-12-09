@@ -8,11 +8,16 @@
 //!   phis of one value and branches on constants; never float arithmetic,
 //!   as `x + 0.0` and `x × 1.0` are not `x` for every `x`;
 //! - reuse: an instruction without effect gives the result of an alike one
-//!   every path to it passes, and alike phis of a block merge;
+//!   every path to it passes, and alike phis of a block merge, an
+//!   instruction kept apart ([`Module::keep_apart`]) neither taking one
+//!   nor giving its own;
 //! - facts: in the blocks only one side of a branch leads to, its
 //!   condition and the conditions it is made of are known;
 //! - loads: a read of a place its block read before, or a wave operation
-//!   it ran before, gives that result while nothing writes between.
+//!   it ran before, gives that result while nothing writes between;
+//! - fixed: in a module that writes no view, a read without derivatives
+//!   through a view for reading alone gives the result of an alike one
+//!   every path to it passes.
 
 use std::cell::Cell;
 use std::collections::HashMap;
@@ -22,6 +27,7 @@ use std::ops::BitOr;
 
 use super::live::Effect;
 use super::module::{Binary, Block, Module, Op, Predicate, Terminator, Type, Value};
+use super::op::{Operation, properties};
 
 #[cfg(test)]
 mod tests;
@@ -31,6 +37,22 @@ const ROUNDS: usize = 4;
 
 /// How many levels of a branch's condition are taken apart into facts.
 const FACT_DEPTH: u32 = 8;
+
+/// The operations that write views.
+const VIEW_WRITES: [Operation; 5] = [
+    Operation::RawBufferStore,
+    Operation::BufferStore,
+    Operation::TextureStore,
+    Operation::AtomicBinOp,
+    Operation::AtomicCompareExchange,
+];
+
+/// The operations that read views without derivatives.
+const VIEW_READS: [Operation; 3] = [
+    Operation::RawBufferLoad,
+    Operation::BufferLoad,
+    Operation::TextureLoad,
+];
 
 /// A set of clean-up passes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -52,8 +74,11 @@ impl Passes {
     /// Gives a read the result of an alike one earlier in its block with
     /// no write between.
     pub const LOADS: Self = Self(16);
+    /// Gives a read through a view for reading alone the result of an
+    /// alike one that dominates it, in a module that writes no view.
+    pub const FIXED: Self = Self(256);
     /// Every pass.
-    pub const ALL: Self = Self(31);
+    pub const ALL: Self = Self(287);
 
     /// The passes `bits` names, a bit each as the constants above have
     /// them; other bits are not passes.
@@ -172,6 +197,10 @@ struct Walk {
     /// The reads and wave operations of the block walked since its last
     /// write, by what they compute.
     read: HashMap<Key, Value>,
+    /// Whether reads through views for reading alone are reused like
+    /// instructions without effect: the fixed pass runs and the module
+    /// writes no view.
+    fixed: bool,
     /// Whether the walk changed the module.
     changed: bool,
 }
@@ -209,7 +238,9 @@ impl Module {
     /// pruning when folding, until a round changes nothing or the fourth
     /// is done, then dropping what is dead.
     pub fn tidy(&mut self, passes: Passes) {
-        if passes.intersects(Passes::FOLD | Passes::REUSE | Passes::FACTS | Passes::LOADS) {
+        if passes.intersects(
+            Passes::FOLD | Passes::REUSE | Passes::FACTS | Passes::LOADS | Passes::FIXED,
+        ) {
             for _ in 0..ROUNDS {
                 let merged = self.merge(passes);
                 let pruned = passes.contains(Passes::FOLD) && self.prune();
@@ -306,6 +337,7 @@ impl Module {
             bits: Scoped::new(),
             compares: Scoped::new(),
             read: HashMap::new(),
+            fixed: passes.contains(Passes::FIXED) && self.writes_no_view(),
             changed: false,
         };
         if passes.contains(Passes::FOLD) {
@@ -441,6 +473,15 @@ impl Module {
             })
         });
         walk.changed |= learned.get();
+        if self.apart.contains(&at) {
+            if matches!(
+                self.effect(&self.instructions[at as usize].op),
+                Effect::Writes
+            ) {
+                walk.read.clear();
+            }
+            return;
+        }
         if let Op::Compare(predicate, a, b) = self.instructions[at as usize].op
             && let Some(holds) = walk.compares.get(&(predicate, a, b))
         {
@@ -454,15 +495,9 @@ impl Module {
             return;
         }
         match self.effect(&self.instructions[at as usize].op) {
-            Effect::Pure => {
-                if walk.passes.contains(Passes::REUSE)
-                    && let Some(key) = self.key(at)
-                {
-                    match walk.computed.get(&key) {
-                        Some(earlier) => walk.replace(value, earlier),
-                        None => walk.computed.insert(key, value),
-                    }
-                }
+            Effect::Pure => self.reuse(at, walk.passes.contains(Passes::REUSE), walk),
+            Effect::Reads if walk.fixed && self.reads_unwritten_view(at) => {
+                self.reuse(at, true, walk);
             }
             Effect::Reads | Effect::Lanes => {
                 if walk.passes.contains(Passes::LOADS)
@@ -478,6 +513,68 @@ impl Module {
             }
             Effect::Writes => walk.read.clear(),
         }
+    }
+
+    /// Gives the instruction `at` the result of an alike one that
+    /// dominates it, where `reused`, or keeps it for those it dominates.
+    fn reuse(&self, at: u32, reused: bool, walk: &mut Walk) {
+        let Some(key) = self.key(at).filter(|_| reused) else {
+            return;
+        };
+        let value = Value::Instruction(at);
+        match walk.computed.get(&key) {
+            Some(earlier) => walk.replace(value, earlier),
+            None => walk.computed.insert(key, value),
+        }
+    }
+
+    /// Whether the instruction `at` calls one of the DXIL `operations`.
+    fn calls_one_of(&self, at: u32, operations: &[Operation]) -> bool {
+        self.calls_one_of_value(Value::Instruction(at), operations)
+    }
+
+    /// Whether `value` is a call of one of the DXIL `operations`.
+    fn calls_one_of_value(&self, value: Value, operations: &[Operation]) -> bool {
+        let Some(Op::Call(Value::Function(function), arguments)) = self.op_of(value) else {
+            return false;
+        };
+        let named = self
+            .functions
+            .get(*function as usize)
+            .is_some_and(|function| function.name.starts_with("dx.op."));
+        named
+            && arguments
+                .first()
+                .and_then(|&code| self.int_value(code))
+                .is_some_and(|code| operations.iter().any(|&operation| operation as i64 == code))
+    }
+
+    /// Whether the instruction `at` reads a view without derivatives
+    /// through a handle annotated as a view for reading alone.
+    fn reads_unwritten_view(&self, at: u32) -> bool {
+        let Op::Call(_, arguments) = &self.instructions[at as usize].op else {
+            return false;
+        };
+        let Some(&handle) = arguments.get(1) else {
+            return false;
+        };
+        let Some(Op::Call(_, annotation)) = self.op_of(handle) else {
+            return false;
+        };
+        self.calls_one_of(at, &VIEW_READS)
+            && self.calls_one_of_value(handle, &[Operation::AnnotateHandle])
+            && self
+                .properties_kind(annotation)
+                .is_some_and(|kind| kind & i64::from(properties::WRITABLE) == 0)
+    }
+
+    /// Whether no instruction of the module writes a view.
+    fn writes_no_view(&self) -> bool {
+        !self
+            .blocks
+            .iter()
+            .flat_map(|block| &block.instructions)
+            .any(|&at| self.calls_one_of(at, &VIEW_WRITES))
     }
 
     /// What the instruction `at` folds to, a choice's arms that are

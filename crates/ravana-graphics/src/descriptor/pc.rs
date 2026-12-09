@@ -11,7 +11,10 @@
 //! a draw, as the title writes it or a round follows it, looks nothing up:
 //! no copy of title memory is found or made, nor its window on the card,
 //! and the slot shows the null of its kind until a draw that reads it
-//! makes it, as spec 05 3.12 leaves such views.
+//! makes it, as spec 05 3.12 leaves such views. On an AMD card a sampler
+//! record in a slot of a view heap shows the null view, unless
+//! `RAVANA_AMD_NULL_SAMPLERS=0`: D3D12 makes no sampler in a view heap's
+//! slot, and AMD's driver faulted later on one made there.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -86,6 +89,10 @@ static DYNAMIC_SLOTS: Number = Number::new("RAVANA_DYNAMIC_SLOTS");
 /// Whether views of buffer memory are made only for the draws and passes
 /// that read them: `RAVANA_BUFFER_VIEWS_FOR_DRAWS`, only with 1.
 static BUFFER_VIEWS_FOR_DRAWS: Flag = Flag::new("RAVANA_BUFFER_VIEWS_FOR_DRAWS", Rule::OnlyIfOne);
+
+/// Whether a sampler record in a view heap's slot shows the null view on
+/// an AMD card: on unless `0`.
+static AMD_NULL_SAMPLERS: Flag = Flag::new("RAVANA_AMD_NULL_SAMPLERS", Rule::OnUnlessZero);
 
 #[cfg(test)]
 thread_local! {
@@ -1369,7 +1376,13 @@ enum Slot {
 /// copy not on the card yet ([`standin::holds_back`]), keeps what it
 /// shows, any texture a shader reads alike or nothing, while that view's
 /// copy cannot be shown yet ([`events_wait`]); one that showed a view no
-/// shader reads alike shows the null until then.
+/// shader reads alike shows the null until then. A slot the title heap
+/// mirrors, `pc_slot` its own, of a token whose texture is not ahead of
+/// its readers yet, showing nothing alike before, shows the token's newest
+/// texture rather than nothing, [`newest_for_blank`]. One so left showing
+/// nothing, or made null for a texture with no copy or a token with no
+/// texture at all, is noted blank until a making shows something there,
+/// [`standin::blank`].
 fn make_slot_in(
     host: &Host,
     pc: &PcHeap,
@@ -1392,9 +1405,12 @@ fn make_slot_in(
         unsafe { record::read(handle, VIEW_TAG) }
             .map_or(0, |(i, g)| u64::from(g) << 32 | u64::from(i))
     };
-    let shows = view.as_ref().and_then(|view| {
-        super::kept::make(host, staging, key, |at| make_view(host, at, view, for_draw))
-    });
+    let shows = view
+        .as_ref()
+        .filter(|view| !sampler_in_views(pc.kind, view, host.amd()))
+        .and_then(|view| {
+            super::kept::make(host, staging, key, |at| make_view(host, at, view, for_draw))
+        });
     let waits = !pc.is_scratch(pc_slot)
         && (standin::noted()
             || view
@@ -1406,6 +1422,11 @@ fn make_slot_in(
                 .is_some_and(|new| super::kin::kin(old, new) != super::kin::Kin::Unlike)
         })
     {
+        note_blank(
+            (pc_slot == title_slot, handle),
+            !pc.holds(pc_slot),
+            view.as_ref(),
+        );
         return Slot::Kept;
     }
     let shows = if waits { None } else { shows };
@@ -1420,9 +1441,22 @@ fn make_slot_in(
                 && super::kin::keeps(old, new)
         };
         if kept {
+            note_blank((pc_slot == title_slot, handle), false, None);
             return Slot::Kept;
         }
     }
+    let shows = if made {
+        shows
+    } else {
+        newest_for_blank(
+            host,
+            staging,
+            (pc_slot == title_slot, waits),
+            view.as_ref(),
+            for_draw,
+        )
+    };
+    let made = shows.is_some();
     if !made {
         if pc.kind == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER {
             plain_sampler(device, staging);
@@ -1430,6 +1464,12 @@ fn make_slot_in(
             null_of(device, staging, view.as_ref());
         }
     }
+    note_blank(
+        (pc_slot == title_slot, handle),
+        !made && pc.kind != D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER,
+        view.as_ref()
+            .filter(|new| waits || wants_texture(new, for_draw)),
+    );
     unsafe { device.CopyDescriptorsSimple(1, pc.cpu(pc_slot), staging, pc.kind) };
     if pc.kind != D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER {
         pc.set_stride(pc_slot, if made { stride_word(view.as_ref()) } else { 0 });
@@ -1493,6 +1533,63 @@ fn events_wait(shows: Option<&Shows>, new: &TitleView, handle: usize) -> bool {
             true
         }
         Some(_) => false,
+    }
+}
+
+/// Notes the slot at title handle `handle` blank after its making when it
+/// is one the title heap mirrors, `mirrored`, left showing nothing,
+/// `nothing`, for want of the texture `wanted` names, a token's apart;
+/// else no longer blank, [`standin::blank`] and [`standin::settled`].
+fn note_blank((mirrored, handle): (bool, usize), nothing: bool, wanted: Option<&TitleView>) {
+    if !mirrored {
+        return;
+    }
+    match wanted.filter(|_| nothing) {
+        Some(view) => standin::blank(handle, is_token_view(view)),
+        None => standin::settled(handle),
+    }
+}
+
+/// What a slot the title heap mirrors, `mirrored`, shows of `view`, a
+/// token's view whose token has no texture ahead of its readers yet, the
+/// slot showing nothing alike before and not waiting for a copy, `waits`:
+/// the token's newest texture, made into `at` on `host` as a draw's own
+/// slot is, its copies queued for or sent by the drain ahead of every list
+/// sent from now on, as no list sent before the title wrote the slot names
+/// it, rather than nothing; none for any other view or slot.
+fn newest_for_blank(
+    host: &Host,
+    at: D3D12_CPU_DESCRIPTOR_HANDLE,
+    (mirrored, waits): (bool, bool),
+    view: Option<&TitleView>,
+    for_draw: bool,
+) -> Option<Shows> {
+    let view = view.filter(|view| mirrored && !waits && is_token_view(view))?;
+    levels::take_interim();
+    standin::own(|| make_view(host, at, view, for_draw))
+}
+
+/// Whether `view`, made null, leaves its slot showing nothing for want of
+/// a texture: a token's view whose token has none for the slot yet, or,
+/// when not made `for_draw`, as the title writes it, a shader view of a
+/// texture no copy is made of yet.
+fn wants_texture(view: &TitleView, for_draw: bool) -> bool {
+    if is_token_view(view) {
+        return true;
+    }
+    if for_draw {
+        return false;
+    }
+    match view {
+        TitleView::Placed {
+            unordered: false, ..
+        } => uncopied(view),
+        &TitleView::Resource { resource, .. } if resource != 0 => {
+            unsafe { description_at(resource) }
+                .is_some_and(|description| description.dimension != 1)
+                && unsafe { copies::copy_of(resource, Ask::Peek) }.is_none()
+        }
+        _ => false,
     }
 }
 
@@ -1685,6 +1782,17 @@ pub const SHADER_READ: u32 = 0x40 | 0x80;
 /// The unordered-access state.
 pub const UNORDERED_ACCESS: u32 = 0x8;
 
+/// What a readied view depends on besides title memory, the memory table
+/// and slots rebuilt by events. Constant and buffer views depend on nothing
+/// more. Texture views also depend on the list's texture state changes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Rests {
+    /// Title memory only.
+    Memory,
+    /// The list's texture state changes too.
+    Textures,
+}
+
 /// Makes the view in slot `slot` of the title heap `heap` readable by the
 /// commands of `list`, spec 06 3.6.5 at its plainest: a constant view's
 /// range, and the whole buffer behind a buffer view, asked to be brought
@@ -1693,39 +1801,63 @@ pub const UNORDERED_ACCESS: u32 = 0x8;
 /// shader-resource view of a texture asks for the texture's upload and
 /// wants its copy in the shader-read states; an unordered view of a
 /// texture marks its copy written by the card and wants it in unordered
-/// access. Nothing for a slot with no view, or a view of nothing.
-pub fn readable(host: &Host, list: &mut HostList, heap: &DescriptorHeap, slot: u32, stores: bool) {
+/// access. Nothing for a slot with no view, or a view of nothing. Returns
+/// what the readied view depends on.
+pub fn readable(
+    host: &Host,
+    list: &mut HostList,
+    heap: &DescriptorHeap,
+    slot: u32,
+    stores: bool,
+) -> Rests {
     let Some(handle) = heap.handle(slot) else {
-        return;
+        return Rests::Memory;
     };
-    match unsafe { view_at(handle) } {
-        Some(TitleView::Constant { address, size }) => {
+    readable_decoded(
+        host,
+        list,
+        (heap, slot),
+        unsafe { view_at(handle) }.as_ref(),
+        stores,
+    )
+}
+
+/// Makes `view`, the decoded view of the record in slot `slot` of `heap`,
+/// readable by the commands of `list`, as [`readable`] does. Does nothing
+/// for `None`. Returns what the readied view depends on.
+pub fn readable_decoded(
+    host: &Host,
+    list: &mut HostList,
+    (heap, slot): (&DescriptorHeap, u32),
+    view: Option<&TitleView>,
+    stores: bool,
+) -> Rests {
+    match view {
+        Some(&TitleView::Constant { address, size }) => {
             list.find(host, address, u64::from(size));
+            Rests::Memory
         }
-        Some(TitleView::Resource {
+        Some(&TitleView::Resource {
             resource,
             description,
-        }) => unsafe {
-            read_resource(host, list, resource, description, None);
-        },
-        Some(TitleView::Unordered {
+        }) => unsafe { read_resource(host, list, resource, description, None) },
+        Some(&TitleView::Unordered {
             resource,
             description,
             ..
-        }) => unsafe {
-            read_resource(host, list, resource, description, Some(stores));
-        },
+        }) => unsafe { read_resource(host, list, resource, description, Some(stores)) },
         Some(TitleView::Placed { resource, view, .. })
-            if tokens::is_token(placed_address(&view)) && resource[0] != 1 =>
+            if tokens::is_token(placed_address(view)) && resource[0] != 1 =>
         {
             read_token(list, heap, slot);
+            Rests::Textures
         }
         Some(TitleView::Placed {
             unordered,
             resource,
             view,
-        }) => read_placed(host, list, &resource, &view, unordered.then_some(stores)),
-        _ => {}
+        }) => read_placed(host, list, resource, view, unordered.then_some(stores)),
+        _ => Rests::Memory,
     }
 }
 
@@ -1806,47 +1938,49 @@ fn read_token(list: &mut HostList, heap: &DescriptorHeap, slot: u32) {
 /// of its copy over the width its resource words give, the view's first
 /// ten words saying which copy an unordered one writes, a texture the
 /// registry serves held for the list with no upload asked, and any other
-/// texture through the resource object standing for it.
+/// texture through the resource object standing for it. Returns
+/// [`Rests::Memory`] for buffer memory and [`Rests::Textures`] otherwise.
 fn read_placed(
     host: &Host,
     list: &mut HostList,
     resource: &[u32; 14],
     view: &[u32; 16],
     unordered: Option<bool>,
-) {
+) -> Rests {
     let address = placed_address(view);
     if resource[0] == 1 {
         let width = u64::from(resource[4]) | u64::from(resource[5]) << 32;
         let mut words = [0_u32; 10];
         words.copy_from_slice(&view[..10]);
         read_buffer(host, list, (address, width), Some(words), unordered);
-        return;
+        return Rests::Memory;
     }
     if unordered.is_none()
         && let Some((hosted, _)) = crate::resource::events::placing::lookup(resource, view)
     {
         crate::resource::events::placing::hold_for(list, hosted);
-        return;
+        return Rests::Textures;
     }
     if registry_waits(unordered.is_some(), resource, view) {
-        return;
+        return Rests::Textures;
     }
     let Some(object) = placed_texture(address, resource) else {
-        return;
+        return Rests::Textures;
     };
     if unordered.is_none() && unsafe { crate::resource::alias::fill(host, list, object, address) } {
         if let Some((copy, _)) = unsafe { copies::copy_of(object, Ask::Make) } {
             list.want(&copy, SHADER_READ);
         }
-        return;
+        return Rests::Textures;
     }
-    unsafe { read_resource(host, list, object, None, unordered) };
+    unsafe { read_resource(host, list, object, None, unordered) }
 }
 
 /// Makes the resource object at `resource` readable by the commands of
 /// `list` through a shader-resource view, or through an unordered view
 /// described by `description` that stores or not when `unordered` is
-/// given, as [`readable`] says.
+/// given, as [`readable`] says. Returns [`Rests::Memory`] for a buffer and
+/// [`Rests::Textures`] otherwise.
 ///
 /// # Safety
 ///
@@ -1858,10 +1992,10 @@ unsafe fn read_resource(
     resource: usize,
     description: Option<[u32; 10]>,
     unordered: Option<bool>,
-) {
+) -> Rests {
     if let Some(memory) = unsafe { buffer_memory_at(resource) } {
         read_buffer(host, list, memory, description, unordered);
-        return;
+        return Rests::Memory;
     }
     if unordered.is_some() {
         if let Some((copy, _)) = unsafe { copies::copy_of(resource, Ask::Make) } {
@@ -1869,13 +2003,14 @@ unsafe fn read_resource(
             let written = copies::written_side(&copy, description.as_ref());
             list.want(&written, UNORDERED_ACCESS);
         }
-        return;
+        return Rests::Textures;
     }
     unsafe { copies::ask_upload(list, resource) };
     if let Some((copy, _)) = unsafe { copies::copy_of(resource, Ask::Make) } {
         let state = list.targets.read_state(&copy);
         list.want(&copy, state);
     }
+    Rests::Textures
 }
 
 /// The bytes of the `width` bytes of title memory at `address` a buffer
@@ -2121,6 +2256,16 @@ fn reads_buffer_memory(view: &TitleView) -> bool {
         TitleView::Placed { resource, .. } => resource[0] == 1,
         TitleView::PcSampler(_) | TitleView::ConsoleSampler(_) => false,
     }
+}
+
+/// Whether `view`, the record of a slot of a heap of `kind`, is a sampler
+/// in a heap of views that shows the null view instead, on a card that is
+/// an AMD card where `amd`, unless `RAVANA_AMD_NULL_SAMPLERS=0`.
+fn sampler_in_views(kind: D3D12_DESCRIPTOR_HEAP_TYPE, view: &TitleView, amd: bool) -> bool {
+    kind != D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER
+        && matches!(view, TitleView::PcSampler(_) | TitleView::ConsoleSampler(_))
+        && amd
+        && AMD_NULL_SAMPLERS.on()
 }
 
 /// Makes the PC descriptor of `view` at `at`: what it shows when it was
@@ -2888,19 +3033,42 @@ mod tests {
 
     use windows::Win32::Graphics::Direct3D12::{
         D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
-        D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, D3D12_SHADER_RESOURCE_VIEW_DESC,
-        D3D12_SHADER_RESOURCE_VIEW_DESC_0, D3D12_SRV_DIMENSION_TEXTURE2D, D3D12_TEX2D_SRV,
-        ID3D12Resource,
+        D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER,
+        D3D12_SHADER_RESOURCE_VIEW_DESC, D3D12_SHADER_RESOURCE_VIEW_DESC_0,
+        D3D12_SRV_DIMENSION_TEXTURE2D, D3D12_TEX2D_SRV, ID3D12Resource,
     };
     use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM;
     use windows::core::Interface;
 
-    use super::{Held, make_heap, make_view, null_slot, shard, staging_slot};
+    use super::{Held, make_heap, make_view, null_slot, sampler_in_views, shard, staging_slot};
     use crate::descriptor::VIEWS;
     use crate::descriptor::view::TitleView;
     use crate::object::S_OK;
     use crate::resource::formats::ResourceDescription;
     use crate::resource::objects::create_at;
+
+    /// On an AMD card a sampler record in a slot of a view heap shows the
+    /// null view, as D3D12 makes no sampler there; in a sampler heap, and
+    /// on any other card, it is made, and a view's record is never taken
+    /// for one.
+    #[test]
+    fn an_amd_card_nulls_samplers_in_view_heaps() {
+        let views = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+        let samplers = D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER;
+        let pc = TitleView::PcSampler([0; 13]);
+        let console = TitleView::ConsoleSampler([0; 27]);
+        if std::env::var_os("RAVANA_AMD_NULL_SAMPLERS").is_none() {
+            assert!(sampler_in_views(views, &pc, true));
+            assert!(sampler_in_views(views, &console, true));
+        }
+        assert!(!sampler_in_views(views, &pc, false));
+        assert!(!sampler_in_views(samplers, &pc, true));
+        let constant = TitleView::Constant {
+            address: 0x1_0000,
+            size: 256,
+        };
+        assert!(!sampler_in_views(views, &constant, true));
+    }
 
     /// A slot found stale or away is made null only while its built key is
     /// still the one it had then: one made since from another record keeps

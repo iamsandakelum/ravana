@@ -99,7 +99,9 @@ pub(crate) enum Rule {
 /// The options the runtime translates with on a card capping its view
 /// heap whose waves have 32 lanes: its null slot and the title slots it
 /// keeps by default, no raw twins, the float forms of the card's own
-/// operations, and the switches as the environment sets them.
+/// operations, tables read through lists unless `RAVANA_TABLE_LISTS` is
+/// `0`, as the runtime reads them, and the switches as the environment sets
+/// them.
 pub(crate) fn card_options() -> Options {
     let read = |name: &str| std::env::var(name).ok();
     Options {
@@ -109,6 +111,7 @@ pub(crate) fn card_options() -> Options {
             float_forms: host_float(None),
             raw_twins: 0,
             widest_wave: CARD_WAVE,
+            table_lists: read("RAVANA_TABLE_LISTS").as_deref() != Some("0"),
             ..HostFacts::default()
         },
         switches: lower_switches(read),
@@ -659,6 +662,32 @@ fn a_replacement_runs_in_its_translations_place() {
             "output 0: 1 of 16 elements differ, the first at byte 12: 0x7 against 0x8"
         ))
     );
+}
+
+/// Every built-in replacement meets the translation the runtime makes of
+/// its program from the game's archive: the interface it was written
+/// against is the one that translation declares, it binds nothing more and
+/// runs the translation's group, so a change to what translations declare
+/// fails here rather than leaving the replacement out of every start.
+/// Skipped without the game's archive.
+#[test]
+fn built_in_replacements_meet_their_translations() {
+    for entry in super::BUILT_IN {
+        let Some(container) = console(entry.0) else {
+            return;
+        };
+        let translation = translate(&container, &card_options())
+            .unwrap_or_else(|error| panic!("{} does not translate: {error}", entry.0));
+        let (_, replacement) = read_built_in(entry).unwrap();
+        assert_eq!(
+            other_interface(&translation, &replacement),
+            None,
+            "{}",
+            entry.0
+        );
+        assert_eq!(undeclared(&translation, &replacement), None, "{}", entry.0);
+        assert_eq!(other_group(&translation, &replacement), None, "{}", entry.0);
+    }
 }
 
 /// Floats compare within their units in the last place, NaNs alike and

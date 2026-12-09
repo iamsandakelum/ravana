@@ -57,6 +57,17 @@ impl Vendor {
             other => Self::Other(other),
         }
     }
+
+    /// The vendor of an adapter whose PCI vendor id is `id` and whose
+    /// description is `description`: AMD's id beside a description naming
+    /// NVIDIA is an NVIDIA card a translation layer reports under AMD's id,
+    /// and is NVIDIA's.
+    pub fn of_adapter(id: u32, description: &str) -> Self {
+        match Self::from_pci_id(id) {
+            Self::Amd if description.to_ascii_uppercase().contains("NVIDIA") => Self::Nvidia,
+            vendor => vendor,
+        }
+    }
 }
 
 impl Vendor {
@@ -325,7 +336,7 @@ pub fn preferred_card() -> D3dResult<Card> {
         unsafe { adapter.GetDesc3() }.map_err(|source| D3dError::new("GetDesc3", source))?;
     Ok(Card {
         name: wide_text(&description.Description),
-        vendor: Vendor::from_pci_id(description.VendorId),
+        vendor: Vendor::of_adapter(description.VendorId, &wide_text(&description.Description)),
         luid: luid_number(description.AdapterLuid),
         memory: u64::try_from(description.DedicatedVideoMemory).unwrap_or(0),
         driver: driver_version(&adapter),
@@ -376,7 +387,7 @@ fn describe(adapter: &IDXGIAdapter4, preference: u32) -> D3dResult<Adapter> {
     Ok(Adapter {
         preference,
         name: wide_text(&description.Description),
-        vendor: Vendor::from_pci_id(description.VendorId),
+        vendor: Vendor::of_adapter(description.VendorId, &wide_text(&description.Description)),
         luid: luid_number(description.AdapterLuid),
         device_id: description.DeviceId,
         dedicated_video_memory: u64::try_from(description.DedicatedVideoMemory).unwrap_or(0),
@@ -536,7 +547,7 @@ fn shader_model_at_most(device: &ID3D12Device, candidate: u8) -> Option<u8> {
 }
 
 /// The UTF-16 text in a fixed-size buffer, up to its first NUL.
-fn wide_text(units: &[u16]) -> String {
+pub(crate) fn wide_text(units: &[u16]) -> String {
     let end = units
         .iter()
         .position(|&unit| unit == 0)
@@ -565,6 +576,23 @@ mod tests {
     fn vendors() {
         assert_eq!(Vendor::from_pci_id(0x10DE), Vendor::Nvidia);
         assert_eq!(Vendor::from_pci_id(0x1234).to_string(), "vendor 0x1234");
+    }
+
+    /// AMD's id is AMD's card unless the description names NVIDIA, as a
+    /// translation layer reports an NVIDIA card under AMD's id.
+    #[test]
+    fn amd_id_beside_an_nvidia_name() {
+        let radeon = "AMD Radeon RX 7900 XTX";
+        assert_eq!(Vendor::of_adapter(0x1002, radeon), Vendor::Amd);
+        assert_eq!(
+            Vendor::of_adapter(0x1002, "NVIDIA GeForce GTX 1660 SUPER"),
+            Vendor::Nvidia
+        );
+        assert_eq!(
+            Vendor::of_adapter(0x10DE, "NVIDIA GeForce RTX 5070 Laptop GPU"),
+            Vendor::Nvidia
+        );
+        assert_eq!(Vendor::of_adapter(0x8086, "Intel Arc A770"), Vendor::Intel);
     }
 
     /// Every Windows machine lists at least the software adapter.

@@ -393,7 +393,7 @@ impl Stage {
 }
 
 /// A line of the panel under its stages, kept up to date from any thread:
-/// a row of any kind a sheet has.
+/// a row of any kind a sheet has, an empty one taking no row at all.
 #[derive(Debug)]
 pub struct Line {
     /// The row it shows.
@@ -779,9 +779,16 @@ impl Progress {
         }
     }
 
-    /// Leaves the last frame, the lines as they are.
+    /// Leaves the last frame, the lines as they are, the empty ones left
+    /// out.
     fn keep(&mut self) {
-        let rows = self.shared.lines.iter().map(|line| line.row()).collect();
+        let rows = self
+            .shared
+            .lines
+            .iter()
+            .map(|line| line.row())
+            .filter(|row| !blank(row))
+            .collect();
         let sheet = self.shared.sheet(Ending::new(rows), Instant::now());
         self.stop(Last::Keep(sheet));
     }
@@ -1112,7 +1119,8 @@ fn cut_path(value: &[Piece], room: usize) -> Vec<Piece> {
 }
 
 /// `stage`'s row at `rate`, `inner` columns wide: its mark, its name, its
-/// bar or a sweep while its total grows, and its text, cut to fit.
+/// bar or a sweep while its total grows, and its text, its last parts left
+/// out where it does not fit, as [`shortened`] leaves them.
 fn stage_row(
     stage: &Stage,
     rate: Option<f64>,
@@ -1126,18 +1134,33 @@ fn stage_row(
         Graphic::Bar(fraction) => panel::bar(fraction, cells, mark.tone(), view.palette),
         Graphic::Sweep => sweep(cells, view.tick, mark.tone(), view.palette),
     };
+    let room = inner.saturating_sub(panel::NAME + cells + 1);
     panel::status_row(
         mark,
         stage.spec.name,
         Some(&drawn),
-        &text,
+        &shortened(text, room),
         inner,
         view.palette,
     )
 }
 
+/// A stage's `text` within `room` columns: whole where it fits, else
+/// without its last parts behind quiet dots, the percentage and then the
+/// rate, until it fits or only its first part is left.
+fn shortened(mut text: Vec<Piece>, room: usize) -> Vec<Piece> {
+    while panel::pieces_width(&text) > room {
+        match text.iter().rposition(|(_, words)| words == " · ") {
+            Some(at) if at > 0 => text.truncate(at),
+            _ => break,
+        }
+    }
+    text
+}
+
 /// `row` as a live panel draws it, `inner` columns wide: each of its lines
-/// cut to fit, a detail left out whole when it does not fit.
+/// cut to fit, a detail left out whole when it does not fit; none for an
+/// empty line.
 fn live(row: &Row, inner: usize, palette: &Palette) -> Vec<String> {
     let under = |more: &[crate::sheet::Under]| -> Vec<String> {
         more.iter()
@@ -1179,6 +1202,7 @@ fn live(row: &Row, inner: usize, palette: &Palette) -> Vec<String> {
         Row::Item { mark, text, detail } => {
             vec![panel::item_row(*mark, text, detail, inner, palette)]
         }
+        Row::Text(pieces) if pieces.is_empty() => Vec::new(),
         Row::Text(pieces) => vec![panel::fit(pieces, inner, palette)],
         Row::Line(line) => vec![panel::spread(
             &line.text,
@@ -1267,11 +1291,18 @@ fn compact(shared: &Shared, view: &View<'_>, rates: &[Option<f64>], now: Instant
             palette,
         ));
     }
-    for line in &shared.lines {
-        lines.push(panel::fit(&flat(&line.row()), width, palette));
+    for row in shared.lines.iter().map(|line| line.row()) {
+        if !blank(&row) {
+            lines.push(panel::fit(&flat(&row), width, palette));
+        }
     }
     lines.truncate(view.rows.saturating_sub(1).max(1));
     lines
+}
+
+/// Whether `row` is an empty line, which takes no row.
+fn blank(row: &Row) -> bool {
+    matches!(row, Row::Text(pieces) if pieces.is_empty())
 }
 
 /// `mark` and `name` before `text`, as a status row's head has them.
@@ -1465,8 +1496,8 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use super::{
-        Ending, FILLED, Glance, Line, Progress, Shared, Spec, Stage, Times, Tone, Unit, View,
-        Watch, render,
+        EMPTY, Ending, FILLED, Glance, Line, Progress, Shared, Spec, Stage, Times, Tone, Unit,
+        View, Watch, blank, render, shortened,
     };
     use crate::panel::{
         BRAND, COLOURED, Glyphs, LOWEST, Mark, NARROWEST, PLAIN, Palette, Piece, Surface, WIDEST,
@@ -1624,8 +1655,124 @@ mod tests {
         (progress, captured)
     }
 
+    /// The warm the README shows, with the shaders still translated beside
+    /// the pipelines built: the warm sample's stages, the shaders part
+    /// done, and over its two lines of the pipelines two of the
+    /// translation, its counts and its workers.
+    fn both_sample(now: Instant) -> Shared {
+        let mut shared = warm_sample(now);
+        let shaders = Stage::new(SHADERS, None);
+        shaders.begin(26_503);
+        shaders.reach(14_207);
+        shared.stages[0] = Arc::new(shaders);
+        let counts = Arc::new(Line::default());
+        counts.set(vec![plain(
+            "translated 14,207 of 26,503 · 202 a second · about 1:00 left",
+        )]);
+        let workers = Arc::new(Line::default());
+        workers.set(vec![
+            plain("translators "),
+            (Tone::Done, FILLED.repeat(24)),
+            (Tone::Quiet, EMPTY.repeat(8)),
+            plain("  24 of 32 busy"),
+        ]);
+        shared.lines.insert(0, workers);
+        shared.lines.insert(0, counts);
+        shared
+    }
+
+    /// The rates of [`both_sample`]'s stages.
+    const BOTH_RATES: [Option<f64>; 3] = [Some(202.0), None, Some(5.8)];
+
+    /// The warm panel as consoles of the usual sizes draw it, for a look by
+    /// eye: with `RAVANA_PREVIEW_DIR` set, each is written there as
+    /// `warm-<columns>x<rows>.txt` without colour, the README's 81 by 40, the
+    /// widest, a low 81 by 24 and a narrow 60 by 30, and once more at 81 by
+    /// 40 with a line of records left out by choice.
+    #[test]
+    fn previews_the_warm_panel() {
+        let Some(folder) = std::env::var_os("RAVANA_PREVIEW_DIR").map(std::path::PathBuf::from)
+        else {
+            return;
+        };
+        let now = Instant::now();
+        let shared = both_sample(now);
+        for (columns, rows) in [(81, 40), (WIDEST + 1, 50), (81, 24), (60, 30)] {
+            let view = View {
+                columns,
+                rows,
+                palette: &PLAIN,
+                tick: 2,
+            };
+            let drawn = render(&shared, &view, &BOTH_RATES, now).join("\n");
+            std::fs::write(folder.join(format!("warm-{columns}x{rows}.txt")), drawn).unwrap();
+        }
+        let mut left_out = both_sample(now);
+        let line = Arc::new(Line::default());
+        line.set(vec![
+            (Tone::Quiet, String::from("left out ")),
+            plain("1,000"),
+            (Tone::Quiet, String::from(" (ray tracing off)")),
+        ]);
+        left_out.lines.insert(3, line);
+        let view = View {
+            columns: 81,
+            rows: 40,
+            palette: &PLAIN,
+            tick: 2,
+        };
+        let drawn = render(&left_out, &view, &BOTH_RATES, now).join("\n");
+        std::fs::write(folder.join("warm-left-out-81x40.txt"), drawn).unwrap();
+    }
+
+    /// A stage's row too wide for its room leaves out its percentage, then
+    /// its rate, never its count: the shaders translating at 80 columns
+    /// keep their count and rate, at 60 their count alone.
+    #[test]
+    fn stage_rows_leave_out_what_does_not_fit() {
+        let now = Instant::now();
+        let stage = Stage::new(SHADERS, None);
+        stage.begin(26_503);
+        stage.reach(14_207);
+        let (_, _, text) = stage.words(Some(202.0), now);
+        let words = |pieces: &[Piece]| -> String {
+            pieces.iter().map(|(_, words)| words.as_str()).collect()
+        };
+        assert_eq!(
+            words(&shortened(text.clone(), 80)),
+            "14,207 of 26,503 translated · 202/s · 53%"
+        );
+        assert_eq!(
+            words(&shortened(text.clone(), 39)),
+            "14,207 of 26,503 translated · 202/s"
+        );
+        assert_eq!(
+            words(&shortened(text.clone(), 30)),
+            "14,207 of 26,503 translated"
+        );
+        assert_eq!(words(&shortened(text, 10)), "14,207 of 26,503 translated");
+    }
+
+    /// An empty line takes no row: not in the live panel, not in the
+    /// compact form and not in the frame left at the end.
+    #[test]
+    fn empty_lines_take_no_row() {
+        let now = Instant::now();
+        let shared = warm_sample(now);
+        let full = drawn(&shared, 81, 40, &PLAIN);
+        let compact = drawn(&shared, 60, 40, &PLAIN);
+        let mut emptied = warm_sample(now);
+        emptied.lines.push(Arc::new(Line::default()));
+        emptied.lines.insert(0, Arc::new(Line::default()));
+        assert_eq!(drawn(&emptied, 81, 40, &PLAIN).len(), full.len());
+        assert_eq!(drawn(&emptied, 60, 40, &PLAIN).len(), compact.len());
+        assert!(blank(&Row::text(Vec::new())));
+        assert!(!blank(&Row::text(vec![plain("built 1")])));
+    }
+
     /// The README shows the warm panel exactly as it is drawn: 80 columns
-    /// wide in a console of 81 columns and 40 rows, without colour.
+    /// wide in a console of 81 columns and 40 rows, without colour, with
+    /// the shaders still translated beside the pipelines built.
     #[test]
     fn readme_shows_the_warm_panel() {
         let now = Instant::now();
@@ -1635,7 +1782,7 @@ mod tests {
             palette: &PLAIN,
             tick: 2,
         };
-        let block = render(&warm_sample(now), &view, &RATES, now).join("\n");
+        let block = render(&both_sample(now), &view, &BOTH_RATES, now).join("\n");
         let readme = include_str!("../../../README.md").replace("\r\n", "\n");
         assert!(
             readme.contains(&block),

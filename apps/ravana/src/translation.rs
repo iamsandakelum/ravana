@@ -22,7 +22,9 @@ use ravana_programs::dxil::signature::{Component, Semantic};
 use ravana_programs::emit::binding::{ROOT_SPACE, report_from, title_slots};
 use ravana_programs::emit::console_signature;
 use ravana_programs::emit::feeder;
-use ravana_programs::emit::switches::{host_float, ladder_switches, lower_switches, rdna_float};
+use ravana_programs::emit::switches::{
+    host_float, host_wave, ladder_switches, lower_switches, rdna_float,
+};
 use ravana_programs::emit::translate::{HostProgram, Options, translate};
 use ravana_programs::fingerprint::fingerprint;
 use ravana_programs::lower::options::HostFacts;
@@ -53,6 +55,10 @@ static DYNAMIC_SLOTS: Number = Number::new("RAVANA_DYNAMIC_SLOTS");
 /// Whether the runtime has translated programs report the views they pick
 /// past the title slots its heaps keep, `RAVANA_PAST_READS`, only with 1.
 static PAST_READS: Flag = Flag::new("RAVANA_PAST_READS", Rule::OnlyIfOne);
+
+/// Whether an AMD card's view heap is held to the views NVIDIA's take, as
+/// the runtime holds it: on unless `0`.
+static AMD_CAPPED: Flag = Flag::new("RAVANA_AMD_CAPPED_VIEWS", Rule::OnUnlessZero);
 
 /// The translator as the commands run it.
 #[derive(Debug)]
@@ -119,11 +125,13 @@ pub(crate) fn fingerprint_on(gpu: Option<&Gpu>) -> String {
     }
 }
 
-/// What the translator is told of the card `gpu`: its widest wave; the
-/// float forms its vendor's own operations stand for, as the switches set
-/// them; the null slot and raw twins of the largest view heap a trial
-/// makes: 2^22 views with raw twins unless `RAVANA_RAW_VIEWS` is 0, else
-/// 2^21, else the million views capped cards take; and the slots such a
+/// What the translator is told of the card `gpu`: its widest wave, as
+/// `RAVANA_HOST_WAVE` picks among its waves; the float forms its vendor's
+/// own operations stand for, as the switches set them; whether it is an
+/// AMD card; the null slot and raw twins of the largest view heap a trial
+/// makes: on an AMD card the million views capped cards take unless
+/// `RAVANA_AMD_CAPPED_VIEWS` is 0, else 2^22 views with raw twins unless
+/// `RAVANA_RAW_VIEWS` is 0, else 2^21, else the million; and the slots such a
 /// heap shows of a title heap too large for it, with the scratch slots
 /// `RAVANA_DYNAMIC_SLOTS` asks for, as the runtime lays its heaps out;
 /// with `RAVANA_PAST_READS=1` the first title slot whose reads programs
@@ -141,8 +149,11 @@ fn host_facts(gpu: &Gpu) -> HostFacts {
         Some(Vendor::Nvidia) => host_float(switch("RAVANA_HOST_FLOAT").as_deref()),
         _ => 0,
     };
+    let amd = vendor == Some(Vendor::Amd);
     let twins = switch("RAVANA_RAW_VIEWS").as_deref() != Some("0");
-    let (null_slot, raw_twins) = if twins && DescriptorHeap::new(gpu, TWINNED_VIEWS).is_ok() {
+    let (null_slot, raw_twins) = if amd && AMD_CAPPED.on() {
+        (CAPPED_VIEWS - 1, 0)
+    } else if twins && DescriptorHeap::new(gpu, TWINNED_VIEWS).is_ok() {
         (WHOLE_VIEWS - 1, TWIN_BASE)
     } else if DescriptorHeap::new(gpu, WHOLE_VIEWS).is_ok() {
         (WHOLE_VIEWS - 1, 0)
@@ -162,8 +173,9 @@ fn host_facts(gpu: &Gpu) -> HostFacts {
         },
         float_forms,
         raw_twins,
-        widest_wave: capabilities.wave_lanes_max,
+        widest_wave: host_wave(lanes, switch("RAVANA_HOST_WAVE").as_deref()),
         table_lists: switch("RAVANA_TABLE_LISTS").as_deref() != Some("0"),
+        amd,
     }
 }
 
