@@ -441,7 +441,7 @@ Xbox controllers work as on the console. Up to four controllers and the keyboard
 | Fire · landing gear | Left mouse or <kbd>Space</kbd> · <kbd>G</kbd> | Move | Arrow keys or <kbd>W</kbd> <kbd>A</kbd> <kbd>S</kbd> <kbd>D</kbd> |
 |  |  | Scroll | The wheel (sideways with <kbd>Shift</kbd>) |
 
-- Aiming keys (<kbd>G</kbd> throws, the wheel zooms a scope) start working once Ravana detects aiming, which it does not do yet. Until then, <kbd>Q</kbd> only taps, so it never throws.
+- While you aim (right mouse held or latched, or the aim trigger pulled halfway), <kbd>G</kbd> throws at once and the mouse wheel zooms a scope. <kbd>Q</kbd> stays a tap.
 - Swimming and parachuting reuse these keys. <kbd>Shift</kbd> swims fast and opens the parachute.
 - <kbd>Left Alt</kbd> does not open the character wheel during <kbd>Alt</kbd>+<kbd>Tab</kbd> or <kbd>Alt</kbd>+<kbd>Enter</kbd>.
 - On the weapon and radio wheels, the mouse points at a slot and the mouse wheel steps through its items. The middle button or <kbd>E</kbd> turns to the next panel and <kbd>Q</kbd> to the one before, on foot and in every vehicle.
@@ -488,7 +488,7 @@ handbrake = ["Space"]
 - Each action takes up to four keys. Prompts show the first, and `[]` unbinds the action.
 - The situations are `on_foot`, `aiming`, `passenger`, `driving`, `bicycle`, `aircraft`, `swimming`, `parachute`, `melee`, `unknown`, `wheel`, `phone`, `menu`, `map`, `text_entry` and `overlay`. `unknown` applies when Ravana cannot read the game's state.
 - `aiming`, `passenger`, `swimming`, `parachute`, `melee` and `unknown` inherit changes to `on_foot`. `driving` inherits the `on_foot` actions it shares. `bicycle` and `aircraft` inherit from `driving`, and `map` from `menu`.
-- Aiming, swimming, the parachute, melee and the phone are not detected yet, so changes to them have no effect for now.
+- Swimming, the parachute, melee and the phone are not detected yet, so changes to them have no effect for now.
 - Key names follow a US layout, such as `LShift`, `RCtrl`, `Num0`, `PageDown`, `Mouse4` and `WheelUp`. <kbd>F1</kbd> to <kbd>F4</kbd>, <kbd>F9</kbd>, the Windows keys and <kbd>Print Screen</kbd> are reserved for Ravana.
 - Ravana reports errors with their line and column before the game starts: a key used twice in one situation, a reserved key, a long press on a wheel notch, or <kbd>Enter</kbd> or <kbd>Esc</kbd> reassigned in menus. A file with an error is not applied.
 - Edits apply within a second, during play too.
