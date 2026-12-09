@@ -19,7 +19,8 @@ pub(super) enum Ruled {
     WaveFirst,
     /// Widened as built after its exact forms, before the approximate ones.
     AfterExact,
-    /// In local waves first, where the allocation idiom holds.
+    /// In local waves before the first emission, where the allocation
+    /// idiom holds with the spec's further rules.
     LocalFirst,
 }
 
@@ -119,7 +120,8 @@ const AFTER_EXACT: [u64; 6] = [
     0x2CC4_C197_EE29_E291,
 ];
 
-/// The programs taken in local waves first: the water's tile lists.
+/// The programs taken in local waves first: the water's tile lists, whose
+/// first lane is elected by a lane number counted of a constant mask.
 const LOCAL_FIRST: [u64; 1] = [0x1AA2_47ED_3653_B616];
 
 /// The programs of several console waves a group whose first lanes may

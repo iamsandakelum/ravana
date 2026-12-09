@@ -16,7 +16,9 @@
 //! with them and its regions bounded where their lanes join, and is taken
 //! from the first climb that lowers it. Unless lane pairs are switched
 //! off, a program ruled to run two console lanes a host thread does so
-//! before any other form of a climb.
+//! before any other form of a climb, and a program ruled to take local
+//! waves first takes them before its first emission, where the
+//! allocation idiom holds.
 
 use std::borrow::Cow;
 use std::collections::BTreeSet;
@@ -336,9 +338,13 @@ impl Ladder<'_> {
     }
 
     /// Whether the spec's further rules are taken: where their switch says
-    /// so, or by default for a program ruled to take its own barriers.
+    /// so, by default for a program ruled to take its own barriers, and
+    /// for one ruled to take local waves first, whose first lane is
+    /// elected by a lane number counted of a constant mask.
     fn further(&self) -> bool {
-        self.options.ladder.forms.idiom || own_barriers(self.key).is_some()
+        self.options.ladder.forms.idiom
+            || own_barriers(self.key).is_some()
+            || ruled(self.key) == Some(Ruled::LocalFirst)
     }
 
     /// The modes of local waves: each host wave of a console wave acting
@@ -518,9 +524,14 @@ impl Ladder<'_> {
     }
 
     /// One climb of the ladder over `prepared`, the program as built, in
-    /// the modes it starts from: its first emission, and where that is
-    /// stuck the other forms in turn; the result and the rung that gave it.
+    /// the modes it starts from: a program ruled to take local waves first
+    /// in them where [`Ladder::local_first`] takes it; else its first
+    /// emission, and where that is stuck the other forms in turn; the
+    /// result and the rung that gave it.
     fn pass(&self, prepared: &Prepared) -> (Result<HostProgram, Refusal>, Rung) {
+        if let Some((local, rung)) = self.local_first(prepared) {
+            return (local.outcome, rung);
+        }
         let first = self.emit(prepared, self.modes);
         let rung = if first.loop_wide {
             Rung::LoopWide
@@ -546,6 +557,31 @@ impl Ladder<'_> {
             Err(refusal) => self.threaded(prepared, refusal, rung),
             made => (made, rung),
         }
+    }
+
+    /// For a program ruled to take local waves first, not taken out of
+    /// widening, a compute program in console waves of 64 on a host of 32
+    /// whose wave-wide values the allocation idiom alone makes: the
+    /// program in local waves, each host wave counting its own lanes and
+    /// reserving its own slots, before any other form, where that lowers
+    /// in waves of 32. Its two host waves exchanging the lane masks and the
+    /// reservation's base through the group's memory lost tiles on the
+    /// host. None for another program, with local waves switched off, or
+    /// where the idiom does not hold or the local waves do not lower.
+    fn local_first(&self, prepared: &Prepared) -> Option<(Emitted, Rung)> {
+        let local_rule = ruled(self.key).filter(|_| !self.taken_out()) == Some(Ruled::LocalFirst);
+        if !local_rule
+            || self.native.stage != Stage::Cs
+            || !self.halves()
+            || self.options.ladder.local == WaveLocal::Off
+            || !self.idiom_holds(prepared)
+        {
+            return None;
+        }
+        let local = self.emit(prepared, self.local_modes());
+        local
+            .usable(self.options.host.widest_wave)
+            .then_some((local, Rung::LocalExact))
     }
 
     /// `result`, refused where it needs waves of 64 on a host whose waves
@@ -703,21 +739,15 @@ impl Ladder<'_> {
     /// built; then the exact forms; a program ruled to be widened after
     /// them is widened as built; then the approximate local forms; and
     /// every program left stuck is widened last of all, as widening puts
-    /// group barriers inside branches and loops. A program ruled to take
-    /// local waves first takes them before anything where its waves only
-    /// allocate. A program taken out of widening is never widened here.
+    /// group barriers inside branches and loops; a program ruled to take
+    /// local waves first took them before its first emission where it
+    /// could. A program taken out of widening is never widened here.
     fn climb_ruled(&self, prepared: &Prepared, first: &Emitted) -> Option<(Emitted, Rung)> {
         let widest = self.options.host.widest_wave;
         let usable =
             |emitted: Emitted, rung: Rung| emitted.usable(widest).then_some((emitted, rung));
         let rule = ruled(self.key).filter(|_| !self.taken_out());
         let local_modes = self.local_modes();
-        if rule == Some(Ruled::LocalFirst)
-            && self.idiom_holds(prepared)
-            && let Some(found) = usable(self.emit(prepared, local_modes), Rung::LocalExact)
-        {
-            return Some(found);
-        }
         if rule == Some(Ruled::WaveFirst)
             && let Some(found) = usable(self.widen(&prepared.program, false, true), Rung::Widened)
         {

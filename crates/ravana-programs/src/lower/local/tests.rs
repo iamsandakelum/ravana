@@ -5,13 +5,18 @@
 //! rules a place times a size by a 24-bit multiply-add, a guarded write
 //! read under its own guard and, for a group sharing a counter in LDS, a
 //! reservation there hold too, also in a loop each lane leaves on its own,
-//! whose masks are control.
+//! whose masks are control. A program ruled to take local waves first,
+//! its first lane elected by its lane number, takes them before its
+//! first emission; under another key it does not.
 
 use super::{Rules, check_local_idiom};
+use crate::emit::ladder::Rung;
+use crate::emit::switches::LadderSwitches;
 use crate::encode::{int, mubuf, sop1, sopp, vgpr, vop1, vop2, vop3, vop3_three, vopc};
 use crate::lower::card::{Around, DESCRIPTOR, MINUS_ONE, UAV_VIEW, descriptor, viewing};
 use crate::lower::halves_tests::{looped_appends, shared};
 use crate::lower::sections_tests::reduction;
+use crate::lower::widen_tests::laddered_keyed;
 use crate::native;
 use crate::prepare::prepare;
 
@@ -316,4 +321,33 @@ fn looped_reservations_hold_with_their_masks_as_control() {
         refused.1,
         "a write by the wave's first lane other than its reservation"
     );
+}
+
+/// The short key of the water's tile list, ruled to take local waves
+/// first.
+const TILE_LIST: u64 = 0x1AA2_47ED_3653_B616;
+
+/// A count of the wave's lanes reserved by the first lane, elected by its
+/// lane number, as the water's tile list elects its: under the tile list's
+/// key the ladder takes local waves before the first emission, the further
+/// rules taken for it, and they lower in waves of 32; under another key it
+/// does not.
+#[test]
+fn a_program_ruled_to_take_local_waves_first_takes_them() {
+    let total = [sop1("s_bcnt1_i32_b64", COUNT, EXEC_LOW)];
+    let mut reservation = mubuf("buffer_atomic_add", RESERVED, 0, DESCRIPTOR, NULL, 0);
+    reservation[0] |= GLC;
+    let words = reserving_by(
+        &total,
+        (&elected_by_lane(), &reservation),
+        &plain_slot(),
+        &[],
+    );
+    let native = wide(&words);
+    let (made, rung) = laddered_keyed(&native, LadderSwitches::default(), TILE_LIST);
+    assert_eq!(rung, Rung::LocalExact);
+    let made = made.unwrap();
+    assert!(made.finished.wave_size.is_none_or(|wave| wave <= 32));
+    let (_, other) = laddered_keyed(&native, LadderSwitches::default(), 0);
+    assert_ne!(other, Rung::LocalExact);
 }

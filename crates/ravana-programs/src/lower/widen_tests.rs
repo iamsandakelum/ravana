@@ -303,7 +303,7 @@ const MARKED: u64 = 0x5567_9A05_4764_9D0B;
 /// The ladder's result for `native`, whose container's short key is `key`,
 /// with the ladder's switches `ladder`, on a host whose waves have 32
 /// lanes.
-fn laddered_keyed(
+pub(super) fn laddered_keyed(
     native: &native::Program,
     ladder: LadderSwitches,
     key: u64,
