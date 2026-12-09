@@ -132,9 +132,10 @@ fn speak_clearing(frames: u64, _long: bool) {
 /// their uploads and recording their lists, the lead-in lists made, the
 /// lists that might have had one, the uploads to stage, those one batched
 /// question to the write log answered for, the lists whose lead-in went
-/// into the one their part shares, and the lists left out of their queue
-/// call as they recorded nothing but state.
-static LEAD_INS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+/// into the one their part shares, the lists left out of their queue
+/// call as they recorded nothing but state; and the lists submissions put
+/// on the queue and the calls that put them there.
+static LEAD_INS: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
 
 /// Whether the lead-ins' line was given to the meter.
 static LEAD_INS_SPEAKING: AtomicBool = AtomicBool::new(false);
@@ -200,25 +201,50 @@ fn staging_asked(uploads: usize, batched: usize) {
     LEAD_INS[5].fetch_add(u64::try_from(batched).unwrap_or(0), Ordering::Relaxed);
 }
 
+/// Counts the queue call of a submission's run that put `lists` lists on
+/// the queue.
+fn queue_call_counted(lists: usize) {
+    LEAD_INS[8].fetch_add(u64::try_from(lists).unwrap_or(0), Ordering::Relaxed);
+    LEAD_INS[9].fetch_add(1, Ordering::Relaxed);
+}
+
 /// Tells once a meter second, a frame of `frames`, the milliseconds the
 /// lead-ins spent staging and recording, the lead-in lists made of the
 /// lists that might have had one, the uploads to stage with those one
 /// batched question answered for, the lists whose lead-in went into the
-/// one their part shares, and the lists left out of their queue call as
-/// they recorded nothing but state, when there were any.
+/// one their part shares, the lists left out of their queue call as they
+/// recorded nothing but state, and the lists the submissions put on the
+/// queue with the calls that put them there, when there were any; the
+/// lists by kind and the calls handed to Ravana's panels too while one
+/// shows.
 #[expect(
     clippy::cast_precision_loss,
     reason = "a second's counts are far below 2^52"
 )]
 fn speak_lead_ins(frames: u64, _long: bool) {
-    let counts: [u64; 8] = std::array::from_fn(|at| LEAD_INS[at].swap(0, Ordering::Relaxed));
+    let counts: [u64; 10] = std::array::from_fn(|at| LEAD_INS[at].swap(0, Ordering::Relaxed));
     if counts[3] == 0 {
         return;
     }
     let frames = frames.max(1) as f64;
-    let ms = |at: usize| format!("{:.1}", counts[at] as f64 / frames / 1000.0);
-    let per = |at: usize| format!("{:.1}", counts[at] as f64 / frames);
-    tracing::info!(target: "host", staging_ms = ms(0), recording_ms = ms(1), made = per(2), lists = per(3), uploads = per(4), batched = per(5), joined = per(6), state_only = per(7), "the lead-ins, a frame: staging their uploads, recording their lists, the lead-in lists made of the lists that might have had one, the uploads with those one batched question to the write log answered for, the lists whose lead-in went into the one their part shares, and the lists left out of their queue call as they recorded nothing but state");
+    let each = |at: usize| counts[at] as f64 / frames;
+    crate::output::overlay::queued_second((each(8), each(3) - each(7), each(2)), each(9));
+    let ms = |at: usize| format!("{:.1}", each(at) / 1000.0);
+    let per = |at: usize| format!("{:.1}", each(at));
+    tracing::info!(target: "host", staging_ms = ms(0), recording_ms = ms(1), made = per(2), lists = per(3), uploads = per(4), batched = per(5), joined = per(6), state_only = per(7), queued = per(8), queue_calls = per(9), "the lead-ins, a frame: staging their uploads, recording their lists, the lead-in lists made of the lists that might have had one, the uploads with those one batched question to the write log answered for, the lists whose lead-in went into the one their part shares, and the lists left out of their queue call as they recorded nothing but state; the lists the submissions put on the queue, title lists, lead-ins and Ravana's own before and after them, with the calls that put them there");
+}
+
+/// Puts `lists` of a submission's run on `host`'s queue `which` behind
+/// `after`, as [`Host::queue_lists_on`] does, the lists and the call
+/// counted for the lead-ins' line.
+fn queue_counted(
+    host: &Host,
+    which: HostQueue,
+    after: Option<u64>,
+    lists: &[Option<ID3D12CommandList>],
+) {
+    host.queue_lists_on(which, after, lists);
+    queue_call_counted(lists.len());
 }
 
 /// Since its line last spoke, the microseconds the rest of the landings
@@ -1638,15 +1664,20 @@ fn queue_stamped(
     for &cut in cuts {
         let at = (cut + shift).min(lists.len());
         if at > from {
-            host.queue_lists_on(which, behind.take().or(Some(0)), &lists[from..at]);
+            queue_counted(host, which, behind.take().or(Some(0)), &lists[from..at]);
             from = at;
         }
     }
     if from < lists.len() {
-        host.queue_lists_on(which, behind.take().or(Some(0)), &lists[from..]);
+        queue_counted(host, which, behind.take().or(Some(0)), &lists[from..]);
     }
     if let Some((list, _, _)) = &landing.readbacks {
-        host.queue_lists_on(which, behind.take().or(Some(0)), &[list.command_list()]);
+        queue_counted(
+            host,
+            which,
+            behind.take().or(Some(0)),
+            &[list.command_list()],
+        );
     }
     for side in &landing.sides {
         if let Some(number) = side.host.upscale() {

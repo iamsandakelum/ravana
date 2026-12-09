@@ -39,8 +39,8 @@ use super::panel::{
 };
 use super::screen::Screen;
 use super::told::{
-    Asked, Detail, Holds, KeptHeaps, Pacing, Queues, Rays, Scratch, Sends, Staged, Standing,
-    States, Sweep, Told, WHY_NAMES,
+    Asked, Detail, Holds, KeptHeaps, Pacing, Queued, Queues, Rays, Scratch, Sends, Staged,
+    Standing, States, Sweep, Told, WHY_NAMES,
 };
 use crate::output::costs::PARTS;
 use crate::video::VideoMemory;
@@ -472,8 +472,16 @@ fn detail_value(detail: Detail) -> Vec<Span> {
 /// job against the `frame`, its depth on average and at its most, its
 /// thread's working time, the time the game's threads waited for room,
 /// ember when long, and the share of the spans the questions asked ahead
-/// covered with the time waited for their answers, `asked`, where told.
-fn line(panel: &mut Panel, line: &Line, frame: f64, asked: Option<Asked>) {
+/// covered with the time waited for their answers, `asked`; then the
+/// lists submissions put on the queue a frame with the title's and the
+/// lead-ins among them, and the calls that put them there with their
+/// time, `queued`; each where told.
+fn line(
+    panel: &mut Panel,
+    line: &Line,
+    frame: f64,
+    (asked, queued): (Option<Asked>, Option<Queued>),
+) {
     panel.heading("SUBMISSION LINE");
     let named: f64 = line.kinds.iter().sum();
     let [runs, presents, maps, fences] = line.kinds;
@@ -520,6 +528,26 @@ fn line(panel: &mut Panel, line: &Line, frame: f64, asked: Option<Asked>) {
         )
     });
     panel.row("ASKED AHEAD", right);
+    let lists = queued.map_or_else(dash, |queued| {
+        value(
+            &super::status::thousands(count(queued.all)),
+            VALUE,
+            &format!(
+                " · {} TITLE · {} LEAD-INS",
+                count(queued.title),
+                count(queued.leads)
+            ),
+        )
+    });
+    panel.row("LISTS A FRAME", lists);
+    let calls = queued.map_or_else(dash, |queued| {
+        value(
+            &format!("{:.1}", queued.calls),
+            VALUE,
+            &format!(" A FRAME · {:.1} MS", queued.call_ms),
+        )
+    });
+    panel.row("QUEUE CALLS", calls);
 }
 
 /// Adds the host's two queues: a bar of their runs, the runs a frame on
@@ -866,7 +894,7 @@ pub(super) fn panel(figures: &Figures, beside: &[String]) -> Panel {
     if let Some(submission) = figures.line {
         panel.rank(RANKS[1]);
         let frame = figures.frame.unwrap_or(second.frame);
-        line(&mut panel, &submission, frame, told.asked);
+        line(&mut panel, &submission, frame, (told.asked, told.queued));
     }
     if told.watch.is_some()
         || told.passes.is_some()
@@ -1490,6 +1518,14 @@ mod tests {
         assert_eq!(
             joined(right_of(&panel, "ASKED AHEAD")),
             "87% COVERED · 0.4 MS WAITED"
+        );
+        assert_eq!(
+            joined(right_of(&panel, "LISTS A FRAME")),
+            "236 · 152 TITLE · 49 LEAD-INS"
+        );
+        assert_eq!(
+            joined(right_of(&panel, "QUEUE CALLS")),
+            "32.3 A FRAME · 0.8 MS"
         );
         assert_eq!(bar_under(&panel, "ASYNC COMPUTE"), ["MAIN", "SECOND"]);
         assert_eq!(

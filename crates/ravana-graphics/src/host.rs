@@ -392,7 +392,9 @@ impl Host {
         }
         let queue = self.queue_on(which);
         crate::memory::copy_queue::behind(&self.device, queue);
+        let began = Instant::now();
         unsafe { queue.ExecuteCommandLists(lists) };
+        crate::queue::jobs::note_execute(began.elapsed());
         self.sent(lists, "a submission");
     }
 

@@ -98,10 +98,10 @@ pub use figures::{line_second, lists_second, memory_told, second};
 pub(crate) use sheets::Output;
 pub(crate) use shown::{Recorded, Shown};
 pub use told::{
-    asked_second, clamps_kept, closes_second, detail_second, heaps_second, holds_second,
-    landings_second, pacing_second, passes_second, promised_second, queues_second, relay_second,
-    scratch_minute, sends_second, staged_second, standing_second, states_second, sweep_second,
-    watch_second,
+    asked_second, clamps_kept, closes_second, detail_second, executes_second, heaps_second,
+    holds_second, landings_second, pacing_second, passes_second, promised_second, queued_second,
+    queues_second, relay_second, scratch_minute, sends_second, staged_second, standing_second,
+    states_second, sweep_second, watch_second,
 };
 
 use handoff::Reader;
