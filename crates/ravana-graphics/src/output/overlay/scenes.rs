@@ -131,12 +131,7 @@ pub(super) const fn told() -> Told {
         }),
         closes: Some(told_closes()),
         queued: Some(told_queued()),
-        landings: Some(Landings {
-            count: 20.4,
-            ms: 1.3,
-            closes: 17.2,
-            close_ms: 0.4,
-        }),
+        landings: Some(told_landings()),
         relay: Some(told_relay()),
         sweep: Some(Sweep {
             sweeps: 2.0,
@@ -177,6 +172,16 @@ pub(super) const fn told() -> Told {
         }),
         workers: 16,
         second_queue: true,
+    }
+}
+
+/// The read-back landings and their lock closes in the preview.
+const fn told_landings() -> Landings {
+    Landings {
+        count: 20.4,
+        ms: 1.3,
+        closes: 17.2,
+        close_ms: 0.4,
     }
 }
 
