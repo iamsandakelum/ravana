@@ -322,4 +322,5 @@ fn frames_kept_whole_note_their_textures() {
     assert!(super::wanted(frame));
     assert!(super::targets::noting(frame));
     assert!(!whole(frame - 1));
+    assert!(!whole(frame + 1));
 }

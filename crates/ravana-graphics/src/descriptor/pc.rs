@@ -2075,8 +2075,8 @@ unsafe fn read_resource(
         }
         return Rests::Textures;
     }
-    unsafe { copies::ask_upload(list, resource) };
     if let Some((copy, _)) = unsafe { copies::copy_of(resource, Ask::Make) } {
+        unsafe { copies::ask_upload_of(list, resource, &copy) };
         let state = list.targets.read_state(&copy);
         list.want(&copy, state);
     }

@@ -13,10 +13,12 @@
 
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
+use std::hash::BuildHasherDefault;
 
 use ravana_core::switches::{Flag, Rule};
 
 use crate::descriptor::pc::Rests;
+use crate::list::host::Spread;
 
 /// Up to `N` items held inline, more on the heap.
 #[derive(Debug, Clone)]
@@ -217,9 +219,10 @@ pub fn stands(at: [u64; 4], stamp: [u64; 4], (textures, by_kind): (bool, bool)) 
 }
 
 /// The records whose views a list readied at one stamp, with whether a
-/// storing stage reads each and what each depends on. A new stamp forgets
-/// them all. With by kind, a stamp that differs only in texture state
-/// changes forgets only the texture views.
+/// storing stage reads each and what each depends on, hashed in one
+/// multiplication as each is looked up for every view a call reads. A new
+/// stamp forgets them all. With by kind, a stamp that differs only in
+/// texture state changes forgets only the texture views.
 #[derive(Debug, Default)]
 pub struct Readied {
     /// The stamp: the list's texture state changes and title memory
@@ -228,7 +231,7 @@ pub struct Readied {
     /// Each record, whether a storing stage reads it, and what it depends
     /// on. A new record counts as a texture view until
     /// [`Readied::rests`] says otherwise.
-    records: HashMap<(u64, bool), Rests>,
+    records: HashMap<(u64, bool), Rests, BuildHasherDefault<Spread>>,
 }
 
 impl Readied {
