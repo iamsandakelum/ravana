@@ -52,6 +52,7 @@ mod streamed;
 mod structures;
 mod stubs;
 mod tables;
+mod text_entry;
 mod title_pace;
 mod title_sync;
 mod unbuilt;
@@ -316,7 +317,9 @@ fn wire_panels() {
     ravana_input::on_menu(ravana_input::menu::Listener {
         open: ravana_graphics::output::overlay::menu_open,
         press: menu_press,
+        texting: ravana_graphics::output::overlay::menu::texting,
     });
+    text_entry::install();
 }
 
 /// Hands the settings menu a press the input made, by a pad when `by_pad`.
@@ -339,6 +342,7 @@ fn menu_press(press: ravana_input::menu::Press, by_pad: bool) {
         Input::Erase => Menu::Erase,
         Input::Search => Menu::Search,
         Input::Letter(letter) => Menu::Letter(letter),
+        Input::Typed(letter) => Menu::Typed(letter),
         Input::Point(x, y) => Menu::Point(x, y),
         Input::Click(x, y) => Menu::Click(x, y),
         Input::Wheel(turn) => Menu::Wheel(turn),

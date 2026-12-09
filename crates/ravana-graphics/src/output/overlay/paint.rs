@@ -17,7 +17,7 @@ use ravana_sys::font::Letters;
 
 use super::panel::{
     CREDIT_GAP, Colour, EDGE, GOLD, GROUND, LABEL, Line, Panel, Part, STRIP, Span, TRACK, Tab,
-    TabKind, VALUE,
+    TabKind, VALUE, span,
 };
 
 /// The fewest pixels a history strip gives each value.
@@ -482,10 +482,7 @@ fn heading(
     (top, caps): (u32, (u32, u32)),
     title: &str,
 ) {
-    let text = Span {
-        text: title.to_owned(),
-        colour: GOLD,
-    };
+    let text = span(title, GOLD);
     let ended = write(picture, letters, (left, top), right, &text);
     let level = top + u32::midpoint(caps.0, caps.1);
     picture.fill(
@@ -511,7 +508,12 @@ fn write(
             break;
         }
         if c != ' ' {
-            picture.letter(letters, c.to_ascii_uppercase(), (x, top), span.colour);
+            let shown = if span.exact {
+                c
+            } else {
+                c.to_ascii_uppercase()
+            };
+            picture.letter(letters, shown, (x, top), span.colour);
         }
         x += step;
     }
@@ -588,10 +590,7 @@ fn strip(
     let patch = (indent + (letters_wide * cell_width) + cell_width / 2).min(right);
     let under = (label_top + letters.baseline + thick).min(bottom.saturating_sub(2 * thick));
     picture.fill((left, top), (patch, under + 2 * thick), GROUND);
-    let text = Span {
-        text: label.to_owned(),
-        colour: LABEL,
-    };
+    let text = span(label, LABEL);
     let ended = write(picture, letters, (indent, label_top), right, &text);
     picture.fill((indent, under), (ended, under + thick), colour);
 }
@@ -686,16 +685,7 @@ fn bar(
                 VALUE
             };
             let x = from + (end - from - wide) / 2;
-            write(
-                picture,
-                letters,
-                (x, name_top),
-                end,
-                &Span {
-                    text: part.name.to_owned(),
-                    colour: ink,
-                },
-            );
+            write(picture, letters, (x, name_top), end, &span(part.name, ink));
         }
         at = next;
     }

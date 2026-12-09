@@ -251,6 +251,17 @@ pub fn menu_open() -> bool {
     SHOWING.load(Ordering::Relaxed) & MENU != 0
 }
 
+/// Whether a panel can show: the overlay's thread runs.
+fn can_show() -> bool {
+    worker::running()
+}
+
+/// Opens the menu for a box of text and wakes the overlay's thread.
+fn open_for_text() {
+    SHOWING.fetch_or(MENU, Ordering::AcqRel);
+    worker::wake();
+}
+
 /// Takes a press for the settings menu, made by a pad when `by_pad`, from
 /// the input's thread: one atomic step to claim a slot of the presses'
 /// ring and one to fill it, and the overlay's thread woken. Nothing while
