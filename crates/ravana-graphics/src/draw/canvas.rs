@@ -27,7 +27,7 @@
 
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use ravana_core::switches::{Flag, Rule};
@@ -40,6 +40,7 @@ use crate::list::state::{DrawState, Root};
 use crate::output::fit::{Place, within};
 use crate::output::shapes;
 use crate::resource::copies::PcTexture;
+use crate::resource::targets::{RENDER_TARGET, whole_view};
 
 /// The floats read from each constant buffer.
 const FLOATS: usize = 8;
@@ -91,6 +92,9 @@ static MOVIE_SAID: AtomicBool = AtomicBool::new(false);
 
 /// Whether a movie draw left as the game drew it was told.
 static MOVIE_MISSED: AtomicBool = AtomicBool::new(false);
+
+/// Opaque black, which the bars around a boxed movie are filled with.
+const BAR_COLOUR: [f32; 4] = [0.0, 0.0, 0.0, 1.0];
 
 /// The programs of the draw that lays a movie frame over the interface
 /// stage: its vertex and pixel shaders' short hashes.
@@ -225,20 +229,20 @@ pub(crate) fn fit_stage(pc: &HostList, recorded: &Recorded, composite: bool) -> 
 /// list's `recorded` viewports and scissors: where the draw's one render
 /// target is the interface stage the runtime planned, of another shape
 /// than 16:9, and the viewport covers it whole, the viewport and scissor
-/// set to the centred 16:9 box; whether they were, for [`after`]. The
-/// stage's depth target is bound with it, and takes the box too. A target
-/// of another size, as a texture in the world would be, is left alone. The
-/// first box is told, and so is the first draw that cannot take one.
-pub(crate) fn fit_movie(pc: &HostList, recorded: &Recorded, movie: bool) -> bool {
+/// set to the centred 16:9 box and the bars around it filled with opaque
+/// black; whether they were, for [`after`]. The stage's depth target is
+/// bound with it, and takes the box too. A target of another size, as a
+/// texture in the world would be, is left alone. The first box is told,
+/// and so is the first draw that cannot take one.
+pub(crate) fn fit_movie(pc: &mut HostList, recorded: &Recorded, movie: bool) -> bool {
     if !movie || !MOVIE_BOX.on() {
         return false;
     }
     let viewport = recorded.viewports.first().copied();
-    let Some(target) = pc
-        .targets
-        .only_colour()
-        .and_then(|copy| texture_size(&copy))
-    else {
+    let Some((colour, target)) = pc.targets.only_colour().and_then(|copy| {
+        let size = texture_size(&copy)?;
+        Some((copy, size))
+    }) else {
         missed(pc, None, viewport);
         return false;
     };
@@ -259,6 +263,7 @@ pub(crate) fn fit_movie(pc: &HostList, recorded: &Recorded, movie: bool) -> bool
         return false;
     };
     set_place(pc, recorded, place);
+    black_bars(pc, &colour, target, place);
     if !MOVIE_SAID.swap(true, Ordering::Relaxed) {
         tracing::info!(
             target: "d3d12",
@@ -290,6 +295,68 @@ fn missed(pc: &HostList, target: Option<(u32, u32)>, viewport: Option<D3D12_VIEW
         viewport = ?viewport.map(|viewport| [viewport.TopLeftX, viewport.TopLeftY, viewport.Width, viewport.Height]),
         "the draw that lays a movie frame is left as the game drew it: it has no one render target of another shape than 16:9, or its viewport covers only part of it"
     );
+}
+
+/// Fills with opaque black the parts of `pc`'s render target `colour`, of
+/// `target`, around `place`, so the bars around a boxed movie never show
+/// what the game left on the stage there.
+fn black_bars(pc: &mut HostList, colour: &Arc<PcTexture>, target: (u32, u32), place: Place) {
+    let rectangles = bars(target, place);
+    if rectangles.is_empty() {
+        return;
+    }
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let Some(view) = whole_view(host, colour) else {
+        return;
+    };
+    pc.want(colour, RENDER_TARGET);
+    unsafe {
+        pc.list()
+            .ClearRenderTargetView(view, &BAR_COLOUR, Some(rectangles.as_slice()));
+    };
+}
+
+/// The parts of a target of `target` around `place` in it: the rows above
+/// and below it, across the whole width, then the columns left and right
+/// of it, as high as it is; none that would be empty. Together with
+/// `place` they cover the target once.
+pub fn bars(target: (u32, u32), place: Place) -> Vec<RECT> {
+    let edge = |value: u32| i32::try_from(value).unwrap_or(i32::MAX);
+    let (width, height) = (edge(target.0), edge(target.1));
+    let (left, top) = (edge(place.left), edge(place.top));
+    let right = edge(place.left.saturating_add(place.width)).min(width);
+    let bottom = edge(place.top.saturating_add(place.height)).min(height);
+    [
+        RECT {
+            left: 0,
+            top: 0,
+            right: width,
+            bottom: top,
+        },
+        RECT {
+            left: 0,
+            top: bottom,
+            right: width,
+            bottom: height,
+        },
+        RECT {
+            left: 0,
+            top,
+            right: left,
+            bottom,
+        },
+        RECT {
+            left: right,
+            top,
+            right: width,
+            bottom,
+        },
+    ]
+    .into_iter()
+    .filter(|rectangle| rectangle.right > rectangle.left && rectangle.bottom > rectangle.top)
+    .collect()
 }
 
 /// The width and height of `copy`'s texture; none where the width does not

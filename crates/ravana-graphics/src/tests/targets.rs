@@ -1497,9 +1497,11 @@ fn commit_gates_texture_passes() {
 /// The movie box takes the draw's one render target with a depth target
 /// bound beside it, as the interface stage binds its own: a viewport over
 /// the whole 64 by 32 target, planned as the stage, takes the centred 16:9
-/// box. Two render targets, a viewport over part of the target, a target
-/// that is not the stage, or a draw that does not lay a movie are left as
-/// the game drew them.
+/// box, and the bars around it are filled with opaque black while the box
+/// keeps what the target held, read back from the card. Two render
+/// targets, a viewport over part of the target, a target that is not the
+/// stage, or a draw that does not lay a movie are left as the game drew
+/// them.
 #[test]
 fn movies_are_boxed_beside_a_depth_target() {
     use std::sync::Arc;
@@ -1508,6 +1510,8 @@ fn movies_are_boxed_beside_a_depth_target() {
 
     use crate::draw::canvas::fit_movie;
     use crate::list::record::Recorded;
+    use crate::output::fit::{Place, within};
+    use crate::resource::targets::whole_view;
 
     let _turn = super::host::CARD
         .lock()
@@ -1524,7 +1528,14 @@ fn movies_are_boxed_beside_a_depth_target() {
             .unwrap()
             .0
     });
+    let back = make(host, Kind::ReadBack, 256 * 32).unwrap();
     let mut list = HostList::fresh(host).unwrap();
+    list.want(&colour_copy, 0x4);
+    let white = whole_view(host, &colour_copy).unwrap();
+    unsafe {
+        list.list()
+            .ClearRenderTargetView(white, &[1.0, 1.0, 1.0, 1.0], None);
+    };
     crate::output::shapes::plan_stage((64, 32));
     let over = |width: f32, height: f32| Recorded {
         viewports: vec![D3D12_VIEWPORT {
@@ -1544,21 +1555,44 @@ fn movies_are_boxed_beside_a_depth_target() {
     assert!(list.targets.sole_colour().is_none());
     assert!(list.targets.only_colour().is_some());
     assert_eq!(list.targets.bound_counts(), (1, true));
-    assert!(fit_movie(&list, &over(64.0, 32.0), true));
-    assert!(!fit_movie(&list, &over(64.0, 32.0), false));
-    assert!(!fit_movie(&list, &over(32.0, 32.0), true));
+    assert!(fit_movie(&mut list, &over(64.0, 32.0), true));
+    assert!(!fit_movie(&mut list, &over(64.0, 32.0), false));
+    assert!(!fit_movie(&mut list, &over(32.0, 32.0), true));
     crate::output::shapes::plan_stage((128, 64));
-    assert!(!fit_movie(&list, &over(64.0, 32.0), true));
+    assert!(!fit_movie(&mut list, &over(64.0, 32.0), true));
     crate::output::shapes::plan_stage((64, 32));
     list.targets.bound(
         vec![Arc::clone(&colour_copy), Arc::clone(&other_copy)],
         Some((Arc::clone(&depth_copy), DEPTH_WRITE)),
     );
-    assert!(!fit_movie(&list, &over(64.0, 32.0), true));
+    assert!(!fit_movie(&mut list, &over(64.0, 32.0), true));
     list.targets.bound(vec![Arc::clone(&colour_copy)], None);
-    assert!(fit_movie(&list, &over(64.0, 32.0), true));
+    assert!(fit_movie(&mut list, &over(64.0, 32.0), true));
     crate::output::shapes::plan_stage((0, 0));
-    drop((list, colour_copy, other_copy, depth_copy));
+    list.want(&colour_copy, 0x800);
+    copy_out(&list, colour_copy.texture(), &back.resource);
+    run_alone(host, list);
+    let read = std::ptr::with_exposed_provenance::<u8>(back.cpu);
+    let landed = unsafe { std::slice::from_raw_parts(read, 256 * 32) };
+    let place = within(
+        (3840, 2160),
+        Place {
+            left: 0,
+            top: 0,
+            width: 64,
+            height: 32,
+        },
+    );
+    assert!(place.width < 64 && place.height == 32, "{place:?}");
+    for y in 0..32_u32 {
+        for x in 0..64_u32 {
+            let at = usize::try_from(y * 256 + x * 4).unwrap();
+            let boxed = (place.left..place.left + place.width).contains(&x);
+            let wanted = if boxed { [255; 4] } else { [0, 0, 0, 255] };
+            assert_eq!(landed[at..at + 4], wanted, "{x} {y}");
+        }
+    }
+    drop((colour_copy, other_copy, depth_copy));
     for object in [colour, other, depth] {
         let release: unsafe extern "system" fn(*mut c_void) -> u32 =
             unsafe { method(object, 0x10) };

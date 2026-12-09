@@ -356,6 +356,32 @@ pub fn whole(format: u32, shape: Shape, depth: bool) -> Option<[u32; 6]> {
     Some(words)
 }
 
+/// A render target view of the whole first level of `copy`, made in the
+/// render-target ring of `host`'s device for a clear of Ravana's own: of
+/// the copy's format, or for a typeless copy of the first typed format of
+/// its family. None where the copy is no render target or no view of its
+/// shape can be made.
+pub(crate) fn whole_view(host: &Host, copy: &PcTexture) -> Option<D3D12_CPU_DESCRIPTOR_HANDLE> {
+    if copy.flags() & copies::RENDER_TARGET == 0 {
+        return None;
+    }
+    let own = copy.format();
+    let format = if typeless(own) {
+        (own + 1..own + 8).find(|&format| family(format) == family(own) && !typeless(format))?
+    } else {
+        own
+    };
+    let words = whole(format, Shape::of(copy.texture()), false)?;
+    let rings = rings(host)?;
+    let view: D3D12_RENDER_TARGET_VIEW_DESC = unsafe { std::mem::transmute(words) };
+    let at = rings[0].take();
+    unsafe {
+        host.device()
+            .CreateRenderTargetView(copy.texture(), Some(&raw const view), at);
+    };
+    Some(at)
+}
+
 /// A render-target or depth view, by the record's tag, of the title
 /// texture the target `record` names, on its copy (made now), with the
 /// title's description fitted to the copy and its format the PC's, or a
