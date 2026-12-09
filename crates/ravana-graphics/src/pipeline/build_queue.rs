@@ -1827,6 +1827,50 @@ mod tests {
         assert!(record.priority() != NOT_QUEUED || record.result().is_some());
     }
 
+    /// The six pixel shaders that fill lighting lookup tables once make
+    /// the first scene's inputs. Their records are screen records even when
+    /// they draw rectangle lists with a depth test, so a draw waits for them
+    /// and never drops them, and each is started as asked for at its
+    /// creation.
+    #[test]
+    fn queues_the_lighting_table_bakes_as_asked_for() {
+        let tables = [
+            "a467d848ace5810d",
+            "8992ac65c3b6b5eb",
+            "f9b6e2728e0628b0",
+            "1b86ffadd1d70850",
+            "8919e24c5ce2816a",
+            "2a0d503ba0532798",
+        ];
+        let mut state = GraphicsState {
+            target_count: 1,
+            topology: crate::pipeline::state::RECTANGLES,
+            depth_format: 20,
+            ..GraphicsState::default()
+        };
+        state.depth.DepthEnable = true.into();
+        assert!(!state.screen_pass());
+        for (index, short) in tables.into_iter().enumerate() {
+            assert!(SCENE_INPUTS.contains(&short));
+            let pixel = Arc::new(Shader {
+                stage: "pixel",
+                short: String::from(short),
+                bytes: vec![0x7A; 24],
+                translation: Slot::default(),
+                forms: Forms::default(),
+                fill_light: None,
+            });
+            let vertex = intern("vertex", &[0x7B; 40]);
+            let record = Arc::new(Record::new(vec![vertex, pixel], Some(state.clone())));
+            assert!(record.scene_input() && record.screen());
+            assert_eq!(Kind::of(&record), Kind::Screen);
+            if index == 0 {
+                super::created(&record);
+                assert!(record.priority() != NOT_QUEUED || record.result().is_some());
+            }
+        }
+    }
+
     /// Spec 09 case 8: a record left out by choice is never queued or
     /// made; asked for twice it has no host pipeline either time and both
     /// are counted; made directly it says why.

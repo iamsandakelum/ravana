@@ -32,8 +32,12 @@ pub const MAKING: u8 = 3;
 /// The short hashes of the shaders that make the first scene's inputs:
 /// six producers of the first scene; the map of the heads' blend shapes,
 /// a pass run once whose loss leaves faces without skin, eyes or teeth;
-/// and seven pixel shaders that bake decorations.
-pub const SCENE_INPUTS: [&str; 14] = [
+/// seven pixel shaders that bake decorations; and six pixel shaders that
+/// fill lighting lookup tables once: the environment reflectance, area
+/// light and hair scattering tables. Each table is drawn a single time and
+/// kept across frames, so a lost draw leaves it zero for the whole run:
+/// black skin and dark interiors.
+pub const SCENE_INPUTS: [&str; 20] = [
     "970c4fbb3b017c0e",
     "068c90badc86f1fd",
     "e4a7e088c7780ce8",
@@ -48,6 +52,12 @@ pub const SCENE_INPUTS: [&str; 14] = [
     "fa455c8a3c32577b",
     "d126bcae5d5d8d26",
     "fcee612943c008e0",
+    "a467d848ace5810d",
+    "8992ac65c3b6b5eb",
+    "f9b6e2728e0628b0",
+    "1b86ffadd1d70850",
+    "8919e24c5ce2816a",
+    "2a0d503ba0532798",
 ];
 
 /// A host pipeline made, or why a pipeline has none.
@@ -441,7 +451,7 @@ mod tests {
         let mesh = intern("mesh", &[0xA3; 40]);
         let meshed = Record::new(vec![mesh, Arc::clone(&pixel)], Some(screen));
         assert!(!meshed.screen());
-        assert_eq!(SCENE_INPUTS.len(), 14);
+        assert_eq!(SCENE_INPUTS.len(), 20);
     }
 
     /// A record's quad-mask variant is made once, of the same stages and
