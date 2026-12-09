@@ -19,9 +19,9 @@ use super::screen::Screen;
 use super::sheets::Output;
 use super::status::{self, History, Sources};
 use super::told::{
-    Asked, AudioWork, Barriers, Closes, Console, Detail, Drops, Fed, Holds, KeptHeaps, Landings,
-    Pacing, Passes, Queued, Queues, Rays, Relay, Scratch, Sends, Staged, Staging, Standing, States,
-    Sweep, Told, Watch,
+    Ages, Asked, AudioWork, Barriers, Closes, Console, Detail, Drops, Fed, Holds, KeptHeaps,
+    Landings, Pacing, Passes, Queued, Queues, Rays, Relay, Scratch, Sends, Staged, Staging,
+    Standing, States, Sweep, Told, Watch,
 };
 use crate::output::costs::{PARTS, Part};
 use crate::output::shapes::{Plane, Shapes};
@@ -75,7 +75,6 @@ pub(super) fn second() -> Second {
 /// The buffer objects' closes the scenes show.
 const CLOSES_TOLD: Closes = Closes {
     aside: 68.2,
-    helper_ms: 6.1,
     game_ms: 0.4,
     line_ms: 0.6,
 };
@@ -86,16 +85,19 @@ const STAGING_TOLD: Staging = Staging {
     checks: 24.1,
     longest: 6.6,
     due_ms: 6.2,
-    stage_ms: 0.9,
+};
+
+/// The present age the scenes show.
+const AGES_TOLD: Ages = Ages {
+    mean: 61.4,
+    most: 98.2,
 };
 
 /// The lists queued the scenes show.
 const QUEUED_TOLD: Queued = Queued {
     all: 236.4,
-    title: 151.5,
     leads: 49.3,
     calls: 32.3,
-    call_ms: 0.8,
 };
 
 /// The title's barriers the scenes show, with the GPU time at them.
@@ -173,6 +175,7 @@ pub(super) const fn told() -> Told {
         }),
         closes: Some(CLOSES_TOLD),
         staging: Some(STAGING_TOLD),
+        ages: Some(AGES_TOLD),
         queued: Some(QUEUED_TOLD),
         landings: Some(told_landings()),
         relay: Some(told_relay()),

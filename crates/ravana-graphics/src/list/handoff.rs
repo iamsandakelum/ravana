@@ -255,7 +255,7 @@ fn speak_lead_ins(frames: u64, _long: bool) {
     }
     let frames = frames.max(1) as f64;
     let each = |at: usize| counts[at] as f64 / frames;
-    crate::output::overlay::queued_second((each(8), each(3) - each(7), each(2)), each(9));
+    crate::output::overlay::queued_second(each(8), each(2), each(9));
     let longest = counts[15] as f64 / 1000.0;
     crate::output::overlay::staging_second(each(0) / 1000.0, each(13), longest);
     let ms = |at: usize| format!("{:.1}", each(at) / 1000.0);
@@ -491,6 +491,14 @@ static LEAD_REFUSED_SAID: AtomicBool = AtomicBool::new(false);
 /// unless 0.
 static JOIN_LEAD_INS: ravana_core::switches::Flag = ravana_core::switches::Flag::new(
     "RAVANA_JOIN_LEAD_INS",
+    ravana_core::switches::Rule::OnUnlessZero,
+);
+
+/// Whether the flights count only the lists a submission queued against
+/// the most lists in the air, leaving out state-only lists that never go
+/// to the queue. `RAVANA_CAP_QUEUED_LISTS`, on unless 0.
+static CAP_QUEUED_LISTS: ravana_core::switches::Flag = ravana_core::switches::Flag::new(
+    "RAVANA_CAP_QUEUED_LISTS",
     ravana_core::switches::Rule::OnUnlessZero,
 );
 
@@ -1904,7 +1912,7 @@ impl Landing {
     fn publish(mut self, host: &Host, round: Ticket, place: Place) {
         let collected = super::send::finish();
         let written = self.written();
-        let lists = self.leads.len() + self.order.len();
+        let lists = self.lists_in_air();
         let firsts = self.firsts.clone();
         let value = host.publish_on(place.queue, |value| {
             super::send::Sending::new((value, place.queue), round, collected, firsts)
@@ -1913,6 +1921,25 @@ impl Landing {
         self.sent_under(value);
         super::flights::fly(value, &written, lists, Box::new(self));
         wait_for_flights(Why::Most, super::flights::crowded);
+    }
+
+    /// The lists it puts in the air for the flights' count: its lead-ins
+    /// and the title lists it queued. With `RAVANA_CAP_QUEUED_LISTS=0`, or
+    /// when state-only lists are queued, every title list named counts.
+    fn lists_in_air(&self) -> usize {
+        let named = if CAP_QUEUED_LISTS.on() && STATE_LISTS_OUT.on() {
+            self.order
+                .iter()
+                .filter(|&&index| {
+                    self.sides
+                        .get(index)
+                        .is_some_and(|side| side.host.card_work())
+                })
+                .count()
+        } else {
+            self.order.len()
+        };
+        self.leads.len() + named
     }
 
     /// Notes on its lists and lead-ins the host queue `which` their runs
@@ -1961,7 +1988,7 @@ impl Landing {
                 super::beside::sent(place.title, value, place.queue, place.reach);
                 self.sent_under(value);
                 let written = self.written();
-                let lists = self.leads.len() + self.order.len();
+                let lists = self.lists_in_air();
                 super::flights::fly(value, &written, lists, Box::new(self));
                 wait_for_flights(Why::Most, super::flights::crowded);
             }

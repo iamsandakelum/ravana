@@ -226,6 +226,8 @@ pub struct LineJob {
     queue: usize,
     /// What the job is.
     work: Work,
+    /// When the job was put into the line.
+    entered: Instant,
 }
 
 /// What a job of the line is.
@@ -306,7 +308,11 @@ impl LineJob {
         if let Work::Run(run) = &mut work {
             run.sent_on(queue);
         }
-        Self { queue, work }
+        Self {
+            queue,
+            work,
+            entered: Instant::now(),
+        }
     }
 }
 
@@ -572,9 +578,17 @@ impl LineWork for LineJob {
     }
 
     fn expand(self) -> Vec<Self> {
-        let Self { queue, work } = self;
+        let Self {
+            queue,
+            work,
+            entered,
+        } = self;
         let Work::Lists { gathering, put } = work else {
-            return vec![Self { queue, work }];
+            return vec![Self {
+                queue,
+                work,
+                entered,
+            }];
         };
         let jobs = jobs_of(queue, gathering.runs(), put);
         let runs = jobs.iter().filter(|job| job.is_submission()).count();
@@ -600,7 +614,11 @@ impl LineWork for LineJob {
             return;
         }
         let began = Instant::now();
-        let Self { queue, work } = self;
+        let Self {
+            queue,
+            work,
+            entered,
+        } = self;
         if forced {
             passed_by_force(&work);
         }
@@ -642,6 +660,7 @@ impl LineWork for LineJob {
             Work::Map(mapping) => mapping.map(),
             Work::Present(given) => {
                 crate::list::flights::settle_for_present();
+                crate::list::flights::mark_present(entered);
                 super::show(&given);
                 UNDONE.fetch_sub(1, Ordering::AcqRel);
             }
@@ -1029,8 +1048,7 @@ pub(crate) fn drain() {
 /// alone, those others were joined to and those joined to them, of those
 /// the ones of another queue than their group's first, the depth and the
 /// times handed to Ravana's extended figures while they show; nothing when
-/// nothing went. It also logs the time spent inside `ExecuteCommandLists`
-/// and sends it to the overlay.
+/// nothing went. It also logs the time spent inside `ExecuteCommandLists`.
 #[expect(
     clippy::cast_precision_loss,
     reason = "a second's counts and microseconds are far below 2^52"
@@ -1059,7 +1077,6 @@ fn speak(frames: u64, _long: bool) {
             ms(Count::OnSignals),
         ],
     );
-    crate::output::overlay::executes_second(ms(Count::Executing));
     tracing::info!(
         target: "d3d12",
         submissions = format_args!("{:.1}", per(Count::Submissions)),

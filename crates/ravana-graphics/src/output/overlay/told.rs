@@ -83,25 +83,26 @@ static WATCH: Whole<2> = Whole::new();
 /// memory a second.
 static PASSES: Whole<3> = Whole::new();
 
-/// The write locks' closes on buffer objects handed to helpers a frame
-/// and the helpers' milliseconds a frame taking them, then those of the
-/// game's threads and of the submissions taking or waiting for them.
-static CLOSES: Whole<4> = Whole::new();
+/// The write locks' closes on buffer objects handed to helpers per frame,
+/// then the milliseconds per frame the game's threads and the submissions
+/// spent taking or waiting for them.
+static CLOSES: Whole<3> = Whole::new();
 
-/// Lists queued per frame: all of them, the title lists and the lead-ins.
-/// Then the queue calls per frame.
-static QUEUED: Whole<4> = Whole::new();
+/// Lists queued per frame: all of them and the lead-ins. Then the queue
+/// calls per frame.
+static QUEUED: Whole<3> = Whole::new();
 
-/// Milliseconds per frame spent inside `ExecuteCommandLists`.
-static EXECUTES: Whole<1> = Whole::new();
+/// Present age: the mean milliseconds from the title's present call until
+/// the work before it had landed, then the most in the second.
+static AGES: Whole<2> = Whole::new();
 
 /// Lead-in staging per frame: milliseconds, checks on the wide helpers,
 /// and the longest check of the second in milliseconds.
 static STAGING: Whole<3> = Whole::new();
 
-/// Staging checks per frame: milliseconds in the write-log check, and
-/// milliseconds reading and staging.
-static CHECKS: Whole<2> = Whole::new();
+/// Milliseconds per frame the staging checks spent in the write-log
+/// check.
+static CHECKS: Whole<1> = Whole::new();
 
 /// The read-back objects' landings a frame and their milliseconds, then
 /// the closes of locks on them the game's threads judged a frame and their
@@ -346,21 +347,28 @@ pub fn passes_second(ms: f64, slots: f64, everywhere: f64) {
     }
 }
 
-/// Takes the write locks' closes on buffer objects handed to helpers a
-/// frame, `aside`, the helpers' milliseconds a frame taking them,
-/// `helper_ms`, and those of the game's threads and of the submissions
-/// taking or waiting for them, `(game_ms, line_ms)`.
-pub fn closes_second(aside: f64, helper_ms: f64, (game_ms, line_ms): (f64, f64)) {
+/// Takes the write locks' closes on buffer objects handed to helpers per
+/// frame, `aside`, and the milliseconds per frame the game's threads and
+/// the submissions spent taking or waiting for them, `(game_ms, line_ms)`.
+pub fn closes_second(aside: f64, (game_ms, line_ms): (f64, f64)) {
     if super::figures_shown() {
-        CLOSES.write(&[aside, helper_ms, game_ms, line_ms]);
+        CLOSES.write(&[aside, game_ms, line_ms]);
     }
 }
 
-/// Takes the lists queued per frame, `(queued, title, leads)`, and the
-/// queue calls per frame, `calls`.
-pub fn queued_second((queued, title, leads): (f64, f64, f64), calls: f64) {
+/// Takes the lists queued per frame, `all`, the lead-ins among them,
+/// `leads`, and the queue calls per frame, `calls`.
+pub fn queued_second(all: f64, leads: f64, calls: f64) {
     if super::figures_shown() {
-        QUEUED.write(&[queued, title, leads, calls]);
+        QUEUED.write(&[all, leads, calls]);
+    }
+}
+
+/// Takes the present age: the mean milliseconds `mean` from the title's
+/// present call until the work before it had landed, and the most `most`.
+pub fn ages_second(mean: f64, most: f64) {
+    if super::figures_shown() {
+        AGES.write(&[mean, most]);
     }
 }
 
@@ -373,18 +381,11 @@ pub fn staging_second(ms: f64, checks: f64, longest: f64) {
     }
 }
 
-/// Takes the staging checks' milliseconds per frame in the write-log
-/// check `due_ms` and reading and staging `stage_ms`.
-pub fn checks_second(due_ms: f64, stage_ms: f64) {
+/// Takes the milliseconds per frame the staging checks spent in the
+/// write-log check.
+pub fn checks_second(due_ms: f64) {
     if super::figures_shown() {
-        CHECKS.write(&[due_ms, stage_ms]);
-    }
-}
-
-/// Takes the milliseconds per frame spent inside `ExecuteCommandLists`.
-pub fn executes_second(ms: f64) {
-    if super::figures_shown() {
-        EXECUTES.write(&[ms]);
+        CHECKS.write(&[due_ms]);
     }
 }
 
@@ -630,6 +631,16 @@ pub(super) struct Passes {
     pub everywhere: f64,
 }
 
+/// Present age: from the title's present call until the work before it
+/// had landed.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub(super) struct Ages {
+    /// The mean, in milliseconds.
+    pub mean: f64,
+    /// The most in the second, in milliseconds.
+    pub most: f64,
+}
+
 /// Lead-in staging, per frame.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub(super) struct Staging {
@@ -641,8 +652,6 @@ pub(super) struct Staging {
     pub longest: f64,
     /// Milliseconds in the write-log check; 0 until told.
     pub due_ms: f64,
-    /// Milliseconds reading and staging; 0 until told.
-    pub stage_ms: f64,
 }
 
 /// Lists queued and queue calls, per frame.
@@ -650,14 +659,10 @@ pub(super) struct Staging {
 pub(super) struct Queued {
     /// All lists queued.
     pub all: f64,
-    /// The title lists among them.
-    pub title: f64,
     /// The lead-in lists among them.
     pub leads: f64,
     /// The queue calls.
     pub calls: f64,
-    /// Milliseconds spent inside `ExecuteCommandLists`; 0 until told.
-    pub call_ms: f64,
 }
 
 /// The write locks' closes on buffer objects handed to helpers, a frame.
@@ -665,8 +670,6 @@ pub(super) struct Queued {
 pub(super) struct Closes {
     /// The closes handed to helpers.
     pub aside: f64,
-    /// The helpers' milliseconds taking them.
-    pub helper_ms: f64,
     /// The game's threads' milliseconds taking or waiting for them at a
     /// lock or a release.
     pub game_ms: f64,
@@ -800,6 +803,8 @@ pub(super) struct Told {
     pub queued: Option<Queued>,
     /// Lead-in staging.
     pub staging: Option<Staging>,
+    /// Present age.
+    pub ages: Option<Ages>,
     /// The read-back objects' landings.
     pub landings: Option<Landings>,
     /// The relay's landing of flights.
@@ -889,6 +894,7 @@ pub(super) fn gather() -> Told {
         }),
         closes: read_closes(),
         queued: read_queued(),
+        ages: AGES.read().map(|[mean, most]| Ages { mean, most }),
         staging: read_staging(),
         landings: read_landings(),
         relay: read_relay(),
@@ -914,38 +920,28 @@ pub(super) fn gather() -> Told {
 
 /// The write-lock closes handed to the helpers, as last told.
 fn read_closes() -> Option<Closes> {
-    CLOSES
-        .read()
-        .map(|[aside, helper_ms, game_ms, line_ms]| Closes {
-            aside,
-            helper_ms,
-            game_ms,
-            line_ms,
-        })
+    CLOSES.read().map(|[aside, game_ms, line_ms]| Closes {
+        aside,
+        game_ms,
+        line_ms,
+    })
 }
 
-/// The lists queued a frame and the queue calls' time, as last told.
+/// The lists queued a frame, the lead-ins among them and the queue calls,
+/// as last told.
 fn read_queued() -> Option<Queued> {
-    QUEUED.read().map(|[all, title, leads, calls]| Queued {
-        all,
-        title,
-        leads,
-        calls,
-        call_ms: EXECUTES.read().map_or(0.0, |[ms]| ms),
-    })
+    QUEUED
+        .read()
+        .map(|[all, leads, calls]| Queued { all, leads, calls })
 }
 
 /// The lead-in staging and its checks, as last told.
 fn read_staging() -> Option<Staging> {
-    STAGING.read().map(|[ms, checks, longest]| {
-        let [due_ms, stage_ms] = CHECKS.read().unwrap_or([0.0, 0.0]);
-        Staging {
-            ms,
-            checks,
-            longest,
-            due_ms,
-            stage_ms,
-        }
+    STAGING.read().map(|[ms, checks, longest]| Staging {
+        ms,
+        checks,
+        longest,
+        due_ms: CHECKS.read().map_or(0.0, |[due_ms]| due_ms),
     })
 }
 

@@ -1775,10 +1775,9 @@ fn take_until_now() -> Vec<Waiting> {
 /// Tells the buffer objects of the last second when there are any: the
 /// objects in the class by heap with their kibibytes, those that left, the
 /// copies made and their kibibytes, what was counted, by [`Counted`], and
-/// what write locks' closes handed to helpers cost, [`closing::spent`];
-/// the closes a frame of `frames`, with the milliseconds of the helpers,
-/// the game's threads and the submissions, handed to Ravana's panels too
-/// while one shows.
+/// what write locks' closes handed to helpers cost, [`closing::spent`].
+/// Sends the closes per frame of `frames`, with the milliseconds of the
+/// game's threads and the submissions, to the overlay while it shows.
 #[expect(
     clippy::cast_precision_loss,
     reason = "a second's counts and microseconds are far below 2^52"
@@ -1788,11 +1787,7 @@ fn speak(frames: u64, _long: bool) {
     let [aside, held, held_us, helper_us, line_us] = closing::spent();
     let frames = frames.max(1) as f64;
     let ms = |micros: u64| micros as f64 / 1000.0 / frames;
-    crate::output::overlay::closes_second(
-        aside as f64 / frames,
-        ms(helper_us),
-        (ms(held_us), ms(line_us)),
-    );
+    crate::output::overlay::closes_second(aside as f64 / frames, (ms(held_us), ms(line_us)));
     let mut alive = [0_u64; 2];
     let mut alive_bytes = [0_u64; 2];
     let (mut left, mut copies, mut copy_bytes) = (0_u64, 0_u64, 0_u64);

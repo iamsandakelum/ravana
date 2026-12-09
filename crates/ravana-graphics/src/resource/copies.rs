@@ -2824,7 +2824,8 @@ fn count_upload(at: usize) {
 /// copies that held a picture already, those left for a later window,
 /// those of a video's bytes unread, and those left out. Also logs the
 /// staging time by part in milliseconds, with the uploads not due and the
-/// uploads staged, and sends the time per frame to the overlay.
+/// uploads staged, and sends the write-log check's time per frame to the
+/// overlay.
 #[expect(
     clippy::cast_precision_loss,
     reason = "a second's microseconds are far below 2^52"
@@ -2837,10 +2838,7 @@ fn speak(frames: u64, _long: bool) {
         .each_ref()
         .map(|count| count.swap(0, Ordering::Relaxed));
     let frames = frames.max(1) as f64;
-    crate::output::overlay::checks_second(
-        due_us as f64 / 1000.0 / frames,
-        (read_us + stage_us) as f64 / 1000.0 / frames,
-    );
+    crate::output::overlay::checks_second(due_us as f64 / 1000.0 / frames);
     if again + left + unread + left_out + not_due + staged > 0 {
         let ms = |micros: u64| format!("{:.1}", micros as f64 / 1000.0);
         tracing::info!(target: "d3d12", again, left, unread, left_out, not_due, staged, due_ms = ms(due_us), look_ms = ms(look_us), read_ms = ms(read_us), stage_ms = ms(stage_us), "texture uploads in the last second, with the staging time by part in the second: the write-log check, the in-place fingerprint, the read and the staging");
