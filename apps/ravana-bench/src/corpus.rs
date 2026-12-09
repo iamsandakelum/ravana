@@ -402,12 +402,13 @@ impl Held {
 /// Reads the corpus of the game in `game_dir` and prints its totals, the
 /// reference's cache in `reference` among them when one is named; with
 /// `exact`, lists the programs the exact forms work follows in that
-/// folder and prints their counts after.
+/// folder and prints their counts after; where `RAVANA_BENCH_DIGESTS`
+/// names a file, writes each program's own digest there.
 ///
 /// # Errors
 ///
-/// Returns an error when the archive cannot be read, or the listing
-/// written.
+/// Returns an error when the archive cannot be read, or the listing or
+/// the digests written.
 pub(crate) fn run(game_dir: &Path, reference: Option<&Path>, exact: Option<&Path>) -> Result<()> {
     let began = Instant::now();
     let path = game_dir.join(ARCHIVE);
@@ -439,8 +440,30 @@ pub(crate) fn run(game_dir: &Path, reference: Option<&Path>, exact: Option<&Path
     if let (Some(folder), Some(wanted)) = (exact, &wanted) {
         exact::report(&mut out, folder, &tally.lowered.exact, wanted)?;
     }
+    if let Some(file) = std::env::var_os(lowering::DIGESTS) {
+        write_digests(Path::new(&file), &tally.lowered, &builder.lowered)?;
+    }
     print!("{out}");
     Ok(())
+}
+
+/// Writes to `file` each program's own digest by its short hash, a line
+/// each in order of the short hashes: the corpus's programs, then the
+/// structure builder's, each line naming which.
+///
+/// # Errors
+///
+/// Returns an error when the file cannot be written.
+fn write_digests(file: &Path, corpus: &Lowered, builder: &Lowered) -> Result<()> {
+    let mut text = String::new();
+    for (side, lowered) in [("corpus", corpus), ("builder", builder)] {
+        let mut digests = lowered.digests.clone();
+        digests.sort();
+        for (short, digest) in digests {
+            let _ = writeln!(text, "{side} {short} {digest}");
+        }
+    }
+    std::fs::write(file, text).with_context(|| format!("writing {}", file.display()))
 }
 
 /// The containers of the structure builder's library, read like the

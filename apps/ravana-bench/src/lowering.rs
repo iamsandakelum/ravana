@@ -8,7 +8,9 @@
 //! channel or fewer take them, and that form validated and counted apart.
 //! Every lowered program's bytes are folded into one digest, so two runs
 //! show whether a change moved any program's bytes, and the first programs
-//! refused are named by their short hashes. The reference's shader cache,
+//! refused are named by their short hashes. Where `RAVANA_BENCH_DIGESTS`
+//! names a file, each program's own digest is kept by its short hash too,
+//! so two runs name the programs whose bytes moved. The reference's shader cache,
 //! when its folder is named, gives the sizes of the programs it holds, by
 //! stage.
 
@@ -88,6 +90,9 @@ const KEPT: usize = 6;
 /// How many refusal reasons the report lists, the commonest first.
 const LISTED: usize = 16;
 
+/// The variable naming the file each program's own digest is listed in.
+pub(crate) const DIGESTS: &str = "RAVANA_BENCH_DIGESTS";
+
 /// The validator's message for mesh outputs past its 32 KiB.
 const PAST_CAP: &str = "vertex plus primitive output size is greater than 32768";
 
@@ -143,6 +148,9 @@ pub(crate) struct Lowered {
     halves_refused: BTreeMap<String, u64>,
     /// What the exact forms work follows, when asked for.
     pub(crate) exact: Found,
+    /// Each lowered program's short hash and its own digest, as the fold
+    /// takes it, in hex, where `RAVANA_BENCH_DIGESTS` asks for them.
+    pub(crate) digests: Vec<(String, String)>,
 }
 
 impl Lowered {
@@ -186,6 +194,7 @@ impl Lowered {
         self.messages.extend(other.messages);
         self.messages.truncate(KEPT);
         self.exact.merge(other.exact);
+        self.digests.extend(other.digests);
     }
 
     /// Translates the container `data` named `name`, whose program is
@@ -231,8 +240,13 @@ impl Lowered {
         let mut both = blake3::Hasher::new();
         both.update(data);
         both.update(container);
-        for (into, byte) in self.digest.iter_mut().zip(both.finalize().as_bytes()) {
+        let own = both.finalize();
+        for (into, byte) in self.digest.iter_mut().zip(own.as_bytes()) {
             *into ^= byte;
+        }
+        if std::env::var_os(DIGESTS).is_some() {
+            let short = blake3::hash(data).to_hex()[..16].to_string();
+            self.digests.push((short, own.to_hex()[..32].to_string()));
         }
         let mut capped = false;
         match sign_dxil(container) {
