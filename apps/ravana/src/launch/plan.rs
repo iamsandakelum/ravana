@@ -278,12 +278,12 @@ fn output_size(screen: &Screen) -> (u32, u32) {
 }
 
 /// The picture's step: which upscaler makes the output, and from what
-/// size, the upscaling set or Ravana's choice for the card and DLSS's
-/// files, DLSS naming the model it runs with unless it is DLSS's own; the
+/// size, the upscaling set or Ravana's choice for the card and the files
+/// here, DLSS naming the model it runs with unless it is DLSS's own; the
 /// game's own where the files of the DLSS or AMD FSR mode set are not
-/// here, as a start then runs it, until D gets DLSS's files where an RTX
-/// card would use them, with the scene it draws where that is smaller than
-/// the output.
+/// here, as a start then runs it, with the scene it draws where that is
+/// smaller than the output, until D gets the files of the upscaler the card
+/// would use, [`gets`].
 fn picture(screen: &Screen) -> String {
     let config = &screen.config;
     let output = output_size(screen);
@@ -291,23 +291,18 @@ fn picture(screen: &Screen) -> String {
     let own = own_upscaler(screen, output, &size);
     let dlss = screen.kept.contains(&Extra::Dlss);
     let fsr = screen.kept.contains(&Extra::Fsr);
-    let rtx = screen.pc.rtx();
     let upscaling = config
         .graphics
-        .upscaling_runs(screen.pc.series(), dlss, screen.pc.card_memory);
+        .upscaling_runs(screen.pc.facts(&screen.kept));
     let model = match config.graphics.model_runs(screen.pc.series()) {
         DlssModel::Default => String::new(),
         model => format!(" with model {}", model.name()),
     };
-    let wants = rtx
-        && !dlss
-        && !matches!(
-            config.graphics.upscaling,
-            Some(Upscaling::Game | Upscaling::Fsr(_))
-        );
+    if let Some(name) = gets(screen) {
+        return format!("{own} until D gets {name}");
+    }
     match upscaling {
-        Upscaling::Game | Upscaling::Dlss(_) if wants => format!("{own} until D gets DLSS"),
-        Upscaling::Game if config.console == Console::SeriesS && dlss && rtx => {
+        Upscaling::Game if config.console == Console::SeriesS && dlss && screen.pc.rtx() => {
             series_s_answer("DLSS", &size, &model)
         }
         Upscaling::Game if config.console == Console::SeriesS && fsr => {
@@ -332,6 +327,19 @@ fn picture(screen: &Screen) -> String {
             Some((width, height)) => format!("DLSS rebuilds {width}x{height} to {size}{model}"),
             None => format!("DLSS rebuilds the picture to {size}{model}"),
         },
+    }
+}
+
+/// The upscaler D gets for the picture's step, by its name: DLSS where
+/// the RTX card lacks its files and the upscaling set is neither the
+/// game's own nor AMD FSR's, AMD FSR where the AMD card lacks its files and
+/// the upscaling set is neither the game's own nor DLSS's; none otherwise.
+fn gets(screen: &Screen) -> Option<&'static str> {
+    let set = screen.config.graphics.upscaling;
+    match screen.missing_upscaler()? {
+        Extra::Dlss if !matches!(set, Some(Upscaling::Game | Upscaling::Fsr(_))) => Some("DLSS"),
+        Extra::Fsr if !matches!(set, Some(Upscaling::Game | Upscaling::Dlss(_))) => Some("FSR"),
+        Extra::Dlss | Extra::Fsr | Extra::D3d12 => None,
     }
 }
 
@@ -389,8 +397,7 @@ fn series_s_answer(kind: &str, size: &str, model: &str) -> String {
 fn sharpening(screen: &Screen) -> String {
     let graphics = &screen.config.graphics;
     let dlss = screen.kept.contains(&Extra::Dlss);
-    let series = screen.pc.series();
-    let upscaling = graphics.upscaling_runs(series, dlss, screen.pc.card_memory);
+    let upscaling = graphics.upscaling_runs(screen.pc.facts(&screen.kept));
     if !dlss || !matches!(upscaling, Upscaling::Dlss(_)) {
         return String::from("no sharpening without DLSS");
     }
@@ -545,11 +552,10 @@ fn fsr_frames(screen: &Screen) -> String {
     if !screen.kept.contains(&Extra::Fsr) {
         return String::from("no frames generated without FSR's files");
     }
-    let upscaling =
-        screen
-            .config
-            .graphics
-            .upscaling_runs(screen.pc.series(), dlss, screen.pc.card_memory);
+    let upscaling = screen
+        .config
+        .graphics
+        .upscaling_runs(screen.pc.facts(&screen.kept));
     let read = match upscaling {
         Upscaling::Dlss(_) => dlss,
         Upscaling::Fsr(_) => true,
@@ -844,6 +850,33 @@ mod tests {
         assert_eq!(tone, Tone::Warning);
         chosen.pc.monitors.clear();
         assert_eq!(step(&chosen).0, "fullscreen on the 2560x1600 display");
+    }
+
+    /// On an AMD card the picture's step reads AMD FSR as Ravana's choice:
+    /// the game's own upscaler until D gets FSR's files, then FSR rebuilding
+    /// its smaller picture, Performance on the 8 GB card; the game's own
+    /// upscaler set leaves D's offer out.
+    #[test]
+    fn an_amd_card_gets_fsr() {
+        let mut amd = screen();
+        amd.pc.card = Some(String::from("AMD Radeon RX 7600M XT"));
+        let steps = start(&amd, false).steps;
+        assert_eq!(
+            steps[2].text,
+            "the game's own upscaler draws 2428x1517 and makes 2560x1600 until D gets FSR"
+        );
+        assert_eq!(steps[3].text, "no sharpening without DLSS");
+        amd.kept = vec![Extra::Fsr];
+        assert_eq!(
+            start(&amd, false).steps[2].text,
+            "FSR rebuilds 1280x800 to 2560x1600"
+        );
+        amd.kept = Vec::new();
+        amd.config.graphics.upscaling = Some(Upscaling::Game);
+        assert_eq!(
+            start(&amd, false).steps[2].text,
+            "the game's own upscaler draws 2428x1517 and makes 2560x1600"
+        );
     }
 
     /// A start's steps follow the settings: DLSS rebuilding its smaller

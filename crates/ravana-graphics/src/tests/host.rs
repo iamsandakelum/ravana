@@ -96,6 +96,29 @@ fn the_view_limit() {
     );
 }
 
+/// An AMD card's view heap is held to the 1,000,000 views NVIDIA's take,
+/// whatever heap the card makes, so translations bind there as on the
+/// cards they are tested on; here WARP and this card stand in for one.
+#[test]
+fn an_amd_card_takes_the_capped_heap() {
+    if std::env::var_os("RAVANA_AMD_CAPPED_VIEWS").is_some() {
+        return;
+    }
+    for gpu in [ravana_d3d::Gpu::warp(), ravana_d3d::Gpu::new()]
+        .into_iter()
+        .flatten()
+    {
+        let held = crate::views::probe(gpu.device(), true);
+        assert_eq!(
+            held,
+            ViewLimit {
+                views: CAPPED,
+                twins: false
+            }
+        );
+    }
+}
+
 /// The float forms follow the card's vendor: an RDNA card's waves of 32
 /// to 64 lanes take the RDNA forms, NVIDIA's take its own, and others,
 /// AMD's other cards among them, none.

@@ -9,7 +9,8 @@
 //! waves of 64. A group of 8 by 6 threads, a host wave of 32 and one of
 //! 16, runs each of its console threads once; unless the switch is 0, a
 //! program whose only first-lane read reads a value made of scalars keeps
-//! its host lanes.
+//! its host lanes. On an AMD card whose waves have 64 lanes, a first-lane
+//! read a program otherwise in the host's lanes makes asks for waves of 64.
 
 use super::card::{
     Around, DESCRIPTOR, UAV_VIEW, descriptor, gpus, gpus_of_wave, lowered_for, ran, rows_ran,
@@ -523,6 +524,42 @@ fn first_lane_reads_tie_the_halves() {
     let native = program(&plain_words(&branched), THREADS, 0);
     let output = lowered_for(&native, false, host()).unwrap();
     assert_eq!(output.finished.inexact, [HALF_FIRST_LANE]);
+}
+
+/// On an AMD card whose waves have 64 lanes, the same first-lane read in a
+/// branch asks for waves of 64, where the host's first lane is the console
+/// wave's, and names no inexact form; on such a host of another maker, or
+/// with the form's switch off, the driver keeps its choice of wave and the
+/// read is named inexact.
+#[test]
+fn an_amd_card_reads_first_lanes_of_whole_waves() {
+    let read = [
+        vop1("v_readfirstlane_b32", 21, vgpr(VALUE)),
+        vop1("v_mov_b32", RESULTS, 21),
+    ];
+    let branched = [
+        vec![
+            vopc("v_cmp_gt_u32", int(16), 0),
+            sop1("s_and_saveexec_b64", 24, VCC_LOW),
+            sopp("s_cbranch_execz", 2),
+        ],
+        read.to_vec(),
+        vec![sop2("s_or_b64", EXEC_LOW, EXEC_LOW, 24)],
+    ]
+    .concat();
+    let native = program(&plain_words(&branched), THREADS, 0);
+    let amd = HostFacts {
+        widest_wave: 64,
+        amd: true,
+        ..HostFacts::default()
+    };
+    let whole = validated_for(&native, amd);
+    assert_eq!(whole.finished.inexact, [] as [&str; 0]);
+    assert_eq!(whole.finished.wave_size, Some(64));
+    let other = HostFacts { amd: false, ..amd };
+    let left = lowered_for(&native, false, other).unwrap();
+    assert_eq!(left.finished.inexact, [HALF_FIRST_LANE]);
+    assert_eq!(left.finished.wave_size, None);
 }
 
 /// The byte the append's counter lies at in the root view, past the four

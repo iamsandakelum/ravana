@@ -275,6 +275,14 @@ pub struct Program {
     /// The forms taken whose values some lane may see differ from the
     /// console's, by why.
     pub inexact: BTreeSet<&'static str>,
+    /// Whether a heap index the handle does not mark as differing between
+    /// lanes, and no constant, is read from the wave's first lane before
+    /// its clamp, as a pixel program for an AMD card's compiler takes it.
+    pub heap_first_lane: bool,
+    /// Whether every view for writing the lowering takes from the heaps is
+    /// globally coherent, as an AMD card's compute program that writes
+    /// memory, meets at a barrier and reads memory takes them.
+    pub coherent_views: bool,
     /// The view heap's slot of a view of nothing, which indices past the
     /// heap read; 0 for none.
     null_slot: u32,
@@ -326,6 +334,8 @@ impl Program {
             primitives: Vec::new(),
             wave_size: None,
             inexact: BTreeSet::new(),
+            heap_first_lane: false,
+            coherent_views: false,
             null_slot,
             user_dwords: 0,
             user_data: None,
@@ -340,6 +350,18 @@ impl Program {
             shared: None,
             ordered: Vec::new(),
         }
+    }
+
+    /// The same, in the forms an AMD card's compiler is given: a heap
+    /// index from the wave's first lane, every view for writing globally
+    /// coherent, and blocks that only jump on left out as the program is
+    /// written, as `first_lane`, `coherent` and `edges` say.
+    #[must_use]
+    pub fn with_heaps(mut self, (first_lane, coherent, edges): (bool, bool, bool)) -> Self {
+        self.heap_first_lane = first_lane;
+        self.coherent_views = coherent;
+        self.module.fold_edges = edges;
+        self
     }
 
     /// The program's kind.
@@ -741,8 +763,23 @@ impl Program {
     /// A handle to the descriptor at `index` of a heap, made in `block` as
     /// `access` says. An index not known to be inside its heap is clamped:
     /// a sampler index to the last sampler a program reaches, a view index
-    /// to the null slot when there is one.
+    /// to the null slot when there is one; before that, where
+    /// [`Program::heap_first_lane`] asks, an index not marked as differing
+    /// between lanes, and no constant, is the wave's first lane's.
     pub fn heap(&mut self, block: Block, index: Value, access: HeapAccess) -> Value {
+        let index = if self.heap_first_lane
+            && !access.non_uniform
+            && self.module.int_value(index).is_none()
+        {
+            let int = self.types.int;
+            let first = self
+                .module
+                .operation(Operation::WaveReadLaneFirst, int, int, &[int]);
+            self.module
+                .call_operation(block, first, Operation::WaveReadLaneFirst, &[index])
+        } else {
+            index
+        };
         let limit = if access.bounded {
             None
         } else if access.sampler {
@@ -788,6 +825,30 @@ impl Program {
             annotate,
             Operation::AnnotateHandle,
             &[created, described],
+        )
+    }
+
+    /// A handle to the view at `index` of the view heap, made in `block`
+    /// as `access` says, its index clamped to the null slot, or to the
+    /// last index where there is none, by a minimum the clean-up keeps
+    /// apart, so no other handle takes the same index value.
+    pub fn heap_apart(&mut self, block: Block, index: Value, access: HeapAccess) -> Value {
+        let limit = if self.null_slot == 0 {
+            u32::MAX
+        } else {
+            self.null_slot
+        };
+        let clamped = self.at_most(block, index, limit);
+        if let Value::Instruction(at) = clamped {
+            self.module.keep_apart(at);
+        }
+        self.heap(
+            block,
+            clamped,
+            HeapAccess {
+                bounded: true,
+                ..access
+            },
         )
     }
 

@@ -7,9 +7,12 @@
 //! else the 1,000,000 binding tiers 1 and 2 allow, where NVIDIA's cards
 //! stop. A card whose options of release 19 give the largest view heap it
 //! makes is taken at its word; only one that does not say is asked by
-//! making heaps of those sizes. Translated programs clamp every view index
-//! to the last view, the null slot: an index past a heap's end hung one
-//! card and removed another's device.
+//! making heaps of those sizes. An AMD card is held to the 1,000,000
+//! views NVIDIA's take, unless `RAVANA_AMD_CAPPED_VIEWS=0`, so the
+//! translations bind there as on the cards they are tested on and Ravana's
+//! own programs, built for that heap, are taken. Translated programs clamp
+//! every view index to the last view, the null slot: an index past a
+//! heap's end hung one card and removed another's device.
 
 use ravana_core::switches::{Flag, Rule};
 use windows::Win32::Graphics::Direct3D12::{
@@ -20,6 +23,9 @@ use windows::Win32::Graphics::Direct3D12::{
 
 /// Whether raw twins are wanted.
 static RAW_VIEWS: Flag = Flag::new("RAVANA_RAW_VIEWS", Rule::OnUnlessZero);
+
+/// Whether an AMD card's view heap is held to the views NVIDIA's take.
+static AMD_CAPPED: Flag = Flag::new("RAVANA_AMD_CAPPED_VIEWS", Rule::OnUnlessZero);
 
 /// The views of the trial heap that holds a raw twin of every view.
 pub const TWINNED: u32 = 1 << 22;
@@ -102,14 +108,17 @@ fn most_views(device: &ID3D12Device) -> Option<u32> {
         .map(|()| options.MaxViewDescriptorHeapSize)
 }
 
-/// The limit of `device`, logged: from the most views its options give,
-/// else by making heaps of the sizes asked.
-pub fn probe(device: &ID3D12Device) -> ViewLimit {
+/// The limit of `device`, an AMD card's where `amd`, logged: the capped
+/// heap on an AMD card unless `RAVANA_AMD_CAPPED_VIEWS=0`; else from the
+/// most views its options give, else by making heaps of the sizes asked.
+pub fn probe(device: &ID3D12Device, amd: bool) -> ViewLimit {
     let most = most_views(device);
+    let capped = amd && AMD_CAPPED.on();
     let found = match most {
+        _ if capped => limit(false, |count| count <= CAPPED),
         Some(most) => limit(RAW_VIEWS.on(), |count| count <= most),
         None => limit(RAW_VIEWS.on(), |count| makes_heap(device, count)),
     };
-    tracing::info!(target: "d3d12", views = found.views, null_slot = found.null_slot(), twins = found.twins, told = most.is_some(), "the card's view limit");
+    tracing::info!(target: "d3d12", views = found.views, null_slot = found.null_slot(), twins = found.twins, told = most.is_some(), amd_capped = capped, "the card's view limit");
     found
 }

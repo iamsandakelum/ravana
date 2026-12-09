@@ -16,7 +16,9 @@
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Mutex, OnceLock, PoisonError};
+
+use ravana_core::switches::Text;
 
 use windows::core::Interface;
 
@@ -32,6 +34,17 @@ pub type Asked = (u32, [u32; 2], [u32; 2]);
 /// AMD's upscalers, by the game's own each stands in for: the context's
 /// address, 0 for one refused, which is not asked for again.
 static MADE: Mutex<Option<HashMap<usize, usize>>> = Mutex::new(None);
+
+/// The upscaler version asked for, a version or its first parts.
+static FSR_VERSION: Text = Text::new("RAVANA_FSR_VERSION");
+
+/// Whether the upscaler works out the exposure itself: `1` on, `0` off,
+/// unset as the game makes it.
+static FSR_AUTO_EXPOSURE: Text = Text::new("RAVANA_FSR_AUTO_EXPOSURE");
+
+/// The exposure every upscaling is told the colour was drawn at, in place
+/// of the game's; unset the game's.
+static FSR_PRE_EXPOSURE: Text = Text::new("RAVANA_FSR_PRE_EXPOSURE");
 
 /// Upscalings AMD's recorded since the last line.
 static TAKEN: AtomicU64 = AtomicU64::new(0);
@@ -82,6 +95,60 @@ pub fn counts_since() -> [u64; 2] {
     [&TAKEN, &FAILED].map(|count| count.swap(0, Ordering::Relaxed))
 }
 
+/// The game's creation `flags` with the upscaler's own exposure as `text`
+/// sets it: `1`, `on` or `true` on, `0`, `off` or `false` off, anything
+/// else as the game asked.
+pub fn exposure_flags(flags: u32, text: Option<&str>) -> u32 {
+    match text.map(str::trim) {
+        Some("1" | "on" | "true") => flags | ffx::AUTO_EXPOSURE,
+        Some("0" | "off" | "false") => flags & !ffx::AUTO_EXPOSURE,
+        _ => flags,
+    }
+}
+
+/// The exposure `text` gives every upscaling's colour: a positive, finite
+/// number; none for anything else, the game's then kept.
+pub fn pre_exposure(text: Option<&str>) -> Option<f32> {
+    text?
+        .trim()
+        .parse::<f32>()
+        .ok()
+        .filter(|exposure| exposure.is_finite() && *exposure > 0.0)
+}
+
+/// The upscaler versions made in turn among those `api` offers on
+/// `host`'s card, by their identities, found and said once: the one
+/// `RAVANA_FSR_VERSION` names, the version itself or its first parts, `3`
+/// for the newest 3.x; on an AMD card then the newest FSR 4, which the card
+/// and the files offer together, and the newest 3.1,
+/// [`ffx::upscaler_order`]. AMD's own choice is made after them all.
+fn upscaler_pins(api: &ffx::Api, host: &Host) -> &'static [u64] {
+    static PINS: OnceLock<Vec<u64>> = OnceLock::new();
+    PINS.get_or_init(|| {
+        let asked = FSR_VERSION.get();
+        if asked.is_none() && !host.amd() {
+            return Vec::new();
+        }
+        let offered = ffx::offered(api, host.device(), ffx::MAKE_UPSCALER);
+        let pinned = ffx::pinned(&offered, asked, true);
+        match (asked, &pinned) {
+            (Some(asked), Some((_, name))) => {
+                tracing::info!(target: "d3d12", asked, version = %name, "the FSR upscaler is pinned");
+            }
+            (Some(asked), None) => {
+                tracing::warn!(target: "d3d12", asked, "RAVANA_FSR_VERSION names no upscaler AMD offers on the card; Ravana's choice is made");
+            }
+            (None, _) => {}
+        }
+        let order = if host.amd() {
+            ffx::upscaler_order(&offered, asked)
+        } else {
+            pinned.into_iter().collect()
+        };
+        order.into_iter().map(|(id, _)| id).collect()
+    })
+}
+
 /// The context of AMD's upscaler standing in for the game's `game` among
 /// `made`, made with `api` on `host`'s device as `asked` the first time;
 /// none when AMD's refused, said once and not asked again.
@@ -95,7 +162,23 @@ fn context_in(
         return (context != 0).then_some(context);
     }
     let (flags, render, output) = asked;
-    let context = match ffx::make_upscaler(api, host.device(), flags, render, output) {
+    let flags = exposure_flags(flags, FSR_AUTO_EXPOSURE.get());
+    let mut creation = Err(0);
+    for pin in upscaler_pins(api, host)
+        .iter()
+        .map(|&id| Some(id))
+        .chain([None])
+    {
+        creation = ffx::make_upscaler(api, host.device(), flags, (render, output), pin);
+        match creation {
+            Ok(_) => break,
+            Err(code) if pin.is_some() => {
+                tracing::warn!(target: "d3d12", code, ?pin, "AMD refused the FSR upscaler of this version; the next is tried");
+            }
+            Err(_) => {}
+        }
+    }
+    let context = match creation {
         Ok(mut context) => {
             let version = ffx::provider(api, &mut context).unwrap_or_default();
             tracing::info!(target: "d3d12", ?render, ?output, version, "AMD's FSR upscaler is made for the game's");
@@ -242,6 +325,9 @@ fn record_at(
         call.set_texture(index, resource);
     }
     call.set_list(list.list().as_raw());
+    if let Some(exposure) = pre_exposure(FSR_PRE_EXPOSURE.get()) {
+        call.set_pre_exposure(exposure);
+    }
     if crate::output::card_times::on() {
         list.time_work(host, crate::output::card_times::Program::Own("fsr"));
     }

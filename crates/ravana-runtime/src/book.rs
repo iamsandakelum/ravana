@@ -23,7 +23,7 @@ use std::sync::OnceLock;
 
 use ravana_core::choices::{self, Context, Handed, Setting, State};
 use ravana_core::config::{Config, ConfigOverrides};
-use ravana_core::graphics::RtxSeries;
+use ravana_core::graphics::{RtxSeries, amd_card};
 use ravana_core::monitor::Monitor;
 use ravana_core::settings;
 use ravana_graphics::output::overlay::menu::{Applies, Book, Outcome, Page, Row};
@@ -144,8 +144,9 @@ fn took_line(label: &str, value: &str, took: Option<Takes>) -> String {
 /// What the settings' values are read against in the game's process: the
 /// desktop's mode of the display the game's window is on, else the main
 /// display's, with its refresh, the monitors on the desktop, the card's
-/// memory, LUID and RTX series by its name, whether Ravana knows the
-/// build, `known`, whether the game's ray-tracing structures are built,
+/// memory, LUID, RTX series and whether it is an AMD card by its name,
+/// whether Ravana knows the build, `known`, whether the game's ray-tracing
+/// structures are built,
 /// whether DLSS started and whether AMD's FidelityFX libraries loaded.
 fn context(known: bool) -> Context<'static> {
     let card = ravana_d3d::probe::preferred_card().ok();
@@ -169,6 +170,7 @@ fn context(known: bool) -> Context<'static> {
         series: card
             .as_ref()
             .map_or(RtxSeries::None, |card| RtxSeries::of_name(&card.name)),
+        amd: card.as_ref().is_some_and(|card| amd_card(&card.name)),
         card_memory: card.map_or(0, |card| card.memory),
         known,
         structures: ravana_graphics::structures::on(),
@@ -605,7 +607,8 @@ mod tests {
 
     /// Upscaling left to Ravana reads auto with what it runs on the card:
     /// DLSS Performance on an RTX 50 card of 8 GB with DLSS's files, DLSS
-    /// Balanced on one of 12 GB, taking hold from the next start.
+    /// Balanced on one of 12 GB, and AMD FSR Performance on an AMD card of
+    /// 8 GB with FSR's files, taking hold from the next start.
     #[test]
     fn upscaling_reads_what_auto_runs() {
         let mut read = read();
@@ -619,6 +622,12 @@ mod tests {
         read.context.card_memory = 12 << 30;
         let row = read.row(Setting::Upscaling);
         assert!(row.note.starts_with("DLSS Balanced"), "{}", row.note);
+        read.context.series = RtxSeries::None;
+        read.context.amd = true;
+        read.context.fsr = true;
+        read.context.card_memory = 8 << 30;
+        let row = read.row(Setting::Upscaling);
+        assert!(row.note.starts_with("AMD FSR Performance"), "{}", row.note);
     }
 
     /// Settings read with nothing chosen, against a PC nobody looked at.
@@ -654,6 +663,7 @@ mod tests {
                 routes: None,
                 card_memory: 0,
                 series: RtxSeries::None,
+                amd: false,
                 known: true,
                 structures: false,
                 dlss: false,

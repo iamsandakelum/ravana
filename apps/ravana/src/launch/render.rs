@@ -1396,8 +1396,9 @@ fn keys(screen: &Screen) -> Row {
 /// that do the most first, and how to move quietly on the right. On the
 /// settings page Enter fetches the download chosen when its files are not
 /// here and gets the BCPack tables when their row is chosen and they are
-/// not, D fetches DLSS's files where the RTX card lacks them, and the
-/// arrows change no download.
+/// not, D fetches the files of the upscaler the card lacks, DLSS's on an
+/// RTX card and AMD FSR's on an AMD card, and the arrows change no
+/// download.
 fn keys_at(screen: &Screen, row: usize) -> Row {
     let key = |name: &str, does: &str, last: bool| {
         [
@@ -1421,10 +1422,17 @@ fn keys_at(screen: &Screen, row: usize) -> Row {
             } else {
                 "play"
             };
-            let dlss = screen.wants_dlss().then(|| key("D", "get DLSS", false));
+            let upscaler = screen.missing_upscaler().map(|extra| {
+                let get = if extra == Extra::Fsr {
+                    "get FSR"
+                } else {
+                    "get DLSS"
+                };
+                key("D", get, false)
+            });
             Row::line(
                 std::iter::once(key("Enter", enter, false))
-                    .chain(dlss)
+                    .chain(upscaler)
                     .chain([
                         key("Esc", "quit", false),
                         key("G", "game", false),

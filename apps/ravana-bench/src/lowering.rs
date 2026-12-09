@@ -6,8 +6,11 @@
 //! pixel program that patches its exports and translates is translated
 //! again with every target taking 16-bit floats, as targets of 16 bits a
 //! channel or fewer take them, and that form validated and counted apart.
-//! The reference's shader cache, when its folder is named, gives the sizes
-//! of the programs it holds, by stage.
+//! Every lowered program's bytes are folded into one digest, so two runs
+//! show whether a change moved any program's bytes, and the first programs
+//! refused are named by their short hashes. The reference's shader cache,
+//! when its folder is named, gives the sizes of the programs it holds, by
+//! stage.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -21,7 +24,7 @@ use ravana_programs::emit::ladder::Rung;
 use ravana_programs::emit::named::{WaterSwitches, patch_water};
 use ravana_programs::emit::switches::{ladder_switches, lower_switches};
 use ravana_programs::emit::translate::{Options, TranslateError, translate_ranked};
-use ravana_programs::lower::options::float_forms::{LEGACY, MAX_MIN, MED3, ZERO_SIGN};
+use ravana_programs::lower::options::float_forms::{FRACT, LEGACY, MAX_MIN, MED3, ZERO_SIGN};
 use ravana_programs::lower::options::{HostFacts, LowerModes};
 use ravana_programs::lower::{LowerInput, lower_program};
 use ravana_programs::native::{self, ColourExport, ColourExports, StageIo};
@@ -32,6 +35,24 @@ const NVIDIA: u32 = MAX_MIN | LEGACY | MED3 | ZERO_SIGN;
 
 /// The most lanes an NVIDIA card's waves have.
 const NVIDIA_WAVE: u32 = 32;
+
+/// The float forms an RDNA card's operations stand for.
+const RDNA: u32 = MAX_MIN | LEGACY | MED3 | FRACT;
+
+/// The most lanes an RDNA card's waves have.
+const RDNA_WAVE: u32 = 64;
+
+/// Whether translations are told of an RDNA card, its waves of up to 64
+/// lanes and its float forms, as `--rdna` asks, rather than of this
+/// machine's NVIDIA one.
+static RDNA_CARD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Has every later translation told of an RDNA card, its waves of up to 64
+/// lanes and the float forms of its operations, as an AMD card's game run
+/// tells them.
+pub(crate) fn tell_rdna() {
+    RDNA_CARD.store(true, std::sync::atomic::Ordering::Relaxed);
+}
 
 /// The null slot of a view heap on a card that caps its heaps at a million
 /// views, as NVIDIA's do.
@@ -77,6 +98,13 @@ pub(crate) struct Lowered {
     sizes: BTreeMap<&'static str, Vec<u64>>,
     /// Programs the lowering refused, by reason.
     refused: BTreeMap<&'static str, u64>,
+    /// The short hashes of the first programs refused, with the reason.
+    refused_named: Vec<(String, &'static str)>,
+    /// Every lowered program's container folded by exclusive or, each the
+    /// first 16 bytes of the BLAKE3 of its own container and the one it was
+    /// lowered from: alike only where every program lowered to the same
+    /// bytes, in whatever order the workers took them.
+    digest: [u8; 16],
     /// Programs lowered with a form some lane may see differ from the
     /// console's, by why.
     inexact: BTreeMap<&'static str, u64>,
@@ -119,6 +147,12 @@ impl Lowered {
         }
         for (reason, count) in other.refused {
             *self.refused.entry(reason).or_default() += count;
+        }
+        self.refused_named.extend(other.refused_named);
+        self.refused_named.sort();
+        self.refused_named.truncate(LISTED);
+        for (into, byte) in self.digest.iter_mut().zip(other.digest) {
+            *into ^= byte;
         }
         for (why, count) in other.inexact {
             *self.inexact.entry(why).or_default() += count;
@@ -166,6 +200,10 @@ impl Lowered {
             Ok((Ok(translated), rung)) => (translated, rung),
             Ok((Err(TranslateError::Refused(refusal)), _)) => {
                 *self.refused.entry(refusal.reason).or_default() += 1;
+                if self.refused_named.len() < LISTED {
+                    let short = blake3::hash(data).to_hex()[..16].to_string();
+                    self.refused_named.push((short, refusal.reason));
+                }
                 return;
             }
             Ok((Err(error), _)) => {
@@ -184,6 +222,12 @@ impl Lowered {
             *self.rungs.entry(rung.name()).or_default() += 1;
         }
         let container = &translated.finished.container;
+        let mut both = blake3::Hasher::new();
+        both.update(data);
+        both.update(container);
+        for (into, byte) in self.digest.iter_mut().zip(both.finalize().as_bytes()) {
+            *into ^= byte;
+        }
         let mut capped = false;
         match sign_dxil(container) {
             Some(Ok(_)) => self.valid += 1,
@@ -283,7 +327,8 @@ fn count_water(lowered: &mut Lowered, data: &[u8], program: &native::Program, op
 }
 
 /// What the translation is told of this machine's card, an NVIDIA one:
-/// its float forms and waves of 32 lanes, with `--capped` its view heap's
+/// its float forms and waves of 32 lanes, or with `--rdna` an AMD RDNA
+/// card's float forms and waves of up to 64 lanes, with `--capped` its view heap's
 /// null slot and the title slots it keeps as a game run's are, with
 /// `--reports` besides the first title slot whose reads are reported,
 /// tables read through lists unless `RAVANA_TABLE_LISTS` is `0`, as a
@@ -295,10 +340,17 @@ pub(crate) fn card_options() -> Options {
     let read = |name: &str| std::env::var(name).ok();
     let capped = CAPPED.load(std::sync::atomic::Ordering::Relaxed);
     let reported = capped && REPORTED.load(std::sync::atomic::Ordering::Relaxed);
+    let amd = RDNA_CARD.load(std::sync::atomic::Ordering::Relaxed);
+    let (float_forms, widest_wave) = if amd {
+        (RDNA, RDNA_WAVE)
+    } else {
+        (NVIDIA, NVIDIA_WAVE)
+    };
     Options {
         host: HostFacts {
-            float_forms: NVIDIA,
-            widest_wave: NVIDIA_WAVE,
+            float_forms,
+            widest_wave,
+            amd,
             null_slot: if capped { CAPPED_NULL } else { 0 },
             title_slots: if capped {
                 ravana_programs::emit::binding::title_slots(CAPPED_NULL, None)
@@ -395,6 +447,14 @@ pub(crate) fn report(out: &mut String, lowered: &Lowered, reference: Option<&Pat
         "lowering {made} programs for the card's float forms, {refused} refused, {unprepared} not prepared, {} panics; validator {} pass, {} fail, {} unchecked, {} past the mesh output cap the drivers take",
         lowered.panics, lowered.valid, lowered.invalid, lowered.unchecked, lowered.capped
     );
+    let digest = lowered.digest.iter().fold(String::new(), |mut text, byte| {
+        let _ = write!(text, "{byte:02x}");
+        text
+    });
+    let _ = writeln!(out, "  lowered bytes digest {digest}");
+    for (short, reason) in &lowered.refused_named {
+        let _ = writeln!(out, "  refused {short}: {reason}");
+    }
     let host = card_options().host;
     if host.null_slot != 0 {
         let _ = writeln!(

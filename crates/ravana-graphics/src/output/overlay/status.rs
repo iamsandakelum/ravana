@@ -405,7 +405,8 @@ const fn tracing_name(setting: RayTracing) -> &'static str {
 /// last told it, the upscaler that runs and the size it draws the scene
 /// at, frame generation and ray tracing, then the shapes the game makes it
 /// in, `shapes`: the view's width over its height, the HUD's stage and
-/// where the scene and interface planes go.
+/// where the scene and interface planes go; last, on an AMD card, what
+/// AMD Radeon Anti-Lag 2 comes to.
 fn picture(panel: &mut Panel, output: Option<Output>, screen: Option<&Screen>, shapes: Shapes) {
     let effective = crate::effective::effective();
     let size = output.map_or_else(dash, |output| {
@@ -441,6 +442,12 @@ fn picture(panel: &mut Panel, output: Option<Output>, screen: Option<&Screen>, s
     panel.row("HUD STAGE", stage);
     panel.row("SCENE PLACE", place(shapes.scene));
     panel.row("UI PLACE", place(shapes.interface));
+    if crate::host::amd_card() {
+        panel.row(
+            "ANTI-LAG 2",
+            value(anti_lag_name(crate::antilag::standing()), VALUE, ""),
+        );
+    }
 }
 
 /// Where a plane goes over the picture: whole, or its width and height as
@@ -454,6 +461,17 @@ fn place(plane: Option<Plane>) -> Vec<Span> {
             VALUE,
             "",
         ),
+    }
+}
+
+/// What Anti-Lag 2 comes to, on an AMD card's panel.
+const fn anti_lag_name(standing: crate::antilag::Standing) -> &'static str {
+    use crate::antilag::Standing;
+    match standing {
+        Standing::On => "ON",
+        Standing::Generating => "OFF WITH FG",
+        Standing::Off => "OFF",
+        Standing::Absent => "NOT OFFERED",
     }
 }
 

@@ -13,6 +13,7 @@ game's own code on your PC.
 <img alt="Windows 11, native" src="https://img.shields.io/badge/Windows%2011-native-0078D4?style=flat-square&logo=windows11&logoColor=white">
 <img alt="Direct3D 12, shader model 6.6" src="https://img.shields.io/badge/Direct3D%2012-shader%20model%206.6-107C10?style=flat-square">
 <img alt="NVIDIA RTX 40 and 50 series" src="https://img.shields.io/badge/NVIDIA%20RTX-40%20%C2%B7%2050%20series-76B900?style=flat-square&logo=nvidia&logoColor=white">
+<img alt="AMD Radeon RX 6000, 7000 and 9000 series, in testing" src="https://img.shields.io/badge/AMD%20Radeon-RX%206000%20%C2%B7%207000%20%C2%B7%209000%20%C2%B7%20in%20testing-ED1C24?style=flat-square&logo=amd&logoColor=white">
 <img alt="Works offline" src="https://img.shields.io/badge/works-offline-2EA043?style=flat-square">
 <img alt="Licence GPL-3.0 or later" src="https://img.shields.io/badge/licence-GPL--3.0--or--later-A42E2B?style=flat-square">
 <a href="https://github.com/iamsandakelum/ravana/releases"><img alt="Download the latest release" src="https://img.shields.io/badge/download-latest%20release-2EA043?style=flat-square"></a>
@@ -33,7 +34,9 @@ game's own code on your PC.
 
 <sub><b>ON THE WAY</b></sub><br>
 <img alt="Native 30 fps, in progress" src="https://img.shields.io/badge/native%2030%20fps-in%20progress-D29922?style=flat-square">
-<img alt="AMD FSR upscaling and frame generation, in testing" src="https://img.shields.io/badge/AMD%20FSR-in%20testing-D29922?style=flat-square&logo=amd&logoColor=white">
+<img alt="AMD FSR upscaling and frame generation, in testing" src="https://img.shields.io/badge/AMD%20FSR-in%20testing-ED1C24?style=flat-square&logo=amd&logoColor=white">
+<img alt="AMD Radeon Anti-Lag 2, in testing" src="https://img.shields.io/badge/AMD%20Radeon%20Anti--Lag%202-in%20testing-ED1C24?style=flat-square&logo=amd&logoColor=white">
+<img alt="AMD Ryzen X3D, fast-core threads on the cache die, in testing" src="https://img.shields.io/badge/Ryzen%20X3D-cache%20die%20threads%20%C2%B7%20in%20testing-ED1C24?style=flat-square&logo=amd&logoColor=white">
 <img alt="NVIDIA Reflex, planned" src="https://img.shields.io/badge/NVIDIA%20Reflex-planned-6E7681?style=flat-square&logo=nvidia&logoColor=white">
 
 <b><a href="#getting-started">Get started</a></b> ·
@@ -90,7 +93,7 @@ You need your own legally obtained copy of the game. Ravana contains no game fil
 | **Software** | Microsoft Visual C++ Redistributable (x64) | Hardware-accelerated GPU scheduling on, for DLSS Frame Generation |
 | **Game** | Your own dump of the supported build, version 1.0.2.1 | |
 
-Only NVIDIA GPUs are tested so far. Reference laptop: ASUS ROG Strix G16, RTX 5070 Laptop GPU (8 GB), Core i9-14900HX, 32 GB RAM, Windows 11 Pro 26H2.
+Only NVIDIA GPUs are tested on Ravana's own machine. AMD Radeon RX 6000, 7000 and 9000 GPUs are in testing; see the [FAQ](#does-it-work-on-amd-or-intel-gpus). Reference laptop: ASUS ROG Strix G16, RTX 5070 Laptop GPU (8 GB), Core i9-14900HX, 32 GB RAM, Windows 11 Pro 26H2.
 
 > [!NOTE]
 > **8 GB of VRAM or less: use the Series S profile.** The default Series X profile plans for 13.5 GB of console memory and renders at up to 2160p. On an 8 GB GPU, Windows grants one program about 7 GB, so VRAM spills into system memory and the frame rate drops. The Series S profile plans for 7.6 GB and renders at 1080p. Select it in the launch screen's `console` row, or set `console = "series-s"` under `[game]`.
@@ -268,7 +271,7 @@ The launch screen shows your PC and game, and lists Ravana's settings with the v
 | <kbd>↑</kbd> <kbd>↓</kbd> | Select a row. <kbd>Home</kbd>, <kbd>End</kbd>, <kbd>Page Up</kbd> and <kbd>Page Down</kbd> jump to the first or last. |
 | <kbd>←</kbd> <kbd>→</kbd> | Change the value |
 | <kbd>Enter</kbd> | Play, or run the selected `get` row |
-| <kbd>D</kbd> | Download DLSS, on an RTX GPU without it |
+| <kbd>D</kbd> | Download DLSS on an RTX GPU, or AMD FSR on an AMD GPU, when its files are missing |
 | <kbd>G</kbd> or <kbd>Tab</kbd> | Game settings page |
 | <kbd>S</kbd> | Saves page |
 | <kbd>L</kbd> or <kbd>Shift</kbd>+<kbd>Tab</kbd> | Log page |
@@ -280,7 +283,7 @@ The launch screen shows your PC and game, and lists Ravana's settings with the v
 - **Saves page:** back up the saves, restore a backup (<kbd>Enter</kbd> twice) or open the saves folder. Each start from the launch screen also backs up changed saves first, keeping the 10 newest automatic backups.
 - **Log page:** open a log or the logs folder.
 
-The `preset` row sets upscaling, frame generation and textures together. The `as the console` preset uses the game's own upscaler. The `quality`, `balanced` and `performance` presets use the DLSS mode of that name, and `performance` also loads textures on demand. All presets turn frame generation off.
+The `preset` row sets upscaling, frame generation and textures together. The `as the console` preset uses the game's own upscaler. The `quality`, `balanced` and `performance` presets use the DLSS mode of that name on an RTX GPU, and the AMD FSR mode of that name on other GPUs. `performance` also loads textures on demand. All presets turn frame generation off.
 
 ### First start
 
@@ -520,7 +523,7 @@ upscaling = "dlss-balanced"
 | `[game] monitor`, `resolution`, `refresh` | `auto`, or a monitor, mode or rate | `auto` is the main display at its desktop mode. A chosen monitor is remembered, and the main display stands in while it is disconnected. `refresh` applies in fullscreen only. |
 | `[game] frame_rate` | `30`, `40`, `60`, `90`, `120`, `"unlimited"` | `30`, the game's own rate. Other rates are untested. |
 | `[game] vrr` | `auto`, `on`, `off` | `auto` uses variable refresh only when the refresh rate is not a multiple of the frame rate. |
-| `[graphics] upscaling` | `auto`, `game`, `dlaa`, `dlss-quality`, `dlss-balanced`, `dlss-performance`, `dlss-ultra-performance`, `fsr-native`, `fsr-quality`, `fsr-balanced`, `fsr-performance`, `fsr-ultra-performance` | `auto` uses DLSS on an RTX GPU with the DLSS files: Performance below 12 GB of VRAM, Balanced from 12 GB. Otherwise it uses the game's own upscaler. |
+| `[graphics] upscaling` | `auto`, `game`, `dlaa`, `dlss-quality`, `dlss-balanced`, `dlss-performance`, `dlss-ultra-performance`, `fsr-native`, `fsr-quality`, `fsr-balanced`, `fsr-performance`, `fsr-ultra-performance` | `auto` uses DLSS on an RTX GPU with the DLSS files, and AMD FSR on an AMD GPU with the FSR files: Performance below 12 GB of VRAM, Balanced from 12 GB. Otherwise it uses the game's own upscaler. On AMD GPUs, FSR 4 is used where the GPU and the files support it, otherwise FSR 3.1. |
 | `[graphics] dlss_preset` | `auto`, `default`, `e`, `f`, `j`, `k`, `l`, `m` | `auto` is M on RTX 40 and 50, and DLSS's own choice on RTX 20 and 30. |
 | `[graphics] sharpening` | `auto`, `off`, `0` to `1` | `auto` is none, as on the console. NVIDIA Image Scaling sharpens DLSS and DLAA output only. |
 | `[graphics] frame_generation` | `off`, `dlss-2x` to `dlss-6x`, `fsr-2x` | `off`. DLSS makes 2x on RTX 40, up to 6x on RTX 50, and none on older GPUs. A higher choice is lowered to what the GPU supports. `fsr-2x` works on any GPU, with DLSS or FSR upscaling. |
@@ -750,13 +753,17 @@ In `%LOCALAPPDATA%\Ravana\data\<title ID>\saves`. Each save is written in full a
 
 ### Does it work on AMD or Intel GPUs?
 
-GPUs with the required Direct3D 12 features should work, but only NVIDIA GPUs are tested so far. `ravana doctor` warns on other GPUs.
+AMD Radeon RX 6000, 7000 and 9000 GPUs are supported and in testing. They are not tested on Ravana's own machine, so reports from testers decide what works. Ravana translates the shaders for AMD's 64-lane waves and works around known AMD driver faults. With the FSR files, `upscaling = "auto"` uses AMD FSR, and AMD Radeon Anti-Lag 2 is on by default.
+
+To test an AMD GPU, run `ravana doctor`, press <kbd>D</kbd> on the launch screen to get FSR, then play with the defaults. If the GPU is lost or the picture is wrong, send the newest log, the output of `ravana doctor`, the GPU model and the AMD Software version. Setting one `RAVANA_AMD_*` switch to `0` at a time, or `RAVANA_HOST_WAVE=32`, shows which change is at fault.
+
+Intel GPUs with the required Direct3D 12 features should work, but are not tested. `ravana doctor` warns on GPUs other than NVIDIA.
 
 ### Does the game look the same as on the console?
 
 Ravana runs the game's own renderer at Series X or Series S settings. Three defaults differ from the console:
 
-- `upscaling = "auto"` uses DLSS on RTX GPUs with the DLSS files. `game` uses the console's upscaler.
+- `upscaling = "auto"` uses DLSS on RTX GPUs with the DLSS files, and AMD FSR on AMD GPUs with the FSR files. `game` uses the console's upscaler.
 - `ray_tracing = "off"` turns off the game's traced shadows, and `dark_areas` adds estimated light instead. `software` gives the console's picture at a lower frame rate.
 - Ravana's logo appears on the start screen. [`RAVANA_LOGO=0`](FLAGS.md#the-window-and-the-picture) hides it.
 

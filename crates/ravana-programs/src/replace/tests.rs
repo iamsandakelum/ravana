@@ -456,3 +456,31 @@ fn built_in_replacements_fit_their_heap() {
         assert_eq!(digest(&capped), Some(made));
     }
 }
+
+/// On an AMD card of the heap the replacements were written for, every
+/// built-in replacement is taken but those that read back across a group
+/// barrier what other threads wrote, which any other card takes; the
+/// digest of what an AMD card takes is its own.
+#[test]
+fn an_amd_card_leaves_reads_across_barriers_to_translations() {
+    let capped = HostFacts {
+        null_slot: NULL_SLOT,
+        title_slots: TITLE_SLOTS,
+        ..HostFacts::default()
+    };
+    let amd = HostFacts {
+        amd: true,
+        ..capped
+    };
+    for &(short, _, _, _) in BUILT_IN {
+        let across = super::READ_ACROSS_BARRIERS.contains(&short);
+        assert!(super::takes(&capped, short), "{short}");
+        assert_eq!(super::takes(&amd, short), !across, "{short}");
+    }
+    let shared = BUILT_IN
+        .iter()
+        .any(|&(short, _, _, _)| super::READ_ACROSS_BARRIERS.contains(&short));
+    if shared {
+        assert_ne!(digest(&amd), digest(&capped));
+    }
+}

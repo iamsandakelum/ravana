@@ -24,7 +24,7 @@ use windows::core::{Interface, PCWSTR};
 
 use crate::commands::Commands;
 use crate::error::check;
-use crate::probe::Vendor;
+use crate::probe::{Vendor, wide_text};
 use crate::{D3dError, D3dResult};
 
 /// The longest [`Gpu::run`] waits for the GPU, in milliseconds: work that
@@ -232,7 +232,8 @@ impl Gpu {
             factory()?.EnumAdapterByLuid(luid)
         })?;
         let description = check("GetDesc3", unsafe { adapter.GetDesc3() })?;
-        Ok(Vendor::from_pci_id(description.VendorId))
+        let name = wide_text(&description.Description);
+        Ok(Vendor::of_adapter(description.VendorId, &name))
     }
 
     /// Whether the device still answers.

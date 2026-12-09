@@ -8,7 +8,18 @@
 use crate::dxil::Passes;
 use crate::dxil::container::Kind;
 use crate::emit::early_depth::early_depth_switch;
-use crate::lower::options::{LowerSwitches, NodeTests};
+use crate::lower::options::{AmdForms, LowerSwitches, NodeTests};
+
+/// The AMD card's forms by the switch that leaves each out with `0`.
+const AMD_SWITCHES: [(AmdForms, &str); 7] = [
+    (AmdForms::SIZE_HANDLES, "RAVANA_AMD_SIZE_HANDLES"),
+    (AmdForms::HEAP_FIRST_LANE, "RAVANA_AMD_HEAP_FIRST_LANE"),
+    (AmdForms::COHERENT_VIEWS, "RAVANA_AMD_COHERENT_VIEWS"),
+    (AmdForms::WHOLE_WAVES, "RAVANA_AMD_WHOLE_WAVES"),
+    (AmdForms::BVH_FENCES, "RAVANA_AMD_BVH_FENCES"),
+    (AmdForms::JOIN_EDGES, "RAVANA_AMD_JOIN_EDGES"),
+    (AmdForms::HALF_WAVES, "RAVANA_AMD_HALF_WAVES"),
+];
 
 /// The float forms an NVIDIA host takes by default, and the bits that
 /// mean something there.
@@ -194,6 +205,15 @@ pub fn lower_switches(read: impl Fn(&str) -> Option<String>) -> LowerSwitches {
         byte_moves: read("RAVANA_BYTE_MOVES").as_deref() != Some("0"),
         lds_allocation: read("RAVANA_LDS_ALLOCATION").as_deref() != Some("0"),
         lds_inside: read("RAVANA_LDS_INSIDE").as_deref() != Some("0"),
+        amd: AMD_SWITCHES
+            .iter()
+            .fold(AmdForms::ALL, |forms, &(form, name)| {
+                if read(name).as_deref() == Some("0") {
+                    forms.without(form)
+                } else {
+                    forms
+                }
+            }),
         node_tests: if one("RAVANA_BVH_BUILDER")
             || read("RAVANA_NODES_MISS").as_deref() == Some("0")
         {
@@ -237,6 +257,15 @@ pub fn host_float(text: Option<&str>) -> u32 {
 pub fn rdna_float(text: Option<&str>) -> u32 {
     text.and_then(number)
         .map_or(RDNA_FLOAT, |bits| bits & RDNA_FLOAT)
+}
+
+/// The widest wave programs are lowered for on a card whose waves have
+/// `least` to `most` lanes, as `RAVANA_HOST_WAVE`'s `text` asks: a power
+/// of two among them, else the most.
+pub fn host_wave((least, most): (u32, u32), text: Option<&str>) -> u32 {
+    text.and_then(number)
+        .filter(|&lanes| lanes.is_power_of_two() && (least..=most).contains(&lanes))
+        .unwrap_or(most)
 }
 
 /// How far barriers wait for the whole thread group.
@@ -458,10 +487,27 @@ fn number(text: &str) -> Option<u32> {
 mod tests {
     use super::{
         GroupSync, LadderSwitches, LoopLimit, LoopsWave, Optimisation, WaveForms, WaveLocal,
-        WaveWide, host_float, ladder_switches, lower_switches, rdna_float,
+        WaveWide, host_float, host_wave, ladder_switches, lower_switches, rdna_float,
     };
     use crate::dxil::Passes;
     use crate::dxil::container::Kind;
+
+    /// The host wave is the card's widest unless the switch names a power
+    /// of two the card's waves can have: an RDNA card's 32 is taken, an
+    /// NVIDIA card's 32 keeps 32 whatever is asked.
+    #[test]
+    fn reads_the_host_wave() {
+        let rdna = (32, 64);
+        assert_eq!(host_wave(rdna, None), 64);
+        assert_eq!(host_wave(rdna, Some(" 32 ")), 32);
+        assert_eq!(host_wave(rdna, Some("0x20")), 32);
+        assert_eq!(host_wave(rdna, Some("48")), 64);
+        assert_eq!(host_wave(rdna, Some("128")), 64);
+        assert_eq!(host_wave(rdna, Some("wide")), 64);
+        assert_eq!(host_wave((32, 32), Some("64")), 32);
+        assert_eq!(host_wave((32, 32), Some("16")), 32);
+        assert_eq!(host_wave((0, 0), None), 0);
+    }
 
     /// The optimisation setting is trimmed, decimal or `0x` hexadecimal
     /// and masked to 511; unset or unreadable, it is 511.

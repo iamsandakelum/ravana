@@ -10,6 +10,7 @@
 use super::attempt::{Attempt, Form};
 use super::descriptor::Need;
 use super::image::Shape;
+use super::options::AmdForms;
 use crate::dxil::op::properties;
 use crate::dxil::{self, Binary, Predicate};
 use crate::emit::binding::HostWord;
@@ -466,7 +467,11 @@ impl<'a> Attempt<'a> {
                 } else {
                     Need::Raw { unordered }
                 };
-                let handle = self.loaded(load, first, need)?;
+                let handle = if self.host.takes(&self.switches, AmdForms::SIZE_HANDLES) {
+                    self.size_handle(load, first, need)?
+                } else {
+                    self.loaded(load, first, need)?
+                };
                 let undefined = self.out.module.undef(self.out.types.int);
                 let dimensions = self.size_of(handle, undefined);
                 let mut size = self.out.module.extract(self.current, dimensions, 0);

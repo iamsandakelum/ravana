@@ -88,6 +88,13 @@ pub fn on_press(listener: fn(u32)) {
     gameinput::on_press(listener);
 }
 
+/// Has `hook` run on the game's thread just before it takes each reading
+/// of the pad, as the latency of a frame is cut there. Only the first hook
+/// counts.
+pub fn before_reading(hook: fn()) {
+    gameinput::before_reading(hook);
+}
+
 /// The address of Ravana's implementation of the export with `ordinal`
 /// imported from `dll`, if Ravana has one.
 pub fn find_ordinal(dll: &str, ordinal: u16) -> Option<usize> {

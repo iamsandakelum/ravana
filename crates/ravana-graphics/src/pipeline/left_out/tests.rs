@@ -1,11 +1,13 @@
 //! Spec 09 3.18's pipelines left out by choice: the FNV-1a 64 of a name,
-//! names found after `CS_`, the short hashes a list gives, and the first
-//! reason that applies to a pipeline's stages.
+//! names found after `CS_`, the short hashes a list gives, the first
+//! reason that applies to a pipeline's stages, and those an AMD card
+//! leaves out.
 
 use std::collections::HashSet;
 
-use super::{Again, Named, Rules, fnv1a, listed, names};
-use crate::pipeline::intern;
+use super::{AMD_DEFAULT, Again, GLASS_PREPASS, Named, Rules, fnv1a, listed, names};
+use crate::pipeline::translation::{Forms, Slot};
+use crate::pipeline::{Shader, intern};
 
 /// The rules leaving out `listed`, resolves and probe rays named `resolve`
 /// and `rays`, kept as `keep` says.
@@ -16,6 +18,7 @@ fn rules(listed: &[&str], keep: (bool, bool), resolve: &[u8], rays: &[u8]) -> Ru
     };
     Rules {
         listed: listed.iter().map(|&short| short.to_owned()).collect(),
+        amd_listed: AMD_DEFAULT.iter().map(|&short| short.to_owned()).collect(),
         keep_resolves: keep.0,
         keep_probe_rays: keep.1,
         resolve: named(resolve),
@@ -75,14 +78,14 @@ fn leaves_out_by_the_first_reason() {
     let resolve = intern("compute", b"..CS_Test_Resolve\0 left-out test");
     let rays = intern("compute", b"..CS_Test_Rays\0 left-out test");
     let plain = rules(&[], (false, true), b"CS_Test_Resolve", b"CS_Test_Rays");
-    assert_eq!(plain.reason(std::slice::from_ref(&vertex)), None);
+    assert_eq!(plain.reason(std::slice::from_ref(&vertex), false), None);
     assert!(
         plain
-            .reason(std::slice::from_ref(&resolve))
+            .reason(std::slice::from_ref(&resolve), false)
             .unwrap()
             .contains("resolve")
     );
-    assert_eq!(plain.reason(std::slice::from_ref(&rays)), None);
+    assert_eq!(plain.reason(std::slice::from_ref(&rays), false), None);
     let named = rules(
         &[vertex.short.as_str()],
         (true, false),
@@ -91,12 +94,46 @@ fn leaves_out_by_the_first_reason() {
     );
     assert!(
         named
-            .reason(&[vertex])
+            .reason(&[vertex], false)
             .unwrap()
             .contains("RAVANA_LEAVE_OUT")
     );
-    assert_eq!(named.reason(&[resolve]), None);
-    assert!(named.reason(&[rays]).unwrap().contains("probes"));
+    assert_eq!(named.reason(&[resolve], false), None);
+    assert!(named.reason(&[rays], false).unwrap().contains("probes"));
+}
+
+/// The breakable glass's depth prepass is left out by default on an AMD
+/// card alone, and made where a run-again list names it or every listed
+/// program; any other card makes it.
+#[test]
+fn an_amd_card_leaves_out_the_glass_prepass() {
+    let glass = std::sync::Arc::new(Shader {
+        stage: "pixel",
+        short: GLASS_PREPASS.to_owned(),
+        bytes: Vec::new(),
+        translation: Slot::default(),
+        forms: Forms::default(),
+        fill_light: None,
+    });
+    let other = intern("pixel", b"another pixel program for the AMD left-out test");
+    let amd = rules(&[], (true, true), b"CS_Test_Resolve", b"CS_Test_Rays");
+    assert!(
+        amd.reason(std::slice::from_ref(&glass), true)
+            .unwrap()
+            .contains("RAVANA_AMD_LEAVE_OUT")
+    );
+    assert_eq!(amd.reason(std::slice::from_ref(&glass), false), None);
+    assert_eq!(amd.reason(std::slice::from_ref(&other), true), None);
+    let again = Rules {
+        again: Again::of(GLASS_PREPASS),
+        ..amd.clone()
+    };
+    assert_eq!(again.reason(std::slice::from_ref(&glass), true), None);
+    let every = Rules {
+        again: Again::of("listed"),
+        ..amd
+    };
+    assert_eq!(every.reason(&[glass], true), None);
 }
 
 /// The sets and short hashes a run-again list gives: the two defaults by
@@ -135,19 +172,31 @@ fn runs_programs_again() {
         b"CS_Again_Rays",
     );
     rules.again = Again::of(&listed_one.short);
-    assert_eq!(rules.reason(std::slice::from_ref(&listed_one)), None);
-    assert!(rules.reason(std::slice::from_ref(&listed_two)).is_some());
+    assert_eq!(rules.reason(std::slice::from_ref(&listed_one), false), None);
+    assert!(
+        rules
+            .reason(std::slice::from_ref(&listed_two), false)
+            .is_some()
+    );
     rules.again = Again::of(&resolve.short);
-    assert_eq!(rules.reason(std::slice::from_ref(&resolve)), None);
+    assert_eq!(rules.reason(std::slice::from_ref(&resolve), false), None);
     rules.again = Again::of("listed");
-    assert_eq!(rules.reason(std::slice::from_ref(&listed_two)), None);
-    assert!(rules.reason(std::slice::from_ref(&resolve)).is_some());
+    assert_eq!(rules.reason(std::slice::from_ref(&listed_two), false), None);
+    assert!(
+        rules
+            .reason(std::slice::from_ref(&resolve), false)
+            .is_some()
+    );
     rules.again = Again::of("resolves,probe-rays");
-    assert_eq!(rules.reason(std::slice::from_ref(&resolve)), None);
-    assert_eq!(rules.reason(std::slice::from_ref(&rays)), None);
-    assert!(rules.reason(std::slice::from_ref(&listed_one)).is_some());
+    assert_eq!(rules.reason(std::slice::from_ref(&resolve), false), None);
+    assert_eq!(rules.reason(std::slice::from_ref(&rays), false), None);
+    assert!(
+        rules
+            .reason(std::slice::from_ref(&listed_one), false)
+            .is_some()
+    );
     rules.again = Again::of("all");
     for stage in [&listed_one, &listed_two, &resolve, &rays] {
-        assert_eq!(rules.reason(std::slice::from_ref(stage)), None);
+        assert_eq!(rules.reason(std::slice::from_ref(stage), false), None);
     }
 }

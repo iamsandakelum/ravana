@@ -388,6 +388,7 @@ impl Attempt<'_> {
                 (0, self.binary(Binary::Sub, zero, value))
             }
         };
+        self.builder_fence();
         let (handle, byte) = self.memory_place(address, guard, true);
         let undefined = self.out.module.undef(self.out.types.int);
         let destination = match op.fields.destination {
@@ -557,13 +558,14 @@ impl Attempt<'_> {
         };
         let base = self.host_word(HostWord::CopiesBase, 0, 0);
         let slot = self.binary(Binary::Add, base, copy);
+        let described = self.coherent_described([properties::RAW_BUFFER | properties::WRITABLE, 0]);
         let handle = self.out.heap(
             self.current,
             slot,
             HeapAccess {
                 sampler: false,
                 non_uniform: true,
-                properties: [properties::RAW_BUFFER | properties::WRITABLE, 0],
+                properties: described,
                 bounded: false,
             },
         );
