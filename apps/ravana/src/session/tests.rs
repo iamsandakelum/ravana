@@ -1368,6 +1368,11 @@ fn the_warm_shows_one_phase_after_the_other() {
                 "{name}: {start}{part}: {wide}"
             );
         }
+        assert_eq!(
+            has_row(&drawn, "│ » left out    ", "1,002 (ray tracing off)"),
+            matches!(moment, Moment::Building | Moment::Done),
+            "{name}: {wide}"
+        );
         if let Some(line) = drawn.iter().find(|line| line.contains(" busy ·")) {
             columns.push(column(line, " busy"));
         }

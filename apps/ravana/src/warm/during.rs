@@ -26,7 +26,7 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 use ravana_core::Config;
 use ravana_core::graphics::RayTracing;
-use ravana_core::progress::{Progress, Spec};
+use ravana_core::progress::{Line, Progress, Spec};
 use ravana_core::switches::{Flag, Rule};
 use ravana_sys::power::PowerSource;
 
@@ -347,7 +347,7 @@ fn during_way(ready: &Ready, way: &Way, quiet: &Quiet) -> Result<Vec<(String, u6
     let (marks, (done, bad)) = marks_of(&folder, &fingerprint, false);
     let specs: Vec<Spec> = shipped.iter().map(|plan| plan.source.stage).collect();
     let (progress, _watch) = Progress::silent(WORDS, "", Vec::new(), &stages(&specs, false), LINES);
-    let lines = [progress.line(0), progress.line(1)];
+    let lines: [Arc<Line>; LINES] = std::array::from_fn(|place| progress.line(place));
     let places = Places::of(shipped.len(), false);
     let named = names::key_of(game, card, SAMPLER_ORDER.on());
     let asked = Order::read(&folder).asked;
