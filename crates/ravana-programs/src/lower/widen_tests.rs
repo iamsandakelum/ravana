@@ -19,10 +19,10 @@ use std::collections::BTreeSet;
 
 use super::card::{gpus_of_wave, ran};
 use super::halves_tests::{
-    EXEC_LOW, LANE, MINUS_ONE, RESULTS, THREADS, VALUE, WAVE, first_of, host, program, words,
+    DPP, EXEC_LOW, LANE, MINUS_ONE, RESULTS, THREADS, VALUE, WAVE, first_of, host, program, words,
 };
-use super::options::{LowerModes, LowerSwitches};
-use super::sections_tests::reduction;
+use super::options::{HostFacts, LowerModes, LowerSwitches};
+use super::sections_tests::{ACROSS, WORK, prefix_sums, reduction};
 use super::{LowerInput, LowerOutput, lower};
 use crate::dxil::tests::signed;
 use crate::emit::console_signature::ConsoleSignatures;
@@ -30,7 +30,7 @@ use crate::emit::ladder::{Ladder, Rung, WHOLE_WAVE, wide_skip_keys};
 use crate::emit::switches::{LadderSwitches, WaveForms, WaveLocal, WaveWide};
 use crate::emit::translate::{HostProgram, Options};
 use crate::encode::{
-    LITERAL, ds, int, sop1, sop2, sopc, sopk, sopp, vgpr, vop1, vop2, vop3_three, vopc,
+    LITERAL, ds, int, sop1, sop2, sopc, sopk, sopp, vgpr, vop1, vop2, vop3, vop3_three, vopc,
 };
 use crate::lanes::regions::{Regions, Variant};
 use crate::lower::Refusal;
@@ -1403,6 +1403,327 @@ fn lanes_that_leave_a_loop_early_go_with_their_wave() {
             for (thread, got) in (0..threads).zip(dwords.chunks(4)) {
                 let want = expected[thread as usize];
                 assert_eq!(got, want, "thread {thread} of {threads}");
+            }
+        }
+    }
+}
+
+/// The DPP dword of source `source` shifting each row of 16 lanes right by
+/// one, writing rows 0 and 2 alone and in them banks 0 and 1 alone, with
+/// no bound control: a lane whose source falls outside its row keeps its
+/// value.
+const fn loose_shift(source: u32) -> u32 {
+    source | (0x111 << 8) | (0b0011 << 24) | (0b0101 << 28)
+}
+
+/// The SGPR a crossing body's wave values are read into.
+const CROSS_READ: u32 = 44;
+
+/// The SGPR a second wave value is read into.
+const CROSS_SECOND: u32 = 45;
+
+/// The SGPR lane 0's value is read into.
+const LANE_ZERO: u32 = 46;
+
+/// The SGPR lane 32's value is read into.
+const LANE_HALF: u32 = 47;
+
+/// The SGPR of a permlane's selects for lanes 0 to 7 of each row.
+const SELECTS_LOW: u32 = 48;
+
+/// The SGPR of a permlane's selects for lanes 8 to 15 of each row.
+const SELECTS_HIGH: u32 = 49;
+
+/// The selects of lanes 0 to 7 of each row: each reads lane 7 less its
+/// own of the other row.
+const SELECTED_LOW: u32 = 0x0123_4567;
+
+/// The selects of lanes 8 to 15: each reads lane 23 less its own.
+const SELECTED_HIGH: u32 = 0x89AB_CDEF;
+
+/// The lane the crossing body writes lane 0's value to.
+const WRITTEN_LANE: u32 = 37;
+
+/// The words of `inside` in a branch the lanes below `s0` take, skipped
+/// by `s_cbranch_execz` where no lane is left, so the plain form refuses
+/// the wave operations in it and the ladder climbs.
+fn below_s0(inside: &[u32]) -> Vec<u32> {
+    [
+        vec![
+            vopc("v_cmp_gt_u32", 0, LANE),
+            sop1("s_and_saveexec_b64", BRANCH_SAVED, VCC_LOW),
+            sopp("s_cbranch_execz", i16::try_from(inside.len()).unwrap()),
+        ],
+        inside.to_vec(),
+        vec![sop2("s_or_b64", EXEC_LOW, EXEC_LOW, BRANCH_SAVED)],
+    ]
+    .concat()
+}
+
+/// The words of a body with, in a branch the lanes below `s0` take, a
+/// loose DPP row shift of each lane's value over its lane marked in v18,
+/// and the sum of the values over the console wave into v21; then, every
+/// lane running again, a permlane across rows of the values with their
+/// own selects into v19, and the values with lane 0's written to lane
+/// [`WRITTEN_LANE`] and lane 32's added into v20. The four are stored.
+fn crossing() -> Vec<u32> {
+    let inside = [
+        vec![vop1("v_mov_b32", 18, DPP), loose_shift(VALUE)],
+        reduction("v_add_nc_u32", VALUE, 0, CROSS_READ),
+        vec![vop1("v_mov_b32", 21, CROSS_READ)],
+    ]
+    .concat();
+    [
+        vec![
+            vop2("v_or_b32", 18, LITERAL, LANE),
+            0xA000_0000,
+            vop1("v_mov_b32", 21, int(0)),
+        ],
+        below_s0(&inside),
+        vec![
+            sop1("s_mov_b32", SELECTS_LOW, LITERAL),
+            SELECTED_LOW,
+            sop1("s_mov_b32", SELECTS_HIGH, LITERAL),
+            SELECTED_HIGH,
+        ],
+        vop3_three(
+            "v_permlanex16_b32",
+            19,
+            vgpr(VALUE),
+            SELECTS_LOW,
+            SELECTS_HIGH,
+        )
+        .to_vec(),
+        vop3("v_readlane_b32", LANE_ZERO, vgpr(VALUE), int(0)).to_vec(),
+        vop3("v_readlane_b32", LANE_HALF, vgpr(VALUE), int(32)).to_vec(),
+        vec![vop1("v_mov_b32", 20, vgpr(VALUE))],
+        vop3("v_writelane_b32", 20, LANE_ZERO, int(WRITTEN_LANE)).to_vec(),
+        vec![
+            vop2("v_add_nc_u32", 20, LANE_HALF, 20),
+            vop1("v_mov_b32", RESULTS, vgpr(18)),
+            vop1("v_mov_b32", RESULTS + 1, vgpr(19)),
+            vop1("v_mov_b32", RESULTS + 2, vgpr(20)),
+            vop1("v_mov_b32", RESULTS + 3, vgpr(21)),
+        ],
+    ]
+    .concat()
+}
+
+/// The value of lane `lane` of the console wave whose first thread is
+/// `first`: three times its thread id plus one.
+const fn lane_value(first: u32, lane: u32) -> u32 {
+    3 * (first + lane) + 1
+}
+
+/// The selected lane of the other row for lane `within` of its row.
+const fn selected(within: u32) -> u32 {
+    let word = if within < 8 {
+        SELECTED_LOW
+    } else {
+        SELECTED_HIGH
+    };
+    (word >> (4 * (within % 8))) & 0xF
+}
+
+/// What thread `thread` of a group stores running [`crossing`] with `s0`,
+/// as the console's 64 lanes make it.
+fn crossed(thread: u32, s0: u32) -> [u32; 4] {
+    let first = first_of(thread);
+    let lane = thread - first;
+    let (row, within) = (lane / 16, lane % 16);
+    let active = lane < s0;
+    let written = (0b0101 >> row) & 1 == 1 && (0b0011 >> (within / 4)) & 1 == 1;
+    let shifted = if active && written && within > 0 {
+        lane_value(first, lane - 1)
+    } else {
+        0xA000_0000 | lane
+    };
+    let across = lane_value(first, (row ^ 1) * 16 + selected(within));
+    let own = if lane == WRITTEN_LANE {
+        lane_value(first, 0)
+    } else {
+        lane_value(first, lane)
+    };
+    let sum = if active {
+        (0..s0.min(WAVE))
+            .map(|other| lane_value(first, other))
+            .fold(0, u32::wrapping_add)
+    } else {
+        0
+    };
+    [
+        shifted,
+        across,
+        own.wrapping_add(lane_value(first, 32)),
+        sum,
+    ]
+}
+
+/// The words of a body with, in a branch the lanes below `s0` take, the
+/// sums of each lane's value over its lanes up to it and below it, and
+/// the greatest value and the OR of the values over the console wave, the
+/// lanes left out taking 0 in each. The four are stored.
+fn summed() -> Vec<u32> {
+    let inside = [
+        prefix_sums(VALUE),
+        vec![
+            vop1("v_mov_b32", RESULTS, vgpr(WORK)),
+            vop1("v_mov_b32", RESULTS + 1, vgpr(ACROSS)),
+        ],
+        reduction("v_max_u32", VALUE, 0, CROSS_READ),
+        vec![vop1("v_mov_b32", RESULTS + 2, CROSS_READ)],
+        reduction("v_or_b32", VALUE, 0, CROSS_SECOND),
+        vec![vop1("v_mov_b32", RESULTS + 3, CROSS_SECOND)],
+    ]
+    .concat();
+    [
+        vec![
+            vop1("v_mov_b32", RESULTS, int(0)),
+            vop1("v_mov_b32", RESULTS + 1, int(0)),
+            vop1("v_mov_b32", RESULTS + 2, int(0)),
+            vop1("v_mov_b32", RESULTS + 3, int(0)),
+        ],
+        below_s0(&inside),
+    ]
+    .concat()
+}
+
+/// What thread `thread` stores running [`summed`] with `s0`.
+fn sums(thread: u32, s0: u32) -> [u32; 4] {
+    let first = first_of(thread);
+    let lane = thread - first;
+    if lane >= s0 {
+        return [0; 4];
+    }
+    let up_to = (0..=lane)
+        .map(|other| lane_value(first, other))
+        .fold(0, u32::wrapping_add);
+    let running = || (0..s0.min(WAVE)).map(|other| lane_value(first, other));
+    [
+        up_to,
+        up_to.wrapping_sub(lane_value(first, lane)),
+        running().max().unwrap_or(0),
+        running().fold(0, |all, value| all | value),
+    ]
+}
+
+/// The bits of negative infinity, the identity of a greatest value.
+const NEGATIVE_INFINITY: u32 = 0xFF80_0000;
+
+/// The bits of positive infinity, the identity of a least value.
+const POSITIVE_INFINITY: u32 = 0x7F80_0000;
+
+/// The words of a body with, in a branch the lanes below `s0` take, the
+/// greatest and least of each lane's value as a float over the console
+/// wave, the lanes left out taking the infinities, by the DPP rows, the
+/// row mirror, the permlane and the lane read of lane 32 a console
+/// compiler expands them to. The two are stored, then 0 twice.
+fn floated() -> Vec<u32> {
+    let inside = [
+        reduction("v_max_f32", 14, NEGATIVE_INFINITY, CROSS_READ),
+        vec![vop1("v_mov_b32", RESULTS, CROSS_READ)],
+        reduction("v_min_f32", 14, POSITIVE_INFINITY, CROSS_SECOND),
+        vec![vop1("v_mov_b32", RESULTS + 1, CROSS_SECOND)],
+    ]
+    .concat();
+    [
+        vec![
+            vop1("v_mov_b32", RESULTS, int(0)),
+            vop1("v_mov_b32", RESULTS + 1, int(0)),
+            vop1("v_mov_b32", RESULTS + 2, int(0)),
+            vop1("v_mov_b32", RESULTS + 3, int(0)),
+            vop1("v_cvt_f32_u32", 14, vgpr(VALUE)),
+        ],
+        below_s0(&inside),
+    ]
+    .concat()
+}
+
+/// What thread `thread` stores running [`floated`] with `s0`.
+fn floats(thread: u32, s0: u32) -> [u32; 4] {
+    let first = first_of(thread);
+    let lane = thread - first;
+    if lane >= s0 {
+        return [0; 4];
+    }
+    #[expect(clippy::cast_precision_loss, reason = "the values are below 2^24")]
+    let running = || (0..s0.min(WAVE)).map(|other| lane_value(first, other) as f32);
+    let greatest = running().fold(f32::NEG_INFINITY, f32::max);
+    let least = running().fold(f32::INFINITY, f32::min);
+    [greatest.to_bits(), least.to_bits(), 0, 0]
+}
+
+/// What each thread of a group stores running a body with `s0`, as the
+/// console's 64 lanes make it.
+type Expected = fn(u32, u32) -> [u32; 4];
+
+/// The ladder's result for `native`, whose container's short key is `key`,
+/// with the ladder's switches `ladder`, on a host whose waves have 32 lanes
+/// and whose own float operations stand for the float forms `forms`.
+fn laddered_on(
+    native: &native::Program,
+    ladder: LadderSwitches,
+    key: u64,
+    forms: u32,
+) -> (Result<HostProgram, Refusal>, Rung) {
+    let options = Options {
+        host: HostFacts {
+            float_forms: forms,
+            ..host()
+        },
+        switches: LowerSwitches::default(),
+        ladder,
+    };
+    let prepared = prepare(native).unwrap();
+    Ladder {
+        native,
+        signatures: &ConsoleSignatures::default(),
+        options: &options,
+        digest: [0; 16],
+        key,
+        accc_only: false,
+        modes: LowerModes::default(),
+    }
+    .run(&prepared)
+}
+
+/// A program ruled to run two console lanes a host thread moves values
+/// between lanes as the console's 64 lanes do, in a group of two console
+/// waves whose values differ in every lane, in a branch the lanes below
+/// `s0` take for `s0` 64, 40, 33, 17 and 1: a loose DPP row shift,
+/// wave sums, greatest values and ORs, prefix sums made with row shifts,
+/// lane reads and `EXEC` narrowed to rows, float greatest and least values,
+/// a permlane across rows with its own selects, lane reads of lanes 0 and
+/// 32 and a lane write, each held to what the CPU works out for 64 lanes.
+/// The widened form gives the same, with the host's float forms and
+/// without.
+#[test]
+fn pairs_move_values_between_lanes_as_the_console_does() {
+    let bodies: [(Vec<u32>, Expected); 3] =
+        [(crossing(), crossed), (summed(), sums), (floated(), floats)];
+    let unpaired = LadderSwitches {
+        lane_pairs: false,
+        ..LadderSwitches::default()
+    };
+    for (body, expected) in bodies {
+        let native = program(&words(&body), THREADS, 0);
+        for forms in [0, 0x17] {
+            let (paired, rung) = laddered_on(&native, LadderSwitches::default(), PAIRED, forms);
+            assert_eq!(rung, Rung::LanePairs, "forms {forms:#x}");
+            let (widened, rung) = laddered_on(&native, unpaired, PAIRED, forms);
+            assert_eq!(rung, Rung::Widened, "forms {forms:#x}");
+            for (made, form) in [(paired.unwrap(), "paired"), (widened.unwrap(), "widened")] {
+                for s0 in [64, 40, 33, 17, 1] {
+                    for found in stored_by(&made, THREADS, s0) {
+                        for (thread, got) in (0..THREADS).zip(found) {
+                            assert_eq!(
+                                got,
+                                expected(thread, s0),
+                                "{form}, forms {forms:#x}, thread {thread}, s0 {s0}"
+                            );
+                        }
+                    }
+                }
             }
         }
     }
