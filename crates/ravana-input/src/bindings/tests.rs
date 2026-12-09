@@ -442,6 +442,37 @@ fn a_bound_key_takes_it_from_a_default() {
     assert_eq!(lines(&built("")), Vec::<String>::new());
 }
 
+/// Over a dialog Enter and the left button press A and Backspace and the
+/// right button B, and every other key does what it does beneath.
+#[test]
+fn dialogs_accept_and_go_back() {
+    let table = built("");
+    let dialog = Stack::Base(Layer::OnFoot, Some(Layer::Dialog));
+    let on_foot = Stack::Base(Layer::OnFoot, None);
+    for (name, control) in [
+        ("Enter", Control::A),
+        ("Mouse1", Control::A),
+        ("Backspace", Control::B),
+        ("Mouse2", Control::B),
+    ] {
+        assert_eq!(
+            table
+                .slot(dialog, key(name))
+                .map(|slot| slot.output)
+                .and_then(Output::control),
+            Some(control),
+            "{name}"
+        );
+    }
+    for name in ["W", "Space", "F"] {
+        assert_eq!(
+            table.slot(dialog, key(name)).map(|slot| slot.output),
+            table.slot(on_foot, key(name)).map(|slot| slot.output),
+            "{name}"
+        );
+    }
+}
+
 /// A changed key counts as a change and leaves the rest as they were.
 #[test]
 fn changes_are_counted() {

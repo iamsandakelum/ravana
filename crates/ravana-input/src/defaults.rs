@@ -16,6 +16,7 @@ pub fn of(layer: Layer) -> &'static [(&'static str, &'static [&'static str])] {
         Layer::Unknown => UNKNOWN,
         Layer::Wheel => WHEEL,
         Layer::Phone => PHONE,
+        Layer::Dialog => DIALOG,
         Layer::Menu => MENU,
         Layer::Map => MAP,
         _ => &[],
@@ -144,6 +145,14 @@ const PHONE: &[(&str, &[&str])] = &[
     ("down", &["Down"]),
     ("left", &["Left"]),
     ("right", &["Right"]),
+];
+
+/// A dialog or one of the game's further pauses, over the keys of the
+/// situation beneath: Enter and the left button accept, Backspace and the
+/// right button go back.
+const DIALOG: &[(&str, &[&str])] = &[
+    ("accept", &["Enter", "Mouse1"]),
+    ("back", &["Backspace", "Mouse2"]),
 ];
 
 /// Menus and the front end. I, K, J and L hold the right stick, which

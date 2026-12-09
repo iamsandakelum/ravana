@@ -408,12 +408,12 @@ pub(crate) mod tests {
     /// The footer, as the mockup draws it.
     const FOOT: &str = "\
 ├──────────────────────────────────────────────────────────────────────────────┤
-│ 14 situations · defaults      [controls] in ravana.toml changes them in play │
+│ 15 situations · defaults      [controls] in ravana.toml changes them in play │
 ├──────────────────────────────────────────────────────────────────────────────┤
 │ Released under GPL-3.0 license                      Made with ♥ in Sri Lanka │
 └──────────────────────────────────────────────────────────────────────────────┘";
 
-    /// The defaults give one block for each of the fourteen situations
+    /// The defaults give one block for each of the fifteen situations
     /// with keys, drawn as the mockup has them and exactly as wide as the
     /// frame at every width it takes, coloured or not, in glyphs of both
     /// sets; a change in `[controls]` marks its situation » with how many
@@ -435,7 +435,7 @@ pub(crate) mod tests {
         assert!(text.starts_with(HEAD) && text.ends_with(FOOT));
         let lines = drawn.lines();
         let situations: Vec<&String> = lines.iter().filter(|line| line.starts_with('√')).collect();
-        assert_eq!(situations.len(), 14, "{situations:#?}");
+        assert_eq!(situations.len(), 15, "{situations:#?}");
         let unsure = lines
             .iter()
             .position(|line| line.starts_with("√ unsure "))
@@ -501,7 +501,7 @@ pub(crate) mod tests {
         assert_eq!(
             lines.last().map(String::as_str),
             Some(
-                "14 situations · defaults + 1 change  [controls] in ravana.toml changes them in \
+                "15 situations · defaults + 1 change  [controls] in ravana.toml changes them in \
                  play"
             )
         );
