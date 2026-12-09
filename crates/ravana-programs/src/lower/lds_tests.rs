@@ -19,15 +19,15 @@ use crate::emit::switches::lower_switches;
 use crate::encode::{LITERAL, ds, int, mubuf, sopp, vgpr, vop1, vop2, vopc};
 use crate::native;
 
-/// The bytes of LDS the program has.
-const LDS_BYTES: u32 = 512;
+/// The bytes of LDS the program has: one 1 KiB block.
+const LDS_BYTES: u32 = 1024;
 
 /// The second block of VGPRs stored.
 const SECOND: u32 = STORED + 4;
 
 /// The bytes of group memory the shadow-mask denoiser's record names,
-/// short of the 512-byte granule the console allocates and its code
-/// reaches into.
+/// short of the 1 KiB block the console allocates and its code reaches
+/// into.
 const RECORDED: u32 = 88;
 
 /// The third block of VGPRs stored.
@@ -524,25 +524,19 @@ fn known_places_are_on_unless_switched_off() {
 #[test]
 fn allocations_round_to_granules() {
     let mut native = program(&[], &[STORED]);
-    let cases = [
-        (0, 0),
-        (RECORDED, LDS_BYTES),
-        (LDS_BYTES, LDS_BYTES),
-        (513, 1024),
-    ];
+    let cases = [(0, 0), (RECORDED, 1024), (LDS_BYTES, 1024), (1025, 2048)];
     for (recorded, allocated) in cases {
         native.lds_bytes = recorded;
         assert_eq!(native.lds_allocated(), allocated, "{recorded}");
     }
 }
 
-/// A compute program whose record names fewer bytes of group memory than
-/// the console allocates, 88 as the shadow-mask denoiser's: each lane
-/// writes its value 88 bytes in plus its dword, past the record's bytes but
-/// inside the 512-byte granule, and after a barrier reads its own and its
-/// neighbour's back, and its own 512 bytes in, past the allocation, as 0;
-/// with the switch off every place past the record's bytes reads 0 and
-/// takes no write, as before.
+/// A compute program whose record names 88 bytes of group shared memory,
+/// as the shadow-mask denoiser's does. Each lane writes its value past
+/// those 88 bytes but inside the 1 KiB block. After a barrier it reads its
+/// own and its neighbour's values back, and 0 from 1 KiB further on, past
+/// the allocation. With the switch off, every place past the 88 bytes
+/// reads 0 and takes no write, as before.
 #[test]
 fn group_memory_reaches_the_allocation() {
     let body = [
@@ -556,7 +550,7 @@ fn group_memory_reaches_the_allocation() {
         vec![sopp("s_barrier", 0)],
         data_share("ds_read_b32", [STORED, BYTE], [0, 0], RECORDED),
         data_share("ds_read_b32", [STORED + 1, OTHER], [0, 0], RECORDED),
-        data_share("ds_read_b32", [STORED + 2, BYTE], [0, 0], LDS_BYTES),
+        data_share("ds_read_b32", [STORED + 2, BYTE], [0, 0], 1024),
     ]
     .concat();
     let mut native = program(&body, &[STORED]);
