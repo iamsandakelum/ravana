@@ -47,9 +47,10 @@ const LOBE_GROUPS: u32 = 16;
 pub const TILE_BYTES: u64 =
     (2 * TILE_COUNT + 1 + 25 * TILE_COUNT + 1 + TILE_COUNT + 1 + 3 + 3 * MEMORY_CELLS) * 16;
 
-/// The grid's bytes: four float4 a point, the light around it by colour
-/// and the share of the sky its surface sees.
-pub const GRID_BYTES: u64 = 160 * 90 * 4 * 16;
+/// The grid's bytes: five float4 a point, the light around it by colour,
+/// the share of the sky its surface sees, and the steady share it keeps
+/// from frame to frame.
+pub const GRID_BYTES: u64 = 160 * 90 * 5 * 16;
 
 /// The camera the passes read the title's depth by: the near plane its
 /// depth is reversed about, in metres, and the tangent of half its vertical
@@ -215,6 +216,13 @@ pub const MODE_CONES: u32 = 256;
 /// held only by a surface at least two metres off.
 pub const MODE_FAR: u32 = 512;
 
+/// The mode's bit for the lift holding the game's own light never below
+/// the share of the sky a place sees.
+pub const MODE_FLOOR: u32 = 1024;
+
+/// The mode's bit for the steady share of the sky, of sixteen ways.
+pub const MODE_STEADY: u32 = 2048;
+
 /// What a reflections' dispatch is filled with.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Rays {
@@ -240,6 +248,8 @@ pub enum Step {
     Locate,
     /// Spreads the tiles' light over the grid.
     Spread,
+    /// Keeps the steady share of the sky at each point of the grid.
+    Steady,
     /// Raises the diffuse light to the estimate.
     Lift,
     /// Holds the haze under its ceiling.
@@ -254,11 +264,12 @@ pub enum Step {
 
 impl Step {
     /// Every pass, in the order the pipelines are kept.
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 10] = [
         Self::Sample,
         Self::Settle,
         Self::Locate,
         Self::Spread,
+        Self::Steady,
         Self::Lift,
         Self::Haze,
         Self::Reflect,
@@ -273,6 +284,7 @@ impl Step {
             Self::Settle => ("SETTLE_PASS", "settle_mean"),
             Self::Locate => ("LOCATE_PASS", "locate_tiles"),
             Self::Spread => ("SPREAD_PASS", "spread_grid"),
+            Self::Steady => ("STEADY_PASS", "steady_sky"),
             Self::Lift => ("LIFT_PASS", "lift_diffuse"),
             Self::Haze => ("HAZE_PASS", "cap_haze"),
             Self::Reflect => ("REFLECT_PASS", "fill_reflections"),
@@ -366,6 +378,12 @@ impl Passes {
     pub fn tiles(&self) -> &Buffer {
         &self.tiles
     }
+
+    /// The grid, which tests read back.
+    #[cfg(test)]
+    pub fn grid(&self) -> &Buffer {
+        &self.grid
+    }
 }
 
 /// The run's passes, made the first time on `host`'s device; none, said
@@ -386,7 +404,8 @@ pub fn shared(host: &Host) -> Option<&'static Passes> {
 /// The passes after `program` over `targets`, each with its groups: after
 /// the keeper, the sampling and the slow mean; after the haze pass, its
 /// ceiling over the volume; after the diffuse resolve, the lift over the
-/// image, behind the grid's making unless it lifts with no estimate,
+/// image, behind the grid's making and its steady share of the sky unless
+/// it lifts with no estimate,
 /// `alone`, to an even light or a floor; after the reflections, as `rays`
 /// says, the grid's making and the reflections over their image, the
 /// room's level, its memory and its lobe before the opaque layer's, or the
@@ -415,6 +434,7 @@ pub fn steps(
         Program::Diffuse => vec![
             (Step::Locate, tiles),
             (Step::Spread, grid),
+            (Step::Steady, grid),
             (Step::Lift, over_image),
         ],
         Program::Reflections => match rays {
@@ -437,8 +457,9 @@ pub fn steps(
 /// The mode the passes run in over `targets` with `settings`, for
 /// reflection rays of `layer`: the room's light, the alpha layer, the sky
 /// kept, the shading, the share of the sky taken from the memory, the
-/// holders' light, the game's cones and the far sky as the settings ask,
-/// and the glass's depth and the camera's rows as `targets` bind them.
+/// holders' light, the game's cones, the far sky, the sky's floor and the
+/// steady share as the settings ask, and the glass's depth and the
+/// camera's rows as `targets` bind them.
 pub fn mode(targets: &Targets, settings: &Settings, layer: u32) -> u32 {
     [
         (settings.gloss.room, MODE_ROOM),
@@ -451,6 +472,8 @@ pub fn mode(targets: &Targets, settings: &Settings, layer: u32) -> u32 {
         (settings.gloss.held, MODE_HELD),
         (settings.game_cones, MODE_CONES),
         (settings.sky_far, MODE_FAR),
+        (settings.sky_floor, MODE_FLOOR),
+        (settings.sky_steady, MODE_STEADY),
     ]
     .into_iter()
     .filter(|(on, _)| *on)
