@@ -3,10 +3,11 @@
 //! asked ahead of submissions, the pacing of ray-tracing structure work,
 //! the host's two queues, the sends ahead of a submission's lists and the
 //! passes promised to submissions, the fed heap's copies before and after
-//! merging, the slots kept on their old pictures, the texture views
-//! standing in for uploads to come, the held slots made again, the missed
-//! slots and the blank streamed-texture slots that submissions met, the
-//! staged views found and made, the scratch slots refused, the
+//! merging, the title's barriers by kind with the GPU time at them, the
+//! slots kept on their old pictures, the texture views standing in for
+//! uploads to come, the held slots made again, the missed slots and the
+//! blank streamed-texture slots that submissions met, the staged views
+//! found and made, the scratch slots refused, the
 //! clamps' buffers kept, the levels streamed textures are asked below the
 //! game's choice with what their drop earned, the level drops' textures
 //! made ahead of the drain and left to it, and the work beside the line:
@@ -21,6 +22,7 @@
 //! atomics and the card's tally, never under a lock.
 
 use super::whole::Whole;
+use crate::list::barrier::counts::COUNTED;
 
 /// The questions asked ahead, a frame: the spans that stood as covered,
 /// those asked there, and the milliseconds waited for answers.
@@ -44,6 +46,14 @@ static PROMISED: Whole<1> = Whole::new();
 
 /// Fed heap copies per frame: taken by sends, and uploaded after merging.
 static FED: Whole<2> = Whole::new();
+
+/// Title barrier counts per frame, in the order of
+/// [`crate::list::barrier::counts::Counted`].
+static BARRIERS: Whole<COUNTED> = Whole::new();
+
+/// GPU milliseconds per frame at the title's barriers, between work and
+/// before a list's first work, from the card-time stamps.
+static BARRIER_GPU: Whole<2> = Whole::new();
 
 /// The slots kept on what they showed now.
 static HOLDS: Whole<1> = Whole::new();
@@ -251,6 +261,21 @@ pub fn fed_second(taken: f64, sent: f64) {
     }
 }
 
+/// Stores the title barrier counts per frame, `per`.
+pub fn barriers_second(per: [f64; COUNTED]) {
+    if super::figures_shown() {
+        BARRIERS.write(&per);
+    }
+}
+
+/// Stores the GPU milliseconds per frame at the title's barriers:
+/// `between` work and before a list's `first` work.
+pub fn barrier_gpu_second(between: f64, first: f64) {
+    if super::figures_shown() {
+        BARRIER_GPU.write(&[between, first]);
+    }
+}
+
 /// Takes the slots kept on their old pictures while their new copies wait
 /// to be filled, `held` now.
 pub fn holds_second(held: f64) {
@@ -455,6 +480,34 @@ impl Queues {
     pub(super) fn all_waits(&self) -> f64 {
         self.waits.iter().sum()
     }
+}
+
+/// Title barriers per frame.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub(super) struct Barriers {
+    /// Barrier calls and syncs.
+    pub calls: f64,
+    /// UAV waits.
+    pub uav: f64,
+    /// Transitions.
+    pub transitions: f64,
+    /// Aliasing barriers.
+    pub aliasing: f64,
+    /// Full barriers.
+    pub full: f64,
+    /// Calls merged into held barriers.
+    pub merged: f64,
+    /// Entries dropped as ordering nothing.
+    pub dropped: f64,
+    /// Barrier calls recorded on the PC lists.
+    pub recorded: f64,
+    /// Held barriers that met a state call before any work.
+    pub after_state: f64,
+    /// Calls merged into held barriers after a state call.
+    pub past_state: f64,
+    /// GPU milliseconds at barriers between work and before a list's first
+    /// work, when the card-time stamps are on.
+    pub gpu: Option<(f64, f64)>,
 }
 
 /// Fed heap copies per frame, before and after merging.
@@ -725,6 +778,8 @@ pub(super) struct Told {
     pub sends: Option<Sends>,
     /// Fed heap copies before and after merging.
     pub fed: Option<Fed>,
+    /// The title's barriers.
+    pub barriers: Option<Barriers>,
     /// The slots kept on their old pictures.
     pub holds: Option<Holds>,
     /// The texture views standing in for uploads to come.
@@ -793,6 +848,19 @@ pub(super) fn gather() -> Told {
             promised: PROMISED.read().map(|[promised]| promised),
         }),
         fed: FED.read().map(|[taken, sent]| Fed { taken, sent }),
+        barriers: BARRIERS.read().map(|counts| Barriers {
+            calls: counts[0],
+            uav: counts[1],
+            transitions: counts[2],
+            aliasing: counts[3],
+            full: counts[4],
+            merged: counts[5],
+            dropped: counts[6],
+            recorded: counts[7],
+            after_state: counts[8],
+            past_state: counts[9],
+            gpu: BARRIER_GPU.read().map(|[between, first]| (between, first)),
+        }),
         holds: HOLDS.read().map(|[held]| Holds { held }),
         standing: STANDING
             .read()

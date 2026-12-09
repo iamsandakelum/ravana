@@ -22,10 +22,22 @@ pub fn add<const N: usize>(
     totals: &[AtomicU64; N],
     which: usize,
 ) {
+    add_many(held, totals, which, 1);
+}
+
+/// Counts `amount` of kind `which` in this thread's `held`, as one count
+/// toward the batch, adding everything held to `totals` at every
+/// [`BATCH`]th.
+pub fn add_many<const N: usize>(
+    held: &'static LocalKey<Held<N>>,
+    totals: &[AtomicU64; N],
+    which: usize,
+    amount: u64,
+) {
     held.with(|cell| {
         let (mut counts, mut since) = cell.get();
         if let Some(count) = counts.get_mut(which) {
-            *count += 1;
+            *count += amount;
         }
         since += 1;
         if since >= BATCH {
@@ -45,7 +57,7 @@ pub fn add<const N: usize>(
 mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
-    use super::{Held, add};
+    use super::{Held, add, add_many};
 
     thread_local! {
         /// The test's held counts.
@@ -66,5 +78,19 @@ mod tests {
         });
         let read = totals.each_ref().map(|total| total.load(Ordering::Relaxed));
         assert_eq!(read, [1, 1, 2]);
+    }
+
+    /// Amounts reach the totals whole, on this thread and on others.
+    #[test]
+    fn amounts_reach_their_totals() {
+        let totals = [const { AtomicU64::new(0) }; 3];
+        add_many(&HELD, &totals, 1, 5);
+        add_many(&HELD, &totals, 1, 0);
+        add_many(&HELD, &totals, 9, 4);
+        std::thread::scope(|scope| {
+            scope.spawn(|| add_many(&HELD, &totals, 2, 7));
+        });
+        let read = totals.each_ref().map(|total| total.load(Ordering::Relaxed));
+        assert_eq!(read, [0, 5, 7]);
     }
 }

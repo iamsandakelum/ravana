@@ -17,6 +17,7 @@
 //! `RAVANA_CLAMP_TITLE_ORDERS=1` a barrier of the title's own that orders
 //! the fetch after shaders' writes stands for it, none of Ravana's recorded.
 
+pub(crate) mod counts;
 pub mod laid;
 pub mod layouts;
 pub mod scopes;
@@ -41,6 +42,7 @@ use windows::Win32::Graphics::Direct3D12::{
 };
 use windows::core::Interface;
 
+use self::counts::Counted;
 use super::host::HostList;
 use super::object::List;
 use crate::object::Object;
@@ -325,6 +327,21 @@ fn record(host: &mut HostList, plan: Plan) {
         (false, false) => return,
     };
     unsafe { host.list().ResourceBarrier(&barriers) };
+    counts::count(Counted::Recorded, 1);
+}
+
+/// Counts a title barrier call of `given`, by the kind of each barrier.
+fn count_call(given: &[TitleBarrier]) {
+    counts::count(Counted::Calls, 1);
+    for barrier in given {
+        let kind = match barrier.kind {
+            TRANSITION => Counted::Transitions,
+            ALIASING => Counted::Aliasing,
+            UNORDERED => Counted::Uav,
+            _ => continue,
+        };
+        counts::count(kind, 1);
+    }
 }
 
 /// A wait for every unordered access on the PC list of the list at
@@ -380,6 +397,7 @@ pub unsafe extern "system" fn resource_barrier(
     }
     let length = usize::try_from(count).unwrap_or(0);
     let given = unsafe { std::slice::from_raw_parts(barriers, length) };
+    count_call(given);
     let laid = with_layouts();
     let placed = move |this, given: &[TitleBarrier]| unsafe { barriers_now(this, given, laid) };
     unsafe { super::thin::write_copied(this, given, placed) };
@@ -508,10 +526,13 @@ pub unsafe extern "system" fn sync_cache(
     _address: u64,
     _size: u64,
 ) -> u32 {
+    counts::count(Counted::Calls, 1);
     if with_scopes() {
         scopes::synced(false);
+        counts::count(Counted::Dropped, 1);
         return 0;
     }
+    counts::count(Counted::Uav, 1);
     unsafe { wait_for_every_access(this) };
     0
 }
@@ -530,10 +551,13 @@ pub unsafe extern "system" fn sync_wait(
     _address: u64,
     _size: u64,
 ) -> u32 {
+    counts::count(Counted::Calls, 1);
     if !with_scopes() {
+        counts::count(Counted::Uav, 1);
         unsafe { wait_for_every_access(this) };
         return 0;
     }
+    counts::count(Counted::Full, 1);
     let waited = |this| unsafe { scopes_now(this, &[scopes::FULL]) };
     unsafe { super::thin::write(this, waited) };
     scopes::synced(true);
@@ -559,6 +583,8 @@ pub unsafe extern "system" fn barrier_groups(
         return;
     }
     if !with_scopes() {
+        counts::count(Counted::Calls, 1);
+        counts::count(Counted::Uav, 1);
         unsafe { wait_for_every_access(this) };
         return;
     }

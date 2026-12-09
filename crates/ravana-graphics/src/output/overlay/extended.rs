@@ -44,8 +44,8 @@ use super::panel::{
 };
 use super::screen::Screen;
 use super::told::{
-    Asked, Detail, Drops, Fed, Holds, KeptHeaps, Pacing, Queued, Queues, Rays, Scratch, Sends,
-    Staged, Staging, Standing, States, Sweep, Told, WHY_NAMES,
+    Asked, Barriers, Detail, Drops, Fed, Holds, KeptHeaps, Pacing, Queued, Queues, Rays, Scratch,
+    Sends, Staged, Staging, Standing, States, Sweep, Told, WHY_NAMES,
 };
 use crate::output::costs::PARTS;
 use crate::video::VideoMemory;
@@ -89,9 +89,13 @@ const CONSOLE_LONG_MS: f64 = 0.5;
 /// the work off the line, and the ray tracing, which goes first.
 const RANKS: [u8; 9] = [1, 2, 3, 4, 5, 6, 7, 8, 9];
 
-/// The picture group's rank: the first to go, before the ray tracing, as
-/// it tells where frames go rather than what holds one up.
-const PICTURE_RANK: u8 = 10;
+/// The barrier group's rank: it goes before the ray tracing, after the
+/// picture.
+const BARRIERS_RANK: u8 = 10;
+
+/// The picture group's rank: the first to go, as it tells where frames go
+/// rather than what holds one up.
+const PICTURE_RANK: u8 = 11;
 
 /// The submission line's thread's time by the kind of job, in its line's
 /// order, then its other work: the name inside the bar and the colour.
@@ -250,6 +254,58 @@ fn milliseconds(ms: f64, colour: Colour) -> Vec<Span> {
 /// `mb` megabytes to a tenth and `ms` milliseconds after it, dim.
 fn traffic_value(mb: f64, ms: f64) -> Vec<Span> {
     value(&format!("{mb:.1}"), VALUE, &format!(" MB · {ms:.1} MS"))
+}
+
+/// Adds the title's barriers per frame, `title`: calls with the PC barrier
+/// calls recorded for them, UAV waits, transitions, full and aliasing
+/// barriers, calls merged and entries dropped, held barriers that met a
+/// state call with the calls merged into them after it, and the GPU time at
+/// barriers when the card-time stamps are on.
+fn barriers(panel: &mut Panel, title: &Barriers) {
+    panel.heading("BARRIERS");
+    let whole = |figure: f64| super::status::thousands(count(figure));
+    panel.row(
+        "TITLE CALLS",
+        value(
+            &whole(title.calls),
+            VALUE,
+            &format!(" A FRAME · {} RECORDED", whole(title.recorded)),
+        ),
+    );
+    panel.row("UAV WAITS", value(&whole(title.uav), VALUE, ""));
+    panel.row("TRANSITIONS", value(&whole(title.transitions), VALUE, ""));
+    panel.row(
+        "FULL",
+        value(
+            &whole(title.full),
+            VALUE,
+            &format!(" · {} ALIASING", whole(title.aliasing)),
+        ),
+    );
+    panel.row(
+        "MERGED",
+        value(
+            &whole(title.merged),
+            VALUE,
+            &format!(" · {} DROPPED", whole(title.dropped)),
+        ),
+    );
+    panel.row(
+        "STATE IN BETWEEN",
+        value(
+            &whole(title.after_state),
+            VALUE,
+            &format!(" · {} MERGED ACROSS", whole(title.past_state)),
+        ),
+    );
+    let gpu = title.gpu.map_or_else(dash, |(between, first)| {
+        value(
+            &format!("{between:.2}"),
+            VALUE,
+            &format!(" MS · {first:.2} BEFORE WORK"),
+        )
+    });
+    panel.row("GPU AT BARRIERS", gpu);
 }
 
 /// `milliwatts` in whole watts.
@@ -1090,6 +1146,10 @@ pub(super) fn panel(figures: &Figures, beside: &[String]) -> Panel {
         &second,
         (told.states, told.staged, told.scratch),
     );
+    if let Some(title) = told.barriers {
+        panel.rank(BARRIERS_RANK);
+        barriers(&mut panel, &title);
+    }
     if let Some(structures) = told.rays {
         panel.rank(RANKS[8]);
         rays(&mut panel, &structures, told.pacing);
@@ -1438,10 +1498,10 @@ mod tests {
     }
 
     /// The groups go in their order when the panel must be shorter: the
-    /// picture first, then the ray tracing, the work off the line, the
-    /// traffic, the draws, the two queues, what held a frame, the line, the
-    /// card's clocks and the memory, never the frame's split nor Ravana's
-    /// name.
+    /// picture first, then the barriers, the ray tracing, the work off the
+    /// line, the traffic, the draws, the two queues, what held a frame, the
+    /// line, the card's clocks and the memory, never the frame's split nor
+    /// Ravana's name.
     #[test]
     fn ranks_its_groups() {
         let panel = panel(&told_figures(), &[]);
@@ -1454,12 +1514,17 @@ mod tests {
             "TRAFFIC",
             "HELD",
             "DRAWS",
+            "BARRIERS",
             "RT STRUCTURES",
             "PICTURE",
         ];
         assert_eq!(titles(&panel), all);
-        assert_eq!(panel.least_useful(), 10);
-        assert_eq!(titles(&panel.without(10)), all[..9]);
+        assert_eq!(panel.least_useful(), 11);
+        assert_eq!(titles(&panel.without(11)), all[..10]);
+        assert_eq!(
+            titles(&panel.without(10)),
+            [&all[..8], &all[9..10]].concat()
+        );
         assert_eq!(titles(&panel.without(9)), all[..8]);
         assert_eq!(
             titles(&panel.without(8)),
@@ -1496,6 +1561,29 @@ mod tests {
             Some(Row::Foot { left, .. }) if joined(left) == ravana_core::panel::BRAND
         ));
         assert_eq!(joined(right_of(&shortest, "FRAME TIME")), "40.0 MS");
+    }
+
+    /// The barrier group shows the title's calls with the PC calls
+    /// recorded, each kind, merged and dropped, the held barriers a state
+    /// call released, and the GPU time at barriers when stamped.
+    #[test]
+    fn shows_the_title_s_barriers() {
+        let shown = panel(&told_figures(), &[]);
+        let read = |title: &str| joined(right_of(&shown, title));
+        assert_eq!(read("TITLE CALLS"), "655 A FRAME · 512 RECORDED");
+        assert_eq!(read("UAV WAITS"), "410");
+        assert_eq!(read("TRANSITIONS"), "61");
+        assert_eq!(read("FULL"), "23 · 0 ALIASING");
+        assert_eq!(read("MERGED"), "130 · 140 DROPPED");
+        assert_eq!(read("STATE IN BETWEEN"), "37 · 21 MERGED ACROSS");
+        assert_eq!(read("GPU AT BARRIERS"), "1.98 MS · 0.31 BEFORE WORK");
+        let mut unstamped = told_figures();
+        if let Some(title) = unstamped.told.barriers.as_mut() {
+            title.gpu = None;
+        }
+        let unstamped = panel(&unstamped, &[]);
+        assert_eq!(joined(right_of(&unstamped, "GPU AT BARRIERS")), "-");
+        assert!(!titles(&panel(&figures(), &[])).contains(&String::from("BARRIERS")));
     }
 
     /// FED COPIES shows the copies uploaded per frame after merging, then

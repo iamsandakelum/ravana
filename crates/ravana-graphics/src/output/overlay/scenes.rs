@@ -19,9 +19,9 @@ use super::screen::Screen;
 use super::sheets::Output;
 use super::status::{self, History, Sources};
 use super::told::{
-    Asked, AudioWork, Closes, Console, Detail, Drops, Fed, Holds, KeptHeaps, Landings, Pacing,
-    Passes, Queued, Queues, Rays, Relay, Scratch, Sends, Staged, Staging, Standing, States, Sweep,
-    Told, Watch,
+    Asked, AudioWork, Barriers, Closes, Console, Detail, Drops, Fed, Holds, KeptHeaps, Landings,
+    Pacing, Passes, Queued, Queues, Rays, Relay, Scratch, Sends, Staged, Staging, Standing, States,
+    Sweep, Told, Watch,
 };
 use crate::output::costs::{PARTS, Part};
 use crate::output::shapes::{Plane, Shapes};
@@ -98,6 +98,21 @@ const QUEUED_TOLD: Queued = Queued {
     call_ms: 0.8,
 };
 
+/// The title's barriers the scenes show, with the GPU time at them.
+const BARRIERS_TOLD: Barriers = Barriers {
+    calls: 655.0,
+    uav: 410.0,
+    transitions: 61.0,
+    aliasing: 0.0,
+    full: 23.0,
+    merged: 130.0,
+    dropped: 140.0,
+    recorded: 512.0,
+    after_state: 37.0,
+    past_state: 21.0,
+    gpu: Some((1.98, 0.31)),
+};
+
 /// What the lines beside the meter's told: most spans covered by the
 /// questions asked ahead, a fifth of the runs on the second queue, a
 /// hold's workers making pipelines, slots on their old pictures, streamed
@@ -129,6 +144,7 @@ pub(super) const fn told() -> Told {
             taken: 9_858.0,
             sent: 1_903.0,
         }),
+        barriers: Some(BARRIERS_TOLD),
         holds: Some(Holds { held: 14.0 }),
         standing: Some(Standing {
             shown: 0.0,
