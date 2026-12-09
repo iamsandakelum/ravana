@@ -7,11 +7,12 @@
 //! blocks only the lanes the guard holds in, and in bounds, enter; a float
 //! maximum or minimum is a compare-exchange loop, as the host has no float
 //! atomic on shared memory. `ds_swizzle_b32` and
-//! `ds_bpermute_b32` read other lanes instead; `s_barrier` waits for the
-//! group, fencing what it shares.
+//! `ds_bpermute_b32` read other lanes instead, a back-permute in a wave of
+//! 64 lanes within the lane's own half, as RDNA2 permutes; `s_barrier`
+//! waits for the group, fencing what it shares.
 
 use super::attempt::Attempt;
-use super::halves::Halves;
+use super::halves::HALF;
 use super::options::LowerSwitches;
 use super::quad::swizzle_lanes;
 use super::shuffle::Read;
@@ -47,9 +48,6 @@ const ALLOCATION: u16 = 9;
 
 /// The bits of a message's id in `s_sendmsg`'s immediate.
 const MESSAGE_ID: u16 = 0xF;
-
-/// Why a permute across the two host waves of a console wave is refused.
-const ACROSS: &str = "a lane permute across two host waves";
 
 /// How many instructions down a place's making is looked into.
 const MAKING: u32 = 16;
@@ -641,20 +639,27 @@ impl Attempt<'_> {
     }
 
     /// Lowers `ds_bpermute_b32`: the data VGPR's value in the lane the
-    /// address plus the offset names in bytes, modulo the wave, 0 from a
-    /// lane the console holds inactive, under the guard.
+    /// address plus the offset names in bytes, within the lane's own half
+    /// of 32 lanes, as RDNA2 permutes a wave of 64, 0 from a lane the
+    /// console holds inactive, under the guard. A console wave run as two
+    /// host waves so reads its own host wave, and its halves never
+    /// exchange for it.
     fn bpermute(&mut self, op: &Op, memory: &Memory) -> Result<(), &'static str> {
         self.lanes_allowed()?;
-        if self.halves.as_ref().is_some_and(Halves::exchanging) {
-            return Err(ACROSS);
-        }
         let address = self.dword(op, memory.address[0].ok_or(OPERATION)?, 0)?;
         let value = self.dword(op, memory.data.ok_or(OPERATION)?, 0)?;
         let offset = self.int(Self::single_offset(memory));
         let byte = self.binary(Binary::Add, address, offset);
         let two = self.int(2);
         let lane = self.binary(Binary::LShr, byte, two);
-        let source = self.masked(lane, self.wave - 1);
+        let within = self.masked(lane, HALF - 1);
+        let source = if self.wave > HALF {
+            let own = self.lane_index();
+            let half = self.masked(own, HALF);
+            self.binary(Binary::Or, half, within)
+        } else {
+            within
+        };
         self.lane_result(op, value, source)
     }
 

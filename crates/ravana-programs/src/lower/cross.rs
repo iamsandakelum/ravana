@@ -97,14 +97,13 @@ pub(super) fn reads_console_lanes(op: &Op) -> bool {
 
 /// Whether `op` ties the two halves of a console wave of 64 lanes run as
 /// two host waves: a count of a mask's lanes below the lane, a lane read
-/// or write, or a permute through the data share. Swizzles, permlanes and
-/// DPP reads stay within a half.
+/// or write, or a forward permute through the data share. Swizzles,
+/// back-permutes, permlanes and DPP reads stay within a half.
 pub(super) fn crosses_halves(op: &Op) -> bool {
     let name = op.machine.name();
     name.starts_with("v_mbcnt")
         || matches!(name, "v_readlane_b32" | "v_writelane_b32")
         || name.starts_with("ds_permute")
-        || name.starts_with("ds_bpermute")
 }
 
 /// What a mesh program's first-lane read takes where no exact form serves
