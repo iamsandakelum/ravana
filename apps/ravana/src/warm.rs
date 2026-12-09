@@ -3914,7 +3914,7 @@ pub(crate) mod tests {
         assert_eq!(about(Duration::from_secs(18)), "18 s");
         assert_eq!(about(Duration::from_secs(80)), "1 min");
         assert_eq!(about(Duration::from_secs(211)), "4 min");
-        assert_eq!(about(Duration::from_secs(3_900)), "1 h 5 min");
+        assert_eq!(about(Duration::from_mins(65)), "1 h 5 min");
     }
 
     /// Once the shaders are translated, the same graph shows the builders
