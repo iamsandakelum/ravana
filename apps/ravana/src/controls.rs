@@ -546,7 +546,7 @@ pub(crate) mod tests {
         let file = folder.path().join("ravana.toml");
         std::fs::write(
             &file,
-            "[controls.on_foot]\nsprint = [\"Space\"]\ncover = [\"F1\"]\n",
+            "[controls.on_foot]\nsprint = [\"Space\"]\ncover = [\"F1\"]\njump = [\"Space\"]\n",
         )
         .unwrap();
         let error = table(&config(&file), false).unwrap_err();
@@ -556,18 +556,18 @@ pub(crate) mod tests {
             mistakes.rows,
             vec![
                 (
-                    Some((2, 11)),
-                    String::from("Space does two things in on_foot: sprint and jump")
-                ),
-                (
                     Some((3, 10)),
                     String::from("F1 is Ravana's own key and cannot be bound")
+                ),
+                (
+                    Some((4, 9)),
+                    String::from("Space does two things in on_foot: sprint and jump")
                 ),
             ]
         );
         let lines = crate::stopped::sheet("run", &error, Duration::ZERO, false).lines();
         assert!(lines.contains(&String::from(
-            "× line 2      column 11: Space does two things in on_foot: sprint and jump"
+            "× line 4      column 9: Space does two things in on_foot: sprint and jump"
         )));
         assert!(lines.contains(&String::from(
             "× line 3      column 10: F1 is Ravana's own key and cannot be bound"
@@ -580,8 +580,8 @@ pub(crate) mod tests {
         assert!(said.starts_with("[controls] in "), "{said}");
         assert!(
             said.ends_with(
-                "has mistakes:\n  line 2, column 11: Space does two things in on_foot: sprint and \
-                 jump\n  line 3, column 10: F1 is Ravana's own key and cannot be bound"
+                "has mistakes:\n  line 3, column 10: F1 is Ravana's own key and cannot be bound\n  \
+                 line 4, column 9: Space does two things in on_foot: sprint and jump"
             ),
             "{said}"
         );

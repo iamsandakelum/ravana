@@ -144,6 +144,9 @@ fn with_seen(mut controls: Controls) -> Controls {
 pub(crate) fn apply(controls: Controls) -> Result<(u64, usize), Vec<Problem>> {
     let mut applied = APPLIED.lock().unwrap_or_else(PoisonError::into_inner);
     let table = Table::build(&with_seen(controls.clone()))?;
+    for taken in table.taken() {
+        tracing::info!(target: "input", "{taken}");
+    }
     let changes = table.changes();
     let generation = bindings::publish(table);
     *applied = Some(controls);
