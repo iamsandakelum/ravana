@@ -978,6 +978,38 @@ fn reports_take_the_slot_below_the_null_slot() {
     }
 }
 
+/// Where programs report their events, a view heap keeps the slot two
+/// below its null slot for the view they land in, and the slot past it, on
+/// a capped card or not and whatever else it keeps: the scratch starts
+/// where it did and ends short of them, the mirrored slots and the heap as
+/// they were; a heap whose scratch ends below them keeps it whole.
+#[test]
+fn events_take_the_slot_two_below_the_null_slot() {
+    use ravana_programs::emit::binding::events_slot;
+    for (null, twins) in [(999_999, false), (2_097_151, false), (2_097_151, true)] {
+        for count in [1_000, 900_000, 2_000_000, u32::MAX] {
+            let laid = view_sizing(count, Some(null), twins, None);
+            let reported = laid.keeping_report();
+            for (from, kept) in [
+                (laid, laid.keeping_events(null)),
+                (reported, reported.keeping_events(null)),
+            ] {
+                assert_eq!(
+                    (kept.slots, kept.mirrored, kept.cut, kept.ring),
+                    (laid.slots, laid.mirrored, laid.cut, laid.ring)
+                );
+                assert_eq!(
+                    kept.ring + kept.scratch,
+                    (from.ring + from.scratch).min(events_slot(null)),
+                    "{null} {twins} {count}"
+                );
+            }
+        }
+    }
+    let small = view_sizing(1_000, Some(2_097_151), false, None);
+    assert_eq!(small.keeping_events(2_097_151), small);
+}
+
 /// A stride table holds a word for every index a program may read: 2^21
 /// for a capped heap of a million slots, every slot of a larger heap.
 #[test]
