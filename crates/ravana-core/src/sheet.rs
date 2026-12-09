@@ -83,9 +83,42 @@ pub enum Row {
     /// Free pieces with a detail quietly on their right, such as a setting
     /// and what it comes to.
     Line(Under),
+    /// A mark, a name, a cell for each worker in the graphic column, and
+    /// text after it, on the columns of the status rows.
+    Workers {
+        /// Its mark.
+        mark: Mark,
+        /// Its name: lower case, eleven columns at most.
+        name: String,
+        /// A cell for each worker, filled or empty, in its tone.
+        cells: Vec<Piece>,
+        /// The most workers a row of its kind shows, which sets the size
+        /// of its cells.
+        span: usize,
+        /// Its text.
+        text: Vec<Piece>,
+    },
 }
 
 impl Row {
+    /// A row of workers: `mark`, `name`, a cell for each worker in
+    /// `cells`, sized for `span` workers, and `text`.
+    pub fn workers(
+        mark: Mark,
+        name: &str,
+        cells: Vec<Piece>,
+        span: usize,
+        text: Vec<Piece>,
+    ) -> Self {
+        Self::Workers {
+            mark,
+            name: name.to_owned(),
+            cells,
+            span,
+            text,
+        }
+    }
+
     /// A status row: `mark`, `name` and `text`.
     pub fn status(mark: Mark, name: &str, text: Vec<Piece>) -> Self {
         Self::Status {
@@ -160,7 +193,7 @@ impl Row {
                 text,
                 detail: detail.to_owned(),
             }),
-            Self::Item { .. } | Self::Text(_) | Self::Line(_) => {}
+            Self::Item { .. } | Self::Text(_) | Self::Line(_) | Self::Workers { .. } => {}
         }
         self
     }
@@ -179,9 +212,10 @@ impl Row {
     /// Its mark; `None` for free pieces and lines.
     pub fn mark(&self) -> Option<Mark> {
         match self {
-            Self::Status { mark, .. } | Self::Timed { mark, .. } | Self::Item { mark, .. } => {
-                Some(*mark)
-            }
+            Self::Status { mark, .. }
+            | Self::Timed { mark, .. }
+            | Self::Item { mark, .. }
+            | Self::Workers { mark, .. } => Some(*mark),
             Self::Text(_) | Self::Line(_) => None,
         }
     }
@@ -843,6 +877,15 @@ fn row_lines(row: &Row, inner: usize, palette: &Palette) -> Vec<String> {
         }
         Row::Text(pieces) => text_lines(pieces, inner, palette),
         Row::Line(line) => under(std::slice::from_ref(line), 0, inner, palette),
+        Row::Workers {
+            mark,
+            name,
+            cells,
+            span,
+            text,
+        } => vec![panel::workers_row(
+            *mark, name, cells, *span, text, inner, palette,
+        )],
     }
 }
 
@@ -1078,6 +1121,22 @@ fn row_text(row: &Row) -> Vec<String> {
         ),
         Row::Text(pieces) => (text_of(pieces), 0, &[]),
         Row::Line(Under { text, detail }) => (with_detail(text_of(text), detail), 0, &[]),
+        Row::Workers {
+            mark,
+            name,
+            cells,
+            text,
+            ..
+        } => (
+            format!(
+                "{} {name:<NAME_TEXT$} {}  {}",
+                mark.glyph(),
+                text_of(cells),
+                text_of(text)
+            ),
+            NAME,
+            &[],
+        ),
     };
     std::iter::once(trimmed(&line))
         .chain(more.iter().map(|line| {
@@ -1336,6 +1395,11 @@ mod tests {
                     &[]
                 }
                 Row::Line(line) => std::slice::from_ref(line),
+                Row::Workers { cells, text, .. } => {
+                    add(cells);
+                    add(text);
+                    &[]
+                }
             };
             for line in more {
                 add(&line.text);
@@ -1454,7 +1518,7 @@ mod tests {
             .flat_map(|block| block.holds.rows())
             .map(|row| match row {
                 Row::Status { more, .. } | Row::Timed { more, .. } => 1 + more.len(),
-                Row::Item { .. } | Row::Text(_) | Row::Line(_) => 1,
+                Row::Item { .. } | Row::Text(_) | Row::Line(_) | Row::Workers { .. } => 1,
             })
             .sum();
         let parts = 1 + 1 + sheet.blocks.len() + 1;

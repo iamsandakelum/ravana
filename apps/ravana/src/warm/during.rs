@@ -31,7 +31,7 @@ use ravana_core::switches::{Flag, Rule};
 use ravana_sys::power::PowerSource;
 
 use super::{
-    ARCHIVE, BOOK_FOLDER, BOOK_PIPELINES, Card, Mode, Options, Order, Places, SAMPLER_ORDER,
+    ARCHIVE, BOOK_FOLDER, BOOK_PIPELINES, Card, LINES, Mode, Options, Order, Places, SAMPLER_ORDER,
     WARMING, WORDS, Work, book_records, book_source, fingerprint, mark_rt_cores, marks_of, names,
     pending_of, plans, runtime_fingerprint, shipped, stages, structures_kept, taken_keys,
     with_runtime, with_structures,
@@ -346,8 +346,8 @@ fn during_way(ready: &Ready, way: &Way, quiet: &Quiet) -> Result<Vec<(String, u6
     let fingerprint = fingerprint(game, translator, &book_source(SAMPLER_ORDER.on()), card);
     let (marks, (done, bad)) = marks_of(&folder, &fingerprint, false);
     let specs: Vec<Spec> = shipped.iter().map(|plan| plan.source.stage).collect();
-    let (progress, _watch) = Progress::silent(WORDS, "", Vec::new(), &stages(&specs, false), 3);
-    let lines = [progress.line(0), progress.line(1), progress.line(2)];
+    let (progress, _watch) = Progress::silent(WORDS, "", Vec::new(), &stages(&specs, false), LINES);
+    let lines = [progress.line(0), progress.line(1)];
     let places = Places::of(shipped.len(), false);
     let named = names::key_of(game, card, SAMPLER_ORDER.on());
     let asked = Order::read(&folder).asked;

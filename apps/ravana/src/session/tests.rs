@@ -13,6 +13,7 @@ use ravana_core::panel::{
 };
 use ravana_core::progress::{Glance, Progress, Spec, Unit};
 use ravana_core::relay::{Event, Level, Record, Tick};
+use ravana_core::sheet::Row;
 use ravana_core::vitals::bucket;
 
 use super::catalogue::{self, KEYS, Meaning};
@@ -21,6 +22,7 @@ use super::model::{Above, Header, Lines, Mark, Model, Phase, Sample, Step, Taken
 use super::render::{View, above, above_lines, render};
 use super::{Drawn, Options, WIPE};
 use crate::guard::WIDEST;
+use crate::warm::tests::{Moment, lines_at};
 use crate::words::FIX;
 
 /// Bytes in a gibibyte.
@@ -378,26 +380,51 @@ const WARM_STAGES: [Spec; 7] = [
     warm_stage("library", Unit::Items, "kept", "after the pipelines"),
 ];
 
-/// The run's panel 30 seconds into a warm before play that translates the
-/// shaders and builds the game's compute pipelines at the same time. Its
-/// stages come from the warm's watch, as the painter takes them, and its
-/// lines are the translation's and the builders' as the warm writes them.
-fn warming_sample() -> Model {
+/// The run's panel at `moment` of a warm before play that translates
+/// the shaders first and then builds the pipelines. Its stages come from
+/// the warm's watch, as the painter takes them, each set as the warm sets
+/// it, and its lines are those the warm writes at that moment.
+fn warm_moment(moment: Moment) -> Model {
     let (progress, watch) = Progress::silent("", "", Vec::new(), &WARM_STAGES, 0);
-    let shaders = progress.stage(0);
+    let stage = |place: usize| progress.stage(place);
+    let (shaders, pipelines) = (stage(0), stage(5));
+    shaders.rate_elsewhere();
     shaders.begin(26_503);
-    shaders.reach(14_207);
-    let compute = progress.stage(1);
-    compute.begin(2_526);
-    compute.reach(1_186);
-    progress.stage(3).kept(2_526);
-    let book = progress.stage(4);
-    book.begin(48_339_763);
-    book.reach(48_339_763);
-    book.finish();
-    let mut glances = watch.snapshot();
-    glances[0].rate = Some(202.0);
-    glances[1].rate = Some(5.8);
+    pipelines.begin(9_184);
+    pipelines.reach(7_674);
+    pipelines.ready(7_674);
+    if moment == Moment::Translating {
+        shaders.reach(16_816);
+        pipelines.hold("to build", "waiting for the shaders");
+    } else {
+        shaders.reach(26_503);
+        shaders.finish();
+        for (place, count) in [(1, "1,804"), (2, "5,870")] {
+            stage(place).finish_saying(vec![
+                (Tone::Plain, String::from(count)),
+                (Tone::Quiet, String::from(" counted with the pipelines")),
+            ]);
+        }
+        stage(3).kept(9_184);
+        let book = stage(4);
+        book.begin(48_339_763);
+        book.reach(48_339_763);
+        book.finish();
+        pipelines.rate_elsewhere();
+    }
+    match moment {
+        Moment::Building => pipelines.reach(8_874),
+        Moment::Done => {
+            pipelines.reach(9_184);
+            pipelines.finish();
+            let library = stage(6);
+            library.begin(1_510);
+            library.reach(1_510);
+            library.finish();
+        }
+        Moment::Translating | Moment::Switching => {}
+    }
+    let glances = watch.snapshot();
     let mut model = Model::new(header(), Some(PANEL_VIEW));
     model.happened(Step::Prepared(at(0.3)), at(0.3));
     model.sample(
@@ -410,30 +437,24 @@ fn warming_sample() -> Model {
         },
         at(0.5),
     );
+    if moment == Moment::Done {
+        let building = [glance("pipelines", Mark::Busy, 8_874, 9_184, None)];
+        model.warming(&building, at(1.0));
+    }
     model.warming(&glances, at(1.5));
     model.warm_rows = watch.rows(&glances);
-    let line = |text: String| vec![(Tone::Plain, text)];
-    model.warm_lines = vec![
-        line(String::from(
-            "translated 14,207 of 26,503 · 202 a second · about 1:00 left",
-        )),
-        line(format!(
-            "translators {}{}  24 of 32 busy",
-            "■".repeat(24),
-            "□".repeat(8)
-        )),
-        line(String::from(
-            "built 1,186 · queued 1,340 · refused 0 · set aside 0",
-        )),
-        Vec::new(),
-        line(format!(
-            "workers {}  16 of 16 building · 13.9 GiB of commit left",
-            "■".repeat(16)
-        )),
-    ];
+    model.warm_lines = lines_at(moment);
     progress.clear();
     model
 }
+
+/// The moments of a warm before play the tests draw, by name.
+const MOMENTS: [(&str, Moment); 4] = [
+    ("translating", Moment::Translating),
+    ("switching", Moment::Switching),
+    ("building", Moment::Building),
+    ("done", Moment::Done),
+];
 
 /// Every state the tests draw, with the time each is drawn at.
 fn states() -> Vec<(&'static str, Model, Duration)> {
@@ -451,7 +472,7 @@ fn states() -> Vec<(&'static str, Model, Duration)> {
         ("closed", closed(), at(41.0)),
         ("crashed", crashed(), at(70.0)),
         ("quiet", readme_sample(), at(40.0)),
-        ("warming", warming_sample(), at(30.0)),
+        ("warming", warm_moment(Moment::Building), at(30.0)),
     ]
 }
 
@@ -1286,15 +1307,15 @@ fn warm_lines_sit_under_the_pipelines_row() {
     ];
     model.warming(&building, at(1.5));
     model.warm_lines = vec![
-        vec![
+        Row::text(vec![
             (Tone::Quiet, String::from("built ")),
             (Tone::Done, String::from("143")),
             (Tone::Quiet, String::from(" · queued 2,171")),
-        ],
-        vec![
+        ]),
+        Row::text(vec![
             (Tone::Quiet, String::from("workers ")),
             (Tone::Plain, String::from("3 of 16 building")),
-        ],
+        ]),
     ];
     let detailed = draw(&model, at(30.0), 81, 40, &PLAIN);
     let row = detailed
@@ -1318,101 +1339,144 @@ fn warm_lines_sit_under_the_pipelines_row() {
     );
 }
 
-/// While the warm before play runs, the run's panel shows each of its
-/// stages as `ravana warm` draws them, with its bar, in place of the one
-/// pipelines row. Each of its lines follows across the panel: the
-/// translation's counts and workers, then the builders' counts and
-/// workers. The status rows grow to hold them down to the README's height.
-/// A lower console leaves out the stages done or waiting first, then the
-/// lines, and the panel keeps the console's height at every height. Once
-/// warmed, the stages and lines are gone.
+/// The run's panel shows the warm before play as `ravana warm` draws it,
+/// one phase after the other. While the shaders are translated, the
+/// pipelines wait for them with what is ready and what is left to build,
+/// and the one workers graph shows the translators. Then the same graph
+/// turns to the builders on the same columns, first starting, then
+/// building, while the pipelines' row counts the work now beside what was
+/// ready. Done, the graph is gone. Stages with nothing of their own to do
+/// say so, and no row shows a zero rate or a time of 0.0 s. The panel
+/// fills every console from 18 to 80 rows. The workers graph stays on the
+/// lowest of them, and the pipelines' counts stay from 20 rows while the
+/// shaders are translated.
 #[test]
-fn warm_stages_show_as_the_warm_draws_them() {
-    let mut model = warming_sample();
+fn the_warm_shows_one_phase_after_the_other() {
     let now = at(30.0);
-    let stage = |drawn: &[String], name: &str| {
-        let name = format!(" {name:<12}");
-        drawn
-            .iter()
-            .any(|row| row.chars().skip(3).collect::<String>().starts_with(&name))
-    };
-    let lines = [
-        String::from("translated 14,207 of 26,503 · 202 a second · about 1:00 left"),
-        format!(
-            "translators {}{}  24 of 32 busy",
-            "■".repeat(24),
-            "□".repeat(8)
-        ),
-        String::from("built 1,186 · queued 1,340 · refused 0 · set aside 0"),
-        format!(
-            "workers {}  16 of 16 building · 13.9 GiB of commit left",
-            "■".repeat(16)
-        ),
-    ];
-    let line = |drawn: &[String], text: &str| {
-        drawn
-            .iter()
-            .any(|row| row.starts_with(&format!("│ {text} ")))
-    };
-    for rows in [ROWS, 30, 40] {
-        let drawn = draw(&model, now, 81, rows, &PLAIN);
-        for spec in &WARM_STAGES {
+    let mut columns = Vec::new();
+    for (name, moment) in MOMENTS {
+        let model = warm_moment(moment);
+        let drawn = draw(&model, now, 121, 40, &PLAIN);
+        let wide = drawn.join("\n");
+        assert!(
+            !wide.contains(" 0/s") && !wide.contains(" 0.0 s"),
+            "{name}: {wide}"
+        );
+        for (start, part) in shown_at(moment) {
             assert!(
-                stage(&drawn, spec.name),
-                "{rows}: {}: {drawn:#?}",
-                spec.name
+                has_row(&drawn, start, part),
+                "{name}: {start}{part}: {wide}"
             );
         }
-        for text in &lines {
-            assert!(line(&drawn, text), "{rows}: {text}: {drawn:#?}");
+        if let Some(line) = drawn.iter().find(|line| line.contains(" busy ·")) {
+            columns.push(column(line, " busy"));
         }
+        fills_every_height(name, moment, &model, now);
     }
-    let low = draw(&model, now, 81, 24, &PLAIN);
-    for name in ["shaders", "compute"] {
-        assert!(stage(&low, name), "{name}: {low:#?}");
-    }
-    assert!(!stage(&low, "book"), "{low:#?}");
-    for text in &lines {
-        assert!(line(&low, text), "{text}: {low:#?}");
-    }
-    for rows in LOWEST..=80 {
-        let drawn = draw(&model, now, 81, rows, &PLAIN);
-        assert_eq!(drawn.len(), rows - 1, "{rows}: {drawn:#?}");
-        assert!(
-            drawn.iter().all(|row| visible_width(row) == 80),
-            "{rows}: {drawn:#?}"
-        );
-    }
-    model.happened(Step::Warmed(2_526, 2_526), at(60.0));
-    let after = draw(&model, at(61.0), 81, 40, &PLAIN);
+    assert_eq!(columns.len(), 3);
     assert!(
-        !after.iter().any(|row| row.contains("translators")),
-        "{after:#?}"
+        columns.windows(2).all(|pair| pair[0] == pair[1]),
+        "{columns:?}"
     );
-    assert!(!stage(&after, "compute"), "{after:#?}");
 }
 
-/// The run's panel during the warm before play, written out to look at by
-/// eye: with `RAVANA_PREVIEW_DIR` set, each is written there as
-/// `run-warm-<columns>x<rows>.txt` without colour, at the README's 81 by
-/// 29 and 81 by 40, a usual 121 by 30, the widest, a low 81 by 24 and the
-/// lowest.
+/// Rows the run's panel shows at `moment` of the warm before play, 121
+/// columns wide: how each starts, and a part of it.
+fn shown_at(moment: Moment) -> [(&'static str, &'static str); 3] {
+    match moment {
+        Moment::Translating => [
+            ("│ · compute ", "after the shaders"),
+            (
+                "│ · pipelines ",
+                "7,674 ready · 1,510 to build · waiting for the shaders",
+            ),
+            ("│ ● translating ", "32 of 32 busy · 16,816 of 26,503"),
+        ],
+        Moment::Switching => [
+            ("│ √ compute ", "1,804 counted with the pipelines"),
+            ("│ ● pipelines ", "7,674 ready · 0 of 1,510 built"),
+            ("│ ● building ", " 0 of 24 busy · starting"),
+        ],
+        Moment::Building => [
+            ("│ √ compute ", "1,804 counted with the pipelines"),
+            ("│ ● pipelines ", "7,674 ready · 1,200 of 1,510 built"),
+            (
+                "│ ● building ",
+                "24 of 24 busy · 1,200 of 1,510 built · 6/s",
+            ),
+        ],
+        Moment::Done => [
+            ("│ √ compute ", "1,804 counted with the pipelines"),
+            ("│ √ pipelines ", "7,674 ready · 1,510 built"),
+            ("│ √ library ", "1,510 kept"),
+        ],
+    }
+}
+
+/// `model`, the run's panel at `moment` of the warm before play, `name`d,
+/// fills every console 81 columns wide from `LOWEST` to 80 rows at `now`.
+/// Its workers graph stays on each while a phase runs, and the pipelines'
+/// counts stay from 20 rows while the shaders are translated.
+fn fills_every_height(name: &str, moment: Moment, model: &Model, now: Duration) {
+    for rows in LOWEST..=80 {
+        let drawn = draw(model, now, 81, rows, &PLAIN);
+        assert_eq!(drawn.len(), rows - 1, "{name} {rows}: {drawn:#?}");
+        assert!(
+            drawn.iter().all(|row| visible_width(row) == 80),
+            "{name} {rows}: {drawn:#?}"
+        );
+        assert_eq!(
+            drawn.iter().any(|line| line.contains(" busy ·")),
+            moment != Moment::Done,
+            "{name} {rows}: {drawn:#?}"
+        );
+        if moment == Moment::Translating && rows >= 20 {
+            assert!(
+                has_row(&drawn, "│ · pipelines ", "7,674 ready"),
+                "{name} {rows}: {drawn:#?}"
+            );
+        }
+    }
+}
+
+/// Whether one of the `drawn` lines starts with `start` and holds `part`.
+fn has_row(drawn: &[String], start: &str, part: &str) -> bool {
+    drawn
+        .iter()
+        .any(|line| line.starts_with(start) && line.contains(part))
+}
+
+/// The column, counted in characters, where `word` first starts in `line`.
+fn column(line: &str, word: &str) -> Option<usize> {
+    line.char_indices()
+        .position(|(at, _)| line[at..].starts_with(word))
+}
+
+/// The run's panel at each moment of the warm before play, written out
+/// to look at by eye: with `RAVANA_PREVIEW_DIR` set, each is written there
+/// as `run-warm-<moment>-<columns>x<rows>.txt` without colour, at the
+/// README's 81 by 29 and 81 by 40, a usual 121 by 30, a wider 141 by 40,
+/// the widest, a low 81 by 24 and the lowest.
 #[test]
 fn previews_the_warm_in_the_run_panel() {
     let Some(folder) = std::env::var_os("RAVANA_PREVIEW_DIR").map(std::path::PathBuf::from) else {
         return;
     };
-    let model = warming_sample();
-    for (columns, rows) in [
-        (81, ROWS),
-        (81, 40),
-        (121, 30),
-        (WIDEST + 1, 50),
-        (81, 24),
-        (81, LOWEST),
-    ] {
-        let drawn = draw(&model, at(30.0), columns, rows, &PLAIN).join("\n");
-        std::fs::write(folder.join(format!("run-warm-{columns}x{rows}.txt")), drawn).unwrap();
+    for (name, moment) in MOMENTS {
+        let model = warm_moment(moment);
+        for (columns, rows) in [
+            (81, ROWS),
+            (81, 40),
+            (121, 30),
+            (141, 40),
+            (WIDEST + 1, 50),
+            (81, 24),
+            (81, LOWEST),
+        ] {
+            let drawn = draw(&model, at(30.0), columns, rows, &PLAIN).join("\n");
+            let file = format!("run-warm-{name}-{columns}x{rows}.txt");
+            std::fs::write(folder.join(file), drawn).unwrap();
+        }
     }
 }
 

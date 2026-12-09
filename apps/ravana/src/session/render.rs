@@ -8,6 +8,8 @@ use std::time::Duration;
 
 use ravana_core::logging;
 use ravana_core::panel::{self, BRAND, LOWEST, NAME, Palette, Piece, Tone, continued, status_row};
+use ravana_core::progress;
+use ravana_core::sheet::Row as SheetRow;
 
 use super::FRAME;
 use super::ending::Ending;
@@ -82,7 +84,7 @@ pub(crate) fn render(view: &View<'_>) -> Vec<String> {
     let mut ending = panel::bottom(width, palette);
     let mut feed_rows = feed(view, inner, FEED);
     let mut header_rows = 3;
-    let extra = warm_extra(view.model);
+    let extra = warm_extra(view.model, inner, palette);
     let mut status_rows = status(view, inner, STATUS + extra);
     let height = |ending: &[String], header: usize, status: &[String], feed: &[String]| {
         FRAME_ROWS + ending.len() + header + status.len() + feed.len()
@@ -197,28 +199,29 @@ fn warm_shown(model: &Model) -> bool {
     model.started.is_none() && model.warming_now() && !model.stopped_early()
 }
 
-/// The rows the warm before play adds to the status rows while it runs:
-/// each of its stages past the one pipelines row it replaces, and each of
-/// its lines.
-fn warm_extra(model: &Model) -> usize {
+/// The rows the warm before play adds to the status rows while it runs,
+/// `inner` columns wide: each of its stages past the one pipelines row it
+/// replaces, and each row its lines take.
+fn warm_extra(model: &Model, inner: usize, palette: &Palette) -> usize {
     if !warm_shown(model) {
         return 0;
     }
     let stages = model.warm_rows.len().saturating_sub(1);
-    let lines = model
+    let lines: usize = model
         .warm_lines
         .iter()
-        .filter(|line| !line.is_empty())
-        .count();
+        .map(|line| progress::live(line, inner, palette).len())
+        .sum();
     stages + lines
 }
 
 /// The warm before play's status rows while it runs, each with its rank.
 /// First come its stages as its own panel draws them, or the pipelines row
-/// while no stage is known. Its lines follow, across the panel as its own
-/// panel draws them. A stage under way or in trouble ranks above the
-/// lines, and a stage done or waiting below them, so a low console leaves
-/// it out first. None while the warm does not show.
+/// while no stage is known. Its lines follow, as its own panel draws them.
+/// A low console leaves out the lowest ranked first: stages done or
+/// waiting for their turn, then its notes and a stage waiting with a part
+/// ready, then a stage under way or in trouble. The workers graph goes
+/// last. None while the warm does not show.
 fn warm_ranked(view: &View<'_>, inner: usize, cells: usize) -> Option<Vec<(u8, String)>> {
     let model = view.model;
     if !warm_shown(model) {
@@ -235,19 +238,25 @@ fn warm_ranked(view: &View<'_>, inner: usize, cells: usize) -> Option<Vec<(u8, S
             .map(|row| {
                 let rank = match row.mark {
                     Mark::Busy | Mark::Warning | Mark::Failed => 4,
+                    Mark::Waiting if row.filled.is_some_and(|filled| filled > 0.0) => 3,
                     Mark::Waiting | Mark::Done | Mark::Info => 2,
                 };
                 (rank, row.draw(inner, tick, palette))
             })
             .collect()
     };
-    ranked.extend(
-        model
-            .warm_lines
-            .iter()
-            .filter(|line| !line.is_empty())
-            .map(|line| (3, panel::fit(line, inner, palette))),
-    );
+    for line in &model.warm_lines {
+        let rank = if matches!(line, SheetRow::Workers { .. }) {
+            5
+        } else {
+            3
+        };
+        ranked.extend(
+            progress::live(line, inner, palette)
+                .into_iter()
+                .map(|drawn| (rank, drawn)),
+        );
+    }
     Some(ranked)
 }
 

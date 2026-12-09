@@ -14,7 +14,7 @@ use std::fs::File;
 use std::io::{Read as _, Write as _};
 use std::num::NonZero;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -29,7 +29,6 @@ use ravana_programs::emit::translate::HostProgram;
 use ravana_programs::isa::{self, Encoding};
 use ravana_programs::native::{self, Program, Stage};
 use ravana_sys::console::Stream;
-use ravana_sys::cpu::Priority;
 
 pub(crate) use self::show::show;
 use crate::translation::Translator;
@@ -997,17 +996,14 @@ pub(crate) fn all_kept(cache: &Path, gpu: Option<&ravana_d3d::Gpu>) -> bool {
         .is_some_and(|folder| folder.join(ALL_KEPT).is_file())
 }
 
-/// Sets the calling thread's priority; whether Windows took it.
-fn set_priority(priority: Priority) -> bool {
-    ravana_sys::cpu::set_current_thread_priority(priority).is_ok()
+/// The workers a translation runs on: one for each logical processor.
+pub(crate) fn workers() -> usize {
+    std::thread::available_parallelism().map_or(1, NonZero::get)
 }
 
 /// Translates with the runtime's translator, for this PC's card, every
 /// container of the archive at `archive` not kept under `cache` yet, on
-/// every core, counting them on `stage`. Beside work it is `behind`, its
-/// workers run at idle priority, taking only the processors that work
-/// leaves, until the flag says that work is done, and at normal priority
-/// from then on, so nothing else can hold the translation back. Once every
+/// every core, counting them on `stage`. Once every
 /// one is kept, a mark among the kept translations says so with their
 /// count, and later calls only read it and show that count kept; another
 /// translator keeps its translations in a folder of its own, where its
@@ -1022,7 +1018,6 @@ pub(crate) fn keep_all(
     archive: &Path,
     cache: &Path,
     stage: &progress::Stage,
-    behind: Option<&AtomicBool>,
     translators: Option<&Translators>,
 ) -> Result<()> {
     let Ok(gpu) = ravana_d3d::Gpu::new() else {
@@ -1046,7 +1041,7 @@ pub(crate) fn keep_all(
     let records: Vec<Record<'_>> = archive::records(&data).collect();
     stage.begin(records.len() as u64);
     let next = AtomicUsize::new(0);
-    let threads = std::thread::available_parallelism().map_or(1, NonZero::get);
+    let threads = workers();
     if let Some(translators) = translators {
         translators.workers.store(threads, Ordering::Relaxed);
     }
@@ -1056,12 +1051,7 @@ pub(crate) fn keep_all(
                 std::thread::Builder::new()
                     .stack_size(WORKER_STACK)
                     .spawn_scoped(scope, || {
-                        let mut idle = behind.is_some_and(|done| !done.load(Ordering::Acquire))
-                            && set_priority(Priority::Idle);
                         while let Some(record) = records.get(next.fetch_add(1, Ordering::Relaxed)) {
-                            if idle && behind.is_some_and(|done| done.load(Ordering::Acquire)) {
-                                idle = !set_priority(Priority::Normal);
-                            }
                             let _hand = translators.map(Translators::hand);
                             if let Ok(container) = record.unpack() {
                                 let _ = translator.translate(&container);
