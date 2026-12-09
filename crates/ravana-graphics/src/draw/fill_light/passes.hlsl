@@ -24,9 +24,10 @@
 //
 // The grid, 160 by 90 points: five float4 a point, red, green and blue,
 // each the light around the point by direction less its mean's part, then
-// the mean, the share of the sky the surface the point shows sees, and the
-// steady share the point keeps from frame to frame with the depth it
-// showed when it was kept.
+// the mean, the share of the sky the surface the point shows sees with,
+// where covered places are asked for, 1 where a ceiling stands over it,
+// and the steady share the point keeps from frame to frame with the depth
+// it showed when it was kept and its steady cover.
 //
 // Depth is reversed and infinite: a point's distance is the near plane
 // over its depth, no further than FAR_AWAY metres; the sky, where nothing
@@ -103,6 +104,10 @@
 #define FORGET 0.998
 #define HELD_LEAST 0.3
 #define FAR_LEAST 2.0
+#define WAY_STEPS 32
+#define WAY_GROWTH 1.25
+#define COVER_LEAST 0.5
+#define CEILING_FACING -0.5
 
 #define MODE_ROOM 1
 #define MODE_ALPHA 2
@@ -116,6 +121,7 @@
 #define MODE_FAR 512
 #define MODE_FLOOR 1024
 #define MODE_STEADY 2048
+#define MODE_COVER 4096
 
 #define SIGNATURE "RootConstants(num32BitConstants = 16, b0), UAV(u1), UAV(u2), DescriptorTable(UAV(u0, flags = DESCRIPTORS_VOLATILE | DATA_VOLATILE)), DescriptorTable(SRV(t0, flags = DESCRIPTORS_VOLATILE | DATA_VOLATILE)), DescriptorTable(SRV(t1, flags = DESCRIPTORS_VOLATILE | DATA_VOLATILE)), DescriptorTable(SRV(t2, flags = DESCRIPTORS_VOLATILE | DATA_VOLATILE))"
 
@@ -229,10 +235,11 @@ float3 facing_normal(int2 texel, float3 centre)
 }
 
 // The grid's four points around `at`, in grid units, that show the
-// surface at `centre` facing `normal`: their float4 summed, and the shares
-// of the sky they see, the steady ones where those are asked for, each
-// weighted by how near it lies and by how little its point stands off that
-// surface, with the weights' sum. A point on the
+// surface at `centre` facing `normal`: their float4 summed, the shares of
+// the sky they see and whether a ceiling stands over them, the steady ones
+// where those are asked for, each weighted by how near it lies and by how
+// little its point stands off that surface, with the weights' sum. A point
+// on the
 // sky counts for nothing, nor one standing off the surface by
 // SAME_SURFACE_METRES or SAME_SURFACE_SHARE of the distance, the more of the
 // two: so a thin part before the sky or a far wall takes none of their
@@ -243,6 +250,7 @@ struct Around
     float4 green;
     float4 blue;
     float sky;
+    float cover;
     float weight;
 };
 
@@ -271,6 +279,7 @@ Around around(float2 at, float3 centre, float3 normal)
         sum.green += weight * grid[first + 1];
         sum.blue += weight * grid[first + 2];
         sum.sky += weight * ((mode & MODE_STEADY) != 0 ? grid[first + 4].x : grid[first + 3].x);
+        sum.cover += weight * ((mode & MODE_STEADY) != 0 ? grid[first + 4].z : grid[first + 3].y);
         sum.weight += weight;
     }
     return sum;
@@ -637,6 +646,191 @@ float sky_seen(float3 centre, float3 normal, uint ways)
     return reached / ways;
 }
 
+// Whether the surface the picture shows at `texel`, at `there`, is a
+// ceiling: its side the picture shows faces down.
+bool ceiling_at(int2 texel, float3 there)
+{
+    return facing_normal(texel, there).y < CEILING_FACING;
+}
+
+// Whether the picture shows the point `ahead` behind a surface: inside the
+// picture, not on the sky, and further than the surface there.
+bool hidden_at(float3 ahead)
+{
+    float2 picture = float2(depth_size);
+    float2 at = seen_at(ahead);
+    if (any(at < 0.0) || any(at >= picture))
+    {
+        return false;
+    }
+    float stored = stored_at(int2(at));
+    return !on_sky(stored) && ahead.z > near_plane / max(stored, 1e-7);
+}
+
+// Whether the way from `start` along `direction` passes under a ceiling
+// between `low` metres along it, where the picture shows it, and `high`,
+// where it shows it behind a surface: that span halved six times to where
+// the way first goes behind the surface, and that surface a ceiling, at
+// least `least` metres from `start` and no further from the way there than
+// a surface may be deep, so a roof standing between the eye and a place
+// far beyond it holds none of its ways.
+bool crossed_ceiling(float3 start, float3 direction, float low, float high, float least)
+{
+    for (int k = 0; k < 6; k++)
+    {
+        float middle = 0.5 * (low + high);
+        if (hidden_at(start + direction * middle))
+        {
+            high = middle;
+        }
+        else
+        {
+            low = middle;
+        }
+    }
+    float3 crossing = start + direction * high;
+    int2 texel = int2(seen_at(crossing));
+    float3 there = point_at(texel, near_plane / max(stored_at(texel), 1e-7));
+    return length(there - crossing) <= allowed_at(crossing.z) && length(there - start) >= least
+        && ceiling_at(texel, there);
+}
+
+// How a way from `start` along `direction` ends where covered places are
+// asked for, marched finer than `marched`, at WAY_STEPS distances from
+// MARCH_FIRST metres each WAY_GROWTH times the last: -1 where it passes
+// behind a surface by no more than a surface may be deep, or under a
+// ceiling where it first goes behind one, as a roof seen from below hides
+// all that lies over it, either at least `least` metres from `start`; 1
+// where it leaves the picture through its top, at `exit`, 2 through a side
+// or the bottom, and 0 where it runs its steps out.
+int marched_under(float3 start, float3 direction, float least, out float2 exit)
+{
+    float2 picture = float2(depth_size);
+    float before = 0.0;
+    float travelled = MARCH_FIRST;
+    bool was_hidden = false;
+    exit = float2(0.0, 0.0);
+    for (int i = 0; i < WAY_STEPS; i++)
+    {
+        float3 ahead = start + direction * travelled;
+        float2 at = seen_at(ahead);
+        if (at.y < 0.0)
+        {
+            exit = at;
+            return 1;
+        }
+        if (at.x < 0.0 || at.x >= picture.x || at.y >= picture.y)
+        {
+            return 2;
+        }
+        int2 texel = int2(at);
+        float stored = stored_at(texel);
+        float surface = near_plane / max(stored, 1e-7);
+        bool hidden = !on_sky(stored) && ahead.z > surface;
+        if (hidden && ahead.z - surface <= allowed_at(surface) && length(point_at(texel, surface) - start) >= least)
+        {
+            return -1;
+        }
+        if (hidden && !was_hidden && crossed_ceiling(start, direction, before, travelled, least))
+        {
+            return -1;
+        }
+        was_hidden = hidden;
+        before = travelled;
+        travelled *= WAY_GROWTH;
+    }
+    return 0;
+}
+
+// Whether the way from `start` along `direction` reaches the sky where
+// covered places are asked for: as `reaches_sky` has it, but marched by
+// `marched_under`, so a way passing under a ceiling the picture shows over
+// the place does not.
+bool reaches_sky_under(float3 start, float3 direction)
+{
+    if (direction.z <= 0.0)
+    {
+        return false;
+    }
+    float2 vanishing = seen_at(direction);
+    if (!sky_at(vanishing))
+    {
+        return false;
+    }
+    if (vanishing.y < 0.0 && sky_remembered(direction, vanishing.x) == 0)
+    {
+        return false;
+    }
+    float2 exit;
+    int end = marched_under(start, direction, (mode & MODE_FAR) != 0 ? FAR_LEAST : 0.0, exit);
+    if (end < 0)
+    {
+        return false;
+    }
+    if (end == 1)
+    {
+        return sky_at(exit);
+    }
+    return true;
+}
+
+// Whether a ceiling stands over `start`: going straight up from it, at
+// WAY_STEPS heights from MARCH_FIRST metres each WAY_GROWTH times the
+// last, until the way leaves the picture, it passes under a ceiling at
+// least COVER_LEAST metres above `start`.
+bool ceiling_over(float3 start)
+{
+    float2 picture = float2(depth_size);
+    float3 up = float3(0.0, 1.0, 0.0);
+    float below = 0.0;
+    float rise = MARCH_FIRST;
+    bool was_hidden = false;
+    for (int i = 0; i < WAY_STEPS; i++)
+    {
+        float3 ahead = start + up * rise;
+        float2 at = seen_at(ahead);
+        if (any(at < 0.0) || any(at >= picture))
+        {
+            return false;
+        }
+        bool hidden = hidden_at(ahead);
+        if (hidden && !was_hidden && rise >= COVER_LEAST && crossed_ceiling(start, up, below, rise, COVER_LEAST))
+        {
+            return true;
+        }
+        was_hidden = hidden;
+        below = rise;
+        rise *= WAY_GROWTH;
+    }
+    return false;
+}
+
+// The share of the sky the surface at `centre` facing `normal` sees over
+// `ways` ways where covered places are asked for, and whether a ceiling
+// stands over it, 1 for covered, else 0: under a ceiling, its ways marched
+// by `marched_under`, so none passing under the ceiling counts; else as
+// `sky_seen` has it.
+float2 sky_and_cover(float3 centre, float3 normal, uint ways)
+{
+    float3 start = centre + normal * (0.05 + 0.002 * centre.z);
+    if (!ceiling_over(start))
+    {
+        return float2(sky_seen(centre, normal, ways), 0.0);
+    }
+    float3 side = normalize(cross(normal, abs(normal.y) < 0.9 ? float3(0, 1, 0) : float3(1, 0, 0)));
+    float3 other = cross(normal, side);
+    float reached = 0.0;
+    for (uint i = 0; i < ways; i++)
+    {
+        float out_by = sqrt((i + 0.5) / ways);
+        float angle = i * 2.399963;
+        float3 way = (side * cos(angle) + other * sin(angle)) * out_by + normal * sqrt(1.0 - out_by * out_by);
+        float3 away = float3(way.xy, abs(way.z));
+        reached += reaches_sky_under(start, dot(away, normal) > 0.0 ? away : way) ? 1.0 : 0.0;
+    }
+    return float2(reached / ways, 1.0);
+}
+
 // How far along `way` from `start` a surface holds it, within `reach`
 // metres: at MARCH_FIRST metres and each step MARCH_GROWTH times further,
 // the first point the picture shows behind a surface by no more than the
@@ -904,7 +1098,8 @@ float facing(float4 turned, float3 toward)
 // more than it lights the eye: near the far clamp the sky's tiles and a
 // far surface's points would otherwise lie side by side. Then the share of
 // the sky the surface the point shows sees, whole for a point on the sky,
-// of STEADY_WAYS ways where the steady share is asked for, else SKY_WAYS.
+// of STEADY_WAYS ways where the steady share is asked for, else SKY_WAYS,
+// and where covered places are asked for, whether a ceiling stands over it.
 [RootSignature(SIGNATURE)]
 [numthreads(32, 2, 1)]
 void spread_grid(uint3 node : SV_DispatchThreadID)
@@ -947,8 +1142,13 @@ void spread_grid(uint3 node : SV_DispatchThreadID)
     grid[first + 1] = float4(green / weights - light.g * heading, light.g);
     grid[first + 2] = float4(blue / weights - light.b * heading, light.b);
     uint ways = (mode & MODE_STEADY) != 0 ? STEADY_WAYS : SKY_WAYS;
-    float sky = here_sky ? 1.0 : sky_seen(here, facing_normal(shown, here), ways);
-    grid[first + 3] = float4(sky, 0.0, 0.0, 0.0);
+    float2 sky = float2(1.0, 0.0);
+    if (!here_sky)
+    {
+        float3 normal = facing_normal(shown, here);
+        sky = (mode & MODE_COVER) != 0 ? sky_and_cover(here, normal, ways) : float2(sky_seen(here, normal, ways), 0.0);
+    }
+    grid[first + 3] = float4(sky, 0.0, 0.0);
 }
 #endif
 
@@ -962,8 +1162,9 @@ void spread_grid(uint3 node : SV_DispatchThreadID)
 // so a figure or a bike standing on the ground lends the ground around it
 // none of its share; then the share the point kept moved toward that mean by
 // STEADY_RATE where the point shows a depth within STEADY_DEPTH of the one
-// kept with it, else that mean taken whole, kept with the depth it shows.
-// A point on the sky keeps the whole sky. So a way flipping between held
+// kept with it, else that mean taken whole, kept with the depth it shows;
+// the same for whether a ceiling stands over it. A point on the sky keeps
+// the whole sky and no ceiling. So a way flipping between held
 // and open as the game's jitter moves the depth from frame to frame moves
 // the share the lift reads by a small part of an eighth.
 [RootSignature(SIGNATURE)]
@@ -985,7 +1186,7 @@ void steady_sky(uint3 node : SV_DispatchThreadID)
     float3 here = view_point(shown);
     float3 normal = facing_normal(shown, here);
     float allowed = max(STEADY_SAME_METRES, STEADY_SAME_SHARE * here.z);
-    float total = 0.0;
+    float2 total = 0.0;
     float weights = 0.0;
     for (int k = 0; k < 9; k++)
     {
@@ -999,13 +1200,14 @@ void steady_sky(uint3 node : SV_DispatchThreadID)
         float same = saturate(1.0 - abs(dot(there_point - here, normal)) / allowed);
         float alike = saturate((dot(normal, facing_normal(there, there_point)) - STEADY_FACING) / (1.0 - STEADY_FACING));
         float weight = same * same * alike;
-        total += weight * grid[(near.y * GRID_X + near.x) * GRID_STRIDE + 3].x;
+        total += weight * grid[(near.y * GRID_X + near.x) * GRID_STRIDE + 3].xy;
         weights += weight;
     }
-    float mean = total / max(weights, 1e-6);
+    float2 mean = total / max(weights, 1e-6);
     float4 kept = grid[first + 4];
     bool still = kept.y > 0.0 && abs(kept.y - here.z) <= STEADY_DEPTH * here.z;
-    grid[first + 4] = float4(still ? lerp(kept.x, mean, STEADY_RATE) : mean, here.z, 0.0, 0.0);
+    float2 steady = still ? lerp(kept.xz, mean, STEADY_RATE) : mean;
+    grid[first + 4] = float4(steady.x, here.z, steady.y, 0.0);
 }
 #endif
 
@@ -1622,7 +1824,10 @@ void mark_own(int2 texel, float3 left, float3 now)
 // though, where the sky's floor is asked for, never below the share of the
 // sky the texel's surface sees, the steady one where that is asked for, so
 // open ground keeps the game's own light under the sky however dark its
-// surroundings. Either way `floor_level` of the same warm white, shaded in
+// surroundings. Where covered places are asked for, under a ceiling what the
+// program left, the sky's light its rays all finding nothing, is cut to
+// that share outright, as rays would meet the ceiling, however bright the
+// estimate. Either way `floor_level` of the same warm white, shaded in
 // the same creases, is added under it, so no place is left black; with no
 // share the floor alone lifts what the program left, and nothing is held.
 // A texel of the sky is left as it is, and one no point of the grid shows
@@ -1672,7 +1877,13 @@ void lift_diffuse(uint3 texel : SV_DispatchThreadID)
             }
             float top = max(dot(found, LUMINANCE) * ceiling, 1e-6);
             float held = min(1.0, top / max(dot(left, LUMINANCE), 1e-6));
-            left *= (mode & MODE_FLOOR) != 0 ? max(held, saturate(sum.sky / sum.weight)) : held;
+            float sky = saturate(sum.sky / sum.weight);
+            float keep = (mode & MODE_FLOOR) != 0 ? max(held, sky) : held;
+            if ((mode & MODE_COVER) != 0)
+            {
+                keep = lerp(keep, sky, saturate(sum.cover / sum.weight));
+            }
+            left *= keep;
         }
     }
     float3 now = max(left, found + below);
