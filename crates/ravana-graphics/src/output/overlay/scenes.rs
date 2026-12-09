@@ -20,8 +20,8 @@ use super::sheets::Output;
 use super::status::{self, History, Sources};
 use super::told::{
     Asked, AudioWork, Closes, Console, Detail, Drops, Fed, Holds, KeptHeaps, Landings, Pacing,
-    Passes, Queued, Queues, Rays, Relay, Scratch, Sends, Staged, Standing, States, Sweep, Told,
-    Watch,
+    Passes, Queued, Queues, Rays, Relay, Scratch, Sends, Staged, Staging, Standing, States, Sweep,
+    Told, Watch,
 };
 use crate::output::costs::{PARTS, Part};
 use crate::output::shapes::{Plane, Shapes};
@@ -71,6 +71,32 @@ pub(super) fn second() -> Second {
         held: (0.2, 2.0, 1.4),
     }
 }
+
+/// The buffer objects' closes the scenes show.
+const CLOSES_TOLD: Closes = Closes {
+    aside: 68.2,
+    helper_ms: 6.1,
+    game_ms: 0.4,
+    line_ms: 0.6,
+};
+
+/// The lead-in staging the scenes show.
+const STAGING_TOLD: Staging = Staging {
+    ms: 9.1,
+    checks: 24.1,
+    longest: 6.6,
+    due_ms: 6.2,
+    stage_ms: 0.9,
+};
+
+/// The lists queued the scenes show.
+const QUEUED_TOLD: Queued = Queued {
+    all: 236.4,
+    title: 151.5,
+    leads: 49.3,
+    calls: 32.3,
+    call_ms: 0.8,
+};
 
 /// What the lines beside the meter's told: most spans covered by the
 /// questions asked ahead, a fifth of the runs on the second queue, a
@@ -129,8 +155,9 @@ pub(super) const fn told() -> Told {
             slots: 45_757.0,
             everywhere: 0.4,
         }),
-        closes: Some(told_closes()),
-        queued: Some(told_queued()),
+        closes: Some(CLOSES_TOLD),
+        staging: Some(STAGING_TOLD),
+        queued: Some(QUEUED_TOLD),
         landings: Some(told_landings()),
         relay: Some(told_relay()),
         sweep: Some(Sweep {
@@ -182,28 +209,6 @@ const fn told_landings() -> Landings {
         ms: 1.3,
         closes: 17.2,
         close_ms: 0.4,
-    }
-}
-
-/// The write-lock closes in the preview: about seventy a frame, handed to
-/// the helpers.
-const fn told_closes() -> Closes {
-    Closes {
-        aside: 68.2,
-        helper_ms: 6.1,
-        game_ms: 0.4,
-        line_ms: 0.6,
-    }
-}
-
-/// The lists queued a frame in the preview, by kind, and the queue calls.
-const fn told_queued() -> Queued {
-    Queued {
-        all: 236.4,
-        title: 151.5,
-        leads: 49.3,
-        calls: 32.3,
-        call_ms: 0.8,
     }
 }
 

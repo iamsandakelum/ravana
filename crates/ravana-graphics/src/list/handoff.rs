@@ -132,9 +132,12 @@ fn speak_clearing(frames: u64, _long: bool) {
 /// staging uploads, microseconds recording lists, lead-in lists made,
 /// lists that could have had one, uploads to stage, uploads answered by
 /// one batched write-log query, lead-ins joined into a shared list,
-/// state-only lists left out, lists queued, queue calls, and lead-ins that
-/// started a new shared list.
-static LEAD_INS: [AtomicU64; 11] = [const { AtomicU64::new(0) }; 11];
+/// state-only lists left out, lists queued, queue calls, lead-ins that
+/// started a new shared list, then staging: microseconds asking the write
+/// log in one batch, microseconds of the wide round, checks on the wide
+/// helpers, their summed microseconds, the longest check, and microseconds
+/// staging the uploads that may wait.
+static LEAD_INS: [AtomicU64; 17] = [const { AtomicU64::new(0) }; 17];
 
 /// Whether the lead-ins' line was given to the meter.
 static LEAD_INS_SPEAKING: AtomicBool = AtomicBool::new(false);
@@ -216,6 +219,21 @@ fn staging_asked(uploads: usize, batched: usize) {
     LEAD_INS[5].fetch_add(u64::try_from(batched).unwrap_or(0), Ordering::Relaxed);
 }
 
+/// Adds the microseconds since `since` to lead-in counter `at`.
+fn lead_in_time(at: usize, since: Instant) {
+    let micros = u64::try_from(since.elapsed().as_micros()).unwrap_or(u64::MAX);
+    if let Some(counter) = LEAD_INS.get(at) {
+        counter.fetch_add(micros, Ordering::Relaxed);
+    }
+}
+
+/// Counts one staging check on a wide helper that took `micros`.
+fn wide_check_counted(micros: u64) {
+    LEAD_INS[13].fetch_add(1, Ordering::Relaxed);
+    LEAD_INS[14].fetch_add(micros, Ordering::Relaxed);
+    LEAD_INS[15].fetch_max(micros, Ordering::Relaxed);
+}
+
 /// Counts one queue call of a submission and the `lists` it queued.
 fn queue_call_counted(lists: usize) {
     LEAD_INS[8].fetch_add(u64::try_from(lists).unwrap_or(0), Ordering::Relaxed);
@@ -223,23 +241,26 @@ fn queue_call_counted(lists: usize) {
 }
 
 /// Logs the lead-in counters once per meter second, per frame of
-/// `frames`, when there were any. Sends the queued lists and queue calls
-/// to the overlay while it shows.
+/// `frames`, when there were any. The longest staging check is the
+/// longest of the second. Sends the queued lists, the queue calls and the
+/// staging figures to the overlay while it shows.
 #[expect(
     clippy::cast_precision_loss,
     reason = "a second's counts are far below 2^52"
 )]
 fn speak_lead_ins(frames: u64, _long: bool) {
-    let counts: [u64; 11] = std::array::from_fn(|at| LEAD_INS[at].swap(0, Ordering::Relaxed));
+    let counts: [u64; 17] = std::array::from_fn(|at| LEAD_INS[at].swap(0, Ordering::Relaxed));
     if counts[3] == 0 {
         return;
     }
     let frames = frames.max(1) as f64;
     let each = |at: usize| counts[at] as f64 / frames;
     crate::output::overlay::queued_second((each(8), each(3) - each(7), each(2)), each(9));
+    let longest = counts[15] as f64 / 1000.0;
+    crate::output::overlay::staging_second(each(0) / 1000.0, each(13), longest);
     let ms = |at: usize| format!("{:.1}", each(at) / 1000.0);
     let per = |at: usize| format!("{:.1}", each(at));
-    tracing::info!(target: "host", staging_ms = ms(0), recording_ms = ms(1), made = per(2), lists = per(3), uploads = per(4), batched = per(5), joined = per(6), state_only = per(7), queued = per(8), queue_calls = per(9), again = per(10), "lead-ins per frame: staging and recording time, lead-in lists made, lists that could have had one, uploads, uploads answered by one batched write-log query, lead-ins joined into a shared list, state-only lists left out, lists queued (title lists, lead-ins and Ravana's own lists), queue calls, and lead-ins that started a new shared list (RAVANA_LEAD_INS_AGAIN)");
+    tracing::info!(target: "host", staging_ms = ms(0), recording_ms = ms(1), made = per(2), lists = per(3), uploads = per(4), batched = per(5), joined = per(6), state_only = per(7), queued = per(8), queue_calls = per(9), again = per(10), batch_ms = ms(11), wide_ms = ms(12), checks = per(13), check_ms = ms(14), longest_check_ms = format!("{longest:.1}"), waiting_ms = ms(16), "lead-ins per frame: staging and recording time, lead-in lists made, lists that could have had one, uploads, uploads answered by one batched write-log query, lead-ins joined into a shared list, state-only lists left out, lists queued (title lists, lead-ins and Ravana's own lists), queue calls, lead-ins that started a new shared list (RAVANA_LEAD_INS_AGAIN), and staging: the batched write-log query, the wide round, its checks with their summed and longest time (longest in the second), and the uploads that may wait");
 }
 
 /// Queues `lists` on `host`'s queue `which` after `after`, like
@@ -2122,7 +2143,9 @@ fn stage_once(
             named.push((index, upload));
         }
     }
+    let asking = Instant::now();
     let batched = staging_batch().then(|| ask_staged_together(&upload_spans(&named)));
+    lead_in_time(11, asking);
     staging_asked(named.len(), batched.unwrap_or(0));
     let (waiting, wide): (Vec<_>, Vec<_>) =
         named.into_iter().partition(|(_, upload)| may_wait(upload));
@@ -2132,7 +2155,10 @@ fn stage_once(
         .collect();
     let mut staged: Vec<Vec<(copies::Upload, Staged)>> =
         std::iter::repeat_with(Vec::new).take(sides.len()).collect();
-    for ((index, upload), found) in stage_wide(wide) {
+    let widening = Instant::now();
+    let checked = stage_wide(wide);
+    lead_in_time(12, widening);
+    for ((index, upload), found) in checked {
         let found = found.or_else(|| copies::staged_blank_for(host, &upload));
         if let (Some(found), Some(side)) = (found, staged.get_mut(index)) {
             side.push((upload, found));
@@ -2143,7 +2169,9 @@ fn stage_once(
         .flatten()
         .map(|(_, found)| found.buffer.size)
         .sum();
+    let waited = Instant::now();
     stage_waiting(host, waiting, &mut staged, &mut bytes);
+    lead_in_time(16, waited);
     if batched.is_some() {
         ravana_watch::ask::end_batch();
     }
@@ -2344,7 +2372,9 @@ fn stage_wide(named: Vec<ListUpload>) -> Vec<(ListUpload, Option<Staged>)> {
             return;
         };
         let began = Instant::now();
-        if let Some(staged) = copies::staged(host, upload) {
+        let found = copies::staged(host, upload);
+        wide_check_counted(u64::try_from(began.elapsed().as_micros()).unwrap_or(u64::MAX));
+        if let Some(staged) = found {
             copies::spend(staged.buffer.size, began.elapsed());
             *slot.lock().unwrap_or_else(PoisonError::into_inner) = Some(staged);
         }

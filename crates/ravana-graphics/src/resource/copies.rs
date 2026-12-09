@@ -2794,6 +2794,20 @@ const UNREAD: usize = 2;
 /// Where it counts uploads left out.
 const LEFT_OUT: usize = 3;
 
+/// Staging counters since the meter last spoke. In order: microseconds in
+/// `due`, microseconds taking the in-place fingerprint, microseconds
+/// reading title memory, microseconds in `stage`, uploads not due, and
+/// uploads staged.
+static STAGE_SPENT: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+
+/// Adds the microseconds since `since` to staging counter `at`.
+fn stage_time(at: usize, since: Instant) {
+    let micros = u64::try_from(since.elapsed().as_micros()).unwrap_or(u64::MAX);
+    if let Some(counter) = STAGE_SPENT.get(at) {
+        counter.fetch_add(micros, Ordering::Relaxed);
+    }
+}
+
 /// Whether the uploads' line was given to the meter.
 static SPEAKING: AtomicBool = AtomicBool::new(false);
 
@@ -2808,13 +2822,28 @@ fn count_upload(at: usize) {
 
 /// Tells the uploads of the last second when there were any: those of
 /// copies that held a picture already, those left for a later window,
-/// those of a video's bytes unread, and those left out.
-fn speak(_frames: u64, _long: bool) {
+/// those of a video's bytes unread, and those left out. Also logs the
+/// staging time by part in milliseconds, with the uploads not due and the
+/// uploads staged, and sends the time per frame to the overlay.
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "a second's microseconds are far below 2^52"
+)]
+fn speak(frames: u64, _long: bool) {
     let [again, left, unread, left_out] = UPLOAD_COUNTS
         .each_ref()
         .map(|count| count.swap(0, Ordering::Relaxed));
-    if again + left + unread + left_out > 0 {
-        tracing::info!(target: "d3d12", again, left, unread, left_out, "texture uploads in the last second");
+    let [due_us, look_us, read_us, stage_us, not_due, staged] = STAGE_SPENT
+        .each_ref()
+        .map(|count| count.swap(0, Ordering::Relaxed));
+    let frames = frames.max(1) as f64;
+    crate::output::overlay::checks_second(
+        due_us as f64 / 1000.0 / frames,
+        (read_us + stage_us) as f64 / 1000.0 / frames,
+    );
+    if again + left + unread + left_out + not_due + staged > 0 {
+        let ms = |micros: u64| format!("{:.1}", micros as f64 / 1000.0);
+        tracing::info!(target: "d3d12", again, left, unread, left_out, not_due, staged, due_ms = ms(due_us), look_ms = ms(look_us), read_ms = ms(read_us), stage_ms = ms(stage_us), "texture uploads in the last second, with the staging time by part in the second: the write-log check, the in-place fingerprint, the read and the staging");
     }
 }
 
@@ -3010,7 +3039,7 @@ pub fn staged(host: &Host, upload: &Upload) -> Option<Staged> {
     let base = copy.base();
     let size = usize::try_from(held_bytes(&texture, base)).ok()?;
     let from = usize::try_from(upload.address).ok()?;
-    let (stamp, check) = due(
+    let (stamp, check) = due_timed(
         copy,
         (from, from.checked_add(size)?),
         frame,
@@ -3037,9 +3066,7 @@ pub fn staged(host: &Host, upload: &Upload) -> Option<Staged> {
     };
     let taken = copy.taken.load(Ordering::Acquire);
     let looked = check != Check::Written && look != Look::Changing && !upload.changed;
-    let in_place = looked
-        .then(|| super::prints::in_place(from, size))
-        .flatten();
+    let in_place = looked.then(|| look_timed(from, size)).flatten();
     if in_place.is_some_and(|digest| !changed_found(copy, (check, frame), digest)) {
         count_upload(LEFT_OUT);
         return None;
@@ -3050,12 +3077,7 @@ pub fn staged(host: &Host, upload: &Upload) -> Option<Staged> {
         note_stuck(upload);
         return None;
     }
-    let mut title = vec![0_u8; size];
-    let gap = if upload.for_bake() {
-        crate::memory::copy::read_gap_ahead(from, &mut title)
-    } else {
-        crate::memory::copy::read_gap(from, &mut title)
-    };
+    let (title, gap) = read_timed(upload.for_bake(), from, size);
     if let Some(gap) = gap
         && left_partly(upload, (from, size), frame, (&texture, gap, &title))
     {
@@ -3081,7 +3103,64 @@ pub fn staged(host: &Host, upload: &Upload) -> Option<Staged> {
         }
         digest
     };
-    stage(host, upload, &texture, &title, (stamp, digest))
+    stage_timed(host, upload, (&texture, &title), (stamp, digest))
+}
+
+/// [`due`], timed, and counted when the upload is not due.
+fn due_timed(
+    copy: &PcTexture,
+    span: (usize, usize),
+    frame: Option<u64>,
+    now: bool,
+) -> Option<(u64, Check)> {
+    let asking = Instant::now();
+    let found = due(copy, span, frame, now);
+    stage_time(0, asking);
+    if found.is_none() {
+        STAGE_SPENT[4].fetch_add(1, Ordering::Relaxed);
+    }
+    found
+}
+
+/// The in-place fingerprint of `[from, from + size)`, as
+/// `prints::in_place` takes it, timed.
+fn look_timed(from: usize, size: usize) -> Option<u64> {
+    let looking = Instant::now();
+    let print = super::prints::in_place(from, size);
+    stage_time(1, looking);
+    print
+}
+
+/// Title memory `[from, from + size)` read for an upload, timed: the bytes
+/// and where a gap starts, as `read_gap` gives it, or `read_gap_ahead` for
+/// a bake's source, `for_bake`.
+fn read_timed(for_bake: bool, from: usize, size: usize) -> (Vec<u8>, Option<usize>) {
+    let reading = Instant::now();
+    let mut title = vec![0_u8; size];
+    let gap = if for_bake {
+        crate::memory::copy::read_gap_ahead(from, &mut title)
+    } else {
+        crate::memory::copy::read_gap(from, &mut title)
+    };
+    stage_time(2, reading);
+    (title, gap)
+}
+
+/// [`stage`] of `upload` laid out as `texture` from the bytes `title`,
+/// timed, and counted when it staged.
+fn stage_timed(
+    host: &Host,
+    upload: &Upload,
+    (texture, title): (&Texture, &[u8]),
+    marks: (u64, u64),
+) -> Option<Staged> {
+    let staging = Instant::now();
+    let staged = stage(host, upload, texture, title, marks);
+    stage_time(3, staging);
+    if staged.is_some() {
+        STAGE_SPENT[5].fetch_add(1, Ordering::Relaxed);
+    }
+    staged
 }
 
 /// Whether partly readable memory is staged with zeros for what is
