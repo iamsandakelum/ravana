@@ -295,22 +295,21 @@ Before play, Ravana prepares the game:
 
 Other pipelines are built in the background during play. A warm-up you stop resumes where it stopped.
 
+One row of workers follows the step at hand: the workers busy, the count done, the rate and the time left. On a narrow console the rate and the time left give way first.
+
 ```text
 ╭──────────────────────────────────────────────────────────────────────────────╮
 │ RAVANA 0.3.0-beta1 · warming pipelines               1.0.2.1 · Xbox Series X │
 ├──────────────────────────────────────────────────────────────────────────────┤
 │ graphics  NVIDIA GeForce RTX 5070 Laptop GPU · driver 621.47                 │
 ├──────────────────────────────────────────────────────────────────────────────┤
-│ ● shaders     ━━━━━━━━━━━━────────── 14,207 of 26,503 translated · 202/s     │
+│ √ shaders     ━━━━━━━━━━━━━━━━━━━━━━ 26,503 translated in 1:05               │
 │ √ book        ━━━━━━━━━━━━━━━━━━━━━━ 46.1 MiB read in 0.4 s                  │
-│ ● pipelines   ━━━━━━━━━━╸─────────── 1,186 of 2,526 built · 6/s · 46%        │
+│ ● pipelines   ━━━━━━━━━━━━━━━━━━━━━╸ 7,674 ready · 1,200 of 1,510 built      │
 ├──────────────────────────────────────────────────────────────────────────────┤
-│ translated 14,207 of 26,503 · 202 a second · about 1:00 left                 │
-│ translators ■■■■■■■■■■■■■■■■■■■■■■■■□□□□□□□□  24 of 32 busy                  │
-│ built 1,186 · queued 1,324 · refused 0 · set aside 0                         │
-│ workers ■■■■■■■■■■■■■■■■  16 of 16 building · 13.9 GiB of commit left        │
+│ ● building    ■■■■■■■■■■■■           24 of 24 busy · 1,200 of 1,510 built    │
 ├──────────────────────────────────────────────────────────────────────────────┤
-│ 4:18 elapsed · about 3:51 left      Ctrl+C here stops; the next warm goes on │
+│ 4:18 elapsed                        Ctrl+C here stops; the next warm goes on │
 ├──────────────────────────────────────────────────────────────────────────────┤
 │ Released under GPL-3.0 license                      Made with ♥ in Sri Lanka │
 ╰──────────────────────────────────────────────────────────────────────────────╯
@@ -414,6 +413,7 @@ Xbox controllers work as on the console. Up to four controllers and the keyboard
 - On-screen prompts show your keys in the game's icon style. They switch to controller buttons as soon as you use a controller.
 - The mouse pushes the right stick, so the game's stick puzzles answer to it. `RAVANA_MOUSE_CAMERA=1` makes it turn the camera one to one instead.
 - In menus, <kbd>Enter</kbd> or a left click accepts, <kbd>Esc</kbd>, <kbd>Backspace</kbd> or a right click goes back, and the wheel scrolls. Menus have no hover pointer yet.
+- On the full map the pointer is free and the map's cursor follows it. A left click selects what is under the cursor, a left or middle drag pans the map, and the wheel zooms around the pointer. A right click or <kbd>M</kbd> goes back and closes the map, and the side buttons switch tabs. `RAVANA_MAP_MOUSE=0` turns this off.
 - Keys count only while the game window has focus. Ravana never keeps or logs what you type elsewhere.
 
 ### Default keys

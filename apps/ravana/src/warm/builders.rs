@@ -53,7 +53,7 @@ use std::time::{Duration, Instant};
 use ravana_core::progress::Line;
 use ravana_sys::power::PowerSource;
 
-use super::{Shared, Slot, Tally, settle, show, time_left};
+use super::{LINES, Shared, Slot, Tally, f64_of, settle, show, time_left};
 
 /// A process class below normal programs, above idle ones.
 pub(super) const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x4000;
@@ -350,9 +350,12 @@ pub(super) struct Pass<'p, 'a> {
     pub(super) sizing: Sizing,
     /// Starts a builder serving on the threads asked at the class asked.
     pub(super) start: &'p dyn Fn(usize, u32) -> anyhow::Result<Child>,
-    /// The panel's lines of the builders: their counts, those left out by
-    /// choice and their workers.
-    pub(super) lines: &'p [Arc<Line>; 3],
+    /// The panel's lines of the builders: the workers graph and the
+    /// build's notes.
+    pub(super) lines: &'p [Arc<Line>; LINES],
+    /// The most workers the workers graph shows, which keeps its cells one
+    /// size from the translation to the builders.
+    pub(super) span: usize,
     /// The most records to give out.
     pub(super) most: usize,
     /// When to end the builders, their records in flight left for the next
@@ -402,6 +405,9 @@ struct State {
     failed: Option<String>,
     /// How many long builds may hold the performance cores at once.
     long_most: usize,
+    /// Records told of before the builders began, as the names found them
+    /// built or refused, which the pace leaves out.
+    told_before: u64,
 }
 
 /// Builds `items` of `pass`'s books, in their order, on its builders,
@@ -427,6 +433,7 @@ pub(super) fn run(pass: &Pass<'_, '_>, items: Vec<Item>) -> Option<String> {
         } else {
             long_slots(fast.len())
         },
+        told_before: told(pass),
     };
     let began = Instant::now();
     let mut told = None;
@@ -467,13 +474,13 @@ pub(super) fn run(pass: &Pass<'_, '_>, items: Vec<Item>) -> Option<String> {
         watch(&mut state);
         let counted = tally(pass, &state, began);
         tell_left(pass.status, counted.queued, &mut told);
-        show(&counted, pass.lines);
+        show(&counted, pass.lines, pass.span);
     }
     let last = tally(pass, &state, began);
     if last.queued == 0 {
         settle(&last, pass.lines);
     } else {
-        show(&last, pass.lines);
+        show(&last, pass.lines, pass.span);
     }
     for builder in &mut state.builders {
         drop(builder.input.take());
@@ -808,6 +815,7 @@ fn watch(state: &mut State) {
 fn tally(pass: &Pass<'_, '_>, state: &State, began: Instant) -> Tally {
     let sum = |count: fn(&Shared<'_>) -> u64| pass.books.iter().map(|shared| count(shared)).sum();
     let built: u64 = sum(|shared| shared.built.load(std::sync::atomic::Ordering::Relaxed));
+    let identical: u64 = sum(|shared| shared.identical.load(std::sync::atomic::Ordering::Relaxed));
     let refused: u64 = sum(|shared| shared.refused.load(std::sync::atomic::Ordering::Relaxed));
     let left_out: u64 = sum(|shared| shared.left_out.load(std::sync::atomic::Ordering::Relaxed));
     let set_aside: u64 = sum(|shared| shared.set_aside.load(std::sync::atomic::Ordering::Relaxed));
@@ -837,15 +845,36 @@ fn tally(pass: &Pass<'_, '_>, state: &State, began: Instant) -> Tally {
     {
         *slot = Slot::Memory;
     }
+    let now_told = (built + identical + refused + set_aside).saturating_sub(state.told_before);
+    let taken = began.elapsed();
+    let seconds = taken.as_secs_f64();
     Tally {
-        left: time_left(built + refused + set_aside, queued, began.elapsed()),
+        left: time_left(now_told, queued, taken),
         built,
+        identical,
         queued,
         refused: refused.saturating_sub(left_out),
         left_out,
         set_aside,
         slots,
+        pace: (seconds >= 1.0).then(|| f64_of(now_told) / seconds),
+        starting: state.handed == 0,
     }
+}
+
+/// The records `pass`'s books have told of so far: built, found built,
+/// refused or set aside.
+fn told(pass: &Pass<'_, '_>) -> u64 {
+    let ordering = std::sync::atomic::Ordering::Relaxed;
+    pass.books
+        .iter()
+        .map(|shared| {
+            shared.built.load(ordering)
+                + shared.identical.load(ordering)
+                + shared.refused.load(ordering)
+                + shared.set_aside.load(ordering)
+        })
+        .sum()
 }
 
 #[cfg(test)]
@@ -873,8 +902,8 @@ mod tests {
     fn ends_its_builders_at_once() {
         let group = ravana_sys::process::Group::new().unwrap();
         let start = |_: usize, _: u32| -> anyhow::Result<Child> { Ok(silent_server(&group)?) };
-        let (progress, _watch) = Progress::silent("", "", Vec::new(), &[], 3);
-        let lines = [progress.line(0), progress.line(1), progress.line(2)];
+        let (progress, _watch) = Progress::silent("", "", Vec::new(), &[], super::LINES);
+        let lines = [progress.line(0), progress.line(1)];
         let items: Vec<Item> = (0..4)
             .map(|record| Item {
                 book: 0,
@@ -891,6 +920,7 @@ mod tests {
             sizing: sizing(Some(2), 2, PowerSource::Mains, false),
             start: &start,
             lines: &lines,
+            span: 4,
             most: usize::MAX,
             until: Some(began + Duration::from_secs(1)),
             quiet: None,

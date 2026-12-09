@@ -127,7 +127,8 @@ pub(crate) enum Meaning {
     Hit,
     /// The instance's pointer: as [`Meaning::Hit`].
     Instance,
-    /// The walk's round count, a candidate's instance winding bit, or a
+    /// The walk's round count, a candidate's instance winding bit (in the
+    /// 32-bit form, the scalar register a body reads it from), or a
     /// register the walk keeps a stack in that the code after X writes
     /// before its own lanes read it, read by other lanes only: 0.
     Zero,
@@ -136,6 +137,11 @@ pub(crate) enum Meaning {
     Distance,
     /// A candidate's distance.
     CandidateDistance,
+    /// A candidate's face as a float's sign, which a body reads with the
+    /// instance's winding bit: 1.0 where the triangle faces the ray as
+    /// D3D12 sees it, the winding taken in, -1.0 where not; the winding
+    /// bit's register is then 0.
+    Facing,
     /// D3D12's hit kind, 0xFE for a front face and 0xFF for a back face;
     /// committed, the register's value at E on a miss.
     HitKind,
@@ -147,9 +153,10 @@ pub(crate) enum Meaning {
     /// least distance of one facing the ray, which does not commit, while
     /// one facing away does; the value at E where none comes nearer.
     FrontDistance,
-    /// In the 32-bit form, a candidate instance's node offset in its
-    /// structure, its pointer shifted right 3 and left 6, in one scalar
-    /// register of the pair, read only as an address: 0.
+    /// In the 32-bit form, a scalar register a body reads only as a part of
+    /// the candidate instance's address: its node offset in its structure,
+    /// its pointer shifted right 3 and left 6, in one register of the pair,
+    /// or the mask the walk sets for an address word: 0.
     Offset,
 }
 

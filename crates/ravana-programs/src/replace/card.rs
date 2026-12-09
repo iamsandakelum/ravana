@@ -717,3 +717,44 @@ fn floats_compare_within_their_units() {
     assert_eq!(compare(&a, &b, Rule::Floats(1)), Ok(()));
     assert!(compare(&a, &b, Rule::Exact).is_err());
 }
+
+/// What the translation the runtime makes declares, for each short hash
+/// `RAVANA_SHOW_KEYS` lists, comma-separated: its interface line printed,
+/// and its container and the console's saved to the folder
+/// `RAVANA_SHOW_SAVE` names as `<short>.compute.dxil` and
+/// `<short>.compute.cdxil`, for a replacement to be written against.
+/// Skipped without the game's archive or either switch.
+#[test]
+#[ignore = "a tool: run with --ignored and the two switches"]
+#[expect(
+    clippy::print_stdout,
+    reason = "the interface lines are the tool's output"
+)]
+fn shows_translations() {
+    let (Ok(keys), Ok(folder)) = (
+        std::env::var("RAVANA_SHOW_KEYS"),
+        std::env::var("RAVANA_SHOW_SAVE"),
+    ) else {
+        return;
+    };
+    let folder = std::path::Path::new(&folder);
+    std::fs::create_dir_all(folder).unwrap();
+    for short in keys
+        .split(',')
+        .map(str::trim)
+        .filter(|short| !short.is_empty())
+    {
+        let Some(container) = console(short) else {
+            println!("{short}: not in the archive");
+            continue;
+        };
+        let translation = translate(&container, &card_options()).unwrap();
+        println!("{short}: {}", translation.interface());
+        std::fs::write(
+            folder.join(format!("{short}.compute.dxil")),
+            &translation.finished.container,
+        )
+        .unwrap();
+        std::fs::write(folder.join(format!("{short}.compute.cdxil")), &container).unwrap();
+    }
+}

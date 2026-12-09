@@ -26,6 +26,7 @@ pub mod key;
 pub mod layer;
 pub mod layout;
 mod lost;
+pub mod map;
 pub mod mapper;
 pub mod menu;
 pub mod motion;

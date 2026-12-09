@@ -165,9 +165,15 @@ const MENU: &[(&str, &[&str])] = &[
 ];
 
 /// The full map: as menus, with the wheel on the triggers, the middle
-/// button for the extra option, and Home and End where the wheel was.
+/// button for the extra option, the side buttons on the shoulders, M to
+/// close it, and Home and End where the wheel was. With the mouse on the
+/// map the wheel zooms around the pointer instead, and the left and middle
+/// buttons press only when clicked, as a drag pans.
 const MAP: &[(&str, &[&str])] = &[
+    ("back", &["Esc", "Backspace", "Mouse2", "M"]),
     ("extra", &["Tab", "Mouse3"]),
+    ("tab_left", &["Q", "Mouse4"]),
+    ("tab_right", &["E", "Mouse5"]),
     ("page_left", &["PageDown", "WheelDown"]),
     ("page_right", &["PageUp", "WheelUp"]),
     ("scroll_up", &["Home"]),

@@ -799,6 +799,61 @@ pub fn status_row(
     out
 }
 
+/// `text` within `room` columns: whole where it fits, else its last parts
+/// left out one at a time, each from its quiet dot on, never its first.
+pub(crate) fn shortened(mut text: Vec<Piece>, room: usize) -> Vec<Piece> {
+    while pieces_width(&text) > room {
+        match text.iter().rposition(|(_, words)| words == PARTS) {
+            Some(at) if at > 0 => text.truncate(at),
+            _ => break,
+        }
+    }
+    text
+}
+
+/// A row of workers, `inner` columns wide: its mark and name as a status
+/// row has them, a cell for each worker in the graphic column, and `text`
+/// after the column, shortened to fit. The cells keep one size in every
+/// row of one `span`, the most workers such a row shows. Each cell is one
+/// worker where the column holds `span` cells, else as many workers as
+/// that takes. A cell of several workers is filled when half of them are.
+pub(crate) fn workers_row(
+    mark: Mark,
+    name: &str,
+    cells: &[Piece],
+    span: usize,
+    text: &[Piece],
+    inner: usize,
+    palette: &Palette,
+) -> String {
+    let column = graphic_cells(inner);
+    let per = span.max(cells.len()).div_ceil(column.max(1)).max(1);
+    let mut graphic = String::new();
+    let mut drawn = 0;
+    for group in cells.chunks(per) {
+        let filled = group.iter().filter(|(_, glyph)| glyph == FILLED).count();
+        let cell = if filled * 2 >= group.len() {
+            group.iter().find(|(_, glyph)| glyph == FILLED)
+        } else {
+            group.iter().find(|(_, glyph)| glyph != FILLED)
+        };
+        if let Some((tone, glyph)) = cell {
+            graphic.push_str(&palette.paint(*tone, glyph));
+            drawn += 1;
+        }
+    }
+    graphic.push_str(&" ".repeat(column.saturating_sub(drawn)));
+    let room = inner.saturating_sub(NAME + column.max(drawn) + 1);
+    status_row(
+        mark,
+        name,
+        Some(&graphic),
+        &shortened(text.to_vec(), room),
+        inner,
+        palette,
+    )
+}
+
 /// A line under a status row, `inner` columns wide: `text` under the
 /// row's text, cut or padded.
 pub fn continued(text: &[Piece], inner: usize, palette: &Palette) -> String {

@@ -1920,6 +1920,33 @@ pub fn readable_decoded(
     }
 }
 
+/// [`readable_decoded`] for a record whose staged view a list found, from
+/// what that view kept: `view`, the view the record names, and `held`, what
+/// it shows. A shader-resource view of a texture whose copy is still its
+/// texture's, with nothing a lookup of it would change, has that copy's
+/// upload asked and the copy wanted in the state shaders read it, as
+/// [`readable_decoded`] has for such a view, its use noted for the sweep,
+/// with no lookup of the copy under its texture's lock; any other view is
+/// made readable as [`readable_decoded`] makes it.
+pub fn readable_kept(
+    host: &Host,
+    list: &mut HostList,
+    (heap, slot): (&DescriptorHeap, u32),
+    (view, held): (&TitleView, Option<&Held>),
+    stores: bool,
+) -> Rests {
+    if let (&TitleView::Resource { resource, .. }, Some(Held::Texture(copy))) = (view, held)
+        && copies::current(copy)
+    {
+        copy.touch(crate::resource::room::now_ms(), crate::queue::presents());
+        unsafe { copies::ask_upload_of(list, resource, copy) };
+        let state = list.targets.read_state(copy);
+        list.want(copy, state);
+        return Rests::Textures;
+    }
+    readable_decoded(host, list, (heap, slot), Some(view), stores)
+}
+
 /// The title memory a buffer view reads, as address and bytes: the range
 /// [`readable_decoded`] asks to bring up to date for `view`. That is a
 /// constant view's range, a placed buffer view's address and width, or the

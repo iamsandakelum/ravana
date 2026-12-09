@@ -348,3 +348,38 @@ fn lane_flags_are_read_with_the_ray() {
     }
     assert!(taken > 0);
 }
+
+/// A body that takes a candidate's face from a register's sign and the
+/// instance's winding bit from a scalar register has both written by its
+/// candidate step, the scalar alike in every lane.
+#[test]
+fn candidate_steps_write_the_face_and_winding() {
+    let facing = ordinal_of(|held| {
+        held.body.as_ref().is_some_and(|body| {
+            body.candidates
+                .iter()
+                .any(|&(_, meaning)| meaning == Meaning::Facing)
+        })
+    });
+    let held = walk(facing).unwrap();
+    let body = held.body.as_ref().unwrap();
+    let step = QueryOp {
+        step: Step::Candidate,
+        walk: facing,
+        spare: 64,
+        fields: 70,
+        target: 0,
+    };
+    let (_, writes) = step.effects(false);
+    for &(register, meaning) in body.candidates {
+        if meaning == Meaning::Facing {
+            assert!(writes.contains(&vector(register)));
+        }
+    }
+    for &(register, meaning) in body.scalars {
+        if meaning == Meaning::Zero {
+            assert!(writes.contains(&Register::scalar(u16::from(register))));
+        }
+    }
+    assert!(meanings(held).is_ok());
+}
