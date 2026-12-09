@@ -17,12 +17,20 @@
 //! scissor become the largest place of the stage's shape centred in the
 //! target, so the stage is drawn whole and never stretched, and the list's
 //! own are set again after it.
+//!
+//! Movies get the same treatment. The game lays each movie frame, a 16:9
+//! texture, over its whole interface stage with one draw
+//! ([`MOVIE_PROGRAMS`]). On a stage of another shape that stretched the
+//! movie. While `RAVANA_MOVIE_SHAPE` is not 0, that draw's viewport and
+//! scissor become the centred 16:9 box of its target, so the movie keeps
+//! its shape. The frame's clear of the stage leaves black bars around it.
 
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
+use ravana_core::switches::{Flag, Rule};
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D12::D3D12_VIEWPORT;
 
@@ -76,6 +84,27 @@ static DONE: AtomicBool = AtomicBool::new(false);
 
 /// Whether a stage drawn centred in its target was told.
 static FITTED_SAID: AtomicBool = AtomicBool::new(false);
+
+/// Whether a movie drawn centred in its target was told.
+static MOVIE_SAID: AtomicBool = AtomicBool::new(false);
+
+/// The programs of the draw that lays a movie frame over the interface
+/// stage: its vertex and pixel shaders' short hashes.
+pub const MOVIE_PROGRAMS: [&str; 2] = ["80cb958cde505e15", "f9bf13c6c099ccec"];
+
+/// The shape of the game's movies: 16:9, as their 3840x2160, 2560x1440
+/// and 1920x1080 frames are.
+const MOVIE_SHAPE: (u32, u32) = (3840, 2160);
+
+/// Whether a movie keeps its own shape on a target of another shape:
+/// `RAVANA_MOVIE_SHAPE`, on unless 0.
+static MOVIE_BOX: Flag = Flag::new("RAVANA_MOVIE_SHAPE", Rule::OnUnlessZero);
+
+/// Whether a pipeline whose stages have the short hashes `shorts` is the
+/// draw that lays a movie frame over the interface stage.
+pub fn movie(shorts: &[&str]) -> bool {
+    MOVIE_PROGRAMS.iter().all(|hash| shorts.contains(hash))
+}
 
 /// How far a viewport's edge may be from the target's and still cover it,
 /// in pixels.
@@ -162,15 +191,60 @@ pub(crate) fn fit_stage(pc: &HostList, recorded: &Recorded, composite: bool) -> 
     let Some(stage) = shapes::planned_stage() else {
         return false;
     };
-    let Some(target) = pc.targets.sole_colour().and_then(|copy| {
+    let Some((target, place)) = fit_into(pc, recorded, stage) else {
+        return false;
+    };
+    if !FITTED_SAID.swap(true, Ordering::Relaxed) {
+        tracing::info!(
+            target: "d3d12",
+            stage = ?stage,
+            target_size = ?target,
+            left = place.left,
+            top = place.top,
+            width = place.width,
+            height = place.height,
+            "the game's interface stage has another shape than its target: it is drawn centred at its own, never stretched"
+        );
+    }
+    true
+}
+
+/// Before the draw that lays a movie frame into `pc`, `movie`, with the
+/// list's `recorded` viewports and scissors: where the draw's one target
+/// has another shape than 16:9 and the viewport covers it whole, the
+/// viewport and scissor set to the centred 16:9 box; whether they were,
+/// for [`after`]. The first time is told.
+pub(crate) fn fit_movie(pc: &HostList, recorded: &Recorded, movie: bool) -> bool {
+    if !movie || !MOVIE_BOX.on() {
+        return false;
+    }
+    let Some((target, place)) = fit_into(pc, recorded, MOVIE_SHAPE) else {
+        return false;
+    };
+    if !MOVIE_SAID.swap(true, Ordering::Relaxed) {
+        tracing::info!(
+            target: "d3d12",
+            target_size = ?target,
+            left = place.left,
+            top = place.top,
+            width = place.width,
+            height = place.height,
+            "a movie is laid onto a target of another shape: it is drawn in a centred 16:9 box, never stretched"
+        );
+    }
+    true
+}
+
+/// Sets `pc`'s viewport and scissor to the place of `shape` in the draw's
+/// one target, where [`stage_place`] gives one for the list's `recorded`
+/// viewport. Returns the target's size and the place, or `None` when
+/// nothing was set.
+fn fit_into(pc: &HostList, recorded: &Recorded, shape: (u32, u32)) -> Option<((u32, u32), Place)> {
+    let target = pc.targets.sole_colour().and_then(|copy| {
         let description = unsafe { copy.texture().GetDesc() };
         Some((u32::try_from(description.Width).ok()?, description.Height))
-    }) else {
-        return false;
-    };
-    let Some(place) = stage_place(stage, target, recorded.viewports.first().copied()) else {
-        return false;
-    };
+    })?;
+    let place = stage_place(shape, target, recorded.viewports.first().copied())?;
     let side = |value: u32| f32::from(u16::try_from(value).unwrap_or(u16::MAX));
     let edge = |value: u32| i32::try_from(value).unwrap_or(i32::MAX);
     let viewport = D3D12_VIEWPORT {
@@ -189,23 +263,11 @@ pub(crate) fn fit_stage(pc: &HostList, recorded: &Recorded, composite: bool) -> 
     };
     unsafe { pc.state_list().RSSetViewports(&[viewport]) };
     unsafe { pc.state_list().RSSetScissorRects(&[scissor]) };
-    if !FITTED_SAID.swap(true, Ordering::Relaxed) {
-        tracing::info!(
-            target: "d3d12",
-            stage = ?stage,
-            target_size = ?target,
-            left = place.left,
-            top = place.top,
-            width = place.width,
-            height = place.height,
-            "the game's interface stage has another shape than its target: it is drawn centred at its own, never stretched"
-        );
-    }
-    true
+    Some((target, place))
 }
 
-/// After the draw [`fit_stage`] fitted, `fitted`: the list's own
-/// viewports and scissors, `recorded`, set on `pc` again.
+/// After the draw [`fit_stage`] or [`fit_movie`] fitted, `fitted`: the
+/// list's own viewports and scissors, `recorded`, set on `pc` again.
 pub(crate) fn after(pc: &mut HostList, recorded: &Recorded, fitted: bool) {
     if fitted {
         crate::list::record::replay(pc, recorded);
@@ -282,7 +344,7 @@ fn vertices(view: [u32; 4]) -> Option<Vec<[u32; 2]>> {
 mod tests {
     use windows::Win32::Graphics::Direct3D12::D3D12_VIEWPORT;
 
-    use super::{floats, stage_place, vertices};
+    use super::{MOVIE_SHAPE, floats, movie, stage_place, vertices};
     use crate::output::fit::Place;
 
     /// The view words of a vertex buffer at `address` of `size` bytes with
@@ -397,5 +459,57 @@ mod tests {
         };
         assert_eq!(stage_place(console, (3440, 1440), Some(part)), None);
         assert_eq!(stage_place(console, (3440, 1440), None), None);
+    }
+
+    /// A movie keeps its 16:9 shape in a stage of another shape. On a 16:10
+    /// stage it is letterboxed; on 21:9 and 32:9 stages it is pillarboxed.
+    /// A 16:9 stage, or a viewport over part of the stage, is left alone.
+    #[test]
+    fn movies_keep_their_shape() {
+        let place = |stage: (u16, u16)| {
+            let size = (u32::from(stage.0), u32::from(stage.1));
+            stage_place(MOVIE_SHAPE, size, Some(over(stage)))
+        };
+        assert_eq!(
+            place((3840, 2400)),
+            Some(Place {
+                left: 0,
+                top: 120,
+                width: 3840,
+                height: 2160
+            })
+        );
+        assert_eq!(
+            place((5160, 2160)),
+            Some(Place {
+                left: 660,
+                top: 0,
+                width: 3840,
+                height: 2160
+            })
+        );
+        assert_eq!(
+            place((7680, 2160)),
+            Some(Place {
+                left: 1920,
+                top: 0,
+                width: 3840,
+                height: 2160
+            })
+        );
+        assert_eq!(place((3840, 2160)), None);
+        assert_eq!(place((2560, 1440)), None);
+        assert_eq!(
+            stage_place(MOVIE_SHAPE, (3840, 2400), Some(over((1920, 1200)))),
+            None
+        );
+    }
+
+    /// The movie draw is known by both of its programs, and no other pair.
+    #[test]
+    fn knows_the_movie_draw() {
+        assert!(movie(&["80cb958cde505e15", "f9bf13c6c099ccec"]));
+        assert!(!movie(&["80cb958cde505e15"]));
+        assert!(!movie(&["0602c2384acbb3b2", "a78d088fa55aa495"]));
     }
 }

@@ -460,6 +460,7 @@ fn pipeline(host: &Host, read: [bool; 3]) -> HostPipeline {
         inputs: Vec::new(),
         rectangles: false,
         composite: false,
+        movie: false,
         name: "bench".to_owned(),
         key: "bench".to_owned(),
         summary: String::new(),
