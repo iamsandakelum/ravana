@@ -45,6 +45,7 @@ use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
 use windows::core::Interface;
 
 use super::capture::{self, Copy};
+use super::card_times;
 use super::composer::Composer;
 use super::display;
 use super::draw::{self, Shown, Target};
@@ -151,6 +152,9 @@ struct Ahead {
     value: u64,
     /// The copies it draws.
     kept: Vec<Arc<PcTexture>>,
+    /// The stamps of the card's clock its last run took, with
+    /// `RAVANA_CARD_TIMES=1`, counted once the slot is used again.
+    stamps: Option<card_times::Stamps>,
 }
 
 impl Ahead {
@@ -175,6 +179,7 @@ impl Ahead {
             list,
             value: 0,
             kept: Vec::new(),
+            stamps: None,
         })
     }
 }
@@ -234,6 +239,9 @@ struct Presenter {
     scene: Option<Scene>,
     /// The watch measuring each picture shown.
     watch: Watch,
+    /// The stamps of the card's clock the present list waited for took at
+    /// its last run, with `RAVANA_CARD_TIMES=1`, counted at its next use.
+    stamps: Option<card_times::Stamps>,
 }
 
 /// A texture frame generation is given with the state it rests in at the
@@ -406,6 +414,7 @@ impl Presenter {
             panels: Panels::default(),
             scene: None,
             watch: Watch::default(),
+            stamps: None,
         };
         presenter.make_views(host)?;
         tracing::info!(target: "host", width = size.0, height = size.1, format, "the swap chain is made");
@@ -505,6 +514,7 @@ impl Presenter {
         {
             return false;
         }
+        let mut stamps = self.restamp(host, ahead, &list);
         let (into_common, laid_back) = laid_around(&kept);
         crate::list::barrier::laid::record_textures(&list, &into_common);
         let interface = picture
@@ -560,11 +570,12 @@ impl Presenter {
         crate::list::barrier::laid::record_textures(&list, &laid_back);
         draw::finish(&list, target);
         self.frames_prepared(host, &list, planned.place);
-        let Some(command) = closed(&list) else {
+        let Some(command) = closed(&list, &mut stamps) else {
             self.watch.dropped(watched);
             return false;
         };
         let sent = self.send(host, (ahead, command, kept), (number, copies), panels);
+        self.keep_stamps(ahead, stamps, sent);
         self.watched(host, (watched, sent), ahead);
         if !sent {
             return false;
@@ -763,6 +774,55 @@ impl Presenter {
                 .sent(panels, value.unwrap_or_else(|| host.finished()));
         }
         true
+    }
+
+    /// The stamps of the card's clock `list`, the present list of slot
+    /// `ahead` (none for the list waited for), takes from its start on
+    /// `host`, with `RAVANA_CARD_TIMES=1`; those it took at its last run
+    /// counted first, as that run is over once the slot is used again.
+    fn restamp(
+        &mut self,
+        host: &Host,
+        ahead: Option<usize>,
+        list: &ID3D12GraphicsCommandList,
+    ) -> Option<card_times::Stamps> {
+        let done = match ahead {
+            Some(at) => self.ahead.get_mut(at).and_then(|slot| slot.stamps.take()),
+            None => self.stamps.take(),
+        };
+        if let Some(done) = done {
+            card_times::landed(done);
+        }
+        let mut stamps = None;
+        card_times::work(
+            host,
+            list,
+            &mut stamps,
+            card_times::Program::Own(card_times::PRESENT),
+        );
+        stamps
+    }
+
+    /// Keeps `stamps`, the present list's of slot `ahead` (none for the
+    /// list waited for), to be counted at the list's next use once it was
+    /// `sent`; else their slab is given back.
+    fn keep_stamps(
+        &mut self,
+        ahead: Option<usize>,
+        stamps: Option<card_times::Stamps>,
+        sent: bool,
+    ) {
+        let Some(stamps) = stamps else {
+            return;
+        };
+        if !sent {
+            card_times::give_back(stamps);
+            return;
+        }
+        match ahead.and_then(|at| self.ahead.get_mut(at)) {
+            Some(slot) => slot.stamps = Some(stamps),
+            None => self.stamps = Some(stamps),
+        }
     }
 
     /// The slot of the ring whose list frame `number`'s present is sent on
@@ -1148,10 +1208,13 @@ fn laid_around(
     (there, back)
 }
 
-/// `list` closed, as a list to send; none when it cannot be.
+/// `list` closed, its stamps of the card's clock `stamps` closed first, as
+/// a list to send; none when it cannot be.
 fn closed(
     list: &ID3D12GraphicsCommandList,
+    stamps: &mut Option<card_times::Stamps>,
 ) -> Option<windows::Win32::Graphics::Direct3D12::ID3D12CommandList> {
+    card_times::close(list, stamps);
     unsafe { list.Close() }.ok()?;
     list.cast().ok()
 }

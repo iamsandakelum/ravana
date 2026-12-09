@@ -1,5 +1,6 @@
 //! Title copies joined end to end, and resets ahead of the card, with
-//! values of our own.
+//! values of our own; and lists sent noted with their submission for the
+//! card's time between lists.
 
 use std::sync::PoisonError;
 use std::sync::atomic::Ordering;
@@ -496,4 +497,38 @@ fn executions_joining_a_pass_take_no_stamp() {
             named("a pass", 2),
         ])
     );
+}
+
+/// On the card, with the card's clock stamped: a list sent to the main
+/// queue is noted with a submission of its own and the queue's clock read
+/// before the send, behind the wait put on the queue since lists were last
+/// sent; the note is taken once, and the list's stamps land with it.
+#[test]
+fn lists_sent_are_noted_with_their_submission() {
+    use crate::host::HostQueue;
+    use crate::output::card_times::{self, between};
+    use windows::core::Interface;
+    let _turn = crate::tests::host::CARD
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    card_times::TESTED.set(true);
+    let mut list = HostList::fresh(host).unwrap();
+    assert!(list.close().is_ok());
+    assert!(list.reset().is_ok());
+    assert!(list.close().is_ok());
+    let address = list.command_list().map_or(0, |sent| sent.as_raw().addr());
+    between::waited(HostQueue::Main, between::WAIT_COPY);
+    let ran = host.run_now(&[list.command_list()]).is_ok();
+    let sent = between::sent_of(address);
+    let again = between::sent_of(address);
+    drop(list);
+    card_times::TESTED.set(false);
+    assert!(ran && address != 0);
+    let sent = sent.expect("the list sent was not noted");
+    assert!(sent.submission > 0 && sent.clock > 0);
+    assert_ne!(sent.waits & between::WAIT_COPY, 0);
+    assert_eq!(again, None);
 }

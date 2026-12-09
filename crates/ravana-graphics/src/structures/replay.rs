@@ -437,6 +437,7 @@ impl Beside {
     /// Sends `lists` to the second queue of `host`, signalled when done.
     fn send(&mut self, host: &Host, lists: &[Option<ID3D12CommandList>]) {
         let queue = host.queue_on(HostQueue::Second);
+        crate::output::card_times::between::sending(queue, HostQueue::Second, lists);
         unsafe { queue.ExecuteCommandLists(lists) };
         self.value += 1;
         let _ = unsafe { queue.Signal(&self.fence, self.value) };

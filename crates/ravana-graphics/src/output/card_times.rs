@@ -25,8 +25,11 @@
 //! the game's render phase, phases told apart with `RAVANA_PHASE_TIMES=1`,
 //! is summed from that many seconds after the game opens its input for that
 //! long and written at the window's end to `card-times-<process>.tsv` in the
-//! logs folder, a line a phase and program. Off, a call of work costs one
-//! load of the switch.
+//! logs folder, a line a phase and program. The time on each host queue
+//! between its lists, what no list's stamps cover, is told on a line of its
+//! own by how the list after it came to the queue (`between`); the
+//! present's lists stamp themselves as the present. Off, a call of work
+//! costs one load of the switch.
 
 use std::collections::HashMap;
 use std::io::Write as _;
@@ -36,12 +39,16 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use ravana_core::switches::{Flag, Rule, Text};
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_QUERY_HEAP_DESC, D3D12_QUERY_HEAP_TYPE_TIMESTAMP, D3D12_QUERY_TYPE_TIMESTAMP,
-    ID3D12GraphicsCommandList, ID3D12QueryHeap,
+    ID3D12CommandList, ID3D12GraphicsCommandList, ID3D12QueryHeap,
 };
+
+use windows::core::Interface;
 
 use crate::host::{Host, HostQueue};
 use crate::memory::factory::{self, Buffer, Kind};
 use crate::pipeline::host_build::HostPipeline;
+
+pub mod between;
 
 /// Whether lists stamp the card's clock by program: `RAVANA_CARD_TIMES`,
 /// only when 1.
@@ -119,6 +126,10 @@ pub const TITLE_CLEARS: &str = "title clears";
 /// date and the moves it records for them.
 pub const TITLE_COPIES: &str = "title copies";
 
+/// The stretch a present list runs: the picture drawn into the screen's
+/// buffer with what goes over it.
+pub const PRESENT: &str = "present";
+
 impl Program {
     /// Whether it is `other`.
     fn same(&self, other: &Self) -> bool {
@@ -164,6 +175,8 @@ pub struct Stamps {
     queue: usize,
     /// The host queue its run went to; the main one until told.
     host: HostQueue,
+    /// The list, by its address as it is sent, for how it was sent.
+    list: usize,
 }
 
 /// Slabs given back.
@@ -351,6 +364,9 @@ pub fn work(
             resolved: false,
             queue: 0,
             host: HostQueue::Main,
+            list: list
+                .cast::<ID3D12CommandList>()
+                .map_or(0, |sent| sent.as_raw().addr()),
         });
         if !TELLING.swap(true, Ordering::Relaxed) {
             crate::output::meter::add_speaker(speak);
@@ -467,8 +483,9 @@ pub fn stretches(ticks: &[u64], stretches: &[(String, u64)]) -> Vec<(String, u64
 }
 
 /// Once the card has run the list whose stamps are `stamps`, as it is
-/// reset: each stretch counted for its program, the slab kept for the
-/// lists to come.
+/// reset: each stretch counted for its program, the list kept with how it
+/// was sent for the time between lists, the slab kept for the lists to
+/// come.
 pub fn landed(stamps: Stamps) {
     if stamps.resolved && stamps.taken > 1 {
         let count = usize::try_from(stamps.taken).unwrap_or(0);
@@ -482,6 +499,8 @@ pub fn landed(stamps: Stamps) {
             .map(|(program, calls)| (program.name(), *calls))
             .collect();
         let spans = stretches(&ticks, &named);
+        let last = named.last().map_or("", |(name, _)| name.as_str());
+        between::landed(stamps.host, &ticks, between::sent_of(stamps.list), last);
         LONGEST
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -531,9 +550,11 @@ pub fn landed(stamps: Stamps) {
 }
 
 /// Gives the slab of `stamps`, a list's let go before the card ran what
-/// they stamp, back for the lists to come, counting nothing: its query
-/// heap stays, as a list recorded with it may still name it.
+/// they stamp, back for the lists to come, counting nothing, and forgets
+/// how the list was sent: its query heap stays, as a list recorded with it
+/// may still name it.
 pub fn give_back(stamps: Stamps) {
+    let _ = between::sent_of(stamps.list);
     SLABS
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
@@ -543,7 +564,7 @@ pub fn give_back(stamps: Stamps) {
 /// The query heap of `stamps`, by its address, for the tests.
 #[cfg(test)]
 pub fn heap_of(stamps: &Stamps) -> usize {
-    windows::core::Interface::as_raw(&stamps.slab.heap).addr()
+    stamps.slab.heap.as_raw().addr()
 }
 
 /// The slabs kept for the lists to come, for the tests.
@@ -581,14 +602,16 @@ pub fn top<S: std::hash::BuildHasher>(
 /// spent longest on with their milliseconds, calls and share of the card
 /// time measured, and the lists started and lead-ins stamped, then the
 /// card's time by the game's queue; nothing in a second with none. The
-/// window of `RAVANA_CARD_TIMES_WINDOW` is followed first. The time at the
-/// title's barriers goes to F3.
+/// window of `RAVANA_CARD_TIMES_WINDOW` is followed first, and the time
+/// between lists on each host queue is told before the rest. The time at
+/// the title's barriers goes to F3.
 #[expect(
     clippy::cast_precision_loss,
     reason = "a second's ticks, calls and frames are far below 2^52"
 )]
 fn speak(frames: u64, _long: bool) {
     follow_window(frames);
+    between::speak(frames.max(1) as f64, ticks_in_a_ms());
     let counted = STARTS
         .each_ref()
         .map(|count| count.swap(0, Ordering::Relaxed));

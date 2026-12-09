@@ -369,19 +369,19 @@ fn signal(queue: &Queue, value: u64) {
 /// WARP beside the card's is, is left as it is: its device would refuse
 /// the wait, and nothing sent up is in its memory. Called under the host's
 /// submission lock, as lists are put on its queue, so whatever goes there
-/// after it is behind the copies.
-pub fn behind(device: &ID3D12Device, queue: &ID3D12CommandQueue) {
+/// after it is behind the copies. Whether a wait was put.
+pub fn behind(device: &ID3D12Device, queue: &ID3D12CommandQueue) -> bool {
     let value = SENT
         .load(Ordering::Acquire)
         .max(PROMISED.load(Ordering::Acquire));
     if value == 0 {
-        return;
+        return false;
     }
     let Some(copies) = QUEUE.get().and_then(Option::as_ref) else {
-        return;
+        return false;
     };
     if DEVICE.load(Ordering::Acquire) != device.as_raw().addr() {
-        return;
+        return false;
     }
     let mut waited = WAITED.lock().unwrap_or_else(PoisonError::into_inner);
     let key = queue.as_raw().addr();
@@ -393,14 +393,14 @@ pub fn behind(device: &ID3D12Device, queue: &ID3D12CommandQueue) {
         .find(|(queue, _)| *queue == key)
         .map(|(_, told)| told)
     else {
-        return;
+        return false;
     };
     if value <= *told {
-        return;
+        return false;
     }
     *told = value;
     if unsafe { copies.fence.GetCompletedValue() } >= value {
-        return;
+        return false;
     }
     if let Err(error) = unsafe { queue.Wait(&copies.fence, value) } {
         crate::failure::fail(&format!(
@@ -408,6 +408,7 @@ pub fn behind(device: &ID3D12Device, queue: &ID3D12CommandQueue) {
         ));
     }
     COUNTS[4].fetch_add(1, Ordering::Relaxed);
+    true
 }
 
 /// A list of the copy queue's, open on its allocator: one whose send has
