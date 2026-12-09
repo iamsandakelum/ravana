@@ -187,7 +187,7 @@ impl Setting {
                 "DLSS or AMD FSR shows extra frames between the ones the game draws: smoother motion, slightly later response. DLSS's pause without focus."
             }
             Self::RayTracing => {
-                "The game's traced light, reflections and shadows. Off lights the world without rays; the shader cores keep the console's picture, slowly; the RT cores trace them through DXR."
+                "The game's traced light, reflections and shadows. Off lights the world without rays: Ravana estimates the light in shade, less smooth than the console's. The shader cores keep the console's picture, slowly; the RT cores trace the rays through DXR."
             }
             Self::FrameRate => {
                 "How often the game makes a frame; it was made for 30. Faster rates, up to 120 and unlimited, are untested and can change how it plays."
@@ -1114,7 +1114,9 @@ pub fn value(setting: Setting, config: &Config, context: Context<'_>) -> Shown {
         Setting::Sharpening => sharpening_shown(config, context),
         Setting::FrameGeneration => frames_shown(config, context),
         Setting::RayTracing => match graphics.ray_tracing {
-            RayTracing::Off => Shown::parts("off", &["no rays", "dark areas filled in"], ""),
+            RayTracing::Off => {
+                Shown::parts("off", &["no rays", "light estimated, less smooth"], "")
+            }
             RayTracing::Software => Shown::parts(
                 "on the shader cores",
                 &["slow", "the console's picture"],
@@ -3428,12 +3430,13 @@ mod tests {
         );
     }
 
-    /// Ray tracing reads off by default, with no rays and dark areas filled
-    /// in; lists the shader cores, noted slow, and the card's RT cores
-    /// through DXR with the game's light, shadows and reflections, all
-    /// offered; steps to the shader cores, then the RT cores, and back,
-    /// stopping at the ends, writing the key and taking it out at off; on
-    /// the RT cores a start honours it; and the dark areas follow it.
+    /// Ray tracing reads off by default, with no rays and the light
+    /// estimated, less smooth; lists the shader cores, noted slow, and the
+    /// card's RT cores through DXR with the game's light, shadows and
+    /// reflections, all offered; steps to the shader cores, then the RT
+    /// cores, and back, stopping at the ends, writing the key and taking it
+    /// out at off; on the RT cores a start honours it; and the dark areas
+    /// follow it.
     #[test]
     fn ray_tracing_offers_off_and_both_cores() {
         let mut config = config(PathBuf::from("home"));
@@ -3441,7 +3444,7 @@ mod tests {
         let read = shown(Setting::RayTracing, &config, at);
         assert_eq!(
             (read.value.as_str(), read.note_text().as_str()),
-            ("off", "no rays · dark areas filled in")
+            ("off", "no rays · light estimated, less smooth")
         );
         assert!(honoured(Setting::RayTracing, &config, at));
         assert_eq!(why_not(Setting::RayTracing, &config, at), None);
@@ -3453,7 +3456,7 @@ mod tests {
         assert_eq!(
             read_out(&listed),
             [
-                "*off | no rays · dark areas filled in",
+                "*off | no rays · light estimated, less smooth",
                 "on the shader cores | slow · the console's picture",
                 "on the RT cores | through DXR · the game's light, shadows and reflections"
             ]
