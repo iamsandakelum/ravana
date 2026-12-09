@@ -61,7 +61,7 @@ use crate::descriptor::pc::{
     PcHeap, constant_view, heaps_bound, make_slot_at, make_slot_kept, make_slot_staged, readable,
     readied_by_list, rebuild_slot, stride_word, view_address,
 };
-use crate::descriptor::pc::{Rests, memory_span, readable_decoded};
+use crate::descriptor::pc::{Rests, memory_span, readable_decoded, readable_kept};
 use crate::descriptor::record::{self, VIEW_TAG};
 use crate::descriptor::staged;
 use crate::descriptor::view::TitleView;
@@ -543,16 +543,19 @@ impl CardHeaps<'_> {
         super::kept_tables::abandon(self.host, run);
     }
 
-    /// Makes the view of title slot `slot` of `heap` readable by the list's
-    /// commands. `handle` is the slot's record, and `stores` says whether a
-    /// storing stage reads it. Constant views are skipped, because their
-    /// table fills them. So are views the list readied since their inputs
-    /// last changed. With `RAVANA_RECORDS_ONCE=1` the record is read and
-    /// decoded once. Otherwise it is read again for the constant check and
-    /// again for the view. Returns what the view depends on.
+    /// Makes the view of title slot `slot` of `heap`, whose card side is
+    /// `pc`, readable by the list's commands. `handle` is the slot's record,
+    /// and `stores` says whether a storing stage reads it. Constant views are
+    /// skipped, because their table fills them. So are views the list
+    /// readied since their inputs last changed. With `RAVANA_RECORDS_ONCE=1`
+    /// the record is read once, and decoded once unless its staged view
+    /// kept what readying it takes, `RAVANA_STAGED_READY`: the view the list
+    /// found is live while the list is. Otherwise it is read again for the
+    /// constant check and again for the view. Returns what the view depends
+    /// on.
     fn ready_entry(
         &mut self,
-        (heap, slot): (&DescriptorHeap, u32),
+        (pc, heap, slot): (&PcHeap, &DescriptorHeap, u32),
         handle: usize,
         stores: bool,
     ) -> Rests {
@@ -565,8 +568,16 @@ impl CardHeaps<'_> {
             if let Some(rests) = self.list.readied(key, stores) {
                 return rests;
             }
-            let view = words.and_then(|(i, g)| crate::descriptor::table::decode(i, g));
-            let rests = readable_decoded(self.host, self.list, (heap, slot), view.as_ref(), stores);
+            let kept = pc
+                .staged()
+                .and_then(|region| region.kept(key, &self.list.live));
+            let rests = if let Some(kept) = kept {
+                let parts = unsafe { kept.parts() };
+                readable_kept(self.host, self.list, (heap, slot), parts, stores)
+            } else {
+                let view = words.and_then(|(i, g)| crate::descriptor::table::decode(i, g));
+                readable_decoded(self.host, self.list, (heap, slot), view.as_ref(), stores)
+            };
             self.list.rests(key, stores, rests);
             return rests;
         }
@@ -652,7 +663,8 @@ impl CardHeaps<'_> {
                                 make_slot_staged(host, pc, heap, (title_slot, slot));
                             let view =
                                 read.and_then(|(i, g)| crate::descriptor::table::decode(i, g));
-                            Some((shown, kept, memory_span(view.as_ref())))
+                            let span = memory_span(view.as_ref());
+                            Some((shown, kept, span, view))
                         },
                     )
                 })
@@ -719,7 +731,7 @@ impl CardHeaps<'_> {
                 }
                 pc.set_stride(slot, stride);
                 pc.note_null(slot, 0);
-                Some((None, true, (address, length)))
+                Some((None, true, (address, length), None))
             },
         )?;
         constants::counted(constants::Place::InCopy(gpu));
@@ -1034,7 +1046,8 @@ impl Heaps for CardHeaps<'_> {
                 continue;
             };
             if !readied {
-                textures |= self.ready_entry((heap, slot), handle, table.stores) == Rests::Textures;
+                textures |=
+                    self.ready_entry((pc, heap, slot), handle, table.stores) == Rests::Textures;
             }
             unsafe { views::slot(self.list.number(), handle) };
         }
@@ -1133,7 +1146,8 @@ impl Heaps for CardHeaps<'_> {
                 readied_by_list(|| rebuild_slot(self.host, pc, heap, slot, true));
             }
             if !readied {
-                textures |= self.ready_entry((heap, slot), handle, table.stores) == Rests::Textures;
+                textures |=
+                    self.ready_entry((pc, heap, slot), handle, table.stores) == Rests::Textures;
             }
             unsafe { views::slot(self.list.number(), handle) };
         }

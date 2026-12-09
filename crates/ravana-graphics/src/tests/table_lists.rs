@@ -8,7 +8,9 @@
 //! check of a list's staged views keeps one as made afresh and lets one
 //! that differs go; with `RAVANA_STAGED_MIRRORED`, a mirrored slot whose
 //! card view was made from an older record is named by its record's staged
-//! view, and the draw does not make the slot.
+//! view, and the draw does not make the slot; with `RAVANA_STAGED_READY`, a
+//! texture view past the mirrored slots is readied from what its staged
+//! view kept, as from its decoded record.
 
 use std::ffi::c_void;
 use std::sync::Arc;
@@ -19,7 +21,7 @@ use windows::core::Interface;
 
 use super::method;
 use crate::descriptor::heap::{DescriptorHeap, create};
-use crate::descriptor::pc::PcHeap;
+use crate::descriptor::pc::{PcHeap, SHADER_READ};
 use crate::descriptor::record::{self, VIEW_TAG};
 use crate::descriptor::write::{constant, shader_resource};
 use crate::draw::binder::{Fresh, Heaps};
@@ -69,6 +71,35 @@ fn buffer(start: u64) -> *mut c_void {
         create_at(
             std::ptr::null_mut(),
             start,
+            &raw const description,
+            0,
+            std::ptr::null(),
+            &ID3D12Resource::IID,
+            &raw mut object,
+        )
+    };
+    assert_eq!(created, S_OK);
+    object
+}
+
+/// A title texture of 64 by 32 texels in 8-bit RGBA at `address`, one
+/// level, that the title fills.
+fn texture(address: u64) -> *mut c_void {
+    let description = ResourceDescription {
+        dimension: 3,
+        width: 64,
+        height: 32,
+        depth_or_array: 1,
+        mips: 1,
+        format: 28,
+        samples: 1,
+        ..ResourceDescription::default()
+    };
+    let mut object = std::ptr::null_mut();
+    let created = unsafe {
+        create_at(
+            std::ptr::null_mut(),
+            address,
             &raw const description,
             0,
             std::ptr::null(),
@@ -399,4 +430,71 @@ fn mirrored_slots_on_older_records_name_staged_views() {
     assert!(staged && !named[0].1);
     assert_eq!((&*named[1].0, named[1].1), (&[60, 61][..], true));
     assert_eq!((&*named[2].0, named[2].1), (&[60, 61][..], true));
+}
+
+/// A texture view past the mirrored slots readied from what its staged view
+/// kept, `RAVANA_STAGED_READY`: the list names the view's staged slot, finds
+/// the view kept for its record, asks the texture's upload once and wants
+/// its copy in the shader-read states. A list with readying from staged
+/// views off names the same slot, finds none, and readies the record from
+/// its decoded words to the same upload and states.
+#[test]
+fn texture_views_are_readied_from_their_staged_views() {
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let Some((views, pc)) = large_heap(host) else {
+        return;
+    };
+    let release: Count = unsafe { method(views, 0x10) };
+    let state = unsafe { Object::<DescriptorHeap>::state(views) };
+    let past = pc.sizing().mirrored + 30;
+    let object = texture(0x7741_0000_0000);
+    let handle = state.handle(past).unwrap();
+    unsafe { shader_resource(std::ptr::null_mut(), object, std::ptr::null(), handle) };
+    let plan = plan_of(&[ResourceKind::Srv]);
+    let table = Fresh {
+        handle: handle as u64,
+        count: 1,
+        plan: &plan,
+        selected: &[],
+        stores: false,
+    };
+    let key = unsafe { record::read(handle, VIEW_TAG) }
+        .map_or(0, |(i, g)| u64::from(g) << 32 | u64::from(i));
+    let title_heaps = [views.expose_provenance(), 0];
+    let mut seen = Vec::new();
+    for from_staged in [true, false] {
+        crate::descriptor::staged::READY_TESTED.set(from_staged);
+        let mut list = HostList::fresh(host).unwrap();
+        let words = CardHeaps {
+            host,
+            list: &mut list,
+            title: title_heaps,
+        }
+        .list(&table)
+        .unwrap();
+        let found = pc
+            .staged()
+            .is_some_and(|region| region.kept(key, &list.live).is_some());
+        let states: Vec<u32> = list.noted().iter().map(|noted| noted.start).collect();
+        seen.push((words[0], found, list.uploads().len(), states));
+        assert!(list.reset().is_ok());
+    }
+    crate::descriptor::staged::READY_TESTED.set(true);
+    let staged = pc.staged().is_some_and(|region| region.holds(seen[0].0));
+    drop(pc);
+    let let_go: Count = unsafe { method(object, 0x10) };
+    assert_eq!(unsafe { let_go(object) }, 0);
+    assert_eq!(unsafe { release(views) }, 0);
+    assert!(staged);
+    assert_eq!(
+        (seen[0].1, seen[0].2, &*seen[0].3),
+        (true, 1, &[SHADER_READ][..])
+    );
+    assert_eq!((seen[1].0, seen[1].1), (seen[0].0, false));
+    assert_eq!((seen[1].2, &seen[1].3), (seen[0].2, &seen[0].3));
 }
