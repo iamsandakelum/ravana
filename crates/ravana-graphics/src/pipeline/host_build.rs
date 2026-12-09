@@ -147,6 +147,9 @@ pub struct HostPipeline {
     /// Whether it is the game's interface composite, before whose draw
     /// frame generation copies the frame without the interface.
     pub composite: bool,
+    /// Whether it is the draw that lays a movie frame over the interface
+    /// stage, which keeps the movie's 16:9 shape.
+    pub movie: bool,
     /// Its shaders, by stage and short hash.
     pub name: String,
     /// The host pipeline's own hash, as the library names it: its kind,
@@ -597,6 +600,7 @@ fn assemble(
         .map(|(shader, _)| shader.short.as_str())
         .collect();
     let composite = crate::upscale::hudless::composite(&shorts);
+    let movie = crate::draw::canvas::movie(&shorts);
     let inputs = state.as_ref().map_or_else(Vec::new, inputs);
     let vertex_slots = inputs
         .iter()
@@ -621,6 +625,7 @@ fn assemble(
         inputs,
         rectangles,
         composite,
+        movie,
         name,
         key,
         summary: state.as_ref().map_or_else(String::new, summary),
