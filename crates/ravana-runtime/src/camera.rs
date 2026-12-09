@@ -1,5 +1,5 @@
-//! The mouse turning the game's camera itself, one to one, unless
-//! `RAVANA_MOUSE_CAMERA=0`: Ravana's code stands after the game's look
+//! The mouse turning the game's camera itself, one to one, with
+//! `RAVANA_MOUSE_CAMERA=1`: Ravana's code stands after the game's look
 //! input, the one function both of its player cameras call each frame to
 //! fill their look block with the turn the stick asks for, and adds the
 //! mouse's turn for the frame to the block's heading and pitch, slowed by
@@ -23,9 +23,9 @@ use ravana_title::hooks::{
     CAMERA_SWING_SPRINGS as SWING_SPRINGS, CAMERA_TURN as TURN, CAMERA_ZOOM as ZOOM, LookInput,
 };
 
-/// `RAVANA_MOUSE_CAMERA`, on unless 0: the mouse turns the game's camera
-/// itself.
-static MOUSE_CAMERA: Flag = Flag::new("RAVANA_MOUSE_CAMERA", Rule::OnUnlessZero);
+/// `RAVANA_MOUSE_CAMERA`, on only when 1 until a run proves it: the mouse
+/// turns the game's camera itself.
+static MOUSE_CAMERA: Flag = Flag::new("RAVANA_MOUSE_CAMERA", Rule::OnlyIfOne);
 
 /// The fill as it was.
 static ORIGINAL: AtomicUsize = AtomicUsize::new(0);
@@ -195,7 +195,7 @@ extern "system" fn fill(block: u64, first: u64, r8: u64, r9: u64) -> u64 {
 
 /// Puts Ravana's code after the game's look input and in place of the
 /// swing back's call in the image at `base` whose executable hashes to
-/// `build`, unless `RAVANA_MOUSE_CAMERA=0`: every part checked first,
+/// `build`, with `RAVANA_MOUSE_CAMERA=1`: every part checked first,
 /// nothing changed when one differs, and the camera taking the mouse only
 /// once both are in. Called before the game runs.
 pub(crate) fn install(base: usize, build: Option<&str>) {

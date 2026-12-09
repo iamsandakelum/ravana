@@ -412,7 +412,7 @@ Xbox controllers work as on the console. Up to four controllers and the keyboard
 
 - Keys follow the situation: on foot, driving, flying or in menus. Each maps to one of the game's own actions, so taps and holds behave like the controller buttons.
 - On-screen prompts show your keys in the game's icon style. They switch to controller buttons as soon as you use a controller.
-- The mouse turns the camera one to one.
+- The mouse pushes the right stick, so the game's stick puzzles answer to it. `RAVANA_MOUSE_CAMERA=1` makes it turn the camera one to one instead.
 - In menus, <kbd>Enter</kbd> or a left click accepts, <kbd>Esc</kbd>, <kbd>Backspace</kbd> or a right click goes back, and the wheel scrolls. Menus have no hover pointer yet.
 - Keys count only while the game window has focus. Ravana never keeps or logs what you type elsewhere.
 
