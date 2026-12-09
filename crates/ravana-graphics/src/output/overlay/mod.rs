@@ -5,7 +5,7 @@
 //! memory, the PC and their history; F3 the extended figures, where a
 //! frame's time goes. All may show at once, the counter in the corner, the
 //! full panel under it and the extended figures beside the full panel, or
-//! under the counter without it. F4, or a pad's two sticks pressed
+//! under the counter without it. F4, or a pad's View and Menu pressed
 //! together, opens the settings menu at the top in the middle of the
 //! picture, over the panels, in their letters; while it is open the game
 //! gets no input. Their letters are as large as text at the display's own

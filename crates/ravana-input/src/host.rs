@@ -87,8 +87,8 @@ const BUTTON_KEYS: [u32; 5] = [0x01, 0x02, 0x04, 0x05, 0x06];
 /// How many losses and returns of the keyboard and mouse are logged.
 const SWITCHES_TOLD: u32 = 8;
 
-/// The number of Ravana's key for its menu, F4, which both sticks pressed
-/// together press too.
+/// The number of Ravana's key for its menu, F4, which a pad's View and
+/// Menu pressed together press too.
 const MENU_KEY: u8 = 4;
 
 /// The HID usage page and usages of the mouse and the keyboard.
@@ -255,7 +255,7 @@ impl Input {
         let elapsed = self.started.elapsed();
         let table = bindings::current();
         let controllers = controllers(&mut self.slots);
-        if self.menu.toggles(&controllers) {
+        if self.menu.toggles(&controllers, now) {
             panels::press(MENU_KEY);
         }
         let open = menu::open();

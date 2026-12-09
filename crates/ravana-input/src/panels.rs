@@ -1,7 +1,7 @@
 //! Ravana's keys for its panels and menu: F1 to F4, pressed in the game's
 //! window, go to the listener the runtime sets and never reach the game;
 //! a key held down counts once. Alt with F4 is a system key and still
-//! closes the window. A pad's two sticks pressed together count as F4.
+//! closes the window. A pad's View and Menu pressed together count as F4.
 
 use std::sync::OnceLock;
 
