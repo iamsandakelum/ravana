@@ -289,6 +289,7 @@ impl Worker {
                 told: told::gather(),
                 screen: super::screen::told(),
                 output: output.map(|output| (output.width, output.height)),
+                card_state: self.figures.0.card_state,
             };
             self.extended = (gathered, Some(now));
         }

@@ -685,6 +685,7 @@ impl Host {
         adapter: Option<&IDXGIAdapter1>,
         second: bool,
     ) -> Result<Self, GraphicsError> {
+        wait_for_warp(adapter);
         failure::note_timeout_policy();
         let kept = crate::removal::turn_on();
         let debug_layer = crate::removal::turn_on_layer();
@@ -814,6 +815,23 @@ fn adapter_of(device: &ID3D12Device) -> Option<IDXGIAdapter3> {
     let luid = unsafe { device.GetAdapterLuid() };
     unsafe { factory.EnumAdapterByLuid(luid) }.ok()
 }
+
+/// Waits for WARP's turn for the test on this thread when `adapter` is
+/// software, [`crate::tests::hold_warp`].
+#[cfg(test)]
+fn wait_for_warp(adapter: Option<&IDXGIAdapter1>) {
+    let software = adapter
+        .and_then(|adapter| unsafe { adapter.GetDesc1() }.ok())
+        .is_some_and(|description| !on_a_card(&description));
+    if software {
+        crate::tests::hold_warp();
+    }
+}
+
+/// Nothing outside the tests: only they make hosts on WARP beside one
+/// another.
+#[cfg(not(test))]
+const fn wait_for_warp(_: Option<&IDXGIAdapter1>) {}
 
 /// Whether the adapter `description` names is a card: neither software
 /// nor remote, not Microsoft's, with memory of its own.

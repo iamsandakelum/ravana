@@ -15,7 +15,13 @@
 //! list, whose lead-in lands their uploads before the draw runs; the first
 //! bind of a frame of a view heap's stride table runs it as the frame's own
 //! pass, with the frame's staging bytes, sharing the frame's time with the
-//! early pass.
+//! early pass. After a frame's first graphics draw the early pass runs
+//! again at a later graphics draw once the view heap's pick backlog was
+//! written since its last pass and `RAVANA_TEXTURE_PASS_AGAIN_MS` (2; 0
+//! never) have passed since the last such pass, so a slot the title writes
+//! within a frame is made, its copy sent up and shown in milliseconds
+//! rather than at the next frame's first draw; it shares the frame's time
+//! as every pass does.
 //! A bake never reads its own targets, nor a texture the title denies
 //! shader reads of, and one whose colour targets are not all on the card
 //! is dropped, as its outputs would go nowhere or into the wrong targets.
@@ -27,6 +33,7 @@
 
 use std::collections::HashSet;
 use std::ffi::c_void;
+use std::sync::LazyLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
@@ -68,6 +75,22 @@ const BAKE_DEFAULT: i64 = 1_500;
 
 /// The frame's own pass's budget when the switch is unset.
 const FRAME_DEFAULT: i64 = 16;
+
+/// The least milliseconds between two early passes run again after a
+/// frame's first draw: `RAVANA_TEXTURE_PASS_AGAIN_MS`; 0 runs the early
+/// pass only at a frame's first draw.
+static AGAIN: Number = Number::new("RAVANA_TEXTURE_PASS_AGAIN_MS");
+
+/// The least milliseconds between early passes run again when the switch
+/// is unset.
+const AGAIN_DEFAULT: i64 = 2;
+
+/// When the last early pass run again began, in microseconds since
+/// [`AGAIN_EPOCH`].
+static AGAIN_AT: AtomicU64 = AtomicU64::new(0);
+
+/// The instant [`AGAIN_AT`] counts from.
+static AGAIN_EPOCH: LazyLock<Instant> = LazyLock::new(Instant::now);
 
 /// Whether a bake's pass runs marked as baking, and after the frame's
 /// first draw only on texture news: `RAVANA_BAKE_EXACT`, on unless 0.
@@ -735,6 +758,37 @@ pub unsafe fn frame_pass(host: &Host, list: &mut HostList, view_heap: usize) -> 
     served
 }
 
+/// Whether the early pass runs again at a graphics draw after the frame's
+/// first, by [`again_due`]: the view heap at `view_heap`'s pick backlog
+/// written since its last pass, and the least time between such passes
+/// passed since the last, the thread that finds it so taking the turn.
+///
+/// # Safety
+///
+/// `view_heap` is 0 or a live title descriptor heap.
+unsafe fn again(view_heap: usize) -> bool {
+    let every = AGAIN.or(AGAIN_DEFAULT);
+    if every <= 0 || !unsafe { heap_pass::has_news(view_heap) } {
+        return false;
+    }
+    let now = u64::try_from(AGAIN_EPOCH.elapsed().as_micros()).unwrap_or(u64::MAX);
+    let last = AGAIN_AT.load(Ordering::Relaxed);
+    again_due(every, true, (now, last))
+        && AGAIN_AT
+            .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+}
+
+/// Whether an early pass runs again `every` milliseconds at least after
+/// the last, at `now` microseconds against `last`, the backlog having
+/// `news`: never for `every` of 0 or less, nor without news.
+pub fn again_due(every: i64, news: bool, (now, last): (u64, u64)) -> bool {
+    let Ok(every) = u64::try_from(every) else {
+        return false;
+    };
+    every > 0 && news && now >= last.saturating_add(every.saturating_mul(1_000))
+}
+
 /// Whether a bake's pass runs, spec 06 3.19 step 6: with time `left`, at
 /// the frame's `first` draw, when not `exact`, or when the texture news
 /// `now` differ from those `served` when a pass last served every due slot.
@@ -846,7 +900,7 @@ pub fn ahead(ahead: &mut Ahead<'_>) -> bool {
     let baking = bake > 0 && is_bake(shaders, &shape_of(ahead.state));
     let (host, view_heap) = (ahead.host, ahead.view_heap);
     if !baking {
-        if first && early > 0 && view_heap != 0 {
+        if early > 0 && view_heap != 0 && (first || unsafe { again(view_heap) }) {
             unsafe { early_pass(host, ahead.list, view_heap, early) };
         }
         return true;

@@ -3,11 +3,13 @@
 //! most of each frame, on the reference laptop, its card's memory over its
 //! budget, with every figure the lines tell filled in: the line's thread by
 //! kind, the questions asked ahead, the two queues, the sends ahead, the
-//! holds, the scratch slots, the clamps' buffers, the work off the line
-//! and the ray-tracing structures built on the host.
+//! holds, the scratch slots, the clamps' buffers, the work off the line,
+//! the ray-tracing structures built on the host and the card's clocks,
+//! heat and power, held down by all three of the driver's reasons.
 
 use ravana_sys::machine::Modules;
 use ravana_sys::memory::MemoryStatus;
+use ravana_sys::nvml::{Reading, Reasons};
 
 use super::extended::{self, Line, PART_NAMES, Second};
 use super::figures::{Figures, Lists, Machine, Memory, Pool, Preparing};
@@ -17,8 +19,8 @@ use super::screen::Screen;
 use super::sheets::Output;
 use super::status::{self, History, Sources};
 use super::told::{
-    Asked, Detail, Holds, KeptHeaps, Landings, Pacing, Passes, Queues, Rays, Relay, Scratch, Sends,
-    Staged, Standing, States, Sweep, Told, Watch,
+    Asked, Closes, Detail, Holds, KeptHeaps, Landings, Pacing, Passes, Queues, Rays, Relay,
+    Scratch, Sends, Staged, Standing, States, Sweep, Told, Watch,
 };
 use crate::output::costs::{PARTS, Part};
 use crate::output::shapes::{Plane, Shapes};
@@ -99,6 +101,9 @@ pub(super) const fn told() -> Told {
         standing: Some(Standing {
             shown: 0.0,
             made_again: 2.1,
+            blank: 0.0,
+            blank_most: 0.0,
+            blank_tokens: 0.0,
         }),
         staged: Some(Staged {
             made: 3.0,
@@ -117,6 +122,12 @@ pub(super) const fn told() -> Told {
             ms: 31.5,
             slots: 45_757.0,
             everywhere: 0.4,
+        }),
+        closes: Some(Closes {
+            aside: 68.2,
+            helper_ms: 6.1,
+            game_ms: 0.4,
+            line_ms: 0.6,
         }),
         landings: Some(Landings {
             count: 20.4,
@@ -214,6 +225,21 @@ pub(super) fn figures() -> Figures {
         left: 0,
         warming: None,
         screen: Some(screen()),
+        card_state: Some(card_state()),
+    }
+}
+
+/// The card at a hot moment: its clock at 2130 MHz and its memory's at
+/// 12001, 87 degrees, at its 115 W limit, its clocks held for power, for
+/// heat and by the hardware's slowdown.
+pub(super) const fn card_state() -> Reading {
+    Reading {
+        clock: Some(2_130),
+        memory_clock: Some(12_001),
+        celsius: Some(87),
+        milliwatts: Some(115_000),
+        limit_milliwatts: Some(115_000),
+        reasons: Some(Reasons(0x4 | 0x8 | 0x20)),
     }
 }
 
@@ -318,6 +344,7 @@ pub(super) fn more_beside(beside: &[String]) -> Panel {
         told: told(),
         screen: Some(screen()),
         output: Some((2_560, 1_600)),
+        card_state: Some(card_state()),
     };
     extended::panel(&figures, beside)
 }

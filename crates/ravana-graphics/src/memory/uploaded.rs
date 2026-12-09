@@ -42,7 +42,9 @@
 //! With `RAVANA_WRITTEN_PARTS=1` an upload after the first takes only the
 //! 4 KiB parts of the object the write log found written since the last,
 //! asked over the object alone, the whole object where the log cannot say;
-//! never with the check.
+//! never with the check. With `RAVANA_CLOSES_ASIDE` a write lock's close
+//! hands its upload to a helper, taken before the object's next lock or
+//! release and before a submission's sends; never with the check.
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -87,6 +89,19 @@ static LOCKED_PARTS: Flag = Flag::new("RAVANA_LOCKED_PARTS", Rule::OnUnlessZero)
 #[cfg(test)]
 pub(crate) static PARTS_TESTED: AtomicBool = AtomicBool::new(false);
 
+/// Whether a write lock's close on an object hands its upload to a
+/// helper, the game's thread only listing it: `RAVANA_CLOSES_ASIDE`, on
+/// unless 0.
+#[cfg_attr(
+    test,
+    expect(dead_code, reason = "tests hand closes aside only as each test says")
+)]
+static CLOSES_ASIDE: Flag = Flag::new("RAVANA_CLOSES_ASIDE", Rule::OnUnlessZero);
+
+/// Whether the tests hand closes' uploads to a helper.
+#[cfg(test)]
+pub(crate) static ASIDE_TESTED: AtomicBool = AtomicBool::new(false);
+
 /// Whether an object's uploads after its first take only the 4 KiB parts
 /// of it the write log found written since its last:
 /// `RAVANA_WRITTEN_PARTS`, on unless 0.
@@ -119,6 +134,20 @@ fn parts_wanted() -> bool {
         return !checking();
     }
     LOCKED_PARTS.on() && !checking()
+}
+
+/// Whether write locks' closes hand their uploads to a helper:
+/// `RAVANA_CLOSES_ASIDE`, in tests as a test says, and never with the
+/// check.
+fn closes_aside() -> bool {
+    #[cfg(test)]
+    {
+        ASIDE_TESTED.load(Ordering::Relaxed) && !checking()
+    }
+    #[cfg(not(test))]
+    {
+        CLOSES_ASIDE.on() && !checking()
+    }
 }
 
 /// The bytes of objects the sweep digests in a frame, at most.
@@ -279,6 +308,10 @@ pub struct Object {
     /// With `RAVANA_WRITTEN_PARTS=1`, the write log's answer its last
     /// upload was taken after; 0 for none known.
     stamp: AtomicU64,
+    /// Whether the upload of its last write lock's close waits for a
+    /// helper; held while that upload is taken, so a lock on it waits for
+    /// it.
+    closing: Mutex<bool>,
 }
 
 /// What an object's write locks did since its last upload: the title
@@ -675,6 +708,7 @@ fn register(start: usize, length: usize, heap: Heap, borrowed: bool) -> Arc<Obje
         copy: Mutex::new(None),
         parts: Mutex::new(Parts::default()),
         stamp: AtomicU64::new(0),
+        closing: Mutex::new(false),
     });
     let (stale, span) = {
         let mut map = objects_mut();
@@ -908,11 +942,16 @@ pub fn create_ended() {
 }
 
 /// The game gives back the memory at `memory` it allocated for a buffer:
-/// the object there, unless on memory handed to its making, leaves the
-/// registry.
+/// the upload of a close of the object there still waiting for a helper
+/// taken first, and the object, unless on memory handed to its making,
+/// leaves the registry.
 pub fn released(memory: usize) {
     if memory == 0 || !ANY.load(Ordering::Acquire) {
         return;
+    }
+    let found = objects().get(&memory).cloned();
+    if let Some(object) = found {
+        closing::before_use(&object);
     }
     let mut map = objects_mut();
     if map.get(&memory).is_some_and(|object| !object.borrowed)
@@ -924,11 +963,16 @@ pub fn released(memory: usize) {
     }
 }
 
-/// The game lets go of `buffer`: when its memory was handed to it, the
-/// object there on such memory leaves the registry.
+/// The game lets go of `buffer`: the upload of a close of the object at
+/// its memory still waiting for a helper taken first, and when its memory
+/// was handed to it, the object there on such memory leaves the registry.
 pub fn buffer_released(buffer: Buffer) {
     if buffer.memory == 0 || buffer.flags & ALLOCATED != 0 || !ANY.load(Ordering::Acquire) {
         return;
+    }
+    let found = objects().get(&buffer.memory).cloned();
+    if let Some(object) = found {
+        closing::before_use(&object);
     }
     let mut map = objects_mut();
     if map
@@ -960,8 +1004,9 @@ fn lock_object(lock: &Lock) -> Option<Arc<Object>> {
         })
 }
 
-/// The game opened `lock`: on an object of the class, a read lock takes it
-/// out of the class and any other is noted open on it, with
+/// The game opened `lock`: on an object of the class, the upload of a
+/// close still waiting for a helper taken first; a read lock takes it out
+/// of the class and any other is noted open on it, with
 /// `RAVANA_LOCKED_PARTS=1` the part of it the lock reaches noted written.
 /// Whether the lock was on an object of the class, so nothing else is made
 /// of it.
@@ -969,6 +1014,7 @@ pub fn locked(lock: &Lock) -> bool {
     let Some(object) = lock_object(lock).filter(|object| object.in_class()) else {
         return false;
     };
+    closing::before_use(&object);
     if lock.mode == 1 {
         object.leave(Leave::ReadLock);
     } else {
@@ -991,11 +1037,11 @@ pub fn locked(lock: &Lock) -> bool {
 }
 
 /// The game is about to close `lock`: on an object of the class, a write
-/// lock's close, seen opened or not, takes the whole object from title
-/// memory now for its copy when it has one, with `RAVANA_LOCKED_PARTS=1`
-/// what its write locks reached since its last upload, as its first use
-/// reads title memory otherwise. Whether the lock was on an object of the
-/// class.
+/// lock's close, seen opened or not, takes what the object holds new since
+/// its last upload from title memory for its copy when it has one, as
+/// the close's upload takes it, on a helper with `RAVANA_CLOSES_ASIDE`, else
+/// now; its first use reads title memory otherwise. Whether the lock was
+/// on an object of the class.
 pub fn unlocking(lock: &Lock) -> bool {
     if lock.mode == 1 {
         return false;
@@ -1031,10 +1077,12 @@ pub fn unlocking(lock: &Lock) -> bool {
         }
     }
     let held = object.copy.lock().unwrap_or_else(PoisonError::into_inner);
-    if let Some(copy) = held.as_ref() {
-        if !queue_written(&object, copy, Counted::CloseUploads) {
-            drop(held);
-            object.leave(Leave::NoMemory);
+    if held.is_some() {
+        drop(held);
+        if closes_aside() {
+            closing::hand(object);
+        } else {
+            close_upload(&object);
         }
         return true;
     }
@@ -1045,6 +1093,27 @@ pub fn unlocking(lock: &Lock) -> bool {
             .store(digest_now(object.start, object.length), Ordering::Release);
     }
     true
+}
+
+/// The upload a write lock's close on `object` makes: what it holds new
+/// since its last upload taken from title memory and queued for its copy,
+/// as [`queue_written`] takes it, the object out of the class where no
+/// upload memory could be had.
+fn close_upload(object: &Object) {
+    let held = object.copy.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(copy) = held.as_ref()
+        && !queue_written(object, copy, Counted::CloseUploads)
+    {
+        drop(held);
+        object.leave(Leave::NoMemory);
+    }
+}
+
+/// Ahead of a submission's sends: the uploads of every write lock's close
+/// made so far taken, those waiting for a helper on this thread and those
+/// a helper is at waited for.
+pub fn closes_ahead() {
+    closing::before_sends();
 }
 
 /// The object of the class holding all of `[at, at + length)`, if any.
@@ -1705,10 +1774,25 @@ fn take_until_now() -> Vec<Waiting> {
 
 /// Tells the buffer objects of the last second when there are any: the
 /// objects in the class by heap with their kibibytes, those that left, the
-/// copies made and their kibibytes, and what was counted, by
-/// [`Counted`].
-fn speak(_frames: u64, _long: bool) {
+/// copies made and their kibibytes, what was counted, by [`Counted`], and
+/// what write locks' closes handed to helpers cost, [`closing::spent`];
+/// the closes a frame of `frames`, with the milliseconds of the helpers,
+/// the game's threads and the submissions, handed to Ravana's panels too
+/// while one shows.
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "a second's counts and microseconds are far below 2^52"
+)]
+fn speak(frames: u64, _long: bool) {
     let counts: [u64; COUNTED] = std::array::from_fn(|at| COUNTS[at].swap(0, Ordering::Relaxed));
+    let [aside, held, held_us, helper_us, line_us] = closing::spent();
+    let frames = frames.max(1) as f64;
+    let ms = |micros: u64| micros as f64 / 1000.0 / frames;
+    crate::output::overlay::closes_second(
+        aside as f64 / frames,
+        ms(helper_us),
+        (ms(held_us), ms(line_us)),
+    );
     let mut alive = [0_u64; 2];
     let mut alive_bytes = [0_u64; 2];
     let (mut left, mut copies, mut copy_bytes) = (0_u64, 0_u64, 0_u64);
@@ -1775,9 +1859,16 @@ fn speak(_frames: u64, _long: bool) {
         whole_locks = counts[LOCK_SHAPES],
         part_locks = counts[LOCK_SHAPES + 1],
         written_unknown = counts[WRITTEN_UNKNOWN],
+        closes_aside = aside,
+        closes_held = held,
+        closes_held_ms = held_us / 1000,
+        closes_helper_ms = helper_us / 1000,
+        closes_line_ms = line_us / 1000,
         "buffer objects in the last second"
     );
 }
+
+mod closing;
 
 #[cfg(test)]
 mod tests;

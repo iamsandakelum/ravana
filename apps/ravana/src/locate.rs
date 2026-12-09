@@ -188,6 +188,7 @@ mod tests {
             source: None,
             console: Console::default(),
             output: Output::default(),
+            hud: ravana_core::output::Hud::default(),
             graphics: ravana_core::graphics::Graphics::default(),
             display: ravana_core::display::DisplayMode::default(),
             monitor: None,

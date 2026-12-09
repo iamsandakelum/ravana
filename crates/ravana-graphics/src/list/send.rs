@@ -23,7 +23,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Condvar, Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
 use std::time::Instant;
 
 use ravana_core::switches::{Flag, Rule};
@@ -33,6 +33,7 @@ use windows::Win32::Graphics::Direct3D12::{
 
 use crate::descriptor::aside::Ticket;
 use crate::host::{Host, HostQueue};
+use crate::resource::copies::PcTexture;
 
 /// Whether submissions are sent apart while flights are on:
 /// `RAVANA_SUBMIT_SPLIT`, on unless 0.
@@ -88,6 +89,8 @@ pub struct Sending {
     round: Ticket,
     /// What it puts on the queue and points at.
     collected: Collected,
+    /// The copies whose first upload its lead-ins record.
+    firsts: Vec<Arc<PcTexture>>,
 }
 
 /// SAFETY: Direct3D 12's objects are free-threaded; a submission is
@@ -96,19 +99,28 @@ unsafe impl Send for Sending {}
 
 impl Sending {
     /// A submission published with `value` to `queue`, waiting for `round`
-    /// and putting `collected` on the queues.
-    pub fn new(value: u64, round: Ticket, collected: Collected, queue: HostQueue) -> Self {
+    /// and putting `collected` on the queues, its lead-ins recording the
+    /// first uploads of `firsts`.
+    pub fn new(
+        (value, queue): (u64, HostQueue),
+        round: Ticket,
+        collected: Collected,
+        firsts: Vec<Arc<PcTexture>>,
+    ) -> Self {
         Self {
             value,
             queue,
             round,
             collected,
+            firsts,
         }
     }
 
     /// Sends it on `host`, spec 03 3.11: the constant views written, its
     /// record round waited for, the slots that waited for textures made
-    /// again, the calls put on the queue in order, the value signalled.
+    /// again and the held slots showing nothing whose copies its lead-ins
+    /// fill made over them, the calls put on the queue in order, the value
+    /// signalled.
     fn send(self, host: &Host) {
         let device = host.device();
         for (slot, address, size) in self.collected.views {
@@ -122,7 +134,7 @@ impl Sending {
         let waiting = Instant::now();
         self.round.wait();
         tally(Count::RoundMicros, waiting);
-        super::handoff::remake_slots(host);
+        super::handoff::remake_slots_sending(host, &self.firsts);
         for put in &self.collected.puts {
             match put {
                 Put::Lists(which, after, lists) => {

@@ -206,6 +206,11 @@ being comfortably playable:
   [`RAVANA_OUTPUT_SHAPE=0`](FLAGS.md#folders-settings-and-the-game) keeps the
   console's 16:9 sizes with bars. With `--console series-s`, the game makes
   the Series S's own 1080p picture on every display, and `output` is not used.
+- **HUD and menus.** On a picture wider or taller than 16:9 the game lays its
+  radar, money and menus out to the picture's own edges. The launch screen's
+  HUD and menus row, or `hud = "16:9"` in `ravana.toml`, keeps them in the
+  middle at the console's 16:9 shape instead, never stretched, while the view
+  still fills the whole picture.
 - **Laptops.** On battery, laptops slow their processor and graphics card down.
   With a MUX switch set to the NVIDIA card, or Advanced Optimus, which moves
   the display to the NVIDIA card for games its driver recognises, plugged in
@@ -408,7 +413,7 @@ saying what was kept, or why nothing was:
 │   monitor             NE160QDM-NZC                 │   AMD FSR Native AA          2560x1600 │
 │   resolution          auto · 2560x1600             │   AMD FSR Quality            1696x1056 │
 │   refresh rate        auto · 240 Hz                │   AMD FSR Balanced           1504x928  │
-│   and 10 more                                      │   and 2 more                           │
+│   and 11 more                                      │   and 2 more                           │
 ├────────────────────────────────────────────────────┴────────────────────────────────────────┤
 │ DLSS draws the scene smaller and NVIDIA's model rebuilds the detail at the output's size;   │
 │ the game's own upscaler is the one the console uses.                                        │
@@ -591,6 +596,7 @@ game_dir = 'D:\Games\MyDump'      # your dump
 [game]
 console = "series-x"              # or "series-s"
 output = "auto"                   # or "2160p", "1440p", "1080p", "3440x1440"
+hud = "wide"                      # or "16:9": the HUD and menus in the middle
 display = "fullscreen"            # or "windowed"
 monitor = "auto"                  # or a monitor as ravana doctor lists it
 resolution = "auto"               # or one of its modes, such as "2560x1440"
@@ -769,6 +775,7 @@ place wins:
 | Ravana's folder | `--home` | [`RAVANA_HOME`](FLAGS.md#folders-settings-and-the-game) | `[paths] home` |
 | Console | `--console` | [`RAVANA_CONSOLE`](FLAGS.md#folders-settings-and-the-game) | `[game] console` |
 | Output size | | [`RAVANA_OUTPUT`](FLAGS.md#folders-settings-and-the-game) | `[game] output` |
+| HUD and menus at 16:9 | | [`RAVANA_HUD_SHAPE=0`](FLAGS.md#the-card-and-the-display) | `[game] hud = "16:9"` |
 | Monitor | | [`RAVANA_MONITOR`](FLAGS.md#the-window-and-the-picture) | `[game] monitor` |
 | Resolution | | [`RAVANA_RESOLUTION`](FLAGS.md#the-window-and-the-picture) | `[game] resolution` |
 | Refresh rate | | [`RAVANA_REFRESH`](FLAGS.md#the-window-and-the-picture) | `[game] refresh` |
@@ -933,14 +940,16 @@ the screen's edge.
 |---|---|
 | <kbd>F1</kbd> | Shows or hides the counter, a small pill in the top left corner: `30 FPS`, the frame rate the game draws, and only while frame generation makes frames `, 61 FG (x2)`, the rate it shows and the frames it shows for each one drawn; its dot is gold at 30 or more, ember below and crimson below 20 |
 | <kbd>F2</kbd> | Shows or hides the full panel |
-| <kbd>F3</kbd> | Shows or hides the extended figures, beside the full panel: where the frame goes, as a bar of the submitting thread's preparing with its longest parts in rows, a list thread's time, the list threads' shared among them, and a call's cost, and the card's busy time; where the card's memory goes, as a bar of textures, the room in their blocks and the pieces resting there until the card is past them, Ravana's buffers on the card, what was made apart and the rest against the budget, the clamps' buffers kept for the next lists, the card's memory Windows moved into the PC's memory for want of budget (spilled, which the card reads over the bus), Ravana's own memory in the PC's memory against all the card reads there, and the copies against Ravana's line on the card; the submission line, with a bar of its thread's time on submissions, presents, page mappings and fences against the frame and how much the questions asked ahead of submissions covered; with the second queue, a bar of the runs on each queue and the waits for each other by reason; what goes up to the card and comes back with the reading from disk and the sends ahead of the lists; what held a frame, with the workers added while the game waits for pipelines and the slots kept on their old pictures; the draws, any left out and the staged views found and made and the scratch slots refused; and with ray tracing on the RT cores, the structure work in the air, its measured cost against the estimate, the slow chunks and the instances that named a structure not built yet; and while the full panel is not beside them, the picture: the output's shape, the monitor frames go to, the mode it shows and the route frames take |
+| <kbd>F3</kbd> | Shows or hides the extended figures, beside the full panel: where the frame goes, as a bar of the submitting thread's preparing with its longest parts in rows, a list thread's time, the list threads' shared among them, and a call's cost, and the card's busy time; the card's clock and its memory's, its temperature, the power it draws against the limit its driver holds it to, and what holds its clocks down (power, heat or the hardware's slowdown, in ember), read from NVIDIA's driver once a second and blank on other cards; where the card's memory goes, as a bar of textures, the room in their blocks and the pieces resting there until the card is past them, Ravana's buffers on the card, what was made apart and the rest against the budget, the clamps' buffers kept for the next lists, the card's memory Windows moved into the PC's memory for want of budget (spilled, which the card reads over the bus), Ravana's own memory in the PC's memory against all the card reads there, and the copies against Ravana's line on the card; the submission line, with a bar of its thread's time on submissions, presents, page mappings and fences against the frame and how much the questions asked ahead of submissions covered; with the second queue, a bar of the runs on each queue and the waits for each other by reason; what goes up to the card and comes back with the reading from disk and the sends ahead of the lists; what held a frame, with the workers added while the game waits for pipelines and the slots kept on their old pictures; the draws, any left out and the staged views found and made and the scratch slots refused; and with ray tracing on the RT cores, the structure work in the air, its measured cost against the estimate, the slow chunks and the instances that named a structure not built yet; and while the full panel is not beside them, the picture: the output's shape, the monitor frames go to, the mode it shows and the route frames take |
 | <kbd>F4</kbd> | Opens or closes the settings menu, a panel like the others at the top in the middle of the picture, or beside the other panels when they show; on a controller, press both sticks together. While it is open the game gets no keys, mouse or controller |
 
 The full panel stands in the top left corner, about half as wide as it is
 tall, a row for each fact with its title in full at the left and its value at
 the right, in sections under gold titles: the frame rate, frame time and
 longest frame of the last second, what holds the frame rate down below 30 (the
-GPU, the submitting thread, the list threads, the card's memory or the PC's;
+GPU, named GPU HEAT or GPU POWER where NVIDIA's driver says its heat or its
+power limit holds its clocks, the submitting thread, the list threads, the
+card's memory or the PC's;
 the card's busy time, the submitting thread's preparing and one list thread's
 share of the list threads' time, each the time one worker had in the frame)
 and the one thing to cut first in it, such as the submitting thread's longest
