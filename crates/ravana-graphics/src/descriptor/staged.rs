@@ -263,7 +263,7 @@ pub fn named_for_mirrored() {
 /// came over its own memory since. A view that stands no more is counted
 /// by why.
 pub fn stands(held: Option<&Held>, made_at: Option<u64>, answers: u64, span: (u64, u64)) -> bool {
-    let Some(why) = stale_why(held, made_at, answers, span) else {
+    let Some(why) = stale_reason(held, made_at, answers, span) else {
         return true;
     };
     count(why);
@@ -274,7 +274,7 @@ pub fn stands(held: Option<&Held>, made_at: Option<u64>, answers: u64, span: (u6
 /// over the title memory `span`, stands no more with the answers at
 /// `answers`, as [`stands`] judges it, by the count of the reason; none
 /// while it stands.
-fn stale_why(
+fn stale_reason(
     held: Option<&Held>,
     made_at: Option<u64>,
     answers: u64,
@@ -910,7 +910,7 @@ impl Region {
             return None;
         }
         let view = entry.view.as_ref()?;
-        if stale_why(entry.held.as_ref(), entry.answers, answers, entry.span).is_some() {
+        if stale_reason(entry.held.as_ref(), entry.answers, answers, entry.span).is_some() {
             return None;
         }
         count(READIED);
