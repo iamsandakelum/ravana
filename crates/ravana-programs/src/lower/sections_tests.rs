@@ -6,15 +6,16 @@
 //! with DPP row shifts, lane reads and `EXEC` narrowed to rows; a section
 //! the run does not follow, in a block every lane runs, lowered as it is;
 //! a section whose other values only joins nothing reads take, followed;
-//! and a reduction where not every lane runs refused with its block needed.
+//! a reduction where not every lane runs refused with its block needed;
+//! and a 16-bit wave sum lowered for a host whose waves have 64 lanes.
 
-use super::card::{gpus_of_wave, ran};
+use super::card::{gpus_of_wave, ran, validated_for};
 use super::checks::{half_nearest, widened};
 use super::halves_tests::{
     EXEC_LOW, LANE, MINUS_ONE, RESULTS, THREADS, VALUE, WAVE, below_sixteen, first_of, host,
     program, stored, words,
 };
-use super::options::{LowerModes, LowerSwitches};
+use super::options::{HostFacts, LowerModes, LowerSwitches};
 use super::{LowerInput, lower};
 use crate::dxil::tests::signed;
 use crate::emit::console_signature::ConsoleSignatures;
@@ -679,5 +680,39 @@ fn halves_sum_doubles() {
                 );
             }
         }
+    }
+}
+
+/// On a host whose waves have 64 lanes, as an AMD card's, a 16-bit wave
+/// sum of a console wave of 64 that a host wave runs whole lowers, where
+/// every lane runs and in a branch some lanes skip, the program asking
+/// for waves of 64 and passing the validator, where it was refused; no
+/// card here runs waves of 64.
+#[test]
+fn whole_waves_sum_16_bit_floats() {
+    let summed = [
+        vec![
+            vop2("v_mul_u32_u24", 14, int(37), LANE),
+            vop2("v_add_nc_u32", 14, LITERAL, 14),
+            0x3C00,
+        ],
+        half_reduction(14, 40),
+        vec![vop1("v_mov_b32", RESULTS, 40)],
+    ]
+    .concat();
+    let skipped = [
+        vec![vop1("v_mov_b32", RESULTS, int(0))],
+        below_sixteen(&summed),
+    ]
+    .concat();
+    let wide = HostFacts {
+        widest_wave: 64,
+        amd: true,
+        ..HostFacts::default()
+    };
+    for body in [summed, skipped] {
+        let native = program(&words(&body), THREADS, 0);
+        let output = validated_for(&native, wide);
+        assert_eq!(output.finished.wave_size, Some(64));
     }
 }

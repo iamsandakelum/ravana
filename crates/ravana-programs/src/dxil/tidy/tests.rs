@@ -308,6 +308,34 @@ fn reuses_dominating_results() {
     assert_eq!(stores(&module), BTreeMap::from(expected));
 }
 
+/// Reuse leaves an instruction kept apart alone: it takes no alike
+/// result before it and gives its own to no alike one after it, which
+/// takes the first alike result instead, so a heap index kept apart for an
+/// AMD card's compiler stays a value of its own.
+#[test]
+fn keeps_apart_what_is_kept_apart() {
+    let (mut module, lds) = shared_module();
+    let int = module.int(32);
+    let entry = module.block();
+    let x = read(&mut module, entry, lds, 0);
+    let y = read(&mut module, entry, lds, 1);
+    let minimum = module.operation(Operation::UMin, int, int, &[int, int]);
+    let first = module.call_operation(entry, minimum, Operation::UMin, &[x, y]);
+    let apart = module.call_operation(entry, minimum, Operation::UMin, &[x, y]);
+    let later = module.call_operation(entry, minimum, Operation::UMin, &[x, y]);
+    let Value::Instruction(at) = apart else {
+        panic!("{apart:?} is no instruction");
+    };
+    module.keep_apart(at);
+    write(&mut module, entry, lds, 2, first);
+    write(&mut module, entry, lds, 3, apart);
+    write(&mut module, entry, lds, 4, later);
+    module.ret(entry);
+    module.tidy(Passes::ALL);
+    let expected = [(2, first), (3, apart), (4, first)];
+    assert_eq!(stores(&module), BTreeMap::from(expected));
+}
+
 /// Facts: where `x < y` was taken, `less and nonzero` is `nonzero`, the
 /// choice by it chooses by `nonzero`, and `x >= y` is false; where it was
 /// not, a choice by `less` takes its second arm; the join learns nothing.

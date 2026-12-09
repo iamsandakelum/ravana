@@ -95,7 +95,7 @@ fn chosen<'a>(
 ) -> Option<&'a Replacement> {
     let key = (short.to_owned(), replace::stage_name(stage)?);
     folder.get(&key).or_else(|| {
-        (built_ins && replace::fits(host))
+        (built_ins && replace::takes(host, short))
             .then(|| built_in.get(&key))
             .flatten()
     })

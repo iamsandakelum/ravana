@@ -734,3 +734,100 @@ fn reads_user_data_on_the_gpu() {
     assert_eq!(read[..6], words[..6]);
     assert_eq!(read[6..], [0; 10]);
 }
+
+/// A compute program of 64 threads storing user word 5 plus each thread's
+/// id at the thread's place through the raw view at the heap index user
+/// word 6 holds, that index read from the wave's first lane before its
+/// clamp where `first_lane`, and marked as differing between lanes where
+/// `non_uniform`.
+fn first_lane_program(first_lane: bool, non_uniform: bool) -> Finished {
+    let mut program = Program::new(
+        Shape::Compute {
+            threads: [64, 1, 1],
+        },
+        3,
+    );
+    program.heap_first_lane = first_lane;
+    let block = program.entry;
+    let types = program.types;
+    let index = program.user_word(6);
+    let view = program.heap(
+        block,
+        index,
+        HeapAccess {
+            sampler: false,
+            non_uniform,
+            properties: [properties::RAW_BUFFER | properties::WRITABLE, 0],
+            bounded: false,
+        },
+    );
+    let [zero, two] = [0, 2].map(|value| program.module.i32(value));
+    let thread = program
+        .module
+        .operation(Operation::ThreadId, types.int, types.int, &[types.int]);
+    let id = program
+        .module
+        .call_operation(block, thread, Operation::ThreadId, &[zero]);
+    let word = program.user_word(5);
+    let value = program.module.binary(block, Binary::Add, word, id);
+    let offset = program.module.binary(block, Binary::Shl, id, two);
+    store_raw(&mut program, block, view, offset, value);
+    program.module.ret(block);
+    program.finish(Passes::ALL)
+}
+
+/// A heap index read from the wave's first lane before its clamp, as a
+/// pixel program for an AMD card takes it, picks the same view: the
+/// program made so stores the same words on WARP and the card as the
+/// program made without it, from slot 2 of the heap; an index marked as
+/// differing between lanes keeps its own lane's, the program unchanged.
+#[test]
+fn heap_index_from_the_first_lane() {
+    let plain = first_lane_program(false, false);
+    let first = first_lane_program(true, false);
+    assert_eq!(signed(&first.container), first.container);
+    assert_ne!(plain.container, first.container);
+    assert_eq!(
+        first_lane_program(true, true).container,
+        first_lane_program(false, true).container
+    );
+    for mut gpu in [Gpu::warp(), Gpu::new()].into_iter().flatten() {
+        let stored: Vec<Vec<u32>> = [&plain, &first]
+            .into_iter()
+            .map(|finished| {
+                let code = ComputeProgram::from_dxil(
+                    &gpu,
+                    &signed(&finished.container),
+                    &[RootParameter::Constants {
+                        register: 0,
+                        count: 8,
+                    }],
+                    true,
+                )
+                .unwrap();
+                let output = Buffer::committed(&gpu, MemoryKind::System, 256, true).unwrap();
+                let heap = DescriptorHeap::new(&gpu, 4).unwrap();
+                heap.raw_view(&gpu, 2, Some(&output)).unwrap();
+                let words = [0, 0, 0, 0, 0, 7000, 2, 0];
+                gpu.run(|commands| {
+                    commands.use_heap(&heap);
+                    commands.use_program(&code);
+                    commands.root_constants(0, &words);
+                    commands.dispatch(1, 1, 1);
+                })
+                .unwrap();
+                let mut bytes = vec![0; 256];
+                assert!(output.read(0, &mut bytes));
+                bytes
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|word| u32::from_le_bytes(*word))
+                    .collect()
+            })
+            .collect();
+        let expected: Vec<u32> = (7000..7064).collect();
+        assert_eq!(stored[0], expected);
+        assert_eq!(stored[1], expected);
+    }
+}

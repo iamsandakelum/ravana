@@ -5,7 +5,9 @@
 //! on a dword of its own; a compare-swap that matches in alternate lanes;
 //! an atomic without `glc`, which leaves the data alone; one under an
 //! `EXEC` a compare narrows, which lanes outside it neither make nor see;
-//! and a counter every lane adds to, whose old values are each count once.
+//! a counter every lane adds to, whose old values are each count once; and,
+//! for an AMD card, a store, a barrier and a load through a view made
+//! globally coherent, which read back the same.
 
 use ravana_d3d::BufferView;
 
@@ -13,8 +15,8 @@ use super::card::{
     HeapView, Held, LANES, LOADED, STORED, gpus, lane_program, lanes_ran_in_heap, table_program,
     validated_with,
 };
-use super::options::{HostFacts, LowerSwitches};
-use crate::encode::{int, mubuf, smem, sop1, vgpr, vop1, vop2, vopc};
+use super::options::{AmdForms, HostFacts, LowerSwitches};
+use crate::encode::{int, mubuf, smem, sop1, sopp, vgpr, vop1, vop2, vopc};
 use crate::native::ResourceKind;
 
 /// The heap slot the table starts at.
@@ -107,6 +109,11 @@ fn access(name: &str, data: u32, offset: u32, glc: bool) -> [u32; 2] {
 /// Checks that every lane of `body` stores what `expected` gives of its
 /// lane and dwords, the buffer holding [`initial`] of each lane.
 fn check(body: &[u32], expected: impl Fn(u32, [u32; 4]) -> [u32; 4]) {
+    check_on(body, HostFacts::default(), expected);
+}
+
+/// As [`check`], the program lowered for `host`.
+fn check_on(body: &[u32], host: HostFacts, expected: impl Fn(u32, [u32; 4]) -> [u32; 4]) {
     let initial: Vec<u32> = (0..LANES).map(initial).collect();
     let views = [HeapView {
         slot: TABLE,
@@ -115,7 +122,7 @@ fn check(body: &[u32], expected: impl Fn(u32, [u32; 4]) -> [u32; 4]) {
     }];
     let words = lane_program(body, &[STORED], None);
     let native = table_program(&words, &[(ResourceKind::Uav, 0, 0)], false);
-    let output = validated_with(&native, HostFacts::default(), LowerSwitches::default());
+    let output = validated_with(&native, host, LowerSwitches::default());
     let lanes = lanes();
     for mut gpu in gpus() {
         let ran = lanes_ran_in_heap(&mut gpu, &output, &USER_DATA, (&lanes, 1), &views);
@@ -229,4 +236,42 @@ fn a_counter_every_lane_adds_to() {
         counts.sort_unstable();
         assert_eq!(counts, (0..LANES).collect::<Vec<_>>());
     }
+}
+
+/// On an AMD card a program that writes memory, meets its group at a
+/// barrier and reads memory through the caches, no `glc` load making the
+/// view coherent on every card, takes its view for writing globally
+/// coherent, another program from the one any other card takes, and each
+/// lane reads back after the barrier what it stored before it, on WARP and
+/// the card; with the form's switch off the program is the plain one.
+#[test]
+fn an_amd_card_takes_views_coherent_across_a_barrier() {
+    let body = [
+        prologue(),
+        vec![vop1("v_mov_b32", STORED, vgpr(LOADED + 1))],
+        access("buffer_store_dword", STORED, 0, false).to_vec(),
+        vec![sopp("s_barrier", 0)],
+        access("buffer_load_dword", STORED + 1, 0, false).to_vec(),
+        vec![
+            vop1("v_mov_b32", STORED + 2, int(0)),
+            vop1("v_mov_b32", STORED + 3, int(0)),
+        ],
+    ]
+    .concat();
+    let words = lane_program(&body, &[STORED], None);
+    let native = table_program(&words, &[(ResourceKind::Uav, 0, 0)], false);
+    let amd = HostFacts {
+        amd: true,
+        ..HostFacts::default()
+    };
+    let plain = validated_with(&native, HostFacts::default(), LowerSwitches::default());
+    let coherent = validated_with(&native, amd, LowerSwitches::default());
+    assert_ne!(coherent.finished.container, plain.finished.container);
+    let left = LowerSwitches {
+        amd: AmdForms::ALL.without(AmdForms::COHERENT_VIEWS),
+        ..LowerSwitches::default()
+    };
+    let without = validated_with(&native, amd, left);
+    assert_eq!(without.finished.container, plain.finished.container);
+    check_on(&body, amd, |_, [_, data, _, _]| [data, data, 0, 0]);
 }

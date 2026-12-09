@@ -8,7 +8,9 @@
 //!   phis of one value and branches on constants; never float arithmetic,
 //!   as `x + 0.0` and `x × 1.0` are not `x` for every `x`;
 //! - reuse: an instruction without effect gives the result of an alike one
-//!   every path to it passes, and alike phis of a block merge;
+//!   every path to it passes, and alike phis of a block merge, an
+//!   instruction kept apart ([`Module::keep_apart`]) neither taking one
+//!   nor giving its own;
 //! - facts: in the blocks only one side of a branch leads to, its
 //!   condition and the conditions it is made of are known;
 //! - loads: a read of a place its block read before, or a wave operation
@@ -471,6 +473,15 @@ impl Module {
             })
         });
         walk.changed |= learned.get();
+        if self.apart.contains(&at) {
+            if matches!(
+                self.effect(&self.instructions[at as usize].op),
+                Effect::Writes
+            ) {
+                walk.read.clear();
+            }
+            return;
+        }
         if let Op::Compare(predicate, a, b) = self.instructions[at as usize].op
             && let Some(holds) = walk.compares.get(&(predicate, a, b))
         {

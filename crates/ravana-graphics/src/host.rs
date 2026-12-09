@@ -14,7 +14,8 @@ use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use ravana_core::switches::Text;
-use ravana_programs::emit::switches::{host_float, rdna_float};
+use ravana_d3d::probe::Vendor;
+use ravana_programs::emit::switches::{host_float, host_wave, rdna_float};
 use ravana_programs::lower::options::HostFacts;
 use windows::Win32::Graphics::Direct3D::{D3D_FEATURE_LEVEL_12_0, ID3DBlob};
 use windows::Win32::Graphics::Direct3D12::{
@@ -167,6 +168,10 @@ static RDNA_FLOAT: Text = Text::new("RAVANA_RDNA_FLOAT");
 /// Whether the driver may compile programs in the background.
 static BACKGROUND: Text = Text::new("RAVANA_D3D12_BACKGROUND");
 
+/// The widest wave programs are lowered for, where the card has more than
+/// one.
+static HOST_WAVE: Text = Text::new("RAVANA_HOST_WAVE");
+
 /// The host device, once a making was tried: `None` when none could be
 /// made.
 static HOST: OnceLock<Option<Host>> = OnceLock::new();
@@ -182,10 +187,16 @@ pub struct Host {
     adapter: Option<IDXGIAdapter3>,
     /// Whether the device is not on a card with memory of its own.
     software: bool,
-    /// The card's vendor.
+    /// The card's vendor, by its PCI id.
     vendor: u32,
+    /// The card's maker, an NVIDIA card a translation layer reports under
+    /// AMD's id taken as NVIDIA's.
+    maker: Vendor,
     /// The least and most lanes its waves have.
     waves: (u32, u32),
+    /// The widest wave programs are lowered for, as `RAVANA_HOST_WAVE`
+    /// picks among its waves.
+    widest: u32,
     /// Whether it tests depth bounds.
     depth_bounds: bool,
     /// Whether it makes buffers in the card's own memory that the processor
@@ -343,12 +354,18 @@ impl Host {
         self.card_mapped
     }
 
-    /// What the translator is told of the card: its widest wave, the float
-    /// forms its vendor's own operations stand for as the switches set
-    /// them, the null slot, the slots its view heaps show of a title heap
-    /// too large for it, the first title slot whose reads programs report
-    /// with `RAVANA_PAST_READS=1`, the raw twins' base, and whether tables
-    /// are read through lists, `RAVANA_TABLE_LISTS`.
+    /// Whether the card is an AMD card.
+    pub fn amd(&self) -> bool {
+        self.maker == Vendor::Amd
+    }
+
+    /// What the translator is told of the card: its widest wave as
+    /// `RAVANA_HOST_WAVE` picks it, the float forms its vendor's own
+    /// operations stand for as the switches set them, the null slot, the
+    /// slots its view heaps show of a title heap too large for it, the
+    /// first title slot whose reads programs report with
+    /// `RAVANA_PAST_READS=1`, the raw twins' base, whether tables are read
+    /// through lists, `RAVANA_TABLE_LISTS`, and whether it is an AMD card.
     pub fn facts(&self) -> HostFacts {
         HostFacts {
             null_slot: self.views.null_slot(),
@@ -356,8 +373,9 @@ impl Host {
             report_from: crate::descriptor::pc::report_from(self.views),
             float_forms: float_forms(self.vendor, self.waves),
             raw_twins: self.views.twin_base(),
-            widest_wave: self.waves.1,
+            widest_wave: self.widest,
             table_lists: crate::descriptor::staged::lists_on(),
+            amd: self.amd(),
         }
     }
 
@@ -719,8 +737,15 @@ impl Host {
         let vendor = description
             .as_ref()
             .map_or(0, |description| description.VendorId);
-        tracing::info!(target: "d3d12", least = waves.0, most = waves.1, vendor = format_args!("{vendor:#06x}"), "the card's wave lanes");
-        let views = views::probe(&device);
+        let maker = description
+            .as_ref()
+            .map_or(Vendor::Other(0), |description| {
+                Vendor::of_adapter(description.VendorId, &wide(&description.Description))
+            });
+        let amd = maker == Vendor::Amd;
+        let widest = host_wave(waves, HOST_WAVE.get());
+        tracing::info!(target: "d3d12", least = waves.0, most = waves.1, widest, vendor = format_args!("{vendor:#06x}"), amd, "the card's wave lanes");
+        let views = views::probe(&device, amd);
         let queue = if let Some(queue) = crate::upscale::device_made(&device) {
             queue
         } else {
@@ -752,7 +777,9 @@ impl Host {
             adapter,
             software,
             vendor,
+            maker,
             waves,
+            widest,
             depth_bounds,
             card_mapped,
             views,
@@ -1002,6 +1029,24 @@ fn card_memory() -> Option<(u64, u64)> {
 /// The host device when it was made already; never makes it.
 pub fn made() -> Option<&'static Host> {
     HOST.get().and_then(Option::as_ref)
+}
+
+/// Whether the run's card is an AMD card: the host's, once it is made;
+/// before then the card the host will be made on, as its adapter's
+/// description says, found once. Never makes the host.
+pub fn amd_card() -> bool {
+    static CHOSEN: OnceLock<bool> = OnceLock::new();
+    if let Some(host) = made() {
+        return host.amd();
+    }
+    *CHOSEN.get_or_init(|| {
+        adapter::chosen()
+            .and_then(|card| unsafe { card.adapter.GetDesc1() }.ok())
+            .is_some_and(|description| {
+                Vendor::of_adapter(description.VendorId, &wide(&description.Description))
+                    == Vendor::Amd
+            })
+    })
 }
 
 /// The host device's removal code, when it was made and then removed.

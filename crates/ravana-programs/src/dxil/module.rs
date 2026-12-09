@@ -4,7 +4,7 @@
 //! LLVM 3.7 reads them. Instructions whose values can be known are folded
 //! as they are added.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::hash::BuildHasher;
 
 /// A type of the module.
@@ -427,12 +427,24 @@ pub struct Module {
     pub(crate) metadata: Vec<MetadataDef>,
     /// Its named metadata.
     pub(crate) named: Vec<(String, Vec<Metadata>)>,
+    /// The instructions the clean-up keeps apart: neither given the result
+    /// of an alike one before them nor giving theirs to an alike one after.
+    pub(crate) apart: HashSet<u32>,
+    /// Whether blocks that only jump on to a later block are left out as
+    /// the module is written, as empty latches are.
+    pub fold_edges: bool,
 }
 
 impl Module {
     /// An empty module.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Keeps the instruction `at` apart through the clean-up: no alike
+    /// instruction gives it its result, nor takes its own.
+    pub fn keep_apart(&mut self, at: u32) {
+        self.apart.insert(at);
     }
 
     /// The type `definition` makes.
