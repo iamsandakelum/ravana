@@ -24,6 +24,7 @@ pub mod build_queue;
 pub mod builder;
 pub mod built;
 pub mod exports;
+pub mod guard;
 pub mod history;
 pub mod host_build;
 pub mod left_out;

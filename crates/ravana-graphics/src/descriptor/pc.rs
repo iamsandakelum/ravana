@@ -11,7 +11,10 @@
 //! a draw, as the title writes it or a round follows it, looks nothing up:
 //! no copy of title memory is found or made, nor its window on the card,
 //! and the slot shows the null of its kind until a draw that reads it
-//! makes it, as spec 05 3.12 leaves such views.
+//! makes it, as spec 05 3.12 leaves such views. On an AMD card a sampler
+//! record in a slot of a view heap shows the null view, unless
+//! `RAVANA_AMD_NULL_SAMPLERS=0`: D3D12 makes no sampler in a view heap's
+//! slot, and AMD's driver faulted later on one made there.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -86,6 +89,10 @@ static DYNAMIC_SLOTS: Number = Number::new("RAVANA_DYNAMIC_SLOTS");
 /// Whether views of buffer memory are made only for the draws and passes
 /// that read them: `RAVANA_BUFFER_VIEWS_FOR_DRAWS`, only with 1.
 static BUFFER_VIEWS_FOR_DRAWS: Flag = Flag::new("RAVANA_BUFFER_VIEWS_FOR_DRAWS", Rule::OnlyIfOne);
+
+/// Whether a sampler record in a view heap's slot shows the null view on
+/// an AMD card: on unless `0`.
+static AMD_NULL_SAMPLERS: Flag = Flag::new("RAVANA_AMD_NULL_SAMPLERS", Rule::OnUnlessZero);
 
 #[cfg(test)]
 thread_local! {
@@ -1392,9 +1399,12 @@ fn make_slot_in(
         unsafe { record::read(handle, VIEW_TAG) }
             .map_or(0, |(i, g)| u64::from(g) << 32 | u64::from(i))
     };
-    let shows = view.as_ref().and_then(|view| {
-        super::kept::make(host, staging, key, |at| make_view(host, at, view, for_draw))
-    });
+    let shows = view
+        .as_ref()
+        .filter(|view| !sampler_in_views(pc.kind, view, host.amd()))
+        .and_then(|view| {
+            super::kept::make(host, staging, key, |at| make_view(host, at, view, for_draw))
+        });
     let waits = !pc.is_scratch(pc_slot)
         && (standin::noted()
             || view
@@ -2121,6 +2131,16 @@ fn reads_buffer_memory(view: &TitleView) -> bool {
         TitleView::Placed { resource, .. } => resource[0] == 1,
         TitleView::PcSampler(_) | TitleView::ConsoleSampler(_) => false,
     }
+}
+
+/// Whether `view`, the record of a slot of a heap of `kind`, is a sampler
+/// in a heap of views that shows the null view instead, on a card that is
+/// an AMD card where `amd`, unless `RAVANA_AMD_NULL_SAMPLERS=0`.
+fn sampler_in_views(kind: D3D12_DESCRIPTOR_HEAP_TYPE, view: &TitleView, amd: bool) -> bool {
+    kind != D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER
+        && matches!(view, TitleView::PcSampler(_) | TitleView::ConsoleSampler(_))
+        && amd
+        && AMD_NULL_SAMPLERS.on()
 }
 
 /// Makes the PC descriptor of `view` at `at`: what it shows when it was
@@ -2888,19 +2908,42 @@ mod tests {
 
     use windows::Win32::Graphics::Direct3D12::{
         D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
-        D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, D3D12_SHADER_RESOURCE_VIEW_DESC,
-        D3D12_SHADER_RESOURCE_VIEW_DESC_0, D3D12_SRV_DIMENSION_TEXTURE2D, D3D12_TEX2D_SRV,
-        ID3D12Resource,
+        D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER,
+        D3D12_SHADER_RESOURCE_VIEW_DESC, D3D12_SHADER_RESOURCE_VIEW_DESC_0,
+        D3D12_SRV_DIMENSION_TEXTURE2D, D3D12_TEX2D_SRV, ID3D12Resource,
     };
     use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM;
     use windows::core::Interface;
 
-    use super::{Held, make_heap, make_view, null_slot, shard, staging_slot};
+    use super::{Held, make_heap, make_view, null_slot, sampler_in_views, shard, staging_slot};
     use crate::descriptor::VIEWS;
     use crate::descriptor::view::TitleView;
     use crate::object::S_OK;
     use crate::resource::formats::ResourceDescription;
     use crate::resource::objects::create_at;
+
+    /// On an AMD card a sampler record in a slot of a view heap shows the
+    /// null view, as D3D12 makes no sampler there; in a sampler heap, and
+    /// on any other card, it is made, and a view's record is never taken
+    /// for one.
+    #[test]
+    fn an_amd_card_nulls_samplers_in_view_heaps() {
+        let views = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+        let samplers = D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER;
+        let pc = TitleView::PcSampler([0; 13]);
+        let console = TitleView::ConsoleSampler([0; 27]);
+        if std::env::var_os("RAVANA_AMD_NULL_SAMPLERS").is_none() {
+            assert!(sampler_in_views(views, &pc, true));
+            assert!(sampler_in_views(views, &console, true));
+        }
+        assert!(!sampler_in_views(views, &pc, false));
+        assert!(!sampler_in_views(samplers, &pc, true));
+        let constant = TitleView::Constant {
+            address: 0x1_0000,
+            size: 256,
+        };
+        assert!(!sampler_in_views(views, &constant, true));
+    }
 
     /// A slot found stale or away is made null only while its built key is
     /// still the one it had then: one made since from another record keeps
