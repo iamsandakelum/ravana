@@ -6,7 +6,9 @@
 //! stores run as made: each time a call binds that pass, the title memory
 //! its table's record view covers is noted, and an execution of one mesh
 //! record with no count lying there runs from the record where it lies.
-//! The records of any other writer are clamped as before. With
+//! Every other writer stores X by one by one itself, so its records run as
+//! made too where `RAVANA_CLAMP_MADE` runs mesh dispatches so, its default;
+//! with `RAVANA_CLAMP_MADE=1` they are clamped as before. With
 //! `RAVANA_MESH_RECORDS_CENSUS=1`, each view a call binds through a table
 //! that covers such records, by any program but the pass, is counted, the
 //! first few and each count that doubles told by the program's short hash,

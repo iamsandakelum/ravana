@@ -1,7 +1,7 @@
 //! How the title's indirect executions were clamped, spec 06 3.10.2: in
 //! the list's open pass of many, by a pass opened for them, with what
 //! closed the one before, or alone; or not at all, run from the record as
-//! made with `RAVANA_CLAMP_MADE=1`. Each second with any, a line after the
+//! made as `RAVANA_CLAMP_MADE` lets it. Each second with any, a line after the
 //! frame line says how many a frame went each way, so how many passes and
 //! how many waits on the card a frame takes can be read beside the
 //! executions.
