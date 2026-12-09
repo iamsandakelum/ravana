@@ -562,7 +562,7 @@ impl Library {
                     return false;
                 }
             };
-            if let Err(error) = unsafe { self.driver.Serialize(file.bytes_mut()) } {
+            if let Err(error) = unsafe { self.driver.Serialize(file.pages()) } {
                 drop(file);
                 let _ = std::fs::remove_file(&partial);
                 tracing::warn!(target: "pipelines", %error, "the pipeline library is not saved");

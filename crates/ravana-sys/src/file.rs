@@ -347,8 +347,8 @@ impl WrittenFile {
         }
     }
 
-    /// The file's bytes, to write in place.
-    pub fn bytes_mut(&mut self) -> &mut [u8] {
+    /// The view's pages as bytes, to write the file in place.
+    pub fn pages(&mut self) -> &mut [u8] {
         unsafe { std::slice::from_raw_parts_mut(self.view, self.len) }
     }
 
@@ -397,7 +397,7 @@ mod tests {
         assert!(WrittenFile::create(&wide, 0, Placement::ANYWHERE).is_err());
         let bytes: Vec<u8> = (0..=255_u8).cycle().take(3 << 20).collect();
         let mut written = WrittenFile::create(&wide, bytes.len(), Placement::ANYWHERE).unwrap();
-        written.bytes_mut().copy_from_slice(&bytes);
+        written.pages().copy_from_slice(&bytes);
         written.finish().unwrap();
         let renamed = folder.path().join("1.library");
         std::fs::rename(&path, &renamed).unwrap();
