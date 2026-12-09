@@ -13,7 +13,10 @@
 //! as its first lane chooses them; the vectorized one, c4183d3cbee28e8e,
 //! over scenes where every pixel leaves the decal loop in the same round
 //! and where some leave before others, which the console writes as every
-//! other lane once EXEC comes back after the loop.
+//! other lane once EXEC comes back after the loop. The decals'
+//! scalarized classification over tiles, 1f1fbd86759b3da2, is held over
+//! a scene of its own, whose tiles take every path to the masks and the
+//! list it writes.
 
 use ravana_d3d::{BufferView, RootView, TexelFormat, TextureView};
 
@@ -230,6 +233,11 @@ impl Noise {
     /// The next float in [0, 1], a multiple of 1/255.
     fn unit(&mut self) -> f32 {
         f32::from(self.byte()) / 255.0
+    }
+
+    /// The next four bytes as a word.
+    fn word(&mut self) -> u32 {
+        u32::from_le_bytes([self.byte(), self.byte(), self.byte(), self.byte()])
     }
 }
 
@@ -594,9 +602,10 @@ const fn wide(width: u32, texels: Texels) -> Shape {
     }
 }
 
-/// A decal scene over tiles, every pixel inside the target and on one triangle of one of two objects,
-/// each object's mask set walking its own decals, every pixel inside every decal's box but the one the
-/// scene makes small.
+/// A decal scene over tiles, a group a tile. A resolve's scene has every pixel inside the target and on
+/// one triangle of one of two objects, each object's mask set walking its own decals, every pixel inside
+/// every decal's box but the one the scene makes small; the classification's is
+/// [`classification_scene`].
 struct DecalScene {
     /// The buffers' views, by slot.
     buffers: Vec<Table>,
@@ -660,22 +669,13 @@ const SCENE_USER: [u32; 11] = [0, 0, 0, 0, 0, 0, 0, 0, 0, ENTRIES << 5, 0];
 
 /// Runs the decal resolve `short` and its translation over `scene` and holds them to one another exactly.
 fn resolve(short: &str, scene: &DecalScene) {
-    let views = scene.views();
-    let [across, down] = scene.tiles;
-    let (words, _) = lists(&[TABLE_0, TABLE_1], ENTRIES);
-    let roots = [RootBuffer {
-        kind: RootView::Srv,
-        register: LISTS_SLOT,
-        dwords: &words,
-    }];
-    let inputs = Inputs {
-        user: &SCENE_USER,
-        views: &views,
-        roots: &roots,
-        groups: [across * down, 1, 1],
-        ..Inputs::default()
-    };
-    exactly(short, &inputs, Rule::Exact);
+    held_over(short, scene, &SCENE_USER);
+}
+
+/// Runs the program `short` and its translation over `scene`, a group a tile and its user data `user`, and
+/// holds them to one another exactly.
+fn held_over(short: &str, scene: &DecalScene, user: &[u32]) {
+    over_scene(scene, user, |inputs| exactly(short, inputs, Rule::Exact));
 }
 
 /// What the decal resolve `short` and its translation each write over `scene`, in that order; none
@@ -684,6 +684,12 @@ fn written(
     short: &str,
     scene: &DecalScene,
 ) -> Option<(super::card::Written, super::card::Written)> {
+    over_scene(scene, &SCENE_USER, |inputs| both_written(short, inputs))
+}
+
+/// What `run` gives over the inputs of `scene`: its views, the tables' lists, the user data `user` and a
+/// group a tile.
+fn over_scene<T>(scene: &DecalScene, user: &[u32], run: impl FnOnce(&Inputs<'_>) -> T) -> T {
     let views = scene.views();
     let [across, down] = scene.tiles;
     let (words, _) = lists(&[TABLE_0, TABLE_1], ENTRIES);
@@ -693,13 +699,13 @@ fn written(
         dwords: &words,
     }];
     let inputs = Inputs {
-        user: &SCENE_USER,
+        user,
         views: &views,
         roots: &roots,
         groups: [across * down, 1, 1],
         ..Inputs::default()
     };
-    both_written(short, &inputs)
+    run(&inputs)
 }
 
 /// The vectorized resolve of projected decals.
@@ -852,4 +858,469 @@ fn decal_box_edges_never_reach_the_coarsest_levels() {
         let reached = compare(&translated, &translated_dark, Rule::Exact).err();
         println!("{short}: the translation at the black levels: {reached:?}");
     }
+}
+
+/// The scalarized classification of projected decals over tiles.
+const CLASSIFIER: &str = "1f1fbd86759b3da2";
+
+/// The user data of the classification scene: the places of its tables 1 and 0 among the tables' lists
+/// at 8 and 9, as [`lists`] lays them out.
+const CLASSIFY_USER: [u32; 10] = [0, 0, 0, 0, 0, 0, 0, 0, ENTRIES << 5, 0];
+
+/// The view-heap slots of the classification scene's streams, which its objects name by word.
+mod stream {
+    /// Six triangles over eight vertices, three entries a triangle.
+    pub(super) const TRIANGLES: u32 = 108;
+    /// The same triangles packed: a header, a word a triangle and 16-bit indices in two groups.
+    pub(super) const PACKED_TRIANGLES: u32 = 109;
+    /// The eight vertices' positions as floats.
+    pub(super) const POSITIONS: u32 = 110;
+    /// The same positions quantised, under axis orders 0, 1 and 2.
+    pub(super) const QUANTISED: [u32; 3] = [111, 112, 113];
+    /// A stream whose format holds no positions.
+    pub(super) const NO_POSITIONS: u32 = 114;
+}
+
+/// The classification scene's tiles along each side, a group a tile.
+const CLASSIFY_SIDE: u32 = 16;
+
+/// The classification scene's target in pixels: its last column of tiles two pixels wide, its last row
+/// five high.
+const TARGET: [u32; 2] = [122, 125];
+
+/// The classification scene's six triangles, each by its three vertices.
+const FACES: [[u32; 3]; 6] = [
+    [0, 1, 2],
+    [2, 3, 4],
+    [4, 5, 6],
+    [6, 7, 0],
+    [1, 3, 5],
+    [7, 2, 5],
+];
+
+/// The classification scene's eight vertices in sixteenths, so that their floats and their quantised
+/// forms are exact.
+fn corner_sixteenths() -> [[u16; 3]; 8] {
+    std::array::from_fn(|vertex| {
+        let step = |times: usize, modulus: usize| u16::try_from(vertex * times % modulus).unwrap();
+        [step(5, 8) * 12, step(3, 7) * 8 + 4, step(7, 6) * 10]
+    })
+}
+
+/// The three 10-bit units of vertex `vertex`'s normal, in bits 0 to 29.
+fn ten_bit_normal(vertex: u32) -> u32 {
+    let unit = |times: u32, plus: u32| (vertex * times + plus) % 1024;
+    unit(97, 13) | unit(61, 300) << 10 | unit(37, 700) << 20
+}
+
+/// The octahedral pair of vertex `vertex`'s normal: 8:8 bits, or 10:10 with the top bit set.
+fn octahedral_normal(vertex: u32, ten: bool) -> u32 {
+    if ten {
+        0x8000_0000 | (ten_bit_normal(vertex) & 0xF_FFFF)
+    } else {
+        ((vertex * 29 + 50) % 256) | ((vertex * 71 + 9) % 256) << 8
+    }
+}
+
+/// The stream of the eight vertices' positions as floats: its word at byte 0 (format 3, a stride of 12
+/// from byte 256), and its normals' word at byte 8 (format 7, three 10-bit units a word from byte 768).
+fn float_positions() -> Words {
+    let mut positions = Words::new(1024);
+    positions.put(0, 0x8063).put(8, 0x1_8027);
+    for (vertex, corner) in (0..).zip(corner_sixteenths()) {
+        let at = usize::try_from(vertex).unwrap();
+        positions
+            .floats(
+                256 + 12 * at,
+                &corner.map(|sixteenths| f32::from(sixteenths) / 16.0),
+            )
+            .put(768 + 4 * at, ten_bit_normal(vertex));
+    }
+    positions
+}
+
+/// The eight vertices quantised to 24, 24 and 16 bits of a sixteenth over a base, under axis order
+/// `order`: the stream's word at byte 0 (format 2, a stride of 8 from byte 256), the base at 96, the
+/// order at 108 and the scale at 112; and its normals' word at byte 8, from byte 768: octahedral in 8:8
+/// bits under order 0, in 10:10 under order 1, three 10-bit units under order 2.
+fn quantised_positions(order: u32) -> Words {
+    let mut positions = Words::new(1024);
+    positions
+        .put(0, 0x8042)
+        .put(8, if order == 2 { 0x1_8027 } else { 0x1_8021 })
+        .floats(96, &[-0.5, -0.25, -1.0])
+        .put(108, order)
+        .floats(112, &[0.0625; 3]);
+    for (vertex, corner) in (0..).zip(corner_sixteenths()) {
+        let at = usize::try_from(vertex).unwrap();
+        let [x, y, z] = corner.map(u32::from);
+        let (x, y, z) = (x + 8, y + 4, z + 16);
+        let normal = if order == 2 {
+            ten_bit_normal(vertex)
+        } else {
+            octahedral_normal(vertex, order == 1)
+        };
+        positions
+            .put(256 + 8 * at, x << 8 | (y & 0xFF))
+            .put(260 + 8 * at, z << 16 | y >> 8)
+            .put(768 + 4 * at, normal);
+    }
+    positions
+}
+
+/// The six triangles packed: a header at byte 0 that puts their six entries at byte 76, two groups' words
+/// from byte 12 (the second group's indices nine halves past the first's, with bits set the base leaves
+/// out), an entry a triangle (its group in bits 21 to 31 and three 7-bit offsets) and the groups' 16-bit
+/// indices from byte 100.
+fn packed_triangles() -> Words {
+    let groups: [(usize, [u32; 7]); 2] = [(0, [0, 1, 2, 3, 4, 5, 6]), (9, [6, 7, 0, 1, 3, 5, 2])];
+    let offsets: [(u32, [u32; 3]); 6] = [
+        (0, [0, 1, 2]),
+        (0, [2, 3, 4]),
+        (0, [4, 5, 6]),
+        (1, [0, 1, 2]),
+        (1, [3, 4, 5]),
+        (1, [1, 6, 5]),
+    ];
+    let mut triangles = Words::new(256);
+    triangles.put(0, 4).put(4, 6);
+    for (group, (base, _)) in groups.iter().enumerate() {
+        triangles
+            .put(12 + 16 * group, 0x3001)
+            .put(16 + 16 * group, 0xABCD_0000 | u32::try_from(*base).unwrap());
+    }
+    for (face, (group, [first, second, third])) in offsets.iter().enumerate() {
+        triangles.put(
+            76 + 4 * face,
+            group << 21 | third << 14 | second << 7 | first,
+        );
+    }
+    for (base, indices) in groups {
+        for (place, index) in indices.iter().enumerate() {
+            let byte = 100 + 2 * (base + place);
+            triangles.0[byte / 4] |= index << (16 * (byte / 2 % 2));
+        }
+    }
+    triangles
+}
+
+/// The visibility texel of lane `lane` of tile `tile` of the classification scene: no object at tile
+/// (5, 5), at the first nine lanes of (6, 5) and at one pixel in 13; a key that names no view, no key or
+/// a mask set past 63 at the first five lanes of (7, 5); the stream without positions at (8, 5); view 1's
+/// mask set 2, which walks no decal, at (9, 5); and elsewhere one of five objects and one of two instances
+/// by tile, a lane in seven on the next object, a triangle by tile and lane and barycentric counts of
+/// noise, with noise in each word's unread bits.
+fn classify_texel(noise: &mut Noise, tile: [u32; 2], lane: u32) -> [u32; 4] {
+    let [tile_x, tile_y] = tile;
+    let index = tile_y * CLASSIFY_SIDE + tile_x;
+    let triangle = (noise.word() & 0xFFF8_0000) | ((index + lane / 16) % 6);
+    let counts = [noise.word(), noise.word()];
+    let empty =
+        tile == [5, 5] || (tile == [6, 5] && lane < 9) || (7 * lane + index).is_multiple_of(13);
+    if empty {
+        return [triangle, 0, counts[0], counts[1]];
+    }
+    let (instance, object) = match (tile, lane) {
+        ([7, 5], 0 | 3) => (2, 0),
+        ([7, 5], 1) => (3, 0),
+        ([7, 5], 2 | 4) => (0, 6),
+        ([8, 5], _) => ((tile_x + tile_y) % 2, 5),
+        ([9, 5], _) => (1, 2),
+        _ => (
+            (tile_x + tile_y) % 2,
+            (3 * index + u32::from(lane % 7 == 3)) % 5,
+        ),
+    };
+    [
+        triangle,
+        instance << 16 | (object + 1),
+        counts[0],
+        counts[1],
+    ]
+}
+
+/// The decals' box cells, a texture of a column a decal and a row a view: view 0's within 8, 5 and 5
+/// cells of its origin along x, y and z, view 1's within 14, 3 and 3.
+fn box_cells(noise: &mut Noise) -> Vec<u8> {
+    let mut cells = Vec::with_capacity(128 * 2 * 4);
+    for [x, y, z] in [[8, 5, 5], [14, 3, 3]] {
+        for _ in 0..128 {
+            let cell = (noise.word() % x) << 21 | (noise.word() % y) << 11 | (noise.word() % z);
+            cells.extend(cell.to_le_bytes());
+        }
+    }
+    cells
+}
+
+/// The classification scene's 256 decal records, 128 a view: record `r` in box column `r` mod 128 and a
+/// quarter, but record 77's past the boxes; its scale 0.5, 1 or 1.5, its direction one of six and its
+/// four parts' half sizes 0.25 to 3, with noise in their words' high halves, part 3's in the next record.
+fn classified_decals(noise: &mut Noise) -> Words {
+    let mut records = Words::new(DECAL_BYTES * 256 + 64);
+    let scales = [0.5, 1.0, 1.5];
+    let sizes = [0.25, 0.5, 1.0, 2.0, 3.0];
+    let directions = [
+        [0.0, 0.0, 1.0],
+        [0.0, 0.0, -1.0],
+        [1.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0],
+        [-0.6, 0.8, 0.0],
+        [0.0, -1.0, 0.0],
+    ];
+    for record in 0..256 {
+        let at = DECAL_BYTES * record;
+        let column = if record == 77 {
+            200.5
+        } else {
+            f32::from(u8::try_from(record % 128).unwrap()) + 0.25
+        };
+        records
+            .floats(at, &[column])
+            .floats(at + 12, &[scales[record % 3]])
+            .floats(at + 16, &directions[record % 6]);
+        for part in 0..4 {
+            records.put(
+                at + 0xc0 + 0x5c * part,
+                (noise.word() & 0xFFFF_0000) | half(sizes[(record + part) % 5]),
+            );
+        }
+    }
+    records
+}
+
+/// The classification scene's two views: their origins, extents and first decals, and the decals their
+/// mask sets 0 to 3 walk: view 0's every decal, noise, sparser noise and none; view 1's noise, every
+/// decal, none and noise.
+fn classified_views(noise: &mut Noise) -> Words {
+    let mut views = Words::new(2 * VIEW_BYTES);
+    views
+        .floats(128, &[0.0, 0.0, 0.0])
+        .floats(144, &[2047.0, 1023.0, 2047.0])
+        .put(160, 0)
+        .floats(VIEW_BYTES + 128, &[-2.0, 1.0, -1.0])
+        .floats(VIEW_BYTES + 144, &[1023.0, 2046.0, 4094.0])
+        .put(VIEW_BYTES + 160, 128);
+    for set in 0..4 {
+        for word in 0..4 {
+            let (first, second) = (noise.word(), noise.word());
+            let walks = [
+                [u32::MAX, first, first & second, 0],
+                [first, u32::MAX, 0, first ^ second],
+            ];
+            for (view, sets) in walks.iter().enumerate() {
+                views.put(VIEW_BYTES * view + 448 + 16 * set + 4 * word, sets[set]);
+            }
+        }
+    }
+    views
+}
+
+/// The classification scene's visibility texels over its 16 by 16 tiles, as [`classify_texel`] makes them.
+fn classified_visibility(noise: &mut Noise) -> Vec<u8> {
+    let side = CLASSIFY_SIDE * 8;
+    let mut visibility = Vec::with_capacity(usize::try_from(side * side * 16).unwrap());
+    for y in 0..side {
+        for x in 0..side {
+            let texel = classify_texel(noise, [x / 8, y / 8], (y % 8) * 8 + x % 8);
+            visibility.extend(texel.iter().flat_map(|word| word.to_le_bytes()));
+        }
+    }
+    visibility
+}
+
+/// The classification scene's tile list, a word a tile (x in bits 0 to 15, y above): every tile in order
+/// but entry 17, taken out (-1), and 34 and 51, which name tiles (20, 3) and (2, 40), past the target's
+/// right and bottom edges.
+fn classified_list() -> Vec<u32> {
+    (0..CLASSIFY_SIDE * CLASSIFY_SIDE)
+        .map(|tile| match tile {
+            17 => u32::MAX,
+            34 => 0x0003_0014,
+            51 => 0x0028_0002,
+            _ => (tile / CLASSIFY_SIDE) << 16 | (tile % CLASSIFY_SIDE),
+        })
+        .collect()
+}
+
+/// The classification scene's seven objects, 12 bytes each (index word, vertex word, fields): typed and
+/// packed triangles; positions as floats, quantised under each axis order and absent; mask sets 0 to 3 in
+/// bits 0 to 6 and parts 0 to 3 in bits 8 and 9, the last object's set 100, with noise in the bits
+/// neither field mask holds.
+fn classified_objects() -> Words {
+    let packed = 0x8000_0000 | stream::PACKED_TRIANGLES;
+    let named = [
+        (stream::TRIANGLES, stream::POSITIONS, 0),
+        (stream::TRIANGLES, stream::QUANTISED[0], 1 | 1 << 8),
+        (packed, stream::POSITIONS, 2 | 2 << 8),
+        (packed, stream::QUANTISED[1], 1 << 8),
+        (stream::TRIANGLES, stream::QUANTISED[2], 1),
+        (stream::TRIANGLES, stream::NO_POSITIONS, 3 | 3 << 8),
+        (stream::TRIANGLES, stream::POSITIONS, 100),
+    ];
+    let mut objects = Words::new(12 * named.len());
+    for (object, (indices, vertices, fields)) in named.into_iter().enumerate() {
+        objects
+            .put(12 * object, indices)
+            .put(12 * object + 4, vertices)
+            .put(12 * object + 8, 0xA5A5_0480 | fields);
+    }
+    objects
+}
+
+/// The streams the classification scene's objects name by word, the one without positions without
+/// normals too.
+fn classified_streams() -> Vec<Table> {
+    let mut no_positions = Words::new(64);
+    no_positions.put(0, 0x8045);
+    let mut streams: Vec<Table> = vec![
+        (
+            stream::TRIANGLES,
+            false,
+            BufferView::Typed(TexelFormat::R32Uint),
+            FACES.iter().flatten().copied().collect(),
+        ),
+        (
+            stream::PACKED_TRIANGLES,
+            false,
+            BufferView::Raw,
+            packed_triangles().0,
+        ),
+        (
+            stream::POSITIONS,
+            false,
+            BufferView::Raw,
+            float_positions().0,
+        ),
+        (stream::NO_POSITIONS, false, BufferView::Raw, no_positions.0),
+    ];
+    for (order, quantised) in (0..).zip(stream::QUANTISED) {
+        streams.push((
+            quantised,
+            false,
+            BufferView::Raw,
+            quantised_positions(order).0,
+        ));
+    }
+    streams
+}
+
+/// The classification scene over 16 by 16 tiles of [`TARGET`]: table 1's visibility, masks, tile list
+/// and sizes (the target's, its tiles' and the field masks of the mask set and the part), table 0's
+/// decals, key views (keys 1
+/// and 2 view 0 and 1, key 3 none), views, instances (keys 1, 2, 3 and 0, with noise in the high
+/// halves), boxes and objects, and the streams the objects name.
+fn classification_scene() -> DecalScene {
+    let mut noise = Noise(0x0DEC_A115);
+    let side = CLASSIFY_SIDE * 8;
+    let visibility = classified_visibility(&mut noise);
+    let masks: Vec<u32> = (0..4 * CLASSIFY_SIDE * CLASSIFY_SIDE)
+        .map(|_| noise.word())
+        .collect();
+    let mut sizes = Words::new(4096);
+    sizes
+        .put(0, TARGET[0])
+        .put(4, TARGET[1])
+        .put(8, CLASSIFY_SIDE)
+        .put(12, CLASSIFY_SIDE)
+        .put(16, 0x7F)
+        .put(20, 0x300);
+    let mut instances = Words::new(4 * 48);
+    for (instance, key) in [1, 2, 3, 0].into_iter().enumerate() {
+        instances.put(48 * instance + 32, 0xBEEF_0000 | key);
+    }
+    let mut buffers: Vec<Table> = vec![
+        (slot(TABLE_1, 0x40), true, BufferView::Raw, masks),
+        (
+            slot(TABLE_1, 0x60),
+            true,
+            BufferView::Raw,
+            classified_list(),
+        ),
+        (slot(TABLE_1, 0x80), false, BufferView::Constant, sizes.0),
+        (
+            slot(TABLE_0, 0x220),
+            false,
+            BufferView::Raw,
+            classified_decals(&mut noise).0,
+        ),
+        (
+            slot(TABLE_0, 0x3c0),
+            false,
+            BufferView::Raw,
+            vec![0, 0, 0, 0, 1, 0, u32::MAX, 0],
+        ),
+        (
+            slot(TABLE_0, 0x500),
+            false,
+            BufferView::Raw,
+            classified_views(&mut noise).0,
+        ),
+        (slot(TABLE_0, 0x560), false, BufferView::Raw, instances.0),
+        (
+            slot(TABLE_0, 0xd80),
+            true,
+            BufferView::Raw,
+            classified_objects().0,
+        ),
+    ];
+    buffers.extend(classified_streams());
+    let textures: Vec<Picture> = vec![
+        (
+            slot(TABLE_1, 0x20),
+            false,
+            TexelFormat::Rgba32Uint,
+            [side, side],
+            vec![visibility],
+        ),
+        (
+            slot(TABLE_0, 0x760),
+            false,
+            TexelFormat::R32Uint,
+            [128, 2],
+            vec![box_cells(&mut noise)],
+        ),
+    ];
+    DecalScene {
+        buffers,
+        textures,
+        tiles: [CLASSIFY_SIDE, CLASSIFY_SIDE],
+    }
+}
+
+/// The tiles the replacement of `short` takes out of the classification scene's list; none without the
+/// game's archive or a card whose waves have 32 lanes.
+fn tiles_taken_out(short: &str, scene: &DecalScene) -> Option<usize> {
+    let (replaced, _) = over_scene(scene, &CLASSIFY_USER, |inputs| both_written(short, inputs))?;
+    let list = &replaced.outputs[1].0;
+    Some(
+        list.as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|word| **word == [0xFF; 4])
+            .count(),
+    )
+}
+
+/// Holds the classification `short` to its translation over the classification scene, and checks that
+/// the scene takes tiles out of the list beyond entry 17 and the tile without a valid pixel, and keeps
+/// others.
+fn classifies_as_translated(short: &str) {
+    let scene = classification_scene();
+    held_over(short, &scene, &CLASSIFY_USER);
+    if let Some(taken) = tiles_taken_out(short, &scene) {
+        assert!(
+            (3..250).contains(&taken),
+            "{short}: {taken} tiles taken out"
+        );
+    }
+}
+
+/// The scalarized classification of projected decals over tiles writes the tiles' masks and takes tiles
+/// out of the list as its translation does: over five objects (typed and packed triangles; positions as
+/// floats, quantised under each axis order and absent), two views, pixels without an object or refused,
+/// a tile with no valid pixel and one whose first valid lane comes late, a list with a tile taken out and
+/// two past the target, and the target's last column of tiles two pixels wide.
+#[test]
+fn scalarized_decal_tiles_classify_as_translated() {
+    classifies_as_translated(CLASSIFIER);
 }
