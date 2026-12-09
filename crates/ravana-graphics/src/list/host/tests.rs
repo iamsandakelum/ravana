@@ -346,6 +346,49 @@ fn untouched_resets_keep_their_stamps() {
     assert_eq!(given, kept + 1);
 }
 
+/// On the card, with the card's clock stamped by program: the title's
+/// clears and copies after one of its barriers stamp stretches of their
+/// own, so the barriers' stretch ends at them rather than at the next
+/// pass, and calls of one kind in a row stand as one stretch.
+#[test]
+fn clears_and_copies_end_the_title_s_barriers() {
+    use crate::output::card_times::{
+        self, BETWEEN_BARRIERS, LIST_START, Program, TITLE_CLEARS, TITLE_COPIES,
+    };
+    let _turn = crate::tests::host::CARD
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    card_times::TESTED.set(true);
+    let mut list = HostList::fresh(host).unwrap();
+    assert!(list.close().is_ok());
+    assert!(list.reset().is_ok());
+    list.time_work(host, Program::Own("a pass"));
+    list.time_barrier(host);
+    list.time_title(TITLE_CLEARS);
+    list.time_title(TITLE_CLEARS);
+    list.time_barrier(host);
+    list.time_title(TITLE_COPIES);
+    list.time_work(host, Program::Own("a pass"));
+    let stretches = list.card_times.as_ref().map(card_times::stretches_of);
+    card_times::TESTED.set(false);
+    let named = |name: &str, calls: u64| (String::from(name), calls);
+    assert_eq!(
+        stretches,
+        Some(vec![
+            named(LIST_START, 1),
+            named("a pass", 1),
+            named(BETWEEN_BARRIERS, 1),
+            named(TITLE_CLEARS, 2),
+            named(BETWEEN_BARRIERS, 1),
+            named(TITLE_COPIES, 1),
+            named("a pass", 1),
+        ])
+    );
+}
+
 /// The pool's trim lets lists go while the PC is short of memory, and
 /// whatever the PC's memory as `RAVANA_LIST_TRIM` has it.
 #[test]

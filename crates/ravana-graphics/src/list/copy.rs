@@ -257,7 +257,8 @@ fn texture_pair(
 /// list, as the spec copies over such a texture, whose title memory holds
 /// nothing the card made; the destination marked written by the card and
 /// moved to copy destination. A texture copied onto itself is counted,
-/// the first said, and nothing recorded.
+/// the first said, and nothing recorded. The card's clock is stamped for
+/// the title's copies first, with card times on.
 fn copy_textures(
     host: &mut HostList,
     (to, from): (&Arc<PcTexture>, &Arc<PcTexture>),
@@ -271,6 +272,7 @@ fn copy_textures(
         }
         return;
     }
+    host.time_title(crate::output::card_times::TITLE_COPIES);
     let _ = unsafe { copies::ask_upload(host, source.addr()) };
     let first = part && !to.is_written();
     let zeros = first && !to.filled() && host.state_of(to).is_none();
@@ -476,7 +478,8 @@ fn footprint_bytes(at: &Location) -> Option<u64> {
 /// there taken out of its class first. False, recording
 /// nothing, for two footprints or two subresources, a footprint outside
 /// its buffer, of a format of unknown size, off the host's 512-byte
-/// placement or 256-byte row pitch, or a side without a copy.
+/// placement or 256-byte row pitch, or a side without a copy. The card's
+/// clock is stamped for the title's copies first, with card times on.
 fn footprint_copy(
     host: &mut HostList,
     (to_at, from_at): (&Location, &Location),
@@ -523,6 +526,7 @@ fn footprint_copy(
     let Some(index) = pc_subresource(texture_at, &texture) else {
         return false;
     };
+    host.time_title(crate::output::card_times::TITLE_COPIES);
     host.refresh(&memory_copy, start, bytes);
     if into_texture {
         let _ = unsafe { copies::ask_upload(host, object.addr()) };

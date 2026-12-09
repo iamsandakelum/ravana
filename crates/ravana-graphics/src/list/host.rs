@@ -2254,6 +2254,19 @@ impl HostList {
         );
     }
 
+    /// Before a clear or copy of the title's recorded into it: the card's
+    /// clock stamped for `name`, [`crate::output::card_times::TITLE_CLEARS`]
+    /// or [`crate::output::card_times::TITLE_COPIES`], with
+    /// `RAVANA_CARD_TIMES=1`, so the title's barriers before it end there;
+    /// nothing, the list untouched, without.
+    pub fn time_title(&mut self, name: &'static str) {
+        if crate::output::card_times::on()
+            && let Some(host) = crate::host::made()
+        {
+            self.time_work(host, crate::output::card_times::Program::Own(name));
+        }
+    }
+
     /// Before a barrier of the title's recorded into it on `host`: the
     /// card's clock stamped, with `RAVANA_CARD_TIMES=1`, as the barriers
     /// before the list's first work or those between work; nothing, the

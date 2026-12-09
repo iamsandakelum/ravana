@@ -585,7 +585,8 @@ unsafe fn clear(
 }
 
 /// [`clear`] applied on the list at `this` with the record `found` at
-/// `handle`, read at the call.
+/// `handle`, read at the call. The card's clock is stamped for the title's
+/// clears first, with card times on.
 ///
 /// # Safety
 ///
@@ -618,6 +619,7 @@ unsafe fn clear_now(
     let Some(copy) = &target.copy else {
         return;
     };
+    pc.time_title(crate::output::card_times::TITLE_CLEARS);
     pc.want(copy, state.unwrap_or(target.state));
     record(pc, target.at);
 }

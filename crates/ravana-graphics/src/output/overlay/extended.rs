@@ -258,9 +258,9 @@ fn traffic_value(mb: f64, ms: f64) -> Vec<Span> {
 
 /// Adds the title's barriers per frame, `title`: calls with the PC barrier
 /// calls recorded for them, UAV waits, transitions, full and aliasing
-/// barriers, calls merged and entries dropped, held barriers that met a
-/// state call with the calls merged into them after it, and the GPU time at
-/// barriers when the card-time stamps are on.
+/// barriers, calls merged, entries dropped and cache syncs passed over,
+/// held barriers that met a state call with the calls merged into them
+/// after it, and the GPU time at barriers when the card-time stamps are on.
 fn barriers(panel: &mut Panel, title: &Barriers) {
     panel.heading("BARRIERS");
     let whole = |figure: f64| super::status::thousands(count(figure));
@@ -1559,8 +1559,9 @@ mod tests {
     }
 
     /// The barrier group shows the title's calls with the PC calls
-    /// recorded, each kind, merged and dropped, the held barriers a state
-    /// call released, and the GPU time at barriers when stamped.
+    /// recorded, each kind, merged and dropped, the held barriers that met
+    /// a state call with the calls merged across one, and the GPU time at
+    /// barriers when stamped.
     #[test]
     fn shows_the_title_s_barriers() {
         let shown = panel(&told_figures(), &[]);

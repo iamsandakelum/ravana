@@ -12,7 +12,9 @@
 //! so the card's time between calls is told too; a lead-in list stamps
 //! itself as such, apart from the start of the title's lists, and the
 //! title's barriers before a list's first work stand as a stretch of their
-//! own, so a list's start tells only what is left. The line counts the
+//! own, so a list's start tells only what is left. The title's clears and
+//! copies stamp stretches of their own too, so the barriers before them
+//! end there and not at the next draw or dispatch. The line counts the
 //! lists started and the lead-ins a frame. Each list's stamps carry the
 //! game's queue it was sent on, and a second line tells the card's time by
 //! queue, its kind and address, with the lists a frame; each list carries
@@ -108,6 +110,14 @@ pub const FIRST_BARRIERS: &str = "title barriers before work";
 /// The stretch of the title's barriers after a list's first work, up to
 /// the work after them.
 pub const BETWEEN_BARRIERS: &str = "title barriers between work";
+
+/// The stretch of the title's clears of targets, depth textures and
+/// unordered views, with what Ravana records for them.
+pub const TITLE_CLEARS: &str = "title clears";
+
+/// The stretch of the title's copies, with the bytes Ravana brings up to
+/// date and the moves it records for them.
+pub const TITLE_COPIES: &str = "title copies";
 
 impl Program {
     /// Whether it is `other`.
@@ -540,6 +550,17 @@ pub fn heap_of(stamps: &Stamps) -> usize {
 #[cfg(test)]
 pub fn kept() -> usize {
     SLABS.lock().unwrap_or_else(PoisonError::into_inner).len()
+}
+
+/// The stretches of `stamps` so far, each program's name with its calls,
+/// for the tests.
+#[cfg(test)]
+pub fn stretches_of(stamps: &Stamps) -> Vec<(String, u64)> {
+    stamps
+        .stretches
+        .iter()
+        .map(|(program, calls)| (program.name(), *calls))
+        .collect()
 }
 
 /// The `told` programs of `totals` the card spent longest on, longest first.
