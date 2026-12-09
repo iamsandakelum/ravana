@@ -43,6 +43,7 @@ use windows::core::{IUnknown, Interface};
 
 use crate::adapter::{self, wide};
 use crate::error::{GraphicsError, check};
+use crate::output::card_times::between;
 use crate::residency::{Event, MappedWait};
 use crate::views::{self, ViewLimit};
 use crate::{failure, video};
@@ -407,11 +408,18 @@ impl Host {
             return;
         }
         let _turn = self.turn();
-        if self.order_locked(which, after.unwrap_or_else(numbered)) && after.is_none() {
+        let ordered = self.order_locked(which, after.unwrap_or_else(numbered));
+        if ordered {
+            between::waited(which, between::WAIT_OTHER);
+        }
+        if ordered && after.is_none() {
             crate::list::beside::waited(crate::list::beside::Why::Own);
         }
         let queue = self.queue_on(which);
-        crate::memory::copy_queue::behind(&self.device, queue);
+        if crate::memory::copy_queue::behind(&self.device, queue) {
+            between::waited(which, between::WAIT_COPY);
+        }
+        between::sending(queue, which, lists);
         let began = Instant::now();
         unsafe { queue.ExecuteCommandLists(lists) };
         crate::queue::jobs::note_execute(began.elapsed());
@@ -637,9 +645,13 @@ impl Host {
         let started = Instant::now();
         let value = self.number_on(&mut submitted, HostQueue::Main);
         if self.order_locked(HostQueue::Main, value - 1) {
+            between::waited(HostQueue::Main, between::WAIT_OTHER);
             crate::list::beside::waited(crate::list::beside::Why::Own);
         }
-        crate::memory::copy_queue::behind(&self.device, &self.queue);
+        if crate::memory::copy_queue::behind(&self.device, &self.queue) {
+            between::waited(HostQueue::Main, between::WAIT_COPY);
+        }
+        between::sending(&self.queue, HostQueue::Main, lists);
         unsafe { self.queue.ExecuteCommandLists(lists) };
         self.sent(lists, "a host submission");
         check("Signal", unsafe {
