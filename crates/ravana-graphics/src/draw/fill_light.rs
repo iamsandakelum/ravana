@@ -41,8 +41,8 @@
 //! `RAVANA_AMBIENT_SKY_FAR`, as the game's own cones shade what stands
 //! that near; each grid point keeps the share of eight ways
 //! over its surface that do, a way toward the eye taken as its like away
-//! from it over ground. With `RAVANA_AMBIENT_SKY_STEADY` it marches sixteen,
-//! and the lift reads a share each point keeps from frame to frame: the
+//! from it over ground. With `RAVANA_AMBIENT_SKY_STEADY` the lift reads a
+//! share each point keeps from frame to frame: the
 //! mean over its neighbours on the same surface, followed slowly while the
 //! point shows the same depth, so a way flipping between held and open as
 //! the game's jitter moves the depth leaves no dark blotch that moves from
@@ -184,7 +184,7 @@ static SKY_FAR: Flag = Flag::new("RAVANA_AMBIENT_SKY_FAR", Rule::OnUnlessZero);
 static SKY_FLOOR: Flag = Flag::new("RAVANA_AMBIENT_SKY_FLOOR", Rule::OnUnlessZero);
 
 /// Whether the share of the sky the lift reads is the steady one each
-/// grid point keeps, of sixteen ways: `RAVANA_AMBIENT_SKY_STEADY`, on
+/// grid point keeps: `RAVANA_AMBIENT_SKY_STEADY`, on
 /// unless 0.
 static SKY_STEADY: Flag = Flag::new("RAVANA_AMBIENT_SKY_STEADY", Rule::OnUnlessZero);
 
@@ -536,7 +536,7 @@ pub struct Settings {
     /// of the sky a place sees.
     pub sky_floor: bool,
     /// Whether the share of the sky the lift reads is the steady one each
-    /// grid point keeps, of sixteen ways.
+    /// grid point keeps.
     pub sky_steady: bool,
     /// Whether under a ceiling the game's own light is cut to the share of
     /// the sky the place sees, its ways passing under the ceiling holding.
