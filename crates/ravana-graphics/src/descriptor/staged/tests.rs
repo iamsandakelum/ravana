@@ -243,17 +243,17 @@ fn records_are_readied_from_their_staged_views() {
     });
     assert_eq!(made_constant, Some(1));
     let found = region
-        .kept(5, &live)
+        .kept(5, &live, 0)
         .map(|kept| unsafe { kept.parts() })
         .map(|(view, held)| (view.clone(), held.is_none()));
     assert_eq!(found, Some((view, true)));
-    assert!(region.kept(5, &Live::default()).is_none());
-    assert!(region.kept(7, &live).is_none());
-    assert!(region.kept(6, &live).is_none());
+    assert!(region.kept(5, &Live::default(), 0).is_none());
+    assert!(region.kept(7, &live, 0).is_none());
+    assert!(region.kept(6, &live, 0).is_none());
     super::READY_TESTED.set(false);
-    let off = region.kept(5, &live).is_none();
+    let off = region.kept(5, &live, 0).is_none();
     super::READY_TESTED.set(true);
     assert!(off);
     region.end_key(5);
-    assert!(region.kept(5, &live).is_none());
+    assert!(region.kept(5, &live, 0).is_none());
 }

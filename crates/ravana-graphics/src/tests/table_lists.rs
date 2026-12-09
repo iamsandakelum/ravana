@@ -10,7 +10,8 @@
 //! card view was made from an older record is named by its record's staged
 //! view, and the draw does not make the slot; with `RAVANA_STAGED_READY`, a
 //! texture view past the mirrored slots is readied from what its staged
-//! view kept, as from its decoded record.
+//! view kept, as from its decoded record, and so is a buffer view, its own
+//! bytes asked in the copy its staged slot shows.
 
 use std::ffi::c_void;
 use std::sync::Arc;
@@ -28,7 +29,7 @@ use crate::draw::binder::{Fresh, Heaps};
 use crate::draw::plan::{Entry, SlotPlan};
 use crate::draw::run::CardHeaps;
 use crate::host::Host;
-use crate::list::host::HostList;
+use crate::list::host::{HostList, Step};
 use crate::object::{Object, S_OK};
 use crate::resource::formats::ResourceDescription;
 use crate::resource::objects::create_at;
@@ -477,9 +478,11 @@ fn texture_views_are_readied_from_their_staged_views() {
         }
         .list(&table)
         .unwrap();
-        let found = pc
-            .staged()
-            .is_some_and(|region| region.kept(key, &list.live).is_some());
+        let found = pc.staged().is_some_and(|region| {
+            region
+                .kept(key, &list.live, crate::memory::table::answers())
+                .is_some()
+        });
         let states: Vec<u32> = list.noted().iter().map(|noted| noted.start).collect();
         seen.push((words[0], found, list.uploads().len(), states));
         assert!(list.reset().is_ok());
@@ -497,4 +500,93 @@ fn texture_views_are_readied_from_their_staged_views() {
     );
     assert_eq!((seen[1].0, seen[1].1), (seen[0].0, false));
     assert_eq!((seen[1].2, &seen[1].3), (seen[0].2, &seen[0].3));
+}
+
+/// A buffer view past the mirrored slots readied from what its staged view
+/// kept, `RAVANA_STAGED_READY`: once a first list has made the copy of the
+/// buffer's memory, a list names the view's staged slot, finds the view
+/// kept for its record, and asks the view's bytes up to date in the copy
+/// the slot shows. A list with readying from staged views off names the
+/// same slot, finds none, and asks the same bytes from its decoded record.
+/// Views stand by region, as they do in play.
+#[test]
+fn buffer_views_are_readied_from_their_staged_views() {
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let Some((views, pc)) = large_heap(host) else {
+        return;
+    };
+    let release: Count = unsafe { method(views, 0x10) };
+    let state = unsafe { Object::<DescriptorHeap>::state(views) };
+    let past = pc.sizing().mirrored + 40;
+    let title = vec![0_u8; 8192 + 256];
+    let start = on_256(&title);
+    let object = buffer(start);
+    let typed: [u32; 10] = [41, 1, 0x1688, 0, 0, 0, 64, 0, 0, 0];
+    let handle = state.handle(past).unwrap();
+    unsafe { shader_resource(std::ptr::null_mut(), object, &raw const typed, handle) };
+    let plan = plan_of(&[ResourceKind::Srv]);
+    let table = Fresh {
+        handle: handle as u64,
+        count: 1,
+        plan: &plan,
+        selected: &[],
+        stores: false,
+    };
+    let key = unsafe { record::read(handle, VIEW_TAG) }
+        .map_or(0, |(i, g)| u64::from(g) << 32 | u64::from(i));
+    let title_heaps = [views.expose_provenance(), 0];
+    crate::descriptor::staged::BY_REGION_TESTED.set(true);
+    let mut first = HostList::fresh(host).unwrap();
+    let made = CardHeaps {
+        host,
+        list: &mut first,
+        title: title_heaps,
+    }
+    .list(&table)
+    .is_some();
+    assert!(first.reset().is_ok());
+    let mut seen = Vec::new();
+    for from_staged in [true, false] {
+        crate::descriptor::staged::READY_TESTED.set(from_staged);
+        let mut list = HostList::fresh(host).unwrap();
+        let words = CardHeaps {
+            host,
+            list: &mut list,
+            title: title_heaps,
+        }
+        .list(&table)
+        .unwrap();
+        let answers = crate::memory::table::answers();
+        let found = pc
+            .staged()
+            .is_some_and(|region| region.kept(key, &list.live, answers).is_some());
+        let asked: Vec<(u64, u64)> = list
+            .steps()
+            .iter()
+            .filter_map(|step| match *step {
+                Step::Refresh { from, to, .. } => Some((from, to)),
+                _ => None,
+            })
+            .collect();
+        seen.push((words[0], found, asked));
+        assert!(list.reset().is_ok());
+    }
+    crate::descriptor::staged::READY_TESTED.set(true);
+    crate::descriptor::staged::BY_REGION_TESTED.set(false);
+    let staged = pc.staged().is_some_and(|region| region.holds(seen[0].0));
+    drop(pc);
+    let let_go: Count = unsafe { method(object, 0x10) };
+    assert_eq!(unsafe { let_go(object) }, 0);
+    assert_eq!(unsafe { release(views) }, 0);
+    drop(title);
+    assert!(made && staged);
+    assert!(seen[0].1 && !seen[1].1);
+    assert_eq!(seen[0].0, seen[1].0);
+    assert_eq!(seen[0].2.first().map(|&(from, _)| from), Some(start));
+    assert_eq!(seen[0].2, seen[1].2);
 }

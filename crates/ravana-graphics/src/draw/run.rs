@@ -568,11 +568,13 @@ impl CardHeaps<'_> {
             if let Some(rests) = self.list.readied(key, stores) {
                 return rests;
             }
+            let answers = table::answers();
             let kept = pc
                 .staged()
-                .and_then(|region| region.kept(key, &self.list.live));
+                .and_then(|region| region.kept(key, &self.list.live, answers));
             let rests = if let Some(kept) = kept {
-                let parts = unsafe { kept.parts() };
+                let (view, held) = unsafe { kept.parts() };
+                let parts = (view, held, kept.span());
                 readable_kept(self.host, self.list, (heap, slot), parts, stores)
             } else {
                 let view = words.and_then(|(i, g)| crate::descriptor::table::decode(i, g));

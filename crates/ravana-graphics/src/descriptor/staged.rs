@@ -263,22 +263,33 @@ pub fn named_for_mirrored() {
 /// came over its own memory since. A view that stands no more is counted
 /// by why.
 pub fn stands(held: Option<&Held>, made_at: Option<u64>, answers: u64, span: (u64, u64)) -> bool {
-    if super::kept::gone_from(held) {
-        count(STALE_GONE);
-        return false;
-    }
-    let Some(made_at) = made_at else {
+    let Some(why) = stale_reason(held, made_at, answers, span) else {
         return true;
     };
+    count(why);
+    false
+}
+
+/// Why a staged view showing `held`, made at the table's answers `made_at`
+/// over the title memory `span`, stands no more with the answers at
+/// `answers`, as [`stands`] judges it, by the count of the reason; none
+/// while it stands.
+fn stale_reason(
+    held: Option<&Held>,
+    made_at: Option<u64>,
+    answers: u64,
+    span: (u64, u64),
+) -> Option<usize> {
+    if super::kept::gone_from(held) {
+        return Some(STALE_GONE);
+    }
+    let made_at = made_at?;
     let (start, bytes) = span;
     let stood = made_at == answers
         || (by_region()
             && bytes != 0
             && crate::memory::table::answers_over(start, bytes) <= made_at);
-    if !stood {
-        count(STALE_ANSWERS);
-    }
-    stood
+    (!stood).then_some(STALE_ANSWERS)
 }
 
 /// The shards of a region's index, by record.
@@ -337,15 +348,18 @@ struct Entry {
 
 /// A staged view a list found in its region's front to ready its record
 /// from: the view the record names and what it shows, read where they lie
-/// with no count taken, as [`Region::take`] reads a view there. They stay
-/// while the list that found them is live, as a view leaves the front
-/// before it waits for every list live when it ended.
+/// with no count taken, as [`Region::take`] reads a view there, and the
+/// title memory it reads. They stay while the list that found them is
+/// live, as a view leaves the front before it waits for every list live
+/// when it ended.
 #[derive(Debug, Clone, Copy)]
 pub struct Kept {
     /// The view its record names.
     view: std::ptr::NonNull<TitleView>,
     /// What it shows; none for nothing.
     held: Option<std::ptr::NonNull<Held>>,
+    /// The title memory it reads, as address and bytes, 0 bytes for none.
+    span: (u64, u64),
 }
 
 impl Kept {
@@ -359,6 +373,11 @@ impl Kept {
         let view = unsafe { self.view.as_ref() };
         let held = self.held.map(|held| unsafe { held.as_ref() });
         (view, held)
+    }
+
+    /// The title memory it reads, as address and bytes, 0 bytes for none.
+    pub fn span(self) -> (u64, u64) {
+        self.span
     }
 }
 
@@ -873,13 +892,15 @@ impl Region {
     }
 
     /// The staged view of record `key` its place in the front holds now, for
-    /// the list whose place in the order is `live` to ready the record from:
-    /// the view the record names and what it shows, counted. None where the
+    /// the list whose place in the order is `live` to ready the record from
+    /// with the table's answers at `answers`: the view the record names,
+    /// what it shows and the title memory it reads, counted. None where the
     /// list is not live in the region's order, the place holds another
-    /// record's view or none, the view is a constant one, or readying from
+    /// record's view or none, the view is a constant one, what it shows
+    /// stands no more as [`stands`] judges it (uncounted), or readying from
     /// staged views is off. Read with no lock, the view stays while the
     /// list stays live, as one [`Region::take`] reads there does.
-    pub fn kept(&self, key: u64, live: &Live) -> Option<Kept> {
+    pub fn kept(&self, key: u64, live: &Live, answers: u64) -> Option<Kept> {
         if key == 0 || !ready_kept() || !front_on() || !live.live_in(&self.order) {
             return None;
         }
@@ -889,10 +910,14 @@ impl Region {
             return None;
         }
         let view = entry.view.as_ref()?;
+        if stale_reason(entry.held.as_ref(), entry.answers, answers, entry.span).is_some() {
+            return None;
+        }
         count(READIED);
         Some(Kept {
             view: std::ptr::NonNull::from(view),
             held: entry.held.as_ref().map(std::ptr::NonNull::from),
+            span: entry.span,
         })
     }
 
