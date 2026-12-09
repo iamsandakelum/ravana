@@ -111,9 +111,9 @@ const COUNT_EVERY: Duration = Duration::from_millis(500);
 const TRANSLATION_EVERY: Duration = Duration::from_millis(250);
 
 /// The panel's lines: the workers graph, which follows the translation
-/// and then the builders, and the build's notes, which tell only what went
-/// wrong or waits.
-const LINES: usize = 2;
+/// and then the builders, then the build's notes, a row for each kind, as
+/// [`note_rows`] gives them.
+const LINES: usize = 6;
 
 /// The workers graph's name while the shaders are translated.
 const TRANSLATING: &str = "translating";
@@ -1190,7 +1190,7 @@ fn warm(config: &Config, game: &Prepared, options: Options, shows: Shows<'_>) ->
         }
     };
     progress.hint(STOPPING);
-    let lines = [progress.line(0), progress.line(1)];
+    let lines: [Arc<Line>; LINES] = std::array::from_fn(|place| progress.line(place));
     let naming = names::wanted().then(|| names::Naming::read(&folder, &named));
     let work = Work {
         config,
@@ -2911,75 +2911,58 @@ fn with_rays(asked: &mut HashSet<String>, rays: &HashSet<usize>, keys: &[Option<
 fn show(tally: &Tally, lines: &[Arc<Line>; LINES], span: usize) {
     let now = Instant::now();
     lines[0].put(building_row(tally, span, now));
-    lines[1].set(notes_row(tally, now));
+    for (line, row) in lines[1..].iter().zip(note_rows(tally, now, true)) {
+        line.put(row);
+    }
 }
 
 /// Leaves the panel's `lines` in their done form once every record of
-/// `tally` is told of: no workers graph, and only the records refused, set
-/// aside and left out by choice, where there were any.
+/// `tally` is told of: no workers graph, and only the notes that stay.
 fn settle(tally: &Tally, lines: &[Arc<Line>; LINES]) {
     lines[0].set(Vec::new());
-    lines[1].set(joined(trouble(tally)));
+    for (line, row) in lines[1..]
+        .iter()
+        .zip(note_rows(tally, Instant::now(), false))
+    {
+        line.put(row);
+    }
 }
 
-/// `parts` on one line, a quiet dot between each two.
-fn joined(parts: Vec<Vec<Piece>>) -> Vec<Piece> {
-    let mut line = Vec::new();
-    for part in parts {
-        if !line.is_empty() {
-            line.push(quiet(DOT));
-        }
-        line.extend(part);
-    }
-    line
-}
-
-/// The records of `tally` refused, set aside and left out by choice, as
-/// the hit resolves of traced rays are while no structures are built: a
-/// part for each, where there were any.
-fn trouble(tally: &Tally) -> Vec<Vec<Piece>> {
-    let mut parts = Vec::new();
-    if tally.refused > 0 {
-        parts.push(vec![
-            quiet("refused "),
-            (Tone::Warning, progress::grouped(tally.refused)),
-        ]);
-    }
-    if tally.set_aside > 0 {
-        parts.push(vec![
-            quiet("set aside "),
-            (Tone::Failed, progress::grouped(tally.set_aside)),
-        ]);
-    }
-    if tally.left_out > 0 {
-        parts.push(vec![
-            quiet("left out "),
-            plain(progress::grouped(tally.left_out)),
-            quiet(" (ray tracing off)"),
-        ]);
-    }
-    parts
-}
-
-/// The build's notes from `tally` at `now`: what [`trouble`] tells, the
-/// workers waiting for memory with the commit left, and the slowest build
-/// at hand once it takes long. Empty while the build goes well.
-fn notes_row(tally: &Tally, now: Instant) -> Vec<Piece> {
-    let mut parts = trouble(tally);
+/// The build's notes from `tally` at `now`, each a row of the panel's grid
+/// for one kind, and an empty row, which takes no room, where there is
+/// nothing to tell. First come the records left out by choice, as the hit
+/// resolves of traced rays are while no structures are built. While
+/// `building`, the workers waiting for memory with the commit left follow,
+/// then the slowest build at hand once it takes long. Last come the records
+/// refused and those set aside.
+fn note_rows(tally: &Tally, now: Instant, building: bool) -> [Row; LINES - 1] {
+    let none = || Row::text(Vec::new());
+    let count = |value: u64| plain(progress::grouped(value));
+    let left_out = if tally.left_out > 0 {
+        Row::status(
+            Mark::Info,
+            "left out",
+            vec![count(tally.left_out), quiet(" (ray tracing off)")],
+        )
+    } else {
+        none()
+    };
     let waiting = tally
         .slots
         .iter()
         .filter(|slot| matches!(slot, Slot::Memory))
         .count();
-    if waiting > 0 {
-        let mut part = vec![(Tone::Warning, format!("{waiting} waiting for memory"))];
+    let memory = if building && waiting > 0 {
+        let mut text = vec![plain(waiting.to_string()), quiet(" waiting")];
         if let Ok(status) = ravana_sys::memory::status() {
-            part.push(quiet(", "));
-            part.push(plain(progress::bytes(status.commit_available)));
-            part.push(quiet(" of commit left"));
+            text.push(quiet(DOT));
+            text.push(plain(progress::bytes(status.commit_available)));
+            text.push(quiet(" of commit left"));
         }
-        parts.push(part);
-    }
+        Row::status(Mark::Warning, "memory", text)
+    } else {
+        none()
+    };
     let slowest = tally
         .slots
         .iter()
@@ -2987,21 +2970,30 @@ fn notes_row(tally: &Tally, now: Instant) -> Vec<Piece> {
             Slot::Building { record, since } => Some((record, now - since)),
             Slot::Idle | Slot::Memory | Slot::Starting => None,
         })
-        .max_by_key(|&(_, taken)| taken);
-    if let Some((record, taken)) = slowest.filter(|&(_, taken)| taken >= SLOW) {
-        parts.push(vec![
-            quiet("slowest "),
-            (
-                Tone::Warning,
-                format!(
-                    "#{} {}",
-                    progress::grouped(record as u64),
-                    progress::duration(taken)
-                ),
-            ),
-        ]);
-    }
-    joined(parts)
+        .max_by_key(|&(_, taken)| taken)
+        .filter(|&(_, taken)| building && taken >= SLOW)
+        .map_or_else(none, |(record, taken)| {
+            Row::status(
+                Mark::Warning,
+                "slowest",
+                vec![
+                    plain(format!("#{}", progress::grouped(record as u64))),
+                    quiet(DOT),
+                    plain(progress::duration(taken)),
+                ],
+            )
+        });
+    let refused = if tally.refused > 0 {
+        Row::status(Mark::Warning, "refused", vec![count(tally.refused)])
+    } else {
+        none()
+    };
+    let set_aside = if tally.set_aside > 0 {
+        Row::status(Mark::Failed, "set aside", vec![count(tally.set_aside)])
+    } else {
+        none()
+    };
+    [left_out, memory, slowest, refused, set_aside]
 }
 
 /// The cell of a worker in `slot` at `now`: empty while idle, in a
@@ -3162,18 +3154,18 @@ pub(crate) mod tests {
     use std::process::{Child, Command, Stdio};
     use std::time::{Duration, Instant};
 
-    use ravana_core::panel::{COLOURED, NARROWEST, PLAIN, Piece, visible_width};
+    use ravana_core::panel::{COLOURED, NARROWEST, PLAIN, visible_width};
     use ravana_core::progress::{EMPTY, FILLED, Spec};
     use ravana_core::sheet::{Row, Sheet};
 
     use super::{
         Ahead, BOOK_EARLY, BOOK_FOLDER, BOOK_PIPELINES, BOOK_SAMPLERS, BOOK_SHADERS,
-        FIRST_PIPELINES, FIRST_SAMPLERS, Face, Order, Outcome, Places, SLOW_FILE, Slot, Tally,
-        Translation, about, book_bytes, book_entries, book_keys, book_records, book_share,
-        book_source, building_row, chosen, first_samplers, joined, keys_of, mark_rt_cores,
-        notes_row, nothing_sheet, play_tiers, records_taken, rt_cores_warmed, runtime_fingerprint,
+        FIRST_PIPELINES, FIRST_SAMPLERS, Face, LINES, Order, Outcome, Places, SLOW_FILE, Slot,
+        Tally, Translation, about, book_bytes, book_entries, book_keys, book_records, book_share,
+        book_source, building_row, chosen, first_samplers, keys_of, mark_rt_cores, note_rows,
+        nothing_sheet, play_tiers, records_taken, rt_cores_warmed, runtime_fingerprint,
         samplers_source, shipped, slow_of, stages, structures_kept, time_left, translating_row,
-        trouble, warm_environment, with_rays, with_structures, write_built_keys,
+        warm_environment, with_rays, with_structures, write_built_keys,
     };
     use crate::guard::WIDEST;
 
@@ -3700,11 +3692,6 @@ pub(crate) mod tests {
         outcome.rows().iter().flat_map(Row::lines).collect()
     }
 
-    /// The text of `pieces`, without their tones.
-    fn text(pieces: &[Piece]) -> String {
-        pieces.iter().map(|(_, text)| text.as_str()).collect()
-    }
-
     /// What a warm did reads as rows: how many are ready, that the next
     /// warm goes on when some were not given out, those set aside now and
     /// earlier, and the memory builds took; a warm earlier play named
@@ -3978,13 +3965,13 @@ pub(crate) mod tests {
         assert_eq!(column(&grown, "of 1,510"), column(&building, "of 1,510"));
     }
 
-    /// The build's notes say only what went wrong or waits: nothing while
-    /// the builders build well; the refusals in a warning's tone, the
-    /// records left out by choice in plain words, the workers waiting for
-    /// memory and a slow build. Once the build is done, what was refused,
-    /// set aside or left out stays, where anything was.
+    /// The build's notes are rows of the panel's grid, a mark, a name and
+    /// text, one for each kind there is, and none while the build goes
+    /// well: the records left out by choice; while building, the workers
+    /// waiting for memory and a slow build; the records refused and set
+    /// aside. Done, only the counts that stay are left.
     #[test]
-    fn notes_tell_only_what_went_wrong() {
+    fn notes_are_rows_of_the_grid() {
         let now = Instant::now();
         let well = Tally {
             built: 10,
@@ -3998,36 +3985,51 @@ pub(crate) mod tests {
             ],
             ..Tally::default()
         };
-        assert_eq!(text(&notes_row(&well, now)), "");
-        let refusing = Tally {
-            refused: 2,
-            left_out: 1_000,
-            ..well.clone()
-        };
-        let notes = notes_row(&refusing, now);
-        assert_eq!(text(&notes), "refused 2 · left out 1,000 (ray tracing off)");
-        assert_eq!(
-            notes
+        assert!(
+            note_rows(&well, now, true)
                 .iter()
-                .find(|(_, words)| words == "2")
-                .map(|(tone, _)| *tone),
-            Some(ravana_core::panel::Tone::Warning)
+                .all(|row| drawn(row, 76).is_empty())
         );
-        assert_eq!(text(&joined(trouble(&refusing))), text(&notes));
-        let waiting = Tally {
-            slots: vec![Slot::Memory; 3],
-            ..well.clone()
-        };
-        assert!(text(&notes_row(&waiting, now)).starts_with("3 waiting for memory"));
-        let slow = Tally {
-            slots: vec![Slot::Building {
-                record: 1_234,
-                since: now.checked_sub(Duration::from_secs(45)).unwrap(),
-            }],
+        let noted = Tally {
+            refused: 2,
+            left_out: 1_002,
+            set_aside: 1,
+            slots: vec![
+                Slot::Memory,
+                Slot::Building {
+                    record: 1_234,
+                    since: now.checked_sub(Duration::from_secs(45)).unwrap(),
+                },
+            ],
             ..well
         };
-        assert_eq!(text(&notes_row(&slow, now)), "slowest #1,234 45 s");
-        assert_eq!(text(&joined(trouble(&Tally::default()))), "");
+        let building: Vec<String> = note_rows(&noted, now, true)
+            .iter()
+            .map(|row| drawn(row, 76))
+            .collect();
+        assert_eq!(building[0], "» left out    1,002 (ray tracing off)");
+        assert!(
+            building[1].starts_with("! memory      1 waiting · "),
+            "{}",
+            building[1]
+        );
+        assert_eq!(building[2], "! slowest     #1,234 · 45 s");
+        assert_eq!(building[3], "! refused     2");
+        assert_eq!(building[4], "× set aside   1");
+        let done: Vec<String> = note_rows(&noted, now, false)
+            .iter()
+            .map(|row| drawn(row, 76))
+            .collect();
+        assert_eq!(
+            done,
+            [
+                "» left out    1,002 (ray tracing off)",
+                "",
+                "",
+                "! refused     2",
+                "× set aside   1"
+            ]
+        );
     }
 
     /// A moment of a warm before play, for the run panel's tests.
@@ -4044,8 +4046,9 @@ pub(crate) mod tests {
     }
 
     /// The warm's lines at `moment`, as the warm writes them on a PC that
-    /// translates on 32 workers and builds on 24: the workers graph, then
-    /// the build's notes.
+    /// translates on 32 workers and builds on 24, ray tracing off: the
+    /// workers graph, then the build's notes, the records left out by
+    /// choice among them once the builders build.
     pub(crate) fn lines_at(moment: Moment) -> Vec<Row> {
         let now = Instant::now();
         let graph = match moment {
@@ -4079,6 +4082,16 @@ pub(crate) mod tests {
             }
             Moment::Done => Row::text(Vec::new()),
         };
-        vec![graph, Row::text(Vec::new())]
+        let mut lines = vec![graph];
+        let left_out = Tally {
+            left_out: 1_002,
+            ..Tally::default()
+        };
+        if matches!(moment, Moment::Building | Moment::Done) {
+            lines.extend(note_rows(&left_out, now, moment == Moment::Building));
+        } else {
+            lines.extend((1..LINES).map(|_| Row::text(Vec::new())));
+        }
+        lines
     }
 }
