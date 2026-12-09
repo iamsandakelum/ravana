@@ -9,7 +9,9 @@
 //! waves of 64. A group of 8 by 6 threads, a host wave of 32 and one of
 //! 16, runs each of its console threads once; unless the switch is 0, a
 //! program whose only first-lane read reads a value made of scalars keeps
-//! its host lanes.
+//! its host lanes. A back-permute reads within its lane's own half, 0
+//! from a lane outside EXEC, beside a lane read that makes the halves
+//! exchange.
 
 use super::card::{
     Around, DESCRIPTOR, UAV_VIEW, descriptor, gpus, gpus_of_wave, lowered_for, ran, rows_ran,
@@ -160,6 +162,80 @@ fn halves_read_each_others_lanes() {
             assert_eq!(
                 got,
                 [3 * first + 1, 3 * (first + 37) + 1, thread % WAVE, WAVE],
+                "thread {thread}"
+            );
+        }
+    }
+}
+
+/// A back-permute into `destination` of [`VALUE`] in the lane VGPR
+/// `address` names in bytes.
+fn back_permute(destination: u32, address: u32) -> Vec<u32> {
+    let [head, tail] = ds("ds_bpermute_b32", destination, address, 0);
+    vec![head, tail | (VALUE << 8)]
+}
+
+/// A back-permute in a console wave of 64 reads within its lane's own
+/// half, as RDNA2 permutes: 40 lanes on is 8 lanes on in the half, and
+/// under `EXEC` a lane outside it gives 0. A lane read that makes the
+/// halves exchange does not keep it from lowering in two host waves, on
+/// the card; for a host of 64-lane waves it lowers and validates.
+#[test]
+fn back_permutes_read_within_their_half() {
+    let inside = [
+        vec![
+            vop2("v_add_nc_u32", 21, int(2), LANE),
+            vop2("v_lshlrev_b32", 21, int(2), 21),
+        ],
+        back_permute(RESULTS + 1, 21),
+    ]
+    .concat();
+    let body = [
+        vec![
+            vop2("v_add_nc_u32", 20, int(40), LANE),
+            vop2("v_lshlrev_b32", 20, int(2), 20),
+        ],
+        back_permute(RESULTS, 20),
+        vop3("v_readlane_b32", 22, vgpr(VALUE), int(37)).to_vec(),
+        vec![
+            vop1("v_mov_b32", RESULTS + 2, 22),
+            vop1("v_mov_b32", RESULTS + 1, int(7)),
+            vop1("v_mov_b32", RESULTS + 3, vgpr(LANE)),
+            vop2("v_and_b32", 23, int(4), LANE),
+            vopc("v_cmp_eq_u32", int(0), 23),
+            sop1("s_and_saveexec_b64", 24, VCC_LOW),
+            sopp("s_cbranch_execz", i16::try_from(inside.len()).unwrap()),
+        ],
+        inside,
+        vec![sop2("s_or_b64", EXEC_LOW, EXEC_LOW, 24)],
+    ]
+    .concat();
+    let native = program(&words(&body), THREADS, 0);
+    let output = lowered_for(&native, false, host()).unwrap();
+    assert_eq!(output.finished.wave_size, Some(32));
+    let wide = HostFacts {
+        widest_wave: WAVE,
+        ..host()
+    };
+    assert_eq!(validated_for(&native, wide).finished.wave_size, Some(WAVE));
+    let value = |thread: u32| 3 * thread + 1;
+    for found in stored(&native, [0; 4]) {
+        for (thread, got) in (0..THREADS).zip(found) {
+            let first = first_of(thread);
+            let lane = thread % WAVE;
+            let half = lane & 32;
+            let far = half | ((lane + 40) & 31);
+            let near = half | ((lane + 2) & 31);
+            let guarded = if lane & 4 != 0 {
+                7
+            } else if near & 4 != 0 {
+                0
+            } else {
+                value(first + near)
+            };
+            assert_eq!(
+                got,
+                [value(first + far), guarded, value(first + 37), lane],
                 "thread {thread}"
             );
         }
