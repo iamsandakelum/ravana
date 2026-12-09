@@ -7,7 +7,7 @@
 
 use std::ffi::c_void;
 use std::sync::{Mutex, PoisonError};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_FENCE_FLAG_NONE, D3D12_HEAP_FLAG_NONE,
@@ -286,6 +286,32 @@ fn the_host_device_on_the_card() {
     let host = Host::on(Some(&card.adapter)).unwrap();
     assert!(!host.software(), "{}", card.name);
     check_host(&host);
+}
+
+/// Tests take turns on WARP: a host made there on another test's thread
+/// while one holds WARP waits until that thread has ended, and the thread
+/// holding the turn makes another at once.
+#[test]
+fn warp_hosts_take_turns() {
+    let (held, told) = std::sync::mpsc::channel();
+    let first = std::thread::spawn(move || {
+        let host = Host::on(Some(&warp())).unwrap();
+        held.send(()).unwrap();
+        std::thread::sleep(Duration::from_millis(200));
+        drop(host);
+        Instant::now()
+    });
+    told.recv().unwrap();
+    let second = std::thread::spawn(|| {
+        let host = Host::on(Some(&warp())).unwrap();
+        let got = Instant::now();
+        let again = Host::on(Some(&warp())).unwrap();
+        drop((again, host));
+        got
+    });
+    let left = first.join().unwrap();
+    let got = second.join().unwrap();
+    assert!(got >= left);
 }
 
 /// On the card, a PC list the title resets again without closing it
