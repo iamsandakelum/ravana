@@ -397,9 +397,11 @@ pub(crate) mod tests {
     /// The wheel's block, as the mockup draws it.
     const WHEEL: &str = "\
 ├──────────────────────────────────────────────────────────────────────────────┤
-│ √ wheel       3 actions · defaults · [controls.wheel]                        │
+│ √ wheel       5 actions · defaults · [controls.wheel]                        │
 │               next_item         WheelDown (RT)                               │
 │               previous_item     WheelUp (LT)                                 │
+│               next_panel        Mouse3 (RB) · E (RB)                         │
+│               previous_panel    Q (LB)                                       │
 │               ignore            Mouse1 (nothing) · Mouse2 (nothing)          │
 ├──────────────────────────────────────────────────────────────────────────────┤";
 

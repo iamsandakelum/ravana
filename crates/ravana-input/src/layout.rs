@@ -2,7 +2,7 @@
 //! its settings and each situation it knows, what every place on the pad
 //! does tapped and held, as the game's controls data lists them.
 
-use crate::action::Control;
+use crate::action::{Control, Stick};
 
 /// A place on the pad the layouts name: a button, a trigger or a stick.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -202,6 +202,33 @@ pub enum Situation {
     Swimming,
     /// Under a parachute.
     Parachute,
+}
+
+/// The stick the game turns its camera with in `situation` under
+/// `layout`: the one whose place looks, the left one in the left-handed
+/// layout; the right one where no place looks.
+#[must_use]
+pub(crate) fn look_stick(layout: Layout, situation: Situation) -> Stick {
+    let looks_left = cells(layout, situation)
+        .iter()
+        .any(|cell| cell.place == Place::LeftStick && cell.tap == Some("LOOK"));
+    if looks_left {
+        Stick::Left
+    } else {
+        Stick::Right
+    }
+}
+
+/// The trigger the game aims with in `situation` under `layout`: the one
+/// whose place aims, held or tapped, the right one in the left-handed
+/// layout; the left one where no trigger aims.
+#[must_use]
+pub(crate) fn aim_trigger(layout: Layout, situation: Situation) -> Control {
+    cells(layout, situation)
+        .iter()
+        .filter(|cell| cell.tap == Some("AIM") || cell.hold == Some("AIM"))
+        .find_map(|cell| cell.place.control().filter(|control| control.is_trigger()))
+        .unwrap_or(Control::LeftTrigger)
 }
 
 /// What every place does in `situation` under `layout`.
@@ -806,7 +833,8 @@ const LEFT_HANDED_PARACHUTE: &[Cell] = &[
 ];
 #[cfg(test)]
 mod tests {
-    use super::{Layout, Place, Situation, cell_at, cells};
+    use super::{Layout, Place, Situation, aim_trigger, cell_at, cells, look_stick};
+    use crate::action::{Control, Stick};
 
     /// Every situation of every layout lists each place at most once.
     #[test]
@@ -864,5 +892,24 @@ mod tests {
         assert_eq!(at(Situation::OnFoot, Place::RightStickPress).tap, None);
         let left = cell_at(Layout::LeftHanded, Situation::OnFoot, Place::RightStick).unwrap();
         assert_eq!(left.tap, Some("MOVE"));
+    }
+
+    /// The camera turns with the right stick and aiming pulls the left
+    /// trigger in the standard and experimental layouts, on foot and while
+    /// aiming; the left-handed layout swaps both, the left stick looking
+    /// and the right trigger aiming.
+    #[test]
+    fn the_look_stick_and_the_aim_trigger_follow_the_layout() {
+        for situation in [Situation::OnFoot, Situation::OnFootAim] {
+            for layout in [Layout::Standard, Layout::Experimental] {
+                assert_eq!(look_stick(layout, situation), Stick::Right);
+                assert_eq!(aim_trigger(layout, situation), Control::LeftTrigger);
+            }
+            assert_eq!(look_stick(Layout::LeftHanded, situation), Stick::Left);
+        }
+        assert_eq!(
+            aim_trigger(Layout::LeftHanded, Situation::OnFoot),
+            Control::RightTrigger
+        );
     }
 }

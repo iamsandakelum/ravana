@@ -39,6 +39,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::w;
 
+use crate::action::{Control, Stick};
 use crate::bindings;
 use crate::camera;
 use crate::capture;
@@ -48,6 +49,7 @@ use crate::focus::{self, Gate, Switch};
 use crate::game::GameView;
 use crate::key::{self, KEYS, Key, Stroke};
 use crate::layer::{Layer, Stack};
+use crate::layout;
 use crate::lost::Lost;
 use crate::mapper::{Event, Mapper};
 use crate::menu::{self, Feed};
@@ -87,8 +89,8 @@ const BUTTON_KEYS: [u32; 5] = [0x01, 0x02, 0x04, 0x05, 0x06];
 /// How many losses and returns of the keyboard and mouse are logged.
 const SWITCHES_TOLD: u32 = 8;
 
-/// The number of Ravana's key for its menu, F4, which both sticks pressed
-/// together press too.
+/// The number of Ravana's key for its menu, F4, which a pad's View and
+/// Menu pressed together press too.
 const MENU_KEY: u8 = 4;
 
 /// The HID usage page and usages of the mouse and the keyboard.
@@ -255,7 +257,7 @@ impl Input {
         let elapsed = self.started.elapsed();
         let table = bindings::current();
         let controllers = controllers(&mut self.slots);
-        if self.menu.toggles(&controllers) {
+        if self.menu.toggles(&controllers, now) {
             panels::press(MENU_KEY);
         }
         let open = menu::open();
@@ -304,8 +306,9 @@ impl Input {
         let felt = if takes { reports.motion } else { (0, 0) };
         let asked = self.schedule.motion(elapsed);
         let motion = (felt.0 + asked.0, felt.1 + asked.1);
-        let aiming = motion::aims(keys.left_trigger.max(controllers.left_trigger));
-        self.move_sticks(&mut keys, motion, (context, aiming), now, table);
+        let (looks_with, aims_with) = look_controls(table, context.stack);
+        let aiming = motion::aims(pull(&keys, aims_with).max(pull(&controllers, aims_with)));
+        self.move_sticks(&mut keys, motion, (context, aiming, looks_with), now, table);
         let merged = if open {
             Pad::default()
         } else {
@@ -566,16 +569,16 @@ impl Input {
     }
 
     /// Hands the mouse's `motion` on where the situation gives it a place,
-    /// the situation being `context` and whether the player aims: on the
-    /// wheels the pointer on the right stick; in play the game's camera
-    /// while it takes the motion, else the right stick by the mouse's
-    /// speed over the frame the game is in; in menus and soft menus
-    /// nowhere.
+    /// the situation being `context`, whether the player aims, and the
+    /// stick the game looks with, `looks_with`: on the wheels the pointer on
+    /// that stick; in play the game's camera while it takes the motion,
+    /// else that stick by the mouse's speed over the frame the game is in;
+    /// in menus and soft menus nowhere.
     fn move_sticks(
         &mut self,
         keys: &mut Pad,
         motion: (i32, i32),
-        (context, aiming): (Context, bool),
+        (context, aiming, looks_with): (Context, bool, Stick),
         now: Micros,
         table: &bindings::Table,
     ) {
@@ -609,8 +612,38 @@ impl Input {
             }
         };
         let further = |a: f32, b: f32| if b.abs() > a.abs() { b } else { a };
-        keys.right_x = further(keys.right_x, x);
-        keys.right_y = further(keys.right_y, y);
+        let (stick_x, stick_y) = match looks_with {
+            Stick::Left => (&mut keys.left_x, &mut keys.left_y),
+            Stick::Right => (&mut keys.right_x, &mut keys.right_y),
+        };
+        *stick_x = further(*stick_x, x);
+        *stick_y = further(*stick_y, y);
+    }
+}
+
+/// The stick the game looks with and the trigger it aims with in `stack`,
+/// as the game's own layout in effect for its base layer places them:
+/// the left stick and the right trigger in the left-handed layout; the
+/// right stick and the left trigger elsewhere, menus included.
+fn look_controls(table: &bindings::Table, stack: Stack) -> (Stick, Control) {
+    let Stack::Base(base, _) = stack else {
+        return (Stick::Right, Control::LeftTrigger);
+    };
+    let Some(situation) = base.situation() else {
+        return (Stick::Right, Control::LeftTrigger);
+    };
+    let laid = table.settings().layout_for(base);
+    (
+        layout::look_stick(laid, situation),
+        layout::aim_trigger(laid, situation),
+    )
+}
+
+/// How far `pad` pulls the trigger `trigger`.
+const fn pull(pad: &Pad, trigger: Control) -> f32 {
+    match trigger {
+        Control::RightTrigger => pad.right_trigger,
+        _ => pad.left_trigger,
     }
 }
 
@@ -963,4 +996,47 @@ fn read_report(
     };
     reports.motion.0 = reports.motion.0.saturating_add(x);
     reports.motion.1 = reports.motion.1.saturating_add(y);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{look_controls, pull};
+    use crate::action::{Control, Stick};
+    use crate::bindings::Table;
+    use crate::layer::{Layer, Stack};
+    use crate::layout::Layout;
+    use crate::pad::Pad;
+    use crate::settings::Controls;
+
+    /// The mouse looks with the right stick and aims with the left trigger
+    /// under the game's own layout, and with the left stick and the right
+    /// trigger under the left-handed one, on foot; menus keep the right
+    /// stick, and the pull read is the aim trigger's.
+    #[test]
+    fn the_mouse_follows_the_layouts_look_and_aim() {
+        let on_foot = Stack::Base(Layer::OnFoot, None);
+        let table = Table::build(&Controls::default()).unwrap();
+        assert_eq!(
+            look_controls(&table, on_foot),
+            (Stick::Right, Control::LeftTrigger)
+        );
+        let mut left = Controls::default();
+        left.settings.layout = Layout::LeftHanded;
+        let left = Table::build(&left).unwrap();
+        assert_eq!(
+            look_controls(&left, on_foot),
+            (Stick::Left, Control::RightTrigger)
+        );
+        assert_eq!(
+            look_controls(&left, Stack::Exclusive(Layer::Menu)),
+            (Stick::Right, Control::LeftTrigger)
+        );
+        let pad = Pad {
+            left_trigger: 0.25,
+            right_trigger: 0.75,
+            ..Pad::default()
+        };
+        assert_eq!(pull(&pad, Control::RightTrigger), 0.75);
+        assert_eq!(pull(&pad, Control::LeftTrigger), 0.25);
+    }
 }

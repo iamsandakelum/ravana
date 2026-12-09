@@ -113,11 +113,14 @@ const AIRCRAFT: &[(&str, &[&str])] = &[
 /// back in menus.
 const UNKNOWN: &[(&str, &[&str])] = &[("back", &["Backspace"])];
 
-/// The weapon and radio wheels: the mouse wheel steps through items, and
-/// the mouse buttons do nothing.
+/// The weapon and radio wheels: the mouse wheel steps through items, the
+/// middle button or E turns to the next panel and Q to the one before, in
+/// every seat, and the other mouse buttons do nothing.
 const WHEEL: &[(&str, &[&str])] = &[
     ("next_item", &["WheelDown"]),
     ("previous_item", &["WheelUp"]),
+    ("next_panel", &["Mouse3", "E"]),
+    ("previous_panel", &["Q"]),
     ("ignore", &["Mouse1", "Mouse2"]),
 ];
 

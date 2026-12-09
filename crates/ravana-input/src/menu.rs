@@ -7,8 +7,8 @@
 //! the pointer, the primary button and the wheel point, click and scroll.
 //! On a pad the D-pad and the left stick move, repeating while held, A
 //! takes a row, B and Menu go back, Y opens the search and the shoulders
-//! turn the pages. The left and right sticks pressed together open and
-//! close it, as F4 does. Buttons and triggers held as it closes stay from the
+//! turn the pages. View and Menu pressed together open and close it, as
+//! F4 does; both sticks pressed go to the game. Buttons and triggers held as it closes stay from the
 //! game until let go. What the menu is told goes to the listener the
 //! runtime sets; with none the menu is never open. All of it runs on the
 //! input's own thread.
@@ -124,8 +124,13 @@ const DIRECTIONS: [(u32, Press); 4] = [
     (pad::RIGHT, Press::Right),
 ];
 
-/// Both sticks pressed, which opens and closes the menu.
-const BOTH_STICKS: u32 = pad::LEFT_STICK | pad::RIGHT_STICK;
+/// View and Menu pressed together, which open and close the menu; both
+/// sticks pressed go to the game, whose special ability they are.
+const CHORD: u32 = pad::VIEW | pad::MENU;
+
+/// How far apart View's and Menu's presses may come and still count as
+/// pressed together.
+const CHORD_WINDOW: Micros = 250_000;
 
 /// The menu: whether it is open, and where its presses go, each with
 /// whether a pad made it.
@@ -263,6 +268,8 @@ struct Layout {
 pub(crate) struct Feed {
     /// The pads' buttons at the last read.
     buttons: u32,
+    /// When View and Menu were last pressed, for their chord.
+    chord_at: [Option<Micros>; 2],
     /// The direction the pads hold, and when it repeats next.
     held: Option<(Press, Micros)>,
     /// Whether the menu was open at the last read.
@@ -278,10 +285,24 @@ pub(crate) struct Feed {
 }
 
 impl Feed {
-    /// Whether the pads' `pad` presses both sticks together where the last
-    /// read did not: the menu opens or closes.
-    pub(crate) const fn toggles(&self, pad: &Pad) -> bool {
-        pad.buttons & BOTH_STICKS == BOTH_STICKS && self.buttons & BOTH_STICKS != BOTH_STICKS
+    /// Whether the pads' `pad` at `now` holds View and Menu together where
+    /// the last read did not, their presses no more than [`CHORD_WINDOW`]
+    /// apart: the menu opens or closes.
+    pub(crate) fn toggles(&self, pad: &Pad, now: Micros) -> bool {
+        if pad.buttons & CHORD != CHORD || self.buttons & CHORD == CHORD {
+            return false;
+        }
+        let pressed_at = |bit: u32, at: Option<Micros>| {
+            if self.buttons & bit == 0 {
+                Some(now)
+            } else {
+                at
+            }
+        };
+        let view = pressed_at(pad::VIEW, self.chord_at[0]);
+        let menu = pressed_at(pad::MENU, self.chord_at[1]);
+        view.zip(menu)
+            .is_some_and(|(view, menu)| view.abs_diff(menu) <= CHORD_WINDOW)
     }
 
     /// Takes the pads' `pad` at `now`: while the menu is `open`, the
@@ -290,7 +311,12 @@ impl Feed {
     pub(crate) fn pad(&mut self, pad: &Pad, open: bool, now: Micros) {
         let pressed = pad.buttons & !self.buttons;
         self.buttons = pad.buttons;
-        if !open || pad.buttons & BOTH_STICKS == BOTH_STICKS {
+        for (place, bit) in [pad::VIEW, pad::MENU].into_iter().enumerate() {
+            if pressed & bit != 0 {
+                self.chord_at[place] = Some(now);
+            }
+        }
+        if !open || pad.buttons & CHORD == CHORD {
             self.held = None;
             return;
         }
@@ -447,8 +473,8 @@ mod tests {
     use std::sync::Mutex;
 
     use super::{
-        DIVIDE, Feed, Listener, Press, direction, fraction, key_press, letter_of, on_menu, open,
-        types_slash,
+        CHORD_WINDOW, DIVIDE, Feed, Listener, Press, direction, fraction, key_press, letter_of,
+        on_menu, open, types_slash,
     };
     use crate::key::{self, Key, Stroke};
     use crate::pad::{self, Pad};
@@ -622,25 +648,30 @@ mod tests {
         assert_eq!(direction(&pad), Some(Press::Right));
     }
 
-    /// Both sticks pressed together toggle the menu once, not while held.
+    /// View and Menu pressed together toggle the menu once, not while held;
+    /// pressed further apart than [`CHORD_WINDOW`] they do not, and both
+    /// sticks pressed never do, as they are the game's.
     #[test]
-    fn both_sticks_toggle_once() {
+    fn view_and_menu_toggle_once() {
+        let pad_of = |buttons: u32| Pad {
+            buttons,
+            ..Pad::default()
+        };
+        let both = pad_of(pad::VIEW | pad::MENU);
+        let view = pad_of(pad::VIEW);
         let mut feed = Feed::default();
-        let both = Pad {
-            buttons: pad::LEFT_STICK | pad::RIGHT_STICK,
-            ..Pad::default()
-        };
-        let one = Pad {
-            buttons: pad::LEFT_STICK,
-            ..Pad::default()
-        };
-        assert!(!feed.toggles(&one));
-        feed.pad(&one, false, 0);
-        assert!(feed.toggles(&both));
-        feed.pad(&both, false, 1);
-        assert!(!feed.toggles(&both));
-        feed.pad(&Pad::default(), false, 2);
-        assert!(feed.toggles(&both));
+        assert!(!feed.toggles(&view, 0));
+        feed.pad(&view, false, 0);
+        assert!(feed.toggles(&both, 100_000));
+        feed.pad(&both, false, 100_000);
+        assert!(!feed.toggles(&both, 110_000));
+        feed.pad(&Pad::default(), false, 120_000);
+        assert!(feed.toggles(&both, 130_000));
+        let mut late = Feed::default();
+        late.pad(&view, false, 0);
+        assert!(!late.toggles(&both, CHORD_WINDOW + 1));
+        let sticks = pad_of(pad::LEFT_STICK | pad::RIGHT_STICK);
+        assert!(!Feed::default().toggles(&sticks, 0));
     }
 
     /// While the menu is open the game gets a pad at rest; after it closes
