@@ -16,7 +16,10 @@
 //! other lane once EXEC comes back after the loop. The decals'
 //! classifications over tiles, the scalarized 1f1fbd86759b3da2 and the
 //! vectorized b96880482a17f632, are held over a scene of their own, whose
-//! tiles take every path to the masks and the list they write.
+//! tiles take every path to the masks and the list they write; the sort of
+//! the raster classification's tiles into their classes' lists,
+//! b8f3f7979d6bbc50, over a target that leaves partial tiles and groups
+//! with console waves that have no live tile.
 
 use ravana_d3d::{BufferView, RootView, TexelFormat, TextureView};
 
@@ -1334,4 +1337,110 @@ fn scalarized_decal_tiles_classify_as_translated() {
 #[test]
 fn vectorized_decal_tiles_classify_as_translated() {
     classifies_as_translated(VECTOR_CLASSIFIER);
+}
+
+/// The sort of the raster classification's results into the lists of their classes.
+const CLASS_LISTS: &str = "b8f3f7979d6bbc50";
+
+/// The class-list scene's tiles a row.
+const LIST_ROW: u32 = 63;
+
+/// The class-list scene's count of tiles: 45 rows, one past the target.
+const LIST_COUNT: u32 = 63 * 45;
+
+/// The class-list scene's groups of 1,024 tiles.
+const LIST_GROUPS: u32 = 3;
+
+/// The element of the class-list scene's typed buffer the list of class `class` starts at, past the
+/// tiles' words at 2 n to 3 n (n the count), with room for every tile of every group.
+const fn class_start(class: u32) -> u32 {
+    3 * LIST_COUNT + LIST_GROUPS * 1024 * class
+}
+
+/// What `run` gives over the class-list scene, bit 8 of its constants' word 0 set where `flag` is: a
+/// target of 1,000 by 700 pixels (table 1 +0x0), so its last column of tiles is 8 pixels wide and its last
+/// row 12 high; each class's start (+0x20, 8 bytes a class); each group's first element of each class
+/// (+0x40, 1,024 times the group); the constants (+0x60: the flag, the count and the tiles a row); and the
+/// typed buffer of the tiles' words and the lists (table 0 +0x780). The last group has console waves with
+/// no live tile. Each tile's word has bit 0 set in seven tiles of eight, bits 1, 2, 4, 6, 9, 10, 11 and
+/// 13 of noise, and bits 12 and 30 set, so every word and every entry made from one is a normal float.
+fn over_class_lists<T>(flag: bool, run: impl FnOnce(&Inputs<'_>) -> T) -> T {
+    let mut noise = Noise(0x5EED_C1A5);
+    let mut target = Words::new(128);
+    target.floats(68, &[1000.0, 700.0]);
+    let starts: Vec<u32> = (0..25).flat_map(|class| [class_start(class), 0]).collect();
+    let firsts: Vec<u32> = (0..LIST_GROUPS)
+        .flat_map(|group| [1024 * group; 25])
+        .collect();
+    let mut constants = Words::new(4096);
+    constants
+        .put(0, if flag { 0x100 } else { 0 })
+        .put(4, LIST_COUNT)
+        .put(8, LIST_ROW);
+    let mut buffer = vec![0_u32; 4 * usize::try_from(class_start(25)).unwrap()];
+    for tile in 0..LIST_COUNT {
+        let word = 0x4000_1000 | (noise.word() & 0x2E56) | u32::from(tile % 8 != 5);
+        let at = 4 * usize::try_from(2 * LIST_COUNT + tile).unwrap();
+        buffer[at..at + 4].fill(word);
+    }
+    let views = [
+        raw(slot(TABLE_1, 0), &target.0, false),
+        raw(slot(TABLE_1, 0x20), &starts, true),
+        raw(slot(TABLE_1, 0x40), &firsts, true),
+        HeapView {
+            slot: slot(TABLE_1, 0x60),
+            writable: false,
+            held: Held::Buffer(BufferView::Constant, &constants.0),
+        },
+        typed(slot(TABLE_0, 0x780), &buffer),
+    ];
+    let (words, places) = lists(&[TABLE_0, TABLE_1], ENTRIES);
+    let user = [0, 0, 0, 0, 0, 0, 0, places[1], places[0]];
+    let roots = [RootBuffer {
+        kind: RootView::Srv,
+        register: LISTS_SLOT,
+        dwords: &words,
+    }];
+    let inputs = Inputs {
+        user: &user,
+        views: &views,
+        roots: &roots,
+        groups: [LIST_GROUPS, 1, 1],
+        ..Inputs::default()
+    };
+    run(&inputs)
+}
+
+/// Holds the sort into class lists to its translation over the class-list scene, its flag `flag`, and
+/// checks that the replacement fills the lists of ten classes or more.
+fn lists_as_translated(flag: bool) {
+    over_class_lists(flag, |inputs| exactly(CLASS_LISTS, inputs, Rule::Exact));
+    let Some((replaced, _)) = over_class_lists(flag, |inputs| both_written(CLASS_LISTS, inputs))
+    else {
+        return;
+    };
+    let buffer = &replaced.outputs[2].0;
+    let filled = (0..25)
+        .filter(|&class| {
+            let [first, last] = [class_start(class), class_start(class + 1)]
+                .map(|element| 16 * usize::try_from(element).unwrap());
+            buffer[first..last].iter().any(|&byte| byte != 0)
+        })
+        .count();
+    assert!(filled >= 10, "{filled} classes filled");
+}
+
+/// The sort of the raster classification's results into the lists of their classes writes the lists as
+/// its translation does without the constants' flag: tiles of every class a word makes, a partial last
+/// column and row, a row past the target within the count and console waves with no live tile.
+#[test]
+fn class_lists_fill_as_translated() {
+    lists_as_translated(false);
+}
+
+/// The same with the constants' flag, which gives a word with neither bit 9 nor bit 4 the other class of
+/// its pair.
+#[test]
+fn class_lists_fill_as_translated_with_the_flag() {
+    lists_as_translated(true);
 }
