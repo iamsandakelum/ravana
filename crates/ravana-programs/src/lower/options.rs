@@ -134,8 +134,14 @@ impl AmdForms {
     /// writes loops, where the driver's compiler kept values in registers
     /// across an empty block for each exit.
     pub const JOIN_EDGES: Self = Self(32);
+    /// A vertex or pixel program in waves of 32 reads the lanes of its own
+    /// half of a host wave of 64, each half standing for a console wave of
+    /// its own: its masks are its half's word of the host's ballot, its
+    /// lane numbers those within the half, and the lanes it reads its
+    /// half's, as the driver may run such programs in waves of 64.
+    pub const HALF_WAVES: Self = Self(64);
     /// Every form.
-    pub const ALL: Self = Self(63);
+    pub const ALL: Self = Self(127);
 
     /// Whether every form of `forms` is kept.
     pub const fn keeps(self, forms: Self) -> bool {

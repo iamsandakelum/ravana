@@ -11,13 +11,14 @@ use crate::emit::early_depth::early_depth_switch;
 use crate::lower::options::{AmdForms, LowerSwitches, NodeTests};
 
 /// The AMD card's forms by the switch that leaves each out with `0`.
-const AMD_SWITCHES: [(AmdForms, &str); 6] = [
+const AMD_SWITCHES: [(AmdForms, &str); 7] = [
     (AmdForms::SIZE_HANDLES, "RAVANA_AMD_SIZE_HANDLES"),
     (AmdForms::HEAP_FIRST_LANE, "RAVANA_AMD_HEAP_FIRST_LANE"),
     (AmdForms::COHERENT_VIEWS, "RAVANA_AMD_COHERENT_VIEWS"),
     (AmdForms::WHOLE_WAVES, "RAVANA_AMD_WHOLE_WAVES"),
     (AmdForms::BVH_FENCES, "RAVANA_AMD_BVH_FENCES"),
     (AmdForms::JOIN_EDGES, "RAVANA_AMD_JOIN_EDGES"),
+    (AmdForms::HALF_WAVES, "RAVANA_AMD_HALF_WAVES"),
 ];
 
 /// The float forms an NVIDIA host takes by default, and the bits that
