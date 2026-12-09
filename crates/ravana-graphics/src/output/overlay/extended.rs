@@ -473,11 +473,10 @@ fn detail_value(detail: Detail) -> Vec<Span> {
 /// thread's working time, the time the game's threads waited for room,
 /// ember when long, and the share of the spans the questions asked ahead
 /// covered with the time waited for their answers, `asked`, where told.
-/// Then the lists queued per frame with the title lists and lead-ins
-/// among them, and the queue calls with their time, from `queued`. Then
-/// the lead-in staging time with its checks and the longest check, and the
-/// checks' time in the write-log check and in reading and staging, from
-/// `staging`.
+/// Then the lists queued per frame with the lead-ins among them and the
+/// queue calls, from `queued`. Then
+/// the lead-in staging time with its checks, and the checks' time in the
+/// write-log check with the longest check, from `staging`.
 fn line(
     panel: &mut Panel,
     line: &Line,
@@ -535,30 +534,18 @@ fn line(
             &super::status::thousands(count(queued.all)),
             VALUE,
             &format!(
-                " · {} TITLE · {} LEAD-INS",
-                count(queued.title),
-                count(queued.leads)
+                " · {} LEAD-INS · {} CALLS",
+                count(queued.leads),
+                count(queued.calls)
             ),
         )
     });
     panel.row("LISTS A FRAME", lists);
-    let calls = queued.map_or_else(dash, |queued| {
-        value(
-            &format!("{:.1}", queued.calls),
-            VALUE,
-            &format!(" A FRAME · {:.1} MS", queued.call_ms),
-        )
-    });
-    panel.row("QUEUE CALLS", calls);
     let staged = staging.map_or_else(dash, |staging| {
         value(
             &format!("{:.1}", staging.ms),
             VALUE,
-            &format!(
-                " MS · {} CHECKS · LONGEST {:.1} MS",
-                count(staging.checks),
-                staging.longest
-            ),
+            &format!(" MS · {} CHECKS", count(staging.checks)),
         )
     });
     panel.row("LEAD-IN STAGING", staged);
@@ -566,7 +553,7 @@ fn line(
         value(
             &format!("{:.1}", staging.due_ms),
             VALUE,
-            &format!(" MS DUE · {:.1} MS STAGING", staging.stage_ms),
+            &format!(" MS DUE · LONGEST {:.1} MS", staging.longest),
         )
     });
     panel.row("STAGING CHECKS", checks);
@@ -765,8 +752,8 @@ fn draws(
 /// they looked at, and the memory table's moves over all memory a second,
 /// after each of which a pass by events looks at a sixteenth; the write
 /// locks' closes on buffer objects handed to helpers a frame with the
-/// helpers' milliseconds, and the milliseconds the game's threads and the
-/// submissions took or waited for them; the read-back objects' landings a
+/// milliseconds the game's threads and the submissions took or waited for
+/// them; the read-back objects' landings a
 /// frame and their
 /// milliseconds, and the closes of locks on them the game's threads judged
 /// a frame with theirs; the relay's milliseconds a frame landing flights with the
@@ -799,19 +786,15 @@ fn off_line(panel: &mut Panel, told: &Told) {
     });
     panel.row("MOVES EVERYWHERE", everywhere);
     let aside = told.closes.map_or_else(dash, |closes| {
-        value(
-            &format!("{:.1}", closes.aside),
-            VALUE,
-            &format!(" A FRAME · {:.1} MS", closes.helper_ms),
-        )
-    });
-    panel.row("CLOSES ASIDE", aside);
-    let waited = told.closes.map_or_else(dash, |closes| {
-        let mut right = milliseconds(closes.game_ms, tone(closes.game_ms));
-        right.push(span(&format!(" GAME · {:.1} MS LINE", closes.line_ms), DIM));
+        let mut right = value(&format!("{:.1}", closes.aside), VALUE, " · GAME ");
+        right.push(span(
+            &format!("{:.1}", closes.game_ms),
+            tone(closes.game_ms),
+        ));
+        right.push(span(&format!(" · LINE {:.1} MS", closes.line_ms), DIM));
         right
     });
-    panel.row("CLOSES WAITED", waited);
+    panel.row("CLOSES ASIDE", aside);
     let landings = told.landings.map_or_else(dash, |landings| {
         value(
             &format!("{:.1}", landings.count),
@@ -1461,11 +1444,7 @@ mod tests {
         assert_eq!(joined(right_of(&told, "MOVES EVERYWHERE")), "0.4 A SECOND");
         assert_eq!(
             joined(right_of(&told, "CLOSES ASIDE")),
-            "68.2 A FRAME · 6.1 MS"
-        );
-        assert_eq!(
-            joined(right_of(&told, "CLOSES WAITED")),
-            "0.4 MS GAME · 0.6 MS LINE"
+            "68.2 · GAME 0.4 · LINE 0.6 MS"
         );
         assert_eq!(
             joined(right_of(&told, "READ-BACKS")),
@@ -1506,28 +1485,23 @@ mod tests {
         assert!(!titles(&panel(&figures(), &[])).contains(&String::from("OFF THE LINE")));
     }
 
-    /// The submission line shows the lists queued per frame with the title
-    /// lists and lead-ins, the queue calls with their time, the lead-in
-    /// staging with its checks and the longest check, and the checks' time
-    /// in the write-log check and in staging.
+    /// The submission line shows the lists queued per frame with the
+    /// lead-ins and queue calls, the lead-in staging with its checks, and
+    /// the checks' time in the write-log check with the longest check.
     #[test]
     fn shows_the_lists_queued_and_the_staging() {
         let panel = panel(&told_figures(), &[]);
         assert_eq!(
             joined(right_of(&panel, "LISTS A FRAME")),
-            "236 · 152 TITLE · 49 LEAD-INS"
-        );
-        assert_eq!(
-            joined(right_of(&panel, "QUEUE CALLS")),
-            "32.3 A FRAME · 0.8 MS"
+            "236 · 49 LEAD-INS · 32 CALLS"
         );
         assert_eq!(
             joined(right_of(&panel, "LEAD-IN STAGING")),
-            "9.1 MS · 24 CHECKS · LONGEST 6.6 MS"
+            "9.1 MS · 24 CHECKS"
         );
         assert_eq!(
             joined(right_of(&panel, "STAGING CHECKS")),
-            "6.2 MS DUE · 0.9 MS STAGING"
+            "6.2 MS DUE · LONGEST 6.6 MS"
         );
     }
 

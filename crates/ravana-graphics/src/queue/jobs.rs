@@ -1029,8 +1029,7 @@ pub(crate) fn drain() {
 /// alone, those others were joined to and those joined to them, of those
 /// the ones of another queue than their group's first, the depth and the
 /// times handed to Ravana's extended figures while they show; nothing when
-/// nothing went. It also logs the time spent inside `ExecuteCommandLists`
-/// and sends it to the overlay.
+/// nothing went. It also logs the time spent inside `ExecuteCommandLists`.
 #[expect(
     clippy::cast_precision_loss,
     reason = "a second's counts and microseconds are far below 2^52"
@@ -1059,7 +1058,6 @@ fn speak(frames: u64, _long: bool) {
             ms(Count::OnSignals),
         ],
     );
-    crate::output::overlay::executes_second(ms(Count::Executing));
     tracing::info!(
         target: "d3d12",
         submissions = format_args!("{:.1}", per(Count::Submissions)),

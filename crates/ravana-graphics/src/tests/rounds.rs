@@ -461,3 +461,31 @@ fn reads_runs_in_pieces_of_eight_pages() {
     assert_eq!(fine[1], (4 * 2048, 6 * 2048));
     assert_eq!(fine[8], (18 * 2048, 20 * 2048));
 }
+
+/// A stale page looked at before gives only its 4 KiB parts the write log
+/// shows written since then. A page not looked at before, or one the log
+/// knows no parts of, stays whole, and neighbouring parts join.
+#[test]
+fn rounds_read_only_the_parts_written_since() {
+    use crate::memory::copy::Run;
+    let page = 64_u64 << 10;
+    let from = 0x7_7700_0000_u64;
+    let whole = [Run {
+        from,
+        to: from + 2 * page,
+        known: false,
+    }];
+    assert_eq!(
+        crate::descriptor::round::parts_since(&whole, &[]),
+        vec![(from, from + 2 * page)]
+    );
+    let unknown = [Run {
+        from,
+        to: from + page,
+        known: true,
+    }];
+    assert_eq!(
+        crate::descriptor::round::parts_since(&unknown, &[(from / page, 3)]),
+        vec![(from, from + page)]
+    );
+}

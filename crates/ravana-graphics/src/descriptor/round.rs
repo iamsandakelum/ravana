@@ -189,7 +189,9 @@ impl Seen {
     /// log's stamps `written` (page, stamp), answered at `now`, show
     /// written since they were last looked at, those pages then noted
     /// looked at; the notes hold every page of the range from first use, so
-    /// a page no write touched since stays out.
+    /// a page no write touched since stays out. With `RAVANA_ROUND_PARTS`,
+    /// a page looked at before gives only its 4 KiB parts written since
+    /// then, as `parts_since` finds them.
     pub fn written_since(
         &mut self,
         (from, to): (u64, u64),
@@ -203,11 +205,13 @@ impl Seen {
         if self.notes.taken.len() < pages {
             self.notes.taken.resize(pages, 0);
         }
-        self.notes
-            .stale((from, to), (from, to), written, now, false)
-            .iter()
-            .map(|run| (run.from, run.to))
-            .collect()
+        let runs = self
+            .notes
+            .stale((from, to), (from, to), written, now, false);
+        if !ROUND_PARTS.on() {
+            return runs.iter().map(|run| (run.from, run.to)).collect();
+        }
+        parts_since(&runs, &self.notes.again)
     }
 
     /// The slots of `shape` from `first` whose record in `bytes`, which
@@ -363,6 +367,59 @@ fn changed_against(first: u32, keys: &[u64], last: &mut [u64]) -> Vec<(u32, u64)
     changed
 }
 
+/// Whether a round reads only the 4 KiB parts of a page written since it
+/// last looked at the page: `RAVANA_ROUND_PARTS`, on unless 0.
+static ROUND_PARTS: Flag = Flag::new("RAVANA_ROUND_PARTS", Rule::OnUnlessZero);
+
+/// The bytes of one part of a page in the write log.
+const PART: u64 = NOTE_PAGE / 16;
+
+/// The stale `runs` cut to the 4 KiB parts the write log shows written
+/// since each page was last looked at. `again` holds each known page with
+/// the stamp it was looked at, in page order. A page not looked at before,
+/// or one the log knows no parts of, stays whole. Neighbouring parts join
+/// into one run.
+pub(crate) fn parts_since(
+    runs: &[crate::memory::copy::Run],
+    again: &[(u64, u64)],
+) -> Vec<(u64, u64)> {
+    let reading = ravana_watch::reading();
+    let mut out: Vec<(u64, u64)> = Vec::new();
+    let mut add = |(low, high): (u64, u64)| match out.last_mut() {
+        Some(last) if last.1 == low => last.1 = high,
+        _ => out.push((low, high)),
+    };
+    for run in runs {
+        if !run.known {
+            add((run.from, run.to));
+            continue;
+        }
+        for page in run.from / NOTE_PAGE..=(run.to - 1) / NOTE_PAGE {
+            let taken = again
+                .binary_search_by_key(&page, |&(known, _)| known)
+                .ok()
+                .and_then(|at| again.get(at))
+                .map_or(0, |&(_, taken)| taken);
+            let mut parts = if taken == 0 {
+                u16::MAX
+            } else {
+                reading.parts_after(page, taken)
+            };
+            if parts == 0 {
+                parts = u16::MAX;
+            }
+            for part in (0..16).filter(|&part| parts & (1 << part) != 0) {
+                let low = page * NOTE_PAGE + part * PART;
+                let (low, high) = (low.max(run.from), (low + PART).min(run.to));
+                if low < high {
+                    add((low, high));
+                }
+            }
+        }
+    }
+    out
+}
+
 /// Whether rounds read and make their records in fine jobs, the spec's
 /// `RAVANA_SYNC_FINE`: on unless 0, so a round of a dozen pages and a few
 /// hundred slots spreads over the round's threads.
@@ -511,9 +568,7 @@ fn round_of(
     }
     let mut waiting = Vec::new();
     let comparing = Instant::now();
-    for &(from, to) in &runs {
-        tell(Told::Pages, (to - from).div_ceil(NOTE_PAGE));
-    }
+    tell(Told::Pages, distinct_pages(&runs));
     let pieces = pieces(shape, &runs, read_pages());
     let read = read_all(shape, &pieces);
     let mut changed = Vec::new();
@@ -561,6 +616,21 @@ fn round_of(
         Ordering::Relaxed,
     );
     !make.is_empty()
+}
+
+/// The 64 KiB pages the sorted `runs` touch, each counted once.
+fn distinct_pages(runs: &[(u64, u64)]) -> u64 {
+    let mut counted = 0;
+    let mut last = None;
+    for &(from, to) in runs.iter().filter(|&&(from, to)| from < to) {
+        let (first, end) = (from / NOTE_PAGE, (to - 1) / NOTE_PAGE);
+        let first = last.map_or(first, |last: u64| first.max(last + 1));
+        if first <= end {
+            counted += end - first + 1;
+        }
+        last = Some(last.map_or(end, |last| last.max(end)));
+    }
+    counted
 }
 
 /// The written runs `runs` of `shape` less the slots of the tables the

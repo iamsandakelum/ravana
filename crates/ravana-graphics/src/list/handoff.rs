@@ -255,7 +255,7 @@ fn speak_lead_ins(frames: u64, _long: bool) {
     }
     let frames = frames.max(1) as f64;
     let each = |at: usize| counts[at] as f64 / frames;
-    crate::output::overlay::queued_second((each(8), each(3) - each(7), each(2)), each(9));
+    crate::output::overlay::queued_second(each(8), each(2), each(9));
     let longest = counts[15] as f64 / 1000.0;
     crate::output::overlay::staging_second(each(0) / 1000.0, each(13), longest);
     let ms = |at: usize| format!("{:.1}", each(at) / 1000.0);

@@ -72,7 +72,6 @@ pub(super) fn second() -> Second {
 /// The buffer objects' closes the scenes show.
 const CLOSES_TOLD: Closes = Closes {
     aside: 68.2,
-    helper_ms: 6.1,
     game_ms: 0.4,
     line_ms: 0.6,
 };
@@ -83,16 +82,13 @@ const STAGING_TOLD: Staging = Staging {
     checks: 24.1,
     longest: 6.6,
     due_ms: 6.2,
-    stage_ms: 0.9,
 };
 
 /// The lists queued the scenes show.
 const QUEUED_TOLD: Queued = Queued {
     all: 236.4,
-    title: 151.5,
     leads: 49.3,
     calls: 32.3,
-    call_ms: 0.8,
 };
 
 /// What the lines beside the meter's told: most spans covered by the
