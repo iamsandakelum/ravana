@@ -640,11 +640,15 @@ pub(crate) enum Outcome {
 }
 
 /// The program of key `key`, readied as `prepared`, its walks kept and
-/// every listed load of a walk's root made the constant `root`: a listed
-/// program's when every check of the lift passes, or when another check
-/// fails, when each listed root is a load of a root; none otherwise.
+/// every listed load of a walk's root made the constant `root`: a program
+/// of the rooted list's ([`table::ROOTED`]) when every check of the lift
+/// passes, or when another check fails, when each listed root is a load of
+/// a root; none otherwise.
 pub(crate) fn rooted(key: u64, prepared: &Prepared, root: u8) -> Option<Program> {
     let program = &prepared.program;
+    if !table::ROOTED.contains(&key) {
+        return None;
+    }
     let listed = table::TABLE.iter().find(|listed| listed.key == key)?;
     let roots: Vec<u32> = listed
         .walks

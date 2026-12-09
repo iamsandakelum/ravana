@@ -2,7 +2,7 @@
 
 use super::checks::meanings;
 use super::query::{LANE_VIEW, QueryOp, Step};
-use super::table::{OPAQUE, TABLE};
+use super::table::{OPAQUE, ROOTED, TABLE};
 use super::{
     CULL_NON_OPAQUE, FORCE_NON_OPAQUE, FORCE_OPAQUE, STRUCTURE_VIEWS, key, keys, listed, pair_view,
     program_views, query_flags, vector, view_slot, walk,
@@ -253,4 +253,18 @@ fn opaque_queries_take_one_flag_of_opacity() {
     for key in OPAQUE {
         assert!(listed(*key), "{key:016x}");
     }
+}
+
+/// The rooted list names the programs the table lists first, in its
+/// order, and none after them: those keep their walks' roots unless the
+/// lift is on, so ray tracing off translates them as before.
+#[test]
+fn programs_listed_later_keep_their_roots() {
+    let first: Vec<u64> = TABLE
+        .iter()
+        .take(ROOTED.len())
+        .map(|listed| listed.key)
+        .collect();
+    assert_eq!(first, ROOTED);
+    assert!(TABLE.len() > ROOTED.len());
 }
