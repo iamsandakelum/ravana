@@ -33,6 +33,7 @@ mod interface_movies;
 mod levels;
 mod libraries;
 mod lock;
+mod map;
 mod notices;
 mod output;
 mod pager;
@@ -415,6 +416,7 @@ fn install_hooks(base: usize) -> Result<(), String> {
     title_sync::install(base, BUILD.get());
     copy_back::install(base, BUILD.get());
     camera::install(base, BUILD.get());
+    map::install(base, BUILD.get());
     views::install(base, BUILD.get());
     graph::install(base, BUILD.get());
     shape::install(base, BUILD.get());

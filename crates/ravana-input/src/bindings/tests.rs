@@ -367,6 +367,28 @@ fn refusals() {
     assert!(empty[0].contains("text_entry has no actions"));
 }
 
+/// On the full map M and the right button go back, the middle button
+/// presses the extra option and the side buttons the shoulders.
+#[test]
+fn the_map_takes_m_and_the_mouse_buttons() {
+    let table = built("");
+    for (name, control) in [
+        ("M", Control::B),
+        ("Mouse2", Control::B),
+        ("Mouse3", Control::Y),
+        ("Mouse4", Control::LeftShoulder),
+        ("Mouse5", Control::RightShoulder),
+    ] {
+        assert_eq!(
+            table
+                .output(Layer::Map, key(name))
+                .and_then(Output::control),
+            Some(control),
+            "{name}"
+        );
+    }
+}
+
 /// A changed key counts as a change and leaves the rest as they were.
 #[test]
 fn changes_are_counted() {

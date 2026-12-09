@@ -92,7 +92,9 @@ fn handle(window: usize) -> HWND {
 /// Takes the mouse into `window`, in `front` or not, given the situation
 /// `context` with the menus' pointer `menu`, or frees it, at `now`;
 /// whether it is taken. A left button `held` as it is taken is ignored
-/// until it goes up. `RAVANA_NO_CAPTURE=1` never takes it.
+/// until it goes up. While the mouse is `pointing` on the world map it is
+/// let go, as the map's cursor follows the pointer. `RAVANA_NO_CAPTURE=1`
+/// never takes it.
 #[cfg(not(test))]
 pub(crate) fn follow(
     window: Option<usize>,
@@ -101,6 +103,7 @@ pub(crate) fn follow(
     menu: MenuCursor,
     held: bool,
     now: Micros,
+    pointing: bool,
 ) -> bool {
     static NEVER: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let never = *NEVER
@@ -110,6 +113,7 @@ pub(crate) fn follow(
     };
     let hwnd = handle(window);
     let wanted = !never
+        && !pointing
         && should_capture(
             WANTED.load(Ordering::Acquire),
             front,
