@@ -8,8 +8,8 @@
 //! branch takes each lane's way in where no way in that brings it leaves a
 //! branch each lane takes its own way, each named inexact where it is used;
 //! a join of dwords read as a number, in waves of 32 whose host lanes are
-//! the console's, takes a lane mask's ballot word; and a program ruled to
-//! be widened for its DPP fetch of inactive lanes never reaches the last
+//! the console's, takes a lane mask's ballot word; and with every stuck
+//! program widened, a DPP fetch of inactive lanes never reaches the last
 //! resort, its fetch reading them as the console holds them.
 
 use super::card::{
@@ -57,8 +57,8 @@ const LANE_SWAP: u32 = (LOADED + 1) | (0xB1 << 8) | (0xF << 24) | (0xF << 28);
 /// [`LANE_SWAP`] fetching inactive lanes.
 const LANE_FETCH: u32 = LANE_SWAP | (1 << 18);
 
-/// The short key of the distant shadows' temporal upsample, a program
-/// ruled to be widened where it fetches inactive lanes.
+/// The short key of the distant shadows' temporal upsample, which takes
+/// the last resort for its fetch of inactive lanes.
 const DISTANT_UPSAMPLE: u64 = 0x1782_9AC7_1AAB_4E8D;
 
 /// The VGPR a lane program makes before its branch and again in it.
@@ -535,25 +535,34 @@ fn read_as_the_console(lanes: &[[u32; 4]], lane: usize) -> [u32; 4] {
 
 /// A wave of 32 that reads its quad neighbours through DPP, fetching
 /// inactive lanes, in a branch some lanes skip, as the distant shadows'
-/// temporal upsample reads the cells around each traced one: keyed as that
-/// program, the ladder widens it for the fetch, nothing named inexact, and
-/// on the card each lane of the branch reads a neighbour outside it as the
-/// console holds it, with what that neighbour made before the branch,
-/// under every mask; keyed as another program, or with widening switched
-/// off, it lowers in the last resort, named inexact.
+/// temporal upsample reads the cells around each traced one: with every
+/// stuck program widened, the ladder widens it for the fetch, nothing named
+/// inexact, and on the card each lane of the branch reads a neighbour
+/// outside it as the console holds it, with what that neighbour made before
+/// the branch, under every mask; in the default order, keyed as the
+/// upsample or as another program, or with widening switched off, it
+/// lowers in the last resort, named inexact.
 #[test]
-fn the_distant_upsample_reads_quad_lanes_outside_its_branch_as_the_console_holds_them() {
+fn widened_fetches_read_quad_lanes_outside_their_branch_as_the_console_holds_them() {
     let native = quad_reads();
     let off = LadderSwitches {
         wide: WaveWide::Never,
         ..LadderSwitches::default()
     };
-    for (ladder, key) in [(LadderSwitches::default(), 0), (off, DISTANT_UPSAMPLE)] {
+    let every = LadderSwitches {
+        wide: WaveWide::Every,
+        ..LadderSwitches::default()
+    };
+    for (ladder, key) in [
+        (LadderSwitches::default(), 0),
+        (LadderSwitches::default(), DISTANT_UPSAMPLE),
+        (off, DISTANT_UPSAMPLE),
+    ] {
         let (made, rung) = laddered_keyed(&native, ladder, key);
         assert_eq!(made.unwrap().finished.inexact, [FETCH_ELSEWHERE]);
         assert_eq!(rung, Rung::Plain);
     }
-    let (made, rung) = laddered_keyed(&native, LadderSwitches::default(), DISTANT_UPSAMPLE);
+    let (made, rung) = laddered_keyed(&native, every, DISTANT_UPSAMPLE);
     let made = made.unwrap();
     assert_eq!(rung, Rung::FetchWidened);
     assert_eq!(made.finished.inexact, [] as [&str; 0]);
