@@ -1921,30 +1921,57 @@ pub fn readable_decoded(
 }
 
 /// [`readable_decoded`] for a record whose staged view a list found, from
-/// what that view kept: `view`, the view the record names, and `held`, what
-/// it shows. A shader-resource view of a texture whose copy is still its
-/// texture's, with nothing a lookup of it would change, has that copy's
-/// upload asked and the copy wanted in the state shaders read it, as
+/// what that view kept: `view`, the view the record names, `held`, what it
+/// shows, and `span`, the title memory it reads as address and bytes. A
+/// shader-resource view of a texture whose copy is still its texture's,
+/// with nothing a lookup of it would change, has that copy's upload asked
+/// and the copy wanted in the state shaders read it, as
 /// [`readable_decoded`] has for such a view, its use noted for the sweep,
-/// with no lookup of the copy under its texture's lock; any other view is
-/// made readable as [`readable_decoded`] makes it.
+/// with no lookup of the copy under its texture's lock. A described buffer
+/// view showing a copy of title memory has its own bytes asked up to date
+/// in that copy, the copy its slot shows, and declared written there when
+/// it is an unordered view a storing stage reads, as [`readable_decoded`]
+/// has, its use noted for the sweep, with no lookup of the copy. Any other
+/// view is made readable as [`readable_decoded`] makes it.
 pub fn readable_kept(
     host: &Host,
     list: &mut HostList,
     (heap, slot): (&DescriptorHeap, u32),
-    (view, held): (&TitleView, Option<&Held>),
+    (view, held, span): (&TitleView, Option<&Held>, (u64, u64)),
     stores: bool,
 ) -> Rests {
-    if let (&TitleView::Resource { resource, .. }, Some(Held::Texture(copy))) = (view, held)
-        && copies::current(copy)
-    {
-        copy.touch(crate::resource::room::now_ms(), crate::queue::presents());
-        unsafe { copies::ask_upload_of(list, resource, copy) };
-        let state = list.targets.read_state(copy);
-        list.want(copy, state);
-        return Rests::Textures;
+    match (view, held) {
+        (&TitleView::Resource { resource, .. }, Some(Held::Texture(copy)))
+            if copies::current(copy) =>
+        {
+            copy.touch(crate::resource::room::now_ms(), crate::queue::presents());
+            unsafe { copies::ask_upload_of(list, resource, copy) };
+            let state = list.targets.read_state(copy);
+            list.want(copy, state);
+            Rests::Textures
+        }
+        (
+            &(TitleView::Resource {
+                description: Some(words),
+                ..
+            }
+            | TitleView::Unordered {
+                description: Some(words),
+                ..
+            }),
+            Some(Held::Memory(copy)),
+        ) if span.1 != 0 && words[1] == 1 => {
+            let unordered = matches!(view, TitleView::Unordered { .. });
+            let (from, length) = view_bytes(span, Some(&words), unordered);
+            copy.touch(crate::resource::room::now_ms(), crate::queue::presents());
+            list.refresh(copy, from, length);
+            if unordered && stores {
+                list.declare_written(copy, from, length);
+            }
+            Rests::Memory
+        }
+        _ => readable_decoded(host, list, (heap, slot), Some(view), stores),
     }
-    readable_decoded(host, list, (heap, slot), Some(view), stores)
 }
 
 /// The title memory a buffer view reads, as address and bytes: the range
