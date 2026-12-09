@@ -184,7 +184,8 @@ fn pointer_reads(
 /// each walk a query: E reads the query's inputs and EXEC and goes to the
 /// loop head, which goes to the committed step and X, and with a body to
 /// the candidate step and C; the body's instruction before J goes back to
-/// the head, and J reads the decision register. Each read keeps the lanes
+/// the head, and J reads the decision register in the lanes J runs in, as
+/// the commit step reads it there alone. Each read keeps the lanes
 /// in which it still sees the value: a vector write under a guard takes the
 /// guard's lanes out of them, any other write ends it. A read `skip` holds
 /// for does not count. Also, per walk, what is live at its body's C.
@@ -233,7 +234,8 @@ pub(super) fn lane_live_in(
                         .body
                         .as_ref()
                         .map_or(0, |body| body.decision);
-                    add_read(lanes, &mut after, vector(decision), block, Node::TRUE);
+                    let at_j = lanes.guards[block][range.j.1].unwrap_or(Node::TRUE);
+                    add_read(lanes, &mut after, vector(decision), block, at_j);
                     (range.j.1, after)
                 } else {
                     (

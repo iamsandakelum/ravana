@@ -255,7 +255,12 @@ pub(super) fn meanings(walk: &Walk) -> Result<(), String> {
         None => walk
             .outputs
             .iter()
-            .find(|(_, meaning)| matches!(meaning, Meaning::CandidateDistance | Meaning::Offset))
+            .find(|(_, meaning)| {
+                matches!(
+                    meaning,
+                    Meaning::CandidateDistance | Meaning::Offset | Meaning::Facing
+                )
+            })
             .map(|&(_, meaning)| meaning),
         Some(body) => walk
             .outputs
@@ -263,7 +268,10 @@ pub(super) fn meanings(walk: &Walk) -> Result<(), String> {
             .find(|&&(_, meaning)| {
                 matches!(
                     meaning,
-                    Meaning::CandidateDistance | Meaning::FrontDistance | Meaning::Offset
+                    Meaning::CandidateDistance
+                        | Meaning::FrontDistance
+                        | Meaning::Offset
+                        | Meaning::Facing
                 )
             })
             .or_else(|| {
@@ -275,9 +283,9 @@ pub(super) fn meanings(walk: &Walk) -> Result<(), String> {
                 })
             })
             .or_else(|| {
-                body.scalars
-                    .iter()
-                    .find(|&&(_, meaning)| !matches!(meaning, Meaning::Instance | Meaning::Offset))
+                body.scalars.iter().find(|&&(_, meaning)| {
+                    !matches!(meaning, Meaning::Instance | Meaning::Offset | Meaning::Zero)
+                })
             })
             .map(|&(_, meaning)| meaning),
     };
