@@ -14,8 +14,9 @@
 use crate::display::{DisplayMode, FrameRate};
 use crate::graphics::{
     DARK_AREAS_MOST, DARK_AREAS_UNSET, DlssMode, DlssModel, FrameGeneration, FrameKind, FsrMode,
-    RayTracing, RtxSeries, SHARPENING_AUTO, Sharpening, TextureDetail, Upscaling, VRAM_LIMIT_LEAST,
-    VRAM_LIMIT_MOST, VramLimit, auto_model, auto_upscaling,
+    RayTracing, RtxSeries, SERIES_S_OUTPUT, SHARPENING_AUTO, Sharpening, TextureDetail, Upscaling,
+    VRAM_LIMIT_LEAST, VRAM_LIMIT_MOST, VramLimit, auto_model, auto_upscaling, render_grid,
+    s_scene_shared,
 };
 use crate::monitor::{Mode, Monitor, Resolution, Wanted, resolve};
 use crate::output::{Hud, same_shape};
@@ -1011,7 +1012,7 @@ fn upscaling_shown(upscaling: Upscaling, config: &Config, context: Context<'_>) 
         return Shown::parts(words, &["needs its files", get], "no files");
     }
     if config.console == Console::SeriesS {
-        return Shown::parts(words, &["at the Series S's own sizes"], "");
+        return series_s_shown(upscaling, words);
     }
     let output = config.output.resolve(screen_mode(config, context).0).size();
     let Some((output, render)) =
@@ -1029,6 +1030,28 @@ fn upscaling_shown(upscaling: Upscaling, config: &Config, context: Context<'_>) 
     let share = format!("{}% of the pixels", pixel_share(render, output));
     Shown::parts(words, &[&size, &share], size.as_str())
 }
+
+/// How `upscaling`, named `words`, reads on a Series S. It shows the
+/// scene size drawn from the 1920x1080 output and its share of the
+/// pixels, or the console's own 1280x720 where the mode would draw more.
+fn series_s_shown(upscaling: Upscaling, words: String) -> Shown {
+    let grid = render_grid();
+    let Some(drawn) = upscaling.series_s_size_on(grid, s_scene_shared()) else {
+        return Shown::new(words, "");
+    };
+    let size = format!("{}x{}", drawn.0, drawn.1);
+    let share = format!("{}% of the pixels", pixel_share(drawn, SERIES_S_OUTPUT));
+    let note = if upscaling.render_size_on(SERIES_S_OUTPUT, grid) == Some(drawn) {
+        share.as_str()
+    } else {
+        SERIES_S_OWN
+    };
+    Shown::parts(words, &[&size, note], size.as_str())
+}
+
+/// The note for a mode that draws the Series S's own 1280x720, the most
+/// a Series S draws.
+pub const SERIES_S_OWN: &str = "the Series S's own";
 
 /// The share of `output`'s pixels a picture `render` pixels in size has, in
 /// whole hundredths, rounded.
@@ -4111,5 +4134,31 @@ mod tests {
         assert_eq!(config.output, Output::Size(1920, 1200));
         let _ = step(Setting::Output, &mut config, with(&own), false);
         assert_eq!(config.output, Output::P2160);
+    }
+
+    /// On a Series S each upscaling mode shows the scene it draws from
+    /// 1920x1080 and its share of the pixels. DLAA shows the Series S's own
+    /// 1280x720. The laptop's default is DLSS Performance.
+    #[test]
+    fn a_series_s_reads_its_scenes() {
+        let mut config = config(PathBuf::from("home"));
+        config.console = Console::SeriesS;
+        let fetched = Context {
+            dlss: true,
+            ..laptop()
+        };
+        let listed = choices(Setting::Upscaling, &config, fetched);
+        assert_eq!(
+            read_out(&listed)[..7],
+            [
+                "*auto | DLSS Performance · 960x540 · 25% of the pixels",
+                "the game's own | as the console",
+                "DLAA | 1280x720 · the Series S's own",
+                "DLSS Quality | 1280x720 · 44% of the pixels",
+                "DLSS Balanced | 1104x624 · 33% of the pixels",
+                "DLSS Performance | 960x540 · 25% of the pixels",
+                "DLSS Ultra Performance | 640x360 · 11% of the pixels",
+            ]
+        );
     }
 }

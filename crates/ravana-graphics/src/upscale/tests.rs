@@ -406,6 +406,19 @@ fn the_series_s_upscaling_is_answered_dlss_first() {
     );
 }
 
+/// The game's own temporal upscaler runs only with `RAVANA_S_TEMPORAL`
+/// on and nothing asking for the console's network. `RAVANA_CONSOLE_FSR4`
+/// at 1 or 2 keeps the network, and so does the switch at 0.
+#[test]
+fn the_temporal_upscaler_takes_what_nothing_answers() {
+    use super::{Network, takes_temporal};
+    assert!(takes_temporal(true, Network::of(None)));
+    assert!(takes_temporal(true, Network::of(Some(0))));
+    assert!(!takes_temporal(true, Network::of(Some(1))));
+    assert!(!takes_temporal(true, Network::of(Some(2))));
+    assert!(!takes_temporal(false, Network::of(None)));
+}
+
 /// `RAVANA_CONSOLE_FSR4` reads 1 as the network ahead of AMD FSR, 2 as the
 /// network always, and anything else, unset included, as the network last.
 #[test]

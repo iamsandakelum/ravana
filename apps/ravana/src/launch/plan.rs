@@ -307,10 +307,16 @@ fn picture(screen: &Screen) -> String {
         );
     match upscaling {
         Upscaling::Game | Upscaling::Dlss(_) if wants => format!("{own} until D gets DLSS"),
+        Upscaling::Game if config.console == Console::SeriesS && dlss && rtx => {
+            series_s_answer("DLSS", &size, &model)
+        }
+        Upscaling::Game if config.console == Console::SeriesS && fsr => {
+            series_s_answer("FSR", &size, "")
+        }
         Upscaling::Game => own,
         Upscaling::Fsr(_) if !fsr => format!("{own}, not FSR"),
         Upscaling::Fsr(_) if config.console == Console::SeriesS => {
-            String::from("FSR works at the Series S's own sizes")
+            series_s_picture("FSR", upscaling, &size, "")
         }
         Upscaling::Fsr(FsrMode::Native) => format!("FSR smooths all of {size}"),
         Upscaling::Fsr(_) => match upscaling.render_size(output) {
@@ -319,7 +325,7 @@ fn picture(screen: &Screen) -> String {
         },
         Upscaling::Dlss(_) if !dlss => format!("{own}, not DLSS"),
         Upscaling::Dlss(_) if config.console == Console::SeriesS => {
-            String::from("DLSS works at the Series S's own sizes")
+            series_s_picture("DLSS", upscaling, &size, &model)
         }
         Upscaling::Dlss(DlssMode::Dlaa) => format!("DLAA smooths all of {size}{model}"),
         Upscaling::Dlss(_) => match upscaling.render_size(output) {
@@ -329,19 +335,52 @@ fn picture(screen: &Screen) -> String {
     }
 }
 
-/// The game's own upscaler in words for an output of `output` pixels,
-/// `size`: on a Series X with the build Ravana knows, the scene it draws
-/// where that is smaller than the output, then the output it makes.
+/// The game's own upscaler in words for an output of `output` pixels
+/// (`size`). It names the scene drawn where that is smaller than the
+/// output: 1280x720 on a Series S, and the capped scene on a Series X
+/// with the known build.
 fn own_upscaler(screen: &Screen, output: (u32, u32), size: &str) -> String {
-    let scene = (screen.config.console == Console::SeriesX && screen.here().known)
-        .then(|| graphics::own_scene(output, graphics::scene_capped()))
-        .flatten();
+    let scene = match screen.config.console {
+        Console::SeriesS => Some(graphics::SERIES_S_MOST),
+        Console::SeriesX if screen.here().known => {
+            graphics::own_scene(output, graphics::scene_capped())
+        }
+        Console::SeriesX => None,
+    };
     match scene {
         Some((width, height)) => {
             format!("the game's own upscaler draws {width}x{height} and makes {size}")
         }
         None => format!("the game's own upscaler makes {size}"),
     }
+}
+
+/// The picture step on a Series S where `kind` runs `upscaling` for an
+/// output of `size`; `model` names the DLSS model. It names the scene:
+/// the mode's share of the output, or 1280x720, the most a Series S
+/// draws.
+fn series_s_picture(kind: &str, upscaling: Upscaling, size: &str, model: &str) -> String {
+    let grid = graphics::render_grid();
+    let drawn = upscaling
+        .series_s_size_on(grid, graphics::s_scene_shared())
+        .unwrap_or(graphics::SERIES_S_MOST);
+    let own = if upscaling.render_size_on(graphics::SERIES_S_OUTPUT, grid) == Some(drawn) {
+        String::new()
+    } else {
+        format!(", {}", choices::SERIES_S_OWN)
+    };
+    format!(
+        "{kind} rebuilds {}x{} to {size}{model}{own}",
+        drawn.0, drawn.1
+    )
+}
+
+/// The picture step on a Series S where `kind` answers the game's own
+/// upscaler for an output of `size`; `model` names the DLSS model. It
+/// rebuilds the Series S's own 1280x720.
+fn series_s_answer(kind: &str, size: &str, model: &str) -> String {
+    let (width, height) = graphics::SERIES_S_MOST;
+    format!("{kind} answers the game's own upscaler, rebuilding {width}x{height} to {size}{model}")
 }
 
 /// The sharpening's step: where DLSS makes the picture, NVIDIA's NIS
@@ -665,12 +704,12 @@ pub(crate) fn log_page(opening: Opening) -> Vec<Plan> {
 
 #[cfg(test)]
 mod tests {
-    use ravana_core::Output;
     use ravana_core::display::{DisplayMode, FrameRate, Vrr};
     use ravana_core::graphics::{
         DlssMode, FrameGeneration, FsrMode, RayTracing, Sharpening, Upscaling, VramLimit,
     };
     use ravana_core::panel::Tone;
+    use ravana_core::{Console, Output};
 
     use super::{Screen, Topic, settings, start};
     use crate::get::Extra;
@@ -1042,6 +1081,43 @@ mod tests {
         );
         chosen.config.output = Output::P1440;
         assert_eq!(step(&chosen), "the game's own upscaler makes 2560x1440");
+    }
+
+    /// On a Series S the picture step names the scene each mode draws from
+    /// 1920x1080. The laptop's default, DLSS Performance, draws 960x540,
+    /// Balanced 1104x624, and DLAA the Series S's own 1280x720. DLSS
+    /// answering the game's own upscaler rebuilds 1280x720. Without DLSS
+    /// files, the game's own upscaler draws it.
+    #[test]
+    fn a_series_s_picture_reads_its_scene() {
+        let mut chosen = screen();
+        chosen.kept = vec![Extra::Dlss];
+        chosen.config.console = Console::SeriesS;
+        let step = |chosen: &Screen| start(chosen, false).steps[2].text.clone();
+        assert_eq!(
+            step(&chosen),
+            "DLSS rebuilds 960x540 to 1920x1080 with model M"
+        );
+        chosen.config.graphics.upscaling = Some(Upscaling::Dlss(DlssMode::Balanced));
+        assert_eq!(
+            step(&chosen),
+            "DLSS rebuilds 1104x624 to 1920x1080 with model M"
+        );
+        chosen.config.graphics.upscaling = Some(Upscaling::Dlss(DlssMode::Dlaa));
+        assert_eq!(
+            step(&chosen),
+            "DLSS rebuilds 1280x720 to 1920x1080 with model M, the Series S's own"
+        );
+        chosen.config.graphics.upscaling = Some(Upscaling::Game);
+        assert_eq!(
+            step(&chosen),
+            "DLSS answers the game's own upscaler, rebuilding 1280x720 to 1920x1080 with model M"
+        );
+        chosen.kept.clear();
+        assert_eq!(
+            step(&chosen),
+            "the game's own upscaler draws 1280x720 and makes 1920x1080"
+        );
     }
 
     /// On a download whose files are not here, Enter fetches it, saying how
