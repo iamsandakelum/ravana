@@ -8,7 +8,10 @@
 //! its pipeline's quad-mask variant, whose pixel stage discards the pixels
 //! the mask leaves out by their place in their quad, given in a host word;
 //! the variant is made when a draw first needs it, by the build queue's
-//! workers, and the draws are drawn whole until it is. A draw keeping no
+//! workers, and the draws are drawn whole until it is. A draw whose
+//! pipeline makes the first scene's inputs waits for its variant instead,
+//! as for its pipeline: such draws bake into textures kept across frames,
+//! where pixels drawn whole would stay. A draw keeping no
 //! pixel is left out unless its first stage stores, as it leaves nothing
 //! else; every other draw runs its pipeline as it is, at no cost.
 //! `RAVANA_QUAD_MASK=0` draws every draw whole, as before. Each second with
@@ -24,7 +27,7 @@ use ravana_core::switches::{Flag, Rule};
 use crate::output::tally::{self, Held};
 use crate::pipeline::Pipeline;
 use crate::pipeline::host_build::HostPipeline;
-use crate::pipeline::record::NOT_QUEUED;
+use crate::pipeline::record::{NOT_QUEUED, Record};
 
 /// Whether draws keep to the pixels the quad sample mask keeps: on unless
 /// `RAVANA_QUAD_MASK=0`, which draws them whole.
@@ -129,10 +132,10 @@ pub fn set(mask: u64) {
 /// host pipeline is `plain`, runs with under the quad sample mask `mask`,
 /// and the pixels of each quad it keeps: `plain` and every pixel for no
 /// mask, one keeping every pixel, or with the switch off; the pipeline's
-/// quad-mask variant for one keeping some, started when it has none yet,
-/// the call drawn with `plain` whole until it is made or where it has
-/// none; none for a call keeping no pixel whose first stage stores
-/// nothing, which leaves nothing. Each but the first kind is counted.
+/// quad-mask variant for one keeping some, as `variant_made` gives it,
+/// the call drawn with `plain` whole while it has none; none for a call
+/// keeping no pixel whose first stage stores nothing, which leaves
+/// nothing. Each but the first kind is counted.
 pub fn chosen(
     mask: Option<u64>,
     pipeline: &Pipeline,
@@ -156,21 +159,39 @@ pub fn chosen(
         Kept::Nothing => 0,
         Kept::Part(part) => part,
     };
+    if let Some(made) = variant_made(record, crate::pipeline::build_queue::ask) {
+        count(KEPT);
+        Some((made, part))
+    } else {
+        count(WHOLE_DRAWN);
+        Some((plain, WHOLE))
+    }
+}
+
+/// The quad-mask variant of `record` for a call under a mask that leaves
+/// pixels out, noted as used for the next run at its first ask. A variant
+/// with a result gives it, none when it was refused. One without a result
+/// is asked for through `ask` when `record` makes the first scene's
+/// inputs, so the call waits for it as for its pipeline: such calls bake
+/// into textures kept across frames, where pixels drawn whole would stay.
+/// Any other is started and gives none, so the call is drawn whole until
+/// the variant is made.
+fn variant_made(
+    record: &Record,
+    ask: impl FnOnce(&Arc<Record>) -> Option<Arc<HostPipeline>>,
+) -> Option<Arc<HostPipeline>> {
     let variant = record.masked();
     if variant.note_asked() {
         crate::pipeline::history::note_used(&variant.key_hex());
     }
     match variant.result() {
-        Some(Ok(made)) => {
-            count(KEPT);
-            Some((Arc::clone(made), part))
-        }
-        made => {
-            if made.is_none() && variant.priority() == NOT_QUEUED {
+        Some(made) => made.as_ref().ok().map(Arc::clone),
+        None if record.scene_input() => ask(variant),
+        None => {
+            if variant.priority() == NOT_QUEUED {
                 crate::pipeline::build_queue::request(variant);
             }
-            count(WHOLE_DRAWN);
-            Some((plain, WHOLE))
+            None
         }
     }
 }
