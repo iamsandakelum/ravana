@@ -1803,7 +1803,7 @@ pub fn readable(
     let Some(handle) = heap.handle(slot) else {
         return Rests::Memory;
     };
-    readable_view(
+    readable_decoded(
         host,
         list,
         (heap, slot),
@@ -1815,7 +1815,7 @@ pub fn readable(
 /// Makes `view`, the decoded view of the record in slot `slot` of `heap`,
 /// readable by the commands of `list`, as [`readable`] does. Does nothing
 /// for `None`. Returns what the readied view depends on.
-pub fn readable_view(
+pub fn readable_decoded(
     host: &Host,
     list: &mut HostList,
     (heap, slot): (&DescriptorHeap, u32),

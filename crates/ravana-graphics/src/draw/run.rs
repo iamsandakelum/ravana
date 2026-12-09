@@ -61,7 +61,7 @@ use crate::descriptor::pc::{
     PcHeap, constant_view, heaps_bound, make_slot_at, make_slot_kept, make_slot_staged, readable,
     readied_by_list, rebuild_slot, stride_word, view_address,
 };
-use crate::descriptor::pc::{Rests, readable_view};
+use crate::descriptor::pc::{Rests, readable_decoded};
 use crate::descriptor::record::{self, VIEW_TAG};
 use crate::descriptor::staged;
 use crate::descriptor::view::TitleView;
@@ -535,14 +535,14 @@ impl CardHeaps<'_> {
         if super::tables::records_once() {
             let words = unsafe { record::read(handle, VIEW_TAG) };
             let key = words.map_or(0, |(i, g)| u64::from(g) << 32 | u64::from(i));
-            if words.is_some_and(|(i, g)| record::constant_of(i, g).is_some()) {
+            if words.is_some_and(|(i, g)| record::named_constant(i, g).is_some()) {
                 return Rests::Memory;
             }
             if let Some(rests) = self.list.readied(key, stores) {
                 return rests;
             }
             let view = words.and_then(|(i, g)| crate::descriptor::table::decode(i, g));
-            let rests = readable_view(self.host, self.list, (heap, slot), view.as_ref(), stores);
+            let rests = readable_decoded(self.host, self.list, (heap, slot), view.as_ref(), stores);
             self.list.rests(key, stores, rests);
             return rests;
         }
@@ -592,7 +592,7 @@ impl CardHeaps<'_> {
             let read = unsafe { record::read(handle, VIEW_TAG) };
             let key = read.map_or(0, |(i, g)| u64::from(g) << 32 | u64::from(i));
             let constant = if super::tables::records_once() {
-                read.and_then(|(i, g)| record::constant_of(i, g))
+                read.and_then(|(i, g)| record::named_constant(i, g))
             } else {
                 unsafe { constant_view(handle) }
             };
@@ -886,7 +886,7 @@ impl Heaps for CardHeaps<'_> {
             if self.list.readied(key, stores).is_none() {
                 let rests = if super::tables::records_once() {
                     let view = words.and_then(|(i, g)| crate::descriptor::table::decode(i, g));
-                    readable_view(self.host, self.list, (heap, slot), view.as_ref(), stores)
+                    readable_decoded(self.host, self.list, (heap, slot), view.as_ref(), stores)
                 } else {
                     readable(self.host, self.list, heap, slot, stores)
                 };

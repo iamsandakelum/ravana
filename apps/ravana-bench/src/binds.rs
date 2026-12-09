@@ -153,7 +153,7 @@ fn once_decoded(handles: &[usize]) -> Duration {
             let words = unsafe { record::read(handle, VIEW_TAG) };
             let key = words.map_or(0, |(i, g)| u64::from(g) << 32 | u64::from(i));
             black_box(key);
-            if words.is_none_or(|(i, g)| record::constant_of(i, g).is_none()) {
+            if words.is_none_or(|(i, g)| record::named_constant(i, g).is_none()) {
                 black_box(words.and_then(|(i, g)| table::decode(i, g)));
             }
         }

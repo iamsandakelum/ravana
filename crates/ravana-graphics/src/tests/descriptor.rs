@@ -238,7 +238,7 @@ fn constant_views_told_from_their_words() {
         (0x4000, 131_072),
     ] {
         let (i, g) = record::words(Named::Constant { address, size }).unwrap_or_default();
-        let told = record::constant_of(i, g);
+        let told = record::named_constant(i, g);
         assert_eq!(told, Some((address, u32::try_from(size).unwrap())));
         assert_eq!(
             decode(i, g),
@@ -261,7 +261,7 @@ fn constant_views_told_from_their_words() {
         Named::Nothing,
     ] {
         let (i, g) = record::words(named).unwrap_or_default();
-        assert_eq!(record::constant_of(i, g), None, "{named:?}");
+        assert_eq!(record::named_constant(i, g), None, "{named:?}");
     }
 }
 
