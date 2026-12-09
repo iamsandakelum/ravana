@@ -18,9 +18,11 @@
 //! [`fsr_frames`]. With the game's own upscaler asked on a Series S, whose
 //! game takes its FidelityFX path, DLSS answers those dispatches in place
 //! of the console's network where its files are here and the card runs it,
-//! else AMD's FSR where AMD's files are, both at the console's own sizes;
-//! `RAVANA_CONSOLE_FSR4=1` puts the network ahead of AMD's FSR, and `2`
-//! keeps it where DLSS would answer too.
+//! else AMD's FSR where AMD's files are, both at the console's own sizes.
+//! Where neither answers, the game's own temporal upscaler runs, as on a
+//! Series X, unless `RAVANA_S_TEMPORAL=0`. `RAVANA_CONSOLE_FSR4=1` puts the
+//! console's network ahead of AMD's FSR, and `2` keeps it where DLSS would
+//! answer too.
 
 pub mod generation;
 
@@ -47,7 +49,7 @@ use std::sync::OnceLock;
 
 use ravana_core::Console;
 use ravana_core::graphics::{DlssMode, FrameGeneration, FrameKind, FsrMode, Upscaling};
-use ravana_core::switches::Number;
+use ravana_core::switches::{Flag, Number, Rule};
 use windows::Win32::Graphics::Direct3D12::{ID3D12CommandQueue, ID3D12Device};
 use windows::Win32::Graphics::Dxgi::IDXGISwapChain3;
 use windows::core::Interface;
@@ -80,6 +82,25 @@ static GENERATING: OnceLock<Result<(), &'static str>> = OnceLock::new();
 /// network run on the card, answers on a Series S: unset, last; 1, where
 /// DLSS does not run, ahead of AMD FSR; 2, always.
 static CONSOLE_NETWORK: Number = Number::new("RAVANA_CONSOLE_FSR4");
+
+/// `RAVANA_S_TEMPORAL`, on unless 0: on a Series S where neither DLSS
+/// nor AMD FSR answers the game's own upscaling, the game's own temporal
+/// upscaler runs, as on a Series X, instead of the console's network.
+static S_TEMPORAL: Flag = Flag::new("RAVANA_S_TEMPORAL", Rule::OnUnlessZero);
+
+/// Whether the game's own temporal upscaler runs on a Series S when
+/// neither DLSS nor AMD FSR answers: unless `RAVANA_S_TEMPORAL=0` or
+/// `RAVANA_CONSOLE_FSR4` asks for the console's network.
+pub fn own_temporal() -> bool {
+    takes_temporal(S_TEMPORAL.on(), Network::of(CONSOLE_NETWORK.get()))
+}
+
+/// Whether the game's own temporal upscaler runs, given the switch
+/// (`on`) and the console network's place (`network`): only with the
+/// switch on and the network last.
+fn takes_temporal(on: bool, network: Network) -> bool {
+    on && network == Network::Last
+}
 
 /// Where the console's own network stands among the answers to a Series
 /// S's own upscaling.
@@ -192,6 +213,9 @@ fn tell_answer(answer: Option<Upscaling>, network: Network, passed: Option<&'sta
         }
         (None, Network::BeforeFsr) => {
             tracing::info!(target: "d3d12", dlss, "the game's own upscaling on a Series S: DLSS does not answer it here, so the console's own network runs on the card, ahead of AMD FSR as RAVANA_CONSOLE_FSR4=1 asks");
+        }
+        (None, Network::Last) if own_temporal() => {
+            tracing::info!(target: "d3d12", dlss, "the game's own upscaling on a Series S: neither DLSS nor AMD FSR answers it here, so the game's own temporal upscaler runs, as on a Series X (RAVANA_S_TEMPORAL)");
         }
         (None, Network::Last) => {
             tracing::info!(target: "d3d12", dlss, "the game's own upscaling on a Series S: neither DLSS nor AMD FSR answers it here, so the console's own network runs on the card");
