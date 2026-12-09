@@ -8,15 +8,19 @@
 //! stand: until its copy of title memory answers no more for its memory,
 //! its texture's copy is taken out of its slot or its registry texture
 //! leaves, an event makes its record's slot again or null, or no list asked
-//! for it for eight frames. With `RAVANA_STAGED_BY_REGION`, on unless 0, a
+//! for it for eight frames. A view found again is found with no lock: a
+//! front of places, each the address of one standing view picked by a hash
+//! of its record, is read with one atomic load, and only a miss takes the
+//! record's shard. With `RAVANA_STAGED_BY_REGION`, on unless 0, a
 //! view of title memory or constants stands while no move of the memory
 //! table's answers came over its own memory; without it, any move of the
 //! answers ends it. With `RAVANA_STAGED_MIRRORED`, on unless 0, a list also
 //! names a record's staged view for a slot the card's heap mirrors when
 //! that slot's card view was made from another record, so the draw does
 //! not make the slot again. A view that stands no more leaves the index
-//! first and then waits, its slot and what it shows with it, until every
-//! list that may have named it has ended: a list is live from its first ask,
+//! and the front first and then waits, its slot and what it shows with it,
+//! until every list that may have named it has ended: a list is live from
+//! its first ask,
 //! with a serial of a count that only grows, until the card has run it or it
 //! is reset, and an ended view waits for every live list whose serial is at
 //! or below the count when it ended. A list made live later cannot find it.
@@ -30,7 +34,8 @@
 //! views ended by reason.
 
 use std::collections::{BTreeSet, HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::hash::BuildHasherDefault;
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
 use ravana_core::switches::{Flag, Number, Rule};
@@ -109,6 +114,21 @@ thread_local! {
     pub(crate) static BY_REGION_TESTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// What the tests take [`mirrored`] to say on their thread.
     pub(crate) static MIRRORED_TESTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Whether the tests on this thread look views up through the front.
+    pub(crate) static FRONT_TESTED: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+}
+
+/// Whether views are looked up through a region's front first: always, but
+/// in tests as the test thread says, so a bench can time both ways.
+fn front_on() -> bool {
+    #[cfg(test)]
+    {
+        FRONT_TESTED.get()
+    }
+    #[cfg(not(test))]
+    {
+        true
+    }
 }
 
 /// Whether descriptor tables read at places programs name outright are read
@@ -233,6 +253,21 @@ pub fn stands(held: Option<&Held>, made_at: Option<u64>, answers: u64, span: (u6
 /// The shards of a region's index, by record.
 const SHARDS: usize = 64;
 
+/// The places of a region's front, a power of two.
+const FRONT: usize = 1 << 16;
+
+/// A shard of a region's index: its views by record, hashed through
+/// [`crate::list::host::Spread`].
+type Shard = Mutex<HashMap<u64, Arc<Entry>, BuildHasherDefault<crate::list::host::Spread>>>;
+
+/// Notes a use at `frame` in `used`, written only when it is another
+/// frame's, so a view's word is written once a frame.
+fn touch(used: &AtomicU64, frame: u64) {
+    if used.load(Ordering::Relaxed) != frame {
+        used.store(frame, Ordering::Relaxed);
+    }
+}
+
 /// The frames a staged view no list asked for stands before it ends.
 const IDLE_FRAMES: u64 = 8;
 
@@ -241,12 +276,15 @@ const IDLE_FRAMES: u64 = 8;
 /// the title memory it reads as address and bytes, 0 bytes for none.
 pub type Made = (Option<Held>, bool, (u64, u64));
 
-/// A staged view: its slot, what it shows, the card address a constant
-/// view reads, for a view of title memory or a constant view the table's
-/// answers it was made at and the title memory it reads, and the frame a
-/// list last asked for it.
+/// A staged view: its record, its slot, what it shows, the card address a
+/// constant view reads, for a view of title memory or a constant view the
+/// table's answers it was made at and the title memory it reads, and the
+/// frame a list last asked for it. Read through a region's front with no
+/// lock, so nothing in it changes but its last use.
 #[derive(Debug)]
 struct Entry {
+    /// Its record.
+    key: u64,
     /// Its slot, a slot of the heap.
     slot: u32,
     /// The card address a constant view reads, 0 for any other view.
@@ -259,7 +297,7 @@ struct Entry {
     /// The title memory it reads, as address and bytes, 0 bytes for none.
     span: (u64, u64),
     /// The frame a list last asked for it in.
-    used: u64,
+    used: AtomicU64,
 }
 
 /// Why staged views end, for the line's counts.
@@ -308,24 +346,22 @@ struct Free {
     next: u32,
 }
 
-/// A view that ended, waiting for the lists that may have named it: its
-/// slot, given back to its region's free slots, and what it showed, let go,
-/// when it is dropped.
+/// A view that ended, waiting for the lists that may have named it or read
+/// it through the front: the view, whose slot goes back to its region's
+/// free slots when this is dropped, and what it showed with the view.
 #[derive(Debug)]
 struct Ended {
-    /// The slot.
-    slot: u32,
-    /// What it showed.
-    held: Option<Held>,
+    /// The view.
+    entry: Arc<Entry>,
     /// Its region's free slots.
     free: Arc<Mutex<Free>>,
 }
 
 impl Drop for Ended {
-    /// Lets go of what it showed and gives its slot back to its region.
+    /// Gives the view's slot back to its region; what it showed goes with
+    /// the view.
     fn drop(&mut self) {
-        drop(self.held.take());
-        locked(&self.free).given.push(self.slot);
+        locked(&self.free).given.push(self.entry.slot);
         WAITING.fetch_sub(1, Ordering::Relaxed);
     }
 }
@@ -542,7 +578,8 @@ impl Drop for Live {
 }
 
 /// The staged region of a view heap: its first slot and its slots, the
-/// index of its views by record in shards, and its free slots.
+/// index of its views by record in shards, the front its standing views are
+/// found through with no lock, and its free slots.
 #[derive(Debug)]
 pub struct Region {
     /// Its first slot, a slot of the heap.
@@ -550,7 +587,12 @@ pub struct Region {
     /// Its slots.
     count: u32,
     /// Its views by record, in shards by record.
-    shards: Box<[Mutex<HashMap<u64, Entry>>]>,
+    shards: Box<[Shard]>,
+    /// For each place, the address of a view in the index whose record
+    /// hashes there, or null: put under the record's shard, cleared before
+    /// the view waits for the lists, so a list that reads it after it began
+    /// reads a view that waits for it.
+    front: Box<[AtomicPtr<Entry>]>,
     /// Its free slots.
     free: Arc<Mutex<Free>>,
     /// Its order of lists.
@@ -563,7 +605,12 @@ impl Region {
         Self {
             first,
             count,
-            shards: (0..SHARDS).map(|_| Mutex::new(HashMap::new())).collect(),
+            shards: (0..SHARDS)
+                .map(|_| Mutex::new(HashMap::default()))
+                .collect(),
+            front: (0..FRONT)
+                .map(|_| AtomicPtr::new(std::ptr::null_mut()))
+                .collect(),
             free: Arc::new(Mutex::new(Free::default())),
             order: Arc::new(Mutex::new(Order::default())),
         }
@@ -581,10 +628,28 @@ impl Region {
     }
 
     /// The shard of record `key`.
-    fn shard(&self, key: u64) -> &Mutex<HashMap<u64, Entry>> {
+    fn shard(&self, key: u64) -> &Shard {
         let mixed = key.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 58;
         let at = usize::try_from(mixed).unwrap_or(0) % SHARDS;
         &self.shards[at]
+    }
+
+    /// The front's place of record `key`.
+    fn place(&self, key: u64) -> &AtomicPtr<Entry> {
+        let mixed = key.wrapping_mul(0xBF58_476D_1CE4_E5B9) >> (64 - FRONT.trailing_zeros());
+        &self.front[usize::try_from(mixed).unwrap_or(0) % FRONT]
+    }
+
+    /// Takes `entry`, just taken out of its shard under the shard's lock,
+    /// out of its place in the front where it is there, so no look begun
+    /// from now on finds it.
+    fn unplace(&self, entry: &Arc<Entry>) {
+        let _ = self.place(entry.key).compare_exchange(
+            Arc::as_ptr(entry).cast_mut(),
+            std::ptr::null_mut(),
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
     }
 
     /// A free slot, taken; none when every slot is taken or waits.
@@ -612,6 +677,11 @@ impl Region {
     /// it. None when no slot is free, `make` makes nothing, or what it made
     /// may not be kept, its slot given back at once as no list named it. A
     /// record of 0 has none.
+    ///
+    /// The record's place in the front is read first, with no lock. A view
+    /// read there stays readable: the list is live from before the read, a
+    /// view leaves its place before it waits, and it waits for every list
+    /// live when it began to.
     pub fn take(
         &self,
         key: u64,
@@ -623,20 +693,46 @@ impl Region {
             return None;
         }
         live.begin(&self.order);
+        let place = self.place(key);
+        let seen = if front_on() {
+            place.load(Ordering::Acquire).cast_const()
+        } else {
+            std::ptr::null()
+        };
+        let judged = match unsafe { seen.as_ref() } {
+            Some(entry) if entry.key == key && entry.at == at => {
+                if stands(entry.held.as_ref(), entry.answers, entry.span) {
+                    touch(&entry.used, frame);
+                    count(FOUND);
+                    return Some(entry.slot);
+                }
+                seen
+            }
+            _ => std::ptr::null(),
+        };
         let stale = {
             let mut shard = locked(self.shard(key));
-            match shard.get_mut(&key) {
+            match shard.get(&key) {
                 Some(entry) => {
                     let moved = entry.at != at;
-                    if !moved && stands(entry.held.as_ref(), entry.answers, entry.span) {
-                        entry.used = frame;
+                    let judged_here = std::ptr::eq(Arc::as_ptr(entry), judged);
+                    if !moved
+                        && !judged_here
+                        && stands(entry.held.as_ref(), entry.answers, entry.span)
+                    {
+                        touch(&entry.used, frame);
                         count(FOUND);
+                        place.store(Arc::as_ptr(entry).cast_mut(), Ordering::Release);
                         return Some(entry.slot);
                     }
                     if moved {
                         count(STALE_MOVED);
                     }
-                    shard.remove(&key)
+                    let removed = shard.remove(&key);
+                    if let Some(removed) = &removed {
+                        self.unplace(removed);
+                    }
+                    removed
                 }
                 None => None,
             }
@@ -649,17 +745,19 @@ impl Region {
         };
         let answers = (at != 0 || matches!(held, Some(Held::Memory(_)))).then_some(answers);
         count(made_kind(at, held.as_ref()));
-        let entry = Entry {
+        let entry = Arc::new(Entry {
+            key,
             slot,
             at,
             held,
             answers,
             span,
-            used: frame,
-        };
+            used: AtomicU64::new(frame),
+        });
         let raced = match locked(self.shard(key)).entry(key) {
             std::collections::hash_map::Entry::Occupied(_) => Some(entry),
             std::collections::hash_map::Entry::Vacant(vacant) => {
+                place.store(Arc::as_ptr(&entry).cast_mut(), Ordering::Release);
                 vacant.insert(entry);
                 None
             }
@@ -669,12 +767,13 @@ impl Region {
         Some(slot)
     }
 
-    /// Ends `entries`, which left the index and no look begun from now on
-    /// finds, counted as ended for `why`, at once where the thread counts
-    /// too seldom to fill a batch: stamped with the last serial given, each
-    /// waits until no live list has a serial at or below the stamp, at once
-    /// if none has, then gives its slot back.
-    fn end(&self, entries: impl IntoIterator<Item = Entry>, why: End) {
+    /// Ends `entries`, which left the index and their places in the front,
+    /// so no look begun from now on finds them, counted as ended for `why`,
+    /// at once where the thread counts too seldom to fill a batch: stamped
+    /// with the last serial given, each waits until no live list has a
+    /// serial at or below the stamp, at once if none has, then gives its
+    /// slot back.
+    fn end(&self, entries: impl IntoIterator<Item = Arc<Entry>>, why: End) {
         let mut entries = entries.into_iter().peekable();
         if entries.peek().is_none() {
             return;
@@ -690,8 +789,7 @@ impl Region {
                 order.ended.push_back((
                     stamp,
                     Ended {
-                        slot: entry.slot,
-                        held: entry.held,
+                        entry,
                         free: Arc::clone(&self.free),
                     },
                 ));
@@ -720,7 +818,14 @@ impl Region {
         if key == 0 {
             return;
         }
-        let gone = locked(self.shard(key)).remove(&key);
+        let gone = {
+            let mut shard = locked(self.shard(key));
+            let gone = shard.remove(&key);
+            if let Some(gone) = &gone {
+                self.unplace(gone);
+            }
+            gone
+        };
         self.end(gone, End::Event);
     }
 
@@ -729,14 +834,19 @@ impl Region {
     /// the registry.
     pub fn end_holding(&self, picked: impl Fn(&Held) -> bool) {
         for shard in &self.shards {
-            let gone: Vec<Entry> = {
+            let gone: Vec<Arc<Entry>> = {
                 let mut shard = locked(shard);
                 let keys: Vec<u64> = shard
                     .iter()
                     .filter(|(_, entry)| entry.held.as_ref().is_some_and(&picked))
                     .map(|(&key, _)| key)
                     .collect();
-                keys.iter().filter_map(|key| shard.remove(key)).collect()
+                let gone: Vec<Arc<Entry>> =
+                    keys.iter().filter_map(|key| shard.remove(key)).collect();
+                for entry in &gone {
+                    self.unplace(entry);
+                }
+                gone
             };
             self.end(gone, End::Holding);
         }
@@ -745,14 +855,21 @@ impl Region {
     /// Ends the views no list asked for in the eight frames before `frame`.
     pub fn sweep_idle(&self, frame: u64) {
         for shard in &self.shards {
-            let gone: Vec<Entry> = {
+            let gone: Vec<Arc<Entry>> = {
                 let mut shard = locked(shard);
                 let keys: Vec<u64> = shard
                     .iter()
-                    .filter(|(_, entry)| frame.saturating_sub(entry.used) > IDLE_FRAMES)
+                    .filter(|(_, entry)| {
+                        frame.saturating_sub(entry.used.load(Ordering::Relaxed)) > IDLE_FRAMES
+                    })
                     .map(|(&key, _)| key)
                     .collect();
-                keys.iter().filter_map(|key| shard.remove(key)).collect()
+                let gone: Vec<Arc<Entry>> =
+                    keys.iter().filter_map(|key| shard.remove(key)).collect();
+                for entry in &gone {
+                    self.unplace(entry);
+                }
+                gone
             };
             self.end(gone, End::Idle);
         }
