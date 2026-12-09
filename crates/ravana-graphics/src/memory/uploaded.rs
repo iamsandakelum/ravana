@@ -1214,14 +1214,23 @@ pub fn copy_for(host: &Host, at: u64, length: u64) -> Option<Arc<Copy>> {
 /// past the object's end reads them. Whether they were queued, or none
 /// were wanted: not without a host or upload memory.
 fn zero_tail(copy: &Copy, length: u64) -> bool {
-    let buffer = copy.shader_buffer();
-    if buffer.lease.is_none() || buffer.size <= length {
-        return true;
-    }
-    let Ok(tail) = usize::try_from(buffer.size - length) else {
+    let size = copy.shader_buffer().size;
+    size <= length || queue_zeros(copy, length, size - length)
+}
+
+/// Zeros queued into `copy` from its offset `at` for `length` bytes ahead
+/// of the next submission, on the queue of the objects' uploads: a piece
+/// of a shelf another piece held, made to hold the zeros a buffer of its
+/// own holds when made. Whether they were queued: not without a host or
+/// upload memory.
+pub(crate) fn queue_zeros(copy: &Copy, at: u64, length: u64) -> bool {
+    let Ok(bytes) = usize::try_from(length) else {
         return false;
     };
-    let Some(cut) = cut_read(0, tail, (copy, length)) else {
+    if bytes == 0 {
+        return true;
+    }
+    let Some(cut) = cut_read(0, bytes, (copy, at)) else {
         return false;
     };
     let into = std::ptr::with_exposed_provenance_mut::<u8>(cut.into);

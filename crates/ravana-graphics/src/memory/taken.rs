@@ -8,10 +8,12 @@
 //! unless one of the functions that make rings whose members the card
 //! writes is making it. It is decided where the device makes its resource
 //! inside the making, so whatever the making sets up there finds it taken.
-//! Its copy is made in the card's memory at its first use and is the
-//! buffer: nothing asks the write log about it, brings it up, compares it
-//! or brings it back, and what shaders write stays there, as the console's
-//! card keeps it. The processor's bytes go up whole only from its initial
+//! Its copy is made in the card's memory at its first use, a piece of the
+//! takes' shelf when it is small (`super::shelf`), zeros where no initial
+//! data goes up, and is the buffer: nothing asks the write log about it,
+//! brings it up, compares it or brings it back, and what shaders write
+//! stays there, as the console's card keeps it. The processor's bytes go up
+//! whole only from its initial
 //! data and at each close of a write lock seen open on it, on the copy
 //! queue ahead of the next submission, the first queued before the copy
 //! can be found. The processor reading its title memory reads bytes the
@@ -41,6 +43,7 @@ use ravana_core::switches::{Flag, Rule};
 use super::copy::Copy;
 use super::factory;
 use super::finals::Lock;
+use super::shelf::Shelf;
 use super::uploaded::Creating;
 use crate::host::Host;
 
@@ -64,6 +67,14 @@ const WRITE_COMBINED_HEAP: (u64, u32) = (0x283, 0x2404);
 
 /// The step a copy's bytes are made on.
 const COPY_STEP: u64 = 64 << 10;
+
+/// The shelves the takes' small copies are cut from: in the card's memory,
+/// and in the PC's memory the card reads for those the card has no room
+/// for.
+static SHELVES: [Shelf; 2] = [
+    Shelf::new(factory::Kind::Unordered),
+    Shelf::new(factory::Kind::Shared),
+];
 
 /// Why a buffer the game made is not taken.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -687,8 +698,8 @@ pub fn copy_for(host: &Host, at: u64, length: u64) -> Option<Arc<Copy>> {
     if let Some(copy) = held.as_ref() {
         return Some(Arc::clone(copy));
     }
-    let size = u64::try_from(take.length).ok()?.next_multiple_of(COPY_STEP);
-    let Some((buffer, on_card)) = factory::placeable(host, size) else {
+    let length = u64::try_from(take.length).ok()?;
+    let Some((buffer, on_card, zeroed)) = copy_buffer(host, length) else {
         tally(Counted::NoMemory, 1);
         super::table::answers_moved_between(take.start, take.start + take.length);
         return None;
@@ -696,15 +707,21 @@ pub fn copy_for(host: &Host, at: u64, length: u64) -> Option<Arc<Copy>> {
     if !on_card {
         count(IN_PC, 1);
     }
-    crate::removal::name(&buffer.resource, || {
-        format!(
-            "the card's own buffer at {:#x}, {} bytes, taken",
-            take.start, take.length
-        )
-    });
+    if buffer.lease.is_none() {
+        crate::removal::name(&buffer.resource, || {
+            format!(
+                "the card's own buffer at {:#x}, {} bytes, taken",
+                take.start, take.length
+            )
+        });
+    }
     let base = u64::try_from(take.start).ok()?;
-    let length = u64::try_from(take.length).ok()?;
     let copy = Arc::new_cyclic(|myself| Copy::fed(base, length, buffer, myself.clone()));
+    if !zeroed && !super::uploaded::queue_zeros(&copy, 0, copy.shader_buffer().size) {
+        tally(Counted::NoMemory, 1);
+        super::table::answers_moved_between(take.start, take.start + take.length);
+        return None;
+    }
     if take.pending.swap(false, Ordering::AcqRel) {
         if !super::uploaded::queue_range(take.start, take.length, &copy) {
             take.pending.store(true, Ordering::Release);
@@ -720,10 +737,32 @@ pub fn copy_for(host: &Host, at: u64, length: u64) -> Option<Arc<Copy>> {
     Some(copy)
 }
 
+/// A buffer on `host` for a take's copy of `length` bytes, whether it lies
+/// in the card's memory and whether it holds zeros: where the copy is
+/// small enough (`super::shelf`), a piece of the takes' shelf in the
+/// card's memory while the card's room allows, else of the one in the PC's
+/// memory the card reads, counted there; else a buffer of its own, placed
+/// as `factory::placeable` places one, holding the zeros it was made with.
+fn copy_buffer(host: &Host, length: u64) -> Option<(factory::Buffer, bool, bool)> {
+    if super::shelf::takes(length) {
+        let on_card = crate::resource::room::may_place(length);
+        let shelf = &SHELVES[usize::from(!on_card)];
+        if let Some((piece, zeroed)) = shelf.cut(host, length) {
+            if !on_card {
+                crate::resource::room::count_pc(piece.size);
+            }
+            return Some((piece, on_card, zeroed));
+        }
+    }
+    let (buffer, on_card) = factory::placeable(host, length.next_multiple_of(COPY_STEP))?;
+    Some((buffer, on_card, true))
+}
+
 /// Tells the card-written buffers of the last second when there are any:
-/// those taken with their kibibytes, the copies made and their kibibytes,
-/// what was counted, by [`Counted`], and the copies placed in the PC's
-/// memory the card reads.
+/// those taken with their kibibytes, the copies made and the kibibytes
+/// they take, the takes' shelves' buffers with the kibibytes their pieces
+/// hold and rest in, what was counted, by [`Counted`], and the copies
+/// placed in the PC's memory the card reads.
 fn speak(_frames: u64, _long: bool) {
     let counts: [u64; COUNTED] = std::array::from_fn(|at| COUNTS[at].swap(0, Ordering::Relaxed));
     let (mut alive, mut bytes, mut copies, mut copy_bytes) = (0_u64, 0_u64, 0_u64, 0_u64);
@@ -731,26 +770,30 @@ fn speak(_frames: u64, _long: bool) {
         let length = u64::try_from(take.length).unwrap_or(0);
         alive += 1;
         bytes += length;
-        if take
+        if let Some(copy) = take
             .copy
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .is_some()
+            .as_ref()
         {
             copies += 1;
-            copy_bytes += length.next_multiple_of(COPY_STEP);
+            copy_bytes += copy.shader_buffer().size;
         }
     }
     if alive == 0 && counts.iter().all(|&amount| amount == 0) {
         return;
     }
     let at = |what: Counted| counts[what as usize];
+    let [card, pc] = [SHELVES[0].figures(), SHELVES[1].figures()];
     tracing::info!(
         target: "d3d12",
         alive,
         kib = bytes >> 10,
         copies,
         copy_kib = copy_bytes >> 10,
+        shelf_buffers = card[0] + pc[0],
+        shelf_kib = (card[1] + pc[1]) >> 10,
+        shelf_resting_kib = (card[2] + pc[2]) >> 10,
         taken = at(Counted::Taken),
         taken_kib = at(Counted::TakenBytes) >> 10,
         ring_members = at(Counted::RingMembers),

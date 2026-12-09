@@ -2191,7 +2191,7 @@ fn fills_flights_write_are_done_on_the_card() {
         let (offset, place) = (64_u64 << 10, 0x300_u64);
         let mut list = HostList::fresh(host).unwrap();
         list.declare_written(&copy, base + offset, 64 << 10);
-        let upload = written_by_card(&list, &card.card.resource, offset + place, 0x3C);
+        let upload = written_by_card(&list, &card.card, offset + place, 0x3C);
         submit_alone(host, list);
         let started = Instant::now();
         let mut list = HostList::fresh(host).unwrap();
@@ -2276,7 +2276,7 @@ fn read_waits_wait_before_their_own_list() {
         let (offset, place) = (64_u64 << 10, 0x300_u64);
         let mut list = HostList::fresh(host).unwrap();
         list.declare_written(&copy, base + offset, 64 << 10);
-        let upload = written_by_card(&list, &card.card.resource, offset + place, 0x3C);
+        let upload = written_by_card(&list, &card.card, offset + place, 0x3C);
         submit_alone(host, list);
         let early = memory + (128 << 10);
         let watchdog = std::thread::spawn(move || {
@@ -2417,7 +2417,7 @@ fn groups_that_cannot_go_wait_in_their_lists() {
         let (offset, place) = (64_u64 << 10, 0x300_u64);
         let mut list = HostList::fresh(host).unwrap();
         list.declare_written(&copy, base + offset, 64 << 10);
-        let upload = written_by_card(&list, &card.card.resource, offset + place, 0x3C);
+        let upload = written_by_card(&list, &card.card, offset + place, 0x3C);
         submit_alone(host, list);
         let watchdog = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(500));
@@ -2525,7 +2525,7 @@ fn fills_behind_copies_in_lists_read_their_sources() {
         let (offset, place, target) = (64_u64 << 10, 0x300_u64, 0x1000_u64);
         let mut list = HostList::fresh(host).unwrap();
         list.declare_written(&copy, base + offset, 64 << 10);
-        let upload = written_by_card(&list, &card.card.resource, offset + place, 0x3C);
+        let upload = written_by_card(&list, &card.card, offset + place, 0x3C);
         submit_alone(host, list);
         let started = Instant::now();
         let mut list = HostList::fresh(host).unwrap();
@@ -2622,7 +2622,7 @@ fn fills_rounded_up_behind_copies_read_their_sources() {
         let (offset, place, target) = (64_u64 << 10, 0x300_u64, 0x1000_u64);
         let mut list = HostList::fresh(host).unwrap();
         list.declare_written(&copy, base + offset, 64 << 10);
-        let upload = written_by_card(&list, &card.card.resource, offset + place, 0x3C);
+        let upload = written_by_card(&list, &card.card, offset + place, 0x3C);
         submit_alone(host, list);
         let started = Instant::now();
         let mut list = HostList::fresh(host).unwrap();
@@ -2710,7 +2710,7 @@ fn copies_in_lists_leave_title_memory_to_their_landing() {
         let (offset, place, target) = (64_u64 << 10, 0x300_u64, 0x1000_u64);
         let mut list = HostList::fresh(host).unwrap();
         list.declare_written(&copy, base + offset, 64 << 10);
-        let upload = written_by_card(&list, &card.card.resource, offset + place, 0x3C);
+        let upload = written_by_card(&list, &card.card, offset + place, 0x3C);
         submit_alone(host, list);
         let started = Instant::now();
         let mut list = HostList::fresh(host).unwrap();
@@ -2805,7 +2805,7 @@ fn title_copies_flights_reach_are_done_on_the_card() {
         let (offset, place, target) = (64_u64 << 10, 0x300_u64, 0x1000_u64);
         let mut list = HostList::fresh(host).unwrap();
         list.declare_written(&copy, base + offset, 64 << 10);
-        let upload = written_by_card(&list, &card.card.resource, offset + place, 0x3C);
+        let upload = written_by_card(&list, &card.card, offset + place, 0x3C);
         submit_alone(host, list);
         let started = Instant::now();
         let mut list = HostList::fresh(host).unwrap();
@@ -2913,7 +2913,7 @@ fn steps_take_the_copy_flights_write_through() {
         });
         let mut list = HostList::fresh(host).unwrap();
         list.declare_written(&outer, base + offset, inner_length);
-        let upload = written_by_card(&list, &card.card.resource, offset + place, 0x3C);
+        let upload = written_by_card(&list, &card.card, offset + place, 0x3C);
         submit_alone(host, list);
         let started = Instant::now();
         let mut list = HostList::fresh(host).unwrap();
@@ -3008,8 +3008,8 @@ fn steps_take_fills_piece_by_piece() {
         list.declare_written(&one, first, small);
         list.declare_written(&two, second, small);
         let uploads = (
-            written_by_card(&list, &one_card.card.resource, 0, 0x3C),
-            written_by_card(&list, &two_card.card.resource, 0, 0x4D),
+            written_by_card(&list, &one_card.card, 0, 0x3C),
+            written_by_card(&list, &two_card.card, 0, 0x4D),
         );
         submit_alone(host, list);
         let started = Instant::now();
@@ -3119,7 +3119,7 @@ fn fills_over_takes_read_their_copies() {
     if let (true, Some(copy)) = (took, copy) {
         crate::memory::uploaded::send(host);
         let list = HostList::fresh(host).unwrap();
-        let upload = written_by_card(&list, &copy.shader_buffer().resource, 0x100, 0x3C);
+        let upload = written_by_card(&list, copy.shader_buffer(), 0x100, 0x3C);
         submit_alone(host, list);
         flights::drain();
         flights::force_stage(2);
@@ -3200,7 +3200,7 @@ fn read_locks_bring_takes_bytes_back_and_take_them_out() {
     if let (true, Some(copy)) = (took, copy) {
         crate::memory::uploaded::send(host);
         let list = HostList::fresh(host).unwrap();
-        let upload = written_by_card(&list, &copy.shader_buffer().resource, 0x100, 0x3C);
+        let upload = written_by_card(&list, copy.shader_buffer(), 0x100, 0x3C);
         submit_alone(host, list);
         flights::drain();
         drop(upload);
@@ -3265,16 +3265,11 @@ fn fills_over_the_owned_pool_read_its_copies() {
     let copy = crate::memory::table::find(host, at + 0x1_0000, 0x2_0000);
     if let Some(copy) = copy.filter(|copy| copy.is_fed()) {
         let list = HostList::fresh(host).unwrap();
-        let mut written = vec![written_by_card(
-            &list,
-            &copy.shader_buffer().resource,
-            0x100,
-            0x3C,
-        )];
+        let mut written = vec![written_by_card(&list, copy.shader_buffer(), 0x100, 0x3C)];
         for line in 1..16 {
             written.push(written_by_card(
                 &list,
-                &copy.shader_buffer().resource,
+                copy.shader_buffer(),
                 0x100 + line * 16,
                 0x47,
             ));
@@ -3359,7 +3354,7 @@ fn windows_over_takes_take_their_copies_bytes() {
     if let (true, Some(take), Some(window)) = (took, take, window.filter(|copy| !copy.is_fed())) {
         crate::memory::uploaded::send(host);
         let list = HostList::fresh(host).unwrap();
-        let upload = written_by_card(&list, &take.shader_buffer().resource, 0x100, 0x3C);
+        let upload = written_by_card(&list, take.shader_buffer(), 0x100, 0x3C);
         submit_alone(host, list);
         crate::list::flights::drain();
         let back =
@@ -3390,12 +3385,13 @@ fn windows_over_takes_take_their_copies_bytes() {
     let _ = unsafe { ravana_sys::vm::free(memory, 0, 0x8000) };
 }
 
-/// Records into `list` a copy of 16 bytes of `byte` to `at` in `card`, as a
-/// shader of the list would write them: the upload buffer they come from,
-/// held until the list has run.
+/// Records into `list` a copy of 16 bytes of `byte` to `at` in `card`, a
+/// piece of a shelf's buffer from its start there, as a shader of the list
+/// would write them: the upload buffer they come from, held until the list
+/// has run.
 fn written_by_card(
     list: &crate::list::host::HostList,
-    card: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+    card: &crate::memory::factory::Buffer,
     at: u64,
     byte: u8,
 ) -> crate::memory::factory::Buffer {
@@ -3405,7 +3401,7 @@ fn written_by_card(
     unsafe { into.write_bytes(byte, 16) };
     unsafe {
         list.list()
-            .CopyBufferRegion(card, at, &upload.resource, 0, 16);
+            .CopyBufferRegion(&card.resource, card.at + at, &upload.resource, 0, 16);
     }
     upload
 }

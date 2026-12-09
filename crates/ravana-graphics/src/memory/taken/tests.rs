@@ -225,7 +225,7 @@ fn taken_buffers_go_up_from_initial_data_and_at_each_close() {
     let page = crate::memory::table::find(host, at, crate::memory::address::PAGE).unwrap();
     assert!(std::sync::Arc::ptr_eq(&copy, &page));
     crate::memory::uploaded::send(host);
-    let read = read_back(host, &copy.shader_buffer().resource, 0x2000);
+    let read = read_back(host, copy.shader_buffer(), 0x2000);
     assert!(read.iter().all(|&byte| byte == 0x51));
     let mut list = crate::list::host::HostList::fresh(host).unwrap();
     list.refresh(&copy, at, 16);
@@ -235,12 +235,12 @@ fn taken_buffers_go_up_from_initial_data_and_at_each_close() {
     assert!(ravana_sys::safe::write(memory + 0x100, &[0x62; 0x100]));
     assert!(unlocking(&lock(made, 2)));
     crate::memory::uploaded::send(host);
-    let read = read_back(host, &copy.shader_buffer().resource, 0x2000);
+    let read = read_back(host, copy.shader_buffer(), 0x2000);
     assert!(read.iter().all(|&byte| byte == 0x51));
     assert!(locked(&lock(made, 2)));
     assert!(unlocking(&lock(made, 2)));
     crate::memory::uploaded::send(host);
-    let read = read_back(host, &copy.shader_buffer().resource, 0x2000);
+    let read = read_back(host, copy.shader_buffer(), 0x2000);
     assert!(read[..0x100].iter().all(|&byte| byte == 0x51));
     assert!(read[0x100..0x200].iter().all(|&byte| byte == 0x62));
     assert!(read[0x200..].iter().all(|&byte| byte == 0x51));
@@ -252,7 +252,7 @@ fn taken_buffers_go_up_from_initial_data_and_at_each_close() {
 /// a list run at once.
 fn read_back(
     host: &crate::host::Host,
-    resource: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+    buffer: &crate::memory::factory::Buffer,
     bytes: u64,
 ) -> Vec<u8> {
     use crate::memory::factory::{Kind, make};
@@ -260,7 +260,7 @@ fn read_back(
     let mut list = crate::list::host::HostList::fresh(host).unwrap();
     unsafe {
         list.list()
-            .CopyBufferRegion(&back.resource, 0, resource, 0, bytes);
+            .CopyBufferRegion(&back.resource, 0, &buffer.resource, buffer.at, bytes);
     }
     assert!(list.close().is_ok());
     assert!(host.run_now(&[list.command_list()]).is_ok());
