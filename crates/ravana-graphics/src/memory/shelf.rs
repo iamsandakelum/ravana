@@ -1,9 +1,11 @@
 //! Small copies cut from shared buffers, unless `RAVANA_SMALL_COPIES=0`.
-//! A copy of a buffer object (`super::uploaded`) was a buffer of its own,
-//! and the card takes a buffer's memory in steps of 64 KiB: in play 2,965
-//! objects' copies held 72 MiB in 240 MiB. A copy of 512 KiB or less is
-//! now a piece of a 4 MiB buffer of its shelf instead, its bytes rounded up
-//! to 256, a constant view's step, and its start a multiple of 1,536: so a
+//! A copy of a buffer object (`super::uploaded`) or of a buffer taken as
+//! the card's (`super::taken`) was a buffer of its own, and the card takes
+//! a buffer's memory in steps of 64 KiB: in play 2,965 objects' copies
+//! held 72 MiB in 240 MiB and 3,316 takes' copies 270 MiB in 463 MiB. A
+//! copy of 512 KiB or less is now a piece of a 4 MiB buffer of its shelf
+//! instead, its bytes rounded up to 256, a constant view's step, and its
+//! start a multiple of 1,536: so a
 //! placed footprint's 512 bytes, a constant view's 256, a raw view's 16 and
 //! a typed view's element, twelve bytes at the widest that is no power of
 //! two, fall where they fell in a buffer of its own. The last 64 KiB of
@@ -46,6 +48,12 @@ const STEP: u64 = 256;
 /// Whether small copies are cut from shelves: `RAVANA_SMALL_COPIES`, on
 /// unless 0.
 static ON: Flag = Flag::new("RAVANA_SMALL_COPIES", Rule::OnUnlessZero);
+
+/// Whether a copy of `length` bytes is cut from a shelf: small copies on,
+/// and from one byte to 512 KiB.
+pub fn takes(length: u64) -> bool {
+    ON.on() && length != 0 && length <= MOST
+}
 
 /// Buffers of one kind that small copies are cut from.
 #[derive(Debug)]
@@ -151,7 +159,7 @@ impl Shelf {
     /// where no buffer can be made: the caller then makes its own.
     #[track_caller]
     pub fn cut(&'static self, host: &Host, length: u64) -> Option<(Buffer, bool)> {
-        if !ON.on() || length == 0 || length > MOST {
+        if !takes(length) {
             return None;
         }
         let len = length.next_multiple_of(STEP);
