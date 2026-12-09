@@ -201,6 +201,8 @@ pub fn lower_switches(read: impl Fn(&str) -> Option<String>) -> LowerSwitches {
         handles_once: read("RAVANA_HANDLES_ONCE").as_deref() != Some("0"),
         counted_loops: read("RAVANA_COUNTED_LOOPS").as_deref() != Some("0"),
         lane_split: read("RAVANA_LANE_SPLIT").as_deref() != Some("0"),
+        byte_moves: read("RAVANA_BYTE_MOVES").as_deref() != Some("0"),
+        lds_allocation: read("RAVANA_LDS_ALLOCATION").as_deref() != Some("0"),
         lds_inside: read("RAVANA_LDS_INSIDE").as_deref() != Some("0"),
         amd: AMD_SWITCHES
             .iter()

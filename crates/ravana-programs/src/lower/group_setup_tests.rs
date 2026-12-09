@@ -309,7 +309,7 @@ fn container(setup: Setup, on: bool) -> Vec<u8> {
 /// The switch changes the set-up by the first thread alone, and nothing
 /// where the place tested leaves out an axis of more than one thread, the
 /// dwords stored are no constants, the place is tested against 1 or the
-/// dwords lie past the program's LDS.
+/// dwords lie past the LDS the console allocates the program.
 #[test]
 fn only_the_first_threads_own_set_up_changes() {
     for setup in groups() {
@@ -330,7 +330,7 @@ fn only_the_first_threads_own_set_up_changes() {
             ..two_axes
         },
         Setup {
-            base: 4 * two_axes.count(),
+            base: program(two_axes).lds_allocated(),
             ..two_axes
         },
     ];

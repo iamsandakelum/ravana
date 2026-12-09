@@ -31,7 +31,7 @@ pub(crate) enum Row {
 impl Row {
     /// Every row, top to bottom: the settings, then the BCPack tables, as a
     /// start needs them, then the downloads.
-    pub(crate) const ALL: [Self; 21] = [
+    pub(crate) const ALL: [Self; 22] = [
         Self::Setting(Setting::Preset),
         Self::Setting(Setting::Upscaling),
         Self::Setting(Setting::DlssModel),
@@ -44,6 +44,7 @@ impl Row {
         Self::Setting(Setting::Resolution),
         Self::Setting(Setting::RefreshRate),
         Self::Setting(Setting::Output),
+        Self::Setting(Setting::Hud),
         Self::Setting(Setting::Textures),
         Self::Setting(Setting::CardMemory),
         Self::Setting(Setting::DarkAreas),
@@ -259,6 +260,7 @@ pub(crate) mod tests {
     use ravana_core::display::{DisplayMode, FrameRate, Vrr};
     use ravana_core::graphics::Graphics;
     use ravana_core::monitor::{Mode, Monitor, MonitorId};
+    use ravana_core::output::Hud;
     use ravana_core::settings::Change;
     use ravana_core::{Config, Console, Output};
 
@@ -278,6 +280,7 @@ pub(crate) mod tests {
             source: None,
             console: Console::SeriesX,
             output: Output::Auto,
+            hud: Hud::Wide,
             graphics: Graphics::default(),
             display: DisplayMode::Fullscreen,
             monitor: None,
@@ -345,7 +348,7 @@ pub(crate) mod tests {
         )
     }
 
-    /// A made-up monitor of 3440x1440 at 100 Hz on a port of the RTX card,
+    /// A made-up monitor of 3440x1440 at 100 Hz on a connector of the RTX card,
     /// to the panel's right.
     pub(crate) fn studio() -> Monitor {
         monitor(
@@ -365,7 +368,7 @@ pub(crate) mod tests {
         )
     }
 
-    /// A made-up monitor of 1920x1080 at 75 Hz on a port of the Intel
+    /// A made-up monitor of 1920x1080 at 75 Hz on a connector of the Intel
     /// graphics, to the panel's left.
     pub(crate) fn desk() -> Monitor {
         monitor(
@@ -478,7 +481,7 @@ pub(crate) mod tests {
             assert_eq!(step(row, &mut config, at, true), NONE, "{row:?}");
         }
         assert_eq!(config, before);
-        assert_eq!(reset(&mut config).len(), 16);
+        assert_eq!(reset(&mut config).len(), 17);
     }
 
     /// The BCPack tables' row reads ready with what they are once they are

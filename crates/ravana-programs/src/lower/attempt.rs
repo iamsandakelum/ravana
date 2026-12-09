@@ -14,6 +14,7 @@ use super::halves::{
     HALF, Halves, Numbers, Pairs, WIDE, WaveBases, Weighed, decide, reserve_bases,
 };
 use super::joined::IndexJoin;
+use super::lds::lds_reach;
 use super::operand::Unchosen;
 use super::options::{AmdForms, HostFacts, LowerModes, LowerSwitches};
 use super::order::{LdsOrder, lds_order, orders};
@@ -1008,13 +1009,14 @@ impl Laid {
         let alike = alike_reads(prepared, input.switches.firstlane_alike);
         let console_lanes = native.stage == Stage::Cs && (held || reads_console(prepared, &alike));
         let lone = console_lanes && !held && ir.wave64 && !reads_wide_lanes(prepared);
-        if native.lds_bytes >= 4 {
+        let title_lds = lds_reach(native, input.switches);
+        if title_lds >= 4 {
             let own = input
                 .modes
                 .own_barriers
                 .filter(|_| input.modes.local)
                 .unwrap_or(u32::MAX);
-            out.reserve_shared((native.lds_bytes / 4).min(own));
+            out.reserve_shared((title_lds / 4).min(own));
         }
         let unlabelled = group.filter(|_| !console_lanes || lone);
         let mut exchanges = reserve_exchanges(out, (ir, lanes, defs), unlabelled);
@@ -1191,7 +1193,7 @@ fn waves(
     let (ir, lanes) = (&input.prepared.program, &input.prepared.lanes);
     let mut ops = ir.blocks.iter().flat_map(|block| &block.ops);
     let compute = native.stage == Stage::Cs;
-    let shares = native.lds_bytes >= 4 && ops.clone().any(orders);
+    let shares = lds_reach(native, input.switches) >= 4 && ops.clone().any(orders);
     let one_wave = compute && ir.wave64 && threads <= WIDE && shares;
     let mut wave = if ir.wave64 { WIDE } else { CONSOLE_WAVE };
     let mut halves = None;

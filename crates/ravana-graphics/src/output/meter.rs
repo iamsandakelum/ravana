@@ -1,10 +1,11 @@
 //! The frame meter (spec 03 3.16, spec 04 3.11.7). Each present is counted
 //! with the milliseconds since the one before. Once a second has passed
-//! the meter speaks: the frames presented with their rate and times, what
-//! a frame cost, its preparing in parts, then the line each other part of
-//! the runtime gives for the second, with its longer line every five
-//! seconds; and the window's
-//! caption follows the frame rate. The lines are written as the old
+//! the meter speaks: the frames presented with their rate and times and
+//! the card's clocks, heat and power as its driver last told them
+//! ([`super::card_state`]), what a frame cost, its preparing in parts,
+//! then the line each other part of the runtime gives for the second,
+//! with its longer line every five seconds; and the window's caption
+//! follows the frame rate. The lines are written as the old
 //! runtime's heartbeat is, a message and named figures. Every present the
 //! title makes is counted, whether a picture shows or not, so the frame
 //! rate is the title's own.
@@ -344,10 +345,11 @@ fn state_sets(frames: u64) -> [f64; 4] {
     sets
 }
 
-/// Speaks `second`: its frame times and frame rate with what its
-/// submissions cost a frame and their preparing in parts, handed to
-/// Ravana's panels too while one shows, then every other part's line, and
-/// parks the caption of `window` (an address; 0 for none).
+/// Speaks `second`: its frame times and frame rate with the card's last
+/// reading, what its submissions cost a frame and their preparing in
+/// parts, handed to Ravana's panels too while one shows, then every other
+/// part's line, and parks the caption of `window` (an address; 0 for
+/// none).
 pub fn speak(second: &Second, window: usize) {
     let mut figures = FIGURES
         .lock()
@@ -360,6 +362,7 @@ pub fn speak(second: &Second, window: usize) {
     }
     let times = &second.times;
     let sets = state_sets(second.presents);
+    let card = super::card_state::told(super::card_state::latest());
     tracing::info!(
         target: "frame_times",
         frames = times.frames,
@@ -370,6 +373,12 @@ pub fn speak(second: &Second, window: usize) {
         frame_ms_max = format_args!("{:.1}", times.longest),
         over_50_ms = times.over_50,
         over_100_ms = times.over_100,
+        gpu_mhz = %card.clock,
+        gpu_memory_mhz = %card.memory_clock,
+        gpu_c = %card.celsius,
+        gpu_w = %card.watts,
+        gpu_limit_w = %card.limit,
+        gpu_held = %card.held,
         "frames presented"
     );
     tracing::info!(

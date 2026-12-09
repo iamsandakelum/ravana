@@ -25,6 +25,11 @@ const LDS_BYTES: u32 = 512;
 /// The second block of VGPRs stored.
 const SECOND: u32 = STORED + 4;
 
+/// The bytes of group memory the shadow-mask denoiser's record names,
+/// short of the 512-byte granule the console allocates and its code
+/// reaches into.
+const RECORDED: u32 = 88;
+
 /// The third block of VGPRs stored.
 const THIRD: u32 = 16;
 
@@ -512,4 +517,78 @@ fn known_places_are_on_unless_switched_off() {
     assert!(lower_switches(|_| None).lds_inside);
     let off = lower_switches(|name| (name == "RAVANA_LDS_INSIDE").then(|| String::from("0")));
     assert!(!off.lds_inside);
+}
+
+/// A compute program's group memory is its allocation in 512-byte
+/// granules, never less than its record names.
+#[test]
+fn allocations_round_to_granules() {
+    let mut native = program(&[], &[STORED]);
+    let cases = [
+        (0, 0),
+        (RECORDED, LDS_BYTES),
+        (LDS_BYTES, LDS_BYTES),
+        (513, 1024),
+    ];
+    for (recorded, allocated) in cases {
+        native.lds_bytes = recorded;
+        assert_eq!(native.lds_allocated(), allocated, "{recorded}");
+    }
+}
+
+/// A compute program whose record names fewer bytes of group memory than
+/// the console allocates, 88 as the shadow-mask denoiser's: each lane
+/// writes its value 88 bytes in plus its dword, past the record's bytes but
+/// inside the 512-byte granule, and after a barrier reads its own and its
+/// neighbour's back, and its own 512 bytes in, past the allocation, as 0;
+/// with the switch off every place past the record's bytes reads 0 and
+/// takes no write, as before.
+#[test]
+fn group_memory_reaches_the_allocation() {
+    let body = [
+        vec![
+            byte_of_lane(),
+            vop2("v_add_nc_u32", OTHER, int(4), BYTE),
+            vop2("v_and_b32", OTHER, LITERAL, OTHER),
+            0x7F,
+        ],
+        data_share("ds_write_b32", [0, BYTE], [VALUE, 0], RECORDED),
+        vec![sopp("s_barrier", 0)],
+        data_share("ds_read_b32", [STORED, BYTE], [0, 0], RECORDED),
+        data_share("ds_read_b32", [STORED + 1, OTHER], [0, 0], RECORDED),
+        data_share("ds_read_b32", [STORED + 2, BYTE], [0, 0], LDS_BYTES),
+    ]
+    .concat();
+    let mut native = program(&body, &[STORED]);
+    native.lds_bytes = RECORDED;
+    let lanes = lanes();
+    for allocated in [true, false] {
+        let switches = LowerSwitches {
+            lds_allocation: allocated,
+            ..LowerSwitches::default()
+        };
+        let output = validated_with(&native, HostFacts::default(), switches);
+        for mut gpu in gpus() {
+            let ran = lanes_ran(&mut gpu, &output, [0; 4], &lanes, 1);
+            for (got, lane) in ran.iter().zip(0..) {
+                let next = (lane + 1) % LANES;
+                let want = if allocated {
+                    [value(lane), value(next), 0, 0]
+                } else {
+                    [0; 4]
+                };
+                assert_eq!(got, &want, "allocated {allocated}, lane {lane}");
+            }
+        }
+    }
+}
+
+/// Group memory reaches the console's allocation unless
+/// `RAVANA_LDS_ALLOCATION` is `0`.
+#[test]
+fn allocation_reach_is_on_unless_switched_off() {
+    assert!(LowerSwitches::default().lds_allocation);
+    assert!(lower_switches(|_| None).lds_allocation);
+    let off = lower_switches(|name| (name == "RAVANA_LDS_ALLOCATION").then(|| String::from("0")));
+    assert!(!off.lds_allocation);
 }

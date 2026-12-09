@@ -2188,7 +2188,7 @@ mod tests {
 │   resolution          auto · 2560x1600             │   AMD FSR Quality            1696x1056 · 44% of the pixels   │
 │   refresh rate        auto · 240 Hz                │   AMD FSR Balanced           1504x928 · 34% of the pixels    │
 │   output              auto · 2560x1600             │   AMD FSR Performance        1280x800 · 25% of the pixels    │
-│   and 9 more                                       │   AMD FSR Ultra Performance  848x528 · 11% of the pixels     │
+│   and 10 more                                      │   AMD FSR Ultra Performance  848x528 · 11% of the pixels     │
 ├────────────────────────────────────────────────────┴──────────────────────────────────────────────────────────────┤
 │ DLSS draws the scene smaller and NVIDIA's model rebuilds the detail at the output's size; the game's own upscaler │
 │ is the one the console uses.                                                                                      │
@@ -2218,7 +2218,7 @@ mod tests {
 │   monitor             NE160QDM-NZC                 │   AMD FSR Native AA          2560x1600 │
 │   resolution          auto · 2560x1600             │   AMD FSR Quality            1696x1056 │
 │   refresh rate        auto · 240 Hz                │   AMD FSR Balanced           1504x928  │
-│   and 10 more                                      │   and 2 more                           │
+│   and 11 more                                      │   and 2 more                           │
 ├────────────────────────────────────────────────────┴────────────────────────────────────────┤
 │ DLSS draws the scene smaller and NVIDIA's model rebuilds the detail at the output's size;   │
 │ the game's own upscaler is the one the console uses.                                        │
@@ -2582,7 +2582,7 @@ mod tests {
     /// lines, the one line of facts in the title's section at 23, with the
     /// band and what the row is by default at 24, then with a rule of their
     /// own two lines of facts at 25, three at 26 and all four from 27, the
-    /// band and the default again from 28, the whole list from 40, then the
+    /// band and the default again from 28, the whole list from 41, then the
     /// newest saves a line each, after which the frame ends at its last row.
     /// On a lower console the list scrolls around the row chosen, the keys
     /// stay, and the credits go only below nine lines.
@@ -2600,8 +2600,8 @@ mod tests {
             let shows = |text: &str| lines.iter().any(|line| line.starts_with(text));
             let has = |text: &str| lines.iter().any(|line| line.contains(text));
             let height = match room {
-                41 => 40,
-                46.. => 45,
+                42 => 41,
+                47.. => 46,
                 _ => room,
             };
             assert_eq!(lines.len(), height, "{room}: {lines:#?}");
@@ -2610,8 +2610,8 @@ mod tests {
                 23 => (1, false, false, 0),
                 24 => (1, true, true, 0),
                 25..=27 => (room - 23, false, false, 0),
-                28..=41 => (4, true, true, 0),
-                42..=45 => (4, true, true, room - 41),
+                28..=42 => (4, true, true, 0),
+                43..=46 => (4, true, true, room - 42),
                 _ => (4, true, true, 4),
             };
             let seen = facts.iter().filter(|fact| shows(fact)).count();
@@ -2639,7 +2639,7 @@ mod tests {
                 assert_eq!(has("Released under"), room >= 9, "{room}");
                 assert_eq!(
                     has(" more"),
-                    room == 8 || (10..40).contains(&room),
+                    room == 8 || (10..41).contains(&room),
                     "{room}: {lines:#?}"
                 );
             }
@@ -3063,9 +3063,9 @@ mod tests {
 │ game      D:\\Games\\MyDump                            backups   6 backups · last made today 13:50                  │
 │ settings  %LOCALAPPDATA%\\Ravana\\ravana.toml          logs      last start today 14:02 · 2 warnings                │
 ├────────────────────────────────────────────────────┬──────────────────────────────────────────────────────────────┤
-│   and 10 more above                                │ get FSR                                   AMD FSR SDK v2.4.0 │
-│   refresh rate        auto · 240 Hz                │ Enter fetches FSR                                            │
-│   output              auto · 2560x1600             │ · about 83 MB from AMD's GitHub                              │
+│   and 11 more above                                │ get FSR                                   AMD FSR SDK v2.4.0 │
+│   output              auto · 2560x1600             │ Enter fetches FSR                                            │
+│   HUD and menus       wide · to the edges          │ · about 83 MB from AMD's GitHub                              │
 │   textures            auto · on demand             │ · every file checked by AMD's signature                      │
 │   card memory         auto · 8 GB on this card     │ · kept in Ravana's data folder                               │
 │   dark areas          0.8 · Ravana's default       │ · then back here saying what was kept                        │

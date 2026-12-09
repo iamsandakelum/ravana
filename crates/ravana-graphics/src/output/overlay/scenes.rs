@@ -3,11 +3,13 @@
 //! most of each frame, on the reference laptop, its card's memory over its
 //! budget, with every figure the lines tell filled in: the line's thread by
 //! kind, the questions asked ahead, the two queues, the sends ahead, the
-//! holds, the scratch slots, the clamps' buffers, the work off the line
-//! and the ray-tracing structures built on the host.
+//! holds, the scratch slots, the clamps' buffers, the work off the line,
+//! the ray-tracing structures built on the host and the card's clocks,
+//! heat and power, held down by all three of the driver's reasons.
 
 use ravana_sys::machine::Modules;
 use ravana_sys::memory::MemoryStatus;
+use ravana_sys::nvml::{Reading, Reasons};
 
 use super::extended::{self, Line, PART_NAMES, Second};
 use super::figures::{Figures, Lists, Machine, Memory, Pool, Preparing};
@@ -17,8 +19,8 @@ use super::screen::Screen;
 use super::sheets::Output;
 use super::status::{self, History, Sources};
 use super::told::{
-    Asked, Detail, Holds, KeptHeaps, Landings, Pacing, Passes, Queues, Rays, Relay, Scratch, Sends,
-    Staged, Standing, States, Sweep, Told, Watch,
+    Asked, Closes, Console, Detail, Drops, Holds, KeptHeaps, Landings, Pacing, Passes, Queued,
+    Queues, Rays, Relay, Scratch, Sends, Staged, Standing, States, Sweep, Told, Watch,
 };
 use crate::output::costs::{PARTS, Part};
 use crate::output::shapes::{Plane, Shapes};
@@ -72,8 +74,8 @@ pub(super) fn second() -> Second {
 /// What the lines beside the meter's told: most spans covered by the
 /// questions asked ahead, a fifth of the runs on the second queue, a
 /// hold's workers making pipelines, slots on their old pictures, streamed
-/// textures a level down for the card's memory, and the structures' cost
-/// learnt past their estimate.
+/// textures a level down for the card's memory, the structures' cost
+/// learnt past their estimate, and a few console instructions emulated.
 pub(super) const fn told() -> Told {
     Told {
         asked: Some(Asked {
@@ -99,6 +101,9 @@ pub(super) const fn told() -> Told {
         standing: Some(Standing {
             shown: 0.0,
             made_again: 2.1,
+            blank: 0.0,
+            blank_most: 0.0,
+            blank_tokens: 0.0,
         }),
         staged: Some(Staged {
             made: 3.0,
@@ -118,19 +123,15 @@ pub(super) const fn told() -> Told {
             slots: 45_757.0,
             everywhere: 0.4,
         }),
+        closes: Some(told_closes()),
+        queued: Some(told_queued()),
         landings: Some(Landings {
             count: 20.4,
             ms: 1.3,
             closes: 17.2,
             close_ms: 0.4,
         }),
-        relay: Some(Relay {
-            landing: 2.4,
-            lag: 0.3,
-            crowded: 0.0,
-            sweep: 0.0,
-            to_free: 214.0,
-        }),
+        relay: Some(told_relay()),
         sweep: Some(Sweep {
             sweeps: 2.0,
             each: 9.8,
@@ -149,6 +150,14 @@ pub(super) const fn told() -> Told {
             below: 1.0,
             earned: 430.0,
         }),
+        drops: Some(Drops {
+            ahead: 12.0,
+            left: 0.0,
+        }),
+        console: Some(Console {
+            faults: 4.2,
+            ms: 0.03,
+        }),
         rays: Some(Rays {
             learnt: 1.42,
             slow: 2,
@@ -158,6 +167,39 @@ pub(super) const fn told() -> Told {
         }),
         workers: 16,
         second_queue: true,
+    }
+}
+
+/// The write-lock closes in the preview: about seventy a frame, handed to
+/// the helpers.
+const fn told_closes() -> Closes {
+    Closes {
+        aside: 68.2,
+        helper_ms: 6.1,
+        game_ms: 0.4,
+        line_ms: 0.6,
+    }
+}
+
+/// The lists queued a frame in the preview, by kind, and the queue calls.
+const fn told_queued() -> Queued {
+    Queued {
+        all: 236.4,
+        title: 151.5,
+        leads: 49.3,
+        calls: 32.3,
+        call_ms: 0.8,
+    }
+}
+
+/// The relay's landing figures in the preview.
+const fn told_relay() -> Relay {
+    Relay {
+        landing: 2.4,
+        lag: 0.3,
+        crowded: 0.0,
+        sweep: 0.0,
+        to_free: 214.0,
     }
 }
 
@@ -214,6 +256,21 @@ pub(super) fn figures() -> Figures {
         left: 0,
         warming: None,
         screen: Some(screen()),
+        card_state: Some(card_state()),
+    }
+}
+
+/// The card at a hot moment: its clock at 2130 MHz and its memory's at
+/// 12001, 87 degrees, at its 115 W limit, its clocks held for power, for
+/// heat and by the hardware's slowdown.
+pub(super) const fn card_state() -> Reading {
+    Reading {
+        clock: Some(2_130),
+        memory_clock: Some(12_001),
+        celsius: Some(87),
+        milliwatts: Some(115_000),
+        limit_milliwatts: Some(115_000),
+        reasons: Some(Reasons(0x4 | 0x8 | 0x20)),
     }
 }
 
@@ -318,6 +375,7 @@ pub(super) fn more_beside(beside: &[String]) -> Panel {
         told: told(),
         screen: Some(screen()),
         output: Some((2_560, 1_600)),
+        card_state: Some(card_state()),
     };
     extended::panel(&figures, beside)
 }

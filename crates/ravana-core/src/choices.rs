@@ -18,6 +18,7 @@ use crate::graphics::{
     VRAM_LIMIT_LEAST, VRAM_LIMIT_MOST, VramLimit, auto_model, auto_upscaling,
 };
 use crate::monitor::{Mode, Monitor, Resolution, Wanted, resolve};
+use crate::output::{Hud, same_shape};
 use crate::panel;
 use crate::routes::{self, Route, Routes};
 use crate::settings::{Change, quoted};
@@ -43,6 +44,13 @@ const FULL_SCREEN_ONLY: &str = "only in full screen";
 
 /// [`FULL_SCREEN_ONLY`] made short, for a list of settings.
 const FULL_SCREEN_ONLY_BRIEF: &str = "full screen only";
+
+/// What the HUD's setting reads on a 16:9 output, where both of its values
+/// are the same, in place of what it comes to.
+const SIXTEEN_NINE_SAME: &str = "the same on a 16:9 output";
+
+/// [`SIXTEEN_NINE_SAME`] made short, for a list of settings.
+const SIXTEEN_NINE_SAME_BRIEF: &str = "same at 16:9";
 
 /// What the value the game gives a setting on its own reads, while it is
 /// not known.
@@ -98,6 +106,8 @@ pub enum Setting {
     RefreshRate,
     /// The size of the picture the game makes.
     Output,
+    /// Where the menus and HUD go on an output of another shape than 16:9.
+    Hud,
     /// How textures come onto the card.
     Textures,
     /// How much of the card's memory Ravana plans for.
@@ -112,7 +122,7 @@ pub enum Setting {
 
 impl Setting {
     /// Every setting, top to bottom.
-    pub const ALL: [Self; 17] = [
+    pub const ALL: [Self; 18] = [
         Self::Preset,
         Self::Upscaling,
         Self::DlssModel,
@@ -125,6 +135,7 @@ impl Setting {
         Self::Resolution,
         Self::RefreshRate,
         Self::Output,
+        Self::Hud,
         Self::Textures,
         Self::CardMemory,
         Self::DarkAreas,
@@ -147,6 +158,7 @@ impl Setting {
             Self::Resolution => "resolution",
             Self::RefreshRate => "refresh rate",
             Self::Output => "output",
+            Self::Hud => "HUD and menus",
             Self::Textures => "textures",
             Self::CardMemory => "card memory",
             Self::DarkAreas => "dark areas",
@@ -192,7 +204,10 @@ impl Setting {
                 "How often the monitor refreshes in full screen. A multiple of 30 shows each frame evenly; other rates want variable refresh."
             }
             Self::Output => {
-                "The size of the picture the game makes. Auto takes the largest of 2160p, 1440p and 1080p that fits the display."
+                "The size of the picture the game makes. Auto takes the display's own size and shape, within 3840x2160's pixels."
+            }
+            Self::Hud => {
+                "Wide lays the radar, the money and the menus out to the picture's own edges on a wider or taller output; 16:9 keeps them in the middle at the console's shape while the view stays wide."
             }
             Self::Textures => {
                 "All keeps every texture whole on the card: the sharpest, for 12 GB cards and up. On demand saves memory, and a texture can blur until its detail arrives."
@@ -235,6 +250,7 @@ impl Setting {
             | Self::Resolution
             | Self::RefreshRate
             | Self::Output
+            | Self::Hud
             | Self::CardMemory
             | Self::DarkAreas
             | Self::Console
@@ -577,11 +593,13 @@ pub fn shown(setting: Setting, config: &Config, context: Context<'_>) -> Shown {
 }
 
 /// Why `setting` does not take effect where it does not, in full and made
-/// short: the refresh rate only in full screen, the dark areas' share only
-/// with ray tracing off.
+/// short: the refresh rate only in full screen, the HUD's place only on an
+/// output of another shape than 16:9, the dark areas' share only with ray
+/// tracing off.
 const fn held_by(setting: Setting) -> (&'static str, &'static str) {
     match setting {
         Setting::RefreshRate => (FULL_SCREEN_ONLY, FULL_SCREEN_ONLY_BRIEF),
+        Setting::Hud => (SIXTEEN_NINE_SAME, SIXTEEN_NINE_SAME_BRIEF),
         _ => (RAYS_ONLY, RAYS_ONLY_BRIEF),
     }
 }
@@ -590,8 +608,8 @@ const fn held_by(setting: Setting) -> (&'static str, &'static str) {
 /// dark areas' fill light stands in for the light the game's rays would
 /// bring where they find nothing, so only with ray tracing off, or on the
 /// shader cores while the game's structures are not built; the refresh
-/// rate only in full screen; every other setting whenever this build has
-/// it.
+/// rate only in full screen; the HUD's place only on an output of another
+/// shape than 16:9; every other setting whenever this build has it.
 pub fn applies(setting: Setting, config: &Config, context: Context<'_>) -> bool {
     match setting {
         Setting::DarkAreas => match config.graphics.ray_tracing {
@@ -600,6 +618,7 @@ pub fn applies(setting: Setting, config: &Config, context: Context<'_>) -> bool 
             RayTracing::Hardware => false,
         },
         Setting::RefreshRate => config.display != DisplayMode::Windowed,
+        Setting::Hud => !sixteen_nine(made(config, context)),
         Setting::Preset
         | Setting::Upscaling
         | Setting::DlssModel
@@ -718,8 +737,16 @@ fn offered(list: Lister<'_>) -> Vec<Choice> {
         Setting::Monitor => monitor_choices(config, list.context),
         Setting::Resolution => resolution_choices(config, list.context),
         Setting::RefreshRate => refresh_choices(config, list.context),
-        Setting::Output => list.of(&Output::ALL, config.output, |copy, value| {
-            copy.output = value;
+        Setting::Output => {
+            let listed = outputs_offered(config, list.context, Output::by_shape());
+            let mut taken = listed.clone();
+            taken.push(config.output);
+            list.listed(&listed, &taken, config.output, |copy, value| {
+                copy.output = value;
+            })
+        }
+        Setting::Hud => list.of(&Hud::ALL, config.hud, |copy, value| {
+            copy.hud = value;
         }),
         Setting::Textures => list.of(
             &TextureDetail::ALL,
@@ -729,7 +756,7 @@ fn offered(list: Lister<'_>) -> Vec<Choice> {
             },
         ),
         Setting::CardMemory => list.of(
-            &card_memory_choices(list.context),
+            &memory_limits_offered(list.context),
             graphics.vram_limit,
             |copy, value| {
                 copy.graphics.vram_limit = value;
@@ -1073,6 +1100,10 @@ pub fn value(setting: Setting, config: &Config, context: Context<'_>) -> Shown {
             DisplayMode::Windowed => Shown::parts("window", &["the desktop around it"], ""),
         },
         Setting::Output => output(config, context),
+        Setting::Hud => match config.hud {
+            Hud::Wide => Shown::parts("wide", &["to the picture's edges"], "to the edges"),
+            Hud::Console => Shown::parts("16:9", &["centred", "the view still wide"], "centred"),
+        },
         Setting::Textures => {
             let on_demand = context.textures_on_demand(graphics.texture_detail);
             match (graphics.texture_detail, context.card_gigabytes()) {
@@ -1129,8 +1160,18 @@ pub fn console_gib(console: Console) -> String {
 }
 
 /// How the output reads, as a start makes it: a Series S and a build Ravana
-/// does not know make their own; auto follows the chosen monitor's mode.
+/// does not know make their own; auto follows the chosen monitor's mode, by
+/// its own shape unless `RAVANA_OUTPUT_SHAPE=0`.
 fn output(config: &Config, context: Context<'_>) -> Shown {
+    output_by(config, context, Output::by_shape())
+}
+
+/// How the output reads with auto following the display's own shape when
+/// `shape` holds: auto as the display's own size, the panel's on the PC's
+/// own, or a size of its shape where its own is too large for the game,
+/// and any size of another shape noted with bars; with `shape` off, auto as
+/// the console's size for the display, as before the display's own shape.
+fn output_by(config: &Config, context: Context<'_>, shape: bool) -> Shown {
     if config.console == Console::SeriesS {
         return Shown::parts(
             "1920x1080",
@@ -1153,16 +1194,116 @@ fn output(config: &Config, context: Context<'_>) -> Shown {
         );
     }
     let display = screen_mode(config, context).0;
+    let made = config.output.resolve_shaped(display, shape);
+    let size = size_words(made);
+    let barred = shape
+        && made
+            .size()
+            .zip(display)
+            .is_some_and(|(made, screen)| !same_shape(made, screen));
     match (config.output, display) {
+        (Output::Auto, Some(screen)) if shape => {
+            let whose = if placement(config, context.monitors)
+                .monitor
+                .is_some_and(|monitor| monitor.id.built_in)
+            {
+                "the panel's"
+            } else {
+                "this display's"
+            };
+            let note = if made.size() == Some(screen) {
+                format!("{size}, {whose} own")
+            } else if barred {
+                format!("{size} for this display")
+            } else {
+                format!("{size}, {whose} shape")
+            };
+            let parts: Vec<&str> = std::iter::once(note.as_str())
+                .chain(barred.then_some(WITH_BARS))
+                .collect();
+            Shown::parts(setting, &parts, size)
+        }
         (Output::Auto, Some(_)) => {
-            let size = size_words(config.output.resolve(display));
             Shown::parts(setting, &[&format!("{size} for this display")], size)
         }
         (Output::Auto, None) => {
             Shown::parts(setting, &["3840x2160: no display was found"], "3840x2160")
         }
+        _ if barred => Shown::new(setting, WITH_BARS),
         _ => Shown::new(setting, ""),
     }
+}
+
+/// What an output of another shape than its display's shows around its
+/// picture.
+const WITH_BARS: &str = "with bars";
+
+/// The fewest lines a size of the display's own shape the output row offers
+/// has: the console's smallest output's.
+const OWN_SIZES_FEWEST_LINES: u32 = 1080;
+
+/// The outputs offered with `config` against `context`, auto following the
+/// display's own shape when `shape` holds: auto, the sizes of the display's
+/// shape the monitor a start goes on lists that the game takes, from 1080
+/// lines up to the display's own and the largest first, then 2160p, 1440p
+/// and 1080p; with `shape` off, or no display known, auto and the three.
+fn outputs_offered(config: &Config, context: Context<'_>, shape: bool) -> Vec<Output> {
+    let console = [Output::P2160, Output::P1440, Output::P1080];
+    let screen = screen_mode(config, context).0;
+    let Some(screen) = screen.filter(|_| shape) else {
+        return Output::ALL.to_vec();
+    };
+    let listed = placement(config, context.monitors)
+        .monitor
+        .map_or_else(Vec::new, |monitor| {
+            monitor
+                .modes
+                .iter()
+                .map(|mode| (mode.width, mode.height))
+                .collect()
+        });
+    let mut own: Vec<(u32, u32)> = std::iter::once(screen)
+        .chain(listed)
+        .filter(|&(width, height)| {
+            height >= OWN_SIZES_FEWEST_LINES
+                && width <= screen.0
+                && height <= screen.1
+                && same_shape((width, height), screen)
+                && Output::takes((width, height))
+        })
+        .collect();
+    own.sort_by_key(|&(width, height)| std::cmp::Reverse(u64::from(width) * u64::from(height)));
+    own.dedup();
+    std::iter::once(Output::Auto)
+        .chain(
+            own.into_iter()
+                .map(Output::of)
+                .filter(|size| !console.contains(size)),
+        )
+        .chain(console)
+        .collect()
+}
+
+/// The size of the picture a start makes with `config` against `context`:
+/// the Series S's own 1920x1080, 3840x2160 for a build Ravana does not
+/// know, else the output set, auto following the display it goes on.
+fn made(config: &Config, context: Context<'_>) -> (u32, u32) {
+    if config.console == Console::SeriesS {
+        return (1920, 1080);
+    }
+    if !context.known {
+        return (3840, 2160);
+    }
+    config
+        .output
+        .resolve(screen_mode(config, context).0)
+        .size()
+        .unwrap_or((3840, 2160))
+}
+
+/// Whether `width` by `height` is of the console's 16:9 shape.
+fn sixteen_nine((width, height): (u32, u32)) -> bool {
+    u64::from(width) * 9 == u64::from(height) * 16
 }
 
 /// The size `output` makes, in pixels.
@@ -1685,7 +1826,7 @@ fn display_choices() -> Vec<DisplayMode> {
 
 /// The card memory limits offered against `context`: auto, then whole
 /// gigabytes up to the card's own.
-fn card_memory_choices(context: Context<'_>) -> Vec<VramLimit> {
+fn memory_limits_offered(context: Context<'_>) -> Vec<VramLimit> {
     let most = context
         .card_gigabytes()
         .map_or(VRAM_LIMIT_MOST, |gigabytes| {
@@ -1789,14 +1930,21 @@ pub fn step(
             .is_some(),
         Setting::Output => {
             config.console != Console::SeriesS
-                && stepped(&Output::ALL, config.output, back)
-                    .map(|next| config.output = next)
-                    .is_some()
+                && stepped(
+                    &outputs_offered(config, context, Output::by_shape()),
+                    config.output,
+                    back,
+                )
+                .map(|next| config.output = next)
+                .is_some()
         }
+        Setting::Hud => stepped(&Hud::ALL, config.hud, back)
+            .map(|next| config.hud = next)
+            .is_some(),
         Setting::Textures => stepped(&TextureDetail::ALL, graphics.texture_detail, back)
             .map(|next| graphics.texture_detail = next)
             .is_some(),
-        Setting::CardMemory => stepped(&card_memory_choices(context), graphics.vram_limit, back)
+        Setting::CardMemory => stepped(&memory_limits_offered(context), graphics.vram_limit, back)
             .map(|next| graphics.vram_limit = next)
             .is_some(),
         Setting::DarkAreas => {
@@ -1889,6 +2037,7 @@ pub fn reset(config: &mut Config) -> Vec<Change> {
             Setting::Resolution => config.resolution = None,
             Setting::RefreshRate => config.refresh = None,
             Setting::Output => config.output = Output::default(),
+            Setting::Hud => config.hud = Hud::default(),
             Setting::Textures => config.graphics.texture_detail = TextureDetail::default(),
             Setting::CardMemory => config.graphics.vram_limit = VramLimit::default(),
             Setting::DarkAreas => config.graphics.dark_areas = None,
@@ -1957,6 +2106,10 @@ pub fn writes(setting: Setting, config: &Config) -> Vec<Change> {
         Setting::Output => match config.output {
             Output::Auto => Change::clear("game", "output"),
             output => Change::set("game", "output", quoted(&output.key())),
+        },
+        Setting::Hud => match config.hud {
+            Hud::Wide => Change::clear("game", "hud"),
+            hud @ Hud::Console => Change::set("game", "hud", quoted(hud.key())),
         },
         Setting::Textures => match graphics.texture_detail {
             TextureDetail::Auto => Change::clear("graphics", "texture_detail"),
@@ -2108,14 +2261,16 @@ mod tests {
         TextureDetail, Upscaling, VramLimit,
     };
     use crate::monitor::{Mode, Monitor, MonitorId, Resolution, Wanted};
+    use crate::output::Hud;
     use crate::routes::{Route, Routes, key};
     use crate::settings::Change;
     use crate::{Config, ConfigOverrides, Console, Output};
 
     use super::{
         CONSOLE, Choice, Context, GAME_OWN, Handed, NOT_KNOWN, NOT_YET_BRIEF, Preset, RAYS_ONLY,
-        Setting, State, applies, card_gigabytes, choices, default_words, honoured, placement,
-        reset, shown, step, strength_words, value, why_not, writes,
+        SIXTEEN_NINE_SAME, Setting, State, applies, card_gigabytes, choices, default_words,
+        honoured, output_by, outputs_offered, placement, reset, shown, step, strength_words, value,
+        why_not, writes,
     };
 
     /// No change to write.
@@ -2133,6 +2288,7 @@ mod tests {
             source: None,
             console: Console::SeriesX,
             output: Output::Auto,
+            hud: Hud::Wide,
             graphics: Graphics::default(),
             display: DisplayMode::Fullscreen,
             monitor: None,
@@ -2181,13 +2337,13 @@ mod tests {
     }
 
     /// Every value upscaling offers reads with what it comes to on the
-    /// laptop's 1440p output: Ravana's choice first, DLSS Performance on its
-    /// 8 GB card; the size DLSS draws and its share of the output's pixels,
-    /// DLAA every pixel, the game's own as the console; the value set is marked;
-    /// without DLSS's files each DLSS mode says it needs them; AMD FSR's
-    /// modes follow, each with the size it draws and its share, native AA
-    /// every pixel, once FSR's files are here, and saying they need them
-    /// while they are not.
+    /// laptop's own 2560x1600 output: Ravana's choice first, DLSS
+    /// Performance on its 8 GB card; the size DLSS draws and its share of
+    /// the output's pixels, DLAA every pixel, the game's own as the
+    /// console; the value set is marked; without DLSS's files each DLSS
+    /// mode says it needs them; AMD FSR's modes follow, each with the size
+    /// it draws and its share, native AA every pixel, once FSR's files are
+    /// here, and saying they need them while they are not.
     #[test]
     fn upscaling_choices_read_for_this_pc() {
         let mut config = config(PathBuf::from("home"));
@@ -2411,6 +2567,13 @@ mod tests {
             ]
         );
         assert_eq!(
+            read(Setting::Hud),
+            [
+                "*wide | to the picture's edges",
+                "16:9 | centred · the view still wide"
+            ]
+        );
+        assert_eq!(
             read(Setting::CardMemory),
             ["*auto | 8 GB on this card", "6 GB | ", "7 GB | ", "8 GB | "]
         );
@@ -2450,13 +2613,55 @@ mod tests {
         assert_eq!(read(Setting::FrameGeneration).len(), 8);
         assert_eq!(
             read(Setting::Output)[0],
-            "*auto | 2560x1600 for this display"
+            "*auto | 2560x1600, this display's own"
         );
         let words = |setting| default_words(setting, &config, at);
         assert_eq!(words(Setting::Upscaling), "auto by default");
         assert_eq!(words(Setting::Preset), "as the console by default");
         assert_eq!(words(Setting::DarkAreas), "0.8 by default");
         assert_eq!(words(Setting::Warm), "built before play by default");
+        assert_eq!(words(Setting::Hud), "wide by default");
+    }
+
+    /// The HUD's place steps between wide and 16:9 on an output of another
+    /// shape, writing `[game] hud` and taking it out at wide, and stops at
+    /// either end; on a 16:9 output, as a Series S and for a build Ravana
+    /// does not know, both are the same, so it reads so and does not step.
+    #[test]
+    fn the_hud_steps_off_16_9() {
+        let mut config = config(PathBuf::from("home"));
+        let at = laptop();
+        assert!(applies(Setting::Hud, &config, at));
+        let changes = step(Setting::Hud, &mut config, at, false);
+        assert_eq!(
+            (
+                changes[0].table,
+                changes[0].key,
+                changes[0].value.as_deref()
+            ),
+            ("game", "hud", Some("\"16:9\""))
+        );
+        assert_eq!(config.hud, Hud::Console);
+        assert_eq!(
+            shown(Setting::Hud, &config, at).note_text(),
+            "centred · the view still wide"
+        );
+        assert_eq!(step(Setting::Hud, &mut config, at, false), NONE);
+        assert_eq!(step(Setting::Hud, &mut config, at, true)[0].value, None);
+        assert_eq!(config.hud, Hud::Wide);
+        config.output = Output::P1440;
+        assert!(!applies(Setting::Hud, &config, at));
+        assert_eq!(
+            shown(Setting::Hud, &config, at).note_text(),
+            SIXTEEN_NINE_SAME
+        );
+        assert_eq!(step(Setting::Hud, &mut config, at, false), NONE);
+        config.output = Output::Size(3440, 1440);
+        assert!(applies(Setting::Hud, &config, at));
+        let unknown = Context { known: false, ..at };
+        assert!(!applies(Setting::Hud, &config, unknown));
+        config.console = Console::SeriesS;
+        assert!(!applies(Setting::Hud, &config, at));
     }
 
     /// The presets read back from the three settings they set, the
@@ -2583,7 +2788,7 @@ mod tests {
         let config = config(PathBuf::from("home"));
         let old = laptop();
         let note = |setting| value(setting, &config, old).note_text();
-        assert_eq!(note(Setting::Output), "2560x1600 for this display");
+        assert_eq!(note(Setting::Output), "2560x1600, this display's own");
         assert_eq!(note(Setting::Textures), "on demand on this 8 GB card");
         assert_eq!(note(Setting::CardMemory), "8 GB on this card");
         assert_eq!(note(Setting::DarkAreas), "Ravana's default");
@@ -2802,7 +3007,7 @@ mod tests {
         assert_eq!(config.graphics.vram_limit, VramLimit::Gigabytes(8));
         assert_eq!(step(Setting::CardMemory, &mut config, old, false), NONE);
         let changes = step(Setting::Output, &mut config, old, false);
-        assert_eq!(changes[0].value.as_deref(), Some("\"2160p\""));
+        assert_eq!(changes[0].value.as_deref(), Some("\"2560x1600\""));
         assert_eq!(step(Setting::Console, &mut config, old, true), NONE);
     }
 
@@ -2848,8 +3053,9 @@ mod tests {
     }
 
     /// Reset puts back every setting a start honours, the dark areas'
-    /// light, frame generation, ray tracing, the textures and pipelines
-    /// built before play among them, each key taken out of the file.
+    /// light, frame generation, ray tracing, the textures, the HUD's place
+    /// and pipelines built before play among them, each key taken out of
+    /// the file.
     #[test]
     fn reset_puts_back_what_a_start_honours() {
         let mut config = config(PathBuf::from("home"));
@@ -2863,6 +3069,7 @@ mod tests {
         config.frame_rate = FrameRate::Sixty;
         config.console = Console::SeriesS;
         config.warm = false;
+        config.hud = Hud::Console;
         config.monitor = Some(Wanted::Main);
         config.resolution = Some(Resolution {
             width: 1920,
@@ -2871,7 +3078,8 @@ mod tests {
         config.refresh = Some(60);
         let cleared = reset(&mut config);
         assert!(cleared.iter().all(|change| change.value.is_none()));
-        assert_eq!(cleared.len(), 16);
+        assert_eq!(cleared.len(), 17);
+        assert_eq!(config.hud, Hud::Wide);
         assert_eq!(
             (config.monitor.clone(), config.resolution, config.refresh),
             (None, None, None)
@@ -2904,6 +3112,7 @@ mod tests {
         config.graphics.frame_generation = FrameGeneration::Dlss4x;
         let steps = [
             (Setting::Display, false),
+            (Setting::Hud, false),
             (Setting::Output, false),
             (Setting::CardMemory, false),
             (Setting::RayTracing, false),
@@ -2926,11 +3135,12 @@ mod tests {
         .unwrap();
         assert_eq!(read.display, DisplayMode::Windowed);
         assert_eq!(read.frame_rate, FrameRate::Sixty);
+        assert_eq!(read.hud, Hud::Console);
         assert!(!read.warm);
         assert_eq!(read.graphics.ray_tracing, RayTracing::Software);
         assert_eq!(read.graphics, config.graphics);
         if std::env::var_os("RAVANA_OUTPUT").is_none() {
-            assert_eq!(read.output, Output::P2160);
+            assert_eq!(read.output, Output::Size(2560, 1600));
         }
         assert!(
             std::fs::read_to_string(&file)
@@ -2945,6 +3155,7 @@ mod tests {
         assert!(!text.contains("vram_limit"), "{text}");
         assert!(!text.contains("ray_tracing"), "{text}");
         assert!(!text.contains("sharpening"), "{text}");
+        assert!(!text.contains("hud"), "{text}");
     }
 
     /// The sharpening left to Ravana reads off, as the console, whatever
@@ -3543,7 +3754,7 @@ mod tests {
         )
     }
 
-    /// A made-up 3440x1440 monitor at 100 Hz on a port of the RTX card.
+    /// A made-up 3440x1440 monitor at 100 Hz on a connector of the RTX card.
     fn studio() -> Monitor {
         monitor(
             MonitorId::new(
@@ -3567,7 +3778,7 @@ mod tests {
         )
     }
 
-    /// A made-up 1920x1080 monitor at 75 Hz on a port of the Intel
+    /// A made-up 1920x1080 monitor at 75 Hz on a connector of the Intel
     /// graphics.
     fn desk() -> Monitor {
         monitor(
@@ -3901,5 +4112,124 @@ mod tests {
         for key in ["monitor", "resolution", "refresh"] {
             assert!(!text.contains(key), "{text}");
         }
+    }
+
+    /// Auto reads the display's own size by its shape: this display's own
+    /// at 21:9, 32:9, 16:10 and 16:9, the panel's own on the PC's own
+    /// panel, a size of its shape where its own has more pixels than the
+    /// game takes, and the console's 1080p with bars on a portrait display;
+    /// with the display's own shape off, the console's size for it as
+    /// before; a size set by hand of another shape reads with bars, and of
+    /// its own without; a Series S and a build Ravana does not know still
+    /// make their own.
+    #[test]
+    fn the_output_reads_its_own_size_per_shape() {
+        let config = config(PathBuf::from("home"));
+        let at = |display, shape| {
+            let context = Context {
+                display: Some(display),
+                ..laptop()
+            };
+            output_by(&config, context, shape).note_text()
+        };
+        assert_eq!(at((3440, 1440), true), "3440x1440, this display's own");
+        assert_eq!(at((5120, 1440), true), "5120x1440, this display's own");
+        assert_eq!(at((2560, 1600), true), "2560x1600, this display's own");
+        assert_eq!(at((1920, 1080), true), "1920x1080, this display's own");
+        assert_eq!(at((5120, 2160), true), "4416x1864, this display's shape");
+        assert_eq!(
+            at((1080, 1920), true),
+            "1920x1080 for this display · with bars"
+        );
+        assert_eq!(at((2560, 1600), false), "2560x1440 for this display");
+        assert_eq!(at((3440, 1440), false), "2560x1440 for this display");
+        let own = [panel()];
+        assert_eq!(
+            output_by(&config, with(&own), true).note_text(),
+            "2560x1600, the panel's own"
+        );
+        let wide = [studio()];
+        let read = |config: &Config, shape| {
+            let shown = output_by(config, with(&wide), shape);
+            format!("{} | {}", shown.value, shown.note_text())
+        };
+        let mut set = config.clone();
+        set.output = Output::P1440;
+        assert_eq!(read(&set, true), "2560x1440 | with bars");
+        assert_eq!(read(&set, false), "2560x1440 | ");
+        set.output = Output::Size(3440, 1440);
+        assert_eq!(read(&set, true), "3440x1440 | ");
+        set.console = Console::SeriesS;
+        assert_eq!(output_by(&set, with(&wide), true).value, "1920x1080");
+        let unknown = Context {
+            known: false,
+            ..with(&wide)
+        };
+        assert!(
+            output_by(&config, unknown, true)
+                .note_text()
+                .starts_with("3840x2160, the game's own")
+        );
+    }
+
+    /// The output offers auto, then the sizes of the display's own shape
+    /// its monitor lists from 1080 lines up, the largest first, then 2160p,
+    /// 1440p and 1080p, those of another shape with bars: on the panel
+    /// 2560x1600 and 1920x1200, on a 21:9 monitor 3440x1440, on a 16:9 one
+    /// the console's sizes alone; with the display's own shape off, auto
+    /// and the three; a size set by hand that is not offered comes after
+    /// them, still honoured; and the arrows step through what is offered.
+    #[test]
+    fn outputs_offered_per_monitor() {
+        let mut config = config(PathBuf::from("home"));
+        let keys = |offered: Vec<Output>| -> Vec<String> {
+            offered.into_iter().map(Output::key).collect()
+        };
+        let own = [panel()];
+        assert_eq!(
+            keys(outputs_offered(&config, with(&own), true)),
+            ["auto", "2560x1600", "1920x1200", "2160p", "1440p", "1080p"]
+        );
+        let wide = [studio()];
+        assert_eq!(
+            keys(outputs_offered(&config, with(&wide), true)),
+            ["auto", "3440x1440", "2160p", "1440p", "1080p"]
+        );
+        let small = [desk()];
+        assert_eq!(
+            keys(outputs_offered(&config, with(&small), true)),
+            ["auto", "2160p", "1440p", "1080p"]
+        );
+        assert_eq!(
+            keys(outputs_offered(&config, with(&own), false)),
+            ["auto", "2160p", "1440p", "1080p"]
+        );
+        assert_eq!(
+            read_out(&choices(Setting::Output, &config, with(&own))),
+            [
+                "*auto | 2560x1600, the panel's own",
+                "2560x1600 | ",
+                "1920x1200 | ",
+                "3840x2160 | with bars",
+                "2560x1440 | with bars",
+                "1920x1080 | with bars",
+            ]
+        );
+        config.output = Output::Size(3440, 1440);
+        let listed = choices(Setting::Output, &config, with(&own));
+        assert_eq!(listed.len(), 7);
+        assert!(listed[6].current && listed[6].honoured);
+        assert_eq!(listed[6].shown.note_text(), "with bars");
+        config.output = Output::Auto;
+        let changes = step(Setting::Output, &mut config, with(&own), false);
+        assert_eq!(config.output, Output::Size(2560, 1600));
+        assert_eq!(
+            written(&changes),
+            [("output", Some(String::from("\"2560x1600\"")))]
+        );
+        let _ = step(Setting::Output, &mut config, with(&own), false);
+        assert_eq!(config.output, Output::Size(1920, 1200));
+        let _ = step(Setting::Output, &mut config, with(&own), false);
+        assert_eq!(config.output, Output::P2160);
     }
 }

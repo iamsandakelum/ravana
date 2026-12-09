@@ -1023,6 +1023,7 @@ pub(crate) fn keep_all(
     cache: &Path,
     stage: &progress::Stage,
     behind: Option<&AtomicBool>,
+    translators: Option<&Translators>,
 ) -> Result<()> {
     let Ok(gpu) = ravana_d3d::Gpu::new() else {
         stage.short("no graphics card to translate for");
@@ -1046,6 +1047,9 @@ pub(crate) fn keep_all(
     stage.begin(records.len() as u64);
     let next = AtomicUsize::new(0);
     let threads = std::thread::available_parallelism().map_or(1, NonZero::get);
+    if let Some(translators) = translators {
+        translators.workers.store(threads, Ordering::Relaxed);
+    }
     std::thread::scope(|scope| {
         let workers: Vec<_> = (0..threads)
             .filter_map(|_| {
@@ -1058,6 +1062,7 @@ pub(crate) fn keep_all(
                             if idle && behind.is_some_and(|done| done.load(Ordering::Acquire)) {
                                 idle = !set_priority(Priority::Normal);
                             }
+                            let _hand = translators.map(Translators::hand);
                             if let Ok(container) = record.unpack() {
                                 let _ = translator.translate(&container);
                             }
@@ -1077,6 +1082,44 @@ pub(crate) fn keep_all(
     Ok(())
 }
 
+/// What the translation's workers are doing, for a panel to show: how
+/// many translate and how many have a shader in hand.
+#[derive(Debug, Default)]
+pub(crate) struct Translators {
+    /// The workers translating, once they start.
+    workers: AtomicUsize,
+    /// Those with a shader in hand.
+    busy: AtomicUsize,
+}
+
+impl Translators {
+    /// The workers translating, and how many of them have a shader in
+    /// hand now.
+    pub(crate) fn now(&self) -> (usize, usize) {
+        (
+            self.workers.load(Ordering::Relaxed),
+            self.busy.load(Ordering::Relaxed),
+        )
+    }
+
+    /// A worker taking a shader in hand, until what this gives is dropped.
+    fn hand(&self) -> Hand<'_> {
+        self.busy.fetch_add(1, Ordering::Relaxed);
+        Hand(self)
+    }
+}
+
+/// A worker's shader in hand, put down when it is dropped.
+#[derive(Debug)]
+struct Hand<'a>(&'a Translators);
+
+impl Drop for Hand<'_> {
+    /// Puts the shader down.
+    fn drop(&mut self) {
+        self.0.busy.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use std::collections::BTreeMap;
@@ -1090,8 +1133,26 @@ pub(crate) mod tests {
     use ravana_programs::isa::Encoding;
     use ravana_programs::native::Stage;
 
-    use super::{Counted, Tally, time, time_up};
+    use super::{Counted, Tally, Translators, time, time_up};
     use crate::guard::WIDEST;
+
+    /// The translation's workers count as told, and a shader in hand
+    /// counts while it is held and no longer once it is put down.
+    #[test]
+    fn translators_count_shaders_in_hand() {
+        let translators = Translators::default();
+        assert_eq!(translators.now(), (0, 0));
+        translators
+            .workers
+            .store(4, std::sync::atomic::Ordering::Relaxed);
+        let first = translators.hand();
+        let second = translators.hand();
+        assert_eq!(translators.now(), (4, 2));
+        drop(first);
+        assert_eq!(translators.now(), (4, 1));
+        drop(second);
+        assert_eq!(translators.now(), (4, 0));
+    }
 
     /// The census's top, down to the commonest reason a container was
     /// refused, as the mockup draws it: 80 columns wide, without colour,
