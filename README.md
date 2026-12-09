@@ -13,6 +13,7 @@ game's own code on your PC.
 <img alt="Windows 11, native" src="https://img.shields.io/badge/Windows%2011-native-0078D4?style=flat-square&logo=windows11&logoColor=white">
 <img alt="Direct3D 12, shader model 6.6" src="https://img.shields.io/badge/Direct3D%2012-shader%20model%206.6-107C10?style=flat-square">
 <img alt="NVIDIA RTX 40 and 50 series" src="https://img.shields.io/badge/NVIDIA%20RTX-40%20%C2%B7%2050%20series-76B900?style=flat-square&logo=nvidia&logoColor=white">
+<img alt="AMD Radeon RX 6000, 7000 and 9000 series, in testing" src="https://img.shields.io/badge/AMD%20Radeon-RX%206000%20%C2%B7%207000%20%C2%B7%209000%20%C2%B7%20in%20testing-ED1C24?style=flat-square&logo=amd&logoColor=white">
 <img alt="Works offline" src="https://img.shields.io/badge/works-offline-2EA043?style=flat-square">
 <img alt="Licence GPL-3.0 or later" src="https://img.shields.io/badge/licence-GPL--3.0--or--later-A42E2B?style=flat-square">
 <a href="https://github.com/iamsandakelum/ravana/releases"><img alt="Download the latest release" src="https://img.shields.io/badge/download-latest%20release-2EA043?style=flat-square"></a>
@@ -33,9 +34,9 @@ game's own code on your PC.
 
 <sub><b>ON THE WAY</b></sub><br>
 <img alt="Native 30 fps, in progress" src="https://img.shields.io/badge/native%2030%20fps-in%20progress-D29922?style=flat-square">
-<img alt="AMD Radeon RX 6000 and newer, in testing" src="https://img.shields.io/badge/AMD%20Radeon-RX%206000%20and%20newer%2C%20in%20testing-D29922?style=flat-square&logo=amd&logoColor=white">
-<img alt="AMD FSR upscaling and frame generation, in testing" src="https://img.shields.io/badge/AMD%20FSR-in%20testing-D29922?style=flat-square&logo=amd&logoColor=white">
-<img alt="AMD Radeon Anti-Lag 2, in testing" src="https://img.shields.io/badge/AMD%20Anti--Lag%202-in%20testing-D29922?style=flat-square&logo=amd&logoColor=white">
+<img alt="AMD FSR upscaling and frame generation, in testing" src="https://img.shields.io/badge/AMD%20FSR-in%20testing-ED1C24?style=flat-square&logo=amd&logoColor=white">
+<img alt="AMD Radeon Anti-Lag 2, in testing" src="https://img.shields.io/badge/AMD%20Radeon%20Anti--Lag%202-in%20testing-ED1C24?style=flat-square&logo=amd&logoColor=white">
+<img alt="AMD Ryzen X3D, fast-core threads on the cache die, in testing" src="https://img.shields.io/badge/Ryzen%20X3D-cache%20die%20threads%20%C2%B7%20in%20testing-ED1C24?style=flat-square&logo=amd&logoColor=white">
 <img alt="NVIDIA Reflex, planned" src="https://img.shields.io/badge/NVIDIA%20Reflex-planned-6E7681?style=flat-square&logo=nvidia&logoColor=white">
 
 <b><a href="#getting-started">Get started</a></b> ·
