@@ -15,7 +15,9 @@
 //! slot of a view heap shows the null view on every card, unless
 //! `RAVANA_NULL_SAMPLER_VIEWS=0` or the older `RAVANA_AMD_NULL_SAMPLERS=0`:
 //! D3D12 makes no sampler in a view heap's slot, and AMD's driver faulted
-//! later on one made there.
+//! later on one made there. A null unordered view takes the channel class
+//! of the title's view, and a null buffer's is raw unless the title's view
+//! is typed, unless `RAVANA_NULL_VIEW_KINDS=0`.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -98,6 +100,12 @@ static NULL_SAMPLER_VIEWS: Flag = Flag::new("RAVANA_NULL_SAMPLER_VIEWS", Rule::O
 /// The older name of [`NULL_SAMPLER_VIEWS`], kept for one release: its `0`
 /// turns the null sampler views off too.
 static AMD_NULL_SAMPLERS: Flag = Flag::new("RAVANA_AMD_NULL_SAMPLERS", Rule::OnUnlessZero);
+
+/// Whether a null unordered view takes the channel class of the title's
+/// view and a null buffer's is raw unless the title's view is typed:
+/// `RAVANA_NULL_VIEW_KINDS`, on unless `0`, which makes every null
+/// unordered view of 32-bit unsigned words as before.
+static NULL_VIEW_KINDS: Flag = Flag::new("RAVANA_NULL_VIEW_KINDS", Rule::OnUnlessZero);
 
 #[cfg(test)]
 thread_local! {
@@ -2195,8 +2203,44 @@ pub(crate) fn read_buffer(
     }
 }
 
-/// The 32-bit unsigned format a null unordered view reads.
+/// The 32-bit unsigned format a null unordered view reads where the
+/// title's view holds integers, is typeless or names no format.
 const NULL_UNORDERED_FORMAT: u32 = 42;
+
+/// The 32-bit float format a null unordered view reads where the title's
+/// view holds floats or normalised values.
+const NULL_FLOAT_FORMAT: u32 = 41;
+
+/// The typeless 32-bit format of a null raw buffer's unordered view.
+const NULL_RAW_FORMAT: u32 = 39;
+
+/// The flag of a raw buffer's unordered view.
+const RAW_FLAG: u32 = 1;
+
+/// The typeless formats, whose views say nothing of floats or integers.
+const TYPELESS_FORMATS: [u32; 22] = [
+    1, 5, 9, 15, 19, 23, 27, 33, 39, 44, 48, 53, 60, 70, 73, 76, 79, 82, 90, 92, 94, 97,
+];
+
+/// The stencil formats, which read integers: `X32_TYPELESS_G8X24_UINT` and
+/// `X24_TYPELESS_G8_UINT`.
+const STENCIL_FORMATS: [u32; 2] = [22, 47];
+
+/// Whether a view of PC `format` reads floats or normalised values, so its
+/// null unordered view is a float one: any named format but the integer,
+/// typeless and stencil ones.
+fn float_channels(format: u32) -> bool {
+    format != 0
+        && !crate::pipeline::host_build::INTEGER_FORMATS.contains(&format)
+        && !TYPELESS_FORMATS.contains(&format)
+        && !STENCIL_FORMATS.contains(&format)
+}
+
+/// Whether the title's buffer view `description`, the PC's layout, is
+/// typed: it names a format and no stride and is not raw.
+fn typed_buffer(description: Option<[u32; 10]>) -> bool {
+    description.is_some_and(|words| words[0] != 0 && words[5] == 0 && words[8] & RAW_FLAG == 0)
+}
 
 /// The format a null texture view reads.
 const NULL_TEXTURE_FORMAT: u32 = 28;
@@ -2211,12 +2255,15 @@ fn is_buffer(resource: usize, description: Option<[u32; 10]>) -> bool {
 
 /// Makes at `at` the null of the kind of `view`, spec 05 3.14.9, so a
 /// shader reads zeros and its writes are dropped: an unordered view's
-/// null of its buffer or texture dimension in 32-bit unsigned words, a
-/// buffer's shader view as raw dwords, a texture's in 8-bit RGBA of its
+/// null of its buffer or texture dimension, in 32-bit float words where
+/// the title's view reads floats or normalised values and in 32-bit
+/// unsigned words otherwise, a buffer's raw unless the title's view is
+/// typed, both unless `RAVANA_NULL_VIEW_KINDS=0`; a buffer's shader view as
+/// raw dwords, a texture's in 8-bit RGBA of its
 /// dimension with one level and one slice, a constant view's with no
 /// buffer, and the plain 2D null for anything else.
 fn null_of(device: &ID3D12Device, at: D3D12_CPU_DESCRIPTOR_HANDLE, view: Option<&TitleView>) {
-    let (unordered, buffer, dimension) = match view {
+    let (unordered, buffer, dimension, described) = match view {
         Some(TitleView::Constant { .. }) => {
             unsafe { device.CreateConstantBufferView(None, at) };
             return;
@@ -2228,6 +2275,7 @@ fn null_of(device: &ID3D12Device, at: D3D12_CPU_DESCRIPTOR_HANDLE, view: Option<
             false,
             is_buffer(resource, description),
             description.map_or(0, |words| words[1]),
+            description,
         ),
         Some(&TitleView::Unordered {
             resource,
@@ -2237,12 +2285,18 @@ fn null_of(device: &ID3D12Device, at: D3D12_CPU_DESCRIPTOR_HANDLE, view: Option<
             true,
             is_buffer(resource, description),
             description.map_or(0, |words| words[1]),
+            description,
         ),
         Some(TitleView::Placed {
             unordered,
             resource,
             view,
-        }) => (*unordered, resource[0] == 1, view[1]),
+        }) => (
+            *unordered,
+            resource[0] == 1,
+            view[1],
+            <[u32; 10]>::try_from(&view[..10]).ok(),
+        ),
         _ => {
             null_texture_view(device, at);
             return;
@@ -2251,10 +2305,20 @@ fn null_of(device: &ID3D12Device, at: D3D12_CPU_DESCRIPTOR_HANDLE, view: Option<
     let mut words = [0_u32; 10];
     words[1] = dimension;
     if unordered {
-        words[0] = NULL_UNORDERED_FORMAT;
+        let kinds = NULL_VIEW_KINDS.on();
+        let format = described.map_or(0, |words| words[0]);
+        words[0] = if kinds && float_channels(format) {
+            NULL_FLOAT_FORMAT
+        } else {
+            NULL_UNORDERED_FORMAT
+        };
         if buffer {
             words[1] = 1;
             words[4] = 1;
+            if kinds && !typed_buffer(described) {
+                words[0] = NULL_RAW_FORMAT;
+                words[8] = RAW_FLAG;
+            }
         } else {
             match dimension {
                 2 | 4 => {}
@@ -3110,12 +3174,42 @@ mod tests {
     use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM;
     use windows::core::Interface;
 
-    use super::{Held, make_heap, make_view, null_slot, sampler_in_views, shard, staging_slot};
+    use super::{
+        Held, float_channels, make_heap, make_view, null_slot, sampler_in_views, shard,
+        staging_slot, typed_buffer,
+    };
     use crate::descriptor::VIEWS;
     use crate::descriptor::view::TitleView;
     use crate::object::S_OK;
     use crate::resource::formats::ResourceDescription;
     use crate::resource::objects::create_at;
+
+    /// A null unordered view reads floats where the title's view holds
+    /// floats or normalised values, and unsigned words for integers,
+    /// typeless views, stencil views and no format; a buffer's is raw
+    /// unless the title's view names a format, no stride and no raw flag.
+    #[test]
+    fn null_views_match_the_titles_kind() {
+        for float in [2, 10, 24, 26, 28, 41, 54, 56, 61] {
+            assert!(float_channels(float), "{float}");
+        }
+        for not in [0, 1, 3, 39, 42, 43, 22, 47, 62] {
+            assert!(!float_channels(not), "{not}");
+        }
+        let view = |format: u32, stride: u32, flags: u32| {
+            let mut words = [0; 10];
+            words[0] = format;
+            words[1] = 1;
+            words[5] = stride;
+            words[8] = flags;
+            Some(words)
+        };
+        assert!(typed_buffer(view(42, 0, 0)));
+        assert!(!typed_buffer(view(0, 0, 0)));
+        assert!(!typed_buffer(view(0, 16, 0)));
+        assert!(!typed_buffer(view(39, 0, 1)));
+        assert!(!typed_buffer(None));
+    }
 
     /// On every card a sampler record in a slot of a view heap shows the
     /// null view, as D3D12 makes no sampler there; in a sampler heap it is
