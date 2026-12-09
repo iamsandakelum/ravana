@@ -61,6 +61,20 @@ impl TargetStates {
         }
     }
 
+    /// The one render target bound, with no other, whether a depth target
+    /// is bound beside it or not; none otherwise.
+    pub(crate) fn only_colour(&self) -> Option<Arc<PcTexture>> {
+        match self.colours.as_slice() {
+            [colour] => Some(Arc::clone(colour)),
+            _ => None,
+        }
+    }
+
+    /// How many render targets are bound, and whether a depth target is.
+    pub(crate) fn bound_counts(&self) -> (usize, bool) {
+        (self.colours.len(), self.depth.is_some())
+    }
+
     /// The targets just bound: `colours`, wanted in rendering, and
     /// `depth`, wanted in the state its view asks.
     pub(crate) fn bound(

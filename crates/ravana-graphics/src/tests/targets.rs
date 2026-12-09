@@ -1493,3 +1493,75 @@ fn commit_gates_texture_passes() {
     assert_eq!(prefetch_most(512 * mib, false, false), 512 * mib);
     assert_eq!(prefetch_most(8 * mib, true, false), 8 * mib);
 }
+
+/// The movie box takes the draw's one render target with a depth target
+/// bound beside it, as the interface stage binds its own: a viewport over
+/// the whole 64 by 32 target, planned as the stage, takes the centred 16:9
+/// box. Two render targets, a viewport over part of the target, a target
+/// that is not the stage, or a draw that does not lay a movie are left as
+/// the game drew them.
+#[test]
+fn movies_are_boxed_beside_a_depth_target() {
+    use std::sync::Arc;
+
+    use windows::Win32::Graphics::Direct3D12::D3D12_VIEWPORT;
+
+    use crate::draw::canvas::fit_movie;
+    use crate::list::record::Recorded;
+
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    ravana_sys::probe::install();
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let colour = resource(0x7720_0110_0000, 28, RENDER_TARGET, 3);
+    let other = resource(0x7720_0120_0000, 28, RENDER_TARGET, 3);
+    let depth = resource(0x7720_0130_0000, 45, DEPTH_STENCIL, 3);
+    let [colour_copy, other_copy, depth_copy] = [colour, other, depth].map(|made| {
+        unsafe { copy_of(made.expose_provenance(), Ask::Make) }
+            .unwrap()
+            .0
+    });
+    let mut list = HostList::fresh(host).unwrap();
+    crate::output::shapes::plan_stage((64, 32));
+    let over = |width: f32, height: f32| Recorded {
+        viewports: vec![D3D12_VIEWPORT {
+            TopLeftX: 0.0,
+            TopLeftY: 0.0,
+            Width: width,
+            Height: height,
+            MinDepth: 0.0,
+            MaxDepth: 1.0,
+        }],
+        ..Recorded::default()
+    };
+    list.targets.bound(
+        vec![Arc::clone(&colour_copy)],
+        Some((Arc::clone(&depth_copy), DEPTH_WRITE)),
+    );
+    assert!(list.targets.sole_colour().is_none());
+    assert!(list.targets.only_colour().is_some());
+    assert_eq!(list.targets.bound_counts(), (1, true));
+    assert!(fit_movie(&list, &over(64.0, 32.0), true));
+    assert!(!fit_movie(&list, &over(64.0, 32.0), false));
+    assert!(!fit_movie(&list, &over(32.0, 32.0), true));
+    crate::output::shapes::plan_stage((128, 64));
+    assert!(!fit_movie(&list, &over(64.0, 32.0), true));
+    crate::output::shapes::plan_stage((64, 32));
+    list.targets.bound(
+        vec![Arc::clone(&colour_copy), Arc::clone(&other_copy)],
+        Some((Arc::clone(&depth_copy), DEPTH_WRITE)),
+    );
+    assert!(!fit_movie(&list, &over(64.0, 32.0), true));
+    list.targets.bound(vec![Arc::clone(&colour_copy)], None);
+    assert!(fit_movie(&list, &over(64.0, 32.0), true));
+    crate::output::shapes::plan_stage((0, 0));
+    drop((list, colour_copy, other_copy, depth_copy));
+    for object in [colour, other, depth] {
+        let release: unsafe extern "system" fn(*mut c_void) -> u32 =
+            unsafe { method(object, 0x10) };
+        assert_eq!(unsafe { release(object) }, 0);
+    }
+}

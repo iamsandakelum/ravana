@@ -39,6 +39,7 @@ use crate::list::record::Recorded;
 use crate::list::state::{DrawState, Root};
 use crate::output::fit::{Place, within};
 use crate::output::shapes;
+use crate::resource::copies::PcTexture;
 
 /// The floats read from each constant buffer.
 const FLOATS: usize = 8;
@@ -87,6 +88,9 @@ static FITTED_SAID: AtomicBool = AtomicBool::new(false);
 
 /// Whether a movie drawn centred in its target was told.
 static MOVIE_SAID: AtomicBool = AtomicBool::new(false);
+
+/// Whether a movie draw left as the game drew it was told.
+static MOVIE_MISSED: AtomicBool = AtomicBool::new(false);
 
 /// The programs of the draw that lays a movie frame over the interface
 /// stage: its vertex and pixel shaders' short hashes.
@@ -191,9 +195,17 @@ pub(crate) fn fit_stage(pc: &HostList, recorded: &Recorded, composite: bool) -> 
     let Some(stage) = shapes::planned_stage() else {
         return false;
     };
-    let Some((target, place)) = fit_into(pc, recorded, stage) else {
+    let Some(target) = pc
+        .targets
+        .sole_colour()
+        .and_then(|copy| texture_size(&copy))
+    else {
         return false;
     };
+    let Some(place) = stage_place(stage, target, recorded.viewports.first().copied()) else {
+        return false;
+    };
+    set_place(pc, recorded, place);
     if !FITTED_SAID.swap(true, Ordering::Relaxed) {
         tracing::info!(
             target: "d3d12",
@@ -210,17 +222,43 @@ pub(crate) fn fit_stage(pc: &HostList, recorded: &Recorded, composite: bool) -> 
 }
 
 /// Before the draw that lays a movie frame into `pc`, `movie`, with the
-/// list's `recorded` viewports and scissors: where the draw's one target
-/// has another shape than 16:9 and the viewport covers it whole, the
-/// viewport and scissor set to the centred 16:9 box; whether they were,
-/// for [`after`]. The first time is told.
+/// list's `recorded` viewports and scissors: where the draw's one render
+/// target is the interface stage the runtime planned, of another shape
+/// than 16:9, and the viewport covers it whole, the viewport and scissor
+/// set to the centred 16:9 box; whether they were, for [`after`]. The
+/// stage's depth target is bound with it, and takes the box too. A target
+/// of another size, as a texture in the world would be, is left alone. The
+/// first box is told, and so is the first draw that cannot take one.
 pub(crate) fn fit_movie(pc: &HostList, recorded: &Recorded, movie: bool) -> bool {
     if !movie || !MOVIE_BOX.on() {
         return false;
     }
-    let Some((target, place)) = fit_into(pc, recorded, MOVIE_SHAPE) else {
+    let viewport = recorded.viewports.first().copied();
+    let Some(target) = pc
+        .targets
+        .only_colour()
+        .and_then(|copy| texture_size(&copy))
+    else {
+        missed(pc, None, viewport);
         return false;
     };
+    if shapes::planned_stage() != Some(target) {
+        return false;
+    }
+    let whole = Place {
+        left: 0,
+        top: 0,
+        width: target.0,
+        height: target.1,
+    };
+    if within(MOVIE_SHAPE, whole) == whole {
+        return false;
+    }
+    let Some(place) = stage_place(MOVIE_SHAPE, target, viewport) else {
+        missed(pc, Some(target), viewport);
+        return false;
+    };
+    set_place(pc, recorded, place);
     if !MOVIE_SAID.swap(true, Ordering::Relaxed) {
         tracing::info!(
             target: "d3d12",
@@ -235,25 +273,47 @@ pub(crate) fn fit_movie(pc: &HostList, recorded: &Recorded, movie: bool) -> bool
     true
 }
 
-/// Sets `pc`'s viewport and scissor to the place of `shape` in the draw's
-/// one target, where [`stage_place`] gives one for the list's `recorded`
-/// viewport. Returns the target's size and the place, or `None` when
-/// nothing was set.
-fn fit_into(pc: &HostList, recorded: &Recorded, shape: (u32, u32)) -> Option<((u32, u32), Place)> {
-    let target = pc.targets.sole_colour().and_then(|copy| {
-        let description = unsafe { copy.texture().GetDesc() };
-        Some((u32::try_from(description.Width).ok()?, description.Height))
-    })?;
-    let place = stage_place(shape, target, recorded.viewports.first().copied())?;
+/// Tells once that the draw laying a movie frame into `pc` was left as
+/// the game drew it: the render targets and the depth target bound, the
+/// one target's size, `target`, where there is one, and the list's
+/// `viewport`.
+fn missed(pc: &HostList, target: Option<(u32, u32)>, viewport: Option<D3D12_VIEWPORT>) {
+    if MOVIE_MISSED.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    let (colours, depth) = pc.targets.bound_counts();
+    tracing::warn!(
+        target: "d3d12",
+        colours,
+        depth,
+        target_size = ?target,
+        viewport = ?viewport.map(|viewport| [viewport.TopLeftX, viewport.TopLeftY, viewport.Width, viewport.Height]),
+        "the draw that lays a movie frame is left as the game drew it: it has no one render target of another shape than 16:9, or its viewport covers only part of it"
+    );
+}
+
+/// The width and height of `copy`'s texture; none where the width does not
+/// fit 32 bits.
+fn texture_size(copy: &PcTexture) -> Option<(u32, u32)> {
+    let description = unsafe { copy.texture().GetDesc() };
+    Some((u32::try_from(description.Width).ok()?, description.Height))
+}
+
+/// Sets `pc`'s viewport and scissor to `place`, the viewport keeping the
+/// depth range of the list's own, `recorded`.
+fn set_place(pc: &HostList, recorded: &Recorded, place: Place) {
     let side = |value: u32| f32::from(u16::try_from(value).unwrap_or(u16::MAX));
     let edge = |value: u32| i32::try_from(value).unwrap_or(i32::MAX);
+    let (low, high) = recorded.viewports.first().map_or((0.0, 1.0), |viewport| {
+        (viewport.MinDepth, viewport.MaxDepth)
+    });
     let viewport = D3D12_VIEWPORT {
         TopLeftX: side(place.left),
         TopLeftY: side(place.top),
         Width: side(place.width),
         Height: side(place.height),
-        MinDepth: 0.0,
-        MaxDepth: 1.0,
+        MinDepth: low,
+        MaxDepth: high,
     };
     let scissor = RECT {
         left: edge(place.left),
@@ -263,7 +323,6 @@ fn fit_into(pc: &HostList, recorded: &Recorded, shape: (u32, u32)) -> Option<((u
     };
     unsafe { pc.state_list().RSSetViewports(&[viewport]) };
     unsafe { pc.state_list().RSSetScissorRects(&[scissor]) };
-    Some((target, place))
 }
 
 /// After the draw [`fit_stage`] or [`fit_movie`] fitted, `fitted`: the
