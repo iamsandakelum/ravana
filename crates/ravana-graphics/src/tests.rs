@@ -131,8 +131,20 @@ pub(crate) fn own_process(name: &str) -> bool {
     std::env::var(OWN_PROCESS).is_ok_and(|asked| asked == name)
 }
 
-/// Whether a test holds WARP's turn, [`hold_warp`].
-static WARP_HELD: Mutex<bool> = Mutex::new(false);
+/// WARP's turn as the tests share it.
+#[derive(Debug)]
+struct WarpTurns {
+    /// Whether a test holds the turn.
+    held: bool,
+    /// How many times a test gave the turn back.
+    given: u64,
+}
+
+/// WARP's turn as the tests share it, [`hold_warp`].
+static WARP_TURNS: Mutex<WarpTurns> = Mutex::new(WarpTurns {
+    held: false,
+    given: 0,
+});
 
 /// Told when a test gives WARP's turn back.
 static WARP_GIVEN_BACK: Condvar = Condvar::new();
@@ -149,12 +161,16 @@ impl Drop for WarpTurn {
     /// Gives the turn back as the test's thread ends, after everything the
     /// test made is gone, and wakes the tests waiting for it.
     fn drop(&mut self) {
-        *WARP_HELD.lock().unwrap_or_else(PoisonError::into_inner) = false;
+        let mut turns = WARP_TURNS.lock().unwrap_or_else(PoisonError::into_inner);
+        turns.held = false;
+        turns.given += 1;
+        drop(turns);
         WARP_GIVEN_BACK.notify_all();
     }
 }
 
-/// The longest a test waits for WARP's turn before it fails.
+/// The longest one test may keep WARP's turn while another waits for it,
+/// before the waiting test fails.
 const WARP_WAIT: std::time::Duration = std::time::Duration::from_secs(180);
 
 /// Waits until no other test runs on WARP, then holds WARP's turn for the
@@ -166,28 +182,35 @@ const WARP_WAIT: std::time::Duration = std::time::Duration::from_secs(180);
 ///
 /// # Panics
 ///
-/// After [`WARP_WAIT`] without the turn: the holder is likely waiting for
-/// something this test holds, and a failure beats a hung suite.
+/// When the turn stays with one test for [`WARP_WAIT`] while this test
+/// waits: that test likely waits for something this test holds, and a
+/// failure beats a hung suite. A long line of tests that each give the
+/// turn back in time does not fail.
 pub(crate) fn hold_warp() {
     WARP_TURN.with(|turn| {
         let mut turn = turn.borrow_mut();
         if turn.is_some() {
             return;
         }
-        let began = std::time::Instant::now();
-        let mut held = WARP_HELD.lock().unwrap_or_else(PoisonError::into_inner);
-        while *held {
-            let left = WARP_WAIT.saturating_sub(began.elapsed());
+        let mut turns = WARP_TURNS.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut given = turns.given;
+        let mut since = std::time::Instant::now();
+        while turns.held {
+            if turns.given != given {
+                given = turns.given;
+                since = std::time::Instant::now();
+            }
+            let left = WARP_WAIT.saturating_sub(since.elapsed());
             assert!(
                 !left.is_zero(),
-                "no WARP turn after {WARP_WAIT:?}: the test holding it may wait for a lock or queue this test holds"
+                "WARP's turn stayed with one test for {WARP_WAIT:?}: it may wait for a lock or queue this test holds"
             );
-            held = WARP_GIVEN_BACK
-                .wait_timeout(held, left)
+            turns = WARP_GIVEN_BACK
+                .wait_timeout(turns, left)
                 .unwrap_or_else(PoisonError::into_inner)
                 .0;
         }
-        *held = true;
+        turns.held = true;
         *turn = Some(WarpTurn);
     });
 }
