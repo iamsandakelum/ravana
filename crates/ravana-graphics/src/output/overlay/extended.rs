@@ -44,8 +44,8 @@ use super::panel::{
 };
 use super::screen::Screen;
 use super::told::{
-    Asked, Detail, Drops, Holds, KeptHeaps, Pacing, Queued, Queues, Rays, Scratch, Sends, Staged,
-    Standing, States, Sweep, Told, WHY_NAMES,
+    Asked, Detail, Drops, Fed, Holds, KeptHeaps, Pacing, Queued, Queues, Rays, Scratch, Sends,
+    Staged, Standing, States, Sweep, Told, WHY_NAMES,
 };
 use crate::output::costs::PARTS;
 use crate::video::VideoMemory;
@@ -683,7 +683,9 @@ fn queues(panel: &mut Panel, queues: &Queues) {
 }
 
 /// Adds what goes up to the card and comes back a frame, each its size and
-/// its time, the texture views standing in for uploads to come a frame,
+/// its time, the fed heap's copies per frame after and before merging,
+/// `fed`, where told, the texture views standing in for uploads to come a
+/// frame,
 /// ember with any, with the held slots made again once their copies were
 /// on the card, and the slots showing nothing for want of their texture's
 /// copy a submission going to the card met, on average and at most, ember
@@ -697,13 +699,24 @@ fn traffic(
     panel: &mut Panel,
     second: &Second,
     read: Option<f64>,
-    (sends, standing): (Option<Sends>, Option<Standing>),
+    (sends, standing, fed): (Option<Sends>, Option<Standing>, Option<Fed>),
 ) {
     panel.heading("TRAFFIC");
     panel.row(
         "MEMORY SENT UP",
         traffic_value(second.copies.1, second.copies.0),
     );
+    let right = fed.map_or_else(dash, |fed| {
+        value(
+            &super::status::thousands(count(fed.sent)),
+            VALUE,
+            &format!(
+                " A FRAME FROM {}",
+                super::status::thousands(count(fed.taken))
+            ),
+        )
+    });
+    panel.row("FED COPIES", right);
     panel.row(
         "TEXTURE UPLOADS",
         traffic_value(second.textures.1, second.textures.0),
@@ -1026,7 +1039,7 @@ pub(super) fn panel(figures: &Figures, beside: &[String]) -> Panel {
         &mut panel,
         &second,
         figures.read,
-        (told.sends, told.standing),
+        (told.sends, told.standing, told.fed),
     );
     panel.rank(RANKS[3]);
     held(&mut panel, &second, told.workers, told.holds);
@@ -1316,6 +1329,7 @@ mod tests {
         let panel = panel(&figures(), &[]);
         for untold in [
             "ASKED AHEAD",
+            "FED COPIES",
             "SENDS ASIDE",
             "STANDING IN",
             "LEFT BLANK",
@@ -1441,6 +1455,18 @@ mod tests {
             Some(Row::Foot { left, .. }) if joined(left) == ravana_core::panel::BRAND
         ));
         assert_eq!(joined(right_of(&shortest, "FRAME TIME")), "40.0 MS");
+    }
+
+    /// FED COPIES shows the copies uploaded per frame after merging, then
+    /// the copies taken before merging.
+    #[test]
+    fn shows_the_fed_heaps_copies() {
+        let panel = panel(&told_figures(), &[]);
+        assert_eq!(
+            joined(right_of(&panel, "FED COPIES")),
+            "1,903 A FRAME FROM 9,858"
+        );
+        assert_eq!(right_of(&panel, "FED COPIES")[0].colour, VALUE);
     }
 
     /// The card's clocks, heat and power read as its driver told them: the

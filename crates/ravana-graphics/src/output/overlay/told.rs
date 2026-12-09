@@ -2,10 +2,11 @@
 //! the full panel or the extended figures show: the write log's questions
 //! asked ahead of submissions, the pacing of ray-tracing structure work,
 //! the host's two queues, the sends ahead of a submission's lists and the
-//! passes promised to submissions, the slots kept on their old pictures,
-//! the texture views standing in for uploads to come, the held slots
-//! made again and the slots blank for want of a copy that submissions
-//! met, the staged views found and made, the scratch slots refused, the
+//! passes promised to submissions, the fed heap's copies before and after
+//! merging, the slots kept on their old pictures, the texture views
+//! standing in for uploads to come, the held slots made again and the
+//! slots blank for want of a copy that submissions met, the staged views
+//! found and made, the scratch slots refused, the
 //! clamps' buffers kept, the levels streamed textures are asked below the
 //! game's choice with what their drop earned, the level drops' textures
 //! made ahead of the drain and left to it, and the work beside the line:
@@ -40,6 +41,9 @@ static SENDS: Whole<2> = Whole::new();
 
 /// The passes of sends promised to submissions, a frame.
 static PROMISED: Whole<1> = Whole::new();
+
+/// Fed heap copies per frame: taken by sends, and uploaded after merging.
+static FED: Whole<2> = Whole::new();
 
 /// The slots kept on what they showed now.
 static HOLDS: Whole<1> = Whole::new();
@@ -216,6 +220,14 @@ pub fn sends_second(objects: f64, feed: f64) {
 pub fn promised_second(promised: f64) {
     if super::figures_shown() {
         PROMISED.write(&[promised]);
+    }
+}
+
+/// Stores fed heap copies per frame: `taken` by sends, and `sent` after
+/// merging.
+pub fn fed_second(taken: f64, sent: f64) {
+    if super::figures_shown() {
+        FED.write(&[taken, sent]);
     }
 }
 
@@ -407,6 +419,15 @@ impl Queues {
     pub(super) fn all_waits(&self) -> f64 {
         self.waits.iter().sum()
     }
+}
+
+/// Fed heap copies per frame, before and after merging.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub(super) struct Fed {
+    /// Copies taken by sends.
+    pub taken: f64,
+    /// Copies uploaded after merging.
+    pub sent: f64,
 }
 
 /// The sends ahead of a submission's lists and the passes promised.
@@ -641,6 +662,8 @@ pub(super) struct Told {
     pub queues: Option<Queues>,
     /// The sends ahead of the lists.
     pub sends: Option<Sends>,
+    /// Fed heap copies before and after merging.
+    pub fed: Option<Fed>,
     /// The slots kept on their old pictures.
     pub holds: Option<Holds>,
     /// The texture views standing in for uploads to come.
@@ -704,6 +727,7 @@ pub(super) fn gather() -> Told {
             feed,
             promised: PROMISED.read().map(|[promised]| promised),
         }),
+        fed: FED.read().map(|[taken, sent]| Fed { taken, sent }),
         holds: HOLDS.read().map(|[held]| Holds { held }),
         standing: STANDING
             .read()

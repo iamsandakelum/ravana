@@ -447,7 +447,7 @@ fn fresh_list(host: &Host) -> Option<(ID3D12CommandAllocator, ID3D12GraphicsComm
 /// Ranges `[from, to)` of one buffer apart, by their start, those that
 /// touch joined.
 #[derive(Debug, Default)]
-struct Spans(BTreeMap<u64, u64>);
+pub(super) struct Spans(BTreeMap<u64, u64>);
 
 impl Spans {
     /// Whether one range holds all of `[from, to)`.
@@ -459,7 +459,7 @@ impl Spans {
     }
 
     /// Whether a range shares a byte with `[from, to)`.
-    fn meets(&self, from: u64, to: u64) -> bool {
+    pub(super) fn meets(&self, from: u64, to: u64) -> bool {
         self.0
             .range(..to)
             .next_back()
@@ -467,7 +467,7 @@ impl Spans {
     }
 
     /// Takes `[from, to)` in, joined with the ranges it touches.
-    fn add(&mut self, from: u64, to: u64) {
+    pub(super) fn add(&mut self, from: u64, to: u64) {
         let (mut from, mut to) = (from, to);
         if let Some((&start, &end)) = self.0.range(..=from).next_back()
             && end >= from
