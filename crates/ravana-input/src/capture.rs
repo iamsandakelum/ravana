@@ -4,8 +4,10 @@
 //! Ravana's own menu or while typing, and not on screens the game pauses
 //! for that are not known menus. F9 frees it and takes it back; a click
 //! in the window takes it back too, and that click never reaches the
-//! game. The clip is set again only when the window moves or the display
-//! changes, from the window's own thread.
+//! game. On the world map it is kept to the window and hidden but not
+//! taken, as the map's own cursor follows it. The clip is set again only
+//! when the window moves or the display changes, from the window's own
+//! thread.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
@@ -32,6 +34,10 @@ static WANTED: AtomicBool = AtomicBool::new(true);
 
 /// Whether the mouse is taken.
 static CAPTURED: AtomicBool = AtomicBool::new(false);
+
+/// Whether the mouse points on the world map: kept to the window and
+/// hidden, the map's own cursor following it, but not taken.
+static POINTING: AtomicBool = AtomicBool::new(false);
 
 /// Whether the window is being moved or sized.
 static SIZING: AtomicBool = AtomicBool::new(false);
@@ -93,7 +99,8 @@ fn handle(window: usize) -> HWND {
 /// `context` with the menus' pointer `menu`, or frees it, at `now`;
 /// whether it is taken. A left button `held` as it is taken is ignored
 /// until it goes up. While the mouse is `pointing` on the world map it is
-/// let go, as the map's cursor follows the pointer. `RAVANA_NO_CAPTURE=1`
+/// not taken, as the map's cursor follows the pointer, but it is kept to
+/// the window and hidden, so only the map's cursor shows. `RAVANA_NO_CAPTURE=1`
 /// never takes it.
 #[cfg(not(test))]
 pub(crate) fn follow(
@@ -130,22 +137,34 @@ pub(crate) fn follow(
     } else {
         FRONT_AT.store(0, Ordering::Release);
     }
-    if wanted == captured() {
-        return wanted;
-    }
-    if wanted {
-        clip(window);
-        if held {
-            SWALLOW.store(true, Ordering::Release);
+    let pointing = pointing && front && !never;
+    let mut changed = false;
+    if wanted != captured() {
+        if wanted {
+            clip(window);
+            if held {
+                SWALLOW.store(true, Ordering::Release);
+            }
+            CAPTURED.store(true, Ordering::Release);
+            tracing::info!(target: "input", "cursor captured");
+        } else {
+            let _ = unsafe { ClipCursor(None) };
+            CAPTURED.store(false, Ordering::Release);
+            tracing::info!(target: "input", "cursor released");
         }
-        CAPTURED.store(true, Ordering::Release);
-        tracing::info!(target: "input", "cursor captured");
-    } else {
-        let _ = unsafe { ClipCursor(None) };
-        CAPTURED.store(false, Ordering::Release);
-        tracing::info!(target: "input", "cursor released");
+        changed = true;
     }
-    refresh_cursor(window);
+    if POINTING.swap(pointing, Ordering::AcqRel) != pointing {
+        if pointing {
+            clip(window);
+        } else if !captured() {
+            let _ = unsafe { ClipCursor(None) };
+        }
+        changed = true;
+    }
+    if changed {
+        refresh_cursor(window);
+    }
     wanted
 }
 
@@ -251,10 +270,11 @@ pub(crate) fn from_middle(window: usize) -> (i32, i32) {
 pub fn release() {
     let _ = unsafe { ClipCursor(None) };
     CAPTURED.store(false, Ordering::Release);
+    POINTING.store(false, Ordering::Release);
 }
 
 /// Handles a message of the game's window, on its thread: the cursor
-/// hidden while taken and the arrow otherwise, F9, the clip set again
+/// hidden while taken or on the map and the arrow otherwise, F9, the clip set again
 /// when the window moves or the display changes, and a loss of the
 /// keyboard and mouse, the window deactivated, losing the focus,
 /// minimised or hidden, told to the input thread at once. The answer when
@@ -262,7 +282,7 @@ pub fn release() {
 pub fn window_message(window: usize, message: u32, wparam: usize, lparam: isize) -> Option<isize> {
     match message {
         WM_SETCURSOR if lparam & 0xFFFF == isize::try_from(HTCLIENT).unwrap_or(1) => {
-            let cursor = if captured() {
+            let cursor = if captured() || POINTING.load(Ordering::Acquire) {
                 None
             } else {
                 unsafe { LoadCursorW(None, IDC_ARROW) }.ok()
@@ -304,7 +324,7 @@ pub fn window_message(window: usize, message: u32, wparam: usize, lparam: isize)
             SIZING.store(false, Ordering::Release);
             None
         }
-        WM_MOVE | WM_SIZE | WM_DISPLAYCHANGE if captured() => {
+        WM_MOVE | WM_SIZE | WM_DISPLAYCHANGE if captured() || POINTING.load(Ordering::Acquire) => {
             clip(window);
             None
         }

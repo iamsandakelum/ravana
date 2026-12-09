@@ -3,7 +3,10 @@
 //! update notes the handler while its input is live and the map shows.
 //! Ravana's code at the update's fetch of the map's camera puts the map's
 //! cursor where the mouse is, and pans and zooms the map by what input
-//! gathered, through the map's own functions. Ravana's code at the call
+//! gathered, through the map's own functions. The cursor takes its place
+//! as a share of the middle 16:9 box of the screen, where the game lays
+//! its interface out on a screen of any shape, the camera's calls theirs
+//! as a share of the whole screen. Ravana's code at the call
 //! that centres the map's cursor keeps it where the mouse is. Every part
 //! is checked first; on a build Ravana does not know, or one whose map
 //! differs, nothing is changed and the map keeps its keys.
@@ -64,8 +67,12 @@ static SET_CURSOR: AtomicUsize = AtomicUsize::new(0);
 /// The map handler whose update ran last with its input live.
 static HANDLER: AtomicUsize = AtomicUsize::new(0);
 
-/// Whether the first drag and the first zoom were logged.
-static TOLD: [AtomicBool; 2] = [AtomicBool::new(false), AtomicBool::new(false)];
+/// Whether the first drag, the first zoom and the canvas were logged.
+static TOLD: [AtomicBool; 3] = [
+    AtomicBool::new(false),
+    AtomicBool::new(false),
+    AtomicBool::new(false),
+];
 
 /// A call of the game's of up to four registers, returning a register.
 type Call4 = extern "system" fn(u64, u64, u64, u64) -> u64;
@@ -131,6 +138,29 @@ fn shows(camera: usize) -> bool {
 /// The function of the map at `offset` from `base`, as a call.
 fn call(base: usize, offset: usize) -> Call4 {
     unsafe { std::mem::transmute::<usize, Call4>(base + offset) }
+}
+
+/// The size of the interface canvas the map camera at `camera` lays the
+/// map's cursor out on, as the game's own getter gives it; none when it
+/// gives no size.
+fn canvas_of(sites: &MapSites, base: usize, camera: usize) -> Option<[f32; 2]> {
+    let mut size = Four([0.0; 4]);
+    let out = register((&raw mut size.0).addr());
+    call(base, sites.calls.canvas_size.offset)(register(camera), out, 0, 0);
+    let [width, height, ..] = size.0;
+    let fits = |value: f32| value.is_finite() && value > 0.0;
+    (fits(width) && fits(height)).then_some([width, height])
+}
+
+/// Where the map's cursor goes for the pointer on the map camera at
+/// `camera`: its place in the middle box of the canvas's shape, the
+/// client area's share while the canvas's size is not known.
+fn marker_of(sites: &MapSites, base: usize, camera: usize) -> Option<[f32; 2]> {
+    let canvas = canvas_of(sites, base, camera);
+    if first(2) {
+        tracing::info!(target: "input", canvas = ?canvas, "the map lays its cursor out on its interface canvas, centred on the screen");
+    }
+    canvas.map_or_else(map::cursor, map::marker)
 }
 
 /// Shows the map's cursor of `handler`.
@@ -342,7 +372,7 @@ fn apply(camera: usize) {
     }
     let (drag, units) = map::take();
     let cursor = map::cursor();
-    if let Some(share) = cursor {
+    if let Some(share) = marker_of(sites, base, camera) {
         ready_cursor(sites, base, handler);
         let _ = ravana_sys::safe::write(camera + CAMERA_CURSOR_MODE, &[FREE_CURSOR]);
         let point = Four([share[0], share[1], 0.0, 0.0]);
@@ -395,18 +425,17 @@ extern "system" fn camera(holder: u64, rdx: u64, r8: u64, r9: u64) -> u64 {
 /// two floats at `point`: the point made the mouse's while the pointer
 /// moved on the map, the cursor shown, then the call.
 extern "system" fn centre(handler: u64, point: u64, r8: u64, r9: u64) -> u64 {
-    if let Some(share) = map::cursor()
+    if let (Some(sites), base) = (SITES.get(), BASE.load(Ordering::Acquire))
         && pointer_like(handler)
         && pointer_like(point)
         && let (Ok(at), Ok(owner)) = (usize::try_from(point), usize::try_from(handler))
+        && let Some(share) = camera_of(owner).and_then(|camera| marker_of(sites, base, camera))
     {
         let [x, y] = share.map(f32::to_le_bytes);
         let _ = ravana_sys::safe::write(at, &x);
         let _ = ravana_sys::safe::write(at + 4, &y);
-        if let Some(sites) = SITES.get()
-            && probe::read_u8(owner + HANDLER_CURSOR) == Some(0)
-        {
-            show_cursor(sites, BASE.load(Ordering::Acquire), owner);
+        if probe::read_u8(owner + HANDLER_CURSOR) == Some(0) {
+            show_cursor(sites, base, owner);
         }
     }
     let set_cursor =

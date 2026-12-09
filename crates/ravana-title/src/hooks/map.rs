@@ -43,6 +43,10 @@ pub struct MapCalls {
     pub mark_panned: MapCall,
     /// `reset_idle(manager)`: restarts the map's idle timer.
     pub reset_idle: MapCall,
+    /// `canvas_size(camera, out)`: the size of the interface canvas the
+    /// map's widgets are laid out on, two floats, which the map multiplies
+    /// its cursor's shares by.
+    pub canvas_size: MapCall,
 }
 
 /// The world map of one build.
@@ -170,6 +174,10 @@ pub(super) const MAP_1_0_2_1: MapSites = MapSites {
             offset: 0x22D_DFC0,
             start: &[0xC7, 0x81, 0xB8, 0x04, 0x00, 0x00, 0x00, 0x00],
         },
+        canvas_size: MapCall {
+            offset: 0x22D_A840,
+            start: &[0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x30, 0x31, 0xC0],
+        },
     },
 };
 
@@ -190,7 +198,7 @@ impl MapSites {
     }
 
     /// Every one of the map's functions Ravana calls.
-    const fn every_call(&self) -> [MapCall; 10] {
+    const fn every_call(&self) -> [MapCall; 11] {
         let calls = self.calls;
         [
             calls.add_target_delta,
@@ -203,6 +211,7 @@ impl MapSites {
             calls.show_cursor,
             calls.mark_panned,
             calls.reset_idle,
+            calls.canvas_size,
         ]
     }
 
