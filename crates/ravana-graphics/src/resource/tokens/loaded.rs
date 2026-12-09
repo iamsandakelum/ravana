@@ -110,6 +110,10 @@ fn read_back(levels: &Levels, index: u32, footprint: &Footprint) -> Option<Vec<u
         ..footprint.placed
     };
     let mut list = HostList::fresh(host).ok()?;
+    list.time_work(
+        host,
+        crate::output::card_times::Program::Own("token read-backs"),
+    );
     copies::transition(list.list(), texture.texture(), RESTING, COPY_SOURCE);
     drain::copy_out(
         list.list(),

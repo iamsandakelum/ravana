@@ -537,6 +537,7 @@ fn keeps_a_pass_open_past_dispatches_until_a_wait() {
         let list = HostList::make(host).unwrap();
         let mut indirect = ListIndirect::default();
         let mut scratch = Scratch::default();
+        let opened = std::cell::Cell::new(0);
         let mut place = |indirect: &mut ListIndirect, offset: u64, kind: u32| {
             indirect
                 .batched(
@@ -544,6 +545,7 @@ fn keeps_a_pass_open_past_dispatches_until_a_wait() {
                     list.list(),
                     &mut scratch,
                     (source.gpu, offset, kind, 0),
+                    &mut || opened.set(opened.get() + 1),
                 )
                 .map(|(_, place)| place)
         };
@@ -557,6 +559,7 @@ fn keeps_a_pass_open_past_dispatches_until_a_wait() {
         indirect.dispatched();
         assert_eq!(place(&mut indirect, 64, DRAW), Some(0));
         assert_eq!(place(&mut indirect, 80, DISPATCH), Some(PLACE_BYTES.into()));
+        assert_eq!(opened.get(), 3);
         indirect.close(list.list());
     }
 }
@@ -781,6 +784,7 @@ fn quiet_passes_run_what_the_dispatch_wrote() {
             &recording,
             &mut list.scratch,
             (records.gpu, 0, DISPATCH, 0),
+            &mut || {},
         );
         places.push(read.map(execute));
     }
@@ -795,6 +799,7 @@ fn quiet_passes_run_what_the_dispatch_wrote() {
             &recording,
             &mut list.scratch,
             (records.gpu, 0, DISPATCH, 1),
+            &mut || {},
         );
         places.push(read.map(execute));
     }
@@ -950,6 +955,7 @@ fn executions_join_runs_by_the_rules() {
                 &mut list.scratch,
                 asked(offset, writes),
                 (record, false),
+                &mut || {},
             )
             .unwrap();
         assert!(fits > 100);

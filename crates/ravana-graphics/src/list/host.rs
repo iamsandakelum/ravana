@@ -2245,6 +2245,32 @@ impl HostList {
         self.close()
     }
 
+    /// Its clamps and scratch apart, with what stamps the card's clock for a
+    /// clamp on `host` as its pass records, with `RAVANA_CARD_TIMES=1`, so an
+    /// execution joining an open pass, which records nothing, takes no stamp;
+    /// the stamp does nothing without.
+    pub fn clamp_parts<'a>(
+        &'a mut self,
+        host: &'a Host,
+    ) -> (
+        &'a mut crate::draw::clamp::ListIndirect,
+        &'a mut crate::draw::scratch::Scratch,
+        impl FnMut() + 'a,
+    ) {
+        let (list, uses, stamps) = (&self.list, &self.uses, &mut self.card_times);
+        let stamp = move || {
+            if crate::output::card_times::on() {
+                crate::output::card_times::work(
+                    host,
+                    counted(list, uses),
+                    stamps,
+                    crate::output::card_times::Program::Own(crate::draw::clamp::STAMPED),
+                );
+            }
+        };
+        (&mut self.indirect, &mut self.scratch, stamp)
+    }
+
     /// Before a piece of work of `program` recorded into it on `host`: the
     /// card's clock stamped when the program changes, with
     /// `RAVANA_CARD_TIMES=1`; nothing, the list untouched, without.

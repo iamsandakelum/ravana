@@ -441,3 +441,59 @@ fn the_pool_lets_go_of_lists_no_submission_took() {
     assert_eq!(surplus(10, 300), 0);
     assert_eq!(surplus(0, 0), 0);
 }
+
+/// On the card, with the card's clock stamped by program: the clamps' pass
+/// an indirect execution opens stamps the clamp, and an execution joining
+/// that pass, which records nothing, takes no stamp, so the work around it
+/// stands as one stretch.
+#[test]
+fn executions_joining_a_pass_take_no_stamp() {
+    use crate::draw::clamp::STAMPED;
+    use crate::draw::indirect::DISPATCH;
+    use crate::memory::factory::{self, Kind};
+    use crate::output::card_times::{self, LIST_START, Program};
+    let _turn = crate::tests::host::CARD
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let Some(source) = factory::make(host, Kind::Upload, 256) else {
+        return;
+    };
+    card_times::TESTED.set(true);
+    let mut list = HostList::fresh(host).unwrap();
+    assert!(list.close().is_ok());
+    assert!(list.reset().is_ok());
+    let recording = list.list().clone();
+    let place = |list: &mut HostList, offset: u64| {
+        let (indirect, scratch, mut stamp) = list.clamp_parts(host);
+        indirect
+            .batched(
+                host,
+                &recording,
+                scratch,
+                (source.gpu, offset, DISPATCH, 0),
+                &mut stamp,
+            )
+            .map(|(_, place)| place)
+    };
+    let opened = place(&mut list, 0);
+    list.time_work(host, Program::Own("a pass"));
+    let joined = place(&mut list, 16);
+    list.time_work(host, Program::Own("a pass"));
+    list.indirect.close(&recording);
+    let stretches = list.card_times.as_ref().map(card_times::stretches_of);
+    card_times::TESTED.set(false);
+    assert_eq!(opened, Some(0));
+    assert!(joined.is_some_and(|place| place > 0));
+    let named = |name: &str, calls: u64| (String::from(name), calls);
+    assert_eq!(
+        stretches,
+        Some(vec![
+            named(LIST_START, 1),
+            named(STAMPED, 1),
+            named("a pass", 2),
+        ])
+    );
+}

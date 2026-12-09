@@ -431,6 +431,10 @@ fn record_drain(host: &Host, taken: &[Arc<Late>], sent: u64) -> Option<HostList>
         return None;
     }
     let mut list = HostList::fresh(host).ok()?;
+    list.time_work(
+        host,
+        crate::output::card_times::Program::Own("placed uploads"),
+    );
     let mut filled = Vec::new();
     for late in taken {
         reads::read(late, true);

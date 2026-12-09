@@ -126,6 +126,10 @@ pub fn send_from(tokens: &'static Layer, host: &Host) -> Option<Drained> {
         tokens.put_back(ops);
         return None;
     };
+    list.time_work(
+        host,
+        crate::output::card_times::Program::Own("token drains"),
+    );
     let touched = record(tokens, host, list.list(), &ops);
     if list.close().is_err() {
         for (texture, state) in touched.into_iter().rev() {

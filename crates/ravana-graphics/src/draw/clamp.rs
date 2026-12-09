@@ -75,6 +75,11 @@ use crate::pipeline::host_build::HostPipeline;
 /// The clamp's program.
 const SOURCE: &str = include_str!("clamp.hlsl");
 
+/// The name the card's clock stamps the clamps' passes and clamps alone
+/// under, with `RAVANA_CARD_TIMES=1`; an execution joining an open pass
+/// records nothing and takes no stamp.
+pub const STAMPED: &str = "indirect clamp";
+
 /// Dispatches on an AMD or NVIDIA card as wide as asked, up to 2^20
 /// groups, unless `0`.
 static WIDE: Text = Text::new("RAVANA_INDIRECT_WIDE");
@@ -815,17 +820,18 @@ impl ListIndirect {
     /// clamped by the open pass while the title's copies and clears the
     /// list counted are still `writes` and it takes the record, else by a
     /// pass recorded on `list` now, of `host`'s device, its table in
-    /// `scratch`. None, recording nothing, when no pass can be made or take
-    /// the record.
+    /// `scratch`, `before` called right before it records anything. None,
+    /// recording nothing, when no pass can be made or take the record.
     pub fn batched(
         &mut self,
         host: &Host,
         list: &ID3D12GraphicsCommandList,
         scratch: &mut Scratch,
         asked: (u64, u64, u32, u64),
+        before: &mut dyn FnMut(),
     ) -> Option<(ID3D12Resource, u64)> {
         self.run = None;
-        self.take(host, list, scratch, asked, Ask::Alone)
+        self.take(host, list, scratch, asked, (Ask::Alone, before))
             .map(|(resource, place, _)| (resource, place))
     }
 
@@ -838,8 +844,9 @@ impl ListIndirect {
     /// run fit; clamped by the open pass while the title's copies and
     /// clears the list counted are still `writes` and it takes the record,
     /// else by a pass recorded on `list` now, of `host`'s device, its table
-    /// in `scratch`. None, recording nothing, when no pass can be made or
-    /// take the record. The run joins no record until it is told open.
+    /// in `scratch`, `before` called right before it records anything.
+    /// None, recording nothing, when no pass can be made or take the
+    /// record. The run joins no record until it is told open.
     pub fn run_head(
         &mut self,
         host: &Host,
@@ -847,21 +854,29 @@ impl ListIndirect {
         scratch: &mut Scratch,
         asked: (u64, u64, u32, u64),
         (record, trim): (batch::RunRecord<'_>, bool),
+        before: &mut dyn FnMut(),
     ) -> Option<(ID3D12Resource, u64, u32)> {
         self.run = None;
-        self.take(host, list, scratch, asked, Ask::Head(record, trim))
+        self.take(
+            host,
+            list,
+            scratch,
+            asked,
+            (Ask::Head(record, trim), before),
+        )
     }
 
-    /// As [`ListIndirect::batched`], the record taken as `ask` says: the
-    /// card resource, the byte of the record and how many records of its
-    /// run fit, 1 for a record alone.
+    /// As [`ListIndirect::batched`], the record taken as `ask` says, `before`
+    /// called right before a pass is recorded, not for a record joining the
+    /// open pass, which records nothing: the card resource, the byte of the
+    /// record and how many records of its run fit, 1 for a record alone.
     fn take(
         &mut self,
         host: &Host,
         list: &ID3D12GraphicsCommandList,
         scratch: &mut Scratch,
         (copy, offset, kind, writes): (u64, u64, u32, u64),
-        ask: Ask<'_>,
+        (ask, before): (Ask<'_>, &mut dyn FnMut()),
     ) -> Option<(ID3D12Resource, u64, u32)> {
         if kind != indirect::DISPATCH && kind != fold::FOLDED {
             self.waited();
@@ -888,6 +903,7 @@ impl ListIndirect {
         self.batch = None;
         self.region = None;
         let clamp = batch::shared(host)?;
+        before();
         let budget = self.budget(host, list)?;
         let sizes = (batch::job_list_bytes(), batch::destination_bytes());
         let piece = scratch.take(host, sizes.0)?;
