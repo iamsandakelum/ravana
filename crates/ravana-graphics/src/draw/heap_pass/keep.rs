@@ -14,6 +14,7 @@
 //! the range found taken.
 
 use std::collections::{BTreeMap, HashMap};
+use std::hash::BuildHasherDefault;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
@@ -265,8 +266,9 @@ struct Spanned {
 /// at, as joining every range at each pass gives.
 #[derive(Debug, Default)]
 pub(super) struct Joined {
-    /// The ranges of each copy by its serial number.
-    copies: HashMap<u64, Spanned>,
+    /// The ranges of each copy by its serial number, hashed through
+    /// [`crate::list::host::Spread`].
+    copies: HashMap<u64, Spanned, BuildHasherDefault<crate::list::host::Spread>>,
 }
 
 /// Where `range` ends, cut to its copy's end.

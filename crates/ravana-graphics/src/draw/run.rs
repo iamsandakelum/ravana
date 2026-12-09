@@ -941,23 +941,17 @@ impl Heaps for CardHeaps<'_> {
             };
         laps.lap(FreshPart::Found as usize);
         if made || moved {
-            for number in (0..table.count).filter(|&number| !table.reads(number)) {
-                table_slot(
-                    heap,
-                    first_title + number,
-                    false,
-                    self.list.backlog_batch(heap),
-                );
-            }
+            let made_slots = (0..table.count)
+                .filter(|&number| !table.reads(number))
+                .map(|number| first_title + number);
+            heap_pass::table_slots(heap, made_slots, false, self.list.backlog_batch(heap));
         }
         constants::table(made);
         self.list.tables.took(table.plan.slot, first, table.count);
         let read = (0..table.count)
             .filter(|&number| table.reads(number))
             .map(|number| first_title + number);
-        for slot in read.clone() {
-            table_slot(heap, slot, true, self.list.backlog_batch(heap));
-        }
+        heap_pass::table_slots(heap, read.clone(), true, self.list.backlog_batch(heap));
         laps.lap(FreshPart::Noted as usize);
         if made || moved {
             for slot in read.clone() {
@@ -1031,15 +1025,13 @@ impl Heaps for CardHeaps<'_> {
         }
         laps.lap(FreshPart::Found as usize);
         if made {
-            for number in (0..inside).filter(|&number| !table.reads(number)) {
-                let batch = self.list.backlog_batch(heap);
-                table_slot(heap, first_title + number, false, batch);
-            }
+            let made_slots = (0..inside)
+                .filter(|&number| !table.reads(number))
+                .map(|number| first_title + number);
+            heap_pass::table_slots(heap, made_slots, false, self.list.backlog_batch(heap));
         }
-        for number in read.clone() {
-            let batch = self.list.backlog_batch(heap);
-            table_slot(heap, first_title + number, true, batch);
-        }
+        let read_slots = read.clone().map(|number| first_title + number);
+        heap_pass::table_slots(heap, read_slots, true, self.list.backlog_batch(heap));
         laps.lap(FreshPart::Noted as usize);
         let readied = readied_at(self.list.ready_stamp(), ready, table.stores);
         let mut textures = false;

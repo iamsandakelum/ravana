@@ -493,3 +493,32 @@ fn handed_changes_are_named_in_order() {
         Vec::<u32>::new()
     );
 }
+
+/// The buffer pass's findings by slot: the table grows to the next power of
+/// two past each slot noted, keeps what a slot's range was found from where
+/// it was put, and forgets every such finding at once.
+#[test]
+fn findings_are_kept_by_slot() {
+    let mut found = super::Found::default();
+    assert!(found.range(5).is_none() && found.looked(5).is_none());
+    let looked = super::keep::Looked {
+        record: 7,
+        rests: 1,
+        memory: (0x1000, 64),
+    };
+    if let Some(place) = found.place(5) {
+        place.looked = Some(looked);
+    }
+    found.looked += 1;
+    let grown = found.slots.len();
+    let _ = found.place(9);
+    assert_eq!((grown, found.slots.len()), (8, 16));
+    assert_eq!(found.looked(5), Some(&looked));
+    assert!(found.looked(9).is_none() && found.looked(40).is_none());
+    found.clear_looked();
+    assert!(found.looked(5).is_none());
+    assert_eq!(
+        (found.looked, found.ranges, found.ranges().count()),
+        (0, 0, 0)
+    );
+}

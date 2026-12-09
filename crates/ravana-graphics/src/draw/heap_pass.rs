@@ -660,15 +660,76 @@ struct Seen {
     range: Option<Range>,
 }
 
+/// What the buffer pass found of one slot: the range its view reads, and,
+/// while ranges are kept, what that range was found from.
+#[derive(Debug, Default)]
+struct SlotFound {
+    /// The copy and range of title memory its view reads.
+    range: Option<Range>,
+    /// What its range was found from, while ranges are kept.
+    looked: Option<keep::Looked>,
+}
+
+/// What the buffer pass found of each slot, by slot number: a slot's range
+/// and what it was found from lie side by side, so noting a slot touches
+/// one place in memory. Grows to the highest slot noted. Counts the slots
+/// with a range and those with what their range was found from.
+#[derive(Debug, Default)]
+struct Found {
+    /// Each slot's findings, by slot number.
+    slots: Vec<SlotFound>,
+    /// How many slots have a range.
+    ranges: usize,
+    /// How many slots have what their range was found from.
+    looked: usize,
+}
+
+impl Found {
+    /// The range slot `slot` reads, when found.
+    fn range(&self, slot: u32) -> Option<&Range> {
+        self.slots.get(usize::try_from(slot).ok()?)?.range.as_ref()
+    }
+
+    /// What slot `slot`'s range was found from, when kept.
+    fn looked(&self, slot: u32) -> Option<&keep::Looked> {
+        self.slots.get(usize::try_from(slot).ok()?)?.looked.as_ref()
+    }
+
+    /// The findings of slot `slot`, the table grown to reach it.
+    fn place(&mut self, slot: u32) -> Option<&mut SlotFound> {
+        let at = usize::try_from(slot).ok()?;
+        if at >= self.slots.len() {
+            let len = at.checked_add(1)?.next_power_of_two();
+            self.slots.resize_with(len, SlotFound::default);
+        }
+        self.slots.get_mut(at)
+    }
+
+    /// Forgets what every slot's range was found from.
+    fn clear_looked(&mut self) {
+        if self.looked == 0 {
+            return;
+        }
+        for found in &mut self.slots {
+            found.looked = None;
+        }
+        self.looked = 0;
+    }
+
+    /// The ranges found.
+    fn ranges(&self) -> impl Iterator<Item = &Range> {
+        self.slots.iter().filter_map(|found| found.range.as_ref())
+    }
+}
+
 /// What the buffer pass of a view heap learnt, its own: the slots showing
 /// buffer views are kept beside it, a bit each, as every slot made changes
 /// them.
 #[derive(Debug, Default)]
 struct BufferSlots {
-    /// The copy and range of title memory each slot looked at reads.
-    ranges: HashMap<u32, Range>,
-    /// While ranges are kept, what each slot's range was found from.
-    looked: HashMap<u32, keep::Looked>,
+    /// The copy and range of title memory each slot looked at reads, and,
+    /// while ranges are kept, what each range was found from.
+    found: Found,
     /// While ranges are kept, the ranges joined by copy.
     joined: Option<keep::Joined>,
     /// The slots whose views read other memory than when last found, with
@@ -690,12 +751,14 @@ impl BufferSlots {
         (range, looked): (Option<Range>, Option<keep::Looked>),
         indexed: bool,
     ) {
-        let old = match range {
-            Some(range) => self.ranges.insert(slot, range),
-            None => self.ranges.remove(&slot),
+        let Some(place) = self.found.place(slot) else {
+            return;
         };
+        let old = std::mem::replace(&mut place.range, range);
+        let before = std::mem::replace(&mut place.looked, looked);
+        let now = (place.range.is_some(), place.looked.is_some());
         if let Some(joined) = self.joined.as_mut() {
-            let new = self.ranges.get(&slot);
+            let new = place.range.as_ref();
             if !keep::same_range(old.as_ref(), new) {
                 if let Some(old) = &old {
                     joined.take(old);
@@ -705,10 +768,9 @@ impl BufferSlots {
                 }
             }
         }
-        let before = match looked {
-            Some(looked) => self.looked.insert(slot, looked),
-            None => self.looked.remove(&slot),
-        };
+        let found = &mut self.found;
+        found.ranges = found.ranges + usize::from(now.0) - usize::from(old.is_some());
+        found.looked = found.looked + usize::from(now.1) - usize::from(before.is_some());
         if indexed && before.is_none_or(|before| Some(before.memory) != memory) {
             self.unplaced.push((slot, memory));
         }
@@ -719,11 +781,11 @@ impl BufferSlots {
     fn spans(&mut self, keeps: bool) -> Vec<Range> {
         if !keeps {
             self.joined = None;
-            self.looked.clear();
-            return spans_of(&self.ranges);
+            self.found.clear_looked();
+            return spans_of(self.found.ranges());
         }
         self.joined
-            .get_or_insert_with(|| keep::Joined::of(self.ranges.values()))
+            .get_or_insert_with(|| keep::Joined::of(self.found.ranges()))
             .spans()
     }
 }
@@ -734,7 +796,7 @@ fn kept_totals() -> (usize, usize) {
     every_state().iter().fold((0, 0), |(slots, copies), state| {
         let buffers = state.buffers.lock().unwrap_or_else(PoisonError::into_inner);
         let joined = buffers.joined.as_ref().map_or(0, keep::Joined::count);
-        (slots + buffers.ranges.len(), copies + joined)
+        (slots + buffers.found.ranges, copies + joined)
     })
 }
 
@@ -1581,7 +1643,7 @@ fn find_spans(
             .range
             .filter(|_| state.buffer_slots.is_marked(seen.slot));
         let checked = seen.again != Again::default();
-        let differs = checked && !keep::same_range(buffers.ranges.get(&seen.slot), range.as_ref());
+        let differs = checked && !keep::same_range(buffers.found.range(seen.slot), range.as_ref());
         if seen.again.keep && differs {
             keep::differed(
                 seen.slot,
@@ -1665,8 +1727,8 @@ fn to_find(
             .and_then(|handle| unsafe { record::read(handle, VIEW_TAG) })
             .map_or(0, |(i, g)| u64::from(g) << 32 | u64::from(i));
         let standing = buffers
-            .looked
-            .get(&slot)
+            .found
+            .looked(slot)
             .filter(|looked| looked.record == record)
             .map_or(Kept::Moved, |looked| {
                 keep::standing(looked, switches.region.on)
@@ -1706,9 +1768,9 @@ fn to_find(
 
 /// The ranges of `ranges` joined by copy, from the lowest address to the
 /// highest end, cut to the copy's end.
-fn spans_of(ranges: &HashMap<u32, Range>) -> Vec<Range> {
+fn spans_of<'a>(ranges: impl Iterator<Item = &'a Range>) -> Vec<Range> {
     let mut spans: HashMap<u64, Range> = HashMap::new();
-    for (copy, address, bytes) in ranges.values() {
+    for (copy, address, bytes) in ranges {
         let (start, length) = copy.range();
         let end = address.saturating_add(*bytes).min(start + length);
         let span = spans
@@ -1758,6 +1820,40 @@ pub fn table_slot_held(heap: &DescriptorHeap, slot: u32, read: bool, batch: &mut
             (&state.shadow, batch),
             Switches::chosen(),
         );
+    }
+}
+
+/// A table's making of slots `slots` of the title view heap `heap`, or its
+/// reads of them when `read`, as [`table_slot`] and [`table_slot_held`] note
+/// each, the ways out of the pick backlog held in `batch` when there is one:
+/// the heap's pass state, the frame and the switches are read once for the
+/// table.
+pub fn table_slots(
+    heap: &DescriptorHeap,
+    slots: impl Iterator<Item = u32>,
+    read: bool,
+    batch: Option<&mut Batch<'_>>,
+) {
+    let Some(state) = state_of(heap) else {
+        return;
+    };
+    let frame = crate::frames_begun();
+    let switches = Switches::chosen();
+    match batch {
+        Some(batch) => {
+            for slot in slots {
+                state
+                    .stamps
+                    .table_held((slot, frame, read), (&state.shadow, batch), switches);
+            }
+        }
+        None => {
+            for slot in slots {
+                state
+                    .stamps
+                    .table((slot, frame, read), state.queue(), switches);
+            }
+        }
     }
 }
 
