@@ -557,9 +557,10 @@ fn card_text(card: &Adapter) -> Vec<Piece> {
 }
 
 /// The graphics rows: the card the game runs on, warned of when its
-/// driver is older than the oldest Ravana is known to work with, the other
-/// cards, what the card's device supports against what Ravana needs, and
-/// the scheduling switch. Software cards are left out.
+/// driver is older than the oldest Ravana is known to work with, an AMD
+/// card as one in testing, the other cards, what the card's device
+/// supports against what Ravana needs, and the scheduling switch.
+/// Software cards are left out.
 fn graphics_rows(cards: &Result<Vec<Adapter>, String>, scheduling: Option<u32>) -> Vec<Row> {
     let cards = match cards {
         Ok(cards) => cards,
@@ -587,6 +588,11 @@ fn graphics_rows(cards: &Result<Vec<Adapter>, String>, scheduling: Option<u32>) 
             }
             _ => Row::status(Mark::Done, "card", card_text(card)),
         },
+        Some((card, _)) if card.vendor == Vendor::Amd => {
+            let mut text = card_text(card);
+            text.push(plain(": AMD cards are in testing, RX 6000 or newer"));
+            Row::status(Mark::Warning, "card", text)
+        }
         Some((card, _)) => {
             let mut text = card_text(card);
             text.push(plain(": only NVIDIA cards are tested so far"));
@@ -686,15 +692,12 @@ fn shader_rows(capabilities: &Capabilities) -> [Row; 4] {
     } else {
         format!("{least} to {most} lanes")
     };
-    let waves = Row::status(
-        Mark::Info,
-        "waves",
-        vec![
-            plain(lanes),
-            dot(),
-            plain("programs written for 64 lanes are lowered"),
-        ],
-    );
+    let whole = if most >= 64 {
+        "programs written for 64 lanes run whole"
+    } else {
+        "programs written for 64 lanes are lowered"
+    };
+    let waves = Row::status(Mark::Info, "waves", vec![plain(lanes), dot(), plain(whole)]);
     [shaders, mesh, binding, waves]
 }
 
@@ -1399,6 +1402,32 @@ pub(crate) mod tests {
                 .lines()
                 .iter()
                 .all(|line| !line.contains("the title") && !line.contains("7952987A"))
+        );
+    }
+
+    /// An AMD card is told as one in testing, RX 6000 or newer, and its
+    /// waves of 32 to 64 lanes run programs written for 64 lanes whole.
+    #[test]
+    fn tells_an_amd_card_in_testing() {
+        let mut facts = fixture();
+        if let Ok(cards) = facts.cards.as_mut() {
+            cards[0].name = String::from("AMD Radeon RX 7900 XTX");
+            cards[0].vendor = Vendor::Amd;
+            cards[0].driver = Some(DriverVersion([32, 0, 21_045, 29_003]));
+            if let Some(capabilities) = cards[0].capabilities.as_mut() {
+                (capabilities.wave_lanes_min, capabilities.wave_lanes_max) = (32, 64);
+            }
+        }
+        let (mark, text) = row(&facts, "card").unwrap();
+        assert_eq!(mark, Mark::Warning);
+        assert!(
+            text.ends_with(": AMD cards are in testing, RX 6000 or newer"),
+            "{text}"
+        );
+        let (_, waves) = row(&facts, "waves").unwrap();
+        assert_eq!(
+            waves,
+            "32 to 64 lanes · programs written for 64 lanes run whole"
         );
     }
 

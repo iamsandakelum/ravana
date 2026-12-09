@@ -33,7 +33,9 @@ game's own code on your PC.
 
 <sub><b>ON THE WAY</b></sub><br>
 <img alt="Native 30 fps, in progress" src="https://img.shields.io/badge/native%2030%20fps-in%20progress-D29922?style=flat-square">
+<img alt="AMD Radeon RX 6000 and newer, in testing" src="https://img.shields.io/badge/AMD%20Radeon-RX%206000%20and%20newer%2C%20in%20testing-D29922?style=flat-square&logo=amd&logoColor=white">
 <img alt="AMD FSR upscaling and frame generation, in testing" src="https://img.shields.io/badge/AMD%20FSR-in%20testing-D29922?style=flat-square&logo=amd&logoColor=white">
+<img alt="AMD Radeon Anti-Lag 2, in testing" src="https://img.shields.io/badge/AMD%20Anti--Lag%202-in%20testing-D29922?style=flat-square&logo=amd&logoColor=white">
 <img alt="NVIDIA Reflex, planned" src="https://img.shields.io/badge/NVIDIA%20Reflex-planned-6E7681?style=flat-square&logo=nvidia&logoColor=white">
 
 <b><a href="#getting-started">Get started</a></b> ·
@@ -136,7 +138,7 @@ being comfortably playable:
 | | Minimum | Recommended | Tested on (ASUS ROG Strix G16) |
 |---|---|---|---|
 | **Windows** | Windows 11, 64-bit (build 22000 or newer) | Windows 11 with this month's updates | Windows 11 Pro 26H2, build 26300 |
-| **Graphics card** | Direct3D 12 with shader model 6.6, mesh shaders and resource binding tier 3; 8 GB of video memory, with the Series S profile; on an NVIDIA card, driver 621.47 or newer | NVIDIA GeForce RTX 40 or 50 series with 10 GB or more for the Series X profile, and a current Game Ready driver | NVIDIA GeForce RTX 5070 Laptop GPU, 8 GB, driver 621.47 |
+| **Graphics card** | Direct3D 12 with shader model 6.6, mesh shaders and resource binding tier 3; 8 GB of video memory, with the Series S profile; on an NVIDIA card, driver 621.47 or newer; an AMD Radeon RX 6000 or newer runs in testing | NVIDIA GeForce RTX 40 or 50 series with 10 GB or more for the Series X profile, and a current Game Ready driver | NVIDIA GeForce RTX 5070 Laptop GPU, 8 GB, driver 621.47 |
 | **Processor** | 64-bit with AVX2, FMA3, BMI2, F16C and MOVBE | 8 or more fast cores, like the console's 8 | Intel Core i9-14900HX: 8 performance and 16 efficiency cores |
 | **Memory (RAM)** | 24 GB | 32 GB | 32 GB |
 | **Page file** | Room for the game's commit, about 15 GB to the start screen; a system-managed page file gives this | System-managed, on an SSD | System-managed, 67.6 GiB commit limit |
@@ -166,8 +168,9 @@ being comfortably playable:
 - **Graphics features.** Every one of them is used on every frame: the console's
   shader programs are recompiled for shader model 6.6, the game draws its world
   with mesh shaders, and the translated programs find their resources in
-  directly indexed descriptor heaps. Cards from AMD and Intel that offer the
-  same features should work, but only NVIDIA cards are tested so far.
+  directly indexed descriptor heaps. AMD Radeon RX 6000 cards and newer have
+  them and run in testing; Intel cards with them should work, but are not
+  tested.
 - **Processor instructions.** The game's own code runs directly on your
   processor and uses AVX2 and its companions. On other processors, Ravana does
   the work of the few instructions only AMD processors have when the game
@@ -1211,8 +1214,29 @@ settings live in `storage` beside it. Your game folder is never written to.
 <summary><b>Will it run on AMD or Intel graphics?</b></summary>
 
 Ravana is designed and tuned for NVIDIA RTX cards, and that is where it is
-tested. Cards from AMD and Intel with the same Direct3D 12 features should
-work, but only NVIDIA cards are tested so far.
+tested. AMD Radeon RX 6000 cards and newer run in testing: no AMD card is at
+hand here, so players' reports decide what works. An RX 5000 or an older card
+lacks the mesh shaders the game draws its world with. On an AMD card:
+
+- The shaders are translated for AMD's waves of 64 lanes, a few of them in
+  forms AMD's driver needs, each with a switch of its own under
+  [the shader translator](FLAGS.md#the-shader-translator).
+- The view heap holds a million views, as on NVIDIA's cards, so the shaders
+  bind as they do there and Ravana's own faster shaders run.
+- At most eight threads build pipelines at once, a pipeline AMD's driver fails
+  to build inside its compiler is dropped rather than ending the game, and the
+  breakable glass's depth pass, which AMD's driver cannot build on RX 7000 and
+  9000 cards, is left out.
+- AMD Radeon Anti-Lag 2 runs while no frames are generated, and AMD FSR
+  (`ravana get fsr`) upscales and generates frames.
+
+To test, run `ravana doctor`, then play with the defaults. If the card is lost
+or the picture is wrong, send the newest log from `%LOCALAPPDATA%\Ravana\logs`,
+the doctor's sheet, the card and its Adrenalin version. Setting one AMD switch
+to `0` at a time, or [`RAVANA_HOST_WAVE`](FLAGS.md#the-shader-translator) to
+`32`, which translates the shaders as for NVIDIA's cards, shows which form is
+at fault. Intel cards with the same
+Direct3D 12 features should work, but are not tested.
 </details>
 
 <details>
@@ -1288,6 +1312,8 @@ When the game stops, Ravana says why in plain words and keeps the full log in
 | With `ray_tracing = "hardware"`, the game stops with *the card's device was removed* | A known fault of ray tracing on the RT cores in this version: a build of the ray-tracing structures can stop the graphics card, most often at the first frames of the world, when a new area streams in, or after the window loses focus | Use `off` or `software` until a fix is out |
 | Graphics look corrupted, or textures are missing | The game is drawing with shaders or pipelines not built yet | Run `ravana warm` once: it builds every shader and pipeline the game draws with. Then start again |
 | The launch screen or `ravana doctor` warns of the driver, or the game stops while pipelines are built | An NVIDIA driver older than 621.47, which fails to build some of the game's shaders | Update the driver in the NVIDIA app, then start again |
+| On an AMD card, the game stops with *the card's device was removed*, or part of the picture is wrong | A form of the shaders AMD's driver takes badly: AMD cards are in testing | Send the newest log, the `ravana doctor` sheet and the Adrenalin version. Setting one of [the shader translator's](FLAGS.md#the-shader-translator) AMD switches to `0` at a time, or [`RAVANA_HOST_WAVE`](FLAGS.md#the-shader-translator) to `32`, shows which form is at fault |
+| On an RX 9000 card, AMD FSR's frame generation stutters, or the card is lost as the world loads | AMD's newest frame generation on these cards | Set [`RAVANA_FSR_FG_VERSION`](FLAGS.md#the-window-and-the-picture) to `3.1` |
 | Every start builds pipelines again | The graphics driver keeps a limited cache and drops the oldest | In the NVIDIA Control Panel set *Shader Cache Size* to *Unlimited* (*Manage 3D settings*), then run `ravana warm` once |
 | The picture tears | Your display runs at a rate that is not a multiple of the frame rate, so each frame goes out the moment it is ready, but the graphics card is not using variable refresh on it | Set the display to a multiple of the frame rate, such as 60 or 120 Hz at 30 (Windows' *Display* settings, *Advanced display*), which needs nothing else. Or turn on variable refresh. On an NVIDIA card, turn on G-SYNC in the NVIDIA app (*System* > *Displays*; for a display NVIDIA has not validated, turn it on for that display), or in the NVIDIA Control Panel (*Display* > *Set up G-SYNC*) on drivers older than 610, and if the game's program settings set *Monitor Technology* to *Fixed Refresh*, set it to *G-SYNC Compatible*; a FreeSync display needs DisplayPort, or HDMI on an RTX 30 or newer where the display has HDMI 2.1 variable refresh, as FreeSync over HDMI works only with AMD cards. On AMD turn on FreeSync in AMD Software, on Intel Adaptive Sync over DisplayPort. Windows' *Advanced display* page (*Display information*) says whether the driver offers variable refresh for the display. |
 
