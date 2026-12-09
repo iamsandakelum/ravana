@@ -904,7 +904,9 @@ impl Run {
     /// objects its lists used under open locks, each taken once for all of
     /// them, or once for each list with `RAVANA_OPEN_USES_ONCE=0`, the
     /// repeats counted either way, and the registry's and the streamed
-    /// levels' sends, as [`send_ahead`] gives them.
+    /// levels' sends, as [`send_ahead`] gives them. With
+    /// `RAVANA_RACED_CONSTANTS=1`, the bytes of the constants each list
+    /// reads through the fed heap are taken once the copies are sent.
     fn ahead(
         &mut self,
         host: &Host,
@@ -928,7 +930,13 @@ impl Run {
                 crate::memory::uploaded::submitting(side.host.open_uses());
             }
         });
-        send_ahead(host)
+        let sent = send_ahead(host);
+        if crate::list::raced::on() {
+            for side in &mut self.sides {
+                side.host.raced.take();
+            }
+        }
+        sent
     }
 
     /// What its lists' shaders, and the title copies `steps` did on the
@@ -2043,8 +2051,10 @@ impl Landing {
     /// noted finished, what the streamed levels' drain sent noted sent if
     /// no value was given and its list recycled, the copies of read-back
     /// objects written into title memory, what shaders wrote brought back
-    /// unless the relay took its plan for its batch, and each list's
-    /// deferred writes done in the order the lists ran.
+    /// unless the relay took its plan for its batch, with
+    /// `RAVANA_RACED_CONSTANTS=1` the constants each list read through the
+    /// fed heap compared with their bytes at its submission, and each
+    /// list's deferred writes done in the order the lists ran.
     fn land_shown(&mut self, host: &Host) {
         let finished = host.finished();
         for copy in self.firsts.drain(..) {
@@ -2061,6 +2071,11 @@ impl Landing {
             let bringing_back = Instant::now();
             crate::memory::back::after(host, plan);
             costs::add(Cost::CopyBack, bringing_back.elapsed(), 0);
+        }
+        if crate::list::raced::on() {
+            for side in &mut self.sides {
+                side.host.raced.compare();
+            }
         }
         for &index in &self.order {
             if let Some(side) = self.sides.get(index) {

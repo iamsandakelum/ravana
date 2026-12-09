@@ -345,6 +345,18 @@ unsafe fn title_heap<'a>(heap: usize) -> &'a DescriptorHeap {
 }
 
 impl CardHeaps<'_> {
+    /// Notes on the list, with `RAVANA_RACED_CONSTANTS=1`, that a bind
+    /// reads `size` bytes of constants at title `address` in place, where
+    /// they lie in the fed heap, `crate::list::raced`.
+    fn note_raced(&mut self, address: u64, size: u32) {
+        if crate::list::raced::on()
+            && crate::memory::feed::on()
+            && crate::memory::feed::holds(address, u64::from(size).max(1))
+        {
+            self.list.raced.note(address, size);
+        }
+    }
+
     /// The title view heap bound and its PC heap, when there are both, the
     /// PC heap borrowed, as the list keeps it while it may run.
     fn view_heap(&self) -> Option<(&'static DescriptorHeap, &'static PcHeap)> {
@@ -420,6 +432,9 @@ impl CardHeaps<'_> {
             _ => None,
         };
         let in_copy = found.is_some();
+        if in_copy {
+            self.note_raced(address, size.clamp(1, MOST_CONSTANT));
+        }
         let gpu = found.or_else(|| {
             self.list.fill_for_slot(
                 self.host,
@@ -698,6 +713,7 @@ impl CardHeaps<'_> {
             },
         )?;
         constants::counted(constants::Place::InCopy(gpu));
+        self.note_raced(address, size.clamp(1, MOST_CONSTANT));
         Some(slot)
     }
 
@@ -895,6 +911,12 @@ impl Heaps for CardHeaps<'_> {
             };
             if let Some(pc) = heap.card_ref() {
                 readied_by_list(|| rebuild_slot(self.host, pc, heap, slot, true));
+            }
+            if crate::list::raced::on()
+                && let Some((constants, size)) = unsafe { constant_view(address) }
+                && constants.is_multiple_of(256)
+            {
+                self.note_raced(constants, size.clamp(1, MOST_CONSTANT));
             }
             let words = unsafe { record::read(address, VIEW_TAG) };
             let key = words.map_or(0, |(i, g)| u64::from(g) << 32 | u64::from(i));
@@ -1820,7 +1842,8 @@ type Watched = (Option<Watch>, Vec<Arc<PcTexture>>);
 
 /// Binds `made` for `call` on `pc` as [`bind_call`] does, noting the
 /// copies it names when the call of the title's `pipeline` is watched:
-/// the watch with them; none when the call cannot be bound.
+/// the watch with them; none when the call cannot be bound. A bound call
+/// gets the full barrier `RAVANA_BARRIER_EVERY` puts before it, if any.
 fn bind_watched(
     host: &Host,
     pc: &mut HostList,
@@ -1832,6 +1855,9 @@ fn bind_watched(
     let call = words.0;
     let bound = bind_call(host, pc, (state, heaps), made, words);
     let named = watched_copies(pc, watch.as_ref(), call == Call::Dispatch);
+    if bound {
+        super::barrier_every::before(host, pc, call, made);
+    }
     bound.then_some((watch, named))
 }
 
@@ -2566,13 +2592,22 @@ unsafe fn run_indirect(
 /// Whether the indirect execution of one record of `kind` at title
 /// `arguments`, with no count and not folded, by the title's `pipeline`,
 /// may run together with others, `RAVANA_CLAMP_RUNS`: its record is
-/// clamped by the list's pass of many, not run as made, and no capture
-/// watches its pipeline.
+/// clamped by the list's pass of many, not run as made, no capture
+/// watches its pipeline, and `RAVANA_BARRIER_EVERY` puts no barrier before
+/// it.
 fn runs_take(pipeline: &Pipeline, kind: u32, arguments: u64) -> bool {
     super::runs::on()
         && super::batch::TOGETHER.on()
         && !runs_as_made(kind, arguments)
         && crate::output::capture::at::watched(pipeline).is_none()
+        && !super::barrier_every::stands_before(
+            call_of(kind),
+            pipeline
+                .record()
+                .stages()
+                .iter()
+                .map(|shader| shader.short.as_str()),
+        )
 }
 
 /// Whether the execution of one record of `kind` at title `arguments`, with

@@ -564,6 +564,9 @@ pub struct HostList {
     /// to take, and whether one item of it is estimated past what goes to
     /// the card only alone (`structures::budget`).
     structure_work: (u64, bool),
+    /// The constants its binds read in place in the fed heap, and their
+    /// bytes at its submission, with `RAVANA_RACED_CONSTANTS=1`.
+    pub raced: crate::list::raced::Held,
 }
 
 /// A layout the title's barriers in a list leave subresources of a laid
@@ -854,6 +857,7 @@ impl HostList {
             handed: Vec::new(),
             structures: crate::structures::book::Pending::default(),
             structure_work: (0, false),
+            raced: crate::list::raced::Held::default(),
         })
     }
 
@@ -2351,6 +2355,7 @@ impl HostList {
         self.epoch = EPOCHS.fetch_add(1, Ordering::Relaxed);
         crate::draw::trail::forget(self.number);
         self.deferred.clear();
+        self.raced.clear();
         self.held.clear();
         self.filled.clear();
         self.scratch.reset();
