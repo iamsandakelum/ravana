@@ -14,10 +14,12 @@ use ravana_d3d::Gpu;
 
 use super::card::{
     LANES, LOADED, MINUS_ONE, STORED, UAV_VIEW, gpus, gpus_of_wave, lane_program, lanes_ran,
-    lowered, validated, viewing,
+    lowered, lowered_with, validated, viewing,
 };
 use super::checks::{INTEGER_MODIFIERS, INTEGER_RESULT};
+use super::options::{HostFacts, LowerSwitches};
 use super::tests::{constant_in, walked_on};
+use crate::emit::switches::lower_switches;
 use crate::encode::{
     LITERAL, Random, SDWA, find, int, sdwa, sop1, sop2, sopc, sopp, vgpr, vop1, vop2, vop3,
     vop3_carry, vop3_three, vop3p, vopc,
@@ -1380,4 +1382,81 @@ fn three_source_extremes() {
     );
     check_folded(&case, &lanes);
     check_card(&case, &mut gpus(), &lanes);
+}
+
+/// Literal selectors of byte permutes, four to a case: bytes of one source
+/// moved by one distance with others and alone, each source whole and
+/// turned round, the signs of each half over part of a dword and all of
+/// it, and 0 and 0xFF bytes alone and among the rest.
+const SELECTORS: [[u32; 4]; 4] = [
+    [0x0C06_0500, 0x0100_0504, 0x0302_0706, 0x0706_0504],
+    [0x0302_0100, 0x0001_0203, 0x0D0C_0908, 0x0A0B_0809],
+    [0x0C0C_0C0C, 0xFFFF_FFFF, 0x0505_0505, 0x0E0D_0C0B],
+    [0x0B0B_0B0B, 0x0408_000D, 0x0607_0203, 0x0500_0C07],
+];
+
+/// The words of a byte permute of VGPRs 2 and 3 into VGPR `to` by the
+/// literal `selector`.
+fn literal_permute(to: u32, selector: u32) -> [u32; 3] {
+    let [head, tail] = vop3_three("v_perm_b32", to, vgpr(LOADED), vgpr(LOADED + 1), LITERAL);
+    [head, tail, selector]
+}
+
+/// A byte permute by a literal selector gives the console's bytes, folded
+/// and in every lane on WARP and the card.
+#[test]
+fn permutes_by_literal_selectors() {
+    let cases: Vec<Case> = SELECTORS
+        .iter()
+        .map(|&selectors| {
+            let body = (STORED..)
+                .zip(selectors)
+                .flat_map(|(to, selector)| literal_permute(to, selector))
+                .collect();
+            Case::new(
+                format!("v_perm_b32 by {selectors:08x?}"),
+                body,
+                move |[a, b, ..]| {
+                    selectors
+                        .map(|selector| bytewise("v_perm_b32", [a, b, selector]).unwrap())
+                        .to_vec()
+                },
+            )
+        })
+        .collect();
+    check_all(&cases);
+}
+
+/// The container of `body`'s lane program lowered with byte moves on or
+/// off, tidied.
+fn moved(body: &[u32], moves: bool) -> Vec<u8> {
+    let native = viewing(&lane_program(body, &[STORED], None), UAV_VIEW, LANES);
+    let switches = LowerSwitches {
+        byte_moves: moves,
+        ..LowerSwitches::default()
+    };
+    lowered_with(&native, false, HostFacts::default(), switches)
+        .unwrap()
+        .finished
+        .container
+}
+
+/// Byte moves make a smaller program of permutes by literal selectors.
+#[test]
+fn byte_moves_make_smaller_programs() {
+    let permutes: Vec<u32> = (STORED..)
+        .zip(SELECTORS[0])
+        .flat_map(|(to, selector)| literal_permute(to, selector))
+        .collect();
+    let (on, off) = (moved(&permutes, true).len(), moved(&permutes, false).len());
+    assert!(on < off, "on {on}, off {off}");
+}
+
+/// Byte moves are on unless `RAVANA_BYTE_MOVES` is `0`.
+#[test]
+fn byte_moves_are_on_unless_switched_off() {
+    assert!(LowerSwitches::default().byte_moves);
+    assert!(lower_switches(|_| None).byte_moves);
+    let off = lower_switches(|name| (name == "RAVANA_BYTE_MOVES").then(|| String::from("0")));
+    assert!(!off.byte_moves);
 }

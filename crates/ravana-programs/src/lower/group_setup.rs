@@ -58,7 +58,7 @@ impl Attempt<'_> {
             return None;
         }
         let base = self.constant_in(op, address?, 0)?;
-        let dwords = self.native.lds_bytes / 4;
+        let dwords = self.title_lds() / 4;
         let mut stores = Vec::with_capacity(offsets.len());
         for (&offset, &(field, dword)) in offsets.iter().zip(data) {
             let byte = base.checked_add(offset)?;
