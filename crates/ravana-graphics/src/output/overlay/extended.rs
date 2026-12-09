@@ -80,6 +80,10 @@ const OFF_LONG_MS: f64 = 2.0;
 /// The room's sweeps longer than this many milliseconds a frame are ember.
 const SWEEP_LONG_MS: f64 = 2.0;
 
+/// Handler milliseconds per frame above which the console faults row is
+/// ember.
+const CONSOLE_LONG_MS: f64 = 0.5;
+
 /// The ranks of the groups, each its own: the memory, the card's clocks,
 /// the line, what held a frame, the two queues, the draws, the traffic,
 /// the work off the line, and the ray tracing, which goes first.
@@ -338,7 +342,9 @@ fn marked(panel: &mut Panel, (title, colour): (&str, Colour), right: Vec<Span>) 
 /// of its longest parts over a twentieth of a millisecond that the full
 /// panel does not show, `beside`, marked in its colour, the rest in one
 /// row, then a list thread's applying, the threads' time shared among
-/// them, with a call's cost, and the card's busy time.
+/// them, with a call's cost, the console instructions emulated per frame
+/// with the handler time (ember above [`CONSOLE_LONG_MS`]) when reported,
+/// and the GPU's busy time.
 fn split(panel: &mut Panel, second: &Second, figures: &Figures, beside: &[String]) {
     let frame = figures.frame.unwrap_or(second.frame);
     panel.row("FRAME TIME", milliseconds(frame, VALUE));
@@ -378,6 +384,21 @@ fn split(panel: &mut Panel, second: &Second, figures: &Figures, beside: &[String
             right.push(span(&format!(" · {each:.2} A CALL"), DIM));
         }
         panel.row("A LIST THREAD", right);
+    }
+    if let Some(console) = figures.told.console {
+        let colour = if console.ms > CONSOLE_LONG_MS {
+            EMBER
+        } else {
+            VALUE
+        };
+        panel.row(
+            "CONSOLE FAULTS",
+            value(
+                &format!("{:.1}", console.faults),
+                colour,
+                &format!(" A FRAME · {:.2} MS", console.ms),
+            ),
+        );
     }
     if let Some(busy) = figures.busy {
         panel.row("GPU BUSY", milliseconds(busy / 100.0 * frame, VALUE));
@@ -1044,7 +1065,7 @@ mod tests {
         CRIMSON, DIM, EMBER, GOLD, LABEL, Line as Row, MAROON, Panel, SAND, Span, VALUE, label_of,
     };
     use crate::output::overlay::scenes;
-    use crate::output::overlay::told::Told;
+    use crate::output::overlay::told::{Console, Told};
     use crate::video::VideoMemory;
 
     /// The text of `spans`, joined.
@@ -1519,6 +1540,38 @@ mod tests {
             !quiet
                 .iter()
                 .any(|title| title == "SWEEPS" || title == "HEAPS MADE")
+        );
+    }
+
+    /// The console faults row shows faults per frame and handler time. It
+    /// follows the list thread row, turns ember above half a millisecond,
+    /// and is absent when nothing is reported.
+    #[test]
+    fn shows_the_console_faults() {
+        let mut told = figures();
+        told.told.console = Some(Console {
+            faults: 4.2,
+            ms: 0.03,
+        });
+        let shown = panel(&told, &[]);
+        assert_eq!(
+            joined(right_of(&shown, "CONSOLE FAULTS")),
+            "4.2 A FRAME · 0.03 MS"
+        );
+        assert_eq!(right_of(&shown, "CONSOLE FAULTS")[0].colour, VALUE);
+        let titles = rows_titled(&shown);
+        let at = |title: &str| titles.iter().position(|each| each == title);
+        assert!(at("A LIST THREAD") < at("CONSOLE FAULTS"));
+        told.told.console = Some(Console {
+            faults: 980.0,
+            ms: 1.6,
+        });
+        let busy = panel(&told, &[]);
+        assert_eq!(right_of(&busy, "CONSOLE FAULTS")[0].colour, EMBER);
+        assert!(
+            !rows_titled(&panel(&figures(), &[]))
+                .iter()
+                .any(|title| title == "CONSOLE FAULTS")
         );
     }
 
