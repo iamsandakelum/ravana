@@ -8,9 +8,11 @@
 //! widened after its exact forms and before any approximate one; and a
 //! program whose waves only allocate is taken in local waves first, where
 //! its halves' exchange of the reservation through shared memory was seen
-//! to lose tiles on the host. Every other program reaches widening last of
-//! all, after the approximate local forms, as widening puts group barriers
-//! inside branches and loops.
+//! to lose tiles on the host. A program in waves of 32 whose quad reads
+//! fetch the lanes its early-outs left is widened where it fetches them,
+//! so that it reads their registers as the console holds them. Every
+//! other program reaches widening last of all, after the approximate local
+//! forms, as widening puts group barriers inside branches and loops.
 
 /// How the default order takes a program.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -119,6 +121,12 @@ const AFTER_EXACT: [u64; 6] = [
     0xCE23_78E5_E871_1AAD,
     0x2CC4_C197_EE29_E291,
 ];
+
+/// The programs widened where they fetch inactive lanes in a block not
+/// every lane runs: the distant shadows' temporal upsample, whose quad
+/// reads of the cells around each traced one fetch the lanes its
+/// early-outs left, those of cells or samples off the target.
+const FETCH_WIDENED: [u64; 1] = [0x1782_9AC7_1AAB_4E8D];
 
 /// The programs taken in local waves first: the water's tile lists.
 const LOCAL_FIRST: [u64; 1] = [0x1AA2_47ED_3653_B616];
@@ -251,6 +259,12 @@ const MARKED: [u64; 57] = [
     0xC9DA_71DA_40AF_2E28,
 ];
 
+/// Whether the program of short key `key` is widened where it fetches
+/// inactive lanes in a block not every lane runs.
+pub(super) fn fetch_widened(key: u64) -> bool {
+    FETCH_WIDENED.contains(&key)
+}
+
 /// Whether the program of short key `key` keeps marks in its stripped
 /// forms when the switch takes marks.
 pub(super) fn marked(key: u64) -> bool {
@@ -294,7 +308,17 @@ pub(super) fn ruled(key: u64) -> Option<Ruled> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Ruled, lane_paired, lds_counter, marked, own_barriers, ruled};
+    use super::{Ruled, fetch_widened, lane_paired, lds_counter, marked, own_barriers, ruled};
+
+    /// The distant shadows' temporal upsample is widened where it fetches
+    /// inactive lanes and takes the order every other program takes
+    /// otherwise; the checkerboard shadow tracer is not so widened.
+    #[test]
+    fn the_distant_upsample_is_widened_for_its_fetch() {
+        assert!(fetch_widened(0x1782_9AC7_1AAB_4E8D));
+        assert_eq!(ruled(0x1782_9AC7_1AAB_4E8D), None);
+        assert!(!fetch_widened(0x559D_9F01_84E1_5FE3));
+    }
 
     /// The six tiled shadow renderers taken off lane pairs.
     const UNPAIRED_RENDERERS: [u64; 6] = [
