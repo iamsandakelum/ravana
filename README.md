@@ -206,6 +206,11 @@ being comfortably playable:
   [`RAVANA_OUTPUT_SHAPE=0`](FLAGS.md#folders-settings-and-the-game) keeps the
   console's 16:9 sizes with bars. With `--console series-s`, the game makes
   the Series S's own 1080p picture on every display, and `output` is not used.
+- **HUD and menus.** On a picture wider or taller than 16:9 the game lays its
+  radar, money and menus out to the picture's own edges. The launch screen's
+  HUD and menus row, or `hud = "16:9"` in `ravana.toml`, keeps them in the
+  middle at the console's 16:9 shape instead, never stretched, while the view
+  still fills the whole picture.
 - **Laptops.** On battery, laptops slow their processor and graphics card down.
   With a MUX switch set to the NVIDIA card, or Advanced Optimus, which moves
   the display to the NVIDIA card for games its driver recognises, plugged in
@@ -408,7 +413,7 @@ saying what was kept, or why nothing was:
 │   monitor             NE160QDM-NZC                 │   AMD FSR Native AA          2560x1600 │
 │   resolution          auto · 2560x1600             │   AMD FSR Quality            1696x1056 │
 │   refresh rate        auto · 240 Hz                │   AMD FSR Balanced           1504x928  │
-│   and 10 more                                      │   and 2 more                           │
+│   and 11 more                                      │   and 2 more                           │
 ├────────────────────────────────────────────────────┴────────────────────────────────────────┤
 │ DLSS draws the scene smaller and NVIDIA's model rebuilds the detail at the output's size;   │
 │ the game's own upscaler is the one the console uses.                                        │
@@ -591,6 +596,7 @@ game_dir = 'D:\Games\MyDump'      # your dump
 [game]
 console = "series-x"              # or "series-s"
 output = "auto"                   # or "2160p", "1440p", "1080p", "3440x1440"
+hud = "wide"                      # or "16:9": the HUD and menus in the middle
 display = "fullscreen"            # or "windowed"
 monitor = "auto"                  # or a monitor as ravana doctor lists it
 resolution = "auto"               # or one of its modes, such as "2560x1440"
@@ -769,6 +775,7 @@ place wins:
 | Ravana's folder | `--home` | [`RAVANA_HOME`](FLAGS.md#folders-settings-and-the-game) | `[paths] home` |
 | Console | `--console` | [`RAVANA_CONSOLE`](FLAGS.md#folders-settings-and-the-game) | `[game] console` |
 | Output size | | [`RAVANA_OUTPUT`](FLAGS.md#folders-settings-and-the-game) | `[game] output` |
+| HUD and menus at 16:9 | | [`RAVANA_HUD_SHAPE=0`](FLAGS.md#the-card-and-the-display) | `[game] hud = "16:9"` |
 | Monitor | | [`RAVANA_MONITOR`](FLAGS.md#the-window-and-the-picture) | `[game] monitor` |
 | Resolution | | [`RAVANA_RESOLUTION`](FLAGS.md#the-window-and-the-picture) | `[game] resolution` |
 | Refresh rate | | [`RAVANA_REFRESH`](FLAGS.md#the-window-and-the-picture) | `[game] refresh` |

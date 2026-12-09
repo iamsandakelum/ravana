@@ -57,6 +57,7 @@ const PAGES: [(&str, &[Setting]); 4] = [
             Setting::Resolution,
             Setting::RefreshRate,
             Setting::Output,
+            Setting::Hud,
             Setting::FrameRate,
         ],
     ),
@@ -625,6 +626,7 @@ mod tests {
         use ravana_core::choices::Context;
         use ravana_core::display::{DisplayMode, FrameRate, Vrr};
         use ravana_core::graphics::Graphics;
+        use ravana_core::output::Hud;
         use ravana_core::{Config, Console, Output};
         super::Read {
             config: Config {
@@ -634,6 +636,7 @@ mod tests {
                 source: None,
                 console: Console::SeriesX,
                 output: Output::Auto,
+                hud: Hud::Wide,
                 graphics: Graphics::default(),
                 display: DisplayMode::Fullscreen,
                 monitor: None,

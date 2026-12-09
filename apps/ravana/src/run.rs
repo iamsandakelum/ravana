@@ -13,6 +13,7 @@ use ravana_core::choices;
 use ravana_core::display::DisplayMode;
 use ravana_core::graphics::RtxSeries;
 use ravana_core::monitor::Monitor;
+use ravana_core::output::Hud;
 use ravana_core::panel::{self, Mark, Piece, Surface, Tone};
 use ravana_core::sheet::{Row, Sheet};
 use ravana_core::switches::{Flag, Rule};
@@ -279,8 +280,9 @@ pub(crate) fn dlss_facts(config: &Config) -> (RtxSeries, bool, u64) {
 /// `[graphics]` settings, the upscaling left to Ravana and the frame
 /// generation held to what a card of `series` with `card_bytes` of its own
 /// makes, with DLSS's files here or not, `dlss`, variable refresh, a window
-/// when one is asked for, the frame rate
-/// when it is not the game's own, the game's own settings `[game]` holds,
+/// when one is asked for, the menus and HUD at 16:9 when asked for, the
+/// frame rate when it is not the game's own, the game's own settings
+/// `[game]` holds,
 /// the book of created pipelines the runtime keeps for `ravana warm`, and
 /// the fill light's haze and reflections.
 pub(crate) fn settings_environment(
@@ -290,6 +292,7 @@ pub(crate) fn settings_environment(
     card_bytes: u64,
 ) -> Vec<(&'static str, String)> {
     let window = (config.display == DisplayMode::Windowed).then(|| String::from("1"));
+    let hud = (config.hud == Hud::Console).then(|| String::from("0"));
     let rate = config.frame_rate.interval_ms().map(str::to_owned);
     config
         .graphics
@@ -297,6 +300,7 @@ pub(crate) fn settings_environment(
         .into_iter()
         .chain([("RAVANA_VRR", config.vrr.key().to_owned())])
         .chain(window.map(|value| ("RAVANA_WINDOWED", value)))
+        .chain(hud.map(|value| ("RAVANA_HUD_SHAPE", value)))
         .chain(rate.map(|value| ("RAVANA_FRAME_INTERVAL_MS", value)))
         .chain(game_settings(config).map(|value| ("RAVANA_GAME_SETTINGS", value)))
         .chain([("RAVANA_PIPELINE_BOOK", String::from("1"))])
@@ -944,6 +948,31 @@ pub(crate) mod tests {
         let kept = unset(given.clone(), |variable| variable == "RAVANA_VRR");
         assert!(kept.iter().all(|(variable, _)| *variable != "RAVANA_VRR"));
         assert_eq!(kept.len(), given.len() - 1);
+    }
+
+    /// `[game] hud = "16:9"` gives the game `RAVANA_HUD_SHAPE=0`, its menus
+    /// and HUD at the console's 16:9 in the middle; wide, the default, gives
+    /// nothing, the runtime's own default.
+    #[test]
+    fn tells_the_game_the_hud() {
+        let folder = tempfile::tempdir().unwrap();
+        let told = |text: &str| {
+            let file = folder.path().join("ravana.toml");
+            std::fs::write(&file, text).unwrap();
+            let config = ravana_core::Config::load(&ravana_core::ConfigOverrides {
+                config_file: Some(file),
+                home: Some(folder.path().to_path_buf()),
+                ..ravana_core::ConfigOverrides::default()
+            })
+            .unwrap();
+            settings_environment(&config, RtxSeries::None, false, 0)
+                .into_iter()
+                .find(|(variable, _)| *variable == "RAVANA_HUD_SHAPE")
+                .map(|(_, value)| value)
+        };
+        assert_eq!(told("[game]\nhud = \"16:9\"\n").as_deref(), Some("0"));
+        assert_eq!(told("[game]\nhud = \"wide\"\n"), None);
+        assert_eq!(told(""), None);
     }
 
     /// The game is told the sharpening as a strength, the one left to

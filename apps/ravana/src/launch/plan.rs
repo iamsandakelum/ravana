@@ -71,7 +71,7 @@ impl Topic {
             Setting::DarkAreas => Some(Self::DarkAreas),
             Setting::Console => Some(Self::Memory),
             Setting::Warm => Some(Self::Pipelines),
-            Setting::Textures => None,
+            Setting::Textures | Setting::Hud => None,
         }
     }
 }

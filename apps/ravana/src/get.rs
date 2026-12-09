@@ -1398,6 +1398,7 @@ pub(crate) mod tests {
 
     use ravana_core::display::{DisplayMode, FrameRate, Vrr};
     use ravana_core::graphics::Graphics;
+    use ravana_core::output::Hud;
     use ravana_core::panel::{
         self, COLOURED, Glyphs, Mark, NARROWEST, PLAIN, Piece, Tone, square_glyph, stray_glyphs,
         visible_width,
@@ -1425,6 +1426,7 @@ pub(crate) mod tests {
             source: None,
             console: Console::SeriesX,
             output: Output::Auto,
+            hud: Hud::Wide,
             graphics: Graphics::default(),
             display: DisplayMode::Fullscreen,
             monitor: None,

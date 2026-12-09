@@ -468,6 +468,7 @@ mod tests {
             source: None,
             console: crate::Console::default(),
             output: crate::Output::default(),
+            hud: crate::output::Hud::default(),
             graphics: crate::graphics::Graphics::default(),
             display: crate::display::DisplayMode::default(),
             monitor: None,
