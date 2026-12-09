@@ -18,6 +18,7 @@ pub mod launch;
 pub mod library;
 pub mod machine;
 pub mod memory;
+pub mod named;
 pub mod net;
 pub mod nvapi;
 pub mod nvml;

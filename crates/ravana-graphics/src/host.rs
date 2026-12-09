@@ -13,7 +13,7 @@ use std::ffi::c_void;
 use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
-use ravana_core::switches::Text;
+use ravana_core::switches::{Flag, Rule, Text};
 use ravana_d3d::probe::Vendor;
 use ravana_programs::emit::switches::{host_float, host_wave, rdna_float};
 use ravana_programs::lower::options::HostFacts;
@@ -141,6 +141,11 @@ struct Numbers {
 
 /// The exit code of a run whose card cannot run the translated programs.
 const UNFIT: u32 = 3;
+
+/// Whether the run keeps its pipelines in the pipeline library: on unless
+/// `RAVANA_PIPELINE_LIBRARY=0`, which leaves them to the driver's own
+/// cache, for a measured run to see what the library costs in memory.
+static PIPELINE_LIBRARY: Flag = Flag::new("RAVANA_PIPELINE_LIBRARY", Rule::OnUnlessZero);
 
 /// Microsoft's PCI vendor id: a software adapter.
 const MICROSOFT: u32 = 0x1414;
@@ -1036,6 +1041,9 @@ pub fn host() -> Option<&'static Host> {
         match Host::with_queues(card.as_ref().map(|card| &card.adapter), second) {
             Ok(host) => {
                 ravana_core::vitals::card_from(card_memory);
+                if !PIPELINE_LIBRARY.on() {
+                    crate::pipeline::library::turn_off();
+                }
                 Some(host)
             }
             Err(error @ GraphicsError::Unfit { .. }) => unfit(&error),

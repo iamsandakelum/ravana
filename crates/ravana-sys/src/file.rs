@@ -1,20 +1,23 @@
 //! Files opened for reading at any offset from many threads at once. Reads
 //! are overlapped on the host, so threads reading one file do not queue
 //! behind each other the way reads through one synchronous handle do.
+//! Whole files mapped into memory: read-only, or new and writable, so a
+//! large output is written in place without a buffer of its size.
 
 use std::cell::OnceCell;
 
 use windows::Win32::Foundation::{
     CloseHandle, DUPLICATE_SAME_ACCESS, DuplicateHandle, ERROR_HANDLE_EOF, ERROR_IO_PENDING,
-    GENERIC_READ, HANDLE,
+    GENERIC_READ, GENERIC_WRITE, HANDLE,
 };
 use windows::Win32::Storage::FileSystem::{
-    CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_OVERLAPPED, FILE_SHARE_READ, GetFileSizeEx,
-    OPEN_EXISTING, ReadFile,
+    CREATE_ALWAYS, CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_OVERLAPPED, FILE_SHARE_READ,
+    GetFileSizeEx, OPEN_EXISTING, ReadFile,
 };
 use windows::Win32::System::IO::{GetOverlappedResult, OVERLAPPED, OVERLAPPED_0, OVERLAPPED_0_0};
 use windows::Win32::System::Memory::{
-    CreateFileMappingW, MEMORY_MAPPED_VIEW_ADDRESS, PAGE_READONLY, UnmapViewOfFile,
+    CreateFileMappingW, FlushViewOfFile, MEMORY_MAPPED_VIEW_ADDRESS, PAGE_READONLY, PAGE_READWRITE,
+    UnmapViewOfFile,
 };
 use windows::Win32::System::Threading::{CreateEventW, GetCurrentProcess};
 use windows::core::PCWSTR;
@@ -61,12 +64,7 @@ impl ReadOnlyFile {
     /// Returns an error when the file cannot be opened.
     pub fn open(path: &[u16]) -> SysResult<Self> {
         if path.last() != Some(&0) {
-            return Err(SysError::new(
-                "CreateFileW",
-                windows::core::Error::from_hresult(windows::core::HRESULT(
-                    0x8007_0057_u32.cast_signed(),
-                )),
-            ));
+            return Err(unterminated());
         }
         let handle = unsafe {
             CreateFileW(
@@ -200,12 +198,7 @@ impl MappedFile {
     /// Returns an error when the file cannot be opened or mapped.
     pub fn open(path: &[u16], placement: Placement) -> SysResult<Self> {
         if path.last() != Some(&0) {
-            return Err(SysError::new(
-                "CreateFileW",
-                windows::core::Error::from_hresult(windows::core::HRESULT(
-                    0x8007_0057_u32.cast_signed(),
-                )),
-            ));
+            return Err(unterminated());
         }
         let file = unsafe {
             CreateFileW(
@@ -272,12 +265,144 @@ impl Drop for MappedFile {
     }
 }
 
+/// The error a path without its closing NUL, or a file of no bytes to
+/// make, gets: the bad parameter `CreateFileW` would give.
+fn unterminated() -> SysError {
+    SysError::new(
+        "CreateFileW",
+        windows::core::Error::from_hresult(windows::core::HRESULT(0x8007_0057_u32.cast_signed())),
+    )
+}
+
+/// A new file mapped writable into memory, to write a large output in
+/// place. Its pages are the file's, so writing them costs the process no
+/// commit, where a buffer of its size would cost all of it.
+#[derive(Debug)]
+pub struct WrittenFile {
+    /// The open file, closed with the view.
+    file: HANDLE,
+    /// The first byte of the view.
+    view: *mut u8,
+    /// The file's size.
+    len: usize,
+}
+
+unsafe impl Send for WrittenFile {}
+
+impl WrittenFile {
+    /// Makes the file at the NUL-terminated UTF-16 `path`, `len` bytes, in
+    /// place of any file there, and maps all of it writable within
+    /// `placement`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the path has no closing NUL, `len` is none,
+    /// or the file cannot be made, sized or mapped, as on a full drive.
+    pub fn create(path: &[u16], len: usize, placement: Placement) -> SysResult<Self> {
+        if path.last() != Some(&0) || len == 0 {
+            return Err(unterminated());
+        }
+        let file = unsafe {
+            CreateFileW(
+                PCWSTR(path.as_ptr()),
+                GENERIC_READ.0 | GENERIC_WRITE.0,
+                FILE_SHARE_READ,
+                None,
+                CREATE_ALWAYS,
+                FILE_ATTRIBUTE_NORMAL,
+                None,
+            )
+        }
+        .map_err(|source| SysError::new("CreateFileW", source))?;
+        let size = len as u64;
+        let mapping = unsafe {
+            CreateFileMappingW(
+                file,
+                None,
+                PAGE_READWRITE,
+                u32::try_from(size >> 32).unwrap_or(u32::MAX),
+                u32::try_from(size & 0xFFFF_FFFF).unwrap_or(0),
+                PCWSTR::null(),
+            )
+        };
+        let mapping = match mapping {
+            Ok(mapping) => mapping,
+            Err(source) => {
+                let _ = unsafe { CloseHandle(file) };
+                return Err(SysError::new("CreateFileMappingW", source));
+            }
+        };
+        let view = vm::map_read_write(mapping, 0, len, placement);
+        let _ = unsafe { CloseHandle(mapping) };
+        match view {
+            Ok(view) => Ok(Self {
+                file,
+                view: std::ptr::with_exposed_provenance_mut(view),
+                len,
+            }),
+            Err(error) => {
+                let _ = unsafe { CloseHandle(file) };
+                Err(error)
+            }
+        }
+    }
+
+    /// The view's pages as bytes, to write the file in place.
+    pub fn pages(&mut self) -> &mut [u8] {
+        unsafe { std::slice::from_raw_parts_mut(self.view, self.len) }
+    }
+
+    /// Starts writing the view's pages to the file, then unmaps the view
+    /// and closes the file, so it can be renamed.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the pages cannot be written.
+    pub fn finish(self) -> SysResult<()> {
+        unsafe { FlushViewOfFile(self.view.cast_const().cast(), 0) }
+            .map_err(|source| SysError::new("FlushViewOfFile", source))
+    }
+}
+
+impl Drop for WrittenFile {
+    /// Unmaps the view and closes the file.
+    fn drop(&mut self) {
+        let address = MEMORY_MAPPED_VIEW_ADDRESS {
+            Value: self.view.cast(),
+        };
+        let _ = unsafe { UnmapViewOfFile(address) };
+        let _ = unsafe { CloseHandle(self.file) };
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::os::windows::ffi::OsStrExt;
 
-    use super::{MappedFile, ReadOnlyFile};
+    use super::{MappedFile, ReadOnlyFile, WrittenFile};
     use crate::vm::Placement;
+
+    /// A file written in place through its view holds the bytes written
+    /// once finished, can be renamed then, and replaces a file there
+    /// before; a path without its closing NUL and an empty file are
+    /// refused.
+    #[test]
+    fn writes_a_file_in_place() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("library.partial");
+        std::fs::write(&path, b"older and longer than the new one").unwrap();
+        let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+        assert!(WrittenFile::create(&wide, 16, Placement::ANYWHERE).is_err());
+        wide.push(0);
+        assert!(WrittenFile::create(&wide, 0, Placement::ANYWHERE).is_err());
+        let bytes: Vec<u8> = (0..=255_u8).cycle().take(3 << 20).collect();
+        let mut written = WrittenFile::create(&wide, bytes.len(), Placement::ANYWHERE).unwrap();
+        written.pages().copy_from_slice(&bytes);
+        written.finish().unwrap();
+        let renamed = folder.path().join("1.library");
+        std::fs::rename(&path, &renamed).unwrap();
+        assert_eq!(std::fs::read(&renamed).unwrap(), bytes);
+    }
 
     /// Reads at offsets from several threads see the file's bytes, and the
     /// end of the file shortens a read.

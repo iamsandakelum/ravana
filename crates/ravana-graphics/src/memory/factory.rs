@@ -38,7 +38,7 @@ use windows::Win32::Graphics::Direct3D12::{
     D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
     D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_FLAGS, D3D12_RESOURCE_STATE_COMMON,
     D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_GENERIC_READ, D3D12_RESOURCE_STATES,
-    D3D12_TEXTURE_LAYOUT_ROW_MAJOR, ID3D12Heap, ID3D12Pageable, ID3D12Resource,
+    D3D12_TEXTURE_LAYOUT_ROW_MAJOR, ID3D12Device, ID3D12Heap, ID3D12Pageable, ID3D12Resource,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
 use windows::core::Interface;
@@ -176,6 +176,35 @@ impl Kind {
             Self::Unordered => Some(heaps::Place::Card),
             Self::CardMapped => None,
         }
+    }
+}
+
+/// Names the PC memory of `heap`, a kept heap of `place`, for the line on
+/// the process's private memory: the allocation a buffer of 64 KiB placed
+/// at its start is mapped in, the buffer let go at once. Nothing for the
+/// card's memory, which the processor does not reach.
+pub(super) fn name_heap(device: &ID3D12Device, heap: &ID3D12Heap, place: heaps::Place) {
+    let (kind, name) = match place {
+        heaps::Place::Upload => (Kind::Upload, "upload_heap"),
+        heaps::Place::ReadBack => (Kind::ReadBack, "read_back_heap"),
+        heaps::Place::WriteBack => (Kind::WriteBack, "write_back_heap"),
+        heaps::Place::Card => return,
+    };
+    let (_, flags, state) = kind.shape();
+    let description = description(64 << 10, flags);
+    let mut made: Option<ID3D12Resource> = None;
+    let created = unsafe {
+        device.CreatePlacedResource(heap, 0, &raw const description, state, None, &raw mut made)
+    };
+    let Some(buffer) = made.filter(|_| created.is_ok()) else {
+        return;
+    };
+    let mut mapped: *mut c_void = std::ptr::null_mut();
+    if unsafe { buffer.Map(0, None, Some(&raw mut mapped)) }.is_ok() {
+        if !mapped.is_null() {
+            ravana_sys::named::name_holder(mapped.addr(), name);
+        }
+        unsafe { buffer.Unmap(0, None) };
     }
 }
 

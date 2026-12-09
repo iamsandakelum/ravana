@@ -865,6 +865,7 @@ fn make(host: &Host, place: Place, zeroed: bool) -> Option<ID3D12Heap> {
     let made = COUNTS[0].fetch_add(1, Ordering::Relaxed) + 1;
     let what = if zeroed { "named buffers" } else { "buffers" };
     if let Some(heap) = &heap {
+        super::factory::name_heap(device, heap, place);
         crate::removal::name(heap, || {
             format!(
                 "Ravana's heap {made} of 128 MiB of {} memory for {what}",
