@@ -7,7 +7,9 @@
 //! the pages again after a change, and closes the menu when asked. It
 //! paints the menu with the panels' letters again only when it changed or
 //! the output or the letters did, and says a drawing is owed until the
-//! newest picture is handed to the presenter.
+//! newest picture is handed to the presenter. While the game asks for text
+//! it shows that box in place of the pages, and closing the menu then
+//! backs out of it.
 
 use std::sync::atomic::Ordering;
 use std::time::Instant;
@@ -15,13 +17,14 @@ use std::time::Instant;
 use ravana_sys::font::Letters;
 
 use super::super::figures::Machine;
-use super::super::paint::{Look, Picture};
+use super::super::paint::{Look, Picture, paint};
 use super::super::sheets::Output;
 use super::super::{MENU, SHOWING};
 use super::look::{self, Layout};
 use super::own::Own;
 use super::presses::Taker;
 use super::state::{Ask, Menu, Spot};
+use super::text::TextBox;
 use super::{Book, Outcome, PRESSES, Press, take_book};
 
 /// The place of the book handed in among the menu's books.
@@ -53,6 +56,8 @@ pub(in super::super) struct Side {
     open: bool,
     /// Whether its newest picture is not handed over yet.
     pending: bool,
+    /// The box of text the game asks for, while it shows.
+    text: Option<TextBox>,
 }
 
 impl Side {
@@ -68,6 +73,7 @@ impl Side {
             corner: None,
             open: false,
             pending: false,
+            text: None,
         }
     }
 
@@ -125,6 +131,25 @@ impl Side {
         }
         self.presses.clear();
         self.taker.take(&PRESSES, &mut self.presses);
+        if self.text.is_none()
+            && let Some(text_box) = TextBox::asked()
+        {
+            self.text = Some(text_box);
+            self.presses.clear();
+            self.open = true;
+            self.painted = None;
+        }
+        if let Some(text_box) = self.text.as_mut() {
+            let done = self.presses.iter().any(|&(press, _)| text_box.press(press));
+            self.painted = None;
+            if done {
+                self.text = None;
+                SHOWING.fetch_and(!MENU, Ordering::AcqRel);
+                self.closed();
+                return false;
+            }
+            return true;
+        }
         if !self.open {
             self.open = true;
             self.presses.clear();
@@ -165,8 +190,12 @@ impl Side {
         open
     }
 
-    /// The menu was closed: what lay where is forgotten.
+    /// The menu was closed: what lay where is forgotten, and a box of text
+    /// still showing is backed out of.
     pub(in super::super) fn closed(&mut self) {
+        if let Some(text_box) = self.text.take() {
+            text_box.answer(None);
+        }
         self.open = false;
         self.painted = None;
         self.corner = None;
@@ -175,7 +204,9 @@ impl Side {
 
     /// The letters across the menu takes with all the room it wants.
     pub(in super::super) fn columns(&self) -> usize {
-        look::columns(&self.menu)
+        self.text
+            .as_ref()
+            .map_or_else(|| look::columns(&self.menu), TextBox::columns)
     }
 
     /// Paints the menu for `output` with `letters` spaced as `look` says,
@@ -191,6 +222,25 @@ impl Side {
         picture: &mut Picture,
     ) -> (u32, u32) {
         let height = letters.cell.1;
+        if let Some(text_box) = &self.text {
+            let fresh = self
+                .painted
+                .as_ref()
+                .is_some_and(|(_, drawn_for, drawn_at, room)| {
+                    *drawn_for == output && *drawn_at == height && *room == most
+                });
+            if !fresh {
+                paint(
+                    &text_box.panel(most.min(text_box.columns())),
+                    letters,
+                    look,
+                    picture,
+                );
+                self.painted = Some((Layout::default(), output, height, most));
+                self.pending = true;
+            }
+            return (picture.width, picture.height);
+        }
         let fresh = self
             .painted
             .as_ref()
@@ -222,6 +272,9 @@ impl Side {
     /// Whether a drawing is owed: the menu changed since it was painted,
     /// or its newest picture is not handed over yet.
     pub(in super::super) const fn owed(&self) -> bool {
-        self.open && (self.menu.dirty() || self.pending)
+        self.open
+            && (self.menu.dirty()
+                || self.pending
+                || (self.text.is_some() && self.painted.is_none()))
     }
 }

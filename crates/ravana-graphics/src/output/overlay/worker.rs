@@ -90,6 +90,11 @@ pub(super) fn wake() {
     }
 }
 
+/// Whether the thread runs, started the first time.
+pub(super) fn running() -> bool {
+    THREAD.get_or_init(start).is_some()
+}
+
 /// Starts the thread with the drawing side of a new handoff, the
 /// presenter's side left for the presenter to take.
 fn start() -> Option<Thread> {

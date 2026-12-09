@@ -420,6 +420,7 @@ Xbox controllers work as on the console. Up to four controllers and the keyboard
 - On-screen prompts show your keys in the game's icon style. They switch to controller buttons as soon as you use a controller.
 - The mouse pushes the right stick, so the game's stick puzzles answer to it, and in menus it scrolls and turns previews. `RAVANA_MOUSE_CAMERA=1` makes it turn the camera one to one instead.
 - In menus, <kbd>Enter</kbd> or a left click accepts, <kbd>Esc</kbd>, <kbd>Backspace</kbd> or a right click goes back, and the wheel scrolls. Menus have no hover pointer yet.
+- When the game asks for text, such as a name, a box shows over the picture. Type it and press <kbd>Enter</kbd>, or <kbd>Esc</kbd> to back out. `RAVANA_TEXT_ENTRY=0` takes the game's suggestion instead.
 - On the full map the map's own cursor follows the mouse, and the Windows pointer is hidden. A left click selects what is under the cursor, a left or middle drag pans the map, and the wheel zooms around the pointer. A right click or <kbd>M</kbd> goes back and closes the map, and the side buttons switch tabs. `RAVANA_MAP_MOUSE=0` turns this off.
 - Keys count only while the game window has focus. Ravana never keeps or logs what you type elsewhere.
 

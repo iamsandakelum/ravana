@@ -62,17 +62,29 @@ pub(super) const STRIP: [Colour; 3] = [GOLD, EMBER, MAROON];
 /// Text in a colour.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Span {
-    /// The text, in capitals, printable ASCII and the font's marks.
+    /// The text, printable ASCII and the font's marks, drawn in capitals
+    /// unless `exact`.
     pub text: String,
     /// Its colour.
     pub colour: Colour,
+    /// Whether its letters keep their case, as text the player typed does.
+    pub exact: bool,
 }
 
-/// `text` in `colour`.
+/// `text` in `colour`, in capitals.
 pub(super) fn span(text: &str, colour: Colour) -> Span {
     Span {
         text: text.to_owned(),
         colour,
+        exact: false,
+    }
+}
+
+/// `text` in `colour`, its letters keeping their case.
+pub(super) fn typed(text: &str, colour: Colour) -> Span {
+    Span {
+        exact: true,
+        ..span(text, colour)
     }
 }
 

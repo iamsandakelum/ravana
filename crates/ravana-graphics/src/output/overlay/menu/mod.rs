@@ -16,11 +16,13 @@ mod own;
 mod presses;
 mod side;
 mod state;
+mod text;
 
 use std::fmt::Debug;
 use std::sync::{Mutex, PoisonError};
 
 pub(super) use side::Side;
+pub use text::{TextAsk, ask_text, texting};
 
 /// What the menu is told: a key, a pad's button, the pointer or the wheel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -55,6 +57,9 @@ pub enum Press {
     Search,
     /// A letter, figure or space typed.
     Letter(char),
+    /// A character typed into a box of text, as the player's keyboard
+    /// layout types it.
+    Typed(char),
     /// The pointer moved to a place in the window: its left and top in
     /// 65,536ths of the window's width and height.
     Point(u16, u16),

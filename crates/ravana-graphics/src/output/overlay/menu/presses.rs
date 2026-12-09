@@ -57,11 +57,15 @@ const CLICK: u64 = 16;
 /// The kind of a turn of the wheel.
 const WHEEL: u64 = 17;
 
+/// The kind of a character typed into a box of text.
+const TYPED: u64 = 18;
+
 /// `press`, made by a pad when `by_pad`, as the low bits of a word.
 fn word(press: Press, by_pad: bool) -> u64 {
     let place = |x: u16, y: u16| u64::from(x) | (u64::from(y) << 16);
     let (kind, value) = match press {
         Press::Letter(c) => (LETTER, u64::from(u32::from(c))),
+        Press::Typed(c) => (TYPED, u64::from(u32::from(c))),
         Press::Point(x, y) => (POINT, place(x, y)),
         Press::Click(x, y) => (CLICK, place(x, y)),
         Press::Wheel(turn) => (WHEEL, u64::from(turn.cast_unsigned())),
@@ -84,6 +88,7 @@ fn from_word(word: u64) -> Option<(Press, bool)> {
     let half = |shift: u32| u16::try_from((value >> shift) & 0xFFFF).unwrap_or(0);
     let press = match kind {
         LETTER => Press::Letter(char::from_u32(u32::try_from(value).ok()?)?),
+        TYPED => Press::Typed(char::from_u32(u32::try_from(value).ok()?)?),
         POINT => Press::Point(half(0), half(16)),
         CLICK => Press::Click(half(0), half(16)),
         WHEEL => Press::Wheel(u8::try_from(value & 0xFF).ok()?.cast_signed()),
@@ -185,6 +190,7 @@ mod tests {
             Press::Letter('a'),
             Press::Letter('9'),
             Press::Letter(' '),
+            Press::Typed('É'),
             Press::Point(0, 65_535),
             Press::Click(32_768, 12),
             Press::Wheel(-3),

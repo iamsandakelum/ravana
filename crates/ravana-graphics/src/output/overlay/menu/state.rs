@@ -439,7 +439,7 @@ impl Menu {
                 self.type_into(Some(kept));
             }
             Press::Erase => {}
-            Press::Letter(letter) => self.letter(letter),
+            Press::Letter(letter) | Press::Typed(letter) => self.letter(letter),
             Press::Point(..) => {
                 let spot = spot.filter(|spot| match spot {
                     Spot::Row(at) | Spot::Arrow(at, _) => self.choosable(&self.list(), *at),

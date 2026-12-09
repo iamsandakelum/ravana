@@ -1,12 +1,15 @@
 //! The system's UI for the game: a player's profile card, shown and closed
-//! at once, and the text entry, which until there is an overlay to type in
-//! completes as if the player accepted the game's suggested text.
+//! at once, and the text entry, which asks the player through the asker the
+//! runtime sets, on the platform's own threads, and completes with the text
+//! typed, or as cancelled; with no asker it completes as if the player
+//! accepted the game's suggested text.
 
 use std::ffi::{c_char, c_void};
+use std::sync::OnceLock;
 
 use super::calls::{self, AsyncBlock, Payload};
 use super::{Interface, Methods, Object, add_ref, identity, methods, missing, text};
-use crate::com::{E_INVALIDARG, Guid};
+use crate::com::{E_ABORT, E_INVALIDARG, Guid};
 
 /// The area's provider.
 const PROVIDER: Guid = Guid::new(
@@ -35,6 +38,40 @@ const PASSWORD: u32 = 31;
 
 /// The most characters a text entry takes.
 const LONGEST: u32 = 1_024;
+
+/// A text the game asks the player for, as the system's text entry shows
+/// it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TextRequest {
+    /// The entry's title.
+    pub title: String,
+    /// What the game says of the text it wants.
+    pub description: String,
+    /// The text the entry starts with.
+    pub suggestion: String,
+    /// The most characters it takes.
+    pub longest: usize,
+    /// Whether what is typed is a password, shown hidden.
+    pub secret: bool,
+}
+
+/// Who answers the game's text entries: the text typed, or none when the
+/// player cancels.
+static ASKER: OnceLock<fn(TextRequest) -> Option<String>> = OnceLock::new();
+
+/// Has `ask` answer the game's text entries from now on, called on the
+/// platform's own threads, which it may keep waiting for the player; only
+/// the first asker counts.
+pub fn on_text_entry(ask: fn(TextRequest) -> Option<String>) {
+    let _ = ASKER.set(ask);
+}
+
+/// What a text entry completes with for the player's `answer`, at most
+/// `longest` characters: the text, or cancelled, which the game takes as
+/// the player backing out.
+fn answered(answer: Option<String>, longest: usize) -> Result<Payload, i32> {
+    answer.map_or(Err(E_ABORT), |text| Ok(entered(&text, longest)))
+}
 
 /// How many characters a text entry of input scope `scope` asked for at
 /// most `longest` takes, as the console applies it: 1,024 for 0 or a
@@ -75,7 +112,9 @@ unsafe extern "system" fn profile_card_result(_this: *const Object, block: *mut 
 }
 
 /// `XGameUiShowTextEntryAsync(block, title, description, suggestion,
-/// input scope, longest)`: the suggestion, as if accepted.
+/// input scope, longest)`: what the player types, asked of the asker on
+/// the platform's own threads so the game's never waits; the suggestion,
+/// as if accepted, with no asker.
 ///
 /// # Safety
 ///
@@ -84,19 +123,33 @@ unsafe extern "system" fn text_entry_async(
     _this: *const Object,
     block: *mut AsyncBlock,
     title: *const c_char,
-    _description: *const c_char,
+    description: *const c_char,
     suggestion: *const c_char,
     scope: u32,
     longest: u32,
 ) -> i32 {
     let title = unsafe { text(title) }.unwrap_or_default();
     let suggestion = unsafe { text(suggestion) }.unwrap_or_default();
-    tracing::info!(target: "runtime", title, suggestion, "the game asked for text; its suggestion is taken");
-    calls::finish(
-        block,
-        identity(&TEXT_ENTRY),
-        Ok(entered(&suggestion, limit(scope, longest))),
-    )
+    let longest = limit(scope, longest);
+    let Some(&ask) = ASKER.get() else {
+        tracing::info!(target: "runtime", title, suggestion, "the game asked for text; its suggestion is taken");
+        return calls::finish(
+            block,
+            identity(&TEXT_ENTRY),
+            Ok(entered(&suggestion, longest)),
+        );
+    };
+    let request = TextRequest {
+        title,
+        description: unsafe { text(description) }.unwrap_or_default(),
+        suggestion,
+        longest,
+        secret: scope == PASSWORD,
+    };
+    tracing::info!(target: "runtime", title = request.title, "the game asks the player for text");
+    calls::defer(block, identity(&TEXT_ENTRY), move || {
+        answered(ask(request), longest)
+    })
 }
 
 /// `XGameUiShowTextEntryResultSize(block, size out)`.
@@ -185,8 +238,8 @@ pub(super) static INTERFACES: &[Interface] = &[(PROVIDER, IID, &OBJECT)];
 #[cfg(test)]
 mod tests {
     use super::super::calls::AsyncBlock;
-    use super::{entered, limit, text_entry_async, text_entry_result, text_entry_size};
-    use crate::com::S_OK;
+    use super::{answered, entered, limit, text_entry_async, text_entry_result, text_entry_size};
+    use crate::com::{E_ABORT, S_OK};
 
     /// Case 8.6.10, limits: characters are counted, not bytes, and the
     /// most a text entry takes is 1,024 for none or a password, else the
@@ -203,6 +256,19 @@ mod tests {
         assert_eq!(limit(0, 5_000), 1_024);
         assert_eq!(limit(0, 16), 16);
         assert_eq!(limit(31, 8), 1_024);
+    }
+
+    /// The player's text completes the entry, cut to the longest allowed,
+    /// and a cancel completes it as backed out of.
+    #[test]
+    fn text_entry_answers() {
+        let typed = answered(Some(String::from("Sunshine")), 3).unwrap();
+        let bytes: Vec<u8> = typed
+            .iter()
+            .map(|byte| unsafe { byte.assume_init() })
+            .collect();
+        assert_eq!(bytes, b"Sun\0");
+        assert_eq!(answered(None, 3).unwrap_err(), E_ABORT);
     }
 
     /// The suggestion comes back as typed, cut to the longest allowed.

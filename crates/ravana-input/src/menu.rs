@@ -18,7 +18,8 @@ use std::sync::OnceLock;
 use windows::Win32::Foundation::{HWND, POINT, RECT};
 use windows::Win32::Graphics::Gdi::ScreenToClient;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyboardLayout, HKL, MAPVK_VSC_TO_VK_EX, MapVirtualKeyExW, VkKeyScanExW,
+    GetKeyState, GetKeyboardLayout, HKL, MAPVK_VSC_TO_VK_EX, MapVirtualKeyExW, ToUnicodeEx,
+    VkKeyScanExW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GetClientRect, GetCursorPos, GetWindowThreadProcessId,
@@ -74,6 +75,9 @@ pub enum Press {
     Search,
     /// A letter, figure or space typed.
     Letter(char),
+    /// A character typed into a box of text, as the player's keyboard
+    /// layout types it.
+    Typed(char),
     /// The pointer moved to a place in the window: its left and top in
     /// 65,536ths of the window's width and height.
     Point(u16, u16),
@@ -140,6 +144,9 @@ pub struct Listener {
     pub open: fn() -> bool,
     /// Takes a press, and whether a pad made it.
     pub press: fn(Press, bool),
+    /// Whether the menu shows a box the game asks for text in, so keys
+    /// type the characters of the player's keyboard layout.
+    pub texting: fn() -> bool,
 }
 
 /// The menu, once set.
@@ -154,6 +161,22 @@ pub fn on_menu(listener: Listener) {
 /// Whether the menu is open; never without a listener.
 pub(crate) fn open() -> bool {
     LISTENER.get().is_some_and(|listener| (listener.open)())
+}
+
+/// Whether the menu shows a box of text; never without a listener.
+fn texting() -> bool {
+    LISTENER.get().is_some_and(|listener| (listener.texting)())
+}
+
+/// What `key` going down tells a box of text: Enter, Esc and Backspace
+/// their moves, any other key the character it types, `typed`.
+fn text_press(key: Key, typed: Option<char>) -> Option<Press> {
+    MOVES
+        .iter()
+        .find(|(moving, _)| *moving == key)
+        .map(|&(_, press)| press)
+        .filter(|press| matches!(press, Press::Accept | Press::Back | Press::Erase))
+        .or_else(|| typed.map(Press::Typed))
 }
 
 /// Tells the menu `press`, made by a pad when `by_pad`.
@@ -375,10 +398,17 @@ impl Feed {
         let down = |key: Key| held.get(key.index()).copied().unwrap_or(false);
         let shifted = down(key::LSHIFT) || down(key::RSHIFT);
         let typing = !NOT_TYPING.iter().any(|&key| down(key));
+        let texting = texting();
         for stroke in strokes {
             let Stroke::Down(key) = *stroke else {
                 continue;
             };
+            if texting {
+                if let Some(press) = text_press(key, self.typed(key, held, window)) {
+                    send(press, false);
+                }
+                continue;
+            }
             let press = if typing && self.slash(key, shifted, window) {
                 Some(Press::Search)
             } else {
@@ -419,6 +449,49 @@ impl Feed {
                 slash: slash_in(handle),
             }
         })
+    }
+
+    /// The character the keyboard layout of `window`, an address, types
+    /// with `key`, Shift, Alt Gr and Caps Lock as `held` and the keyboard
+    /// have them; none for a key that types none, a dead key, or one that
+    /// types more than one character.
+    fn typed(&mut self, key: Key, held: &[bool], window: usize) -> Option<char> {
+        let (code, extended) = key.scan_code()?;
+        let scan = u32::from(code) | if extended { 0xE000 } else { 0 };
+        let layout = self.layout(window).handle;
+        let virtual_key = unsafe { MapVirtualKeyExW(scan, MAPVK_VSC_TO_VK_EX, Some(layout)) };
+        if virtual_key == 0 {
+            return None;
+        }
+        let down = |key: Key| held.get(key.index()).copied().unwrap_or(false);
+        let mut state = [0_u8; 256];
+        let mut press = |codes: &[usize]| {
+            for &at in codes {
+                state[at] = 0x80;
+            }
+        };
+        if down(key::LSHIFT) || down(key::RSHIFT) {
+            press(&[0x10, 0xA0]);
+        }
+        if down(key::LCTRL) || down(Key::scan(0x1D, true)) {
+            press(&[0x11, 0xA2]);
+        }
+        if down(key::LALT) {
+            press(&[0x12, 0xA4]);
+        }
+        if down(key::RALT) {
+            press(&[0x11, 0x12, 0xA2, 0xA5]);
+        }
+        if unsafe { GetKeyState(0x14) } & 1 != 0 {
+            state[0x14] = 1;
+        }
+        let mut buffer = [0_u16; 8];
+        let written =
+            unsafe { ToUnicodeEx(virtual_key, scan, &state, &mut buffer, 0x4, Some(layout)) };
+        (written == 1)
+            .then(|| char::from_u32(u32::from(buffer[0])))
+            .flatten()
+            .filter(|typed| !typed.is_control())
     }
 
     /// The letter or figure the keyboard layout of `window`, an address,
@@ -474,7 +547,7 @@ mod tests {
 
     use super::{
         CHORD_WINDOW, DIVIDE, Feed, Listener, Press, direction, fraction, key_press, letter_of,
-        on_menu, open, types_slash,
+        on_menu, open, text_press, types_slash,
     };
     use crate::key::{self, Key, Stroke};
     use crate::pad::{self, Pad};
@@ -485,6 +558,27 @@ mod tests {
     /// The test's menu, always open.
     const fn always_open() -> bool {
         true
+    }
+
+    /// A menu that never shows a box of text.
+    const fn never() -> bool {
+        false
+    }
+
+    /// In a box of text Enter takes it, Esc backs out and Backspace erases,
+    /// any other key types the character its layout gives, case and all,
+    /// and a key typing none, such as an arrow or Tab, does nothing.
+    #[test]
+    fn a_text_box_takes_typed_characters() {
+        assert_eq!(text_press(key::ENTER, None), Some(Press::Accept));
+        assert_eq!(text_press(key::ESC, None), Some(Press::Back));
+        assert_eq!(text_press(Key::scan(0x0E, false), None), Some(Press::Erase));
+        assert_eq!(
+            text_press(Key::scan(0x12, false), Some('É')),
+            Some(Press::Typed('É'))
+        );
+        assert_eq!(text_press(Key::scan(0x48, true), None), None);
+        assert_eq!(text_press(key::TAB, None), None);
     }
 
     /// Notes what the test's menu is told.
@@ -507,6 +601,7 @@ mod tests {
         on_menu(Listener {
             open: always_open,
             press: note,
+            texting: never,
         });
         assert!(open());
         let mut feed = Feed::default();
