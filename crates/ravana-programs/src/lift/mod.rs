@@ -557,6 +557,33 @@ fn program_views(walks: &[Walk]) -> Vec<u32> {
     views
 }
 
+/// The ray flags a query of the walk of ordinal `ordinal`, whose walk's
+/// flags are `flags`, traces with: the walk's, or where `opaque` holds
+/// and its program walks candidates not opaque that hang the card in play
+/// ([`table::OPAQUE`]), every triangle taken as opaque in their place; a
+/// query that culls triangles not opaque keeps its flags, as D3D12 takes
+/// one flag of a triangle's opacity a query.
+pub(crate) fn query_flags(ordinal: u32, flags: u32, opaque: bool) -> u32 {
+    let forced = opaque
+        && flags & CULL_NON_OPAQUE == 0
+        && program_of(ordinal).is_some_and(|listed| table::OPAQUE.contains(&listed.key));
+    if forced {
+        (flags & !FORCE_NON_OPAQUE) | FORCE_OPAQUE
+    } else {
+        flags
+    }
+}
+
+/// The listed program holding the walk of ordinal `ordinal`.
+fn program_of(ordinal: u32) -> Option<&'static Listed> {
+    let mut first = 0_usize;
+    let wanted = usize::try_from(ordinal).ok()?;
+    table::TABLE.iter().find(|listed| {
+        first += listed.walks.len();
+        wanted < first
+    })
+}
+
 /// The ordinal of the first walk of the program of key `key`.
 fn first_ordinal(key: u64) -> u32 {
     let walks: usize = table::TABLE

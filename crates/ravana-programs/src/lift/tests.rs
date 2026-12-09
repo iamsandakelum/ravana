@@ -2,9 +2,10 @@
 
 use super::checks::meanings;
 use super::query::{LANE_VIEW, QueryOp, Step};
-use super::table::TABLE;
+use super::table::{OPAQUE, TABLE};
 use super::{
-    STRUCTURE_VIEWS, key, keys, listed, pair_view, program_views, vector, view_slot, walk,
+    CULL_NON_OPAQUE, FORCE_NON_OPAQUE, FORCE_OPAQUE, STRUCTURE_VIEWS, key, keys, listed, pair_view,
+    program_views, query_flags, vector, view_slot, walk,
 };
 use crate::isa::effects::Register;
 
@@ -217,5 +218,39 @@ fn candidate_steps_write_body_scalars() {
                 assert!(held.bottom.is_some(), "{:016x}", listed.key);
             }
         }
+    }
+}
+
+/// The ray flag that skips opaque triangles, which no listed walk takes.
+const CULL_OPAQUE: u32 = 0x40;
+
+/// The queries of the programs whose walks of candidates not opaque hang
+/// the card take every triangle as opaque with the switch on, never with
+/// a second flag of opacity, a query that culls triangles not opaque
+/// keeping its own; every other query, and every query with the switch
+/// off, keeps its walk's flags.
+#[test]
+fn opaque_queries_take_one_flag_of_opacity() {
+    let opacity = FORCE_OPAQUE | FORCE_NON_OPAQUE | CULL_OPAQUE | CULL_NON_OPAQUE;
+    let mut ordinal = 0_u32;
+    let mut forced = 0;
+    for listed in TABLE {
+        let named = OPAQUE.contains(&listed.key);
+        for held in listed.walks {
+            let flags = query_flags(ordinal, held.flags, true);
+            assert_eq!(query_flags(ordinal, held.flags, false), held.flags);
+            assert!((flags & opacity).count_ones() <= 1, "{:016x}", listed.key);
+            if named && held.flags & CULL_NON_OPAQUE == 0 {
+                assert_eq!(flags, (held.flags & !FORCE_NON_OPAQUE) | FORCE_OPAQUE);
+                forced += 1;
+            } else {
+                assert_eq!(flags, held.flags, "{:016x}", listed.key);
+            }
+            ordinal += 1;
+        }
+    }
+    assert!(forced > 0);
+    for key in OPAQUE {
+        assert!(listed(*key), "{key:016x}");
     }
 }

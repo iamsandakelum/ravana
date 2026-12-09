@@ -19,7 +19,8 @@ use crate::front::ir::Op;
 use crate::isa::effects::Register;
 use crate::lift::query::{QueryOp, Step};
 use crate::lift::{
-    Commit, Mask, Meaning, Minimum, STRUCTURE_VIEWS, Walk, pair_view, vector, view_slot,
+    Commit, Mask, Meaning, Minimum, STRUCTURE_VIEWS, Walk, pair_view, query_flags, vector,
+    view_slot,
 };
 use crate::native::RootKind;
 use crate::trace::Base;
@@ -403,8 +404,9 @@ impl Attempt<'_> {
         let join = self.out.module.block();
         self.out.module.branch(start, valid, trace, join);
         self.current = trace;
-        let made = self.allocate_query(walk.flags);
-        self.trace_ray(made, walk.flags, &ray);
+        let flags = query_flags(query.walk, walk.flags, self.switches.opaque_rays);
+        let made = self.allocate_query(flags);
+        self.trace_ray(made, flags, &ray);
         let entered = self.current;
         self.out.module.jump(entered, walking);
         let front = self.walking_loop(made, [entered, walking, done], front_entry);
@@ -509,14 +511,15 @@ impl Attempt<'_> {
     fn trace_step(&mut self, op: &Op, query: QueryOp, walk: &Walk) -> Result<(), &'static str> {
         let guard = self.guard()?;
         let ray = self.walk_ray(op, query, walk)?;
-        let made = self.allocate_query(walk.flags);
+        let flags = query_flags(query.walk, walk.flags, self.switches.opaque_rays);
+        let made = self.allocate_query(flags);
         let valid = self.ray_valid(&ray);
         let traced = match guard {
             Some(guard) => self.binary(Binary::And, guard, valid),
             None => valid,
         };
         self.guarded(Some(traced), |attempt| {
-            attempt.trace_ray(made, walk.flags, &ray);
+            attempt.trace_ray(made, flags, &ray);
         });
         self.queries.insert(
             query.walk,

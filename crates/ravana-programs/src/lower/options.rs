@@ -281,6 +281,10 @@ pub struct LowerSwitches {
     /// target's format: four 32-bit values each unless the host sets it
     /// for a pipeline; no switch reads it.
     pub colour_exports: ColourExports,
+    /// Whether the queries of the listed programs whose walks of
+    /// candidates not opaque hang the card in play take every triangle
+    /// as opaque.
+    pub opaque_rays: bool,
     /// What the title's ray-tracing node tests find: missed while its
     /// structure builder does not run, as its structures are then never
     /// built, a program of shadow rays meeting a stand-in occluder.
@@ -322,6 +326,7 @@ impl Default for LowerSwitches {
             lds_inside: true,
             quad_mask: None,
             colour_exports: ColourExports::default(),
+            opaque_rays: true,
             node_tests: NodeTests::Missed,
             amd: AmdForms::ALL,
         }

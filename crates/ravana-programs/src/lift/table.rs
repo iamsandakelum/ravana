@@ -2587,6 +2587,26 @@ const REFLECTION_VBUFFER: Listed = Listed {
     ],
 };
 
+/// The listed programs whose walks take candidates not opaque and, as
+/// queries walking them, hold the card until Windows takes it back at
+/// places in play: the screen probes', the V-buffer's and the irradiance
+/// cache's gathers and the sun's distant shadows. While
+/// `RAVANA_RT_OPAQUE` is on, their queries take every triangle as opaque,
+/// so alpha-tested casters such as leaves and fences stop their rays
+/// whole.
+pub(super) const OPAQUE: &[u64] = &[
+    0xf22a_76fc_b967_ee59,
+    0x6d7f_e774_5ab9_c6d8,
+    0x3592_426e_3e91_42d8,
+    0x36f0_4a4e_d0ad_1d9b,
+    0xb58e_b3ca_6ee4_6427,
+    0xa1b2_0bc4_7e3c_9597,
+    0xe8c9_6235_8d86_2e3f,
+    0x1782_9ac7_1aab_4e8d,
+    0xafee_a48b_bb99_13ad,
+    0x41d9_4341_5588_0e8a,
+];
+
 /// Every listed program.
 pub(super) const TABLE: &[Listed] = &[
     PROBE_SHADOWS,
