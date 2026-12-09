@@ -29,6 +29,7 @@ mod exit;
 mod graph;
 mod heap;
 mod image;
+mod interface_movies;
 mod levels;
 mod libraries;
 mod lock;
@@ -380,7 +381,8 @@ fn executable(image: LoadedImage, boot: &ravana_loader::BootRecord) -> Result<At
 /// combined passes, rays, settings, render phases, the rain's height
 /// range, structures, the pager's releases, the mouse's camera, the
 /// reader of the game's camera for frame generation, the weather a test
-/// asks for and the readout of the shape the game draws for.
+/// asks for, the readout of the shape the game draws for, and the
+/// interface movies' 16:9 box and lines.
 ///
 /// # Errors
 ///
@@ -416,6 +418,7 @@ fn install_hooks(base: usize) -> Result<(), String> {
     views::install(base, BUILD.get());
     graph::install(base, BUILD.get());
     shape::install(base, BUILD.get());
+    interface_movies::install(base, BUILD.get());
     Ok(())
 }
 

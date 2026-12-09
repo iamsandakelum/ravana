@@ -12,6 +12,7 @@ mod constants;
 mod copy_back;
 mod game_settings;
 mod heap;
+mod interface;
 mod levels;
 mod loaded;
 mod movies;
@@ -45,6 +46,7 @@ pub use game_settings::{
     Choice, GameSetting, Group, Storage, Takes, check_settings, checked, offered,
 };
 pub use heap::{FrameHeaps, HeapEvents, MaterialInstances, RecordPool, TransientPages, ViewItems};
+pub use interface::{InterfaceMovies, NAME_CHARS, NO_BORDER, SCALE_MODES, VIEWPORT_WORDS};
 pub use levels::{LevelCalls, LevelGlobals, MipLevels, READ_BACK_HASH};
 pub use loaded::{LoadedCalls, LoadedGlobals, LoadedTextures};
 pub use movies::{
@@ -256,6 +258,8 @@ pub struct Hooks {
     pub weather: Weather,
     /// The globals that tell the shape the game draws for.
     pub shape_globals: ShapeGlobals,
+    /// The interface movies' scale mode and viewport setters.
+    pub interface_movies: InterfaceMovies,
 }
 
 /// Four pushes: r15, r14, r13 and r12.
@@ -372,6 +376,7 @@ const HOOKS_1_0_2_1: Hooks = Hooks {
     rain_range: rain::RAIN_RANGE_1_0_2_1,
     weather: weather::WEATHER_1_0_2_1,
     shape_globals: shape::SHAPE_GLOBALS_1_0_2_1,
+    interface_movies: interface::INTERFACE_MOVIES_1_0_2_1,
 };
 
 /// The functions and globals of the build whose executable hashes to
