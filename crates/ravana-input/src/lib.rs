@@ -247,7 +247,7 @@ mod tests {
     /// mistake.
     #[test]
     fn builds_controls() {
-        let table = controls("[controls.menu]\naccept = [\"Enter\", \"K\"]\n").unwrap();
+        let table = controls("[controls.menu]\naccept = [\"Enter\", \"N\"]\n").unwrap();
         assert_eq!(table.changes(), 1);
         let problems = controls("[controls]\nprompts = 'loud'\n").err().unwrap();
         assert_eq!(problems.len(), 1);

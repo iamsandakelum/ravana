@@ -58,7 +58,7 @@ use crate::pad::{self, Pad};
 use crate::panels;
 use crate::press::Schedule;
 use crate::raw;
-use crate::settings::Prompts;
+use crate::settings::{MenuCursor, Prompts};
 use crate::trace::Trace;
 
 /// How often the thread wakes when nothing reports.
@@ -592,7 +592,9 @@ impl Input {
     /// stick the game looks with, `looks_with`: on the wheels the pointer on
     /// that stick; in play the game's camera while it takes the motion,
     /// else that stick by the mouse's speed over the frame the game is in;
-    /// in menus and soft menus nowhere.
+    /// in menus whose pointer is hidden that stick by the mouse's speed too,
+    /// so it scrolls and turns previews; on the map and in soft menus
+    /// nowhere.
     fn move_sticks(
         &mut self,
         keys: &mut Pad,
@@ -623,6 +625,12 @@ impl Input {
                     let read = crate::gameinput::delivery().at;
                     self.speed.step(motion, now, read, look)
                 }
+            }
+            Stack::Exclusive(Layer::Menu) if table.settings().menu_cursor == MenuCursor::Hidden => {
+                camera::clear();
+                let look = Look::new(&mouse, Layer::OnFoot, false);
+                let read = crate::gameinput::delivery().at;
+                self.speed.step(motion, now, read, look)
             }
             _ => {
                 self.speed.reset();
