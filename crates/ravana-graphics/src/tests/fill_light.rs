@@ -112,6 +112,8 @@ fn settings(share: f32, reflected: Option<Reflected>) -> Settings {
         sky_seen: true,
         game_cones: true,
         sky_far: true,
+        sky_floor: true,
+        sky_steady: true,
     }
 }
 

@@ -18,18 +18,20 @@ use windows::Win32::Graphics::Direct3D12::{
     D3D12_BUFFER_SRV, D3D12_BUFFER_SRV_FLAG_RAW, D3D12_CPU_DESCRIPTOR_HANDLE,
     D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING, D3D12_DESCRIPTOR_HEAP_DESC,
     D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-    D3D12_HEAP_TYPE_READBACK, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_COPY_DEST,
+    D3D12_HEAP_TYPE_READBACK, D3D12_HEAP_TYPE_UPLOAD, D3D12_QUERY_HEAP_DESC,
+    D3D12_QUERY_HEAP_TYPE_TIMESTAMP, D3D12_QUERY_TYPE_TIMESTAMP, D3D12_RESOURCE_STATE_COPY_DEST,
     D3D12_RESOURCE_STATE_GENERIC_READ, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
     D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_SHADER_RESOURCE_VIEW_DESC,
     D3D12_SHADER_RESOURCE_VIEW_DESC_0, D3D12_SRV_DIMENSION_BUFFER, D3D12_SRV_DIMENSION_TEXTURE2D,
-    D3D12_TEX2D_SRV, ID3D12DescriptorHeap, ID3D12GraphicsCommandList, ID3D12Resource,
+    D3D12_TEX2D_SRV, ID3D12DescriptorHeap, ID3D12GraphicsCommandList, ID3D12QueryHeap,
+    ID3D12Resource,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R32_TYPELESS,
     DXGI_FORMAT_R32_UINT, DXGI_FORMAT_R32G32B32A32_FLOAT,
 };
 
-use super::passes::{GAME_LENS, Passes, Step, constants, record, steps};
+use super::passes::{GAME_LENS, GRID, GRID_BYTES, Passes, Step, constants, record, steps};
 use super::scenes::{buffer, described, open_list, read_back, run, texture};
 use super::{
     ALPHA_LAYER_RAYS, Amount, CREASES_UNSET, Gloss, OPAQUE_LAYER, Program, Reflected, Settings,
@@ -207,8 +209,9 @@ impl Room {
     }
 }
 
-/// The eye: where it stands, and its yaw to the left and pitch down in
-/// radians.
+/// The eye: where it stands, its yaw to the left and pitch down in
+/// radians, and how far its picture is moved, in texels of the picture,
+/// as the game moves it from frame to frame.
 #[derive(Debug, Clone, Copy)]
 struct Eye {
     /// Where it stands.
@@ -217,16 +220,19 @@ struct Eye {
     yaw: f32,
     /// Its pitch down.
     pitch: f32,
+    /// How far its picture is moved right and down.
+    jitter: [f32; 2],
 }
 
 impl Eye {
     /// An eye at `at`, turned `yaw` degrees to the left and `pitch`
-    /// degrees down.
+    /// degrees down, its picture not moved.
     fn new(at: [f32; 3], yaw: f32, pitch: f32) -> Self {
         Self {
             at,
             yaw: yaw.to_radians(),
             pitch: pitch.to_radians(),
+            jitter: [0.0, 0.0],
         }
     }
 
@@ -247,13 +253,18 @@ impl Eye {
         [height * whole(PICTURE[0]) / whole(PICTURE[1]), height]
     }
 
-    /// The ray through the middle of `texel` of an image of `size`, its
-    /// part ahead one long, so the multiple a box is met at is its depth.
+    /// The ray through the middle of `texel` of an image of `size`, the
+    /// picture moved by the eye's jitter, its part ahead one long, so the
+    /// multiple a box is met at is its depth.
     fn ray(self, texel: [u32; 2], size: [u32; 2]) -> [f32; 3] {
         let [right, up, ahead] = self.axes();
         let [across, down] = Self::spread();
-        let x = ((whole(texel[0]) + 0.5) / whole(size[0]) * 2.0 - 1.0) * across;
-        let y = (1.0 - (whole(texel[1]) + 0.5) / whole(size[1]) * 2.0) * down;
+        let [moved_x, moved_y] = [
+            self.jitter[0] / whole(PICTURE[0]),
+            self.jitter[1] / whole(PICTURE[1]),
+        ];
+        let x = (((whole(texel[0]) + 0.5) / whole(size[0]) + moved_x) * 2.0 - 1.0) * across;
+        let y = (1.0 - ((whole(texel[1]) + 0.5) / whole(size[1]) + moved_y) * 2.0) * down;
         along(along(ahead, right, x), up, y)
     }
 
@@ -737,6 +748,111 @@ impl Seen {
         }
         run(host, &list);
     }
+
+    /// The card's time on `host` for each pass after the keeper and after
+    /// the diffuse resolve with `settings` over `passes`, each timed alone
+    /// by the card's clock: the median in microseconds over `runs` lists of
+    /// `frames` frames each.
+    fn timed(
+        &self,
+        host: &Host,
+        (passes, settings): (&Passes, &Settings),
+        (runs, frames): (u32, u32),
+    ) -> Vec<(Step, f64)> {
+        let kept = Targets {
+            image: self.gpu(EMITTED),
+            depth: self.gpu(NULL_VIEW),
+            size: HALF,
+            layers: 1,
+            depth_size: HALF,
+            origin: None,
+            camera: None,
+        };
+        let lifted = Targets {
+            image: self.gpu(DIFFUSE),
+            depth: self.gpu(DEPTH),
+            size: PICTURE,
+            depth_size: PICTURE,
+            ..kept
+        };
+        let mut planned = Vec::new();
+        for (program, targets) in [(Program::Emitted, kept), (Program::Diffuse, lifted)] {
+            let Ok((share, even)) = plan(program, settings, true) else {
+                continue;
+            };
+            let given = constants((share, even), &targets, settings, (GAME_LENS, OPAQUE_LAYER));
+            let alone = even > 0.0 || share <= 0.0;
+            for chosen in steps(
+                program,
+                &targets,
+                (alone, filled_by(settings, OPAQUE_LAYER)),
+            ) {
+                planned.push((targets, given, chosen));
+            }
+        }
+        let stamps = u32::try_from(2 * planned.len()).unwrap() * frames;
+        let queries = timestamps(host, stamps);
+        let back = buffer(
+            host,
+            8 * u64::from(stamps),
+            D3D12_HEAP_TYPE_READBACK,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+        );
+        #[expect(clippy::cast_precision_loss, reason = "the card's clock rate")]
+        let rate = unsafe { host.queue().GetTimestampFrequency() }.unwrap() as f64;
+        let mut times = vec![Vec::new(); planned.len()];
+        for _ in 0..runs {
+            let (_allocator, list) = open_list(host);
+            unsafe { list.SetDescriptorHeaps(&[Some(self.heap.clone())]) };
+            let mut stamp = 0;
+            for _ in 0..frames {
+                for (targets, given, chosen) in &planned {
+                    unsafe { list.EndQuery(&queries, D3D12_QUERY_TYPE_TIMESTAMP, stamp) };
+                    record(&list, passes, targets, given, std::slice::from_ref(chosen));
+                    unsafe { list.EndQuery(&queries, D3D12_QUERY_TYPE_TIMESTAMP, stamp + 1) };
+                    stamp += 2;
+                }
+            }
+            unsafe {
+                list.ResolveQueryData(&queries, D3D12_QUERY_TYPE_TIMESTAMP, 0, stamps, &back, 0);
+            }
+            run(host, &list);
+            let mut mapped: *mut c_void = std::ptr::null_mut();
+            unsafe { back.Map(0, None, Some(&raw mut mapped)) }.unwrap();
+            let count = usize::try_from(stamps).unwrap();
+            let ticks = unsafe { std::slice::from_raw_parts(mapped.cast::<u64>(), count) }.to_vec();
+            unsafe { back.Unmap(0, None) };
+            for (at, pair) in ticks.as_chunks::<2>().0.iter().enumerate() {
+                #[expect(clippy::cast_precision_loss, reason = "the ticks of one pass")]
+                let taken = pair[1].saturating_sub(pair[0]) as f64;
+                times[at % planned.len()].push(taken / rate * 1e6);
+            }
+        }
+        planned
+            .iter()
+            .zip(times)
+            .map(|((_, _, (step, _)), mut each)| {
+                each.sort_by(f64::total_cmp);
+                (*step, each[each.len() / 2])
+            })
+            .collect()
+    }
+}
+
+/// A heap of `count` timestamps of the card's clock on `host`.
+fn timestamps(host: &Host, count: u32) -> ID3D12QueryHeap {
+    let description = D3D12_QUERY_HEAP_DESC {
+        Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP,
+        Count: count,
+        NodeMask: 0,
+    };
+    let mut made: Option<ID3D12QueryHeap> = None;
+    unsafe {
+        host.device()
+            .CreateQueryHeap(&raw const description, &raw mut made)
+    }
+    .unwrap();
+    made.unwrap()
 }
 
 /// Records on `list` the passes of `passes` after `program` over `targets`
@@ -801,6 +917,8 @@ fn asking(gloss: Gloss) -> Settings {
         sky_seen: true,
         game_cones: true,
         sky_far: true,
+        sky_floor: true,
+        sky_steady: true,
     }
 }
 
@@ -1811,4 +1929,207 @@ fn ground_before_a_bike_in_deep_shade_keeps_its_light() {
         near <= 0.8,
         "the bike holding its ways: {near}, left to the cones: {far}"
     );
+}
+
+/// Thin poles before a low wall under the sky: ground sending out 0.05
+/// under a sky of 2, a wall 12 metres ahead and 3 high, and seven poles
+/// 0.15 metres wide and 8 high, a metre and a half apart, standing 2 to 4
+/// metres before it.
+fn poles() -> Room {
+    let mut blocks = vec![
+        block([-40.0, -0.1, -10.0], [40.0, 0.0, 80.0], 0.05),
+        block([-20.0, 0.0, 12.0], [20.0, 3.0, 12.5], 0.05),
+    ];
+    for k in 0..7_u32 {
+        let x = 1.5f32.mul_add(whole(k), -4.5);
+        let z = 8.0 + whole(k % 3);
+        blocks.push(block([x, 0.0, z], [x + 0.15, 8.0, z + 0.15], 0.05));
+    }
+    Room {
+        blocks,
+        sky: 2.0,
+        panes: Vec::new(),
+    }
+}
+
+/// The `index`th of Halton's points in `base`, counted from the one after
+/// 0, as the game's jitter steps through them.
+fn halton(index: u32, base: u32) -> f32 {
+    let mut left = index + 1;
+    let mut part = 1.0;
+    let mut point = 0.0;
+    while left > 0 {
+        part /= whole(base);
+        point += part * whole(left % base);
+        left /= base;
+    }
+    point
+}
+
+/// The floats the grid of `passes` holds on `host`.
+fn grid_floats(host: &Host, passes: &Passes) -> Vec<f32> {
+    let back = buffer(
+        host,
+        GRID_BYTES,
+        D3D12_HEAP_TYPE_READBACK,
+        D3D12_RESOURCE_STATE_COPY_DEST,
+    );
+    let (_allocator, list) = open_list(host);
+    unsafe { list.CopyBufferRegion(&back, 0, &passes.grid().resource, 0, GRID_BYTES) };
+    run(host, &list);
+    let mut mapped: *mut c_void = std::ptr::null_mut();
+    unsafe { back.Map(0, None, Some(&raw mut mapped)) }.unwrap();
+    let count = usize::try_from(GRID_BYTES / 4).unwrap();
+    let floats = unsafe { std::slice::from_raw_parts(mapped.cast::<f32>(), count) }.to_vec();
+    unsafe { back.Unmap(0, None) };
+    floats
+}
+
+/// The depth each point of the grid shows of `room` from `eye`, none on
+/// the sky.
+fn grid_depths(room: &Room, eye: Eye) -> Vec<Option<f32>> {
+    let mut depths = Vec::new();
+    for y in 0..GRID[1] {
+        for x in 0..GRID[0] {
+            let texel = [
+                (2 * x + 1) * PICTURE[0] / (2 * GRID[0]),
+                (2 * y + 1) * PICTURE[1] / (2 * GRID[1]),
+            ];
+            depths.push(
+                room.hit(eye.at, eye.ray(texel, PICTURE))
+                    .map(|(away, _)| away),
+            );
+        }
+    }
+    depths
+}
+
+/// How far the share of the sky the lift reads moves at each point of the
+/// grid as the poles are seen through 32 frames of the game's jitter, 16
+/// of Halton's points twice, steady or not as `steady` says: of the points
+/// that show a depth within three hundredths of the first frame's in every
+/// frame, the most and the 99th hundredth of each one's largest move from
+/// one frame to the next over the last 16 frames, their mean, and how many
+/// points there are.
+fn shares_moved(host: &Host, steady: bool) -> [f32; 4] {
+    let room = poles();
+    let eye = Eye::new([0.0, EYE_HEIGHT, 0.0], 0.0, 0.0);
+    let passes = Passes::new(host).unwrap();
+    let settings = Settings {
+        sky_steady: steady,
+        ..asking(Gloss::UNSET)
+    };
+    let mut shares: Vec<Vec<f32>> = Vec::new();
+    let mut depths = Vec::new();
+    for frame in 0..32_u32 {
+        let phase = frame % 16;
+        let jittered = Eye {
+            jitter: [halton(phase, 2) - 0.5, halton(phase, 3) - 0.5],
+            ..eye
+        };
+        let seen = Seen::new(host, (&room, jittered), 1.0, 8.0);
+        seen.lifted(host, &passes, &settings, 1);
+        let read = if steady { 16 } else { 12 };
+        shares.push(
+            grid_floats(host, &passes)
+                .chunks(20)
+                .map(|point| point[read])
+                .collect(),
+        );
+        depths.push(grid_depths(&room, jittered));
+    }
+    let mut largest: Vec<f32> = (0..depths[0].len())
+        .filter(|&point| {
+            depths[0][point].is_some_and(|first| {
+                depths.iter().all(|frame| {
+                    frame[point].is_some_and(|depth| (depth - first).abs() <= 0.03 * first)
+                })
+            })
+        })
+        .map(|point| {
+            (17..32)
+                .map(|frame| (shares[frame][point] - shares[frame - 1][point]).abs())
+                .fold(0.0, f32::max)
+        })
+        .collect();
+    largest.sort_by(f32::total_cmp);
+    let count = largest.len();
+    [
+        largest[count - 1],
+        largest[count * 99 / 100],
+        largest.iter().sum::<f32>() / whole(u32::try_from(count).unwrap()),
+        whole(u32::try_from(count).unwrap()),
+    ]
+}
+
+/// The steady share holds still under the game's jitter: among thin poles
+/// standing before a low wall under the sky, at the points of the grid
+/// that show the same depth every frame, the share of the sky the lift
+/// reads moves from one frame to the next at most a tenth, and a twentieth
+/// at the 99th hundredth of them (on the card 0.052 and 0.027), where each
+/// point's own share of eight ways flips by an eighth and more (0.375 and
+/// 0.25).
+#[test]
+#[expect(
+    clippy::print_stdout,
+    reason = "how far the share moves is the test's record"
+)]
+fn the_sky_share_holds_still_under_the_jitter() {
+    let Some((host, _turn)) = card() else {
+        return;
+    };
+    let before = shares_moved(host, false);
+    let steady = shares_moved(host, true);
+    println!(
+        "own share of eight ways: most {:.4}, 99th hundredth {:.4}, mean {:.4} over {} points; steady: most {:.4}, 99th hundredth {:.4}, mean {:.4} over {} points",
+        before[0], before[1], before[2], before[3], steady[0], steady[1], steady[2], steady[3]
+    );
+    assert!(before[0] >= 0.125, "{before:?}");
+    assert!(steady[0] <= 0.1 && steady[1] <= 0.05, "{steady:?}");
+}
+
+/// The card's time for each pass over the shaded lot, the poles and the
+/// hall, with the steady share of the sky off and on: a bench, its times
+/// printed.
+#[test]
+#[ignore = "bench: cargo test -p ravana-graphics the_passes_take_their_time -- --ignored --nocapture"]
+#[expect(clippy::print_stdout, reason = "the times are the bench's record")]
+fn the_passes_take_their_time_on_the_card() {
+    let Some((host, _turn)) = card() else {
+        return;
+    };
+    let passes = Passes::new(host).unwrap();
+    let scenes = [
+        (
+            "shaded lot",
+            shaded_lot(0.04, 0.04),
+            Eye::new([0.0, EYE_HEIGHT, 0.0], 0.0, 5.0),
+        ),
+        ("poles", poles(), Eye::new([0.0, EYE_HEIGHT, 0.0], 0.0, 0.0)),
+        (
+            "hall",
+            hall(&[]),
+            Eye::new([0.0, EYE_HEIGHT, 0.0], 0.0, 15.0),
+        ),
+    ];
+    for (name, room, eye) in &scenes {
+        let seen = Seen::new(host, (room, *eye), 2.0, 1.0);
+        for sky_steady in [false, true] {
+            let settings = Settings {
+                sky_steady,
+                ..asking(Gloss::UNSET)
+            };
+            seen.settle(host, &passes, &settings, 4);
+            let times = seen.timed(host, (&passes, &settings), (9, 8));
+            let told: Vec<String> = times
+                .iter()
+                .map(|(step, micros)| format!("{step:?} {micros:.1}"))
+                .collect();
+            println!(
+                "{name}, steady share {}: {} us",
+                if sky_steady { "on" } else { "off" },
+                told.join(", ")
+            );
+        }
+    }
 }

@@ -6,8 +6,9 @@
 //! and in blocks of tiles whatever the probes' memory held. Right after it
 //! the light is raised to an estimate taken from the frame, and what the
 //! program left is held under a few times that estimate, though never
-//! below the share of the sky the place sees, so open ground keeps the
-//! game's own light under the sky however dark what is around it.
+//! below the share of the sky the place sees (`RAVANA_AMBIENT_SKY_FLOOR`),
+//! so open ground keeps the game's own light under the sky however dark
+//! what is around it.
 //!
 //! The estimate begins from the light the visible surfaces send out, which
 //! the title keeps for its screen traces: the frame before is sampled in 64
@@ -40,7 +41,12 @@
 //! `RAVANA_AMBIENT_SKY_FAR`, as the game's own cones shade what stands
 //! that near; each grid point keeps the share of eight ways
 //! over its surface that do, a way toward the eye taken as its like away
-//! from it over ground.
+//! from it over ground. With `RAVANA_AMBIENT_SKY_STEADY` it marches sixteen,
+//! and the lift reads a share each point keeps from frame to frame: the
+//! mean over its neighbours on the same surface, followed slowly while the
+//! point shows the same depth, so a way flipping between held and open as
+//! the game's jitter moves the depth leaves no dark blotch that moves from
+//! frame to frame.
 //!
 //! It follows four programs of the title's, known by the length and FNV-1a
 //! 64 of names their containers hold: the diffuse resolve; the keeper of the
@@ -166,6 +172,15 @@ static SKY_SEEN: Flag = Flag::new("RAVANA_AMBIENT_SKY_SEEN", Rule::OnUnlessZero)
 /// a surface at least two metres off, nearer ones left to the game's own
 /// cones: `RAVANA_AMBIENT_SKY_FAR`, on unless 0.
 static SKY_FAR: Flag = Flag::new("RAVANA_AMBIENT_SKY_FAR", Rule::OnUnlessZero);
+
+/// Whether the lift holds the game's own light never below the share of
+/// the sky a place sees: `RAVANA_AMBIENT_SKY_FLOOR`, on unless 0.
+static SKY_FLOOR: Flag = Flag::new("RAVANA_AMBIENT_SKY_FLOOR", Rule::OnUnlessZero);
+
+/// Whether the share of the sky the lift reads is the steady one each
+/// grid point keeps, of sixteen ways: `RAVANA_AMBIENT_SKY_STEADY`, on
+/// unless 0.
+static SKY_STEADY: Flag = Flag::new("RAVANA_AMBIENT_SKY_STEADY", Rule::OnUnlessZero);
 
 /// The reflections' shading where `RAVANA_AMBIENT_SPECULAR_SHADE` gives
 /// none: a held way keeps a fifth of the stand-in, and the ways reach 2
@@ -506,6 +521,12 @@ pub struct Settings {
     /// by a surface at least two metres off, as the game's own cones shade
     /// what stands nearer.
     pub sky_far: bool,
+    /// Whether the lift holds the game's own light never below the share
+    /// of the sky a place sees.
+    pub sky_floor: bool,
+    /// Whether the share of the sky the lift reads is the steady one each
+    /// grid point keeps, of sixteen ways.
+    pub sky_steady: bool,
 }
 
 impl Settings {
@@ -530,6 +551,8 @@ impl Settings {
             sky_seen: SKY_SEEN.on(),
             game_cones: GAME_CONES.on(),
             sky_far: SKY_FAR.on(),
+            sky_floor: SKY_FLOOR.on(),
+            sky_steady: SKY_STEADY.on(),
         }
         .under(
             crate::structures::on()
@@ -1002,6 +1025,8 @@ fn tally(outcome: Outcome, settings: &Settings) {
         held = settings.gloss.held,
         sky_seen = settings.sky_seen,
         sky_far = settings.sky_far,
+        sky_floor = settings.sky_floor,
+        sky_steady = settings.sky_steady,
         "the fill light after the reflections in {seconds:.0} s: {} dispatches in {} frames of the world, layers {}, each followed before the screen-space resolve, {} with the camera's rows and {} of glass with its own depth; {} of water or a layer left out and {} early or without their views left as they were",
         counts.ran.swap(0, Ordering::Relaxed),
         world.saturating_sub(from),

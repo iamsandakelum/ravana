@@ -417,6 +417,8 @@ fn after_passes(
         sky_seen: true,
         game_cones: true,
         sky_far: true,
+        sky_floor: true,
+        sky_steady: true,
     };
     let (_allocator, list) = open_list(host);
     unsafe { list.SetDescriptorHeaps(&[Some(heap.clone())]) };

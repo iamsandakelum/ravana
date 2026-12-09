@@ -22,9 +22,11 @@
 // cell's direction, where what the memory is unsure of counts as the
 // room's level.
 //
-// The grid, 160 by 90 points: four float4 a point, red, green and blue,
+// The grid, 160 by 90 points: five float4 a point, red, green and blue,
 // each the light around the point by direction less its mean's part, then
-// the mean, and the share of the sky the surface the point shows sees.
+// the mean, the share of the sky the surface the point shows sees, and the
+// steady share the point keeps from frame to frame with the depth it
+// showed when it was kept.
 //
 // Depth is reversed and infinite: a point's distance is the near plane
 // over its depth, no further than FAR_AWAY metres; the sky, where nothing
@@ -71,11 +73,17 @@
 #define LOBE (MEMORY + 2 * MEMORY_CELLS)
 #define GRID_X 160
 #define GRID_Y 90
-#define GRID_STRIDE 4
+#define GRID_STRIDE 5
 #define MARCH_STEPS 16
 #define MARCH_FIRST 0.25
 #define MARCH_GROWTH 1.6
 #define SKY_WAYS 8
+#define STEADY_WAYS 16
+#define STEADY_RATE 0.125
+#define STEADY_DEPTH 0.03
+#define STEADY_SAME_METRES 0.5
+#define STEADY_SAME_SHARE 0.02
+#define STEADY_FACING 0.8
 #define ABOVE_STEPS 8
 #define FAR_AWAY 1000.0
 #define CREASE_POINTS 12
@@ -106,6 +114,8 @@
 #define MODE_HELD 128
 #define MODE_CONES 256
 #define MODE_FAR 512
+#define MODE_FLOOR 1024
+#define MODE_STEADY 2048
 
 #define SIGNATURE "RootConstants(num32BitConstants = 16, b0), UAV(u1), UAV(u2), DescriptorTable(UAV(u0, flags = DESCRIPTORS_VOLATILE | DATA_VOLATILE)), DescriptorTable(SRV(t0, flags = DESCRIPTORS_VOLATILE | DATA_VOLATILE)), DescriptorTable(SRV(t1, flags = DESCRIPTORS_VOLATILE | DATA_VOLATILE)), DescriptorTable(SRV(t2, flags = DESCRIPTORS_VOLATILE | DATA_VOLATILE))"
 
@@ -220,8 +230,9 @@ float3 facing_normal(int2 texel, float3 centre)
 
 // The grid's four points around `at`, in grid units, that show the
 // surface at `centre` facing `normal`: their float4 summed, and the shares
-// of the sky they see, each weighted by how near it lies and by how little
-// its point stands off that surface, with the weights' sum. A point on the
+// of the sky they see, the steady ones where those are asked for, each
+// weighted by how near it lies and by how little its point stands off that
+// surface, with the weights' sum. A point on the
 // sky counts for nothing, nor one standing off the surface by
 // SAME_SURFACE_METRES or SAME_SURFACE_SHARE of the distance, the more of the
 // two: so a thin part before the sky or a far wall takes none of their
@@ -259,7 +270,7 @@ Around around(float2 at, float3 centre, float3 normal)
         sum.red += weight * grid[first];
         sum.green += weight * grid[first + 1];
         sum.blue += weight * grid[first + 2];
-        sum.sky += weight * grid[first + 3].x;
+        sum.sky += weight * ((mode & MODE_STEADY) != 0 ? grid[first + 4].x : grid[first + 3].x);
         sum.weight += weight;
     }
     return sum;
@@ -604,26 +615,26 @@ bool sky_inside(float3 start, float3 direction)
 }
 
 // The share of the sky the surface at `centre` facing `normal` sees: of
-// SKY_WAYS ways spread over its side, as many near the normal as light
-// comes from there, those that reach the sky. A way toward the eye is
-// taken as its like away from it, at the same height, where that still
-// leaves the surface, as ground sees the sky behind the eye as it sees it
-// before it; else it is held.
-float sky_seen(float3 centre, float3 normal)
+// `ways` ways spread over its side, as many near the normal as light comes
+// from there, those that reach the sky. A way toward the eye is taken as
+// its like away from it, at the same height, where that still leaves the
+// surface, as ground sees the sky behind the eye as it sees it before it;
+// else it is held.
+float sky_seen(float3 centre, float3 normal, uint ways)
 {
     float3 side = normalize(cross(normal, abs(normal.y) < 0.9 ? float3(0, 1, 0) : float3(1, 0, 0)));
     float3 other = cross(normal, side);
     float3 start = centre + normal * (0.05 + 0.002 * centre.z);
     float reached = 0.0;
-    for (int i = 0; i < SKY_WAYS; i++)
+    for (uint i = 0; i < ways; i++)
     {
-        float out_by = sqrt((i + 0.5) / SKY_WAYS);
+        float out_by = sqrt((i + 0.5) / ways);
         float angle = i * 2.399963;
         float3 way = (side * cos(angle) + other * sin(angle)) * out_by + normal * sqrt(1.0 - out_by * out_by);
         float3 away = float3(way.xy, abs(way.z));
         reached += reaches_sky(start, dot(away, normal) > 0.0 ? away : way) ? 1.0 : 0.0;
     }
-    return reached / SKY_WAYS;
+    return reached / ways;
 }
 
 // How far along `way` from `start` a surface holds it, within `reach`
@@ -892,7 +903,8 @@ float facing(float4 turned, float3 toward)
 // it. A tile of the sky lights a point on a surface from its direction, no
 // more than it lights the eye: near the far clamp the sky's tiles and a
 // far surface's points would otherwise lie side by side. Then the share of
-// the sky the surface the point shows sees, whole for a point on the sky.
+// the sky the surface the point shows sees, whole for a point on the sky,
+// of STEADY_WAYS ways where the steady share is asked for, else SKY_WAYS.
 [RootSignature(SIGNATURE)]
 [numthreads(32, 2, 1)]
 void spread_grid(uint3 node : SV_DispatchThreadID)
@@ -934,8 +946,66 @@ void spread_grid(uint3 node : SV_DispatchThreadID)
     grid[first] = float4(red / weights - light.r * heading, light.r);
     grid[first + 1] = float4(green / weights - light.g * heading, light.g);
     grid[first + 2] = float4(blue / weights - light.b * heading, light.b);
-    float sky = here_sky ? 1.0 : sky_seen(here, facing_normal(shown, here));
+    uint ways = (mode & MODE_STEADY) != 0 ? STEADY_WAYS : SKY_WAYS;
+    float sky = here_sky ? 1.0 : sky_seen(here, facing_normal(shown, here), ways);
     grid[first + 3] = float4(sky, 0.0, 0.0, 0.0);
+}
+#endif
+
+#ifdef STEADY_PASS
+// One thread a grid point, where the steady share is asked for: the mean of
+// the shares of the sky of the points around it, 3 by 3, that show the
+// same surface, each weighted by how little its point stands off that
+// surface, by STEADY_SAME_METRES or STEADY_SAME_SHARE of the distance, the
+// more of the two, and by how nearly its surface faces the same way, none
+// whose normal turns from the point's by more than STEADY_FACING allows,
+// so a figure or a bike standing on the ground lends the ground around it
+// none of its share; then the share the point kept moved toward that mean by
+// STEADY_RATE where the point shows a depth within STEADY_DEPTH of the one
+// kept with it, else that mean taken whole, kept with the depth it shows.
+// A point on the sky keeps the whole sky. So a way flipping between held
+// and open as the game's jitter moves the depth from frame to frame moves
+// the share the lift reads by a small part of an eighth.
+[RootSignature(SIGNATURE)]
+[numthreads(32, 2, 1)]
+void steady_sky(uint3 node : SV_DispatchThreadID)
+{
+    if ((mode & MODE_STEADY) == 0)
+    {
+        return;
+    }
+    float2 picture = float2(depth_size);
+    int2 shown = int2((float2(node.xy) + 0.5) * picture / float2(GRID_X, GRID_Y));
+    uint first = (node.y * GRID_X + node.x) * GRID_STRIDE;
+    if (on_sky(stored_at(shown)))
+    {
+        grid[first + 4] = float4(1.0, 0.0, 0.0, 0.0);
+        return;
+    }
+    float3 here = view_point(shown);
+    float3 normal = facing_normal(shown, here);
+    float allowed = max(STEADY_SAME_METRES, STEADY_SAME_SHARE * here.z);
+    float total = 0.0;
+    float weights = 0.0;
+    for (int k = 0; k < 9; k++)
+    {
+        int2 near = clamp(int2(node.xy) + int2(k % 3, k / 3) - 1, int2(0, 0), int2(GRID_X, GRID_Y) - 1);
+        int2 there = int2((float2(near) + 0.5) * picture / float2(GRID_X, GRID_Y));
+        if (on_sky(stored_at(there)))
+        {
+            continue;
+        }
+        float3 there_point = view_point(there);
+        float same = saturate(1.0 - abs(dot(there_point - here, normal)) / allowed);
+        float alike = saturate((dot(normal, facing_normal(there, there_point)) - STEADY_FACING) / (1.0 - STEADY_FACING));
+        float weight = same * same * alike;
+        total += weight * grid[(near.y * GRID_X + near.x) * GRID_STRIDE + 3].x;
+        weights += weight;
+    }
+    float mean = total / max(weights, 1e-6);
+    float4 kept = grid[first + 4];
+    bool still = kept.y > 0.0 && abs(kept.y - here.z) <= STEADY_DEPTH * here.z;
+    grid[first + 4] = float4(still ? lerp(kept.x, mean, STEADY_RATE) : mean, here.z, 0.0, 0.0);
 }
 #endif
 
@@ -1549,7 +1619,8 @@ void mark_own(int2 texel, float3 left, float3 now)
 // shaded in creases; else `share` of the light around along the normal,
 // shaded, which what the program left may pass only up to `ceiling` times,
 // so blocks of stale memory and the sky's light under a roof do not stand,
-// though never below the share of the sky the texel's surface sees, so
+// though, where the sky's floor is asked for, never below the share of the
+// sky the texel's surface sees, the steady one where that is asked for, so
 // open ground keeps the game's own light under the sky however dark its
 // surroundings. Either way `floor_level` of the same warm white, shaded in
 // the same creases, is added under it, so no place is left black; with no
@@ -1601,7 +1672,7 @@ void lift_diffuse(uint3 texel : SV_DispatchThreadID)
             }
             float top = max(dot(found, LUMINANCE) * ceiling, 1e-6);
             float held = min(1.0, top / max(dot(left, LUMINANCE), 1e-6));
-            left *= max(held, saturate(sum.sky / sum.weight));
+            left *= (mode & MODE_FLOOR) != 0 ? max(held, saturate(sum.sky / sum.weight)) : held;
         }
     }
     float3 now = max(left, found + below);
