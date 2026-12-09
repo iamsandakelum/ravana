@@ -4,8 +4,8 @@ use super::checks::meanings;
 use super::query::{LANE_VIEW, QueryOp, Step};
 use super::table::{OPAQUE, ROOTED, TABLE};
 use super::{
-    CULL_NON_OPAQUE, FORCE_NON_OPAQUE, FORCE_OPAQUE, STRUCTURE_VIEWS, key, keys, listed, pair_view,
-    program_views, query_flags, vector, view_slot, walk,
+    CULL_NON_OPAQUE, FORCE_NON_OPAQUE, FORCE_OPAQUE, Meaning, STRUCTURE_VIEWS, key, keys, listed,
+    pair_view, program_views, query_flags, vector, view_slot, walk,
 };
 use crate::isa::effects::Register;
 
@@ -267,4 +267,48 @@ fn programs_listed_later_keep_their_roots() {
         .collect();
     assert_eq!(first, ROOTED);
     assert!(TABLE.len() > ROOTED.len());
+}
+
+/// A whole query of a walk without a body that has field loads after X
+/// writes the committed field registers and the committed view besides
+/// its outputs, as a body's committed step does, and reads the entry
+/// values of the outputs it keeps on a miss; one without field loads
+/// writes its outputs alone.
+#[test]
+fn whole_queries_fill_the_fields_their_loads_read() {
+    let loaded = ordinal_of(|held| held.body.is_none() && !held.loads.is_empty());
+    let step = QueryOp {
+        step: Step::Query,
+        walk: loaded,
+        spare: 64,
+        fields: 70,
+        target: 0,
+    };
+    let (reads, writes) = step.effects(false);
+    let held = walk(loaded).unwrap();
+    for register in step
+        .committed_fields()
+        .into_iter()
+        .chain([step.committed_view()])
+    {
+        assert!(writes.contains(&register));
+    }
+    for &(output, meaning) in held.outputs {
+        assert!(writes.contains(&vector(output)));
+        if matches!(
+            meaning,
+            Meaning::HitKind | Meaning::WeightI | Meaning::WeightJ
+        ) {
+            assert!(reads.contains(&vector(output)));
+        }
+    }
+    let bare = ordinal_of(|held| held.body.is_none() && held.loads.is_empty());
+    let step = QueryOp { walk: bare, ..step };
+    let outputs: Vec<Register> = walk(bare)
+        .unwrap()
+        .outputs
+        .iter()
+        .map(|&(output, _)| vector(output))
+        .collect();
+    assert_eq!(step.effects(false).1, outputs);
 }

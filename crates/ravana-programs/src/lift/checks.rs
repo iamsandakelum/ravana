@@ -160,7 +160,7 @@ pub(super) fn plan(listed: &Listed, prepared: &Prepared) -> Result<Plan, String>
             None => None,
         };
         let (vcc, serve) = loop_registers(walk, program, &inside, range.as_ref()).map_err(at)?;
-        if walk.body.is_some() && spare + u16::from(SPARES) > 256 {
+        if (walk.body.is_some() || !walk.loads.is_empty()) && spare + u16::from(SPARES) > 256 {
             return Err(String::from("no spare VGPRs for the queries"));
         }
         let spare_at =
@@ -246,21 +246,16 @@ fn loop_registers(
     Ok((vcc, serve))
 }
 
-/// What a walk may give: a walk without a body only the hit, zeros and the
-/// committed distance, and no field loads; a body's candidate registers no
-/// committed distance and exactly one candidate triangle pointer. Each
+/// What a walk may give: a walk without a body what its committed hit
+/// holds and a front distance, no candidate's; a body's candidate registers
+/// no committed distance and exactly one candidate triangle pointer. Each
 /// register has one meaning, and the decision register is no output.
 pub(super) fn meanings(walk: &Walk) -> Result<(), String> {
     let bad = match &walk.body {
         None => walk
             .outputs
             .iter()
-            .find(|(_, meaning)| {
-                !matches!(
-                    meaning,
-                    Meaning::Hit | Meaning::Zero | Meaning::Distance | Meaning::FrontDistance
-                )
-            })
+            .find(|(_, meaning)| matches!(meaning, Meaning::CandidateDistance | Meaning::Offset))
             .map(|&(_, meaning)| meaning),
         Some(body) => walk
             .outputs
@@ -297,11 +292,6 @@ pub(super) fn meanings(walk: &Walk) -> Result<(), String> {
     if let Some(meaning) = bad {
         return Err(format!(
             "meanings: {meaning:?} where this walk cannot give it"
-        ));
-    }
-    if walk.body.is_none() && !walk.loads.is_empty() {
-        return Err(String::from(
-            "meanings: field loads of a walk without a body",
         ));
     }
     let twice = |list: &[(u8, Meaning)]| {

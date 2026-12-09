@@ -3679,6 +3679,234 @@ const LIGHT_SHADOWS: Listed = Listed {
     }],
 };
 
+/// The deferred gather's rays, one from each pixel: a closest-hit query
+/// culling back faces that takes every triangle it reaches as opaque; after
+/// it, the hit's geometry, instance index and primitive.
+const DEFERRED_GATHER_RAYS: Listed = Listed {
+    key: 0x645f_9200_02a6_a43f,
+    walks: &[Walk {
+        entry: 0x708,
+        exit: 0xea8,
+        test: 0x984,
+        bottom: None,
+        ray: [17, 28, 29, 30, 31, 32, 33],
+        copies: &[],
+        view: 0x610,
+        roots: &[0x6b4],
+        flags: FORCE_OPAQUE | CULL_BACK_FACING_TRIANGLES,
+        mask: Mask::Bits(0xc0),
+        minimum: Minimum::Constant(0.0),
+        outputs: &[
+            (21, Meaning::Hit),
+            (22, Meaning::Instance),
+            (17, Meaning::Distance),
+            (18, Meaning::HitKind),
+            (19, Meaning::WeightI),
+            (20, Meaning::WeightJ),
+            (37, Meaning::Zero),
+        ],
+        loads: &[
+            (0xf44, NodeField::Base),
+            (0xf74, NodeField::Geometry),
+            (0xfbc, NodeField::InstanceIndex),
+            (0xfe8, NodeField::Base),
+            (0x1034, NodeField::Primitive),
+        ],
+        body: None,
+        pair: None,
+    }],
+};
+
+/// The deferred gather's rays in a build of 64 lanes a wave, one from each
+/// pixel of a tile: the same closest-hit query and reads as
+/// [`DEFERRED_GATHER_RAYS`].
+const DEFERRED_GATHER_RAYS_WIDE: Listed = Listed {
+    key: 0xc446_97c4_f620_d86e,
+    walks: &[Walk {
+        entry: 0x710,
+        exit: 0xeb0,
+        test: 0x988,
+        bottom: None,
+        ray: [17, 28, 29, 30, 31, 32, 33],
+        copies: &[],
+        view: 0x610,
+        roots: &[0x6b4],
+        flags: FORCE_OPAQUE | CULL_BACK_FACING_TRIANGLES,
+        mask: Mask::Bits(0xc0),
+        minimum: Minimum::Constant(0.0),
+        outputs: &[
+            (21, Meaning::Hit),
+            (23, Meaning::Instance),
+            (17, Meaning::Distance),
+            (18, Meaning::HitKind),
+            (19, Meaning::WeightI),
+            (20, Meaning::WeightJ),
+            (37, Meaning::Zero),
+        ],
+        loads: &[
+            (0xf4c, NodeField::Base),
+            (0xf7c, NodeField::Geometry),
+            (0xfc4, NodeField::InstanceIndex),
+            (0xff0, NodeField::Base),
+            (0x103c, NodeField::Primitive),
+        ],
+        body: None,
+        pair: None,
+    }],
+};
+
+/// The wide deferred gather's rays again: the same code as
+/// [`DEFERRED_GATHER_RAYS_WIDE`] in a container of its own.
+const DEFERRED_GATHER_RAYS_WIDE_TWIN: Listed = Listed {
+    key: 0xbe1e_7049_f0bd_75d0,
+    walks: DEFERRED_GATHER_RAYS_WIDE.walks,
+};
+
+/// The deferred gather's rays as [`DEFERRED_GATHER_RAYS`] traces them, in
+/// the 32-bit form, the top level walked by the whole wave and the bottom
+/// level by each lane: the same closest-hit query culling back faces that
+/// takes every triangle as opaque, and the same reads after it.
+const DEFERRED_GATHER_RAYS_NARROW: Listed = Listed {
+    key: 0x47c4_6db3_87f3_0d7e,
+    walks: &[Walk {
+        entry: 0x6f8,
+        exit: 0x1290,
+        test: 0x750,
+        bottom: Some(0xdf8),
+        ray: [12, 21, 23, 24, 2, 4, 3],
+        copies: &[],
+        view: 0x608,
+        roots: &[0x664],
+        flags: FORCE_OPAQUE | CULL_BACK_FACING_TRIANGLES,
+        mask: Mask::Bits(0xc0),
+        minimum: Minimum::Constant(0.0),
+        outputs: &[
+            (19, Meaning::Hit),
+            (22, Meaning::Instance),
+            (12, Meaning::Distance),
+            (15, Meaning::HitKind),
+            (14, Meaning::WeightI),
+            (16, Meaning::WeightJ),
+            (20, Meaning::Zero),
+        ],
+        loads: &[
+            (0x1334, NodeField::Base),
+            (0x1364, NodeField::Geometry),
+            (0x13ac, NodeField::InstanceIndex),
+            (0x13d0, NodeField::Base),
+            (0x1420, NodeField::Primitive),
+        ],
+        body: None,
+        pair: None,
+    }],
+};
+
+/// The closest depth's rays, eight a thread around a record's normal, in
+/// the 32-bit form, the top level walked by the whole wave and the bottom
+/// level by each lane: each a closest-hit query of the opaque triangles
+/// alone, no face culled, from a least distance the record holds; the code
+/// after it asks whether it hit, how far and which face.
+const CLOSEST_DEPTH_RAYS: Listed = Listed {
+    key: 0x0273_7aba_304c_298a,
+    walks: &[Walk {
+        entry: 0x3f8,
+        exit: 0xfc0,
+        test: 0x450,
+        bottom: Some(0xb08),
+        ray: [25, 24, 23, 22, 37, 36, 35],
+        copies: &[],
+        view: 0x98,
+        roots: &[0x374],
+        flags: CULL_NON_OPAQUE,
+        mask: Mask::Bits(0xd5),
+        minimum: Minimum::Register {
+            register: 26,
+            test: 0xda4,
+        },
+        outputs: &[
+            (28, Meaning::Hit),
+            (25, Meaning::Distance),
+            (18, Meaning::HitKind),
+            (33, Meaning::Zero),
+        ],
+        loads: &[],
+        body: None,
+        pair: None,
+    }],
+};
+
+/// The pixels' shadow rays as [`PIXEL_SHADOWS`] traces them, in the 32-bit
+/// form, the top level walked by the whole wave and the bottom level by
+/// each lane: by a uniform root constant the first structure's query and
+/// then the second's where it missed, or the second's alone; each ends at
+/// its first hit, the least distance a hundredth of the offset along the
+/// normal.
+const PIXEL_SHADOWS_NARROW: Listed = Listed {
+    key: 0x51ad_a146_938b_49a2,
+    walks: &[
+        Walk {
+            entry: 0x6c0,
+            exit: 0x1218,
+            test: 0x718,
+            bottom: Some(0xdc8),
+            ray: [22, 4, 5, 6, 8, 9, 10],
+            copies: &[],
+            view: 0x620,
+            roots: &[0x66c],
+            flags: FORCE_OPAQUE | ACCEPT_FIRST_HIT_AND_END_SEARCH,
+            mask: Mask::Bits(0x80),
+            minimum: Minimum::Register {
+                register: 7,
+                test: 0x1040,
+            },
+            outputs: &[(14, Meaning::Hit)],
+            loads: &[],
+            body: None,
+            pair: None,
+        },
+        Walk {
+            entry: 0x12c0,
+            exit: 0x1e20,
+            test: 0x1318,
+            bottom: Some(0x19d0),
+            ray: [11, 4, 5, 6, 8, 9, 10],
+            copies: &[],
+            view: 0x5dc,
+            roots: &[0x1250],
+            flags: FORCE_OPAQUE | ACCEPT_FIRST_HIT_AND_END_SEARCH | CULL_BACK_FACING_TRIANGLES,
+            mask: Mask::Bits(0x40),
+            minimum: Minimum::Register {
+                register: 7,
+                test: 0x1c48,
+            },
+            outputs: &[(13, Meaning::Hit)],
+            loads: &[],
+            body: None,
+            pair: None,
+        },
+        Walk {
+            entry: 0x1f70,
+            exit: 0x2ad0,
+            test: 0x1fc8,
+            bottom: Some(0x2680),
+            ray: [11, 4, 5, 6, 8, 9, 10],
+            copies: &[],
+            view: 0x5dc,
+            roots: &[0x1efc],
+            flags: FORCE_OPAQUE | ACCEPT_FIRST_HIT_AND_END_SEARCH | CULL_BACK_FACING_TRIANGLES,
+            mask: Mask::Bits(0x40),
+            minimum: Minimum::Register {
+                register: 7,
+                test: 0x28f8,
+            },
+            outputs: &[(12, Meaning::Hit)],
+            loads: &[],
+            body: None,
+            pair: None,
+        },
+    ],
+};
+
 /// The listed programs whose walks take candidates not opaque and, as
 /// queries walking them, hold the card until Windows takes it back at
 /// places in play: the screen probes', the V-buffer's and the irradiance
@@ -3752,4 +3980,10 @@ pub(super) const TABLE: &[Listed] = &[
     SCREEN_PROBE_RAYS_WIDE_NEAR_TWIN,
     REFLECTION_RAYS,
     LIGHT_SHADOWS,
+    DEFERRED_GATHER_RAYS,
+    DEFERRED_GATHER_RAYS_WIDE,
+    DEFERRED_GATHER_RAYS_WIDE_TWIN,
+    DEFERRED_GATHER_RAYS_NARROW,
+    CLOSEST_DEPTH_RAYS,
+    PIXEL_SHADOWS_NARROW,
 ];

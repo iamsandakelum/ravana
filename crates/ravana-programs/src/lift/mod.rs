@@ -37,7 +37,9 @@
 //! replaced, each check named in the reason a program keeps its walks. A
 //! walk without a body becomes one query at E, which may split its
 //! non-opaque candidates by facing: one facing away commits, one facing the
-//! ray only lowers a distance the walk keeps; one with a body becomes a
+//! ray only lowers a distance the walk keeps; where the code after X reads
+//! the committed instance, hit kind, weights or fields, the query reads them
+//! as a body's committed step does. One with a body becomes a
 //! per-lane loop of query steps around the body, which stays as it is.
 
 mod checks;
@@ -401,6 +403,19 @@ impl Walk {
                 || vector(vgpr),
                 |&(_, sgpr)| Register::scalar(u16::from(sgpr)),
             )
+    }
+
+    /// Whether its query reads its committed hit beyond whether it hit and
+    /// how far: the instance, the hit kind or a weight is an output, or a
+    /// field load follows X.
+    pub(crate) fn reads_committed(&self) -> bool {
+        !self.loads.is_empty()
+            || self.outputs.iter().any(|&(_, meaning)| {
+                matches!(
+                    meaning,
+                    Meaning::Instance | Meaning::HitKind | Meaning::WeightI | Meaning::WeightJ
+                )
+            })
     }
 
     /// The registers the query's trace reads besides EXEC: the ray, the
