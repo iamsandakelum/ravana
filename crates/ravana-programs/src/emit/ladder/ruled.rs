@@ -8,11 +8,11 @@
 //! widened after its exact forms and before any approximate one; and a
 //! program whose waves only allocate is taken in local waves first, where
 //! its halves' exchange of the reservation through shared memory was seen
-//! to lose tiles on the host. A program in waves of 32 whose quad reads
-//! fetch the lanes its early-outs left is widened where it fetches them,
-//! so that it reads their registers as the console holds them. Every
-//! other program reaches widening last of all, after the approximate local
-//! forms, as widening puts group barriers inside branches and loops.
+//! to lose tiles on the host. A program in waves of 32 ruled so would be
+//! widened where its quad reads fetch the lanes its early-outs left; none
+//! is ruled so now. Every other program reaches widening last of all,
+//! after the approximate local forms, as widening puts group barriers
+//! inside branches and loops.
 
 /// How the default order takes a program.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -124,10 +124,13 @@ const AFTER_EXACT: [u64; 6] = [
 ];
 
 /// The programs widened where they fetch inactive lanes in a block not
-/// every lane runs: the distant shadows' temporal upsample, whose quad
-/// reads of the cells around each traced one fetch the lanes its
-/// early-outs left, those of cells or samples off the target.
-const FETCH_WIDENED: [u64; 1] = [0x1782_9AC7_1AAB_4E8D];
+/// every lane runs: none. The distant shadows' two temporal upsamples,
+/// 17829ac71aab4e8d and afeea48bbb9913ad, were, for their quad reads of
+/// the cells around each traced one, and are back in the last resort: in
+/// the widened form the lanes of a tile past the list's count keep
+/// running through the walks and the stores with the list's stale
+/// entries, where any store left unmasked paints a 16 by 16 tile.
+const FETCH_WIDENED: [u64; 0] = [];
 
 /// The programs taken in local waves first: the water's tile lists, whose
 /// first lane is elected by a lane number counted of a constant mask.
@@ -312,14 +315,14 @@ pub(super) fn ruled(key: u64) -> Option<Ruled> {
 mod tests {
     use super::{Ruled, fetch_widened, lane_paired, lds_counter, marked, own_barriers, ruled};
 
-    /// The distant shadows' temporal upsample is widened where it fetches
-    /// inactive lanes and takes the order every other program takes
-    /// otherwise; the checkerboard shadow tracer is not so widened.
+    /// Neither distant-shadow upsample is widened for its fetch, and both
+    /// take the order every other program takes.
     #[test]
-    fn the_distant_upsample_is_widened_for_its_fetch() {
-        assert!(fetch_widened(0x1782_9AC7_1AAB_4E8D));
-        assert_eq!(ruled(0x1782_9AC7_1AAB_4E8D), None);
-        assert!(!fetch_widened(0x559D_9F01_84E1_5FE3));
+    fn the_distant_upsamples_are_not_widened_for_their_fetch() {
+        for key in [0x1782_9AC7_1AAB_4E8D, 0xAFEE_A48B_BB99_13AD] {
+            assert!(!fetch_widened(key), "{key:016x}");
+            assert_eq!(ruled(key), None, "{key:016x}");
+        }
     }
 
     /// The six tiled shadow renderers taken off lane pairs.
