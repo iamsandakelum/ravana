@@ -123,32 +123,15 @@ pub(super) const fn told() -> Told {
             slots: 45_757.0,
             everywhere: 0.4,
         }),
-        closes: Some(Closes {
-            aside: 68.2,
-            helper_ms: 6.1,
-            game_ms: 0.4,
-            line_ms: 0.6,
-        }),
-        queued: Some(Queued {
-            all: 236.4,
-            title: 151.5,
-            leads: 49.3,
-            calls: 32.3,
-            call_ms: 0.8,
-        }),
+        closes: Some(told_closes()),
+        queued: Some(told_queued()),
         landings: Some(Landings {
             count: 20.4,
             ms: 1.3,
             closes: 17.2,
             close_ms: 0.4,
         }),
-        relay: Some(Relay {
-            landing: 2.4,
-            lag: 0.3,
-            crowded: 0.0,
-            sweep: 0.0,
-            to_free: 214.0,
-        }),
+        relay: Some(told_relay()),
         sweep: Some(Sweep {
             sweeps: 2.0,
             each: 9.8,
@@ -184,6 +167,39 @@ pub(super) const fn told() -> Told {
         }),
         workers: 16,
         second_queue: true,
+    }
+}
+
+/// The write-lock closes in the preview: about seventy a frame, handed to
+/// the helpers.
+const fn told_closes() -> Closes {
+    Closes {
+        aside: 68.2,
+        helper_ms: 6.1,
+        game_ms: 0.4,
+        line_ms: 0.6,
+    }
+}
+
+/// The lists queued a frame in the preview, by kind, and the queue calls.
+const fn told_queued() -> Queued {
+    Queued {
+        all: 236.4,
+        title: 151.5,
+        leads: 49.3,
+        calls: 32.3,
+        call_ms: 0.8,
+    }
+}
+
+/// The relay's landing figures in the preview.
+const fn told_relay() -> Relay {
+    Relay {
+        landing: 2.4,
+        lag: 0.3,
+        crowded: 0.0,
+        sweep: 0.0,
+        to_free: 214.0,
     }
 }
 
