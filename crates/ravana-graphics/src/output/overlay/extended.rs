@@ -39,7 +39,7 @@ use super::panel::{
 };
 use super::screen::Screen;
 use super::told::{
-    Asked, Detail, Holds, KeptHeaps, Pacing, Queues, Rays, Scratch, Sends, Staged, Standing,
+    Asked, Detail, Drops, Holds, KeptHeaps, Pacing, Queues, Rays, Scratch, Sends, Staged, Standing,
     States, Sweep, Told, WHY_NAMES,
 };
 use crate::output::costs::PARTS;
@@ -334,7 +334,9 @@ fn split(panel: &mut Panel, second: &Second, figures: &Figures, beside: &[String
 /// budget: a bar of its parts, the largest in rows of their own, the
 /// clamps' buffers kept, `clamps` mebibytes, where told, the levels
 /// streamed textures are asked below the game's choice with what their
-/// drop earned, `detail`, ember with any, where told, then the card's
+/// drop earned, `detail`, ember with any, where told, the level drops'
+/// textures made ahead of the drain a second and those left to it,
+/// `drops`, where told, then the card's
 /// memory spilled into the PC's, crimson with any, Ravana's own memory in
 /// the PC's memory the card reads against that memory's use, and the
 /// copies against their line on the card.
@@ -342,7 +344,7 @@ fn memory(
     panel: &mut Panel,
     memory: &Memory,
     video: Option<VideoMemory>,
-    (clamps, detail): (Option<f64>, Option<Detail>),
+    (clamps, detail, drops): (Option<f64>, Option<Detail>, Option<Drops>),
 ) {
     panel.heading("WHERE MEMORY GOES");
     let mib = |bytes: u64| f64::from(u32::try_from(bytes >> 20).unwrap_or(u32::MAX));
@@ -388,6 +390,16 @@ fn memory(
     }
     if let Some(detail) = detail {
         panel.row("TEXTURE DETAIL", detail_value(detail));
+    }
+    if let Some(drops) = drops {
+        panel.row(
+            "LEVEL DROPS",
+            value(
+                &format!("{:.0}", drops.ahead),
+                VALUE,
+                &format!(" MADE AHEAD · {:.0} LEFT", drops.left),
+            ),
+        );
     }
     let spilled = if memory.spilled >= 1.0 {
         super::panel::CRIMSON
@@ -866,7 +878,7 @@ pub(super) fn panel(figures: &Figures, beside: &[String]) -> Panel {
             &mut panel,
             &memory_told,
             figures.video,
-            (told.clamps, told.detail),
+            (told.clamps, told.detail, told.drops),
         );
         upkeep(&mut panel, told.sweep, told.heaps);
     }
@@ -1172,8 +1184,9 @@ mod tests {
     }
 
     /// Before the lines beside the meter's told anything, their rows read a
-    /// dim dash, the clamps' buffers have no row and neither the two queues
-    /// nor the ray tracing have a section.
+    /// dim dash, the clamps' buffers, the staged views and the level drops
+    /// have no row and neither the two queues nor the ray tracing have a
+    /// section.
     #[test]
     fn untold_figures_read_as_dashes() {
         let panel = panel(&figures(), &[]);
@@ -1197,7 +1210,9 @@ mod tests {
         }
         assert!(panel.lines.iter().all(|line| !matches!(
             line,
-            Row::Text { left, .. } if joined(left) == "CLAMPS KEPT" || joined(left) == "STAGED VIEWS"
+            Row::Text { left, .. } if joined(left) == "CLAMPS KEPT"
+                || joined(left) == "STAGED VIEWS"
+                || joined(left) == "LEVEL DROPS"
         )));
         let titles = titles(&panel);
         assert!(
@@ -1509,7 +1524,8 @@ mod tests {
     /// for; the sends ahead with the passes promised; the hold's workers
     /// beside the pipelines' hold, ember; the slots on their old pictures;
     /// the scratch takes refused, plain with none; the pieces resting in the
-    /// memory's bar and the clamps' buffers kept; and the structures' work
+    /// memory's bar, the clamps' buffers kept and the level drops made ahead
+    /// of the drain; and the structures' work
     /// in the air, their cost learnt and the slow chunks, ember with any.
     #[test]
     fn shows_what_the_lines_told() {
@@ -1572,6 +1588,10 @@ mod tests {
             ["TEX", "ROOM", "RESTING", "BUFS", "APART", "REST"]
         );
         assert_eq!(joined(right_of(&panel, "CLAMPS KEPT")), "58 MB");
+        assert_eq!(
+            joined(right_of(&panel, "LEVEL DROPS")),
+            "12 MADE AHEAD · 0 LEFT"
+        );
         assert_eq!(
             joined(right_of(&panel, "MOST IN THE AIR")),
             "18.5 MS · 0.9 MS WAITED"
