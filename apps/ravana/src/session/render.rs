@@ -9,6 +9,7 @@ use std::time::Duration;
 use ravana_core::logging;
 use ravana_core::panel::{self, BRAND, LOWEST, NAME, Palette, Piece, Tone, continued, status_row};
 
+use super::FRAME;
 use super::ending::Ending;
 use super::frames::{Pace, real};
 use super::model::{
@@ -65,7 +66,9 @@ pub(crate) struct View<'a> {
 /// narrow for a frame or lower than [`LOWEST`] rows; or, while the game
 /// runs in the log view, its title, frames and footer alone, so that the
 /// log has the console's height. Before the game starts, and once the run
-/// ended, the whole panel shows.
+/// ended, the whole panel shows. While the warm before play runs, the
+/// status rows grow to hold its rows; a console too low for them leaves
+/// out the lowest ranked.
 pub(crate) fn render(view: &View<'_>) -> Vec<String> {
     if view.model.log_lines().is_some_and(|lines| lines.log) {
         return log_view(view);
@@ -79,7 +82,8 @@ pub(crate) fn render(view: &View<'_>) -> Vec<String> {
     let mut ending = panel::bottom(width, palette);
     let mut feed_rows = feed(view, inner, FEED);
     let mut header_rows = 3;
-    let mut status_rows = status(view, inner, STATUS);
+    let extra = warm_extra(view.model);
+    let mut status_rows = status(view, inner, STATUS + extra);
     let height = |ending: &[String], header: usize, status: &[String], feed: &[String]| {
         FRAME_ROWS + ending.len() + header + status.len() + feed.len()
     };
@@ -93,7 +97,11 @@ pub(crate) fn render(view: &View<'_>) -> Vec<String> {
         header_rows = 1;
     }
     if height(&ending, header_rows, &status_rows, &feed_rows) > room {
-        status_rows = status(view, inner, STATUS_SHORT);
+        status_rows = status(view, inner, STATUS_SHORT + extra);
+    }
+    if height(&ending, header_rows, &status_rows, &feed_rows) > room {
+        let left = room.saturating_sub(height(&ending, header_rows, &[], &feed_rows));
+        status_rows = status(view, inner, left);
     }
     let used = height(&ending, header_rows, &status_rows, &feed_rows);
     if used < room {
@@ -183,9 +191,70 @@ fn header(view: &View<'_>, inner: usize) -> [String; 3] {
     .map(|(label, value)| panel::label_row(label, &value, inner, view.palette))
 }
 
+/// Whether the status rows show the warm before play: while it runs,
+/// before the game starts, unless the run has stopped.
+fn warm_shown(model: &Model) -> bool {
+    model.started.is_none() && model.warming_now() && !model.stopped_early()
+}
+
+/// The rows the warm before play adds to the status rows while it runs:
+/// each of its stages past the one pipelines row it replaces, and each of
+/// its lines.
+fn warm_extra(model: &Model) -> usize {
+    if !warm_shown(model) {
+        return 0;
+    }
+    let stages = model.warm_rows.len().saturating_sub(1);
+    let lines = model
+        .warm_lines
+        .iter()
+        .filter(|line| !line.is_empty())
+        .count();
+    stages + lines
+}
+
+/// The warm before play's status rows while it runs, each with its rank.
+/// First come its stages as its own panel draws them, or the pipelines row
+/// while no stage is known. Its lines follow, across the panel as its own
+/// panel draws them. A stage under way or in trouble ranks above the
+/// lines, and a stage done or waiting below them, so a low console leaves
+/// it out first. None while the warm does not show.
+fn warm_ranked(view: &View<'_>, inner: usize, cells: usize) -> Option<Vec<(u8, String)>> {
+    let model = view.model;
+    if !warm_shown(model) {
+        return None;
+    }
+    let palette = view.palette;
+    let mut ranked: Vec<(u8, String)> = if model.warm_rows.is_empty() {
+        vec![(3, pipelines_row(model, inner, cells, palette))]
+    } else {
+        let tick = usize::try_from(view.now.as_millis() / FRAME.as_millis()).unwrap_or(0);
+        model
+            .warm_rows
+            .iter()
+            .map(|row| {
+                let rank = match row.mark {
+                    Mark::Busy | Mark::Warning | Mark::Failed => 4,
+                    Mark::Waiting | Mark::Done | Mark::Info => 2,
+                };
+                (rank, row.draw(inner, tick, palette))
+            })
+            .collect()
+    };
+    ranked.extend(
+        model
+            .warm_lines
+            .iter()
+            .filter(|line| !line.is_empty())
+            .map(|line| (3, panel::fit(line, inner, palette))),
+    );
+    Some(ranked)
+}
+
 /// The status rows, `rows` of them at most: the frames, the memory gauges,
 /// the pipelines, streaming and where frames go, or how the run ended; the
-/// ending alone when the run stopped before the game started.
+/// ending alone when the run stopped before the game started. While the
+/// warm before play runs, its rows replace the pipelines row.
 fn status(view: &View<'_>, inner: usize, rows: usize) -> Vec<String> {
     let model = view.model;
     let palette = view.palette;
@@ -193,26 +262,19 @@ fn status(view: &View<'_>, inner: usize, rows: usize) -> Vec<String> {
     let mut ranked: Vec<(u8, String)> = if model.stopped_early() {
         Vec::new()
     } else {
-        vec![
+        let mut ranked = vec![
             (9, frames_row(view, inner, cells)),
             (8, memory_row(view, inner, cells)),
             (7, card_row(view, inner, cells)),
             (6, commit_row(view, inner, cells)),
-            (3, pipelines_row(model, inner, cells, palette)),
-            (1, streaming_row(model, inner, palette)),
-        ]
-    };
-    if model.started.is_none() && model.warming_now() {
-        let at = ranked.len().saturating_sub(1);
-        for (offset, line) in model
-            .warm_lines
-            .iter()
-            .filter(|line| !line.is_empty())
-            .enumerate()
-        {
-            ranked.insert(at + offset, (3, continued(line, inner, palette)));
+        ];
+        match warm_ranked(view, inner, cells) {
+            Some(warm) => ranked.extend(warm),
+            None => ranked.push((3, pipelines_row(model, inner, cells, palette))),
         }
-    }
+        ranked.push((1, streaming_row(model, inner, palette)));
+        ranked
+    };
     match model.ending_text() {
         Some((mark, name, text)) => {
             let lines = panel::wrap(&text, inner - NAME);

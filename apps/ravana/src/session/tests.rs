@@ -11,7 +11,7 @@ use ravana_core::panel::{
     COLOURED, Glyphs, LOWEST, NARROWEST, PLAIN, Palette, Surface, Tone, base, bottom, square_glyph,
     stray_glyphs, visible_width,
 };
-use ravana_core::progress::{Glance, Unit};
+use ravana_core::progress::{Glance, Progress, Spec, Unit};
 use ravana_core::relay::{Event, Level, Record, Tick};
 use ravana_core::vitals::bucket;
 
@@ -344,6 +344,97 @@ fn crashed() -> Model {
     model
 }
 
+/// A stage of the warm before play: `name`, counted in `unit`, what it
+/// `did` and what its row says before it begins, `waits`.
+const fn warm_stage(
+    name: &'static str,
+    unit: Unit,
+    did: &'static str,
+    waits: &'static str,
+) -> Spec {
+    Spec {
+        name,
+        unit,
+        did,
+        waits,
+    }
+}
+
+/// The stages of a warm before play with everything to do, as the warm
+/// names them: the shaders, the game's compute and graphics pipelines, the
+/// book recorded and read, the book's pipelines and the library.
+const WARM_STAGES: [Spec; 7] = [
+    warm_stage("shaders", Unit::Items, "translated", "waiting"),
+    warm_stage("compute", Unit::Items, "built", "after the shaders"),
+    warm_stage(
+        "graphics",
+        Unit::Items,
+        "built",
+        "after the compute pipelines",
+    ),
+    warm_stage("record", Unit::Items, "recorded", "after the shaders"),
+    warm_stage("book", Unit::Bytes, "read", "after recording"),
+    warm_stage("pipelines", Unit::Items, "built", "after the book"),
+    warm_stage("library", Unit::Items, "kept", "after the pipelines"),
+];
+
+/// The run's panel 30 seconds into a warm before play that translates the
+/// shaders and builds the game's compute pipelines at the same time. Its
+/// stages come from the warm's watch, as the painter takes them, and its
+/// lines are the translation's and the builders' as the warm writes them.
+fn warming_sample() -> Model {
+    let (progress, watch) = Progress::silent("", "", Vec::new(), &WARM_STAGES, 0);
+    let shaders = progress.stage(0);
+    shaders.begin(26_503);
+    shaders.reach(14_207);
+    let compute = progress.stage(1);
+    compute.begin(2_526);
+    compute.reach(1_186);
+    progress.stage(3).kept(2_526);
+    let book = progress.stage(4);
+    book.begin(48_339_763);
+    book.reach(48_339_763);
+    book.finish();
+    let mut glances = watch.snapshot();
+    glances[0].rate = Some(202.0);
+    glances[1].rate = Some(5.8);
+    let mut model = Model::new(header(), Some(PANEL_VIEW));
+    model.happened(Step::Prepared(at(0.3)), at(0.3));
+    model.sample(
+        Sample {
+            total_ram: gib(31.6),
+            free_ram: gib(14.3),
+            commit_limit: gib(67.6),
+            commit_free: gib(27.8),
+            ..Sample::default()
+        },
+        at(0.5),
+    );
+    model.warming(&glances, at(1.5));
+    model.warm_rows = watch.rows(&glances);
+    let line = |text: String| vec![(Tone::Plain, text)];
+    model.warm_lines = vec![
+        line(String::from(
+            "translated 14,207 of 26,503 · 202 a second · about 1:00 left",
+        )),
+        line(format!(
+            "translators {}{}  24 of 32 busy",
+            "■".repeat(24),
+            "□".repeat(8)
+        )),
+        line(String::from(
+            "built 1,186 · queued 1,340 · refused 0 · set aside 0",
+        )),
+        Vec::new(),
+        line(format!(
+            "workers {}  16 of 16 building · 13.9 GiB of commit left",
+            "■".repeat(16)
+        )),
+    ];
+    progress.clear();
+    model
+}
+
 /// Every state the tests draw, with the time each is drawn at.
 fn states() -> Vec<(&'static str, Model, Duration)> {
     let mut preparing = Model::new(header(), None);
@@ -360,6 +451,7 @@ fn states() -> Vec<(&'static str, Model, Duration)> {
         ("closed", closed(), at(41.0)),
         ("crashed", crashed(), at(70.0)),
         ("quiet", readme_sample(), at(40.0)),
+        ("warming", warming_sample(), at(30.0)),
     ]
 }
 
@@ -487,7 +579,11 @@ fn fits_height() {
 /// console.
 #[test]
 fn draws_at_any_size() {
-    for (name, model, now) in [states().swap_remove(2), states().swap_remove(5)] {
+    for (name, model, now) in [
+        states().swap_remove(2),
+        states().swap_remove(5),
+        states().swap_remove(7),
+    ] {
         for columns in 1..=300 {
             for rows in 1..=80 {
                 for line in draw(&model, now, columns, rows, &COLOURED) {
@@ -1177,8 +1273,9 @@ fn glance(name: &'static str, mark: Mark, done: u64, total: u64, rate: Option<f6
 }
 
 /// While the warm before play builds, its lines sit under the pipelines
-/// row as `ravana warm` shows them: what it built, queued, refused and set
-/// aside, then its workers; once warmed they are gone.
+/// row across the panel, as `ravana warm` shows them: what it built,
+/// queued, refused and set aside, then its workers; once warmed they are
+/// gone.
 #[test]
 fn warm_lines_sit_under_the_pipelines_row() {
     let mut model = Model::new(header(), Some(PANEL_VIEW));
@@ -1204,13 +1301,12 @@ fn warm_lines_sit_under_the_pipelines_row() {
         .iter()
         .position(|line| line.starts_with("│ ● pipelines "))
         .unwrap();
-    let indent = " ".repeat(14);
     assert!(
-        detailed[row + 1].starts_with(&format!("│ {indent}built 143 · queued 2,171 ")),
+        detailed[row + 1].starts_with("│ built 143 · queued 2,171 "),
         "{detailed:#?}"
     );
     assert!(
-        detailed[row + 2].starts_with(&format!("│ {indent}workers 3 of 16 building ")),
+        detailed[row + 2].starts_with("│ workers 3 of 16 building "),
         "{detailed:#?}"
     );
     model.happened(Step::Warmed(2_314, 2_314), at(60.0));
@@ -1220,6 +1316,104 @@ fn warm_lines_sit_under_the_pipelines_row() {
         !after.iter().any(|line| line.contains("3 of 16 building")),
         "{after:#?}"
     );
+}
+
+/// While the warm before play runs, the run's panel shows each of its
+/// stages as `ravana warm` draws them, with its bar, in place of the one
+/// pipelines row. Each of its lines follows across the panel: the
+/// translation's counts and workers, then the builders' counts and
+/// workers. The status rows grow to hold them down to the README's height.
+/// A lower console leaves out the stages done or waiting first, then the
+/// lines, and the panel keeps the console's height at every height. Once
+/// warmed, the stages and lines are gone.
+#[test]
+fn warm_stages_show_as_the_warm_draws_them() {
+    let mut model = warming_sample();
+    let now = at(30.0);
+    let stage = |drawn: &[String], name: &str| {
+        let name = format!(" {name:<12}");
+        drawn
+            .iter()
+            .any(|row| row.chars().skip(3).collect::<String>().starts_with(&name))
+    };
+    let lines = [
+        String::from("translated 14,207 of 26,503 · 202 a second · about 1:00 left"),
+        format!(
+            "translators {}{}  24 of 32 busy",
+            "■".repeat(24),
+            "□".repeat(8)
+        ),
+        String::from("built 1,186 · queued 1,340 · refused 0 · set aside 0"),
+        format!(
+            "workers {}  16 of 16 building · 13.9 GiB of commit left",
+            "■".repeat(16)
+        ),
+    ];
+    let line = |drawn: &[String], text: &str| {
+        drawn
+            .iter()
+            .any(|row| row.starts_with(&format!("│ {text} ")))
+    };
+    for rows in [ROWS, 30, 40] {
+        let drawn = draw(&model, now, 81, rows, &PLAIN);
+        for spec in &WARM_STAGES {
+            assert!(
+                stage(&drawn, spec.name),
+                "{rows}: {}: {drawn:#?}",
+                spec.name
+            );
+        }
+        for text in &lines {
+            assert!(line(&drawn, text), "{rows}: {text}: {drawn:#?}");
+        }
+    }
+    let low = draw(&model, now, 81, 24, &PLAIN);
+    for name in ["shaders", "compute"] {
+        assert!(stage(&low, name), "{name}: {low:#?}");
+    }
+    assert!(!stage(&low, "book"), "{low:#?}");
+    for text in &lines {
+        assert!(line(&low, text), "{text}: {low:#?}");
+    }
+    for rows in LOWEST..=80 {
+        let drawn = draw(&model, now, 81, rows, &PLAIN);
+        assert_eq!(drawn.len(), rows - 1, "{rows}: {drawn:#?}");
+        assert!(
+            drawn.iter().all(|row| visible_width(row) == 80),
+            "{rows}: {drawn:#?}"
+        );
+    }
+    model.happened(Step::Warmed(2_526, 2_526), at(60.0));
+    let after = draw(&model, at(61.0), 81, 40, &PLAIN);
+    assert!(
+        !after.iter().any(|row| row.contains("translators")),
+        "{after:#?}"
+    );
+    assert!(!stage(&after, "compute"), "{after:#?}");
+}
+
+/// The run's panel during the warm before play, written out to look at by
+/// eye: with `RAVANA_PREVIEW_DIR` set, each is written there as
+/// `run-warm-<columns>x<rows>.txt` without colour, at the README's 81 by
+/// 29 and 81 by 40, a usual 121 by 30, the widest, a low 81 by 24 and the
+/// lowest.
+#[test]
+fn previews_the_warm_in_the_run_panel() {
+    let Some(folder) = std::env::var_os("RAVANA_PREVIEW_DIR").map(std::path::PathBuf::from) else {
+        return;
+    };
+    let model = warming_sample();
+    for (columns, rows) in [
+        (81, ROWS),
+        (81, 40),
+        (121, 30),
+        (WIDEST + 1, 50),
+        (81, 24),
+        (81, LOWEST),
+    ] {
+        let drawn = draw(&model, at(30.0), columns, rows, &PLAIN).join("\n");
+        std::fs::write(folder.join(format!("run-warm-{columns}x{rows}.txt")), drawn).unwrap();
+    }
 }
 
 /// The warm before play draws in the run's panel: while the shaders are

@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use ravana_core::logging::Logged;
 use ravana_core::panel::{self, Piece, Tone};
-use ravana_core::progress::{self, Glance};
+use ravana_core::progress::{self, Glance, StageRow};
 use ravana_core::relay::{Event, Level, Record, Tick};
 
 use super::catalogue::{self, Meaning};
@@ -508,9 +508,13 @@ pub(crate) struct Model {
     /// The warm before play and the pipelines it builds, which the
     /// pipelines row shows until the game starts.
     pub(crate) warm: Warm,
-    /// The warm before play's lines under its pipelines while it runs: what
-    /// it built, queued, refused and set aside, and its workers.
+    /// The warm before play's lines under its stages while it runs: the
+    /// translation's counts and workers, and the pipelines' counts and
+    /// workers.
     pub(crate) warm_lines: Vec<Vec<Piece>>,
+    /// The warm before play's stages while it runs, as its own panel draws
+    /// them: each stage's mark, bar and words.
+    pub(crate) warm_rows: Vec<StageRow>,
     /// The console window the panel is drawn in.
     pub(crate) window: Window,
     /// Things already told.

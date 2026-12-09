@@ -104,6 +104,57 @@ enum Graphic {
     Sweep,
 }
 
+/// A stage as a live row draws it: its mark, its name, its bar or a sweep,
+/// and its words. Another view that shows a [`Progress`] through its
+/// [`Watch`] draws its stages with it, so they look the same there.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StageRow {
+    /// Its mark.
+    pub mark: Mark,
+    /// Its name.
+    pub name: &'static str,
+    /// How full its bar is; none for a sweep while its total grows.
+    pub filled: Option<f64>,
+    /// Its words: figures plain, the words around them quiet.
+    pub text: Vec<Piece>,
+}
+
+impl StageRow {
+    /// `stage` at `rate` a second, at `now`.
+    fn of(stage: &Stage, rate: Option<f64>, now: Instant) -> Self {
+        let (mark, graphic, text) = stage.words(rate, now);
+        Self {
+            mark,
+            name: stage.spec.name,
+            filled: match graphic {
+                Graphic::Bar(fraction) => Some(fraction),
+                Graphic::Sweep => None,
+            },
+            text,
+        }
+    }
+
+    /// The row, `inner` columns wide: its mark, its name, its bar or a
+    /// sweep at `tick`, and its words. Where the words do not fit, the
+    /// percentage goes first, then the rate, never the count.
+    pub fn draw(&self, inner: usize, tick: usize, palette: &Palette) -> String {
+        let cells = panel::graphic_cells(inner);
+        let drawn = match self.filled {
+            Some(fraction) => panel::bar(fraction, cells, self.mark.tone(), palette),
+            None => sweep(cells, tick, self.mark.tone(), palette),
+        };
+        let room = inner.saturating_sub(panel::NAME + cells + 1);
+        panel::status_row(
+            self.mark,
+            self.name,
+            Some(&drawn),
+            &shortened(self.text.clone(), room),
+            inner,
+            palette,
+        )
+    }
+}
+
 /// When a stage began and ended.
 #[derive(Debug, Clone, Copy, Default)]
 struct Times {
@@ -872,6 +923,18 @@ impl Watch {
             .collect()
     }
 
+    /// Each stage now as a live row draws it, at the rates of `glances`,
+    /// which [`Watch::snapshot`] gave, one a stage in order.
+    pub fn rows(&self, glances: &[Glance]) -> Vec<StageRow> {
+        let now = Instant::now();
+        self.shared
+            .stages
+            .iter()
+            .zip(glances)
+            .map(|(stage, glance)| StageRow::of(stage, glance.rate, now))
+            .collect()
+    }
+
     /// The work's lines under its stages now, top to bottom, as pieces: a
     /// line of free pieces as it is, any other row as its plain text.
     pub fn lines(&self) -> Vec<Vec<Piece>> {
@@ -1118,9 +1181,8 @@ fn cut_path(value: &[Piece], room: usize) -> Vec<Piece> {
         .collect()
 }
 
-/// `stage`'s row at `rate`, `inner` columns wide: its mark, its name, its
-/// bar or a sweep while its total grows, and its text, its last parts left
-/// out where it does not fit, as [`shortened`] leaves them.
+/// `stage`'s row at `rate`, `inner` columns wide, as [`StageRow::draw`]
+/// draws it.
 fn stage_row(
     stage: &Stage,
     rate: Option<f64>,
@@ -1128,21 +1190,7 @@ fn stage_row(
     view: &View<'_>,
     now: Instant,
 ) -> String {
-    let (mark, graphic, text) = stage.words(rate, now);
-    let cells = panel::graphic_cells(inner);
-    let drawn = match graphic {
-        Graphic::Bar(fraction) => panel::bar(fraction, cells, mark.tone(), view.palette),
-        Graphic::Sweep => sweep(cells, view.tick, mark.tone(), view.palette),
-    };
-    let room = inner.saturating_sub(panel::NAME + cells + 1);
-    panel::status_row(
-        mark,
-        stage.spec.name,
-        Some(&drawn),
-        &shortened(text, room),
-        inner,
-        view.palette,
-    )
+    StageRow::of(stage, rate, now).draw(inner, view.tick, view.palette)
 }
 
 /// A stage's `text` within `room` columns: whole where it fits, else
@@ -1496,8 +1544,8 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use super::{
-        EMPTY, Ending, FILLED, Glance, Line, Progress, Shared, Spec, Stage, Times, Tone, Unit,
-        View, Watch, blank, render, shortened,
+        EMPTY, Ending, FILLED, Glance, Line, Progress, Shared, Spec, Stage, StageRow, Times, Tone,
+        Unit, View, Watch, blank, render, shortened, stage_row,
     };
     use crate::panel::{
         BRAND, COLOURED, Glyphs, LOWEST, Mark, NARROWEST, PLAIN, Palette, Piece, Surface, WIDEST,
@@ -1723,6 +1771,47 @@ mod tests {
         };
         let drawn = render(&left_out, &view, &BOTH_RATES, now).join("\n");
         std::fs::write(folder.join("warm-left-out-81x40.txt"), drawn).unwrap();
+    }
+
+    /// A watch gives each stage as the live panel draws it, at the rates of
+    /// its glances: the same mark, bar and words. So another view draws the
+    /// stages exactly as the work's own panel does.
+    #[test]
+    fn a_watch_draws_its_stages_as_the_panel_does() {
+        let (progress, watch) =
+            Progress::silent("", "", Vec::new(), &[SHADERS, BOOK, PIPELINES], 0);
+        let shaders = progress.stage(0);
+        shaders.begin(26_503);
+        shaders.reach(14_207);
+        let pipelines = progress.stage(2);
+        pipelines.begin(2_526);
+        pipelines.reach(1_186);
+        let mut glances = watch.snapshot();
+        glances[0].rate = Some(202.0);
+        glances[2].rate = Some(5.8);
+        let rows = watch.rows(&glances);
+        let words = |row: &StageRow| -> String {
+            row.text.iter().map(|(_, words)| words.as_str()).collect()
+        };
+        assert_eq!(rows.len(), 3);
+        assert_eq!((rows[0].mark, rows[0].name), (Mark::Busy, "shaders"));
+        assert_eq!(words(&rows[0]), "14,207 of 26,503 translated · 202/s · 53%");
+        assert_eq!(
+            (rows[1].mark, words(&rows[1]).as_str()),
+            (Mark::Waiting, "after the shaders")
+        );
+        assert_eq!(words(&rows[2]), "1,186 of 2,526 built · 6/s · 46%");
+        let view = View {
+            columns: 81,
+            rows: 40,
+            palette: &PLAIN,
+            tick: 2,
+        };
+        assert_eq!(
+            rows[2].draw(76, 2, &PLAIN),
+            stage_row(&pipelines, Some(5.8), 76, &view, Instant::now())
+        );
+        progress.clear();
     }
 
     /// A stage's row too wide for its room leaves out its percentage, then
