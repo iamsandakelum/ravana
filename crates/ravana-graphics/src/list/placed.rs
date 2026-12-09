@@ -237,9 +237,10 @@ pub fn copy(list: &mut HostList, to: u64, from: u64, length: u64) {
 /// steps 1 to 10: the destination's range brought up to date and a wait
 /// for everything before; out of the source's copy where shaders write
 /// it, brought up to date too, through a buffer of the list's own when
-/// both are one copy, the copy's buffer moved from the read the first copy
-/// promoted it to to a copy's destination between the two, else out of a
-/// piece of the list's scratch; the destination's buffer moved back to the
+/// both lie in one buffer, one copy or two pieces of one shelf buffer, the
+/// buffer moved from the read the first copy promoted it to to a copy's
+/// destination between the two, else out of a piece of the list's
+/// scratch; the destination's buffer moved back to the
 /// common state, so a shader reading it later in the list or the call
 /// finds it promoted again rather than still a copy's destination; a wait
 /// for everything before again; the destination's range declared written
@@ -268,9 +269,10 @@ fn place(list: &mut HostList, to: u64, from: u64, length: u64) -> bool {
     let Some(target_at) = to.checked_sub(target.range().0) else {
         return false;
     };
-    let source_at = source
-        .as_ref()
-        .map_or(Some(0), |source| from.checked_sub(source.range().0));
+    let target_at = target.shader_buffer().at + target_at;
+    let source_at = source.as_ref().map_or(Some(0), |source| {
+        Some(source.shader_buffer().at + from.checked_sub(source.range().0)?)
+    });
     let Some(source_at) = source_at else {
         return false;
     };
@@ -283,7 +285,7 @@ fn place(list: &mut HostList, to: u64, from: u64, length: u64) -> bool {
         None => return false,
     };
     let between = match &source {
-        Some(source) if Arc::ptr_eq(source, &target) => {
+        Some(source) if source.shader_buffer().resource == target.shader_buffer().resource => {
             let size = length.next_multiple_of(BETWEEN_STEP);
             match factory::make_for_lists(host, Kind::Unordered, size) {
                 Some(between) => Some(between),

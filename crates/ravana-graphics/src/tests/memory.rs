@@ -4135,7 +4135,7 @@ fn copied_out(
             &back.resource,
             0,
             &copy.shader_buffer().resource,
-            at - copy.range().0,
+            copy.shader_buffer().at + at - copy.range().0,
             bytes,
         );
     }

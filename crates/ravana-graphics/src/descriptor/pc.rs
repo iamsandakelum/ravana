@@ -2881,7 +2881,9 @@ pub fn buffer_source(
 }
 
 /// The copy and view [`buffer_source`] gives for the buffer view `words`
-/// of the buffer at `address`, the copy holding its bytes `copy`.
+/// of the buffer at `address`, the copy holding its bytes `copy`: the
+/// view's first element counted from the start of the copy's buffer, a
+/// piece of a shelf's buffer from that buffer's.
 fn buffer_source_in(
     host: &Host,
     copy: Arc<crate::memory::copy::Copy>,
@@ -2890,16 +2892,18 @@ fn buffer_source_in(
     unordered: bool,
 ) -> Option<(Arc<crate::memory::copy::Copy>, BufferView)> {
     let (start, length) = copy.range();
+    let at = copy.shader_buffer().at;
     let offset = address.checked_sub(start)?;
     let view = BufferView::of(words, unordered);
-    if let Some(placed) = placed_in_copy(view, offset, length) {
+    if let Some(placed) = placed_in_copy(view, at + offset, at + length) {
         return Some((copy, placed));
     }
     let element = view.element();
     let begin = address.checked_add(view.first.checked_mul(element)?)?;
     let bytes = u64::from(view.count).checked_mul(element)?;
     let exact = crate::memory::exact::get_or_make(host, begin, bytes)?;
-    let placed = placed_in_copy(BufferView { first: 0, ..view }, 0, bytes)?;
+    let at = exact.shader_buffer().at;
+    let placed = placed_in_copy(BufferView { first: 0, ..view }, at, at + bytes)?;
     Some((exact, placed))
 }
 

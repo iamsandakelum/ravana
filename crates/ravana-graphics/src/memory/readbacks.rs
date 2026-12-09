@@ -729,7 +729,7 @@ pub fn behind(
                 &buffer.resource,
                 span.from,
                 &span.copy.shader_buffer().resource,
-                span.from,
+                span.copy.shader_buffer().at + span.from,
                 span.to - span.from,
             );
         }

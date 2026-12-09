@@ -484,8 +484,13 @@ fn fetch(take: &Taken, copy: &Copy) -> bool {
         return false;
     };
     unsafe {
-        list.list()
-            .CopyBufferRegion(&back.resource, 0, &copy.shader_buffer().resource, 0, length);
+        list.list().CopyBufferRegion(
+            &back.resource,
+            0,
+            &copy.shader_buffer().resource,
+            copy.shader_buffer().at,
+            length,
+        );
     }
     let ran = list.close().is_ok() && host.run_now(&[list.command_list()]).is_ok();
     list.recycle();

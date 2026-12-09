@@ -245,7 +245,7 @@ fn objects_go_up_whole_at_first_use_and_at_each_close() {
     let found = crate::memory::table::find(host, at, 0x2000).unwrap();
     assert!(std::sync::Arc::ptr_eq(&copy, &found));
     send(host);
-    let read = read_back(host, &copy.shader_buffer().resource, 0x2000);
+    let read = read_back(host, copy.shader_buffer(), 0x2000);
     assert!(read.iter().all(|&byte| byte == 0x31));
     assert!(locked(&lock(made, 2)));
     let mut list = crate::list::host::HostList::fresh(host).unwrap();
@@ -257,7 +257,7 @@ fn objects_go_up_whole_at_first_use_and_at_each_close() {
     assert!(ravana_sys::safe::write(memory + 0x100, &[0x42; 0x100]));
     assert!(unlocking(&lock(made, 2)));
     send(host);
-    let read = read_back(host, &copy.shader_buffer().resource, 0x2000);
+    let read = read_back(host, copy.shader_buffer(), 0x2000);
     assert!(read[..0x100].iter().all(|&byte| byte == 0x31));
     assert!(read[0x100..0x200].iter().all(|&byte| byte == 0x42));
     assert!(read[0x200..].iter().all(|&byte| byte == 0x31));
@@ -272,11 +272,11 @@ fn objects_go_up_whole_at_first_use_and_at_each_close() {
     released(memory);
 }
 
-/// The `bytes` bytes at the start of `resource` on the card, read back by
-/// a list run at once.
+/// The first `bytes` bytes of `buffer` on the card, a piece of a shelf's
+/// buffer from its start there, read back by a list run at once.
 fn read_back(
     host: &crate::host::Host,
-    resource: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+    buffer: &crate::memory::factory::Buffer,
     bytes: u64,
 ) -> Vec<u8> {
     use crate::memory::factory::{Kind, make};
@@ -284,7 +284,7 @@ fn read_back(
     let mut list = crate::list::host::HostList::fresh(host).unwrap();
     unsafe {
         list.list()
-            .CopyBufferRegion(&back.resource, 0, resource, 0, bytes);
+            .CopyBufferRegion(&back.resource, 0, &buffer.resource, buffer.at, bytes);
     }
     assert!(list.close().is_ok());
     assert!(host.run_now(&[list.command_list()]).is_ok());
@@ -410,7 +410,7 @@ fn objects_send_up_only_the_parts_their_locks_reach() {
     assert!(ravana_sys::safe::write(memory + 0x1000, &[0x66; 0x100]));
     assert!(unlocking(&part));
     send(host);
-    let read = read_back(host, &copy.shader_buffer().resource, 0x2000);
+    let read = read_back(host, copy.shader_buffer(), 0x2000);
     assert!(read[..0x400].iter().all(|&byte| byte == 0x31));
     assert!(read[0x400..0x600].iter().all(|&byte| byte == 0x55));
     assert!(read[0x1000..0x1100].iter().all(|&byte| byte == 0x31));
@@ -424,14 +424,14 @@ fn objects_send_up_only_the_parts_their_locks_reach() {
     assert!(ravana_sys::safe::write(memory + 0x800, &[0x77; 0x80]));
     submitting(&[copy.object().unwrap()]);
     send(host);
-    let read = read_back(host, &copy.shader_buffer().resource, 0x2000);
+    let read = read_back(host, copy.shader_buffer(), 0x2000);
     assert!(read[0x800..0x880].iter().all(|&byte| byte == 0x77));
     assert!(read[0x880..0x900].iter().all(|&byte| byte == 0x31));
     assert!(read[0x1000..0x1100].iter().all(|&byte| byte == 0x31));
     assert!(ravana_sys::safe::write(memory + 0x880, &[0x78; 0x80]));
     assert!(unlocking(&open));
     send(host);
-    let read = read_back(host, &copy.shader_buffer().resource, 0x2000);
+    let read = read_back(host, copy.shader_buffer(), 0x2000);
     assert!(read[0x880..0x900].iter().all(|&byte| byte == 0x78));
     drop(parts);
     released(memory);
@@ -479,7 +479,7 @@ fn objects_send_up_only_the_parts_the_log_found_written() {
     unsafe {
         list.list().CopyBufferRegion(
             &copy.shader_buffer().resource,
-            0x5000,
+            copy.shader_buffer().at + 0x5000,
             &marker.resource,
             0,
             16,
@@ -496,7 +496,7 @@ fn objects_send_up_only_the_parts_the_log_found_written() {
     assert!(unlocking(&whole));
     assert_eq!(uploaded() - before, 0x1000);
     send(host);
-    let read = read_back(host, &copy.shader_buffer().resource, 0x8000);
+    let read = read_back(host, copy.shader_buffer(), 0x8000);
     assert!(read[..0x2100].iter().all(|&byte| byte == 0x31));
     assert!(read[0x2100..0x2180].iter().all(|&byte| byte == 0x55));
     assert!(read[0x5000..0x5010].iter().all(|&byte| byte == 0x7E));
@@ -562,11 +562,7 @@ fn open_uses_go_up_taken_on_the_helpers() {
     assert!(ravana_sys::safe::write(memory, &written));
     submitting(&[copy.object().unwrap()]);
     send(host);
-    let read = read_back(
-        host,
-        &copy.shader_buffer().resource,
-        u64::try_from(length).unwrap(),
-    );
+    let read = read_back(host, copy.shader_buffer(), u64::try_from(length).unwrap());
     assert!(read == written, "the bytes taken on the helpers differ");
     assert!(unlocking(&lock(made, 2)));
     released(memory);
@@ -601,11 +597,7 @@ fn the_senders_pass_sends_uploads_between_submissions() {
     assert!(unlocking(&lock(made, 2)));
     crate::memory::sender::pass(host);
     assert!(!super::send_queued(host));
-    let read = read_back(
-        host,
-        &copy.shader_buffer().resource,
-        u64::try_from(length).unwrap(),
-    );
+    let read = read_back(host, copy.shader_buffer(), u64::try_from(length).unwrap());
     assert!(
         read == written,
         "the sender's pass did not send the close's upload"
@@ -659,11 +651,7 @@ fn lists_wait_for_the_senders_promised_pass() {
             crate::memory::sender::pass(host);
             told
         });
-        let read = read_back(
-            host,
-            &copy.shader_buffer().resource,
-            u64::try_from(length).unwrap(),
-        );
+        let read = read_back(host, copy.shader_buffer(), u64::try_from(length).unwrap());
         (read, passer.join().unwrap())
     });
     drop(aside);
@@ -713,11 +701,7 @@ fn sends_wait_for_bytes_still_being_taken() {
     let waited = began.elapsed();
     taker.join().unwrap();
     assert!(waited >= std::time::Duration::from_millis(30), "{waited:?}");
-    let read = read_back(
-        host,
-        &copy.shader_buffer().resource,
-        u64::try_from(length).unwrap(),
-    );
+    let read = read_back(host, copy.shader_buffer(), u64::try_from(length).unwrap());
     assert!(read == late, "the send did not wait for the late bytes");
     released(memory);
 }
@@ -750,7 +734,7 @@ fn closes_aside_land_before_the_next_lock_and_the_sends() {
     send(host);
     let object = copy.object().unwrap();
     let aside = Raised::new(&ASIDE_TESTED);
-    let read = || read_back(host, &copy.shader_buffer().resource, 0x2000);
+    let read = || read_back(host, copy.shader_buffer(), 0x2000);
     assert!(locked(&lock(made, 2)));
     assert!(ravana_sys::safe::write(memory + 0x100, &[0x42; 0x100]));
     assert!(unlocking(&lock(made, 2)));
@@ -778,4 +762,39 @@ fn closes_aside_land_before_the_next_lock_and_the_sends() {
     assert!(!super::closing::waits(&object));
     drop(aside);
     let _ = unsafe { ravana_sys::vm::free(memory, 0, 0x8000) };
+}
+
+/// A small object's copy is a piece of the objects' shelf whose bytes past
+/// the object's end go up as zeros, whatever the piece held before: a
+/// constant view rounded up past the object's end reads zeros there, as it
+/// did in a buffer of the copy's own.
+#[test]
+fn a_piece_past_its_object_reads_zeros() {
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let Some((buffer, _)) = super::SHELF.cut(host, 100) else {
+        return;
+    };
+    assert_eq!(buffer.size, 256);
+    let upload = crate::memory::factory::Kind::Upload;
+    let junk = crate::memory::factory::make(host, upload, 256).unwrap();
+    unsafe { std::ptr::with_exposed_provenance_mut::<u8>(junk.cpu).write_bytes(0xA5, 256) };
+    let mut list = crate::list::host::HostList::fresh(host).unwrap();
+    unsafe {
+        list.list()
+            .CopyBufferRegion(&buffer.resource, buffer.at, &junk.resource, 0, 256);
+    }
+    assert!(list.close().is_ok());
+    assert!(host.run_now(&[list.command_list()]).is_ok());
+    list.recycle();
+    let copy = std::sync::Arc::new_cyclic(|myself| {
+        let object = std::sync::Weak::new();
+        crate::memory::copy::Copy::uploaded(0x7F00_0000, 100, buffer, object, myself.clone())
+    });
+    assert!(super::zero_tail(&copy, 100));
+    send(host);
+    let read = read_back(host, copy.shader_buffer(), 256);
+    assert!(read[..100].iter().all(|&byte| byte == 0xA5));
+    assert!(read[100..].iter().all(|&byte| byte == 0));
 }

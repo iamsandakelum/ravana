@@ -536,15 +536,15 @@ fn to_place(pages: &[u64], placed: impl Fn(u64) -> bool, faulted: usize) -> Vec<
     chosen
 }
 
-/// A raw view of 32-bit words over `length` bytes of `buffer`, or the
-/// null raw view for none.
-fn raw_view(length: u64) -> D3D12_UNORDERED_ACCESS_VIEW_DESC {
+/// A raw view of 32-bit words over `length` bytes from byte `at` of a
+/// buffer, a multiple of 16, or the null raw view for none.
+fn raw_view(at: u64, length: u64) -> D3D12_UNORDERED_ACCESS_VIEW_DESC {
     D3D12_UNORDERED_ACCESS_VIEW_DESC {
         Format: DXGI_FORMAT_R32_TYPELESS,
         ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
         Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
             Buffer: D3D12_BUFFER_UAV {
-                FirstElement: 0,
+                FirstElement: at / 4,
                 NumElements: u32::try_from(length / 4).unwrap_or(u32::MAX).max(1),
                 StructureByteStride: 0,
                 CounterOffsetInBytes: 0,
@@ -573,7 +573,7 @@ fn run(state: &mut State, host: &Host, heap: &Arc<PcHeap>) -> Option<u32> {
             }
             return None;
         };
-        let null = raw_view(4);
+        let null = raw_view(0, 4);
         for slot in base..base + RUN {
             let described = Some(&raw const null);
             unsafe { device.CreateUnorderedAccessView(None, None, described, heap.cpu(slot)) };
@@ -585,7 +585,7 @@ fn run(state: &mut State, host: &Host, heap: &Arc<PcHeap>) -> Option<u32> {
     for (number, copy) in state.numbered.iter().enumerate().skip(written) {
         let buffer = copy.shader_buffer();
         let (_, length) = copy.range();
-        let view = raw_view(length);
+        let view = raw_view(buffer.at, length);
         let slot = base + 1 + u32::try_from(number).ok()?;
         let described = Some(&raw const view);
         unsafe {

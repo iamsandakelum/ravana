@@ -116,7 +116,13 @@ pub fn note(
     let device = host.device();
     crate::list::barrier::everything(device, commands);
     unsafe {
-        commands.CopyBufferRegion(&held.buffer.resource, at, &shader.resource, card_at, bytes);
+        commands.CopyBufferRegion(
+            &held.buffer.resource,
+            at,
+            &shader.resource,
+            shader.at + card_at,
+            bytes,
+        );
     }
     crate::list::barrier::everything(device, commands);
     let readable = D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT.0.cast_unsigned();
