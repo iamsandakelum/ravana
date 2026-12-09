@@ -5,10 +5,14 @@
 //! calls merged into barriers already held, entries dropped because they
 //! order nothing, and the barrier calls recorded on the PC lists. Held
 //! barriers that met a state call before any work are counted apart, with
-//! the calls merged into them after it. The counts are logged once a
-//! second and passed to F3.
+//! the calls merged into them after it. Each list thread keeps its counts
+//! and adds them to the totals in batches, [`crate::output::tally`]. The
+//! counts are logged once a second and passed to F3.
 
+use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+use crate::output::tally::{self, Held};
 
 /// What is counted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -46,15 +50,21 @@ static COUNTS: [AtomicU64; COUNTED] = [const { AtomicU64::new(0) }; COUNTED];
 /// Whether the log line was registered with the meter.
 static SPEAKING: AtomicBool = AtomicBool::new(false);
 
-/// Adds `amount` to the count of `what`.
+thread_local! {
+    /// This thread's counts not yet added to [`COUNTS`].
+    static HELD: Held<COUNTED> = const { Cell::new(([0; COUNTED], 0)) };
+}
+
+/// Adds `amount` to the count of `what`, through this thread's held
+/// counts.
 pub(crate) fn count(what: Counted, amount: u64) {
     if amount == 0 {
         return;
     }
-    if !SPEAKING.swap(true, Ordering::Relaxed) {
+    if !SPEAKING.load(Ordering::Relaxed) && !SPEAKING.swap(true, Ordering::Relaxed) {
         crate::output::meter::add_speaker(speak);
     }
-    COUNTS[what as usize].fetch_add(amount, Ordering::Relaxed);
+    tally::add_many(&HELD, &COUNTS, what as usize, amount);
 }
 
 /// The counts per frame over `frames` frames, taking them.

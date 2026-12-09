@@ -557,12 +557,23 @@ static COUNTS: [AtomicU64; COUNTED] = [const { AtomicU64::new(0) }; COUNTED];
 /// Whether the line was given to the meter.
 static SPEAKING: AtomicBool = AtomicBool::new(false);
 
-/// Counts `amount` of `what`.
+thread_local! {
+    /// This thread's counts not yet added to [`COUNTS`].
+    static HELD: crate::output::tally::Held<COUNTED> =
+        const { std::cell::Cell::new(([0; COUNTED], 0)) };
+}
+
+/// Counts `amount` of `what`, through this thread's held counts, which
+/// reach [`COUNTS`] in batches so the list threads do not meet on its
+/// line of memory at every call.
 fn tally(what: Counted, amount: u64) {
-    if !SPEAKING.swap(true, Ordering::Relaxed) {
+    if amount == 0 {
+        return;
+    }
+    if !SPEAKING.load(Ordering::Relaxed) && !SPEAKING.swap(true, Ordering::Relaxed) {
         crate::output::meter::add_speaker(speak);
     }
-    COUNTS[what as usize].fetch_add(amount, Ordering::Relaxed);
+    crate::output::tally::add_many(&HELD, &COUNTS, what as usize, amount);
 }
 
 /// Counts what a call came to, in this module's line and in the title
