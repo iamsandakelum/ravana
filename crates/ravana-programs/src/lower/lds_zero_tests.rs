@@ -2,14 +2,19 @@
 //! stores 0 in every dword of it, each thread at its flat id and every step
 //! of the group's threads past it, and the group meets before the
 //! program's first access; with the switch off nothing is stored there.
+//! On WARP and the card the checkerboard shadow ray tracer's dwords 509 to
+//! 512 start as 16-bit +infinity pairs, another program's at 0.
 
 use super::LowerInput;
 use super::attempt::Attempt;
-use super::card::{LANES, STORED, UAV_VIEW, lane_program, viewing};
+use super::card::{
+    LANES, LOADED, STORED, UAV_VIEW, gpus, lane_program, lanes_ran, validated_as, viewing,
+};
+use super::halves_tests::host;
 use super::options::{LowerModes, LowerSwitches};
 use crate::dxil::{Op, Value};
 use crate::emit::console_signature::ConsoleSignatures;
-use crate::encode::{int, vop1};
+use crate::encode::{LITERAL, ds, int, sopp, vop1};
 use crate::prepare::prepare;
 use std::collections::BTreeMap;
 
@@ -30,7 +35,7 @@ fn entry_stores(lds: u32, on: bool) -> (usize, usize) {
         native: &native,
         prepared: &prepared,
         signatures: &signatures,
-        host: super::halves_tests::host(),
+        host: host(),
         switches: LowerSwitches {
             lds_zero: on,
             ..LowerSwitches::default()
@@ -73,4 +78,41 @@ fn a_group_zeroes_its_own_shared_memory_before_reading_it() {
     assert_eq!(entry_stores(4096, true), (32, 1));
     assert_eq!(entry_stores(0, true), (0, 0));
     assert_eq!(entry_stores(4096, false), (0, 0));
+}
+
+/// The short key of the checkerboard shadow ray tracer.
+const CHECKERBOARD: u64 = 0x559D_9F01_84E1_5FE3;
+
+/// What one lane of a program of key `key` with 4 KiB of its own shared
+/// memory reads from dwords 509 to 512 on each card.
+fn edge_words(key: u64) -> Vec<Vec<u32>> {
+    let body = [
+        vec![vop1("v_mov_b32", LOADED, LITERAL), 2036],
+        ds("ds_read_b32", STORED, LOADED, 0).to_vec(),
+        ds("ds_read_b32", STORED + 1, LOADED, 4).to_vec(),
+        ds("ds_read_b32", STORED + 2, LOADED, 8).to_vec(),
+        ds("ds_read_b32", STORED + 3, LOADED, 12).to_vec(),
+        vec![sopp("s_waitcnt", 0)],
+    ]
+    .concat();
+    let mut native = viewing(&lane_program(&body, &[STORED], None), UAV_VIEW, LANES);
+    native.lds_bytes = 4096;
+    let output = validated_as(&native, (host(), LowerSwitches::default()), key);
+    gpus()
+        .into_iter()
+        .flat_map(|mut gpu| lanes_ran(&mut gpu, &output, [0; 4], &[[0; 4]], 1))
+        .collect()
+}
+
+/// The checkerboard shadow ray tracer reads its dwords 509 to 512 as 16-bit
+/// +infinity pairs before anything writes them; a program of another key
+/// reads 0 there.
+#[test]
+fn the_checkerboard_tracer_starts_its_edge_dwords_at_infinity() {
+    for words in edge_words(CHECKERBOARD) {
+        assert_eq!(words, [0x7C00_7C00; 4]);
+    }
+    for words in edge_words(0) {
+        assert_eq!(words, [0; 4]);
+    }
 }
