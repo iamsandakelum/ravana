@@ -1,3 +1,8 @@
+> [!IMPORTANT]
+> The goal of this project is 30+ real, native frames per second on GPUs with 8 GB of VRAM, without frame generation, with much better memory efficiency, and to keep improving from there.
+>
+> Always download from [Releases](https://github.com/iamsandakelum/ravana/releases), the source code too. On the main branch I try some crazy things, so better be safe.
+
 <div align="center">
 
 <picture>
