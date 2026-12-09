@@ -1060,9 +1060,11 @@ impl HostList {
     }
 
     /// Notes what the readied view of record `key`, read by a storing
-    /// stage or not as `stores` says, depends on.
+    /// stage or not as `stores` says, depends on. A view is noted as
+    /// resting on textures as it is readied, so only one resting on memory
+    /// alone is looked up again.
     pub fn rests(&mut self, key: u64, stores: bool, rests: Rests) {
-        if key != 0 {
+        if key != 0 && rests != Rests::Textures {
             self.readied.rests((key, stores), rests);
         }
     }
