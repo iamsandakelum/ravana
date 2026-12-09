@@ -206,6 +206,7 @@ pub fn lower_switches(read: impl Fn(&str) -> Option<String>) -> LowerSwitches {
         byte_moves: read("RAVANA_BYTE_MOVES").as_deref() != Some("0"),
         lds_allocation: read("RAVANA_LDS_ALLOCATION").as_deref() != Some("0"),
         lds_inside: read("RAVANA_LDS_INSIDE").as_deref() != Some("0"),
+        lds_zero: read("RAVANA_LDS_ZERO").as_deref() != Some("0"),
         amd: AMD_SWITCHES
             .iter()
             .fold(AmdForms::ALL, |forms, &(form, name)| {

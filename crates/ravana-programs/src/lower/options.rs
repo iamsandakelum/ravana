@@ -266,6 +266,10 @@ pub struct LowerSwitches {
     /// Whether an LDS access whose place's making shows it inside the
     /// title's LDS goes without the test of its place.
     pub lds_inside: bool,
+    /// Whether a compute or mesh program's group zeroes its own shared
+    /// memory before anything else, so a read of a dword it never writes
+    /// gives 0 rather than what an earlier group left there.
+    pub lds_zero: bool,
     /// A pixel program's quad-mask form, for the draws the console limits
     /// to some pixels of each 2 by 2 quad: the row of the position the
     /// stage before writes, which the program takes its own in where its
@@ -320,6 +324,7 @@ impl Default for LowerSwitches {
             byte_moves: true,
             lds_allocation: true,
             lds_inside: true,
+            lds_zero: true,
             quad_mask: None,
             colour_exports: ColourExports::default(),
             node_tests: NodeTests::Missed,
