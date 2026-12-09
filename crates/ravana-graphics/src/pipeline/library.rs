@@ -38,7 +38,7 @@ use std::sync::{Mutex, OnceLock, PoisonError, RwLock};
 use std::time::{Duration, Instant};
 
 use ravana_core::switches::Number;
-use ravana_sys::file::MappedFile;
+use ravana_sys::file::{MappedFile, WrittenFile};
 use ravana_sys::vm::Placement;
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_PIPELINE_STATE_STREAM_DESC, ID3D12Device, ID3D12Device1, ID3D12Device2,
@@ -106,7 +106,8 @@ const LOAD_LOCKS: usize = 64;
 /// The framed length up to which a name is hashed from one buffer.
 const ONE_BUFFER: usize = 8 << 10;
 
-/// Where the library's view goes: above all the title's memory.
+/// Where the library's views go, the loaded file's and the one a save
+/// writes in place: above all the title's memory.
 const VIEW_PLACEMENT: Placement = Placement {
     lowest: 1 << 42,
     highest: 0,
@@ -528,8 +529,10 @@ impl Library {
     /// memory, for a library past 256 MiB at least 3 minutes or as long as
     /// writing it at 16 MiB a second takes, which a try past it starts again
     /// whether or not anything was added; but at once when `now`; as the
-    /// next numbered file, the one this run saved before then removed.
-    /// Whether a file was written.
+    /// next numbered file, the one this run saved before then removed. The
+    /// driver writes the library straight into a mapped view of the new
+    /// file, so a save takes no buffer of the library's size. Whether a
+    /// file was written.
     pub fn save(&self, now: bool) -> bool {
         let interval = save_interval_for(self.bytes.load(Ordering::Relaxed), self.save_interval());
         let mut saved = self.saved.lock().unwrap_or_else(PoisonError::into_inner);
@@ -545,26 +548,32 @@ impl Library {
         if saved.added == added {
             return false;
         }
-        let bytes = {
-            let _alone = self.stores.write().unwrap_or_else(PoisonError::into_inner);
-            let size = unsafe { self.driver.GetSerializedSize() };
-            let mut bytes: Vec<u8> = Vec::new();
-            if bytes.try_reserve_exact(size).is_err() {
-                tracing::info!(target: "pipelines", mib = size >> 20, "the pipeline library is not saved: too little memory now");
-                return false;
-            }
-            bytes.resize(size, 0);
-            if let Err(error) = unsafe { self.driver.Serialize(&mut bytes) } {
-                tracing::warn!(target: "pipelines", %error, "the pipeline library is not saved");
-                return false;
-            }
-            bytes
-        };
         let next = saved.number + 1;
         let path = self.folder.join(format!("{next}.{NUMBERED}"));
         let partial = path.with_extension(PARTIAL);
-        let written =
-            std::fs::write(&partial, &bytes).and_then(|()| std::fs::rename(&partial, &path));
+        let wide: Vec<u16> = partial.as_os_str().encode_wide().chain([0]).collect();
+        let (file, size) = {
+            let _alone = self.stores.write().unwrap_or_else(PoisonError::into_inner);
+            let size = unsafe { self.driver.GetSerializedSize() };
+            let mut file = match WrittenFile::create(&wide, size, VIEW_PLACEMENT) {
+                Ok(file) => file,
+                Err(error) => {
+                    tracing::info!(target: "pipelines", %error, mib = size >> 20, "the pipeline library is not saved: its file cannot be made now");
+                    return false;
+                }
+            };
+            if let Err(error) = unsafe { self.driver.Serialize(file.bytes_mut()) } {
+                drop(file);
+                let _ = std::fs::remove_file(&partial);
+                tracing::warn!(target: "pipelines", %error, "the pipeline library is not saved");
+                return false;
+            }
+            (file, size)
+        };
+        let written = file
+            .finish()
+            .map_err(|error| std::io::Error::other(error.to_string()))
+            .and_then(|()| std::fs::rename(&partial, &path));
         if let Err(error) = written {
             let _ = std::fs::remove_file(&partial);
             tracing::warn!(target: "pipelines", %error, "the pipeline library is not written");
@@ -575,13 +584,13 @@ impl Library {
         }
         saved.number = next;
         saved.added = added;
-        self.bytes.store(bytes.len() as u64, Ordering::Relaxed);
+        self.bytes.store(size as u64, Ordering::Relaxed);
         crate::failure::note(format!(
             "the pipeline library saved {} MiB in {} ms",
-            bytes.len() >> 20,
+            size >> 20,
             started.elapsed().as_millis()
         ));
-        tracing::info!(target: "pipelines", added, mib = bytes.len() >> 20, ms = started.elapsed().as_millis(), "the pipeline library is saved");
+        tracing::info!(target: "pipelines", added, mib = size >> 20, ms = started.elapsed().as_millis(), "the pipeline library is saved");
         true
     }
 
