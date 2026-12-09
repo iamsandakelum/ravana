@@ -241,6 +241,14 @@ enum End {
 }
 
 impl End {
+    /// Whether views end for this reason on the list threads, which count
+    /// often enough to fill their batches: found stale and raced. The idle
+    /// sweep runs on the present thread and events on the game's threads,
+    /// so those ends are counted at once.
+    const fn batched(self) -> bool {
+        matches!(self, Self::Stale | Self::Raced)
+    }
+
     /// Where [`COUNTS`] counts views ended for this reason.
     const fn counted(self) -> usize {
         match self {
@@ -401,10 +409,24 @@ static SPEAKING: AtomicBool = AtomicBool::new(false);
 /// Counts one at `which` of [`COUNTS`], held on this thread a while, the
 /// line given to the meter at the first.
 fn count(which: usize) {
+    speaking();
+    crate::output::tally::add(&HELD, &COUNTS, which);
+}
+
+/// Counts one at `which` of [`COUNTS`] at once, for a thread that counts too
+/// seldom to fill a batch, the line given to the meter at the first.
+fn count_now(which: usize) {
+    speaking();
+    if let Some(total) = COUNTS.get(which) {
+        total.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// Gives the line to the meter, the first time.
+fn speaking() {
     if !SPEAKING.load(Ordering::Relaxed) && !SPEAKING.swap(true, Ordering::Relaxed) {
         crate::output::meter::add_speaker(speak);
     }
-    crate::output::tally::add(&HELD, &COUNTS, which);
 }
 
 /// Where [`COUNTS`] counts a view made: by its card address `at` for a
@@ -607,9 +629,10 @@ impl Region {
     }
 
     /// Ends `entries`, which left the index and no look begun from now on
-    /// finds, counted as ended for `why`: stamped with the last serial
-    /// given, each waits until no live list has a serial at or below the
-    /// stamp, at once if none has, then gives its slot back.
+    /// finds, counted as ended for `why`, at once where the thread counts
+    /// too seldom to fill a batch: stamped with the last serial given, each
+    /// waits until no live list has a serial at or below the stamp, at once
+    /// if none has, then gives its slot back.
     fn end(&self, entries: impl IntoIterator<Item = Entry>, why: End) {
         let mut entries = entries.into_iter().peekable();
         if entries.peek().is_none() {
@@ -618,9 +641,10 @@ impl Region {
         let ready = {
             let mut order = locked(&self.order);
             let stamp = order.serial;
+            let counted: fn(usize) = if why.batched() { count } else { count_now };
             for entry in entries {
-                count(ENDED);
-                count(why.counted());
+                counted(ENDED);
+                counted(why.counted());
                 WAITING.fetch_add(1, Ordering::Relaxed);
                 order.ended.push_back((
                     stamp,
