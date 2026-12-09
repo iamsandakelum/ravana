@@ -1,3 +1,8 @@
+> [!IMPORTANT]
+> **The goal:** 30+ real, native frames per second on GPUs with 8 GB of VRAM, with no frame generation doing the heavy lifting. Every frame you see should be one the game actually rendered. Alongside that, Ravana aims for far leaner use of VRAM and RAM, so an 8 GB laptop GPU still has room to breathe, and it keeps improving from there. Ravana is the work of one person, built over many sleepless nights.
+>
+> **Always download from [Releases](https://github.com/iamsandakelum/ravana/releases), and that goes for the source code too.** Releases are builds that have been checked end to end. The main branch is my workbench: experiments land there every day, some of them half-finished. I break things there on purpose, so they don't break on your PC. Better be safe.
+
 <div align="center">
 
 <picture>
