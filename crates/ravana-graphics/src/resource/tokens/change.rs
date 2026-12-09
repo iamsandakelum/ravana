@@ -133,7 +133,9 @@ pub(super) fn advance(token: u64, record: &mut Record, reach: &mut Reach<'_>) {
 /// card from the texture the token shows into its own, which the token
 /// shows from now on; its texture enters the store when it holds every
 /// piece of its levels, and the texture shown before is let go. A change
-/// that brings nothing and keeps the first level shown changes nothing.
+/// that brings nothing and keeps the first level shown changes nothing; one
+/// that brings nothing and drops levels has its texture made by the drops'
+/// thread when the layer makes them so, `super::drops`.
 fn complete(token: u64, record: &mut Record, reach: &mut Reach<'_>, change: &Change) {
     let Some(levels) = change.levels.clone() else {
         return;
@@ -162,6 +164,9 @@ fn complete(token: u64, record: &mut Record, reach: &mut Reach<'_>, change: &Cha
     let (ops, kept_whole) = kept_copies(token, record, reach, change, &levels);
     let whole = missing == 0 && kept_whole;
     exchange(token, reach, change.first, &levels, ops);
+    if nothing_new && reach.drops {
+        super::drops::make_ahead(&levels);
+    }
     let hashes = if reach.check {
         Arc::new(texture_hashes(record, change))
     } else {

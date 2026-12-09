@@ -8,7 +8,7 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use super::{COUNTS, Count, Premise, layer};
+use super::{COUNTS, Count, Premise, drops, layer};
 
 /// The counts the line tells, in its order.
 const TOLD: [Count; 19] = [
@@ -93,9 +93,16 @@ fn moved(count: Count) -> u64 {
 }
 
 /// Says the tokens' line, and the kept textures' line while the run's
-/// layer keeps textures.
+/// layer keeps textures; the level drops' textures made ahead and left to
+/// the drain in the second handed to Ravana's panels while one shows.
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "a second's textures are far below 2^52"
+)]
 pub fn speak(_frames: u64, _long: bool) {
-    tell_tokens();
+    let [ahead, left] = drops::take_second();
+    crate::output::overlay::drops_second(ahead as f64, left as f64);
+    tell_tokens((ahead, left));
     if layer().keeps() {
         tell_kept();
     }
@@ -110,15 +117,16 @@ pub fn speak(_frames: u64, _long: bool) {
 /// the pieces not detiled, the subresources copied on the card and their
 /// megabytes, the views of tokens written, the textures exchanged, the
 /// drains that sent a list with the subresources they uploaded, the
-/// textures whose slots were made again, and the textures made by the
-/// workers that detiled their levels and those the drains made, in that
-/// second; the views of
+/// textures whose slots were made again, the textures made by the workers
+/// that detiled their levels and those the drains made, and the level
+/// drops' textures made ahead on the drops' thread and left to the drain,
+/// `drops`, in that second; the views of
 /// another description since the start; and the tokens alive, the buffers
 /// not landed, those waiting for upload memory and the textures waiting
 /// for their drains.
-fn tell_tokens() {
+fn tell_tokens((drops_ahead, drops_left): (u64, u64)) {
     let second = TOLD.map(moved);
-    if second.iter().all(|&value| value == 0) {
+    if second.iter().all(|&value| value == 0) && drops_ahead + drops_left == 0 {
         return;
     }
     let [
@@ -166,6 +174,8 @@ fn tell_tokens() {
         remade,
         made_ahead,
         made_by_drain,
+        drops_ahead,
+        drops_left,
         live = gauges.tokens,
         buffers = gauges.buffers,
         deferred = gauges.deferred,

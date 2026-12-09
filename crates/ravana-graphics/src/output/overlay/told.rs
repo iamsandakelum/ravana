@@ -7,7 +7,8 @@
 //! made again and the slots blank for want of a copy that submissions
 //! met, the staged views found and made, the scratch slots refused, the
 //! clamps' buffers kept, the levels streamed textures are asked below the
-//! game's choice with what their drop earned, and the work beside the line:
+//! game's choice with what their drop earned, the level drops' textures
+//! made ahead of the drain and left to it, and the work beside the line:
 //! the write watch's kernel calls outside the submissions' queries with the
 //! caller that took most, the heap buffer passes, the read-back objects'
 //! landings, the relay's and the sweep's waits, the room's sweeps and the
@@ -149,6 +150,10 @@ pub fn heaps_second(made: u64, gone: u64) {
 /// The levels streamed textures are asked below the game's choice and the
 /// mebibytes their drop earned.
 static DETAIL: Whole<2> = Whole::new();
+
+/// The level drops' textures made ahead of the drain and those left to it,
+/// a second.
+static DROPS: Whole<2> = Whole::new();
 
 /// Takes the questions asked ahead of submissions, a frame: the spans that
 /// stood as `covered`, those asked `there`, and the milliseconds `waited`
@@ -296,6 +301,14 @@ pub fn relay_second(landing: f64, lag: f64, crowded: f64, sweep: f64, to_free: f
     }
 }
 
+/// Takes the level drops' textures made ahead of the drain in the last
+/// second, `ahead`, and those left to it, `left`.
+pub fn drops_second(ahead: f64, left: f64) {
+    if super::figures_shown() {
+        DROPS.write(&[ahead, left]);
+    }
+}
+
 /// Takes the levels streamed textures are asked `below` the game's choice
 /// and the mebibytes `earned` by their drop, the fall of the card's use or
 /// what it emptied inside the blocks textures are cut from.
@@ -404,6 +417,15 @@ pub(super) struct Detail {
     pub below: f64,
     /// The mebibytes the drop earned.
     pub earned: f64,
+}
+
+/// The level drops' textures, a second.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub(super) struct Drops {
+    /// Made ahead of the drain on the drops' thread.
+    pub ahead: f64,
+    /// Left to the drain.
+    pub left: f64,
 }
 
 /// The staged views of the tables read through lists, a frame.
@@ -588,6 +610,8 @@ pub(super) struct Told {
     pub states: Option<States>,
     /// The streamed textures' levels below the game's choice.
     pub detail: Option<Detail>,
+    /// The level drops' textures made ahead and left to the drain.
+    pub drops: Option<Drops>,
     /// The ray-tracing structures, while host structures are built.
     pub rays: Option<Rays>,
     /// The workers a hold of the title added, running now.
@@ -679,6 +703,7 @@ pub(super) fn gather() -> Told {
         detail: DETAIL
             .read()
             .map(|[below, earned]| Detail { below, earned }),
+        drops: DROPS.read().map(|[ahead, left]| Drops { ahead, left }),
         rays: rays(),
         workers: crate::pipeline::build_queue::hold_workers(),
         second_queue: crate::host::made().is_some_and(crate::host::Host::has_second),

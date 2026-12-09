@@ -19,7 +19,7 @@ use super::screen::Screen;
 use super::sheets::Output;
 use super::status::{self, History, Sources};
 use super::told::{
-    Asked, Closes, Detail, Holds, KeptHeaps, Landings, Pacing, Passes, Queues, Rays, Relay,
+    Asked, Closes, Detail, Drops, Holds, KeptHeaps, Landings, Pacing, Passes, Queues, Rays, Relay,
     Scratch, Sends, Staged, Standing, States, Sweep, Told, Watch,
 };
 use crate::output::costs::{PARTS, Part};
@@ -159,6 +159,10 @@ pub(super) const fn told() -> Told {
         detail: Some(Detail {
             below: 1.0,
             earned: 430.0,
+        }),
+        drops: Some(Drops {
+            ahead: 12.0,
+            left: 0.0,
         }),
         rays: Some(Rays {
             learnt: 1.42,
