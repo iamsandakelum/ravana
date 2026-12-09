@@ -17,7 +17,7 @@
 //! answers ends it. With `RAVANA_STAGED_MIRRORED`, on unless 0, a list also
 //! names a record's staged view for a slot the card's heap mirrors when
 //! that slot's card view was made from another record, so the draw does
-//! not make the slot again. With `RAVANA_STAGED_READY`, on unless 0, a list
+//! not make the slot again. With `RAVANA_STAGED_READY=1`, off by default, a list
 //! readies a record whose staged view its front holds from what the view
 //! kept, the view its record names and what it shows, rather than decode
 //! the record and look the texture's copy up again. A view that stands no
@@ -100,7 +100,7 @@ static BY_REGION: Flag = Flag::new("RAVANA_STAGED_BY_REGION", Rule::OnUnlessZero
 static MIRRORED: Flag = Flag::new("RAVANA_STAGED_MIRRORED", Rule::OnUnlessZero);
 
 /// Whether a list readies a record whose staged view the front holds from
-/// what that view kept: `RAVANA_STAGED_READY`, on unless 0.
+/// what that view kept: `RAVANA_STAGED_READY`, only with 1.
 #[cfg_attr(
     test,
     expect(
@@ -108,7 +108,7 @@ static MIRRORED: Flag = Flag::new("RAVANA_STAGED_MIRRORED", Rule::OnUnlessZero);
         reason = "tests ready records from staged views only as each test says"
     )
 )]
-static READY: Flag = Flag::new("RAVANA_STAGED_READY", Rule::OnUnlessZero);
+static READY: Flag = Flag::new("RAVANA_STAGED_READY", Rule::OnlyIfOne);
 
 /// The slots a view heap's staged region takes of its scratch slots:
 /// `RAVANA_STAGED_SLOTS`.
@@ -235,7 +235,7 @@ pub fn mirrored() -> bool {
 }
 
 /// Whether a list readies a record whose staged view the front holds from
-/// what that view kept: `RAVANA_STAGED_READY`, on unless 0. In tests, the
+/// what that view kept: `RAVANA_STAGED_READY`, only with 1. In tests, the
 /// test thread decides.
 pub fn ready_kept() -> bool {
     #[cfg(test)]
