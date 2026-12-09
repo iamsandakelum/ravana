@@ -420,13 +420,14 @@ pub fn drops_second(ahead: f64, left: f64) {
     }
 }
 
-/// Takes the levels streamed textures are asked `below` the game's choice
-/// and the mebibytes `earned` by their drop, the fall of the card's use or
-/// what it emptied inside the blocks textures are cut from.
-pub fn detail_second(below: u32, earned: u64) {
+/// Takes the `quarters` of a level streamed textures are asked below the
+/// game's choice, four for each whole level, and the mebibytes `earned` by
+/// their drop, the fall of the card's use or what it emptied inside the
+/// blocks textures are cut from.
+pub fn detail_second(quarters: u32, earned: u64) {
     if super::figures_shown() {
         DETAIL.write(&[
-            f64::from(below),
+            f64::from(quarters) / 4.0,
             f64::from(u32::try_from(earned >> 20).unwrap_or(u32::MAX)),
         ]);
     }

@@ -25,7 +25,15 @@
 //! the target to the budget and [`RISE`] above where it stood as the level
 //! was barred: a level that freed too little as a scene loaded may free
 //! enough in a fuller one, and a use that stands still never tries it
-//! again, so the detail does not swing back and forth. A drop that freed
+//! again, so the detail does not swing back and forth. With
+//! `RAVANA_TEXTURE_DETAIL_STEPS` (on unless 0) a first level taken while
+//! the use stands under halfway from the target to the budget comes a
+//! quarter at a time, [`STEP_MS`] apart while the use stays over the
+//! target: the runtime's band choice scales a texture's squared distance by
+//! the square root of two for each quarter, so the textures farthest within
+//! their band go first and none past the whole level, and a part earns its
+//! share of [`EARNS`]; past halfway the whole level comes at once, and a
+//! second level follows only a whole first. A drop that freed
 //! memory is given back once it held [`HOLD_MS`] and the use, with what it
 //! freed, fits under the target with room to spare; until then the blocks
 //! it emptied leave the card as the pool's sweep moves their textures to
@@ -52,6 +60,10 @@ static DETAIL: Text = Text::new("RAVANA_TEXTURE_DETAIL");
 /// are cut from as well as by the fall of the card's use:
 /// `RAVANA_TEXTURE_DETAIL_EMPTIED`, on unless 0.
 static EMPTIED: Flag = Flag::new("RAVANA_TEXTURE_DETAIL_EMPTIED", Rule::OnUnlessZero);
+
+/// Whether a first level taken under halfway from the target to the budget
+/// comes a quarter at a time: `RAVANA_TEXTURE_DETAIL_STEPS`, on unless 0.
+static STEPS: Flag = Flag::new("RAVANA_TEXTURE_DETAIL_STEPS", Rule::OnUnlessZero);
 
 /// The most levels taken off: the bands are four and the coarsest stays.
 pub const MOST_BELOW: u32 = 2;
@@ -80,8 +92,19 @@ pub const MARGIN: u64 = 256 << 20;
 /// and more between two looks anyway.
 pub const EARNS: u64 = 256 << 20;
 
-/// Levels taken off now.
+/// The quarters a level is taken in with quarter steps.
+pub const QUARTERS: u32 = 4;
+
+/// How long a quarter of a level holds before the next is taken while the
+/// use stands over the target, in milliseconds: time for the game's jobs to
+/// drop the levels it asked away and for the use to show it.
+pub const STEP_MS: u64 = 3_000;
+
+/// Levels taken off now, a part of one counted whole.
 static BELOW: AtomicU32 = AtomicU32::new(0);
+
+/// Quarters of a level taken off now, four for each whole level.
+static QUARTERS_BELOW: AtomicU32 = AtomicU32::new(0);
 
 /// Whether the band choice is the runtime's.
 static PLACED: AtomicBool = AtomicBool::new(false);
@@ -93,7 +116,8 @@ static OWN: AtomicU64 = AtomicU64::new(0);
 static STATE: Mutex<Drops> = Mutex::new(Drops::new());
 
 /// The on-demand drops: the levels taken off and the most that may be,
-/// when they last changed, whether the last drop's measure has ended, the
+/// the quarters taken of the deepest and when the last was taken, when the
+/// levels last changed, whether the last drop's measure has ended, the
 /// card's use and what it holds outside the blocks' free space as the last
 /// drop began, the least of each seen while it was measured, and by the
 /// levels each drop took off, the fall of the use it made and the fall of
@@ -102,6 +126,11 @@ static STATE: Mutex<Drops> = Mutex::new(Drops::new());
 pub struct Drops {
     /// The levels taken off.
     pub below: u32,
+    /// The quarters of the deepest level taken off, [`QUARTERS`] for all of
+    /// it; none with no level taken off.
+    pub quarters: u32,
+    /// When the last quarter was taken, in milliseconds.
+    pub stepped: u64,
     /// The most levels that may be taken off: one less than a drop that
     /// freed under [`EARNS`] took.
     pub most: u32,
@@ -182,6 +211,9 @@ pub enum Change {
     /// [`Look::second_line`] and [`RISE`] above where it stood as the level
     /// was barred.
     Retried,
+    /// A further quarter of a level taken off, or the rest of it at once
+    /// past [`Look::second_line`].
+    Stepped,
 }
 
 impl Drops {
@@ -189,6 +221,8 @@ impl Drops {
     pub const fn new() -> Self {
         Self {
             below: 0,
+            quarters: 0,
+            stepped: 0,
             most: MOST_BELOW,
             barred: (0, 0),
             since: 0,
@@ -215,22 +249,41 @@ impl Drops {
         }
     }
 
+    /// The drops after `look` taking each level whole, as with
+    /// `RAVANA_TEXTURE_DETAIL_STEPS=0`: [`Drops::after_steps`] without
+    /// quarters.
+    #[must_use]
+    pub const fn after(self, look: Look, by_blocks: bool) -> (Self, Change) {
+        self.after_steps(look, by_blocks, false)
+    }
+
     /// The drops after `look`, and what changed. While a drop is measured,
     /// the first [`SETTLE_MS`] after it, its fall is the use and what the
     /// card holds as it began less the least of each seen since, and the
     /// rise of the free space inside the blocks the most seen since less
     /// that as it began. At the first look past that the measure ends: a
-    /// drop that earned less than [`EARNS`] ([`Drops::earned`], with
+    /// drop that earned less than [`Drops::earns`] ([`Drops::earned`], with
     /// `by_blocks` counting the blocks' free space) is given back and its
     /// level barred, and one that earned more is kept. One level more is
     /// taken while the use stands over the target with none taken off, or
-    /// past [`Look::second_line`] with one off whose measure ended at an
-    /// earlier look having earned [`EARNS`], up to the most not barred; a
-    /// barred level is taken again as [`Drops::retries`] says. One less once
-    /// the last held [`HOLD_MS`] and the use, with what that drop earned,
-    /// fits [`MARGIN`] under the target. No target known changes nothing.
+    /// past [`Look::second_line`] with a whole one off whose measure ended at
+    /// an earlier look having earned [`EARNS`], up to the most not barred; a
+    /// barred level is taken again as [`Drops::retries`] says. With
+    /// `in_quarters`, a first level taken under [`Look::second_line`] comes a
+    /// quarter at a time: one more each [`STEP_MS`] while the use stands
+    /// over the target, the rest at once past [`Look::second_line`], each
+    /// beginning the level's measure again with what its parts freed before
+    /// ([`Drops::to_quarters`]); else each level comes whole. One less once
+    /// the last held [`HOLD_MS`] and
+    /// the use, with what that drop earned, fits [`MARGIN`] under the
+    /// target. No target known changes nothing.
     #[must_use]
-    pub const fn after(self, look: Look, by_blocks: bool) -> (Self, Change) {
+    pub const fn after_steps(
+        self,
+        look: Look,
+        by_blocks: bool,
+        in_quarters: bool,
+    ) -> (Self, Change) {
         if look.target == 0 {
             return (self, Change::Same);
         }
@@ -264,19 +317,21 @@ impl Drops {
             ..self
         };
         let ends = measuring && !within;
-        if ends && measured.earned(self.below, by_blocks) < EARNS {
+        if ends && measured.earned(self.below, by_blocks) < self.earns() {
             let below = self.below - 1;
             let given = Self {
                 barred: (look.now, look.used),
-                ..measured.moved(below, below, look, false)
+                ..measured.moved((below, below), whole(below), look, false)
             };
             return (given, Change::Futile);
         }
         let settled = self.settled || ends;
+        let urgent = look.used > look.second_line();
         let deeper = (self.below == 0 && look.used > look.target)
             || (self.below == 1
+                && self.quarters == QUARTERS
                 && self.settled
-                && look.used > look.second_line()
+                && urgent
                 && measured.earned(1, by_blocks) >= EARNS);
         let retried = self.retries(look);
         let most = if retried { self.most + 1 } else { self.most };
@@ -286,7 +341,15 @@ impl Drops {
             } else {
                 Change::Dropped
             };
-            return (measured.moved(self.below + 1, most, look, true), change);
+            let first = if in_quarters && self.below == 0 && !urgent {
+                1
+            } else {
+                QUARTERS
+            };
+            return (
+                measured.moved((self.below + 1, most), first, look, true),
+                change,
+            );
         }
         let fits = look
             .used
@@ -294,16 +357,68 @@ impl Drops {
             .saturating_add(MARGIN)
             <= look.target;
         if self.below > 0 && settled && elapsed >= HOLD_MS && fits {
-            let given = measured.moved(self.below - 1, self.most, look, false);
+            let below = self.below - 1;
+            let given = measured.moved((below, self.most), whole(below), look, false);
             return (given, Change::Back);
         }
+        let due = look.used > look.target && look.now >= self.stepped.saturating_add(STEP_MS);
         let kept = Self {
             settled,
             least,
             free,
             ..measured
         };
+        if self.below > 0 && self.quarters < QUARTERS && !ends && (urgent || due) {
+            let taken = if urgent { QUARTERS } else { self.quarters + 1 };
+            return (kept.to_quarters(taken, look), Change::Stepped);
+        }
         (kept, if ends { Change::Measured } else { Change::Same })
+    }
+
+    /// These drops with `quarters` of their deepest level taken off at
+    /// `look`: the level's measure begins again there, carrying what its
+    /// parts before freed, emptied and opened, so the level is judged
+    /// [`SETTLE_MS`] after its last quarter on all of them together.
+    #[must_use]
+    pub const fn to_quarters(self, quarters: u32, look: Look) -> Self {
+        let level = slot(self.below);
+        let held = look.held();
+        Self {
+            quarters,
+            stepped: look.now,
+            since: look.now,
+            settled: false,
+            began: (
+                look.used.saturating_add(self.freed[level]),
+                held.saturating_add(self.emptied[level]),
+            ),
+            least: (look.used, held),
+            free: (look.free.saturating_sub(self.opened[level]), look.free),
+            ..self
+        }
+    }
+
+    /// What the drop of its deepest level must earn to be kept: [`EARNS`]
+    /// for the whole level, its share for the quarters of it taken off.
+    #[must_use]
+    pub const fn earns(&self) -> u64 {
+        match self.quarters {
+            1 => EARNS / 4,
+            2 => EARNS / 2,
+            3 => EARNS / 4 * 3,
+            _ => EARNS,
+        }
+    }
+
+    /// The quarters of a level taken off in all: [`QUARTERS`] for each
+    /// whole level and those taken of the deepest.
+    #[must_use]
+    pub const fn quarters_below(&self) -> u32 {
+        if self.below == 0 {
+            0
+        } else {
+            (self.below - 1) * QUARTERS + self.quarters
+        }
     }
 
     /// Whether the level barred next below the levels taken off is taken
@@ -323,14 +438,16 @@ impl Drops {
             && look.used >= self.barred.1.saturating_add(RISE)
     }
 
-    /// These drops moved at `look` to `below` levels taken off, `most` the
-    /// most that may be, a fresh measure beginning there, ended at once
-    /// unless `measured`.
-    const fn moved(self, below: u32, most: u32, look: Look, measured: bool) -> Self {
+    /// These drops moved at `look` to `levels`, the levels taken off and
+    /// the most that may be, `quarters` of the deepest taken off, a fresh
+    /// measure beginning there, ended at once unless `measured`.
+    const fn moved(self, levels: (u32, u32), quarters: u32, look: Look, measured: bool) -> Self {
         let held = look.held();
         Self {
-            below,
-            most,
+            below: levels.0,
+            most: levels.1,
+            quarters,
+            stepped: look.now,
             since: look.now,
             settled: !measured,
             began: (look.used, held),
@@ -356,6 +473,12 @@ const fn min(a: u64, b: u64) -> u64 {
 /// The larger of `a` and `b`.
 const fn max(a: u64, b: u64) -> u64 {
     if a > b { a } else { b }
+}
+
+/// The quarters of the deepest of `below` levels taken off, each whole:
+/// none with none taken off.
+const fn whole(below: u32) -> u32 {
+    if below == 0 { 0 } else { QUARTERS }
 }
 
 /// The place of a drop of `below` levels among the bytes drops freed.
@@ -387,9 +510,16 @@ pub const fn on_demand(setting: TextureDetail, own: u64) -> bool {
 }
 
 /// The levels below the game's choice every streamed texture is asked for
-/// now; read at every band the game chooses.
+/// now, a part of one counted whole.
 pub fn below() -> u32 {
     BELOW.load(Ordering::Relaxed)
+}
+
+/// The quarters of a level below the game's choice every streamed texture
+/// is asked for now, four for each whole level; read at every band the game
+/// chooses.
+pub fn quarters_below() -> u32 {
+    QUARTERS_BELOW.load(Ordering::Relaxed)
 }
 
 /// The game's band choice is the runtime's: the drops reach it.
@@ -445,12 +575,18 @@ pub fn look(host: &Host, (used, budget, line): (u64, u64, u64), now: u64) {
     let mut state = STATE.lock().unwrap_or_else(PoisonError::into_inner);
     let before = *state;
     let by_blocks = EMPTIED.on();
-    let (after, change) = before.after(seen, by_blocks);
+    let (after, change) = before.after_steps(seen, by_blocks, STEPS.on());
     *state = after;
     drop(state);
-    crate::output::overlay::detail_second(after.below, after.earned(after.below.max(1), by_blocks));
+    crate::output::overlay::detail_second(
+        after.quarters_below(),
+        after.earned(after.below.max(1), by_blocks),
+    );
     if after.below != before.below {
         BELOW.store(after.below, Ordering::Relaxed);
+    }
+    if after.quarters_below() != before.quarters_below() {
+        QUARTERS_BELOW.store(after.quarters_below(), Ordering::Relaxed);
     }
     tell(change, before, after, seen);
 }
@@ -462,8 +598,17 @@ pub fn look(host: &Host, (used, budget, line): (u64, u64, u64), now: u64) {
 fn tell(change: Change, before: Drops, after: Drops, look: Look) {
     let why = match change {
         Change::Same => return,
+        Change::Dropped if before.below == 0 && after.quarters < QUARTERS => {
+            "streamed textures are asked for a quarter of a level below the game's choice: the card's use stands over its target"
+        }
         Change::Dropped if before.below == 0 => {
             "streamed textures are asked for a level below the game's choice: the card's use stands over its target"
+        }
+        Change::Stepped if after.quarters < QUARTERS => {
+            "streamed textures are asked for another quarter of a level below the game's choice: the card's use still stands over its target"
+        }
+        Change::Stepped => {
+            "streamed textures are asked for the whole level below the game's choice: the card's use still stands over its target, or past halfway from it to its budget"
         }
         Change::Dropped => {
             "streamed textures are asked for a second level below the game's choice: the card's use stands past halfway from its target to its budget, and the first level freed memory"
@@ -483,13 +628,14 @@ fn tell(change: Change, before: Drops, after: Drops, look: Look) {
     };
     let of = slot(before.below);
     let mib = |bytes: u64| bytes >> 20;
-    tracing::info!(target: "d3d12", below = after.below, most = after.most, freed_mib = mib(after.freed[of]), emptied_mib = mib(after.emptied[of]), opened_mib = mib(after.opened[of]), used_mib = mib(look.used), held_mib = mib(look.held()), free_mib = mib(look.free), target_mib = mib(look.target), budget_mib = mib(look.budget), "{why}");
+    tracing::info!(target: "d3d12", below = after.below, quarters = after.quarters_below(), most = after.most, freed_mib = mib(after.freed[of]), emptied_mib = mib(after.emptied[of]), opened_mib = mib(after.opened[of]), used_mib = mib(look.used), held_mib = mib(look.held()), free_mib = mib(look.free), target_mib = mib(look.target), budget_mib = mib(look.budget), "{why}");
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        BARRED_MS, Change, Drops, HOLD_MS, Look, MARGIN, MOST_BELOW, SETTLE_MS, on_demand,
+        BARRED_MS, Change, Drops, HOLD_MS, Look, MARGIN, MOST_BELOW, QUARTERS, SETTLE_MS, STEP_MS,
+        on_demand,
     };
     use ravana_core::graphics::TextureDetail;
 
@@ -783,6 +929,80 @@ mod tests {
             true,
         );
         assert_eq!((back.below, change), (0, Change::Back));
+    }
+
+    /// The quarters taken off after each of `looks` in turn from none, with
+    /// quarter steps and the blocks' free space counted, and what each look
+    /// changed.
+    fn stepping(looks: &[Look]) -> Vec<(u32, Change)> {
+        let mut drops = Drops::new();
+        looks
+            .iter()
+            .map(|&look| {
+                let (after, change) = drops.after_steps(look, true, true);
+                drops = after;
+                (after.quarters_below(), change)
+            })
+            .collect()
+    }
+
+    /// With quarter steps, a first level taken over the target and under
+    /// halfway to the budget comes a quarter at a time: one more each
+    /// [`STEP_MS`] while the use stands over the target, none while it
+    /// stands under it, and the rest at once past halfway. Each quarter
+    /// begins the level's measure again with what its parts freed before,
+    /// so a part is kept for its share of what a level must free, the whole
+    /// level is judged on all its quarters together, and a second level
+    /// follows only a whole first that freed what a level must. Each level
+    /// whole, as with the steps off, comes at once.
+    #[test]
+    fn first_levels_come_a_quarter_at_a_time() {
+        let later = STEP_MS + SETTLE_MS;
+        let steps = stepping(&[
+            look(6_500, 0, 0),
+            look(6_480, 0, STEP_MS - 1),
+            look(6_460, 0, STEP_MS),
+            look(6_300, 0, 2 * STEP_MS),
+            look(6_300, 0, later),
+            look(6_420, 0, later + 1),
+            look(6_800, 0, later + 2),
+            look(6_740, 0, later + SETTLE_MS + 1),
+            look(6_740, 0, later + SETTLE_MS + 2),
+            look(6_800, 0, later + SETTLE_MS + 3),
+        ]);
+        assert_eq!(
+            steps,
+            [
+                (1, Change::Dropped),
+                (1, Change::Same),
+                (2, Change::Stepped),
+                (2, Change::Same),
+                (2, Change::Measured),
+                (3, Change::Stepped),
+                (4, Change::Stepped),
+                (4, Change::Same),
+                (4, Change::Measured),
+                (8, Change::Dropped),
+            ]
+        );
+        assert_eq!(
+            stepping(&[look(6_800, 0, 0)]),
+            [(QUARTERS, Change::Dropped)]
+        );
+        let kept = stepping(&[
+            look(6_500, 0, 0),
+            look(6_436, 0, 1),
+            look(6_436, 0, SETTLE_MS),
+        ]);
+        assert_eq!(kept[2], (1, Change::Measured));
+        let futile = stepping(&[
+            look(6_500, 0, 0),
+            look(6_437, 0, 1),
+            look(6_437, 0, SETTLE_MS),
+        ]);
+        assert_eq!(futile[2], (0, Change::Futile));
+        let whole = Drops::new().after(look(6_500, 0, 0), true).0;
+        assert_eq!((whole.below, whole.quarters_below()), (1, QUARTERS));
     }
 
     /// Levels come on demand with the setting at on demand, never at all
