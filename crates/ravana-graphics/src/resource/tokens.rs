@@ -75,6 +75,11 @@ static KEPT_LEVELS: Flag = Flag::new("RAVANA_KEPT_LEVELS", Rule::OnUnlessZero);
 /// texture answered, comparing them with it piece by piece.
 static KEPT_CHECK: Flag = Flag::new("RAVANA_KEPT_CHECK", Rule::OnlyIfOne);
 
+/// `RAVANA_KEPT_LET_GO`, on unless `0`: a texture whose users go while the
+/// card's memory leaves no room for it goes at once rather than being kept
+/// to be dropped at the next trim.
+static KEPT_LET_GO: Flag = Flag::new("RAVANA_KEPT_LET_GO", Rule::OnUnlessZero);
+
 /// `RAVANA_LEVELS_AHEAD`, on unless `0`: the texture a token's levels are
 /// uploaded into is made on the worker that detiled them, while the card has room,
 /// so the drain on the submitting thread only records copies and barriers;
@@ -261,10 +266,15 @@ pub enum Count {
     KeptLeft,
     /// Their bytes.
     KeptLeftBytes,
+    /// Textures let go as their users went, the card's memory leaving no
+    /// room to keep them.
+    LetGo,
+    /// Their bytes.
+    LetGoBytes,
 }
 
 /// How many counts there are.
-const COUNTS: usize = Count::KeptLeftBytes as usize + 1;
+const COUNTS: usize = Count::LetGoBytes as usize + 1;
 
 /// What the design takes from the title and could be wrong, counted and
 /// said once each.
@@ -503,6 +513,18 @@ impl Layer {
     #[must_use]
     pub fn making_drops_ahead(mut self, drops: bool) -> Self {
         self.ahead.drops = drops;
+        self
+    }
+
+    /// The layer, a texture of its store whose users go let go at once
+    /// while the card's memory leaves no room for it when `let_go`.
+    #[must_use]
+    pub fn letting_go(mut self, let_go: bool) -> Self {
+        self.state
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner)
+            .store
+            .letting_go(let_go);
         self
     }
 
@@ -1379,13 +1401,16 @@ pub struct Gauges {
 }
 
 /// The run's layer, keeping complete textures unless
-/// `RAVANA_KEPT_LEVELS=0`, comparing the levels a kept texture answered
-/// with it at `RAVANA_KEPT_CHECK=1`, making the textures levels go into
+/// `RAVANA_KEPT_LEVELS=0` and letting one go at once while the card has no
+/// room for it unless `RAVANA_KEPT_LET_GO=0`, comparing the levels a kept
+/// texture answered with it at `RAVANA_KEPT_CHECK=1`, making the textures
+/// levels go into
 /// where they were detiled unless `RAVANA_LEVELS_AHEAD=0` and those of level
 /// drops on the drops' thread unless `RAVANA_DROPS_AHEAD=0`; tokens are
 /// handed out only with the card levels.
 static LAYER: LazyLock<Layer> = LazyLock::new(|| {
     Layer::new(KEPT_LEVELS.on())
+        .letting_go(KEPT_LET_GO.on())
         .checking(KEPT_CHECK.on())
         .making_ahead(LEVELS_AHEAD.on())
         .making_drops_ahead(drops::switched_on())

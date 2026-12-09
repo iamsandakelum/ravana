@@ -899,6 +899,76 @@ fn kept_textures_go_least_recent_first_against_the_figures() {
     assert_eq!(layer.figures(), Some(figures));
 }
 
+/// Hands out to `layer`, lands and releases one whole texture of the test
+/// description named by `index`, made at `size` bytes.
+fn release_one(layer: &Layer, index: u32, size: u64) {
+    let key = description(64, 64, 1, 7);
+    let shape = shape(&key, 0).unwrap();
+    let bytes = image(shape.layout(), 0);
+    let token = layer.hand_out(&named(
+        range(Kind::Whole, key, 0, shape.layout().size),
+        index,
+    ));
+    landed_whole(layer, token, &bytes, size);
+    layer.release(token);
+}
+
+/// With textures let go, one whose users go while the last look at the
+/// card's memory leaves no room for it, every texture kept with it, goes
+/// at once, counted with its bytes, and is never kept; after a look with
+/// room the next is kept; a layer that does not let go keeps it until the
+/// next trim drops it. A layer letting go looks at the card's memory once
+/// every [`FIGURES_FRAMES`] frames while it keeps nothing, one that does
+/// not never.
+#[test]
+fn textures_with_no_room_go_at_once() {
+    use super::kept::FIGURES_FRAMES;
+    let short = Figures {
+        used: 1 << 30,
+        budget: 1 << 30,
+        line: 0,
+        free: 0,
+        started: 10,
+        finished: 5,
+        frame: 1,
+    };
+    let roomy = Figures { used: 0, ..short };
+    let layer = Layer::new(true).letting_go(true);
+    release_one(&layer, 0, 1 << 20);
+    layer.trim(Some(&short), 1);
+    assert_eq!((layer.gauges().kept, layer.count(Count::Dropped)), (0, 1));
+    release_one(&layer, 1, 2 << 20);
+    assert_eq!(layer.gauges().kept, 0);
+    assert_eq!(
+        (layer.count(Count::LetGo), layer.count(Count::LetGoBytes)),
+        (1, 2 << 20)
+    );
+    assert_eq!(layer.count(Count::KeptEntered), 1);
+    layer.trim_with(FIGURES_FRAMES + 1, || Some(roomy));
+    release_one(&layer, 2, 4 << 20);
+    assert_eq!(layer.gauges().kept, 1);
+    assert_eq!(layer.count(Count::LetGo), 1);
+    let plain = Layer::new(true);
+    release_one(&plain, 0, 1 << 20);
+    plain.trim(Some(&short), 1);
+    release_one(&plain, 1, 2 << 20);
+    assert_eq!(plain.gauges().kept, 1);
+    assert_eq!(plain.count(Count::LetGo), 0);
+    for (layer, looked) in [
+        (Layer::new(true).letting_go(true), 2),
+        (Layer::new(true), 0),
+    ] {
+        let mut looks = 0;
+        for frame in 0..2 * FIGURES_FRAMES {
+            layer.trim_with(frame, || {
+                looks += 1;
+                Some(roomy)
+            });
+        }
+        assert_eq!(looks, looked);
+    }
+}
+
 /// With no figures for the card's memory nothing is kept (said).
 #[test]
 fn no_figures_keep_nothing() {

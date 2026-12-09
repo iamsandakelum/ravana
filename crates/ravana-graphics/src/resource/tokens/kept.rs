@@ -4,7 +4,12 @@
 //! for it under the line copies of title memory are kept under, least
 //! recently kept first to go; a later change of the same name
 //! takes it back with no read, detile, upload or card copy. The title's
-//! pool count never holds a kept texture.
+//! pool count never holds a kept texture. With `RAVANA_KEPT_LET_GO` (on
+//! unless 0) one whose users go while the last look at the card's memory
+//! leaves no room for it, so that the next trim would drop it with every
+//! texture kept before it, goes at once rather than being kept to be
+//! dropped; the store then looks at the card's memory every
+//! [`FIGURES_FRAMES`] frames even while it keeps nothing.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::Arc;
@@ -25,6 +30,11 @@ const LEAST_RESERVE: u64 = 256 << 20;
 
 /// The most room a trim keeps for the next textures.
 const MOST_RESERVE: u64 = 1 << 30;
+
+/// The frames after which a store that lets textures go at once looks at
+/// the card's memory again while it keeps nothing, so what it lets go is
+/// judged by figures no older.
+pub(super) const FIGURES_FRAMES: u64 = 30;
 
 /// A texture of the store.
 #[derive(Debug)]
@@ -116,6 +126,9 @@ pub(super) struct Store {
     looked: u64,
     /// The figures of the last look; none before, or when there were none.
     figures: Option<Figures>,
+    /// Whether a texture whose users go is let go at once while the last
+    /// figures leave no room for it.
+    let_go: bool,
 }
 
 impl Store {
@@ -201,10 +214,33 @@ impl Store {
             .map(|stored| Arc::clone(&stored.hashes))
     }
 
-    /// Whether a trim in frame `frame` would look at the card's memory: a
-    /// texture is kept and the store was not looked at in that frame.
+    /// Whether a trim in frame `frame` would look at the card's memory: the
+    /// store was not looked at in that frame and a texture is kept, or the
+    /// store lets textures go at once and its last look is
+    /// [`FIGURES_FRAMES`] old.
     pub(super) fn due(&self, frame: u64) -> bool {
-        !self.kept.is_empty() && self.looked != frame + 1
+        self.looked != frame + 1
+            && (!self.kept.is_empty()
+                || (self.let_go && frame + 1 >= self.looked.saturating_add(FIGURES_FRAMES)))
+    }
+
+    /// The store, letting a texture whose users go go at once while the
+    /// last figures leave no room for it when `let_go`.
+    pub(super) const fn letting_go(&mut self, let_go: bool) {
+        self.let_go = let_go;
+    }
+
+    /// Whether a trim by `figures` would drop every texture kept now and
+    /// one more: the room in the blocks with the bytes going and those kept
+    /// short of what the use past the target and the reserve ask.
+    fn short(&self, figures: &Figures) -> bool {
+        let asked = (figures.used + figures.reserve()).saturating_sub(figures.target());
+        let going: u64 = self.going.iter().map(|going| going.bytes).sum();
+        figures
+            .free
+            .saturating_add(going)
+            .saturating_add(self.kept_bytes)
+            < asked
     }
 
     /// The figures of the last look at the card's memory.
@@ -214,7 +250,9 @@ impl Store {
 
     /// One user of `name`'s texture `levels` lets it go. With none left it
     /// is kept, last in line, if the host made it; else it leaves the
-    /// store.
+    /// store. A store that lets textures go at once has it go, counted, its
+    /// bytes going as of the last look, while that look's figures leave no
+    /// room for it ([`Store::short`]).
     pub(super) fn release(&mut self, name: Name, levels: &Arc<Levels>, counts: &Counts) {
         let Some(stored) = self
             .by_name
@@ -229,6 +267,23 @@ impl Store {
         }
         let Some(bytes) = stored.levels.bytes() else {
             self.by_name.remove(&name);
+            return;
+        };
+        if let Some(figures) = self
+            .figures
+            .filter(|figures| self.let_go && self.short(figures))
+        {
+            self.by_name.remove(&name);
+            self.going.push_back(Going {
+                started: figures.started,
+                frame: figures.frame,
+                bytes,
+            });
+            counts.add(Count::LetGo, 1);
+            counts.add(Count::LetGoBytes, bytes);
+            return;
+        }
+        let Some(stored) = self.by_name.get_mut(&name) else {
             return;
         };
         self.tick += 1;
