@@ -19,8 +19,8 @@ use super::screen::Screen;
 use super::sheets::Output;
 use super::status::{self, History, Sources};
 use super::told::{
-    Asked, Detail, Fed, Holds, KeptHeaps, Landings, Pacing, Passes, Queues, Rays, Relay, Scratch,
-    Sends, Staged, Standing, States, Sweep, Told, Watch,
+    Asked, Barriers, Detail, Fed, Holds, KeptHeaps, Landings, Pacing, Passes, Queues, Rays, Relay,
+    Scratch, Sends, Staged, Standing, States, Sweep, Told, Watch,
 };
 use crate::output::costs::{PARTS, Part};
 use crate::output::shapes::{Plane, Shapes};
@@ -100,6 +100,18 @@ pub(super) const fn told() -> Told {
         fed: Some(Fed {
             taken: 9_858.0,
             sent: 1_903.0,
+        }),
+        barriers: Some(Barriers {
+            calls: 655.0,
+            uav: 410.0,
+            transitions: 61.0,
+            aliasing: 0.0,
+            full: 23.0,
+            merged: 130.0,
+            dropped: 140.0,
+            recorded: 512.0,
+            after_state: 37.0,
+            gpu: Some((1.98, 0.31)),
         }),
         holds: Some(Holds { held: 14.0 }),
         standing: Some(Standing {

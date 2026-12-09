@@ -560,7 +560,8 @@ pub fn top<S: std::hash::BuildHasher>(
 /// spent longest on with their milliseconds, calls and share of the card
 /// time measured, and the lists started and lead-ins stamped, then the
 /// card's time by the game's queue; nothing in a second with none. The
-/// window of `RAVANA_CARD_TIMES_WINDOW` is followed first.
+/// window of `RAVANA_CARD_TIMES_WINDOW` is followed first. The time at the
+/// title's barriers goes to F3.
 #[expect(
     clippy::cast_precision_loss,
     reason = "a second's ticks, calls and frames are far below 2^52"
@@ -585,6 +586,12 @@ fn speak(frames: u64, _long: bool) {
     let ticks_in_a_ms = ticks_in_a_ms();
     let frames = frames.max(1) as f64;
     let [starts, lead_ins] = counted.map(|count| count as f64 / frames);
+    let stretch = |name: &str| {
+        totals
+            .get(name)
+            .map_or(0.0, |&(ticks, _)| ticks as f64 / ticks_in_a_ms / frames)
+    };
+    super::overlay::barrier_gpu_second(stretch(BETWEEN_BARRIERS), stretch(FIRST_BARRIERS));
     let rows: Vec<String> = top(&totals, TOLD)
         .into_iter()
         .map(|(name, ticks, calls)| {

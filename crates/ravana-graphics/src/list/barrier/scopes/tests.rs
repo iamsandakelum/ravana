@@ -171,6 +171,25 @@ fn entries_are_taken_by_their_values() {
     assert_eq!((read.full, read.dropped, read.any_access), (1, 2, 2));
 }
 
+/// Entries are counted by kind: a UAV write ordered without a layout
+/// change, a texture layout change, and the title's own full barrier.
+/// Other entries count as none of these.
+#[test]
+fn entries_are_counted_by_kind() {
+    let buffers = [
+        buffer([0x80, 0x80], [0x10, 0x10]),
+        buffer([0x80, 0x80], [0x80, 0x10]),
+        buffer([0x1, 0x1], [0, 0]),
+    ];
+    let textures = [
+        texture([0x80, 0x10], [0x10, 0x80], [3, 6]),
+        texture([0x80, 0x80], [0x10, 0x10], [3, 3]),
+    ];
+    let groups = [group(2, &buffers), group(1, &textures)];
+    let read = unsafe { read(2, groups.as_ptr()) };
+    assert_eq!((read.uav, read.transitions, read.full_entries), (2, 1, 1));
+}
+
 /// A call's groups: buffer and texture entries alike give their scopes, in
 /// order; no groups, too many, a group of no records or of an unknown kind
 /// is a full barrier.

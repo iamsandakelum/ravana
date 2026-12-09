@@ -232,6 +232,28 @@ pub struct Read {
     pub any_access: u64,
     /// Texture entries read.
     pub textures: u64,
+    /// Entries that order unordered-access writes and change no layout.
+    pub uav: u64,
+    /// Texture entries that change the layout.
+    pub transitions: u64,
+    /// The title's own full barriers among the entries.
+    pub full_entries: u64,
+}
+
+impl Read {
+    /// Counts the kind of one title entry of `scope`, a texture entry with
+    /// `layouts` before and after.
+    fn kind_of(&mut self, scope: Scope, layouts: Option<[u32; 2]>) {
+        if scope == FULL {
+            self.full_entries += 1;
+        } else if layouts.is_some_and(|[before, after]| before != after) {
+            self.transitions += 1;
+        } else if scope.access[0] != ACCESS_NO_ACCESS
+            && scope.access[0] & ACCESS_UNORDERED_ACCESS != 0
+        {
+            self.uav += 1;
+        }
+    }
 }
 
 impl Read {
@@ -318,16 +340,23 @@ unsafe fn read_into(
             BUFFERS => {
                 let at = std::ptr::with_exposed_provenance::<TitleBuffer>(group.records);
                 for record in unsafe { std::slice::from_raw_parts(at, records) } {
-                    read.take(Scope {
+                    let scope = Scope {
                         sync: record.sync,
                         access: record.access,
-                    });
+                    };
+                    read.kind_of(scope, None);
+                    read.take(scope);
                 }
             }
             TEXTURES => {
                 let at = std::ptr::with_exposed_provenance::<TitleTexture>(group.records);
                 for record in unsafe { std::slice::from_raw_parts(at, records) } {
                     read.textures += 1;
+                    let scope = Scope {
+                        sync: record.sync,
+                        access: record.access,
+                    };
+                    read.kind_of(scope, Some(record.layout));
                     match whole.as_deref_mut() {
                         Some(entries) => entries.push(*record),
                         None => read.take(Scope {
@@ -476,6 +505,7 @@ pub fn record(list: &ID3D12GraphicsCommandList7, scopes: &[Scope]) {
     if scopes.is_empty() {
         return;
     }
+    super::counts::count(super::counts::Counted::Recorded, 1);
     let barriers: Vec<D3D12_GLOBAL_BARRIER> = scopes
         .iter()
         .map(|scope| D3D12_GLOBAL_BARRIER {
@@ -535,8 +565,15 @@ fn tally(what: Counted, amount: u64) {
     COUNTS[what as usize].fetch_add(amount, Ordering::Relaxed);
 }
 
-/// Counts what a call came to.
+/// Counts what a call came to, in this module's line and in the title
+/// barrier counts of the barriers' per-frame line.
 pub fn counted(read: &Read) {
+    use super::counts::{Counted as Kind, count};
+    count(Kind::Calls, 1);
+    count(Kind::Uav, read.uav);
+    count(Kind::Transitions, read.transitions);
+    count(Kind::Full, read.full + read.full_entries);
+    count(Kind::Dropped, read.dropped);
     tally(Counted::Calls, 1);
     tally(
         Counted::Kept,
@@ -552,6 +589,7 @@ pub fn counted(read: &Read) {
 /// it, `RAVANA_MERGE_BARRIERS`.
 pub fn merged_call() {
     tally(Counted::Merged, 1);
+    super::counts::count(super::counts::Counted::Merged, 1);
 }
 
 /// Counts a wait for earlier work recorded, or a cache action passed over

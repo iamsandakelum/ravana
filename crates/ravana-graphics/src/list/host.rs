@@ -2403,8 +2403,15 @@ impl HostList {
     /// signature, pipeline, root arguments, buffer views, topology,
     /// viewports, scissors, blend factor, stencil reference and targets.
     /// The use is counted, not as work: a list given nothing else does
-    /// nothing on the card.
+    /// nothing on the card. Held title barriers released here, before any
+    /// work, are counted.
     pub fn state_list(&self) -> &ID3D12GraphicsCommandList {
+        if self.uses.holding.load(Ordering::Relaxed) {
+            crate::list::barrier::counts::count(
+                crate::list::barrier::counts::Counted::AfterState,
+                1,
+            );
+        }
         set_on(&self.list, &self.uses)
     }
 
