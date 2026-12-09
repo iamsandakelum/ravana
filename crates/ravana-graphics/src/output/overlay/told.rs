@@ -10,7 +10,8 @@
 //! the write watch's kernel calls outside the submissions' queries with the
 //! caller that took most, the heap buffer passes, the read-back objects'
 //! landings, the relay's and the sweep's waits, the room's sweeps and the
-//! kept heaps made and let go; each set written
+//! kept heaps made and let go, and the console instructions emulated for
+//! the game; each set written
 //! whole by the line that counts it, a few stores once a second, and read
 //! whole by the overlay's thread. The ray-tracing structures' counts and
 //! the workers a hold of the title added are read where they are kept,
@@ -141,6 +142,18 @@ pub fn heaps_second(made: u64, gone: u64) {
 /// The levels streamed textures are asked below the game's choice and the
 /// mebibytes their drop earned.
 static DETAIL: Whole<2> = Whole::new();
+
+/// Console instructions emulated for the game, per frame: faults and
+/// handler milliseconds.
+static CONSOLE: Whole<2> = Whole::new();
+
+/// Takes the console instructions emulated per frame: `faults` and the
+/// handler's `milliseconds`.
+pub fn console_second(faults: f64, milliseconds: f64) {
+    if super::figures_shown() {
+        CONSOLE.write(&[faults, milliseconds]);
+    }
+}
 
 /// Takes the questions asked ahead of submissions, a frame: the spans that
 /// stood as `covered`, those asked `there`, and the milliseconds `waited`
@@ -505,6 +518,15 @@ pub(super) struct Relay {
     pub to_free: f64,
 }
 
+/// Console instructions emulated for the game, per frame.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct Console {
+    /// The faults handled.
+    pub faults: f64,
+    /// The handler's milliseconds.
+    pub ms: f64,
+}
+
 /// What the lines told and the counters kept give the panels, each part
 /// once told.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -543,6 +565,8 @@ pub(super) struct Told {
     pub states: Option<States>,
     /// The streamed textures' levels below the game's choice.
     pub detail: Option<Detail>,
+    /// The console instructions emulated for the game.
+    pub console: Option<Console>,
     /// The ray-tracing structures, while host structures are built.
     pub rays: Option<Rays>,
     /// The workers a hold of the title added, running now.
@@ -618,6 +642,7 @@ pub(super) fn gather() -> Told {
         detail: DETAIL
             .read()
             .map(|[below, earned]| Detail { below, earned }),
+        console: CONSOLE.read().map(|[faults, ms]| Console { faults, ms }),
         rays: rays(),
         workers: crate::pipeline::build_queue::hold_workers(),
         second_queue: crate::host::made().is_some_and(crate::host::Host::has_second),
