@@ -117,6 +117,30 @@ fn key_words(number: i32) -> String {
     crate::remap::keys_of(number).unwrap_or_else(|| format!("picture {number}"))
 }
 
+/// The styles prompts' tokens asked for, each logged once.
+static STYLES: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// The most styles logged.
+const STYLES_TOLD: usize = 16;
+
+/// Logs the first prompt token of each style `style`, for the input
+/// `input`, whatever the switch: which styles ask for a long press is not
+/// known yet, and a run that shows them tells it.
+pub(crate) fn style(style: &str, input: Option<u32>) {
+    let mut seen = STYLES.lock().unwrap_or_else(PoisonError::into_inner);
+    if seen.len() >= STYLES_TOLD || seen.iter().any(|known| known == style) {
+        return;
+    }
+    seen.push(style.to_owned());
+    drop(seen);
+    tracing::info!(
+        target: "prompts",
+        style,
+        input = %input_words(input),
+        "a prompt's token names its style"
+    );
+}
+
 /// The game's input of `hash`, in words: its name when prompts know it.
 fn input_words(hash: Option<u32>) -> String {
     match hash {

@@ -494,12 +494,27 @@ unsafe extern "system" fn read_token_into(reader: u64, token: *const u8, list: *
     };
     let read = unsafe { (named.read_token)(reader, token, list) };
     let input = if device::current() == Device::Keyboard {
-        token_input(&unsafe { read_token(token) })
+        let text = unsafe { read_token(token) };
+        let input = token_input(&text);
+        if let Some(style) = token_style(&text) {
+            trace::style(style, input);
+        }
+        input
     } else {
         None
     };
     TOKEN.with(|noted| noted.set((list.addr(), input)));
     read
+}
+
+/// The style a prompt's text token asks for, the value of `PromptStyle=`
+/// among its modifiers, before the next `,`, `|`, `~` or the text's end;
+/// `None` when it names none.
+pub(crate) fn token_style(token: &[u8]) -> Option<&str> {
+    let text = std::str::from_utf8(token.split(|&byte| byte == 0).next()?).ok()?;
+    let (_, after) = text.split_once("PromptStyle=")?;
+    let end = after.find([',', '|', '~']).unwrap_or(after.len());
+    after.get(..end).filter(|style| !style.is_empty())
 }
 
 impl Named {
@@ -758,8 +773,22 @@ fn install_named(base: usize, named: &NamedSites) {
 
 #[cfg(test)]
 mod tests {
-    use super::{InMemory, address_text, token_input};
+    use super::{InMemory, address_text, token_input, token_style};
     use ravana_title::sites::name_hash;
+
+    /// A token's style is the value of `PromptStyle=` among its modifiers;
+    /// a token without one names none.
+    #[test]
+    fn tokens_name_their_style() {
+        assert_eq!(
+            token_style(b"~INPUT_ENTER|PromptStyle=2,Device=1~"),
+            Some("2")
+        );
+        assert_eq!(token_style(b"~INPUT_JUMP|Hint,PromptStyle=5~"), Some("5"));
+        assert_eq!(token_style(b"INPUT_JUMP|PromptStyle=3\0rest"), Some("3"));
+        assert_eq!(token_style(b"~INPUT_ENTER~"), None);
+        assert_eq!(token_style(b"~INPUT_ENTER|PromptStyle=~"), None);
+    }
 
     /// A token names a game input by its name or its hash in hexadecimal,
     /// with or without a `~` before it and modifiers after it; any other
