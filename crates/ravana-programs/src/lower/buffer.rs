@@ -15,7 +15,7 @@ use crate::front::ir::Op;
 use crate::isa::effects::Register;
 use crate::isa::fields::{Field, Memory, NULL};
 use crate::native::ResourceKind;
-use crate::trace::{Role, Source};
+use crate::trace::{Base, Role, Source};
 
 /// Why a buffer access to the local data share or with tfe is refused.
 const LDS_OR_TFE: &str = "a buffer access to LDS or with tfe";
@@ -413,7 +413,10 @@ impl<'a> Attempt<'a> {
     /// by its sign for a signed format. A stored channel the program's
     /// float work made, a float value's bits or a float-made dword, or a
     /// half of float halves going to a float format, is stored as 0 where
-    /// it is a NaN or an infinity and the switches scrub them.
+    /// it is a NaN or an infinity and the switches scrub them. At the
+    /// program's view of one unsigned 32-bit channel, as
+    /// [`Attempt::word_view_at`] finds it, 32-bit channels go as integers,
+    /// bit for bit.
     ///
     /// # Errors
     ///
@@ -442,7 +445,13 @@ impl<'a> Attempt<'a> {
             return Err(TYPED_LOAD_AT);
         }
         let unordered = access.store || kind == Some(ResourceKind::Uav);
-        let resource = self.resource(source, Need::Typed { unordered })?;
+        let word = !access.d16 && self.word_view_at(source, kind);
+        let (need, channel) = if word {
+            (Need::TypedWord { unordered }, self.out.types.int)
+        } else {
+            (Need::Typed { unordered }, self.out.types.float)
+        };
+        let resource = self.resource(source, need)?;
         let index = match (memory.flags.idxen, memory.address[0]) {
             (true, Some(field)) => self.dword(op, field, 0)?,
             (true, None) => return Err(UNREAD),
@@ -456,22 +465,24 @@ impl<'a> Attempt<'a> {
         let integer = format.map(|word| self.format_kind(word));
         if access.store {
             let mut channels = Vec::with_capacity(4);
-            for channel in 0..4 {
-                let value = if access.d16 {
-                    let dword = self.dword(op, data, channel / 2)?;
+            for place in 0..4 {
+                let value = if word {
+                    self.dword(op, data, place)?
+                } else if access.d16 {
+                    let dword = self.dword(op, data, place / 2)?;
                     let scrub =
-                        self.switches.nan_scrub && self.half_floats_made(op, data, channel / 2);
-                    self.stored_half(dword, (channel & 1 == 1, scrub), integer)
+                        self.switches.nan_scrub && self.half_floats_made(op, data, place / 2);
+                    self.stored_half(dword, (place & 1 == 1, scrub), integer)
                 } else {
-                    let bits = self.dword(op, data, channel)?;
-                    let bits = self.stored_dword(op, data, channel, bits);
+                    let bits = self.dword(op, data, place)?;
+                    let bits = self.stored_dword(op, data, place, bits);
                     self.float_of(bits)
                 };
                 channels.push(value);
             }
             let guard = self.guard()?;
             self.guarded(guard, |attempt| {
-                attempt.store_typed(resource.handle, index, &channels);
+                attempt.store_typed(resource.handle, index, &channels, channel);
             });
             return Ok(());
         }
@@ -479,10 +490,14 @@ impl<'a> Attempt<'a> {
             return Err(name);
         };
         let guard = self.guard()?;
-        let element = self.load_typed(resource.handle, index);
+        let element = self.load_typed(resource.handle, index, channel);
         let mut words = Vec::new();
-        for channel in 0..u32::from(access.count) {
-            let float = self.out.module.extract(self.current, element, channel);
+        for place in 0..u32::from(access.count) {
+            let float = self.out.module.extract(self.current, element, place);
+            if word {
+                words.push(float);
+                continue;
+            }
             let bits = self.bits_of(float);
             words.push(if access.d16 {
                 self.loaded_half(float, bits, integer)
@@ -507,6 +522,29 @@ impl<'a> Attempt<'a> {
             self.write_vgpr(op, Register::vector(register), word, guard);
         }
         Ok(())
+    }
+
+    /// Whether the typed access through the view `source` names, used as
+    /// `kind`, goes through the program's view of one unsigned 32-bit
+    /// channel: a view for writing whose descriptor lies at the table's
+    /// dword the lowering's modes name, in the table whose start the
+    /// user-data dword they name holds.
+    fn word_view_at(&self, source: &Source, kind: Option<ResourceKind>) -> bool {
+        let (Some((user_data, dword)), Source::Loaded { load, first }) =
+            (self.modes.word_view, source)
+        else {
+            return false;
+        };
+        let Some((Base::Parameter(place), byte)) = self.entry_of(*load, *first) else {
+            return false;
+        };
+        kind == Some(ResourceKind::Uav)
+            && byte == 4 * dword
+            && self
+                .native
+                .layout
+                .get(place)
+                .is_some_and(|parameter| parameter.user_data == user_data)
     }
 
     /// Whether the host's view `word` says is of an integer format, and of
@@ -620,14 +658,20 @@ impl<'a> Attempt<'a> {
         Ok(())
     }
 
-    /// The four float channels of the element at `index` of the typed
-    /// buffer `handle`, loaded in the current block.
-    fn load_typed(&mut self, handle: dxil::Value, index: dxil::Value) -> dxil::Value {
+    /// The four channels of type `channel`, floats or integers, of the
+    /// element at `index` of the typed buffer `handle`, loaded in the
+    /// current block.
+    fn load_typed(
+        &mut self,
+        handle: dxil::Value,
+        index: dxil::Value,
+        channel: dxil::Type,
+    ) -> dxil::Value {
         let types = self.out.types;
-        let element = self.out.module.result_type(types.float);
+        let element = self.out.module.result_type(channel);
         let function = self.out.module.operation(
             Operation::BufferLoad,
-            types.float,
+            channel,
             element,
             &[types.handle, types.int, types.int],
         );
@@ -640,22 +684,30 @@ impl<'a> Attempt<'a> {
         )
     }
 
-    /// Stores the four float `channels` as the element at `index` of the
-    /// typed buffer `handle`, in the current block.
-    fn store_typed(&mut self, handle: dxil::Value, index: dxil::Value, channels: &[dxil::Value]) {
+    /// Stores the four `channels` of type `channel`, floats or integers,
+    /// as the element at `index` of the typed buffer `handle`, every
+    /// channel in the write mask as a typed store needs, in the current
+    /// block.
+    fn store_typed(
+        &mut self,
+        handle: dxil::Value,
+        index: dxil::Value,
+        channels: &[dxil::Value],
+        channel: dxil::Type,
+    ) {
         let types = self.out.types;
         let function = self.out.module.operation(
             Operation::BufferStore,
-            types.float,
+            channel,
             types.void,
             &[
                 types.handle,
                 types.int,
                 types.int,
-                types.float,
-                types.float,
-                types.float,
-                types.float,
+                channel,
+                channel,
+                channel,
+                channel,
                 types.byte,
             ],
         );

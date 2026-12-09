@@ -166,6 +166,7 @@ mod waterfall_tests;
 mod weights;
 #[cfg(test)]
 mod widen_tests;
+pub(crate) mod word_views;
 mod zero_sign;
 
 use std::collections::{BTreeMap, BTreeSet};

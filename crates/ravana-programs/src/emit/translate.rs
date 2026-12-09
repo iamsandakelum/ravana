@@ -24,6 +24,7 @@ use crate::emit::switches::LadderSwitches;
 use crate::front::FrontError;
 use crate::lift::{self, Lift, Lifted, Outcome};
 use crate::lower::options::{HostFacts, LowerModes, LowerSwitches, NodeTests};
+use crate::lower::word_views::word_view;
 use crate::lower::{LowerInput, LowerOutput, Refusal, lower};
 use crate::native::{self, Stage};
 use crate::prepare::{Prepared, prepare, prepare_form};
@@ -194,7 +195,10 @@ pub fn translate_lifted(
                 digest: container.digest,
                 key: lift::key(data),
                 accc_only: container.part(Tag::DXIL).is_none(),
-                modes: LowerModes::default(),
+                modes: LowerModes {
+                    word_view: word_view(lift::key(data)),
+                    ..LowerModes::default()
+                },
             };
             let mut kept = None;
             if lift == Lift::On {

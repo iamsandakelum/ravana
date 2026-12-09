@@ -128,6 +128,12 @@ pub(super) enum Need {
         /// Whether the access writes, or the view is one for writing.
         unordered: bool,
     },
+    /// Elements of a view of one unsigned 32-bit channel, as integers,
+    /// written as well as read when `unordered`.
+    TypedWord {
+        /// Whether the access writes, or the view is one for writing.
+        unordered: bool,
+    },
     /// Texels of a texture of the kind code `kind`, as `element`, written
     /// as well as read when `unordered`.
     Texture {
@@ -563,7 +569,10 @@ impl<'a> Attempt<'a> {
             && match need {
                 Need::Raw { .. } => true,
                 Need::Constant => self.heap_loaded(load),
-                Need::Typed { .. } | Need::Texture { .. } | Need::Structured { .. } => false,
+                Need::Typed { .. }
+                | Need::TypedWord { .. }
+                | Need::Texture { .. }
+                | Need::Structured { .. } => false,
             };
         let access = HeapAccess {
             sampler: false,
@@ -775,6 +784,11 @@ impl<'a> Attempt<'a> {
             Need::Typed { unordered: true } => [
                 properties::TYPED_BUFFER | properties::WRITABLE,
                 properties::FOUR_FLOATS,
+            ],
+            Need::TypedWord { unordered: false } => [properties::TYPED_BUFFER, properties::ONE_U32],
+            Need::TypedWord { unordered: true } => [
+                properties::TYPED_BUFFER | properties::WRITABLE,
+                properties::ONE_U32,
             ],
             Need::Texture {
                 kind,
