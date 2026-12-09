@@ -365,7 +365,8 @@ impl Host {
     /// slots its view heaps show of a title heap too large for it, the
     /// first title slot whose reads programs report with
     /// `RAVANA_PAST_READS=1`, the raw twins' base, whether tables are read
-    /// through lists, `RAVANA_TABLE_LISTS`, and whether it is an AMD card.
+    /// through lists, `RAVANA_TABLE_LISTS`, whether it is an AMD card, and
+    /// whether programs report their events, `RAVANA_SHADER_EVENTS=1`.
     pub fn facts(&self) -> HostFacts {
         HostFacts {
             null_slot: self.views.null_slot(),
@@ -376,6 +377,7 @@ impl Host {
             widest_wave: self.widest,
             table_lists: crate::descriptor::staged::lists_on(),
             amd: self.amd(),
+            events: crate::draw::shader_events::on(),
         }
     }
 

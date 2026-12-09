@@ -14,7 +14,7 @@
 
 use super::alike::Alike;
 use super::attempt::{Attempt, Form};
-use super::halves::{HALF_FIRST_LANE, LOCAL_WRITE};
+use super::halves::{HALF_FIRST_LANE, LOCAL_WRITE, WIDE};
 use super::options::AmdForms;
 use super::scalar::field;
 use crate::dxil::op::Operation;
@@ -407,8 +407,10 @@ impl Attempt<'_> {
     }
 
     /// Lowers `v_writelane_b32`: source 0 in the console lane source 1
-    /// names, its index taken modulo the console wave, the destination's
-    /// old value in the others, without a guard.
+    /// names, its index taken modulo the console wave, 64 lanes for a
+    /// program in waves of 64 whether its lanes are laid out for 64 or
+    /// run in halves, the destination's old value in the others, without
+    /// a guard.
     ///
     /// # Errors
     ///
@@ -424,7 +426,8 @@ impl Attempt<'_> {
         }
         let value = self.dword(op, field(op, 0)?, 0)?;
         let lane = self.dword(op, field(op, 1)?, 0)?;
-        let lane = self.masked(lane, self.wave - 1);
+        let lanes = if self.ir.wave64 { WIDE } else { self.wave };
+        let lane = self.masked(lane, lanes - 1);
         let own = self.console_lane();
         let here = self.compare(Predicate::Eq, own, lane);
         let register = Register::vector(u16::from(register));

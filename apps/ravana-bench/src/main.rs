@@ -7,8 +7,9 @@
 //! `[reference cache]`, or with the programs the exact forms work follows
 //! listed in a folder, `--exact <folder>`, the translations told a capped
 //! card's view heap as a game run's are with `--capped`, and reporting the
-//! views they pick past its title slots with `--reports` besides, and told
-//! of an RDNA card's waves of up to 64 lanes and float forms with `--rdna`;
+//! views they pick past its title slots with `--reports` besides and their
+//! events with `--events`, and told of an RDNA card's waves of up to 64
+//! lanes and float forms with `--rdna`;
 //! `ravana-bench lift <game folder>`, the programs the lift lists
 //! translated with it and without;
 //! `ravana-bench pack <game folder>`, the graphics pipelines the pipeline
@@ -63,7 +64,8 @@ use std::process::ExitCode;
 /// Runs the benchmark named on the command line; with `--capped` anywhere
 /// on it, translations are told a capped card's view heap, and with
 /// `--reports` besides, they report the views they pick past its title
-/// slots as a game run's do with `RAVANA_PAST_READS=1`; with `--rdna`
+/// slots as a game run's do with `RAVANA_PAST_READS=1`, and with
+/// `--events` their events as with `RAVANA_SHADER_EVENTS=1`; with `--rdna`
 /// anywhere, they are told of an RDNA card.
 fn main() -> ExitCode {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
@@ -73,8 +75,9 @@ fn main() -> ExitCode {
     }
     if args.iter().any(|arg| arg == "--capped") {
         let reports = args.iter().any(|arg| arg == "--reports");
-        args.retain(|arg| arg != "--capped" && arg != "--reports");
-        lowering::tell_capped(reports);
+        let events = args.iter().any(|arg| arg == "--events");
+        args.retain(|arg| arg != "--capped" && arg != "--reports" && arg != "--events");
+        lowering::tell_capped(reports, events);
     }
     let outcome = match args.first().map(String::as_str) {
         Some("memory") if args.get(1).map(String::as_str) == Some("frame") => tracking::run(),
@@ -110,7 +113,7 @@ fn main() -> ExitCode {
         Some("shot") => outside::shot(&args[1..]),
         _ => {
             eprintln!(
-                "usage: ravana-bench memory [frame] | ravana-bench guards | ravana-bench corpus <game folder> [reference cache | --exact <folder>] [--capped [--reports]] | ravana-bench lift <game folder> | ravana-bench fuzz <game folder> | ravana-bench probe <folder> | ravana-bench shots <kind> <baseline folder> <candidate folder> [options] | ravana-bench frames --window <from>-<to> <run folder>... | ravana-bench flicker <folder>... [--area x,y,width,height] | ravana-bench join <game folder> <spec cache folder> <out.csv> <spec log>... | ravana-bench count <game folder> <spec cache folder> <out folder> <spec log>... [--heavy <ranking>] | ravana-bench sample <out.csv> <seconds> <stop file> <ids file> | ravana-bench shot <out.png> <Windows process id>"
+                "usage: ravana-bench memory [frame] | ravana-bench guards | ravana-bench corpus <game folder> [reference cache | --exact <folder>] [--capped [--reports] [--events]] | ravana-bench lift <game folder> | ravana-bench fuzz <game folder> | ravana-bench probe <folder> | ravana-bench shots <kind> <baseline folder> <candidate folder> [options] | ravana-bench frames --window <from>-<to> <run folder>... | ravana-bench flicker <folder>... [--area x,y,width,height] | ravana-bench join <game folder> <spec cache folder> <out.csv> <spec log>... | ravana-bench count <game folder> <spec cache folder> <out folder> <spec log>... [--heavy <ranking>] | ravana-bench sample <out.csv> <seconds> <stop file> <ids file> | ravana-bench shot <out.png> <Windows process id>"
             );
             return ExitCode::FAILURE;
         }

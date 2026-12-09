@@ -282,6 +282,14 @@ pub trait Heaps: Copies {
     fn null_slot(&self) -> Option<u32> {
         None
     }
+    /// Why the descriptor at dword `dword` of the table from title `handle`
+    /// shows the null view, as [`super::null_reads`] names the reasons:
+    /// read from PC slot `pc_slot` where the table was made afresh or
+    /// listed, or where it lies with none; 0 for one that shows a view, or
+    /// where no reasons are kept.
+    fn null_read(&self, _handle: u64, _dword: u32, _pc_slot: Option<u32>) -> u8 {
+        0
+    }
     /// Makes `table` afresh in scratch slots of the PC heap of the view
     /// heap bound, its entries readied: the byte offset of its first slot
     /// from the heap's start, in the title's descriptor size; none when no
@@ -862,7 +870,7 @@ fn tables(
         super::mesh_records::tabled(&stage.shader.short, *handle, slot);
         let (through_list, through_table) = reads_of(stage, u32::from(slot.slot));
         if through_list {
-            let table_words = list_of(slot, *handle, stores, heaps)?;
+            let table_words = list_of(slot, (*handle, stores), heaps, &stage.shader.short)?;
             let place = u32::try_from(words.len()).ok()?;
             made.lists
                 .push((u32::from(slot.slot), place.checked_mul(DESCRIPTOR_BYTES)?));
@@ -975,11 +983,13 @@ fn reads_of(stage: &StageBinding, slot: u32) -> (bool, bool) {
 /// gives it for a stage that `stores` or not, a word for each descriptor up
 /// to the last its bindings declare, those a list reads; none, said once,
 /// when it cannot be had, as no scratch slot is free for a view it makes.
+/// With `RAVANA_NULL_READS=1`, each entry the stage's program `short`
+/// reads that shows the null view is noted by why.
 fn list_of(
     slot: &SlotPlan,
-    handle: u64,
-    stores: bool,
+    (handle, stores): (u64, bool),
     heaps: &mut dyn Heaps,
+    short: &str,
 ) -> Option<Arc<[u32]>> {
     let count = slot.highest / DESCRIPTOR_DWORDS + 1;
     let table = Fresh {
@@ -993,7 +1003,65 @@ fn list_of(
     if list.is_none() && !UNLISTED_SAID.swap(true, Ordering::Relaxed) {
         tracing::warn!(target: "d3d12", count, "a call whose table's list cannot be had is dropped; such calls are counted by program each second they are");
     }
+    if let Some(words) = list.as_deref()
+        && super::null_reads::on()
+    {
+        for entry in &slot.entries {
+            let number = usize::try_from(entry.offset / DESCRIPTOR_DWORDS).unwrap_or(usize::MAX);
+            let why = words.get(number).map_or(super::null_reads::PAST, |&word| {
+                heaps.null_read(handle, entry.offset, Some(word))
+            });
+            let at = handle.saturating_add(u64::from(entry.offset) * 4);
+            super::null_reads::note(short, (slot.slot, entry.offset), at, why);
+        }
+    }
     list
+}
+
+/// Notes, with `RAVANA_NULL_READS=1`, each entry `stage`'s program reads
+/// of its tables made afresh, mirrored or read as the null slot that shows
+/// the null view, by why, as `heaps` tells it, the tables made as `made`
+/// says in the view heap `bound`. Tables read only through their lists are
+/// noted where their lists are taken.
+fn note_null_reads(
+    stage: &StageBinding,
+    inputs: &Inputs<'_>,
+    (bound, made): (Option<BoundHeap>, &Made),
+    heaps: &dyn Heaps,
+) {
+    if !super::null_reads::on() {
+        return;
+    }
+    let mirrored = heaps.mirrored();
+    for slot in &stage.plan.slots {
+        let root_slot = u32::from(slot.slot);
+        let Root::Table(handle) = root(inputs.roots, root_slot) else {
+            continue;
+        };
+        if reads_of(stage, root_slot) == (true, false) {
+            continue;
+        }
+        let first = made
+            .fresh
+            .as_slice()
+            .iter()
+            .find(|&&(at, _)| at == root_slot)
+            .map(|&(_, offset)| offset / DESCRIPTOR_BYTES);
+        let table = table_of(slot, *handle, inputs.roots, bound, mirrored);
+        for entry in &slot.entries {
+            let number = entry.offset / DESCRIPTOR_DWORDS;
+            let why = match (&table, first) {
+                (Table::Mirrored, _) => heaps.null_read(*handle, entry.offset, None),
+                (Table::Fresh { .. }, Some(first)) => {
+                    heaps.null_read(*handle, entry.offset, Some(first + number))
+                }
+                (Table::Null, _) => super::null_reads::PAST,
+                _ => continue,
+            };
+            let at = handle.saturating_add(u64::from(entry.offset) * 4);
+            super::null_reads::note(&stage.shader.short, (slot.slot, entry.offset), at, why);
+        }
+    }
 }
 
 /// Binds the stage `stage` from `inputs`, the bound heaps being `bound`:
@@ -1031,6 +1099,7 @@ fn bind_stage_parts(
     let Some(made) = tables(stage, inputs, (bound, &mut *heaps), &mut laps) else {
         return false;
     };
+    note_null_reads(stage, inputs, (bound[0], &made), &*heaps);
     let memory = if reads_memory(stage) {
         let ready = ready_memory(stage, inputs, heaps, host);
         if ready.is_none() {

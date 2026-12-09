@@ -56,6 +56,10 @@ static DYNAMIC_SLOTS: Number = Number::new("RAVANA_DYNAMIC_SLOTS");
 /// past the title slots its heaps keep, `RAVANA_PAST_READS`, only with 1.
 static PAST_READS: Flag = Flag::new("RAVANA_PAST_READS", Rule::OnlyIfOne);
 
+/// Whether translated programs report their events, as the runtime's do
+/// with `RAVANA_SHADER_EVENTS`, only with 1.
+static SHADER_EVENTS: Flag = Flag::new("RAVANA_SHADER_EVENTS", Rule::OnlyIfOne);
+
 /// Whether an AMD card's view heap is held to the views NVIDIA's take, as
 /// the runtime holds it: on unless `0`.
 static AMD_CAPPED: Flag = Flag::new("RAVANA_AMD_CAPPED_VIEWS", Rule::OnUnlessZero);
@@ -135,8 +139,9 @@ pub(crate) fn fingerprint_on(gpu: Option<&Gpu>) -> String {
 /// heap shows of a title heap too large for it, with the scratch slots
 /// `RAVANA_DYNAMIC_SLOTS` asks for, as the runtime lays its heaps out;
 /// with `RAVANA_PAST_READS=1` the first title slot whose reads programs
-/// report; and tables read through lists unless `RAVANA_TABLE_LISTS` is 0,
-/// as the runtime reads them.
+/// report; tables read through lists unless `RAVANA_TABLE_LISTS` is 0, as
+/// the runtime reads them; and with `RAVANA_SHADER_EVENTS=1` that programs
+/// report their events.
 fn host_facts(gpu: &Gpu) -> HostFacts {
     let capabilities = device_capabilities(gpu.device());
     let vendor = gpu.vendor().ok();
@@ -176,6 +181,7 @@ fn host_facts(gpu: &Gpu) -> HostFacts {
         widest_wave: host_wave(lanes, switch("RAVANA_HOST_WAVE").as_deref()),
         table_lists: switch("RAVANA_TABLE_LISTS").as_deref() != Some("0"),
         amd,
+        events: SHADER_EVENTS.on(),
     }
 }
 

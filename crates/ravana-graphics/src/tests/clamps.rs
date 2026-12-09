@@ -35,6 +35,7 @@ fn passes_close_on_writes_alone() {
                 &recording,
                 &mut list.scratch,
                 (arguments.gpu, offset, DRAW, writes),
+                &mut || {},
             )
             .unwrap();
         at

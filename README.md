@@ -1,3 +1,8 @@
+> [!IMPORTANT]
+> **The goal:** 30+ real, native frames per second on GPUs with 8 GB of VRAM, with no frame generation doing the heavy lifting. Every frame you see should be one the game actually rendered. Alongside that, Ravana aims for far leaner use of VRAM and RAM, so an 8 GB laptop GPU still has room to breathe, and it keeps improving from there. Ravana is the work of one person, built over many sleepless nights.
+>
+> **Always download from [Releases](https://github.com/iamsandakelum/ravana/releases), and that goes for the source code too.** Releases are builds that have been checked end to end. The main branch is my workbench: experiments land there every day, some of them half-finished. I break things there on purpose, so they don't break on your PC. Better be safe.
+
 <div align="center">
 
 <picture>
@@ -38,6 +43,8 @@ game's own code on your PC.
 <img alt="AMD Radeon Anti-Lag 2, in testing" src="https://img.shields.io/badge/AMD%20Radeon%20Anti--Lag%202-in%20testing-ED1C24?style=flat-square&logo=amd&logoColor=white">
 <img alt="AMD Ryzen X3D, fast-core threads on the cache die, in testing" src="https://img.shields.io/badge/Ryzen%20X3D-cache%20die%20threads%20%C2%B7%20in%20testing-ED1C24?style=flat-square&logo=amd&logoColor=white">
 <img alt="NVIDIA Reflex, planned" src="https://img.shields.io/badge/NVIDIA%20Reflex-planned-6E7681?style=flat-square&logo=nvidia&logoColor=white">
+<img alt="Native DualSense, DualSense Edge and DualShock 4 over USB and Bluetooth, planned" src="https://img.shields.io/badge/DualSense%20%C2%B7%20DualSense%20Edge%20%C2%B7%20DualShock%204-native%20HID%20%C2%B7%20USB%20%26%20Bluetooth%20%C2%B7%20planned-6E7681?style=flat-square&logo=playstation&logoColor=white">
+<img alt="DualSense rumble, lightbar and adaptive triggers, planned" src="https://img.shields.io/badge/DualSense-rumble%20%C2%B7%20lightbar%20%C2%B7%20adaptive%20triggers%20%C2%B7%20planned-6E7681?style=flat-square&logo=playstation&logoColor=white">
 
 <b><a href="#getting-started">Get started</a></b> ·
 <a href="#what-you-need">What you need</a> ·
@@ -295,22 +302,21 @@ Before play, Ravana prepares the game:
 
 Other pipelines are built in the background during play. A warm-up you stop resumes where it stopped.
 
+One row of workers follows the step at hand: the workers busy, the count done, the rate and the time left. On a narrow console the rate and the time left give way first.
+
 ```text
 ╭──────────────────────────────────────────────────────────────────────────────╮
 │ RAVANA 0.3.0-beta1 · warming pipelines               1.0.2.1 · Xbox Series X │
 ├──────────────────────────────────────────────────────────────────────────────┤
 │ graphics  NVIDIA GeForce RTX 5070 Laptop GPU · driver 621.47                 │
 ├──────────────────────────────────────────────────────────────────────────────┤
-│ ● shaders     ━━━━━━━━━━━━────────── 14,207 of 26,503 translated · 202/s     │
+│ √ shaders     ━━━━━━━━━━━━━━━━━━━━━━ 26,503 translated in 1:05               │
 │ √ book        ━━━━━━━━━━━━━━━━━━━━━━ 46.1 MiB read in 0.4 s                  │
-│ ● pipelines   ━━━━━━━━━━╸─────────── 1,186 of 2,526 built · 6/s · 46%        │
+│ ● pipelines   ━━━━━━━━━━━━━━━━━━━━━╸ 7,674 ready · 1,200 of 1,510 built      │
 ├──────────────────────────────────────────────────────────────────────────────┤
-│ translated 14,207 of 26,503 · 202 a second · about 1:00 left                 │
-│ translators ■■■■■■■■■■■■■■■■■■■■■■■■□□□□□□□□  24 of 32 busy                  │
-│ built 1,186 · queued 1,324 · refused 0 · set aside 0                         │
-│ workers ■■■■■■■■■■■■■■■■  16 of 16 building · 13.9 GiB of commit left        │
+│ ● building    ■■■■■■■■■■■■           24 of 24 busy · 1,200 of 1,510 built    │
 ├──────────────────────────────────────────────────────────────────────────────┤
-│ 4:18 elapsed · about 3:51 left      Ctrl+C here stops; the next warm goes on │
+│ 4:18 elapsed                        Ctrl+C here stops; the next warm goes on │
 ├──────────────────────────────────────────────────────────────────────────────┤
 │ Released under GPL-3.0 license                      Made with ♥ in Sri Lanka │
 ╰──────────────────────────────────────────────────────────────────────────────╯
@@ -358,7 +364,7 @@ The run panel shows the frame rate, memory, pipelines, streaming and start-up ev
 | <kbd>F1</kbd> | Frame counter. While frame generation runs, it also shows the displayed frame rate. |
 | <kbd>F2</kbd> | Full panel: frame rate and what limits it, picture settings, GPU, memory, CPU and history graphs |
 | <kbd>F3</kbd> | Extended figures: frame-time breakdown, GPU clock, temperature and power (NVIDIA only), VRAM use, submission thread, uploads, draws and ray-tracing work |
-| <kbd>F4</kbd> | Settings menu. On a controller, press both sticks. |
+| <kbd>F4</kbd> | Settings menu. On a controller, press View and Menu together. |
 | <kbd>F9</kbd> | Release or capture the mouse |
 
 These keys never reach the game. Panel text follows Windows' display scaling, and `[overlay] size` adjusts it. <kbd>Alt</kbd>+<kbd>F4</kbd> still closes the game.
@@ -385,7 +391,7 @@ Each row shows when a change applies. **LIVE** applies at once, **AT RESET** whe
 | Change the value | <kbd>←</kbd> <kbd>→</kbd> or <kbd>Enter</kbd> | D-pad left and right, or A |
 | Change page | <kbd>Q</kbd> <kbd>E</kbd>, or <kbd>Tab</kbd> and <kbd>Shift</kbd>+<kbd>Tab</kbd> | LB and RB |
 | Search all pages | <kbd>/</kbd>, then type | Y, then type on the keyboard |
-| Close | <kbd>Esc</kbd> or <kbd>F4</kbd> | B, Menu, or both sticks |
+| Close | <kbd>Esc</kbd> or <kbd>F4</kbd> | B, Menu, or View and Menu together |
 
 With the mouse, click a row, the arrows beside a value, or a tab. The wheel scrolls.
 
@@ -414,6 +420,7 @@ Xbox controllers work as on the console. Up to four controllers and the keyboard
 - On-screen prompts show your keys in the game's icon style. They switch to controller buttons as soon as you use a controller.
 - The mouse pushes the right stick, so the game's stick puzzles answer to it, and in menus it scrolls and turns previews. `RAVANA_MOUSE_CAMERA=1` makes it turn the camera one to one instead.
 - In menus, <kbd>Enter</kbd> or a left click accepts, <kbd>Esc</kbd>, <kbd>Backspace</kbd> or a right click goes back, and the wheel scrolls. Menus have no hover pointer yet.
+- On the full map the map's own cursor follows the mouse, and the Windows pointer is hidden. A left click selects what is under the cursor, a left or middle drag pans the map, and the wheel zooms around the pointer. A right click or <kbd>M</kbd> goes back and closes the map, and the side buttons switch tabs. `RAVANA_MAP_MOUSE=0` turns this off.
 - Keys count only while the game window has focus. Ravana never keeps or logs what you type elsewhere.
 
 ### Default keys
@@ -442,10 +449,10 @@ Xbox controllers work as on the console. Up to four controllers and the keyboard
 | Fire · landing gear | Left mouse or <kbd>Space</kbd> · <kbd>G</kbd> | Move | Arrow keys or <kbd>W</kbd> <kbd>A</kbd> <kbd>S</kbd> <kbd>D</kbd> |
 |  |  | Scroll | The wheel (sideways with <kbd>Shift</kbd>) · <kbd>I</kbd> <kbd>J</kbd> <kbd>K</kbd> <kbd>L</kbd> |
 
-- Aiming keys (<kbd>G</kbd> throws, the wheel zooms a scope) start working once Ravana detects aiming, which it does not do yet. Until then, <kbd>Q</kbd> only taps, so it never throws.
+- While you aim (right mouse held or latched, or the aim trigger pulled halfway), <kbd>G</kbd> throws at once and the mouse wheel zooms a scope. <kbd>Q</kbd> stays a tap.
 - Swimming and parachuting reuse these keys. <kbd>Shift</kbd> swims fast and opens the parachute.
 - <kbd>Left Alt</kbd> does not open the character wheel during <kbd>Alt</kbd>+<kbd>Tab</kbd> or <kbd>Alt</kbd>+<kbd>Enter</kbd>.
-- On the weapon and radio wheels, the mouse points at a slot and the mouse wheel steps through its items.
+- On the weapon and radio wheels, the mouse points at a slot and the mouse wheel steps through its items. The middle button or <kbd>E</kbd> turns to the next panel and <kbd>Q</kbd> to the one before, on foot and in every vehicle.
 
 ### Mouse
 

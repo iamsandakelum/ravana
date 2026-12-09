@@ -5,12 +5,14 @@
 //! region refusing; two lists making one record at once; the region's share
 //! of a heap's scratch slots; constant views found at their address alone;
 //! views of title memory standing through moves of the memory table's
-//! answers over other memory, by region.
+//! answers over other memory, by region; and records readied from the
+//! views staged for them.
 
 use std::sync::Arc;
 
 use super::{Live, Region};
 use crate::descriptor::pc::Held;
+use crate::descriptor::view::TitleView;
 
 /// What every view the tests make shows: nothing, kept.
 #[expect(
@@ -18,7 +20,7 @@ use crate::descriptor::pc::Held;
     reason = "a region's maker gives what it made, if anything"
 )]
 fn made(_slot: u32) -> Option<super::Made> {
-    Some((None, true, (0, 0)))
+    Some((None, true, (0, 0), None))
 }
 
 /// Whether a view stands, given what it shows, the answers it was made at
@@ -107,7 +109,7 @@ fn a_full_region_refuses_and_unkept_views_give_back() {
     let mut live = Live::default();
     assert_eq!(region.take(1, (&mut live, 1, 0, 0), stands, made), Some(0));
     let unkept = region.take(2, (&mut live, 1, 0, 0), stands, |_| {
-        Some((None, false, (0, 0)))
+        Some((None, false, (0, 0), None))
     });
     assert_eq!(unkept, None);
     assert_eq!(region.take(2, (&mut live, 1, 0, 0), stands, made), Some(1));
@@ -188,7 +190,7 @@ fn views_stand_by_region_through_moves_elsewhere() {
             5,
             (live, 1, now, 0x1000),
             |held, made_at, over| super::stands(held, made_at, now, over),
-            |_| Some((None, true, span)),
+            |_| Some((None, true, span, None)),
         )
     };
     let by_region = |on: bool, span: (u64, u64)| {
@@ -213,4 +215,45 @@ fn views_stand_by_region_through_moves_elsewhere() {
     assert!(first != after_far && after_far != after_own);
     let (first, after_far, _) = by_region(true, (0, 0));
     assert_ne!(first, after_far);
+}
+
+/// A list live in a region readies a record from the view staged for it,
+/// `RAVANA_STAGED_READY`: the view its record names, as made, and what it
+/// shows, read through the front. A list not live in the region, a record
+/// with no staged view, a constant view, a record whose view ended, and a
+/// thread with readying from staged views off find none.
+#[test]
+fn records_are_readied_from_their_staged_views() {
+    let region = Region::new(0, 8);
+    let view = TitleView::Resource {
+        resource: 0x7000,
+        description: None,
+    };
+    let mut live = Live::default();
+    let made_view = region.take(5, (&mut live, 1, 0, 0), stands, |_| {
+        Some((None, true, (0, 0), Some(view.clone())))
+    });
+    assert_eq!(made_view, Some(0));
+    let constant = TitleView::Constant {
+        address: 0x9000,
+        size: 256,
+    };
+    let made_constant = region.take(6, (&mut live, 1, 0, 0x2000), stands, |_| {
+        Some((None, true, (0x9000, 256), Some(constant.clone())))
+    });
+    assert_eq!(made_constant, Some(1));
+    let found = region
+        .kept(5, &live, 0)
+        .map(|kept| unsafe { kept.parts() })
+        .map(|(view, held)| (view.clone(), held.is_none()));
+    assert_eq!(found, Some((view, true)));
+    assert!(region.kept(5, &Live::default(), 0).is_none());
+    assert!(region.kept(7, &live, 0).is_none());
+    assert!(region.kept(6, &live, 0).is_none());
+    super::READY_TESTED.set(false);
+    let off = region.kept(5, &live, 0).is_none();
+    super::READY_TESTED.set(true);
+    assert!(off);
+    region.end_key(5);
+    assert!(region.kept(5, &live, 0).is_none());
 }

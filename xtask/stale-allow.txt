@@ -91,7 +91,6 @@ dead crates/ravana-prompts legend
 dead crates/ravana-prompts outlines
 dead crates/ravana-prompts parts_for
 dead crates/ravana-prompts round_rect
-dead crates/ravana-prompts turning
 dead crates/ravana-prompts twips
 dead crates/ravana-sys STUB_BYTES
 dead crates/ravana-sys has_panel

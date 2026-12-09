@@ -82,6 +82,13 @@ pub struct HostFacts {
     /// its own forms of some of the console's code, as the switches keep
     /// them.
     pub amd: bool,
+    /// Whether a program reports its events at its place in the raw view
+    /// at [`crate::emit::binding::events_slot`] of the null slot: each lane
+    /// cut off at a loop's limit, and each meeting of a console wave's
+    /// halves that one host wave gives up waiting for the other; never in
+    /// a pixel program whose depth test does not come before it. Off, a
+    /// program carries none of it.
+    pub events: bool,
 }
 
 impl HostFacts {
@@ -266,6 +273,10 @@ pub struct LowerSwitches {
     /// Whether an LDS access whose place's making shows it inside the
     /// title's LDS goes without the test of its place.
     pub lds_inside: bool,
+    /// Whether the group of a program ruled so zeroes its own shared memory
+    /// before anything else, so a read of a dword it never writes gives 0
+    /// rather than what an earlier group left there.
+    pub lds_zero: bool,
     /// A pixel program's quad-mask form, for the draws the console limits
     /// to some pixels of each 2 by 2 quad: the row of the position the
     /// stage before writes, which the program takes its own in where its
@@ -281,6 +292,10 @@ pub struct LowerSwitches {
     /// target's format: four 32-bit values each unless the host sets it
     /// for a pipeline; no switch reads it.
     pub colour_exports: ColourExports,
+    /// Whether the queries of the listed programs whose walks of
+    /// candidates not opaque hang the card in play take every triangle
+    /// as opaque.
+    pub opaque_rays: bool,
     /// What the title's ray-tracing node tests find: missed while its
     /// structure builder does not run, as its structures are then never
     /// built, a program of shadow rays meeting a stand-in occluder.
@@ -320,8 +335,10 @@ impl Default for LowerSwitches {
             byte_moves: true,
             lds_allocation: true,
             lds_inside: true,
+            lds_zero: true,
             quad_mask: None,
             colour_exports: ColourExports::default(),
+            opaque_rays: true,
             node_tests: NodeTests::Missed,
             amd: AmdForms::ALL,
         }

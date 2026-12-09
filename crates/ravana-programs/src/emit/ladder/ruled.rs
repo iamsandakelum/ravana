@@ -8,8 +8,10 @@
 //! widened after its exact forms and before any approximate one; and a
 //! program whose waves only allocate is taken in local waves first, where
 //! its halves' exchange of the reservation through shared memory was seen
-//! to lose tiles on the host. Every other program reaches widening last of
-//! all, after the approximate local forms, as widening puts group barriers
+//! to lose tiles on the host. A program in waves of 32 ruled so would be
+//! widened where its quad reads fetch the lanes its early-outs left; none
+//! is ruled so now. Every other program reaches widening last of all,
+//! after the approximate local forms, as widening puts group barriers
 //! inside branches and loops.
 
 /// How the default order takes a program.
@@ -121,6 +123,15 @@ const AFTER_EXACT: [u64; 6] = [
     0x2CC4_C197_EE29_E291,
 ];
 
+/// The programs widened where they fetch inactive lanes in a block not
+/// every lane runs: none. The distant shadows' two temporal upsamples,
+/// 17829ac71aab4e8d and afeea48bbb9913ad, were, for their quad reads of
+/// the cells around each traced one, and are back in the last resort: in
+/// the widened form the lanes of a tile past the list's count keep
+/// running through the walks and the stores with the list's stale
+/// entries, where any store left unmasked paints a 16 by 16 tile.
+const FETCH_WIDENED: [u64; 0] = [];
+
 /// The programs taken in local waves first: the water's tile lists, whose
 /// first lane is elected by a lane number counted of a constant mask.
 const LOCAL_FIRST: [u64; 1] = [0x1AA2_47ED_3653_B616];
@@ -154,20 +165,25 @@ const OWN_BARRIERS: [(u64, u32); 2] =
 /// The programs that run two console lanes a host thread before any other
 /// form unless lane pairs are switched off: the tiled shadow renderers
 /// widened first with them off, two or four console waves a group using
-/// no LDS, whose wave-wide tests pick one filter for a block: seven
-/// cascade and misc renderers and the five misc renderers of the local
-/// lights' shadows; then the two light clusterings, widened programs of
-/// one console wave a group that run faster so on the card. None of them
-/// moves a value between lanes but by first-lane reads. Programs whose
-/// code moves values between lanes by DPP rows, permlanes and lane reads
-/// are left to their own rules, as two lanes a thread are the lead for
-/// dark blocks the size of a tile on hosts of 32-lane waves: the two ray
+/// no LDS, whose wave-wide tests pick one filter for a block: the six
+/// cascade and misc renderers whose reductions move values between lanes
+/// by DPP rows, `v_permlanex16_b32` and lane reads of lanes 0 and 32 (two
+/// of them read only first lanes), which give the widened form's bytes on
+/// the card, the seven other cascade and misc renderers and the five misc
+/// renderers of the local lights' shadows; then the two light clusterings,
+/// widened programs of one console wave a group that run faster so on the
+/// card. Eight other programs whose code moves values between lanes by DPP
+/// rows, permlanes and lane reads are left to their own rules: the two ray
 /// bin offsets, the diffusion and density gathers, the water's optical
-/// depth, the BVH fallback of the indirect light, the raster shadows'
-/// tile clear, the shadow masks that sample hair on screen, and six
-/// cascade and misc renderers taken off with them, four of which move
-/// values so.
-const LANE_PAIRS: [u64; 14] = [
+/// depth, the BVH fallback of the indirect light, the raster shadows' tile
+/// clear and the shadow masks that sample hair on screen.
+const LANE_PAIRS: [u64; 20] = [
+    0xF133_E35E_FED2_A48A,
+    0x20B7_8EE1_2ECD_B57D,
+    0xCE79_E9EB_A7AE_0348,
+    0xFA0B_D10A_35BF_EF3C,
+    0x922E_1D0E_E1E1_9A85,
+    0xBE6C_E5D8_49D5_1127,
     0xD7DB_5773_1ADA_919B,
     0xAB54_55FC_6ABB_804F,
     0x191E_CAED_66EE_A3B1,
@@ -189,8 +205,7 @@ const LANE_PAIRS: [u64; 14] = [
 /// no lane of the wave is left, scalar code a wave walking it would run on
 /// the scalars it held, loads at offsets taken from records the console
 /// never reads and loops on what they load: the tiled shadow renderers,
-/// the six widened first among them, the
-/// tile and ray classifiers, the decal and particle passes, the irradiance
+/// the tile and ray classifiers, the decal and particle passes, the irradiance
 /// cache's requests, the tree culls and the other compute programs of the
 /// title whose stripped forms walk such code.
 const MARKED: [u64; 57] = [
@@ -253,6 +268,12 @@ const MARKED: [u64; 57] = [
     0xC9DA_71DA_40AF_2E28,
 ];
 
+/// Whether the program of short key `key` is widened where it fetches
+/// inactive lanes in a block not every lane runs.
+pub(super) fn fetch_widened(key: u64) -> bool {
+    FETCH_WIDENED.contains(&key)
+}
+
 /// Whether the program of short key `key` keeps marks in its stripped
 /// forms when the switch takes marks.
 pub(super) fn marked(key: u64) -> bool {
@@ -296,10 +317,21 @@ pub(super) fn ruled(key: u64) -> Option<Ruled> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Ruled, lane_paired, lds_counter, marked, own_barriers, ruled};
+    use super::{Ruled, fetch_widened, lane_paired, lds_counter, marked, own_barriers, ruled};
 
-    /// The six tiled shadow renderers taken off lane pairs.
-    const UNPAIRED_RENDERERS: [u64; 6] = [
+    /// Neither distant-shadow upsample is widened for its fetch, and both
+    /// take the order every other program takes.
+    #[test]
+    fn the_distant_upsamples_are_not_widened_for_their_fetch() {
+        for key in [0x1782_9AC7_1AAB_4E8D, 0xAFEE_A48B_BB99_13AD] {
+            assert!(!fetch_widened(key), "{key:016x}");
+            assert_eq!(ruled(key), None, "{key:016x}");
+        }
+    }
+
+    /// The six tiled shadow renderers whose reductions move values between
+    /// lanes.
+    const CROSSING_RENDERERS: [u64; 6] = [
         0xF133_E35E_FED2_A48A,
         0x20B7_8EE1_2ECD_B57D,
         0xCE79_E9EB_A7AE_0348,
@@ -308,8 +340,8 @@ mod tests {
         0xBE6C_E5D8_49D5_1127,
     ];
 
-    /// The twelve tiled shadow renderers that stay paired.
-    const PAIRED_RENDERERS: [u64; 12] = [
+    /// The twelve other tiled shadow renderers.
+    const OTHER_RENDERERS: [u64; 12] = [
         0x804B_342C_B4B9_D1E9,
         0x65DE_113E_23FA_4FDD,
         0x466E_C41D_3F9D_24C0,
@@ -324,18 +356,13 @@ mod tests {
         0x191E_CAED_66EE_A3B1,
     ];
 
-    /// The six tiled shadow renderers taken off lane pairs are widened
-    /// first and never run two console lanes a host thread; the twelve
-    /// others run so and are widened first with lane pairs off; all
-    /// eighteen keep marks in their stripped forms.
+    /// All eighteen tiled shadow renderers, the six whose reductions move
+    /// values between lanes among them, run two console lanes a host
+    /// thread, are widened first with lane pairs off and keep marks in
+    /// their stripped forms.
     #[test]
-    fn six_tiled_shadow_renderers_are_widened_rather_than_paired() {
-        for key in UNPAIRED_RENDERERS {
-            assert!(!lane_paired(key), "{key:016x}");
-            assert_eq!(ruled(key), Some(Ruled::WaveFirst), "{key:016x}");
-            assert!(marked(key), "{key:016x}");
-        }
-        for key in PAIRED_RENDERERS {
+    fn tiled_shadow_renderers_run_two_lanes_a_thread() {
+        for key in CROSSING_RENDERERS.into_iter().chain(OTHER_RENDERERS) {
             assert!(lane_paired(key), "{key:016x}");
             assert_eq!(ruled(key), Some(Ruled::WaveFirst), "{key:016x}");
             assert!(marked(key), "{key:016x}");

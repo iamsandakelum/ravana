@@ -4,10 +4,11 @@
 //! joins filled once every block is lowered.
 
 use super::attempt::{Attempt, DataJoin, Failure, Form, refused};
-use super::rounds::stated_rounds;
+use super::rounds::{counted_out, stated_rounds};
 use super::sized::stale;
 use crate::dxil::container::Kind;
 use crate::dxil::{self, Binary, Block, Predicate};
+use crate::emit::binding::CUT_OFF;
 use crate::front::ir::{Def, Site, Value};
 use crate::hash::FastSet;
 use crate::lanes::bdd::Node;
@@ -44,7 +45,7 @@ impl Attempt<'_> {
     /// Gives a round counter to every loop header: a reached block that a
     /// reached block at or after it in reverse postorder goes to; with
     /// counted loops on, not to one whose rounds its code states, closed by
-    /// one such block.
+    /// one such block, or whose rounds a ruled test of its own count ends.
     pub(super) fn loop_headers(&mut self, order: &[usize]) {
         let ir = self.ir;
         for &block in order {
@@ -58,10 +59,12 @@ impl Attempt<'_> {
                 continue;
             };
             let alone = closing.next().is_none();
+            let entered = |from| self.reached(from);
             let stated = alone
                 && self.switches.counted_loops
-                && stated_rounds(ir, &self.defs, block, closer, |from| self.reached(from))
-                    .is_some();
+                && (stated_rounds(ir, &self.defs, block, closer, entered).is_some()
+                    || counted_out(self.program, ir, &self.defs, (block, closer), entered)
+                        .is_some());
             if !stated {
                 let int = self.out.types.int;
                 let counter = self.out.module.phi(self.made(block), int);
@@ -245,12 +248,15 @@ impl Attempt<'_> {
     }
 
     /// The block a lane cut off at a loop's limit leaves by, made once: it
-    /// returns.
+    /// returns, the lane reported where the program reports its events.
     fn abort(&mut self) -> Block {
         if let Some(abort) = self.abort {
             return abort;
         }
         let abort = self.out.module.block();
+        if self.reports_events() {
+            self.report_event(abort, CUT_OFF, None);
+        }
         self.out.module.ret(abort);
         self.abort = Some(abort);
         abort

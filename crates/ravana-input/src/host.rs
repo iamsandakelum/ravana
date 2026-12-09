@@ -706,9 +706,9 @@ pub(crate) fn over_client(window: usize) -> bool {
     point.x >= area.left && point.x < area.right && point.y >= area.top && point.y < area.bottom
 }
 
-/// Where the cursor is over the client area of `window`: its pixel and
-/// its share of the area's width and height; none outside it.
-fn pointer_in(window: usize) -> Option<((i32, i32), [f32; 2])> {
+/// Where the cursor is over the client area of `window`, with the area's
+/// size; none outside it.
+fn pointer_in(window: usize) -> Option<map::Spot> {
     let window = HWND(std::ptr::with_exposed_provenance_mut(window));
     let mut point = POINT::default();
     let mut area = RECT::default();
@@ -717,15 +717,12 @@ fn pointer_in(window: usize) -> Option<((i32, i32), [f32; 2])> {
         return None;
     }
     unsafe { GetClientRect(window, &raw mut area) }.ok()?;
-    let (width, height) = (area.right - area.left, area.bottom - area.top);
-    let inside = (0..width).contains(&point.x) && (0..height).contains(&point.y);
-    if !inside {
-        return None;
-    }
-    let share = |at: i32, of: i32| f64::from(at) / f64::from(of);
-    #[expect(clippy::cast_possible_truncation, reason = "a share from 0 to 1")]
-    let shares = [share(point.x, width) as f32, share(point.y, height) as f32];
-    Some(((point.x, point.y), shares))
+    let size = (area.right - area.left, area.bottom - area.top);
+    let inside = (0..size.0).contains(&point.x) && (0..size.1).contains(&point.y);
+    inside.then_some(map::Spot {
+        pixel: (point.x, point.y),
+        size,
+    })
 }
 
 /// What the thread knows of a controller slot.

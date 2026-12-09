@@ -10,6 +10,8 @@
 //! set to one of DLSS's, its frame generation runs on Ravana's presents
 //! from the inputs of those upscalings, [`generation`]; with `sharpening`
 //! above 0, NVIDIA's NIS sharpens the picture each one makes, [`sharpen`].
+//! DLSS is given only finite values: its jitter, motion scale and exposure,
+//! and copies of its colour, depth and motion vectors, [`finite`].
 //! With an AMD FSR mode, AMD's FidelityFX libraries `ravana get fsr`
 //! fetched are loaded instead and the same upscale dispatches are recorded
 //! by AMD's FSR upscaler, [`fsr`]. With `frame_generation` set to FSR's,
@@ -30,6 +32,7 @@ pub mod abi;
 pub mod camera;
 pub mod ffx;
 pub mod fidelityfx;
+pub mod finite;
 pub mod fsr;
 pub mod fsr_frames;
 pub mod hudless;

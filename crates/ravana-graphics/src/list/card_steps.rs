@@ -1171,6 +1171,7 @@ fn record(
     (ops, places): (&[Op], &[Place]),
 ) -> Option<HostList> {
     let mut list = HostList::fresh(host).ok()?;
+    list.time_work(host, crate::output::card_times::Program::Own("card steps"));
     let commands = list.list();
     unsafe { commands.ResourceBarrier(&[crate::draw::clamp::all_written()]) };
     let mut states = States::default();

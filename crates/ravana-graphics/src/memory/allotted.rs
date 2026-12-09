@@ -17,7 +17,9 @@
 //! before any other copy is looked for, so every path that reaches the
 //! card through a title address reads allotments with no change of its
 //! own ([`answer`]); nothing asks the write log of it, refreshes it or
-//! brings anything back from it.
+//! brings anything back from it. A buffer that comes or goes moves the
+//! memory table's answers over its slots, so what was made over the copy
+//! that answered there before, a staged view among them, stands no more.
 //!
 //! The bytes go up at the making, when a placed buffer's bytes are final,
 //! and again at each of the game's fills of a vertex copy ([`filled`]):
@@ -508,18 +510,21 @@ impl State {
     }
 
     /// Lets go of the buffer at `slot`, its slots free and answering no
-    /// more.
+    /// more, the table's answers moved over them.
     fn drop_holder(&mut self, slot: u32) {
         if let Some(holder) = self.holders.remove(&slot) {
-            let mut copies = COPIES.write().unwrap_or_else(PoisonError::into_inner);
-            for place in slot..slot + holder.slots {
-                if let Some(taken) = self.taken_slots.get_mut(place as usize) {
-                    *taken = false;
-                }
-                if let Some(copy) = copies.get_mut(place as usize) {
-                    *copy = None;
+            {
+                let mut copies = COPIES.write().unwrap_or_else(PoisonError::into_inner);
+                for place in slot..slot + holder.slots {
+                    if let Some(taken) = self.taken_slots.get_mut(place as usize) {
+                        *taken = false;
+                    }
+                    if let Some(copy) = copies.get_mut(place as usize) {
+                        *copy = None;
+                    }
                 }
             }
+            super::table::answers_moved_over(slot_address(slot), u64::from(holder.slots) * SLOT);
         }
     }
 
@@ -541,8 +546,9 @@ impl State {
 
     /// Puts `buffer`, of `size` bytes, made with the lock let go, over the
     /// first run of free slots that holds it, its copy answering their
-    /// addresses; a large one with every unit free when `large`. Its first
-    /// slot; none where the range has no such run, `buffer` let go.
+    /// addresses, the table's answers moved over them; a large one with
+    /// every unit free when `large`. Its first slot; none where the range
+    /// has no such run, `buffer` let go.
     fn new_holder(&mut self, buffer: Buffer, large: bool) -> Option<u32> {
         let size = buffer.size;
         let slots = u32::try_from(size.div_ceil(SLOT)).ok()?;
@@ -561,6 +567,7 @@ impl State {
                 }
             }
         }
+        super::table::answers_moved_over(start, u64::from(slots) * SLOT);
         let free = large.then(|| BTreeMap::from([(0, UNITS)]));
         self.holders.insert(
             slot,

@@ -5,7 +5,7 @@
 use super::{
     ACCEPT_FIRST_HIT_AND_END_SEARCH, Body, CULL_BACK_FACING_TRIANGLES, CULL_FRONT_FACING_TRIANGLES,
     CULL_NON_OPAQUE, Commit, FORCE_NON_OPAQUE, FORCE_OPAQUE, Listed, Mask, Meaning, Minimum,
-    NodeField, Walk,
+    NodeField, SKIP_PROCEDURAL_PRIMITIVES, Walk,
 };
 
 /// The irradiance probes' shadow rays: a near query, then a far one from
@@ -24,6 +24,7 @@ const PROBE_SHADOWS: Listed = Listed {
             view: 0x5c,
             roots: &[0x384],
             flags: FORCE_OPAQUE | ACCEPT_FIRST_HIT_AND_END_SEARCH,
+            lane_flags: None,
             mask: Mask::Bits(0x40),
             minimum: Minimum::Constant(0.0),
             outputs: &[(7, Meaning::Hit)],
@@ -41,6 +42,7 @@ const PROBE_SHADOWS: Listed = Listed {
             view: 0xb58,
             roots: &[0xbc4],
             flags: FORCE_OPAQUE | ACCEPT_FIRST_HIT_AND_END_SEARCH | CULL_FRONT_FACING_TRIANGLES,
+            lane_flags: None,
             mask: Mask::Bits(0x40),
             minimum: Minimum::Constant(0.0),
             outputs: &[(7, Meaning::Hit)],
@@ -68,6 +70,7 @@ const PIXEL_SHADOWS: Listed = Listed {
             view: 0x62c,
             roots: &[0x6b0],
             flags: FORCE_OPAQUE | ACCEPT_FIRST_HIT_AND_END_SEARCH,
+            lane_flags: None,
             mask: Mask::Bits(0x80),
             minimum: Minimum::Register {
                 register: 7,
@@ -88,6 +91,7 @@ const PIXEL_SHADOWS: Listed = Listed {
             view: 0x5dc,
             roots: &[0xec0],
             flags: FORCE_OPAQUE | ACCEPT_FIRST_HIT_AND_END_SEARCH | CULL_BACK_FACING_TRIANGLES,
+            lane_flags: None,
             mask: Mask::Bits(0x40),
             minimum: Minimum::Register {
                 register: 7,
@@ -108,6 +112,7 @@ const PIXEL_SHADOWS: Listed = Listed {
             view: 0x5dc,
             roots: &[0xe30],
             flags: FORCE_OPAQUE | ACCEPT_FIRST_HIT_AND_END_SEARCH | CULL_BACK_FACING_TRIANGLES,
+            lane_flags: None,
             mask: Mask::Bits(0x40),
             minimum: Minimum::Register {
                 register: 7,
@@ -136,6 +141,7 @@ const BEAM_SHADOWS: Listed = Listed {
         view: 0x74,
         roots: &[0xc4],
         flags: FORCE_OPAQUE | CULL_BACK_FACING_TRIANGLES,
+        lane_flags: None,
         mask: Mask::Bits(0xd5),
         minimum: Minimum::Constant(0.0),
         outputs: &[
@@ -164,6 +170,7 @@ const CHECKERBOARD_SHADOWS: Listed = Listed {
         view: 0x13d8,
         roots: &[0x143c],
         flags: FORCE_OPAQUE | ACCEPT_FIRST_HIT_AND_END_SEARCH | CULL_BACK_FACING_TRIANGLES,
+        lane_flags: None,
         mask: Mask::Bits(0xc0),
         minimum: Minimum::Constant(0.0),
         outputs: &[
@@ -194,6 +201,7 @@ const DISTANT_SHADOWS: Listed = Listed {
             view: 0x780,
             roots: &[0x7f8],
             flags: ACCEPT_FIRST_HIT_AND_END_SEARCH | CULL_BACK_FACING_TRIANGLES,
+            lane_flags: None,
             mask: Mask::Bits(0xa0),
             minimum: Minimum::Register {
                 register: 22,
@@ -235,6 +243,7 @@ const DISTANT_SHADOWS: Listed = Listed {
             view: 0x790,
             roots: &[0x1934],
             flags: ACCEPT_FIRST_HIT_AND_END_SEARCH | CULL_BACK_FACING_TRIANGLES,
+            lane_flags: None,
             mask: Mask::Bits(0xa0),
             minimum: Minimum::Register {
                 register: 20,
@@ -272,6 +281,7 @@ const DISTANT_SHADOWS: Listed = Listed {
             view: 0x780,
             roots: &[0x2c10],
             flags: ACCEPT_FIRST_HIT_AND_END_SEARCH | CULL_BACK_FACING_TRIANGLES,
+            lane_flags: None,
             mask: Mask::Bits(0xa0),
             minimum: Minimum::Register {
                 register: 23,
@@ -313,6 +323,7 @@ const DISTANT_SHADOWS: Listed = Listed {
             view: 0x790,
             roots: &[0x3d40],
             flags: ACCEPT_FIRST_HIT_AND_END_SEARCH | CULL_BACK_FACING_TRIANGLES,
+            lane_flags: None,
             mask: Mask::Bits(0xa0),
             minimum: Minimum::Register {
                 register: 21,
@@ -362,6 +373,7 @@ const PLUGGED_DISTANT_SHADOWS: Listed = Listed {
             view: 0x7d0,
             roots: &[0x810],
             flags: ACCEPT_FIRST_HIT_AND_END_SEARCH | CULL_NON_OPAQUE,
+            lane_flags: None,
             mask: Mask::Bits(0x10),
             minimum: Minimum::Constant(0.0),
             outputs: &[(31, Meaning::Hit), (32, Meaning::Zero)],
@@ -379,6 +391,7 @@ const PLUGGED_DISTANT_SHADOWS: Listed = Listed {
             view: 0x1554,
             roots: &[0x15c4],
             flags: ACCEPT_FIRST_HIT_AND_END_SEARCH | CULL_BACK_FACING_TRIANGLES,
+            lane_flags: None,
             mask: Mask::Bits(0xa0),
             minimum: Minimum::Register {
                 register: 24,
@@ -420,6 +433,7 @@ const PLUGGED_DISTANT_SHADOWS: Listed = Listed {
             view: 0x1564,
             roots: &[0x26f4],
             flags: ACCEPT_FIRST_HIT_AND_END_SEARCH | CULL_BACK_FACING_TRIANGLES,
+            lane_flags: None,
             mask: Mask::Bits(0xa0),
             minimum: Minimum::Register {
                 register: 23,
@@ -457,6 +471,7 @@ const PLUGGED_DISTANT_SHADOWS: Listed = Listed {
             view: 0x1554,
             roots: &[0x39cc],
             flags: ACCEPT_FIRST_HIT_AND_END_SEARCH | CULL_BACK_FACING_TRIANGLES,
+            lane_flags: None,
             mask: Mask::Bits(0xa0),
             minimum: Minimum::Register {
                 register: 23,
@@ -498,6 +513,7 @@ const PLUGGED_DISTANT_SHADOWS: Listed = Listed {
             view: 0x1564,
             roots: &[0x4ae8],
             flags: ACCEPT_FIRST_HIT_AND_END_SEARCH | CULL_BACK_FACING_TRIANGLES,
+            lane_flags: None,
             mask: Mask::Bits(0xa0),
             minimum: Minimum::Register {
                 register: 21,
@@ -545,6 +561,7 @@ const UPSAMPLED_DISTANT_SHADOWS: Listed = Listed {
             view: 0x7ec,
             roots: &[0x88c],
             flags: ACCEPT_FIRST_HIT_AND_END_SEARCH | CULL_BACK_FACING_TRIANGLES,
+            lane_flags: None,
             mask: Mask::Bits(0xa0),
             minimum: Minimum::Register {
                 register: 25,
@@ -586,6 +603,7 @@ const UPSAMPLED_DISTANT_SHADOWS: Listed = Listed {
             view: 0x19c4,
             roots: &[0x1a28],
             flags: ACCEPT_FIRST_HIT_AND_END_SEARCH | CULL_BACK_FACING_TRIANGLES,
+            lane_flags: None,
             mask: Mask::Bits(0xa0),
             minimum: Minimum::Register {
                 register: 24,
@@ -635,6 +653,7 @@ const PLUGGED_UPSAMPLED_SHADOWS: Listed = Listed {
             view: 0x830,
             roots: &[0x870],
             flags: ACCEPT_FIRST_HIT_AND_END_SEARCH | CULL_NON_OPAQUE,
+            lane_flags: None,
             mask: Mask::Bits(0x10),
             minimum: Minimum::Constant(0.0),
             outputs: &[(33, Meaning::Hit), (35, Meaning::Zero), (8, Meaning::Zero)],
@@ -652,6 +671,7 @@ const PLUGGED_UPSAMPLED_SHADOWS: Listed = Listed {
             view: 0x160c,
             roots: &[0x1698],
             flags: ACCEPT_FIRST_HIT_AND_END_SEARCH | CULL_BACK_FACING_TRIANGLES,
+            lane_flags: None,
             mask: Mask::Bits(0xa0),
             minimum: Minimum::Register {
                 register: 28,
@@ -693,6 +713,7 @@ const PLUGGED_UPSAMPLED_SHADOWS: Listed = Listed {
             view: 0x27b8,
             roots: &[0x281c],
             flags: ACCEPT_FIRST_HIT_AND_END_SEARCH | CULL_BACK_FACING_TRIANGLES,
+            lane_flags: None,
             mask: Mask::Bits(0xa0),
             minimum: Minimum::Register {
                 register: 27,
@@ -740,6 +761,7 @@ const GRID_GATHER: Listed = Listed {
             view: 0x260,
             roots: &[0x470],
             flags: FORCE_NON_OPAQUE,
+            lane_flags: None,
             mask: Mask::Bits(0x48),
             minimum: Minimum::Constant(0.0),
             outputs: &[
@@ -792,6 +814,7 @@ const GRID_GATHER: Listed = Listed {
             view: 0x248,
             roots: &[0x1360],
             flags: FORCE_NON_OPAQUE,
+            lane_flags: None,
             mask: Mask::Bits(0x48),
             minimum: Minimum::Constant(0.0),
             outputs: &[
@@ -847,6 +870,7 @@ const GRID_GATHER: Listed = Listed {
             view: 0x260,
             roots: &[0x1fb0],
             flags: FORCE_NON_OPAQUE,
+            lane_flags: None,
             mask: Mask::Bits(0x48),
             minimum: Minimum::Constant(0.0),
             outputs: &[
@@ -890,6 +914,7 @@ const GRID_GATHER: Listed = Listed {
             view: 0x248,
             roots: &[0x39cc],
             flags: CULL_BACK_FACING_TRIANGLES,
+            lane_flags: None,
             mask: Mask::Bits(0x58),
             minimum: Minimum::Constant(0.0),
             outputs: &[(23, Meaning::Hit), (4, Meaning::Distance)],
@@ -935,6 +960,7 @@ const PROBE_GATHER: Listed = Listed {
             view: 0x34c,
             roots: &[0x8d8],
             flags: FORCE_NON_OPAQUE,
+            lane_flags: None,
             mask: Mask::Bits(0x58),
             minimum: Minimum::Constant(0.0),
             outputs: &[
@@ -990,6 +1016,7 @@ const PROBE_GATHER: Listed = Listed {
             view: 0x344,
             roots: &[0xb38],
             flags: FORCE_NON_OPAQUE,
+            lane_flags: None,
             mask: Mask::Bits(0x58),
             minimum: Minimum::Constant(0.0),
             outputs: &[
@@ -1042,6 +1069,7 @@ const PROBE_GATHER: Listed = Listed {
             view: 0x344,
             roots: &[0x2ab4],
             flags: FORCE_NON_OPAQUE,
+            lane_flags: None,
             mask: Mask::Bits(0x58),
             minimum: Minimum::Constant(0.0),
             outputs: &[
@@ -1094,6 +1122,7 @@ const PROBE_GATHER: Listed = Listed {
             view: 0x34c,
             roots: &[0x39a8],
             flags: FORCE_NON_OPAQUE,
+            lane_flags: None,
             mask: Mask::Bits(0x58),
             minimum: Minimum::Constant(0.0),
             outputs: &[
@@ -1149,6 +1178,7 @@ const PROBE_GATHER: Listed = Listed {
             view: 0x34c,
             roots: &[0xd48],
             flags: FORCE_NON_OPAQUE,
+            lane_flags: None,
             mask: Mask::Bits(0x58),
             minimum: Minimum::Constant(0.0),
             outputs: &[
@@ -1204,6 +1234,7 @@ const PROBE_GATHER: Listed = Listed {
             view: 0x344,
             roots: &[0x45d4],
             flags: FORCE_NON_OPAQUE,
+            lane_flags: None,
             mask: Mask::Bits(0x58),
             minimum: Minimum::Constant(0.0),
             outputs: &[
@@ -1247,6 +1278,7 @@ const PROBE_GATHER: Listed = Listed {
             view: 0x7724,
             roots: &[0x779c],
             flags: FORCE_NON_OPAQUE,
+            lane_flags: None,
             mask: Mask::Bits(0xff),
             minimum: Minimum::Constant(0.0),
             outputs: &[
@@ -1281,6 +1313,7 @@ const PROBE_GATHER: Listed = Listed {
             view: 0x344,
             roots: &[0x51d8],
             flags: FORCE_NON_OPAQUE,
+            lane_flags: None,
             mask: Mask::Bits(0x58),
             minimum: Minimum::Constant(0.0),
             outputs: &[
@@ -1333,6 +1366,7 @@ const CACHE_GATHER: Listed = Listed {
             view: 0x98,
             roots: &[0x7f0],
             flags: FORCE_NON_OPAQUE,
+            lane_flags: None,
             mask: Mask::Bits(0x58),
             minimum: Minimum::Constant(0.0),
             outputs: &[
@@ -1388,6 +1422,7 @@ const CACHE_GATHER: Listed = Listed {
             view: 0x7c,
             roots: &[0xa54],
             flags: FORCE_NON_OPAQUE,
+            lane_flags: None,
             mask: Mask::Bits(0x58),
             minimum: Minimum::Constant(0.0),
             outputs: &[
@@ -1440,6 +1475,7 @@ const CACHE_GATHER: Listed = Listed {
             view: 0x7c,
             roots: &[0x29d4],
             flags: FORCE_NON_OPAQUE,
+            lane_flags: None,
             mask: Mask::Bits(0x58),
             minimum: Minimum::Constant(0.0),
             outputs: &[
@@ -1492,6 +1528,7 @@ const CACHE_GATHER: Listed = Listed {
             view: 0x98,
             roots: &[0x38c8],
             flags: FORCE_NON_OPAQUE,
+            lane_flags: None,
             mask: Mask::Bits(0x58),
             minimum: Minimum::Constant(0.0),
             outputs: &[
@@ -1547,6 +1584,7 @@ const CACHE_GATHER: Listed = Listed {
             view: 0x98,
             roots: &[0xc64],
             flags: FORCE_NON_OPAQUE,
+            lane_flags: None,
             mask: Mask::Bits(0x58),
             minimum: Minimum::Constant(0.0),
             outputs: &[
@@ -1602,6 +1640,7 @@ const CACHE_GATHER: Listed = Listed {
             view: 0x7c,
             roots: &[0x44f4],
             flags: FORCE_NON_OPAQUE,
+            lane_flags: None,
             mask: Mask::Bits(0x58),
             minimum: Minimum::Constant(0.0),
             outputs: &[
@@ -1645,6 +1684,7 @@ const CACHE_GATHER: Listed = Listed {
             view: 0x6f90,
             roots: &[0x7010],
             flags: FORCE_NON_OPAQUE,
+            lane_flags: None,
             mask: Mask::Bits(0xff),
             minimum: Minimum::Constant(0.0),
             outputs: &[
@@ -1679,6 +1719,7 @@ const CACHE_GATHER: Listed = Listed {
             view: 0x7c,
             roots: &[0x50f8],
             flags: FORCE_NON_OPAQUE,
+            lane_flags: None,
             mask: Mask::Bits(0x58),
             minimum: Minimum::Constant(0.0),
             outputs: &[
@@ -1733,6 +1774,7 @@ const SCREEN_PROBE_RAYS: Listed = Listed {
             view: 0x600,
             roots: &[0x7e8],
             flags: CULL_BACK_FACING_TRIANGLES,
+            lane_flags: None,
             mask: Mask::Bits(0xda),
             minimum: Minimum::Constant(0.0),
             outputs: &[
@@ -1784,6 +1826,7 @@ const SCREEN_PROBE_RAYS: Listed = Listed {
             view: 0x1620,
             roots: &[0x16c4],
             flags: CULL_BACK_FACING_TRIANGLES,
+            lane_flags: None,
             mask: Mask::Bits(0xda),
             minimum: Minimum::Constant(0.0),
             outputs: &[
@@ -1838,6 +1881,7 @@ const SCREEN_PROBE_RAYS: Listed = Listed {
             view: 0x600,
             roots: &[0x2280],
             flags: CULL_BACK_FACING_TRIANGLES,
+            lane_flags: None,
             mask: Mask::Bits(0xda),
             minimum: Minimum::Constant(0.0),
             outputs: &[
@@ -1880,6 +1924,7 @@ const SCREEN_PROBE_RAYS: Listed = Listed {
             view: 0x2ef4,
             roots: &[0x2f6c],
             flags: FORCE_NON_OPAQUE,
+            lane_flags: None,
             mask: Mask::Bits(0xff),
             minimum: Minimum::Constant(0.0),
             outputs: &[
@@ -1914,6 +1959,7 @@ const SCREEN_PROBE_RAYS: Listed = Listed {
             view: 0x2ef4,
             roots: &[0x3974],
             flags: FORCE_NON_OPAQUE,
+            lane_flags: None,
             mask: Mask::Bits(0xff),
             minimum: Minimum::Constant(0.0),
             outputs: &[
@@ -1965,6 +2011,7 @@ const TRACED_VBUFFER: Listed = Listed {
             view: 0x5fc,
             roots: &[0x834],
             flags: CULL_BACK_FACING_TRIANGLES,
+            lane_flags: None,
             mask: Mask::Register(52),
             minimum: Minimum::Constant(0.0),
             outputs: &[
@@ -2033,6 +2080,7 @@ const TRACED_VBUFFER: Listed = Listed {
             view: 0x604,
             roots: &[0x2458],
             flags: CULL_BACK_FACING_TRIANGLES,
+            lane_flags: None,
             mask: Mask::Register(52),
             minimum: Minimum::Constant(0.0),
             outputs: &[
@@ -2104,6 +2152,7 @@ const TRACED_VBUFFER: Listed = Listed {
             view: 0x5fc,
             roots: &[0xab8],
             flags: CULL_BACK_FACING_TRIANGLES,
+            lane_flags: None,
             mask: Mask::Register(52),
             minimum: Minimum::Constant(0.0),
             outputs: &[
@@ -2169,6 +2218,7 @@ const TRACED_VBUFFER: Listed = Listed {
             view: 0x604,
             roots: &[0x4ff4],
             flags: CULL_BACK_FACING_TRIANGLES,
+            lane_flags: None,
             mask: Mask::Register(52),
             minimum: Minimum::Constant(0.0),
             outputs: &[
@@ -2237,6 +2287,7 @@ const TRACED_VBUFFER: Listed = Listed {
             view: 0x5fc,
             roots: &[0x37a8],
             flags: CULL_BACK_FACING_TRIANGLES,
+            lane_flags: None,
             mask: Mask::Register(52),
             minimum: Minimum::Constant(0.0),
             outputs: &[
@@ -2287,6 +2338,7 @@ const TRACED_VBUFFER: Listed = Listed {
             view: 0x5fc,
             roots: &[0x6238],
             flags: CULL_BACK_FACING_TRIANGLES,
+            lane_flags: None,
             mask: Mask::Register(52),
             minimum: Minimum::Constant(0.0),
             outputs: &[
@@ -2334,6 +2386,7 @@ const TRACED_VBUFFER: Listed = Listed {
             view: 0xa274,
             roots: &[0xa2f4],
             flags: 0,
+            lane_flags: None,
             mask: Mask::Bits(0xff),
             minimum: Minimum::Constant(0.0),
             outputs: &[
@@ -2368,6 +2421,7 @@ const COLLISION_RAYS: Listed = Listed {
         view: 0x227c,
         roots: &[0x233c],
         flags: 0,
+        lane_flags: None,
         mask: Mask::Register(41),
         minimum: Minimum::Constant(0.0),
         outputs: &[
@@ -2435,6 +2489,7 @@ const REFLECTION_VBUFFER: Listed = Listed {
             view: 0x600,
             roots: &[0x81c],
             flags: CULL_BACK_FACING_TRIANGLES,
+            lane_flags: None,
             mask: Mask::Register(40),
             minimum: Minimum::Constant(0.0),
             outputs: &[
@@ -2506,6 +2561,7 @@ const REFLECTION_VBUFFER: Listed = Listed {
             view: 0x600,
             roots: &[0xa68],
             flags: CULL_BACK_FACING_TRIANGLES,
+            lane_flags: None,
             mask: Mask::Register(40),
             minimum: Minimum::Constant(0.0),
             outputs: &[
@@ -2572,6 +2628,7 @@ const REFLECTION_VBUFFER: Listed = Listed {
             view: 0x4c5c,
             roots: &[0x4cdc],
             flags: 0,
+            lane_flags: None,
             mask: Mask::Bits(0xff),
             minimum: Minimum::Constant(0.0),
             outputs: &[
@@ -2586,6 +2643,1914 @@ const REFLECTION_VBUFFER: Listed = Listed {
         },
     ],
 };
+
+/// The grid cells' rays where no far structure is traced: the near walk
+/// with a body that reads each candidate's material record and decides
+/// from it whether to commit, the code after it reading the committed
+/// instance's and triangle's fields, and a second walk whose body decides
+/// the same, the nearest hit shortening each ray.
+const GRID_GATHER_NEAR: Listed = Listed {
+    key: 0x3d12_1c93_c7f9_a057,
+    walks: &[
+        Walk {
+            entry: 0x520,
+            exit: 0x1000,
+            test: 0x788,
+            bottom: None,
+            ray: [7, 28, 31, 34, 27, 30, 32],
+            copies: &[],
+            view: 0xd4,
+            roots: &[0x468],
+            flags: FORCE_NON_OPAQUE,
+            lane_flags: None,
+            mask: Mask::Bits(0x48),
+            minimum: Minimum::Constant(0.0),
+            outputs: &[
+                (18, Meaning::Hit),
+                (13, Meaning::Instance),
+                (7, Meaning::Distance),
+                (17, Meaning::HitKind),
+                (6, Meaning::WeightI),
+                (5, Meaning::WeightJ),
+                (43, Meaning::Zero),
+            ],
+            loads: &[
+                (0x1098, NodeField::Contribution),
+                (0x10d8, NodeField::Base),
+                (0x1108, NodeField::Geometry),
+                (0x1150, NodeField::Base),
+                (0x1180, NodeField::Geometry),
+                (0x11d0, NodeField::InstanceIndex),
+                (0x11f0, NodeField::Base),
+                (0x1238, NodeField::Primitive),
+            ],
+            body: Some(Body {
+                c: 0xb54,
+                j: 0xe8c,
+                decision: 59,
+                commit: Commit::When(u32::MAX),
+                candidates: &[
+                    (41, Meaning::CandidateDistance),
+                    (52, Meaning::HitKind),
+                    (12, Meaning::Hit),
+                    (26, Meaning::Instance),
+                ],
+                loads: &[
+                    (0xb8c, NodeField::Contribution),
+                    (0xbb8, NodeField::Base),
+                    (0xbe8, NodeField::Geometry),
+                    (0xcec, NodeField::InstanceId),
+                    (0xd6c, NodeField::Base),
+                    (0xdb8, NodeField::Primitive),
+                    (0xe24, NodeField::InstanceId),
+                ],
+                scalars: &[],
+            }),
+            pair: None,
+        },
+        Walk {
+            entry: 0x2058,
+            exit: 0x2948,
+            test: 0x22b8,
+            bottom: None,
+            ray: [4, 25, 26, 28, 20, 9, 27],
+            copies: &[],
+            view: 0xd4,
+            roots: &[0x1fcc],
+            flags: CULL_BACK_FACING_TRIANGLES,
+            lane_flags: None,
+            mask: Mask::Bits(0x58),
+            minimum: Minimum::Constant(0.0),
+            outputs: &[(21, Meaning::Hit), (4, Meaning::Distance)],
+            loads: &[],
+            body: Some(Body {
+                c: 0x2640,
+                j: 0x27f4,
+                decision: 47,
+                commit: Commit::When(u32::MAX),
+                candidates: &[
+                    (36, Meaning::CandidateDistance),
+                    (8, Meaning::Hit),
+                    (19, Meaning::Instance),
+                ],
+                loads: &[
+                    (0x2674, NodeField::Contribution),
+                    (0x26a0, NodeField::Base),
+                    (0x26d0, NodeField::Geometry),
+                    (0x276c, NodeField::InstanceId),
+                ],
+                scalars: &[],
+            }),
+            pair: None,
+        },
+    ],
+};
+
+/// A probe's rays where no far structure is traced: two nearest-hit walks
+/// of the near view, each with a body that reads the candidate's material
+/// record, then a third view's walk that keeps the nearest front face and
+/// commits a back face.
+const PROBE_GATHER_NEAR: Listed = Listed {
+    key: 0xaeb9_3e08_8825_0bd3,
+    walks: &[
+        Walk {
+            entry: 0x9a8,
+            exit: 0x1488,
+            test: 0xc10,
+            bottom: None,
+            ray: [10, 29, 31, 34, 28, 30, 32],
+            copies: &[],
+            view: 0x70,
+            roots: &[0x8bc],
+            flags: FORCE_NON_OPAQUE,
+            lane_flags: None,
+            mask: Mask::Bits(0x58),
+            minimum: Minimum::Constant(0.0),
+            outputs: &[
+                (18, Meaning::Hit),
+                (14, Meaning::Instance),
+                (10, Meaning::Distance),
+                (22, Meaning::HitKind),
+                (21, Meaning::WeightI),
+                (20, Meaning::WeightJ),
+                (43, Meaning::Zero),
+            ],
+            loads: &[
+                (0x1534, NodeField::Contribution),
+                (0x1560, NodeField::Base),
+                (0x1590, NodeField::Geometry),
+                (0x15d8, NodeField::Base),
+                (0x1608, NodeField::Geometry),
+                (0x1650, NodeField::InstanceIndex),
+                (0x1680, NodeField::Base),
+                (0x16c8, NodeField::Primitive),
+            ],
+            body: Some(Body {
+                c: 0xfdc,
+                j: 0x1314,
+                decision: 59,
+                commit: Commit::When(u32::MAX),
+                candidates: &[
+                    (41, Meaning::CandidateDistance),
+                    (52, Meaning::HitKind),
+                    (12, Meaning::Hit),
+                    (26, Meaning::Instance),
+                ],
+                loads: &[
+                    (0x1014, NodeField::Contribution),
+                    (0x1040, NodeField::Base),
+                    (0x1070, NodeField::Geometry),
+                    (0x1174, NodeField::InstanceId),
+                    (0x11f8, NodeField::Base),
+                    (0x1240, NodeField::Primitive),
+                    (0x12ac, NodeField::InstanceId),
+                ],
+                scalars: &[],
+            }),
+            pair: None,
+        },
+        Walk {
+            entry: 0x1a00,
+            exit: 0x24e0,
+            test: 0x1c68,
+            bottom: None,
+            ray: [10, 36, 38, 45, 34, 37, 39],
+            copies: &[],
+            view: 0x70,
+            roots: &[0x1948],
+            flags: FORCE_NON_OPAQUE,
+            lane_flags: None,
+            mask: Mask::Bits(0x58),
+            minimum: Minimum::Constant(0.0),
+            outputs: &[
+                (23, Meaning::Hit),
+                (14, Meaning::Instance),
+                (10, Meaning::Distance),
+                (22, Meaning::HitKind),
+                (21, Meaning::WeightI),
+                (20, Meaning::WeightJ),
+                (50, Meaning::Zero),
+            ],
+            loads: &[
+                (0x258c, NodeField::Contribution),
+                (0x25b8, NodeField::Base),
+                (0x25e8, NodeField::Geometry),
+                (0x2630, NodeField::Base),
+                (0x2660, NodeField::Geometry),
+                (0x26a8, NodeField::InstanceIndex),
+                (0x26d8, NodeField::Base),
+                (0x2720, NodeField::Primitive),
+            ],
+            body: Some(Body {
+                c: 0x2034,
+                j: 0x236c,
+                decision: 66,
+                commit: Commit::When(u32::MAX),
+                candidates: &[
+                    (48, Meaning::CandidateDistance),
+                    (59, Meaning::HitKind),
+                    (25, Meaning::Hit),
+                    (33, Meaning::Instance),
+                ],
+                loads: &[
+                    (0x206c, NodeField::Contribution),
+                    (0x2098, NodeField::Base),
+                    (0x20c8, NodeField::Geometry),
+                    (0x21cc, NodeField::InstanceId),
+                    (0x224c, NodeField::Base),
+                    (0x2298, NodeField::Primitive),
+                    (0x2304, NodeField::InstanceId),
+                ],
+                scalars: &[],
+            }),
+            pair: None,
+        },
+        Walk {
+            entry: 0x4070,
+            exit: 0x47f0,
+            test: 0x42d8,
+            bottom: None,
+            ray: [21, 30, 32, 39, 29, 31, 34],
+            copies: &[],
+            view: 0x3fb0,
+            roots: &[0x4030],
+            flags: FORCE_NON_OPAQUE,
+            lane_flags: None,
+            mask: Mask::Bits(0xff),
+            minimum: Minimum::Constant(0.0),
+            outputs: &[
+                (26, Meaning::Hit),
+                (21, Meaning::Distance),
+                (45, Meaning::Zero),
+            ],
+            loads: &[],
+            body: Some(Body {
+                c: 0x468c,
+                j: 0x46a0,
+                decision: 46,
+                commit: Commit::Unless(0xfe),
+                candidates: &[
+                    (42, Meaning::CandidateDistance),
+                    (46, Meaning::HitKind),
+                    (48, Meaning::Zero),
+                    (25, Meaning::Hit),
+                ],
+                loads: &[],
+                scalars: &[],
+            }),
+            pair: None,
+        },
+    ],
+};
+
+/// The irradiance cache's rays where no far structure is traced, built as
+/// the probes' are: the same two near walks and the third view's walk.
+const CACHE_GATHER_NEAR: Listed = Listed {
+    key: 0xa74a_0746_279f_960d,
+    walks: &[
+        Walk {
+            entry: 0x8c0,
+            exit: 0x13a0,
+            test: 0xb28,
+            bottom: None,
+            ray: [5, 30, 32, 35, 29, 31, 33],
+            copies: &[],
+            view: 0x22c,
+            roots: &[0x7d4],
+            flags: FORCE_NON_OPAQUE,
+            lane_flags: None,
+            mask: Mask::Bits(0x58),
+            minimum: Minimum::Constant(0.0),
+            outputs: &[
+                (19, Meaning::Hit),
+                (15, Meaning::Instance),
+                (5, Meaning::Distance),
+                (24, Meaning::HitKind),
+                (23, Meaning::WeightI),
+                (22, Meaning::WeightJ),
+                (44, Meaning::Zero),
+            ],
+            loads: &[
+                (0x144c, NodeField::Contribution),
+                (0x1478, NodeField::Base),
+                (0x14a8, NodeField::Geometry),
+                (0x14f0, NodeField::Base),
+                (0x1520, NodeField::Geometry),
+                (0x1568, NodeField::InstanceIndex),
+                (0x1598, NodeField::Base),
+                (0x15e0, NodeField::Primitive),
+            ],
+            body: Some(Body {
+                c: 0xef4,
+                j: 0x122c,
+                decision: 60,
+                commit: Commit::When(u32::MAX),
+                candidates: &[
+                    (42, Meaning::CandidateDistance),
+                    (53, Meaning::HitKind),
+                    (7, Meaning::Hit),
+                    (27, Meaning::Instance),
+                ],
+                loads: &[
+                    (0xf2c, NodeField::Contribution),
+                    (0xf58, NodeField::Base),
+                    (0xf88, NodeField::Geometry),
+                    (0x108c, NodeField::InstanceId),
+                    (0x1110, NodeField::Base),
+                    (0x1158, NodeField::Primitive),
+                    (0x11c4, NodeField::InstanceId),
+                ],
+                scalars: &[],
+            }),
+            pair: None,
+        },
+        Walk {
+            entry: 0x1918,
+            exit: 0x23f8,
+            test: 0x1b80,
+            bottom: None,
+            ray: [5, 37, 39, 46, 36, 38, 40],
+            copies: &[],
+            view: 0x22c,
+            roots: &[0x1864],
+            flags: FORCE_NON_OPAQUE,
+            lane_flags: None,
+            mask: Mask::Bits(0x58),
+            minimum: Minimum::Constant(0.0),
+            outputs: &[
+                (20, Meaning::Hit),
+                (15, Meaning::Instance),
+                (5, Meaning::Distance),
+                (24, Meaning::HitKind),
+                (23, Meaning::WeightI),
+                (22, Meaning::WeightJ),
+                (51, Meaning::Zero),
+            ],
+            loads: &[
+                (0x24a4, NodeField::Contribution),
+                (0x24d0, NodeField::Base),
+                (0x2500, NodeField::Geometry),
+                (0x2548, NodeField::Base),
+                (0x2578, NodeField::Geometry),
+                (0x25c0, NodeField::InstanceIndex),
+                (0x25f0, NodeField::Base),
+                (0x2638, NodeField::Primitive),
+            ],
+            body: Some(Body {
+                c: 0x1f4c,
+                j: 0x2284,
+                decision: 67,
+                commit: Commit::When(u32::MAX),
+                candidates: &[
+                    (49, Meaning::CandidateDistance),
+                    (60, Meaning::HitKind),
+                    (16, Meaning::Hit),
+                    (34, Meaning::Instance),
+                ],
+                loads: &[
+                    (0x1f84, NodeField::Contribution),
+                    (0x1fb0, NodeField::Base),
+                    (0x1fe0, NodeField::Geometry),
+                    (0x20e4, NodeField::InstanceId),
+                    (0x2164, NodeField::Base),
+                    (0x21b0, NodeField::Primitive),
+                    (0x221c, NodeField::InstanceId),
+                ],
+                scalars: &[],
+            }),
+            pair: None,
+        },
+        Walk {
+            entry: 0x38d0,
+            exit: 0x4050,
+            test: 0x3b38,
+            bottom: None,
+            ray: [23, 32, 34, 41, 31, 33, 36],
+            copies: &[],
+            view: 0x3810,
+            roots: &[0x3890],
+            flags: FORCE_NON_OPAQUE,
+            lane_flags: None,
+            mask: Mask::Bits(0xff),
+            minimum: Minimum::Constant(0.0),
+            outputs: &[
+                (28, Meaning::Hit),
+                (23, Meaning::Distance),
+                (47, Meaning::Zero),
+            ],
+            loads: &[],
+            body: Some(Body {
+                c: 0x3eec,
+                j: 0x3f00,
+                decision: 48,
+                commit: Commit::Unless(0xfe),
+                candidates: &[
+                    (44, Meaning::CandidateDistance),
+                    (48, Meaning::HitKind),
+                    (50, Meaning::Zero),
+                    (27, Meaning::Hit),
+                ],
+                loads: &[],
+                scalars: &[],
+            }),
+            pair: None,
+        },
+    ],
+};
+
+/// The irradiance probes' shadow rays where no far structure is traced:
+/// the near query alone, ending at its first hit, the code after it asking
+/// only whether it hit.
+const PROBE_SHADOWS_NEAR: Listed = Listed {
+    key: 0x5f13_c955_0dc4_ab39,
+    walks: &[Walk {
+        entry: 0x3c8,
+        exit: 0xad0,
+        test: 0x618,
+        bottom: None,
+        ray: [12, 16, 41, 46, 24, 40, 23],
+        copies: &[],
+        view: 0x5c,
+        roots: &[0x17c],
+        flags: FORCE_OPAQUE | ACCEPT_FIRST_HIT_AND_END_SEARCH,
+        lane_flags: None,
+        mask: Mask::Bits(0x40),
+        minimum: Minimum::Constant(0.0),
+        outputs: &[(10, Meaning::Hit)],
+        loads: &[],
+        body: None,
+        pair: None,
+    }],
+};
+
+/// The screen probes' rays in another build where no far structure is
+/// traced: the near structure's walk culling back faces, a body for each
+/// non-opaque candidate reading its material record, then a second view's
+/// two walks that keep the nearest front face and commit a back face.
+const SCREEN_PROBE_RAYS_NEAR: Listed = Listed {
+    key: 0x9ac4_b1d1_24bf_5473,
+    walks: &[
+        Walk {
+            entry: 0x8d0,
+            exit: 0x1430,
+            test: 0xb7c,
+            bottom: None,
+            ray: [27, 36, 38, 45, 26, 35, 39],
+            copies: &[],
+            view: 0x7b4,
+            roots: &[0x84c],
+            flags: CULL_BACK_FACING_TRIANGLES,
+            lane_flags: None,
+            mask: Mask::Bits(0xda),
+            minimum: Minimum::Constant(0.0),
+            outputs: &[
+                (33, Meaning::Hit),
+                (34, Meaning::Instance),
+                (27, Meaning::Distance),
+                (32, Meaning::HitKind),
+                (28, Meaning::WeightI),
+                (29, Meaning::WeightJ),
+                (46, Meaning::Zero),
+            ],
+            loads: &[
+                (0x1508, NodeField::Contribution),
+                (0x1534, NodeField::Base),
+                (0x1568, NodeField::Geometry),
+                (0x15b8, NodeField::Base),
+                (0x15ec, NodeField::Geometry),
+                (0x1648, NodeField::InstanceIndex),
+                (0x167c, NodeField::Base),
+                (0x16c8, NodeField::Primitive),
+            ],
+            body: Some(Body {
+                c: 0xf8c,
+                j: 0x128c,
+                decision: 65,
+                commit: Commit::When(u32::MAX),
+                candidates: &[
+                    (48, Meaning::CandidateDistance),
+                    (18, Meaning::Hit),
+                    (24, Meaning::Instance),
+                ],
+                loads: &[
+                    (0xfcc, NodeField::Contribution),
+                    (0xff8, NodeField::Base),
+                    (0x102c, NodeField::Geometry),
+                    (0x10d0, NodeField::InstanceId),
+                    (0x1154, NodeField::Base),
+                    (0x11b0, NodeField::Primitive),
+                    (0x122c, NodeField::InstanceId),
+                ],
+                scalars: &[],
+            }),
+            pair: None,
+        },
+        Walk {
+            entry: 0x1818,
+            exit: 0x2030,
+            test: 0x1ab8,
+            bottom: None,
+            ray: [26, 33, 35, 42, 32, 34, 37],
+            copies: &[],
+            view: 0x1714,
+            roots: &[0x1790],
+            flags: FORCE_NON_OPAQUE,
+            lane_flags: None,
+            mask: Mask::Bits(0xff),
+            minimum: Minimum::Constant(0.0),
+            outputs: &[
+                (30, Meaning::Hit),
+                (26, Meaning::Distance),
+                (48, Meaning::Zero),
+            ],
+            loads: &[],
+            body: Some(Body {
+                c: 0x1eac,
+                j: 0x1ec8,
+                decision: 49,
+                commit: Commit::Unless(0xfe),
+                candidates: &[
+                    (45, Meaning::CandidateDistance),
+                    (49, Meaning::HitKind),
+                    (51, Meaning::Zero),
+                    (28, Meaning::Hit),
+                ],
+                loads: &[],
+                scalars: &[],
+            }),
+            pair: None,
+        },
+        Walk {
+            entry: 0x2200,
+            exit: 0x2980,
+            test: 0x246c,
+            bottom: None,
+            ray: [28, 35, 37, 44, 34, 36, 39],
+            copies: &[],
+            view: 0x1714,
+            roots: &[0x2178],
+            flags: FORCE_NON_OPAQUE,
+            lane_flags: None,
+            mask: Mask::Bits(0xff),
+            minimum: Minimum::Constant(0.0),
+            outputs: &[
+                (32, Meaning::Hit),
+                (28, Meaning::Distance),
+                (50, Meaning::Zero),
+            ],
+            loads: &[],
+            body: Some(Body {
+                c: 0x281c,
+                j: 0x2830,
+                decision: 51,
+                commit: Commit::Unless(0xfe),
+                candidates: &[
+                    (47, Meaning::CandidateDistance),
+                    (51, Meaning::HitKind),
+                    (53, Meaning::Zero),
+                    (30, Meaning::Hit),
+                ],
+                loads: &[],
+                scalars: &[],
+            }),
+            pair: None,
+        },
+    ],
+};
+
+/// The screen probes' rays as [`SCREEN_PROBE_RAYS`] traces them, built for
+/// 64 lanes a wave: the near structure or the far one, then the near one
+/// again where the far one missed, culling back faces with a body for each
+/// non-opaque candidate; then a third view's two walks that keep the
+/// nearest front face and commit a back face.
+const SCREEN_PROBE_RAYS_WIDE: Listed = Listed {
+    key: 0xd5f6_125b_5272_3fc9,
+    walks: &[
+        Walk {
+            entry: 0x868,
+            exit: 0x11c8,
+            test: 0xad0,
+            bottom: None,
+            ray: [25, 30, 32, 38, 23, 29, 33],
+            copies: &[],
+            view: 0xfc,
+            roots: &[0x798],
+            flags: CULL_BACK_FACING_TRIANGLES,
+            lane_flags: None,
+            mask: Mask::Bits(0xda),
+            minimum: Minimum::Constant(0.0),
+            outputs: &[
+                (27, Meaning::Hit),
+                (28, Meaning::Instance),
+                (25, Meaning::Distance),
+                (26, Meaning::HitKind),
+                (14, Meaning::WeightI),
+                (24, Meaning::WeightJ),
+                (42, Meaning::Zero),
+            ],
+            loads: &[
+                (0x1264, NodeField::Contribution),
+                (0x1290, NodeField::Base),
+                (0x12c0, NodeField::Geometry),
+                (0x130c, NodeField::Base),
+                (0x133c, NodeField::Geometry),
+                (0x1388, NodeField::InstanceIndex),
+                (0x13bc, NodeField::Base),
+                (0x13fc, NodeField::Primitive),
+            ],
+            body: Some(Body {
+                c: 0xe9c,
+                j: 0x1054,
+                decision: 56,
+                commit: Commit::When(u32::MAX),
+                candidates: &[
+                    (41, Meaning::CandidateDistance),
+                    (17, Meaning::Hit),
+                    (19, Meaning::Instance),
+                ],
+                loads: &[
+                    (0xed4, NodeField::Contribution),
+                    (0xf00, NodeField::Base),
+                    (0xf30, NodeField::Geometry),
+                    (0xfcc, NodeField::InstanceId),
+                ],
+                scalars: &[],
+            }),
+            pair: None,
+        },
+        Walk {
+            entry: 0x16f8,
+            exit: 0x2170,
+            test: 0x1950,
+            bottom: None,
+            ray: [34, 26, 39, 40, 41, 42, 43],
+            copies: &[],
+            view: 0x15d8,
+            roots: &[0x167c],
+            flags: CULL_BACK_FACING_TRIANGLES,
+            lane_flags: None,
+            mask: Mask::Bits(0xda),
+            minimum: Minimum::Constant(0.0),
+            outputs: &[
+                (32, Meaning::Hit),
+                (33, Meaning::Instance),
+                (34, Meaning::Distance),
+                (27, Meaning::HitKind),
+                (30, Meaning::WeightI),
+                (31, Meaning::WeightJ),
+                (22, Meaning::Zero),
+            ],
+            loads: &[
+                (0x2cd0, NodeField::Contribution),
+                (0x2cfc, NodeField::Base),
+                (0x2d30, NodeField::Geometry),
+                (0x2d78, NodeField::Base),
+                (0x2dac, NodeField::Geometry),
+                (0x2df8, NodeField::InstanceIndex),
+                (0x2e2c, NodeField::Base),
+                (0x2e6c, NodeField::Primitive),
+            ],
+            body: Some(Body {
+                c: 0x1d24,
+                j: 0x1ffc,
+                decision: 65,
+                commit: Commit::When(u32::MAX),
+                candidates: &[
+                    (49, Meaning::CandidateDistance),
+                    (13, Meaning::Hit),
+                    (14, Meaning::Instance),
+                ],
+                loads: &[
+                    (0x1d5c, NodeField::Contribution),
+                    (0x1d88, NodeField::Base),
+                    (0x1db8, NodeField::Geometry),
+                    (0x1e54, NodeField::InstanceId),
+                    (0x1ed4, NodeField::Base),
+                    (0x1f20, NodeField::Primitive),
+                    (0x1f9c, NodeField::InstanceId),
+                ],
+                scalars: &[],
+            }),
+            pair: Some(2),
+        },
+        Walk {
+            entry: 0x22a8,
+            exit: 0x2c00,
+            test: 0x2500,
+            bottom: None,
+            ray: [23, 26, 34, 40, 41, 42, 43],
+            copies: &[],
+            view: 0xfc,
+            roots: &[0x2240],
+            flags: CULL_BACK_FACING_TRIANGLES,
+            lane_flags: None,
+            mask: Mask::Bits(0xda),
+            minimum: Minimum::Constant(0.0),
+            outputs: &[
+                (32, Meaning::Hit),
+                (33, Meaning::Instance),
+                (23, Meaning::Distance),
+                (27, Meaning::HitKind),
+                (30, Meaning::WeightI),
+                (31, Meaning::WeightJ),
+                (22, Meaning::Zero),
+            ],
+            loads: &[],
+            body: Some(Body {
+                c: 0x28d4,
+                j: 0x2a8c,
+                decision: 57,
+                commit: Commit::When(u32::MAX),
+                candidates: &[
+                    (46, Meaning::CandidateDistance),
+                    (24, Meaning::Hit),
+                    (25, Meaning::Instance),
+                ],
+                loads: &[
+                    (0x290c, NodeField::Contribution),
+                    (0x2938, NodeField::Base),
+                    (0x2968, NodeField::Geometry),
+                    (0x2a44, NodeField::InstanceId),
+                ],
+                scalars: &[],
+            }),
+            pair: Some(1),
+        },
+        Walk {
+            entry: 0x2fb0,
+            exit: 0x3730,
+            test: 0x321c,
+            bottom: None,
+            ray: [25, 32, 34, 41, 31, 33, 36],
+            copies: &[],
+            view: 0xec,
+            roots: &[0x2f1c],
+            flags: FORCE_NON_OPAQUE,
+            lane_flags: None,
+            mask: Mask::Bits(0xff),
+            minimum: Minimum::Constant(0.0),
+            outputs: &[
+                (29, Meaning::Hit),
+                (25, Meaning::Distance),
+                (47, Meaning::Zero),
+            ],
+            loads: &[],
+            body: Some(Body {
+                c: 0x35cc,
+                j: 0x35e0,
+                decision: 48,
+                commit: Commit::Unless(0xfe),
+                candidates: &[
+                    (44, Meaning::CandidateDistance),
+                    (48, Meaning::HitKind),
+                    (50, Meaning::Zero),
+                    (27, Meaning::Hit),
+                ],
+                loads: &[],
+                scalars: &[],
+            }),
+            pair: None,
+        },
+        Walk {
+            entry: 0x38f8,
+            exit: 0x4078,
+            test: 0x3b64,
+            bottom: None,
+            ray: [27, 34, 36, 43, 33, 35, 38],
+            copies: &[],
+            view: 0xec,
+            roots: &[0x3864],
+            flags: FORCE_NON_OPAQUE,
+            lane_flags: None,
+            mask: Mask::Bits(0xff),
+            minimum: Minimum::Constant(0.0),
+            outputs: &[
+                (31, Meaning::Hit),
+                (27, Meaning::Distance),
+                (49, Meaning::Zero),
+            ],
+            loads: &[],
+            body: Some(Body {
+                c: 0x3f14,
+                j: 0x3f28,
+                decision: 50,
+                commit: Commit::Unless(0xfe),
+                candidates: &[
+                    (46, Meaning::CandidateDistance),
+                    (50, Meaning::HitKind),
+                    (52, Meaning::Zero),
+                    (29, Meaning::Hit),
+                ],
+                loads: &[],
+                scalars: &[],
+            }),
+            pair: None,
+        },
+    ],
+};
+
+/// The wide screen probes' rays again: the same code as
+/// [`SCREEN_PROBE_RAYS_WIDE`] in a container of its own.
+const SCREEN_PROBE_RAYS_WIDE_TWIN: Listed = Listed {
+    key: 0xca91_c139_2fd0_98a4,
+    walks: SCREEN_PROBE_RAYS_WIDE.walks,
+};
+
+/// The screen probes' rays in a build of 64 lanes a wave where no far
+/// structure is traced: the near structure's walk culling back faces, a
+/// body for each non-opaque candidate reading its material record, then a
+/// second view's two walks that keep the nearest front face and commit a
+/// back face.
+const SCREEN_PROBE_RAYS_WIDE_NEAR: Listed = Listed {
+    key: 0xf76a_be01_1ea6_78b3,
+    walks: &[
+        Walk {
+            entry: 0x868,
+            exit: 0x12f0,
+            test: 0xad0,
+            bottom: None,
+            ray: [25, 23, 24, 37, 39, 41, 42],
+            copies: &[],
+            view: 0x744,
+            roots: &[0x7ec],
+            flags: CULL_BACK_FACING_TRIANGLES,
+            lane_flags: None,
+            mask: Mask::Bits(0xda),
+            minimum: Minimum::Constant(0.0),
+            outputs: &[
+                (28, Meaning::Hit),
+                (32, Meaning::Instance),
+                (25, Meaning::Distance),
+                (26, Meaning::HitKind),
+                (27, Meaning::WeightI),
+                (31, Meaning::WeightJ),
+                (44, Meaning::Zero),
+            ],
+            loads: &[
+                (0x13a0, NodeField::Contribution),
+                (0x13cc, NodeField::Base),
+                (0x13fc, NodeField::Geometry),
+                (0x1448, NodeField::Base),
+                (0x1478, NodeField::Geometry),
+                (0x14cc, NodeField::InstanceIndex),
+                (0x14f8, NodeField::Base),
+                (0x153c, NodeField::Primitive),
+            ],
+            body: Some(Body {
+                c: 0xea4,
+                j: 0x117c,
+                decision: 62,
+                commit: Commit::When(u32::MAX),
+                candidates: &[
+                    (46, Meaning::CandidateDistance),
+                    (17, Meaning::Hit),
+                    (18, Meaning::Instance),
+                ],
+                loads: &[
+                    (0xedc, NodeField::Contribution),
+                    (0xf08, NodeField::Base),
+                    (0xf38, NodeField::Geometry),
+                    (0xfd4, NodeField::InstanceId),
+                    (0x1054, NodeField::Base),
+                    (0x10a0, NodeField::Primitive),
+                    (0x111c, NodeField::InstanceId),
+                ],
+                scalars: &[],
+            }),
+            pair: None,
+        },
+        Walk {
+            entry: 0x1678,
+            exit: 0x1e00,
+            test: 0x18ec,
+            bottom: None,
+            ray: [24, 31, 33, 40, 30, 32, 35],
+            copies: &[],
+            view: 0x108,
+            roots: &[0x15e4],
+            flags: FORCE_NON_OPAQUE,
+            lane_flags: None,
+            mask: Mask::Bits(0xff),
+            minimum: Minimum::Constant(0.0),
+            outputs: &[
+                (28, Meaning::Hit),
+                (24, Meaning::Distance),
+                (46, Meaning::Zero),
+            ],
+            loads: &[],
+            body: Some(Body {
+                c: 0x1c9c,
+                j: 0x1cb0,
+                decision: 47,
+                commit: Commit::Unless(0xfe),
+                candidates: &[
+                    (43, Meaning::CandidateDistance),
+                    (47, Meaning::HitKind),
+                    (49, Meaning::Zero),
+                    (26, Meaning::Hit),
+                ],
+                loads: &[],
+                scalars: &[],
+            }),
+            pair: None,
+        },
+        Walk {
+            entry: 0x1fc8,
+            exit: 0x2750,
+            test: 0x223c,
+            bottom: None,
+            ray: [26, 33, 35, 42, 32, 34, 37],
+            copies: &[],
+            view: 0x108,
+            roots: &[0x1f34],
+            flags: FORCE_NON_OPAQUE,
+            lane_flags: None,
+            mask: Mask::Bits(0xff),
+            minimum: Minimum::Constant(0.0),
+            outputs: &[
+                (30, Meaning::Hit),
+                (26, Meaning::Distance),
+                (48, Meaning::Zero),
+            ],
+            loads: &[],
+            body: Some(Body {
+                c: 0x25ec,
+                j: 0x2600,
+                decision: 49,
+                commit: Commit::Unless(0xfe),
+                candidates: &[
+                    (45, Meaning::CandidateDistance),
+                    (49, Meaning::HitKind),
+                    (51, Meaning::Zero),
+                    (28, Meaning::Hit),
+                ],
+                loads: &[],
+                scalars: &[],
+            }),
+            pair: None,
+        },
+    ],
+};
+
+/// The wide screen probes' rays where no far structure is traced, again:
+/// the same code as
+/// [`SCREEN_PROBE_RAYS_WIDE_NEAR`] in a container of its own.
+const SCREEN_PROBE_RAYS_WIDE_NEAR_TWIN: Listed = Listed {
+    key: 0x0f93_82de_7390_1605,
+    walks: SCREEN_PROBE_RAYS_WIDE_NEAR.walks,
+};
+
+/// The screen reflections' rays, one from each pixel: outside a sphere
+/// around a point the first structure's query; inside it the second's and,
+/// where that commits nothing, the first's again from where the ray leaves
+/// the sphere. Each culls back faces with opacity decided as D3D12 decides
+/// it and a body for each non-opaque candidate that reads its material
+/// record; after each, the hit's geometry.
+const REFLECTION_RAYS: Listed = Listed {
+    key: 0xbe59_cd59_3738_e557,
+    walks: &[
+        Walk {
+            entry: 0xb98,
+            exit: 0x1468,
+            test: 0xe00,
+            bottom: None,
+            ray: [15, 20, 22, 23, 24, 25, 32],
+            copies: &[],
+            view: 0x948,
+            roots: &[0xafc],
+            flags: CULL_BACK_FACING_TRIANGLES,
+            lane_flags: None,
+            mask: Mask::Bits(0xd8),
+            minimum: Minimum::Constant(0.0),
+            outputs: &[
+                (16, Meaning::Hit),
+                (18, Meaning::Instance),
+                (15, Meaning::Distance),
+                (37, Meaning::Zero),
+            ],
+            loads: &[(0x14f0, NodeField::Base), (0x1520, NodeField::Geometry)],
+            body: Some(Body {
+                c: 0x11ac,
+                j: 0x130c,
+                decision: 45,
+                commit: Commit::When(u32::MAX),
+                candidates: &[
+                    (35, Meaning::CandidateDistance),
+                    (17, Meaning::Hit),
+                    (19, Meaning::Instance),
+                ],
+                loads: &[
+                    (0x11e0, NodeField::Contribution),
+                    (0x1208, NodeField::Base),
+                    (0x123c, NodeField::Geometry),
+                ],
+                scalars: &[],
+            }),
+            pair: None,
+        },
+        Walk {
+            entry: 0x1728,
+            exit: 0x1fe8,
+            test: 0x1980,
+            bottom: None,
+            ray: [23, 25, 27, 28, 29, 30, 32],
+            copies: &[],
+            view: 0x163c,
+            roots: &[0x16e0],
+            flags: CULL_BACK_FACING_TRIANGLES,
+            lane_flags: None,
+            mask: Mask::Bits(0xd8),
+            minimum: Minimum::Constant(0.0),
+            outputs: &[
+                (16, Meaning::Hit),
+                (19, Meaning::Instance),
+                (23, Meaning::Distance),
+                (21, Meaning::Zero),
+            ],
+            loads: &[(0x2a68, NodeField::Base), (0x2a9c, NodeField::Geometry)],
+            body: Some(Body {
+                c: 0x1d2c,
+                j: 0x1e8c,
+                decision: 48,
+                commit: Commit::When(u32::MAX),
+                candidates: &[
+                    (39, Meaning::CandidateDistance),
+                    (22, Meaning::Hit),
+                    (24, Meaning::Instance),
+                ],
+                loads: &[
+                    (0x1d60, NodeField::Contribution),
+                    (0x1d88, NodeField::Base),
+                    (0x1dbc, NodeField::Geometry),
+                ],
+                scalars: &[],
+            }),
+            pair: Some(2),
+        },
+        Walk {
+            entry: 0x2108,
+            exit: 0x29c8,
+            test: 0x2360,
+            bottom: None,
+            ray: [15, 25, 26, 27, 28, 29, 30],
+            copies: &[],
+            view: 0x948,
+            roots: &[0x208c],
+            flags: CULL_BACK_FACING_TRIANGLES,
+            lane_flags: None,
+            mask: Mask::Bits(0xd8),
+            minimum: Minimum::Constant(0.0),
+            outputs: &[
+                (16, Meaning::Hit),
+                (19, Meaning::Instance),
+                (15, Meaning::Distance),
+                (21, Meaning::Zero),
+            ],
+            loads: &[],
+            body: Some(Body {
+                c: 0x270c,
+                j: 0x286c,
+                decision: 46,
+                commit: Commit::When(u32::MAX),
+                candidates: &[
+                    (37, Meaning::CandidateDistance),
+                    (23, Meaning::Hit),
+                    (24, Meaning::Instance),
+                ],
+                loads: &[
+                    (0x2740, NodeField::Contribution),
+                    (0x2768, NodeField::Base),
+                    (0x279c, NodeField::Geometry),
+                ],
+                scalars: &[],
+            }),
+            pair: Some(1),
+        },
+    ],
+};
+
+/// The lights' shadow rays, a program of 64 lanes a wave: from each pixel
+/// of a tile toward the light of the tile's record, one query culling back
+/// faces that takes every triangle as opaque and ends at its first hit; the
+/// code after it asks only whether it hit, and how far.
+const LIGHT_SHADOWS: Listed = Listed {
+    key: 0x4e81_6e1e_f600_ddcf,
+    walks: &[Walk {
+        entry: 0x1460,
+        exit: 0x1c18,
+        test: 0x1700,
+        bottom: None,
+        ray: [8, 47, 48, 49, 50, 51, 5],
+        copies: &[],
+        view: 0x138c,
+        roots: &[0x1414],
+        flags: FORCE_OPAQUE | ACCEPT_FIRST_HIT_AND_END_SEARCH | CULL_BACK_FACING_TRIANGLES,
+        lane_flags: None,
+        mask: Mask::Bits(0xc0),
+        minimum: Minimum::Constant(0.0),
+        outputs: &[
+            (9, Meaning::Hit),
+            (8, Meaning::Distance),
+            (34, Meaning::Zero),
+            (7, Meaning::Zero),
+        ],
+        loads: &[],
+        body: None,
+        pair: None,
+    }],
+};
+
+/// The deferred gather's rays, one from each pixel: a closest-hit query
+/// culling back faces that takes every triangle it reaches as opaque; after
+/// it, the hit's geometry, instance index and primitive.
+const DEFERRED_GATHER_RAYS: Listed = Listed {
+    key: 0x645f_9200_02a6_a43f,
+    walks: &[Walk {
+        entry: 0x708,
+        exit: 0xea8,
+        test: 0x984,
+        bottom: None,
+        ray: [17, 28, 29, 30, 31, 32, 33],
+        copies: &[],
+        view: 0x610,
+        roots: &[0x6b4],
+        flags: FORCE_OPAQUE | CULL_BACK_FACING_TRIANGLES,
+        lane_flags: None,
+        mask: Mask::Bits(0xc0),
+        minimum: Minimum::Constant(0.0),
+        outputs: &[
+            (21, Meaning::Hit),
+            (22, Meaning::Instance),
+            (17, Meaning::Distance),
+            (18, Meaning::HitKind),
+            (19, Meaning::WeightI),
+            (20, Meaning::WeightJ),
+            (37, Meaning::Zero),
+        ],
+        loads: &[
+            (0xf44, NodeField::Base),
+            (0xf74, NodeField::Geometry),
+            (0xfbc, NodeField::InstanceIndex),
+            (0xfe8, NodeField::Base),
+            (0x1034, NodeField::Primitive),
+        ],
+        body: None,
+        pair: None,
+    }],
+};
+
+/// The deferred gather's rays in a build of 64 lanes a wave, one from each
+/// pixel of a tile: the same closest-hit query and reads as
+/// [`DEFERRED_GATHER_RAYS`].
+const DEFERRED_GATHER_RAYS_WIDE: Listed = Listed {
+    key: 0xc446_97c4_f620_d86e,
+    walks: &[Walk {
+        entry: 0x710,
+        exit: 0xeb0,
+        test: 0x988,
+        bottom: None,
+        ray: [17, 28, 29, 30, 31, 32, 33],
+        copies: &[],
+        view: 0x610,
+        roots: &[0x6b4],
+        flags: FORCE_OPAQUE | CULL_BACK_FACING_TRIANGLES,
+        lane_flags: None,
+        mask: Mask::Bits(0xc0),
+        minimum: Minimum::Constant(0.0),
+        outputs: &[
+            (21, Meaning::Hit),
+            (23, Meaning::Instance),
+            (17, Meaning::Distance),
+            (18, Meaning::HitKind),
+            (19, Meaning::WeightI),
+            (20, Meaning::WeightJ),
+            (37, Meaning::Zero),
+        ],
+        loads: &[
+            (0xf4c, NodeField::Base),
+            (0xf7c, NodeField::Geometry),
+            (0xfc4, NodeField::InstanceIndex),
+            (0xff0, NodeField::Base),
+            (0x103c, NodeField::Primitive),
+        ],
+        body: None,
+        pair: None,
+    }],
+};
+
+/// The wide deferred gather's rays again: the same code as
+/// [`DEFERRED_GATHER_RAYS_WIDE`] in a container of its own.
+const DEFERRED_GATHER_RAYS_WIDE_TWIN: Listed = Listed {
+    key: 0xbe1e_7049_f0bd_75d0,
+    walks: DEFERRED_GATHER_RAYS_WIDE.walks,
+};
+
+/// The deferred gather's rays as [`DEFERRED_GATHER_RAYS`] traces them, in
+/// the 32-bit form, the top level walked by the whole wave and the bottom
+/// level by each lane: the same closest-hit query culling back faces that
+/// takes every triangle as opaque, and the same reads after it.
+const DEFERRED_GATHER_RAYS_NARROW: Listed = Listed {
+    key: 0x47c4_6db3_87f3_0d7e,
+    walks: &[Walk {
+        entry: 0x6f8,
+        exit: 0x1290,
+        test: 0x750,
+        bottom: Some(0xdf8),
+        ray: [12, 21, 23, 24, 2, 4, 3],
+        copies: &[],
+        view: 0x608,
+        roots: &[0x664],
+        flags: FORCE_OPAQUE | CULL_BACK_FACING_TRIANGLES,
+        lane_flags: None,
+        mask: Mask::Bits(0xc0),
+        minimum: Minimum::Constant(0.0),
+        outputs: &[
+            (19, Meaning::Hit),
+            (22, Meaning::Instance),
+            (12, Meaning::Distance),
+            (15, Meaning::HitKind),
+            (14, Meaning::WeightI),
+            (16, Meaning::WeightJ),
+            (20, Meaning::Zero),
+        ],
+        loads: &[
+            (0x1334, NodeField::Base),
+            (0x1364, NodeField::Geometry),
+            (0x13ac, NodeField::InstanceIndex),
+            (0x13d0, NodeField::Base),
+            (0x1420, NodeField::Primitive),
+        ],
+        body: None,
+        pair: None,
+    }],
+};
+
+/// The closest depth's rays, eight a thread around a record's normal, in
+/// the 32-bit form, the top level walked by the whole wave and the bottom
+/// level by each lane: each a closest-hit query of the opaque triangles
+/// alone, no face culled, from a least distance the record holds; the code
+/// after it asks whether it hit, how far and which face.
+const CLOSEST_DEPTH_RAYS: Listed = Listed {
+    key: 0x0273_7aba_304c_298a,
+    walks: &[Walk {
+        entry: 0x3f8,
+        exit: 0xfc0,
+        test: 0x450,
+        bottom: Some(0xb08),
+        ray: [25, 24, 23, 22, 37, 36, 35],
+        copies: &[],
+        view: 0x98,
+        roots: &[0x374],
+        flags: CULL_NON_OPAQUE,
+        lane_flags: None,
+        mask: Mask::Bits(0xd5),
+        minimum: Minimum::Register {
+            register: 26,
+            test: 0xda4,
+        },
+        outputs: &[
+            (28, Meaning::Hit),
+            (25, Meaning::Distance),
+            (18, Meaning::HitKind),
+            (33, Meaning::Zero),
+        ],
+        loads: &[],
+        body: None,
+        pair: None,
+    }],
+};
+
+/// The pixels' shadow rays as [`PIXEL_SHADOWS`] traces them, in the 32-bit
+/// form, the top level walked by the whole wave and the bottom level by
+/// each lane: by a uniform root constant the first structure's query and
+/// then the second's where it missed, or the second's alone; each ends at
+/// its first hit, the least distance a hundredth of the offset along the
+/// normal.
+const PIXEL_SHADOWS_NARROW: Listed = Listed {
+    key: 0x51ad_a146_938b_49a2,
+    walks: &[
+        Walk {
+            entry: 0x6c0,
+            exit: 0x1218,
+            test: 0x718,
+            bottom: Some(0xdc8),
+            ray: [22, 4, 5, 6, 8, 9, 10],
+            copies: &[],
+            view: 0x620,
+            roots: &[0x66c],
+            flags: FORCE_OPAQUE | ACCEPT_FIRST_HIT_AND_END_SEARCH,
+            lane_flags: None,
+            mask: Mask::Bits(0x80),
+            minimum: Minimum::Register {
+                register: 7,
+                test: 0x1040,
+            },
+            outputs: &[(14, Meaning::Hit)],
+            loads: &[],
+            body: None,
+            pair: None,
+        },
+        Walk {
+            entry: 0x12c0,
+            exit: 0x1e20,
+            test: 0x1318,
+            bottom: Some(0x19d0),
+            ray: [11, 4, 5, 6, 8, 9, 10],
+            copies: &[],
+            view: 0x5dc,
+            roots: &[0x1250],
+            flags: FORCE_OPAQUE | ACCEPT_FIRST_HIT_AND_END_SEARCH | CULL_BACK_FACING_TRIANGLES,
+            lane_flags: None,
+            mask: Mask::Bits(0x40),
+            minimum: Minimum::Register {
+                register: 7,
+                test: 0x1c48,
+            },
+            outputs: &[(13, Meaning::Hit)],
+            loads: &[],
+            body: None,
+            pair: None,
+        },
+        Walk {
+            entry: 0x1f70,
+            exit: 0x2ad0,
+            test: 0x1fc8,
+            bottom: Some(0x2680),
+            ray: [11, 4, 5, 6, 8, 9, 10],
+            copies: &[],
+            view: 0x5dc,
+            roots: &[0x1efc],
+            flags: FORCE_OPAQUE | ACCEPT_FIRST_HIT_AND_END_SEARCH | CULL_BACK_FACING_TRIANGLES,
+            lane_flags: None,
+            mask: Mask::Bits(0x40),
+            minimum: Minimum::Register {
+                register: 7,
+                test: 0x28f8,
+            },
+            outputs: &[(12, Meaning::Hit)],
+            loads: &[],
+            body: None,
+            pair: None,
+        },
+    ],
+};
+
+/// The distant lights' shadow rays over a segment toward the light, in the
+/// 32-bit form, the top level walked by the whole wave and the bottom
+/// level by each lane: one structure's query, then a second's where it
+/// missed, and the same again over a second segment. Each ends at its
+/// first hit and takes every triangle it reaches, its front faces culled
+/// and, where a lane's flags say so, its triangles not opaque; after each,
+/// the hit's contribution and geometry name the record whose bit decides
+/// the shadow.
+const DISTANT_LIGHT_SHADOWS: Listed = Listed {
+    key: 0xb0f7_1128_0e29_8008,
+    walks: &[
+        Walk {
+            entry: 0x1ab0,
+            exit: 0x2660,
+            test: 0x1b08,
+            bottom: Some(0x21b8),
+            ray: [40, 70, 71, 72, 73, 74, 75],
+            copies: &[],
+            view: 0x1990,
+            roots: &[0x1a40],
+            flags: FORCE_OPAQUE
+                | ACCEPT_FIRST_HIT_AND_END_SEARCH
+                | CULL_FRONT_FACING_TRIANGLES
+                | SKIP_PROCEDURAL_PRIMITIVES,
+            lane_flags: Some(15),
+            mask: Mask::Bits(0xc0),
+            minimum: Minimum::Register {
+                register: 79,
+                test: 0x2474,
+            },
+            outputs: &[
+                (35, Meaning::Hit),
+                (36, Meaning::Instance),
+                (39, Meaning::Zero),
+            ],
+            loads: &[
+                (0x26e0, NodeField::Contribution),
+                (0x2708, NodeField::Base),
+                (0x2738, NodeField::Geometry),
+            ],
+            body: None,
+            pair: None,
+        },
+        Walk {
+            entry: 0x2808,
+            exit: 0x33b0,
+            test: 0x2860,
+            bottom: Some(0x2f10),
+            ray: [33, 70, 71, 72, 73, 74, 75],
+            copies: &[],
+            view: 0x2758,
+            roots: &[0x27a0],
+            flags: FORCE_OPAQUE
+                | ACCEPT_FIRST_HIT_AND_END_SEARCH
+                | CULL_FRONT_FACING_TRIANGLES
+                | SKIP_PROCEDURAL_PRIMITIVES,
+            lane_flags: Some(15),
+            mask: Mask::Bits(0xc0),
+            minimum: Minimum::Register {
+                register: 32,
+                test: 0x31cc,
+            },
+            outputs: &[
+                (35, Meaning::Hit),
+                (36, Meaning::Instance),
+                (37, Meaning::Zero),
+            ],
+            loads: &[
+                (0x3428, NodeField::Contribution),
+                (0x344c, NodeField::Base),
+                (0x3480, NodeField::Geometry),
+            ],
+            body: None,
+            pair: None,
+        },
+        Walk {
+            entry: 0x3af8,
+            exit: 0x46a8,
+            test: 0x3b50,
+            bottom: Some(0x4208),
+            ray: [79, 70, 71, 72, 73, 74, 75],
+            copies: &[],
+            view: 0x1990,
+            roots: &[0x3a64],
+            flags: FORCE_OPAQUE
+                | ACCEPT_FIRST_HIT_AND_END_SEARCH
+                | CULL_FRONT_FACING_TRIANGLES
+                | SKIP_PROCEDURAL_PRIMITIVES,
+            lane_flags: Some(15),
+            mask: Mask::Bits(0xc0),
+            minimum: Minimum::Register {
+                register: 18,
+                test: 0x44c4,
+            },
+            outputs: &[
+                (19, Meaning::Hit),
+                (20, Meaning::Instance),
+                (36, Meaning::Zero),
+            ],
+            loads: &[
+                (0x4710, NodeField::Contribution),
+                (0x4738, NodeField::Base),
+                (0x4768, NodeField::Geometry),
+            ],
+            body: None,
+            pair: None,
+        },
+        Walk {
+            entry: 0x4828,
+            exit: 0x53d8,
+            test: 0x4880,
+            bottom: Some(0x4f38),
+            ray: [17, 70, 71, 72, 73, 74, 75],
+            copies: &[],
+            view: 0x2758,
+            roots: &[0x47c0],
+            flags: FORCE_OPAQUE
+                | ACCEPT_FIRST_HIT_AND_END_SEARCH
+                | CULL_FRONT_FACING_TRIANGLES
+                | SKIP_PROCEDURAL_PRIMITIVES,
+            lane_flags: Some(15),
+            mask: Mask::Bits(0xc0),
+            minimum: Minimum::Register {
+                register: 16,
+                test: 0x51f4,
+            },
+            outputs: &[
+                (19, Meaning::Hit),
+                (20, Meaning::Instance),
+                (35, Meaning::Zero),
+            ],
+            loads: &[
+                (0x5438, NodeField::Contribution),
+                (0x545c, NodeField::Base),
+                (0x5490, NodeField::Geometry),
+            ],
+            body: None,
+            pair: None,
+        },
+    ],
+};
+
+/// The screen probes' rays as [`SCREEN_PROBE_RAYS`] traces them, in the
+/// 32-bit form, the top level walked by the whole wave and the bottom
+/// level by each lane: the near structure or the far one, then the near
+/// one again where the far one missed, culling back faces with a body for
+/// each non-opaque candidate that reads its material record; then a third
+/// view's two walks whose bodies keep the nearest front face and commit a
+/// back face.
+const SCREEN_PROBE_RAYS_NARROW: Listed = Listed {
+    key: 0x306e_8053_bb5c_7b83,
+    walks: &[
+        Walk {
+            entry: 0x8a8,
+            exit: 0x1680,
+            test: 0x900,
+            bottom: Some(0xfc0),
+            ray: [28, 22, 23, 24, 7, 8, 9],
+            copies: &[],
+            view: 0x600,
+            roots: &[0x7f0],
+            flags: CULL_BACK_FACING_TRIANGLES,
+            lane_flags: None,
+            mask: Mask::Bits(0xda),
+            minimum: Minimum::Constant(0.0),
+            outputs: &[
+                (30, Meaning::Hit),
+                (31, Meaning::Instance),
+                (28, Meaning::Distance),
+                (17, Meaning::HitKind),
+                (27, Meaning::WeightI),
+                (29, Meaning::WeightJ),
+                (18, Meaning::Zero),
+            ],
+            loads: &[
+                (0x172c, NodeField::Contribution),
+                (0x1758, NodeField::Base),
+                (0x178c, NodeField::Geometry),
+                (0x17d4, NodeField::Base),
+                (0x1808, NodeField::Geometry),
+                (0x1850, NodeField::InstanceIndex),
+                (0x1884, NodeField::Base),
+                (0x18c4, NodeField::Primitive),
+            ],
+            body: Some(Body {
+                c: 0x12a0,
+                j: 0x1464,
+                decision: 54,
+                commit: Commit::When(u32::MAX),
+                candidates: &[(50, Meaning::CandidateDistance), (26, Meaning::Hit)],
+                loads: &[
+                    (0x12d0, NodeField::Contribution),
+                    (0x1304, NodeField::Base),
+                    (0x1334, NodeField::Geometry),
+                    (0x13dc, NodeField::InstanceId),
+                ],
+                scalars: &[
+                    (1, Meaning::Offset),
+                    (40, Meaning::Offset),
+                    (41, Meaning::Offset),
+                    (63, Meaning::Instance),
+                ],
+            }),
+            pair: None,
+        },
+        Walk {
+            entry: 0x1ba8,
+            exit: 0x2ac0,
+            test: 0x1c00,
+            bottom: Some(0x22c0),
+            ray: [37, 18, 19, 20, 7, 8, 9],
+            copies: &[],
+            view: 0x1aa0,
+            roots: &[0x1b20],
+            flags: CULL_BACK_FACING_TRIANGLES,
+            lane_flags: None,
+            mask: Mask::Bits(0xda),
+            minimum: Minimum::Constant(0.0),
+            outputs: &[
+                (33, Meaning::Hit),
+                (35, Meaning::Instance),
+                (37, Meaning::Distance),
+                (29, Meaning::HitKind),
+                (31, Meaning::WeightI),
+                (34, Meaning::WeightJ),
+                (22, Meaning::Zero),
+            ],
+            loads: &[
+                (0x3a68, NodeField::Contribution),
+                (0x3a94, NodeField::Base),
+                (0x3ac8, NodeField::Geometry),
+                (0x3b10, NodeField::Base),
+                (0x3b44, NodeField::Geometry),
+                (0x3b90, NodeField::InstanceIndex),
+                (0x3bc4, NodeField::Base),
+                (0x3c04, NodeField::Primitive),
+            ],
+            body: Some(Body {
+                c: 0x25a0,
+                j: 0x288c,
+                decision: 62,
+                commit: Commit::When(u32::MAX),
+                candidates: &[(54, Meaning::CandidateDistance), (36, Meaning::Hit)],
+                loads: &[
+                    (0x25d0, NodeField::Contribution),
+                    (0x2604, NodeField::Base),
+                    (0x2634, NodeField::Geometry),
+                    (0x26d8, NodeField::InstanceId),
+                    (0x2768, NodeField::Base),
+                    (0x27b0, NodeField::Primitive),
+                    (0x282c, NodeField::InstanceId),
+                ],
+                scalars: &[
+                    (1, Meaning::Offset),
+                    (22, Meaning::Offset),
+                    (23, Meaning::Offset),
+                    (62, Meaning::Instance),
+                ],
+            }),
+            pair: Some(2),
+        },
+        Walk {
+            entry: 0x2be8,
+            exit: 0x39a0,
+            test: 0x2c40,
+            bottom: Some(0x32f0),
+            ray: [25, 18, 19, 20, 7, 8, 9],
+            copies: &[],
+            view: 0x600,
+            roots: &[0x2b6c],
+            flags: CULL_BACK_FACING_TRIANGLES,
+            lane_flags: None,
+            mask: Mask::Bits(0xda),
+            minimum: Minimum::Constant(0.0),
+            outputs: &[
+                (33, Meaning::Hit),
+                (35, Meaning::Instance),
+                (25, Meaning::Distance),
+                (29, Meaning::HitKind),
+                (31, Meaning::WeightI),
+                (34, Meaning::WeightJ),
+                (22, Meaning::Zero),
+            ],
+            loads: &[],
+            body: Some(Body {
+                c: 0x35d0,
+                j: 0x378c,
+                decision: 57,
+                commit: Commit::When(u32::MAX),
+                candidates: &[(54, Meaning::CandidateDistance), (39, Meaning::Hit)],
+                loads: &[
+                    (0x3600, NodeField::Contribution),
+                    (0x3634, NodeField::Base),
+                    (0x3664, NodeField::Geometry),
+                    (0x3744, NodeField::InstanceId),
+                ],
+                scalars: &[
+                    (22, Meaning::Offset),
+                    (23, Meaning::Offset),
+                    (29, Meaning::Offset),
+                    (61, Meaning::Instance),
+                ],
+            }),
+            pair: Some(1),
+        },
+        Walk {
+            entry: 0x3d38,
+            exit: 0x4908,
+            test: 0x3d90,
+            bottom: Some(0x4440),
+            ray: [16, 10, 12, 13, 7, 8, 9],
+            copies: &[],
+            view: 0x3c4c,
+            roots: &[0x3cb4],
+            flags: FORCE_NON_OPAQUE,
+            lane_flags: None,
+            mask: Mask::Bits(0xff),
+            minimum: Minimum::Constant(0.0),
+            outputs: &[
+                (35, Meaning::Hit),
+                (16, Meaning::Distance),
+                (34, Meaning::Zero),
+            ],
+            loads: &[],
+            body: Some(Body {
+                c: 0x46f0,
+                j: 0x4720,
+                decision: 50,
+                commit: Commit::Unless(0xfe),
+                candidates: &[
+                    (53, Meaning::Facing),
+                    (52, Meaning::CandidateDistance),
+                    (37, Meaning::Hit),
+                ],
+                loads: &[],
+                scalars: &[(32, Meaning::Zero)],
+            }),
+            pair: None,
+        },
+        Walk {
+            entry: 0x4ab0,
+            exit: 0x5680,
+            test: 0x4b08,
+            bottom: Some(0x51b8),
+            ray: [28, 10, 12, 13, 7, 8, 9],
+            copies: &[],
+            view: 0x3c4c,
+            roots: &[0x4a2c],
+            flags: FORCE_NON_OPAQUE,
+            lane_flags: None,
+            mask: Mask::Bits(0xff),
+            minimum: Minimum::Constant(0.0),
+            outputs: &[
+                (32, Meaning::Hit),
+                (28, Meaning::Distance),
+                (37, Meaning::Zero),
+            ],
+            loads: &[],
+            body: Some(Body {
+                c: 0x5468,
+                j: 0x5498,
+                decision: 52,
+                commit: Commit::Unless(0xfe),
+                candidates: &[
+                    (55, Meaning::Facing),
+                    (54, Meaning::CandidateDistance),
+                    (39, Meaning::Hit),
+                ],
+                loads: &[],
+                scalars: &[(24, Meaning::Zero)],
+            }),
+            pair: None,
+        },
+    ],
+};
+
+/// The screen probes' rays in the 32-bit form where no far structure is
+/// traced, the top level walked by the whole wave and the bottom level by
+/// each lane: a structure's walk culling back faces, a body for each
+/// non-opaque candidate reading its material record, then a second view's
+/// two walks whose bodies keep the nearest front face and commit a back
+/// face.
+const SCREEN_PROBE_RAYS_NARROW_NEAR: Listed = Listed {
+    key: 0x3adb_6fc8_6da1_1a5b,
+    walks: &[
+        Walk {
+            entry: 0x8b0,
+            exit: 0x17c8,
+            test: 0x908,
+            bottom: Some(0xfc8),
+            ray: [27, 21, 22, 23, 7, 8, 9],
+            copies: &[],
+            view: 0x79c,
+            roots: &[0x7fc],
+            flags: CULL_BACK_FACING_TRIANGLES,
+            lane_flags: None,
+            mask: Mask::Bits(0xda),
+            minimum: Minimum::Constant(0.0),
+            outputs: &[
+                (33, Meaning::Hit),
+                (34, Meaning::Instance),
+                (27, Meaning::Distance),
+                (28, Meaning::HitKind),
+                (29, Meaning::WeightI),
+                (30, Meaning::WeightJ),
+                (17, Meaning::Zero),
+            ],
+            loads: &[
+                (0x1888, NodeField::Contribution),
+                (0x18b4, NodeField::Base),
+                (0x18e8, NodeField::Geometry),
+                (0x1930, NodeField::Base),
+                (0x1964, NodeField::Geometry),
+                (0x19b4, NodeField::InstanceIndex),
+                (0x19e4, NodeField::Base),
+                (0x1a24, NodeField::Primitive),
+            ],
+            body: Some(Body {
+                c: 0x12a8,
+                j: 0x1594,
+                decision: 59,
+                commit: Commit::When(u32::MAX),
+                candidates: &[(52, Meaning::CandidateDistance), (25, Meaning::Hit)],
+                loads: &[
+                    (0x12d8, NodeField::Contribution),
+                    (0x130c, NodeField::Base),
+                    (0x133c, NodeField::Geometry),
+                    (0x13e0, NodeField::InstanceId),
+                    (0x1470, NodeField::Base),
+                    (0x14b8, NodeField::Primitive),
+                    (0x1534, NodeField::InstanceId),
+                ],
+                scalars: &[
+                    (1, Meaning::Offset),
+                    (22, Meaning::Offset),
+                    (23, Meaning::Offset),
+                    (62, Meaning::Instance),
+                ],
+            }),
+            pair: None,
+        },
+        Walk {
+            entry: 0x1b50,
+            exit: 0x2720,
+            test: 0x1ba8,
+            bottom: Some(0x2258),
+            ray: [26, 10, 12, 13, 7, 8, 9],
+            copies: &[],
+            view: 0x1a64,
+            roots: &[0x1acc],
+            flags: FORCE_NON_OPAQUE,
+            lane_flags: None,
+            mask: Mask::Bits(0xff),
+            minimum: Minimum::Constant(0.0),
+            outputs: &[
+                (32, Meaning::Hit),
+                (26, Meaning::Distance),
+                (34, Meaning::Zero),
+            ],
+            loads: &[],
+            body: Some(Body {
+                c: 0x2508,
+                j: 0x2538,
+                decision: 49,
+                commit: Commit::Unless(0xfe),
+                candidates: &[
+                    (52, Meaning::Facing),
+                    (51, Meaning::CandidateDistance),
+                    (36, Meaning::Hit),
+                ],
+                loads: &[],
+                scalars: &[(32, Meaning::Zero)],
+            }),
+            pair: None,
+        },
+        Walk {
+            entry: 0x28c0,
+            exit: 0x3490,
+            test: 0x2918,
+            bottom: Some(0x2fc8),
+            ray: [28, 10, 12, 13, 7, 8, 9],
+            copies: &[],
+            view: 0x1a64,
+            roots: &[0x283c],
+            flags: FORCE_NON_OPAQUE,
+            lane_flags: None,
+            mask: Mask::Bits(0xff),
+            minimum: Minimum::Constant(0.0),
+            outputs: &[
+                (36, Meaning::Hit),
+                (28, Meaning::Distance),
+                (35, Meaning::Zero),
+            ],
+            loads: &[],
+            body: Some(Body {
+                c: 0x3278,
+                j: 0x32a8,
+                decision: 51,
+                commit: Commit::Unless(0xfe),
+                candidates: &[
+                    (54, Meaning::Facing),
+                    (53, Meaning::CandidateDistance),
+                    (38, Meaning::Hit),
+                ],
+                loads: &[],
+                scalars: &[(24, Meaning::Zero)],
+            }),
+            pair: None,
+        },
+    ],
+};
+
+/// The listed programs whose walks take candidates not opaque and, as
+/// queries walking them, hold the card until Windows takes it back at
+/// places in play: the screen probes', the V-buffer's and the irradiance
+/// cache's gathers and the sun's distant shadows. While
+/// `RAVANA_RT_OPAQUE` is on, their queries take every triangle as opaque,
+/// so alpha-tested casters such as leaves and fences stop their rays
+/// whole.
+pub(super) const OPAQUE: &[u64] = &[
+    0xf22a_76fc_b967_ee59,
+    0x6d7f_e774_5ab9_c6d8,
+    0x3592_426e_3e91_42d8,
+    0x36f0_4a4e_d0ad_1d9b,
+    0xb58e_b3ca_6ee4_6427,
+    0xa1b2_0bc4_7e3c_9597,
+    0xe8c9_6235_8d86_2e3f,
+    0x1782_9ac7_1aab_4e8d,
+    0xafee_a48b_bb99_13ad,
+    0x41d9_4341_5588_0e8a,
+    0x9ac4_b1d1_24bf_5473,
+];
+
+/// The listed programs whose walks start at a root made constant while
+/// the title's structures are not built and the lift is off or keeps them
+/// (see [`super::rooted`]): those the lift listed first. A program listed
+/// after them translates as an unlisted one does unless the lift is on, so
+/// ray tracing off translates every program as it did before they were
+/// listed.
+pub(super) const ROOTED: &[u64] = &[
+    0xf607_780a_a8e5_02d0,
+    0x0873_f80d_d84a_3c5c,
+    0x32ed_072b_9f84_5048,
+    0x36f0_4a4e_d0ad_1d9b,
+    0x3592_426e_3e91_42d8,
+    0xb58e_b3ca_6ee4_6427,
+    0xf22a_76fc_b967_ee59,
+    0x6d7f_e774_5ab9_c6d8,
+    0xcaf9_6a32_2914_5fa6,
+    0x41d9_4341_5588_0e8a,
+    0x559d_9f01_84e1_5fe3,
+    0xa1b2_0bc4_7e3c_9597,
+    0xe8c9_6235_8d86_2e3f,
+    0x1782_9ac7_1aab_4e8d,
+    0xafee_a48b_bb99_13ad,
+];
 
 /// Every listed program.
 pub(super) const TABLE: &[Listed] = &[
@@ -2604,4 +4569,24 @@ pub(super) const TABLE: &[Listed] = &[
     PLUGGED_DISTANT_SHADOWS,
     UPSAMPLED_DISTANT_SHADOWS,
     PLUGGED_UPSAMPLED_SHADOWS,
+    GRID_GATHER_NEAR,
+    PROBE_GATHER_NEAR,
+    CACHE_GATHER_NEAR,
+    PROBE_SHADOWS_NEAR,
+    SCREEN_PROBE_RAYS_NEAR,
+    SCREEN_PROBE_RAYS_WIDE,
+    SCREEN_PROBE_RAYS_WIDE_TWIN,
+    SCREEN_PROBE_RAYS_WIDE_NEAR,
+    SCREEN_PROBE_RAYS_WIDE_NEAR_TWIN,
+    REFLECTION_RAYS,
+    LIGHT_SHADOWS,
+    DEFERRED_GATHER_RAYS,
+    DEFERRED_GATHER_RAYS_WIDE,
+    DEFERRED_GATHER_RAYS_WIDE_TWIN,
+    DEFERRED_GATHER_RAYS_NARROW,
+    CLOSEST_DEPTH_RAYS,
+    PIXEL_SHADOWS_NARROW,
+    DISTANT_LIGHT_SHADOWS,
+    SCREEN_PROBE_RAYS_NARROW,
+    SCREEN_PROBE_RAYS_NARROW_NEAR,
 ];

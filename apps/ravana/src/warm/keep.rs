@@ -28,7 +28,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
-use ravana_core::progress::Stage;
+use ravana_core::progress::{Stage, Tone};
 use ravana_core::switches::{Flag, Number, Rule};
 
 /// Keeps every pipeline the warm built in the pipeline library unless `0`.
@@ -53,6 +53,9 @@ const AGAIN: &str = "library-again.txt";
 
 /// What the stage shows while it makes the library again.
 const AGAIN_WORDS: &str = "made again from the books";
+
+/// What the stage says when no pipeline is new to keep.
+const NOTHING_TO_KEEP: &str = "nothing to keep";
 
 /// The name the list gives the book of created pipelines.
 pub(super) const OWN_BOOK: &str = "book";
@@ -262,8 +265,7 @@ pub(super) fn keep(
     start: impl FnOnce(&str) -> Result<std::process::Child>,
 ) -> Result<u64> {
     if pipelines.is_empty() {
-        stage.begin(0);
-        stage.finish();
+        stage.finish_saying(vec![(Tone::Quiet, String::from(NOTHING_TO_KEEP))]);
         return Ok(0);
     }
     let list = folder.join(LIST);

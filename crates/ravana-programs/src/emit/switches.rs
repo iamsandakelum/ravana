@@ -165,8 +165,10 @@ impl LoopLimit {
 /// `0`; each descriptor's handle made once where no value moves its place
 /// unless `RAVANA_HANDLES_ONCE` is `0`; loops whose rounds their code
 /// states left without a round counter unless `RAVANA_COUNTED_LOOPS` is
-/// `0`. The loop limit keeps its default, as only a diagnostics build
-/// reads it.
+/// `0`; the queries of the listed programs whose walks of candidates not
+/// opaque hang the card taking every triangle as opaque unless
+/// `RAVANA_RT_OPAQUE` is `0`. The loop limit keeps its default, as only
+/// a diagnostics build reads it.
 pub fn lower_switches(read: impl Fn(&str) -> Option<String>) -> LowerSwitches {
     let one = |name: &str| read(name).as_deref() == Some("1");
     let mut optimisation = Optimisation::parse(read("RAVANA_SHADER_OPT").as_deref());
@@ -206,6 +208,7 @@ pub fn lower_switches(read: impl Fn(&str) -> Option<String>) -> LowerSwitches {
         byte_moves: read("RAVANA_BYTE_MOVES").as_deref() != Some("0"),
         lds_allocation: read("RAVANA_LDS_ALLOCATION").as_deref() != Some("0"),
         lds_inside: read("RAVANA_LDS_INSIDE").as_deref() != Some("0"),
+        lds_zero: read("RAVANA_LDS_ZERO").as_deref() != Some("0"),
         amd: AMD_SWITCHES
             .iter()
             .fold(AmdForms::ALL, |forms, &(form, name)| {
@@ -215,6 +218,7 @@ pub fn lower_switches(read: impl Fn(&str) -> Option<String>) -> LowerSwitches {
                     forms
                 }
             }),
+        opaque_rays: read("RAVANA_RT_OPAQUE").as_deref() != Some("0"),
         node_tests: if one("RAVANA_BVH_BUILDER")
             || read("RAVANA_NODES_MISS").as_deref() == Some("0")
         {
@@ -667,6 +671,7 @@ mod tests {
         assert_eq!(built.node_tests, super::NodeTests::Read);
         assert_eq!(none.node_tests, super::NodeTests::Missed);
         assert_eq!(off.group_sync, GroupSync::Fences);
+        assert!(none.opaque_rays && set.opaque_rays && !off.opaque_rays);
     }
 
     /// The ladder's switches read by name: nothing set gives the defaults;

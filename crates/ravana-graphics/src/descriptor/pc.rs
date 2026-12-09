@@ -11,19 +11,23 @@
 //! a draw, as the title writes it or a round follows it, looks nothing up:
 //! no copy of title memory is found or made, nor its window on the card,
 //! and the slot shows the null of its kind until a draw that reads it
-//! makes it, as spec 05 3.12 leaves such views. On an AMD card a sampler
-//! record in a slot of a view heap shows the null view, unless
-//! `RAVANA_AMD_NULL_SAMPLERS=0`: D3D12 makes no sampler in a view heap's
-//! slot, and AMD's driver faulted later on one made there.
+//! makes it, as spec 05 3.12 leaves such views. A sampler record in a
+//! slot of a view heap shows the null view on every card, unless
+//! `RAVANA_NULL_SAMPLER_VIEWS=0` or the older `RAVANA_AMD_NULL_SAMPLERS=0`:
+//! D3D12 makes no sampler in a view heap's slot, and AMD's driver faulted
+//! later on one made there. A null unordered view takes the channel class
+//! of the title's view, and a null buffer's is raw unless the title's view
+//! is typed, unless `RAVANA_NULL_VIEW_KINDS=0`.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Duration;
 
 use ravana_core::switches::{Flag, Number, Rule};
+use ravana_programs::emit::binding::{events_slot, report_slot};
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_BUFFER_SRV, D3D12_BUFFER_SRV_FLAG_NONE, D3D12_BUFFER_SRV_FLAG_RAW,
     D3D12_COMPARISON_FUNC_NEVER, D3D12_CONSTANT_BUFFER_VIEW_DESC, D3D12_CPU_DESCRIPTOR_HANDLE,
@@ -90,9 +94,19 @@ static DYNAMIC_SLOTS: Number = Number::new("RAVANA_DYNAMIC_SLOTS");
 /// that read them: `RAVANA_BUFFER_VIEWS_FOR_DRAWS`, only with 1.
 static BUFFER_VIEWS_FOR_DRAWS: Flag = Flag::new("RAVANA_BUFFER_VIEWS_FOR_DRAWS", Rule::OnlyIfOne);
 
-/// Whether a sampler record in a view heap's slot shows the null view on
-/// an AMD card: on unless `0`.
+/// Whether a sampler record in a view heap's slot shows the null view:
+/// `RAVANA_NULL_SAMPLER_VIEWS`, on unless `0`.
+static NULL_SAMPLER_VIEWS: Flag = Flag::new("RAVANA_NULL_SAMPLER_VIEWS", Rule::OnUnlessZero);
+
+/// The older name of [`NULL_SAMPLER_VIEWS`], kept for one release: its `0`
+/// turns the null sampler views off too.
 static AMD_NULL_SAMPLERS: Flag = Flag::new("RAVANA_AMD_NULL_SAMPLERS", Rule::OnUnlessZero);
+
+/// Whether a null unordered view takes the channel class of the title's
+/// view and a null buffer's is raw unless the title's view is typed:
+/// `RAVANA_NULL_VIEW_KINDS`, on unless `0`, which makes every null
+/// unordered view of 32-bit unsigned words as before.
+static NULL_VIEW_KINDS: Flag = Flag::new("RAVANA_NULL_VIEW_KINDS", Rule::OnUnlessZero);
 
 #[cfg(test)]
 thread_local! {
@@ -154,6 +168,19 @@ impl Sizing {
     pub const fn keeping_report(self) -> Self {
         Self {
             scratch: self.scratch.saturating_sub(1),
+            ..self
+        }
+    }
+
+    /// The layout with its scratch ending short of the slot two below the
+    /// null slot `null`, kept for the raw view the programs' events land
+    /// in, and of the slot past it, on a capped card or not.
+    #[must_use]
+    pub fn keeping_events(self, null: u32) -> Self {
+        Self {
+            scratch: self
+                .scratch
+                .min(null.saturating_sub(2).saturating_sub(self.ring)),
             ..self
         }
     }
@@ -256,6 +283,11 @@ pub struct PcHeap {
     /// every list keeps what its scratch slots show itself, so slots given
     /// back are let go of with no look at `held`.
     scratch_holds: AtomicU64,
+    /// Per slot of a view heap, with `RAVANA_NULL_READS=1`, why it shows
+    /// the null view, 0 while it shows a view, as [`crate::draw::null_reads`]
+    /// names the reasons; never written until a making says otherwise. None
+    /// without the switch.
+    nulls: Option<Box<[AtomicU8]>>,
 }
 
 /// What a shard of a heap's slots keeps alive, by slot, hashed through
@@ -566,6 +598,27 @@ impl PcHeap {
         }
     }
 
+    /// Notes why slot `slot` shows the null view, 0 once it shows a view,
+    /// with `RAVANA_NULL_READS=1`; nothing without it.
+    pub fn note_null(&self, slot: u32, why: u8) {
+        if let Some(place) = self
+            .nulls
+            .as_ref()
+            .and_then(|nulls| nulls.get(usize::try_from(slot).ok()?))
+        {
+            place.store(why, Ordering::Relaxed);
+        }
+    }
+
+    /// Why slot `slot` shows the null view, 0 while it shows a view or
+    /// without `RAVANA_NULL_READS=1`.
+    pub fn null_why(&self, slot: u32) -> u8 {
+        self.nulls
+            .as_ref()
+            .and_then(|nulls| nulls.get(usize::try_from(slot).ok()?))
+            .map_or(0, |place| place.load(Ordering::Relaxed))
+    }
+
     /// Whether slot `slot` keeps something alive.
     pub fn holds(&self, slot: u32) -> bool {
         self.held.get(shard(slot)).is_some_and(|map| {
@@ -686,22 +739,59 @@ pub fn report_from(limit: crate::views::ViewLimit) -> u32 {
     ravana_programs::emit::binding::report_from(limit.null_slot(), dynamic_slots())
 }
 
+/// The layout of a PC view heap for a title heap of `count` slots on a
+/// card of view limit `limit`, as [`view_sizing`] lays it out with the
+/// scratch slots `RAVANA_DYNAMIC_SLOTS` asks for, its scratch ending short
+/// of the slot below the null slot where programs report their reads,
+/// `reported`, and of the slot two below it where they report their
+/// events, `events`.
+fn kept_sizing(count: u32, limit: crate::views::ViewLimit, reported: bool, events: bool) -> Sizing {
+    let null = limit.null_slot();
+    let laid = view_sizing(count, Some(null), limit.twins, dynamic_slots());
+    let laid = if reported {
+        laid.keeping_report()
+    } else {
+        laid
+    };
+    if events {
+        laid.keeping_events(null)
+    } else {
+        laid
+    }
+}
+
+/// Makes on `host` the raw views translated programs report into, in the
+/// view heap whose first slot's processor handle and bytes a slot are
+/// `start` and whose null slot is `null`: that of their reads in the slot
+/// below the null slot where `reads`, and that of their events in the slot
+/// two below it where `events`.
+fn report_views(host: &Host, start: (usize, u32), null: u32, [reads, events]: [bool; 2]) {
+    let (cpu_start, increment) = start;
+    let handle = |slot: u32| D3D12_CPU_DESCRIPTOR_HANDLE {
+        ptr: cpu_start + usize::try_from(u64::from(slot) * u64::from(increment)).unwrap_or(0),
+    };
+    if reads {
+        crate::draw::past_title::report_view(host, handle(report_slot(null)));
+    }
+    if events {
+        crate::draw::shader_events::events_view(host, handle(events_slot(null)));
+    }
+}
+
 /// The PC heap of a title heap of `kind` (views or samplers) and `count`
 /// slots on `host`, every slot null, spec 05 3.11.2 and 3.11.3; none,
 /// warned of, when the host refuses it. A title view heap larger than the
 /// card mirrors is cut, warned of. Where programs report their reads, the
-/// view heap's last scratch slot holds the view the reports land in.
+/// view heap's last scratch slot holds the view the reports land in, and
+/// where they report their events, the slot two below its null slot holds
+/// the view the events land in.
 pub fn make_heap(host: &Host, kind: u32, count: u32) -> Option<PcHeap> {
     let views = kind == VIEWS;
     let limit = host.views();
     let reported = views && report_from(limit) != 0;
+    let events = views && crate::draw::shader_events::on();
     let sizing = if views {
-        let laid = view_sizing(count, Some(limit.null_slot()), limit.twins, dynamic_slots());
-        if reported {
-            laid.keeping_report()
-        } else {
-            laid
-        }
+        kept_sizing(count, limit, reported, events)
     } else {
         Sizing {
             slots: count.max(1),
@@ -740,16 +830,12 @@ pub fn make_heap(host: &Host, kind: u32, count: u32) -> Option<PcHeap> {
     let gpu_start = unsafe { heap.GetGPUDescriptorHandleForHeapStart() }.ptr;
     let twins = if views { limit.twin_base() } else { 0 };
     fill_nulls(device, host_kind, cpu_start, increment, sizing.slots, twins)?;
-    if reported {
-        let at = ravana_programs::emit::binding::report_slot(limit.null_slot());
-        let offset = usize::try_from(u64::from(at) * u64::from(increment)).unwrap_or(0);
-        crate::draw::past_title::report_view(
-            host,
-            D3D12_CPU_DESCRIPTOR_HANDLE {
-                ptr: cpu_start + offset,
-            },
-        );
-    }
+    report_views(
+        host,
+        (cpu_start, increment),
+        limit.null_slot(),
+        [reported, events],
+    );
     HEAP_BYTES.fetch_add(heap_size(sizing.slots, increment), Ordering::Relaxed);
     let built = (0..sizing.mirrored).map(|_| AtomicU64::new(0)).collect();
     let staged_slots = if views {
@@ -787,6 +873,18 @@ pub fn make_heap(host: &Host, kind: u32, count: u32) -> Option<PcHeap> {
             .collect(),
         gates: (0..HELD_SHARDS).map(|_| Mutex::new(())).collect(),
         scratch_holds: AtomicU64::new(0),
+        nulls: null_reasons(views, sizing.slots),
+    })
+}
+
+/// The reasons a view heap's `slots` show the null view, each never
+/// written until a making says otherwise, with `RAVANA_NULL_READS=1`;
+/// none for a sampler heap or without the switch.
+fn null_reasons(views: bool, slots: u32) -> Option<Box<[AtomicU8]>> {
+    (views && crate::draw::null_reads::on()).then(|| {
+        (0..slots)
+            .map(|_| AtomicU8::new(crate::draw::null_reads::UNWRITTEN))
+            .collect()
     })
 }
 
@@ -1211,6 +1309,7 @@ pub fn null_slot(host: &Host, pc: &PcHeap, slot: u32, view: Option<&TitleView>, 
     }
     pc.set_stride(slot, 0);
     pc.hold(slot, None);
+    pc.note_null(slot, crate::draw::null_reads::STALE);
 }
 
 /// What a view made into a PC slot keeps alive goes where its slot's
@@ -1407,7 +1506,7 @@ fn make_slot_in(
     };
     let shows = view
         .as_ref()
-        .filter(|view| !sampler_in_views(pc.kind, view, host.amd()))
+        .filter(|view| !sampler_in_views(pc.kind, view))
         .and_then(|view| {
             super::kept::make(host, staging, key, |at| make_view(host, at, view, for_draw))
         });
@@ -1427,6 +1526,9 @@ fn make_slot_in(
             !pc.holds(pc_slot),
             view.as_ref(),
         );
+        if !pc.holds(pc_slot) {
+            pc.note_null(pc_slot, crate::draw::null_reads::HELD);
+        }
         return Slot::Kept;
     }
     let shows = if waits { None } else { shows };
@@ -1473,6 +1575,10 @@ fn make_slot_in(
     unsafe { device.CopyDescriptorsSimple(1, pc.cpu(pc_slot), staging, pc.kind) };
     if pc.kind != D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER {
         pc.set_stride(pc_slot, if made { stride_word(view.as_ref()) } else { 0 });
+        pc.note_null(
+            pc_slot,
+            crate::draw::null_reads::why(made, view.is_some(), waits),
+        );
     }
     keep(shows.and_then(|shows| shows.held));
     if made { Slot::Made } else { Slot::Null }
@@ -1861,6 +1967,60 @@ pub fn readable_decoded(
     }
 }
 
+/// [`readable_decoded`] for a record whose staged view a list found, from
+/// what that view kept: `view`, the view the record names, `held`, what it
+/// shows, and `span`, the title memory it reads as address and bytes. A
+/// shader-resource view of a texture whose copy is still its texture's,
+/// with nothing a lookup of it would change, has that copy's upload asked
+/// and the copy wanted in the state shaders read it, as
+/// [`readable_decoded`] has for such a view, its use noted for the sweep,
+/// with no lookup of the copy under its texture's lock. A described buffer
+/// view showing a copy of title memory has its own bytes asked up to date
+/// in that copy, the copy its slot shows, and declared written there when
+/// it is an unordered view a storing stage reads, as [`readable_decoded`]
+/// has, its use noted for the sweep, with no lookup of the copy. Any other
+/// view is made readable as [`readable_decoded`] makes it.
+pub fn readable_kept(
+    host: &Host,
+    list: &mut HostList,
+    (heap, slot): (&DescriptorHeap, u32),
+    (view, held, span): (&TitleView, Option<&Held>, (u64, u64)),
+    stores: bool,
+) -> Rests {
+    match (view, held) {
+        (&TitleView::Resource { resource, .. }, Some(Held::Texture(copy)))
+            if copies::current(copy) =>
+        {
+            copy.touch(crate::resource::room::now_ms(), crate::queue::presents());
+            unsafe { copies::ask_upload_of(list, resource, copy) };
+            let state = list.targets.read_state(copy);
+            list.want(copy, state);
+            Rests::Textures
+        }
+        (
+            &(TitleView::Resource {
+                description: Some(words),
+                ..
+            }
+            | TitleView::Unordered {
+                description: Some(words),
+                ..
+            }),
+            Some(Held::Memory(copy)),
+        ) if span.1 != 0 && words[1] == 1 => {
+            let unordered = matches!(view, TitleView::Unordered { .. });
+            let (from, length) = view_bytes(span, Some(&words), unordered);
+            copy.touch(crate::resource::room::now_ms(), crate::queue::presents());
+            list.refresh(copy, from, length);
+            if unordered && stores {
+                list.declare_written(copy, from, length);
+            }
+            Rests::Memory
+        }
+        _ => readable_decoded(host, list, (heap, slot), Some(view), stores),
+    }
+}
+
 /// The title memory a buffer view reads, as address and bytes: the range
 /// [`readable_decoded`] asks to bring up to date for `view`. That is a
 /// constant view's range, a placed buffer view's address and width, or the
@@ -2024,8 +2184,8 @@ unsafe fn read_resource(
         }
         return Rests::Textures;
     }
-    unsafe { copies::ask_upload(list, resource) };
     if let Some((copy, _)) = unsafe { copies::copy_of(resource, Ask::Make) } {
+        unsafe { copies::ask_upload_of(list, resource, &copy) };
         let state = list.targets.read_state(&copy);
         list.want(&copy, state);
     }
@@ -2144,8 +2304,44 @@ pub(crate) fn read_buffer(
     }
 }
 
-/// The 32-bit unsigned format a null unordered view reads.
+/// The 32-bit unsigned format a null unordered view reads where the
+/// title's view holds integers, is typeless or names no format.
 const NULL_UNORDERED_FORMAT: u32 = 42;
+
+/// The 32-bit float format a null unordered view reads where the title's
+/// view holds floats or normalised values.
+const NULL_FLOAT_FORMAT: u32 = 41;
+
+/// The typeless 32-bit format of a null raw buffer's unordered view.
+const NULL_RAW_FORMAT: u32 = 39;
+
+/// The flag of a raw buffer's unordered view.
+const RAW_FLAG: u32 = 1;
+
+/// The typeless formats, whose views say nothing of floats or integers.
+const TYPELESS_FORMATS: [u32; 22] = [
+    1, 5, 9, 15, 19, 23, 27, 33, 39, 44, 48, 53, 60, 70, 73, 76, 79, 82, 90, 92, 94, 97,
+];
+
+/// The stencil formats, which read integers: `X32_TYPELESS_G8X24_UINT` and
+/// `X24_TYPELESS_G8_UINT`.
+const STENCIL_FORMATS: [u32; 2] = [22, 47];
+
+/// Whether a view of PC `format` reads floats or normalised values, so its
+/// null unordered view is a float one: any named format but the integer,
+/// typeless and stencil ones.
+fn float_channels(format: u32) -> bool {
+    format != 0
+        && !crate::pipeline::host_build::INTEGER_FORMATS.contains(&format)
+        && !TYPELESS_FORMATS.contains(&format)
+        && !STENCIL_FORMATS.contains(&format)
+}
+
+/// Whether the title's buffer view `description`, the PC's layout, is
+/// typed: it names a format and no stride and is not raw.
+fn typed_buffer(description: Option<[u32; 10]>) -> bool {
+    description.is_some_and(|words| words[0] != 0 && words[5] == 0 && words[8] & RAW_FLAG == 0)
+}
 
 /// The format a null texture view reads.
 const NULL_TEXTURE_FORMAT: u32 = 28;
@@ -2160,12 +2356,15 @@ fn is_buffer(resource: usize, description: Option<[u32; 10]>) -> bool {
 
 /// Makes at `at` the null of the kind of `view`, spec 05 3.14.9, so a
 /// shader reads zeros and its writes are dropped: an unordered view's
-/// null of its buffer or texture dimension in 32-bit unsigned words, a
-/// buffer's shader view as raw dwords, a texture's in 8-bit RGBA of its
+/// null of its buffer or texture dimension, in 32-bit float words where
+/// the title's view reads floats or normalised values and in 32-bit
+/// unsigned words otherwise, a buffer's raw unless the title's view is
+/// typed, both unless `RAVANA_NULL_VIEW_KINDS=0`; a buffer's shader view as
+/// raw dwords, a texture's in 8-bit RGBA of its
 /// dimension with one level and one slice, a constant view's with no
 /// buffer, and the plain 2D null for anything else.
 fn null_of(device: &ID3D12Device, at: D3D12_CPU_DESCRIPTOR_HANDLE, view: Option<&TitleView>) {
-    let (unordered, buffer, dimension) = match view {
+    let (unordered, buffer, dimension, described) = match view {
         Some(TitleView::Constant { .. }) => {
             unsafe { device.CreateConstantBufferView(None, at) };
             return;
@@ -2177,6 +2376,7 @@ fn null_of(device: &ID3D12Device, at: D3D12_CPU_DESCRIPTOR_HANDLE, view: Option<
             false,
             is_buffer(resource, description),
             description.map_or(0, |words| words[1]),
+            description,
         ),
         Some(&TitleView::Unordered {
             resource,
@@ -2186,12 +2386,18 @@ fn null_of(device: &ID3D12Device, at: D3D12_CPU_DESCRIPTOR_HANDLE, view: Option<
             true,
             is_buffer(resource, description),
             description.map_or(0, |words| words[1]),
+            description,
         ),
         Some(TitleView::Placed {
             unordered,
             resource,
             view,
-        }) => (*unordered, resource[0] == 1, view[1]),
+        }) => (
+            *unordered,
+            resource[0] == 1,
+            view[1],
+            <[u32; 10]>::try_from(&view[..10]).ok(),
+        ),
         _ => {
             null_texture_view(device, at);
             return;
@@ -2200,10 +2406,20 @@ fn null_of(device: &ID3D12Device, at: D3D12_CPU_DESCRIPTOR_HANDLE, view: Option<
     let mut words = [0_u32; 10];
     words[1] = dimension;
     if unordered {
-        words[0] = NULL_UNORDERED_FORMAT;
+        let kinds = NULL_VIEW_KINDS.on();
+        let format = described.map_or(0, |words| words[0]);
+        words[0] = if kinds && float_channels(format) {
+            NULL_FLOAT_FORMAT
+        } else {
+            NULL_UNORDERED_FORMAT
+        };
         if buffer {
             words[1] = 1;
             words[4] = 1;
+            if kinds && !typed_buffer(described) {
+                words[0] = NULL_RAW_FORMAT;
+                words[8] = RAW_FLAG;
+            }
         } else {
             match dimension {
                 2 | 4 => {}
@@ -2278,12 +2494,12 @@ fn reads_buffer_memory(view: &TitleView) -> bool {
 }
 
 /// Whether `view`, the record of a slot of a heap of `kind`, is a sampler
-/// in a heap of views that shows the null view instead, on a card that is
-/// an AMD card where `amd`, unless `RAVANA_AMD_NULL_SAMPLERS=0`.
-fn sampler_in_views(kind: D3D12_DESCRIPTOR_HEAP_TYPE, view: &TitleView, amd: bool) -> bool {
+/// in a heap of views that shows the null view instead, on every card,
+/// unless `RAVANA_NULL_SAMPLER_VIEWS=0` or `RAVANA_AMD_NULL_SAMPLERS=0`.
+fn sampler_in_views(kind: D3D12_DESCRIPTOR_HEAP_TYPE, view: &TitleView) -> bool {
     kind != D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER
         && matches!(view, TitleView::PcSampler(_) | TitleView::ConsoleSampler(_))
-        && amd
+        && NULL_SAMPLER_VIEWS.on()
         && AMD_NULL_SAMPLERS.on()
 }
 
@@ -3059,34 +3275,65 @@ mod tests {
     use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM;
     use windows::core::Interface;
 
-    use super::{Held, make_heap, make_view, null_slot, sampler_in_views, shard, staging_slot};
+    use super::{
+        Held, float_channels, make_heap, make_view, null_slot, sampler_in_views, shard,
+        staging_slot, typed_buffer,
+    };
     use crate::descriptor::VIEWS;
     use crate::descriptor::view::TitleView;
     use crate::object::S_OK;
     use crate::resource::formats::ResourceDescription;
     use crate::resource::objects::create_at;
 
-    /// On an AMD card a sampler record in a slot of a view heap shows the
-    /// null view, as D3D12 makes no sampler there; in a sampler heap, and
-    /// on any other card, it is made, and a view's record is never taken
-    /// for one.
+    /// A null unordered view reads floats where the title's view holds
+    /// floats or normalised values, and unsigned words for integers,
+    /// typeless views, stencil views and no format; a buffer's is raw
+    /// unless the title's view names a format, no stride and no raw flag.
     #[test]
-    fn an_amd_card_nulls_samplers_in_view_heaps() {
+    fn null_views_match_the_titles_kind() {
+        for float in [2, 10, 24, 26, 28, 41, 54, 56, 61] {
+            assert!(float_channels(float), "{float}");
+        }
+        for not in [0, 1, 3, 39, 42, 43, 22, 47, 62] {
+            assert!(!float_channels(not), "{not}");
+        }
+        let view = |format: u32, stride: u32, flags: u32| {
+            let mut words = [0; 10];
+            words[0] = format;
+            words[1] = 1;
+            words[5] = stride;
+            words[8] = flags;
+            Some(words)
+        };
+        assert!(typed_buffer(view(42, 0, 0)));
+        assert!(!typed_buffer(view(0, 0, 0)));
+        assert!(!typed_buffer(view(0, 16, 0)));
+        assert!(!typed_buffer(view(39, 0, 1)));
+        assert!(!typed_buffer(None));
+    }
+
+    /// On every card a sampler record in a slot of a view heap shows the
+    /// null view, as D3D12 makes no sampler there; in a sampler heap it is
+    /// made, and a view's record is never taken for one.
+    #[test]
+    fn samplers_in_view_heaps_show_the_null_view() {
         let views = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
         let samplers = D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER;
         let pc = TitleView::PcSampler([0; 13]);
         let console = TitleView::ConsoleSampler([0; 27]);
-        if std::env::var_os("RAVANA_AMD_NULL_SAMPLERS").is_none() {
-            assert!(sampler_in_views(views, &pc, true));
-            assert!(sampler_in_views(views, &console, true));
+        if std::env::var_os("RAVANA_NULL_SAMPLER_VIEWS").is_none()
+            && std::env::var_os("RAVANA_AMD_NULL_SAMPLERS").is_none()
+        {
+            assert!(sampler_in_views(views, &pc));
+            assert!(sampler_in_views(views, &console));
         }
-        assert!(!sampler_in_views(views, &pc, false));
-        assert!(!sampler_in_views(samplers, &pc, true));
+        assert!(!sampler_in_views(samplers, &pc));
+        assert!(!sampler_in_views(samplers, &console));
         let constant = TitleView::Constant {
             address: 0x1_0000,
             size: 256,
         };
-        assert!(!sampler_in_views(views, &constant, true));
+        assert!(!sampler_in_views(views, &constant));
     }
 
     /// A slot found stale or away is made null only while its built key is

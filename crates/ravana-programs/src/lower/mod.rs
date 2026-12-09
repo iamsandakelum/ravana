@@ -40,6 +40,9 @@ mod double;
 mod double_tests;
 #[cfg(test)]
 mod early_depth_tests;
+mod events;
+#[cfg(test)]
+mod events_tests;
 mod exact;
 mod exchange;
 #[cfg(test)]
@@ -90,6 +93,9 @@ mod last_resort_tests;
 mod lds;
 #[cfg(test)]
 mod lds_tests;
+mod lds_zero;
+#[cfg(test)]
+mod lds_zero_tests;
 pub(crate) mod local;
 mod mesh;
 mod minima;
@@ -124,6 +130,9 @@ mod ray;
 #[cfg(test)]
 mod ray_tests;
 pub mod reads;
+mod reciprocal;
+#[cfg(test)]
+mod reciprocal_tests;
 mod rounds;
 #[cfg(test)]
 mod rounds_tests;
@@ -321,6 +330,7 @@ pub fn lower(input: &LowerInput<'_>) -> Lowered {
         let (outcome, needed) = match Attempt::new(input, &missing, held) {
             Ok(mut attempt) => {
                 attempt.marks.marked = marked.clone();
+                attempt.zero_shared();
                 attempt.run()
             }
             Err((refusal, needed)) => (Err(Failure::Refused(refusal)), needed),

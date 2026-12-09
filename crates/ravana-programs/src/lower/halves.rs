@@ -25,6 +25,7 @@ use super::order::{ATOMICS_AS_WRITES, Atomics, MeetingPlan, meeting_plan, orders
 use super::scalar::field;
 use crate::dxil::op::Operation;
 use crate::dxil::{self, Atomic, Binary, Block, Predicate};
+use crate::emit::binding::GIVEN_UP;
 use crate::emit::program::Program as Builder;
 use crate::front::ir::{Op, Program, Site};
 use crate::hash::FastSet;
@@ -498,7 +499,9 @@ impl Attempt<'_> {
     /// wave's counter, and the host wave reads the counter until it reaches
     /// the next even count past the one it found, both halves counted in,
     /// or until it has read it 4096 times, fencing before each read and
-    /// after the last.
+    /// after the last. A host wave that stopped reading short of the count
+    /// gave the meeting up, which its first lane reports where the program
+    /// reports its events.
     fn pair_meeting(&mut self, pairs: Pairs, numbers: Numbers) {
         self.barrier_in(self.current, SHARED_FENCE);
         if !self.switches.group_sync.waits() {
@@ -541,6 +544,12 @@ impl Attempt<'_> {
         self.out.module.branch(poll, again, poll, after);
         self.current = after;
         self.barrier_in(after, SHARED_FENCE);
+        if self.reports_events() {
+            let stopped = self.not(more);
+            let gave_up = self.binary(Binary::And, short, stopped);
+            let reports = self.binary(Binary::And, gave_up, leads);
+            self.report_event(after, GIVEN_UP, Some(reports));
+        }
     }
 
     /// The shared dword of the counter the halves of the console wave of

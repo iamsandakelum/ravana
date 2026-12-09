@@ -26,10 +26,11 @@
 //!   follows the size of its programs as its name was told with: 4 s from
 //!   256 KiB, 1 s from 64 KiB, 0.15 s below.
 //! - Memory: a record starts only while the free physical memory read now,
-//!   less the expected peaks of records started in the last two seconds,
-//!   stays above 4 GiB and its own expected peak, and free commit likewise
-//!   above 2 GiB, or when nothing is building; at most four records expected
-//!   over 512 MiB build at once. A record's expected peak is the slow list's
+//!   less the expected peaks of the records in flight given out in the last
+//!   two seconds, stays above 4 GiB and its own expected peak, and free
+//!   commit likewise above 2 GiB, or when nothing is building. A record told
+//!   of has given its memory back and counts no more. At most four records
+//!   expected over 512 MiB build at once. A record's expected peak is the slow list's
 //!   MiB, else 128 MiB, or 640 MiB for programs of 256 KiB or more.
 //! - Long builds: a record expected at 8 s or more is built on a thread held
 //!   on the performance cores while it builds, at most one a performance
@@ -53,7 +54,7 @@ use std::time::{Duration, Instant};
 use ravana_core::progress::Line;
 use ravana_sys::power::PowerSource;
 
-use super::{Shared, Slot, Tally, settle, show, time_left};
+use super::{LINES, Shared, Slot, Tally, f64_of, settle, show, time_left};
 
 /// A process class below normal programs, above idle ones.
 pub(super) const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x4000;
@@ -350,9 +351,12 @@ pub(super) struct Pass<'p, 'a> {
     pub(super) sizing: Sizing,
     /// Starts a builder serving on the threads asked at the class asked.
     pub(super) start: &'p dyn Fn(usize, u32) -> anyhow::Result<Child>,
-    /// The panel's lines of the builders: their counts, those left out by
-    /// choice and their workers.
-    pub(super) lines: &'p [Arc<Line>; 3],
+    /// The panel's lines of the builders: the workers graph and the
+    /// build's notes.
+    pub(super) lines: &'p [Arc<Line>; LINES],
+    /// The most workers the workers graph shows, which keeps its cells one
+    /// size from the translation to the builders.
+    pub(super) span: usize,
     /// The most records to give out.
     pub(super) most: usize,
     /// When to end the builders, their records in flight left for the next
@@ -390,8 +394,6 @@ struct State {
     builders: Vec<Builder>,
     /// The next builder's number.
     next: usize,
-    /// The expected peaks of records started lately, with when.
-    recent: VecDeque<(Instant, u64)>,
     /// Builders in a row that ended without telling of a record.
     fruitless: usize,
     /// Records given out.
@@ -402,6 +404,9 @@ struct State {
     failed: Option<String>,
     /// How many long builds may hold the performance cores at once.
     long_most: usize,
+    /// Records told of before the builders began, as the names found them
+    /// built or refused, which the pace leaves out.
+    told_before: u64,
 }
 
 /// Builds `items` of `pass`'s books, in their order, on its builders,
@@ -417,7 +422,6 @@ pub(super) fn run(pass: &Pass<'_, '_>, items: Vec<Item>) -> Option<String> {
         quarantine: VecDeque::new(),
         builders: Vec::new(),
         next: 0,
-        recent: VecDeque::new(),
         fruitless: 0,
         handed: 0,
         waiting: false,
@@ -427,6 +431,7 @@ pub(super) fn run(pass: &Pass<'_, '_>, items: Vec<Item>) -> Option<String> {
         } else {
             long_slots(fast.len())
         },
+        told_before: told(pass),
     };
     let began = Instant::now();
     let mut told = None;
@@ -467,13 +472,13 @@ pub(super) fn run(pass: &Pass<'_, '_>, items: Vec<Item>) -> Option<String> {
         watch(&mut state);
         let counted = tally(pass, &state, began);
         tell_left(pass.status, counted.queued, &mut told);
-        show(&counted, pass.lines);
+        show(&counted, pass.lines, pass.span);
     }
     let last = tally(pass, &state, began);
     if last.queued == 0 {
         settle(&last, pass.lines);
     } else {
-        show(&last, pass.lines);
+        show(&last, pass.lines, pass.span);
     }
     for builder in &mut state.builders {
         drop(builder.input.take());
@@ -605,13 +610,6 @@ fn start_wanted(pass: &Pass<'_, '_>, state: &mut State, sender: &Sender<Event>) 
 fn feed(pass: &Pass<'_, '_>, state: &mut State) {
     state.waiting = false;
     let now = Instant::now();
-    while state
-        .recent
-        .front()
-        .is_some_and(|(at, _)| now.duration_since(*at) > RECENT)
-    {
-        state.recent.pop_front();
-    }
     let memory = ravana_sys::memory::status().map_or((u64::MAX, u64::MAX), |status| {
         (status.available_physical, status.commit_available)
     });
@@ -636,8 +634,8 @@ fn feed(pass: &Pass<'_, '_>, state: &mut State) {
                 .filter(|flight| flight.item.mib > HEAVY_MIB)
                 .count();
             let longs = flights.clone().filter(|flight| flight.long).count();
-            let idle = flights.count() == 0;
-            let recent: u64 = state.recent.iter().map(|(_, bytes)| bytes).sum();
+            let idle = flights.clone().count() == 0;
+            let recent = recent_peaks(flights, now);
             if !admits(memory, recent, (item.mib, heavy), idle) {
                 state.waiting = true;
                 return;
@@ -653,9 +651,46 @@ fn feed(pass: &Pass<'_, '_>, state: &mut State) {
                 state.queue.pop_front();
                 state.handed += 1;
             }
-            state.recent.push_back((now, u64::from(item.mib) << 20));
         }
     }
+}
+
+/// The expected peaks of `flights` given out in the last [`RECENT`] at
+/// `now`, in bytes: memory their builds are about to take that the free
+/// memory read may not show yet. A record told of has left its flight and
+/// given its memory back, so it counts no more.
+fn recent_peaks<'f>(flights: impl Iterator<Item = &'f Flight>, now: Instant) -> u64 {
+    flights
+        .filter(|flight| now.duration_since(flight.since) <= RECENT)
+        .map(|flight| u64::from(flight.item.mib) << 20)
+        .sum()
+}
+
+/// The workers graph's cells for `flights`, `capacity` of them, as many as
+/// the builders compile at once: one for each record in flight, then one
+/// for each of the `starting` threads of builders not yet ready, then idle
+/// ones, the first of them waiting for memory when `waiting`. A builder
+/// drained beside its replacement and the quarantine add no cells, so the
+/// graph keeps its size while builders turn over.
+fn slots_of<'f>(
+    flights: impl Iterator<Item = &'f Flight>,
+    starting: usize,
+    capacity: usize,
+    waiting: bool,
+) -> Vec<Slot> {
+    let mut slots: Vec<Slot> = flights
+        .map(|flight| Slot::Building {
+            record: flight.item.record,
+            since: flight.since,
+        })
+        .collect();
+    slots.extend(std::iter::repeat_n(Slot::Starting, starting));
+    slots.truncate(capacity);
+    slots.resize(capacity, Slot::Idle);
+    if waiting && let Some(slot) = slots.iter_mut().find(|slot| matches!(slot, Slot::Idle)) {
+        *slot = Slot::Memory;
+    }
+    slots
 }
 
 /// Takes in `line`, said by builder `id` of `state`: it serves, began a
@@ -803,49 +838,58 @@ fn watch(state: &mut State) {
 }
 
 /// What the panel's lines tell of `state` after `began`: the books' counts
-/// summed, the refusals apart from the records left out by choice, and a
-/// slot for each thread the builders serve on.
+/// summed, the refusals apart from the records left out by choice, and the
+/// workers graph's cells, as [`slots_of`] gives them.
 fn tally(pass: &Pass<'_, '_>, state: &State, began: Instant) -> Tally {
     let sum = |count: fn(&Shared<'_>) -> u64| pass.books.iter().map(|shared| count(shared)).sum();
     let built: u64 = sum(|shared| shared.built.load(std::sync::atomic::Ordering::Relaxed));
+    let identical: u64 = sum(|shared| shared.identical.load(std::sync::atomic::Ordering::Relaxed));
     let refused: u64 = sum(|shared| shared.refused.load(std::sync::atomic::Ordering::Relaxed));
     let left_out: u64 = sum(|shared| shared.left_out.load(std::sync::atomic::Ordering::Relaxed));
     let set_aside: u64 = sum(|shared| shared.set_aside.load(std::sync::atomic::Ordering::Relaxed));
     let queued: u64 = sum(|shared| shared.left.load(std::sync::atomic::Ordering::Relaxed));
-    let mut slots = Vec::new();
-    for builder in &state.builders {
-        for flight in &builder.flights {
-            slots.push(Slot::Building {
-                record: flight.item.record,
-                since: flight.since,
-            });
-        }
-        let free = builder.threads.saturating_sub(builder.flights.len());
-        let slot = if builder.ready {
-            Slot::Idle
-        } else {
-            Slot::Starting
-        };
-        slots.extend(std::iter::repeat_n(slot, free));
-    }
-    let capacity = pass.sizing.builders * pass.sizing.threads;
-    if slots.len() < capacity {
-        slots.extend(std::iter::repeat_n(Slot::Idle, capacity - slots.len()));
-    }
-    if state.waiting
-        && let Some(slot) = slots.iter_mut().find(|slot| matches!(slot, Slot::Idle))
-    {
-        *slot = Slot::Memory;
-    }
+    let starting = state
+        .builders
+        .iter()
+        .filter(|builder| !builder.ready && !builder.quarantine && !builder.draining)
+        .map(|builder| builder.threads.saturating_sub(builder.flights.len()))
+        .sum();
+    let slots = slots_of(
+        state.builders.iter().flat_map(|builder| &builder.flights),
+        starting,
+        pass.sizing.builders * pass.sizing.threads,
+        state.waiting,
+    );
+    let now_told = (built + identical + refused + set_aside).saturating_sub(state.told_before);
+    let taken = began.elapsed();
+    let seconds = taken.as_secs_f64();
     Tally {
-        left: time_left(built + refused + set_aside, queued, began.elapsed()),
+        left: time_left(now_told, queued, taken),
         built,
+        identical,
         queued,
         refused: refused.saturating_sub(left_out),
         left_out,
         set_aside,
         slots,
+        pace: (seconds >= 1.0).then(|| f64_of(now_told) / seconds),
+        starting: state.handed == 0,
     }
+}
+
+/// The records `pass`'s books have told of so far: built, found built,
+/// refused or set aside.
+fn told(pass: &Pass<'_, '_>) -> u64 {
+    let ordering = std::sync::atomic::Ordering::Relaxed;
+    pass.books
+        .iter()
+        .map(|shared| {
+            shared.built.load(ordering)
+                + shared.identical.load(ordering)
+                + shared.refused.load(ordering)
+                + shared.set_aside.load(ordering)
+        })
+        .sum()
 }
 
 #[cfg(test)]
@@ -859,8 +903,8 @@ mod tests {
     use ravana_sys::power::PowerSource;
 
     use super::{
-        BELOW_NORMAL_PRIORITY_CLASS, IDLE_PRIORITY_CLASS, Item, Pass, Sizing, admits, expected,
-        long_slots, order, run, sizing, write_left,
+        BELOW_NORMAL_PRIORITY_CLASS, Flight, IDLE_PRIORITY_CLASS, Item, Pass, Sizing, Slot, admits,
+        expected, long_slots, order, recent_peaks, run, sizing, slots_of, write_left,
     };
     use crate::warm::during::Quiet;
     use crate::warm::tests::silent_server;
@@ -873,8 +917,9 @@ mod tests {
     fn ends_its_builders_at_once() {
         let group = ravana_sys::process::Group::new().unwrap();
         let start = |_: usize, _: u32| -> anyhow::Result<Child> { Ok(silent_server(&group)?) };
-        let (progress, _watch) = Progress::silent("", "", Vec::new(), &[], 3);
-        let lines = [progress.line(0), progress.line(1), progress.line(2)];
+        let (progress, _watch) = Progress::silent("", "", Vec::new(), &[], super::LINES);
+        let lines: [Arc<ravana_core::progress::Line>; super::LINES] =
+            std::array::from_fn(|place| progress.line(place));
         let items: Vec<Item> = (0..4)
             .map(|record| Item {
                 book: 0,
@@ -891,6 +936,7 @@ mod tests {
             sizing: sizing(Some(2), 2, PowerSource::Mains, false),
             start: &start,
             lines: &lines,
+            span: 4,
             most: usize::MAX,
             until: Some(began + Duration::from_secs(1)),
             quiet: None,
@@ -1040,5 +1086,79 @@ mod tests {
     fn holds_long_builds_one_a_core() {
         assert_eq!(long_slots(16), 8);
         assert_eq!(long_slots(0), 0);
+    }
+    /// The memory gate on the user's numbers, two minutes into a warm before
+    /// play on 31.6 GB of RAM with 39.2 GiB of commit free, records of 128
+    /// MiB told of at 118 a second. Counting every record given out in the
+    /// last two seconds held 236 of them, 29.5 GiB, against the free memory:
+    /// more than all the RAM less its 4 GiB floor, so the gate shut with one
+    /// record building whatever was free. Counting only the records still in
+    /// flight, at most the 24 workers' worth, lets them all build.
+    #[test]
+    fn the_gate_counts_only_records_in_flight() {
+        let now = Instant::now();
+        let mib = |count: u64| count << 20;
+        let free = (mib(32_358), mib(40_141));
+        let before = 236 * mib(128);
+        assert!(!admits(free, before, (128, 0), false));
+        let plain = Item {
+            book: 0,
+            record: 0,
+            ms: 150,
+            mib: 128,
+            asked: false,
+        };
+        let flights: Vec<Flight> = (0..23)
+            .map(|record| Flight {
+                item: Item { record, ..plain },
+                since: now,
+                long: false,
+            })
+            .collect();
+        let recent = recent_peaks(flights.iter(), now);
+        assert_eq!(recent, 23 * mib(128));
+        assert!(admits(free, recent, (128, 0), false));
+        assert!(admits((mib(12_288), mib(40_141)), recent, (128, 0), false));
+        let earlier = Flight {
+            since: now.checked_sub(Duration::from_secs(3)).unwrap(),
+            ..flights[0]
+        };
+        assert_eq!(recent_peaks([earlier].iter(), now), 0);
+    }
+
+    /// The workers graph keeps the builders' compiles at once as its cells,
+    /// 24 here: a builder drained beside its replacement adds none, though
+    /// its records still build. Records in flight come first, then threads
+    /// still starting, then idle ones, the first of them waiting for memory
+    /// when the gate waits.
+    #[test]
+    fn the_graph_keeps_its_cells_while_builders_turn_over() {
+        let now = Instant::now();
+        let flight = |record| Flight {
+            item: Item {
+                book: 0,
+                record,
+                ms: 150,
+                mib: 128,
+                asked: false,
+            },
+            since: now,
+            long: false,
+        };
+        let flights: Vec<Flight> = (0..30).map(flight).collect();
+        let turning = slots_of(flights.iter(), 0, 24, false);
+        assert_eq!(turning.len(), 24);
+        assert!(
+            turning
+                .iter()
+                .all(|slot| matches!(slot, Slot::Building { .. }))
+        );
+        let starting = slots_of(flights[..4].iter(), 8, 24, true);
+        let kinds = |wanted: fn(&Slot) -> bool| starting.iter().filter(|slot| wanted(slot)).count();
+        assert_eq!(starting.len(), 24);
+        assert_eq!(kinds(|slot| matches!(slot, Slot::Building { .. })), 4);
+        assert_eq!(kinds(|slot| matches!(slot, Slot::Starting)), 8);
+        assert_eq!(kinds(|slot| matches!(slot, Slot::Memory)), 1);
+        assert_eq!(kinds(|slot| matches!(slot, Slot::Idle)), 11);
     }
 }

@@ -61,7 +61,7 @@ use crate::descriptor::pc::{
     PcHeap, constant_view, heaps_bound, make_slot_at, make_slot_kept, make_slot_staged, readable,
     readied_by_list, rebuild_slot, stride_word, view_address,
 };
-use crate::descriptor::pc::{Rests, memory_span, readable_decoded};
+use crate::descriptor::pc::{Rests, memory_span, readable_decoded, readable_kept};
 use crate::descriptor::record::{self, VIEW_TAG};
 use crate::descriptor::staged;
 use crate::descriptor::view::TitleView;
@@ -453,6 +453,14 @@ impl CardHeaps<'_> {
         unsafe { device.CreateConstantBufferView(described, pc.cpu(pc_slot)) };
         let stride = stride_word(Some(&TitleView::Constant { address, size }));
         pc.set_stride(pc_slot, stride);
+        pc.note_null(
+            pc_slot,
+            if described.is_some() {
+                0
+            } else {
+                super::null_reads::UNFIT
+            },
+        );
         let at = kept.filter(|_| in_copy)?;
         unsafe { device.CreateConstantBufferView(described, at) };
         Some(super::kept_tables::Rest {
@@ -480,6 +488,7 @@ impl CardHeaps<'_> {
         let copied = kept.is_some_and(|key| {
             super::kept_tables::copy_into(host, key, (pc, first), |number, rest| {
                 pc.set_stride(first + number, rest.stride);
+                pc.note_null(first + number, 0);
                 list.keep_shown(rest.held.clone());
             })
         });
@@ -534,16 +543,19 @@ impl CardHeaps<'_> {
         super::kept_tables::abandon(self.host, run);
     }
 
-    /// Makes the view of title slot `slot` of `heap` readable by the list's
-    /// commands. `handle` is the slot's record, and `stores` says whether a
-    /// storing stage reads it. Constant views are skipped, because their
-    /// table fills them. So are views the list readied since their inputs
-    /// last changed. With `RAVANA_RECORDS_ONCE=1` the record is read and
-    /// decoded once. Otherwise it is read again for the constant check and
-    /// again for the view. Returns what the view depends on.
+    /// Makes the view of title slot `slot` of `heap`, whose card side is
+    /// `pc`, readable by the list's commands. `handle` is the slot's record,
+    /// and `stores` says whether a storing stage reads it. Constant views are
+    /// skipped, because their table fills them. So are views the list
+    /// readied since their inputs last changed. With `RAVANA_RECORDS_ONCE=1`
+    /// the record is read once, and decoded once unless its staged view
+    /// kept what readying it takes, `RAVANA_STAGED_READY`: the view the list
+    /// found is live while the list is. Otherwise it is read again for the
+    /// constant check and again for the view. Returns what the view depends
+    /// on.
     fn ready_entry(
         &mut self,
-        (heap, slot): (&DescriptorHeap, u32),
+        (pc, heap, slot): (&PcHeap, &DescriptorHeap, u32),
         handle: usize,
         stores: bool,
     ) -> Rests {
@@ -556,8 +568,18 @@ impl CardHeaps<'_> {
             if let Some(rests) = self.list.readied(key, stores) {
                 return rests;
             }
-            let view = words.and_then(|(i, g)| crate::descriptor::table::decode(i, g));
-            let rests = readable_decoded(self.host, self.list, (heap, slot), view.as_ref(), stores);
+            let answers = table::answers();
+            let kept = pc
+                .staged()
+                .and_then(|region| region.kept(key, &self.list.live, answers));
+            let rests = if let Some(kept) = kept {
+                let (view, held) = unsafe { kept.parts() };
+                let parts = (view, held, kept.span());
+                readable_kept(self.host, self.list, (heap, slot), parts, stores)
+            } else {
+                let view = words.and_then(|(i, g)| crate::descriptor::table::decode(i, g));
+                readable_decoded(self.host, self.list, (heap, slot), view.as_ref(), stores)
+            };
             self.list.rests(key, stores, rests);
             return rests;
         }
@@ -643,7 +665,8 @@ impl CardHeaps<'_> {
                                 make_slot_staged(host, pc, heap, (title_slot, slot));
                             let view =
                                 read.and_then(|(i, g)| crate::descriptor::table::decode(i, g));
-                            Some((shown, kept, memory_span(view.as_ref())))
+                            let span = memory_span(view.as_ref());
+                            Some((shown, kept, span, view))
                         },
                     )
                 })
@@ -709,7 +732,8 @@ impl CardHeaps<'_> {
                     device.CreateConstantBufferView(Some(&raw const description), pc.cpu(slot));
                 }
                 pc.set_stride(slot, stride);
-                Some((None, true, (address, length)))
+                pc.note_null(slot, 0);
+                Some((None, true, (address, length), None))
             },
         )?;
         constants::counted(constants::Place::InCopy(gpu));
@@ -939,6 +963,26 @@ impl Heaps for CardHeaps<'_> {
         self.view_heap().map(|(_, pc)| pc.sizing().mirrored)
     }
 
+    fn null_read(&self, handle: u64, dword: u32, pc_slot: Option<u32>) -> u8 {
+        let Some((heap, pc)) = self.view_heap() else {
+            return 0;
+        };
+        let address = handle.saturating_add(u64::from(dword) * 4);
+        let address = usize::try_from(address).unwrap_or(usize::MAX);
+        let title_slot = heap.slot(address);
+        match pc_slot {
+            Some(slot) if slot == self.host.views().null_slot() => {
+                if title_slot.is_some() && unsafe { record::read(address, VIEW_TAG) }.is_none() {
+                    super::null_reads::UNWRITTEN
+                } else {
+                    super::null_reads::PAST
+                }
+            }
+            Some(slot) => pc.null_why(slot),
+            None => title_slot.map_or(super::null_reads::PAST, |slot| pc.null_why(slot)),
+        }
+    }
+
     fn null_slot(&self) -> Option<u32> {
         self.view_heap().map(|_| self.host.views().null_slot())
     }
@@ -1004,7 +1048,8 @@ impl Heaps for CardHeaps<'_> {
                 continue;
             };
             if !readied {
-                textures |= self.ready_entry((heap, slot), handle, table.stores) == Rests::Textures;
+                textures |=
+                    self.ready_entry((pc, heap, slot), handle, table.stores) == Rests::Textures;
             }
             unsafe { views::slot(self.list.number(), handle) };
         }
@@ -1103,7 +1148,8 @@ impl Heaps for CardHeaps<'_> {
                 readied_by_list(|| rebuild_slot(self.host, pc, heap, slot, true));
             }
             if !readied {
-                textures |= self.ready_entry((heap, slot), handle, table.stores) == Rests::Textures;
+                textures |=
+                    self.ready_entry((pc, heap, slot), handle, table.stores) == Rests::Textures;
             }
             unsafe { views::slot(self.list.number(), handle) };
         }
@@ -1843,7 +1889,9 @@ type Watched = (Option<Watch>, Vec<Arc<PcTexture>>);
 /// Binds `made` for `call` on `pc` as [`bind_call`] does, noting the
 /// copies it names when the call of the title's `pipeline` is watched:
 /// the watch with them; none when the call cannot be bound. A bound call
-/// gets the full barrier `RAVANA_BARRIER_EVERY` puts before it, if any.
+/// gets the full barrier `RAVANA_BARRIER_EVERY` puts before it, if any,
+/// and a dispatch of the exposure histogram's sums the barrier the title
+/// leaves out before it, [`super::exposure`].
 fn bind_watched(
     host: &Host,
     pc: &mut HostList,
@@ -1857,6 +1905,7 @@ fn bind_watched(
     let named = watched_copies(pc, watch.as_ref(), call == Call::Dispatch);
     if bound {
         super::barrier_every::before(host, pc, call, made);
+        super::exposure::before(host, pc, call, made);
     }
     bound.then_some((watch, named))
 }
@@ -2017,9 +2066,10 @@ fn stamp(
 /// it for its kind, or the record is a mesh record the tessellation pass
 /// made whole, as [`super::mesh_records::whole`] says and as [`as_made`]
 /// says; else clamped by the list's pass of many when it
-/// runs one record with no count, else alone, the card's clock stamped for
-/// the clamp first. None, recording nothing more, when neither can clamp
-/// them.
+/// runs one record with no count, else alone, the card's clock stamped as
+/// a pass opens or before a clamp alone, not for a record joining an open
+/// pass, which records nothing. None, recording nothing more, when neither
+/// can clamp them.
 fn clamped_reading(
     host: &Host,
     pc: &mut HostList,
@@ -2035,9 +2085,6 @@ fn clamped_reading(
     {
         return Some(reading);
     }
-    stamp(host, pc, || {
-        crate::output::card_times::Program::Own("indirect clamp")
-    });
     let job = if place.is_some() { fold::FOLDED } else { kind };
     let batched = (most == 1 && counted.is_none() && super::batch::TOGETHER.on())
         .then(|| batched(host, pc, recording, (arguments, source, job)))
@@ -2053,7 +2100,13 @@ fn clamped_reading(
         trail: trail::trail(host).map(|gpu| (gpu, trail::mark_of(number))),
         fold: place.is_some(),
     };
-    batched.or_else(|| clamped(host, pc, recording, &records))
+    if batched.is_some() {
+        return batched;
+    }
+    stamp(host, pc, || {
+        crate::output::card_times::Program::Own(super::clamp::STAMPED)
+    });
+    clamped(host, pc, recording, &records)
 }
 
 /// Where the execution of the one record of `kind` at title `arguments`,
@@ -2116,11 +2169,13 @@ fn batched(
     let base = table::find(host, arguments, 1)?.shader_buffer().gpu;
     let offset = source.checked_sub(base)?;
     let writes = super::clamp::epoch(pc);
-    let (places, at) = pc.indirect.batched(
+    let (indirect, scratch, mut stamp) = pc.clamp_parts(host);
+    let (places, at) = indirect.batched(
         host,
         recording,
-        &mut pc.scratch,
+        scratch,
         (base, offset, kind, writes),
+        &mut stamp,
     )?;
     let count = super::batch::EMPTY
         .on()
@@ -2775,17 +2830,15 @@ fn run_first(
         kept,
     } = together;
     let recording = pc.list().clone();
-    stamp(host, pc, || {
-        crate::output::card_times::Program::Own("indirect clamp")
-    });
     let head = laid.and_then(|(run, prefix)| {
         let record = RunRecord {
             prefix,
             stride: run.layout.stride,
         };
         let trim = super::batch::EMPTY.on();
-        pc.indirect
-            .run_head(host, &recording, &mut pc.scratch, asked, (record, trim))
+        let (indirect, scratch, mut stamp) = pc.clamp_parts(host);
+        indirect
+            .run_head(host, &recording, scratch, asked, (record, trim), &mut stamp)
             .map(|(places, at, fits)| {
                 let header = u64::from(super::runs::RUN_HEADER_BYTES);
                 let reading = Reading {

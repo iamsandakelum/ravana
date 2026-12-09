@@ -89,7 +89,8 @@ enum Float {
         /// Whether `c` is the destination's old value.
         accumulates: bool,
     },
-    /// 1 / a.
+    /// 1 / a, moved to the reciprocal rounded to nearest where a rounding
+    /// to a whole number reads it soon after.
     Reciprocal,
     /// The DXIL operation of one float.
     Unary(Operation),
@@ -365,7 +366,12 @@ impl Attempt<'_> {
             Float::Reciprocal => {
                 let a = self.float_source(op, 0)?;
                 let one = self.float_constant(ONE);
-                self.binary(Binary::FDiv, one, a)
+                let quotient = self.binary(Binary::FDiv, one, a);
+                if op.machine.name() == "v_rcp_f32" && self.quantized_reciprocal() {
+                    self.rounded_reciprocal(a, quotient)
+                } else {
+                    quotient
+                }
             }
             Float::Unary(operation) => {
                 let a = self.float_source(op, 0)?;

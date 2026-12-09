@@ -2,9 +2,10 @@
 
 use super::checks::meanings;
 use super::query::{LANE_VIEW, QueryOp, Step};
-use super::table::TABLE;
+use super::table::{OPAQUE, ROOTED, TABLE};
 use super::{
-    STRUCTURE_VIEWS, key, keys, listed, pair_view, program_views, vector, view_slot, walk,
+    CULL_NON_OPAQUE, FORCE_NON_OPAQUE, FORCE_OPAQUE, Meaning, OPACITY, STRUCTURE_VIEWS, key, keys,
+    listed, made_flags, pair_view, program_views, query_flags, vector, view_slot, walk,
 };
 use crate::isa::effects::Register;
 
@@ -218,4 +219,167 @@ fn candidate_steps_write_body_scalars() {
             }
         }
     }
+}
+
+/// The ray flag that skips opaque triangles, which no listed walk takes.
+const CULL_OPAQUE: u32 = 0x40;
+
+/// The queries of the programs whose walks of candidates not opaque hang
+/// the card take every triangle as opaque with the switch on, never with
+/// a second flag of opacity, a query that culls triangles not opaque
+/// keeping its own; every other query, and every query with the switch
+/// off, keeps its walk's flags.
+#[test]
+fn opaque_queries_take_one_flag_of_opacity() {
+    let opacity = FORCE_OPAQUE | FORCE_NON_OPAQUE | CULL_OPAQUE | CULL_NON_OPAQUE;
+    let mut ordinal = 0_u32;
+    let mut forced = 0;
+    for listed in TABLE {
+        let named = OPAQUE.contains(&listed.key);
+        for held in listed.walks {
+            let flags = query_flags(ordinal, held.flags, true);
+            assert_eq!(query_flags(ordinal, held.flags, false), held.flags);
+            assert!((flags & opacity).count_ones() <= 1, "{:016x}", listed.key);
+            if named && held.flags & CULL_NON_OPAQUE == 0 {
+                assert_eq!(flags, (held.flags & !FORCE_NON_OPAQUE) | FORCE_OPAQUE);
+                forced += 1;
+            } else {
+                assert_eq!(flags, held.flags, "{:016x}", listed.key);
+            }
+            ordinal += 1;
+        }
+    }
+    assert!(forced > 0);
+    for key in OPAQUE {
+        assert!(listed(*key), "{key:016x}");
+    }
+}
+
+/// The rooted list names the programs the table lists first, in its
+/// order, and none after them: those keep their walks' roots unless the
+/// lift is on, so ray tracing off translates them as before.
+#[test]
+fn programs_listed_later_keep_their_roots() {
+    let first: Vec<u64> = TABLE
+        .iter()
+        .take(ROOTED.len())
+        .map(|listed| listed.key)
+        .collect();
+    assert_eq!(first, ROOTED);
+    assert!(TABLE.len() > ROOTED.len());
+}
+
+/// A whole query of a walk without a body that has field loads after X
+/// writes the committed field registers and the committed view besides
+/// its outputs, as a body's committed step does, and reads the entry
+/// values of the outputs it keeps on a miss; one without field loads
+/// writes its outputs alone.
+#[test]
+fn whole_queries_fill_the_fields_their_loads_read() {
+    let loaded = ordinal_of(|held| held.body.is_none() && !held.loads.is_empty());
+    let step = QueryOp {
+        step: Step::Query,
+        walk: loaded,
+        spare: 64,
+        fields: 70,
+        target: 0,
+    };
+    let (reads, writes) = step.effects(false);
+    let held = walk(loaded).unwrap();
+    for register in step
+        .committed_fields()
+        .into_iter()
+        .chain([step.committed_view()])
+    {
+        assert!(writes.contains(&register));
+    }
+    for &(output, meaning) in held.outputs {
+        assert!(writes.contains(&vector(output)));
+        if matches!(
+            meaning,
+            Meaning::HitKind | Meaning::WeightI | Meaning::WeightJ
+        ) {
+            assert!(reads.contains(&vector(output)));
+        }
+    }
+    let bare = ordinal_of(|held| held.body.is_none() && held.loads.is_empty());
+    let step = QueryOp { walk: bare, ..step };
+    let outputs: Vec<Register> = walk(bare)
+        .unwrap()
+        .outputs
+        .iter()
+        .map(|&(output, _)| vector(output))
+        .collect();
+    assert_eq!(step.effects(false).1, outputs);
+}
+
+/// A walk that takes each lane's ray flags from a register reads it with
+/// the ray in the step that traces, and its query is made without an
+/// opacity flag, which a lane may name; every other walk's query is made
+/// with the flags it traces with.
+#[test]
+fn lane_flags_are_read_with_the_ray() {
+    let mut ordinal = 0_u32;
+    let mut taken = 0;
+    for listed in TABLE {
+        for held in listed.walks {
+            let made = made_flags(ordinal, held.flags, true);
+            let traced = query_flags(ordinal, held.flags, true);
+            if let Some(vgpr) = held.lane_flags {
+                taken += 1;
+                assert_eq!(made, traced & !OPACITY);
+                let step = QueryOp {
+                    step: if held.body.is_some() {
+                        Step::Trace
+                    } else {
+                        Step::Query
+                    },
+                    walk: ordinal,
+                    spare: 64,
+                    fields: 70,
+                    target: 0,
+                };
+                assert!(step.operand_reads(false).contains(&vector(vgpr)));
+            } else {
+                assert_eq!(made, traced);
+            }
+            ordinal += 1;
+        }
+    }
+    assert!(taken > 0);
+}
+
+/// A body that takes a candidate's face from a register's sign and the
+/// instance's winding bit from a scalar register has both written by its
+/// candidate step, the scalar alike in every lane.
+#[test]
+fn candidate_steps_write_the_face_and_winding() {
+    let facing = ordinal_of(|held| {
+        held.body.as_ref().is_some_and(|body| {
+            body.candidates
+                .iter()
+                .any(|&(_, meaning)| meaning == Meaning::Facing)
+        })
+    });
+    let held = walk(facing).unwrap();
+    let body = held.body.as_ref().unwrap();
+    let step = QueryOp {
+        step: Step::Candidate,
+        walk: facing,
+        spare: 64,
+        fields: 70,
+        target: 0,
+    };
+    let (_, writes) = step.effects(false);
+    for &(register, meaning) in body.candidates {
+        if meaning == Meaning::Facing {
+            assert!(writes.contains(&vector(register)));
+        }
+    }
+    for &(register, meaning) in body.scalars {
+        if meaning == Meaning::Zero {
+            assert!(writes.contains(&Register::scalar(u16::from(register))));
+        }
+    }
+    assert!(meanings(held).is_ok());
 }

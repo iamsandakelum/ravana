@@ -483,6 +483,10 @@ fn fetch(take: &Taken, copy: &Copy) -> bool {
     let Ok(mut list) = crate::list::host::HostList::fresh(host) else {
         return false;
     };
+    list.time_work(
+        host,
+        crate::output::card_times::Program::Own("taken buffers read"),
+    );
     unsafe {
         list.list()
             .CopyBufferRegion(&back.resource, 0, &copy.shader_buffer().resource, 0, length);

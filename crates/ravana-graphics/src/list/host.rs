@@ -1060,9 +1060,11 @@ impl HostList {
     }
 
     /// Notes what the readied view of record `key`, read by a storing
-    /// stage or not as `stores` says, depends on.
+    /// stage or not as `stores` says, depends on. A view is noted as
+    /// resting on textures as it is readied, so only one resting on memory
+    /// alone is looked up again.
     pub fn rests(&mut self, key: u64, stores: bool, rests: Rests) {
-        if key != 0 {
+        if key != 0 && rests != Rests::Textures {
             self.readied.rests((key, stores), rests);
         }
     }
@@ -2241,6 +2243,32 @@ impl HostList {
             }
         }
         self.close()
+    }
+
+    /// Its clamps and scratch apart, with what stamps the card's clock for a
+    /// clamp on `host` as its pass records, with `RAVANA_CARD_TIMES=1`, so an
+    /// execution joining an open pass, which records nothing, takes no stamp;
+    /// the stamp does nothing without.
+    pub fn clamp_parts<'a>(
+        &'a mut self,
+        host: &'a Host,
+    ) -> (
+        &'a mut crate::draw::clamp::ListIndirect,
+        &'a mut crate::draw::scratch::Scratch,
+        impl FnMut() + 'a,
+    ) {
+        let (list, uses, stamps) = (&self.list, &self.uses, &mut self.card_times);
+        let stamp = move || {
+            if crate::output::card_times::on() {
+                crate::output::card_times::work(
+                    host,
+                    counted(list, uses),
+                    stamps,
+                    crate::output::card_times::Program::Own(crate::draw::clamp::STAMPED),
+                );
+            }
+        };
+        (&mut self.indirect, &mut self.scratch, stamp)
     }
 
     /// Before a piece of work of `program` recorded into it on `host`: the

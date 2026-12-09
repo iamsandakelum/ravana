@@ -7,8 +7,10 @@
 //! is not lowered as it stands; an SCC join of some lane of a mask in a
 //! branch takes each lane's way in where no way in that brings it leaves a
 //! branch each lane takes its own way, each named inexact where it is used;
-//! and a join of dwords read as a number, in waves of 32 whose host lanes
-//! are the console's, takes a lane mask's ballot word.
+//! a join of dwords read as a number, in waves of 32 whose host lanes are
+//! the console's, takes a lane mask's ballot word; and with every stuck
+//! program widened, a DPP fetch of inactive lanes never reaches the last
+//! resort, its fetch reading them as the console holds them.
 
 use super::card::{
     LANES, LOADED, STORED, UAV_VIEW, gpus_of_wave, lane_program, lanes_ran, ran, viewing,
@@ -27,7 +29,7 @@ use super::{LowerInput, LowerOutput, Lowered, lower};
 use crate::dxil::tests::signed;
 use crate::emit::console_signature::ConsoleSignatures;
 use crate::emit::ladder::{Ladder, Rung};
-use crate::emit::switches::LadderSwitches;
+use crate::emit::switches::{LadderSwitches, WaveWide};
 use crate::emit::translate::{HostProgram, Options};
 use crate::encode::{DPP, int, sop1, sop2, sopc, sopp, vgpr, vop1, vop2, vop3, vop3_three, vopc};
 use crate::lower::Refusal;
@@ -55,6 +57,31 @@ const LANE_SWAP: u32 = (LOADED + 1) | (0xB1 << 8) | (0xF << 24) | (0xF << 28);
 /// [`LANE_SWAP`] fetching inactive lanes.
 const LANE_FETCH: u32 = LANE_SWAP | (1 << 18);
 
+/// The short key of the distant shadows' temporal upsample, which takes
+/// the last resort for its fetch of inactive lanes.
+const DISTANT_UPSAMPLE: u64 = 0x1782_9AC7_1AAB_4E8D;
+
+/// The VGPR a lane program makes before its branch and again in it.
+const KEPT: u32 = STORED + 4;
+
+/// The VGPR a lane program sets to 16 before its branch and to its
+/// value's low bit in it.
+const MARK: u32 = STORED + 5;
+
+/// The `EXEC` masks of the quad reads: every lane, alternate lanes, three
+/// lanes of each quad, the upper row of each quad, the lower half, a
+/// scatter, the first lane, and none.
+const QUAD_MASKS: [u32; 8] = [
+    u32::MAX,
+    0x5555_5555,
+    0x7777_7777,
+    0x3333_3333,
+    0x0000_FFFF,
+    0x0137_EC80,
+    1,
+    0,
+];
+
 /// The last resort's modes, its regions bounded where `bounded`.
 fn last(bounded: bool) -> LowerModes {
     LowerModes {
@@ -81,10 +108,20 @@ fn lowered_in(native: &native::Program, modes: LowerModes) -> Lowered {
 /// `native` on the ladder for a host of 32-lane waves, its switches the
 /// default.
 fn laddered(native: &native::Program) -> (Result<HostProgram, Refusal>, Rung) {
+    laddered_keyed(native, LadderSwitches::default(), 0)
+}
+
+/// `native`, whose container's short key is `key`, on the ladder for a
+/// host of 32-lane waves with the ladder's switches `ladder`.
+fn laddered_keyed(
+    native: &native::Program,
+    ladder: LadderSwitches,
+    key: u64,
+) -> (Result<HostProgram, Refusal>, Rung) {
     let options = Options {
         host: host(),
         switches: LowerSwitches::default(),
-        ladder: LadderSwitches::default(),
+        ladder,
     };
     let prepared = prepare(native).unwrap();
     Ladder {
@@ -92,11 +129,23 @@ fn laddered(native: &native::Program) -> (Result<HostProgram, Refusal>, Rung) {
         signatures: &ConsoleSignatures::default(),
         options: &options,
         digest: [0; 16],
-        key: 0,
+        key,
         accc_only: false,
         modes: LowerModes::default(),
     }
     .run(&prepared)
+}
+
+/// The lowering output of the ladder's translation `made`, checked as the
+/// validator takes it.
+fn output_of(made: &HostProgram) -> LowerOutput {
+    assert_eq!(signed(&made.finished.container), made.finished.container);
+    LowerOutput {
+        finished: made.finished.clone(),
+        user_data: made.user_words.clone(),
+        samplers: made.sampler_words.clone(),
+        structures: made.structures.clone(),
+    }
 }
 
 /// The words zeroing the four VGPRs a thread stores, then `rest`.
@@ -404,6 +453,131 @@ fn joined_masks_read_as_numbers_take_their_ballot() {
                     got[..2],
                     [expected, lane ^ 1],
                     "lane {lane}, constant {constant}"
+                );
+            }
+        }
+    }
+}
+
+/// The DPP dword of quad permutation `pattern` read from VGPR `source`,
+/// fetching inactive lanes, with bound control, every row and bank
+/// writing.
+const fn quad(source: u32, pattern: u32) -> u32 {
+    source | (pattern << 8) | (1 << 18) | (1 << 19) | (0xF << 24) | (0xF << 28)
+}
+
+/// A lane program of a wave of 32 that reads its quad neighbours through
+/// DPP, fetching inactive lanes, in a branch the lanes whose second dword
+/// is set take, as the distant shadows' temporal upsample reads the cells
+/// around each traced one: each lane makes [`KEPT`] five times its value
+/// and [`MARK`] 16; in the branch it makes [`KEPT`] three times its value
+/// and [`MARK`] its value's low bit, then stores its horizontal
+/// neighbour's value, its diagonal and vertical neighbours' [`KEPT`], and
+/// the OR of its own [`MARK`] and its horizontal neighbour's.
+fn quad_reads() -> native::Program {
+    let inside = [
+        vop2("v_mul_u32_u24", KEPT, int(3), LOADED),
+        vop2("v_and_b32", MARK, int(1), LOADED),
+        vop1("v_mov_b32", STORED, DPP),
+        quad(LOADED, 0xB1),
+        vop1("v_mov_b32", STORED + 1, DPP),
+        quad(KEPT, 0x1B),
+        vop1("v_mov_b32", STORED + 2, DPP),
+        quad(KEPT, 0x4E),
+        vop2("v_or_b32", STORED + 3, DPP, MARK),
+        quad(MARK, 0xB1),
+    ];
+    let body = [
+        vec![
+            vop2("v_mul_u32_u24", KEPT, int(5), LOADED),
+            vop1("v_mov_b32", MARK, int(16)),
+            sop1("s_mov_b32", OUTER, EXEC_LOW),
+            vopc("v_cmpx_ne_u32", int(0), LOADED + 1),
+            sopp("s_cbranch_execz", i16::try_from(inside.len()).unwrap()),
+        ],
+        inside.to_vec(),
+        vec![sop1("s_mov_b32", EXEC_LOW, OUTER)],
+    ]
+    .concat();
+    viewing(&lane_program(&body, &[STORED], None), UAV_VIEW, LANES)
+}
+
+/// What lane `lane` of `lanes` stores on the console when it runs
+/// [`quad_reads`]: outside the branch, the fourth dword it holds in all
+/// four; in it, its horizontal neighbour's value, its diagonal and
+/// vertical neighbours' [`KEPT`], and the OR of its own and its horizontal
+/// neighbour's [`MARK`], a neighbour outside the branch holding what it
+/// made before it.
+fn read_as_the_console(lanes: &[[u32; 4]], lane: usize) -> [u32; 4] {
+    let [_, flag, _, old] = lanes[lane];
+    if flag == 0 {
+        return [old; 4];
+    }
+    let inside = |other: usize| lanes[other][1] != 0;
+    let value = |other: usize| lanes[other][0];
+    let kept = |other: usize| {
+        if inside(other) {
+            3 * value(other)
+        } else {
+            5 * value(other)
+        }
+    };
+    let mark = |other: usize| {
+        if inside(other) { value(other) & 1 } else { 16 }
+    };
+    [
+        value(lane ^ 1),
+        kept(lane ^ 3),
+        kept(lane ^ 2),
+        mark(lane ^ 1) | mark(lane),
+    ]
+}
+
+/// A wave of 32 that reads its quad neighbours through DPP, fetching
+/// inactive lanes, in a branch some lanes skip, as the distant shadows'
+/// temporal upsample reads the cells around each traced one: with every
+/// stuck program widened, the ladder widens it for the fetch, nothing named
+/// inexact, and on the card each lane of the branch reads a neighbour
+/// outside it as the console holds it, with what that neighbour made before
+/// the branch, under every mask; in the default order, keyed as the
+/// upsample or as another program, or with widening switched off, it
+/// lowers in the last resort, named inexact.
+#[test]
+fn widened_fetches_read_quad_lanes_outside_their_branch_as_the_console_holds_them() {
+    let native = quad_reads();
+    let off = LadderSwitches {
+        wide: WaveWide::Never,
+        ..LadderSwitches::default()
+    };
+    let every = LadderSwitches {
+        wide: WaveWide::Every,
+        ..LadderSwitches::default()
+    };
+    for (ladder, key) in [
+        (LadderSwitches::default(), 0),
+        (LadderSwitches::default(), DISTANT_UPSAMPLE),
+        (off, DISTANT_UPSAMPLE),
+    ] {
+        let (made, rung) = laddered_keyed(&native, ladder, key);
+        assert_eq!(made.unwrap().finished.inexact, [FETCH_ELSEWHERE]);
+        assert_eq!(rung, Rung::Plain);
+    }
+    let (made, rung) = laddered_keyed(&native, every, DISTANT_UPSAMPLE);
+    let made = made.unwrap();
+    assert_eq!(rung, Rung::FetchWidened);
+    assert_eq!(made.finished.inexact, [] as [&str; 0]);
+    let output = output_of(&made);
+    for mut gpu in gpus_of_wave(LANES) {
+        for mask in QUAD_MASKS {
+            let lanes: Vec<[u32; 4]> = (0..LANES)
+                .map(|lane| [1000 + 7 * lane, (mask >> lane) & 1, 0, 0xDEAD_0000 | lane])
+                .collect();
+            let ran = lanes_ran(&mut gpu, &output, [0; 4], &lanes, 1);
+            for (lane, got) in ran.iter().enumerate() {
+                assert_eq!(
+                    got.as_slice(),
+                    read_as_the_console(&lanes, lane).as_slice(),
+                    "EXEC {mask:#010x}, lane {lane}"
                 );
             }
         }

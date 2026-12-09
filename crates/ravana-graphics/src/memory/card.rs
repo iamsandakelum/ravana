@@ -468,6 +468,10 @@ pub fn send_then(
         tracing::warn!(target: "d3d12", "no PC list to send copies to the card with");
         return (Vec::new(), None);
     };
+    list.time_work(
+        host,
+        crate::output::card_times::Program::Own("card sides sent"),
+    );
     let number = crate::list::flights::on().then(|| SENDS.load(Ordering::Acquire) + 1);
     let sent: Vec<Ranges> = copies
         .into_iter()

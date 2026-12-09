@@ -532,3 +532,27 @@ fn unbuilt_roots_skip_walks_or_start_them_at_a_box() {
     assert_eq!(root.map(|pointer| pointer & 7), Some(5));
     assert!(root.is_some_and(|pointer| pointer > 0 && pointer <= 64));
 }
+
+/// Ray tracing off lowers a program of node tests the same, byte for
+/// byte, whatever the switch of opaque queries says, in both forms and
+/// whether the node tests miss or read their nodes: only queries of
+/// lifted walks read it.
+#[test]
+fn opaque_queries_leave_kept_walks_alone() {
+    for wide in [false, true] {
+        let native = viewing(&words(wide), UAV_VIEW, LANES);
+        for node_tests in [NodeTests::Missed, NodeTests::Read] {
+            let made = |opaque_rays: bool| {
+                let switches = LowerSwitches {
+                    opaque_rays,
+                    node_tests,
+                    ..LowerSwitches::default()
+                };
+                validated_with(&native, HostFacts::default(), switches)
+                    .finished
+                    .container
+            };
+            assert_eq!(made(true), made(false), "wide {wide}, {node_tests:?}");
+        }
+    }
+}

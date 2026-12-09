@@ -233,12 +233,17 @@ impl QueryOp {
             .chain(self.committed_fields())
             .chain(std::iter::once(self.committed_view()))
             .collect();
+        let queried = if walk.loads.is_empty() {
+            outputs
+        } else {
+            committed.clone()
+        };
         let operands = self.operand_reads(wave64);
         let and = |written: &[Register]| -> Vec<Register> {
             operands.iter().chain(written).copied().collect()
         };
         let (reads, writes) = match self.step {
-            Step::Query => (and(&outputs), outputs),
+            Step::Query => (and(&queried), queried),
             Step::Init => (Vec::new(), self.spares()),
             Step::Trace | Step::Commit => (operands.clone(), Vec::new()),
             Step::Proceed => (and(&[self.proceed()]), vec![self.proceed()]),

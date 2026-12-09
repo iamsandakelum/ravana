@@ -1015,6 +1015,7 @@ impl Run {
             return None;
         }
         let mut list = HostList::fresh(host).ok()?;
+        list.time_work(host, Program::Own("taken overlays"));
         let mut bytes = 0;
         for (into, at, take, offset, length) in &parts {
             unsafe {

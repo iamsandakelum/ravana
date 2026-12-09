@@ -360,10 +360,16 @@ impl PcTexture {
         self.bytes
     }
 
-    /// Notes it asked for now, as of `now` milliseconds and frame `frame`.
+    /// Notes it asked for now, as of `now` milliseconds and frame `frame`,
+    /// each stored only when it changed, so the lists that ask for it in
+    /// the same millisecond only read it.
     pub fn touch(&self, now: u64, frame: u64) {
-        self.used.store(now, Ordering::Relaxed);
-        self.used_frame.store(frame, Ordering::Relaxed);
+        if self.used.load(Ordering::Relaxed) != now {
+            self.used.store(now, Ordering::Relaxed);
+        }
+        if self.used_frame.load(Ordering::Relaxed) != frame {
+            self.used_frame.store(frame, Ordering::Relaxed);
+        }
     }
 
     /// The state it can take for `state`: the PC's texture bits only,
@@ -2633,6 +2639,26 @@ pub unsafe fn ask_upload(list: &mut HostList, resource: usize) -> bool {
     unsafe { ask(list, resource, (false, false, true, false)) }
 }
 
+/// Whether `copy`, a title texture's copy found through what a view kept,
+/// is still its texture's with nothing a lookup of it would change: not
+/// taken out of its texture's slot, as every copy leaving one is, and not
+/// one a lookup would take out for a coarser copy, being unfilled and
+/// unwritten with a coarser one asked for.
+pub fn current(copy: &PcTexture) -> bool {
+    !copy.is_taken_out() && (copy.filled() || copy.is_written() || copy.coarser().is_none())
+}
+
+/// [`ask_upload`] for the title texture at `resource` whose copy, `copy`,
+/// the caller has just had of [`copy_of`], so the texture's copy is not
+/// looked up again under its lock; whether it was asked.
+///
+/// # Safety
+///
+/// `resource` is a live title texture whose copy is `copy`.
+pub unsafe fn ask_upload_of(list: &mut HostList, resource: usize, copy: &Arc<PcTexture>) -> bool {
+    unsafe { ask_with(list, resource, copy, (false, false, true, false)) }
+}
+
 /// Asks `list` for an upload as [`ask_upload`] does, for a texture the
 /// pass over textures picked by index made a slot of: a first upload goes
 /// ahead of the lists when it may, `super::ahead`, and else waits for the
@@ -2688,14 +2714,25 @@ pub unsafe fn ask_bake_source(list: &mut HostList, resource: usize) -> bool {
 ///
 /// `resource` is 0, a live object, or memory that is no object of
 /// Ravana's.
-unsafe fn ask(
-    list: &mut HostList,
-    resource: usize,
-    (now, ahead, kept, source): (bool, bool, bool, bool),
-) -> bool {
+unsafe fn ask(list: &mut HostList, resource: usize, ways: (bool, bool, bool, bool)) -> bool {
     let Some((copy, _)) = (unsafe { copy_of(resource, Ask::Make) }) else {
         return false;
     };
+    unsafe { ask_with(list, resource, &copy, ways) }
+}
+
+/// [`ask`] with the texture's copy, `copy`, already had of [`copy_of`],
+/// held anew only by an upload asked.
+///
+/// # Safety
+///
+/// `resource` is a live title texture whose copy is `copy`.
+unsafe fn ask_with(
+    list: &mut HostList,
+    resource: usize,
+    copy: &Arc<PcTexture>,
+    (now, ahead, kept, source): (bool, bool, bool, bool),
+) -> bool {
     let object = std::ptr::with_exposed_provenance::<c_void>(resource);
     let state = unsafe { Object::<Resource>::state(object) };
     let description = *state.description();
@@ -2708,7 +2745,7 @@ unsafe fn ask(
         copy.note_asked(crate::queue::presents());
     }
     let mut upload = Upload {
-        copy,
+        copy: Arc::clone(copy),
         address: state.address(),
         description,
         now,

@@ -452,6 +452,10 @@ fn closed_on_card(host: &Host, record: impl FnOnce(&HostList)) -> Option<HostLis
         tracing::warn!(target: "d3d12", "no PC list for the copies' work on the card");
         return None;
     };
+    list.time_work(
+        host,
+        crate::output::card_times::Program::Own("write-back copies"),
+    );
     record(&list);
     if let Err(error) = list.close() {
         crate::failure::fail(&format!(
@@ -582,6 +586,10 @@ fn run_on_card(host: &Host, record: impl FnOnce(&HostList)) -> bool {
         tracing::warn!(target: "d3d12", "no PC list for the copies' work on the card");
         return false;
     };
+    list.time_work(
+        host,
+        crate::output::card_times::Program::Own("write-back copies"),
+    );
     record(&list);
     if let Err(error) = list.close() {
         crate::failure::fail(&format!(

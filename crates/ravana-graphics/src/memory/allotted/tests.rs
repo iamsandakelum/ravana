@@ -10,7 +10,8 @@
 //! card past four fifths of its budget, a new buffer of allotments lies
 //! in the PC's memory the card reads; the upload memory of a send whose
 //! copies were all dropped is cut again; and an allotment let go rests
-//! behind submissions given a value before and not yet signalled.
+//! behind submissions given a value before and not yet signalled; and a
+//! staged view over a buffer let go stands no more.
 
 use super::{
     SLOT, TESTED, UNIT, UNITS, answer, ended, filled, fullest, give_units, holds, make, making,
@@ -468,4 +469,78 @@ fn an_emptied_buffer_in_the_pcs_memory_is_let_go() {
         after + (48 << 20) <= before,
         "allotments' buffers held {before} before, {after} after"
     );
+}
+
+/// A staged view over an allotment's buffer, made while that buffer's copy
+/// answered its address, stands no more once the buffer is let go and its
+/// slots answer no more: the let go moves the memory table's answers over
+/// the buffer's slots, as the making of a buffer moves them over its own.
+#[test]
+fn staged_views_over_a_let_go_buffer_stand_no_more() {
+    use crate::descriptor::pc::Held;
+    use crate::descriptor::staged::{BY_REGION_TESTED, stands};
+    use crate::memory::table::answers;
+    use crate::resource::room::{keep, read};
+    let _turn = crate::tests::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    ravana_sys::probe::install();
+    ravana_sys::safe::install();
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let reserved = ravana_sys::vm::Placement {
+        lowest: 0x6A_0000_0000,
+        highest: (1 << 40) - 1,
+        alignment: usize::try_from(SLOT).unwrap(),
+        top_down: false,
+    };
+    let range_bytes = usize::try_from(2 * SLOT).unwrap();
+    let range = ravana_sys::vm::allocate(None, range_bytes, 0x2000, 0x01, reserved)
+        .expect("the tests' range of allotment addresses could not be reserved");
+    let placement = ravana_sys::vm::Placement {
+        lowest: 0x1F_EC00_0000,
+        highest: (1 << 37) - 1,
+        alignment: 64 << 10,
+        top_down: false,
+    };
+    let memory = ravana_sys::vm::allocate(None, 64 << 10, 0x3000, 0x04, placement)
+        .expect("the tests' memory could not be had");
+    TESTED.store(true, Ordering::Relaxed);
+    BY_REGION_TESTED.set(true);
+    super::open(range, range_bytes);
+    let gib = 1_u64 << 30;
+    read((7 * gib, 0), (0, 0), false);
+    keep(8 * gib, 0, 0, 0);
+    let object = 0xA110_0031;
+    let made = make(host, object, memory, 0x1000);
+    read((0, 0), (0, 0), false);
+    let shown = made.and_then(|at| answer(at, 0x1000).map(|copy| (at, Held::Memory(copy))));
+    let standing = |made_at: u64| {
+        shown
+            .as_ref()
+            .is_some_and(|(at, held)| stands(Some(held), Some(made_at), answers(), (*at, 0x1000)))
+    };
+    let made_at = (0..64)
+        .map(|_| answers())
+        .find(|&made_at| standing(made_at));
+    ended(object);
+    settled(host);
+    if let Some(state) = super::state().as_mut() {
+        state.settle();
+    }
+    let after = made_at.is_some_and(standing);
+    let gone = made.is_some_and(|at| answer(at, 0x1000).is_none());
+    super::close();
+    BY_REGION_TESTED.set(false);
+    TESTED.store(false, Ordering::Relaxed);
+    let _ = unsafe { ravana_sys::vm::free(memory, 0, 0x8000) };
+    let _ = unsafe { ravana_sys::vm::free(range, 0, 0x8000) };
+    assert!(shown.is_some(), "no allotment was made");
+    assert!(
+        made_at.is_some(),
+        "a staged view over a live allotment stood no more"
+    );
+    assert!(gone, "the let go buffer still answers its slots");
+    assert!(!after, "a staged view over a let go buffer still stands");
 }
