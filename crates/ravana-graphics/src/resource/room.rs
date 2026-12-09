@@ -1296,9 +1296,10 @@ const MOVE_MOST: usize = 512;
 /// four times as many while the card's `memory` stands past its budget,
 /// into the free space of the blocks that stay, the kept ones there
 /// dropped, and the idle copies of game-filled textures there taken out of
-/// their textures, the slots and views still showing them made again, to
-/// be made again where blocks stay at their next use; told when any copy
-/// was taken out, the tokens' own line telling what moved.
+/// their textures, with `RAVANA_LEAVE_HELD` on those slots and views still
+/// show too, the slots and views made again, to be made again where blocks
+/// stay at their next use; told when any copy was taken out, the tokens'
+/// own line telling what moved.
 fn leave(
     host: &Host,
     spots: &[super::pool::Spot],
@@ -1317,7 +1318,7 @@ fn leave(
     super::tokens::layer().leave(host, spots, most);
     let (count, bytes) = copies::leave(host, spots, now, frame);
     if count > 0 {
-        tracing::info!(target: "d3d12", count, mib = bytes >> 20, leaving = spots.len(), "idle copies of the title's textures taken out of blocks leaving the card, the slots and views showing them made again");
+        tracing::info!(target: "d3d12", count, mib = bytes >> 20, leaving = spots.len(), "idle copies of the title's textures taken out of blocks leaving the card");
     }
 }
 
