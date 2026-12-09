@@ -37,11 +37,12 @@
 //! every unordered access, as the title's waits and its barriers on
 //! buffers make it, and is followed by one enhanced barrier from compute's
 //! writes to the argument fetches. Unless `RAVANA_CLAMP_MADE=0` such
-//! executions but mesh dispatches run from the record where it lies
-//! instead, unclamped, where the host takes enhanced barriers, and with
-//! `dispatches` only the dispatches among them: one barrier orders them
-//! after what may have written their records until what closes a pass
-//! comes. How each execution was clamped is counted for a line a second,
+//! executions run from the record where it lies instead, unclamped, where
+//! the host takes enhanced barriers: mesh dispatches too where the
+//! tessellation pass's records are made whole, every kind but mesh
+//! dispatches with `1`, and only the dispatches with `dispatches`. One
+//! barrier orders them after what may have written their records until
+//! what closes a pass comes. How each execution was clamped is counted for a line a second,
 //! `draw::clamped`.
 
 use std::collections::HashSet;
@@ -80,14 +81,16 @@ static WIDE: Text = Text::new("RAVANA_INDIRECT_WIDE");
 
 /// Which executions of one record with no count run from the record as
 /// made, unclamped, where the host takes enhanced barriers:
-/// `RAVANA_CLAMP_MADE`, every kind but mesh dispatches unless set or with
-/// `1`, `dispatches` for dispatches alone, `all` for mesh dispatches too,
-/// none with `0` or any other text. A console mesh record names only its
-/// X, its Y and Z often 0, which the card would run as no groups, so mesh
-/// dispatches are clamped, the clamp writing them as X by one by one,
-/// unless `all` runs them as made too where, unless `RAVANA_MESH_RECORDS=0`,
-/// the tessellation pass, the one writer of mesh records that stores Y and
-/// Z as 0, stores them as X by one by one, [`super::mesh_records`].
+/// `RAVANA_CLAMP_MADE`, every kind unless set or with `all`, every kind but
+/// mesh dispatches with `1`, `dispatches` for dispatches alone, none with
+/// `0` or any other text. A console mesh record names only its X, and the
+/// card would run a record whose Y or Z is 0 as no groups. The tessellation
+/// pass is the one writer of mesh records that stores Y and Z as 0, and
+/// unless `RAVANA_MESH_RECORDS=0` it stores them as X by one by one,
+/// [`super::mesh_records`]; every other writer stores X by one by one
+/// itself. So mesh dispatches run as made only where the pass's records are
+/// made whole, and are clamped elsewhere, the clamp writing them as X by
+/// one by one.
 static MADE: Text = Text::new("RAVANA_CLAMP_MADE");
 
 /// Whether an execution of one record of `kind` with no count runs from
@@ -209,12 +212,14 @@ pub fn unfolded(host: &Host) -> bool {
 
 /// Whether the text `switch` of `RAVANA_CLAMP_MADE`, `None` when unset,
 /// runs an execution of `kind` from the record as made: in the prison's
-/// sunlit rooms the checks took 724-766 ms of the card's second a frame.
+/// sunlit rooms the checks took 724-766 ms of the card's second a frame,
+/// and with only mesh dispatches left in them, 0.42 to 0.65 ms a frame in
+/// 20 to 47 passes.
 fn made_by(switch: Option<&str>, kind: u32) -> bool {
     match switch {
-        None | Some("1") => kind != indirect::MESH,
+        None | Some("all") => true,
+        Some("1") => kind != indirect::MESH,
         Some("dispatches") => kind == indirect::DISPATCH,
-        Some("all") => true,
         _ => false,
     }
 }
