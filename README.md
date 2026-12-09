@@ -358,7 +358,7 @@ The run panel shows the frame rate, memory, pipelines, streaming and start-up ev
 | <kbd>F1</kbd> | Frame counter. While frame generation runs, it also shows the displayed frame rate. |
 | <kbd>F2</kbd> | Full panel: frame rate and what limits it, picture settings, GPU, memory, CPU and history graphs |
 | <kbd>F3</kbd> | Extended figures: frame-time breakdown, GPU clock, temperature and power (NVIDIA only), VRAM use, submission thread, uploads, draws and ray-tracing work |
-| <kbd>F4</kbd> | Settings menu. On a controller, press both sticks. |
+| <kbd>F4</kbd> | Settings menu. On a controller, press View and Menu together. |
 | <kbd>F9</kbd> | Release or capture the mouse |
 
 These keys never reach the game. Panel text follows Windows' display scaling, and `[overlay] size` adjusts it. <kbd>Alt</kbd>+<kbd>F4</kbd> still closes the game.
@@ -385,7 +385,7 @@ Each row shows when a change applies. **LIVE** applies at once, **AT RESET** whe
 | Change the value | <kbd>←</kbd> <kbd>→</kbd> or <kbd>Enter</kbd> | D-pad left and right, or A |
 | Change page | <kbd>Q</kbd> <kbd>E</kbd>, or <kbd>Tab</kbd> and <kbd>Shift</kbd>+<kbd>Tab</kbd> | LB and RB |
 | Search all pages | <kbd>/</kbd>, then type | Y, then type on the keyboard |
-| Close | <kbd>Esc</kbd> or <kbd>F4</kbd> | B, Menu, or both sticks |
+| Close | <kbd>Esc</kbd> or <kbd>F4</kbd> | B, Menu, or View and Menu together |
 
 With the mouse, click a row, the arrows beside a value, or a tab. The wheel scrolls.
 
@@ -444,7 +444,7 @@ Xbox controllers work as on the console. Up to four controllers and the keyboard
 - Aiming keys (<kbd>G</kbd> throws, the wheel zooms a scope) start working once Ravana detects aiming, which it does not do yet. Until then, <kbd>Q</kbd> only taps, so it never throws.
 - Swimming and parachuting reuse these keys. <kbd>Shift</kbd> swims fast and opens the parachute.
 - <kbd>Left Alt</kbd> does not open the character wheel during <kbd>Alt</kbd>+<kbd>Tab</kbd> or <kbd>Alt</kbd>+<kbd>Enter</kbd>.
-- On the weapon and radio wheels, the mouse points at a slot and the mouse wheel steps through its items.
+- On the weapon and radio wheels, the mouse points at a slot and the mouse wheel steps through its items. The middle button or <kbd>E</kbd> turns to the next panel and <kbd>Q</kbd> to the one before, on foot and in every vehicle.
 
 ### Mouse
 
