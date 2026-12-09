@@ -347,7 +347,13 @@ fn state_sets(frames: u64) -> [f64; 4] {
 /// Speaks `second`: its frame times and frame rate with what its
 /// submissions cost a frame and their preparing in parts, handed to
 /// Ravana's panels too while one shows, then every other part's line, and
-/// parks the caption of `window` (an address; 0 for none).
+/// parks the caption of `window` (an address; 0 for none). The frame line
+/// also gives the present age: the mean and the most time from the
+/// title's present call until the work before it had landed.
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "a second's microseconds and presents are far below 2^52"
+)]
 pub fn speak(second: &Second, window: usize) {
     let mut figures = FIGURES
         .lock()
@@ -360,6 +366,12 @@ pub fn speak(second: &Second, window: usize) {
     }
     let times = &second.times;
     let sets = state_sets(second.presents);
+    let [summed, aged, oldest] = crate::list::flights::take_present_ages();
+    let mean_ms = summed as f64 / 1000.0 / aged.max(1) as f64;
+    let most_ms = oldest as f64 / 1000.0;
+    if aged > 0 {
+        super::overlay::ages_second(mean_ms, most_ms);
+    }
     tracing::info!(
         target: "frame_times",
         frames = times.frames,
@@ -370,6 +382,8 @@ pub fn speak(second: &Second, window: usize) {
         frame_ms_max = format_args!("{:.1}", times.longest),
         over_50_ms = times.over_50,
         over_100_ms = times.over_100,
+        present_age_ms = format_args!("{mean_ms:.1}"),
+        present_age_max_ms = format_args!("{most_ms:.1}"),
         "frames presented"
     );
     tracing::info!(

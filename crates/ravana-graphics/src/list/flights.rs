@@ -161,6 +161,9 @@ enum Item {
     /// A title fence, by address, to set to a value behind the flights
     /// before it.
     Signal(usize, u64),
+    /// A title present, called at the instant it holds. Its age is counted
+    /// once everything before it in the line has landed.
+    Present(Instant),
 }
 
 /// The landing line.
@@ -563,7 +566,7 @@ fn lists_in(items: &VecDeque<Item>) -> usize {
         .iter()
         .map(|item| match item {
             Item::Flight(flown) => flown.lists,
-            Item::Signal(..) => 0,
+            Item::Signal(..) | Item::Present(..) => 0,
         })
         .sum()
 }
@@ -607,6 +610,44 @@ pub fn behind(fence: *const c_void, value: u64) -> bool {
     COUNTS[2].fetch_add(1, Ordering::Relaxed);
     MOVED.notify_all();
     true
+}
+
+/// Present ages since the last take. In order: summed microseconds,
+/// presents, and the oldest in microseconds.
+static AGES: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// Counts the age of a present the title called at `called`, now that the
+/// work before it has landed.
+fn present_aged(called: Instant) {
+    let age = u64::try_from(called.elapsed().as_micros()).unwrap_or(u64::MAX);
+    AGES[0].fetch_add(age, Ordering::Relaxed);
+    AGES[1].fetch_add(1, Ordering::Relaxed);
+    AGES[2].fetch_max(age, Ordering::Relaxed);
+}
+
+/// Puts a present the title called at `called` into the line behind the
+/// flights in it, so its age is counted as it lands. With nothing in the
+/// line, on the relay, or with flights off, its age is counted now.
+pub fn mark_present(called: Instant) {
+    if !on() || RELAY.get() {
+        present_aged(called);
+        return;
+    }
+    let mut line = line();
+    if line.items.is_empty() && !line.landing {
+        drop(line);
+        present_aged(called);
+        return;
+    }
+    line.items.push_back(Item::Present(called));
+    drop(line);
+    MOVED.notify_all();
+}
+
+/// The present ages since the last take, taken: summed microseconds,
+/// presents, and the oldest in microseconds.
+pub fn take_present_ages() -> [u64; 3] {
+    std::array::from_fn(|at| AGES[at].swap(0, Ordering::Relaxed))
 }
 
 /// Waits until everything in the line has landed, for a present or work
@@ -731,7 +772,7 @@ pub fn meets(wait: &ValueWait) -> Option<bool> {
     }
     let queued = line.items.iter().flat_map(|item| match item {
         Item::Flight(flown) => flown.values.as_slice(),
-        Item::Signal(..) => &[],
+        Item::Signal(..) | Item::Present(..) => &[],
     });
     let found = met_in(&line.written, line.in_hand.iter().chain(queued), wait);
     drop(line);
@@ -915,7 +956,7 @@ pub fn refreshes_meet_card_copies(refreshes: &[Through]) -> bool {
     let line = line();
     let queued = line.items.iter().flat_map(|item| match item {
         Item::Flight(flown) => flown.copied.as_slice(),
-        Item::Signal(..) => &[],
+        Item::Signal(..) | Item::Present(..) => &[],
     });
     line.in_hand_copied
         .iter()
@@ -932,7 +973,7 @@ pub fn writers() -> Writers {
     let line = line();
     let flown = line.items.iter().filter_map(|item| match item {
         Item::Flight(flown) => Some(flown),
-        Item::Signal(..) => None,
+        Item::Signal(..) | Item::Present(..) => None,
     });
     let mut through = line.in_hand_through.clone();
     let mut copies = line.in_hand_copies.clone();
@@ -1069,7 +1110,7 @@ fn relay() {
                     .iter()
                     .flat_map(|item| match item {
                         Item::Flight(flown) => flown.values.as_slice(),
-                        Item::Signal(..) => &[],
+                        Item::Signal(..) | Item::Present(..) => &[],
                     })
                     .copied()
                     .collect();
@@ -1077,7 +1118,7 @@ fn relay() {
                     .iter()
                     .flat_map(|item| match item {
                         Item::Flight(flown) => flown.through.as_slice(),
-                        Item::Signal(..) => &[],
+                        Item::Signal(..) | Item::Present(..) => &[],
                     })
                     .copied()
                     .collect();
@@ -1085,7 +1126,7 @@ fn relay() {
                     .iter()
                     .flat_map(|item| match item {
                         Item::Flight(flown) => flown.copies.as_slice(),
-                        Item::Signal(..) => &[],
+                        Item::Signal(..) | Item::Present(..) => &[],
                     })
                     .cloned()
                     .collect();
@@ -1093,7 +1134,7 @@ fn relay() {
                     .iter()
                     .flat_map(|item| match item {
                         Item::Flight(flown) => flown.copied.as_slice(),
-                        Item::Signal(..) => &[],
+                        Item::Signal(..) | Item::Present(..) => &[],
                     })
                     .copied()
                     .collect();
@@ -1136,6 +1177,16 @@ fn landable(items: &VecDeque<Item>, finished: u64) -> usize {
         .unwrap_or(items.len())
 }
 
+/// Sets the title fence at `fence` to `value` as its signal lands, the lag
+/// since the relay took it at `taken` counted.
+fn signal_landed(fence: usize, value: u64, taken: Instant) {
+    unsafe { crate::fence::set_now(std::ptr::with_exposed_provenance(fence), value) };
+    let lag = u64::try_from(taken.elapsed().as_micros()).unwrap_or(u64::MAX);
+    COUNTS[7].fetch_add(lag, Ordering::Relaxed);
+    COUNTS[8].fetch_add(1, Ordering::Relaxed);
+    COUNTS[9].fetch_max(lag, Ordering::Relaxed);
+}
+
 /// Lands `items` taken out of the line at `taken`, spec 03 3.10's batch:
 /// what the shaders of all its flights wrote compared, fetched together
 /// and merged, before anything else; then in order what title memory
@@ -1155,7 +1206,7 @@ fn land(host: &Host, mut items: Vec<Item>, taken: Instant) {
         .iter_mut()
         .filter_map(|item| match item {
             Item::Flight(flown) => flown.land.plan(),
-            Item::Signal(..) => None,
+            Item::Signal(..) | Item::Present(..) => None,
         })
         .collect();
     if !plans.is_empty() {
@@ -1189,13 +1240,8 @@ fn land(host: &Host, mut items: Vec<Item>, taken: Instant) {
                 COUNTS[1].fetch_add(1, Ordering::Relaxed);
                 crate::failure::note_landed(1);
             }
-            Item::Signal(fence, value) => {
-                unsafe { crate::fence::set_now(std::ptr::with_exposed_provenance(fence), value) };
-                let lag = u64::try_from(taken.elapsed().as_micros()).unwrap_or(u64::MAX);
-                COUNTS[7].fetch_add(lag, Ordering::Relaxed);
-                COUNTS[8].fetch_add(1, Ordering::Relaxed);
-                COUNTS[9].fetch_max(lag, Ordering::Relaxed);
-            }
+            Item::Present(called) => present_aged(called),
+            Item::Signal(fence, value) => signal_landed(fence, value, taken),
         }
     }
     let letting_go = Instant::now();

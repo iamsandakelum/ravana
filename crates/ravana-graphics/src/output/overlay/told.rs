@@ -74,6 +74,10 @@ static CLOSES: Whole<3> = Whole::new();
 /// calls per frame.
 static QUEUED: Whole<3> = Whole::new();
 
+/// Present age: the mean milliseconds from the title's present call until
+/// the work before it had landed, then the most in the second.
+static AGES: Whole<2> = Whole::new();
+
 /// Lead-in staging per frame: milliseconds, checks on the wide helpers,
 /// and the longest check of the second in milliseconds.
 static STAGING: Whole<3> = Whole::new();
@@ -288,6 +292,14 @@ pub fn queued_second(all: f64, leads: f64, calls: f64) {
     }
 }
 
+/// Takes the present age: the mean milliseconds `mean` from the title's
+/// present call until the work before it had landed, and the most `most`.
+pub fn ages_second(mean: f64, most: f64) {
+    if super::figures_shown() {
+        AGES.write(&[mean, most]);
+    }
+}
+
 /// Takes the lead-in staging milliseconds per frame `ms`, the checks per
 /// frame on the wide helpers `checks`, and the longest check of the
 /// second in milliseconds `longest`.
@@ -485,6 +497,16 @@ pub(super) struct Passes {
     pub everywhere: f64,
 }
 
+/// Present age: from the title's present call until the work before it
+/// had landed.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub(super) struct Ages {
+    /// The mean, in milliseconds.
+    pub mean: f64,
+    /// The most in the second, in milliseconds.
+    pub most: f64,
+}
+
 /// Lead-in staging, per frame.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub(super) struct Staging {
@@ -625,6 +647,8 @@ pub(super) struct Told {
     pub queued: Option<Queued>,
     /// Lead-in staging.
     pub staging: Option<Staging>,
+    /// Present age.
+    pub ages: Option<Ages>,
     /// The read-back objects' landings.
     pub landings: Option<Landings>,
     /// The relay's landing of flights.
@@ -692,6 +716,7 @@ pub(super) fn gather() -> Told {
         queued: QUEUED
             .read()
             .map(|[all, leads, calls]| Queued { all, leads, calls }),
+        ages: AGES.read().map(|[mean, most]| Ages { mean, most }),
         staging: STAGING.read().map(|[ms, checks, longest]| Staging {
             ms,
             checks,

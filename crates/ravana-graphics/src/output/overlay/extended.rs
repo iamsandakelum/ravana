@@ -284,7 +284,9 @@ fn marked(panel: &mut Panel, (title, colour): (&str, Colour), right: Vec<Span>) 
 /// of its longest parts over a twentieth of a millisecond that the full
 /// panel does not show, `beside`, marked in its colour, the rest in one
 /// row, then a list thread's applying, the threads' time shared among
-/// them, with a call's cost, and the card's busy time.
+/// them, with a call's cost, and the card's busy time. Last, the present
+/// age where told: the mean and the most time from the title's present
+/// call until the work before it had landed.
 fn split(panel: &mut Panel, second: &Second, figures: &Figures, beside: &[String]) {
     let frame = figures.frame.unwrap_or(second.frame);
     panel.row("FRAME TIME", milliseconds(frame, VALUE));
@@ -327,6 +329,16 @@ fn split(panel: &mut Panel, second: &Second, figures: &Figures, beside: &[String
     }
     if let Some(busy) = figures.busy {
         panel.row("GPU BUSY", milliseconds(busy / 100.0 * frame, VALUE));
+    }
+    if let Some(ages) = figures.told.ages {
+        panel.row(
+            "PRESENT AGE",
+            value(
+                &format!("{:.1}", ages.mean),
+                VALUE,
+                &format!(" MS · MOST {:.1} MS", ages.most),
+            ),
+        );
     }
 }
 
@@ -1483,6 +1495,18 @@ mod tests {
         assert_eq!(joined(right_of(&one, "RELAY LANDING")), "-");
         assert_eq!(joined(right_of(&one, "SWEEP WAITS")), "-");
         assert!(!titles(&panel(&figures(), &[])).contains(&String::from("OFF THE LINE")));
+    }
+
+    /// The frame's split ends with the present age: the mean and the most
+    /// time from the title's present call until the work before it had
+    /// landed.
+    #[test]
+    fn shows_the_present_age() {
+        let panel = panel(&told_figures(), &[]);
+        assert_eq!(
+            joined(right_of(&panel, "PRESENT AGE")),
+            "61.4 MS · MOST 98.2 MS"
+        );
     }
 
     /// The submission line shows the lists queued per frame with the

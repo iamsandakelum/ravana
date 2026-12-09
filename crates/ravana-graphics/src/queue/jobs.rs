@@ -226,6 +226,8 @@ pub struct LineJob {
     queue: usize,
     /// What the job is.
     work: Work,
+    /// When the job was put into the line.
+    entered: Instant,
 }
 
 /// What a job of the line is.
@@ -306,7 +308,11 @@ impl LineJob {
         if let Work::Run(run) = &mut work {
             run.sent_on(queue);
         }
-        Self { queue, work }
+        Self {
+            queue,
+            work,
+            entered: Instant::now(),
+        }
     }
 }
 
@@ -572,9 +578,17 @@ impl LineWork for LineJob {
     }
 
     fn expand(self) -> Vec<Self> {
-        let Self { queue, work } = self;
+        let Self {
+            queue,
+            work,
+            entered,
+        } = self;
         let Work::Lists { gathering, put } = work else {
-            return vec![Self { queue, work }];
+            return vec![Self {
+                queue,
+                work,
+                entered,
+            }];
         };
         let jobs = jobs_of(queue, gathering.runs(), put);
         let runs = jobs.iter().filter(|job| job.is_submission()).count();
@@ -600,7 +614,11 @@ impl LineWork for LineJob {
             return;
         }
         let began = Instant::now();
-        let Self { queue, work } = self;
+        let Self {
+            queue,
+            work,
+            entered,
+        } = self;
         if forced {
             passed_by_force(&work);
         }
@@ -642,6 +660,7 @@ impl LineWork for LineJob {
             Work::Map(mapping) => mapping.map(),
             Work::Present(given) => {
                 crate::list::flights::settle_for_present();
+                crate::list::flights::mark_present(entered);
                 super::show(&given);
                 UNDONE.fetch_sub(1, Ordering::AcqRel);
             }
