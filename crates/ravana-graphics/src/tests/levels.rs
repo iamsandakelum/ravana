@@ -691,6 +691,36 @@ fn card_account_counts_blocks() {
     drop((pooled_title, apart_title));
 }
 
+/// On the card: the card levels of a small texture, cut on 4 KiB from the
+/// blocks of such textures where the card allows it, count the bytes they
+/// took there, a quarter of the 64 KiB the default placement takes; with
+/// small placement off they count the default placement's.
+#[test]
+fn small_card_levels_count_what_they_take() {
+    use crate::resource::copies::card_levels;
+    use crate::resource::pool::SMALL_OFF_TESTED;
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    ravana_sys::probe::install();
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let shape = texture(64, 64, 1, 28, 9, 0);
+    let small = card_levels(host, &shape, 0).unwrap();
+    let placed = unsafe { small.texture().GetDesc() };
+    let taken = unsafe { host.device().GetResourceAllocationInfo(0, &[placed]) }.SizeInBytes;
+    assert_eq!(small.bytes(), taken);
+    if placed.Alignment == 4 << 10 {
+        assert_eq!(small.bytes(), 16 << 10);
+    }
+    SMALL_OFF_TESTED.store(true, Ordering::Relaxed);
+    let plain = card_levels(host, &shape, 0).unwrap();
+    SMALL_OFF_TESTED.store(false, Ordering::Relaxed);
+    assert_eq!(plain.bytes(), 64 << 10);
+    drop((small, plain));
+}
+
 /// On the card, with blocks given back past the card's line: a block only
 /// an idle copy holds comes back, its copy let go so its texture is made
 /// again at its next use, while a copy a slot shows is never let go and its

@@ -2362,11 +2362,12 @@ fn poolable(description: &ResourceDescription, flags: u32, cleared: bool) -> boo
 }
 
 /// A host texture of `shape` in its host `format`, made in the state
-/// `initial` and taking `bytes`, cut from a block of the pool on `host`:
-/// with `in_pc`, in free space of the card's blocks first, as the
-/// reference's textures the card has no room for take it, else in a block
-/// of the PC's memory; else in a block of the card's; none where no block
-/// takes it.
+/// `initial` and taking `bytes` at the default placement, cut from a block
+/// of the pool on `host`: with `in_pc`, in free space of the card's blocks
+/// first, as the reference's textures the card has no room for take it,
+/// else in a block of the PC's memory; else in a block of the card's; none
+/// where no block takes it. It counts the bytes it took where it was
+/// placed ([`placed_bytes`]).
 fn from_pool(
     host: &Host,
     shape: &D3D12_RESOURCE_DESC,
@@ -2390,6 +2391,7 @@ fn from_pool(
     } else {
         super::pool::spot_of(&texture)
     };
+    let bytes = placed_bytes(host.device(), &texture, bytes);
     Some(Made {
         texture,
         format,
@@ -2398,6 +2400,27 @@ fn from_pool(
         in_pc,
         spot,
     })
+}
+
+/// The placement small textures are cut on in the pool's blocks: 4 KiB.
+const SMALL_PLACEMENT: u64 = 4 << 10;
+
+/// The bytes `texture`, cut from a block and taking `bytes` at the default
+/// placement, took there on `device`: one placed on 4 KiB keeps that
+/// alignment in its description and took the fewer bytes the host gives it
+/// there, as the blocks of small textures cut it, so it is not counted at
+/// up to sixteen times its size; any other took `bytes`.
+fn placed_bytes(device: &ID3D12Device, texture: &ID3D12Resource, bytes: u64) -> u64 {
+    let shape = unsafe { texture.GetDesc() };
+    if shape.Alignment != SMALL_PLACEMENT {
+        return bytes;
+    }
+    let info = unsafe { device.GetResourceAllocationInfo(0, std::slice::from_ref(&shape)) };
+    if info.SizeInBytes == u64::MAX {
+        bytes
+    } else {
+        info.SizeInBytes
+    }
 }
 
 /// Where one subresource lies in a staging buffer, as the host lays it.
