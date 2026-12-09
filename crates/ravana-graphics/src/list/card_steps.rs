@@ -537,6 +537,7 @@ pub fn take(
         crate::output::meter::add_speaker(speak);
     }
     let writers = super::flights::writers();
+    LAST_UNHELD.with(|last| last.borrow_mut().take());
     let refused = reach
         .iter()
         .filter(|&&(_, (from, to))| writers.touches(from, to))
@@ -561,6 +562,7 @@ pub fn take(
         }
         Err(why) => {
             COUNTS[5].fetch_add(1, Ordering::Relaxed);
+            refusal_told(why);
             let mut refusals = REFUSALS.lock().unwrap_or_else(PoisonError::into_inner);
             match refusals
                 .iter_mut()
@@ -876,33 +878,57 @@ struct Holders<'a> {
     reads: Vec<Read>,
 }
 
-/// Steps refused for a range no copy holds, the first few told.
-static UNHELD_TOLD: AtomicU64 = AtomicU64::new(0);
+/// The second, by the room's clock, a refused step on the card was last
+/// told.
+static REFUSAL_TOLD: AtomicU64 = AtomicU64::new(0);
 
-/// The steps refused for a range no copy holds that are told with the
-/// copy that came nearest.
-const UNHELD_TOLD_MOST: u64 = 8;
+/// A range no copy holds, as the planning thread last met it: the range,
+/// whose copy it was, and the copy that came nearest, said as text.
+type Unheld = ((u64, u64), &'static str, String);
 
-/// The refusal for title memory `(from, to)`, which no copy holds whole:
-/// the first few told with `nearest`, the copy that came nearest, what it
-/// is and where it lies, and `whose` it was.
-fn unheld((from, to): (u64, u64), nearest: Option<&Copy>, whose: &str) -> &'static str {
-    if UNHELD_TOLD.fetch_add(1, Ordering::Relaxed) < UNHELD_TOLD_MOST {
-        let copy = nearest.map_or_else(
-            || String::from("none"),
-            |copy| {
-                let (start, length) = copy.range();
-                let kind = if copy.is_window() {
-                    "a window"
-                } else {
-                    "a buffer object's copy"
-                };
-                format!("copy {}, {kind} of {start:#x}+{length:#x}", copy.serial())
-            },
-        );
-        tracing::info!(target: "d3d12", from = format_args!("{from:#x}"), to = format_args!("{to:#x}"), whose, nearest = %copy, "a step on the card refused: no copy holds all of what it reaches");
-    }
+thread_local! {
+    /// The last range no copy holds that planning met on this thread.
+    static LAST_UNHELD: std::cell::RefCell<Option<Unheld>> = const { std::cell::RefCell::new(None) };
+}
+
+/// The refusal for title memory `(from, to)`, which no copy holds whole.
+/// The range, `whose` copy it was and `nearest`, the copy that came
+/// nearest, are kept for the planning thread, so a refusal that stands can
+/// be told.
+fn unheld((from, to): (u64, u64), nearest: Option<&Copy>, whose: &'static str) -> &'static str {
+    let copy = nearest.map_or_else(
+        || String::from("none"),
+        |copy| {
+            let (start, length) = copy.range();
+            let kind = if copy.is_window() {
+                "a window"
+            } else {
+                "a buffer object's copy"
+            };
+            format!("copy {}, {kind} of {start:#x}+{length:#x}", copy.serial())
+        },
+    );
+    LAST_UNHELD.with(|last| *last.borrow_mut() = Some(((from, to), whose, copy)));
     "no copy holds all of it"
+}
+
+/// Tells a submission's refused steps on the card, `why`, at most once a
+/// second, with the last range no copy held on this thread when that is
+/// why.
+fn refusal_told(why: &'static str) {
+    let unheld = LAST_UNHELD.with(|last| last.borrow_mut().take());
+    let second = crate::resource::room::now_ms() / 1000;
+    if REFUSAL_TOLD.swap(second, Ordering::Relaxed) == second {
+        return;
+    }
+    match unheld.filter(|_| why == "no copy holds all of it") {
+        Some(((from, to), whose, nearest)) => {
+            tracing::info!(target: "d3d12", from = format_args!("{from:#x}"), to = format_args!("{to:#x}"), whose, nearest = %nearest, "a step on the card refused, one a second: no copy holds all of what it reaches");
+        }
+        None => {
+            tracing::info!(target: "d3d12", why, "a step on the card refused, one a second");
+        }
+    }
 }
 
 impl<'a> Holders<'a> {
