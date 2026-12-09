@@ -603,22 +603,23 @@ fn upkeep(panel: &mut Panel, sweep: Option<Sweep>, heaps: Option<KeptHeaps>) {
 }
 
 /// The texture detail's value: every level the game chose while none is
-/// taken off, else the levels down, ember, and the mebibytes their drop
-/// earned.
+/// taken off, else the levels down, quarters as hundredths, ember, and the
+/// mebibytes their drop earned.
 fn detail_value(detail: Detail) -> Vec<Span> {
-    if detail.below < 0.5 {
+    if detail.below < 0.125 {
         return value("ALL", VALUE, " LEVELS");
     }
-    let levels = if detail.below < 1.5 {
+    let levels = if detail.below < 1.125 {
         "LEVEL"
     } else {
         "LEVELS"
     };
-    let mut right = value(
-        &format!("{:.0}", detail.below),
-        EMBER,
-        &format!(" {levels} DOWN"),
-    );
+    let shown = if (detail.below - detail.below.round()).abs() < 0.125 {
+        format!("{:.0}", detail.below)
+    } else {
+        format!("{:.2}", detail.below)
+    };
+    let mut right = value(&shown, EMBER, &format!(" {levels} DOWN"));
     right.push(span(&format!(" · {:.0} MB", detail.earned), DIM));
     right
 }
