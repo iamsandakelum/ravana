@@ -10,3 +10,7 @@ if grep -v '^#' "$1" | grep -qiE '^[a-z-]+-by: |generated with|noreply@anthropic
 	echo "commit-msg: no attribution trailers" >&2
 	exit 1
 fi
+if grep -v '^#' "$1" | grep -qiE '(^|[^a-z])(cnf|larpcity|larp|victory|foxhound|dexnom)([^a-z]|$)|larp_'; then
+	echo "commit-msg: no names of other projects in commit messages" >&2
+	exit 1
+fi
