@@ -14,7 +14,7 @@ use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
 
 use super::copy_slots::{pattern, title_texture};
 use super::method;
-use crate::list::handoff::{Run, Side, WHOLE_TESTED, last_lead_ins, last_state_only};
+use crate::list::handoff::{Run, Side, WHOLE_TESTED, last_again, last_lead_ins, last_state_only};
 use crate::list::host::HostList;
 use crate::memory::factory::{Kind, make};
 use crate::resource::copies::{Ask, PcTexture, ask_upload, copy_of};
@@ -284,4 +284,71 @@ fn lists_of_state_alone_stay_out_of_the_queue_call() {
     drop(copy);
     assert_eq!(release(texture), 0);
     drop(memory);
+}
+
+/// On WARP or the GPU, a lead-in that cannot join the shared lead-in starts
+/// a new shared list, and the next lead-in joins it. List 1 reads two
+/// textures. List 2 copies a third texture over the first. List 3 copies
+/// the third texture over the second. List 4 reads the second. The
+/// lead-ins of lists 2 and 4 move textures that earlier lists use, so each
+/// starts a new shared list. The lead-in of list 3 joins the list that
+/// list 2 started, because list 2 does not use the second texture. That
+/// makes three lead-in lists for four lists, where there were four. The
+/// read-backs hold the expected rows.
+#[test]
+fn a_lead_in_that_cannot_join_begins_one_the_next_may_join() {
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    ravana_sys::probe::install();
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    crate::list::flights::force(false);
+    let rows = [pattern(11), pattern(40), pattern(77)];
+    let titles = rows.clone().map(|rows| title_texture(&rows));
+    let bytes = u64::from(PITCH * ROWS);
+    let backs = [0; 3].map(|_| make(host, Kind::ReadBack, bytes).unwrap());
+    let mut lists: Vec<HostList> = (0..4).map(|_| HostList::fresh(host).unwrap()).collect();
+    for (at, which) in [(0, 0), (0, 1), (1, 2)] {
+        assert!(unsafe { ask_upload(&mut lists[at], titles[which].1.expose_provenance()) });
+    }
+    let [one, two, three] = titles.each_ref().map(|(_, texture)| {
+        unsafe { copy_of(texture.expose_provenance(), Ask::Peek) }
+            .map(|(copy, _)| copy)
+            .unwrap()
+    });
+    copy_out(&mut lists[0], &one, &backs[0].resource);
+    copy_out(&mut lists[0], &two, &backs[1].resource);
+    copy_over(&mut lists[1], &three, &one);
+    copy_over(&mut lists[2], &three, &two);
+    copy_out(&mut lists[3], &two, &backs[2].resource);
+    let sides = lists
+        .into_iter()
+        .map(|mut list| {
+            assert!(list.close().is_ok());
+            Side {
+                host: list,
+                uploads: Vec::new(),
+            }
+        })
+        .collect();
+    Run {
+        sides,
+        order: vec![0, 1, 2, 3],
+    }
+    .run(host);
+    assert_eq!((last_lead_ins(), last_again()), ((3, 4, 2), 2));
+    let read = |at: usize| {
+        let from = std::ptr::with_exposed_provenance::<u8>(backs[at].cpu);
+        unsafe { std::slice::from_raw_parts(from, usize::try_from(bytes).unwrap()) }.to_vec()
+    };
+    assert_eq!(read(0), rows[0]);
+    assert_eq!(read(1), rows[1]);
+    assert_eq!(read(2), rows[2]);
+    drop((one, two, three));
+    for (memory, texture) in titles {
+        assert_eq!(release(texture), 0);
+        drop(memory);
+    }
 }

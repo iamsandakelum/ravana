@@ -19,8 +19,9 @@ use super::screen::Screen;
 use super::sheets::Output;
 use super::status::{self, History, Sources};
 use super::told::{
-    Asked, Barriers, Detail, Fed, Holds, KeptHeaps, Landings, Pacing, Passes, Queues, Rays, Relay,
-    Scratch, Sends, Staged, Standing, States, Sweep, Told, Watch,
+    Asked, AudioWork, Barriers, Closes, Console, Detail, Drops, Fed, Holds, KeptHeaps, Landings,
+    Pacing, Passes, Queued, Queues, Rays, Relay, Scratch, Sends, Staged, Staging, Standing, States,
+    Sweep, Told, Watch,
 };
 use crate::output::costs::{PARTS, Part};
 use crate::output::shapes::{Plane, Shapes};
@@ -71,11 +72,52 @@ pub(super) fn second() -> Second {
     }
 }
 
+/// The buffer objects' closes the scenes show.
+const CLOSES_TOLD: Closes = Closes {
+    aside: 68.2,
+    helper_ms: 6.1,
+    game_ms: 0.4,
+    line_ms: 0.6,
+};
+
+/// The lead-in staging the scenes show.
+const STAGING_TOLD: Staging = Staging {
+    ms: 9.1,
+    checks: 24.1,
+    longest: 6.6,
+    due_ms: 6.2,
+    stage_ms: 0.9,
+};
+
+/// The lists queued the scenes show.
+const QUEUED_TOLD: Queued = Queued {
+    all: 236.4,
+    title: 151.5,
+    leads: 49.3,
+    calls: 32.3,
+    call_ms: 0.8,
+};
+
+/// The title's barriers the scenes show, with the GPU time at them.
+const BARRIERS_TOLD: Barriers = Barriers {
+    calls: 655.0,
+    uav: 410.0,
+    transitions: 61.0,
+    aliasing: 0.0,
+    full: 23.0,
+    merged: 130.0,
+    dropped: 140.0,
+    recorded: 512.0,
+    after_state: 37.0,
+    gpu: Some((1.98, 0.31)),
+};
+
 /// What the lines beside the meter's told: most spans covered by the
 /// questions asked ahead, a fifth of the runs on the second queue, a
 /// hold's workers making pipelines, slots on their old pictures, streamed
-/// textures a level down for the card's memory, and the structures' cost
-/// learnt past their estimate.
+/// textures a level down for the card's memory, the structures' cost
+/// learnt past their estimate, a few console instructions emulated, and
+/// the audio workers busy for about a third of a second.
 pub(super) const fn told() -> Told {
     Told {
         asked: Some(Asked {
@@ -101,22 +143,14 @@ pub(super) const fn told() -> Told {
             taken: 9_858.0,
             sent: 1_903.0,
         }),
-        barriers: Some(Barriers {
-            calls: 655.0,
-            uav: 410.0,
-            transitions: 61.0,
-            aliasing: 0.0,
-            full: 23.0,
-            merged: 130.0,
-            dropped: 140.0,
-            recorded: 512.0,
-            after_state: 37.0,
-            gpu: Some((1.98, 0.31)),
-        }),
+        barriers: Some(BARRIERS_TOLD),
         holds: Some(Holds { held: 14.0 }),
         standing: Some(Standing {
             shown: 0.0,
             made_again: 2.1,
+            blank: 0.0,
+            blank_most: 0.0,
+            blank_tokens: 0.0,
         }),
         staged: Some(Staged {
             made: 3.0,
@@ -136,19 +170,11 @@ pub(super) const fn told() -> Told {
             slots: 45_757.0,
             everywhere: 0.4,
         }),
-        landings: Some(Landings {
-            count: 20.4,
-            ms: 1.3,
-            closes: 17.2,
-            close_ms: 0.4,
-        }),
-        relay: Some(Relay {
-            landing: 2.4,
-            lag: 0.3,
-            crowded: 0.0,
-            sweep: 0.0,
-            to_free: 214.0,
-        }),
+        closes: Some(CLOSES_TOLD),
+        staging: Some(STAGING_TOLD),
+        queued: Some(QUEUED_TOLD),
+        landings: Some(told_landings()),
+        relay: Some(told_relay()),
         sweep: Some(Sweep {
             sweeps: 2.0,
             each: 9.8,
@@ -167,6 +193,18 @@ pub(super) const fn told() -> Told {
             below: 1.0,
             earned: 430.0,
         }),
+        drops: Some(Drops {
+            ahead: 12.0,
+            left: 0.0,
+        }),
+        console: Some(Console {
+            faults: 4.2,
+            ms: 0.03,
+        }),
+        audio: Some(AudioWork {
+            ms: 312.0,
+            late: 0.0,
+        }),
         rays: Some(Rays {
             learnt: 1.42,
             slow: 2,
@@ -176,6 +214,27 @@ pub(super) const fn told() -> Told {
         }),
         workers: 16,
         second_queue: true,
+    }
+}
+
+/// The read-back landings and their lock closes in the preview.
+const fn told_landings() -> Landings {
+    Landings {
+        count: 20.4,
+        ms: 1.3,
+        closes: 17.2,
+        close_ms: 0.4,
+    }
+}
+
+/// The relay's landing figures in the preview.
+const fn told_relay() -> Relay {
+    Relay {
+        landing: 2.4,
+        lag: 0.3,
+        crowded: 0.0,
+        sweep: 0.0,
+        to_free: 214.0,
     }
 }
 

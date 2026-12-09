@@ -1,12 +1,14 @@
 //! Measurements on the local machine: `ravana-bench memory`; `ravana-bench
-//! memory frame`, write tracking over a synthetic frame;
+//! memory frame`, write tracking over a synthetic frame; `ravana-bench
+//! binds`, the binder's work for each table entry;
 //! `ravana-bench guards`, the lane form's guard runs; `ravana-bench corpus
 //! <game folder>`, every shader the game ships read through the
 //! translator's crate and lowered, beside the reference's cache in
 //! `[reference cache]`, or with the programs the exact forms work follows
 //! listed in a folder, `--exact <folder>`, the translations told a capped
 //! card's view heap as a game run's are with `--capped`, and reporting the
-//! views they pick past its title slots with `--reports` besides;
+//! views they pick past its title slots with `--reports` besides, and told
+//! of an RDNA card's waves of up to 64 lanes and float forms with `--rdna`;
 //! `ravana-bench lift <game folder>`, the programs the lift lists
 //! translated with it and without;
 //! `ravana-bench pack <game folder>`, the graphics pipelines the pipeline
@@ -34,6 +36,7 @@
     reason = "command line tool"
 )]
 
+mod binds;
 mod card_memory;
 mod compare;
 mod corpus;
@@ -60,9 +63,14 @@ use std::process::ExitCode;
 /// Runs the benchmark named on the command line; with `--capped` anywhere
 /// on it, translations are told a capped card's view heap, and with
 /// `--reports` besides, they report the views they pick past its title
-/// slots as a game run's do with `RAVANA_PAST_READS=1`.
+/// slots as a game run's do with `RAVANA_PAST_READS=1`; with `--rdna`
+/// anywhere, they are told of an RDNA card.
 fn main() -> ExitCode {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
+    if args.iter().any(|arg| arg == "--rdna") {
+        args.retain(|arg| arg != "--rdna");
+        lowering::tell_rdna();
+    }
     if args.iter().any(|arg| arg == "--capped") {
         let reports = args.iter().any(|arg| arg == "--reports");
         args.retain(|arg| arg != "--capped" && arg != "--reports");
@@ -72,6 +80,10 @@ fn main() -> ExitCode {
         Some("memory") if args.get(1).map(String::as_str) == Some("frame") => tracking::run(),
         Some("memory") => memory::run(),
         Some("guards") => guards::run(),
+        Some("binds") => {
+            binds::run();
+            Ok(())
+        }
         Some("corpus") if (2..=3).contains(&args.len()) => corpus::run(
             std::path::Path::new(&args[1]),
             args.get(2).map(std::path::Path::new),

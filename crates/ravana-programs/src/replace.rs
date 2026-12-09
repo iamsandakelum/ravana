@@ -139,6 +139,20 @@ pub const fn fits(host: &HostFacts) -> bool {
     host.null_slot == NULL_SLOT && host.title_slots == TITLE_SLOTS && host.raw_twins == 0
 }
 
+/// The built-in replacements that read back, after a barrier of their
+/// group, what other threads of the group wrote to a view for writing: on
+/// an AMD card, whose group's waves may run on two compute units with
+/// caches of their own, such a read could find what its own cache held,
+/// so each is left to its translation, whose views are made coherent there.
+pub const READ_ACROSS_BARRIERS: [&str; 1] = ["a1bf269d5b19f025"];
+
+/// Whether a host of `host` takes the built-in replacement of `short`: on
+/// a host of their heap, one of [`READ_ACROSS_BARRIERS`] not on an AMD
+/// card.
+pub fn takes(host: &HostFacts, short: &str) -> bool {
+    fits(host) && !(host.amd && READ_ACROSS_BARRIERS.contains(&short))
+}
+
 /// The digest of the built-in replacements a host of `host` takes, 32 hex
 /// digits of the BLAKE3 hash of each one's short hash, stage, interface
 /// and container, each framed by its length; none when it takes none.
@@ -148,6 +162,9 @@ pub fn digest(host: &HostFacts) -> Option<String> {
     }
     let mut hasher = blake3::Hasher::new();
     for &(short, stage, interface, container) in BUILT_IN {
+        if !takes(host, short) {
+            continue;
+        }
         for part in [
             short.as_bytes(),
             stage.as_bytes(),

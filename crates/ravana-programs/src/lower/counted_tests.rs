@@ -2,22 +2,27 @@
 //! dispatches by a count of threads, and on WARP and the card a structure
 //! builder's program of 32 threads a group, dispatched as three groups,
 //! whose threads past the count leave at once while a count of 0 runs
-//! every thread.
+//! every thread; and on an AMD card the builder's atomics fenced.
 
 use ravana_d3d::BufferView;
 
 use super::LowerOutput;
 use super::card::{
     DESCRIPTOR, HeapView, Held, Reached, gpus, groups_ran_reaching, parameter, validated,
+    validated_with,
 };
 use super::counted::counted_width;
+use super::options::{AmdForms, HostFacts, LowerSwitches};
 use crate::emit::binding::{HostWord, UserWord, WordKind};
-use crate::encode::{LITERAL, code, int, mubuf, smem, sop1, sop2, sopp, vop2};
+use crate::encode::{LITERAL, code, global, int, mubuf, smem, sop1, sop2, sopp, vop1, vop2};
 use crate::front::build;
 use crate::native::{self, Binding, Dispatch, ResourceKind, RootKind, Stage, StageIo};
 
 /// The threads of a group along X.
 const WIDTH: u32 = 32;
+
+/// The code of the null scalar address.
+const NULL: u32 = 125;
 
 /// The groups a card case dispatches.
 const GROUPS: u32 = 3;
@@ -100,6 +105,44 @@ fn storing_place(barrier: bool) -> Vec<u32> {
     words.extend(mubuf("buffer_store_dword", 3, 2, DESCRIPTOR, int(0), 0));
     words.push(sopp("s_endpgm", 0));
     words
+}
+
+/// On an AMD card a memory atomic of the structure builder's programs, a
+/// program keeping its root parameters in a user table, comes after a
+/// fence of the memory every group writes: another program from the one
+/// any other card takes, which the validator passes; with the form's
+/// switch off, or without a user table, the program is the plain one.
+#[test]
+fn an_amd_card_fences_the_builders_atomics() {
+    let [head, tail] = global("global_atomic_add", 0, 4, NULL, 0);
+    let words = [
+        vop2("v_lshlrev_b32", 4, int(2), 0),
+        vop1("v_mov_b32", 5, int(0)),
+        vop1("v_mov_b32", 3, int(1)),
+        head,
+        tail | (3 << 8),
+        sopp("s_endpgm", 0),
+    ];
+    let builder = builder_program(&words, [WIDTH, 1, 1], false);
+    let amd = HostFacts {
+        amd: true,
+        ..HostFacts::default()
+    };
+    let plain = validated_with(&builder, HostFacts::default(), LowerSwitches::default());
+    let fenced = validated_with(&builder, amd, LowerSwitches::default());
+    assert_ne!(fenced.finished.container, plain.finished.container);
+    let left = LowerSwitches {
+        amd: AmdForms::ALL.without(AmdForms::BVH_FENCES),
+        ..LowerSwitches::default()
+    };
+    let unfenced = validated_with(&builder, amd, left);
+    assert_eq!(unfenced.finished.container, plain.finished.container);
+    let mut unspilled = builder;
+    unspilled.layout = vec![parameter(RootKind::Descriptor, 4, 2, ROOT_SLOT)];
+    unspilled.bindings[0].user_data = 4;
+    let other = validated_with(&unspilled, HostFacts::default(), LowerSwitches::default());
+    let amd_other = validated_with(&unspilled, amd, LowerSwitches::default());
+    assert_eq!(amd_other.finished.container, other.finished.container);
 }
 
 /// Whether a host whose widest wave has `widest` lanes dispatches `native`

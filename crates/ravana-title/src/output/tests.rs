@@ -7,7 +7,7 @@ use super::{
     CAVE, CAVE_BYTES, CLASS_BODY, CLASS_GETTER, CONSOLE_STAGE, INT3, LISTED, MODE_SLOT, Patch,
     Request, SCENE_SCALE, SCREEN_HEIGHT, SCREEN_WIDTH, SETTINGS_COPY, SIXTEEN_NINE,
     SIXTEEN_NINE_TEST, Scene, Stock, UI_POOL, buffers, pair, patches, pool, pool_with, scene_scale,
-    shape, stage, takes, tiled,
+    stage, takes, tiled,
 };
 use crate::identity::KNOWN_BUILDS;
 
@@ -367,16 +367,17 @@ fn every_place_holds_its_stock_in_the_game() {
     }
 }
 
-/// The known build's readout reads the screen and the view class's getter
-/// where the changes for the view class read and write them, and a build
-/// Ravana does not know has none.
+/// The known build's shape line reads the screen and calls the view
+/// class's getter where the changes for the view class read and write
+/// them.
 #[test]
-fn the_readout_reads_where_the_changes_go() {
-    let known = shape(KNOWN_BUILDS[0].blake3).unwrap();
+fn the_shape_line_reads_where_the_changes_go() {
+    let known = crate::hooks::hooks(KNOWN_BUILDS[0].blake3)
+        .unwrap()
+        .shape_globals;
     assert_eq!(known.screen, usize::try_from(SCREEN_WIDTH).unwrap());
     assert_eq!(known.screen + 4, usize::try_from(SCREEN_HEIGHT).unwrap());
-    assert_eq!(known.class, usize::try_from(CLASS_GETTER).unwrap());
-    assert!(shape("00").is_none());
+    assert_eq!(known.getter, usize::try_from(CLASS_GETTER).unwrap());
 }
 
 /// The console's stage keeps the HUD at 16:9 while the view widens: asked

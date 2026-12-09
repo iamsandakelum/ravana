@@ -128,23 +128,28 @@ fn speak_clearing(frames: u64, _long: bool) {
     tracing::info!(target: "host", room_and_levels_ms = ms(0), card_copies_ms = ms(1), reach_ms = ms(2), touches_ms = ms(3), steps_ms = ms(4), "clearing the way, a frame, waits for flights within included: the staging room and the levels settled, the refreshes against the card's copies, the reach, what flights or the card alone hold, and the steps on the card planned and recorded");
 }
 
-/// Since its line last spoke: the microseconds the lead-ins spent staging
-/// their uploads and recording their lists, the lead-in lists made, the
-/// lists that might have had one, the uploads to stage, those one batched
-/// question to the write log answered for, the lists whose lead-in went
-/// into the one their part shares, and the lists left out of their queue
-/// call as they recorded nothing but state.
-static LEAD_INS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+/// Lead-in counters since the line last spoke. In order: microseconds
+/// staging uploads, microseconds recording lists, lead-in lists made,
+/// lists that could have had one, uploads to stage, uploads answered by
+/// one batched write-log query, lead-ins joined into a shared list,
+/// state-only lists left out, lists queued, queue calls, lead-ins that
+/// started a new shared list, then staging: microseconds asking the write
+/// log in one batch, microseconds of the wide round, checks on the wide
+/// helpers, their summed microseconds, the longest check, and microseconds
+/// staging the uploads that may wait.
+static LEAD_INS: [AtomicU64; 17] = [const { AtomicU64::new(0) }; 17];
 
 /// Whether the lead-ins' line was given to the meter.
 static LEAD_INS_SPEAKING: AtomicBool = AtomicBool::new(false);
 
-/// Adds a submission's lead-ins: the time `(staging, recording)` took and
-/// `(made, lists, joined)`, the lead-in lists made of the lists and the
-/// lists whose lead-in went into the one their part shares.
+/// Adds one submission's lead-in counts. `(staging, recording)` is the
+/// time spent. `(made, lists, joined)` counts the lead-in lists made, the
+/// lists that could have had one, and the lead-ins joined into a shared
+/// list. `again` counts the lead-ins that started a new shared list.
 fn lead_ins_spent(
     (staging, recording): (std::time::Duration, std::time::Duration),
     (made, lists, joined): (usize, usize, usize),
+    again: usize,
 ) {
     if !LEAD_INS_SPEAKING.swap(true, Ordering::Relaxed) {
         crate::output::meter::add_speaker(speak_lead_ins);
@@ -155,8 +160,11 @@ fn lead_ins_spent(
     LEAD_INS[2].fetch_add(u64::try_from(made).unwrap_or(0), Ordering::Relaxed);
     LEAD_INS[3].fetch_add(u64::try_from(lists).unwrap_or(0), Ordering::Relaxed);
     LEAD_INS[6].fetch_add(u64::try_from(joined).unwrap_or(0), Ordering::Relaxed);
+    LEAD_INS[10].fetch_add(u64::try_from(again).unwrap_or(0), Ordering::Relaxed);
     #[cfg(test)]
     LAST_LEAD_INS.with(|last| last.set((made, lists, joined)));
+    #[cfg(test)]
+    LAST_AGAIN.with(|last| last.set(again));
 }
 
 #[cfg(test)]
@@ -168,6 +176,17 @@ thread_local! {
     /// The lists the last submission this thread ran left out of its queue
     /// call as they recorded nothing but state.
     static LAST_STATE_ONLY: Cell<usize> = const { Cell::new(0) };
+
+    /// The lead-ins of the last submission this thread ran that started a
+    /// new shared list.
+    static LAST_AGAIN: Cell<usize> = const { Cell::new(0) };
+}
+
+/// The lead-ins of the last submission this thread ran that started a new
+/// shared list.
+#[cfg(test)]
+pub(crate) fn last_again() -> usize {
+    LAST_AGAIN.with(Cell::get)
 }
 
 /// Adds `count` lists a submission left out of its queue call as they
@@ -200,25 +219,60 @@ fn staging_asked(uploads: usize, batched: usize) {
     LEAD_INS[5].fetch_add(u64::try_from(batched).unwrap_or(0), Ordering::Relaxed);
 }
 
-/// Tells once a meter second, a frame of `frames`, the milliseconds the
-/// lead-ins spent staging and recording, the lead-in lists made of the
-/// lists that might have had one, the uploads to stage with those one
-/// batched question answered for, the lists whose lead-in went into the
-/// one their part shares, and the lists left out of their queue call as
-/// they recorded nothing but state, when there were any.
+/// Adds the microseconds since `since` to lead-in counter `at`.
+fn lead_in_time(at: usize, since: Instant) {
+    let micros = u64::try_from(since.elapsed().as_micros()).unwrap_or(u64::MAX);
+    if let Some(counter) = LEAD_INS.get(at) {
+        counter.fetch_add(micros, Ordering::Relaxed);
+    }
+}
+
+/// Counts one staging check on a wide helper that took `micros`.
+fn wide_check_counted(micros: u64) {
+    LEAD_INS[13].fetch_add(1, Ordering::Relaxed);
+    LEAD_INS[14].fetch_add(micros, Ordering::Relaxed);
+    LEAD_INS[15].fetch_max(micros, Ordering::Relaxed);
+}
+
+/// Counts one queue call of a submission and the `lists` it queued.
+fn queue_call_counted(lists: usize) {
+    LEAD_INS[8].fetch_add(u64::try_from(lists).unwrap_or(0), Ordering::Relaxed);
+    LEAD_INS[9].fetch_add(1, Ordering::Relaxed);
+}
+
+/// Logs the lead-in counters once per meter second, per frame of
+/// `frames`, when there were any. The longest staging check is the
+/// longest of the second. Sends the queued lists, the queue calls and the
+/// staging figures to the overlay while it shows.
 #[expect(
     clippy::cast_precision_loss,
     reason = "a second's counts are far below 2^52"
 )]
 fn speak_lead_ins(frames: u64, _long: bool) {
-    let counts: [u64; 8] = std::array::from_fn(|at| LEAD_INS[at].swap(0, Ordering::Relaxed));
+    let counts: [u64; 17] = std::array::from_fn(|at| LEAD_INS[at].swap(0, Ordering::Relaxed));
     if counts[3] == 0 {
         return;
     }
     let frames = frames.max(1) as f64;
-    let ms = |at: usize| format!("{:.1}", counts[at] as f64 / frames / 1000.0);
-    let per = |at: usize| format!("{:.1}", counts[at] as f64 / frames);
-    tracing::info!(target: "host", staging_ms = ms(0), recording_ms = ms(1), made = per(2), lists = per(3), uploads = per(4), batched = per(5), joined = per(6), state_only = per(7), "the lead-ins, a frame: staging their uploads, recording their lists, the lead-in lists made of the lists that might have had one, the uploads with those one batched question to the write log answered for, the lists whose lead-in went into the one their part shares, and the lists left out of their queue call as they recorded nothing but state");
+    let each = |at: usize| counts[at] as f64 / frames;
+    crate::output::overlay::queued_second((each(8), each(3) - each(7), each(2)), each(9));
+    let longest = counts[15] as f64 / 1000.0;
+    crate::output::overlay::staging_second(each(0) / 1000.0, each(13), longest);
+    let ms = |at: usize| format!("{:.1}", each(at) / 1000.0);
+    let per = |at: usize| format!("{:.1}", each(at));
+    tracing::info!(target: "host", staging_ms = ms(0), recording_ms = ms(1), made = per(2), lists = per(3), uploads = per(4), batched = per(5), joined = per(6), state_only = per(7), queued = per(8), queue_calls = per(9), again = per(10), batch_ms = ms(11), wide_ms = ms(12), checks = per(13), check_ms = ms(14), longest_check_ms = format!("{longest:.1}"), waiting_ms = ms(16), "lead-ins per frame: staging and recording time, lead-in lists made, lists that could have had one, uploads, uploads answered by one batched write-log query, lead-ins joined into a shared list, state-only lists left out, lists queued (title lists, lead-ins and Ravana's own lists), queue calls, lead-ins that started a new shared list (RAVANA_LEAD_INS_AGAIN), and staging: the batched write-log query, the wide round, its checks with their summed and longest time (longest in the second), and the uploads that may wait");
+}
+
+/// Queues `lists` on `host`'s queue `which` after `after`, like
+/// [`Host::queue_lists_on`], and counts the call and its lists.
+fn queue_counted(
+    host: &Host,
+    which: HostQueue,
+    after: Option<u64>,
+    lists: &[Option<ID3D12CommandList>],
+) {
+    host.queue_lists_on(which, after, lists);
+    queue_call_counted(lists.len());
 }
 
 /// Since its line last spoke, the microseconds the rest of the landings
@@ -278,10 +332,13 @@ enum Ahead {
     Tokens = 6,
     /// What the lists did to the book of ray-tracing structures sent.
     Structures = 7,
+    /// The uploads of the buffer objects' write locks' closes made so far
+    /// taken or waited for.
+    Closes = 8,
 }
 
 /// How many pieces [`AHEAD`] times.
-const AHEADS: usize = 8;
+const AHEADS: usize = 9;
 
 /// Since its line last spoke, the microseconds each piece of what goes
 /// ahead of a submission's lists took.
@@ -370,7 +427,7 @@ fn speak_ahead(frames: u64, _long: bool) {
     );
     let early_passes = crate::memory::sender::passes_taken();
     let aside = crate::memory::sender::aside();
-    tracing::info!(target: "host", aside, clamps_ms = ms(Ahead::Clamps), open_uses_ms = ms(Ahead::OpenUses), open_repeats = %open_repeats, objects_ms = ms(Ahead::Objects), objects_waited_ms = %objects_waited, feed_ms = ms(Ahead::Feed), feed_waited_ms = %feed_waited, allotments_ms = ms(Ahead::Allotments), registry_ms = ms(Ahead::Registry), tokens_ms = ms(Ahead::Tokens), structures_ms = ms(Ahead::Structures), early_passes, "what goes ahead of a submission's lists, a frame: the clamps' budgets, the buffer objects used under open locks taken and of those uses the ones repeating an object another list of the same preparation used, the objects' uploads and of them the wait for bytes other threads were taking, the fed heap's copies and of them the same wait, and the allotments' bytes sent, the texture registry's and the streamed levels' drains, and what the lists did to the book of ray-tracing structures sent with their top levels' tables filled; and the sender's passes between submissions that sent anything, in the second; with the sender doing all of the sending (RAVANA_SENDS_ASIDE), the objects' sweep alone, its pass promised in the fed heap's place, the waits its own and no allotments");
+    tracing::info!(target: "host", aside, clamps_ms = ms(Ahead::Clamps), open_uses_ms = ms(Ahead::OpenUses), open_repeats = %open_repeats, objects_ms = ms(Ahead::Objects), objects_waited_ms = %objects_waited, feed_ms = ms(Ahead::Feed), feed_waited_ms = %feed_waited, allotments_ms = ms(Ahead::Allotments), registry_ms = ms(Ahead::Registry), tokens_ms = ms(Ahead::Tokens), structures_ms = ms(Ahead::Structures), closes_ms = ms(Ahead::Closes), early_passes, "what goes ahead of a submission's lists, a frame: the clamps' budgets, the buffer objects used under open locks taken and of those uses the ones repeating an object another list of the same preparation used, the objects' uploads and of them the wait for bytes other threads were taking, the fed heap's copies and of them the same wait, and the allotments' bytes sent, the texture registry's and the streamed levels' drains, and what the lists did to the book of ray-tracing structures sent with their top levels' tables filled, and the buffer objects' closes made so far that helpers had not taken, taken or waited for (RAVANA_CLOSES_ASIDE); and the sender's passes between submissions that sent anything, in the second; with the sender doing all of the sending (RAVANA_SENDS_ASIDE), the objects' sweep alone, its pass promised in the fed heap's place, the waits its own and no allotments");
 }
 
 /// Sends what goes up ahead of a submission's lead-ins on `host`, the
@@ -434,6 +491,14 @@ static LEAD_REFUSED_SAID: AtomicBool = AtomicBool::new(false);
 /// unless 0.
 static JOIN_LEAD_INS: ravana_core::switches::Flag = ravana_core::switches::Flag::new(
     "RAVANA_JOIN_LEAD_INS",
+    ravana_core::switches::Rule::OnUnlessZero,
+);
+
+/// Whether a lead-in that cannot join the shared lead-in starts a new
+/// shared list in front of its own list. Later lead-ins can join that
+/// list. `RAVANA_LEAD_INS_AGAIN`, on unless 0.
+static LEAD_INS_AGAIN: ravana_core::switches::Flag = ravana_core::switches::Flag::new(
+    "RAVANA_LEAD_INS_AGAIN",
     ravana_core::switches::Rule::OnUnlessZero,
 );
 
@@ -802,7 +867,7 @@ impl Run {
         }
         costs::timed(Part::RoundWait, || round.wait());
         costs::timed(Part::Remakes, || {
-            remake_slots(host);
+            remake_slots_sending(host, &landing.firsts);
         });
         costs::add(Cost::Preparing, started.elapsed(), 0);
         drop(awake);
@@ -823,9 +888,11 @@ impl Run {
         landing.land(host);
     }
 
-    /// What goes ahead of its lists on `host` before their lead-ins: what
-    /// each list did to the book of ray-tracing structures, sent in the
-    /// order they go to the queue; each list's budget of clamps, the buffer
+    /// What goes ahead of its lists on `host` before their lead-ins: the
+    /// uploads of the buffer objects' write locks' closes made so far,
+    /// taken or waited for; what each list did to the book of ray-tracing
+    /// structures, sent in the order they go to the queue; each list's
+    /// budget of clamps, the buffer
     /// objects its lists used under open locks, each taken once for all of
     /// them, or once for each list with `RAVANA_OPEN_USES_ONCE=0`, the
     /// repeats counted either way, and the registry's and the streamed
@@ -834,6 +901,7 @@ impl Run {
         &mut self,
         host: &Host,
     ) -> (Option<HostList>, Option<crate::resource::tokens::Drained>) {
+        timed_ahead(Ahead::Closes, crate::memory::uploaded::closes_ahead);
         timed_ahead(Ahead::Structures, || self.send_structures());
         timed_ahead(Ahead::Clamps, || {
             for side in &self.sides {
@@ -1011,9 +1079,10 @@ impl Run {
         let recording = Instant::now();
         let joining = joins_lead_ins();
         let whole = joining && lead_ins_whole();
+        let again = joining && LEAD_INS_AGAIN.on();
         let leaving = STATE_LISTS_OUT.on();
         let mut shared = Shared::at(0);
-        let (mut leads, mut joined, mut state_only) = (0, 0, 0);
+        let (mut leads, mut joined, mut began, mut state_only) = (0, 0, 0, 0);
         for (&(position, side), staged) in placed.iter().zip(staged) {
             if parts.contains(&position) {
                 if !whole {
@@ -1024,7 +1093,14 @@ impl Run {
                 made.cuts.push(made.lists.len());
             }
             let needs = Needs::of(side, staged);
-            let joins = joining && shared.takes(side, &needs);
+            let mut joins = joining && shared.takes(side, &needs);
+            let anew = again && !joins && !needs.is_empty();
+            if anew {
+                let ended = std::mem::replace(&mut shared, Shared::at(0));
+                leads += ended.finish(&mut made);
+                shared.at = made.lists.len();
+                joins = true;
+            }
             if joining {
                 shared.name(side, &needs);
             }
@@ -1039,6 +1115,7 @@ impl Run {
                     made.leads.push(*lead);
                     leads += 1;
                 }
+                Lead::Joined if anew => began += 1,
                 Lead::Joined => joined += 1,
                 Lead::Unneeded => {}
                 Lead::LeftOut => continue,
@@ -1050,16 +1127,11 @@ impl Run {
             made.lists.push(side.command_list());
         }
         state_only_left_out(state_only);
-        let last = shared.finish(&mut made);
-        if whole && last > 0 {
-            for cut in &mut made.cuts {
-                *cut += last;
-            }
-        }
-        leads += last;
+        leads += shared.finish(&mut made);
         lead_ins_spent(
             (recording - staging, recording.elapsed()),
             (leads, placed.len(), joined),
+            began,
         );
         self.sent_with(&mut made.leads);
         made
@@ -1632,15 +1704,20 @@ fn queue_stamped(
     for &cut in cuts {
         let at = (cut + shift).min(lists.len());
         if at > from {
-            host.queue_lists_on(which, behind.take().or(Some(0)), &lists[from..at]);
+            queue_counted(host, which, behind.take().or(Some(0)), &lists[from..at]);
             from = at;
         }
     }
     if from < lists.len() {
-        host.queue_lists_on(which, behind.take().or(Some(0)), &lists[from..]);
+        queue_counted(host, which, behind.take().or(Some(0)), &lists[from..]);
     }
     if let Some((list, _, _)) = &landing.readbacks {
-        host.queue_lists_on(which, behind.take().or(Some(0)), &[list.command_list()]);
+        queue_counted(
+            host,
+            which,
+            behind.take().or(Some(0)),
+            &[list.command_list()],
+        );
     }
     for side in &landing.sides {
         if let Some(number) = side.host.upscale() {
@@ -1666,11 +1743,13 @@ fn written_by(list: &HostList) -> impl Iterator<Item = (u64, u64)> + '_ {
 /// whose newest texture is ahead of every reader now, those kept on what
 /// they showed whose copies are on the card now and those made on the
 /// copies of buffer objects and of buffers taken as the card's that left
-/// their class.
+/// their class; then counts the slots still showing nothing for want of
+/// their texture's copy, which the submission's lists may read.
 pub(super) fn remake_slots(host: &Host) {
     crate::resource::tokens::settle(host);
     crate::descriptor::waits::release();
     crate::descriptor::standin::swap(host);
+    crate::descriptor::standin::note_send();
     let mut left = crate::memory::uploaded::take_left();
     left.extend(crate::memory::taken::take_left());
     if !left.is_empty() {
@@ -1678,6 +1757,15 @@ pub(super) fn remake_slots(host: &Host) {
             left.iter().any(|gone| Arc::ptr_eq(gone, copy))
         });
     }
+}
+
+/// [`remake_slots`] on `host` for a submission whose lead-ins record the
+/// first uploads of `firsts`, then the held slots showing nothing whose
+/// copies those are made over them, as its lists run behind those
+/// lead-ins.
+pub(super) fn remake_slots_sending(host: &Host, firsts: &[Arc<PcTexture>]) {
+    remake_slots(host);
+    crate::descriptor::standin::sent(firsts, host);
 }
 
 /// A submission's lead-ins and lists as [`Run::lead_ins`] makes them.
@@ -1807,8 +1895,9 @@ impl super::flights::Lands for Landing {
 
 impl Landing {
     /// Publishes the submission collected on this thread to be sent apart,
-    /// spec 03 3.11: what it collected and its record round, `round`, go to
-    /// the sender with the value of the submit fence taken for it; then its
+    /// spec 03 3.11: what it collected, its record round, `round`, and the
+    /// copies whose first upload its lead-ins record go to the sender with
+    /// the value of the submit fence taken for it; then its
     /// flight goes into the line behind that value, so the next submission
     /// finds it in the air, and while the line holds the most lists it lets
     /// fly the landings are waited for, counted as a flight wait.
@@ -1816,8 +1905,9 @@ impl Landing {
         let collected = super::send::finish();
         let written = self.written();
         let lists = self.leads.len() + self.order.len();
+        let firsts = self.firsts.clone();
         let value = host.publish_on(place.queue, |value| {
-            super::send::Sending::new(value, round, collected, place.queue)
+            super::send::Sending::new((value, place.queue), round, collected, firsts)
         });
         super::beside::sent(place.title, value, place.queue, place.reach);
         self.sent_under(value);
@@ -2053,7 +2143,9 @@ fn stage_once(
             named.push((index, upload));
         }
     }
+    let asking = Instant::now();
     let batched = staging_batch().then(|| ask_staged_together(&upload_spans(&named)));
+    lead_in_time(11, asking);
     staging_asked(named.len(), batched.unwrap_or(0));
     let (waiting, wide): (Vec<_>, Vec<_>) =
         named.into_iter().partition(|(_, upload)| may_wait(upload));
@@ -2063,7 +2155,10 @@ fn stage_once(
         .collect();
     let mut staged: Vec<Vec<(copies::Upload, Staged)>> =
         std::iter::repeat_with(Vec::new).take(sides.len()).collect();
-    for ((index, upload), found) in stage_wide(wide) {
+    let widening = Instant::now();
+    let checked = stage_wide(wide);
+    lead_in_time(12, widening);
+    for ((index, upload), found) in checked {
         let found = found.or_else(|| copies::staged_blank_for(host, &upload));
         if let (Some(found), Some(side)) = (found, staged.get_mut(index)) {
             side.push((upload, found));
@@ -2074,7 +2169,9 @@ fn stage_once(
         .flatten()
         .map(|(_, found)| found.buffer.size)
         .sum();
+    let waited = Instant::now();
     stage_waiting(host, waiting, &mut staged, &mut bytes);
+    lead_in_time(16, waited);
     if batched.is_some() {
         ravana_watch::ask::end_batch();
     }
@@ -2275,7 +2372,9 @@ fn stage_wide(named: Vec<ListUpload>) -> Vec<(ListUpload, Option<Staged>)> {
             return;
         };
         let began = Instant::now();
-        if let Some(staged) = copies::staged(host, upload) {
+        let found = copies::staged(host, upload);
+        wide_check_counted(u64::try_from(began.elapsed().as_micros()).unwrap_or(u64::MAX));
+        if let Some(staged) = found {
             copies::spend(staged.buffer.size, began.elapsed());
             *slot.lock().unwrap_or_else(PoisonError::into_inner) = Some(staged);
         }
@@ -2455,12 +2554,14 @@ impl Shared {
         Lead::Joined
     }
 
-    /// Records its lists' moves and closes it, when a lead-in went into it,
-    /// and puts it in front of the part's first list among `made`'s lists,
-    /// with the copies whose first upload it carries: the lead-in lists
-    /// made, 1 or 0. A list the card refuses to close ends the run, as the
-    /// copies it was to move are known in the states its lists take them
-    /// in.
+    /// Closes the shared list if a lead-in went into it, and returns how
+    /// many lead-in lists it made, 0 or 1. It records the moves of its
+    /// lists' copies first. The list goes in front of the first list whose
+    /// lead-in it holds, in `made`, with the copies whose first upload it
+    /// carries. A queue call that starts at that place starts with it, and
+    /// later queue calls move one place. A list the GPU refuses to close
+    /// ends the run, because the copies are already marked in the states
+    /// the lists expect.
     fn finish(self, made: &mut LeadIns) -> usize {
         let Some(mut list) = self.list else {
             return 0;
@@ -2472,6 +2573,11 @@ impl Shared {
             ));
         }
         made.lists.insert(self.at, list.command_list());
+        for cut in &mut made.cuts {
+            if *cut > self.at {
+                *cut += 1;
+            }
+        }
         made.leads.push(list);
         made.firsts.extend(self.firsts);
         1

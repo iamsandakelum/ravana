@@ -7,6 +7,7 @@ mod bounds;
 pub mod container;
 mod entry;
 mod fold;
+mod greatest;
 mod live;
 mod module;
 pub mod op;

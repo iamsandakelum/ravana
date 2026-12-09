@@ -1,7 +1,7 @@
 //! The monitors a start can put the game on, who each is across starts,
 //! and the mode asked of it. A monitor is known by what its EDID says of
 //! it, its maker, model and serial number, and between monitors of one
-//! model whose serial numbers are missing or alike by the port it is on;
+//! model whose serial numbers are missing or alike by the connector it is on;
 //! never by Windows' `DISPLAYn` names, which change as displays come and
 //! go, nor by the card driving it, which a laptop's MUX changes. Pure: the
 //! monitors come from Windows' display configuration through the launcher
@@ -44,13 +44,13 @@ impl fmt::Display for Mode {
 }
 
 /// Who a monitor is across starts: the name it goes by, which no match
-/// reads, its maker and model, its serial number and the port it is on, and
-/// whether it is the PC's own panel. `ravana.toml` keeps it as
+/// reads, its maker and model, its serial number and the connector it is
+/// on, and whether it is the PC's own panel. `ravana.toml` keeps it as
 /// [`Monitor::kept`] writes it: `Name (PRODUCT#SERIAL)`, such as
 /// `Studio 27 (ABC1234#A1B2C3D4)`, where no other monitor connected has its
-/// serial number, else `Name (PRODUCT@PORT)`, and `, built-in` after either
-/// on the PC's own panel. A monitor read now holds both its serial number
-/// and its port, written `PRODUCT#SERIAL@PORT`.
+/// serial number, else `Name (PRODUCT@CONNECTOR)`, and `, built-in` after
+/// either on the PC's own panel. A monitor read now holds both its serial
+/// number and its connector, written `PRODUCT#SERIAL@CONNECTOR`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
 pub struct MonitorId {
     /// The name it goes by, such as `Studio 27`; empty when not known.
@@ -62,7 +62,7 @@ pub struct MonitorId {
     pub serial: String,
     /// The instance of its monitor device path, such as
     /// `5&20b&0&UID7`; empty when not known or not kept.
-    pub port: String,
+    pub connector: String,
     /// Whether it is the PC's own panel.
     pub built_in: bool,
 }
@@ -70,19 +70,20 @@ pub struct MonitorId {
 impl MonitorId {
     /// The identity of a monitor named `name`, of maker and model
     /// `product`, whose EDID gives the serial descriptor `serial` and the
-    /// serial number `number`, on the port `port`, the PC's own panel when
-    /// `built_in`. Its serial is the descriptor's letters, digits, dots,
-    /// dashes and underscores, else the number in eight hex digits, and
-    /// none without a maker and model to go with it; its port keeps what
-    /// can stand in its text. The one way a display's identity is made:
-    /// the launcher and the game's process both give it the plain values
-    /// the display's record gives, so both make one identity of a display.
+    /// serial number `number`, on the connector `connector`, the PC's own
+    /// panel when `built_in`. Its serial is the descriptor's letters,
+    /// digits, dots, dashes and underscores, else the number in eight hex
+    /// digits, and none without a maker and model to go with it; its
+    /// connector keeps what can stand in its text. The one way a display's
+    /// identity is made: the launcher and the game's process both give it
+    /// the plain values the display's record gives, so both make one
+    /// identity of a display.
     pub fn new(
         name: &str,
         product: &str,
         serial: &str,
         number: Option<u32>,
-        port: &str,
+        connector: &str,
         built_in: bool,
     ) -> Self {
         let product = product.trim().to_ascii_uppercase();
@@ -102,12 +103,15 @@ impl MonitorId {
             name: name.trim().to_owned(),
             product,
             serial,
-            port: port.chars().filter(|&glyph| portable(glyph)).collect(),
+            connector: connector
+                .chars()
+                .filter(|&glyph| fits_connector(glyph))
+                .collect(),
             built_in,
         }
     }
 
-    /// Its maker and model with its serial number and port, as written
+    /// Its maker and model with its serial number and connector, as written
     /// inside the parentheses before any `built-in`.
     fn key(&self) -> String {
         let mut key = self.product.clone();
@@ -115,16 +119,16 @@ impl MonitorId {
             key.push('#');
             key.push_str(&self.serial);
         }
-        if !self.port.is_empty() {
+        if !self.connector.is_empty() {
             key.push('@');
-            key.push_str(&self.port);
+            key.push_str(&self.connector);
         }
         key
     }
 }
 
-/// Whether `glyph` may stand in a port as an identity writes it.
-fn portable(glyph: char) -> bool {
+/// Whether `glyph` may stand in a connector as an identity writes it.
+fn fits_connector(glyph: char) -> bool {
     glyph.is_ascii_graphic() && !"(),#@".contains(glyph)
 }
 
@@ -173,7 +177,7 @@ impl FromStr for MonitorId {
             None if inner == BUILT_IN => ("", true),
             None => (inner, false),
         };
-        let (head, port) = key.split_once('@').unwrap_or((key, ""));
+        let (head, connector) = key.split_once('@').unwrap_or((key, ""));
         let (product, serial) = head.split_once('#').unwrap_or((head, ""));
         let product = product.to_ascii_uppercase();
         let serial_fits = serial
@@ -181,11 +185,11 @@ impl FromStr for MonitorId {
             .all(|glyph| glyph.is_ascii_alphanumeric() || "-._".contains(glyph));
         let fits = (product.is_empty() || product_like(&product))
             && serial_fits
-            && port.chars().all(portable)
+            && connector.chars().all(fits_connector)
             && key.contains('#') != serial.is_empty()
-            && key.contains('@') != port.is_empty()
+            && key.contains('@') != connector.is_empty()
             && (serial.is_empty() || !product.is_empty())
-            && (!product.is_empty() || !port.is_empty() || built_in);
+            && (!product.is_empty() || !connector.is_empty() || built_in);
         if !fits {
             return Err(wrong());
         }
@@ -193,7 +197,7 @@ impl FromStr for MonitorId {
             name: name.to_owned(),
             product,
             serial: serial.to_owned(),
-            port: port.to_owned(),
+            connector: connector.to_owned(),
             built_in,
         })
     }
@@ -352,7 +356,7 @@ pub struct Monitor {
 impl Monitor {
     /// Who it is as `ravana.toml` keeps it while `monitors` are connected:
     /// by its serial number where no other of them of its maker and model
-    /// has the same, else by its port; the PC's own panel marked as such.
+    /// has the same, else by its connector; the PC's own panel marked as such.
     pub fn kept(&self, monitors: &[Self]) -> MonitorId {
         let same = |one: &str, other: &str| one.eq_ignore_ascii_case(other);
         let twins = monitors
@@ -363,7 +367,7 @@ impl Monitor {
             .count();
         let mut id = self.id.clone();
         if !id.serial.is_empty() && twins <= 1 {
-            id.port.clear();
+            id.connector.clear();
         } else {
             id.serial.clear();
         }
@@ -417,7 +421,7 @@ fn whole(hertz: f64) -> u32 {
 /// the display Windows calls so now; an identity, in turn, the one monitor
 /// of the same maker, model and serial number, two or more of them passed
 /// over, the only one of that maker and model, the one of that maker and
-/// model on the same port, and, for a built-in panel, the built-in panel.
+/// model on the same connector, and, for a built-in panel, the built-in panel.
 /// Names are never read.
 pub fn resolve<'a>(wanted: &Wanted, monitors: &'a [Monitor]) -> Option<&'a Monitor> {
     match wanted {
@@ -445,7 +449,7 @@ fn find<'a>(id: &MonitorId, monitors: &'a [Monitor]) -> Option<&'a Monitor> {
         .or_else(|| {
             monitors.iter().find(|monitor| {
                 monitor.id.product.eq_ignore_ascii_case(&id.product)
-                    && same(&id.port, &monitor.id.port)
+                    && same(&id.connector, &monitor.id.connector)
             })
         })
         .or_else(|| {

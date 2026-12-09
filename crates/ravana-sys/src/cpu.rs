@@ -6,7 +6,9 @@ use std::arch::x86_64::__cpuid;
 
 use windows::Win32::Foundation::FILETIME;
 use windows::Win32::System::SystemInformation::{
-    CpuSetInformation, GROUP_AFFINITY, GetSystemCpuSetInformation, SYSTEM_CPU_SET_INFORMATION,
+    CpuSetInformation, GROUP_AFFINITY, GetLogicalProcessorInformationEx,
+    GetSystemCpuSetInformation, RelationCache, SYSTEM_CPU_SET_INFORMATION,
+    SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX,
 };
 use windows::Win32::System::Threading::{
     GetCurrentProcess, GetCurrentThread, GetCurrentThreadId, GetProcessTimes, GetSystemTimes,
@@ -171,8 +173,11 @@ pub fn efficiency_sets() -> SysResult<Vec<u32>> {
 }
 
 /// The CPU set ids of processor group 0's fastest cores, those of the
-/// highest efficiency class; empty when every core there is of one kind,
-/// where a preference would change nothing.
+/// highest efficiency class; where every core there is of one kind, those
+/// sharing the largest last-level cache when the caches differ in size,
+/// as on a processor with a die of extra cache, unless
+/// `RAVANA_LARGE_CACHE_CORES=0`; empty otherwise, where a preference would
+/// change nothing.
 ///
 /// # Errors
 ///
@@ -189,13 +194,127 @@ pub fn fast_sets() -> SysResult<Vec<u32>> {
         .max()
         .unwrap_or_default();
     if sets.iter().all(|&(_, class)| class == fastest) {
-        return Ok(Vec::new());
+        if std::env::var("RAVANA_LARGE_CACHE_CORES").as_deref() == Ok("0") {
+            return Ok(Vec::new());
+        }
+        return Ok(largest(&cache_groups().unwrap_or_default()));
     }
     Ok(sets
         .into_iter()
         .filter(|&(_, class)| class == fastest)
         .map(|(id, _)| id)
         .collect())
+}
+
+/// The CPU set ids of the group whose last-level cache is the largest,
+/// among `groups`, each a cache's bytes and the CPU set ids sharing it;
+/// empty where every cache has the same bytes, or there is one or none.
+pub fn largest(groups: &[(u32, Vec<u32>)]) -> Vec<u32> {
+    let Some(most) = groups.iter().map(|&(bytes, _)| bytes).max() else {
+        return Vec::new();
+    };
+    if groups.iter().all(|&(bytes, _)| bytes == most) {
+        return Vec::new();
+    }
+    groups
+        .iter()
+        .find(|&&(bytes, _)| bytes == most)
+        .map_or_else(Vec::new, |(_, ids)| ids.clone())
+}
+
+/// Processor group 0's last-level caches: each one's bytes and the CPU set
+/// ids of the logical processors sharing it.
+///
+/// # Errors
+///
+/// Returns an error when Windows cannot report the CPU sets or the caches.
+fn cache_groups() -> SysResult<Vec<(u32, Vec<u32>)>> {
+    let caches = last_level_caches()?;
+    let mut groups: Vec<(u32, Vec<u32>)> = caches
+        .iter()
+        .map(|&(bytes, _)| (bytes, Vec::new()))
+        .collect();
+    for record in cpu_set_records()? {
+        if group_of(&record) != 0 {
+            continue;
+        }
+        let bit = 1_u64 << (logical_of(&record) & 63);
+        if let Some(at) = caches.iter().position(|&(_, mask)| mask & bit != 0) {
+            groups[at].1.push(id_of(&record));
+        }
+    }
+    Ok(groups)
+}
+
+/// Processor group 0's caches of the last level: each one's bytes and the
+/// mask of the logical processors sharing it.
+///
+/// # Errors
+///
+/// Returns an error when Windows cannot report the caches.
+fn last_level_caches() -> SysResult<Vec<(u32, u64)>> {
+    let mut needed = 0_u32;
+    let _ = unsafe { GetLogicalProcessorInformationEx(RelationCache, None, &raw mut needed) };
+    let words = usize::try_from(needed).unwrap_or(0).div_ceil(8);
+    let mut buffer = vec![0_u64; words];
+    let pointer = buffer
+        .as_mut_ptr()
+        .cast::<SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>();
+    unsafe { GetLogicalProcessorInformationEx(RelationCache, Some(pointer), &raw mut needed) }
+        .map_err(|source| SysError::new("GetLogicalProcessorInformationEx", source))?;
+    let bytes: Vec<u8> = buffer.iter().flat_map(|word| word.to_le_bytes()).collect();
+    let mut found: Vec<(u8, u32, u64)> = Vec::new();
+    let mut offset = 0_usize;
+    while let Some(entry) = bytes.get(offset..) {
+        let Some(size) = entry
+            .get(4..8)
+            .and_then(|raw| raw.try_into().ok())
+            .map(u32::from_le_bytes)
+            .and_then(|size| usize::try_from(size).ok())
+            .filter(|&size| size > 0)
+        else {
+            break;
+        };
+        if let Some(cache) = read_cache(entry) {
+            found.push(cache);
+        }
+        offset += size;
+    }
+    let deepest = found
+        .iter()
+        .map(|&(level, _, _)| level)
+        .max()
+        .unwrap_or_default();
+    Ok(found
+        .into_iter()
+        .filter(|&(level, _, _)| level == deepest)
+        .map(|(_, bytes, mask)| (bytes, mask))
+        .collect())
+}
+
+/// One cache record of group 0 from the start of `bytes`: its level, its
+/// bytes and the mask of the logical processors sharing it; none for a
+/// record too short or of another group.
+fn read_cache(bytes: &[u8]) -> Option<(u8, u32, u64)> {
+    let size = size_of::<SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>();
+    if bytes.len() < size {
+        return None;
+    }
+    let mut record = SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX::default();
+    let destination = (&raw mut record).cast::<u8>();
+    unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), destination, size) };
+    if record.Relationship != RelationCache {
+        return None;
+    }
+    let cache = unsafe { record.Anonymous.Cache };
+    let affinity = unsafe { cache.Anonymous.GroupMask };
+    (affinity.Group == 0).then(|| {
+        (
+            cache.Level,
+            cache.CacheSize,
+            u64::try_from(affinity.Mask).unwrap_or(0),
+        )
+    })
 }
 
 /// Sets the calling thread's priority to `level`, from -2 (lowest) to 2
@@ -526,6 +645,21 @@ mod tests {
         efficiency_sets, fast_processors, fast_sets, keep_current_thread_on,
         set_current_thread_eco, set_current_thread_level, set_current_thread_priority, times,
     };
+
+    /// The cores sharing the largest last-level cache are told apart only
+    /// where the caches differ in size: a die of extra cache beside a plain
+    /// one picks the first's, two alike dies and one cache pick none.
+    #[test]
+    fn the_largest_cache_wins_only_where_caches_differ() {
+        use super::largest;
+        let stacked = [(96 << 20, vec![0, 1, 2, 3]), (32 << 20, vec![4, 5, 6, 7])];
+        assert_eq!(largest(&stacked), [0, 1, 2, 3]);
+        let alike = [(32 << 20, vec![0, 1]), (32 << 20, vec![2, 3])];
+        let none: [u32; 0] = [];
+        assert_eq!(largest(&alike), none);
+        assert_eq!(largest(&[(36 << 20, vec![0, 1, 2])]), none);
+        assert_eq!(largest(&[]), none);
+    }
 
     /// Every logical processor is named once by its group and number, and
     /// as many sit on the fastest cores as the layout counts.

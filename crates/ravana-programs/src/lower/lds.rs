@@ -1,16 +1,18 @@
 //! The local data share: the dwords a thread group shares, an array the
 //! size of the title's own. A dword's place is the address VGPR plus the
 //! byte offset, over 4. An access past the title's dwords reads 0 and a
-//! write or atomic there is dropped, as on the console. Reads write their
-//! VGPRs under the guard; writes and atomics are made in blocks only the
-//! lanes the guard holds in, and in bounds, enter; a float maximum or
-//! minimum is a compare-exchange loop, as the host has no float atomic on
-//! shared memory. `ds_swizzle_b32` and
+//! write or atomic there is dropped, as on the console; where the place's
+//! making shows it inside them, the access goes without that test. Reads
+//! write their VGPRs under the guard; writes and atomics are made in
+//! blocks only the lanes the guard holds in, and in bounds, enter; a float
+//! maximum or minimum is a compare-exchange loop, as the host has no float
+//! atomic on shared memory. `ds_swizzle_b32` and
 //! `ds_bpermute_b32` read other lanes instead; `s_barrier` waits for the
 //! group, fencing what it shares.
 
 use super::attempt::Attempt;
 use super::halves::Halves;
+use super::options::LowerSwitches;
 use super::quad::swizzle_lanes;
 use super::shuffle::Read;
 use crate::dxil::op::Operation;
@@ -20,6 +22,7 @@ use crate::front::ir::Op;
 use crate::isa::Encoding;
 use crate::isa::effects::Register;
 use crate::isa::fields::{Field, Memory};
+use crate::native;
 
 /// Why a global data share access is refused.
 const GDS: &str = "GDS";
@@ -48,6 +51,9 @@ const MESSAGE_ID: u16 = 0xF;
 /// Why a permute across the two host waves of a console wave is refused.
 const ACROSS: &str = "a lane permute across two host waves";
 
+/// How many instructions down a place's making is looked into.
+const MAKING: u32 = 16;
+
 /// Where an LDS access's elements lie: how many, the dwords of each, and
 /// the bytes each offset counts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -59,6 +65,17 @@ struct Layout {
     /// Bytes an offset counts: 1 for one element, else the element's
     /// bytes, times 64 for the stride-64 forms.
     scale: u32,
+}
+
+/// The bytes of group memory a program of `native` lowered with `switches`
+/// may reach: the console's allocation where the switch is on
+/// ([`native::Program::lds_allocated`]), else what its record names.
+pub(super) fn lds_reach(native: &native::Program, switches: LowerSwitches) -> u32 {
+    if switches.lds_allocation {
+        native.lds_allocated()
+    } else {
+        native.lds_bytes
+    }
 }
 
 /// The layout of the dword access `name`, a `ds_read` or `ds_write` of
@@ -172,7 +189,7 @@ impl Attempt<'_> {
             "ds_bpermute_b32" => return self.bpermute(op, &memory),
             _ => {}
         }
-        if self.native.lds_bytes < 4 {
+        if self.title_lds() < 4 {
             return Err(UNALLOCATED);
         }
         if let Some(rest) = name.strip_prefix("ds_read") {
@@ -232,16 +249,38 @@ impl Attempt<'_> {
             .collect()
     }
 
-    /// The pointer to the shared dword at `byte` and whether that dword is
-    /// inside the title's LDS; outside, the pointer is the last dword's.
-    fn shared_dword(&mut self, byte: dxil::Value) -> (dxil::Value, dxil::Value) {
-        let dwords = self.native.lds_bytes / 4;
+    /// The bytes of group memory the program's code may reach: as
+    /// [`lds_reach`] gives them.
+    pub(super) fn title_lds(&self) -> u32 {
+        lds_reach(self.native, self.switches)
+    }
+
+    /// Whether the dword at `byte` is known inside the title's LDS, where
+    /// the switch is on: the greatest byte its making can give lies in it.
+    fn known_inside(&self, byte: dxil::Value) -> bool {
+        self.switches.lds_inside
+            && self
+                .out
+                .module
+                .greatest(byte, self.out.group(), MAKING)
+                .is_some_and(|most| most / 4 < u64::from(self.title_lds() / 4))
+    }
+
+    /// The pointer to the shared dword at `byte` and, unless it is known
+    /// inside the title's LDS, whether it is; outside, the pointer is the
+    /// last dword's.
+    fn shared_dword(&mut self, byte: dxil::Value) -> (dxil::Value, Option<dxil::Value>) {
         let two = self.int(2);
         let index = self.binary(Binary::LShr, byte, two);
-        let limit = self.int(dwords);
-        let inside = self.compare(Predicate::ULt, index, limit);
-        let last = self.int(dwords - 1);
-        let index = self.select(inside, index, last);
+        let (index, inside) = if self.known_inside(byte) {
+            (index, None)
+        } else {
+            let dwords = self.title_lds() / 4;
+            let limit = self.int(dwords);
+            let inside = self.compare(Predicate::ULt, index, limit);
+            let last = self.int(dwords - 1);
+            (self.select(inside, index, last), Some(inside))
+        };
         let shared = self.out.shared();
         let zero = self.int(0);
         let pointer = self
@@ -256,8 +295,24 @@ impl Attempt<'_> {
     fn shared_load(&mut self, byte: dxil::Value) -> dxil::Value {
         let (pointer, inside) = self.shared_dword(byte);
         let loaded = self.out.module.load(self.current, pointer, false);
+        let Some(inside) = inside else {
+            return loaded;
+        };
         let zero = self.int(0);
         self.select(inside, loaded, zero)
+    }
+
+    /// `guard` and `inside` together: what either alone holds where the
+    /// other is none.
+    fn held_inside(
+        &mut self,
+        guard: Option<dxil::Value>,
+        inside: Option<dxil::Value>,
+    ) -> Option<dxil::Value> {
+        match (guard, inside) {
+            (Some(guard), Some(inside)) => Some(self.binary(Binary::And, guard, inside)),
+            (one, None) | (None, one) => one,
+        }
     }
 
     /// Lowers the dword read `op` of `layout`: every dword loaded, 0
@@ -365,11 +420,8 @@ impl Attempt<'_> {
         let guard = self.guard()?;
         for (byte, (_, value)) in bytes.into_iter().zip(values) {
             let (pointer, inside) = self.shared_dword(byte);
-            let held = match guard {
-                Some(guard) => self.binary(Binary::And, guard, inside),
-                None => inside,
-            };
-            self.guarded(Some(held), |attempt| {
+            let held = self.held_inside(guard, inside);
+            self.guarded(held, |attempt| {
                 attempt.out.module.store(attempt.current, pointer, value);
             });
         }
@@ -423,11 +475,8 @@ impl Attempt<'_> {
         let clear = self.binary(Binary::Xor, mask, all);
         let (pointer, inside) = self.shared_dword(byte);
         let guard = self.guard()?;
-        let held = match guard {
-            Some(guard) => self.binary(Binary::And, guard, inside),
-            None => inside,
-        };
-        self.guarded(Some(held), |attempt| {
+        let held = self.held_inside(guard, inside);
+        self.guarded(held, |attempt| {
             attempt
                 .out
                 .module
@@ -480,7 +529,7 @@ impl Attempt<'_> {
         let guard = self.guard()?;
         let old = self.guarded_value(guard, kept, |attempt| {
             let zero = attempt.int(0);
-            attempt.guarded_value(Some(inside), zero, |attempt| match (extreme, atomic, new) {
+            attempt.guarded_value(inside, zero, |attempt| match (extreme, atomic, new) {
                 (Some(greatest), _, _) => attempt.shared_extreme(pointer, data, greatest),
                 (None, Some(atomic), _) => {
                     attempt
@@ -642,7 +691,7 @@ impl Attempt<'_> {
     /// allocation request, past which lanes the console counts out may have
     /// left: a host's wait some thread never reaches holds the group.
     pub(super) fn barrier(&mut self, offset: u32) {
-        if self.mesh.is_some() && (self.native.lds_bytes < 4 || self.allocated_before(offset)) {
+        if self.mesh.is_some() && (self.title_lds() < 4 || self.allocated_before(offset)) {
             return;
         }
         let writes = self

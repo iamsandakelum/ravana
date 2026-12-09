@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 
 use super::Passes;
 use crate::dxil::module::{Op, Terminator};
+use crate::dxil::op::properties::{RAW_BUFFER, WRITABLE};
 use crate::dxil::op::{BARRIER_GROUP_SHARED, Operation};
 use crate::dxil::tests::raw;
 use crate::dxil::{Binary, Block, Cast, Module, Predicate, Value};
@@ -307,6 +308,34 @@ fn reuses_dominating_results() {
     assert_eq!(stores(&module), BTreeMap::from(expected));
 }
 
+/// Reuse leaves an instruction kept apart alone: it takes no alike
+/// result before it and gives its own to no alike one after it, which
+/// takes the first alike result instead, so a heap index kept apart for an
+/// AMD card's compiler stays a value of its own.
+#[test]
+fn keeps_apart_what_is_kept_apart() {
+    let (mut module, lds) = shared_module();
+    let int = module.int(32);
+    let entry = module.block();
+    let x = read(&mut module, entry, lds, 0);
+    let y = read(&mut module, entry, lds, 1);
+    let minimum = module.operation(Operation::UMin, int, int, &[int, int]);
+    let first = module.call_operation(entry, minimum, Operation::UMin, &[x, y]);
+    let apart = module.call_operation(entry, minimum, Operation::UMin, &[x, y]);
+    let later = module.call_operation(entry, minimum, Operation::UMin, &[x, y]);
+    let Value::Instruction(at) = apart else {
+        panic!("{apart:?} is no instruction");
+    };
+    module.keep_apart(at);
+    write(&mut module, entry, lds, 2, first);
+    write(&mut module, entry, lds, 3, apart);
+    write(&mut module, entry, lds, 4, later);
+    module.ret(entry);
+    module.tidy(Passes::ALL);
+    let expected = [(2, first), (3, apart), (4, first)];
+    assert_eq!(stores(&module), BTreeMap::from(expected));
+}
+
 /// Facts: where `x < y` was taken, `less and nonzero` is `nonzero`, the
 /// choice by it chooses by `nonzero`, and `x >= y` is false; where it was
 /// not, a choice by `less` takes its second arm; the join learns nothing.
@@ -478,9 +507,155 @@ fn merges_phis() {
 /// The pass bits name the passes, and other bits are not passes.
 #[test]
 fn names_passes() {
-    assert_eq!(Passes::from_bits(127), Passes::ALL);
+    assert_eq!(Passes::from_bits(511), Passes::ALL);
+    assert_eq!(Passes::from_bits(127), Passes::from_bits(31));
+    assert!(Passes::ALL.contains(Passes::FIXED));
     assert_eq!(Passes::from_bits(2 | 8), Passes::FOLD | Passes::FACTS);
     assert!(Passes::ALL.contains(Passes::LOADS | Passes::DEAD));
     assert!(!Passes::FOLD.contains(Passes::FOLD | Passes::REUSE));
     assert_eq!(Passes::default(), Passes::NONE);
+}
+
+/// A module like [`shared_module`]'s; a handle to view 0 of the heap as a
+/// raw buffer for reading alone and one for writing, made in `entry`; and
+/// the function reading a row of a view.
+fn viewed_module() -> (Module, Value, [Value; 3], Block) {
+    let (mut module, lds) = shared_module();
+    let entry = module.block();
+    let int = module.int(32);
+    let bit = module.int(1);
+    let void = module.void();
+    let handle_type = module.handle_type();
+    let row_type = module.row_type(int);
+    let props = module.properties_type();
+    let create = module.operation(
+        Operation::CreateHandleFromHeap,
+        void,
+        handle_type,
+        &[int, bit, bit],
+    );
+    let annotate = module.operation(
+        Operation::AnnotateHandle,
+        void,
+        handle_type,
+        &[handle_type, props],
+    );
+    let zero = module.i32(0);
+    let no = module.bool(false);
+    let created = module.call_operation(
+        entry,
+        create,
+        Operation::CreateHandleFromHeap,
+        &[zero, no, no],
+    );
+    let [read_only, writable] = [RAW_BUFFER, RAW_BUFFER | WRITABLE].map(|kind| {
+        let kind = module.i32(kind);
+        let described = module.aggregate(props, &[kind, zero]);
+        module.call_operation(
+            entry,
+            annotate,
+            Operation::AnnotateHandle,
+            &[created, described],
+        )
+    });
+    let reads = module.operation(
+        Operation::RawBufferLoad,
+        int,
+        row_type,
+        &[handle_type, int, int, int, int],
+    );
+    (module, lds, [reads, read_only, writable], entry)
+}
+
+/// Dword 0 of the row at byte `at` of the view `handle`, read in `block`
+/// by `reads`.
+fn view_read(module: &mut Module, block: Block, (reads, handle): (Value, Value), at: u32) -> Value {
+    let at = module.i32(at);
+    let int = module.int(32);
+    let undefined = module.undef(int);
+    let mask = module.i32(1);
+    let row = module.call_operation(
+        block,
+        reads,
+        Operation::RawBufferLoad,
+        &[handle, at, undefined, mask, mask],
+    );
+    module.extract(block, row, 0)
+}
+
+/// A write of zeros to the view `handle` at its start, in `block`.
+fn view_write(module: &mut Module, block: Block, handle: Value) {
+    let int = module.int(32);
+    let void = module.void();
+    let handle_type = module.handle_type();
+    let writes = module.operation(
+        Operation::RawBufferStore,
+        int,
+        void,
+        &[handle_type, int, int, int, int, int, int, int, int],
+    );
+    let zero = module.i32(0);
+    let mut arguments = vec![handle];
+    arguments.extend([zero; 8]);
+    module.call_operation(block, writes, Operation::RawBufferStore, &arguments);
+}
+
+/// The read whose dword 0 is stored at dword `at`.
+fn row_stored(module: &Module, at: i64) -> Value {
+    match op(module, stored(module, at)) {
+        Op::Extract(row, 0) => *row,
+        other => panic!("not a read's dword: {other:?}"),
+    }
+}
+
+/// Fixed: in a module that writes no view, a read through a view for
+/// reading alone in a branch gives the alike read before the branch; a
+/// read one side makes serves neither the other side nor the join, and a
+/// read of another place stays. Without the pass, where the module writes
+/// a view, or through a view for writing, each read stays.
+#[test]
+fn reuses_reads_of_unwritten_views() {
+    let cases = [
+        (true, false, false),
+        (false, false, false),
+        (true, true, false),
+        (true, false, true),
+    ];
+    for (fixed, writes, writable) in cases {
+        let (mut module, lds, [reads, read_only, for_writing], entry) = viewed_module();
+        let view = (reads, if writable { for_writing } else { read_only });
+        let [left, right, join] = [(); 3].map(|()| module.block());
+        let first = view_read(&mut module, entry, view, 0);
+        write(&mut module, entry, lds, 0, first);
+        let seven = module.i32(7);
+        let less = module.compare(entry, Predicate::ULt, first, seven);
+        module.branch(entry, less, left, right);
+        let again = view_read(&mut module, left, view, 0);
+        let only_left = view_read(&mut module, left, view, 4);
+        write(&mut module, left, lds, 1, again);
+        write(&mut module, left, lds, 2, only_left);
+        module.jump(left, join);
+        let other = view_read(&mut module, right, view, 4);
+        write(&mut module, right, lds, 3, other);
+        module.jump(right, join);
+        let late = view_read(&mut module, join, view, 4);
+        write(&mut module, join, lds, 4, late);
+        if writes {
+            view_write(&mut module, join, for_writing);
+        }
+        module.ret(join);
+        let passes = if fixed {
+            Passes::REUSE | Passes::FIXED
+        } else {
+            Passes::REUSE
+        };
+        module.tidy(passes);
+        let rows: Vec<Value> = (0..5).map(|at| row_stored(&module, at)).collect();
+        let case = format!("fixed {fixed}, writes {writes}, writable {writable}");
+        assert_eq!(rows[1] == rows[0], fixed && !writes && !writable, "{case}");
+        assert_ne!(rows[2], rows[0], "{case}");
+        assert_ne!(rows[3], rows[2], "{case}");
+        assert_ne!(rows[4], rows[2], "{case}");
+        assert_ne!(rows[4], rows[3], "{case}");
+    }
 }

@@ -6,8 +6,9 @@
 //! zeros, the height a bit-field extract takes from them, and a raw
 //! buffer's record count in elements of its stride; a texture's address
 //! dword joined with a number at a branch reads as the number on its path
-//! and as 0 on the address's, where its register is dead. What is refused
-//! gives its reason.
+//! and as 0 on the address's, where its register is dead. On an AMD card a
+//! buffer's size takes a handle of its own and stores the same. What is
+//! refused gives its reason.
 
 use ravana_d3d::{BufferView, TexelFormat, TextureView};
 
@@ -15,7 +16,7 @@ use super::card::{
     Entry, HeapView, Held, LANES, LOADED, STORED, gpus, gpus_of_wave, lane_program,
     lanes_ran_in_heap, lowered, table_program, validated_with,
 };
-use super::options::{HostFacts, LowerSwitches};
+use super::options::{AmdForms, HostFacts, LowerSwitches};
 use super::sized::PRESENT;
 use crate::emit::binding::{HostWord, WordKind};
 use crate::encode::{LITERAL, int, mimg, mubuf, smem, sop1, sop2, sopc, sopp, vgpr, vop1};
@@ -223,6 +224,56 @@ fn buffer_record_count_read_as_a_number() {
         &views,
         [16, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
     );
+}
+
+/// On an AMD card a raw buffer's record count is read through a handle of
+/// its own, its index apart from the loads' handle's: another program,
+/// which stores the same count, over its entry's stride of 16, on WARP
+/// and the card.
+#[test]
+fn buffer_record_count_through_a_handle_of_its_own() {
+    let dwords: Vec<u32> = (0..64).collect();
+    let views = [HeapView {
+        slot: TABLE,
+        writable: false,
+        held: Held::Buffer(BufferView::Raw, &dwords),
+    }];
+    let entries = [(ResourceKind::Srv, 0, 16)];
+    let body = [
+        vec![
+            sop1("s_mov_b32", ADDRESS, 6),
+            sop1("s_mov_b32", ADDRESS + 1, int(0)),
+        ],
+        smem("s_load_dwordx4", DESCRIPTORS, ADDRESS, 0).to_vec(),
+        mubuf("buffer_load_dword", THIRD, LOADED, DESCRIPTORS, int(0), 0).to_vec(),
+        vec![
+            vop1("v_mov_b32", STORED, DESCRIPTORS + 2),
+            vop1("v_mov_b32", THIRD, int(0)),
+        ],
+    ]
+    .concat();
+    let words = lane_program(&body, &[STORED, SECOND, THIRD], None);
+    let native = table_program(&words, &entries, false);
+    let plain = validated_with(&native, HostFacts::default(), LowerSwitches::default());
+    let amd = HostFacts {
+        amd: true,
+        ..HostFacts::default()
+    };
+    let own = validated_with(&native, amd, LowerSwitches::default());
+    assert_ne!(own.finished.container, plain.finished.container);
+    let left = LowerSwitches {
+        amd: AmdForms::ALL.without(AmdForms::SIZE_HANDLES),
+        ..LowerSwitches::default()
+    };
+    let shared = validated_with(&native, amd, left);
+    assert_eq!(shared.finished.container, plain.finished.container);
+    let lanes: Vec<[u32; 4]> = (0..LANES).map(|lane| [0, lane, 0, 0]).collect();
+    for mut gpu in gpus() {
+        let ran = lanes_ran_in_heap(&mut gpu, &own, &USER_DATA, (&lanes, 3), &views);
+        for (got, lane) in ran.iter().zip(0..) {
+            assert_eq!(got[0], 16, "lane {lane}");
+        }
+    }
 }
 
 /// The sizes of descriptors nothing uses: a 2D texture's dwords 1 to 3,

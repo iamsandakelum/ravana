@@ -96,11 +96,15 @@ const PROVIDER_VERSION: u64 = 6;
 const GLOBAL_DEBUG: u64 = 7;
 
 /// The type of frame generation's creation, for its versions.
-const MAKE_FRAMES: u64 = 0x2_0001;
+pub const MAKE_FRAMES: u64 = 0x2_0001;
+
+/// The type of the part of a creation that picks the version made, by the
+/// identity a version query gave.
+const OVERRIDE_VERSION: u64 = 5;
 
 /// The type of frame generation's swap chain's creation for a window, for
 /// its versions.
-const MAKE_SWAP_CHAIN: u64 = 0x3_0006;
+pub const MAKE_SWAP_CHAIN: u64 = 0x3_0006;
 
 /// The upscaler API's version Ravana is built against, SDK 2.4.0's 4.1.2.
 pub const UPSCALER_VERSION: u32 = (4 << 22) | (1 << 12) | 2;
@@ -140,6 +144,12 @@ const UPSCALE_SHARPNESS: usize = 0x18C;
 
 /// Whether its history starts again, a byte.
 const UPSCALE_RESET: usize = 0x198;
+
+/// The byte of an upscale dispatch's exposure the colour was drawn at.
+const UPSCALE_PRE_EXPOSURE: usize = 0x194;
+
+/// The creation flag that has the upscaler work out the exposure itself.
+pub const AUTO_EXPOSURE: u32 = 1 << 5;
 
 /// Errors AMD's runtime said since the last time asked.
 static ERRORS: AtomicU64 = AtomicU64::new(0);
@@ -206,6 +216,16 @@ pub struct VersionPart {
     pub header: Header,
     /// The effect API's version Ravana is built against.
     pub version: u32,
+}
+
+/// The part of a creation that picks the version made.
+#[repr(C)]
+#[derive(Debug)]
+struct OverrideVersion {
+    /// The head.
+    header: Header,
+    /// The version's identity, as a version query gave it.
+    id: u64,
 }
 
 /// A resource's description, as the API reads it.
@@ -370,6 +390,11 @@ impl UpscaleCall {
             self.get::<u8>(UPSCALE_SHARPENING) != 0,
             self.get::<f32>(UPSCALE_SHARPNESS),
         )
+    }
+
+    /// The exposure the colour was drawn at set to `exposure`.
+    pub fn set_pre_exposure(&mut self, exposure: f32) {
+        self.put(UPSCALE_PRE_EXPOSURE, exposure);
     }
 
     /// Its history started again, as a camera cut asks.
@@ -581,6 +606,61 @@ unsafe fn named(name: *const c_char) -> String {
 /// The versions `api` offers on `device` of the effect made by
 /// `create_kind`, as it names them, newest first.
 pub fn versions(api: &Api, device: &ID3D12Device, create_kind: u64) -> Vec<String> {
+    offered(api, device, create_kind)
+        .into_iter()
+        .map(|(_, name)| name)
+        .collect()
+}
+
+/// The version of `offered`, each with its identity, newest first, that a
+/// pin's `text` names: the first named the text, or the text and a dot
+/// and more, where `starting`, else the first whose name holds it; none for
+/// no text, `default`, or no such version.
+pub fn pinned(
+    offered: &[(u64, String)],
+    text: Option<&str>,
+    starting: bool,
+) -> Option<(u64, String)> {
+    let text = text
+        .map(str::trim)
+        .filter(|text| !text.is_empty() && !text.eq_ignore_ascii_case("default"))?;
+    let dotted = format!("{text}.");
+    offered
+        .iter()
+        .find(|(_, name)| {
+            if starting {
+                name == text || name.starts_with(&dotted)
+            } else {
+                name.contains(text)
+            }
+        })
+        .cloned()
+}
+
+/// The versions of `offered`, each with its identity, newest first, an
+/// upscaler is made with in turn on an AMD card: the one a pin's `text`
+/// names, then the newest FSR 4, which the card and the files offer
+/// together, then the newest 3.1, each once.
+pub fn upscaler_order(offered: &[(u64, String)], text: Option<&str>) -> Vec<(u64, String)> {
+    let mut order: Vec<(u64, String)> = Vec::new();
+    for found in [
+        pinned(offered, text, true),
+        pinned(offered, Some("4"), true),
+        pinned(offered, Some("3.1"), true),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if order.iter().all(|(id, _)| *id != found.0) {
+            order.push(found);
+        }
+    }
+    order
+}
+
+/// The versions `api` offers on `device` of the effect made by
+/// `create_kind`, each with its identity, newest first.
+pub fn offered(api: &Api, device: &ID3D12Device, create_kind: u64) -> Vec<(u64, String)> {
     let mut count = 0_u64;
     let mut query = GetVersions {
         header: Header::of(GET_VERSIONS),
@@ -607,9 +687,10 @@ pub fn versions(api: &Api, device: &ID3D12Device, create_kind: u64) -> Vec<Strin
         return Vec::new();
     }
     let written = usize::try_from(count).unwrap_or(0).min(room);
-    names[..written]
+    ids[..written]
         .iter()
-        .map(|&name| unsafe { named(name) })
+        .zip(&names[..written])
+        .map(|(&id, &name)| (id, unsafe { named(name) }))
         .collect()
 }
 
@@ -790,8 +871,8 @@ pub const fn no_resource() -> Resource {
 
 /// Makes an upscaler with `api` on `device`: the game's creation `flags`,
 /// at most `render` drawn and `output` made, with the API's version Ravana
-/// is built against and its messages logged; the context, or the API's
-/// answer when it refuses.
+/// is built against, the version of identity `pin` where given, and its
+/// messages logged; the context, or the API's answer when it refuses.
 ///
 /// # Errors
 ///
@@ -800,17 +881,29 @@ pub fn make_upscaler(
     api: &Api,
     device: &ID3D12Device,
     flags: u32,
-    render: [u32; 2],
-    output: [u32; 2],
+    (render, output): ([u32; 2], [u32; 2]),
+    pin: Option<u64>,
 ) -> Result<*mut c_void, u32> {
     let mut backend = Backend {
         header: Header::of(BACKEND_DX12),
         device: device.as_raw(),
     };
+    let mut chosen = OverrideVersion {
+        header: Header {
+            kind: OVERRIDE_VERSION,
+            next: std::ptr::from_mut(&mut backend).cast(),
+        },
+        id: pin.unwrap_or(0),
+    };
+    let after = if pin.is_some() {
+        std::ptr::from_mut(&mut chosen).cast()
+    } else {
+        std::ptr::from_mut(&mut backend).cast()
+    };
     let mut version = VersionPart {
         header: Header {
             kind: UPSCALER_VERSION_PART,
-            next: std::ptr::from_mut(&mut backend).cast(),
+            next: after,
         },
         version: UPSCALER_VERSION,
     };
@@ -1116,22 +1209,33 @@ pub const RAVANA_PACING: PacingTuning = PacingTuning {
 
 /// Makes AMD's frame generation swap chain with `api` for the window
 /// `window`, as `description` describes it, from `factory`, presenting on
-/// `queue`: the swap chain context and the swap chain, or the API's answer
-/// when it refuses.
+/// `queue`, the version of identity `pin` where given: the swap chain
+/// context and the swap chain, or the API's answer when it refuses.
 ///
 /// # Errors
 ///
 /// The API's answer when it makes no swap chain.
 pub fn make_swap_chain(
     api: &Api,
-    factory: *mut c_void,
-    queue: *mut c_void,
+    (factory, queue): (*mut c_void, *mut c_void),
     window: *mut c_void,
     description: *const c_void,
+    pin: Option<u64>,
 ) -> Result<(*mut c_void, *mut c_void), u32> {
     let mut chain: *mut c_void = std::ptr::null_mut();
+    let mut chosen = OverrideVersion {
+        header: Header::of(OVERRIDE_VERSION),
+        id: pin.unwrap_or(0),
+    };
     let mut version = VersionPart {
-        header: Header::of(SWAP_CHAIN_VERSION_PART),
+        header: Header {
+            kind: SWAP_CHAIN_VERSION_PART,
+            next: if pin.is_some() {
+                std::ptr::from_mut(&mut chosen).cast()
+            } else {
+                std::ptr::null_mut()
+            },
+        },
         version: SWAP_CHAIN_VERSION,
     };
     let mut make = MakeSwapChain {
@@ -1162,8 +1266,8 @@ pub fn make_swap_chain(
 
 /// Makes AMD's frame generation with `api` on `device`: `flags`, frames
 /// shown at `display`, the scene drawn at most at `render`, the back
-/// buffer in the API's format `format`; the context, or the API's answer
-/// when it refuses.
+/// buffer in the API's format `format`, the version of identity `pin`
+/// where given; the context, or the API's answer when it refuses.
 ///
 /// # Errors
 ///
@@ -1171,18 +1275,30 @@ pub fn make_swap_chain(
 pub fn make_frames(
     api: &Api,
     device: &ID3D12Device,
-    flags: u32,
+    (flags, format): (u32, u32),
     (display, render): ([u32; 2], [u32; 2]),
-    format: u32,
+    pin: Option<u64>,
 ) -> Result<*mut c_void, u32> {
     let mut backend = Backend {
         header: Header::of(BACKEND_DX12),
         device: device.as_raw(),
     };
+    let mut chosen = OverrideVersion {
+        header: Header {
+            kind: OVERRIDE_VERSION,
+            next: std::ptr::from_mut(&mut backend).cast(),
+        },
+        id: pin.unwrap_or(0),
+    };
+    let after = if pin.is_some() {
+        std::ptr::from_mut(&mut chosen).cast()
+    } else {
+        std::ptr::from_mut(&mut backend).cast()
+    };
     let mut version = VersionPart {
         header: Header {
             kind: FRAMES_VERSION_PART,
-            next: std::ptr::from_mut(&mut backend).cast(),
+            next: after,
         },
         version: FRAMES_VERSION,
     };

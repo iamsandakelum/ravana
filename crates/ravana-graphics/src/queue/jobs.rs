@@ -195,14 +195,24 @@ enum Count {
     OnMaps,
     /// Microseconds it spent setting fences.
     OnSignals,
+    /// Microseconds spent inside `ExecuteCommandLists`.
+    Executing,
 }
 
 /// The kinds counted.
-const COUNTS: usize = 18;
+const COUNTS: usize = 19;
 
 /// Counts a call that put lists on the queue that draws, for the line.
 pub fn note_queue_call() {
     COUNTED[Count::QueueCalls as usize].fetch_add(1, Ordering::Relaxed);
+}
+
+/// Adds `spent`, the time one call spent inside `ExecuteCommandLists`.
+pub fn note_execute(spent: std::time::Duration) {
+    COUNTED[Count::Executing as usize].fetch_add(
+        u64::try_from(spent.as_micros()).unwrap_or(u64::MAX),
+        Ordering::Relaxed,
+    );
 }
 
 /// What the line counted since its last line, in the order of [`Count`].
@@ -1019,7 +1029,8 @@ pub(crate) fn drain() {
 /// alone, those others were joined to and those joined to them, of those
 /// the ones of another queue than their group's first, the depth and the
 /// times handed to Ravana's extended figures while they show; nothing when
-/// nothing went.
+/// nothing went. It also logs the time spent inside `ExecuteCommandLists`
+/// and sends it to the overlay.
 #[expect(
     clippy::cast_precision_loss,
     reason = "a second's counts and microseconds are far below 2^52"
@@ -1048,6 +1059,7 @@ fn speak(frames: u64, _long: bool) {
             ms(Count::OnSignals),
         ],
     );
+    crate::output::overlay::executes_second(ms(Count::Executing));
     tracing::info!(
         target: "d3d12",
         submissions = format_args!("{:.1}", per(Count::Submissions)),
@@ -1075,6 +1087,7 @@ fn speak(frames: u64, _long: bool) {
         joined = format_args!("{:.1}", per(Count::Joined)),
         across = format_args!("{:.1}", per(Count::Across)),
         queue_calls = format_args!("{:.1}", per(Count::QueueCalls)),
+        execute_ms = format_args!("{:.2}", ms(Count::Executing)),
         "the submission line, a frame"
     );
 }

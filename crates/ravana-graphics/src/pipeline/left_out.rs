@@ -6,7 +6,10 @@
 //! title's heaps on the card, 11.85 ms of the card's time a frame in the
 //! first area played, and the pass that mixes heat haze and in-scattered
 //! light into the picture, which reads distances the glass pass spoils, and
-//! when set, empty or `none` included, names those it lists instead; a
+//! when set, empty or `none` included, names those it lists instead; on an
+//! AMD card, a stage named by its short hash in `RAVANA_AMD_LEAVE_OUT`,
+//! which by default names the breakable glass's depth prepass, whose
+//! pipeline AMD's driver fails to compile on RDNA 3 and 4 cards; a
 //! program that resolves the hits of traced rays while no structures are
 //! built, neither the console builder, `RAVANA_BVH_BUILDER=1`, nor host
 //! structures, unless `RAVANA_RT_RESOLVE` is set to anything but 0; and
@@ -33,6 +36,10 @@ use super::record::Record;
 /// The short hashes left out instead of the defaults, when set.
 static LEAVE_OUT: Text = Text::new("RAVANA_LEAVE_OUT");
 
+/// The short hashes left out on an AMD card instead of its defaults, when
+/// set.
+static AMD_LEAVE_OUT: Text = Text::new("RAVANA_AMD_LEAVE_OUT");
+
 /// The short hashes and sets of programs to run again whatever leaves them
 /// out.
 static RUN_LEFT_OUT: Text = Text::new("RAVANA_RUN_LEFT_OUT");
@@ -54,6 +61,14 @@ pub const HEAP_RELOCATION: &str = "02384a60fda6f2d0";
 /// The pass that mixes heat haze and in-scattered light into the picture,
 /// dispatched indirectly.
 pub const HEAT_HAZE: &str = "731a39171b568298";
+
+/// The short hashes left out by default on an AMD card: the breakable
+/// glass's depth prepass.
+pub const AMD_DEFAULT: [&str; 1] = [GLASS_PREPASS];
+
+/// The breakable glass's depth prepass, a pixel program whose pipeline
+/// AMD's driver fails to compile on RDNA 3 and 4 cards, ending the run.
+pub const GLASS_PREPASS: &str = "cad3ecfdcdcf2a7d";
 
 /// A program known by the length of its name and the name's FNV-1a 64.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -167,6 +182,8 @@ impl Again {
 pub struct Rules {
     /// The short hashes left out.
     pub listed: HashSet<String>,
+    /// The short hashes left out on an AMD card.
+    pub amd_listed: HashSet<String>,
     /// Whether hit resolves are kept.
     pub keep_resolves: bool,
     /// Whether the probes' ray activation is kept.
@@ -181,13 +198,19 @@ pub struct Rules {
 
 impl Rules {
     /// The rules the switches choose: the short hashes `RAVANA_LEAVE_OUT`
-    /// lists when set, else the defaults; hit resolves kept with the
-    /// builder, host structures or `RAVANA_RT_RESOLVE`; the probes' rays
-    /// unless 0; what `RAVANA_RUN_LEFT_OUT` lets run again.
+    /// lists when set, else the defaults; on an AMD card those
+    /// `RAVANA_AMD_LEAVE_OUT` lists when set, else its defaults; hit
+    /// resolves kept with the builder, host structures or
+    /// `RAVANA_RT_RESOLVE`; the probes' rays unless 0; what
+    /// `RAVANA_RUN_LEFT_OUT` lets run again.
     fn chosen() -> &'static Self {
         static CHOSEN: LazyLock<Rules> = LazyLock::new(|| Rules {
             listed: LEAVE_OUT.get().map_or_else(
                 || DEFAULT.iter().map(|&short| short.to_owned()).collect(),
+                listed,
+            ),
+            amd_listed: AMD_LEAVE_OUT.get().map_or_else(
+                || AMD_DEFAULT.iter().map(|&short| short.to_owned()).collect(),
                 listed,
             ),
             keep_resolves: super::builder::on() || crate::structures::wanted() || RT_RESOLVE.on(),
@@ -199,12 +222,17 @@ impl Rules {
         &CHOSEN
     }
 
-    /// Why a pipeline of `stages` is left out, the first reason that
-    /// applies to a stage not run again; none for one to make.
-    pub fn reason(&self, stages: &[Arc<Shader>]) -> Option<&'static str> {
+    /// Why a pipeline of `stages` is left out on a card that is an AMD
+    /// card where `amd`, the first reason that applies to a stage not run
+    /// again; none for one to make.
+    pub fn reason(&self, stages: &[Arc<Shader>], amd: bool) -> Option<&'static str> {
         let held = || stages.iter().filter(|shader| !self.again.names(shader));
         if !self.again.listed && held().any(|shader| self.listed.contains(&shader.short)) {
             return Some(LISTED);
+        }
+        if amd && !self.again.listed && held().any(|shader| self.amd_listed.contains(&shader.short))
+        {
+            return Some(AMD_LISTED);
         }
         let compute = || held().filter(|shader| shader.stage == "compute");
         let resolves = self.keep_resolves || self.again.resolves;
@@ -222,6 +250,9 @@ impl Rules {
 /// The reason a program the list names gives.
 const LISTED: &str = "a program RAVANA_LEAVE_OUT names";
 
+/// The reason a program the AMD list names gives on an AMD card.
+const AMD_LISTED: &str = "a program RAVANA_AMD_LEAVE_OUT names, on an AMD card";
+
 /// The reason a hit resolve with no structures gives.
 const RESOLVE: &str = "a resolve of traced rays' hits while no structures are built";
 
@@ -229,9 +260,9 @@ const RESOLVE: &str = "a resolve of traced rays' hits while no structures are bu
 const PROBE: &str = "the screen probes' ray activation, switched off";
 
 /// Why a pipeline of `stages` is left out by choice as the switches say,
-/// the first reason that applies; none for one to make.
+/// on the run's card, the first reason that applies; none for one to make.
 pub fn reason(stages: &[Arc<Shader>]) -> Option<&'static str> {
-    Rules::chosen().reason(stages)
+    Rules::chosen().reason(stages, crate::host::amd_card())
 }
 
 /// The pipelines left out that a draw or dispatch asked for.
@@ -295,7 +326,7 @@ fn speak(_frames: u64, long: bool) {
             .map(|&(calls, _)| calls)
             .sum()
     };
-    let (listed, resolves, probes) = (by(LISTED), by(RESOLVE), by(PROBE));
+    let (listed, amd, resolves, probes) = (by(LISTED), by(AMD_LISTED), by(RESOLVE), by(PROBE));
     asked.sort_by_key(|&(calls, _)| std::cmp::Reverse(calls));
     let most: Vec<String> = asked
         .iter()
@@ -309,7 +340,7 @@ fn speak(_frames: u64, long: bool) {
             format!("{}:{:.1}", stages.join("+"), *calls as f64 / frames)
         })
         .collect();
-    tracing::info!(target: "pipelines", listed = format_args!("{:.1}", listed as f64 / frames), resolves = format_args!("{:.1}", resolves as f64 / frames), probe_rays = format_args!("{:.1}", probes as f64 / frames), pipelines = asked.len(), most = %most.join(" "), "pipelines left out by choice that calls asked for, calls a frame (RAVANA_RUN_LEFT_OUT runs them again)");
+    tracing::info!(target: "pipelines", listed = format_args!("{:.1}", listed as f64 / frames), amd_listed = format_args!("{:.1}", amd as f64 / frames), resolves = format_args!("{:.1}", resolves as f64 / frames), probe_rays = format_args!("{:.1}", probes as f64 / frames), pipelines = asked.len(), most = %most.join(" "), "pipelines left out by choice that calls asked for, calls a frame (RAVANA_RUN_LEFT_OUT runs them again)");
 }
 
 /// Whether traced hits can be resolved against structures on this card:

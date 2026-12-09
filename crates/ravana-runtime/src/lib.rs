@@ -14,6 +14,7 @@
 
 mod allocator;
 mod allotted;
+mod audio;
 mod bind;
 mod blur;
 mod book;
@@ -38,7 +39,6 @@ mod phases;
 mod private;
 mod rain_range;
 mod rays;
-mod readout;
 mod records;
 mod releases;
 mod settings;
@@ -469,6 +469,7 @@ fn bootstrap() -> Result<u32, String> {
     window::on_window_message(ravana_input::window_message);
     wire_panels();
     ravana_input::on_press(left_start_screen);
+    ravana_input::before_reading(ravana_graphics::antilag::before_input);
     ravana_graphics::queue::set_output(ravana_graphics::output::present::show_present);
     ravana_graphics::output::meter::set_figures(figures);
     ravana_graphics::output::caption::set_setter(window::set_caption);
@@ -497,8 +498,8 @@ fn bootstrap() -> Result<u32, String> {
     changes::write_sites(image);
     changes::frame_rate(image);
     watchdog::quiet(image);
-    readout::start(image);
     private::schedule();
+    audio::install();
     ravana_platform::xmem::budget::card_charge_from(ravana_graphics::video::card_charge);
     let paced = ravana_platform::process::pace::pace();
     tracing::info!(target: "host", ?paced, "the process's pace");

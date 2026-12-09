@@ -107,9 +107,9 @@ pub struct Identity<'a> {
     pub serial: &'a str,
     /// The serial number its EDID's base block gives.
     pub number: Option<u32>,
-    /// The instance of its monitor device path, as [`Target::port`] reads
-    /// it.
-    pub port: &'a str,
+    /// The instance of its monitor device path, as
+    /// `Target::connector_instance` reads it.
+    pub connector: &'a str,
     /// Whether it is the PC's own panel, connected inside the PC.
     pub built_in: bool,
 }
@@ -123,8 +123,8 @@ impl Target {
 
     /// The instance of its monitor device path, such as
     /// `5&34be242&1&UID4352`, which tells apart displays of one model on two
-    /// ports; empty when its path has none.
-    pub fn port(&self) -> &str {
+    /// connectors; empty when its path has none.
+    pub(crate) fn connector_instance(&self) -> &str {
         self.path.split('#').nth(2).unwrap_or_default()
     }
 
@@ -140,7 +140,7 @@ impl Target {
             product: self.product.as_ref().map_or_else(String::new, Product::id),
             serial: edid.map_or("", |edid| edid.serial.as_str()),
             number: edid.and_then(|edid| edid.number),
-            port: self.port(),
+            connector: self.connector_instance(),
             built_in: self.link == Link::Internal,
         }
     }
@@ -567,10 +567,10 @@ mod tests {
         assert_eq!(edid_key("nothing"), None);
     }
 
-    /// A display's port is the instance of its monitor device path, and
+    /// A display's connector is the instance of its monitor device path, and
     /// none without one.
     #[test]
-    fn ports_come_from_device_paths() {
+    fn connectors_come_from_device_paths() {
         let at = |path: &str| Target {
             size: (1920, 1080),
             refresh: (60, 1),
@@ -583,9 +583,9 @@ mod tests {
         };
         let path =
             r"\\?\DISPLAY#ABC1234#7&1a2b3c4d&0&UID256#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}";
-        assert_eq!(at(path).port(), "7&1a2b3c4d&0&UID256");
-        assert_eq!(at(r"\\?\DISPLAY#ABC1234").port(), "");
-        assert_eq!(at("").port(), "");
+        assert_eq!(at(path).connector_instance(), "7&1a2b3c4d&0&UID256");
+        assert_eq!(at(r"\\?\DISPLAY#ABC1234").connector_instance(), "");
+        assert_eq!(at("").connector_instance(), "");
     }
 
     /// A target's connector comes from its output technology, and its

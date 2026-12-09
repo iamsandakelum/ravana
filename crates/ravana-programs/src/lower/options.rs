@@ -78,6 +78,81 @@ pub struct HostFacts {
     /// read at a place the program computes, sampler tables and views
     /// picked from the heap itself are read as before.
     pub table_lists: bool,
+    /// Whether the host is an AMD card, whose driver's compiler is given
+    /// its own forms of some of the console's code, as the switches keep
+    /// them.
+    pub amd: bool,
+}
+
+impl HostFacts {
+    /// Whether the host takes every one of the AMD card's `forms`, as
+    /// `switches` keep them: on an AMD card alone.
+    pub const fn takes(&self, switches: &LowerSwitches, forms: AmdForms) -> bool {
+        self.amd && switches.amd.keeps(forms)
+    }
+}
+
+/// The forms an AMD card's driver is given in place of the plain ones,
+/// one bit each, each kept unless its switch is `0`; none applies on
+/// another card.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct AmdForms(u32);
+
+impl AmdForms {
+    /// A buffer's size query takes a heap handle of its own, its index
+    /// marked as differing between lanes and kept apart from the index of
+    /// the handle the buffer's loads take: the driver's compiler fails, a
+    /// null read, on a size query through the loads' handle.
+    pub const SIZE_HANDLES: Self = Self(1);
+    /// A pixel program's heap index the program does not mark as
+    /// differing between lanes, nor a constant, is read from the wave's
+    /// first lane before its clamp: the driver's compiler takes a uniform
+    /// handle's index from a vector register otherwise and can read past
+    /// the view heap, which removes the card.
+    pub const HEAP_FIRST_LANE: Self = Self(2);
+    /// Every view for writing a compute program takes from the heaps is
+    /// globally coherent where the program writes memory, meets at a
+    /// barrier and reads memory: the card may run a group's waves on two
+    /// compute units with caches of their own, so a read after the barrier
+    /// could find what its unit's cache held before another wave's write.
+    pub const COHERENT_VIEWS: Self = Self(4);
+    /// A compute program in console waves of 64 that reads a lane's value
+    /// as the wave's first, where its lanes are not lowered as the
+    /// console's, asks for host waves of 64, so the host's first lane is
+    /// the console wave's rather than a half's, which the card's own choice
+    /// of 32 lanes could make it.
+    pub const WHOLE_WAVES: Self = Self(8);
+    /// Each memory atomic of the console's ray-tracing structure builder,
+    /// the programs that keep their root parameters in a user table, comes
+    /// after a fence of the memory every group writes, so the leaves and
+    /// nodes a group wrote reach memory before the atomic that hands them
+    /// to another group is seen.
+    pub const BVH_FENCES: Self = Self(16);
+    /// A block that only jumps on, reached by one edge of a block that does
+    /// not also go where it jumps, is left out as the program is written,
+    /// that block going straight on: one exit a loop, as the PC's compiler
+    /// writes loops, where the driver's compiler kept values in registers
+    /// across an empty block for each exit.
+    pub const JOIN_EDGES: Self = Self(32);
+    /// A vertex or pixel program in waves of 32 reads the lanes of its own
+    /// half of a host wave of 64, each half standing for a console wave of
+    /// its own: its masks are its half's word of the host's ballot, its
+    /// lane numbers those within the half, and the lanes it reads its
+    /// half's, as the driver may run such programs in waves of 64.
+    pub const HALF_WAVES: Self = Self(64);
+    /// Every form.
+    pub const ALL: Self = Self(127);
+
+    /// Whether every form of `forms` is kept.
+    pub const fn keeps(self, forms: Self) -> bool {
+        self.0 & forms.0 == forms.0
+    }
+
+    /// The same without the forms of `forms`.
+    #[must_use]
+    pub const fn without(self, forms: Self) -> Self {
+        Self(self.0 & !forms.0)
+    }
 }
 
 /// The switches a lowering reads.
@@ -157,6 +232,11 @@ pub struct LowerSwitches {
     /// the host's float forms keep: the plain product, or the plain fused
     /// multiply-add, where its factors allow it.
     pub zero_signs: bool,
+    /// Whether a legacy product whose sign of zero is visible is made as
+    /// the plain product when its zero is always +0: both factors finite
+    /// and never negative, or a positive constant times a factor that is
+    /// never negative.
+    pub unsigned_factors: bool,
     /// Whether the handle of a descriptor at a place no value of the
     /// program moves is made once, at the program's start, and each view
     /// index is clamped by one minimum: past the title slots a capped
@@ -172,6 +252,16 @@ pub struct LowerSwitches {
     /// and for true and by or for false, so the guards of a region share
     /// the region's part.
     pub lane_split: bool,
+    /// Whether a byte permute of a constant pattern moves the bytes each
+    /// source gives together by one shift and mask.
+    pub byte_moves: bool,
+    /// Whether compute and mesh programs get the full group shared memory
+    /// the console allocates, in 1 KiB blocks, instead of only the size
+    /// their record names.
+    pub lds_allocation: bool,
+    /// Whether an LDS access whose place's making shows it inside the
+    /// title's LDS goes without the test of its place.
+    pub lds_inside: bool,
     /// A pixel program's quad-mask form, for the draws the console limits
     /// to some pixels of each 2 by 2 quad: the row of the position the
     /// stage before writes, which the program takes its own in where its
@@ -191,6 +281,9 @@ pub struct LowerSwitches {
     /// structure builder does not run, as its structures are then never
     /// built, a program of shadow rays meeting a stand-in occluder.
     pub node_tests: NodeTests,
+    /// The forms an AMD card's driver is given, as their switches keep
+    /// them.
+    pub amd: AmdForms,
 }
 
 impl Default for LowerSwitches {
@@ -215,12 +308,17 @@ impl Default for LowerSwitches {
             section_joins: true,
             nan_scrub: true,
             zero_signs: true,
+            unsigned_factors: true,
             handles_once: true,
             counted_loops: true,
             lane_split: true,
+            byte_moves: true,
+            lds_allocation: true,
+            lds_inside: true,
             quad_mask: None,
             colour_exports: ColourExports::default(),
             node_tests: NodeTests::Missed,
+            amd: AmdForms::ALL,
         }
     }
 }

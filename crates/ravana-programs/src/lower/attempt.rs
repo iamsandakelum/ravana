@@ -14,8 +14,9 @@ use super::halves::{
     HALF, Halves, Numbers, Pairs, WIDE, WaveBases, Weighed, decide, reserve_bases,
 };
 use super::joined::IndexJoin;
+use super::lds::lds_reach;
 use super::operand::Unchosen;
-use super::options::{HostFacts, LowerModes, LowerSwitches};
+use super::options::{AmdForms, HostFacts, LowerModes, LowerSwitches};
 use super::order::{LdsOrder, lds_order, orders};
 use super::packed::{HalfRows, half_rows};
 use super::slots::Early;
@@ -379,7 +380,7 @@ impl<'a> Attempt<'a> {
         let refused = |reason| (Refusal { offset: 0, reason }, BTreeSet::new());
         let shape = shape(native, input).map_err(refused)?;
         let mesh = shape.mesh();
-        let mut out = Builder::new(shape, input.host.null_slot);
+        let mut out = Builder::new(shape, input.host.null_slot).with_heaps(amd_heaps(input));
         let prepared = input.prepared;
         let ir = &prepared.program;
         let defs = ir.defs();
@@ -892,6 +893,52 @@ impl Attempt<'_> {
     }
 }
 
+/// The memory writes of the console's code, by the start of their names.
+const MEMORY_WRITES: [&str; 7] = [
+    "buffer_store",
+    "buffer_atomic",
+    "tbuffer_store",
+    "image_store",
+    "image_atomic",
+    "global_store",
+    "global_atomic",
+];
+
+/// The memory reads of the console's code, by the start of their names.
+const MEMORY_READS: [&str; 4] = ["buffer_load", "tbuffer_load", "image_load", "global_load"];
+
+/// How the program `input` gives is written for an AMD card: whether a
+/// pixel program's heap index is the wave's first lane's, not in lane
+/// pairs, whether a compute program writing memory, meeting at a barrier
+/// and reading memory takes every view for writing globally coherent, and
+/// whether blocks that only jump on are left out; none on any other card.
+fn amd_heaps(input: &LowerInput<'_>) -> (bool, bool, bool) {
+    let stage = input.native.stage;
+    let first_lane = stage == Stage::Ps
+        && !input.modes.lane_pairs
+        && input.host.takes(&input.switches, AmdForms::HEAP_FIRST_LANE);
+    let coherent = stage == Stage::Cs
+        && input.host.takes(&input.switches, AmdForms::COHERENT_VIEWS)
+        && meets_over_memory(&input.prepared.program);
+    let edges = input.host.takes(&input.switches, AmdForms::JOIN_EDGES);
+    (first_lane, coherent, edges)
+}
+
+/// Whether `ir` writes memory, meets its group at a barrier and reads
+/// memory: a group whose waves run on two compute units may read after
+/// the barrier what another wave wrote before it.
+fn meets_over_memory(ir: &Program) -> bool {
+    let names = || {
+        ir.blocks
+            .iter()
+            .flat_map(|block| &block.ops)
+            .map(|op| op.machine.name())
+    };
+    let any =
+        |starts: &[&str]| names().any(|name| starts.iter().any(|start| name.starts_with(start)));
+    any(&MEMORY_WRITES) && names().any(|name| name == "s_barrier") && any(&MEMORY_READS)
+}
+
 /// The place of each descriptor `trace` gives, by the instruction reading
 /// it and how.
 fn descriptor_places(trace: &Trace) -> FastMap<(Site, Role), usize> {
@@ -962,13 +1009,14 @@ impl Laid {
         let alike = alike_reads(prepared, input.switches.firstlane_alike);
         let console_lanes = native.stage == Stage::Cs && (held || reads_console(prepared, &alike));
         let lone = console_lanes && !held && ir.wave64 && !reads_wide_lanes(prepared);
-        if native.lds_bytes >= 4 {
+        let title_lds = lds_reach(native, input.switches);
+        if title_lds >= 4 {
             let own = input
                 .modes
                 .own_barriers
                 .filter(|_| input.modes.local)
                 .unwrap_or(u32::MAX);
-            out.reserve_shared((native.lds_bytes / 4).min(own));
+            out.reserve_shared((title_lds / 4).min(own));
         }
         let unlabelled = group.filter(|_| !console_lanes || lone);
         let mut exchanges = reserve_exchanges(out, (ir, lanes, defs), unlabelled);
@@ -1145,7 +1193,7 @@ fn waves(
     let (ir, lanes) = (&input.prepared.program, &input.prepared.lanes);
     let mut ops = ir.blocks.iter().flat_map(|block| &block.ops);
     let compute = native.stage == Stage::Cs;
-    let shares = native.lds_bytes >= 4 && ops.clone().any(orders);
+    let shares = lds_reach(native, input.switches) >= 4 && ops.clone().any(orders);
     let one_wave = compute && ir.wave64 && threads <= WIDE && shares;
     let mut wave = if ir.wave64 { WIDE } else { CONSOLE_WAVE };
     let mut halves = None;

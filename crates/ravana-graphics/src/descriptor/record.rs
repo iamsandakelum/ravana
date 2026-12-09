@@ -163,6 +163,17 @@ pub fn named(i: u32, g: u32) -> Named {
     }
 }
 
+/// The address and size of the constant view that the record words
+/// `(i, g)` name, read from the words alone. `None` for any other view.
+pub fn named_constant(i: u32, g: u32) -> Option<(u64, u32)> {
+    match named(i, g) {
+        Named::Constant { address, size } => {
+            Some((address, u32::try_from(size).unwrap_or(u32::MAX)))
+        }
+        _ => None,
+    }
+}
+
 /// Writes a record with `tag` and the words `(i, g)` at `handle`.
 ///
 /// # Safety

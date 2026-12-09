@@ -13,11 +13,13 @@
 
 use crate::display::{DisplayMode, FrameRate};
 use crate::graphics::{
-    DARK_AREAS_MOST, DARK_AREAS_UNSET, DlssMode, DlssModel, FrameGeneration, FrameKind, FsrMode,
-    RayTracing, RtxSeries, SHARPENING_AUTO, Sharpening, TextureDetail, Upscaling, VRAM_LIMIT_LEAST,
-    VRAM_LIMIT_MOST, VramLimit, auto_model, auto_upscaling,
+    CardFacts, DARK_AREAS_MOST, DARK_AREAS_UNSET, DlssMode, DlssModel, FrameGeneration, FrameKind,
+    FsrMode, RayTracing, RtxSeries, SERIES_S_OUTPUT, SHARPENING_AUTO, Sharpening, TextureDetail,
+    Upscaling, VRAM_LIMIT_LEAST, VRAM_LIMIT_MOST, VramLimit, auto_model, auto_upscaling,
+    render_grid, s_scene_shared,
 };
 use crate::monitor::{Mode, Monitor, Resolution, Wanted, resolve};
+use crate::output::{Hud, same_shape};
 use crate::panel;
 use crate::routes::{self, Route, Routes};
 use crate::settings::{Change, quoted};
@@ -43,6 +45,13 @@ const FULL_SCREEN_ONLY: &str = "only in full screen";
 
 /// [`FULL_SCREEN_ONLY`] made short, for a list of settings.
 const FULL_SCREEN_ONLY_BRIEF: &str = "full screen only";
+
+/// What the HUD's setting reads on a 16:9 output, where both of its values
+/// are the same, in place of what it comes to.
+const SIXTEEN_NINE_SAME: &str = "the same on a 16:9 output";
+
+/// [`SIXTEEN_NINE_SAME`] made short, for a list of settings.
+const SIXTEEN_NINE_SAME_BRIEF: &str = "same at 16:9";
 
 /// What the value the game gives a setting on its own reads, while it is
 /// not known.
@@ -98,6 +107,8 @@ pub enum Setting {
     RefreshRate,
     /// The size of the picture the game makes.
     Output,
+    /// Where the menus and HUD go on an output of another shape than 16:9.
+    Hud,
     /// How textures come onto the card.
     Textures,
     /// How much of the card's memory Ravana plans for.
@@ -112,7 +123,7 @@ pub enum Setting {
 
 impl Setting {
     /// Every setting, top to bottom.
-    pub const ALL: [Self; 17] = [
+    pub const ALL: [Self; 18] = [
         Self::Preset,
         Self::Upscaling,
         Self::DlssModel,
@@ -125,6 +136,7 @@ impl Setting {
         Self::Resolution,
         Self::RefreshRate,
         Self::Output,
+        Self::Hud,
         Self::Textures,
         Self::CardMemory,
         Self::DarkAreas,
@@ -147,6 +159,7 @@ impl Setting {
             Self::Resolution => "resolution",
             Self::RefreshRate => "refresh rate",
             Self::Output => "output",
+            Self::Hud => "HUD and menus",
             Self::Textures => "textures",
             Self::CardMemory => "card memory",
             Self::DarkAreas => "dark areas",
@@ -192,7 +205,10 @@ impl Setting {
                 "How often the monitor refreshes in full screen. A multiple of 30 shows each frame evenly; other rates want variable refresh."
             }
             Self::Output => {
-                "The size of the picture the game makes. Auto takes the largest of 2160p, 1440p and 1080p that fits the display."
+                "The size of the picture the game makes. Auto takes the display's own size and shape, within 3840x2160's pixels."
+            }
+            Self::Hud => {
+                "Wide lays the radar, the money and the menus out to the picture's own edges on a wider or taller output; 16:9 keeps them in the middle at the console's shape while the view stays wide."
             }
             Self::Textures => {
                 "All keeps every texture whole on the card: the sharpest, for 12 GB cards and up. On demand saves memory, and a texture can blur until its detail arrives."
@@ -235,6 +251,7 @@ impl Setting {
             | Self::Resolution
             | Self::RefreshRate
             | Self::Output
+            | Self::Hud
             | Self::CardMemory
             | Self::DarkAreas
             | Self::Console
@@ -248,11 +265,12 @@ impl Setting {
 pub enum Preset {
     /// As the console: the game's own upscaler, what Ravana starts with.
     Console,
-    /// DLSS Quality.
+    /// Quality: DLSS's on an RTX card, AMD FSR's on any other card.
     Quality,
-    /// DLSS Balanced.
+    /// Balanced: DLSS's on an RTX card, AMD FSR's on any other card.
     Balanced,
-    /// DLSS Performance, textures on demand.
+    /// Performance: DLSS's on an RTX card, AMD FSR's on any other card;
+    /// textures on demand.
     Performance,
 }
 
@@ -275,47 +293,45 @@ impl Preset {
         }
     }
 
-    /// What it sets, in parts.
-    fn sets(self) -> Vec<String> {
+    /// What it sets on an RTX card, `rtx`, or on any other card, in parts.
+    fn sets(self, rtx: bool) -> Vec<String> {
+        let upscaler = upscaling_words(self.values(rtx).0);
         match self {
             Self::Console => vec![String::from("the game's own upscaler")],
-            Self::Quality => vec![String::from("DLSS Quality")],
-            Self::Balanced => vec![String::from("DLSS Balanced")],
-            Self::Performance => vec![
-                String::from("DLSS Performance"),
-                String::from("textures on demand"),
-            ],
+            Self::Quality | Self::Balanced => vec![upscaler],
+            Self::Performance => vec![upscaler, String::from("textures on demand")],
         }
     }
 
-    /// `config` with the preset's settings.
-    fn set(self, config: &mut Config) {
-        let (upscaling, frames, textures) = self.values();
+    /// `config` with the preset's settings for an RTX card, `rtx`, or for
+    /// any other card.
+    fn set(self, config: &mut Config, rtx: bool) {
+        let (upscaling, frames, textures) = self.values(rtx);
         config.graphics.upscaling = Some(upscaling);
         config.graphics.frame_generation = frames;
         config.graphics.texture_detail = textures;
     }
 
-    /// Its upscaling, frame generation and textures.
-    const fn values(self) -> (Upscaling, FrameGeneration, TextureDetail) {
-        match self {
-            Self::Console => (Upscaling::Game, FrameGeneration::Off, TextureDetail::Auto),
-            Self::Quality => (
-                Upscaling::Dlss(DlssMode::Quality),
-                FrameGeneration::Off,
-                TextureDetail::Auto,
-            ),
-            Self::Balanced => (
-                Upscaling::Dlss(DlssMode::Balanced),
-                FrameGeneration::Off,
-                TextureDetail::Auto,
-            ),
+    /// Its upscaling, frame generation and textures, the upscaling in
+    /// DLSS's tier on an RTX card, `rtx`, and in AMD FSR's on any other
+    /// card, where DLSS cannot run.
+    const fn values(self, rtx: bool) -> (Upscaling, FrameGeneration, TextureDetail) {
+        let (dlss, fsr, textures) = match self {
+            Self::Console => return (Upscaling::Game, FrameGeneration::Off, TextureDetail::Auto),
+            Self::Quality => (DlssMode::Quality, FsrMode::Quality, TextureDetail::Auto),
+            Self::Balanced => (DlssMode::Balanced, FsrMode::Balanced, TextureDetail::Auto),
             Self::Performance => (
-                Upscaling::Dlss(DlssMode::Performance),
-                FrameGeneration::Off,
+                DlssMode::Performance,
+                FsrMode::Performance,
                 TextureDetail::OnDemand,
             ),
-        }
+        };
+        let upscaling = if rtx {
+            Upscaling::Dlss(dlss)
+        } else {
+            Upscaling::Fsr(fsr)
+        };
+        (upscaling, FrameGeneration::Off, textures)
     }
 
     /// The preset `config` comes to against `context`, the upscaling left
@@ -325,21 +341,21 @@ impl Preset {
         let graphics = &config.graphics;
         let textures = |detail: TextureDetail| context.textures_on_demand(detail);
         let now = (
-            graphics.upscaling_runs(context.series, context.dlss, context.card_memory),
+            graphics.upscaling_runs(context.card_facts()),
             graphics.frame_generation,
             textures(graphics.texture_detail),
         );
         Self::ALL.into_iter().find(|preset| {
-            let (upscaling, frames, detail) = preset.values();
+            let (upscaling, frames, detail) = preset.values(context.series.rtx());
             (upscaling, frames, textures(detail)) == now
         })
     }
 }
 
 /// What the settings' values are read against: the PC's main display, its
-/// monitors and card, the card's RTX series, the game's build, whether its
-/// ray-tracing structures are built and whether DLSS's and AMD FSR's files
-/// are here.
+/// monitors and card, the card's RTX series and whether it is an AMD card,
+/// the game's build, whether its ray-tracing structures are built and
+/// whether DLSS's and AMD FSR's files are here.
 #[expect(
     clippy::struct_excessive_bools,
     reason = "independent facts about the PC, the build and the files here"
@@ -365,6 +381,9 @@ pub struct Context<'a> {
     pub card_memory: u64,
     /// The card's RTX series, which DLSS and its frame generation follow.
     pub series: RtxSeries,
+    /// Whether the card is an AMD card, which Ravana's choice of upscaling
+    /// takes AMD FSR on.
+    pub amd: bool,
     /// Whether Ravana knows the game's build.
     pub known: bool,
     /// Whether the game's ray-tracing structures are built, so its own rays
@@ -381,6 +400,17 @@ impl Context<'_> {
     /// when not known.
     pub fn card_gigabytes(&self) -> Option<u64> {
         card_gigabytes(self.card_memory)
+    }
+
+    /// What the upscaling left to Ravana is chosen by here.
+    pub const fn card_facts(&self) -> CardFacts {
+        CardFacts {
+            series: self.series,
+            amd: self.amd,
+            memory: self.card_memory,
+            dlss: self.dlss,
+            fsr: self.fsr,
+        }
     }
 
     /// Whether textures come on demand with `setting` on this card.
@@ -406,6 +436,9 @@ pub struct Shown {
     /// The note made short, for where not even its first part fits; empty
     /// for none.
     pub brief: String,
+    /// Whether the note is a warning: the value works against its purpose
+    /// here, such as a refresh rate that drops frames or judders.
+    pub warning: bool,
 }
 
 impl Shown {
@@ -421,7 +454,14 @@ impl Shown {
             } else {
                 vec![note]
             },
+            warning: false,
         }
+    }
+
+    /// This value with its note marked as a warning.
+    fn warned(mut self) -> Self {
+        self.warning = true;
+        self
     }
 
     /// `value` with the note of `parts`, made short as `brief`.
@@ -430,6 +470,7 @@ impl Shown {
             value: value.into(),
             note: parts.iter().map(|part| (*part).to_owned()).collect(),
             brief: brief.into(),
+            warning: false,
         }
     }
 
@@ -524,10 +565,7 @@ fn frames_shown(config: &Config, context: Context<'_>) -> Shown {
         let held = format!("{} on this card", frames_held(runs));
         return Shown::parts(words, &[&held], held.as_str());
     }
-    let upscaler =
-        config
-            .graphics
-            .upscaling_runs(context.series, context.dlss, context.card_memory);
+    let upscaler = config.graphics.upscaling_runs(context.card_facts());
     match asked {
         FrameGeneration::DlssDynamic => Shown::parts(words, &[NOT_YET], NOT_YET_BRIEF),
         FrameGeneration::Fsr2x if !context.fsr => {
@@ -567,11 +605,13 @@ pub fn shown(setting: Setting, config: &Config, context: Context<'_>) -> Shown {
 }
 
 /// Why `setting` does not take effect where it does not, in full and made
-/// short: the refresh rate only in full screen, the dark areas' share only
-/// with ray tracing off.
+/// short: the refresh rate only in full screen, the HUD's place only on an
+/// output of another shape than 16:9, the dark areas' share only with ray
+/// tracing off.
 const fn held_by(setting: Setting) -> (&'static str, &'static str) {
     match setting {
         Setting::RefreshRate => (FULL_SCREEN_ONLY, FULL_SCREEN_ONLY_BRIEF),
+        Setting::Hud => (SIXTEEN_NINE_SAME, SIXTEEN_NINE_SAME_BRIEF),
         _ => (RAYS_ONLY, RAYS_ONLY_BRIEF),
     }
 }
@@ -580,8 +620,8 @@ const fn held_by(setting: Setting) -> (&'static str, &'static str) {
 /// dark areas' fill light stands in for the light the game's rays would
 /// bring where they find nothing, so only with ray tracing off, or on the
 /// shader cores while the game's structures are not built; the refresh
-/// rate only in full screen; every other setting whenever this build has
-/// it.
+/// rate only in full screen; the HUD's place only on an output of another
+/// shape than 16:9; every other setting whenever this build has it.
 pub fn applies(setting: Setting, config: &Config, context: Context<'_>) -> bool {
     match setting {
         Setting::DarkAreas => match config.graphics.ray_tracing {
@@ -590,6 +630,7 @@ pub fn applies(setting: Setting, config: &Config, context: Context<'_>) -> bool 
             RayTracing::Hardware => false,
         },
         Setting::RefreshRate => config.display != DisplayMode::Windowed,
+        Setting::Hud => !sixteen_nine(made(config, context)),
         Setting::Preset
         | Setting::Upscaling
         | Setting::DlssModel
@@ -671,7 +712,7 @@ fn offered(list: Lister<'_>) -> Vec<Choice> {
             .into_iter()
             .map(|preset| {
                 let mut copy = config.clone();
-                preset.set(&mut copy);
+                preset.set(&mut copy, list.context.series.rtx());
                 Choice {
                     shown: value(list.setting, &copy, list.context),
                     current: Preset::of(config, list.context) == Some(preset),
@@ -708,8 +749,16 @@ fn offered(list: Lister<'_>) -> Vec<Choice> {
         Setting::Monitor => monitor_choices(config, list.context),
         Setting::Resolution => resolution_choices(config, list.context),
         Setting::RefreshRate => refresh_choices(config, list.context),
-        Setting::Output => list.of(&Output::ALL, config.output, |copy, value| {
-            copy.output = value;
+        Setting::Output => {
+            let listed = outputs_offered(config, list.context, Output::by_shape());
+            let mut taken = listed.clone();
+            taken.push(config.output);
+            list.listed(&listed, &taken, config.output, |copy, value| {
+                copy.output = value;
+            })
+        }
+        Setting::Hud => list.of(&Hud::ALL, config.hud, |copy, value| {
+            copy.hud = value;
         }),
         Setting::Textures => list.of(
             &TextureDetail::ALL,
@@ -719,7 +768,7 @@ fn offered(list: Lister<'_>) -> Vec<Choice> {
             },
         ),
         Setting::CardMemory => list.of(
-            &card_memory_choices(list.context),
+            &memory_limits_offered(list.context),
             graphics.vram_limit,
             |copy, value| {
                 copy.graphics.vram_limit = value;
@@ -857,9 +906,7 @@ pub fn strength_words(strength: f32) -> String {
 /// while another upscaler runs.
 fn sharpening_shown(config: &Config, context: Context<'_>) -> Shown {
     let dlss = matches!(
-        config
-            .graphics
-            .upscaling_runs(context.series, context.dlss, context.card_memory),
+        config.graphics.upscaling_runs(context.card_facts()),
         Upscaling::Dlss(_)
     );
     match config.graphics.sharpening {
@@ -937,16 +984,27 @@ fn model_shown(config: &Config, context: Context<'_>) -> Shown {
 }
 
 /// How the upscaling left to Ravana reads with `config` against `context`:
-/// auto, with what it comes to and why: on an NVIDIA RTX card whose DLSS
-/// files are here, DLSS Performance under 12 GB of the card's own memory
-/// and Balanced from 12 GB on, with the size DLSS draws at; else the
-/// game's own, for want of the files, which the mode the card would take
-/// needs, or of an RTX card.
+/// auto, with what it comes to and why: DLSS on an NVIDIA RTX card whose
+/// DLSS files are here and AMD FSR on an AMD card whose FSR files are here,
+/// Performance under 12 GB of the card's own memory and Balanced from 12 GB
+/// on, with the size the upscaler draws at; else the game's own, for want
+/// of the files, which the mode the card would take needs, or of an RTX or
+/// AMD card.
 fn auto_shown(config: &Config, context: Context<'_>) -> Shown {
-    let runs = auto_upscaling(context.series.rtx(), context.dlss, context.card_memory);
+    let card = context.card_facts();
+    let runs = auto_upscaling(card);
     let words = upscaling_words(runs);
-    let wanted = upscaling_words(auto_upscaling(true, true, context.card_memory));
-    match (context.series.rtx(), context.dlss) {
+    let wanted = upscaling_words(auto_upscaling(CardFacts {
+        dlss: true,
+        fsr: true,
+        ..card
+    }));
+    let here = if card.series.rtx() {
+        card.dlss
+    } else {
+        card.fsr
+    };
+    match (card.series.rtx() || card.amd, here) {
         (true, true) => {
             let mut note = vec![words.clone()];
             note.extend(upscaling_shown(runs, config, context).note);
@@ -954,6 +1012,7 @@ fn auto_shown(config: &Config, context: Context<'_>) -> Shown {
                 value: String::from("auto"),
                 note,
                 brief: words,
+                warning: false,
             }
         }
         (true, false) => Shown::parts(
@@ -984,7 +1043,7 @@ fn upscaling_shown(upscaling: Upscaling, config: &Config, context: Context<'_>) 
         return Shown::parts(words, &["needs its files", get], "no files");
     }
     if config.console == Console::SeriesS {
-        return Shown::parts(words, &["at the Series S's own sizes"], "");
+        return series_s_shown(upscaling, words);
     }
     let output = config.output.resolve(screen_mode(config, context).0).size();
     let Some((output, render)) =
@@ -1003,6 +1062,28 @@ fn upscaling_shown(upscaling: Upscaling, config: &Config, context: Context<'_>) 
     Shown::parts(words, &[&size, &share], size.as_str())
 }
 
+/// How `upscaling`, named `words`, reads on a Series S. It shows the
+/// scene size drawn from the 1920x1080 output and its share of the
+/// pixels, or the console's own 1280x720 where the mode would draw more.
+fn series_s_shown(upscaling: Upscaling, words: String) -> Shown {
+    let grid = render_grid();
+    let Some(drawn) = upscaling.series_s_size_on(grid, s_scene_shared()) else {
+        return Shown::new(words, "");
+    };
+    let size = format!("{}x{}", drawn.0, drawn.1);
+    let share = format!("{}% of the pixels", pixel_share(drawn, SERIES_S_OUTPUT));
+    let note = if upscaling.render_size_on(SERIES_S_OUTPUT, grid) == Some(drawn) {
+        share.as_str()
+    } else {
+        SERIES_S_OWN
+    };
+    Shown::parts(words, &[&size, note], size.as_str())
+}
+
+/// The note for a mode that draws the Series S's own 1280x720, the most
+/// a Series S draws.
+pub const SERIES_S_OWN: &str = "the Series S's own";
+
 /// The share of `output`'s pixels a picture `render` pixels in size has, in
 /// whole hundredths, rounded.
 fn pixel_share(render: (u32, u32), output: (u32, u32)) -> u64 {
@@ -1019,8 +1100,9 @@ pub fn value(setting: Setting, config: &Config, context: Context<'_>) -> Shown {
         Setting::Preset => match Preset::of(config, context) {
             Some(preset) => Shown {
                 value: preset.name().to_owned(),
-                note: preset.sets(),
+                note: preset.sets(context.series.rtx()),
                 brief: String::new(),
+                warning: false,
             },
             None => Shown::new("custom", "the settings below"),
         },
@@ -1054,6 +1136,10 @@ pub fn value(setting: Setting, config: &Config, context: Context<'_>) -> Shown {
             DisplayMode::Windowed => Shown::parts("window", &["the desktop around it"], ""),
         },
         Setting::Output => output(config, context),
+        Setting::Hud => match config.hud {
+            Hud::Wide => Shown::parts("wide", &["to the picture's edges"], "to the edges"),
+            Hud::Console => Shown::parts("16:9", &["centred", "the view still wide"], "centred"),
+        },
         Setting::Textures => {
             let on_demand = context.textures_on_demand(graphics.texture_detail);
             match (graphics.texture_detail, context.card_gigabytes()) {
@@ -1110,8 +1196,18 @@ pub fn console_gib(console: Console) -> String {
 }
 
 /// How the output reads, as a start makes it: a Series S and a build Ravana
-/// does not know make their own; auto follows the chosen monitor's mode.
+/// does not know make their own; auto follows the chosen monitor's mode, by
+/// its own shape unless `RAVANA_OUTPUT_SHAPE=0`.
 fn output(config: &Config, context: Context<'_>) -> Shown {
+    output_by(config, context, Output::by_shape())
+}
+
+/// How the output reads with auto following the display's own shape when
+/// `shape` holds: auto as the display's own size, the panel's on the PC's
+/// own, or a size of its shape where its own is too large for the game,
+/// and any size of another shape noted with bars; with `shape` off, auto as
+/// the console's size for the display, as before the display's own shape.
+fn output_by(config: &Config, context: Context<'_>, shape: bool) -> Shown {
     if config.console == Console::SeriesS {
         return Shown::parts(
             "1920x1080",
@@ -1134,16 +1230,116 @@ fn output(config: &Config, context: Context<'_>) -> Shown {
         );
     }
     let display = screen_mode(config, context).0;
+    let made = config.output.resolve_shaped(display, shape);
+    let size = size_words(made);
+    let barred = shape
+        && made
+            .size()
+            .zip(display)
+            .is_some_and(|(made, screen)| !same_shape(made, screen));
     match (config.output, display) {
+        (Output::Auto, Some(screen)) if shape => {
+            let whose = if placement(config, context.monitors)
+                .monitor
+                .is_some_and(|monitor| monitor.id.built_in)
+            {
+                "the panel's"
+            } else {
+                "this display's"
+            };
+            let note = if made.size() == Some(screen) {
+                format!("{size}, {whose} own")
+            } else if barred {
+                format!("{size} for this display")
+            } else {
+                format!("{size}, {whose} shape")
+            };
+            let parts: Vec<&str> = std::iter::once(note.as_str())
+                .chain(barred.then_some(WITH_BARS))
+                .collect();
+            Shown::parts(setting, &parts, size)
+        }
         (Output::Auto, Some(_)) => {
-            let size = size_words(config.output.resolve(display));
             Shown::parts(setting, &[&format!("{size} for this display")], size)
         }
         (Output::Auto, None) => {
             Shown::parts(setting, &["3840x2160: no display was found"], "3840x2160")
         }
+        _ if barred => Shown::new(setting, WITH_BARS),
         _ => Shown::new(setting, ""),
     }
+}
+
+/// What an output of another shape than its display's shows around its
+/// picture.
+const WITH_BARS: &str = "with bars";
+
+/// The fewest lines a size of the display's own shape the output row offers
+/// has: the console's smallest output's.
+const OWN_SIZES_FEWEST_LINES: u32 = 1080;
+
+/// The outputs offered with `config` against `context`, auto following the
+/// display's own shape when `shape` holds: auto, the sizes of the display's
+/// shape the monitor a start goes on lists that the game takes, from 1080
+/// lines up to the display's own and the largest first, then 2160p, 1440p
+/// and 1080p; with `shape` off, or no display known, auto and the three.
+fn outputs_offered(config: &Config, context: Context<'_>, shape: bool) -> Vec<Output> {
+    let console = [Output::P2160, Output::P1440, Output::P1080];
+    let screen = screen_mode(config, context).0;
+    let Some(screen) = screen.filter(|_| shape) else {
+        return Output::ALL.to_vec();
+    };
+    let listed = placement(config, context.monitors)
+        .monitor
+        .map_or_else(Vec::new, |monitor| {
+            monitor
+                .modes
+                .iter()
+                .map(|mode| (mode.width, mode.height))
+                .collect()
+        });
+    let mut own: Vec<(u32, u32)> = std::iter::once(screen)
+        .chain(listed)
+        .filter(|&(width, height)| {
+            height >= OWN_SIZES_FEWEST_LINES
+                && width <= screen.0
+                && height <= screen.1
+                && same_shape((width, height), screen)
+                && Output::takes((width, height))
+        })
+        .collect();
+    own.sort_by_key(|&(width, height)| std::cmp::Reverse(u64::from(width) * u64::from(height)));
+    own.dedup();
+    std::iter::once(Output::Auto)
+        .chain(
+            own.into_iter()
+                .map(Output::of)
+                .filter(|size| !console.contains(size)),
+        )
+        .chain(console)
+        .collect()
+}
+
+/// The size of the picture a start makes with `config` against `context`:
+/// the Series S's own 1920x1080, 3840x2160 for a build Ravana does not
+/// know, else the output set, auto following the display it goes on.
+fn made(config: &Config, context: Context<'_>) -> (u32, u32) {
+    if config.console == Console::SeriesS {
+        return (1920, 1080);
+    }
+    if !context.known {
+        return (3840, 2160);
+    }
+    config
+        .output
+        .resolve(screen_mode(config, context).0)
+        .size()
+        .unwrap_or((3840, 2160))
+}
+
+/// Whether `width` by `height` is of the console's 16:9 shape.
+fn sixteen_nine((width, height): (u32, u32)) -> bool {
+    u64::from(width) * 9 == u64::from(height) * 16
 }
 
 /// The size `output` makes, in pixels.
@@ -1313,6 +1509,7 @@ fn monitor_listed(monitor: &Monitor, context: Context<'_>) -> Shown {
         value: monitor_name(monitor),
         note,
         brief: mode,
+        warning: false,
     }
 }
 
@@ -1556,26 +1753,102 @@ fn auto_rate(monitor: &Monitor, size: (u32, u32)) -> Option<u32> {
     }
 }
 
-/// What a refresh rate of `hertz` comes to for the game's 30 frames a
-/// second: frames dropped below 30; each frame shown evenly at a multiple
-/// of 30; else variable refresh wanted.
-const fn rate_note(hertz: u32) -> &'static str {
-    if hertz < 30 {
-        "below 30: frames are dropped"
-    } else if hertz.is_multiple_of(30) {
-        "even at 30 a second"
-    } else {
-        "wants variable refresh"
+/// The console's frame rate, 30 a second. Unlimited frames are read
+/// against it.
+const CONSOLE_RATE: u32 = 30;
+
+/// What a monitor's refresh rates are read against: the frames a second
+/// shown, whether its last full-screen start went through Windows (which
+/// keeps the refresh fixed), and the fastest listed rate that shows each
+/// frame evenly.
+#[derive(Debug, Clone, Copy)]
+struct Pace {
+    /// The frames a second shown.
+    frames: u32,
+    /// Whether frames went through Windows at its last full-screen start.
+    composed: bool,
+    /// The fastest rate listed that shows each frame evenly.
+    even: Option<u32>,
+}
+
+/// How refresh rates read on `monitor` at `size`, for `config` and
+/// `context`.
+fn pace(config: &Config, context: Context<'_>, monitor: &Monitor, size: (u32, u32)) -> Pace {
+    let frames = shown_rate(config, context);
+    Pace {
+        frames,
+        composed: last_route(monitor, context).is_some_and(|last| !last.direct),
+        even: rates(monitor, size)
+            .into_iter()
+            .find(|hertz| *hertz >= frames && hertz.is_multiple_of(frames)),
     }
 }
 
+/// The frames a second the display shows: the frame rate set (30 when
+/// unlimited) times the frames frame generation adds where it runs.
+fn shown_rate(config: &Config, context: Context<'_>) -> u32 {
+    config
+        .frame_rate
+        .per_second()
+        .unwrap_or(CONSOLE_RATE)
+        .max(1)
+        .saturating_mul(frames_made(config, context))
+}
+
+/// The frames frame generation shows for each frame the game draws. It
+/// is one when frame generation does not run: off, DLSS's own choice
+/// (not in this build), DLSS frames without DLSS files or a DLSS
+/// upscaling, or FSR frames without FSR files or beside the game's own
+/// upscaler.
+fn frames_made(config: &Config, context: Context<'_>) -> u32 {
+    let runs = context.series.caps(config.graphics.frame_generation);
+    let upscaler = config.graphics.upscaling_runs(context.card_facts());
+    let made = match runs.kind() {
+        None => false,
+        Some(FrameKind::Fsr) => context.fsr && upscaler != Upscaling::Game,
+        Some(FrameKind::Dlss) => {
+            runs != FrameGeneration::DlssDynamic
+                && context.dlss
+                && matches!(upscaler, Upscaling::Dlss(_))
+        }
+    };
+    if made { runs.count() } else { 1 }
+}
+
+/// How a refresh rate of `hertz` (shown as `rate`) reads at `pace`.
+/// Below the frames a second, frames are dropped: a warning. At a whole
+/// multiple, each frame shows evenly. Otherwise the rate needs variable
+/// refresh, unless the monitor's last full-screen start went through
+/// Windows, which keeps the refresh fixed. Then it judders: a warning
+/// that names the even rate the monitor lists.
+fn rate_note(rate: String, hertz: u32, pace: Pace) -> Shown {
+    let frames = pace.frames;
+    if hertz < frames {
+        return Shown::new(rate, format!("below {frames}: frames are dropped")).warned();
+    }
+    if hertz.is_multiple_of(frames) {
+        return Shown::new(rate, format!("even at {frames} a second"));
+    }
+    if pace.composed {
+        let even = pace.even.map(|even| format!("{even} Hz is even"));
+        let mut parts = vec!["judders here: no variable refresh"];
+        parts.extend(even.as_deref());
+        return Shown::parts(rate, &parts, "judders here").warned();
+    }
+    Shown::new(rate, "wants variable refresh")
+}
+
 /// Auto as the refresh rate's list shows it: the rate it comes to on
-/// `monitor` at `size`.
-fn refresh_auto(monitor: &Monitor, size: (u32, u32)) -> Shown {
+/// `monitor` at `size`, read at `pace`.
+fn refresh_auto(monitor: &Monitor, size: (u32, u32), pace: Pace) -> Shown {
     match auto_rate(monitor, size) {
         Some(hertz) => {
             let rate = format!("{hertz} Hz");
-            Shown::parts("auto", &[&rate, rate_note(hertz)], rate.as_str())
+            let read = rate_note(rate.clone(), hertz, pace);
+            let mut parts = vec![rate.as_str()];
+            parts.extend(read.note.iter().map(String::as_str));
+            let shown = Shown::parts("auto", &parts, rate.as_str());
+            if read.warning { shown.warned() } else { shown }
         }
         None => Shown::new("auto", ""),
     }
@@ -1596,13 +1869,14 @@ fn refresh_shown(config: &Config, context: Context<'_>) -> Shown {
         );
     };
     let size = placed.size().unwrap_or(monitor.size);
+    let at = pace(config, context, monitor, size);
     let auto = auto_rate(monitor, size).map_or_else(String::new, |hertz| format!("{hertz} Hz"));
     match (config.refresh, placed.refresh, &placed.gone) {
         (Some(_), _, Some(gone)) => {
             Shown::parts("auto", &[&auto, &format!("kept for {gone}")], auto.as_str())
         }
-        (None, _, _) => refresh_auto(monitor, size),
-        (Some(_), Some(hertz), None) => Shown::new(format!("{hertz} Hz"), rate_note(hertz)),
+        (None, _, _) => refresh_auto(monitor, size, at),
+        (Some(_), Some(hertz), None) => rate_note(format!("{hertz} Hz"), hertz, at),
         (Some(hertz), None, None) => Shown::parts(
             "auto",
             &[&auto, &format!("{hertz} Hz is not listed")],
@@ -1620,14 +1894,15 @@ fn refresh_choices(config: &Config, context: Context<'_>) -> Vec<Choice> {
         return Vec::new();
     };
     let size = placed.size().unwrap_or(monitor.size);
+    let at = pace(config, context, monitor, size);
     let auto = Choice {
-        shown: refresh_auto(monitor, size),
+        shown: refresh_auto(monitor, size, at),
         current: placed.refresh.is_none(),
         honoured: true,
     };
     std::iter::once(auto)
         .chain(rates(monitor, size).into_iter().map(|hertz| Choice {
-            shown: Shown::new(format!("{hertz} Hz"), rate_note(hertz)),
+            shown: rate_note(format!("{hertz} Hz"), hertz, at),
             current: placed.refresh == Some(hertz),
             honoured: true,
         }))
@@ -1666,7 +1941,7 @@ fn display_choices() -> Vec<DisplayMode> {
 
 /// The card memory limits offered against `context`: auto, then whole
 /// gigabytes up to the card's own.
-fn card_memory_choices(context: Context<'_>) -> Vec<VramLimit> {
+fn memory_limits_offered(context: Context<'_>) -> Vec<VramLimit> {
     let most = context
         .card_gigabytes()
         .map_or(VRAM_LIMIT_MOST, |gigabytes| {
@@ -1770,14 +2045,21 @@ pub fn step(
             .is_some(),
         Setting::Output => {
             config.console != Console::SeriesS
-                && stepped(&Output::ALL, config.output, back)
-                    .map(|next| config.output = next)
-                    .is_some()
+                && stepped(
+                    &outputs_offered(config, context, Output::by_shape()),
+                    config.output,
+                    back,
+                )
+                .map(|next| config.output = next)
+                .is_some()
         }
+        Setting::Hud => stepped(&Hud::ALL, config.hud, back)
+            .map(|next| config.hud = next)
+            .is_some(),
         Setting::Textures => stepped(&TextureDetail::ALL, graphics.texture_detail, back)
             .map(|next| graphics.texture_detail = next)
             .is_some(),
-        Setting::CardMemory => stepped(&card_memory_choices(context), graphics.vram_limit, back)
+        Setting::CardMemory => stepped(&memory_limits_offered(context), graphics.vram_limit, back)
             .map(|next| graphics.vram_limit = next)
             .is_some(),
         Setting::DarkAreas => {
@@ -1825,7 +2107,12 @@ const PRESET_PARTS: [Setting; 3] = [
 fn step_preset(config: &mut Config, context: Context<'_>, back: bool) -> Vec<Change> {
     let offered: Vec<Preset> = Preset::ALL
         .into_iter()
-        .filter(|preset| context.series.frames().contains(&preset.values().1))
+        .filter(|preset| {
+            context
+                .series
+                .frames()
+                .contains(&preset.values(context.series.rtx()).1)
+        })
         .collect();
     let next = match Preset::of(config, context) {
         Some(now) => stepped(&offered, now, back),
@@ -1835,7 +2122,7 @@ fn step_preset(config: &mut Config, context: Context<'_>, back: bool) -> Vec<Cha
     let Some(preset) = next else {
         return Vec::new();
     };
-    preset.set(config);
+    preset.set(config, context.series.rtx());
     PRESET_PARTS
         .into_iter()
         .flat_map(|part| writes(part, config))
@@ -1865,6 +2152,7 @@ pub fn reset(config: &mut Config) -> Vec<Change> {
             Setting::Resolution => config.resolution = None,
             Setting::RefreshRate => config.refresh = None,
             Setting::Output => config.output = Output::default(),
+            Setting::Hud => config.hud = Hud::default(),
             Setting::Textures => config.graphics.texture_detail = TextureDetail::default(),
             Setting::CardMemory => config.graphics.vram_limit = VramLimit::default(),
             Setting::DarkAreas => config.graphics.dark_areas = None,
@@ -1933,6 +2221,10 @@ pub fn writes(setting: Setting, config: &Config) -> Vec<Change> {
         Setting::Output => match config.output {
             Output::Auto => Change::clear("game", "output"),
             output => Change::set("game", "output", quoted(&output.key())),
+        },
+        Setting::Hud => match config.hud {
+            Hud::Wide => Change::clear("game", "hud"),
+            hud @ Hud::Console => Change::set("game", "hud", quoted(hud.key())),
         },
         Setting::Textures => match graphics.texture_detail {
             TextureDetail::Auto => Change::clear("graphics", "texture_detail"),
@@ -2084,14 +2376,16 @@ mod tests {
         TextureDetail, Upscaling, VramLimit,
     };
     use crate::monitor::{Mode, Monitor, MonitorId, Resolution, Wanted};
+    use crate::output::Hud;
     use crate::routes::{Route, Routes, key};
     use crate::settings::Change;
     use crate::{Config, ConfigOverrides, Console, Output};
 
     use super::{
         CONSOLE, Choice, Context, GAME_OWN, Handed, NOT_KNOWN, NOT_YET_BRIEF, Preset, RAYS_ONLY,
-        Setting, State, applies, card_gigabytes, choices, default_words, honoured, placement,
-        reset, shown, step, strength_words, value, why_not, writes,
+        SIXTEEN_NINE_SAME, Setting, State, applies, card_gigabytes, choices, default_words,
+        honoured, output_by, outputs_offered, placement, reset, shown, step, strength_words, value,
+        why_not, writes,
     };
 
     /// No change to write.
@@ -2109,6 +2403,7 @@ mod tests {
             source: None,
             console: Console::SeriesX,
             output: Output::Auto,
+            hud: Hud::Wide,
             graphics: Graphics::default(),
             display: DisplayMode::Fullscreen,
             monitor: None,
@@ -2132,6 +2427,7 @@ mod tests {
             routes: None,
             card_memory: 8 << 30,
             series: RtxSeries::Fifty,
+            amd: false,
             known: true,
             structures: false,
             dlss: false,
@@ -2156,13 +2452,13 @@ mod tests {
     }
 
     /// Every value upscaling offers reads with what it comes to on the
-    /// laptop's 1440p output: Ravana's choice first, DLSS Performance on its
-    /// 8 GB card; the size DLSS draws and its share of the output's pixels,
-    /// DLAA every pixel, the game's own as the console; the value set is marked;
-    /// without DLSS's files each DLSS mode says it needs them; AMD FSR's
-    /// modes follow, each with the size it draws and its share, native AA
-    /// every pixel, once FSR's files are here, and saying they need them
-    /// while they are not.
+    /// laptop's own 2560x1600 output: Ravana's choice first, DLSS
+    /// Performance on its 8 GB card; the size DLSS draws and its share of
+    /// the output's pixels, DLAA every pixel, the game's own as the
+    /// console; the value set is marked; without DLSS's files each DLSS
+    /// mode says it needs them; AMD FSR's modes follow, each with the size
+    /// it draws and its share, native AA every pixel, once FSR's files are
+    /// here, and saying they need them while they are not.
     #[test]
     fn upscaling_choices_read_for_this_pc() {
         let mut config = config(PathBuf::from("home"));
@@ -2301,14 +2597,57 @@ mod tests {
         assert_eq!(config.graphics.upscaling, Some(Upscaling::Game));
         assert_eq!(read(&config, fetched).0, "the game's own");
         assert_eq!(
-            config
-                .graphics
-                .upscaling_runs(RtxSeries::Fifty, true, 8 << 30),
+            config.graphics.upscaling_runs(fetched.card_facts()),
             Upscaling::Game
         );
         let changes = step(Setting::Upscaling, &mut config, at, true);
         assert_eq!(changes[0].value, None);
         assert_eq!(config.graphics.upscaling, None);
+    }
+
+    /// Left to Ravana on an AMD card, upscaling reads auto with AMD FSR's
+    /// mode once FSR's files are here, Performance with the 8 GB and
+    /// Balanced with 16 GB, each with the size it draws and that size's
+    /// share of the pixels; the game's own naming the mode while they are
+    /// not, DLSS's files changing nothing there; and a start runs the same.
+    #[test]
+    fn upscaling_left_to_ravana_reads_for_an_amd_card() {
+        let config = config(PathBuf::from("home"));
+        let amd = Context {
+            series: RtxSeries::None,
+            amd: true,
+            ..laptop()
+        };
+        let fetched = Context { fsr: true, ..amd };
+        let read = |context| {
+            let read = shown(Setting::Upscaling, &config, context);
+            let note = read.note_text();
+            (read.value, note, read.brief)
+        };
+        assert_eq!(
+            read(fetched),
+            (
+                String::from("auto"),
+                String::from("AMD FSR Performance · 1280x800 · 25% of the pixels"),
+                String::from("AMD FSR Performance")
+            )
+        );
+        assert_eq!(
+            read(Context {
+                card_memory: 16 << 30,
+                ..fetched
+            })
+            .1,
+            "AMD FSR Balanced · 1504x928 · 34% of the pixels"
+        );
+        assert_eq!(
+            read(Context { dlss: true, ..amd }).1,
+            "the game's own · AMD FSR Performance needs its files"
+        );
+        assert_eq!(
+            config.graphics.upscaling_runs(fetched.card_facts()),
+            Upscaling::Fsr(FsrMode::Performance)
+        );
     }
 
     /// The two-choice settings say briefly what each choice means; card
@@ -2340,6 +2679,13 @@ mod tests {
             [
                 "*built before play | play does not stall",
                 "built while playing | play can stall"
+            ]
+        );
+        assert_eq!(
+            read(Setting::Hud),
+            [
+                "*wide | to the picture's edges",
+                "16:9 | centred · the view still wide"
             ]
         );
         assert_eq!(
@@ -2382,13 +2728,55 @@ mod tests {
         assert_eq!(read(Setting::FrameGeneration).len(), 8);
         assert_eq!(
             read(Setting::Output)[0],
-            "*auto | 2560x1600 for this display"
+            "*auto | 2560x1600, this display's own"
         );
         let words = |setting| default_words(setting, &config, at);
         assert_eq!(words(Setting::Upscaling), "auto by default");
         assert_eq!(words(Setting::Preset), "as the console by default");
         assert_eq!(words(Setting::DarkAreas), "0.8 by default");
         assert_eq!(words(Setting::Warm), "built before play by default");
+        assert_eq!(words(Setting::Hud), "wide by default");
+    }
+
+    /// The HUD's place steps between wide and 16:9 on an output of another
+    /// shape, writing `[game] hud` and taking it out at wide, and stops at
+    /// either end; on a 16:9 output, as a Series S and for a build Ravana
+    /// does not know, both are the same, so it reads so and does not step.
+    #[test]
+    fn the_hud_steps_off_16_9() {
+        let mut config = config(PathBuf::from("home"));
+        let at = laptop();
+        assert!(applies(Setting::Hud, &config, at));
+        let changes = step(Setting::Hud, &mut config, at, false);
+        assert_eq!(
+            (
+                changes[0].table,
+                changes[0].key,
+                changes[0].value.as_deref()
+            ),
+            ("game", "hud", Some("\"16:9\""))
+        );
+        assert_eq!(config.hud, Hud::Console);
+        assert_eq!(
+            shown(Setting::Hud, &config, at).note_text(),
+            "centred · the view still wide"
+        );
+        assert_eq!(step(Setting::Hud, &mut config, at, false), NONE);
+        assert_eq!(step(Setting::Hud, &mut config, at, true)[0].value, None);
+        assert_eq!(config.hud, Hud::Wide);
+        config.output = Output::P1440;
+        assert!(!applies(Setting::Hud, &config, at));
+        assert_eq!(
+            shown(Setting::Hud, &config, at).note_text(),
+            SIXTEEN_NINE_SAME
+        );
+        assert_eq!(step(Setting::Hud, &mut config, at, false), NONE);
+        config.output = Output::Size(3440, 1440);
+        assert!(applies(Setting::Hud, &config, at));
+        let unknown = Context { known: false, ..at };
+        assert!(!applies(Setting::Hud, &config, unknown));
+        config.console = Console::SeriesS;
+        assert!(!applies(Setting::Hud, &config, at));
     }
 
     /// The presets read back from the three settings they set, the
@@ -2455,6 +2843,58 @@ mod tests {
         assert_eq!(written(back)[2], ("texture_detail", None));
     }
 
+    /// On a card that is not an RTX card each preset sets AMD FSR's tier in
+    /// place of DLSS's, so none sets a DLSS mode the card cannot run, and an
+    /// RTX card's keep DLSS's: on an AMD card with FSR's files the settings
+    /// chosen for it read as the performance preset with the 8 GB and the
+    /// balanced one with 16 GB, never custom, each saying it sets AMD FSR;
+    /// without the files they read as the console, and a step writes FSR's
+    /// tier all the same, on an AMD card and on any other card that is not
+    /// an RTX card.
+    #[test]
+    fn presets_take_fsr_where_dlss_cannot_run() {
+        let mut config = config(PathBuf::from("home"));
+        for preset in Preset::ALL {
+            assert!(
+                !matches!(preset.values(false).0, Upscaling::Dlss(_)),
+                "{preset:?}"
+            );
+            assert!(
+                !matches!(preset.values(true).0, Upscaling::Fsr(_)),
+                "{preset:?}"
+            );
+        }
+        let amd = Context {
+            series: RtxSeries::None,
+            amd: true,
+            ..laptop()
+        };
+        let fetched = Context { fsr: true, ..amd };
+        assert_eq!(Preset::of(&config, fetched), Some(Preset::Performance));
+        let read = shown(Setting::Preset, &config, fetched);
+        assert_eq!(
+            (read.value.as_str(), read.note_text().as_str()),
+            ("performance", "AMD FSR Performance · textures on demand")
+        );
+        let large = Context {
+            card_memory: 16 << 30,
+            ..fetched
+        };
+        assert_eq!(Preset::of(&config, large), Some(Preset::Balanced));
+        assert_eq!(Preset::of(&config, amd), Some(Preset::Console));
+        let first = step(Setting::Preset, &mut config, amd, false);
+        assert_eq!(
+            (first[0].key, first[0].value.as_deref()),
+            ("upscaling", Some("\"fsr-quality\""))
+        );
+        assert_eq!(Preset::of(&config, amd), Some(Preset::Quality));
+        let other = Context { amd: false, ..amd };
+        assert_eq!(Preset::of(&config, other), Some(Preset::Quality));
+        let next = step(Setting::Preset, &mut config, other, false);
+        assert_eq!(next[0].value.as_deref(), Some("\"fsr-balanced\""));
+        assert_eq!(Preset::of(&config, laptop()), None);
+    }
+
     /// Settings at auto read as what they come to on this PC: the output
     /// for its display, textures and memory for its card; a Series S and
     /// a build Ravana does not know make their own output.
@@ -2463,7 +2903,7 @@ mod tests {
         let config = config(PathBuf::from("home"));
         let old = laptop();
         let note = |setting| value(setting, &config, old).note_text();
-        assert_eq!(note(Setting::Output), "2560x1600 for this display");
+        assert_eq!(note(Setting::Output), "2560x1600, this display's own");
         assert_eq!(note(Setting::Textures), "on demand on this 8 GB card");
         assert_eq!(note(Setting::CardMemory), "8 GB on this card");
         assert_eq!(note(Setting::DarkAreas), "Ravana's default");
@@ -2682,7 +3122,7 @@ mod tests {
         assert_eq!(config.graphics.vram_limit, VramLimit::Gigabytes(8));
         assert_eq!(step(Setting::CardMemory, &mut config, old, false), NONE);
         let changes = step(Setting::Output, &mut config, old, false);
-        assert_eq!(changes[0].value.as_deref(), Some("\"2160p\""));
+        assert_eq!(changes[0].value.as_deref(), Some("\"2560x1600\""));
         assert_eq!(step(Setting::Console, &mut config, old, true), NONE);
     }
 
@@ -2728,8 +3168,9 @@ mod tests {
     }
 
     /// Reset puts back every setting a start honours, the dark areas'
-    /// light, frame generation, ray tracing, the textures and pipelines
-    /// built before play among them, each key taken out of the file.
+    /// light, frame generation, ray tracing, the textures, the HUD's place
+    /// and pipelines built before play among them, each key taken out of
+    /// the file.
     #[test]
     fn reset_puts_back_what_a_start_honours() {
         let mut config = config(PathBuf::from("home"));
@@ -2743,6 +3184,7 @@ mod tests {
         config.frame_rate = FrameRate::Sixty;
         config.console = Console::SeriesS;
         config.warm = false;
+        config.hud = Hud::Console;
         config.monitor = Some(Wanted::Main);
         config.resolution = Some(Resolution {
             width: 1920,
@@ -2751,7 +3193,8 @@ mod tests {
         config.refresh = Some(60);
         let cleared = reset(&mut config);
         assert!(cleared.iter().all(|change| change.value.is_none()));
-        assert_eq!(cleared.len(), 16);
+        assert_eq!(cleared.len(), 17);
+        assert_eq!(config.hud, Hud::Wide);
         assert_eq!(
             (config.monitor.clone(), config.resolution, config.refresh),
             (None, None, None)
@@ -2784,6 +3227,7 @@ mod tests {
         config.graphics.frame_generation = FrameGeneration::Dlss4x;
         let steps = [
             (Setting::Display, false),
+            (Setting::Hud, false),
             (Setting::Output, false),
             (Setting::CardMemory, false),
             (Setting::RayTracing, false),
@@ -2806,11 +3250,12 @@ mod tests {
         .unwrap();
         assert_eq!(read.display, DisplayMode::Windowed);
         assert_eq!(read.frame_rate, FrameRate::Sixty);
+        assert_eq!(read.hud, Hud::Console);
         assert!(!read.warm);
         assert_eq!(read.graphics.ray_tracing, RayTracing::Software);
         assert_eq!(read.graphics, config.graphics);
         if std::env::var_os("RAVANA_OUTPUT").is_none() {
-            assert_eq!(read.output, Output::P2160);
+            assert_eq!(read.output, Output::Size(2560, 1600));
         }
         assert!(
             std::fs::read_to_string(&file)
@@ -2825,6 +3270,7 @@ mod tests {
         assert!(!text.contains("vram_limit"), "{text}");
         assert!(!text.contains("ray_tracing"), "{text}");
         assert!(!text.contains("sharpening"), "{text}");
+        assert!(!text.contains("hud"), "{text}");
     }
 
     /// The sharpening left to Ravana reads off, as the console, whatever
@@ -3193,7 +3639,7 @@ mod tests {
             assert!(
                 Preset::ALL
                     .into_iter()
-                    .all(|preset| series.frames().contains(&preset.values().1)),
+                    .all(|preset| series.frames().contains(&preset.values(series.rtx()).1)),
                 "{series:?}"
             );
         }
@@ -3423,7 +3869,7 @@ mod tests {
         )
     }
 
-    /// A made-up 3440x1440 monitor at 100 Hz on a port of the RTX card.
+    /// A made-up 3440x1440 monitor at 100 Hz on a connector of the RTX card.
     fn studio() -> Monitor {
         monitor(
             MonitorId::new(
@@ -3447,7 +3893,7 @@ mod tests {
         )
     }
 
-    /// A made-up 1920x1080 monitor at 75 Hz on a port of the Intel
+    /// A made-up 1920x1080 monitor at 75 Hz on a connector of the Intel
     /// graphics.
     fn desk() -> Monitor {
         monitor(
@@ -3781,5 +4227,255 @@ mod tests {
         for key in ["monitor", "resolution", "refresh"] {
             assert!(!text.contains(key), "{text}");
         }
+    }
+
+    /// Auto reads the display's own size by its shape: this display's own
+    /// at 21:9, 32:9, 16:10 and 16:9, the panel's own on the PC's own
+    /// panel, a size of its shape where its own has more pixels than the
+    /// game takes, and the console's 1080p with bars on a portrait display;
+    /// with the display's own shape off, the console's size for it as
+    /// before; a size set by hand of another shape reads with bars, and of
+    /// its own without; a Series S and a build Ravana does not know still
+    /// make their own.
+    #[test]
+    fn the_output_reads_its_own_size_per_shape() {
+        let config = config(PathBuf::from("home"));
+        let at = |display, shape| {
+            let context = Context {
+                display: Some(display),
+                ..laptop()
+            };
+            output_by(&config, context, shape).note_text()
+        };
+        assert_eq!(at((3440, 1440), true), "3440x1440, this display's own");
+        assert_eq!(at((5120, 1440), true), "5120x1440, this display's own");
+        assert_eq!(at((2560, 1600), true), "2560x1600, this display's own");
+        assert_eq!(at((1920, 1080), true), "1920x1080, this display's own");
+        assert_eq!(at((5120, 2160), true), "4416x1864, this display's shape");
+        assert_eq!(
+            at((1080, 1920), true),
+            "1920x1080 for this display · with bars"
+        );
+        assert_eq!(at((2560, 1600), false), "2560x1440 for this display");
+        assert_eq!(at((3440, 1440), false), "2560x1440 for this display");
+        let own = [panel()];
+        assert_eq!(
+            output_by(&config, with(&own), true).note_text(),
+            "2560x1600, the panel's own"
+        );
+        let wide = [studio()];
+        let read = |config: &Config, shape| {
+            let shown = output_by(config, with(&wide), shape);
+            format!("{} | {}", shown.value, shown.note_text())
+        };
+        let mut set = config.clone();
+        set.output = Output::P1440;
+        assert_eq!(read(&set, true), "2560x1440 | with bars");
+        assert_eq!(read(&set, false), "2560x1440 | ");
+        set.output = Output::Size(3440, 1440);
+        assert_eq!(read(&set, true), "3440x1440 | ");
+        set.console = Console::SeriesS;
+        assert_eq!(output_by(&set, with(&wide), true).value, "1920x1080");
+        let unknown = Context {
+            known: false,
+            ..with(&wide)
+        };
+        assert!(
+            output_by(&config, unknown, true)
+                .note_text()
+                .starts_with("3840x2160, the game's own")
+        );
+    }
+
+    /// The output offers auto, then the sizes of the display's own shape
+    /// its monitor lists from 1080 lines up, the largest first, then 2160p,
+    /// 1440p and 1080p, those of another shape with bars: on the panel
+    /// 2560x1600 and 1920x1200, on a 21:9 monitor 3440x1440, on a 16:9 one
+    /// the console's sizes alone; with the display's own shape off, auto
+    /// and the three; a size set by hand that is not offered comes after
+    /// them, still honoured; and the arrows step through what is offered.
+    #[test]
+    fn outputs_offered_per_monitor() {
+        let mut config = config(PathBuf::from("home"));
+        let keys = |offered: Vec<Output>| -> Vec<String> {
+            offered.into_iter().map(Output::key).collect()
+        };
+        let own = [panel()];
+        assert_eq!(
+            keys(outputs_offered(&config, with(&own), true)),
+            ["auto", "2560x1600", "1920x1200", "2160p", "1440p", "1080p"]
+        );
+        let wide = [studio()];
+        assert_eq!(
+            keys(outputs_offered(&config, with(&wide), true)),
+            ["auto", "3440x1440", "2160p", "1440p", "1080p"]
+        );
+        let small = [desk()];
+        assert_eq!(
+            keys(outputs_offered(&config, with(&small), true)),
+            ["auto", "2160p", "1440p", "1080p"]
+        );
+        assert_eq!(
+            keys(outputs_offered(&config, with(&own), false)),
+            ["auto", "2160p", "1440p", "1080p"]
+        );
+        assert_eq!(
+            read_out(&choices(Setting::Output, &config, with(&own))),
+            [
+                "*auto | 2560x1600, the panel's own",
+                "2560x1600 | ",
+                "1920x1200 | ",
+                "3840x2160 | with bars",
+                "2560x1440 | with bars",
+                "1920x1080 | with bars",
+            ]
+        );
+        config.output = Output::Size(3440, 1440);
+        let listed = choices(Setting::Output, &config, with(&own));
+        assert_eq!(listed.len(), 7);
+        assert!(listed[6].current && listed[6].honoured);
+        assert_eq!(listed[6].shown.note_text(), "with bars");
+        config.output = Output::Auto;
+        let changes = step(Setting::Output, &mut config, with(&own), false);
+        assert_eq!(config.output, Output::Size(2560, 1600));
+        assert_eq!(
+            written(&changes),
+            [("output", Some(String::from("\"2560x1600\"")))]
+        );
+        let _ = step(Setting::Output, &mut config, with(&own), false);
+        assert_eq!(config.output, Output::Size(1920, 1200));
+        let _ = step(Setting::Output, &mut config, with(&own), false);
+        assert_eq!(config.output, Output::P2160);
+    }
+
+    /// On a Series S each upscaling mode shows the scene it draws from
+    /// 1920x1080 and its share of the pixels. DLAA shows the Series S's own
+    /// 1280x720. The laptop's default is DLSS Performance.
+    #[test]
+    fn a_series_s_reads_its_scenes() {
+        let mut config = config(PathBuf::from("home"));
+        config.console = Console::SeriesS;
+        let fetched = Context {
+            dlss: true,
+            ..laptop()
+        };
+        let listed = choices(Setting::Upscaling, &config, fetched);
+        assert_eq!(
+            read_out(&listed)[..7],
+            [
+                "*auto | DLSS Performance · 960x540 · 25% of the pixels",
+                "the game's own | as the console",
+                "DLAA | 1280x720 · the Series S's own",
+                "DLSS Quality | 1280x720 · 44% of the pixels",
+                "DLSS Balanced | 1104x624 · 33% of the pixels",
+                "DLSS Performance | 960x540 · 25% of the pixels",
+                "DLSS Ultra Performance | 640x360 · 11% of the pixels",
+            ]
+        );
+    }
+
+    /// Each choice of `listed` as its words and its note, a warning marked
+    /// with an exclamation mark.
+    fn warned_out(listed: &[Choice]) -> Vec<String> {
+        listed
+            .iter()
+            .map(|choice| {
+                let mark = if choice.shown.warning { "!" } else { "" };
+                format!(
+                    "{mark}{} | {}",
+                    choice.shown.value,
+                    choice.shown.note_text()
+                )
+            })
+            .collect()
+    }
+
+    /// A TV's refresh rates against the frames a second shown. At 30 a
+    /// second, 120, 60 and 30 Hz are even, 50 Hz needs variable refresh, and
+    /// 25 and 24 Hz drop frames (a warning). With DLSS frame generation at
+    /// 2x the display shows 60 a second, so 50 and 30 Hz drop frames too.
+    /// On an Intel-driven 100 Hz monitor whose last full-screen start went
+    /// through Windows, 100 Hz judders (a warning) and the note names the
+    /// 60 Hz it lists.
+    #[test]
+    fn refresh_rates_read_against_the_frames_shown() {
+        let tv = monitor(
+            MonitorId::new("Lounge 65", "TVS0001", "", None, "5&20b&0&UID9", false),
+            r"\\.\DISPLAY4",
+            RTX,
+            (0, 0),
+            &[
+                (3840, 2160, 120),
+                (3840, 2160, 60),
+                (3840, 2160, 50),
+                (3840, 2160, 30),
+                (3840, 2160, 25),
+                (3840, 2160, 24),
+            ],
+        );
+        let screens = [tv];
+        let mut set = config(PathBuf::from("home"));
+        assert_eq!(
+            warned_out(&choices(Setting::RefreshRate, &set, with(&screens))),
+            [
+                "auto | 120 Hz · even at 30 a second",
+                "120 Hz | even at 30 a second",
+                "60 Hz | even at 30 a second",
+                "50 Hz | wants variable refresh",
+                "30 Hz | even at 30 a second",
+                "!25 Hz | below 30: frames are dropped",
+                "!24 Hz | below 30: frames are dropped",
+            ]
+        );
+        set.graphics.upscaling = Some(Upscaling::Dlss(DlssMode::Performance));
+        set.graphics.frame_generation = FrameGeneration::Dlss2x;
+        let fetched = Context {
+            dlss: true,
+            ..with(&screens)
+        };
+        assert_eq!(
+            warned_out(&choices(Setting::RefreshRate, &set, fetched))[1..5],
+            [
+                "120 Hz | even at 60 a second",
+                "60 Hz | even at 60 a second",
+                "!50 Hz | below 60: frames are dropped",
+                "!30 Hz | below 60: frames are dropped",
+            ]
+        );
+        let office = monitor(
+            MonitorId::new(
+                "Office 34",
+                "OFC0034",
+                "B2C3D4E5",
+                None,
+                "5&20b&0&UID10",
+                false,
+            ),
+            r"\\.\DISPLAY5",
+            INTEL,
+            (0, 0),
+            &[(3440, 1440, 100), (3440, 1440, 60)],
+        );
+        let routes = Routes::default().with(Route {
+            monitor: key(&office.id),
+            card: String::from("Card B"),
+            direct: false,
+            same_card: true,
+            fills: true,
+        });
+        let desk = [office];
+        let composed = Context {
+            routes: Some(&routes),
+            ..with(&desk)
+        };
+        let plain = config(PathBuf::from("home"));
+        assert_eq!(
+            warned_out(&choices(Setting::RefreshRate, &plain, composed)),
+            [
+                "!auto | 100 Hz · judders here: no variable refresh · 60 Hz is even",
+                "!100 Hz | judders here: no variable refresh · 60 Hz is even",
+                "60 Hz | even at 30 a second",
+            ]
+        );
     }
 }

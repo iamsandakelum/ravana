@@ -226,6 +226,45 @@ fn constant_records() {
     assert_eq!(size_code(20_480).map(size_of_code), Some(20_480));
 }
 
+/// A constant view is recognised from its record's words alone, with the
+/// address and size that decoding gives. Records of other views name no
+/// constant view.
+#[test]
+fn constant_views_told_from_their_words() {
+    for (address, size) in [
+        (0_u64, 0_u64),
+        (0x200, 256),
+        (0x6ffe_b23f_0000, 16_383),
+        (0x4000, 131_072),
+    ] {
+        let (i, g) = record::words(Named::Constant { address, size }).unwrap_or_default();
+        let told = record::named_constant(i, g);
+        assert_eq!(told, Some((address, u32::try_from(size).unwrap())));
+        assert_eq!(
+            decode(i, g),
+            told.map(|(address, size)| TitleView::Constant { address, size })
+        );
+    }
+    for named in [
+        Named::Entry {
+            index: 7,
+            generation: 3,
+        },
+        Named::Placed {
+            address: 0x3_0000_0000,
+            pattern: 5,
+        },
+        Named::Token {
+            bits: 0x12_3400,
+            pattern: 9,
+        },
+        Named::Nothing,
+    ] {
+        let (i, g) = record::words(named).unwrap_or_default();
+        assert_eq!(record::named_constant(i, g), None, "{named:?}");
+    }
+}
+
 /// The words of a placed raw view of a buffer whose bytes nothing reads
 /// hold `noise`, its first element `first`, 13 elements, at `address`;
 /// words 12 to 15 hold `mark`.

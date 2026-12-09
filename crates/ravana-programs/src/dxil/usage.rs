@@ -284,7 +284,7 @@ impl Module {
     }
 
     /// The kind and flags an `annotateHandle` call with `arguments` gives.
-    fn properties_kind(&self, arguments: &[Value]) -> Option<i64> {
+    pub(super) fn properties_kind(&self, arguments: &[Value]) -> Option<i64> {
         let Some(&Value::Constant(at)) = arguments.get(2) else {
             return None;
         };

@@ -18,13 +18,13 @@ pub const FILE: &str = "routes.toml";
 /// How the routes file names the monitor `id`: its name and its maker and
 /// model, and a short hash of its identity, so each monitor keeps a name
 /// of its own while the file holds no serial number or connector. The PC's
-/// own panel is hashed without its port, which a laptop's MUX changes as
+/// own panel is hashed without its connector, which a laptop's MUX changes as
 /// it moves the panel between cards, so the panel keeps one name read on
 /// either card.
 pub fn key(id: &MonitorId) -> String {
     let mut lasting = id.clone();
     if lasting.built_in {
-        lasting.port.clear();
+        lasting.connector.clear();
     }
     let mut hash: u32 = 0x811C_9DC5;
     for byte in lasting.to_string().bytes() {
@@ -153,7 +153,7 @@ mod tests {
     /// its serial number or connector; twins told apart by those alone
     /// keep keys of their own, one monitor always gets the same key, and
     /// the PC's own panel keeps its key when the MUX gives it another
-    /// port.
+    /// connector.
     #[test]
     fn keys_name_monitors_without_their_serials() {
         let one = MonitorId::new("Studio 27", "ABC1234", "A1B2C3D4", None, "", false);
@@ -167,8 +167,9 @@ mod tests {
         assert_ne!(said, key(&twin));
         assert_ne!(said, key(&plugged));
         assert_eq!(said, key(&one.clone()));
-        let other_port = MonitorId::new("Studio 27", "ABC1234", "", None, "5&20b&0&UID8", false);
-        assert_ne!(key(&plugged), key(&other_port));
+        let other_connector =
+            MonitorId::new("Studio 27", "ABC1234", "", None, "5&20b&0&UID8", false);
+        assert_ne!(key(&plugged), key(&other_connector));
         let on_intel = MonitorId::new("Panel 16", "XYZ0F00", "", None, "4&10a&0&UID1", true);
         let on_rtx = MonitorId::new("Panel 16", "XYZ0F00", "", None, "4&20b&0&UID9", true);
         assert_eq!(key(&on_intel), key(&on_rtx));

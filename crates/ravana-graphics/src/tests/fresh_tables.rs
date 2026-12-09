@@ -346,3 +346,203 @@ fn tables_leave_what_they_show_with_their_list() {
     assert_eq!(back, (0, 0));
     assert_eq!((kept, after), (1, 0));
 }
+
+/// What a list asked for, without where it put it: refresh ranges, fill and
+/// copy addresses and sizes, and the number of uploads.
+type Asked = (Vec<(u8, u64, u64)>, usize);
+
+/// What `list` asked for.
+fn asked(list: &HostList) -> Asked {
+    let steps = list
+        .steps()
+        .iter()
+        .map(|step| match *step {
+            Step::Refresh { from, to, .. } => (0, from, to),
+            Step::Fill { from, length, .. } => (1, from, length),
+            Step::Copy { from, length, .. } => (2, from, length),
+            _ => (3, 0, 0),
+        })
+        .collect();
+    (steps, list.uploads().len())
+}
+
+/// Binds a three-entry table from title slot 2 of `views` three times on a
+/// new list: an unaligned constant buffer, a buffer view and an empty slot.
+/// Views are readied once per stamp, and records are read once when `once`
+/// is set. Before the third bind the list writes title memory at
+/// `written`. Returns whether each bind found the previous table, and what
+/// the list asked for.
+fn bind_three(
+    host: &crate::host::Host,
+    views: *mut c_void,
+    written: u64,
+    once: bool,
+) -> (Vec<bool>, Asked) {
+    crate::draw::tables::READY_TESTED.set(true);
+    crate::draw::tables::RECORDS_TESTED.set(once);
+    let state = unsafe { Object::<DescriptorHeap>::state(views) };
+    let plan = SlotPlan {
+        slot: 1,
+        cbv: true,
+        uav: false,
+        highest: 8,
+        entries: vec![
+            Entry {
+                offset: 0,
+                kind: ResourceKind::Cbv,
+            },
+            Entry {
+                offset: 8,
+                kind: ResourceKind::Srv,
+            },
+        ],
+        views: Vec::new(),
+        descriptors: vec![(0, 0), (1, 1), (2, 1)],
+    };
+    let table = Fresh {
+        handle: state.handle(2).unwrap() as u64,
+        count: 3,
+        plan: &plan,
+        selected: &[],
+        stores: false,
+    };
+    let title_heaps = [views.expose_provenance(), 0];
+    let mut list = HostList::fresh(host).unwrap();
+    let mut offsets = Vec::new();
+    for again in 0..3 {
+        if again == 2 {
+            list.defer_copy(written + 64, written, 16);
+        }
+        let mut card = CardHeaps {
+            host,
+            list: &mut list,
+            title: title_heaps,
+        };
+        offsets.push(card.fresh(&table).unwrap());
+    }
+    let found = offsets.windows(2).map(|pair| pair[0] == pair[1]).collect();
+    let told = asked(&list);
+    drop(list);
+    crate::draw::tables::RECORDS_TESTED.set(false);
+    crate::draw::tables::READY_TESTED.set(false);
+    (found, told)
+}
+
+/// With records read once, a table of an unaligned constant buffer, a
+/// buffer view and an empty slot binds as before. The list finds it again
+/// until it writes title memory, and asks for the same fills, refreshes and
+/// uploads.
+#[test]
+fn records_read_once_bind_as_before() {
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let views = view_heap(16);
+    let release: Count = unsafe { method(views, 0x10) };
+    let Some(host) = crate::host::host() else {
+        assert_eq!(unsafe { release(views) }, 0);
+        return;
+    };
+    let state = unsafe { Object::<DescriptorHeap>::state(views) };
+    let mut backing = vec![0_u8; 1024 + 256];
+    let title = title_on_256(&mut backing);
+    let start = title.as_mut_ptr().expose_provenance() as u64 + 16;
+    let words = [
+        u32::try_from(start & 0xFFFF_FFFF).unwrap(),
+        u32::try_from(start >> 32).unwrap(),
+        256,
+        0,
+    ];
+    unsafe {
+        constant(
+            std::ptr::null_mut(),
+            &raw const words,
+            state.handle(2).unwrap(),
+        );
+    }
+    let buffer = vec![0_u8; 8192];
+    let description = ResourceDescription {
+        dimension: 1,
+        width: 8192,
+        height: 1,
+        depth_or_array: 1,
+        mips: 1,
+        samples: 1,
+        layout: 1,
+        ..ResourceDescription::default()
+    };
+    let mut object = std::ptr::null_mut();
+    let created = unsafe {
+        create_at(
+            std::ptr::null_mut(),
+            buffer.as_ptr().expose_provenance() as u64,
+            &raw const description,
+            0,
+            std::ptr::null(),
+            &ID3D12Resource::IID,
+            &raw mut object,
+        )
+    };
+    assert_eq!(created, S_OK);
+    let typed: [u32; 10] = [41, 1, 0x1688, 0, 0, 0, 64, 0, 0, 0];
+    unsafe {
+        shader_resource(
+            std::ptr::null_mut(),
+            object,
+            &raw const typed,
+            state.handle(3).unwrap(),
+        );
+    }
+    let (found, told) = bind_three(host, views, start, false);
+    let once = bind_three(host, views, start, true);
+    let let_go: Count = unsafe { method(object, 0x10) };
+    assert_eq!(unsafe { let_go(object) }, 0);
+    assert_eq!(unsafe { release(views) }, 0);
+    drop(buffer);
+    drop(backing);
+    assert_eq!(found, [true, false]);
+    assert!(told.0.iter().any(|&(kind, _, _)| kind == 0), "{told:?}");
+    assert_eq!(
+        told.0.iter().filter(|&&(kind, _, _)| kind == 1).count(),
+        2,
+        "{told:?}"
+    );
+    assert_eq!(once, (found, told));
+}
+
+/// With by kind, a texture state change forgets texture views but keeps
+/// views that depend only on title memory. Any other change forgets all
+/// views, as every change does without by kind. A table stays ready across
+/// a texture state change only with by kind, and only when none of its
+/// views depends on textures.
+#[test]
+fn readied_views_stand_by_kind() {
+    use crate::descriptor::pc::Rests;
+    use crate::draw::tables::{Readied, stands};
+    let stamp = [1, 2, 3, 4];
+    let moved = [5, 2, 3, 4];
+    let written = [5, 6, 3, 4];
+    for by_kind in [false, true] {
+        let mut readied = Readied::default();
+        assert_eq!(readied.again(stamp, (10, false), by_kind), None);
+        readied.rests((10, false), Rests::Memory);
+        assert_eq!(readied.again(stamp, (20, false), by_kind), None);
+        assert_eq!(
+            readied.again(stamp, (10, false), by_kind),
+            Some(Rests::Memory)
+        );
+        assert_eq!(
+            readied.again(stamp, (20, false), by_kind),
+            Some(Rests::Textures)
+        );
+        let kept = by_kind.then_some(Rests::Memory);
+        assert_eq!(readied.again(moved, (10, false), by_kind), kept);
+        assert_eq!(readied.again(moved, (20, false), by_kind), None);
+        assert_eq!(readied.again(written, (10, false), by_kind), None);
+    }
+    assert!(stands(stamp, stamp, (true, false)));
+    assert!(stands(stamp, moved, (false, true)));
+    assert!(!stands(stamp, moved, (true, true)));
+    assert!(!stands(stamp, moved, (false, false)));
+    assert!(!stands(stamp, written, (false, true)));
+}

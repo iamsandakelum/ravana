@@ -540,7 +540,7 @@ impl<'a> Attempt<'a> {
         first: u32,
         need: Need,
     ) -> Result<dxil::Value, &'static str> {
-        let mut described = Self::described(need);
+        let mut described = self.coherent_described(Self::described(need));
         if matches!(need, Need::Raw { unordered: true }) && self.coherent_entry(load, first) {
             described[0] |= properties::GLOBALLY_COHERENT;
         }
@@ -575,6 +575,37 @@ impl<'a> Attempt<'a> {
         self.heap_handles.insert(key, handle);
         self.note_read(load, first, ViewNeed::of(need));
         Ok(handle)
+    }
+
+    /// A handle of its own for the size of the buffer whose descriptor a
+    /// load at `load` reads from its dword `first`, taken as `need`: made
+    /// in the current block, its index marked as differing between lanes
+    /// and clamped by a minimum the clean-up keeps apart, so no handle of
+    /// the buffer's loads takes the same index value. An AMD card's
+    /// compiler fails on a size query through the handle the loads take.
+    ///
+    /// # Errors
+    ///
+    /// As [`Attempt::heap_slot`].
+    pub(super) fn size_handle(
+        &mut self,
+        load: Site,
+        first: u32,
+        need: Need,
+    ) -> Result<dxil::Value, &'static str> {
+        let slot = self.heap_slot(load, first, Pick::Unreported)?;
+        let index = if self.host.raw_twins != 0 && matches!(need, Need::Raw { .. }) {
+            self.twin(slot.index)
+        } else {
+            slot.index
+        };
+        let access = HeapAccess {
+            sampler: false,
+            non_uniform: true,
+            properties: Self::described(need),
+            bounded: false,
+        };
+        Ok(self.out.heap_apart(self.current, index, access))
     }
 
     /// Notes, for a check that runs the program on made-up views, the view
@@ -720,6 +751,17 @@ impl<'a> Attempt<'a> {
             address.base,
             address.offset.checked_add(first.checked_mul(4)?)?,
         ))
+    }
+
+    /// `described`, a heap handle's resource properties, globally coherent
+    /// where they name a view for writing and the program takes every such
+    /// view so, as an AMD card's compute program writing memory, meeting at
+    /// a barrier and reading memory takes them.
+    pub(super) const fn coherent_described(&self, mut described: [u32; 2]) -> [u32; 2] {
+        if self.out.coherent_views && described[0] & properties::WRITABLE != 0 {
+            described[0] |= properties::GLOBALLY_COHERENT;
+        }
+        described
     }
 
     /// The resource properties a heap handle declares for an access

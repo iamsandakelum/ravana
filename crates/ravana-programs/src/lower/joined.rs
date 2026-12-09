@@ -88,7 +88,7 @@ impl<'a> Attempt<'a> {
         need: Need,
     ) -> Result<dxil::Value, &'static str> {
         self.note_choices(source, ViewNeed::of(need), 0);
-        let described = Self::described(need);
+        let described = self.coherent_described(Self::described(need));
         let index = self.source_index(source, false, 0)?;
         let non_uniform = per_lane(source, &self.trace.waterfall.loads);
         if let Need::Texture { ordered: true, .. } = need {
