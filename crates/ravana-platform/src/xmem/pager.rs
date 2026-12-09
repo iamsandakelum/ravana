@@ -422,6 +422,7 @@ pub fn open(base: usize, len: usize, pool: u64) {
     if !SPEAKING.swap(true, Ordering::Relaxed) {
         ravana_graphics::output::meter::add_speaker(speak);
     }
+    ravana_sys::named::name_base(base, "streamed_arena");
     tracing::info!(target: "xmem", base = format_args!("{base:#x}"), bytes = pages * arena::PAGE, "streamed memory comes from one arena of plain memory, both of the streaming pager's windows");
 }
 

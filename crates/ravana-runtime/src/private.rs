@@ -10,9 +10,12 @@
 //! alive; its D3D12 memory in the PC's memory the card reads; the streamed
 //! arena; the pooled lists, whose allocators keep their largest list's
 //! memory; and the largest private allocations outside the title's
-//! reservations by their start, where what none of these names lies, the
-//! driver's and the libraries' own. The title's own committed memory, what
-//! a console counts as its use, is handed to its budget's answer.
+//! reservations by their start, each with the name Ravana gave it where it
+//! gave one: its streamed arena, its heap's arenas, found by allocations
+//! made to look, and its kept heaps in the PC's memory. What none of these
+//! names lies there is the driver's and the libraries' own. The title's own
+//! committed memory, what a console counts as its use, is handed to its
+//! budget's answer.
 
 use std::time::Duration;
 
@@ -22,6 +25,12 @@ const EVERY: Duration = Duration::from_secs(10);
 /// The private allocations outside the title's reservations the line
 /// names, the largest.
 const LARGEST: usize = 8;
+
+/// The sizes of the blocks the line's look takes from Ravana's heap and
+/// gives back at once, so the allocations holding them are named as the
+/// heap's: small, middling and large blocks come from different parts of
+/// it.
+const PROBES: [usize; 3] = [64, 64 << 10, 4 << 20];
 
 /// What the walk found committed, in bytes.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -71,18 +80,31 @@ fn walk() -> Walked {
 }
 
 /// The largest allocations as the line tells them: each start and its
-/// mebibytes.
+/// mebibytes, then the name Ravana gave it, where it gave one.
 fn told(largest: &[(usize, u64)]) -> String {
     largest
         .iter()
-        .map(|&(base, bytes)| format!("{base:#x}:{}", bytes >> 20))
+        .map(|&(base, bytes)| match ravana_sys::named::name_of(base) {
+            Some(name) => format!("{base:#x}:{}={name}", bytes >> 20),
+            None => format!("{base:#x}:{}", bytes >> 20),
+        })
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+/// Takes a block of each of [`PROBES`] from Ravana's heap and names the
+/// allocation holding it as the heap's.
+fn name_heap() {
+    for size in PROBES {
+        let block = vec![0_u8; size];
+        ravana_sys::named::name_holder(block.as_ptr().addr(), "ravana_heap");
+    }
 }
 
 /// One look: the walk, the counts beside it, the title's own memory handed
 /// to its budget's answer, and the line.
 fn look_and_tell() {
+    name_heap();
     let process = ravana_sys::memory::process();
     let walked = walk();
     ravana_platform::xmem::budget::set_title_own(
