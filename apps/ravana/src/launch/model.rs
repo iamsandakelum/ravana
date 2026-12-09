@@ -31,7 +31,7 @@ pub(crate) enum Row {
 impl Row {
     /// Every row, top to bottom: the settings, then the BCPack tables, as a
     /// start needs them, then the downloads.
-    pub(crate) const ALL: [Self; 21] = [
+    pub(crate) const ALL: [Self; 22] = [
         Self::Setting(Setting::Preset),
         Self::Setting(Setting::Upscaling),
         Self::Setting(Setting::DlssModel),
@@ -44,6 +44,7 @@ impl Row {
         Self::Setting(Setting::Resolution),
         Self::Setting(Setting::RefreshRate),
         Self::Setting(Setting::Output),
+        Self::Setting(Setting::Hud),
         Self::Setting(Setting::Textures),
         Self::Setting(Setting::CardMemory),
         Self::Setting(Setting::DarkAreas),
@@ -258,6 +259,7 @@ pub(crate) mod tests {
     use ravana_core::display::{DisplayMode, FrameRate, Vrr};
     use ravana_core::graphics::Graphics;
     use ravana_core::monitor::{Mode, Monitor, MonitorId};
+    use ravana_core::output::Hud;
     use ravana_core::settings::Change;
     use ravana_core::{Config, Console, Output};
 
@@ -277,6 +279,7 @@ pub(crate) mod tests {
             source: None,
             console: Console::SeriesX,
             output: Output::Auto,
+            hud: Hud::Wide,
             graphics: Graphics::default(),
             display: DisplayMode::Fullscreen,
             monitor: None,
@@ -477,7 +480,7 @@ pub(crate) mod tests {
             assert_eq!(step(row, &mut config, at, true), NONE, "{row:?}");
         }
         assert_eq!(config, before);
-        assert_eq!(reset(&mut config).len(), 16);
+        assert_eq!(reset(&mut config).len(), 17);
     }
 
     /// The BCPack tables' row reads ready with what they are once they are

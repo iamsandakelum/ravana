@@ -1,6 +1,6 @@
 //! Configuration: the game directory, Ravana's home with its cache, data and
-//! logs, the console a run imitates, the output the game makes, how its
-//! window is shown, the monitor it goes on with the mode asked of it, how
+//! logs, the console a run imitates, the output the game makes and where its
+//! menus and HUD go on it, how its window is shown, the monitor it goes on with the mode asked of it, how
 //! often it makes a frame, and whether pipelines are built before it starts.
 
 use std::collections::BTreeMap;
@@ -14,7 +14,7 @@ use crate::display::{DisplayMode, FrameRate, Vrr};
 use crate::graphics::Graphics;
 use crate::guard;
 use crate::monitor::{Resolution, Wanted};
-use crate::output::Output;
+use crate::output::{Hud, Output};
 use crate::{CoreError, CoreResult};
 
 /// Values given on the command line, which take precedence over everything.
@@ -73,6 +73,8 @@ pub struct Config {
     pub console: Console,
     /// The output the game makes its picture at.
     pub output: Output,
+    /// Where the menus and HUD go on an output of another shape than 16:9.
+    pub hud: Hud,
     /// The `[graphics]` settings.
     pub graphics: Graphics,
     /// How the game's window is shown.
@@ -126,6 +128,8 @@ struct FileGame {
     console: Option<Console>,
     /// The output the game makes its picture at.
     output: Option<Output>,
+    /// Where the menus and HUD go on an output of another shape than 16:9.
+    hud: Option<Hud>,
     /// How the game's window is shown.
     display: Option<DisplayMode>,
     /// The monitor the game goes on.
@@ -313,6 +317,7 @@ impl Config {
             source,
             console,
             output,
+            hud: game.hud.unwrap_or_default(),
             graphics,
             display: game.display.unwrap_or_default(),
             monitor,
@@ -533,7 +538,7 @@ mod tests {
     use crate::display::{DisplayMode, FrameRate, Vrr};
     use crate::graphics::Graphics;
     use crate::monitor::{Mode, Monitor, MonitorId, Resolution, Wanted, resolve};
-    use crate::output::Output;
+    use crate::output::{Hud, Output};
     use crate::settings::quoted;
 
     /// An environment with only `LOCALAPPDATA` set.
@@ -595,6 +600,7 @@ mod tests {
             game: FileGame {
                 console: Some(Console::SeriesS),
                 output: Some(Output::P1080),
+                hud: Some(Hud::Console),
                 display: Some(DisplayMode::Windowed),
                 monitor: None,
                 resolution: None,
@@ -625,22 +631,24 @@ mod tests {
         assert_eq!(config.source, Some(PathBuf::from("ravana.toml")));
         assert_eq!(config.console, Console::SeriesS);
         assert_eq!(config.output, Output::P1440);
+        assert_eq!(config.hud, Hud::Console);
         assert_eq!(config.display, DisplayMode::Windowed);
         assert_eq!(config.frame_rate, FrameRate::Sixty);
         assert!(!config.warm);
     }
 
     /// Without a file the window is fullscreen, the game keeps its own
-    /// pace and pipelines are built before play; the file's `[game]` and
-    /// `[play]` change them, and refuse what they do not know.
+    /// pace, the HUD goes wide and pipelines are built before play; the
+    /// file's `[game]` and `[play]` change them, and refuse what they do not
+    /// know.
     #[test]
     fn play_settings() {
         let config = Config::resolve(&ConfigOverrides::default(), None, local_app_data).unwrap();
         assert_eq!(config.display, DisplayMode::Fullscreen);
         assert_eq!(config.frame_rate, FrameRate::Thirty);
+        assert_eq!(config.hud, Hud::Wide);
         assert!(config.warm);
-        let text =
-            "[game]\ndisplay = \"borderless\"\nframe_rate = \"unlimited\"\n[play]\nwarm = false\n";
+        let text = "[game]\ndisplay = \"borderless\"\nframe_rate = \"unlimited\"\nhud = \"16:9\"\n[play]\nwarm = false\n";
         let parsed = toml::from_str::<FileConfig>(text).unwrap();
         let config = Config::resolve(
             &ConfigOverrides::default(),
@@ -650,11 +658,13 @@ mod tests {
         .unwrap();
         assert_eq!(config.display, DisplayMode::Borderless);
         assert_eq!(config.frame_rate, FrameRate::Unlimited);
+        assert_eq!(config.hud, Hud::Console);
         assert!(!config.warm);
         for refused in [
             "[play]\nwarm = \"no\"\n",
             "[play]\nfast = true\n",
             "[game]\nframe_rate = 45\n",
+            "[game]\nhud = \"21:9\"\n",
         ] {
             assert!(toml::from_str::<FileConfig>(refused).is_err(), "{refused}");
         }
