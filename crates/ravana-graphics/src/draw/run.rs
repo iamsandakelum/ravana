@@ -1792,7 +1792,8 @@ type Watched = (Option<Watch>, Vec<Arc<PcTexture>>);
 
 /// Binds `made` for `call` on `pc` as [`bind_call`] does, noting the
 /// copies it names when the call of the title's `pipeline` is watched:
-/// the watch with them; none when the call cannot be bound.
+/// the watch with them; none when the call cannot be bound. A bound call
+/// gets the full barrier `RAVANA_BARRIER_EVERY` puts before it, if any.
 fn bind_watched(
     host: &Host,
     pc: &mut HostList,
@@ -1804,6 +1805,9 @@ fn bind_watched(
     let call = words.0;
     let bound = bind_call(host, pc, (state, heaps), made, words);
     let named = watched_copies(pc, watch.as_ref(), call == Call::Dispatch);
+    if bound {
+        super::barrier_every::before(host, pc, call, made);
+    }
     bound.then_some((watch, named))
 }
 
@@ -2538,13 +2542,22 @@ unsafe fn run_indirect(
 /// Whether the indirect execution of one record of `kind` at title
 /// `arguments`, with no count and not folded, by the title's `pipeline`,
 /// may run together with others, `RAVANA_CLAMP_RUNS`: its record is
-/// clamped by the list's pass of many, not run as made, and no capture
-/// watches its pipeline.
+/// clamped by the list's pass of many, not run as made, no capture
+/// watches its pipeline, and `RAVANA_BARRIER_EVERY` puts no barrier before
+/// it.
 fn runs_take(pipeline: &Pipeline, kind: u32, arguments: u64) -> bool {
     super::runs::on()
         && super::batch::TOGETHER.on()
         && !runs_as_made(kind, arguments)
         && crate::output::capture::at::watched(pipeline).is_none()
+        && !super::barrier_every::stands_before(
+            call_of(kind),
+            pipeline
+                .record()
+                .stages()
+                .iter()
+                .map(|shader| shader.short.as_str()),
+        )
 }
 
 /// Whether the execution of one record of `kind` at title `arguments`, with

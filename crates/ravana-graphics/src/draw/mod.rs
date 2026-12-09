@@ -17,13 +17,14 @@
 //! no structure is built for them, the tessellation pass's mesh records
 //! made whole, the console's quad sample mask, which fades levels of
 //! detail into each other, runs of indirect executions of one pipeline
-//! recorded as one, the readout of the game's interface composite, and
-//! what a PC list was given last of the bind state, so a bind sends only
-//! what changed.
+//! recorded as one, the readout of the game's interface composite, what a
+//! PC list was given last of the bind state, so a bind sends only what
+//! changed, and a full barrier before the title's calls for diagnosis.
 
 pub mod away;
 pub mod backlog;
 pub mod bake;
+pub mod barrier_every;
 pub mod batch;
 pub mod binder;
 pub mod buffers;
