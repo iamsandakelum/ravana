@@ -152,7 +152,7 @@ fn halves_reduce_their_console_waves() {
 /// of 16 by DPP shifts right of 1, 2, 4 and 8 with bound control, then each
 /// row's lanes given the rows below by lane reads, `EXEC` narrowed to row 1,
 /// to row 3, then to the upper 32 lanes; the lane's own value taken off.
-fn prefix_sums(value: u32) -> Vec<u32> {
+pub(super) fn prefix_sums(value: u32) -> Vec<u32> {
     let mut words = vec![sop1("s_or_saveexec_b64", SAVED, MINUS_ONE)];
     words.extend(vop3_three(
         "v_cndmask_b32",
