@@ -40,6 +40,45 @@ const fn on_grid(side: u32) -> u32 {
     }
 }
 
+/// `RAVANA_SCENE_CAP`, on unless 0: on an output of more pixels than the
+/// console's scene, the game's own upscaler draws no more than it.
+static SCENE_CAP: Flag = Flag::new("RAVANA_SCENE_CAP", Rule::OnUnlessZero);
+
+/// Whether the game's own upscaler draws no more pixels than the console's
+/// scene on a larger output: unless `RAVANA_SCENE_CAP=0`.
+pub fn scene_capped() -> bool {
+    SCENE_CAP.on()
+}
+
+/// The scene a Series X draws behind its own 2160p output, 2560 by 1440.
+pub const CONSOLE_SCENE: (u32, u32) = (2560, 1440);
+
+/// The Series X's own output, 3840 by 2160, whose scene the game draws at
+/// two thirds of each side.
+const CONSOLE_OUTPUT: (u32, u32) = (3840, 2160);
+
+/// The scene the game's own upscaler draws on a Series X for an output of
+/// `output` pixels, where it is smaller than the output: at 2160p the
+/// console's own, and, while `capped`, on any output of more pixels than
+/// the console's scene, each side times the share that keeps the console's
+/// pixel count, in 32-bit floats and truncated as the game works its scene
+/// out; none where it draws all of the output.
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "a share from 0 to 1 keeps its value as a float of 32 bits, and a side times it truncates to a side no longer"
+)]
+pub fn own_scene(output: (u32, u32), capped: bool) -> Option<(u32, u32)> {
+    let console = f64::from(CONSOLE_SCENE.0) * f64::from(CONSOLE_SCENE.1);
+    let pixels = f64::from(output.0) * f64::from(output.1);
+    if pixels <= console || !(capped || output == CONSOLE_OUTPUT) {
+        return None;
+    }
+    let share = (console / pixels).sqrt() as f32;
+    let side = |length: u32| (f32::from(u16::try_from(length).unwrap_or(u16::MAX)) * share) as u32;
+    Some((side(output.0), side(output.1)))
+}
+
 /// The fewest gigabytes [`VramLimit::Gigabytes`] takes.
 pub(crate) const VRAM_LIMIT_LEAST: u32 = 6;
 
@@ -1111,8 +1150,9 @@ impl Graphics {
 #[cfg(test)]
 mod tests {
     use super::{
-        DlssMode, DlssModel, FrameGeneration, FrameKind, FsrMode, Graphics, RayTracing, RtxSeries,
-        Sharpening, TextureDetail, Upscaling, VramLimit, auto_upscaling, on_grid, small_card,
+        CONSOLE_SCENE, DlssMode, DlssModel, FrameGeneration, FrameKind, FsrMode, Graphics,
+        RayTracing, RtxSeries, Sharpening, TextureDetail, Upscaling, VramLimit, auto_upscaling,
+        on_grid, own_scene, small_card,
     };
 
     /// Limits parse from `auto` and numbers of gigabytes in range only.
@@ -1623,6 +1663,23 @@ mod tests {
         assert_eq!(on_grid(835), 832);
         assert_eq!(on_grid(848), 848);
         assert_eq!(on_grid(9), 9);
+    }
+
+    /// The game's own upscaler draws the console's 2560x1440 at 2160p
+    /// whether capped or not, and while capped no more pixels than that on
+    /// a larger output: 2428x1517 on the laptop's 2560x1600, 2967x1242 at
+    /// 3440x1440 and 3620x1018 at 5120x1440; uncapped, or on an output no
+    /// larger than the console's scene, it draws all of the output.
+    #[test]
+    fn the_game_draws_its_own_scene() {
+        assert_eq!(own_scene((3840, 2160), false), Some(CONSOLE_SCENE));
+        assert_eq!(own_scene((3840, 2160), true), Some(CONSOLE_SCENE));
+        assert_eq!(own_scene((2560, 1600), true), Some((2428, 1517)));
+        assert_eq!(own_scene((3440, 1440), true), Some((2967, 1242)));
+        assert_eq!(own_scene((5120, 1440), true), Some((3620, 1018)));
+        assert_eq!(own_scene((2560, 1600), false), None);
+        assert_eq!(own_scene((2560, 1440), true), None);
+        assert_eq!(own_scene((2560, 1080), true), None);
     }
 
     /// Spec 15 3.6.2's quality modes: DLAA and FSR's native anti-aliasing

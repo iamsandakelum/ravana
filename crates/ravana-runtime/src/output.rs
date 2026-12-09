@@ -43,10 +43,6 @@ static OUTPUT: Text = Text::new("RAVANA_OUTPUT");
 /// other than 16:9: `RAVANA_VIEW_SHAPE`, on unless 0.
 static VIEW_SHAPE: Flag = Flag::new("RAVANA_VIEW_SHAPE", Rule::OnUnlessZero);
 
-/// Whether the game's own upscaler draws no more pixels than the console's
-/// scene on a larger output: `RAVANA_SCENE_CAP`, on unless 0.
-static SCENE_CAP: Flag = Flag::new("RAVANA_SCENE_CAP", Rule::OnUnlessZero);
-
 /// Whether the menus and HUD are laid out on a stage of the output's
 /// shape: `RAVANA_HUD_SHAPE`, on unless 0, which keeps the console's.
 static HUD_SHAPE: Flag = Flag::new("RAVANA_HUD_SHAPE", Rule::OnUnlessZero);
@@ -71,7 +67,7 @@ pub(crate) fn apply(image: LoadedImage, console: Console) {
         buffers: buffers(saved.as_deref()),
         scene: scene(
             ravana_graphics::effective::effective().upscaling.runs,
-            SCENE_CAP.on(),
+            ravana_core::graphics::scene_capped(),
         ),
         view_shape: VIEW_SHAPE.on(),
         hud_shape: HUD_SHAPE.on(),
@@ -188,7 +184,7 @@ mod tests {
     use ravana_core::Output;
     use ravana_core::graphics::{DlssMode, FsrMode, Upscaling};
     use ravana_title::identity::KNOWN_BUILDS;
-    use ravana_title::output::{Request, Scene, patches, takes};
+    use ravana_title::output::{Request, Scene, patches, scene_scale, takes};
     use ravana_title::upscaler::{changes, dlss_bias, holds};
     use windows::Win32::System::Diagnostics::Debug::FlushInstructionCache;
     use windows::Win32::System::Memory::{
@@ -398,6 +394,39 @@ mod tests {
                     "{width}x{height}"
                 );
             }
+        }
+    }
+
+    /// The scene the launch screen says the game's own upscaler draws is
+    /// the title's share of each side, truncated, at every output it caps,
+    /// and none where the title draws all of it: both work it out from the
+    /// console's scene alike.
+    #[test]
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "a side times a share of at most 1 truncates to a side no longer"
+    )]
+    fn the_launch_screen_and_the_title_draw_one_scene() {
+        for size in [
+            (2560, 1600),
+            (3440, 1440),
+            (5120, 1440),
+            (3840, 2160),
+            (3456, 2160),
+            (2560, 1080),
+            (2560, 1440),
+        ] {
+            let share = scene_scale(size, Scene::Capped);
+            let drawn = (share < 1.0).then(|| {
+                let side = |length: u32| (f32::from(u16::try_from(length).unwrap()) * share) as u32;
+                (side(size.0), side(size.1))
+            });
+            assert_eq!(
+                ravana_core::graphics::own_scene(size, true),
+                drawn,
+                "{size:?}"
+            );
         }
     }
 }
