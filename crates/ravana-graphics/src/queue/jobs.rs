@@ -195,8 +195,7 @@ enum Count {
     OnMaps,
     /// Microseconds it spent setting fences.
     OnSignals,
-    /// Microseconds the calls putting lists on the queue that draws spent
-    /// inside the queue's call.
+    /// Microseconds spent inside `ExecuteCommandLists`.
     Executing,
 }
 
@@ -208,8 +207,7 @@ pub fn note_queue_call() {
     COUNTED[Count::QueueCalls as usize].fetch_add(1, Ordering::Relaxed);
 }
 
-/// Counts `spent`, the time a call that put lists on the queue that draws
-/// spent inside the queue's call, for the line.
+/// Adds `spent`, the time one call spent inside `ExecuteCommandLists`.
 pub fn note_execute(spent: std::time::Duration) {
     COUNTED[Count::Executing as usize].fetch_add(
         u64::try_from(spent.as_micros()).unwrap_or(u64::MAX),
@@ -1029,10 +1027,10 @@ pub(crate) fn drain() {
 /// title's threads waited for room, at presents and in drains, the
 /// drains, the waits passed at presents, and the submissions prepared
 /// alone, those others were joined to and those joined to them, of those
-/// the ones of another queue than their group's first, and the calls
-/// putting lists on the queue that draws with their time inside the
-/// queue's call; the depth and the times, and the calls' time, handed to
-/// Ravana's extended figures while they show; nothing when nothing went.
+/// the ones of another queue than their group's first, the depth and the
+/// times handed to Ravana's extended figures while they show; nothing when
+/// nothing went. It also logs the time spent inside `ExecuteCommandLists`
+/// and sends it to the overlay.
 #[expect(
     clippy::cast_precision_loss,
     reason = "a second's counts and microseconds are far below 2^52"

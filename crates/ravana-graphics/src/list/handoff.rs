@@ -128,24 +128,25 @@ fn speak_clearing(frames: u64, _long: bool) {
     tracing::info!(target: "host", room_and_levels_ms = ms(0), card_copies_ms = ms(1), reach_ms = ms(2), touches_ms = ms(3), steps_ms = ms(4), "clearing the way, a frame, waits for flights within included: the staging room and the levels settled, the refreshes against the card's copies, the reach, what flights or the card alone hold, and the steps on the card planned and recorded");
 }
 
-/// Since its line last spoke: the microseconds the lead-ins spent staging
-/// their uploads and recording their lists, the lead-in lists made, the
-/// lists that might have had one, the uploads to stage, those one batched
-/// question to the write log answered for, the lists whose lead-in went
-/// into the one their part shares, the lists left out of their queue
-/// call as they recorded nothing but state; and the lists submissions put
-/// on the queue and the calls that put them there.
-static LEAD_INS: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
+/// Lead-in counters since the line last spoke. In order: microseconds
+/// staging uploads, microseconds recording lists, lead-in lists made,
+/// lists that could have had one, uploads to stage, uploads answered by
+/// one batched write-log query, lead-ins joined into a shared list,
+/// state-only lists left out, lists queued, queue calls, and lead-ins that
+/// started a new shared list.
+static LEAD_INS: [AtomicU64; 11] = [const { AtomicU64::new(0) }; 11];
 
 /// Whether the lead-ins' line was given to the meter.
 static LEAD_INS_SPEAKING: AtomicBool = AtomicBool::new(false);
 
-/// Adds a submission's lead-ins: the time `(staging, recording)` took and
-/// `(made, lists, joined)`, the lead-in lists made of the lists and the
-/// lists whose lead-in went into the one their part shares.
+/// Adds one submission's lead-in counts. `(staging, recording)` is the
+/// time spent. `(made, lists, joined)` counts the lead-in lists made, the
+/// lists that could have had one, and the lead-ins joined into a shared
+/// list. `again` counts the lead-ins that started a new shared list.
 fn lead_ins_spent(
     (staging, recording): (std::time::Duration, std::time::Duration),
     (made, lists, joined): (usize, usize, usize),
+    again: usize,
 ) {
     if !LEAD_INS_SPEAKING.swap(true, Ordering::Relaxed) {
         crate::output::meter::add_speaker(speak_lead_ins);
@@ -156,8 +157,11 @@ fn lead_ins_spent(
     LEAD_INS[2].fetch_add(u64::try_from(made).unwrap_or(0), Ordering::Relaxed);
     LEAD_INS[3].fetch_add(u64::try_from(lists).unwrap_or(0), Ordering::Relaxed);
     LEAD_INS[6].fetch_add(u64::try_from(joined).unwrap_or(0), Ordering::Relaxed);
+    LEAD_INS[10].fetch_add(u64::try_from(again).unwrap_or(0), Ordering::Relaxed);
     #[cfg(test)]
     LAST_LEAD_INS.with(|last| last.set((made, lists, joined)));
+    #[cfg(test)]
+    LAST_AGAIN.with(|last| last.set(again));
 }
 
 #[cfg(test)]
@@ -169,6 +173,17 @@ thread_local! {
     /// The lists the last submission this thread ran left out of its queue
     /// call as they recorded nothing but state.
     static LAST_STATE_ONLY: Cell<usize> = const { Cell::new(0) };
+
+    /// The lead-ins of the last submission this thread ran that started a
+    /// new shared list.
+    static LAST_AGAIN: Cell<usize> = const { Cell::new(0) };
+}
+
+/// The lead-ins of the last submission this thread ran that started a new
+/// shared list.
+#[cfg(test)]
+pub(crate) fn last_again() -> usize {
+    LAST_AGAIN.with(Cell::get)
 }
 
 /// Adds `count` lists a submission left out of its queue call as they
@@ -201,28 +216,21 @@ fn staging_asked(uploads: usize, batched: usize) {
     LEAD_INS[5].fetch_add(u64::try_from(batched).unwrap_or(0), Ordering::Relaxed);
 }
 
-/// Counts the queue call of a submission's run that put `lists` lists on
-/// the queue.
+/// Counts one queue call of a submission and the `lists` it queued.
 fn queue_call_counted(lists: usize) {
     LEAD_INS[8].fetch_add(u64::try_from(lists).unwrap_or(0), Ordering::Relaxed);
     LEAD_INS[9].fetch_add(1, Ordering::Relaxed);
 }
 
-/// Tells once a meter second, a frame of `frames`, the milliseconds the
-/// lead-ins spent staging and recording, the lead-in lists made of the
-/// lists that might have had one, the uploads to stage with those one
-/// batched question answered for, the lists whose lead-in went into the
-/// one their part shares, the lists left out of their queue call as they
-/// recorded nothing but state, and the lists the submissions put on the
-/// queue with the calls that put them there, when there were any; the
-/// lists by kind and the calls handed to Ravana's panels too while one
-/// shows.
+/// Logs the lead-in counters once per meter second, per frame of
+/// `frames`, when there were any. Sends the queued lists and queue calls
+/// to the overlay while it shows.
 #[expect(
     clippy::cast_precision_loss,
     reason = "a second's counts are far below 2^52"
 )]
 fn speak_lead_ins(frames: u64, _long: bool) {
-    let counts: [u64; 10] = std::array::from_fn(|at| LEAD_INS[at].swap(0, Ordering::Relaxed));
+    let counts: [u64; 11] = std::array::from_fn(|at| LEAD_INS[at].swap(0, Ordering::Relaxed));
     if counts[3] == 0 {
         return;
     }
@@ -231,12 +239,11 @@ fn speak_lead_ins(frames: u64, _long: bool) {
     crate::output::overlay::queued_second((each(8), each(3) - each(7), each(2)), each(9));
     let ms = |at: usize| format!("{:.1}", each(at) / 1000.0);
     let per = |at: usize| format!("{:.1}", each(at));
-    tracing::info!(target: "host", staging_ms = ms(0), recording_ms = ms(1), made = per(2), lists = per(3), uploads = per(4), batched = per(5), joined = per(6), state_only = per(7), queued = per(8), queue_calls = per(9), "the lead-ins, a frame: staging their uploads, recording their lists, the lead-in lists made of the lists that might have had one, the uploads with those one batched question to the write log answered for, the lists whose lead-in went into the one their part shares, and the lists left out of their queue call as they recorded nothing but state; the lists the submissions put on the queue, title lists, lead-ins and Ravana's own before and after them, with the calls that put them there");
+    tracing::info!(target: "host", staging_ms = ms(0), recording_ms = ms(1), made = per(2), lists = per(3), uploads = per(4), batched = per(5), joined = per(6), state_only = per(7), queued = per(8), queue_calls = per(9), again = per(10), "lead-ins per frame: staging and recording time, lead-in lists made, lists that could have had one, uploads, uploads answered by one batched write-log query, lead-ins joined into a shared list, state-only lists left out, lists queued (title lists, lead-ins and Ravana's own lists), queue calls, and lead-ins that started a new shared list (RAVANA_LEAD_INS_AGAIN)");
 }
 
-/// Puts `lists` of a submission's run on `host`'s queue `which` behind
-/// `after`, as [`Host::queue_lists_on`] does, the lists and the call
-/// counted for the lead-ins' line.
+/// Queues `lists` on `host`'s queue `which` after `after`, like
+/// [`Host::queue_lists_on`], and counts the call and its lists.
 fn queue_counted(
     host: &Host,
     which: HostQueue,
@@ -463,6 +470,14 @@ static LEAD_REFUSED_SAID: AtomicBool = AtomicBool::new(false);
 /// unless 0.
 static JOIN_LEAD_INS: ravana_core::switches::Flag = ravana_core::switches::Flag::new(
     "RAVANA_JOIN_LEAD_INS",
+    ravana_core::switches::Rule::OnUnlessZero,
+);
+
+/// Whether a lead-in that cannot join the shared lead-in starts a new
+/// shared list in front of its own list. Later lead-ins can join that
+/// list. `RAVANA_LEAD_INS_AGAIN`, on unless 0.
+static LEAD_INS_AGAIN: ravana_core::switches::Flag = ravana_core::switches::Flag::new(
+    "RAVANA_LEAD_INS_AGAIN",
     ravana_core::switches::Rule::OnUnlessZero,
 );
 
@@ -1043,9 +1058,10 @@ impl Run {
         let recording = Instant::now();
         let joining = joins_lead_ins();
         let whole = joining && lead_ins_whole();
+        let again = joining && LEAD_INS_AGAIN.on();
         let leaving = STATE_LISTS_OUT.on();
         let mut shared = Shared::at(0);
-        let (mut leads, mut joined, mut state_only) = (0, 0, 0);
+        let (mut leads, mut joined, mut began, mut state_only) = (0, 0, 0, 0);
         for (&(position, side), staged) in placed.iter().zip(staged) {
             if parts.contains(&position) {
                 if !whole {
@@ -1056,7 +1072,14 @@ impl Run {
                 made.cuts.push(made.lists.len());
             }
             let needs = Needs::of(side, staged);
-            let joins = joining && shared.takes(side, &needs);
+            let mut joins = joining && shared.takes(side, &needs);
+            let anew = again && !joins && !needs.is_empty();
+            if anew {
+                let ended = std::mem::replace(&mut shared, Shared::at(0));
+                leads += ended.finish(&mut made);
+                shared.at = made.lists.len();
+                joins = true;
+            }
             if joining {
                 shared.name(side, &needs);
             }
@@ -1071,6 +1094,7 @@ impl Run {
                     made.leads.push(*lead);
                     leads += 1;
                 }
+                Lead::Joined if anew => began += 1,
                 Lead::Joined => joined += 1,
                 Lead::Unneeded => {}
                 Lead::LeftOut => continue,
@@ -1082,16 +1106,11 @@ impl Run {
             made.lists.push(side.command_list());
         }
         state_only_left_out(state_only);
-        let last = shared.finish(&mut made);
-        if whole && last > 0 {
-            for cut in &mut made.cuts {
-                *cut += last;
-            }
-        }
-        leads += last;
+        leads += shared.finish(&mut made);
         lead_ins_spent(
             (recording - staging, recording.elapsed()),
             (leads, placed.len(), joined),
+            began,
         );
         self.sent_with(&mut made.leads);
         made
@@ -2492,12 +2511,14 @@ impl Shared {
         Lead::Joined
     }
 
-    /// Records its lists' moves and closes it, when a lead-in went into it,
-    /// and puts it in front of the part's first list among `made`'s lists,
-    /// with the copies whose first upload it carries: the lead-in lists
-    /// made, 1 or 0. A list the card refuses to close ends the run, as the
-    /// copies it was to move are known in the states its lists take them
-    /// in.
+    /// Closes the shared list if a lead-in went into it, and returns how
+    /// many lead-in lists it made, 0 or 1. It records the moves of its
+    /// lists' copies first. The list goes in front of the first list whose
+    /// lead-in it holds, in `made`, with the copies whose first upload it
+    /// carries. A queue call that starts at that place starts with it, and
+    /// later queue calls move one place. A list the GPU refuses to close
+    /// ends the run, because the copies are already marked in the states
+    /// the lists expect.
     fn finish(self, made: &mut LeadIns) -> usize {
         let Some(mut list) = self.list else {
             return 0;
@@ -2509,6 +2530,11 @@ impl Shared {
             ));
         }
         made.lists.insert(self.at, list.command_list());
+        for cut in &mut made.cuts {
+            if *cut > self.at {
+                *cut += 1;
+            }
+        }
         made.leads.push(list);
         made.firsts.extend(self.firsts);
         1
