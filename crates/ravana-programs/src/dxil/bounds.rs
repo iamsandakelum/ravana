@@ -14,8 +14,8 @@ const LIMIT: i32 = 126;
 /// The bound of every constant of magnitude up to 2^-99, zero among them.
 const TINY: i32 = -99;
 
-/// The operations whose results the bound looks into.
-const BOUNDED: [Operation; 12] = [
+/// The operations whose results the bound and the sign checks read.
+const BOUNDED: [Operation; 15] = [
     Operation::FAbs,
     Operation::Saturate,
     Operation::Cos,
@@ -28,6 +28,9 @@ const BOUNDED: [Operation; 12] = [
     Operation::FMax,
     Operation::FMin,
     Operation::FMad,
+    Operation::Exp,
+    Operation::Sqrt,
+    Operation::Rsqrt,
 ];
 
 impl Module {
@@ -174,6 +177,73 @@ impl Module {
                 .find_map(|&operand| constant_bound(self.f32_value(operand)?))?;
             (inner == opposite).then_some(limit.max(other))
         })
+    }
+
+    /// Whether the 32-bit float `value` never has its sign bit set when it
+    /// is a number, whatever the program reads. This holds for constants
+    /// with a clear sign bit, unsigned integers converted to floats,
+    /// absolute values and exponentials. It also holds for products,
+    /// quotients, sums, choices, multiply-adds, minima, maxima, square
+    /// roots, reciprocal square roots, saturations and roundings of such
+    /// values, and for a maximum with a positive constant. A constant costs
+    /// nothing. Any other value costs one of `depth` levels, and the answer
+    /// is false once they run out.
+    pub fn never_negative(&self, value: Value, depth: u32) -> bool {
+        if let Some(constant) = self.f32_value(value) {
+            return !constant.is_nan() && constant.is_sign_positive();
+        }
+        let Some(depth) = depth.checked_sub(1) else {
+            return false;
+        };
+        if *self.definition(self.type_of(value)) != TypeDef::Float {
+            return false;
+        }
+        let sure = |operand: Value| self.never_negative(operand, depth);
+        match self.op_of(value) {
+            Some(&Op::Cast(Cast::UiToFp, _)) => true,
+            Some(&Op::Cast(Cast::Bitcast, inner)) => {
+                matches!(self.op_of(inner), Some(&Op::Cast(Cast::Bitcast, source)) if sure(source))
+            }
+            Some(
+                &Op::Binary(Binary::FMul | Binary::FAdd | Binary::FDiv, a, b)
+                | &Op::Select(_, a, b),
+            ) => sure(a) && sure(b),
+            Some(Op::Call(..)) => self.operation_never_negative(value, depth),
+            _ => false,
+        }
+    }
+
+    /// Whether the DXIL operation `call` never has its sign bit set when it
+    /// is a number, with its operands checked to `depth` levels.
+    fn operation_never_negative(&self, call: Value, depth: u32) -> bool {
+        let Some((operation, operands)) = self.operation_call(call) else {
+            return false;
+        };
+        let sure = |at: usize| {
+            operands
+                .get(at)
+                .is_some_and(|&operand| self.never_negative(operand, depth))
+        };
+        let positive = || {
+            operands.iter().any(|&operand| {
+                self.f32_value(operand)
+                    .is_some_and(|constant| constant > 0.0)
+            })
+        };
+        match operation {
+            Operation::FAbs | Operation::Exp => true,
+            Operation::Saturate
+            | Operation::Sqrt
+            | Operation::Rsqrt
+            | Operation::RoundNe
+            | Operation::RoundNi
+            | Operation::RoundPi
+            | Operation::RoundZ => sure(0),
+            Operation::FMad => sure(0) && sure(1) && sure(2),
+            Operation::FMin => sure(0) && sure(1),
+            Operation::FMax => sure(0) && sure(1) || positive(),
+            _ => false,
+        }
     }
 }
 
@@ -394,6 +464,74 @@ mod tests {
         }
         assert_eq!(module.magnitude(converted, 1), Some(32));
         assert_eq!(module.magnitude(converted, 0), None);
+    }
+
+    /// Which values are never negative: constants with a clear sign bit,
+    /// unsigned integers converted to floats, absolute values, exponentials,
+    /// and arithmetic on such values. Not -0, negative constants, NaN,
+    /// signed integers converted to floats, differences, values read from
+    /// memory, or anything but a constant once the depth runs out.
+    #[test]
+    fn never_negative_values() {
+        let mut built = Built::new();
+        let (block, float, unknown, converted) =
+            (built.block, built.float, built.unknown, built.converted);
+        let int = built.module.int(32);
+        let integer = read(&mut built.module, block, int);
+        let unsigned = built.module.cast(block, Cast::UiToFp, integer, float);
+        let half = built.constant(0.5);
+        let zero = built.constant(0.0);
+        let product = built.binary(Binary::FMul, unsigned, half);
+        let sum = built.binary(Binary::FAdd, product, unsigned);
+        let quotient = built.binary(Binary::FDiv, sum, half);
+        let difference = built.binary(Binary::FSub, unsigned, half);
+        let magnitude = built.call(Operation::FAbs, &[unknown]);
+        let exponential = built.call(Operation::Exp, &[unknown]);
+        let root = built.call(Operation::Sqrt, &[sum]);
+        let saturated = built.call(Operation::Saturate, &[product]);
+        let saturated_read = built.call(Operation::Saturate, &[unknown]);
+        let added = built.call(Operation::FMad, &[unsigned, half, magnitude]);
+        let least = built.call(Operation::FMin, &[unsigned, exponential]);
+        let above = built.call(Operation::FMax, &[unknown, half]);
+        let above_zero = built.call(Operation::FMax, &[unknown, zero]);
+        let condition = built.module.compare(block, Predicate::Olt, unknown, half);
+        let chosen = built.module.select(block, condition, product, zero);
+        let mixed = built.module.select(block, condition, product, unknown);
+        let cases = [
+            (half, true),
+            (zero, true),
+            (built.constant(f32::INFINITY), true),
+            (built.constant(-0.0), false),
+            (built.constant(-2.0), false),
+            (built.constant(f32::NAN), false),
+            (unsigned, true),
+            (converted, false),
+            (unknown, false),
+            (product, true),
+            (sum, true),
+            (quotient, true),
+            (difference, false),
+            (magnitude, true),
+            (exponential, true),
+            (root, true),
+            (saturated, true),
+            (saturated_read, false),
+            (added, true),
+            (least, true),
+            (above, true),
+            (above_zero, false),
+            (chosen, true),
+            (mixed, false),
+        ];
+        for (at, (value, expected)) in cases.into_iter().enumerate() {
+            assert_eq!(
+                built.module.never_negative(value, DEPTH),
+                expected,
+                "case {at}"
+            );
+        }
+        assert!(built.module.never_negative(half, 0));
+        assert!(!built.module.never_negative(unsigned, 0));
     }
 
     /// A product's bound is the sum of its factors', a sum's or a
