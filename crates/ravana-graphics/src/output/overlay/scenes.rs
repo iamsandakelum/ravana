@@ -93,6 +93,15 @@ const AGES_TOLD: Ages = Ages {
     most: 98.2,
 };
 
+/// The staged views the scenes show.
+const STAGED_TOLD: Staged = Staged {
+    made: 3.0,
+    found: 1_412.0,
+    ended: 5.0,
+    idle: 2.0,
+    moved: 1.0,
+};
+
 /// The lists queued the scenes show.
 const QUEUED_TOLD: Queued = Queued {
     all: 236.4,
@@ -155,10 +164,7 @@ pub(super) const fn told() -> Told {
             blank_most: 0.0,
             blank_tokens: 0.0,
         }),
-        staged: Some(Staged {
-            made: 3.0,
-            found: 1_412.0,
-        }),
+        staged: Some(STAGED_TOLD),
         scratch: Some(Scratch {
             refused: 0.0,
             waited: 4.0,

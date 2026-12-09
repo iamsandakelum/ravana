@@ -3,7 +3,9 @@
 //! ended waiting for every list live when it ended before its slot is
 //! handed out again; the events and the idle sweep that end views; a full
 //! region refusing; two lists making one record at once; the region's share
-//! of a heap's scratch slots; constant views found at their address alone.
+//! of a heap's scratch slots; constant views found at their address alone;
+//! views of title memory standing through moves of the memory table's
+//! answers over other memory, by region.
 
 use std::sync::Arc;
 
@@ -16,11 +18,15 @@ use crate::descriptor::pc::Held;
     reason = "a region's maker gives what it made, if anything"
 )]
 fn made(_slot: u32) -> Option<super::Made> {
-    Some((None, true))
+    Some((None, true, (0, 0)))
 }
 
+/// Whether a view stands, given what it shows, the answers it was made at
+/// and the title memory it reads.
+type Standing = fn(Option<&Held>, Option<u64>, (u64, u64)) -> bool;
+
 /// Whatever a view shows stands.
-fn stands(_held: Option<&Held>, _answers: u64) -> bool {
+fn stands(_held: Option<&Held>, _answers: Option<u64>, _span: (u64, u64)) -> bool {
     true
 }
 
@@ -73,7 +79,7 @@ fn views_end_by_event_idleness_and_standing() {
     let region = Region::new(0, 16);
     let mut live = Live::default();
     let mut makings = 0;
-    let mut take = |key: u64, frame: u64, standing: fn(Option<&Held>, u64) -> bool| {
+    let mut take = |key: u64, frame: u64, standing: Standing| {
         region.take(key, (&mut live, frame, 0, 0), standing, |slot| {
             makings += 1;
             made(slot)
@@ -86,7 +92,7 @@ fn views_end_by_event_idleness_and_standing() {
     let held_nothing = take(1, 3, stands);
     region.sweep_idle(3 + 9);
     let idled = take(1, 12, stands);
-    let moved = take(1, 12, |_, _| false);
+    let moved = take(1, 12, |_, _, _| false);
     assert_eq!(first, Some(0));
     assert_eq!((evented, held_nothing), (Some(1), Some(1)));
     assert!(idled.is_some() && moved.is_some() && idled != moved);
@@ -100,7 +106,9 @@ fn a_full_region_refuses_and_unkept_views_give_back() {
     let region = Region::new(0, 2);
     let mut live = Live::default();
     assert_eq!(region.take(1, (&mut live, 1, 0, 0), stands, made), Some(0));
-    let unkept = region.take(2, (&mut live, 1, 0, 0), stands, |_| Some((None, false)));
+    let unkept = region.take(2, (&mut live, 1, 0, 0), stands, |_| {
+        Some((None, false, (0, 0)))
+    });
     assert_eq!(unkept, None);
     assert_eq!(region.take(2, (&mut live, 1, 0, 0), stands, made), Some(1));
     assert_eq!(region.take(3, (&mut live, 1, 0, 0), stands, made), None);
@@ -161,4 +169,48 @@ fn constant_views_are_found_at_their_address() {
     let elsewhere = region.take(5, (&mut live, 1, 3, 0x2000), stands, made);
     assert_eq!((first, again, elsewhere), (Some(0), Some(0), Some(1)));
     assert_eq!((region.standing(), region.waiting()), (1, 1));
+}
+
+/// A constant view over title memory, made at the memory table's answers,
+/// stands through a move of the answers over other memory while views stand
+/// by region, which the retries ride out where a move over a region hashed
+/// to the same place came between. A move over its own memory ends it, by
+/// region or not. Without the region rule, or for a view that names no
+/// memory, any move of the answers ends it.
+#[test]
+fn views_stand_by_region_through_moves_elsewhere() {
+    use crate::memory::table::{answers, answers_moved_over};
+    let (own, far) = (0x7E58_0000_0000_u64, 0x7E58_4000_0000_u64);
+    let span = (own + 0x100, 0x100);
+    let take = |region: &Region, live: &mut Live, span: (u64, u64)| {
+        let now = answers();
+        region.take(
+            5,
+            (live, 1, now, 0x1000),
+            |held, made_at, over| super::stands(held, made_at, now, over),
+            |_| Some((None, true, span)),
+        )
+    };
+    let by_region = |on: bool, span: (u64, u64)| {
+        super::BY_REGION_TESTED.set(on);
+        let region = Region::new(0, 8);
+        let mut live = Live::default();
+        let first = take(&region, &mut live, span);
+        answers_moved_over(far, 0x40);
+        let after_far = take(&region, &mut live, span);
+        answers_moved_over(own, 0x40);
+        let after_own = take(&region, &mut live, span);
+        super::BY_REGION_TESTED.set(false);
+        (first, after_far, after_own)
+    };
+    let stood = (0..64).any(|_| {
+        let (first, after_far, after_own) = by_region(true, span);
+        assert!(first.is_some() && after_own.is_some() && after_own != after_far);
+        after_far == first
+    });
+    assert!(stood, "a move over far memory ended the view every time");
+    let (first, after_far, after_own) = by_region(false, span);
+    assert!(first != after_far && after_far != after_own);
+    let (first, after_far, _) = by_region(true, (0, 0));
+    assert_ne!(first, after_far);
 }

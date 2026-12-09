@@ -61,7 +61,7 @@ use crate::descriptor::pc::{
     PcHeap, constant_view, heaps_bound, make_slot_at, make_slot_kept, make_slot_staged, readable,
     readied_by_list, rebuild_slot, stride_word, view_address,
 };
-use crate::descriptor::pc::{Rests, readable_decoded};
+use crate::descriptor::pc::{Rests, memory_span, readable_decoded};
 use crate::descriptor::record::{self, VIEW_TAG};
 use crate::descriptor::staged;
 use crate::descriptor::view::TitleView;
@@ -616,11 +616,13 @@ impl CardHeaps<'_> {
                     region.take(
                         key,
                         (&mut self.list.live, frame, answers, 0),
-                        |held, made_at| staged::stands(held, made_at, answers),
+                        |held, made_at, span| staged::stands(held, made_at, answers, span),
                         |slot| {
                             let (kept, shown) =
                                 make_slot_staged(host, pc, heap, (title_slot, slot));
-                            Some((shown, kept))
+                            let view =
+                                read.and_then(|(i, g)| crate::descriptor::table::decode(i, g));
+                            Some((shown, kept, memory_span(view.as_ref())))
                         },
                     )
                 })
@@ -669,7 +671,7 @@ impl CardHeaps<'_> {
         let slot = region.take(
             key,
             (&mut self.list.live, frame, answers, gpu),
-            |_, made_at| made_at == answers,
+            |held, made_at, span| staged::stands(held, made_at, answers, span),
             |slot| {
                 let description = D3D12_CONSTANT_BUFFER_VIEW_DESC {
                     BufferLocation: gpu,
@@ -679,7 +681,7 @@ impl CardHeaps<'_> {
                     device.CreateConstantBufferView(Some(&raw const description), pc.cpu(slot));
                 }
                 pc.set_stride(slot, stride);
-                Some((None, true))
+                Some((None, true, (address, length)))
             },
         )?;
         constants::counted(constants::Place::InCopy(gpu));
@@ -1022,6 +1024,11 @@ impl Heaps for CardHeaps<'_> {
             self.list.listed.insert(key, Arc::clone(&words));
             (words, true, None)
         };
+        let read = (0..inside).filter(|&number| table.reads(number));
+        if crate::list::thin::costs_on() {
+            let elsewhere = made && self.list.listed.made_elsewhere(&key);
+            list_counted(made, elsewhere, read.clone().count());
+        }
         laps.lap(FreshPart::Found as usize);
         if made {
             for number in (0..inside).filter(|&number| !table.reads(number)) {
@@ -1029,7 +1036,6 @@ impl Heaps for CardHeaps<'_> {
                 table_slot(heap, first_title + number, false, batch);
             }
         }
-        let read = (0..inside).filter(|&number| table.reads(number));
         for number in read.clone() {
             let batch = self.list.backlog_batch(heap);
             table_slot(heap, first_title + number, true, batch);
@@ -1374,6 +1380,40 @@ pub fn take_fresh_parts() -> [u64; FRESH_PARTS] {
     take_laps(&FRESH_SPENT)
 }
 
+/// The counts of the tables read through lists the parts line tells, in
+/// their order.
+const LIST_COUNT_NAMES: [&str; 5] = ["calls", "held", "made", "elsewhere", "entries"];
+
+/// Since the parts line, with `RAVANA_THIN_COSTS=1`: the tables read through
+/// lists, those whose list the list held already, those it made, those made
+/// whose records it had made a list of at another place, and the entries
+/// read, by [`LIST_COUNT_NAMES`].
+static LIST_COUNTS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+thread_local! {
+    /// This thread's counts of the tables read through lists not yet in
+    /// [`LIST_COUNTS`].
+    static LIST_HELD: crate::output::tally::Held<5> = const { std::cell::Cell::new(([0; 5], 0)) };
+}
+
+/// Counts a table read through a list: made or held already, made where
+/// the list had made one for the same records at another place
+/// (`elsewhere`), and its `entries` read.
+fn list_counted(made: bool, elsewhere: bool, entries: usize) {
+    use crate::output::tally::{add, add_many};
+    add(&LIST_HELD, &LIST_COUNTS, 0);
+    add(&LIST_HELD, &LIST_COUNTS, if made { 2 } else { 1 });
+    if elsewhere {
+        add(&LIST_HELD, &LIST_COUNTS, 3);
+    }
+    add_many(
+        &LIST_HELD,
+        &LIST_COUNTS,
+        4,
+        u64::try_from(entries).unwrap_or(u64::MAX),
+    );
+}
+
 /// Since the parts line, with `RAVANA_THIN_COSTS=1`: the nanoseconds the
 /// buffer passes over view heaps took, at the first binds of their stride
 /// tables in a frame.
@@ -1538,8 +1578,9 @@ impl Drop for Timed {
 /// kind of call run on Ravana's threads, its calls a frame and the
 /// milliseconds a frame each part of running them took; then the
 /// milliseconds a frame of binding's parts, of the binder's, of the
-/// tables made afresh, and of the texture passes ahead of draws and the
-/// buffer passes over view heaps.
+/// tables made afresh, the tables read through lists a frame by how their
+/// lists were had, and the milliseconds of the texture passes ahead of
+/// draws and the buffer passes over view heaps.
 #[expect(
     clippy::cast_precision_loss,
     reason = "a second's counts and nanoseconds are far below 2^52"
@@ -1581,6 +1622,12 @@ fn speak_parts(frames: u64, _long: bool) {
     let binding = told(&BIND_PART_NAMES, &take_laps(&BIND_SPENT));
     let binder = told(&binder::PART_NAMES, &binder::take_parts());
     let fresh = told(&FRESH_PART_NAMES, &take_fresh_parts());
+    let lists = LIST_COUNT_NAMES
+        .iter()
+        .zip(take_laps(&LIST_COUNTS))
+        .map(|(name, count)| format!("{name} {:.1}", count as f64 / frames))
+        .collect::<Vec<_>>()
+        .join(" ");
     let [buffers] = take_laps(&SWEEP_SPENT);
     let passes = format!(
         "{} buffers {:.2}",
@@ -1590,7 +1637,7 @@ fn speak_parts(frames: u64, _long: bool) {
     if kinds.is_empty() {
         return;
     }
-    tracing::info!(target: "host", parts = %kinds.join("; "), binding_ms = %binding, binder_ms = %binder, fresh_ms = %fresh, passes_ms = %passes, "the parts of running the game's draws and dispatches on Ravana's threads, a frame (RAVANA_THIN_COSTS)");
+    tracing::info!(target: "host", parts = %kinds.join("; "), binding_ms = %binding, binder_ms = %binder, fresh_ms = %fresh, lists = %lists, passes_ms = %passes, "the parts of running the game's draws and dispatches on Ravana's threads, a frame, with the tables read through lists (RAVANA_THIN_COSTS)");
 }
 
 /// The host pipeline of `pipeline` for a call, and whether it is the

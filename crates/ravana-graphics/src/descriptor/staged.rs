@@ -8,7 +8,10 @@
 //! stand: until its copy of title memory answers no more for its memory,
 //! its texture's copy is taken out of its slot or its registry texture
 //! leaves, an event makes its record's slot again or null, or no list asked
-//! for it for eight frames. A view that stands no more leaves the index
+//! for it for eight frames. With `RAVANA_STAGED_BY_REGION`, on unless 0, a
+//! view of title memory or constants stands while no move of the memory
+//! table's answers came over its own memory; without it, any move of the
+//! answers ends it. A view that stands no more leaves the index
 //! first and then waits, its slot and what it shows with it, until every
 //! list that may have named it has ended: a list is live from its first ask,
 //! with a serial of a count that only grows, until the card has run it or it
@@ -19,7 +22,9 @@
 //! (one held back, levels in waiting), is the caller's to make in a slot of
 //! its own. With `RAVANA_TABLE_LISTS_CHECK=1` one table list in 16 a list
 //! makes has its staged views checked against views made afresh. A line a
-//! second counts the views made, found, ended, checked and waiting.
+//! second counts the views made, found, ended, checked and waiting, the
+//! views made by kind, the views found standing no more by reason, and the
+//! views ended by reason.
 
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -58,6 +63,18 @@ thread_local! {
     static MADE_HERE: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
+/// Whether a staged view of title memory or constants stands while no move
+/// of the memory table's answers came over its own memory:
+/// `RAVANA_STAGED_BY_REGION`, on unless 0.
+#[cfg_attr(
+    test,
+    expect(
+        dead_code,
+        reason = "tests stand views by region only as each test says"
+    )
+)]
+static BY_REGION: Flag = Flag::new("RAVANA_STAGED_BY_REGION", Rule::OnUnlessZero);
+
 /// The slots a view heap's staged region takes of its scratch slots:
 /// `RAVANA_STAGED_SLOTS`.
 static STAGED_SLOTS: Number = Number::new("RAVANA_STAGED_SLOTS");
@@ -73,6 +90,8 @@ thread_local! {
     /// Whether the tests take every table list made on their thread to be
     /// checked.
     pub(crate) static CHECK_TESTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// What the tests take [`by_region`] to say on their thread.
+    pub(crate) static BY_REGION_TESTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Whether descriptor tables read at places programs name outright are read
@@ -132,12 +151,46 @@ pub fn slots_for(scratch: u32) -> u32 {
         .min(scratch.saturating_sub(LEAST_RING))
 }
 
+/// Whether a staged view of title memory or constants stands while no move
+/// of the memory table's answers came over its own memory:
+/// `RAVANA_STAGED_BY_REGION`, on unless 0. In tests, the test thread
+/// decides.
+pub fn by_region() -> bool {
+    #[cfg(test)]
+    {
+        BY_REGION_TESTED.get()
+    }
+    #[cfg(not(test))]
+    {
+        BY_REGION.on()
+    }
+}
+
 /// Whether a staged view showing `held`, made at the table's answers
-/// `made_at` (0 for a view of anything but title memory), stands with the
-/// answers at `answers`: what it shows is still there and its copy of
-/// title memory still answers for its memory.
-pub fn stands(held: Option<&Held>, made_at: u64, answers: u64) -> bool {
-    !super::kept::gone_from(held) && (made_at == 0 || made_at == answers)
+/// `made_at` (none for a view of anything but title memory or constants)
+/// over the title memory `span` (address and bytes, none for 0 bytes),
+/// stands with the answers at `answers`. What it shows must still be there,
+/// and its copy of title memory must still answer for its memory: the
+/// answers are the ones it was made at, or, with [`by_region`], no move
+/// came over its own memory since. A view that stands no more is counted
+/// by why.
+pub fn stands(held: Option<&Held>, made_at: Option<u64>, answers: u64, span: (u64, u64)) -> bool {
+    if super::kept::gone_from(held) {
+        count(STALE_GONE);
+        return false;
+    }
+    let Some(made_at) = made_at else {
+        return true;
+    };
+    let (start, bytes) = span;
+    let stood = made_at == answers
+        || (by_region()
+            && bytes != 0
+            && crate::memory::table::answers_over(start, bytes) <= made_at);
+    if !stood {
+        count(STALE_ANSWERS);
+    }
+    stood
 }
 
 /// The shards of a region's index, by record.
@@ -146,13 +199,15 @@ const SHARDS: usize = 64;
 /// The frames a staged view no list asked for stands before it ends.
 const IDLE_FRAMES: u64 = 8;
 
-/// What a region's maker made of a record: what its view shows, and whether
-/// it may be kept, made whole, none held back and no levels in waiting.
-pub type Made = (Option<Held>, bool);
+/// What a region's maker made of a record: what its view shows, whether it
+/// may be kept (made whole, none held back and no levels in waiting), and
+/// the title memory it reads as address and bytes, 0 bytes for none.
+pub type Made = (Option<Held>, bool, (u64, u64));
 
 /// A staged view: its slot, what it shows, the card address a constant
 /// view reads, for a view of title memory or a constant view the table's
-/// answers it was made at, and the frame a list last asked for it.
+/// answers it was made at and the title memory it reads, and the frame a
+/// list last asked for it.
 #[derive(Debug)]
 struct Entry {
     /// Its slot, a slot of the heap.
@@ -161,11 +216,41 @@ struct Entry {
     at: u64,
     /// What it shows.
     held: Option<Held>,
-    /// The table's answers it was made at, 0 for a view of anything but
+    /// The table's answers it was made at, none for a view of anything but
     /// title memory or constants.
-    answers: u64,
+    answers: Option<u64>,
+    /// The title memory it reads, as address and bytes, 0 bytes for none.
+    span: (u64, u64),
     /// The frame a list last asked for it in.
     used: u64,
+}
+
+/// Why staged views end, for the line's counts.
+#[derive(Debug, Clone, Copy)]
+enum End {
+    /// Found standing no more.
+    Stale,
+    /// Made by two lists at once, the one not kept.
+    Raced,
+    /// An event made its record's slot again or null.
+    Event,
+    /// What it showed gave way.
+    Holding,
+    /// No list asked for it for eight frames.
+    Idle,
+}
+
+impl End {
+    /// Where [`COUNTS`] counts views ended for this reason.
+    const fn counted(self) -> usize {
+        match self {
+            Self::Stale => STALE,
+            Self::Raced => ENDED_RACED,
+            Self::Event => ENDED_EVENT,
+            Self::Holding => ENDED_HOLDING,
+            Self::Idle => ENDED_IDLE,
+        }
+    }
 }
 
 /// A region's free slots: those given back, the last first, and the first
@@ -238,10 +323,20 @@ fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// How many kinds of count the line takes.
+const KINDS: usize = 17;
+
 /// Views made, found, ended, found standing no more, checked and found by a
 /// check to differ, since the line, by [`MADE`], [`FOUND`], [`ENDED`],
-/// [`STALE`], [`CHECKED`] and [`DIFFERED`].
-static COUNTS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+/// [`STALE`], [`CHECKED`] and [`DIFFERED`]; then the views found standing
+/// no more by reason, the views ended by reason, and the views made by
+/// kind.
+static COUNTS: [AtomicU64; KINDS] = [const { AtomicU64::new(0) }; KINDS];
+
+thread_local! {
+    /// This thread's counts not yet added to [`COUNTS`].
+    static HELD: crate::output::tally::Held<KINDS> = const { std::cell::Cell::new(([0; KINDS], 0)) };
+}
 
 /// Where [`COUNTS`] counts views made.
 const MADE: usize = 0;
@@ -261,17 +356,67 @@ const CHECKED: usize = 4;
 /// Where [`COUNTS`] counts views a check found to differ.
 const DIFFERED: usize = 5;
 
+/// Where [`COUNTS`] counts views found standing no more because their
+/// texture's copy or registry texture left.
+const STALE_GONE: usize = 6;
+
+/// Where [`COUNTS`] counts views found standing no more because the memory
+/// table's answers moved.
+const STALE_ANSWERS: usize = 7;
+
+/// Where [`COUNTS`] counts constant views found standing no more because
+/// their constants lie at another card address now.
+const STALE_MOVED: usize = 8;
+
+/// Where [`COUNTS`] counts views ended by an event on their record.
+const ENDED_EVENT: usize = 9;
+
+/// Where [`COUNTS`] counts views ended because what they showed gave way.
+const ENDED_HOLDING: usize = 10;
+
+/// Where [`COUNTS`] counts views ended after eight frames no list asked
+/// for them.
+const ENDED_IDLE: usize = 11;
+
+/// Where [`COUNTS`] counts views ended because another list made the same
+/// record at once.
+const ENDED_RACED: usize = 12;
+
+/// Where [`COUNTS`] counts constant views made.
+const MADE_CONSTANT: usize = 13;
+
+/// Where [`COUNTS`] counts views of title memory made.
+const MADE_MEMORY: usize = 14;
+
+/// Where [`COUNTS`] counts views of textures made, registry textures among
+/// them.
+const MADE_TEXTURE: usize = 15;
+
+/// Where [`COUNTS`] counts views made that show nothing kept.
+const MADE_OTHER: usize = 16;
+
 /// Whether the line was given to the meter.
 static SPEAKING: AtomicBool = AtomicBool::new(false);
 
-/// Counts one at `which` of [`COUNTS`], the line given to the meter at the
-/// first.
+/// Counts one at `which` of [`COUNTS`], held on this thread a while, the
+/// line given to the meter at the first.
 fn count(which: usize) {
     if !SPEAKING.load(Ordering::Relaxed) && !SPEAKING.swap(true, Ordering::Relaxed) {
         crate::output::meter::add_speaker(speak);
     }
-    if let Some(counted) = COUNTS.get(which) {
-        counted.fetch_add(1, Ordering::Relaxed);
+    crate::output::tally::add(&HELD, &COUNTS, which);
+}
+
+/// Where [`COUNTS`] counts a view made: by its card address `at` for a
+/// constant view, else by what it shows, `held`.
+fn made_kind(at: u64, held: Option<&Held>) -> usize {
+    if at != 0 {
+        return MADE_CONSTANT;
+    }
+    match held {
+        Some(Held::Memory(_)) => MADE_MEMORY,
+        Some(Held::Texture(_) | Held::Registry(_)) => MADE_TEXTURE,
+        None => MADE_OTHER,
     }
 }
 
@@ -396,18 +541,19 @@ impl Region {
     /// table's answers at `answers`, a constant view reading card address
     /// `at` (0 for any other view): the one that stands, where one made at
     /// that address does and what it shows stands (`stands` says so of what
-    /// it holds, given the answers it was made at); else made by `make` into
-    /// a free slot and kept where it may be. Nothing is locked while `make` makes, as making
-    /// a view may end others: two lists making the same record at once each
-    /// name their own slot, the one not kept ending at once to wait for the
-    /// list that named it. None when no slot is free, `make` makes nothing,
-    /// or what it made may not be kept, its slot given back at once as no
-    /// list named it. A record of 0 has none.
+    /// it holds, given the answers it was made at and the title memory it
+    /// reads); else made by `make` into a free slot and kept where it may
+    /// be. Nothing is locked while `make` makes, as making a view may end
+    /// others: two lists making the same record at once each name their own
+    /// slot, the one not kept ending at once to wait for the list that named
+    /// it. None when no slot is free, `make` makes nothing, or what it made
+    /// may not be kept, its slot given back at once as no list named it. A
+    /// record of 0 has none.
     pub fn take(
         &self,
         key: u64,
         (live, frame, answers, at): (&mut Live, u64, u64, u64),
-        stands: impl Fn(Option<&Held>, u64) -> bool,
+        stands: impl Fn(Option<&Held>, Option<u64>, (u64, u64)) -> bool,
         make: impl FnOnce(u32) -> Option<Made>,
     ) -> Option<u32> {
         if key == 0 {
@@ -417,34 +563,35 @@ impl Region {
         let stale = {
             let mut shard = locked(self.shard(key));
             match shard.get_mut(&key) {
-                Some(entry) if entry.at == at && stands(entry.held.as_ref(), entry.answers) => {
-                    entry.used = frame;
-                    count(FOUND);
-                    return Some(entry.slot);
+                Some(entry) => {
+                    let moved = entry.at != at;
+                    if !moved && stands(entry.held.as_ref(), entry.answers, entry.span) {
+                        entry.used = frame;
+                        count(FOUND);
+                        return Some(entry.slot);
+                    }
+                    if moved {
+                        count(STALE_MOVED);
+                    }
+                    shard.remove(&key)
                 }
-                Some(_) => shard.remove(&key),
                 None => None,
             }
         };
-        if stale.is_some() {
-            count(STALE);
-            self.end(stale);
-        }
+        self.end(stale, End::Stale);
         let slot = self.take_free()?;
-        let Some((held, true)) = make(slot) else {
+        let Some((held, true, span)) = make(slot) else {
             locked(&self.free).given.push(slot);
             return None;
         };
-        let answers = if at != 0 || matches!(held, Some(Held::Memory(_))) {
-            answers
-        } else {
-            0
-        };
+        let answers = (at != 0 || matches!(held, Some(Held::Memory(_)))).then_some(answers);
+        count(made_kind(at, held.as_ref()));
         let entry = Entry {
             slot,
             at,
             held,
             answers,
+            span,
             used: frame,
         };
         let raced = match locked(self.shard(key)).entry(key) {
@@ -455,20 +602,25 @@ impl Region {
             }
         };
         count(MADE);
-        self.end(raced);
+        self.end(raced, End::Raced);
         Some(slot)
     }
 
     /// Ends `entries`, which left the index and no look begun from now on
-    /// finds: stamped with the last serial given, each waits until no live
-    /// list has a serial at or below the stamp, at once if none has, then
-    /// gives its slot back.
-    fn end(&self, entries: impl IntoIterator<Item = Entry>) {
+    /// finds, counted as ended for `why`: stamped with the last serial
+    /// given, each waits until no live list has a serial at or below the
+    /// stamp, at once if none has, then gives its slot back.
+    fn end(&self, entries: impl IntoIterator<Item = Entry>, why: End) {
+        let mut entries = entries.into_iter().peekable();
+        if entries.peek().is_none() {
+            return;
+        }
         let ready = {
             let mut order = locked(&self.order);
             let stamp = order.serial;
             for entry in entries {
                 count(ENDED);
+                count(why.counted());
                 WAITING.fetch_add(1, Ordering::Relaxed);
                 order.ended.push_back((
                     stamp,
@@ -504,7 +656,7 @@ impl Region {
             return;
         }
         let gone = locked(self.shard(key)).remove(&key);
-        self.end(gone);
+        self.end(gone, End::Event);
     }
 
     /// Ends every view showing what `picked` picks: a texture's copy giving
@@ -521,7 +673,7 @@ impl Region {
                     .collect();
                 keys.iter().filter_map(|key| shard.remove(key)).collect()
             };
-            self.end(gone);
+            self.end(gone, End::Holding);
         }
     }
 
@@ -537,7 +689,7 @@ impl Region {
                     .collect();
                 keys.iter().filter_map(|key| shard.remove(key)).collect()
             };
-            self.end(gone);
+            self.end(gone, End::Idle);
         }
     }
 
@@ -581,8 +733,10 @@ pub fn end_holding_everywhere(picked: impl Fn(&Held) -> bool) {
 /// The line each meter second, after the idle views of every region ended:
 /// staged views made, found and ended a frame, those found standing no
 /// more, those waiting for lists now, and with checks on those checked and
-/// found to differ in the second; the views made and found handed to
-/// Ravana's panels while one shows.
+/// found to differ in the second; then the views made by kind, the views
+/// found standing no more by reason and the views ended by reason, a
+/// frame. The views made, found and ended, with those ended idle and those
+/// ended as the answers moved, go to Ravana's panels while one shows.
 #[expect(
     clippy::cast_precision_loss,
     reason = "a second's counts are far below 2^52"
@@ -592,16 +746,46 @@ fn speak(frames: u64, _long: bool) {
     for region in regions() {
         region.sweep_idle(frame);
     }
-    let [made, found, ended, stale, checked, differed] = COUNTS
+    let counts = COUNTS
         .each_ref()
         .map(|counted| counted.swap(0, Ordering::Relaxed));
     let frame_of = |amount: u64| amount as f64 / frames.max(1) as f64;
-    crate::output::overlay::staged_second(frame_of(made), frame_of(found));
+    let [made, found, ended, stale, checked, differed, ..] = counts;
+    crate::output::overlay::staged_second(
+        frame_of(made),
+        frame_of(found),
+        [ended, counts[ENDED_IDLE], counts[STALE_ANSWERS]].map(frame_of),
+    );
     if made + found + ended == 0 {
         return;
     }
     let per = |amount: u64| format!("{:.1}", frame_of(amount));
-    tracing::info!(target: "d3d12", made = per(made), found = per(found), ended = per(ended), stale = per(stale), waiting = WAITING.load(Ordering::Relaxed), checked, differed, "staged views a frame: made, found, ended, found standing no more, those waiting for lists now, and checked and differing in the second (RAVANA_TABLE_LISTS)");
+    let told = |names: &[(&str, usize)]| -> String {
+        names
+            .iter()
+            .map(|&(name, which)| format!("{name} {}", per(counts[which])))
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    let made_by = told(&[
+        ("constant", MADE_CONSTANT),
+        ("memory", MADE_MEMORY),
+        ("texture", MADE_TEXTURE),
+        ("other", MADE_OTHER),
+    ]);
+    let stale_by = told(&[
+        ("answers", STALE_ANSWERS),
+        ("moved", STALE_MOVED),
+        ("gone", STALE_GONE),
+    ]);
+    let ended_by = told(&[
+        ("stale", STALE),
+        ("idle", ENDED_IDLE),
+        ("event", ENDED_EVENT),
+        ("holding", ENDED_HOLDING),
+        ("raced", ENDED_RACED),
+    ]);
+    tracing::info!(target: "d3d12", made = per(made), found = per(found), ended = per(ended), stale = per(stale), waiting = WAITING.load(Ordering::Relaxed), checked, differed, made_by = %made_by, stale_by = %stale_by, ended_by = %ended_by, by_region = by_region(), "staged views a frame: made, found, ended, found standing no more, those waiting for lists now, and checked and differing in the second; the views made by kind, found standing no more by reason and ended by reason (RAVANA_TABLE_LISTS, RAVANA_STAGED_BY_REGION)");
 }
 
 #[cfg(test)]
