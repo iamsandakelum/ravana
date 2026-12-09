@@ -75,12 +75,11 @@ static PASSES: Whole<3> = Whole::new();
 /// game's threads and of the submissions taking or waiting for them.
 static CLOSES: Whole<4> = Whole::new();
 
-/// The lists submissions put on the queue a frame, of them the title's
-/// lists and the lead-ins, then the calls that put them there a frame.
+/// Lists queued per frame: all of them, the title lists and the lead-ins.
+/// Then the queue calls per frame.
 static QUEUED: Whole<4> = Whole::new();
 
-/// The milliseconds a frame the calls putting lists on the queue that
-/// draws spent inside the queue's call.
+/// Milliseconds per frame spent inside `ExecuteCommandLists`.
 static EXECUTES: Whole<1> = Whole::new();
 
 /// The read-back objects' landings a frame and their milliseconds, then
@@ -301,17 +300,15 @@ pub fn closes_second(aside: f64, helper_ms: f64, (game_ms, line_ms): (f64, f64))
     }
 }
 
-/// Takes the lists submissions put on the queue a frame and of them the
-/// title's lists and the lead-ins, `(queued, title, leads)`, and the calls
-/// that put them there a frame, `calls`.
+/// Takes the lists queued per frame, `(queued, title, leads)`, and the
+/// queue calls per frame, `calls`.
 pub fn queued_second((queued, title, leads): (f64, f64, f64), calls: f64) {
     if super::figures_shown() {
         QUEUED.write(&[queued, title, leads, calls]);
     }
 }
 
-/// Takes the milliseconds a frame the calls putting lists on the queue
-/// that draws spent inside the queue's call, `ms`.
+/// Takes the milliseconds per frame spent inside `ExecuteCommandLists`.
 pub fn executes_second(ms: f64) {
     if super::figures_shown() {
         EXECUTES.write(&[ms]);
@@ -522,20 +519,18 @@ pub(super) struct Passes {
     pub everywhere: f64,
 }
 
-/// The lists submissions put on the queue and the calls that put them
-/// there, a frame.
+/// Lists queued and queue calls, per frame.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub(super) struct Queued {
-    /// The lists put on the queue.
+    /// All lists queued.
     pub all: f64,
-    /// Of them the title's.
+    /// The title lists among them.
     pub title: f64,
-    /// Of them the lead-ins.
+    /// The lead-in lists among them.
     pub leads: f64,
-    /// The calls that put them there.
+    /// The queue calls.
     pub calls: f64,
-    /// The milliseconds the calls putting lists on the queue that draws
-    /// spent inside the queue's call; 0 until told.
+    /// Milliseconds spent inside `ExecuteCommandLists`; 0 until told.
     pub call_ms: f64,
 }
 
@@ -662,8 +657,7 @@ pub(super) struct Told {
     pub passes: Option<Passes>,
     /// The write locks' closes on buffer objects handed to helpers.
     pub closes: Option<Closes>,
-    /// The lists submissions put on the queue and the calls that put them
-    /// there.
+    /// Lists queued and queue calls.
     pub queued: Option<Queued>,
     /// The read-back objects' landings.
     pub landings: Option<Landings>,

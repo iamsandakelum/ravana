@@ -559,10 +559,9 @@ fn detail_value(detail: Detail) -> Vec<Span> {
 /// job against the `frame`, its depth on average and at its most, its
 /// thread's working time, the time the game's threads waited for room,
 /// ember when long, and the share of the spans the questions asked ahead
-/// covered with the time waited for their answers, `asked`; then the
-/// lists submissions put on the queue a frame with the title's and the
-/// lead-ins among them, and the calls that put them there with their
-/// time, `queued`; each where told.
+/// covered with the time waited for their answers, `asked`, where told.
+/// Then the lists queued per frame with the title lists and lead-ins
+/// among them, and the queue calls with their time, from `queued`.
 fn line(
     panel: &mut Panel,
     line: &Line,
