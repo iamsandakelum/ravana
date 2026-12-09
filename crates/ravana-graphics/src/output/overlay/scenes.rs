@@ -19,8 +19,8 @@ use super::screen::Screen;
 use super::sheets::Output;
 use super::status::{self, History, Sources};
 use super::told::{
-    Asked, Closes, Detail, Holds, KeptHeaps, Landings, Pacing, Passes, Queues, Rays, Relay,
-    Scratch, Sends, Staged, Standing, States, Sweep, Told, Watch,
+    Asked, Closes, Console, Detail, Drops, Holds, KeptHeaps, Landings, Pacing, Passes, Queued,
+    Queues, Rays, Relay, Scratch, Sends, Staged, Standing, States, Sweep, Told, Watch,
 };
 use crate::output::costs::{PARTS, Part};
 use crate::output::shapes::{Plane, Shapes};
@@ -74,8 +74,8 @@ pub(super) fn second() -> Second {
 /// What the lines beside the meter's told: most spans covered by the
 /// questions asked ahead, a fifth of the runs on the second queue, a
 /// hold's workers making pipelines, slots on their old pictures, streamed
-/// textures a level down for the card's memory, and the structures' cost
-/// learnt past their estimate.
+/// textures a level down for the card's memory, the structures' cost
+/// learnt past their estimate, and a few console instructions emulated.
 pub(super) const fn told() -> Told {
     Told {
         asked: Some(Asked {
@@ -123,25 +123,15 @@ pub(super) const fn told() -> Told {
             slots: 45_757.0,
             everywhere: 0.4,
         }),
-        closes: Some(Closes {
-            aside: 68.2,
-            helper_ms: 6.1,
-            game_ms: 0.4,
-            line_ms: 0.6,
-        }),
+        closes: Some(told_closes()),
+        queued: Some(told_queued()),
         landings: Some(Landings {
             count: 20.4,
             ms: 1.3,
             closes: 17.2,
             close_ms: 0.4,
         }),
-        relay: Some(Relay {
-            landing: 2.4,
-            lag: 0.3,
-            crowded: 0.0,
-            sweep: 0.0,
-            to_free: 214.0,
-        }),
+        relay: Some(told_relay()),
         sweep: Some(Sweep {
             sweeps: 2.0,
             each: 9.8,
@@ -160,6 +150,14 @@ pub(super) const fn told() -> Told {
             below: 1.0,
             earned: 430.0,
         }),
+        drops: Some(Drops {
+            ahead: 12.0,
+            left: 0.0,
+        }),
+        console: Some(Console {
+            faults: 4.2,
+            ms: 0.03,
+        }),
         rays: Some(Rays {
             learnt: 1.42,
             slow: 2,
@@ -169,6 +167,39 @@ pub(super) const fn told() -> Told {
         }),
         workers: 16,
         second_queue: true,
+    }
+}
+
+/// The write-lock closes in the preview: about seventy a frame, handed to
+/// the helpers.
+const fn told_closes() -> Closes {
+    Closes {
+        aside: 68.2,
+        helper_ms: 6.1,
+        game_ms: 0.4,
+        line_ms: 0.6,
+    }
+}
+
+/// The lists queued a frame in the preview, by kind, and the queue calls.
+const fn told_queued() -> Queued {
+    Queued {
+        all: 236.4,
+        title: 151.5,
+        leads: 49.3,
+        calls: 32.3,
+        call_ms: 0.8,
+    }
+}
+
+/// The relay's landing figures in the preview.
+const fn told_relay() -> Relay {
+    Relay {
+        landing: 2.4,
+        lag: 0.3,
+        crowded: 0.0,
+        sweep: 0.0,
+        to_free: 214.0,
     }
 }
 

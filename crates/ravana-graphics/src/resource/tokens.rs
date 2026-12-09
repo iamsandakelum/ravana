@@ -10,7 +10,10 @@
 //! card has room unless `RAVANA_LEVELS_AHEAD=0`, else by the drain that
 //! sends the upload; at the change's completion card
 //! copies bring over the levels it keeps from the token's texture, and the
-//! token shows the new texture from the drain that sends its copies. The
+//! token shows the new texture from the drain that sends its copies. A
+//! change that drops levels, reading nothing, has its texture made by a
+//! thread of its own unless `RAVANA_DROPS_AHEAD=0`, so the drain only
+//! records its copy. The
 //! title's streaming decisions, stamps, lists and pool count stay its own.
 //!
 //! A token is one range of the title's: a level set read whole into a range
@@ -30,6 +33,7 @@ mod buffers;
 mod change;
 mod detile;
 mod drain;
+mod drops;
 mod kept;
 mod line;
 mod loaded;
@@ -46,6 +50,7 @@ use ravana_core::switches::{Flag, Rule};
 pub use buffers::{Destination, Hold};
 pub use detile::{Image, Levels, Shape, Staging, shape, shifted};
 pub use drain::{Drained, RESTING, send, send_from, settle};
+pub use drops::counts as drop_counts;
 pub use kept::Figures;
 pub use line::speak;
 pub use loaded::take_placed;
@@ -353,6 +358,8 @@ struct Reach<'a> {
     /// Whether the levels a texture of the store answered are still read
     /// and compared with it.
     pub(super) check: bool,
+    /// Whether a level drop's texture is made by the drops' thread.
+    pub(super) drops: bool,
 }
 
 impl Reach<'_> {
@@ -445,9 +452,19 @@ pub struct Layer {
     /// Whether the levels a texture of the store answered are still read,
     /// detiled and compared with it.
     check: bool,
-    /// Whether the texture levels are uploaded into is made by the worker
-    /// that detiled them.
-    ahead: bool,
+    /// Which textures are made ahead of the drain.
+    ahead: Ahead,
+}
+
+/// Which of a layer's textures are made ahead of the drain that sends
+/// their copies.
+#[derive(Debug, Clone, Copy, Default)]
+struct Ahead {
+    /// The texture levels are uploaded into, by the worker that detiled
+    /// them.
+    upgrades: bool,
+    /// A level drop's texture, by the drops' thread.
+    drops: bool,
 }
 
 impl Layer {
@@ -461,7 +478,7 @@ impl Layer {
             counts: Counts::new(),
             keep,
             check: false,
-            ahead: false,
+            ahead: Ahead::default(),
         }
     }
 
@@ -477,7 +494,15 @@ impl Layer {
     /// that detiled them when `ahead`, as `Layer::make_ahead` makes them.
     #[must_use]
     pub fn making_ahead(mut self, ahead: bool) -> Self {
-        self.ahead = ahead;
+        self.ahead.upgrades = ahead;
+        self
+    }
+
+    /// The layer, the texture of a change dropping levels made by the drops'
+    /// thread when `drops`, ahead of the drain.
+    #[must_use]
+    pub fn making_drops_ahead(mut self, drops: bool) -> Self {
+        self.ahead.drops = drops;
         self
     }
 
@@ -488,7 +513,7 @@ impl Layer {
     /// counted when made. Left to the drain, which trims the kept textures
     /// first, while the card has no room.
     fn make_ahead(&self, levels: &Levels) {
-        if !self.ahead
+        if !self.ahead.upgrades
             || levels.made().is_some()
             || levels.unmade()
             || !crate::resource::room::has_room()
@@ -526,6 +551,7 @@ impl Layer {
             counts: &self.counts,
             keep: self.keep,
             check: self.check,
+            drops: self.ahead.drops,
         }
     }
 
@@ -1354,13 +1380,15 @@ pub struct Gauges {
 
 /// The run's layer, keeping complete textures unless
 /// `RAVANA_KEPT_LEVELS=0`, comparing the levels a kept texture answered
-/// with it at `RAVANA_KEPT_CHECK=1`, and making the textures levels go
-/// into where they were detiled unless `RAVANA_LEVELS_AHEAD=0`; tokens are
+/// with it at `RAVANA_KEPT_CHECK=1`, making the textures levels go into
+/// where they were detiled unless `RAVANA_LEVELS_AHEAD=0` and those of level
+/// drops on the drops' thread unless `RAVANA_DROPS_AHEAD=0`; tokens are
 /// handed out only with the card levels.
 static LAYER: LazyLock<Layer> = LazyLock::new(|| {
     Layer::new(KEPT_LEVELS.on())
         .checking(KEPT_CHECK.on())
         .making_ahead(LEVELS_AHEAD.on())
+        .making_drops_ahead(drops::switched_on())
 });
 
 /// The run's layer.

@@ -185,8 +185,8 @@ fn cut(description: &ResourceDescription, base: u32, levels: u32) -> ResourceDes
 }
 
 /// A change's texture on the card: its shape, the host texture made the
-/// first time a drain or a slot needs it, its bytes once made, and the
-/// submission whose drain first sent its copies.
+/// first time a drain or a slot needs it, or ahead of them, its bytes once
+/// made, and the submission whose drain first sent its copies.
 #[derive(Debug)]
 pub struct Levels {
     /// Its shape.
@@ -194,6 +194,9 @@ pub struct Levels {
     /// The host texture once asked for; none inside when the host had no
     /// memory for it.
     texture: OnceLock<Option<Arc<PcTexture>>>,
+    /// Held while its host texture is made, so two makers never make one
+    /// each.
+    making: Mutex<()>,
     /// Its bytes on the card once made; 0 before.
     bytes: AtomicU64,
     /// The submission whose drain first sent its copies; 0 before.
@@ -206,6 +209,7 @@ impl Levels {
         Arc::new(Self {
             shape,
             texture: OnceLock::new(),
+            making: Mutex::new(()),
             bytes: AtomicU64::new(0),
             sent: AtomicU64::new(0),
         })
@@ -219,13 +223,36 @@ impl Levels {
     /// The host texture, made now on `host` if nothing made it before;
     /// none when the host had no memory for it, at this or any later ask.
     pub fn texture(&self, host: &Host) -> Option<&Arc<PcTexture>> {
-        self.texture
-            .get_or_init(|| {
-                let made = copies::card_levels(host, &self.shape.host, self.shape.base)?;
-                self.bytes.store(made.bytes().max(1), Ordering::Release);
-                Some(made)
-            })
-            .as_ref()
+        if let Some(made) = self.texture.get() {
+            return made.as_ref();
+        }
+        let _making = self.making.lock().unwrap_or_else(PoisonError::into_inner);
+        self.texture.get_or_init(|| self.make(host)).as_ref()
+    }
+
+    /// The host texture, made now on `host` if nothing made it before, as
+    /// [`Levels::texture`] makes it, but a host with no memory for it now
+    /// leaves it to be asked again rather than refused for good, as one
+    /// made ahead of its need may find the card full a moment before the
+    /// drain finds room.
+    pub fn try_texture(&self, host: &Host) -> Option<&Arc<PcTexture>> {
+        if let Some(made) = self.texture.get() {
+            return made.as_ref();
+        }
+        let _making = self.making.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(made) = self.texture.get() {
+            return made.as_ref();
+        }
+        let made = self.make(host)?;
+        self.texture.get_or_init(|| Some(made)).as_ref()
+    }
+
+    /// Makes its host texture on `host`, its bytes noted; none when the
+    /// host has no memory for it.
+    fn make(&self, host: &Host) -> Option<Arc<PcTexture>> {
+        let made = copies::card_levels(host, &self.shape.host, self.shape.base)?;
+        self.bytes.store(made.bytes().max(1), Ordering::Release);
+        Some(made)
     }
 
     /// The host texture if it was made.
