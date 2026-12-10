@@ -964,7 +964,7 @@ fn tables_row(tables: Tables) -> Row {
             vec![
                 plain("not imported: streamed textures need the tables"),
                 dot(),
-                plain("ravana get bcpack downloads them"),
+                plain("ravana get bcpack FILE imports a copy you have"),
             ],
         ),
         Tables::Changed => Row::status(

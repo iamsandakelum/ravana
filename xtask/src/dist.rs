@@ -2,8 +2,8 @@
 //! `ravana.exe` with it built in, so a player gets a single program and
 //! nothing beside it. The BCPack tables in the data folder of the home of
 //! whoever builds go in too when they are there, so a start copies them
-//! into place with nothing to download; a build without them downloads
-//! them on `ravana get bcpack` instead.
+//! into place with nothing to fetch; a build without them has its player
+//! import a copy with `ravana get bcpack FILE` instead.
 
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
@@ -78,7 +78,9 @@ pub(crate) fn run(root: &Path) -> TaskResult {
     );
     match &tables {
         Ok(file) => println!("BCPack tables built in from {}", file.display()),
-        Err(why) => println!("BCPack tables not built in: {why}; ravana get bcpack downloads them"),
+        Err(why) => println!(
+            "BCPack tables not built in: {why}; its players import a copy with ravana get bcpack FILE"
+        ),
     }
     Ok(())
 }

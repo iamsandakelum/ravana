@@ -2,13 +2,15 @@
 //! need: whether they are imported and checked in Ravana's data folder,
 //! the copy a release build of `ravana.exe` carries inside it, what every
 //! message tells a person to do for them (run `ravana get bcpack`, which
-//! copies or downloads them there, or put a copy there), the files that
+//! copies them there from `ravana.exe`, or on a build made without them
+//! `ravana get bcpack FILE` with a copy of one's own, or put a copy there),
+//! the files that
 //! may be them in the places a person leaves a download (beside
 //! `ravana.exe`, then Downloads, then the Desktop), taken in quietly, and
 //! keeping them as `ravana get bcpack` does. Every start looks for them
 //! when they are missing, copies them from `ravana.exe` when it carries
-//! them, and is refused, with what to do, while they still are; a start
-//! never downloads them. The launch screen and the run view read the file
+//! them, and is refused, with what to do, while they still are; nothing
+//! downloads them. The launch screen and the run view read the file
 //! itself, and nothing of this is logged.
 
 use std::path::{Path, PathBuf};
@@ -62,23 +64,24 @@ fn is_bytes(bytes: &[u8], size: usize, hash: &str) -> bool {
     bytes.len() == size && crate::get::sha256(bytes).eq_ignore_ascii_case(hash)
 }
 
-/// What `ravana get bcpack` does on this build: copies the tables this
-/// program carries, else downloads them.
-fn gets() -> &'static str {
+/// The command that gets the tables on this build, and what it does:
+/// `ravana get bcpack` copies the tables this program carries; on a build
+/// made without them, `ravana get bcpack FILE` imports a copy one has.
+fn command() -> (&'static str, &'static str) {
     if carried().is_some() {
-        "copies them from ravana.exe"
+        ("run ravana get bcpack", "copies them from ravana.exe")
     } else {
-        "downloads them"
+        ("run ravana get bcpack FILE", "imports a copy you have")
     }
 }
 
 /// What to do for `config`'s starts to have the tables: copy them from this
-/// program into its data folder when it carries them, else download them
-/// there, or put a copy there, as views show a path.
+/// program into its data folder when it carries them, else import a copy
+/// of one's own there, or put a copy there, as views show a path.
 pub(crate) fn get(config: &Config) -> String {
+    let (run, does) = command();
     format!(
-        "run ravana get bcpack, which {} into {}, or put your own {TABLES_FILE} there",
-        gets(),
+        "{run}, which {does} into {}, or put your own {TABLES_FILE} there",
         crate::words::shown_path(&config.data_dir())
     )
 }
@@ -244,8 +247,8 @@ pub(crate) fn refusal(config: &Config, alone: bool) -> Sheet {
         .block(vec![
             Row::item(
                 Mark::Waiting,
-                "run ravana get bcpack",
-                &format!("{}, then start again", gets()),
+                command().0,
+                &format!("{}, then start again", command().1),
             ),
             Row::item(
                 Mark::Waiting,
@@ -336,8 +339,9 @@ mod tests {
     }
 
     /// A start refused says why and what to do, on its sheet and in its
-    /// words: run the download into the home's data folder, or put the file
-    /// there; neither names the places a download is taken in from.
+    /// words: on a build made without the tables, import a copy of one's own
+    /// into the home's data folder, or put the file there; neither names the
+    /// places a copy is taken in from.
     #[test]
     fn a_start_without_the_tables_says_what_to_do() {
         let home = tempfile::tempdir().unwrap();
@@ -347,8 +351,8 @@ mod tests {
         assert!(words.contains("streamed textures"), "{words}");
         assert!(
             words.contains(&format!(
-                "run ravana get bcpack, which downloads them into {folder}, or put your own \
-                 bcpack-tables.bin there."
+                "run ravana get bcpack FILE, which imports a copy you have into {folder}, or put \
+                 your own bcpack-tables.bin there."
             )),
             "{words}"
         );
@@ -360,9 +364,9 @@ mod tests {
             drawn.contains("not here: the game's streamed textures"),
             "{drawn}"
         );
-        assert!(drawn.contains("run ravana get bcpack"), "{drawn}");
+        assert!(drawn.contains("run ravana get bcpack FILE"), "{drawn}");
         assert!(
-            drawn.contains("downloads them, then start again"),
+            drawn.contains("imports a copy you have, then start again"),
             "{drawn}"
         );
         assert!(

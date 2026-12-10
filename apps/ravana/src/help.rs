@@ -382,8 +382,8 @@ pub(crate) mod tests {
             "» aftermath   NVIDIA's Nsight Aftermath library, for the graphics driver's dumps of \
              a lost card",
             "» bcpack      Microsoft's BCPack decoder tables, which the game's streamed \
-             textures need, from inside ravana.exe or Ravana's GitHub, or a FILE you have, \
-             checked by their SHA-256 hash",
+             textures need, built into ravana.exe, or a FILE you have, checked by their \
+             SHA-256 hash",
         ] {
             assert!(get.contains(&String::from(said)), "{said}: {get:#?}");
         }
