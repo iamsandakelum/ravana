@@ -245,6 +245,11 @@ impl Record {
             .is_ok()
     }
 
+    /// Whether a draw or dispatch has asked for it, no ask noted.
+    pub fn was_asked(&self) -> bool {
+        self.asked.get().is_some()
+    }
+
     /// Notes that a draw found it without a result long after its first
     /// ask: whether this is the first time.
     pub fn note_late(&self) -> bool {
@@ -388,6 +393,17 @@ mod tests {
     use super::{NOT_QUEUED, Record, SCENE_INPUTS};
     use crate::pipeline::intern;
     use crate::pipeline::state::GraphicsState;
+
+    /// A record says whether a draw asked for it without noting an ask,
+    /// and says so once one is noted.
+    #[test]
+    fn says_whether_a_draw_asked() {
+        let record = Record::new(Vec::new(), None);
+        assert!(!record.was_asked());
+        assert!(!record.was_asked());
+        assert!(record.note_asked());
+        assert!(record.was_asked());
+    }
 
     /// Spec 09 case 4: publishing another record wakes no waiter of this
     /// one; publishing this one wakes it.
