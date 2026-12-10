@@ -2204,3 +2204,74 @@ fn a_porch_under_a_canopy_darkens() {
     assert!(street >= 0.97 * street_before, "{told}");
     assert!(floor_before >= 0.9 * street_before, "{told}");
 }
+
+/// A sign on a pillar in an alley open to the sky: sunlit ground, walls 10
+/// metres high 3 metres to each side, a pillar 2.4 metres wide and 8 high
+/// between them whose face stands 8 metres ahead, and a sign 0.3 metres
+/// wide jutting 0.3 metres out of that face, 2 to 2.15 metres up, its
+/// underside seen from the eye below it. The walls hold most ways from the
+/// pillar's face, so its share of the sky is small.
+fn sign_on_pillar() -> Room {
+    Room {
+        blocks: vec![
+            block([-40.0, -0.1, -10.0], [40.0, 0.0, 40.0], 0.6),
+            block([-3.5, 0.0, -2.0], [-3.0, 10.0, 12.0], 0.3),
+            block([3.0, 0.0, -2.0], [3.5, 10.0, 12.0], 0.3),
+            block([-1.2, 0.0, 8.0], [1.2, 8.0, 9.0], 0.3),
+            block([-0.15, 2.0, 7.7], [0.15, 2.15, 8.0], 0.1),
+        ],
+        sky: 2.0,
+        panes: Vec::new(),
+    }
+}
+
+/// A sign is no ceiling: with covered places asked for, the pillar's face
+/// 1.2 to 1.4 metres up under the sign keeps at least 0.9 of the light of
+/// the face beside it at the same height, where a probe passing behind the
+/// sign's underside took it for a roof and cut the light under it to the
+/// share of the sky, a dark spot, as a shoe, a mirror or a gutter left on
+/// walls in play.
+#[test]
+#[expect(
+    clippy::print_stdout,
+    reason = "the light under the sign is the test's record"
+)]
+fn a_sign_on_a_pillar_leaves_no_dark_spot() {
+    let Some((host, _turn)) = card() else {
+        return;
+    };
+    let eye = Eye::new([0.0, EYE_HEIGHT, 0.0], 0.0, 0.0);
+    let under = [
+        [-0.05, 1.2, 8.0],
+        [0.05, 1.2, 8.0],
+        [-0.05, 1.4, 8.0],
+        [0.05, 1.4, 8.0],
+    ];
+    let beside = [
+        [-0.8, 1.2, 8.0],
+        [0.8, 1.2, 8.0],
+        [-0.8, 1.4, 8.0],
+        [0.8, 1.4, 8.0],
+    ];
+    let lit = |cover: bool| {
+        let passes = Passes::new(host).unwrap();
+        let seen = Seen::new(host, (&sign_on_pillar(), eye), 2.0, 1.0);
+        let settings = Settings {
+            cover,
+            ..asking(Gloss::UNSET)
+        };
+        let light = seen.lifted(host, &passes, &settings, 20);
+        let mean = |points: &[[f32; 3]]| {
+            points
+                .iter()
+                .map(|&point| around_point(&light, (eye, PICTURE), point))
+                .sum::<f32>()
+                / 4.0
+        };
+        mean(&under) / mean(&beside).max(1e-9)
+    };
+    let covered = lit(true);
+    let open = lit(false);
+    println!("under the sign over beside it: covered places {covered}, without {open}");
+    assert!(covered >= 0.9, "covered places {covered}, without {open}");
+}
