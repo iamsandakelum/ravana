@@ -47,6 +47,13 @@ static SEEN: Mutex<Vec<Seen>> = Mutex::new(Vec::new());
 /// The inputs Ravana does not know whose first prompt was logged.
 static UNKNOWN: Mutex<Vec<u32>> = Mutex::new(Vec::new());
 
+/// The prompts that kept the pad's button while the keys were in use,
+/// each logged once.
+static KEPT: Mutex<Vec<Seen>> = Mutex::new(Vec::new());
+
+/// The most prompts logged as keeping the pad's button.
+const KEPT_MOST: usize = 24;
+
 /// The most inputs Ravana does not know logged.
 const UNKNOWN_MOST: usize = 64;
 
@@ -159,6 +166,31 @@ fn input_words(hash: Option<u32>) -> String {
     }
 }
 
+/// Logs, once each and whatever the switch, a prompt drawn by `path` for
+/// the input `input` that keeps the pad's icon `number` while the keyboard
+/// and mouse are in use: no key is bound to its button where the keys are.
+fn kept(path: Path, input: Option<u32>, number: i32) {
+    if ravana_input::device::current() != ravana_input::device::Device::Keyboard {
+        return;
+    }
+    let stack = context::stack_index();
+    let seen: Seen = (path, input, number, stack, number);
+    let mut logged = KEPT.lock().unwrap_or_else(PoisonError::into_inner);
+    if logged.len() >= KEPT_MOST || logged.contains(&seen) {
+        return;
+    }
+    logged.push(seen);
+    drop(logged);
+    tracing::info!(
+        target: "prompts",
+        path = ?path,
+        input = %input_words(input),
+        icon = number,
+        situation = %situation(stack),
+        "a prompt keeps the pad's button while the keys are in use"
+    );
+}
+
 /// Whether `layer` is a situation of the world rather than a menu.
 const fn of_the_world(layer: Layer) -> bool {
     matches!(layer.kind(), Kind::Base)
@@ -169,7 +201,14 @@ const fn of_the_world(layer: Layer) -> bool {
 /// when the switch asks and it was not logged before, and the first few
 /// times an action of the world is shown while the keys follow a menu.
 pub(crate) fn prompt(path: Path, input: Option<u32>, number: i32, shown: Shown) {
-    if matches!(shown.how, How::Game | How::PlayStation) || icon::controls(number).is_none() {
+    if icon::controls(number).is_none() {
+        return;
+    }
+    if shown.how == How::Game {
+        kept(path, input, number);
+        return;
+    }
+    if shown.how == How::PlayStation {
         return;
     }
     let stack = context::stack_index();
