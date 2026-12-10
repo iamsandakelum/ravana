@@ -1,15 +1,16 @@
 //! Spec 09 3.17's book in a folder of its own: a graphics pipeline and a
 //! compute one noted, their shared shader held once, read back by number
 //! into records of the same keys; a torn tail cut when the book opens; an
-//! entry that does not read whole refused.
+//! entry that does not read whole refused; the containers a flush appends
+//! read back where they lie, their hashes checked.
 
 use std::io::Write as _;
 
 use std::time::Duration;
 
 use super::{
-    Entry, PIPELINES, flush, note_in, open_in, pipeline_record, read_book, read_entry, record_of,
-    recorded,
+    Entry, PIPELINES, SHADERS, flush, lies_at, note_in, open_in, pipeline_record, read_back,
+    read_book, read_entry, record_of, recorded,
 };
 use crate::pipeline::intern;
 use crate::pipeline::record::Record;
@@ -52,7 +53,7 @@ fn keeps_and_reads_back() {
     let made = record_of(&folder, &entries[0], &shaders).unwrap();
     assert_eq!(made.key(), graphics.key());
     assert_eq!(made.state(), Some(&state));
-    assert_eq!(made.stages()[0].bytes, vertex.bytes);
+    assert_eq!(made.stages()[0].container(), vertex.container());
     let compute_made = record_of(&folder, &entries[1], &shaders).unwrap();
     assert_eq!(compute_made.key(), dispatch.key());
     let mut file = std::fs::OpenOptions::new()
@@ -104,4 +105,36 @@ fn records_until_quiet() {
     assert!(recorded(seconds(30), Some(seconds(10)), seconds(5)));
     assert!(!recorded(seconds(69), Some(seconds(10)), seconds(50)));
     assert!(recorded(seconds(70), Some(seconds(10)), seconds(50)));
+}
+
+/// The containers a flush appends are known on disk where their bytes lie:
+/// handed to the read-back index, each reads back whole, its hash checked,
+/// and a hash the book does not hold reads back nothing.
+#[test]
+fn reads_back_the_containers_it_holds() {
+    let folder = folder("reads-back");
+    let vertex = intern("vertex", &[0xB1; 52]);
+    let pixel = intern("pixel", &[0xB2; 56]);
+    let graphics = Record::new(
+        vec![vertex.clone(), pixel.clone()],
+        Some(GraphicsState::default()),
+    );
+    let mut open = open_in(&folder).unwrap();
+    open.on_disk.clear();
+    note_in(
+        &mut open,
+        graphics.key(),
+        graphics.stages(),
+        graphics.state(),
+    );
+    assert!(open.on_disk.is_empty());
+    assert!(flush(&mut open));
+    assert_eq!(open.on_disk.len(), 2);
+    for shader in [&vertex, &pixel] {
+        let &(at, bytes) = open.on_disk.get(&shader.hash).unwrap();
+        lies_at(&folder.join(SHADERS), shader.hash, at, bytes);
+        assert_eq!(read_back(&shader.hash).as_deref(), shader.held().as_deref());
+    }
+    assert_eq!(read_back(&[0x5A; 32]), None);
+    let _ = std::fs::remove_dir_all(&folder);
 }

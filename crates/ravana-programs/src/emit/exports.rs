@@ -54,14 +54,30 @@ pub fn written(data: &[u8], exports: ColourExports) -> ColourExports {
     if exports.full() {
         return exports;
     }
-    let Ok(container) = Container::parse(data) else {
+    written_in(written_rows(data).as_deref(), exports)
+}
+
+/// The rows of the render targets the pixel program in the container
+/// `data` writes, by its output signature; none where the container or its
+/// signature does not read.
+pub fn written_rows(data: &[u8]) -> Option<Vec<u32>> {
+    let container = Container::parse(data).ok()?;
+    let outputs = elements(container.part(Tag::OSG1)).ok()?;
+    Some(target_rows(&outputs))
+}
+
+/// [`written`] for a container whose signature writes the targets in
+/// `rows`, worked out once by [`written_rows`]: `exports` as given where
+/// it gives every target four 32-bit values or `rows` is none.
+pub fn written_in(rows: Option<&[u32]>, exports: ColourExports) -> ColourExports {
+    if exports.full() {
         return exports;
-    };
-    let Ok(outputs) = elements(container.part(Tag::OSG1)) else {
+    }
+    let Some(rows) = rows else {
         return exports;
     };
     let mut kept = ColourExports::default();
-    for row in target_rows(&outputs) {
+    for &row in rows {
         if let Some(slot) = usize::try_from(row)
             .ok()
             .and_then(|row| kept.0.get_mut(row))

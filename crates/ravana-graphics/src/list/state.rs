@@ -256,7 +256,7 @@ unsafe fn tell_first_bind(pipeline: *mut c_void) {
     let bound = unsafe { Object::<Pipeline>::state(pipeline) };
     if bound.first_bind() {
         for shader in bound.stages() {
-            tracing::info!(target: "d3d12", pipeline = format_args!("{:#x}", pipeline.addr()), frame = crate::frames_begun(), stage = shader.stage, bytes = shader.bytes.len(), hash = shader.short.as_str(), "a pipeline's first bind");
+            tracing::info!(target: "d3d12", pipeline = format_args!("{:#x}", pipeline.addr()), frame = crate::frames_begun(), stage = shader.stage, bytes = shader.facts.len, hash = shader.short.as_str(), "a pipeline's first bind");
         }
     }
 }

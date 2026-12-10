@@ -79,7 +79,7 @@ pub fn book(game_dir: &Path) -> Result<Book, String> {
         .collect();
     let mut known: HashSet<[u8; 32]> = HashSet::new();
     let mut made = Book::default();
-    for record in pack.graphics() {
+    'records: for record in pack.graphics() {
         let digests = stream::digests(&record);
         let Some(first) = digests
             .first
@@ -107,10 +107,13 @@ pub fn book(game_dir: &Path) -> Result<Book, String> {
             let Some(number) = stage_number(shader.stage) else {
                 continue;
             };
-            let hash = *blake3::hash(&shader.bytes).as_bytes();
-            if known.insert(hash) {
-                made.shaders
-                    .extend(shader_record(number, hash, &shader.bytes));
+            let hash = shader.hash;
+            if !known.contains(&hash) {
+                let Some(bytes) = shader.container() else {
+                    continue 'records;
+                };
+                known.insert(hash);
+                made.shaders.extend(shader_record(number, hash, &bytes));
             }
             numbered.push((number, hash));
         }

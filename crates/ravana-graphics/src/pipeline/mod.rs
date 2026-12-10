@@ -4,13 +4,18 @@
 //! stages and the record its host pipeline is made from, a stream's
 //! graphics state kept in it. Shaders are interned by the BLAKE3 hash of
 //! their containers, so pipelines passing the same bytes share one, and
-//! one translation.
+//! one translation. What builds and draws ask of a container is worked out
+//! as its shader is made, and the container leaves memory once the book
+//! holds it on disk, unless `RAVANA_CONTAINERS_ON_DISK=0`: a translation
+//! made later reads it back on a pipeline builder's thread.
 
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 
+use ravana_core::switches::{Flag, Rule};
+use ravana_programs::emit::exports::written_rows;
 use windows::Win32::Graphics::Direct3D12::{
     ID3D12DeviceChild, ID3D12Object, ID3D12Pageable, ID3D12PipelineState,
 };
@@ -65,6 +70,11 @@ pub const PART_BYTES: [u64; 25] = [
 /// Whether a stream part of a type not known was said.
 static UNKNOWN_PART_SAID: AtomicBool = AtomicBool::new(false);
 
+/// Whether a shader's container leaves memory once the book holds it on
+/// disk, read back on a pipeline builder's thread when a translation needs
+/// it: `RAVANA_CONTAINERS_ON_DISK`, on unless 0.
+static ON_DISK: Flag = Flag::new("RAVANA_CONTAINERS_ON_DISK", Rule::OnUnlessZero);
+
 /// A shader container the title passed, once per distinct one.
 #[derive(Debug)]
 pub struct Shader {
@@ -72,8 +82,13 @@ pub struct Shader {
     pub stage: &'static str,
     /// The first 16 hex digits of its hash.
     pub short: String,
-    /// The container.
-    pub bytes: Vec<u8>,
+    /// The BLAKE3 hash of its container, which it is interned under and
+    /// the book holds the container by.
+    pub hash: [u8; 32],
+    /// What builds and draws ask of its container, worked out once.
+    pub facts: Facts,
+    /// Its container while held in memory; none once let go.
+    held: Mutex<Option<Arc<[u8]>>>,
     /// Its translation, once made.
     pub translation: translation::Slot,
     /// A pixel shader's forms for its pipelines, once made.
@@ -83,17 +98,177 @@ pub struct Shader {
     pub fill_light: Option<crate::draw::fill_light::Program>,
 }
 
+/// What builds and draws ask of a shader's container, worked out when the
+/// shader is made, so that nothing but a translation reads the container
+/// once it has left memory.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Facts {
+    /// The container's length in bytes.
+    pub len: usize,
+    /// The rows of the render targets a pixel program writes, by its
+    /// output signature; none where the container or its signature does
+    /// not read, or for another stage.
+    pub target_rows: Option<Vec<u32>>,
+    /// Whether a compute program keeps root parameters in a user table, as
+    /// the ray-tracing structure builder's do.
+    pub user_table: bool,
+    /// A compute program's container from each `CS_` it holds, as the
+    /// rules leaving pipelines out look for a program's name in it.
+    pub names: Vec<Box<[u8]>>,
+}
+
+impl Facts {
+    /// The facts of the container `bytes` of a shader of `stage`.
+    fn of(stage: &str, bytes: &[u8]) -> Self {
+        let compute = stage == "compute";
+        Self {
+            len: bytes.len(),
+            target_rows: if stage == "pixel" {
+                written_rows(bytes)
+            } else {
+                None
+            },
+            user_table: compute && builder::keeps_a_user_table(bytes),
+            names: if compute {
+                left_out::name_windows(bytes)
+            } else {
+                Vec::new()
+            },
+        }
+    }
+}
+
+impl Shader {
+    /// A shader of `stage` known by `short` whose container is `bytes`,
+    /// held and counted, its facts worked out, a compute container known
+    /// by the program names the fill light looks for, nothing translated
+    /// yet.
+    pub fn new(stage: &'static str, short: String, bytes: &[u8]) -> Self {
+        let hash = *blake3::hash(bytes).as_bytes();
+        Self::hashed(stage, short, hash, bytes)
+    }
+
+    /// [`Shader::new`] for a container whose hash `hash` is known.
+    fn hashed(stage: &'static str, short: String, hash: [u8; 32], bytes: &[u8]) -> Self {
+        let fill_light = (stage == "compute")
+            .then(|| crate::draw::fill_light::program(bytes))
+            .flatten();
+        container_kept(bytes.len());
+        Self {
+            stage,
+            short,
+            hash,
+            facts: Facts::of(stage, bytes),
+            held: Mutex::new(Some(Arc::from(bytes))),
+            translation: translation::Slot::default(),
+            forms: translation::Forms::default(),
+            fill_light,
+        }
+    }
+
+    /// Its container's bytes while they are held in memory.
+    pub fn held(&self) -> Option<Arc<[u8]>> {
+        self.held
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Whether its container is held in memory.
+    pub fn holds(&self) -> bool {
+        self.held
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_some()
+    }
+
+    /// Its container: the bytes held, or read back from the book where they
+    /// were let go; none where neither has them. A read back goes to the
+    /// disk, so only a pipeline builder's thread asks for a container let
+    /// go.
+    pub fn container(&self) -> Option<Arc<[u8]>> {
+        self.held()
+            .or_else(|| book::read_back(&self.hash).map(Arc::from))
+    }
+
+    /// Lets its container go, the counts of what is held taken down:
+    /// whether it was held.
+    pub(crate) fn let_go(&self) -> bool {
+        let gone = self
+            .held
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        gone.inspect(|bytes| container_let_go(bytes.len()))
+            .is_some()
+    }
+}
+
 /// The shaders by the BLAKE3 hash of their containers.
 static SHADERS: LazyLock<Mutex<HashMap<[u8; 32], Arc<Shader>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
-/// What the shader table keeps in memory, as [`Kept`] has it in order:
-/// the containers whose bytes it holds and their bytes, the translations
-/// whose PC programs it holds and their programs' bytes.
-static KEPT: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+/// The shaders whose containers wait for the book to hold them on disk
+/// before they leave memory.
+static WAITING: Mutex<Vec<Arc<Shader>>> = Mutex::new(Vec::new());
 
-/// What the shader table keeps in memory: nothing of it is let go, so
-/// each count is what the run met.
+/// Lets go of the containers of the shaders waiting whose hashes the book
+/// holds on disk, as `on_disk` tells, keeping the others waiting: the
+/// number let go.
+pub(crate) fn let_go_written(on_disk: impl Fn(&[u8; 32]) -> bool) -> usize {
+    let mut waiting = WAITING.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut gone = 0;
+    waiting.retain(|shader| {
+        if !on_disk(&shader.hash) {
+            return true;
+        }
+        gone += usize::from(shader.let_go());
+        false
+    });
+    gone
+}
+
+/// Counts of what is held, as [`Kept`] has them in order: containers and
+/// their bytes, translations and their programs' bytes.
+#[derive(Debug)]
+struct Counts([AtomicU64; 4]);
+
+impl Counts {
+    /// None held.
+    const fn new() -> Self {
+        Self([const { AtomicU64::new(0) }; 4])
+    }
+
+    /// One more held of the pair from `first`, `bytes` long.
+    fn add(&self, first: usize, bytes: usize) {
+        self.0[first].fetch_add(1, Ordering::Relaxed);
+        self.0[first + 1].fetch_add(u64::try_from(bytes).unwrap_or(u64::MAX), Ordering::Relaxed);
+    }
+
+    /// One fewer held of the pair from `first`, `bytes` long.
+    fn take(&self, first: usize, bytes: usize) {
+        self.0[first].fetch_sub(1, Ordering::Relaxed);
+        self.0[first + 1].fetch_sub(u64::try_from(bytes).unwrap_or(u64::MAX), Ordering::Relaxed);
+    }
+
+    /// What they count now.
+    fn read(&self) -> Kept {
+        let [containers, container_bytes, translations, translation_bytes] =
+            self.0.each_ref().map(|count| count.load(Ordering::Relaxed));
+        Kept {
+            containers,
+            container_bytes,
+            translations,
+            translation_bytes,
+        }
+    }
+}
+
+/// What the shader table keeps in memory.
+static KEPT: Counts = Counts::new();
+
+/// What the shader table keeps in memory: the containers made less those
+/// let go once the book held them on disk, and the translations made.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Kept {
     /// The shader containers whose bytes are held.
@@ -109,52 +284,41 @@ pub struct Kept {
 
 /// What the shader table keeps in memory now.
 pub fn kept() -> Kept {
-    let [containers, container_bytes, translations, translation_bytes] =
-        KEPT.each_ref().map(|count| count.load(Ordering::Relaxed));
-    Kept {
-        containers,
-        container_bytes,
-        translations,
-        translation_bytes,
-    }
-}
-
-/// Counts one more held of the pair of [`KEPT`] from `first`, `bytes` long.
-fn count_kept(first: usize, bytes: usize) {
-    KEPT[first].fetch_add(1, Ordering::Relaxed);
-    KEPT[first + 1].fetch_add(u64::try_from(bytes).unwrap_or(u64::MAX), Ordering::Relaxed);
+    KEPT.read()
 }
 
 /// Counts a shader container of `bytes` as held.
 pub(crate) fn container_kept(bytes: usize) {
-    count_kept(0, bytes);
+    KEPT.add(0, bytes);
 }
 
 /// Counts a translation whose PC program is `bytes` long as held.
 pub(crate) fn translation_kept(bytes: usize) {
-    count_kept(2, bytes);
+    KEPT.add(2, bytes);
+}
+
+/// Counts a shader container of `bytes` as let go.
+fn container_let_go(bytes: usize) {
+    KEPT.take(0, bytes);
 }
 
 /// The shader of `stage` whose container is `bytes`: the one already met
-/// with the same bytes, else a new one, a compute container known by the
-/// program names the fill light looks for.
+/// with the same bytes, else a new one, made by [`Shader::new`]; a new one
+/// waits for the book to hold its container on disk to let it go, where
+/// the book is kept and `RAVANA_CONTAINERS_ON_DISK` is not 0.
 pub fn intern(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
     let hash = *blake3::hash(bytes).as_bytes();
     let mut shaders = SHADERS.lock().unwrap_or_else(PoisonError::into_inner);
     let shader = shaders.entry(hash).or_insert_with(|| {
         let short = blake3::Hash::from_bytes(hash).to_hex()[..16].to_string();
-        let fill_light = (stage == "compute")
-            .then(|| crate::draw::fill_light::program(bytes))
-            .flatten();
-        container_kept(bytes.len());
-        Arc::new(Shader {
-            stage,
-            short,
-            bytes: bytes.to_vec(),
-            translation: translation::Slot::default(),
-            forms: translation::Forms::default(),
-            fill_light,
-        })
+        let made = Arc::new(Shader::hashed(stage, short, hash, bytes));
+        if ON_DISK.on() && book::kept() {
+            WAITING
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(Arc::clone(&made));
+        }
+        made
     });
     Arc::clone(shader)
 }
@@ -433,23 +597,85 @@ pub unsafe extern "system" fn create_stream(
 
 #[cfg(test)]
 mod kept_tests {
-    use std::sync::Arc;
+    use std::sync::{Arc, PoisonError};
 
-    use super::{intern, kept};
+    use super::{Counts, Kept, Shader, WAITING, book, intern, let_go_written};
 
-    /// A container met for the first time is counted as held, with its
-    /// bytes, and met again it is the same shader.
+    /// Containers and translations count in as they are held and out as
+    /// they are let go, their bytes with them.
     #[test]
-    fn a_new_container_is_counted_held() {
+    fn counts_what_is_held() {
+        let counts = Counts::new();
+        counts.add(0, 10);
+        counts.add(0, 6);
+        counts.add(2, 5);
+        counts.take(0, 10);
+        assert_eq!(
+            counts.read(),
+            Kept {
+                containers: 1,
+                container_bytes: 6,
+                translations: 1,
+                translation_bytes: 5,
+            }
+        );
+    }
+
+    /// A container met again is the same shader, its facts worked out once
+    /// with its length.
+    #[test]
+    fn a_container_met_again_is_the_same_shader() {
         let bytes: Vec<u8> = (0..4_096_u32)
             .map(|at| u8::try_from(at % 251).unwrap_or(0))
-            .chain(*b"a container counted once")
+            .chain(*b"a container met twice")
             .collect();
-        let before = kept();
         let first = intern("pixel", &bytes);
-        let after = kept();
-        assert!(after.containers > before.containers);
-        assert!(after.container_bytes >= before.container_bytes + bytes.len() as u64);
         assert!(Arc::ptr_eq(&first, &intern("pixel", &bytes)));
+        assert_eq!(first.facts.len, bytes.len());
+        assert_eq!(first.held().as_deref(), Some(bytes.as_slice()));
+    }
+
+    /// A shader waiting for the book lets its container go once the book
+    /// holds it on disk, and not before; let go, its container is read
+    /// back from where the book holds it, whole, and stays out of memory,
+    /// its facts as they were.
+    #[test]
+    fn a_container_let_go_is_read_back() {
+        let bytes: Vec<u8> = b"CS_Read_Back_Program "
+            .iter()
+            .copied()
+            .chain((0..512_u32).map(|at| u8::try_from(at % 241).unwrap_or(0)))
+            .collect();
+        let shader = Arc::new(Shader::new(
+            "compute",
+            String::from("0123456789abcdef"),
+            &bytes,
+        ));
+        let facts = shader.facts.clone();
+        WAITING
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(Arc::clone(&shader));
+        assert_eq!(let_go_written(|_| false), 0);
+        assert!(shader.holds());
+        let folder = std::env::temp_dir().join(format!(
+            "ravana-let-go-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::create_dir_all(&folder).unwrap();
+        let file = folder.join(book::SHADERS);
+        let mut written = vec![0_u8; 100];
+        written.extend_from_slice(&bytes);
+        std::fs::write(&file, &written).unwrap();
+        book::lies_at(&file, shader.hash, 100, u32::try_from(bytes.len()).unwrap());
+        assert_eq!(let_go_written(|hash| *hash == shader.hash), 1);
+        assert!(!shader.holds());
+        assert!(!shader.let_go());
+        assert_eq!(shader.container().as_deref(), Some(bytes.as_slice()));
+        assert!(!shader.holds());
+        assert_eq!(shader.facts, facts);
+        assert_eq!(shader.facts.names.len(), 1);
+        let _ = std::fs::remove_dir_all(&folder);
     }
 }

@@ -1215,10 +1215,12 @@ fn within_hold<'a>(
 /// moves it to the front of the workers' queue unless one is making it,
 /// with a worker more for the burst while every general worker is busy,
 /// making nothing here; without, makes it on this thread, the making
-/// counted as the frame's pipeline hold, and publishes what came of it.
-/// Said for the first few records.
+/// counted as the frame's pipeline hold, and publishes what came of it,
+/// unless a stage's container has left memory, which only a pipeline
+/// builder reads back: then as with `rush`. Said for the first few
+/// records.
 fn late(record: &Arc<Record>, patience: Duration, rush: bool) -> Option<&super::record::Made> {
-    if rush {
+    if rush || record.stages().iter().any(|shader| !shader.holds()) {
         LATE_CALLS.fetch_add(1, Ordering::Relaxed);
         if record.note_late() {
             let front = QUEUE.rush(record);
@@ -1327,7 +1329,6 @@ mod tests {
     use crate::object::{Object, S_OK, release};
     use crate::pipeline::record::{EARLY, MAKING, NOT_QUEUED, REQUESTED, Record, SCENE_INPUTS};
     use crate::pipeline::state::GraphicsState;
-    use crate::pipeline::translation::{Forms, Slot};
     use crate::pipeline::{Bytecode, GraphicsHead, Pipeline, create_graphics, intern};
     use crate::pipeline::{Shader, host_build, left_out};
     use std::sync::atomic::AtomicU64;
@@ -1839,14 +1840,11 @@ mod tests {
     #[test]
     fn queues_the_head_map_as_asked_for() {
         assert!(SCENE_INPUTS.contains(&"61e54e90adccaf6a"));
-        let shader = Arc::new(Shader {
-            stage: "compute",
-            short: String::from("61e54e90adccaf6a"),
-            bytes: vec![0x61; 24],
-            translation: Slot::default(),
-            forms: Forms::default(),
-            fill_light: None,
-        });
+        let shader = Arc::new(Shader::new(
+            "compute",
+            String::from("61e54e90adccaf6a"),
+            &[0x61; 24],
+        ));
         let record = Arc::new(Record::new(vec![shader], None));
         assert!(record.scene_input() && record.screen());
         assert_eq!(Kind::of(&record), Kind::Screen);
@@ -1879,14 +1877,7 @@ mod tests {
         assert!(!state.screen_pass());
         for (index, short) in tables.into_iter().enumerate() {
             assert!(SCENE_INPUTS.contains(&short));
-            let pixel = Arc::new(Shader {
-                stage: "pixel",
-                short: String::from(short),
-                bytes: vec![0x7A; 24],
-                translation: Slot::default(),
-                forms: Forms::default(),
-                fill_light: None,
-            });
+            let pixel = Arc::new(Shader::new("pixel", String::from(short), &[0x7A; 24]));
             let vertex = intern("vertex", &[0x7B; 40]);
             let record = Arc::new(Record::new(vec![vertex, pixel], Some(state.clone())));
             assert!(record.scene_input() && record.screen());
@@ -1903,14 +1894,11 @@ mod tests {
     /// are counted; made directly it says why.
     #[test]
     fn leaves_out_on_purpose() {
-        let shader = Arc::new(Shader {
-            stage: "compute",
-            short: String::from(left_out::DEFAULT[0]),
-            bytes: vec![0x02; 24],
-            translation: Slot::default(),
-            forms: Forms::default(),
-            fill_light: None,
-        });
+        let shader = Arc::new(Shader::new(
+            "compute",
+            String::from(left_out::DEFAULT[0]),
+            &[0x02; 24],
+        ));
         let record = Arc::new(Record::new(vec![shader], None));
         assert!(record.left_out().is_some());
         let before = super::dropped_left_out();
