@@ -830,6 +830,20 @@ fn the_fallback_light_keeps_the_fill_light_off() {
     assert!(!under_fallback(None, false));
 }
 
+/// Covered places are off unless `RAVANA_AMBIENT_COVER` is `1`: on walls
+/// under real ceilings the cut took the light the open side before them
+/// brings, black patches like puddles. Left alone where the test's
+/// environment sets the switch.
+#[test]
+fn covered_places_are_off_unless_asked() {
+    assert_eq!(super::COVER.name(), "RAVANA_AMBIENT_COVER");
+    if std::env::var_os("RAVANA_AMBIENT_COVER").is_some() {
+        return;
+    }
+    assert!(!super::COVER.on());
+    assert!(!Settings::read().cover);
+}
+
 /// On the card, every pass compiles and makes its pipeline over the root
 /// signature the first declares, the reflections' and the lift's marches
 /// to the sky and the grid's share of it among them.

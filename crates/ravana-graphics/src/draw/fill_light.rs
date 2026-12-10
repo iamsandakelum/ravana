@@ -47,12 +47,15 @@
 //! point shows the same depth, so a way flipping between held and open as
 //! the game's jitter moves the depth leaves no dark blotch that moves from
 //! frame to frame. Under a ceiling, a surface over the place whose side
-//! the picture shows faces down (`RAVANA_AMBIENT_COVER`), the ways are
+//! the picture shows faces down, with `RAVANA_AMBIENT_COVER=1` the ways are
 //! marched finer and one passing under the ceiling reaches no sky, and the
 //! game's own light, which there is the sky's light its rays all finding
 //! nothing, is cut to that share outright, however bright the estimate:
 //! a porch, an arcade or the ground under a bridge darkens toward the
-//! estimate, as rays meeting the roof would leave it.
+//! estimate, as rays meeting the roof would leave it. It is off by
+//! default: on walls under real ceilings, a colonnade's roof, a balcony or
+//! an awning, it cut the light the open side before them brings, black
+//! patches like puddles.
 //!
 //! It follows four programs of the title's, known by the length and FNV-1a
 //! 64 of names their containers hold: the diffuse resolve; the keeper of the
@@ -190,8 +193,8 @@ static SKY_STEADY: Flag = Flag::new("RAVANA_AMBIENT_SKY_STEADY", Rule::OnUnlessZ
 
 /// Whether under a ceiling the game's own light is cut to the share of the
 /// sky a place sees, its ways passing under the ceiling holding:
-/// `RAVANA_AMBIENT_COVER`, on unless 0.
-static COVER: Flag = Flag::new("RAVANA_AMBIENT_COVER", Rule::OnUnlessZero);
+/// `RAVANA_AMBIENT_COVER`, `1` only.
+static COVER: Flag = Flag::new("RAVANA_AMBIENT_COVER", Rule::OnlyIfOne);
 
 /// The reflections' shading where `RAVANA_AMBIENT_SPECULAR_SHADE` gives
 /// none: a held way keeps a fifth of the stand-in, and the ways reach 2
