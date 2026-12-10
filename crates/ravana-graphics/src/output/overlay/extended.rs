@@ -14,7 +14,11 @@
 //! of its parts against the budget, the pieces resting until the card is
 //! past them among them, with the largest in rows of their own, the
 //! clamps' buffers kept, the copies against their line and those in the
-//! PC's memory against theirs; then the submission line, a bar of its
+//! PC's memory against theirs, and Ravana's own share of the PC's memory:
+//! the streamed pool against its budget, the memory the allotments hold
+//! against their buffers whole, and its heap with the shaders it holds;
+//! then the submission
+//! line, a bar of its
 //! thread's time by the kind of job against the frame, and how much the
 //! questions asked ahead covered; the work off the line, the write watch's
 //! kernel calls outside the submissions' queries with the caller that
@@ -602,6 +606,47 @@ fn upkeep(panel: &mut Panel, sweep: Option<Sweep>, heaps: Option<KeptHeaps>) {
     }
 }
 
+/// Adds Ravana's own share of the PC's memory, each where told: the
+/// streamed arena handed out against the pool's budget, crimson over it,
+/// and the game's own budget after it, dim, where the pool was lowered;
+/// the memory the streamed buffers' allotments hold against their buffers
+/// whole; and
+/// Ravana's heap's blocks alive with the shader containers and
+/// translations among them, dim.
+fn pc_memory(panel: &mut Panel, told: &Told) {
+    match (told.pool, told.ram) {
+        (Some(pool), ram) => {
+            let mut right = match ram {
+                Some(ram) => of_gb(ram.arena, pool.budget),
+                None => value(&gigabytes(pool.budget), VALUE, " GB"),
+            };
+            if pool.budget + 0.5 < pool.own {
+                right.push(span(&format!(" · GAME {}", gigabytes(pool.own)), DIM));
+            }
+            panel.row("STREAM POOL", right);
+        }
+        (None, Some(ram)) => {
+            panel.row("STREAM POOL", value(&gigabytes(ram.arena), VALUE, " GB"));
+        }
+        (None, None) => {}
+    }
+    if let Some(allotments) = told.allotments {
+        panel.row(
+            "ALLOTMENTS",
+            value(
+                &format!("{:.0}", allotments.held),
+                VALUE,
+                &format!("/{:.0} MB", allotments.whole),
+            ),
+        );
+    }
+    if let Some(ram) = told.ram {
+        let mut right = value(&gigabytes(ram.alive), VALUE, " GB");
+        right.push(span(&format!(" · SHADERS {:.0} MB", ram.shaders), DIM));
+        panel.row("RAVANA HEAP", right);
+    }
+}
+
 /// The texture detail's value: every level the game chose while none is
 /// taken off, else the levels down, quarters as hundredths, ember, and the
 /// mebibytes their drop earned.
@@ -1115,6 +1160,7 @@ pub(super) fn panel(figures: &Figures, beside: &[String]) -> Panel {
             (told.clamps, told.detail, told.drops),
         );
         upkeep(&mut panel, told.sweep, told.heaps);
+        pc_memory(&mut panel, told);
     }
     if let Some(submission) = figures.line {
         panel.rank(RANKS[2]);

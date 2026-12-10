@@ -6,13 +6,14 @@
 //! full panel: a row for each fact, its title in full at the left and one
 //! value at the right, in sections under gold titles: the frames, what holds
 //! their rate down and what to cut first in it; the console and the game's
-//! build; how the picture is made; the card's work; the game's own memory
-//! and the card's; the processors, the PC's memory and the pipelines left
-//! to make; the machine in lines of its own; history strips of the frame
-//! rate, the processors and both memories across the panel; and Ravana's
-//! name at its foot. The sections go when the panel must be shorter, the
-//! machine first, then the history, the game, the picture, the system, the
-//! memory and the card's work; the frames and the limit never.
+//! build and the pad in use; how the picture is made, with what ray
+//! tracing off lowers and the fill light; the card's work; the game's own
+//! memory and the card's; the processors, the PC's memory and the
+//! pipelines left to make; the machine in lines of its own; history strips
+//! of the frame rate, the processors and both memories across the panel;
+//! and Ravana's name at its foot. The sections go when the panel must be
+//! shorter, the machine first, then the history, the game, the picture, the
+//! system, the memory and the card's work; the frames and the limit never.
 
 use std::collections::VecDeque;
 
@@ -28,6 +29,8 @@ use super::panel::{
 };
 use super::screen::Screen;
 use super::sheets::Output;
+use super::told::{Lowered, Pad};
+use crate::draw::fill_light::Amount;
 use crate::output::costs::Part;
 use crate::output::shapes::{Plane, Shapes};
 
@@ -335,14 +338,69 @@ pub(super) fn facts(panel: &Panel) -> Vec<String> {
     facts
 }
 
-/// Adds the console the game believes it runs on and the game's build.
-fn console(panel: &mut Panel, machine: &Machine) {
+/// Adds the console the game believes it runs on, the game's build and
+/// the pad in use, `pad`, as told.
+fn console(panel: &mut Panel, machine: &Machine, pad: Option<(Pad, bool)>) {
     panel.row("CONSOLE", value(&console_name(machine.console), VALUE, ""));
     let build = machine.build.map_or_else(
         || value("UNKNOWN", DIM, ""),
         |build| value(build, VALUE, ""),
     );
     panel.row("BUILD", build);
+    panel.row("PAD", pad_value(pad));
+}
+
+/// The pad in use on the panel: the keyboard and mouse, or the pad with
+/// how it is joined after it, dim, a Sony pad's wireless way being
+/// Bluetooth; a dash before one was told.
+fn pad_value(pad: Option<(Pad, bool)>) -> Vec<Span> {
+    let Some((pad, wireless)) = pad else {
+        return dash();
+    };
+    let (name, way) = match pad {
+        Pad::Keyboard => return value("KEYBOARD & MOUSE", VALUE, ""),
+        Pad::Xbox => ("XBOX", if wireless { "WIRELESS" } else { "USB" }),
+        Pad::DualShock4 => ("DUALSHOCK 4", if wireless { "BLUETOOTH" } else { "USB" }),
+        Pad::DualSense => ("DUALSENSE", if wireless { "BLUETOOTH" } else { "USB" }),
+    };
+    value(name, VALUE, &format!(" {way}"))
+}
+
+/// The global illumination's quality while ray tracing is off: the game's
+/// own, or its lowest where ray tracing off lowers it too.
+fn illumination_value(lowered: Lowered) -> Vec<Span> {
+    let quality = if lowered.illumination {
+        "LOWEST"
+    } else {
+        "GAME'S OWN"
+    };
+    value(quality, VALUE, "")
+}
+
+/// What ray tracing off lowers of the game's qualities besides its global
+/// illumination: its structures and its reflections, or none.
+fn lowered_value(lowered: Lowered) -> Vec<Span> {
+    let parts: Vec<&str> = [
+        (lowered.structures, "STRUCTS"),
+        (lowered.reflections, "REFLECTIONS"),
+    ]
+    .into_iter()
+    .filter_map(|(lower, name)| lower.then_some(name))
+    .collect();
+    if parts.is_empty() {
+        return value("NONE", VALUE, "");
+    }
+    value(&parts.join(", "), VALUE, "")
+}
+
+/// The fill light's amount on the panel: off, its share of the estimate,
+/// or an even level.
+fn fill_value(amount: Amount) -> Vec<Span> {
+    match amount {
+        Amount::Off => value("OFF", VALUE, ""),
+        Amount::Estimate(share) => value(&format!("{share:.1}"), VALUE, ""),
+        Amount::Even(level) => value("EVEN", VALUE, &format!(" {level:.2}")),
+    }
 }
 
 /// A DLSS mode's name on the panel.
@@ -403,11 +461,18 @@ const fn tracing_name(setting: RayTracing) -> &'static str {
 /// Adds how the picture is made and where it goes: the output and its
 /// shape, the monitor frames go to, its mode and their route, as `screen`
 /// last told it, the upscaler that runs and the size it draws the scene
-/// at, frame generation and ray tracing, then the shapes the game makes it
-/// in, `shapes`: the view's width over its height, the HUD's stage and
-/// where the scene and interface planes go; last, on an AMD card, what
-/// AMD Radeon Anti-Lag 2 comes to.
-fn picture(panel: &mut Panel, output: Option<Output>, screen: Option<&Screen>, shapes: Shapes) {
+/// at, frame generation and ray tracing, with while it is off what it
+/// lowers of the game's qualities and the global illumination's quality,
+/// and the fill light, as `applied` has them, one fact a row; then the
+/// shapes the game makes it in, `shapes`: the view's width
+/// over its height, the HUD's stage and where the scene and interface
+/// planes go; last, on an AMD card, what AMD Radeon Anti-Lag 2 comes to.
+fn picture(
+    panel: &mut Panel,
+    (output, screen): (Option<Output>, Option<&Screen>),
+    shapes: Shapes,
+    applied: Applied,
+) {
     let effective = crate::effective::effective();
     let size = output.map_or_else(dash, |output| {
         value(&format!("{}X{}", output.width, output.height), VALUE, "")
@@ -428,10 +493,13 @@ fn picture(panel: &mut Panel, output: Option<Output>, screen: Option<&Screen>, s
         "FRAME GENERATION",
         value(&generation(effective.frame_generation.runs), VALUE, ""),
     );
-    panel.row(
-        "RAY TRACING",
-        value(tracing_name(effective.ray_tracing.runs), VALUE, ""),
-    );
+    let runs = effective.ray_tracing.runs;
+    panel.row("RAY TRACING", value(tracing_name(runs), VALUE, ""));
+    if let (RayTracing::Off, Some(lowered)) = (runs, applied.lowered) {
+        panel.row("RT LOWERED", lowered_value(lowered));
+        panel.row("GI", illumination_value(lowered));
+    }
+    panel.row("FILL LIGHT", fill_value(applied.fill));
     let view = shapes
         .view
         .map_or_else(dash, |view| value(&format!("{view:.2}"), VALUE, ""));
@@ -665,6 +733,33 @@ pub(super) struct Sources<'a> {
     pub relay: Option<f64>,
     /// The shapes the picture is made in.
     pub shapes: Shapes,
+    /// What the run applied beside the figures.
+    pub applied: Applied,
+}
+
+/// What the run applied beside the figures, for the game's and the
+/// picture's sections: the pad in use and whether it is wireless, and what
+/// ray tracing off lowers of the game's qualities, each as told, none
+/// before; and the fill light's amount.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct Applied {
+    /// The pad in use and whether it is wireless.
+    pub pad: Option<(Pad, bool)>,
+    /// What ray tracing off lowers.
+    pub lowered: Option<Lowered>,
+    /// The fill light's amount.
+    pub fill: Amount,
+}
+
+impl Applied {
+    /// As told now, the fill light's amount as its settings ask.
+    pub(super) fn now() -> Self {
+        Self {
+            pad: super::told::pad(),
+            lowered: super::told::rays_lowered(),
+            fill: crate::draw::fill_light::settings().amount,
+        }
+    }
 }
 
 /// The full panel of `sources`.
@@ -675,14 +770,14 @@ pub(super) fn full(sources: Sources<'_>) -> Panel {
     limit(&mut panel, &sources);
     panel.rank(RANKS[4]);
     panel.heading("GAME");
-    console(&mut panel, sources.machine);
+    console(&mut panel, sources.machine, sources.applied.pad);
     panel.rank(RANKS[3]);
     panel.heading("PICTURE");
     picture(
         &mut panel,
-        sources.output,
-        sources.figures.screen.as_ref(),
+        (sources.output, sources.figures.screen.as_ref()),
         sources.shapes,
+        sources.applied,
     );
     panel.rank(RANKS[0]);
     panel.heading("GPU");
@@ -711,17 +806,58 @@ mod tests {
     use ravana_sys::memory::MemoryStatus;
 
     use super::{
-        Counter, FULL, History, Sources, counter, drawn, full, generation, memory_line, thousands,
-        upscaler,
+        Applied, Counter, FULL, History, Sources, counter, drawn, fill_value, full, generation,
+        illumination_value, lowered_value, memory_line, pad_value, thousands, upscaler,
     };
+    use crate::draw::fill_light::Amount;
     use crate::output::overlay::figures::{Figures, Machine, Pool, Preparing};
     use crate::output::overlay::frames::Summary;
     use crate::output::overlay::panel::{
         CRIMSON, Colour, DIM, EMBER, GOLD, LABEL, Line, Panel, SAND, SAPPHIRE, STRIP, Span, VALUE,
     };
     use crate::output::overlay::sheets::Output;
+    use crate::output::overlay::told::{Lowered, Pad};
     use crate::output::shapes::Shapes;
     use crate::video::VideoMemory;
+
+    /// Nothing told of the pad or ray tracing off, the fill light off.
+    const NOTHING_TOLD: Applied = Applied {
+        pad: None,
+        lowered: None,
+        fill: Amount::Off,
+    };
+
+    /// The pad's row names the keyboard and mouse, or the pad and how it is
+    /// joined, a Sony pad's wireless way Bluetooth and an Xbox pad's
+    /// wireless; a dash before one was told. While ray tracing is off, what
+    /// it lowers reads in a row and the global illumination's quality in
+    /// another, the game's own or its lowest; the fill light reads its
+    /// share, an even level or off.
+    #[test]
+    fn names_the_pad_ray_tracing_off_and_the_fill_light() {
+        let pad = |told| joined(&pad_value(told));
+        assert_eq!(pad(None), "-");
+        assert_eq!(pad(Some((Pad::Keyboard, false))), "KEYBOARD & MOUSE");
+        assert_eq!(pad(Some((Pad::Xbox, true))), "XBOX WIRELESS");
+        assert_eq!(pad(Some((Pad::DualSense, true))), "DUALSENSE BLUETOOTH");
+        assert_eq!(pad(Some((Pad::DualShock4, false))), "DUALSHOCK 4 USB");
+        let kept = Lowered {
+            structures: true,
+            illumination: false,
+            reflections: true,
+        };
+        assert_eq!(joined(&lowered_value(kept)), "STRUCTS, REFLECTIONS");
+        assert_eq!(joined(&lowered_value(Lowered::default())), "NONE");
+        assert_eq!(joined(&illumination_value(kept)), "GAME'S OWN");
+        let low = Lowered {
+            illumination: true,
+            ..kept
+        };
+        assert_eq!(joined(&illumination_value(low)), "LOWEST");
+        assert_eq!(joined(&fill_value(Amount::Estimate(0.8))), "0.8");
+        assert_eq!(joined(&fill_value(Amount::Even(0.25))), "EVEN 0.25");
+        assert_eq!(joined(&fill_value(Amount::Off)), "OFF");
+    }
 
     /// The text of `spans`, joined.
     fn joined(spans: &[Span]) -> String {
@@ -895,6 +1031,7 @@ mod tests {
             lists: None,
             relay: None,
             shapes: Shapes::default(),
+            applied: NOTHING_TOLD,
         })
     }
 
@@ -923,6 +1060,7 @@ mod tests {
                 "CUT FIRST",
                 "CONSOLE",
                 "BUILD",
+                "PAD",
                 "OUTPUT",
                 "SHAPE",
                 "MONITOR",
@@ -932,6 +1070,7 @@ mod tests {
                 "RESOLUTION DRAWN",
                 "FRAME GENERATION",
                 "RAY TRACING",
+                "FILL LIGHT",
                 "VIEW SHAPE",
                 "HUD STAGE",
                 "SCENE PLACE",
@@ -1034,6 +1173,7 @@ mod tests {
                 lists: None,
                 relay: None,
                 shapes: Shapes::default(),
+                applied: NOTHING_TOLD,
             });
             joined(right_of(&panel, "SHADERS"))
         };
@@ -1088,6 +1228,7 @@ mod tests {
             lists: None,
             relay: None,
             shapes: Shapes::default(),
+            applied: NOTHING_TOLD,
         });
         assert_eq!(joined(right_of(&panel, "WAITS FOR GPU")), "6.5 MS");
         assert_eq!(joined(right_of(&panel, "DRAWS A FRAME")), "3,412");

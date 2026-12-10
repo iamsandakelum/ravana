@@ -369,6 +369,7 @@ impl Worker {
                 lists: self.extended.0.lists,
                 relay: self.extended.0.told.relay.map(|relay| relay.landing),
                 shapes: crate::output::shapes::shapes(),
+                applied: status::Applied::now(),
             })
         });
         let (full, measured) = if showing & STATUS != 0 {
@@ -932,20 +933,31 @@ mod tests {
         }
     }
 
+    /// The dots an inch the previews are drawn at: those
+    /// `RAVANA_PREVIEW_DPI` names, else 144, 150 per cent.
+    fn preview_dpi() -> u32 {
+        std::env::var("RAVANA_PREVIEW_DPI")
+            .ok()
+            .and_then(|text| text.trim().parse::<u32>().ok())
+            .unwrap_or(144)
+    }
+
     /// The four panels as each output of [`PREVIEWED`] shows them, for a
     /// look by eye: with `RAVANA_PREVIEW_DIR` set, each is written there as
     /// `panels-<width>x<height>.png`, the counter, the full panel, the
     /// extended figures beside it and the settings menu at their places
-    /// over black, at the user's 150 per cent and the medium size, every
-    /// one inside the output and none over another.
+    /// over black, at 150 per cent, or the dots an inch `RAVANA_PREVIEW_DPI`
+    /// names (168 for 175 per cent), and the medium size, every one inside
+    /// the output and none over another.
     #[test]
     fn previews_the_panels() {
         let Some(folder) = std::env::var_os("RAVANA_PREVIEW_DIR").map(PathBuf::from) else {
             return;
         };
+        let dpi = preview_dpi();
         let mut kept = Vec::new();
-        let start = letter_height(144, PanelSize::Medium);
-        let readable = least_height(144).min(start);
+        let start = letter_height(dpi, PanelSize::Medium);
+        let readable = least_height(dpi).min(start);
         for (width, height) in PREVIEWED {
             let output = Output {
                 width,

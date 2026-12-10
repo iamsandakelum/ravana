@@ -104,7 +104,8 @@ fn name_heap() {
 }
 
 /// One look: the walk, the counts beside it, the title's own memory handed
-/// to its budget's answer, and the line.
+/// to its budget's answer, Ravana's heap and the arena handed to the
+/// panels, and the line.
 fn look_and_tell() {
     name_heap();
     let process = ravana_sys::memory::process();
@@ -115,6 +116,7 @@ fn look_and_tell() {
     let heap = crate::allocator::alive();
     let pc = ravana_graphics::memory::spill::pc_own();
     let arena = ravana_platform::xmem::pager::committed();
+    ravana_graphics::output::overlay::ram_told(heap, arena);
     let (pooled, trimmed) = ravana_graphics::list::host::pooled();
     let shaders = ravana_graphics::pipeline::kept();
     let (let_go, read_back) = ravana_graphics::pipeline::book::containers_counts();

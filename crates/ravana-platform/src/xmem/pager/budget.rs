@@ -51,9 +51,16 @@ const PAGE_MASK: u64 = !0xFFFF;
 
 /// Lowers the game's budgets as the switch or the card says, from the
 /// pager's init: the game has set them just before and hands nothing out
-/// before it.
+/// before it. The panels are handed the game's own pool budget and the one
+/// the pool keeps.
 pub(super) fn lower(title: &Title) {
     let own = peek(title.budget);
+    lower_from(title, own);
+    ravana_graphics::output::overlay::pool_told(own, peek(title.budget));
+}
+
+/// [`lower`] for a game whose own pool budget is `own`.
+fn lower_from(title: &Title, own: u64) {
     let card = card_budget();
     let card_own = card_own_memory();
     let console = gpu_memory(super::super::budget::console().title_memory());

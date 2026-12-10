@@ -17,12 +17,13 @@ use super::frames::Summary;
 use super::panel::Panel;
 use super::screen::Screen;
 use super::sheets::Output;
-use super::status::{self, History, Sources};
+use super::status::{self, Applied, History, Sources};
 use super::told::{
-    Ages, Asked, AudioWork, Barriers, Closes, Console, Detail, Drops, Fed, Holds, KeptHeaps,
-    Landings, Pacing, Passes, Queued, Queues, Rays, Relay, Scratch, Sends, Staged, Staging,
-    Standing, States, Sweep, Told, Watch,
+    Ages, Allotments, Asked, AudioWork, Barriers, Closes, Console, Detail, Drops, Fed, Holds,
+    KeptHeaps, Landings, Lowered, Pacing, Pad, Passes, Queued, Queues, Ram, Rays, Relay, Scratch,
+    Sends, Staged, Staging, Standing, States, StreamPool, Sweep, Told, Watch,
 };
+use crate::draw::fill_light::Amount;
 use crate::output::costs::{PARTS, Part};
 use crate::output::shapes::{Plane, Shapes};
 use crate::video::VideoMemory;
@@ -128,8 +129,10 @@ const BARRIERS_TOLD: Barriers = Barriers {
 /// questions asked ahead, a fifth of the runs on the second queue, a
 /// hold's workers making pipelines, slots on their old pictures, streamed
 /// textures a level down for the card's memory, the structures' cost
-/// learnt past their estimate, a few console instructions emulated, and
-/// the audio workers busy for about a third of a second.
+/// learnt past their estimate, a few console instructions emulated, the
+/// audio workers busy for about a third of a second, Ravana's heap and the
+/// streamed arena of a 31-minute run, the pool lowered for an 8 GB card,
+/// and the allotments' buffers holding 253 MiB of 896 in tiles.
 pub(super) const fn told() -> Told {
     Told {
         asked: Some(Asked {
@@ -215,6 +218,9 @@ pub(super) const fn told() -> Told {
             ms: 312.0,
             late: 0.0,
         }),
+        ram: Some(ram()),
+        pool: Some(pool()),
+        allotments: Some(allotments()),
         rays: Some(Rays {
             learnt: 1.42,
             slow: 2,
@@ -367,7 +373,49 @@ pub(super) fn full(output: Output) -> Panel {
         lists: Some(lists()),
         relay: Some(2.4),
         shapes: shapes(),
+        applied: applied(),
     })
+}
+
+/// What a run applied: a DualSense over Bluetooth, ray tracing off with
+/// the structures and reflections lowered and the global illumination
+/// kept, and the fill light at Ravana's default share.
+pub(super) const fn applied() -> Applied {
+    Applied {
+        pad: Some((Pad::DualSense, true)),
+        lowered: Some(Lowered {
+            structures: true,
+            illumination: false,
+            reflections: true,
+        }),
+        fill: Amount::Estimate(0.8),
+    }
+}
+
+/// Ravana's heap and the streamed arena of a 31-minute run, with the
+/// shaders its heap held.
+const fn ram() -> Ram {
+    Ram {
+        alive: 1_778.0,
+        arena: 2_295.0,
+        shaders: 212.0,
+    }
+}
+
+/// The game's pool budget lowered for an 8 GB card.
+const fn pool() -> StreamPool {
+    StreamPool {
+        own: 3_977.0,
+        budget: 2_374.0,
+    }
+}
+
+/// The allotments' buffers holding 253 MiB of their 896 in tiles.
+const fn allotments() -> Allotments {
+    Allotments {
+        held: 253.0,
+        whole: 896.0,
+    }
 }
 
 /// A 21:9 picture: the view 2.39 wide for its height, the HUD laid out on

@@ -37,6 +37,7 @@ mod map;
 mod notices;
 mod output;
 mod pad_effects;
+mod pad_shown;
 mod pager;
 mod phases;
 mod private;
@@ -511,6 +512,7 @@ fn bootstrap() -> Result<u32, String> {
     watchdog::quiet(image);
     private::schedule();
     audio::install();
+    pad_shown::install();
     ravana_platform::xmem::budget::card_charge_from(ravana_graphics::video::card_charge);
     let paced = ravana_platform::process::pace::pace();
     tracing::info!(target: "host", ?paced, "the process's pace");
