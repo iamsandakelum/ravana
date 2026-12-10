@@ -525,6 +525,40 @@ pub(super) fn scratch(host: &Host, len: u64) -> Option<Buffer> {
     Some(buffer)
 }
 
+/// Lets go every scratch buffer the pool keeps and forgets the need it
+/// kept them for, so host structures' memory holds no scratch of earlier
+/// work: for a test that bounds that memory, whose bound must stand
+/// against its own work alone. The buffers go on the releasing thread, out
+/// of the bytes made.
+#[cfg(test)]
+pub(super) fn scratch_let_go() {
+    let gone = {
+        let mut pool = SCRATCH.lock().unwrap_or_else(PoisonError::into_inner);
+        pool.kept_bytes = 0;
+        pool.need = Need::new();
+        std::mem::take(&mut pool.kept)
+    };
+    for buffer in gone {
+        SCRATCH_MADE.fetch_sub(buffer.size, Ordering::Relaxed);
+        crate::resource::release::elsewhere(buffer);
+    }
+}
+
+/// Leaves in the pool a scratch buffer of at least `bytes` made on `host`
+/// whose need has lapsed, as earlier work leaves one: the next buffer given
+/// back lets it go, and host structures' memory drops by it then.
+#[cfg(test)]
+pub(super) fn scratch_left(host: &Host, bytes: u64) {
+    let Some(buffer) = scratch(host, bytes) else {
+        return;
+    };
+    let mut pool = SCRATCH.lock().unwrap_or_else(PoisonError::into_inner);
+    pool.out = pool.out.saturating_sub(buffer.size);
+    pool.kept_bytes += buffer.size;
+    pool.kept.push(buffer);
+    pool.need = Need::new();
+}
+
 /// Takes back `buffer`, a scratch buffer its list is done with, into the
 /// pool, which keeps what the scene's need and the card's line allow
 /// ([`Need::kept`]) and lets the largest beyond it go on the releasing

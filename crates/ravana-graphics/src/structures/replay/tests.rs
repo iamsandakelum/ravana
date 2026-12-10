@@ -6,8 +6,10 @@
 
 use std::time::Duration;
 
-use super::super::{frozen, timing};
+use super::super::{budget, frozen, slabs, timing};
 use super::{Found, Mode, RUNS, Replay, Sending, Watch, meshes, on_the_card, stretch};
+use crate::host::Host;
+use crate::list::host::HostList;
 
 /// The runs' sending: each neighbouring pair of a frame's lists swapped by
 /// a chance in four, nothing beside, no bursts.
@@ -143,7 +145,7 @@ struct Expect {
 /// play: a quarter of its memory target, the budget Windows gives less a
 /// sixteenth of it or 256 MiB, as `resource::room::target` has it; none
 /// where Windows gives no budget.
-fn card_bound(host: &crate::host::Host) -> Option<u64> {
+fn card_bound(host: &Host) -> Option<u64> {
     let budget = crate::video::video_memory(host.adapter()?)?.budget;
     Some(budget.saturating_sub((budget / 16).max(256 << 20)) / 4)
 }
@@ -326,19 +328,114 @@ fn stressed_ring_alone_on_the_card() {
     stressed(sending, (seconds_or(20), 17), expect);
 }
 
-/// On the card, host structures' memory bound 48 MiB past what they hold
-/// as the replay begins, against frames of twenty builds each: bottom
-/// levels past the bound wait for a later frame, counted, and nothing is
-/// read unbuilt or named before built, though once the ring is full those
-/// whose inputs cannot be kept go past the bound.
+/// What the memory bound's test reads of the card's state, to tell with a
+/// failure: host structures' memory in its slabs, its pool of triangles'
+/// copies and its scratch; the ring's free bytes, the snapshots taken and
+/// the builds gone past the frame's share for want of room in it; the
+/// bottom levels held as past the bound and gone past it at their call;
+/// the builds held all told; and the lists set aside unfinished.
+#[derive(Debug, Clone, Copy)]
+#[expect(dead_code, reason = "read through Debug, for a failure's message")]
+struct Ring {
+    /// Host structures' slabs, bytes.
+    slabs: u64,
+    /// Their pool of triangles' copies, bytes.
+    pool: u64,
+    /// Their scratch, bytes.
+    scratch: u64,
+    /// The ring's free bytes.
+    free: u64,
+    /// Snapshots taken since the start.
+    snapshots: u64,
+    /// Builds gone past the frame's share for want of room in the ring.
+    no_room: u64,
+    /// Bottom levels held as past the bound, and gone past it at their call.
+    bound: [u64; 2],
+    /// Builds held all told since the start.
+    held: u64,
+    /// Lists set aside whose submission the card has not run.
+    aside: usize,
+}
+
+impl Ring {
+    /// The card's state now.
+    fn now() -> Self {
+        let ([snapshots, no_room, _], free) = frozen::figures();
+        let [past, _, went] = budget::memory_figures();
+        Self {
+            slabs: slabs::bytes(),
+            pool: super::super::positions::figures().0,
+            scratch: slabs::scratch_made(),
+            free,
+            snapshots,
+            no_room,
+            bound: [past, went],
+            held: budget::figures().1,
+            aside: crate::list::host::set_aside_count(),
+        }
+    }
+}
+
+/// Settles the card for a test that bounds host structures' memory, as
+/// earlier work on it may have left it: the card runs all sent so far, the
+/// lists set aside are recycled as any that has run, the builds earlier
+/// work left waiting are let go with their snapshots, and the scratch the
+/// pool keeps for earlier work with them, so the bound stands against the
+/// test's own work alone; why not, where the card refuses.
+fn settled(host: &Host) -> Result<(), String> {
+    let mut list = HostList::fresh(host).map_err(|error| error.to_string())?;
+    list.close().map_err(|error| error.to_string())?;
+    host.run_now(&[list.command_list()])
+        .map_err(|error| error.to_string())?;
+    list.recycle();
+    HostList::fresh(host)
+        .map_err(|error| error.to_string())?
+        .recycle();
+    budget::forget(0, u64::MAX);
+    slabs::scratch_let_go();
+    Ok(())
+}
+
+/// On the card, host structures' memory bound 8 MiB past what they hold
+/// as the replay begins, the card settled first ([`settled`]) and nothing
+/// taught, against frames of twenty builds each: bottom levels past the
+/// bound wait for a later frame, counted, and nothing is read unbuilt or
+/// named before built, though once the ring is full those whose inputs
+/// cannot be kept go past the bound. The replay's own scratch, made again
+/// from none once the card is settled, passes the bound whatever free room
+/// earlier work left in the buffers structures lie in, which the replay's
+/// structures may fill without the memory growing. A failure tells the
+/// card's state as the replay began and ended ([`Ring`]).
 #[test]
 fn builds_past_the_memory_bound_wait_on_the_card() {
+    bound_held(None);
+}
+
+/// The same after earlier work left 256 MiB of scratch whose need has
+/// lapsed, which the replay's first scratch given back would let go,
+/// dropping host structures' memory far under the bound: settled first,
+/// the bound stands against the replay's own work and builds wait.
+#[test]
+fn builds_past_the_memory_bound_wait_after_scratch_left_on_the_card() {
+    bound_held(Some(256 << 20));
+}
+
+/// The memory bound's replay, after `left` bytes of scratch left by
+/// earlier work where given, held to what its tests say.
+fn bound_held(left: Option<u64>) {
     let meshes = meshes(23, 48, 0);
-    let [held_before, _, _] = super::super::budget::memory_figures();
+    let [held_before, _, _] = budget::memory_figures();
     let bound = std::cell::Cell::new(0_u64);
+    let began = std::cell::Cell::new(None);
     let Some(outcome) = on_the_card(Mode::Ordered, |host| {
+        if let Some(bytes) = left {
+            slabs::scratch_left(host, bytes);
+        }
+        settled(host)?;
+        let _untaught = timing::Lesson::untaught();
         let replay = Replay::new(host, (Mode::Ordered, AS_RUN), (&meshes, 0), 29);
-        bound.set(super::super::card_bytes() + (48 << 20));
+        bound.set(super::super::card_bytes() + (8 << 20));
+        began.set(Some(Ring::now()));
         super::super::BOUND_TESTED.set(Some(bound.get()));
         let found = replay.run(&[stretch(60, [1_200, 0, 0, 0, 60, 6_000, 0])]);
         super::super::BOUND_TESTED.set(None);
@@ -346,13 +443,18 @@ fn builds_past_the_memory_bound_wait_on_the_card() {
     }) else {
         return;
     };
-    let found = outcome.unwrap_or_else(|why| panic!("the bound's replay failed: {why}"));
-    let [held_after, _, _] = super::super::budget::memory_figures();
-    assert!(held_after > held_before && found.held > 0, "{found:?}");
+    let ended = Ring::now();
+    let state = format!("began {:?}, ended {ended:?}", began.get());
+    let found = outcome.unwrap_or_else(|why| panic!("the bound's replay failed: {why}; {state}"));
+    let [held_after, _, _] = budget::memory_figures();
+    assert!(
+        held_after > held_before && found.held > 0,
+        "{found:?}; {state}"
+    );
     assert_eq!(
         (found.unbuilt_reads, found.named_before_built),
         (0, 0),
-        "{found:?}"
+        "{found:?}; {state}"
     );
 }
 
