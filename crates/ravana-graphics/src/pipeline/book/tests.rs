@@ -9,8 +9,8 @@ use std::io::Write as _;
 use std::time::Duration;
 
 use super::{
-    Entry, PIPELINES, SHADERS, flush, lies_at, note_in, open_in, pipeline_record, read_back,
-    read_book, read_entry, record_of, recorded,
+    Entry, PIPELINES, SHADERS, WHOLE, flush, lies_at, note_in, open_in, pipeline_record, read_back,
+    read_book, read_entry, record_of, recorded, whole,
 };
 use crate::pipeline::intern;
 use crate::pipeline::record::Record;
@@ -93,18 +93,28 @@ fn refuses_broken_entries() {
     assert_eq!(read_entry(&record[4..30]), None);
 }
 
-/// A recording run is recorded once its book has taken nothing new for 20 s
-/// after the later of its first frame and its last new pipeline, never
-/// before its first frame, and always after 4 minutes.
+/// A recording run is recorded once its book has taken nothing new for 30 s
+/// after the later of the render phases' making and its last new pipeline,
+/// never before the render phases, and always after 5 minutes.
 #[test]
 fn records_until_quiet() {
     let seconds = Duration::from_secs;
-    assert!(!recorded(seconds(100), None, seconds(5)));
-    assert!(recorded(seconds(240), None, seconds(5)));
-    assert!(!recorded(seconds(29), Some(seconds(10)), seconds(5)));
-    assert!(recorded(seconds(30), Some(seconds(10)), seconds(5)));
-    assert!(!recorded(seconds(69), Some(seconds(10)), seconds(50)));
-    assert!(recorded(seconds(70), Some(seconds(10)), seconds(50)));
+    assert!(!recorded(seconds(200), None, seconds(5)));
+    assert!(recorded(seconds(300), None, seconds(5)));
+    assert!(!recorded(seconds(39), Some(seconds(10)), seconds(5)));
+    assert!(recorded(seconds(40), Some(seconds(10)), seconds(5)));
+    assert!(!recorded(seconds(79), Some(seconds(10)), seconds(50)));
+    assert!(recorded(seconds(80), Some(seconds(10)), seconds(50)));
+}
+
+/// A book is whole once the file beside it says so.
+#[test]
+fn whole_once_marked() {
+    let folder = folder("whole");
+    std::fs::create_dir_all(&folder).unwrap();
+    assert!(!whole(&folder));
+    std::fs::write(folder.join(WHOLE), "3\n").unwrap();
+    assert!(whole(&folder));
 }
 
 /// The containers a flush appends are known on disk where their bytes lie:

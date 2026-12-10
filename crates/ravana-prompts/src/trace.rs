@@ -117,26 +117,34 @@ fn key_words(number: i32) -> String {
     crate::remap::keys_of(number).unwrap_or_else(|| format!("picture {number}"))
 }
 
-/// The styles prompts' tokens asked for, each logged once.
+/// The styles prompts' tokens asked for, each logged once, and the tokens
+/// of those naming no input, each logged once.
 static STYLES: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
-/// The most styles logged.
-const STYLES_TOLD: usize = 16;
+/// The most styles and tokens logged.
+const STYLES_TOLD: usize = 32;
 
 /// Logs the first prompt token of each style `style`, for the input
-/// `input`, whatever the switch: which styles ask for a long press is not
-/// known yet, and a run that shows them tells it.
-pub(crate) fn style(style: &str, input: Option<u32>) {
+/// `input`, its text `token` with it, whatever the switch: which styles ask
+/// for a long press is not known yet, nor what a token naming no input
+/// asks for, and a run that shows them tells it.
+pub(crate) fn style(style: &str, input: Option<u32>, token: &[u8]) {
+    let token = String::from_utf8_lossy(token.get(..token.len().min(96)).unwrap_or_default());
+    let told = match input {
+        Some(_) => style.to_owned(),
+        None => format!("{style} {token}"),
+    };
     let mut seen = STYLES.lock().unwrap_or_else(PoisonError::into_inner);
-    if seen.len() >= STYLES_TOLD || seen.iter().any(|known| known == style) {
+    if seen.len() >= STYLES_TOLD || seen.contains(&told) {
         return;
     }
-    seen.push(style.to_owned());
+    seen.push(told);
     drop(seen);
     tracing::info!(
         target: "prompts",
         style,
         input = %input_words(input),
+        %token,
         "a prompt's token names its style"
     );
 }

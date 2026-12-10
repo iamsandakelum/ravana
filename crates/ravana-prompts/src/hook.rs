@@ -497,7 +497,7 @@ unsafe extern "system" fn read_token_into(reader: u64, token: *const u8, list: *
         let text = unsafe { read_token(token) };
         let input = token_input(&text);
         if let Some(style) = token_style(&text) {
-            trace::style(style, input);
+            trace::style(style, input, &text);
         }
         input
     } else {

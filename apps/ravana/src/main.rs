@@ -209,7 +209,7 @@ fn run(cli: &Cli, alone: bool) -> anyhow::Result<ExitCode> {
             again,
             most,
             seconds,
-            all,
+            all: _,
         } => warm::command(
             &config,
             warm::Options {
@@ -217,7 +217,7 @@ fn run(cli: &Cli, alone: bool) -> anyhow::Result<ExitCode> {
                 again: *again,
                 most: *most,
                 limit: seconds.map(Duration::from_secs),
-                all: *all,
+                all: true,
                 mode: warm::Mode::Alone,
             },
             cli.plain,

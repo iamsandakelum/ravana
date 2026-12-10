@@ -9,9 +9,13 @@
 //! hold yet; the first note learns what the files hold and cuts a torn
 //! tail. A pipeline is read back by its number in the pipelines file, its
 //! shaders from the shaders file. A run started to record the book,
-//! `RAVANA_RECORD_BOOK=1`, ends itself once the book has taken nothing new
-//! for 20 s after the first frame, or after 4 minutes, the book appended
-//! first: the title makes nearly all its pipelines as it starts.
+//! `RAVANA_RECORD_BOOK=1`, ends itself once the game has made its render
+//! phases and the book has then taken nothing new for 30 s, or after 5
+//! minutes, the book appended first: the title makes most of its pipelines
+//! as it starts and the rest as it makes its render phases, after the
+//! start press. Once the render phases are made with the book kept, in a
+//! recording run or in play, `known-whole.txt` beside the book says it
+//! holds both batches, so a warm records it no more.
 //!
 //! The containers the book holds on disk, those it found and those its
 //! writer appended, are where a shader's container is read back by its
@@ -34,7 +38,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs::{File, OpenOptions};
 use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -52,12 +56,23 @@ static PIPELINE_BOOK: Flag = Flag::new("RAVANA_PIPELINE_BOOK", Rule::OnlyIfOne);
 /// starting the game.
 static RECORD_BOOK: Flag = Flag::new("RAVANA_RECORD_BOOK", Rule::OnlyIfOne);
 
-/// How long a recording run's book must take nothing new, after the first
-/// frame, before the run ends.
-const QUIET: Duration = Duration::from_secs(20);
+/// How long a recording run's book must take nothing new, after the
+/// render phases are made, before the run ends.
+const QUIET: Duration = Duration::from_secs(30);
 
 /// The longest a recording run lasts.
-const MOST_RECORDING: Duration = Duration::from_secs(240);
+const MOST_RECORDING: Duration = Duration::from_secs(300);
+
+/// The file beside the book that says it holds the pipelines of the
+/// render phases too: written once they are made with the book kept.
+pub const WHOLE: &str = "known-whole.txt";
+
+/// When the render phases were made, in milliseconds into the run, plus
+/// one; 0 before.
+static PHASES_AT: AtomicU64 = AtomicU64::new(0);
+
+/// Whether the book was said whole this run.
+static SAID_WHOLE: AtomicBool = AtomicBool::new(false);
 
 /// How often a recording run looks whether it is done.
 const LOOK_EVERY: Duration = Duration::from_millis(500);
@@ -474,13 +489,52 @@ pub fn flush_now() {
     }
 }
 
-/// Whether a recording run is recorded `elapsed` into it: it has run 4
-/// minutes, or its book has taken nothing new for 20 s since the later of
-/// its first frame, `first_frame` into it, and its last new pipeline,
+/// Whether a recording run is recorded `elapsed` into it: it has run 5
+/// minutes, or its book has taken nothing new for 30 s since the later of
+/// the render phases' making, `phases` into it, and its last new pipeline,
 /// `last_new` into it.
-pub fn recorded(elapsed: Duration, first_frame: Option<Duration>, last_new: Duration) -> bool {
+pub fn recorded(elapsed: Duration, phases: Option<Duration>, last_new: Duration) -> bool {
     elapsed >= MOST_RECORDING
-        || first_frame.is_some_and(|first| elapsed.saturating_sub(first.max(last_new)) >= QUIET)
+        || phases.is_some_and(|phases| elapsed.saturating_sub(phases.max(last_new)) >= QUIET)
+}
+
+/// When the render phases were made, into the run; none before.
+fn phases_at() -> Option<Duration> {
+    match PHASES_AT.load(Ordering::Acquire) {
+        0 => None,
+        at => Some(Duration::from_millis(at - 1)),
+    }
+}
+
+/// Notes that the game made its render phases: with the book kept, what it
+/// noted is appended and [`WHOLE`] written beside it, once, as the book
+/// now holds the pipelines of the start and of the render phases.
+pub fn phases_made() {
+    let at = u64::try_from(STARTED.elapsed().as_millis()).unwrap_or(u64::MAX - 1);
+    let _ = PHASES_AT.compare_exchange(0, at + 1, Ordering::AcqRel, Ordering::Acquire);
+    if !PIPELINE_BOOK.on() || SAID_WHOLE.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    flush_now();
+    let Some(folder) = folder() else {
+        return;
+    };
+    let records = match &*BOOK.lock().unwrap_or_else(PoisonError::into_inner) {
+        Book::Open(open) => open.keys.len(),
+        Book::Unopened | Book::Off => return,
+    };
+    if let Err(error) = std::fs::write(folder.join(WHOLE), format!("{records}\n")) {
+        tracing::warn!(target: "pipelines", %error, "the book could not be marked whole");
+        return;
+    }
+    tracing::info!(target: "pipelines", records, "the book holds the render phases' pipelines: it is whole");
+}
+
+/// Whether the book in `folder` holds the render phases' pipelines too,
+/// as [`WHOLE`] beside it says.
+#[must_use]
+pub fn whole(folder: &Path) -> bool {
+    folder.join(WHOLE).is_file()
 }
 
 /// Watches a recording run, `RAVANA_RECORD_BOOK=1`: once it is recorded,
@@ -491,21 +545,17 @@ pub fn end_when_recorded(end: fn()) {
         return;
     }
     LazyLock::force(&STARTED);
-    tracing::info!(target: "pipelines", "a run recording the book: it ends itself once the book has taken nothing new for 20 s after the first frame, or after 4 minutes");
+    tracing::info!(target: "pipelines", "a run recording the book: it ends itself once the game has made its render phases and the book has then taken nothing new for 30 s, or after 5 minutes");
     let _ = std::thread::Builder::new()
         .name(String::from("ravana book recording"))
         .spawn(move || {
-            let mut first_frame = None;
             loop {
                 std::thread::sleep(LOOK_EVERY);
                 let elapsed = STARTED.elapsed();
-                if first_frame.is_none() && crate::frames_begun() > 0 {
-                    first_frame = Some(elapsed);
-                }
                 let last_new = Duration::from_millis(LAST_NEW.load(Ordering::Relaxed));
-                if recorded(elapsed, first_frame, last_new) {
+                if recorded(elapsed, phases_at(), last_new) {
                     flush_now();
-                    tracing::info!(target: "pipelines", added = ADDED.load(Ordering::Relaxed), seconds = elapsed.as_secs(), "the book is recorded: the run ends itself");
+                    tracing::info!(target: "pipelines", added = ADDED.load(Ordering::Relaxed), seconds = elapsed.as_secs(), phases = phases_at().is_some(), "the book is recorded: the run ends itself");
                     end();
                     return;
                 }

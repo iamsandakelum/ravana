@@ -7,12 +7,15 @@
 //! starts with the pipelines earlier play asked for built and its first
 //! frames wait for none or drop none. The loading screen keeps showing
 //! meanwhile, and the game's hang watchdog is quiet (`crate::watchdog`).
+//! With the book of created pipelines kept, the making is followed even
+//! without the hold, and the book is marked whole once it returns, as it
+//! then holds the second batch too.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use ravana_core::switches::{Flag, Number, Rule};
-use ravana_graphics::pipeline::build_queue;
+use ravana_graphics::pipeline::{book, build_queue};
 use ravana_sys::patch::{self, detour};
 
 /// `RAVANA_PHASES_HOLD`, on unless 0: the render phases' making waits for
@@ -39,14 +42,24 @@ fn longest() -> Duration {
 }
 
 /// In the place of the render phases' making: the function as it was,
-/// the pipelines it created and those started at their creation counted,
-/// then the hold until the pipelines queued are built, logged.
+/// the book told, the pipelines it created and those started at their
+/// creation counted, then, with the hold on, the hold until the pipelines
+/// queued are built, logged.
 extern "system" fn making() -> u64 {
     let at = MAKE.load(Ordering::Acquire);
     let original = unsafe { std::mem::transmute::<usize, extern "system" fn() -> u64>(at) };
     let (created, started) = build_queue::creations();
     let result = original();
+    book::phases_made();
     let (created_now, started_now) = build_queue::creations();
+    if !PHASES_HOLD.on() {
+        tracing::info!(
+            target: "pipelines",
+            created = created_now.saturating_sub(created),
+            "the game's render phases are made"
+        );
+        return result;
+    }
     let hold = build_queue::hold_until_built(longest());
     tracing::info!(
         target: "pipelines",
@@ -62,11 +75,11 @@ extern "system" fn making() -> u64 {
 }
 
 /// Takes over the render phases' making in the image at `base`, whose
-/// executable hashes to `build`, unless `RAVANA_PHASES_HOLD=0`, its start
-/// checked first; left as it was, and logged, when the build is unknown or
-/// the start differs. Called before the game runs.
+/// executable hashes to `build`, unless `RAVANA_PHASES_HOLD=0` and the book
+/// is not kept, its start checked first; left as it was, and logged, when
+/// the build is unknown or the start differs. Called before the game runs.
 pub(crate) fn install(base: usize, build: Option<&str>) {
-    if !PHASES_HOLD.on() {
+    if !PHASES_HOLD.on() && !book::kept() {
         return;
     }
     let Some(phases) = build
@@ -84,7 +97,11 @@ pub(crate) fn install(base: usize, build: Option<&str>) {
     let hook = making as *const () as usize;
     match unsafe { detour::detour(base + site.offset, site.start, site.moved, hook, &MAKE) } {
         Ok(()) => {
-            tracing::info!(target: "pipelines", seconds = longest().as_secs(), "the game's render phases' making waits for the pipelines queued (RAVANA_PHASES_HOLD)");
+            if PHASES_HOLD.on() {
+                tracing::info!(target: "pipelines", seconds = longest().as_secs(), "the game's render phases' making waits for the pipelines queued (RAVANA_PHASES_HOLD)");
+            } else {
+                tracing::info!(target: "pipelines", "the game's render phases' making is followed for the book");
+            }
         }
         Err(error) => {
             tracing::warn!(target: "pipelines", %error, "the game's render phases' making could not be taken over; it is not held");

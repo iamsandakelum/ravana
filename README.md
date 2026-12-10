@@ -298,9 +298,10 @@ Before play, Ravana prepares the game:
 
 1. It copies the game's executable into its cache and prepares the copy.
 2. It translates the game's shaders on all CPU cores, in about two minutes on the reference laptop. This repeats only when an update changes the translator.
-3. It builds pipelines: every compute pipeline the game ships, the graphics pipelines a new game and the story need, and those earlier play used. This takes several minutes the first time, and seconds later unless the GPU driver changed.
+3. It records the pipelines the game makes. The game opens by itself with empty saves, presses start, and closes itself after a few minutes. Leave its window open. This happens once.
+4. It builds every pipeline: the game's shipped ones and the ~88,000 it makes. This takes several minutes the first time, and seconds later unless the GPU driver changed.
 
-Other pipelines are built in the background during play. A warm-up you stop resumes where it stopped.
+A warm-up you stop resumes where it stopped.
 
 One row of workers follows the step at hand: the workers busy, the count done, the rate and the time left. On a narrow console the rate and the time left give way first.
 
@@ -402,14 +403,14 @@ With the mouse, click a row, the arrows beside a value, or a tab. The wheel scro
 |---|---|
 | `ravana` | Opens the launch screen. From a script or with `--plain`, it works like `ravana run`. |
 | `ravana run [--no-warm] [--verbose]` | Starts the game, building missing pipelines first unless `--no-warm` is given or `[play] warm = false`. `--verbose` opens the log view. |
-| `ravana warm [--all] [--jobs N] [--for SECONDS] [--most N] [--again]` | Builds pipelines ahead of play. `--all` builds every recorded pipeline and `--again` rebuilds them. `--jobs` sets parallel builds (default: three quarters of the CPU threads, a quarter on battery). `--for` and `--most` stop after a time or a count. |
+| `ravana warm [--jobs N] [--for SECONDS] [--most N] [--again]` | Builds every pipeline the game makes ahead of play, as the launch screen does before a start. `--again` rebuilds them. `--jobs` sets parallel builds (default: three quarters of the CPU threads, a quarter on battery). `--for` and `--most` stop after a time or a count. |
 | `ravana doctor` | Checks the PC and the game dump |
 | `ravana paths` | Shows the game folder, Ravana's folder and the settings file in use |
 | `ravana controls [--defaults]` | Lists every key binding. `--defaults` leaves out your changes. |
 | `ravana get dlss` · `fsr` · `d3d12` · `aftermath` | Downloads an [optional extra](#optional-extras) |
 | `ravana get bcpack [FILE]` | Copies the BCPack tables built into `ravana.exe` into place, or imports them from `FILE` |
 
-With no pipeline records yet, `ravana warm` first starts the game briefly to record them.
+Until the pipeline records are complete, `ravana warm` first starts the game by itself to record them.
 
 Every command accepts `--game-dir FOLDER`, `--home FOLDER` (Ravana's folder), `--config FILE`, `--console series-x` or `series-s`, and `--plain` (text lines instead of panels). `ravana help <command>` shows the details.
 
@@ -812,7 +813,7 @@ Ravana is not affiliated with any of their makers. You are responsible for using
 |---|---|---|
 | Frame rate in the story | About 12 to 17 fps | A steady 30 fps without frame generation |
 | RAM used by the game | About 14 GB | 12 GB |
-| Pipeline stalls | Most pipelines are built before play, the rest in the background | None |
+| Pipeline stalls | Every pipeline is built before play | None |
 
 Frames from frame generation do not count toward the 30 fps goal.
 

@@ -99,11 +99,29 @@ pub(crate) const RECORD: &str = "record";
 pub(crate) const BOOK: &str = "book";
 
 /// What the recording stage says while the game records the book.
-const RECORDING: &str = "the game starts for a minute and closes itself";
+const RECORDING: &str = "the game opens, presses start by itself and closes itself; leave it open";
 
 /// The longest the warm waits for a recording run, past the run's own
-/// four minutes.
-const MOST_RECORDING: Duration = Duration::from_secs(360);
+/// five minutes.
+const MOST_RECORDING: Duration = Duration::from_secs(420);
+
+/// The file beside the book that counts the runs started to record it,
+/// a line each, so a book a run never makes whole is recorded at most
+/// [`RECORD_TRIES`] times.
+const BOOK_TRIES: &str = "known-tries.txt";
+
+/// The most runs started to record a book that is not whole.
+const RECORD_TRIES: usize = 2;
+
+/// When a recording run's presses of A start, after the game opens its
+/// input, in seconds.
+const PRESS_FROM: u32 = 16;
+
+/// How often a recording run presses A, in seconds.
+const PRESS_EVERY: u32 = 3;
+
+/// When a recording run's presses of A stop, in seconds.
+const PRESS_UNTIL: u32 = 280;
 
 /// How often the warm counts the book while the game records it.
 const COUNT_EVERY: Duration = Duration::from_millis(500);
@@ -253,6 +271,10 @@ const BOOK_PIPELINES: &str = "known-pipelines.bin";
 /// The book's file of shaders.
 const BOOK_SHADERS: &str = "known-shaders.bin";
 
+/// The file the runtime writes beside the book once the game made its
+/// render phases with the book kept: the book then holds their pipelines.
+const BOOK_WHOLE: &str = "known-whole.txt";
+
 /// The runtime's early list: the keys of the pipelines its draws asked for
 /// in earlier runs, a line each.
 const BOOK_EARLY: &str = "early-pipelines.txt";
@@ -339,8 +361,8 @@ pub(crate) struct Options {
     pub(crate) most: Option<usize>,
     /// Gives out records for at most this long.
     pub(crate) limit: Option<Duration>,
-    /// Builds every record of the book, not only those earlier play asked
-    /// for.
+    /// Builds every record of the books, not only those earlier play asked
+    /// for: every warm but the one while the game plays.
     pub(crate) all: bool,
     /// Where it runs, which says how much it builds.
     pub(crate) mode: Mode,
@@ -349,14 +371,12 @@ pub(crate) struct Options {
 /// Where a warm runs, which says how much it builds.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) enum Mode {
-    /// Before play: of the game's pipeline pack it builds only those
-    /// play asks for first, so a start never waits for all, and it
-    /// records no empty book, as the game is about to start anyway.
+    /// Before play: it records a book that is not whole by starting the
+    /// game, and builds every pipeline of every book, so the game builds
+    /// none while it loads.
     #[default]
     BeforePlay,
-    /// On its own, as `ravana warm`: it records an empty book by starting
-    /// the game, and builds every pipeline of the books the game's files
-    /// give.
+    /// On its own, as `ravana warm`: as before play, on a panel of its own.
     Alone,
     /// While the game plays: it builds what the warm before play left of
     /// the books the game's files give, quietly, see [`during`].
@@ -797,7 +817,10 @@ pub(crate) fn before_play<'a>(
     match warm(
         config,
         game,
-        Options::default(),
+        Options {
+            all: true,
+            ..Options::default()
+        },
         Shows::Watched(Box::new(watch)),
     ) {
         Ok(warmed) => Ahead::of(&warmed),
@@ -816,7 +839,10 @@ pub(crate) fn before_play_in_lines(config: &Config, game: &Prepared) -> Ahead {
     match warm(
         config,
         game,
-        Options::default(),
+        Options {
+            all: true,
+            ..Options::default()
+        },
         Shows::Panel { surface, alone },
     ) {
         Ok(warmed) => {
@@ -1148,7 +1174,7 @@ fn warm(config: &Config, game: &Prepared, options: Options, shows: Shows<'_>) ->
     let (marks, (done, bad)) = marks_of(&folder, &fingerprint, options.again);
     let total = book_records(&folder.join(BOOK_PIPELINES)).unwrap_or(0);
     let built = (0..total).all(|record| done.contains(&record) || bad.contains(&record));
-    let records = total == 0 && options.mode == Mode::Alone;
+    let records = wants_record(&folder, options.mode);
     let shipped = plans(&folder, (game, &archive), (&translator, &card), options);
     let asked = Order::read(&folder).asked;
     let kept = keep::wanted();
@@ -1571,9 +1597,14 @@ impl Work<'_> {
     ) -> Result<Booking<'s>> {
         let recorded = progress.stage(self.places.record);
         let known = book_records(&self.folder.join(BOOK_PIPELINES)).unwrap_or(0);
-        if known == 0 && self.options.mode == Mode::Alone {
+        if wants_record(&self.folder, self.options.mode) {
             progress.done_doing();
-            record_book(self.config, self.game, &self.folder, &recorded)?;
+            let now = record_book(self.config, self.game, &self.folder, &recorded)?;
+            if self.together {
+                progress
+                    .stage(self.places.pipelines)
+                    .grow(now.saturating_sub(known as u64));
+            }
         } else {
             recorded.kept(known as u64);
         }
@@ -1790,7 +1821,12 @@ impl Work<'_> {
         }
         let keys = book_keys(&self.folder.join(BOOK_PIPELINES)).unwrap_or_default();
         let elsewhere = records_taken(&keys, &taken);
-        let (before, pending) = book_share(&keys, (&self.done, &self.bad), &elsewhere, &self.asked);
+        let (before, pending) = book_share(
+            &keys,
+            (&self.done, &self.bad),
+            &elsewhere,
+            (&self.asked, self.options.all),
+        );
         planned.book = before + pending;
         planned.total += planned.book;
         planned.done += before;
@@ -1973,16 +2009,16 @@ struct Planned {
 }
 
 /// Of the book of created pipelines whose records have the keys in `keys`,
-/// those play asks for first, by `asked`: how many are ready, built before
-/// by the marks `done` or by another book, `elsewhere`, and how many are
-/// left to build, none set aside by `bad`.
+/// every one when `all`, else those play asks for first, by `asked`: how
+/// many are ready, built before by the marks `done` or by another book,
+/// `elsewhere`, and how many are left to build, none set aside by `bad`.
 fn book_share(
     keys: &[String],
     (done, bad): (&HashSet<usize>, &HashSet<usize>),
     elsewhere: &HashSet<usize>,
-    asked: &HashSet<String>,
+    (asked, all): (&HashSet<String>, bool),
 ) -> (u64, u64) {
-    let first = |record: usize| keys.get(record).is_some_and(|key| asked.contains(key));
+    let first = |record: usize| all || keys.get(record).is_some_and(|key| asked.contains(key));
     let ready = |record: usize| {
         done.contains(&record) || !bad.contains(&record) && elsewhere.contains(&record)
     };
@@ -2254,9 +2290,13 @@ fn record_book(config: &Config, game: &Prepared, folder: &Path, stage: &Stage) -
     config.create_dir(&config.logs_dir())?;
     let (output, _, _) = crate::run::output(config, game.known);
     let mut command = crate::run::game_command(config, game, output, &log, false);
+    note_try(folder);
     command
         .env("RAVANA_RECORD_BOOK", "1")
         .env("RAVANA_PIPELINE_BOOK", "1")
+        .env("RAVANA_PHASES_HOLD", "0")
+        .env("RAVANA_FIRST_EARLY", "0")
+        .env("RAVANA_PRESS", presses())
         .env("RAVANA_SAVES", &saves)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -2284,6 +2324,34 @@ fn record_book(config: &Config, game: &Prepared, folder: &Path, stage: &Stage) -
     stage.reach(recorded);
     stage.finish();
     Ok(recorded)
+}
+
+/// The presses of a recording run: A every [`PRESS_EVERY`] seconds from
+/// [`PRESS_FROM`] to [`PRESS_UNTIL`], past the start screen and the first
+/// screens of a new game, so the game makes its render phases.
+fn presses() -> String {
+    (PRESS_FROM..PRESS_UNTIL)
+        .step_by(PRESS_EVERY as usize)
+        .map(|second| format!("A@{second}"))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+/// Notes in the book's folder `folder` that a run starts to record it.
+fn note_try(folder: &Path) {
+    let path = folder.join(BOOK_TRIES);
+    let tried = std::fs::read_to_string(&path).unwrap_or_default();
+    let _ = std::fs::write(&path, format!("{tried}tried\n"));
+}
+
+/// Whether a warm in `mode` records the book in `folder` before building
+/// it: not while the game plays, nor once the book is whole, as a run
+/// that made the game's render phases said, nor after [`RECORD_TRIES`]
+/// runs that did not.
+fn wants_record(folder: &Path, mode: Mode) -> bool {
+    let tries =
+        std::fs::read_to_string(folder.join(BOOK_TRIES)).map_or(0, |tried| tried.lines().count());
+    mode != Mode::During && !folder.join(BOOK_WHOLE).is_file() && tries < RECORD_TRIES
 }
 
 /// How many whole records the book's pipelines file at `path` holds,
@@ -3612,10 +3680,11 @@ pub(crate) mod tests {
     }
 
     /// The book of created pipelines' share of the one count holds only
-    /// records play asks for first: those ready, built before or by another
-    /// book unless set aside, and those left to build.
+    /// records play asks for first, or every one when all are asked: those
+    /// ready, built before or by another book unless set aside, and those
+    /// left to build.
     #[test]
-    fn the_book_counts_only_what_play_asks_for_first() {
+    fn the_book_counts_what_the_warm_takes_in() {
         let keys: Vec<String> = ["a", "b", "c", "d", "e", "f"]
             .iter()
             .map(|key| key.repeat(32))
@@ -3627,7 +3696,9 @@ pub(crate) mod tests {
         let done = HashSet::from([0]);
         let bad = HashSet::from([2]);
         let elsewhere = HashSet::from([1, 2, 5]);
-        assert_eq!(book_share(&keys, (&done, &bad), &elsewhere, &asked), (2, 2));
+        let share = |all: bool| book_share(&keys, (&done, &bad), &elsewhere, (&asked, all));
+        assert_eq!(share(false), (2, 2));
+        assert_eq!(share(true), (3, 2));
     }
 
     /// A record of the book of created pipelines whose key a book the
