@@ -137,8 +137,9 @@ pub(crate) fn settings(screen: &Screen) -> Vec<Plan> {
 }
 
 /// What getting the BCPack tables does: where they belong, the copy this
-/// program carries when it `carried` one, else the download, when they are
-/// not there, the check, where they stay, and coming back here.
+/// program carries when it `carried` one, else the places a person leaves
+/// a copy, when they are not there, the check, where they stay, and coming
+/// back here.
 fn import(carried: bool) -> Plan {
     let source = if carried {
         format!(
@@ -146,10 +147,7 @@ fn import(carried: bool) -> Plan {
             crate::tables::CARRIED
         )
     } else {
-        format!(
-            "else downloads bcpack-tables.bin from {}",
-            crate::get::TABLES_ORIGIN
-        )
+        String::from("else imports a copy found beside ravana.exe, in Downloads or on the Desktop")
     };
     Plan {
         then: false,

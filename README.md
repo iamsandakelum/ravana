@@ -191,15 +191,15 @@ The doctor checks Windows, the CPU, memory, power, the sound device, the GPU and
 
 </details>
 
-### 3. Install the BCPack tables
+### 3. The BCPack tables
 
 The game's streamed textures need Microsoft's BCPack decoder tables. Without them, faces, bodies and much of the world render black.
 
-- The `ravana.exe` of each beta release contains the tables. The first start copies them into place.
-- A `ravana.exe` you build yourself contains them only if your data folder held them at build time. Otherwise, `ravana get bcpack` downloads them from this repository's `bcpack-tables` release.
+- The tables are built into the `ravana.exe` of each release. The first start copies them into place. There is nothing to fetch.
+- A `ravana.exe` you build yourself contains them only if your data folder held them at build time.
 - To use your own copy, run `ravana get bcpack <file>`. A start also imports a matching file with `bcpack` in its name from beside `ravana.exe`, from Downloads or from the Desktop.
 
-The tables go to `%LOCALAPPDATA%\Ravana\data\bcpack-tables.bin`, and Ravana checks their size and SHA-256. A start never downloads anything. If the tables are missing, it stops and says what to do.
+The tables go to `%LOCALAPPDATA%\Ravana\data\bcpack-tables.bin`, and Ravana checks their size and SHA-256. Ravana never downloads them. If the tables are missing, a start stops and says what to do.
 
 <details>
 <summary><b>Sample import</b></summary>
@@ -406,7 +406,7 @@ With the mouse, click a row, the arrows beside a value, or a tab. The wheel scro
 | `ravana paths` | Shows the game folder, Ravana's folder and the settings file in use |
 | `ravana controls [--defaults]` | Lists every key binding. `--defaults` leaves out your changes. |
 | `ravana get dlss` · `fsr` · `d3d12` · `aftermath` | Downloads an [optional extra](#optional-extras) |
-| `ravana get bcpack [FILE]` | Installs the BCPack tables, or imports them from `FILE` |
+| `ravana get bcpack [FILE]` | Copies the BCPack tables built into `ravana.exe` into place, or imports them from `FILE` |
 
 With no pipeline records yet, `ravana warm` first starts the game briefly to record them.
 
@@ -706,7 +706,7 @@ Ravana downloads these only when you ask, with `ravana get` or a `get` row on th
 | `ravana get fsr` | AMD FSR upscaling and frame generation | FSR SDK v2.4.0, AMD's GitHub | 83 MB | AMD's signature and SHA-256 |
 | `ravana get d3d12` | Direct3D 12 Agility runtime, for older Windows builds only | Agility SDK 1.614.1, nuget.org | 3 MB | SHA-256 and Microsoft's signature |
 | `ravana get aftermath` | NVIDIA Nsight Aftermath, for GPU crash dumps | Nsight Aftermath SDK 2026.3.0, NVIDIA's developer site | | SHA-256 and NVIDIA's signature |
-| `ravana get bcpack` | BCPack decoder tables | `ravana.exe`, or this repository's `bcpack-tables` release | 76 KB | Size and SHA-256 |
+| `ravana get bcpack` | BCPack decoder tables | Built into `ravana.exe` | 76 KB | Size and SHA-256 |
 
 Downloads go to `%LOCALAPPDATA%\Ravana\data\redist`, with each maker's licence. NVIDIA Image Scaling is built in. Aftermath is not on the launch screen, and your own `GFSDK_Aftermath_Lib.x64.dll` beside `ravana.exe` also works.
 
@@ -734,7 +734,7 @@ When the game stops, Ravana shows the reason and saves the log in `%LOCALAPPDATA
 | `VCRUNTIME140.dll` was not found | Visual C++ runtime missing | Install the Visual C++ Redistributable (x64): `winget install Microsoft.VCRedist.2015+.x64` |
 | *no game found* | No game folder found or named | Move `ravana.exe` into the game folder, or use `--game-dir` or `[paths] game_dir`. |
 | *does not hold the game* | The named folder lacks `MicrosoftGame.Config` or its program | Name the folder that contains `MicrosoftGame.Config`. |
-| A start is refused for missing BCPack tables | Tables not installed | Run `ravana get bcpack`. |
+| A start is refused for missing BCPack tables | Tables not in place | Run `ravana get bcpack`, or `ravana get bcpack <file>` with your own copy. |
 | Corrupted graphics or missing textures | Pipelines not built yet | Run `ravana warm`, then start again. |
 | Pipelines are rebuilt on every start | The NVIDIA shader cache is full | In the NVIDIA Control Panel, under **Manage 3D settings**, set **Shader Cache Size** to **Unlimited**. Then run `ravana warm`. |
 | A driver warning, or a stop while pipelines build | NVIDIA driver older than 621.47 | Update the driver. |

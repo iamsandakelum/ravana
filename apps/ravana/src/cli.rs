@@ -338,15 +338,15 @@ pub(crate) enum Command {
     /// in place, or imports bcpack FILE.
     ///
     /// downloads an optional extra from its maker into Ravana's home,
-    /// keeping each file once its checks pass; bcpack puts the BCPack tables
-    /// in Ravana's data folder, copied from inside ravana.exe where it
-    /// carries them, else downloaded from Ravana's own release; bcpack FILE
-    /// imports them from a file you have instead, with nothing downloaded.
+    /// keeping each file once its checks pass; bcpack copies the BCPack
+    /// tables built into ravana.exe into Ravana's data folder, and bcpack
+    /// FILE imports them from a file you have instead; nothing downloads
+    /// them.
     Get {
         /// what to get.
         #[arg(value_enum)]
         what: Download,
-        /// the file bcpack imports in place of the download.
+        /// the file bcpack imports in place of the copy ravana.exe carries.
         #[arg(value_name = "FILE")]
         file: Option<PathBuf>,
     },
@@ -413,8 +413,8 @@ pub(crate) enum Download {
     /// a lost card.
     Aftermath,
     /// Microsoft's BCPack decoder tables, which the game's streamed textures
-    /// need, from inside ravana.exe or Ravana's GitHub, or a FILE you have,
-    /// checked by their SHA-256 hash.
+    /// need, built into ravana.exe, or a FILE you have, checked by their
+    /// SHA-256 hash.
     Bcpack,
 }
 
