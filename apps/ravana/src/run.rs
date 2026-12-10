@@ -243,12 +243,11 @@ pub(crate) fn aftermath_beside(
 }
 
 /// What the fill light for dark areas takes beside the dark areas' share:
-/// the haze held under 1.5 times the light around, and reflections whose
-/// rays found nothing given the whole estimate in place of the sky.
-const FILL_LIGHT: [(&str, &str); 2] = [
-    ("RAVANA_AMBIENT_AIR", "1.5"),
-    ("RAVANA_AMBIENT_SPECULAR", "1"),
-];
+/// reflections whose rays found nothing given the whole estimate in place
+/// of the sky. The light the air scatters is left as the game makes it
+/// (`RAVANA_AMBIENT_AIR` unset), as smoke and other particles are drawn
+/// with it too.
+const FILL_LIGHT: [(&str, &str); 1] = [("RAVANA_AMBIENT_SPECULAR", "1")];
 
 /// `RAVANA_GAME_SETTINGS` for the game's own settings the `[game]` table
 /// of the file `config` was read from holds, `key=value` pairs apart by
@@ -1078,9 +1077,10 @@ pub(crate) mod tests {
     }
 
     /// The fill light for dark areas takes `[graphics] dark_areas`, 0.8
-    /// when it is not set and off at 0, with the haze held under 1.5 times
-    /// the light around and reflections given the whole estimate either
-    /// way; a share set in Ravana's own environment wins over the file.
+    /// when it is not set and off at 0, with reflections given the whole
+    /// estimate either way and no haze ceiling, the air's light left as the
+    /// game makes it; a share set in Ravana's own environment wins over the
+    /// file.
     #[test]
     fn tells_the_game_the_fill_light() {
         let folder = tempfile::tempdir().unwrap();
@@ -1102,7 +1102,11 @@ pub(crate) mod tests {
         };
         let given = settings_environment(&read(""), CardFacts::default());
         assert_eq!(share(&given).as_deref(), Some("0.8"));
-        assert!(given.contains(&("RAVANA_AMBIENT_AIR", String::from("1.5"))));
+        assert!(
+            !given
+                .iter()
+                .any(|(variable, _)| *variable == "RAVANA_AMBIENT_AIR")
+        );
         assert!(given.contains(&("RAVANA_AMBIENT_SPECULAR", String::from("1"))));
         let off = settings_environment(&read("[graphics]\ndark_areas = 0\n"), CardFacts::default());
         assert_eq!(share(&off).as_deref(), Some("off"));
