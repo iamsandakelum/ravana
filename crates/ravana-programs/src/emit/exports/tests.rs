@@ -1,9 +1,10 @@
 //! A pixel program's exports take the forms of the render targets they
 //! write: its n-th export the n-th target its signature writes, by row;
 //! and the forms a translation tells apart are those of the targets its
-//! signature writes.
+//! signature writes, the same from the rows worked out once as from the
+//! container.
 
-use super::{by_export, written};
+use super::{by_export, written, written_in, written_rows};
 use crate::container::Tag;
 use crate::container::tests::build;
 use crate::dxil::signature::{Component, Element, Interpolation, Semantic, part};
@@ -63,4 +64,23 @@ fn keeps_the_forms_of_written_targets() {
     assert_eq!(written(b"no container", forms()), forms());
     let full = ColourExports::default();
     assert_eq!(written(&data, full), full);
+}
+
+/// The rows a container's signature writes, worked out once, give the
+/// same forms as the container itself: rows 0 and 2 for a signature
+/// writing targets 0 and 2, and none for bytes that are no container,
+/// whose forms come back as given.
+#[test]
+fn the_rows_worked_out_once_give_the_same_forms() {
+    let data = build(&[(Tag::OSG1, part(&[target(2), target(0)], false).as_slice())]);
+    let rows = written_rows(&data);
+    assert_eq!(rows.as_deref(), Some([0_u32, 2].as_slice()));
+    assert_eq!(
+        written_in(rows.as_deref(), forms()),
+        written(&data, forms())
+    );
+    assert_eq!(written_rows(b"no container"), None);
+    assert_eq!(written_in(None, forms()), forms());
+    let full = ColourExports::default();
+    assert_eq!(written_in(rows.as_deref(), full), full);
 }

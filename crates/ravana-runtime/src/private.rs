@@ -9,13 +9,15 @@
 //! sections and of images; Ravana's own heap, the bytes of its blocks
 //! alive; its D3D12 memory in the PC's memory the card reads; the streamed
 //! arena; the pooled lists, whose allocators keep their largest list's
-//! memory; and the largest private allocations outside the title's
-//! reservations by their start, each with the name Ravana gave it where it
-//! gave one: its streamed arena, its heap's arenas, found by allocations
-//! made to look, and its kept heaps in the PC's memory. What none of these
-//! names lies there is the driver's and the libraries' own. The title's own
-//! committed memory, what a console counts as its use, is handed to its
-//! budget's answer.
+//! memory; the shader containers and translations the shader table holds
+//! in Ravana's heap, with their bytes, and the containers let go once the
+//! book held them on disk and read back since; and the largest private
+//! allocations outside the title's reservations by their start, each with
+//! the name Ravana gave it where it gave one: its streamed arena, its
+//! heap's arenas, found by allocations made to look, and its kept heaps in
+//! the PC's memory. What none of these names lies there is the driver's
+//! and the libraries' own. The title's own committed memory, what a
+//! console counts as its use, is handed to its budget's answer.
 
 use std::time::Duration;
 
@@ -114,11 +116,13 @@ fn look_and_tell() {
     let pc = ravana_graphics::memory::spill::pc_own();
     let arena = ravana_platform::xmem::pager::committed();
     let (pooled, trimmed) = ravana_graphics::list::host::pooled();
+    let shaders = ravana_graphics::pipeline::kept();
+    let (let_go, read_back) = ravana_graphics::pipeline::book::containers_counts();
     let rest = walked.other_private.saturating_sub(heap);
     let card = ravana_graphics::video::card_charge();
     let in_use = ravana_graphics::video::pc_in_use(process.private, card);
     let mib = |bytes: u64| bytes >> 20;
-    tracing::info!(target: "host", private_mib = mib(process.private), pc_in_use_mib = mib(in_use), card_charge_mib = mib(card), working_set_mib = mib(process.working_set), title_private_mib = mib(walked.title_private), title_mapped_mib = mib(walked.title_mapped), other_private_mib = mib(walked.other_private), other_mapped_mib = mib(walked.other_mapped), image_mib = mib(walked.image), ravana_heap_mib = mib(heap), ravana_pc_d3d12_mib = mib(pc), arena_mib = mib(arena), lists_pooled = pooled, lists_trimmed = trimmed, other_private_less_heap_mib = mib(rest), largest = %told(&walked.largest), "the process's private memory: who holds it");
+    tracing::info!(target: "host", private_mib = mib(process.private), pc_in_use_mib = mib(in_use), card_charge_mib = mib(card), working_set_mib = mib(process.working_set), title_private_mib = mib(walked.title_private), title_mapped_mib = mib(walked.title_mapped), other_private_mib = mib(walked.other_private), other_mapped_mib = mib(walked.other_mapped), image_mib = mib(walked.image), ravana_heap_mib = mib(heap), ravana_pc_d3d12_mib = mib(pc), arena_mib = mib(arena), lists_pooled = pooled, lists_trimmed = trimmed, shader_containers = shaders.containers, shader_containers_mib = mib(shaders.container_bytes), translations = shaders.translations, translations_mib = mib(shaders.translation_bytes), containers_let_go = let_go, containers_read_back = read_back, other_private_less_heap_mib = mib(rest), largest = %told(&walked.largest), "the process's private memory: who holds it");
 }
 
 /// Starts the thread that tells the line every ten seconds.

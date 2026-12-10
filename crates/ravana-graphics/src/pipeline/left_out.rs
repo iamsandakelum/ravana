@@ -118,6 +118,36 @@ pub fn names(container: &[u8], named: Named) -> bool {
     places(container, named).next().is_some()
 }
 
+/// The bytes a name found in a container is looked for in: from its `CS_`
+/// on, at most this many.
+pub const NAME_WINDOW: usize = 64;
+
+/// The bytes from each `CS_` in `container`, [`NAME_WINDOW`] at most or
+/// to its end: where [`names`] looks for every name of up to that length,
+/// kept so a name is found once the container has left memory.
+pub fn name_windows(container: &[u8]) -> Vec<Box<[u8]>> {
+    container
+        .windows(3)
+        .enumerate()
+        .filter(|(_, window)| *window == b"CS_")
+        .map(|(at, _)| {
+            let end = container.len().min(at + NAME_WINDOW);
+            Box::from(&container[at..end])
+        })
+        .collect()
+}
+
+/// Whether the name windows `windows` of a container hold the name of
+/// `named`, as [`names`] finds it in the container for a name of up to
+/// [`NAME_WINDOW`] bytes.
+pub fn named_in(windows: &[Box<[u8]>], named: Named) -> bool {
+    windows.iter().any(|window| {
+        window
+            .get(..named.length)
+            .is_some_and(|name| fnv1a(name) == named.hash)
+    })
+}
+
 /// The short hashes `text` lists: 16 hex digits each, trimmed and
 /// lowercased, others left out.
 pub fn listed(text: &str) -> HashSet<String> {
@@ -236,11 +266,11 @@ impl Rules {
         }
         let compute = || held().filter(|shader| shader.stage == "compute");
         let resolves = self.keep_resolves || self.again.resolves;
-        if !resolves && compute().any(|shader| names(&shader.bytes, self.resolve)) {
+        if !resolves && compute().any(|shader| named_in(&shader.facts.names, self.resolve)) {
             return Some(RESOLVE);
         }
         let probe_rays = self.keep_probe_rays || self.again.probe_rays;
-        if !probe_rays && compute().any(|shader| names(&shader.bytes, self.probe_rays)) {
+        if !probe_rays && compute().any(|shader| named_in(&shader.facts.names, self.probe_rays)) {
             return Some(PROBE);
         }
         None

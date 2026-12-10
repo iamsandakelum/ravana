@@ -7,15 +7,17 @@
 //! made, and saves keep their intervals, spec 09 3.15.4 and 3.15.5. A host
 //! pipeline's own hash worked out without making it is the one it is made
 //! under. A quad-mask variant of a pipeline drawing depth alone takes
-//! Ravana's mask stage and is made under a name of its own. The programs
-//! come from the PC's shader compiler; without one the tests check
-//! nothing.
+//! Ravana's mask stage and is made under a name of its own. A pipeline is
+//! made from a shader whose container has left memory, read back from
+//! where the book holds it. The programs come from the PC's shader
+//! compiler; without one the tests check nothing.
 
 use std::path::PathBuf;
 use std::process::Command;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, PoisonError};
 
+use ravana_programs::cache::Cache;
 use ravana_programs::dxil::container::Kind;
 use ravana_programs::emit::binding::{HostWord, WordKind};
 use ravana_programs::emit::program::Finished;
@@ -30,10 +32,11 @@ use windows::core::BOOL;
 
 use super::{Assembly, HostPipeline, Shape, assemble, assembly_key, meshes};
 use crate::host::Host;
-use crate::pipeline::intern;
 use crate::pipeline::library::{Counts, Library};
+use crate::pipeline::record::Record;
 use crate::pipeline::state::GraphicsState;
 use crate::pipeline::translation::{Translation, mask_stage};
+use crate::pipeline::{Shader, book, intern};
 
 /// A mesh program drawing one triangle over the whole target.
 const MESH: &str = r#"
@@ -60,6 +63,12 @@ float4 main(uint id : SV_VertexID) : SV_Position {
 /// A pixel program writing white.
 const PIXEL: &str = r"
 float4 main() : SV_Target { return float4(1, 1, 1, 1); }
+";
+
+/// A compute program that writes nothing.
+const COMPUTE: &str = r"
+[numthreads(1, 1, 1)]
+void main() {}
 ";
 
 /// The program `source` compiled for `profile` by the PC's shader
@@ -501,4 +510,55 @@ fn quad_mask_variants_take_the_mask_stage() {
         drop(kept);
         let _ = std::fs::remove_dir_all(&place);
     }
+}
+
+/// A pipeline is made from a shader whose container has left memory: the
+/// container is read back from where the book holds it, the translation
+/// kept in the cache under it is taken from the bytes read back, the
+/// pipeline is made from that, and the container stays out of memory.
+#[test]
+fn a_pipeline_is_made_from_a_container_let_go() {
+    let _turn = crate::tests::host::CARD
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let (Some(_), Some(code), Some(translator), Some(root)) = (
+        crate::host::host(),
+        compiled(COMPUTE, "cs_6_0"),
+        crate::pipeline::translation::translator(),
+        crate::pipeline::translation::cache_root(),
+    ) else {
+        return;
+    };
+    let container: Vec<u8> = b"a container its translation is kept for, let go "
+        .iter()
+        .copied()
+        .chain(std::process::id().to_le_bytes())
+        .collect();
+    let program = translation(Kind::Compute, code, 0).program.clone();
+    Cache::open(&root, translator.fingerprint())
+        .unwrap()
+        .store(&container, &Ok(program))
+        .unwrap();
+    let shader = Arc::new(Shader::new(
+        "compute",
+        String::from("1e7900c0a1a10ad5"),
+        &container,
+    ));
+    let place = folder("let-go");
+    std::fs::create_dir_all(&place).unwrap();
+    let file = place.join(book::SHADERS);
+    std::fs::write(&file, &container).unwrap();
+    book::lies_at(
+        &file,
+        shader.hash,
+        0,
+        u32::try_from(container.len()).unwrap(),
+    );
+    assert!(shader.let_go());
+    let record = Record::new(vec![Arc::clone(&shader)], None);
+    let made = super::make(&record);
+    assert!(made.is_ok(), "{:?}", made.err());
+    assert!(!shader.holds());
+    assert!(crate::pipeline::translation::of(&shader).is_ok());
+    let _ = std::fs::remove_dir_all(&place);
 }

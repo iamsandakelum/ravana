@@ -80,17 +80,18 @@ pub fn on() -> bool {
 }
 
 /// Whether a pipeline of `stages` is one of the builder's: one compute
-/// stage whose container holds a native program with a user table.
+/// stage whose container holds a native program with a user table, as
+/// worked out when the shader was interned.
 pub fn of_builder(stages: &[Arc<Shader>]) -> bool {
     let [shader] = stages else {
         return false;
     };
-    shader.stage == "compute" && keeps_a_user_table(&shader.bytes)
+    shader.stage == "compute" && shader.facts.user_table
 }
 
 /// Whether the container `bytes` holds a native program keeping root
 /// parameters in a user table.
-fn keeps_a_user_table(bytes: &[u8]) -> bool {
+pub(crate) fn keeps_a_user_table(bytes: &[u8]) -> bool {
     Container::parse(bytes)
         .ok()
         .and_then(|container| {

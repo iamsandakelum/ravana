@@ -12,7 +12,6 @@ use super::{Kept, SET, WHOLE, kept, pixels, set, totals, variant_made};
 use crate::pipeline::Shader;
 use crate::pipeline::record::{MAKING, Record};
 use crate::pipeline::state::GraphicsState;
-use crate::pipeline::translation::{Forms, Slot};
 
 /// Masks of whole pixels as the title makes them for its fades, with the
 /// pixels each keeps: none, one, two on a diagonal, three, and all four.
@@ -83,16 +82,7 @@ fn record_of(stages: [&str; 2]) -> Record {
     let shaders = stages
         .into_iter()
         .zip(["vertex", "pixel"])
-        .map(|(short, stage)| {
-            Arc::new(Shader {
-                stage,
-                short: String::from(short),
-                bytes: vec![0x5C; 24],
-                translation: Slot::default(),
-                forms: Forms::default(),
-                fill_light: None,
-            })
-        })
+        .map(|(short, stage)| Arc::new(Shader::new(stage, String::from(short), &[0x5C; 24])))
         .collect();
     let mut state = GraphicsState {
         target_count: 1,

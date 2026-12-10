@@ -21,13 +21,13 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock, PoisonError};
 
 use ravana_core::config::{Config, ConfigOverrides};
 use ravana_core::switches::{Flag, Rule, Text};
 use ravana_programs::cache::Cache;
 use ravana_programs::container::{Container, Tag};
-use ravana_programs::emit::exports::written;
+use ravana_programs::emit::exports::written_in;
 use ravana_programs::emit::quad_mask;
 use ravana_programs::emit::switches::{ladder_switches, lower_switches};
 use ravana_programs::emit::translate::{HostProgram, Options, translate_lifted};
@@ -48,6 +48,10 @@ static RAY_LIFT: Flag = Flag::new("RAVANA_RAY_LIFT", Rule::OnUnlessZero);
 
 /// Why a shader is not translated when there is no host device.
 const NO_HOST: &str = "no host graphics device";
+
+/// Why a shader is not translated when its container left memory and
+/// could not be read back from the book.
+const NOT_READ_BACK: &str = "its container left memory and could not be read back from the book";
 
 /// Why a pixel program whose code a replacement takes has no quad-mask
 /// form.
@@ -141,12 +145,30 @@ pub fn counts() -> (u64, u64, u64) {
 }
 
 /// The translation of `shader`, made the first time on this thread, or
-/// waited for while another thread makes it.
+/// waited for while another thread makes it. A container that has left
+/// memory is read back first, from the book, on this thread: a pipeline
+/// builder's. Where it cannot be read back, the refusal is given and
+/// nothing is kept in the shader, so another pipeline's build tries again.
 pub fn of(shader: &Shader) -> &Translated {
-    shader.translation.0.get_or_init(|| match translator() {
-        Some(translator) => translator.translate(shader.stage, &shader.short, &shader.bytes),
-        None => Err(Arc::from(NO_HOST)),
-    })
+    if let Some(made) = shader.translation.0.get() {
+        return made;
+    }
+    let Some(translator) = translator() else {
+        return shader.translation.0.get_or_init(|| Err(Arc::from(NO_HOST)));
+    };
+    let Some(container) = shader.container() else {
+        return unread();
+    };
+    shader
+        .translation
+        .0
+        .get_or_init(|| translator.translate(shader.stage, &shader.short, &container))
+}
+
+/// The refusal of a container that left memory and could not be read back.
+fn unread() -> &'static Translated {
+    static UNREAD: LazyLock<Translated> = LazyLock::new(|| Err(Arc::from(NOT_READ_BACK)));
+    &UNREAD
 }
 
 /// The quad-mask form of `shader`'s pixel program, for draws the console
@@ -161,7 +183,7 @@ pub fn of(shader: &Shader) -> &Translated {
 pub fn masked_of(shader: &Shader, row: u32, exports: ColourExports) -> Translated {
     let form = Form {
         quad: Some(row),
-        exports: written(&shader.bytes, exports),
+        exports: written_in(shader.facts.target_rows.as_deref(), exports),
     };
     form_of(shader, form)
 }
@@ -178,7 +200,7 @@ pub fn masked_of(shader: &Shader, row: u32, exports: ColourExports) -> Translate
 /// Returns why the plain translation is refused, or that there is no host
 /// device.
 pub fn exported_of(shader: &Shader, exports: ColourExports) -> Translated {
-    let exports = written(&shader.bytes, exports);
+    let exports = written_in(shader.facts.target_rows.as_deref(), exports);
     let replaced = translator().is_some_and(|translator| {
         super::replace::replaced(shader.stage, &shader.short, &translator.options().host)
     });
@@ -196,22 +218,26 @@ pub fn exported_of(shader: &Shader, exports: ColourExports) -> Translated {
 }
 
 /// `shader`'s form `form`, made the first time on this thread, or waited
-/// for while another thread makes it.
+/// for while another thread makes it, its container read back first where
+/// it has left memory, as [`of`] reads it.
 ///
 /// # Errors
 ///
-/// Returns why the form is refused, or that there is no host device.
+/// Returns why the form is refused, that there is no host device, or that
+/// the container could not be read back.
 fn form_of(shader: &Shader, form: Form) -> Translated {
-    shader
-        .forms
-        .slot(form)
-        .0
-        .get_or_init(|| match translator() {
-            Some(translator) => {
-                translator.translate_form(shader.stage, &shader.short, &shader.bytes, form)
-            }
-            None => Err(Arc::from(NO_HOST)),
-        })
+    let slot = shader.forms.slot(form);
+    if let Some(made) = slot.0.get() {
+        return made.clone();
+    }
+    let Some(translator) = translator() else {
+        return slot.0.get_or_init(|| Err(Arc::from(NO_HOST))).clone();
+    };
+    let Some(container) = shader.container() else {
+        return unread().clone();
+    };
+    slot.0
+        .get_or_init(|| translator.translate_form(shader.stage, &shader.short, &container, form))
         .clone()
 }
 
@@ -227,19 +253,18 @@ pub fn mask_stage(row: u32) -> Arc<Shader> {
     }
     let mut bytes = MASK_STAGE.to_vec();
     bytes.extend(row.to_le_bytes());
+    let program = quad_mask::mask_stage(row);
+    super::translation_kept(program.finished.container.len());
     let translation = Arc::new(Translation {
-        program: quad_mask::mask_stage(row),
+        program,
         stores: Stores::default(),
         group: [0; 3],
         resources: Vec::new(),
     });
+    let short = blake3::hash(&bytes).to_hex()[..16].to_string();
     let shader = Arc::new(Shader {
-        stage: "pixel",
-        short: blake3::hash(&bytes).to_hex()[..16].to_string(),
-        bytes,
         translation: Slot(OnceLock::from(Ok(translation))),
-        forms: Forms::default(),
-        fill_light: None,
+        ..Shader::new("pixel", short, &bytes)
     });
     stages.push((row, Arc::clone(&shader)));
     shader
@@ -447,6 +472,7 @@ impl Translator {
 /// ask of it.
 fn translation_of(data: &[u8], program: HostProgram) -> Arc<Translation> {
     let (group, resources) = native_facts(data);
+    super::translation_kept(program.finished.container.len());
     Arc::new(Translation {
         stores: container_stores(data),
         group,

@@ -1,12 +1,14 @@
 //! Spec 09 3.18's pipelines left out by choice: the FNV-1a 64 of a name,
-//! names found after `CS_`, the short hashes a list gives, the first
-//! reason that applies to a pipeline's stages, and those an AMD card
-//! leaves out.
+//! names found after `CS_`, in the container and in the windows kept of
+//! it, the short hashes a list gives, the first reason that applies to a
+//! pipeline's stages, and those an AMD card leaves out.
 
 use std::collections::HashSet;
 
-use super::{AMD_DEFAULT, Again, GLASS_PREPASS, Named, Rules, fnv1a, listed, names};
-use crate::pipeline::translation::{Forms, Slot};
+use super::{
+    AMD_DEFAULT, Again, GLASS_PREPASS, NAME_WINDOW, Named, Rules, fnv1a, listed, name_windows,
+    named_in, names,
+};
 use crate::pipeline::{Shader, intern};
 
 /// The rules leaving out `listed`, resolves and probe rays named `resolve`
@@ -53,6 +55,30 @@ fn finds_names_after_cs() {
     ));
     assert!(!names(&container[..20], wanted));
     assert!(!names(b"no such program", wanted));
+}
+
+/// The name windows kept of a container find each name as the container
+/// does: the wanted one at its length, not at another, not where the
+/// container cut it short, and nothing in bytes without `CS_`.
+#[test]
+fn name_windows_find_names_as_the_container_does() {
+    let container = b"..CS_Other\0..CS_Wanted_Name\0";
+    let wanted = Named {
+        length: 14,
+        hash: fnv1a(b"CS_Wanted_Name"),
+    };
+    let shorter = Named {
+        length: 13,
+        ..wanted
+    };
+    let windows = name_windows(container);
+    assert_eq!(windows.len(), 2);
+    assert!(named_in(&windows, wanted));
+    assert!(!named_in(&windows, shorter));
+    assert!(!named_in(&name_windows(&container[..20]), wanted));
+    assert_eq!(name_windows(b"no such program"), Vec::<Box<[u8]>>::new());
+    let long = [b"CS_".as_slice(), &[b'x'; 100]].concat();
+    assert_eq!(name_windows(&long)[0].len(), NAME_WINDOW);
 }
 
 /// A list keeps 16 hex digits an entry, trimmed and lowercased, and drops
@@ -107,14 +133,7 @@ fn leaves_out_by_the_first_reason() {
 /// program; any other card makes it.
 #[test]
 fn an_amd_card_leaves_out_the_glass_prepass() {
-    let glass = std::sync::Arc::new(Shader {
-        stage: "pixel",
-        short: GLASS_PREPASS.to_owned(),
-        bytes: Vec::new(),
-        translation: Slot::default(),
-        forms: Forms::default(),
-        fill_light: None,
-    });
+    let glass = std::sync::Arc::new(Shader::new("pixel", GLASS_PREPASS.to_owned(), &[]));
     let other = intern("pixel", b"another pixel program for the AMD left-out test");
     let amd = rules(&[], (true, true), b"CS_Test_Resolve", b"CS_Test_Rays");
     assert!(

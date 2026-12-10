@@ -13,6 +13,13 @@
 //! for 20 s after the first frame, or after 4 minutes, the book appended
 //! first: the title makes nearly all its pipelines as it starts.
 //!
+//! The containers the book holds on disk, those it found and those its
+//! writer appended, are where a shader's container is read back by its
+//! hash once it has left memory (`super::Shader::container`): after each
+//! append the writer lets go of the containers of the shaders waiting for
+//! it, and a pipeline builder reads one back, its hash checked, only when
+//! a translation needs it.
+//!
 //! ```text
 //! known-shaders.bin    stage u8, BLAKE3 [u8; 32], bytes u32, the container
 //! known-pipelines.bin  bytes u32, then: key [u8; 16], stages u8, each stage
@@ -65,6 +72,12 @@ static LAST_NEW: AtomicU64 = AtomicU64::new(0);
 /// Pipelines this run added to the book.
 static ADDED: AtomicU64 = AtomicU64::new(0);
 
+/// Containers let go once the book held them on disk.
+static LET_GO: AtomicU64 = AtomicU64::new(0);
+
+/// Containers read back from the book.
+static READ_BACK: AtomicU64 = AtomicU64::new(0);
+
 /// The shaders' file.
 pub const SHADERS: &str = "known-shaders.bin";
 
@@ -101,11 +114,26 @@ struct Open {
     keys: HashSet<[u8; 16]>,
     /// The hashes of the shaders it holds.
     shaders: HashSet<[u8; 32]>,
+    /// The containers it holds on disk not yet handed to the read-back
+    /// index, [`PLACES`]: each one's start and length in the shaders' file.
+    on_disk: HashMap<[u8; 32], (u64, u32)>,
     /// Shader records waiting to be appended.
     new_shaders: Vec<u8>,
+    /// The containers of those records: each one's hash, where its bytes
+    /// start among them and its length.
+    new_places: Vec<([u8; 32], u64, u32)>,
     /// Pipeline records waiting to be appended.
     new_pipelines: Vec<u8>,
 }
+
+/// Where a container the book holds on disk lies: the shaders' file, its
+/// start there and its length.
+type Place = (Arc<Path>, u64, u32);
+
+/// The containers the book holds on disk by their hashes, apart from the
+/// book so a pipeline builder reading one back never waits for its writer.
+static PLACES: LazyLock<Mutex<HashMap<[u8; 32], Place>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
 
 /// The book in this run.
 #[derive(Debug)]
@@ -113,7 +141,7 @@ enum Book {
     /// Not opened yet: nothing was noted.
     Unopened,
     /// Open.
-    Open(Open),
+    Open(Box<Open>),
     /// It could not be opened, so nothing is kept.
     Off,
 }
@@ -259,31 +287,107 @@ fn open_in(folder: &Path) -> std::io::Result<Open> {
     Ok(Open {
         folder: folder.to_path_buf(),
         keys: entries.iter().map(|entry| entry.key).collect(),
-        shaders: found.into_keys().collect(),
+        shaders: found.keys().copied().collect(),
+        on_disk: found
+            .into_iter()
+            .map(|(hash, (_, at, bytes))| (hash, (at, bytes)))
+            .collect(),
         new_shaders: Vec::new(),
+        new_places: Vec::new(),
         new_pipelines: Vec::new(),
     })
 }
 
-/// Appends what `open` noted to its files, shaders first; false when a
-/// write fails, which loses those notes.
+/// Appends what `open` noted to its files, shaders first, the containers
+/// written then known to lie on disk; false when a write fails, which loses
+/// those notes.
 fn flush(open: &mut Open) -> bool {
-    let append = |name: &str, bytes: &[u8]| {
+    let append = |name: &str, bytes: &[u8]| -> std::io::Result<u64> {
         if bytes.is_empty() {
-            return Ok(());
+            return Ok(0);
         }
-        OpenOptions::new()
+        let mut file = OpenOptions::new()
             .append(true)
-            .open(open.folder.join(name))
-            .and_then(|mut file| file.write_all(bytes))
+            .open(open.folder.join(name))?;
+        let start = file.metadata()?.len();
+        file.write_all(bytes).map(|()| start)
     };
     let shaders = std::mem::take(&mut open.new_shaders);
+    let places = std::mem::take(&mut open.new_places);
     let pipelines = std::mem::take(&mut open.new_pipelines);
-    let written = append(SHADERS, &shaders).and_then(|()| append(PIPELINES, &pipelines));
+    let written = append(SHADERS, &shaders).and_then(|start| {
+        append(PIPELINES, &pipelines).map(|_| {
+            for (hash, at, bytes) in places {
+                open.on_disk.insert(hash, (start + at, bytes));
+            }
+        })
+    });
     if let Err(error) = &written {
         tracing::warn!(target: "pipelines", %error, "the book of created pipelines could not be written: what was noted is lost");
     }
     written.is_ok()
+}
+
+/// Hands the containers `open` came to hold on disk to the read-back
+/// index, and lets go of the waiting shaders' containers it now holds.
+fn hand_over(open: &mut Open) {
+    let file: Arc<Path> = Arc::from(open.folder.join(SHADERS));
+    let mut places = PLACES.lock().unwrap_or_else(PoisonError::into_inner);
+    places.extend(
+        open.on_disk
+            .drain()
+            .map(|(hash, (at, bytes))| (hash, (Arc::clone(&file), at, bytes))),
+    );
+    let gone = super::let_go_written(|hash| places.contains_key(hash));
+    drop(places);
+    if gone > 0 {
+        LET_GO.fetch_add(u64::try_from(gone).unwrap_or(u64::MAX), Ordering::Relaxed);
+    }
+}
+
+/// Whether the book is kept this run: `RAVANA_PIPELINE_BOOK=1`.
+pub fn kept() -> bool {
+    PIPELINE_BOOK.on()
+}
+
+/// The container of hash `hash` read back from the shaders' file where the
+/// book holds it on disk, its hash checked; none where the book holds no
+/// such container or the read fails. It reads the disk, so only a pipeline
+/// builder's thread asks.
+pub fn read_back(hash: &[u8; 32]) -> Option<Vec<u8>> {
+    let (file, at, bytes) = PLACES
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(hash)?
+        .clone();
+    let mut container = vec![0_u8; usize::try_from(bytes).ok()?];
+    let mut file = File::open(&*file).ok()?;
+    file.seek(SeekFrom::Start(at)).ok()?;
+    file.read_exact(&mut container).ok()?;
+    if blake3::hash(&container).as_bytes() != hash {
+        return None;
+    }
+    READ_BACK.fetch_add(1, Ordering::Relaxed);
+    Some(container)
+}
+
+/// Says that the container of hash `hash`, `bytes` long, lies `at` its
+/// start in the shaders' file `file`, where a test wrote it.
+#[cfg(test)]
+pub(crate) fn lies_at(file: &Path, hash: [u8; 32], at: u64, bytes: u32) {
+    PLACES
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .insert(hash, (Arc::from(file), at, bytes));
+}
+
+/// Containers let go once the book held them on disk, and containers read
+/// back, so far.
+pub fn containers_counts() -> (u64, u64) {
+    (
+        LET_GO.load(Ordering::Relaxed),
+        READ_BACK.load(Ordering::Relaxed),
+    )
 }
 
 /// Notes in `open` the pipeline of `key` with `stages` and `state`: its
@@ -298,10 +402,17 @@ fn note_in(open: &mut Open, key: [u8; 16], stages: &[Arc<Shader>], state: Option
         let Some(number) = stage_number(shader.stage) else {
             return;
         };
-        let hash = *blake3::hash(&shader.bytes).as_bytes();
-        if open.shaders.insert(hash) {
-            open.new_shaders
-                .extend(shader_record(number, hash, &shader.bytes));
+        let hash = shader.hash;
+        if !open.shaders.contains(&hash) {
+            let Some(bytes) = shader.held() else {
+                return;
+            };
+            let at = open.new_shaders.len() + SHADER_HEAD;
+            let length = u32::try_from(bytes.len()).unwrap_or(u32::MAX);
+            open.new_places
+                .push((hash, u64::try_from(at).unwrap_or(u64::MAX), length));
+            open.new_shaders.extend(shader_record(number, hash, &bytes));
+            open.shaders.insert(hash);
         }
         numbered.push((number, hash));
     }
@@ -340,11 +451,12 @@ pub fn note(record: &Record) {
                 })
                 .ok()
         });
-        *book = opened.map_or(Book::Off, |open| {
+        *book = opened.map_or(Book::Off, |mut open| {
+            hand_over(&mut open);
             let _ = std::thread::Builder::new()
                 .name(String::from("ravana pipeline book"))
                 .spawn(writer);
-            Book::Open(open)
+            Book::Open(Box::new(open))
         });
     }
     if let Book::Open(open) = &mut *book {
@@ -358,6 +470,7 @@ pub fn flush_now() {
     let mut book = BOOK.lock().unwrap_or_else(PoisonError::into_inner);
     if let Book::Open(open) = &mut *book {
         flush(open);
+        hand_over(open);
     }
 }
 
@@ -400,13 +513,15 @@ pub fn end_when_recorded(end: fn()) {
         });
 }
 
-/// The book's writer: appends what was noted every 2 s.
+/// The book's writer: appends what was noted every 2 s, and lets go of
+/// the containers it then holds on disk.
 fn writer() {
     loop {
         std::thread::sleep(FLUSH);
         let mut book = BOOK.lock().unwrap_or_else(PoisonError::into_inner);
         if let Book::Open(open) = &mut *book {
             flush(open);
+            hand_over(open);
         }
     }
 }
