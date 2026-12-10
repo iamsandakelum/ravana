@@ -13,7 +13,8 @@
 //! phases and the book has then taken nothing new for 30 s, or after 5
 //! minutes, the book appended first: the title makes most of its pipelines
 //! as it starts and the rest as it makes its render phases, after the
-//! start press. Once the render phases are made with the book kept, in a
+//! start press, which the run reaches by pressing past the game's first
+//! screens itself (`ravana-runtime`'s recording driver). Once the render phases are made with the book kept, in a
 //! recording run or in play, `known-whole.txt` beside the book says it
 //! holds both batches, so a warm records it no more.
 //!
@@ -496,6 +497,17 @@ pub fn flush_now() {
 pub fn recorded(elapsed: Duration, phases: Option<Duration>, last_new: Duration) -> bool {
     elapsed >= MOST_RECORDING
         || phases.is_some_and(|phases| elapsed.saturating_sub(phases.max(last_new)) >= QUIET)
+}
+
+/// Whether this run records the book and ends itself once it is
+/// recorded: `RAVANA_RECORD_BOOK=1`.
+pub fn recording() -> bool {
+    RECORD_BOOK.on()
+}
+
+/// Whether the game made its render phases this run.
+pub fn phases_seen() -> bool {
+    phases_at().is_some()
 }
 
 /// When the render phases were made, into the run; none before.

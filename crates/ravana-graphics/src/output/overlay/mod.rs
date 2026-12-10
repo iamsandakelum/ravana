@@ -139,6 +139,10 @@ const EXTENDED: u32 = 4;
 /// The bit of [`SHOWING`] for the settings menu.
 const MENU: u32 = 8;
 
+/// The bit of [`SHOWING`] for the cover over the whole picture while a run
+/// records the book of pipelines.
+const COVER: u32 = 16;
+
 /// The moment the presents' moments are counted from, set before the
 /// first panel shows.
 static EPOCH: OnceLock<Instant> = OnceLock::new();
@@ -205,6 +209,19 @@ pub fn pressed(key: Key) {
     let before = SHOWING.fetch_xor(bit, Ordering::AcqRel);
     let now = if before & bit == 0 { "shown" } else { "hidden" };
     tracing::info!(target: "host", now, "{name}");
+    worker::wake();
+}
+
+/// Covers the whole picture, from the next present on, with a panel
+/// saying the run is not play but Ravana learning the game's pipelines, as
+/// a run recording the book shows it; nothing while `RAVANA_OVERLAY=0`.
+pub fn cover_for_recording() {
+    if !OVERLAY.on() {
+        return;
+    }
+    EPOCH.get_or_init(Instant::now);
+    SHOWING.fetch_or(COVER, Ordering::AcqRel);
+    tracing::info!(target: "host", "the picture is covered while the book is recorded");
     worker::wake();
 }
 

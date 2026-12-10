@@ -383,6 +383,19 @@ fn first_file(places: &[PathBuf], exists: impl Fn(&Path) -> bool) -> Option<Path
         .map(|place| std::path::absolute(place).unwrap_or_else(|_| place.clone()))
 }
 
+/// Whether the console was chosen: by `--console` in `overrides`, by
+/// `RAVANA_CONSOLE`, or under `[game]` in the settings file `source`. When
+/// none chose it, the launcher picks it by the PC's card.
+#[must_use]
+pub fn console_chosen(overrides: &ConfigOverrides, source: Option<&Path>) -> bool {
+    overrides.console.is_some()
+        || std::env::var_os("RAVANA_CONSOLE").is_some_and(|value| !value.is_empty())
+        || source
+            .and_then(|path| std::fs::read_to_string(path).ok())
+            .and_then(|text| toml::from_str::<FileConfig>(&text).ok())
+            .is_some_and(|file| file.game.console.is_some())
+}
+
 /// The game's own settings the `[game]` table of the configuration file at
 /// `path` holds, by key, each value as the game's settings take it: every
 /// key of the table but Ravana's own.

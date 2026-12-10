@@ -298,7 +298,7 @@ impl Input {
             Switch::Back => self.come_back(),
             Switch::Same => {}
         }
-        let takes = front && switch == Switch::Same;
+        let takes = front && switch == Switch::Same && !recording();
         let context = self.situation(now, open);
         let held = self.gate.holds(Key::mouse(1));
         let menu = table.settings().menu_cursor;
@@ -341,7 +341,9 @@ impl Input {
             motion::aims(motion::pull(&keys, aims_with).max(motion::pull(&controllers, aims_with)));
         self.aiming = aiming;
         self.move_sticks(&mut keys, motion, (context, aiming, looks_with), now, table);
-        let merged = if open {
+        let merged = if recording() {
+            scripted
+        } else if open {
             Pad::default()
         } else {
             controllers.merged(keys).merged(scripted)
@@ -675,6 +677,15 @@ impl Input {
         *stick_x = further(*stick_x, x);
         *stick_y = further(*stick_y, y);
     }
+}
+
+/// Whether this run records the book of pipelines,
+/// `RAVANA_RECORD_BOOK=1`: the game then gets only the presses the run
+/// makes itself, never the player's keys, mouse or pads.
+fn recording() -> bool {
+    static RECORDING: OnceLock<bool> = OnceLock::new();
+    *RECORDING
+        .get_or_init(|| std::env::var_os("RAVANA_RECORD_BOOK").is_some_and(|value| value == "1"))
 }
 
 /// Whether `window` is the window in front: keys count only then.

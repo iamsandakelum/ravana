@@ -44,6 +44,7 @@ mod phases;
 mod private;
 mod rain_range;
 mod rays;
+mod recording;
 mod records;
 mod releases;
 mod settings;
@@ -136,6 +137,7 @@ pub extern "system" fn DllMain(_module: HMODULE, reason: u32, _reserved: *mut c_
 /// lines handed to the launcher, then the process ended with 0 at once,
 /// the title told nothing, as nothing of it is kept.
 fn end_recording() {
+    recording::end();
     relay::flush(RELAY_DEADLINE);
     let process = unsafe { GetCurrentProcess() };
     let _ = unsafe { TerminateProcess(process, 0) };
@@ -442,6 +444,7 @@ fn install_hooks(base: usize) -> Result<(), String> {
 fn bootstrap() -> Result<u32, String> {
     init_logging();
     ravana_graphics::pipeline::book::end_when_recorded(end_recording);
+    recording::start();
     if let Some(spec) = WARM.get() {
         ravana_graphics::set_console(console());
         return Ok(ravana_graphics::pipeline::warm::run(spec));

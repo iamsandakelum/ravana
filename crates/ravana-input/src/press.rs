@@ -6,7 +6,7 @@
 //! mouse motion go through the keys as if pressed: `key:Enter@46`,
 //! `mouse:Left@52+0.5`, `wheel:Down*3@67`, `move:+300,0@46+0.5`.
 
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use crate::action::{Control, Stick};
@@ -30,6 +30,29 @@ pub(crate) fn open() -> Instant {
 /// counts from; none before it did.
 pub fn since_opened() -> Option<Duration> {
     OPENED.get().map(Instant::elapsed)
+}
+
+/// Pad presses asked for while the game runs, on the presses' clock, as
+/// the run recording the book drives the game's first screens.
+static ADDED: Mutex<Vec<Press>> = Mutex::new(Vec::new());
+
+/// How long an asked press is kept after it ends.
+const KEPT_AFTER: Duration = Duration::from_secs(1);
+
+/// Presses the pad's `control` now, for [`HOLD`]; nothing before the game
+/// opened its input.
+pub fn press_now(control: Control) {
+    let Some(at) = since_opened() else {
+        return;
+    };
+    ADDED
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .push(Press {
+            what: What::Pad(control),
+            at,
+            hold: HOLD,
+        });
 }
 
 /// What a press does.
@@ -253,7 +276,14 @@ impl Schedule {
     pub fn pad(&self, elapsed: Duration) -> Pad {
         let mut pad = Pad::default();
         let mut sticks = [(0_i8, 0_i8); 2];
-        for press in self.presses.iter().filter(|press| press.held(elapsed)) {
+        let mut added = ADDED.lock().unwrap_or_else(PoisonError::into_inner);
+        added.retain(|press| press.at + press.hold + KEPT_AFTER > elapsed);
+        for press in self
+            .presses
+            .iter()
+            .chain(added.iter())
+            .filter(|press| press.held(elapsed))
+        {
             let What::Pad(control) = press.what else {
                 continue;
             };

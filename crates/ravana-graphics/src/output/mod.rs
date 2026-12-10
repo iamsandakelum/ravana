@@ -42,6 +42,12 @@ pub fn start_screen_left() {
     logo::pressed();
 }
 
+/// Whether the start screen, or a first screen of the game's menus taken
+/// for it, was seen, as the logo's look finds it; never with the logo off.
+pub fn start_screen_seen() -> bool {
+    logo::seen()
+}
+
 #[cfg(test)]
 mod tests;
 

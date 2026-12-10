@@ -1,9 +1,12 @@
 //! The PC's sound output: the playback device Windows plays through by
-//! default, which the game asks for and cannot do without.
+//! default, which the game asks for and cannot do without, and the mute of
+//! this process's sound on it, as the volume mixer sets it.
 
 use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
 use windows::Win32::Foundation::E_FAIL;
-use windows::Win32::Media::Audio::{IMMDeviceEnumerator, MMDeviceEnumerator, eConsole, eRender};
+use windows::Win32::Media::Audio::{
+    IAudioSessionManager, IMMDeviceEnumerator, MMDeviceEnumerator, eConsole, eRender,
+};
 use windows::Win32::System::Com::StructuredStorage::{PropVariantClear, PropVariantToBSTR};
 use windows::Win32::System::Com::{
     CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize, STGM_READ,
@@ -63,6 +66,45 @@ fn playback_name() -> SysResult<Option<String>> {
     let name = unsafe { PropVariantToBSTR(&raw const value) }.map(|text| text.to_string());
     let _ = unsafe { PropVariantClear(&raw mut value) };
     Ok(Some(name.unwrap_or_default()))
+}
+
+/// Mutes this process's sound on the default playback device when `mute`,
+/// or gives it back, as the volume mixer would: its default session, which
+/// the game's sound plays in. Asked on a thread of its own, so the caller's
+/// COM setup stays as it is; nothing without a playback device.
+///
+/// # Errors
+///
+/// Returns an error when Windows cannot be asked or refuses.
+pub fn mute_own_sound(mute: bool) -> SysResult<()> {
+    std::thread::spawn(move || {
+        unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }
+            .ok()
+            .map_err(|source| SysError::new("CoInitializeEx", source))?;
+        let done = set_mute(mute);
+        unsafe { CoUninitialize() };
+        done
+    })
+    .join()
+    .unwrap_or_else(|_| Err(SysError::new("muting the sound", E_FAIL.into())))
+}
+
+/// [`mute_own_sound`] with COM set up.
+fn set_mute(mute: bool) -> SysResult<()> {
+    let devices: IMMDeviceEnumerator =
+        unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }
+            .map_err(|source| SysError::new("CoCreateInstance", source))?;
+    let device = match unsafe { devices.GetDefaultAudioEndpoint(eRender, eConsole) } {
+        Ok(device) => device,
+        Err(error) if error.code() == NOT_FOUND => return Ok(()),
+        Err(source) => return Err(SysError::new("GetDefaultAudioEndpoint", source)),
+    };
+    let sessions: IAudioSessionManager = unsafe { device.Activate(CLSCTX_ALL, None) }
+        .map_err(|source| SysError::new("IMMDevice::Activate", source))?;
+    let volume = unsafe { sessions.GetSimpleAudioVolume(None, 0) }
+        .map_err(|source| SysError::new("GetSimpleAudioVolume", source))?;
+    unsafe { volume.SetMute(mute, std::ptr::null()) }
+        .map_err(|source| SysError::new("ISimpleAudioVolume::SetMute", source))
 }
 
 #[cfg(test)]

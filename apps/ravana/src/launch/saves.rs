@@ -408,7 +408,7 @@ fn fingerprint(root: &Path) -> Vec<(PathBuf, u64, Option<SystemTime>)> {
 /// # Errors
 ///
 /// Returns an error when a folder cannot be made or a file copied.
-fn copy_tree(from: &Path, to: &Path, game_dir: Option<&Path>) -> Result<()> {
+pub(crate) fn copy_tree(from: &Path, to: &Path, game_dir: Option<&Path>) -> Result<()> {
     ravana_core::guard::create_dir_guarded(to, game_dir)?;
     for entry in std::fs::read_dir(from).with_context(|| format!("reading {}", from.display()))? {
         let entry = entry.with_context(|| format!("reading {}", from.display()))?;

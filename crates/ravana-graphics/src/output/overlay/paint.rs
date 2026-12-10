@@ -365,6 +365,27 @@ fn index(value: u32) -> usize {
     usize::try_from(value).unwrap_or(usize::MAX)
 }
 
+/// Makes `sheet` of `size`, filled with the panels' ground, with `card` laid
+/// in its middle: the cover over the whole picture.
+pub(super) fn cover(card: &Picture, size: (u32, u32), sheet: &mut Picture) {
+    sheet.reset(size);
+    let left = size.0.saturating_sub(card.width) / 2;
+    let top = size.1.saturating_sub(card.height) / 2;
+    let wide = index(card.width.min(size.0));
+    for row in 0..card.height.min(size.1) {
+        let from = index(row).saturating_mul(index(card.width));
+        let to = index(top + row)
+            .saturating_mul(index(size.0))
+            .saturating_add(index(left));
+        if let (Some(source), Some(target)) = (
+            card.pixels.get(from..from.saturating_add(wide)),
+            sheet.pixels.get_mut(to..to.saturating_add(wide)),
+        ) {
+            target.copy_from_slice(source);
+        }
+    }
+}
+
 /// The pixels of a box of `size`.
 fn area((width, height): (u32, u32)) -> usize {
     index(width).saturating_mul(index(height))
@@ -695,7 +716,7 @@ fn bar(
 mod tests {
     use ravana_sys::font::Letters;
 
-    use super::{Look, Picture, blend, capitals, centred, fuller, paint};
+    use super::{Look, Picture, blend, capitals, centred, cover, fuller, paint};
     use crate::output::overlay::panel::{
         CRIMSON, DIM, EDGE, GOLD, GROUND, LABEL, Line, Panel, Part, SAND, STRIP, TRACK, Tab,
         TabKind, VALUE, span, value,
@@ -1025,5 +1046,32 @@ mod tests {
         assert_eq!(at(&picture, 25, top + 10), TRACK, "its fill");
         assert_eq!(at(&picture, 30, top + 10), LABEL, "its letter");
         assert_eq!(at(&picture, 30, rule - 1), GROUND, "clear of the rule");
+    }
+
+    /// The cover is the whole output in the ground's colour with the card
+    /// laid in its middle, and a card larger than the output is cut.
+    #[test]
+    fn covers_with_the_card_in_the_middle() {
+        let card = Picture {
+            width: 2,
+            height: 2,
+            pixels: vec![VALUE; 4],
+            alpha: Vec::new(),
+        };
+        let mut sheet = Picture::default();
+        cover(&card, (6, 4), &mut sheet);
+        assert_eq!((sheet.width, sheet.height), (6, 4));
+        assert!(sheet.alpha.is_empty());
+        let lit: Vec<usize> = sheet
+            .pixels
+            .iter()
+            .enumerate()
+            .filter(|(_, pixel)| **pixel == VALUE)
+            .map(|(at, _)| at)
+            .collect();
+        assert_eq!(lit, [8, 9, 14, 15]);
+        assert_eq!(sheet.pixels[0], GROUND);
+        cover(&card, (1, 1), &mut sheet);
+        assert_eq!(sheet.pixels, [VALUE]);
     }
 }

@@ -21,7 +21,7 @@ mod logs;
 pub(crate) mod model;
 mod plan;
 mod render;
-mod saves;
+pub(crate) mod saves;
 
 use std::collections::BTreeMap;
 use std::io::Write as _;

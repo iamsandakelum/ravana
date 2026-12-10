@@ -173,6 +173,40 @@ pub fn use_window(window: usize) {
     WINDOW.store(window, Ordering::Release);
 }
 
+/// Brings the game's window to the front, as a run nobody sits at needs
+/// for the game to take its presses while another window, such as the
+/// console that started it, is in front: the caller's input joined to the
+/// front window's thread while it asks, as Windows gives the front to a
+/// thread sharing that input. Whether the window is in front after; false
+/// before it is made.
+#[cfg(not(test))]
+pub fn bring_to_front() -> bool {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        BringWindowToTop, GetForegroundWindow, GetWindowThreadProcessId, SetForegroundWindow,
+    };
+    let Some(window) = game_window() else {
+        return false;
+    };
+    let handle = HWND(std::ptr::with_exposed_provenance_mut(window));
+    let front = unsafe { GetForegroundWindow() };
+    if front == handle {
+        return true;
+    }
+    let ours = unsafe { GetCurrentThreadId() };
+    let theirs = unsafe { GetWindowThreadProcessId(front, None) };
+    let joined =
+        theirs != 0 && theirs != ours && unsafe { AttachThreadInput(ours, theirs, true) }.as_bool();
+    let _ = unsafe { BringWindowToTop(handle) };
+    let _ = unsafe { SetForegroundWindow(handle) };
+    if joined {
+        let _ = unsafe { AttachThreadInput(ours, theirs, false) };
+    }
+    let now = unsafe { GetForegroundWindow() };
+    now == handle
+}
+
 /// The game's window, once made.
 #[cfg(not(test))]
 pub(crate) fn game_window() -> Option<usize> {

@@ -59,9 +59,23 @@ impl Places {
 /// cannot be made absolute.
 pub(crate) fn load(overrides: &ConfigOverrides) -> Result<Config> {
     let mut config = Config::load(overrides)?;
+    if !ravana_core::config::console_chosen(overrides, config.source.as_deref()) {
+        config.console = console_for(crate::pc::Pc::look().card_gigabytes());
+    }
     settle(&mut config, &Places::here());
     absolute(&mut config)?;
     Ok(config)
+}
+
+/// The console a PC whose card holds `gigabytes` of its own memory runs
+/// when nothing chose one: Series S on a card of 8 GB or less, whose
+/// memory the Series X profile overruns, else Series X; Series X when the
+/// card is not known.
+fn console_for(gigabytes: Option<u64>) -> ravana_core::Console {
+    match gigabytes {
+        Some(gigabytes) if gigabytes <= 8 => ravana_core::Console::SeriesS,
+        _ => ravana_core::Console::SeriesX,
+    }
 }
 
 /// Puts into `config` the first of the `places` folders that holds the
@@ -363,5 +377,15 @@ mod tests {
         let current = std::env::current_dir().unwrap();
         assert_eq!(relative.game_dir, Some(current.join("dump")));
         assert_eq!(relative.home, current.join("home"));
+    }
+
+    /// A card of 8 GB or less runs Series S when nothing chose a console;
+    /// a larger or unknown one Series X.
+    #[test]
+    fn small_cards_run_series_s() {
+        assert_eq!(super::console_for(Some(4)), Console::SeriesS);
+        assert_eq!(super::console_for(Some(8)), Console::SeriesS);
+        assert_eq!(super::console_for(Some(12)), Console::SeriesX);
+        assert_eq!(super::console_for(None), Console::SeriesX);
     }
 }

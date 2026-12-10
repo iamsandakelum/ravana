@@ -103,7 +103,7 @@ You need your own legally obtained copy of the game. Ravana contains no game fil
 Only NVIDIA GPUs are tested on Ravana's own machine. AMD Radeon RX 6000, 7000 and 9000 GPUs are in testing; see the [FAQ](#does-it-work-on-amd-or-intel-gpus). Reference laptop: ASUS ROG Strix G16, RTX 5070 Laptop GPU (8 GB), Core i9-14900HX, 32 GB RAM, Windows 11 Pro 26H2.
 
 > [!NOTE]
-> **8 GB of VRAM or less: use the Series S profile.** The default Series X profile plans for 13.5 GB of console memory and renders at up to 2160p. On an 8 GB GPU, Windows grants one program about 7 GB, so VRAM spills into system memory and the frame rate drops. The Series S profile plans for 7.6 GB and renders at 1080p. Select it in the launch screen's `console` row, or set `console = "series-s"` under `[game]`.
+> **8 GB of VRAM or less: Series S by default.** The Series X profile plans for 13.5 GB of console memory and renders at up to 2160p. On an 8 GB GPU, Windows grants one program about 7 GB, so VRAM spills into system memory and the frame rate drops. The Series S profile plans for 7.6 GB and renders at 1080p. Ravana picks it on GPUs with 8 GB or less until you choose a console in the launch screen's `console` row or with `console = "series-s"` or `"series-x"` under `[game]`.
 
 ### Displays and laptops
 
@@ -298,7 +298,7 @@ Before play, Ravana prepares the game:
 
 1. It copies the game's executable into its cache and prepares the copy.
 2. It translates the game's shaders on all CPU cores, in about two minutes on the reference laptop. This repeats only when an update changes the translator.
-3. It records the pipelines the game makes. The game opens by itself with empty saves, presses start, and closes itself after a few minutes. Leave its window open. This happens once.
+3. It records the pipelines the game makes. The game opens by itself behind a cover that says it is not gameplay, muted, and goes past its first screens on its own from a copy of your profile. Your keys, mouse and pads are ignored meanwhile. It closes itself after a minute or two. This happens once.
 4. It builds every pipeline: the game's shipped ones and the ~88,000 it makes. This takes several minutes the first time, and seconds later unless the GPU driver changed.
 
 A warm-up you stop resumes where it stopped.
@@ -539,7 +539,7 @@ upscaling = "dlss-balanced"
 | Key | Values | Default and notes |
 |---|---|---|
 | `[paths] game_dir`, `home` | Folders | The game folder, and Ravana's folder (default `%LOCALAPPDATA%\Ravana`) |
-| `[game] console` | `series-x`, `series-s` | `series-x`. Series S renders at 1080p and ignores `output`. |
+| `[game] console` | `series-x`, `series-s` | `series-s` on GPUs with 8 GB of VRAM or less, else `series-x`. Series S renders at 1080p and ignores `output`. |
 | `[game] output` | `auto`, `2160p`, `1440p`, `1080p`, `WxH` | `auto` matches the display's size and shape, from 4:3 to 32:9, up to 2160 lines and 3840x2160's pixel count. Other displays get the largest of 2160p, 1440p and 1080p that fits, with black bars. `WxH` sides must be multiples of 8, with 720 to 2160 lines. |
 | `[game] hud` | `wide`, `"16:9"` | `wide` places the HUD and menus at the picture's edges. `"16:9"` keeps them centred. |
 | `[game] display` | `fullscreen`, `windowed` | `fullscreen` |

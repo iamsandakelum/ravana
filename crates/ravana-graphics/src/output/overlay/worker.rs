@@ -37,16 +37,16 @@ use super::fit::{self, Pair, Plan, Wanted};
 use super::frames::Frames;
 use super::handoff::{Writer, handoff};
 use super::menu::Side;
-use super::paint::{Look, Picture, paint};
-use super::panel::Panel;
+use super::paint::{Look, Picture, cover, paint};
+use super::panel::{DIM, LABEL, Panel, VALUE};
 use super::pill;
 use super::ring::Reading;
 use super::sheets::{self, Output, Placed, Slot};
 use super::status::{Counter, History, Sources};
 use super::told;
 use super::{
-    BYTES, COUNTER, EXTENDED, LAYER_WANTED, LONGEST, MENU, NANOS, OUTPUT, PRESENTS, RING, SHOWING,
-    SPENT, STATUS, UPLOADS, status,
+    BYTES, COUNTER, COVER, EXTENDED, LAYER_WANTED, LONGEST, MENU, NANOS, OUTPUT, PRESENTS, RING,
+    SHOWING, SPENT, STATUS, UPLOADS, status,
 };
 use crate::host::Host;
 
@@ -436,6 +436,10 @@ impl Worker {
     /// the fit module places them, the letters as large as lets all fit,
     /// and hands them over once the card is past the place they go into.
     fn draw(&mut self, host: &Host, showing: u32, output: Output, now: Instant) {
+        if showing & COVER != 0 {
+            self.draw_cover(host, output, now);
+            return;
+        }
         let (counter, panels, measured) = self.panels(host, showing, output);
         let blender = if counter.is_some() {
             self.blender(host, output)
@@ -533,6 +537,67 @@ impl Worker {
             }
         }
     }
+}
+
+impl Worker {
+    /// Draws the cover over the whole of `output` for the presenter, at
+    /// `now`, alone: the panels' ground with [`cover_panel`] in its middle,
+    /// in letters twice the panels' size where they fit.
+    fn draw_cover(&mut self, host: &Host, output: Output, now: Instant) {
+        let dpi = super::dpi();
+        let panel = cover_panel();
+        let mut height = letter_height(dpi, super::panel_size()).saturating_mul(2);
+        while height > least_height(dpi) {
+            let fits = letters_for(&mut self.letters, height).is_some_and(|letters| {
+                let (width, tall) = Look::of(letters).size(&panel);
+                width <= output.width && tall <= output.height
+            });
+            if fits {
+                break;
+            }
+            height = height.saturating_mul(4) / 5;
+        }
+        let Some(letters) = letters_for(&mut self.letters, height) else {
+            return;
+        };
+        let look = Look::of(letters);
+        let [_, card, sheet, _] = &mut self.pictures;
+        paint(&panel, letters, &look, card);
+        cover(card, (output.width, output.height), sheet);
+        let slot = self.writer.place();
+        if slot.read_until > host.finished() {
+            return;
+        }
+        slot.retired.clear();
+        slot.layer = None;
+        self.number += 1;
+        let placed = [Placed {
+            picture: &self.pictures[2],
+            at: (0, 0),
+        }];
+        if sheets::fill(slot, host, output, &placed, (self.number, None)) {
+            self.writer.publish();
+            self.drawn = Some((now, COVER, output));
+        }
+    }
+}
+
+/// What the cover over the picture says while a run records the book of
+/// pipelines: that it is not play, what Ravana does, that the player's
+/// input goes nowhere and the sound is off, and that it ends by itself.
+fn cover_panel() -> Panel {
+    let mut panel = Panel::new(52);
+    panel.heading("PREPARING THE GAME'S PIPELINES");
+    panel.note("This is not gameplay.", VALUE);
+    panel.note("Ravana plays the game's first screens by itself,", LABEL);
+    panel.note("once, to learn every pipeline it makes.", LABEL);
+    panel.note(
+        "Your keys, mouse and pads are ignored; the sound is off.",
+        DIM,
+    );
+    panel.note("This window closes by itself, then the game starts.", DIM);
+    panel.foot();
+    panel
 }
 
 /// The friendly letters' cell height of the counter's pill for rows'

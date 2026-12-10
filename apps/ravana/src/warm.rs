@@ -99,7 +99,8 @@ pub(crate) const RECORD: &str = "record";
 pub(crate) const BOOK: &str = "book";
 
 /// What the recording stage says while the game records the book.
-const RECORDING: &str = "the game opens, presses start by itself and closes itself; leave it open";
+const RECORDING: &str =
+    "the game opens, goes past its first screens by itself and closes itself; leave it open";
 
 /// The longest the warm waits for a recording run, past the run's own
 /// five minutes.
@@ -112,16 +113,6 @@ const BOOK_TRIES: &str = "known-tries.txt";
 
 /// The most runs started to record a book that is not whole.
 const RECORD_TRIES: usize = 2;
-
-/// When a recording run's presses of A start, after the game opens its
-/// input, in seconds.
-const PRESS_FROM: u32 = 16;
-
-/// How often a recording run presses A, in seconds.
-const PRESS_EVERY: u32 = 3;
-
-/// When a recording run's presses of A stop, in seconds.
-const PRESS_UNTIL: u32 = 280;
 
 /// How often the warm counts the book while the game records it.
 const COUNT_EVERY: Duration = Duration::from_millis(500);
@@ -2281,6 +2272,7 @@ fn record_book(config: &Config, game: &Prepared, folder: &Path, stage: &Stage) -
     stage.show(RECORDING);
     let saves = std::env::temp_dir().join(format!("ravana-record-saves-{}", std::process::id()));
     std::fs::create_dir_all(&saves).with_context(|| format!("making {}", saves.display()))?;
+    copy_profiles(&config.data_dir(), &saves);
     let log = config.logs_dir().join(format!(
         "record-{}.log",
         std::time::SystemTime::now()
@@ -2296,7 +2288,6 @@ fn record_book(config: &Config, game: &Prepared, folder: &Path, stage: &Stage) -
         .env("RAVANA_PIPELINE_BOOK", "1")
         .env("RAVANA_PHASES_HOLD", "0")
         .env("RAVANA_FIRST_EARLY", "0")
-        .env("RAVANA_PRESS", presses())
         .env("RAVANA_SAVES", &saves)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -2326,15 +2317,26 @@ fn record_book(config: &Config, game: &Prepared, folder: &Path, stage: &Stage) -
     Ok(recorded)
 }
 
-/// The presses of a recording run: A every [`PRESS_EVERY`] seconds from
-/// [`PRESS_FROM`] to [`PRESS_UNTIL`], past the start screen and the first
-/// screens of a new game, so the game makes its render phases.
-fn presses() -> String {
-    (PRESS_FROM..PRESS_UNTIL)
-        .step_by(PRESS_EVERY as usize)
-        .map(|second| format!("A@{second}"))
-        .collect::<Vec<_>>()
-        .join(",")
+/// Copies the game's own folders of the player's data in `data`, those
+/// named by a title's eight hexadecimal digits, with its settings and
+/// saves, into the recording's saves folder `saves`: a profile that has
+/// passed the game's first screens starts the recording at its start
+/// screen. A home with none, or a copy that fails, records from a new
+/// profile; the player's own files are only read.
+fn copy_profiles(data: &Path, saves: &Path) {
+    let Ok(entries) = std::fs::read_dir(data) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let title = name.len() == 8 && name.chars().all(|c| c.is_ascii_hexdigit());
+        if title && entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            let target = saves.join(&name);
+            if crate::launch::saves::copy_tree(&entry.path(), &target, None).is_err() {
+                let _ = std::fs::remove_dir_all(&target);
+            }
+        }
+    }
 }
 
 /// Notes in the book's folder `folder` that a run starts to record it.

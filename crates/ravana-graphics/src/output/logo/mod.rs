@@ -28,7 +28,7 @@ mod state;
 #[cfg(test)]
 mod tests;
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::Instant;
 
@@ -51,6 +51,16 @@ static PRESSES: AtomicU64 = AtomicU64::new(0);
 /// Counts a press of A the game took.
 pub(crate) fn pressed() {
     PRESSES.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Whether the look found the start screen, or a first screen of the
+/// game's menus it takes for it.
+static SEEN: AtomicBool = AtomicBool::new(false);
+
+/// Whether the look found the start screen, or a first screen of the
+/// game's menus it takes for it.
+pub(crate) fn seen() -> bool {
+    SEEN.load(Ordering::Acquire)
 }
 
 /// What a helper thread made.
@@ -333,6 +343,7 @@ impl Splash {
             );
         }
         if self.state.looked(verdict.found, slot.presses) {
+            SEEN.store(true, Ordering::Release);
             tracing::info!(
                 target: "d3d12",
                 x = slot.spot.x,
