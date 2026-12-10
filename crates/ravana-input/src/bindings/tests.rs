@@ -473,6 +473,21 @@ fn dialogs_accept_and_go_back() {
     }
 }
 
+/// On foot Caps Lock is the one key that presses both sticks at once; a
+/// situation without the special action has none.
+#[test]
+fn one_key_presses_both_sticks() {
+    let table = built("");
+    assert_eq!(
+        table.both_sticks_key(Stack::Base(Layer::OnFoot, None)),
+        Some(key("CapsLock"))
+    );
+    assert_eq!(
+        table.both_sticks_key(Stack::Base(Layer::Driving, None)),
+        None
+    );
+}
+
 /// A changed key counts as a change and leaves the rest as they were.
 #[test]
 fn changes_are_counted() {
