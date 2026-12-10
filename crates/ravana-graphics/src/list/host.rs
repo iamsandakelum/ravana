@@ -70,6 +70,11 @@ const DEPTH_WRITES: u32 = DEPTH_WRITE | DEPTH_READ | COPY_DEST | RESOLVE_DEST;
 /// destination.
 const TWIN_WRITES: u32 = UNORDERED_ACCESS | COPY_DEST;
 
+/// The barrier accesses that write a laid copy: render target, unordered
+/// access, depth write, and a copy's or a resolve's destination; any
+/// access, 0, writes too.
+const LAID_WRITES: u32 = 0x8 | 0x10 | 0x20 | 0x400 | 0x1000;
+
 /// The epochs given out: renewed whenever something a draw's bring-up
 /// depends on changes.
 static EPOCHS: AtomicU64 = AtomicU64::new(1);
@@ -446,6 +451,9 @@ pub struct HostList {
     /// The title textures' copies its own commands fill on the card, noted
     /// on the card once it has run.
     filled: Vec<Arc<PcTexture>>,
+    /// The placed copies it filled from their writers by alias copies
+    /// (`crate::resource::alias`).
+    alias_fills: Vec<AliasFill>,
     /// The title textures' copies it moves, each with the state it takes
     /// the copy in and the one it leaves it in.
     states: Vec<Noted>,
@@ -567,6 +575,18 @@ pub struct HostList {
     /// The constants its binds read in place in the fed heap, and their
     /// bytes at its submission, with `RAVANA_RACED_CONSTANTS=1`.
     pub raced: crate::list::raced::Held,
+}
+
+/// A placed copy a list filled from its writer by alias copies
+/// (`crate::resource::alias`).
+#[derive(Debug)]
+struct AliasFill {
+    /// The placed copy's serial.
+    placed: u64,
+    /// The writer's copy it was filled from.
+    writer: Arc<PcTexture>,
+    /// Whether the list gave the card the writer to write since.
+    written: bool,
 }
 
 /// A layout the title's barriers in a list leave subresources of a laid
@@ -817,6 +837,7 @@ impl HostList {
             open: true,
             held: Vec::new(),
             filled: Vec::new(),
+            alias_fills: Vec::new(),
             states: Vec::new(),
             state_places: Places::default(),
             slots: Vec::new(),
@@ -950,10 +971,15 @@ impl HostList {
     /// the state the list left it in, when that differs. A copy wanted to
     /// be written in a frame kept with its textures is noted for that. A
     /// copy the title's barriers keep, `RAVANA_TITLE_BARRIERS=2`, is not
-    /// moved: the layout the title states holds its use.
+    /// moved: the layout the title states holds its use. A copy wanted in a
+    /// state that writes it is given the card to write, moved or not
+    /// ([`HostList::alias_filled`]).
     pub fn want(&mut self, copy: &Arc<PcTexture>, wanted: u32) {
         crate::output::capture::targets::note(copy, wanted, self.number);
         crate::output::capture::at::seen(copy);
+        if wanted & crate::resource::read_backs::WRITE_STATES != 0 {
+            self.wrote(copy);
+        }
         if copy.by_title() {
             return;
         }
@@ -1273,10 +1299,12 @@ impl HostList {
     /// Notes that a barrier of the title's just recorded leaves the
     /// subresources `range` of the laid copy `copy` in `layout[1]`, from
     /// `layout[0]`, for the list's submission; the copy is marked written by
-    /// the card where the title writes it in that layout.
+    /// the card where the title writes it in that layout, and given the card
+    /// to write ([`HostList::alias_filled`]).
     pub fn lay(&mut self, copy: Arc<PcTexture>, range: [u32; 6], layout: [u32; 2], written: bool) {
         if written {
             copy.mark_written();
+            self.wrote(&copy);
         }
         self.worked = true;
         self.laid.push(Lay {
@@ -1302,8 +1330,12 @@ impl HostList {
     /// submitted so far leave it in, a guess its submission checks, as both
     /// moves are kept with the list's barriers. Nothing for a copy the
     /// title's barriers do not lay out, one the list holds already, or a
-    /// layout that holds the access.
+    /// layout that holds the access. A write access, or any, gives the card
+    /// the copy to write ([`HostList::alias_filled`]).
     pub fn use_laid(&mut self, copy: &Arc<PcTexture>, access: u32) {
+        if access == 0 || access & LAID_WRITES != 0 {
+            self.wrote(copy);
+        }
         if copy.laid().is_none() || self.handed.iter().any(|(held, _)| Arc::ptr_eq(held, copy)) {
             return;
         }
@@ -2476,6 +2508,7 @@ impl HostList {
         self.raced.clear();
         self.held.clear();
         self.filled.clear();
+        self.alias_fills.clear();
         self.scratch.reset();
         self.tables.reset();
         self.live.end();
@@ -2747,6 +2780,68 @@ impl HostList {
             for copy in &self.filled {
                 copy.note_uploaded(finished);
             }
+        }
+    }
+
+    /// Whether it filled the placed copy of serial `placed` from `writer`
+    /// and gave the card nothing to write `writer` since, so what it filled
+    /// there still holds.
+    pub fn alias_filled(&self, placed: u64, writer: &Arc<PcTexture>) -> bool {
+        self.alias_fills
+            .iter()
+            .any(|fill| fill.placed == placed && !fill.written && Arc::ptr_eq(&fill.writer, writer))
+    }
+
+    /// Notes that it filled the placed copy of serial `placed` from
+    /// `writer`, as a move: the views it made readable before are made
+    /// readable again, so a write of `writer` after the fill is seen.
+    pub fn note_alias_fill(&mut self, placed: u64, writer: &Arc<PcTexture>) {
+        let fill = AliasFill {
+            placed,
+            writer: Arc::clone(writer),
+            written: false,
+        };
+        match self
+            .alias_fills
+            .iter_mut()
+            .find(|known| known.placed == placed)
+        {
+            Some(known) => *known = fill,
+            None => self.alias_fills.push(fill),
+        }
+        self.moves = self.moves.wrapping_add(1);
+    }
+
+    /// Notes that it gives the card `copy` to write: the alias fills it
+    /// made from `copy` no longer hold, and their placed copies are filled
+    /// again at their next read, the views made readable before made
+    /// readable again for it.
+    fn wrote(&mut self, copy: &PcTexture) {
+        let mut stale = false;
+        for fill in &mut self.alias_fills {
+            if !fill.written && std::ptr::eq(Arc::as_ptr(&fill.writer), copy) {
+                fill.written = true;
+                stale = true;
+            }
+        }
+        if stale {
+            self.moves = self.moves.wrapping_add(1);
+        }
+    }
+
+    /// Notes a draw bound on it: the writers of the alias fills it made
+    /// that the draw renders to, as render targets or the depth target
+    /// written, are written by it.
+    pub fn drawn(&mut self) {
+        let mut stale = false;
+        for fill in &mut self.alias_fills {
+            if !fill.written && self.targets.renders_to(&fill.writer) {
+                fill.written = true;
+                stale = true;
+            }
+        }
+        if stale {
+            self.moves = self.moves.wrapping_add(1);
         }
     }
 

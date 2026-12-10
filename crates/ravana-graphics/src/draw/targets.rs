@@ -16,7 +16,7 @@ use crate::descriptor::write::target_record;
 use crate::host::Host;
 use crate::list::host::HostList;
 use crate::resource::copies::PcTexture;
-use crate::resource::targets::{DEPTH_READ, RENDER_TARGET, Target, target_view};
+use crate::resource::targets::{DEPTH_READ, DEPTH_WRITE, RENDER_TARGET, Target, target_view};
 
 /// The render targets and the depth target a list bound last, and how far
 /// its draws took them back to the states they render in, spec 06 3.5. A
@@ -68,6 +68,17 @@ impl TargetStates {
             [colour] => Some(Arc::clone(colour)),
             _ => None,
         }
+    }
+
+    /// Whether a draw bound now writes `copy`: it is a render target bound,
+    /// or the depth target bound for writing.
+    pub(crate) fn renders_to(&self, copy: &PcTexture) -> bool {
+        self.colours
+            .iter()
+            .any(|colour| std::ptr::eq(Arc::as_ptr(colour), copy))
+            || self.depth.as_ref().is_some_and(|(depth, state)| {
+                *state & DEPTH_WRITE != 0 && std::ptr::eq(Arc::as_ptr(depth), copy)
+            })
     }
 
     /// How many render targets are bound, and whether a depth target is.
@@ -146,11 +157,12 @@ impl TargetStates {
 }
 
 /// Takes the targets `list` bound back to the states the draw just bound
-/// renders in, as [`TargetStates`] says.
+/// renders in, as [`TargetStates`] says, the draw noted as writing them.
 pub fn take_back(list: &mut HostList) {
     for (copy, state) in list.targets.take_back() {
         list.want(&copy, state);
     }
+    list.drawn();
 }
 
 /// Binds on `list`, of `host`'s device, the render targets at the title's

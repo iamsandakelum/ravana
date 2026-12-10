@@ -189,6 +189,9 @@ pub struct PcTexture {
     spot: Option<super::pool::Spot>,
     /// Whether it lies in a heap of the alias pool's (`super::shared`).
     memory: Memory,
+    /// The format outside its family its views may read it in, its copy
+    /// made castable to it (`super::casts`); 0 for none.
+    cast_to: u32,
 }
 
 /// Whether a copy's memory is its own or the alias pool's.
@@ -329,6 +332,12 @@ impl PcTexture {
     /// refused.
     pub fn mark_written(&self) {
         self.written.store(true, Ordering::Release);
+    }
+
+    /// Whether its views may read it in `format`, outside its family: its
+    /// copy was made castable to it (`super::casts`).
+    pub fn casts_to(&self, format: u32) -> bool {
+        self.cast_to != 0 && self.cast_to == format
     }
 
     /// Whether the card wrote it.
@@ -1125,6 +1134,7 @@ pub unsafe fn copy_of(resource: usize, ask: Ask) -> Option<Copies> {
                 in_pc,
                 spot,
                 shared,
+                cast_to,
             },
             base,
             coarse,
@@ -1177,6 +1187,7 @@ pub unsafe fn copy_of(resource: usize, ask: Ask) -> Option<Copies> {
             taken_out: AtomicBool::new(false),
             spot,
             memory: if shared { Memory::Shared } else { Memory::Own },
+            cast_to,
         };
         let made = MADE.fetch_add(1, Ordering::Relaxed) + 1;
         if made.is_power_of_two() {
@@ -1261,7 +1272,22 @@ fn shared_copy(host: &Host, state: &Resource, base: u32) -> Option<Made> {
     let device = host.device();
     let bytes =
         unsafe { device.GetResourceAllocationInfo(0, std::slice::from_ref(&shape)) }.SizeInBytes;
-    let made = placed_laid(device, (&heap, offset), &shape, layout, clear.as_ref());
+    let flags = host_flags(description.flags);
+    let mut cast = super::casts::cast_for(host, format, flags, description.samples);
+    let mut made = placed_laid(
+        device,
+        (&heap, offset),
+        &shape,
+        (layout, cast),
+        clear.as_ref(),
+    );
+    if cast != 0 && made.is_err() {
+        super::casts::count(super::casts::Counted::Refused);
+        cast = 0;
+        made = placed_laid(device, (&heap, offset), &shape, (layout, 0), clear.as_ref());
+    } else if cast != 0 {
+        super::casts::count(super::casts::Counted::Made);
+    }
     let Some(texture) = made
         .ok()
         .filter(|texture| super::shared::hold(texture, &heap))
@@ -1283,6 +1309,7 @@ fn shared_copy(host: &Host, state: &Resource, base: u32) -> Option<Made> {
         in_pc: false,
         spot: None,
         shared: true,
+        cast_to: cast,
     })
 }
 
@@ -2069,6 +2096,7 @@ fn twin_of(host: &Host, description: &ResourceDescription, format: u32) -> Optio
         taken_out: AtomicBool::new(false),
         spot: None,
         memory: Memory::Own,
+        cast_to: 0,
     }))
 }
 
@@ -2144,6 +2172,7 @@ pub fn card_levels(
         taken_out: AtomicBool::new(false),
         spot,
         memory: Memory::Own,
+        cast_to: 0,
     });
     CARD_LEVELS
         .lock()
@@ -2312,6 +2341,8 @@ struct Made {
     spot: Option<super::pool::Spot>,
     /// Whether it lies in a heap of the alias pool's.
     shared: bool,
+    /// The format outside its family it was made castable to; 0 for none.
+    cast_to: u32,
 }
 
 /// How a host texture is first laid.
@@ -2383,31 +2414,43 @@ fn make_texture(
     if holes || (pooled && super::pool::on() && POOL_ONLY.with(std::cell::Cell::get)) {
         return None;
     }
-    let committed = |in_pc: bool| {
+    let committed = |in_pc: bool, cast: u32| {
         committed_texture(
             device,
             (&shape, in_pc),
-            (initial, laid),
+            (initial, laid, cast),
             clear_value.as_ref(),
         )
     };
     let in_pc = in_pc && !super::pool::pc_capped();
-    let (texture, in_pc) = match in_pc.then(|| committed(true)) {
-        Some(Ok(texture)) => (texture, true),
-        _ => match committed(false) {
-            Ok(texture) => (texture, false),
-            Err(error) => {
-                crate::failure::if_lost(|| {
-                    format!(
-                        "making a host texture of {}x{} in format {format}",
-                        description.width, description.height
-                    )
-                });
-                let error = error.code().0;
-                tracing::warn!(target: "d3d12", width = description.width, height = description.height, format, flags, error = format_args!("{error:#010x}"), "no host texture");
-                return None;
-            }
-        },
+    let attempt = |cast: u32| match in_pc.then(|| committed(true, cast)) {
+        Some(Ok(texture)) => Ok((texture, true)),
+        _ => committed(false, cast).map(|texture| (texture, false)),
+    };
+    let mut cast = super::casts::cast_for(host, format, flags, description.samples);
+    let mut made = attempt(cast);
+    if cast != 0 {
+        if made.is_ok() {
+            super::casts::count(super::casts::Counted::Made);
+        } else {
+            super::casts::count(super::casts::Counted::Refused);
+            cast = 0;
+            made = attempt(0);
+        }
+    }
+    let (texture, in_pc) = match made {
+        Ok(made) => made,
+        Err(error) => {
+            crate::failure::if_lost(|| {
+                format!(
+                    "making a host texture of {}x{} in format {format}",
+                    description.width, description.height
+                )
+            });
+            let error = error.code().0;
+            tracing::warn!(target: "d3d12", width = description.width, height = description.height, format, flags, error = format_args!("{error:#010x}"), "no host texture");
+            return None;
+        }
     };
     if in_pc {
         super::room::count_pc(bytes);
@@ -2433,11 +2476,16 @@ fn make_texture(
     Some(Made {
         texture,
         format,
-        initial,
+        initial: if cast != 0 && laid.is_none() {
+            COMMON
+        } else {
+            initial
+        },
         bytes,
         in_pc,
         spot: None,
         shared: false,
+        cast_to: cast,
     })
 }
 
@@ -2514,17 +2562,30 @@ const fn apart_kind(flags: u32, samples: u32, laid: bool) -> &'static str {
 
 /// Makes on `device` a committed texture of `shape` in the card's memory,
 /// or the PC's with `in_pc`, with `clear` as its clear value: first in the
-/// barrier layout `laid` when given, else in the legacy state `initial`.
+/// barrier layout `laid` when given, else in the legacy state `initial`;
+/// castable to the format `cast` when it is not 0, first in the barrier
+/// layout `laid` or else the common layout, the legacy common state.
 fn committed_texture(
     device: &ID3D12Device,
     (shape, in_pc): (&D3D12_RESOURCE_DESC, bool),
-    (initial, laid): (u32, Option<u32>),
+    (initial, laid, cast): (u32, Option<u32>, u32),
     clear: Option<&D3D12_CLEAR_VALUE>,
 ) -> windows::core::Result<ID3D12Resource> {
     let properties = heap_for(in_pc);
     let mut made: Option<ID3D12Resource> = None;
+    let casts = [DXGI_FORMAT(cast.cast_signed())];
+    let casts: &[DXGI_FORMAT] = if cast == 0 { &[] } else { &casts };
     let created = match laid {
-        Some(layout) => laid_committed(device, (&properties, shape), layout, clear, &mut made),
+        Some(layout) => laid_committed(
+            device,
+            (&properties, shape),
+            (layout, casts),
+            clear,
+            &mut made,
+        ),
+        None if cast != 0 => {
+            laid_committed(device, (&properties, shape), (0, casts), clear, &mut made)
+        }
         None => unsafe {
             device.CreateCommittedResource(
                 &raw const properties,
@@ -2540,12 +2601,13 @@ fn committed_texture(
 }
 
 /// Makes on `device` a committed texture of `shape` in a heap of
-/// `properties`, first in the barrier layout `layout`, with `clear` as its
-/// clear value, into `made`, as the title's barriers then move it.
+/// `properties`, first in the barrier layout `layout`, castable to the
+/// formats `casts`, with `clear` as its clear value, into `made`, as the
+/// title's barriers then move it.
 fn laid_committed(
     device: &ID3D12Device,
     (properties, shape): (&D3D12_HEAP_PROPERTIES, &D3D12_RESOURCE_DESC),
-    layout: u32,
+    (layout, casts): (u32, &[DXGI_FORMAT]),
     clear: Option<&D3D12_CLEAR_VALUE>,
     made: &mut Option<ID3D12Resource>,
 ) -> windows::core::Result<()> {
@@ -2559,25 +2621,27 @@ fn laid_committed(
             D3D12_BARRIER_LAYOUT(layout.cast_signed()),
             clear.map(std::ptr::from_ref),
             None,
-            None,
+            (!casts.is_empty()).then_some(casts),
             made,
         )
     }
 }
 
 /// Makes on `device` a texture of `shape` placed at `offset` in `heap`,
-/// first in the barrier layout `layout`, with `clear` as its clear value,
-/// as the title's barriers then move it.
+/// first in the barrier layout `layout`, castable to the format `cast`
+/// when it is not 0, with `clear` as its clear value, as the title's
+/// barriers then move it.
 fn placed_laid(
     device: &ID3D12Device,
     (heap, offset): (&ID3D12Heap, u64),
     shape: &D3D12_RESOURCE_DESC,
-    layout: u32,
+    (layout, cast): (u32, u32),
     clear: Option<&D3D12_CLEAR_VALUE>,
 ) -> windows::core::Result<ID3D12Resource> {
     let device = device.cast::<ID3D12Device10>()?;
     let shape = shape_of(shape);
     let mut made: Option<ID3D12Resource> = None;
+    let casts = [DXGI_FORMAT(cast.cast_signed())];
     unsafe {
         device.CreatePlacedResource2(
             heap,
@@ -2585,7 +2649,7 @@ fn placed_laid(
             &raw const shape,
             D3D12_BARRIER_LAYOUT(layout.cast_signed()),
             clear.map(std::ptr::from_ref),
-            None,
+            (cast != 0).then_some(casts.as_slice()),
             &raw mut made,
         )
     }?;
@@ -2706,6 +2770,7 @@ fn from_pool(
         in_pc,
         spot,
         shared: false,
+        cast_to: 0,
     })
 }
 

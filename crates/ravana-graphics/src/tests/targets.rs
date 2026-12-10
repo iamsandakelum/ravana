@@ -1042,6 +1042,107 @@ fn fill_an_alias(host: &crate::host::Host, address: u64) {
     assert_eq!(unsafe { release(writer) }, 0);
 }
 
+/// On the card with casts off: a list fills a placed texture from its
+/// writer's copy once, and a second read in the same list fills nothing
+/// and moves nothing while the list gave the card the writer to write
+/// nothing since; a read after the writer is wanted written, or after a
+/// draw renders to it, fills again, each such write making the views
+/// readied before ready again. With `RAVANA_ALIAS_FILL_ONCE=0` every read
+/// fills, as the writer goes back to unordered access after each fill.
+#[test]
+fn alias_fills_again_only_after_a_write() {
+    use crate::resource::alias::{ONCE_TESTED, fill, fills_made};
+    use crate::resource::placed::placed_texture;
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    ravana_sys::probe::install();
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    crate::resource::casts::TESTED.set(Some(false));
+    crate::draw::tables::READY_TESTED.set(true);
+    for (address, once) in [(0x7736_0000_0000_u64, true), (0x7737_0000_0000, false)] {
+        ONCE_TESTED.set(Some(once));
+        let shape = square(42, 0x4);
+        let mut out = std::ptr::null_mut();
+        let made = unsafe {
+            create_at(
+                std::ptr::null_mut(),
+                address,
+                &raw const shape,
+                0,
+                std::ptr::null(),
+                &ID3D12Resource::IID,
+                &raw mut out,
+            )
+        };
+        assert_eq!(made, S_OK);
+        let writer = out;
+        let (written, _) = unsafe { copy_of(writer.expose_provenance(), Ask::Make) }.unwrap();
+        written.mark_written();
+        let mut placed_words = [0_u32; 14];
+        placed_words[..10].copy_from_slice(&[3, 0, 0, 0, 64, 0, 64, 1 | 1 << 16, 67, 1]);
+        let object = placed_texture(address, &placed_words).unwrap();
+        let mut list = HostList::fresh(host).unwrap();
+        list.want(&written, 0x8);
+        let start = fills_made();
+        assert!(unsafe { fill(host, &mut list, object, address) });
+        let filled = list.ready_stamp();
+        assert!(unsafe { fill(host, &mut list, object, address) });
+        let read = list.ready_stamp();
+        let twice = fills_made() - start;
+        list.want(&written, 0x8);
+        let wanted = list.ready_stamp();
+        assert!(unsafe { fill(host, &mut list, object, address) });
+        let after_want = fills_made() - start;
+        list.targets
+            .bound(vec![std::sync::Arc::clone(&written)], None);
+        let bound = list.ready_stamp();
+        list.drawn();
+        let drawn = list.ready_stamp();
+        assert!(unsafe { fill(host, &mut list, object, address) });
+        let after_draw = fills_made() - start;
+        list.targets.bound(Vec::new(), None);
+        list.recycle();
+        drop(written);
+        let release: unsafe extern "system" fn(*mut c_void) -> u32 =
+            unsafe { method(writer, 0x10) };
+        assert_eq!(unsafe { release(writer) }, 0);
+        assert_eq!(
+            twice,
+            if once { 1 } else { 2 },
+            "two reads fill as once is {once}"
+        );
+        assert_eq!(
+            once,
+            filled == read,
+            "a read that fills nothing moves nothing"
+        );
+        assert_ne!(
+            wanted, read,
+            "a write after a fill makes the views ready again"
+        );
+        assert_eq!(
+            after_want,
+            twice + 1,
+            "a read after the writer is wanted written fills"
+        );
+        assert_ne!(
+            drawn, bound,
+            "a draw to the writer makes the views ready again"
+        );
+        assert_eq!(
+            after_draw,
+            after_want + 1,
+            "a read after a draw to the writer fills"
+        );
+    }
+    ONCE_TESTED.set(None);
+    crate::draw::tables::READY_TESTED.set(false);
+    crate::resource::casts::TESTED.set(None);
+}
+
 /// Target views fit their copies, with shapes of our own: whole views
 /// take the kind each shape needs; a 2D view of an array is its first
 /// slice; slices past the end are cut, a first slice or level past it
