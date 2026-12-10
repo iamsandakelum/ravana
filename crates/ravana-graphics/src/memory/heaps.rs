@@ -15,14 +15,15 @@
 //! cut again once the card has finished every submission given a value by
 //! then, those published to be sent and not yet signalled among them. Each
 //! memory keeps one empty heap and lets the rest go; one of the PC's memory
-//! keeps it only while the free room of its other heaps is under
-//! [`LET_GO_ROOM`], a heap more than the keeper's line, or a heap came to
-//! its table in the last five seconds, unless `RAVANA_PC_HEAPS_TRIM=0`, so
-//! a table whose room swings about the keeper's line keeps the heap the
-//! keeper made rather than make and let go one at each swing. A memory
-//! whose heap
-//! the device refused asks again half a second later; one whose placed
-//! buffer the device refused stays refused, its buffers committed again.
+//! keeps it only while the free room of its other heaps is under a heap,
+//! [`LEAN_ROOM`], half a heap more than the keeper's line, or a heap came
+//! to its table in the last five seconds, unless `RAVANA_PC_HEAPS_TRIM=0`,
+//! so a table whose room swings about the keeper's line keeps the heap the
+//! keeper made rather than make and let go one at each swing. With
+//! `RAVANA_PC_HEAPS_LEAN=0` that line is [`LET_GO_ROOM`], a heap more than
+//! the keeper's. A memory whose heap the device refused asks again half a
+//! second later; one whose placed buffer the device refused stays refused,
+//! its buffers committed again.
 //! Placed buffers are not zeroed: their bytes are what the memory last
 //! held, and the heaps themselves are asked for unzeroed, so memory the
 //! process gave back comes again without a clear.
@@ -34,9 +35,12 @@
 //! zeros when made, as a committed one does. A taker of a named piece never
 //! makes a heap; with none free it is told so, and its buffer is committed
 //! as before. The keeper keeps the free room of every table in use at
-//! [`RESERVE`] or more, a heap made ahead on its own thread, except for a
-//! memory whose empty heaps the sweep lets go: the card's while it stands
-//! past the kept textures' target, the PC's while it is short.
+//! [`RESERVE`] or more, a heap made ahead on its own thread, except for the
+//! card's memory while its use stands past the kept textures' target,
+//! where each table keeps the one empty heap it has rather than let it go
+//! and have it made again once the card stands under the target
+//! (`RAVANA_CARD_SPARE`; with it 0 the sweep lets them all go), and for
+//! the PC's while it is short, whose empty heaps the sweep lets go.
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -76,17 +80,50 @@ pub const RESERVE: u64 = HEAP / 2;
 /// The empty heaps each memory keeps.
 const SPARES: usize = 1;
 
+/// Whether each table of the card's memory keeps its empty heap while the
+/// card's use stands past the kept textures' target, as it does under it:
+/// `RAVANA_CARD_SPARE`, on unless 0. Letting it go there took a heap off
+/// the card's use, which brought it under the target, and the keeper then
+/// made the heap again, zeroed and made resident: in a 31-minute run the
+/// card's named table made 86 heaps and let 77 go, one each way every five
+/// seconds or so, while its pieces stood at 976 MiB.
+static CARD_SPARE: Flag = Flag::new("RAVANA_CARD_SPARE", Rule::OnUnlessZero);
+
 /// Whether a memory of the PC's keeps its empty heap only while the free
-/// room of its other heaps is under [`LET_GO_ROOM`] or a heap came to its
-/// table in the last [`KEEP_MADE_MS`]: `RAVANA_PC_HEAPS_TRIM`, on unless 0.
+/// room of its other heaps is under the let-go line, [`let_go_room`], or a
+/// heap came to its table in the last [`KEEP_MADE_MS`]:
+/// `RAVANA_PC_HEAPS_TRIM`, on unless 0.
 static PC_HEAPS_TRIM: Flag = Flag::new("RAVANA_PC_HEAPS_TRIM", Rule::OnUnlessZero);
 
+/// Whether the let-go line is [`LEAN_ROOM`] rather than [`LET_GO_ROOM`]:
+/// `RAVANA_PC_HEAPS_LEAN`, on unless 0.
+static PC_HEAPS_LEAN: Flag = Flag::new("RAVANA_PC_HEAPS_LEAN", Rule::OnUnlessZero);
+
 /// The free room of a PC memory's heaps holding pieces from which the
-/// sweep lets its empty heap go: a heap and a half, a heap over the
-/// keeper's line, [`RESERVE`]. With both at the reserve, an upload table
-/// whose room swung between 54 and 69 MiB made and let go 5.8 heaps of
-/// 128 MiB a second.
+/// sweep lets its empty heap go with `RAVANA_PC_HEAPS_LEAN=0`: a heap and a
+/// half, a heap over the keeper's line, [`RESERVE`]. With both at the
+/// reserve, an upload table whose room swung between 54 and 69 MiB made
+/// and let go 5.8 heaps of 128 MiB a second.
 pub const LET_GO_ROOM: u64 = HEAP + RESERVE;
+
+/// The let-go line otherwise: a heap, so the room left once the empty heap
+/// goes still stands twice the keeper's line. In a 31-minute run the upload
+/// table held six heaps for 486 MiB of pieces, the room of the five holding
+/// them between 132 and 178 MiB, under [`LET_GO_ROOM`], so its empty heap
+/// stayed the whole run, 128 MiB of the PC's memory; in play its pieces
+/// grew by 29 MiB in five seconds at the most.
+pub const LEAN_ROOM: u64 = HEAP;
+
+/// The free room of a PC memory's heaps holding pieces from which the
+/// sweep lets its empty heap go: [`LEAN_ROOM`], or [`LET_GO_ROOM`] with
+/// `RAVANA_PC_HEAPS_LEAN=0`.
+fn let_go_room() -> u64 {
+    if PC_HEAPS_LEAN.on() {
+        LEAN_ROOM
+    } else {
+        LET_GO_ROOM
+    }
+}
 
 /// The milliseconds a PC memory's table keeps its empty heap after a heap
 /// last came to it, whatever its room.
@@ -677,13 +714,16 @@ pub fn refuse(cut: Cut) {
 
 /// Joins the resting pieces the card on `host` is done with, and lets go
 /// of the empty heaps past one in each memory, and of the PC's memory the
-/// one too while the others' free room holds [`LET_GO_ROOM`] and no heap
-/// came to its table in the last five seconds, every empty heap of the
-/// card's own while its use stands past the kept textures' target, `over`,
-/// and every empty heap of the PC's memory while the PC is `short` of it,
-/// as the sweep does once a second, the named tables' among them, keeping
-/// `over` and `short` for the keeper; a table another thread holds is left
-/// for the next.
+/// one too while the others' free room holds the let-go line,
+/// [`LEAN_ROOM`] or with `RAVANA_PC_HEAPS_LEAN=0` [`LET_GO_ROOM`], and no
+/// heap came to its table in the last five seconds, and every empty heap
+/// of the PC's memory while the PC is `short` of it, as the sweep does
+/// once a second, the named tables' among them, keeping whether the card's
+/// use stands past the kept textures' target, `over`, and `short` for the
+/// keeper, which makes no heap ahead for those memories then; past the
+/// target the card's tables keep one empty heap too, or none with
+/// `RAVANA_CARD_SPARE=0`. A table another thread holds is left for the
+/// next.
 pub fn sweep(host: &Host, (over, short): (bool, bool)) {
     OVER.store(over, Ordering::Relaxed);
     SHORT.store(short, Ordering::Relaxed);
@@ -692,12 +732,8 @@ pub fn sweep(host: &Host, (over, short): (bool, bool)) {
     for named in [false, true] {
         let tables = if named { &NAMED } else { &TABLES };
         for place in ALL {
-            let spares = if (over && place == Place::Card) || (short && place != Place::Card) {
-                0
-            } else {
-                SPARES
-            };
-            let reserve = (place != Place::Card && PC_HEAPS_TRIM.on()).then_some(LET_GO_ROOM);
+            let spares = spares_for(place, (over, short), CARD_SPARE.on());
+            let reserve = (place != Place::Card && PC_HEAPS_TRIM.on()).then(let_go_room);
             let gone = match tables[place as usize].try_lock() {
                 Ok(mut table) => {
                     let reserve = reserve.filter(|_| table.settled(now));
@@ -707,6 +743,19 @@ pub fn sweep(host: &Host, (over, short): (bool, bool)) {
             };
             let_go(gone);
         }
+    }
+}
+
+/// The empty heaps the sweep leaves a table of `place` with the card past
+/// the kept textures' target, `over`, and the PC `short` of memory: none
+/// of the PC's while it is short, none of the card's while it is over
+/// unless `card_spare` keeps one there, else [`SPARES`].
+const fn spares_for(place: Place, (over, short): (bool, bool), card_spare: bool) -> usize {
+    match place {
+        Place::Card if over && !card_spare => 0,
+        Place::Card => SPARES,
+        _ if short => 0,
+        _ => SPARES,
     }
 }
 

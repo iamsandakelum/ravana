@@ -2,10 +2,12 @@
 //! fullest heap first, one empty heap kept, a refused memory staying
 //! refused, a named table's pieces waiting to be cleared and the keeper's
 //! rule for a heap ahead, a heap made ahead kept while the room swings
-//! about that rule; and on the card, placed buffers that carry bytes, share a heap
-//! across submissions, come back once destroyed, rest behind submissions
-//! given a value and not yet signalled, and heaps made resident once for
-//! many buffers.
+//! about that rule, a measured table's empty heap let go at the lean line,
+//! the card's tables keeping a spare past the textures' target, so a heap
+//! is not made and let go in turn; and on the card, placed buffers that
+//! carry bytes, share a heap across submissions, come back once destroyed,
+//! rest behind submissions given a value and not yet signalled, and heaps
+//! made resident once for many buffers.
 
 use std::sync::PoisonError;
 
@@ -14,7 +16,9 @@ use windows::Win32::Graphics::Direct3D12::{
 };
 use windows::core::Interface;
 
-use super::{Cut, HEAP, LET_GO_ROOM, MOST, Place, RESERVE, STEP, Table, piece_len};
+use super::{
+    Cut, HEAP, LEAN_ROOM, LET_GO_ROOM, MOST, Place, RESERVE, STEP, Table, piece_len, spares_for,
+};
 use crate::host::Host;
 use crate::memory::factory::{self, Buffer, Kind};
 use crate::residency::{self, Maker};
@@ -388,11 +392,12 @@ fn an_empty_upload_heap_goes_while_the_room_holds() {
     assert_eq!(kept.figures().heaps, 1);
 }
 
-/// The keeper's line and the sweep's stand a heap apart: a table whose
-/// room swings between 54 and 69 MiB, as an upload table's did, makes one
-/// heap ahead and keeps it, where with the sweep letting the empty heap go
-/// at the keeper's line, as before, it made and let go one at each swing;
-/// and a table keeps an empty heap five seconds after one came to it.
+/// The keeper's line and the sweep's stand apart: a table whose room
+/// swings between 54 and 69 MiB, as an upload table's did, makes one heap
+/// ahead and keeps it, with the sweep's line a heap or a heap and a half,
+/// where with the sweep letting the empty heap go at the keeper's line, as
+/// before, it made and let go one at each swing; and a table keeps an
+/// empty heap five seconds after one came to it.
 #[test]
 fn a_heap_made_ahead_stays_while_the_room_swings() {
     let swings = |line: u64| {
@@ -413,10 +418,94 @@ fn a_heap_made_ahead_stays_while_the_room_swings() {
         (made, gone)
     };
     assert_eq!(swings(LET_GO_ROOM), (1, 0));
+    assert_eq!(swings(LEAN_ROOM), (1, 0));
     assert_eq!(swings(RESERVE), (10, 10));
     let mut settling = table(1);
     settling.added_at = 1_000;
     assert!(!settling.settled(5_999));
     assert!(settling.settled(6_000));
     assert_eq!(settling.churn, [1, 0]);
+}
+
+/// The upload table of a 31-minute run, six heaps, five holding 486 MiB of
+/// pieces with 154 MiB free among them and one empty: a heap and a half
+/// keeps the empty heap, a heap lets it go, and the room left stands over
+/// the keeper's line, so no heap is made again for it.
+#[test]
+fn the_lean_line_lets_the_measured_spare_go() {
+    let measured = || {
+        let mut table = table(6);
+        for heap in 0..3 {
+            for _ in 0..4 {
+                table.cut_in(Place::Upload, heap, MOST).unwrap();
+            }
+        }
+        for _ in 0..2 {
+            table.cut_in(Place::Upload, 3, MOST).unwrap();
+        }
+        table.cut_in(Place::Upload, 4, MOST).unwrap();
+        table.cut_in(Place::Upload, 4, 6 << 20).unwrap();
+        table
+    };
+    let mut kept = measured();
+    assert_eq!(kept.figures().held, 486 << 20);
+    assert_eq!(kept.figures().free, (154 << 20) + HEAP);
+    assert_eq!(
+        kept.rest_keeping(0, 1, Some(LET_GO_ROOM)),
+        Vec::<u32>::new()
+    );
+    let mut lean = measured();
+    assert_eq!(lean.rest_keeping(0, 1, Some(LEAN_ROOM)), vec![6]);
+    assert_eq!(lean.figures().heaps, 5);
+    assert!(!lean.short_of_room(0));
+}
+
+/// Past the kept textures' target a table of the card's keeps one empty
+/// heap with the card's spare and none without it, and one under the
+/// target; a table of the PC's keeps none while the PC is short and one
+/// otherwise, whatever the card's spare.
+#[test]
+fn the_card_keeps_a_spare_past_its_target() {
+    assert_eq!(spares_for(Place::Card, (true, false), true), 1);
+    assert_eq!(spares_for(Place::Card, (true, false), false), 0);
+    assert_eq!(spares_for(Place::Card, (false, true), false), 1);
+    assert_eq!(spares_for(Place::Upload, (true, true), true), 0);
+    assert_eq!(spares_for(Place::WriteBack, (true, false), true), 1);
+    assert_eq!(spares_for(Place::ReadBack, (false, false), false), 1);
+}
+
+/// The card's named table of a 31-minute run, its pieces standing at
+/// 976 MiB in eight heaps with 48 MiB free: the keeper made a heap while
+/// the card stood under the kept textures' target, the heap took the card
+/// past it, and the sweep let the heap go, ten times in ten turns; with the
+/// card's spare kept past the target, the heap is made once and stays.
+#[test]
+fn the_card_spare_ends_the_remaking() {
+    let turns = |card_spare: bool| {
+        let mut table = named_table(8);
+        for heap in 0..7 {
+            for _ in 0..4 {
+                table.cut_in(Place::Card, heap, MOST).unwrap();
+            }
+        }
+        for _ in 0..2 {
+            table.cut_in(Place::Card, 7, MOST).unwrap();
+        }
+        table.cut_in(Place::Card, 7, 16 << 20).unwrap();
+        assert_eq!(table.figures().free, 48 << 20);
+        let (mut made, mut gone, mut next) = (0, 0, 9);
+        for _ in 0..10 {
+            if table.figures().heaps <= 8 && table.short_of_room(0) {
+                table.add(next);
+                next += 1;
+                made += 1;
+            }
+            let over = table.figures().heaps > 8;
+            let spares = spares_for(Place::Card, (over, false), card_spare);
+            gone += table.rest_keeping(0, spares, None).len();
+        }
+        (made, gone)
+    };
+    assert_eq!(turns(false), (10, 10));
+    assert_eq!(turns(true), (1, 0));
 }

@@ -1457,8 +1457,8 @@ fn aims(budget: u64) -> (u64, u64) {
 }
 
 /// Whether a card using `used` bytes of `budget` stands past the kept
-/// textures' target, where the card's blocks and kept heaps keep no empty
-/// one and its emptiest blocks leave.
+/// textures' target, where the card's blocks keep no empty one, its kept
+/// heaps of buffers one each, and its emptiest blocks leave.
 pub fn over(used: u64, budget: u64) -> bool {
     budget > 0 && used > aims(budget).0
 }
