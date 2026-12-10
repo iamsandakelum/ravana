@@ -34,9 +34,15 @@
 //! large buffer whose units are all free again then is let go, but for one
 //! on the card kept for the next, and an allotment takes room in the
 //! card's buffers before those in the PC's memory, the fullest first, so
-//! the buffers in the PC's memory and the nearly empty drain and go. A
-//! line a second counts what was made, sent again and let go, and what
-//! lives.
+//! the buffers in the PC's memory and the nearly empty drain and go. With
+//! `RAVANA_ALLOTTED_TILES` (on unless 0, from tiled resources tier 2) a
+//! large buffer on the card is reserved, its tiles given memory only where
+//! allotments lie: the tiles an allotment reaches take memory as it is
+//! made, mapped on the copy queue ahead of its bytes, and a tile
+//! no allotment reaches is mapped to no memory a while after. Such a
+//! buffer is never let go: empty, it holds no memory. A line a second
+//! counts what was made, sent again and let go, the tiles mapped and
+//! mapped to no memory, and what lives.
 
 use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap, VecDeque};
@@ -44,12 +50,15 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, RwLock};
 
 use ravana_core::switches::{Flag, Rule};
+use windows::Win32::Graphics::Direct3D12::ID3D12Heap;
 
 use super::arena::{Arenas, Made, Piece, Want};
 use super::copy::Copy;
-use super::copy_queue::{self, Up};
+use super::copy_queue::{self, Tile, Up};
 use super::factory::{self, Buffer};
 use crate::host::Host;
+
+mod tiles;
 
 /// Whether buffers placed in streamed memory are read by the card from
 /// allotments: `RAVANA_STREAMED_BUFFERS`, on unless 0.
@@ -158,10 +167,20 @@ enum Counted {
     Behind = 10,
     /// Large buffers let go once their units were all free again.
     LetGo = 11,
+    /// Tiles of reserved buffers mapped to memory.
+    TilesMapped = 12,
+    /// Tiles of reserved buffers mapped to no memory.
+    TilesUnmapped = 13,
+    /// Heaps made for tiles.
+    TileHeaps = 14,
+    /// Heaps of tiles let go, all their tiles free.
+    TileHeapsGone = 15,
+    /// Makings refused for want of a heap for tiles.
+    TilesRefused = 16,
 }
 
 /// How many kinds [`COUNTS`] counts.
-const COUNTED: usize = 12;
+const COUNTED: usize = 17;
 
 /// What was counted since the meter last spoke.
 static COUNTS: [AtomicU64; COUNTED] = [const { AtomicU64::new(0) }; COUNTED];
@@ -217,6 +236,8 @@ struct Holder {
     /// A large buffer's free units: the first of each run and its length,
     /// runs apart; none for a buffer of its own.
     free: Option<BTreeMap<u32, u32>>,
+    /// A reserved large buffer's tiles; none for a buffer made whole.
+    tiles: Option<tiles::Tiles>,
 }
 
 /// What waits for the card to finish the submissions given a value before
@@ -271,6 +292,8 @@ struct State {
     queued: Vec<Queued>,
     /// The upload memory bytes are taken into.
     arenas: Arenas,
+    /// The heaps reserved buffers' tiles take memory from.
+    pool: tiles::Pool,
     /// The id of the next making.
     next_id: u64,
     /// The number of the next copy cut.
@@ -318,9 +341,16 @@ pub fn open(base: usize, length: usize) {
 }
 
 /// Closes the range for the tests: no address is an allotment's from now
-/// on, and everything held is let go.
+/// on, and everything held is let go once the copy queue has run what was
+/// sent, tile mappings of the buffers and heaps let go among it, five
+/// seconds at most.
 #[cfg(test)]
 pub(crate) fn close() {
+    let sent = copy_queue::sent();
+    let waiting = std::time::Instant::now();
+    while copy_queue::finished() < sent && waiting.elapsed() < std::time::Duration::from_secs(5) {
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
     RANGE[1].store(0, Ordering::Release);
     COPIES
         .write()
@@ -465,13 +495,16 @@ impl State {
         found
     }
 
-    /// Frees what waited for submissions the card has now finished, and
-    /// with `RAVANA_ALLOTTED_TRIM` lets go of the large buffers that left
-    /// empty, as [`to_let_go`] chooses.
+    /// Frees what waited for submissions the card has now finished, the
+    /// tiles of reserved buffers the freed units reached among them, and
+    /// the pool's tiles whose mapping to no memory the copy queue has run;
+    /// with `RAVANA_ALLOTTED_TRIM` lets go of the large buffers made whole
+    /// that left empty, as [`to_let_go`] chooses.
     fn settle(&mut self) {
         let Some(finished) = crate::host::made().map(Host::finished) else {
             return;
         };
+        let now = crate::resource::room::now_ms();
         let mut emptied = false;
         while self
             .resting
@@ -483,23 +516,32 @@ impl State {
             };
             match rest {
                 Rest::Units(slot, first, units) => {
-                    if let Some(free) = self
-                        .holders
-                        .get_mut(&slot)
-                        .and_then(|holder| holder.free.as_mut())
-                    {
+                    let Some(holder) = self.holders.get_mut(&slot) else {
+                        continue;
+                    };
+                    if let Some(free) = holder.free.as_mut() {
                         give_units(free, first, units);
-                        emptied |= whole(free);
+                        emptied |= whole(free) && holder.tiles.is_none();
+                    }
+                    if let Some(reserved) = holder.tiles.as_mut() {
+                        let reach = tiles::reach(u64::from(first) * UNIT, u64::from(units) * UNIT);
+                        reserved.give(reach, now, &mut self.pool);
                     }
                 }
                 Rest::Own(slot) => self.drop_holder(slot),
             }
         }
+        let gone = self.pool.settle(copy_queue::finished());
+        if gone > 0 {
+            count(Counted::TileHeapsGone, gone);
+        }
         if emptied && ALLOTTED_TRIM.on() {
             let empty: Vec<(u32, bool)> = self
                 .holders
                 .iter()
-                .filter(|(_, holder)| holder.free.as_ref().is_some_and(whole))
+                .filter(|(_, holder)| {
+                    holder.tiles.is_none() && holder.free.as_ref().is_some_and(whole)
+                })
                 .map(|(&slot, holder)| (slot, holder.buffer.cpu == 0))
                 .collect();
             for slot in to_let_go(&empty) {
@@ -547,9 +589,10 @@ impl State {
     /// Puts `buffer`, of `size` bytes, made with the lock let go, over the
     /// first run of free slots that holds it, its copy answering their
     /// addresses, the table's answers moved over them; a large one with
-    /// every unit free when `large`. Its first slot; none where the range
-    /// has no such run, `buffer` let go.
-    fn new_holder(&mut self, buffer: Buffer, large: bool) -> Option<u32> {
+    /// every unit free when `large`, and a reserved one whose tiles have no
+    /// memory yet when `reserved`. Its first slot; none where the range has
+    /// no such run, `buffer` let go.
+    fn new_holder(&mut self, buffer: Buffer, (large, reserved): (bool, bool)) -> Option<u32> {
         let size = buffer.size;
         let slots = u32::try_from(size.div_ceil(SLOT)).ok()?;
         let slot = self.free_slots(slots)?;
@@ -569,31 +612,38 @@ impl State {
         }
         super::table::answers_moved_over(start, u64::from(slots) * SLOT);
         let free = large.then(|| BTreeMap::from([(0, UNITS)]));
+        let tiles = (large && reserved).then(tiles::Tiles::new);
         self.holders.insert(
             slot,
             Holder {
                 buffer,
                 slots,
                 free,
+                tiles,
             },
         );
         Some(slot)
     }
 
     /// Room for an allotment of `length` bytes, on [`UNIT`], in the
-    /// buffers there are or in `made`, a buffer made with the lock let go,
-    /// put over free slots: the slot of its buffer and its offset there.
+    /// buffers there are or in `made`, a buffer made with the lock let go
+    /// with whether it is reserved, put over free slots: the slot of its
+    /// buffer and its offset there.
     ///
     /// # Errors
     ///
     /// The bytes of the buffer wanted, with whether it is a large one,
     /// where none has room and `made` is none or cannot be put in.
-    fn room(&mut self, length: u64, made: Option<Buffer>) -> Result<(u32, u64), (u64, bool)> {
+    fn room(
+        &mut self,
+        length: u64,
+        made: Option<(Buffer, bool)>,
+    ) -> Result<(u32, u64), (u64, bool)> {
         if length > OWN {
             let size = length + TAIL;
             return made
-                .filter(|buffer| buffer.size >= size)
-                .and_then(|buffer| self.new_holder(buffer, false))
+                .filter(|(buffer, _)| buffer.size >= size)
+                .and_then(|(buffer, _)| self.new_holder(buffer, (false, false)))
                 .map(|slot| (slot, 0))
                 .ok_or((size, false));
         }
@@ -628,8 +678,8 @@ impl State {
             }
         }
         let slot = made
-            .filter(|buffer| buffer.size == SLOT)
-            .and_then(|buffer| self.new_holder(buffer, true))
+            .filter(|(buffer, _)| buffer.size == SLOT)
+            .and_then(|(buffer, reserved)| self.new_holder(buffer, (true, reserved)))
             .ok_or((SLOT, true))?;
         self.holders
             .get_mut(&slot)
@@ -637,6 +687,72 @@ impl State {
             .and_then(|free| take_units(free, units))
             .map(|first| (slot, u64::from(first) * UNIT))
             .ok_or((SLOT, true))
+    }
+
+    /// The allotment of `length` bytes at `offset` of the buffer at `slot`
+    /// holds the tiles it reaches, where that buffer is reserved, with
+    /// memory from the pool for those that have none.
+    ///
+    /// # Errors
+    ///
+    /// The tiles the pool lacks, nothing held.
+    fn hold_tiles(&mut self, slot: u32, offset: u64, length: u64) -> Result<(), u32> {
+        let Some(reserved) = self
+            .holders
+            .get_mut(&slot)
+            .and_then(|holder| holder.tiles.as_mut())
+        else {
+            return Ok(());
+        };
+        let reach = tiles::reach(offset, length);
+        if reserved.hold(reach, &mut self.pool) {
+            return Ok(());
+        }
+        Err(reserved
+            .wanting(reach)
+            .saturating_sub(self.pool.free())
+            .max(1))
+    }
+
+    /// Gives back at once the units of `length` bytes at `offset` of the
+    /// large buffer at `slot`, taken for an allotment that was not made.
+    fn untake(&mut self, slot: u32, offset: u64, length: u64) {
+        if let Some(free) = self
+            .holders
+            .get_mut(&slot)
+            .and_then(|holder| holder.free.as_mut())
+        {
+            let first = u32::try_from(offset / UNIT).unwrap_or(u32::MAX);
+            let units = u32::try_from(length / UNIT).unwrap_or(0);
+            give_units(free, first, units);
+        }
+    }
+
+    /// The tile mappings the next send puts ahead of its copies for every
+    /// reserved buffer, counted, and the heaps' tiles the buffers give up.
+    fn mappings(&mut self) -> (Vec<Tile>, Vec<tiles::Spot>) {
+        let now = crate::resource::room::now_ms();
+        let (mut mappings, mut freed) = (Vec::new(), Vec::new());
+        let (mut mapped, mut unmapped) = (0, 0);
+        for holder in self.holders.values_mut() {
+            if let Some(reserved) = holder.tiles.as_mut() {
+                let (one, other) = reserved.mappings(
+                    &holder.buffer.resource,
+                    (now, &self.pool),
+                    &mut mappings,
+                    &mut freed,
+                );
+                mapped += one;
+                unmapped += other;
+            }
+        }
+        if mapped > 0 {
+            count(Counted::TilesMapped, mapped);
+        }
+        if unmapped > 0 {
+            count(Counted::TilesUnmapped, unmapped);
+        }
+        (mappings, freed)
     }
 
     /// Notes `allotment` at `at`, indexed by its bytes and its object.
@@ -807,6 +923,23 @@ fn queue(host: &Host, allotment: Allotment, (from, to): (usize, usize)) -> bool 
     }
 }
 
+/// A buffer for allotments of `size` bytes on `host`, a large one when
+/// `large`, with whether it lies in the card's memory and whether it is
+/// reserved: a large one is reserved, its tiles given memory as allotments
+/// reach them, where [`tiles::on`] holds and the card has room for a large
+/// buffer, else made whole in the card's memory or the PC's as there is
+/// room; none where the device refuses it.
+fn holder_buffer(host: &Host, size: u64, large: bool) -> Option<(Buffer, bool, bool)> {
+    if large
+        && tiles::on(host)
+        && crate::resource::room::may_place(size)
+        && let Some(buffer) = tiles::reserve(host)
+    {
+        return Some((buffer, true, true));
+    }
+    factory::placeable(host, size).map(|(buffer, on_card)| (buffer, on_card, false))
+}
+
 /// Makes an allotment on `host` for the buffer object `object` whose card
 /// bytes are the `used` bytes of the arena at `system`, their copy queued
 /// to go up ahead of the next submission: its address; none where the
@@ -818,29 +951,35 @@ pub fn make(host: &Host, object: usize, system: usize, used: usize) -> Option<u6
         return None;
     }
     let length = u64::try_from(used.max(1)).ok()?.next_multiple_of(UNIT);
-    let mut made: Option<Buffer> = None;
+    let mut made: Option<(Buffer, bool)> = None;
+    let mut heaps: Vec<ID3D12Heap> = Vec::new();
     let allotment = loop {
         let mut held = state();
         let state = held.as_mut()?;
+        for heap in heaps.drain(..) {
+            state.pool.add(heap);
+        }
         state.settle();
         if object != 0 {
             state.unhold(object);
         }
         let (slot, offset) = match state.room(length, made.take()) {
             Ok(room) => room,
-            Err((size, _)) if made.is_none() && size != 0 => {
+            Err((size, large)) if made.is_none() && size != 0 => {
                 drop(held);
-                let Some((buffer, on_card)) = factory::placeable(host, size) else {
+                let Some((buffer, on_card, reserved)) = holder_buffer(host, size, large) else {
                     count(Counted::Refused, 1);
                     return None;
                 };
                 if !on_card {
                     count(Counted::InPc, 1);
                 }
-                crate::removal::name(&buffer.resource, || {
-                    format!("allotments of streamed buffers, {size} bytes")
-                });
-                made = Some(buffer);
+                if !reserved {
+                    crate::removal::name(&buffer.resource, || {
+                        format!("allotments of streamed buffers, {size} bytes")
+                    });
+                }
+                made = Some((buffer, reserved));
                 continue;
             }
             Err(_) => {
@@ -849,6 +988,20 @@ pub fn make(host: &Host, object: usize, system: usize, used: usize) -> Option<u6
                 return None;
             }
         };
+        if let Err(short) = state.hold_tiles(slot, offset, length) {
+            state.untake(slot, offset, length);
+            drop(held);
+            for _ in 0..short.div_ceil(tiles::HEAP_TILES) {
+                let Some(heap) = tiles::heap(host) else {
+                    count(Counted::Refused, 1);
+                    count(Counted::TilesRefused, 1);
+                    return None;
+                };
+                count(Counted::TileHeaps, 1);
+                heaps.push(heap);
+            }
+            continue;
+        }
         let allotment = Allotment {
             id: state.next_id,
             slot,
@@ -979,21 +1132,25 @@ pub fn share(object: usize, at: u64) -> bool {
 /// is dropped; where every copy was, nothing is sent, and the upload
 /// memory they were cut from waits for no send before it is cut again.
 pub fn send(host: &Host) {
-    send_cut(|ups, own| copy_queue::send(host, ups, own));
+    send_cut(|mappings, ups, own| copy_queue::send_mapped(host, mappings, ups, own));
 }
 
 /// What [`send`] does, the copies put on the copy queue in `pass`, the
 /// sender's pass of sends, whose value the pieces are noted taken by;
 /// whether any went.
 pub fn send_in(pass: &mut copy_queue::Pass, host: &Host) -> bool {
-    send_cut(|ups, own| copy_queue::send_in(pass, host, ups, own).then(|| pass.value()))
+    send_cut(|mappings, ups, own| {
+        copy_queue::send_in_mapped(pass, host, mappings, ups, own).then(|| pass.value())
+    })
 }
 
 /// Every copy queued before now, once each has its bytes, given to `send`
 /// in the order cut with the buffers of their own, those of allotments
-/// made again or let go dropped, the pieces of arenas noted taken by the
-/// value `send` gives; whether any went.
-fn send_cut(send: impl FnOnce(&[Up], Vec<Buffer>) -> Option<u64>) -> bool {
+/// made again or let go dropped, behind the tile mappings of reserved
+/// buffers due, the pieces of arenas noted taken by the value `send` gives
+/// and the heaps' tiles mapped to no memory resting behind it; whether any
+/// copy or mapping went.
+fn send_cut(send: impl FnOnce(&[Tile], &[Up], Vec<Buffer>) -> Option<u64>) -> bool {
     if RANGE[1].load(Ordering::Acquire) == 0 {
         return false;
     }
@@ -1042,20 +1199,25 @@ fn send_cut(send: impl FnOnce(&[Up], Vec<Buffer>) -> Option<u64>) -> bool {
         .filter(|queued| queued.piece.arena.is_none())
         .map(|queued| queued.piece.buffer.clone())
         .collect();
-    let value = send(&ups, own).unwrap_or(0);
+    let (mappings, freed) = state.mappings();
+    let value = send(&mappings, &ups, own).unwrap_or(0);
     for queued in &sending {
         state.arenas.taken(queued.piece.arena, value);
     }
+    for spot in freed {
+        state.pool.rest(value, spot);
+    }
     drop(held);
     count(Counted::Sent, u64::try_from(ups.len()).unwrap_or(0));
-    !ups.is_empty()
+    !ups.is_empty() || !mappings.is_empty()
 }
 
-/// The buffers of allotments for the ledger: how many there are, their
-/// bytes, the bytes of the allotments living in them, those of them no
-/// allotment lives in, and the buffers by the share of their bytes
-/// allotments take, under a tenth, a quarter, a half, three quarters and
-/// the rest.
+/// The buffers of allotments for the ledger: how many there are, the
+/// bytes of the card's or the PC's memory they hold, a reserved one's
+/// tiles with memory, the bytes of the allotments living in them, those of
+/// them no allotment lives in, and the buffers by the share of the memory
+/// they hold that allotments take, under a tenth, a quarter, a half, three
+/// quarters and the rest.
 pub fn holders_filled() -> (u64, u64, u64, u64, [u64; 5]) {
     let held = state();
     let Some(state) = held.as_ref() else {
@@ -1068,7 +1230,12 @@ pub fn holders_filled() -> (u64, u64, u64, u64, [u64; 5]) {
     let mut filled = [0_u64; 5];
     let (mut bytes, mut used, mut empty) = (0, 0, 0);
     for (slot, holder) in &state.holders {
-        let size = holder.buffer.size;
+        let size = holder
+            .tiles
+            .as_ref()
+            .map_or(holder.buffer.size, |reserved| {
+                reserved.figures().1 * tiles::TILE
+            });
         let taken = live.get(slot).copied().unwrap_or(0);
         bytes += size;
         used += taken;
@@ -1091,24 +1258,38 @@ pub fn holders_filled() -> (u64, u64, u64, u64, [u64; 5]) {
 /// their kibibytes, those let go by a release and by their object's end
 /// and those of them resting behind a submission published and not yet
 /// signalled, the makings refused, the copies sent and the kibibytes that
-/// could not be read, the large buffers let go; and the allotments living,
-/// their mebibytes and the buffers.
+/// could not be read, the large buffers let go, the tiles of reserved
+/// buffers mapped and mapped to no memory, the heaps made for tiles and
+/// let go, and the makings refused for want of one; and the allotments
+/// living, their mebibytes, the buffers, the reserved ones among them, the
+/// tiles allotments reach, the tiles with memory and the heaps of tiles.
 fn speak(_frames: u64, _long: bool) {
     let counts: [u64; COUNTED] = std::array::from_fn(|at| COUNTS[at].swap(0, Ordering::Relaxed));
     if counts.iter().all(|&amount| amount == 0) {
         return;
     }
-    let (live, live_bytes, buffers) = state().as_ref().map_or((0, 0, 0), |state| {
-        (
-            state.allotments.len(),
-            state
-                .allotments
+    let (live, live_bytes, buffers, reserved, (tiles_reached, tiles_held), tile_heaps) =
+        state().as_ref().map_or((0, 0, 0, 0, (0, 0), 0), |state| {
+            let tiled: Vec<(u64, u64, u64)> = state
+                .holders
                 .values()
-                .map(|allotment| allotment.length)
-                .sum::<u64>(),
-            state.holders.len(),
-        )
-    });
+                .filter_map(|holder| holder.tiles.as_ref().map(tiles::Tiles::figures))
+                .collect();
+            (
+                state.allotments.len(),
+                state
+                    .allotments
+                    .values()
+                    .map(|allotment| allotment.length)
+                    .sum::<u64>(),
+                state.holders.len(),
+                tiled.len(),
+                tiled.iter().fold((0, 0), |(reached, held), figures| {
+                    (reached + figures.0, held + figures.1)
+                }),
+                state.pool.heaps(),
+            )
+        });
     let at = |what: Counted| counts[what as usize];
     tracing::info!(
         target: "d3d12",
@@ -1124,10 +1305,22 @@ fn speak(_frames: u64, _long: bool) {
         unread_kib = at(Counted::Unread) >> 10,
         in_pc = at(Counted::InPc),
         let_go = at(Counted::LetGo),
+        tiles_mapped = at(Counted::TilesMapped),
+        tiles_unmapped = at(Counted::TilesUnmapped),
+        tile_heaps_made = at(Counted::TileHeaps),
+        tile_heaps_gone = at(Counted::TileHeapsGone),
+        tiles_refused = at(Counted::TilesRefused),
         live,
         live_mib = live_bytes >> 20,
         buffers,
-        "streamed buffers' allotments on the card in the last second (RAVANA_STREAMED_BUFFERS)"
+        reserved,
+        tiles = tiles_reached,
+        tiles_mib = (tiles_reached * tiles::TILE) >> 20,
+        tiles_held = tiles_held,
+        tiles_held_mib = (tiles_held * tiles::TILE) >> 20,
+        tile_heaps,
+        tile_heaps_mib = (tile_heaps * tiles::HEAP_BYTES) >> 20,
+        "streamed buffers' allotments on the card in the last second (RAVANA_STREAMED_BUFFERS, RAVANA_ALLOTTED_TILES)"
     );
 }
 
