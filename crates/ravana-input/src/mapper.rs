@@ -245,6 +245,9 @@ pub struct Mapper {
     at_once: bool,
     /// Whether a free-look key was held at the last step.
     free_look: bool,
+    /// The control the left button holds too while it is held, as the
+    /// unarmed click asks; none for none.
+    left_also: Option<Control>,
 }
 
 impl Default for Mapper {
@@ -260,6 +263,7 @@ impl Default for Mapper {
             presses: 0,
             at_once: false,
             free_look: false,
+            left_also: None,
         }
     }
 }
@@ -346,9 +350,16 @@ impl Mapper {
         let mut sticks = [Pushes::default(); 2];
         let mut walk = false;
         let mut free_look = false;
+        let left = Key::mouse(1).index();
         for (index, state) in self.keys.iter().enumerate() {
             if !state.down || state.arms_at.is_some() {
                 continue;
+            }
+            if index == left
+                && let Some(control) = self.left_also
+            {
+                held[control.index()] = true;
+                reached[control.index()] = true;
             }
             let output = if state.epoch == self.epoch {
                 state.output
@@ -585,6 +596,12 @@ impl Mapper {
             return;
         };
         self.pressers[control.index()].owe(now);
+    }
+
+    /// Has the left button hold `control` too while it is held, from the
+    /// next step; none for nothing more.
+    pub(crate) const fn left_also(&mut self, control: Option<Control>) {
+        self.left_also = control;
     }
 
     /// Whether a free-look key was held at the last step.

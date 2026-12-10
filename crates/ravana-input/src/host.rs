@@ -41,7 +41,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::w;
 
-use crate::action::Stick;
+use crate::action::{Control, Stick};
 use crate::bindings;
 use crate::camera;
 use crate::capture;
@@ -185,6 +185,9 @@ struct Input {
     menu: Feed,
     /// The keys held that Windows says are up.
     lost: Lost,
+    /// Whether the player's hands were empty at the last read of the game;
+    /// `None` when that could not be read.
+    unarmed: Option<bool>,
     /// The phone's screen as last read, for the log.
     phone: context::Phone,
     /// How many keys were let go for Windows saying they were up, for the
@@ -237,6 +240,7 @@ fn run(publish: &dyn Fn(Pad) -> Option<u64>) {
         lost: Lost::new(),
         let_go: 0,
         switches: 0,
+        unarmed: None,
         phone: context::Phone::default(),
     };
     if let Some(window) = input.window {
@@ -322,6 +326,10 @@ impl Input {
             None
         };
         self.map.step(on_map, point, &mut events);
+        let punch =
+            unarmed_click() && motion::punches(&table.settings().mouse, context, self.unarmed);
+        self.mapper
+            .left_also(punch.then(|| melee_control(table)).flatten());
         let mut keys = self
             .mapper
             .step(&events, context, table, now, crate::gameinput::delivery());
@@ -548,6 +556,7 @@ impl Input {
             };
             (Some(unknown), None)
         };
+        self.unarmed = signals.and_then(|signals| signals.unarmed);
         self.note_unread(wanted.is_some(), now);
         let first = !self.read_yet && wanted.is_some();
         self.read_yet |= first;
@@ -760,6 +769,22 @@ fn unwired(slot: u32) -> bool {
     let mut capabilities = XINPUT_CAPABILITIES::default();
     let read = unsafe { XInputGetCapabilities(slot, XINPUT_FLAG_GAMEPAD, &raw mut capabilities) };
     read == 0 && capabilities.Flags.0 & XINPUT_CAPS_WIRELESS.0 != 0
+}
+
+/// Whether the left button may punch with empty hands on foot, unless
+/// `RAVANA_UNARMED_CLICK=0`.
+fn unarmed_click() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("RAVANA_UNARMED_CLICK").is_none_or(|value| value != "0"))
+}
+
+/// The control the on-foot melee action presses under `table`.
+fn melee_control(table: &bindings::Table) -> Option<Control> {
+    table
+        .actions(Layer::OnFoot)
+        .iter()
+        .find(|action| action.name == "melee")
+        .and_then(|action| action.target.control())
 }
 
 /// Whether a Sony pad's use shows a PlayStation pad's buttons, unless
