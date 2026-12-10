@@ -34,7 +34,7 @@ const TOLD: [Count; 19] = [
 ];
 
 /// The counts the kept textures' line tells, in its order.
-const KEPT: [Count; 14] = [
+const KEPT: [Count; 15] = [
     Count::FromShown,
     Count::FromKept,
     Count::NotFound,
@@ -45,6 +45,7 @@ const KEPT: [Count; 14] = [
     Count::DroppedBytes,
     Count::LetGo,
     Count::LetGoBytes,
+    Count::LetGoOver,
     Count::Superseded,
     Count::NotIndexed,
     Count::KeptSame,
@@ -190,7 +191,8 @@ fn tell_tokens((drops_ahead, drops_left): (u64, u64)) {
 /// changes it answered from textures shown and from kept ones, those it
 /// did not, the reads not made for them and their megabytes, the textures
 /// kept, dropped for the card's budget with their megabytes, let go at
-/// once with no room to keep them with their megabytes, superseded
+/// once with no room to keep them with their megabytes and those of them
+/// let go as the card stood over the target, superseded
 /// and not indexed, and with the check the pieces read again that matched
 /// and that differed, in that second; the textures kept now with their
 /// megabytes; and the card's use, the line the store keeps it under, the
@@ -212,6 +214,7 @@ fn tell_kept() {
         dropped_bytes,
         let_go,
         let_go_bytes,
+        let_go_over,
         superseded,
         not_indexed,
         same,
@@ -234,6 +237,7 @@ fn tell_kept() {
         dropped_mb = format_args!("{:.1}", megabytes(dropped_bytes)),
         let_go,
         let_go_mb = format_args!("{:.1}", megabytes(let_go_bytes)),
+        let_go_over,
         superseded,
         not_indexed,
         same,

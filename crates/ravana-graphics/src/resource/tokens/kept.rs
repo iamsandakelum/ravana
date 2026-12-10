@@ -9,7 +9,12 @@
 //! leaves no room for it, so that the next trim would drop it with every
 //! texture kept before it, goes at once rather than being kept to be
 //! dropped; the store then looks at the card's memory every
-//! [`FIGURES_FRAMES`] frames even while it keeps nothing.
+//! [`FIGURES_FRAMES`] frames even while it keeps nothing. With
+//! `RAVANA_KEPT_UNDER_TARGET` (on unless 0) nothing enters the store while
+//! the card's use stands over the target either: there the trim asks the
+//! blocks for the reserve and all the use past the target, the next
+//! textures take the room as it frees, and what entered is dropped within
+//! the second, each detail step's old levels in their thousands.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::Arc;
@@ -129,6 +134,9 @@ pub(super) struct Store {
     /// Whether a texture whose users go is let go at once while the last
     /// figures leave no room for it.
     let_go: bool,
+    /// Whether a texture whose users go is let go at once while the last
+    /// figures have the card's use over the target.
+    under_target: bool,
 }
 
 impl Store {
@@ -221,13 +229,33 @@ impl Store {
     pub(super) fn due(&self, frame: u64) -> bool {
         self.looked != frame + 1
             && (!self.kept.is_empty()
-                || (self.let_go && frame + 1 >= self.looked.saturating_add(FIGURES_FRAMES)))
+                || ((self.let_go || self.under_target)
+                    && frame + 1 >= self.looked.saturating_add(FIGURES_FRAMES)))
     }
 
     /// The store, letting a texture whose users go go at once while the
     /// last figures leave no room for it when `let_go`.
     pub(super) const fn letting_go(&mut self, let_go: bool) {
         self.let_go = let_go;
+    }
+
+    /// The store, keeping a texture whose users go only while the last
+    /// figures have the card's use at or under the target when
+    /// `under_target`.
+    pub(super) const fn keeping_under_target(&mut self, under_target: bool) {
+        self.under_target = under_target;
+    }
+
+    /// Whether a texture whose users go is let go at once by `figures`, and
+    /// if so whether for the card's use over the target: while the store
+    /// keeps only under the target and the use stands over it, or while it
+    /// lets textures go with no room for them and [`Store::short`] says so;
+    /// none when it is kept.
+    fn lets_go(&self, figures: &Figures) -> Option<bool> {
+        if self.under_target && figures.used > figures.target() {
+            return Some(true);
+        }
+        (self.let_go && self.short(figures)).then_some(false)
     }
 
     /// Whether a trim by `figures` would drop every texture kept now and
@@ -252,7 +280,7 @@ impl Store {
     /// is kept, last in line, if the host made it; else it leaves the
     /// store. A store that lets textures go at once has it go, counted, its
     /// bytes going as of the last look, while that look's figures leave no
-    /// room for it ([`Store::short`]).
+    /// room for it or have the card over the target ([`Store::lets_go`]).
     pub(super) fn release(&mut self, name: Name, levels: &Arc<Levels>, counts: &Counts) {
         let Some(stored) = self
             .by_name
@@ -269,9 +297,9 @@ impl Store {
             self.by_name.remove(&name);
             return;
         };
-        if let Some(figures) = self
+        if let Some((figures, over)) = self
             .figures
-            .filter(|figures| self.let_go && self.short(figures))
+            .and_then(|figures| self.lets_go(&figures).map(|over| (figures, over)))
         {
             self.by_name.remove(&name);
             self.going.push_back(Going {
@@ -281,6 +309,7 @@ impl Store {
             });
             counts.add(Count::LetGo, 1);
             counts.add(Count::LetGoBytes, bytes);
+            counts.add(Count::LetGoOver, u64::from(over));
             return;
         }
         let Some(stored) = self.by_name.get_mut(&name) else {
