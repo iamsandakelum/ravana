@@ -67,7 +67,6 @@ dead crates/ravana-input drop_altgr_ctrl
 dead crates/ravana-input from_environment
 dead crates/ravana-input from_index
 dead crates/ravana-input from_xinput
-dead crates/ravana-input gamepad
 dead crates/ravana-input is_alt
 dead crates/ravana-input is_mouse_button
 dead crates/ravana-input is_reserved

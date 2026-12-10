@@ -433,6 +433,178 @@ pub fn detail_second(quarters: u32, earned: u64) {
     }
 }
 
+/// Ravana's own holders of the PC's memory, in mebibytes, as the line on
+/// the process's private memory tells them every ten seconds: its heap's
+/// blocks alive and the streamed arena handed out.
+static RAM: Whole<2> = Whole::new();
+
+/// The streamed memory's pool in mebibytes: the game's own budget and the
+/// budget it was given, set once before the game hands anything out.
+static POOL: Whole<2> = Whole::new();
+
+/// The streamed buffers' allotments: the memory their buffers hold, a
+/// reserved buffer's tiles with memory, and the buffers whole, in
+/// mebibytes.
+static ALLOTMENTS: Whole<2> = Whole::new();
+
+/// What ray tracing off lowers of the game's qualities, 1 where it does:
+/// the structures', the global illumination's and the reflections'.
+static RAYS_OFF: Whole<3> = Whole::new();
+
+/// The pad in use by its place among [`Pad`]'s kinds, and 1 where it is
+/// wireless.
+static PAD: Whole<2> = Whole::new();
+
+/// What the pad in use is, as the panel names it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Pad {
+    /// The keyboard and mouse, no pad.
+    Keyboard,
+    /// An Xbox pad, or any XInput pad.
+    Xbox,
+    /// A DualShock 4.
+    DualShock4,
+    /// A DualSense or DualSense Edge.
+    DualSense,
+}
+
+impl Pad {
+    /// The kinds, in the order their places are told.
+    const ALL: [Self; 4] = [
+        Self::Keyboard,
+        Self::Xbox,
+        Self::DualShock4,
+        Self::DualSense,
+    ];
+
+    /// The kind at `place` among [`Pad::ALL`]; none past them.
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "a place among four, told whole"
+    )]
+    fn at(place: f64) -> Option<Self> {
+        Self::ALL.get(place as usize).copied()
+    }
+
+    /// Its place among [`Pad::ALL`].
+    fn place(self) -> f64 {
+        f64::from(self as u8)
+    }
+}
+
+/// The mebibytes in `bytes`.
+fn mib(bytes: u64) -> f64 {
+    f64::from(u32::try_from(bytes >> 20).unwrap_or(u32::MAX))
+}
+
+/// 1 for `flag`, else 0.
+fn one(flag: bool) -> f64 {
+    f64::from(u8::from(flag))
+}
+
+/// Takes the bytes of Ravana's heap's blocks `alive` and of the streamed
+/// arena handed out, `arena`, as the line on the process's private memory
+/// tells them.
+pub fn ram_told(alive: u64, arena: u64) {
+    RAM.write(&[mib(alive), mib(arena)]);
+}
+
+/// Takes the streamed memory's pool: the game's `own` budget and the
+/// `budget` it was given, in bytes.
+pub fn pool_told(own: u64, budget: u64) {
+    POOL.write(&[mib(own), mib(budget)]);
+}
+
+/// Takes the bytes the streamed buffers' allotments `held` in memory, a
+/// reserved buffer's tiles with memory, and their buffers `whole`.
+pub fn allotments_second(held: u64, whole: u64) {
+    if super::figures_shown() {
+        ALLOTMENTS.write(&[mib(held), mib(whole)]);
+    }
+}
+
+/// Takes what ray tracing off lowers of the game's qualities to their
+/// lowest: the `structures`', the global `illumination`'s and the
+/// `reflections`'.
+pub fn rays_off(structures: bool, illumination: bool, reflections: bool) {
+    RAYS_OFF.write(&[one(structures), one(illumination), one(reflections)]);
+}
+
+/// Takes the pad in use, `pad`, wireless where `wireless`.
+pub fn pad_told(pad: Pad, wireless: bool) {
+    PAD.write(&[pad.place(), one(wireless)]);
+}
+
+/// What ray tracing off lowers of the game's qualities, as last told;
+/// none before it was.
+pub(super) fn rays_lowered() -> Option<Lowered> {
+    RAYS_OFF
+        .read()
+        .map(|[structures, illumination, reflections]| Lowered {
+            structures: structures > 0.5,
+            illumination: illumination > 0.5,
+            reflections: reflections > 0.5,
+        })
+}
+
+/// The pad in use and whether it is wireless, as last told; none before
+/// it was.
+pub(super) fn pad() -> Option<(Pad, bool)> {
+    PAD.read()
+        .and_then(|[place, wireless]| Pad::at(place).map(|pad| (pad, wireless > 0.5)))
+}
+
+/// What ray tracing off lowers of the game's qualities to their lowest.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct Lowered {
+    /// The structures'.
+    pub structures: bool,
+    /// The global illumination's.
+    pub illumination: bool,
+    /// The reflections'.
+    pub reflections: bool,
+}
+
+/// Ravana's own holders of the PC's memory, in mebibytes.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub(super) struct Ram {
+    /// Its heap's blocks alive.
+    pub alive: f64,
+    /// The streamed arena handed out.
+    pub arena: f64,
+    /// The shader containers and translations its heap holds.
+    pub shaders: f64,
+}
+
+/// The streamed memory's pool, in mebibytes.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub(super) struct StreamPool {
+    /// The game's own budget.
+    pub own: f64,
+    /// The budget it was given.
+    pub budget: f64,
+}
+
+/// The streamed buffers' allotments, in mebibytes.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub(super) struct Allotments {
+    /// The memory their buffers hold, a reserved buffer's tiles with memory.
+    pub held: f64,
+    /// The buffers whole.
+    pub whole: f64,
+}
+
+/// Ravana's own holders as last told, with the shader table's holding now.
+fn read_ram() -> Option<Ram> {
+    let kept = crate::pipeline::kept();
+    RAM.read().map(|[alive, arena]| Ram {
+        alive,
+        arena,
+        shaders: mib(kept.container_bytes.saturating_add(kept.translation_bytes)),
+    })
+}
+
 /// The questions asked ahead of submissions, a frame.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub(super) struct Asked {
@@ -832,6 +1004,12 @@ pub(super) struct Told {
     pub console: Option<Console>,
     /// The audio workers.
     pub audio: Option<AudioWork>,
+    /// Ravana's own holders of the PC's memory.
+    pub ram: Option<Ram>,
+    /// The streamed memory's pool.
+    pub pool: Option<StreamPool>,
+    /// The streamed buffers' allotments.
+    pub allotments: Option<Allotments>,
     /// The ray-tracing structures, while host structures are built.
     pub rays: Option<Rays>,
     /// The workers a hold of the title added, running now.
@@ -921,6 +1099,11 @@ pub(super) fn gather() -> Told {
         drops: DROPS.read().map(|[ahead, left]| Drops { ahead, left }),
         console: CONSOLE.read().map(|[faults, ms]| Console { faults, ms }),
         audio: AUDIO.read().map(|[ms, late]| AudioWork { ms, late }),
+        ram: read_ram(),
+        pool: POOL.read().map(|[own, budget]| StreamPool { own, budget }),
+        allotments: ALLOTMENTS
+            .read()
+            .map(|[held, whole]| Allotments { held, whole }),
         rays: rays(),
         workers: crate::pipeline::build_queue::hold_workers(),
         second_queue: crate::host::made().is_some_and(crate::host::Host::has_second),

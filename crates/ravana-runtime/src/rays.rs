@@ -179,7 +179,8 @@ fn speak(frames: u64, _long: bool) {
 /// to `build`, and with ray tracing off its writer handed to the settings
 /// manager's apply (`crate::settings`), the manager's functions checked
 /// first; left as it was, and logged, when the build is unknown or a start
-/// differs.
+/// differs. The panels are told what ray tracing off lowers, nothing where
+/// a start differs.
 pub(crate) fn install(base: usize, build: Option<&str>) {
     let Some(settings) = build
         .and_then(ravana_title::hooks::hooks)
@@ -196,11 +197,17 @@ pub(crate) fn install(base: usize, build: Option<&str>) {
     }
     if let Some(offset) = settings.verify(base, patch::holds) {
         tracing::warn!(target: "d3d12", function = format_args!("{offset:#x}"), "ray tracing off: a function of the game's settings manager differs from the known build's; its ray tracing settings stay its own");
+        ravana_graphics::output::overlay::rays_off(false, false, false);
         return;
     }
     let lowered = Lowered::asked();
     let _ = FIELDS.set((settings.fields, lowered));
     crate::settings::write_also(write);
+    ravana_graphics::output::overlay::rays_off(
+        lowered.structures,
+        lowered.illumination,
+        lowered.reflections,
+    );
     tracing::info!(
         target: "d3d12",
         structures = lowered.structures,

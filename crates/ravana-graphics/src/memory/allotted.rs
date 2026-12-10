@@ -1262,7 +1262,9 @@ pub fn holders_filled() -> (u64, u64, u64, u64, [u64; 5]) {
 /// buffers mapped and mapped to no memory, the heaps made for tiles and
 /// let go, and the makings refused for want of one; and the allotments
 /// living, their mebibytes, the buffers, the reserved ones among them, the
-/// tiles allotments reach, the tiles with memory and the heaps of tiles.
+/// tiles allotments reach, the tiles with memory and the heaps of tiles;
+/// the panels handed the bytes the buffers hold in memory, a reserved
+/// one's tiles with memory, against the buffers whole.
 fn speak(_frames: u64, _long: bool) {
     let counts: [u64; COUNTED] = std::array::from_fn(|at| COUNTS[at].swap(0, Ordering::Relaxed));
     if counts.iter().all(|&amount| amount == 0) {
@@ -1290,6 +1292,20 @@ fn speak(_frames: u64, _long: bool) {
                 state.pool.heaps(),
             )
         });
+    let (held, whole) = state().as_ref().map_or((0, 0), |state| {
+        state
+            .holders
+            .values()
+            .fold((0, 0), |(held, whole), holder| {
+                let size = holder.buffer.size;
+                let backed = holder
+                    .tiles
+                    .as_ref()
+                    .map_or(size, |tiled| tiled.figures().1 * tiles::TILE);
+                (held + backed, whole + size)
+            })
+    });
+    crate::output::overlay::allotments_second(held, whole);
     let at = |what: Counted| counts[what as usize];
     tracing::info!(
         target: "d3d12",
