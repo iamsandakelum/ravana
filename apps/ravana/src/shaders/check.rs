@@ -414,7 +414,7 @@ pub(crate) mod tests {
     /// draws it: 80 columns wide, without colour, in the square set.
     const HEAD: &str = "\
 ┌──────────────────────────────────────────────────────────────────────────────┐
-│ RAVANA 0.3.0-beta2 · pipeline check                          25,571 programs │
+│ RAVANA 0.3.0-beta3 · pipeline check                          25,571 programs │
 ├──────────────────────────────────────────────────────────────────────────────┤
 │ graphics  NVIDIA GeForce RTX 5070 Laptop GPU · driver 621.47                 │
 │ time      4:41 on 16 threads                                                 │
