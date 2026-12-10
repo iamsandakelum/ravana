@@ -442,6 +442,7 @@ Xbox controllers work as on the console. Up to four controllers and the keyboard
 | D-pad | Arrow keys |  |  |
 | Look around (for stick prompts) | <kbd>I</kbd> <kbd>J</kbd> <kbd>K</kbd> <kbd>L</kbd> |  |  |
 | Special ability (both sticks) | <kbd>Caps Lock</kbd> |  |  |
+| Walk (hold) | <kbd>B</kbd> |  |  |
 
 | Flying | | Menus | |
 |---|---|---|---|
@@ -476,6 +477,7 @@ view_button = "camera"    # or "map", to match the game's own View button settin
 layout = "experimental"   # first controller layout: experimental, standard or experimental-left
 aim = "hold"              # or "toggle"
 hold_time = 0.5           # seconds a long press holds its button, 0.25 to 2
+walk_scale = 0.4          # how far the walk key lets the left stick go, 0.1 to 1
 
 [controls.mouse]
 sensitivity = 4.0         # 0.05 to 100

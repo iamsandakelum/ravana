@@ -394,7 +394,10 @@ impl Mapper {
                 presser.advance(held, now, delivery);
             }
         }
-        self.pad(sticks.map(Pushes::value), walk)
+        self.pad(
+            sticks.map(Pushes::value),
+            walk.then_some(table.settings().walk_scale),
+        )
     }
 
     /// Notes the stack in effect: a new base layer, or a menu opening or
@@ -605,9 +608,10 @@ impl Mapper {
     }
 
     /// The pad: buttons and triggers down, and the sticks the keys and
-    /// owed presses push, halved by walking on the left; two ways at once
+    /// owed presses push, shortened to `walk`, the walk scale, while the
+    /// walk key is held on the left; two ways at once
     /// reach the rim where the layer wants a round stick.
-    fn pad(&self, sticks: [(i32, i32); 2], walk: bool) -> Pad {
+    fn pad(&self, sticks: [(i32, i32); 2], walk: Option<f32>) -> Pad {
         let mut pad = Pad::default();
         let mut pushed = sticks;
         for control in ALL_CONTROLS {
@@ -639,7 +643,7 @@ impl Mapper {
                 (x, y)
             }
         };
-        let scale = if walk { 0.5 } else { 1.0 };
+        let scale = walk.unwrap_or(1.0);
         let (left_x, left_y) = rim(pushed[0]);
         (pad.left_x, pad.left_y) = (left_x * scale, left_y * scale);
         (pad.right_x, pad.right_y) = rim(pushed[1]);

@@ -109,7 +109,7 @@ fn does(output: Output) -> String {
         Output::Button(control) | Output::Axis(control) => control.name().to_owned(),
         Output::Tap(control) => format!("{} tap", control.name()),
         Output::HoldOnly(control) => format!("{} hold", control.name()),
-        Output::Walk => String::from("half the left stick"),
+        Output::Walk => String::from("slow left stick"),
         Output::Sticks => String::from("both sticks"),
         Output::Nothing => String::from("nothing"),
     }
@@ -391,7 +391,7 @@ pub(crate) mod tests {
 │               look_left         J (RS-Left)                                  │
 │               look_right        L (RS-Right)                                 │
 │               map               M (Menu)                                     │
-│               walk              none                                         │
+│               walk              B (slow left stick)                          │
 │               special           CapsLock (both sticks)                       │
 │               look              the mouse                                    │
 ├──────────────────────────────────────────────────────────────────────────────┤";
