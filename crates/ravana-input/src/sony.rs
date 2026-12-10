@@ -291,16 +291,16 @@ fn wireless_path(path: &str) -> bool {
     path.contains("bthenum") || path.contains("00001124-0000-1000-8000-00805f9b34fb")
 }
 
-/// Each pad read, by its device path, with its latest state.
-static PADS: Mutex<Vec<(String, Pad)>> = Mutex::new(Vec::new());
+/// Each pad read, by its device path, with its model and latest state.
+static PADS: Mutex<Vec<(String, Model, Pad)>> = Mutex::new(Vec::new());
 
-/// Notes `state` for the pad at `path`, or none to forget it.
-fn note(path: &str, state: Option<Pad>) {
+/// Notes `state` for the pad of `model` at `path`, or none to forget it.
+fn note(path: &str, model: Model, state: Option<Pad>) {
     let mut pads = PADS.lock().unwrap_or_else(PoisonError::into_inner);
-    let at = pads.iter().position(|(known, _)| known == path);
+    let at = pads.iter().position(|(known, _, _)| known == path);
     match (at, state) {
-        (Some(at), Some(state)) => pads[at].1 = state,
-        (None, Some(state)) => pads.push((path.to_owned(), state)),
+        (Some(at), Some(state)) => pads[at].2 = state,
+        (None, Some(state)) => pads.push((path.to_owned(), model, state)),
         (Some(at), None) => {
             pads.swap_remove(at);
         }
@@ -313,7 +313,16 @@ fn reading(path: &str) -> bool {
     PADS.lock()
         .unwrap_or_else(PoisonError::into_inner)
         .iter()
-        .any(|(known, _)| known == path)
+        .any(|(known, _, _)| known == path)
+}
+
+/// The Sony pad read first: its model, and whether it is read over
+/// Bluetooth; none while no Sony pad is read.
+pub(crate) fn first() -> Option<(Model, bool)> {
+    PADS.lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .first()
+        .map(|(path, model, _)| (*model, wireless_path(path)))
 }
 
 /// Every Sony pad read, as one: a button held on any is held, and each
@@ -322,7 +331,7 @@ pub(crate) fn pad() -> Option<Pad> {
     let pads = PADS.lock().unwrap_or_else(PoisonError::into_inner);
     (!pads.is_empty()).then(|| {
         pads.iter()
-            .fold(Pad::default(), |all, &(_, state)| all.merged(state))
+            .fold(Pad::default(), |all, &(_, _, state)| all.merged(state))
     })
 }
 
@@ -381,7 +390,7 @@ mod hid {
                     continue;
                 }
                 if let Some(opened) = open(&path) {
-                    note(&path, Some(crate::pad::Pad::default()));
+                    note(&path, opened.model, Some(crate::pad::Pad::default()));
                     let spawned = std::thread::Builder::new()
                         .name("ravana-sony-pad".into())
                         .spawn(move || read(&path, &opened));
@@ -593,15 +602,15 @@ mod hid {
                 continue;
             };
             if adapter_empty(read) {
-                note(path, Some(crate::pad::Pad::default()));
+                note(path, opened.model, Some(crate::pad::Pad::default()));
                 continue;
             }
             if let Some(state) = pad_of(opened.model, read, wireless) {
-                note(path, Some(state));
+                note(path, opened.model, Some(state));
             }
         }
         write(opened, wireless, Output::default());
-        note(path, None);
+        note(path, opened.model, None);
         tracing::info!(target: "input", model = ?opened.model, "a Sony pad went away");
     }
 }
@@ -609,8 +618,8 @@ mod hid {
 #[cfg(test)]
 mod tests {
     use super::{
-        LIGHT_BAR, Model, Output, adapter_empty, crc32, full_reports, model_of, motors, note, pad,
-        pad_of, reading, report_for, rumble, wireless_path,
+        LIGHT_BAR, Model, Output, adapter_empty, crc32, first, full_reports, model_of, motors,
+        note, pad, pad_of, reading, report_for, rumble, wireless_path,
     };
     use crate::pad::{self as buttons, Pad};
 
@@ -690,19 +699,21 @@ mod tests {
             left_x: -0.75,
             ..Pad::default()
         };
-        note("one", Some(left));
-        note("two", Some(right));
+        note("one", Model::DualSense, Some(left));
+        note("two", Model::DualShock4, Some(right));
         assert!(reading("one") && reading("two"));
+        assert_eq!(first(), Some((Model::DualSense, false)));
         let both = pad().unwrap();
         assert_eq!(
             both.buttons & (buttons::A | buttons::B),
             buttons::A | buttons::B
         );
         assert!((both.left_x + 0.75).abs() < 1e-6);
-        note("one", None);
-        note("two", None);
+        note("one", Model::DualSense, None);
+        note("two", Model::DualShock4, None);
         assert!(!reading("one"));
         assert!(pad().is_none());
+        assert_eq!(first(), None);
         assert_eq!(full_reports(Model::DualSense), (0x05, 41));
         assert_eq!(full_reports(Model::DualShock4), (0x02, 37));
     }
