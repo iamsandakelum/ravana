@@ -1,4 +1,4 @@
-//! The frame watch, `RAVANA_FRAME_WATCH`, on unless 0: every picture the
+//! The frame watch, `RAVANA_FRAME_WATCH`, only with 1: every picture the
 //! title presents is measured on the card by one group of threads in the
 //! present's own list, 64 columns by 36 rows of its pixels in six bands
 //! from the top, each band's light, brightest light, black pixels, NaNs
@@ -23,7 +23,9 @@
 //! sky's fall, whatever the light of the rest; each such fall within a
 //! minute of the one before raises the frames the session keeps for them,
 //! up to ten. Every warning names the calls dropped by why since the frame
-//! before.
+//! before. It is a tool for chasing such a frame, off by default: in play
+//! what it caught were the game's own black screens, and each frame it
+//! keeps stalls.
 
 use std::collections::VecDeque;
 use std::ops::Range;
@@ -53,8 +55,8 @@ use crate::resource::copies::{self, Ask, PcTexture};
 #[cfg(test)]
 mod tests;
 
-/// Whether presented frames are watched: `RAVANA_FRAME_WATCH`, on unless 0.
-static WATCH: Flag = Flag::new("RAVANA_FRAME_WATCH", Rule::OnUnlessZero);
+/// Whether presented frames are watched: `RAVANA_FRAME_WATCH`, only with 1.
+static WATCH: Flag = Flag::new("RAVANA_FRAME_WATCH", Rule::OnlyIfOne);
 
 /// Columns of pixels measured across the picture.
 pub(crate) const COLUMNS: u32 = 64;
@@ -1140,7 +1142,7 @@ impl Watch {
         if self.made.is_none() {
             match Made::new(host) {
                 Ok(made) => {
-                    tracing::info!(target: "host", "each frame shown is measured for one that turns black or holds NaN or infinity right after normal ones (RAVANA_FRAME_WATCH=0 turns it off)");
+                    tracing::info!(target: "host", "each frame shown is measured for one that turns black or holds NaN or infinity right after normal ones (RAVANA_FRAME_WATCH=1)");
                     self.made = Some(made);
                 }
                 Err(error) => {

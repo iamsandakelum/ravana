@@ -1,6 +1,7 @@
-//! The frame watch: what the judge tells and keeps, apart from the card,
-//! and the measures the programs take on WARP and the card, the picture's
-//! and the sky's, with what taking them costs on the card.
+//! The frame watch: off while its switch is unset, what the judge tells and
+//! keeps, apart from the card, and the measures the programs take on WARP
+//! and the card, the picture's and the sky's, in a process of their own
+//! with the switch at 1, with what taking them costs on the card.
 
 use std::ffi::c_void;
 use std::mem::ManuallyDrop;
@@ -430,6 +431,27 @@ fn fades_nights_and_loading_screens_are_not_falls() {
     assert_eq!(judged(&mut judge, 1, &[held, held, held, held], now), None);
 }
 
+/// With the switch unset, its default, no present slot opens for a
+/// measure, so no frame is watched.
+#[test]
+fn frames_are_not_watched_unless_asked() {
+    if std::env::var_os("RAVANA_FRAME_WATCH").is_some() {
+        return;
+    }
+    let watch = Watch::default();
+    assert!((0..super::SLOTS).all(|slot| !watch.open(slot)));
+}
+
+/// The name of [`pictures_child`], which runs in a process of its own.
+const PICTURES_CHILD: &str = "output::frame_watch::tests::pictures_child";
+
+/// The name of [`sky_child`], which runs in a process of its own.
+const SKY_CHILD: &str = "output::frame_watch::tests::sky_child";
+
+/// The switch that turns the watch on, for the tests that record
+/// through it.
+const WATCHING: [(&str, &str); 1] = [("RAVANA_FRAME_WATCH", "1")];
+
 /// Windows' software adapter and the card, each a host of its own.
 fn hosts() -> Vec<(Host, bool)> {
     let factory: Option<IDXGIFactory4> =
@@ -679,12 +701,23 @@ const INFINITE_HALF: u16 = 0x7C00;
 /// none black, a row of NaNs counted in the fourth band and a row of
 /// infinities in the sixth, each left out of the light; the measure reads
 /// once its list is waited for, and only once, its frame and draws kept
-/// with it.
+/// with it: [`pictures_child`] in a process of its own with the watch on,
+/// the card held meanwhile.
 #[test]
 fn measures_pictures_on_the_card() {
     let _turn = CARD
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
+    crate::tests::in_own_process_with(PICTURES_CHILD, &WATCHING);
+}
+
+/// Run by [`measures_pictures_on_the_card`] alone; in any other run
+/// nothing runs.
+#[test]
+fn pictures_child() {
+    if !crate::tests::own_process(PICTURES_CHILD) {
+        return;
+    }
     for (host, _) in hosts() {
         let texture = picture(&host, (128, 72), |_, row| match row {
             0..24 => [0, 0, 0, 0x3C00],
@@ -736,12 +769,24 @@ fn measures_pictures_on_the_card() {
 /// 64 by 36 whose upper third is 0, the sky: the two upper bands read every
 /// point sky and the picture's light there, a half, the bands below none;
 /// read once its list is waited for, a third of the points at a half on
-/// average; the same picture measured with no depth reads no sky.
+/// average; the same picture measured with no depth reads no sky:
+/// [`sky_child`] in a process of its own with the watch on, the card held
+/// meanwhile.
 #[test]
 fn measures_the_sky_on_the_card() {
     let _turn = CARD
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
+    crate::tests::in_own_process_with(SKY_CHILD, &WATCHING);
+}
+
+/// Run by [`measures_the_sky_on_the_card`] alone; in any other run
+/// nothing runs.
+#[test]
+fn sky_child() {
+    if !crate::tests::own_process(SKY_CHILD) {
+        return;
+    }
     for (host, _) in hosts() {
         let texture = picture(&host, (128, 72), |_, row| {
             if row < 24 {
