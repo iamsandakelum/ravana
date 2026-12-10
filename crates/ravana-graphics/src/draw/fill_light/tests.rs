@@ -15,8 +15,8 @@ use super::find::{
 };
 use super::passes::{
     GAME_LENS, GRID_BYTES, Lens, MODE_ALPHA, MODE_CAMERA, MODE_CONES, MODE_COVER, MODE_FAR,
-    MODE_HELD, MODE_ORIGIN, MODE_ROOM, MODE_SEEN, MODE_SHADE, MODE_SKY, MODE_STEADY, Passes, Rays,
-    Step, TILE_BYTES, constants, lens_from, rows_half_height, steps,
+    MODE_HELD, MODE_HOLD_SETTLE, MODE_ORIGIN, MODE_ROOM, MODE_SEEN, MODE_SHADE, MODE_SKY,
+    MODE_STEADY, Passes, Rays, Step, TILE_BYTES, constants, lens_from, rows_half_height, steps,
 };
 use super::{ALPHA_LAYER_RAYS, SHADE_UNSET, filled_by, read_shade, rows_described};
 use super::{
@@ -64,6 +64,7 @@ fn asking(amount: Amount, reflected: Option<Reflected>) -> Settings {
         sky_far: true,
         sky_steady: true,
         cover: true,
+        hold_settle: true,
     }
 }
 
@@ -596,6 +597,7 @@ fn constants_carry_the_reflections_words() {
             | MODE_FAR
             | MODE_STEADY
             | MODE_COVER
+            | MODE_HOLD_SETTLE
     );
     assert_eq!(
         all[14..]
@@ -616,6 +618,7 @@ fn constants_carry_the_reflections_words() {
             | MODE_FAR
             | MODE_STEADY
             | MODE_COVER
+            | MODE_HOLD_SETTLE
     );
     assert_eq!(opaque[..13], all[..13]);
     let off = Settings {
@@ -630,6 +633,7 @@ fn constants_carry_the_reflections_words() {
         sky_far: false,
         sky_steady: false,
         cover: false,
+        hold_settle: false,
         ..asked
     };
     let none = words(&plain, &off, OPAQUE_LAYER);
@@ -810,6 +814,7 @@ fn host_structures_keep_the_fill_light_off() {
         sky_far: true,
         sky_steady: true,
         cover: true,
+        hold_settle: true,
     };
     let built = asked.under(true);
     assert_eq!(built.amount, Amount::Off);

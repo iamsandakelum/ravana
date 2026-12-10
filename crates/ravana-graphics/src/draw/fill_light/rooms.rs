@@ -9,7 +9,8 @@
 //! way reaches it inside the picture, gives glass its own shading from its
 //! own depth, keeps a mirror's light whole, and the room's level settles
 //! where the room's own light lies however dark its furniture or bright its
-//! windows, and follows a cut within a few frames.
+//! windows, and follows a cut within a few frames. With the settled hold a
+//! lamp flashing beside a wall at night leaves the wall's light steady.
 
 use std::ffi::c_void;
 use std::sync::PoisonError;
@@ -919,6 +920,7 @@ fn asking(gloss: Gloss) -> Settings {
         sky_far: true,
         sky_steady: true,
         cover: true,
+        hold_settle: true,
     }
 }
 
@@ -2245,4 +2247,95 @@ fn a_sign_on_a_pillar_leaves_no_dark_spot() {
     let open = lit(false);
     println!("under the sign over beside it: covered places {covered}, without {open}");
     assert!(covered >= 0.9, "covered places {covered}, without {open}");
+}
+
+/// A street at night: ground and a wall 8 metres ahead sending out 0.02
+/// under a sky of 0.01, and a lamp 0.3 metres across, 2.2 to 2.5 metres up
+/// and 1.2 metres before the wall, a metre to the right, sending out
+/// `lamp`.
+fn night_street(lamp: f32) -> Room {
+    Room {
+        blocks: vec![
+            block([-40.0, -0.1, -10.0], [40.0, 0.0, 40.0], 0.02),
+            block([-20.0, 0.0, 8.0], [20.0, 8.0, 8.5], 0.02),
+            block([1.0, 2.2, 6.5], [1.3, 2.5, 6.8], lamp),
+        ],
+        sky: 0.01,
+        panes: Vec::new(),
+    }
+}
+
+/// The light on the wall beside the night street's lamp through 48 frames
+/// of the game's jitter, 16 of Halton's points three times, the lamp
+/// sending out 20 for 4 frames after 0.02 for 4, the game's own light flat
+/// at 8, with the settled hold or without as `settled` says: in each frame
+/// the mean luminance around four points of the wall below and beside the
+/// lamp.
+fn flashing(host: &Host, settled: bool) -> Vec<f32> {
+    let eye = Eye::new([0.0, EYE_HEIGHT, 0.0], 0.0, 0.0);
+    let wall = [
+        [0.6, 1.2, 8.0],
+        [1.6, 1.2, 8.0],
+        [0.6, 2.0, 8.0],
+        [1.6, 2.0, 8.0],
+    ];
+    let passes = Passes::new(host).unwrap();
+    let settings = Settings {
+        hold_settle: settled,
+        ..asking(Gloss::UNSET)
+    };
+    (0..48_u32)
+        .map(|frame| {
+            let phase = frame % 16;
+            let jittered = Eye {
+                jitter: [halton(phase, 2) - 0.5, halton(phase, 3) - 0.5],
+                ..eye
+            };
+            let lamp = if (frame / 4) % 2 == 1 { 20.0 } else { 0.02 };
+            let seen = Seen::new(host, (&night_street(lamp), jittered), 1.0, 8.0);
+            let light = seen.lifted(host, &passes, &settings, 1);
+            wall.iter()
+                .map(|&point| around_point(&light, (jittered, PICTURE), point))
+                .sum::<f32>()
+                / 4.0
+        })
+        .collect()
+}
+
+/// The largest move of `light` from one frame to the next from frame 16
+/// on, over the less of the two.
+fn largest_step(light: &[f32]) -> f32 {
+    light[16..]
+        .windows(2)
+        .map(|pair| (pair[1] - pair[0]).abs() / pair[0].min(pair[1]).max(1e-9))
+        .fold(0.0, f32::max)
+}
+
+/// A light flashing beside a wall leaves the wall's light steady with the
+/// settled hold: on a street at night, where the game's own light is held
+/// under four times the estimate, a lamp 1.2 metres before a wall flashing
+/// 4 frames on after 4 off, the wall beside it moves from one frame to the
+/// next by at most 6 hundredths of its light once the lamp has flashed
+/// twice (0.031 on the card), where without the settled hold it follows
+/// the lamp, at least doubling and halving (1.80: 0.064 to 0.081 off, 0.18
+/// to 0.23 on).
+#[test]
+#[expect(
+    clippy::print_stdout,
+    reason = "the wall's light frame by frame is the test's record"
+)]
+fn a_flashing_light_leaves_the_wall_beside_it_steady() {
+    let Some((host, _turn)) = card() else {
+        return;
+    };
+    let before = flashing(host, false);
+    let settled = flashing(host, true);
+    let told = format!(
+        "largest step from frame 16: without {:.4}, settled {:.4}; without {before:.4?}; settled {settled:.4?}",
+        largest_step(&before),
+        largest_step(&settled)
+    );
+    println!("{told}");
+    assert!(largest_step(&before) >= 1.0, "{told}");
+    assert!(largest_step(&settled) <= 0.06, "{told}");
 }

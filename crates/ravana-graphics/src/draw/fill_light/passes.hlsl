@@ -27,7 +27,8 @@
 // the mean, the share of the sky the surface the point shows sees with,
 // where covered places are asked for, 1 where a ceiling stands over it,
 // and the steady share the point keeps from frame to frame with the depth
-// it showed when it was kept and its steady cover.
+// it showed when it was kept, its steady cover and the level of the light
+// around it kept settled.
 //
 // Depth is reversed and infinite: a point's distance is the near plane
 // over its depth, no further than FAR_AWAY metres; the sky, where nothing
@@ -84,6 +85,8 @@
 #define STEADY_SAME_METRES 0.5
 #define STEADY_SAME_SHARE 0.02
 #define STEADY_FACING 0.8
+#define HOLD_RISE 0.5
+#define HOLD_FALL 0.03
 #define ABOVE_STEPS 8
 #define FAR_AWAY 1000.0
 #define CREASE_POINTS 12
@@ -123,6 +126,7 @@
 #define MODE_FAR 512
 #define MODE_STEADY 2048
 #define MODE_COVER 4096
+#define MODE_HOLD_SETTLE 8192
 
 #define SIGNATURE "RootConstants(num32BitConstants = 16, b0), UAV(u1), UAV(u2), DescriptorTable(UAV(u0, flags = DESCRIPTORS_VOLATILE | DATA_VOLATILE)), DescriptorTable(SRV(t0, flags = DESCRIPTORS_VOLATILE | DATA_VOLATILE)), DescriptorTable(SRV(t1, flags = DESCRIPTORS_VOLATILE | DATA_VOLATILE)), DescriptorTable(SRV(t2, flags = DESCRIPTORS_VOLATILE | DATA_VOLATILE))"
 
@@ -252,6 +256,7 @@ struct Around
     float4 blue;
     float sky;
     float cover;
+    float settled;
     float weight;
 };
 
@@ -281,6 +286,7 @@ Around around(float2 at, float3 centre, float3 normal)
         sum.blue += weight * grid[first + 2];
         sum.sky += weight * ((mode & MODE_STEADY) != 0 ? grid[first + 4].x : grid[first + 3].x);
         sum.cover += weight * ((mode & MODE_STEADY) != 0 ? grid[first + 4].z : grid[first + 3].y);
+        sum.settled += weight * grid[first + 4].w;
         sum.weight += weight;
     }
     return sum;
@@ -315,14 +321,14 @@ float grid_weight(float2 at, float3 centre, float3 normal)
 
 // The light `sum` holds towards `direction`: its mean and `lean` times its
 // first moment along the direction, held between `least` and `most` times
-// the mean, then a fifth of the way to the slow mean of the tiles that show
-// surfaces.
-float3 towards(Around sum, float3 direction, float lean, float least, float most)
+// the mean and scaled by `scale`, then a fifth of the way to the slow mean
+// of the tiles that show surfaces.
+float3 towards(Around sum, float3 direction, float lean, float least, float most, float scale)
 {
     float3 mean = float3(sum.red.w, sum.green.w, sum.blue.w) / sum.weight;
     float3 moment = float3(dot(sum.red.xyz, direction), dot(sum.green.xyz, direction), dot(sum.blue.xyz, direction));
     float3 light = clamp(mean + lean * moment / sum.weight, least * mean, most * mean);
-    return lerp(light, tiles[SURFACES_MEAN].rgb, 0.2);
+    return lerp(light * scale, tiles[SURFACES_MEAN].rgb, 0.2);
 }
 
 // Where in the picture `ahead`, in metres from the eye before it, is seen:
@@ -1145,8 +1151,9 @@ void spread_grid(uint3 node : SV_DispatchThreadID)
 #endif
 
 #ifdef STEADY_PASS
-// One thread a grid point, where the steady share is asked for: the mean of
-// the shares of the sky under a ceiling of the points around it, 3 by 3,
+// One thread a grid point, where the steady share or the settled hold is
+// asked for: the mean of the shares of the sky under a ceiling of the
+// points around it, 3 by 3,
 // 0 for those in the open, that show the
 // same surface, each weighted by how little its point stands off that
 // surface, by STEADY_SAME_METRES or STEADY_SAME_SHARE of the distance, the
@@ -1156,15 +1163,18 @@ void spread_grid(uint3 node : SV_DispatchThreadID)
 // none of its share; then the share the point kept moved toward that mean by
 // STEADY_RATE where the point shows a depth within STEADY_DEPTH of the one
 // kept with it, else that mean taken whole, kept with the depth it shows;
-// the same for whether a ceiling stands over it. A point on the sky keeps
-// neither. So a way flipping between held and open as the game's jitter
-// moves the depth from frame to frame moves the share the lift reads by a
-// small part of an eighth, and a ceiling's edge does not flicker.
+// the same for whether a ceiling stands over it. So a way flipping between
+// held and open as the game's jitter moves the depth from frame to frame
+// moves the share the lift reads by a small part of an eighth, and a
+// ceiling's edge does not flicker. Where the settled hold is asked for, the
+// level of the light the point gathers is followed too, up by HOLD_RISE a
+// frame and down by HOLD_FALL, and taken whole where the point shows
+// another surface. A point on the sky keeps none of them.
 [RootSignature(SIGNATURE)]
 [numthreads(32, 2, 1)]
 void steady_sky(uint3 node : SV_DispatchThreadID)
 {
-    if ((mode & MODE_STEADY) == 0)
+    if ((mode & (MODE_STEADY | MODE_HOLD_SETTLE)) == 0)
     {
         return;
     }
@@ -1200,7 +1210,9 @@ void steady_sky(uint3 node : SV_DispatchThreadID)
     float4 kept = grid[first + 4];
     bool still = kept.y > 0.0 && abs(kept.y - here.z) <= STEADY_DEPTH * here.z;
     float2 steady = still ? lerp(kept.xz, mean, STEADY_RATE) : mean;
-    grid[first + 4] = float4(steady.x, here.z, steady.y, 0.0);
+    float level = dot(float3(grid[first].w, grid[first + 1].w, grid[first + 2].w), LUMINANCE);
+    float settled = still && kept.w > 0.0 ? lerp(kept.w, level, level > kept.w ? HOLD_RISE : HOLD_FALL) : level;
+    grid[first + 4] = float4(steady.x, here.z, steady.y, settled);
 }
 #endif
 
@@ -1549,7 +1561,7 @@ void estimated(uint2 texel, uint2 size)
     float3 eye = normalize(centre);
     float3 mirrored = eye - 2.0 * dot(eye, normal) * normal;
     Around sum = around((float2(at) + 0.5) / picture * float2(GRID_X, GRID_Y) - 0.5, centre, normal);
-    float3 found = sum.weight > 0.0 ? towards(sum, mirrored, 2.0, 0.1, 3.0) * share : 0.0;
+    float3 found = sum.weight > 0.0 ? towards(sum, mirrored, 2.0, 0.1, 3.0, 1.0) * share : 0.0;
     found = sound(found);
     float3 sky = left_at(texel);
     sky *= min(1.0, dot(found, LUMINANCE) / max(dot(sky, LUMINANCE), 1e-6));
@@ -1586,7 +1598,7 @@ void opaque(uint2 texel, uint2 size)
     else
     {
         Around sum = around(in_grid, centre, normal);
-        stand = sum.weight > 0.0 ? towards(sum, mirrored, 2.0, 0.1, 3.0) * share : 0.0;
+        stand = sum.weight > 0.0 ? towards(sum, mirrored, 2.0, 0.1, 3.0, 1.0) * share : 0.0;
     }
     stand = sound(stand);
     float3 start = centre + normal * (0.05 + 0.002 * centre.z);
@@ -1814,6 +1826,11 @@ void mark_own(int2 texel, float3 left, float3 now)
 // shaded in creases; else `share` of the light around along the normal,
 // shaded, which what the program left may pass only up to `ceiling` times,
 // so blocks of stale memory and the sky's light under a roof do not stand.
+// With the settled hold asked for, the light around is scaled by the level
+// the grid's points around keep settled over the level they gather this
+// frame, so a light flashing, entering or leaving near a place moves
+// neither what is added there nor what is held by much from one frame to
+// the next.
 // Where covered places are asked for, under a ceiling what the program
 // left, the sky's light its rays all finding nothing, is cut outright to
 // the share of the sky the texel's surface sees from under it, the steady
@@ -1861,7 +1878,12 @@ void lift_diffuse(uint3 texel : SV_DispatchThreadID)
         Around sum = around(shifted, centre, normal);
         if (sum.weight > 0.0)
         {
-            found = towards(sum, normal, 1.2, 0.2, 2.5) * share * open;
+            float scale = 1.0;
+            if ((mode & MODE_HOLD_SETTLE) != 0)
+            {
+                scale = sum.settled / max(dot(float3(sum.red.w, sum.green.w, sum.blue.w), LUMINANCE), 1e-6);
+            }
+            found = towards(sum, normal, 1.2, 0.2, 2.5, scale) * share * open;
             if (any(isnan(found)) || any(isinf(found)) || any(found < 0.0))
             {
                 found = 0.0;
