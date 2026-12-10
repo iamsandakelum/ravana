@@ -952,10 +952,13 @@ fn run_alone(host: &crate::host::Host, mut list: HostList) {
 /// On the card, spec 07 3.7: a placed texture in the shared-exponent
 /// format at the address of a texture of 32-bit unsigned words the card
 /// writes is filled from the writer's copy when a list reads it, word for
-/// word, left in copy-dest and counted filled, so views show it.
+/// word, left in copy-dest and counted filled, so views show it; through a
+/// buffer cut from the kept heaps for the list alone, which leaves no
+/// buffer kept for the placed copy, and with `RAVANA_ALIAS_FILLS_KEPT=0`
+/// through the placed copy's own buffer, kept after.
 #[test]
 fn alias_copies_fill_placed_textures() {
-    use crate::resource::placed::placed_texture;
+    use crate::resource::alias::{KEPT_TESTED, own_buffers};
     let _turn = super::host::CARD
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -963,7 +966,20 @@ fn alias_copies_fill_placed_textures() {
     let Some(host) = crate::host::host() else {
         return;
     };
-    let address = 0x7730_0000_0000_u64;
+    for (address, kept) in [(0x7730_0000_0000_u64, true), (0x7731_0000_0000, false)] {
+        let before = own_buffers();
+        KEPT_TESTED.set(Some(kept));
+        fill_an_alias(host, address);
+        KEPT_TESTED.set(None);
+        assert_eq!(own_buffers(), before + usize::from(!kept), "kept {kept}");
+    }
+}
+
+/// Fills a placed texture at `address` from the copy of the texture of
+/// 32-bit words there the card wrote, on `host`, and reads it back word
+/// for word, as [`alias_copies_fill_placed_textures`] tells.
+fn fill_an_alias(host: &crate::host::Host, address: u64) {
+    use crate::resource::placed::placed_texture;
     let shape = square(42, 0x4);
     let mut out = std::ptr::null_mut();
     let made = unsafe {

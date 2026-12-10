@@ -493,6 +493,7 @@ Ravana works out from the light the visible surfaces send out.
 
 | Switch | Values | Default | What it does |
 |---|---|---|---|
+| `RAVANA_ALIAS_FILLS_KEPT` | `0` | on | The buffer a texture the game places over another the card writes is filled through is cut from Ravana's kept heaps for that list alone and goes back once the card has run it. With `0` each such texture keeps a buffer of its own for good, one for every texture ever filled so: 59 buffers, 114 MB, after 330 seconds of play on the 8 GB laptop card |
 | `RAVANA_EARLY_TEXTURES_MS` | milliseconds a frame; `0` turns it off | 16 | Time a frame may spend at its first draw bringing up the textures shaders pick by index. Lower it if frames stall on texture uploads |
 | `RAVANA_TEXTURE_CATCHUP` | `1` | off | With 1,024 or more textures waiting, a frame's texture passes take three times their time and bytes while the card has room and the PC is not short of memory |
 | `RAVANA_FRAME_TEXTURES_MS` | milliseconds a frame; `0` turns it off | 16 | Time a frame may spend bringing up those textures again where its first shader picking buffers by index binds, within the frame's staging bytes (`RAVANA_UPLOAD_STAGE_MB`) less what its earlier passes asked |
