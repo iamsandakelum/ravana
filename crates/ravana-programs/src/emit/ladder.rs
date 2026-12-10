@@ -38,7 +38,9 @@ use crate::lower::local::{Rules, check_local_idiom};
 use crate::lower::options::{HostFacts, LowerModes};
 use crate::native::{self, Stage, StageIo};
 use crate::prepare::{Prepared, prepare_form};
-use ruled::{Ruled, fetch_widened, lane_paired, lds_counter, marked, own_barriers, ruled};
+use ruled::{
+    Ruled, fetch_widened, lane_paired, lds_counter, marked, more_paired, own_barriers, ruled,
+};
 
 mod ruled;
 
@@ -525,12 +527,16 @@ impl Ladder<'_> {
 
     /// One climb of the ladder over `prepared`, the program as built, in
     /// the modes it starts from: a program ruled to take local waves first
-    /// in them where [`Ladder::local_first`] takes it; else its first
-    /// emission, and where that is stuck the other forms in turn; the
-    /// result and the rung that gave it.
+    /// in them where [`Ladder::local_first`] takes it; one paired under
+    /// the switch for more lane pairs so where [`Ladder::paired_first`]
+    /// takes it; else its first emission, and where that is stuck the
+    /// other forms in turn; the result and the rung that gave it.
     fn pass(&self, prepared: &Prepared) -> (Result<HostProgram, Refusal>, Rung) {
         if let Some((local, rung)) = self.local_first(prepared) {
             return (local.outcome, rung);
+        }
+        if let Some(paired) = self.paired_first(prepared) {
+            return self.sized(prepared, paired.outcome, Rung::LanePairs);
         }
         let first = self.emit(prepared, self.modes);
         let rung = if first.loop_wide {
@@ -553,10 +559,41 @@ impl Ladder<'_> {
             Some((emitted, rung)) => (emitted.outcome, rung),
             None => self.mask_widened(prepared, first.outcome, rung),
         };
+        self.sized(prepared, result, rung)
+    }
+
+    /// The pass's `result` from `rung` over `prepared` with its wave size
+    /// asked for, or, where that is refused, the program run a thread a
+    /// lane.
+    fn sized(
+        &self,
+        prepared: &Prepared,
+        result: Result<HostProgram, Refusal>,
+        rung: Rung,
+    ) -> (Result<HostProgram, Refusal>, Rung) {
         match self.wave_sized(result) {
             Err(refusal) => self.threaded(prepared, refusal, rung),
             made => (made, rung),
         }
+    }
+
+    /// For one of the programs paired under the switch for more lane
+    /// pairs, a compute program in console waves of 64 on a host of 32: the
+    /// program two console lanes a host thread, before any other form and
+    /// whatever its first emission, where that lowers. None for another
+    /// program or with the switch off.
+    fn paired_first(&self, prepared: &Prepared) -> Option<Emitted> {
+        if !self.options.ladder.more_pairs
+            || !more_paired(self.key)
+            || self.native.stage != Stage::Cs
+            || !self.halves()
+        {
+            return None;
+        }
+        let paired = self.paired(prepared);
+        paired
+            .usable(self.options.host.widest_wave)
+            .then_some(paired)
     }
 
     /// For a program ruled to take local waves first, not taken out of

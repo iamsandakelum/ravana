@@ -24,6 +24,11 @@
 //! each with its reason: a region runs its first lane's pass before its
 //! second's, so one lane's write there would reach the other's reads, or
 //! outlast its later writes, in an order the console's wave never has.
+//! Updates of that memory alone are taken there, atomics but exchanges
+//! whose old values nothing reads, which leave the same memory in either
+//! lane's order and show neither lane the other's; so are writes alone,
+//! each at a constant place of that memory no other write there takes,
+//! which leave each place as one write alone does.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -1188,8 +1193,8 @@ fn checked(module: &Module, graph: &Graph, head: &[Option<usize>]) -> Result<(),
 
 /// Checks the memory `module` reaches through pointers, whose regions
 /// `head` gives: no stack memory, and writes to the memory the group shares
-/// alone; inside each region, reads of that memory alone or one write and
-/// nothing else, an atomic both.
+/// alone; inside each region, what [`Tally::in_order`] takes of that
+/// memory.
 ///
 /// # Errors
 ///
@@ -1199,14 +1204,20 @@ fn memory_checked(
     graph: &Graph,
     head: &[Option<usize>],
 ) -> Result<(), &'static str> {
-    let mut tallies: BTreeMap<usize, (usize, usize)> = BTreeMap::new();
+    let read = results_read(module, graph);
+    let mut tallies: BTreeMap<usize, Tally> = BTreeMap::new();
     for &block in &graph.order {
         for &at in &module.blocks[block].instructions {
-            let (pointer, reads, writes) = match module.instructions[at as usize].op {
+            let (pointer, access) = match module.instructions[at as usize].op {
                 Op::Alloca(..) => return Err(MEMORY),
-                Op::Load(pointer, _) => (pointer, 1, 0),
-                Op::Store(pointer, _) => (pointer, 0, 1),
-                Op::Atomic(_, pointer, _) | Op::CompareExchange(pointer, ..) => (pointer, 1, 1),
+                Op::Load(pointer, _) => (pointer, Access::Read),
+                Op::Store(pointer, _) => (pointer, Access::Write),
+                Op::Atomic(kind, pointer, _) if kind != Atomic::Exchange && !read.contains(&at) => {
+                    (pointer, Access::Update)
+                }
+                Op::Atomic(_, pointer, _) | Op::CompareExchange(pointer, ..) => {
+                    (pointer, Access::Both)
+                }
                 _ => continue,
             };
             let shared = matches!(
@@ -1214,25 +1225,125 @@ fn memory_checked(
                 &TypeDef::Pointer(_, GROUP_SHARED)
             );
             if !shared {
-                if writes > 0 {
+                if access != Access::Read {
                     return Err(MEMORY);
                 }
                 continue;
             }
             if let Some(opener) = head[block] {
-                let tally = tallies.entry(opener).or_default();
-                tally.0 += reads;
-                tally.1 += writes;
+                let place = place(module, pointer);
+                tallies.entry(opener).or_default().add(access, place);
             }
         }
     }
-    if tallies
-        .values()
-        .any(|&(reads, writes)| writes > 1 || (writes > 0 && reads > 0))
-    {
+    if tallies.values().any(|tally| !tally.in_order()) {
         return Err(SHARED_IN_REGION);
     }
     Ok(())
+}
+
+/// How an instruction reaches memory through a pointer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Access {
+    /// It reads.
+    Read,
+    /// It writes.
+    Write,
+    /// It updates: an atomic but an exchange whose old value nothing reads.
+    Update,
+    /// It reads and writes: an atomic whose old value is read, or a
+    /// compare-exchange.
+    Both,
+}
+
+/// A place in memory: the memory and its constant indices there.
+type Place = (Value, Vec<i64>);
+
+/// What a region of a branch a lane takes alone does to the memory the
+/// group shares.
+#[derive(Debug, Default)]
+struct Tally {
+    /// Its reads.
+    reads: usize,
+    /// The place of each of its writes, none where an index varies.
+    writes: Vec<Option<Place>>,
+    /// Its updates.
+    updates: usize,
+}
+
+impl Tally {
+    /// Counts `access` at `place`.
+    fn add(&mut self, access: Access, place: Option<Place>) {
+        match access {
+            Access::Read => self.reads += 1,
+            Access::Write => self.writes.push(place),
+            Access::Update => self.updates += 1,
+            Access::Both => {
+                self.reads += 1;
+                self.writes.push(place);
+            }
+        }
+    }
+
+    /// Whether the region's two runs, the first lane's then the second's,
+    /// leave the memory as the console's wave leaves it and show neither
+    /// lane what the other wrote: reads alone, one write alone, writes
+    /// alone each at a constant place no other takes, or updates alone.
+    fn in_order(&self) -> bool {
+        match (self.reads, self.writes.len(), self.updates) {
+            (_, 0, 0) | (0, 1, 0) | (0, 0, _) => true,
+            (0, _, 0) => {
+                let mut taken = BTreeSet::new();
+                self.writes
+                    .iter()
+                    .all(|place| place.as_ref().is_some_and(|place| taken.insert(place)))
+            }
+            _ => false,
+        }
+    }
+}
+
+/// The memory `pointer` points into and its indices there, where every
+/// index is a constant; none else.
+fn place(module: &Module, pointer: Value) -> Option<Place> {
+    let Value::Instruction(at) = pointer else {
+        return None;
+    };
+    let Op::Element(_, memory, indices) = &module.instructions[at as usize].op else {
+        return None;
+    };
+    let indices = indices
+        .iter()
+        .map(|&index| module.int_value(index))
+        .collect::<Option<Vec<_>>>()?;
+    Some((*memory, indices))
+}
+
+/// The instructions of `module` whose results an instruction that matters,
+/// or the way out of a block, reads.
+fn results_read(module: &Module, graph: &Graph) -> BTreeSet<u32> {
+    let live = module.live();
+    let mut read = BTreeSet::new();
+    for &block in &graph.order {
+        for &at in &module.blocks[block].instructions {
+            if live.get(at as usize).copied().unwrap_or(false) {
+                module.instructions[at as usize]
+                    .op
+                    .for_each_operand(|value| {
+                        if let Value::Instruction(of) = value {
+                            read.insert(of);
+                        }
+                    });
+            }
+        }
+        if let Some(Terminator::Branch(value, ..) | Terminator::Switch(value, ..)) =
+            &module.blocks[block].terminator
+            && let Value::Instruction(of) = value
+        {
+            read.insert(*of);
+        }
+    }
+    read
 }
 
 /// The instructions that start the entry block of a paired module, with the
