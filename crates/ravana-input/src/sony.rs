@@ -201,7 +201,8 @@ fn crc32(parts: &[&[u8]]) -> u32 {
 }
 
 /// What an output report sets: the heavy motor, the light one, 0 to 255,
-/// and the light bar's colour when it changes.
+/// the light bar's colour when it changes, and on a DualSense the
+/// triggers' effects, all 0 for none.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 struct Output {
     /// The heavy motor.
@@ -210,6 +211,22 @@ struct Output {
     light: u8,
     /// The light bar's red, green and blue.
     colour: Option<[u8; 3]>,
+    /// The left trigger's effect.
+    left: [u8; 11],
+    /// The right trigger's effect.
+    right: [u8; 11],
+}
+
+/// A trigger's effect as the pad is sent it: its release where there is
+/// none.
+fn armed(effect: [u8; 11]) -> [u8; 11] {
+    if effect[0] == 0 {
+        let mut release = [0_u8; 11];
+        release[0] = 0x05;
+        release
+    } else {
+        effect
+    }
 }
 
 /// The output report of `model` setting `output`, sent over Bluetooth when
@@ -234,9 +251,11 @@ fn report_for(model: Model, wireless: bool, length: usize, output: Output) -> Ve
     report[..head.len()].copy_from_slice(head);
     match model {
         Model::DualSense => {
-            report[start] = 0x03;
+            report[start] = 0x0F;
             report[start + 2] = output.light;
             report[start + 3] = output.heavy;
+            report[start + 10..start + 21].copy_from_slice(&armed(output.right));
+            report[start + 21..start + 32].copy_from_slice(&armed(output.left));
             if let Some(colour) = output.colour {
                 report[start + 1] |= 0x04;
                 report[start + 38] |= 0x02;
@@ -537,22 +556,21 @@ mod hid {
     /// the light bar with the first; then stops its motors and forgets it.
     fn read(path: &str, opened: &Opened) {
         let wireless = wireless_path(path);
-        let mut sent: Option<(u8, u8)> = None;
+        let mut sent: Option<((u8, u8), u64)> = None;
         let mut report = vec![0_u8; 1_024];
         loop {
-            let wanted = motors();
+            let (asked, changes) = crate::triggers::asked();
+            let wanted = (motors(), changes);
             if sent != Some(wanted) {
-                let colour = sent.is_none().then_some(LIGHT_BAR);
-                let (heavy, light) = wanted;
-                write(
-                    opened,
-                    wireless,
-                    Output {
-                        heavy,
-                        light,
-                        colour,
-                    },
-                );
+                let ((heavy, light), _) = wanted;
+                let output = Output {
+                    heavy,
+                    light,
+                    colour: Some(asked.colour.unwrap_or(LIGHT_BAR)),
+                    left: asked.left,
+                    right: asked.right,
+                };
+                write(opened, wireless, output);
                 sent = Some(wanted);
             }
             let mut length = 0_u32;
@@ -701,15 +719,18 @@ mod tests {
             heavy: 0x20,
             light: 0x10,
             colour: Some([1, 2, 3]),
+            ..Output::default()
         };
         let four = report_for(Model::DualShock4, false, 32, output);
         assert_eq!(&four[..9], &[0x05, 0x03, 0, 0, 0x10, 0x20, 1, 2, 3]);
         let sense = report_for(Model::DualSense, false, 48, output);
-        assert_eq!(&sense[..5], &[0x02, 0x03, 0x04, 0x10, 0x20]);
+        assert_eq!(&sense[..5], &[0x02, 0x0F, 0x04, 0x10, 0x20]);
+        assert_eq!(sense[11], 0x05);
+        assert_eq!(sense[22], 0x05);
         assert_eq!(&sense[45..48], &[1, 2, 3]);
         let air = report_for(Model::DualSense, true, 547, output);
         assert_eq!(air.len(), 547);
-        assert_eq!(&air[..7], &[0x31, 0x00, 0x10, 0x03, 0x04, 0x10, 0x20]);
+        assert_eq!(&air[..7], &[0x31, 0x00, 0x10, 0x0F, 0x04, 0x10, 0x20]);
         let crc = crc32(&[&[0xA2], &air[..74]]);
         assert_eq!(&air[74..78], &crc.to_le_bytes());
         let blue = Output {
