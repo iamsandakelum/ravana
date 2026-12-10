@@ -142,4 +142,18 @@ mod tests {
             );
         }
     }
+
+    /// Holding the aim on a person, the pad's A that talks shows Left
+    /// Shift, its first key, as it did with sprint on A, and Y stays on F.
+    #[test]
+    fn aiming_talks_on_a_key() {
+        let table = Table::build(&Controls::default()).unwrap();
+        let aiming = Stack::Base(Layer::Aiming, None);
+        let names = |number: i32| {
+            keys(&table, aiming, number, None)
+                .map(|keys| keys.iter().map(|key| key.name()).collect::<Vec<_>>())
+        };
+        assert_eq!(names(30), Some(vec!["LShift"]));
+        assert_eq!(names(33), Some(vec!["F"]));
+    }
 }

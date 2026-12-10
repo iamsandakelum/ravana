@@ -209,6 +209,7 @@ impl Table {
                 .map(|action| keys_of(layer, action, &controls.changes, &actions, &layers))
                 .collect();
             yield_defaults(layer, own, &mut found, &mut taken);
+            yield_inherited(layer, own, &controls.changes, &mut found);
             let mut keys: Vec<Vec<Key>> = found
                 .iter()
                 .map(|keys| keys.iter().map(|(key, _)| *key).collect())
@@ -567,6 +568,40 @@ fn keys_of(
             Some(keys.iter().copied().zip(given.iter().copied()).collect())
         })
         .unwrap_or_default()
+}
+
+/// Takes off the keys each action of `layer`, among `actions`, inherits
+/// those that another of its actions has of its own, from the file's
+/// `changes` or the layer's defaults: a situation's own keys win over those
+/// it takes from its parent.
+fn yield_inherited(
+    layer: Layer,
+    actions: &[Action],
+    changes: &[Change],
+    found: &mut [Vec<(Key, bool)>],
+) {
+    let owned: Vec<bool> = actions
+        .iter()
+        .map(|action| {
+            changes
+                .iter()
+                .any(|change| change.layer == layer && change.action == action.name)
+                || defaults::of(layer)
+                    .iter()
+                    .any(|(name, _)| *name == action.name)
+        })
+        .collect();
+    let claimed: Vec<Key> = found
+        .iter()
+        .zip(&owned)
+        .filter(|(_, own)| **own)
+        .flat_map(|(keys, _)| keys.iter().map(|(key, _)| *key))
+        .collect();
+    for (keys, own) in found.iter_mut().zip(&owned) {
+        if !own {
+            keys.retain(|(key, _)| !claimed.contains(key));
+        }
+    }
 }
 
 /// Takes each key the file gives an action of `layer`, among `actions`,

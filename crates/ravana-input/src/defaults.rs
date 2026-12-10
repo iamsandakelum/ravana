@@ -62,8 +62,11 @@ const ON_FOOT: &[(&str, &[&str])] = &[
     ("walk", &["B"]),
 ];
 
-/// Aiming, as the game says: G throws, the wheel zooms the scope.
+/// Aiming, as the game says: G throws, the wheel zooms the scope, and in
+/// the layouts that leave A free while aiming, Left Shift or E talks to the
+/// person held in the aim.
 const AIMING: &[(&str, &[&str])] = &[
+    ("talk", &["LShift", "E"]),
     ("quick_throw", &["G"]),
     ("detonate", &["Right"]),
     ("zoom_in", &["WheelUp", "Up"]),

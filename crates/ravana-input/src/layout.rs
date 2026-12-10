@@ -497,7 +497,7 @@ const EXPERIMENTAL_ON_FOOT_AIM: &[Cell] = &[
     cell(Place::Y, Some("QUICK_SWAP"), None),
     cell(Place::X, Some("MELEE"), None),
     cell(Place::B, Some("DUCK_AIM"), None),
-    cell(Place::A, None, None),
+    cell(Place::A, Some("TALK"), None),
     cell(Place::RightStickPress, Some("ACCURATE_AIM"), None),
     cell(Place::RightStick, Some("LOOK"), None),
 ];
@@ -680,7 +680,7 @@ const LEFT_HANDED_ON_FOOT_AIM: &[Cell] = &[
     cell(Place::Y, Some("QUICK_SWAP"), None),
     cell(Place::X, Some("MELEE"), None),
     cell(Place::B, Some("DUCK_AIM"), None),
-    cell(Place::A, None, None),
+    cell(Place::A, Some("TALK"), None),
     cell(Place::LeftStickPress, Some("ACCURATE_AIM"), None),
     cell(Place::LeftStick, Some("LOOK"), None),
 ];

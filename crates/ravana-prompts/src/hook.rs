@@ -446,8 +446,9 @@ unsafe extern "system" fn bind_icon(widget: u64, slot: u64, icon: u64) -> u64 {
 }
 
 /// The hash of the game input a prompt's text token names: `INPUT_` and a
-/// name, or `INPUTHC_` and the hash in hexadecimal, after any `~` and
-/// before any `|`, `~` or the text's end; `None` for any other token.
+/// name, or `INPUTHC_` and the hash in hexadecimal, with or without `0x`,
+/// after any `~` and before any `|`, `~` or the text's end; `None` for any
+/// other token.
 pub(crate) fn token_input(token: &[u8]) -> Option<u32> {
     let token = token.strip_prefix(b"~").unwrap_or(token);
     let end = token
@@ -456,6 +457,10 @@ pub(crate) fn token_input(token: &[u8]) -> Option<u32> {
         .unwrap_or(token.len());
     let name = std::str::from_utf8(token.get(..end)?).ok()?;
     if let Some(hex) = name.strip_prefix("INPUTHC_") {
+        let hex = hex
+            .strip_prefix("0x")
+            .or_else(|| hex.strip_prefix("0X"))
+            .unwrap_or(hex);
         return u32::from_str_radix(hex, 16).ok();
     }
     name.starts_with("INPUT_").then(|| name_hash(name))
@@ -802,6 +807,10 @@ mod tests {
         assert_eq!(token_input(b"INPUT_ENTER\0rest"), enter);
         assert_eq!(token_input(b"INPUTHC_CEFD9220"), Some(0xCEFD_9220));
         assert_eq!(token_input(b"~INPUTHC_cefd9220|Hint~"), Some(0xCEFD_9220));
+        assert_eq!(
+            token_input(b"INPUTHC_0xf8982f00|PromptStyle=2"),
+            Some(0xF898_2F00)
+        );
         for other in [
             &b"BLIP_GARAGE"[..],
             b"ACTION_ENTER",

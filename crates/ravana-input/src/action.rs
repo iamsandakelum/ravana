@@ -287,6 +287,7 @@ pub fn named(game: &str) -> Option<&'static str> {
         "JUMP" => "jump",
         "MELEE" | "MELEE_ATTACK" => "melee",
         "SPRINT" => "sprint",
+        "TALK" => "talk",
         "LOOK_BEHIND" => "look_behind",
         "SCOPE_ZOOM_IN" => "zoom_in",
         "SCOPE_ZOOM_OUT" => "zoom_out",
