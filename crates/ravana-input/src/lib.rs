@@ -37,6 +37,7 @@ mod raw;
 pub mod settings;
 mod sony;
 pub mod trace;
+pub mod triggers;
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};

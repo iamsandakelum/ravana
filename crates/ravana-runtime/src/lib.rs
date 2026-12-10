@@ -36,6 +36,7 @@ mod lock;
 mod map;
 mod notices;
 mod output;
+mod pad_effects;
 mod pager;
 mod phases;
 mod private;
@@ -421,6 +422,7 @@ fn install_hooks(base: usize) -> Result<(), String> {
     copy_back::install(base, BUILD.get());
     camera::install(base, BUILD.get());
     map::install(base, BUILD.get());
+    pad_effects::install(base, BUILD.get());
     views::install(base, BUILD.get());
     graph::install(base, BUILD.get());
     shape::install(base, BUILD.get());
