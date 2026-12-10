@@ -97,8 +97,9 @@ fn hosts() -> Vec<Host> {
     hosts
 }
 
-/// The launcher's settings, an estimate of `share` and reflections of
-/// `reflected`.
+/// Settings of an estimate of `share` and reflections of `reflected`, the
+/// haze held under 1.5 times the light around as `RAVANA_AMBIENT_AIR=1.5`
+/// asks.
 fn settings(share: f32, reflected: Option<Reflected>) -> Settings {
     Settings {
         amount: Amount::Estimate(share),

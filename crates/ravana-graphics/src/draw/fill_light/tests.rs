@@ -21,8 +21,8 @@ use super::passes::{
 use super::{ALPHA_LAYER_RAYS, SHADE_UNSET, filled_by, read_shade, rows_described};
 use super::{
     Amount, FLOOR_MOST, Gloss, Known, Left, OPAQUE_LAYER, Program, Reflected, Settings, Targets,
-    counted, layer, layer_names, plan, program_among, read_amount, read_creases, read_floor,
-    read_haze, read_reflected, under_fallback,
+    counted, haze_ceiling, layer, layer_names, plan, program_among, read_amount, read_creases,
+    read_floor, read_haze, read_reflected, under_fallback,
 };
 use crate::descriptor::view::TitleView;
 use crate::list::state::Root;
@@ -46,7 +46,8 @@ fn known() -> Known {
     }
 }
 
-/// Settings asking for `amount` and `reflected`, the rest as the
+/// Settings asking for `amount` and `reflected`, the haze held under 1.5
+/// times the light around as `RAVANA_AMBIENT_AIR=1.5` asks, the rest as the
 /// launcher leaves them.
 fn asking(amount: Amount, reflected: Option<Reflected>) -> Settings {
     Settings {
@@ -117,10 +118,13 @@ fn reads_the_reflections() {
     assert_eq!(read_reflected("0.7,some").map(|asked| asked.sky), Some(0.0));
 }
 
-/// The haze takes a ceiling above zero or none; the creases keep 1 and
-/// 0.6 metres where a part is missing or no number.
+/// The haze takes a ceiling above zero or none, none where the switch is
+/// unset; the creases keep 1 and 0.6 metres where a part is missing or no
+/// number.
 #[test]
 fn reads_haze_and_creases() {
+    assert!(haze_ceiling(None).abs() < f32::EPSILON);
+    assert!((haze_ceiling(Some("1.5")) - 1.5).abs() < f32::EPSILON);
     assert!((read_haze("2.5") - 2.5).abs() < f32::EPSILON);
     assert!(read_haze("-1").abs() < f32::EPSILON);
     assert!(read_haze("nan").abs() < f32::EPSILON);
@@ -203,6 +207,11 @@ fn plans_what_each_program_gets() {
         ..estimate
     };
     assert_eq!(plan(Program::Haze, &no_haze, true), Err(Left::Haze));
+    let unset = Settings {
+        haze: haze_ceiling(None),
+        ..estimate
+    };
+    assert_eq!(plan(Program::Haze, &unset, true), Err(Left::Haze));
     let nothing = asking(Amount::Off, None);
     assert!(!nothing.asked() && estimate.asked() && only_mirrors.asked());
     assert_eq!(plan(Program::Emitted, &nothing, true), Err(Left::Unasked));

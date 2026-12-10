@@ -60,7 +60,9 @@
 //! light visible surfaces send out, after which the frame's light is
 //! sampled; the last pass over the light the air scatters, which without
 //! rays fills a room's air with the sky's light too, a dull orange haze
-//! indoors at dusk, held under `RAVANA_AMBIENT_AIR` times the light around;
+//! indoors at dusk, held under `RAVANA_AMBIENT_AIR` times the light around
+//! where it is set, unset leaving the air's light, which smoke and other
+//! particles are drawn with too, as the game makes it;
 //! and the miss program of the reflection rays, whose rays of opaque and
 //! alpha surfaces get `RAVANA_AMBIENT_SPECULAR` of a stand-in in place of
 //! the sky's cube maps, before the screen-space resolve writes what it
@@ -428,6 +430,12 @@ pub fn read_haze(text: &str) -> f32 {
     above_zero(text).unwrap_or(0.0)
 }
 
+/// The haze ceiling `RAVANA_AMBIENT_AIR` gives as `text`: none, as the
+/// launcher leaves it, is 0, the haze as the title made it.
+pub fn haze_ceiling(text: Option<&str>) -> f32 {
+    text.map_or(0.0, read_haze)
+}
+
 /// The floor `text` gives: a finite number above zero, no higher than
 /// [`FLOOR_MOST`]; else 0, no floor.
 pub fn read_floor(text: &str) -> f32 {
@@ -545,7 +553,7 @@ impl Settings {
         Self {
             amount: AMOUNT.get().map_or(Amount::Off, read_amount),
             reflected: REFLECTED.get().and_then(read_reflected),
-            haze: HAZE.get().map_or(0.0, read_haze),
+            haze: haze_ceiling(HAZE.get()),
             creases: CREASES.get().map_or(CREASES_UNSET, read_creases),
             floor: FLOOR.get().map_or(0.0, read_floor),
             own_only: OWN_ONLY.on(),
