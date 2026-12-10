@@ -189,7 +189,8 @@ const MOST_SITES: usize = 40;
 /// memory, and what none of these names, with the title's alias pool's
 /// size beside its copies; then the alias pool's copies made while
 /// counting beside the title memory they stand for, and the buffers of
-/// allotments by how full they are; then what holds the blocks' pieces,
+/// allotments by how full they are; then the fed heap's tiles used, as
+/// `super::feed::used` counts them; then what holds the blocks' pieces,
 /// by pool, and where levels only the card holds lie. Nothing unless each
 /// site is told.
 pub fn tell(card: (u64, u64)) {
@@ -214,6 +215,9 @@ pub fn tell(card: (u64, u64)) {
     let (aliases, alias_bytes, alias_covered) = super::owned::counted();
     let (holders, holder_bytes, allotted, empty, filled) = super::allotted::holders_filled();
     tracing::info!(target: "d3d12", alias_copies = aliases, alias_copies_mib = mib(alias_bytes), alias_title_mib = mib(alias_covered), allotment_buffers = holders, allotment_buffers_mib = mib(holder_bytes), allotments_mib = mib(allotted), empty_buffers = empty, under_tenth = filled[0], under_quarter = filled[1], under_half = filled[2], under_three_quarters = filled[3], fuller = filled[4], "the alias pool's copies beside the title memory they stand for, and the buffers of allotments by how full they are (RAVANA_CARD_LEDGER)");
+    if let Some([heap, stated, filled, cards, used]) = super::feed::used() {
+        tracing::info!(target: "d3d12", heap_mib = mib(heap), stated_mib = mib(stated), filled_mib = mib(filled), cards_own_mib = mib(cards), used_mib = mib(used), never_used_mib = mib(heap.saturating_sub(used)), "the fed graphics heap's 64 KiB tiles the title stated written since the start, holding bytes at the first fill, or only the card writes, and all of them (RAVANA_CARD_LEDGER)");
+    }
     let now = crate::resource::room::now_ms();
     let frame = crate::queue::presents();
     let holders =
