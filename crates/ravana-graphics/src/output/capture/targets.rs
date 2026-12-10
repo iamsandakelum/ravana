@@ -183,6 +183,10 @@ pub fn record(device: &ID3D12Device, list: &ID3D12GraphicsCommandList, number: u
     write_ops(number);
     let mut copies = Vec::with_capacity(taken.len());
     for (order, (_, copy, first, writer)) in taken.iter().enumerate() {
+        let site = crate::resource::shared::Refusal::Capture;
+        if crate::resource::shared::refuses(copy, site) {
+            continue;
+        }
         let state = D3D12_RESOURCE_STATES(copy.state().cast_signed());
         let format = copy.format();
         let (there, back) =

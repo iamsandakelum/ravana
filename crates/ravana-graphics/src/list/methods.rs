@@ -14,7 +14,7 @@ use super::object::{
     wait_64, write_32, write_64,
 };
 use super::query::resolve;
-use super::record::{clear_depth, clear_target, set_heaps};
+use super::record::{clear_depth, clear_target, discard_resource, set_heaps};
 use super::record::{
     set_blend_factor, set_depth_bounds, set_scissors, set_stencil_reference, set_topology,
     set_viewports,
@@ -105,8 +105,9 @@ pub mod slot {
     pub const CLEAR_UNORDERED_INTEGERS: usize = 53;
     /// `ClearUnorderedAccessViewFloat`.
     pub const CLEAR_UNORDERED_FLOATS: usize = 54;
-    /// `DiscardResource`, which does nothing: what a discard leaves is
-    /// undefined, and what the resource held is as good as any.
+    /// `DiscardResource`, which does nothing but for a copy in the alias
+    /// pool's heaps (`super::record::discard_resource`): what a discard
+    /// leaves is undefined, and what the resource held is as good as any.
     pub const DISCARD_RESOURCE: usize = 55;
     /// `SetComputeRootSignature`.
     pub const SET_COMPUTE_ROOT_SIGNATURE: usize = 33;
@@ -259,7 +260,7 @@ const fn list(newer: bool) -> [*const (); SLOTS] {
     slots[slot::CLEAR_TARGET] = clear_target as *const ();
     slots[slot::CLEAR_UNORDERED_INTEGERS] = clear_integers as *const ();
     slots[slot::CLEAR_UNORDERED_FLOATS] = clear_floats as *const ();
-    slots[slot::DISCARD_RESOURCE] = nothing as *const ();
+    slots[slot::DISCARD_RESOURCE] = discard_resource as *const ();
     slots[slot::SET_COMPUTE_ROOT_SIGNATURE] = nothing as *const ();
     slots[slot::SET_GRAPHICS_ROOT_SIGNATURE] = nothing as *const ();
     slots[in_layout(slot::DEPTH_BOUNDS, newer)] = set_depth_bounds as *const ();

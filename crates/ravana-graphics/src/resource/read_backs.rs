@@ -514,6 +514,9 @@ pub fn record(list: &ID3D12GraphicsCommandList, behind: &[Behind]) {
     use crate::list::barrier::laid;
     for texture in behind {
         let (copy, kept) = (&texture.copy, &texture.kept);
+        if super::shared::refuses(copy, super::shared::Refusal::ReadBack) {
+            continue;
+        }
         let (there, back) = laid::bracket(copy, laid::ACCESS_COPY_SOURCE);
         let state = copy.state();
         let moves = !copy.by_title() && state != COPY_SOURCE;

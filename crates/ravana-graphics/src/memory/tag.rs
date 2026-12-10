@@ -7,7 +7,7 @@
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
+use windows::Win32::Graphics::Direct3D12::ID3D12Object;
 use windows::core::{GUID, HRESULT, IUnknown, Interface};
 
 /// What a tag runs when it goes.
@@ -96,10 +96,11 @@ unsafe extern "system" fn release(this: *mut c_void) -> u32 {
     left
 }
 
-/// Makes `object` run `then` once the last reference to it goes, through
-/// a tag set as its private data under `key`: whether the object took the
-/// tag, `then` dropped unrun when it did not.
-pub fn hold(object: &ID3D12Resource, key: &GUID, then: Then) -> bool {
+/// Makes `object`, a resource, heap or other object of the device, run
+/// `then` once the last reference to it goes, through a tag set as its
+/// private data under `key`: whether the object took the tag, `then`
+/// dropped unrun when it did not.
+pub fn hold(object: &ID3D12Object, key: &GUID, then: Then) -> bool {
     let made = Box::into_raw(Box::new(Tag {
         methods: &METHODS,
         references: AtomicU32::new(1),

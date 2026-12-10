@@ -223,6 +223,36 @@ pub fn placeable(host: &Host, size: u64) -> Option<(Buffer, bool)> {
     Some((buffer, false))
 }
 
+/// A buffer that shaders read and write, of `size` bytes placed at
+/// `offset` in `heap`, the card's own memory on `host`, as the alias pool's
+/// shared heaps hold them (`crate::resource::shared`): no residency call,
+/// ledger entry or room of its own, its heap having taken them. None when
+/// the device refuses it, and the run ended when it refused for a lost
+/// device.
+pub fn placed_in(host: &Host, heap: &ID3D12Heap, offset: u64, size: u64) -> Option<Buffer> {
+    let kind = Kind::Unordered;
+    let (_, flags, state) = kind.shape();
+    let description = description(size, flags);
+    let mut made: Option<ID3D12Resource> = None;
+    let created = unsafe {
+        host.device().CreatePlacedResource(
+            heap,
+            offset,
+            &raw const description,
+            state,
+            None,
+            &raw mut made,
+        )
+    };
+    let Some(resource) = made.filter(|_| created.is_ok()) else {
+        crate::failure::if_lost(|| {
+            format!("placing a buffer of {size} bytes in the alias pool's heap")
+        });
+        return None;
+    };
+    finish(resource, kind, size)
+}
+
 /// A buffer as [`make`] makes it for lists sent after it alone, never
 /// named in a descriptor heap: unless `RAVANA_PLACED_BUFFERS=0` cut from a
 /// kept heap where it can be, as [`cut`] cuts it, else committed and

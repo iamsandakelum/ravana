@@ -435,6 +435,29 @@ pub fn pages_shown<S: BuildHasher>(
     unshown
 }
 
+/// Adds to `out` the section bytes `[at, at + len)` shows, a run for each
+/// 64 KiB page it touches that a view shows: the section, and the offsets
+/// in it of the run's first byte and of the byte past its last; the bytes
+/// of the range no view shows.
+pub fn sections_shown(at: usize, len: usize, out: &mut Vec<(u64, u64, u64)>) -> usize {
+    let hold = read();
+    let end = at.saturating_add(len);
+    let mut unshown = 0;
+    let mut from = at;
+    while from < end {
+        let next = (from - from % BLOCK).saturating_add(BLOCK).min(end);
+        match hold.as_ref().and_then(|book| view_at(book, from)) {
+            Some((start, view)) => {
+                let offset = view.offset + (from - start) as u64;
+                out.push((view.section, offset, offset + (next - from) as u64));
+            }
+            None => unshown += next - from,
+        }
+        from = next;
+    }
+    unshown
+}
+
 /// Whether section `id` was made committed; `None` when unknown.
 pub fn committed(id: u64) -> Option<bool> {
     read()

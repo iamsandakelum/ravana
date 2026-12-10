@@ -974,6 +974,8 @@ impl HostList {
     /// bound, [`HostList::twins_written`]. A 24-bit depth plane's twin,
     /// which no copy moves, is drawn into the plane before the list's next
     /// draw or dispatch, [`HostList::give_twins_back`], or at its close.
+    /// The twins of a depth copy the title's barriers lay out, one in the
+    /// alias pool's heaps at level 1, follow those barriers instead.
     fn keep_in_step(&mut self, copy: &Arc<PcTexture>, wanted: u32) {
         if crate::list::barrier::with_layouts() {
             return;
@@ -985,6 +987,9 @@ impl HostList {
         } else {
             return;
         };
+        if depth.laid().is_some() {
+            return;
+        }
         if write {
             self.moves = self.moves.wrapping_add(1);
         }
@@ -1303,6 +1308,9 @@ impl HostList {
             return;
         }
         let now = self.layout_now(copy);
+        if copy.shared() && now == crate::list::barrier::layouts::UNDEFINED {
+            crate::resource::shared::used_given_up();
+        }
         let whole = crate::list::barrier::layouts::WHOLE;
         let Some([there, back]) = crate::list::barrier::laid::around(copy, whole, now, access)
         else {
@@ -1337,6 +1345,84 @@ impl HostList {
                 written: false,
             });
         }
+    }
+
+    /// Whether `copy`, a copy in the alias pool's heaps, is given up where
+    /// the list has got to: the last barrier of the list naming it left it
+    /// in no layout, or with none, the lists submitted so far leave any of
+    /// its subresources in none.
+    pub fn given_up(&self, copy: &Arc<PcTexture>) -> bool {
+        if !copy.shared() {
+            return false;
+        }
+        let undefined = crate::list::barrier::layouts::UNDEFINED;
+        if let Some(lay) = self
+            .laid
+            .iter()
+            .rev()
+            .find(|lay| Arc::ptr_eq(&lay.copy, copy))
+        {
+            return lay.layout[1] == undefined;
+        }
+        copy.laid().is_some_and(|kept| {
+            kept.lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .ranges()
+                .iter()
+                .any(|&(_, layout)| layout == undefined)
+        })
+    }
+
+    /// Discards the subresources `ranges` of `copy`, a copy in the alias
+    /// pool's heaps, for a discard of the title's: each taken from no
+    /// layout to the one it has where the list has got to, with the discard
+    /// flag, so its compression starts afresh rather than from what another
+    /// copy left; nothing for one in no layout, which the title's barrier
+    /// taking it into use discards.
+    pub fn discard(&mut self, copy: &Arc<PcTexture>, ranges: &[[u32; 6]]) {
+        let undefined = crate::list::barrier::layouts::UNDEFINED;
+        let barriers: Vec<_> = ranges
+            .iter()
+            .map(|&range| (range, self.layout_of(copy, range)))
+            .filter(|&(_, layout)| layout != undefined)
+            .map(|(range, layout)| crate::list::barrier::laid::discarded(copy, range, layout))
+            .collect();
+        if barriers.is_empty() {
+            return;
+        }
+        crate::list::barrier::laid::record_textures(counted(&self.list, &self.uses), &barriers);
+        crate::resource::shared::title_discard();
+        self.worked = true;
+        for barrier in barriers {
+            self.laid.push(Lay {
+                copy: Arc::clone(copy),
+                range: barrier.range,
+                layout: barrier.layout,
+                written: false,
+            });
+        }
+    }
+
+    /// The layout the subresources `range` of the laid copy `copy` have
+    /// where the list has got to: the one its last barrier naming them, or
+    /// the whole copy, left them in, else the one the lists submitted so
+    /// far leave them in, the common layout where they differ.
+    fn layout_of(&self, copy: &Arc<PcTexture>, range: [u32; 6]) -> u32 {
+        let whole = crate::list::barrier::layouts::WHOLE;
+        if let Some(lay) =
+            self.laid.iter().rev().find(|lay| {
+                Arc::ptr_eq(&lay.copy, copy) && (lay.range == range || lay.range == whole)
+            })
+        {
+            return lay.layout[1];
+        }
+        copy.laid()
+            .and_then(|kept| {
+                kept.lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .layout_of(range)
+            })
+            .unwrap_or(crate::list::barrier::layouts::COMMON)
     }
 
     /// The layout the whole of the laid copy `copy` has where the list has
@@ -1379,6 +1465,9 @@ impl HostList {
                 && was != before
             {
                 crate::list::barrier::laid::disagreed(&lay.copy, lay.range, before, was);
+                if lay.copy.shared() && was == crate::list::barrier::layouts::UNDEFINED {
+                    crate::resource::shared::touched_given_up();
+                }
             }
             kept.stated(lay.range, lay.layout[1]);
         }

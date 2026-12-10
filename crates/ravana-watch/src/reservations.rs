@@ -152,11 +152,17 @@ impl Kept {
     }
 
     /// The flags and the protection of the smallest one holding all of
-    /// `[at, end)`, the first noted among the smallest: classes looked at
-    /// from the smallest that can hold the range, each from the lowest
-    /// start that reaches its end, up to `at`, so the first class with one
-    /// holds the smallest.
+    /// `[at, end)`, the first noted among the smallest.
     fn holding(&self, at: usize, end: usize) -> Option<(u64, u32)> {
+        self.holder(at, end)
+            .map(|holder| (holder.flags, holder.protect))
+    }
+
+    /// The smallest one holding all of `[at, end)`, the first noted among
+    /// the smallest: classes looked at from the smallest that can hold the
+    /// range, each from the lowest start that reaches its end, up to `at`,
+    /// so the first class with one holds the smallest.
+    fn holder(&self, at: usize, end: usize) -> Option<Holder> {
         let least = class_of(end.saturating_sub(at));
         for class in classes_in(self.filled & (u64::MAX << least)) {
             let low = end.saturating_sub(widest(class));
@@ -169,12 +175,35 @@ impl Kept {
                 .range((low, 0)..=(at, u64::MAX))
                 .filter(|&(_, &(stop, ..))| end <= stop)
                 .min_by_key(|&(&(start, turn), &(stop, ..))| (stop - start, turn));
-            if let Some((_, &(_, flags, protect))) = found {
-                return Some((flags, protect));
+            if let Some((&(start, turn), &(stop, flags, protect))) = found {
+                return Some(Holder {
+                    start,
+                    end: stop,
+                    turn,
+                    flags,
+                    protect,
+                });
             }
         }
         None
     }
+}
+
+/// A reservation of the game's: its range, its turn among those noted,
+/// which one made again over the same range after a free does not share,
+/// and the flags and protection the game asked for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Holder {
+    /// Its first byte.
+    pub start: usize,
+    /// The byte past its end.
+    pub end: usize,
+    /// Its turn among those noted.
+    pub turn: u64,
+    /// The flags the game asked for.
+    pub flags: u64,
+    /// The protection the game asked for.
+    pub protect: u32,
 }
 
 /// Notes the reservation `[at, at + len)` made with `flags` and the
@@ -251,10 +280,48 @@ pub fn holding(at: usize, len: usize) -> Option<(u64, u32)> {
         .holding(at, end)
 }
 
+/// The smallest reservation holding all of `[at, at + len)`, a length of
+/// 0 taken as 1, when one does; of the smallest, the first noted.
+pub fn holder(at: usize, len: usize) -> Option<Holder> {
+    let end = at.saturating_add(len.max(1));
+    RESERVATIONS
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .holder(at, end)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{Kept, holding, in_committed_heap, with_flags};
+    use super::{Kept, holder, holding, in_committed_heap, with_flags};
     use crate::notices::{committed_heap, freed, reserved};
+
+    /// The holder of a range is the smallest reservation around it, with
+    /// its own range, flags and protection; the same range reserved again
+    /// after a free takes a new turn, and noted again unfreed keeps it.
+    #[test]
+    fn holders_tell_their_range_and_turn() {
+        let base = 0x7B_0000_0000;
+        let size = 1 << 22;
+        reserved(base, size, (0x23, 0x2404));
+        reserved(base + size / 4, size / 4, (0x23, 0x2004));
+        let first = holder(base + 8, 16).unwrap();
+        assert_eq!(
+            (first.start, first.end, first.flags, first.protect),
+            (base, base + size, 0x23, 0x2404)
+        );
+        let inner = holder(base + size / 4, 1).unwrap();
+        assert_eq!((inner.start, inner.end), (base + size / 4, base + size / 2));
+        reserved(base, size, (0x23, 0x2404));
+        assert_eq!(holder(base, 0), Some(first));
+        freed(base, 0);
+        reserved(base, size, (0x23, 0x2404));
+        let again = holder(base, size).unwrap();
+        assert_eq!((again.start, again.end), (first.start, first.end));
+        assert_ne!(again.turn, first.turn);
+        freed(base + size / 4, size / 4);
+        freed(base, size);
+        assert_eq!(holder(base, 1), None);
+    }
 
     /// A reservation as a list of them in the order noted holds it: its
     /// first byte, the byte past its end, its flags and protection.

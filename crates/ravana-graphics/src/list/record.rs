@@ -29,6 +29,64 @@ use crate::descriptor::write::{TargetRecord, target_record};
 use crate::object::Object;
 use crate::resource::targets::{DEPTH_WRITE, target_view};
 
+/// `D3D12_DISCARD_REGION`: the rectangles, and the subresources from the
+/// first.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct DiscardRegion {
+    /// How many rectangles.
+    pub rectangles: u32,
+    /// The rectangles.
+    pub rectangle_list: usize,
+    /// The first subresource.
+    pub first: u32,
+    /// How many subresources.
+    pub count: u32,
+}
+
+/// `DiscardResource(resource, region)`: nothing, as what a discard leaves
+/// is undefined and what the resource held is as good as any, but for a
+/// copy in the alias pool's heaps (`crate::resource::shared`), whose memory
+/// another copy may have held: the subresources the region names, or all
+/// of them, taken from no layout to the one they have with the discard
+/// flag, so its compression starts afresh; a region of rectangles discards
+/// nothing.
+///
+/// # Safety
+///
+/// `this` is a live list; `resource` is 0, a live object, or memory that is
+/// no object of Ravana's; `region` is null or a discard region.
+pub unsafe extern "system" fn discard_resource(
+    this: *mut c_void,
+    resource: usize,
+    region: *const DiscardRegion,
+) {
+    let region = (!region.is_null()).then(|| unsafe { region.read_unaligned() });
+    if region.is_some_and(|region| region.rectangles != 0) {
+        return;
+    }
+    let found =
+        unsafe { crate::resource::copies::copy_of(resource, crate::resource::copies::Ask::Peek) };
+    let Some((copy, _)) = found.filter(|(copy, _)| copy.shared()) else {
+        return;
+    };
+    let ranges: Vec<[u32; 6]> = region.map_or_else(
+        || vec![crate::list::barrier::layouts::WHOLE],
+        |region| {
+            (region.first..region.first.saturating_add(region.count))
+                .map(|index| [index, 0, 0, 0, 0, 0])
+                .collect()
+        },
+    );
+    let list = unsafe { Object::<List>::state(this) };
+    let mut fields = list.lock();
+    let Some(pc) = fields.host.as_mut() else {
+        return;
+    };
+    pc.title_call();
+    pc.discard(&copy, &ranges);
+}
+
 /// The most viewports or scissors a call sets.
 pub const MOST_RECTANGLES: usize = 16;
 

@@ -420,10 +420,23 @@ pub unsafe extern "system" fn resource_barrier(
     let length = usize::try_from(count).unwrap_or(0);
     let given = unsafe { std::slice::from_raw_parts(barriers, length) };
     count_call(given);
+    count_shared_aliasing(given);
     let laid = with_layouts();
     let placed = move |this, given: &[TitleBarrier]| unsafe { barriers_now(this, given, laid) };
     unsafe { super::thin::write_copied(this, given, placed) };
     0
+}
+
+/// Counts a call of the title's among whose barriers `given` a legacy
+/// aliasing barrier names a texture of the alias pool whose copy may be
+/// shared (`crate::resource::shared`): Ravana passes no part of it.
+fn count_shared_aliasing(given: &[TitleBarrier]) {
+    let names = crate::resource::shared::names_texture;
+    if given.iter().any(|barrier| {
+        barrier.kind == ALIASING && (names(barrier.resource) || names(barrier.after))
+    }) {
+        crate::resource::shared::aliased();
+    }
 }
 
 /// [`resource_barrier`] applied on the list at `this` with the barriers it
@@ -450,10 +463,40 @@ unsafe fn barriers_now(this: *mut c_void, given: &[TitleBarrier], laid: bool) {
         plan.every_access |= given.iter().any(|barrier| {
             barrier.kind == UNORDERED && unsafe { named(barrier.resource) } == Named::Texture
         });
-    } else if plan.texture && unsafe { move_copies(host, given) } {
-        plan.every_access = true;
+    } else if plan.texture {
+        unsafe { shared_transitions(host, given) };
+        if unsafe { move_copies(host, given) } {
+            plan.every_access = true;
+        }
     }
     record(host, plan);
+}
+
+/// The title's legacy transitions among `barriers` of textures of the
+/// alias pool whose copies its barriers lay out at either level
+/// (`crate::resource::shared`), recorded as [`laid::transitions`] records
+/// them; the rest are left to [`move_copies`], which moves no laid copy.
+///
+/// # Safety
+///
+/// Every resource `barriers` name is 0 or a live resource.
+unsafe fn shared_transitions(host: &mut HostList, barriers: &[TitleBarrier]) {
+    if !crate::resource::shared::on() {
+        return;
+    }
+    let laid_out: Vec<TitleBarrier> = barriers
+        .iter()
+        .filter(|barrier| {
+            barrier.kind == TRANSITION
+                && crate::resource::shared::names_texture(barrier.resource)
+                && unsafe { copies::copy_of(barrier.resource, Ask::Make) }
+                    .is_some_and(|(copy, _)| copy.laid().is_some())
+        })
+        .copied()
+        .collect();
+    if !laid_out.is_empty() {
+        unsafe { laid::transitions(host, &laid_out) };
+    }
 }
 
 /// Moves on `host` the copies of the textures `barriers` transition to
@@ -527,8 +570,15 @@ fn tell_level(host: &crate::host::Host) {
 /// too: asked for, [`layouts::wanted`], on a device that takes enhanced
 /// barriers and makes resources in a layout, `ID3D12Device10`.
 pub fn with_layouts() -> bool {
-    layouts::wanted()
-        && with_scopes()
+    layouts::wanted() && may_lay()
+}
+
+/// Whether copies may be laid out, moved by the title's barriers with their
+/// layouts, at either level: the title's barriers passed with their scopes,
+/// `with_scopes`, on a device that makes resources in a layout,
+/// `ID3D12Device10`.
+pub fn may_lay() -> bool {
+    with_scopes()
         && crate::host::host().is_some_and(|host| {
             *LAID.get_or_init(|| host.device().cast::<ID3D12Device10>().is_ok())
         })
@@ -610,7 +660,7 @@ pub unsafe extern "system" fn barrier_groups(
         unsafe { wait_for_every_access(this) };
         return;
     }
-    if with_layouts() {
+    if with_layouts() || unsafe { names_shared(count, groups) } {
         let (read, entries) = unsafe { scopes::read_whole(count, groups) };
         scopes::counted(&read);
         let kept = read.kept;
@@ -622,6 +672,19 @@ pub unsafe extern "system" fn barrier_groups(
     scopes::counted(&read);
     let passed = |this, kept: &[scopes::Scope]| unsafe { scopes_now(this, kept) };
     unsafe { super::thin::write_copied(this, &read.kept, passed) };
+}
+
+/// Whether a texture entry of the call `(count, groups)` of the title's
+/// names a texture of the alias pool whose copy the title's barriers move
+/// at either level (`crate::resource::shared`), so the call is passed with
+/// its layouts as at level 2.
+///
+/// # Safety
+///
+/// As [`scopes::read`].
+unsafe fn names_shared(count: u32, groups: *const scopes::TitleGroup) -> bool {
+    crate::resource::shared::on()
+        && unsafe { scopes::names(count, groups, crate::resource::shared::names_texture) }
 }
 
 /// A call of the title's, the scopes `kept` of its buffer entries and its
