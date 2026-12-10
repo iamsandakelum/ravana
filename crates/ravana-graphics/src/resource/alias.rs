@@ -12,10 +12,20 @@
 //! the card has run the list, unless `RAVANA_ALIAS_FILLS_KEPT=0`, where
 //! each placed copy keeps a buffer of its own for good: one for every
 //! placed copy ever filled, 59 of them and 114 MiB after 330 s of play.
+//! Where the writer's copy is castable to the placed format
+//! (`super::casts`), the placed views read that copy as it is and nothing
+//! is filled ([`cast_writer`]). Else a list fills a placed copy once, and
+//! again only once it gave the card the writer to write since, as a
+//! draw's target, through an unordered view, or as a copy's, a resolve's
+//! or a clear's destination, unless `RAVANA_ALIAS_FILL_ONCE=0`: a fill
+//! puts the writer back where the list had it, so every later bind of the
+//! placed view, each draw of the tiled lighting's, copied the same texels
+//! again. A writer with a depth side or twins is filled at every read, as
+//! Ravana's own draws between the sides write it too.
 
 use std::collections::HashMap;
 use std::mem::ManuallyDrop;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 
 use ravana_core::switches::{Flag, Rule};
@@ -60,6 +70,38 @@ static BUFFERS: LazyLock<Mutex<HashMap<u64, Buffer>>> =
 /// heaps for its list alone: `RAVANA_ALIAS_FILLS_KEPT`, on unless 0; with
 /// 0 each placed copy keeps a buffer of its own.
 static ALIAS_FILLS_KEPT: Flag = Flag::new("RAVANA_ALIAS_FILLS_KEPT", Rule::OnUnlessZero);
+
+/// Whether a list fills a placed copy from its writer again only once the
+/// card was given the writer to write since its last fill there:
+/// `RAVANA_ALIAS_FILL_ONCE`, on unless 0.
+static ALIAS_FILL_ONCE: Flag = Flag::new("RAVANA_ALIAS_FILL_ONCE", Rule::OnUnlessZero);
+
+#[cfg(test)]
+thread_local! {
+    /// Whether a test on this thread fills once a write whatever the switch
+    /// says; the switch rules with none.
+    pub(crate) static ONCE_TESTED: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Whether a list fills a placed copy once a write of its writer: a
+/// test's choice on its thread, else `RAVANA_ALIAS_FILL_ONCE`.
+fn fill_once() -> bool {
+    #[cfg(test)]
+    if let Some(once) = ONCE_TESTED.get() {
+        return once;
+    }
+    ALIAS_FILL_ONCE.on()
+}
+
+/// The alias fills made since the start, for the tests.
+static FILLS: AtomicU64 = AtomicU64::new(0);
+
+/// The alias fills made since the start.
+#[cfg(test)]
+pub(crate) fn fills_made() -> u64 {
+    FILLS.load(Ordering::Relaxed)
+}
 
 #[cfg(test)]
 thread_local! {
@@ -166,6 +208,26 @@ fn writer_of(address: u64, description: &ResourceDescription) -> Option<Arc<PcTe
         tracing::warn!(target: "d3d12", address = format_args!("{address:#x}"), placed = description.format, written = written.format, "a placed texture at a written texture's address is not its alias");
     }
     None
+}
+
+/// The title object of the writer whose copy the views of the placed
+/// texture at `object`, placed at `address`, read as it is in their own
+/// format: the alias's writer, its copy made now if needed and castable to
+/// the placed texture's format (`super::casts`); none otherwise, the
+/// placed texture then filled from it.
+///
+/// # Safety
+///
+/// `object` is 0, a live object, or memory that is no object of Ravana's.
+pub unsafe fn cast_writer(object: usize, address: u64) -> Option<usize> {
+    let description = unsafe { description_at(object) }?;
+    let writer = *WRITERS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(&address)?;
+    let copy = writer_of(address, &description)?;
+    copy.casts_to(pc_format(description.format))
+        .then_some(writer)
 }
 
 /// The footprints of the first `count` parts of `texture` and the bytes
@@ -294,10 +356,12 @@ fn buffer_for(host: &Host, serial: u64, total: u64) -> Option<Buffer> {
 /// buffer into the placed copy, which the list leaves in copy-dest and
 /// which counts as filled from then on, and the writer put back where the
 /// list had it when that rendered or was written; once in a list while the
-/// writer stays in copy-source. Whether
-/// it was filled so: false for no writer, two textures not alike part for
-/// part, a placed copy still holding only some levels, or no copy or
-/// buffer, and the caller uploads from title memory instead.
+/// writer stays in copy-source, and with `RAVANA_ALIAS_FILL_ONCE` while
+/// the list gave the card nothing to write a writer outside a depth group
+/// since its last fill there. Whether it was filled so: false for no
+/// writer, two textures not alike part for part, a placed copy still
+/// holding only some levels, or no copy or buffer, and the caller uploads
+/// from title memory instead.
 ///
 /// # Safety
 ///
@@ -321,6 +385,11 @@ pub unsafe fn fill(host: &Host, list: &mut HostList, object: usize, address: u64
         return false;
     }
     if list.state_of(&placed).is_some() && list.state_of(&writer) == Some(COPY_SOURCE) {
+        return true;
+    }
+    let grouped =
+        writer.twin().is_some() || writer.plane().is_some() || writer.depth_of().is_some();
+    if !grouped && fill_once() && list.alias_filled(placed.serial(), &writer) {
         return true;
     }
     let slices = if description.dimension == 4 {
@@ -371,5 +440,7 @@ pub unsafe fn fill(host: &Host, list: &mut HostList, object: usize, address: u64
     list.hold(buffer);
     copies::note_filled_on_card(&placed);
     list.fills(&placed);
+    list.note_alias_fill(placed.serial(), &writer);
+    FILLS.fetch_add(1, Ordering::Relaxed);
     true
 }

@@ -2146,6 +2146,12 @@ fn read_placed(
     let Some(object) = placed_texture(address, resource) else {
         return Rests::Textures;
     };
+    if unordered.is_none()
+        && let Some(writer) = unsafe { crate::resource::alias::cast_writer(object, address) }
+    {
+        crate::resource::casts::count(crate::resource::casts::Counted::Reads);
+        return unsafe { read_resource(host, list, writer, None, None) };
+    }
     if unordered.is_none() && unsafe { crate::resource::alias::fill(host, list, object, address) } {
         if let Some((copy, _)) = unsafe { copies::copy_of(object, Ask::Make) } {
             list.want(&copy, SHADER_READ);
@@ -2650,6 +2656,16 @@ fn placed_texture_view(
     let object = placed_texture(placed_address(view), resource)?;
     let mut words = [0_u32; 10];
     words.copy_from_slice(&view[..10]);
+    if !unordered
+        && let Some(writer) =
+            unsafe { crate::resource::alias::cast_writer(object, placed_address(view)) }
+    {
+        if words[0] == 0 {
+            words[0] = unsafe { description_at(object) }.map_or(0, |placed| placed.format);
+        }
+        crate::resource::casts::count(crate::resource::casts::Counted::Views);
+        return texture_view(device, at, writer, Some(words), for_draw, unordered);
+    }
     texture_view(device, at, object, Some(words), for_draw, unordered)
 }
 
@@ -3075,13 +3091,17 @@ fn texture_view(
     } else {
         asked
     };
-    let format = view_format(copy.format(), asked).map(|format| {
-        if unordered {
-            linear(read_format(format))
-        } else {
-            read_format(format)
-        }
-    });
+    let format = if !unordered && copy.casts_to(pc_format(asked)) {
+        Some(read_format(pc_format(asked)))
+    } else {
+        view_format(copy.format(), asked).map(|format| {
+            if unordered {
+                linear(read_format(format))
+            } else {
+                read_format(format)
+            }
+        })
+    };
     let words = match (allowed, format) {
         (true, Some(format)) if !unreadable(format) => match description {
             Some(mut words) => {
@@ -3268,6 +3288,7 @@ fn sampler_view(device: &ID3D12Device, at: D3D12_CPU_DESCRIPTOR_HANDLE, words: &
 
 #[cfg(test)]
 mod tests {
+    use std::mem::ManuallyDrop;
     use std::sync::atomic::Ordering;
 
     use windows::Win32::Graphics::Direct3D12::{
@@ -3368,6 +3389,365 @@ mod tests {
         assert_ne!(shard(3), shard(3 + 64));
         assert_eq!(shard(3), shard(3 + 512));
         assert_eq!(shard(u32::MAX), 511);
+    }
+
+    /// On the card: the copy of a texture the card writes in `R32_UINT`,
+    /// made while casts are on and the card casts formats, is castable to
+    /// `R9G9B9E5`; the view of an `R9G9B9E5` texture placed at its address is
+    /// a view of that copy, and a bind of the placed view reads the copy
+    /// with no alias fill recorded. With casts off the placed view shows a
+    /// copy of its own, which a bind fills from the writer.
+    #[test]
+    fn placed_views_of_castable_writers_read_the_writer() {
+        use crate::list::host::HostList;
+        use crate::resource::alias::{cast_writer, fills_made};
+        use crate::resource::copies::{Ask, copy_of};
+        let _turn = crate::tests::host::CARD
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        ravana_sys::probe::install();
+        let Some(host) = crate::host::host() else {
+            return;
+        };
+        let Some(staging) = staging_slot(host.device(), D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
+        else {
+            return;
+        };
+        for (address, casts) in [(0x7734_0000_0000_u64, true), (0x7735_0000_0000, false)] {
+            let casts = casts && crate::resource::casts::supported(host);
+            crate::resource::casts::TESTED.set(Some(casts));
+            let writer = object_at(
+                address,
+                &ResourceDescription {
+                    dimension: 3,
+                    width: 64,
+                    height: 64,
+                    depth_or_array: 1,
+                    mips: 1,
+                    format: 42,
+                    samples: 1,
+                    flags: 0x4,
+                    ..ResourceDescription::default()
+                },
+            );
+            let Some((written, _)) = (unsafe { copy_of(writer.expose_provenance(), Ask::Make) })
+            else {
+                crate::resource::casts::TESTED.set(None);
+                return;
+            };
+            written.mark_written();
+            let mut resource = [0_u32; 14];
+            resource[..10].copy_from_slice(&[3, 0, 0, 0, 64, 0, 64, 1 | 1 << 16, 67, 1]);
+            let placed = crate::resource::placed::placed_texture(address, &resource).unwrap();
+            let mut view = [0_u32; 16];
+            view[..10].copy_from_slice(&[67, 4, 0x1688, 0, 0, 1, 0, 0, 0, 0]);
+            view[10] = u32::try_from(address & 0xFFFF_FFFF).unwrap();
+            view[11] = u32::try_from(address >> 32).unwrap();
+            let title = TitleView::Placed {
+                unordered: false,
+                resource,
+                view,
+            };
+            let made = make_view(host, staging, &title, true);
+            let shown = match made.and_then(|made| made.held) {
+                Some(Held::Texture(copy)) => Some(copy),
+                _ => None,
+            };
+            let before = fills_made();
+            let mut list = HostList::fresh(host).unwrap();
+            let _ = super::read_placed(host, &mut list, &resource, &view, None);
+            let filled = fills_made() - before;
+            list.recycle();
+            crate::resource::casts::TESTED.set(None);
+            let cast = unsafe { cast_writer(placed, address) };
+            assert_eq!(written.casts_to(67), casts, "castable as casts are {casts}");
+            assert_eq!(cast, casts.then_some(writer.expose_provenance()));
+            let shown = shown.expect("the placed view was not made");
+            assert_eq!(std::sync::Arc::ptr_eq(&shown, &written), casts);
+            assert_eq!(filled, u64::from(!casts), "fills as casts are {casts}");
+            drop((written, shown));
+            assert_eq!(
+                unsafe { crate::object::release::<crate::resource::objects::Resource>(writer) },
+                0
+            );
+        }
+    }
+
+    /// The test program reading each texel of a 64 by 64 texture through
+    /// the view at t0 as three floats, stored as their bits into u0, three
+    /// words a texel, row by row.
+    const READ_THREE: &str = r#"
+#define SIGNATURE "DescriptorTable(SRV(t0), UAV(u0))"
+Texture2D<float3> shown : register(t0);
+RWBuffer<uint> read : register(u0);
+[RootSignature(SIGNATURE)]
+[numthreads(8, 8, 1)]
+void main(uint3 at : SV_DispatchThreadID) {
+    float3 texel = shown.Load(int3(at.xy, 0));
+    uint first = (at.y * 64 + at.x) * 3;
+    read[first] = asuint(texel.x);
+    read[first + 1] = asuint(texel.y);
+    read[first + 2] = asuint(texel.z);
+}
+"#;
+
+    /// The word of texel `index` of the cast test, in the shared-exponent
+    /// layout: three 9-bit mantissas over exponents 11 to 18.
+    fn packed(index: u32) -> u32 {
+        (index % 512)
+            | ((index * 7 % 512) << 9)
+            | ((index * 13 % 512) << 18)
+            | ((11 + index % 8) << 27)
+    }
+
+    /// The three floats a shared-exponent `word` holds: each 9-bit
+    /// mantissa times two to its 5-bit exponent less 24.
+    fn shared_exponent(word: u32) -> [u32; 3] {
+        let scale = 2_f32.powi(i32::try_from(word >> 27).unwrap_or(0) - 24);
+        [word & 0x1FF, (word >> 9) & 0x1FF, (word >> 18) & 0x1FF]
+            .map(|mantissa| (f32::from(u16::try_from(mantissa).unwrap_or(0)) * scale).to_bits())
+    }
+
+    /// Records on `list` the copy of `words`, 64 rows of 64, into level 0 of
+    /// `texture`, an `R32_UINT` texture the list holds in copy-dest, from the
+    /// upload buffer it returns, which the list keeps until it has run.
+    fn upload_words(
+        host: &crate::host::Host,
+        list: &crate::list::host::HostList,
+        texture: &ID3D12Resource,
+        words: &[u32],
+    ) -> crate::memory::factory::Buffer {
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12_PLACED_SUBRESOURCE_FOOTPRINT, D3D12_SUBRESOURCE_FOOTPRINT,
+            D3D12_TEXTURE_COPY_LOCATION, D3D12_TEXTURE_COPY_LOCATION_0,
+            D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+        };
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
+
+        use crate::memory::factory::{Kind, make};
+        let staging = make(host, Kind::Upload, 256 * 64).unwrap();
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                words.as_ptr(),
+                std::ptr::with_exposed_provenance_mut(staging.cpu),
+                words.len(),
+            );
+        }
+        let level = D3D12_TEXTURE_COPY_LOCATION {
+            pResource: ManuallyDrop::new(Some(texture.clone())),
+            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                SubresourceIndex: 0,
+            },
+        };
+        let rows = D3D12_TEXTURE_COPY_LOCATION {
+            pResource: ManuallyDrop::new(Some(staging.resource.clone())),
+            Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                    Offset: 0,
+                    Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                        Format: DXGI_FORMAT(42),
+                        Width: 64,
+                        Height: 64,
+                        Depth: 1,
+                        RowPitch: 256,
+                    },
+                },
+            },
+        };
+        unsafe {
+            list.list()
+                .CopyTextureRegion(&raw const level, 0, 0, 0, &raw const rows, None);
+        }
+        drop(ManuallyDrop::into_inner(level.pResource));
+        drop(ManuallyDrop::into_inner(rows.pResource));
+        staging
+    }
+
+    /// The [`READ_THREE`] program's root signature and pipeline on `host`.
+    fn read_three(
+        host: &crate::host::Host,
+    ) -> (
+        windows::Win32::Graphics::Direct3D12::ID3D12RootSignature,
+        windows::Win32::Graphics::Direct3D12::ID3D12PipelineState,
+    ) {
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12_COMPUTE_PIPELINE_STATE_DESC, D3D12_SHADER_BYTECODE, ID3D12PipelineState,
+            ID3D12RootSignature,
+        };
+        let device = host.device();
+        let code = ravana_d3d::compile_hlsl(READ_THREE, "main", "cs_5_1").unwrap();
+        let root: ID3D12RootSignature = unsafe { device.CreateRootSignature(0, &code) }.unwrap();
+        let mut description = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+            pRootSignature: ManuallyDrop::new(Some(root.clone())),
+            CS: D3D12_SHADER_BYTECODE {
+                pShaderBytecode: code.as_ptr().cast(),
+                BytecodeLength: code.len(),
+            },
+            ..Default::default()
+        };
+        let made: windows::core::Result<ID3D12PipelineState> =
+            unsafe { device.CreateComputePipelineState(&raw const description) };
+        drop(ManuallyDrop::into_inner(std::mem::take(
+            &mut description.pRootSignature,
+        )));
+        (root, made.unwrap())
+    }
+
+    /// A heap shaders see on `host` of two slots: the first left for the
+    /// view a test makes, the second an unordered view of `out` as 64 by 64
+    /// by 3 words.
+    fn read_heap(
+        host: &crate::host::Host,
+        out: &ID3D12Resource,
+    ) -> windows::Win32::Graphics::Direct3D12::ID3D12DescriptorHeap {
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12_BUFFER_UAV, D3D12_DESCRIPTOR_HEAP_DESC,
+            D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, D3D12_UAV_DIMENSION_BUFFER,
+            D3D12_UNORDERED_ACCESS_VIEW_DESC, D3D12_UNORDERED_ACCESS_VIEW_DESC_0,
+            ID3D12DescriptorHeap,
+        };
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
+        let device = host.device();
+        let visible = D3D12_DESCRIPTOR_HEAP_DESC {
+            Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+            NumDescriptors: 2,
+            Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+            NodeMask: 0,
+        };
+        let heap: ID3D12DescriptorHeap =
+            unsafe { device.CreateDescriptorHeap(&raw const visible) }.unwrap();
+        let first = unsafe { heap.GetCPUDescriptorHandleForHeapStart() };
+        let step = unsafe {
+            device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
+        };
+        let second = D3D12_CPU_DESCRIPTOR_HANDLE {
+            ptr: first.ptr + usize::try_from(step).unwrap(),
+        };
+        let stored = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+            Format: DXGI_FORMAT(42),
+            ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+            Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                Buffer: D3D12_BUFFER_UAV {
+                    NumElements: 64 * 64 * 3,
+                    ..Default::default()
+                },
+            },
+        };
+        unsafe {
+            device.CreateUnorderedAccessView(out, None, Some(&raw const stored), second);
+        }
+        heap
+    }
+
+    /// Closes `list` and runs it alone on `host`, the card done with it
+    /// when this returns.
+    fn run_alone(host: &crate::host::Host, mut list: crate::list::host::HostList) {
+        use crate::list::handoff::{Run, Side};
+        assert!(list.close().is_ok());
+        let run = Run {
+            sides: vec![Side {
+                host: list,
+                uploads: Vec::new(),
+            }],
+            order: vec![0],
+        };
+        run.run(host);
+    }
+
+    /// On the card with casts: a compute program reading the view of an
+    /// `R9G9B9E5` texture placed at the address of a texture the card writes
+    /// in `R32_UINT`, made as a bind of the title's view makes it, reads the
+    /// writer's words as their shared-exponent floats exactly, every texel,
+    /// and the bind records no alias fill.
+    #[test]
+    fn cast_views_read_the_writers_texels_exactly() {
+        use crate::list::host::HostList;
+        use crate::memory::factory::{Kind, make};
+        use crate::resource::alias::fills_made;
+        use crate::resource::copies::{Ask, copy_of, transition};
+        let _turn = crate::tests::host::CARD
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        ravana_sys::probe::install();
+        let Some(host) = crate::host::host() else {
+            return;
+        };
+        if !crate::resource::casts::supported(host) {
+            return;
+        }
+        crate::resource::casts::TESTED.set(Some(true));
+        let address = 0x7738_0000_0000_u64;
+        let writer = object_at(
+            address,
+            &ResourceDescription {
+                dimension: 3,
+                width: 64,
+                height: 64,
+                depth_or_array: 1,
+                mips: 1,
+                format: 42,
+                samples: 1,
+                flags: 0x4,
+                ..ResourceDescription::default()
+            },
+        );
+        let (written, _) = unsafe { copy_of(writer.expose_provenance(), Ask::Make) }.unwrap();
+        crate::resource::casts::TESTED.set(None);
+        assert!(written.casts_to(67));
+        let words: Vec<u32> = (0..64 * 64).map(packed).collect();
+        let mut list = HostList::fresh(host).unwrap();
+        list.want(&written, 0x400);
+        let staging = upload_words(host, &list, written.texture(), &words);
+        written.mark_written();
+        let mut resource = [0_u32; 14];
+        resource[..10].copy_from_slice(&[3, 0, 0, 0, 64, 0, 64, 1 | 1 << 16, 67, 1]);
+        let mut view = [0_u32; 16];
+        view[..10].copy_from_slice(&[67, 4, 0x1688, 0, 0, 1, 0, 0, 0, 0]);
+        view[10] = u32::try_from(address & 0xFFFF_FFFF).unwrap();
+        view[11] = u32::try_from(address >> 32).unwrap();
+        let before = fills_made();
+        let _ = super::read_placed(host, &mut list, &resource, &view, None);
+        assert_eq!(fills_made(), before, "a cast view's bind records no fill");
+        let bytes = 64 * 64 * 12;
+        let out = make(host, Kind::Unordered, bytes).unwrap();
+        let back = make(host, Kind::ReadBack, bytes).unwrap();
+        let heap = read_heap(host, &out.resource);
+        let title = TitleView::Placed {
+            unordered: false,
+            resource,
+            view,
+        };
+        let first = unsafe { heap.GetCPUDescriptorHandleForHeapStart() };
+        let held = make_view(host, first, &title, true).and_then(|made| made.held);
+        assert!(
+            matches!(&held, Some(Held::Texture(copy)) if std::sync::Arc::ptr_eq(copy, &written))
+        );
+        let (root, pipeline) = read_three(host);
+        let commands = list.list().clone();
+        let table = unsafe { heap.GetGPUDescriptorHandleForHeapStart() };
+        unsafe { commands.SetDescriptorHeaps(&[Some(heap.clone())]) };
+        unsafe { commands.SetComputeRootSignature(&root) };
+        unsafe { commands.SetPipelineState(&pipeline) };
+        unsafe { commands.SetComputeRootDescriptorTable(0, table) };
+        unsafe { commands.Dispatch(8, 8, 1) };
+        transition(&commands, &out.resource, 0x8, 0x800);
+        unsafe { commands.CopyBufferRegion(&back.resource, 0, &out.resource, 0, bytes) };
+        list.hold(staging);
+        run_alone(host, list);
+        let read = std::ptr::with_exposed_provenance::<u32>(back.cpu);
+        let landed = unsafe { std::slice::from_raw_parts(read, 64 * 64 * 3) };
+        let expected: Vec<u32> = words
+            .iter()
+            .flat_map(|&word| shared_exponent(word))
+            .collect();
+        assert_eq!(landed, &expected[..]);
+        drop((held, written, heap, pipeline, root, out));
+        assert_eq!(
+            unsafe { crate::object::release::<crate::resource::objects::Resource>(writer) },
+            0
+        );
     }
 
     /// A title object of `description` at `address`.
