@@ -13,10 +13,10 @@
 //! held while the pipelines it asks for are made. Ravana's logo is drawn
 //! over the start screen's picture while it shows, Ravana's panels over
 //! any picture while one shows (`super::overlay`, which keeps to its own
-//! rules of cost), each picture is measured by the frame watch
-//! (`super::frame_watch`), and the frames asked for are kept. The frame meter
-//! counts each present the title makes, shown or not, and the launcher's
-//! live panel is told of it.
+//! rules of cost), with `RAVANA_FRAME_WATCH=1` each picture is measured by
+//! the frame watch (`super::frame_watch`), and the frames asked for are
+//! kept. The frame meter counts each present the title makes, shown or
+//! not, and the launcher's live panel is told of it.
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
