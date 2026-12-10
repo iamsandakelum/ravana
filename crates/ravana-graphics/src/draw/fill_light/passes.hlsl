@@ -107,6 +107,9 @@
 #define WAY_GROWTH 1.25
 #define COVER_LEAST 0.5
 #define CEILING_FACING -0.5
+#define CEILING_SPAN 0.75
+#define SPAN_DEPTH_LEAST 0.3
+#define SPAN_DEPTH_SHARE 0.02
 
 #define MODE_ROOM 1
 #define MODE_ALPHA 2
@@ -666,13 +669,61 @@ bool hidden_at(float3 ahead)
     return !on_sky(stored) && ahead.z > near_plane / max(stored, 1e-7);
 }
 
+// Whether the surface facing down the picture shows at `there` spans
+// CEILING_SPAN metres across, as a deck, a roof or a canopy does and a
+// shoe, a knee, a mirror or a gutter does not: along each of the picture's
+// sideways and depthways axes at its height, the point that far off it on
+// one side or the other lies on a surface the picture shows facing down,
+// within SPAN_DEPTH_LEAST metres or SPAN_DEPTH_SHARE of its distance, the
+// more of the two, or lies off the picture or behind the eye, where nothing
+// tells otherwise.
+bool ceiling_spans(float3 there)
+{
+    float2 picture = float2(depth_size);
+    float tolerance = max(SPAN_DEPTH_LEAST, SPAN_DEPTH_SHARE * there.z);
+    for (int axis = 0; axis < 2; axis++)
+    {
+        bool spans = false;
+        for (int side = 0; side < 2; side++)
+        {
+            float reach = side == 0 ? CEILING_SPAN : -CEILING_SPAN;
+            float3 off = there + (axis == 0 ? float3(reach, 0.0, 0.0) : float3(0.0, 0.0, reach));
+            if (off.z <= near_plane)
+            {
+                spans = true;
+                continue;
+            }
+            float2 at = seen_at(off);
+            if (any(at < 0.0) || any(at >= picture))
+            {
+                spans = true;
+                continue;
+            }
+            int2 texel = int2(at);
+            float stored = stored_at(texel);
+            if (on_sky(stored))
+            {
+                continue;
+            }
+            float3 shown = point_at(texel, near_plane / max(stored, 1e-7));
+            spans = spans || (length(shown - off) <= tolerance && ceiling_at(texel, shown));
+        }
+        if (!spans)
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
 // Whether the way from `start` along `direction` passes under a ceiling
 // between `low` metres along it, where the picture shows it, and `high`,
 // where it shows it behind a surface: that span halved six times to where
-// the way first goes behind the surface, and that surface a ceiling, at
-// least `least` metres from `start` and no further from the way there than
-// a surface may be deep, so a roof standing between the eye and a place
-// far beyond it holds none of its ways.
+// the way first goes behind the surface, and that surface a ceiling that
+// spans as `ceiling_spans` has it, at least `least` metres from `start` and
+// no further from the way there than a surface may be deep, so a roof
+// standing between the eye and a place far beyond it holds none of its
+// ways.
 bool crossed_ceiling(float3 start, float3 direction, float low, float high, float least)
 {
     for (int k = 0; k < 6; k++)
@@ -691,7 +742,7 @@ bool crossed_ceiling(float3 start, float3 direction, float low, float high, floa
     int2 texel = int2(seen_at(crossing));
     float3 there = point_at(texel, near_plane / max(stored_at(texel), 1e-7));
     return length(there - crossing) <= allowed_at(crossing.z) && length(there - start) >= least
-        && ceiling_at(texel, there);
+        && ceiling_at(texel, there) && ceiling_spans(there);
 }
 
 // How a way from `start` along `direction` ends where covered places are
