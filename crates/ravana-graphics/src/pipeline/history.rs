@@ -10,7 +10,11 @@
 //! next start what it asked for. Each is written whole beside its file and
 //! then put in its place, so a run ended while writing leaves the last list
 //! whole. A run whose early list is empty when first read is a cold start,
-//! whose first frames the output holds while many pipelines wait.
+//! whose first frames the output holds while many pipelines wait. Unless
+//! `RAVANA_FIRST_EARLY=0`, the records the pipelines shipped with Ravana
+//! name, those play asks for on any PC, are started at their creation too,
+//! so a first start's loading makes what its prologue draws with before
+//! the world asks, as a played home's loading does.
 
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
@@ -18,8 +22,19 @@ use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex, Once, PoisonError};
 use std::time::Duration;
 
+use ravana_core::switches::{Flag, Rule};
+
 use super::library;
 use super::translation;
+
+/// Starts at their creation the records the pipelines shipped with Ravana
+/// name: `RAVANA_FIRST_EARLY`, on unless 0.
+static FIRST_EARLY: Flag = Flag::new("RAVANA_FIRST_EARLY", Rule::OnUnlessZero);
+
+/// The keys of the pipelines shipped with Ravana, those play asks for on
+/// any PC.
+static FIRST: LazyLock<HashSet<&'static str>> =
+    LazyLock::new(|| ravana_core::pipelines::first_keys().collect());
 
 /// The early list's file.
 const EARLY: &str = "early-pipelines.txt";
@@ -133,10 +148,11 @@ pub fn cold_start() -> bool {
     lists().cold
 }
 
-/// Whether the record of `key` is started at its creation, asked for in
-/// an earlier run.
+/// Whether the record of `key` is started at its creation: asked for in
+/// an earlier run, or named by the pipelines shipped with Ravana unless
+/// `RAVANA_FIRST_EARLY=0`.
 pub fn wanted_early(key: &str) -> bool {
-    lists().early.contains(key)
+    lists().early.contains(key) || (FIRST_EARLY.on() && FIRST.contains(key))
 }
 
 /// Notes that a draw or dispatch asked for the record of `key`, kept for
@@ -244,8 +260,17 @@ mod tests {
 
     use super::{
         EARLY, WRITING, early_keys, early_text, folder, keep_written, note_used, slow_keys,
-        slow_text, write_whole,
+        slow_text, wanted_early, write_whole,
     };
+
+    /// A record the pipelines shipped with Ravana name is started at its
+    /// creation with no play history behind it; one neither names is not.
+    #[test]
+    fn the_shipped_pipelines_start_early() {
+        let shipped = ravana_core::pipelines::first_keys().next().unwrap();
+        assert!(wanted_early(shipped));
+        assert!(!wanted_early("a key no list names"));
+    }
 
     /// A key a draw asked for is in the early list's file within seconds of
     /// the writer starting, with no drain of the queue or end of the run to

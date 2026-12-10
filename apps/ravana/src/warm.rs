@@ -43,6 +43,7 @@ use anyhow::{Context, Result, bail};
 use ravana_core::Config;
 use ravana_core::graphics::RayTracing;
 use ravana_core::panel::{Mark, Piece, Surface};
+use ravana_core::pipelines::FIRST_PIPELINES;
 use ravana_core::progress::{self, Ending, Line, Progress, Spec, Stage, Tone, Unit, Watch};
 use ravana_core::sheet::{Row, Sheet};
 use ravana_core::switches::{Flag, Rule};
@@ -310,15 +311,6 @@ const WARMING: &str = "warming.txt";
 /// left to build, the fingerprint it built for in it: ray tracing on the
 /// RT cores has had its pipelines built in this home.
 const RT_CORES_MARK: &str = "rt-cores-warmed.txt";
-
-/// The pipelines play asks for on any PC, by key in hex, a line each: of
-/// the game's pipeline pack and of the book of created pipelines, those a
-/// new game's first minutes ask for and those play on the saves Ravana is
-/// tried on went on to ask for. Before play a home builds these with those
-/// its own earlier play asked for, the pack's from its first start and the
-/// book's once play has recorded it, so play seldom makes a pipeline the
-/// first time it draws with it.
-const FIRST_PIPELINES: &str = include_str!("warm/first-pipelines.txt");
 
 /// The static samplers the game's play meets, a line each as the runtime
 /// writes its list: a home without a list starts with this one, so its
