@@ -80,7 +80,10 @@
 //! shows the side it meets (`RAVANA_AMBIENT_SPECULAR_HELD`; at 0, the
 //! lift's creases and a share of the stand-in), and keep the game's sky
 //! where the way reaches the sky inside the picture
-//! (`RAVANA_AMBIENT_SPECULAR_SKY`); each of these at 0 gives the
+//! (`RAVANA_AMBIENT_SPECULAR_SKY`), and where it leaves the picture through
+//! its top over the sky and the memory is sure it saw the sky that way
+//! (`RAVANA_AMBIENT_SPECULAR_SKY_ABOVE`), so wet ground in the open keeps
+//! the sky as the view turns down to it; each of these at 0 gives the
 //! reflections as they were before it.
 //!
 //! `RAVANA_AMBIENT` is unset, `0` or `off` for the title's own light, a
@@ -154,6 +157,11 @@ static SPECULAR_SHADE: Text = Text::new("RAVANA_AMBIENT_SPECULAR_SHADE");
 /// Whether reflections keep the game's sky their way reaches inside the
 /// picture: `RAVANA_AMBIENT_SPECULAR_SKY`, on unless 0.
 static SKY_KEPT: Flag = Flag::new("RAVANA_AMBIENT_SPECULAR_SKY", Rule::OnUnlessZero);
+
+/// Whether reflections keep the game's sky also where their way leaves
+/// the picture through its top over the sky and the memory is sure it saw
+/// the sky that way: `RAVANA_AMBIENT_SPECULAR_SKY_ABOVE`, on unless 0.
+static SKY_ABOVE: Flag = Flag::new("RAVANA_AMBIENT_SPECULAR_SKY_ABOVE", Rule::OnUnlessZero);
 
 /// Whether a reflection's held way brings the light of the surface holding
 /// it, in place of a share of the stand-in and the creases:
@@ -467,6 +475,10 @@ pub fn read_shade(text: &str) -> Option<[f32; 2]> {
 
 /// What reflections' stand-ins are made of and how they are shaded.
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each is a switch of its own that the passes read apart"
+)]
 pub struct Gloss {
     /// Whether they take the room's light by direction, the alpha layer's
     /// from the glass's own depth.
@@ -477,6 +489,10 @@ pub struct Gloss {
     /// Whether they keep the game's sky where their way reaches the sky
     /// inside the picture.
     pub sky_kept: bool,
+    /// Whether, with the sky kept, they keep it too where their way leaves
+    /// the picture through its top over the sky and the memory is sure it
+    /// saw the sky that way.
+    pub sky_above: bool,
     /// Whether, shaded, a held way brings the light of the surface holding
     /// it where the picture shows the side it meets, and the creases are
     /// left to the diffuse light.
@@ -485,11 +501,13 @@ pub struct Gloss {
 
 impl Gloss {
     /// What the switches give unset: the room's light, the shading at
-    /// [`SHADE_UNSET`], the sky kept, and the holders' light.
+    /// [`SHADE_UNSET`], the sky kept inside the picture and above it, and
+    /// the holders' light.
     pub const UNSET: Self = Self {
         room: true,
         shade: Some(SHADE_UNSET),
         sky_kept: true,
+        sky_above: true,
         held: true,
     };
 }
@@ -554,6 +572,7 @@ impl Settings {
                 room: ROOM.on(),
                 shade: SPECULAR_SHADE.get().map_or(Some(SHADE_UNSET), read_shade),
                 sky_kept: SKY_KEPT.on(),
+                sky_above: SKY_ABOVE.on(),
                 held: HELD.on(),
             },
             sky_seen: SKY_SEEN.on(),
@@ -1030,6 +1049,7 @@ fn tally(outcome: Outcome, settings: &Settings) {
         room = settings.gloss.room,
         shade = ?settings.gloss.shade,
         sky_kept = settings.gloss.sky_kept,
+        sky_above = settings.gloss.sky_above,
         held = settings.gloss.held,
         sky_seen = settings.sky_seen,
         sky_far = settings.sky_far,

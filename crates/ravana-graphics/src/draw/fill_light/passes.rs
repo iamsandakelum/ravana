@@ -223,6 +223,11 @@ pub const MODE_STEADY: u32 = 2048;
 /// place sees under a ceiling.
 pub const MODE_COVER: u32 = 4096;
 
+/// The mode's bit for reflections keeping the game's sky where their way
+/// leaves the picture through its top over the sky and the memory is
+/// sure it saw the sky that way.
+pub const MODE_ABOVE: u32 = 16384;
+
 /// What a reflections' dispatch is filled with.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Rays {
@@ -456,10 +461,10 @@ pub fn steps(
 
 /// The mode the passes run in over `targets` with `settings`, for
 /// reflection rays of `layer`: the room's light, the alpha layer, the sky
-/// kept, the shading, the share of the sky taken from the memory, the
-/// holders' light, the game's cones, the far sky, the steady share and
-/// the covered places as the settings ask, and the
-/// glass's depth and the camera's rows as `targets` bind them.
+/// kept inside the picture and above it, the shading, the share of the
+/// sky taken from the memory, the holders' light, the game's cones, the
+/// far sky, the steady share and the covered places as the settings ask,
+/// and the glass's depth and the camera's rows as `targets` bind them.
 pub fn mode(targets: &Targets, settings: &Settings, layer: u32) -> u32 {
     [
         (settings.gloss.room, MODE_ROOM),
@@ -474,6 +479,7 @@ pub fn mode(targets: &Targets, settings: &Settings, layer: u32) -> u32 {
         (settings.sky_far, MODE_FAR),
         (settings.sky_steady, MODE_STEADY),
         (settings.cover, MODE_COVER),
+        (settings.gloss.sky_above, MODE_ABOVE),
     ]
     .into_iter()
     .filter(|(on, _)| *on)

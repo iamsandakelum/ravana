@@ -48,8 +48,10 @@
 // does and no surface was seen that way, and passes behind no surface on
 // the way; the share of such ways over a surface is the share of the sky
 // it sees, the part of the game's own light, its rays all finding nothing,
-// that stands. A reflected way keeps the game's sky only where it reaches
-// the sky inside the picture.
+// that stands. A reflected way keeps the game's sky where it reaches the
+// sky inside the picture, and with the sky above asked for where its march
+// leaves the picture through its top in a column whose top row shows the
+// sky and the memory is sure it saw the sky that way.
 //
 // The room's level is where the logarithms of the light the surfaces send
 // out settle, each held within a factor of two of the level, and moved most
@@ -123,6 +125,7 @@
 #define MODE_FAR 512
 #define MODE_STEADY 2048
 #define MODE_COVER 4096
+#define MODE_ABOVE 16384
 
 #define SIGNATURE "RootConstants(num32BitConstants = 16, b0), UAV(u1), UAV(u2), DescriptorTable(UAV(u0, flags = DESCRIPTORS_VOLATILE | DATA_VOLATILE)), DescriptorTable(SRV(t0, flags = DESCRIPTORS_VOLATILE | DATA_VOLATILE)), DescriptorTable(SRV(t1, flags = DESCRIPTORS_VOLATILE | DATA_VOLATILE)), DescriptorTable(SRV(t2, flags = DESCRIPTORS_VOLATILE | DATA_VOLATILE))"
 
@@ -581,6 +584,44 @@ bool sky_inside(float3 start, float3 direction)
     }
     float2 exit;
     return marched(start, direction, 0.0, exit) >= 0;
+}
+
+// Whether the memory is sure it saw the sky along `direction`, whose way
+// heads above the picture: the cell of its direction in the world where
+// the camera's rows were last kept sure of what it saw, at least half,
+// and the sky at least half of it; never where the camera was never
+// taken.
+bool sky_sure(float3 direction)
+{
+    float4 right = tiles[CAMERA_KEPT];
+    if (right.w <= 0.0)
+    {
+        return false;
+    }
+    float3 up = tiles[CAMERA_KEPT + 1].xyz;
+    float3 ahead = tiles[CAMERA_KEPT + 2].xyz;
+    float3 way = normalize(direction);
+    float3 world = way.x * right.xyz + way.y * up + way.z * ahead;
+    float2 kept = tiles[MEMORY + 2 * cell_of(world) + 1].xy;
+    return kept.y >= 0.5 && kept.x >= 0.5;
+}
+
+// Whether the way from `start` along `direction` reaches the sky above
+// the picture: it leads away from the eye and heads above the picture's
+// top, its march passes behind no surface and leaves the picture through
+// its top in a column whose top row shows the sky, and the memory is
+// sure it saw the sky that way. A floor under a ceiling just above the
+// picture, which the eye has not seen, keeps none, as the memory is
+// sure of no sky there; wet ground in the open keeps the sky the eye
+// saw above it, as the view turns down and back.
+bool sky_above(float3 start, float3 direction)
+{
+    if (direction.z <= 0.0 || seen_at(direction).y >= 0.0)
+    {
+        return false;
+    }
+    float2 exit;
+    return marched(start, direction, 0.0, exit) == 1 && sky_at(exit) && sky_sure(direction);
 }
 
 // Whether the surface the picture shows at `texel`, at `there`, is a
@@ -1561,7 +1602,8 @@ void estimated(uint2 texel, uint2 size)
 // before without the room's, none for a thin part no point of the grid
 // shows; shaded, with that asked for, in its creases and by how open its
 // ways are; the sky the program left kept where the way reaches the sky
-// inside the picture, with that asked for.
+// inside the picture, or above it as `sky_above` reads it, with each
+// asked for.
 void opaque(uint2 texel, uint2 size)
 {
     int2 at = covered_by(texel, size);
@@ -1597,7 +1639,8 @@ void opaque(uint2 texel, uint2 size)
     bool reaches = false;
     if ((mode & MODE_SKY) != 0)
     {
-        reaches = sky_inside(start, mirrored);
+        reaches = sky_inside(start, mirrored)
+            || ((mode & MODE_ABOVE) != 0 && sky_above(start, mirrored));
     }
     float3 seen = seen_light(stand, left_at(texel), reaches);
     float open = 1.0;
@@ -1667,8 +1710,9 @@ float3 glass_along(int2 texel, int2 step, float3 centre, uint2 size)
 // where its depth is given and is glass, its stand-in `share` of the
 // room's light along its reflected direction, shaded in the creases and by
 // how open its ways are among the opaque surfaces around it, and the sky
-// the program left kept where its way reaches the sky inside the picture;
-// elsewhere `share` of the room's light at its level, unshaded.
+// the program left kept where its way reaches the sky inside the picture
+// or above it, with each asked for; elsewhere `share` of the room's light
+// at its level, unshaded.
 void glass(uint2 texel, uint2 size)
 {
     float3 left = left_at(texel);
@@ -1697,7 +1741,8 @@ void glass(uint2 texel, uint2 size)
     bool reaches = false;
     if ((mode & MODE_SKY) != 0)
     {
-        reaches = sky_inside(start, mirrored);
+        reaches = sky_inside(start, mirrored)
+            || ((mode & MODE_ABOVE) != 0 && sky_above(start, mirrored));
     }
     float3 seen = seen_light(stand, left, reaches);
     float open = 1.0;

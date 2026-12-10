@@ -14,9 +14,9 @@ use super::find::{
     Shape, depth_32, depth_like, light_place, raw_bytes, stencil_plane, suits, twice,
 };
 use super::passes::{
-    GAME_LENS, GRID_BYTES, Lens, MODE_ALPHA, MODE_CAMERA, MODE_CONES, MODE_COVER, MODE_FAR,
-    MODE_HELD, MODE_ORIGIN, MODE_ROOM, MODE_SEEN, MODE_SHADE, MODE_SKY, MODE_STEADY, Passes, Rays,
-    Step, TILE_BYTES, constants, lens_from, rows_half_height, steps,
+    GAME_LENS, GRID_BYTES, Lens, MODE_ABOVE, MODE_ALPHA, MODE_CAMERA, MODE_CONES, MODE_COVER,
+    MODE_FAR, MODE_HELD, MODE_ORIGIN, MODE_ROOM, MODE_SEEN, MODE_SHADE, MODE_SKY, MODE_STEADY,
+    Passes, Rays, Step, TILE_BYTES, constants, lens_from, rows_half_height, steps,
 };
 use super::{ALPHA_LAYER_RAYS, SHADE_UNSET, filled_by, read_shade, rows_described};
 use super::{
@@ -548,7 +548,7 @@ fn specular_shade_reads_its_parts() {
 }
 
 /// The constants' last three words carry the mode, the room's light, the
-/// alpha layer, the sky kept, the shading, the glass's depth, the camera's
+/// alpha layer, the sky kept inside the picture and above it, the shading, the glass's depth, the camera's
 /// rows, the memory's sky, the holders' light and the game's cones as the
 /// settings ask and the targets bind them, and the shading's share and
 /// reach, 1 and 0 without it; the first thirteen do not change with them.
@@ -587,6 +587,7 @@ fn constants_carry_the_reflections_words() {
             | MODE_FAR
             | MODE_STEADY
             | MODE_COVER
+            | MODE_ABOVE
     );
     assert_eq!(
         all[14..]
@@ -607,6 +608,7 @@ fn constants_carry_the_reflections_words() {
             | MODE_FAR
             | MODE_STEADY
             | MODE_COVER
+            | MODE_ABOVE
     );
     assert_eq!(opaque[..13], all[..13]);
     let off = Settings {
@@ -614,6 +616,7 @@ fn constants_carry_the_reflections_words() {
             room: false,
             shade: None,
             sky_kept: false,
+            sky_above: false,
             held: false,
         },
         sky_seen: false,
