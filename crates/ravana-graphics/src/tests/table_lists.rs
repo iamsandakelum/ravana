@@ -369,7 +369,8 @@ fn checks_let_staged_views_that_differ_go() {
 /// records' staged views and the draw does not make the slots; with it off
 /// the list names the slots and the draw makes them from their records; and
 /// a list over slots whose card views are made from their records names the
-/// slots with the switch on too.
+/// slots with the switch on too. Unasked rounds are kept off meanwhile, as
+/// one would make the copied slots from the copies' marks.
 #[test]
 fn mirrored_slots_on_older_records_name_staged_views() {
     let _turn = super::host::CARD
@@ -378,6 +379,7 @@ fn mirrored_slots_on_older_records_name_staged_views() {
     let Some(host) = crate::host::host() else {
         return;
     };
+    let _calm = crate::descriptor::aside::hold_off();
     let Some((views, pc)) = large_heap(host) else {
         return;
     };
