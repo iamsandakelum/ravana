@@ -1,4 +1,4 @@
-//! The game's first-person view, unless `RAVANA_FIRST_PERSON=0`. The
+//! The game's first-person view, only with `RAVANA_FIRST_PERSON=1`. The
 //! game's own test picks the first-person camera when its view mode is 2,
 //! and none of its controls sets that mode. While first person is asked
 //! for, Ravana's code at the entry of the game's camera selector, on the
@@ -134,11 +134,19 @@ extern "system" fn select() {
     )
 }
 
+/// Whether `value`, the `RAVANA_FIRST_PERSON` switch, asks for the
+/// detour: only `1`. Off by default: on every camera select the detour
+/// asked the game's view accessor, and some starts then stayed on the
+/// loading screen before the world's camera took over.
+fn asked_by(value: Option<&std::ffi::OsStr>) -> bool {
+    value.is_some_and(|value| value == "1")
+}
+
 /// Detours the game's camera selector in the image at `base` whose
-/// executable hashes to `build`, unless `RAVANA_FIRST_PERSON=0` or the
-/// build or its code is not the one known. Called before the game runs.
+/// executable hashes to `build`, only with `RAVANA_FIRST_PERSON=1` and the
+/// build and its code the ones known. Called before the game runs.
 pub(crate) fn install(base: usize, build: Option<&str>) {
-    if std::env::var_os("RAVANA_FIRST_PERSON").is_some_and(|value| value == "0") {
+    if !asked_by(std::env::var_os("RAVANA_FIRST_PERSON").as_deref()) {
         return;
     }
     if build.and_then(ravana_title::hooks::hooks).is_none() {
@@ -175,5 +183,15 @@ mod tests {
         assert_eq!(chosen(1, true, true, 0), Some(FIRST_PERSON));
         assert_eq!(chosen(FIRST_PERSON, false, true, 1), Some(1));
         assert_eq!(chosen(1, false, false, 0), None);
+    }
+
+    /// The detour is off unless the switch is `1`: unset and `0` leave the
+    /// game's camera selector alone.
+    #[test]
+    fn off_unless_switched_on() {
+        use std::ffi::OsStr;
+        assert!(!super::asked_by(None));
+        assert!(!super::asked_by(Some(OsStr::new("0"))));
+        assert!(super::asked_by(Some(OsStr::new("1"))));
     }
 }

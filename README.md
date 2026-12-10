@@ -365,7 +365,7 @@ The run panel shows the frame rate, memory, pipelines, streaming and start-up ev
 | <kbd>F2</kbd> | Full panel: frame rate and what limits it, picture settings, GPU, memory, CPU and history graphs |
 | <kbd>F3</kbd> | Extended figures: frame-time breakdown, GPU clock, temperature and power (NVIDIA only), VRAM use, submission thread, uploads, draws and ray-tracing work |
 | <kbd>F4</kbd> | Settings menu. On a controller, press View and Menu together. |
-| <kbd>F7</kbd> | First-person view on or off |
+| <kbd>F7</kbd> | First-person view on or off, with `set RAVANA_FIRST_PERSON=1` (in testing) |
 | <kbd>F9</kbd> | Release or capture the mouse |
 
 These keys never reach the game. Panel text follows Windows' display scaling, and `[overlay] size` adjusts it. <kbd>Alt</kbd>+<kbd>F4</kbd> still closes the game.
@@ -483,7 +483,7 @@ layout = "experimental"   # first controller layout: experimental, standard or e
 aim = "hold"              # or "toggle"
 hold_time = 0.5           # seconds a long press holds its button, 0.25 to 2
 walk_scale = 0.4          # how far the walk key lets the left stick go, 0.1 to 1
-first_person = false      # the game's first-person view; F7 switches it during play
+first_person = false      # the game's first-person view, with RAVANA_FIRST_PERSON=1; F7 switches it during play
 
 [controls.mouse]
 sensitivity = 4.0         # 0.05 to 100
