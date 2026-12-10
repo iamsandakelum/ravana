@@ -227,8 +227,11 @@ pub fn mask_stage(row: u32) -> Arc<Shader> {
     }
     let mut bytes = MASK_STAGE.to_vec();
     bytes.extend(row.to_le_bytes());
+    let program = quad_mask::mask_stage(row);
+    super::container_kept(bytes.len());
+    super::translation_kept(program.finished.container.len());
     let translation = Arc::new(Translation {
-        program: quad_mask::mask_stage(row),
+        program,
         stores: Stores::default(),
         group: [0; 3],
         resources: Vec::new(),
@@ -447,6 +450,7 @@ impl Translator {
 /// ask of it.
 fn translation_of(data: &[u8], program: HostProgram) -> Arc<Translation> {
     let (group, resources) = native_facts(data);
+    super::translation_kept(program.finished.container.len());
     Arc::new(Translation {
         stores: container_stores(data),
         group,

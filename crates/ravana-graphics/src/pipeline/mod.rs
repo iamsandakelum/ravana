@@ -8,7 +8,7 @@
 
 use std::collections::HashMap;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 
 use windows::Win32::Graphics::Direct3D12::{
@@ -87,6 +87,54 @@ pub struct Shader {
 static SHADERS: LazyLock<Mutex<HashMap<[u8; 32], Arc<Shader>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
+/// What the shader table keeps in memory, as [`Kept`] has it in order:
+/// the containers whose bytes it holds and their bytes, the translations
+/// whose PC programs it holds and their programs' bytes.
+static KEPT: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// What the shader table keeps in memory: nothing of it is let go, so
+/// each count is what the run met.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Kept {
+    /// The shader containers whose bytes are held.
+    pub containers: u64,
+    /// Their bytes.
+    pub container_bytes: u64,
+    /// The translations whose PC programs are held, pixel programs' forms
+    /// for their pipelines among them.
+    pub translations: u64,
+    /// The bytes of those programs.
+    pub translation_bytes: u64,
+}
+
+/// What the shader table keeps in memory now.
+pub fn kept() -> Kept {
+    let [containers, container_bytes, translations, translation_bytes] =
+        KEPT.each_ref().map(|count| count.load(Ordering::Relaxed));
+    Kept {
+        containers,
+        container_bytes,
+        translations,
+        translation_bytes,
+    }
+}
+
+/// Counts one more held of the pair of [`KEPT`] from `first`, `bytes` long.
+fn count_kept(first: usize, bytes: usize) {
+    KEPT[first].fetch_add(1, Ordering::Relaxed);
+    KEPT[first + 1].fetch_add(u64::try_from(bytes).unwrap_or(u64::MAX), Ordering::Relaxed);
+}
+
+/// Counts a shader container of `bytes` as held.
+pub(crate) fn container_kept(bytes: usize) {
+    count_kept(0, bytes);
+}
+
+/// Counts a translation whose PC program is `bytes` long as held.
+pub(crate) fn translation_kept(bytes: usize) {
+    count_kept(2, bytes);
+}
+
 /// The shader of `stage` whose container is `bytes`: the one already met
 /// with the same bytes, else a new one, a compute container known by the
 /// program names the fill light looks for.
@@ -98,6 +146,7 @@ pub fn intern(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
         let fill_light = (stage == "compute")
             .then(|| crate::draw::fill_light::program(bytes))
             .flatten();
+        container_kept(bytes.len());
         Arc::new(Shader {
             stage,
             short,
@@ -380,4 +429,27 @@ pub unsafe extern "system" fn create_stream(
     }
     let (root, stages, state) = unsafe { walk(head.at, head.size) };
     unsafe { give(root, stages, Some(state), iid, out) }
+}
+
+#[cfg(test)]
+mod kept_tests {
+    use std::sync::Arc;
+
+    use super::{intern, kept};
+
+    /// A container met for the first time is counted as held, with its
+    /// bytes, and met again it is the same shader.
+    #[test]
+    fn a_new_container_is_counted_held() {
+        let bytes: Vec<u8> = (0..4_096_u32)
+            .map(|at| u8::try_from(at % 251).unwrap_or(0))
+            .chain(*b"a container counted once")
+            .collect();
+        let before = kept();
+        let first = intern("pixel", &bytes);
+        let after = kept();
+        assert!(after.containers > before.containers);
+        assert!(after.container_bytes >= before.container_bytes + bytes.len() as u64);
+        assert!(Arc::ptr_eq(&first, &intern("pixel", &bytes)));
+    }
 }
