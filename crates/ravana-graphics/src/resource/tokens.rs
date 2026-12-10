@@ -80,6 +80,11 @@ static KEPT_CHECK: Flag = Flag::new("RAVANA_KEPT_CHECK", Rule::OnlyIfOne);
 /// to be dropped at the next trim.
 static KEPT_LET_GO: Flag = Flag::new("RAVANA_KEPT_LET_GO", Rule::OnUnlessZero);
 
+/// `RAVANA_KEPT_UNDER_TARGET`, on unless `0`: a texture whose users go
+/// while the card's use stands over the kept textures' target goes at once,
+/// as the trim would drop it within the second.
+static KEPT_UNDER_TARGET: Flag = Flag::new("RAVANA_KEPT_UNDER_TARGET", Rule::OnUnlessZero);
+
 /// `RAVANA_LEVELS_AHEAD`, on unless `0`: the texture a token's levels are
 /// uploaded into is made on the worker that detiled them, while the card has room,
 /// so the drain on the submitting thread only records copies and barriers;
@@ -271,10 +276,12 @@ pub enum Count {
     LetGo,
     /// Their bytes.
     LetGoBytes,
+    /// Of those, the ones let go as the card's use stood over the target.
+    LetGoOver,
 }
 
 /// How many counts there are.
-const COUNTS: usize = Count::LetGoBytes as usize + 1;
+const COUNTS: usize = Count::LetGoOver as usize + 1;
 
 /// What the design takes from the title and could be wrong, counted and
 /// said once each.
@@ -525,6 +532,18 @@ impl Layer {
             .unwrap_or_else(PoisonError::into_inner)
             .store
             .letting_go(let_go);
+        self
+    }
+
+    /// The layer, its store keeping a texture whose users go only while the
+    /// card's use stands at or under the target when `under_target`.
+    #[must_use]
+    pub fn keeping_under_target(mut self, under_target: bool) -> Self {
+        self.state
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner)
+            .store
+            .keeping_under_target(under_target);
         self
     }
 
@@ -1402,7 +1421,8 @@ pub struct Gauges {
 
 /// The run's layer, keeping complete textures unless
 /// `RAVANA_KEPT_LEVELS=0` and letting one go at once while the card has no
-/// room for it unless `RAVANA_KEPT_LET_GO=0`, comparing the levels a kept
+/// room for it unless `RAVANA_KEPT_LET_GO=0`, or stands over the target unless
+/// `RAVANA_KEPT_UNDER_TARGET=0`, comparing the levels a kept
 /// texture answered with it at `RAVANA_KEPT_CHECK=1`, making the textures
 /// levels go into
 /// where they were detiled unless `RAVANA_LEVELS_AHEAD=0` and those of level
@@ -1411,6 +1431,7 @@ pub struct Gauges {
 static LAYER: LazyLock<Layer> = LazyLock::new(|| {
     Layer::new(KEPT_LEVELS.on())
         .letting_go(KEPT_LET_GO.on())
+        .keeping_under_target(KEPT_UNDER_TARGET.on())
         .checking(KEPT_CHECK.on())
         .making_ahead(LEVELS_AHEAD.on())
         .making_drops_ahead(drops::switched_on())

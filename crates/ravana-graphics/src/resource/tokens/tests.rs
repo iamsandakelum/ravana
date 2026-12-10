@@ -969,6 +969,51 @@ fn textures_with_no_room_go_at_once() {
     }
 }
 
+/// A store keeping only under the target lets a texture whose users go
+/// go at once while the last look has the card's use over the target,
+/// though the blocks have the room the trim asks, counted apart; at or
+/// under the target, or with the switch off, it is kept as before.
+#[test]
+fn nothing_is_kept_over_the_target() {
+    let over = Figures {
+        used: 800 << 20,
+        budget: 1 << 30,
+        line: 0,
+        free: 600 << 20,
+        started: 10,
+        finished: 5,
+        frame: 1,
+    };
+    let under = Figures {
+        used: 700 << 20,
+        ..over
+    };
+    let layer = Layer::new(true).letting_go(true).keeping_under_target(true);
+    release_one(&layer, 0, 1 << 20);
+    layer.trim(Some(&over), 1);
+    assert_eq!(layer.gauges().kept, 1);
+    release_one(&layer, 1, 2 << 20);
+    assert_eq!(layer.gauges().kept, 1);
+    assert_eq!(
+        (
+            layer.count(Count::LetGo),
+            layer.count(Count::LetGoBytes),
+            layer.count(Count::LetGoOver)
+        ),
+        (1, 2 << 20, 1)
+    );
+    layer.trim(Some(&under), 2);
+    release_one(&layer, 2, 4 << 20);
+    assert_eq!(layer.gauges().kept, 2);
+    assert_eq!(layer.count(Count::LetGoOver), 1);
+    let plain = Layer::new(true).letting_go(true);
+    release_one(&plain, 0, 1 << 20);
+    plain.trim(Some(&over), 1);
+    release_one(&plain, 1, 2 << 20);
+    assert_eq!(plain.gauges().kept, 2);
+    assert_eq!(plain.count(Count::LetGo), 0);
+}
+
 /// With no figures for the card's memory nothing is kept (said).
 #[test]
 fn no_figures_keep_nothing() {
