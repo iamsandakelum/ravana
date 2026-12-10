@@ -6,7 +6,8 @@
 //! used. Sony's pads are told apart from the XInput pads: a remapper hands
 //! a Sony pad's every press on as an XInput pad's too, so an XInput pad's
 //! use within `MIRRORED` of a Sony pad's, before or after it, is the
-//! Sony pad's. Every device always drives the game.
+//! Sony pad's. Every device always drives the game. The overlay asks
+//! which controller is in use, and whether it is wireless.
 
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 
@@ -235,6 +236,85 @@ impl Tracker {
     }
 }
 
+/// A controller's model, as the overlay names it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Model {
+    /// An XInput controller.
+    Xbox,
+    /// The PlayStation 4's pad.
+    DualShock4,
+    /// The PlayStation 5's pad, the Edge among them.
+    DualSense,
+}
+
+/// The controller in use, as the overlay shows it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Gamepad {
+    /// Its model.
+    pub model: Model,
+    /// Whether it is connected without a wire: over Bluetooth or a
+    /// wireless adapter.
+    pub wireless: bool,
+}
+
+/// The XInput slots: a bit for each connected in the low four, and a bit
+/// for each connected without a wire in the high four.
+static XINPUT: AtomicU8 = AtomicU8::new(0);
+
+/// Notes the XInput pad in `slot`, 0 to 3: connected, and whether without
+/// a wire, or none for gone.
+pub(crate) fn xinput_slot(slot: u32, wireless: Option<bool>) {
+    let (connected, unwired) = (1_u8 << (slot & 3), 0x10_u8 << (slot & 3));
+    match wireless {
+        None => XINPUT.fetch_and(!(connected | unwired), Ordering::AcqRel),
+        Some(false) => {
+            XINPUT.fetch_and(!unwired, Ordering::AcqRel);
+            XINPUT.fetch_or(connected, Ordering::AcqRel)
+        }
+        Some(true) => XINPUT.fetch_or(connected | unwired, Ordering::AcqRel),
+    };
+}
+
+/// The controller in use, the device being `device`, the XInput slots
+/// `slots` as [`XINPUT`] holds them, and `sony` the Sony pad read first:
+/// the Sony pad while it is the PlayStation pad; the lowest XInput slot
+/// connected while it is the controller, else the Sony pad; none while the
+/// keyboard and mouse are in use.
+fn gamepad_of(
+    device: Device,
+    slots: u8,
+    sony: Option<(crate::sony::Model, bool)>,
+) -> Option<Gamepad> {
+    let sony = sony.map(|(model, wireless)| Gamepad {
+        model: match model {
+            crate::sony::Model::DualShock4 => Model::DualShock4,
+            crate::sony::Model::DualSense => Model::DualSense,
+        },
+        wireless,
+    });
+    let connected = slots & 0x0F;
+    let xinput = (connected != 0).then(|| Gamepad {
+        model: Model::Xbox,
+        wireless: slots & (0x10 << connected.trailing_zeros()) != 0,
+    });
+    match device {
+        Device::Keyboard => None,
+        Device::PlayStation => sony,
+        Device::Controller => xinput.or(sony),
+    }
+}
+
+/// The controller in use, for the overlay; none while the keyboard and
+/// mouse are in use, or no controller is known.
+#[must_use]
+pub fn gamepad() -> Option<Gamepad> {
+    gamepad_of(
+        current(),
+        XINPUT.load(Ordering::Acquire),
+        crate::sony::first(),
+    )
+}
+
 /// The device in use, as published: 0 a controller, 1 the keyboard, 2 a
 /// PlayStation pad.
 static CURRENT: AtomicU8 = AtomicU8::new(0);
@@ -281,7 +361,9 @@ pub fn generation() -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{Device, MIRRORED, Tracker};
+    use std::sync::atomic::Ordering;
+
+    use super::{Device, Gamepad, MIRRORED, Model, Tracker, XINPUT, gamepad_of, xinput_slot};
     use crate::key::Key;
     use crate::pad::{self, Pad};
 
@@ -398,5 +480,54 @@ mod tests {
         assert!(tracker.key_down(Key::named("W").unwrap()));
         assert!(!tracker.controller(&rest, Some(&rest), MIRRORED + 4_000));
         assert_eq!(tracker.current(), Device::Keyboard);
+    }
+
+    /// The overlay's controller is the Sony pad while it is the PlayStation
+    /// pad, the lowest XInput slot while the controller is in use, the Sony
+    /// pad when no XInput pad is connected, and none for the keyboard.
+    #[test]
+    fn names_the_controller_in_use() {
+        let sony = Some((crate::sony::Model::DualSense, true));
+        let both_slots = 0b0010_0011;
+        assert_eq!(
+            gamepad_of(Device::PlayStation, both_slots, sony),
+            Some(Gamepad {
+                model: Model::DualSense,
+                wireless: true
+            })
+        );
+        assert_eq!(
+            gamepad_of(Device::Controller, both_slots, sony),
+            Some(Gamepad {
+                model: Model::Xbox,
+                wireless: false
+            })
+        );
+        assert_eq!(
+            gamepad_of(Device::Controller, 0b0010_0010, None),
+            Some(Gamepad {
+                model: Model::Xbox,
+                wireless: true
+            })
+        );
+        assert_eq!(
+            gamepad_of(Device::Controller, 0, sony).map(|pad| pad.model),
+            Some(Model::DualSense)
+        );
+        assert_eq!(gamepad_of(Device::Keyboard, both_slots, sony), None);
+        assert_eq!(gamepad_of(Device::PlayStation, both_slots, None), None);
+    }
+
+    /// A slot noted connected without a wire sets both its bits, connected
+    /// with one only the first, and gone neither.
+    #[test]
+    fn notes_xinput_slots() {
+        let bits = || XINPUT.load(Ordering::Acquire) & 0b0100_0100;
+        xinput_slot(2, Some(true));
+        assert_eq!(bits(), 0b0100_0100);
+        xinput_slot(2, Some(false));
+        assert_eq!(bits(), 0b0000_0100);
+        xinput_slot(2, None);
+        assert_eq!(bits(), 0);
     }
 }

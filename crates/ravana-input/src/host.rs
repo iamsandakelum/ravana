@@ -24,7 +24,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, MAPVK_VSC_TO_VK_EX, MapVirtualKeyW,
 };
 use windows::Win32::UI::Input::XboxController::{
-    XINPUT_STATE, XINPUT_VIBRATION, XInputGetState, XInputSetState,
+    XINPUT_CAPABILITIES, XINPUT_CAPS_WIRELESS, XINPUT_FLAG_GAMEPAD, XINPUT_STATE, XINPUT_VIBRATION,
+    XInputGetCapabilities, XInputGetState, XInputSetState,
 };
 use windows::Win32::UI::Input::{
     GetRawInputBuffer, GetRawInputData, HRAWINPUT, MOUSE_MOVE_ABSOLUTE, RAWINPUT, RAWINPUTDEVICE,
@@ -741,6 +742,14 @@ struct Slot {
     next_probe: Option<Instant>,
 }
 
+/// Whether the XInput pad in `slot` is connected without a wire, as its
+/// capabilities say.
+fn unwired(slot: u32) -> bool {
+    let mut capabilities = XINPUT_CAPABILITIES::default();
+    let read = unsafe { XInputGetCapabilities(slot, XINPUT_FLAG_GAMEPAD, &raw mut capabilities) };
+    read == 0 && capabilities.Flags.0 & XINPUT_CAPS_WIRELESS.0 != 0
+}
+
 /// Whether a Sony pad's use shows a PlayStation pad's buttons, unless
 /// `RAVANA_PLAYSTATION_PROMPTS=0`.
 fn playstation_prompts() -> bool {
@@ -762,7 +771,8 @@ fn controllers(slots: &mut [Slot; SLOTS], sony: Option<Pad>) -> Pad {
         let mut state = XINPUT_STATE::default();
         let found = unsafe { XInputGetState(index, &raw mut state) } == 0;
         if found != slot.connected {
-            tracing::info!(target: "input", slot = index, connected = found, "a controller came or went");
+            let wireless = found && unwired(index);
+            tracing::info!(target: "input", slot = index, connected = found, wireless, "a controller came or went");
             slot.connected = found;
             let bit = 1 << index;
             if found {
@@ -770,6 +780,7 @@ fn controllers(slots: &mut [Slot; SLOTS], sony: Option<Pad>) -> Pad {
             } else {
                 CONNECTED.fetch_and(!bit, Ordering::Relaxed);
             }
+            device::xinput_slot(index, found.then_some(wireless));
         }
         if !found {
             slot.next_probe = Some(now + PROBE);
