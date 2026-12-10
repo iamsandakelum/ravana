@@ -540,7 +540,7 @@ upscaling = "dlss-balanced"
 | `[graphics] dlss_preset` | `auto`, `default`, `e`, `f`, `j`, `k`, `l`, `m` | `auto` is M on RTX 40 and 50, and DLSS's own choice on RTX 20 and 30. |
 | `[graphics] sharpening` | `auto`, `off`, `0` to `1` | `auto` is none, as on the console. NVIDIA Image Scaling sharpens DLSS and DLAA output only. |
 | `[graphics] frame_generation` | `off`, `dlss-2x` to `dlss-6x`, `fsr-2x` | `off`. DLSS makes 2x on RTX 40, up to 6x on RTX 50, and none on older GPUs. A higher choice is lowered to what the GPU supports. `fsr-2x` works on any GPU, with DLSS or FSR upscaling. |
-| `[graphics] ray_tracing` | `off`, `software`, `hardware` | `off` turns off the game's traced shadows and lowers its global illumination and reflections. `software` gives the console's picture on the shader cores, slowly. `hardware` uses DXR 1.1 on the RT cores. |
+| `[graphics] ray_tracing` | `off`, `software`, `hardware` | `off` turns off the game's traced shadows and lowers its reflections and ray tracing structures; global illumination keeps the game's own quality. `software` gives the console's picture on the shader cores, slowly. `hardware` uses DXR 1.1 on the RT cores. |
 | `[graphics] texture_detail` | `auto`, `all`, `on-demand` | `auto` keeps all detail from 12 GB of VRAM and loads it on demand below. On demand saves VRAM, but textures can blur until their detail arrives. |
 | `[graphics] vram_limit` | `auto`, `6` to `24` | `auto` uses what Windows reports. Lower it, in GB, to leave VRAM for other programs. |
 | `[graphics] dark_areas` | `0` to `4` | `0.8`. Estimated light added to shaded areas without hardware ray tracing, less smooth than the console's traced light. `0` leaves black or blocky patches indoors. |
