@@ -9,7 +9,11 @@
 //! memory there reads bytes the card never wrote back, so each of Ravana's
 //! own reads of it is counted by reader, expected none; a line a second
 //! gives the copies made and the reads. Windows over the pool stay as they
-//! are.
+//! are. While the pool is shared (`crate::resource::shared`) a copy lies at
+//! its buffer's place in the pool's shared heap, where buffers and textures
+//! the title gives the same pages share the card's memory too, and buffers
+//! over the same pages see each other's bytes again, as on the console;
+//! else it is a buffer of its own.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -100,23 +104,30 @@ pub fn in_pool(start: u64, length: u64) -> bool {
 
 /// The card's own copy of the buffer over `[start, start + length)`,
 /// made on `host` when the pool is the card's and the buffer lies all in
-/// it; none otherwise, or when the card gives no buffer, where the usual
-/// copy is made instead.
+/// it: placed in the pool's shared heap where the pool is shared and the
+/// buffer has a place there, else a buffer of its own; none otherwise, or
+/// when the card gives no buffer, where the usual copy is made instead.
 pub fn made(host: &Host, start: u64, length: u64) -> Option<Arc<Copy>> {
     if !wanted() || !in_pool(start, length) {
         return None;
     }
     let size = length.next_multiple_of(COPY_STEP);
-    let Some((buffer, on_card)) = factory::placeable(host, size) else {
-        count(Counted::NoMemory as usize, 1);
-        return None;
-    };
+    let (buffer, on_card) =
+        if let Some(buffer) = crate::resource::shared::placed_buffer(host, start, length) {
+            (buffer, true)
+        } else {
+            let Some((buffer, on_card)) = factory::placeable(host, size) else {
+                count(Counted::NoMemory as usize, 1);
+                return None;
+            };
+            crate::removal::name(&buffer.resource, || {
+                format!("the alias pool at {start:#x}, {length} bytes, the card's")
+            });
+            (buffer, on_card)
+        };
     if !on_card {
         count(IN_PC, 1);
     }
-    crate::removal::name(&buffer.resource, || {
-        format!("the alias pool at {start:#x}, {length} bytes, the card's")
-    });
     let copy = Arc::new_cyclic(|myself| Copy::fed(start, length, buffer, myself.clone()));
     if super::ledger::on() {
         COUNTED_COPIES

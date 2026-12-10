@@ -16,9 +16,10 @@
 //! (`crate::list::barrier::laid`), and Ravana's own work never touches a
 //! copy given up.
 //!
-//! **Members** are the title's objects made at addresses of the pool,
-//! textures the card writes and, once their copies are placed here
-//! (`BUFFER_MEMBERS`), buffers ([`member`]), until they go ([`gone`]).
+//! **Members** are the title's objects made at addresses of the pool
+//! ([`member`]), textures the card writes and buffers, whose copies
+//! `crate::memory::owned` places here (`BUFFER_MEMBERS`), until they go
+//! ([`gone`]).
 //!
 //! **A layout** of a reservation is made at the first place asked in it
 //! ([`texture`], [`placed_buffer`]): each member's size and alignment on the
@@ -107,10 +108,10 @@ const HEAP_KEY: GUID = GUID::from_u128(0x5f0c_3a7e_9d24_4b61_a8f3_2e17_c64b_90d5
 const WRITTEN: u32 = RENDER_TARGET | DEPTH_STENCIL | UNORDERED;
 
 /// Whether the pool's buffers are members, laid out beside its textures:
-/// only once their copies are placed through [`placed_buffer`]
-/// (`crate::memory::owned`), as a buffer laid out but placed elsewhere
-/// leaves its room in the heaps unused.
-const BUFFER_MEMBERS: bool = false;
+/// they are, as their copies are placed through [`placed_buffer`]
+/// (`crate::memory::owned`); a buffer laid out but placed elsewhere would
+/// leave its room in the heaps unused.
+const BUFFER_MEMBERS: bool = true;
 
 #[cfg(test)]
 thread_local! {
