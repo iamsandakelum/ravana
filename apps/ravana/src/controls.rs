@@ -15,7 +15,7 @@ use ravana_input::bindings::{Output, Table};
 use ravana_input::key::Key;
 use ravana_input::layer::{LAYERS, Layer, ViewButton};
 use ravana_input::layout::Layout;
-use ravana_input::settings::{Aim, MenuCursor, Prompts, Settings};
+use ravana_input::settings::{Aim, MenuCursor, MouseIn, Prompts, Settings};
 
 /// The columns an action's name is padded to; two more spaces come before
 /// its keys.
@@ -111,6 +111,7 @@ fn does(output: Output) -> String {
         Output::HoldOnly(control) => format!("{} hold", control.name()),
         Output::Walk => String::from("slow left stick"),
         Output::Sticks => String::from("both sticks"),
+        Output::FreeLook => String::from("mouse to the camera"),
         Output::Nothing => String::from("nothing"),
     }
 }
@@ -196,28 +197,31 @@ fn header(settings: &Settings) -> [(&'static str, Vec<Piece>); 6] {
         Aim::Toggle => "from one press of the aim key to the next",
     };
     let mouse = settings.mouse;
+    let mut mouse_row = vec![
+        plain(format!("sensitivity {:.1}", mouse.sensitivity)),
+        dot(),
+        plain(format!("aiming {:.1}", mouse.aiming)),
+        dot(),
+        plain(format!("vehicles {:.1}", mouse.vehicles)),
+        dot(),
+        plain(if mouse.invert_y {
+            "inverted"
+        } else {
+            "not inverted"
+        }),
+    ];
+    for (moves, words) in [(mouse.flight, "flies"), (mouse.steering, "steers")] {
+        if moves == MouseIn::Stick {
+            mouse_row.extend([dot(), plain(words)]);
+        }
+    }
     [
         ("prompts", vec![plain(prompts)]),
         ("pointer", pointer),
         ("view", vec![plain(view)]),
         ("layout", vec![plain(layout)]),
         ("aim", vec![plain(aim)]),
-        (
-            "mouse",
-            vec![
-                plain(format!("sensitivity {:.1}", mouse.sensitivity)),
-                dot(),
-                plain(format!("aiming {:.1}", mouse.aiming)),
-                dot(),
-                plain(format!("vehicles {:.1}", mouse.vehicles)),
-                dot(),
-                plain(if mouse.invert_y {
-                    "inverted"
-                } else {
-                    "not inverted"
-                }),
-            ],
-        ),
+        ("mouse", mouse_row),
     ]
 }
 

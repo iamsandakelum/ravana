@@ -178,6 +178,19 @@ fn held_buttons_do_not_change_meaning() {
     assert_eq!(run.last.buttons & pad::A, pad::A);
 }
 
+/// Mouse4 at the wheel is a free-look key: held, it presses nothing and
+/// the mapper says it is held; let go, it no longer is.
+#[test]
+fn free_look_is_held() {
+    let mut run = Run::new(DRIVING);
+    run.step(&[Event::Down(key("Mouse4"))]);
+    run.wait(60_000);
+    assert!(run.mapper.free_look());
+    assert_eq!(run.last.buttons, 0);
+    run.step(&[Event::Up(key("Mouse4"))]);
+    assert!(!run.mapper.free_look());
+}
+
 /// W held into the driver's seat stops walking and accelerates.
 #[test]
 fn held_w_becomes_throttle() {
