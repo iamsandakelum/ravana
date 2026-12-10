@@ -416,6 +416,16 @@ impl Table {
         self.generation
     }
 
+    /// The first key that presses both sticks at once in `stack`, as the
+    /// special ability's; none where no key does.
+    #[must_use]
+    pub fn both_sticks_key(&self, stack: Stack) -> Option<Key> {
+        (0..KEYS).filter_map(Key::from_index).find(|key| {
+            self.slot(stack, *key)
+                .is_some_and(|slot| slot.output == Output::Sticks)
+        })
+    }
+
     /// What `key` does in `stack`.
     #[must_use]
     pub fn slot(&self, stack: Stack, key: Key) -> Option<Slot> {

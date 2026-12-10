@@ -203,10 +203,17 @@ impl Catalogue {
     }
 }
 
-/// The picture of the keys that press both sticks in `stack`, side by
-/// side: the left stick's key, then the right's; none when either has no
-/// key.
+/// The picture of the keys that press both sticks in `stack`: the one key
+/// that presses both at once where one does, as the special ability's;
+/// else side by side the left stick's key, then the right's; none when
+/// either has no key.
 fn both_sticks(table: &Table, stack: Stack) -> Option<Picture> {
+    if let Some(key) = table.both_sticks_key(stack) {
+        return Some(Picture {
+            form: Form::Level,
+            keys: vec![key],
+        });
+    }
     let left = table.keycap(stack, Control::LeftStickPress, Some(Kind::Tap))?;
     let right = table.keycap(stack, Control::RightStickPress, Some(Kind::Tap))?;
     Some(Picture {

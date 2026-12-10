@@ -401,7 +401,7 @@ fn toggle_aim() {
 }
 
 /// Keys pushing the left stick two ways reach the rim on foot and its
-/// corner in vehicles; walking halves it.
+/// corner in vehicles; walking shortens it to the walk scale.
 #[test]
 fn sticks_from_keys() {
     let mut run = Run::new(ON_FOOT);
@@ -411,7 +411,7 @@ fn sticks_from_keys() {
     let both = driving.step(&[Event::Down(key("D")), Event::Down(key("LShift"))]);
     assert_eq!((both.left_x, both.left_y), (1.0, 1.0));
     let walking = built_walk();
-    assert_eq!(walking.left_y, 0.5);
+    assert!((walking.left_y - 0.4).abs() < 1e-6);
 }
 
 /// The pad of W held with a walk key bound and held.

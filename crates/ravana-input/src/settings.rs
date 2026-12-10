@@ -113,6 +113,8 @@ pub struct Settings {
     /// Seconds a key held for a long press keeps the button down at
     /// least.
     pub hold_time: f32,
+    /// How far the walk key lets keys push the left stick, of 1.
+    pub walk_scale: f32,
     /// The mouse.
     pub mouse: Mouse,
 }
@@ -128,6 +130,7 @@ impl Default for Settings {
             vehicle_layout: Layout::Experimental,
             aim: Aim::Hold,
             hold_time: 0.5,
+            walk_scale: 0.4,
             mouse: Mouse::default(),
         }
     }
@@ -330,11 +333,12 @@ fn read_setting(
             };
         }),
         "hold_time" => number(key, value, 0.25..=2.0).map(|seconds| settings.hold_time = seconds),
+        "walk_scale" => number(key, value, 0.1..=1.0).map(|scale| settings.walk_scale = scale),
         _ => Err(Problem::at(
             span,
             format!(
                 "{key} is not a setting of [controls]; the settings are prompts, menu_cursor, \
-                 view_button, layout, aim, hold_time and the tables mouse and {}",
+                 view_button, layout, aim, hold_time, walk_scale and the tables mouse and {}",
                 layer_names()
             ),
         )),
@@ -561,6 +565,10 @@ mod tests {
         assert_eq!(settings.layout, Layout::Experimental);
         assert_eq!(settings.aim, Aim::Toggle);
         assert!((settings.hold_time - 0.75).abs() < 1e-6);
+        let (walking, problems) = parse("[controls]\nwalk_scale = 0.6\n");
+        assert_eq!(problems, Vec::new());
+        assert!((walking.settings.walk_scale - 0.6).abs() < 1e-6);
+        assert!((super::Settings::default().walk_scale - 0.4).abs() < 1e-6);
         assert!((settings.mouse.sensitivity - 2.0).abs() < 1e-6);
         assert!(settings.mouse.invert_y);
         assert_eq!(settings.mouse.recentre, Recentre::Never);
