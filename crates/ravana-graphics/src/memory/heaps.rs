@@ -35,9 +35,12 @@
 //! zeros when made, as a committed one does. A taker of a named piece never
 //! makes a heap; with none free it is told so, and its buffer is committed
 //! as before. The keeper keeps the free room of every table in use at
-//! [`RESERVE`] or more, a heap made ahead on its own thread, except for a
-//! memory whose empty heaps the sweep lets go: the card's while it stands
-//! past the kept textures' target, the PC's while it is short.
+//! [`RESERVE`] or more, a heap made ahead on its own thread, except for the
+//! card's memory while its use stands past the kept textures' target,
+//! where each table keeps the one empty heap it has rather than let it go
+//! and have it made again once the card stands under the target
+//! (`RAVANA_CARD_SPARE`; with it 0 the sweep lets them all go), and for
+//! the PC's while it is short, whose empty heaps the sweep lets go.
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -76,6 +79,15 @@ pub const RESERVE: u64 = HEAP / 2;
 
 /// The empty heaps each memory keeps.
 const SPARES: usize = 1;
+
+/// Whether each table of the card's memory keeps its empty heap while the
+/// card's use stands past the kept textures' target, as it does under it:
+/// `RAVANA_CARD_SPARE`, on unless 0. Letting it go there took a heap off
+/// the card's use, which brought it under the target, and the keeper then
+/// made the heap again, zeroed and made resident: in a 31-minute run the
+/// card's named table made 86 heaps and let 77 go, one each way every five
+/// seconds or so, while its pieces stood at 976 MiB.
+static CARD_SPARE: Flag = Flag::new("RAVANA_CARD_SPARE", Rule::OnUnlessZero);
 
 /// Whether a memory of the PC's keeps its empty heap only while the free
 /// room of its other heaps is under the let-go line, [`let_go_room`], or a
@@ -704,12 +716,14 @@ pub fn refuse(cut: Cut) {
 /// of the empty heaps past one in each memory, and of the PC's memory the
 /// one too while the others' free room holds the let-go line,
 /// [`LEAN_ROOM`] or with `RAVANA_PC_HEAPS_LEAN=0` [`LET_GO_ROOM`], and no
-/// heap came to its table in the last five seconds, every empty heap of
-/// the card's own while its use stands past the kept textures' target,
-/// `over`, and every empty heap of the PC's memory while the PC is `short`
-/// of it, as the sweep does once a second, the named tables' among them,
-/// keeping `over` and `short` for the keeper; a table another thread holds
-/// is left for the next.
+/// heap came to its table in the last five seconds, and every empty heap
+/// of the PC's memory while the PC is `short` of it, as the sweep does
+/// once a second, the named tables' among them, keeping whether the card's
+/// use stands past the kept textures' target, `over`, and `short` for the
+/// keeper, which makes no heap ahead for those memories then; past the
+/// target the card's tables keep one empty heap too, or none with
+/// `RAVANA_CARD_SPARE=0`. A table another thread holds is left for the
+/// next.
 pub fn sweep(host: &Host, (over, short): (bool, bool)) {
     OVER.store(over, Ordering::Relaxed);
     SHORT.store(short, Ordering::Relaxed);
@@ -718,11 +732,7 @@ pub fn sweep(host: &Host, (over, short): (bool, bool)) {
     for named in [false, true] {
         let tables = if named { &NAMED } else { &TABLES };
         for place in ALL {
-            let spares = if (over && place == Place::Card) || (short && place != Place::Card) {
-                0
-            } else {
-                SPARES
-            };
+            let spares = spares_for(place, (over, short), CARD_SPARE.on());
             let reserve = (place != Place::Card && PC_HEAPS_TRIM.on()).then(let_go_room);
             let gone = match tables[place as usize].try_lock() {
                 Ok(mut table) => {
@@ -733,6 +743,19 @@ pub fn sweep(host: &Host, (over, short): (bool, bool)) {
             };
             let_go(gone);
         }
+    }
+}
+
+/// The empty heaps the sweep leaves a table of `place` with the card past
+/// the kept textures' target, `over`, and the PC `short` of memory: none
+/// of the PC's while it is short, none of the card's while it is over
+/// unless `card_spare` keeps one there, else [`SPARES`].
+const fn spares_for(place: Place, (over, short): (bool, bool), card_spare: bool) -> usize {
+    match place {
+        Place::Card if over && !card_spare => 0,
+        Place::Card => SPARES,
+        _ if short => 0,
+        _ => SPARES,
     }
 }
 

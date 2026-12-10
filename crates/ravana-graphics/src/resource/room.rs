@@ -1159,10 +1159,11 @@ fn tell_spill(host: &Host) {
 /// then; while the card is over its line, windows in its mapped memory
 /// idle two seconds go back; while it stands past the kept textures'
 /// target, the emptiest blocks textures are cut from leave the card, the
-/// textures in them moved to the blocks that stay, and neither those blocks
-/// nor the kept heaps of the card's memory keep an empty one; the kept
-/// heaps buffers are cut from take back the pieces the card is done with
-/// and let go of empty heaps past one. A line told when any went, what
+/// textures in them moved to the blocks that stay, and those blocks keep
+/// no empty one, the kept heaps of the card's memory one each
+/// (`RAVANA_CARD_SPARE`); the kept heaps buffers are cut from take back
+/// the pieces the card is done with and let go of empty heaps past one. A
+/// line told when any went, what
 /// fills the card's memory and whether it spills at most once a second,
 /// and where memory goes every five seconds. Windows telling that the card's budget
 /// changed brings the sweep forward to the next submission. It passes
