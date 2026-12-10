@@ -18,6 +18,10 @@
 //! their allocators, the upload buffers of its own the copies read and the
 //! buffers they write are kept until the fence has passed it, as the
 //! owners of the buffers written may let them go as soon as it is made.
+//! A send may map tiles of reserved buffers first, on this queue, ahead
+//! of its copies: a copy queue takes tile mappings, so the copies into a
+//! tile and every list after them find it mapped, and the reserved
+//! buffers are kept until the fence has passed the send.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -25,8 +29,10 @@ use std::sync::{Mutex, OnceLock, PoisonError};
 
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_COMMAND_LIST_TYPE_COPY, D3D12_COMMAND_QUEUE_DESC, D3D12_FENCE_FLAG_NONE,
-    ID3D12CommandAllocator, ID3D12CommandList, ID3D12CommandQueue, ID3D12Device, ID3D12Fence,
-    ID3D12GraphicsCommandList, ID3D12Resource,
+    D3D12_TILE_MAPPING_FLAG_NONE, D3D12_TILE_RANGE_FLAG_NONE, D3D12_TILE_RANGE_FLAG_NULL,
+    D3D12_TILE_REGION_SIZE, D3D12_TILED_RESOURCE_COORDINATE, ID3D12CommandAllocator,
+    ID3D12CommandList, ID3D12CommandQueue, ID3D12Device, ID3D12Fence, ID3D12GraphicsCommandList,
+    ID3D12Heap, ID3D12Resource,
 };
 use windows::core::Interface;
 
@@ -47,6 +53,20 @@ pub struct Up {
     pub offset: u64,
     /// The bytes.
     pub length: u64,
+}
+
+/// A tile mapping the copy queue makes ahead of a send's copies: tile
+/// `tile` of the reserved buffer `resource` mapped to a tile of a heap, or
+/// to no memory.
+#[derive(Debug, Clone)]
+pub struct Tile {
+    /// The reserved buffer.
+    pub resource: ID3D12Resource,
+    /// The tile of the buffer it maps.
+    pub at: u32,
+    /// The heap and its tile the buffer's tile maps to; none to map it to
+    /// no memory.
+    pub memory: Option<(ID3D12Heap, u32)>,
 }
 
 /// The copy queue and its fence, made at the first send.
@@ -200,7 +220,15 @@ pub fn finished() -> u64 {
 /// afterwards waits for; none when there is nothing to send or no queue,
 /// `held` let go at once then.
 pub fn send(host: &Host, ups: &[Up], held: Vec<Buffer>) -> Option<u64> {
-    if ups.is_empty() {
+    send_mapped(host, &[], ups, held)
+}
+
+/// [`send`], `tiles` mapped on the queue ahead of the copies, so the
+/// copies and every list put on the host's queue after them find the
+/// tiles mapped; the reserved buffers are kept until the fence passes the
+/// send. A send of mappings alone signals the fence too.
+pub fn send_mapped(host: &Host, tiles: &[Tile], ups: &[Up], held: Vec<Buffer>) -> Option<u64> {
+    if ups.is_empty() && tiles.is_empty() {
         return None;
     }
     let queue = queue(host)?;
@@ -209,7 +237,10 @@ pub fn send(host: &Host, ups: &[Up], held: Vec<Buffer>) -> Option<u64> {
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .hand();
-    put(queue, host, ups, held, value);
+    map(queue, tiles, value);
+    if !ups.is_empty() {
+        put(queue, host, ups, held, value);
+    }
     signal(queue, value);
     Some(value)
 }
@@ -280,16 +311,113 @@ pub fn pass(host: &Host, sends: impl FnOnce(&mut Pass)) -> Option<u64> {
 /// no signal of their own, keeping `held` and the buffers they write under
 /// the pass's value; whether anything went.
 pub fn send_in(pass: &mut Pass, host: &Host, ups: &[Up], held: Vec<Buffer>) -> bool {
-    if ups.is_empty() {
+    send_in_mapped(pass, host, &[], ups, held)
+}
+
+/// [`send_in`], `tiles` mapped on the queue ahead of the copies, as
+/// [`send_mapped`] maps them, the reserved buffers kept under the pass's
+/// value; a pass that maps tiles alone signals.
+pub fn send_in_mapped(
+    pass: &mut Pass,
+    host: &Host,
+    tiles: &[Tile],
+    ups: &[Up],
+    held: Vec<Buffer>,
+) -> bool {
+    if ups.is_empty() && tiles.is_empty() {
         return false;
     }
     let Some(queue) = queue(host) else {
         return false;
     };
     let _sending = SENDING.lock().unwrap_or_else(PoisonError::into_inner);
-    put(queue, host, ups, held, pass.value);
+    map(queue, tiles, pass.value);
+    if !ups.is_empty() {
+        put(queue, host, ups, held, pass.value);
+    }
     pass.sent = true;
     true
+}
+
+/// Puts `tiles` on `queue`, one call for the tiles of each reserved buffer
+/// mapped to one heap, or to no memory, and keeps each buffer until the
+/// fence passes `value`. Under the turn of sends.
+fn map(queue: &Queue, tiles: &[Tile], value: u64) {
+    if tiles.is_empty() {
+        return;
+    }
+    let key = |tile: &Tile| {
+        (
+            tile.resource.as_raw().addr(),
+            tile.memory
+                .as_ref()
+                .map_or(0, |(heap, _)| heap.as_raw().addr()),
+        )
+    };
+    let mut order: Vec<&Tile> = tiles.iter().collect();
+    order.sort_by_key(|tile| key(tile));
+    for group in order.chunk_by(|one, other| key(one) == key(other)) {
+        let Some(first) = group.first() else {
+            continue;
+        };
+        let coordinates: Vec<D3D12_TILED_RESOURCE_COORDINATE> = group
+            .iter()
+            .map(|tile| D3D12_TILED_RESOURCE_COORDINATE {
+                X: tile.at,
+                Y: 0,
+                Z: 0,
+                Subresource: 0,
+            })
+            .collect();
+        let one = D3D12_TILE_REGION_SIZE {
+            NumTiles: 1,
+            UseBox: false.into(),
+            Width: 1,
+            Height: 1,
+            Depth: 1,
+        };
+        let sizes = vec![one; group.len()];
+        let flag = if first.memory.is_some() {
+            D3D12_TILE_RANGE_FLAG_NONE
+        } else {
+            D3D12_TILE_RANGE_FLAG_NULL
+        };
+        let flags = vec![flag; group.len()];
+        let starts: Vec<u32> = group
+            .iter()
+            .map(|tile| tile.memory.as_ref().map_or(0, |&(_, at)| at))
+            .collect();
+        let counts = vec![1_u32; group.len()];
+        let regions = u32::try_from(group.len()).unwrap_or(u32::MAX);
+        unsafe {
+            queue.queue.UpdateTileMappings(
+                &first.resource,
+                regions,
+                Some(coordinates.as_ptr()),
+                Some(sizes.as_ptr()),
+                first.memory.as_ref().map(|(heap, _)| heap),
+                regions,
+                Some(flags.as_ptr()),
+                Some(starts.as_ptr()),
+                Some(counts.as_ptr()),
+                D3D12_TILE_MAPPING_FLAG_NONE,
+            );
+        }
+    }
+    crate::failure::if_lost(|| String::from("tile mappings on the copy queue of bytes sent up"));
+    let mut kept = HashSet::new();
+    HELD.lock().unwrap_or_else(PoisonError::into_inner).extend(
+        tiles
+            .iter()
+            .filter(|tile| kept.insert(tile.resource.as_raw().addr()))
+            .map(|tile| (value, tile.resource.clone())),
+    );
+}
+
+/// The value of the fence signalled behind the last send or pass.
+#[cfg(test)]
+pub(crate) fn sent() -> u64 {
+    SENT.load(Ordering::Acquire)
 }
 
 /// Puts `ups` on `queue` as runs of lists, each list kept under `value`,

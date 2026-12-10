@@ -11,7 +11,9 @@
 //! in the PC's memory the card reads; the upload memory of a send whose
 //! copies were all dropped is cut again; and an allotment let go rests
 //! behind submissions given a value before and not yet signalled; and a
-//! staged view over a buffer let go stands no more.
+//! staged view over a buffer let go stands no more; and with large buffers
+//! reserved, only the tiles allotments reach have memory, mapped ahead of
+//! their bytes and mapped to no memory once no allotment reaches them.
 
 use super::{
     SLOT, TESTED, UNIT, UNITS, answer, ended, filled, fullest, give_units, holds, make, making,
@@ -543,4 +545,149 @@ fn staged_views_over_a_let_go_buffer_stand_no_more() {
     );
     assert!(gone, "the let go buffer still answers its slots");
     assert!(!after, "a staged view over a let go buffer still stands");
+}
+
+/// The tiles of the reserved buffers of allotments: those an allotment
+/// reaches, those with memory and those mapped, summed.
+fn tile_figures() -> (u64, u64, u64) {
+    super::state().as_ref().map_or((0, 0, 0), |state| {
+        state
+            .holders
+            .values()
+            .filter_map(|holder| holder.tiles.as_ref().map(super::tiles::Tiles::figures))
+            .fold((0, 0, 0), |sum, one| {
+                (sum.0 + one.0, sum.1 + one.1, sum.2 + one.2)
+            })
+    })
+}
+
+/// A range of two slots of allotment addresses for a test, from `lowest`
+/// up, and `bytes` of the test's own memory, from `from` up: their
+/// addresses.
+fn test_memory(lowest: usize, from: usize, bytes: usize) -> (usize, usize) {
+    let reserved = ravana_sys::vm::Placement {
+        lowest,
+        highest: (1 << 40) - 1,
+        alignment: usize::try_from(SLOT).unwrap(),
+        top_down: false,
+    };
+    let range = ravana_sys::vm::allocate(
+        None,
+        usize::try_from(2 * SLOT).unwrap(),
+        0x2000,
+        0x01,
+        reserved,
+    )
+    .expect("the tests' range of allotment addresses could not be reserved");
+    let placement = ravana_sys::vm::Placement {
+        lowest: from,
+        highest: (1 << 37) - 1,
+        alignment: 64 << 10,
+        top_down: false,
+    };
+    let memory = ravana_sys::vm::allocate(None, bytes, 0x3000, 0x04, placement)
+        .expect("the tests' memory could not be had");
+    (range, memory)
+}
+
+/// Waits, five seconds at most, until the copy queue has run every send
+/// so far.
+fn copies_run() {
+    let waiting = std::time::Instant::now();
+    while crate::memory::copy_queue::finished() < crate::memory::copy_queue::sent()
+        && waiting.elapsed() < std::time::Duration::from_secs(5)
+    {
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+}
+
+/// On the card with large buffers reserved: an allotment's buffer is
+/// reserved and the tile its units reach takes memory as it is made,
+/// mapped on the copy queue ahead of its bytes, which the card then holds;
+/// a second allotment reaching on into the next tile maps that one too.
+/// Once both have ended and the card has finished what read them, their
+/// tiles are mapped to no memory at the next send past the idle time, the
+/// card reading zeros there, and the heap's tiles are free again once the
+/// copy queue has run that send.
+#[test]
+fn reserved_buffers_map_tiles_only_where_allotments_lie() {
+    use super::tiles::{HEAP_TILES, IDLE_TESTED, TESTED as TILES_TESTED, on};
+    let _turn = crate::tests::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    ravana_sys::probe::install();
+    ravana_sys::safe::install();
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    TILES_TESTED.store(true, Ordering::Relaxed);
+    if !on(host) {
+        TILES_TESTED.store(false, Ordering::Relaxed);
+        return;
+    }
+    let (range, memory) = test_memory(0x7C_0000_0000, 0x1F_F400_0000, 128 << 10);
+    let pattern: Vec<u8> = (0..0x1_4000_usize)
+        .map(|at| u8::try_from(at % 251).unwrap())
+        .collect();
+    assert!(ravana_sys::safe::write(memory, &pattern));
+    TESTED.store(true, Ordering::Relaxed);
+    super::open(range, usize::try_from(2 * SLOT).unwrap());
+    let first = make(host, 0xA110_0041, memory, 0x3010);
+    let second = make(host, 0xA110_0042, memory + 0x4000, 0x1_0000);
+    let reserved_only = super::state().as_ref().is_some_and(|state| {
+        !state.holders.is_empty() && state.holders.values().all(|holder| holder.tiles.is_some())
+    });
+    let made = tile_figures();
+    send(host);
+    let sent = tile_figures();
+    let copy = first.and_then(|at| answer(at, 16));
+    let read = |at: Option<u64>, bytes: u64| {
+        copy.as_ref()
+            .zip(at)
+            .map(|(copy, at)| read_back(host, copy, at, bytes))
+    };
+    let held = (read(first, 0x3010), read(second, 0x1_0000));
+    ended(0xA110_0041);
+    ended(0xA110_0042);
+    let _ = read(first, 16);
+    settled(host);
+    IDLE_TESTED.store(0, Ordering::Relaxed);
+    if let Some(state) = super::state().as_mut() {
+        state.settle();
+    }
+    send(host);
+    let unmapped = tile_figures();
+    let zeros = (read(second, 64), read(second.map(|at| at + 0xD000), 64));
+    copies_run();
+    let pool = super::state().as_mut().map(|state| {
+        state.settle();
+        (state.pool.heaps(), state.pool.free())
+    });
+    super::close();
+    IDLE_TESTED.store(u64::MAX, Ordering::Relaxed);
+    TILES_TESTED.store(false, Ordering::Relaxed);
+    TESTED.store(false, Ordering::Relaxed);
+    let _ = unsafe { ravana_sys::vm::free(memory, 0, 0x8000) };
+    let _ = unsafe { ravana_sys::vm::free(range, 0, 0x8000) };
+    assert!(reserved_only, "the allotments' buffer was not reserved");
+    assert_eq!(
+        made,
+        (2, 2, 0),
+        "tiles reached, with memory, mapped before the send"
+    );
+    assert_eq!(
+        sent,
+        (2, 2, 2),
+        "tiles reached, with memory, mapped after the send"
+    );
+    assert_eq!(held.0.as_deref(), Some(&pattern[..0x3010]));
+    assert_eq!(held.1.as_deref(), Some(&pattern[0x4000..0x1_4000]));
+    assert_eq!(unmapped, (0, 0, 0), "tiles left mapped once idle");
+    let zero =
+        |bytes: Option<Vec<u8>>| bytes.is_some_and(|bytes| bytes.iter().all(|&byte| byte == 0));
+    assert!(
+        zero(zeros.0) && zero(zeros.1),
+        "a tile let go still reads its bytes"
+    );
+    assert_eq!(pool, Some((1, HEAP_TILES)));
 }

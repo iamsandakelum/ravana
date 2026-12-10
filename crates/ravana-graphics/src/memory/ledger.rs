@@ -20,7 +20,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::sync::{Mutex, PoisonError};
 
 use ravana_core::switches::{Flag, Rule};
-use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
+use windows::Win32::Graphics::Direct3D12::ID3D12Object;
 use windows::core::GUID;
 
 /// Whether each site's allocations are told on lines of their own:
@@ -77,16 +77,16 @@ fn change(site: Site, bytes: u64, taking: bool) {
     }
 }
 
-/// Counts `resource`, `bytes` of the card's own memory when `card`, else of
-/// the PC's, under `what` and the line that asked for it, until its last
-/// reference goes.
+/// Counts `object`, a resource or a heap, `bytes` of the card's own memory
+/// when `card`, else of the PC's, under `what` and the line that asked for
+/// it, until its last reference goes.
 #[track_caller]
-pub fn hold(resource: &ID3D12Resource, what: &'static str, card: bool, bytes: u64) {
+pub fn hold(object: &ID3D12Object, what: &'static str, card: bool, bytes: u64) {
     let asked = std::panic::Location::caller();
     let site: Site = (card, what, short(asked.file()), asked.line());
     change(site, bytes, false);
     let taken = Box::new(move || change(site, bytes, true));
-    if !super::tag::hold(resource, &KEY, taken) {
+    if !super::tag::hold(object, &KEY, taken) {
         change(site, bytes, true);
     }
 }
