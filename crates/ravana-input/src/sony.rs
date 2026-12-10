@@ -7,8 +7,11 @@
 //! Bluetooth a pad is first asked for its calibration, which switches it
 //! from its short reports to its full ones. While an XInput pad is
 //! connected these pads are left out, as a remapper may show the same pad
-//! twice.
+//! twice. The motors the game runs reach each pad through an output report
+//! of its own, written through a second handle so the reads never hold
+//! the writes up, and the light bar lights when the pad is found.
 
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, PoisonError};
 
 use crate::pad::{self, Pad};
@@ -152,6 +155,115 @@ const fn full_reports(model: Model) -> (u8, usize) {
     }
 }
 
+/// The light bar's colour while Ravana reads a pad.
+const LIGHT_BAR: [u8; 3] = [0x00, 0x40, 0xC0];
+
+/// The motors the game runs, the heavy one in the high byte and the light
+/// one in the low, 0 to 255 each.
+static MOTORS: AtomicU32 = AtomicU32::new(0);
+
+/// A level from 0 to 1 as a motor's byte.
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "a level clamped to 0 to 1, scaled into a byte"
+)]
+fn motor(level: f32) -> u8 {
+    (level.clamp(0.0, 1.0) * 255.0).round() as u8
+}
+
+/// Has the pads run their motors as the game asks: `low`, the heavy one,
+/// and `high`, the light one, 0 to 1.
+pub(crate) fn rumble(low: f32, high: f32) {
+    MOTORS.store(
+        u32::from(motor(low)) << 8 | u32::from(motor(high)),
+        Ordering::Relaxed,
+    );
+}
+
+/// The motors the game asks for: the heavy one, then the light one.
+fn motors() -> (u8, u8) {
+    let [light, heavy, ..] = MOTORS.load(Ordering::Relaxed).to_le_bytes();
+    (heavy, light)
+}
+
+/// The CRC-32 of `parts` as one run, as Sony's Bluetooth output reports
+/// end in it: the IEEE polynomial, reflected.
+fn crc32(parts: &[&[u8]]) -> u32 {
+    let mut crc = u32::MAX;
+    for &byte in parts.iter().flat_map(|part| part.iter()) {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            crc = (crc >> 1) ^ (0xEDB8_8320 & (crc & 1).wrapping_neg());
+        }
+    }
+    !crc
+}
+
+/// What an output report sets: the heavy motor, the light one, 0 to 255,
+/// and the light bar's colour when it changes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct Output {
+    /// The heavy motor.
+    heavy: u8,
+    /// The light motor.
+    light: u8,
+    /// The light bar's red, green and blue.
+    colour: Option<[u8; 3]>,
+}
+
+/// The output report of `model` setting `output`, sent over Bluetooth when
+/// `wireless`, padded to `length`, the device's longest output report.
+/// The DualSense's starts 0x02 over USB and 0x31 with its tag over
+/// Bluetooth; the DualShock 4's 0x05 over USB and 0x11 over Bluetooth.
+/// Over Bluetooth the report is 78 bytes, the last four the CRC of the
+/// output header 0xA2 and the rest.
+fn report_for(model: Model, wireless: bool, length: usize, output: Output) -> Vec<u8> {
+    let (head, start): (&[u8], usize) = match (model, wireless) {
+        (Model::DualSense, false) => (&[0x02], 1),
+        (Model::DualSense, true) => (&[0x31, 0x00, 0x10], 3),
+        (Model::DualShock4, false) => (&[0x05], 1),
+        (Model::DualShock4, true) => (&[0x11, 0xC0], 3),
+    };
+    let size = match (model, wireless) {
+        (_, true) => 78,
+        (Model::DualSense, false) => 48,
+        (Model::DualShock4, false) => 32,
+    };
+    let mut report = vec![0_u8; size];
+    report[..head.len()].copy_from_slice(head);
+    match model {
+        Model::DualSense => {
+            report[start] = 0x03;
+            report[start + 2] = output.light;
+            report[start + 3] = output.heavy;
+            if let Some(colour) = output.colour {
+                report[start + 1] |= 0x04;
+                report[start + 38] |= 0x02;
+                report[start + 41] = 0x02;
+                report[start + 44..start + 47].copy_from_slice(&colour);
+            }
+        }
+        Model::DualShock4 => {
+            report[start] = 0x01;
+            report[start + 3] = output.light;
+            report[start + 4] = output.heavy;
+            if let Some(colour) = output.colour {
+                report[start] |= 0x02;
+                report[start + 5..start + 8].copy_from_slice(&colour);
+            }
+        }
+    }
+    if wireless {
+        let crc = crc32(&[&[0xA2], &report[..74]]);
+        report[74..78].copy_from_slice(&crc.to_le_bytes());
+    }
+    if report.len() < length {
+        report.resize(length, 0);
+    }
+    report
+}
+
 /// Whether a HID device path is a Bluetooth device's: its path names the
 /// Bluetooth enumerator or the HID service over Bluetooth.
 fn wireless_path(path: &str) -> bool {
@@ -221,17 +333,19 @@ mod hid {
         SetupDiEnumDeviceInterfaces, SetupDiGetClassDevsW, SetupDiGetDeviceInterfaceDetailW,
     };
     use windows::Win32::Devices::HumanInterfaceDevice::{
-        HIDD_ATTRIBUTES, HidD_GetAttributes, HidD_GetFeature, HidD_GetHidGuid,
+        HIDD_ATTRIBUTES, HIDP_CAPS, HidD_FreePreparsedData, HidD_GetAttributes, HidD_GetFeature,
+        HidD_GetHidGuid, HidD_GetPreparsedData, HidP_GetCaps, PHIDP_PREPARSED_DATA,
     };
     use windows::Win32::Foundation::{CloseHandle, GENERIC_READ, GENERIC_WRITE, HANDLE};
     use windows::Win32::Storage::FileSystem::{
         CreateFileW, FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
-        ReadFile,
+        ReadFile, WriteFile,
     };
     use windows::core::PCWSTR;
 
     use super::{
-        Model, adapter_empty, full_reports, model_of, note, pad_of, reading, wireless_path,
+        LIGHT_BAR, Model, Output, adapter_empty, full_reports, model_of, motors, note, pad_of,
+        reading, report_for, wireless_path,
     };
 
     /// How often new pads are looked for.
@@ -245,12 +359,11 @@ mod hid {
                 if reading(&path) {
                     continue;
                 }
-                if let Some((handle, model)) = open(&path) {
-                    let device = Device(handle);
+                if let Some(opened) = open(&path) {
                     note(&path, Some(crate::pad::Pad::default()));
                     let spawned = std::thread::Builder::new()
                         .name("ravana-sony-pad".into())
-                        .spawn(move || read(&path, &device, model));
+                        .spawn(move || read(&path, &opened));
                     if let Err(error) = spawned {
                         tracing::warn!(target: "input", %error, "a Sony pad is not read");
                     }
@@ -260,7 +373,7 @@ mod hid {
         }
     }
 
-    /// An open pad's handle, closed when dropped.
+    /// An open handle, closed when dropped.
     struct Device(HANDLE);
 
     /// A file handle may be used from any thread.
@@ -271,6 +384,20 @@ mod hid {
         fn drop(&mut self) {
             let _ = unsafe { CloseHandle(self.0) };
         }
+    }
+
+    /// A pad opened: the handle it is read through, the one it is written
+    /// through when it could be opened, its model and its longest output
+    /// report's length.
+    struct Opened {
+        /// The handle reports are read through.
+        read: Device,
+        /// The handle output reports are written through.
+        write: Option<Device>,
+        /// The pad.
+        model: Model,
+        /// Its longest output report, in bytes.
+        length: usize,
     }
 
     /// The device path of every HID device present.
@@ -332,14 +459,13 @@ mod hid {
         found
     }
 
-    /// The device at `path` opened, when it is a Sony pad Ravana reads,
-    /// with its model; over Bluetooth it was asked for its full reports.
-    fn open(path: &str) -> Option<(HANDLE, Model)> {
+    /// The device at `path` opened with `access`.
+    fn handle(path: &str, access: u32) -> Option<Device> {
         let wide: Vec<u16> = path.encode_utf16().chain(Some(0)).collect();
-        let handle = unsafe {
+        unsafe {
             CreateFileW(
                 PCWSTR(wide.as_ptr()),
-                (GENERIC_READ | GENERIC_WRITE).0,
+                access,
                 FILE_SHARE_READ | FILE_SHARE_WRITE,
                 None,
                 OPEN_EXISTING,
@@ -347,39 +473,92 @@ mod hid {
                 None,
             )
         }
-        .ok()?;
+        .ok()
+        .map(Device)
+    }
+
+    /// The longest output report of the device behind `device`, in bytes;
+    /// 0 when it cannot be told.
+    fn output_length(device: &Device) -> usize {
+        let mut prepared = PHIDP_PREPARSED_DATA::default();
+        if !unsafe { HidD_GetPreparsedData(device.0, &raw mut prepared) } {
+            return 0;
+        }
+        let mut caps = HIDP_CAPS::default();
+        let read = unsafe { HidP_GetCaps(prepared, &raw mut caps) }.is_ok();
+        let _ = unsafe { HidD_FreePreparsedData(prepared) };
+        if read {
+            usize::from(caps.OutputReportByteLength)
+        } else {
+            0
+        }
+    }
+
+    /// The device at `path` opened, when it is a Sony pad Ravana reads;
+    /// over Bluetooth it was asked for its full reports.
+    fn open(path: &str) -> Option<Opened> {
+        let read = handle(path, GENERIC_READ.0)?;
         let mut attributes = HIDD_ATTRIBUTES {
             Size: u32::try_from(size_of::<HIDD_ATTRIBUTES>()).unwrap_or(0),
             ..Default::default()
         };
-        let model = unsafe { HidD_GetAttributes(handle, &raw mut attributes) }
+        let model = unsafe { HidD_GetAttributes(read.0, &raw mut attributes) }
             .then(|| model_of(attributes.VendorID, attributes.ProductID))
-            .flatten();
-        let Some(model) = model else {
-            let _ = unsafe { CloseHandle(handle) };
-            return None;
-        };
+            .flatten()?;
         if wireless_path(path) {
             let (id, length) = full_reports(model);
             let mut feature = vec![0_u8; length];
             feature[0] = id;
             let size = u32::try_from(feature.len()).unwrap_or(0);
-            let _ = unsafe { HidD_GetFeature(handle, feature.as_mut_ptr().cast(), size) };
+            let _ = unsafe { HidD_GetFeature(read.0, feature.as_mut_ptr().cast(), size) };
         }
-        tracing::info!(target: "input", model = ?model, wireless = wireless_path(path), "a Sony pad is read");
-        Some((handle, model))
+        let length = output_length(&read);
+        let write = handle(path, GENERIC_WRITE.0);
+        tracing::info!(target: "input", model = ?model, wireless = wireless_path(path), writes = write.is_some(), "a Sony pad is read");
+        Some(Opened {
+            read,
+            write,
+            model,
+            length,
+        })
     }
 
-    /// Reads the pad of `model` on `device` at `path` until it goes away,
-    /// noting each state; then forgets it.
-    fn read(path: &str, device: &Device, model: Model) {
+    /// Writes `output` to the pad `opened`, sent over Bluetooth when
+    /// `wireless`.
+    fn write(opened: &Opened, wireless: bool, output: Output) {
+        if let Some(device) = &opened.write {
+            let report = report_for(opened.model, wireless, opened.length, output);
+            let _ = unsafe { WriteFile(device.0, Some(&report), None, None) };
+        }
+    }
+
+    /// Reads the pad `opened` at `path` until it goes away, noting each
+    /// state and writing the motors the game asks for whenever they change,
+    /// the light bar with the first; then stops its motors and forgets it.
+    fn read(path: &str, opened: &Opened) {
         let wireless = wireless_path(path);
+        let mut sent: Option<(u8, u8)> = None;
         let mut report = vec![0_u8; 1_024];
         loop {
+            let wanted = motors();
+            if sent != Some(wanted) {
+                let colour = sent.is_none().then_some(LIGHT_BAR);
+                let (heavy, light) = wanted;
+                write(
+                    opened,
+                    wireless,
+                    Output {
+                        heavy,
+                        light,
+                        colour,
+                    },
+                );
+                sent = Some(wanted);
+            }
             let mut length = 0_u32;
             if unsafe {
                 ReadFile(
-                    device.0,
+                    opened.read.0,
                     Some(report.as_mut_slice()),
                     Some(&raw mut length),
                     None,
@@ -397,19 +576,21 @@ mod hid {
                 note(path, Some(crate::pad::Pad::default()));
                 continue;
             }
-            if let Some(state) = pad_of(model, read, wireless) {
+            if let Some(state) = pad_of(opened.model, read, wireless) {
                 note(path, Some(state));
             }
         }
+        write(opened, wireless, Output::default());
         note(path, None);
-        tracing::info!(target: "input", model = ?model, "a Sony pad went away");
+        tracing::info!(target: "input", model = ?opened.model, "a Sony pad went away");
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        Model, adapter_empty, full_reports, model_of, note, pad, pad_of, reading, wireless_path,
+        LIGHT_BAR, Model, Output, adapter_empty, crc32, full_reports, model_of, motors, note, pad,
+        pad_of, reading, report_for, rumble, wireless_path,
     };
     use crate::pad::{self as buttons, Pad};
 
@@ -503,6 +684,45 @@ mod tests {
         assert!(!reading("one"));
         assert_eq!(full_reports(Model::DualSense), (0x05, 41));
         assert_eq!(full_reports(Model::DualShock4), (0x02, 37));
+    }
+
+    /// The CRC is the IEEE one: its check value for the nine figures.
+    #[test]
+    fn checks_like_ieee() {
+        assert_eq!(crc32(&[b"1234", b"56789"]), 0xCBF4_3926);
+    }
+
+    /// The motors and the light bar land where each pad reads them, a
+    /// Bluetooth report ends in its CRC and is padded to the device's
+    /// length, and the game's rumble sets the motors.
+    #[test]
+    fn writes_motors_and_light() {
+        let output = Output {
+            heavy: 0x20,
+            light: 0x10,
+            colour: Some([1, 2, 3]),
+        };
+        let four = report_for(Model::DualShock4, false, 32, output);
+        assert_eq!(&four[..9], &[0x05, 0x03, 0, 0, 0x10, 0x20, 1, 2, 3]);
+        let sense = report_for(Model::DualSense, false, 48, output);
+        assert_eq!(&sense[..5], &[0x02, 0x03, 0x04, 0x10, 0x20]);
+        assert_eq!(&sense[45..48], &[1, 2, 3]);
+        let air = report_for(Model::DualSense, true, 547, output);
+        assert_eq!(air.len(), 547);
+        assert_eq!(&air[..7], &[0x31, 0x00, 0x10, 0x03, 0x04, 0x10, 0x20]);
+        let crc = crc32(&[&[0xA2], &air[..74]]);
+        assert_eq!(&air[74..78], &crc.to_le_bytes());
+        let blue = Output {
+            colour: Some(LIGHT_BAR),
+            ..Output::default()
+        };
+        assert_eq!(
+            &report_for(Model::DualShock4, false, 32, blue)[6..9],
+            &LIGHT_BAR
+        );
+        rumble(1.0, 0.5);
+        assert_eq!(motors(), (255, 128));
+        rumble(0.0, 0.0);
     }
 
     /// The adapter with no pad says so; Bluetooth paths are told by name.

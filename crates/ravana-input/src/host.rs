@@ -782,6 +782,7 @@ fn controllers(slots: &mut [Slot; SLOTS]) -> Pad {
 /// Runs the connected controllers' motors: `low` and `high` frequency from
 /// 0 to 1.
 pub(crate) fn rumble(low: f32, high: f32) {
+    sony::rumble(low, high);
     let connected = CONNECTED.load(Ordering::Relaxed);
     let vibration = XINPUT_VIBRATION {
         wLeftMotorSpeed: speed(low),
