@@ -1,6 +1,6 @@
 [package]
 name = "ravana-prompts"
-description = "Button prompts for the keyboard and mouse: the game's own icons redrawn as the keys bound to them, in the game's style."
+description = "Button prompts for the keyboard and mouse and for PlayStation pads: the game's own icons redrawn as the keys bound to them or a PlayStation pad's buttons, in the game's style."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

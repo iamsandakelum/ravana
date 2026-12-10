@@ -1,8 +1,12 @@
-//! Which device the player used last, for prompts: a controller or the
-//! keyboard and mouse. Only deliberate use counts: a key going down, not
-//! repeating; a stick or trigger pushed past a mark and let back before
-//! it counts again; the mouse moved steadily, not bumped, and not just
-//! after the controller was used. Both devices always drive the game.
+//! Which device the player used last, for prompts: a controller, a
+//! PlayStation pad or the keyboard and mouse. Only deliberate use counts:
+//! a key going down, not repeating; a button going down, or a stick or
+//! trigger pushed past a mark and let back before it counts again; the
+//! mouse moved steadily, not bumped, and not just after a controller was
+//! used. Sony's pads are told apart from the XInput pads: a remapper hands
+//! a Sony pad's every press on as an XInput pad's too, so an XInput pad's
+//! use within `MIRRORED` of a Sony pad's, before or after it, is the
+//! Sony pad's. Every device always drives the game.
 
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 
@@ -13,8 +17,10 @@ use crate::pad::Pad;
 /// A device prompts can show.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Device {
-    /// A controller.
+    /// An XInput controller, shown with the game's own buttons.
     Controller,
+    /// A Sony pad, shown with a PlayStation pad's buttons.
+    PlayStation,
     /// The keyboard and mouse.
     Keyboard,
 }
@@ -34,8 +40,55 @@ const MOTION_WINDOW: Micros = 100_000;
 /// Reads in a row that must each move for motion to count.
 const MOTION_STEPS: u8 = 3;
 
-/// How long after the controller is used motion does not count.
+/// How long after a controller is used motion does not count.
 const MOTION_QUIET: Micros = 1_000_000;
+
+/// How far apart a Sony pad's use and an XInput pad's may be and still be
+/// one use of the Sony pad.
+pub(crate) const MIRRORED: Micros = 150_000;
+
+/// What counts as a deliberate use of a pad: a button going down, a stick
+/// or trigger pushed past its mark, each counting again once let back.
+#[derive(Debug, Clone)]
+struct Use {
+    /// Whether each stick and trigger may count again: left stick, right
+    /// stick, left trigger, right trigger.
+    armed: [bool; 4],
+    /// The buttons held last.
+    buttons: u32,
+}
+
+impl Use {
+    /// Nothing held, everything armed.
+    const fn new() -> Self {
+        Self {
+            armed: [true; 4],
+            buttons: 0,
+        }
+    }
+
+    /// Whether `pad` was used since the last read.
+    fn used(&mut self, pad: &Pad) -> bool {
+        let pressed = pad.buttons & !self.buttons != 0;
+        self.buttons = pad.buttons;
+        let levels = [
+            (pad.left_x.hypot(pad.left_y), STICK),
+            (pad.right_x.hypot(pad.right_y), STICK),
+            (pad.left_trigger, TRIGGER),
+            (pad.right_trigger, TRIGGER),
+        ];
+        let mut pushed = false;
+        for (armed, (level, (mark, back))) in self.armed.iter_mut().zip(levels) {
+            if *armed && level >= mark {
+                *armed = false;
+                pushed = true;
+            } else if !*armed && level < back {
+                *armed = true;
+            }
+        }
+        pressed || pushed
+    }
+}
 
 /// The device in use and its changes.
 #[derive(Debug, Clone)]
@@ -46,12 +99,16 @@ pub struct Tracker {
     pinned: Option<Device>,
     /// Changes so far.
     generation: u64,
-    /// Whether each stick and trigger may count again: left stick, right
-    /// stick, left trigger, right trigger.
-    armed: [bool; 4],
-    /// The buttons held last.
-    buttons: u32,
-    /// When the controller was last used.
+    /// The use of every pad the game reads, as one.
+    pads: Use,
+    /// The use of Sony's pads, apart.
+    sony: Use,
+    /// When a Sony pad was last used.
+    sony_at: Option<Micros>,
+    /// When an XInput pad's use began to wait for a Sony pad's within
+    /// `MIRRORED`, while one is read.
+    waiting: Option<Micros>,
+    /// When a controller was last used.
     controller_at: Option<Micros>,
     /// Recent motion: when, and how much.
     motion: Vec<(Micros, i64)>,
@@ -67,8 +124,10 @@ impl Tracker {
             current: pinned.unwrap_or(start),
             pinned,
             generation: 0,
-            armed: [true; 4],
-            buttons: 0,
+            pads: Use::new(),
+            sony: Use::new(),
+            sony_at: None,
+            waiting: None,
             controller_at: None,
             motion: Vec::with_capacity(32),
             moving: 0,
@@ -98,27 +157,43 @@ impl Tracker {
         true
     }
 
-    /// The controllers read `pad` at `now`; true when the device changed.
-    pub fn controller(&mut self, pad: &Pad, now: Micros) -> bool {
-        let pressed = pad.buttons & !self.buttons != 0;
-        self.buttons = pad.buttons;
-        let levels = [
-            (pad.left_x.hypot(pad.left_y), STICK),
-            (pad.right_x.hypot(pad.right_y), STICK),
-            (pad.left_trigger, TRIGGER),
-            (pad.right_trigger, TRIGGER),
-        ];
-        let mut pushed = false;
-        for (armed, (level, (mark, back))) in self.armed.iter_mut().zip(levels) {
-            if *armed && level >= mark {
-                *armed = false;
-                pushed = true;
-            } else if !*armed && level < back {
-                *armed = true;
-            }
-        }
-        if pressed || pushed {
+    /// The pads the game reads, as one, read `pad` at `now`, and Sony's
+    /// pads read `sony` on their own, none while no Sony pad is read; true
+    /// when the device changed. A Sony pad's use, or an XInput pad's within
+    /// `MIRRORED` after one, makes the device the PlayStation pad. Any
+    /// other XInput pad's use makes it the controller: at once while no
+    /// Sony pad is read, else once `MIRRORED` passes with no Sony pad's
+    /// use.
+    pub fn controller(&mut self, pad: &Pad, sony: Option<&Pad>, now: Micros) -> bool {
+        let used = self.pads.used(pad);
+        let by_sony = if let Some(sony) = sony {
+            self.sony.used(sony)
+        } else {
+            self.sony = Use::new();
+            false
+        };
+        if used || by_sony {
             self.controller_at = Some(now);
+        }
+        if by_sony {
+            self.sony_at = Some(now);
+            self.waiting = None;
+            return self.using(Device::PlayStation);
+        }
+        let mirrored = self
+            .sony_at
+            .is_some_and(|at| now.saturating_sub(at) <= MIRRORED);
+        if used && mirrored {
+            return self.using(Device::PlayStation);
+        }
+        if used && sony.is_some() {
+            self.waiting.get_or_insert(now);
+        }
+        let waited = self
+            .waiting
+            .is_some_and(|at| now.saturating_sub(at) > MIRRORED);
+        if waited || (used && sony.is_none()) {
+            self.waiting = None;
             return self.using(Device::Controller);
         }
         false
@@ -130,6 +205,7 @@ impl Tracker {
         if key.is_reserved() || key.name() == "?" {
             return false;
         }
+        self.waiting = None;
         self.using(Device::Keyboard)
     }
 
@@ -152,13 +228,15 @@ impl Tracker {
             .is_some_and(|at| now.saturating_sub(at) < MOTION_QUIET);
         let total: i64 = self.motion.iter().map(|(_, amount)| amount).sum();
         if !quiet && self.moving >= MOTION_STEPS && total >= MOTION_COUNTS {
+            self.waiting = None;
             return self.using(Device::Keyboard);
         }
         false
     }
 }
 
-/// The device in use, as published: 0 a controller, 1 the keyboard.
+/// The device in use, as published: 0 a controller, 1 the keyboard, 2 a
+/// PlayStation pad.
 static CURRENT: AtomicU8 = AtomicU8::new(0);
 
 /// The count of changes of the device, as published.
@@ -169,7 +247,12 @@ static KNOWN: AtomicBool = AtomicBool::new(false);
 
 /// Publishes `device`, the `generation`th change.
 pub fn publish(device: Device, generation: u64) {
-    CURRENT.store(u8::from(device == Device::Keyboard), Ordering::Release);
+    let code = match device {
+        Device::Controller => 0,
+        Device::Keyboard => 1,
+        Device::PlayStation => 2,
+    };
+    CURRENT.store(code, Ordering::Release);
     GENERATION.store(generation, Ordering::Release);
     KNOWN.store(true, Ordering::Release);
 }
@@ -183,10 +266,10 @@ pub fn known() -> bool {
 /// The device in use.
 #[must_use]
 pub fn current() -> Device {
-    if CURRENT.load(Ordering::Acquire) == 1 {
-        Device::Keyboard
-    } else {
-        Device::Controller
+    match CURRENT.load(Ordering::Acquire) {
+        1 => Device::Keyboard,
+        2 => Device::PlayStation,
+        _ => Device::Controller,
     }
 }
 
@@ -198,7 +281,7 @@ pub fn generation() -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{Device, Tracker};
+    use super::{Device, MIRRORED, Tracker};
     use crate::key::Key;
     use crate::pad::{self, Pad};
 
@@ -214,8 +297,8 @@ mod tests {
             buttons: pad::A,
             ..Pad::default()
         };
-        assert!(tracker.controller(&press, 0));
-        assert!(!tracker.controller(&press, 4_000));
+        assert!(tracker.controller(&press, None, 0));
+        assert!(!tracker.controller(&press, None, 4_000));
         assert_eq!(tracker.generation(), 2);
     }
 
@@ -228,12 +311,12 @@ mod tests {
             left_x: x,
             ..Pad::default()
         };
-        assert!(tracker.controller(&stick(0.55), 0));
+        assert!(tracker.controller(&stick(0.55), None, 0));
         tracker.key_down(Key::named("W").unwrap());
-        assert!(!tracker.controller(&stick(0.45), 1));
-        assert!(!tracker.controller(&stick(0.55), 2));
-        assert!(!tracker.controller(&stick(0.2), 3));
-        assert!(tracker.controller(&stick(0.6), 4));
+        assert!(!tracker.controller(&stick(0.45), None, 1));
+        assert!(!tracker.controller(&stick(0.55), None, 2));
+        assert!(!tracker.controller(&stick(0.2), None, 3));
+        assert!(tracker.controller(&stick(0.6), None, 4));
     }
 
     /// A bump of the mouse does not count, steady motion does, and not
@@ -250,7 +333,7 @@ mod tests {
             buttons: pad::B,
             ..Pad::default()
         };
-        tracker.controller(&press, 20_000);
+        tracker.controller(&press, None, 20_000);
         for step in 0..20 {
             assert!(!tracker.motion((10, 10), 24_000 + step * 4_000));
         }
@@ -265,7 +348,55 @@ mod tests {
             buttons: pad::A,
             ..Pad::default()
         };
-        assert!(!tracker.controller(&press, 0));
+        assert!(!tracker.controller(&press, None, 0));
+        assert_eq!(tracker.current(), Device::Keyboard);
+    }
+
+    /// A Sony pad's press shows a PlayStation pad's buttons, and the same
+    /// press a remapper hands on as an XInput pad's, just before or after
+    /// it, does not switch away from them.
+    #[test]
+    fn a_sony_pad_shows_its_own_buttons() {
+        let mut tracker = Tracker::new(Device::Keyboard, None);
+        let press = Pad {
+            buttons: pad::A,
+            ..Pad::default()
+        };
+        let rest = Pad::default();
+        assert!(tracker.controller(&press, Some(&press), 0));
+        assert_eq!(tracker.current(), Device::PlayStation);
+        assert!(!tracker.controller(&rest, Some(&rest), 4_000));
+        assert!(!tracker.controller(&press, Some(&rest), 1_000_000));
+        assert!(!tracker.controller(&press, Some(&press), 1_004_000));
+        assert!(!tracker.controller(&rest, Some(&rest), 1_400_000));
+        assert_eq!(tracker.current(), Device::PlayStation);
+        assert!(!tracker.controller(&press, Some(&rest), 1_500_000));
+        assert_eq!(tracker.current(), Device::PlayStation);
+        assert_eq!(tracker.generation(), 1);
+    }
+
+    /// An XInput pad's press while a Sony pad sits unused switches to the
+    /// controller once no Sony press has come within the window; with no
+    /// Sony pad read it switches at once; a key pressed meanwhile wins.
+    #[test]
+    fn an_xinput_pad_waits_for_a_mirror() {
+        let mut tracker = Tracker::new(Device::PlayStation, None);
+        let press = Pad {
+            buttons: pad::B,
+            ..Pad::default()
+        };
+        let rest = Pad::default();
+        assert!(!tracker.controller(&press, Some(&rest), 0));
+        assert!(!tracker.controller(&rest, Some(&rest), MIRRORED));
+        assert!(tracker.controller(&rest, Some(&rest), MIRRORED + 4_000));
+        assert_eq!(tracker.current(), Device::Controller);
+        let mut tracker = Tracker::new(Device::PlayStation, None);
+        assert!(tracker.controller(&press, None, 0));
+        assert_eq!(tracker.current(), Device::Controller);
+        let mut tracker = Tracker::new(Device::PlayStation, None);
+        assert!(!tracker.controller(&press, Some(&rest), 0));
+        assert!(tracker.key_down(Key::named("W").unwrap()));
+        assert!(!tracker.controller(&rest, Some(&rest), MIRRORED + 4_000));
         assert_eq!(tracker.current(), Device::Keyboard);
     }
 }

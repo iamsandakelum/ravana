@@ -168,6 +168,7 @@ fn header(settings: &Settings) -> [(&'static str, Vec<Piece>); 6] {
         Prompts::Auto => "the device used last",
         Prompts::Keyboard => "always the keyboard and mouse",
         Prompts::Controller => "always the controller",
+        Prompts::PlayStation => "always a PlayStation pad's buttons",
     };
     let pointer = match settings.menu_cursor {
         MenuCursor::Hidden => vec![

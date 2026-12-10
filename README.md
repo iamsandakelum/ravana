@@ -419,7 +419,7 @@ Xbox controllers work as on the console. Up to four controllers and the keyboard
 DualSense, DualSense Edge and DualShock 4 pads are read directly over USB or Bluetooth, without Steam Input or DS4Windows. This is new and not yet confirmed on real pads: if you have one, please report whether its buttons, rumble, light bar and the DualSense's adaptive triggers work.
 
 - Keys follow the situation: on foot, driving, flying or in menus. Each maps to one of the game's own actions, so taps and holds behave like the controller buttons.
-- On-screen prompts show your keys in the game's icon style. They switch to controller buttons as soon as you use a controller.
+- On-screen prompts show your keys in the game's icon style. They switch to controller buttons as soon as you use a controller, and to PlayStation buttons when that controller is a DualSense or DualShock 4. `RAVANA_PLAYSTATION_PROMPTS=0` keeps the Xbox buttons.
 - The mouse pushes the right stick, so the game's stick puzzles answer to it, and in menus it scrolls and turns previews. `RAVANA_MOUSE_CAMERA=1` makes it turn the camera one to one instead.
 - In menus, <kbd>Enter</kbd> or a left click accepts, <kbd>Esc</kbd>, <kbd>Backspace</kbd> or a right click goes back, and the wheel scrolls. Menus have no hover pointer yet.
 - When the game asks for text, such as a name, a box shows over the picture. Type it and press <kbd>Enter</kbd>, or <kbd>Esc</kbd> to back out. `RAVANA_TEXT_ENTRY=0` takes the game's suggestion instead.
@@ -473,7 +473,7 @@ Add a `[controls]` table to `ravana.toml` with only what you change:
 
 ```toml
 [controls]
-prompts = "auto"          # auto, keyboard or controller
+prompts = "auto"          # auto, keyboard, controller or playstation
 menu_cursor = "hidden"    # or "free"
 view_button = "camera"    # or "map", to match the game's own View button setting
 layout = "experimental"   # first controller layout: experimental, standard or experimental-left

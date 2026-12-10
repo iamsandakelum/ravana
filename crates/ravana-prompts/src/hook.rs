@@ -1,16 +1,16 @@
 //! The game's side of prompts. The interface runtime asks one game
 //! function, through a pointer, for the address of every movie it loads;
 //! that pointer leads here. When the store hands the icon movie over, a
-//! copy with every picture of the keyboard and mouse added is made once,
-//! and every movie that then loads the icon movie by name is answered with
-//! the copy. The one call that draws a prompt's icons and the four places
-//! that hand a widget an icon by number are sent through here too, and
-//! swap each icon number for its picture's while the keyboard and mouse
-//! are in use. So are the call that reads a prompt's text token into its
-//! icons and the calls that give a widget the icon of one of the game's
-//! inputs, which tell which input a prompt is for, so that its picture is
-//! the key of that input's action. Nothing else about a request or a call
-//! changes.
+//! copy with every picture of the keyboard and mouse and of a PlayStation
+//! pad added is made once, and every movie that then loads the icon movie
+//! by name is answered with the copy. The one call that draws a prompt's
+//! icons and the four places that hand a widget an icon by number are sent
+//! through here too, and swap each icon number for its picture's while the
+//! keyboard and mouse or a PlayStation pad are in use. So are the call that
+//! reads a prompt's text token into its icons and the calls that give a
+//! widget the icon of one of the game's inputs, which tell which input a
+//! prompt is for, so that its picture is the key of that input's action.
+//! Nothing else about a request or a call changes.
 
 use std::cell::Cell;
 use std::ffi::c_void;
@@ -272,7 +272,7 @@ fn spliced(memory: &InMemory<'_>) -> Option<(&'static [u8], Catalogue)> {
                 pictures = catalogue.len(),
                 bytes = bytes.len(),
                 ms = started.elapsed().as_millis(),
-                "keys added to the icon movie"
+                "keys and a PlayStation pad's buttons added to the icon movie"
             );
             Some((Vec::leak(bytes), catalogue))
         }
@@ -702,7 +702,7 @@ pub fn install(base: usize, build: Option<&str>) {
     );
     retarget(base, &branches);
     install_named(base, &sites.named);
-    tracing::info!(target: "prompts", "prompts follow the keys while they are in use");
+    tracing::info!(target: "prompts", "prompts follow the keys while they are in use, and a PlayStation pad's buttons while one is");
 }
 
 /// Leads each of `branches` of the image at `base` to its replacement;

@@ -22,6 +22,8 @@ pub enum Prompts {
     Keyboard,
     /// Always the controller.
     Controller,
+    /// Always a PlayStation pad's buttons.
+    PlayStation,
 }
 
 /// What the mouse's pointer does in menus.
@@ -299,10 +301,11 @@ fn read_setting(
         }
     };
     let read = match key {
-        "prompts" => choice(&["auto", "keyboard", "controller"]).map(|text| {
+        "prompts" => choice(&["auto", "keyboard", "controller", "playstation"]).map(|text| {
             settings.prompts = match text.as_str() {
                 "keyboard" => Prompts::Keyboard,
                 "controller" => Prompts::Controller,
+                "playstation" => Prompts::PlayStation,
                 _ => Prompts::Auto,
             };
         }),
@@ -568,6 +571,9 @@ mod tests {
         let (walking, problems) = parse("[controls]\nwalk_scale = 0.6\n");
         assert_eq!(problems, Vec::new());
         assert!((walking.settings.walk_scale - 0.6).abs() < 1e-6);
+        let (pinned, problems) = parse("[controls]\nprompts = \"playstation\"\n");
+        assert_eq!(problems, Vec::new());
+        assert_eq!(pinned.settings.prompts, Prompts::PlayStation);
         assert!((super::Settings::default().walk_scale - 0.4).abs() < 1e-6);
         assert!((settings.mouse.sensitivity - 2.0).abs() < 1e-6);
         assert!(settings.mouse.invert_y);
