@@ -366,9 +366,65 @@ pub(super) fn here() -> (u64, u64) {
     HERE.with(std::cell::Cell::get)
 }
 
+/// What measured chunks taught, put in place for a test while the value
+/// lives and put back as it stood when it is dropped: the learnt ratio,
+/// the end of the frame's share halved, and the title addresses struck
+/// once or never built again.
+#[cfg(test)]
+pub(super) struct Lesson {
+    /// The learnt ratio that stood.
+    ratio: u64,
+    /// The end of the halving that stood.
+    halved: Option<Instant>,
+    /// The addresses never built again that stood.
+    quarantined: Option<HashSet<u64>>,
+    /// The addresses struck once that stood.
+    struck: Option<HashSet<u64>>,
+}
+
+#[cfg(test)]
+impl Lesson {
+    /// The ratio `ratio` in thousandths and, for `halving` where given, the
+    /// frame's share halved, with no address struck or kept from being
+    /// built.
+    pub(super) fn new(ratio: u64, halving: Option<Duration>) -> Self {
+        let until = halving.map(|halving| Instant::now() + halving);
+        Self {
+            ratio: LEARNT.swap(ratio.max(THOUSAND), Ordering::Relaxed),
+            halved: std::mem::replace(
+                &mut *HALVED.lock().unwrap_or_else(PoisonError::into_inner),
+                until,
+            ),
+            quarantined: QUARANTINED
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take(),
+            struck: STRUCK.lock().unwrap_or_else(PoisonError::into_inner).take(),
+        }
+    }
+
+    /// Nothing taught: the estimates weighed as they stand, no share
+    /// halved and no address struck or kept from being built.
+    pub(super) fn untaught() -> Self {
+        Self::new(THOUSAND, None)
+    }
+}
+
+#[cfg(test)]
+impl Drop for Lesson {
+    /// Puts back what stood.
+    fn drop(&mut self) {
+        LEARNT.store(self.ratio, Ordering::Relaxed);
+        *HALVED.lock().unwrap_or_else(PoisonError::into_inner) = self.halved.take();
+        *QUARANTINED.lock().unwrap_or_else(PoisonError::into_inner) = self.quarantined.take();
+        *STRUCK.lock().unwrap_or_else(PoisonError::into_inner) = self.struck.take();
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{Chunk, LEARNT, THOUSAND, halved, learnt, quarantined, strikes, weigh};
+    use super::{Chunk, LEARNT, Lesson, THOUSAND, halved, learnt, quarantined, strikes, weigh};
+    use std::sync::PoisonError;
     use std::sync::atomic::Ordering;
 
     /// A chunk as fast as its estimate or faster leaves the ratio at 1; a
@@ -376,10 +432,15 @@ mod tests {
     /// it; a chunk too small is not learnt from; a chunk past 100 ms
     /// halves the frame's share; a build alone past 250 ms once is built
     /// again, twice keeps its address from being built again, once past
-    /// 1 s too, and a chunk of several does not.
+    /// 1 s too, and a chunk of several does not. It takes the card's turn
+    /// and puts back all it taught, so no test on the card meanwhile or
+    /// after weighs its builds by what it taught.
     #[test]
     fn measured_chunks_teach_and_guard() {
-        LEARNT.store(THOUSAND, Ordering::Relaxed);
+        let _turn = crate::tests::host::CARD
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let _put_back = Lesson::untaught();
         let chunk = |nanos, alone| Chunk {
             nanos,
             number: 0,
@@ -405,6 +466,5 @@ mod tests {
         weigh(&chunk(1_000, Some(0x7E90_0020_0000)), 1_200_000_000);
         assert!(quarantined(0x7E90_0020_0000));
         assert!(!quarantined(0x7E90_0010_0000));
-        LEARNT.store(THOUSAND, Ordering::Relaxed);
     }
 }

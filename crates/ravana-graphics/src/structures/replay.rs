@@ -529,8 +529,13 @@ impl<'a> Replay<'a> {
         }
     }
 
-    /// Replays `stretches`; what it found, or why a frame failed.
+    /// Replays `stretches`; what it found, or why a frame failed. A replay
+    /// judged by its ledger alone, which runs nothing on the card, weighs
+    /// its builds by their estimates alone, what earlier work on the card
+    /// taught the budget set aside meanwhile (`timing::Lesson`), so what it
+    /// holds and finds follows its draws alone.
     pub(super) fn run(mut self, stretches: &[Stretch]) -> Result<Found, String> {
+        let _untaught = (self.mode == Mode::UnorderedJudged).then(timing::Lesson::untaught);
         for stretch in stretches {
             let spread = Spread::new(*stretch);
             for frame in 0..stretch.frames {
