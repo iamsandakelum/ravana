@@ -346,9 +346,10 @@ impl fmt::Display for TextureDetail {
 #[serde(try_from = "String")]
 pub enum RayTracing {
     /// Not traced, the default: the game told through its own settings to
-    /// leave its traced shadows off and its structures, global illumination
-    /// and reflections at their lowest quality, its structures not built,
-    /// the fill light lighting what its rays would have reached.
+    /// leave its traced shadows off and its structures and reflections at
+    /// their lowest quality, its global illumination at its own, its
+    /// structures not built, the fill light lighting what its rays would
+    /// have reached.
     #[default]
     Off,
     /// The game's own tracing, wholly on the shader cores: its walks, and

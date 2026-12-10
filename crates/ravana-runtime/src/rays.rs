@@ -3,16 +3,20 @@
 //! code put at that function's start (`crate::settings`) writes into the
 //! block, before the game copies and applies it, its ray-traced sun and
 //! local lights' shadows at quality 0, its ray-traced shadows of distant
-//! lights and moving objects off, and its ray-tracing structures', global
-//! illumination's and reflections' quality at its lowest level. Its global
-//! illumination and reflections still take their traced paths at any
-//! quality, the technique being chosen once at load, and with no
-//! structures built those find nothing: Ravana's fill light makes up for
-//! them. `RAVANA_RAY_TRACING_OFF_DEEP=0` turns off the shadows alone.
-//! The block's ray tracing fields are logged before and after the first
-//! time. Whatever the mode, a line each second tells the probe lighting's
-//! gate, the word its passes test beside it, the startup state, and the
-//! structure builder's dispatches and those dropped in the second.
+//! lights and moving objects off, and its ray-tracing structures' and
+//! reflections' quality at its lowest level, each by a switch of its own.
+//! Its global illumination keeps the game's own quality: at the lowest it
+//! places half the screen probes, each lighting twice as much of the
+//! picture, and with every ray finding nothing a probe's light swings from
+//! frame to frame, soft dark smudges on shaded walls that move while the
+//! camera stands still; `RAVANA_RAY_TRACING_OFF_GI=1` lowers it too. Its global illumination
+//! and reflections still take their traced paths at any quality, the
+//! technique being chosen once at load, and with no structures built those
+//! find nothing: Ravana's fill light makes up for them. The block's ray
+//! tracing fields are logged before and after the first time. Whatever
+//! the mode, a line each second tells the probe lighting's gate, the word
+//! its passes test beside it, the startup state, and the structure
+//! builder's dispatches and those dropped in the second.
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -24,14 +28,44 @@ use ravana_graphics::pipeline::builder;
 use ravana_sys::patch;
 use ravana_title::hooks::{LOWEST_QUALITY, LightGates, RayFields};
 
-/// `RAVANA_RAY_TRACING_OFF_DEEP`, on unless `0`: while ray tracing is
-/// off, the structures', global illumination's and reflections' quality
-/// are set to the game's lowest level too, as well as its traced shadows.
-static DEEP: Flag = Flag::new("RAVANA_RAY_TRACING_OFF_DEEP", Rule::OnUnlessZero);
+/// `RAVANA_RAY_TRACING_OFF_STRUCTURES`, on unless `0`: while ray tracing
+/// is off, the structures' quality is set to the game's lowest level too.
+static STRUCTURES: Flag = Flag::new("RAVANA_RAY_TRACING_OFF_STRUCTURES", Rule::OnUnlessZero);
 
-/// Where a block keeps its ray tracing fields, and whether the deep
-/// variant was asked, set before the apply is taken over.
-static FIELDS: OnceLock<(RayFields, bool)> = OnceLock::new();
+/// `RAVANA_RAY_TRACING_OFF_REFLECTIONS`, on unless `0`: while ray tracing
+/// is off, the reflections' quality is set to the game's lowest level too.
+static REFLECTIONS: Flag = Flag::new("RAVANA_RAY_TRACING_OFF_REFLECTIONS", Rule::OnUnlessZero);
+
+/// `RAVANA_RAY_TRACING_OFF_GI`, `1` only: while ray tracing is off, the
+/// global illumination's quality is set to the game's lowest level too.
+static ILLUMINATION: Flag = Flag::new("RAVANA_RAY_TRACING_OFF_GI", Rule::OnlyIfOne);
+
+/// Which of the game's ray tracing qualities ray tracing off also sets to
+/// the game's lowest level.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Lowered {
+    /// The structures'.
+    pub(crate) structures: bool,
+    /// The global illumination's.
+    pub(crate) illumination: bool,
+    /// The reflections'.
+    pub(crate) reflections: bool,
+}
+
+impl Lowered {
+    /// As the switches ask.
+    fn asked() -> Self {
+        Self {
+            structures: STRUCTURES.on(),
+            illumination: ILLUMINATION.on(),
+            reflections: REFLECTIONS.on(),
+        }
+    }
+}
+
+/// Where a block keeps its ray tracing fields, and which qualities are
+/// lowered, set before the apply is taken over.
+static FIELDS: OnceLock<(RayFields, Lowered)> = OnceLock::new();
 
 /// Whether a block's fields were logged.
 static TOLD: AtomicBool = AtomicBool::new(false);
@@ -60,21 +94,28 @@ fn values(block: &[u8], fields: &RayFields) -> [i64; 7] {
 
 /// Writes ray tracing off into `block`: the sun and local lights' traced
 /// shadows at quality 0 and the distant lights' and moving objects' off,
-/// and when `deep` the structures', global illumination's and reflections'
-/// quality at the game's lowest level. The fields' values before and
-/// after.
-pub(crate) fn switch_off(block: &mut [u8], fields: &RayFields, deep: bool) -> ([i64; 7], [i64; 7]) {
+/// and the qualities `lowered` names at the game's lowest level. The
+/// fields' values before and after.
+pub(crate) fn switch_off(
+    block: &mut [u8],
+    fields: &RayFields,
+    lowered: Lowered,
+) -> ([i64; 7], [i64; 7]) {
     let before = values(block, fields);
-    let deep_fields = [fields.structures, fields.illumination, fields.reflections];
-    let lowered = [(fields.sun_shadows, 0), (fields.local_shadows, 0)]
+    let qualities = [
+        (fields.structures, lowered.structures),
+        (fields.illumination, lowered.illumination),
+        (fields.reflections, lowered.reflections),
+    ];
+    let set = [(fields.sun_shadows, 0), (fields.local_shadows, 0)]
         .into_iter()
         .chain(
-            deep_fields
-                .map(|at| (at, LOWEST_QUALITY))
+            qualities
                 .into_iter()
-                .filter(|_| deep),
+                .filter(|&(_, lower)| lower)
+                .map(|(at, _)| (at, LOWEST_QUALITY)),
         );
-    for (at, level) in lowered {
+    for (at, level) in set {
         if let Some(word) = block.get_mut(at..at + 4) {
             word.copy_from_slice(&i32::to_le_bytes(level));
         }
@@ -90,10 +131,10 @@ pub(crate) fn switch_off(block: &mut [u8], fields: &RayFields, deep: bool) -> ([
 /// Ray tracing off written into `block`, which the game is about to make
 /// current, the first time logged.
 fn write(block: &mut [u8]) {
-    if let Some(&(fields, deep)) = FIELDS.get() {
-        let (before, after) = switch_off(block, &fields, deep);
+    if let Some(&(fields, lowered)) = FIELDS.get() {
+        let (before, after) = switch_off(block, &fields, lowered);
         if !TOLD.swap(true, Ordering::Relaxed) {
-            tracing::info!(target: "d3d12", deep, ?before, ?after, "ray tracing off: the game's settings block, its traced sun and local shadows' quality, structures', illumination's and reflections' quality, and distant and moving shadows, before and after");
+            tracing::info!(target: "d3d12", ?before, ?after, "ray tracing off: the game's settings block, its traced sun and local shadows' quality, structures', illumination's and reflections' quality, and distant and moving shadows, before and after");
         }
     }
 }
@@ -157,10 +198,16 @@ pub(crate) fn install(base: usize, build: Option<&str>) {
         tracing::warn!(target: "d3d12", function = format_args!("{offset:#x}"), "ray tracing off: a function of the game's settings manager differs from the known build's; its ray tracing settings stay its own");
         return;
     }
-    let deep = DEEP.on();
-    let _ = FIELDS.set((settings.fields, deep));
+    let lowered = Lowered::asked();
+    let _ = FIELDS.set((settings.fields, lowered));
     crate::settings::write_also(write);
-    tracing::info!(target: "d3d12", deep, "ray tracing off: the game's settings carry its traced shadows off, and when deep its structures, global illumination and reflections at their lowest, into every block it applies");
+    tracing::info!(
+        target: "d3d12",
+        structures = lowered.structures,
+        illumination = lowered.illumination,
+        reflections = lowered.reflections,
+        "ray tracing off: the game's settings carry its traced shadows off, and the structures', illumination's and reflections' quality at their lowest where true, into every block it applies"
+    );
 }
 
 #[cfg(test)]
