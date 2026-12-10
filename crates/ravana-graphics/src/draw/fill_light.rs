@@ -5,10 +5,7 @@
 //! the sky's light outdoors, black indoors wherever no lamp or sun reaches,
 //! and in blocks of tiles whatever the probes' memory held. Right after it
 //! the light is raised to an estimate taken from the frame, and what the
-//! program left is held under a few times that estimate, though never
-//! below the share of the sky the place sees (`RAVANA_AMBIENT_SKY_FLOOR`),
-//! so open ground keeps the game's own light under the sky however dark
-//! what is around it.
+//! program left is held under a few times that estimate.
 //!
 //! The estimate begins from the light the visible surfaces send out, which
 //! the title keeps for its screen traces: the frame before is sampled in 64
@@ -33,28 +30,29 @@
 //! upscaler on a Series X, with the field of view of the camera's rows the
 //! reflections' program reads (`RAVANA_AMBIENT_LENS_ROWS`; at 0 a fixed
 //! one). For the estimate, what lies off screen is taken
-//! to send out what is on it, and nothing occludes but the creases. A way
-//! from a point reaches the sky where it leads away from the eye to where
-//! the picture shows the sky, or above its top where the top row does and
-//! the memory below saw no surface that way (`RAVANA_AMBIENT_SKY_SEEN`),
-//! passing behind no surface, none nearer than two metres with
-//! `RAVANA_AMBIENT_SKY_FAR`, as the game's own cones shade what stands
-//! that near; each grid point keeps the share of eight ways
-//! over its surface that do, a way toward the eye taken as its like away
-//! from it over ground. With `RAVANA_AMBIENT_SKY_STEADY` the lift reads a
-//! share each point keeps from frame to frame: the
-//! mean over its neighbours on the same surface, followed slowly while the
-//! point shows the same depth, so a way flipping between held and open as
-//! the game's jitter moves the depth leaves no dark blotch that moves from
-//! frame to frame. Under a ceiling, a surface over the place whose side
-//! the picture shows faces down, with `RAVANA_AMBIENT_COVER=1` the ways are
-//! marched finer and one passing under the ceiling reaches no sky, and the
-//! game's own light, which there is the sky's light its rays all finding
-//! nothing, is cut to that share outright, however bright the estimate:
-//! a porch, an arcade or the ground under a bridge darkens toward the
-//! estimate, as rays meeting the roof would leave it. It is off by
-//! default: on walls under real ceilings, a colonnade's roof, a balcony or
-//! an awning, it cut the light the open side before them brings, black
+//! to send out what is on it, and nothing occludes but the creases. Under
+//! a ceiling, a surface over the place whose side the picture shows faces
+//! down, with `RAVANA_AMBIENT_COVER=1` each grid point marches eight ways
+//! over
+//! its surface, a way toward the eye taken as its like away from it: one
+//! reaches the sky where it leads away from the eye to where the picture
+//! shows the sky, or above its top where the top row does and the memory
+//! below saw no surface that way (`RAVANA_AMBIENT_SKY_SEEN`), passing
+//! behind no surface and under no ceiling, none nearer than two metres
+//! with `RAVANA_AMBIENT_SKY_FAR`, as the game's own cones shade what
+//! stands that near; and the game's own light, which there is the sky's
+//! light its rays all finding nothing, is cut to the share that do
+//! outright, however bright the estimate: a porch, an arcade or the ground
+//! under a bridge darkens toward the estimate, as rays meeting the roof
+//! would leave it. With `RAVANA_AMBIENT_SKY_STEADY` the lift reads a share
+//! and a cover each point keeps from frame to frame: the mean over its
+//! neighbours on the same surface, followed slowly while the point shows
+//! the same depth, so neither a way flipping between held and open as the
+//! game's jitter moves the depth nor a ceiling's edge leaves a patch that
+//! moves from frame to frame. In the open nothing is marched and the
+//! game's light is held as anywhere. Covered places are off by default:
+//! on walls under real ceilings, a colonnade's roof, a balcony or an
+//! awning, the cut took the light the open side before them brings, black
 //! patches like puddles.
 //!
 //! It follows four programs of the title's, known by the length and FNV-1a
@@ -181,10 +179,6 @@ static SKY_SEEN: Flag = Flag::new("RAVANA_AMBIENT_SKY_SEEN", Rule::OnUnlessZero)
 /// a surface at least two metres off, nearer ones left to the game's own
 /// cones: `RAVANA_AMBIENT_SKY_FAR`, on unless 0.
 static SKY_FAR: Flag = Flag::new("RAVANA_AMBIENT_SKY_FAR", Rule::OnUnlessZero);
-
-/// Whether the lift holds the game's own light never below the share of
-/// the sky a place sees: `RAVANA_AMBIENT_SKY_FLOOR`, on unless 0.
-static SKY_FLOOR: Flag = Flag::new("RAVANA_AMBIENT_SKY_FLOOR", Rule::OnUnlessZero);
 
 /// Whether the share of the sky the lift reads is the steady one each
 /// grid point keeps: `RAVANA_AMBIENT_SKY_STEADY`, on
@@ -535,9 +529,6 @@ pub struct Settings {
     /// by a surface at least two metres off, as the game's own cones shade
     /// what stands nearer.
     pub sky_far: bool,
-    /// Whether the lift holds the game's own light never below the share
-    /// of the sky a place sees.
-    pub sky_floor: bool,
     /// Whether the share of the sky the lift reads is the steady one each
     /// grid point keeps.
     pub sky_steady: bool,
@@ -568,7 +559,6 @@ impl Settings {
             sky_seen: SKY_SEEN.on(),
             game_cones: GAME_CONES.on(),
             sky_far: SKY_FAR.on(),
-            sky_floor: SKY_FLOOR.on(),
             sky_steady: SKY_STEADY.on(),
             cover: COVER.on(),
         }
@@ -1043,7 +1033,6 @@ fn tally(outcome: Outcome, settings: &Settings) {
         held = settings.gloss.held,
         sky_seen = settings.sky_seen,
         sky_far = settings.sky_far,
-        sky_floor = settings.sky_floor,
         sky_steady = settings.sky_steady,
         cover = settings.cover,
         "the fill light after the reflections in {seconds:.0} s: {} dispatches in {} frames of the world, layers {}, each followed before the screen-space resolve, {} with the camera's rows and {} of glass with its own depth; {} of water or a layer left out and {} early or without their views left as they were",
