@@ -297,7 +297,8 @@ const SKY_PROBE: u64 = 0xB795_3A05_B189_DFC1;
 const PAIRED: u64 = 0x804B_342C_B4B9_D1E9;
 
 /// The short key of a tree cull, a program whose stripped forms the
-/// switch's marks keep marks in.
+/// switch's marks keep marks in; it runs two console lanes a host thread
+/// under more lane pairs, which the tests of marks switch off.
 const MARKED: u64 = 0x5567_9A05_4764_9D0B;
 
 /// The ladder's result for `native`, whose container's short key is `key`,
@@ -1204,6 +1205,7 @@ fn walks_skips_kept_as_marks_inert() {
             marks: true,
             ..WaveForms::NONE
         },
+        more_pairs: false,
         ..LadderSwitches::default()
     };
     let native = program(&words(&ored_below(false)), WAVE, 0);
@@ -1723,6 +1725,119 @@ fn pairs_move_values_between_lanes_as_the_console_does() {
                             );
                         }
                     }
+                }
+            }
+        }
+    }
+}
+
+/// The VGPR holding the byte of the first of the two LDS dwords the update
+/// test shares.
+const FIRST_PLACE: u32 = 24;
+
+/// The VGPR holding the byte of the second of them.
+const SECOND_PLACE: u32 = 25;
+
+/// The VGPR holding what thread 0 writes at the first.
+const ORED_START: u32 = 26;
+
+/// The VGPR holding what thread 0 writes at the second.
+const LEAST_START: u32 = 27;
+
+/// The SGPR the update test reads lane 33's value into.
+const LANE_READ: u32 = 50;
+
+/// What thread 0 writes at the first dword the update test shares.
+const ORED_FROM: u32 = 0x100;
+
+/// What thread 0 writes at the second.
+const LEAST_FROM: u32 = 0x7FFF_FFFF;
+
+/// The words of a body in which thread 0 alone writes [`ORED_FROM`] and
+/// [`LEAST_FROM`] at the first two LDS dwords, the group meets, the lanes
+/// below `s0` OR their values into the first and keep the least of theirs
+/// in the second with no value returned, the group meets again, and every
+/// lane reads both dwords and the value of lane 33 of its console wave.
+fn updating_below() -> Vec<u32> {
+    let placed = [
+        shared("ds_write_b32", 0, FIRST_PLACE, ORED_START).to_vec(),
+        shared("ds_write_b32", 0, SECOND_PLACE, LEAST_START).to_vec(),
+    ]
+    .concat();
+    let inside = [
+        shared("ds_or_b32", 0, FIRST_PLACE, VALUE).to_vec(),
+        shared("ds_min_u32", 0, SECOND_PLACE, VALUE).to_vec(),
+    ]
+    .concat();
+    [
+        vec![
+            vop1("v_mov_b32", FIRST_PLACE, int(0)),
+            vop1("v_mov_b32", SECOND_PLACE, int(4)),
+            vop1("v_mov_b32", ORED_START, LITERAL),
+            ORED_FROM,
+            vop1("v_mov_b32", LEAST_START, LITERAL),
+            LEAST_FROM,
+            vopc("v_cmp_eq_u32", int(0), 0),
+            sop1("s_and_saveexec_b64", BRANCH_SAVED, VCC_LOW),
+            sopp("s_cbranch_execz", i16::try_from(placed.len()).unwrap()),
+        ],
+        placed,
+        vec![
+            sop2("s_or_b64", EXEC_LOW, EXEC_LOW, BRANCH_SAVED),
+            sopp("s_waitcnt", 0),
+            sopp("s_barrier", 0),
+        ],
+        below_s0(&inside),
+        vec![sopp("s_waitcnt", 0), sopp("s_barrier", 0)],
+        shared("ds_read_b32", RESULTS, FIRST_PLACE, 0).to_vec(),
+        shared("ds_read_b32", RESULTS + 1, SECOND_PLACE, 0).to_vec(),
+        vop3("v_readlane_b32", LANE_READ, vgpr(VALUE), int(33)).to_vec(),
+        vec![
+            sopp("s_waitcnt", 0),
+            vop1("v_mov_b32", RESULTS + 2, LANE_READ),
+            vop1("v_mov_b32", RESULTS + 3, int(0)),
+        ],
+    ]
+    .concat()
+}
+
+/// What thread `thread` stores running [`updating_below`] with `s0`: the
+/// bitwise or of [`ORED_FROM`] and the values of the lanes below
+/// `s0` of both console waves, the least of [`LEAST_FROM`] and those
+/// values, and the value of lane 33 of its console wave.
+fn updated(thread: u32, s0: u32) -> [u32; 4] {
+    let below: Vec<u32> = (0..THREADS)
+        .filter(|lane| lane % WAVE < s0)
+        .map(|lane| 3 * lane + 1)
+        .collect();
+    let ored = below.iter().fold(ORED_FROM, |ored, value| ored | value);
+    let least = below.iter().copied().fold(LEAST_FROM, u32::min);
+    [ored, least, 3 * (thread / WAVE * WAVE + 33) + 1, 0]
+}
+
+/// A program ruled to run two console lanes a host thread updates and
+/// writes the group's memory in branches lanes take alone as the console's
+/// waves do, in a group of two console waves: thread 0 alone writes the
+/// first two dwords, and the lanes below `s0`, for `s0` 64, 40, 33, 17, 1
+/// and 0, OR their values into the first and keep the least of theirs in
+/// the second with no value returned; each lane then reads both, held to
+/// what the CPU works out, paired and widened alike.
+#[test]
+fn pairs_update_and_place_the_groups_memory_as_the_console_does() {
+    let native = program(&words(&updating_below()), THREADS, 8);
+    let unpaired = LadderSwitches {
+        lane_pairs: false,
+        ..LadderSwitches::default()
+    };
+    let (paired, rung) = laddered_keyed(&native, LadderSwitches::default(), PAIRED);
+    assert_eq!(rung, Rung::LanePairs);
+    let (widened, rung) = laddered_keyed(&native, unpaired, PAIRED);
+    assert_eq!(rung, Rung::Widened);
+    for (made, form) in [(paired.unwrap(), "paired"), (widened.unwrap(), "widened")] {
+        for s0 in [64, 40, 33, 17, 1, 0] {
+            for found in stored_by(&made, THREADS, s0) {
+                for (thread, got) in (0..THREADS).zip(found) {
+                    assert_eq!(got, updated(thread, s0), "{form}, thread {thread}, s0 {s0}");
                 }
             }
         }

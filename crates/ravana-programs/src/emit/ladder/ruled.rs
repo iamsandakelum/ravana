@@ -213,9 +213,22 @@ const LANE_PAIRS: [u64; 28] = [
 /// The programs that run two console lanes a host thread before any other
 /// form under their own switch, apart from lane pairs: the tiled lights'
 /// material masks, which otherwise skip deep, and the clouds' time-sliced
-/// multiple scattering cache, which otherwise widens its loops; each one
-/// console wave a host wave, with the same bytes as those forms.
-const LANE_PAIRS_MORE: [u64; 2] = [0xF0C9_1B4D_2578_F5BF, 0xA64F_464C_720E_BAED];
+/// multiple scattering cache, which otherwise widens its loops; then those
+/// whose lanes update or write the group's memory in branches each takes
+/// alone, otherwise widened: the tree batch cull and its impostor-only
+/// twin, the tiled lights' first material tiles and the water's tiled
+/// transmission volumetrics, and the luminance bilateral grid, otherwise
+/// skipping; each one console wave a host wave, with the same bytes as
+/// those forms.
+const LANE_PAIRS_MORE: [u64; 7] = [
+    0xF0C9_1B4D_2578_F5BF,
+    0xA64F_464C_720E_BAED,
+    0x5567_9A05_4764_9D0B,
+    0x89D0_8E56_1897_D4E5,
+    0xBAD0_1F53_F532_48E5,
+    0x5DC3_B259_8662_2949,
+    0xFD46_5200_3220_8BED,
+];
 
 /// The programs whose stripped forms keep the branches they leave out as
 /// marks when the switch takes marks: those whose console code skips, when
@@ -465,9 +478,11 @@ mod tests {
 
     /// The material masks and the clouds' scattering cache run two console
     /// lanes a host thread under their own switch, apart from lane pairs
-    /// and with no rule of their own; no other program does so, the raster
-    /// classification results, which have a built-in replacement, among
-    /// them.
+    /// and with no rule of their own, and so do the tree culls, the first
+    /// material tiles, the water's transmission volumetrics and the
+    /// luminance bilateral grid, with their rules kept for the switch off;
+    /// no other program does so, the raster classification results, which
+    /// have a built-in replacement, among them.
     #[test]
     fn more_lane_pairs_are_found_by_short_key() {
         for key in [0xF0C9_1B4D_2578_F5BF, 0xA64F_464C_720E_BAED] {
@@ -475,9 +490,18 @@ mod tests {
             assert!(!lane_paired(key), "{key:016x}");
             assert_eq!(ruled(key), None, "{key:016x}");
         }
+        for key in [
+            0x5567_9A05_4764_9D0B,
+            0x89D0_8E56_1897_D4E5,
+            0xBAD0_1F53_F532_48E5,
+            0x5DC3_B259_8662_2949,
+            0xFD46_5200_3220_8BED,
+        ] {
+            assert!(more_paired(key), "{key:016x}");
+            assert!(!lane_paired(key), "{key:016x}");
+        }
         assert!(!more_paired(0xB8F3_F797_9D6B_BC50));
         assert!(!more_paired(0x191E_CAED_66EE_A3B1));
-        assert!(!more_paired(0x5567_9A05_4764_9D0B));
     }
 
     /// The programs keeping marks are found by their short keys, and no

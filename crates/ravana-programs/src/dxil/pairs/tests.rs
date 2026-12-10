@@ -4,16 +4,18 @@
 //! dword taken from the second lanes; a group of several console waves
 //! counts its host waves in its dword; memory the group shares is written
 //! and read once a lane and a barrier met once, and one write of it in the
-//! branch runs once a lane; a wave operation or a barrier in the branch,
-//! that memory written and read there, stack memory and a loop a lane goes
-//! round alone are refused.
+//! branch runs once a lane, as do updates of it there whose old values
+//! nothing reads and writes there at distinct constant places; a wave
+//! operation or a barrier in the branch, that memory written and read
+//! there, an update there whose old value is read, two writes there at one
+//! place, stack memory and a loop a lane goes round alone are refused.
 
 use super::{
     BARRIER_IN_REGION, Counter, IN_REGION, LOOPS, MEMORY, SHARED_IN_REGION, operation_code,
 };
 use crate::dxil::module::Op;
 use crate::dxil::op::Operation;
-use crate::dxil::{Binary, Module, Predicate};
+use crate::dxil::{Atomic, Binary, Block, Module, Predicate, Value};
 
 /// The mode of the barrier a group meets at before counting its waves.
 const MODE: u32 = 9;
@@ -36,6 +38,18 @@ enum Twist {
     StoreInBranch,
     /// A store to the group's memory and a read of it inside the branch.
     SharedInBranch,
+    /// An or and a lesser-of of the group's memory inside the branch, their
+    /// old values unread but by a join after it that nothing reads.
+    UpdatesInBranch,
+    /// An or of the group's memory inside the branch whose old value the
+    /// branch's store writes out.
+    UpdateReadInBranch,
+    /// Stores of the flat id and of the lane's number to the group's
+    /// memory's first and second dwords inside the branch.
+    StoresAtPlaces,
+    /// Stores of the flat id and of the lane's number both to the group's
+    /// memory's first dword inside the branch.
+    StoresAtOnePlace,
     /// Stack memory before the branch.
     Stack,
 }
@@ -45,7 +59,8 @@ enum Twist {
 /// flat ids over the wave; then, in the odd lanes alone, a store of the
 /// ballot's two dwords, the read and the sum at the flat id. `twist` adds
 /// a ballot or a barrier in that branch or a barrier before it, uses of
-/// the group's memory of 64 dwords before it or in it, or stack memory.
+/// the group's memory of 64 dwords before it or in it, updates of it in
+/// it, or stack memory.
 fn body(twist: Twist) -> Module {
     let mut module = Module::new();
     let int = module.int(32);
@@ -131,6 +146,8 @@ fn body(twist: Twist) -> Module {
         }
         _ => {}
     }
+    let blocks = [entry, inside, after];
+    let summed = updated(&mut module, twist, blocks, [shared, flat, lane, summed]);
     let target = module.undef(handle);
     let undef = module.undef(int);
     let mask = module.i8(15);
@@ -143,6 +160,49 @@ fn body(twist: Twist) -> Module {
     module.jump(inside, after);
     module.ret(after);
     module
+}
+
+/// What the branch's store writes as its sum in `body`, whose entry, branch
+/// and join are `blocks`, of the group's memory, the flat id, the lane's
+/// number and the sum over the wave in `values`: for the update twists, an
+/// or of the flat id into the memory's first dword and a lesser-of of the
+/// lane's number into its second, in the branch, then the or's old value
+/// where `twist` reads it, else the sum, the old value then joined after
+/// the branch by a phi nothing reads; for the store twists, the flat id
+/// and the lane's number stored at the places they name, and the sum;
+/// else the sum.
+fn updated(module: &mut Module, twist: Twist, blocks: [Block; 3], values: [Value; 4]) -> Value {
+    let [entry, inside, after] = blocks;
+    let [shared, flat, lane, summed] = values;
+    let int = module.int(32);
+    let zero = module.i32(0);
+    let one = module.i32(1);
+    if matches!(twist, Twist::StoresAtPlaces | Twist::StoresAtOnePlace) {
+        let first = module.element(inside, shared, &[zero, zero]);
+        module.store(inside, first, flat);
+        let index = if twist == Twist::StoresAtPlaces {
+            one
+        } else {
+            zero
+        };
+        let second = module.element(inside, shared, &[zero, index]);
+        module.store(inside, second, lane);
+        return summed;
+    }
+    if !matches!(twist, Twist::UpdatesInBranch | Twist::UpdateReadInBranch) {
+        return summed;
+    }
+    let first = module.element(inside, shared, &[zero, zero]);
+    let old = module.atomic(inside, Atomic::Or, first, flat);
+    let second = module.element(inside, shared, &[zero, one]);
+    module.atomic(inside, Atomic::UMin, second, lane);
+    if twist == Twist::UpdateReadInBranch {
+        return old;
+    }
+    let joined = module.phi(after, int);
+    module.incoming(joined, old, inside);
+    module.incoming(joined, zero, entry);
+    summed
 }
 
 /// A module for waves of 64 lanes whose one loop each lane leaves once its
@@ -252,8 +312,29 @@ fn carries_one_write_of_the_groups_memory_in_a_branch() {
     assert_eq!(counted(&module, |op| matches!(op, Op::Store(..))), 2);
 }
 
+/// Updates of the group's memory in the branch the odd lanes take whose
+/// old values nothing reads, an or and a lesser-of, run once for each lane
+/// in the branch's two runs.
+#[test]
+fn carries_unread_updates_of_the_groups_memory_in_a_branch() {
+    let mut module = body(Twist::UpdatesInBranch);
+    assert_eq!(module.pair_lanes(None), Ok(()));
+    assert_eq!(counted(&module, |op| matches!(op, Op::Atomic(..))), 4);
+}
+
+/// Two stores to the group's memory in the branch the odd lanes take, at
+/// its first and second dwords, run once for each lane in the branch's two
+/// runs.
+#[test]
+fn carries_writes_at_distinct_places_of_the_groups_memory_in_a_branch() {
+    let mut module = body(Twist::StoresAtPlaces);
+    assert_eq!(module.pair_lanes(None), Ok(()));
+    assert_eq!(counted(&module, |op| matches!(op, Op::Store(..))), 4);
+}
+
 /// A wave operation or a barrier inside the branch the odd lanes take, the
-/// group's memory written and read there, stack memory, and a loop a lane
+/// group's memory written and read there, an update there whose old value
+/// is read, two writes there at one place, stack memory, and a loop a lane
 /// goes round alone are refused.
 #[test]
 fn refuses_what_two_lanes_a_thread_cannot_carry() {
@@ -264,6 +345,14 @@ fn refuses_what_two_lanes_a_thread_cannot_carry() {
     );
     assert_eq!(
         body(Twist::SharedInBranch).pair_lanes(None),
+        Err(SHARED_IN_REGION)
+    );
+    assert_eq!(
+        body(Twist::UpdateReadInBranch).pair_lanes(None),
+        Err(SHARED_IN_REGION)
+    );
+    assert_eq!(
+        body(Twist::StoresAtOnePlace).pair_lanes(None),
         Err(SHARED_IN_REGION)
     );
     assert_eq!(body(Twist::Stack).pair_lanes(None), Err(MEMORY));
