@@ -12,6 +12,7 @@ pub mod monitor;
 pub mod output;
 pub mod overlay;
 pub mod panel;
+pub mod pipelines;
 pub mod progress;
 pub mod refresh;
 pub mod relay;
