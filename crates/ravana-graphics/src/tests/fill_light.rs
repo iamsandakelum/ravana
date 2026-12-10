@@ -114,6 +114,7 @@ fn settings(share: f32, reflected: Option<Reflected>) -> Settings {
         sky_far: true,
         sky_steady: true,
         cover: true,
+        hold_settle: true,
     }
 }
 

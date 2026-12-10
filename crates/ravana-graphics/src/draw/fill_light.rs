@@ -190,6 +190,11 @@ static SKY_STEADY: Flag = Flag::new("RAVANA_AMBIENT_SKY_STEADY", Rule::OnUnlessZ
 /// `RAVANA_AMBIENT_COVER`, `1` only.
 static COVER: Flag = Flag::new("RAVANA_AMBIENT_COVER", Rule::OnlyIfOne);
 
+/// Whether the estimate the lift adds and holds the game's light under
+/// follows a level each grid point keeps settled, rising fast and falling
+/// slowly: `RAVANA_AMBIENT_HOLD_SETTLE`, on unless 0.
+static HOLD_SETTLE: Flag = Flag::new("RAVANA_AMBIENT_HOLD_SETTLE", Rule::OnUnlessZero);
+
 /// The reflections' shading where `RAVANA_AMBIENT_SPECULAR_SHADE` gives
 /// none: a held way keeps a fifth of the stand-in, and the ways reach 2
 /// metres.
@@ -535,6 +540,10 @@ pub struct Settings {
     /// Whether under a ceiling the game's own light is cut to the share of
     /// the sky the place sees, its ways passing under the ceiling holding.
     pub cover: bool,
+    /// Whether the estimate the lift adds and holds the game's light under
+    /// follows a level each grid point keeps settled, rising fast and
+    /// falling slowly.
+    pub hold_settle: bool,
 }
 
 impl Settings {
@@ -561,6 +570,7 @@ impl Settings {
             sky_far: SKY_FAR.on(),
             sky_steady: SKY_STEADY.on(),
             cover: COVER.on(),
+            hold_settle: HOLD_SETTLE.on(),
         }
         .under(
             crate::structures::on()
@@ -1035,6 +1045,7 @@ fn tally(outcome: Outcome, settings: &Settings) {
         sky_far = settings.sky_far,
         sky_steady = settings.sky_steady,
         cover = settings.cover,
+        hold_settle = settings.hold_settle,
         "the fill light after the reflections in {seconds:.0} s: {} dispatches in {} frames of the world, layers {}, each followed before the screen-space resolve, {} with the camera's rows and {} of glass with its own depth; {} of water or a layer left out and {} early or without their views left as they were",
         counts.ran.swap(0, Ordering::Relaxed),
         world.saturating_sub(from),
