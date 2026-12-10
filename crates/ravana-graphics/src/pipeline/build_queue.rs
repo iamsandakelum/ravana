@@ -67,6 +67,10 @@ use crate::output::costs::{self, Cost};
 /// The general workers asked for, 1 to 64.
 static WORKERS: Number = Number::new("RAVANA_PIPELINE_WORKERS");
 
+/// Logs every pipeline built while the game runs, a line each:
+/// `RAVANA_LOG_PIPELINES=1`.
+static LOG_PIPELINES: Flag = Flag::new("RAVANA_LOG_PIPELINES", Rule::OnlyIfOne);
+
 /// `1` or `0` force the rules of a PC with little memory on or off.
 static LIMITED: Text = Text::new("RAVANA_RESIDENCY_LIMITED");
 
@@ -645,13 +649,39 @@ fn make_taken(record: &Arc<Record>) {
             return made.clone();
         }
         let started = Instant::now();
+        let _ = super::library::take_held();
         let made = super::guard::making(record, || host_build::make(record));
         super::admission::end(ticket);
         let ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
         super::history::note_made(&record.key_hex(), ms);
+        tell_built(record, ms, made.is_err());
         made
     });
     made(record, result);
+}
+
+/// Says, with `RAVANA_LOG_PIPELINES=1`, that `record` was built in `ms`
+/// milliseconds, `refused` or not: its key, whether the pipeline library
+/// held it, whether a draw had asked for it by then, whether it is a
+/// quad-mask variant, and its programs. The library's word is taken either
+/// way, so this thread's next build starts without it.
+fn tell_built(record: &Record, ms: u64, refused: bool) {
+    let held = super::library::take_held();
+    if !LOG_PIPELINES.on() {
+        return;
+    }
+    tracing::info!(target: "pipelines", key = %record.key_hex(), ms, library = library_word(held), asked = record.was_asked(), quad = record.quad_mask(), refused, programs = %host_build::shaders(record), "a pipeline is built");
+}
+
+/// The log's word for the pipeline library's part in a build, `held`
+/// telling whether it held the pipeline: `held`, `not held`, or `none`
+/// where the build did not ask it.
+const fn library_word(held: Option<bool>) -> &'static str {
+    match held {
+        Some(true) => "held",
+        Some(false) => "not held",
+        None => "none",
+    }
 }
 
 /// Tells the waiters of `record`, whose worker AMD's driver stopped inside
@@ -854,8 +884,11 @@ pub fn start(record: &Arc<Record>, priority: u8) {
         if record.priority() == NOT_QUEUED {
             record.set_priority(MAKING);
             let started = Instant::now();
+            let _ = super::library::take_held();
             let result = host_build::make(record);
-            tracing::debug!(target: "pipelines", ms = started.elapsed().as_millis(), "a pipeline made on the asking thread");
+            let ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+            tracing::debug!(target: "pipelines", ms, "a pipeline made on the asking thread");
+            tell_built(record, ms, result.is_err());
             record.publish(result);
         }
         return;
@@ -1237,8 +1270,16 @@ fn late(record: &Arc<Record>, patience: Duration, rush: bool) -> Option<&super::
         tracing::warn!(target: "pipelines", pipeline = %record.key_hex(), seconds = patience.as_secs(), count, "a pipeline the workers did not make in time is made by the draw asking for it");
     }
     let making = Instant::now();
-    record.publish(host_build::make(record));
-    costs::add(Cost::PipelineHold, making.elapsed(), 0);
+    let _ = super::library::take_held();
+    let result = host_build::make(record);
+    let took = making.elapsed();
+    tell_built(
+        record,
+        u64::try_from(took.as_millis()).unwrap_or(u64::MAX),
+        result.is_err(),
+    );
+    record.publish(result);
+    costs::add(Cost::PipelineHold, took, 0);
     record.result()
 }
 
@@ -1332,6 +1373,14 @@ mod tests {
     use crate::pipeline::{Bytecode, GraphicsHead, Pipeline, create_graphics, intern};
     use crate::pipeline::{Shader, host_build, left_out};
     use std::sync::atomic::AtomicU64;
+
+    /// The log names the pipeline library's part in a build in a word.
+    #[test]
+    fn names_the_library_part_in_a_word() {
+        assert_eq!(super::library_word(Some(true)), "held");
+        assert_eq!(super::library_word(Some(false)), "not held");
+        assert_eq!(super::library_word(None), "none");
+    }
 
     /// A frame's hold no wait has used.
     fn fresh_hold() -> Mutex<Held> {

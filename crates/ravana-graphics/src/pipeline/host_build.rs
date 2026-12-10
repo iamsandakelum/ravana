@@ -179,7 +179,7 @@ fn say_once(reason: &str, record: &Record) {
 }
 
 /// The shaders of `record`, by stage and short hash.
-fn shaders(record: &Record) -> String {
+pub(super) fn shaders(record: &Record) -> String {
     record
         .stages()
         .iter()

@@ -119,6 +119,10 @@ thread_local! {
     /// Whether this thread makes a pipeline whose root signature holds
     /// static samplers, and so goes around the library.
     static SAMPLERS_MARK: Cell<bool> = const { Cell::new(false) };
+
+    /// Whether the library held the last pipeline this thread asked it
+    /// for, until taken: none when the thread asked it for none.
+    static HELD: Cell<Option<bool>> = const { Cell::new(None) };
 }
 
 /// A clock that lets a step through at most once an interval.
@@ -284,6 +288,19 @@ pub fn samplers_marked() -> bool {
     SAMPLERS_MARK.with(Cell::get)
 }
 
+/// Notes for this thread whether the library `held` the pipeline it was
+/// last asked for.
+fn note_held(held: bool) {
+    HELD.with(|cell| cell.set(Some(held)));
+}
+
+/// Whether the library held the last pipeline this thread asked it for
+/// since the last take, loading it rather than having the driver make it;
+/// none when the thread asked it for none, as without the library.
+pub fn take_held() -> Option<bool> {
+    HELD.with(Cell::take)
+}
+
 /// The numbered files of `folder`, newest first.
 fn numbered(folder: &Path) -> Vec<(u64, PathBuf)> {
     let mut files: Vec<(u64, PathBuf)> = std::fs::read_dir(folder)
@@ -444,6 +461,7 @@ impl Library {
     ) -> windows::core::Result<ID3D12PipelineState> {
         if samplers_marked() {
             self.made.fetch_add(1, Ordering::Relaxed);
+            note_held(false);
             return unsafe { device.CreatePipelineState(stream) };
         }
         let wide = HSTRING::from(name);
@@ -459,6 +477,7 @@ impl Library {
         let short: String = name.chars().take(16).collect();
         if let Ok(pipeline) = loaded {
             self.loaded.fetch_add(1, Ordering::Relaxed);
+            note_held(true);
             crate::failure::note(format!(
                 "the pipeline library loaded {short} in {:.1} ms",
                 started.elapsed().as_secs_f64() * 1000.0
@@ -470,6 +489,7 @@ impl Library {
         }
         let made: ID3D12PipelineState = unsafe { device.CreatePipelineState(stream) }?;
         self.made.fetch_add(1, Ordering::Relaxed);
+        note_held(false);
         crate::failure::note(format!(
             "the pipeline library made {short} in {:.1} ms, not holding it",
             started.elapsed().as_secs_f64() * 1000.0
@@ -648,9 +668,24 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use super::{
-        FOLDER, Gate, big, marked, name, numbered, samplers_marked, save_interval_for,
-        short_of_memory, tidy,
+        FOLDER, Gate, big, marked, name, note_held, numbered, samplers_marked, save_interval_for,
+        short_of_memory, take_held, tidy,
     };
+
+    /// A thread takes what the library said of its last pipeline once, and
+    /// a thread it said nothing to takes nothing.
+    #[test]
+    fn a_thread_takes_the_library_word_once() {
+        let taken = std::thread::spawn(|| {
+            let before = take_held();
+            note_held(false);
+            note_held(true);
+            (before, take_held(), take_held())
+        })
+        .join()
+        .unwrap();
+        assert_eq!(taken, (None, Some(true), None));
+    }
 
     /// Spec 09 3.15.4 and 3.15.5: a save gate lets its first try through
     /// and then one 20 s after the last, a try past the interval starting
