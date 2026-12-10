@@ -236,8 +236,8 @@ pub fn lower_switches(read: impl Fn(&str) -> Option<String>) -> LowerSwitches {
 /// last says otherwise; the form without skips
 /// with scalars followed tried unless `RAVANA_WAVE_DEEP_SKIPS` is `0`, the
 /// exact forms in place of an inexact first emission unless
-/// `RAVANA_EXACT_FIRST` is `0`, and lane pairs unless `RAVANA_LANE_PAIRS`
-/// is `0`.
+/// `RAVANA_EXACT_FIRST` is `0`, lane pairs unless `RAVANA_LANE_PAIRS` is
+/// `0`, and more lane pairs unless `RAVANA_LANE_PAIRS_MORE` is `0`.
 pub fn ladder_switches(read: impl Fn(&str) -> Option<String>) -> LadderSwitches {
     LadderSwitches {
         local: WaveLocal::parse(read("RAVANA_WAVE_LOCAL").as_deref()),
@@ -247,6 +247,7 @@ pub fn ladder_switches(read: impl Fn(&str) -> Option<String>) -> LadderSwitches 
         exact_first: read("RAVANA_EXACT_FIRST").as_deref() != Some("0"),
         forms: WaveForms::parse(read("RAVANA_WAVE_FORMS").as_deref()),
         lane_pairs: read("RAVANA_LANE_PAIRS").as_deref() != Some("0"),
+        more_pairs: read("RAVANA_LANE_PAIRS_MORE").as_deref() != Some("0"),
     }
 }
 
@@ -458,6 +459,10 @@ impl WaveForms {
 
 /// The switches the ladder reads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent switches, each one setting"
+)]
 pub struct LadderSwitches {
     /// Whether and how local waves are tried.
     pub local: WaveLocal,
@@ -478,6 +483,10 @@ pub struct LadderSwitches {
     /// do so before any other form, a host wave holding a whole console
     /// wave.
     pub lane_pairs: bool,
+    /// Whether the programs paired under their own switch, apart from
+    /// lane pairs, run two console lanes a host thread before any other
+    /// form.
+    pub more_pairs: bool,
 }
 
 impl Default for LadderSwitches {
@@ -490,6 +499,7 @@ impl Default for LadderSwitches {
             exact_first: true,
             forms: WaveForms::DEFAULT,
             lane_pairs: true,
+            more_pairs: true,
         }
     }
 }
@@ -694,6 +704,7 @@ mod tests {
             exact_first: false,
             forms: WaveForms::NONE,
             lane_pairs: false,
+            more_pairs: false,
         };
         assert_eq!(set, expected);
         let other = ladder_switches(|_| Some(String::from("1")));
@@ -701,6 +712,7 @@ mod tests {
         assert!(other.deep_skips);
         assert_eq!(other.forms, WaveForms::ALL);
         assert!(other.lane_pairs);
+        assert!(other.more_pairs);
     }
 
     /// The spec's forms: the marks alone unset; none at `0`, `none` or for
@@ -740,6 +752,19 @@ mod tests {
         assert!(ladder_switches(|_| None).lane_pairs);
         let off = ladder_switches(|name| (name == "RAVANA_LANE_PAIRS").then(|| String::from("0")));
         assert!(!off.lane_pairs);
+        assert!(off.more_pairs);
+    }
+
+    /// More lane pairs are on unless `RAVANA_LANE_PAIRS_MORE` is `0`, apart
+    /// from lane pairs.
+    #[test]
+    fn more_lane_pairs_are_on_unless_switched_off() {
+        assert!(LadderSwitches::default().more_pairs);
+        assert!(ladder_switches(|_| None).more_pairs);
+        let off =
+            ladder_switches(|name| (name == "RAVANA_LANE_PAIRS_MORE").then(|| String::from("0")));
+        assert!(!off.more_pairs);
+        assert!(off.lane_pairs);
     }
 
     /// The host float forms: NVIDIA's all four exact bits by default, masked

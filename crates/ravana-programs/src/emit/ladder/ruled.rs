@@ -210,6 +210,13 @@ const LANE_PAIRS: [u64; 28] = [
     0x2889_C213_28C6_9E58,
 ];
 
+/// The programs that run two console lanes a host thread before any other
+/// form under their own switch, apart from lane pairs: the tiled lights'
+/// material masks, which otherwise skip deep, and the clouds' time-sliced
+/// multiple scattering cache, which otherwise widens its loops; each one
+/// console wave a host wave, with the same bytes as those forms.
+const LANE_PAIRS_MORE: [u64; 2] = [0xF0C9_1B4D_2578_F5BF, 0xA64F_464C_720E_BAED];
+
 /// The programs whose stripped forms keep the branches they leave out as
 /// marks when the switch takes marks: those whose console code skips, when
 /// no lane of the wave is left, scalar code a wave walking it would run on
@@ -296,6 +303,12 @@ pub(super) fn lane_paired(key: u64) -> bool {
     LANE_PAIRS.contains(&key)
 }
 
+/// Whether the program of short key `key` runs two console lanes a host
+/// thread while its own switch for more lane pairs is on.
+pub(super) fn more_paired(key: u64) -> bool {
+    LANE_PAIRS_MORE.contains(&key)
+}
+
 /// Whether the program of short key `key` may reserve on a counter in its
 /// group's LDS.
 pub(super) fn lds_counter(key: u64) -> bool {
@@ -327,7 +340,9 @@ pub(super) fn ruled(key: u64) -> Option<Ruled> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Ruled, fetch_widened, lane_paired, lds_counter, marked, own_barriers, ruled};
+    use super::{
+        Ruled, fetch_widened, lane_paired, lds_counter, marked, more_paired, own_barriers, ruled,
+    };
 
     /// Neither distant-shadow upsample is widened for its fetch, and both
     /// take the order every other program takes.
@@ -446,6 +461,23 @@ mod tests {
         assert!(!lane_paired(0xEAB9_6ED5_D168_4967));
         assert!(!lane_paired(0x40BC_5FD0_52AC_FDF4));
         assert!(!lane_paired(0x89ED_0B98_1F99_573C));
+    }
+
+    /// The material masks and the clouds' scattering cache run two console
+    /// lanes a host thread under their own switch, apart from lane pairs
+    /// and with no rule of their own; no other program does so, the raster
+    /// classification results, which have a built-in replacement, among
+    /// them.
+    #[test]
+    fn more_lane_pairs_are_found_by_short_key() {
+        for key in [0xF0C9_1B4D_2578_F5BF, 0xA64F_464C_720E_BAED] {
+            assert!(more_paired(key), "{key:016x}");
+            assert!(!lane_paired(key), "{key:016x}");
+            assert_eq!(ruled(key), None, "{key:016x}");
+        }
+        assert!(!more_paired(0xB8F3_F797_9D6B_BC50));
+        assert!(!more_paired(0x191E_CAED_66EE_A3B1));
+        assert!(!more_paired(0x5567_9A05_4764_9D0B));
     }
 
     /// The programs keeping marks are found by their short keys, and no
